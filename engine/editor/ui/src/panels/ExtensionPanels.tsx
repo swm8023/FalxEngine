@@ -50,7 +50,7 @@ export const WorldSettingsPanel: React.FC = () => {
               <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>{storageLabel}</span>
             </div>
             <div className="field-grid">
-              <span className="field-label">资产总数</span>
+              <span className="field-label">已索引资产</span>
               <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
                 {snapshot.assets.filter((a) => !a.builtin).length}
               </span>

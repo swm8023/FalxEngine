@@ -22,7 +22,7 @@ struct Preview {
 pub struct EditorStream {
     platform: &'static str,
     stream: AsyncAssetStreamer,
-    play_world: Option<falx_runtime::ecs::WorldInstanceId>,
+
     previews: HashMap<Key, Preview>,
     // A reimport replaces a single ticket without invalidating unrelated reads.
     tickets: HashMap<Key, u32>,
@@ -39,7 +39,7 @@ impl EditorStream {
         Self {
             platform,
             stream: AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight }),
-            play_world: None,
+
             previews: HashMap::new(),
             tickets: HashMap::new(),
             serial: 0,
@@ -53,51 +53,73 @@ impl EditorStream {
 
     /// Called from the frame loop on both platforms. No batch or JSON on idle frames.
     pub fn pump_play_scene(&mut self) -> bool {
-        let (request, active) = rt::with(|s| {
-            let request = s.app.take_scene_stream_request();
-            let active = s.app.play_session().and_then(|session| {
-                let world = s.app.worlds.get(&session.config.world_id)?;
-                Some((world.instance_id, session.active_scene_uid?))
-            });
-            (request, active)
-        });
-        let (uid, result) = if let Some(uid) = request {
-            (
-                uid,
-                super::session::prepare_play_destination(uid).map(|_| Vec::new()),
-            )
-        } else {
-            let world = active.map(|(instance, _)| instance);
-            if self.play_world == world {
-                return false;
-            }
-            self.play_world = world;
-            let Some((_, uid)) = active else {
-                return false;
-            };
-            (uid, super::session::stream_play_assets(uid))
-        };
-        match result {
-            Ok(pending) => {
-                for dep in pending {
-                    if self.stream.state(dep).is_cpu_ready() {
-                        self.stream.forget(dep);
-                    }
-                    self.enqueue_uid(dep, None);
+        // Editor preview owns the reader when no standalone player is running.
+        // Drain it even if we have no Play session or scene switch.
+        if let Err(err) = super::session::prepare_cached_play_files() {
+            self.warning = Some(err.to_string());
+        }
+        let events = rt::drain_gpu_residency_events();
+        for event in &events {
+            use falx_runtime::residency::GpuResidencyEvent;
+            match event {
+                GpuResidencyEvent::Ready { uid, .. } if self.stream.state(*uid).is_cpu_ready() => {
+                    self.stream.mark_gpu_ready(*uid);
                 }
-            }
-            Err(err) => {
-                let message = format!("load_scene {uid}: {err}");
-                rt::with(|s| {
-                    if let Some(session) = s.app.play_session_mut() {
-                        session.status =
-                            falx_runtime::gameplay::PlayStatus::Faulted(message.clone());
-                        session.errors.push(message);
-                    }
-                });
+                GpuResidencyEvent::Failed { uid, message, .. } => {
+                    self.warning = Some(format!("{uid} · {message}"));
+                }
+                _ => {}
             }
         }
-        true
+        let (actions, evictions) = rt::with(|s| {
+            s.app.apply_gpu_residency_events(events);
+            (s.app.drain_lifecycle_actions(), s.app.drain_gpu_evictions())
+        });
+        let changed = !actions.is_empty();
+        for action in actions {
+            use falx_runtime::residency::LifecycleAction;
+            match action {
+                LifecycleAction::RequestLoad {
+                    uid,
+                    kind,
+                    priority,
+                    required,
+                } => {
+                    if let Some(version) = rt::with(|s| s.app.assets.resident_version(kind, uid)) {
+                        rt::with(|s| {
+                            let bytes = s.app.assets.cpu_bytes_of(kind, uid);
+                            s.app.lifecycle.on_cpu_ready(uid, kind, version, bytes);
+                        });
+                        continue;
+                    }
+                    match super::session::read_local_demand(uid, kind) {
+                        Ok(true) => continue,
+                        Err(err) => {
+                            rt::with(|s| s.app.lifecycle.fail_read(uid, err.0.clone()));
+                            self.warning = Some(format!("{uid} · {err}"));
+                            continue;
+                        }
+                        Ok(false) => {}
+                    }
+                    if self.stream.state(uid).is_cpu_ready() {
+                        self.stream.forget(uid);
+                    }
+                    self.stream.enqueue_demand(uid, kind, priority, required);
+                }
+                LifecycleAction::CancelLoad { uid, .. } => {
+                    if !self.previews.keys().any(|(id, _)| *id == uid) {
+                        self.cancel_uid(uid);
+                    }
+                }
+                LifecycleAction::EvictAsset { uid, .. } => {
+                    self.stream.forget(uid);
+                }
+            }
+        }
+        for (uid, kind) in evictions {
+            rt::evict_gpu_asset(uid, kind);
+        }
+        changed
     }
 
     pub fn status(&mut self) -> Value {
@@ -175,8 +197,12 @@ impl EditorStream {
             self.cancel(None);
         }
         for &uid in changed {
+            let used = !matches!(self.stream.state(uid), AssetLoadState::Missing)
+                || self.previews.keys().any(|(id, _)| *id == uid);
             self.cancel(Some(uid));
-            // Model imports may invalidate thousands of clips. Fetch clips only on demand.
+            if !used {
+                continue;
+            }
             if let Some(kind @ (ResourceKind::Texture | ResourceKind::Mesh | ResourceKind::Ibl)) =
                 resource_kind(uid)
             {
@@ -261,6 +287,7 @@ impl EditorStream {
         });
         if install {
             if let Err(e) = &result {
+                rt::with(|s| s.app.lifecycle.fail_read(key.0, e.clone()));
                 self.warning = Some(format!("{} · {e}", key.0));
                 self.stream.fail(self.stream.generation(), key.0, e.clone());
             } else {

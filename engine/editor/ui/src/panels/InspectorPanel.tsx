@@ -150,7 +150,9 @@ const ModelInspectorSection: React.FC<{ uid: string; showDescriptions?: boolean 
             </select>
           </PropertyRow>
         )}
-        {info.material_slots.map((slot, idx) => (
+        {info.material_slots.filter((slot, i, slots) =>
+          slots.findIndex((s) => s.slot_key === slot.slot_key) === i
+        ).map((slot, idx) => (
           <PropertyRow
             key={slot.slot_key}
             label={`槽位 ${idx}`}

@@ -198,7 +198,9 @@ pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
                         Ok(packet(json!(path), &[]))
                     })
                 }
-                "gameplay" => project.prepare_gameplay().map(|()| packet(json!(0), &[])),
+                "gameplay" => project
+                    .prepare_gameplay(call.args.first().and_then(Value::as_str))
+                    .map(|()| packet(json!(0), &[])),
                 "recent" => latest
                     .as_deref()
                     .ok_or_else(|| "当前会话还没有可打开的抓帧".to_string())

@@ -20,8 +20,8 @@ pub mod resource;
 pub mod scene_draw;
 #[path = "shader/shader.rs"]
 pub mod shader;
-pub mod sync;
 pub mod skinning;
+pub mod sync;
 #[path = "view/view.rs"]
 pub mod view;
 
@@ -113,6 +113,7 @@ pub fn render_frame(
         ui_passes: Vec::new(),
     };
     for (delta, cameras) in extracted {
+        let view_layers = delta.view_layers;
         let scene = scenes
             .entry(delta.world)
             .or_insert_with(|| RenderScene::new(delta.world));
@@ -143,6 +144,7 @@ pub fn render_frame(
                 .collect();
 
             frame.pbr_passes.push(pbr::PbrPass {
+                view_layers,
                 orthographic_height: camera.orthographic_height,
                 post_process: camera.post_process,
                 view_key: camera.view_key,

@@ -6,12 +6,13 @@ pub use super::ui_asset::{
     UiImageScaleMode, UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef, UiOverflowAxis,
     UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
 };
-pub use super::world_format::{
-    DataLayerDef, GroupDesc, LodMetric, SECTION_ASSET_MAGIC, SectionAsset, SectionAssetSummary,
-    SectionBoxDesc, SectionId, SpatialAxes, StreamingBucketConfig, WORLD_MANIFEST_MAGIC,
-    WorldManifest, WorldPartitionSettings, world_manifest_uid_for_scene,
-};
 use super::uid::{AssetUid, ResourceKind};
+pub use super::world_format::{
+    CELL_ASSET_MAGIC, CellAsset, CellAssetSummary, CellDesc, CellId, DataLayerDef, GroupDesc,
+    LodMetric, SECTION_ASSET_MAGIC, SectionAsset, SectionAssetSummary, SectionBoxDesc, SectionId,
+    SpatialAxes, StreamingBucketConfig, WORLD_MANIFEST_MAGIC, WorldManifest,
+    WorldPartitionSettings, world_manifest_uid_for_scene,
+};
 use crate::foundation::{
     CameraPose, Error, Result, Transform,
     binary::{Reader, Writer},
@@ -31,6 +32,7 @@ pub const DEFAULT_RENDER_LAYER_MASK: u32 = 1;
 const MESH_LIGHTMAP_VERSION: u32 = 2;
 const MESH_RIG_VERSION: u32 = 4;
 const MESH_COLOR_VERSION: u32 = 3;
+const MESH_SLOTS_VERSION: u32 = 5;
 pub const COOKED_FORMAT_VERSION: u32 = 1;
 pub const MAX_COOKED_ENTRY: u64 = 128 * 1024 * 1024;
 pub const MAX_SCENE_ENTITIES: usize = 65_536;
@@ -67,8 +69,47 @@ impl MeshVertex {
     }
 }
 
+/// An authoring identity shared by any number of geometry ranges and LODs.
+pub type SlotId = String;
+
+/// Shared table entry in the cooked file. Decoding also projects the entry
+/// onto each range for direct use by existing draw and thumbnail code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterialSlot {
+    pub id: SlotId,
+    pub display_name: String,
+    pub default_material: Option<AssetUid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialOverride {
+    pub slot: SlotId,
+    pub material: AssetUid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lod: Option<u8>,
+}
+
+impl MaterialOverride {
+    pub fn resolve(overrides: &[Self], slot: &str, lod: u8) -> Option<AssetUid> {
+        let mut shared = None;
+        for entry in overrides {
+            if entry.slot != slot || entry.material.is_nil() {
+                continue;
+            }
+            match entry.lod {
+                Some(tier) if tier == lod => return Some(entry.material),
+                None => shared = Some(entry.material),
+                _ => {}
+            }
+        }
+        shared
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubMesh {
+    pub slot_id: SlotId,
     pub name: String,
     pub first_index: u32,
     pub index_count: u32,
@@ -89,6 +130,46 @@ pub struct MeshAsset {
 }
 
 impl MeshAsset {
+    pub fn material_slots(&self) -> Vec<MaterialSlot> {
+        let mut seen = BTreeSet::new();
+        self.submeshes
+            .iter()
+            .filter(|sub| seen.insert((&sub.slot_id, sub.default_material)))
+            .map(|sub| MaterialSlot {
+                id: sub.slot_id.clone(),
+                display_name: sub.name.clone(),
+                default_material: sub.default_material,
+            })
+            .collect()
+    }
+
+    /// One result per geometry range. Missing assignments use the engine's fallback.
+    /// Positional assignments only apply to the specific mesh that declared them.
+    pub fn resolved_materials(
+        &self,
+        positional: &[Option<AssetUid>],
+        authored: &[MaterialOverride],
+        gameplay: &[MaterialOverride],
+        lod: u8,
+    ) -> Vec<Option<AssetUid>> {
+        self.submeshes
+            .iter()
+            .enumerate()
+            .map(|(index, sub)| {
+                MaterialOverride::resolve(gameplay, &sub.slot_id, lod)
+                    .or_else(|| MaterialOverride::resolve(authored, &sub.slot_id, lod))
+                    .or_else(|| {
+                        positional
+                            .get(index)
+                            .copied()
+                            .flatten()
+                            .filter(|id| !id.is_nil())
+                    })
+                    .or_else(|| sub.default_material.filter(|id| !id.is_nil()))
+            })
+            .collect()
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure(!self.vertices.is_empty(), "mesh has no vertices")?;
         ensure(!self.indices.is_empty(), "mesh has no indices")?;
@@ -107,6 +188,7 @@ impl MeshAsset {
             "invalid submesh count",
         )?;
         for s in &self.submeshes {
+            ensure(s.slot_id.len() <= 256, "mesh slot ID exceeds 256 bytes")?;
             let end = s
                 .first_index
                 .checked_add(s.index_count)
@@ -135,6 +217,7 @@ impl MeshAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(MESH_MAGIC);
+        w.u32(MESH_SLOTS_VERSION);
         let colors = self.binding.is_some()
             || self
                 .vertices
@@ -179,16 +262,25 @@ impl MeshAsset {
         for &idx in &self.indices {
             w.u32(idx);
         }
+        let slots = self.material_slots();
+        w.u32(slots.len() as u32);
+        let mut indices = std::collections::BTreeMap::new();
+        for (i, slot) in slots.iter().enumerate() {
+            indices.insert((&slot.id, slot.default_material), i as u32);
+            w.string(&slot.id);
+            w.string(&slot.display_name);
+            w.bool(slot.default_material.is_some());
+            if let Some(uid) = slot.default_material {
+                w.bytes(uid.as_bytes());
+            }
+        }
         w.u32(self.submeshes.len() as u32);
         for s in &self.submeshes {
             w.string(&s.name);
+            w.u32(indices[&(&s.slot_id, s.default_material)]);
             w.u32(s.first_index);
             w.u32(s.index_count);
             w.i32(s.base_vertex);
-            w.bool(s.default_material.is_some());
-            if let Some(uid) = s.default_material {
-                w.bytes(uid.as_bytes());
-            }
             for f in s.aabb_min.into_iter().chain(s.aabb_max) {
                 w.f32(f);
             }
@@ -217,7 +309,14 @@ impl MeshAsset {
         )?;
         let mut r = Reader::new(bytes);
         ensure(r.bytes(8)? == MESH_MAGIC, "invalid mesh signature")?;
-        let version = r.u32()?;
+        // Older assets stored only the vertex layout version. Preserve their
+        // positional semantics until a re-cook supplies stable slot identities.
+        let format = r.u32()?;
+        let version = if format == MESH_SLOTS_VERSION {
+            r.u32()?
+        } else {
+            format
+        };
         ensure(
             matches!(
                 version,
@@ -262,6 +361,25 @@ impl MeshAsset {
         for _ in 0..icount {
             indices.push(r.u32()?);
         }
+        let mut slots = Vec::new();
+        if format == MESH_SLOTS_VERSION {
+            let count = r.u32()? as usize;
+            ensure(
+                count > 0 && count <= MAX_SUBMESHES,
+                "invalid material slot count",
+            )?;
+            for _ in 0..count {
+                slots.push(MaterialSlot {
+                    id: r.string(256)?,
+                    display_name: r.string(256)?,
+                    default_material: if r.bool()? {
+                        Some(AssetUid::from_bytes(r.fixed::<16>()?))
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
         let scount = r.u32()? as usize;
         ensure(
             scount > 0 && scount <= MAX_SUBMESHES,
@@ -270,10 +388,21 @@ impl MeshAsset {
         let mut submeshes = Vec::with_capacity(scount);
         for _ in 0..scount {
             let name = r.string(256)?;
+            let slot = if format == MESH_SLOTS_VERSION {
+                Some(
+                    slots
+                        .get(r.u32()? as usize)
+                        .ok_or_else(|| Error("material slot out of range".into()))?,
+                )
+            } else {
+                None
+            };
             let first_index = r.u32()?;
             let index_count = r.u32()?;
             let base_vertex = r.i32()?;
-            let default_material = if r.bool()? {
+            let default_material = if let Some(slot) = slot {
+                slot.default_material
+            } else if r.bool()? {
                 Some(AssetUid::from_bytes(r.fixed::<16>()?))
             } else {
                 None
@@ -281,6 +410,7 @@ impl MeshAsset {
             let s_min = [r.f32()?, r.f32()?, r.f32()?];
             let s_max = [r.f32()?, r.f32()?, r.f32()?];
             submeshes.push(SubMesh {
+                slot_id: slot.map(|s| s.id.clone()).unwrap_or_default(),
                 name,
                 first_index,
                 index_count,
@@ -1115,11 +1245,11 @@ impl Lightmap {
         )
     }
 }
+use super::ecs_asset::{Document, Record};
 pub use crate::scene::components::{
     AnimatorSpec as AnimatorData, EnvironmentSpec as EnvironmentData, LightSpec as LightData,
     MeshRendererSpec as MeshRendererData,
 };
-use super::ecs_asset::{Document, Record};
 use crate::scene::components::{CameraSpec, DisplayName, Hierarchy, Pose, Visible};
 impl Default for LightData {
     fn default() -> Self {
@@ -1285,6 +1415,8 @@ impl RenderBundle {
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneAsset {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_partition: Option<crate::fileloader::world_format::WorldPartitionSettings>,
     pub lighting_path: LightingPath,
     pub post_process: PostProcessSettings,
     pub name: String,
@@ -1292,7 +1424,10 @@ pub struct SceneAsset {
 }
 
 pub(super) fn validate_scene_entities(name: &str, entities: &[Record]) -> Result<()> {
-    ensure(entities.len() <= MAX_SCENE_ENTITIES, "too many scene entities")?;
+    ensure(
+        entities.len() <= MAX_SCENE_ENTITIES,
+        "too many scene entities",
+    )?;
     let mut doc = Document::new(
         "scene",
         AssetUid::deterministic("falx", "validate"),
@@ -1349,8 +1484,18 @@ pub(super) fn validate_scene_entities(name: &str, entities: &[Record]) -> Result
 }
 
 impl SceneAsset {
+    pub fn needs_play_partition(&self) -> bool {
+        self.world_partition.as_ref().is_some_and(|p| p.enabled)
+            || self
+                .entities
+                .iter()
+                .any(|r| r.components.contains_key("falx.cell_box"))
+    }
     pub fn validate(&self) -> Result<()> {
         self.post_process.validate()?;
+        if let Some(settings) = &self.world_partition {
+            settings.validate()?;
+        }
         validate_scene_entities(&self.name, &self.entities)
     }
     pub fn dependencies(&self) -> Vec<AssetUid> {
@@ -1653,6 +1798,7 @@ mod tests {
     #[test]
     fn scene_lighting_path_versioned_payload() {
         let mut scene = SceneAsset {
+            world_partition: None,
             lighting_path: LightingPath::Deferred,
             post_process: Default::default(),
             name: "SwitchScene".into(),
@@ -1707,6 +1853,8 @@ mod tests {
     fn interior_lighting_roundtrip_and_invalid_placements() {
         let tex = AssetUid::deterministic("test", "GI");
         let renderer = MeshRendererData {
+            lod_meshes: vec![],
+            material_overrides: vec![],
             mesh: AssetUid::deterministic("test", "desk"),
             materials: vec![None],
             cast_shadow: true,
@@ -1723,6 +1871,7 @@ mod tests {
             }),
         };
         let mut scene = SceneAsset {
+            world_partition: None,
             lighting_path: Default::default(),
             name: "Study".into(),
             post_process: PostProcessSettings {
@@ -1853,6 +2002,7 @@ mod tests {
             ],
             indices: vec![0, 1, 2],
             submeshes: vec![SubMesh {
+                slot_id: "main".into(),
                 name: "tri".into(),
                 first_index: 0,
                 index_count: 3,
@@ -1938,6 +2088,7 @@ mod tests {
         );
 
         let scene = SceneAsset {
+            world_partition: None,
             lighting_path: Default::default(),
             post_process: Default::default(),
             name: "SmallScene".into(),
@@ -1973,6 +2124,8 @@ mod tests {
                     },
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: mesh_uid,
                         materials: vec![Some(mat_uid)],
                         cast_shadow: true,

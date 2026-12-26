@@ -83,7 +83,6 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
     .sort((a, b) => (a.meta?.order ?? 100) - (b.meta?.order ?? 100) || a.key.localeCompare(b.key));
   const attached = entity.components ?? {};
   const bindings = (attached[BEHAVIORS]?.bindings ?? []) as Binding[];
-  const assets = (kind: string) => snapshot.assets.filter((a) => !kind || a.kind === kind);
 
   const change = (key: string, value: ComponentValue | null) => {
     if (!bridge) return;
@@ -114,9 +113,9 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
 
   const saveBindings = (items: Binding[]) => change(BEHAVIORS, items.length ? { bindings: items } : null);
 
-  function computeDefaults(type: ComponentType): { value?: ComponentValue; missingReason?: string } {
+  function computeDefaults(type: ComponentType, assets = snapshot.assets): { value?: ComponentValue; missingKind?: string; missingReason?: string } {
     const [x, y, z] = entity.position;
-    const first = (kind: string) => assets(kind)[0]?.uid;
+    const first = (kind: string) => assets.find(a => !kind || a.kind === kind)?.uid;
     switch (type.key) {
       case "falx.camera":
         return {
@@ -132,19 +131,19 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
         return { value: {} };
       case "falx.mesh_renderer": {
         const uid = first("Mesh");
-        return uid ? { value: { mesh: uid } } : { missingReason: "工程中暂无网格资产" };
+        return uid ? { value: { mesh: uid } } : { missingKind: "Mesh", missingReason: "工程中暂无网格资产" };
       }
       case "falx.animator": {
         const uid = first("AnimationClip");
-        return uid ? { value: { clip: uid } } : { missingReason: "工程中暂无动画片段资产" };
+        return uid ? { value: { clip: uid } } : { missingKind: "AnimationClip", missingReason: "工程中暂无动画片段资产" };
       }
       case "falx.ui_document": {
         const uid = first("UiLayout");
-        return uid ? { value: { asset: uid } } : { missingReason: "工程中暂无 UI 布局资产" };
+        return uid ? { value: { asset: uid } } : { missingKind: "UiLayout", missingReason: "工程中暂无 UI 布局资产" };
       }
       case BEHAVIORS: {
         const uid = first("Behavior");
-        if (!uid) return { missingReason: "工程中暂无 Rust 行为脚本" };
+        if (!uid) return { missingKind: "Behavior", missingReason: "工程中暂无 Rust 行为脚本" };
         return {
           value: {
             bindings: [
@@ -168,7 +167,7 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
       else if (kind.startsWith("asset:") || kind === "AssetUid") {
         const assetKind = kind === "AssetUid" ? "" : kind.slice(6);
         const uid = first(assetKind);
-        if (!uid) return { missingReason: `缺少 ${assetKind || "必需"} 资产` };
+        if (!uid) return { missingKind: assetKind, missingReason: `缺少 ${assetKind || "必需"} 资产` };
         fields[name] = uid;
       } else {
         fields[name] =
@@ -192,9 +191,43 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
         category: t.meta?.category || "通用",
         icon: iconForComponent(t),
         description: t.meta?.description || "",
-        disabledReason: def.missingReason,
+        disabledReason: bridge?.queryAssets && def.missingKind ? undefined : def.missingReason,
       };
     });
+
+  // A closed folder has no local index. Resolve only the kind needed by the
+  // selected component, and only after the user actually asks to attach it.
+  const addComponent = async (type: ComponentType) => {
+    if (!bridge || disabled) return;
+    try {
+      let def = computeDefaults(type);
+      const queried = new Set<string>();
+      while (def.missingKind && bridge.queryAssets && !queried.has(def.missingKind)) {
+        queried.add(def.missingKind);
+        await bridge.queryAssets("", "", def.missingKind);
+        if (bridge !== useEditorStore.getState().bridge) return;
+        syncFromBridge();
+        def = computeDefaults(type, useEditorStore.getState().snapshot.assets);
+      }
+      if (!def.value) {
+        if (def.missingReason) pushLog(def.missingReason, "warn");
+        return;
+      }
+      if (type.key === BEHAVIORS && bridge.readAssetDocument) {
+        const binding = (def.value.bindings as Binding[]).at(-1)!;
+        await bridge.readAssetDocument(binding.behavior);
+        if (bridge !== useEditorStore.getState().bridge) return;
+        syncFromBridge();
+      }
+      const current = useEditorStore.getState();
+      if (current.playStatus !== "editing" || current.selectedEntityId !== entity.id || current.snapshot.activeScene !== snapshot.activeScene) return;
+      const selected = current.snapshot.scene?.entities.find(e => e.id === entity.id);
+      if (!selected || JSON.stringify(selected.components?.[type.key]) !== JSON.stringify(attached[type.key])) return;
+      change(type.key, { version: type.version, ...def.value });
+    } catch (err) {
+      pushLog(String(err), "error");
+    }
+  };
 
   const attachedTypes = allTypes.filter((t) => t.key !== BEHAVIORS && Boolean(attached[t.key]));
   const query = searchQuery.trim();
@@ -442,10 +475,7 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
       <AddComponentPopover
         options={addableOptions}
         disabled={disabled}
-        onSelect={(type) => {
-          const def = computeDefaults(type);
-          if (def.value) change(type.key, { version: type.version, ...def.value });
-        }}
+        onSelect={addComponent}
       />
     </>
   );

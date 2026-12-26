@@ -40,6 +40,7 @@ pub struct Application {
     pending_gpu_evictions: Vec<(AssetUid, ResourceKind)>,
     pending_streaming_outputs: Vec<(WorldId, StreamingStepOutput)>,
     pending_input_events: Vec<InputEvent>,
+    transition: Vec<crate::residency::AssetLease>,
     viewport_dpi_scale: f32,
     pending_ui_passes: Vec<UiPass>,
     activation: u64,
@@ -63,6 +64,7 @@ impl Default for Application {
             pending_gpu_evictions: Vec::new(),
             pending_streaming_outputs: Vec::new(),
             pending_input_events: Vec::new(),
+            transition: Vec::new(),
             viewport_dpi_scale: 1.0,
             pending_ui_passes: Vec::new(),
             activation: 0,
@@ -77,7 +79,10 @@ impl Application {
         self.lifecycle.budget = budget;
     }
 
-    pub fn apply_gpu_residency_events(&mut self, events: impl IntoIterator<Item = GpuResidencyEvent>) {
+    pub fn apply_gpu_residency_events(
+        &mut self,
+        events: impl IntoIterator<Item = GpuResidencyEvent>,
+    ) {
         for ev in events {
             self.lifecycle.on_gpu_event(ev);
         }
@@ -189,7 +194,6 @@ impl Application {
     ) -> Result<()> {
         if let Some(old_world) = self.worlds.get_mut(&world_id) {
             old_world.release_all_leases(&mut self.lifecycle);
-            self.reclaim_unused_now();
         }
         let target = TargetId(1);
         let world = World::from_scene_asset(
@@ -223,7 +227,6 @@ impl Application {
     ) -> Result<()> {
         if let Some(old_world) = self.worlds.get_mut(&world_id) {
             old_world.release_all_leases(&mut self.lifecycle);
-            self.reclaim_unused_now();
         }
         let target = TargetId(1);
         let world = World::from_world_manifest(
@@ -421,12 +424,6 @@ impl Application {
         }
     }
 
-    pub fn take_scene_stream_request(&mut self) -> Option<AssetUid> {
-        self.play_session
-            .as_mut()
-            .and_then(PlaySession::take_scene_stream_request)
-    }
-
     pub fn take_ui_passes(&mut self) -> Vec<UiPass> {
         std::mem::take(&mut self.pending_ui_passes)
     }
@@ -441,7 +438,8 @@ impl Application {
         let kind = asset.kind();
         self.assets.upsert_cooked_owned(uid, asset);
         let cpu_bytes = self.assets.cpu_bytes_of(kind, uid);
-        self.lifecycle.on_cpu_ready(uid, kind, 1, cpu_bytes);
+        let version = self.assets.resident_version(kind, uid).unwrap_or(1);
+        self.lifecycle.on_cpu_ready(uid, kind, version, cpu_bytes);
     }
 
     /// Collects pending GPU preuploads (for staged LOD/Proxy swaps) and queued GPU evictions
@@ -480,6 +478,9 @@ impl Application {
         self.load_world_in_slot(world_id, scene, width, height)?;
         let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
         if let Some(world) = self.worlds.get_mut(&world_id) {
+            if let Some(uid) = scene_uid {
+                world.set_root_scene_uid(uid);
+            }
             let mut input = InputState::default();
             input.set_viewport(
                 (width.max(1) as f32) / dpi,
@@ -522,6 +523,9 @@ impl Application {
         self.load_world_manifest_in_slot(world_id, manifest, persistent_section, width, height)?;
         let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
         if let Some(world) = self.worlds.get_mut(&world_id) {
+            if let Some(uid) = scene_uid {
+                world.set_root_scene_uid(uid);
+            }
             let mut input = InputState::default();
             input.set_viewport(
                 (width.max(1) as f32) / dpi,
@@ -546,6 +550,7 @@ impl Application {
     /// Stops the active Play simulation session, runs `on_stop`, destroys isolated `WORLD_PLAY`,
     /// and optionally restores `restore_world` (e.g. `WORLD_MAIN` in Editor PIE).
     pub fn stop_play_session(&mut self, restore_world: Option<WorldId>) {
+        self.release_transition();
         if let Some(mut session) = self.play_session.take() {
             let wid = session.config.world_id;
             if let Some(world) = self.worlds.get_mut(&wid) {
@@ -557,7 +562,7 @@ impl Application {
             if wid == WORLD_PLAY {
                 self.worlds.remove(&wid);
                 self.render_scenes.remove(&wid);
-                self.reclaim_unused_now();
+                // Leases were released above. Keep reusable data under the normal budget and grace period.
             }
         }
         self.pending_input_events.clear();
@@ -571,9 +576,31 @@ impl Application {
         }
     }
 
-    /// Completes a queued `game.load_scene(...)` transition once the target `SceneAsset` is
-    /// resident in `AssetStore`. Preserves `GameInstance` while rebuilding the play `World`
-    /// with a fresh `WorldInstanceId`.
+    fn release_transition(&mut self) {
+        for lease in self.transition.drain(..) {
+            self.lifecycle.release_lease(lease);
+        }
+    }
+
+    fn require_transition_file(&mut self, uid: AssetUid, kind: ResourceKind) -> bool {
+        let version = self.assets.resident_version(kind, uid);
+        if !self
+            .transition
+            .iter()
+            .any(|l| l.uid == uid && l.kind == kind)
+        {
+            if let Some(version) = version {
+                self.lifecycle
+                    .on_cpu_ready(uid, kind, version, self.assets.cpu_bytes_of(kind, uid));
+            }
+            self.transition
+                .push(self.lifecycle.acquire_cpu_lease(uid, kind, 0, true));
+        }
+        version.is_some()
+    }
+
+    /// Build and validate the replacement before stopping any existing instance.
+    /// The game instance survives. Release maps read their manifest and persistent Cell only.
     pub fn complete_pending_scene_switch(&mut self) -> Result<bool> {
         let Some((world_id, next_uid)) = self
             .play_session
@@ -582,41 +609,79 @@ impl Application {
         else {
             return Ok(false);
         };
-
-        let Some((_, next_scene)) = self.assets.get_scene_by_uid(next_uid) else {
-            return Ok(false);
-        };
-
-        if let Some(session) = self.play_session.as_mut()
-            && let Some(old_world) = self.worlds.get_mut(&world_id)
-        {
-            session.stop_host(old_world, &self.assets, &mut self.lifecycle);
-        }
-
+        let target = TargetId(1);
         let (width, height) = self
             .targets
-            .get(&TargetId(1))
+            .get(&target)
             .map(|t| (t.width, t.height))
             .unwrap_or((1280, 720));
-
-        self.load_world_in_slot(world_id, &next_scene, width, height)?;
-
-        let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
-        if let Some(world) = self.worlds.get_mut(&world_id) {
-            let mut input = InputState::default();
-            input.set_viewport(
-                (width.max(1) as f32) / dpi,
-                (height.max(1) as f32) / dpi,
-                dpi,
-            );
-            world.ecs.insert_resource(input);
-            ensure_ui_resources(&mut world.ecs);
-            if let Some(session) = self.play_session.as_mut() {
-                session.bind_scene(Some(next_uid), &next_scene);
-                session.reconcile_ui(world, &self.assets, &mut self.lifecycle);
+        let (mut world, entities) = if let Some(uid) = self.assets.manifest_for_scene(next_uid) {
+            if !self.require_transition_file(uid, ResourceKind::WorldManifest) {
+                return Ok(false);
             }
+            let Some((_, manifest)) = self.assets.world_manifest_by_uid(uid) else {
+                return Ok(false);
+            };
+            if !self.require_transition_file(manifest.persistent_section, ResourceKind::Section) {
+                return Ok(false);
+            }
+            let Some((_, cell)) = self.assets.section_by_uid(manifest.persistent_section) else {
+                return Ok(false);
+            };
+            (
+                World::from_world_manifest(
+                    world_id,
+                    (*manifest).clone(),
+                    &cell,
+                    &self.assets,
+                    width,
+                    height,
+                    target,
+                    ViewId(world_id.0),
+                )?,
+                cell.entities.clone(),
+            )
+        } else {
+            if !self.require_transition_file(next_uid, ResourceKind::Scene) {
+                return Ok(false);
+            }
+            let Some((_, scene)) = self.assets.get_scene_by_uid(next_uid) else {
+                return Ok(false);
+            };
+            if world_id == WORLD_PLAY && scene.needs_play_partition() {
+                return Ok(false);
+            }
+            (
+                World::from_scene_asset(
+                    world_id,
+                    &scene,
+                    &self.assets,
+                    width,
+                    height,
+                    target,
+                    ViewId(world_id.0),
+                )?,
+                scene.entities.clone(),
+            )
+        };
+        world.set_root_scene_uid(next_uid);
+        let dpi = self.viewport_dpi_scale.clamp(0.5, 4.);
+        let mut input = InputState::default();
+        input.set_viewport(width.max(1) as f32 / dpi, height.max(1) as f32 / dpi, dpi);
+        world.ecs.insert_resource(input);
+        ensure_ui_resources(&mut world.ecs);
+        if let Some(session) = self.play_session.as_mut() {
+            if let Some(old) = self.worlds.get_mut(&world_id) {
+                session.stop_host(old, &self.assets, &mut self.lifecycle);
+                old.release_all_leases(&mut self.lifecycle);
+            }
+            session.bind_entities(Some(next_uid), &entities);
+            session.reconcile_ui(&mut world, &self.assets, &mut self.lifecycle);
         }
-
+        self.worlds.insert(world_id, world);
+        self.render_scenes
+            .insert(world_id, RenderScene::new(world_id));
+        self.release_transition();
         self.active_world = Some(world_id);
         self.activation = self.activation.wrapping_add(1);
         Ok(true)
@@ -1012,10 +1077,13 @@ mod tests {
     fn two_bucket_sync_separates_transforms_renderstates_and_orthogonal_asset_hot_swap() {
         let mut app = Application::default();
         let mat_uid = AssetUid::deterministic("test", "/assets/mat/dynamic");
-        app.assets
-            .upsert_material(mat_uid, Arc::new(ResolvedMaterialV2::default_standard_lit()));
+        app.assets.upsert_material(
+            mat_uid,
+            Arc::new(ResolvedMaterialV2::default_standard_lit()),
+        );
 
         let scene = SceneAsset {
+            world_partition: None,
             lighting_path: Default::default(),
             post_process: Default::default(),
             name: "SyncTest".into(),
@@ -1027,6 +1095,8 @@ mod tests {
                     transform: Transform::default(),
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: builtin_uids::cube_mesh(),
                         materials: vec![Some(mat_uid)],
                         cast_shadow: true,

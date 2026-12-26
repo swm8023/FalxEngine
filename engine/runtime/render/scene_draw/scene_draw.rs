@@ -107,7 +107,15 @@ mod tests {
 
         let shadow_id = view_cull.shadow_tile_id(0).unwrap();
         // Object 3 has cast_shadow = false; object 1 is outside shadow frustum; 0 & 2 survive.
-        assert_eq!(view_cull.get(shadow_id).unwrap().visible_objects, vec![0, 2]);
+        assert_eq!(
+            view_cull.get(shadow_id).unwrap().visible_objects,
+            vec![0, 2]
+        );
+
+        let shadow_only = ViewCull::stage1_with_layers(&runner, &objects, primary, &[shadow], 0, 1);
+        assert!(shadow_only.primary().unwrap().visible_objects.is_empty());
+        let tile = shadow_only.shadow_tile_id(0).unwrap();
+        assert_eq!(shadow_only.get(tile).unwrap().visible_objects, vec![0, 2]);
 
         // Stage 2: planar mirror at z = -1.0 clipping everything with z < -1.0 (plane n = (0,0,1,1)).
         let planar_frustum =
@@ -674,7 +682,9 @@ mod tests {
         for cmd in commands {
             match cmd {
                 gpu::RenderCommand::Binding(1, _, _) => g1_binds += 1,
-                gpu::RenderCommand::Binding(2, _, offs) => g2_offsets.push(offs.as_slice().to_vec()),
+                gpu::RenderCommand::Binding(2, _, offs) => {
+                    g2_offsets.push(offs.as_slice().to_vec())
+                }
                 gpu::RenderCommand::DrawIndexed(_, _, _) => draws += 1,
                 _ => {}
             }

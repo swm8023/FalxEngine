@@ -202,7 +202,14 @@ impl FrameRendererLists {
 
         let mut view_cull = {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewCull::Stage1");
-            ViewCull::stage1(runner, &cull_objects, primary_frustum, &shadow_frustums)
+            ViewCull::stage1_with_layers(
+                runner,
+                &cull_objects,
+                primary_frustum,
+                &shadow_frustums,
+                pass.view_layers.primary,
+                pass.view_layers.shadow,
+            )
         };
         if let Some(update) = shadow_update {
             for (i, tile) in update.tiles.iter_mut().enumerate() {
@@ -210,7 +217,7 @@ impl FrameRendererLists {
             }
         }
 
-        let mut captures = if enable_planar {
+        let mut captures = if enable_planar && pass.view_layers.reflection != 0 {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewCull::Stage2Planar");
             let primary_visible = view_cull
                 .primary()
@@ -219,7 +226,10 @@ impl FrameRendererLists {
             let mut caps =
                 planar::prepare_captures(pass, view_proj, size, lenses, Some(primary_visible));
             if !caps.views.is_empty() {
-                let descs = planar::stage2_cull_descs(&caps, pass.camera.near, pass.camera.far);
+                let mut descs = planar::stage2_cull_descs(&caps, pass.camera.near, pass.camera.far);
+                for desc in &mut descs {
+                    desc.layer_mask &= pass.view_layers.reflection;
+                }
                 let ids = view_cull.append_views(runner, &cull_objects, &descs);
                 planar::assign_stage2_cull_ids(&mut caps, &ids);
                 scene.planar_colors = planar::allocate_planar_handles(graph, &mut caps);
@@ -844,7 +854,9 @@ impl FrameRendererLists {
                 let stencil_ref = (filter.pass_tag == PassTag::Deferred).then(|| {
                     view.material_summaries
                         .get(&r.material_uid)
-                        .map_or(1u8, |s| (s.variants.capabilities.shading_model as u8) & 0x07)
+                        .map_or(1u8, |s| {
+                            (s.variants.capabilities.shading_model as u8) & 0x07
+                        })
                 });
 
                 out_draws[ref_idx] = Some(ResolvedDraw {

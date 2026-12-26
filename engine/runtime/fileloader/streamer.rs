@@ -253,6 +253,35 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         true
     }
 
+    /// Apply an ECS demand without starting another read for a promoted ticket.
+    pub fn enqueue_demand(
+        &mut self,
+        uid: AssetUid,
+        kind: ResourceKind,
+        priority: u8,
+        required: bool,
+    ) -> bool {
+        if required {
+            self.mark_required(uid);
+        }
+        let added = self.enqueue(uid, Some(kind));
+        let requested = match priority {
+            0 => LoadPriority::Critical,
+            1 => LoadPriority::High,
+            2 => LoadPriority::Normal,
+            _ => LoadPriority::Low,
+        };
+        if let Some(AssetLoadState::Queued(queued)) = self.states.get_mut(&uid)
+            && requested < *queued
+        {
+            *queued = requested;
+            if let Some(row) = self.queue.iter_mut().find(|row| row.2 == uid) {
+                row.0 = requested;
+            }
+        }
+        added
+    }
+
     pub fn enqueue_required(&mut self, uid: AssetUid, hint: Option<ResourceKind>) -> bool {
         self.mark_required(uid);
         self.enqueue(uid, hint)
@@ -287,7 +316,8 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
     pub fn promote(&mut self, uid: AssetUid) {
         if let Some(item) = self.queue.iter_mut().find(|(_, _, u)| *u == uid) {
             item.0 = LoadPriority::Critical;
-            self.states.insert(uid, AssetLoadState::Queued(LoadPriority::Critical));
+            self.states
+                .insert(uid, AssetLoadState::Queued(LoadPriority::Critical));
         }
     }
 
@@ -394,6 +424,16 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
             .collect()
     }
 
+    /// Live worlds resolve dependencies after component/slot selection. Only
+    /// explicit dependency-walk callers use complete_ticket below.
+    pub fn finish_read(&mut self, generation: u64, ticket: u64, uid: AssetUid) -> bool {
+        if generation != self.generation || self.active_ticket(uid) != Some(ticket) {
+            return false;
+        }
+        self.mark_loaded(uid);
+        true
+    }
+
     /// Completes an in-flight load identified by `(generation, ticket)`, discarding stale or cancelled arrivals.
     pub fn complete_ticket(
         &mut self,
@@ -402,12 +442,9 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         uid: AssetUid,
         asset: &CookedAsset,
     ) -> bool {
-        if generation != self.generation || self.tickets.get(&uid).copied() != Some(ticket) {
+        if !self.finish_read(generation, ticket, uid) {
             return false;
         }
-        self.tickets.remove(&uid);
-        self.in_flight.remove(&uid);
-        self.states.insert(uid, AssetLoadState::Loaded);
         self.enqueue_dependencies(asset);
         true
     }
@@ -513,6 +550,23 @@ mod tests {
     }
 
     #[test]
+    fn demand_promotes_once_and_completion_is_not_a_package_walk() {
+        let mut q = AsyncAssetStreamer::default();
+        let a = AssetUid::deterministic("test", "background");
+        let b = AssetUid::deterministic("test", "foreground");
+        q.enqueue(a, Some(ResourceKind::Mesh));
+        q.enqueue_demand(b, ResourceKind::Texture, 3, false);
+        assert!(!q.enqueue_demand(b, ResourceKind::Texture, 0, true));
+        let batch = q.next_batch_with_tickets();
+        assert_eq!(batch.len(), 2);
+        let (gen_id, ticket, uid) = batch[0];
+        assert_eq!(uid, b);
+        assert!(q.finish_read(gen_id, ticket, uid));
+        assert!(!q.finish_read(gen_id, ticket, uid));
+        assert_eq!(q.progress().loaded, 1);
+    }
+
+    #[test]
     fn streamer_prioritizes_discovers_dependencies_and_drops_stale_generations() {
         let mesh_uid = AssetUid::deterministic("test", "/assets/mesh/chair");
         let mat_uid = AssetUid::deterministic("test", "/assets/mat/wood");
@@ -527,6 +581,8 @@ mod tests {
                 transform: Default::default(),
                 visible: true,
                 mesh_renderer: Some(MeshRendererData {
+                    lod_meshes: vec![],
+                    material_overrides: vec![],
                     mesh: mesh_uid,
                     materials: vec![Some(mat_uid)],
                     cast_shadow: true,
@@ -553,10 +609,15 @@ mod tests {
         assert!(streamer.next_batch().is_empty(), "respects max_in_flight=1");
 
         let mut resolved_mat = ResolvedMaterialV2::default_standard_lit();
-        resolved_mat.textures.insert("albedo_map".into(), Some(tex_uid));
+        resolved_mat
+            .textures
+            .insert("albedo_map".into(), Some(tex_uid));
         let mat = CookedAsset::Material(resolved_mat);
         assert!(streamer.complete(1, mat_uid, &mat));
-        assert_eq!(streamer.state(tex_uid), &AssetLoadState::Queued(LoadPriority::Low));
+        assert_eq!(
+            streamer.state(tex_uid),
+            &AssetLoadState::Queued(LoadPriority::Low)
+        );
 
         // Mesh (Normal) must precede Texture (Low).
         let batch2 = streamer.next_batch();
@@ -684,6 +745,8 @@ mod tests {
                     transform: Transform::default(),
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: visible_mesh,
                         materials: vec![None],
                         cast_shadow: true,
@@ -716,6 +779,8 @@ mod tests {
             transform: Transform::default(),
             visible: false,
             mesh_renderer: Some(MeshRendererData {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: hidden_mesh,
                 materials: vec![None],
                 cast_shadow: true,
@@ -741,6 +806,8 @@ mod tests {
             transform: Transform::default(),
             visible: false,
             mesh_renderer: Some(MeshRendererData {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: always_mesh,
                 materials: vec![None],
                 cast_shadow: true,
@@ -766,6 +833,8 @@ mod tests {
             transform: Transform::default(),
             visible: true,
             mesh_renderer: Some(MeshRendererData {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: visible_mesh,
                 materials: vec![None],
                 cast_shadow: true,

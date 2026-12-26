@@ -18,7 +18,14 @@ use std::collections::{BTreeSet, HashSet};
 
 pub const WORLD_MANIFEST_MAGIC: &[u8; 8] = b"FLXWLD01";
 pub const SECTION_ASSET_MAGIC: &[u8; 8] = b"FLXSEC01";
-pub const WORLD_STREAMING_VERSION: u32 = 2;
+pub const WORLD_STREAMING_VERSION: u32 = 3;
+
+// Existing clients can keep the original Rust names and binary discriminant.
+pub use CellAsset as SectionAsset;
+pub use CellAssetSummary as SectionAssetSummary;
+pub use CellDesc as SectionBoxDesc;
+pub use CellId as SectionId;
+pub use SECTION_ASSET_MAGIC as CELL_ASSET_MAGIC;
 pub const MAX_WORLD_SECTIONS: usize = 65_536;
 pub const MAX_WORLD_GROUPS: usize = 65_536;
 
@@ -39,14 +46,13 @@ fn vec3_finite(v: [f32; 3]) -> bool {
     v.into_iter().all(f32::is_finite)
 }
 
-/// Identifies a streaming section mounted inside a persistent `World`.
-/// `SectionId(0)` is always the persistent base section (`Persistent Section`).
+/// Cell IDs are local to a file. Cell 0 is the persistent entry.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
-pub struct SectionId(pub u32);
+pub struct CellId(pub u32);
 
-impl SectionId {
+impl CellId {
     pub const PERSISTENT: Self = Self(0);
 
     pub const fn is_persistent(self) -> bool {
@@ -216,7 +222,10 @@ impl WorldPartitionSettings {
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
         for dl in &self.data_layers {
-            ensure(!dl.name.trim().is_empty(), "data layer name cannot be empty")?;
+            ensure(
+                !dl.name.trim().is_empty(),
+                "data layer name cannot be empty",
+            )?;
             ensure(ids.insert(dl.id), "duplicate data layer id")?;
             ensure(names.insert(dl.name.as_str()), "duplicate data layer name")?;
         }
@@ -227,7 +236,8 @@ impl WorldPartitionSettings {
 /// Unified runtime spatial directory entry for one streamable `SectionAsset` (`Section Box`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SectionBoxDesc {
+pub struct CellDesc {
+    #[serde(rename = "cell_id", alias = "section_id")]
     pub section_id: SectionId,
     #[serde(default)]
     pub label: String,
@@ -243,38 +253,43 @@ pub struct SectionBoxDesc {
     pub is_manual: bool,
     #[serde(default)]
     pub data_layers: Vec<u16>,
+    #[serde(rename = "cell_uid", alias = "section_uid")]
     pub section_uid: AssetUid,
     pub entity_count: u32,
     #[serde(default)]
     pub estimated_gpu_bytes: u64,
 }
 
-impl SectionBoxDesc {
+impl CellDesc {
+    pub fn cell_id(&self) -> CellId {
+        self.section_id
+    }
+    pub fn cell_uid(&self) -> AssetUid {
+        self.section_uid
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure(
             !self.section_id.is_persistent(),
-            "section box cannot use persistent SectionId(0)",
+            "Cell cannot use persistent SectionId(0)",
         )?;
-        ensure(
-            !self.section_uid.is_nil(),
-            "section box section_uid cannot be nil",
-        )?;
+        ensure(!self.section_uid.is_nil(), "Cell cell_uid cannot be nil")?;
         ensure(
             self.bucket_range.is_finite() && self.bucket_range > 0.0,
-            "section box bucket_range must be finite and > 0",
+            "Cell bucket_range must be finite and > 0",
         )?;
         ensure(
             vec3_finite(self.aabb_min)
                 && vec3_finite(self.aabb_max)
                 && (0..3).all(|i| self.aabb_min[i] <= self.aabb_max[i]),
-            "section box AABB is invalid",
+            "Cell AABB is invalid",
         )?;
         ensure(
             self.load_range.is_finite()
                 && self.load_range >= 0.0
                 && self.unload_range.is_finite()
                 && self.unload_range >= self.load_range,
-            "section box load/unload ranges are invalid",
+            "Cell load/unload ranges are invalid",
         )?;
         Ok(())
     }
@@ -325,6 +340,7 @@ pub struct GroupDesc {
     pub exit_threshold: f32,
     pub total_children: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "proxy_cell", alias = "proxy_section")]
     pub proxy_section: Option<SectionId>,
     #[serde(default)]
     pub data_layers: Vec<u16>,
@@ -381,14 +397,23 @@ pub struct WorldManifest {
     pub buckets: Vec<StreamingBucketConfig>,
     #[serde(default)]
     pub data_layers: Vec<DataLayerDef>,
+    #[serde(rename = "persistent_cell", alias = "persistent_section")]
     pub persistent_section: AssetUid,
     #[serde(default)]
+    #[serde(rename = "cells", alias = "sections")]
     pub sections: Vec<SectionBoxDesc>,
     #[serde(default)]
     pub groups: Vec<GroupDesc>,
 }
 
 impl WorldManifest {
+    pub fn cells(&self) -> &[CellDesc] {
+        &self.sections
+    }
+    pub fn persistent_cell(&self) -> AssetUid {
+        self.persistent_section
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure(
             !self.world_uid.is_nil(),
@@ -396,13 +421,13 @@ impl WorldManifest {
         )?;
         ensure(
             !self.persistent_section.is_nil(),
-            "world manifest persistent_section cannot be nil",
+            "world manifest persistent_cell cannot be nil",
         )?;
         self.post_process.validate()?;
         validate_bucket_list(&self.buckets)?;
         ensure(
             self.sections.len() <= MAX_WORLD_SECTIONS,
-            "too many streaming sections in world manifest",
+            "too many streaming Cells in world manifest",
         )?;
         ensure(
             self.groups.len() <= MAX_WORLD_GROUPS,
@@ -411,7 +436,10 @@ impl WorldManifest {
         let mut layer_ids = HashSet::new();
         let mut layer_names = HashSet::new();
         for dl in &self.data_layers {
-            ensure(!dl.name.trim().is_empty(), "data layer name cannot be empty")?;
+            ensure(
+                !dl.name.trim().is_empty(),
+                "data layer name cannot be empty",
+            )?;
             ensure(layer_ids.insert(dl.id), "duplicate data layer id")?;
             ensure(
                 layer_names.insert(dl.name.as_str()),
@@ -423,12 +451,12 @@ impl WorldManifest {
             s.validate()?;
             ensure(
                 section_ids.insert(s.section_id),
-                "duplicate section_id in world manifest",
+                "duplicate cell_id in world manifest",
             )?;
             for &dl in &s.data_layers {
                 ensure(
                     layer_ids.contains(&dl),
-                    "section box references unknown data layer id",
+                    "Cell references unknown data layer id",
                 )?;
             }
         }
@@ -526,7 +554,7 @@ impl WorldManifest {
 /// without triggering eager Stage 2 loading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SectionAssetSummary {
+pub struct CellAssetSummary {
     pub uid: AssetUid,
     pub kind: ResourceKind,
     pub estimated_bytes: u64,
@@ -535,7 +563,8 @@ pub struct SectionAssetSummary {
 /// Stage 2 lightweight ECS entity & LOD metadata section (`FLXSEC01`).
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SectionAsset {
+pub struct CellAsset {
+    #[serde(rename = "cell_id", alias = "section_id")]
     pub section_id: SectionId,
     #[serde(default)]
     pub name: String,
@@ -547,18 +576,22 @@ pub struct SectionAsset {
     pub asset_summary: Vec<SectionAssetSummary>,
 }
 
-impl SectionAsset {
+impl CellAsset {
+    pub fn cell_id(&self) -> CellId {
+        self.section_id
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure(
             self.entities.len() <= MAX_SCENE_ENTITIES,
-            "too many section entities",
+            "too many Cell entities",
         )?;
-        ensure(self.local_offset.valid(), "invalid section local_offset")?;
+        ensure(self.local_offset.valid(), "invalid Cell local_offset")?;
         validate_scene_entities(&self.name, &self.entities)?;
         for entry in &self.asset_summary {
             ensure(
                 !entry.uid.is_nil(),
-                "section asset_summary entry uid cannot be nil",
+                "Cell asset_summary entry uid cannot be nil",
             )?;
         }
         Ok(())
@@ -569,7 +602,7 @@ impl SectionAsset {
         let data = serde_json::to_vec(self).map_err(|e| Error(e.to_string()))?;
         ensure(
             (data.len() as u64) + 16 <= MAX_COOKED_ENTRY,
-            "section asset exceeds size limit",
+            "Cell asset exceeds size limit",
         )?;
         let mut w = Writer::default();
         w.bytes(SECTION_ASSET_MAGIC);
@@ -582,16 +615,16 @@ impl SectionAsset {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         ensure(
             bytes.len() as u64 <= MAX_COOKED_ENTRY,
-            "section asset exceeds size limit",
+            "Cell asset exceeds size limit",
         )?;
         let mut r = Reader::new(bytes);
         ensure(
             r.bytes(8)? == SECTION_ASSET_MAGIC,
-            "invalid section asset signature",
+            "invalid Cell asset signature",
         )?;
         ensure(
             r.u32()? == WORLD_STREAMING_VERSION,
-            "unsupported section asset version",
+            "unsupported Cell asset version",
         )?;
         let size = r.u32()? as usize;
         let data = r.bytes(size)?;
@@ -724,6 +757,8 @@ mod tests {
                     transform: Transform::default(),
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: mesh_uid,
                         materials: vec![None],
                         cast_shadow: true,

@@ -154,7 +154,26 @@ pub struct PendingFileSync {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct StreamingFileSnapshot {
+    pub uid: String,
+    pub kind: String,
+    pub stage: String,
+    pub target: &'static str,
+    pub version: Option<String>,
+    pub last_active_frame: u64,
+    pub cpu_bytes: u64,
+    pub vram_bytes: u64,
+    pub in_operation: bool,
+    pub owners: Vec<String>,
+    pub required: bool,
+    pub failure: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StreamingBudgetSnapshot {
+    pub operation_total: usize,
+    pub operation_ready: usize,
+    pub files: Vec<StreamingFileSnapshot>,
     pub cpu_bytes: u64,
     pub soft_cpu_bytes: u64,
     pub hard_cpu_bytes: u64,
@@ -168,13 +187,14 @@ pub struct StreamingBudgetSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct StreamingBoxSnapshot {
-    pub section_id: u32,
+pub struct StreamingCellSnapshot {
+    pub cell_id: u32,
     pub label: String,
     pub bucket_range: f32,
     pub always_loaded: bool,
     pub is_manual: bool,
-    pub status: falx_runtime::scene::SectionBoxStatus,
+    pub status: falx_runtime::scene::CellStatus,
+    pub failure: Option<String>,
     pub manual_pin_count: u16,
     pub force_unloaded: bool,
     pub last_distance: f32,
@@ -205,14 +225,41 @@ pub struct StreamingGroupSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct StreamingLevelSnapshot {
+    pub path: String,
+    pub name: String,
+    pub scene: AssetUid,
+    pub requested: bool,
+    pub mounted: bool,
+    pub active: bool,
+    pub loads: u32,
+    pub pins: u32,
+    pub hard_ready: usize,
+    pub hard_total: usize,
+    pub failure: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MountedEntitySnapshot {
+    pub path: String,
+    pub parent: String,
+    pub name: String,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct StreamingSnapshot {
+    /// Source entity -> [desired LOD, committed LOD]. Runtime state is not part of scene TOML.
+    pub mesh_lods: BTreeMap<u32, [Option<u8>; 2]>,
+    pub levels: Vec<StreamingLevelSnapshot>,
+    pub mounted_entities: Vec<MountedEntitySnapshot>,
     pub is_partitioned: bool,
     pub camera_streaming_enabled: bool,
     pub load_all_override: bool,
     pub global_radius_scale: f32,
     pub buckets: Vec<f32>,
     pub data_layers: Vec<StreamingDataLayerSnapshot>,
-    pub boxes: Vec<StreamingBoxSnapshot>,
+    pub cells: Vec<StreamingCellSnapshot>,
     pub groups: Vec<StreamingGroupSnapshot>,
     pub budget: StreamingBudgetSnapshot,
 }
@@ -265,50 +312,82 @@ impl Editor {
         self.project.authoring_hashes() != self.saved_hashes
     }
 
-    /// Mounts a partitioned edit-mode streaming world onto `world_id` (e.g. `WORLD_MAIN`),
-    /// registering the viewport camera as a `StreamingSource` while keeping `WORLD_PLAY` isolated.
-    /// Returns `Ok(false)` if the active scene is not world-partitioned.
+    /// Mount the entire source file in edit mode. No child scenes or Play Cells
+    /// are opened here. Preserve user holds across updates to the same scene.
     pub fn mount_edit_streaming_world(
         &self,
         app: &mut falx_runtime::application::Application,
         world_id: falx_runtime::foundation::WorldId,
         width: u32,
         height: u32,
-    ) -> Result<bool> {
-        let Some(mut part) = asset_ops::partition_active_scene(&self.project)? else {
-            return Ok(false);
-        };
-        part.manifest.lighting_path = self.project.settings.lighting_path;
-        part.manifest.post_process = self.project.settings.post_process;
-        app.assets.upsert_section(
-            part.manifest.persistent_section,
-            std::sync::Arc::new(part.persistent_section.clone()),
-        );
-        for (sec_uid, sec) in &part.sections {
-            app.assets
-                .upsert_section(*sec_uid, std::sync::Arc::new(sec.clone()));
+    ) -> Result<()> {
+        use falx_runtime::scene::{StreamRequest, StreamingSource};
+        let uid = self.project.active_scene;
+        let mut source = self.project.active_scene_toml()?.editor_scene()?;
+        source.lighting_path = self.project.settings.lighting_path;
+        source.post_process = self.project.settings.post_process;
+        let previous = app
+            .worlds
+            .get(&world_id)
+            .filter(|w| w.root_scene_uid() == uid);
+        let mut holds = Vec::new();
+        if let Some(world) = previous {
+            for (&id, &entity) in &world.source_id_to_entity {
+                let loads = world.stream_request_count(None, StreamRequest::LoadLevel(entity));
+                let pins = world.stream_request_count(None, StreamRequest::PinLevel(entity));
+                let keep = world.stream_request_count(None, StreamRequest::PinEntity(entity));
+                if loads > 0 || pins > 0 || keep > 0 {
+                    holds.push((id, loads, pins, keep));
+                }
+            }
         }
-        app.assets.upsert_world_manifest(
-            part.manifest_uid,
-            std::sync::Arc::new(part.manifest.clone()),
-        );
-        app.load_world_manifest_in_slot(
-            world_id,
-            part.manifest,
-            &part.persistent_section,
-            width,
-            height,
-        )?;
-        if let Some(world) = app.worlds.get_mut(&world_id)
-            && let Some(view) = world.views.first()
-        {
-            let cam = view.main_camera;
-            let _ = world
-                .ecs
-                .entity_mut(cam)
-                .insert(falx_runtime::scene::StreamingSource::default());
+        let mode = previous.and_then(|w| w.streaming_state()).map(|state| {
+            (
+                state.camera_streaming_enabled,
+                state.load_all_override,
+                state.global_radius_scale,
+                state
+                    .data_layer_name_to_id
+                    .keys()
+                    .map(|name| (name.clone(), state.is_data_layer_active(name)))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        app.load_world_in_slot(world_id, &source, width, height)?;
+        if let Some(world) = app.worlds.get_mut(&world_id) {
+            world.set_root_scene_uid(uid);
+            world.set_source_editing(true);
+            if let Some(view) = world.views.first() {
+                world
+                    .ecs
+                    .entity_mut(view.main_camera)
+                    .insert(StreamingSource::default());
+            }
+            if let Some((camera, all, radius, layers)) = mode
+                && let Some(mut state) = world.streaming_state_mut()
+            {
+                state.camera_streaming_enabled = camera;
+                state.load_all_override = all;
+                state.global_radius_scale = radius;
+                for (name, on) in layers {
+                    state.set_data_layer(&name, on);
+                }
+            }
+            for (id, loads, pins, keep) in holds {
+                if let Some(&entity) = world.source_id_to_entity.get(&id) {
+                    for _ in 0..loads {
+                        world.load_level(entity);
+                    }
+                    for _ in 0..pins {
+                        world.pin_level(entity);
+                    }
+                    for _ in 0..keep {
+                        world.pin_entity(entity);
+                    }
+                }
+            }
         }
-        Ok(true)
+        Ok(())
     }
 
     pub fn streaming_snapshot(
@@ -317,7 +396,71 @@ impl Editor {
         world_id: falx_runtime::foundation::WorldId,
     ) -> StreamingSnapshot {
         let stats = app.lifecycle.stats();
+        use falx_runtime::residency::AssetResidencyState as State;
+        use falx_runtime::scene::streaming::demand;
+        let active = app.worlds.get(&world_id);
+        // Residency is shared. Keep the operation local, but display every World
+        // holding the file so that a preview or inactive editor lease is visible.
+        let mut owners = BTreeMap::<AssetUid, Vec<String>>::new();
+        for world in app.worlds.values() {
+            for (uid, paths) in demand::describe(world) {
+                owners.entry(uid).or_default().extend(paths);
+            }
+        }
+        let op = active
+            .map(|w| demand::scene_progress(&w.ecs, &app.lifecycle))
+            .unwrap_or_default();
+        let mut files = app
+            .lifecycle
+            .entries()
+            .filter(|e| e.ref_count > 0)
+            .map(|e| {
+                let stage = match &e.state {
+                    State::CpuReady { .. } => "CPU",
+                    State::GpuReady { .. } => "GPU",
+                    State::Failed { .. } => "失败",
+                    State::Fetching { .. } => "读取中",
+                    State::Queued { .. } => "排队",
+                    State::Decoded => "解码完成",
+                    State::Evicting { .. } => "回收中",
+                    State::Unloaded => "未加载",
+                };
+                let failure = match &e.state {
+                    State::Failed { message, .. } => Some(message.clone()),
+                    _ if e.gpu_refs > 0 => e.gpu_failure.clone(),
+                    _ => None,
+                };
+                StreamingFileSnapshot {
+                    uid: e.uid.to_canonical(),
+                    kind: format!("{:?}", e.kind),
+                    stage: stage.into(),
+                    version: match &e.state {
+                        State::CpuReady { version } | State::GpuReady { version, .. } => {
+                            Some(version.to_string())
+                        }
+                        _ => None,
+                    },
+                    last_active_frame: e.last_active_frame,
+                    cpu_bytes: e.cpu_bytes,
+                    vram_bytes: e.gpu_bytes,
+                    in_operation: active.is_some_and(|w| demand::in_operation(&w.ecs, e.uid, e.kind)),
+                    target: if e.gpu_refs > 0 { "GPU" } else { "CPU" },
+                    owners: owners.remove(&e.uid).unwrap_or_default(),
+                    required: e.required,
+                    failure,
+                }
+            })
+            .collect::<Vec<_>>();
+        files.sort_by(|a, b| {
+            b.failure
+                .is_some()
+                .cmp(&a.failure.is_some())
+                .then(a.uid.cmp(&b.uid))
+        });
         let budget = StreamingBudgetSnapshot {
+            operation_total: op.total,
+            operation_ready: op.gpu_ready,
+            files,
             cpu_bytes: app.assets.total_cpu_bytes().max(stats.cpu_bytes),
             soft_cpu_bytes: app.lifecycle.budget.soft_cpu_bytes,
             hard_cpu_bytes: app.lifecycle.budget.hard_cpu_bytes,
@@ -331,26 +474,40 @@ impl Editor {
         };
         let Some(world) = app.worlds.get(&world_id) else {
             return StreamingSnapshot {
+                mesh_lods: BTreeMap::new(),
                 is_partitioned: false,
                 camera_streaming_enabled: false,
                 load_all_override: false,
                 global_radius_scale: 1.0,
                 buckets: Vec::new(),
                 data_layers: Vec::new(),
-                boxes: Vec::new(),
+                levels: Vec::new(),
+                mounted_entities: Vec::new(),
+                cells: Vec::new(),
                 groups: Vec::new(),
                 budget,
             };
         };
+        let mesh_lods = world
+            .source_id_to_entity
+            .iter()
+            .filter_map(|(&id, &entity)| {
+                let node = world.ecs.get::<falx_runtime::scene::LodCutNode>(entity)?;
+                Some((id, [node.target_lod, node.active_lod]))
+            })
+            .collect();
         let Some(state) = world.streaming_state() else {
             return StreamingSnapshot {
+                mesh_lods,
                 is_partitioned: false,
                 camera_streaming_enabled: false,
                 load_all_override: false,
                 global_radius_scale: 1.0,
                 buckets: Vec::new(),
                 data_layers: Vec::new(),
-                boxes: Vec::new(),
+                levels: Vec::new(),
+                mounted_entities: Vec::new(),
+                cells: Vec::new(),
                 groups: Vec::new(),
                 budget,
             };
@@ -366,16 +523,96 @@ impl Editor {
                 default_active: dl.default_active,
             })
             .collect();
-        let boxes = state
+        use falx_runtime::scene::{
+            LevelStatus, Name, StreamRequest, components::LevelSpec,
+            streaming::demand::RequiredAssets,
+        };
+        let mut levels = Vec::new();
+        let mut mounted_entities = Vec::new();
+        let mut hard = std::collections::HashMap::new();
+        let path = |e| {
+            world
+                .instance_path(e)
+                .map(|p| p.iter().map(u32::to_string).collect::<Vec<_>>().join("/"))
+        };
+        for cell in world.mounted_cells() {
+            let Some(owner) = cell.placement else {
+                continue;
+            };
+            let Some(root) = path(owner) else { continue };
+            let mut members = cell.source_id_to_entity.iter().collect::<Vec<_>>();
+            members.sort_by_key(|(id, _)| **id);
+            for (&id, &entity) in members {
+                let Some(name) = world.ecs.get::<Name>(entity) else {
+                    continue;
+                };
+                let parent = world
+                    .ecs
+                    .get::<Hierarchy>(entity)
+                    .and_then(|h| h.parent)
+                    .map_or_else(|| root.clone(), |p| format!("{root}/{p}"));
+                mounted_entities.push(MountedEntitySnapshot {
+                    path: format!("{root}/{id}"),
+                    parent,
+                    name: name.0.clone(),
+                    pinned: world.stream_request_count(None, StreamRequest::PinEntity(entity)) > 0,
+                });
+                if let Some(required) = world.ecs.get::<RequiredAssets>(entity) {
+                    let counts = hard.entry(owner).or_insert((0usize, 0usize));
+                    for (reference, kind) in &required.0 {
+                        counts.1 += 1;
+                        counts.0 +=
+                            usize::from(app.lifecycle.is_cpu_or_gpu_ready(reference.uid(), *kind));
+                    }
+                }
+            }
+        }
+        let all = world.source_id_to_entity.values().chain(
+            world
+                .mounted_cells()
+                .flat_map(|c| c.source_id_to_entity.values()),
+        );
+        for &entity in all {
+            let Some(level) = world.ecs.get::<LevelSpec>(entity) else {
+                continue;
+            };
+            let Some(path) = path(entity) else { continue };
+            let status = world
+                .ecs
+                .get::<LevelStatus>(entity)
+                .cloned()
+                .unwrap_or_default();
+            let (hard_ready, hard_total) = hard.get(&entity).copied().unwrap_or_default();
+            levels.push(StreamingLevelSnapshot {
+                path,
+                name: world
+                    .ecs
+                    .get::<Name>(entity)
+                    .map(|n| n.0.clone())
+                    .unwrap_or_default(),
+                scene: level.scene,
+                requested: status.requested,
+                mounted: status.mounted,
+                active: status.active,
+                loads: world.stream_request_count(None, StreamRequest::LoadLevel(entity)),
+                pins: world.stream_request_count(None, StreamRequest::PinLevel(entity)),
+                failure: status.failure,
+                hard_ready,
+                hard_total,
+            });
+        }
+        levels.sort_by(|a, b| a.path.cmp(&b.path));
+        let cells = state
             .boxes
             .iter()
-            .map(|b| StreamingBoxSnapshot {
-                section_id: b.desc.section_id.0,
+            .map(|b| StreamingCellSnapshot {
+                cell_id: b.desc.section_id.0,
                 label: b.desc.label.clone(),
                 bucket_range: b.desc.bucket_range,
                 always_loaded: b.desc.always_loaded,
                 is_manual: b.desc.is_manual,
                 status: b.status,
+                failure: b.failure.clone(),
                 manual_pin_count: b.manual_pin_count,
                 force_unloaded: b.force_unloaded,
                 last_distance: if b.last_distance.is_finite() {
@@ -409,13 +646,16 @@ impl Editor {
             })
             .unwrap_or_default();
         StreamingSnapshot {
-            is_partitioned: true,
+            mesh_lods,
+            is_partitioned: !state.manifest.persistent_section.is_nil(),
             camera_streaming_enabled: state.camera_streaming_enabled,
             load_all_override: state.load_all_override,
             global_radius_scale: state.global_radius_scale,
             buckets: state.manifest.buckets.iter().map(|b| b.max_range).collect(),
             data_layers,
-            boxes,
+            cells,
+            levels,
+            mounted_entities,
             groups,
             budget,
         }
@@ -443,7 +683,61 @@ impl Editor {
         true
     }
 
-    pub fn streaming_pin_section(
+    /// Resolve the stable placement path in the target World at command time.
+    pub fn streaming_request(
+        &self,
+        app: &mut falx_runtime::application::Application,
+        world_id: falx_runtime::foundation::WorldId,
+        path: &str,
+        action: &str,
+    ) -> bool {
+        let Some(world) = app.worlds.get_mut(&world_id) else {
+            return false;
+        };
+        if action == "retry_asset" {
+            let Ok(uid) = falx_runtime::fileloader::uid::AssetUid::parse(path) else {
+                return false;
+            };
+            let Some(kind) = app
+                .lifecycle
+                .entries()
+                .find(|e| e.uid == uid && e.ref_count > 0)
+                .map(|e| e.kind)
+            else {
+                return false;
+            };
+            app.lifecycle.retry_failed(uid, kind);
+            return true;
+        }
+        let Ok(ids) = path
+            .split('/')
+            .map(str::parse::<u32>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+        else {
+            return false;
+        };
+        if action == "retry_cell" && ids.len() == 1 {
+            return world.retry_cell(
+                falx_runtime::fileloader::cooked::CellId(ids[0]),
+                &mut app.lifecycle,
+            );
+        }
+        let Some(target) = world.resolve_instance_path(&ids) else {
+            return false;
+        };
+        match action {
+            "retry" => world.retry_level(target, &mut app.lifecycle),
+            "load" => world.load_level(target),
+            "unload" => world.unload_level(target),
+            "pin" => world.pin_level(target),
+            "unpin" => world.unpin_level(target),
+            "pin_entity" => world.pin_entity(target),
+            "unpin_entity" => world.unpin_entity(target),
+            _ => false,
+        }
+    }
+
+    pub fn streaming_pin_cell(
         &self,
         app: &mut falx_runtime::application::Application,
         world_id: falx_runtime::foundation::WorldId,
@@ -464,7 +758,7 @@ impl Editor {
         }
     }
 
-    pub fn streaming_unload_section(
+    pub fn streaming_unload_cell(
         &self,
         app: &mut falx_runtime::application::Application,
         world_id: falx_runtime::foundation::WorldId,
@@ -911,6 +1205,8 @@ impl Editor {
                 "cube" => {
                     entity.name = format!("Cube {id}");
                     entity.mesh_renderer = Some(MeshRendererToml {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: builtin_uids::cube_mesh(),
                         materials: vec![Some(builtin_uids::default_material())],
                         cast_shadow: true,
@@ -925,6 +1221,8 @@ impl Editor {
                     entity.position = [0.0, 0.0, 0.0];
                     entity.scale = [6.0, 1.0, 6.0];
                     entity.mesh_renderer = Some(MeshRendererToml {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: builtin_uids::plane_mesh(),
                         materials: vec![Some(builtin_uids::default_material())],
                         cast_shadow: false,
@@ -937,6 +1235,8 @@ impl Editor {
                 "sphere" => {
                     entity.name = format!("Sphere {id}");
                     entity.mesh_renderer = Some(MeshRendererToml {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: builtin_uids::sphere_mesh(),
                         materials: vec![Some(builtin_uids::default_material())],
                         cast_shadow: true,
@@ -962,6 +1262,8 @@ impl Editor {
                     entity.name = format!("{label} {id}");
                     entity.position = [0.0, 0.0, 0.0];
                     entity.mesh_renderer = Some(MeshRendererToml {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: uid,
                         materials: Vec::new(),
                         cast_shadow: true,
@@ -1035,8 +1337,8 @@ impl Editor {
                     entity.name = "Streaming".into();
                     entity.position = [0.0; 3];
                 }
-                "section_box" => {
-                    entity.name = format!("Section Box {id}");
+                "cell_box" | "section_box" => {
+                    entity.name = format!("CellBox {id}");
                     entity.position = [0.0; 3];
                 }
                 "empty" => {
@@ -1056,7 +1358,7 @@ impl Editor {
                     mode: SectionBoxMode::AutoPartition,
                     ..Default::default()
                 }),
-                "section_box" => row.put(SectionBoxSpec {
+                "cell_box" | "section_box" => row.put(SectionBoxSpec {
                     mode: SectionBoxMode::Manual,
                     ..Default::default()
                 }),
@@ -2094,6 +2396,17 @@ mod tests {
         };
         app.start_play_session(play_cfg, Some(entry_uid), &scene, 640, 480)
             .unwrap();
+        // The host receives the behavior request only when its owner is live in Play.
+        assert!(app.assets.get_behavior_by_uid(behavior_uid).is_none());
+        app.frame(0.2).unwrap();
+        let requests = app.drain_lifecycle_actions();
+        assert!(requests.iter().any(|action| matches!(action,
+            falx_runtime::residency::LifecycleAction::RequestLoad{uid,kind:falx_runtime::fileloader::uid::ResourceKind::Behavior,..} if *uid==behavior_uid)));
+        let behavior =
+            asset_ops::cook_requested_document(&mut editor.project, behavior_uid, CookPlatform::Pc)
+                .unwrap()
+                .unwrap();
+        app.install_streamed_asset(behavior_uid, behavior);
         app.frame(0.2).unwrap();
 
         // WORLD_PLAY moved Cube by +1.0 on X; WORLD_MAIN and Editor undo stack remain untouched!
@@ -2672,7 +2985,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_project_streams_without_raw_binaries_and_discovers_transitive_deps() {
+    fn bootstrap_and_mesh_decode_wait_for_explicit_consumers() {
         // Build a complete source project first, then strip all raw binary files (.png/.glb)
         // to simulate the backend /api/project/bootstrap payload.
         let mut full = Editor::new(DirectoryProject::new("BootstrapDemo"));
@@ -2733,7 +3046,16 @@ mod tests {
             &mut loaded_keys,
         )
         .unwrap();
-        // Native .material.toml cooks immediately; external mesh and texture are queued for remote .fcook fetch.
+        // Opening the document must not traverse references. An explicit preview still can.
+        assert!(native_delta.is_empty());
+        assert!(pending_remote.is_empty());
+        let (native_delta, pending_remote) = asset_ops::cook_closure_streaming(
+            &mut boot_proj,
+            &[mat_uid, model_uid],
+            CookPlatform::Web,
+            &mut loaded_keys,
+        )
+        .unwrap();
         assert!(native_delta.contains_key(&mat_uid));
         assert!(pending_remote.contains(&model_uid));
         assert!(pending_remote.contains(&tex_uid));
@@ -2782,7 +3104,7 @@ mod tests {
             assert_eq!(pending, if evicted { vec![tex_uid] } else { vec![] });
         }
 
-        // Applying streamed cooked mesh bytes via decode_auto discovers its embedded material dep.
+        // Decoding a mesh is also valid for CPU-only sampling. Only explicit consumers expand dependencies.
         let (decoded, new_deps) = asset_ops::decode_cooked_asset_for_project(
             &boot_proj,
             model_uid,
@@ -2791,9 +3113,11 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(decoded, CookedAsset::Mesh(_)));
+        assert!(new_deps.is_empty());
+        let new_deps = decoded.dependencies();
         assert!(
             !new_deps.is_empty(),
-            "decoded mesh must surface its un-resident default material dependency"
+            "the mesh must retain its package references"
         );
 
         // Incremental cook_new_deps_streaming discovers only dependencies of `new_deps` without
@@ -3110,16 +3434,14 @@ mod tests {
         use falx_runtime::fileloader::world_format::{LodMetric, WorldPartitionSettings};
         use falx_runtime::foundation::WorldId;
         use falx_runtime::gameplay::{PlayConfig, WORLD_PLAY};
-        use falx_runtime::residency::GpuResidencyEvent;
         use falx_runtime::scene::components::{
-            DataLayersSpec, LevelRefSpec, LodLevelSpec, LodSpec, SectionBoxMode, SectionBoxSpec,
+            LevelRefSpec, LodLevelSpec, LodSpec, SectionBoxMode, SectionBoxSpec,
         };
-        use falx_runtime::scene::{GroupResidencyTable, SectionBoxStatus};
 
         let mut editor = Editor::new(DirectoryProject::new("StreamEditTest"));
         let pers_id = editor.add_entity("persistent_section", None, None).unwrap();
         let stream_id = editor.add_entity("streaming_section", None, None).unwrap();
-        let manual_id = editor.add_entity("section_box", None, None).unwrap();
+        let manual_id = editor.add_entity("cell_box", None, None).unwrap();
         {
             let sc = editor.project.active_scene_toml().unwrap();
             assert_eq!(
@@ -3160,9 +3482,8 @@ mod tests {
         let sub_uid = editor.create_scene("scenes/sublevels", "outpost").unwrap();
         let sub_path = editor.project.registry.get(sub_uid).unwrap().source_file.clone();
 
-        // Populate lightless LevelRef sub-scene with a 200m tower entity belonging to HLOD group 20.
+        // A lightless child Level with its own file and stable local IDs.
         let tower_mesh = AssetUid::deterministic("edit.stream", "tower_mesh");
-        let proxy_mesh = AssetUid::deterministic("edit.stream", "outpost_proxy");
         let far_prop_mesh = AssetUid::deterministic("edit.stream", "far_prop");
         {
             let mut sub_doc = Document::new("scene", sub_uid, "Outpost".into());
@@ -3180,7 +3501,6 @@ mod tests {
                     materials: vec![None],
                     threshold: 200.0,
                 }],
-                parent_group: Some(20),
                 ..LodSpec::default()
             });
             sub_doc.entities.push(r);
@@ -3193,7 +3513,7 @@ mod tests {
         let original_sub_bytes = editor.project.files[&sub_path].clone();
 
         // Enable [world_partition] on main scene, add a far auto-bucket prop at x=500,
-        // an HLOD0 representative for group 20 at x=400, and a falx.level_ref at x=400 under Streaming.
+        // and a Level placement at x=400 under Streaming.
         let mut main_scene = editor.project.active_scene_toml().unwrap();
         main_scene.world_partition = Some(WorldPartitionSettings {
             enabled: true,
@@ -3218,30 +3538,23 @@ mod tests {
             ..LodSpec::default()
         });
 
-        let mut outpost_hlod = Record::new(next_base + 1);
-        outpost_hlod.put(DisplayName { value: "OutpostHLOD0".into() });
-        outpost_hlod.put(Hierarchy { parent: Some(stream_id), order: 1 });
-        outpost_hlod.put(Pose { translation: [400.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
-        outpost_hlod.put(Visible { value: true });
-        outpost_hlod.put(LodSpec {
-            metric: LodMetric::Distance,
-            lod_range: 800.0,
-            levels: vec![LodLevelSpec {
-                mesh: proxy_mesh,
-                materials: vec![None],
-                threshold: 800.0,
-            }],
-            represents_group: Some(20),
-            split_threshold: Some(200.0),
-            bounds_override: Some(([400.0, 0.0, 0.0], 20.0)),
-            ..LodSpec::default()
-        });
-        outpost_hlod.put(DataLayersSpec { layers: vec!["outpost".into()] });
-
         let mut level_ref = Record::new(next_base + 2);
-        level_ref.put(DisplayName { value: "OutpostRef".into() });
-        level_ref.put(Hierarchy { parent: Some(stream_id), order: 2 });
-        level_ref.put(Pose { translation: [400.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        level_ref.put(LodSpec {
+            lod_range: 200.,
+            ..Default::default()
+        });
+        level_ref.put(DisplayName {
+            value: "OutpostRef".into(),
+        });
+        level_ref.put(Hierarchy {
+            parent: Some(stream_id),
+            order: 2,
+        });
+        level_ref.put(Pose {
+            translation: [400.0, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        });
         level_ref.put(Visible { value: true });
         level_ref.put(LevelRefSpec {
             scene: sub_uid,
@@ -3249,7 +3562,6 @@ mod tests {
         });
 
         main_scene.entities.push(far_prop);
-        main_scene.entities.push(outpost_hlod);
         main_scene.entities.push(level_ref);
         let main_path = editor.project.active_scene_path().unwrap();
         let main_bytes = main_scene.to_toml_bytes().unwrap();
@@ -3261,7 +3573,7 @@ mod tests {
         editor.project.set_file(main_path.clone(), editor.project.files[&main_path].clone());
         editor.acknowledge_save();
 
-        // Mount edit-mode partitioned world on WORLD_MAIN and isolated Play world on WORLD_PLAY.
+        // The edit World mounts the source. The game World keeps independent ownership.
         let mut app = Application::default();
         editor
             .mount_edit_streaming_world(&mut app, WorldId(1), 640, 480)
@@ -3280,74 +3592,45 @@ mod tests {
         .unwrap();
         app.set_active_world(WorldId(1)).unwrap();
 
-        // At origin (0,0,0): Outpost 256m detail SectionBox (x=400) is Unloaded while its 1024m HLOD0 box loads!
         app.set_camera(CameraPose {
             eye: [0.0, 5.0, 0.0],
             look_at: [400.0, 0.0, 0.0],
             fov_y: 0.8,
             near: 0.1,
-            far: 2000.0,
+            far: 2000.,
         })
         .unwrap();
         app.frame(0.016).unwrap();
-        app.apply_gpu_residency_events([
-            GpuResidencyEvent::Ready {
-                uid: proxy_mesh,
-                kind: ResourceKind::Mesh,
-                version: 1,
-                vram_bytes: 16_000,
-            },
-            GpuResidencyEvent::Ready {
-                uid: tower_mesh,
-                kind: ResourceKind::Mesh,
-                version: 1,
-                vram_bytes: 64_000,
-            },
-        ]);
+        let world = &app.worlds[&WorldId(1)];
+        assert_eq!(world.source_id_to_entity.len(), main_scene.entities.len());
+        assert!(world.source_id_to_entity.contains_key(&next_base));
+        assert!(editor.streaming_snapshot(&app, WorldId(1)).cells.is_empty());
+        assert!(app.lifecycle.entry(sub_uid, ResourceKind::Scene).is_none());
+        let path = (next_base + 2).to_string();
+        assert!(editor.streaming_request(&mut app, WorldId(1), &path, "pin"));
         app.frame(0.016).unwrap();
-
-        let snap_far = editor.streaming_snapshot(&app, WorldId(1));
-        assert!(snap_far.is_partitioned);
-        let detail_section_id = snap_far
-            .boxes
-            .iter()
-            .find(|b| !b.is_manual && (b.bucket_range - 256.0).abs() < 1e-3)
-            .expect("outpost 256m detail box")
-            .section_id;
-        assert_eq!(
-            snap_far
-                .boxes
-                .iter()
-                .find(|b| b.section_id == detail_section_id)
-                .unwrap()
-                .status,
-            SectionBoxStatus::Unloaded
-        );
-        assert!(
-            !app.worlds[&WORLD_PLAY]
-                .ecs
-                .contains_resource::<GroupResidencyTable>(),
-            "WORLD_PLAY must stay isolated from WORLD_MAIN edit-mode streaming"
-        );
-
-        // Manual Pin of distant detail SectionBox forces it to load AND flips HLOD group 20 is_split = true!
-        editor.streaming_pin_section(&mut app, WorldId(1), detail_section_id, true);
-        app.frame(0.016).unwrap();
-        app.frame(0.016).unwrap();
-        let snap_pinned = editor.streaming_snapshot(&app, WorldId(1));
-        let detail_pinned = snap_pinned
-            .boxes
-            .iter()
-            .find(|b| b.section_id == detail_section_id)
+        assert!(app.lifecycle.entry(sub_uid, ResourceKind::Scene).is_some());
+        assert_eq!(app.worlds[&WORLD_PLAY].mounted_cells().count(), 0);
+        let sub = SceneToml::parse(&sub_path, &original_sub_bytes)
+            .unwrap()
+            .editor_scene()
             .unwrap();
-        assert_eq!(detail_pinned.status, SectionBoxStatus::Pinned);
+        app.assets.upsert_scene(sub_uid, std::sync::Arc::new(sub));
+        app.frame(0.016).unwrap();
         assert!(
-            snap_pinned.groups.iter().any(|g| g.group_id == 20 && g.is_split),
-            "pinning detail SectionBox must cause distant HLOD to yield (is_split = true)"
+            app.worlds[&WorldId(1)]
+                .resolve_instance_path(&[next_base + 2, 1])
+                .is_some()
         );
-
-        // Safe-save invariant: edit a loaded entity in main scene while FarAutoProp & LevelRef are unloaded;
-        // saving MUST preserve 100% of unloaded LevelRef file and un-streamed auto-bucket entities untouched!
+        assert!(
+            app.worlds[&WORLD_PLAY]
+                .resolve_instance_path(&[next_base + 2, 1])
+                .is_none()
+        );
+        assert!(editor.streaming_request(&mut app, WorldId(1), &path, "unpin"));
+        app.frame(0.016).unwrap();
+        assert_eq!(app.worlds[&WorldId(1)].mounted_cells().count(), 0);
+        // Saving the main file does not touch an unloaded Level.
         editor.rename_entity(4, "EditedCube".into()).unwrap();
         let pending = editor.pending_file_sync();
         assert!(pending.writes.contains(&main_path));

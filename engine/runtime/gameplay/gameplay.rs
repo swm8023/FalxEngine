@@ -711,6 +711,72 @@ mod tests {
     }
 
     #[test]
+    fn an_unavailable_page_does_not_block_a_sibling_behavior() {
+        use crate::fileloader::uid::ResourceKind;
+        use crate::scene::components::{Behaviors, Binding, UiDocument};
+        struct Ready;
+        impl GameplayHost for Ready {
+            fn on_start(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
+                ctx.instance.set("started", V::Bool(true));
+                Ok(())
+            }
+        }
+        let page = AssetUid::deterministic("game", "pending");
+        let ready = AssetUid::deterministic("game", "ready");
+        let later = AssetUid::deterministic("game", "later");
+        let mut scene = make_basic_scene("partial", None, None);
+        scene.entities[0].put(UiDocument { asset: page });
+        for (row, behavior) in scene.entities.iter_mut().zip([later, ready]) {
+            row.put(Behaviors {
+                bindings: vec![Binding {
+                    behavior,
+                    key: 1,
+                    enabled: true,
+                    overrides: Default::default(),
+                }],
+            });
+        }
+        let mut app = Application::default();
+        app.assets.upsert_behavior(
+            ready,
+            Arc::new(BehaviorAsset::from_rust("ready", "").unwrap()),
+        );
+        app.start_play_session(
+            PlayConfig {
+                world_id: WORLD_PLAY,
+                factory: Some(|_| Some(Box::new(Ready))),
+                ..Default::default()
+            },
+            None,
+            &scene,
+            640,
+            480,
+        )
+        .unwrap();
+        app.game(0.016).unwrap();
+        assert_eq!(
+            app.play_session().unwrap().instance.get("started"),
+            Some(&V::Bool(true))
+        );
+        assert_eq!(
+            app.lifecycle
+                .entry(page, ResourceKind::UiLayout)
+                .unwrap()
+                .ref_count,
+            1
+        );
+        assert_eq!(
+            app.lifecycle
+                .entry(later, ResourceKind::Behavior)
+                .unwrap()
+                .ref_count,
+            1
+        );
+        app.stop_play_session(None);
+        assert_eq!(app.lifecycle.stats().active_leases, 0);
+    }
+
+    #[test]
     fn load_scene_switches_maps_bumps_world_instance_and_preserves_game_instance() {
         let mut app = Application::default();
         let title_behavior = AssetUid::deterministic("test", "/gameplay/title.rs");

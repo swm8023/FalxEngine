@@ -10,8 +10,9 @@ use crate::foundation::{Result, WorldId};
 use crate::gameplay::components::GameplayValue;
 use crate::residency::AssetLifecycleManager;
 use crate::scene::{
-    AssetStore, SectionMembership, World,
+    AssetStore, World,
     components::{Behaviors, Binding, UiDocument, registry},
+    streaming::demand::{PlayDemands, active},
 };
 use crate::ui::{UiDrawList, UiEvent, mount_ui_layout, unmount_ui_layout};
 use std::collections::BTreeMap;
@@ -189,10 +190,8 @@ pub(super) fn local_entity(w: &World, owner: Option<Entity>, id: u32) -> Option<
             .get(&(page.0, id))
             .copied();
     }
-    if let Some(section) = owner.and_then(|e| w.ecs.get::<SectionMembership>(e))
-        && let Some(e) = w.entity_for_source_id(section.0, id)
-    {
-        return Some(e);
+    if let Some(e) = owner {
+        return w.resolve_file_entity(e, id);
     }
     w.source_id_to_entity.get(&id).copied()
 }
@@ -233,13 +232,12 @@ pub struct PlaySession {
     pub status: PlayStatus,
     pub instance: GameInstance,
     pub active_scene_uid: Option<AssetUid>,
-    order: Vec<u32>,
+    explicit_pages: std::collections::BTreeSet<AssetUid>,
     instances: Vec<Instance>,
     mounts: BTreeMap<Entity, Mount>,
     has_bindings: bool,
-    waiting_seconds: f32,
     pending_scene_switch: Option<AssetUid>,
-    scene_stream_requested: Option<AssetUid>,
+
     stop_requested: bool,
     pub logs: Vec<String>,
     pub errors: Vec<String>,
@@ -253,13 +251,12 @@ impl PlaySession {
             status: PlayStatus::Running,
             instance: GameInstance::default(),
             active_scene_uid: None,
-            order: vec![],
+            explicit_pages: Default::default(),
             instances: vec![],
             mounts: BTreeMap::new(),
             has_bindings: false,
-            waiting_seconds: 0.0,
             pending_scene_switch: None,
-            scene_stream_requested: None,
+
             stop_requested: false,
             logs: Vec::new(),
             errors: Vec::new(),
@@ -274,16 +271,11 @@ impl PlaySession {
 
     /// Binds behavior instances and entity order from a record list (used by both legacy scenes
     /// and partitioned world persistent `Section 0`).
-    pub fn bind_entities(
-        &mut self,
-        scene_uid: Option<AssetUid>,
-        entities: &[Record],
-    ) {
+    pub fn bind_entities(&mut self, scene_uid: Option<AssetUid>, entities: &[Record]) {
         self.active_scene_uid = scene_uid;
         self.mounts.clear();
         self.instances.clear();
-        self.waiting_seconds = 0.;
-        self.order = entities.iter().map(|r| r.id).collect();
+        self.explicit_pages.clear();
         self.has_bindings = entities.iter().any(|r| {
             r.read::<Behaviors>()
                 .ok()
@@ -291,7 +283,6 @@ impl PlaySession {
                 .is_some_and(|b| b.bindings.iter().any(|b| b.enabled))
         });
         self.pending_scene_switch = None;
-        self.scene_stream_requested = None;
     }
     pub fn set_rust_host(&mut self, host: Box<dyn GameplayHost>) {
         self.instances.push(Instance {
@@ -343,11 +334,6 @@ impl PlaySession {
         self.pending_scene_switch
     }
 
-    /// Returns a scene UID that needs async streaming into `AssetStore` before switching maps.
-    pub fn take_scene_stream_request(&mut self) -> Option<AssetUid> {
-        self.scene_stream_requested.take()
-    }
-
     pub fn drain_logs(&mut self) -> Vec<String> {
         std::mem::take(&mut self.logs)
     }
@@ -366,12 +352,24 @@ impl PlaySession {
         if !self.is_running() {
             return;
         }
+        world.ecs.init_resource::<PlayDemands>();
+        for uid in self.explicit_pages.clone() {
+            if let Some((_, layout)) = assets.get_ui_layout_by_uid(uid) {
+                let mut page = (*layout).clone();
+                page.default_font = page.default_font.or(self.config.default_font);
+                if let Err(err) = mount_ui_layout(&mut world.ecs, uid, &page) {
+                    self.record_error("ui_mount", err.0);
+                }
+                self.explicit_pages.remove(&uid);
+            }
+        }
         let mut stale = Vec::new();
         for (&e, m) in &self.mounts {
             if world
                 .ecs
                 .get::<UiDocument>(e)
                 .is_none_or(|ui| ui.asset != m.asset)
+                || !active(&world.ecs, e)
             {
                 stale.push(e)
             }
@@ -381,21 +379,23 @@ impl PlaySession {
             self.stop_page(world, assets, lifecycle, m.instance);
             unmount_ui_layout(&mut world.ecs, m.instance);
         }
-        for &id in &self.order {
-            let Some(&owner) = world.source_id_to_entity.get(&id) else {
-                continue;
-            };
-            let Some(doc) = world.ecs.get::<UiDocument>(owner) else {
-                continue;
-            };
-            if self.mounts.contains_key(&owner) {
-                continue;
-            }
-            let asset = doc.asset;
+        let mut pages = world
+            .ecs
+            .query::<(Entity, &UiDocument)>()
+            .iter(&world.ecs)
+            .filter(|(owner, _)| active(&world.ecs, *owner) && !self.mounts.contains_key(owner))
+            .map(|(owner, doc)| (owner, doc.asset))
+            .collect::<Vec<_>>();
+        pages.sort_unstable_by_key(|(e, _)| *e);
+        for (owner, asset) in pages {
             let Some((_, layout)) = assets.get_ui_layout_by_uid(asset) else {
-                return;
+                continue;
             };
-            let instance = AssetUid::deterministic("falx.ui.instance", &format!("{}:{id}", asset));
+            let id = owner.to_bits();
+            let instance = AssetUid::deterministic(
+                "falx.ui.instance",
+                &format!("{}:{asset}:{id}", world.instance_id.0),
+            );
             let mut page = (*layout).clone();
             page.default_font = page.default_font.or(self.config.default_font);
             if let Err(err) = mount_ui_layout(&mut world.ecs, instance, &page) {
@@ -471,12 +471,15 @@ impl PlaySession {
                 }
             }
         };
-        for id in &self.order {
-            if let Some(&entity) = w.source_id_to_entity.get(id)
-                && let Some(list) = w.ecs.get::<Behaviors>(entity)
-            {
-                add(entity, list);
-            }
+        let mut entities = w
+            .ecs
+            .query::<(Entity, &Behaviors, Option<&UiInstance>)>()
+            .iter(&w.ecs)
+            .filter(|(e, _, ui)| ui.is_none() && active(&w.ecs, *e))
+            .collect::<Vec<_>>();
+        entities.sort_by_key(|(e, _, _)| *e);
+        for (entity, list, _) in entities {
+            add(entity, list);
         }
         let mut ui = w
             .ecs
@@ -566,39 +569,30 @@ impl PlaySession {
                 self.invoke(&mut item, Hook::Stop, w, a, lifecycle);
             }
         }
-        // Streaming may span frames. Do not call a behavior before its referenced UI has a layout.
-        let missing = self
-            .order
-            .iter()
-            .filter_map(|id| w.source_id_to_entity.get(id))
-            .find_map(|e| {
-                w.ecs
-                    .get::<UiDocument>(*e)
-                    .filter(|_| !self.mounts.contains_key(e))
-                    .map(|ui| ui.asset)
-            })
-            .or_else(|| {
-                desired
-                    .iter()
-                    .find(|(_, b)| a.get_behavior_by_uid(b.behavior).is_none())
-                    .map(|(_, b)| b.behavior)
-            });
-        if let Some(uid) = missing {
-            self.waiting_seconds += dt.max(0.);
-            if self.waiting_seconds > 30.0 {
-                self.fault("load", format!("required asset {uid} failed to load"));
-            }
-            active.extend(old);
-            self.instances = active;
-            return;
-        }
-        self.waiting_seconds = 0.;
+        // Each binding waits only on its own file and referenced pages.
+        self.has_bindings = !desired.is_empty();
         for (e, b) in desired {
             if let Some(i) = old.iter().position(|x| x.matches(e, &b)) {
                 active.push(old.remove(i));
                 continue;
             }
-            let (_, behavior) = a.get_behavior_by_uid(b.behavior).unwrap();
+            let Some((_, behavior)) = a.get_behavior_by_uid(b.behavior) else {
+                continue;
+            };
+            if w.ecs.get::<UiDocument>(e).is_some() && !self.mounts.contains_key(&e) {
+                continue;
+            }
+            if let Ok(props) = properties::resolve_fields(&behavior.properties, &b.overrides)
+                && props.values().any(|value| {
+                    value["component"] == "falx.ui_document"
+                        && value["entity"]
+                            .as_u64()
+                            .and_then(|id| local_entity(w, Some(e), id as u32))
+                            .is_none_or(|target| !self.mounts.contains_key(&target))
+                })
+            {
+                continue;
+            }
             let key = b.key;
             match self.prepare(w, &behavior, e, b) {
                 Ok(item) => active.push(item),
@@ -660,6 +654,10 @@ impl PlaySession {
             match cmd {
                 DeferredGameplayCmd::MountUi(target) => {
                     if let Some(uid) = self.config.resolve_ui(&target) {
+                        world.ecs.init_resource::<PlayDemands>();
+                        if !world.ecs.resource_mut::<PlayDemands>().pages.insert(uid) {
+                            continue;
+                        }
                         if let Some((_, layout)) = assets.get_ui_layout_by_uid(uid) {
                             let mut effective = (*layout).clone();
                             if effective.default_font.is_none() {
@@ -669,10 +667,7 @@ impl PlaySession {
                                 self.record_error("ui_mount", err.0);
                             }
                         } else {
-                            self.record_error(
-                                "ui_mount",
-                                format!("UI layout '{target}' ({uid}) is not loaded in AssetStore"),
-                            );
+                            self.explicit_pages.insert(uid);
                         }
                     } else {
                         self.record_error("ui_mount", format!("unknown UI layout '{target}'"));
@@ -680,15 +675,16 @@ impl PlaySession {
                 }
                 DeferredGameplayCmd::UnmountUi(target) => {
                     if let Some(uid) = self.config.resolve_ui(&target) {
+                        self.explicit_pages.remove(&uid);
+                        if let Some(mut play) = world.ecs.get_resource_mut::<PlayDemands>() {
+                            play.pages.remove(&uid);
+                        }
                         unmount_ui_layout(&mut world.ecs, uid);
                     }
                 }
                 DeferredGameplayCmd::LoadScene(target) => {
                     if let Some(uid) = self.config.resolve_scene(&target) {
                         self.pending_scene_switch = Some(uid);
-                        if assets.get_scene_by_uid(uid).is_none() {
-                            self.scene_stream_requested = Some(uid);
-                        }
                     } else {
                         self.record_error("load_scene", format!("unknown scene '{target}'"));
                     }

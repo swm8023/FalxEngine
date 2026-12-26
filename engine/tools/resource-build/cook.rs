@@ -32,7 +32,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // v9: Rust behavior metadata replaces executable source assets.
 // v10: Shader & Material 2.0 (FLXSHD02 / FLXMAT02) with material inheritance graph resolution.
 // v11: FLXSHD02 v4 enum keyword reflection, converged StandardLit keywords, and 3-bit Stencil Deferred.
-pub const COOKER_VERSION: u32 = 11;
+// v12: mesh material-slot tables and per-LOD assignments.
+pub const COOKER_VERSION: u32 = 12;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 
@@ -126,6 +127,16 @@ pub fn cache_index_rel_path(platform: CookPlatform) -> String {
     format!(".falx/cache/{}/index.json", platform.as_str())
 }
 
+// A change in slot inference affects imported geometry only. Leave cached
+// textures, animation clips and materials from the same GLB untouched.
+fn imported_rule_hash(kind: ResourceKind, rule: String) -> String {
+    if kind == ResourceKind::Mesh {
+        format!("mesh-slots2:{rule}")
+    } else {
+        rule
+    }
+}
+
 /// Computes the effective platform rule hash for `record` from a `WorkspaceStore`.
 pub fn record_rule_hash(
     store: &dyn WorkspaceStore,
@@ -135,7 +146,10 @@ pub fn record_rule_hash(
     if let Some(meta_path) = &record.meta_file {
         let meta_bytes = store.read_file(meta_path)?;
         let meta = AssetMeta::parse(meta_path, &meta_bytes)?;
-        Ok(meta.rule_hash_with_settings(platform, &TextureSettings::load(store)?))
+        Ok(imported_rule_hash(
+            record.kind,
+            meta.rule_hash_with_settings(platform, &TextureSettings::load(store)?),
+        ))
     } else if record.kind == ResourceKind::Material && !record.is_builtin {
         let graph = MaterialInheritanceGraph::from_store(store)?;
         Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
@@ -167,6 +181,16 @@ pub fn cook_record_uncached(
     cook_record_with_bytes(record, &src_bytes, platform, &settings, &|p| {
         store.read_file(p)
     })
+}
+
+/// A missing slot on a multi-part mesh is positional. Giving every unknown
+/// range the same name would make an edit to one part affect all of them.
+fn inferred_slot(source: Option<AssetUid>, single_part: bool) -> String {
+    match source.filter(|uid| !uid.is_nil()) {
+        Some(id) => id.to_string(),
+        None if single_part => "main".to_owned(),
+        None => String::new(),
+    }
 }
 
 fn cook_record_with_bytes(
@@ -267,11 +291,28 @@ fn cook_record_with_bytes(
                         ))
                     })?;
                     let mut mesh = mesh_entry.mesh.clone();
+                    let single_part = mesh.submeshes.len() == 1;
                     for (slot_idx, submesh) in mesh.submeshes.iter_mut().enumerate() {
+                        if submesh.slot_id.is_empty() {
+                            // Identify the original material, never the selected variant,
+                            // an extracted replacement, the mesh name or a geometry index.
+                            let source = mesh_entry.material_slots[slot_idx]
+                                .and_then(|i| {
+                                    model_meta.sub_assets.iter().find(|s| {
+                                        s.kind == ResourceKind::Material
+                                            && s.source_index == i as u32
+                                    })
+                                })
+                                .map(|s| s.uid);
+                            submesh.slot_id = inferred_slot(source, single_part);
+                        }
                         let slot_key = format!("{}:{}", mesh_entry.name, slot_idx);
-                        if let Some(&overridden) = model_meta
-                            .material_overrides
-                            .get(&slot_key)
+                        let logical_key = (!submesh.slot_id.is_empty())
+                            .then(|| format!("slot:{}", submesh.slot_id));
+                        if let Some(&overridden) = logical_key
+                            .as_ref()
+                            .and_then(|key| model_meta.material_overrides.get(key))
+                            .or_else(|| model_meta.material_overrides.get(&slot_key))
                             .or_else(|| model_meta.material_overrides.get(&submesh.name))
                         {
                             submesh.default_material = Some(overridden);
@@ -469,18 +510,11 @@ impl<'a> DiskCooker<'a> {
                     queue.push(dep);
                 }
             }
-            // If this is a partitioned world scene, also emit its FLXWLD01 WorldManifest and
-            // FLXSEC01 SectionAssets into the closure and disk cache.
-            if let Some(rec) = self.registry.get(uid)
-                && rec.kind == ResourceKind::Scene
-                && !rec.is_builtin
-                && let Ok(src_bytes) = self.store.read_file(&rec.source_file)
-                && let Ok(scene_toml) = SceneToml::parse(&rec.source_file, &src_bytes)
-                && let Some(part) = crate::partition::partition_scene_document(
-                    &scene_toml.0,
-                    self.registry,
-                    &|p| self.store.read_file(p),
-                )?
+            // Partition the exact resolved scene snapshot used for this package.
+            // Other scenes join the export queue via dependencies, never during partition.
+            if let CookedAsset::Scene(scene) = &cooked
+                && let Some(part) =
+                    crate::partition::partition_scene_asset(uid, scene, self.registry)?
             {
                 let mut persist = |asset_uid: AssetUid, mut asset: CookedAsset| -> Result<()> {
                     resolve_bindings(&mut asset, self.registry, &|path| {
@@ -546,8 +580,11 @@ impl<'a> LazyCooker<'a> {
                 .files
                 .get(meta_path)
                 .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
-            Ok(AssetMeta::parse(meta_path, meta_bytes)?
-                .rule_hash_with_settings(platform, &self.texture_settings()?))
+            Ok(imported_rule_hash(
+                record.kind,
+                AssetMeta::parse(meta_path, meta_bytes)?
+                    .rule_hash_with_settings(platform, &self.texture_settings()?),
+            ))
         } else if record.kind == ResourceKind::Material && !record.is_builtin {
             let graph = MaterialInheritanceGraph::from_files(self.files)?;
             Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
@@ -668,21 +705,9 @@ impl<'a> LazyCooker<'a> {
                     queue.push(dep);
                 }
             }
-            if let Some(rec) = self.registry.get(uid)
-                && rec.kind == ResourceKind::Scene
-                && !rec.is_builtin
-                && let Some(src_bytes) = self.files.get(&rec.source_file).cloned()
-                && let Ok(scene_toml) = SceneToml::parse(&rec.source_file, &src_bytes)
-                && let Some(part) = crate::partition::partition_scene_document(
-                    &scene_toml.0,
-                    self.registry,
-                    &|p| {
-                        self.files
-                            .get(p)
-                            .cloned()
-                            .ok_or_else(|| Error(format!("missing workspace file {p}")))
-                    },
-                )?
+            if let CookedAsset::Scene(scene) = &cooked
+                && let Some(part) =
+                    crate::partition::partition_scene_asset(uid, scene, self.registry)?
             {
                 let mut persist = |asset_uid: AssetUid, mut asset: CookedAsset| -> Result<()> {
                     resolve_bindings(&mut asset, self.registry, &|path| {
@@ -864,6 +889,39 @@ mod tests {
     use falx_runtime::fileloader::cooked::CookedPixelFormat;
     use std::fs;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn anonymous_mesh_ranges_stay_positional_while_known_slots_share_overrides() {
+        use falx_runtime::fileloader::cooked::{MaterialOverride, MeshAsset};
+        let body = AssetUid::deterministic("material", "body");
+        let visor = AssetUid::deterministic("material", "visor");
+        let paint = AssetUid::deterministic("material", "paint");
+        let mut mesh = builtin_plane_mesh();
+        let part = mesh.submeshes[0].clone();
+        mesh.submeshes = [None, None, Some(body), Some(body)]
+            .into_iter()
+            .map(|source| {
+                let mut sub = part.clone();
+                sub.slot_id = inferred_slot(source, false);
+                sub
+            })
+            .collect();
+        let decoded = MeshAsset::decode(&mesh.encode().unwrap()).unwrap();
+        assert!(decoded.submeshes[..2].iter().all(|s| s.slot_id.is_empty()));
+        assert_eq!(inferred_slot(None, true), "main");
+        let changes = ["main".to_owned(), body.to_string()].map(|slot| MaterialOverride {
+            slot,
+            material: paint,
+            lod: None,
+        });
+        assert_eq!(
+            decoded.resolved_materials(&[Some(body), Some(visor)], &changes, &[], 0),
+            vec![Some(body), Some(visor), Some(paint), Some(paint)]
+        );
+        assert_ne!(imported_rule_hash(ResourceKind::Mesh, "v".into()), "v");
+        assert_eq!(imported_rule_hash(ResourceKind::Material, "v".into()), "v");
+        assert_eq!(imported_rule_hash(ResourceKind::Texture, "v".into()), "v");
+    }
 
     fn make_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
         let mut buf = Vec::new();

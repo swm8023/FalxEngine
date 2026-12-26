@@ -12,7 +12,7 @@ use falx_runtime::{
             WorldPartitionSettings,
         },
     },
-    foundation::{Error, Result, Transform},
+    foundation::{Result, Transform},
     scene::{
         components::{DataLayersSpec, Hierarchy, LightSpec, LodSpec, Pose},
         streaming::partition_math::{
@@ -97,35 +97,26 @@ fn collect_unit_layers(unit: &CollectedUnit) -> Result<BTreeSet<String>> {
     Ok(set)
 }
 
-/// Remaps records from one or more `CollectedUnit`s into dense `1..=N` section entity IDs,
-/// preserving cross-entity references between sibling units originating from the same document instance.
-fn remap_units_into_records(units: &[CollectedUnit]) -> Result<Vec<Record>> {
-    let mut by_instance: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
-    let mut next_id = 1u32;
-    for unit in units {
-        let map = by_instance.entry(unit.source_instance).or_default();
-        for rec in &unit.records {
-            if let std::collections::btree_map::Entry::Vacant(e) = map.entry(rec.id) {
-                e.insert(next_id);
-                next_id = next_id
-                    .checked_add(1)
-                    .ok_or_else(|| Error("section entity id overflow".into()))?;
-            }
-        }
-    }
-
+/// Each Cell comes from one source file. Preserve its persistent IDs unchanged,
+/// including IDs referenced by other Cells and scripts.
+fn units_into_records(units: &[CollectedUnit]) -> Result<Vec<Record>> {
     let mut out = Vec::new();
     let mut root_order = 0u32;
     for unit in units {
-        let id_map = &by_instance[&unit.source_instance];
         for rec in &unit.records {
             let mut cloned = rec.clone();
-            cloned.remap(id_map);
             let mut h = cloned.require::<Hierarchy>()?;
             if h.parent.is_none() {
                 h.order = root_order;
                 root_order += 1;
                 cloned.put(h);
+                // Domain markers disappear at partition time. Keep their layer
+                // gates on the file root, including always-resident content.
+                if !unit.inherited_layers.is_empty() {
+                    cloned.put(DataLayersSpec {
+                        layers: unit.inherited_layers.iter().cloned().collect(),
+                    });
+                }
             }
             out.push(cloned);
         }
@@ -158,10 +149,7 @@ fn build_section_asset_summary(
         };
         if matches!(
             kind,
-            ResourceKind::Mesh
-                | ResourceKind::Texture
-                | ResourceKind::Ibl
-                | ResourceKind::Material
+            ResourceKind::Mesh | ResourceKind::Texture | ResourceKind::Ibl | ResourceKind::Material
         ) {
             est_gpu = est_gpu.saturating_add(est);
         }
@@ -271,8 +259,7 @@ pub fn bucket_units_into_sections(
                     settings.spatial_axes,
                 );
                 let layer_names = collect_unit_layers(&unit)?;
-                let mut layer_ids: Vec<u16> =
-                    layer_names.iter().map(|n| ensure_layer(n)).collect();
+                let mut layer_ids: Vec<u16> = layer_names.iter().map(|n| ensure_layer(n)).collect();
                 layer_ids.sort_unstable();
                 layer_ids.dedup();
 
@@ -295,10 +282,12 @@ pub fn bucket_units_into_sections(
     }
 
     // Build Persistent Section 0.
-    let persistent_entities = remap_units_into_records(&persistent_units)?;
+    let persistent_entities = units_into_records(&persistent_units)?;
     let (persistent_summary, _) = build_section_asset_summary(&persistent_entities, registry);
-    let persistent_uid =
-        AssetUid::deterministic("falx.section", &format!("{}:sec0", world_uid.to_canonical()));
+    let persistent_uid = AssetUid::deterministic(
+        "falx.section",
+        &format!("{}:sec0", world_uid.to_canonical()),
+    );
     let persistent_section = SectionAsset {
         section_id: SectionId::PERSISTENT,
         name: format!("{world_name}_persistent"),
@@ -330,7 +319,7 @@ pub fn bucket_units_into_sections(
             None => ([-1.0; 3], [1.0; 3]),
         };
 
-        let entities = remap_units_into_records(&acc.units)?;
+        let entities = units_into_records(&acc.units)?;
         let (summary, est_gpu) = build_section_asset_summary(&entities, registry);
         let label = acc.config.label.clone();
         let section_uid = AssetUid::deterministic(
@@ -376,7 +365,7 @@ pub fn bucket_units_into_sections(
         next_section_id += 1;
         let bucket = settings.buckets[bucket_idx];
         let (load_range, unload_range) = tightened_ranges(&bucket, acc.actual_max_range);
-        let entities = remap_units_into_records(&acc.units)?;
+        let entities = units_into_records(&acc.units)?;
         let (summary, est_gpu) = build_section_asset_summary(&entities, registry);
         let label = format!(
             "bucket_{}m_({},{},{})",

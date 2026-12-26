@@ -21,9 +21,21 @@ test("project bootstrap negotiates compression and keeps external edits and resc
       method: rescan ? "POST" : "GET", headers: { "Accept-Encoding": accept, Origin: server.base },
     });
     const plain = await (await request("identity")).text();
-    const { files, registry } = JSON.parse(plain);
+    const info = JSON.parse(plain);
+    for (const key of ["files", "registry", "file_hashes"]) assert.ok(!(key in info));
+    const rootDoc = async accept => {
+      const res = await fetch(server.base + "/api/project/document?root=1&uid=" + info.editor_startup_scene, {
+        headers: { "Accept-Encoding": accept },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("cache-control"), "no-store");
+      assert.equal(res.headers.get("content-encoding"), accept);
+      return res.json();
+    };
+    const { files } = await rootDoc("br");
     assert.ok(files["project.toml"]);
     assert.ok(!files["assets/textures/stone_albedo.png"]);
+    assert.ok(!Object.keys(files).some(p => p.endsWith(".rs") || p.endsWith(".ui.toml")));
     const check = async (accept, expected, rescan) => {
       const res = await request(accept, rescan);
       assert.equal(res.status, 200);
@@ -42,22 +54,27 @@ test("project bootstrap negotiates compression and keeps external edits and resc
     // A same-size external edit must invalidate both representations, even in read-only mode.
     const path = join(project, "cameras.json");
     await writeFile(path, '{"test":1}');
-    const added = JSON.parse(await check("br", "br"));
+    const added = await rootDoc("br");
     assert.equal(added.files["cameras.json"], '{"test":1}');
     await writeFile(path, '{"test":2}');
-    const edited = await check("gzip", "gzip");
-    assert.equal(JSON.parse(edited).files["cameras.json"], '{"test":2}');
-    assert.equal(await check("br", "br"), edited);
-    assert.equal(await check("br", "br", true), edited);
+    const edited = await rootDoc("gzip");
+    assert.equal(edited.files["cameras.json"], '{"test":2}');
+    assert.notEqual(edited.file_hashes["cameras.json"], added.file_hashes["cameras.json"]);
+    assert.deepEqual(await rootDoc("br"), edited);
+    assert.equal(JSON.parse(await check("br", "br", true)).project_id, info.project_id);
     await rm(path);
-    assert.equal(await check("br", "br"), plain);
+    assert.equal((await rootDoc("br")).files["cameras.json"], undefined);
 
     const source = "// editor source\n".repeat(128);
     await writeFile(join(project, "gameplay/preview.rs"), source);
     const headers = { "Accept-Encoding": "br, gzip" };
     const dynamic = await fetch(server.base + "/api/project/gameplay", { headers });
-    assert.equal(dynamic.headers.get("content-encoding"), "br");
-    assert.equal((await dynamic.json()).files["gameplay/preview.rs"], source);
+    const play = await dynamic.json();
+    assert.ok(play.scenes && play.ui_layouts && !play.files);
+    assert.equal(play.project_id, info.project_id);
+    const catalog = await fetch(server.base + "/api/project/catalog?folder=/assets/textures", { headers });
+    const { registry } = await catalog.json();
+    assert.ok(Object.keys(registry.path_to_uid).every(path => path.startsWith("/assets/textures/")));
     const uid = registry.path_to_uid["/assets/textures/stone_albedo"];
     assert.ok(uid);
     const binary = await fetch(server.base + "/.falx/cache/web/" + uid + ".fcook", { headers });

@@ -127,19 +127,177 @@ fn submit_read<T: Send + 'static>(tx: &mpsc::Sender<T>, read: impl FnOnce() -> T
 pub enum StreamMessage {
     Asset(AssetUid, Box<CookedAsset>),
     RequiredFailed(AssetUid),
+    ReadFailed(AssetUid, super::uid::ResourceKind, String),
     Settled,
 }
 
-/// Dynamic runtime control command accepted by native and Android asset streaming workers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamCommand {
-    LoadScene(AssetUid),
-    Enqueue {
+/// Native & Android share the same typed startup path. Opening a partitioned
+/// entry reads only its manifest and persistent Cell. Other maps remain UIDs.
+pub struct MountedScene {
+    pub entry: EntryWorld,
+    pub lighting_path: Option<crate::render::LightingPath>,
+    pub library: super::shader_v2::ShaderLibraryV2,
+    pub loader: NativeSource,
+}
+
+pub struct EntryWorld {
+    uid: AssetUid,
+    root: EntryRoot,
+    boot: Option<super::cooked::BootManifest>,
+}
+
+enum EntryRoot {
+    Scene(SceneAsset),
+    Partitioned(super::cooked::WorldManifest, super::cooked::SectionAsset),
+}
+
+impl MountedScene {
+    pub fn open(
+        loader: NativeSource,
         uid: AssetUid,
-        kind: Option<super::uid::ResourceKind>,
-        required: bool,
-    },
-    Cancel(AssetUid),
+        boot: Option<super::cooked::BootManifest>,
+        shaders: Option<&[u8]>,
+    ) -> Result<Self> {
+        let entry = EntryWorld::read(&loader, uid, boot)?;
+        Ok(Self {
+            lighting_path: entry.boot.as_ref().and_then(|b| b.lighting_path),
+            library: loader.startup_library(shaders)?,
+            entry,
+            loader,
+        })
+    }
+}
+
+impl EntryWorld {
+    fn read(
+        loader: &NativeSource,
+        uid: AssetUid,
+        boot: Option<super::cooked::BootManifest>,
+    ) -> Result<Self> {
+        let root =
+            if let Some(manifest_uid) = boot.as_ref().and_then(|b| b.world_manifests.get(&uid)) {
+                let CookedAsset::WorldManifest(manifest) = loader.entry(*manifest_uid)? else {
+                    return Err(Error(format!("expected world manifest {manifest_uid}")));
+                };
+                let CookedAsset::Section(cell) = loader.entry(manifest.persistent_section)? else {
+                    return Err(Error(format!(
+                        "expected persistent Cell {}",
+                        manifest.persistent_section
+                    )));
+                };
+                EntryRoot::Partitioned(manifest, cell)
+            } else {
+                let CookedAsset::Scene(scene) = loader.entry(uid)? else {
+                    return Err(Error(format!("expected entry scene {uid}")));
+                };
+                EntryRoot::Scene(scene)
+            };
+        Ok(Self { uid, root, boot })
+    }
+
+    pub fn is_partitioned(&self) -> bool {
+        matches!(self.root, EntryRoot::Partitioned(..))
+    }
+
+    pub fn lighting_path(&self) -> crate::render::LightingPath {
+        match &self.root {
+            EntryRoot::Scene(scene) => scene.lighting_path,
+            EntryRoot::Partitioned(manifest, _) => manifest.lighting_path,
+        }
+    }
+
+    pub fn start(
+        self,
+        app: &mut crate::application::Application,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let mut config = crate::gameplay::PlayConfig::default();
+        if let Some(boot) = self.boot {
+            if let Some(budget) = boot.streaming_budget {
+                app.lifecycle.set_budget(budget);
+            }
+            if let Some(size) = boot.shadow_map_size {
+                for pipeline in app.pipelines.values_mut() {
+                    pipeline.shadow_map_size = size;
+                }
+            }
+            for (scene, manifest) in boot.world_manifests {
+                app.assets.register_world_manifest(scene, manifest);
+            }
+            config.world_id = crate::foundation::WorldId(1);
+            config.default_font = boot.default_font;
+            config.scenes = boot.scenes;
+            config.ui_layouts = boot.ui_layouts;
+        }
+        match self.root {
+            EntryRoot::Scene(scene) => {
+                app.assets.upsert_scene(self.uid, Arc::new(scene.clone()));
+                app.start_play_session(config, Some(self.uid), &scene, width, height)
+            }
+            EntryRoot::Partitioned(manifest, cell) => {
+                let uid = app
+                    .assets
+                    .manifest_for_scene(self.uid)
+                    .ok_or_else(|| Error("missing startup manifest registration".into()))?;
+                app.assets
+                    .upsert_world_manifest(uid, Arc::new(manifest.clone()));
+                app.assets
+                    .upsert_section(manifest.persistent_section, Arc::new(cell.clone()));
+                app.start_play_session_world_manifest(
+                    config,
+                    Some(self.uid),
+                    manifest,
+                    &cell,
+                    width,
+                    height,
+                )
+            }
+        }
+    }
+}
+
+/// A single frame's request, cancellation, and eviction decisions. Empty
+/// batches let the verification host wait for a complete round of reads.
+pub type StreamCommand = Vec<crate::residency::LifecycleAction>;
+
+impl StreamMessage {
+    /// Returns a retry target only for a still-required read. An optional
+    /// failure belongs to its binding and must not stop other requests.
+    pub fn install(
+        self,
+        app: &mut crate::application::Application,
+    ) -> Result<Option<(AssetUid, super::uid::ResourceKind)>> {
+        match self {
+            Self::Asset(uid, asset) => {
+                if app
+                    .lifecycle
+                    .entry(uid, asset.kind())
+                    .is_some_and(|e| e.state.is_in_flight())
+                {
+                    app.install_streamed_asset(uid, *asset);
+                }
+            }
+            Self::ReadFailed(uid, kind, message) => {
+                if let Some(entry) = app
+                    .lifecycle
+                    .entry(uid, kind)
+                    .filter(|e| e.state.is_in_flight())
+                {
+                    let required = entry.required;
+                    app.lifecycle.on_failed(uid, kind, message, required);
+                    if required {
+                        return Ok(Some((uid, kind)));
+                    }
+                }
+            }
+            Self::RequiredFailed(uid) => {
+                return Err(Error(format!("required asset {uid} unavailable")));
+            }
+            Self::Settled => {}
+        }
+        Ok(None)
+    }
 }
 
 pub fn stream_package(
@@ -207,7 +365,9 @@ pub fn stream_package_with_requests(
         }
         for (generation, ticket, uid) in stream.next_batch_with_tickets() {
             let loader = loader.clone();
-            submit_read(&finished, move || (generation, ticket, uid, loader.read_asset(uid)));
+            submit_read(&finished, move || {
+                (generation, ticket, uid, loader.read_asset(uid))
+            });
             pending += 1;
         }
         if pending == 0 {
@@ -246,7 +406,11 @@ pub fn stream_package_with_requests(
         match result {
             Ok(asset) => {
                 if let CookedAsset::Scene(scene) = &asset {
-                    for dep in scene.entities.iter().flat_map(|row| row.startup_dependencies()) {
+                    for dep in scene
+                        .entities
+                        .iter()
+                        .flat_map(|row| row.startup_dependencies())
+                    {
                         required.insert(dep);
                         stream.mark_required(dep);
                     }
@@ -281,201 +445,118 @@ pub fn stream_package_with_requests(
     Ok(())
 }
 
-/// Streams initial roots and serves dynamic `StreamCommand`s (including in-flight cancellation).
-pub fn stream_package_with_commands(
-    scene: SceneAsset,
-    extra_roots: Vec<AssetUid>,
+/// Live sessions take requests only from ECS. Neither the boot scene nor a
+/// streamed Cell, Mesh, or UI layout is permission to walk its package edges.
+pub fn stream_root_asset_with_commands(
     loader: NativeSource,
     stop: &AtomicBool,
     cmd_rx: mpsc::Receiver<StreamCommand>,
     tx: mpsc::SyncSender<StreamMessage>,
 ) -> Result<()> {
-    stream_root_asset_with_commands(
-        CookedAsset::Scene(scene),
-        extra_roots,
-        loader,
-        stop,
-        cmd_rx,
-        tx,
-    )
-}
-
-/// Streams persistent `Section 0` initial dependencies for a partitioned world and serves dynamic
-/// `StreamCommand`s for Stage-2 `SectionAsset`s and Stage-3 per-LOD heavy assets.
-pub fn stream_world_with_commands(
-    persistent_section: super::cooked::SectionAsset,
-    extra_roots: Vec<AssetUid>,
-    loader: NativeSource,
-    stop: &AtomicBool,
-    cmd_rx: mpsc::Receiver<StreamCommand>,
-    tx: mpsc::SyncSender<StreamMessage>,
-) -> Result<()> {
-    stream_root_asset_with_commands(
-        CookedAsset::Section(persistent_section),
-        extra_roots,
-        loader,
-        stop,
-        cmd_rx,
-        tx,
-    )
-}
-
-fn stream_root_asset_with_commands(
-    root_asset: CookedAsset,
-    extra_roots: Vec<AssetUid>,
-    loader: NativeSource,
-    stop: &AtomicBool,
-    cmd_rx: mpsc::Receiver<StreamCommand>,
-    tx: mpsc::SyncSender<StreamMessage>,
-) -> Result<()> {
+    use crate::residency::LifecycleAction;
+    use std::time::Duration;
     let mut pending_release = match &loader {
         NativeSource::Release(session) => Some(session.clone()),
         _ => None,
     };
-    let mut required: std::collections::HashSet<_> = extra_roots.iter().copied().collect();
-    match &root_asset {
-        CookedAsset::Scene(scene) => {
-            required.extend(
-                scene
-                    .entities
-                    .iter()
-                    .flat_map(|row| row.startup_dependencies()),
-            );
-        }
-        CookedAsset::Section(section) => {
-            required.extend(
-                section
-                    .entities
-                    .iter()
-                    .flat_map(|row| row.startup_dependencies()),
-            );
-        }
-        _ => {}
-    }
-    let policy = LoadAllAsyncPolicy::default();
     let loader = Arc::new(loader);
     let (finished, ready) = mpsc::channel();
-    let mut stream = AsyncAssetStreamer::new(policy);
-    for &u in &required {
-        stream.mark_required(u);
-    }
-    match &root_asset {
-        CookedAsset::Section(section) if section.section_id.is_persistent() => {
-            for row in &section.entities {
-                for (dep_uid, dep_kind) in row.initial_stream_dependencies() {
-                    stream.enqueue(dep_uid, Some(dep_kind));
-                }
-            }
-        }
-        other => {
-            let _ = stream.enqueue_dependencies(other);
-        }
-    }
-    for uid in extra_roots {
-        if !uid.is_nil() {
-            stream.enqueue_required(uid, None);
-        }
-    }
+    let mut stream = AsyncAssetStreamer::default();
+    let mut kinds = std::collections::HashMap::new();
     let mut pending = 0usize;
-    let mut initial_settled = false;
-    let mut had_required_failure = false;
-
-    let apply_cmd = |cmd: StreamCommand,
-                     stream: &mut AsyncAssetStreamer<LoadAllAsyncPolicy>,
-                     required: &mut std::collections::HashSet<AssetUid>| {
-        match cmd {
-            StreamCommand::LoadScene(uid) if !uid.is_nil() => {
-                required.insert(uid);
-                stream.enqueue_required(uid, Some(super::uid::ResourceKind::Scene));
-            }
-            StreamCommand::Enqueue {
-                uid,
-                kind,
-                required: is_req,
-            } if !uid.is_nil() => {
-                if is_req {
-                    required.insert(uid);
-                    stream.enqueue_required(uid, kind);
-                } else {
-                    stream.enqueue(uid, kind);
+    let mut dirty = false;
+    let mut batch = None;
+    while !stop.load(Ordering::Acquire) {
+        for actions in batch.take().into_iter().chain(cmd_rx.try_iter()) {
+            dirty = true;
+            for action in actions {
+                match action {
+                    LifecycleAction::RequestLoad {
+                        uid,
+                        kind,
+                        priority,
+                        required,
+                    } => {
+                        kinds.insert(uid, kind);
+                        stream.enqueue_demand(uid, kind, priority, required);
+                    }
+                    LifecycleAction::CancelLoad { uid, .. }
+                    | LifecycleAction::EvictAsset { uid, .. } => {
+                        // Also invalidate a completed ticket whose result is still
+                        // in transit to a consumer that has since gone away.
+                        stream.forget(uid);
+                        kinds.remove(&uid);
+                    }
                 }
             }
-            StreamCommand::Cancel(uid) => {
-                required.remove(&uid);
-                let _ = stream.cancel(uid);
-            }
-            _ => {}
-        }
-    };
-
-    while !stop.load(Ordering::Acquire) {
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            apply_cmd(cmd, &mut stream, &mut required);
         }
         for (generation, ticket, uid) in stream.next_batch_with_tickets() {
             let loader = loader.clone();
-            submit_read(&finished, move || (generation, ticket, uid, loader.read_asset(uid)));
+            submit_read(&finished, move || {
+                (generation, ticket, uid, loader.read_asset(uid))
+            });
             pending += 1;
         }
         if pending == 0 {
-            if !initial_settled && !had_required_failure && stream.progress().is_settled() {
-                initial_settled = true;
-                if let Some(session) = pending_release.take() {
+            if dirty {
+                if stream.progress().is_settled()
+                    && let Some(session) = pending_release.take()
+                {
                     session.activate()?;
                 }
-                let _ = tx.send(StreamMessage::Settled);
-            }
-            match cmd_rx.recv_timeout(std::time::Duration::from_millis(25)) {
-                Ok(cmd) => {
-                    apply_cmd(cmd, &mut stream, &mut required);
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        let (generation, ticket, uid, result) =
-            match ready.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(result) => result,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Error("asset workers disconnected".into()));
-                }
-            };
-        pending -= 1;
-        match result {
-            Ok(asset) => {
-                if let CookedAsset::Scene(scene) = &asset {
-                    for dep in scene.entities.iter().flat_map(|row| row.startup_dependencies()) {
-                        required.insert(dep);
-                        stream.mark_required(dep);
-                    }
-                } else if let CookedAsset::UiLayout(layout) = &asset {
-                    for dep in layout.dependencies() {
-                        required.insert(dep);
-                        stream.mark_required(dep);
-                    }
-                }
-                if !stream.complete_ticket(generation, ticket, uid, &asset) {
-                    continue;
-                }
-                if tx.send(StreamMessage::Asset(uid, Box::new(asset))).is_err() {
+                if tx.send(StreamMessage::Settled).is_err() {
                     break;
                 }
+                dirty = false;
             }
-            Err(e) => {
-                log::warn!(target: "falx::stream", "async asset {uid} failed: {e}");
-                if !stream.fail_ticket(generation, ticket, uid, e.0) {
+            match cmd_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(commands) => batch = Some(commands),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            continue;
+        }
+        let (generation, ticket, uid, result) = match ready.recv_timeout(Duration::from_millis(10))
+        {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Error("asset workers disconnected".into()));
+            }
+        };
+        pending -= 1;
+        if stream.active_ticket(uid) != Some(ticket) {
+            continue;
+        }
+        let Some(kind) = kinds.remove(&uid) else {
+            continue;
+        };
+        let message = match result.and_then(|asset| {
+            if asset.kind() == kind {
+                Ok(asset)
+            } else {
+                Err(Error(format!(
+                    "asset {uid} has type {:?}, expected {kind:?}",
+                    asset.kind()
+                )))
+            }
+        }) {
+            Ok(asset) => {
+                if !stream.finish_read(generation, ticket, uid) {
                     continue;
                 }
-                if required.contains(&uid) {
-                    had_required_failure = true;
-                    pending_release = None;
-                    if tx.send(StreamMessage::RequiredFailed(uid)).is_err() {
-                        break;
-                    }
-                }
+                StreamMessage::Asset(uid, Box::new(asset))
             }
+            Err(error) => {
+                if !stream.fail_ticket(generation, ticket, uid, error.0.clone()) {
+                    continue;
+                }
+                log::warn!(target: "falx::stream", "asset {uid} failed: {error}");
+                StreamMessage::ReadFailed(uid, kind, error.0)
+            }
+        };
+        if tx.send(message).is_err() {
+            break;
         }
     }
     Ok(())
@@ -484,6 +565,81 @@ fn stream_root_asset_with_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_stream_loads_only_requested_mesh_and_can_reopen_it() {
+        use crate::fileloader::mount::MemoryCookedMount;
+        use crate::fileloader::uid::ResourceKind;
+        let uid = AssetUid::deterministic("live", "tower");
+        let material = AssetUid::deterministic("live", "overridden");
+        let mut mesh = crate::scene::assets::fallback_cube_mesh();
+        mesh.submeshes[0].default_material = Some(material);
+        let mut memory = MemoryCookedMount::new("live");
+        memory.upsert_cooked(uid, &CookedAsset::Mesh(mesh)).unwrap();
+        memory
+            .upsert_cooked(
+                material,
+                &CookedAsset::Material(
+                    crate::fileloader::cooked::ResolvedMaterialV2::default_standard_lit(),
+                ),
+            )
+            .unwrap();
+        let mut loader = MultiMountLoader::default();
+        loader.mount(0, Box::new(memory));
+        let (commands, rx) = mpsc::channel();
+        let (out, messages) = mpsc::sync_channel(8);
+        use crate::residency::LifecycleAction;
+        let request = LifecycleAction::RequestLoad {
+            uid,
+            kind: ResourceKind::Mesh,
+            priority: 2,
+            required: false,
+        };
+        commands.send(vec![request.clone()]).unwrap();
+        let worker = std::thread::spawn(move || {
+            stream_root_asset_with_commands(
+                NativeSource::Local(loader),
+                &AtomicBool::new(false),
+                rx,
+                out,
+            )
+        });
+        let receive = || {
+            messages
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        };
+        assert!(matches!(receive(), StreamMessage::Asset(id, _) if id == uid));
+        assert!(
+            matches!(receive(), StreamMessage::Settled),
+            "an overridden default must not be read"
+        );
+        commands
+            .send(vec![
+                LifecycleAction::EvictAsset {
+                    uid,
+                    kind: ResourceKind::Mesh,
+                },
+                request,
+            ])
+            .unwrap();
+        assert!(matches!(receive(), StreamMessage::Asset(id, _) if id == uid));
+        assert!(matches!(receive(), StreamMessage::Settled));
+        let missing = AssetUid::deterministic("live", "missing");
+        commands
+            .send(vec![LifecycleAction::RequestLoad {
+                uid: missing,
+                kind: ResourceKind::Texture,
+                priority: 3,
+                required: false,
+            }])
+            .unwrap();
+        assert!(
+            matches!(receive(), StreamMessage::ReadFailed(id, ResourceKind::Texture, _) if id == missing)
+        );
+        drop(commands);
+        worker.join().unwrap().unwrap();
+    }
 
     #[test]
     fn a_blocked_read_does_not_block_the_next_asset() {

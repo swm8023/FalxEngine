@@ -9,20 +9,16 @@ use falx_runtime::{
     application::Application,
     fileloader::{
         ANDROID_PACKAGE_TARGET,
-        cooked::{
-            CookedAsset, SceneAsset, SectionAsset, WorldManifest, world_manifest_uid_for_scene,
-        },
         mount::{MultiMountLoader, PakMount},
         native_stream::{
-            NativeSource, StreamCommand, StreamMessage, stream_package_with_commands,
-            stream_world_with_commands,
+            MountedScene, NativeSource, StreamCommand, StreamMessage,
+            stream_root_asset_with_commands,
         },
         shader_v2::ShaderLibraryV2,
         uid::{AssetUid, ResourceKind},
     },
     filesystem::{FileSlice, FileSystem, MemoryFileSystem, ready},
-    foundation::{Error, Result, WorldId, log},
-    gameplay::PlayConfig,
+    foundation::{Error, Result, log},
     input::{InputEvent, KeyCode},
     render::{
         Frame, LightingPath,
@@ -46,35 +42,6 @@ use std::{
 
 include!(concat!(env!("OUT_DIR"), "/built_shaders.rs"));
 const FRAME_TIME: Duration = Duration::from_millis(16);
-
-enum EntryWorld {
-    Legacy(SceneAsset),
-    Partitioned {
-        manifest: WorldManifest,
-        persistent_section: SectionAsset,
-    },
-}
-
-impl EntryWorld {
-    fn lighting_path(&self) -> LightingPath {
-        match self {
-            Self::Legacy(scene) => scene.lighting_path,
-            Self::Partitioned { manifest, .. } => manifest.lighting_path,
-        }
-    }
-}
-
-struct MountedScene {
-    entry_scene_uid: AssetUid,
-    entry: EntryWorld,
-    play_config: PlayConfig,
-    extra_roots: Vec<AssetUid>,
-    lighting_path: Option<LightingPath>,
-    shadow_map_size: Option<u32>,
-    streaming_budget: Option<falx_runtime::residency::AssetBudgetConfig>,
-    library: ShaderLibraryV2,
-    loader: NativeSource,
-}
 
 fn parse_paks_json(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -174,59 +141,7 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
         .or(first_scene_uid)
         .ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
     let loader = server.unwrap_or(NativeSource::Local(loader));
-    let manifest_uid_hint = boot
-        .as_ref()
-        .and_then(|b| b.world_manifests.get(&scene_uid).copied())
-        .or_else(|| Some(world_manifest_uid_for_scene(scene_uid)));
-    let entry = if let Some(m_uid) = manifest_uid_hint
-        && let Ok(CookedAsset::WorldManifest(manifest)) = loader.entry(m_uid)
-        && let Ok(CookedAsset::Section(persistent_section)) =
-            loader.entry(manifest.persistent_section)
-    {
-        EntryWorld::Partitioned {
-            manifest,
-            persistent_section,
-        }
-    } else {
-        let scene_asset = loader.entry(scene_uid)?;
-        let CookedAsset::Scene(entry_scene) = scene_asset else {
-            return Err(Error("failed to decode entry scene from APK pak".into()));
-        };
-        EntryWorld::Legacy(entry_scene)
-    };
-
-    let mut extra_roots = Vec::new();
-    let (play_config, lighting_path, shadow_map_size, streaming_budget) = if let Some(b) = boot {
-        if let Some(u) = b.default_font {
-            extra_roots.push(u);
-        }
-        (
-            PlayConfig {
-                world_id: WorldId(1),
-                default_font: b.default_font,
-                scenes: b.scenes,
-                ui_layouts: b.ui_layouts,
-                ..Default::default()
-            },
-            b.lighting_path,
-            b.shadow_map_size,
-            b.streaming_budget,
-        )
-    } else {
-        (PlayConfig::default(), None, None, None)
-    };
-
-    Ok(MountedScene {
-        library: loader.startup_library(RENDER_SHADERS)?,
-        entry_scene_uid: scene_uid,
-        entry,
-        play_config,
-        extra_roots,
-        lighting_path,
-        shadow_map_size,
-        streaming_budget,
-        loader,
-    })
+    MountedScene::open(loader, scene_uid, boot, RENDER_SHADERS)
 }
 
 struct Workers {
@@ -255,13 +170,6 @@ impl Workers {
         let (game_tx, game_rx) = sync_channel(1);
         let (frame_tx, frames) = sync_channel(1);
 
-        let entry_root = match &mounted.entry {
-            EntryWorld::Legacy(s) => Ok(s.clone()),
-            EntryWorld::Partitioned {
-                persistent_section, ..
-            } => Err(persistent_section.clone()),
-        };
-        let extra_roots = mounted.extra_roots;
         let loader = mounted.loader;
         let io_stop = Arc::clone(&stop);
         let asset_io =
@@ -269,31 +177,10 @@ impl Workers {
                 .name("Falx AssetIO".into())
                 .spawn(move || -> Result<()> {
                     falx_runtime::profile_thread!("Falx AssetIO");
-                    match entry_root {
-                        Ok(scene) => stream_package_with_commands(
-                            scene,
-                            extra_roots,
-                            loader,
-                            &io_stop,
-                            cmd_rx,
-                            asset_tx,
-                        ),
-                        Err(sec0) => stream_world_with_commands(
-                            sec0,
-                            extra_roots,
-                            loader,
-                            &io_stop,
-                            cmd_rx,
-                            asset_tx,
-                        ),
-                    }
+                    stream_root_asset_with_commands(loader, &io_stop, cmd_rx, asset_tx)
                 })?;
 
-        let entry_scene_uid = mounted.entry_scene_uid;
         let entry = mounted.entry;
-        let play_config = mounted.play_config;
-        let shadow_map_size = mounted.shadow_map_size;
-        let streaming_budget = mounted.streaming_budget;
         let game_size = Arc::clone(&size);
         let game_stop = Arc::clone(&stop);
         let game =
@@ -302,44 +189,7 @@ impl Workers {
                 .spawn(move || -> Result<()> {
                     falx_runtime::profile_thread!("Falx Game");
                     let mut app = Application::default();
-                    if let Some(budget) = streaming_budget {
-                        app.lifecycle.set_budget(budget);
-                    }
-                    if let Some(sz) = shadow_map_size {
-                        for p in app.pipelines.values_mut() {
-                            p.shadow_map_size = sz;
-                        }
-                    }
-                    match entry {
-                        EntryWorld::Legacy(entry_scene) => {
-                            app.assets
-                                .upsert_scene(entry_scene_uid, Arc::new(entry_scene.clone()));
-                            app.start_play_session(
-                                play_config,
-                                Some(entry_scene_uid),
-                                &entry_scene,
-                                1,
-                                1,
-                            )?;
-                        }
-                        EntryWorld::Partitioned {
-                            manifest,
-                            persistent_section,
-                        } => {
-                            app.assets.upsert_section(
-                                manifest.persistent_section,
-                                Arc::new(persistent_section.clone()),
-                            );
-                            app.start_play_session_world_manifest(
-                                play_config,
-                                Some(entry_scene_uid),
-                                manifest,
-                                &persistent_section,
-                                1,
-                                1,
-                            )?;
-                        }
-                    }
+                    entry.start(&mut app, 1, 1)?;
                     let origin = std::time::Instant::now();
                     let mut frame_seq = 0_u64;
                     let mut failed = Vec::new();
@@ -349,27 +199,24 @@ impl Workers {
                         }
                         for _ in 0..16 {
                             match asset_rx.try_recv() {
-                                Ok(StreamMessage::Asset(uid, asset)) => {
-                                    app.install_streamed_asset(uid, *asset);
+                                Ok(message) => {
+                                    if let Some(asset) = message.install(&mut app)? {
+                                        if failed.is_empty() {
+                                            show_retry(&activity, false);
+                                        }
+                                        failed.push(asset);
+                                    }
                                 }
-                                Ok(StreamMessage::RequiredFailed(uid)) => {
-                                    if failed.is_empty() { show_retry(&activity, false); }
-                                    failed.push(uid);
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => {
+                                    return Err(Error("asset worker disconnected".into()));
                                 }
-                                Ok(StreamMessage::Settled) => {
-                                    log::info!(target: "falx::stream", "Android async asset streaming settled");
-                                }
-                                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                             }
                         }
                         while let Ok(ev) = input_rx.try_recv() {
                             if matches!(ev, InputEvent::TouchStart { .. }) && !failed.is_empty() {
-                                for uid in failed.drain(..) {
-                                    let _ = cmd_tx.send(StreamCommand::Enqueue {
-                                        uid,
-                                        kind: None,
-                                        required: true,
-                                    });
+                                for (uid, kind) in failed.drain(..) {
+                                    app.lifecycle.retry_failed(uid, kind);
                                 }
                                 continue;
                             }
@@ -385,30 +232,11 @@ impl Workers {
                             let extracted = app.game(dt)?;
                             let ui_passes = app.take_ui_passes();
                             let (preuploads, evictions) = app.take_frame_gpu_ops();
-                            for action in app.drain_lifecycle_actions() {
-                                match action {
-                                    falx_runtime::residency::LifecycleAction::RequestLoad {
-                                        uid,
-                                        kind,
-                                        required,
-                                        ..
-                                    } => {
-                                        let _ = cmd_tx.send(StreamCommand::Enqueue {
-                                            uid,
-                                            kind: Some(kind),
-                                            required,
-                                        });
-                                    }
-                                    falx_runtime::residency::LifecycleAction::CancelLoad {
-                                        uid, ..
-                                    } => {
-                                        let _ = cmd_tx.send(StreamCommand::Cancel(uid));
-                                    }
-                                    falx_runtime::residency::LifecycleAction::EvictAsset { .. } => {}
-                                }
-                            }
-                            if let Some(next_scene) = app.take_scene_stream_request() {
-                                let _ = cmd_tx.send(StreamCommand::LoadScene(next_scene));
+                            let actions = app.drain_lifecycle_actions();
+                            if frame_id == 0 || !actions.is_empty() {
+                                cmd_tx
+                                    .send(actions)
+                                    .map_err(|_| Error("asset worker disconnected".into()))?;
                             }
                             if let Err(TrySendError::Disconnected(_)) = game_tx.try_send((
                                 frame_id,
@@ -550,13 +378,13 @@ impl Surface {
         if !matching_target || frame.pbr_passes.is_empty() {
             return Ok(());
         }
-        let _ = self.pbr.sync_gpu_residency(
+        self.pbr.sync_gpu_residency(
             &self.device,
             frame.pbr_passes.first().map(|p| &p.assets),
             frame.number,
             preuploads,
             evictions,
-        );
+        )?;
         #[cfg(feature = "profiler")]
         let frame_start_ns = falx_runtime::profiler::now_ns();
         let drawn = self.pbr.draw(

@@ -22,8 +22,16 @@ export interface AssetRecord {
   contentHash: string;
 }
 
+export interface MaterialOverride {
+  slot: string;
+  lod?: number;
+  material: string;
+}
+export type LodMeshRef = string | { mesh: string; materials: Array<string | null> };
 export interface MeshRendererData {
   mesh: string;
+  lod_meshes?: LodMeshRef[];
+  material_overrides?: MaterialOverride[];
   materials: Array<string | null>;
   cast_shadow: boolean;
   receive_shadow: boolean;
@@ -169,13 +177,14 @@ export interface SceneData {
   entities: SceneEntity[];
 }
 
-export type PlayStatus = "editing" | "playing" | "paused" | "faulted";
+export type PlayStatus = "editing" | "starting" | "playing" | "paused" | "faulted";
 
 export interface PlayStateSnapshot {
   active: boolean;
   status: PlayStatus;
   fault: string | null;
   activeScene: string | null;
+  pendingScene?: string | null;
   uiCapturedPointer: boolean;
   uiCapturedKeyboard: boolean;
   stopRequested: boolean;
@@ -657,6 +666,7 @@ export interface ModelSubAssetInfo {
 }
 
 export interface ModelSlotInfo {
+  slot_id?: string;
   slot_key: string;
   mesh_name: string;
   submesh_name: string;

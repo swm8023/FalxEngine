@@ -1,36 +1,55 @@
 //! Scene streaming subsystem: numeric distance bucketing math, 3-tier dependency analysis,
-//! `Section Box` mount/unmount scheduler, unified `falx.lod` & multi-level HLOD atomic cut,
+//! `Cell` mount/unmount scheduler, unified `falx.lod` & multi-level HLOD atomic cut,
 //! and the single per-frame coordinator `step_world_streaming()`.
 
+pub mod demand;
 pub mod dependency;
+pub mod groups;
+pub mod level;
+#[cfg(test)]
+mod level_tests;
 pub mod lod_cut;
 pub mod partition_math;
 pub mod section_box;
+pub(crate) mod source;
 
+/// A preloaded Level may be mounted before its contents participate in playback.
+/// Entities without this gate are active.
+#[derive(crate::ecs::Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelActivity(pub bool);
+
+/// Authoring-domain activity is independent of the owning file's lifetime.
+#[derive(crate::ecs::Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceActivity(pub bool);
+
+pub use level::{ActiveCell, Cell, LevelStatus, StreamRequest};
 pub use lod_cut::{
     AuthoredVisibility, EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LodCutNode,
     LodTierRef, MeshRenderFlags, step_lod_residency_and_cut,
 };
 pub use partition_math::{cell_coord_for_position, select_bucket_index, tightened_ranges};
 pub use section_box::{
-    DataLayerMembership, PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL,
-    SectionBoxRuntime, SectionBoxStatus, SectionMembership, StreamingSource, StreamingStepOutput,
-    WorldStreamingState, step_section_boxes,
+    CellMembership, CellRuntime, CellStatus, DataLayerMembership, PRIORITY_CRITICAL, PRIORITY_HIGH,
+    PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxRuntime, SectionBoxStatus, SectionMembership,
+    StreamingSource, StreamingStepOutput, WorldStreamingState, step_cells, step_section_boxes,
 };
 
 use crate::residency::AssetLifecycleManager;
 use crate::scene::{AssetStore, World};
 
 /// Unified per-frame streaming coordinator invoked by `Application::game(dt)`.
-/// Runs Stage 2 `Section Box` mount/unmount scheduling followed by Stage 3 unified `falx.lod`
+/// Runs Stage 2 `Cell` mount/unmount scheduling followed by Stage 3 unified `falx.lod`
 /// leasing, multi-level HLOD group evaluation, and atomic visibility/mesh cuts.
 pub fn step_world_streaming(
     world: &mut World,
     store: &AssetStore,
     lifecycle: &mut AssetLifecycleManager,
 ) -> StreamingStepOutput {
-    let out = step_section_boxes(world, store, lifecycle);
+    source::step_domains(world);
+    level::step_levels(world, store, lifecycle);
+    let out = step_cells(world, store, lifecycle);
     step_lod_residency_and_cut(world, store, lifecycle);
+    demand::reconcile(world, store, lifecycle);
     out
 }
 
@@ -99,6 +118,8 @@ mod tests {
             transform: Transform::default(),
             visible: true,
             mesh_renderer: Some(MeshRendererData {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: prop_mesh,
                 materials: vec![None],
                 cast_shadow: true,
@@ -191,6 +212,8 @@ mod tests {
         });
         proxy_rec.put(Visible { value: true });
         proxy_rec.put(MeshRendererSpec {
+            lod_meshes: vec![],
+            material_overrides: vec![],
             mesh: proxy_mesh,
             materials: vec![None],
             cast_shadow: false,
@@ -610,6 +633,8 @@ mod tests {
             r.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
             r.put(Visible { value: true });
             r.put(MeshRendererSpec {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh,
                 materials: vec![None],
                 cast_shadow: true,
@@ -904,6 +929,8 @@ mod tests {
                     transform: Transform::default(),
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: mesh_uid,
                         materials: vec![None],
                         cast_shadow: true,
@@ -995,6 +1022,8 @@ mod tests {
             transform: Transform::default(),
             visible: false,
             mesh_renderer: Some(MeshRendererData {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: hidden_mesh,
                 materials: vec![None],
                 cast_shadow: true,
@@ -1020,6 +1049,8 @@ mod tests {
             transform: Transform::default(),
             visible: false,
             mesh_renderer: Some(MeshRendererData {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: always_mesh,
                 materials: vec![None],
                 cast_shadow: true,
@@ -1045,6 +1076,8 @@ mod tests {
             transform: Transform::default(),
             visible: true,
             mesh_renderer: Some(MeshRendererData {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: scene_a_mesh,
                 materials: vec![None],
                 cast_shadow: true,

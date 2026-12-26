@@ -1,29 +1,25 @@
-//! Cook-time world partitioner producing `FLXWLD01` (`WorldManifest`) + `FLXSEC01` (`SectionAsset`).
-//!
-//! Modular four-file pipeline:
-//! - `collect.rs`: explicit `falx.section_box` domain walk + recursive `falx.level_ref` expansion
-//! - `bucketing.rs`: `Persistent Section 0`, manual `Section Box` packing, and `lod_range` numeric bucketing
-//! - `groups.rs`: unified `falx.lod` multi-level HLOD group topology validation and `GroupDesc` generation
-//! - `partition.rs`: public facade (`needs_world_partition`, `partition_scene_document`)
+//! One source file becomes one entry and a set of independently mountable Cells.
+//! A Level remains a placement. Packaging discovers its file in the dependency graph.
 
 pub mod bucketing;
 pub mod collect;
-pub mod groups;
+pub use falx_runtime::scene::streaming::groups;
 
 use crate::registry::AssetRegistry;
 use falx_runtime::{
     fileloader::{
+        cooked::SceneAsset,
         ecs_asset::{Document, FalxComponent},
         uid::AssetUid,
         world_format::{SectionAsset, WorldManifest, WorldPartitionSettings},
     },
     foundation::Result,
-    scene::components::{LevelRefSpec, SectionBoxSpec},
+    scene::components::SectionBoxSpec,
 };
 use std::collections::BTreeMap;
 
 /// Output of cook-time partitioning for a world scene that enables `[world_partition]`
-/// or authors explicit `falx.section_box` / `falx.level_ref` components.
+/// or authors explicit `falx.cell_box` components.
 #[derive(Clone, Debug)]
 pub struct PartitionedWorld {
     pub manifest_uid: AssetUid,
@@ -38,15 +34,30 @@ pub fn world_manifest_uid_for_scene(scene_uid: AssetUid) -> AssetUid {
 }
 
 /// Returns `true` when `doc` requires partitioning (`[world_partition].enabled`,
-/// any `falx.level_ref`, or any `falx.section_box`).
+/// or explicit `falx.cell_box`). A Level placement never implies partitioning.
 pub fn needs_world_partition(doc: &Document) -> bool {
     if doc.world_partition.as_ref().is_some_and(|wp| wp.enabled) {
         return true;
     }
-    doc.entities.iter().any(|r| {
-        r.components.contains_key(LevelRefSpec::KEY)
-            || r.components.contains_key(SectionBoxSpec::KEY)
-    })
+    doc.entities
+        .iter()
+        .any(|r| r.components.contains_key(SectionBoxSpec::KEY))
+}
+
+/// Partition a loaded Play snapshot without opening external Levels or model payloads.
+/// Already-cooked scene settings override manifest defaults just as in the release cook.
+pub fn partition_scene_asset(
+    uid: AssetUid,
+    scene: &SceneAsset,
+    registry: &AssetRegistry,
+) -> Result<Option<PartitionedWorld>> {
+    let doc = crate::project::SceneToml::from_cooked(uid, scene);
+    let mut partition = partition_scene(&doc.0, registry)?;
+    if let Some(part) = &mut partition {
+        part.manifest.lighting_path = scene.lighting_path;
+        part.manifest.post_process = scene.post_process;
+    }
+    Ok(partition)
 }
 
 /// Partitions `doc` into `WorldManifest` (`FLXWLD01`) + persistent `Section 0` + streamable
@@ -55,8 +66,12 @@ pub fn needs_world_partition(doc: &Document) -> bool {
 pub fn partition_scene_document(
     doc: &Document,
     registry: &AssetRegistry,
-    read_file: &dyn Fn(&str) -> Result<Vec<u8>>,
+    _read_file: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<Option<PartitionedWorld>> {
+    partition_scene(doc, registry)
+}
+
+fn partition_scene(doc: &Document, registry: &AssetRegistry) -> Result<Option<PartitionedWorld>> {
     if !needs_world_partition(doc) {
         return Ok(None);
     }
@@ -70,11 +85,11 @@ pub fn partition_scene_document(
         });
     settings.validate()?;
 
-    let units = collect::collect_partition_units(doc, registry, read_file)?;
+    let units = collect::collect_partition_units(doc)?;
     let bucketed =
         bucketing::bucket_units_into_sections(doc.uid, &doc.name, &settings, units, registry)?;
     let group_descs = groups::build_and_validate_groups(
-        &bucketed.persistent_section,
+        &bucketed.persistent_section.entities,
         &bucketed.section_descs,
         &bucketed.sections,
         &bucketed.layer_name_to_id,
@@ -107,27 +122,15 @@ pub fn partition_scene_document(
 mod tests {
     use super::*;
     use crate::project::Source;
-    use crate::registry::AssetRecord;
     use falx_runtime::{
-        fileloader::{
-            cooked::LightKind,
-            ecs_asset::Record,
-            uid::{PackagePath, ResourceKind},
-            world_format::LodMetric,
-        },
+        fileloader::{cooked::LightKind, ecs_asset::Record, world_format::LodMetric},
         scene::components::{
-            Behaviors, Binding, CameraSpec, DisplayName, Hierarchy, LightSpec, LodLevelSpec,
-            LodSpec, MeshRendererSpec, Pose, SectionBoxMode, UiDocument, Visible,
+            Behaviors, Binding, CameraSpec, DisplayName, Hierarchy, LevelRefSpec, LightSpec,
+            LodLevelSpec, LodSpec, MeshRendererSpec, Pose, SectionBoxMode, UiDocument, Visible,
         },
     };
 
-    fn make_entity(
-        id: u32,
-        name: &str,
-        parent: Option<u32>,
-        order: u32,
-        pos: [f32; 3],
-    ) -> Record {
+    fn make_entity(id: u32, name: &str, parent: Option<u32>, order: u32, pos: [f32; 3]) -> Record {
         let mut r = Record::new(id);
         r.put(DisplayName { value: name.into() });
         r.put(Hierarchy { parent, order });
@@ -143,6 +146,8 @@ mod tests {
     fn make_mesh_spec(mesh: AssetUid) -> MeshRendererSpec {
         MeshRendererSpec {
             mesh,
+            lod_meshes: vec![],
+            material_overrides: vec![],
             materials: vec![None],
             cast_shadow: true,
             receive_shadow: true,
@@ -267,7 +272,10 @@ mod tests {
         assert_eq!(manual_desc.unload_range, 180.0);
         let manual_sec = &part.sections[&manual_desc.section_uid];
         assert_eq!(
-            manual_sec.entities[0].require::<Pose>().unwrap().translation,
+            manual_sec.entities[0]
+                .require::<Pose>()
+                .unwrap()
+                .translation,
             [300.0, 5.0, 0.0]
         );
 
@@ -302,97 +310,78 @@ mod tests {
     }
 
     #[test]
-    fn lightless_level_ref_expands_into_section_boxes_and_rejects_cycles() {
-        let world_uid = AssetUid::deterministic("part.ref", "world");
-        let sub_uid = AssetUid::deterministic("part.ref", "sub_outpost");
-        let tower_mesh = AssetUid::deterministic("part.ref", "tower");
-
-        // Sublevel has NO lights and NO environment — shares Main Level's Persistent lighting.
-        let mut sub_doc = Document::new("scene", sub_uid, "Outpost".into());
-        sub_doc.next_id = 5;
-        let mut tower = make_entity(1, "OutpostTower", None, 0, [10.0, 0.0, 0.0]);
-        tower.put(make_mesh_spec(tower_mesh));
-        tower.put(LodSpec {
-            lod_range: 200.0,
-            ..LodSpec::default()
+    fn level_is_a_placement_not_a_partition_or_read_instruction() {
+        let mut doc = Document::new(
+            "scene",
+            AssetUid::deterministic("test", "main"),
+            "Main".into(),
+        );
+        let mut east = make_entity(1, "East", None, 0, [180., 0., 0.]);
+        let child = AssetUid::deterministic("test", "outpost");
+        east.put(LevelRefSpec {
+            scene: child,
+            data_layers: vec![],
         });
-        sub_doc.entities = vec![tower];
-        sub_doc.normalize().unwrap();
-        let sub_toml = Source::<false>(sub_doc).to_toml_bytes().unwrap();
-
-        let mut reg = AssetRegistry::default();
-        reg.insert(AssetRecord {
-            uid: sub_uid,
-            package_path: PackagePath::parse("/assets/scenes/sub_outpost").unwrap(),
-            kind: ResourceKind::Scene,
-            source_file: "assets/scenes/sub_outpost.scene.toml".into(),
-            meta_file: None,
-            sub_name: None,
-            sub_index: None,
-            source_hash: "h".into(),
-            is_builtin: false,
-        })
-        .unwrap();
-
-        let mut world = Document::new("scene", world_uid, "MainWorld".into());
-        world.next_id = 10;
-        let mut persistent = make_entity(1, "Persistent", None, 0, [0.0; 3]);
-        persistent.put(SectionBoxSpec {
+        doc.entities = vec![east];
+        doc.next_id = 2;
+        doc.normalize().unwrap();
+        assert!(
+            !needs_world_partition(&doc),
+            "link alone must not enable partition"
+        );
+        doc.entities[0].put(SectionBoxSpec {
             mode: SectionBoxMode::Persistent,
             ..Default::default()
         });
-        let mut sun = make_entity(2, "MainSun", Some(1), 0, [0.0; 3]);
-        sun.put(LightSpec {
-            kind: LightKind::Directional,
-            ..Default::default()
-        });
-        let mut streaming = make_entity(3, "Streaming", None, 1, [0.0; 3]);
-        streaming.put(SectionBoxSpec {
-            mode: SectionBoxMode::AutoPartition,
-            ..Default::default()
-        });
-        let mut lref = make_entity(4, "OutpostRef", Some(3), 0, [180.0, 0.0, -40.0]);
-        lref.put(LevelRefSpec {
-            scene: sub_uid,
-            data_layers: vec!["outpost".into()],
-        });
-        world.entities = vec![persistent, sun, streaming, lref];
-        world.normalize().unwrap();
-
-        let part = partition_scene_document(&world, &reg, &|path| {
-            if path == "assets/scenes/sub_outpost.scene.toml" {
-                Ok(sub_toml.clone())
-            } else {
-                Err(falx_runtime::foundation::Error(format!("missing {path}")))
-            }
+        let part = partition_scene_document(&doc, &AssetRegistry::default(), &|_| {
+            panic!("partitioning the parent must never read a child scene")
         })
         .unwrap()
         .unwrap();
+        let cells = &part.persistent_section.entities;
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].require::<LevelRefSpec>().unwrap().scene, child);
+    }
 
-        assert_eq!(part.persistent_section.entities.len(), 1);
-        assert_eq!(part.manifest.sections.len(), 1);
-        let box_desc = &part.manifest.sections[0];
-        assert_eq!(box_desc.bucket_range, 256.0);
-        assert_eq!(box_desc.data_layers.len(), 1);
-        let expanded_tower = &part.sections[&box_desc.section_uid].entities[0];
-        assert_eq!(
-            expanded_tower.require::<Pose>().unwrap().translation,
-            [190.0, 0.0, -40.0]
-        );
-
-        // Cyclic falx.level_ref (world -> sub -> world) MUST be rejected!
-        let mut cyclic_sub = Document::new("scene", sub_uid, "Cyclic".into());
-        cyclic_sub.next_id = 5;
-        let mut back = make_entity(1, "BackToMain", None, 0, [0.0; 3]);
-        back.put(LevelRefSpec {
-            scene: world_uid,
-            data_layers: vec![],
+    #[test]
+    fn play_snapshot_retains_partition_settings_and_source_ids() {
+        let world_uid = AssetUid::deterministic("part.ref", "world");
+        let mut doc = Document::new("scene", world_uid, "MainWorld".into());
+        doc.next_id = 99;
+        doc.world_partition = Some(WorldPartitionSettings {
+            enabled: true,
+            ..Default::default()
         });
-        cyclic_sub.entities = vec![back];
-        cyclic_sub.normalize().unwrap();
-        let cyclic_bytes = Source::<false>(cyclic_sub).to_toml_bytes().unwrap();
-        assert!(
-            partition_scene_document(&world, &reg, &|_| Ok(cyclic_bytes.clone())).is_err()
+        let mut anchor = make_entity(42, "Outpost", None, 0, [180., 0., -40.]);
+        anchor.put(LevelRefSpec {
+            scene: AssetUid::deterministic("part.ref", "child"),
+            data_layers: vec!["outpost".into()],
+        });
+        anchor.put(LodSpec {
+            lod_range: 200.,
+            ..Default::default()
+        });
+        doc.entities = vec![anchor];
+        doc.normalize().unwrap();
+        let reg = AssetRegistry::default();
+        let offline = partition_scene_document(&doc, &reg, &|_| panic!("unexpected read"))
+            .unwrap()
+            .unwrap();
+        let scene = Source::<false>(doc).to_cooked().unwrap();
+        let loaded = SceneAsset::decode(&scene.encode().unwrap()).unwrap();
+        let play = partition_scene_asset(world_uid, &loaded, &reg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(play.manifest, offline.manifest);
+        assert_eq!(play.sections, offline.sections);
+        let desc = &play.manifest.sections[0];
+        assert_eq!(desc.bucket_range, 256.);
+        assert_eq!(desc.data_layers.len(), 1);
+        let placement = &play.sections[&desc.section_uid].entities[0];
+        assert_eq!(placement.id, 42);
+        assert_eq!(
+            placement.require::<Pose>().unwrap().translation,
+            [180., 0., -40.]
         );
     }
 

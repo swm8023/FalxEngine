@@ -1,21 +1,16 @@
-//! Explicit hierarchy domain walker (`Persistent` / `AutoPartition` / `Manual`) and
-//! recursive `falx.level_ref` expander with zero component-type guessing.
+//! Walk explicit Cell domains within the current scene. A Level remains an Entity
+//! with a soft reference to its target, even when it shares a CellBox.
 
-use crate::project::SceneToml;
-use crate::registry::AssetRegistry;
 use falx_runtime::{
-    fileloader::{
-        ecs_asset::{Document, FalxComponent, Record},
-        uid::AssetUid,
-    },
-    foundation::{Error, Result, Transform, ensure},
+    fileloader::ecs_asset::{Document, FalxComponent, Record},
+    foundation::{Error, Result, Transform},
     residency::AssetLoadMode,
     scene::components::{
         DataLayersSpec, DisplayName, Hierarchy, LevelRefSpec, LoadModeSpec, LodSpec, Pose,
         SectionBoxMode, SectionBoxSpec, Visible,
     },
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Debug)]
 pub struct ManualBoxConfig {
@@ -36,9 +31,6 @@ pub enum PartitionDomain {
 
 #[derive(Clone, Debug)]
 pub struct CollectedUnit {
-    /// Distinguishes entities originating from the same document instance (so cross-entity
-    /// references inside the same section remap consistently) vs distinct `falx.level_ref` instances.
-    pub source_instance: u32,
     pub records: Vec<Record>,
     pub domain: PartitionDomain,
     pub inherited_layers: BTreeSet<String>,
@@ -105,7 +97,6 @@ fn has_payload_components(rec: &Record) -> bool {
                 | Pose::KEY
                 | Visible::KEY
                 | SectionBoxSpec::KEY
-                | LevelRefSpec::KEY
                 | DataLayersSpec::KEY
                 | LoadModeSpec::KEY
         )
@@ -120,8 +111,7 @@ fn subtree_has_boundary_marker(
     if let Some(kids) = children.get(&Some(id)) {
         for &k in kids {
             if let Some(rec) = by_id.get(&k)
-                && (rec.components.contains_key(SectionBoxSpec::KEY)
-                    || rec.components.contains_key(LevelRefSpec::KEY))
+                && rec.components.contains_key(SectionBoxSpec::KEY)
             {
                 return true;
             }
@@ -180,16 +170,12 @@ fn collect_intact_subtree(
     Ok(out)
 }
 
-struct CollectContext<'a> {
-    registry: &'a AssetRegistry,
-    read_file: &'a dyn Fn(&str) -> Result<Vec<u8>>,
+struct CollectContext {
     next_manual_box_id: u32,
-    next_instance_id: u32,
-    visited_scenes: HashSet<AssetUid>,
     out: Vec<CollectedUnit>,
 }
 
-impl<'a> CollectContext<'a> {
+impl CollectContext {
     fn walk_document(
         &mut self,
         doc: &Document,
@@ -198,8 +184,6 @@ impl<'a> CollectContext<'a> {
         world_offset: Transform,
     ) -> Result<()> {
         let play_doc = doc.for_play()?;
-        let instance_id = self.next_instance_id;
-        self.next_instance_id = self.next_instance_id.saturating_add(1);
 
         let mut by_id: HashMap<u32, Record> = HashMap::with_capacity(play_doc.entities.len());
         let mut children: HashMap<Option<u32>, Vec<u32>> = HashMap::new();
@@ -213,7 +197,6 @@ impl<'a> CollectContext<'a> {
         for root_id in roots {
             self.walk_node(
                 root_id,
-                instance_id,
                 &by_id,
                 &children,
                 incoming_domain.clone(),
@@ -224,11 +207,9 @@ impl<'a> CollectContext<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn walk_node(
         &mut self,
         node_id: u32,
-        instance_id: u32,
         by_id: &HashMap<u32, Record>,
         children: &HashMap<Option<u32>, Vec<u32>>,
         parent_domain: PartitionDomain,
@@ -253,7 +234,17 @@ impl<'a> CollectContext<'a> {
             }
         }
 
-        // Case 1: Explicit domain / Section Box node (`falx.section_box`).
+        if let Some(level) = rec.read::<LevelRefSpec>()? {
+            level.validate()?;
+            layers.extend(
+                level
+                    .data_layers
+                    .into_iter()
+                    .filter(|name| !name.trim().is_empty()),
+            );
+        }
+
+        // Explicit CellBox domain.
         if let Some(sb) = rec.read::<SectionBoxSpec>()? {
             sb.validate()?;
             for name in &sb.data_layers {
@@ -300,7 +291,6 @@ impl<'a> CollectContext<'a> {
                     scale: node_world.scale,
                 });
                 self.out.push(CollectedUnit {
-                    source_instance: instance_id,
                     records: vec![single],
                     domain: child_domain.clone(),
                     inherited_layers: layers.clone(),
@@ -311,7 +301,6 @@ impl<'a> CollectContext<'a> {
                 for &kid in kids {
                     self.walk_node(
                         kid,
-                        instance_id,
                         by_id,
                         children,
                         child_domain.clone(),
@@ -323,50 +312,7 @@ impl<'a> CollectContext<'a> {
             return Ok(());
         }
 
-        // Case 2: Pure logical sub-level reference (`falx.level_ref`).
-        if let Some(lref) = rec.read::<LevelRefSpec>()? {
-            lref.validate()?;
-            ensure(
-                self.visited_scenes.insert(lref.scene),
-                &format!("cyclic falx.level_ref detected for scene {}", lref.scene),
-            )?;
-            for name in &lref.data_layers {
-                if !name.trim().is_empty() {
-                    layers.insert(name.clone());
-                }
-            }
-            let sub_rec = self.registry.get(lref.scene).ok_or_else(|| {
-                Error(format!(
-                    "falx.level_ref references unregistered scene {}",
-                    lref.scene
-                ))
-            })?;
-            let sub_bytes = (self.read_file)(&sub_rec.source_file)?;
-            let sub_doc = SceneToml::parse(&sub_rec.source_file, &sub_bytes)?.0;
-            let res = self.walk_document(&sub_doc, parent_domain.clone(), &layers, node_world);
-            self.visited_scenes.remove(&lref.scene);
-            res?;
-
-            // Also walk any direct child entities authored beneath the level_ref anchor.
-            if let Some(kids) = children.get(&Some(node_id)) {
-                for &kid in kids {
-                    self.walk_node(
-                        kid,
-                        instance_id,
-                        by_id,
-                        children,
-                        parent_domain.clone(),
-                        &layers,
-                        node_world,
-                    )?;
-                }
-            }
-            return Ok(());
-        }
-
-        // Case 3: Regular entity / subtree — ZERO component-type guessing!
-        // Only if a descendant explicitly switches domain or references a sublevel do we split the
-        // container; otherwise we preserve the entire parent-child hierarchy intact as one unit.
+        // Only explicit domains split subtrees. Keep a placement parented to its siblings.
         if subtree_has_boundary_marker(node_id, by_id, children) {
             if has_payload_components(rec) {
                 let mut single = rec.clone();
@@ -387,7 +333,6 @@ impl<'a> CollectContext<'a> {
                     parent_domain.clone()
                 };
                 self.out.push(CollectedUnit {
-                    source_instance: instance_id,
                     records: vec![single],
                     domain: effective_domain,
                     inherited_layers: layers.clone(),
@@ -397,7 +342,6 @@ impl<'a> CollectContext<'a> {
                 for &kid in kids {
                     self.walk_node(
                         kid,
-                        instance_id,
                         by_id,
                         children,
                         parent_domain.clone(),
@@ -423,7 +367,6 @@ impl<'a> CollectContext<'a> {
         };
 
         self.out.push(CollectedUnit {
-            source_instance: instance_id,
             records,
             domain: effective_domain,
             inherited_layers: layers,
@@ -432,22 +375,10 @@ impl<'a> CollectContext<'a> {
     }
 }
 
-/// Walks `doc` top-down following explicit `falx.section_box` domain annotations and recursively
-/// expanding `falx.level_ref` scenes. Unannotated root entities default to `AutoPartition`
-/// (unless explicitly tagged `falx.load_mode = AlwaysResident`).
-pub fn collect_partition_units(
-    doc: &Document,
-    registry: &AssetRegistry,
-    read_file: &dyn Fn(&str) -> Result<Vec<u8>>,
-) -> Result<Vec<CollectedUnit>> {
-    let mut visited_scenes = HashSet::new();
-    visited_scenes.insert(doc.uid);
+/// Unannotated roots use automatic bucketing unless marked AlwaysResident.
+pub fn collect_partition_units(doc: &Document) -> Result<Vec<CollectedUnit>> {
     let mut ctx = CollectContext {
-        registry,
-        read_file,
         next_manual_box_id: 1,
-        next_instance_id: 1,
-        visited_scenes,
         out: Vec::new(),
     };
     let empty_layers = BTreeSet::new();

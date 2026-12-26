@@ -240,10 +240,13 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
         }
 
         // 4. ImageNode (Stretch or 9-slice Sliced).
-        if let Some(img) = world.get::<UiImage>(entity).copied()
+        if let Some(mut img) = world.get::<UiImage>(entity).copied()
             && !img.texture.is_nil()
             && img.tint[3] > 0.001
         {
+            if let Some(bound) = crate::scene::streaming::demand::bound_image(world, entity) {
+                img.texture = bound;
+            }
             let tex_dims = assets
                 .and_then(|s| s.texture_dimensions(img.texture))
                 .map(|(w, h)| (w as f32, h as f32));

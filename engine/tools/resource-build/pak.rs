@@ -339,6 +339,8 @@ mod tests {
                     scale: [1.0; 3],
                     visible: true,
                     mesh_renderer: Some(MeshRendererToml {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: hero_body_uid,
                         materials: vec![Some(mat_uid)],
                         cast_shadow: true,

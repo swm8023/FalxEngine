@@ -107,6 +107,7 @@ export function normalizeValueKind(rawKind: string, meta?: PropertyUiMeta | null
   if (k.startsWith("component(") && k.endsWith(")")) return k;
   if (k === "AssetUid" || k === "Option<AssetUid>" || k === "asset") return "asset";
   if (k.startsWith("asset:")) return k;
+  if (k.startsWith("hard_asset:") || k.startsWith("soft_asset:")) return k.slice(5);
   if (k.startsWith("Vec<") || k.endsWith("[]")) return "array";
   return k;
 }

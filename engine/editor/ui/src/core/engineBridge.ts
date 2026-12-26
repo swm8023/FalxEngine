@@ -50,6 +50,8 @@ export interface EngineBridge {
   // Project persistence (single-project backend hosted)
   saveProject(): Promise<void>;
   rescanProject(): Promise<void>;
+  readAssetDocument?(uid: string): Promise<void>;
+  queryAssets?(folder: string, search?: string, kind?: string): Promise<Record<string, number>>;
   downloadZip(): void;
   exportTarget(target: ExportPlatform, options?: ExportBuildOptions): Promise<void>;
   compileProjectShaders(): Promise<boolean>;
@@ -80,7 +82,7 @@ export interface EngineBridge {
   moveEntity(id: number, parent: number, index: number): void;
 
   // Editor Play Mode (PIE)
-  playStart(): Promise<void>;
+  playStart(signal: AbortSignal): Promise<void>;
   playPause(paused: boolean): void;
   playStop(): void;
   getPlayState(): PlayStateSnapshot;
@@ -167,8 +169,9 @@ export interface EngineBridge {
   // Edit-mode world streaming & lifecycle workbench
   getStreamingSnapshot?(): StreamingSnapshot | null;
   setStreamingMode?(cameraEnabled: boolean, loadAll: boolean, radiusScale: number): void;
-  pinStreamingSection?(sectionId: number, pin: boolean): void;
-  unloadStreamingSection?(sectionId: number): void;
+  requestStreaming?(path: string, action: string): void;
+  pinStreamingCell?(cellId: number, pin: boolean): void;
+  unloadStreamingCell?(cellId: number): void;
   setStreamingDataLayer?(name: string, active: boolean): void;
   evictUnusedAssets?(): number;
   analyzeProject?(platform?: ExportPlatform): Promise<ProjectAnalysisSummary>;

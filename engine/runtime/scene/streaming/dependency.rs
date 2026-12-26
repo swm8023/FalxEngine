@@ -197,27 +197,25 @@ impl Record {
         let has_lod_levels = lod_spec.as_ref().is_some_and(|l| !l.levels.is_empty());
 
         if has_lod_levels && let Some(lod) = lod_spec {
-            if entry_lod_only {
-                if let Some(level) = lod.levels.get(lod.entry_lod as usize) {
-                    if !level.mesh.is_nil() {
-                        out.push((level.mesh, ResourceKind::Mesh));
-                    }
-                    for mat in level.materials.iter().flatten() {
-                        if !mat.is_nil() {
-                            out.push((*mat, ResourceKind::Material));
-                        }
-                    }
+            let renderer = self.read::<MeshRendererSpec>().ok().flatten();
+            for (index, level) in lod.levels.iter().enumerate() {
+                if entry_lod_only && index != lod.entry_lod as usize {
+                    continue;
                 }
-            } else {
-                for level in &lod.levels {
-                    if !level.mesh.is_nil() {
-                        out.push((level.mesh, ResourceKind::Mesh));
-                    }
-                    for mat in level.materials.iter().flatten() {
-                        if !mat.is_nil() {
-                            out.push((*mat, ResourceKind::Material));
-                        }
-                    }
+                if let Some(mesh) = (!level.mesh.is_nil())
+                    .then_some(level.mesh)
+                    .or_else(|| renderer.as_ref()?.mesh_for_lod(index))
+                {
+                    out.push((mesh, ResourceKind::Mesh));
+                }
+                let materials = renderer
+                    .as_ref()
+                    .filter(|_| level.mesh.is_nil() && level.materials.is_empty())
+                    .map_or(&level.materials[..], |renderer| {
+                        renderer.materials_for_lod(index)
+                    });
+                for mat in materials.iter().flatten().filter(|m| !m.is_nil()) {
+                    out.push((*mat, ResourceKind::Material));
                 }
             }
         } else if let Ok(Some(mr)) = self.read::<MeshRendererSpec>() {
@@ -329,6 +327,9 @@ fn collect(v: &Value, asset: bool, include_soft: bool, set: &mut BTreeSet<AssetU
                                 | "texture"
                                 | "font"
                                 | "mesh"
+                                | "lod_meshes"
+                                | "material"
+                                | "hard_asset"
                                 | "materials"
                                 | "scene"
                                 | "clip"
@@ -439,6 +440,8 @@ mod tests {
         });
         let mut landmark = make_base(4, "LandmarkMesh", Some(3), 0);
         landmark.put(MeshRendererSpec {
+            lod_meshes: vec![],
+            material_overrides: vec![],
             mesh: manual_mesh,
             materials: vec![None],
             cast_shadow: true,
@@ -471,8 +474,16 @@ mod tests {
             lod_range: 200.0,
             metric: LodMetric::Distance,
             levels: vec![
-                LodLevelSpec { mesh: lod0_mesh, materials: vec![None], threshold: 40.0 },
-                LodLevelSpec { mesh: lod1_mesh, materials: vec![None], threshold: 100.0 },
+                LodLevelSpec {
+                    mesh: lod0_mesh,
+                    materials: vec![None],
+                    threshold: 40.0,
+                },
+                LodLevelSpec {
+                    mesh: lod1_mesh,
+                    materials: vec![None],
+                    threshold: 100.0,
+                },
                 LodLevelSpec {
                     mesh: lod2_mesh,
                     materials: vec![Some(lod2_mat)],
@@ -568,8 +579,12 @@ mod tests {
 
         let mut r1 = make_base(1, "HiddenAuto", None, 0);
         r1.put(Visible { value: false });
-        r1.put(LoadModeSpec { mode: AssetLoadMode::Auto });
+        r1.put(LoadModeSpec {
+            mode: AssetLoadMode::Auto,
+        });
         r1.put(MeshRendererSpec {
+            lod_meshes: vec![],
+            material_overrides: vec![],
             mesh: hidden_mesh,
             materials: vec![None],
             cast_shadow: true,
@@ -581,8 +596,12 @@ mod tests {
 
         let mut r2 = make_base(2, "AlwaysResident", None, 1);
         r2.put(Visible { value: false });
-        r2.put(LoadModeSpec { mode: AssetLoadMode::AlwaysResident });
+        r2.put(LoadModeSpec {
+            mode: AssetLoadMode::AlwaysResident,
+        });
         r2.put(MeshRendererSpec {
+            lod_meshes: vec![],
+            material_overrides: vec![],
             mesh: resident_mesh,
             materials: vec![None],
             cast_shadow: true,
@@ -593,8 +612,12 @@ mod tests {
         });
 
         let mut r3 = make_base(3, "OnDemand", None, 2);
-        r3.put(LoadModeSpec { mode: AssetLoadMode::OnDemand });
+        r3.put(LoadModeSpec {
+            mode: AssetLoadMode::OnDemand,
+        });
         r3.put(MeshRendererSpec {
+            lod_meshes: vec![],
+            material_overrides: vec![],
             mesh: on_demand_mesh,
             materials: vec![None],
             cast_shadow: true,

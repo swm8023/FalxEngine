@@ -191,6 +191,35 @@ test("editor Wasm bindings support zero-raw-image bootstrap, async cooked stream
   const output = () => new Uint8Array(wasm.memory.buffer, exports.engine_output_ptr(), exports.engine_output_len()).slice();
   const textOut = () => new TextDecoder().decode(output());
   const state = () => { exports.editor_state(); return JSON.parse(textOut()); };
+  const error = () => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, exports.engine_error_ptr(), exports.engine_error_len()));
+  // Run the real ECS frame and editor reader without a GPU. Leave remote reads
+  // outstanding so the test can distinguish first demand from repeated polling.
+  input(await readFile("dist/editor/shaders.fshader"));
+  assert.equal(exports.editor_load_shaders(), 0, error());
+  const stream = new exports.WebEditorStream();
+  const pump = () => {
+    const reads = [];
+    for (let i = 0; i < 4; i++) {
+      assert.equal(exports.engine_tick(640, 480), 0, error());
+      const dispatch = stream.pump_play_scene();
+      if (dispatch) {
+        const { reads: batch, progress } = JSON.parse(dispatch);
+        assert.ok(!progress.warning, progress.warning);
+        reads.push(...batch.map(([, [uid]]) => uid));
+      }
+    }
+    return reads;
+  };
+  const streaming = () => {
+    assert.equal(exports.editor_streaming_snapshot(), 0, error());
+    return JSON.parse(textOut());
+  };
+  const open = (project) => {
+    input(JSON.stringify(project));
+    assert.equal(exports.editor_open_bootstrap(), 0, error());
+    assert.deepEqual(JSON.parse(textOut()), [], "mounting the source file cannot enqueue its dependencies");
+    assert.deepEqual(JSON.parse(stream.sync(true, [])).reads, []);
+  };
 
   // Legacy raw-texture / manifest / ZIP Wasm entrypoints must be completely absent.
   for (const removed of [
@@ -206,8 +235,8 @@ test("editor Wasm bindings support zero-raw-image bootstrap, async cooked stream
   const sceneUid = "11111111-1111-4111-8111-111111111111";
   const matUid = "22222222-2222-4222-8222-222222222222";
   const texUid = "33333333-3333-4333-8333-333333333333";
-  const cubeUid = "00000000-0000-4000-8000-000000000001";
-  const litUid = "00000000-0000-4000-8000-000000000010";
+  const cubeUid = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49";
+  const litUid = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568";
 
   // Lightweight bootstrap payload: zero raw PNG/GLB bytes in memory.
   const bootstrap = {
@@ -275,13 +304,8 @@ id = 1
     },
   };
 
-  input(JSON.stringify(bootstrap));
-  assert.equal(exports.editor_open_bootstrap(), 0);
-  const initialPending = JSON.parse(textOut());
-  assert.ok(
-    initialPending.includes(texUid),
-    `bootstrap must queue un-resident external texture ${texUid} for async .fcook fetch, got ${JSON.stringify(initialPending)}`
-  );
+  open(bootstrap);
+  assert.deepEqual(pump(), [texUid], "the visible Cube's resolved material requests its texture once");
   assert.equal(state().dirty, false);
   assert.equal(state().name, "Bootstrap 中文");
 
@@ -347,18 +371,39 @@ id = 1
   bootstrap.files["assets/scenes/next.scene.toml"] = bootstrap.files[scenePath]
     .replace(sceneUid, next).replace(cubeUid, mesh).replace("Main", "Next");
   bootstrap.files[scenePath] += `"falx.behaviors" = { bindings = [{ key = 1, behavior = "${script}", overrides = { target = { asset = "${next}" } } }] }\n`;
-  const error = () => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, exports.engine_error_ptr(), exports.engine_error_len()));
-  input(JSON.stringify(bootstrap));
-  assert.equal(exports.editor_open_bootstrap(), 0, error());
-  assert.deepEqual(JSON.parse(textOut()), [texUid], "opening a link must not request its destination mesh");
+  open(bootstrap);
+  assert.deepEqual(pump(), [texUid], "a gameplay link does not open its destination");
   assert.equal(exports.editor_switch_scene(next), 0, error());
   exports.editor_pending_scene_deps();
-  assert.ok(JSON.parse(textOut()).includes(mesh), "opening the destination must now request its mesh");
+  assert.deepEqual(JSON.parse(textOut()), []);
+  assert.ok(pump().includes(mesh), "the destination viewport requests its mesh");
 
-  bootstrap.files[scenePath] += `"falx.level_ref" = { scene = "${next}" }\n`;
-  input(JSON.stringify(bootstrap));
-  assert.equal(exports.editor_open_bootstrap(), 0, error());
-  assert.ok(JSON.parse(textOut()).includes(mesh), "an explicit LevelRef must still load its mesh");
+  bootstrap.files[scenePath] = bootstrap.files[scenePath].replace("next_id = 2", "next_id = 3") + `
+[[entities]]
+id = 2
+[entities.components]
+"falx.name" = { value = "Far Level" }
+"falx.hierarchy" = { order = 1 }
+"falx.transform" = { translation = [400.0, 0.0, 0.0] }
+"falx.level" = { scene = "${next}" }
+"falx.lod" = { lod_range = 50.0 }
+`;
+  open(bootstrap);
+  assert.equal(state().scene.entities.length, 2);
+  assert.deepEqual(pump(), [texUid], "a distant Level placement must not request the child mesh");
+  const distant = streaming();
+  assert.equal(distant.levels[0].requested, false);
+  assert.deepEqual(distant.mounted_entities, []);
+  assert.equal(exports.editor_focus_entity(2, 4 / 3), 0, error());
+  assert.deepEqual(pump(), [mesh], "camera proximity mounts the local child and requests its mesh");
+  const entered = streaming();
+  assert.equal(entered.levels[0].active, true);
+  assert.equal(entered.levels[0].pins, 0);
+  assert.equal(entered.mounted_entities[0].path, "2/1");
+  assert.equal(exports.editor_navigate(0, 1, 5, 0, 0, 0, true), 0, error());
+  pump();
+  assert.deepEqual(streaming().mounted_entities, [], "leaving the range releases only the child instance");
+  stream.free();
 });
 
 test("zstd-decoder Wasm decodes FLXZ0001 and raw RFC 8878 frames and passes uncompressed payloads through", async () => {

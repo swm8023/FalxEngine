@@ -163,19 +163,10 @@ pub fn build(
         roots.extend(asset.dependencies());
         assets.insert(uid, release::publish_object(&dir, &bytes)?);
 
-        // If this scene is world-partitioned, publish FLXWLD01 WorldManifest and per-bucket
-        // FLXSEC01 SectionAssets individually so cloud players stream sections on demand.
-        if kind == falx_runtime::fileloader::uid::ResourceKind::Scene
-            && let Some(rec) = registry.get(uid)
-            && !rec.is_builtin
-            && let Ok(src_bytes) = store.read_file(&rec.source_file)
-            && let Ok(scene_toml) =
-                falx_build::project::SceneToml::parse(&rec.source_file, &src_bytes)
-            && let Some(mut part) = falx_build::partition::partition_scene_document(
-                &scene_toml.0,
-                registry,
-                &|p| store.read_file(p),
-            )?
+        // Publish the same Cell layout as Play, derived from the resolved snapshot.
+        if let falx_runtime::fileloader::cooked::CookedAsset::Scene(scene) = &asset
+            && let Some(mut part) =
+                falx_build::partition::partition_scene_asset(uid, scene, registry)?
         {
             part.manifest.lighting_path = settings.lighting_path;
             part.manifest.post_process = settings.post_process;

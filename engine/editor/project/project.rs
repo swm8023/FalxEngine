@@ -10,7 +10,7 @@ use falx_runtime::{
     fileloader::{
         cooked::LightKind,
         material_v2::{MaterialRenderStateOverrides, ParamValue},
-        uid::{AssetUid, builtin_uids},
+        uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
         Error, Result,
@@ -18,7 +18,7 @@ use falx_runtime::{
         ensure,
     },
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use falx_runtime::{
     ecs::{ChildOf, EcsWorld, Entity},
@@ -130,12 +130,17 @@ pub struct DirectoryProject {
     pub files: BTreeMap<String, Vec<u8>>,
     pub registry: AssetRegistry,
     pub active_scene: AssetUid,
+    partial: bool,
     file_hashes: BTreeMap<String, String>,
     authoring: RefCell<Option<AuthoringWorld>>,
     revision: u64,
 }
 
 impl DirectoryProject {
+    pub(crate) fn is_partial(&self) -> bool {
+        self.partial
+    }
+
     pub fn new(name: &str) -> Self {
         let name = if name.trim().is_empty() {
             "MyGame"
@@ -261,6 +266,8 @@ impl DirectoryProject {
                     scale: [1.0; 3],
                     visible: true,
                     mesh_renderer: Some(MeshRendererToml {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: builtin_uids::cube_mesh(),
                         materials: vec![Some(mat_cube_uid)],
                         cast_shadow: true,
@@ -283,6 +290,8 @@ impl DirectoryProject {
                     scale: [12.0, 1.0, 12.0],
                     visible: true,
                     mesh_renderer: Some(MeshRendererToml {
+                        lod_meshes: vec![],
+                        material_overrides: vec![],
                         mesh: builtin_uids::plane_mesh(),
                         materials: vec![Some(mat_ground_uid)],
                         cast_shadow: false,
@@ -351,7 +360,10 @@ impl DirectoryProject {
             ),
         )?;
         let startup = manifest.effective_editor_startup_scene();
-        let active_scene = if registry.get(startup).is_some() {
+        let active_scene = if registry
+            .get(startup)
+            .is_some_and(|r| r.kind == ResourceKind::Scene)
+        {
             startup
         } else {
             manifest.entry_scene
@@ -362,6 +374,7 @@ impl DirectoryProject {
             files,
             registry,
             active_scene,
+            partial: false,
             file_hashes: BTreeMap::new(),
             authoring: RefCell::new(None),
             revision: 0,
@@ -371,9 +384,7 @@ impl DirectoryProject {
         Ok(proj)
     }
 
-    /// Lightweight bootstrap constructor used by the pure-Web editor: accepts the backend's
-    /// authoritative `AssetRegistry` plus lightweight text authoring files (`.toml`, `.meta`,
-    /// `settings/views.json`) with ZERO raw binary assets (`.png`/`.jpg`/`.hdr`/`.glb`).
+    /// Open the requested root document and its slice of the server index.
     pub fn from_bootstrap(
         registry: AssetRegistry,
         files: BTreeMap<String, Vec<u8>>,
@@ -395,7 +406,10 @@ impl DirectoryProject {
             ),
         )?;
         let startup = manifest.effective_editor_startup_scene();
-        let active_scene = if registry.get(startup).is_some() {
+        let active_scene = if registry
+            .get(startup)
+            .is_some_and(|r| r.kind == ResourceKind::Scene)
+        {
             startup
         } else {
             manifest.entry_scene
@@ -406,6 +420,7 @@ impl DirectoryProject {
             files,
             registry,
             active_scene,
+            partial: true,
             file_hashes: BTreeMap::new(),
             authoring: RefCell::new(None),
             revision: 0,
@@ -447,8 +462,99 @@ impl DirectoryProject {
         Ok(())
     }
 
+    /// Apply one query or mutation result. Missing keys mean unread, not deleted.
+    /// Return only paths whose baseline the editor should acknowledge.
+    pub fn merge_backend(
+        &mut self,
+        delta: AssetRegistry,
+        removed: &[AssetUid],
+        incoming: BTreeMap<String, Vec<u8>>,
+        pending: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let mut next = self.registry.clone();
+        let mut old_paths = BTreeSet::new();
+        // Release old names before installing replacements (including path swaps).
+        for id in removed.iter().chain(delta.records.keys()) {
+            if let Some(old) = next.records.remove(id) {
+                next.path_to_uid.remove(old.package_path.as_str());
+                old_paths.insert(old.source_file);
+                old_paths.extend(old.meta_file);
+            }
+        }
+        for record in delta.records.into_values() {
+            next.insert(record)?;
+        }
+        ensure(
+            next.get(self.active_scene).is_some(),
+            "cannot remove the active scene",
+        )?;
+        for rec in next.records.values() {
+            old_paths.remove(&rec.source_file);
+            if let Some(meta) = &rec.meta_file {
+                old_paths.remove(meta);
+            }
+        }
+        ensure(
+            old_paths.is_disjoint(pending),
+            "无法移动或删除有未保存修改的文件",
+        )?;
+        let incoming: BTreeMap<_, _> = incoming
+            .into_iter()
+            .filter(|(path, _)| !pending.contains(path))
+            .collect();
+        let manifest = incoming
+            .get("project.toml")
+            .map(|bytes| ProjectManifest::parse(bytes))
+            .transpose()?;
+        let settings = incoming
+            .get("settings/render.toml")
+            .map(|bytes| RenderSettings::parse(bytes))
+            .transpose()?;
+        let scene = &next.get(self.active_scene).unwrap().source_file;
+        if let Some(bytes) = incoming.get(scene) {
+            let source = SceneToml::parse(scene, bytes)?;
+            ensure(
+                source.uid == self.active_scene,
+                "scene UID does not match registry",
+            )?;
+            source.editor_scene()?;
+        }
+        self.registry = next;
+        if let Some(manifest) = manifest {
+            self.manifest = manifest;
+        }
+        if let Some(settings) = settings {
+            self.settings = settings;
+        }
+        for path in &old_paths {
+            self.remove_file(path);
+        }
+        for (path, bytes) in incoming {
+            if self.files.get(&path) != Some(&bytes) {
+                self.set_file(path.clone(), bytes);
+            }
+            old_paths.insert(path);
+        }
+        self.refresh_registry_file()?;
+        Ok(old_paths)
+    }
+
     pub fn rescan(&mut self) -> Result<Vec<String>> {
         self.flush_scene()?;
+        if self.partial {
+            // Local create/edit operations may only re-index owned source documents.
+            // Scanning a partial checkout would invent sidecars and lose remote UIDs.
+            let mut sources: BTreeMap<_, _> = self
+                .files
+                .iter()
+                .filter(|(path, _)| path.starts_with("assets/") && path.ends_with(".toml"))
+                .map(|(path, bytes)| (path.clone(), bytes.clone()))
+                .collect();
+            let (delta, _) = scan_workspace(&mut sources)?;
+            self.merge_backend(delta, &[], BTreeMap::new(), &BTreeSet::new())?;
+            self.refresh_file_hashes();
+            return Ok(vec![]);
+        }
         let (registry, created) = scan_workspace(&mut self.files)?;
         self.registry = registry;
         self.collect_scan_hashes();
@@ -749,4 +855,66 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::*;
+
+    #[test]
+    fn partial_document_merge_preserves_local_operations_and_unread_assets() {
+        let mut seed = DirectoryProject::new("partial");
+        let path = seed.active_scene_path().unwrap();
+        let material_path = "assets/materials/ground.material.toml";
+        let material = seed.files.remove(material_path).unwrap();
+        let mut project = DirectoryProject::from_bootstrap(seed.registry, seed.files).unwrap();
+        let before = project.files[&path].clone();
+        let original = project.active_scene_toml().unwrap();
+        let mut edited = original.clone();
+        edited.name = "Local".into();
+        project.apply_scene(&original, &edited, None).unwrap();
+        let pending = BTreeSet::from([path.clone()]);
+        let loaded = project
+            .merge_backend(
+                AssetRegistry::default(),
+                &[],
+                BTreeMap::from([
+                    (path.clone(), before),
+                    (material_path.to_string(), material),
+                ]),
+                &pending,
+            )
+            .unwrap();
+        assert!(loaded.contains(material_path));
+        assert!(!loaded.contains(&path));
+        assert_eq!(project.active_scene_toml().unwrap().name, "Local");
+        let count = project.registry.records.len();
+        assert!(
+            project
+                .merge_backend(
+                    AssetRegistry::default(),
+                    &[project.active_scene],
+                    BTreeMap::new(),
+                    &pending,
+                )
+                .is_err()
+        );
+        assert_eq!(project.registry.records.len(), count);
+        project.rescan().unwrap();
+        assert_eq!(project.active_scene_toml().unwrap().name, "Local");
+        assert_eq!(project.registry.records.len(), count);
+    }
+
+    #[test]
+    fn non_scene_editor_startup_uses_game_entry() {
+        let mut seed = DirectoryProject::new("fallback");
+        let entry = seed.manifest.entry_scene;
+        seed.manifest.editor_startup_scene = Some(builtin_uids::lit_shader());
+        seed.files.insert(
+            "project.toml".into(),
+            seed.manifest.to_toml_bytes().unwrap(),
+        );
+        let proj = DirectoryProject::from_bootstrap(seed.registry, seed.files).unwrap();
+        assert_eq!(proj.active_scene, entry);
+    }
 }

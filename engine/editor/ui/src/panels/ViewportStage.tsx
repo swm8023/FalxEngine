@@ -142,6 +142,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       return [ev.clientX - rect.left, ev.clientY - rect.top];
     };
     const send = (ev: EditorInputEvent | EditorInputEvent[]) => {
+      if (useEditorStore.getState().playStatus === "starting") return;
       try {
         bridge.pushInput(ev);
       } catch {}
@@ -380,7 +381,9 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
                 }}
               >
                 <strong>
-                  {playStatus === "faulted"
+                  {playStatus === "starting"
+                    ? "正在准备 Play"
+                    : playStatus === "faulted"
                     ? "Play Mode · Rust 行为异常"
                     : playStatus === "paused"
                     ? "Play Mode · 已暂停"

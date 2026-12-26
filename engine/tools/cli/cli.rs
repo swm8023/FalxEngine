@@ -899,6 +899,7 @@ mod tests {
             vertices,
             indices: indices.clone(),
             submeshes: vec![SubMesh {
+                slot_id: "main".into(),
                 name: name.into(),
                 first_index: 0,
                 index_count: indices.len() as u32,
@@ -957,6 +958,7 @@ mod tests {
             vertices,
             indices: indices.clone(),
             submeshes: vec![SubMesh {
+                slot_id: "main".into(),
                 name: name.into(),
                 first_index: 0,
                 index_count: indices.len() as u32,
@@ -1085,6 +1087,8 @@ mod tests {
                         scale: [1.2, 1.2, 1.2],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: builtin_uids::cube_mesh(),
                             materials: vec![Some(mat_polished)],
                             cast_shadow: true,
@@ -1107,6 +1111,8 @@ mod tests {
                         scale: [1.2, 1.2, 1.2],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: builtin_uids::cube_mesh(),
                             materials: vec![Some(mat_rough)],
                             cast_shadow: true,
@@ -1129,6 +1135,8 @@ mod tests {
                         scale: [1.2, 1.2, 1.2],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: builtin_uids::cube_mesh(),
                             materials: vec![Some(mat_ceramic)],
                             cast_shadow: true,
@@ -1151,6 +1159,8 @@ mod tests {
                         scale: [1.2, 1.2, 1.2],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: builtin_uids::cube_mesh(),
                             materials: vec![Some(mat_tiles)],
                             cast_shadow: true,
@@ -1173,6 +1183,8 @@ mod tests {
                         scale: [10.0, 1.0, 8.0],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: builtin_uids::plane_mesh(),
                             materials: vec![Some(mat_ground)],
                             cast_shadow: false,
@@ -1672,6 +1684,8 @@ mod tests {
                         scale: [12.0, 1.0, 12.0],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: builtin_uids::plane_mesh(),
                             materials: vec![Some(mat_floor)],
                             cast_shadow: false,
@@ -1694,6 +1708,8 @@ mod tests {
                         scale: [1.0; 3],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: pedestal_uid,
                             materials: vec![Some(mat_stone)],
                             cast_shadow: true,
@@ -1735,6 +1751,8 @@ mod tests {
                         scale: [1.0; 3],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: sculpture_uid,
                             materials: vec![Some(mat_gold)],
                             cast_shadow: true,
@@ -1757,6 +1775,8 @@ mod tests {
                         scale: [0.36, 0.36, 0.36],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: beacon_uid,
                             materials: vec![Some(mat_emissive)],
                             cast_shadow: true,
@@ -1779,6 +1799,8 @@ mod tests {
                         scale: [0.65, 1.8, 0.65],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: pedestal_uid,
                             materials: vec![Some(mat_stone)],
                             cast_shadow: true,
@@ -1801,6 +1823,8 @@ mod tests {
                         scale: [0.65, 1.8, 0.65],
                         visible: true,
                         mesh_renderer: Some(MeshRendererToml {
+                            lod_meshes: vec![],
+                            material_overrides: vec![],
                             mesh: pedestal_uid,
                             materials: vec![Some(mat_gold)],
                             cast_shadow: true,

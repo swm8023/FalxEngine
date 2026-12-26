@@ -8,9 +8,10 @@ import { SegmentedControl, ToggleSwitch } from "@/components/properties/SelectAn
 import { PropertyRow } from "@/components/properties/PropertySheet";
 import { customizationRegistry } from "@/core/propertyRegistry";
 import { useEditorStore } from "@/core/editorStore";
+import { useStreamingStore } from "@/core/streamingStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { MaterialInspector2 } from "@/panels/MaterialInspector2";
-import type { CameraData, EnvironmentData, LightData, ModelInspection, ModelSlotInfo } from "@/core/types";
+import type { CameraData, EnvironmentData, LightData, LodMeshRef, MaterialOverride, ModelInspection, ModelSlotInfo } from "@/core/types";
 
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
@@ -40,16 +41,36 @@ const PLANE_AXES: Array<{ value: string; label: string; normal: [number, number,
 
 const MaterialSlotsDrawer: React.FC<{
   entityId: number;
-  meshUid: string;
+  baseMesh: string;
+  lodMeshes: LodMeshRef[];
+  assignments: MaterialOverride[];
   overrides: Array<string | null>;
   disabled?: boolean;
   showDescriptions?: boolean;
-}> = ({ entityId, meshUid, overrides, disabled, showDescriptions }) => {
+}> = ({ entityId, baseMesh, lodMeshes, assignments, overrides, disabled, showDescriptions }) => {
   const { bridge, snapshot, stateVersion, syncFromBridge, openAssetTab } = useEditorStore();
   const pushLog = useConsoleStore((s) => s.push);
   const [modelInfo, setModelInfo] = useState<ModelInspection | null>(null);
   const [expandedSlots, setExpandedSlots] = useState<Record<number, boolean>>({});
-
+  const [scope, setScope] = useState<number | undefined>();
+  const components = snapshot.scene?.entities.find((e) => e.id === entityId)?.components;
+  const mode = String(components?.["falx.load_mode"]?.mode ?? "auto");
+  const levels = components?.["falx.lod"]?.levels;
+  const tracksLod = Boolean(components?.["falx.lod"]);
+  const refreshStreaming = useStreamingStore((s) => s.refresh);
+  const status = useStreamingStore((s) => s.snapshot?.mesh_lods?.[entityId]);
+  useEffect(() => {
+    if (!tracksLod) return;
+    refreshStreaming();
+    const timer = window.setInterval(refreshStreaming, 650);
+    return () => window.clearInterval(timer);
+  }, [tracksLod, refreshStreaming, entityId]);
+  const tiers = Array.isArray(levels) ? levels as {mesh?: string}[] : [];
+  const tierCount = Math.max(1 + lodMeshes.length, tiers.length);
+  const lod = scope != null && scope < tierCount ? scope : undefined;
+  const selectedMesh = lod == null ? undefined : lodMeshes[lod - 1];
+  const meshUid = (lod != null ? tiers[lod]?.mesh : undefined)
+    ?? (typeof selectedMesh === "string" ? selectedMesh : selectedMesh?.mesh) ?? baseMesh;
   const meshAsset = snapshot.assets.find((a) => a.uid === meshUid);
 
   useEffect(() => {
@@ -72,12 +93,24 @@ const MaterialSlotsDrawer: React.FC<{
   }, [bridge, meshUid, meshAsset?.builtin, meshAsset?.hasMeta, stateVersion]);
 
   const modelSlots: ModelSlotInfo[] = modelInfo?.uid === meshUid ? modelInfo.material_slots : [];
-  const slotCount = Math.max(1, modelSlots.length, overrides.length);
+  const positional = typeof selectedMesh === "object" ? selectedMesh.materials
+    : selectedMesh ? [] : overrides;
+  const slotCount = modelSlots.length || Math.max(1, positional.length);
+  const slotId = (idx: number) => modelSlots[idx]?.slot_id || (meshAsset?.builtin && idx === 0 ? "main" : "");
+  const assignment = (slot: string, tier?: number) =>
+    assignments.find((a) => a.slot === slot && a.lod === tier)?.material;
 
   const setSlot = (idx: number, matUid: string | null) => {
     if (!bridge) return;
     try {
-      bridge.setEntityMaterial(entityId, idx, matUid ?? "");
+      const slot = slotId(idx);
+      if (slot && (matUid || assignment(slot, lod))) {
+        const next = assignments.filter((a) => a.slot !== slot || a.lod !== lod);
+        if (matUid) next.push({ slot, lod, material: matUid });
+        bridge.editComponentField(entityId, "falx.mesh_renderer", ["material_overrides"], next);
+      } else if (lod == null) {
+        bridge.setEntityMaterial(entityId, idx, matUid ?? "");
+      }
       syncFromBridge();
     } catch (err) {
       pushLog((err as Error).message, "error");
@@ -86,11 +119,49 @@ const MaterialSlotsDrawer: React.FC<{
 
   return (
     <div className="mat-slots-list">
+      <span className="mat-slot-title">
+        软引用 · {mode === "always_resident" ? "常驻" : mode === "on_demand" ? "手动请求" : "自动"}
+      </span>
+      {tracksLod && status && (
+        <span className="mat-slot-title">
+          目标 {status[0] == null ? "无" : `LOD${status[0]}`} · 当前 {status[1] == null ? "未显示" : `LOD${status[1]}`}
+        </span>
+      )}
+      <select
+        aria-label="材质覆盖范围"
+        value={lod ?? "shared"}
+        onChange={(e) => setScope(e.target.value === "shared" ? undefined : Number(e.target.value))}
+      >
+        <option value="shared">跨 LOD 共享</option>
+        {Array.from({ length: tierCount }, (_, i) => <option key={i} value={i}>仅 LOD{i}</option>)}
+      </select>
+      {lod != null && lod > 0 && !tiers[lod]?.mesh && (
+        <AssetRefInput
+          label={`LOD${lod} 网格`}
+          value={meshUid}
+          assetKind="Mesh"
+          disabled={disabled}
+          nullable={false}
+          onChange={(uid) => {
+            if (!bridge || !uid) return;
+            const next = Array.from({ length: tierCount - 1 }, (_, i) => i + 1 === lod ? uid : lodMeshes[i] ?? baseMesh);
+            try {
+              bridge.editComponentField(entityId, "falx.mesh_renderer", ["lod_meshes"], next);
+              syncFromBridge();
+            } catch (err) {
+              pushLog(String(err), "error");
+            }
+          }}
+        />
+      )}
       {Array.from({ length: slotCount }, (_, idx) => {
         const slotInfo = modelSlots[idx];
-        const overrideUid = overrides[idx] || null;
+        const slot = slotId(idx);
+        if (slotInfo?.slot_id && modelSlots.findIndex((s) => s.slot_id === slot) !== idx) return null;
+        const overrideUid = assignment(slot, lod) || (lod == null ? positional[idx] : null);
+        const inheritedUid = assignment(slot) || positional[idx];
         const defaultUid = slotInfo?.current_material || null;
-        const effectiveUid = overrideUid || defaultUid;
+        const effectiveUid = overrideUid || inheritedUid || defaultUid;
         const effectiveAsset = effectiveUid
           ? snapshot.assets.find((a) => a.uid === effectiveUid) ?? null
           : null;
@@ -105,17 +176,17 @@ const MaterialSlotsDrawer: React.FC<{
         return (
           <div key={idx} className={`mat-slot-item${isOverridden ? " overridden" : ""}`}>
             <div className="mat-slot-head">
-              <span className="mat-slot-title" title={slotInfo?.slot_key || title}>
+              <span className="mat-slot-title" title={slot || slotInfo?.slot_key || title}>
                 {title}
               </span>
               <span className={`mat-slot-pill ${isOverridden ? "override" : "default"}`}>
-                {isOverridden ? "实体覆写" : "模型默认"}
+                {isOverridden ? "实体覆写" : inheritedUid ? "继承共享" : "模型默认"}
               </span>
               {isOverridden && !disabled && (
                 <button
                   type="button"
                   className="prop-reset-btn"
-                  title="恢复使用模型默认材质"
+                  title="清除覆盖，恢复继承"
                   aria-label={`恢复槽位 ${idx} 默认材质`}
                   onClick={() => setSlot(idx, null)}
                 >
@@ -145,7 +216,7 @@ const MaterialSlotsDrawer: React.FC<{
               value={effectiveUid}
               assetKind="Material"
               nullable={isOverridden}
-              disabled={disabled}
+              disabled={disabled || (lod != null && !slot)}
               emptyLabel="使用模型默认材质"
               ownerSourceFile={meshAsset?.sourceFile}
               onChange={(nextUid) => setSlot(idx, nextUid)}
@@ -162,7 +233,7 @@ const MaterialSlotsDrawer: React.FC<{
                     void bridge
                       .extractModelSub(meshUid, effectiveAsset.subName!, "assets/extracted")
                       .then((newUid) => {
-                        if (newUid) bridge.setEntityMaterial(entityId, idx, newUid);
+                        if (newUid) setSlot(idx, newUid);
                         pushLog(`已提取内嵌材质 ${effectiveAsset.subName} 并绑定到槽位 ${idx}`, "info");
                         syncFromBridge();
                       })
@@ -379,9 +450,56 @@ export function registerBuiltinCustomizations(): void {
   if (builtinsRegistered) return;
   builtinsRegistered = true;
 
+  customizationRegistry.registerCustomization("component", "falx.lod", {
+    fullWidthFields: ["levels"],
+    fieldDrawers: {
+      levels: ({ value, allValues, onCommit, disabled }) => {
+        const levels = Array.isArray(value) ? value as Array<{ threshold: number }> : [];
+        const screen = allValues.metric === "screen_size";
+        const range = Number(allValues.lod_range ?? 128);
+        const add = () => {
+          if (!levels.length) {
+            onCommit(screen ? [{ threshold: 0.5 }, { threshold: 0 }] :
+              [{ threshold: range / 2 }, { threshold: range }]);
+            return;
+          }
+          const last = levels[levels.length - 1];
+          const before = levels[levels.length - 2]?.threshold ?? (screen ? 1 : 0);
+          // Split the last interval, preserving all earlier tier indices.
+          onCommit([...levels.slice(0, -1), { ...last, threshold: (before + last.threshold) / 2 },
+            { threshold: last.threshold }]);
+        };
+        return (
+          <div className="mat-slots-list">
+            {levels.map((level, i) => (
+              <PropertyRow key={i} label={`LOD${i}`}>
+                <DragNumberInput
+                  value={level.threshold} min={0} unit={screen ? undefined : "m"}
+                  speed={screen ? 0.005 : 0.1} disabled={disabled}
+                  onCommit={(threshold) => onCommit(levels.map((l, j) => j === i ? { ...l, threshold } : l))}
+                />
+              </PropertyRow>
+            ))}
+            <div className="mat-slot-head">
+              <button type="button" className="btn xs" disabled={disabled || levels.length >= 256} onClick={add}>
+                添加档位
+              </button>
+              <button type="button" className="btn xs"
+                disabled={disabled || levels.length <= Number(allValues.entry_lod ?? 0) + 1}
+                onClick={() => onCommit(levels.length <= 2 ? [] : levels.slice(0, -1))}>
+                移除末档
+              </button>
+            </div>
+          </div>
+        );
+      },
+    },
+  });
+
   // 1. MeshRenderer: multi-material slots + inline Material 2.0 + lightmap badge + planar reflection
   customizationRegistry.registerCustomization("component", "falx.mesh_renderer", {
     headerBadge: (ctx) => (ctx.data.lightmap ? "PBR + GI" : "PBR"),
+    hiddenFields: ["lod_meshes", "material_overrides"],
     fullWidthFields: ["materials", "reflection_plane"],
     fieldDrawers: {
       materials: ({ customizationCtx, disabled, showDescriptions }) => {
@@ -392,8 +510,11 @@ export function registerBuiltinCustomizations(): void {
           : [];
         return (
           <MaterialSlotsDrawer
+            key={entityId}
             entityId={entityId}
-            meshUid={meshUid}
+            baseMesh={meshUid}
+            lodMeshes={(customizationCtx.data.lod_meshes as LodMeshRef[] | undefined) ?? []}
+            assignments={(customizationCtx.data.material_overrides as MaterialOverride[] | undefined) ?? []}
             overrides={rawMats}
             disabled={disabled}
             showDescriptions={showDescriptions}

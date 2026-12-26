@@ -1,4 +1,5 @@
 mod compression;
+mod documents;
 
 use crate::{Result, export, mesh_thumbnail, project_assets};
 use falx_build::{
@@ -48,6 +49,8 @@ struct CookedBytes {
 }
 
 struct ProjectState {
+    revision: String,
+    versions: BTreeMap<AssetUid, String>,
     manifest: ProjectManifest,
     settings: RenderSettings,
     registry: AssetRegistry,
@@ -67,6 +70,7 @@ pub struct ProjectServer {
     read_only: bool,
     state: RwLock<ProjectState>,
     bootstrap: Mutex<compression::Bootstrap>,
+    startup_response: Mutex<compression::Bootstrap>,
     inflight_cook: Mutex<HashMap<(CookPlatform, AssetUid), SingleflightEntry>>,
     shader_build: Mutex<()>,
     shader_files: RwLock<HashMap<String, PathBuf>>,
@@ -128,6 +132,7 @@ impl ProjectServer {
             read_only,
             state: RwLock::new(state),
             bootstrap: Mutex::default(),
+            startup_response: Mutex::default(),
             inflight_cook: Mutex::new(HashMap::new()),
             shader_build: Mutex::new(()),
             shader_files: RwLock::new(HashMap::new()),
@@ -150,7 +155,10 @@ impl ProjectServer {
             RenderSettings::default()
         };
         let (registry, _) = scan_store_with_options(store, write_missing_meta, true)?;
-        if registry.get(manifest.entry_scene).is_none() {
+        if registry
+            .get(manifest.entry_scene)
+            .is_none_or(|r| r.kind != ResourceKind::Scene)
+        {
             return Err(format!(
                 "project.toml entry_scene {} not found under assets/",
                 manifest.entry_scene
@@ -171,7 +179,30 @@ impl ProjectServer {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        // Compute the version once per index update, never per client connection.
+        let mut meta_hashes = HashMap::new();
+        let mut versions = BTreeMap::new();
+        for rec in registry.records.values().filter(|r| !r.is_builtin) {
+            let meta = rec.meta_file.as_ref().map(|path| {
+                meta_hashes
+                    .entry(path)
+                    .or_insert_with(|| store.file_hash_prefix(path).ok())
+                    .clone()
+            });
+            let digest = sha256(&serde_json::to_vec(&(rec, meta))?);
+            versions.insert(rec.uid, hex_encode(&digest[..16]));
+        }
+        let revision = hex_encode(&sha256(&serde_json::to_vec(&(
+            &manifest,
+            &settings,
+            &versions,
+            store.read_file(TEXTURE_SETTINGS_PATH).ok(),
+            store.read_file("settings/views.json").ok(),
+            store.read_file("cameras.json").ok(),
+        ))?));
         Ok(ProjectState {
+            revision,
+            versions,
             manifest,
             settings,
             registry,
@@ -238,7 +269,12 @@ impl ProjectServer {
         // 4. Project API endpoints.
         if req.path.starts_with("/api/") {
             let response = self.handle_api(&req);
-            return RouteResult::Handled(compression::api_response(&req, response, &self.bootstrap));
+            let cache = if req.path == "/api/project/document" {
+                &self.startup_response
+            } else {
+                &self.bootstrap
+            };
+            return RouteResult::Handled(compression::api_response(&req, response, cache));
         }
 
         RouteResult::NotHandled
@@ -731,14 +767,17 @@ impl ProjectServer {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/api/editor/capabilities") => {
                 let guard = self.state.read().unwrap();
-                match crate::native_project::capabilities(&self.project_root, &guard.registry) {
+                match crate::native_project::capabilities(&self.project_root, &guard.revision) {
                     Ok(body) => HttpResponse::json(200, body),
                     Err(e) => HttpResponse::text(500, e.to_string()),
                 }
             }
             ("GET", "/api/project/bootstrap") => self.api_bootstrap(),
             ("GET", "/api/project/analyze") => self.api_analyze(req.query.as_deref()),
-            ("GET", "/api/project/gameplay") => self.api_behaviors(),
+            ("GET", "/api/project/document") => self.api_document(req.query.as_deref()),
+            ("GET", "/api/project/catalog") => self.api_catalog(req.query.as_deref()),
+            ("GET", "/api/project/gameplay") => self.api_play_index(),
+            ("POST", "/api/project/rescan") if !req.body.is_empty() => self.api_refresh(&req.body),
             ("POST", "/api/project/rescan") => self.api_rescan(),
             ("PUT", "/api/project/files") => self.api_save_files(&req.body),
             ("POST", "/api/assets/import") => self.api_import_asset(req),
@@ -750,7 +789,7 @@ impl ProjectServer {
             ("POST", "/api/shaders/compile-one") => {
                 self.api_compile_single_shader(req.query.as_deref())
             }
-            ("GET", "/api/shaders/watch") => self.api_watch_shaders(),
+            ("GET", "/api/shaders/watch") => self.api_watch_shaders(req.query.as_deref()),
             ("GET", "/api/project/archive.zip") => self.api_download_archive(),
             _ => {
                 if req.method == "GET"
@@ -913,34 +952,23 @@ impl ProjectServer {
         }
     }
 
-    fn collect_authoring_text_files(
-        &self,
-    ) -> std::result::Result<BTreeMap<String, String>, String> {
-        let mut out = BTreeMap::new();
-        let files = self.store.list_files().map_err(|e| e.0)?;
-        for rel in files {
-            if !is_lightweight_authoring_file(&rel) {
-                continue;
-            }
-            if let Ok(bytes) = self.store.read_file(&rel)
-                && let Ok(text) = String::from_utf8(bytes)
-            {
-                out.insert(rel, text);
-            }
-        }
-        Ok(out)
-    }
-
     fn api_gameplay_build(&self, query: Option<&str>) -> HttpResponse {
         let params = parse_query(query);
         let target = params.get("target").map(String::as_str).unwrap_or("");
         if !matches!(target, "web" | "windows-debug" | "windows-release") {
             return HttpResponse::text(400, "invalid gameplay target");
         }
+        let state = self.state.read().unwrap();
+        if params
+            .get("revision")
+            .is_some_and(|rev| *rev != state.revision)
+        {
+            return HttpResponse::text(409, "工程版本已更新，请重新启动 Play");
+        }
         let result = (|| -> Result<Vec<u8>> {
             let root = &self.workspace_root;
-            let source =
-                crate::gameplay::source(root, &self.store, &self.state.read().unwrap().registry)?;
+            let source = crate::gameplay::source(root, &self.store, &state.registry)?;
+            drop(state);
             let bytes = match source {
                 None => Vec::new(),
                 Some(path) if target == "web" => {
@@ -968,34 +996,7 @@ impl ProjectServer {
         }
     }
 
-    fn api_behaviors(&self) -> HttpResponse {
-        let mut out = BTreeMap::new();
-        let Ok(files) = self.store.list_files() else {
-            return HttpResponse::text(500, "failed listing project files");
-        };
-        for rel in files {
-            let lower = rel.to_ascii_lowercase();
-            if !((lower.starts_with("gameplay/") && lower.ends_with(".rs"))
-                || lower.ends_with(".ui.toml"))
-            {
-                continue;
-            }
-            if let Ok(bytes) = self.store.read_file(&rel)
-                && let Ok(text) = String::from_utf8(bytes)
-            {
-                out.insert(rel, text);
-            }
-        }
-        let payload = serde_json::json!({ "files": out });
-        HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
-    }
-
-    fn api_bootstrap(&self) -> HttpResponse {
-        let files = match self.collect_authoring_text_files() {
-            Ok(f) => f,
-            Err(e) => return HttpResponse::text(500, e),
-        };
-        let guard = self.state.read().unwrap();
+    fn bootstrap_info(&self, guard: &ProjectState) -> serde_json::Value {
         let dir_name = self
             .project_root
             .file_name()
@@ -1006,24 +1007,29 @@ impl ProjectServer {
         } else {
             format!("后端工程 · {dir_name}")
         };
-        let payload = serde_json::json!({
+        serde_json::json!({
             "name": guard.manifest.name,
             "engine_version": guard.manifest.engine_version,
             "entry_scene": guard.manifest.entry_scene.to_canonical(),
             "read_only": self.read_only,
             "project_label": label,
             "project_id": crate::native_project::project_id(&self.project_root),
-            "file_hashes": crate::native_project::file_hashes(&files),
-            "registry": &guard.registry,
-            "files": files,
-        });
-        match serde_json::to_vec(&payload) {
+            "protocol": 2,
+            "revision": guard.revision,
+            "editor_startup_scene": guard.startup_scene(),
+        })
+    }
+
+    fn api_bootstrap(&self) -> HttpResponse {
+        let info = self.bootstrap_info(&self.state.read().unwrap());
+        match serde_json::to_vec(&info) {
             Ok(body) => HttpResponse::json(200, body),
             Err(e) => HttpResponse::text(500, e.to_string()),
         }
     }
 
     fn api_rescan(&self) -> HttpResponse {
+        let _guard = self.import_lock.lock().unwrap();
         match Self::load_state(&self.store, !self.read_only) {
             Ok(next) => {
                 *self.state.write().unwrap() = next;
@@ -1042,8 +1048,7 @@ impl ProjectServer {
             Err(e) => return HttpResponse::text(400, format!("invalid save payload: {e}")),
         };
         for path in req.writes.keys().chain(req.deletes.iter()) {
-            // The bootstrap includes code for the property inspector. Only the trusted
-            // project checkout may supply code that will be compiled and signed.
+            // Only the trusted project checkout may supply code to compile and sign.
             if path.to_ascii_lowercase().ends_with(".rs") {
                 return HttpResponse::text(403, "Edit Rust gameplay in the project checkout");
             }
@@ -1056,9 +1061,9 @@ impl ProjectServer {
         }
 
         let _guard = self.import_lock.lock().unwrap();
-        if let Some(id) = &req.project_id
-            && (id != &crate::native_project::project_id(&self.project_root)
-                || req.base_hashes.is_none())
+        if req.project_id.as_deref()
+            != Some(crate::native_project::project_id(&self.project_root).as_str())
+            || req.base_hashes.is_none()
         {
             return HttpResponse::text(409, "工程已切换或缺少版本信息，请重新连接");
         }
@@ -1163,15 +1168,13 @@ impl ProjectServer {
                         }
                     }
                 }
-                let registry_json = next.registry.clone();
-                *self.state.write().unwrap() = next;
+                let change = self.publish(next);
                 let payload = serde_json::json!({
                     "ok": true,
                     "file_hashes": crate::native_project::file_hashes(&req.writes),
                     "invalidated_uids": invalidated_uids.iter().map(|u| u.to_canonical()).collect::<Vec<_>>(),
-                    "registry": registry_json,
                 });
-                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+                change.response(payload)
             }
             Err(e) => HttpResponse::text(400, format!("saved files failed validation: {e}")),
         }
@@ -1270,16 +1273,14 @@ impl ProjectServer {
             .as_ref()
             .and_then(|m| self.store.read_file(m).ok())
             .and_then(|b| String::from_utf8(b).ok());
-        let registry = next.registry.clone();
-        *self.state.write().unwrap() = next;
+        let change = self.publish(next);
         let payload = serde_json::json!({
             "uid": record.uid.to_canonical(),
             "record": record,
             "meta_hash": meta_text.as_ref().map(|text| hex_encode(&sha256(text.as_bytes()))),
             "meta_text": meta_text,
-            "registry": registry,
         });
-        HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+        change.response(payload)
     }
 
     fn api_move_asset(&self, body: &[u8]) -> HttpResponse {
@@ -1296,6 +1297,7 @@ impl ProjectServer {
         if !req.new_path.starts_with("assets/") || validate_path(&req.new_path).is_err() {
             return HttpResponse::text(400, "destination must be a valid path under assets/");
         }
+        let _guard = self.import_lock.lock().unwrap();
         let record = {
             let guard = self.state.read().unwrap();
             match guard.registry.get(uid).cloned() {
@@ -1330,17 +1332,15 @@ impl ProjectServer {
                     .get(uid)
                     .map(|r| r.package_path.as_str().to_owned())
                     .unwrap_or_default();
-                let registry = next.registry.clone();
-                *self.state.write().unwrap() = next;
-                let files = self.collect_authoring_text_files().unwrap_or_default();
+                let change = self.publish(next);
+                let files = self.changed_files(&change.registry, &[uid]);
                 let payload = serde_json::json!({
                     "uid": uid.to_canonical(),
                     "package_path": new_pkg,
-                    "registry": registry,
                     "file_hashes": crate::native_project::file_hashes(&files),
                     "files": files,
                 });
-                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+                change.response(payload)
             }
             Err(e) => HttpResponse::text(500, format!("rescan after move failed: {e}")),
         }
@@ -1357,8 +1357,12 @@ impl ProjectServer {
         let Ok(uid) = AssetUid::parse(&req.uid) else {
             return HttpResponse::text(400, "invalid uid");
         };
+        let _guard = self.import_lock.lock().unwrap();
         let record = {
             let guard = self.state.read().unwrap();
+            if uid == guard.manifest.entry_scene {
+                return HttpResponse::text(409, "不能删除工程入口场景");
+            }
             match guard.registry.get(uid).cloned() {
                 Some(r) if !r.is_builtin && r.sub_name.is_none() => r,
                 _ => return HttpResponse::text(404, "deletable asset not found"),
@@ -1386,17 +1390,15 @@ impl ProjectServer {
             .remove_file(&format!(".falx/thumbnails/{uid}.png"));
         match Self::load_state(&self.store, true) {
             Ok(next) => {
-                let registry = next.registry.clone();
-                *self.state.write().unwrap() = next;
-                let files = self.collect_authoring_text_files().unwrap_or_default();
+                let change = self.publish(next);
+                let files = BTreeMap::<String, String>::new();
                 let payload = serde_json::json!({
                     "deleted": true,
                     "referencers": Vec::<String>::new(),
-                    "registry": registry,
                     "file_hashes": crate::native_project::file_hashes(&files),
                     "files": files,
                 });
-                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+                change.response(payload)
             }
             Err(e) => HttpResponse::text(500, format!("rescan after delete failed: {e}")),
         }
@@ -1655,16 +1657,14 @@ impl ProjectServer {
         }
         match Self::load_state(&self.store, true) {
             Ok(next) => {
-                let registry = next.registry.clone();
-                *self.state.write().unwrap() = next;
-                let files = self.collect_authoring_text_files().unwrap_or_default();
+                let change = self.publish(next);
+                let files = self.changed_files(&change.registry, &[new_uid, model_uid]);
                 let payload = serde_json::json!({
                     "uid": new_uid.to_canonical(),
-                    "registry": registry,
                     "file_hashes": crate::native_project::file_hashes(&files),
                     "files": files,
                 });
-                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+                change.response(payload)
             }
             Err(e) => HttpResponse::text(500, format!("rescan after extract failed: {e}")),
         }
@@ -1786,7 +1786,7 @@ impl ProjectServer {
         }
     }
 
-    fn api_watch_shaders(&self) -> HttpResponse {
+    fn api_watch_shaders(&self, query: Option<&str>) -> HttpResponse {
         let Ok(files) = self.store.list_files() else {
             return HttpResponse::text(500, "failed listing workspace files");
         };
@@ -1837,11 +1837,15 @@ impl ProjectServer {
             }
         }
         let fingerprint = hex_encode(&sha256(&digest_input)[..16]);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "fingerprint": fingerprint,
-            "shaders": shaders,
-            "wesl_hashes": wesl_hashes,
+            "project_revision": self.state.read().unwrap().revision,
         });
+        let params = parse_query(query);
+        if !params.contains_key("summary") && params.get("previous") != Some(&fingerprint) {
+            payload["shaders"] = serde_json::json!(shaders);
+            payload["wesl_hashes"] = serde_json::json!(wesl_hashes);
+        }
         HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
     }
 
@@ -1994,8 +1998,7 @@ impl ProjectServer {
         }
         match Self::load_state(&self.store, true) {
             Ok(next) => {
-                let registry = next.registry.clone();
-                *self.state.write().unwrap() = next;
+                let change = self.publish(next);
                 let text = String::from_utf8(new_bytes).unwrap_or_default();
                 let mut updated_files = BTreeMap::new();
                 updated_files.insert(rec.source_file.clone(), text);
@@ -2005,9 +2008,8 @@ impl ProjectServer {
                     "updated_files": updated_files,
                     "file_hashes": crate::native_project::file_hashes(&updated_files),
                     "invalidated_uids": invalidated_uids.iter().map(|u| u.to_canonical()).collect::<Vec<_>>(),
-                    "registry": registry,
                 });
-                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+                change.response(payload)
             }
             Err(e) => HttpResponse::text(500, format!("rescan after ghost cleanup failed: {e}")),
         }
@@ -2075,8 +2077,7 @@ impl ProjectServer {
         }
         match Self::load_state(&self.store, true) {
             Ok(next) => {
-                let registry = next.registry.clone();
-                *self.state.write().unwrap() = next;
+                let change = self.publish(next);
                 let text = String::from_utf8(new_bytes).unwrap_or_default();
                 let mut updated_files = BTreeMap::new();
                 updated_files.insert(meta_path.clone(), text);
@@ -2086,9 +2087,8 @@ impl ProjectServer {
                     "updated_files": updated_files,
                     "file_hashes": crate::native_project::file_hashes(&updated_files),
                     "invalidated_uids": [uid.to_canonical()],
-                    "registry": registry,
                 });
-                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+                change.response(payload)
             }
             Err(e) => HttpResponse::text(500, format!("rescan after sRGB fix failed: {e}")),
         }
@@ -2610,7 +2610,7 @@ mod tests {
         let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), true).unwrap();
         let doc = crate::native_project::capabilities(
             &srv.project_root,
-            &srv.state.read().unwrap().registry,
+            &srv.state.read().unwrap().revision,
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&doc).unwrap();
@@ -2646,17 +2646,126 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_is_a_summary_and_document_is_scoped() {
+        let dir = create_temp_project("document");
+        let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), false).unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&srv.api_bootstrap().body).unwrap();
+        for private in ["registry", "files", "file_hashes"] {
+            assert!(info.get(private).is_none(), "bootstrap included {private}");
+        }
+        let uid = info["editor_startup_scene"].as_str().unwrap();
+        let res = srv.handle_api(&HttpRequest {
+            method: "GET".into(),
+            path: "/api/project/document".into(),
+            target: String::new(),
+            query: Some(format!("uid={uid}&root=1")),
+            headers: HashMap::new(),
+            body: vec![],
+        });
+        assert_eq!(res.status, 200);
+        let doc: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(doc["project_id"], info["project_id"]);
+        assert!(doc["files"]["project.toml"].is_string());
+        assert!(doc["files"]["assets/scenes/main.scene.toml"].is_string());
+        assert!(
+            doc["files"]
+                .get("assets/textures/brick_albedo.png.meta")
+                .is_none()
+        );
+        assert!(
+            doc["registry"]["path_to_uid"]
+                .get("/assets/textures/brick_albedo")
+                .is_none()
+        );
+        assert_eq!(srv.cook_counter.load(Ordering::SeqCst), 0);
+        let registry = serde_json::from_value(doc["registry"].clone()).unwrap();
+        let files = doc["files"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().as_bytes().to_vec()))
+            .collect();
+        assert!(
+            DirectoryProject::from_bootstrap(registry, files)
+                .unwrap()
+                .active_scene_toml()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn scoped_catalog_refresh_and_partial_save_preserve_unread_files() {
+        let dir = create_temp_project("refresh");
+        let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), false).unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&srv.api_bootstrap().body).unwrap();
+        let uid = info["editor_startup_scene"].as_str().unwrap();
+        assert_eq!(
+            srv.api_document(Some(&format!("uid={uid}&revision=wrong")))
+                .status,
+            409
+        );
+        assert_eq!(srv.api_document(Some("uid=../project.toml")).status, 400);
+        let doc: serde_json::Value =
+            serde_json::from_slice(&srv.api_document(Some(&format!("uid={uid}&root=1"))).body)
+                .unwrap();
+        let rows: serde_json::Value =
+            serde_json::from_slice(&srv.api_catalog(Some("folder=/assets/textures")).body).unwrap();
+        assert_eq!(rows["registry"]["records"].as_object().unwrap().len(), 1);
+        assert_eq!(rows["folders"]["/assets/scenes"], 1);
+        assert!(rows.get("files").is_none());
+        let matches: serde_json::Value =
+            serde_json::from_slice(&srv.api_catalog(Some("search=brick&kind=Texture")).body)
+                .unwrap();
+        assert_eq!(rows["registry"], matches["registry"]);
+        let unread = dir.join("assets/materials/ground.material.toml");
+        let before = fs::read(&unread).unwrap();
+        let request = serde_json::json!({
+            "project_id": info["project_id"], "active":uid, "versions":doc["versions"],
+            "documents":[uid], "hashes":doc["file_hashes"],
+        });
+        let refresh = || -> serde_json::Value {
+            let resp = srv.api_refresh(request.to_string().as_bytes());
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            serde_json::from_slice(&resp.body).unwrap()
+        };
+        assert_eq!(refresh()["files"], serde_json::json!({}));
+        fs::write(dir.join("cameras.json"), "{\"x\":1}").unwrap();
+        let changed = refresh();
+        assert_eq!(
+            changed["files"],
+            serde_json::json!({"cameras.json":"{\"x\":1}"})
+        );
+        let save = serde_json::json!({
+            "project_id":info["project_id"], "base_hashes":changed["file_hashes"],
+            "writes":{"cameras.json":"{\"x\":2}"}
+        });
+        let saved = srv.api_save_files(save.to_string().as_bytes());
+        assert_eq!(saved.status, 200);
+        let receipt: serde_json::Value = serde_json::from_slice(&saved.body).unwrap();
+        assert_eq!(receipt["registry"]["records"], serde_json::json!({}));
+        assert_ne!(receipt["file_hashes"], changed["file_hashes"]);
+        assert_eq!(srv.api_save_files(save.to_string().as_bytes()).status, 409);
+        assert_eq!(fs::read(unread).unwrap(), before);
+        assert_eq!(srv.cook_counter.load(Ordering::SeqCst), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn native_save_compares_all_versions_before_writing() {
         let dir = create_temp_project("conflict");
         let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), false).unwrap();
         let before = fs::read(dir.join("project.toml")).unwrap();
         let req = serde_json::json!({
+            "project_id":crate::native_project::project_id(&srv.project_root),
             "writes":{"project.toml":"invalid"},
             "base_hashes":{"project.toml":"wrong"}
         });
         assert_eq!(srv.api_save_files(req.to_string().as_bytes()).status, 409);
         assert_eq!(fs::read(dir.join("project.toml")).unwrap(), before);
-        let doc: serde_json::Value = serde_json::from_slice(&srv.api_bootstrap().body).unwrap();
+        let uid = srv.state.read().unwrap().startup_scene();
+        let doc: serde_json::Value =
+            serde_json::from_slice(&srv.api_document(Some(&format!("uid={uid}&root=1"))).body)
+                .unwrap();
         assert_eq!(
             doc["file_hashes"]["project.toml"],
             hex_encode(&sha256(&before))
@@ -2768,6 +2877,23 @@ mod tests {
             )
             .unwrap();
             let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), false).unwrap();
+            let partial = srv.api_document(Some(&format!("uid={scene}")));
+            let query: serde_json::Value = serde_json::from_slice(&partial.body).unwrap();
+            assert_eq!(query["files"].as_object().unwrap().len(), 1);
+            assert!(query["files"]["assets/scenes/served.scene.toml"].is_string());
+            assert_eq!(
+                query["behavior_schemas"]["gameplay/served.rs"][0]["name"],
+                "window"
+            );
+            assert!(!String::from_utf8_lossy(&partial.body).contains("pub struct Behavior"));
+            let play: serde_json::Value =
+                serde_json::from_slice(&srv.api_play_index().body).unwrap();
+            assert_eq!(play["ui_layouts"]["/assets/ui/popup"], popup.to_canonical());
+            assert_eq!(
+                play["scenes"]["/assets/scenes/served"],
+                scene.to_canonical()
+            );
+            assert!(play.get("files").is_none());
             assert!(
                 srv.try_fresh_cache_file_path(CookPlatform::Web, scene)
                     .is_none()
@@ -2832,9 +2958,15 @@ mod tests {
         );
         assert!(boot_hdr.starts_with("HTTP/1.1 200"));
         let boot_json: serde_json::Value = serde_json::from_slice(&boot_body).unwrap();
-        let files_obj = boot_json["files"].as_object().unwrap();
-        assert!(!files_obj.contains_key("assets/textures/brick_albedo.png"));
-        assert!(files_obj.contains_key("assets/textures/brick_albedo.png.meta"));
+        assert!(boot_json.get("files").is_none());
+        let document = srv.api_document(Some(&format!("uid={tex_uid}")));
+        let doc: serde_json::Value = serde_json::from_slice(&document.body).unwrap();
+        assert!(
+            doc["files"]
+                .get("assets/textures/brick_albedo.png")
+                .is_none()
+        );
+        assert!(doc["files"]["assets/textures/brick_albedo.png.meta"].is_string());
 
         // Fire 6 concurrent requests for the same uncached UID -> singleflight cooks EXACTLY ONCE.
         let mut handles = Vec::new();
@@ -3041,11 +3173,17 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
         assert!(insp_json["audit"]["total_variants"].as_u64().unwrap() >= 1);
 
         // 3. Watch endpoint changes fingerprint when `.wesl` is edited; broken `.wesl` returns 422 structured diagnostic.
-        let w1: serde_json::Value = serde_json::from_slice(&srv.api_watch_shaders().body).unwrap();
+        let w1: serde_json::Value =
+            serde_json::from_slice(&srv.api_watch_shaders(None).body).unwrap();
         let fp1 = w1["fingerprint"].as_str().unwrap().to_owned();
         let broken_wesl = good_wesl.replace("mat.base_color.rgb", "mat.nonexistent_field.rgb");
-        fs::write(proj_dir.join("assets/shaders/test_custom.wesl"), broken_wesl).unwrap();
-        let w2: serde_json::Value = serde_json::from_slice(&srv.api_watch_shaders().body).unwrap();
+        fs::write(
+            proj_dir.join("assets/shaders/test_custom.wesl"),
+            broken_wesl,
+        )
+        .unwrap();
+        let w2: serde_json::Value =
+            serde_json::from_slice(&srv.api_watch_shaders(None).body).unwrap();
         assert_ne!(fp1, w2["fingerprint"].as_str().unwrap());
         let failed = srv.api_shader_manifest(Some(&query));
         assert_eq!(failed.status, 422);
@@ -3071,7 +3209,10 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
         master2
             .params
             .insert("base_color".into(), ParamValue::Vec4([0.9, 0.1, 0.1, 1.0]));
+        let master_path = "assets/materials/m_master.material.toml";
         let save_body = serde_json::json!({
+            "project_id":crate::native_project::project_id(&srv.project_root),
+            "base_hashes":{(master_path):hex_encode(&sha256(&srv.store.read_file(master_path).unwrap()))},
             "writes": {
                 "assets/materials/m_master.material.toml": String::from_utf8(master2.to_toml_bytes().unwrap()).unwrap(),
             },

@@ -294,10 +294,15 @@ pub enum ResourceKind {
     Behavior = 9,
     Font = 10,
     WorldManifest = 11,
-    Section = 12,
+    #[serde(alias = "Section")]
+    Cell = 12,
 }
 
 impl ResourceKind {
+    /// Legacy Rust spelling. Wire kind 12 remains stable.
+    #[allow(non_upper_case_globals)]
+    pub const Section: Self = Self::Cell;
+
     pub fn from_u32(v: u32) -> Result<Self> {
         match v {
             1 => Ok(Self::Scene),
@@ -311,7 +316,7 @@ impl ResourceKind {
             9 => Ok(Self::Behavior),
             10 => Ok(Self::Font),
             11 => Ok(Self::WorldManifest),
-            12 => Ok(Self::Section),
+            12 => Ok(Self::Cell),
             _ => Err(Error(format!("unknown resource kind {v}"))),
         }
     }

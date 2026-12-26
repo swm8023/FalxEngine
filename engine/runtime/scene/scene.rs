@@ -29,11 +29,12 @@ pub mod streaming;
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
 pub use streaming::{
-    AuthoredVisibility, DataLayerMembership, EntityAssetLeases, GroupResidencyState,
-    GroupResidencyTable, LodCutNode, LodTierRef, MeshRenderFlags, PRIORITY_CRITICAL, PRIORITY_HIGH,
-    PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxRuntime, SectionBoxStatus, SectionMembership,
-    StreamingSource, StreamingStepOutput, WorldStreamingState, step_lod_residency_and_cut,
-    step_section_boxes, step_world_streaming,
+    ActiveCell, AuthoredVisibility, Cell, CellMembership, CellRuntime, CellStatus,
+    DataLayerMembership, EntityAssetLeases, GroupResidencyState, GroupResidencyTable,
+    LevelActivity, LevelStatus, LodCutNode, LodTierRef, MeshRenderFlags, PRIORITY_CRITICAL,
+    PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxRuntime, SectionBoxStatus,
+    SectionMembership, StreamRequest, StreamingSource, StreamingStepOutput, WorldStreamingState,
+    step_lod_residency_and_cut, step_section_boxes, step_world_streaming,
 };
 
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
@@ -185,13 +186,15 @@ pub struct World {
 
 impl World {
     pub fn new(id: WorldId) -> Self {
+        let mut ecs = EcsWorld::new();
+        ecs.insert_resource(streaming::level::MountedFiles::default());
         Self {
             post_process: Default::default(),
             bypass_post_process: false,
             global_params: GlobalRenderParams::default(),
             id,
             instance_id: WorldInstanceId::next(),
-            ecs: EcsWorld::new(),
+            ecs,
             systems: Schedule::default(),
             #[cfg(feature = "ecs-monitor")]
             monitor: None,
@@ -217,11 +220,15 @@ impl World {
     }
 
     pub fn init_world_streaming(&mut self, manifest: WorldManifest) {
+        if !manifest.world_uid.is_nil() {
+            self.set_root_scene_uid(manifest.world_uid);
+        }
         let state = WorldStreamingState::from_manifest(manifest.clone());
         let active_layers = state.active_data_layers.clone();
         let table = GroupResidencyTable::from_manifest(&manifest, &active_layers);
         self.ecs.insert_resource(state);
         self.ecs.insert_resource(table);
+        self.create_cell_controls();
     }
 
     pub fn streaming_state(&self) -> Option<&WorldStreamingState> {
@@ -278,10 +285,11 @@ impl World {
     }
 
     pub fn update(&mut self, store: &AssetStore, dt: f32) {
+        animation::bind_clips(&mut self.ecs, store);
         ecs_stage!(
             self,
             "step_animations",
-            animation::step_animations(&mut self.ecs, store, dt)
+            animation::step_animations(&mut self.ecs, dt)
         );
         ecs_stage!(self, "Schedule::run", self.systems.run(&mut self.ecs));
         ecs_stage!(
@@ -374,13 +382,28 @@ impl World {
         let tiers: Vec<LodTierRef> = if !lod.levels.is_empty() {
             lod.levels
                 .iter()
-                .map(|lvl| {
+                .enumerate()
+                .map(|(index, lvl)| {
+                    let mesh = if lvl.mesh.is_nil() {
+                        mr.as_ref()
+                            .and_then(|r| r.mesh_for_lod(index))
+                            .unwrap_or_default()
+                    } else {
+                        lvl.mesh
+                    };
+                    let positional = mr
+                        .as_ref()
+                        .filter(|_| lvl.mesh.is_nil() && lvl.materials.is_empty())
+                        .map_or_else(
+                            || lvl.materials.clone(),
+                            |r| r.materials_for_lod(index).to_vec(),
+                        );
                     Self::build_lod_tier_ref(
                         lod.metric,
                         lod.hysteresis_ratio,
                         lod.preload_margin_ratio,
-                        lvl.mesh,
-                        lvl.materials.clone(),
+                        mesh,
+                        positional,
                         lvl.threshold,
                     )
                 })
@@ -425,6 +448,7 @@ impl World {
             entry_lod,
             tiers,
             render_flags,
+            target_lod: None,
             active_lod: None,
             leased_lods: SmallVec::new(),
             reported_ready_as_child: false,
@@ -565,6 +589,7 @@ impl World {
             }
         }
 
+        streaming::source::install_domains(self, &spawned);
         Ok((spawned, cameras, main_camera))
     }
 
@@ -620,11 +645,9 @@ impl World {
     /// Releases every active `AssetLease` held by entities or streaming boxes in this `World`
     /// (called prior to dropping/replacing the world on `load_scene` or PIE stop).
     pub fn release_all_leases(&mut self, lifecycle: &mut AssetLifecycleManager) {
-        let entities: Vec<Entity> = self
-            .ecs
-            .query::<Entity>()
-            .iter(&self.ecs)
-            .collect();
+        self.release_file_leases(lifecycle);
+        streaming::demand::release(&mut self.ecs, lifecycle);
+        let entities: Vec<Entity> = self.ecs.query::<Entity>().iter(&self.ecs).collect();
         let mut opt = Some(lifecycle);
         for entity in entities {
             self.release_entity_residency(entity, &mut opt);
@@ -648,24 +671,7 @@ impl World {
         store: &AssetStore,
         target: TargetId,
     ) -> Result<Vec<Entity>> {
-        section.validate()?;
-        // Ensure idempotency if re-mounting the same SectionId.
-        if self
-            .section_source_id_to_entity
-            .keys()
-            .any(|(sid, _)| *sid == section.section_id)
-        {
-            self.unmount_section(section.section_id, None);
-        }
-        let (spawned, _, _) = self.spawn_section_records(
-            section.section_id,
-            section.local_offset,
-            &section.entities,
-            store,
-            target,
-        )?;
-        hierarchy::propagate_transforms(&mut self.ecs, Tick::new(0));
-        Ok(spawned)
+        self.mount_cell(section, store, target)
     }
 
     /// Unmounts all entities belonging to `section_id`, releases all held `AssetLease`s,
@@ -683,7 +689,11 @@ impl World {
             .map(|(e, _)| e)
             .collect();
 
+        self.forget_cell(section_id);
         for &e in &entities {
+            if self.ecs.get::<components::LevelSpec>(e).is_some() {
+                self.forget_placement(e, lifecycle.as_deref_mut());
+            }
             self.release_entity_residency(e, &mut lifecycle);
         }
         self.section_source_id_to_entity
@@ -725,6 +735,9 @@ impl World {
             }
         }
         for &e in &collected {
+            if self.ecs.get::<components::LevelSpec>(e).is_some() {
+                self.forget_placement(e, lifecycle.as_deref_mut());
+            }
             self.release_entity_residency(e, &mut lifecycle);
         }
         let set: std::collections::HashSet<Entity> = collected.iter().copied().collect();
@@ -756,6 +769,10 @@ impl World {
     ) -> Result<Self> {
         manifest.validate()?;
         persistent_section.validate()?;
+        ensure(
+            persistent_section.section_id.is_persistent(),
+            "world entry must reference Cell 0",
+        )?;
         let mut world = Self::new(id);
         world.post_process = manifest.post_process;
         world.init_world_streaming(manifest);
@@ -817,6 +834,7 @@ impl World {
         scene.validate()?;
         let mut world = Self::new(id);
         world.post_process = scene.post_process;
+        world.init_source_streaming(scene);
         if cfg!(target_os = "android") && world.post_process.enabled() {
             log::info!(
                 "Post-processing bypassed on Android Vulkan: compatibility mode. Project settings retained."
@@ -918,6 +936,7 @@ mod tests {
             }),
         );
         let scene = SceneAsset {
+            world_partition: None,
             lighting_path: Default::default(),
             post_process: Default::default(),
             name: "HierarchyTest".into(),

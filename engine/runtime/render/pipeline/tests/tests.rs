@@ -433,6 +433,7 @@ pub(super) fn make_test_pass(
     }
 
     PbrPass {
+        view_layers: Default::default(),
         post_process: PostProcessSettings::default(),
         view_key,
         dt: 1.0 / 60.0,

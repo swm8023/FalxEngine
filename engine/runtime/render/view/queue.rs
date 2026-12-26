@@ -140,10 +140,15 @@ impl FrameQueue {
                     meshes.push(None);
                     continue;
                 };
-                let is_skinned = obj.skin.is_some();
+                // Gameplay can select a rigid mesh or a different rig before
+                // sampling its first pose. Draw the bind pose for that interval.
+                let skin = obj.skin.as_ref().filter(|p| {
+                    mesh.weights.as_ref().is_some_and(|(_, limit, _)| p.0.len() > *limit)
+                });
+                let is_skinned = skin.is_some();
                 let mut static_vertices = !is_skinned;
                 let mut standard_vertices = true;
-                let mesh = if let Some(pose) = &obj.skin {
+                let mesh = if let Some(pose) = skin {
                     let (geometry, job) = cache.skinning.prepare(
                         device,
                         (pass.view_key, obj.object_key),
@@ -236,7 +241,7 @@ impl FrameQueue {
                             model: obj.model,
                             mesh: obj.mesh.uid,
                             version: mesh.version,
-                            skin: obj.skin.clone(),
+                            skin: skin.cloned(),
                             submesh: i,
                             both: summary.double_sided,
                             dynamic_stamp,

@@ -474,6 +474,7 @@ impl Source<false> {
     }
     pub fn editor_scene(&self) -> Result<SceneAsset> {
         let scene = SceneAsset {
+            world_partition: self.world_partition.clone(),
             name: self.name.clone(),
             entities: self.entities.clone(),
             ..Default::default()
@@ -483,6 +484,7 @@ impl Source<false> {
     }
     pub fn from_cooked(uid: AssetUid, scene: &SceneAsset) -> Self {
         let mut d = Document::new("scene", uid, scene.name.clone());
+        d.world_partition = scene.world_partition.clone();
         d.entities = scene.entities.clone();
         d.next_id = d
             .entities

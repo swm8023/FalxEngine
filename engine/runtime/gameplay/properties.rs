@@ -17,8 +17,21 @@ pub struct Property {
 }
 pub type Values = BTreeMap<String, Value>;
 
+/// A typed asset reference defaults to Soft. Only an explicit hard_asset field
+/// takes a CPU lease while its behavior is installed.
+pub fn hard_kind(kind: &str) -> Option<crate::fileloader::uid::ResourceKind> {
+    let name = kind.strip_prefix("hard_asset:")?;
+    serde_json::from_value(Value::String(name.to_owned())).ok()
+}
+
 fn is_valid_asset_kind(kind: &str) -> bool {
-    let Some(rest) = kind.strip_prefix("asset:") else {
+    if kind.starts_with("hard_asset:") {
+        return hard_kind(kind).is_some();
+    }
+    let Some(rest) = kind
+        .strip_prefix("asset:")
+        .or_else(|| kind.strip_prefix("soft_asset:"))
+    else {
         return false;
     };
     !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -27,7 +40,16 @@ fn is_valid_asset_kind(kind: &str) -> bool {
 fn supported(k: &str) -> bool {
     matches!(
         k,
-        "float" | "int" | "bool" | "string" | "vec2" | "vec3" | "vec4" | "color" | "entity" | "asset"
+        "float"
+            | "int"
+            | "bool"
+            | "string"
+            | "vec2"
+            | "vec3"
+            | "vec4"
+            | "color"
+            | "entity"
+            | "asset"
     ) || is_valid_asset_kind(k)
         || (k.starts_with("component(") && k.ends_with(')') && k.len() > 11)
 }
@@ -385,14 +407,21 @@ pub struct Behavior;
     fn rejects_invalid_or_orphaned_ui_annotations_with_line_numbers() {
         // Orphaned @ui separated by blank line
         let err = schema("// @ui {\"label\":\"X\"}\n\n// @property x float = 1.0").unwrap_err();
-        assert!(err.0.contains("line 1") || err.0.contains("line 2"), "got: {}", err.0);
+        assert!(
+            err.0.contains("line 1") || err.0.contains("line 2"),
+            "got: {}",
+            err.0
+        );
 
         // Orphaned @ui at EOF
         let err = schema("// @ui {\"label\":\"X\"}").unwrap_err();
         assert!(err.0.contains("line 1"), "got: {}", err.0);
 
         // Duplicate @ui before one @property
-        let err = schema("// @ui {\"label\":\"A\"}\n// @ui {\"label\":\"B\"}\n// @property x float = 1.0").unwrap_err();
+        let err = schema(
+            "// @ui {\"label\":\"A\"}\n// @ui {\"label\":\"B\"}\n// @property x float = 1.0",
+        )
+        .unwrap_err();
         assert!(err.0.contains("line 2"), "got: {}", err.0);
 
         // Unknown field (deny_unknown_fields)

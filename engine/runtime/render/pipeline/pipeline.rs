@@ -8,11 +8,11 @@ pub mod preview;
 pub use main_pbr::MainPbrPipeline;
 pub use preview::PreviewPipeline;
 
-#[cfg(test)]
-use crate::render::features::SCENE_COLOR;
 use crate::foundation::{Error, Result, TargetId};
 use crate::render::DebugViewMode;
 use crate::render::draw_resources::DrawResources;
+#[cfg(test)]
+use crate::render::features::SCENE_COLOR;
 use crate::render::features::{
     DEPTH, FrameGlobals, OFFSCREEN, PipelineExecEnv, SHADOW_DEPTH, SceneTextures,
     ViewBuildContext, ViewPreparedData, builtin_system_shader_contracts, collect_lights,
@@ -190,18 +190,14 @@ impl PbrRenderer {
         self.advance_gpu_retire(frame_id);
         if let Some(store) = assets {
             for &(uid, kind) in preuploads {
-                match kind {
-                    crate::fileloader::uid::ResourceKind::Mesh => {
-                        let _ = self.preupload_mesh(device, store, uid);
-                    }
-                    crate::fileloader::uid::ResourceKind::Texture => {
-                        let _ = self.preupload_texture(device, store, uid);
-                    }
-                    crate::fileloader::uid::ResourceKind::Ibl => {
-                        let _ = self.preupload_ibl(device, store, uid);
-                    }
-                    _ => {}
-                }
+                use crate::fileloader::uid::ResourceKind;
+                let result = match kind {
+                    ResourceKind::Mesh => self.preupload_mesh(device, store, uid),
+                    ResourceKind::Texture => self.preupload_texture(device, store, uid),
+                    ResourceKind::Ibl => self.preupload_ibl(device, store, uid),
+                    _ => continue,
+                };
+                self.cache.finish_preupload(uid, kind, result);
             }
         }
         Ok(())

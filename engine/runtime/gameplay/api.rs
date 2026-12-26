@@ -4,7 +4,7 @@ use crate::{
     fileloader::{
         material_v2::ResolvedMaterialV2,
         uid::{AssetUid, ResourceKind},
-        world_format::SectionId,
+        world_format::{CellId, SectionId},
     },
     foundation::Result,
     gameplay::{DeferredGameplayCmd, GameplayContext},
@@ -12,8 +12,8 @@ use crate::{
     render::material::DynamicMaterial,
     residency::AssetGroupProgress,
     scene::{
-        AssetHandle, MeshRenderer, Name, PRIORITY_HIGH, RenderCustomData, StreamingSource,
-        WorldStreamingState,
+        AssetHandle, MeshRenderer, Name, PRIORITY_HIGH, RenderCustomData, StreamRequest,
+        StreamingSource, WorldStreamingState,
     },
     ui::{UiIdIndex, UiProgressBar, UiText, UiVisible},
 };
@@ -98,12 +98,91 @@ impl GameplayContext<'_> {
         slot: usize,
         material: AssetHandle<ResolvedMaterialV2>,
     ) {
+        // Preserve the positional API for legacy assets. Once a logical slot is
+        // known, the override follows it across reordering and future LODs.
+        if let Some(mr) = self.world.ecs.get::<MeshRenderer>(entity)
+            && let Some((_, mesh)) = self.assets.get_mesh(mr.mesh)
+            && let Some(sub) = mesh.submeshes.get(slot)
+            && !sub.slot_id.is_empty()
+        {
+            self.set_entity_slot_material(entity, &sub.slot_id, None, Some(material));
+            return;
+        }
         if let Some(mut mr) = self.world.ecs.get_mut::<MeshRenderer>(entity) {
             if mr.materials.len() <= slot {
                 mr.materials.resize(slot + 1, None);
             }
             mr.materials[slot] = Some(material);
         }
+    }
+
+    /// Assign a logical slot for one LOD or all LODs. Pass no material to
+    /// restore inheritance. The streaming step prepares and commits the change.
+    pub fn set_entity_slot_material(
+        &mut self,
+        entity: Entity,
+        slot: &str,
+        lod: Option<u8>,
+        material: Option<AssetHandle<ResolvedMaterialV2>>,
+    ) {
+        use crate::fileloader::cooked::MaterialOverride;
+        use crate::scene::streaming::lod_cut::InstanceMaterialOverrides;
+        if slot.trim().is_empty() || slot.len() > 256 {
+            return;
+        }
+        let mut values = self
+            .world
+            .ecs
+            .get::<InstanceMaterialOverrides>(entity)
+            .cloned()
+            .unwrap_or_default();
+        values.0.retain(|v| v.slot != slot || v.lod != lod);
+        if let Some(handle) = material.filter(|m| !m.uid.is_nil()) {
+            values.0.push(MaterialOverride {
+                slot: slot.to_owned(),
+                lod,
+                material: handle.uid,
+            });
+        }
+        if values.0.is_empty() {
+            self.world
+                .ecs
+                .try_remove_component::<InstanceMaterialOverrides>(entity);
+        } else {
+            let _ = self.world.ecs.try_insert_component(entity, values);
+        }
+    }
+
+    /// Declares the source of a CPU pose sample for this frame. Hidden rigs don't
+    /// inherit the renderer's material or upload requirements.
+    pub fn prepare_pose(&mut self, source: Entity, mesh: AssetUid, clip: AssetUid) {
+        let ecs = &mut self.world.ecs;
+        ecs.init_resource::<crate::scene::streaming::demand::PlayDemands>();
+        let mut play = ecs.resource_mut::<crate::scene::streaming::demand::PlayDemands>();
+        play.sampling.insert((source, mesh, ResourceKind::Mesh));
+        play.sampling
+            .insert((source, clip, ResourceKind::AnimationClip));
+    }
+
+    pub fn scene_progress(&self) -> AssetGroupProgress {
+        crate::scene::streaming::demand::scene_progress(&self.world.ecs, self.lifecycle)
+    }
+
+    pub fn retry_scene_assets(&mut self) {
+        crate::scene::streaming::demand::retry_scene(&self.world.ecs, self.lifecycle);
+    }
+
+    pub fn retry_asset(&mut self, uid: AssetUid, kind: ResourceKind) {
+        self.lifecycle.retry_failed(uid, kind);
+    }
+
+    fn scoped_group(&self, name: &str) -> String {
+        format!(
+            "{}:{:?}:{}",
+            self.world.instance_id.0,
+            self.owner.map(Entity::to_bits),
+            name
+        )
     }
 
     /// Preloads a named batch of assets via deterministic ref-counted leases.
@@ -113,23 +192,53 @@ impl GameplayContext<'_> {
         assets: &[(AssetUid, ResourceKind)],
         required: bool,
     ) {
+        let key = self.scoped_group(&name.into());
+        let ecs = &mut self.world.ecs;
+        ecs.init_resource::<crate::scene::streaming::demand::PlayDemands>();
+        ecs.resource_mut::<crate::scene::streaming::demand::PlayDemands>()
+            .groups
+            .insert(key.clone(), self.owner);
         self.lifecycle
-            .preload_group(name, assets, PRIORITY_HIGH, required);
+            .preload_group(key, assets, PRIORITY_HIGH, required);
+    }
+
+    pub fn preload_cpu_group(
+        &mut self,
+        name: &str,
+        assets: &[(AssetUid, ResourceKind)],
+        required: bool,
+    ) {
+        let key = self.scoped_group(name);
+        let ecs = &mut self.world.ecs;
+        ecs.init_resource::<crate::scene::streaming::demand::PlayDemands>();
+        ecs.resource_mut::<crate::scene::streaming::demand::PlayDemands>()
+            .groups
+            .insert(key.clone(), self.owner);
+        self.lifecycle
+            .preload_cpu_group(key, assets, PRIORITY_HIGH, required);
     }
 
     /// Releases a previously preloaded `AssetGroup`, allowing Grace TTL / LRU eviction.
     pub fn release_group(&mut self, name: &str) {
-        self.lifecycle.release_group(name);
+        let key = self.scoped_group(name);
+        if let Some(mut play) = self
+            .world
+            .ecs
+            .get_resource_mut::<crate::scene::streaming::demand::PlayDemands>()
+        {
+            play.groups.remove(&key);
+        }
+        self.lifecycle.release_group(&key);
     }
 
     /// Queries multi-stage CPU/GPU readiness and failure status for a named `AssetGroup`.
     pub fn group_progress(&self, name: &str) -> AssetGroupProgress {
-        self.lifecycle.group_progress(name)
+        self.lifecycle.group_progress(&self.scoped_group(name))
     }
 
     /// Returns `true` iff every asset in `name` is `GpuReady` with zero required failures.
     pub fn is_group_gpu_ready(&self, name: &str) -> bool {
-        self.lifecycle.is_group_gpu_ready(name)
+        self.lifecycle.is_group_gpu_ready(&self.scoped_group(name))
     }
 
     /// Toggles a world `DataLayer` by name (activating or unloading its boxes/groups).
@@ -140,44 +249,80 @@ impl GameplayContext<'_> {
             .is_some_and(|mut state| state.set_data_layer(layer, active))
     }
 
-    /// Manually pins a `Section Box` so it loads and any distant HLOD covering it yields.
-    pub fn pin_section(&mut self, section_id: SectionId) -> bool {
+    /// Hold the placement's entry. Inner Cells continue to stream normally.
+    pub fn load_level(&mut self, placement: Entity) -> bool {
         self.world
-            .ecs
-            .get_resource_mut::<WorldStreamingState>()
-            .is_some_and(|mut state| state.pin_section(section_id))
+            .request_streaming(self.owner, StreamRequest::LoadLevel(placement), true)
+    }
+
+    pub fn unload_level(&mut self, placement: Entity) -> bool {
+        self.world
+            .request_streaming(self.owner, StreamRequest::LoadLevel(placement), false)
+    }
+
+    /// Hold all Cells of this placement, leaving external soft references on demand.
+    pub fn pin_level(&mut self, placement: Entity) -> bool {
+        self.world
+            .request_streaming(self.owner, StreamRequest::PinLevel(placement), true)
+    }
+
+    pub fn unpin_level(&mut self, placement: Entity) -> bool {
+        self.world
+            .request_streaming(self.owner, StreamRequest::PinLevel(placement), false)
+    }
+
+    pub fn pin_entity(&mut self, entity: Entity) -> bool {
+        self.world
+            .request_streaming(self.owner, StreamRequest::PinEntity(entity), true)
+    }
+
+    pub fn unpin_entity(&mut self, entity: Entity) -> bool {
+        self.world
+            .request_streaming(self.owner, StreamRequest::PinEntity(entity), false)
+    }
+
+    pub fn pin_cell(&mut self, id: CellId) -> bool {
+        self.world
+            .request_streaming(self.owner, StreamRequest::PinCell(id), true)
+    }
+
+    pub fn unpin_cell(&mut self, id: CellId) -> bool {
+        self.world
+            .request_streaming(self.owner, StreamRequest::PinCell(id), false)
+    }
+
+    pub fn pin_cell_by_label(&mut self, label: &str) -> bool {
+        self.world
+            .streaming_state()
+            .and_then(|s| s.find_cell_by_label(label))
+            .is_some_and(|id| self.pin_cell(id))
+    }
+
+    pub fn unpin_cell_by_label(&mut self, label: &str) -> bool {
+        self.world
+            .streaming_state()
+            .and_then(|s| s.find_cell_by_label(label))
+            .is_some_and(|id| self.unpin_cell(id))
+    }
+
+    /// Compatibility aliases for older games.
+    pub fn pin_section(&mut self, section_id: SectionId) -> bool {
+        self.pin_cell(section_id)
     }
 
     /// Releases a manual pin on a `Section Box`.
     pub fn unpin_section(&mut self, section_id: SectionId) -> bool {
-        self.world
-            .ecs
-            .get_resource_mut::<WorldStreamingState>()
-            .is_some_and(|mut state| state.unpin_section(section_id))
+        self.unpin_cell(section_id)
     }
 
     /// Manually pins a `Section Box` looked up by label.
     pub fn pin_section_by_label(&mut self, label: &str) -> bool {
-        self.world
-            .ecs
-            .get_resource_mut::<WorldStreamingState>()
-            .is_some_and(|mut state| {
-                state
-                    .find_section_by_label(label)
-                    .is_some_and(|sid| state.pin_section(sid))
-            })
+        self.pin_cell_by_label(label)
     }
 
     /// Releases a manual pin on a `Section Box` looked up by label.
     pub fn unpin_section_by_label(&mut self, label: &str) -> bool {
-        self.world
-            .ecs
-            .get_resource_mut::<WorldStreamingState>()
-            .is_some_and(|mut state| {
-                state
-                    .find_section_by_label(label)
-                    .is_some_and(|sid| state.unpin_section(sid))
-            })
+        self.unpin_cell_by_label(label)
     }
 
     /// Registers or updates an entity as an active world `StreamingSource`.

@@ -74,6 +74,7 @@ pub enum RenderStateDelta {
 #[derive(Clone)]
 pub struct SceneDelta {
     pub world: WorldId,
+    pub view_layers: crate::scene::streaming::lod_cut::RenderViewLayers,
     pub reset: bool,
     pub assets: AssetStore,
     pub global_params: GlobalRenderParams,
@@ -96,6 +97,30 @@ pub struct RenderCamera {
 /// Extracts strictly two buckets (`Transform` + `RenderState`) from `World` using automatic
 /// `bevy_ecs` component change ticks and removal trackers.
 pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta {
+    use crate::scene::streaming::{
+        DataLayerMembership, LevelActivity, SourceActivity, demand::active, lod_cut::MeshBinding,
+    };
+
+    fn bound_skin(world: &World, e: Entity) -> Option<super::skinning::SkinPose> {
+        match world.ecs.get::<MeshBinding>(e) {
+            Some(binding) => binding.1.clone(),
+            None => world.ecs.get::<super::skinning::SkinPose>(e).cloned(),
+        }
+    }
+
+    fn apply_binding(
+        world: &World,
+        entity: Entity,
+        mr: &mut MeshRenderer,
+        store: &AssetStore,
+    ) -> bool {
+        world.ecs.get::<Visibility>(entity).is_none_or(|v| v.0)
+            && active(&world.ecs, entity)
+            && world
+                .ecs
+                .get::<MeshBinding>(entity)
+                .is_none_or(|b| b.apply(mr, store))
+    }
     let reset = world.needs_full_sync;
     let last_run = world.last_sync_tick;
     let this_run = world.ecs.read_change_tick();
@@ -120,8 +145,8 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             .iter(&world.ecs)
             .map(|(e, mr)| (e, mr.clone()))
             .collect();
-        for (e, mr) in mesh_entities {
-            let visible = world.ecs.get::<Visibility>(e).is_none_or(|v| v.0);
+        for (e, mut mr) in mesh_entities {
+            let visible = apply_binding(world, e, &mut mr, store);
             let custom_data = world
                 .ecs
                 .get::<RenderCustomData>(e)
@@ -129,7 +154,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             render_states.push(RenderStateDelta::UpsertMesh(
                 e,
                 MeshProxyDesc {
-                    skin: world.ecs.get::<super::skinning::SkinPose>(e).cloned(),
+                    skin: bound_skin(world, e),
                     mesh: mr.mesh,
                     materials: mr.materials,
                     visible,
@@ -143,13 +168,15 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             ));
         }
         for (e, l) in world.ecs.query::<(Entity, &Light)>().iter(&world.ecs) {
+            if !active(&world.ecs, e) {
+                continue;
+            }
             render_states.push(RenderStateDelta::UpsertLight(e, l.0));
         }
-        for (e, env) in world
-            .ecs
-            .query::<(Entity, &Environment)>()
-            .iter(&world.ecs)
-        {
+        for (e, env) in world.ecs.query::<(Entity, &Environment)>().iter(&world.ecs) {
+            if !active(&world.ecs, e) {
+                continue;
+            }
             render_states.push(RenderStateDelta::UpsertEnvironment(
                 e,
                 EnvironmentProxyDesc {
@@ -220,6 +247,45 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             }
         }
         dirty_meshes.extend(world.ecs.removed::<Visibility>());
+        for (e, binding) in world
+            .ecs
+            .query::<(Entity, Ref<MeshBinding>)>()
+            .iter(&world.ecs)
+        {
+            if binding.last_changed().is_newer_than(last_run, this_run) {
+                dirty_meshes.insert(e);
+            }
+        }
+        dirty_meshes.extend(world.ecs.removed::<MeshBinding>());
+        let mut gates = HashSet::new();
+        for (e, activity) in world
+            .ecs
+            .query::<(Entity, Ref<LevelActivity>)>()
+            .iter(&world.ecs)
+        {
+            if activity.last_changed().is_newer_than(last_run, this_run) {
+                gates.insert(e);
+            }
+        }
+        gates.extend(world.ecs.removed::<LevelActivity>());
+        for (e, activity) in world
+            .ecs
+            .query::<(Entity, Ref<SourceActivity>)>()
+            .iter(&world.ecs)
+        {
+            if activity.last_changed().is_newer_than(last_run, this_run) {
+                gates.insert(e);
+            }
+        }
+        gates.extend(world.ecs.removed::<SourceActivity>());
+        dirty_meshes.extend(gates.iter().copied());
+        let gate_changed = |world: &World, e| {
+            gates.contains(&e)
+                || world
+                    .ecs
+                    .get::<DataLayerMembership>(e)
+                    .is_some_and(|m| !m.layer_ids.is_empty())
+        };
         for (e, cd) in world
             .ecs
             .query::<(Entity, Ref<RenderCustomData>)>()
@@ -231,8 +297,8 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
         }
         dirty_meshes.extend(world.ecs.removed::<RenderCustomData>());
         for e in dirty_meshes {
-            if let Some(mr) = world.ecs.get::<MeshRenderer>(e) {
-                let visible = world.ecs.get::<Visibility>(e).is_none_or(|v| v.0);
+            if let Some(mut mr) = world.ecs.get::<MeshRenderer>(e).cloned() {
+                let visible = apply_binding(world, e, &mut mr, store);
                 let custom_data = world
                     .ecs
                     .get::<RenderCustomData>(e)
@@ -240,9 +306,9 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                 render_states.push(RenderStateDelta::UpsertMesh(
                     e,
                     MeshProxyDesc {
-                        skin: world.ecs.get::<super::skinning::SkinPose>(e).cloned(),
+                        skin: bound_skin(world, e),
                         mesh: mr.mesh,
-                        materials: mr.materials.clone(),
+                        materials: mr.materials,
                         visible,
                         cast_shadow: mr.cast_shadow,
                         receive_shadow: mr.receive_shadow,
@@ -260,8 +326,12 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             render_states.push(RenderStateDelta::RemoveLight(e));
         }
         for (e, l) in world.ecs.query::<(Entity, Ref<Light>)>().iter(&world.ecs) {
-            if l.last_changed().is_newer_than(last_run, this_run) {
-                render_states.push(RenderStateDelta::UpsertLight(e, l.0));
+            if l.last_changed().is_newer_than(last_run, this_run) || gate_changed(world, e) {
+                render_states.push(if active(&world.ecs, e) {
+                    RenderStateDelta::UpsertLight(e, l.0)
+                } else {
+                    RenderStateDelta::RemoveLight(e)
+                });
             }
         }
 
@@ -274,7 +344,11 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             .query::<(Entity, Ref<Environment>)>()
             .iter(&world.ecs)
         {
-            if env.last_changed().is_newer_than(last_run, this_run) {
+            if env.last_changed().is_newer_than(last_run, this_run) || gate_changed(world, e) {
+                if !active(&world.ecs, e) {
+                    render_states.push(RenderStateDelta::RemoveEnvironment(e));
+                    continue;
+                }
                 render_states.push(RenderStateDelta::UpsertEnvironment(
                     e,
                     EnvironmentProxyDesc {
@@ -295,6 +369,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
 
     SceneDelta {
         world: world.id,
+        view_layers: crate::scene::streaming::lod_cut::RenderViewLayers::for_world(world),
         reset,
         assets: store.clone(),
         global_params: world.global_params,
@@ -602,6 +677,7 @@ mod tests {
             vertices: vec![v; 3],
             indices: vec![0, 1, 2],
             submeshes: vec![SubMesh {
+                slot_id: "main".into(),
                 name: "sub0".into(),
                 first_index: 0,
                 index_count: 3,

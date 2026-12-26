@@ -287,9 +287,29 @@ test("editor serves the compressed static UI, project backend, protected assets 
     const gate = new Promise(resolveGate => { release = resolveGate; });
     await page.route("**" + path, async route => { await gate; await route.continue(); });
     const loading = page.waitForRequest(req => req.url().endsWith(path));
-    await page.goto(base);
+    // Hold the host before WebGPU initialization. Project and root scene reads
+    // have independent progress and must not wait for an adapter.
+    let startEngine;
+    const deviceGate = new Promise(resolve => { startEngine = resolve; });
+    await page.route("**/editor-runtime_bg.wasm", async route => { await deviceGate; await route.continue(); });
+    const infoRead = page.waitForResponse(r => r.url().endsWith("/api/project/bootstrap"));
+    const sceneRead = page.waitForResponse(r => r.url().includes("/api/project/document?"));
+    await page.goto(base, { waitUntil: "commit" });
+    try {
+      const info = await (await infoRead).json();
+      assert.ok(!info.files && !info.registry && !info.file_hashes);
+      const scene = await sceneRead;
+      assert.equal(new URL(scene.url()).searchParams.get("uid"), info.editor_startup_scene);
+      const { files } = await scene.json();
+      assert.equal(Object.keys(files).filter(p => p.endsWith(".scene.toml")).length, 1);
+      assert.ok(!Object.keys(files).some(p => p.endsWith(".rs") || p.endsWith(".ui.toml")));
+      assert.ok(!requestedUrls.some(url => url.includes("/api/gameplay/build")));
+    } finally {
+      startEngine();
+    }
     await loading;
     try {
+      await page.locator('[data-folder="/assets/textures"]').click();
       await stone.dblclick();
       await page.locator("#texture-editor-view").waitFor();
     } finally {
@@ -317,12 +337,38 @@ test("editor serves the compressed static UI, project backend, protected assets 
     await stone.dblclick();
     await page.locator("#tex-canvas").waitFor();
     assert.equal(requestedUrls.filter(u => u.endsWith(path)).length, 1, "scene and both previews share the same request");
+    await page.locator('[data-folder="/assets"]').click();
     await verifyTexturePreview(page, requestedUrls);
+
+    // Stop must be available while the Play module is still in flight. A late
+    // response must not re-enter Play or replace the editor's scene.
+    await page.locator('[data-tab="scene"]').click();
+    const pendingModule = page.waitForRequest(req => req.url().includes("/api/gameplay/build?"));
+    const releaseModule = Promise.withResolvers();
+    const finishedModule = Promise.withResolvers();
+    await page.route("**/api/gameplay/build?*", async route => {
+      await releaseModule.promise;
+      // Stopping may have aborted the fetch before this reply.
+      await route.fulfill({ status: 200, body: Buffer.alloc(0) }).catch(() => {});
+      finishedModule.resolve();
+    }, { times: 1 });
+    await page.locator("#vt-play").click();
+    try {
+      await pendingModule;
+      assert.equal(await page.locator("#vt-play-status").getAttribute("data-status"), "starting");
+      assert.ok(await page.locator("#vt-pause").isDisabled());
+      await page.locator("#vt-stop").click();
+      await page.locator("#vt-play").waitFor();
+    } finally {
+      releaseModule.resolve();
+    }
+    await finishedModule.promise;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator("#vt-stop").count(), 0);
 
     // Verify the bundled UI connects to the local Profiler,
     // auto-switches right dock to Profiler Details, lazy-loads frame Rendering counts & stats,
     // and restores the previous right dock panel when leaving Profiler.
-    await page.locator('[data-tab="scene"]').click();
     await page.locator(".dock-tab", { hasText: "Profiler" }).click();
     await page.locator("#profiler-panel").waitFor({ state: "visible" });
     await page.locator("#profiler-sidebar-panel").waitFor({ state: "visible" });
@@ -363,6 +409,10 @@ async function verifyTexturePreview(page, urls) {
     const ctx = canvas.getContext("2d");
     ctx.fillStyle = "rgba(200, 110, 45, 0.5)";
     ctx.fillRect(0, 0, 128, 64);
+    // Force the full resolution on every platform under Auto sizing. The
+    // left half stays uniform for the RGBA and channel-readback assertions.
+    ctx.fillStyle = "white";
+    for (let x = 64; x < 128; x += 2) ctx.fillRect(x, 0, 1, 64);
     return canvas.toDataURL().split(",")[1];
   });
   await page.locator("#asset-import-input").setInputFiles({
@@ -416,14 +466,14 @@ async function verifyTexturePreview(page, urls) {
   assert.equal(await page.locator("#tex-mip option").count(), 1);
   assert.equal(count("pc"), 2, "old PC preview must be invalidated too");
   await page.route(`**/.falx/cache/android/${uid}.fcook`,
-    route => route.fulfill({ status: 503, body: "test retry" }), { times: 1 });
+    route => route.fulfill({ status: 503, body: "test retry" }), { times: 4 });
   await page.selectOption("#tex-platform", "android");
   const failure = page.locator(".tex-workspace [role=alert]");
   await failure.waitFor();
   assert.equal(await canvas.count(), 0, "a failed preview must not show stale pixels");
   await failure.locator("button").click();
   await waitWidth(128);
-  assert.equal(count("android"), 3, "failure must clear the request so it can be retried");
+  assert.equal(count("android"), 6, "initial load, four failed attempts, then a fresh manual retry");
   assert.deepEqual(urls.filter(u => /^\/(api\/textures|assets)\//.test(new URL(u).pathname)), []);
 }
 
@@ -586,7 +636,7 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
       initialTexCount,
       { timeout: 15000 }
     );
-    await page.waitForFunction(() => document.querySelectorAll('[data-cache-hit="true"]').length >= 2, undefined, { timeout: 15000 });
+    await page.locator('[data-package-path="/assets/tiles"] [data-cache-hit="true"]').waitFor({ state: "attached" });
 
     // Open newly imported tiles.png in Texture Editor and verify default BC3 (Color) ->
     // type switch (Normal / Custom) -> explicit RGBA8 override -> reset to default BC3
@@ -670,6 +720,7 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     await page.locator('.rail-btn[data-panel="inspector"]').click();
 
     // The model stays compact, but its children remain searchable when collapsed.
+    await page.locator('[data-folder="/assets/models"]').click();
     const pavilion = page.locator('[data-package-path="/assets/models/pavilion"]');
     const pedestal = page.locator('[data-package-path="/assets/models/pavilion.pedestal"]');
     assert.equal(await pedestal.count(), 0);
@@ -703,6 +754,7 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     await page.locator('#me-slot-mat [role="button"]').click();
     assert.ok((await page.locator(".prop-popover .prop-picker-item").allTextContents()).some(t => t.includes("引擎默认材质")));
     await page.keyboard.press("Escape");
+    await page.locator('[data-folder="/assets/materials"]').click();
     await page.locator('.asset-card[data-kind="Material"]').first().dblclick();
     await page.locator("#material-editor-bar").waitFor({ state: "visible", timeout: 10000 });
     await page.locator('.tab[data-tab="scene"]').click();

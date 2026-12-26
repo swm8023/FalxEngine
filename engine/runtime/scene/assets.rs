@@ -265,6 +265,7 @@ struct AssetStoreInner {
     behaviors: SlotTable<BehaviorAsset>,
     fonts: SlotTable<FontAsset>,
     world_manifests: SlotTable<WorldManifest>,
+    scene_manifests: HashMap<AssetUid, AssetUid>,
     sections: SlotTable<SectionAsset>,
 }
 
@@ -401,6 +402,32 @@ impl AssetStore {
         let bytes = estimate_font_bytes(&asset);
         self.inner.write().unwrap().fonts.upsert(uid, asset, bytes)
     }
+    /// Register the published or Play entry point without opening any of its Cells.
+    pub fn register_world_manifest(&self, scene_uid: AssetUid, manifest_uid: AssetUid) {
+        self.inner
+            .write()
+            .unwrap()
+            .scene_manifests
+            .insert(scene_uid, manifest_uid);
+    }
+
+    pub fn unregister_world_manifest(&self, scene_uid: AssetUid) {
+        self.inner
+            .write()
+            .unwrap()
+            .scene_manifests
+            .remove(&scene_uid);
+    }
+
+    pub fn manifest_for_scene(&self, scene_uid: AssetUid) -> Option<AssetUid> {
+        self.inner
+            .read()
+            .unwrap()
+            .scene_manifests
+            .get(&scene_uid)
+            .copied()
+    }
+
     pub fn upsert_world_manifest(
         &self,
         uid: AssetUid,
@@ -412,6 +439,16 @@ impl AssetStore {
             .unwrap()
             .world_manifests
             .upsert(uid, asset, bytes)
+    }
+    pub fn upsert_cell(
+        &self,
+        uid: AssetUid,
+        asset: Arc<SectionAsset>,
+    ) -> AssetHandle<SectionAsset> {
+        self.upsert_section(uid, asset)
+    }
+    pub fn cell_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<SectionAsset>)> {
+        self.section_by_uid(uid)
     }
     pub fn upsert_section(
         &self,
@@ -450,7 +487,7 @@ impl AssetStore {
             ResourceKind::Behavior => guard.behaviors.evict(uid),
             ResourceKind::Font => guard.fonts.evict(uid),
             ResourceKind::WorldManifest => guard.world_manifests.evict(uid),
-            ResourceKind::Section => guard.sections.evict(uid),
+            ResourceKind::Cell => guard.sections.evict(uid),
             ResourceKind::ShaderLibrary => false,
         }
     }
@@ -468,8 +505,26 @@ impl AssetStore {
             ResourceKind::Behavior => guard.behaviors.is_resident(uid),
             ResourceKind::Font => guard.fonts.is_resident(uid),
             ResourceKind::WorldManifest => guard.world_manifests.is_resident(uid),
-            ResourceKind::Section => guard.sections.is_resident(uid),
+            ResourceKind::Cell => guard.sections.is_resident(uid),
             ResourceKind::ShaderLibrary => false,
+        }
+    }
+
+    pub fn resident_version(&self, kind: ResourceKind, uid: AssetUid) -> Option<u64> {
+        let guard = self.inner.read().unwrap();
+        match kind {
+            ResourceKind::Mesh => guard.meshes.version_by_uid(uid),
+            ResourceKind::Texture => guard.textures.version_by_uid(uid),
+            ResourceKind::Ibl => guard.ibls.version_by_uid(uid),
+            ResourceKind::Material => guard.materials.version_by_uid(uid),
+            ResourceKind::AnimationClip => guard.animations.version_by_uid(uid),
+            ResourceKind::Scene => guard.scenes.version_by_uid(uid),
+            ResourceKind::UiLayout => guard.ui_layouts.version_by_uid(uid),
+            ResourceKind::Behavior => guard.behaviors.version_by_uid(uid),
+            ResourceKind::Font => guard.fonts.version_by_uid(uid),
+            ResourceKind::WorldManifest => guard.world_manifests.version_by_uid(uid),
+            ResourceKind::Cell => guard.sections.version_by_uid(uid),
+            ResourceKind::ShaderLibrary => None,
         }
     }
 
@@ -486,7 +541,7 @@ impl AssetStore {
             ResourceKind::Behavior => guard.behaviors.cpu_bytes_of(uid),
             ResourceKind::Font => guard.fonts.cpu_bytes_of(uid),
             ResourceKind::WorldManifest => guard.world_manifests.cpu_bytes_of(uid),
-            ResourceKind::Section => guard.sections.cpu_bytes_of(uid),
+            ResourceKind::Cell => guard.sections.cpu_bytes_of(uid),
             ResourceKind::ShaderLibrary => 0,
         }
     }
@@ -609,12 +664,29 @@ impl AssetStore {
             .get_by_uid(uid)
             .map(|(_, tex)| (tex.width, tex.height))
     }
-    pub fn bump_texture_version_only(&self, uid: AssetUid) -> u64 {
-        self.inner
-            .write()
-            .unwrap()
-            .textures
-            .bump_version_without_payload(uid)
+    /// Stage an upload from borrowed bytes, then publish the version and dimensions
+    /// together. A failed upload must not leave a resident slot without any pixels.
+    pub fn install_borrowed_texture(
+        &self,
+        uid: AssetUid,
+        width: u32,
+        height: u32,
+        upload: impl FnOnce(u64) -> crate::foundation::Result<()>,
+    ) -> crate::foundation::Result<u64> {
+        let next = |slots: &SlotTable<TextureAsset>| {
+            slots.uid_to_slot.get(&uid).map_or(1, |&index| {
+                slots.slots[index as usize].version.wrapping_add(1).max(1)
+            })
+        };
+        let version = next(&self.inner.read().unwrap().textures);
+        upload(version)?;
+        let mut guard = self.inner.write().unwrap();
+        crate::foundation::ensure(
+            next(&guard.textures) == version,
+            "texture changed during upload",
+        )?;
+        guard.texture_dims.insert(uid, [width, height]);
+        Ok(guard.textures.bump_version_without_payload(uid))
     }
     pub fn release_texture_payload(&self, uid: AssetUid, expected_version: u64) {
         self.inner
@@ -708,6 +780,7 @@ fn fallback_quad_mesh(
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
+            slot_id: "main".into(),
             name: name.into(),
             first_index: 0,
             index_count: indices.len() as u32,
@@ -841,6 +914,7 @@ pub fn fallback_sphere_mesh() -> MeshAsset {
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
+            slot_id: "main".into(),
             name: "sphere".into(),
             first_index: 0,
             index_count: indices.len() as u32,
@@ -902,6 +976,27 @@ mod tests {
         assert!(v2 > v1);
         assert_eq!(store.texture_version(uid), Some(v2));
         assert_eq!(tex2.mips[0].data[0], 0xBB);
+    }
+
+    #[test]
+    fn failed_zero_copy_upload_does_not_publish_a_missing_texture() {
+        let store = AssetStore::default();
+        let uid = AssetUid::deterministic("test", "failed_upload");
+        let fail = |_version: u64| Err(crate::foundation::Error("device lost".into()));
+        assert!(store.install_borrowed_texture(uid, 64, 32, fail).is_err());
+        assert!(!store.is_resident(ResourceKind::Texture, uid));
+        assert_eq!(store.texture_dimensions(uid), None);
+        let version = store
+            .install_borrowed_texture(uid, 64, 32, |_| Ok(()))
+            .unwrap();
+        assert!(store.install_borrowed_texture(uid, 512, 256, fail).is_err());
+        assert_eq!(store.texture_version(uid), Some(version));
+        assert_eq!(store.texture_dimensions(uid), Some((64, 32)));
+        store.evict_uid(ResourceKind::Texture, uid);
+        let next = store
+            .install_borrowed_texture(uid, 128, 64, |_| Ok(()))
+            .unwrap();
+        assert!(next > version);
     }
 
     #[test]

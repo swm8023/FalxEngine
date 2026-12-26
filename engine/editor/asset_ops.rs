@@ -62,6 +62,7 @@ pub struct ModelSubAssetInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelSlotInfo {
+    pub slot_id: String,
     pub slot_key: String,
     pub mesh_name: String,
     pub submesh_name: String,
@@ -138,7 +139,10 @@ pub fn create_material_asset(
         lock_static_switches: false,
         render_state: MaterialRenderStateOverrides::default(),
         params: BTreeMap::from([
-            ("base_color".into(), ParamValue::Vec4([0.85, 0.85, 0.85, 1.0])),
+            (
+                "base_color".into(),
+                ParamValue::Vec4([0.85, 0.85, 0.85, 1.0]),
+            ),
             ("metallic".into(), ParamValue::F32(0.0)),
             ("roughness".into(), ParamValue::F32(0.5)),
         ]),
@@ -419,7 +423,9 @@ pub fn inspect_material_v2(
                 .meta_file
                 .as_ref()
                 .and_then(|mp| project.files.get(mp))
-                .and_then(|bytes| AssetMeta::parse(trec.meta_file.as_deref().unwrap_or(""), bytes).ok())
+                .and_then(|bytes| {
+                    AssetMeta::parse(trec.meta_file.as_deref().unwrap_or(""), bytes).ok()
+                })
                 .and_then(|m| m.texture)
                 .unwrap_or_else(|| TextureMeta::for_type(TextureType::infer(&trec.source_file)));
             let effective_format = tex_meta.effective_rule(platform).0;
@@ -456,7 +462,9 @@ pub fn inspect_material_v2(
 }
 
 /// Extracts an explicit `domain(...)` annotation from a WESL `@shader(...)` header if present.
-fn parse_wesl_shader_domain(src: &str) -> Option<falx_runtime::fileloader::shader_v2::ShaderDomain> {
+fn parse_wesl_shader_domain(
+    src: &str,
+) -> Option<falx_runtime::fileloader::shader_v2::ShaderDomain> {
     use falx_runtime::fileloader::shader_v2::ShaderDomain;
     let mut rest = src;
     while let Some(idx) = rest.find("@shader") {
@@ -1056,7 +1064,12 @@ pub fn model_inspection(
         .iter()
         .enumerate()
         .map(|(i, sm)| ModelSlotInfo {
-            slot_key: format!("{mesh_name}:{i}"),
+            slot_id: sm.slot_id.clone(),
+            slot_key: if sm.slot_id.is_empty() {
+                format!("{mesh_name}:{i}")
+            } else {
+                format!("slot:{}", sm.slot_id)
+            },
             mesh_name: mesh_name.clone(),
             submesh_name: sm.name.clone(),
             current_material: sm.default_material,
@@ -1395,21 +1408,21 @@ pub fn partition_active_scene(
     })
 }
 
-/// Cooks the active `SceneAsset` from its TOML plus locally-cookable native/builtin delta,
-/// returning external dependency UIDs to stream asynchronously from backend `.fcook` cache.
+/// The edit world consumes one complete document. The ECS requests payloads after mounting.
 pub fn cook_active_scene_streaming(
     project: &mut DirectoryProject,
-    platform: CookPlatform,
-    loaded_keys: &mut BTreeMap<AssetUid, String>,
+    _platform: CookPlatform,
+    _loaded_keys: &mut BTreeMap<AssetUid, String>,
 ) -> Result<(
     falx_runtime::fileloader::cooked::SceneAsset,
     BTreeMap<AssetUid, CookedAsset>,
     Vec<AssetUid>,
 )> {
-    let scene = project.active_scene_toml()?.editor_scene()?;
-    let roots = preview_scene_dependencies(project, &scene);
-    let (delta, pending_remote) = cook_closure_streaming(project, &roots, platform, loaded_keys)?;
-    Ok((scene, delta, pending_remote))
+    Ok((
+        project.active_scene_toml()?.editor_scene()?,
+        BTreeMap::new(),
+        Vec::new(),
+    ))
 }
 
 /// Prepare live scripts and documents for one Play map. Return its binary roots separately.
@@ -1422,38 +1435,45 @@ pub fn cook_play_map(
     BTreeMap<AssetUid, CookedAsset>,
     Vec<AssetUid>,
 )> {
-    let mut target_scene = None;
-    let mut assets = BTreeMap::new();
-    let mut roots = Vec::new();
-    let mut queue = project.manifest.referenced_uids();
-    queue.retain(|uid| {
-        project
-            .registry
-            .get(*uid)
-            .is_some_and(|r| r.kind != ResourceKind::Scene)
-    });
-    queue.push(target);
-    let mut visited = std::collections::BTreeSet::new();
-    while let Some(uid) = queue.pop() {
-        if !visited.insert(uid) {
-            continue;
-        }
-        let rec = project
-            .registry
-            .get(uid)
-            .ok_or_else(|| Error(format!("missing Play asset {uid}")))?;
-        let mut asset = if uid == project.active_scene {
-            CookedAsset::Scene(project.active_scene_toml()?.to_cooked()?)
-        } else if matches!(
-            rec.kind,
-            ResourceKind::Scene | ResourceKind::UiLayout | ResourceKind::Behavior
-        ) && can_cook_locally(project, rec)
-        {
-            LazyCooker::new(&mut project.files, &project.registry).cook_uid(uid, platform)?
-        } else {
-            roots.push(uid);
-            continue;
+    let Some(CookedAsset::Scene(scene)) = cook_requested_document(project, target, platform)?
+    else {
+        return Err(Error(format!("missing Play scene {target}")));
+    };
+    Ok((
+        scene.clone(),
+        BTreeMap::from([(target, CookedAsset::Scene(scene))]),
+        Vec::new(),
+    ))
+}
+
+/// Use unsaved local documents in preference to a server cook. Other UIDs are opaque
+/// and can be read directly without a project-wide registry or recursive dependency walk.
+pub fn cook_requested_document(
+    project: &mut DirectoryProject,
+    uid: AssetUid,
+    platform: CookPlatform,
+) -> Result<Option<CookedAsset>> {
+    let mut asset = if uid == project.active_scene {
+        CookedAsset::Scene(project.active_scene_toml()?.to_cooked()?)
+    } else {
+        let Some(rec) = project.registry.get(uid) else {
+            return Ok(None);
         };
+        if !matches!(
+            rec.kind,
+            ResourceKind::Scene
+                | ResourceKind::UiLayout
+                | ResourceKind::Material
+                | ResourceKind::Behavior
+        ) || !can_cook_locally(project, rec)
+        {
+            return Ok(None);
+        }
+        LazyCooker::new(&mut project.files, &project.registry).cook_uid(uid, platform)?
+    };
+    // Full registries validate all field types during cook. A partial editor snapshot
+    // already has typed behavior schemas. Play resolves their defaults on binding.
+    if !project.is_partial() {
         falx_build::cook::resolve_bindings(&mut asset, &project.registry, &|path| {
             project
                 .files
@@ -1461,22 +1481,15 @@ pub fn cook_play_map(
                 .cloned()
                 .ok_or_else(|| Error(format!("missing behavior {path}")))
         })?;
-        if let CookedAsset::Scene(sc) = &mut asset {
-            sc.lighting_path = project.settings.lighting_path;
-            sc.post_process = project.settings.post_process;
-            if uid == target {
-                target_scene = Some(sc.clone());
-            }
-        }
-        queue.extend(preview_dependencies(project, &asset));
-        assets.insert(uid, asset);
     }
-    let scene = target_scene.ok_or_else(|| Error(format!("missing Play scene {target}")))?;
-    Ok((scene, assets, roots))
+    if let CookedAsset::Scene(scene) = &mut asset {
+        scene.lighting_path = project.settings.lighting_path;
+        scene.post_process = project.settings.post_process;
+    }
+    Ok(Some(asset))
 }
 
-/// Decodes a streamed `.fcook` asset via `CookedAsset::decode_auto`, records its residency key,
-/// and returns all un-resident non-shader transitive dependency UIDs referenced by the asset.
+/// Decoding one requested file does not grant ownership of any referenced file.
 pub fn decode_cooked_asset_for_project(
     project: &DirectoryProject,
     uid: AssetUid,
@@ -1487,22 +1500,7 @@ pub fn decode_cooked_asset_for_project(
     if let Some(key) = asset_residency_key(project, uid) {
         loaded_keys.insert(uid, key);
     }
-    let mut deps = Vec::new();
-    for dep in preview_dependencies(project, &cooked) {
-        let Some(rec) = project.registry.get(dep) else {
-            continue;
-        };
-        if rec.kind == ResourceKind::ShaderLibrary {
-            continue;
-        }
-        if let Some(key) = asset_residency_key(project, dep)
-            && loaded_keys.get(&dep) == Some(&key)
-        {
-            continue;
-        }
-        deps.push(dep);
-    }
-    Ok((cooked, deps))
+    Ok((cooked, Vec::new()))
 }
 
 /// Cooks the active `SceneAsset` directly from its TOML and incrementally cooks ONLY missing or

@@ -68,10 +68,15 @@ pub(super) fn api_response(
         .headers
         .get("accept-encoding")
         .map_or("", String::as_str);
-    if matches!(
-        req.path.as_str(),
-        "/api/project/bootstrap" | "/api/project/rescan"
-    ) {
+    let startup_document = req.path == "/api/project/document"
+        && req
+            .query
+            .as_deref()
+            .is_some_and(|q| q.split('&').any(|p| p == "root=1"));
+    if startup_document
+        || req.path == "/api/project/bootstrap"
+        || (req.path == "/api/project/rescan" && req.body.is_empty())
+    {
         let mut cached = bootstrap.lock().unwrap();
         cached.prepare(&response);
         response.with_negotiated_encoding(accept, |coding, _| match coding {

@@ -211,8 +211,13 @@ export async function createEngine(canvas, bindingsUrl, report = console.log, ph
     try {
       const logicalW = Math.max(1, canvas.clientWidth || width);
       exports.engine_set_dpi_scale?.(width / logicalW);
-      call("engine_tick", width, height);
-      assetStream?.pumpPlayScene();
+      try {
+        call("engine_tick", width, height);
+      } finally {
+        // Rendering can fail after ECS has issued reads. The host must still
+        // forward them, including the resources needed to recover next frame.
+        assetStream?.pumpPlayScene();
+      }
       const warmed = String(exports.engine_pso_warm());
       if (canvas.dataset.psoWarm !== warmed) canvas.dataset.psoWarm = warmed;
       if (!exports.editor_open_bootstrap && typeof exports.engine_assets_settled === "function") {
@@ -236,10 +241,11 @@ export async function createEngine(canvas, bindingsUrl, report = console.log, ph
   const assetStream = exports.WebEditorStream ? editorTransport(new exports.WebEditorStream(), input) : undefined;
   const engine = {
     exports, mounts, call, input, output, decoder, assetStream,
-    async loadGameplay() {
-      const response = await fetch("/api/gameplay/build?target=web", {method:"POST", credentials:"same-origin", cache:"no-store"});
+    async loadGameplay(revision, signal) {
+      const version = revision ? "&revision=" + encodeURIComponent(revision) : "";
+      const response = await fetch("/api/gameplay/build?target=web" + version, {method:"POST", credentials:"same-origin", cache:"no-store", signal});
       if (!response.ok) throw new Error(await response.text());
-      await installGameplay(new Uint8Array(await response.arrayBuffer()), undefined, response.headers.get("X-Falx-Gameplay"));
+      await installGameplay(new Uint8Array(await response.arrayBuffer()), undefined, response.headers.get("X-Falx-Gameplay"), signal);
     },
     state() { exports.editor_state(); return JSON.parse(decoder.decode(output())); },
     async loadEditorShaders(urlOrBytes = "./shaders.fshader") {

@@ -20,12 +20,17 @@ fn default_preload_margin_ratio() -> f32 {
     0.15
 }
 
-/// One mesh/material tier inside a unified `falx.lod` component.
+/// LOD selection threshold. Inline mesh/materials are accepted for legacy scenes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LodLevelSpec {
+    #[serde(default, skip_serializing_if = "AssetUid::is_nil")]
     pub mesh: AssetUid,
-    #[serde(default, with = "material_slots")]
+    #[serde(
+        default,
+        with = "material_slots",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub materials: Vec<Option<AssetUid>>,
     pub threshold: f32,
 }
@@ -86,11 +91,19 @@ pub struct LodSpec {
         max = 2.0
     )]
     pub preload_margin_ratio: f32,
-    /// 可选单体多级 LOD 网格与材质表（按从精细到粗糙顺序排列）
+    /// LOD 切换阈值（按从精细到粗糙顺序排列）
     #[serde(default)]
+    #[falx(label = "档位阈值", group = "基础距离", group_order = 10, order = 50)]
     pub levels: Vec<LodLevelSpec>,
     /// 进入显示与原子切分时优先等待就绪的初始 LOD 档位索引
     #[serde(default)]
+    #[falx(
+        label = "入口档位",
+        group = "基础距离",
+        group_order = 10,
+        order = 60,
+        min = 0.0
+    )]
     pub entry_lod: u8,
     /// 若该实体充当某组多级 HLOD 的粗级代表，填写所代表的组 ID
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,11 +182,11 @@ impl LodSpec {
         )?;
         if !self.levels.is_empty() {
             ensure(
-                (self.entry_lod as usize) < self.levels.len(),
+                self.levels.len() <= u8::MAX as usize + 1
+                    && (self.entry_lod as usize) < self.levels.len(),
                 "falx.lod entry_lod out of range",
             )?;
             for level in &self.levels {
-                ensure(!level.mesh.is_nil(), "falx.lod level mesh cannot be nil")?;
                 ensure(
                     level.threshold.is_finite() && level.threshold >= 0.0,
                     "falx.lod level threshold must be finite and >= 0",
@@ -202,30 +215,30 @@ impl LodSpec {
     }
 }
 
-/// 显式场景层级域模式，用于在 Hierarchy 中划分常驻域、自动分桶流送域与手动 Section Box。
+/// 显式场景层级域模式，用于在 Hierarchy 中划分常驻域、自动分桶流送域与手动 CellBox。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SectionBoxMode {
-    /// 常驻域（Persistent Section）：子树内所有实体默认进入 Section 0 常驻加载
+pub enum CellBoxMode {
+    /// 常驻域（Persistent Cell）：子树内所有实体默认进入 Cell 0 常驻加载
     Persistent,
-    /// 自动空间分桶流送域（Streaming）：子树内所有实体按位置与 lod_range 自动划入距离桶 Section Box
+    /// 自动空间分桶流送域（Streaming）：子树内所有实体按位置与 lod_range 自动划入距离桶 CellBox
     #[default]
     AutoPartition,
-    /// 手动聚合盒（Manual Section Box）：将整棵子树显式聚为一个独立 Section Box
+    /// 手动聚合盒（Manual CellBox）：将整棵子树显式聚为一个独立 CellBox
     Manual,
 }
 
-/// 显式场景域与通用 Section Box 组件：彻底替代隐式组件类型猜测。
+/// 显式场景域与通用 CellBox 组件：彻底替代隐式组件类型猜测。
 #[derive(Component, FalxComponent, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[falx(
-    key = "falx.section_box",
+    key = "falx.cell_box",
     addable,
-    label = "Section Box",
+    label = "CellBox",
     category = "流送与 LOD",
     icon = "box",
     order = 81
 )]
-pub struct SectionBoxSpec {
+pub struct CellBoxSpec {
     /// 该节点及其子树的分区域归属模式
     #[serde(default)]
     #[falx(
@@ -236,8 +249,8 @@ pub struct SectionBoxSpec {
         widget = "segmented",
         choices = "persistent,auto_partition,manual"
     )]
-    pub mode: SectionBoxMode,
-    /// 勾选后即使不在 Persistent 域中，也会作为强制常驻 Section Box 随世界启动加载
+    pub mode: CellBoxMode,
+    /// 勾选后即使不在 Persistent 域中，也会作为强制常驻 CellBox 随世界启动加载
     #[serde(default)]
     #[falx(label = "强制常驻", group = "分区域", group_order = 10, order = 20)]
     pub always_loaded: bool,
@@ -280,48 +293,47 @@ pub struct SectionBoxSpec {
     pub unload_range: Option<f32>,
 }
 
-impl SectionBoxSpec {
+impl CellBoxSpec {
     pub fn validate(&self) -> FalxResult<()> {
         if let Some((min, max)) = self.bounds_override {
             ensure(
                 min.into_iter().chain(max).all(f32::is_finite) && (0..3).all(|i| min[i] <= max[i]),
-                "falx.section_box bounds_override is invalid",
+                "falx.cell_box bounds_override is invalid",
             )?;
         }
         if let Some(load) = self.load_range {
             ensure(
                 load.is_finite() && load >= 0.0,
-                "falx.section_box load_range must be finite and >= 0",
+                "falx.cell_box load_range must be finite and >= 0",
             )?;
         }
         if let Some(unload) = self.unload_range {
             ensure(
                 unload.is_finite() && unload >= 0.0,
-                "falx.section_box unload_range must be finite and >= 0",
+                "falx.cell_box unload_range must be finite and >= 0",
             )?;
         }
         if let (Some(load), Some(unload)) = (self.load_range, self.unload_range) {
             ensure(
                 unload >= load,
-                "falx.section_box unload_range must be >= load_range",
+                "falx.cell_box unload_range must be >= load_range",
             )?;
         }
         Ok(())
     }
 }
 
-/// 纯逻辑子关卡引用组件：将外部 `.scene.toml` 逻辑组合到当前域并叠加节点变换，
-/// 不绑定流送盒或 Proxy；子关卡可不含全局光，自动共享主 Level 的 Persistent 光照与环境。
+/// 放置一个外部场景。LevelSystem 根据宿主的 LoadMode、LOD 和数据层申请文件。
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(
-    key = "falx.level_ref",
+    key = "falx.level",
     addable,
-    label = "Level Ref",
+    label = "Level",
     category = "流送与 LOD",
     icon = "map",
     order = 82
 )]
-pub struct LevelRefSpec {
+pub struct LevelSpec {
     /// 引用的子关卡 `.scene.toml` 资产
     #[falx(
         kind = "asset:Scene",
@@ -331,14 +343,14 @@ pub struct LevelRefSpec {
         order = 10
     )]
     pub scene: AssetUid,
-    /// 可选附加到该子关卡全部展开实体的 DataLayer 名称列表
+    /// 此放置实例的数据层，任一激活即可。
     #[serde(default)]
     pub data_layers: Vec<String>,
 }
 
-impl LevelRefSpec {
+impl LevelSpec {
     pub fn validate(&self) -> FalxResult<()> {
-        ensure(!self.scene.is_nil(), "falx.level_ref scene uid cannot be nil")?;
+        ensure(!self.scene.is_nil(), "falx.level scene uid cannot be nil")?;
         Ok(())
     }
 }
@@ -379,3 +391,8 @@ pub struct LoadModeSpec {
     )]
     pub mode: AssetLoadMode,
 }
+
+// Retain source compatibility for games built against the original component names.
+pub use CellBoxMode as SectionBoxMode;
+pub use CellBoxSpec as SectionBoxSpec;
+pub use LevelSpec as LevelRefSpec;

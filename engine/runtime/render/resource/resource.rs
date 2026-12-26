@@ -227,6 +227,41 @@ impl GpuResourceCache {
         std::mem::take(&mut self.residency_events)
     }
 
+    pub(crate) fn finish_preupload(
+        &mut self,
+        uid: AssetUid,
+        kind: ResourceKind,
+        result: Result<()>,
+    ) {
+        if let Err(error) = result {
+            self.residency_events.push(GpuResidencyEvent::Failed {
+                uid,
+                kind,
+                message: error.to_string(),
+            });
+            return;
+        }
+        // A fresh lifecycle manager can reuse an existing render cache. Cache hits
+        // need the same acknowledgement as newly uploaded resources.
+        let resident = match kind {
+            ResourceKind::Mesh => self.meshes.get(&uid).map(|g| (g.version, g.vram_bytes)),
+            ResourceKind::Texture => self.textures.get(&uid).map(|g| (g.version, g.vram_bytes)),
+            ResourceKind::Ibl => self.ibls.get(&uid).map(|g| (g.version, g.vram_bytes)),
+            _ => None,
+        };
+        if let Some((version, vram_bytes)) = resident
+            && !matches!(self.residency_events.last(), Some(GpuResidencyEvent::Ready { uid: u, kind: k, version: v, .. })
+                if *u == uid && *k == kind && *v == version)
+        {
+            self.residency_events.push(GpuResidencyEvent::Ready {
+                uid,
+                kind,
+                version,
+                vram_bytes,
+            });
+        }
+    }
+
     pub fn active_vram_bytes(&self) -> u64 {
         self.active_vram_bytes
     }
@@ -372,8 +407,16 @@ impl GpuResourceCache {
         version: u64,
         asset: &TextureAssetRef<'_>,
     ) -> Result<()> {
-        self.ensure_device(device)?;
-        let gpu_tex = upload_texture(device, version, asset)?;
+        let gpu_tex = self
+            .ensure_device(device)
+            .and_then(|_| upload_texture(device, version, asset))
+            .inspect_err(|error| {
+                self.residency_events.push(GpuResidencyEvent::Failed {
+                    uid,
+                    kind: ResourceKind::Texture,
+                    message: error.to_string(),
+                })
+            })?;
         let vram_bytes = gpu_tex.vram_bytes;
         if let Some(old) = self.textures.insert(uid, gpu_tex) {
             let old_bytes = old.vram_bytes;

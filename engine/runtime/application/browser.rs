@@ -230,27 +230,20 @@ impl BrowserState {
                     uid,
                     kind,
                     required,
-                    ..
+                    priority,
                 } => {
-                    if required {
-                        stream.required.insert(uid);
-                        stream.streamer.enqueue_required(uid, Some(kind));
-                    } else {
-                        stream.streamer.enqueue(uid, Some(kind));
-                    }
+                    stream
+                        .streamer
+                        .enqueue_demand(uid, kind, priority, required);
                 }
                 crate::residency::LifecycleAction::CancelLoad { uid, .. } => {
                     stream.required.remove(&uid);
                     let _ = stream.streamer.cancel(uid);
                 }
-                crate::residency::LifecycleAction::EvictAsset { .. } => {}
+                crate::residency::LifecycleAction::EvictAsset { uid, .. } => {
+                    stream.streamer.forget(uid)
+                }
             }
-        }
-        if let Some(next_scene_uid) = self.app.take_scene_stream_request() {
-            stream.required.insert(next_scene_uid);
-            stream
-                .streamer
-                .enqueue_required(next_scene_uid, Some(ResourceKind::Scene));
         }
         Self::spawn_stream_jobs(&mut stream);
 
@@ -274,12 +267,6 @@ impl BrowserState {
             match res {
                 Ok(mut cooked) => {
                     if let CookedAsset::Scene(scene) = &mut cooked {
-                        for row in &scene.entities {
-                            for dep in row.startup_dependencies() {
-                                stream.required.insert(dep);
-                                stream.streamer.mark_required(dep);
-                            }
-                        }
                         if let Some(settings) = stream.cloud_post_process {
                             scene.post_process = settings;
                             scene.lighting_path = stream.lighting_path.unwrap_or_default();
@@ -288,11 +275,6 @@ impl BrowserState {
                         if let Some(settings) = stream.cloud_post_process {
                             wm.post_process = settings;
                             wm.lighting_path = stream.lighting_path.unwrap_or_default();
-                        }
-                    } else if let CookedAsset::UiLayout(layout) = &cooked {
-                        for dep in layout.dependencies() {
-                            stream.required.insert(dep);
-                            stream.streamer.mark_required(dep);
                         }
                     }
                     if !stream.entry_scene_loaded
@@ -308,13 +290,11 @@ impl BrowserState {
                         stream
                             .streamer
                             .enqueue_required(persistent_uid, Some(ResourceKind::Section));
-                        stream.pending_manifest = Some(wm.clone());
-                        stream.streamer.complete_ticket(
-                            generation,
-                            ticket,
-                            uid,
-                            &CookedAsset::WorldManifest(wm),
-                        );
+                        self.app
+                            .assets
+                            .upsert_world_manifest(uid, Arc::new(wm.clone()));
+                        stream.pending_manifest = Some(wm);
+                        stream.streamer.finish_read(generation, ticket, uid);
                     } else if !stream.entry_scene_loaded
                         && stream
                             .pending_manifest
@@ -328,15 +308,6 @@ impl BrowserState {
                         };
                         let wm = stream.pending_manifest.take().unwrap();
                         let lp = wm.lighting_path;
-                        for row in &sec0.entities {
-                            for dep in row.startup_dependencies() {
-                                stream.required.insert(dep);
-                                stream.streamer.mark_required(dep);
-                            }
-                            for (dep_uid, dep_kind) in row.initial_stream_dependencies() {
-                                stream.streamer.enqueue(dep_uid, Some(dep_kind));
-                            }
-                        }
                         self.app
                             .assets
                             .upsert_section(uid, Arc::new(sec0.clone()));
@@ -359,12 +330,7 @@ impl BrowserState {
                         stream.entry_scene_loaded = true;
                         self.status = 2;
                         self.error.clear();
-                        stream.streamer.complete_ticket(
-                            generation,
-                            ticket,
-                            uid,
-                            &CookedAsset::Section(sec0),
-                        );
+                        stream.streamer.finish_read(generation, ticket, uid);
                     } else if !stream.entry_scene_loaded && uid == stream.entry_scene_uid {
                         let CookedAsset::Scene(scene) = cooked else {
                             self.status = -1;
@@ -390,41 +356,16 @@ impl BrowserState {
                         stream.entry_scene_loaded = true;
                         self.status = 2;
                         self.error.clear();
-                        stream.streamer.complete_ticket(
-                            generation,
-                            ticket,
-                            uid,
-                            &CookedAsset::Scene(scene),
-                        );
+                        stream.streamer.finish_read(generation, ticket, uid);
                     } else {
-                        if !stream.streamer.complete_ticket(generation, ticket, uid, &cooked) {
+                        if !stream.streamer.finish_read(generation, ticket, uid) {
                             continue;
                         }
-                        let kind = cooked.kind();
                         self.app.install_streamed_asset(uid, cooked);
-                        if let Some(device) = self.device.as_ref() {
-                            match kind {
-                                ResourceKind::Mesh => {
-                                    if self.pbr.preupload_mesh(device, &self.app.assets, uid).is_ok() {
-                                        stream.streamer.mark_gpu_ready(uid);
-                                    }
-                                }
-                                ResourceKind::Texture => {
-                                    if self.pbr.preupload_texture(device, &self.app.assets, uid).is_ok() {
-                                        stream.streamer.mark_gpu_ready(uid);
-                                    }
-                                }
-                                ResourceKind::Ibl => {
-                                    if self.pbr.preupload_ibl(device, &self.app.assets, uid).is_ok() {
-                                        stream.streamer.mark_gpu_ready(uid);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
                     }
                 }
                 Err(err) => {
+                    self.app.lifecycle.fail_read(uid, err.0.clone());
                     let required = stream.required.contains(&uid);
                     let _ = stream.streamer.fail_ticket(generation, ticket, uid, err.0.clone());
                     if required
@@ -555,15 +496,19 @@ pub fn try_upload_input_texture_zero_copy(uid: AssetUid) -> Result<bool> {
             return Ok(false);
         }
         let tex_ref = TextureAssetRef::decode(slice)?;
-        let version = s.app.assets.bump_texture_version_only(uid);
-        s.app
-            .assets
-            .record_texture_dimensions(uid, tex_ref.width, tex_ref.height);
-        s.pbr.upload_texture_ref(device, uid, version, &tex_ref)?;
+        let result =
+            s.app
+                .assets
+                .install_borrowed_texture(uid, tex_ref.width, tex_ref.height, |version| {
+                    s.pbr.upload_texture_ref(device, uid, version, &tex_ref)
+                });
         s.input_len = 0;
         if s.input.capacity() > REUSABLE_INPUT_CAP_LIMIT {
             s.input = Vec::new();
         }
+        s.app
+            .lifecycle
+            .on_cpu_ready(uid, ResourceKind::Texture, result?, 0);
         Ok(true)
     })
 }
@@ -645,19 +590,7 @@ pub fn hot_swap_asset(uid: AssetUid, cooked: &CookedAsset) {
 
 pub fn hot_swap_asset_owned(uid: AssetUid, cooked: CookedAsset) {
     with(|s| {
-        let kind = cooked.kind();
-        s.app.assets.upsert_cooked_owned(uid, cooked);
-        if let Some(device) = s.device.as_ref() {
-            match kind {
-                ResourceKind::Texture => {
-                    let _ = s.pbr.preupload_texture(device, &s.app.assets, uid);
-                }
-                ResourceKind::Ibl => {
-                    let _ = s.pbr.preupload_ibl(device, &s.app.assets, uid);
-                }
-                _ => {}
-            }
-        }
+        s.app.install_streamed_asset(uid, cooked);
     });
 }
 
@@ -777,9 +710,7 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
     } else {
         streamer.enqueue_required(entry_scene_uid, Some(ResourceKind::Scene));
     }
-    if let Some(uid) = boot.default_font {
-        streamer.enqueue_required(uid, Some(ResourceKind::Font));
-    }
+
     let play_config = PlayConfig {
         world_id: WorldId(1),
         default_font: boot.default_font,
@@ -790,17 +721,18 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
 
     with(|s| {
         s.app = Application::default();
+        for (&scene, &manifest) in &boot.world_manifests {
+            s.app.assets.register_world_manifest(scene, manifest);
+        }
         if let Some(budget) = streaming_budget {
             s.app.lifecycle.set_budget(budget);
         }
         s.pbr = PbrRenderer::default();
         s.pbr.set_release_cpu_textures_after_upload(true);
-        s.pbr.set_lighting_path(boot.lighting_path.unwrap_or_default());
-        let mut required: std::collections::HashSet<AssetUid> =
-            boot.default_font.into_iter().collect();
-        if let Some(m) = entry_manifest_uid {
-            required.insert(m);
-        }
+        s.pbr
+            .set_lighting_path(boot.lighting_path.unwrap_or_default());
+        let mut required: std::collections::HashSet<AssetUid> = std::collections::HashSet::new();
+        required.insert(entry_manifest_uid.unwrap_or(entry_scene_uid));
         s.stream = Some(StreamSession {
             source,
             streamer,
@@ -959,13 +891,13 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         let Some(device) = s.device.as_mut() else {
             return Ok(());
         };
-        let _ = s.pbr.sync_gpu_residency(
+        s.pbr.sync_gpu_residency(
             device,
             Some(&s.app.assets),
             frame.number,
             &preuploads,
             &evictions,
-        );
+        )?;
         #[cfg(feature = "profiler")]
         let mut drawn = false;
         if !frame.pbr_passes.is_empty() {

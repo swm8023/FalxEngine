@@ -4,10 +4,10 @@
 use crate::{Result, export::Target, project_assets};
 use falx_build::{
     cook::{DiskCooker, collect_project_export_roots, encode_fcook_storage, resolve_bindings},
-    project::{ProjectManifest, RenderSettings, SceneToml},
+    partition::partition_scene_asset,
+    project::{ProjectManifest, RenderSettings},
     registry::AssetRegistry,
     store::WorkspaceStore,
-    partition::partition_scene_document,
 };
 use falx_runtime::{
     fileloader::{
@@ -37,7 +37,7 @@ pub struct AnalyzedAssetEntry {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BucketBreakdown {
     pub bucket_range_m: f32,
-    pub section_count: usize,
+    pub cell_count: usize,
     pub entity_count: u32,
     pub estimated_bytes: u64,
 }
@@ -46,7 +46,7 @@ pub struct BucketBreakdown {
 pub struct DataLayerBreakdown {
     pub name: String,
     pub default_active: bool,
-    pub section_count: usize,
+    pub cell_count: usize,
     pub estimated_bytes: u64,
 }
 
@@ -188,19 +188,15 @@ pub fn analyze_project_store(
         }
 
         // Partition inspection for partitioned worlds (entry or secondary scenes).
-        if kind == ResourceKind::Scene
-            && !rec.is_builtin
-            && let Ok(src_bytes) = store.read_file(&rec.source_file)
-            && let Ok(scene_toml) = SceneToml::parse(&rec.source_file, &src_bytes)
-            && let Some(part) =
-                partition_scene_document(&scene_toml.0, registry, &|p| store.read_file(p))?
+        if let CookedAsset::Scene(scene) = &cooked
+            && let Some(part) = partition_scene_asset(uid, scene, registry)?
         {
             if uid == manifest.entry_scene {
                 is_partitioned = true;
                 entry_root_containers.insert(part.manifest_uid);
                 entry_root_containers.insert(part.manifest.persistent_section);
-                // When partitioned, startup only downloads manifest + persistent Section 0
-                // + explicit `always_loaded` Manual Section Boxes (not spatially streamed entities!).
+                // When partitioned, startup only downloads manifest + persistent Cell 0
+                // + explicit `always_loaded` manual Cells (not spatially streamed entities!).
                 startup_required_seeds.clear();
                 startup_initial_seeds.clear();
                 for row in &part.persistent_section.entities {
@@ -237,7 +233,7 @@ pub fn analyze_project_store(
                     .or_insert(DataLayerBreakdown {
                         name: dl.name.clone(),
                         default_active: dl.default_active,
-                        section_count: 0,
+                        cell_count: 0,
                         estimated_bytes: 0,
                     });
             }
@@ -246,11 +242,11 @@ pub fn analyze_project_store(
                 let bkey = box_desc.bucket_range.round() as u32;
                 let b = buckets_map.entry(bkey).or_insert(BucketBreakdown {
                     bucket_range_m: box_desc.bucket_range,
-                    section_count: 0,
+                    cell_count: 0,
                     entity_count: 0,
                     estimated_bytes: 0,
                 });
-                b.section_count += 1;
+                b.cell_count += 1;
                 b.entity_count += box_desc.entity_count;
                 b.estimated_bytes = b
                     .estimated_bytes
@@ -263,10 +259,10 @@ pub fn analyze_project_store(
                             .or_insert(DataLayerBreakdown {
                                 name: name.clone(),
                                 default_active: *default_active,
-                                section_count: 0,
+                                cell_count: 0,
                                 estimated_bytes: 0,
                             });
-                        d.section_count += 1;
+                        d.cell_count += 1;
                         d.estimated_bytes = d
                             .estimated_bytes
                             .saturating_add(box_desc.estimated_gpu_bytes);
@@ -274,34 +270,35 @@ pub fn analyze_project_store(
                 }
             }
 
-            // Record WorldManifest & Sections into DAG / entries so total size includes them.
-            let mut record_virtual = |vuid: AssetUid, vpath: String, vasset: &CookedAsset| -> Result<()> {
-                let vbytes = encode_fcook_storage(vasset)?;
-                let vuncomp = decompress_fcook_if_zstd(&vbytes)?.len() as u64;
-                let vhash = hex_encode(&sha256(&vbytes));
-                let vdeps = vasset.dependencies();
-                for &d in &vdeps {
-                    if !visited.contains(&d) {
-                        queue.push(d);
+            // Record WorldManifest & Cells into DAG / entries so total size includes them.
+            let mut record_virtual =
+                |vuid: AssetUid, vpath: String, vasset: &CookedAsset| -> Result<()> {
+                    let vbytes = encode_fcook_storage(vasset)?;
+                    let vuncomp = decompress_fcook_if_zstd(&vbytes)?.len() as u64;
+                    let vhash = hex_encode(&sha256(&vbytes));
+                    let vdeps = vasset.dependencies();
+                    for &d in &vdeps {
+                        if !visited.contains(&d) {
+                            queue.push(d);
+                        }
+                        if uid == manifest.entry_scene {
+                            entry_all_seeds.insert(d);
+                        }
                     }
-                    if uid == manifest.entry_scene {
-                        entry_all_seeds.insert(d);
-                    }
-                }
-                deps_map.insert(vuid, vdeps);
-                entries.insert(
-                    vuid,
-                    AnalyzedAssetEntry {
-                        uid: vuid,
-                        path: vpath,
-                        kind: vasset.kind(),
-                        cooked_bytes: vbytes.len() as u64,
-                        uncompressed_bytes: vuncomp,
-                        content_hash: vhash,
-                    },
-                );
-                Ok(())
-            };
+                    deps_map.insert(vuid, vdeps);
+                    entries.insert(
+                        vuid,
+                        AnalyzedAssetEntry {
+                            uid: vuid,
+                            path: vpath,
+                            kind: vasset.kind(),
+                            cooked_bytes: vbytes.len() as u64,
+                            uncompressed_bytes: vuncomp,
+                            content_hash: vhash,
+                        },
+                    );
+                    Ok(())
+                };
             let persistent_uid = part.manifest.persistent_section;
             let wm_asset = CookedAsset::WorldManifest(part.manifest);
             record_virtual(
@@ -346,8 +343,8 @@ pub fn analyze_project_store(
     }
 
     // Compute transitive startup closures & hidden/deferred savings on entry scene.
-    // Do NOT walk full all-package edges out of entry_root_containers (Scene / WorldManifest / Section 0)
-    // so hidden Auto entities, OnDemand assets, non-entry LODs, and unmounted streaming sections
+    // Do NOT walk full all-package edges out of entry_root_containers (Scene / WorldManifest / Cell 0)
+    // so hidden Auto entities, OnDemand assets, non-entry LODs, and unmounted streaming Cells
     // stay accurately classified in `hidden_deferred_assets`.
     let mut required_closure = expand_transitive(startup_required_seeds, &deps_map);
     required_closure.extend(entry_root_containers.iter().copied());
@@ -386,7 +383,11 @@ pub fn analyze_project_store(
     let total_uncompressed_bytes: u64 = entries.values().map(|e| e.uncompressed_bytes).sum();
 
     let mut top_assets: Vec<AnalyzedAssetEntry> = entries.values().cloned().collect();
-    top_assets.sort_by(|a, b| b.cooked_bytes.cmp(&a.cooked_bytes).then(a.path.cmp(&b.path)));
+    top_assets.sort_by(|a, b| {
+        b.cooked_bytes
+            .cmp(&a.cooked_bytes)
+            .then(a.path.cmp(&b.path))
+    });
     top_assets.truncate(20);
 
     let mut large_asset_warnings: Vec<LargeAssetWarning> = entries
@@ -426,9 +427,7 @@ pub fn analyze_project_store(
         .records
         .values()
         .filter(|r| {
-            !r.is_builtin
-                && r.kind != ResourceKind::ShaderLibrary
-                && !entries.contains_key(&r.uid)
+            !r.is_builtin && r.kind != ResourceKind::ShaderLibrary && !entries.contains_key(&r.uid)
         })
         .map(|r| OrphanAssetEntry {
             uid: r.uid,
@@ -513,9 +512,9 @@ pub fn format_analysis_report(report: &ProjectAnalysisReport, json: bool) -> Res
         out.push_str("\nNumeric Distance Buckets:\n");
         for b in &report.buckets {
             out.push_str(&format!(
-                "  {:>5.0}m bucket: {} sections, {} entities, est {:.2} MiB\n",
+                "  {:>5.0}m bucket: {} Cells, {} entities, est {:.2} MiB\n",
                 b.bucket_range_m,
-                b.section_count,
+                b.cell_count,
                 b.entity_count,
                 b.estimated_bytes as f64 / (1024.0 * 1024.0)
             ));
@@ -554,7 +553,7 @@ mod tests {
     use falx_runtime::fileloader::uid::builtin_uids;
     use falx_runtime::fileloader::world_format::WorldPartitionSettings;
     use falx_runtime::residency::AssetLoadMode;
-    use falx_runtime::scene::components::{LoadModeSpec, SectionBoxMode, SectionBoxSpec};
+    use falx_runtime::scene::components::{CellBoxMode, CellBoxSpec, LoadModeSpec};
     use std::collections::BTreeMap;
 
     fn make_mat_v2(uid: AssetUid) -> Vec<u8> {
@@ -599,6 +598,8 @@ mod tests {
             scale: [1.0; 3],
             visible: false,
             mesh_renderer: Some(MeshRendererToml {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: falx_runtime::fileloader::uid::builtin_uids::cube_mesh(),
                 materials: vec![Some(mat_b)],
                 cast_shadow: true,
@@ -626,6 +627,8 @@ mod tests {
             scale: [1.0; 3],
             visible: true,
             mesh_renderer: Some(MeshRendererToml {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: falx_runtime::fileloader::uid::builtin_uids::cube_mesh(),
                 materials: vec![Some(mat_a)],
                 cast_shadow: true,
@@ -719,8 +722,8 @@ mod tests {
             animator: None,
         }
         .create(0);
-        persistent_root.put(SectionBoxSpec {
-            mode: SectionBoxMode::Persistent,
+        persistent_root.put(CellBoxSpec {
+            mode: CellBoxMode::Persistent,
             ..Default::default()
         });
 
@@ -733,6 +736,8 @@ mod tests {
             scale: [1.0; 3],
             visible: true,
             mesh_renderer: Some(MeshRendererToml {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: builtin_uids::cube_mesh(),
                 materials: vec![Some(mat_persistent)],
                 cast_shadow: true,
@@ -766,8 +771,8 @@ mod tests {
             animator: None,
         }
         .create(1);
-        manual_box.put(SectionBoxSpec {
-            mode: SectionBoxMode::Manual,
+        manual_box.put(CellBoxSpec {
+            mode: CellBoxMode::Manual,
             always_loaded: true,
             ..Default::default()
         });
@@ -781,6 +786,8 @@ mod tests {
             scale: [1.0; 3],
             visible: true,
             mesh_renderer: Some(MeshRendererToml {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: builtin_uids::cube_mesh(),
                 materials: vec![Some(mat_always_box)],
                 cast_shadow: true,
@@ -814,8 +821,8 @@ mod tests {
             animator: None,
         }
         .create(2);
-        streaming_root.put(SectionBoxSpec {
-            mode: SectionBoxMode::AutoPartition,
+        streaming_root.put(CellBoxSpec {
+            mode: CellBoxMode::AutoPartition,
             ..Default::default()
         });
 
@@ -828,6 +835,8 @@ mod tests {
             scale: [1.0; 3],
             visible: true,
             mesh_renderer: Some(MeshRendererToml {
+                lod_meshes: vec![],
+                material_overrides: vec![],
                 mesh: builtin_uids::cube_mesh(),
                 materials: vec![Some(mat_streaming)],
                 cast_shadow: true,
@@ -884,9 +893,29 @@ mod tests {
         .unwrap();
 
         assert!(report.is_partitioned);
-        assert!(report.startup_required.iter().any(|a| a.uid == mat_persistent));
-        assert!(report.startup_required.iter().any(|a| a.uid == mat_always_box));
-        assert!(!report.startup_required.iter().any(|a| a.uid == mat_streaming));
-        assert!(report.hidden_deferred_assets.iter().any(|a| a.uid == mat_streaming));
+        assert!(
+            report
+                .startup_required
+                .iter()
+                .any(|a| a.uid == mat_persistent)
+        );
+        assert!(
+            report
+                .startup_required
+                .iter()
+                .any(|a| a.uid == mat_always_box)
+        );
+        assert!(
+            !report
+                .startup_required
+                .iter()
+                .any(|a| a.uid == mat_streaming)
+        );
+        assert!(
+            report
+                .hidden_deferred_assets
+                .iter()
+                .any(|a| a.uid == mat_streaming)
+        );
     }
 }

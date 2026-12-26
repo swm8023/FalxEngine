@@ -119,7 +119,7 @@ impl Project {
         Ok(lib)
     }
 
-    pub fn bootstrap(&self, rescan: bool) -> Result<Vec<u8>, String> {
+    pub fn bootstrap(&self, rescan: bool, attached: bool) -> Result<serde_json::Value, String> {
         let response = if rescan {
             self.client
                 .post(format!("{}/api/project/rescan", self.origin))
@@ -130,28 +130,97 @@ impl Project {
                 .get(format!("{}/api/project/bootstrap", self.origin))
                 .call()
         };
-        response
+        let raw = response
             .map_err(|e| e.to_string())?
             .body_mut()
             .with_config()
-            .limit(256 * 1024 * 1024)
+            .limit(64 * 1024)
             .read_to_vec()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let mut info: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if info["project_id"] != self.server.project || info["protocol"] != 2 {
+            return Err("工程身份或协议不匹配，请重新连接".into());
+        }
+        if attached && !rescan {
+            // The native World survives WebView reloads. The view submits its
+            // known versions for a delta after reattaching.
+            info["file_hashes"] = serde_json::json!({});
+            return Ok(info);
+        }
+        let uid = AssetUid::parse(info["editor_startup_scene"].as_str().unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        let revision = info["revision"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|v| v.is_ascii_hexdigit()))
+            .ok_or("无效的工程版本")?;
+        let url = format!(
+            "{}/api/project/document?uid={uid}&root=1&revision={revision}",
+            self.origin
+        );
+        let mut attempt = 0;
+        let body = loop {
+            match self.client.get(&url).call().and_then(|mut response| {
+                response
+                    .body_mut()
+                    .with_config()
+                    .limit(256 * 1024 * 1024)
+                    .read_to_vec()
+            }) {
+                Ok(data) => break data,
+                Err(e)
+                    if attempt >= 3
+                        || matches!(
+                            e,
+                            ureq::Error::StatusCode(400..=407 | 409..=428 | 430..=499)
+                        ) =>
+                {
+                    return Err(format!("读取启动场景 {uid} 失败: {e}"));
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(500 << attempt));
+                    attempt += 1;
+                }
+            }
+        };
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        if document["project_id"] != self.server.project || document["revision"] != info["revision"]
+        {
+            return Err("工程身份或版本不匹配，请重新连接".into());
+        }
+        for field in [
+            "files",
+            "registry",
+            "file_hashes",
+            "versions",
+            "behavior_schemas",
+        ] {
+            info[field] = document[field].take();
+        }
+        Ok(info)
     }
 
     /// The server signs the module for the project, host profile and pinned builder.
     /// Never take executable bytes from the WebView command payload.
-    pub fn prepare_gameplay(&self) -> Result<(), String> {
+    pub fn prepare_gameplay(&self, revision: Option<&str>) -> Result<(), String> {
         use falx_runtime::{fileloader::release, gameplay::bridge};
         let target = if cfg!(debug_assertions) {
             "windows-debug"
         } else {
             "windows-release"
         };
+        let version = match revision {
+            Some(s) if s.len() == 64 && s.bytes().all(|v| v.is_ascii_hexdigit()) => {
+                format!("&revision={s}")
+            }
+            Some(_) => return Err("无效的工程版本".into()),
+            None => String::new(),
+        };
         let mut response = self
             .client
             .post(format!(
-                "{}/api/gameplay/build?target={target}",
+                "{}/api/gameplay/build?target={target}{version}",
                 self.origin
             ))
             .header("Origin", &self.origin)

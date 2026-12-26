@@ -226,6 +226,22 @@ export const ContentBrowserPanel: React.FC = () => {
   useEffect(() => setExpanded(new Set()), [projectEpoch]);
   const [search, setSearch] = useState("");
   const [kindFilter, setKindFilter] = useState("all");
+  const [folderCounts, setFolderCounts] = useState<Record<string, number>>({});
+  const ready = useEditorStore(s => s.ready);
+  useEffect(() => {
+    if (!ready || !bridge?.queryAssets) return;
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void bridge.queryAssets!(currentFolder, search, kindFilter).then(folders => {
+        if (!live) return;
+        setFolderCounts(folders);
+        syncFromBridge();
+      }).catch(err => {
+        if (live) pushLog(`读取资产目录失败 · ${err.message}`, "error");
+      });
+    }, search ? 180 : 0);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [bridge, ready, currentFolder, search, kindFilter, projectEpoch, pushLog, syncFromBridge]);
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [dragFolder, setDragFolder] = useState<string | null>(null);
   const [fileDragOver, setFileDragOver] = useState(false);
@@ -269,7 +285,7 @@ export const ContentBrowserPanel: React.FC = () => {
   );
 
   const folders = useMemo(() => {
-    const set = new Set<string>(["/assets", ...emptyFolders]);
+    const set = new Set<string>(["/assets", ...emptyFolders, ...Object.keys(folderCounts)]);
     for (const a of allAssets) {
       if (a.subName) continue;
       const parts = a.packagePath.split("/").slice(1, -1);
@@ -280,7 +296,7 @@ export const ContentBrowserPanel: React.FC = () => {
       }
     }
     return Array.from(set).sort();
-  }, [allAssets, emptyFolders]);
+  }, [allAssets, emptyFolders, folderCounts]);
 
   const effectiveFolder = folders.includes(currentFolder) ? currentFolder : "/assets";
 
@@ -319,7 +335,7 @@ export const ContentBrowserPanel: React.FC = () => {
       if (kindFilter !== "all" && a.kind !== kindFilter) continue;
       if (q ? !a.packagePath.toLowerCase().includes(q) && !a.uid.toLowerCase().includes(q)
             : !a.packagePath.startsWith(effectiveFolder + "/")) continue;
-      if (!filtering && a.subName) continue;
+      if (!filtering && (a.subName || a.packagePath.slice(0, a.packagePath.lastIndexOf("/")) !== effectiveFolder)) continue;
       const rows: AssetRow[] = [{ asset: a }];
       groups.push(rows);
       if (filtering || !expanded.has(a.uid)) continue;
@@ -527,7 +543,7 @@ export const ContentBrowserPanel: React.FC = () => {
   const renderFolderTree = (path: string, depth: number): React.ReactNode[] => {
     const subs = childrenByFolder.get(path) || [];
     const isCollapsed = collapsedFolders.has(path);
-    const count = allAssets.filter((a) => !a.subName && a.packagePath.startsWith(path + "/")).length;
+    const count = folderCounts[path] ?? allAssets.filter((a) => !a.subName && a.packagePath.startsWith(path + "/")).length;
 
     const rows: React.ReactNode[] = [
       <div

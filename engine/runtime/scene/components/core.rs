@@ -1,6 +1,7 @@
 //! Core scene and UI persistent components registered into the `FalxComponent` authoring registry.
 
 use crate::ecs::Component;
+pub use crate::fileloader::cooked::{MaterialOverride, SlotId};
 use crate::fileloader::{
     cooked::{
         LightKind, Lightmap, ReflectionProbe, UiBorderDef, UiImageDef, UiOutlineDef, UiStyleDef,
@@ -112,7 +113,12 @@ pub struct EditorOnly {}
 )]
 pub struct UiDocument {
     /// 指向要加载的 .ui.toml 布局资产
-    #[falx(kind = "asset:UiLayout", label = "UI 布局资产", group = "界面", order = 10)]
+    #[falx(
+        kind = "asset:UiLayout",
+        label = "UI 布局资产",
+        group = "界面",
+        order = 10
+    )]
     pub asset: AssetUid,
 }
 
@@ -185,6 +191,27 @@ pub struct Stacking {
     pub global_z_index: Option<i32>,
 }
 
+/// A tier normally serializes as a single UID. Legacy positional assignments
+/// stay paired with the geometry that authored them, including empty slots.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LodMeshRef {
+    Mesh(AssetUid),
+    Positional {
+        mesh: AssetUid,
+        #[serde(with = "material_slots")]
+        materials: Vec<Option<AssetUid>>,
+    },
+}
+
+impl LodMeshRef {
+    pub fn uid(&self) -> AssetUid {
+        match self {
+            Self::Mesh(uid) | Self::Positional { mesh: uid, .. } => *uid,
+        }
+    }
+}
+
 /// 绑定 3D 网格与多材质槽位，控制阴影、光照贴图、平面反射与渲染分层
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(
@@ -205,6 +232,11 @@ pub struct MeshRendererSpec {
         order = 10
     )]
     pub mesh: AssetUid,
+    // Additional meshes from LOD1 onwards. A single mesh can serve every tier.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lod_meshes: Vec<LodMeshRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_overrides: Vec<MaterialOverride>,
     /// 按子网格槽位覆写模型默认材质，独立材质可就地展开实时微调
     #[serde(default, with = "material_slots")]
     #[falx(
@@ -258,6 +290,47 @@ pub struct MeshRendererSpec {
         flags = "默认层,角色,场景道具,特效,透明,UI,反射专用,调试"
     )]
     pub render_layer_mask: u32,
+}
+
+impl MeshRendererSpec {
+    pub fn mesh_for_lod(&self, lod: usize) -> Option<AssetUid> {
+        let mesh = lod
+            .checked_sub(1)
+            .and_then(|i| self.lod_meshes.get(i))
+            .map_or(self.mesh, LodMeshRef::uid);
+        (!mesh.is_nil()).then_some(mesh)
+    }
+
+    pub fn materials_for_lod(&self, lod: usize) -> &[Option<AssetUid>] {
+        if lod == 0 || lod > self.lod_meshes.len() {
+            &self.materials
+        } else if let Some(LodMeshRef::Positional { materials, .. }) = self.lod_meshes.get(lod - 1)
+        {
+            materials
+        } else {
+            &[]
+        }
+    }
+
+    pub fn validate(&self) -> crate::foundation::Result<()> {
+        use crate::foundation::ensure;
+        ensure(
+            self.lod_meshes.len() <= u8::MAX as usize
+                && !self.lod_meshes.iter().any(|m| m.uid().is_nil()),
+            "invalid LOD mesh list",
+        )?;
+        let mut seen = std::collections::BTreeSet::new();
+        for assignment in &self.material_overrides {
+            ensure(
+                !assignment.slot.trim().is_empty()
+                    && assignment.slot.len() <= 256
+                    && !assignment.material.is_nil()
+                    && seen.insert((&assignment.slot, assignment.lod)),
+                "invalid or duplicate material override",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 // Empty slots still occupy an index. TOML has no null literal, and an empty
@@ -318,7 +391,13 @@ pub struct LightSpec {
     )]
     pub kind: LightKind,
     /// 线性 RGB 光源辐射色温颜色
-    #[falx(label = "光照颜色", group = "基础发射", group_order = 10, order = 20, color)]
+    #[falx(
+        label = "光照颜色",
+        group = "基础发射",
+        group_order = 10,
+        order = 20,
+        color
+    )]
     #[serde(default = "default_light_color")]
     pub color: [f32; 3],
     /// 光源辐射强度倍率，支持拖动标签或数值框连续调节
@@ -620,7 +699,13 @@ pub struct EnvironmentSpec {
     pub ibl_intensity: f32,
     /// 无 IBL 或室外回退时使用的基础环境光颜色
     #[serde(default = "default_ambient_color")]
-    #[falx(label = "环境光颜色", group = "基础环境光", group_order = 20, order = 10, color)]
+    #[falx(
+        label = "环境光颜色",
+        group = "基础环境光",
+        group_order = 20,
+        order = 10,
+        color
+    )]
     pub ambient_color: [f32; 3],
     /// 基础环境光强度系数
     #[serde(default = "default_ambient_intensity")]

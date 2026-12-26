@@ -273,13 +273,27 @@ impl ViewCull {
         primary: CullFrustum,
         shadow_tiles: &[CullFrustum],
     ) -> Self {
+        Self::stage1_with_layers(runner, objects, primary, shadow_tiles, u32::MAX, u32::MAX)
+    }
+
+    pub fn stage1_with_layers(
+        runner: &ParallelRunner,
+        objects: &[CullObjectMeta],
+        primary: CullFrustum,
+        shadow_tiles: &[CullFrustum],
+        primary_layers: u32,
+        shadow_layers: u32,
+    ) -> Self {
         let mut descs = Vec::with_capacity(1 + shadow_tiles.len());
-        descs.push(CullViewDesc::new(CullViewKind::Primary, primary));
+        descs.push(CullViewDesc {
+            layer_mask: primary_layers,
+            ..CullViewDesc::new(CullViewKind::Primary, primary)
+        });
         for (i, frustum) in shadow_tiles.iter().enumerate() {
-            descs.push(CullViewDesc::new(
-                CullViewKind::ShadowTile(i as u16),
-                *frustum,
-            ));
+            descs.push(CullViewDesc {
+                layer_mask: shadow_layers,
+                ..CullViewDesc::new(CullViewKind::ShadowTile(i as u16), *frustum)
+            });
         }
         let views = CoarseCuller::cull_batch(runner, objects, &descs, 0);
         Self { views }

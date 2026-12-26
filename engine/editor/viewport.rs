@@ -1,9 +1,13 @@
 //! CPU viewport queries use the same resident geometry and animated world
 //! transforms as rendering. No readback, scene re-cook or per-frame mesh copy.
 use falx_runtime::{
+    ecs::Entity,
     fileloader::cooked::{MeshAsset, SubMesh},
     foundation::math::{Mat4, Vec2, Vec3, Vec4},
-    scene::{AssetStore, MeshRenderer, Visibility, World, WorldTransform},
+    scene::{
+        AssetStore, MeshRenderer, Visibility, World, WorldTransform,
+        streaming::lod_cut::{MeshBinding, RenderViewLayers},
+    },
 };
 
 pub(crate) struct Viewport<'a> {
@@ -14,6 +18,22 @@ pub(crate) struct Viewport<'a> {
 }
 
 impl Viewport<'_> {
+    // Picking must use the same material culling and geometry as render extraction,
+    // including the previous binding while a replacement is being prepared.
+    fn committed_renderer(&self, entity: Entity) -> Option<MeshRenderer> {
+        let ecs = &self.world.ecs;
+        let mut renderer = ecs.get::<MeshRenderer>(entity)?.clone();
+        if renderer.render_layer_mask & RenderViewLayers::for_world(self.world).primary == 0 {
+            return None;
+        }
+        if let Some(binding) = ecs.get::<MeshBinding>(entity)
+            && !binding.apply(&mut renderer, self.assets)
+        {
+            return None;
+        }
+        Some(renderer)
+    }
+
     /// Stable JS layout: unjittered VP, world, local bounds, eye, visibility.
     /// Both matrices are column-major. ID zero is reserved for camera-only queries.
     pub fn geometry(&self, id: u32) -> Vec<f32> {
@@ -32,13 +52,16 @@ impl Viewport<'_> {
             return Vec::new();
         };
         data[16..32].copy_from_slice(&transform.model.to_cols_array());
-        if let Some(renderer) = ecs.get::<MeshRenderer>(entity)
+        let renderer = self.committed_renderer(entity);
+        if let Some(renderer) = &renderer
             && let Some((_, mesh)) = self.assets.get_mesh(renderer.mesh)
         {
             data[32..35].copy_from_slice(&mesh.aabb_min);
             data[35..38].copy_from_slice(&mesh.aabb_max);
         }
-        if ecs.get::<Visibility>(entity).is_none_or(|v| v.0) {
+        if ecs.get::<Visibility>(entity).is_none_or(|v| v.0)
+            && (renderer.is_some() || ecs.get::<MeshRenderer>(entity).is_none())
+        {
             data[41] = 1.;
         }
         data
@@ -68,7 +91,7 @@ impl Viewport<'_> {
             if ecs.get::<Visibility>(entity).is_some_and(|v| !v.0) {
                 continue;
             }
-            let Some(renderer) = ecs.get::<MeshRenderer>(entity) else {
+            let Some(renderer) = self.committed_renderer(entity) else {
                 continue;
             };
             let Some(model) = ecs.get::<WorldTransform>(entity).map(|t| t.model) else {
@@ -133,7 +156,7 @@ impl Viewport<'_> {
         let Some(model) = ecs.get::<WorldTransform>(entity).map(|t| t.model) else {
             return Vec::new();
         };
-        let Some(renderer) = ecs.get::<MeshRenderer>(entity) else {
+        let Some(renderer) = self.committed_renderer(entity) else {
             return Vec::new();
         };
         let Some((_, mesh)) = self.assets.get_mesh(renderer.mesh) else {
@@ -409,6 +432,20 @@ mod tests {
             .try_insert_component(first, Visibility(false))
             .unwrap();
         assert_eq!(view(&world, &assets).pick(-0.05, 0.05), 0);
+    }
+
+    #[test]
+    fn mesh_pending_a_first_binding_cannot_be_picked_or_outlined() {
+        let mut world = World::new(WorldId(1));
+        let assets = AssetStore::default();
+        object(&mut world, &assets, 1, 0., fallback_cube_mesh());
+        let entity = world.source_id_to_entity[&1];
+        assert_eq!(view(&world, &assets).pick(0., 0.), 1);
+        world.ecs.entity_mut(entity).insert(MeshBinding::default());
+        let v = view(&world, &assets);
+        assert_eq!(v.pick(0., 0.), 0);
+        assert!(v.outline(1, 100, 100).is_empty());
+        assert_eq!(v.geometry(1)[41], 0.);
     }
 
     #[test]

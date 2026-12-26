@@ -352,7 +352,15 @@ pub fn import_gltf(
                     }
                 }
                 variant_slots.push(bindings);
+                // The same explicit id can be used in separately authored LOD files.
+                // A missing id is assigned from the source material's stable metadata UID at cook.
+                let slot_id = prim["extras"]["falx_slot"]
+                    .as_str()
+                    .or_else(|| json["materials"][mat_slot?]["extras"]["falx_slot"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
                 submeshes.push(SubMesh {
+                    slot_id,
                     name: format!("slot_{pi}"),
                     first_index,
                     index_count: indices.len() as u32,
@@ -1316,6 +1324,7 @@ pub fn builtin_sphere_mesh(rings: u32, sectors: u32) -> MeshAsset {
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
+            slot_id: "main".into(),
             name: "sphere".into(),
             first_index: 0,
             index_count: indices.len() as u32,
@@ -1367,6 +1376,7 @@ fn build_quad_mesh(
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
+            slot_id: "main".into(),
             name: name.into(),
             first_index: 0,
             index_count: indices.len() as u32,

@@ -408,12 +408,13 @@ pub(crate) fn prepare_view_ui(
                 (view, fb.clamp_sampler.clone())
             }
             UiQuadTexture::Asset(uid) => {
-                if let Some(gpu_tex) = cache.texture_by_uid(device, &ui_pass.assets, uid)? {
-                    (gpu_tex.view.clone(), gpu_tex.sampler.clone())
-                } else {
-                    let fb = cache.fallbacks();
-                    (fb.white_view.clone(), fb.clamp_sampler.clone())
-                }
+                // A first image can still be streaming. Keep the background and
+                // other controls visible instead of covering them with a white quad.
+                // Extraction retains a previous binding on replacement.
+                let Some(gpu_tex) = cache.texture_by_uid(device, &ui_pass.assets, uid)? else {
+                    continue;
+                };
+                (gpu_tex.view.clone(), gpu_tex.sampler.clone())
             }
         };
 

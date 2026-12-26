@@ -219,7 +219,7 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
       const [x,y,z,a,b,c] = new Float32Array(output.slice().buffer);
       return { eye: [x,y,z], lookAt: [a,b,c] };
     },
-    async loadGameplay() { await request("gameplay"); },
+    async loadGameplay(revision, signal) { await request("gameplay", [revision], undefined, signal); },
     async loadEditorShaders() {
       await request("library");
     },

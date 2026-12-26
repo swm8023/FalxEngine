@@ -7,20 +7,15 @@ mod windows_player {
     use falx_runtime::{
         application::Application,
         fileloader::{
-            cooked::{
-                CookedAsset, SceneAsset, SectionAsset, WorldManifest, world_manifest_uid_for_scene,
-            },
             mount::{MultiMountLoader, PakMount},
             native_stream::{
-                NativeSource, StreamCommand, StreamMessage, stream_package_with_commands,
-                stream_world_with_commands,
+                MountedScene, NativeSource, StreamCommand, StreamMessage,
+                stream_root_asset_with_commands,
             },
-            shader_v2::ShaderLibraryV2,
             uid::{AssetUid, ResourceKind},
         },
         filesystem::{LocalFileSystem, ready},
-        foundation::{Error, Result, WorldId, log},
-        gameplay::PlayConfig,
+        foundation::{Error, Result, log},
         input::{InputEvent, KeyCode, MouseButton},
         render::{
             Frame, LightingPath,
@@ -169,35 +164,6 @@ mod windows_player {
         }
     }
 
-    enum EntryWorld {
-        Legacy(SceneAsset),
-        Partitioned {
-            manifest: WorldManifest,
-            persistent_section: SectionAsset,
-        },
-    }
-
-    impl EntryWorld {
-        fn lighting_path(&self) -> LightingPath {
-            match self {
-                Self::Legacy(scene) => scene.lighting_path,
-                Self::Partitioned { manifest, .. } => manifest.lighting_path,
-            }
-        }
-    }
-
-    struct MountedScene {
-        entry_scene_uid: AssetUid,
-        entry: EntryWorld,
-        play_config: PlayConfig,
-        extra_roots: Vec<AssetUid>,
-        lighting_path: Option<LightingPath>,
-        shadow_map_size: Option<u32>,
-        streaming_budget: Option<falx_runtime::residency::AssetBudgetConfig>,
-        library: ShaderLibraryV2,
-        loader: NativeSource,
-    }
-
     fn open_mounted_scene(path: &Path) -> Result<MountedScene> {
         #[cfg(feature = "project-gameplay")]
         falx_runtime::gameplay::bridge::set_factory(Some(falx_gameplay::create));
@@ -254,127 +220,37 @@ mod windows_player {
             .or(first_scene_uid)
             .ok_or_else(|| Error("no scene entry found in mounted .fpak files".into()))?;
         let loader = server.unwrap_or(NativeSource::Local(loader));
-        let manifest_uid_hint = boot
-            .as_ref()
-            .and_then(|b| b.world_manifests.get(&scene_uid).copied())
-            .or_else(|| Some(world_manifest_uid_for_scene(scene_uid)));
-        let entry = if let Some(m_uid) = manifest_uid_hint
-            && let Ok(CookedAsset::WorldManifest(manifest)) = loader.entry(m_uid)
-            && let Ok(CookedAsset::Section(persistent_section)) =
-                loader.entry(manifest.persistent_section)
-        {
-            EntryWorld::Partitioned {
-                manifest,
-                persistent_section,
-            }
-        } else {
-            let scene_asset = loader.entry(scene_uid)?;
-            let CookedAsset::Scene(entry_scene) = scene_asset else {
-                return Err(Error("failed to decode entry scene from pak".into()));
-            };
-            EntryWorld::Legacy(entry_scene)
-        };
-
-        let mut extra_roots = Vec::new();
-        let (play_config, lighting_path, shadow_map_size, streaming_budget) = if let Some(b) = boot
-        {
-            if let Some(u) = b.default_font {
-                extra_roots.push(u);
-            }
-            (
-                PlayConfig {
-                    world_id: WorldId(1),
-                    default_font: b.default_font,
-                    scenes: b.scenes,
-                    ui_layouts: b.ui_layouts,
-                    ..Default::default()
-                },
-                b.lighting_path,
-                b.shadow_map_size,
-                b.streaming_budget,
-            )
-        } else {
-            (PlayConfig::default(), None, None, None)
-        };
-
-        Ok(MountedScene {
-            library: loader.startup_library(RENDER_SHADERS)?,
-            entry_scene_uid: scene_uid,
-            entry,
-            play_config,
-            extra_roots,
-            lighting_path,
-            shadow_map_size,
-            streaming_budget,
-            loader,
-        })
+        MountedScene::open(loader, scene_uid, boot, RENDER_SHADERS)
     }
 
     fn spawn_asset_streamer(
-        entry: &EntryWorld,
-        extra_roots: Vec<AssetUid>,
         loader: NativeSource,
         stop: Arc<AtomicBool>,
         cmd_rx: Receiver<StreamCommand>,
     ) -> Result<(Receiver<StreamMessage>, thread::JoinHandle<Result<()>>)> {
         let (tx, rx) = sync_channel::<StreamMessage>(32);
-        let entry_root = match entry {
-            EntryWorld::Legacy(s) => Ok(s.clone()),
-            EntryWorld::Partitioned {
-                persistent_section, ..
-            } => Err(persistent_section.clone()),
-        };
-        let handle =
-            thread::Builder::new()
-                .name("AssetIO".into())
-                .spawn(move || -> Result<()> {
-                    falx_runtime::profile_thread!("AssetIO");
-                    match entry_root {
-                        Ok(scene) => stream_package_with_commands(
-                            scene,
-                            extra_roots,
-                            loader,
-                            &stop,
-                            cmd_rx,
-                            tx,
-                        ),
-                        Err(sec0) => stream_world_with_commands(
-                            sec0,
-                            extra_roots,
-                            loader,
-                            &stop,
-                            cmd_rx,
-                            tx,
-                        ),
-                    }
-                })?;
+        let handle = thread::Builder::new()
+            .name("AssetIO".into())
+            .spawn(move || {
+                falx_runtime::profile_thread!("AssetIO");
+                stream_root_asset_with_commands(loader, &stop, cmd_rx, tx)
+            })?;
         Ok((rx, handle))
     }
 
-    fn forward_lifecycle_actions(app: &mut Application, cmd_tx: &Sender<StreamCommand>) -> bool {
+    fn forward_lifecycle_actions(
+        app: &mut Application,
+        cmd_tx: &Sender<StreamCommand>,
+        first: bool,
+    ) -> Result<bool> {
         let actions = app.drain_lifecycle_actions();
-        let had_any = !actions.is_empty();
-        for action in actions {
-            match action {
-                falx_runtime::residency::LifecycleAction::RequestLoad {
-                    uid,
-                    kind,
-                    required,
-                    ..
-                } => {
-                    let _ = cmd_tx.send(StreamCommand::Enqueue {
-                        uid,
-                        kind: Some(kind),
-                        required,
-                    });
-                }
-                falx_runtime::residency::LifecycleAction::CancelLoad { uid, .. } => {
-                    let _ = cmd_tx.send(StreamCommand::Cancel(uid));
-                }
-                falx_runtime::residency::LifecycleAction::EvictAsset { .. } => {}
-            }
+        if !first && actions.is_empty() {
+            return Ok(false);
         }
-        had_any
+        cmd_tx
+            .send(actions)
+            .map_err(|_| Error("asset worker disconnected".into()))?;
+        Ok(true)
     }
 
     static INPUT_TX: Mutex<Option<Sender<InputEvent>>> = Mutex::new(None);
@@ -657,13 +533,7 @@ mod windows_player {
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = channel::<StreamCommand>();
         let (gpu_ev_tx, gpu_ev_rx) = channel::<Vec<falx_runtime::residency::GpuResidencyEvent>>();
-        let (asset_rx, asset_io) = spawn_asset_streamer(
-            &mounted.entry,
-            mounted.extra_roots,
-            mounted.loader,
-            Arc::clone(&stop),
-            cmd_rx,
-        )?;
+        let (asset_rx, asset_io) = spawn_asset_streamer(mounted.loader, Arc::clone(&stop), cmd_rx)?;
         let (game_tx, game_rx) = sync_channel(1);
         let (render_tx, render_rx) = sync_channel::<(
             Frame,
@@ -671,11 +541,7 @@ mod windows_player {
             Vec<(AssetUid, ResourceKind)>,
         )>(1);
 
-        let entry_scene_uid = mounted.entry_scene_uid;
         let entry = mounted.entry;
-        let play_config = mounted.play_config;
-        let shadow_map_size = mounted.shadow_map_size;
-        let streaming_budget = mounted.streaming_budget;
         let game_size = Arc::clone(&size);
         let game_stop = Arc::clone(&stop);
         let game = thread::Builder::new()
@@ -683,44 +549,7 @@ mod windows_player {
             .spawn(move || -> Result<()> {
                 falx_runtime::profile_thread!("Game");
                 let mut app = Application::default();
-                if let Some(budget) = streaming_budget {
-                    app.lifecycle.set_budget(budget);
-                }
-                if let Some(sz) = shadow_map_size {
-                    for p in app.pipelines.values_mut() {
-                        p.shadow_map_size = sz;
-                    }
-                }
-                match entry {
-                    EntryWorld::Legacy(entry_scene) => {
-                        app.assets
-                            .upsert_scene(entry_scene_uid, Arc::new(entry_scene.clone()));
-                        app.start_play_session(
-                            play_config,
-                            Some(entry_scene_uid),
-                            &entry_scene,
-                            640,
-                            480,
-                        )?;
-                    }
-                    EntryWorld::Partitioned {
-                        manifest,
-                        persistent_section,
-                    } => {
-                        app.assets.upsert_section(
-                            manifest.persistent_section,
-                            Arc::new(persistent_section.clone()),
-                        );
-                        app.start_play_session_world_manifest(
-                            play_config,
-                            Some(entry_scene_uid),
-                            manifest,
-                            &persistent_section,
-                            640,
-                            480,
-                        )?;
-                    }
-                }
+                entry.start(&mut app, 640, 480)?;
                 let origin = std::time::Instant::now();
                 let mut frame_seq = 0_u64;
                 while !game_stop.load(Ordering::Acquire) {
@@ -729,23 +558,20 @@ mod windows_player {
                     }
                     for _ in 0..16 {
                         match asset_rx.try_recv() {
-                            Ok(StreamMessage::Asset(uid, asset)) => {
-                                app.install_streamed_asset(uid, *asset);
-                            }
-                            Ok(StreamMessage::RequiredFailed(uid)) => {
-                                if !retry_cloud_load() {
-                                    return Err(Error(format!("required cloud asset {uid} unavailable")));
+                            Ok(message) => {
+                                if let Some((uid, kind)) = message.install(&mut app)? {
+                                    if !retry_cloud_load() {
+                                        return Err(Error(format!(
+                                            "required cloud asset {uid} unavailable"
+                                        )));
+                                    }
+                                    app.lifecycle.retry_failed(uid, kind);
                                 }
-                                let _ = cmd_tx.send(StreamCommand::Enqueue {
-                                    uid,
-                                    kind: None,
-                                    required: true,
-                                });
                             }
-                            Ok(StreamMessage::Settled) => {
-                                log::info!(target: "falx::stream", "Native async asset streaming settled");
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                return Err(Error("asset worker disconnected".into()));
                             }
-                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                         }
                     }
                     while let Ok(ev) = input_rx.try_recv() {
@@ -761,10 +587,7 @@ mod windows_player {
                         let data = app.game(dt)?;
                         let ui_passes = app.take_ui_passes();
                         let (preuploads, evictions) = app.take_frame_gpu_ops();
-                        let _ = forward_lifecycle_actions(&mut app, &cmd_tx);
-                        if let Some(next_scene) = app.take_scene_stream_request() {
-                            let _ = cmd_tx.send(StreamCommand::LoadScene(next_scene));
-                        }
+                        forward_lifecycle_actions(&mut app, &cmd_tx, frame_id == 0)?;
                         if game_tx
                             .send((
                                 frame_id,
@@ -830,13 +653,13 @@ mod windows_player {
                     #[cfg(feature = "profiler")]
                     let frame_start_ns = falx_runtime::profiler::now_ns();
                     let drawn = if !frame.pbr_passes.is_empty() {
-                        let _ = pbr.sync_gpu_residency(
+                        pbr.sync_gpu_residency(
                             &device,
                             frame.pbr_passes.first().map(|p| &p.assets),
                             frame.number,
                             &preuploads,
                             &evictions,
-                        );
+                        )?;
                         let ok = pbr.draw(
                             &mut device,
                             unsafe { PbrShaders::embedded_native(&library) },
@@ -918,54 +741,11 @@ mod windows_player {
         let mut device = unsafe { open_device(None) }?;
         log::info!(target: "falx::rhi", "Native graphics adapter: {}", device.adapter_name());
         let mut app = Application::default();
-        if let Some(budget) = mounted.streaming_budget {
-            app.lifecycle.set_budget(budget);
-        }
-        if let Some(sz) = mounted.shadow_map_size {
-            for p in app.pipelines.values_mut() {
-                p.shadow_map_size = sz;
-            }
-        }
-        let is_partitioned = matches!(&mounted.entry, EntryWorld::Partitioned { .. });
+        let is_partitioned = mounted.entry.is_partitioned();
         let (cmd_tx, cmd_rx) = channel::<StreamCommand>();
         let stop = Arc::new(AtomicBool::new(false));
-        let (asset_rx, asset_io) = spawn_asset_streamer(
-            &mounted.entry,
-            mounted.extra_roots,
-            mounted.loader,
-            Arc::clone(&stop),
-            cmd_rx,
-        )?;
-        match mounted.entry {
-            EntryWorld::Legacy(entry_scene) => {
-                app.assets
-                    .upsert_scene(mounted.entry_scene_uid, Arc::new(entry_scene.clone()));
-                app.start_play_session(
-                    mounted.play_config,
-                    Some(mounted.entry_scene_uid),
-                    &entry_scene,
-                    320,
-                    240,
-                )?;
-            }
-            EntryWorld::Partitioned {
-                manifest,
-                persistent_section,
-            } => {
-                app.assets.upsert_section(
-                    manifest.persistent_section,
-                    Arc::new(persistent_section.clone()),
-                );
-                app.start_play_session_world_manifest(
-                    mounted.play_config,
-                    Some(mounted.entry_scene_uid),
-                    manifest,
-                    &persistent_section,
-                    320,
-                    240,
-                )?;
-            }
-        }
+        let (asset_rx, asset_io) = spawn_asset_streamer(mounted.loader, Arc::clone(&stop), cmd_rx)?;
+        mounted.entry.start(&mut app, 320, 240)?;
         for target in app.targets.values_mut() {
             *target = RenderTarget {
                 id: target.id,
@@ -980,79 +760,64 @@ mod windows_player {
         log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
         let skeleton_frame = app.frame(0.0)?;
         let (pre, evict) = app.take_frame_gpu_ops();
-        let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), skeleton_frame.number, &pre, &evict);
+        pbr.sync_gpu_residency(
+            &device,
+            Some(&app.assets),
+            skeleton_frame.number,
+            &pre,
+            &evict,
+        )?;
         let _ = pbr.draw(
             &mut device,
             unsafe { PbrShaders::embedded_native(&library) },
             &skeleton_frame,
         )?;
         app.apply_gpu_residency_events(pbr.drain_gpu_residency_events());
-        let _ = forward_lifecycle_actions(&mut app, &cmd_tx);
+        forward_lifecycle_actions(&mut app, &cmd_tx, true)?;
 
-        if is_partitioned {
-            // Pump dynamic Stage-2 section & Stage-3 LOD/Proxy requests until initial frame settles.
-            for _ in 0..32 {
-                let mut received_any = false;
-                while let Ok(msg) = asset_rx.try_recv() {
-                    match msg {
-                        StreamMessage::Asset(uid, asset) => {
-                            app.install_streamed_asset(uid, *asset);
-                            received_any = true;
-                        }
-                        StreamMessage::RequiredFailed(uid) => {
-                            stop.store(true, Ordering::Release);
-                            drop(cmd_tx);
-                            let _ = asset_io.join();
-                            return Err(Error(format!("required cloud asset {uid} unavailable")));
-                        }
-                        StreamMessage::Settled => {}
-                    }
+        // The next material or texture can only be requested after installing
+        // its owner. Await each I/O round, then let ECS evaluate the next one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let message = asset_rx
+                    .recv_timeout(remaining)
+                    .map_err(|err| Error(format!("initial asset stream: {err}")))?;
+                if matches!(message, StreamMessage::Settled) {
+                    break;
                 }
-                let f = app.frame(0.0)?;
-                let (pre, evict) = app.take_frame_gpu_ops();
-                let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), f.number, &pre, &evict);
-                let _ = pbr.draw(
-                    &mut device,
-                    unsafe { PbrShaders::embedded_native(&library) },
-                    &f,
-                )?;
-                app.apply_gpu_residency_events(pbr.drain_gpu_residency_events());
-                let had_actions = forward_lifecycle_actions(&mut app, &cmd_tx);
-                if !received_any && !had_actions {
-                    thread::sleep(Duration::from_millis(8));
-                    if let Ok(StreamMessage::Asset(uid, asset)) = asset_rx.try_recv() {
-                        app.install_streamed_asset(uid, *asset);
-                        continue;
-                    }
+                if let Some((uid, _)) = message.install(&mut app)? {
+                    return Err(Error(format!("required asset {uid} unavailable")));
                 }
             }
-        } else {
-            for msg in &asset_rx {
-                match msg {
-                    StreamMessage::Asset(uid, asset) => {
-                        app.install_streamed_asset(uid, *asset);
-                    }
-                    StreamMessage::RequiredFailed(uid) => {
-                        stop.store(true, Ordering::Release);
-                        drop(cmd_tx);
-                        let _ = asset_io.join();
-                        return Err(Error(format!("required cloud asset {uid} unavailable")));
-                    }
-                    StreamMessage::Settled => break,
-                }
+            let f = app.frame(0.0)?;
+            let (pre, evict) = app.take_frame_gpu_ops();
+            pbr.sync_gpu_residency(&device, Some(&app.assets), f.number, &pre, &evict)?;
+            pbr.draw(
+                &mut device,
+                unsafe { PbrShaders::embedded_native(&library) },
+                &f,
+            )?;
+            app.apply_gpu_residency_events(pbr.drain_gpu_residency_events());
+            if !forward_lifecycle_actions(&mut app, &cmd_tx, !pre.is_empty())? {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error("asset preparation did not settle".into()));
             }
         }
 
         let frame0 = app.frame(0.0)?;
         let (pre0, evict0) = app.take_frame_gpu_ops();
-        let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), frame0.number, &pre0, &evict0);
+        pbr.sync_gpu_residency(&device, Some(&app.assets), frame0.number, &pre0, &evict0)?;
         let drawn0 = pbr.draw(
             &mut device,
             unsafe { PbrShaders::embedded_native(&library) },
             &frame0,
         )?;
         app.apply_gpu_residency_events(pbr.drain_gpu_residency_events());
-        let _ = forward_lifecycle_actions(&mut app, &cmd_tx);
+        forward_lifecycle_actions(&mut app, &cmd_tx, false)?;
         let target_id = frame0
             .first_target()
             .ok_or_else(|| Error("no render target in frame".into()))?
@@ -1067,24 +832,26 @@ mod windows_player {
             for _ in 0..8 {
                 let f = app.frame(0.25)?;
                 let (pre, evict) = app.take_frame_gpu_ops();
-                let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), f.number, &pre, &evict);
+                pbr.sync_gpu_residency(&device, Some(&app.assets), f.number, &pre, &evict)?;
                 let _ = pbr.draw(
                     &mut device,
                     unsafe { PbrShaders::embedded_native(&library) },
                     &f,
                 )?;
                 app.apply_gpu_residency_events(pbr.drain_gpu_residency_events());
-                let _ = forward_lifecycle_actions(&mut app, &cmd_tx);
+                forward_lifecycle_actions(&mut app, &cmd_tx, false)?;
                 thread::sleep(Duration::from_millis(8));
-                while let Ok(StreamMessage::Asset(uid, asset)) = asset_rx.try_recv() {
-                    app.install_streamed_asset(uid, *asset);
+                while let Ok(message) = asset_rx.try_recv() {
+                    if let Some((uid, _)) = message.install(&mut app)? {
+                        return Err(Error(format!("required asset {uid} unavailable")));
+                    }
                 }
             }
         }
 
         let frame1 = app.frame(0.75)?;
         let (pre1, evict1) = app.take_frame_gpu_ops();
-        let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), frame1.number, &pre1, &evict1);
+        pbr.sync_gpu_residency(&device, Some(&app.assets), frame1.number, &pre1, &evict1)?;
         let drawn1 = pbr.draw(
             &mut device,
             unsafe { PbrShaders::embedded_native(&library) },

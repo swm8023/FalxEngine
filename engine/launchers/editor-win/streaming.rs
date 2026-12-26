@@ -22,7 +22,7 @@ enum Work {
     Asset(Key, u32),
     Library(u64),
     PatchShader(u64, String),
-    Open(u64, bool),
+    Open(u64, bool, bool),
 }
 enum Completion {
     Asset(Key, u32, Reply),
@@ -46,10 +46,11 @@ fn read(project: &Project, work: Work) -> Completion {
             Completion::Asset(key, ticket, bytes)
         }
         Work::Library(id) => Completion::Library(id, project.fetch_library()),
-        Work::PatchShader(id, uid) => Completion::PatchShader(id, project.fetch_single_shader(&uid)),
-        Work::Open(id, rescan) => {
-            let data = project.bootstrap(rescan).and_then(|raw| {
-                let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        Work::PatchShader(id, uid) => {
+            Completion::PatchShader(id, project.fetch_single_shader(&uid))
+        }
+        Work::Open(id, rescan, attached) => {
+            let data = project.bootstrap(rescan, attached).and_then(|data| {
                 if data["project_id"] != project.server.project || !data["file_hashes"].is_object()
                 {
                     return Err("工程身份或版本不匹配，请重新连接".into());
@@ -106,6 +107,7 @@ impl Streaming {
         }
         // The UI needs optimistic-save hashes and labels only.
         data["registry"] = Value::Null;
+        data["behavior_schemas"] = Value::Null;
         data["files"] = json!({});
         Ok(packet(
             json!({"data": data, "progress": self.status()}),
@@ -123,7 +125,11 @@ impl Streaming {
         } = call;
         match name.as_str() {
             "open" => {
-                self.submit(Work::Open(id, args.first() == Some(&Value::Bool(true))));
+                self.submit(Work::Open(
+                    id,
+                    args.first() == Some(&Value::Bool(true)),
+                    self.opened,
+                ));
                 // Opening the editor and streaming assets do not wait for the shader server.
                 if !self.library_ready && self.latest_library.is_none() {
                     self.submit(Work::Library(0));
@@ -221,30 +227,6 @@ impl Streaming {
                 break;
             }
         }
-        // Forward dynamic edit-mode lifecycle requests, cancellations, and GPU evictions.
-        let events = rt::drain_gpu_residency_events();
-        let (actions, gpu_evictions) = rt::with(|s| {
-            s.app.apply_gpu_residency_events(events);
-            (s.app.drain_lifecycle_actions(), s.app.drain_gpu_evictions())
-        });
-        for action in actions {
-            match action {
-                falx_runtime::residency::LifecycleAction::RequestLoad { uid, kind, .. } => {
-                    self.assets.enqueue_uid(uid, Some(kind));
-                }
-                falx_runtime::residency::LifecycleAction::CancelLoad { uid, .. } => {
-                    self.assets.cancel_uid(uid);
-                }
-                falx_runtime::residency::LifecycleAction::EvictAsset { uid, kind } => {
-                    self.assets.cancel_uid(uid);
-                    rt::evict_gpu_asset(uid, kind);
-                }
-            }
-        }
-        for (uid, kind) in gpu_evictions {
-            rt::evict_gpu_asset(uid, kind);
-        }
-
         for (id, error) in self.assets.take_replies() {
             let reply = match error {
                 Some(e) => Err(e),

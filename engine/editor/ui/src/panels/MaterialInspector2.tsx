@@ -103,6 +103,20 @@ export const MaterialInspector2: React.FC<{
   } = useEditorStore();
   const pushLog = useConsoleStore((s) => s.push);
   const [inspection, setInspection] = useState<MaterialInspectionV2 | null>(null);
+  const [readyUid, setReadyUid] = useState("");
+  useEffect(() => {
+    if (!bridge) return;
+    let current = true;
+    setInspection(null);
+    void Promise.resolve(bridge.readAssetDocument?.(uid)).then(() => {
+      if (!current) return;
+      setReadyUid(uid);
+      if (embedded) syncFromBridge();
+    }).catch(err => {
+      if (current) pushLog(err.message, "error");
+    });
+    return () => { current = false; };
+  }, [bridge, embedded, uid, pushLog, syncFromBridge]);
   const [showInactive, setShowInactive] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
@@ -110,14 +124,14 @@ export const MaterialInspector2: React.FC<{
   const rafRef = useRef<number>(0);
 
   useEffect(() => {
-    if (!bridge) return;
+    if (!bridge || readyUid !== uid) return;
     if (shaderSchemas.shaders.length === 0) refreshShaderSchemas();
     try {
       setInspection(bridge.inspectMaterial(uid));
     } catch (err) {
       pushLog((err as Error).message, "error");
     }
-  }, [bridge, uid, stateVersion, shaderSchemas.shaders.length, refreshShaderSchemas, pushLog]);
+  }, [bridge, uid, readyUid, stateVersion, shaderSchemas.shaders.length, refreshShaderSchemas, pushLog]);
 
   useEffect(() => {
     return () => {

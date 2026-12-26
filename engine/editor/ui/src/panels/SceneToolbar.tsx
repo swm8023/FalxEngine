@@ -316,7 +316,7 @@ export function SceneToolbar({
                 type="button"
                 aria-label={playStatus === "paused" ? "继续运行" : "暂停运行"}
                 aria-pressed={playStatus === "paused"}
-                disabled={playStatus === "faulted"}
+                disabled={playStatus === "starting" || playStatus === "faulted"}
                 data-tip={playStatus === "paused" ? "继续运行 (Resume)" : "暂停运行 (Pause)"}
                 style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "0 8px" }}
                 onClick={togglePausePlay}
@@ -356,7 +356,7 @@ export function SceneToolbar({
                       : "#86efac",
                 }}
               >
-                {playStatus === "faulted" ? "行为异常" : playStatus === "paused" ? "已暂停" : "运行中"}
+                {playStatus === "starting" ? "正在准备" : playStatus === "faulted" ? "行为异常" : playStatus === "paused" ? "已暂停" : "运行中"}
               </span>
             </>
           )}

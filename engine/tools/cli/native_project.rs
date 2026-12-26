@@ -50,11 +50,11 @@ pub(crate) fn builder_key() -> Result<Ed25519KeyPair> {
     Ed25519KeyPair::from_pkcs8(&fs::read(path)?).map_err(|_| "invalid shader signing key".into())
 }
 
-pub fn capabilities(root: &Path, registry: &impl serde::Serialize) -> Result<Vec<u8>> {
+pub fn capabilities(root: &Path, revision: &str) -> Result<Vec<u8>> {
     let key = builder_key()?;
     Ok(serde_json::to_vec(&serde_json::json!({
         "protocol": 1, "ui": env!("CARGO_PKG_VERSION"), "project": project_id(root),
-        "revision": hex_encode(&sha256(&serde_json::to_vec(registry)?)),
+        "revision": revision,
         "cooker": falx_build::cook::COOKER_VERSION,
         "targets": ["dx12", "vulkan"], "builder": key.public_key().as_ref(),
     }))?)

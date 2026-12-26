@@ -5,6 +5,7 @@ import { Dropdown } from "@/components/Dropdown";
 import { useContextMenuStore } from "@/components/ContextMenu";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
+import { levelState, useStreamingStore, type MountedEntitySnapshot } from "@/core/streamingStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import type { SceneEntity } from "@/core/types";
@@ -20,24 +21,24 @@ function entityKindKey(e: SceneEntity): EntityFilterKind | "node" {
 }
 
 function entityIconName(e: SceneEntity) {
-  const sectionBox = e.components?.["falx.section_box"] as
+  const cellBox = e.components?.["falx.cell_box"] as
     | { mode?: string; always_loaded?: boolean }
     | undefined;
-  if (sectionBox) {
-    if (sectionBox.mode === "persistent") {
+  if (cellBox) {
+    if (cellBox.mode === "persistent") {
       return { icon: "folder" as const, color: "#38bdf8", tag: "Persistent" };
     }
-    if (!sectionBox.mode || sectionBox.mode === "auto_partition") {
+    if (!cellBox.mode || cellBox.mode === "auto_partition") {
       return { icon: "folder" as const, color: "#a78bfa", tag: "Streaming" };
     }
     return {
       icon: "folder" as const,
-      color: sectionBox.always_loaded ? "#f59e0b" : "#34d399",
-      tag: sectionBox.always_loaded ? "Box·Always" : "SectionBox",
+      color: cellBox.always_loaded ? "#f59e0b" : "#34d399",
+      tag: cellBox.always_loaded ? "Box·Always" : "CellBox",
     };
   }
-  if (e.components?.["falx.level_ref"]) {
-    return { icon: "folder" as const, color: "#fb923c", tag: "LevelRef" };
+  if (e.components?.["falx.level"]) {
+    return { icon: "folder" as const, color: "#fb923c", tag: "Level" };
   }
   const lod = e.components?.["falx.lod"] as { represents_group?: number | null } | undefined;
   if (e.light) return { icon: "light" as const, color: "var(--kind-light)", tag: e.light.kind.slice(0, 3) };
@@ -114,6 +115,59 @@ export const HierarchyPanel: React.FC = () => {
     for (const list of map.values()) list.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     return map;
   }, [entities]);
+
+  const streaming = useStreamingStore((s) => s.snapshot);
+  const request = useStreamingStore((s) => s.request);
+  const refreshStreaming = useStreamingStore((s) => s.refresh);
+  const [mountedSelection, selectMounted] = useState<string | null>(null);
+  const hasLevels = entities.some((e) => !!e.components?.["falx.level"]);
+  React.useEffect(() => {
+    if (!hasLevels || playLocked) return;
+    refreshStreaming();
+    const timer = window.setInterval(refreshStreaming, 650);
+    return () => window.clearInterval(timer);
+  }, [hasLevels, playLocked, refreshStreaming, snapshot.activeScene]);
+  React.useEffect(() => selectMounted(null), [snapshot.activeScene]);
+  React.useEffect(() => { if (selectedEntityId !== null) selectMounted(null); }, [selectedEntityId]);
+  const mountedTree = useMemo(() => {
+    const tree = new Map<string, MountedEntitySnapshot[]>();
+    if (hasLevels && !playLocked) {
+      for (const item of streaming?.mounted_entities ?? []) {
+        const siblings = tree.get(item.parent);
+        if (siblings) siblings.push(item);
+        else tree.set(item.parent, [item]);
+      }
+    }
+    return tree;
+  }, [streaming, hasLevels, playLocked]);
+  const levels = useMemo(() => new Map((streaming?.levels ?? []).map((level) => [level.path, level])), [streaming]);
+  const focus = (id: number) => {
+    const canvas = document.getElementById("viewport");
+    if (canvas && canvas.clientHeight > 0) bridge?.focusEntity?.(id, canvas.clientWidth / canvas.clientHeight);
+  };
+  const renderMounted = (path: string, depth: number): React.ReactNode => mountedTree.get(path)?.map((child) => {
+    const level = levels.get(child.path);
+    return (
+      <React.Fragment key={child.path}>
+        <div role="treeitem" aria-selected={mountedSelection === child.path}
+          className={`tree-row${mountedSelection === child.path ? " selected" : ""}${level && !level.active ? " dimmed" : ""}`}
+          style={{ paddingLeft: 22 + 15 * depth }} title={level?.failure || `外部文件 · ${child.path}`}
+          onClick={() => { selectEntity(null); selectMounted(child.path); }}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            showContextMenu(event.clientX, event.clientY, [{
+              label: child.pinned ? "解除固定实体" : "固定实体",
+              onClick: () => request(child.path, child.pinned ? "unpin_entity" : "pin_entity"),
+            }]);
+          }}>
+          <Icon name={level ? "folder" : "cube"} size="sm" />
+          <span className="tree-name">{child.name}</span>
+          <span className="tree-tag">{child.pinned ? "已固定" : level ? levelState(level) : "外部"}</span>
+        </div>
+        {renderMounted(child.path, depth + 1)}
+      </React.Fragment>
+    );
+  });
 
   const query = search.trim().toLowerCase();
 
@@ -192,7 +246,9 @@ export const HierarchyPanel: React.FC = () => {
     for (const e of list) {
       if (!hasMatchingBranch(e)) continue;
       const children = childrenByParent.get(e.id) || [];
-      const hasChildren = children.length > 0;
+      const path = String(e.id);
+      const level = !playLocked && e.components?.["falx.level"] ? levels.get(path) : undefined;
+      const hasChildren = children.length > 0 || mountedTree.has(path);
       const isCollapsed = collapsed.has(e.id) && !query && filter === "all";
       const effHidden = ancestorHidden || !e.visible;
       const meta = entityIconName(e);
@@ -200,7 +256,7 @@ export const HierarchyPanel: React.FC = () => {
       out.push(
         <div
           key={e.id}
-          className={`tree-row${e.id === selectedEntityId ? " selected" : ""}${effHidden ? " dimmed" : ""}${
+          className={`tree-row${e.id === selectedEntityId ? " selected" : ""}${effHidden || (level && !level.active) ? " dimmed" : ""}${
             dragOverId === e.id ? " drag-target" : ""
           }`}
           style={{ paddingLeft: 4 + depth * 15 }}
@@ -209,14 +265,19 @@ export const HierarchyPanel: React.FC = () => {
           aria-selected={e.id === selectedEntityId}
           draggable={renamingId !== e.id}
           onClick={() => selectEntity(e.id)}
-          onDoubleClick={() => startRename(e)}
+          onDoubleClick={() => e.components?.["falx.level"] ? focus(e.id) : startRename(e)}
           onContextMenu={(ev) => {
             ev.preventDefault();
             selectEntity(e.id);
             showContextMenu(ev.clientX, ev.clientY, [
+              ...(level ? [
+                { label: level.loads ? "卸载 Level" : "加载 Level", onClick: () => request(path, level.loads ? "unload" : "load") },
+                { label: level.pins ? "解除固定 Level" : "固定整个 Level", onClick: () => request(path, level.pins ? "unpin" : "pin") },
+                { label: "聚焦", shortcut: "F", onClick: () => focus(e.id) },
+              ] : []),
               { label: "新建子立方体", onClick: () => addEntity("cube", e.id) },
               { label: "新建空子节点", onClick: () => addEntity("empty", e.id) },
-              { label: "新建子 Section Box", onClick: () => addEntity("section_box", e.id) },
+              { label: "新建子 CellBox", onClick: () => addEntity("cell_box", e.id) },
               { divider: true },
               { label: "重命名", shortcut: "F2", onClick: () => startRename(e) },
               { label: "复制节点", shortcut: "Ctrl+D", onClick: () => duplicateEntity(e.id) },
@@ -322,7 +383,7 @@ export const HierarchyPanel: React.FC = () => {
             <span className="tree-name" title="拖到行首或行尾排序，拖到中间设为子节点">{e.name}{e.components?.["falx.editor_only"] ? " · 仅编辑器" : ""}</span>
           )}
 
-          <span className="tree-tag">{meta.tag}</span>
+          <span className="tree-tag" title={level?.failure || level?.scene}>{level ? levelState(level) : meta.tag}</span>
 
           <button
             type="button"
@@ -346,6 +407,7 @@ export const HierarchyPanel: React.FC = () => {
 
       if (!isCollapsed) {
         out.push(...renderNodes(e.id, depth + 1, effHidden));
+        if (mountedTree.has(path)) out.push(renderMounted(path, depth + 1));
       }
     }
     return out;
@@ -360,15 +422,13 @@ export const HierarchyPanel: React.FC = () => {
           aria-label="活动场景"
           style={{ height: 21, fontSize: 11, maxWidth: 112 }}
           value={snapshot.activeScene}
-          onChange={(ev) => {
-            if (!bridge) return;
-            try {
-              bridge.switchScene(ev.target.value);
-              selectEntity(null);
-              syncFromBridge();
-            } catch (err) {
-              pushLog((err as Error).message, "error");
-            }
+          onFocus={() => {
+            void bridge?.queryAssets?.("", "", "Scene").then(syncFromBridge)
+              .catch(err => pushLog(err.message, "error"));
+          }}
+          onChange={ev => {
+            const target = scenes.find(scene => scene.uid === ev.target.value);
+            if (target) useEditorStore.getState().openAssetTab(target);
           }}
         >
           {scenes.map((s) => (
@@ -442,9 +502,9 @@ export const HierarchyPanel: React.FC = () => {
             { id: "add-empty", label: "空节点 (Group)", onClick: () => addEntity("empty") },
             { divider: true },
             { section: "流送与分区域" },
-            { id: "add-persistent-section", label: "Persistent Section (常驻域)", onClick: () => addEntity("persistent_section", 0) },
+            { id: "add-persistent-section", label: "Persistent Cell (常驻域)", onClick: () => addEntity("persistent_section", 0) },
             { id: "add-streaming-section", label: "Streaming 域 (自动分桶)", onClick: () => addEntity("streaming_section", 0) },
-            { id: "add-section-box", label: "Manual Section Box (手动流送盒)", onClick: () => addEntity("section_box") },
+            { id: "add-section-box", label: "Manual CellBox (手动流送盒)", onClick: () => addEntity("cell_box") },
           ]}
         />
       </div>

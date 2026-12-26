@@ -3,8 +3,9 @@
 //! Supports arbitrary 1->N multi-level HLOD chains (`fine -> HLOD0 -> HLOD1 -> ...`),
 //! rejecting duplicate representatives, orphan parent groups, zero-member groups, and cycles.
 
-use falx_runtime::{
+use crate::{
     fileloader::{
+        ecs_asset::Record,
         uid::AssetUid,
         world_format::{GroupDesc, LodMetric, SectionAsset, SectionBoxDesc, SectionId},
     },
@@ -69,10 +70,9 @@ impl MemberStats {
     }
 }
 
-/// Scans `persistent_section` and all streamable sections for `falx.lod` group declarations,
-/// validates closure & acyclicity, and emits topologically sorted `GroupDesc` entries.
+/// Build the same replacement hierarchy for an entire source file or a set of Cells.
 pub fn build_and_validate_groups(
-    persistent_section: &SectionAsset,
+    persistent_entities: &[Record],
     section_descs: &[SectionBoxDesc],
     sections: &BTreeMap<AssetUid, SectionAsset>,
     layer_name_to_id: &BTreeMap<String, u16>,
@@ -81,65 +81,64 @@ pub fn build_and_validate_groups(
     let mut members: BTreeMap<u32, MemberStats> = BTreeMap::new();
     let mut referenced_groups: BTreeSet<u32> = BTreeSet::new();
 
-    let mut scan_section = |section: &SectionAsset, sec_layers: &[u16]| -> Result<()> {
-        for rec in &section.entities {
-            let Some(lod) = rec.read::<LodSpec>()? else {
-                continue;
-            };
-            lod.validate()?;
-            let pose_pos = rec
-                .read::<Pose>()?
-                .map_or([0.0; 3], |p| p.translation);
+    let mut scan_section =
+        |section_id: SectionId, records: &[Record], sec_layers: &[u16]| -> Result<()> {
+            for rec in records {
+                let Some(lod) = rec.read::<LodSpec>()? else {
+                    continue;
+                };
+                lod.validate()?;
+                let pose_pos = rec.read::<Pose>()?.map_or([0.0; 3], |p| p.translation);
 
-            let mut entity_layers: BTreeSet<u16> = sec_layers.iter().copied().collect();
-            if let Some(dl) = rec.read::<DataLayersSpec>()? {
-                for name in &dl.layers {
-                    if let Some(&id) = layer_name_to_id.get(name) {
-                        entity_layers.insert(id);
+                let mut entity_layers: BTreeSet<u16> = sec_layers.iter().copied().collect();
+                if let Some(dl) = rec.read::<DataLayersSpec>()? {
+                    for name in &dl.layers {
+                        if let Some(&id) = layer_name_to_id.get(name) {
+                            entity_layers.insert(id);
+                        }
+                    }
+                }
+
+                if let Some(rgid) = lod.represents_group {
+                    ensure(
+                        !reps.contains_key(&rgid),
+                        &format!("duplicate falx.lod represents_group {rgid}"),
+                    )?;
+                    reps.insert(
+                        rgid,
+                        RepresentativeInfo {
+                            parent_group_id: lod.parent_group,
+                            section_id,
+                            metric: lod.metric,
+                            hysteresis_ratio: lod.hysteresis_ratio,
+                            split_threshold: lod.split_threshold,
+                            bounds_override: lod.bounds_override,
+                            pose_pos,
+                            data_layers: entity_layers.iter().copied().collect(),
+                        },
+                    );
+                }
+
+                if let Some(pgid) = lod.parent_group {
+                    referenced_groups.insert(pgid);
+                    let stats = members.entry(pgid).or_default();
+                    stats.count = stats.count.saturating_add(1);
+                    stats.max_lod_range = stats.max_lod_range.max(lod.lod_range);
+                    stats.data_layers.extend(entity_layers.iter().copied());
+                    if let Some((c, r)) = lod.bounds_override {
+                        stats.include_point(c, r);
+                    } else {
+                        stats.include_point(pose_pos, 1.0);
                     }
                 }
             }
+            Ok(())
+        };
 
-            if let Some(rgid) = lod.represents_group {
-                ensure(
-                    !reps.contains_key(&rgid),
-                    &format!("duplicate falx.lod represents_group {rgid}"),
-                )?;
-                reps.insert(
-                    rgid,
-                    RepresentativeInfo {
-                        parent_group_id: lod.parent_group,
-                        section_id: section.section_id,
-                        metric: lod.metric,
-                        hysteresis_ratio: lod.hysteresis_ratio,
-                        split_threshold: lod.split_threshold,
-                        bounds_override: lod.bounds_override,
-                        pose_pos,
-                        data_layers: entity_layers.iter().copied().collect(),
-                    },
-                );
-            }
-
-            if let Some(pgid) = lod.parent_group {
-                referenced_groups.insert(pgid);
-                let stats = members.entry(pgid).or_default();
-                stats.count = stats.count.saturating_add(1);
-                stats.max_lod_range = stats.max_lod_range.max(lod.lod_range);
-                stats.data_layers.extend(entity_layers.iter().copied());
-                if let Some((c, r)) = lod.bounds_override {
-                    stats.include_point(c, r);
-                } else {
-                    stats.include_point(pose_pos, 1.0);
-                }
-            }
-        }
-        Ok(())
-    };
-
-    scan_section(persistent_section, &[])?;
+    scan_section(SectionId::PERSISTENT, persistent_entities, &[])?;
     for desc in section_descs {
         if let Some(sec) = sections.get(&desc.section_uid) {
-            scan_section(sec, &desc.data_layers)?;
+            scan_section(sec.section_id, &sec.entities, &desc.data_layers)?;
         }
     }
 

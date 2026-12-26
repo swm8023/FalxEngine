@@ -12,6 +12,7 @@ import {
   type ShaderCompileError,
   type ShaderLibrarySchemaSnapshot,
 } from "./types";
+import { markPhase, useStreamProgressStore } from "./streamProgressStore";
 import { useConsoleStore } from "./consoleStore";
 import { useWorkbenchStore } from "./workbenchStore";
 
@@ -98,6 +99,8 @@ const MAIN_SCENE_TAB: EditorTab = {
   uid: "",
 };
 
+let openRequest = 0;
+let startingPlay: AbortController | undefined;
 export const useEditorStore = create<EditorStoreState>((set, get) => ({
   bridge: null,
   ready: false,
@@ -138,7 +141,15 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       isReadOnly: bridge.isReadOnly,
     }),
 
-  markReady: (ready, bootError = null) => set({ ready, bootError }),
+  markReady: (ready, bootError = null) => {
+    if (bootError) {
+      const { phases } = useStreamProgressStore.getState();
+      for (const key of ["project", "engine", "scene"] as const) {
+        if (phases[key]?.status === "active") markPhase(key, "failed", bootError);
+      }
+    }
+    set({ ready, bootError });
+  },
 
   refreshShaderSchemas: () => {
     const bridge = get().bridge;
@@ -200,12 +211,22 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   startPlay: async () => {
     const { bridge, activeTabId } = get();
-    if (!bridge) return;
+    if (!bridge || get().playStatus !== "editing") return;
     if (activeTabId !== "scene") {
       get().activateTab("scene");
     }
+    // A preview requested before Play must not activate after the session starts.
+    openRequest++;
+    if (useStreamProgressStore.getState().phases.switch?.status === "active") markPhase("switch", "stopped");
+    markPhase("play", "active", "读取入口与玩法模块");
+    const controller = new AbortController();
+    startingPlay = controller;
+    set({ playStatus: "starting", playFault: null });
     try {
-      await bridge.playStart();
+      await bridge.playStart(controller.signal);
+      if (controller.signal.aborted || bridge !== get().bridge) return;
+      markPhase("play", "done");
+      markPhase("frame", "active");
       set({
         playStatus: "playing",
         playFault: null,
@@ -215,7 +236,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       });
       useConsoleStore.getState().push("进入 Play Mode（WORLD_PLAY 独立运行，Shift+Esc 退出）", "info");
     } catch (err) {
+      if (controller.signal.aborted || bridge !== get().bridge) return;
+      markPhase("play", "failed", (err as Error).message);
+      set({ playStatus: "editing", playActiveScene: null });
       useConsoleStore.getState().push(`启动 Play Mode 失败: ${(err as Error).message}`, "error");
+    } finally {
+      if (startingPlay === controller) startingPlay = undefined;
     }
   },
 
@@ -234,8 +260,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   stopPlay: () => {
     const { bridge, playStatus } = get();
     if (!bridge || playStatus === "editing") return;
+    markPhase("play", "stopped");
+    if (useStreamProgressStore.getState().phases.switch?.status === "active") markPhase("switch", "stopped");
+    if (playStatus === "starting") {
+      startingPlay?.abort();
+      set({ playStatus: "editing", playActiveScene: null });
+      return;
+    }
     try {
       bridge.playStop();
+      markPhase("frame", "active");
     } catch (err) {
       useConsoleStore.getState().push(`停止 Play Mode 失败: ${(err as Error).message}`, "error");
     }
@@ -252,7 +286,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   pollPlayState: () => {
     const { bridge, playStatus } = get();
-    if (!bridge || playStatus === "editing") return null;
+    if (!bridge || playStatus === "editing" || playStatus === "starting") return null;
     try {
       const ps = bridge.getPlayState();
       const consoleStore = useConsoleStore.getState();
@@ -265,6 +299,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       if (ps.stopRequested || !ps.active) {
         get().stopPlay();
         return ps;
+      }
+      const lastSwitch = useStreamProgressStore.getState().phases.switch;
+      if (ps.pendingScene) {
+        if (lastSwitch?.status !== "active" || lastSwitch.detail !== ps.pendingScene) {
+          markPhase("switch", "active", ps.pendingScene);
+        }
+      } else if (ps.activeScene && ps.activeScene !== get().playActiveScene) {
+        markPhase("switch", "done", ps.activeScene);
+        markPhase("frame", "active");
+      } else if (lastSwitch?.status === "active") {
+        const error = ps.fault || ps.newErrors.at(-1);
+        markPhase("switch", error ? "failed" : "stopped", error || lastSwitch.detail);
       }
       set({
         playStatus: ps.status,
@@ -283,15 +329,31 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   selectEntity: (id) => set({ selectedEntityId: id, selectedAssetUid: null }),
   selectAsset: (uid) => set({ selectedAssetUid: uid, selectedEntityId: null }),
 
-  openAssetTab: (asset) => {
+  openAssetTab: async (asset) => {
     const bridge = get().bridge;
     if (!bridge) return;
+    const request = ++openRequest;
+    if (useStreamProgressStore.getState().phases.switch?.status === "active") markPhase("switch", "stopped");
+    if (asset.kind === "Scene") markPhase("switch", "active", asset.packagePath);
+    if (bridge.readAssetDocument && !asset.builtin) {
+      try {
+        await bridge.readAssetDocument(asset.uid);
+        if (request !== openRequest || bridge !== get().bridge) return;
+        get().syncFromBridge();
+      } catch (err) {
+        if (request !== openRequest) return;
+        if (asset.kind === "Scene") markPhase("switch", "failed", (err as Error).message);
+        useConsoleStore.getState().push((err as Error).message, "error");
+        return;
+      }
+    }
     const embedded = asset.subName && (asset.kind === "AnimationClip" || asset.kind === "Mesh");
     const owner = embedded && get().snapshot.assets.find(
       (a) => a.kind === "Mesh" && !a.subName && a.sourceFile === asset.sourceFile
     );
     if (owner) {
-      if (get().activeTabId !== "model:" + owner.uid) get().openAssetTab(owner);
+      if (get().activeTabId !== "model:" + owner.uid) await get().openAssetTab(owner);
+      if (get().activeTabId !== "model:" + owner.uid) return;
       openEmbedded(asset.kind === "Mesh" ? asset.uid : "", asset.kind === "AnimationClip" ? asset.uid : "");
       set({ selectedAssetUid: asset.uid });
       return;
@@ -304,10 +366,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     if (asset.kind === "Scene") {
       try {
         bridge.switchScene(asset.uid);
+        markPhase("switch", "done", asset.packagePath);
+        markPhase("frame", "active");
         get().activateTab("scene");
         set({ selectedEntityId: null, selectedAssetUid: null });
         get().syncFromBridge();
       } catch (err) {
+        markPhase("switch", "failed", (err as Error).message);
         useConsoleStore.getState().push((err as Error).message, "error");
       }
       return;

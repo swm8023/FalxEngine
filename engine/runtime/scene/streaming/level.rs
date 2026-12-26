@@ -1,0 +1,1292 @@
+//! File instances live in the ECS World. A Level is one placement in a mounted
+//! file. Its entry can be an ordinary scene or a manifest plus Cells. Asset
+//! reads are shared by UID, but each placement gets its own hierarchy and holds.
+use super::section_box::{CellRuntime, collect_streaming_sources};
+use super::{
+    CellMembership, GroupResidencyState, LevelActivity, LodCutNode, PRIORITY_CRITICAL,
+    WorldStreamingState,
+};
+use crate::{
+    ecs::{Component, EcsWorldExt, Entity, Resource, Tick},
+    fileloader::{
+        cooked::{CellAsset, CellId, SceneAsset, WorldManifest},
+        ecs_asset::PersistentId,
+        uid::{AssetUid, ResourceKind},
+        world_format::DataLayerDef,
+    },
+    foundation::{
+        Result, TargetId, Transform, ensure,
+        math::{Mat4, Vec3},
+    },
+    residency::{AssetLease, AssetLifecycleManager, AssetLoadMode, AssetResidencyState},
+    scene::{
+        AssetStore, LocalTransform, Name, Parent, World, WorldTransform,
+        components::{CellBoxSpec, DataLayersSpec, Hierarchy, LevelSpec, LodSpec},
+        hierarchy,
+    },
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Present on a control Entity independently of whether the Cell has been read.
+/// `id` names an instance in this World. `local_id` belongs to the source file.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Cell {
+    pub id: CellId,
+    pub local_id: CellId,
+    pub asset: AssetUid,
+    pub placement: Option<Entity>,
+}
+
+/// Recreated on mount. Only active instances participate in gameplay binding.
+pub struct ActiveCell {
+    pub instance: u64,
+    pub id: CellId,
+    pub local_id: CellId,
+    pub placement: Option<Entity>,
+    pub source_id_to_entity: HashMap<u32, Entity>,
+    pub active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StreamRequest {
+    LoadLevel(Entity),
+    PinLevel(Entity),
+    PinCell(CellId),
+    PinEntity(Entity),
+}
+
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LevelStatus {
+    pub requested: bool,
+    pub mounted: bool,
+    pub active: bool,
+    pub loads: u32,
+    pub pins: u32,
+    pub failure: Option<String>,
+}
+
+#[derive(Default)]
+struct Placement {
+    scene: AssetUid,
+    entry: Option<AssetLease>,
+    persistent: Option<AssetLease>,
+    root: Option<CellId>,
+    cells: HashMap<CellId, CellId>,
+    groups: HashMap<u32, u32>,
+    group_bounds: Vec<(u32, Vec3, f32)>,
+    active: bool,
+    revision: u64,
+}
+
+impl Placement {
+    fn update_group_bounds(&self, world: &mut World, anchor: Entity) {
+        if self.group_bounds.is_empty() {
+            return;
+        }
+        let transform = world_matrix(world, anchor);
+        let scale = transform
+            .x_axis
+            .truncate()
+            .length()
+            .max(transform.y_axis.truncate().length())
+            .max(transform.z_axis.truncate().length());
+        if let Some(mut table) = world.group_residency_mut() {
+            for &(id, center, radius) in &self.group_bounds {
+                if let Some(group) = table.get_mut(id) {
+                    group.center = transform.transform_point3(center);
+                    group.radius = radius * scale;
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, lifecycle: &mut AssetLifecycleManager) {
+        for lease in [self.entry.take(), self.persistent.take()]
+            .into_iter()
+            .flatten()
+        {
+            lifecycle.release_lease(lease);
+        }
+    }
+}
+
+/// Only live mounted files and current requests are tracked. Unloaded content
+/// is represented by the Level or Cell component on its owner, never a shadow tree.
+#[derive(Resource, Default)]
+pub(crate) struct MountedFiles {
+    root: AssetUid,
+    editing: bool,
+    last_instance: u64,
+    next_cell: u32,
+    next_group: u32,
+    mounted: BTreeMap<CellId, ActiveCell>,
+    placements: HashMap<Entity, Placement>,
+    holds: HashMap<(Option<Entity>, StreamRequest), u32>,
+}
+
+#[derive(Default)]
+pub(super) struct Holds {
+    pub cells: HashSet<CellId>,
+    placements: HashSet<Entity>,
+    pub pinned_levels: HashSet<Entity>,
+    counts: HashMap<Entity, (u32, u32)>,
+}
+
+impl World {
+    pub fn set_root_scene_uid(&mut self, uid: AssetUid) {
+        self.ecs.resource_mut::<MountedFiles>().root = uid;
+    }
+
+    /// Editor worlds mount source files even when Play has registered temporary
+    /// manifest addresses in the same store.
+    pub fn set_source_editing(&mut self, editing: bool) {
+        // Keep the mapping policy local to this World.
+        self.ecs.resource_mut::<MountedFiles>().editing = editing;
+    }
+
+    /// Only sources requested by live Levels can trigger a Play cook.
+    pub fn pending_level_sources(&self) -> impl Iterator<Item = AssetUid> + '_ {
+        self.ecs
+            .resource::<MountedFiles>()
+            .placements
+            .values()
+            .filter(|p| p.root.is_none())
+            .filter_map(|p| {
+                p.entry
+                    .filter(|l| l.kind == ResourceKind::Scene)
+                    .map(|l| l.uid)
+            })
+    }
+
+    pub fn root_scene_uid(&self) -> AssetUid {
+        self.ecs.resource::<MountedFiles>().root
+    }
+
+    pub fn stream_request_count(&self, caller: Option<Entity>, request: StreamRequest) -> u32 {
+        self.ecs
+            .resource::<MountedFiles>()
+            .holds
+            .get(&(caller, request))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn mounted_cells(&self) -> impl Iterator<Item = &ActiveCell> {
+        self.ecs.resource::<MountedFiles>().mounted.values()
+    }
+
+    /// Retry just the failed entry and required Cell 0 of the requested instance.
+    pub fn retry_level(&self, placement: Entity, lifecycle: &mut AssetLifecycleManager) -> bool {
+        let Some(instance) = self
+            .ecs
+            .resource::<MountedFiles>()
+            .placements
+            .get(&placement)
+        else {
+            return false;
+        };
+        let mut retried = false;
+        for lease in [instance.entry, instance.persistent].into_iter().flatten() {
+            if lifecycle
+                .entry(lease.uid, lease.kind)
+                .is_some_and(|entry| matches!(entry.state, AssetResidencyState::Failed { .. }))
+            {
+                lifecycle.retry_failed(lease.uid, lease.kind);
+                retried = true;
+            }
+        }
+        retried
+    }
+
+    pub fn retry_cell(&self, id: CellId, lifecycle: &mut AssetLifecycleManager) -> bool {
+        let Some(state) = self.streaming_state() else {
+            return false;
+        };
+        let Some(&index) = state.section_to_box_index.get(&id) else {
+            return false;
+        };
+        let Some(lease) = state.boxes[index].section_lease else {
+            return false;
+        };
+        lifecycle.retry_failed(lease.uid, lease.kind);
+        true
+    }
+
+    pub fn active_cells(&self) -> impl Iterator<Item = &ActiveCell> {
+        self.mounted_cells().filter(|c| c.active)
+    }
+
+    pub fn resolve_file_entity(&self, owner: Entity, source_id: u32) -> Option<Entity> {
+        let id = self.ecs.get::<CellMembership>(owner)?.0;
+        if let Some(entity) = self.entity_for_source_id(id, source_id) {
+            return Some(entity);
+        }
+        let files = self.ecs.resource::<MountedFiles>();
+        let placement = files.mounted.get(&id).and_then(|c| c.placement);
+        if placement.is_none()
+            && let Some(&entity) = self.source_id_to_entity.get(&source_id)
+        {
+            return Some(entity);
+        }
+        files
+            .mounted
+            .values()
+            .filter(|c| c.placement == placement)
+            .find_map(|c| c.source_id_to_entity.get(&source_id).copied())
+    }
+
+    /// Source IDs along the path from the root; runtime Entity handles need
+    /// not survive a remount for the selection to resolve to the same item.
+    pub fn instance_path(&self, mut entity: Entity) -> Option<Vec<u32>> {
+        let files = self.ecs.resource::<MountedFiles>();
+        let mut result = Vec::new();
+        loop {
+            result.push(self.ecs.get::<PersistentId>(entity)?.0);
+            let id = self.ecs.get::<CellMembership>(entity)?.0;
+            let Some(owner) = files.mounted.get(&id).and_then(|c| c.placement) else {
+                break;
+            };
+            entity = owner;
+        }
+        result.reverse();
+        Some(result)
+    }
+
+    pub fn resolve_instance_path(&self, path: &[u32]) -> Option<Entity> {
+        let mut placement = None;
+        for &id in path {
+            let entity = if placement.is_none() {
+                self.source_id_to_entity.get(&id).copied()
+            } else {
+                None
+            };
+            placement = Some(entity.or_else(|| {
+                self.mounted_cells()
+                    .filter(|c| c.placement == placement)
+                    .find_map(|c| c.source_id_to_entity.get(&id).copied())
+            })?);
+        }
+        placement
+    }
+
+    /// Each caller releases only its own load or pin. A behavior's remaining
+    /// requests disappear automatically when its owner leaves the World.
+    pub fn request_streaming(
+        &mut self,
+        caller: Option<Entity>,
+        request: StreamRequest,
+        hold: bool,
+    ) -> bool {
+        if hold {
+            let valid = match request {
+                StreamRequest::LoadLevel(e) | StreamRequest::PinLevel(e) => {
+                    self.ecs.get::<LevelSpec>(e).is_some()
+                }
+                StreamRequest::PinCell(id) => {
+                    id.is_persistent()
+                        || self
+                            .streaming_state()
+                            .is_some_and(|s| s.section_to_box_index.contains_key(&id))
+                        || self
+                            .ecs
+                            .resource::<MountedFiles>()
+                            .mounted
+                            .contains_key(&id)
+                }
+                StreamRequest::PinEntity(e) => self.ecs.get::<CellMembership>(e).is_some(),
+            };
+            if !valid || caller.is_some_and(|e| !self.ecs.contains_entity(e)) {
+                return false;
+            }
+        }
+        let mut files = self.ecs.resource_mut::<MountedFiles>();
+        let key = (caller, request);
+        if hold {
+            let n = files.holds.entry(key).or_default();
+            *n = n.saturating_add(1);
+        } else if let Some(n) = files.holds.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 {
+                files.holds.remove(&key);
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub fn load_level(&mut self, placement: Entity) -> bool {
+        self.request_streaming(None, StreamRequest::LoadLevel(placement), true)
+    }
+    pub fn unload_level(&mut self, placement: Entity) -> bool {
+        self.request_streaming(None, StreamRequest::LoadLevel(placement), false)
+    }
+    pub fn pin_level(&mut self, placement: Entity) -> bool {
+        self.request_streaming(None, StreamRequest::PinLevel(placement), true)
+    }
+    pub fn unpin_level(&mut self, placement: Entity) -> bool {
+        self.request_streaming(None, StreamRequest::PinLevel(placement), false)
+    }
+    pub fn pin_entity(&mut self, entity: Entity) -> bool {
+        self.request_streaming(None, StreamRequest::PinEntity(entity), true)
+    }
+    pub fn unpin_entity(&mut self, entity: Entity) -> bool {
+        self.request_streaming(None, StreamRequest::PinEntity(entity), false)
+    }
+    pub fn pin_cell(&mut self, id: CellId) -> bool {
+        self.request_streaming(None, StreamRequest::PinCell(id), true)
+    }
+    pub fn unpin_cell(&mut self, id: CellId) -> bool {
+        self.request_streaming(None, StreamRequest::PinCell(id), false)
+    }
+
+    fn take_cell_id(&mut self) -> CellId {
+        loop {
+            let id = {
+                let mut files = self.ecs.resource_mut::<MountedFiles>();
+                let id = CellId(u32::MAX - files.next_cell);
+                files.next_cell += 1;
+                id
+            };
+            if !self
+                .streaming_state()
+                .is_some_and(|s| s.section_to_box_index.contains_key(&id))
+            {
+                return id;
+            }
+        }
+    }
+
+    fn take_group_id(&mut self) -> u32 {
+        loop {
+            let id = {
+                let mut files = self.ecs.resource_mut::<MountedFiles>();
+                let id = u32::MAX - files.next_group;
+                files.next_group += 1;
+                id
+            };
+            if !self.group_residency().is_some_and(|g| g.get(id).is_some()) {
+                return id;
+            }
+        }
+    }
+
+    pub(crate) fn release_file_leases(&mut self, lifecycle: &mut AssetLifecycleManager) {
+        for placement in self
+            .ecs
+            .resource_mut::<MountedFiles>()
+            .placements
+            .values_mut()
+        {
+            placement.release(lifecycle);
+        }
+    }
+
+    pub(crate) fn forget_cell(&mut self, id: CellId) {
+        let mut files = self.ecs.resource_mut::<MountedFiles>();
+        files.mounted.remove(&id);
+    }
+
+    pub(crate) fn forget_placement(
+        &mut self,
+        entity: Entity,
+        lifecycle: Option<&mut AssetLifecycleManager>,
+    ) {
+        let placement = self
+            .ecs
+            .resource_mut::<MountedFiles>()
+            .placements
+            .remove(&entity);
+        if let Some(placement) = placement {
+            self.close_placement(placement, lifecycle);
+        }
+    }
+
+    fn close_placement(
+        &mut self,
+        mut placement: Placement,
+        mut lifecycle: Option<&mut AssetLifecycleManager>,
+    ) {
+        // Remove descendant bindings and leases before removing the ECS parent.
+        let cells: HashSet<_> = placement.cells.values().copied().collect();
+        let mounted: Vec<_> = self
+            .mounted_cells()
+            .filter(|c| cells.contains(&c.id))
+            .map(|c| c.id)
+            .collect();
+        for id in mounted {
+            self.unmount_section(id, lifecycle.as_deref_mut());
+        }
+        if !cells.is_empty()
+            && let Some(mut state) = self.streaming_state_mut()
+        {
+            let mut controls = Vec::new();
+            state.boxes.retain(|b| {
+                if !cells.contains(&b.desc.section_id) {
+                    return true;
+                }
+                if let Some(lease) = b.section_lease
+                    && let Some(mgr) = lifecycle.as_deref_mut()
+                {
+                    mgr.release_lease(lease);
+                }
+                if let Some(e) = b.control {
+                    controls.push(e);
+                }
+                false
+            });
+            state.section_to_box_index = state
+                .boxes
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.desc.section_id, i))
+                .collect();
+            for entity in controls {
+                if self.ecs.contains_entity(entity) {
+                    self.ecs.despawn(entity);
+                }
+            }
+        }
+        if !placement.groups.is_empty()
+            && let Some(mut table) = self.group_residency_mut()
+        {
+            let group_ids: HashSet<_> = placement.groups.values().copied().collect();
+            table.states.retain(|g| !group_ids.contains(&g.group_id));
+            table.reindex();
+        }
+        if let Some(lifecycle) = lifecycle {
+            placement.release(lifecycle);
+        }
+    }
+
+    pub(super) fn holds(&self) -> Holds {
+        let mut holds = Holds::default();
+        let files = self.ecs.resource::<MountedFiles>();
+        let mut pending = Vec::new();
+        for (&(caller, request), &count) in &files.holds {
+            if caller.is_some_and(|e| !self.ecs.contains_entity(e)) {
+                continue;
+            }
+            match request {
+                StreamRequest::LoadLevel(e) | StreamRequest::PinLevel(e) => {
+                    let n = holds.counts.entry(e).or_default();
+                    if matches!(request, StreamRequest::PinLevel(_)) {
+                        holds.pinned_levels.insert(e);
+                        n.1 = n.1.saturating_add(count);
+                    } else {
+                        n.0 = n.0.saturating_add(count);
+                    }
+                    holds.placements.insert(e);
+                    if let Some(c) = self.ecs.get::<CellMembership>(e) {
+                        pending.push(c.0);
+                    }
+                }
+                StreamRequest::PinCell(id) => pending.push(id),
+                StreamRequest::PinEntity(e) => {
+                    if let Some(c) = self.ecs.get::<CellMembership>(e) {
+                        pending.push(c.0);
+                    }
+                }
+            }
+        }
+        let state = self.streaming_state();
+        if let Some(state) = state {
+            pending.extend(
+                state
+                    .boxes
+                    .iter()
+                    .filter(|b| b.manual_pin_count > 0)
+                    .map(|b| b.desc.section_id),
+            );
+        }
+        while let Some(id) = pending.pop() {
+            if !holds.cells.insert(id) {
+                continue;
+            }
+            let owner = files
+                .mounted
+                .get(&id)
+                .and_then(|c| c.placement)
+                .or_else(|| {
+                    state.and_then(|s| {
+                        s.section_to_box_index
+                            .get(&id)
+                            .and_then(|&i| s.boxes[i].placement)
+                    })
+                });
+            if let Some(e) = owner
+                && holds.placements.insert(e)
+                && let Some(c) = self.ecs.get::<CellMembership>(e)
+            {
+                pending.push(c.0);
+            }
+        }
+        holds
+    }
+
+    pub(crate) fn init_source_streaming(&mut self, scene: &SceneAsset) {
+        if scene.world_partition.is_none()
+            && !scene.entities.iter().any(|e| {
+                [
+                    "falx.level",
+                    "falx.cell_box",
+                    "falx.data_layers",
+                    "falx.lod",
+                ]
+                .iter()
+                .any(|k| e.components.contains_key(*k))
+            })
+        {
+            return;
+        }
+        let settings = scene.world_partition.clone().unwrap_or_default();
+        // Source files have no generated Cells. They still own layer switches and sources.
+        self.init_world_streaming(WorldManifest {
+            world_uid: AssetUid::NIL,
+            name: scene.name.clone(),
+            lighting_path: scene.lighting_path,
+            post_process: scene.post_process,
+            spatial_axes: settings.spatial_axes,
+            buckets: settings.buckets,
+            data_layers: settings.data_layers,
+            persistent_section: AssetUid::NIL,
+            sections: Vec::new(),
+            groups: Vec::new(),
+        });
+        self.register_source_layers(scene);
+        let groups = super::source::source_groups(self, &scene.entities);
+        if !groups.is_empty() {
+            let active = self
+                .ecs
+                .resource::<WorldStreamingState>()
+                .active_data_layers
+                .clone();
+            let mut table = self.ecs.resource_mut::<super::GroupResidencyTable>();
+            table.states = groups
+                .iter()
+                .map(|g| GroupResidencyState::from_desc(g, &active))
+                .collect();
+            table.reindex();
+        }
+    }
+
+    fn register_source_layers(&mut self, scene: &SceneAsset) {
+        let Some(mut state) = self.streaming_state_mut() else {
+            return;
+        };
+        if let Some(wp) = &scene.world_partition {
+            state.add_layers(&wp.data_layers);
+        }
+        for row in &scene.entities {
+            let names = row
+                .read::<DataLayersSpec>()
+                .ok()
+                .flatten()
+                .into_iter()
+                .flat_map(|dl| dl.layers)
+                .chain(
+                    row.read::<CellBoxSpec>()
+                        .ok()
+                        .flatten()
+                        .into_iter()
+                        .flat_map(|b| b.data_layers),
+                )
+                .chain(
+                    row.read::<LevelSpec>()
+                        .ok()
+                        .flatten()
+                        .into_iter()
+                        .flat_map(|l| l.data_layers),
+                );
+            for name in names {
+                state.register_layer(&name, true);
+            }
+        }
+    }
+
+    pub(crate) fn create_cell_controls(&mut self) {
+        let Some(state) = self.streaming_state() else {
+            return;
+        };
+        let controls: Vec<_> = state
+            .boxes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                if b.control.is_some() {
+                    return None;
+                }
+                let desc = &b.desc;
+                let center =
+                    (Vec3::from_array(desc.aabb_min) + Vec3::from_array(desc.aabb_max)) * 0.5;
+                let lod = LodSpec {
+                    lod_range: desc.load_range.max(0.001),
+                    preload_margin_ratio: 0.,
+                    hysteresis_ratio: ((desc.unload_range - desc.load_range)
+                        / desc.load_range.max(0.001))
+                    .clamp(0., 1.),
+                    ..Default::default()
+                };
+                Some((
+                    i,
+                    Name(desc.label.clone()),
+                    LocalTransform(Transform {
+                        translation: center.to_array(),
+                        ..Default::default()
+                    }),
+                    lod,
+                    Cell {
+                        id: desc.section_id,
+                        local_id: b.local_id,
+                        asset: desc.section_uid,
+                        placement: b.placement,
+                    },
+                ))
+            })
+            .collect();
+        for (i, name, transform, lod, cell) in controls {
+            let entity = self.ecs.spawn((name, transform, lod, cell)).id();
+            if let Some(owner) = cell.placement {
+                self.ecs.entity_mut(entity).insert(Parent(owner));
+            }
+            self.ecs.resource_mut::<WorldStreamingState>().boxes[i].control = Some(entity);
+        }
+    }
+
+    pub fn mount_cell(
+        &mut self,
+        cell: &CellAsset,
+        store: &AssetStore,
+        target: TargetId,
+    ) -> Result<Vec<Entity>> {
+        self.mount_cell_as(cell.section_id, cell, store, target)
+    }
+
+    pub fn unmount_cell(
+        &mut self,
+        id: CellId,
+        lifecycle: Option<&mut AssetLifecycleManager>,
+    ) -> Vec<Entity> {
+        self.unmount_section(id, lifecycle)
+    }
+
+    pub(super) fn mount_cell_as(
+        &mut self,
+        id: CellId,
+        cell: &CellAsset,
+        store: &AssetStore,
+        target: TargetId,
+    ) -> Result<Vec<Entity>> {
+        let (owner, active) = if let Some(b) = self
+            .streaming_state()
+            .and_then(|s| s.section_to_box_index.get(&id).map(|&i| &s.boxes[i]))
+        {
+            ensure(
+                cell.section_id == b.local_id,
+                "Cell file does not match its control Entity",
+            )?;
+            (b.placement, b.active)
+        } else {
+            (None, true)
+        };
+        let groups = owner
+            .and_then(|e| self.ecs.resource::<MountedFiles>().placements.get(&e))
+            .map(|p| p.groups.clone())
+            .unwrap_or_default();
+        self.mount_file(id, owner, active, cell, &groups, store, target)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount_file(
+        &mut self,
+        id: CellId,
+        owner: Option<Entity>,
+        active: bool,
+        cell: &CellAsset,
+        groups: &HashMap<u32, u32>,
+        store: &AssetStore,
+        target: TargetId,
+    ) -> Result<Vec<Entity>> {
+        if let Some(mounted) = self.ecs.resource::<MountedFiles>().mounted.get(&id) {
+            return Ok(cell
+                .entities
+                .iter()
+                .filter_map(|row| mounted.source_id_to_entity.get(&row.id).copied())
+                .collect());
+        }
+        cell.validate()?;
+        let spawned = (|| {
+            let (v, _, _) =
+                self.spawn_section_records(id, cell.local_offset, &cell.entities, store, target)?;
+            for (row, &entity) in cell.entities.iter().zip(&v) {
+                if let Some(owner) = owner
+                    && row.require::<Hierarchy>()?.parent.is_none()
+                {
+                    self.set_parent(entity, owner)?;
+                }
+                self.ecs
+                    .try_insert_component(entity, LevelActivity(active))?;
+                if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity)
+                    && !groups.is_empty()
+                {
+                    node.parent_group_id =
+                        node.parent_group_id.and_then(|g| groups.get(&g).copied());
+                    node.represents_group =
+                        node.represents_group.and_then(|g| groups.get(&g).copied());
+                }
+            }
+            Ok(v)
+        })();
+        let spawned = match spawned {
+            Ok(v) => v,
+            Err(e) => {
+                self.unmount_section(id, None);
+                return Err(e);
+            }
+        };
+        let map = cell
+            .entities
+            .iter()
+            .zip(&spawned)
+            .map(|(r, &e)| (r.id, e))
+            .collect();
+        let mut files = self.ecs.resource_mut::<MountedFiles>();
+        files.last_instance += 1;
+        let instance = files.last_instance;
+        files.mounted.insert(
+            id,
+            ActiveCell {
+                instance,
+                id,
+                local_id: cell.section_id,
+                placement: owner,
+                source_id_to_entity: map,
+                active,
+            },
+        );
+        hierarchy::propagate_transforms(&mut self.ecs, Tick::new(0));
+        Ok(spawned)
+    }
+
+    pub(super) fn activate_cell(&mut self, id: CellId, active: bool) {
+        let entities = {
+            let mut files = self.ecs.resource_mut::<MountedFiles>();
+            let Some(cell) = files.mounted.get_mut(&id) else {
+                return;
+            };
+            if cell.active == active {
+                return;
+            }
+            cell.active = active;
+            cell.source_id_to_entity
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        for entity in entities {
+            if let Some(mut status) = self.ecs.get_mut::<LevelActivity>(entity) {
+                status.0 = active;
+            }
+        }
+    }
+
+    fn open_manifest(
+        &mut self,
+        anchor: Entity,
+        p: &mut Placement,
+        manifest: &WorldManifest,
+    ) -> Result<()> {
+        manifest.validate()?;
+        ensure(
+            manifest.world_uid == p.scene,
+            "Level manifest belongs to a different scene",
+        )?;
+        for desc in &manifest.sections {
+            p.cells.insert(desc.section_id, self.take_cell_id());
+        }
+        let (layers, active) = {
+            let mut state = self.ecs.resource_mut::<WorldStreamingState>();
+            let layers = state.add_layers(&manifest.data_layers);
+            for source in &manifest.sections {
+                let mut desc = source.clone();
+                desc.section_id = p.cells[&source.section_id];
+                desc.data_layers = remap_layers(&desc.data_layers, &layers);
+                let mut cell = CellRuntime::new(desc, manifest.spatial_axes);
+                cell.local_id = source.section_id;
+                cell.placement = Some(anchor);
+                let i = state.boxes.len();
+                state.section_to_box_index.insert(cell.desc.section_id, i);
+                state.boxes.push(cell);
+            }
+            (layers, state.active_data_layers.clone())
+        };
+        self.add_groups(anchor, p, &manifest.groups, &active, Some(&layers));
+        self.create_cell_controls();
+        Ok(())
+    }
+
+    fn add_groups(
+        &mut self,
+        anchor: Entity,
+        p: &mut Placement,
+        groups: &[crate::fileloader::world_format::GroupDesc],
+        active: &HashSet<u16>,
+        layers: Option<&HashMap<u16, u16>>,
+    ) {
+        if groups.is_empty() {
+            return;
+        }
+        for g in groups {
+            p.groups.insert(g.group_id, self.take_group_id());
+        }
+        let mut table = self
+            .group_residency_mut()
+            .expect("manifest installs HLOD table");
+        for desc in groups {
+            let mut group = GroupResidencyState::from_desc(desc, active);
+            group.group_id = p.groups[&desc.group_id];
+            group.parent_group_id = desc
+                .parent_group_id
+                .and_then(|id| p.groups.get(&id).copied());
+            group.proxy_section = desc.proxy_section.and_then(|id| p.cells.get(&id).copied());
+            if let Some(layers) = layers {
+                group.data_layer_ids = remap_layers(&desc.data_layers, layers);
+            }
+            p.group_bounds
+                .push((group.group_id, group.center, group.radius));
+            table.states.push(group);
+        }
+        table.reindex();
+        p.update_group_bounds(self, anchor);
+    }
+}
+
+impl WorldStreamingState {
+    fn register_layer(&mut self, name: &str, enabled: bool) -> Option<u16> {
+        if let Some(&id) = self.data_layer_name_to_id.get(name) {
+            return Some(id);
+        }
+        let id = self
+            .data_layer_name_to_id
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)?;
+        self.data_layer_name_to_id.insert(name.to_owned(), id);
+        self.manifest.data_layers.push(DataLayerDef {
+            id,
+            name: name.to_owned(),
+            default_active: enabled,
+        });
+        if enabled {
+            self.active_data_layers.insert(id);
+        }
+        Some(id)
+    }
+    fn add_layers(&mut self, defs: &[DataLayerDef]) -> HashMap<u16, u16> {
+        defs.iter()
+            .filter_map(|dl| {
+                self.register_layer(&dl.name, dl.default_active)
+                    .map(|id| (dl.id, id))
+            })
+            .collect()
+    }
+}
+
+fn remap_layers(source: &[u16], mapping: &HashMap<u16, u16>) -> Vec<u16> {
+    source
+        .iter()
+        .filter_map(|id| mapping.get(id).copied())
+        .collect()
+}
+
+fn world_matrix(world: &World, entity: Entity) -> Mat4 {
+    world
+        .ecs
+        .get::<WorldTransform>(entity)
+        .map(|w| w.model)
+        .unwrap_or(Mat4::IDENTITY)
+}
+
+pub(super) fn level_transforms(world: &World) -> HashMap<Entity, (Mat4, bool)> {
+    world
+        .ecs
+        .resource::<MountedFiles>()
+        .placements
+        .iter()
+        .map(|(&e, p)| (e, (world_matrix(world, e).inverse(), p.active)))
+        .collect()
+}
+
+fn cyclic(world: &World, mut entity: Entity, scene: AssetUid) -> bool {
+    let files = world.ecs.resource::<MountedFiles>();
+    if files.root == scene {
+        return true;
+    }
+    while let Some(id) = world.ecs.get::<CellMembership>(entity)
+        && let Some(host) = files.mounted.get(&id.0).and_then(|c| c.placement)
+    {
+        if world
+            .ecs
+            .get::<LevelSpec>(host)
+            .is_some_and(|l| l.scene == scene)
+        {
+            return true;
+        }
+        entity = host;
+    }
+    false
+}
+
+fn layer_gate(world: &World, anchor: Entity, level: &LevelSpec) -> bool {
+    let Some(state) = world.streaming_state() else {
+        return true;
+    };
+    let mut current = Some(anchor);
+    let mut any = false;
+    while let Some(e) = current {
+        // A parent placement has its own activation gate. Its active layer
+        // must not accidentally turn on a disabled layer in the child file.
+        if e != anchor && world.ecs.get::<LevelSpec>(e).is_some() {
+            break;
+        }
+        let layers = world
+            .ecs
+            .get::<DataLayersSpec>(e)
+            .into_iter()
+            .flat_map(|d| &d.layers)
+            .chain(
+                world
+                    .ecs
+                    .get::<CellBoxSpec>(e)
+                    .into_iter()
+                    .flat_map(|b| &b.data_layers),
+            )
+            .chain(
+                (e == anchor)
+                    .then_some(&level.data_layers)
+                    .into_iter()
+                    .flatten(),
+            );
+        for name in layers {
+            any = true;
+            if state.is_data_layer_active(name) {
+                return true;
+            }
+        }
+        current = world.ecs.get::<Parent>(e).map(|p| p.parent());
+    }
+    !any
+}
+
+fn level_range(
+    world: &World,
+    anchor: Entity,
+    sources: &[([f32; 3], f32)],
+    requested: bool,
+    activated: bool,
+) -> (bool, bool) {
+    let Some(lod) = world.ecs.get::<LodSpec>(anchor) else {
+        return (true, true);
+    };
+    let (center, radius) = match lod.bounds_override {
+        Some((center, radius)) => {
+            let placement = world.ecs.get::<CellMembership>(anchor).and_then(|m| {
+                world
+                    .ecs
+                    .resource::<MountedFiles>()
+                    .mounted
+                    .get(&m.0)
+                    .and_then(|file| file.placement)
+            });
+            let world_center = placement.map_or(center, |e| {
+                world_matrix(world, e)
+                    .transform_point3(Vec3::from_array(center))
+                    .to_array()
+            });
+            (world_center, radius)
+        }
+        None => (world_matrix(world, anchor).w_axis.truncate().to_array(), 0.),
+    };
+    let global = world
+        .streaming_state()
+        .map_or(1., |s| s.global_radius_scale.max(0.01));
+    let distance = sources
+        .iter()
+        .map(|(eye, k)| {
+            let d = Vec3::from_array(*eye) - Vec3::from_array(center);
+            (d.length() - radius).max(0.) / (k * global)
+        })
+        .fold(f32::INFINITY, f32::min);
+    let preload = lod.lod_range * (1. + lod.preload_margin_ratio);
+    let unload = preload + lod.lod_range * lod.hysteresis_ratio;
+    (
+        distance <= if requested { unload } else { preload },
+        distance <= if activated { unload } else { lod.lod_range },
+    )
+}
+
+fn mount_placement(
+    world: &mut World,
+    anchor: Entity,
+    placement: &mut Placement,
+    store: &AssetStore,
+    lifecycle: &mut AssetLifecycleManager,
+) -> Result<()> {
+    let Some(entry) = placement.entry else {
+        return Ok(());
+    };
+    let target = world
+        .views
+        .first()
+        .map_or(TargetId(1), |v| v.viewport.target);
+    let (revision, cell, manifest) = if entry.kind == ResourceKind::WorldManifest {
+        let Some((rev, manifest)) = store.world_manifest_by_uid(entry.uid) else {
+            return Ok(());
+        };
+        ensure(
+            manifest.world_uid == placement.scene,
+            "Level target UID mismatch",
+        )?;
+        let lease = placement.persistent.get_or_insert_with(|| {
+            lifecycle.acquire_cpu_lease(
+                manifest.persistent_section,
+                ResourceKind::Cell,
+                PRIORITY_CRITICAL,
+                false,
+            )
+        });
+        let Some((_, cell)) = store.section_by_uid(lease.uid) else {
+            return Ok(());
+        };
+        ensure(
+            cell.section_id.is_persistent(),
+            "Level entry must reference Cell 0",
+        )?;
+        (rev, cell, Some(manifest))
+    } else {
+        let Some((rev, source)) = store.get_scene_by_uid(entry.uid) else {
+            return Ok(());
+        };
+        // The editor can already have an open copy of this source. Play waits
+        // for the snapshot partitioner to publish its entry before mounting.
+        if world.id == crate::gameplay::WORLD_PLAY
+            && !world.ecs.resource::<MountedFiles>().editing
+            && source.needs_play_partition()
+        {
+            return Ok(());
+        }
+        world.register_source_layers(&source);
+        (
+            rev,
+            std::sync::Arc::new(CellAsset {
+                section_id: CellId::PERSISTENT,
+                name: source.name.clone(),
+                entities: source.entities.clone(),
+                ..Default::default()
+            }),
+            None,
+        )
+    };
+    let root = world.take_cell_id();
+    placement.cells.insert(CellId::PERSISTENT, root);
+    if let Some(manifest) = manifest {
+        world.open_manifest(anchor, placement, &manifest)?;
+    } else {
+        let groups = super::source::source_groups(world, &cell.entities);
+        let active = world
+            .ecs
+            .resource::<WorldStreamingState>()
+            .active_data_layers
+            .clone();
+        world.add_groups(anchor, placement, &groups, &active, None);
+    }
+    world.mount_file(
+        root,
+        Some(anchor),
+        placement.active,
+        &cell,
+        &placement.groups,
+        store,
+        target,
+    )?;
+    placement.root = Some(root);
+    placement.revision = revision;
+    Ok(())
+}
+
+/// One pass examines only currently present placements. Levels introduced by
+/// this pass are eligible on the next pass and never recursively opened here.
+pub(super) fn step_levels(
+    world: &mut World,
+    store: &AssetStore,
+    lifecycle: &mut AssetLifecycleManager,
+) {
+    // Requests owned by unloaded behaviors cannot retain other files.
+    let stale: Vec<_> = world
+        .ecs
+        .resource::<MountedFiles>()
+        .holds
+        .keys()
+        .copied()
+        .filter(|(caller, target)| {
+            caller.is_some_and(|e| !world.ecs.contains_entity(e))
+                || match *target {
+                    StreamRequest::LoadLevel(e) | StreamRequest::PinLevel(e) => {
+                        world.ecs.get::<LevelSpec>(e).is_none()
+                    }
+                    StreamRequest::PinEntity(e) => !world.ecs.contains_entity(e),
+                    StreamRequest::PinCell(id) => {
+                        !id.is_persistent()
+                            && world
+                                .streaming_state()
+                                .is_none_or(|s| !s.section_to_box_index.contains_key(&id))
+                            && !world
+                                .ecs
+                                .resource::<MountedFiles>()
+                                .mounted
+                                .contains_key(&id)
+                    }
+                }
+        })
+        .collect();
+    if !stale.is_empty() {
+        let mut files = world.ecs.resource_mut::<MountedFiles>();
+        for key in stale {
+            files.holds.remove(&key);
+        }
+    }
+    let anchors: Vec<_> = world
+        .ecs
+        .query::<(Entity, &LevelSpec)>()
+        .iter(&world.ecs)
+        .map(|(e, l)| (e, l.clone()))
+        .collect();
+    if anchors.is_empty() && world.ecs.resource::<MountedFiles>().placements.is_empty() {
+        return;
+    }
+    if world.streaming_state().is_none() {
+        world.init_source_streaming(&SceneAsset {
+            world_partition: Some(Default::default()),
+            ..Default::default()
+        });
+    }
+    let removed: Vec<_> = world
+        .ecs
+        .resource::<MountedFiles>()
+        .placements
+        .keys()
+        .copied()
+        .filter(|&e| world.ecs.get::<LevelSpec>(e).is_none())
+        .collect();
+    for e in removed {
+        world.forget_placement(e, Some(lifecycle));
+    }
+    let sources = collect_streaming_sources(world);
+    let holds = world.holds();
+    let editing = world.ecs.resource::<MountedFiles>().editing;
+    for (anchor, level) in anchors {
+        if !world.ecs.contains_entity(anchor) {
+            continue;
+        }
+        let mut placement = world
+            .ecs
+            .resource_mut::<MountedFiles>()
+            .placements
+            .remove(&anchor)
+            .unwrap_or_default();
+        let (loads, pins) = holds.counts.get(&anchor).copied().unwrap_or_default();
+        let mode = world
+            .ecs
+            .get::<AssetLoadMode>(anchor)
+            .copied()
+            .unwrap_or_default();
+        let (near, visible) = level_range(
+            world,
+            anchor,
+            &sources,
+            placement.entry.is_some(),
+            placement.active,
+        );
+        let host = world.ecs.get::<LevelActivity>(anchor).is_none_or(|v| v.0)
+            && layer_gate(world, anchor, &level);
+        let manual = holds.placements.contains(&anchor);
+        let always = mode == AssetLoadMode::AlwaysResident;
+        let domain = world
+            .ecs
+            .get::<super::SourceActivity>(anchor)
+            .is_none_or(|s| s.0);
+        let requested =
+            manual || (host && (always || mode == AssetLoadMode::Auto && domain && near));
+        let active = host && (manual || always || domain && visible);
+        let mut status = LevelStatus {
+            requested,
+            loads,
+            pins,
+            ..Default::default()
+        };
+        let (uid, kind) = match (!editing)
+            .then(|| store.manifest_for_scene(level.scene))
+            .flatten()
+        {
+            Some(m) => (m, ResourceKind::WorldManifest),
+            None => (level.scene, ResourceKind::Scene),
+        };
+        let changed = placement.scene != level.scene
+            || placement
+                .entry
+                .is_some_and(|e| (e.uid, e.kind) != (uid, kind))
+            || (placement.root.is_some()
+                && match kind {
+                    ResourceKind::WorldManifest => store
+                        .world_manifest_by_uid(uid)
+                        .is_some_and(|(v, _)| v != placement.revision),
+                    _ => store
+                        .get_scene_by_uid(uid)
+                        .is_some_and(|(v, _)| v != placement.revision),
+                });
+        if requested && cyclic(world, anchor, level.scene) {
+            status.failure = Some(format!("cyclic Level placement {}", level.scene));
+        }
+        if changed || !requested || status.failure.is_some() {
+            world.close_placement(std::mem::take(&mut placement), Some(lifecycle));
+        }
+        if requested && status.failure.is_none() {
+            placement.scene = level.scene;
+            placement.active = active;
+            placement.entry.get_or_insert_with(|| {
+                lifecycle.acquire_cpu_lease(uid, kind, PRIORITY_CRITICAL, false)
+            });
+            if let Some(id) = placement.root {
+                world.activate_cell(id, active);
+                placement.update_group_bounds(world, anchor);
+            } else if let Err(error) =
+                mount_placement(world, anchor, &mut placement, store, lifecycle)
+            {
+                status.failure = Some(error.to_string());
+                world.close_placement(std::mem::take(&mut placement), Some(lifecycle));
+            }
+            for lease in [placement.entry, placement.persistent]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(entry) = lifecycle.entry(lease.uid, lease.kind)
+                    && let AssetResidencyState::Failed { message, .. } = &entry.state
+                {
+                    status.failure = Some(message.clone());
+                }
+            }
+            status.mounted = placement.root.is_some();
+            status.active = status.mounted && active;
+            world
+                .ecs
+                .resource_mut::<MountedFiles>()
+                .placements
+                .insert(anchor, placement);
+        }
+        if world.ecs.get::<LevelStatus>(anchor) != Some(&status) {
+            world.ecs.entity_mut(anchor).insert(status);
+        }
+    }
+}

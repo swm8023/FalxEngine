@@ -46,6 +46,7 @@ function shortAssetName(asset: AssetRecord, ownerSourceFile?: string): string {
 
 const MiniThumb: React.FC<{ asset: AssetRecord }> = ({ asset }) => {
   const bridge = useEditorStore((s) => s.bridge);
+  const tile = useRef<HTMLSpanElement>(null);
   const [url, setUrl] = useState<string | null>(() => thumbnailPipeline.getCachedSync(asset)?.url ?? null);
 
   useEffect(() => {
@@ -53,15 +54,20 @@ const MiniThumb: React.FC<{ asset: AssetRecord }> = ({ asset }) => {
     setUrl(cached);
     if (cached || !bridge) return;
     const ac = new AbortController();
-    void thumbnailPipeline.resolve(asset, bridge, ac.signal).then((res) => {
-      if (res && !ac.signal.aborted) setUrl(res.url);
+    const observer = new IntersectionObserver(entries => {
+      if (ac.signal.aborted || !entries.some(e => e.isIntersecting)) return;
+      observer.disconnect();
+      void thumbnailPipeline.resolve(asset, bridge, ac.signal).then((res) => {
+        if (res && !ac.signal.aborted) setUrl(res.url);
+      });
     });
-    return () => ac.abort();
+    if (tile.current) observer.observe(tile.current);
+    return () => { observer.disconnect(); ac.abort(); };
   }, [asset.uid, asset.contentHash, bridge]);
 
   const style = KIND_STYLE[asset.kind] || { color: "#94a3b8", label: asset.kind };
   return (
-    <span className="asset-ref-thumb">
+    <span ref={tile} className="asset-ref-thumb">
       {url ? (
         <img src={url} alt="" />
       ) : (
@@ -84,7 +90,7 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
   onChange,
   extraActions,
 }) => {
-  const { snapshot, openAssetTab, revealAssetInBrowser } = useEditorStore();
+  const { snapshot, openAssetTab, revealAssetInBrowser, bridge, syncFromBridge } = useEditorStore();
   const pushLog = useConsoleStore((s) => s.push);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -94,6 +100,33 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
   const popRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
 
+  // Typed pickers can filter their kind locally. For an untyped UID, only
+  // search beyond the known assets when the user supplies a query.
+  const remoteSearch = assetKind ? "" : query.trim();
+  useEffect(() => {
+    if (!open || !bridge?.queryAssets || (!assetKind && !remoteSearch)) return;
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void bridge.queryAssets!("", remoteSearch, assetKind || "all").then(() => {
+        if (live) syncFromBridge();
+      }).catch(err => {
+        if (live) pushLog(err.message, "error");
+      });
+    }, remoteSearch ? 180 : 0);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [open, assetKind, remoteSearch, bridge, syncFromBridge, pushLog]);
+
+  const select = async (id: string) => {
+    try {
+      if (assetKind === "Behavior") {
+        await bridge?.readAssetDocument?.(id);
+        syncFromBridge();
+      }
+      onChange(id);
+    } catch (err) {
+      pushLog((err as Error).message, "error");
+    }
+  };
   const uid = value || "";
   const currentAsset = useMemo(
     () => (uid ? snapshot.assets.find((a) => a.uid === uid) ?? null : null),
@@ -108,6 +141,7 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
     return list.filter(
       (a) =>
         a.packagePath.toLowerCase().includes(q) ||
+        a.uid.toLowerCase().includes(q) ||
         (a.subName ?? "").toLowerCase().includes(q) ||
         a.sourceFile.toLowerCase().includes(q)
     );
@@ -200,7 +234,7 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
               pushLog(`资产类型不匹配：需要 ${assetKind}，拖入的是 ${payload.kind}`, "warn");
               return;
             }
-            onChange(payload.uid);
+            void select(payload.uid);
           } catch {
             // ignore malformed drag payload
           }
@@ -355,7 +389,7 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
                       className={`prop-picker-item${active ? " active" : ""}`}
                       onClick={() => {
                         setOpen(false);
-                        onChange(a.uid);
+                        void select(a.uid);
                       }}
                     >
                       <MiniThumb asset={a} />

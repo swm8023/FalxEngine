@@ -1,14 +1,30 @@
 import { create } from "zustand";
 import { useEditorStore } from "./editorStore";
 
-export type SectionBoxStatus =
+export type CellStatus =
   | "unloaded"
-  | "loading_section"
-  | "stage2_loaded"
+  | "loading_cell"
+  | "mounted"
   | "active"
   | "pinned";
 
 export interface StreamingBudgetSnapshot {
+  operation_total: number;
+  operation_ready: number;
+  files: Array<{
+    uid: string;
+    kind: string;
+    stage: string;
+    target: "CPU" | "GPU";
+    owners: string[];
+    version?: string | null;
+    last_active_frame?: number;
+    cpu_bytes?: number;
+    vram_bytes?: number;
+    in_operation?: boolean;
+    required: boolean;
+    failure: string | null;
+  }>;
   cpu_bytes: number;
   soft_cpu_bytes: number;
   hard_cpu_bytes: number;
@@ -21,13 +37,14 @@ export interface StreamingBudgetSnapshot {
   required_failed_count: number;
 }
 
-export interface StreamingBoxSnapshot {
-  section_id: number;
+export interface StreamingCellSnapshot {
+  cell_id: number;
   label: string;
   bucket_range: number;
   always_loaded: boolean;
   is_manual: boolean;
-  status: SectionBoxStatus;
+  status: CellStatus;
+  failure: string | null;
   manual_pin_count: number;
   force_unloaded: boolean;
   last_distance: number;
@@ -55,14 +72,45 @@ export interface StreamingGroupSnapshot {
   wants_proxy_reload: boolean;
 }
 
+export interface StreamingLevelSnapshot {
+  path: string;
+  name: string;
+  scene: string;
+  requested: boolean;
+  mounted: boolean;
+  active: boolean;
+  loads: number;
+  pins: number;
+  hard_ready: number;
+  hard_total: number;
+  failure: string | null;
+}
+
+export interface MountedEntitySnapshot {
+  path: string;
+  parent: string;
+  name: string;
+  pinned: boolean;
+}
+
+export function levelState(level: StreamingLevelSnapshot): string {
+  if (level.failure) return "失败";
+  if (level.active) return "已激活";
+  if (level.mounted) return "已预载";
+  return level.requested ? "加载中" : "未流入";
+}
+
 export interface StreamingSnapshot {
+  mesh_lods?: Record<number, [number | null, number | null]>;
   is_partitioned: boolean;
   camera_streaming_enabled: boolean;
   load_all_override: boolean;
   global_radius_scale: number;
   buckets: number[];
   data_layers: StreamingDataLayerSnapshot[];
-  boxes: StreamingBoxSnapshot[];
+  cells: StreamingCellSnapshot[];
+  levels: StreamingLevelSnapshot[];
+  mounted_entities: MountedEntitySnapshot[];
   groups: StreamingGroupSnapshot[];
   budget: StreamingBudgetSnapshot;
 }
@@ -80,7 +128,7 @@ export interface ProjectAnalysisSummary {
   hidden_deferred_bytes: number;
   buckets: Array<{
     bucket_range_m: number;
-    section_count: number;
+    cell_count: number;
     entity_count: number;
     estimated_bytes: number;
   }>;
@@ -111,8 +159,9 @@ interface StreamingStoreState {
   lastEvictedCount: number | null;
   refresh: () => void;
   setMode: (cameraEnabled: boolean, loadAll: boolean, radiusScale: number) => void;
-  pinSection: (sectionId: number, pin: boolean) => void;
-  unloadSection: (sectionId: number) => void;
+  request: (path: string, action: string) => void;
+  pinCell: (cellId: number, pin: boolean) => void;
+  unloadCell: (cellId: number) => void;
   setDataLayer: (name: string, active: boolean) => void;
   evictUnused: () => void;
   runAnalyze: (platform?: "web" | "dx12" | "vulkan" | "android") => Promise<void>;
@@ -138,15 +187,20 @@ export const useStreamingStore = create<StreamingStoreState>((set, get) => ({
     get().refresh();
   },
 
-  pinSection: (sectionId, pin) => {
-    const bridge = useEditorStore.getState().bridge;
-    bridge?.pinStreamingSection?.(sectionId, pin);
+  request: (path, action) => {
+    useEditorStore.getState().bridge?.requestStreaming?.(path, action);
     get().refresh();
   },
 
-  unloadSection: (sectionId) => {
+  pinCell: (cellId, pin) => {
     const bridge = useEditorStore.getState().bridge;
-    bridge?.unloadStreamingSection?.(sectionId);
+    bridge?.pinStreamingCell?.(cellId, pin);
+    get().refresh();
+  },
+
+  unloadCell: (cellId) => {
+    const bridge = useEditorStore.getState().bridge;
+    bridge?.unloadStreamingCell?.(cellId);
     get().refresh();
   },
 

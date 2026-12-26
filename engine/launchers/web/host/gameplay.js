@@ -61,7 +61,8 @@ async function link(api,host,m) {
 
 export function gameplayLoader(api, host) {
     const slots = new Map()
-    return async (bytes, abi = api.falx_gameplay_abi(), key = undefined) => {
+    return async (bytes, abi = api.falx_gameplay_abi(), key = undefined, signal = undefined) => {
+        signal?.throwIfAborted()
         if (abi !== api.falx_gameplay_abi()) throw Error("Gameplay ABI mismatch")
         if (!bytes.byteLength || (bytes.byteLength < 32 && new TextDecoder().decode(bytes)==="FALX-NO-GAMEPLAY")) {
             api.falx_gameplay_select(0)
@@ -72,11 +73,13 @@ export function gameplayLoader(api, host) {
             return
         }
         const m = await WebAssembly.compile(bytes)
+        signal?.throwIfAborted()
         const [version] = WebAssembly.Module.customSections(m,"falx.build")
         if (!version || new TextDecoder().decode(version)!==api.gameplayBuild)
             throw Error("Gameplay 和当前引擎构建不匹配，请重新加载编辑器")
         const slot=await link(api,host,m)
         if (key) slots.set(key,slot)
+        signal?.throwIfAborted()
         api.falx_gameplay_select(slot)
     }
 }

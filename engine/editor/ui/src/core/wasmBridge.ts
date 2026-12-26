@@ -11,9 +11,9 @@ import {
   EMPTY_STREAM_PROGRESS,
   ProjectClient,
   triggerDownload,
-  type BootstrapResponse,
   type RuntimeHandle,
 } from "./projectStorage";
+import { fetchRootDocument, startPlaySession } from "./projectRequests";
 import {
   decodeRenderGraphBinary,
   type RgCaptureMode,
@@ -44,7 +44,7 @@ import { download, DownloadError } from "../../../../launchers/web/host/download
 import { loadProjectShaders } from "./shaderDelivery";
 import { useConsoleStore } from "./consoleStore";
 import { useEditorStore } from "./editorStore";
-import { useStreamProgressStore } from "./streamProgressStore";
+import { markPhase, useStreamProgressStore } from "./streamProgressStore";
 import { attachNavigation, useViewState } from "./navigation";
 import { useViewportTools } from "./viewportTools";
 
@@ -102,15 +102,18 @@ export class EditorEngineBridge implements EngineBridge {
     const hostUrl = new URL("./engine.js", window.location.href).href;
     const shaderUrl = new URL("./shaders.fshader", window.location.href).href;
     const { signal } = this.lifetime;
-    const stages = ["正在下载引擎", "内置 Shader", "工程数据"];
+    const stages = ["正在下载引擎", "内置 Shader", "正在连接工程"];
     const stage = (i: number, title = "") => {
       stages[i] = title;
+      if (i === 0 && title && !isNative && !signal.aborted) markPhase("engine", "active", title);
       if (!isNative && !signal.aborted) {
         useStreamProgressStore.setState({ startup: (stages.filter(Boolean).join(" · ") || "正在装入内置 Shader") + "…" });
       }
     };
+    markPhase("engine", "active", isNative ? "连接原生引擎" : stages[0]);
+    markPhase("project", "active", stages[2]);
     stage(0, stages[0]);
-    const [engine, shaderBytes, bootstrapData] = await Promise.all([
+    const engineReady = Promise.all([
       isNative ? createNativeEngine(canvas) :
       (import(/* @vite-ignore */ hostUrl) as Promise<HostEngineModule>).then((mod) =>
         mod.createEngine(canvas, "./editor-runtime.js", pushLog, msg => stage(0, msg), signal)
@@ -118,14 +121,37 @@ export class EditorEngineBridge implements EngineBridge {
       isNative ? undefined : download(shaderUrl, async r => new Uint8Array(await r.arrayBuffer()), {
         signal, onRetry: n => stage(1, `内置 Shader 重试 ${n}/3`),
       }).then(bytes => { stage(1); return bytes; }),
-      isNative ? undefined : download<BootstrapResponse>("/api/project/bootstrap", r => r.json(), {
-        signal, onRetry: n => stage(2, `工程数据重试 ${n}/3`),
-      }).then(data => { stage(2); return data; }),
+    ]).then(async ([engine, shaderBytes]) => {
+      signal.throwIfAborted();
+      if (isNative) {
+        markPhase("project", "done");
+      } else {
+        stage(0, "正在装入内置 Shader");
+        await engine.loadEditorShaders(shaderBytes);
+        signal.throwIfAborted();
+        stage(0);
+      }
+      markPhase("engine", "done", canvas.dataset.backend);
+      return engine;
+    });
+    const [engine, bootstrapData] = await Promise.all([
+      engineReady,
+      isNative ? undefined : fetchRootDocument(signal, (message, target) => {
+        if (signal.aborted) return;
+        if (target === "scene" && !useStreamProgressStore.getState().phases.scene) markPhase("project", "done");
+        markPhase(target, "active", message);
+        stage(2, message);
+      })
+        .then(data => {
+          signal.throwIfAborted();
+          markPhase("scene", "active", "文件已读取，等待挂载");
+          stage(2);
+          return data;
+        }),
     ]);
-    if (!isNative) {
-      await engine.loadEditorShaders(shaderBytes);
-      stage(0, "正在解析工程与主场景");
-    }
+    signal.throwIfAborted();
+    stage(2, "正在解析工程与主场景");
+    markPhase("scene", "active", isNative ? "读取并挂载主场景" : "挂载主场景");
 
     this.engine = engine;
     this.backendLabel = canvas.dataset.backend || "WebGPU";
@@ -136,7 +162,10 @@ export class EditorEngineBridge implements EngineBridge {
       (msg, level) => useConsoleStore.getState().push(msg, level)
     );
 
-    await this.client.bootstrap(bootstrapData);
+    const opened = await this.client.bootstrap(bootstrapData);
+    signal.throwIfAborted();
+    markPhase("scene", "done", opened.editor_startup_scene);
+    markPhase("frame", "active");
     useStreamProgressStore.getState().setProgress(this.client.progress);
     useEditorStore.setState({
       storageLabel: this.client.label,
@@ -166,13 +195,18 @@ export class EditorEngineBridge implements EngineBridge {
 
   private async pollShaderWatch(): Promise<void> {
     try {
-      const resp = await fetch("/api/shaders/watch", { credentials: "same-origin", cache: "no-store" });
+      const query = isNative ? "previous=" + encodeURIComponent(this.lastWatchFingerprint) : "summary=1";
+      const resp = await fetch("/api/shaders/watch?" + query, { credentials: "same-origin", cache: "no-store" });
       if (!resp.ok) return;
       const data = (await resp.json()) as {
         fingerprint: string;
+        project_revision: string;
         shaders: Array<{ uid: string; path: string; hash: string }>;
         wesl_hashes: Record<string, string>;
       };
+      if (useEditorStore.getState().playStatus === "editing" && await this.client?.syncRevision(data.project_revision)) {
+        useEditorStore.getState().syncFromBridge();
+      }
       if (!this.lastWatchFingerprint) {
         this.lastWatchFingerprint = data.fingerprint;
         this.lastWeslHashes = data.wesl_hashes ?? {};
@@ -231,13 +265,16 @@ export class EditorEngineBridge implements EngineBridge {
     await this.reqClient().saveFiles();
   }
 
+  readAssetDocument(uid: string) {
+    return this.reqClient().readDocument(uid);
+  }
+
+  queryAssets(folder: string, search?: string, kind?: string) {
+    return this.reqClient().catalog(folder, search, kind);
+  }
+
   async rescanProject(): Promise<void> {
     const client = this.reqClient();
-    if (isNative && this.getState().dirty) {
-      if (!window.confirm("重新扫描前需要保存未提交的更改，是否继续？")) return;
-      await client.saveFiles();
-      if (this.getState().dirty) throw new Error("还有新的修改，已取消重新扫描");
-    }
     await client.rescan();
     useStreamProgressStore.getState().setProgress(client.progress);
     useEditorStore.setState({
@@ -282,10 +319,15 @@ export class EditorEngineBridge implements EngineBridge {
     if (!engine) return false;
     if (isNative) {
       try {
+        this.client?.setShaderStatus({ message: "正在装入工程 Shader", failed: false });
         await engine.loadEditorShaders();
+        if (this.lifetime.signal.aborted) return false;
+        this.client?.setShaderStatus(null);
         useEditorStore.getState().refreshShaderSchemas();
         return true;
       } catch (err) {
+        if (this.lifetime.signal.aborted) return false;
+        this.client?.setShaderStatus({ message: "Shader 热更新失败", failed: true });
         useConsoleStore.getState().push("Shader 热更新失败，保留原程序 · " + String(err), "error");
         return false;
       }
@@ -301,14 +343,14 @@ export class EditorEngineBridge implements EngineBridge {
     const log = useConsoleStore.getState().push;
     const report = (message: string, retry = false) => {
       if (controller.signal.aborted) return;
-      useStreamProgressStore.setState({ shader: { message, failed: false } });
+      this.client?.setShaderStatus({ message, failed: false });
       if (retry) log(message, "warn");
     };
     try {
       const result = await loadProjectShaders(engine, controller.signal, report, this.pendingShaders);
       if (controller.signal.aborted) return false;
       useEditorStore.getState().refreshShaderSchemas();
-      useStreamProgressStore.setState({ shader: null });
+      this.client?.setShaderStatus(null);
       log(`工程 Shader 已装入 · 共 ${result.total} 个，编译 ${result.compiled} 个，下载 ${result.downloaded} 个`, "info");
       return true;
     } catch (err) {
@@ -317,7 +359,7 @@ export class EditorEngineBridge implements EngineBridge {
       const message = err instanceof DownloadError && err.status === 422
         ? "工程 Shader 编译失败" : "工程 Shader 加载失败";
       log(`${message}，保留当前渲染程序 · ${detail}`, "warn");
-      useStreamProgressStore.setState({ shader: { message, failed: true } });
+      this.client?.setShaderStatus({ message, failed: true });
       return false;
     }
   }
@@ -746,14 +788,8 @@ export class EditorEngineBridge implements EngineBridge {
     this.reqEngine().call("editor_move_entity", id, parent, index);
   }
 
-  async playStart(): Promise<void> {
-    const engine = this.reqEngine();
-    const resp = await fetch("/api/project/gameplay", {credentials: "same-origin",cache: "no-store"});
-    if (!resp.ok) throw new Error(await resp.text());
-    const { files: hotFiles } = await resp.json() as {files: Record<string,string>};
-    await engine.loadGameplay?.();
-    engine.input(JSON.stringify({ hot_files: hotFiles }));
-    engine.call("editor_play_start");
+  async playStart(signal: AbortSignal): Promise<void> {
+    await startPlaySession(this.reqEngine(), AbortSignal.any([signal, this.lifetime.signal]));
     this.client?.drainPendingDeps();
   }
 
@@ -828,7 +864,12 @@ export class EditorEngineBridge implements EngineBridge {
     engine.call("engine_profiler_hud");
     const bytes = engine.output();
     if (bytes.byteLength === 0) return null;
-    return decodeHudBinary(bytes);
+    const sample = decodeHudBinary(bytes);
+    // Reuse the viewport's existing HUD sample. No extra GPU queries.
+    if (sample?.valid && sample.drawCalls > 0 && useStreamProgressStore.getState().phases.frame?.status === "active") {
+      markPhase("frame", "done", "#" + sample.frameId);
+    }
+    return sample;
   }
 
   startLocalProfiler(categoryMaskLo: number, categoryMaskHi: number): number {
@@ -886,16 +927,20 @@ export class EditorEngineBridge implements EngineBridge {
     engine.call("editor_streaming_set_mode", cameraEnabled, loadAll, radiusScale);
   }
 
-  pinStreamingSection(sectionId: number, pin: boolean): void {
-    const engine = this.engine;
-    if (!engine) return;
-    engine.call("editor_streaming_pin_section", sectionId, pin);
+  requestStreaming(path: string, action: string): void {
+    this.engine?.call("editor_streaming_request", path, action);
   }
 
-  unloadStreamingSection(sectionId: number): void {
+  pinStreamingCell(cellId: number, pin: boolean): void {
     const engine = this.engine;
     if (!engine) return;
-    engine.call("editor_streaming_unload_section", sectionId);
+    engine.call("editor_streaming_pin_cell", cellId, pin);
+  }
+
+  unloadStreamingCell(cellId: number): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.call("editor_streaming_unload_cell", cellId);
   }
 
   setStreamingDataLayer(name: string, active: boolean): void {
