@@ -71,6 +71,12 @@ export class EditorEngineBridge implements EngineBridge {
   private readonly lifetime = new AbortController();
   private shaderLoad?: AbortController;
   private pendingShaders = new Map<string, Uint8Array>();
+  private shaderBaseReady = false;
+  private surfaces: string[] = [];
+  private inspected = new Map<string, number>();
+  private installed = new Set<string>();
+  private loading = new Map<string, AbortController>();
+  private failed = new Set<string>();
 
   get storageLabel(): string {
     return this.client?.label || "连接后端…";
@@ -159,7 +165,16 @@ export class EditorEngineBridge implements EngineBridge {
       engine,
       canvas,
       (streamProgress) => useStreamProgressStore.getState().setProgress(streamProgress),
-      (msg, level) => useConsoleStore.getState().push(msg, level)
+      (msg, level) => useConsoleStore.getState().push(msg, level),
+      progress => {
+        this.surfaces = progress.shader_uids ?? [];
+        if (isNative && progress.shader_base_ready && !this.shaderBaseReady) {
+          this.shaderBaseReady = true;
+          this.installed = new Set(this.getShaderSchemas().shaders.map(s => s.uid));
+          useEditorStore.getState().refreshShaderSchemas();
+        }
+        this.syncSurfaces();
+      }
     );
 
     const opened = await this.client.bootstrap(bootstrapData);
@@ -231,8 +246,10 @@ export class EditorEngineBridge implements EngineBridge {
         return changedFiles.some((f) => f === s.path || (dir && f.startsWith(dir)));
       });
       const targets = affected.length > 0 ? affected : data.shaders;
+      const active = this.activeSurfaces();
       for (const sh of targets) {
-        await this.compileSingleShader(sh.uid);
+        if (active.has(sh.uid)) await this.compileSingleShader(sh.uid);
+        else this.installed.delete(sh.uid);
       }
     } catch {
       // Ignore transient poll errors while server restarts.
@@ -243,6 +260,8 @@ export class EditorEngineBridge implements EngineBridge {
     this.lifetime.abort();
     this.shaderLoad?.abort();
     this.pendingShaders.clear();
+    for (const load of this.loading.values()) load.abort();
+    this.loading.clear();
     if (this.watchTimer) {
       window.clearInterval(this.watchTimer);
       this.watchTimer = undefined;
@@ -314,16 +333,78 @@ export class EditorEngineBridge implements EngineBridge {
     useConsoleStore.getState().push(`导出 ${target.toUpperCase()}${profLabel} 完成${location}`, "info");
   }
 
+  // The material inspector holds only its selected shader. Listing available
+  // programs must not compile them or keep the previous selection active.
+  retainSurfaceShader(uid: string) {
+    this.inspected.set(uid, (this.inspected.get(uid) ?? 0) + 1);
+    this.syncSurfaces();
+    return () => {
+      const refs = (this.inspected.get(uid) ?? 1) - 1;
+      if (refs) this.inspected.set(uid, refs);
+      else this.inspected.delete(uid);
+      this.syncSurfaces();
+    };
+  }
+
+  private activeSurfaces() {
+    return new Set([...this.surfaces, ...this.inspected.keys()]);
+  }
+
+  private syncSurfaces() {
+    if (!this.shaderBaseReady || this.lifetime.signal.aborted) return;
+    const active = this.activeSurfaces();
+    let changed = false;
+    for (const [uid, request] of this.loading) {
+      if (!active.has(uid)) {
+        request.abort();
+        this.loading.delete(uid);
+        changed = true;
+      }
+    }
+    for (const uid of this.failed) {
+      if (!active.has(uid)) {
+        this.failed.delete(uid);
+        changed = true;
+      }
+    }
+    for (const uid of active) {
+      if (this.installed.has(uid) || this.loading.has(uid) || this.failed.has(uid)) continue;
+      const request = new AbortController();
+      this.loading.set(uid, request);
+      changed = true;
+      void this.loadSingleShader(uid, request.signal).then(result => {
+        if (request.signal.aborted) return;
+        this.loading.delete(uid);
+        if (!result.ok) this.failed.add(uid);
+        this.reportSurfaces();
+      });
+    }
+    if (changed) this.reportSurfaces();
+  }
+
+  private reportSurfaces() {
+    this.client?.setShaderStatus(this.loading.size
+      ? { message: `正在加载材质 Shader · ${this.loading.size}`, failed: false }
+      : this.failed.size ? { message: `材质 Shader 加载失败 · ${this.failed.size}`, failed: true } : null);
+  }
+
   async compileProjectShaders(): Promise<boolean> {
     const engine = this.engine;
     if (!engine) return false;
+    this.shaderBaseReady = false;
+    for (const request of this.loading.values()) request.abort();
+    this.loading.clear();
+    this.failed.clear();
     if (isNative) {
       try {
         this.client?.setShaderStatus({ message: "正在装入工程 Shader", failed: false });
         await engine.loadEditorShaders();
         if (this.lifetime.signal.aborted) return false;
         this.client?.setShaderStatus(null);
+        this.shaderBaseReady = true;
+        this.installed = new Set(this.getShaderSchemas().shaders.map(s => s.uid));
         useEditorStore.getState().refreshShaderSchemas();
+        this.syncSurfaces();
         return true;
       } catch (err) {
         if (this.lifetime.signal.aborted) return false;
@@ -332,12 +413,6 @@ export class EditorEngineBridge implements EngineBridge {
         return false;
       }
     }
-    const state = this.getState();
-    const customShaders = (state.assets || []).filter(
-      (a) => a.kind === "ShaderLibrary" && !a.builtin
-    );
-    const hasMaterials = (state.assets || []).some((a) => a.kind === "Material" && !a.builtin);
-    if (customShaders.length === 0 && !hasMaterials && !this.shaderLoad) return false;
     this.shaderLoad?.abort();
     const controller = this.shaderLoad = new AbortController();
     const log = useConsoleStore.getState().push;
@@ -347,10 +422,15 @@ export class EditorEngineBridge implements EngineBridge {
       if (retry) log(message, "warn");
     };
     try {
-      const result = await loadProjectShaders(engine, controller.signal, report, this.pendingShaders);
+      const result = await loadProjectShaders(
+        engine, controller.signal, report, this.pendingShaders, undefined, [...this.activeSurfaces()],
+      );
       if (controller.signal.aborted) return false;
+      this.shaderBaseReady = true;
+      this.installed = new Set(result.installed);
       useEditorStore.getState().refreshShaderSchemas();
       this.client?.setShaderStatus(null);
+      this.syncSurfaces();
       log(`工程 Shader 已装入 · 共 ${result.total} 个，编译 ${result.compiled} 个，下载 ${result.downloaded} 个`, "info");
       return true;
     } catch (err) {
@@ -364,7 +444,11 @@ export class EditorEngineBridge implements EngineBridge {
     }
   }
 
-  async compileSingleShader(uid: string): Promise<SingleShaderCompileResult> {
+  compileSingleShader(uid: string): Promise<SingleShaderCompileResult> {
+    return this.loadSingleShader(uid, this.lifetime.signal);
+  }
+
+  private async loadSingleShader(uid: string, signal: AbortSignal): Promise<SingleShaderCompileResult> {
     const engine = this.reqEngine();
     const store = useEditorStore.getState();
     const log = useConsoleStore.getState().push;
@@ -374,10 +458,13 @@ export class EditorEngineBridge implements EngineBridge {
         await engine.patchEditorShader(uid);
       } else {
         const { compileMs, variants } = await loadProjectShaders(
-          engine, this.lifetime.signal, (msg, retry) => { if (retry) log(msg, "warn"); }, new Map(), uid,
+          engine, signal, (msg, retry) => { if (retry) log(msg, "warn"); }, new Map(), uid,
         );
         stats = { compileMs, variants };
       }
+      signal.throwIfAborted();
+      this.installed.add(uid);
+      this.failed.delete(uid);
       store.clearShaderError(uid);
       store.refreshShaderSchemas();
       log(`已增量热更新 Shader ${uid.slice(0, 8)}`, "info");
@@ -397,6 +484,7 @@ export class EditorEngineBridge implements EngineBridge {
       } catch {
         // Network and engine errors are plain text.
       }
+      if (signal.aborted) return { ok: false, uid, path, fallback, diagnostic };
       store.setShaderError({ uid, path, fallback, diagnostic, timestamp: Date.now() });
       log(`Shader 热更新失败 ${diagnostic.file}:${diagnostic.line}:${diagnostic.column} · ${diagnostic.message}`, "error");
       return { ok: false, uid, path, fallback, diagnostic };

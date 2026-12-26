@@ -54,6 +54,7 @@ export interface EngineBridge {
   queryAssets?(folder: string, search?: string, kind?: string): Promise<Record<string, number>>;
   downloadZip(): void;
   exportTarget(target: ExportPlatform, options?: ExportBuildOptions): Promise<void>;
+  retainSurfaceShader?(uid: string): () => void;
   compileProjectShaders(): Promise<boolean>;
   compileSingleShader(uid: string): Promise<SingleShaderCompileResult>;
   getShaderSchemas(): ShaderLibrarySchemaSnapshot;

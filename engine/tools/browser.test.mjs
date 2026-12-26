@@ -1377,15 +1377,23 @@ test("Shader downloads recover from interruptions without reloading successful o
   let server, browser;
   try {
     await copyFreshProject("examples/shader-material-v2-demo", project);
+    // Same source, different manifest, not referenced by the startup world.
+    const extra = "b2000002-0000-4000-8000-000000000077";
+    const material = "b2000003-0000-4000-8000-000000000077";
+    await writeFile(resolve(project, "assets/shaders/inspect_only.shader.toml"),
+      `uid = "${extra}"\nname = "InspectOnly"\nsource = "wind_foliage.wesl"\n`);
+    await writeFile(resolve(project, "assets/materials/inspect_only.material.toml"),
+      `schema_version = 2\nuid = "${material}"\nshader = "${extra}"\n`);
     server = await start(buildCli(), ["serve", "--project", project, "--port", "0", "--host", "127.0.0.1", "--read-only"]);
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
     const page = await browser.newPage({ viewport: { width: 760, height: 730 }, hasTouch: true });
     const requests = new Map();
-    let failed, manifestReads = 0, legacyPosts = 0;
+    let failed, manifestReads = 0, legacyPosts = 0, inspected = 0;
     const objects = "**/.falx/cache/shaders/web/*.fshader";
     page.on("request", r => {
       if (r.url().endsWith("/api/shaders/compile")) legacyPosts++;
-      if (r.url().endsWith("/api/shaders/manifest")) manifestReads++;
+      if (r.url().includes("/api/shaders/manifest?base=1")) manifestReads++;
+      if (r.url().includes("/api/shaders/manifest?uid=" + extra)) inspected++;
     });
     await page.route(objects, route => {
       const url = route.request().url();
@@ -1412,6 +1420,21 @@ test("Shader downloads recover from interruptions without reloading successful o
     await page.locator("#viewport-shader-status").waitFor({ state: "hidden" });
     assert.equal(requests.get(failed), 6);
     assert.equal(manifestReads, 3);
+    await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.assetsSettled === "true");
+    assert.equal(inspected, 0);
+    // Narrow layouts collapse the content browser. Restore the dock before
+    // checking that browsing does not request the inspection-only program.
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    if (await page.locator("#bottom-dock.collapsed").count()) {
+      await page.locator("#btn-bottom-collapse").click();
+    }
+    await page.locator('[data-folder="/assets/materials"]').click();
+    const card = page.locator('[data-package-path="/assets/materials/inspect_only"]');
+    await card.waitFor();
+    assert.equal(inspected, 0);
+    await card.dblclick();
+    await page.locator("#mat2-param-translucency").waitFor();
+    assert.equal(inspected, 1);
   } finally {
     await browser?.close();
     server?.process.kill();
@@ -1422,9 +1445,10 @@ test("Shader downloads recover from interruptions without reloading successful o
 test(
   "Shader & Material 2.0 demo: Auto-UI, incremental single-shader compile, .wesl error line reporting, ghost-texture cleanup, and GBuffer debug views",
   { timeout: 240000 },
-  async () => {
+  async t => {
     await mkdir("build/verification", { recursive: true });
     const root = await mkdtemp("build/verification/shader-v2-e2e-");
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
     const projectDir = resolve(root, "shader-material-v2-demo");
     await copyFreshProject("examples/shader-material-v2-demo", projectDir);
     const server = await start(buildCli(), ["serve", "--project", projectDir, "--port", "0", "--host", "127.0.0.1"]);
@@ -1442,8 +1466,21 @@ test(
         }
       });
       const el = selector => page.locator(selector);
+      const windUid = "b2000002-0000-4000-8000-000000000001";
+      const downloads = new Set();
+      const selections = [];
+      page.on("response", response => {
+        const { pathname, searchParams } = new URL(response.url());
+        if (!response.ok()) return;
+        if (pathname.endsWith(".fshader")) downloads.add(pathname);
+        if (pathname === "/api/shaders/manifest" &&
+            (searchParams.get("uid") === windUid ||
+              searchParams.get("include")?.split(",").includes(windUid))) {
+          selections.push(response);
+        }
+      });
       const shadersCompiled = page.waitForResponse(
-        r => r.url().endsWith("/api/shaders/manifest") && r.request().method() === "GET",
+        r => r.url().includes("/api/shaders/manifest?base=1") && r.request().method() === "GET",
         { timeout: 60000 }
       );
       await page.goto(base);
@@ -1466,6 +1503,12 @@ test(
         { timeout: 30000 }
       );
       await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+      // Three instances of the same active shader share a download before any
+      // material inspector is opened. A working Lit fallback alone is insufficient.
+      assert.equal(selections.length, 1, "expected a single scene request for WindFoliage");
+      const surface = (await selections[0].json()).shaders.find(s => s.uid === windUid);
+      assert.ok(surface && downloads.has(surface.url), "the active surface must be installed");
 
       // 1. Verify GBuffer / Material Debug View switcher changes rendered output cleanly.
       const litShot = await el("#viewport").screenshot({ path: resolve(root, "v2-lit.png") });
@@ -1524,7 +1567,6 @@ test(
       assert.deepEqual(cleanJson.removed, ["albedo_map"]);
 
       // 4. Test incremental single-shader hot reload & structured .wesl compile error line reporting.
-      const windUid = "b2000002-0000-4000-8000-000000000001";
       const windPath = resolve(projectDir, "assets/shaders/wind_foliage.wesl");
       const windOriginal = await readFile(windPath, "utf8");
       const okRes = await fetch(`${base}/api/shaders/compile-one?uid=${windUid}&target=web`, {

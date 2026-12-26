@@ -161,7 +161,8 @@ export class ProjectClient {
     private readonly engine: RuntimeHandle,
     private readonly canvas: HTMLCanvasElement,
     private readonly onProgress: (p: StreamProgress) => void,
-    private readonly onLog: (msg: string, level: "info" | "warn" | "error") => void
+    private readonly onLog: (msg: string, level: "info" | "warn" | "error") => void,
+    private readonly onSurfaces?: (progress: StreamProgress) => void,
   ) {
     engine.assetStream.report = (progress) => this.reportProgress(progress);
   }
@@ -182,6 +183,7 @@ export class ProjectClient {
       }
     }
     this.progress = progress;
+    if (progress.shader_uids) this.onSurfaces?.(progress);
     this.canvas.dataset.pendingAssets = String(progress.loading + progress.queued);
     this.canvas.dataset.assetsSettled = String(progress.settled && this.canvas.dataset.shaderState !== "pending");
     const now = performance.now();

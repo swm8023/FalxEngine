@@ -2094,6 +2094,36 @@ impl ProjectServer {
         }
     }
 
+    // Editors start with the engine paths and project variants of Lit/Unlit.
+    // Only include explicitly requested project programs, even when an unused
+    // shader would fail to compile. Export still uses the complete inventory.
+    fn editor_shader_requests(
+        &self,
+        registry: &falx_build::registry::AssetRegistry,
+        target: export::Target,
+        include: &str,
+    ) -> Result<(BTreeMap<String, Vec<u8>>, Vec<falx_shader_build::v2::ShaderCompileRequestV2>)> {
+        let (sources, mut requests) = project_assets::collect_project_shader_requests_v2(
+            &self.store, registry, target, None,
+        )?;
+        let mut paths = std::collections::BTreeSet::new();
+        for uid in include.split(',').filter(|id| !id.is_empty()) {
+            let uid = AssetUid::parse(uid)?;
+            if let Some(record) = registry.get(uid)
+                && record.kind == ResourceKind::ShaderLibrary
+            {
+                paths.insert(record.source_file.as_str());
+            }
+        }
+        requests.retain(|req| {
+            let path = req.manifest_path.as_str();
+            matches!(path, project_assets::LIT | project_assets::UNLIT)
+                || falx_shader_build::BUILTIN_SYSTEM_SHADERS.contains(&path)
+                || paths.contains(path)
+        });
+        Ok((sources, requests))
+    }
+
     fn api_shader_manifest(&self, query: Option<&str>) -> HttpResponse {
         // Concurrent page opens share the just-cooked objects. Do not hold the
         // project lock across scans, compilation, compression or downloads.
@@ -2116,9 +2146,14 @@ impl ProjectServer {
                 Some(inputs) => inputs,
                 None => {
                     let registry = self.state.read().unwrap().registry.clone();
-                    project_assets::collect_project_shader_requests_v2(
-                        &self.store, &registry, export::Target::Web, None,
-                    )?
+                    if params.get("base").is_some_and(|v| v == "1") {
+                        let include = params.get("include").map_or("", String::as_str);
+                        self.editor_shader_requests(&registry, export::Target::Web, include)?
+                    } else {
+                        project_assets::collect_project_shader_requests_v2(
+                            &self.store, &registry, export::Target::Web, None,
+                        )?
+                    }
                 }
             };
             let cooked = crate::shader_cook::cook(
@@ -2186,14 +2221,19 @@ impl ProjectServer {
             _ => return HttpResponse::text(400, "unknown shader target"),
         };
         let registry = self.state.read().unwrap().registry.clone();
-        match project_assets::project_shader_library_v2_from_store(
-            &self.workspace_root,
-            &self.store,
-            &registry,
-            target,
-            None,
-        )
-        .and_then(|lib| {
+        let library = if params.get("base").is_some_and(|v| v == "1") {
+            self.editor_shader_requests(&registry, target, "").and_then(|(sources, requests)| {
+                let cooked = crate::shader_cook::cook(
+                    &self.workspace_root, &self.store, &sources, &requests, target.shader_target(),
+                )?;
+                crate::shader_cook::combine(cooked, true)
+            })
+        } else {
+            project_assets::project_shader_library_v2_from_store(
+                &self.workspace_root, &self.store, &registry, target, None,
+            )
+        };
+        match library.and_then(|lib| {
             let bytes = lib.encode()?;
             if name == "web" {
                 Ok(bytes)
@@ -3156,6 +3196,14 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
         assert_eq!(patch.shaders[0].uid, shader_uid);
         assert!(patch.ui_schemas.as_ref().is_some_and(|u| u.len() == 1));
         let query = format!("uid={}", shader_uid.to_canonical());
+        let base = srv.api_shader_manifest(Some("base=1"));
+        assert_eq!(base.status, 200);
+        let inventory: serde_json::Value = serde_json::from_slice(&base.body).unwrap();
+        let custom = shader_uid.to_canonical();
+        assert!(!inventory["shaders"].as_array().unwrap().iter().any(|s| s["uid"] == custom));
+        let selected = srv.api_shader_manifest(Some(&format!("base=1&include={custom}")));
+        let inventory: serde_json::Value = serde_json::from_slice(&selected.body).unwrap();
+        assert!(inventory["shaders"].as_array().unwrap().iter().any(|s| s["uid"] == custom));
         let one_web = srv.api_shader_manifest(Some(&query));
         assert_eq!(one_web.status, 200);
         let one_web: serde_json::Value = serde_json::from_slice(&one_web.body).unwrap();
@@ -3185,6 +3233,8 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
         let w2: serde_json::Value =
             serde_json::from_slice(&srv.api_watch_shaders(None).body).unwrap();
         assert_ne!(fp1, w2["fingerprint"].as_str().unwrap());
+        // The broken surface is unrelated to opening a different scene.
+        assert_eq!(srv.api_shader_manifest(Some("base=1")).status, 200);
         let failed = srv.api_shader_manifest(Some(&query));
         assert_eq!(failed.status, 422);
         let failed: serde_json::Value = serde_json::from_slice(&failed.body).unwrap();

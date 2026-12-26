@@ -47,11 +47,14 @@ export async function loadProjectShaders(
   // Only uncommitted parts of the current load survive a manual retry.
   pending: Map<string, Uint8Array>,
   uid?: string,
+  include: string[] = [],
 ) {
   const retry = (name: string) => (count: number, error: Error) =>
     report(`${name} 下载重试 ${count}/3 · ${error.message}`, true);
   report("正在检查工程 Shader…");
-  const path = "/api/shaders/manifest" + (uid ? "?uid=" + encodeURIComponent(uid) : "");
+  const query = new URLSearchParams(uid ? { uid } : { base: "1" });
+  if (!uid && include.length) query.set("include", include.join(","));
+  const path = "/api/shaders/manifest?" + query;
   const { shaders, compiled, elapsed_ms } = await download<Manifest>(path,
     r => r.json(), { signal, onRetry: retry("Shader 清单") });
   signal.throwIfAborted();
@@ -103,5 +106,5 @@ export async function loadProjectShaders(
     engine.call("editor_load_shader_set");
   }
   pending.clear();
-  return { compiled, downloaded: queue.length, total: shaders.length, compileMs: elapsed_ms, variants: shaders[0].variants };
+  return { compiled, installed: shaders.map(s => s.uid), downloaded: queue.length, total: shaders.length, compileMs: elapsed_ms, variants: shaders[0].variants };
 }

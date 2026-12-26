@@ -649,6 +649,8 @@ export interface TextureInspection {
 }
 
 export interface StreamProgress {
+  shader_uids?: string[];
+  shader_base_ready?: boolean;
   queued: number;
   loading: number;
   loaded: number;

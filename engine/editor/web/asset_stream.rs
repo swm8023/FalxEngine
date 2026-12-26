@@ -22,6 +22,8 @@ struct Preview {
 pub struct EditorStream {
     platform: &'static str,
     stream: AsyncAssetStreamer,
+    material_revision: Option<u64>,
+    surfaces: std::collections::BTreeSet<AssetUid>,
 
     previews: HashMap<Key, Preview>,
     // A reimport replaces a single ticket without invalidating unrelated reads.
@@ -39,6 +41,8 @@ impl EditorStream {
         Self {
             platform,
             stream: AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight }),
+            material_revision: None,
+            surfaces: Default::default(),
 
             previews: HashMap::new(),
             tickets: HashMap::new(),
@@ -119,12 +123,34 @@ impl EditorStream {
         for (uid, kind) in evictions {
             rt::evict_gpu_asset(uid, kind);
         }
-        changed
+        changed || rt::with(|s| self.material_revision != Some(s.app.lifecycle.material_revision()))
     }
 
     pub fn status(&mut self) -> Value {
         let p = self.stream.progress();
-        json!({"queued": p.queued, "loading": p.loading, "loaded": p.loaded,
+        // Mesh preparation holds CPU leases on the resolved material. Its
+        // geometry and textures have the GPU leases. Ignore cached but unused
+        // materials, and report warm re-entry even if it has no network I/O.
+        rt::with(|s| {
+            let revision = Some(s.app.lifecycle.material_revision());
+            if self.material_revision == revision {
+                return;
+            }
+            self.material_revision = revision;
+            let uids = &mut self.surfaces;
+            uids.clear();
+            for entry in s.app.lifecycle.entries() {
+                if entry.kind == ResourceKind::Material && entry.ref_count > 0
+                    && let Some((_, mat)) = s.app.assets.get_material_by_uid(entry.uid)
+                {
+                    uids.insert(mat.shader_uid);
+                }
+            }
+            use falx_runtime::fileloader::uid::builtin_uids;
+            uids.remove(&builtin_uids::lit_shader());
+            uids.remove(&builtin_uids::unlit_shader());
+        });
+        json!({"shader_uids": self.surfaces, "queued": p.queued, "loading": p.loading, "loaded": p.loaded,
                "gpu_ready": p.gpu_ready, "failed": p.failed,
                "required_failed": p.required_failed,
                "settled": p.is_settled(), "warning": self.warning.take()})
@@ -174,6 +200,7 @@ impl EditorStream {
             self.stream.forget(uid);
         } else {
             self.stream.reset();
+            self.material_revision = None;
             self.warning = None;
         }
     }
@@ -410,6 +437,32 @@ mod web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_material_requests_its_surface_with_a_cpu_lease_and_on_warm_reentry() {
+        use falx_runtime::fileloader::material_v2::ResolvedMaterialV2;
+        let uid = AssetUid::deterministic("test", "shader-material");
+        let surface = AssetUid::deterministic("test", "shader");
+        let mut stream = EditorStream::new("web", 4);
+        let lease = rt::with(|s| {
+            let mut mat = ResolvedMaterialV2::default_standard_lit();
+            mat.shader_uid = surface;
+            s.app.assets.upsert_material(uid, std::sync::Arc::new(mat));
+            s.app.lifecycle.on_cpu_ready(uid, ResourceKind::Material, 1, 128);
+            s.app.lifecycle.acquire_cpu_lease(uid, ResourceKind::Material, 0, false)
+        });
+        assert_eq!(stream.status()["shader_uids"], json!([surface]));
+        rt::with(|s| s.app.lifecycle.release_lease(lease));
+        assert!(stream.pump_play_scene());
+        assert_eq!(stream.status()["shader_uids"], json!([]));
+        let lease = rt::with(|s| {
+            s.app.lifecycle.acquire_cpu_lease(uid, ResourceKind::Material, 0, false)
+        });
+        assert!(stream.pump_play_scene());
+        assert!(stream.take_reads().is_empty());
+        assert_eq!(stream.status()["shader_uids"], json!([surface]));
+        rt::with(|s| s.app.lifecycle.release_lease(lease));
+    }
 
     #[test]
     fn late_result_cannot_replace_a_reimported_asset() {

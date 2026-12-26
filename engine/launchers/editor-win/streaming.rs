@@ -89,7 +89,9 @@ impl Streaming {
         !self.pending.is_empty()
     }
     pub fn status(&mut self) -> Value {
-        self.assets.status()
+        let mut progress = self.assets.status();
+        progress["shader_base_ready"] = json!(self.library_ready && self.latest_library.is_none());
+        progress
     }
 
     fn submit(&mut self, job: Work) {
@@ -188,14 +190,18 @@ impl Streaming {
                     return;
                 }
                 self.latest_library = None;
-                let installed = library.map(|lib| {
+                let installed = library.and_then(|lib| {
                     // SAFETY: Project::fetch_library checks the pinned builder, project,
                     // target and signed shader bytes before the session sees this library.
                     unsafe {
-                        rt::install_native_library(lib);
+                        if self.library_ready {
+                            rt::patch_native_library(lib).map_err(|e| e.0)?;
+                        } else {
+                            rt::install_native_library(lib);
+                        }
                     }
                     self.library_ready = true;
-                    packet(json!(0), &[])
+                    Ok(packet(json!(0), &[]))
                 });
                 if id == 0 {
                     if let Err(e) = installed {

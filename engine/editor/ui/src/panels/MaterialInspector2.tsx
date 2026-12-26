@@ -104,6 +104,17 @@ export const MaterialInspector2: React.FC<{
   const pushLog = useConsoleStore((s) => s.push);
   const [inspection, setInspection] = useState<MaterialInspectionV2 | null>(null);
   const [readyUid, setReadyUid] = useState("");
+  const shaderUid = inspection?.resolved.shader_uid;
+  useEffect(() => {
+    if (shaderUid) return bridge?.retainSurfaceShader?.(shaderUid);
+  }, [bridge, shaderUid]);
+  useEffect(() => {
+    let current = true;
+    void bridge?.queryAssets?.("/assets", "", "ShaderLibrary")
+      .then(() => { if (current) syncFromBridge(); })
+      .catch(err => { if (current) pushLog(err.message, "error"); });
+    return () => { current = false; };
+  }, [bridge, pushLog, syncFromBridge]);
   useEffect(() => {
     if (!bridge) return;
     let current = true;

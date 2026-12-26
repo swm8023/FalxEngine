@@ -173,7 +173,8 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
         const warmed = String(value.psoWarm);
         if (canvas.dataset.psoWarm !== warmed) canvas.dataset.psoWarm = warmed;
         const progress = value.progress;
-        const key = [progress.loaded, progress.failed, progress.loading, progress.queued].join("/");
+        const key = [progress.loaded, progress.failed, progress.loading, progress.queued,
+          progress.shader_base_ready, ...(progress.shader_uids ?? [])].join("/");
         if (key !== lastProgress || progress.warning) {
           lastProgress = key;
           snapshot = undefined;

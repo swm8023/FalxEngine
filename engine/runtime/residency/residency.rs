@@ -34,6 +34,7 @@ pub struct AssetLifecycleManager {
     active_leases: HashMap<u64, LeaseOwner>,
     groups: HashMap<String, ActiveAssetGroup>,
     next_lease_id: u64,
+    material_revision: u64,
     current_frame: u64,
     pending_actions: Vec<LifecycleAction>,
 }
@@ -44,6 +45,12 @@ impl AssetLifecycleManager {
             budget,
             ..Default::default()
         }
+    }
+
+    /// Allows shader consumers to observe changes even when the material is
+    /// already in the CPU cache and no new file read is scheduled.
+    pub fn material_revision(&self) -> u64 {
+        self.material_revision
     }
 
     pub fn current_frame(&self) -> u64 {
@@ -135,6 +142,9 @@ impl AssetLifecycleManager {
         );
         let now = self.current_frame;
         let is_builtin = builtin_uids::is_builtin(uid);
+        if kind == ResourceKind::Material && self.entry(uid, kind).is_none_or(|e| e.ref_count == 0) {
+            self.material_revision = self.material_revision.wrapping_add(1);
+        }
         let entry = self.ensure_entry(uid, kind);
         entry.ref_count = entry.ref_count.saturating_add(1);
         entry.last_active_frame = now;
@@ -240,6 +250,9 @@ impl AssetLifecycleManager {
             return;
         };
         entry.ref_count = entry.ref_count.saturating_sub(1);
+        if kind == ResourceKind::Material && entry.ref_count == 0 {
+            self.material_revision = self.material_revision.wrapping_add(1);
+        }
         entry.gpu_refs -= u32::from(gpu);
         entry.required_refs -= u32::from(required);
         entry.required = entry.required_refs != 0;
@@ -455,6 +468,11 @@ impl AssetLifecycleManager {
         version: u64,
         cpu_bytes: u64,
     ) {
+        if kind == ResourceKind::Material && self.entry(uid, kind).is_some_and(|e| {
+            e.ref_count > 0 && !matches!(e.state, AssetResidencyState::CpuReady { version: v } if v == version)
+        }) {
+            self.material_revision = self.material_revision.wrapping_add(1);
+        }
         let now = self.current_frame;
         let entry = self.ensure_entry(uid, kind);
         if !matches!(entry.state, AssetResidencyState::CpuReady { version: cv } if cv == version) {

@@ -288,7 +288,7 @@ impl Project {
         let bytes = self
             .client
             .post(format!(
-                "{}/api/shaders/compile?target={}",
+                "{}/api/shaders/compile?target={}&base=1",
                 self.origin, self.target
             ))
             .header("Origin", &self.origin)
