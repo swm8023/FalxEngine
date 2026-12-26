@@ -2,7 +2,7 @@
 //! shared by all Falx authoring TOML assets and `.meta` sidecars.
 
 use falx_runtime::{
-    ecs::document::prune_serde_defaults,
+    fileloader::ecs_asset::prune_serde_defaults,
     foundation::{Error, Result},
 };
 use serde::{Serialize, de::DeserializeOwned};

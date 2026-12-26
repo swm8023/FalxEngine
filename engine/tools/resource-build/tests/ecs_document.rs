@@ -108,7 +108,7 @@ fn shipped_assets_load_and_cook() {
 }
 #[test]
 fn preserve_sparse_material_slots_and_refuse_unknown_nested_ui_fields() {
-    use falx_runtime::{ecs::fields::MeshRendererSpec, fileloader::uid::AssetUid};
+    use falx_runtime::{fileloader::uid::AssetUid, scene::components::MeshRendererSpec};
     let mut doc = SceneToml::parse("mesh.scene.toml", SCENE.as_bytes()).unwrap();
     let mesh = AssetUid::deterministic("test", "mesh");
     let mat = AssetUid::deterministic("test", "mat");
@@ -151,7 +151,7 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
             cooked::{CookedPixelFormat, SamplerConfig, TrackProperty, WrapMode},
             material_v2::{MaterialSamplerDesc, ParamValue},
             uid::{AssetUid, ResourceKind},
-            world_streaming::{SpatialAxes, StreamingBucketConfig, WorldPartitionSettings},
+            world_format::{SpatialAxes, StreamingBucketConfig, WorldPartitionSettings},
         },
         render::{LightingPath, PostProcessSettings},
     };

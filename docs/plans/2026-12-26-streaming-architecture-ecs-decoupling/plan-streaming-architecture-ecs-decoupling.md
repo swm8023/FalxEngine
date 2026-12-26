@@ -92,10 +92,10 @@
 
 **Acceptance:** `world_partition.rs` is deleted and replaced by 4 single-responsibility files in `partition/`; `collect.rs` classifies entities strictly by explicit `falx.section_box` domains (`Persistent` / `AutoPartition` / `Manual` + `always_loaded`) and `falx.load_mode = AlwaysResident` with zero component-type guessing (`Camera`/`Light`/`UI`/`Behaviors` in `Streaming` domain partition spatially by `lod_range` or `light.range`); `falx.level_ref` expands recursively with cycle checks and inherits Main Level's `Persistent Section` lighting; `groups.rs` validates multi-level `falx.lod` `represents_group`/`parent_group` chains and rejects cycles/orphans/duplicates.
 
-- [ ] **Step 1:** Write focused RED tests in `partition/partition.rs` asserting: (a) local point light, behavior script, and local UI under `Streaming` domain go into spatial `Section Box` rather than `Section 0`; (b) any entity under `Persistent` domain or `Manual always_loaded = true` box enters resident loading; (c) lightless `falx.level_ref` SubLevel expands cleanly into `Section Box`es while Main Level `Persistent` light stays in `Section 0`; (d) two-level `falx.lod` HLOD chain (`fine -> HLOD0 -> HLOD1`) validates and produces linked `GroupDesc` entries while cyclic/orphan/duplicate groups fail validation.
-- [ ] **Step 2:** Implement `partition/{collect,bucketing,groups,partition}.rs`, wire `resource_build.rs`, `cook.rs`, `pak.rs`, and `project.rs` to the new module paths, and delete `world_partition.rs`.
-- [ ] **Step 3:** Verify with `cargo test --release --locked -p falx-build` (all unit & integration tests pass).
-- [ ] **Step 4:** Run `git-workflow` `checkpoint` for Task 5.
+- [x] **Step 1:** Write focused RED tests in `partition/partition.rs` asserting: (a) local point light, behavior script, and local UI under `Streaming` domain go into spatial `Section Box` rather than `Section 0`; (b) any entity under `Persistent` domain or `Manual always_loaded = true` box enters resident loading; (c) lightless `falx.level_ref` SubLevel expands cleanly into `Section Box`es while Main Level `Persistent` light stays in `Section 0`; (d) two-level `falx.lod` HLOD chain (`fine -> HLOD0 -> HLOD1`) validates and produces linked `GroupDesc` entries while cyclic/orphan/duplicate groups fail validation.
+- [x] **Step 2:** Implement `partition/{collect,bucketing,groups,partition}.rs`, wire `resource_build.rs`, `cook.rs`, `pak.rs`, and `project.rs` to the new module paths, and delete `world_partition.rs`.
+- [x] **Step 3:** Verify with `cargo test --release --locked -p falx-build` (all unit & integration tests pass).
+- [x] **Step 4:** Run `git-workflow` `checkpoint` for Task 5.
 
 ---
 

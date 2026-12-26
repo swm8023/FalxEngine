@@ -1,6 +1,6 @@
 pub use crate::legacy_v1_toml::MaterialToml;
 use falx_runtime::render::{LightingPath, PostProcessSettings};
-use falx_runtime::scene::AssetBudgetConfig;
+use falx_runtime::residency::AssetBudgetConfig;
 use falx_runtime::{
     fileloader::{
         cooked::{
@@ -233,7 +233,7 @@ impl RenderSettings {
         self.post_process.validate()?;
         let mut table: toml::Table =
             toml::from_slice(bytes).map_err(|e| Error(format!("settings/render.toml: {e}")))?;
-        let pruned = falx_runtime::ecs::document::prune_serde_defaults(&self.post_process, &[])
+        let pruned = falx_runtime::fileloader::ecs_asset::prune_serde_defaults(&self.post_process, &[])
             .map_err(|e| Error(format!("serialize post_process: {e}")))?;
         let pp_table = crate::compact_toml::json_to_toml_table(&pruned)
             .map_err(|e| Error(format!("serialize post_process: {e}")))?;
@@ -331,15 +331,13 @@ impl AnimationToml {
     }
 }
 
-use falx_runtime::ecs::fields::{
-    Binding, DisplayName, Hierarchy, Pose, Behaviors, UiDocument, Visible,
+pub use falx_runtime::fileloader::ecs_asset::{Document, Record};
+use falx_runtime::scene::components::{
+    Behaviors, Binding, DisplayName, Hierarchy, Pose, UiDocument, Visible,
 };
-pub use falx_runtime::ecs::{
-    document::{Document, Record},
-    fields::{
-        AnimatorSpec as AnimatorToml, CameraSpec as CameraToml, EnvironmentSpec as EnvironmentToml,
-        LightSpec as LightToml, MeshRendererSpec as MeshRendererToml,
-    },
+pub use falx_runtime::scene::components::{
+    AnimatorSpec as AnimatorToml, CameraSpec as CameraToml, EnvironmentSpec as EnvironmentToml,
+    LightSpec as LightToml, MeshRendererSpec as MeshRendererToml,
 };
 
 /// Creation defaults only. Extra registered components live in the world and never pass through a template.
