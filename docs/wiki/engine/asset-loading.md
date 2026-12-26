@@ -307,19 +307,25 @@ Web 首次 GPU 提交在 1.19–1.29 秒，当前帧所需图形管线全部就�
 
 ## 多平台处理策略
 
-### 1. 按平台分离的纹理格式规则与硬件回退
+### 1. 各平台的贴图格式、尺寸与硬件回退
 
-编辑器与 [DiskCooker](../../../engine/tools/resource-build/cook.rs) 共用 [texture-defaults.json](../../../engine/tools/resource-build/texture-defaults.json) 预设。`.meta` 只持久化资产语义类别 `texture_type`，默认省略 `[texture.platforms.<p>]` 表，绝不把默认格式回写进 `.meta`；仅当需要为单一平台强制指定格式（如显式覆写 `rgba8_unorm`）时，才写入对应平台表，且仅使该平台的磁盘缓存失效。配置文件按线性变体记录基础格式，[TextureMeta::default_format](../../../engine/tools/resource-build/meta.rs) 会结合有效 `color_space` 自动对齐为下表所示的最终 Linear 或 sRGB 像素格式。
+编辑器与 [DiskCooker](../../../engine/tools/resource-build/cook.rs) 共用 [texture-defaults.json](../../../engine/tools/resource-build/texture-defaults.json) 预设。「项目设置 → 贴图压缩」按 PC、Web、Android 分开设置 Auto 最长边、各类型的最低 PSNR 和默认格式。项目覆写保存在 `settings/textures.json`，未配置的项继承引擎预设。下表中的 PSNR 依次为 PC、Web、Android 的门槛。
 
-| 贴图类型（`texture_type`） | 色彩空间 | 默认 Mips | 默认最大尺寸 | PC（DX12 / Vulkan）默认 | Web（WebGPU）默认 | Android（Vulkan）默认 |
+| 贴图类型（`texture_type`） | 色彩空间 | 默认 Mips | 最低 PSNR（dB） | PC（DX12 / Vulkan）默认 | Web（WebGPU）默认 | Android（Vulkan）默认 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `color`（颜色 / 反照率） | sRGB | 开 | `2048` | `bc7_rgba_unorm_srgb` | `bc3_rgba_unorm_srgb` | `astc4x4_unorm_srgb` |
-| `normal`（法线） | Linear | 开 | `2048` | `bc5_rg_unorm` | `bc5_rg_unorm` | `astc4x4_unorm` |
-| `masks`（金属度/粗糙度/遮蔽） | Linear | 开 | `2048` | `bc7_rgba_unorm` | `bc3_rgba_unorm` | `astc4x4_unorm` |
-| `grayscale` / `height`（灰度/高度） | Linear | 开 | `2048` | `bc4_r_unorm` | `bc4_r_unorm` | `astc4x4_unorm` |
-| `lightmap`（烘焙光照图） | Linear | 关 | `4096` | `rgba8_unorm` | `rgba8_unorm` | `astc4x4_unorm` |
-| `ui`（界面贴图） | sRGB | 关 | `2048` | `rgba8_unorm_srgb` | `rgba8_unorm_srgb` | `rgba8_unorm_srgb` |
-| 高度转细节（`packed_detail`） | Linear | 依配置 | 依配置 | `rgba8_unorm` | `rgba8_unorm` | `astc4x4_unorm` |
+| `color`（颜色 / 反照率） | sRGB | 开 | 42 / 38 / 36 | `bc7_rgba_unorm_srgb` | `bc3_rgba_unorm_srgb` | `astc4x4_unorm_srgb` |
+| `normal`（法线） | Linear | 开 | 44 / 40 / 38 | `bc5_rg_unorm` | `bc5_rg_unorm` | `astc4x4_unorm` |
+| `masks`（金属度/粗糙度/遮蔽） | Linear | 开 | 44 / 40 / 38 | `bc7_rgba_unorm` | `bc3_rgba_unorm` | `astc4x4_unorm` |
+| `grayscale`（灰度） | Linear | 开 | 43 / 39 / 37 | `bc4_r_unorm` | `bc4_r_unorm` | `astc4x4_unorm` |
+| `height`（高度） | Linear | 开 | 46 / 42 / 40 | `bc4_r_unorm` | `bc4_r_unorm` | `astc4x4_unorm` |
+| `lightmap`（烘焙光照图） | Linear | 关 | 44 / 40 / 38 | `rgba8_unorm` | `rgba8_unorm` | `astc4x4_unorm` |
+| `ui`（界面贴图） | sRGB | 关 | 48 / 45 / 44 | `rgba8_unorm_srgb` | `rgba8_unorm_srgb` | `rgba8_unorm_srgb` |
+| 高度转细节（`packed_detail`） | Linear | 依配置 | 46 / 42 / 40 | `rgba8_unorm` | `rgba8_unorm` | `astc4x4_unorm` |
+| `custom`（自定义） | 依配置 | 依配置 | 44 / 40 / 38 | 逐图指定 | 逐图指定 | 逐图指定 |
+
+新贴图默认使用 Auto。PC 最长边上限为 2048，Web 和 Android 为 1024。编辑器显示当前查看平台的实际 Cook 尺寸。单张贴图优先取 `[texture.platforms.<p>]`，其次取通用的 `[texture]`。未填 `max_size` 时继承，指定数字时跳过自动选档，`0` 表示不限。平台可用 `auto_size = true` 单独恢复 Auto。格式和尺寸独立继承。已有显式设置继续生效。
+
+[自动选档](../../../engine/tools/resource-build/texture_auto_size.rs) 先限制最长边，按块对齐，用目标平台的实际格式编码和解码作为基准。随后按 2 的幂逐档降低最长边，最低尝试 64 像素。候选结果解码后按像素中心双线性采样回基准尺寸，各通道 PSNR 都达标才继续。仅统计发生变化的像素时，均方根误差最多为全图容许值的两倍，避免大块纯色掩盖小面积发光或遮罩细节。已选择的尺寸用于生成后续 Mip 层，结果随有效规则缓存，不改原图。最终整份 `.fcook` 尝试用 Zstd 无损压缩，包含封装头后确实变小才采用。
 
 为保证跨 GPU 架构兼容，管线额外处理两项边界条件：
 

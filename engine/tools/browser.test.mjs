@@ -600,16 +600,40 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     await page.waitForFunction(() => /bc3_rgba_unorm_srgb.*平台默认/i.test(document.querySelector("#tex-stats")?.textContent || ""), undefined, { timeout: 15000 });
     assert.match(await page.locator("#tm-rule-source").textContent(), /平台默认/);
     assert.equal(await page.locator("#tm-type").inputValue(), "color");
+    assert.equal(await page.locator("#tm-effective-max").textContent(), "Auto · 32×32");
+    assert.match(await page.locator("#tm-auto-target").textContent(), /1024 px.*38 dB/);
+
+    // A platform can override only size, keeping its inherited format and other targets intact.
+    const webMax = page.locator("#tm-web-max");
+    await page.locator("#tm-max").fill("768");
+    assert.match(await webMax.getAttribute("placeholder"), /768/);
+    await page.locator("#tm-web-auto").click();
+    assert.match(await webMax.getAttribute("placeholder"), /Auto/);
+    await webMax.fill("-1");
+    assert.ok(await page.locator("#tm-apply").isDisabled());
+    await webMax.fill("0");
+    assert.ok(await page.locator("#tm-apply").isEnabled());
+    await webMax.fill("16");
+    await page.locator("#tm-apply").click();
+    await page.waitForFunction(() => document.querySelector("#tm-effective-max")?.textContent === "16 px");
+    assert.match(await page.locator("#tex-stats").textContent(), /16×16.*bc3_rgba_unorm_srgb.*显式覆写/i);
+    const sizeMeta = await readFile(importedMetaPath, "utf8");
+    assert.match(sizeMeta, /\[texture\.platforms\]\s+web = \{ max_size = 16 \}/);
+    assert.doesNotMatch(sizeMeta, /\b(format|pc|android)\s*=/);
 
     // Verify TextureType inheritance (Normal -> Web Default BC5, PC inherits BC5) and Custom freeze
     await page.locator("#tm-type").selectOption("normal");
     assert.match(await page.locator("#tm-web option:checked").textContent(), /Default.*BC5/);
     await page.locator("#tm-web").selectOption("rgba8_unorm");
+    assert.equal(await webMax.inputValue(), "16");
+    await webMax.fill("");
+    assert.equal(await page.locator("#tm-web").inputValue(), "rgba8_unorm");
     await page.locator("#tm-apply").click();
     await page.waitForFunction(() => /rgba8_unorm.*显式覆写/i.test(document.querySelector("#tex-stats")?.textContent || ""), undefined, { timeout: 15000 });
     assert.equal(await page.locator("#tm-pc").inputValue(), "");
     assert.equal(await page.locator("#tm-web").inputValue(), "rgba8_unorm");
     assert.match(await readFile(importedMetaPath, "utf8"), /rgba8_unorm/);
+    assert.equal(await page.locator("#tm-effective-max").textContent(), "768 px");
 
     await page.locator("#tex-platform").selectOption("pc");
     await page.waitForFunction(() => /bc5_rg_unorm.*平台默认/i.test(document.querySelector("#tex-stats")?.textContent || ""), undefined, { timeout: 15000 });
@@ -618,12 +642,32 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     await page.locator("#tm-reset").click();
     await page.locator("#tm-apply").click();
     await page.waitForFunction(() => /bc7_rgba_unorm_srgb.*平台默认/i.test(document.querySelector("#tex-stats")?.textContent || ""), undefined, { timeout: 15000 });
-    assert.doesNotMatch(await readFile(importedMetaPath, "utf8"), /\[texture\.platforms/);
+    assert.doesNotMatch(await readFile(importedMetaPath, "utf8"), /\[texture\.platforms|max_size/);
+    assert.equal(await page.locator("#tm-effective-max").textContent(), "Auto · 32×32");
 
     await page.locator("#tex-platform").selectOption("web");
     await page.waitForFunction(() => /bc3_rgba_unorm_srgb.*平台默认/i.test(document.querySelector("#tex-stats")?.textContent || ""), undefined, { timeout: 15000 });
     await page.locator("#tex-channel").selectOption("r");
     await page.locator("#tex-channel").selectOption("rgba");
+
+    // Persist a partial project policy and restore the defaults for the rest of the test.
+    await page.click("#menu-settings-btn");
+    await page.click("#texture-settings");
+    await page.selectOption("#tc-max", "512");
+    await page.fill("#tc-db-color", "43");
+    await page.selectOption("#tc-format-color", "rgba8_unorm");
+    await page.click("#tc-save");
+    await page.waitForFunction(() => document.querySelector("#texture-settings-panel [role=status]")?.textContent.includes("已保存"));
+    const compressionPath = resolve(projectDir, "settings/textures.json");
+    assert.deepEqual(JSON.parse(await readFile(compressionPath, "utf8")), {
+      web: { max_size: 512, psnr_db: { color: 43 }, formats: { color: "rgba8_unorm" } },
+    });
+    await page.waitForFunction(() => /rgba8_unorm_srgb/.test(document.querySelector("#tex-stats")?.textContent || ""));
+    await page.click("#tc-reset");
+    await page.click("#tc-save");
+    await page.waitForFunction(() => /bc3_rgba_unorm_srgb/.test(document.querySelector("#tex-stats")?.textContent || ""));
+    assert.deepEqual(JSON.parse(await readFile(compressionPath, "utf8")), {});
+    await page.locator('.rail-btn[data-panel="inspector"]').click();
 
     // The model stays compact, but its children remain searchable when collapsed.
     const pavilion = page.locator('[data-package-path="/assets/models/pavilion"]');

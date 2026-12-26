@@ -126,6 +126,7 @@ export interface EngineBridge {
   moveAsset(uid: string, newRelPath: string): Promise<string>;
   deleteAsset(uid: string, force: boolean): Promise<string[]>;
   readProjectFile(relPath: string): Uint8Array | null;
+  saveTextureSettings(content: string): Promise<void>;
 
   getMaterial(uid: string): MaterialTomlV2;
   inspectMaterial(uid: string): MaterialInspectionV2;

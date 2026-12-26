@@ -602,6 +602,7 @@ export interface ShaderInspectionPayload extends ShaderEntrySchema {
 }
 
 export interface TextureMetaPlatform {
+  auto_size?: boolean;
   format?: string;
   max_size?: number;
 }

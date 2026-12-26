@@ -1,12 +1,17 @@
 {
+  "auto_size": {
+    "pc":      {"max_size": 2048, "psnr_db": {"color": 42, "normal": 44, "masks": 44, "grayscale": 43, "height": 46, "lightmap": 44, "ui": 48, "custom": 44}},
+    "web":     {"max_size": 1024, "psnr_db": {"color": 38, "normal": 40, "masks": 40, "grayscale": 39, "height": 42, "lightmap": 40, "ui": 45, "custom": 40}},
+    "android": {"max_size": 1024, "psnr_db": {"color": 36, "normal": 38, "masks": 38, "grayscale": 37, "height": 40, "lightmap": 38, "ui": 44, "custom": 38}}
+  },
   "types": {
-    "color": {"color_space": "srgb", "generate_mips": true, "max_size": 2048, "pc": "bc7_rgba_unorm", "web": "bc3_rgba_unorm", "android": "astc4x4_unorm"},
-    "normal": {"color_space": "linear", "generate_mips": true, "max_size": 2048, "pc": "bc5_rg_unorm", "web": "bc5_rg_unorm", "android": "astc4x4_unorm"},
-    "masks": {"color_space": "linear", "generate_mips": true, "max_size": 2048, "pc": "bc7_rgba_unorm", "web": "bc3_rgba_unorm", "android": "astc4x4_unorm"},
-    "grayscale": {"color_space": "linear", "generate_mips": true, "max_size": 2048, "pc": "bc4_r_unorm", "web": "bc4_r_unorm", "android": "astc4x4_unorm"},
-    "height": {"color_space": "linear", "generate_mips": true, "max_size": 2048, "pc": "bc4_r_unorm", "web": "bc4_r_unorm", "android": "astc4x4_unorm"},
-    "lightmap": {"color_space": "linear", "generate_mips": false, "max_size": 4096, "pc": "rgba8_unorm", "web": "rgba8_unorm", "android": "astc4x4_unorm"},
-    "ui": {"color_space": "srgb", "generate_mips": false, "max_size": 2048, "pc": "rgba8_unorm", "web": "rgba8_unorm", "android": "rgba8_unorm"}
+    "color": {"color_space": "srgb", "generate_mips": true, "pc": "bc7_rgba_unorm", "web": "bc3_rgba_unorm", "android": "astc4x4_unorm"},
+    "normal": {"color_space": "linear", "generate_mips": true, "pc": "bc5_rg_unorm", "web": "bc5_rg_unorm", "android": "astc4x4_unorm"},
+    "masks": {"color_space": "linear", "generate_mips": true, "pc": "bc7_rgba_unorm", "web": "bc3_rgba_unorm", "android": "astc4x4_unorm"},
+    "grayscale": {"color_space": "linear", "generate_mips": true, "pc": "bc4_r_unorm", "web": "bc4_r_unorm", "android": "astc4x4_unorm"},
+    "height": {"color_space": "linear", "generate_mips": true, "pc": "bc4_r_unorm", "web": "bc4_r_unorm", "android": "astc4x4_unorm"},
+    "lightmap": {"color_space": "linear", "generate_mips": false, "pc": "rgba8_unorm", "web": "rgba8_unorm", "android": "astc4x4_unorm"},
+    "ui": {"color_space": "srgb", "generate_mips": false, "pc": "rgba8_unorm", "web": "rgba8_unorm", "android": "rgba8_unorm"}
   },
   "packed_detail": {"pc": "rgba8_unorm", "web": "rgba8_unorm", "android": "astc4x4_unorm"}
 }

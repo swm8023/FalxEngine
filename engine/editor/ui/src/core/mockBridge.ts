@@ -1,4 +1,4 @@
-import { textureSettings } from "./textureSettings";
+import { readCompression, textureSettings, textureSettingsPath } from "./textureSettings";
 import type { EngineBridge, ExportBuildOptions, SingleShaderCompileResult } from "./engineBridge";
 import {
   MockProfilerGenerator,
@@ -853,8 +853,12 @@ export class MockEngineBridge implements EngineBridge {
     return [];
   }
 
-  readProjectFile(_relPath: string): Uint8Array | null {
-    return null;
+  private compression: Uint8Array | null = null;
+  readProjectFile(relPath: string): Uint8Array | null {
+    return relPath === textureSettingsPath ? this.compression : null;
+  }
+  async saveTextureSettings(content: string): Promise<void> {
+    this.compression = new TextEncoder().encode(content);
   }
 
   getMaterial(uid: string): MaterialTomlV2 {
@@ -985,31 +989,32 @@ export class MockEngineBridge implements EngineBridge {
     const meta: TextureMetaData = this.texMetas.get(uid) ?? {
       texture_type: a?.packagePath.includes("normal") ? "normal" : a?.packagePath.includes("mr") ? "masks" : "color",
     };
-    const settings = textureSettings(meta);
+    const settings = textureSettings(meta, readCompression(this));
     const plat = platform === "pc" || platform === "android" ? platform : "web";
     const defaults: Record<string, string> = {
       pc: settings.defaultFormat("pc"),
       android: settings.defaultFormat("android"),
       web: settings.defaultFormat("web"),
     };
-    const override = meta.platforms?.[plat]?.format;
+    const rule = meta.platforms?.[plat];
     const fmt = settings.format(plat);
-    const mipCount = (meta.generate_mips ?? settings.defaults.generate_mips) ? 10 : 1;
+    const size = Math.min(512, settings.sizeRule(plat).limit || 512);
+    const mipCount = (meta.generate_mips ?? settings.defaults.generate_mips) ? 1 + Math.floor(Math.log2(size)) : 1;
     const level = Math.min(mipLevel, mipCount - 1);
-    const dim = 512 >> level;
+    const dim = size >> level;
     const style = a?.packagePath.includes("normal") ? "stone_normal" : a?.packagePath.includes("mr") ? "stone_mr" : a?.packagePath.includes("emissive") ? "emissive" : "stone_albedo";
     return {
       uid,
       package_path: a?.packagePath || "/assets/textures/unknown",
       source_file: a?.sourceFile || "",
-      width: 512,
-      height: 512,
+      width: size,
+      height: size,
       mip_count: mipCount,
       cooked_format: fmt,
       effective_format: fmt,
-      is_override: Boolean(override),
+      is_override: rule?.format != null || rule?.max_size != null || !!rule?.auto_size,
       platform_defaults: defaults,
-      compressed_bytes: fmt.startsWith("rgba8") ? 1048576 : 349525,
+      compressed_bytes: Math.floor(size * size * (fmt.startsWith("rgba8") ? 4 : 4 / 3)),
       meta,
       preview_mip: level,
       preview_width: dim,

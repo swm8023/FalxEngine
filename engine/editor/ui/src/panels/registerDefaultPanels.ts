@@ -5,6 +5,7 @@ import { HierarchyPanel } from "./HierarchyPanel";
 import { ContentBrowserPanel } from "./ContentBrowserPanel";
 import { InspectorPanel } from "./InspectorPanel";
 import { RenderSettingsPanel } from "./RenderSettingsPanel";
+import { TextureSettingsPanel } from "./TextureSettingsPanel";
 import { ConsolePanel } from "./ConsolePanel";
 import { RenderDiagnosticsPanel, WorldSettingsPanel } from "./ExtensionPanels";
 import { RenderGraphPanel } from "./renderGraph/RenderGraphPanel";
@@ -55,6 +56,15 @@ export function registerDefaultPanels(): void {
     icon: "camera",
     order: 15,
     render: RenderSettingsPanel,
+  });
+
+  panelRegistry.register({
+    id: "texture-settings",
+    region: "right",
+    title: "项目设置 · 贴图压缩",
+    icon: "layers",
+    order: 16,
+    render: TextureSettingsPanel,
   });
 
   panelRegistry.register({

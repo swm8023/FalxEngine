@@ -128,13 +128,19 @@ impl TextureType {
 struct TextureDefaults {
     color_space: ColorSpace,
     generate_mips: bool,
-    max_size: u32,
     #[serde(flatten)]
     formats: PlatformFormats,
 }
 
 #[derive(Deserialize)]
+struct AutoSizePreset {
+    max_size: u32,
+    psnr_db: BTreeMap<TextureType, u8>,
+}
+
+#[derive(Deserialize)]
 struct TexturePresets {
+    auto_size: BTreeMap<CookPlatform, AutoSizePreset>,
     types: BTreeMap<TextureType, TextureDefaults>,
     packed_detail: PlatformFormats,
 }
@@ -152,13 +158,75 @@ static PRESETS: std::sync::LazyLock<TexturePresets> = std::sync::LazyLock::new(|
     serde_json::from_str(include_str!("texture-defaults.json")).expect("invalid texture defaults")
 });
 
+pub const TEXTURE_SETTINGS_PATH: &str = "settings/textures.json";
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlatformCompression {
+    pub max_size: Option<u32>,
+    pub psnr_db: BTreeMap<TextureType, u8>,
+    pub formats: BTreeMap<TextureType, CookedPixelFormat>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct TextureSettings(pub BTreeMap<CookPlatform, PlatformCompression>);
+
+impl TextureSettings {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let settings: Self = serde_json::from_slice(bytes)
+            .map_err(|e| Error(format!("{TEXTURE_SETTINGS_PATH}: {e}")))?;
+        for options in settings.0.values() {
+            if let Some(size) = options.max_size {
+                ensure(
+                    size.is_power_of_two() && (64..=8192).contains(&size),
+                    "Auto max_size must be a power of two from 64 to 8192",
+                )?;
+            }
+            ensure(
+                options.psnr_db.values().all(|v| (1..=100).contains(v)),
+                "Texture PSNR must be between 1 and 100 dB",
+            )?;
+            ensure(
+                !options
+                    .formats
+                    .values()
+                    .any(|f| *f == CookedPixelFormat::Rgba16Float),
+                "Unsupported texture format in project settings",
+            )?;
+        }
+        Ok(settings)
+    }
+
+    pub fn load(store: &dyn crate::store::WorkspaceStore) -> Result<Self> {
+        if store.exists(TEXTURE_SETTINGS_PATH) {
+            Self::parse(&store.read_file(TEXTURE_SETTINGS_PATH)?)
+        } else {
+            Ok(Self::default())
+        }
+    }
+}
+
 /// Effective cook rule for a texture on a target platform, distinguishing inherited
 /// platform defaults from explicit `[texture.platforms.<platform>]` overrides in `.meta`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveTextureRule {
     pub format: CookedPixelFormat,
+    /// The platform ceiling in Auto mode, or the explicit user limit (0 = unlimited).
     pub max_size: u32,
+    pub min_psnr_db: Option<u8>,
     pub is_override: bool,
+}
+
+impl EffectiveTextureRule {
+    fn append_cache_key(self, output: &mut Vec<u8>) {
+        output.extend_from_slice(&self.max_size.to_le_bytes());
+        output.push(self.format as u8);
+        if let Some(db) = self.min_psnr_db {
+            output.extend_from_slice(b"auto-size-v2");
+            output.push(db);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -167,6 +235,9 @@ pub struct TexturePlatformRule {
     pub format: Option<CookedPixelFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_size: Option<u32>,
+    /// Select Auto on one platform even when the common limit is fixed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_size: bool,
 }
 
 fn default_true() -> bool {
@@ -239,6 +310,14 @@ impl TextureMeta {
     }
 
     pub fn default_format(&self, platform: CookPlatform) -> CookedPixelFormat {
+        self.platform_format(platform, None)
+    }
+
+    fn platform_format(
+        &self,
+        platform: CookPlatform,
+        project: Option<&PlatformCompression>,
+    ) -> CookedPixelFormat {
         use CookedPixelFormat::*;
         let cs = self.effective_color_space();
         // Detail packing stores independent slopes and luminance in RGB.
@@ -252,6 +331,14 @@ impl TextureMeta {
             CookPlatform::Android => d.android,
             CookPlatform::Web => d.web,
         };
+        let format = if self.detail_from_height {
+            format
+        } else {
+            project
+                .and_then(|p| p.formats.get(&self.texture_type))
+                .copied()
+                .unwrap_or(format)
+        };
         let resolved = if cs == ColorSpace::Srgb && matches!(format, Bc4RUnorm | Bc5RgUnorm) {
             Rgba8UnormSrgb
         } else {
@@ -261,20 +348,45 @@ impl TextureMeta {
     }
 
     pub fn effective_rule_detail(&self, platform: CookPlatform) -> EffectiveTextureRule {
+        self.rule_with_settings(platform, &TextureSettings::default())
+    }
+
+    pub fn rule_with_settings(
+        &self,
+        platform: CookPlatform,
+        settings: &TextureSettings,
+    ) -> EffectiveTextureRule {
+        let project = settings.0.get(&platform);
         let rule = self.platforms.get(platform.as_str());
         let cs = self.effective_color_space();
-        let is_override = rule.and_then(|r| r.format).is_some();
+        let is_override =
+            rule.is_some_and(|r| r.format.is_some() || r.max_size.is_some() || r.auto_size);
         let format = rule
             .and_then(|r| r.format)
             .map(|f| align_format_color_space(f, cs))
-            .unwrap_or_else(|| self.default_format(platform));
-        let max_size = rule
-            .and_then(|r| r.max_size)
-            .or(self.max_size)
-            .unwrap_or(self.defaults().max_size);
+            .unwrap_or_else(|| self.platform_format(platform, project));
+        let fixed = match rule {
+            Some(r) if r.auto_size => None,
+            _ => rule.and_then(|r| r.max_size).or(self.max_size),
+        };
+        let preset = &PRESETS.auto_size[&platform];
+        let kind = if self.detail_from_height {
+            TextureType::Height
+        } else {
+            self.texture_type
+        };
         EffectiveTextureRule {
             format,
-            max_size,
+            max_size: fixed
+                .or_else(|| project.and_then(|p| p.max_size))
+                .unwrap_or(preset.max_size),
+            min_psnr_db: fixed.is_none().then(|| {
+                project
+                    .and_then(|p| p.psnr_db.get(&kind))
+                    .or_else(|| preset.psnr_db.get(&kind))
+                    .copied()
+                    .unwrap_or(preset.psnr_db[&TextureType::Color])
+            }),
             is_override,
         }
     }
@@ -294,12 +406,11 @@ impl TextureMeta {
         if self.texture_type == TextureType::Custom {
             ensure(
                 self.color_space.is_some()
-                    && self.max_size.is_some()
                     && self.generate_mips.is_some()
                     && ["pc", "web", "android"]
                         .iter()
                         .all(|p| self.platforms.get(*p).and_then(|r| r.format).is_some()),
-                "custom requires color_space, max_size, generate_mips and formats for PC, Web and Android",
+                "custom requires color_space, generate_mips and formats for PC, Web and Android",
             )?;
         }
         ensure(
@@ -307,6 +418,10 @@ impl TextureMeta {
             "height detail requires linear color",
         )?;
         for rule in self.platforms.values() {
+            ensure(
+                !rule.auto_size || rule.max_size.is_none(),
+                "choose either auto_size or max_size",
+            )?;
             ensure(
                 rule.format != Some(Rgba16Float),
                 "RGBA16F requires an HDR source",
@@ -595,18 +710,25 @@ impl AssetMeta {
     /// Computes a hash sensitive ONLY to this asset's common settings and the active platform's
     /// effective rule (whether inherited from platform defaults or explicitly overridden).
     pub fn platform_rule_hash(&self, platform: CookPlatform) -> String {
+        self.rule_hash_with_settings(platform, &TextureSettings::default())
+    }
+
+    pub fn rule_hash_with_settings(
+        &self,
+        platform: CookPlatform,
+        settings: &TextureSettings,
+    ) -> String {
         let mut buf = Vec::new();
         buf.extend_from_slice(&self.importer_version.to_le_bytes());
         buf.extend_from_slice(platform.as_str().as_bytes());
         match self.kind {
             MetaKind::Texture => {
                 if let Some(t) = &self.texture {
-                    let (fmt, max_size) = t.effective_rule(platform);
+                    let rule = t.rule_with_settings(platform, settings);
                     buf.push(t.texture_type as u8);
                     buf.push(t.effective_color_space() as u8);
                     buf.push(u8::from(t.effective_mips()));
-                    buf.extend_from_slice(&max_size.to_le_bytes());
-                    buf.push(fmt as u8);
+                    rule.append_cache_key(&mut buf);
                     buf.push(t.sampler.wrap_u as u8);
                     buf.push(t.sampler.wrap_v as u8);
                     buf.push(t.sampler.min_filter as u8);
@@ -643,6 +765,16 @@ impl AssetMeta {
                     for sub in &m.sub_assets {
                         buf.extend_from_slice(sub.sub_name.as_bytes());
                         buf.extend_from_slice(sub.uid.as_bytes());
+                        // Embedded images are cooked from the same texture presets as standalone files.
+                        if sub.kind == ResourceKind::Texture {
+                            let texture = self
+                                .texture_settings(Some(sub.source_index))
+                                .unwrap_or_else(|| TextureMeta::for_type(TextureType::Color));
+                            texture
+                                .rule_with_settings(platform, settings)
+                                .append_cache_key(&mut buf);
+                            buf.push(u8::from(texture.effective_mips()));
+                        }
                         if let Some(ext) = sub.extracted_to {
                             buf.extend_from_slice(ext.as_bytes());
                         }
@@ -669,6 +801,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn project_policy_only_invalidates_assets_using_the_changed_rule() {
+        let project =
+            TextureSettings::parse(br#"{"web":{"max_size":512,"psnr_db":{"normal":48}}}"#).unwrap();
+        let mut meta = AssetMeta::new_texture(
+            AssetUid::deterministic("test", "texture"),
+            "wall_normal.png",
+        );
+        let web = CookPlatform::Web;
+        let rule = meta
+            .texture
+            .as_ref()
+            .unwrap()
+            .rule_with_settings(web, &project);
+        assert_eq!((rule.max_size, rule.min_psnr_db), (512, Some(48)));
+        assert_ne!(
+            meta.platform_rule_hash(web),
+            meta.rule_hash_with_settings(web, &project)
+        );
+        let pc = CookPlatform::Pc;
+        assert_eq!(
+            meta.platform_rule_hash(pc),
+            meta.rule_hash_with_settings(pc, &project)
+        );
+        meta.texture.as_mut().unwrap().max_size = Some(1024);
+        assert_eq!(
+            meta.platform_rule_hash(web),
+            meta.rule_hash_with_settings(web, &project)
+        );
+        assert!(TextureSettings::parse(br#"{"web":{"max_size":0}}"#).is_err());
+        assert!(TextureSettings::parse(br#"{"web":{"psnr_db":{"ui":101}}}"#).is_err());
+    }
+
+    #[test]
+    fn embedded_image_preset_is_part_of_the_model_cache_key() {
+        let image = SubAssetMeta {
+            sub_name: "image".into(),
+            kind: ResourceKind::Texture,
+            uid: AssetUid::deterministic("test", "image"),
+            source_index: 0,
+            extracted_to: None,
+        };
+        let mut meta = AssetMeta::new_model(AssetUid::deterministic("test", "model"), vec![image]);
+        let legacy = meta.platform_rule_hash(CookPlatform::Web);
+        meta.model.as_mut().unwrap().info = Some(ModelInfo {
+            variants: vec![],
+            material_version: 0,
+            skins: vec![],
+            texture_types: vec![TextureType::Normal],
+            animations: vec![],
+        });
+        assert_ne!(legacy, meta.platform_rule_hash(CookPlatform::Web));
+    }
+
+    #[test]
     fn active_variant_invalidates_cooked_model() {
         let mut meta = AssetMeta::new_model(AssetUid::deterministic("test", "layers"), vec![]);
         let original = meta.platform_rule_hash(CookPlatform::Web);
@@ -684,7 +870,10 @@ mod tests {
         let uid = AssetUid::deterministic("test", "/assets/textures/brick_albedo");
         let meta = AssetMeta::new_texture(uid, "assets/textures/brick_albedo.png");
         let tex = meta.texture.as_ref().unwrap();
-        assert!(tex.platforms.is_empty(), "default meta must not prefill platforms");
+        assert!(
+            tex.platforms.is_empty(),
+            "default meta must not prefill platforms"
+        );
         let toml_text = String::from_utf8(meta.to_toml_bytes().unwrap()).unwrap();
         assert!(
             !toml_text.contains("[texture.platforms"),
@@ -694,7 +883,10 @@ mod tests {
         let web_rule = tex.effective_rule_detail(CookPlatform::Web);
         assert_eq!(web_rule.format, CookedPixelFormat::Bc3RgbaUnormSrgb);
         assert!(!web_rule.is_override);
-        assert!(tex.platforms.is_empty(), "resolving default must not mutate meta");
+        assert!(
+            tex.platforms.is_empty(),
+            "resolving default must not mutate meta"
+        );
 
         let normal_meta = AssetMeta::new_texture(uid, "assets/textures/wall_normal.png");
         let n_web = normal_meta
@@ -711,6 +903,7 @@ mod tests {
             TexturePlatformRule {
                 format: Some(CookedPixelFormat::Rgba8UnormSrgb),
                 max_size: Some(512),
+                ..Default::default()
             },
         );
         let eff = explicit.effective_rule_detail(CookPlatform::Web);

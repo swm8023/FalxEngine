@@ -11,6 +11,7 @@ pub mod pak;
 pub mod project;
 pub mod registry;
 pub mod store;
+mod texture_auto_size;
 pub mod world_partition;
 
 #[cfg(test)]
@@ -51,10 +52,17 @@ mod tests {
             assert_eq!(texture.len(), 1);
             let moved = AssetMeta::parse("assets/renamed.png.meta", &bytes).unwrap();
             assert_eq!(moved, meta);
+            let tex = moved.texture.unwrap();
+            assert_eq!(tex.effective_rule(CookPlatform::Web).0, web);
+            let [pc, web, android] = [CookPlatform::Pc, CookPlatform::Web, CookPlatform::Android]
+                .map(|p| tex.effective_rule_detail(p));
             assert_eq!(
-                moved.texture.unwrap().effective_rule(CookPlatform::Web).0,
-                web
+                [pc.max_size, web.max_size, android.max_size],
+                [2048, 1024, 1024],
+                "{kind}"
             );
+            assert!(pc.min_psnr_db.unwrap() > web.min_psnr_db.unwrap());
+            assert!(web.min_psnr_db.unwrap() > android.min_psnr_db.unwrap());
         }
     }
 
@@ -75,7 +83,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .effective_rule(CookPlatform::Web),
-            (Bc5RgUnorm, 2048)
+            (Bc5RgUnorm, 1024)
         );
         assert_eq!(
             changed.platform_rule_hash(CookPlatform::Pc),
@@ -88,10 +96,38 @@ mod tests {
         let limited = parse(&format!(
             "{source}[texture.platforms.web]\nmax_size = 512\n"
         ));
-        assert_eq!(
-            limited.texture.unwrap().effective_rule(CookPlatform::Web),
-            (Bc5RgUnorm, 512)
+        let web = CookPlatform::Web;
+        let rule = limited.texture.as_ref().unwrap().effective_rule_detail(web);
+        assert_eq!((rule.format, rule.max_size), (Bc5RgUnorm, 512));
+        assert!(rule.is_override);
+        assert_eq!(rule.min_psnr_db, None);
+        let manual_cap = parse(&format!("{source}max_size = 1024\n"));
+        assert_ne!(
+            manual_cap.platform_rule_hash(web),
+            base.platform_rule_hash(web)
         );
+        let auto = parse(&format!(
+            "{source}max_size = 256\n[texture.platforms.web]\nauto_size = true\n"
+        ));
+        assert_eq!(auto.platform_rule_hash(web), base.platform_rule_hash(web));
+        assert_eq!(
+            auto.texture
+                .as_ref()
+                .unwrap()
+                .effective_rule(CookPlatform::Pc)
+                .1,
+            256
+        );
+        assert_ne!(
+            limited.platform_rule_hash(web),
+            base.platform_rule_hash(web)
+        );
+        for platform in [CookPlatform::Pc, CookPlatform::Android] {
+            assert_eq!(
+                limited.platform_rule_hash(platform),
+                base.platform_rule_hash(platform)
+            );
+        }
     }
 
     #[test]
