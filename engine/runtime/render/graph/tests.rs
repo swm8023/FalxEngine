@@ -2863,3 +2863,175 @@ fn depth24_stencil8_supports_depth_readonly_stencil_write_dual_readonly_and_dept
         "TiledLighting stencil must be read-only"
     );
 }
+
+#[test]
+fn gpu_uniform_and_pass_contract_validation_enforce_layout_and_subset_semantics() {
+    use crate::fileloader::shader::{Binding, BindingKind, BufferField, Stage, VariantValue};
+    use crate::fileloader::shader_v2::{CompiledVariant, ShaderDomain, ShaderEntry, ShaderLibraryV2};
+    use crate::render::graph::params::{
+        GpuUniform, SystemShaderContract, validate_pass_contract,
+    };
+    use std::collections::BTreeMap;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, GpuUniform)]
+    struct SampleBloomUbo {
+        inv_size: [f32; 4],
+        bloom: [f32; 4],
+    }
+
+    assert_eq!(SampleBloomUbo::LAYOUT.size, 32);
+    assert_eq!(SampleBloomUbo::LAYOUT.fields.len(), 2);
+    assert_eq!(SampleBloomUbo::LAYOUT.fields[0].name, "inv_size");
+    assert_eq!(SampleBloomUbo::LAYOUT.fields[0].offset, 0);
+    assert_eq!(SampleBloomUbo::LAYOUT.fields[1].name, "bloom");
+    assert_eq!(SampleBloomUbo::LAYOUT.fields[1].offset, 16);
+
+    let val = SampleBloomUbo {
+        inv_size: [1.0, 2.0, 3.0, 4.0],
+        bloom: [5.0, 6.0, 7.0, 8.0],
+    };
+    assert_eq!(val.as_bytes().len(), 32);
+
+    #[derive(RgPassParams)]
+    struct SampleBloomParams {
+        #[rg(uniform_pod = SampleBloomUbo, name = "params")]
+        params: gfx::Buffer,
+        #[rg(sampler, name = "linear_clamp")]
+        sampler: gfx::Sampler,
+        #[rg(read_ps, name = "src")]
+        src: RgHandle<TextureTag>,
+        #[rg(read_ps, name = "flare_lut")]
+        flare_lut: RgHandle<TextureTag>,
+    }
+
+    let ubo_binding = |size: u32, fields: Vec<BufferField>| Binding {
+        group: 0,
+        binding: 0,
+        name: "params".into(),
+        kind: BindingKind::Uniform,
+        stages: vec![Stage::Fragment],
+        minimum_size: Some(size),
+        fields,
+    };
+    let good_fields = || {
+        vec![
+            BufferField { name: "inv_size".into(), offset: 0, ty: "vec4<f32>".into() },
+            BufferField { name: "bloom".into(), offset: 16, ty: "vec4<f32>".into() },
+        ]
+    };
+    let tex_binding = |slot: u32, name: &str| Binding {
+        group: 0,
+        binding: slot,
+        name: name.into(),
+        kind: BindingKind::Texture2D,
+        stages: vec![Stage::Fragment],
+        minimum_size: None,
+        fields: Vec::new(),
+    };
+    let sampler_binding = Binding {
+        group: 0,
+        binding: 1,
+        name: "linear_clamp".into(),
+        kind: BindingKind::Sampler,
+        stages: vec![Stage::Fragment],
+        minimum_size: None,
+        fields: Vec::new(),
+    };
+
+    let make_lib = |variants: Vec<CompiledVariant>| {
+        let mut default_keywords = BTreeMap::new();
+        default_keywords.insert("ENABLE_FLARE".into(), VariantValue::Bool(false));
+        ShaderLibraryV2 {
+            blobs: Vec::new(),
+            shaders: vec![ShaderEntry {
+                uid: crate::fileloader::uid::AssetUid::deterministic("falx.test", "/post_bloom"),
+                path: "engine/system/post-bloom.shader.toml".into(),
+                name: "PostBloom".into(),
+                domain: ShaderDomain::PostProcess,
+                hidden: true,
+                default_keywords,
+                variants,
+                ..Default::default()
+            }],
+            ui_schemas: None,
+        }
+    };
+
+    let contract = SystemShaderContract {
+        role: "bloom_bright",
+        collect_bindings: SampleBloomParams::collect_schema,
+        keywords: &["ENABLE_FLARE"],
+    };
+
+    // 1. Positive case: ENABLE_FLARE=false prunes flare_lut, ENABLE_FLARE=true references it.
+    let v_no_flare = CompiledVariant {
+        pass: "bloom_bright".into(),
+        role: "bloom_bright".into(),
+        variant_key_hash: 1,
+        values: BTreeMap::from([("ENABLE_FLARE".into(), VariantValue::Bool(false))]),
+        bindings: vec![
+            ubo_binding(32, good_fields()),
+            sampler_binding.clone(),
+            tex_binding(2, "src"),
+        ],
+        stages: Vec::new(),
+        capabilities: Default::default(),
+        default_render_state: Default::default(),
+    };
+    let v_with_flare = CompiledVariant {
+        pass: "bloom_bright".into(),
+        role: "bloom_bright".into(),
+        variant_key_hash: 2,
+        values: BTreeMap::from([("ENABLE_FLARE".into(), VariantValue::Bool(true))]),
+        bindings: vec![
+            ubo_binding(32, good_fields()),
+            sampler_binding.clone(),
+            tex_binding(2, "src"),
+            tex_binding(3, "flare_lut"),
+        ],
+        stages: Vec::new(),
+        capabilities: Default::default(),
+        default_render_state: Default::default(),
+    };
+    let ok_lib = make_lib(vec![v_no_flare.clone(), v_with_flare.clone()]);
+    validate_pass_contract(&contract, &ok_lib).expect("dead-code pruned variant must pass");
+
+    // 2. Dead/typo binding in Rust: flare_lut never referenced by ANY compiled variant.
+    let dead_lib = make_lib(vec![v_no_flare.clone()]);
+    let err = validate_pass_contract(&contract, &dead_lib).unwrap_err();
+    assert!(err.0.contains("flare_lut"), "expected dead binding error, got: {}", err.0);
+
+    // 3. Missing binding in Rust: shader requires 'extra_tex' not declared in RgPassParams.
+    let mut v_missing = v_with_flare.clone();
+    v_missing.bindings.push(tex_binding(4, "extra_tex"));
+    let err = validate_pass_contract(&contract, &make_lib(vec![v_missing])).unwrap_err();
+    assert!(err.0.contains("extra_tex"), "expected missing binding error, got: {}", err.0);
+
+    // 4. Kind mismatch: shader expects Storage for 'params', Rust declared Uniform.
+    let mut v_kind = v_with_flare.clone();
+    v_kind.bindings[0].kind = BindingKind::Storage { read_only: true };
+    let err = validate_pass_contract(&contract, &make_lib(vec![v_kind])).unwrap_err();
+    assert!(err.0.contains("kind mismatch"), "expected kind mismatch, got: {}", err.0);
+
+    // 5. UBO size mismatch.
+    let mut v_size = v_with_flare.clone();
+    v_size.bindings[0].minimum_size = Some(48);
+    let err = validate_pass_contract(&contract, &make_lib(vec![v_size])).unwrap_err();
+    assert!(err.0.contains("size mismatch"), "expected size mismatch, got: {}", err.0);
+
+    // 6. UBO field offset mismatch.
+    let mut v_offset = v_with_flare.clone();
+    v_offset.bindings[0].fields[1].offset = 20;
+    let err = validate_pass_contract(&contract, &make_lib(vec![v_offset])).unwrap_err();
+    assert!(err.0.contains("bloom") && err.0.contains("offset"), "expected field offset mismatch, got: {}", err.0);
+
+    // 7. Unknown keyword in contract.
+    let bad_kw = SystemShaderContract {
+        role: "bloom_bright",
+        collect_bindings: SampleBloomParams::collect_schema,
+        keywords: &["ENABLE_FLARES"],
+    };
+    let err = validate_pass_contract(&bad_kw, &ok_lib).unwrap_err();
+    assert!(err.0.contains("ENABLE_FLARES"), "expected unknown keyword error, got: {}", err.0);
+}
