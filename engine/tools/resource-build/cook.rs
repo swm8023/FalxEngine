@@ -476,7 +476,7 @@ impl<'a> DiskCooker<'a> {
                 && !rec.is_builtin
                 && let Ok(src_bytes) = self.store.read_file(&rec.source_file)
                 && let Ok(scene_toml) = SceneToml::parse(&rec.source_file, &src_bytes)
-                && let Some(part) = crate::world_partition::partition_scene_document(
+                && let Some(part) = crate::partition::partition_scene_document(
                     &scene_toml.0,
                     self.registry,
                     &|p| self.store.read_file(p),
@@ -673,7 +673,7 @@ impl<'a> LazyCooker<'a> {
                 && !rec.is_builtin
                 && let Some(src_bytes) = self.files.get(&rec.source_file).cloned()
                 && let Ok(scene_toml) = SceneToml::parse(&rec.source_file, &src_bytes)
-                && let Some(part) = crate::world_partition::partition_scene_document(
+                && let Some(part) = crate::partition::partition_scene_document(
                     &scene_toml.0,
                     self.registry,
                     &|p| {
@@ -748,11 +748,9 @@ pub fn resolve_bindings(
     read_behavior: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
     use falx_runtime::{
-        ecs::{
-            document::{Document, registry as components},
-            fields::Behaviors,
-        },
+        fileloader::ecs_asset::Document,
         gameplay::properties,
+        scene::components::{Behaviors, registry as components},
     };
     let rows = match asset {
         CookedAsset::Scene(scene) => &mut scene.entities,

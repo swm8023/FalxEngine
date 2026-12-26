@@ -8,11 +8,12 @@ pub mod legacy_v1_toml;
 pub mod material_v2;
 pub mod meta;
 pub mod pak;
+#[path = "partition/partition.rs"]
+pub mod partition;
 pub mod project;
 pub mod registry;
 pub mod store;
 mod texture_auto_size;
-pub mod world_partition;
 
 #[cfg(test)]
 mod tests {
