@@ -253,7 +253,7 @@ pub fn web_host(
         .join(format!("{}.wasm", package.replace('-', "_")));
     let raw = fs::read(&input)?;
     // Let Cargo decide whether the engine needs rebuilding. An unchanged linked
-    // host can reuse the expensive bindgen transformation across Vite and serve.
+    // host can reuse the expensive bindgen transformation across editor builds.
     let key = if features.contains(&"profiler") {
         "falx-web-profiler"
     } else {

@@ -52,16 +52,26 @@ export const Dropdown: React.FC<DropdownProps> = ({
     };
   }, [open]);
 
-  const toggle = () => {
-    if (!open && btnRef.current) {
-      const r = btnRef.current.getBoundingClientRect();
+  React.useLayoutEffect(() => {
+    const menu = menuRef.current;
+    const button = btnRef.current;
+    if (!open || !menu || !button) return;
+    const place = () => {
+      const rect = button.getBoundingClientRect();
       setPos({
-        left: Math.min(window.innerWidth - 210, Math.max(6, r.left)),
-        top: r.bottom + 4,
+        left: Math.max(6, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 6)),
+        top: Math.max(6, Math.min(rect.bottom + 4, window.innerHeight - menu.offsetHeight - 6)),
       });
-    }
-    setOpen((v) => !v);
-  };
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(menu);
+    window.addEventListener("resize", place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+    };
+  }, [open]);
 
   return (
     <>
@@ -72,7 +82,7 @@ export const Dropdown: React.FC<DropdownProps> = ({
         className={triggerClassName}
         title={triggerTitle}
         aria-expanded={open}
-        onClick={toggle}
+        onClick={() => setOpen((v) => !v)}
       >
         {triggerContent}
       </button>

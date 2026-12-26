@@ -80,6 +80,21 @@
   #vt-projection .vt-icon:first-child { display: block; }
 }
 
+@container (max-width: 700px) {
+  .vt-play-group :is(#vt-pause, #vt-stop) > span { display: none; }
+}
+@container (max-width: 400px) {
+  #vt-play-status { display: none; }
+}
+@container (max-width: 350px) {
+  .vt-bar { padding-inline: 2px; }
+  .vt-bar button[data-tip] { padding-inline: 3px; }
+  .vt-bar #vt-compact .vt-down { display: none; }
+}
+@container (max-width: 290px) {
+  #vt-play span { display: none; }
+}
+
 .vt-renderdoc { display: flex; flex: none; align-items: center; }
 #vt-renderdoc-options .vt-icon:first-child { display: none; }
 #vt-renderdoc-options { min-width: 15px; padding-inline: 2px; }

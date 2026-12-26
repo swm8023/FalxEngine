@@ -59,10 +59,17 @@ export const DEFAULT_WORKBENCH_LAYOUT = {
   prevRightBeforeProfiler: null as { panel: string; open: boolean } | null,
 };
 
+// Keep the desktop docks intact when a phone rotates or a window is resized.
+const narrow = window.matchMedia("(max-width: 920px)");
+const layoutKey = () => narrow.matches ? "falx.editor.workbench.narrow.v1" : "falx.editor.workbench.v1";
+const defaultLayout = () => narrow.matches
+  ? { ...DEFAULT_WORKBENCH_LAYOUT, leftOpen: false, rightOpen: false, bottomOpen: false }
+  : DEFAULT_WORKBENCH_LAYOUT;
+
 export const useWorkbenchStore = create<WorkbenchLayoutState>()(
   persist(
     (set) => ({
-      ...DEFAULT_WORKBENCH_LAYOUT,
+      ...defaultLayout(),
 
       toggleRailPanel: (region, panelId) =>
         set((s) => {
@@ -71,6 +78,7 @@ export const useWorkbenchStore = create<WorkbenchLayoutState>()(
             return {
               focusMode: false,
               leftOpen: !collapse,
+              rightOpen: narrow.matches ? false : s.rightOpen,
               leftPanel: panelId,
             };
           }
@@ -78,14 +86,15 @@ export const useWorkbenchStore = create<WorkbenchLayoutState>()(
           return {
             focusMode: false,
             rightOpen: !collapse,
+            leftOpen: narrow.matches ? false : s.leftOpen,
             rightPanel: panelId,
           };
         }),
 
       setRegionOpen: (region, open) =>
         set((s) => {
-          if (region === "left") return { focusMode: false, leftOpen: open };
-          if (region === "right") return { focusMode: false, rightOpen: open };
+          if (region === "left") return { focusMode: false, leftOpen: open, rightOpen: narrow.matches && open ? false : s.rightOpen };
+          if (region === "right") return { focusMode: false, rightOpen: open, leftOpen: narrow.matches && open ? false : s.leftOpen };
           return {
             focusMode: false,
             bottomOpen: open,
@@ -104,8 +113,9 @@ export const useWorkbenchStore = create<WorkbenchLayoutState>()(
               focusMode: false,
               bottomOpen: true,
               bottomPanel: panelId,
-              rightOpen: true,
+              rightOpen: !narrow.matches,
               rightPanel: "profiler-details",
+              leftOpen: narrow.matches ? false : s.leftOpen,
               prevRightBeforeProfiler: saved,
             };
           }
@@ -156,16 +166,17 @@ export const useWorkbenchStore = create<WorkbenchLayoutState>()(
             focusMode: false,
           });
         } else {
-          set({ ...DEFAULT_WORKBENCH_LAYOUT });
+          set(defaultLayout());
         }
       },
 
-      resetLayout: () => set({ ...DEFAULT_WORKBENCH_LAYOUT }),
+      resetLayout: () => set(defaultLayout()),
       setCbViewMode: (mode) => set({ cbViewMode: mode }),
       setCbThumbSize: (size) => set({ cbThumbSize: Math.max(84, Math.min(180, Math.round(size))) }),
     }),
     {
-      name: "falx.editor.workbench.v1",
+      name: layoutKey(),
+      merge: (saved, current) => ({ ...current, ...defaultLayout(), ...(saved as Partial<WorkbenchLayoutState>) }),
       partialize: (state) => {
         const { prevRightBeforeProfiler: _ignored, ...persisted } = state;
         return persisted;
@@ -173,3 +184,8 @@ export const useWorkbenchStore = create<WorkbenchLayoutState>()(
     }
   )
 );
+
+narrow.addEventListener("change", () => {
+  useWorkbenchStore.persist.setOptions({ name: layoutKey() });
+  void useWorkbenchStore.persist.rehydrate();
+});

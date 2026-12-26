@@ -1,6 +1,5 @@
 mod analyze;
 mod android_build;
-mod editor_dev;
 mod export;
 mod gameplay;
 mod mesh_thumbnail;
@@ -354,7 +353,7 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug] [--directory DIR]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n  cargo run -- migrate-materials --project DIR [--dry-run]\n  cargo run -- shader-audit --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run --release --locked -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Build and serve the static editor\n  cargo run --release --locked -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Same as the default command\n  cargo run --release --locked -- build-editor-win [--debug] [--directory DIR]                                     Build Windows x64 Editor (Release by default)\n  cargo run --release --locked -- build                                                           Build production editor files in dist/editor\n  cargo run --release --locked -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Serve an existing build\n  cargo run --release --locked -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run --release --locked -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run --release --locked -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n  cargo run --release --locked -- migrate-materials --project DIR [--dry-run]\n  cargo run --release --locked -- shader-audit --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
@@ -550,7 +549,7 @@ fn run() -> Result<()> {
                 );
             }
         }
-        Action::Build => web_build::editor(&root)?,
+        Action::Build => web_build::editor(&root, &editor_directory)?,
         Action::BuildEditorWin => {
             if !cfg!(all(windows, target_arch = "x86_64")) {
                 return Err("building FalxEditor requires a Windows x64 host".into());
@@ -568,16 +567,24 @@ fn run() -> Result<()> {
             io::stdout().flush()?;
             server.run_router(move |req| falx_runtime::fileloader::release::route(&dir, &req))?;
         }
-        Action::Serve => {
-            let static_dir = options.directory.clone().unwrap_or(editor_directory);
-            let project_opt = options.project.clone().or_else(|| {
-                if options.directory.is_none() {
-                    resolve_editor_project(&root, None).ok()
-                } else {
-                    None
-                }
-            });
+        Action::Editor | Action::Serve => {
+            let build = options.action == Action::Editor;
+            let project_opt = if build {
+                Some(resolve_editor_project(&root, options.project)?)
+            } else if options.directory.is_some() {
+                options.project
+            } else {
+                resolve_editor_project(&root, options.project).ok()
+            };
+            let static_dir = options.directory.unwrap_or(editor_directory);
+            // Reserve the requested port before touching an existing editor build.
+            if build {
+                fs::create_dir_all(&static_dir)?;
+            }
             let server = StaticServer::bind_addr(&options.host, options.port, &static_dir)?;
+            if build {
+                web_build::editor(&root, &static_dir)?;
+            }
             let addr = server.address();
             let display_host = if addr.ip().is_unspecified() {
                 "127.0.0.1".to_owned()
@@ -611,16 +618,6 @@ fn run() -> Result<()> {
                 io::stdout().flush()?;
                 server.run()?;
             }
-        }
-        Action::Editor => {
-            let project_dir = resolve_editor_project(&root, options.project)?;
-            editor_dev::run(
-                root,
-                project_dir,
-                options.host,
-                options.port,
-                options.read_only,
-            )?;
         }
     }
     Ok(())

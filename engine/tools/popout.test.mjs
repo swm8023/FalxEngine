@@ -1,16 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { startTestEditor } from "./test-cli.mjs";
 
 test("analysis windows keep a single session and return to their original docks", async (t) => {
-  const server = process.env.FALX_POPOUT_URL ? null : await createServer({
-    configFile: "engine/editor/ui/vite.config.ts",
-    server: { host: "127.0.0.1", port: 0 },
-    logLevel: "error",
-  });
-  await server?.listen();
-  t.after(() => server?.close());
+  const server = process.env.FALX_POPOUT_URL ? null : await startTestEditor();
+  t.after(() => server?.process.kill());
   const browser = await chromium.launch({ channel: process.env.FALX_BROWSER || (process.platform === "win32" ? "msedge" : undefined) });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1720, height: 1024 } });
@@ -20,7 +15,7 @@ test("analysis windows keep a single session and return to their original docks"
   page.on("pageerror", (e) => errors.push(e.message));
   const workers = new Set();
   page.on("worker", (w) => { if (w.url().toLowerCase().includes("profiler")) workers.add(w); });
-  await page.goto(process.env.FALX_POPOUT_URL || server.resolvedUrls.local[0] + "?mock=1");
+  await page.goto(process.env.FALX_POPOUT_URL || server.base + "/?mock=1");
   page.setDefaultTimeout(8000);
   const tab = (id) => page.locator('[data-dock="' + id + '"]');
   const pop = async () => {

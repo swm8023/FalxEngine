@@ -251,8 +251,7 @@ fn build_editor_ui(root: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Finalize once, after all static files have their published bytes. The
-/// development backend, production editor and both Web players share this step.
+/// Finalize once, after the static editor or Web player files have their published bytes.
 pub(crate) fn precompress(root: &Path, output: &Path) -> Result<()> {
     let status = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
         .current_dir(root)
@@ -265,7 +264,7 @@ pub(crate) fn precompress(root: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn editor_runtime(root: &Path, output: &Path, bundle_ui: bool) -> Result<()> {
+pub fn editor(root: &Path, output: &Path) -> Result<()> {
     fs::create_dir_all(output)?;
     crate::gameplay::web_host(root, output, "falx-editor", "editor-runtime", &[])?;
     browser_host(root, output)?;
@@ -275,15 +274,8 @@ pub fn editor_runtime(root: &Path, output: &Path, bundle_ui: bool) -> Result<()>
     )?;
     let shader_lib = project_assets::editor_shader_library_v2(root)?;
     fs::write(output.join("shaders.fshader"), shader_lib.encode()?)?;
-    if bundle_ui {
-        build_editor_ui(root, output)?;
-    }
-    precompress(root, output)
-}
-
-pub fn editor(root: &Path) -> Result<()> {
-    let output = root.join("dist/editor");
-    editor_runtime(root, &output, true)?;
+    build_editor_ui(root, output)?;
+    precompress(root, output)?;
     println!("Editor built at {}", output.display());
     Ok(())
 }

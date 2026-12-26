@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 
-test("cargo run selects the editor development CLI and inspects small-scene per-platform formats", () => {
+test("cargo run selects the static editor CLI and inspects small-scene per-platform formats", () => {
   const target = process.env.FALX_TEST_TARGET_DIR || "target";
   const output = execFileSync("cargo", ["run", "--locked", "--release", "--quiet", "--target-dir", target, "--", "--help"], { encoding: "utf8" });
   assert.match(output, /Falx CLI/);
-  assert.match(output, /editor/);
+  assert.match(output, /Build and serve the static editor/);
+  assert.doesNotMatch(output, /HMR/);
   assert.match(output, /build/);
   assert.match(output, /serve/);
   assert.match(output, /cook/);

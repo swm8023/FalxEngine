@@ -199,6 +199,8 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
                       type="button"
                       className={`dock-tab${wb.bottomPanel === p.id ? " active" : ""}`}
                       data-dock={p.id}
+                      title={p.title}
+                      aria-label={p.title}
                       onClick={() => {
                         if (tools.focus(p.id)) return;
                         wb.setBottomPanel(p.id);
@@ -292,7 +294,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 
       {tools.views}
       <footer className="status-bar">
-        <span id="status" className="status-msg">
+        <span id="status" className="status-msg" title={statusMessage}>
           {statusMessage}
         </span>
         <span className="status-spacer" />
