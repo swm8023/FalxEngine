@@ -88,11 +88,11 @@ function makeProceduralRgba(style: string, size: number): Uint8Array {
 }
 
 /**
- * Zero-WASM interactive mock engine for instant Vite HMR preview (`?mock=1`).
+ * Interactive preview without loading Wasm (`?mock=1`).
  */
 export class MockEngineBridge implements EngineBridge {
   readonly mode = "mock" as const;
-  readonly backendLabel = "Mock Preview (HMR)";
+  readonly backendLabel = "Mock Preview";
   storageLabel = "Mock · small-scene";
   readonly isReadOnly = false;
   readonly streamProgress: StreamProgress = EMPTY_STREAM_PROGRESS;
@@ -372,7 +372,7 @@ export class MockEngineBridge implements EngineBridge {
       this.raf = requestAnimationFrame(loop);
     };
     this.raf = requestAnimationFrame(loop);
-    useConsoleStore.getState().push("Mock 快速预览模式就绪（无需 Rust/WASM，支持 Vite HMR）", "info");
+    useConsoleStore.getState().push("Mock 预览模式就绪（不加载 Wasm）", "info");
   }
 
   dispose(): void {

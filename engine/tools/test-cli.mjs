@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { buildExtraMs } from "./zip-test-utils.mjs";
 
@@ -48,6 +49,21 @@ export function startTestEditor(project = "examples/small-scene", readOnly = tru
   const args = ["serve", "--project", project, "--host", "127.0.0.1", "--port", "0"];
   if (readOnly) args.push("--read-only");
   return start(buildCli(), args);
+}
+
+// The browser must get the bundled UI even when it opens the default editor command.
+export async function checkStaticEditor(base) {
+  const response = await fetch(base);
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.doesNotMatch(html, /@vite\/client|@react-refresh|\/src\/main\.tsx/);
+  const assets = [...html.matchAll(/(?:href|src)="\.\/(ui-assets\/[\w.-]+\.(?:js|css))"/g)].map(match => match[1]);
+  assert.ok(assets.some(name => name.endsWith(".js")), "missing bundled editor script");
+  assert.ok(assets.some(name => name.endsWith(".css")), "missing bundled editor stylesheet");
+  assert.equal(html, await readFile("dist/editor/index.html", "utf8"));
+  for (const path of [...assets, "editor-runtime_bg.wasm", "editor-runtime.js", "engine.js"]) {
+    await checkWebTransfer(base, path, await readFile("dist/editor/" + path));
+  }
 }
 
 // Node fetch decodes the body but preserves the actual response headers.

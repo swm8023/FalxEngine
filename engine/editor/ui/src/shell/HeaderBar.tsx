@@ -167,7 +167,7 @@ export const HeaderBar: React.FC = () => {
           menuClassName="export-popup-menu"
           triggerContent={
             <>
-              导出{exportProfiler ? " (Profiler)" : ""} <Icon name="chevronDown" size="sm" />
+              导出{exportProfiler && <span className="export-profiler-label">(Profiler)</span>} <Icon name="chevronDown" size="sm" />
             </>
           }
           items={[
@@ -302,7 +302,7 @@ export const HeaderBar: React.FC = () => {
               }}
             >
               <Icon name="code" size="sm" />
-              Shader 错误 ({entries.length})
+              <span>Shader 错误 ({entries.length})</span>
             </button>
           );
         })()}
@@ -323,6 +323,7 @@ export const HeaderBar: React.FC = () => {
         <div className="v-sep" />
         <button
           id="save-project"
+          aria-label="保存工程"
           type="button"
           className="btn"
           title={isReadOnly ? "只读模式已禁用保存" : "保存工程 (Ctrl+S)"}
@@ -330,7 +331,7 @@ export const HeaderBar: React.FC = () => {
           onClick={() => void runSave()}
         >
           <Icon name="save" size="sm" />
-          保存
+          <span>保存</span>
         </button>
         <div className="v-sep" />
         <button
@@ -356,13 +357,14 @@ export const HeaderBar: React.FC = () => {
         <div className="v-sep" />
         <button
           id="btn-focus-mode"
+          aria-label="专注视口"
           type="button"
           className={`btn ghost${focusMode ? " active" : ""}`}
           title="视口专注模式 (隐藏四周面板)"
           onClick={() => setFocusMode(!focusMode)}
         >
           <Icon name="focus" size="sm" />
-          专注视口
+          <span>专注视口</span>
         </button>
       </div>
 

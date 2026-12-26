@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { buildCli, start, checkWebTransfer } from "./test-cli.mjs";
-import { mkdir, readFile, writeFile, cp, mkdtemp, rm, unlink } from "node:fs/promises";
+import { buildCli, start, startTestEditor, checkStaticEditor } from "./test-cli.mjs";
+import { mkdir, readFile, writeFile, cp, mkdtemp, rm } from "node:fs/promises";
 import { chromium } from "playwright";
 import { resolve } from "node:path";
 import { buildExtraMs, extractExport, validateExport } from "./zip-test-utils.mjs";
@@ -203,18 +203,63 @@ test("GLB layered material variants render and survive extraction, editing and r
   }
 });
 
-test("editor dev mode serves single-project backend, zero raw image exposure, same-origin APIs and HMR", { timeout: 240000 + buildExtraMs }, async () => {
+test("narrow editor keeps the scene, performance HUD and tool rails inside the viewport", async (t) => {
+  const server = await startTestEditor();
+  t.after(() => server.process.kill());
+  const browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 760, height: 730 }, isMobile: true, hasTouch: true });
+  await page.goto(server.base);
+  await page.waitForSelector('#viewport[data-assets-settled="true"]', { timeout: 90000 });
+  await page.locator('#viewport-hud-toggle[aria-expanded="false"]').click();
+  for (const width of [760, 390, 360, 320]) {
+    await page.setViewportSize({ width, height: 730 });
+    const overflow = await page.evaluate(() => {
+      document.querySelector("#project-name").textContent = "很长的项目名称".repeat(20);
+      document.querySelector("#status").textContent = "状态信息".repeat(80);
+      return ["#root", ".app-shell", ".header-bar", ".workbench", ".status-bar", ".vt-bar",
+        "#right-rail", "#btn-focus-mode", "#viewport-perf-hud", "#vt-play", "#stream-progress"]
+        .filter(selector => {
+          const el = document.querySelector(selector);
+          const rect = el?.getBoundingClientRect();
+          return !rect?.width || rect.left < 0 || rect.right > innerWidth + 1 || el.scrollWidth > el.clientWidth + 1;
+        });
+    });
+    assert.deepEqual(overflow, [], `overflow at ${width}px`);
+  }
+  await page.locator("#menu-export-btn").tap();
+  const menu = await page.locator(".export-popup-menu").boundingBox();
+  assert.ok(menu && menu.x >= 0 && menu.x + menu.width <= 320, "export menu must fit the phone screen");
+  await page.keyboard.press("Escape");
+  const sceneWidth = () => page.locator("#viewport").evaluate(el => el.clientWidth);
+  const before = await sceneWidth();
+  await page.locator("#left-rail button").first().tap();
+  assert.ok(await page.locator("#left-dock").isVisible());
+  await page.locator("#right-rail button").first().tap();
+  assert.ok(await page.locator("#right-dock").isVisible());
+  assert.ok(await page.locator("#left-dock").isHidden());
+  assert.equal(await sceneWidth(), before);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForSelector("#left-dock");
+  await page.waitForSelector("#right-dock");
+  await page.setViewportSize({ width: 760, height: 730 });
+  await page.locator("#left-dock").waitFor({ state: "hidden" });
+  assert.ok(await page.locator("#right-dock").isVisible());
+});
+
+test("editor serves the compressed static UI, project backend, protected assets and Profiler", { timeout: 240000 + buildExtraMs }, async (t) => {
   await mkdir("build/verification", { recursive: true });
-  const root = await mkdtemp("build/verification/dev-editor-");
+  const root = await mkdtemp("build/verification/static-editor-");
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const projectDir = resolve(root, "small-scene");
   await copyFreshProject("examples/small-scene", projectDir);
   const server = await start(buildCli(), ["editor", "--project", projectDir, "--host", "127.0.0.1", "--port", "0"]);
   const { base } = server;
   let browser;
   try {
-    assert.match(await (await fetch(base)).text(), /\/@vite\/client/);
-    for (const asset of ["editor-runtime_bg.wasm", "editor-runtime.js", "engine.js"]) {
-      await checkWebTransfer(base, asset, await readFile("build/editor-dev/" + asset));
+    await checkStaticEditor(base);
+    for (const path of ["/@vite/client", "/src/main.tsx"]) {
+      assert.equal((await fetch(base + path)).status, 404, path);
     }
 
     // Raw source files and legacy manifest.json must never be served.
@@ -274,7 +319,7 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
     assert.equal(requestedUrls.filter(u => u.endsWith(path)).length, 1, "scene and both previews share the same request");
     await verifyTexturePreview(page, requestedUrls);
 
-    // Verify local Profiler works under Vite dev mode + React.StrictMode double-mount,
+    // Verify the bundled UI connects to the local Profiler,
     // auto-switches right dock to Profiler Details, lazy-loads frame Rendering counts & stats,
     // and restores the previous right dock panel when leaving Profiler.
     await page.locator('[data-tab="scene"]').click();
@@ -288,7 +333,7 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
       const m = text.match(/帧:\s*(\d+)/);
       return m && Number(m[1]) >= 5;
     }, undefined, { timeout: 15000 });
-    assert.equal(await page.locator("#profiler-save-btn").isDisabled(), false, "Save .fprof must enable once frames arrive in dev mode");
+    assert.equal(await page.locator("#profiler-save-btn").isDisabled(), false, "Save .fprof must enable once frames arrive");
     await page.locator("#profiler-next-frame").click();
     await page.locator("#prof-rendering-details-card").waitFor({ state: "visible", timeout: 10000 });
     assert.match(await page.locator("#prof-det-draw-calls").textContent(), /\d+/);
@@ -301,22 +346,7 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
     await page.locator(".dock-tab", { hasText: "资源浏览器" }).click();
     assert.equal(await page.locator("#profiler-sidebar-panel").isVisible(), false, "leaving Profiler must restore previous right dock panel");
 
-    // Change an isolated stylesheet and verify HMR without reloading the document.
-    const probe = `hmr-probe-${process.pid}.css`;
-    const file = resolve("engine/editor/ui", probe);
-    await writeFile(file, ":root { --falx-probe: before }", { flag: "wx" });
-    try {
-      await page.evaluate(async url => {
-        await import(url);
-        window.hmrProbe = true;
-      }, "/" + probe);
-      await writeFile(file, ":root { --falx-probe: after }");
-      await page.waitForFunction(() => window.hmrProbe &&
-        getComputedStyle(document.documentElement).getPropertyValue("--falx-probe").trim() === "after");
-    } finally {
-      await unlink(file);
-    }
-
+    assert.ok(requestedUrls.every(url => !/\/@vite\/|\/@react-refresh|\/src\/.+\.tsx?(\?|$)/.test(url)));
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();

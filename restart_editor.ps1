@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-Unified Release launcher for the Falx Editor and local project dev server.
+Unified Release launcher for the Falx Editor and static Web editor with project API.
 .DESCRIPTION
 Save your work first. By default this builds and starts the Windows desktop editor
-(dist/editor-win/FalxEditor.exe) and the local Vite project dev server using Release
+(dist/editor-win/FalxEditor.exe) and the static Web editor with the project API using Release
 artifacts in the unified root target/ directory. Pass -Web to open the browser editor
 instead, or -NoOpen to start only the project server. Press Ctrl+C to stop the server.
-Use -Loopback -ReadOnly for a local preview. The CLI precompresses Web runtime files
+Use -Loopback -ReadOnly for a local preview. The CLI precompresses the UI and Web runtime
 on every launch and reuses cached encodings of unchanged files.
 .EXAMPLE
 .\restart_editor.ps1
@@ -26,8 +26,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-function Get-FalxDevServer([string]$ServerExe) {
-    # Vite owns the public port in `editor` mode; falx-cli owns it directly in `serve` mode.
+function Get-FalxProjectServer([string]$ServerExe) {
+    # Recognize a legacy Vite child only when this repository's CLI is its parent.
     $owners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue |
         Select-Object -ExpandProperty OwningProcess -Unique)
     if (!$owners.Count) { return }
@@ -105,7 +105,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Windows editor build failed ($LASTEXITCODE)." }
     }
 
-    $server = Get-FalxDevServer -ServerExe $serverExe
+    $server = Get-FalxProjectServer -ServerExe $serverExe
     Write-Host "Stopping the previous project server on port $Port"
     if ($launchDesktop) {
         foreach ($editor in Get-Process -Name FalxEditor -ErrorAction SilentlyContinue) {
@@ -128,12 +128,12 @@ try {
         Start-Process -FilePath $editorExe
     }
 
-    # All modes run the CLI's Web build and precompression step before Vite listens.
+    # The CLI builds and precompresses dist/editor before serving the UI and project API.
     $serverArgs = @('editor', '--project', $Project, '--port', "$Port")
     if ($Loopback) { $serverArgs += @('--host', '127.0.0.1') }
     if ($ReadOnly) { $serverArgs += '--read-only' }
     $url = "http://127.0.0.1:$Port"
-    Write-Host "Starting project server ($modeLabel) for $Project on $url with Brotli and gzip"
+    Write-Host "Building and serving the static Web editor ($modeLabel) for $Project on $url with Brotli and gzip"
     if (!$Web -or $NoOpen) {
         & $serverExe @serverArgs
         # Stop-Process returns -1 to this terminal when the next run replaces us.

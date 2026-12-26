@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "editor:dev": "vite --config engine/editor/ui/vite.config.ts",
+    "editor": "cargo run --locked --release -p falx-cli -- editor",
+    "editor:dev": "npm run editor --",
     "editor:build": "cargo run --locked --release -p falx-cli -- build",
     "editor:build-ui": "vite build --config engine/editor/ui/vite.config.ts",
     "editor:typecheck": "tsc --noEmit -p engine/editor/ui/tsconfig.json",

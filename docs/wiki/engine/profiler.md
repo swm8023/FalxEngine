@@ -25,7 +25,7 @@ flowchart LR
     Worker <--> LocalDisk["本机 showSaveFilePicker / OPFS 与 File.slice()"]
 ```
 
-- **编辑器本地分析**：纯浏览器内存直通。前端经 `engine_profiler_*` Wasm 导出从线性内存读出块字节后，以 Transferable `ArrayBuffer` 零拷贝转移给独立 Web Worker，不经过后端 HTTP/WebSocket 或 Vite 代理。 [浏览器运行时导出](../../../engine/runtime/application/browser.rs) · [前端 Wasm 桥](../../../engine/editor/ui/src/core/wasmBridge.ts) · [Profiler Worker](../../../engine/editor/ui/src/panels/profiler/profilerWorker.ts)
+- **编辑器本地分析**：纯浏览器内存直通。前端经 `engine_profiler_*` Wasm 导出从线性内存读出块字节后，以 Transferable `ArrayBuffer` 零拷贝转移给独立 Web Worker，不经过后端 HTTP/WebSocket。 [浏览器运行时导出](../../../engine/runtime/application/browser.rs) · [前端 Wasm 桥](../../../engine/editor/ui/src/core/wasmBridge.ts) · [Profiler Worker](../../../engine/editor/ui/src/panels/profiler/profilerWorker.ts)
 - **远端单连接调试**：由编辑器后端（[Profiler 桥接](../../../engine/tools/cli/profiler_bridge.rs)）主动向目标控制端口建立单条双向 TCP 长连接，复用该连接发送控制命令与接收 `FLXPF001` 二进制分块。连接成功后目标仅进入待命态，收到开始采集指令后才采集。
 - **独立 Web 发布中转**：开启 `profiler` 导出 Web 时，`falx-web-server` 启用内置 `WebProfilerRelay`，浏览器实例通过同源 `/__falx_profiler/ws` 注册待命，编辑器经控制端口拉取在线实例列表并选择目标实例。 [独立 Web 发布服务](../../../engine/launchers/web-server/web_server.rs) · [Web Profiler 客户端](../../../engine/launchers/web/host/profiler-client.js)
 - **零新增第三方 crate**：RFC 6455 WebSocket 升级（独立线程，不占用 HTTP 64 并发工作池）与二进制分块协议均采用纯 Rust 标准库实现，`--locked` 依赖树保持不变。 [WebSocket 协议](../../../engine/runtime/platform/websocket.rs) · [HTTP 服务升级](../../../engine/runtime/platform/http_server.rs)

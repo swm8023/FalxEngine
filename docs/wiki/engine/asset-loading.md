@@ -171,7 +171,7 @@ flowchart LR
 
 ### 模式 1：纯 Web 单工程编辑器（`falx-cli editor` / `falx-cli serve`）
 
-Web 编辑器由 [WasmEngineBridge](../../../engine/editor/ui/src/core/wasmBridge.ts) 与 [ProjectClient](../../../engine/editor/ui/src/core/projectStorage.ts) 驱动：开发态（`editor`）由 Vite 代理转发至 Rust 后端，生产态（`serve`）直接由内置 [StaticServer](../../../engine/runtime/platform/http_server.rs) 提供静态前端与后端 API。
+Web 编辑器由 [WasmEngineBridge](../../../engine/editor/ui/src/core/wasmBridge.ts) 与 [ProjectClient](../../../engine/editor/ui/src/core/projectStorage.ts) 驱动。`editor` 先构建静态工作台，`serve` 直接复用已有构建。二者均通过内置 [StaticServer](../../../engine/runtime/platform/http_server.rs) 在同一端口提供前端和工程 API。
 
 ```mermaid
 sequenceDiagram
@@ -230,7 +230,7 @@ sequenceDiagram
 
 ## 核心性能优化点与实测数据
 
-优化前，在本地开发态 `editor`（Vite 模式）下通过抓包与 Chrome CDP CPU Profile 分析 `examples/college-office`（682 个注册资产、469 个场景实际引用 `.fcook`，原始总计 `1,674.98 MiB`，含 9 张 4K `rgba8_unorm` 光照图共 `576 MiB`），定位到三大瓶颈：React 全树高频重绘（开发态下占 ~24s / 70%，含开发版 JSX 校验开销）；1.67 GiB 未压缩传输在 1 Gbps LAN 上天然需要 ~17.5s，且造成 1.96 GiB Wasm 内存驻留；单次短连接 HTTP 与 O(N²) 依赖重扫。
+历史测量中，在原开发态 `editor`（Vite 模式）下通过抓包与 Chrome CDP CPU Profile 分析 `examples/college-office`（682 个注册资产、469 个场景实际引用 `.fcook`，原始总计 `1,674.98 MiB`，含 9 张 4K `rgba8_unorm` 光照图共 `576 MiB`），定位到三大瓶颈：React 全树高频重绘（开发态下占 ~24s / 70%，含开发版 JSX 校验开销）；1.67 GiB 未压缩传输在 1 Gbps LAN 上天然需要 ~17.5s，且造成 1.96 GiB Wasm 内存驻留；单次短连接 HTTP 与 O(N²) 依赖重扫。
 
 针对上述根因实施了六项协同优化：
 
@@ -249,7 +249,7 @@ sequenceDiagram
 
 ### 3. 服务端 HTTP/1.1 Keep-Alive 与磁盘缓存分块流式直出
 
-[Web 构建](../../../engine/tools/cli/web_build.rs) 与 [Web 导出](../../../engine/tools/cli/export.rs) 在宿主文件写完后执行同一个[预压缩脚本](../../../engine/tools/precompress-web.mjs)。开发服务、静态编辑器和完整或云播放器都为 Wasm、JS、CSS、`.fshader` 生成 Brotli 和 Gzip 两份副本。缓存位于 `build/web-compression/`，命中时校验原件和压缩数据的 SHA-256。开发模式中 Vite 动态转换的界面模块仍可热更新。
+[Web 构建](../../../engine/tools/cli/web_build.rs) 与 [Web 导出](../../../engine/tools/cli/export.rs) 在宿主文件写完后执行同一个[预压缩脚本](../../../engine/tools/precompress-web.mjs)。静态编辑器和完整或云播放器都为 Wasm、JS、CSS、`.fshader` 生成 Brotli 和 Gzip 两份副本。缓存位于 `build/web-compression/`，命中时校验原件和压缩数据的 SHA-256。每次启动 `editor` 都会执行预压缩并复用未变化的文件。
 
 [HTTP 协商](../../../engine/runtime/platform/http_server/encoding.rs) 按浏览器声明的优先级选取文件，优先级相同时优先 Brotli。各版本使用独立的 ETag，均返回 `Vary: Accept-Encoding`。允许原件时，Range 按原文件偏移读取。压缩副本缺失或比原件旧时可回退。签名云资源与 `.fpak` 仍走原有哈希校验和分段读取流程。
 
@@ -279,7 +279,7 @@ sequenceDiagram
 
 #### 2026-12-22 编辑器复测
 
-本机 Windows、RTX 5070、Vite 开发服务，服务端 Cook 缓存已热。739 个实体、883 个注册资产。场景引用 469 个不同的外部资产，包括 348 张纹理（含 9 张光照图）、120 个网格和 1 份 IBL。统计截止到 `assetsSettled`，耗时包含首帧之后的渐进加载。Web 从导航开始计时，桌面端从点击连接开始计时。
+历史测试环境为本机 Windows、RTX 5070、Vite 开发服务，服务端 Cook 缓存已热。739 个实体、883 个注册资产。场景引用 469 个不同的外部资产，包括 348 张纹理（含 9 张光照图）、120 个网格和 1 份 IBL。统计截止到 `assetsSettled`，耗时包含首帧之后的渐进加载。Web 从导航开始计时，桌面端从点击连接开始计时。
 
 | 路径 | 本轮优化前 | 本轮优化后 | 成品数据量 |
 | --- | --- | --- | --- |
@@ -298,8 +298,8 @@ Web 首次 GPU 提交在 1.19–1.29 秒，当前帧所需图形管线全部就�
 
 | 场景 | 历史 `psoWarm` | 完整收敛 `settled` | `.fcook` 传输量 | Wasm 内存峰值 | 前端缓存 / 原图请求 |
 | --- | --- | --- | --- | --- | --- |
-| 优化前基准（本地开发态 `editor`，Vite 模式） | `1.15 ~ 1.94s` | `40.0 ~ 42.2s` | `1,674.98 MiB` | `1,965.5 MiB` | `0 / 0` |
-| **优化后：本地开发态 `editor`（Vite HMR）** | **`2.26s`** | **`6.44s`** | **`715.93 MiB`** | **`153.3 MiB`** | **`0 / 0`** |
+| 优化前基准（历史开发态 `editor`，Vite 模式） | `1.15 ~ 1.94s` | `40.0 ~ 42.2s` | `1,674.98 MiB` | `1,965.5 MiB` | `0 / 0` |
+| **优化后：历史开发态 `editor`（Vite HMR）** | **`2.26s`** | **`6.44s`** | **`715.93 MiB`** | **`153.3 MiB`** | **`0 / 0`** |
 | **优化后：本地 `serve`（纯净测量）** | **`0.82s`**（冷首开 `1.67s`） | **`4.69s`**（冷首开 `6.27s`） | **`715.93 MiB`** | **`151.2 MiB`** | **`0 / 0`** |
 | **优化后：模拟 1 Gbps LAN（`100 MiB/s`, `1ms`）** | **`0.99s`** | **`9.22s`** | **`715.93 MiB`** | **`166.3 MiB`** | **`0 / 0`** |
 
