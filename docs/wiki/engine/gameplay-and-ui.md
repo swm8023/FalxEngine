@@ -111,9 +111,11 @@ impl GameplayHost for Behavior {
 
 ## Play 的启动和帧循环
 
-[GameUpdateSystem](../../../engine/runtime/application/systems.rs) 是行为更新的统一入口，原有 `GameplayHost` 回调签名保持不变。输入、UI 预布局与交互排在它之前，延迟切图、动画、变换、流送与提取排在它之后。开始一帧时还会尝试完成上一帧等待文件的切图。切图与停止命令在释放旧世界前执行 `on_stop`。
+[GameUpdateSystem](../../../engine/runtime/application/world_frame.rs) 是行为更新的统一入口，原有 `GameplayHost` 回调签名保持不变。输入、UI 预布局与交互排在它之前，延迟切图、动画、变换、流送与提取排在它之后。开始一帧时还会尝试完成上一帧等待文件的切图。切图与停止命令在释放旧世界前执行 `on_stop`。
 
 编辑态和只读预览会跳过行为。暂停或玩法故障时，UI 交互和行为系统跳过，动画步长归零，布局、资源回执、Cell 挂卸与渲染仍可继续。系统有独立的运行条件，扩展系统应自行处理其暂停条件。
+
+编辑器按[撤销差量](../../../engine/editor/service/scene_change.rs)保存被修改组件的原值、移除的实体和新增编号。启动 Play 时从当前编辑结果生成独立快照。例如，角色局部 X 从 5 编辑到 8，未保存时点 Play，游戏从 8 移动到 30。脚本此时查 `LocalTransform` 得到 30。停止后回到 8，撤销回到 5，重做并保存后重开得到 8。若游戏需要出生点，应在玩法中显式记录。
 
 1. 点击 Play 后才取路径映射并编译或复用匹配版本的玩法模块。准备期间可以停止。取消后到达的异步回调不得启动会话。
 2. 当前场景的未保存快照通过[公共分区器](../../../engine/tools/resource-build/partition/partition.rs)进入独立的 `WORLD_PLAY`。远处尚未挂载的 Cell 内部没有可供玩法查询的 Entity。另一场景作为跳转目标时只保存 UID。

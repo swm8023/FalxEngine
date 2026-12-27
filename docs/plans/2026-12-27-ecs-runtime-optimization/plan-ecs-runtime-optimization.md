@@ -1,6 +1,6 @@
 # ECS 运行时优化 Implementation Plan
 
-> **For agentic workers:** REQUIRED SKILL: Use implement to execute this plan task-by-task. Respect the handed-off git_state: inherit prepared, otherwise prepare; use git-workflow for checkpoint/finalize. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SKILL: Use implement to execute this plan task-by-task. Respect the handed-off git_state: inherit prepared, otherwise prepare; use git-workflow for checkpoint/finalize. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** 在编辑和玩法使用同一个组件类型，按 World 调度系统并减少每帧工作量。
 
@@ -55,7 +55,11 @@
 
 **Acceptance:** 规格 11 至 15，三轮同机基线与候选数据可核对，实绘、游戏和多端回归有证据。
 
-- [ ] 交替运行基线和候选 CPU 及内存测试，核查访问量、驻点和时延。运行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test city_gpu -- --ignored --nocapture` 检查画面。
-- [ ] 运行 `cargo test --workspace --release --locked`、Web 和 Android Release 检查、`npm run editor:typecheck` 及浏览器测试。复验机库和三张地图，按证据处理问题。
-- [ ] 更新六篇 wiki，运行 `node C:/Users/suweimin/.agents/skills/wiki/scripts/wiki-tool.mjs validate docs/wiki`，检查链接并记录数据。
-- [ ] Git checkpoint via `git-workflow` 提交验证和文档，按仓库偏好 finalize。
+- [x] 交替运行基线和候选 CPU 及内存测试，核查访问量、驻点和时延。运行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test city_gpu -- --ignored --nocapture` 检查画面。
+- [x] 运行 `cargo test --workspace --release --locked`、Web 和 Android Release 检查、`npm run editor:typecheck` 及浏览器测试。复验机库和三张地图，按证据处理问题。
+- [x] 更新六篇 wiki，运行 `node C:/Users/suweimin/.agents/skills/wiki/scripts/wiki-tool.mjs validate docs/wiki`，检查链接并记录数据。
+- [x] Git checkpoint via `git-workflow` 提交验证和文档，按仓库偏好 finalize。
+
+[完整对照、范围与复现方法](results.md)含三轮原始数据、逐项内存、Vulkan 两次首次绘制诊断、真实工程请求统计及后续优先项。浏览器初次回归有一条定位旧系统名的断言超时，更新后 3 个编辑器用例复跑通过，独立 Web 导出及切图通过。工作区和各端的检查结果见报告。
+
+按仓库 Git 偏好交付至任务分支。主工作区含未跟踪的本机工程 `examples/starfall-front/`，保留现场，暂缓自动合并和删除任务分支。

@@ -37,7 +37,11 @@
 
 ## 同一帧内怎样选择和挂载 Cell
 
-[帧调度](../../../engine/runtime/application/systems.rs)只采集一次 Streaming Source。编辑态的[范围和层](../../../engine/runtime/scene/streaming/source.rs)、[Level](../../../engine/runtime/scene/streaming/level.rs) 与 [Cell](../../../engine/runtime/scene/streaming/section_box.rs) 共用快照。普通文件中的实体随文件创建，分区世界的 Cell 只有挂载后才产生内部实体。
+[帧调度](../../../engine/runtime/application/world_frame.rs)只采集一次 Streaming Source。编辑态的[范围和层](../../../engine/runtime/scene/streaming/source.rs)、[Level](../../../engine/runtime/scene/streaming/level.rs) 与 [Cell](../../../engine/runtime/scene/streaming/section_box.rs) 共用快照。普通文件中的实体随文件创建，分区世界的 Cell 只有挂载后才产生内部实体。
+
+每个分区的只读清单由实例共享。[空间索引](../../../engine/runtime/scene/streaming/spatial.rs)按分区的局部坐标选出候选。范围、来源、所属 Level 变换、数据层、固定请求和代理组变化都会使判定失效。重新判定时还要合入常驻、已挂载、等待和需要退出的 Cell。静止时仍处理文件完成事件与等待队列，避免全量距离计算。
+
+`evaluate_levels` 和 `evaluate_cells` 计算意图。`commit_levels` 和 `commit_cells` 在独占访问期间修改结构，按文件原子提交。新挂载的子树在选档前补算变换。新来源从下帧参与，玩法的下一次查询能看到完整文件。
 
 每个世界的 `WorldStreamingState.mount_budget` 默认允许每帧新挂 256 个文件内实体、累计提交时间 2,000 微秒。两项都属于软限制，任一项设为 0 可单独关闭。判断发生在文件之间。队首即使单独超限也能整批提交，耗时计入统计，玩法查询只看到完整文件。首次打开主文件和编辑态整文件创建不消耗这份运行中预算。动态子 Level 的常驻 Cell 和普通分区 Cell 共享预算。
 
@@ -47,10 +51,10 @@
 
 1. [需求系统](../../../engine/runtime/scene/streaming/demand.rs) 在各 World 中收集组件声明、动画使用、布局结果和行为需求。渲染需求来自实际选中的网格、材质槽和纹理。Hard 随组件持有，Soft 在使用或明确预备时持有。
 2. [驻留管理器](../../../engine/runtime/residency/residency.rs) 为同一 UID 和类型合并读取。租约分别记录是否必需、是否需要 GPU。高优先级使用者可以提升排队任务。最后一个请求撤回后，宿主取消在途读取，过期票据无法安装数据。
-3. 宿主提交 CPU 成品和版本，命令系统安装成品。CPU 采样无需等待几何上传。渲染侧按 GPU 租约预上传并回报就绪、失败和回收。重新导入时旧版本的成功回执不能覆盖新版本。
+3. 宿主提交 CPU 成品和版本，命令系统安装成品。CPU 采样无需等待几何上传。渲染侧按 GPU 租约预上传并回报就绪、失败和回收。重新导入时旧版本的成功或失败回执不能覆盖新版本。
 4. 切换绑定时先取得新需求，再撤回旧需求。停止 Play 会销毁独立世界并释放其持有权。无持有者的成品进入宽限期，按 CPU 和显存预算回收。手动清理闲置缓存仍可主动触发。
 
-稳定帧复用[网格准备结果](../../../engine/runtime/scene/streaming/lod_cut.rs)和内置 UID。切换 LOD、替换资产或重新导入后按依赖版本更新，GPU 就绪状态仍独立检查。单独修改材质参数无需重写几何绑定。几何进度按持有者增量更新，同一资源被多个实体引用时只算一次。
+[选档](../../../engine/runtime/scene/streaming/lod_cut/selection.rs)读取来源、相机视角、世界变换和组件变化。[材质需求](../../../engine/runtime/scene/streaming/lod_cut/binding.rs)按稳定槽位解析网格默认值、跨档复用和实例覆盖。共享不可变档位与槽表，单个实例改装不改写其他实例。[绑定提交](../../../engine/runtime/scene/streaming/lod_cut/commit.rs)等待新依赖就绪后切换，期间保留旧表现。[移除处理](../../../engine/runtime/scene/streaming/lod_cut/removal.rs)回收失效持有者。几何进度按持有者增量更新，同一资源被多个实体引用时只算一次。
 
 ## 检查与排障
 

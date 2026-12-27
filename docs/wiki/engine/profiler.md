@@ -120,5 +120,7 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 ```
 
 - [CPU 漫游](../../../engine/runtime/tests/city_roam.rs)包括命令提交、成品安装、帧调度、增量提取、RenderScene 同步与上传队列收集。虚拟文件按需生成，模拟 GPU 回执。对照开启与关闭预算两组结果时，一起检查访问、重复读取、挂卸次数、驻点就绪、延后帧和退出后的租约。
-- `city_system_timings` 单独打开 ECS Monitor 计时。统计实际执行的系统，采样和快照开销留在诊断运行中。
+- `city_system_timings` 单独打开 ECS Monitor，按阶段列出实际执行的系统。依赖判断、结构提交、绑定与提取分别计时。并行时不能直接把系统时间相加。
+- [内存测试](../../../engine/runtime/tests/city_roam/memory.rs)用 `--ignored --exact memory::city_memory --test-threads=1 --nocapture` 单独运行。加 `--features ecs-monitor` 可查看组件名。常规耗时对照关闭 Monitor 和内存计数。表预留、组件内联及资产统计已经部分或全部包含在跟踪堆中，不应相加。
 - [Windows Vulkan 漫游](../../../engine/tools/shader-build/tests/city_gpu.rs)离屏绘制 1280 × 720 的低多边形城区。`wall` 包含串行等待 GPU 的开销，`gpu` 来自硬件时间戳。冷态单列 Shader 编译、设备打开与首轮绘制。额外像素校验使用同相机的空场景作参照，放在计时区间外。测试不包含真实项目的磁盘或网络传输，不能据此预测手机帧率。
+- 另设 `FALX_CITY_TRACE_FIRST_DRAW=1` 重跑 Vulkan 用例，可查看冷启动各帧的 CPU 作用域。诊断开销应与常规绘制分开。参见[同机三轮对照与实测范围](../../plans/2026-12-27-ecs-runtime-optimization/results.md)。

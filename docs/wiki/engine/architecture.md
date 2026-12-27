@@ -84,7 +84,7 @@ flowchart LR
 
 | 来源 | 执行位置 | 宿主职责 |
 | --- | --- | --- |
-| 游戏帧 | [应用 Schedule](../../../engine/runtime/application/systems.rs) 按活动槽位运行，场景内的扩展 Schedule 在动画和层级传播之间运行 | 提交输入和帧间隔，接收场景增量与 UI 绘制列表 |
+| 游戏帧 | [应用 Schedule](../../../engine/runtime/application/systems.rs) 选择世界并处理切图。[World Schedule](../../../engine/runtime/application/world_frame.rs) 处理输入、UI、玩法、动画、变换、流送与绑定。项目扩展排在动画和层级传播之间 | 提交输入和帧间隔，接收场景增量与 UI 绘制列表 |
 | 打开场景、进入 Play、暂停、相机和异步结果 | [运行时命令](../../../engine/runtime/application/commands.rs) 经同步 Schedule 执行 | IO 读取和解码，GPU 上传与绘制，携带请求票据或版本回报完成状态 |
 | 编辑工程 | [AuthoringWorld](../../../engine/editor/project/project.rs) 用独立的 `apply_authoring_edits` 系统更新组件与父子关系 | UI 提交修改，工程服务维护源文件、索引、撤销和保存 |
 | 预览 | [模型预览](../../../engine/editor/web/animation_preview.rs)、[投影控制](../../../engine/editor/web/projection.rs)、[UI 预览](../../../engine/editor/web/editor_web.rs) 在编辑器专用命令中更新对应槽位 | 编辑器外壳转发操作和显示结果 |
@@ -93,7 +93,9 @@ flowchart LR
 
 ## 编辑态 World 与组件注册
 
-[派生宏](../../../engine/macros/component/lib.rs)从具名字段生成 [FalxComponent](../../../engine/runtime/fileloader/ecs_asset.rs) 的类型键、版本和属性描述。组件定义位于 `engine/runtime/scene/components/` 并在[注册表](../../../engine/runtime/scene/components/components.rs)中显式注册。持久字段可通过 `#[falx(kind = "asset:Mesh")]` 标注资源类型，`#[falx(transient)]` 标记的临时字段加载时恢复默认值。注册表负责类型校验和组件读写，行为仍由各系统按具体类型查询。
+[派生宏](../../../engine/macros/component/lib.rs)生成 [FalxComponent](../../../engine/runtime/fileloader/ecs_asset.rs) 的类型键、版本和属性描述。[组件注册表](../../../engine/runtime/scene/components/components.rs)中每个概念只注册一次。`PERSISTENT` 决定组件是否参与持久化，`#[falx(transient)]` 可排除整个组件或单个字段。临时字段重载后取默认值，仍占用运行内存。例如 `TransformAnimator` 保存动作、速度和播放选项，播放时间不写入文件。
+
+[文件转换](../../../engine/runtime/scene/components/persistence.rs)保留已有 `falx.*` 键、资产 UID 和材质槽。旧文件的 `Pose` 字段在安装时生成 `LocalTransform`，只查询和修改后者。`WorldTransform` 是层级传播的计算结果。每个文件实例独立寻址，卸载时连同实体映射一起释放。
 
 [编辑器服务](../../../engine/editor/service/editor_service.rs)从编辑态 World 读组件，在应用事务前检查变换、父链、版本和引用。渲染预览和 Play 使用独立的 World。[组件面板](../../../engine/editor/ui/src/panels/ComponentInspector.tsx)与已有的专用属性控件共享编辑事务。逐实体格式、行为绑定和只读预览见[玩法与 UI](gameplay-and-ui.md)。
 
