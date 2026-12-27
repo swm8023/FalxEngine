@@ -197,13 +197,23 @@ export type EditorInputEvent =
   | { type: "key_up"; key: string }
   | { type: "text_input"; text: string }
   | { type: "pointer_move"; x: number; y: number }
+  | { type: "pointer_delta"; dx: number; dy: number }
   | { type: "pointer_down"; button: "left" | "right" | "middle"; x: number; y: number }
   | { type: "pointer_up"; button: "left" | "right" | "middle"; x: number; y: number }
   | { type: "pointer_leave" }
   | { type: "touch_start" | "touch_move" | "touch_end"; id: number; x: number; y: number }
   | { type: "touch_cancel"; id: number }
   | { type: "wheel"; dx: number; dy: number }
+  | { type: "window_focus_changed"; focused: boolean }
+  | { type: "safe_area_changed"; top: number; right: number; bottom: number; left: number }
+  | { type: "cursor_lock_changed"; locked: boolean }
   | { type: "focus_lost" };
+
+export type PlayWindowCommand =
+  | { type: "set_cursor_visible"; visible: boolean }
+  | { type: "set_cursor_locked"; locked: boolean }
+  | { type: "request_exit" }
+  | { type: string; [key: string]: unknown };
 
 // Used only before engine initialization and by the UI mock. Live defaults
 // (including all per-effect resets) come from Rust alongside the settings.

@@ -14,6 +14,7 @@ import type {
   MaterialTomlV2,
   ModelInspection,
   PlayStateSnapshot,
+  PlayWindowCommand,
   PostProcessSettings,
   ShaderCompileDiagnostic,
   ShaderInspectionPayload,
@@ -87,6 +88,7 @@ export interface EngineBridge {
   playPause(paused: boolean): void;
   playStop(): void;
   getPlayState(): PlayStateSnapshot;
+  takePlayWindowCommands?(): PlayWindowCommand[];
   pushInput(events: EditorInputEvent | EditorInputEvent[]): void;
   previewCamera?(pose: ViewPose, cut: boolean): void;
   focusEntity?(id: number, aspect: number): void;

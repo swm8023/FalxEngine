@@ -137,6 +137,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     const canvas = canvasRef.current;
     if (!isPlaying || !bridge || !canvas) return;
     canvas.focus({ preventScroll: true });
+    let composing = false;
     const toLocal = (ev: PointerEvent): [number, number] => {
       const rect = canvas.getBoundingClientRect();
       return [ev.clientX - rect.left, ev.clientY - rect.top];
@@ -147,7 +148,37 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
         bridge.pushInput(ev);
       } catch {}
     };
+    const applyPieWindowCommands = () => {
+      if (useEditorStore.getState().playStatus === "starting") return;
+      const cmds = bridge.takePlayWindowCommands?.() ?? [];
+      for (const cmd of cmds) {
+        if (cmd.type === "set_cursor_visible") {
+          canvas.style.cursor = cmd.visible ? "" : "none";
+        } else if (cmd.type === "set_cursor_locked") {
+          if (cmd.locked) {
+            try {
+              const maybePromise = canvas.requestPointerLock?.() as unknown as Promise<void> | undefined;
+              maybePromise?.catch?.(() => {
+                send({ type: "cursor_lock_changed", locked: false });
+              });
+            } catch {
+              send({ type: "cursor_lock_changed", locked: false });
+            }
+          } else if (document.pointerLockElement === canvas) {
+            document.exitPointerLock?.();
+          }
+        }
+      }
+    };
+    const cmdTimer = window.setInterval(applyPieWindowCommands, 33);
+
     const onMove = (ev: PointerEvent) => {
+      if (document.pointerLockElement === canvas) {
+        if (ev.movementX || ev.movementY) {
+          send({ type: "pointer_delta", dx: ev.movementX, dy: ev.movementY });
+        }
+        return;
+      }
       const [x, y] = toLocal(ev);
       if (ev.pointerType === "touch") return send({ type: "touch_move", id: ev.pointerId, x, y });
       send({ type: "pointer_move", x, y });
@@ -155,7 +186,9 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     const onDown = (ev: PointerEvent) => {
       canvas.focus({ preventScroll: true });
       const [x, y] = toLocal(ev);
-      canvas.setPointerCapture(ev.pointerId);
+      if (document.pointerLockElement !== canvas) {
+        try { canvas.setPointerCapture(ev.pointerId); } catch {}
+      }
       if (ev.pointerType === "touch") return send({ type: "touch_start", id: ev.pointerId, x, y });
       const button = mapPlayButton(ev.button);
       if (!button) return;
@@ -172,19 +205,34 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       send(ev.pointerType === "touch" ? { type: "touch_cancel", id: ev.pointerId } : { type: "focus_lost" });
     };
     const onLeave = (ev: PointerEvent) => {
-      if (ev.pointerType !== "touch") send({ type: "pointer_leave" });
+      if (ev.pointerType !== "touch" && document.pointerLockElement !== canvas) {
+        send({ type: "pointer_leave" });
+      }
     };
     const onWheel = (ev: WheelEvent) => {
       ev.preventDefault();
-      const scale = ev.deltaMode === 1 ? 16 : 1;
-      send({ type: "wheel", dx: ev.deltaX * scale, dy: ev.deltaY * scale });
+      const scale = ev.deltaMode === 1 ? 1 : ev.deltaMode === 2 ? 10 : 1 / 36;
+      send({ type: "wheel", dx: -ev.deltaX * scale, dy: -ev.deltaY * scale });
+    };
+    const onCompositionStart = () => { composing = true; };
+    const onCompositionEnd = (ev: CompositionEvent) => {
+      composing = false;
+      if (ev.data) send({ type: "text_input", text: ev.data });
     };
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (composing || ev.isComposing || ev.key === "Process") return;
       if (ev.code === "Escape") {
         if (ev.shiftKey) {
           ev.preventDefault();
           ev.stopPropagation();
+          canvas.style.cursor = "";
+          if (document.pointerLockElement === canvas) document.exitPointerLock?.();
           stopPlay();
+          return;
+        }
+        if (document.pointerLockElement === canvas) {
+          // First Esc unlocks pointer lock before exiting Play Mode.
+          document.exitPointerLock?.();
           return;
         }
         const liveCaptured = useEditorStore.getState().pollPlayState()?.uiCapturedKeyboard ?? false;
@@ -207,10 +255,19 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       }
     };
     const onKeyUp = (ev: KeyboardEvent) => {
+      if (composing || ev.isComposing || ev.key === "Process") return;
       const key = mapPlayKeyCode(ev.code);
       if (key) send({ type: "key_up", key });
     };
-    const onBlur = () => send({ type: "focus_lost" });
+    const onPointerLockChange = () => {
+      const locked = document.pointerLockElement === canvas;
+      send({ type: "cursor_lock_changed", locked });
+    };
+    const onPointerLockError = () => {
+      send({ type: "cursor_lock_changed", locked: false });
+    };
+    const onFocus = () => send({ type: "window_focus_changed", focused: true });
+    const onBlur = () => send({ type: "window_focus_changed", focused: false });
 
     canvas.addEventListener("pointermove", onMove);
     canvas.addEventListener("pointerdown", onDown);
@@ -218,19 +275,36 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     canvas.addEventListener("pointercancel", onCancel);
     canvas.addEventListener("pointerleave", onLeave);
     canvas.addEventListener("wheel", onWheel, { passive: false });
+    canvas.addEventListener("compositionstart", onCompositionStart);
+    canvas.addEventListener("compositionend", onCompositionEnd);
+    window.addEventListener("compositionstart", onCompositionStart);
+    window.addEventListener("compositionend", onCompositionEnd);
     window.addEventListener("keydown", onKeyDown, { capture: true });
     window.addEventListener("keyup", onKeyUp, { capture: true });
+    window.addEventListener("focus", onFocus);
     window.addEventListener("blur", onBlur);
+    document.addEventListener("pointerlockchange", onPointerLockChange);
+    document.addEventListener("pointerlockerror", onPointerLockError);
     return () => {
+      window.clearInterval(cmdTimer);
+      canvas.style.cursor = "";
+      if (document.pointerLockElement === canvas) document.exitPointerLock?.();
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerdown", onDown);
       canvas.removeEventListener("pointerup", onUp);
       canvas.removeEventListener("pointercancel", onCancel);
       canvas.removeEventListener("pointerleave", onLeave);
       canvas.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("compositionstart", onCompositionStart);
+      canvas.removeEventListener("compositionend", onCompositionEnd);
+      window.removeEventListener("compositionstart", onCompositionStart);
+      window.removeEventListener("compositionend", onCompositionEnd);
       window.removeEventListener("keydown", onKeyDown, { capture: true });
       window.removeEventListener("keyup", onKeyUp, { capture: true });
+      window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
+      document.removeEventListener("pointerlockchange", onPointerLockChange);
+      document.removeEventListener("pointerlockerror", onPointerLockError);
     };
   }, [isPlaying, bridge, canvasRef, stopPlay]);
 

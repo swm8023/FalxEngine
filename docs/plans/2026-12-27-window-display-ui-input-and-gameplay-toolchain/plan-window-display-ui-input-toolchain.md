@@ -107,11 +107,11 @@
 
 **Acceptance:** Web standalone player applies `boot.json` window title, bridges Fullscreen API + `F11`/`Alt+Enter`, Pointer Lock + `movementX/Y`, `visibilitychange`, CSS `safe-area-inset-*`, `compositionend` IME, and normalized wheel lines; Web & Windows Editor PIE set `is_pie_embedded = true`, isolate non-PIE window commands, allow PIE cursor lock/hide with guaranteed restore on `Esc`/`StopPlay`, support `compositionend` IME and normalized wheel, and `falx-editor-win` batches PIE inputs asynchronously without blocking sync XHR.
 
-- [ ] **Step 1:** Inspect `browser.rs`, `editor_web.rs`, `engine.js`, `ViewportStage.tsx`, `nativeEngine.ts`, and `editor-win/{commands,host,windows}.rs`; add Rust unit tests in `falx-editor` verifying PIE `WindowState.is_pie_embedded == true`, isolation of resize/fullscreen/title/present-mode commands, `RequestExit -> stopRequested`, and cursor-lock reset on `stop_play`.
-- [ ] **Step 2:** Run `cargo test --release --locked -p falx-editor` to confirm RED failure on PIE window-command tests.
-- [ ] **Step 3:** Extend `browser.rs` and `editor_web.rs` with `engine_set_window_state`, `engine_take_window_commands`, `editor_take_play_window_commands`, `is_pie_embedded`, and `stop_play` cursor cleanup; update `engine.js` & `index.html` (`viewport-fit=cover`, Fullscreen, PointerLock, `compositionend`, `safe-area-inset-*`, normalized wheel, `visibilitychange`, title sync); update `ViewportStage.tsx`, `wasmBridge.ts`, `nativeEngine.ts` (async batched `editor_push_input` queue instead of sync XHR), and `editor-win` command/host handling.
-- [ ] **Step 4:** Run `npm run editor:typecheck`, `npm run editor:build-ui`, `cargo test --release --locked -p falx-editor`, and `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings`; confirm all pass cleanly.
-- [ ] **Step 5:** Git checkpoint via `git-workflow`; record commit hash + subject.
+- [x] **Step 1:** Inspect `browser.rs`, `editor_web.rs`, `engine.js`, `ViewportStage.tsx`, `nativeEngine.ts`, and `editor-win/{commands,host,windows}.rs`; add Rust unit tests in `falx-editor` verifying PIE `WindowState.is_pie_embedded == true`, isolation of resize/fullscreen/title/present-mode commands, `RequestExit -> stopRequested`, and cursor-lock reset on `stop_play`.
+- [x] **Step 2:** Run `cargo test --release --locked -p falx-editor` to confirm RED failure on PIE window-command tests.
+- [x] **Step 3:** Extend `browser.rs` and `editor_web.rs` with `engine_set_window_state`, `engine_take_window_commands`, `editor_take_play_window_commands`, `is_pie_embedded`, and `stop_play` cursor cleanup; update `engine.js` & `index.html` (`viewport-fit=cover`, Fullscreen, PointerLock, `compositionend`, `safe-area-inset-*`, normalized wheel, `visibilitychange`, title sync); update `ViewportStage.tsx`, `wasmBridge.ts`, `nativeEngine.ts` (async batched `editor_push_input` queue instead of sync XHR), and `editor-win` command/host handling.
+- [x] **Step 4:** Run `npm run editor:typecheck`, `npm run editor:build-ui`, `cargo test --release --locked -p falx-editor`, and `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings`; confirm all pass cleanly.
+- [x] **Step 5:** Git checkpoint via `git-workflow`; record commit hash + subject.
 
 ---
 

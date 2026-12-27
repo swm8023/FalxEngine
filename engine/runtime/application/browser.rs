@@ -735,6 +735,8 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
         streamer.enqueue_required(entry_scene_uid, Some(ResourceKind::Scene));
     }
 
+    let win_cfg = boot.effective_window_config();
+    let win_title = boot.effective_window_title().to_owned();
     let play_config = PlayConfig {
         world_id: WorldId(1),
         default_font: boot.default_font,
@@ -745,6 +747,9 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
 
     with(|s| {
         s.app = Application::default();
+        let mut ws = crate::window::WindowState::from_config(&win_cfg, &win_title);
+        ws.physical_size = [s.width.max(1), s.height.max(1)];
+        s.app.set_window_state(ws);
         for (&scene, &manifest) in &boot.world_manifests {
             s.app.dispatch(super::AssetCommand::Manifest(scene,Some(manifest)));
         }
@@ -804,6 +809,63 @@ pub fn push_input_json(bytes: &[u8]) -> Result<()> {
 
 pub fn set_dpi_scale(scale: f32) {
     with(|s| s.app.set_dpi_scale(scale));
+}
+
+#[derive(serde::Deserialize, Default)]
+struct WindowStatePatch {
+    title: Option<String>,
+    mode: Option<crate::window::WindowMode>,
+    focused: Option<bool>,
+    minimized: Option<bool>,
+    cursor_visible: Option<bool>,
+    cursor_locked: Option<bool>,
+    safe_area_insets: Option<crate::window::SafeAreaInsets>,
+    fullscreen_shortcuts: Option<bool>,
+    is_pie_embedded: Option<bool>,
+}
+
+pub fn set_window_state_json(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let patch: WindowStatePatch = serde_json::from_slice(bytes)
+        .map_err(|e| Error(format!("invalid window state patch: {e}")))?;
+    with(|s| {
+        let ws = s.app.window_state_mut();
+        if let Some(title) = patch.title {
+            ws.title = title;
+        }
+        if let Some(mode) = patch.mode {
+            ws.mode = mode;
+        }
+        if let Some(focused) = patch.focused {
+            ws.focused = focused;
+        }
+        if let Some(minimized) = patch.minimized {
+            ws.minimized = minimized;
+        }
+        if let Some(visible) = patch.cursor_visible {
+            ws.cursor_visible = visible;
+        }
+        if let Some(locked) = patch.cursor_locked {
+            ws.cursor_locked = locked;
+        }
+        if let Some(insets) = patch.safe_area_insets {
+            ws.safe_area_insets = insets;
+        }
+        if let Some(shortcuts) = patch.fullscreen_shortcuts {
+            ws.fullscreen_shortcuts = shortcuts;
+        }
+        if let Some(pie) = patch.is_pie_embedded {
+            ws.is_pie_embedded = pie;
+        }
+    });
+    Ok(())
+}
+
+pub fn take_window_commands_json() -> Vec<u8> {
+    let cmds = with(|s| s.app.take_window_commands());
+    serde_json::to_vec(&cmds).unwrap_or_else(|_| b"[]".to_vec())
 }
 
 pub fn ui_captured_pointer() -> bool {
@@ -1288,6 +1350,16 @@ macro_rules! export_browser_runtime {
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_set_dpi_scale(scale: f32) {
             browser::set_dpi_scale(scale);
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_set_window_state() -> i32 {
+            let bytes = browser::input();
+            browser::result(browser::set_window_state_json(&bytes))
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_take_window_commands() -> i32 {
+            browser::output(browser::take_window_commands_json());
+            0
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_ui_captured_pointer() -> bool {

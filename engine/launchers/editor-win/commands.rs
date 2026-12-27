@@ -170,9 +170,19 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
         "editor_play_stop" => json!(status(e::editor_play_stop())?),
         "editor_play_state" => json!(status(e::editor_play_state())?),
         "editor_push_input" => json!(status(e::editor_push_input())?),
+        "editor_take_play_window_commands" => {
+            json!(status(e::editor_take_play_window_commands())?)
+        }
         "engine_push_input" => json!(status(rt::result(rt::push_input_json(&rt::input())))?),
         "engine_set_dpi_scale" => {
             rt::set_dpi_scale(arg(a, 0)?);
+            json!(0)
+        }
+        "engine_set_window_state" => {
+            json!(status(rt::result(rt::set_window_state_json(&rt::input())))?)
+        }
+        "engine_take_window_commands" => {
+            rt::output(rt::take_window_commands_json());
             json!(0)
         }
         "engine_ui_captured_pointer" => json!(rt::ui_captured_pointer()),

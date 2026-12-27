@@ -1152,6 +1152,10 @@ export class MockEngineBridge implements EngineBridge {
     // Mock preview ignores runtime gameplay input.
   }
 
+  takePlayWindowCommands(): [] {
+    return [];
+  }
+
   setRenderGraphCaptureMode(mode: RgCaptureMode): void {
     if (mode === RgCaptureMode.CaptureNextFrame) {
       this.rgFrameCounter += 1;

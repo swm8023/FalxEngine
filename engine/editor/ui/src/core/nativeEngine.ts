@@ -95,9 +95,43 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
   let hud: Uint8Array = new Uint8Array();
   let hudRead = 0;
   let snapshot: ReturnType<RuntimeHandle["state"]> | undefined;
+  let pendingInputs: unknown[] = [];
+  let inputFlushScheduled = false;
+  let inputChain: Promise<void> = Promise.resolve();
+  function flushInputs() {
+    inputFlushScheduled = false;
+    if (!pendingInputs.length || disposed) return;
+    const batch = pendingInputs;
+    pendingInputs = [];
+    const payload = encoder.encode(JSON.stringify(batch));
+    inputChain = inputChain.then(() =>
+      request("editor_push_input", [], payload).then(() => {}, () => {})
+    );
+  }
+  function pushInputAsync(events: unknown) {
+    if (disposed) return;
+    if (Array.isArray(events)) {
+      for (const ev of events) pendingInputs.push(ev);
+    } else if (events !== undefined && events !== null) {
+      pendingInputs.push(events);
+    }
+    if (!inputFlushScheduled && pendingInputs.length) {
+      inputFlushScheduled = true;
+      queueMicrotask(flushInputs);
+    }
+  }
   // Compatibility for immediate edit results used by the existing synchronous
   // inspector. The host defers the request and runs it on the session thread.
   function invoke(name: string, ...args: unknown[]) {
+    if (name === "editor_push_input") {
+      if (input) {
+        try {
+          pushInputAsync(JSON.parse(decoder.decode(input)));
+        } catch {}
+        input = undefined;
+      }
+      return 0;
+    }
     if (name === "editor_geometry") {
       const id = Number(args[0]);
       requested.add(id);
@@ -163,6 +197,7 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
     }
     if (!rendering && bounds[2] && bounds[3]) {
       rendering = true;
+      flushInputs();
       const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
       const ids = Array.from(requested).slice(0, 256);
       requested.clear();
@@ -206,6 +241,7 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
   return {
     decoder, exports, state, platform: "pc", projectId: hello.project, attached,
     assetStream,
+    pushInput: pushInputAsync,
     pick: async (x, y, aspect) => (await request("editor_pick", [x, y, aspect])).value,
     ecsMonitor: (enabled) => {
       const read = monitorQueue.then(() => request("editor_ecs_monitor", [enabled]));

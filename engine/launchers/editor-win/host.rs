@@ -53,6 +53,7 @@ pub struct App {
     pub restart: Cell<Option<bool>>,
     pub capture: Cell<Option<u64>>,
     pub visible: Cell<bool>,
+    pub mouse_tracked: Cell<bool>,
 }
 
 fn post(controller: &ICoreWebView2Controller, msg: Value) -> Result<()> {
@@ -479,6 +480,7 @@ fn start() -> Any<()> {
             restart: Cell::new(None),
             capture: Cell::new(None),
             visible: Cell::new(false),
+            mouse_tracked: Cell::new(false),
         });
         UI.with(|v| v.replace(Some(app.clone())));
         win::resize(hwnd, &app.login)?;

@@ -24,6 +24,7 @@ export interface RuntimeHandle {
   };
   begin?: () => void;
   pick?: (x: number, y: number, aspect: number) => Promise<number>;
+  pushInput?: (events: unknown) => void;
   ecsMonitor?: (enabled: boolean) => Promise<Uint8Array>;
   camera: () => { eye: [number, number, number]; lookAt: [number, number, number] };
   exports: Record<string, (...args: unknown[]) => unknown>;

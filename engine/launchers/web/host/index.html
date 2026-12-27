@@ -1,9 +1,15 @@
 <!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Falx Game</title>
 <style>
+  :root {
+    --falx-sat: env(safe-area-inset-top, 0px);
+    --falx-sar: env(safe-area-inset-right, 0px);
+    --falx-sab: env(safe-area-inset-bottom, 0px);
+    --falx-sal: env(safe-area-inset-left, 0px);
+  }
   html,body { margin:0; width:100%; height:100%; background:#0e121a; color:#d6dde8; font:14px system-ui,sans-serif; }
   canvas { display:block; width:100%; height:100%; touch-action:none; }
   #status { position:fixed; bottom:20px; left:24px; white-space:pre-wrap; pointer-events:none; }

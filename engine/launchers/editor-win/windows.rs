@@ -24,6 +24,7 @@ use windows::{
 
 pub const QUIT: u32 = WM_APP + 2;
 pub const OPEN: u32 = WM_APP + 3;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 // Keep the OS resize frame, system menu and minimize/maximize styles. A page
 // opts in only after its replacement buttons have mounted. Old servers and
@@ -221,6 +222,20 @@ impl Overlay {
             y: (l.0 >> 16) as i16 as i32,
         };
         unsafe {
+            if matches!(msg, WM_MOUSEMOVE)
+                && let Some(app) = host::current()
+                && !app.mouse_tracked.get()
+            {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    app.mouse_tracked.set(true);
+                }
+            }
             if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
@@ -375,7 +390,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     app.overlay.mouse(hwnd, msg, w, l);
                     return LRESULT(0);
                 }
+                WM_MOUSELEAVE_MSG if app.active.get() => {
+                    app.mouse_tracked.set(false);
+                    app.overlay.mouse(hwnd, msg, w, l);
+                    return LRESULT(0);
+                }
                 WM_KILLFOCUS => unsafe {
+                    app.mouse_tracked.set(false);
                     let _ = ReleaseCapture();
                 },
                 WM_SETFOCUS if app.active.get() => unsafe {

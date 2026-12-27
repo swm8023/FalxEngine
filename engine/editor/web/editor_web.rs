@@ -1278,6 +1278,7 @@ pub fn editor_play_start() -> i32 {
         clear_play_files();
         let partitioned = stage_partition(active_scene_uid, &active_scene)?;
         runtime::with(|s| -> Result<()> {
+            s.app.set_pie_embedded(true);
             s.app
                 .install_streamed_asset(active_scene_uid, CookedAsset::Scene(active_scene.clone()));
             if partitioned {
@@ -1395,6 +1396,12 @@ pub fn editor_play_state() -> i32 {
 pub fn editor_push_input() -> i32 {
     let bytes = runtime::input();
     runtime::result(runtime::push_input_json(&bytes))
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_take_play_window_commands() -> i32 {
+    runtime::output(runtime::take_window_commands_json());
+    0
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -2161,6 +2168,78 @@ mod payload_tests {
         assert!(parsed.is_none());
         assert!(!commit);
         assert!(cancel);
+    }
+
+    #[test]
+    fn pie_window_state_isolation_and_cursor_cleanup() {
+        use falx_runtime::{
+            gameplay::{GameplayContext, GameplayHost},
+            window::{PresentMode, WindowCommand, WindowMode},
+        };
+
+        struct PieWindowDriver;
+        impl GameplayHost for PieWindowDriver {
+            fn on_start(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
+                assert!(ctx.window().is_pie_embedded);
+                ctx.set_window_mode(WindowMode::BorderlessFullscreen);
+                ctx.set_window_size(1920, 1080);
+                ctx.set_window_title("ShouldBeFiltered");
+                ctx.set_present_mode(PresentMode::Immediate);
+                ctx.set_cursor_visible(false);
+                ctx.set_cursor_locked(true);
+                ctx.request_exit();
+                Ok(())
+            }
+        }
+
+        EDITOR.with(|e| {
+            *e.borrow_mut() = Editor::new(DirectoryProject::new("PieTest"));
+        });
+        runtime::with(|s| {
+            s.width = 640;
+            s.height = 480;
+            s.app = falx_runtime::application::Application::default();
+        });
+
+        assert_eq!(editor_play_start(), 0);
+        assert!(runtime::with(|s| s.app.window_state().is_pie_embedded));
+
+        runtime::with(|s| {
+            s.app
+                .play_session_mut()
+                .unwrap()
+                .set_rust_host(Box::new(PieWindowDriver));
+            s.app.game(0.016).unwrap();
+        });
+
+        assert_eq!(editor_take_play_window_commands(), 0);
+        let cmds: Vec<WindowCommand> =
+            serde_json::from_slice(&runtime::with(|s| s.output.clone())).unwrap();
+        assert_eq!(
+            cmds,
+            vec![
+                WindowCommand::SetCursorVisible { visible: false },
+                WindowCommand::SetCursorLocked { locked: true },
+                WindowCommand::RequestExit,
+            ]
+        );
+
+        assert_eq!(editor_play_state(), 0);
+        let state: serde_json::Value =
+            serde_json::from_slice(&runtime::with(|s| s.output.clone())).unwrap();
+        assert_eq!(state["stopRequested"], true);
+
+        assert_eq!(editor_play_stop(), 0);
+        assert_eq!(editor_take_play_window_commands(), 0);
+        let cleanup: Vec<WindowCommand> =
+            serde_json::from_slice(&runtime::with(|s| s.output.clone())).unwrap();
+        assert_eq!(
+            cleanup,
+            vec![
+                WindowCommand::SetCursorLocked { locked: false },
+                WindowCommand::SetCursorVisible { visible: true },
+            ]
+        );
     }
 }
 

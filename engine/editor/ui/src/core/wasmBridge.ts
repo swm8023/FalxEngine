@@ -30,6 +30,7 @@ import type {
   MaterialTomlV2,
   ModelInspection,
   PlayStateSnapshot,
+  PlayWindowCommand,
   PostProcessSettings,
   ShaderCompileDiagnostic,
   ShaderInspectionPayload,
@@ -911,8 +912,21 @@ export class EditorEngineBridge implements EngineBridge {
   pushInput(events: EditorInputEvent | EditorInputEvent[]): void {
     const engine = this.engine;
     if (!engine) return;
+    if (engine.pushInput) {
+      engine.pushInput(events);
+      return;
+    }
     engine.input(JSON.stringify(events));
     engine.call("editor_push_input");
+  }
+
+  takePlayWindowCommands(): PlayWindowCommand[] {
+    const engine = this.engine;
+    if (!engine || typeof engine.exports.editor_take_play_window_commands !== "function") {
+      return [];
+    }
+    engine.call("editor_take_play_window_commands");
+    return JSON.parse(engine.decoder.decode(engine.output())) as PlayWindowCommand[];
   }
 
   setRenderGraphCaptureMode(mode: RgCaptureMode): void {

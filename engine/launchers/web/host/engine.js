@@ -218,6 +218,9 @@ export async function createEngine(canvas, bindingsUrl, report = console.log, ph
         // forward them, including the resources needed to recover next frame.
         assetStream?.pumpPlayScene();
       }
+      if (!exports.editor_open_bootstrap && typeof exports.engine_take_window_commands === "function") {
+        engine.applyWindowCommands?.(engine.takeWindowCommands());
+      }
       const warmed = String(exports.engine_pso_warm());
       if (canvas.dataset.psoWarm !== warmed) canvas.dataset.psoWarm = warmed;
       if (!exports.editor_open_bootstrap && typeof exports.engine_assets_settled === "function") {
@@ -241,6 +244,66 @@ export async function createEngine(canvas, bindingsUrl, report = console.log, ph
   const assetStream = exports.WebEditorStream ? editorTransport(new exports.WebEditorStream(), input) : undefined;
   const engine = {
     exports, mounts, call, input, output, decoder, assetStream,
+    windowConfig: null,
+    setWindowState(patch) {
+      if (typeof exports.engine_set_window_state !== "function") return;
+      input(JSON.stringify(patch));
+      call("engine_set_window_state");
+    },
+    takeWindowCommands() {
+      if (typeof exports.engine_take_window_commands !== "function") return [];
+      call("engine_take_window_commands");
+      return JSON.parse(decoder.decode(output()));
+    },
+    applyWindowCommands(commands) {
+      for (const cmd of commands || []) {
+        switch (cmd?.type) {
+          case "set_title":
+            if (typeof cmd.title === "string") document.title = cmd.title;
+            break;
+          case "set_mode":
+            if (cmd.mode === "borderless_fullscreen") {
+              if (!document.fullscreenElement) {
+                (canvas.requestFullscreen?.() ?? document.documentElement.requestFullscreen?.())?.catch?.(() => {});
+              }
+            } else if (document.fullscreenElement) {
+              document.exitFullscreen?.().catch?.(() => {});
+            }
+            break;
+          case "toggle_fullscreen":
+            if (document.fullscreenElement) {
+              document.exitFullscreen?.().catch?.(() => {});
+            } else {
+              (canvas.requestFullscreen?.() ?? document.documentElement.requestFullscreen?.())?.catch?.(() => {});
+            }
+            break;
+          case "set_cursor_visible":
+            canvas.style.cursor = cmd.visible ? "" : "none";
+            break;
+          case "set_cursor_locked":
+            if (cmd.locked) {
+              try {
+                const maybePromise = canvas.requestPointerLock?.();
+                maybePromise?.catch?.(() => {
+                  engine.pushInput({ type: "cursor_lock_changed", locked: false });
+                  engine.setWindowState({ cursor_locked: false });
+                });
+              } catch {
+                engine.pushInput({ type: "cursor_lock_changed", locked: false });
+                engine.setWindowState({ cursor_locked: false });
+              }
+            } else if (document.pointerLockElement === canvas) {
+              document.exitPointerLock?.();
+            }
+            break;
+          case "request_exit":
+            canvas.style.cursor = "";
+            if (document.pointerLockElement === canvas) document.exitPointerLock?.();
+            if (document.fullscreenElement) document.exitFullscreen?.().catch?.(() => {});
+            break;
+        }
+      }
+    },
     async loadGameplay(revision, signal) {
       const version = revision ? "&revision=" + encodeURIComponent(revision) : "";
       const response = await fetch("/api/gameplay/build?target=web" + version, {method:"POST", credentials:"same-origin", cache:"no-store", signal});
@@ -272,6 +335,9 @@ export async function createEngine(canvas, bindingsUrl, report = console.log, ph
       const fs = new HttpFileSystem(base);
       const bootBytes = await fs.readAll(bootPath);
       const boot = JSON.parse(decoder.decode(bootBytes));
+      engine.windowConfig = boot.window ?? null;
+      const resolvedTitle = (boot.window?.title && boot.window.title.trim()) || boot.name || "";
+      if (resolvedTitle) document.title = resolvedTitle;
       let source = fs;
       if (boot.cloud) {
         const { CloudFileSystem } = await import("./cloud-cache.js");
@@ -372,14 +438,51 @@ export function mapDomMouseButton(button) {
   return null;
 }
 
+export function normalizeDomWheelLines(event) {
+  const scale = event.deltaMode === 1 ? 1 : event.deltaMode === 2 ? 10 : 1 / 36;
+  return [-event.deltaX * scale, -event.deltaY * scale];
+}
+
+function readSafeAreaInsets() {
+  const probe = document.createElement("div");
+  probe.style.cssText =
+    "position:fixed;inset:0;pointer-events:none;visibility:hidden;" +
+    "padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);";
+  document.body.appendChild(probe);
+  const cs = getComputedStyle(probe);
+  const parse = v => { const n = Number.parseFloat(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+  const insets = {
+    top: parse(cs.paddingTop),
+    right: parse(cs.paddingRight),
+    bottom: parse(cs.paddingBottom),
+    left: parse(cs.paddingLeft),
+  };
+  probe.remove();
+  return insets;
+}
+
 export function bindGameplayInput(canvas, engine) {
   if (canvas.tabIndex < 0) canvas.tabIndex = 0;
+  let composing = false;
   const pos = event => {
     const rect = canvas.getBoundingClientRect();
     return [event.clientX - rect.left, event.clientY - rect.top];
   };
   const send = ev => { try { engine.pushInput(ev); } catch {} };
+  const syncSafeArea = () => {
+    const insets = readSafeAreaInsets();
+    send({ type: "safe_area_changed", ...insets });
+    try { engine.setWindowState?.({ safe_area_insets: insets }); } catch {}
+  };
+  syncSafeArea();
+
   canvas.addEventListener("pointermove", event => {
+    if (document.pointerLockElement === canvas) {
+      if (event.movementX || event.movementY) {
+        send({ type: "pointer_delta", dx: event.movementX, dy: event.movementY });
+      }
+      return;
+    }
     const [x, y] = pos(event);
     if (event.pointerType === "touch") return send({ type: "touch_move", id: event.pointerId, x, y });
     send({ type: "pointer_move", x, y });
@@ -387,7 +490,9 @@ export function bindGameplayInput(canvas, engine) {
   canvas.addEventListener("pointerdown", event => {
     canvas.focus({ preventScroll: true });
     const [x, y] = pos(event);
-    canvas.setPointerCapture(event.pointerId);
+    if (document.pointerLockElement !== canvas) {
+      try { canvas.setPointerCapture(event.pointerId); } catch {}
+    }
     if (event.pointerType === "touch") return send({ type: "touch_start", id: event.pointerId, x, y });
     const button = mapDomMouseButton(event.button);
     if (!button) return;
@@ -404,13 +509,35 @@ export function bindGameplayInput(canvas, engine) {
     send(event.pointerType === "touch" ? { type: "touch_cancel", id: event.pointerId } : { type: "focus_lost" });
   });
   canvas.addEventListener("pointerleave", event => {
-    if (event.pointerType !== "touch") send({ type: "pointer_leave" });
+    if (event.pointerType !== "touch" && document.pointerLockElement !== canvas) {
+      send({ type: "pointer_leave" });
+    }
   });
   canvas.addEventListener("wheel", event => {
-    const scale = event.deltaMode === 1 ? 16 : 1;
-    send({ type: "wheel", dx: event.deltaX * scale, dy: event.deltaY * scale });
+    const [dx, dy] = normalizeDomWheelLines(event);
+    send({ type: "wheel", dx, dy });
   }, { passive: true });
+
+  const onCompositionStart = () => { composing = true; };
+  const onCompositionEnd = event => {
+    composing = false;
+    if (event.data) send({ type: "text_input", text: event.data });
+  };
+  canvas.addEventListener("compositionstart", onCompositionStart);
+  canvas.addEventListener("compositionend", onCompositionEnd);
+  window.addEventListener("compositionstart", onCompositionStart);
+  window.addEventListener("compositionend", onCompositionEnd);
+
   window.addEventListener("keydown", event => {
+    if (composing || event.isComposing || event.key === "Process") return;
+    const shortcuts = engine.windowConfig?.fullscreen_shortcuts ?? true;
+    if (shortcuts && (event.code === "F11" || (event.altKey && event.code === "Enter"))) {
+      event.preventDefault();
+      if (!event.repeat) {
+        engine.applyWindowCommands?.([{ type: "toggle_fullscreen" }]);
+      }
+      return;
+    }
     const batch = [];
     const key = mapDomKeyCode(event.code);
     if (key) batch.push({ type: "key_down", key });
@@ -420,8 +547,37 @@ export function bindGameplayInput(canvas, engine) {
     if (batch.length) send(batch);
   });
   window.addEventListener("keyup", event => {
+    if (composing || event.isComposing || event.key === "Process") return;
     const key = mapDomKeyCode(event.code);
     if (key) send({ type: "key_up", key });
   });
-  window.addEventListener("blur", () => send({ type: "focus_lost" }));
+  document.addEventListener("pointerlockchange", () => {
+    const locked = document.pointerLockElement === canvas;
+    send({ type: "cursor_lock_changed", locked });
+    try { engine.setWindowState?.({ cursor_locked: locked }); } catch {}
+  });
+  document.addEventListener("pointerlockerror", () => {
+    send({ type: "cursor_lock_changed", locked: false });
+    try { engine.setWindowState?.({ cursor_locked: false }); } catch {}
+  });
+  document.addEventListener("fullscreenchange", () => {
+    const mode = document.fullscreenElement ? "borderless_fullscreen" : "windowed";
+    try { engine.setWindowState?.({ mode }); } catch {}
+  });
+  document.addEventListener("visibilitychange", () => {
+    const hidden = document.hidden;
+    const focused = !hidden && document.hasFocus();
+    send({ type: "window_focus_changed", focused });
+    try { engine.setWindowState?.({ focused, minimized: hidden }); } catch {}
+  });
+  window.addEventListener("focus", () => {
+    send({ type: "window_focus_changed", focused: true });
+    try { engine.setWindowState?.({ focused: true, minimized: false }); } catch {}
+  });
+  window.addEventListener("blur", () => {
+    send({ type: "window_focus_changed", focused: false });
+    try { engine.setWindowState?.({ focused: false }); } catch {}
+  });
+  window.addEventListener("resize", syncSafeArea);
+  window.addEventListener("orientationchange", syncSafeArea);
 }
