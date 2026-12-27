@@ -140,6 +140,8 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 
 单测 ECS 时用 `city_hlod_ecs` 记录各阶段耗时，用 `city_hlod_ecs_timings` 单独定位系统开销。两者都调用 [Application::simulate](../../../engine/runtime/application/application.rs)。计时包含相机命令、成品安装、模拟驻留回执、玩法和世界系统、资源请求与回收队列。文件生成、回执模拟器和逐帧检查在计时区间外。测试跳过 UI 绘制列表、渲染场景提取与同步、CPU 绘制帧构造和实际 GPU 工作。完整 CPU 路径保留在 `city_hlod_roam`，Vulkan 绘制单独运行。
 
+用 [`memory::city_hlod_ecs_memory`](../../../engine/runtime/tests/city_roam/memory.rs) 在独立进程跑同一条纯 ECS 路线。驻点的 `inline` 是活跃实体组件按布局计算的内联字节数，`dense_reserved` 按表容量计，`live` 和 `peak` 是整个进程从测试开始跟踪的 Rust 堆请求量，包含虚拟文件、资产和校验数据。各项有重叠。分阶段的 `bytes_per_frame` 只统计帧计时区间内的分配请求，回收不会抵消该值。分配计数会改变耗时，比较帧时间时单独跑 `city_hlod_ecs`。
+
 用 `city_hlod_math` 单独测一次距离和四个进入阈值的比较。测试在驻点取已挂载的四档建筑，分别从连续坐标数组和组件引用读取数据，按跨区路线重复取样 1,024 次并核对两组档位和。固定样本只测算术和读取，不含 ECS 查询、滞回、预取、HLOD、资源或绑定工作。
 
 跨区 128 帧的 `boundary LOD` 分别记录扫描数、完整选档数、复用决策数和目标从一个有效档位切到另一个有效档位的次数。首次出现和退出均不计入 `switches`。目标档位可以先变化，显示要等新资源就绪。`boundary total` 另统计交给资源系统的任务数、实际重建的材质依赖图数和修改的绑定数。结合 `full binding refreshes`、读取次数和移动量判断是否存在重复工作。用 `city_hlod_progress` 逐帧从固定网格和目标 LOD 租约重建唯一资源集合，与进度系统的总数和成员逐一核对。
@@ -147,6 +149,7 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 ```powershell
 cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_math --nocapture --test-threads=1
 cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_ecs --nocapture --test-threads=1
+cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact memory::city_hlod_ecs_memory --nocapture --test-threads=1
 cargo test --release --locked -p falx-runtime --features ecs-monitor --test city_roam -- --ignored --exact city_hlod_ecs_timings --nocapture --test-threads=1
 cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_progress --test-threads=1
 cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_roam --nocapture --test-threads=1

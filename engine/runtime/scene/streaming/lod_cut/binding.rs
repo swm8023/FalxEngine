@@ -1,7 +1,8 @@
 //! Resolve only the slots present on selected meshes. Cache immutable dependency
 //! graphs across entities, while keeping lease ownership with the consumer.
 use super::*;
-use crate::ecs::DetectChangesMut;
+use crate::ecs::{DetectChangesMut, system::Local};
+use crate::residency::AssetResidencyState;
 
 #[derive(Default)]
 pub(super) struct BindingInputs<'a> {
@@ -73,11 +74,30 @@ impl BindingInputs<'_> {
 }
 
 impl PreparedMesh {
-    fn versions_match(&self, store: &AssetStore) -> bool {
+    fn versions_match(
+        &self,
+        store: &AssetStore,
+        meshes_changed: bool,
+        materials_changed: bool,
+    ) -> bool {
+        // Mesh streaming commonly advances only the geometry generation.
+        // The mesh, when present, always owns the first version.
+        if meshes_changed
+            && !self.mesh.is_nil()
+            && store
+                .resident_version(ResourceKind::Mesh, self.mesh)
+                .unwrap_or(0)
+                != self.versions[0]
+        {
+            return false;
+        }
+        if !materials_changed {
+            return true;
+        }
         self.assets
             .iter()
-            .filter(|(_, kind)| matches!(kind, ResourceKind::Mesh | ResourceKind::Material))
-            .zip(&self.versions)
+            .filter(|(_, kind)| *kind == ResourceKind::Material)
+            .zip(self.versions.iter().skip(usize::from(!self.mesh.is_nil())))
             .all(|(&(uid, kind), &v)| store.resident_version(kind, uid).unwrap_or(0) == v)
     }
 
@@ -99,22 +119,58 @@ impl PreparedMesh {
     ) -> bool {
         let mut ready = !self.mesh.is_nil();
         for &(uid, kind) in &self.assets {
-            if uid.is_nil() || crate::fileloader::uid::builtin_uids::is_builtin(uid) {
+            let entry = lifecycle.entry(uid, kind);
+            if let Some(entry) = entry {
+                if entry.builtin || uid.is_nil() {
+                    continue;
+                }
+                if entry.state.is_cpu_ready() {
+                    ready &= kind == ResourceKind::Material || entry.state.is_gpu_ready();
+                    continue;
+                }
+            } else if uid.is_nil() || crate::fileloader::uid::builtin_uids::is_builtin(uid) {
                 continue;
             }
-            if let Some(entry) = lifecycle.entry(uid, kind)
-                && entry.state.is_cpu_ready()
-            {
-                ready &= kind == ResourceKind::Material || entry.state.is_gpu_ready();
-            } else if let Some(version) = store.resident_version(kind, uid) {
+            if let Some(version) = store.resident_version(kind, uid) {
                 lifecycle.on_cpu_ready(uid, kind, version, store.cpu_bytes_of(kind, uid));
                 ready &= kind == ResourceKind::Material;
             } else {
-                lifecycle.request_reload(uid, kind, priority);
+                // A missing entry will be queued by the first lease. In-flight
+                // and failed reads still accept CPU deliveries above.
+                if entry.is_some_and(|e| {
+                    matches!(
+                        e.state,
+                        AssetResidencyState::Unloaded | AssetResidencyState::Evicting { .. }
+                    )
+                }) {
+                    lifecycle.request_reload(uid, kind, priority);
+                }
                 ready = false;
             }
         }
         ready
+    }
+}
+
+// Every checked graph stays alive in its Job until commit. During this pass
+// only CPU deliveries can advance readiness, and the first requester refreshes
+// every dependency and holds its leases. Never cache across system runs.
+struct DemandPass<'a> {
+    store: &'a AssetStore,
+    checked: &'a mut HashMap<usize, bool>,
+}
+
+impl DemandPass<'_> {
+    fn check(
+        &mut self,
+        graph: &Arc<PreparedMesh>,
+        priority: u8,
+        lifecycle: &mut AssetLifecycleManager,
+    ) -> bool {
+        *self
+            .checked
+            .entry(Arc::as_ptr(graph) as usize)
+            .or_insert_with(|| graph.ready_or_refresh(priority, self.store, lifecycle))
     }
 }
 
@@ -194,7 +250,11 @@ impl MaterialPool<'_> {
             && graph.authored.as_ref() == input.authored
             && graph.gameplay.as_ref() == input.gameplay
             && ((*meshes == mesh_generation && *materials == material_generation)
-                || graph.versions_match(self.store))
+                || graph.versions_match(
+                    self.store,
+                    *meshes != mesh_generation,
+                    *materials != material_generation,
+                ))
         {
             *meshes = mesh_generation;
             *materials = material_generation;
@@ -215,6 +275,10 @@ fn leases_match(
     desired: &[AssetKey],
     retained: Option<&PreparedMesh>,
 ) -> bool {
+    // Keys are unique within a graph and within a tier's lease list.
+    if leases.len() < desired.len() || (retained.is_none() && leases.len() != desired.len()) {
+        return false;
+    }
     // The usual case is an unchanged ordered list with no pending swap.
     if leases.len() == desired.len()
         && leases
@@ -240,8 +304,14 @@ fn extend_leases(
     lifecycle: &mut AssetLifecycleManager,
     stats: &mut BindingStats,
 ) {
+    // PreparedMesh::assets is already unique. Only compare against receipts
+    // from the previous graph, never against the batch we just appended.
+    let original = leases.len();
     for &(uid, kind) in desired {
-        if !leases.iter().any(|l| l.uid == uid && l.kind == kind) {
+        if !leases[..original]
+            .iter()
+            .any(|l| l.uid == uid && l.kind == kind)
+        {
             stats.leases_acquired += 1;
             leases.push(if kind == ResourceKind::Material {
                 lifecycle.acquire_cpu_lease(uid, kind, priority, false)
@@ -278,14 +348,14 @@ fn sync_tier_leases(
     resolved: &[(u8, Arc<PreparedMesh>)],
     target: Option<usize>,
     previous: Option<&PreparedMesh>,
-    store: &AssetStore,
+    pass: &mut DemandPass<'_>,
     lifecycle: &mut AssetLifecycleManager,
     stats: &mut BindingStats,
 ) -> (Option<bool>, Option<bool>) {
     let mut target_ready = None;
     let mut entry_ready = None;
     for ((i, prepared), &(_, priority)) in resolved.iter().zip(desired) {
-        let ready = prepared.ready_or_refresh(priority, store, lifecycle);
+        let ready = pass.check(prepared, priority, lifecycle);
         if *i == node.entry_lod {
             entry_ready = Some(ready);
         }
@@ -302,24 +372,52 @@ fn sync_tier_leases(
             .map_or(&[][..], |(_, p)| p.assets.as_slice())
     };
     let retained = |idx| previous.filter(|_| awaiting && active == Some(idx));
-    if resolved
-        .iter()
-        .all(|(idx, p)| p.assets.is_empty() || node.leased_lods.iter().any(|(i, _)| i == idx))
-        && node
-            .leased_lods
-            .iter()
-            .all(|(idx, leases)| leases_match(leases, keys(*idx), retained(*idx)))
+    // Entry and prefetch tiers often survive a target switch unchanged.
+    // Classify them once, including an outgoing tier held for a pending swap.
+    let mut settled = SmallVec::<[u8; 4]>::new();
+    for (idx, leases) in &node.leased_lods {
+        if leases_match(leases, keys(*idx), retained(*idx)) {
+            settled.push(*idx);
+        }
+    }
+    let needs_trim = settled.len() != node.leased_lods.len();
+
+    // A ready target can take the outgoing tier's receipts and buffer. Keep
+    // common materials/textures alive even when the two slot orders differ.
+    // Never take from an entry, prefetch or fallback that is still wanted.
+    let mut retired = SmallVec::<[AssetLease; 2]>::new();
+    if needs_trim
+        && target_ready == Some(true)
+        && let Some(next) = node.target_lod
+        && !node.leased_lods.iter().any(|&(idx, _)| idx == next)
+        && let Some(slot) = node.leased_lods.iter().position(|(idx, _)| {
+            Some(*idx) == active && keys(*idx).is_empty() && retained(*idx).is_none()
+        })
     {
-        return (target_ready, entry_ready);
+        let desired = keys(next);
+        let (idx, leases) = &mut node.leased_lods[slot];
+        *idx = next;
+        leases.retain(|lease| {
+            if desired.contains(&(lease.uid, lease.kind)) {
+                true
+            } else {
+                retired.push(*lease);
+                false
+            }
+        });
     }
 
     // Acquire before releasing so a shared dependency never drops to zero.
     for ((idx, prepared), &(_, priority)) in resolved.iter().zip(desired) {
+        if prepared.assets.is_empty() || settled.contains(idx) {
+            continue;
+        }
         let slot = node
             .leased_lods
             .iter()
             .position(|(i, _)| i == idx)
             .unwrap_or_else(|| {
+                settled.push(*idx);
                 node.leased_lods
                     .push((*idx, Vec::with_capacity(prepared.assets.len())));
                 node.leased_lods.len() - 1
@@ -332,10 +430,18 @@ fn sync_tier_leases(
             stats,
         );
     }
-    node.leased_lods.retain(|(idx, leases)| {
-        trim_leases(leases, keys(*idx), retained(*idx), lifecycle, stats);
-        !leases.is_empty()
-    });
+    if needs_trim {
+        stats.leases_released += retired.len();
+        for lease in retired {
+            lifecycle.release_lease(lease);
+        }
+        node.leased_lods.retain(|(idx, leases)| {
+            if !settled.contains(idx) {
+                trim_leases(leases, keys(*idx), retained(*idx), lifecycle, stats);
+            }
+            !leases.is_empty()
+        });
+    }
     (target_ready, entry_ready)
 }
 
@@ -361,13 +467,14 @@ fn report_ready(node: &mut Mut<LodCutNode>, groups: &mut GroupResidencyTable, re
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn material_demand(
     mut work: ResMut<BindingWork>,
     mut stats: ResMut<BindingStats>,
     store: Res<AssetStore>,
     mut lifecycle: ResMut<AssetLifecycleManager>,
     mut groups: Option<ResMut<GroupResidencyTable>>,
+    mut checked: Local<HashMap<usize, bool>>,
     mut commands: Commands,
     mut renderers: Query<(
         Option<&MeshRenderer>,
@@ -382,6 +489,11 @@ pub(crate) fn material_demand(
     let work = &mut *work;
     let lifecycle = &mut *lifecycle;
     let stats = &mut *stats;
+    checked.clear();
+    let mut pass = DemandPass {
+        store: &store,
+        checked: &mut checked,
+    };
     if work.detached.groups_changed() {
         work.detached.update_groups(groups.as_deref_mut());
     }
@@ -478,7 +590,7 @@ pub(crate) fn material_demand(
                 leased,
                 target,
                 previous,
-                &store,
+                &mut pass,
                 lifecycle,
                 stats,
             );
@@ -516,7 +628,7 @@ pub(crate) fn material_demand(
         let request = job.tiers.first().filter(|_| !job.manual && node.is_none());
         let desired = request.map_or(&[][..], |(_, p)| p.assets.as_slice());
         let priority = job.desired.first().map_or(PRIORITY_NORMAL, |p| p.1);
-        let ready = request.map(|(_, p)| p.ready_or_refresh(priority, &store, lifecycle));
+        let ready = request.map(|(_, p)| pass.check(p, priority, lifecycle));
         if node.is_none() {
             job.checked = ready.map(|ready| (lifecycle.readiness_revision(), ready));
         }
@@ -548,4 +660,64 @@ pub(crate) fn material_demand(
     // A component removal may also promote a tiered renderer to fixed demand.
     // Hold its old references until the replacement ownership is installed.
     stats.leases_released += work.detached.release(lifecycle);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::residency::GpuResidencyEvent;
+    use crate::scene::assets::fallback_cube_mesh;
+
+    #[test]
+    fn shared_graph_rechecks_gpu_eviction_without_reacquiring_or_leasing_on_demand() {
+        let mut world = World::new(crate::foundation::WorldId(23));
+        let store = AssetStore::default();
+        let mut lifecycle = AssetLifecycleManager::default();
+        let uid = AssetUid::deterministic("mesh", "shared-eviction");
+        let kind = ResourceKind::Mesh;
+        let mut mesh = fallback_cube_mesh();
+        mesh.submeshes[0].default_material = None;
+        let renderer = MeshRenderer {
+            mesh: store.upsert_mesh(uid, Arc::new(mesh)),
+            materials: vec![],
+            lightmap: None,
+            cast_shadow: true,
+            receive_shadow: true,
+            reflection_plane: None,
+            render_layer_mask: 1,
+        };
+        let a = world.ecs.spawn(renderer.clone()).id();
+        let b = world.ecs.spawn(renderer.clone()).id();
+        let manual = world.ecs.spawn((renderer, AssetLoadMode::OnDemand)).id();
+        let uploaded = GpuResidencyEvent::Ready {
+            uid,
+            kind,
+            version: 1,
+            vram_bytes: 64,
+        };
+        for (event, visible, acquired) in [
+            (uploaded.clone(), true, 2),
+            (GpuResidencyEvent::Evicted { uid, kind }, false, 0),
+            (uploaded, true, 0),
+        ] {
+            lifecycle.on_gpu_event(event);
+            step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+            for entity in [a, b, manual] {
+                assert_eq!(
+                    world.ecs.get::<MeshBinding>(entity).unwrap().is_visible(),
+                    visible
+                );
+            }
+            let stats = world.ecs.resource::<BindingStats>();
+            assert_eq!(
+                (stats.leases_acquired, stats.leases_released),
+                (acquired, 0)
+            );
+            assert_eq!(lifecycle.entry(uid, kind).unwrap().gpu_refs, 2);
+            assert!(world.ecs.get::<EntityAssetLeases>(manual).is_none());
+            if !visible {
+                assert_eq!(lifecycle.pending_gpu_uploads(|_, _| true), [(uid, kind)]);
+            }
+        }
+    }
 }

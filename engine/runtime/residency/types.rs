@@ -168,6 +168,8 @@ pub struct AssetLease {
 pub struct AssetLifecycleEntry {
     pub uid: AssetUid,
     pub kind: ResourceKind,
+    // Immutable for the lifetime of the UID, including after a device reset.
+    pub(crate) builtin: bool,
     pub ref_count: u32,
     pub gpu_refs: u32,
     // Set when the current CPU version is handed to the renderer.
@@ -181,6 +183,36 @@ pub struct AssetLifecycleEntry {
     pub last_active_frame: u64,
     pub zero_ref_since_frame: Option<u64>,
     pub required: bool,
+}
+
+impl AssetLifecycleEntry {
+    pub(super) fn new(uid: AssetUid, kind: ResourceKind, now: u64) -> Self {
+        let builtin = crate::fileloader::uid::builtin_uids::is_builtin(uid);
+        Self {
+            uid,
+            kind,
+            builtin,
+            ref_count: 0,
+            gpu_refs: 0,
+            gpu_submitted: false,
+            gpu_failure: None,
+            required_refs: 0,
+            pin_count: 0,
+            state: if builtin {
+                AssetResidencyState::GpuReady {
+                    version: 1,
+                    vram_bytes: 0,
+                }
+            } else {
+                AssetResidencyState::Unloaded
+            },
+            cpu_bytes: 0,
+            gpu_bytes: 0,
+            last_active_frame: now,
+            zero_ref_since_frame: None,
+            required: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

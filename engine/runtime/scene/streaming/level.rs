@@ -435,6 +435,7 @@ impl World {
         // Remove descendant bindings and leases before removing the ECS parent.
         let mut cells: Vec<_> = placement.cells.values().copied().collect();
         cells.sort_unstable();
+        let mut work = crate::scene::UnmountWork::default();
         for &id in &cells {
             if self
                 .ecs
@@ -442,7 +443,8 @@ impl World {
                 .mounted
                 .contains_key(&id)
             {
-                self.unmount_section(id, lifecycle.as_deref_mut());
+                // Keep the per-file order and recheck after nested Level teardown.
+                self.unmount_siblings(&[id], lifecycle.as_deref_mut(), &mut work);
             }
         }
         if !cells.is_empty()

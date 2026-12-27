@@ -174,10 +174,12 @@ pub(crate) fn select_lod(
     // A new index is built from live entities each tick. Even if an entity
     // slot gets recycled between systems it can only cause an extra refresh.
     work.changed_inputs.clear();
-    for entity in &changes {
+    // QueryIter::for_each folds whole tables, keeping optional-column checks
+    // out of the per-entity cursor on this high-volume tick scan.
+    changes.iter().for_each(|entity| {
         work.changed_inputs
             .grow_and_insert(entity.index_u32() as usize);
-    }
+    });
     // Changed<T> alone cannot detect the removal of an override or gate.
     let mut had_removals = false;
     let mut record_removal = |e| {
@@ -196,7 +198,10 @@ pub(crate) fn select_lod(
     removed.gameplay.read().for_each(&mut record_removal);
     removed.authored.read().for_each(&mut record_removal);
     removed.skin.read().for_each(&mut record_removal);
-    removed.lod.read().for_each(&mut record_removal);
+    for entity in removed.lod.read() {
+        work.members.remove(entity);
+        record_removal(entity);
+    }
     work.detached.owners().for_each(&mut record_removal);
     // Coalesce retirement during streaming bursts, and sweep the remaining
     // weak keys once the queue settles. No strong asset ownership is extended.
@@ -286,27 +291,56 @@ pub(crate) fn select_lod(
                 || groups.as_ref().is_some_and(DetectChanges::is_changed)));
     work.has_groups = has_groups;
     let group_inputs_changed = work.groups_dirty;
+    stats.lod_scanned = nodes.count();
+    // No payload reads on a settled frame. Include output changes from the
+    // last commit: a new active tier can move the hysteresis boundary.
+    if !camera_changed
+        && !group_inputs_changed
+        && !work.refresh
+        && work.changed_assets.is_empty()
+        && work.changed_inputs.is_clear()
+        && !nodes
+            .iter_mut()
+            .fold(false, |changed, (_, node, _, transform, ..)| {
+                changed | node.is_changed() | transform.is_some_and(|wt| wt.is_changed())
+            })
+    {
+        work.members.finish();
+        return;
+    }
+    let check_inputs = !work.changed_inputs.is_clear();
+    let check_assets = !work.changed_assets.is_empty();
     let mut last_parent = None;
     for (entity, mut node, mut window, transform, cache, binding) in &mut nodes {
-        stats.lod_scanned += 1;
         let grouped = node.parent_group_id.is_some() || node.represents_group.is_some();
         // A lease update or cut switch since the previous selection is an
         // output of this pipeline. Only later edits invalidate the tier inputs.
-        let edited = node.is_changed()
+        let node_changed = node.is_changed();
+        let edited = node_changed
             && work
                 .last_commit
                 .is_none_or(|last| node.last_changed().is_newer_than(last, tick.this_run()));
-        if edited && (!node.is_added() || !node.leased_lods.is_empty()) {
-            work.targets.invalidate();
+        let added = node_changed && node.is_added();
+        if edited || added {
+            if !added {
+                work.members.remove(entity);
+            }
+            work.members.add(entity, &node);
+            if edited && (!added || !node.leased_lods.is_empty()) {
+                work.targets.invalidate();
+            }
         }
-        let inputs_dirty =
-            work.refresh || edited || work.changed_inputs.contains(entity.index_u32() as usize);
+        let inputs_dirty = work.refresh
+            || edited
+            || (check_inputs && work.changed_inputs.contains(entity.index_u32() as usize));
         let change = if inputs_dirty {
             Some(Invalidation::Payload)
-        } else {
+        } else if check_assets {
             invalidation(work, cache, binding)
+        } else {
+            None
         };
-        let dirty = (grouped && group_inputs_changed) || change.is_some() || node.is_changed();
+        let dirty = (grouped && group_inputs_changed) || change.is_some() || node_changed;
         if !dirty
             && !camera_changed
             && !(node.use_live_transform
@@ -314,7 +348,7 @@ pub(crate) fn select_lod(
         {
             continue;
         }
-        if node.is_added() {
+        if added {
             share_tiers(&mut work.tier_sets, &mut node);
         }
         work.groups_dirty |= grouped;
@@ -334,19 +368,16 @@ pub(crate) fn select_lod(
             node.own_center,
             node.own_radius,
         );
-        let parent = node.parent_group_id.and_then(|id| {
-            if let Some((previous, parent)) = last_parent
+        let force_entry = node.parent_group_id.is_some_and(|id| {
+            if let Some((previous, force)) = last_parent
                 && id == previous
             {
-                return parent;
+                return force;
             }
-            let parent = group(id);
-            last_parent = Some((id, parent));
-            parent
+            let force = group(id).is_some_and(|g| g.is_split || g.manual_pin_count > 0);
+            last_parent = Some((id, force));
+            force
         });
-        let parent_split = parent.is_some_and(|g| g.is_split);
-        let parent_pinned = parent.is_some_and(|g| g.manual_pin_count > 0);
-        let force_entry = parent_pinned || parent_split;
         if change.is_none()
             && !node.is_changed()
             && !source_presence_changed
@@ -356,17 +387,20 @@ pub(crate) fn select_lod(
             continue;
         }
         stats.lod_selected += 1;
-        let Ok(input) = inputs.get(entity) else {
-            continue;
-        };
-        let (active, visible, load_mode) = gates(&input, views, state);
-        window.record(&node, metric_val, force_entry, visible);
-        let wants_lease_any = active
-            && match load_mode {
-                AssetLoadMode::AlwaysResident => true,
-                AssetLoadMode::Auto => visible && !work.sources.is_empty(),
-                AssetLoadMode::OnDemand => false,
+        if inputs_dirty || added {
+            let Ok(input) = inputs.get(entity) else {
+                continue;
             };
+            let (active, visible, mode) = gates(&input, views, state);
+            window.visible = visible;
+            window.demand =
+                (active && (visible || mode == AssetLoadMode::AlwaysResident)).then_some(mode);
+        }
+        let visible = window.visible;
+        window.record(&node, metric_val, force_entry, visible);
+        let resident = window.demand == Some(AssetLoadMode::AlwaysResident);
+        let wants_lease_any =
+            resident || (window.demand == Some(AssetLoadMode::Auto) && !work.sources.is_empty());
         // If the proxy has been evicted, request it on the frame of collapse.
         // The commit stage will keep the fine children visible until it returns.
         let proxy = node.represents_group.and_then(group);
@@ -387,7 +421,7 @@ pub(crate) fn select_lod(
                             g.exit_threshold,
                         ))
         });
-        let manual = load_mode == AssetLoadMode::OnDemand && visible && !work.sources.is_empty();
+        let manual = window.demand == Some(AssetLoadMode::OnDemand) && !work.sources.is_empty();
         let target = select_ideal_lod_tier(&node, metric_val, force_entry);
         let target_lod = target
             .filter(|_| wants_lease_any || manual)
@@ -403,19 +437,12 @@ pub(crate) fn select_lod(
                 let in_preload = idx + 1 == target.unwrap_or(node.tiers.len())
                     && !is_within_enter(node.metric, metric_val, tier)
                     && is_within_preload(node.metric, metric_val, tier);
-                let keep_entry_safety = is_entry
-                    && (parent_pinned
-                        || parent_split
-                        || ((node.parent_group_id.is_some() || node.represents_group.is_some())
-                            && target.is_some()));
+                let keep_entry_safety = is_entry && (force_entry || (grouped && target.is_some()));
                 let force_reload = is_entry && rep_wants_reload;
                 if target == Some(idx) || in_preload || keep_entry_safety || force_reload {
                     let prio = if force_reload {
                         PRIORITY_CRITICAL
-                    } else if is_entry
-                        || node.represents_group.is_some()
-                        || load_mode == AssetLoadMode::AlwaysResident
-                    {
+                    } else if is_entry || node.represents_group.is_some() || resident {
                         PRIORITY_HIGH
                     } else if in_preload {
                         PRIORITY_LOW
@@ -464,6 +491,7 @@ pub(crate) fn select_lod(
             checked: None,
         });
     }
+    work.members.finish();
 }
 
 #[allow(clippy::type_complexity)]

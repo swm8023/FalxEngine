@@ -104,29 +104,28 @@ pub(crate) fn commit_bindings(
         std::mem::swap(&mut work.next_split, &mut work.split_groups);
         work.scheduled.clear();
         work.scheduled.extend(work.jobs.iter().map(|j| j.entity));
-        let mut last_unchanged = None;
-        // Stream the membership columns in table order. Fetch palettes only
-        // for members of groups whose effective split actually changed.
-        for (entity, node, binding, ..) in &nodes {
-            let Some(node) = node else { continue };
-            let pair = (node.parent_group_id, node.represents_group);
-            if last_unchanged == Some(pair) {
+        // Visit only switched groups in evaluation order. A nested proxy can
+        // occur in both a parent and a child list. Commit each entity once,
+        // against the final cut after *all* group decisions have been made.
+        let members = work
+            .split_groups
+            .iter()
+            .chain(&work.next_split)
+            .filter(|id| work.switched.contains(*id))
+            .flat_map(|&id| work.members.get(id));
+        for &entity in members {
+            if !work.scheduled.insert(entity) {
                 continue;
             }
-            if !pair.0.is_some_and(|id| work.switched.contains(&id))
-                && !pair.1.is_some_and(|id| work.switched.contains(&id))
-            {
-                last_unchanged = Some(pair);
+            let Ok((_, Some(node), binding, ..)) = nodes.get(entity) else {
                 continue;
-            }
+            };
             let visible = in_cut(
                 groups.as_deref(),
                 node.parent_group_id,
                 node.represents_group,
             );
-            if visible == binding.is_some_and(MeshBinding::is_visible)
-                || work.scheduled.contains(&entity)
-            {
+            if visible == binding.is_some_and(MeshBinding::is_visible) {
                 continue;
             }
             let Ok((window, cache)) = cached.get(entity) else {

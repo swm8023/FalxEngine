@@ -151,18 +151,33 @@ pub(super) fn snapshot(app: &Application, phase: &str) {
 #[test]
 #[ignore = "heap accounting requires --exact memory::city_memory --test-threads=1"]
 fn city_memory() {
+    measure(|| {
+        let mut run = super::Roam::start();
+        run.run();
+        run.samples.report();
+    });
+}
+
+#[test]
+#[ignore = "isolated heap accounting, use --exact memory::city_hlod_ecs_memory --test-threads=1"]
+fn city_hlod_ecs_memory() {
+    measure(|| super::run_metro(true));
+}
+
+fn measure(run: impl FnOnce()) {
     struct Meter;
     impl Drop for Meter {
         fn drop(&mut self) {
             ENABLED.store(false, Relaxed);
         }
     }
-    let _guard = Meter;
     assert!(!ENABLED.swap(true, Relaxed));
-    let mut run = super::Roam::start();
-    run.run();
-    run.samples.report();
-    drop(run);
+    let _guard = Meter;
+    LIVE.store(0, Relaxed);
+    PEAK.store(0, Relaxed);
+    BYTES.store(0, Relaxed);
+    ALLOCS.store(0, Relaxed);
+    run();
     println!(
         "heap/drop live={} peak={} total_bytes={} total_allocations={}",
         LIVE.load(Relaxed),

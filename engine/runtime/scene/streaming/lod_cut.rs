@@ -151,26 +151,29 @@ pub struct LodTierRef {
 #[derive(Component, Clone, Debug)]
 #[component(on_remove = removal::lod_removed)]
 #[require(LodWindow)]
+// Keep the fields read on every camera move together, ahead of the tier
+// descriptors and inline lease storage. No second copy of the bounds is needed.
+#[repr(C)]
 pub struct LodCutNode {
-    pub metric: LodMetric,
     pub own_center: Vec3,
     pub own_radius: f32,
-    pub use_live_transform: bool,
-    pub max_range: f32,
-    /// Optional coarse HLOD group ID that this entity represents (`falx.lod.represents_group`).
-    pub represents_group: Option<u32>,
     /// Optional parent HLOD group ID that this entity replaces when split (`falx.lod.parent_group`).
     pub parent_group_id: Option<u32>,
+    /// Optional coarse HLOD group ID that this entity represents (`falx.lod.represents_group`).
+    pub represents_group: Option<u32>,
+    pub metric: LodMetric,
+    pub use_live_transform: bool,
     pub entry_lod: u8,
-    pub tiers: Arc<[LodTierRef]>,
     /// The selected display tier. Adjacent prefetch and an outgoing binding are separate.
     pub target_lod: Option<u8>,
     /// Currently displayed LOD tier index (`None` when hidden/cut-off or not yet `GpuReady`).
     pub active_lod: Option<u8>,
-    /// Per-tier active leases so close `LOD0` can be released and evicted early while coarser tiers remain resident.
-    pub leased_lods: SmallVec<[(u8, Vec<AssetLease>); 2]>,
     pub reported_ready_as_child: bool,
     pub reported_ready_as_proxy: bool,
+    pub max_range: f32,
+    pub tiers: Arc<[LodTierRef]>,
+    /// Per-tier active leases so close `LOD0` can be released and evicted early while coarser tiers remain resident.
+    pub leased_lods: SmallVec<[(u8, Vec<AssetLease>); 2]>,
 }
 
 fn wants_enter_detail(metric: LodMetric, metric_value: f32, enter_threshold: f32) -> bool {
@@ -395,6 +398,7 @@ fn compute_top_down_order(
     order
 }
 
+#[inline]
 fn compute_metric_value(
     metric: LodMetric,
     sources: &[([f32; 3], f32)],
@@ -402,10 +406,13 @@ fn compute_metric_value(
     center: Vec3,
     radius: f32,
 ) -> f32 {
-    let dist = sources
-        .iter()
-        .map(|&(p, scale)| Vec3::from_array(p).distance(center) / scale)
-        .fold(f32::INFINITY, f32::min);
+    let dist = match sources {
+        [(p, 1.0)] => Vec3::from_array(*p).distance(center).min(f32::INFINITY),
+        _ => sources
+            .iter()
+            .map(|&(p, scale)| Vec3::from_array(p).distance(center) / scale)
+            .fold(f32::INFINITY, f32::min),
+    };
     match metric {
         LodMetric::Distance => dist,
         LodMetric::ScreenSize => {
@@ -541,6 +548,7 @@ pub(crate) struct BindingWork {
     jobs: Vec<Job>,
     split_groups: Vec<u32>,
     next_split: Vec<u32>,
+    members: filter::GroupMembers,
     switched: crate::foundation::collections::HashSet<u32>,
     scheduled: crate::ecs::entity::EntityHashSet,
     sources: SourceList,
@@ -716,6 +724,82 @@ mod mesh_bindings {
             material: material(name),
             lod,
         }
+    }
+
+    #[test]
+    fn stable_bindings_follow_group_cut_and_reindexed_membership() {
+        let mut world = World::new(crate::foundation::WorldId(908));
+        let store = AssetStore::default();
+        let mut mgr = AssetLifecycleManager::default();
+        let mut table = GroupResidencyTable::default();
+        table.states.push(GroupResidencyState::from_desc(
+            &GroupDesc {
+                group_id: 7,
+                parent_group_id: None,
+                center: [0.; 3],
+                radius: 1.,
+                metric: LodMetric::Distance,
+                enter_threshold: 10.,
+                exit_threshold: 12.,
+                total_children: 1,
+                proxy_section: None,
+                data_layers: vec![],
+            },
+            &HashSet::new(),
+        ));
+        table.reindex();
+        world.ecs.insert_resource(table);
+        let node = |proxy: bool| LodCutNode {
+            own_center: Vec3::ZERO,
+            own_radius: 1.,
+            use_live_transform: false,
+            metric: LodMetric::Distance,
+            max_range: 100.,
+            parent_group_id: (!proxy).then_some(7),
+            represents_group: proxy.then_some(7),
+            entry_lod: 0,
+            tiers: Arc::from([LodTierRef {
+                mesh: crate::fileloader::uid::builtin_uids::cube_mesh(),
+                materials: Box::default(),
+                use_renderer_mesh: false,
+                use_renderer_materials: false,
+                enter_threshold: 100.,
+                exit_threshold: 110.,
+                preload_margin: 5.,
+            }]),
+            target_lod: None,
+            active_lod: None,
+            leased_lods: SmallVec::new(),
+            reported_ready_as_child: false,
+            reported_ready_as_proxy: false,
+        };
+        let proxy = world.ecs.spawn(node(true)).id();
+        let child = world.ecs.spawn(node(false)).id();
+        let mut frame = |world: &mut World, x: f32, split: bool| {
+            world
+                .ecs
+                .insert_resource(StreamingSources(smallvec::smallvec![
+                    ([80., 0., 0.], 1.),
+                    ([x, 0., 0.], 2.)
+                ]));
+            step_lod_residency_and_cut(world, &store, &mut mgr);
+            let visible = |e| world.ecs.get::<MeshBinding>(e).unwrap().is_visible();
+            assert_eq!((visible(proxy), visible(child)), (!split, split));
+        };
+        frame(&mut world, 40., false);
+        frame(&mut world, 40., false);
+        frame(&mut world, 20., true);
+        frame(&mut world, 24., true);
+        frame(&mut world, 24.0_f32.next_up(), false);
+        world
+            .ecs
+            .entity_mut(child)
+            .remove::<LodCutNode>()
+            .insert(node(false));
+        frame(&mut world, 20., true);
+        let members = world.ecs.resource::<BindingWork>().members.get(7);
+        assert_eq!(members.len(), 2);
+        assert!(members.contains(&child) && members.contains(&proxy));
     }
 
     #[test]
@@ -957,6 +1041,15 @@ mod mesh_bindings {
                 .ref_count,
             1
         );
+        // Both meshes are resident now. Reordered slots should only exchange
+        // the geometry receipt, including on the return trip.
+        for (distance, mesh, slots) in [(50., far, [prop, body]), (10., near, [body, prop])] {
+            world.ecs.get_mut::<Camera>(camera).unwrap().pose.eye = [distance, 0., 0.];
+            step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+            assert_eq!(current(&world), (mesh, slots.to_vec()));
+            let stats = world.ecs.resource::<BindingStats>();
+            assert_eq!((stats.leases_acquired, stats.leases_released), (1, 1));
+        }
         world.ecs.entity_mut(entity).insert(AssetLoadMode::OnDemand);
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert_eq!(current(&world), (near, vec![body, prop]));

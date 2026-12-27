@@ -654,6 +654,42 @@ fn unmount_includes_dynamic_members_and_remount_validates_a_replaced_file() {
 }
 
 #[test]
+fn cell_exit_preserves_reused_slots_and_runs_hooks_before_the_next_batch() {
+    use crate::ecs::{ChildOf, Component, Entity, Resource};
+    #[derive(Component)]
+    struct Tracked;
+    #[derive(Resource, Default)]
+    struct Removed(Vec<Entity>);
+
+    let (mut world, store, mut lifecycle) = budget_fixture();
+    world.ecs.insert_resource(Removed::default());
+    world
+        .ecs
+        .register_component_hooks::<Tracked>()
+        .on_remove(|mut ecs, ctx| {
+            ecs.resource_mut::<Removed>().0.push(ctx.entity);
+        });
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    let old = world.entity_for_source_id(CellId(1), 2).unwrap();
+    let slot = world.ecs.despawn_no_free(old).unwrap();
+    world.ecs.spawn_at(slot, Tracked).unwrap();
+    let root = world.entity_for_source_id(CellId(1), 3).unwrap();
+    let child = world.ecs.spawn((Tracked, ChildOf(root))).id();
+    let dynamic = world.ecs.spawn((Tracked, CellMembership(CellId(1)))).id();
+    let view = &mut world.views[0];
+    let main = view.main_camera;
+    view.cameras.extend([slot, dynamic]);
+    camera(&mut world, 150.);
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert!(world.ecs.contains_entity(slot));
+    assert!(!world.ecs.contains_entity(root));
+    assert!(!world.ecs.contains_entity(child));
+    assert!(!world.ecs.contains_entity(dynamic));
+    assert_eq!(world.views[0].cameras, [main, slot]);
+    assert_eq!(world.ecs.resource::<Removed>().0, [child, dynamic]);
+}
+
+#[test]
 fn mounting_a_cell_updates_its_hierarchy_without_dirtying_unrelated_roots() {
     use crate::ecs::DetectChanges;
     let (mut world, store, _) = budget_fixture();

@@ -391,7 +391,11 @@ fn run_metro(ecs_only: bool) {
         } else {
             audit.observe(&r.app, &step);
         }
+        if step.checkpoint {
+            memory::snapshot(&r.app, step.phase);
+        }
     }
+    r.samples.report();
     audit.report();
     println!("full binding refreshes={refreshes:?}");
     println!(

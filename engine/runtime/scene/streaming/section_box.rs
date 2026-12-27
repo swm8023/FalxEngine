@@ -589,6 +589,7 @@ struct CellWork {
     activate: Vec<(SectionId, bool)>,
     ready: Vec<ReadyCell>,
     unload: Vec<SectionId>,
+    unmount: crate::scene::UnmountWork,
 }
 
 /// Compute file intent only. The commit system owns leases, activation, mounts
@@ -952,11 +953,12 @@ pub(crate) fn commit_cells(
             .take_while(|id| owner(id) == Some(placement))
             .count();
         let (batch, rest) = pending.split_at(count);
-        world.unmount_siblings(batch, Some(lifecycle));
+        world.unmount_siblings(batch, Some(lifecycle), &mut work.unmount);
         output.sections_unmounted.extend_from_slice(batch);
         pending = rest;
     }
     work.unload.clear();
+    work.unmount.entities.clear();
     if world
         .group_residency()
         .is_some_and(|g| !g.states.is_empty())

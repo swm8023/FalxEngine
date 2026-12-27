@@ -108,29 +108,7 @@ impl AssetLifecycleManager {
         let now = self.current_frame;
         self.entries
             .entry((uid, kind))
-            .or_insert_with(|| AssetLifecycleEntry {
-                uid,
-                kind,
-                ref_count: 0,
-                gpu_refs: 0,
-                gpu_submitted: false,
-                gpu_failure: None,
-                required_refs: 0,
-                pin_count: 0,
-                state: if builtin_uids::is_builtin(uid) {
-                    AssetResidencyState::GpuReady {
-                        version: 1,
-                        vram_bytes: 0,
-                    }
-                } else {
-                    AssetResidencyState::Unloaded
-                },
-                cpu_bytes: 0,
-                gpu_bytes: 0,
-                last_active_frame: now,
-                zero_ref_since_frame: None,
-                required: false,
-            })
+            .or_insert_with(|| AssetLifecycleEntry::new(uid, kind, now))
     }
 
     pub fn acquire_lease(
@@ -180,13 +158,13 @@ impl AssetLifecycleManager {
             return lease;
         }
         let now = self.current_frame;
-        let is_builtin = builtin_uids::is_builtin(uid);
-        if kind == ResourceKind::Material && self.entry(uid, kind).is_none_or(|e| e.ref_count == 0)
-        {
+        let entry = self
+            .entries
+            .entry((uid, kind))
+            .or_insert_with(|| AssetLifecycleEntry::new(uid, kind, now));
+        if kind == ResourceKind::Material && entry.ref_count == 0 {
             self.material_revision = self.material_revision.wrapping_add(1);
         }
-        let next_ticket = self.next_ticket.wrapping_add(1).max(1);
-        let entry = self.ensure_entry(uid, kind);
         entry.ref_count = entry.ref_count.saturating_add(1);
         entry.last_active_frame = now;
         entry.zero_ref_since_frame = None;
@@ -219,17 +197,14 @@ impl AssetLifecycleManager {
             return lease;
         }
 
-        let entry_required = entry.required;
-        let first_gpu = gpu && entry.gpu_refs == 1;
-        let needs_load = !is_builtin
-            && matches!(
+        let needs_load = !entry.builtin
+            && (matches!(
                 entry.state,
                 AssetResidencyState::Unloaded | AssetResidencyState::Evicting { .. }
-            )
-            || (!is_builtin
-                && entry.ref_count == 1
-                && matches!(entry.state, AssetResidencyState::Failed { .. }));
+            ) || (entry.ref_count == 1
+                && matches!(entry.state, AssetResidencyState::Failed { .. })));
         if needs_load {
+            let next_ticket = self.next_ticket.wrapping_add(1).max(1);
             entry.state = AssetResidencyState::Queued {
                 priority,
                 ticket: next_ticket,
@@ -240,11 +215,11 @@ impl AssetLifecycleManager {
                 uid,
                 kind,
                 priority,
-                required: entry_required,
+                required: entry.required,
             });
         }
-        if first_gpu {
-            self.refresh_upload(uid, kind);
+        if gpu && entry.gpu_refs == 1 {
+            Self::update_upload(&mut self.upload_candidates, entry);
         }
         lease
     }
@@ -266,16 +241,16 @@ impl AssetLifecycleManager {
     }
 
     pub fn request_reload(&mut self, uid: AssetUid, kind: ResourceKind, priority: u8) {
-        if uid.is_nil() || builtin_uids::is_builtin(uid) {
-            return;
-        }
         let Some(entry) = self.entries.get_mut(&(uid, kind)) else {
             return;
         };
-        if matches!(
-            entry.state,
-            AssetResidencyState::Unloaded | AssetResidencyState::Evicting { .. }
-        ) {
+        if !entry.builtin
+            && !uid.is_nil()
+            && matches!(
+                entry.state,
+                AssetResidencyState::Unloaded | AssetResidencyState::Evicting { .. }
+            )
+        {
             let required = entry.required;
             let next_ticket = self.next_ticket.wrapping_add(1).max(1);
             entry.state = AssetResidencyState::Queued {
@@ -313,7 +288,8 @@ impl AssetLifecycleManager {
             self.material_revision = self.material_revision.wrapping_add(1);
         }
         entry.gpu_refs -= u32::from(gpu);
-        if gpu && entry.gpu_refs == 0 && entry.pin_count == 0 {
+        if gpu && entry.gpu_refs == 0 && entry.pin_count == 0 && !self.upload_candidates.is_empty()
+        {
             self.upload_candidates.remove(&(uid, kind));
         }
         entry.required_refs -= u32::from(required);
@@ -458,33 +434,40 @@ impl AssetLifecycleManager {
     }
 
     pub fn is_gpu_ready(&self, uid: AssetUid, kind: ResourceKind) -> bool {
-        if uid.is_nil() || builtin_uids::is_builtin(uid) {
-            return true;
-        }
-        self.entries
-            .get(&(uid, kind))
-            .is_some_and(|e| e.state.is_gpu_ready())
+        uid.is_nil()
+            || self.entry(uid, kind).map_or_else(
+                || builtin_uids::is_builtin(uid),
+                |e| e.builtin || e.state.is_gpu_ready(),
+            )
     }
 
     fn refresh_upload(&mut self, uid: AssetUid, kind: ResourceKind) {
+        if let Some(entry) = self.entries.get(&(uid, kind)) {
+            Self::update_upload(&mut self.upload_candidates, entry);
+        }
+    }
+
+    fn update_upload(
+        candidates: &mut IdSet<(AssetUid, ResourceKind)>,
+        entry: &AssetLifecycleEntry,
+    ) {
         if !matches!(
-            kind,
+            entry.kind,
             ResourceKind::Mesh | ResourceKind::Texture | ResourceKind::Ibl
-        ) || uid.is_nil()
-            || builtin_uids::is_builtin(uid)
+        ) || entry.uid.is_nil()
+            || entry.builtin
         {
             return;
         }
-        let key = (uid, kind);
-        if self.entries.get(&key).is_some_and(|e| {
-            (e.gpu_refs > 0 || e.pin_count > 0)
-                && !e.gpu_submitted
-                && e.gpu_failure.is_none()
-                && matches!(e.state, AssetResidencyState::CpuReady { .. })
-        }) {
-            self.upload_candidates.insert(key);
-        } else {
-            self.upload_candidates.remove(&key);
+        let key = (entry.uid, entry.kind);
+        if (entry.gpu_refs > 0 || entry.pin_count > 0)
+            && !entry.gpu_submitted
+            && entry.gpu_failure.is_none()
+            && matches!(entry.state, AssetResidencyState::CpuReady { .. })
+        {
+            candidates.insert(key);
+        } else if !candidates.is_empty() {
+            candidates.remove(&key);
         }
     }
 
@@ -528,7 +511,7 @@ impl AssetLifecycleManager {
     ) {
         let mut restore = Vec::new();
         for (&key, e) in &mut self.entries {
-            if builtin_uids::is_builtin(key.0)
+            if e.builtin
                 || !matches!(
                     key.1,
                     ResourceKind::Mesh | ResourceKind::Texture | ResourceKind::Ibl
@@ -559,12 +542,11 @@ impl AssetLifecycleManager {
     }
 
     pub fn is_cpu_or_gpu_ready(&self, uid: AssetUid, kind: ResourceKind) -> bool {
-        if uid.is_nil() || builtin_uids::is_builtin(uid) {
-            return true;
-        }
-        self.entries
-            .get(&(uid, kind))
-            .is_some_and(|e| e.state.is_cpu_ready())
+        uid.is_nil()
+            || self.entry(uid, kind).map_or_else(
+                || builtin_uids::is_builtin(uid),
+                |e| e.builtin || e.state.is_cpu_ready(),
+            )
     }
 
     pub fn on_queued(&mut self, uid: AssetUid, kind: ResourceKind, priority: u8, ticket: u64) {
@@ -766,7 +748,7 @@ impl AssetLifecycleManager {
     ) -> Vec<((AssetUid, ResourceKind), u64, u64, u64, u64)> {
         let mut out = Vec::new();
         for (&key, entry) in &self.entries {
-            if entry.ref_count > 0 || entry.pin_count > 0 || builtin_uids::is_builtin(key.0) {
+            if entry.ref_count > 0 || entry.pin_count > 0 || entry.builtin {
                 continue;
             }
             if matches!(
@@ -888,7 +870,7 @@ impl AssetLifecycleManager {
             out.vram_bytes = out.vram_bytes.saturating_add(entry.gpu_bytes);
             if entry.ref_count == 0
                 && entry.pin_count == 0
-                && !builtin_uids::is_builtin(entry.uid)
+                && !entry.builtin
                 && !matches!(
                     entry.state,
                     AssetResidencyState::Unloaded | AssetResidencyState::Evicting { .. }
@@ -1032,6 +1014,23 @@ mod tests {
         assert!(mgr.pending_gpu_uploads(|_, _| true).is_empty());
         assert!(mgr.is_cpu_or_gpu_ready(uid, ResourceKind::Mesh));
         mgr.release_lease(cpu);
+    }
+
+    #[test]
+    fn material_revision_tracks_first_and_last_owner_and_cpu_replacement() {
+        let mut mgr = AssetLifecycleManager::default();
+        let uid = AssetUid::deterministic("test", "shared-material");
+        let kind = ResourceKind::Material;
+        mgr.on_cpu_ready(uid, kind, 1, 32);
+        let a = mgr.acquire_cpu_lease(uid, kind, 1, false);
+        let b = mgr.acquire_cpu_lease(uid, kind, 1, false);
+        assert_eq!(mgr.material_revision(), 1);
+        mgr.on_cpu_ready(uid, kind, 2, 32);
+        mgr.release_lease(a);
+        assert_eq!(mgr.material_revision(), 2);
+        mgr.release_lease(b);
+        assert_eq!(mgr.material_revision(), 3);
+        assert!(mgr.drain_actions().is_empty());
     }
 
     #[test]

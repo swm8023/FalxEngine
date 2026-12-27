@@ -11,6 +11,9 @@ pub(crate) struct LodWindow {
     upper: f32,
     force_entry: bool,
     pub visible: bool,
+    // Effective demand after activity and visibility gating. An input edit,
+    // removal, view or layer change always refreshes this before use.
+    pub demand: Option<AssetLoadMode>,
 }
 
 impl LodWindow {
@@ -43,21 +46,65 @@ impl LodWindow {
     }
 }
 
+/// Reverse lookups for the commit pass. The nodes still own all group data.
+/// Batch removals (including reparenting) before additions so reused entity
+/// slots and remove/reinsert in one frame cannot leave a stale membership.
+#[derive(Default)]
+pub(super) struct GroupMembers {
+    by_group: HashMap<u32, Vec<Entity>>,
+    removed: fixedbitset::FixedBitSet,
+    pending: Vec<(u32, Entity)>,
+}
+
+impl GroupMembers {
+    pub fn remove(&mut self, entity: Entity) {
+        self.removed.grow_and_insert(entity.index_u32() as usize);
+    }
+
+    pub fn add(&mut self, entity: Entity, node: &LodCutNode) {
+        for id in [node.parent_group_id, node.represents_group]
+            .into_iter()
+            .flatten()
+        {
+            self.pending.push((id, entity));
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if !self.removed.is_clear() {
+            self.by_group.retain(|_, entries| {
+                entries.retain(|e| !self.removed.contains(e.index_u32() as usize));
+                !entries.is_empty()
+            });
+            self.removed.clear();
+        }
+        for (id, entity) in self.pending.drain(..) {
+            self.by_group.entry(id).or_default().push(entity);
+        }
+    }
+
+    pub fn get(&self, id: u32) -> &[Entity] {
+        self.by_group.get(&id).map_or(&[], Vec::as_slice)
+    }
+}
+
 // A mesh-only notification is common on a moving frame. Test four compact
 // keys before dereferencing every Arc and probing the exact UID map. Collisions
 // only cost an extra lookup. An outgoing mesh can still be bound during a swap.
 #[derive(Default)]
 pub(super) struct MeshChanges(Vec<u64>);
+const MASK_WORDS: usize = (u16::MAX as usize + 1) / u64::BITS as usize;
 
 fn fingerprint(id: AssetUid) -> u16 {
     let value = u128::from_le_bytes(id.0);
     let folded = value as u64 ^ (value >> 64) as u64;
-    (folded.wrapping_mul(0x9e3779b97f4a7c15) >> 48) as u16
+    // Reserve zero for unused slots. A collision only triggers an exact check.
+    ((folded.wrapping_mul(0x9e3779b97f4a7c15) >> 48) as u16).max(1)
 }
 
 impl MeshChanges {
     pub fn reset(&mut self, keys: impl Iterator<Item = AssetUid>) {
-        self.0.resize(1024, 0);
+        self.0.resize(MASK_WORDS, 0);
         self.0.fill(0);
         for key in keys {
             let i = usize::from(fingerprint(key));
@@ -71,30 +118,35 @@ pub(super) struct MeshKeys([u16; 4]);
 impl MeshKeys {
     pub fn new(tiers: &PreparedTiers, outgoing: Option<&PreparedMesh>) -> Self {
         let mut keys = [0; 4];
-        for (i, mesh) in tiers
+        let mut count = 0;
+        for mesh in tiers
             .iter()
             .map(|(_, p)| p.mesh)
             .chain(outgoing.map(|p| p.mesh))
-            .enumerate()
         {
-            if i >= keys.len() {
+            let key = fingerprint(mesh);
+            if keys.contains(&key) {
+                continue;
+            }
+            if count == keys.len() {
                 return Self([0; 4]);
             }
-            let key = fingerprint(mesh);
-            if i == 0 {
-                keys.fill(key);
-            } else {
-                keys[i] = key;
-            }
+            keys[count] = key;
+            count += 1;
         }
         Self(keys)
     }
 
     pub fn intersects(&self, changed: &MeshChanges) -> bool {
-        self.0 == [0; 4]
+        // Zero is never set in the change mask. Probe the four slots
+        // without a variable-length scan or a bounds check per key.
+        let Some(bits) = changed.0.first_chunk::<MASK_WORDS>() else {
+            return true;
+        };
+        self.0[0] == 0
             || self
                 .0
-                .iter()
-                .any(|&i| changed.0[usize::from(i) / 64] & (1 << (i % 64)) != 0)
+                .into_iter()
+                .any(|i| bits[usize::from(i) / 64] & (1 << (i % 64)) != 0)
     }
 }
