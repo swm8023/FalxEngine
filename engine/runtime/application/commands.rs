@@ -178,6 +178,7 @@ pub enum AssetCommand {
     Failed(AssetUid, String),
     Retry(AssetUid, ResourceKind),
     Gpu(Vec<GpuResidencyEvent>),
+    ResetGpu,
     Preload(Vec<(AssetUid, Arc<CookedAsset>)>),
     Manifest(AssetUid, Option<AssetUid>),
     Remove(AssetUid, ResourceKind),
@@ -193,6 +194,15 @@ impl WorldCommand for AssetCommand {
             }
             Self::Failed(uid, error) => app.lifecycle.fail_read(uid, error),
             Self::Retry(uid, kind) => app.lifecycle.retry_failed(uid, kind),
+            Self::ResetGpu => {
+                app.lifecycle.reset_gpu_residency(|kind, uid| {
+                    if app.assets.has_upload_payload(kind, uid) {
+                        return true;
+                    }
+                    app.assets.evict_uid(kind, uid);
+                    false
+                });
+            }
             Self::Gpu(events) => {
                 for event in events {
                     app.lifecycle.on_gpu_event(event);

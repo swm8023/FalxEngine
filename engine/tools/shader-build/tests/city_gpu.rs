@@ -40,6 +40,39 @@ struct Costs {
     warmed: bool,
 }
 
+/// Cold draws can warm compute before any geometry arrives. Attribute each
+/// slow scope to its frame, without adding nested timings to their parent.
+fn report_cold_draw(frame: u64) {
+    use profiler::ProfilerChunkPayload as Payload;
+    profiler::stop_session(profiler::SessionEndReason::Stopped);
+    let mut names = BTreeMap::new();
+    let mut scopes = Vec::new();
+    for chunk in profiler::drain_chunks() {
+        let strings = match profiler::decode_chunk(&chunk).unwrap().0.payload {
+            Payload::SessionHeader(header) => header.metadata.strings,
+            Payload::MetadataDelta(delta) => delta.strings,
+            Payload::EventBatch(batch) => {
+                scopes.extend(batch.cpu_scopes);
+                continue;
+            }
+            _ => continue,
+        };
+        names.extend(strings.into_iter().map(|s| (s.id, s.text)));
+    }
+    scopes.sort_unstable_by_key(|s| s.start_ns);
+    for scope in scopes {
+        let name = &names[&scope.name_str];
+        if (name.starts_with("RHI::") || name.starts_with("ViewPrepare::"))
+            && (frame == 0 || scope.end_ns - scope.start_ns >= 500_000)
+        {
+            println!(
+                "cold_draw/{frame}/{name}={:.3}ms",
+                (scope.end_ns - scope.start_ns) as f64 / 1e6
+            );
+        }
+    }
+}
+
 fn report_costs(frames: &[Costs]) {
     if let Some(slow) = frames.iter().find(|f| f.elapsed.as_secs_f64() > 1. / 60.) {
         println!(
@@ -191,6 +224,7 @@ fn city_gpu() {
     let mut captures = Vec::new();
     let mut costs = Vec::new();
     profiler::hud_reset();
+    let diagnose = std::env::var_os("FALX_CITY_TRACE_FIRST_DRAW").is_some();
     for step in city::route() {
         let start = Instant::now();
         city::camera(&mut app, step.point);
@@ -210,6 +244,10 @@ fn city_gpu() {
                 &evictions,
             )
             .unwrap();
+        let trace = diagnose && step.phase == "cold";
+        if trace {
+            profiler::start_session(profiler::CAT_CPU);
+        }
         let sync_done = Instant::now();
         assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
         let draw_done = Instant::now();
@@ -224,6 +262,9 @@ fn city_gpu() {
         let actions = app.drain_lifecycle_actions();
         drop(app.drain_streaming_outputs());
         let done = Instant::now();
+        if trace {
+            report_cold_draw(frame.number);
+        }
         wall.entry(step.phase).or_default().push(done - start);
         costs.push(Costs {
             number: frame.number,

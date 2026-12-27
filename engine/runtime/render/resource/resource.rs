@@ -231,12 +231,14 @@ impl GpuResourceCache {
         &mut self,
         uid: AssetUid,
         kind: ResourceKind,
+        version: u64,
         result: Result<()>,
     ) {
         if let Err(error) = result {
             self.residency_events.push(GpuResidencyEvent::Failed {
                 uid,
                 kind,
+                version,
                 message: error.to_string(),
             });
             return;
@@ -414,6 +416,7 @@ impl GpuResourceCache {
                 self.residency_events.push(GpuResidencyEvent::Failed {
                     uid,
                     kind: ResourceKind::Texture,
+                    version,
                     message: error.to_string(),
                 })
             })?;

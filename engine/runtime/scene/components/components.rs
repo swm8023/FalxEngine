@@ -1,8 +1,12 @@
 //! Built-in scene & UI component registry and `Document` / `Record` normalization & compaction.
 
 pub mod core;
+mod persistence;
 pub mod streaming;
 
+pub use crate::scene::{
+    Camera, Environment, Light, LocalTransform, MeshRenderer, Name, Visibility,
+};
 pub use core::*;
 pub use streaming::*;
 
@@ -26,10 +30,10 @@ pub fn registry() -> &'static Registry {
 }
 
 fn register_builtin_components(r: &mut Registry) -> Result<()> {
-    r.register::<DisplayName>()?;
+    r.register::<Name>()?;
     r.register::<Hierarchy>()?;
-    r.register::<Pose>()?;
-    r.register::<Visible>()?;
+    r.register::<LocalTransform>()?;
+    r.register::<Visibility>()?;
     r.register::<EditorOnly>()?;
     r.register::<UiDocument>()?;
     r.register::<Behaviors>()?;
@@ -42,16 +46,16 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<Image>()?;
     r.register::<Stacking>()?;
     r.register::<HitTest>()?;
-    r.register::<MeshRendererSpec>()?;
-    r.register::<LightSpec>()?;
-    r.register::<EnvironmentSpec>()?;
-    r.register::<AnimatorSpec>()?;
-    r.register::<CameraSpec>()?;
-    r.register::<LodSpec>()?;
-    r.register::<SectionBoxSpec>()?;
-    r.register::<LevelRefSpec>()?;
-    r.register::<DataLayersSpec>()?;
-    r.register::<LoadModeSpec>()?;
+    r.register::<MeshRenderer>()?;
+    r.register::<Light>()?;
+    r.register::<Environment>()?;
+    r.register::<TransformAnimator>()?;
+    r.register::<Camera>()?;
+    r.register::<Lod>()?;
+    r.register::<CellBox>()?;
+    r.register::<Level>()?;
+    r.register::<DataLayers>()?;
+    r.register::<crate::residency::AssetLoadMode>()?;
     Ok(())
 }
 
@@ -116,7 +120,7 @@ impl Record {
 
     /// Installs this record's registered components onto `entity` in `world`.
     pub fn install(&self, world: &mut EcsWorld, e: Entity) -> Result<()> {
-        self.install_with(registry(), world, e)
+        self.canonical_record()?.install_with(registry(), world, e)
     }
 
     /// Captures all registered persistent components on `entity` from `world`.
@@ -183,10 +187,22 @@ impl HierarchyOrder {
 }
 
 impl Record {
+    pub(crate) fn canonical_record(&self) -> Result<std::borrow::Cow<'_, Self>> {
+        if self.components.contains_key("falx.section_box")
+            || self.components.contains_key("falx.level_ref")
+        {
+            let mut row = self.clone();
+            row.migrate_keys()?;
+            Ok(std::borrow::Cow::Owned(row))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(self))
+        }
+    }
+
     pub(crate) fn migrate_keys(&mut self) -> Result<()> {
         for (old, new) in [
-            ("falx.section_box", CellBoxSpec::KEY),
-            ("falx.level_ref", LevelSpec::KEY),
+            ("falx.section_box", CellBox::KEY),
+            ("falx.level_ref", Level::KEY),
         ] {
             if let Some(value) = self.components.remove(old) {
                 ensure(
@@ -206,7 +222,7 @@ impl Record {
         lod: Option<&LodSpec>,
     ) -> Result<()> {
         ensure(
-            self.components.contains_key(Pose::KEY) != ui
+            self.components.contains_key(LocalTransform::KEY) != ui
                 && self.components.contains_key(Layout::KEY) == ui,
             &format!("invalid transform for entity {}", self.id),
         )?;
@@ -278,11 +294,11 @@ impl Document {
                     .and_then(|d| (d.canonicalize)(v))
                     .map_err(|err| Error(format!("entity {} {k}: {err}", e.id)))?;
             }
-            if !e.components.contains_key(Visible::KEY) {
-                e.put(Visible { value: true });
+            if !e.components.contains_key(Visibility::KEY) {
+                e.put(Visibility(true));
             }
             order.add(e.id, self.next_id, &e.require::<Hierarchy>()?)?;
-            e.require::<DisplayName>()?;
+            e.require::<Name>()?;
             e.normalize_lod_meshes()?;
             e.validate_values(
                 self.kind == "ui",
@@ -322,7 +338,7 @@ impl Document {
         for rec in &d.entities {
             let mut comps = Map::new();
             for (k, v) in &rec.components {
-                if k == Visible::KEY && decode::<Visible>(v)?.value {
+                if k == Visibility::KEY && decode::<Visibility>(v)?.0 {
                     continue;
                 }
                 let compacted = (reg.get(k)?.compact)(v)?;
@@ -428,6 +444,111 @@ mod tests {
     }
 
     #[test]
+    fn authoring_and_runtime_use_the_same_component_values() {
+        use crate::scene::{LocalTransform, Name, TransformAnimator, Visibility};
+        fn check<C: FalxComponent>() {
+            let descriptor = registry().get(C::KEY).unwrap();
+            assert_eq!(descriptor.component_type, std::any::TypeId::of::<C>());
+        }
+        check::<Name>();
+        check::<LocalTransform>();
+        check::<Visibility>();
+        check::<TransformAnimator>();
+        check::<Light>();
+        check::<Environment>();
+        check::<Camera>();
+        check::<MeshRenderer>();
+        check::<Level>();
+        check::<Lod>();
+        check::<CellBox>();
+        check::<crate::residency::AssetLoadMode>();
+        let mut row = Record::new(1);
+        row.put(DisplayName {
+            value: "Pilot".into(),
+        });
+        row.put(Pose {
+            translation: [5., 0., 0.],
+            rotation: [0.; 3],
+            scale: [1.; 3],
+        });
+        row.put(Visible { value: true });
+        row.put(AnimatorSpec {
+            clip: AssetUid::deterministic("test", "walk"),
+            speed: 1.,
+            looping: false,
+            playing: true,
+        });
+        let mut ecs = EcsWorld::new();
+        let e = ecs.spawn_empty().id();
+        row.install(&mut ecs, e).unwrap();
+        assert_eq!(ecs.get::<Name>(e).map(|v| v.0.as_str()), Some("Pilot"));
+        ecs.get_mut::<LocalTransform>(e).unwrap().0.translation[0] = 8.;
+        ecs.get_mut::<Visibility>(e).unwrap().0 = false;
+        ecs.get_mut::<TransformAnimator>(e).unwrap().speed = 1.5;
+        ecs.get_mut::<TransformAnimator>(e).unwrap().time = 2.3;
+        let saved = Record::capture(&ecs, e).unwrap();
+        assert_eq!(saved.require::<Pose>().unwrap().translation[0], 8.);
+        assert!(!saved.require::<Visible>().unwrap().value);
+        assert_eq!(saved.require::<AnimatorSpec>().unwrap().speed, 1.5);
+        assert!(saved.components["falx.animator"].get("time").is_none());
+        let animation = registry().get(TransformAnimator::KEY).unwrap();
+        assert!(animation.fields.iter().all(|(field, _)| *field != "time"));
+        assert!(animation.hints.iter().all(|hint| hint.field != "time"));
+        let mut invalid = saved.components[TransformAnimator::KEY].clone();
+        invalid["time"] = json!(2.3);
+        assert!((animation.validate)(&invalid).is_err());
+        let next = ecs.spawn_empty().id();
+        saved.install(&mut ecs, next).unwrap();
+        assert_eq!(ecs.get::<TransformAnimator>(next).unwrap().time, 0.);
+    }
+
+    #[test]
+    fn mesh_slots_and_overrides_follow_the_live_renderer() {
+        use crate::scene::AuthoredMaterialOverrides;
+        let uid = |name| AssetUid::deterministic("mesh-registry", name);
+        let mut renderer: MeshRendererSpec = serde_json::from_value(json!({
+            "mesh": uid("near"),
+            "materials": [uid("glass"), "", uid("concrete")],
+            "lod_meshes": [{"mesh":uid("far"),"materials":["",uid("concrete")]}],
+            "material_overrides": [
+                {"slot":"wall","material":uid("paint")},
+                {"slot":"wall","material":uid("matte"),"lod":1}
+            ]
+        }))
+        .unwrap();
+        let mut row = Record::new(7);
+        row.put(renderer.clone());
+        let mut ecs = EcsWorld::new();
+        let entity = ecs.spawn_empty().id();
+        row.install(&mut ecs, entity).unwrap();
+        assert_eq!(Record::capture(&ecs, entity).unwrap(), row);
+        let overrides = ecs.get::<AuthoredMaterialOverrides>(entity).unwrap();
+        assert_eq!(
+            MaterialOverride::resolve(&overrides.0, "wall", 0),
+            Some(uid("paint"))
+        );
+        assert_eq!(
+            MaterialOverride::resolve(&overrides.0, "wall", 1),
+            Some(uid("matte"))
+        );
+        ecs.get_mut::<MeshRenderer>(entity).unwrap().materials[0] = None;
+        renderer.materials[0] = None;
+        assert_eq!(
+            Record::capture(&ecs, entity)
+                .unwrap()
+                .require::<MeshRendererSpec>()
+                .unwrap(),
+            renderer
+        );
+        renderer.material_overrides.clear();
+        renderer.lod_meshes.clear();
+        row.put(renderer);
+        row.install(&mut ecs, entity).unwrap();
+        assert!(ecs.get::<AuthoredMaterialOverrides>(entity).is_none());
+        assert_eq!(Record::capture(&ecs, entity).unwrap(), row);
+    }
+
+    #[test]
     fn unified_streaming_components_roundtrip_and_validate() {
         let sub_scene = AssetUid::deterministic("test", "outpost_east");
         let lod0_mesh = AssetUid::deterministic("test", "bldg_lod0");
@@ -440,9 +561,18 @@ mod tests {
         doc.next_id = 10;
 
         let mut r1 = Record::new(1);
-        r1.put(DisplayName { value: "Persistent".into() });
-        r1.put(Hierarchy { parent: None, order: 0 });
-        r1.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
+        r1.put(DisplayName {
+            value: "Persistent".into(),
+        });
+        r1.put(Hierarchy {
+            parent: None,
+            order: 0,
+        });
+        r1.put(Pose {
+            translation: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        });
         r1.put(Visible { value: true });
         r1.put(SectionBoxSpec {
             mode: SectionBoxMode::Persistent,
@@ -454,9 +584,18 @@ mod tests {
         });
 
         let mut r2 = Record::new(2);
-        r2.put(DisplayName { value: "OutpostRef".into() });
-        r2.put(Hierarchy { parent: None, order: 1 });
-        r2.put(Pose { translation: [100.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        r2.put(DisplayName {
+            value: "OutpostRef".into(),
+        });
+        r2.put(Hierarchy {
+            parent: None,
+            order: 1,
+        });
+        r2.put(Pose {
+            translation: [100.0, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        });
         r2.put(Visible { value: true });
         r2.put(LevelRefSpec {
             scene: sub_scene,
@@ -464,9 +603,18 @@ mod tests {
         });
 
         let mut r3 = Record::new(3);
-        r3.put(DisplayName { value: "HlodCluster".into() });
-        r3.put(Hierarchy { parent: None, order: 2 });
-        r3.put(Pose { translation: [100.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        r3.put(DisplayName {
+            value: "HlodCluster".into(),
+        });
+        r3.put(Hierarchy {
+            parent: None,
+            order: 2,
+        });
+        r3.put(Pose {
+            translation: [100.0, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        });
         r3.put(Visible { value: true });
         r3.put(LodSpec {
             lod_range: 500.0,
@@ -474,8 +622,16 @@ mod tests {
             hysteresis_ratio: 0.1,
             preload_margin_ratio: 0.15,
             levels: vec![
-                LodLevelSpec { mesh: lod0_mesh, materials: vec![None], threshold: 100.0 },
-                LodLevelSpec { mesh: lod2_mesh, materials: vec![None], threshold: 500.0 },
+                LodLevelSpec {
+                    mesh: lod0_mesh,
+                    materials: vec![None],
+                    threshold: 100.0,
+                },
+                LodLevelSpec {
+                    mesh: lod2_mesh,
+                    materials: vec![None],
+                    threshold: 500.0,
+                },
             ],
             entry_lod: 1,
             represents_group: Some(10),
@@ -483,8 +639,12 @@ mod tests {
             split_threshold: Some(200.0),
             bounds_override: Some(([100.0, 0.0, 0.0], 30.0)),
         });
-        r3.put(DataLayersSpec { layers: vec!["base".into()] });
-        r3.put(LoadModeSpec { mode: crate::residency::AssetLoadMode::Auto });
+        r3.put(DataLayersSpec {
+            layers: vec!["base".into()],
+        });
+        r3.put(LoadModeSpec {
+            mode: crate::residency::AssetLoadMode::Auto,
+        });
 
         doc.entities = vec![r1, r2, r3];
         doc.normalize().unwrap();
@@ -566,9 +726,18 @@ mod tests {
         });
 
         let mut e1 = Record::new(1);
-        e1.put(DisplayName { value: "Hero".into() });
-        e1.put(Hierarchy { parent: None, order: 0 });
-        e1.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
+        e1.put(DisplayName {
+            value: "Hero".into(),
+        });
+        e1.put(Hierarchy {
+            parent: None,
+            order: 0,
+        });
+        e1.put(Pose {
+            translation: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        });
         e1.put(Visible { value: true });
         e1.put(MeshRendererSpec {
             lod_meshes: vec![],
@@ -605,15 +774,30 @@ mod tests {
         });
 
         let mut e2 = Record::new(2);
-        e2.put(DisplayName { value: "Hidden".into() });
-        e2.put(Hierarchy { parent: Some(1), order: 0 });
-        e2.put(Pose { translation: [1.0, 2.0, 3.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        e2.put(DisplayName {
+            value: "Hidden".into(),
+        });
+        e2.put(Hierarchy {
+            parent: Some(1),
+            order: 0,
+        });
+        e2.put(Pose {
+            translation: [1.0, 2.0, 3.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        });
         e2.put(Visible { value: false });
 
         doc.entities = vec![e1, e2];
-        assert_eq!(doc.entities[0].components[Pose::KEY]["scale"], json!([1.0, 1.0, 1.0]));
+        assert_eq!(
+            doc.entities[0].components[Pose::KEY]["scale"],
+            json!([1.0, 1.0, 1.0])
+        );
         assert_eq!(doc.entities[0].components[Pose::KEY]["version"], json!(1));
-        assert_eq!(doc.entities[0].components[LightSpec::KEY]["cast_shadow"], json!(true));
+        assert_eq!(
+            doc.entities[0].components[LightSpec::KEY]["cast_shadow"],
+            json!(true)
+        );
 
         let compact = doc.to_compact_value().unwrap();
         let wp = &compact["world_partition"];
@@ -648,16 +832,28 @@ mod tests {
         assert_eq!(parsed.to_compact_value().unwrap(), compact);
 
         // UI nested structs also prune defaults recursively.
-        let mut ui = Document::new("ui", AssetUid::deterministic("test", "compact_ui"), "Hud".into());
+        let mut ui = Document::new(
+            "ui",
+            AssetUid::deterministic("test", "compact_ui"),
+            "Hud".into(),
+        );
         ui.next_id = 2;
         let mut u1 = Record::new(1);
-        u1.put(DisplayName { value: "Btn".into() });
-        u1.put(Hierarchy { parent: None, order: 0 });
+        u1.put(DisplayName {
+            value: "Btn".into(),
+        });
+        u1.put(Hierarchy {
+            parent: None,
+            order: 0,
+        });
         u1.put(Visible { value: true });
         u1.put(Layout {
             value: UiStyleDef {
                 width: UiVal::Px(120.0),
-                padding: UiRectDef { top: UiVal::Px(8.0), ..UiRectDef::default() },
+                padding: UiRectDef {
+                    top: UiVal::Px(8.0),
+                    ..UiRectDef::default()
+                },
                 ..UiStyleDef::default()
             },
         });

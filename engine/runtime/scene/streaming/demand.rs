@@ -2,7 +2,10 @@
 //! declarations, acquiring replacements before releasing old references.
 use super::{DataLayerMembership, LevelActivity, PRIORITY_HIGH, WorldStreamingState};
 use crate::{
-    ecs::{Component, EcsWorld, Entity, Resource},
+    ecs::{
+        Changed, Component, EcsWorld, Entity, IntoScheduleConfigs, Or, Query, RemovedComponents,
+        Res, ResMut, Resource,
+    },
     fileloader::uid::{AssetUid, ResourceKind as Kind},
     residency::{
         AssetGroupProgress, AssetLease, AssetLifecycleManager, AssetResidencyState, HardAssetRef,
@@ -47,94 +50,23 @@ struct Demands {
     leases: HashMap<Key, AssetLease>,
     wanted: HashSet<Key>,
     operation: HashMap<AssetKey, bool>,
-    images: HashMap<Entity, AssetUid>,
-    geometry: Geometry,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Owner {
-    entity: Entity,
-    tier: Option<u8>,
-    key: AssetKey,
-    required: bool,
-}
-
-/// Keep the flat ownership list in query order. Stable frames only compare
-/// adjacent memory. Swaps, despawns and target changes update the reference
-/// counts even if the caller runs multiple passes in the same ECS tick.
-#[derive(Default)]
-struct Geometry {
-    owners: Vec<Owner>,
-    required: HashMap<AssetKey, usize>,
-}
-
-impl Geometry {
-    fn detach(&mut self, old: Owner) {
-        if old.required {
-            let count = self.required.get_mut(&old.key).unwrap();
-            *count -= 1;
-            if *count == 0 {
-                self.required.remove(&old.key);
-            }
-        }
-    }
-
-    fn update(&mut self, ecs: &mut EcsWorld) {
-        let mut cursor = 0;
-        let mut include = |entity, tier, lease: &AssetLease, required| {
-            let owner = Owner {
-                entity,
-                tier,
-                key: (lease.uid, lease.kind),
-                required,
-            };
-            let index = cursor;
-            cursor += 1;
-            if let Some(slot) = self.owners.get_mut(index) {
-                if *slot == owner {
-                    return;
-                }
-                let previous = std::mem::replace(slot, owner);
-                self.detach(previous);
-            } else {
-                self.owners.push(owner);
-            }
-            if required {
-                *self.required.entry(owner.key).or_default() += 1;
-            }
-        };
-        for (e, fixed) in ecs.query::<(Entity, &EntityAssetLeases)>().iter(ecs) {
-            for lease in &fixed.leases {
-                include(e, None, lease, true);
-            }
-        }
-        for (e, node) in ecs.query::<(Entity, &LodCutNode)>().iter(ecs) {
-            for (tier, leases) in &node.leased_lods {
-                for lease in leases {
-                    include(e, Some(*tier), lease, node.target_lod == Some(*tier));
-                }
-            }
-        }
-        while self.owners.len() > cursor {
-            let old = self.owners.pop().unwrap();
-            self.detach(old);
-        }
-    }
+    geometry: HashSet<AssetKey>,
 }
 
 impl Demands {
     fn operation_assets(&self) -> impl Iterator<Item = (AssetKey, bool)> + '_ {
         self.geometry
-            .required
-            .keys()
+            .iter()
             .map(|&key| {
                 let gpu = matches!(key.1, Kind::Mesh | Kind::Texture | Kind::Ibl)
                     || self.operation.get(&key).copied().unwrap_or_default();
                 (key, gpu)
             })
-            .chain(self.operation.iter().filter_map(|(&key, &gpu)| {
-                (!self.geometry.required.contains_key(&key)).then_some((key, gpu))
-            }))
+            .chain(
+                self.operation.iter().filter_map(|(&key, &gpu)| {
+                    (!self.geometry.contains(&key)).then_some((key, gpu))
+                }),
+            )
     }
 }
 
@@ -149,109 +81,245 @@ pub(crate) fn active(ecs: &EcsWorld, e: Entity) -> bool {
         })
 }
 
-pub fn reconcile(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycleManager) {
-    let ecs = &mut world.ecs;
-    let mut state = ecs.remove_resource::<Demands>().unwrap_or_default();
-    state.operation.clear();
-    let wanted = &mut state.wanted;
-    wanted.clear();
-    for (e, hard) in ecs.query::<(Entity, &RequiredAssets)>().iter(ecs) {
-        for (asset, kind) in &hard.0 {
-            wanted.insert((e, Usage::Hard, asset.uid(), *kind));
-        }
+#[derive(crate::ecs::system::SystemParam)]
+pub(crate) struct Activity<'w, 's> {
+    gates: Query<
+        'w,
+        's,
+        (
+            Option<&'static LevelActivity>,
+            Option<&'static super::SourceActivity>,
+            Option<&'static DataLayerMembership>,
+        ),
+    >,
+    streaming: Option<Res<'w, WorldStreamingState>>,
+}
+
+impl Activity<'_, '_> {
+    pub(crate) fn active(&self, e: Entity) -> bool {
+        self.gates.get(e).is_ok_and(|(level, source, layers)| {
+            level.is_none_or(|a| a.0)
+                && source.is_none_or(|a| a.0)
+                && layers.is_none_or(|layers| {
+                    layers.layer_ids.is_empty()
+                        || self
+                            .streaming
+                            .as_ref()
+                            .is_none_or(|s| s.layers_match_active(&layers.layer_ids))
+                })
+        })
     }
-    for (e, env) in ecs.query::<(Entity, &Environment)>().iter(ecs) {
-        if active(ecs, e)
+}
+
+// Each producer owns its buffer. Merging in a fixed order keeps lease and
+// request order independent of the executor's completion order.
+#[derive(Default, Resource)]
+struct HardRequests(Vec<Key>);
+#[derive(Default, Resource)]
+struct EnvironmentRequests(Vec<Key>);
+#[derive(Default, Resource)]
+struct AnimationRequests(Vec<Key>);
+#[derive(Default, Resource)]
+struct PlayRequests(Vec<Key>, Vec<String>);
+#[derive(Default, Resource)]
+struct BehaviorRequests(Vec<Key>);
+#[derive(Default, Resource)]
+struct UiRequests(Vec<Key>, HashMap<Entity, AssetUid>);
+
+pub(crate) fn init(ecs: &mut EcsWorld) {
+    ecs.init_resource::<HardRequests>();
+    ecs.init_resource::<EnvironmentRequests>();
+    ecs.init_resource::<AnimationRequests>();
+    ecs.init_resource::<PlayRequests>();
+    ecs.init_resource::<BehaviorRequests>();
+    ecs.init_resource::<UiRequests>();
+    ecs.init_resource::<Demands>();
+}
+
+fn hard_demand(hard: Query<(Entity, &RequiredAssets)>, mut out: ResMut<HardRequests>) {
+    out.0.clear();
+    for (e, list) in &hard {
+        out.0.extend(
+            list.0
+                .iter()
+                .map(|(asset, kind)| (e, Usage::Hard, asset.uid(), *kind)),
+        );
+    }
+}
+
+fn environment_demand(
+    env: Query<(Entity, &Environment)>,
+    activity: Activity,
+    mut out: ResMut<EnvironmentRequests>,
+) {
+    out.0.clear();
+    for (e, env) in &env {
+        if activity.active(e)
             && let Some(ibl) = env.ibl
         {
-            wanted.insert((e, Usage::Environment, ibl.uid, Kind::Ibl));
+            out.0.push((e, Usage::Environment, ibl.uid, Kind::Ibl));
         }
     }
-    for (e, animator, current) in ecs
-        .query::<(Entity, &TransformAnimator, Option<&BoundClip>)>()
-        .iter(ecs)
-    {
-        if animator.playing && active(ecs, e) {
-            wanted.insert((e, Usage::Animation, animator.clip.uid, Kind::AnimationClip));
+}
+
+fn animation_demand(
+    animators: Query<(Entity, &TransformAnimator, Option<&BoundClip>)>,
+    activity: Activity,
+    mut out: ResMut<AnimationRequests>,
+) {
+    out.0.clear();
+    for (e, animator, current) in &animators {
+        if animator.playing && activity.active(e) {
+            out.0
+                .push((e, Usage::Animation, animator.clip.uid, Kind::AnimationClip));
             if let Some(clip) = current {
-                wanted.insert((e, Usage::Animation, clip.0, Kind::AnimationClip));
+                out.0
+                    .push((e, Usage::Animation, clip.0, Kind::AnimationClip));
             }
         }
     }
-    if let Some(mut play) = ecs.remove_resource::<PlayDemands>() {
-        for (e, uid, kind) in play.sampling.drain() {
-            if ecs.entities().contains(e) {
-                wanted.insert((e, Usage::Sample, uid, kind));
-            }
+}
+
+fn play_demand(
+    play: Option<ResMut<PlayDemands>>,
+    alive: Query<()>,
+    docs: Query<(Entity, &UiDocument)>,
+    activity: Activity,
+    mut out: ResMut<PlayRequests>,
+) {
+    let PlayRequests(wanted, retired) = &mut *out;
+    wanted.clear();
+    retired.clear();
+    let Some(mut play) = play else { return };
+    for (e, uid, kind) in play.sampling.drain() {
+        if alive.contains(e) {
+            wanted.push((e, Usage::Sample, uid, kind));
         }
-        play.groups.retain(|key, owner| {
-            if owner.is_some_and(|e| !ecs.entities().contains(e)) {
-                mgr.release_group(key);
-                return false;
-            }
-            true
-        });
-        for &uid in &play.pages {
-            wanted.insert((Entity::PLACEHOLDER, Usage::Page, uid, Kind::UiLayout));
+    }
+    play.groups.retain(|key, owner| {
+        if owner.is_some_and(|e| !alive.contains(e)) {
+            retired.push(key.clone());
+            return false;
         }
-        for (e, doc) in ecs.query::<(Entity, &UiDocument)>().iter(ecs) {
-            if active(ecs, e) {
-                wanted.insert((e, Usage::Page, doc.asset, Kind::UiLayout));
-            }
+        true
+    });
+    for &uid in &play.pages {
+        wanted.push((Entity::PLACEHOLDER, Usage::Page, uid, Kind::UiLayout));
+    }
+    for (e, doc) in &docs {
+        if activity.active(e) {
+            wanted.push((e, Usage::Page, doc.asset, Kind::UiLayout));
         }
-        for (e, list) in ecs.query::<(Entity, &Behaviors)>().iter(ecs) {
-            if active(ecs, e) {
-                for binding in list.bindings.iter().filter(|b| b.enabled) {
-                    wanted.insert((e, Usage::Behavior, binding.behavior, Kind::Behavior));
-                    if let Some((_, data)) = store.get_behavior_by_uid(binding.behavior) {
-                        for field in &data.properties {
-                            if let Some(kind) = crate::gameplay::properties::hard_kind(&field.kind)
-                                && let Some(value) = binding
-                                    .overrides
-                                    .get(&field.name)
-                                    .or(field.default.as_ref())
-                                && let Some(uid) = value["asset"]
-                                    .as_str()
-                                    .and_then(|v| AssetUid::parse(v).ok())
-                            {
-                                wanted.insert((e, Usage::Hard, uid, kind));
-                            }
-                        }
+    }
+}
+
+fn behavior_demand(
+    play: Option<Res<PlayDemands>>,
+    store: Res<AssetStore>,
+    behaviors: Query<(Entity, &Behaviors)>,
+    activity: Activity,
+    mut out: ResMut<BehaviorRequests>,
+) {
+    out.0.clear();
+    if play.is_none() {
+        return;
+    }
+    for (e, list) in &behaviors {
+        if !activity.active(e) {
+            continue;
+        }
+        for binding in list.bindings.iter().filter(|b| b.enabled) {
+            out.0
+                .push((e, Usage::Behavior, binding.behavior, Kind::Behavior));
+            if let Some((_, data)) = store.get_behavior_by_uid(binding.behavior) {
+                for field in &data.properties {
+                    if let Some(kind) = crate::gameplay::properties::hard_kind(&field.kind)
+                        && let Some(value) = binding
+                            .overrides
+                            .get(&field.name)
+                            .or(field.default.as_ref())
+                        && let Some(uid) = value["asset"]
+                            .as_str()
+                            .and_then(|v| AssetUid::parse(v).ok())
+                    {
+                        out.0.push((e, Usage::Hard, uid, kind));
                     }
                 }
             }
         }
-        ecs.insert_resource(play);
     }
-    for (e, node, image, text) in ecs
-        .query::<(Entity, &UiComputedNode, Option<&UiImage>, Option<&UiText>)>()
-        .iter(ecs)
-    {
+}
+
+fn ui_demand(
+    nodes: Query<(Entity, &UiComputedNode, Option<&UiImage>, Option<&UiText>)>,
+    mgr: Res<AssetLifecycleManager>,
+    mut out: ResMut<UiRequests>,
+) {
+    let UiRequests(wanted, images) = &mut *out;
+    wanted.clear();
+    for (e, node, image, text) in &nodes {
         if !node.visible {
             continue;
         }
         if let Some(img) = image.filter(|img| !img.texture.is_nil() && img.tint[3] > 0.001) {
-            wanted.insert((e, Usage::Image, img.texture, Kind::Texture));
+            wanted.push((e, Usage::Image, img.texture, Kind::Texture));
             if mgr.is_gpu_ready(img.texture, Kind::Texture) {
-                state.images.insert(e, img.texture);
-            } else if let Some(&old) = state.images.get(&e) {
-                wanted.insert((e, Usage::Image, old, Kind::Texture));
+                images.insert(e, img.texture);
+            } else if let Some(&old) = images.get(&e) {
+                wanted.push((e, Usage::Image, old, Kind::Texture));
             }
         }
         if let Some(uid) = text.and_then(|t| t.font) {
-            wanted.insert((e, Usage::Text, uid, Kind::Font));
+            wanted.push((e, Usage::Text, uid, Kind::Font));
         }
     }
+    images.retain(|e, _| {
+        nodes.get(*e).is_ok_and(|(_, n, img, _)| {
+            n.visible && img.is_some_and(|i| !i.texture.is_nil() && i.tint[3] > 0.001)
+        })
+    });
+}
 
-    state
-        .images
-        .retain(|&e, uid| wanted.contains(&(e, Usage::Image, *uid, Kind::Texture)));
-    for &key @ (_, usage, uid, kind) in wanted.iter() {
-        if uid.is_nil() {
+#[derive(crate::ecs::system::SystemParam)]
+struct Requests<'w> {
+    hard: Res<'w, HardRequests>,
+    environment: Res<'w, EnvironmentRequests>,
+    animation: Res<'w, AnimationRequests>,
+    play: Res<'w, PlayRequests>,
+    behavior: Res<'w, BehaviorRequests>,
+    ui: Res<'w, UiRequests>,
+}
+
+fn reconcile(
+    requests: Requests,
+    store: Res<AssetStore>,
+    mut mgr: ResMut<AssetLifecycleManager>,
+    mut state: ResMut<Demands>,
+) {
+    let Demands {
+        wanted,
+        leases,
+        operation,
+        ..
+    } = &mut *state;
+    operation.clear();
+    wanted.clear();
+    for &key @ (_, usage, uid, kind) in [
+        &requests.hard.0,
+        &requests.environment.0,
+        &requests.animation.0,
+        &requests.play.0,
+        &requests.behavior.0,
+        &requests.ui.0,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if uid.is_nil() || !wanted.insert(key) {
             continue;
         }
         let gpu = matches!(usage, Usage::Image | Usage::Environment);
-        state.leases.entry(key).or_insert_with(|| {
+        leases.entry(key).or_insert_with(|| {
             if !mgr.is_cpu_or_gpu_ready(uid, kind)
                 && let Some(version) = store.resident_version(kind, uid)
             {
@@ -267,18 +335,85 @@ pub fn reconcile(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycle
             usage,
             Usage::Image | Usage::Text | Usage::Page | Usage::Sample
         ) {
-            *state.operation.entry((uid, kind)).or_default() |= gpu;
+            *operation.entry((uid, kind)).or_default() |= gpu;
         }
     }
-    state.leases.retain(|k, lease| {
+    for key in &requests.play.1 {
+        mgr.release_group(key);
+    }
+    leases.retain(|k, lease| {
         if wanted.contains(k) {
             return true;
         }
         mgr.release_lease(*lease);
         false
     });
-    state.geometry.update(ecs);
-    ecs.insert_resource(state);
+}
+
+fn geometry_changed(
+    changed: Query<(), Or<(Changed<EntityAssetLeases>, Changed<LodCutNode>)>>,
+    mut removed_fixed: RemovedComponents<EntityAssetLeases>,
+    mut removed_lod: RemovedComponents<LodCutNode>,
+) -> bool {
+    let removed = !removed_fixed.is_empty() || !removed_lod.is_empty();
+    removed_fixed.clear();
+    removed_lod.clear();
+    removed || !changed.is_empty()
+}
+
+fn geometry_progress(
+    mut state: ResMut<Demands>,
+    fixed: Query<(Entity, &EntityAssetLeases)>,
+    lods: Query<(Entity, &LodCutNode)>,
+) {
+    // A render lease already names its entity and tier. Progress only needs
+    // the distinct target keys; keep no second copy of each lease/owner.
+    let target = &mut state.geometry;
+    target.clear();
+    for (_, mesh) in &fixed {
+        target.extend(mesh.leases.iter().map(|lease| (lease.uid, lease.kind)));
+    }
+    for (_, node) in &lods {
+        if let Some(lod) = node.target_lod
+            && let Some((_, leases)) = node.leased_lods.iter().find(|(tier, _)| *tier == lod)
+        {
+            target.extend(leases.iter().map(|lease| (lease.uid, lease.kind)));
+        }
+    }
+}
+
+pub(crate) fn systems() -> crate::ecs::schedule::ScheduleConfigs<crate::ecs::system::ScheduleSystem>
+{
+    (
+        (
+            hard_demand,
+            environment_demand,
+            animation_demand,
+            play_demand,
+            behavior_demand,
+            ui_demand,
+            geometry_progress.run_if(geometry_changed),
+        ),
+        reconcile,
+    )
+        .chain()
+}
+
+#[cfg(test)]
+pub(crate) fn test_reconcile(
+    world: &mut World,
+    store: &AssetStore,
+    mgr: &mut AssetLifecycleManager,
+) {
+    let ecs = &mut world.ecs;
+    init(ecs);
+    ecs.insert_resource(store.clone());
+    ecs.insert_resource(std::mem::take(mgr));
+    let mut schedule = crate::ecs::Schedule::default();
+    schedule.add_systems(systems());
+    schedule.run(ecs);
+    *mgr = ecs.remove_resource().unwrap();
+    ecs.remove_resource::<AssetStore>();
 }
 
 /// Create human-readable ownership paths only for an explicit inspection.
@@ -299,14 +434,21 @@ pub fn describe(world: &World) -> HashMap<AssetUid, Vec<String>> {
     for &(e, role, uid, _) in d.leases.keys() {
         add(uid, e, format!("{role:?}"));
     }
-    for owner in &d.geometry.owners {
-        add(
-            owner.key.0,
-            owner.entity,
-            owner
-                .tier
-                .map_or_else(|| "MeshRenderer".into(), |i| format!("LOD{i}")),
-        );
+    if let Some(mut query) = world.ecs.try_query::<(Entity, &EntityAssetLeases)>() {
+        for (entity, mesh) in query.iter(&world.ecs) {
+            for lease in &mesh.leases {
+                add(lease.uid, entity, "MeshRenderer".into());
+            }
+        }
+    }
+    if let Some(mut query) = world.ecs.try_query::<(Entity, &LodCutNode)>() {
+        for (entity, node) in query.iter(&world.ecs) {
+            for (tier, leases) in &node.leased_lods {
+                for lease in leases {
+                    add(lease.uid, entity, format!("LOD{tier}"));
+                }
+            }
+        }
     }
     for paths in out.values_mut() {
         paths.sort();
@@ -319,8 +461,7 @@ pub fn describe(world: &World) -> HashMap<AssetUid, Vec<String>> {
 /// walks the scene or starts a new read.
 pub fn in_operation(ecs: &EcsWorld, uid: AssetUid, kind: Kind) -> bool {
     ecs.get_resource::<Demands>().is_some_and(|state| {
-        state.operation.contains_key(&(uid, kind))
-            || state.geometry.required.contains_key(&(uid, kind))
+        state.operation.contains_key(&(uid, kind)) || state.geometry.contains(&(uid, kind))
     })
 }
 
@@ -350,7 +491,7 @@ pub fn scene_progress(ecs: &EcsWorld, mgr: &AssetLifecycleManager) -> AssetGroup
 }
 
 pub(crate) fn bound_image(ecs: &EcsWorld, entity: Entity) -> Option<AssetUid> {
-    ecs.get_resource::<Demands>()?.images.get(&entity).copied()
+    ecs.get_resource::<UiRequests>()?.1.get(&entity).copied()
 }
 
 pub(crate) fn retry_scene(ecs: &EcsWorld, mgr: &mut AssetLifecycleManager) {
@@ -414,8 +555,7 @@ mod tests {
                 represents_group: None,
                 parent_group_id: None,
                 entry_lod: 0,
-                tiers: vec![],
-                render_flags: Default::default(),
+                tiers: Default::default(),
                 target_lod: Some(0),
                 active_lod: None,
                 leased_lods: smallvec::smallvec![
@@ -427,8 +567,8 @@ mod tests {
             })
             .id();
         mgr.on_cpu_ready(a, Kind::Mesh, 1, 16);
-        reconcile(&mut world, &store, &mut mgr);
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         let progress = scene_progress(&world.ecs, &mgr);
         assert_eq!(
             (progress.total, progress.cpu_ready, progress.gpu_ready),
@@ -442,15 +582,15 @@ mod tests {
         );
 
         world.ecs.get_mut::<LodCutNode>(lod).unwrap().target_lod = Some(1);
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         assert_eq!(scene_progress(&world.ecs, &mgr).total, 2);
         world.despawn_entity_tree(fixed, Some(&mut mgr));
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         assert!(!in_operation(&world.ecs, a, Kind::Mesh));
         assert!(in_operation(&world.ecs, b, Kind::Mesh));
         assert_eq!(mgr.entry(a, Kind::Mesh).unwrap().ref_count, 1);
         world.despawn_entity_tree(lod, Some(&mut mgr));
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         assert_eq!(scene_progress(&world.ecs, &mgr).total, 0);
         assert!(describe(&world).is_empty());
         assert_eq!(mgr.stats().active_leases, 0);
@@ -473,26 +613,26 @@ mod tests {
                 ]),
             ))
             .id();
-        reconcile(&mut world, &store, &mut mgr);
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         assert!(
             matches!(mgr.drain_actions().as_slice(),[LifecycleAction::RequestLoad{uid,..}] if *uid==a)
         );
         assert_eq!(mgr.entry(a, Kind::Mesh).unwrap().gpu_refs, 0);
         world.ecs.get_mut::<RequiredAssets>(e).unwrap().0[0].0 = HardAssetRef::new(b);
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         assert_eq!(mgr.entry(a, Kind::Mesh).unwrap().ref_count, 0);
         assert_eq!(mgr.entry(b, Kind::Mesh).unwrap().ref_count, 1);
         world.ecs.entity_mut(e).remove::<RequiredAssets>();
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         assert_eq!(mgr.stats().active_leases, 0);
         world
             .ecs
             .entity_mut(e)
             .insert(RequiredAssets(vec![(HardAssetRef::new(a), Kind::Mesh)]));
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         world.ecs.despawn(e);
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         assert_eq!(mgr.stats().active_leases, 0);
     }
 
@@ -518,11 +658,11 @@ mod tests {
         let mut p = PlayDemands::default();
         p.sampling.insert((e, rig, Kind::Mesh));
         world.ecs.insert_resource(p);
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         assert!(mgr.entry(a, Kind::Texture).is_none());
         assert_eq!(mgr.entry(rig, Kind::Mesh).unwrap().gpu_refs, 0);
         world.ecs.get_mut::<UiComputedNode>(e).unwrap().visible = true;
-        reconcile(&mut world, &store, &mut mgr);
+        test_reconcile(&mut world, &store, &mut mgr);
         assert_eq!(mgr.entry(rig, Kind::Mesh).unwrap().ref_count, 0);
         for uid in [a, b] {
             mgr.on_gpu_event(GpuResidencyEvent::Ready {
@@ -531,11 +671,11 @@ mod tests {
                 version: 1,
                 vram_bytes: 8,
             });
-            reconcile(&mut world, &store, &mut mgr);
+            test_reconcile(&mut world, &store, &mut mgr);
             assert_eq!(bound_image(&world.ecs, e), Some(uid));
             if uid == a {
                 world.ecs.get_mut::<UiImage>(e).unwrap().texture = b;
-                reconcile(&mut world, &store, &mut mgr);
+                test_reconcile(&mut world, &store, &mut mgr);
                 assert_eq!(bound_image(&world.ecs, e), Some(a));
             }
         }

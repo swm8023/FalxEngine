@@ -2,10 +2,10 @@
 
 use super::core::material_slots;
 use crate::ecs::Component;
-use crate::fileloader::{ecs_asset::FalxComponent, uid::AssetUid};
 pub use crate::fileloader::world_format::{
     DataLayerDef, LodMetric, SpatialAxes, StreamingBucketConfig, WorldPartitionSettings,
 };
+use crate::fileloader::{ecs_asset::FalxComponent, uid::AssetUid};
 use crate::foundation::{Result as FalxResult, ensure};
 use crate::residency::AssetLoadMode;
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,7 @@ pub struct LodLevelSpec {
     icon = "layers",
     order = 80
 )]
-pub struct LodSpec {
+pub struct Lod {
     /// 实体的最大可见与自动分桶距离（单位：米）
     #[serde(default = "default_lod_range")]
     #[falx(
@@ -148,7 +148,7 @@ pub struct LodSpec {
     pub bounds_override: Option<([f32; 3], f32)>,
 }
 
-impl Default for LodSpec {
+impl Default for Lod {
     fn default() -> Self {
         Self {
             lod_range: default_lod_range(),
@@ -165,7 +165,7 @@ impl Default for LodSpec {
     }
 }
 
-impl LodSpec {
+impl Lod {
     pub fn validate(&self) -> FalxResult<()> {
         ensure(
             self.lod_range.is_finite() && self.lod_range > 0.0,
@@ -238,7 +238,7 @@ pub enum CellBoxMode {
     icon = "box",
     order = 81
 )]
-pub struct CellBoxSpec {
+pub struct CellBox {
     /// 该节点及其子树的分区域归属模式
     #[serde(default)]
     #[falx(
@@ -293,7 +293,7 @@ pub struct CellBoxSpec {
     pub unload_range: Option<f32>,
 }
 
-impl CellBoxSpec {
+impl CellBox {
     pub fn validate(&self) -> FalxResult<()> {
         if let Some((min, max)) = self.bounds_override {
             ensure(
@@ -333,7 +333,7 @@ impl CellBoxSpec {
     icon = "map",
     order = 82
 )]
-pub struct LevelSpec {
+pub struct Level {
     /// 引用的子关卡 `.scene.toml` 资产
     #[falx(
         kind = "asset:Scene",
@@ -348,7 +348,7 @@ pub struct LevelSpec {
     pub data_layers: Vec<String>,
 }
 
-impl LevelSpec {
+impl Level {
     pub fn validate(&self) -> FalxResult<()> {
         ensure(!self.scene.is_nil(), "falx.level scene uid cannot be nil")?;
         Ok(())
@@ -356,7 +356,9 @@ impl LevelSpec {
 }
 
 /// 标记实体归属的世界流送数据层（DataLayer）
-#[derive(Component, FalxComponent, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(
+    Component, FalxComponent, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
 #[falx(
     key = "falx.data_layers",
     addable,
@@ -365,16 +367,15 @@ impl LevelSpec {
     icon = "layers",
     order = 83
 )]
-pub struct DataLayersSpec {
+pub struct DataLayers {
     #[serde(default)]
     pub layers: Vec<String>,
 }
 
 /// 控制实体的重型渲染资产驻留策略（Auto / AlwaysResident / OnDemand）
-#[derive(
-    Component, FalxComponent, Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq,
-)]
+#[derive(FalxComponent, Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[falx(
+    component = AssetLoadMode,
     key = "falx.load_mode",
     addable,
     label = "Load Mode",
@@ -393,6 +394,10 @@ pub struct LoadModeSpec {
 }
 
 // Retain source compatibility for games built against the original component names.
+pub use CellBox as CellBoxSpec;
+pub use CellBox as SectionBoxSpec;
 pub use CellBoxMode as SectionBoxMode;
-pub use CellBoxSpec as SectionBoxSpec;
-pub use LevelSpec as LevelRefSpec;
+pub use DataLayers as DataLayersSpec;
+pub use Level as LevelSpec;
+pub use Level as LevelRefSpec;
+pub use Lod as LodSpec;

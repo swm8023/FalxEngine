@@ -313,7 +313,7 @@ fn ecs_monitor_command_samples_the_native_session_and_releases_history() {
         &times[i]
     };
     assert!(sample("GameUpdateSystem").is_null());
-    assert!(sample("step_cells").is_u64());
+    assert!(sample("commit_cells").is_u64());
     assert!(sample("extract_world_delta").is_u64());
     dispatch("editor_ecs_monitor", &[json!(false)], vec![]).unwrap();
     rt::with(|s| assert!(s.output.is_empty()));

@@ -12,6 +12,9 @@ pub mod lod_cut;
 pub mod partition_math;
 pub mod section_box;
 pub(crate) mod source;
+mod spatial;
+#[cfg(test)]
+mod spatial_tests;
 
 /// A preloaded Level may be mounted before its contents participate in playback.
 /// Entities without this gate are active.
@@ -24,8 +27,8 @@ pub struct SourceActivity(pub bool);
 
 pub use level::{ActiveCell, Cell, LevelStatus, StreamRequest};
 pub use lod_cut::{
-    AuthoredVisibility, EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LodCutNode,
-    LodTierRef, MeshRenderFlags, step_lod_residency_and_cut,
+    EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LodCutNode, LodTierRef,
+    MeshRenderFlags, step_lod_residency_and_cut,
 };
 pub use partition_math::{cell_coord_for_position, select_bucket_index, tightened_ranges};
 pub use section_box::{
@@ -35,20 +38,32 @@ pub use section_box::{
     begin_streaming_frame, end_streaming_frame, step_cells, step_section_boxes,
 };
 
-use crate::residency::AssetLifecycleManager;
-use crate::scene::{AssetStore, World};
+use crate::scene::World;
+#[cfg(test)]
+use crate::{residency::AssetLifecycleManager, scene::AssetStore};
+
+/// The exclusive file systems need to borrow their own query state together
+/// with the rest of the World. Leave the resource entity in its archetype and
+/// move only the box, including across the evaluation/commit barrier.
+#[derive(crate::ecs::Resource)]
+struct Scratch<T: Send + Sync + 'static>(Option<Box<T>>);
+
+impl<T: Send + Sync + 'static> Scratch<T> {
+    fn take(ecs: &mut crate::ecs::EcsWorld) -> Option<Box<T>> {
+        ecs.get_resource_or_insert_with(|| Self(None)).0.take()
+    }
+
+    fn put(ecs: &mut crate::ecs::EcsWorld, work: Box<T>) {
+        ecs.resource_mut::<Self>().0 = Some(work);
+    }
+}
 
 pub(crate) fn step_domains(world: &mut World) {
     source::step_domains(world);
 }
 
-pub(crate) fn step_levels(
-    world: &mut World,
-    store: &AssetStore,
-    lifecycle: &mut AssetLifecycleManager,
-) {
-    level::step_levels(world, store, lifecycle);
-}
+pub(crate) use level::{commit_levels, evaluate_levels};
+pub(crate) use section_box::{commit_cells, evaluate_cells};
 
 /// Standalone streaming step for fixtures without an Application.
 #[cfg(test)]
@@ -59,10 +74,12 @@ pub(crate) fn step_world_streaming(
 ) -> StreamingStepOutput {
     begin_streaming_frame(world);
     step_domains(world);
-    step_levels(world, store, lifecycle);
-    let out = step_cells(world, store, lifecycle);
+    evaluate_levels(world);
+    commit_levels(world, store, lifecycle);
+    evaluate_cells(world);
+    let out = commit_cells(world, store, lifecycle);
     step_lod_residency_and_cut(world, store, lifecycle);
-    demand::reconcile(world, store, lifecycle);
+    demand::test_reconcile(world, store, lifecycle);
     end_streaming_frame(world);
     out
 }
@@ -91,6 +108,14 @@ mod tests {
         },
     };
     use std::sync::Arc;
+
+    fn drawn(world: &World, entity: crate::ecs::Entity) -> bool {
+        world.ecs.get::<Visibility>(entity).is_none_or(|v| v.0)
+            && world
+                .ecs
+                .get::<lod_cut::MeshBinding>(entity)
+                .is_some_and(|b| b.is_visible())
+    }
 
     fn make_world_fixture() -> (
         World,
@@ -392,6 +417,7 @@ mod tests {
         step_world_streaming(&mut world, &store, &mut lifecycle);
 
         let proxy_e = world.entity_for_source_id(SectionId(3), 1).unwrap();
+        assert!(drawn(&world, proxy_e));
         assert_eq!(
             world.ecs.get::<Visibility>(proxy_e),
             Some(&Visibility(true))
@@ -441,9 +467,10 @@ mod tests {
         let bldg_e = world.entity_for_source_id(SectionId(2), 1).unwrap();
         assert_eq!(
             world.ecs.get::<Visibility>(proxy_e),
-            Some(&Visibility(false))
+            Some(&Visibility(true))
         );
-        assert_eq!(world.ecs.get::<Visibility>(bldg_e), Some(&Visibility(true)));
+        assert!(!drawn(&world, proxy_e));
+        assert!(drawn(&world, bldg_e));
         assert_eq!(
             world.ecs.get::<LodCutNode>(bldg_e).unwrap().active_lod,
             Some(2)
@@ -518,6 +545,7 @@ mod tests {
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         let out = step_section_boxes(&mut world, &store, &mut lifecycle);
         assert!(out.sections_unmounted.contains(&SectionId(2)));
+        assert!(drawn(&world, proxy_e));
         assert_eq!(
             world.ecs.get::<Visibility>(proxy_e),
             Some(&Visibility(true))
@@ -557,13 +585,18 @@ mod tests {
         for frame in 1..=30u64 {
             lifecycle.set_frame(frame);
             step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
-            let p_vis = world.ecs.get::<Visibility>(proxy_e).unwrap().0;
-            let b_vis = world.ecs.get::<Visibility>(bldg_e).unwrap().0;
+            let p_vis = drawn(&world, proxy_e);
+            let b_vis = drawn(&world, bldg_e);
             assert!(
                 p_vis && !b_vis,
                 "frame {frame}: HLOD must hold until LOD2 GpuReady"
             );
         }
+        let stats = world.ecs.resource::<lod_cut::BindingStats>();
+        assert_eq!(
+            stats.mesh_changed, 0,
+            "a pending stationary cut is not a new demand"
+        );
 
         lifecycle.set_frame(31);
         lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
@@ -573,8 +606,8 @@ mod tests {
             vram_bytes: 128_000,
         });
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
-        assert!(!world.ecs.get::<Visibility>(proxy_e).unwrap().0);
-        assert!(world.ecs.get::<Visibility>(bldg_e).unwrap().0);
+        assert!(!drawn(&world, proxy_e));
+        assert!(drawn(&world, bldg_e));
 
         for (i, dist) in [202.0, 199.0, 215.0, 205.0, 219.0, 198.0]
             .into_iter()
@@ -583,8 +616,8 @@ mod tests {
             lifecycle.set_frame(32 + i as u64);
             set_cam_distance(&mut world, dist);
             step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
-            let p_vis = world.ecs.get::<Visibility>(proxy_e).unwrap().0;
-            let b_vis = world.ecs.get::<Visibility>(bldg_e).unwrap().0;
+            let p_vis = drawn(&world, proxy_e);
+            let b_vis = drawn(&world, bldg_e);
             assert!(
                 !p_vis && b_vis,
                 "jitter at {dist}m must not flicker back to HLOD"
@@ -603,8 +636,8 @@ mod tests {
             out.sections_unmounted.is_empty(),
             "must hold detail box while HLOD reloads"
         );
-        assert!(world.ecs.get::<Visibility>(bldg_e).unwrap().0);
-        assert!(!world.ecs.get::<Visibility>(proxy_e).unwrap().0);
+        assert!(drawn(&world, bldg_e));
+        assert!(!drawn(&world, proxy_e));
         assert!(
             world
                 .ecs
@@ -628,8 +661,48 @@ mod tests {
         });
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         let out = step_section_boxes(&mut world, &store, &mut lifecycle);
-        assert!(world.ecs.get::<Visibility>(proxy_e).unwrap().0);
+        assert!(drawn(&world, proxy_e));
         assert!(out.sections_unmounted.contains(&SectionId(2)));
+    }
+
+    #[test]
+    fn pin_and_unpin_recompute_hlod_without_camera_or_readiness_changes() {
+        let (mut world, store, mut lifecycle, _, detail, proxy, meshes) = make_world_fixture();
+        store.upsert_section(
+            AssetUid::deterministic("stream.t", "sec1024"),
+            Arc::new(proxy),
+        );
+        store.upsert_section(
+            AssetUid::deterministic("stream.t", "sec256"),
+            Arc::new(detail),
+        );
+        set_cam_distance(&mut world, 230.);
+        for uid in [meshes[3], meshes[4]] {
+            lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
+                uid,
+                kind: ResourceKind::Mesh,
+                version: 1,
+                vram_bytes: 1024,
+            });
+        }
+        for _ in 0..4 {
+            step_world_streaming(&mut world, &store, &mut lifecycle);
+        }
+        let coarse = world.entity_for_source_id(SectionId(3), 1).unwrap();
+        let fine = world.entity_for_source_id(SectionId(2), 1).unwrap();
+        assert!(drawn(&world, coarse) && !drawn(&world, fine));
+        for (count, split) in [(1, true), (0, false)] {
+            world
+                .ecs
+                .resource_mut::<GroupResidencyTable>()
+                .get_mut(10)
+                .unwrap()
+                .manual_pin_count = count;
+            step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+            assert_eq!(drawn(&world, coarse), !split);
+            assert_eq!(drawn(&world, fine), split);
+            assert_eq!(world.ecs.get::<Visibility>(coarse), Some(&Visibility(true)));
+        }
     }
 
     #[test]
@@ -846,9 +919,7 @@ mod tests {
         world.init_world_streaming(manifest);
 
         let vis_of = |w: &World, sec: SectionId, id: u32| -> bool {
-            w.entity_for_source_id(sec, id)
-                .and_then(|e| w.ecs.get::<Visibility>(e))
-                .is_some_and(|v| v.0)
+            w.entity_for_source_id(sec, id).is_some_and(|e| drawn(w, e))
         };
 
         // 1. 700m: Only HLOD1 visible.

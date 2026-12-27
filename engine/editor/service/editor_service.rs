@@ -1,3 +1,4 @@
+mod scene_change;
 mod streaming_commands;
 
 use crate::asset_ops;
@@ -24,10 +25,12 @@ use falx_runtime::{
         math::{Mat4, Vec3},
     },
     render::{LightingPath, PostProcessSettings},
-    scene::components::{
-        Behaviors, DisplayName, Hierarchy, Pose, SectionBoxMode, SectionBoxSpec, Visible, registry,
+    scene::{
+        LocalTransform, Name, TransformAnimator, Visibility,
+        components::{Behaviors, Hierarchy, SectionBoxMode, SectionBoxSpec, registry},
     },
 };
+use scene_change::SceneChange;
 use serde::Serialize;
 use serde_json::{Value, json};
 use streaming_commands::{EditStreaming, EvictUnused, MountEditWorld, StreamingEdit};
@@ -83,9 +86,9 @@ fn inspector_snapshot(project: &DirectoryProject, scene: &SceneToml) -> Result<V
     let mut entities = vec![];
     for r in &scene.entities {
         let h = r.require::<Hierarchy>()?;
-        let pose = r.require::<Pose>()?;
-        let mut v = json!({"id":r.id,"parent":h.parent,"order":h.order,"name":r.require::<DisplayName>()?.value,
-            "position":pose.translation,"rotation":pose.rotation,"scale":pose.scale,"visible":r.read::<Visible>()?.is_none_or(|v|v.value),"components":r.components});
+        let pose = r.require::<LocalTransform>()?.0;
+        let mut v = json!({"id":r.id,"parent":h.parent,"order":h.order,"name":r.require::<Name>()?.0,
+            "position":pose.translation,"rotation":pose.rotation,"scale":pose.scale,"visible":r.read::<Visibility>()?.is_none_or(|v|v.0),"components":r.components});
         for (key, data) in &r.components {
             if let Some(field) = key.strip_prefix("falx.")
                 && !v.as_object().unwrap().contains_key(field)
@@ -124,12 +127,7 @@ fn parent_model(entities: &[Record], mut parent: Option<u32>) -> Result<Mat4> {
             .iter()
             .find(|e| e.id == id)
             .ok_or_else(|| Error("missing camera parent".into()))?;
-        let pose = e.require::<Pose>()?;
-        let local = Transform {
-            translation: pose.translation,
-            rotation: pose.rotation,
-            scale: pose.scale,
-        };
+        let local = e.require::<LocalTransform>()?.0;
         model = local.matrices().0 * model;
         parent = parent_id(e);
     }
@@ -270,7 +268,7 @@ pub struct StreamingSnapshot {
 
 #[derive(Clone)]
 struct UndoDelta {
-    scene: Option<(SceneToml, String)>,
+    scene: Option<(SceneChange, String)>,
     manifest: ProjectManifest,
     settings: RenderSettings,
     active_scene: AssetUid,
@@ -390,7 +388,8 @@ impl Editor {
                     last_active_frame: e.last_active_frame,
                     cpu_bytes: e.cpu_bytes,
                     vram_bytes: e.gpu_bytes,
-                    in_operation: active.is_some_and(|w| demand::in_operation(&w.ecs, e.uid, e.kind)),
+                    in_operation: active
+                        .is_some_and(|w| demand::in_operation(&w.ecs, e.uid, e.kind)),
                     target: if e.gpu_refs > 0 { "GPU" } else { "CPU" },
                     owners: owners.remove(&e.uid).unwrap_or_default(),
                     required: e.required,
@@ -460,9 +459,7 @@ impl Editor {
             };
         };
         let data_layers = state
-            .manifest
-            .data_layers
-            .iter()
+            .data_layers()
             .map(|dl| StreamingDataLayerSnapshot {
                 id: dl.id,
                 name: dl.name.clone(),
@@ -682,7 +679,10 @@ impl Editor {
         ))
     }
 
-    pub fn streaming_evict_unused(&self, app: &mut falx_runtime::application::Application) -> usize {
+    pub fn streaming_evict_unused(
+        &self,
+        app: &mut falx_runtime::application::Application,
+    ) -> usize {
         app.dispatch(EvictUnused)
     }
 
@@ -787,14 +787,15 @@ impl Editor {
 
     fn apply_delta(&mut self, delta: UndoDelta) -> Result<UndoDelta> {
         let inverse_scene = if let Some((target, hash)) = delta.scene {
-            self.project.switch_scene(target.uid)?;
+            self.project.switch_scene(target.previous.uid)?;
             let before = self.project.active_scene_toml()?;
             let previous = self
                 .project
                 .file_hash(&self.project.active_scene_path()?)
                 .unwrap_or_default()
                 .to_owned();
-            let before = self.project.apply_scene(before, target, Some(hash))?;
+            let target = target.restore(&before)?;
+            let before = SceneChange::commit(&mut self.project, before, target, Some(hash), None)?;
             Some((before, previous))
         } else {
             if delta.active_scene != self.project.active_scene {
@@ -913,7 +914,7 @@ impl Editor {
                 .file_hash(&self.project.active_scene_path()?)
                 .unwrap_or_default()
                 .to_owned();
-            let before = self.project.apply_scene(before, next, None)?;
+            let before = SceneChange::commit(&mut self.project, before, next, None, None)?;
             self.push_undo(UndoDelta {
                 scene: Some((before, hash)),
                 manifest: self.project.manifest.clone(),
@@ -954,11 +955,19 @@ impl Editor {
                 .file_hash(&self.project.active_scene_path()?)
                 .unwrap_or_default()
                 .to_owned();
-            let changed_from_initial = !self.pending_scene_preview.as_ref()
-                .and_then(|delta| delta.scene.as_ref())
-                .is_some_and(|(orig,_)| orig == &next);
-            let before = self.project.apply_scene(before, next, None)?;
-            let before_delta = UndoDelta {
+            let initial = self
+                .pending_scene_preview
+                .as_ref()
+                .and_then(|d| d.scene.as_ref());
+            let before = SceneChange::commit(
+                &mut self.project,
+                before,
+                next,
+                None,
+                initial.map(|(change, _)| change),
+            )?;
+            let hash = initial.map_or(hash, |(_, hash)| hash.clone());
+            self.pending_scene_preview = Some(UndoDelta {
                 scene: Some((before, hash)),
                 manifest: self.project.manifest.clone(),
                 settings: self.project.settings.clone(),
@@ -966,22 +975,19 @@ impl Editor {
                 full_registry: None,
                 single_record: None,
                 file_changes: vec![],
-            };
-            if !commit {
-                if self.pending_scene_preview.is_none() {
-                    self.pending_scene_preview = Some(before_delta);
-                }
-            } else if let Some(initial) = self.pending_scene_preview.take() {
-                if changed_from_initial {
-                    self.push_undo(initial);
-                }
-            } else {
-                self.push_undo(before_delta);
-            }
+            });
+        }
+        if self
+            .pending_scene_preview
+            .as_ref()
+            .and_then(|delta| delta.scene.as_ref())
+            .is_some_and(|(change, _)| change.fields.is_empty())
+        {
+            // Returning the slider to its starting value should also restore the clean revision.
+            let initial = self.pending_scene_preview.take().unwrap();
+            let _ = self.apply_delta(initial)?;
         } else if commit && let Some(initial) = self.pending_scene_preview.take() {
-            if initial.scene.as_ref().is_none_or(|(orig, _)| orig != &next) {
-                self.push_undo(initial);
-            }
+            self.push_undo(initial);
         }
         Ok(Some(result))
     }
@@ -1321,11 +1327,11 @@ impl Editor {
                     .ok_or_else(|| Error("entity not found".into()))?;
                 cloned.remap(&id_map);
                 if old_id == id {
-                    let mut name = cloned.require::<DisplayName>()?;
-                    name.value.push_str(" (Copy)");
+                    let mut name = cloned.require::<Name>()?;
+                    name.0.push_str(" (Copy)");
                     cloned.put(name);
-                    let mut pose = cloned.require::<Pose>()?;
-                    pose.translation[0] += 0.5;
+                    let mut pose = cloned.require::<LocalTransform>()?;
+                    pose.0.translation[0] += 0.5;
                     cloned.put(pose);
                 }
                 if let Some(mut camera) = cloned.read::<CameraToml>()? {
@@ -1379,7 +1385,7 @@ impl Editor {
                 !name.trim().is_empty() && name.len() <= 128,
                 "invalid entity name",
             )?;
-            row_mut(scene, id)?.put(DisplayName { value: name });
+            row_mut(scene, id)?.put(Name(name));
             Ok(())
         })
     }
@@ -1425,7 +1431,7 @@ impl Editor {
                 .position(|e| e.id == id)
                 .ok_or_else(|| Error("entity not found".into()))?;
             let current = &scene.entities[index];
-            let pose = current.require::<Pose>()?;
+            let pose = current.require::<LocalTransform>()?.0;
             if let Some(mut camera) = current.read::<CameraToml>()? {
                 let parent = parent_model(&scene.entities, parent_id(current))?;
                 let delta =
@@ -1451,18 +1457,14 @@ impl Editor {
                 validate_camera(&camera)?;
                 scene.entities[index].put(camera);
             }
-            scene.entities[index].put(Pose {
-                translation: transform.translation,
-                rotation: transform.rotation,
-                scale: transform.scale,
-            });
+            scene.entities[index].put(LocalTransform(transform));
             Ok(())
         })
     }
 
     pub fn set_visibility(&mut self, id: u32, visible: bool) -> Result<()> {
         self.transaction_active_scene(|_, s| {
-            row_mut(s, id)?.put(Visible { value: visible });
+            row_mut(s, id)?.put(Visibility(visible));
             Ok(())
         })
     }
@@ -1516,7 +1518,7 @@ impl Editor {
             if let Some(a) = anim {
                 row.put(a)
             } else {
-                row.components.remove(AnimatorToml::KEY);
+                row.components.remove(TransformAnimator::KEY);
             }
             Ok(())
         })
@@ -1532,8 +1534,8 @@ impl Editor {
             let parent = parent_model(&scene.entities, parent_id(&scene.entities[index]))?;
             let e = &mut scene.entities[index];
             camera.is_main = e.require::<CameraToml>()?.is_main;
-            let mut pose = e.require::<Pose>()?;
-            pose.translation = parent
+            let mut pose = e.require::<LocalTransform>()?;
+            pose.0.translation = parent
                 .inverse()
                 .transform_point3(Vec3::from_array(camera.eye))
                 .to_array();
@@ -1563,8 +1565,8 @@ impl Editor {
                 });
             if let Some(idx) = cam_idx {
                 let parent = parent_model(&scene.entities, parent_id(&scene.entities[idx]))?;
-                let mut local = scene.entities[idx].require::<Pose>()?;
-                local.translation = parent
+                let mut local = scene.entities[idx].require::<LocalTransform>()?;
+                local.0.translation = parent
                     .inverse()
                     .transform_point3(Vec3::from_array(pose.eye))
                     .to_array();
@@ -1709,7 +1711,8 @@ impl Editor {
         let prev_settings = self.project.settings.clone();
         let prev_active_scene = self.project.active_scene;
 
-        let result = match asset_ops::update_material_asset_cascade(&mut self.project, uid, updated) {
+        let result = match asset_ops::update_material_asset_cascade(&mut self.project, uid, updated)
+        {
             Ok(v) => v,
             Err(err) => {
                 match prev_bytes {
@@ -2042,6 +2045,45 @@ mod tests {
     use super::*;
     use falx_build::import_gltf::{build_sample_glb, builtin_cube_mesh};
     use falx_runtime::fileloader::cooked::CookedPixelFormat;
+    use falx_runtime::scene::components::{DisplayName, Pose, Visible};
+
+    #[test]
+    fn scene_undo_retains_only_changed_components_and_deleted_subtrees() {
+        let mut editor = Editor::new(DirectoryProject::new("Sparse history"));
+        let root = editor.add_entity("empty", None, None).unwrap();
+        let child = editor.add_entity("empty", Some(root), None).unwrap();
+        editor.rename_entity(child, "Child".into()).unwrap();
+        let undo = &editor.undo.back().unwrap().scene.as_ref().unwrap().0;
+        assert!(undo.previous.entities.is_empty());
+        assert!(undo.added.is_empty());
+        assert_eq!(undo.fields.len(), 1);
+        assert!(undo.fields.contains_key(&(child, Name::KEY.to_owned())));
+        let old = editor.project.active_scene_toml().unwrap();
+        editor.reparent_entity(4, Some(child)).unwrap();
+        let new = editor.project.active_scene_toml().unwrap();
+        editor.undo().unwrap();
+        assert_eq!(editor.project.active_scene_toml().unwrap(), old);
+        editor.redo().unwrap();
+        assert_eq!(editor.project.active_scene_toml().unwrap(), new);
+        editor.remove_entity(root).unwrap();
+        let undo = &editor.undo.back().unwrap().scene.as_ref().unwrap().0;
+        assert_eq!(
+            undo.previous
+                .entities
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            [root, child, 4]
+        );
+        let deleted = editor.project.active_scene_toml().unwrap();
+        editor.undo().unwrap();
+        assert_eq!(editor.project.active_scene_toml().unwrap(), new);
+        let redo = &editor.redo.last().unwrap().scene.as_ref().unwrap().0;
+        assert!(redo.previous.entities.is_empty());
+        assert_eq!(redo.added.len(), 3);
+        editor.redo().unwrap();
+        assert_eq!(editor.project.active_scene_toml().unwrap(), deleted);
+    }
 
     #[test]
     fn ordered_component_edits_survive_save_and_restore() {
@@ -2242,12 +2284,37 @@ mod tests {
         assert!(!attached(&editor));
         editor.redo().unwrap();
         assert!(attached(&editor));
+        let cube = |project: &DirectoryProject| {
+            project
+                .active_scene_toml()
+                .unwrap()
+                .entities
+                .iter()
+                .find(|r| r.id == 4)
+                .unwrap()
+                .require::<LocalTransform>()
+                .unwrap()
+                .0
+        };
+        let mut transform = cube(&editor.project);
+        transform.translation[0] = 5.;
+        editor.set_transform(4, transform).unwrap();
+        editor.acknowledge_save();
+        let path = editor.project.active_scene_path().unwrap();
+        let saved = editor.project.files[&path].clone();
+        transform.translation[0] = 8.;
+        editor.set_transform(4, transform).unwrap();
+        assert!(editor.dirty());
         let undo_len_before_play = editor.undo.len();
 
         // Hot-cook into Application WORLD_MAIN + isolated WORLD_PLAY.
         let target = editor.project.active_scene;
         let (scene, cooked, _) =
             asset_ops::cook_play_map(&mut editor.project, target, CookPlatform::Pc).unwrap();
+        assert_eq!(
+            editor.project.files[&path], saved,
+            "Play must not save edits"
+        );
         let batch: Vec<_> = cooked.into_iter().map(|(u, a)| (u, Arc::new(a))).collect();
         let mut app = Application::default();
         app.assets.load_cooked_batch(&batch);
@@ -2262,20 +2329,21 @@ mod tests {
             .unwrap()
             .0
             .translation;
+        assert_eq!(main_pos_before[0], 8.);
 
         struct Move;
         impl falx_runtime::gameplay::GameplayHost for Move {
             fn on_update(
                 &mut self,
                 ctx: &mut falx_runtime::gameplay::GameplayContext<'_>,
-                dt: f32,
+                _dt: f32,
             ) -> falx_runtime::foundation::Result<()> {
                 ctx.world
                     .ecs
                     .get_mut::<LocalTransform>(ctx.owner.unwrap())
                     .unwrap()
                     .0
-                    .translation[0] += 5. * dt;
+                    .translation[0] = 30.;
                 Ok(())
             }
         }
@@ -2292,6 +2360,16 @@ mod tests {
         };
         app.start_play_session(play_cfg, Some(entry_uid), &scene, 640, 480)
             .unwrap();
+        let play_cube = app.worlds[&WORLD_PLAY].source_id_to_entity[&4];
+        assert_eq!(
+            app.worlds[&WORLD_PLAY]
+                .ecs
+                .get::<LocalTransform>(play_cube)
+                .unwrap()
+                .0
+                .translation[0],
+            8.
+        );
         // The host receives the behavior request only when its owner is live in Play.
         assert!(app.assets.get_behavior_by_uid(behavior_uid).is_none());
         app.frame(0.2).unwrap();
@@ -2305,15 +2383,14 @@ mod tests {
         app.install_streamed_asset(behavior_uid, behavior);
         app.frame(0.2).unwrap();
 
-        // WORLD_PLAY moved Cube by +1.0 on X; WORLD_MAIN and Editor undo stack remain untouched!
-        let play_cube = app.worlds[&WORLD_PLAY].source_id_to_entity[&4];
+        // Gameplay changed its own component. No file or undo transaction was created.
         let play_pos = app.worlds[&WORLD_PLAY]
             .ecs
             .get::<LocalTransform>(play_cube)
             .unwrap()
             .0
             .translation;
-        assert!((play_pos[0] - (main_pos_before[0] + 1.0)).abs() < 1e-4);
+        assert!((play_pos[0] - 30.).abs() < 1e-4);
         assert_eq!(
             app.worlds[&WorldId(1)]
                 .ecs
@@ -2341,6 +2418,15 @@ mod tests {
         assert!(!app.worlds.contains_key(&WORLD_PLAY));
         assert_eq!(app.active_world, Some(WorldId(1)));
         assert_eq!(editor.undo.len(), undo_len_before_play);
+        assert_eq!(cube(&editor.project).translation[0], 8.);
+        editor.undo().unwrap();
+        assert_eq!(cube(&editor.project).translation[0], 5.);
+        editor.redo().unwrap();
+        assert_eq!(cube(&editor.project).translation[0], 8.);
+        editor.acknowledge_save();
+        let mut restored = DirectoryProject::from_files(editor.project.files.clone()).unwrap();
+        restored.switch_scene(entry_uid).unwrap();
+        assert_eq!(cube(&restored).translation[0], 8.);
         assert_eq!(
             app.worlds[&WorldId(1)]
                 .ecs
@@ -3038,16 +3124,17 @@ mod tests {
 
     #[test]
     fn material_v2_inheritance_cascade_lock_switches_ghost_cleanup_and_srgb_fix() {
-        use falx_runtime::fileloader::{
-            material_v2::ParamValue,
-            shader::VariantValue,
-        };
+        use falx_runtime::fileloader::{material_v2::ParamValue, shader::VariantValue};
         let mut editor = Editor::new(DirectoryProject::new("MatV2Test"));
         let tex_uid = editor
             .import_asset("textures", "albedo.png", tiny_png([200, 120, 60, 255]))
             .unwrap();
         let ghost_tex = editor
-            .import_asset("textures", "unused_mask.png", tiny_png([128, 128, 128, 255]))
+            .import_asset(
+                "textures",
+                "unused_mask.png",
+                tiny_png([128, 128, 128, 255]),
+            )
             .unwrap();
 
         let master_uid = editor.create_material("materials", "master").unwrap();
@@ -3060,22 +3147,35 @@ mod tests {
 
         // Set master texture & roughness -> cascades to child & grandchild.
         let mut master = asset_ops::read_material_toml(&editor.project, master_uid).unwrap();
-        master.params.insert("roughness".into(), ParamValue::F32(0.3));
-        master.textures.insert("base_color_map".into(), Some(tex_uid));
+        master
+            .params
+            .insert("roughness".into(), ParamValue::F32(0.3));
+        master
+            .textures
+            .insert("base_color_map".into(), Some(tex_uid));
         master
             .keywords
             .insert("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true));
-        let (_, cascade) = editor.update_material_cascade(master_uid, master.clone()).unwrap();
-        assert_eq!(cascade.len(), 2, "must cascade to both child and grandchild");
+        let (_, cascade) = editor
+            .update_material_cascade(master_uid, master.clone())
+            .unwrap();
+        assert_eq!(
+            cascade.len(),
+            2,
+            "must cascade to both child and grandchild"
+        );
         for (duid, dc) in &cascade {
-            let CookedAsset::Material(m) = dc else { panic!("expected material") };
+            let CookedAsset::Material(m) = dc else {
+                panic!("expected material")
+            };
             assert_eq!(m.params.get("roughness"), Some(&ParamValue::F32(0.3)));
             assert_eq!(m.textures.get("base_color_map"), Some(&Some(tex_uid)));
             assert!(*duid == child_uid || *duid == grand_uid);
         }
 
         // Inspect grandchild: 3-node inheritance chain + parent_resolved + texture diagnostics.
-        let insp = asset_ops::inspect_material_v2(&editor.project, grand_uid, CookPlatform::Web).unwrap();
+        let insp =
+            asset_ops::inspect_material_v2(&editor.project, grand_uid, CookPlatform::Web).unwrap();
         assert_eq!(insp.inheritance_chain.len(), 3);
         assert_eq!(insp.inheritance_chain[0].uid, master_uid);
         assert_eq!(insp.inheritance_chain[1].uid, child_uid);
@@ -3093,7 +3193,9 @@ mod tests {
             .keywords
             .insert("USE_NORMAL_MAP".into(), VariantValue::Bool(true));
         assert!(
-            editor.update_material_cascade(child_uid, child.clone()).is_err(),
+            editor
+                .update_material_cascade(child_uid, child.clone())
+                .is_err(),
             "child must be blocked from overriding keywords when ancestor locks static switches"
         );
 
@@ -3111,14 +3213,20 @@ mod tests {
         // 1-click sRGB fix flips Color (sRGB) -> Masks (Linear) and back to Color (sRGB).
         let (_, meta_linear) =
             asset_ops::fix_texture_srgb_meta(&mut editor.project, tex_uid, false).unwrap();
-        assert!(meta_linear.contains("masks"), "expected linear Masks type: {meta_linear}");
+        assert!(
+            meta_linear.contains("masks"),
+            "expected linear Masks type: {meta_linear}"
+        );
         let insp_lin =
             asset_ops::inspect_material_v2(&editor.project, grand_uid, CookPlatform::Web).unwrap();
         assert!(!insp_lin.texture_diagnostics["base_color_map"].is_srgb_meta);
 
         let (_, meta_srgb) =
             asset_ops::fix_texture_srgb_meta(&mut editor.project, tex_uid, true).unwrap();
-        assert!(meta_srgb.contains("color"), "expected sRGB Color type: {meta_srgb}");
+        assert!(
+            meta_srgb.contains("color"),
+            "expected sRGB Color type: {meta_srgb}"
+        );
         let insp_srgb =
             asset_ops::inspect_material_v2(&editor.project, grand_uid, CookPlatform::Web).unwrap();
         assert!(insp_srgb.texture_diagnostics["base_color_map"].is_srgb_meta);
@@ -3176,7 +3284,8 @@ mod tests {
         );
 
         // 3. Built-in Surface shaders (Lit / Unlit) and custom Surface shader succeed.
-        let custom_surface_uid = AssetUid::deterministic("test.domain", "/assets/shaders/custom_lit");
+        let custom_surface_uid =
+            AssetUid::deterministic("test.domain", "/assets/shaders/custom_lit");
         editor.project.files.insert(
             "assets/shaders/custom_lit.wesl".into(),
             b"@shader(shading_model(default_lit), category(\"Character\"))\nfn eval_surface() {}\n"
@@ -3226,7 +3335,11 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(editor.undo.len(), initial_undo_len, "preview must not grow undo stack");
+        assert_eq!(
+            editor.undo.len(),
+            initial_undo_len,
+            "preview must not grow undo stack"
+        );
 
         // Cancel preview restores exact pre-drag value and clean dirty state
         editor
@@ -3241,7 +3354,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(editor.undo.len(), initial_undo_len);
-        assert!(!editor.dirty(), "cancelled drag must not leave project dirty");
+        assert!(
+            !editor.dirty(),
+            "cancelled drag must not leave project dirty"
+        );
 
         // Drag preview followed by commit produces exactly ONE undo entry
         editor
@@ -3277,7 +3393,11 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(editor.undo.len(), initial_undo_len + 1, "committed drag must push exactly 1 undo");
+        assert_eq!(
+            editor.undo.len(),
+            initial_undo_len + 1,
+            "committed drag must push exactly 1 undo"
+        );
         editor.undo().unwrap();
         let scene = editor.project.active_scene_toml().unwrap();
         let restored = scene
@@ -3287,7 +3407,11 @@ mod tests {
             .unwrap()
             .require::<LightToml>()
             .unwrap();
-        assert!((restored.intensity - 6.0).abs() < 1e-4, "single undo must restore pre-drag intensity, got {}", restored.intensity);
+        assert!(
+            (restored.intensity - 6.0).abs() < 1e-4,
+            "single undo must restore pre-drag intensity, got {}",
+            restored.intensity
+        );
 
         // Material 2.0 drag preview + commit coalesces into 1 undo entry and cancel restores cleanly
         let mat_uid = editor.create_material("materials", "drag_mat").unwrap();
@@ -3319,7 +3443,10 @@ mod tests {
         assert_eq!(editor.undo.len(), mat_undo_base + 1);
         editor.undo().unwrap();
         let after_undo = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
-        assert_eq!(after_undo.params.get("roughness"), orig.params.get("roughness"));
+        assert_eq!(
+            after_undo.params.get("roughness"),
+            orig.params.get("roughness")
+        );
     }
 
     #[test]
@@ -3376,7 +3503,13 @@ mod tests {
         }
 
         let sub_uid = editor.create_scene("scenes/sublevels", "outpost").unwrap();
-        let sub_path = editor.project.registry.get(sub_uid).unwrap().source_file.clone();
+        let sub_path = editor
+            .project
+            .registry
+            .get(sub_uid)
+            .unwrap()
+            .source_file
+            .clone();
 
         // A lightless child Level with its own file and stable local IDs.
         let tower_mesh = AssetUid::deterministic("edit.stream", "tower_mesh");
@@ -3385,9 +3518,18 @@ mod tests {
             let mut sub_doc = Document::new("scene", sub_uid, "Outpost".into());
             sub_doc.next_id = 10;
             let mut r = Record::new(1);
-            r.put(DisplayName { value: "OutpostTower".into() });
-            r.put(Hierarchy { parent: None, order: 0 });
-            r.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
+            r.put(DisplayName {
+                value: "OutpostTower".into(),
+            });
+            r.put(Hierarchy {
+                parent: None,
+                order: 0,
+            });
+            r.put(Pose {
+                translation: [0.0; 3],
+                rotation: [0.0; 3],
+                scale: [1.0; 3],
+            });
             r.put(Visible { value: true });
             r.put(LodSpec {
                 metric: LodMetric::Distance,
@@ -3419,9 +3561,18 @@ mod tests {
         main_scene.next_id += 4;
 
         let mut far_prop = Record::new(next_base);
-        far_prop.put(DisplayName { value: "FarAutoProp".into() });
-        far_prop.put(Hierarchy { parent: Some(stream_id), order: 0 });
-        far_prop.put(Pose { translation: [500.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        far_prop.put(DisplayName {
+            value: "FarAutoProp".into(),
+        });
+        far_prop.put(Hierarchy {
+            parent: Some(stream_id),
+            order: 0,
+        });
+        far_prop.put(Pose {
+            translation: [500.0, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        });
         far_prop.put(Visible { value: true });
         far_prop.put(LodSpec {
             metric: LodMetric::Distance,
@@ -3466,7 +3617,9 @@ mod tests {
             .update_native_asset_file(editor.project.active_scene, main_path.clone(), main_bytes)
             .unwrap();
         // Force AuthoringWorld reload from updated file.
-        editor.project.set_file(main_path.clone(), editor.project.files[&main_path].clone());
+        editor
+            .project
+            .set_file(main_path.clone(), editor.project.files[&main_path].clone());
         editor.acknowledge_save();
 
         // The edit World mounts the source. The game World keeps independent ownership.
@@ -3496,7 +3649,12 @@ mod tests {
         assert!(!editor.streaming_request(&mut app, WorldId(1), &path, "unpin"));
         assert!(editor.streaming_set_mode(&mut app, WorldId(1), true, false, 1.));
         assert!(editor.streaming_set_data_layer(&mut app, WorldId(1), "outpost", true));
-        let play_scene = editor.project.active_scene_toml().unwrap().to_cooked().unwrap();
+        let play_scene = editor
+            .project
+            .active_scene_toml()
+            .unwrap()
+            .to_cooked()
+            .unwrap();
         app.start_play_session(
             PlayConfig {
                 world_id: WORLD_PLAY,
@@ -3560,13 +3718,12 @@ mod tests {
             editor.project.files[&sub_path], original_sub_bytes,
             "unloaded LevelRef .scene.toml must stay byte-for-byte identical"
         );
-        let saved_main =
-            SceneToml::parse(&main_path, &editor.project.files[&main_path]).unwrap();
+        let saved_main = SceneToml::parse(&main_path, &editor.project.files[&main_path]).unwrap();
         assert!(
-            saved_main
-                .entities
-                .iter()
-                .any(|e| e.read::<DisplayName>().unwrap().is_some_and(|n| n.value == "FarAutoProp")),
+            saved_main.entities.iter().any(|e| e
+                .read::<DisplayName>()
+                .unwrap()
+                .is_some_and(|n| n.value == "FarAutoProp")),
             "un-streamed auto-bucket entity must never be lost on save"
         );
         assert!(saved_main.world_partition.is_some());
@@ -3592,7 +3749,10 @@ mod tests {
         let zip = editor.project.to_zip_bytes().unwrap();
         let main_path = editor.project.active_scene_path().unwrap();
         let raw_toml = String::from_utf8(editor.project.files[&main_path].clone()).unwrap();
-        assert!(!raw_toml.contains("[entities.components.\"falx."), "{raw_toml}");
+        assert!(
+            !raw_toml.contains("[entities.components.\"falx."),
+            "{raw_toml}"
+        );
         assert!(!raw_toml.contains("\"falx.visibility\""), "{raw_toml}");
         assert!(!raw_toml.contains("version = 1,"), "{raw_toml}");
 
@@ -3601,17 +3761,41 @@ mod tests {
         let entities = state["scene"]["entities"].as_array().unwrap();
         let cam = entities.iter().find(|e| e["id"] == cam_id).unwrap();
         let cam_comp = &cam["components"]["falx.camera"];
-        assert!(cam_comp.get("is_main").is_some(), "is_main must be hydrated in inspector: {cam_comp}");
-        assert!(cam_comp.get("fov_y").is_some(), "fov_y must be hydrated in inspector: {cam_comp}");
-        assert!(cam_comp.get("near").is_some(), "near must be hydrated in inspector: {cam_comp}");
-        assert!(cam_comp.get("far").is_some(), "far must be hydrated in inspector: {cam_comp}");
-        assert!(cam_comp.get("exposure").is_some(), "exposure must be hydrated in inspector: {cam_comp}");
+        assert!(
+            cam_comp.get("is_main").is_some(),
+            "is_main must be hydrated in inspector: {cam_comp}"
+        );
+        assert!(
+            cam_comp.get("fov_y").is_some(),
+            "fov_y must be hydrated in inspector: {cam_comp}"
+        );
+        assert!(
+            cam_comp.get("near").is_some(),
+            "near must be hydrated in inspector: {cam_comp}"
+        );
+        assert!(
+            cam_comp.get("far").is_some(),
+            "far must be hydrated in inspector: {cam_comp}"
+        );
+        assert!(
+            cam_comp.get("exposure").is_some(),
+            "exposure must be hydrated in inspector: {cam_comp}"
+        );
         assert_eq!(cam["visible"], json!(true));
 
         let light = entities.iter().find(|e| e["id"] == light_id).unwrap();
         let light_comp = &light["components"]["falx.light"];
-        assert!(light_comp.get("cast_shadow").is_some(), "cast_shadow must be hydrated: {light_comp}");
-        assert!(light_comp.get("shadow_bias").is_some(), "shadow_bias must be hydrated: {light_comp}");
-        assert!(light_comp.get("intensity").is_some(), "intensity must be hydrated: {light_comp}");
+        assert!(
+            light_comp.get("cast_shadow").is_some(),
+            "cast_shadow must be hydrated: {light_comp}"
+        );
+        assert!(
+            light_comp.get("shadow_bias").is_some(),
+            "shadow_bias must be hydrated: {light_comp}"
+        );
+        assert!(
+            light_comp.get("intensity").is_some(),
+            "intensity must be hydrated: {light_comp}"
+        );
     }
 }

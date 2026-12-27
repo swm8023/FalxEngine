@@ -1,10 +1,17 @@
-use crate::ecs::{DetectChanges, EcsWorldExt, Entity, Ref};
+use crate::ecs::{
+    Added, Changed, Component, DetectChanges, EcsWorld, EcsWorldExt, Entity, Or, Ref, Resource,
+    With, query::QueryState,
+};
 use crate::fileloader::cooked::{
     DEFAULT_RENDER_LAYER_MASK, IblAsset, LightData, Lightmap, MeshAsset, ReflectionProbe,
     ResolvedMaterialV2,
 };
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, PipelineId, Result, TargetId, WorldId, ensure};
+use crate::scene::streaming::{
+    DataLayerMembership, LevelActivity, LodCutNode, SourceActivity, WorldStreamingState,
+    demand::active, lod_cut::MeshBinding,
+};
 use crate::scene::{
     AssetHandle, AssetStore, Environment, GlobalRenderParams, Light, MeshRenderer,
     RenderCustomData, Visibility, World, WorldTransform,
@@ -94,276 +101,264 @@ pub struct RenderCamera {
     pub exposure: f32,
 }
 
-/// Extracts strictly two buckets (`Transform` + `RenderState`) from `World` using automatic
-/// `bevy_ecs` component change ticks and removal trackers.
-pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta {
-    use crate::scene::streaming::{
-        DataLayerMembership, LevelActivity, SourceActivity, demand::active, lod_cut::MeshBinding,
-    };
+type MeshChanges = (
+    With<MeshRenderer>,
+    Or<(
+        Changed<MeshRenderer>,
+        Changed<Visibility>,
+        Changed<MeshBinding>,
+        Changed<super::skinning::SkinPose>,
+        Changed<RenderCustomData>,
+        Added<LodCutNode>,
+    )>,
+);
 
-    fn bound_skin(world: &World, e: Entity) -> Option<super::skinning::SkinPose> {
-        match world.ecs.get::<MeshBinding>(e) {
-            Some(binding) => binding.1.clone(),
-            None => world.ecs.get::<super::skinning::SkinPose>(e).cloned(),
+type GateChanges = Or<(
+    Changed<LevelActivity>,
+    Changed<SourceActivity>,
+    Changed<DataLayerMembership>,
+)>;
+
+/// Keep the query state and entity scratch space with this ECS World. The
+/// outgoing delta owns only the changes consumed by the renderer this frame.
+#[derive(Resource, Default)]
+struct ExtractionCache(Option<Box<ExtractionQueries>>);
+
+struct ExtractionQueries {
+    transforms: QueryState<(Entity, Ref<'static, WorldTransform>)>,
+    meshes: QueryState<Entity, With<MeshRenderer>>,
+    mesh_changes: QueryState<Entity, MeshChanges>,
+    gates: QueryState<Entity, GateChanges>,
+    layered: QueryState<(Entity, &'static DataLayerMembership)>,
+    lights: QueryState<(Entity, Ref<'static, Light>)>,
+    environments: QueryState<(Entity, Ref<'static, Environment>)>,
+    layers: Option<HashSet<u16>>,
+    dirty_gates: Vec<Entity>,
+    dirty_meshes: Vec<Entity>,
+    removed: Vec<Entity>,
+}
+
+impl ExtractionQueries {
+    fn new(ecs: &mut EcsWorld) -> Self {
+        Self {
+            transforms: ecs.query(),
+            meshes: ecs.query_filtered(),
+            mesh_changes: ecs.query_filtered(),
+            gates: ecs.query_filtered(),
+            layered: ecs.query(),
+            lights: ecs.query(),
+            environments: ecs.query(),
+            layers: None,
+            dirty_gates: Vec::new(),
+            dirty_meshes: Vec::new(),
+            removed: Vec::new(),
         }
     }
 
-    fn apply_binding(
-        world: &World,
-        entity: Entity,
-        mr: &mut MeshRenderer,
-        store: &AssetStore,
-    ) -> bool {
-        world.ecs.get::<Visibility>(entity).is_none_or(|v| v.0)
-            && active(&world.ecs, entity)
-            && world
-                .ecs
-                .get::<MeshBinding>(entity)
-                .is_none_or(|b| b.apply(mr, store))
-    }
-    let reset = world.needs_full_sync;
-    let last_run = world.last_sync_tick;
-    let this_run = world.ecs.read_change_tick();
-    let mut transforms = Vec::new();
-    let mut render_states = Vec::new();
-
-    if reset {
-        for (e, wt) in world
-            .ecs
-            .query::<(Entity, &WorldTransform)>()
-            .iter(&world.ecs)
-        {
-            transforms.push(TransformDelta {
-                entity: e,
-                model: wt.model,
-                normal_to_world: wt.normal_to_world,
-            });
+    fn update_layers(&mut self, ecs: &EcsWorld, reset: bool) {
+        let layers = ecs
+            .get_resource::<WorldStreamingState>()
+            .map(|s| &s.active_data_layers);
+        if self.layers.as_ref() == layers {
+            return;
         }
-        let mesh_entities: Vec<(Entity, MeshRenderer)> = world
-            .ecs
-            .query::<(Entity, &MeshRenderer)>()
-            .iter(&world.ecs)
-            .map(|(e, mr)| (e, mr.clone()))
-            .collect();
-        for (e, mut mr) in mesh_entities {
-            let visible = apply_binding(world, e, &mut mr, store);
-            let custom_data = world
-                .ecs
-                .get::<RenderCustomData>(e)
-                .map_or([[0.0; 4]; 2], |c| c.0);
-            render_states.push(RenderStateDelta::UpsertMesh(
-                e,
-                MeshProxyDesc {
-                    skin: bound_skin(world, e),
-                    mesh: mr.mesh,
-                    materials: mr.materials,
-                    visible,
-                    cast_shadow: mr.cast_shadow,
-                    receive_shadow: mr.receive_shadow,
-                    lightmap: mr.lightmap,
-                    reflection_plane: mr.reflection_plane,
-                    render_layer_mask: mr.render_layer_mask,
-                    custom_data,
-                },
-            ));
-        }
-        for (e, l) in world.ecs.query::<(Entity, &Light)>().iter(&world.ecs) {
-            if !active(&world.ecs, e) {
-                continue;
-            }
-            render_states.push(RenderStateDelta::UpsertLight(e, l.0));
-        }
-        for (e, env) in world.ecs.query::<(Entity, &Environment)>().iter(&world.ecs) {
-            if !active(&world.ecs, e) {
-                continue;
-            }
-            render_states.push(RenderStateDelta::UpsertEnvironment(
-                e,
-                EnvironmentProxyDesc {
-                    ibl: env.ibl,
-                    skybox_intensity: env.skybox_intensity,
-                    ibl_intensity: env.ibl_intensity,
-                    ambient_color: env.ambient_color,
-                    ambient_intensity: env.ambient_intensity,
-                    probe: env.probe,
-                },
-            ));
-        }
-        world.needs_full_sync = false;
-    } else {
-        // Bucket 1: WorldTransform changes only.
-        for (e, wt) in world
-            .ecs
-            .query::<(Entity, Ref<WorldTransform>)>()
-            .iter(&world.ecs)
-        {
-            if wt.last_changed().is_newer_than(last_run, this_run) {
-                transforms.push(TransformDelta {
-                    entity: e,
-                    model: wt.model,
-                    normal_to_world: wt.normal_to_world,
-                });
-            }
-        }
-
-        // Bucket 2: RenderState changes & removals.
-        let removed_transforms: Vec<Entity> = world.ecs.removed::<WorldTransform>().collect();
-        for e in removed_transforms {
-            if !world.ecs.contains_entity(e) || world.ecs.get::<WorldTransform>(e).is_none() {
-                render_states.push(RenderStateDelta::RemoveEntity(e));
-            }
-        }
-        let removed_meshes: Vec<Entity> = world.ecs.removed::<MeshRenderer>().collect();
-        for e in removed_meshes {
-            render_states.push(RenderStateDelta::RemoveMesh(e));
-        }
-        let mut dirty_meshes = HashSet::new();
-        for (e, skin) in world
-            .ecs
-            .query::<(Entity, Ref<super::skinning::SkinPose>)>()
-            .iter(&world.ecs)
-        {
-            if skin.last_changed().is_newer_than(last_run, this_run) {
-                dirty_meshes.insert(e);
-            }
-        }
-        dirty_meshes.extend(world.ecs.removed::<super::skinning::SkinPose>());
-        for (e, mr) in world
-            .ecs
-            .query::<(Entity, Ref<MeshRenderer>)>()
-            .iter(&world.ecs)
-        {
-            if mr.last_changed().is_newer_than(last_run, this_run) {
-                dirty_meshes.insert(e);
-            }
-        }
-        for (e, vis) in world
-            .ecs
-            .query::<(Entity, Ref<Visibility>)>()
-            .iter(&world.ecs)
-        {
-            if vis.last_changed().is_newer_than(last_run, this_run) {
-                dirty_meshes.insert(e);
-            }
-        }
-        dirty_meshes.extend(world.ecs.removed::<Visibility>());
-        for (e, binding) in world
-            .ecs
-            .query::<(Entity, Ref<MeshBinding>)>()
-            .iter(&world.ecs)
-        {
-            if binding.last_changed().is_newer_than(last_run, this_run) {
-                dirty_meshes.insert(e);
-            }
-        }
-        dirty_meshes.extend(world.ecs.removed::<MeshBinding>());
-        let mut gates = HashSet::new();
-        for (e, activity) in world
-            .ecs
-            .query::<(Entity, Ref<LevelActivity>)>()
-            .iter(&world.ecs)
-        {
-            if activity.last_changed().is_newer_than(last_run, this_run) {
-                gates.insert(e);
-            }
-        }
-        gates.extend(world.ecs.removed::<LevelActivity>());
-        for (e, activity) in world
-            .ecs
-            .query::<(Entity, Ref<SourceActivity>)>()
-            .iter(&world.ecs)
-        {
-            if activity.last_changed().is_newer_than(last_run, this_run) {
-                gates.insert(e);
-            }
-        }
-        gates.extend(world.ecs.removed::<SourceActivity>());
-        dirty_meshes.extend(gates.iter().copied());
-        let gate_changed = |world: &World, e| {
-            gates.contains(&e)
-                || world
-                    .ecs
-                    .get::<DataLayerMembership>(e)
-                    .is_some_and(|m| !m.layer_ids.is_empty())
-        };
-        for (e, cd) in world
-            .ecs
-            .query::<(Entity, Ref<RenderCustomData>)>()
-            .iter(&world.ecs)
-        {
-            if cd.last_changed().is_newer_than(last_run, this_run) {
-                dirty_meshes.insert(e);
-            }
-        }
-        dirty_meshes.extend(world.ecs.removed::<RenderCustomData>());
-        for e in dirty_meshes {
-            if let Some(mut mr) = world.ecs.get::<MeshRenderer>(e).cloned() {
-                let visible = apply_binding(world, e, &mut mr, store);
-                let custom_data = world
-                    .ecs
-                    .get::<RenderCustomData>(e)
-                    .map_or([[0.0; 4]; 2], |c| c.0);
-                render_states.push(RenderStateDelta::UpsertMesh(
-                    e,
-                    MeshProxyDesc {
-                        skin: bound_skin(world, e),
-                        mesh: mr.mesh,
-                        materials: mr.materials,
-                        visible,
-                        cast_shadow: mr.cast_shadow,
-                        receive_shadow: mr.receive_shadow,
-                        lightmap: mr.lightmap,
-                        reflection_plane: mr.reflection_plane,
-                        render_layer_mask: mr.render_layer_mask,
-                        custom_data,
-                    },
-                ));
-            }
-        }
-
-        let removed_lights: Vec<Entity> = world.ecs.removed::<Light>().collect();
-        for e in removed_lights {
-            render_states.push(RenderStateDelta::RemoveLight(e));
-        }
-        for (e, l) in world.ecs.query::<(Entity, Ref<Light>)>().iter(&world.ecs) {
-            if l.last_changed().is_newer_than(last_run, this_run) || gate_changed(world, e) {
-                render_states.push(if active(&world.ecs, e) {
-                    RenderStateDelta::UpsertLight(e, l.0)
-                } else {
-                    RenderStateDelta::RemoveLight(e)
-                });
-            }
-        }
-
-        let removed_envs: Vec<Entity> = world.ecs.removed::<Environment>().collect();
-        for e in removed_envs {
-            render_states.push(RenderStateDelta::RemoveEnvironment(e));
-        }
-        for (e, env) in world
-            .ecs
-            .query::<(Entity, Ref<Environment>)>()
-            .iter(&world.ecs)
-        {
-            if env.last_changed().is_newer_than(last_run, this_run) || gate_changed(world, e) {
-                if !active(&world.ecs, e) {
-                    render_states.push(RenderStateDelta::RemoveEnvironment(e));
-                    continue;
+        if !reset {
+            let matches = |active: Option<&HashSet<u16>>, m: &DataLayerMembership| {
+                m.layer_ids.is_empty()
+                    || active.is_none_or(|set| m.layer_ids.iter().any(|id| set.contains(id)))
+            };
+            for (e, m) in self.layered.iter(ecs) {
+                if matches(self.layers.as_ref(), m) != matches(layers, m) {
+                    self.dirty_gates.push(e);
                 }
-                render_states.push(RenderStateDelta::UpsertEnvironment(
-                    e,
-                    EnvironmentProxyDesc {
-                        ibl: env.ibl,
-                        skybox_intensity: env.skybox_intensity,
-                        ibl_intensity: env.ibl_intensity,
-                        ambient_color: env.ambient_color,
-                        ambient_intensity: env.ambient_intensity,
-                        probe: env.probe,
-                    },
-                ));
             }
+        }
+        if let Some(layers) = layers {
+            self.layers
+                .get_or_insert_with(Default::default)
+                .clone_from(layers);
+        } else {
+            self.layers = None;
         }
     }
 
+    fn collect_changes(&mut self, ecs: &EcsWorld, out: &mut Vec<RenderStateDelta>) {
+        // A Cell despawn removes all components together. Only live entities
+        // need individual component deltas, and recycled slots carry a new
+        // generation in their Entity handle.
+        fn removed_component<T: Component>(
+            ecs: &EcsWorld,
+            removed: &mut Vec<Entity>,
+            out: &mut Vec<RenderStateDelta>,
+            delta: fn(Entity) -> RenderStateDelta,
+        ) {
+            for e in ecs.removed::<T>() {
+                if !ecs.contains_entity(e) {
+                    removed.push(e);
+                } else if ecs.get::<T>(e).is_none() {
+                    out.push(delta(e));
+                }
+            }
+        }
+        let removed = &mut self.removed;
+        removed.clear();
+        for e in ecs.removed::<WorldTransform>() {
+            if ecs.get::<WorldTransform>(e).is_none() {
+                removed.push(e);
+            }
+        }
+        removed_component::<MeshRenderer>(ecs, removed, out, RenderStateDelta::RemoveMesh);
+        removed_component::<Light>(ecs, removed, out, RenderStateDelta::RemoveLight);
+        removed_component::<Environment>(ecs, removed, out, RenderStateDelta::RemoveEnvironment);
+        removed.sort_unstable();
+        removed.dedup();
+
+        let live = |&entity: &Entity| ecs.contains_entity(entity);
+        let gates = &mut self.dirty_gates;
+        gates.extend(self.gates.iter(ecs));
+        gates.extend(ecs.removed::<LevelActivity>().filter(live));
+        gates.extend(ecs.removed::<SourceActivity>().filter(live));
+        gates.extend(ecs.removed::<DataLayerMembership>().filter(live));
+        gates.sort_unstable();
+        gates.dedup();
+
+        let meshes = &mut self.dirty_meshes;
+        meshes.extend(self.mesh_changes.iter(ecs));
+        meshes.extend(ecs.removed::<super::skinning::SkinPose>().filter(live));
+        meshes.extend(ecs.removed::<Visibility>().filter(live));
+        meshes.extend(ecs.removed::<MeshBinding>().filter(live));
+        meshes.extend(ecs.removed::<LodCutNode>().filter(live));
+        meshes.extend(ecs.removed::<RenderCustomData>().filter(live));
+        meshes.extend_from_slice(gates);
+        meshes.sort_unstable();
+        meshes.dedup();
+        out.reserve(removed.len() + meshes.len());
+        out.extend(removed.iter().copied().map(RenderStateDelta::RemoveEntity));
+    }
+
+    fn extract(
+        &mut self,
+        ecs: &EcsWorld,
+        store: &AssetStore,
+        reset: bool,
+    ) -> (Vec<TransformDelta>, Vec<RenderStateDelta>) {
+        let mut transforms = Vec::new();
+        let mut states = Vec::new();
+        self.dirty_gates.clear();
+        self.dirty_meshes.clear();
+        self.update_layers(ecs, reset);
+        for (entity, transform) in self.transforms.iter(ecs) {
+            if reset || transform.is_changed() {
+                transforms.push(TransformDelta {
+                    entity,
+                    model: transform.model,
+                    normal_to_world: transform.normal_to_world,
+                });
+            }
+        }
+        if reset {
+            self.dirty_meshes.extend(self.meshes.iter(ecs));
+            states.reserve(self.dirty_meshes.len());
+        } else {
+            self.collect_changes(ecs, &mut states);
+        }
+        for &entity in &self.dirty_meshes {
+            if let Some(renderer) = ecs.get::<MeshRenderer>(entity) {
+                states.push(RenderStateDelta::UpsertMesh(
+                    entity,
+                    mesh_proxy(ecs, entity, renderer, store),
+                ));
+            }
+        }
+        for (entity, light) in self.lights.iter(ecs) {
+            if reset || light.is_changed() || self.dirty_gates.binary_search(&entity).is_ok() {
+                if active(ecs, entity) {
+                    states.push(RenderStateDelta::UpsertLight(entity, light.0));
+                } else if !reset {
+                    states.push(RenderStateDelta::RemoveLight(entity));
+                }
+            }
+        }
+        for (entity, env) in self.environments.iter(ecs) {
+            if reset || env.is_changed() || self.dirty_gates.binary_search(&entity).is_ok() {
+                if active(ecs, entity) {
+                    states.push(RenderStateDelta::UpsertEnvironment(
+                        entity,
+                        EnvironmentProxyDesc {
+                            ibl: env.ibl,
+                            skybox_intensity: env.skybox_intensity,
+                            ibl_intensity: env.ibl_intensity,
+                            ambient_color: env.ambient_color,
+                            ambient_intensity: env.ambient_intensity,
+                            probe: env.probe,
+                        },
+                    ));
+                } else if !reset {
+                    states.push(RenderStateDelta::RemoveEnvironment(entity));
+                }
+            }
+        }
+        (transforms, states)
+    }
+}
+
+fn mesh_proxy(
+    ecs: &EcsWorld,
+    entity: Entity,
+    renderer: &MeshRenderer,
+    store: &AssetStore,
+) -> MeshProxyDesc {
+    let binding = ecs.get::<MeshBinding>(entity);
+    let skin = match binding {
+        Some(value) => value.1.clone(),
+        None => ecs.get::<super::skinning::SkinPose>(entity).cloned(),
+    };
+    let enabled = ecs.get::<Visibility>(entity).is_none_or(|v| v.0) && active(ecs, entity);
+    // A committed binding supplies its own materials. Copy authored slots
+    // only when they will survive into the render descriptor.
+    let mut mr = if enabled && binding.is_some_and(MeshBinding::is_visible) {
+        MeshRenderer {
+            materials: Vec::new(),
+            ..*renderer
+        }
+    } else {
+        renderer.clone()
+    };
+    let visible = enabled
+        && match binding {
+            Some(value) => value.apply(&mut mr, store),
+            None => ecs.get::<LodCutNode>(entity).is_none(),
+        };
+    MeshProxyDesc {
+        skin,
+        mesh: mr.mesh,
+        materials: mr.materials,
+        visible,
+        cast_shadow: mr.cast_shadow,
+        receive_shadow: mr.receive_shadow,
+        lightmap: mr.lightmap,
+        reflection_plane: mr.reflection_plane,
+        render_layer_mask: mr.render_layer_mask,
+        custom_data: ecs
+            .get::<RenderCustomData>(entity)
+            .map_or([[0.; 4]; 2], |v| v.0),
+    }
+}
+
+/// Extracts transforms and render state using the tick of the previous
+/// extraction, independently of intermediate schedule or editor operations.
+pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta {
+    let reset = world.needs_full_sync;
+    let this_run = world.ecs.read_change_tick();
+    let cached = world.ecs.get_resource_or_init::<ExtractionCache>().0.take();
+    let mut queries = cached.unwrap_or_else(|| Box::new(ExtractionQueries::new(&mut world.ecs)));
+    let (transforms, render_states) = world
+        .ecs
+        .last_change_tick_scope(world.last_sync_tick, |ecs| {
+            queries.extract(ecs, store, reset)
+        });
+    world.ecs.resource_mut::<ExtractionCache>().0 = Some(queries);
+    world.needs_full_sync = false;
     world.last_sync_tick = this_run;
     world.ecs.clear_trackers();
 
@@ -416,6 +411,30 @@ pub struct ScenePrimitive {
 }
 
 impl ScenePrimitive {
+    fn draw_item(
+        &self,
+        mut materials: Vec<Option<AssetHandle<ResolvedMaterialV2>>>,
+    ) -> crate::render::pbr::PbrDrawItem {
+        materials.clone_from(&self.desc.materials);
+        crate::render::pbr::PbrDrawItem {
+            skin: self.desc.skin.clone(),
+            object_key: self.object_key,
+            model: self.model,
+            normal_to_world: self.normal_to_world,
+            mesh: self.desc.mesh,
+            materials,
+            cast_shadow: self.desc.cast_shadow,
+            receive_shadow: self.desc.receive_shadow,
+            lightmap: self.desc.lightmap,
+            reflection_plane: self.desc.reflection_plane,
+            render_layer_mask: self.desc.render_layer_mask,
+            custom_data: self.desc.custom_data,
+            world_center: self.world_center,
+            world_extent: self.world_extent,
+            bounds_valid: self.bounds_valid,
+        }
+    }
+
     fn refresh_bounds(&mut self, assets: &AssetStore) {
         if let Some((ver, min, max)) = assets.mesh_bounds(self.desc.mesh) {
             if let Some((center, extent)) = compute_world_aabb(self.model, min, max) {
@@ -485,28 +504,15 @@ impl RenderScene {
         if let Some(cached) = &self.cached_draw_items {
             return std::sync::Arc::clone(cached);
         }
-        let items: std::sync::Arc<[crate::render::pbr::PbrDrawItem]> = self
-            .primitives
-            .iter()
-            .filter(|prim| prim.desc.visible)
-            .map(|prim| crate::render::pbr::PbrDrawItem {
-                skin: prim.desc.skin.clone(),
-                object_key: prim.object_key,
-                model: prim.model,
-                normal_to_world: prim.normal_to_world,
-                mesh: prim.desc.mesh,
-                materials: prim.desc.materials.clone(),
-                cast_shadow: prim.desc.cast_shadow,
-                receive_shadow: prim.desc.receive_shadow,
-                lightmap: prim.desc.lightmap,
-                reflection_plane: prim.desc.reflection_plane,
-                render_layer_mask: prim.desc.render_layer_mask,
-                custom_data: prim.desc.custom_data,
-                world_center: prim.world_center,
-                world_extent: prim.world_extent,
-                bounds_valid: prim.bounds_valid,
-            })
-            .collect();
+        let count = self.primitives.iter().filter(|p| p.desc.visible).count();
+        let mut visible = Vec::with_capacity(count);
+        visible.extend(
+            self.primitives
+                .iter()
+                .filter(|p| p.desc.visible)
+                .map(|p| p.draw_item(Vec::new())),
+        );
+        let items: std::sync::Arc<[_]> = visible.into();
         self.cached_draw_items = Some(std::sync::Arc::clone(&items));
         items
     }
@@ -632,8 +638,18 @@ impl RenderScene {
             }
             self.last_mesh_generation = mesh_gen;
         }
-        if primitives_changed {
-            self.cached_draw_items = None;
+        if primitives_changed && let Some(mut previous) = self.cached_draw_items.take() {
+            // An in-flight frame owns its immutable snapshot until the renderer
+            // drops it. Reuse only exclusive storage of the right visible size.
+            if let Some(items) = std::sync::Arc::get_mut(&mut previous) {
+                let visible = self.primitives.iter().filter(|p| p.desc.visible);
+                if items.len() == visible.clone().count() {
+                    for (item, prim) in items.iter_mut().zip(visible) {
+                        *item = prim.draw_item(std::mem::take(&mut item.materials));
+                    }
+                    self.cached_draw_items = Some(previous);
+                }
+            }
         }
         Ok(())
     }
@@ -692,6 +708,97 @@ mod tests {
     }
 
     #[test]
+    fn layer_gates_only_emit_deltas_for_effective_membership_changes() {
+        use crate::fileloader::{
+            cooked::SceneAsset,
+            world_format::{DataLayerDef, WorldPartitionSettings},
+        };
+        use crate::scene::streaming::{DataLayerMembership, SourceActivity};
+        let mut world = World::new(WorldId(99));
+        world.init_source_streaming(&SceneAsset {
+            world_partition: Some(WorldPartitionSettings {
+                data_layers: [1, 2]
+                    .into_iter()
+                    .map(|id| DataLayerDef {
+                        id,
+                        name: format!("gate-{id}"),
+                        default_active: true,
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let assets = AssetStore::default();
+        let mesh = assets.mesh_handle(crate::fileloader::uid::builtin_uids::cube_mesh());
+        let mut spawn = |layers| {
+            world
+                .ecs
+                .spawn((
+                    MeshRenderer {
+                        mesh,
+                        materials: Vec::new(),
+                        cast_shadow: true,
+                        receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
+                        render_layer_mask: 1,
+                    },
+                    Light(LightData::default()),
+                    Environment::default(),
+                    DataLayerMembership { layer_ids: layers },
+                ))
+                .id()
+        };
+        let one = spawn(vec![1]);
+        let both = spawn(vec![1, 2]);
+        let mut scene = RenderScene::new(world.id);
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        assert_eq!(scene.lights.len(), 2);
+        assert_eq!(scene.environments.len(), 2);
+        assert!(
+            extract_world_delta(&mut world, &assets)
+                .render_states
+                .is_empty()
+        );
+        world
+            .streaming_state_mut()
+            .unwrap()
+            .set_data_layer("gate-1", false);
+        let delta = extract_world_delta(&mut world, &assets);
+        assert_eq!(delta.render_states.len(), 3);
+        scene.apply_delta(delta).unwrap();
+        assert!(!scene.primitive(one).unwrap().desc.visible);
+        assert!(scene.primitive(both).unwrap().desc.visible);
+        assert!(!scene.lights.contains_key(&one) && !scene.environments.contains_key(&one));
+        assert!(
+            extract_world_delta(&mut world, &assets)
+                .render_states
+                .is_empty()
+        );
+        world.ecs.entity_mut(one).remove::<DataLayerMembership>();
+        world.ecs.entity_mut(both).insert(SourceActivity(false));
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        assert!(scene.primitive(one).unwrap().desc.visible);
+        assert!(!scene.primitive(both).unwrap().desc.visible);
+        assert!(scene.lights.contains_key(&one) && !scene.environments.contains_key(&both));
+        world.ecs.entity_mut(both).remove::<SourceActivity>();
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        assert!(scene.primitive(both).unwrap().desc.visible);
+        assert!(
+            extract_world_delta(&mut world, &assets)
+                .render_states
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn dense_primitives_swap_remove_and_incremental_world_aabb() {
         let mut world = World::new(WorldId(1));
         let assets = AssetStore::default();
@@ -740,7 +847,10 @@ mod tests {
         assert_eq!(scene.primitive(e2).unwrap().desc.render_layer_mask, 2);
 
         // Stream mesh in orthogonally -> next delta refreshes world AABBs without entity dirties.
-        assets.upsert_mesh(mesh_uid, Arc::new(test_mesh([-0.5, -1.0, -0.5], [0.5, 1.0, 0.5])));
+        assets.upsert_mesh(
+            mesh_uid,
+            Arc::new(test_mesh([-0.5, -1.0, -0.5], [0.5, 1.0, 0.5])),
+        );
         let delta = extract_world_delta(&mut world, &assets);
         assert!(delta.transforms.is_empty());
         assert!(delta.render_states.is_empty());
@@ -763,14 +873,18 @@ mod tests {
             )
             .unwrap();
         propagate_transforms(&mut world.ecs, Tick::new(0));
-        scene.apply_delta(extract_world_delta(&mut world, &assets)).unwrap();
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
         let p3 = scene.primitive(e3).unwrap();
         assert_eq!(p3.world_center, [20.0, 2.0, -3.0]);
         assert_eq!(p3.world_extent, [2.0, 2.0, 1.0]);
 
         // Swap-remove middle entity preserves dense table and updates entity_to_slot accurately.
         world.ecs.try_remove_component::<MeshRenderer>(e1);
-        scene.apply_delta(extract_world_delta(&mut world, &assets)).unwrap();
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
         assert_eq!(scene.primitives.len(), 2);
         assert!(scene.primitive(e1).is_none());
         assert_eq!(scene.primitive(e2).unwrap().desc.render_layer_mask, 2);
@@ -839,6 +953,70 @@ mod tests {
         let snap3 = scene.draw_items_snapshot();
         assert!(!Arc::ptr_eq(&snap2, &snap3));
         assert_eq!(snap3[0].world_center, [3.0, 0.0, 0.0]);
+        assert_eq!(snap2[0].world_center, [0.0, 0.0, 0.0]);
+        let storage = snap3.as_ptr();
+        drop(snap3);
+        world
+            .ecs
+            .get_mut::<LocalTransform>(e1)
+            .unwrap()
+            .0
+            .translation[0] = 5.0;
+        propagate_transforms(&mut world.ecs, Tick::new(0));
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        let snap4 = scene.draw_items_snapshot();
+        assert_eq!(snap4.as_ptr(), storage);
+        assert_eq!(snap4[0].world_center, [5.0, 0.0, 0.0]);
+        assert_eq!(snap2[0].world_center, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn removed_components_of_one_despawn_emit_one_removal_even_if_the_slot_is_reused() {
+        let mut world = World::new(WorldId(77));
+        let assets = AssetStore::default();
+        let renderer = MeshRenderer {
+            mesh: assets.mesh_handle(crate::fileloader::uid::builtin_uids::cube_mesh()),
+            materials: Vec::new(),
+            cast_shadow: true,
+            receive_shadow: true,
+            lightmap: None,
+            reflection_plane: None,
+            render_layer_mask: 1,
+        };
+        let old = world
+            .ecs
+            .spawn((
+                LocalTransform(Transform::default()),
+                renderer.clone(),
+                Visibility(true),
+                Light(LightData::default()),
+                Environment::default(),
+                SourceActivity(true),
+            ))
+            .id();
+        propagate_transforms(&mut world.ecs, Tick::new(0));
+        let mut scene = RenderScene::new(world.id);
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        let slot = world.ecs.despawn_no_free(old).unwrap();
+        let replacement = world.ecs.spawn_at(slot, renderer).unwrap().id();
+        assert_eq!(old.index(), replacement.index());
+        assert_ne!(old, replacement);
+        let delta = extract_world_delta(&mut world, &assets);
+        assert_eq!(delta.render_states.len(), 2);
+        assert!(matches!(delta.render_states[0], RenderStateDelta::RemoveEntity(e) if e == old));
+        scene.apply_delta(delta).unwrap();
+        assert!(scene.primitive(old).is_none());
+        assert!(scene.primitive(replacement).is_some());
+        assert!(scene.lights.is_empty() && scene.environments.is_empty());
+        world.ecs.despawn(replacement);
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        assert!(scene.primitives.is_empty());
     }
 
     #[test]

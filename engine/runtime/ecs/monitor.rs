@@ -24,13 +24,15 @@ struct FrameSample {
 #[derive(Default)]
 pub(crate) struct Capture {
     systems: Vec<String>,
-    extension: usize,
+    sources: Vec<(usize, usize)>,
+    parents: [usize; 3],
     frames: VecDeque<FrameSample>,
 }
 
 impl Capture {
     pub(crate) fn invalidate(&mut self) {
         self.systems.clear();
+        self.sources.clear();
         self.frames.clear();
     }
 
@@ -38,28 +40,37 @@ impl Capture {
         &mut self,
         id: u64,
         outer: &Schedule,
+        builtins: Option<&crate::application::WorldSchedules>,
         scene: &Schedule,
         elapsed: u64,
         mounts: Option<CellMountStats>,
     ) {
-        // Replace the nested schedule call with its entries. Never add an inclusive
-        // parent time to the sum of its children.
+        // Flatten the two schedule boundaries once. Each displayed system
+        // references exactly one executor slot; skipped parents mask old timings.
+        let Some(builtins) = builtins else { return };
+        let schedules = [outer, &builtins.play, &builtins.frame, scene];
         if self.systems.is_empty() {
-            for (i, (_, system)) in outer.systems().expect("frame was executed").enumerate() {
-                let name = system.name().to_string();
-                if name.ends_with("::world_systems") {
-                    self.extension = i;
-                    self.systems.extend(
-                        scene
-                            .systems()
-                            .into_iter()
-                            .flatten()
-                            .map(|(_, s)| s.name().to_string()),
-                    );
-                } else {
-                    self.systems.push(name);
+            fn append(capture: &mut Capture, schedules: [&Schedule; 4], level: usize) {
+                for (index, (_, system)) in
+                    schedules[level].systems().into_iter().flatten().enumerate()
+                {
+                    let name = system.name().to_string();
+                    let child = match level {
+                        0 if name.ends_with("::play_systems") => Some(1),
+                        0 if name.ends_with("::world_systems") => Some(2),
+                        2 if name.ends_with("::scene_extensions") => Some(3),
+                        _ => None,
+                    };
+                    if let Some(child) = child {
+                        capture.parents[child - 1] = index;
+                        append(capture, schedules, child);
+                    } else {
+                        capture.systems.push(name);
+                        capture.sources.push((level, index));
+                    }
                 }
             }
+            append(self, schedules, 0);
         }
         let mut sample = if self.frames.len() == HISTORY {
             self.frames.pop_front().unwrap()
@@ -71,24 +82,25 @@ impl Capture {
         sample.stages.clear();
         sample.stages.push(elapsed);
         sample.systems.clear();
-        for (i, time) in outer
-            .system_timings()
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-        {
-            if i == self.extension {
-                sample.systems.extend(
-                    scene
-                        .system_timings()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|d| d.map(|v| v.as_nanos() as u64)),
-                );
-            } else {
-                sample.systems.push(time.map(|v| v.as_nanos() as u64));
-            }
-        }
+        let timings = schedules.map(|schedule| schedule.system_timings().unwrap_or_default());
+        let ran = |level: usize, child: usize| {
+            timings[level]
+                .get(self.parents[child - 1])
+                .is_some_and(Option::is_some)
+        };
+        let enabled = [true, ran(0, 1), ran(0, 2), ran(0, 2) && ran(2, 3)];
+        sample
+            .systems
+            .extend(self.sources.iter().map(|&(level, index)| {
+                if !enabled[level] {
+                    return None;
+                }
+                timings[level]
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map(|v| v.as_nanos() as u64)
+            }));
         self.frames.push_back(sample);
     }
 }
@@ -302,11 +314,16 @@ mod tests {
             let phases = [
                 "GameUpdateSystem",
                 "step_animations",
-                "propagate_transforms",
+                "propagate_dirty_transforms",
                 "step_domains",
-                "step_levels",
-                "step_cells",
-                "step_lod_residency_and_cut",
+                "evaluate_levels",
+                "commit_levels",
+                "evaluate_cells",
+                "commit_cells",
+                "select_lod",
+                "mesh_demand",
+                "material_demand",
+                "commit_bindings",
                 "reconcile",
                 "extract_world_delta",
                 "pump_evictions",
@@ -316,7 +333,7 @@ mod tests {
             }
             assert_eq!(snap.system_count, sample.systems.len());
             assert_eq!(sample.systems[index("GameUpdateSystem")].is_some(), running);
-            assert!(sample.systems[index("step_cells")].is_some());
+            assert!(sample.systems[index("commit_cells")].is_some());
         };
         check(&mut app, false);
         app.start_play_session(
@@ -355,11 +372,14 @@ mod tests {
         let times = &snap.frames[0].systems;
         assert_eq!(times.len(), snap.system_count);
         let index = |name: &str| snap.systems.iter().position(|s| s.ends_with(name)).unwrap();
-        assert!(index("spawn") < index("apply_deferred"));
-        assert!(index("apply_deferred") < index("collect"));
+        // The extension has its own barrier, distinct from the animation
+        // and binding barriers in the surrounding world schedule.
+        let barrier = (index("spawn") + 1..index("collect"))
+            .find(|&i| snap.systems[i].ends_with("apply_deferred"))
+            .unwrap();
         assert_eq!(times[index("skipped")], None);
         assert!(times[index("spawn")].is_some());
-        assert!(times[index("apply_deferred")].is_some());
+        assert!(times[barrier].is_some());
         assert!(times[index("collect")].unwrap() > 0);
         assert_eq!(app.worlds[&WorldId(1)].ecs.resource::<Results>().0, [42]);
         assert!(app.ecs_monitor(false).is_none());

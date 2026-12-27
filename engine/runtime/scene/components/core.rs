@@ -34,8 +34,8 @@ pub struct Binding {
     pub overrides: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(key = "falx.name")]
+#[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(component = crate::scene::Name, key = "falx.name")]
 pub struct DisplayName {
     pub value: String,
 }
@@ -50,8 +50,8 @@ pub struct Hierarchy {
 }
 
 /// 控制实体的局部空间位置、欧拉旋转与缩放
-#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(
+#[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(component = crate::scene::LocalTransform,
     key = "falx.transform",
     label = "Transform",
     category = "核心",
@@ -74,8 +74,8 @@ pub struct Pose {
 }
 
 /// 控制实体在场景中的渲染可见性
-#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(
+#[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(component = crate::scene::Visibility,
     key = "falx.visibility",
     label = "可见性",
     category = "核心",
@@ -221,8 +221,8 @@ impl LodMeshRef {
 }
 
 /// 绑定 3D 网格与多材质槽位，控制阴影、光照贴图、平面反射与渲染分层
-#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(
+#[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(component = crate::scene::MeshRenderer,
     key = "falx.mesh_renderer",
     addable,
     label = "MeshRenderer",
@@ -378,8 +378,8 @@ fn is_default_render_layer_mask(mask: &u32) -> bool {
 }
 
 /// 场景实时光源（支持方向光、点光源、聚光灯与矩形面光源）
-#[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(
+#[derive(FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(component = crate::scene::Light,
     key = "falx.light",
     addable,
     label = "Light",
@@ -562,8 +562,8 @@ fn default_shadow_bias() -> f32 {
 }
 
 /// 透视相机视角、裁剪面与基础曝光参数
-#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(
+#[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(component = crate::scene::Camera,
     key = "falx.camera",
     addable,
     label = "Camera",
@@ -660,8 +660,8 @@ fn default_far() -> f32 {
 }
 
 /// 控制天空盒 HDRI/IBL 环境照明、基础环境光与局部盒式反射探针
-#[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(
+#[derive(FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(component = crate::scene::Environment,
     key = "falx.environment",
     addable,
     label = "Environment & IBL",
@@ -756,7 +756,7 @@ fn default_ambient_intensity() -> f32 {
     icon = "film",
     order = 50
 )]
-pub struct AnimatorSpec {
+pub struct TransformAnimator {
     /// 要播放的动画片段资产（AnimationClip）
     #[falx(
         kind = "asset:AnimationClip",
@@ -765,7 +765,10 @@ pub struct AnimatorSpec {
         group_order = 10,
         order = 10
     )]
-    pub clip: AssetUid,
+    #[serde(with = "super::persistence::clip_uid")]
+    pub clip: crate::scene::AssetHandle<crate::fileloader::cooked::AnimationClipAsset>,
+    #[falx(transient)]
+    pub time: f32,
     /// 动画播放速率倍率（负数倒放，0 暂停）
     #[serde(default = "default_one")]
     #[falx(
@@ -787,5 +790,17 @@ pub struct AnimatorSpec {
     /// 到达结尾时是否从头循环播放
     #[serde(default = "default_true")]
     #[falx(label = "循环播放", group = "播放控制", group_order = 10, order = 40)]
+    pub looping: bool,
+}
+
+/// Cook-time animation fields for building a Record without an AssetStore.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AnimatorSpec {
+    pub clip: AssetUid,
+    #[serde(default = "default_one")]
+    pub speed: f32,
+    #[serde(default = "default_true")]
+    pub playing: bool,
+    #[serde(default = "default_true")]
     pub looping: bool,
 }

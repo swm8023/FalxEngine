@@ -18,6 +18,9 @@ use crate::ui::{UiPass, ensure_ui_resources};
 use crate::window::{WindowCommand, WindowState};
 mod commands;
 mod systems;
+mod world_frame;
+pub use world_frame::FrameView;
+pub(crate) use world_frame::{SimulationTime,WorldSchedules};
 pub use commands::AssetCommand;
 use commands::{Control, Destination, Install, Mount, Reclaim, SceneSwitch, Source, ViewCommand};
 use std::collections::{BTreeMap, HashMap};
@@ -591,7 +594,7 @@ impl Application {
             (
                 World::from_world_manifest(
                     world_id,
-                    (*manifest).clone(),
+                    manifest,
                     &cell,
                     &self.assets,
                     width,

@@ -621,6 +621,47 @@ fn mounting_a_cell_updates_its_hierarchy_without_dirtying_unrelated_roots() {
 }
 
 #[test]
+fn legacy_cell_keys_mount_and_capture_as_canonical_components() {
+    use crate::scene::components::{CellBox, Level};
+    let (mut world, store, _) = budget_fixture();
+    let mut file = cell(1, 0., 2, 2);
+    let row = &mut file.entities[0];
+    row.put(Level {
+        scene: uid("old-placed-scene"),
+        data_layers: vec!["night".into()],
+    });
+    row.put(CellBox::default());
+    let canonical = row.clone();
+    for (old, new) in [
+        ("falx.level_ref", "falx.level"),
+        ("falx.section_box", "falx.cell_box"),
+    ] {
+        let value = row.components.remove(new).unwrap();
+        row.components.insert(old.into(), value);
+    }
+    let mut authoring = crate::ecs::EcsWorld::new();
+    let edited = authoring.spawn_empty().id();
+    row.install(&mut authoring, edited).unwrap();
+    assert_eq!(Record::capture(&authoring, edited).unwrap(), canonical);
+    let mut conflict = file.clone();
+    conflict.entities[0].put(CellBox::default());
+    let count = world.ecs.entities().len();
+    assert!(world.mount_cell(&conflict, &store, TargetId(1)).is_err());
+    assert_eq!(world.ecs.entities().len(), count);
+    let mounted = world.mount_cell(&file, &store, TargetId(1)).unwrap();
+    let entity = mounted[0];
+    assert_eq!(
+        world.ecs.get::<Level>(entity).unwrap().scene,
+        uid("old-placed-scene")
+    );
+    assert!(world.ecs.get::<CellBox>(entity).is_some());
+    assert_eq!(
+        world.ecs.get::<Level>(entity).unwrap().data_layers,
+        ["night"]
+    );
+}
+
+#[test]
 fn prepared_cells_preserve_reflected_components_and_reject_partial_installs() {
     use crate::fileloader::cooked::{AnimatorData, CameraData, EnvironmentData, LightData};
     use crate::scene::components::{CameraSpec, DataLayersSpec};
@@ -648,9 +689,35 @@ fn prepared_cells_preserve_reflected_components_and_reject_partial_installs() {
         order: 0,
     });
     let spawned = world.mount_cell(&file, &store, TargetId(1)).unwrap();
-    for (&entity, row) in spawned.iter().zip(&file.entities) {
-        assert_eq!(Record::capture(&world.ecs, entity).unwrap(), *row);
-    }
+    use crate::scene::{
+        Camera, Environment, Light, LocalTransform, Name, TransformAnimator, Visibility,
+    };
+    let ecs = &world.ecs;
+    let [root, child] = spawned[..] else {
+        panic!("missing Cell entities")
+    };
+    assert_eq!(
+        ecs.get::<LocalTransform>(root).unwrap().0.translation[0],
+        19.
+    );
+    assert_eq!(
+        ecs.get::<LocalTransform>(child).unwrap().0.translation[0],
+        2.
+    );
+    assert_eq!(ecs.get::<Name>(child).unwrap().0, "object3");
+    assert!(ecs.get::<Visibility>(child).unwrap().0);
+    assert_eq!(ecs.get::<Camera>(child).unwrap().target, TargetId(1));
+    assert_eq!(ecs.get::<Environment>(child), Some(&Environment::default()));
+    assert_eq!(ecs.get::<Light>(child).unwrap().0, LightData::default());
+    let animator = ecs.get::<TransformAnimator>(child).unwrap();
+    assert_eq!(animator.clip.uid, uid("walk"));
+    assert_eq!(animator.speed, 0.5);
+    assert_eq!(
+        ecs.get::<AssetLoadMode>(child),
+        Some(&AssetLoadMode::OnDemand)
+    );
+    assert!(ecs.get::<crate::scene::DataLayerMembership>(root).is_none());
+    assert!(ecs.get::<crate::scene::EntityAssetLeases>(root).is_none());
     assert_eq!(
         world
             .ecs

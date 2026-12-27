@@ -67,7 +67,7 @@ test("ECS Monitor follows live worlds, freezes frames and separates Play from ed
   await panel.getByText("step_animations").waitFor();
   const gameRow = panel.locator("tbody tr").filter({ hasText: "GameUpdateSystem" });
   await gameRow.locator(".ecs-current").filter({ hasText: "跳过" }).waitFor();
-  await panel.getByText("step_cells", { exact: true }).waitFor();
+  await panel.getByText("commit_cells", { exact: true }).waitFor();
   assert.equal(await panel.getAttribute("data-world"), "1");
   assert.ok(Number(await panel.getAttribute("data-entities")) > 0);
   await panel.getByRole("button", { name: "冻结" }).click();
@@ -102,8 +102,8 @@ test("ECS Monitor follows live worlds, freezes frames and separates Play from ed
   await gameRow.locator(".ecs-current").filter({ hasText: /[0-9]/ }).waitFor();
   await page.click("#vt-pause");
   await gameRow.locator(".ecs-current").filter({ hasText: "跳过" }).waitFor();
-  await panel.locator("tbody tr").filter({ hasText: "step_cells" }).locator(".ecs-current").filter({ hasText: /[0-9]/ }).waitFor();
-  await panel.getByText("propagate_transforms").waitFor();
+  await panel.locator("tbody tr").filter({ hasText: "commit_cells" }).locator(".ecs-current").filter({ hasText: /[0-9]/ }).waitFor();
+  await panel.getByText("propagate_dirty_transforms", { exact: true }).waitFor();
   assert.equal(await panel.getAttribute("data-world"), "4");
   await page.click("#vt-stop");
   await page.waitForSelector('#ecs-monitor[data-world="1"]');

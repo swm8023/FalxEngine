@@ -1,22 +1,20 @@
 use crate::ecs::{
-    BevyChildren, ChildOf, Component, EcsWorld, EcsWorldExt, Entity, Schedule, Tick,
+    BevyChildren, Bundle, ChildOf, Component, EcsWorld, EcsWorldExt, Entity, Schedule, Tick,
     WorldInstanceId,
 };
 use crate::fileloader::{
     cooked::{
-        AnimationClipAsset, IblAsset, LightData, Lightmap, LodMetric, MeshAsset, PreparedRecord,
-        ReflectionProbe, ResolvedMaterialV2, SceneAsset, SectionAsset, SectionId, WorldManifest,
+        IblAsset, LightData, Lightmap, LodMetric, MeshAsset, PreparedRecord, ReflectionProbe,
+        ResolvedMaterialV2, SceneAsset, SectionAsset, SectionId, WorldManifest,
     },
-    ecs_asset::{FalxComponent, PersistentId, Record},
+    ecs_asset::{PersistentId, Record},
 };
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{
     CameraPose, PipelineId, Result, TargetId, Transform, ViewId, WorldId, ensure,
 };
-use crate::residency::{AssetLifecycleManager, AssetLoadMode};
-use components::{
-    CameraSpec, DataLayersSpec, DisplayName, LoadModeSpec, LodSpec, MeshRendererSpec, Pose, Visible,
-};
+use crate::residency::AssetLifecycleManager;
+use components::MeshRendererSpec;
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
@@ -28,27 +26,39 @@ pub mod hierarchy;
 #[path = "streaming/streaming.rs"]
 pub mod streaming;
 
+pub use crate::application::FrameView;
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
+pub use components::{CellBox, Level, Lod, TransformAnimator};
 pub use streaming::{
-    ActiveCell, AuthoredVisibility, Cell, CellMembership, CellRuntime, CellStatus,
-    DataLayerMembership, EntityAssetLeases, GroupResidencyState, GroupResidencyTable,
-    LevelActivity, LevelStatus, LodCutNode, LodTierRef, MeshRenderFlags, PRIORITY_CRITICAL,
-    PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxRuntime, SectionBoxStatus,
-    SectionMembership, StreamRequest, StreamingSource, StreamingStepOutput, WorldStreamingState,
-    step_lod_residency_and_cut, step_section_boxes,
+    ActiveCell, Cell, CellMembership, CellRuntime, CellStatus, DataLayerMembership,
+    EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LevelActivity, LevelStatus,
+    LodCutNode, LodTierRef, MeshRenderFlags, PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW,
+    PRIORITY_NORMAL, SectionBoxRuntime, SectionBoxStatus, SectionMembership, StreamRequest,
+    StreamingSource, StreamingStepOutput, WorldStreamingState, step_lod_residency_and_cut,
+    step_section_boxes,
 };
 
-#[derive(Component, Debug, Clone, PartialEq, Eq)]
+#[derive(Component, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "components::DisplayName", into = "components::DisplayName")]
 pub struct Name(pub String);
 
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "components::Pose", into = "components::Pose")]
 pub struct LocalTransform(pub Transform);
 
 /// File-created entities are indexed by ActiveCell. Gameplay may also attach
 /// CellMembership to its own entities, which have no source record.
 #[derive(Component)]
 struct FileEntity;
+
+/// Mount-time context only. Local parents refer to rows in this file, while
+/// its roots may attach to a pre-existing Level placement.
+struct FilePlacement {
+    id: SectionId,
+    owner: Option<Entity>,
+    local_offset: Transform,
+}
 
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct WorldTransform {
@@ -67,8 +77,13 @@ impl Default for WorldTransform {
 
 pub use crate::ecs::{BevyChildren as Children, ChildOf as Parent};
 
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "components::Visible", into = "components::Visible")]
 pub struct Visibility(pub bool);
+
+/// Present only when the file assigns a material by slot or LOD.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct AuthoredMaterialOverrides(pub std::sync::Arc<[components::MaterialOverride]>);
 
 #[derive(Component, Debug, Clone, PartialEq)]
 pub struct MeshRenderer {
@@ -105,10 +120,15 @@ impl Default for GlobalRenderParams {
     }
 }
 
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct Light(pub LightData);
 
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    from = "components::EnvironmentSpec",
+    into = "components::EnvironmentSpec"
+)]
 pub struct Environment {
     pub ibl: Option<AssetHandle<IblAsset>>,
     pub skybox_intensity: f32,
@@ -129,15 +149,6 @@ impl Default for Environment {
             probe: None,
         }
     }
-}
-
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
-pub struct TransformAnimator {
-    pub clip: AssetHandle<AnimationClipAsset>,
-    pub time: f32,
-    pub speed: f32,
-    pub playing: bool,
-    pub looping: bool,
 }
 
 #[derive(Component, Debug, Clone, Copy)]
@@ -182,13 +193,13 @@ pub struct World {
     pub instance_id: WorldInstanceId,
     pub ecs: EcsWorld,
     pub systems: Schedule,
+    pub(crate) frame_systems: Option<Box<crate::application::WorldSchedules>>,
     #[cfg(feature = "ecs-monitor")]
     pub(crate) monitor: Option<Box<crate::ecs::monitor::Capture>>,
     pub views: Vec<GameView>,
     pub last_sync_tick: Tick,
     pub needs_full_sync: bool,
     pub source_id_to_entity: HashMap<u32, Entity>,
-    pub section_source_id_to_entity: HashMap<(SectionId, u32), Entity>,
 }
 
 impl World {
@@ -203,36 +214,31 @@ impl World {
             instance_id: WorldInstanceId::next(),
             ecs,
             systems: Schedule::default(),
+            frame_systems: None,
             #[cfg(feature = "ecs-monitor")]
             monitor: None,
             views: Vec::new(),
             last_sync_tick: Tick::new(0),
             needs_full_sync: true,
             source_id_to_entity: HashMap::new(),
-            section_source_id_to_entity: HashMap::new(),
         }
     }
 
     pub fn entity_for_source_id(&self, section: SectionId, id: u32) -> Option<Entity> {
-        self.section_source_id_to_entity
-            .get(&(section, id))
-            .copied()
-            .or_else(|| {
-                if section.is_persistent() {
-                    self.source_id_to_entity.get(&id).copied()
-                } else {
-                    None
-                }
-            })
+        if section.is_persistent() {
+            self.source_id_to_entity.get(&id).copied()
+        } else {
+            self.mounted_entity_for_source(section, id)
+        }
     }
 
-    pub fn init_world_streaming(&mut self, manifest: WorldManifest) {
+    pub fn init_world_streaming(&mut self, manifest: impl Into<std::sync::Arc<WorldManifest>>) {
+        let manifest = manifest.into();
         if !manifest.world_uid.is_nil() {
             self.set_root_scene_uid(manifest.world_uid);
         }
-        let state = WorldStreamingState::from_manifest(manifest.clone());
-        let active_layers = state.active_data_layers.clone();
-        let table = GroupResidencyTable::from_manifest(&manifest, &active_layers);
+        let state = WorldStreamingState::from_manifest(manifest);
+        let table = GroupResidencyTable::from_manifest(&state.manifest, &state.active_data_layers);
         self.ecs.insert_resource(state);
         self.ecs.insert_resource(table);
         self.create_cell_controls();
@@ -278,9 +284,8 @@ impl World {
                 v.cameras.contains(&v.main_camera),
                 "MainCamera missing from GameView",
             )?;
-            let mut seen = std::collections::HashSet::new();
-            for e in &v.cameras {
-                ensure(seen.insert(*e), "duplicate Camera in GameView")?;
+            for (i, e) in v.cameras.iter().enumerate() {
+                ensure(!v.cameras[..i].contains(e), "duplicate Camera in GameView")?;
                 let camera = self
                     .ecs
                     .get::<Camera>(*e)
@@ -366,7 +371,9 @@ impl World {
         };
         LodTierRef {
             mesh,
-            materials,
+            materials: materials.into(),
+            use_renderer_mesh: false,
+            use_renderer_materials: false,
             enter_threshold: threshold,
             exit_threshold,
             preload_margin,
@@ -374,49 +381,53 @@ impl World {
     }
 
     fn build_lod_cut_node(
-        lod: Option<&LodSpec>,
+        lod: &Lod,
         mr: Option<&MeshRendererSpec>,
         world_pos: [f32; 3],
         local_offset: Transform,
     ) -> Option<LodCutNode> {
-        let lod = lod?;
-        let render_flags = MeshRenderFlags::from_spec(mr);
-
         let tiers: Vec<LodTierRef> = if !lod.levels.is_empty() {
             lod.levels
                 .iter()
                 .enumerate()
                 .map(|(index, lvl)| {
-                    let mesh = if lvl.mesh.is_nil() {
+                    let base = index == 0 && mr.is_some() && lvl.mesh.is_nil();
+                    let mesh = if !base && lvl.mesh.is_nil() {
                         mr.and_then(|r| r.mesh_for_lod(index)).unwrap_or_default()
                     } else {
                         lvl.mesh
                     };
                     let positional = mr
-                        .filter(|_| lvl.mesh.is_nil() && lvl.materials.is_empty())
+                        .filter(|_| !base && lvl.mesh.is_nil() && lvl.materials.is_empty())
                         .map_or_else(
                             || lvl.materials.clone(),
                             |r| r.materials_for_lod(index).to_vec(),
                         );
-                    Self::build_lod_tier_ref(
+                    let mut tier = Self::build_lod_tier_ref(
                         lod.metric,
                         lod.hysteresis_ratio,
                         lod.preload_margin_ratio,
                         mesh,
                         positional,
                         lvl.threshold,
-                    )
+                    );
+                    tier.use_renderer_mesh = base;
+                    tier.use_renderer_materials = base && lvl.materials.is_empty();
+                    tier
                 })
                 .collect()
-        } else if let Some(mr) = mr {
-            vec![Self::build_lod_tier_ref(
+        } else if mr.is_some() {
+            let mut tier = Self::build_lod_tier_ref(
                 lod.metric,
                 lod.hysteresis_ratio,
                 lod.preload_margin_ratio,
-                mr.mesh,
-                mr.materials.clone(),
+                Default::default(),
+                Vec::new(),
                 lod.lod_range,
-            )]
+            );
+            tier.use_renderer_mesh = true;
+            tier.use_renderer_materials = true;
+            vec![tier]
         } else {
             Vec::new()
         };
@@ -446,8 +457,7 @@ impl World {
             represents_group: lod.represents_group,
             parent_group_id: lod.parent_group,
             entry_lod,
-            tiers,
-            render_flags,
+            tiers: tiers.into(),
             target_lod: None,
             active_lod: None,
             leased_lods: SmallVec::new(),
@@ -456,15 +466,47 @@ impl World {
         })
     }
 
+    fn spawn_at(&mut self, bundle: impl Bundle, owner: Option<Entity>) -> Entity {
+        match owner {
+            None => self.ecs.spawn(bundle).id(),
+            Some(parent) => self.ecs.spawn((bundle, ChildOf(parent))).id(),
+        }
+    }
+
+    /// Install the render bundle and placement together. This avoids moving
+    /// every mesh between several tables while a Cell is being committed.
+    fn spawn_with_renderer(
+        &mut self,
+        base: impl Bundle,
+        owner: Option<Entity>,
+        renderer: Option<MeshRendererSpec>,
+        store: &AssetStore,
+    ) -> Entity {
+        let Some(spec) = renderer else {
+            return self.spawn_at(base, owner);
+        };
+        let mesh = spec.renderer(Some(store));
+        if spec.material_overrides.is_empty() {
+            self.spawn_at((base, mesh), owner)
+        } else {
+            let overrides = AuthoredMaterialOverrides(spec.material_overrides.into());
+            self.spawn_at((base, mesh, overrides), owner)
+        }
+    }
+
     fn spawn_section_records(
         &mut self,
-        section_id: SectionId,
-        local_offset: Transform,
+        placement: FilePlacement,
         records: &[Record],
         prepared: Vec<PreparedRecord>,
         store: &AssetStore,
         target: TargetId,
     ) -> Result<(Vec<Entity>, Vec<Entity>, Option<Entity>)> {
+        let FilePlacement {
+            id: section_id,
+            owner,
+            local_offset,
+        } = placement;
         let mut prepared = prepared.into_iter();
         let mut parents = Vec::new();
         let mut spawned = Vec::with_capacity(records.len());
@@ -485,151 +527,88 @@ impl World {
             } else {
                 e.transform
             };
-            let load_mode = row
-                .read::<LoadModeSpec>()?
-                .map_or(AssetLoadMode::Auto, |m| m.mode);
-            let data_layer_ids = row
-                .read::<DataLayersSpec>()?
-                .map(|dl| {
-                    self.ecs
-                        .get_resource::<WorldStreamingState>()
-                        .map_or_else(Vec::new, |s| s.resolve_data_layer_ids(&dl.layers))
-                })
-                .unwrap_or_default();
-            let lod_node = Self::build_lod_cut_node(
-                lod.as_ref(),
-                e.mesh_renderer.as_ref(),
-                local_transform.translation,
-                local_offset,
-            );
-            let initial_vis = if lod_node.is_some() { false } else { e.visible };
-
             let base = (
-                Name(e.name.clone()),
+                Name(e.name),
                 LocalTransform(local_transform),
-                Visibility(initial_vis),
-                AuthoredVisibility(e.visible),
+                WorldTransform::default(),
+                Visibility(e.visible),
                 SectionMembership(section_id),
                 FileEntity,
-                load_mode,
-                DataLayerMembership {
-                    layer_ids: data_layer_ids,
-                },
-                EntityAssetLeases::default(),
                 PersistentId(e.id),
-                DisplayName { value: e.name },
                 hierarchy,
-                Pose {
-                    translation: e.transform.translation,
-                    rotation: e.transform.rotation,
-                    scale: e.transform.scale,
-                },
             );
-            let entity = if row.components.contains_key(Visible::KEY) {
-                self.ecs.spawn((base, Visible { value: e.visible })).id()
+            let root_parent = owner.filter(|_| e.parent.is_none());
+            let entity = if let Some(lod) = lod {
+                let node = Self::build_lod_cut_node(
+                    &lod,
+                    e.mesh_renderer.as_ref(),
+                    local_transform.translation,
+                    local_offset,
+                );
+                match node {
+                    Some(node) => self.spawn_with_renderer(
+                        (base, lod, node),
+                        root_parent,
+                        e.mesh_renderer,
+                        store,
+                    ),
+                    None => {
+                        self.spawn_with_renderer((base, lod), root_parent, e.mesh_renderer, store)
+                    }
+                }
             } else {
-                self.ecs.spawn(base).id()
+                self.spawn_with_renderer(base, root_parent, e.mesh_renderer, store)
             };
             if let Some(parent) = e.parent {
                 parents.push((entity, parent));
             }
             spawned.push(entity);
-            self.section_source_id_to_entity
-                .insert((section_id, e.id), entity);
             if section_id.is_persistent() {
                 self.source_id_to_entity.insert(e.id, entity);
             }
-            for (key, value) in &row.components {
+            for (key, value) in &row.canonical_record()?.components {
                 if !PreparedRecord::projected(key) {
                     (components::registry().get(key)?.insert)(&mut self.ecs, entity, value)?;
                 }
             }
 
-            if lod_node.is_none()
-                && let Some(mr) = &e.mesh_renderer
-            {
-                let mesh = store.mesh_handle(mr.mesh);
-                let materials = mr
-                    .materials
-                    .iter()
-                    .map(|opt| opt.map(|uid| store.material_handle(uid)))
-                    .collect();
-                self.ecs.try_insert_component(
-                    entity,
-                    MeshRenderer {
-                        mesh,
-                        materials,
-                        cast_shadow: mr.cast_shadow,
-                        receive_shadow: mr.receive_shadow,
-                        lightmap: mr.lightmap,
-                        reflection_plane: mr.reflection_plane,
-                        render_layer_mask: mr.render_layer_mask,
-                    },
-                )?;
-            }
-            match (e.mesh_renderer, lod, lod_node) {
-                (Some(mr), Some(lod), Some(node)) => {
-                    self.ecs.try_insert_component(entity, (mr, lod, node))?
-                }
-                (mr, lod, node) => {
-                    if let Some(mr) = mr {
-                        self.ecs.try_insert_component(entity, mr)?;
-                    }
-                    if let Some(lod) = lod {
-                        self.ecs.try_insert_component(entity, lod)?;
-                    }
-                    if let Some(node) = node {
-                        self.ecs.try_insert_component(entity, node)?;
-                    }
-                }
-            }
             if let Some(light) = e.light {
-                self.ecs
-                    .try_insert_component(entity, (light, Light(light)))?;
+                self.ecs.try_insert_component(entity, Light(light))?;
             }
             if let Some(env) = e.environment {
                 self.ecs.try_insert_component(
                     entity,
-                    (
-                        env,
-                        Environment {
-                            ibl: env.ibl.map(|uid| store.ibl_handle(uid)),
-                            skybox_intensity: env.skybox_intensity,
-                            ibl_intensity: env.ibl_intensity,
-                            ambient_color: env.ambient_color,
-                            ambient_intensity: env.ambient_intensity,
-                            probe: env.probe,
-                        },
-                    ),
+                    Environment {
+                        ibl: env.ibl.map(|uid| store.ibl_handle(uid)),
+                        skybox_intensity: env.skybox_intensity,
+                        ibl_intensity: env.ibl_intensity,
+                        ambient_color: env.ambient_color,
+                        ambient_intensity: env.ambient_intensity,
+                        probe: env.probe,
+                    },
                 )?;
             }
             if let Some(anim) = e.animator {
                 self.ecs.try_insert_component(
                     entity,
-                    (
-                        anim,
-                        TransformAnimator {
-                            clip: store.animation_handle(anim.clip),
-                            time: 0.0,
-                            speed: anim.speed,
-                            playing: anim.playing,
-                            looping: anim.looping,
-                        },
-                    ),
+                    TransformAnimator {
+                        clip: store.animation_handle(anim.clip),
+                        time: 0.0,
+                        speed: anim.speed,
+                        playing: anim.playing,
+                        looping: anim.looping,
+                    },
                 )?;
             }
             if let Some(cam) = e.camera {
                 self.ecs.try_insert_component(
                     entity,
-                    (
-                        CameraSpec::from(cam),
-                        Camera {
-                            pose: cam.pose,
-                            pipeline: PipelineId(2),
-                            target,
-                            exposure: cam.exposure,
-                        },
-                    ),
+                    Camera {
+                        pose: cam.pose,
+                        pipeline: PipelineId(2),
+                        target,
+                        exposure: cam.exposure,
+                    },
                 )?;
                 cameras.push(entity);
                 if cam.is_main || main_camera.is_none() {
@@ -638,9 +617,20 @@ impl World {
             }
         }
 
-        for (child, parent_id) in parents {
-            let parent = self.section_source_id_to_entity[&(section_id, parent_id)];
-            self.set_parent(child, parent)?;
+        if section_id.is_persistent() {
+            for (child, parent_id) in parents {
+                self.set_parent(child, self.source_id_to_entity[&parent_id])?;
+            }
+        } else if !parents.is_empty() {
+            // Child references are file-local. Flat Cells need no temporary lookup.
+            let local: HashMap<_, _> = records
+                .iter()
+                .zip(&spawned)
+                .map(|(record, &entity)| (record.id, entity))
+                .collect();
+            for (child, parent_id) in parents {
+                self.set_parent(child, local[&parent_id])?;
+            }
         }
 
         streaming::source::install_domains(self, &spawned);
@@ -701,6 +691,7 @@ impl World {
     pub fn release_all_leases(&mut self, lifecycle: &mut AssetLifecycleManager) {
         self.release_file_leases(lifecycle);
         streaming::demand::release(&mut self.ecs, lifecycle);
+        streaming::lod_cut::release_pending(&mut self.ecs, lifecycle);
         let entities: Vec<Entity> = self.ecs.query::<Entity>().iter(&self.ecs).collect();
         let mut opt = Some(lifecycle);
         for entity in entities {
@@ -738,9 +729,7 @@ impl World {
         let mut entities = Vec::new();
         if let Some(cell) = self.take_mounted_cell(section_id) {
             entities.reserve(cell.source_id_to_entity.len());
-            for (source, entity) in cell.source_id_to_entity {
-                self.section_source_id_to_entity
-                    .remove(&(section_id, source));
+            for entity in cell.source_id_to_entity.into_values() {
                 if self
                     .ecs
                     .get::<SectionMembership>(entity)
@@ -766,8 +755,6 @@ impl World {
                     .filter(|(_, m)| m.0 == section_id)
                     .map(|(e, _)| e),
             );
-            self.section_source_id_to_entity
-                .retain(|(sid, _), _| *sid != section_id);
         }
         for &e in &entities {
             if self.ecs.get::<components::LevelSpec>(e).is_some() {
@@ -820,8 +807,7 @@ impl World {
         }
         let set: std::collections::HashSet<Entity> = collected.iter().copied().collect();
         self.source_id_to_entity.retain(|_, e| !set.contains(e));
-        self.section_source_id_to_entity
-            .retain(|_, e| !set.contains(e));
+        self.forget_mounted_entities(&set);
         for view in &mut self.views {
             view.cameras
                 .retain(|c| !set.contains(c) || *c == view.main_camera);
@@ -838,7 +824,7 @@ impl World {
     #[allow(clippy::too_many_arguments)]
     pub fn from_world_manifest(
         id: WorldId,
-        manifest: WorldManifest,
+        manifest: impl Into<std::sync::Arc<WorldManifest>>,
         persistent_section: &SectionAsset,
         store: &AssetStore,
         width: u32,
@@ -846,6 +832,7 @@ impl World {
         target: TargetId,
         view_id: ViewId,
     ) -> Result<Self> {
+        let manifest = manifest.into();
         manifest.validate()?;
         persistent_section.validate()?;
         ensure(
@@ -856,8 +843,11 @@ impl World {
         world.post_process = manifest.post_process;
         world.init_world_streaming(manifest);
         let (_, mut cameras, main_camera) = world.spawn_section_records(
-            SectionId::PERSISTENT,
-            persistent_section.local_offset,
+            FilePlacement {
+                id: SectionId::PERSISTENT,
+                owner: None,
+                local_offset: persistent_section.local_offset,
+            },
             &persistent_section.entities,
             Vec::new(),
             store,
@@ -921,8 +911,11 @@ impl World {
             );
         }
         let (_, mut cameras, main_camera) = world.spawn_section_records(
-            SectionId::PERSISTENT,
-            Transform::default(),
+            FilePlacement {
+                id: SectionId::PERSISTENT,
+                owner: None,
+                local_offset: Transform::default(),
+            },
             &scene.entities,
             Vec::new(),
             store,

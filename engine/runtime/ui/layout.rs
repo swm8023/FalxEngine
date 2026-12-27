@@ -61,6 +61,7 @@ pub struct UiSurface {
     viewport_size: [f32; 2],
     dpi_scale: f32,
     layout_generation: u64,
+    nodes: Option<crate::ecs::query::QueryState<Entity,crate::ecs::With<UiNode>>>,
 }
 
 impl Default for UiSurface {
@@ -88,6 +89,7 @@ impl Default for UiSurface {
             viewport_size: [1280.0, 720.0],
             dpi_scale: 1.0,
             layout_generation: 0,
+            nodes:None,
         }
     }
 }
@@ -132,10 +134,13 @@ impl UiSurface {
         self.viewport_size = [vp_w, vp_h];
         self.dpi_scale = dpi;
 
+        if world.component_id::<UiNode>().is_none() && self.entity_to_node.is_empty() {
+            return;
+        }
         // 1. Gather live UI entities in deterministic order.
         let mut live_entities: Vec<Entity> = Vec::new();
         {
-            let mut query = world.query_filtered::<Entity, crate::ecs::With<UiNode>>();
+            let query = self.nodes.get_or_insert_with(|| world.query_filtered());
             for entity in query.iter(world) {
                 live_entities.push(entity);
             }

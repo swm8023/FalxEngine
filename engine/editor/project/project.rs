@@ -902,6 +902,52 @@ mod partial_tests {
     use super::*;
 
     #[test]
+    fn snapshot_reads_live_camera_and_omits_preview_output() {
+        use falx_runtime::{
+            foundation::{PipelineId, TargetId},
+            scene::Camera,
+        };
+        let mut project = DirectoryProject::new("camera snapshot");
+        let initial = project.active_scene_toml().unwrap();
+        let camera = |scene: &SceneToml| {
+            scene
+                .entities
+                .iter()
+                .find(|r| r.id == 3)
+                .unwrap()
+                .require::<CameraToml>()
+                .unwrap()
+        };
+        let mut expected = camera(&initial);
+        expected.exposure = 1.75;
+        // Change the live ECS value through a System, bypassing the file editing API.
+        let live = project.authoring.get_mut().as_mut().unwrap();
+        let entity = live.ids[&3];
+        let mut preview = Schedule::default();
+        preview.add_systems(move |world: &mut EcsWorld| {
+            let mut camera = world.get_mut::<Camera>(entity).unwrap();
+            camera.pipeline = PipelineId(77);
+            camera.target = TargetId(92);
+            camera.exposure = 1.75;
+        });
+        preview.run(&mut live.ecs);
+        live.pending = true;
+        let snapshot = project.active_scene_toml().unwrap();
+        assert_eq!(camera(&snapshot), expected);
+        let row = snapshot.entities.iter().find(|r| r.id == 3).unwrap();
+        assert!(row.components[CameraToml::KEY].get("pipeline").is_none());
+        assert!(row.components[CameraToml::KEY].get("target").is_none());
+        project.flush_scene().unwrap();
+        let reopened = DirectoryProject::from_files(project.files).unwrap();
+        assert_eq!(camera(&reopened.active_scene_toml().unwrap()), expected);
+        let live = reopened.authoring.borrow();
+        let live = live.as_ref().unwrap();
+        let restored = live.ecs.get::<Camera>(live.ids[&3]).unwrap();
+        assert_ne!(restored.pipeline, PipelineId(77));
+        assert_ne!(restored.target, TargetId(92));
+    }
+
+    #[test]
     fn partial_document_merge_preserves_local_operations_and_unread_assets() {
         let mut seed = DirectoryProject::new("partial");
         let path = seed.active_scene_path().unwrap();

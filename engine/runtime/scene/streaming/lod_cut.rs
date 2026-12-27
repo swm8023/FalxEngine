@@ -7,26 +7,40 @@ use super::section_box::{
     PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxStatus,
     SectionMembership, WorldStreamingState,
 };
-use crate::ecs::{Component, Entity, Mut, Resource, With, Without};
+use super::{
+    DataLayerMembership, LevelActivity, SourceActivity,
+    section_box::{SourceList, StreamingSources},
+};
+use crate::ecs::{
+    Commands, Component, DetectChanges, Entity, IntoScheduleConfigs, Mut, Query, Ref,
+    RemovedComponents, Res, ResMut, Resource, Schedule, With, Without,
+};
 use crate::fileloader::{
     cooked::{DEFAULT_RENDER_LAYER_MASK, Lightmap, MaterialOverride},
     uid::{AssetUid, ResourceKind},
     world_format::{GroupDesc, LodMetric, SectionId, WorldManifest},
 };
 use crate::foundation::math::Vec3;
+use crate::render::skinning::SkinPose;
 use crate::residency::{AssetLease, AssetLifecycleManager, AssetLoadMode};
 use crate::scene::{
-    AssetStore, Camera, MeshRenderer, Visibility, World, WorldTransform,
-    components::MeshRendererSpec, streaming::demand::active,
+    AssetStore, AuthoredMaterialOverrides, Camera, FrameView, MeshRenderer, Visibility, World,
+    WorldTransform, assets::BindingCursor, components::MeshRendererSpec,
 };
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Weak};
 
-/// Preserves the authored/user visibility flag separately from the effective rendered
-/// `Visibility(bool)` driven by `LodCutNode` / `GroupResidencyTable` cuts.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AuthoredVisibility(pub bool);
+mod binding;
+mod commit;
+mod removal;
+mod selection;
+
+pub(crate) use binding::material_demand;
+pub(crate) use commit::commit_bindings;
+pub(crate) use removal::release_pending;
+pub(crate) use selection::{mesh_demand, select_lod};
 
 /// A world's requested render layers. The preparation system uses their union,
 /// while each culling pass consumes only its own mask. Zero disables a view.
@@ -67,12 +81,12 @@ impl RenderViewLayers {
 
 /// Active heavy asset leases held by a non-LOD `MeshRenderer` entity (driven by `AssetLoadMode` & `Visibility`).
 #[derive(Component, Clone, Debug, Default)]
+#[component(on_remove = removal::fixed_removed)]
 pub struct EntityAssetLeases {
     pub leases: Vec<AssetLease>,
 }
 
-/// Preserved rendering flags from `MeshRendererSpec` so `LodCutNode` mesh swaps never overwrite
-/// shadow, lightmap, reflection plane, or render layer settings.
+/// Rendering defaults for procedural proxy tiers without an authored mesh.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshRenderFlags {
     pub cast_shadow: bool,
@@ -113,7 +127,10 @@ impl MeshRenderFlags {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LodTierRef {
     pub mesh: AssetUid,
-    pub materials: Vec<Option<AssetUid>>,
+    pub materials: Box<[Option<AssetUid>]>,
+    /// Resolve inherited slots against the current renderer, including gameplay edits.
+    pub use_renderer_mesh: bool,
+    pub use_renderer_materials: bool,
     /// Active enter threshold: upper distance bound (`Distance`) or lower screen size (`ScreenSize`).
     pub enter_threshold: f32,
     /// Hysteresis exit threshold: `>= enter_threshold` (`Distance`) or `<= enter_threshold` (`ScreenSize`).
@@ -128,6 +145,7 @@ pub struct LodTierRef {
 /// An intermediate HLOD0 entity may carry BOTH `represents_group = Some(G0)` AND
 /// `parent_group_id = Some(G1)` simultaneously.
 #[derive(Component, Clone, Debug)]
+#[component(on_remove = removal::lod_removed)]
 pub struct LodCutNode {
     pub metric: LodMetric,
     pub own_center: Vec3,
@@ -139,8 +157,7 @@ pub struct LodCutNode {
     /// Optional parent HLOD group ID that this entity replaces when split (`falx.lod.parent_group`).
     pub parent_group_id: Option<u32>,
     pub entry_lod: u8,
-    pub tiers: Vec<LodTierRef>,
-    pub render_flags: MeshRenderFlags,
+    pub tiers: Arc<[LodTierRef]>,
     /// The selected display tier. Adjacent prefetch and an outgoing binding are separate.
     pub target_lod: Option<u8>,
     /// Currently displayed LOD tier index (`None` when hidden/cut-off or not yet `GpuReady`).
@@ -408,17 +425,23 @@ pub struct MeshBinding(
 );
 
 impl MeshBinding {
+    pub fn is_visible(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub fn apply(&self, renderer: &mut MeshRenderer, store: &AssetStore) -> bool {
         let Some(binding) = &self.0 else {
             return false;
         };
         renderer.mesh = store.mesh_handle(binding.mesh);
-        renderer.materials = binding
-            .materials
-            .iter()
-            .map(|m| m.map(|id| store.material_handle(id)))
-            .collect();
-        renderer.lightmap = binding.lightmap;
+        renderer.materials.clear();
+        renderer.materials.extend(
+            binding
+                .materials
+                .iter()
+                .map(|m| m.map(|id| store.material_handle(id))),
+        );
+        renderer.lightmap = binding.lightmap.as_deref().copied();
         true
     }
 }
@@ -426,9 +449,12 @@ impl MeshBinding {
 #[derive(Debug)]
 struct PreparedMesh {
     mesh: AssetUid,
-    positional: Vec<Option<AssetUid>>,
+    positional: Box<[Option<AssetUid>]>,
+    authored: Option<Arc<[MaterialOverride]>>,
+    gameplay: Box<[MaterialOverride]>,
+    lod: u8,
     materials: Vec<Option<AssetUid>>,
-    lightmap: Option<Lightmap>,
+    lightmap: Option<Box<Lightmap>>,
     assets: Vec<AssetKey>,
     // One version per mesh/material dependency in declaration order. Version
     // zero denotes an absent payload, including an outstanding first load.
@@ -448,378 +474,68 @@ impl PartialEq for PreparedMesh {
     }
 }
 
-#[derive(Default)]
-struct BindingInputs<'a> {
-    authored: &'a [MaterialOverride],
-    gameplay: &'a [MaterialOverride],
-    views: RenderViewLayers,
-}
-
-impl<'a> BindingInputs<'a> {
-    fn read(world: &'a World, entity: Entity, views: RenderViewLayers) -> Self {
-        Self {
-            views,
-            authored: world
-                .ecs
-                .get::<MeshRendererSpec>(entity)
-                .map(|r| r.material_overrides.as_slice())
-                .unwrap_or_default(),
-            gameplay: world
-                .ecs
-                .get::<InstanceMaterialOverrides>(entity)
-                .map(|v| v.0.as_slice())
-                .unwrap_or_default(),
-        }
-    }
-
-    fn resolve_tier(
-        &self,
-        node: &LodCutNode,
-        tier_idx: u8,
-        store: &AssetStore,
-    ) -> Option<PreparedMesh> {
-        let tier = node.tiers.get(tier_idx as usize)?;
-        let flags = node.render_flags;
-        let lightmap = flags
-            .lightmap
-            .filter(|_| self.views.color(flags.render_layer_mask));
-        Some(self.resolve(store, tier.mesh, &tier.materials, tier_idx, lightmap))
-    }
-
-    fn resolve(
-        &self,
-        store: &AssetStore,
-        mesh: AssetUid,
-        positional: &[Option<AssetUid>],
-        lod: u8,
-        lightmap: Option<Lightmap>,
-    ) -> PreparedMesh {
-        // Wait for the actual geometry before requesting a slot. Overrides for
-        // absent geometry, including a retired LOD, cannot introduce demand.
-        let geometry = store.get_mesh_by_uid(mesh);
-        let materials = geometry
-            .as_ref()
-            .map(|(_, m)| m.resolved_materials(positional, self.authored, self.gameplay, lod))
-            .unwrap_or_default();
-        let mut assets = Vec::with_capacity(1 + materials.len());
-        let mut versions = SmallVec::new();
-        if !mesh.is_nil() {
-            assets.push((mesh, ResourceKind::Mesh));
-            versions.push(geometry.map_or(0, |(v, _)| v));
-        }
-        for &uid in materials.iter().flatten() {
-            if assets.contains(&(uid, ResourceKind::Material)) {
-                continue;
-            }
-            assets.push((uid, ResourceKind::Material));
-            let data = store.get_material_by_uid(uid);
-            versions.push(data.as_ref().map_or(0, |(v, _)| *v));
-            if let Some((_, material)) = data {
-                // Resolved materials already include their parent's parameters.
-                // Material::dependencies also lists the parent, which isn't a texture.
-                for &texture in material.textures.values().flatten() {
-                    if !texture.is_nil() && !assets.contains(&(texture, ResourceKind::Texture)) {
-                        assets.push((texture, ResourceKind::Texture));
-                    }
-                }
-            }
-        }
-        if let Some(lm) = lightmap
-            && !lm.texture.is_nil()
-            && !assets.contains(&(lm.texture, ResourceKind::Texture))
-        {
-            assets.push((lm.texture, ResourceKind::Texture));
-        }
-        PreparedMesh {
-            mesh,
-            positional: positional.to_vec(),
-            materials,
-            lightmap,
-            assets,
-            versions,
-        }
-    }
-}
-
-impl PreparedMesh {
-    fn versions_match(&self, store: &AssetStore) -> bool {
-        self.assets
-            .iter()
-            .filter(|(_, kind)| matches!(kind, ResourceKind::Mesh | ResourceKind::Material))
-            .zip(&self.versions)
-            .all(|(&(uid, kind), &v)| store.resident_version(kind, uid).unwrap_or(0) == v)
-    }
-
-    fn ready(&self, lifecycle: &AssetLifecycleManager) -> bool {
-        !self.mesh.is_nil()
-            && self.assets.iter().all(|&(uid, kind)| match kind {
-                ResourceKind::Material => lifecycle.is_cpu_or_gpu_ready(uid, kind),
-                _ => lifecycle.is_gpu_ready(uid, kind),
-            })
-    }
-
-    /// GPU residency can change independently of the cached dependency graph.
-    /// Avoid an additional CPU lookup for every asset on already-ready tiers.
-    fn ready_or_refresh(
-        &self,
-        priority: u8,
-        store: &AssetStore,
-        lifecycle: &mut AssetLifecycleManager,
-    ) -> bool {
-        if self.ready(lifecycle) {
-            return true;
-        }
-        for &(uid, kind) in &self.assets {
-            if lifecycle.is_cpu_or_gpu_ready(uid, kind) {
-                continue;
-            }
-            if let Some(version) = store.resident_version(kind, uid) {
-                lifecycle.on_cpu_ready(uid, kind, version, store.cpu_bytes_of(kind, uid));
-            } else {
-                lifecycle.request_reload(uid, kind, priority);
-            }
-        }
-        self.ready(lifecycle)
-    }
-}
-
-fn commit_binding(world: &mut World, entity: Entity, next: Option<Arc<PreparedMesh>>) {
-    // The palette belongs to this mesh. A pending swap may already have
-    // installed an incompatible SkinPose on the gameplay entity.
-    let pose = next.as_ref().and_then(|_| {
-        world
-            .ecs
-            .get::<crate::render::skinning::SkinPose>(entity)
-            .cloned()
-    });
-    let binding = MeshBinding(next, pose);
-    if world.ecs.get::<MeshBinding>(entity) != Some(&binding) {
-        world.ecs.entity_mut(entity).insert(binding);
-    }
-}
-
 type PreparedTiers = SmallVec<[(u8, Arc<PreparedMesh>); 2]>;
 
 /// Scope the cache to the entity. While its replacement is pending, MeshBinding
 /// independently keeps the outgoing mesh, materials and skeleton together.
+/// Install the empty binding in the same archetype transition as its cache.
 #[derive(Component)]
-struct CachedBindings {
-    generations: (usize, u64, u64),
-    authored: Vec<MaterialOverride>,
-    gameplay: Vec<MaterialOverride>,
+#[require(MeshBinding)]
+pub(crate) struct CachedBindings {
     tiers: PreparedTiers,
 }
 
-struct BindingFrame<'a> {
-    store: &'a AssetStore,
-    generations: (usize, u64, u64),
+/// Counts actual work, including scans that find no change. Cleared at selection.
+#[derive(Resource, Copy, Clone, Debug, Default)]
+pub struct BindingStats {
+    pub lod_scanned: usize,
+    pub lod_selected: usize,
+    pub mesh_scanned: usize,
+    pub mesh_changed: usize,
+    pub materials_rebuilt: usize,
+    pub bindings_committed: usize,
+    pub leases_acquired: usize,
+    pub leases_released: usize,
+}
+
+struct Job {
+    entity: Entity,
+    visible: bool,
+    manual: bool,
+    metric: f32,
+    desired: SmallVec<[(u8, u8); 4]>,
+    meshes: SmallVec<[AssetUid; 2]>,
+    tiers: PreparedTiers,
+    checked: Option<(u64, bool)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Invalidation {
+    Ready,
+    Payload,
+}
+
+/// Reused frame worklist. Weak interning lets the last user retire its graph,
+/// including when a whole cell is despawned before the next selection.
+#[derive(Resource, Default)]
+pub(crate) struct BindingWork {
+    detached: removal::Detached,
+    jobs: Vec<Job>,
+    sources: SourceList,
+    camera: Option<Entity>,
+    tan_half_fov: f32,
     views: RenderViewLayers,
-}
-
-impl BindingFrame<'_> {
-    fn prepare(&self, world: &mut World, entity: Entity, desired: &[(u8, u8)]) -> PreparedTiers {
-        if desired.is_empty() {
-            return PreparedTiers::new();
-        }
-        let inputs = BindingInputs::read(world, entity, self.views);
-        let node = world.ecs.get::<LodCutNode>(entity);
-        let fixed = if node.is_none() {
-            world.ecs.get::<MeshRenderer>(entity)
-        } else {
-            None
-        };
-        let lightmap = fixed.and_then(|mr| {
-            mr.lightmap
-                .filter(|_| self.views.color(mr.render_layer_mask))
-        });
-        if let Some(cache) = world.ecs.get::<CachedBindings>(entity)
-            && cache.authored == inputs.authored
-            && cache.gameplay == inputs.gameplay
-            && cache.generations.0 == self.generations.0
-            && cache.tiers.len() == desired.len()
-            && cache
-                .tiers
-                .iter()
-                .zip(desired)
-                .all(|((i, p), (target, _))| {
-                    if i != target {
-                        return false;
-                    }
-                    if let Some(mr) = fixed {
-                        p.mesh == mr.mesh.uid
-                            && p.lightmap == lightmap
-                            && p.positional
-                                .iter()
-                                .copied()
-                                .eq(mr.materials.iter().map(|h| h.map(|m| m.uid)))
-                    } else {
-                        node.is_some_and(|n| {
-                            let flags = n.render_flags;
-                            let lm = flags
-                                .lightmap
-                                .filter(|_| self.views.color(flags.render_layer_mask));
-                            p.lightmap == lm
-                                && n.tiers.get(*i as usize).is_some_and(|t| {
-                                    p.mesh == t.mesh && p.positional == t.materials
-                                })
-                        })
-                    }
-                })
-            && (cache.generations == self.generations
-                || cache
-                    .tiers
-                    .iter()
-                    .all(|(_, p)| p.versions_match(self.store)))
-        {
-            let tiers = cache.tiers.clone();
-            if cache.generations != self.generations {
-                // Unrelated assets streamed in. Avoid repeated per-UID reads.
-                world
-                    .ecs
-                    .get_mut::<CachedBindings>(entity)
-                    .unwrap()
-                    .generations = self.generations;
-            }
-            return tiers;
-        }
-
-        let mut tiers = PreparedTiers::new();
-        if let Some(mr) = fixed {
-            let positional: SmallVec<[_; 4]> =
-                mr.materials.iter().map(|h| h.map(|m| m.uid)).collect();
-            tiers.push((
-                0,
-                Arc::new(inputs.resolve(self.store, mr.mesh.uid, &positional, 0, lightmap)),
-            ));
-        } else if let Some(node) = node {
-            for &(idx, _) in desired {
-                if let Some(p) = inputs.resolve_tier(node, idx, self.store) {
-                    tiers.push((idx, Arc::new(p)));
-                }
-            }
-        }
-        let cache = CachedBindings {
-            generations: self.generations,
-            authored: inputs.authored.to_vec(),
-            gameplay: inputs.gameplay.to_vec(),
-            tiers: tiers.clone(),
-        };
-        world.ecs.entity_mut(entity).insert(cache);
-        tiers
-    }
-}
-
-fn leases_match(
-    leases: &[AssetLease],
-    desired: &[AssetKey],
-    retained: Option<&PreparedMesh>,
-) -> bool {
-    // The usual case is an unchanged ordered list with no pending swap.
-    if leases.len() == desired.len()
-        && leases
-            .iter()
-            .zip(desired)
-            .all(|(l, k)| (l.uid, l.kind) == *k)
-    {
-        return true;
-    }
-    desired
-        .iter()
-        .all(|k| leases.iter().any(|l| (l.uid, l.kind) == *k))
-        && leases.iter().all(|l| {
-            let key = (l.uid, l.kind);
-            desired.contains(&key) || retained.is_some_and(|p| p.assets.contains(&key))
-        })
-}
-
-fn extend_leases(
-    leases: &mut Vec<AssetLease>,
-    desired: &[AssetKey],
-    priority: u8,
-    lifecycle: &mut AssetLifecycleManager,
-) {
-    for &(uid, kind) in desired {
-        if !leases.iter().any(|l| l.uid == uid && l.kind == kind) {
-            leases.push(if kind == ResourceKind::Material {
-                lifecycle.acquire_cpu_lease(uid, kind, priority, false)
-            } else {
-                lifecycle.acquire_lease(uid, kind, priority, false)
-            });
-        }
-    }
-}
-
-fn trim_leases(
-    leases: &mut Vec<AssetLease>,
-    desired: &[AssetKey],
-    retained: Option<&PreparedMesh>,
-    lifecycle: &mut AssetLifecycleManager,
-) {
-    leases.retain(|lease| {
-        let key = (lease.uid, lease.kind);
-        if desired.contains(&key) || retained.is_some_and(|b| b.assets.contains(&key)) {
-            true
-        } else {
-            lifecycle.release_lease(*lease);
-            false
-        }
-    });
-}
-
-fn sync_tier_leases(
-    node: &mut Mut<'_, LodCutNode>,
-    desired: &[(u8, u8)],
-    resolved: &[(u8, Arc<PreparedMesh>)],
-    target: Option<usize>,
-    previous: Option<&PreparedMesh>,
-    store: &AssetStore,
-    lifecycle: &mut AssetLifecycleManager,
-) {
-    let mut awaiting = false;
-    for ((i, prepared), &(_, priority)) in resolved.iter().zip(desired) {
-        let ready = prepared.ready_or_refresh(priority, store, lifecycle);
-        awaiting |= target == Some(*i as usize) && !ready;
-    }
-    let active = node.active_lod;
-    let keys = |idx| {
-        resolved
-            .iter()
-            .find(|(i, _)| *i == idx)
-            .map_or(&[][..], |(_, p)| p.assets.as_slice())
-    };
-    let retained = |idx| previous.filter(|_| awaiting && active == Some(idx));
-    if resolved
-        .iter()
-        .all(|(idx, p)| p.assets.is_empty() || node.leased_lods.iter().any(|(i, _)| i == idx))
-        && node
-            .leased_lods
-            .iter()
-            .all(|(idx, leases)| leases_match(leases, keys(*idx), retained(*idx)))
-    {
-        return;
-    }
-
-    // Acquire before releasing so a shared dependency never drops to zero.
-    for ((idx, prepared), &(_, priority)) in resolved.iter().zip(desired) {
-        let slot = node
-            .leased_lods
-            .iter()
-            .position(|(i, _)| i == idx)
-            .unwrap_or_else(|| {
-                node.leased_lods.push((*idx, Vec::new()));
-                node.leased_lods.len() - 1
-            });
-        extend_leases(
-            &mut node.leased_lods[slot].1,
-            &prepared.assets,
-            priority,
-            lifecycle,
-        );
-    }
-    node.leased_lods.retain(|(idx, leases)| {
-        trim_leases(leases, keys(*idx), retained(*idx), lifecycle);
-        !leases.is_empty()
-    });
+    layers: Option<HashSet<u16>>,
+    has_groups: bool,
+    groups_dirty: bool,
+    generations: BindingCursor,
+    readiness: u64,
+    refresh: bool,
+    changed_assets: HashMap<AssetKey, Invalidation>,
+    removed: HashSet<Entity>,
+    graphs: HashMap<u64, (Weak<PreparedMesh>, u64, u64)>,
+    slot_sets: HashMap<u64, Weak<[MaterialOverride]>>,
+    tier_sets: HashMap<u64, Weak<[LodTierRef]>>,
 }
 
 fn select_ideal_lod_tier(
@@ -869,502 +585,53 @@ fn select_ideal_lod_tier(
     Some(raw_best)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PostGroupSnapshot {
-    is_split: bool,
-    all_split_to_root: bool,
-    wants_proxy_reload: bool,
-    is_pinned: bool,
+#[derive(Resource)]
+struct StandaloneBindings(Schedule);
+
+impl Default for StandaloneBindings {
+    fn default() -> Self {
+        let mut schedule = Schedule::default();
+        schedule.add_systems((select_lod, mesh_demand, material_demand, commit_bindings).chain());
+        Self(schedule)
+    }
 }
 
-// The group pass can change the cut but cannot change these per-entity inputs.
-struct PendingCut {
-    entity: Entity,
-    visible: bool,
-    wants_lease: bool,
-    metric: f32,
-    previous: Option<Arc<PreparedMesh>>,
-    tiers: PreparedTiers,
-}
-
-/// Stage 3 ECS system: evaluates mounted unified `LodCutNode`s and `AssetLoadMode` entities,
-/// acquires/releases per-LOD `AssetLease`s, updates multi-level `GroupResidencyTable` top-down
-/// from `GpuReady` state, and applies zero-flicker atomic cuts to `MeshRenderer` & `Visibility`.
+/// Standalone Worlds use the same four systems and retain their change ticks.
 pub fn step_lod_residency_and_cut(
     world: &mut World,
     store: &AssetStore,
     lifecycle: &mut AssetLifecycleManager,
 ) {
-    let bindings = BindingFrame {
-        store,
-        generations: store.binding_generations(),
-        views: RenderViewLayers::for_world(world),
-    };
-    let mut sources = super::section_box::collect_streaming_sources(world);
-    let tan_half_fov = world
-        .views
-        .first()
-        .and_then(|view| world.ecs.get::<Camera>(view.main_camera))
-        .map_or((std::f32::consts::FRAC_PI_4 * 0.5).tan(), |cam| {
-            (cam.pose.fov_y * 0.5).tan().max(0.05)
-        });
-    if let Some(state) = world.streaming_state() {
-        for (_, scale) in &mut sources {
-            *scale *= state.global_radius_scale.max(0.01);
-        }
+    let standalone = !world.ecs.contains_resource::<StreamingSources>();
+    if standalone {
+        let sources = super::section_box::collect_streaming_sources(world);
+        world.ecs.insert_resource(StreamingSources(sources));
     }
-
-    // Snapshot pre-step group split/pin/reload flags.
-    let mut pre_group_flags: HashMap<u32, (bool, bool, bool)> = HashMap::new(); // gid -> (is_split, is_pinned, wants_proxy_reload)
-    if let Some(table) = world.ecs.get_resource::<GroupResidencyTable>() {
-        for g in &table.states {
-            pre_group_flags.insert(
-                g.group_id,
-                (g.is_split, g.manual_pin_count > 0, g.wants_proxy_reload),
-            );
-        }
+    let ecs = &mut world.ecs;
+    ecs.init_resource::<BindingWork>();
+    ecs.resource_mut::<BindingWork>().camera = world.views.first().map(|v| v.main_camera);
+    ecs.init_resource::<BindingStats>();
+    ecs.init_resource::<StandaloneBindings>();
+    let saved_store = ecs.remove_resource::<AssetStore>();
+    let saved_mgr = ecs.remove_resource::<AssetLifecycleManager>();
+    ecs.insert_resource(store.clone());
+    ecs.insert_resource(std::mem::take(lifecycle));
+    ecs.resource_scope::<StandaloneBindings, _>(|ecs, mut systems| systems.0.run(ecs));
+    *lifecycle = ecs.remove_resource::<AssetLifecycleManager>().unwrap();
+    ecs.remove_resource::<AssetStore>();
+    if let Some(previous) = saved_mgr {
+        ecs.insert_resource(previous);
     }
-
-    // Pass 1: Unified per-LOD leasing & O(1) readiness reporting for ALL LodCutNodes
-    // (supporting nodes that simultaneously act as a child of `parent_group_id` AND
-    // representative of `represents_group`, e.g. mid-level HLOD0).
-    let lod_entities: Vec<Entity> = world
-        .ecs
-        .query::<(Entity, &LodCutNode)>()
-        .iter(&world.ecs)
-        .map(|(e, _)| e)
-        .collect();
-
-    let mut ready_child_deltas: Vec<(u32, i32)> = Vec::new();
-    let mut proxy_ready_updates: Vec<(u32, bool)> = Vec::new();
-    let mut prepared = Vec::with_capacity(lod_entities.len());
-
-    for entity in lod_entities {
-        let authored_visible = world
-            .ecs
-            .get::<AuthoredVisibility>(entity)
-            .is_none_or(|v| v.0);
-        let load_mode = world
-            .ecs
-            .get::<AssetLoadMode>(entity)
-            .copied()
-            .unwrap_or(AssetLoadMode::Auto);
-        let data_layer_ok = active(&world.ecs, entity);
-        let live_pos = world
-            .ecs
-            .get::<WorldTransform>(entity)
-            .map(|wt| wt.model.w_axis.truncate());
-
-        let mut node = world.ecs.get_mut::<LodCutNode>(entity).unwrap();
-        if node.use_live_transform
-            && let Some(pos) = live_pos
-            && node.own_center != pos
-        {
-            node.own_center = pos;
-        }
-        let metric_val = compute_metric_value(
-            node.metric,
-            &sources,
-            tan_half_fov,
-            node.own_center,
-            node.own_radius,
-        );
-
-        let visible_in_view = authored_visible
-            && bindings.views.draws(
-                node.render_flags.render_layer_mask,
-                node.render_flags.cast_shadow,
-            );
-        let wants_lease_any = data_layer_ok
-            && match load_mode {
-                AssetLoadMode::AlwaysResident => true,
-                AssetLoadMode::Auto => visible_in_view && !sources.is_empty(),
-                AssetLoadMode::OnDemand => false,
-            };
-
-        let (parent_split, parent_pinned, _) = node
-            .parent_group_id
-            .and_then(|gid| pre_group_flags.get(&gid).copied())
-            .unwrap_or((false, false, false));
-        let (_, _, rep_wants_reload) = node
-            .represents_group
-            .and_then(|gid| pre_group_flags.get(&gid).copied())
-            .unwrap_or((false, false, false));
-
-        let mut desired_tiers = SmallVec::<[(u8, u8); 4]>::new();
-        let manual = load_mode == AssetLoadMode::OnDemand
-            && data_layer_ok
-            && visible_in_view
-            && !sources.is_empty();
-        let target = select_ideal_lod_tier(&node, metric_val, parent_pinned || parent_split);
-        let target_lod = target
-            .filter(|_| wants_lease_any || manual)
-            .map(|idx| idx as u8);
-        if node.target_lod != target_lod {
-            node.target_lod = target_lod;
-        }
-        if wants_lease_any {
-            for (idx, tier) in node.tiers.iter().enumerate() {
-                let idx_u8 = idx as u8;
-                let is_entry = idx_u8 == node.entry_lod;
-                // A near camera falls inside every coarser range. Keep the
-                // selected tier and only the immediately approaching boundary.
-                let in_preload = idx + 1 == target.unwrap_or(node.tiers.len())
-                    && !is_within_enter(node.metric, metric_val, tier)
-                    && is_within_preload(node.metric, metric_val, tier);
-                let keep_entry_safety = is_entry
-                    && (parent_pinned
-                        || parent_split
-                        || ((node.parent_group_id.is_some() || node.represents_group.is_some())
-                            && target.is_some()));
-                let force_reload = is_entry && rep_wants_reload;
-                if target == Some(idx) || in_preload || keep_entry_safety || force_reload {
-                    let prio = if force_reload {
-                        PRIORITY_CRITICAL
-                    } else if is_entry
-                        || node.represents_group.is_some()
-                        || load_mode == AssetLoadMode::AlwaysResident
-                    {
-                        PRIORITY_HIGH
-                    } else if in_preload {
-                        PRIORITY_LOW
-                    } else {
-                        PRIORITY_NORMAL
-                    };
-                    desired_tiers.push((idx_u8, prio));
-                }
-            }
-        }
-        // Explicitly preloaded assets can be displayed by an OnDemand renderer.
-        // The caller's group owns these leases, so don't implicitly renew them.
-        let tiers = if manual && let Some(idx) = target_lod {
-            bindings.prepare(world, entity, &[(idx, PRIORITY_NORMAL)])
-        } else {
-            bindings.prepare(world, entity, &desired_tiers)
-        };
-        let previous = world
-            .ecs
-            .get::<MeshBinding>(entity)
-            .and_then(|v| v.0.clone());
-        let mut node = world.ecs.get_mut::<LodCutNode>(entity).unwrap();
-        sync_tier_leases(
-            &mut node,
-            &desired_tiers,
-            if manual { &[] } else { &tiers },
-            target,
-            previous.as_deref(),
-            store,
-            lifecycle,
-        );
-        let entry_ready = (node.parent_group_id.is_some() || node.represents_group.is_some())
-            && tiers
-                .iter()
-                .any(|(i, t)| *i == node.entry_lod && t.ready(lifecycle));
-        prepared.push(PendingCut {
-            entity,
-            visible: visible_in_view && data_layer_ok,
-            wants_lease: wants_lease_any,
-            metric: metric_val,
-            previous,
-            tiers,
-        });
-
-        if let Some(pgid) = node.parent_group_id
-            && entry_ready != node.reported_ready_as_child
-        {
-            node.reported_ready_as_child = entry_ready;
-            ready_child_deltas.push((pgid, if entry_ready { 1 } else { -1 }));
-        }
-        if let Some(rgid) = node.represents_group {
-            if node.reported_ready_as_proxy != entry_ready {
-                node.reported_ready_as_proxy = entry_ready;
-            }
-            proxy_ready_updates.push((rgid, entry_ready));
-        }
+    if let Some(previous) = saved_store {
+        ecs.insert_resource(previous);
     }
-
-    // Pass 2: Apply O(1) readiness updates to GroupResidencyTable and evaluate multi-level
-    // parent-gated `is_split` atomically top-down (parents before children).
-    let mut post_group_states: HashMap<u32, PostGroupSnapshot> = HashMap::new();
-    if let Some(mut table) = world.ecs.get_resource_mut::<GroupResidencyTable>() {
-        for (gid, delta) in ready_child_deltas {
-            if let Some(g) = table.get_mut(gid) {
-                if delta > 0 {
-                    g.ready_children = g.ready_children.saturating_add(delta as u16);
-                } else {
-                    g.ready_children = g.ready_children.saturating_sub((-delta) as u16);
-                }
-            }
-        }
-        for (gid, ready) in proxy_ready_updates {
-            if let Some(g) = table.get_mut(gid) {
-                g.self_ready = ready;
-            }
-        }
-
-        let order: Vec<usize> = table.eval_order().to_vec();
-        for idx in order {
-            let parent_all_split = match table.states[idx].parent_group_id {
-                Some(pgid) => post_group_states
-                    .get(&pgid)
-                    .is_some_and(|ps| ps.all_split_to_root),
-                None => true,
-            };
-            let g = &mut table.states[idx];
-            if !parent_all_split {
-                // Coarser ancestor is unsplit and covers this subtree: collapse cleanly.
-                g.is_split = false;
-                g.wants_proxy_reload = false;
-            } else {
-                let metric_val =
-                    compute_metric_value(g.metric, &sources, tan_half_fov, g.center, g.radius);
-                g.evaluate_split(metric_val);
-            }
-            post_group_states.insert(
-                g.group_id,
-                PostGroupSnapshot {
-                    is_split: g.is_split,
-                    all_split_to_root: parent_all_split && g.is_split,
-                    wants_proxy_reload: g.wants_proxy_reload,
-                    is_pinned: g.manual_pin_count > 0,
-                },
-            );
-        }
-    }
-
-    // Pass 3: Unified atomic visibility & MeshRenderer cuts for ALL LodCutNodes:
-    // Visible iff `all_ancestors_split(parent_group_id) && represents_group.map_or(true, !is_split)`.
-    let mut active_sections: HashSet<SectionId> = HashSet::new();
-    for PendingCut {
-        entity,
-        visible,
-        wants_lease,
-        metric,
-        previous,
-        mut tiers,
-    } in prepared
-    {
-        let section_id = world.ecs.get::<SectionMembership>(entity).map(|s| s.0);
-        let mut render_update = None;
-
-        if let Some(mut node) = world.ecs.get_mut::<LodCutNode>(entity) {
-            // If this node's represented group just entered `wants_proxy_reload` in Pass 2,
-            // immediately acquire/re-request its entry tier at PRIORITY_CRITICAL on this same frame!
-            if let Some(rgid) = node.represents_group
-                && post_group_states
-                    .get(&rgid)
-                    .is_some_and(|s| s.wants_proxy_reload)
-                && wants_lease
-            {
-                let mut desired: SmallVec<[(u8, u8); 4]> = node
-                    .leased_lods
-                    .iter()
-                    .map(|(i, _)| (*i, PRIORITY_HIGH))
-                    .collect();
-                let entry = node.entry_lod;
-                if let Some(slot) = desired.iter_mut().find(|(i, _)| *i == entry) {
-                    slot.1 = PRIORITY_CRITICAL;
-                } else {
-                    desired.push((entry, PRIORITY_CRITICAL));
-                }
-                tiers = bindings.prepare(world, entity, &desired);
-                node = world.ecs.get_mut::<LodCutNode>(entity).unwrap();
-                sync_tier_leases(
-                    &mut node,
-                    &desired,
-                    &tiers,
-                    Some(entry as usize),
-                    previous.as_deref(),
-                    store,
-                    lifecycle,
-                );
-            }
-
-            let (parent_allows, parent_pinned) = match node.parent_group_id {
-                Some(pgid) => match post_group_states.get(&pgid) {
-                    Some(ps) => (ps.all_split_to_root, ps.is_pinned),
-                    None => (false, false),
-                },
-                None => (true, false),
-            };
-            let rep_allows = match node.represents_group {
-                Some(rgid) => post_group_states.get(&rgid).is_none_or(|rs| !rs.is_split),
-                None => true,
-            };
-
-            let can_show = visible && parent_allows && rep_allows;
-            // While covering a split parent group (either fine children or an intermediate HLOD
-            // holding while a coarser ancestor reloads), keep entry_lod alive even beyond max_range.
-            let keep_entry_alive =
-                parent_pinned || (node.parent_group_id.is_some() && parent_allows && rep_allows);
-
-            let mut active_lod = None;
-            if !can_show {
-                render_update = Some((false, None));
-            } else if let Some(ideal) = select_ideal_lod_tier(&node, metric, keep_entry_alive) {
-                let chosen = tiers
-                    .iter()
-                    .position(|(i, t)| *i as usize == ideal && t.ready(lifecycle))
-                    .or_else(|| {
-                        (node.active_lod.is_none())
-                            .then(|| {
-                                tiers
-                                    .iter()
-                                    .position(|(i, t)| *i == node.entry_lod && t.ready(lifecycle))
-                            })
-                            .flatten()
-                    });
-                if let Some(pos) = chosen {
-                    let (idx, candidate) = tiers.swap_remove(pos);
-                    active_lod = Some(idx);
-                    render_update = Some((true, Some((candidate, node.render_flags))));
-                    if let Some(sid) = section_id {
-                        active_sections.insert(sid);
-                    }
-                } else if node.active_lod.is_some()
-                    && !tiers.is_empty()
-                    && previous.as_ref().is_some_and(|p| p.ready(lifecycle))
-                {
-                    active_lod = node.active_lod;
-                    render_update = Some((true, None));
-                } else {
-                    render_update = Some((false, None));
-                }
-            } else {
-                render_update = Some((false, None));
-            }
-            if node.active_lod != active_lod {
-                node.active_lod = active_lod;
-            }
-        }
-
-        if let Some((visible, mesh_update)) = render_update {
-            if let Some((binding, flags)) = mesh_update {
-                let mat_handles = || {
-                    binding
-                        .materials
-                        .iter()
-                        .map(|opt| opt.map(|u| store.material_handle(u)))
-                        .collect()
-                };
-                if let Some(mut mr) = world.ecs.get_mut::<MeshRenderer>(entity) {
-                    if mr.mesh.uid != binding.mesh {
-                        mr.mesh = store.mesh_handle(binding.mesh);
-                    }
-                    if !mr
-                        .materials
-                        .iter()
-                        .map(|m| m.map(|h| h.uid))
-                        .eq(binding.materials.iter().copied())
-                    {
-                        mr.materials = mat_handles();
-                    }
-                } else {
-                    world.ecs.entity_mut(entity).insert(MeshRenderer {
-                        mesh: store.mesh_handle(binding.mesh),
-                        materials: mat_handles(),
-                        cast_shadow: flags.cast_shadow,
-                        receive_shadow: flags.receive_shadow,
-                        lightmap: flags.lightmap,
-                        reflection_plane: flags.reflection_plane,
-                        render_layer_mask: flags.render_layer_mask,
-                    });
-                }
-                commit_binding(world, entity, Some(binding));
-            } else if !visible {
-                commit_binding(world, entity, None);
-            }
-            if let Some(mut vis) = world.ecs.get_mut::<Visibility>(entity) {
-                if vis.0 != visible {
-                    vis.0 = visible;
-                }
-            } else {
-                world.ecs.entity_mut(entity).insert(Visibility(visible));
-            }
-        }
-    }
-
-    // Pass 4: Renderers without a LOD component use the same preparation and
-    // retain their committed handles while a replacement streams in.
-    let non_lod_entities: Vec<Entity> = world
-        .ecs
-        .query_filtered::<Entity, (With<MeshRenderer>, Without<LodCutNode>)>()
-        .iter(&world.ecs)
-        .collect();
-
-    for entity in non_lod_entities {
-        let load_mode = world
-            .ecs
-            .get::<AssetLoadMode>(entity)
-            .copied()
-            .unwrap_or(AssetLoadMode::Auto);
-        let visible = world.ecs.get::<Visibility>(entity).is_none_or(|v| v.0);
-        let data_layer_ok = active(&world.ecs, entity);
-        let display = visible
-            && world
-                .ecs
-                .get::<MeshRenderer>(entity)
-                .is_some_and(|mr| bindings.views.draws(mr.render_layer_mask, mr.cast_shadow));
-        let enabled = data_layer_ok && (display || load_mode == AssetLoadMode::AlwaysResident);
-        let priority = if load_mode == AssetLoadMode::AlwaysResident {
-            PRIORITY_HIGH
-        } else {
-            PRIORITY_NORMAL
-        };
-        let prepared = enabled
-            .then(|| bindings.prepare(world, entity, &[(0, priority)]).pop())
-            .flatten()
-            .map(|(_, p)| p);
-        let desired = prepared
-            .as_ref()
-            .filter(|_| load_mode != AssetLoadMode::OnDemand)
-            .map_or(&[][..], |p| p.assets.as_slice());
-        let ready = prepared.as_ref().is_some_and(|p| {
-            if load_mode == AssetLoadMode::OnDemand {
-                p.ready(lifecycle)
-            } else {
-                p.ready_or_refresh(priority, store, lifecycle)
-            }
-        });
-        let retained = if !ready && !desired.is_empty() {
-            world
-                .ecs
-                .get::<MeshBinding>(entity)
-                .and_then(|v| v.0.clone())
-                .filter(|p| p.ready(lifecycle))
-        } else {
-            None
-        };
-        if world.ecs.get::<EntityAssetLeases>(entity).is_none() {
-            world
-                .ecs
-                .entity_mut(entity)
-                .insert(EntityAssetLeases::default());
-        }
-        let mut holder = world.ecs.get_mut::<EntityAssetLeases>(entity).unwrap();
-        if !leases_match(&holder.leases, desired, retained.as_deref()) {
-            extend_leases(&mut holder.leases, desired, priority, lifecycle);
-            trim_leases(&mut holder.leases, desired, retained.as_deref(), lifecycle);
-        }
-        if retained.is_none() {
-            commit_binding(world, entity, prepared.filter(|_| ready));
-        }
-    }
-
-    // Upgrade Stage2Loaded boxes that now have active visible nodes to Active.
-    if !active_sections.is_empty()
-        && let Some(mut state) = world.ecs.get_resource_mut::<WorldStreamingState>()
-    {
-        for sid in active_sections {
-            if let Some(&idx) = state.section_to_box_index.get(&sid)
-                && state.boxes[idx].status == SectionBoxStatus::Stage2Loaded
-            {
-                state.boxes[idx].status = SectionBoxStatus::Active;
-            }
-        }
+    if standalone {
+        ecs.remove_resource::<StreamingSources>();
     }
 }
 
+#[cfg(test)]
+use binding::BindingInputs;
 #[cfg(test)]
 mod mesh_bindings {
     use super::*;
@@ -1391,7 +658,9 @@ mod mesh_bindings {
         });
         let mut tier = LodTierRef {
             mesh: model,
-            materials: vec![],
+            materials: Box::default(),
+            use_renderer_mesh: false,
+            use_renderer_materials: false,
             enter_threshold: 100.,
             exit_threshold: 110.,
             preload_margin: 10.,
@@ -1403,7 +672,7 @@ mod mesh_bindings {
                 .ready(&lifecycle),
             "geometry alone cannot replace a working binding"
         );
-        tier.materials = vec![None, Some(missing)];
+        tier.materials = vec![None, Some(missing)].into();
         let assets = inputs
             .resolve(&store, tier.mesh, &tier.materials, 0, None)
             .assets;
@@ -1558,7 +827,14 @@ mod mesh_bindings {
         let camera = world.views[0].main_camera;
         let entity = world.source_id_to_entity[&1];
         let current = |world: &World| {
-            let mr = world.ecs.get::<MeshRenderer>(entity).unwrap();
+            let mut mr = world.ecs.get::<MeshRenderer>(entity).unwrap().clone();
+            assert!(
+                world
+                    .ecs
+                    .get::<MeshBinding>(entity)
+                    .unwrap()
+                    .apply(&mut mr, &store)
+            );
             (
                 mr.mesh.uid,
                 mr.materials
@@ -1599,6 +875,17 @@ mod mesh_bindings {
         world.ecs.increment_change_tick();
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert_eq!(changed(&world), before, "idle LOD dirtied its component");
+        assert_eq!(
+            world.ecs.get::<MeshRenderer>(entity).unwrap().mesh.uid,
+            near
+        );
+        world.ecs.get_mut::<Visibility>(entity).unwrap().0 = false;
+        step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+        assert!(!world.ecs.get::<MeshBinding>(entity).unwrap().is_visible());
+        assert!(!world.ecs.get::<Visibility>(entity).unwrap().0);
+        world.ecs.get_mut::<Visibility>(entity).unwrap().0 = true;
+        step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+        assert_eq!(current(&world), (far, vec![prop, body]));
         world.ecs.get_mut::<Camera>(camera).unwrap().pose.eye = [10., 0., 0.];
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert_eq!(current(&world), (far, vec![prop, body]));
@@ -1633,6 +920,128 @@ mod mesh_bindings {
             lifecycle.entry(near, ResourceKind::Mesh).unwrap().ref_count,
             0
         );
+        // Removing LodCutNode promotes the same renderer to fixed ownership.
+        world.ecs.entity_mut(entity).insert(AssetLoadMode::Auto);
+        step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+        world.ecs.entity_mut(entity).remove::<LodCutNode>();
+        step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+        assert_eq!(
+            lifecycle.entry(near, ResourceKind::Mesh).unwrap().ref_count,
+            1
+        );
+        world.ecs.despawn(entity);
+        world.release_all_leases(&mut lifecycle);
+        assert_eq!(
+            lifecycle.stats().active_leases,
+            0,
+            "same-frame scene switch"
+        );
+    }
+
+    #[test]
+    fn shared_graph_is_idle_until_one_instance_or_a_dependency_changes() {
+        use crate::fileloader::{cooked::ResolvedMaterialV2, uid::builtin_uids};
+        let mut world = World::new(crate::foundation::WorldId(207));
+        let mut mgr = AssetLifecycleManager::default();
+        let store = AssetStore::default();
+        let cube = builtin_uids::cube_mesh();
+        let mr = MeshRenderer {
+            mesh: store.mesh_handle(cube),
+            materials: vec![],
+            lightmap: None,
+            cast_shadow: true,
+            receive_shadow: true,
+            reflection_plane: None,
+            render_layer_mask: 1,
+        };
+        let slots = || AuthoredMaterialOverrides(vec![assignment("unused", "shared", None)].into());
+        let a = world.ecs.spawn((mr.clone(), slots())).id();
+        let b = world.ecs.spawn((mr, slots())).id();
+        let frame = |world: &mut World, mgr: &mut AssetLifecycleManager| {
+            step_lod_residency_and_cut(world, &store, mgr);
+            *world.ecs.resource::<BindingStats>()
+        };
+        let graph = |world: &World, entity| {
+            world
+                .ecs
+                .get::<MeshBinding>(entity)
+                .unwrap()
+                .0
+                .clone()
+                .unwrap()
+        };
+        let initial = frame(&mut world, &mut mgr);
+        assert_eq!(initial.materials_rebuilt, 1);
+        let slot_table = |world: &World, entity| {
+            world
+                .ecs
+                .get::<AuthoredMaterialOverrides>(entity)
+                .unwrap()
+                .0
+                .clone()
+        };
+        let canonical = slot_table(&world, a);
+        assert!(Arc::ptr_eq(&canonical, &slot_table(&world, b)));
+        let reference = graph(&world, a);
+        assert!(Arc::ptr_eq(
+            &canonical,
+            reference.authored.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&reference, &graph(&world, b)));
+        let idle = frame(&mut world, &mut mgr);
+        assert_eq!(
+            idle.materials_rebuilt
+                + idle.leases_acquired
+                + idle.leases_released
+                + idle.bindings_committed,
+            0
+        );
+        let swapped = material("swapped");
+        store.upsert_material(
+            swapped,
+            Arc::new(ResolvedMaterialV2::default_standard_lit()),
+        );
+        world
+            .ecs
+            .entity_mut(a)
+            .insert(InstanceMaterialOverrides(vec![assignment(
+                "main", "swapped", None,
+            )]));
+        let swap = frame(&mut world, &mut mgr);
+        assert_eq!(swap.materials_rebuilt, 1);
+        assert_eq!(swap.mesh_changed, 1);
+        assert!(Arc::ptr_eq(&reference, &graph(&world, b)));
+        assert_eq!(graph(&world, a).materials[0], Some(swapped));
+        world
+            .ecs
+            .entity_mut(a)
+            .remove::<InstanceMaterialOverrides>();
+        assert_eq!(frame(&mut world, &mut mgr).materials_rebuilt, 0);
+        assert!(Arc::ptr_eq(&reference, &graph(&world, a)));
+        assert_eq!(
+            mgr.entry(swapped, ResourceKind::Material)
+                .unwrap()
+                .ref_count,
+            0
+        );
+        world.ecs.entity_mut(a).remove::<MeshRenderer>();
+        frame(&mut world, &mut mgr);
+        assert!(world.ecs.get::<MeshBinding>(a).is_none());
+        assert!(world.ecs.get::<EntityAssetLeases>(a).is_none());
+        assert_eq!(mgr.entry(cube, ResourceKind::Mesh).unwrap().ref_count, 1);
+        assert!(Arc::ptr_eq(&reference, &graph(&world, b)));
+        let refs = mgr.stats().active_leases;
+        world.ecs.entity_mut(b).remove::<EntityAssetLeases>();
+        let reacquired = frame(&mut world, &mut mgr);
+        assert_eq!(
+            (reacquired.leases_acquired, reacquired.leases_released),
+            (refs, refs)
+        );
+        assert_eq!(mgr.entry(cube, ResourceKind::Mesh).unwrap().ref_count, 1);
+        world.ecs.despawn(b);
+        assert_eq!(frame(&mut world, &mut mgr).leases_released, refs);
+        assert_eq!(mgr.stats().active_leases, 0);
+        assert_eq!(frame(&mut world, &mut mgr).leases_released, 0);
     }
 
     #[test]
@@ -1837,6 +1246,10 @@ mod mesh_bindings {
         );
         assert_eq!(initial, frame(&mut world, &mut lifecycle));
         assert!(Arc::ptr_eq(&initial_graph, &cached(&world)));
+        assert_eq!(world.ecs.resource::<BindingStats>().mesh_changed, 0);
+        lifecycle.on_gpu_event(uploaded(material("unrelated"), ResourceKind::Material));
+        assert_eq!(initial, frame(&mut world, &mut lifecycle));
+        assert_eq!(world.ecs.resource::<BindingStats>().mesh_changed, 0);
         let mut updated = ResolvedMaterialV2::default_standard_lit();
         updated.textures.insert("detail".into(), Some(detail));
         store.upsert_material(wall, Arc::new(updated));

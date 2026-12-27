@@ -1251,8 +1251,9 @@ pub use crate::scene::components::{
     AnimatorSpec as AnimatorData, EnvironmentSpec as EnvironmentData, LightSpec as LightData,
     MeshRendererSpec as MeshRendererData,
 };
-use crate::scene::components::{
-    CameraSpec, DisplayName, Hierarchy, HierarchyOrder, LodSpec, Pose, Visible, registry,
+use crate::scene::{
+    LocalTransform, Name, Visibility,
+    components::{CameraSpec, Hierarchy, HierarchyOrder, LodSpec, registry},
 };
 impl Default for LightData {
     fn default() -> Self {
@@ -1362,17 +1363,12 @@ impl RenderBundle {
     }
 
     fn project_with_parent(e: &Record, parent: Option<u32>) -> Result<Self> {
-        let t = e.require::<Pose>()?;
         Ok(Self {
             id: e.id,
-            name: e.require::<DisplayName>()?.value,
+            name: e.require::<Name>()?.0,
             parent,
-            transform: Transform {
-                translation: t.translation,
-                rotation: t.rotation,
-                scale: t.scale,
-            },
-            visible: e.read::<Visible>()?.is_none_or(|v| v.value),
+            transform: e.require::<LocalTransform>()?.0,
+            visible: e.read::<Visibility>()?.is_none_or(|v| v.0),
             mesh_renderer: e.read()?,
             light: e.read()?,
             environment: e.read()?,
@@ -1392,20 +1388,13 @@ impl RenderBundle {
     }
     pub fn record(self, order: u32) -> Record {
         let mut r = Record::new(self.id);
-        r.put(DisplayName { value: self.name });
+        r.put(Name(self.name));
         r.put(Hierarchy {
             parent: self.parent,
             order,
         });
-        let t = self.transform;
-        r.put(Pose {
-            translation: t.translation,
-            rotation: t.rotation,
-            scale: t.scale,
-        });
-        r.put(Visible {
-            value: self.visible,
-        });
+        r.put(LocalTransform(self.transform));
+        r.put(Visibility(self.visible));
         if let Some(v) = self.light {
             r.put(v);
         }
@@ -1459,14 +1448,14 @@ impl PreparedRecord {
     pub(crate) fn projected(key: &str) -> bool {
         matches!(
             key,
-            DisplayName::KEY
+            Name::KEY
                 | Hierarchy::KEY
-                | Pose::KEY
-                | Visible::KEY
+                | LocalTransform::KEY
+                | Visibility::KEY
                 | MeshRendererData::KEY
                 | LodSpec::KEY
                 | CameraSpec::KEY
-                | AnimatorData::KEY
+                | crate::scene::TransformAnimator::KEY
                 | EnvironmentData::KEY
                 | LightData::KEY
         )
@@ -1489,16 +1478,8 @@ pub(super) fn validate_scene_entities(
         order.add(row.id, u32::MAX, &projection.hierarchy)?;
         // Only legacy data requires a mutable copy for migration. The original
         // row and its projection retain their source representation.
-        let mut migrated;
-        let row = if row.components.contains_key("falx.section_box")
-            || row.components.contains_key("falx.level_ref")
-        {
-            migrated = row.clone();
-            migrated.migrate_keys()?;
-            &migrated
-        } else {
-            row
-        };
+        let canonical = row.canonical_record()?;
+        let row = canonical.as_ref();
         for (key, value) in &row.components {
             if !PreparedRecord::projected(key) {
                 (reg.get(key)?.validate)(value)
@@ -1565,10 +1546,10 @@ pub(super) fn validate_scene_entities(
 impl SceneAsset {
     pub fn needs_play_partition(&self) -> bool {
         self.world_partition.as_ref().is_some_and(|p| p.enabled)
-            || self
-                .entities
-                .iter()
-                .any(|r| r.components.contains_key("falx.cell_box"))
+            || self.entities.iter().any(|r| {
+                r.components.contains_key("falx.cell_box")
+                    || r.components.contains_key("falx.section_box")
+            })
     }
     pub fn validate(&self) -> Result<()> {
         self.post_process.validate()?;

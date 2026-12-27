@@ -2,6 +2,81 @@ use super::{Children, LocalTransform, Parent, WorldTransform};
 use crate::ecs::{DetectChanges, EcsWorld, EcsWorldExt, Entity, Tick, With, Without};
 use crate::foundation::math::Mat4;
 
+use crate::ecs::{Changed, Commands, Or, Query, RemovedComponents, system::Local};
+use std::collections::HashSet;
+
+#[derive(Default)]
+pub(crate) struct DirtySubtrees {
+    dirty: HashSet<Entity>,
+    stack: Vec<(Entity, Mat4)>,
+}
+
+type TransformChanges<'w, 's> = Query<
+    'w,
+    's,
+    Entity,
+    (
+        With<LocalTransform>,
+        Or<(
+            Changed<LocalTransform>,
+            Changed<Parent>,
+            Without<WorldTransform>,
+        )>,
+    ),
+>;
+
+/// Collect dirty roots once and propagate each affected subtree exactly once.
+/// Missing matrices are inserted at the schedule barrier before streaming.
+pub(crate) fn propagate_dirty_transforms(
+    changes: TransformChanges,
+    mut detached: RemovedComponents<Parent>,
+    parents: Query<&Parent>,
+    children: Query<&Children>,
+    mut poses: Query<(&LocalTransform, Option<&mut WorldTransform>)>,
+    mut work: Local<DirtySubtrees>,
+    mut commands: Commands,
+) {
+    let DirtySubtrees { dirty, stack } = &mut *work;
+    dirty.clear();
+    dirty.extend(&changes);
+    dirty.extend(detached.read().filter(|e| poses.contains(*e)));
+    'roots: for &root in dirty.iter() {
+        let mut cursor = root;
+        while let Ok(p) = parents.get(cursor) {
+            cursor = p.parent();
+            if dirty.contains(&cursor) {
+                continue 'roots;
+            }
+        }
+        let matrix = parents
+            .get(root)
+            .ok()
+            .and_then(|p| poses.get(p.parent()).ok()?.1)
+            .map_or(Mat4::IDENTITY, |t| t.model);
+        stack.push((root, matrix));
+    }
+    while let Some((entity, parent)) = stack.pop() {
+        let Ok((local, current)) = poses.get_mut(entity) else {
+            continue;
+        };
+        let model = parent * local.0.matrices().0;
+        if current.as_ref().is_none_or(|wt| wt.model != model) {
+            let next = WorldTransform {
+                model,
+                normal_to_world: normal_matrix_from_model(model),
+            };
+            if let Some(mut wt) = current {
+                *wt = next;
+            } else {
+                commands.entity(entity).insert(next);
+            }
+        }
+        if let Ok(descendants) = children.get(entity) {
+            stack.extend(descendants.iter().map(|&e| (e, model)));
+        }
+    }
+}
+
 /// Propagates `LocalTransform` through `Parent`/`Children` hierarchies into `WorldTransform`.
 /// Only writes `WorldTransform` for entities whose own `LocalTransform` or an ancestor changed
 /// since `since_tick` (or that do not yet have a `WorldTransform`), preserving clean ECS change ticks.

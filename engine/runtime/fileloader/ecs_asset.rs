@@ -6,8 +6,8 @@
 
 use crate::ecs::{Component, EcsWorld, Entity};
 use crate::fileloader::{uid::AssetUid, world_format::WorldPartitionSettings};
-use crate::foundation::{Error, Result, ensure};
 pub use crate::foundation::property_meta::{ComponentMeta, FieldHint, PropertyUiMeta};
+use crate::foundation::{Error, Result, ensure};
 pub use falx_component_macros::FalxComponent;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PersistentId(pub u32);
 
-pub trait FalxComponent: Component + Serialize + DeserializeOwned {
+pub trait FalxComponent: Component {
+    type Fields: ComponentFields<Component = Self>;
     const KEY: &'static str;
     const VERSION: u32;
     const ADDABLE: bool;
@@ -27,22 +28,43 @@ pub trait FalxComponent: Component + Serialize + DeserializeOwned {
     fn init_transients(values: &mut Map<String, Value>) -> Result<()>;
 }
 
-pub fn decode<T: FalxComponent>(data: &Value) -> Result<T> {
+/// File-side shape of a component. Only layout conversions need an adapter.
+/// The reflected key, validation and field metadata always belong to the ECS type.
+pub trait ComponentFields: Serialize + DeserializeOwned {
+    type Component: FalxComponent;
+    fn install(self, world: &mut EcsWorld, entity: Entity);
+    fn capture(world: &EcsWorld, entity: Entity) -> Result<Option<Value>>;
+    fn remove(world: &mut EcsWorld, entity: Entity) {
+        world.entity_mut(entity).remove::<Self::Component>();
+    }
+}
+
+impl<T: FalxComponent + Serialize + DeserializeOwned> ComponentFields for T {
+    type Component = Self;
+    fn install(self, world: &mut EcsWorld, entity: Entity) {
+        world.entity_mut(entity).insert(self);
+    }
+    fn capture(world: &EcsWorld, entity: Entity) -> Result<Option<Value>> {
+        world.get::<Self>(entity).map(encode).transpose()
+    }
+}
+
+pub fn decode<T: ComponentFields>(data: &Value) -> Result<T> {
     let map = data
         .as_object()
         .ok_or_else(|| Error("component must be a table".into()))?;
     ensure(
-        map.get("version").map_or(T::VERSION == 1, |v| {
-            v.as_u64() == Some(u64::from(T::VERSION))
+        map.get("version").map_or(T::Component::VERSION == 1, |v| {
+            v.as_u64() == Some(u64::from(T::Component::VERSION))
         }),
         "unsupported component version",
     )?;
     for k in map.keys() {
-        if k != "version" && !T::FIELDS.iter().any(|(f, _)| k == f) {
+        if k != "version" && !T::Component::FIELDS.iter().any(|(f, _)| k == f) {
             return Err(Error(format!("unknown field {k}")));
         }
     }
-    for hint in T::HINTS {
+    for hint in T::Component::HINTS {
         if let Some(v) = map.get(hint.field) {
             hint.validate_value(v)?;
         }
@@ -50,14 +72,14 @@ pub fn decode<T: FalxComponent>(data: &Value) -> Result<T> {
     // Read the stored values by reference. The generated transient defaults
     // supply extra fields without copying nested arrays or material maps.
     let mut defaults = Map::new();
-    T::init_transients(&mut defaults)?;
+    T::Component::init_transients(&mut defaults)?;
     let fields = map
         .iter()
         .filter(|(key, _)| key.as_str() != "version")
         .chain(defaults.iter())
         .map(|(key, value)| (key.as_str(), value));
     T::deserialize(serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields))
-        .map_err(|e| Error(format!("{}: {e}", T::KEY)))
+        .map_err(|e| Error(format!("{}: {e}", T::Component::KEY)))
 }
 
 // TOML has no unit value. Optional members of nested style and widget objects
@@ -79,14 +101,14 @@ pub fn omit_absent_fields(value: &mut Value) {
     }
 }
 
-pub fn encode<T: FalxComponent>(item: &T) -> Result<Value> {
+pub fn encode<T: ComponentFields>(item: &T) -> Result<Value> {
     let mut value = serde_json::to_value(item).map_err(|e| Error(e.to_string()))?;
     omit_absent_fields(&mut value);
     let map = value
         .as_object_mut()
         .ok_or_else(|| Error("component must be a table".into()))?;
-    map.retain(|k, v| !v.is_null() && T::FIELDS.iter().any(|(f, _)| k == f));
-    map.insert("version".into(), json!(T::VERSION));
+    map.retain(|k, v| !v.is_null() && T::Component::FIELDS.iter().any(|(f, _)| k == f));
+    map.insert("version".into(), json!(T::Component::VERSION));
     Ok(value)
 }
 
@@ -187,7 +209,7 @@ pub fn prune_serde_defaults<T: Serialize + DeserializeOwned + PartialEq>(
     Ok(root)
 }
 
-pub fn compact_component<T: FalxComponent>(data: &Value) -> Result<Value> {
+pub fn compact_component<T: ComponentFields>(data: &Value) -> Result<Value> {
     let item = decode::<T>(data)?;
     let canonical = encode(&item)?;
     let mut root = canonical.clone();
@@ -198,7 +220,7 @@ pub fn compact_component<T: FalxComponent>(data: &Value) -> Result<Value> {
             .as_ref()
             == Some(&canonical)
     });
-    if T::VERSION == 1
+    if T::Component::VERSION == 1
         && let Some(map) = root.as_object_mut()
     {
         map.remove("version");
@@ -208,6 +230,8 @@ pub fn compact_component<T: FalxComponent>(data: &Value) -> Result<Value> {
 
 #[derive(Serialize)]
 pub struct Descriptor {
+    #[serde(skip)]
+    pub component_type: std::any::TypeId,
     pub key: &'static str,
     pub version: u32,
     pub addable: bool,
@@ -253,6 +277,7 @@ impl Registry {
         self.0.insert(
             T::KEY,
             Descriptor {
+                component_type: std::any::TypeId::of::<T>(),
                 key: T::KEY,
                 version: T::VERSION,
                 addable: T::ADDABLE,
@@ -260,17 +285,14 @@ impl Registry {
                 fields: T::FIELDS,
                 hints: T::HINTS,
                 insert: |w, e, v| {
-                    let c = decode::<T>(v)?;
-                    w.entity_mut(e).insert(c);
+                    decode::<T::Fields>(v)?.install(w, e);
                     Ok(())
                 },
-                remove: |w, e| {
-                    w.entity_mut(e).remove::<T>();
-                },
-                read: |w, e| w.get::<T>(e).map(encode).transpose(),
-                validate: |v| decode::<T>(v).map(|_| ()),
-                canonicalize: |v| encode(&decode::<T>(v)?),
-                compact: compact_component::<T>,
+                remove: T::Fields::remove,
+                read: T::Fields::capture,
+                validate: |v| decode::<T::Fields>(v).map(|_| ()),
+                canonicalize: |v| encode(&decode::<T::Fields>(v)?),
+                compact: compact_component::<T::Fields>,
             },
         );
         Ok(())
@@ -298,22 +320,25 @@ impl Record {
         }
     }
 
-    pub fn put<T: FalxComponent>(&mut self, item: T) {
-        if T::PERSISTENT {
+    pub fn put<T: ComponentFields>(&mut self, item: T) {
+        if T::Component::PERSISTENT {
             self.components.insert(
-                T::KEY.into(),
+                T::Component::KEY.into(),
                 encode(&item).expect("invalid component data"),
             );
         }
     }
 
-    pub fn read<T: FalxComponent>(&self) -> Result<Option<T>> {
-        self.components.get(T::KEY).map(decode::<T>).transpose()
+    pub fn read<T: ComponentFields>(&self) -> Result<Option<T>> {
+        self.components
+            .get(T::Component::KEY)
+            .map(decode::<T>)
+            .transpose()
     }
 
-    pub fn require<T: FalxComponent>(&self) -> Result<T> {
+    pub fn require<T: ComponentFields>(&self) -> Result<T> {
         self.read::<T>()?
-            .ok_or_else(|| Error(format!("entity {} missing {}", self.id, T::KEY)))
+            .ok_or_else(|| Error(format!("entity {} missing {}", self.id, T::Component::KEY)))
     }
 
     pub fn install_with(&self, reg: &Registry, world: &mut EcsWorld, e: Entity) -> Result<()> {
@@ -488,6 +513,31 @@ pub fn collect_uids(value: &Value, set: &mut BTreeSet<AssetUid>) {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[derive(Serialize, Deserialize, Component, FalxComponent)]
+    #[falx(key = "test.selection", transient)]
+    struct Selection {
+        selected: bool,
+    }
+
+    #[test]
+    fn transient_components_never_enter_the_file_registry_or_records() {
+        let mut registry = Registry::default();
+        registry.register::<Selection>().unwrap();
+        assert!(registry.get(Selection::KEY).is_err());
+        let mut record = Record::new(1);
+        record.put(Selection { selected: true });
+        assert!(record.components.is_empty());
+        let mut world = EcsWorld::new();
+        let entity = world
+            .spawn((PersistentId(1), Selection { selected: true }))
+            .id();
+        assert!(world.get::<Selection>(entity).unwrap().selected);
+        assert_eq!(
+            Record::capture_with(&registry, &world, entity).unwrap(),
+            record
+        );
+    }
 
     #[derive(Serialize, Deserialize, Component, FalxComponent)]
     #[falx(key = "test.sprite", addable)]

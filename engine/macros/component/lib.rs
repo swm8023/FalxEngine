@@ -1,7 +1,9 @@
 //! Generate the stable, type-erased field metadata used by the authoring registry.
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{Attribute, Data, DeriveInput, Expr, Fields, Lit, LitInt, LitStr, Meta, parse_macro_input};
+use syn::{
+    Attribute, Data, DeriveInput, Expr, Fields, Lit, LitInt, LitStr, Meta, parse_macro_input,
+};
 
 #[proc_macro_derive(FalxComponent, attributes(falx))]
 pub fn derive(input: TokenStream) -> TokenStream {
@@ -47,6 +49,7 @@ fn parse_csv_list(raw: &str, max_items: Option<usize>) -> Result<Vec<String>, &'
 
 fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let name = &input.ident;
+    let mut component = None;
     let mut key = None;
     let mut version = 1u32;
     let mut addable = false;
@@ -61,6 +64,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         attr.parse_nested_meta(|m| {
             if m.path.is_ident("key") {
                 key = Some(m.value()?.parse::<LitStr>()?)
+            } else if m.path.is_ident("component") {
+                component = Some(m.value()?.parse::<syn::Path>()?)
             } else if m.path.is_ident("version") {
                 version = m.value()?.parse::<LitInt>()?.base10_parse()?
             } else if m.path.is_ident("addable") {
@@ -79,7 +84,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 comp_order = m.value()?.parse::<LitInt>()?.base10_parse()?;
             } else {
                 return Err(m.error(
-                    "expected key, version, transient, addable, label, category, icon, description or order",
+                    "expected key, component, version, transient, addable, label, category, icon, description or order",
                 ));
             }
             Ok(())
@@ -237,9 +242,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 None => quote!(#field_doc),
             };
             let widget_tok = widget.map_or_else(|| quote!(""), |s| quote!(#s));
-            let bound = |v: Option<Expr>| {
-                v.map_or_else(|| quote!(None), |x| quote!(Some((#x) as f64)))
-            };
+            let bound =
+                |v: Option<Expr>| v.map_or_else(|| quote!(None), |x| quote!(Some((#x) as f64)));
             let (min_tok, max_tok, step_tok, speed_tok) =
                 (bound(min), bound(max), bound(step), bound(speed));
             let unit_tok = unit.map_or_else(|| quote!(""), |s| quote!(#s));
@@ -284,8 +288,23 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     }
 
+    // A flat file representation may describe a tuple or a handle-bearing
+    // component. Only the actual ECS type implements FalxComponent.
+    let (target, file_key) = match component {
+        Some(path) => (
+            quote!(#path),
+            quote! {
+                impl #name {
+                    pub const KEY: &'static str = <#path as falx_runtime::fileloader::ecs_asset::FalxComponent>::KEY;
+                }
+            },
+        ),
+        None => (quote!(#name), quote!()),
+    };
     Ok(quote! {
-        impl falx_runtime::fileloader::ecs_asset::FalxComponent for #name {
+        #file_key
+        impl falx_runtime::fileloader::ecs_asset::FalxComponent for #target {
+            type Fields = #name;
             const KEY: &'static str = #key;
             const VERSION: u32 = #version;
             const ADDABLE: bool = #addable;

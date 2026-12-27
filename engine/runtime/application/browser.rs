@@ -123,7 +123,12 @@ fn render_shaders(library: &ShaderLibraryV2) -> PbrShaders<'_> {
 
 #[cfg(all(windows, feature = "native-editor"))]
 pub fn attach_device(device: WgpuDevice) {
-    with(|s| s.device = Some(device));
+    with(|s| {
+        if s.device.is_some() {
+            s.app.dispatch(super::AssetCommand::ResetGpu);
+        }
+        s.device = Some(device);
+    });
 }
 
 /// # Safety
@@ -971,19 +976,23 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         #[cfg(feature = "profiler")]
         let t_game_end = performance_now();
         let frame = s.app.render(extracted)?;
-        let (preuploads, evictions) = s.app.take_frame_gpu_ops();
         #[cfg(feature = "profiler")]
         let t_render_end = performance_now();
         let Some(device) = s.device.as_mut() else {
             return Ok(());
         };
-        s.pbr.sync_gpu_residency(
+        let (preuploads, evictions) = s.app.take_frame_gpu_ops();
+        if let Err(error) = s.pbr.sync_gpu_residency(
             device,
             Some(&s.app.assets),
             frame.number,
             &preuploads,
             &evictions,
-        )?;
+        ) {
+            s.app.lifecycle.cancel_gpu_uploads(&preuploads);
+            s.app.pending_gpu_evictions.extend(evictions);
+            return Err(error);
+        }
         #[cfg(feature = "profiler")]
         let mut drawn = false;
         if !frame.pbr_passes.is_empty() {

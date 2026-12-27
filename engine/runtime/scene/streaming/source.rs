@@ -1,8 +1,10 @@
 //! Source files install every Entity. The hierarchy supplies authored domains
 //! and inherited data layers directly, without generating or requesting Cells.
-use super::{DataLayerMembership, SourceActivity, section_box::collect_streaming_sources};
+use super::{
+    CellMembership, DataLayerMembership, SourceActivity, section_box::collect_streaming_sources,
+};
 use crate::{
-    ecs::{Component, Entity},
+    ecs::{Changed, Component, EcsWorld, EcsWorldExt, Entity, Or, With, query::QueryState},
     fileloader::{
         ecs_asset::Record,
         world_format::{GroupDesc, SpatialAxes},
@@ -10,12 +12,12 @@ use crate::{
     foundation::math::{Mat4, Vec3},
     scene::{
         Children, Parent, World, WorldTransform,
-        components::{CellBoxMode, CellBoxSpec},
+        components::{CellBoxMode, CellBoxSpec, DataLayersSpec},
     },
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
 struct SourceDomain(Entity);
 
 /// Build just the HLOD hierarchy from an open file. No additional file reads.
@@ -46,66 +48,160 @@ pub(super) fn source_groups(world: &World, records: &[Record]) -> Vec<GroupDesc>
     }
 }
 
-/// Resolve file-local inheritance once, before the file is attached to a Level.
-/// The spawn pass has already written each row's own data layers.
+/// Resolve file-local inheritance after attaching roots to a Level. Cells with no
+/// authored layers or domains need neither a hierarchy walk nor extra columns.
 pub(crate) fn install_domains(world: &mut World, entities: &[Entity]) {
-    let Some(state) = world.streaming_state() else {
-        return;
-    };
-    let has_layers = !state.data_layer_name_to_id.is_empty();
-    if !entities.iter().any(|&e| {
-        world.ecs.get::<CellBoxSpec>(e).is_some()
-            || (has_layers
-                && world
-                    .ecs
-                    .get::<DataLayerMembership>(e)
-                    .is_some_and(|layers| !layers.layer_ids.is_empty()))
-    }) {
+    if world.streaming_state().is_none()
+        || !entities.iter().any(|&e| {
+            world.ecs.get::<CellBoxSpec>(e).is_some()
+                || world.ecs.get::<DataLayersSpec>(e).is_some()
+        })
+    {
         return;
     }
-
-    // Visit parents first, independent of record order. Each edge is walked
-    // once even for a deeply nested file.
     let mut stack: Vec<_> = entities
         .iter()
         .copied()
-        .filter(|&e| world.ecs.get::<Parent>(e).is_none())
+        .filter(|&e| local_parent(&world.ecs, e).is_none())
         .collect();
+    propagate_domains(world, &mut stack);
+}
+
+fn local_parent(ecs: &EcsWorld, entity: Entity) -> Option<Entity> {
+    let parent = ecs.get::<Parent>(entity)?.parent();
+    // Attaching a file to its placement determines the transform, but its
+    // own domain must never inherit a layer from the parent file.
+    ecs.get::<CellMembership>(entity)
+        .is_none_or(|cell| Some(cell) == ecs.get::<CellMembership>(parent))
+        .then_some(parent)
+}
+
+fn propagate_domains(world: &mut World, stack: &mut Vec<Entity>) {
     while let Some(entity) = stack.pop() {
-        let parent = world.ecs.get::<Parent>(entity).map(|p| p.parent());
-        let mut inherited = Vec::new();
+        let parent = local_parent(&world.ecs, entity);
+        let mut ids = Vec::new();
         if let Some(layers) = parent.and_then(|e| world.ecs.get::<DataLayerMembership>(e)) {
-            inherited.extend_from_slice(&layers.layer_ids);
+            ids.extend_from_slice(&layers.layer_ids);
         }
-        let domain = if let Some(spec) = world.ecs.get::<CellBoxSpec>(entity) {
-            if let Some(state) = world.streaming_state() {
-                inherited.extend(state.resolve_data_layer_ids(&spec.data_layers));
-            }
+        let state = world.ecs.resource::<super::WorldStreamingState>();
+        let spec = world.ecs.get::<CellBoxSpec>(entity);
+        let local_names = world
+            .ecs
+            .get::<DataLayersSpec>(entity)
+            .into_iter()
+            .flat_map(|s| &s.layers)
+            .chain(spec.into_iter().flat_map(|s| &s.data_layers));
+        ids.extend(local_names.filter_map(|n| state.data_layer_name_to_id.get(n).copied()));
+        ids.sort_unstable();
+        ids.dedup();
+        let domain = if let Some(spec) = spec {
             (spec.mode == CellBoxMode::Manual && !spec.always_loaded && spec.load_range.is_some())
                 .then_some(SourceDomain(entity))
         } else {
             parent.and_then(|e| world.ecs.get::<SourceDomain>(e).copied())
         };
-        if let Some(mut layers) = world.ecs.get_mut::<DataLayerMembership>(entity)
-            && (!inherited.is_empty() || layers.layer_ids.len() > 1)
-        {
-            if layers.layer_ids.is_empty() {
-                layers.layer_ids = inherited;
-            } else {
-                layers.layer_ids.extend(inherited);
+
+        let current = world.ecs.get::<DataLayerMembership>(entity);
+        if ids.is_empty() {
+            if current.is_some() {
+                world.ecs.entity_mut(entity).remove::<DataLayerMembership>();
             }
-            layers.layer_ids.sort_unstable();
-            layers.layer_ids.dedup();
-        }
-        if let Some(domain) = domain {
+        } else if current.is_none_or(|m| m.layer_ids != ids) {
             world
                 .ecs
                 .entity_mut(entity)
-                .insert((domain, SourceActivity(false)));
+                .insert(DataLayerMembership { layer_ids: ids });
+        }
+        if world.ecs.get::<SourceDomain>(entity).copied() != domain {
+            if let Some(domain) = domain {
+                world
+                    .ecs
+                    .entity_mut(entity)
+                    .insert((domain, SourceActivity(false)));
+            } else {
+                world
+                    .ecs
+                    .entity_mut(entity)
+                    .remove::<(SourceDomain, SourceActivity)>();
+            }
         }
         if let Some(children) = world.ecs.get::<Children>(entity) {
-            stack.extend(children.iter().copied());
+            stack.extend(
+                children
+                    .iter()
+                    .copied()
+                    .filter(|&e| local_parent(&world.ecs, e) == Some(entity)),
+            );
         }
+    }
+}
+
+type DomainInputs = Or<(
+    With<CellBoxSpec>,
+    With<DataLayersSpec>,
+    With<SourceDomain>,
+    With<DataLayerMembership>,
+)>;
+type DomainChanges = Or<(
+    Changed<Parent>,
+    Changed<CellBoxSpec>,
+    Changed<DataLayersSpec>,
+)>;
+type DomainRoots = (
+    Entity,
+    &'static CellBoxSpec,
+    &'static WorldTransform,
+    &'static SourceActivity,
+);
+
+struct DomainWork {
+    inputs: QueryState<Entity, DomainInputs>,
+    changed: QueryState<Entity, DomainChanges>,
+    roots: QueryState<DomainRoots>,
+    members: QueryState<(&'static SourceDomain, &'static mut SourceActivity)>,
+    dirty: HashSet<Entity>,
+    stack: Vec<Entity>,
+    active: HashMap<Entity, bool>,
+}
+
+impl DomainWork {
+    fn new(ecs: &mut EcsWorld) -> Self {
+        Self {
+            inputs: ecs.query_filtered(),
+            changed: ecs.query_filtered(),
+            roots: ecs.query(),
+            members: ecs.query(),
+            dirty: HashSet::new(),
+            stack: Vec::new(),
+            active: HashMap::new(),
+        }
+    }
+
+    fn refresh(&mut self, world: &mut World) {
+        if self.inputs.iter(&world.ecs).next().is_none() {
+            return;
+        }
+        self.dirty.clear();
+        self.dirty.extend(self.changed.iter(&world.ecs));
+        self.dirty.extend(
+            world
+                .ecs
+                .removed::<Parent>()
+                .chain(world.ecs.removed::<CellBoxSpec>())
+                .chain(world.ecs.removed::<DataLayersSpec>())
+                .filter(|&e| world.ecs.contains_entity(e)),
+        );
+        'roots: for &root in &self.dirty {
+            let mut cursor = root;
+            while let Some(parent) = local_parent(&world.ecs, cursor) {
+                if self.dirty.contains(&parent) {
+                    continue 'roots;
+                }
+                cursor = parent;
+            }
+            self.stack.push(root);
+        }
+        propagate_domains(world, &mut self.stack);
     }
 }
 
@@ -129,28 +225,23 @@ fn distance(
 }
 
 pub(super) fn step_domains(world: &mut World) {
-    if world
-        .ecs
-        .query::<&SourceDomain>()
-        .iter(&world.ecs)
-        .next()
-        .is_none()
-    {
+    if world.streaming_state().is_none() {
+        return;
+    }
+    let mut work = super::Scratch::<DomainWork>::take(&mut world.ecs)
+        .unwrap_or_else(|| Box::new(DomainWork::new(&mut world.ecs)));
+    work.refresh(world);
+    if work.members.iter(&world.ecs).next().is_none() {
+        super::Scratch::put(&mut world.ecs, work);
         return;
     }
     let sources = collect_streaming_sources(world);
-    let Some(state) = world.streaming_state() else {
-        return;
-    };
+    let state = world.ecs.resource::<super::WorldStreamingState>();
     let axes = state.manifest.spatial_axes;
     let scale = state.global_radius_scale;
     let all = state.load_all_override;
-    let mut active = HashMap::new();
-    for (entity, spec, transform, previous) in world
-        .ecs
-        .query::<(Entity, &CellBoxSpec, &WorldTransform, &SourceActivity)>()
-        .iter(&world.ecs)
-    {
+    work.active.clear();
+    for (entity, spec, transform, previous) in work.roots.iter(&world.ecs) {
         let Some(load) = spec.load_range else {
             continue;
         };
@@ -171,16 +262,13 @@ pub(super) fn step_domains(world: &mut World) {
                 distance(bounds, transform.model, eye, axes) <= threshold * k * scale
             })
         };
-        active.insert(entity, on);
+        work.active.insert(entity, on);
     }
-    for (owner, mut activity) in world
-        .ecs
-        .query::<(&SourceDomain, &mut SourceActivity)>()
-        .iter_mut(&mut world.ecs)
-    {
-        let on = *active.get(&owner.0).unwrap_or(&false);
+    for (owner, mut activity) in work.members.iter_mut(&mut world.ecs) {
+        let on = *work.active.get(&owner.0).unwrap_or(&false);
         if activity.0 != on {
             activity.0 = on;
         }
     }
+    super::Scratch::put(&mut world.ecs, work);
 }

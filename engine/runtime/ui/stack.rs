@@ -29,6 +29,9 @@ pub struct UiStack {
 
 /// Builds `UiStack` from all currently visible `UiComputedNode` entities in `world`.
 pub fn build_ui_stack(world: &mut EcsWorld) -> UiStack {
+    if world.component_id::<UiNode>().is_none() {
+        return UiStack::default();
+    }
     let mut live_ui = HashSet::new();
     let mut roots = Vec::new();
     {

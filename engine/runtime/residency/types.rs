@@ -170,6 +170,8 @@ pub struct AssetLifecycleEntry {
     pub kind: ResourceKind,
     pub ref_count: u32,
     pub gpu_refs: u32,
+    // Set when the current CPU version is handed to the renderer.
+    pub(crate) gpu_submitted: bool,
     pub gpu_failure: Option<String>,
     pub required_refs: u32,
     pub pin_count: u32,
@@ -186,6 +188,7 @@ pub enum GpuResidencyEvent {
     Failed {
         uid: AssetUid,
         kind: ResourceKind,
+        version: u64,
         message: String,
     },
     Ready {

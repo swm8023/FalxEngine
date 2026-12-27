@@ -109,7 +109,7 @@ pub(super) fn snapshot(app: &Application, phase: &str) {
             let bytes = info.layout().size();
             let count = a.len() as usize;
             inline += bytes * count;
-            let row = counts.entry(info.name().to_string()).or_insert((0, bytes));
+            let row = counts.entry(id).or_insert((0, bytes));
             row.0 += count;
         }
         if seen.insert(a.table_id().as_u32()) {
@@ -136,10 +136,11 @@ pub(super) fn snapshot(app: &Application, phase: &str) {
         app.assets.total_cpu_bytes()
     );
     if phase == "intersection" {
-        for (name, (count, size)) in counts {
+        for (id, (count, size)) in counts {
+            let name = ecs.components().get_info(id).unwrap().name();
             if count > 0 {
                 println!(
-                    "component {name} count={count} size={size} inline={}",
+                    "component {id:?} {name} count={count} size={size} inline={}",
                     count * size
                 );
             }

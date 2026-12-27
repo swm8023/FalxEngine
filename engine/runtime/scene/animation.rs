@@ -1,5 +1,7 @@
+use super::streaming::demand::Activity;
 use super::{AssetStore, Children, LocalTransform, Name, TransformAnimator};
-use crate::ecs::{EcsWorld, Entity};
+use crate::application::SimulationTime;
+use crate::ecs::{Commands, Entity, Or, Query, Res, With, system::Local};
 use crate::fileloader::cooked::TrackProperty;
 use glam::{EulerRot, Quat};
 
@@ -11,54 +13,56 @@ pub(crate) struct BoundClip(
     std::sync::Arc<crate::fileloader::cooked::AnimationClipAsset>,
 );
 
-pub(crate) fn bind_clips(ecs: &mut EcsWorld, store: &AssetStore) {
-    let mut changes = Vec::new();
-    for (entity, animator, bound) in ecs
-        .query_filtered::<(Entity, Option<&TransformAnimator>, Option<&BoundClip>), crate::ecs::Or<(
-            crate::ecs::With<TransformAnimator>,
-            crate::ecs::With<BoundClip>,
-        )>>()
-        .iter(ecs)
-    {
-        let Some(a) = animator.filter(|a| {
-            a.playing && !a.clip.uid.is_nil() && super::streaming::demand::active(ecs, entity)
-        }) else {
+type ClipQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Option<&'static TransformAnimator>,
+        Option<&'static BoundClip>,
+    ),
+    Or<(With<TransformAnimator>, With<BoundClip>)>,
+>;
+
+pub(crate) fn bind_clips(
+    animators: ClipQuery,
+    activity: Activity,
+    store: Res<AssetStore>,
+    mut commands: Commands,
+) {
+    for (entity, animator, bound) in &animators {
+        let Some(a) =
+            animator.filter(|a| a.playing && !a.clip.uid.is_nil() && activity.active(entity))
+        else {
             if bound.is_some() {
-                changes.push((entity, None));
+                commands.entity(entity).remove::<BoundClip>();
             }
             continue;
         };
         if let Some((version, data)) = store.get_animation(a.clip)
             && bound.is_none_or(|b| (b.0, b.1) != (a.clip.uid, version))
         {
-            changes.push((entity, Some(BoundClip(a.clip.uid, version, data))));
-        }
-    }
-    for (entity, bound) in changes {
-        if let Some(bound) = bound {
-            ecs.entity_mut(entity).insert(bound);
-        } else {
-            ecs.entity_mut(entity).remove::<BoundClip>();
+            commands
+                .entity(entity)
+                .insert(BoundClip(a.clip.uid, version, data));
         }
     }
 }
 
-/// Advances active `TransformAnimator` components and applies sampled TRS tracks to matching
-/// target entities (either the animator entity itself or named descendants).
-pub fn step_animations(ecs: &mut EcsWorld, dt: f32) {
-    let animators: Vec<(Entity, TransformAnimator)> = ecs
-        .query::<(Entity, &TransformAnimator)>()
-        .iter(ecs)
-        .map(|(e, a)| (e, *a))
-        .collect();
-
-    for (root, mut anim) in animators {
+/// Sampling never queries the asset store or resolves an unbound handle.
+pub(crate) fn step_animations(
+    time: Res<SimulationTime>,
+    mut animators: Query<(Entity, &mut TransformAnimator, &BoundClip)>,
+    hierarchy: Query<(Option<&Name>, Option<&Children>)>,
+    mut transforms: Query<&mut LocalTransform>,
+    mut stack: Local<Vec<Entity>>,
+) {
+    let dt = time.0;
+    for (root, mut anim, bound) in &mut animators {
         if !anim.playing {
             continue;
         }
-        let Some(clip) = ecs.get::<BoundClip>(root).map(|b| b.2.clone()) else {
-            continue;
-        };
+        let clip = &bound.2;
         if clip.duration > 0.0 && dt != 0.0 {
             anim.time += dt * anim.speed;
             if anim.looping {
@@ -70,57 +74,63 @@ pub fn step_animations(ecs: &mut EcsWorld, dt: f32) {
                 anim.time = 0.0;
                 anim.playing = false;
             }
-            if let Some(mut slot) = ecs.get_mut::<TransformAnimator>(root) {
-                *slot = anim;
-            }
         }
         let t = anim.time;
         for track in &clip.tracks {
-            let target = find_target_entity(ecs, root, &track.target_node).unwrap_or(root);
-            let Some(mut local) = ecs.get_mut::<LocalTransform>(target) else {
+            let target = find_target_entity(&hierarchy, &mut stack, root, &track.target_node)
+                .unwrap_or(root);
+            let Ok(mut local) = transforms.get_mut(target) else {
                 continue;
             };
+            let mut next = *local;
             match track.property {
                 TrackProperty::Translation => {
                     let v = glam::Vec4::from_array(track.sample(t)).truncate();
-                    local.0.translation = v.to_array();
+                    next.0.translation = v.to_array();
                 }
                 TrackProperty::RotationEuler => {
                     let v = glam::Vec4::from_array(track.sample(t)).truncate();
-                    local.0.rotation = v.to_array();
+                    next.0.rotation = v.to_array();
                 }
                 TrackProperty::RotationQuat => {
                     let q = Quat::from_array(track.sample(t));
                     let (rz, ry, rx) = q.to_euler(EulerRot::ZYX);
-                    local.0.rotation = [rx, ry, rz];
+                    next.0.rotation = [rx, ry, rz];
                 }
                 TrackProperty::Scale => {
                     let v = glam::Vec4::from_array(track.sample(t)).truncate();
-                    local.0.scale = v.to_array();
+                    next.0.scale = v.to_array();
                 }
+            }
+            if *local != next {
+                *local = next;
             }
         }
     }
 }
 
-fn find_target_entity(ecs: &EcsWorld, root: Entity, target_name: &str) -> Option<Entity> {
-    if target_name.is_empty()
-        || ecs
-            .get::<Name>(root)
-            .is_some_and(|n| n.0.eq_ignore_ascii_case(target_name))
-    {
+fn find_target_entity(
+    hierarchy: &Query<(Option<&Name>, Option<&Children>)>,
+    stack: &mut Vec<Entity>,
+    root: Entity,
+    target_name: &str,
+) -> Option<Entity> {
+    if target_name.is_empty() {
         return Some(root);
     }
     let last = target_name.rsplit('/').next().unwrap_or(target_name);
-    let mut stack = vec![root];
+    stack.clear();
+    stack.push(root);
     while let Some(e) = stack.pop() {
-        if ecs
-            .get::<Name>(e)
-            .is_some_and(|n| n.0.eq_ignore_ascii_case(last))
-        {
+        let Ok((name, children)) = hierarchy.get(e) else {
+            continue;
+        };
+        if name.is_some_and(|n| {
+            n.0.eq_ignore_ascii_case(last) || e == root && n.0.eq_ignore_ascii_case(target_name)
+        }) {
             return Some(e);
         }
-        if let Some(children) = ecs.get::<Children>(e) {
+        if let Some(children) = children {
             stack.extend(children.iter().copied());
         }
     }

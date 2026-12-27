@@ -7,7 +7,7 @@ use crate::fileloader::{
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -20,6 +20,18 @@ pub struct AssetHandle<T> {
     pub slot: u32,
     pub uid: AssetUid,
     _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> AssetHandle<T> {
+    /// Authoring and file decoding need only the UID. A live World resolves a
+    /// slot against its own AssetStore when the component is instantiated.
+    pub(crate) fn unresolved(uid: AssetUid) -> Self {
+        Self {
+            slot: u32::MAX,
+            uid,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<T> Clone for AssetHandle<T> {
@@ -53,25 +65,60 @@ struct SlotEntry<T> {
     cpu_bytes: u64,
 }
 
-struct SlotTable<T> {
+const BINDING_HISTORY: usize = 2048;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BindingCursor {
+    pub store: usize,
+    pub meshes: u64,
+    pub materials: u64,
+    textures: u64,
+}
+
+struct SlotTable<T, const TRACK_BINDINGS: bool = false> {
     uid_to_slot: HashMap<AssetUid, u32>,
     slots: Vec<SlotEntry<T>>,
     generation: u64,
+    changes: VecDeque<AssetUid>,
     total_cpu_bytes: u64,
 }
 
-impl<T> Default for SlotTable<T> {
+impl<T, const TRACK_BINDINGS: bool> Default for SlotTable<T, TRACK_BINDINGS> {
     fn default() -> Self {
         Self {
             uid_to_slot: HashMap::new(),
             slots: Vec::new(),
             generation: 0,
+            changes: VecDeque::new(),
             total_cpu_bytes: 0,
         }
     }
 }
 
-impl<T> SlotTable<T> {
+impl<T, const TRACK_BINDINGS: bool> SlotTable<T, TRACK_BINDINGS> {
+    fn changed(&mut self, uid: AssetUid) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        if TRACK_BINDINGS {
+            if self.changes.len() == BINDING_HISTORY {
+                self.changes.pop_front();
+            }
+            self.changes.push_back(uid);
+        }
+    }
+
+    fn changes_since(&self, previous: u64) -> Option<impl Iterator<Item = AssetUid> + '_> {
+        let count = self.generation.checked_sub(previous)?;
+        if count > self.changes.len() as u64 {
+            return None;
+        }
+        Some(
+            self.changes
+                .iter()
+                .skip(self.changes.len() - count as usize)
+                .copied(),
+        )
+    }
+
     fn handle(&mut self, uid: AssetUid) -> AssetHandle<T> {
         let slot = *self.uid_to_slot.entry(uid).or_insert_with(|| {
             let idx = self.slots.len() as u32;
@@ -101,7 +148,7 @@ impl<T> SlotTable<T> {
         entry.resident = true;
         entry.data = Some(asset);
         entry.cpu_bytes = cpu_bytes;
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.changed(uid);
         h
     }
 
@@ -119,7 +166,9 @@ impl<T> SlotTable<T> {
         entry.resident = true;
         entry.data = None;
         entry.cpu_bytes = 0;
-        entry.version
+        let version = entry.version;
+        self.changed(uid);
+        version
     }
 
     fn get(&self, handle: AssetHandle<T>) -> Option<(u64, Arc<T>)> {
@@ -182,7 +231,7 @@ impl<T> SlotTable<T> {
         entry.data = None;
         entry.cpu_bytes = 0;
         entry.version = entry.version.wrapping_add(1).max(1);
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.changed(uid);
         true
     }
 
@@ -261,11 +310,11 @@ fn estimate_section_bytes(s: &SectionAsset) -> u64 {
 
 #[derive(Default)]
 struct AssetStoreInner {
-    meshes: SlotTable<MeshAsset>,
-    textures: SlotTable<TextureAsset>,
+    meshes: SlotTable<MeshAsset, true>,
+    textures: SlotTable<TextureAsset, true>,
     texture_dims: HashMap<AssetUid, [u32; 2]>,
     ibls: SlotTable<IblAsset>,
-    materials: SlotTable<ResolvedMaterialV2>,
+    materials: SlotTable<ResolvedMaterialV2, true>,
     animations: SlotTable<AnimationClipAsset>,
     scenes: SlotTable<SceneAsset>,
     ui_layouts: SlotTable<UiLayoutAsset>,
@@ -277,7 +326,7 @@ struct AssetStoreInner {
 }
 
 /// Thread-safe runtime store of cooked CPU assets shared across `World`, `RenderScene`, and `GpuResourceCache`.
-#[derive(Clone)]
+#[derive(Clone, crate::ecs::Resource)]
 pub struct AssetStore {
     inner: Arc<RwLock<AssetStoreInner>>,
 }
@@ -499,6 +548,17 @@ impl AssetStore {
         }
     }
 
+    /// A version can outlive the decoded pixels after a successful upload.
+    pub(crate) fn has_upload_payload(&self, kind: ResourceKind, uid: AssetUid) -> bool {
+        let guard = self.inner.read().unwrap();
+        match kind {
+            ResourceKind::Mesh => guard.meshes.get_by_uid(uid).is_some(),
+            ResourceKind::Texture => guard.textures.get_by_uid(uid).is_some(),
+            ResourceKind::Ibl => guard.ibls.get_by_uid(uid).is_some(),
+            _ => false,
+        }
+    }
+
     pub fn is_resident(&self, kind: ResourceKind, uid: AssetUid) -> bool {
         let guard = self.inner.read().unwrap();
         match kind {
@@ -631,15 +691,44 @@ impl AssetStore {
     pub fn mesh_generation(&self) -> u64 {
         self.inner.read().unwrap().meshes.generation
     }
-    /// Mesh slots and resolved material parameters are the only two sources
-    /// of a renderer's dependency graph. Uploads change readiness separately.
-    pub(crate) fn binding_generations(&self) -> (usize, u64, u64) {
+    /// World-local cursors must not consume each other's changes. A new store
+    /// or a consumer older than the bounded journal requires a complete check.
+    pub(crate) fn binding_changes(
+        &self,
+        cursor: &mut BindingCursor,
+        mut changed: impl FnMut(AssetUid, ResourceKind),
+    ) -> bool {
         let guard = self.inner.read().unwrap();
-        (
-            self.identity(),
-            guard.meshes.generation,
-            guard.materials.generation,
-        )
+        let previous = *cursor;
+        *cursor = BindingCursor {
+            store: self.identity(),
+            meshes: guard.meshes.generation,
+            materials: guard.materials.generation,
+            textures: guard.textures.generation,
+        };
+        if previous.store != cursor.store {
+            return false;
+        }
+        if previous == *cursor {
+            return true;
+        }
+        let (Some(meshes), Some(materials), Some(textures)) = (
+            guard.meshes.changes_since(previous.meshes),
+            guard.materials.changes_since(previous.materials),
+            guard.textures.changes_since(previous.textures),
+        ) else {
+            return false;
+        };
+        for uid in meshes {
+            changed(uid, ResourceKind::Mesh);
+        }
+        for uid in materials {
+            changed(uid, ResourceKind::Material);
+        }
+        for uid in textures {
+            changed(uid, ResourceKind::Texture);
+        }
+        true
     }
     pub fn mesh_bounds(&self, handle: AssetHandle<MeshAsset>) -> Option<(u64, [f32; 3], [f32; 3])> {
         let guard = self.inner.read().unwrap();
@@ -981,6 +1070,43 @@ mod tests {
                 data: vec![fill; 4 * 4 * 4],
             }],
         }
+    }
+
+    #[test]
+    fn binding_changes_are_per_consumer_and_fall_back_after_overflow() {
+        let store = AssetStore::default();
+        let mut first = Default::default();
+        assert!(!store.binding_changes(&mut first, |_, _| panic!("fresh store")));
+        let mut second = first;
+        let mesh = AssetUid::deterministic("mesh", "shop");
+        let wall = AssetUid::deterministic("material", "wall");
+        let cube = Arc::new(fallback_cube_mesh());
+        store.upsert_mesh(mesh, cube.clone());
+        store.upsert_material(wall, Arc::new(ResolvedMaterialV2::default_standard_lit()));
+        let mut seen = Vec::new();
+        assert!(store.binding_changes(&mut first, |uid, kind| seen.push((uid, kind))));
+        assert_eq!(
+            seen,
+            [(mesh, ResourceKind::Mesh), (wall, ResourceKind::Material)]
+        );
+        assert!(store.binding_changes(&mut first, |_, _| panic!("no new assets")));
+        assert!(store.evict_uid(ResourceKind::Mesh, mesh));
+        seen.clear();
+        assert!(store.binding_changes(&mut first, |uid, kind| seen.push((uid, kind))));
+        assert_eq!(seen, [(mesh, ResourceKind::Mesh)]);
+        seen.clear();
+        assert!(store.binding_changes(&mut second, |uid, kind| seen.push((uid, kind))));
+        assert_eq!(seen.len(), 3);
+        let texture = AssetUid::deterministic("texture", "wall");
+        store.upsert_texture(texture, Arc::new(make_texture(99)));
+        seen.clear();
+        assert!(store.binding_changes(&mut first, |uid, kind| seen.push((uid, kind))));
+        assert_eq!(seen, [(texture, ResourceKind::Texture)]);
+        for _ in 0..=BINDING_HISTORY {
+            store.upsert_mesh(mesh, cube.clone());
+        }
+        assert!(!store.binding_changes(&mut first, |_, _| panic!("stale cursor")));
+        assert!(store.binding_changes(&mut first, |_, _| panic!("cursor not advanced")));
     }
 
     #[test]

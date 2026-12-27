@@ -191,13 +191,17 @@ impl PbrRenderer {
         if let Some(store) = assets {
             for &(uid, kind) in preuploads {
                 use crate::fileloader::uid::ResourceKind;
+                // The renderer may be consuming a queued frame after eviction.
+                let Some(version) = store.resident_version(kind, uid) else {
+                    continue;
+                };
                 let result = match kind {
                     ResourceKind::Mesh => self.preupload_mesh(device, store, uid),
                     ResourceKind::Texture => self.preupload_texture(device, store, uid),
                     ResourceKind::Ibl => self.preupload_ibl(device, store, uid),
                     _ => continue,
                 };
-                self.cache.finish_preupload(uid, kind, result);
+                self.cache.finish_preupload(uid, kind, version, result);
             }
         }
         Ok(())
@@ -806,19 +810,22 @@ impl PbrRenderer {
         present_format: Option<gfx::Format>,
     ) -> Result<Option<FrameQueue>> {
         let mut keys = HashSet::new();
-        let features = FrameQueue::collect(
-            device,
-            shaders,
-            &mut self.shader_index,
-            &mut self.cache,
-            frame,
-            present_format,
-            self.pipeline_kind == PipelineKind::MainPbr,
-            self.lighting_path,
-            self.debug_view_mode,
-            self.animation_seconds as f32,
-            &mut keys,
-        )?;
+        let features = {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::CollectDraws", frame.number);
+            FrameQueue::collect(
+                device,
+                shaders,
+                &mut self.shader_index,
+                &mut self.cache,
+                frame,
+                present_format,
+                self.pipeline_kind == PipelineKind::MainPbr,
+                self.lighting_path,
+                self.debug_view_mode,
+                self.animation_seconds as f32,
+                &mut keys,
+            )?
+        };
         let mut compute_keys = Vec::new();
         if features.views.iter().any(|v| v.lighting.tiled()) {
             compute_keys.push(self.shader_index.compute_key("build_light_tiles", &[])?);
@@ -827,6 +834,7 @@ impl PbrRenderer {
             compute_keys.push(self.shader_index.compute_key("skinning", &[])?);
         }
         if !compute_keys.is_empty() {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::WarmCompute", frame.number);
             self.pipeline_cache
                 .warm_compute_keys(device, shaders, compute_keys)?;
         }
@@ -845,8 +853,11 @@ impl PbrRenderer {
             }
         }
         let empty_layout = self.cache.fallbacks().empty_layout.clone();
-        let ready = self.pipeline_cache
-            .warm_keys(device, shaders, keys, &empty_layout, present_format.is_some())?;
+        let ready = {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::WarmGraphics", frame.number);
+            self.pipeline_cache
+                .warm_keys(device, shaders, keys, &empty_layout, present_format.is_some())?
+        };
         Ok(ready.then_some(features))
     }
 }

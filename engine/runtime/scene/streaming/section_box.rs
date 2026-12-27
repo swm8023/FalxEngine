@@ -1,12 +1,15 @@
 //! File residency for Cell control entities in one ECS World.
 use super::lod_cut::{GroupResidencyTable, LodCutNode};
-use crate::ecs::{Component, Entity, Resource};
+use super::spatial::{Bounds, SpatialIndex};
+use crate::ecs::{Component, Entity, Resource, query::QueryState};
 use crate::fileloader::{
     uid::{AssetUid, ResourceKind},
-    world_format::{CellAsset, SectionBoxDesc, SectionId, SpatialAxes, WorldManifest},
+    world_format::{
+        CellAsset, DataLayerDef, SectionBoxDesc, SectionId, SpatialAxes, WorldManifest,
+    },
 };
 use crate::foundation::TargetId;
-use crate::foundation::math::Vec3;
+use crate::foundation::math::{Mat4, Vec3};
 use crate::platform::time::Instant;
 use crate::residency::{AssetLease, AssetLifecycleManager};
 use crate::scene::{AssetStore, Camera, LocalTransform, World, WorldTransform};
@@ -71,6 +74,31 @@ impl CellStatus {
     pub const Stage2Loaded: Self = Self::Mounted;
 }
 
+/// A placement has its own ID, but all placements of the same file read the
+/// one immutable description from the loaded manifest.
+#[derive(Clone)]
+pub struct CellDescription {
+    pub section_id: SectionId,
+    manifest: Arc<WorldManifest>,
+    row: usize,
+}
+
+impl std::ops::Deref for CellDescription {
+    type Target = SectionBoxDesc;
+    fn deref(&self) -> &SectionBoxDesc {
+        &self.manifest.sections[self.row]
+    }
+}
+
+impl std::fmt::Debug for CellDescription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CellDescription")
+            .field("id", &self.section_id)
+            .field("row", &self.row)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CellRuntime {
     pub control: Option<Entity>,
@@ -78,7 +106,7 @@ pub struct CellRuntime {
     pub local_id: SectionId,
     pub axes: SpatialAxes,
     pub active: bool,
-    pub desc: SectionBoxDesc,
+    pub desc: CellDescription,
     pub status: SectionBoxStatus,
     pub manual_pin_count: u16,
     pub force_unloaded: bool,
@@ -87,15 +115,27 @@ pub struct CellRuntime {
     pub failure: Option<String>,
     pub(super) waiting_frames: u32,
     pub(super) validated: Weak<CellAsset>,
+    remapped_layers: Option<Box<[u16]>>,
 }
 
 impl CellRuntime {
-    pub(super) fn new(desc: SectionBoxDesc, axes: SpatialAxes) -> Self {
+    pub(super) fn new(
+        manifest: &Arc<WorldManifest>,
+        row: usize,
+        section_id: SectionId,
+        placement: Option<Entity>,
+        remapped_layers: Option<Box<[u16]>>,
+    ) -> Self {
+        let desc = CellDescription {
+            section_id,
+            row,
+            manifest: Arc::clone(manifest),
+        };
         Self {
             control: None,
-            placement: None,
-            local_id: desc.section_id,
-            axes,
+            placement,
+            local_id: manifest.sections[row].section_id,
+            axes: manifest.spatial_axes,
             active: true,
             desc,
             status: CellStatus::Unloaded,
@@ -106,7 +146,14 @@ impl CellRuntime {
             failure: None,
             waiting_frames: 0,
             validated: Weak::new(),
+            remapped_layers,
         }
+    }
+
+    fn layers(&self) -> &[u16] {
+        self.remapped_layers
+            .as_deref()
+            .unwrap_or(&self.desc.data_layers)
     }
 }
 
@@ -130,6 +177,10 @@ impl Default for CellMountBudget {
 /// Last streaming tick. Timings cover the synchronous commits, excluding IO.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellMountStats {
+    pub candidate_cells: usize,
+    pub distance_tests: usize,
+    pub level_candidates: usize,
+    pub level_distance_tests: usize,
     pub mounted_cells: usize,
     pub mounted_entities: usize,
     pub deferred_cells: usize,
@@ -175,7 +226,8 @@ struct ReadyCell {
 /// and per-`SectionBox` Stage 2 residency status.
 #[derive(Resource, Clone, Debug)]
 pub struct WorldStreamingState {
-    pub manifest: WorldManifest,
+    pub manifest: Arc<WorldManifest>,
+    pub(super) extra_layers: Vec<DataLayerDef>,
     pub camera_streaming_enabled: bool,
     pub load_all_override: bool,
     pub global_radius_scale: f32,
@@ -186,10 +238,13 @@ pub struct WorldStreamingState {
     pub mount_budget: CellMountBudget,
     pub mount_stats: CellMountStats,
     pub(super) oldest_cell_wait: u32,
+    pub(super) manual_pins: HashSet<SectionId>,
+    index: CellIndex,
 }
 
 impl WorldStreamingState {
-    pub fn from_manifest(manifest: WorldManifest) -> Self {
+    pub fn from_manifest(manifest: impl Into<Arc<WorldManifest>>) -> Self {
+        let manifest = manifest.into();
         let mut active_data_layers = HashSet::new();
         let mut data_layer_name_to_id = HashMap::new();
         for dl in &manifest.data_layers {
@@ -200,13 +255,19 @@ impl WorldStreamingState {
         }
         let mut boxes = Vec::with_capacity(manifest.sections.len());
         let mut section_to_box_index = HashMap::with_capacity(manifest.sections.len());
-        for desc in &manifest.sections {
-            let idx = boxes.len();
+        for (idx, desc) in manifest.sections.iter().enumerate() {
             section_to_box_index.insert(desc.section_id, idx);
-            boxes.push(SectionBoxRuntime::new(desc.clone(), manifest.spatial_axes));
+            boxes.push(CellRuntime::new(
+                &manifest,
+                idx,
+                desc.section_id,
+                None,
+                None,
+            ));
         }
-        Self {
+        let mut state = Self {
             manifest,
+            extra_layers: Vec::new(),
             camera_streaming_enabled: true,
             load_all_override: false,
             global_radius_scale: 1.0,
@@ -217,7 +278,15 @@ impl WorldStreamingState {
             mount_budget: CellMountBudget::default(),
             mount_stats: CellMountStats::default(),
             oldest_cell_wait: 0,
-        }
+            manual_pins: HashSet::new(),
+            index: CellIndex::default(),
+        };
+        state.add_partition(None, 0);
+        state
+    }
+
+    pub fn data_layers(&self) -> impl Iterator<Item = &DataLayerDef> {
+        self.manifest.data_layers.iter().chain(&self.extra_layers)
     }
 
     pub fn resolve_data_layer_ids(&self, names: &[String]) -> Vec<u16> {
@@ -276,6 +345,8 @@ impl WorldStreamingState {
         let b = &mut self.boxes[idx];
         b.force_unloaded = false;
         b.manual_pin_count = b.manual_pin_count.saturating_add(1);
+        self.manual_pins.insert(section_id);
+        self.index.dirty = true;
         true
     }
 
@@ -285,6 +356,10 @@ impl WorldStreamingState {
         };
         let b = &mut self.boxes[idx];
         b.manual_pin_count = b.manual_pin_count.saturating_sub(1);
+        if b.manual_pin_count == 0 {
+            self.manual_pins.remove(&section_id);
+        }
+        self.index.dirty = true;
         true
     }
 
@@ -297,6 +372,7 @@ impl WorldStreamingState {
             return false;
         }
         b.force_unloaded = true;
+        self.index.dirty = true;
         true
     }
 
@@ -305,6 +381,7 @@ impl WorldStreamingState {
             return false;
         };
         self.boxes[idx].force_unloaded = false;
+        self.index.dirty = true;
         true
     }
 
@@ -335,10 +412,20 @@ pub struct StreamingStepOutput {
     pub sections_unmounted: Vec<SectionId>,
 }
 
-type SourceList = SmallVec<[([f32; 3], f32); 2]>;
+pub(crate) type SourceList = SmallVec<[([f32; 3], f32); 2]>;
 
 #[derive(Resource)]
-struct StreamingSources(SourceList);
+pub(crate) struct StreamingSources(pub(crate) SourceList);
+
+type SourceInputs = (
+    Entity,
+    &'static StreamingSource,
+    Option<&'static WorldTransform>,
+    Option<&'static LocalTransform>,
+    Option<&'static Camera>,
+);
+
+struct SourceQuery(QueryState<SourceInputs>);
 
 /// Freeze the streaming inputs before evaluating domains, Levels, Cells and LOD.
 /// Sources installed by a mount participate on the next tick.
@@ -367,17 +454,9 @@ fn query_streaming_sources(world: &mut World) -> SourceList {
         .streaming_state()
         .is_none_or(|s| s.camera_streaming_enabled);
     let mut sources = SourceList::new();
-    for (entity, src, wt, lt, cam) in world
-        .ecs
-        .query::<(
-            Entity,
-            &StreamingSource,
-            Option<&WorldTransform>,
-            Option<&LocalTransform>,
-            Option<&Camera>,
-        )>()
-        .iter(&world.ecs)
-    {
+    let mut query = super::Scratch::<SourceQuery>::take(&mut world.ecs)
+        .unwrap_or_else(|| Box::new(SourceQuery(world.ecs.query())));
+    for (entity, src, wt, lt, cam) in query.0.iter(&world.ecs) {
         if !src.enabled || (!camera && cam.is_some()) || !super::demand::active(&world.ecs, entity)
         {
             continue;
@@ -393,6 +472,7 @@ fn query_streaming_sources(world: &mut World) -> SourceList {
         };
         sources.push((pos, src.radius_scale.max(0.01)));
     }
+    super::Scratch::put(&mut world.ecs, query);
     if camera
         && sources.is_empty()
         && let Some(view) = world.views.first()
@@ -408,201 +488,371 @@ fn query_streaming_sources(world: &mut World) -> SourceList {
     sources
 }
 
-/// Stage 2 ECS system: evaluates active `StreamingSource`s against `SectionBoxDesc`s
-/// (`always_loaded`, manual pins, `load_all_override`, `DataLayer`s, and hysteresis ranges)
-/// to request/mount/unmount `SectionAsset`s.
+#[derive(Clone, Debug)]
+struct Partition {
+    tree: SpatialIndex<SectionId>,
+    axes: SpatialAxes,
+    always: Vec<SectionId>,
+    inverse: Mat4,
+    active: bool,
+    local_sources: SourceList,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CellIndex {
+    partitions: HashMap<Option<Entity>, Partition>,
+    resident: HashSet<SectionId>,
+    waiting: HashSet<SectionId>,
+    dirty: bool,
+}
+
+impl WorldStreamingState {
+    pub(super) fn add_partition(&mut self, owner: Option<Entity>, start: usize) {
+        let cells = &self.boxes[start..];
+        let Some(first) = cells.first() else { return };
+        let mut entries = Vec::with_capacity(cells.len());
+        let mut always = Vec::new();
+        for cell in cells {
+            let d = &cell.desc;
+            if d.always_loaded {
+                always.push(d.section_id);
+            }
+            entries.push(Bounds {
+                id: d.section_id,
+                min: Vec3::from_array(d.aabb_min),
+                max: Vec3::from_array(d.aabb_max),
+                range: d.load_range,
+            });
+        }
+        let mut tree = SpatialIndex::default();
+        tree.rebuild(&mut entries, first.axes);
+        self.index.partitions.insert(
+            owner,
+            Partition {
+                tree,
+                axes: first.axes,
+                always,
+                inverse: Mat4::IDENTITY,
+                active: true,
+                local_sources: SourceList::new(),
+            },
+        );
+        self.index.dirty = true;
+    }
+
+    pub(super) fn remove_control(&mut self, id: SectionId) -> Option<CellRuntime> {
+        let index = self.section_to_box_index.remove(&id)?;
+        let cell = self.boxes.swap_remove(index);
+        if let Some(moved) = self.boxes.get(index) {
+            self.section_to_box_index
+                .insert(moved.desc.section_id, index);
+        }
+        self.index.partitions.remove(&cell.placement);
+        self.index.resident.remove(&id);
+        self.index.waiting.remove(&id);
+        self.manual_pins.remove(&id);
+        self.index.dirty = true;
+        Some(cell)
+    }
+}
+
+struct CellDecision {
+    id: SectionId,
+    active: bool,
+    load: bool,
+    unload: bool,
+    pinned: bool,
+    proxy: bool,
+}
+
+#[derive(Default)]
+struct CellWork {
+    sources: SourceList,
+    scale: f32,
+    load_all: bool,
+    layers: HashSet<u16>,
+    pinned_levels: HashSet<Entity>,
+    pinned_cells: HashSet<SectionId>,
+    transforms: HashMap<Entity, (Mat4, bool)>,
+    proxies: HashSet<SectionId>,
+    previous_proxies: HashSet<SectionId>,
+    split_groups: HashSet<u32>,
+    held_by_split: HashSet<SectionId>,
+    previous_held: HashSet<SectionId>,
+    members: Option<QueryState<(&'static SectionMembership, &'static LodCutNode)>>,
+    candidates: Vec<SectionId>,
+    decisions: Vec<CellDecision>,
+    pinned_sections: HashSet<SectionId>,
+    direct_groups: HashMap<u32, u16>,
+    group_pins: HashMap<u32, u16>,
+    activate: Vec<(SectionId, bool)>,
+    ready: Vec<ReadyCell>,
+    unload: Vec<SectionId>,
+}
+
+/// Compute file intent only. The commit system owns leases, activation, mounts
+/// and despawns. An IO completion can advance a waiter without a camera change.
+pub(crate) fn evaluate_cells(world: &mut World) {
+    if !world.ecs.contains_resource::<WorldStreamingState>() {
+        return;
+    }
+    let mut work = super::Scratch::<CellWork>::take(&mut world.ecs).unwrap_or_default();
+    let sources = collect_streaming_sources(world);
+    let holds = world.holds();
+    super::level::level_transforms(world, &mut work.transforms);
+    std::mem::swap(&mut work.proxies, &mut work.previous_proxies);
+    std::mem::swap(&mut work.held_by_split, &mut work.previous_held);
+    work.proxies.clear();
+    work.split_groups.clear();
+    work.held_by_split.clear();
+    if let Some(table) = world.ecs.get_resource::<GroupResidencyTable>() {
+        for g in &table.states {
+            if g.is_split {
+                work.split_groups.insert(g.group_id);
+            }
+            if g.wants_proxy_reload
+                && let Some(id) = g.proxy_section
+            {
+                work.proxies.insert(id);
+            }
+        }
+    }
+    if !work.split_groups.is_empty() {
+        let members = work.members.get_or_insert_with(|| world.ecs.query());
+        for (sec, node) in members.iter(&world.ecs) {
+            if node
+                .parent_group_id
+                .is_some_and(|g| work.split_groups.contains(&g))
+            {
+                work.held_by_split.insert(sec.0);
+            }
+        }
+    }
+
+    let standalone = !world.ecs.contains_resource::<StreamingSources>();
+    let mut state = world.ecs.resource_mut::<WorldStreamingState>();
+    if standalone {
+        state.mount_stats = CellMountStats::default();
+    }
+    let state = &mut *state;
+    let scale = state.global_radius_scale.max(0.01);
+    let mut dirty = std::mem::take(&mut state.index.dirty)
+        || work.sources != sources
+        || work.scale != scale
+        || work.load_all != state.load_all_override
+        || work.layers != state.active_data_layers
+        || work.pinned_cells != holds.cells
+        || work.pinned_levels != holds.pinned_levels
+        || work.proxies != work.previous_proxies
+        || work.held_by_split != work.previous_held;
+    for (owner, part) in &mut state.index.partitions {
+        let (inverse, active) = owner
+            .and_then(|e| work.transforms.get(&e).copied())
+            .unwrap_or((Mat4::IDENTITY, true));
+        dirty |= inverse != part.inverse || active != part.active;
+        part.inverse = inverse;
+        part.active = active;
+    }
+    work.candidates.clear();
+    if dirty {
+        work.scale = scale;
+        work.load_all = state.load_all_override;
+        work.sources = sources;
+        work.layers.clone_from(&state.active_data_layers);
+        work.pinned_cells = holds.cells;
+        work.pinned_levels = holds.pinned_levels;
+        work.pinned_sections.clear();
+        for (&owner, part) in &mut state.index.partitions {
+            let pinned = owner.is_some_and(|e| work.pinned_levels.contains(&e));
+            part.local_sources.clear();
+            for &(eye, factor) in &work.sources {
+                let point = part.inverse.transform_point3(Vec3::from_array(eye));
+                let radius = (factor * scale).max(0.01);
+                part.local_sources.push((point.to_array(), radius));
+                if !work.load_all && !pinned {
+                    part.tree
+                        .query(point, radius, part.axes, &mut work.candidates);
+                }
+            }
+            if work.load_all || pinned {
+                work.candidates.extend_from_slice(part.tree.all());
+            } else {
+                work.candidates.extend_from_slice(&part.always);
+            }
+        }
+        work.candidates.extend(state.index.resident.iter().copied());
+        work.candidates.extend(work.pinned_cells.iter().copied());
+        work.candidates.extend(work.proxies.iter().copied());
+    }
+    work.candidates.extend(state.index.waiting.iter().copied());
+    work.candidates.sort_unstable();
+    work.candidates.dedup();
+    work.decisions.clear();
+    for &id in &work.candidates {
+        let Some(&idx) = state.section_to_box_index.get(&id) else {
+            continue;
+        };
+        let cell = &mut state.boxes[idx];
+        let Some(part) = state.index.partitions.get(&cell.placement) else {
+            continue;
+        };
+        state.mount_stats.candidate_cells += 1;
+        if dirty {
+            state.mount_stats.distance_tests += part.local_sources.len();
+            cell.last_distance = part
+                .local_sources
+                .iter()
+                .map(|&(pos, k)| cell.desc.distance_to_point(pos, cell.axes) / k)
+                .fold(f32::INFINITY, f32::min);
+        }
+        let dist = cell.last_distance;
+        let pinned = work.pinned_cells.contains(&id)
+            || cell
+                .placement
+                .is_some_and(|e| work.pinned_levels.contains(&e));
+        if pinned {
+            work.pinned_sections.insert(id);
+        }
+        let layer =
+            cell.layers().is_empty() || cell.layers().iter().any(|i| work.layers.contains(i));
+        let active = layer && part.active;
+        let proxy = work.proxies.contains(&id);
+        let load = pinned
+            || proxy
+            || (!cell.force_unloaded
+                && (work.load_all
+                    || (layer && (cell.desc.always_loaded || dist <= cell.desc.load_range))));
+        let unload = !proxy
+            && !pinned
+            && (cell.force_unloaded
+                || (!work.load_all
+                    && (!layer || (!cell.desc.always_loaded && dist > cell.desc.unload_range))));
+        if cell.status != CellStatus::Unloaded || load {
+            work.decisions.push(CellDecision {
+                id,
+                active,
+                load,
+                unload,
+                pinned,
+                proxy,
+            });
+        }
+    }
+    super::Scratch::put(&mut world.ecs, work);
+}
+
+/// Standalone entry for callers that need to run both phases synchronously.
 pub use step_cells as step_section_boxes;
 pub fn step_cells(
     world: &mut World,
     store: &AssetStore,
     lifecycle: &mut AssetLifecycleManager,
 ) -> StreamingStepOutput {
+    evaluate_cells(world);
+    commit_cells(world, store, lifecycle)
+}
+
+pub(crate) fn commit_cells(
+    world: &mut World,
+    store: &AssetStore,
+    lifecycle: &mut AssetLifecycleManager,
+) -> StreamingStepOutput {
     let mut output = StreamingStepOutput::default();
-    if !world.ecs.contains_resource::<WorldStreamingState>() {
+    let Some(mut work) = super::Scratch::<CellWork>::take(&mut world.ecs) else {
         return output;
+    };
+    let Some(mut state) = world.streaming_state_mut() else {
+        return output;
+    };
+    let budget = state.mount_budget;
+    let mut stats = state.mount_stats;
+    let state = &mut *state;
+    for intent in work.decisions.drain(..) {
+        let id = intent.id;
+        let Some(&index) = state.section_to_box_index.get(&id) else {
+            continue;
+        };
+        let cell = &mut state.boxes[index];
+        if cell.active != intent.active {
+            cell.active = intent.active;
+            work.activate.push((id, intent.active));
+        }
+        let uid = cell.desc.section_uid;
+        if intent.unload {
+            if cell.status != CellStatus::Loading
+                && !cell.force_unloaded
+                && work.held_by_split.contains(&id)
+            {
+                continue;
+            }
+            if let Some(lease) = cell.section_lease.take() {
+                lifecycle.release_lease(lease);
+            }
+            state.index.waiting.remove(&id);
+            state.index.resident.remove(&id);
+            if cell.status == CellStatus::Loading {
+                output.sections_to_cancel.push((id, uid));
+            } else {
+                work.unload.push(id);
+            }
+            cell.status = CellStatus::Unloaded;
+            cell.waiting_frames = 0;
+            cell.failure = None;
+            continue;
+        }
+        let first = cell.status == CellStatus::Unloaded;
+        if first && intent.load {
+            cell.status = CellStatus::Loading;
+            state.index.waiting.insert(id);
+            cell.section_lease = Some(lifecycle.acquire_cpu_lease(
+                uid,
+                ResourceKind::Cell,
+                PRIORITY_CRITICAL,
+                false,
+            ));
+        }
+        match cell.status {
+            CellStatus::Loading => {
+                cell.failure = cell
+                    .section_lease
+                    .and_then(|lease| lifecycle.entry(lease.uid, lease.kind))
+                    .and_then(|entry| match &entry.state {
+                        crate::residency::AssetResidencyState::Failed { message, .. } => {
+                            Some(message.clone())
+                        }
+                        _ => None,
+                    });
+                if let Some((_, asset)) = store.section_by_uid(uid) {
+                    work.ready.push(ReadyCell {
+                        index,
+                        id,
+                        cell: asset,
+                        pinned: intent.pinned,
+                        proxy: intent.proxy,
+                        waiting_frames: cell.waiting_frames,
+                        distance: cell.last_distance,
+                    });
+                } else if first {
+                    output.sections_to_request.push((id, uid));
+                }
+            }
+            CellStatus::Unloaded => {}
+            _ if intent.pinned => cell.status = CellStatus::Pinned,
+            CellStatus::Pinned => cell.status = CellStatus::Active,
+            _ => {}
+        }
     }
 
-    let sources = collect_streaming_sources(world);
-    let holds = world.holds();
-    let transforms = super::level::level_transforms(world);
-    let mut activation = Vec::new();
+    for (id, active) in work.activate.drain(..) {
+        world.activate_cell(id, active);
+    }
     let target = world
         .views
         .first()
         .map_or(TargetId(1), |v| v.viewport.target);
-
-    // Inspect which proxy sections are urgently needed for collapse reload, and which mounted
-    // sections hold fine replacement children inside a split group.
-    let mut proxy_reload_sections: HashSet<SectionId> = HashSet::new();
-    let mut split_groups: HashSet<u32> = HashSet::new();
-    if let Some(table) = world.ecs.get_resource::<GroupResidencyTable>() {
-        for g in &table.states {
-            if g.is_split {
-                split_groups.insert(g.group_id);
-            }
-            if g.wants_proxy_reload
-                && let Some(psec) = g.proxy_section
-            {
-                proxy_reload_sections.insert(psec);
-            }
-        }
-    }
-    let mut sections_held_by_split: HashSet<SectionId> = HashSet::new();
-    if !split_groups.is_empty() {
-        for (sec, node) in world
-            .ecs
-            .query::<(&SectionMembership, &LodCutNode)>()
-            .iter(&world.ecs)
-        {
-            if let Some(pgid) = node.parent_group_id
-                && split_groups.contains(&pgid)
-            {
-                sections_held_by_split.insert(sec.0);
-            }
-        }
-    }
-
-    let mut to_mount = Vec::new();
-    let mut to_unmount = Vec::new();
-    let mut pinned_sections: HashSet<SectionId> = HashSet::new();
-    let active_layers_snapshot: HashSet<u16>;
-    let standalone = !world.ecs.contains_resource::<StreamingSources>();
-    let (budget, mut stats);
-
-    {
-        let mut state = world.ecs.resource_mut::<WorldStreamingState>();
-        budget = state.mount_budget;
-        // In a scheduled frame the Level stage may already have mounted Cell 0.
-        stats = if standalone {
-            CellMountStats::default()
-        } else {
-            state.mount_stats
-        };
-        let global_scale = state.global_radius_scale.max(0.01);
-        let load_all = state.load_all_override;
-        active_layers_snapshot = state.active_data_layers.clone();
-
-        for (idx, b) in state.boxes.iter_mut().enumerate() {
-            b.failure = b
-                .section_lease
-                .and_then(|lease| lifecycle.entry(lease.uid, lease.kind))
-                .and_then(|entry| {
-                    if let crate::residency::AssetResidencyState::Failed { message, .. } =
-                        &entry.state
-                    {
-                        Some(message.clone())
-                    } else {
-                        None
-                    }
-                });
-            let is_pinned = holds.cells.contains(&b.desc.section_id)
-                || b.placement
-                    .is_some_and(|e| holds.pinned_levels.contains(&e));
-            if is_pinned {
-                pinned_sections.insert(b.desc.section_id);
-            }
-            let data_layer_ok = b.desc.data_layers.is_empty()
-                || b.desc
-                    .data_layers
-                    .iter()
-                    .any(|id| active_layers_snapshot.contains(id));
-
-            let transform = b.placement.and_then(|e| transforms.get(&e));
-            let active = data_layer_ok && transform.is_none_or(|(_, active)| *active);
-            if b.active != active {
-                b.active = active;
-                activation.push((b.desc.section_id, active));
-            }
-            let dist = sources
-                .iter()
-                .map(|&(pos, scale)| {
-                    let local = transform.map_or(pos, |(inverse, _)| {
-                        inverse.transform_point3(Vec3::from_array(pos)).to_array()
-                    });
-                    b.desc.distance_to_point(local, b.axes) / (scale * global_scale).max(0.01)
-                })
-                .fold(f32::INFINITY, f32::min);
-            b.last_distance = dist;
-
-            let needed_for_proxy_reload = proxy_reload_sections.contains(&b.desc.section_id);
-            let want_load = is_pinned
-                || needed_for_proxy_reload
-                || (!b.force_unloaded
-                    && (load_all
-                        || (data_layer_ok && (b.desc.always_loaded || dist <= b.desc.load_range))));
-            let want_unload = !needed_for_proxy_reload
-                && !is_pinned
-                && (b.force_unloaded
-                    || (!load_all
-                        && (!data_layer_ok
-                            || (!b.desc.always_loaded && dist > b.desc.unload_range))));
-
-            let first_request = b.status == CellStatus::Unloaded;
-            match b.status {
-                CellStatus::Unloaded if !want_load => continue,
-                CellStatus::Loading if want_unload => {
-                    if let Some(lease) = b.section_lease.take() {
-                        lifecycle.release_lease(lease);
-                    }
-                    b.waiting_frames = 0;
-                    b.status = CellStatus::Unloaded;
-                    output
-                        .sections_to_cancel
-                        .push((b.desc.section_id, b.desc.section_uid));
-                }
-                CellStatus::Unloaded | CellStatus::Loading => {
-                    // The budget limits World commits, never acquisition or IO.
-                    b.status = CellStatus::Loading;
-                    b.section_lease.get_or_insert_with(|| {
-                        lifecycle.acquire_cpu_lease(
-                            b.desc.section_uid,
-                            ResourceKind::Cell,
-                            PRIORITY_CRITICAL,
-                            false,
-                        )
-                    });
-                    if let Some((_, cell)) = store.section_by_uid(b.desc.section_uid) {
-                        to_mount.push(ReadyCell {
-                            index: idx,
-                            id: b.desc.section_id,
-                            cell,
-                            pinned: is_pinned,
-                            proxy: needed_for_proxy_reload,
-                            waiting_frames: b.waiting_frames,
-                            distance: dist,
-                        });
-                    } else if first_request {
-                        output
-                            .sections_to_request
-                            .push((b.desc.section_id, b.desc.section_uid));
-                    }
-                }
-                CellStatus::Mounted | CellStatus::Active | CellStatus::Pinned => {
-                    if want_unload {
-                        let held_by_split = !b.force_unloaded
-                            && sections_held_by_split.contains(&b.desc.section_id);
-                        if !held_by_split {
-                            if let Some(lease) = b.section_lease.take() {
-                                lifecycle.release_lease(lease);
-                            }
-                            to_unmount.push(b.desc.section_id);
-                        }
-                    } else if is_pinned {
-                        b.status = CellStatus::Pinned;
-                    } else if b.status == CellStatus::Pinned {
-                        b.status = CellStatus::Active;
-                    }
-                }
-            }
-        }
-    }
-
-    for (id, active) in activation {
-        world.activate_cell(id, active);
-    }
     // An old waiter outranks even newly arrived nearby files. Stop at the first
     // file that does not fit, so it can take the next frame by itself.
-    to_mount.sort_unstable_by(|a, b| {
+    work.ready.sort_unstable_by(|a, b| {
         b.waiting_frames
             .cmp(&a.waiting_frames)
             .then_with(|| b.proxy.cmp(&a.proxy))
@@ -612,7 +862,7 @@ pub fn step_cells(
     });
     let mut full = false;
     let mut oldest_wait = 0;
-    for ready in to_mount {
+    for ready in work.ready.drain(..) {
         let count = ready.cell.entities.len();
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
         let b = &mut state.boxes[ready.index];
@@ -639,6 +889,8 @@ pub fn step_cells(
         } else {
             CellStatus::Mounted
         };
+        state.index.waiting.remove(&ready.id);
+        state.index.resident.insert(ready.id);
         output.sections_mounted.push(ready.id);
     }
     {
@@ -647,66 +899,65 @@ pub fn step_cells(
         state.oldest_cell_wait = oldest_wait;
     }
 
-    // Apply safe unmounts.
-    for section_id in to_unmount {
-        // Removing a Level also removes its child Cells, so indices may change.
-        if let Some(mut state) = world.ecs.get_resource_mut::<WorldStreamingState>()
-            && let Some(&index) = state.section_to_box_index.get(&section_id)
+    for id in work.unload.drain(..) {
+        // Removing a Level may already have removed a nested Cell.
+        if world
+            .streaming_state()
+            .is_some_and(|s| s.section_to_box_index.contains_key(&id))
         {
-            state.boxes[index].status = CellStatus::Unloaded;
-            world.unmount_section(section_id, Some(lifecycle));
-            output.sections_unmounted.push(section_id);
+            world.unmount_section(id, Some(lifecycle));
+            output.sections_unmounted.push(id);
         }
     }
+    if world
+        .group_residency()
+        .is_some_and(|g| !g.states.is_empty())
+    {
+        sync_groups(world, &mut work);
+    }
+    super::Scratch::put(&mut world.ecs, work);
+    output
+}
 
+fn sync_groups(world: &mut World, work: &mut CellWork) {
     // Sync DataLayer activation & manual pin counts into GroupResidencyTable.
     // Propagate pin counts up ancestor HLOD groups so pinning a fine SectionBox causes
     // all covering HLOD levels (HLOD1 -> HLOD0) to yield atomically once children are ready.
-    let mut direct_group_pins: HashMap<u32, u16> = HashMap::new();
-    if !pinned_sections.is_empty() {
-        for (sec, node) in world
-            .ecs
-            .query::<(&SectionMembership, &LodCutNode)>()
-            .iter(&world.ecs)
-        {
-            if pinned_sections.contains(&sec.0)
+    work.direct_groups.clear();
+    work.group_pins.clear();
+    if !work.pinned_sections.is_empty() {
+        let members = work.members.get_or_insert_with(|| world.ecs.query());
+        for (sec, node) in members.iter(&world.ecs) {
+            if work.pinned_sections.contains(&sec.0)
                 && let Some(gid) = node.parent_group_id
             {
-                let entry = direct_group_pins.entry(gid).or_insert(0);
+                let entry = work.direct_groups.entry(gid).or_insert(0);
                 *entry = entry.saturating_add(1);
             }
         }
     }
     if let Some(mut table) = world.ecs.get_resource_mut::<GroupResidencyTable>() {
-        table.sync_data_layers(&active_layers_snapshot);
-        if direct_group_pins.is_empty() {
-            for g in &mut table.states {
-                g.manual_pin_count = 0;
-            }
-            return output;
-        }
-        let parent_links: HashMap<u32, Option<u32>> = table
-            .states
-            .iter()
-            .map(|g| (g.group_id, g.parent_group_id))
-            .collect();
-        let mut propagated_pins: HashMap<u32, u16> = HashMap::new();
-        for (&gid, &count) in &direct_group_pins {
+        for (&gid, &count) in &work.direct_groups {
             let mut cursor = Some(gid);
-            let mut visited = HashSet::new();
-            while let Some(cur) = cursor {
-                if !visited.insert(cur) {
-                    break;
-                }
-                let entry = propagated_pins.entry(cur).or_insert(0);
+            // Group trees are validated on import. Keep the traversal bounded
+            // for an in-progress editor graph.
+            for _ in 0..table.states.len() {
+                let Some(cur) = cursor else { break };
+                let entry = work.group_pins.entry(cur).or_insert(0);
                 *entry = entry.saturating_add(count);
-                cursor = parent_links.get(&cur).copied().flatten();
+                cursor = table.get(cur).and_then(|g| g.parent_group_id);
             }
         }
-        for g in &mut table.states {
-            g.manual_pin_count = propagated_pins.get(&g.group_id).copied().unwrap_or(0);
+        for i in 0..table.states.len() {
+            let g = &table.states[i];
+            let pins = work.group_pins.get(&g.group_id).copied().unwrap_or(0);
+            let active = g.data_layer_ids.is_empty()
+                || g.data_layer_ids.iter().any(|id| work.layers.contains(id));
+            if g.manual_pin_count != pins || g.data_layer_active != active {
+                let g = &mut table.states[i];
+                g.manual_pin_count = pins;
+                g.data_layer_active = active;
+            }
         }
     }
-
-    output
 }

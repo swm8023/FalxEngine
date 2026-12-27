@@ -152,7 +152,7 @@ struct Workers {
     stop: Arc<AtomicBool>,
     exit_requested: Arc<AtomicBool>,
     input_tx: Sender<InputEvent>,
-    gpu_ev_tx: Sender<Vec<falx_runtime::residency::GpuResidencyEvent>>,
+    gpu_ev_tx: Sender<Option<Vec<falx_runtime::residency::GpuResidencyEvent>>>,
     present_rx: Receiver<PresentMode>,
     rhi_present_tx: Sender<(PresentMode, Vec<PresentMode>)>,
     frames: Receiver<(
@@ -166,14 +166,19 @@ struct Workers {
 }
 
 impl Workers {
-    fn start(mounted: MountedScene, window_cfg: WindowConfig, activity: AndroidApp) -> Result<Self> {
+    fn start(
+        mounted: MountedScene,
+        window_cfg: WindowConfig,
+        activity: AndroidApp,
+    ) -> Result<Self> {
         let size = Arc::new(AtomicU64::new(0));
         let focused = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
         let exit_requested = Arc::new(AtomicBool::new(false));
         let (input_tx, input_rx) = channel::<InputEvent>();
         let (cmd_tx, cmd_rx) = channel::<StreamCommand>();
-        let (gpu_ev_tx, gpu_ev_rx) = channel::<Vec<falx_runtime::residency::GpuResidencyEvent>>();
+        let (gpu_ev_tx, gpu_ev_rx) =
+            channel::<Option<Vec<falx_runtime::residency::GpuResidencyEvent>>>();
         let (present_tx, present_rx) = channel::<PresentMode>();
         let (rhi_present_tx, rhi_present_rx) = channel::<(PresentMode, Vec<PresentMode>)>();
         let (asset_tx, asset_rx) = sync_channel::<StreamMessage>(32);
@@ -211,7 +216,11 @@ impl Workers {
                     let mut next_deadline = Instant::now();
                     while !game_stop.load(Ordering::Acquire) {
                         while let Ok(events) = gpu_ev_rx.try_recv() {
-                            app.apply_gpu_residency_events(events);
+                            if let Some(events) = events {
+                                app.apply_gpu_residency_events(events);
+                            } else {
+                                app.dispatch(falx_runtime::application::AssetCommand::ResetGpu);
+                            }
                         }
                         while let Ok((mode, supported)) = rhi_present_rx.try_recv() {
                             let ws = app.window_state_mut();
@@ -237,7 +246,9 @@ impl Workers {
                         while let Ok(ev) = input_rx.try_recv() {
                             if matches!(ev, InputEvent::TouchStart { .. }) && !failed.is_empty() {
                                 for (uid, kind) in failed.drain(..) {
-                                    app.dispatch(falx_runtime::application::AssetCommand::Retry(uid, kind));
+                                    app.dispatch(falx_runtime::application::AssetCommand::Retry(
+                                        uid, kind,
+                                    ));
                                 }
                                 continue;
                             }
@@ -254,9 +265,8 @@ impl Workers {
                             frame_seq = frame_seq.wrapping_add(1);
                             app.set_frame_number(frame_id);
                             let extracted = app.game(dt)?;
-                            let mut should_exit = app
-                                .play_session()
-                                .is_some_and(|s| s.stop_requested());
+                            let mut should_exit =
+                                app.play_session().is_some_and(|s| s.stop_requested());
                             for cmd in app.take_window_commands() {
                                 match cmd {
                                     WindowCommand::SetPresentMode { mode } => {
@@ -318,7 +328,9 @@ impl Workers {
                             Some(Duration::from_millis(50))
                         } else {
                             let fps = if is_focused { max_fps } else { unfocused_fps };
-                            (fps > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 1000))))
+                            (fps > 0).then(|| {
+                                Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 1000)))
+                            })
                         };
                         if let Some(interval) = interval {
                             let now = Instant::now();
@@ -627,6 +639,8 @@ fn render_loop(
                 desired_present_mode,
                 &workers.rhi_present_tx,
             )?);
+            // FIFO with old receipts. Pausing discards previously queued frames.
+            let _ = workers.gpu_ev_tx.send(None);
         }
         if let Some(surface) = &mut surface {
             let size = surface.size();
@@ -639,7 +653,7 @@ fn render_loop(
                 surface.draw(frame, &preuploads, &evictions, size, library)?;
                 let gpu_events = surface.pbr.drain_gpu_residency_events();
                 if !gpu_events.is_empty() {
-                    let _ = workers.gpu_ev_tx.send(gpu_events);
+                    let _ = workers.gpu_ev_tx.send(Some(gpu_events));
                 }
                 next_poll_timeout = Some(Duration::ZERO);
             } else {
@@ -739,16 +753,17 @@ fn android_window_metrics(app: &AndroidApp, workers: &Workers) -> f32 {
             dpi_scale: dpi,
         });
         let content = app.content_rect();
-        let (top, right, bottom, left) = if content.right > content.left && content.bottom > content.top {
-            (
-                content.top.max(0) as f32 / dpi,
-                (width - content.right).max(0) as f32 / dpi,
-                (height - content.bottom).max(0) as f32 / dpi,
-                content.left.max(0) as f32 / dpi,
-            )
-        } else {
-            (0.0, 0.0, 0.0, 0.0)
-        };
+        let (top, right, bottom, left) =
+            if content.right > content.left && content.bottom > content.top {
+                (
+                    content.top.max(0) as f32 / dpi,
+                    (width - content.right).max(0) as f32 / dpi,
+                    (height - content.bottom).max(0) as f32 / dpi,
+                    content.left.max(0) as f32 / dpi,
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
         workers.push_input(InputEvent::SafeAreaChanged {
             top,
             right,

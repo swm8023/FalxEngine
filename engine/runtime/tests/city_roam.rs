@@ -14,7 +14,7 @@ use falx_runtime::{
         uid::{AssetUid, ResourceKind},
     },
     residency::{GpuResidencyEvent, LifecycleAction},
-    scene::streaming::CellMountBudget,
+    scene::streaming::{CellMountBudget, lod_cut::BindingStats},
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -43,6 +43,16 @@ struct Traffic {
     peak_deferred: usize,
     oversized: usize,
     slowest_cell_us: u64,
+    candidates: usize,
+    distances: usize,
+    levels: usize,
+    lod_scans: usize,
+    lod_selections: usize,
+    mesh_scans: usize,
+    mesh_changes: usize,
+    material_builds: usize,
+    commits: usize,
+    uploads: usize,
 }
 
 // One simulated frame to read a requested file, one further frame for GPU uploads.
@@ -157,6 +167,10 @@ impl Roam {
                 "{phase}: unexpected read in warm area"
             );
         }
+        if phase == "still" {
+            assert!(uploads.is_empty(), "repeated GPU uploads");
+        }
+        t.uploads += uploads.len();
         self.host.dispatch(app, actions, uploads, evictions, t);
         let mut current = HashSet::new();
         let mut levels = 0;
@@ -179,6 +193,25 @@ impl Roam {
         }
         if let Some(state) = world.streaming_state() {
             let stats = state.mount_stats;
+            let binding = world.ecs.resource::<BindingStats>();
+            t.candidates += stats.candidate_cells;
+            t.distances += stats.distance_tests;
+            t.levels += stats.level_distance_tests;
+            t.lod_scans += binding.lod_scanned;
+            t.lod_selections += binding.lod_selected;
+            t.mesh_scans += binding.mesh_scanned;
+            t.mesh_changes += binding.mesh_changed;
+            t.material_builds += binding.materials_rebuilt;
+            t.commits += binding.bindings_committed;
+            if phase == "still" {
+                assert_eq!(
+                    binding.materials_rebuilt, 0,
+                    "idle dependencies: {binding:?}"
+                );
+                assert_eq!(binding.bindings_committed, 0, "idle bindings: {binding:?}");
+                assert_eq!((binding.leases_acquired, binding.leases_released), (0, 0));
+                assert!(stats.distance_tests < city::CELLS as usize);
+            }
             let limit = state.mount_budget.max_entities_per_frame;
             assert!(limit == 0 || stats.mounted_entities <= limit || stats.mounted_cells == 1);
             t.deferred_frames += usize::from(stats.deferred_cells > 0);
@@ -278,6 +311,19 @@ impl Roam {
             "deferred_frames={} peak_deferred={} oversized={} slowest_cell_us={}",
             t.deferred_frames, t.peak_deferred, t.oversized, t.slowest_cell_us
         );
+        println!(
+            "work candidates={} cell_distances={} level_distances={} lod_scans={} selections={} mesh_scans={} changes={} material_builds={} commits={} uploads={}",
+            t.candidates,
+            t.distances,
+            t.levels,
+            t.lod_scans,
+            t.lod_selections,
+            t.mesh_scans,
+            t.mesh_changes,
+            t.material_builds,
+            t.commits,
+            t.uploads
+        );
         for (phase, samples) in &mut self.phases {
             city::report(phase, samples);
         }
@@ -293,6 +339,58 @@ fn city_cell_smoke() {
     assert!(r.traffic.peak_cells < city::CELLS as usize);
     assert!(r.traffic.deferred_frames > 0);
     r.finish();
+}
+
+#[cfg(all(feature = "multi_threaded", not(target_arch = "wasm32")))]
+#[test]
+fn city_executors_agree_on_residency_and_material_slots() {
+    struct Configure(bool);
+    impl WorldCommand for Configure {
+        type Reply = ();
+        fn apply(self, app: &mut Application) {
+            app.worlds
+                .get_mut(&WORLD)
+                .unwrap()
+                .set_parallel_frame_systems(self.0);
+        }
+    }
+    let run = |parallel| {
+        let mut r = Roam::start();
+        r.app.dispatch(Configure(parallel));
+        let mut snapshots = Vec::new();
+        for (phase, point) in [
+            ("first", [256., 256.]),
+            ("second", [1664., 1792.]),
+            ("revisit", [256., 256.]),
+        ] {
+            r.hold(phase, point, 20);
+            r.check(phase, point);
+            let mut bindings = r.app.render_scenes[&WORLD]
+                .primitives
+                .iter()
+                .map(|p| {
+                    (
+                        p.desc.mesh.uid,
+                        p.desc
+                            .materials
+                            .iter()
+                            .map(|slot| slot.map(|h| h.uid))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            bindings.sort_unstable();
+            snapshots.push((bindings, r.app.lifecycle.stats().active_leases));
+        }
+        r.finish();
+        (
+            snapshots,
+            r.traffic.reads,
+            r.traffic.mounts,
+            r.traffic.unmounts,
+        )
+    };
+    assert_eq!(run(false), run(true));
 }
 
 #[test]

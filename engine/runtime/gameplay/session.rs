@@ -185,7 +185,7 @@ fn resolve_asset_ref(
         .map(|(_, &uid)| uid)
 }
 
-use crate::ecs::Entity;
+use crate::ecs::{Entity, WorldInstanceId, query::QueryState};
 use crate::gameplay::properties::{self, Values};
 use crate::ui::UiInstance;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -237,6 +237,26 @@ impl Instance {
     }
 }
 
+/// Query state belongs to one ECS instance. A scene switch may reuse the
+/// logical slot, but never the allocator or the cached archetype IDs.
+struct PlayQueries {
+    world: WorldInstanceId,
+    pages: QueryState<(Entity, &'static UiDocument)>,
+    bindings: QueryState<(Entity, &'static Behaviors, Option<&'static UiInstance>)>,
+}
+impl PlayQueries {
+    fn for_world<'a>(slot: &'a mut Option<Self>, w: &mut World) -> &'a mut Self {
+        if slot.as_ref().is_some_and(|q| q.world != w.instance_id) {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| Self {
+            world: w.instance_id,
+            pages: w.ecs.query(),
+            bindings: w.ecs.query(),
+        })
+    }
+}
+
 /// Active Play simulation session managing behavior instances,
 /// asynchronous behavior/UI readiness, error containment, and deferred multi-map transitions.
 pub struct PlaySession {
@@ -246,6 +266,7 @@ pub struct PlaySession {
     pub active_scene_uid: Option<AssetUid>,
     explicit_pages: std::collections::BTreeSet<AssetUid>,
     instances: Vec<Instance>,
+    queries: Option<PlayQueries>,
     mounts: BTreeMap<Entity, Mount>,
     has_bindings: bool,
     pending_scene_switch: Option<AssetUid>,
@@ -266,6 +287,7 @@ impl PlaySession {
             active_scene_uid: None,
             explicit_pages: Default::default(),
             instances: vec![],
+            queries: None,
             mounts: BTreeMap::new(),
             has_bindings: false,
             pending_scene_switch: None,
@@ -401,9 +423,8 @@ impl PlaySession {
             self.stop_page(world, assets, lifecycle, m.instance);
             unmount_ui_layout(&mut world.ecs, m.instance);
         }
-        let mut pages = world
-            .ecs
-            .query::<(Entity, &UiDocument)>()
+        let mut pages = PlayQueries::for_world(&mut self.queries, world)
+            .pages
             .iter(&world.ecs)
             .filter(|(owner, _)| active(&world.ecs, *owner) && !self.mounts.contains_key(owner))
             .map(|(owner, doc)| (owner, doc.asset))
@@ -487,35 +508,31 @@ impl PlaySession {
             }
         }
     }
-    fn desired(&self, w: &mut World) -> Vec<(Entity, Binding)> {
-        let mut rows = Vec::new();
-        let mut add = |e: Entity, b: &Behaviors| {
-            for binding in &b.bindings {
-                if binding.enabled {
-                    rows.push((e, binding.clone()));
-                }
-            }
+    // Snapshot owned bindings only when callbacks actually have to be rebound.
+    // Existing hosts keep their order and their property maps on a stable frame.
+    fn desired(&mut self, w: &mut World) -> Option<Vec<(Entity, Binding)>> {
+        let mut entities = PlayQueries::for_world(&mut self.queries, w)
+            .bindings
+            .iter(&w.ecs)
+            .filter(|(e, _, ui)| ui.is_some() || active(&w.ecs, *e))
+            .collect::<Vec<_>>();
+        entities.sort_by_key(|(e, _, ui)| (ui.map(|i| (i.1, i.2)), *e));
+        let desired = || {
+            entities.iter().flat_map(|&(e, b, _)| {
+                b.bindings
+                    .iter()
+                    .filter(|binding| binding.enabled)
+                    .map(move |binding| (e, binding))
+            })
         };
-        let mut entities = w
-            .ecs
-            .query::<(Entity, &Behaviors, Option<&UiInstance>)>()
-            .iter(&w.ecs)
-            .filter(|(e, _, ui)| ui.is_none() && active(&w.ecs, *e))
-            .collect::<Vec<_>>();
-        entities.sort_by_key(|(e, _, _)| *e);
-        for (entity, list, _) in entities {
-            add(entity, list);
+        let mut existing = self.instances.iter().filter(|item| item.owner.is_some());
+        if desired().all(|(e, b)| existing.next().is_some_and(|item| item.matches(e, b)))
+            && existing.next().is_none()
+        {
+            self.has_bindings = self.instances.iter().any(|item| item.owner.is_some());
+            return None;
         }
-        let mut ui = w
-            .ecs
-            .query::<(Entity, &UiInstance, &Behaviors)>()
-            .iter(&w.ecs)
-            .collect::<Vec<_>>();
-        ui.sort_by_key(|(_, i, _)| (i.1, i.2));
-        for (e, _, b) in ui {
-            add(e, b);
-        }
-        rows
+        Some(desired().map(|(e, b)| (e, b.clone())).collect())
     }
     fn prepare(
         &self,
@@ -582,56 +599,60 @@ impl PlaySession {
         if !self.is_running() {
             return;
         }
-        let desired = self.desired(w);
-        let mut active = Vec::new();
         let mut old = Vec::new();
-        for mut item in std::mem::take(&mut self.instances) {
-            if item.owner.is_none() {
-                active.push(item);
-            } else if desired.iter().any(|(e, b)| item.matches(*e, b)) {
-                old.push(item);
-            } else if item.started {
-                let mut stopped = false;
-                self.invoke(&mut item, Hook::Stop, w, a, lifecycle, &mut stopped);
-            }
-        }
-        // Each binding waits only on its own file and referenced pages.
-        self.has_bindings = !desired.is_empty();
-        for (e, b) in desired {
-            if let Some(i) = old.iter().position(|x| x.matches(e, &b)) {
-                active.push(old.remove(i));
-                continue;
-            }
-            let Some((_, behavior)) = a.get_behavior_by_uid(b.behavior) else {
-                continue;
-            };
-            if w.ecs.get::<UiDocument>(e).is_some() && !self.mounts.contains_key(&e) {
-                continue;
-            }
-            if let Ok(props) = properties::resolve_fields(&behavior.properties, &b.overrides)
-                && props.values().any(|value| {
-                    value["component"] == "falx.ui_document"
-                        && value["entity"]
-                            .as_u64()
-                            .and_then(|id| local_entity(w, Some(e), id as u32))
-                            .is_none_or(|target| !self.mounts.contains_key(&target))
-                })
-            {
-                continue;
-            }
-            let key = b.key;
-            match self.prepare(w, &behavior, e, b) {
-                Ok(item) => active.push(item),
-                Err(err) => {
-                    let id = w.ecs.get::<PersistentId>(e).map(|p| p.0).unwrap_or(0);
-                    self.fault(
-                        "behavior_bind",
-                        format!("{} entity {id} binding {key}: {err}", behavior.name),
-                    );
-                    break;
+        let mut active = if let Some(desired) = self.desired(w) {
+            let mut active = Vec::with_capacity(self.instances.len().max(desired.len()));
+            for mut item in std::mem::take(&mut self.instances) {
+                if item.owner.is_none() {
+                    active.push(item);
+                } else if desired.iter().any(|(e, b)| item.matches(*e, b)) {
+                    old.push(item);
+                } else if item.started {
+                    let mut stopped = false;
+                    self.invoke(&mut item, Hook::Stop, w, a, lifecycle, &mut stopped);
                 }
             }
-        }
+            // Each binding waits only on its own file and referenced pages.
+            self.has_bindings = !desired.is_empty();
+            for (e, b) in desired {
+                if let Some(i) = old.iter().position(|x| x.matches(e, &b)) {
+                    active.push(old.remove(i));
+                    continue;
+                }
+                let Some((_, behavior)) = a.get_behavior_by_uid(b.behavior) else {
+                    continue;
+                };
+                if w.ecs.get::<UiDocument>(e).is_some() && !self.mounts.contains_key(&e) {
+                    continue;
+                }
+                if let Ok(props) = properties::resolve_fields(&behavior.properties, &b.overrides)
+                    && props.values().any(|value| {
+                        value["component"] == "falx.ui_document"
+                            && value["entity"]
+                                .as_u64()
+                                .and_then(|id| local_entity(w, Some(e), id as u32))
+                                .is_none_or(|target| !self.mounts.contains_key(&target))
+                    })
+                {
+                    continue;
+                }
+                let key = b.key;
+                match self.prepare(w, &behavior, e, b) {
+                    Ok(item) => active.push(item),
+                    Err(err) => {
+                        let id = w.ecs.get::<PersistentId>(e).map(|p| p.0).unwrap_or(0);
+                        self.fault(
+                            "behavior_bind",
+                            format!("{} entity {id} binding {key}: {err}", behavior.name),
+                        );
+                        break;
+                    }
+                }
+            }
+            active
+        } else {
+            std::mem::take(&mut self.instances)
+        };
         // 1. Start newly active instances.
         for item in &mut active {
             if !self.is_running() || self.pending_scene_switch.is_some() || self.stop_requested {
