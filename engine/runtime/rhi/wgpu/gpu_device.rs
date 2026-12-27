@@ -2180,6 +2180,34 @@ impl gpu::Surface for WgpuDevice {
         self.queue.present(image);
         self.check()
     }
+
+    fn supported_present_modes(&self) -> Vec<gpu::PresentMode> {
+        self.surface
+            .as_ref()
+            .map_or_else(|| vec![gpu::PresentMode::VSync], |s| s.supported_present_modes.clone())
+    }
+
+    fn present_mode(&self) -> gpu::PresentMode {
+        self.surface
+            .as_ref()
+            .map_or(gpu::PresentMode::VSync, |s| s.present_mode)
+    }
+
+    fn set_present_mode(&mut self, mode: gpu::PresentMode) -> Result<gpu::PresentMode> {
+        self.check()?;
+        let surface = self
+            .surface
+            .as_mut()
+            .ok_or_else(|| error("missing presentation surface"))?;
+        let resolved = mode.resolve_supported(&surface.supported_present_modes);
+        if surface.present_mode != resolved {
+            surface.present_mode = resolved;
+            surface.config.present_mode = super::to_wgpu_present_mode(resolved);
+            // Force safe wait_indefinitely() + reconfigure on next acquire().
+            surface.size = None;
+        }
+        Ok(resolved)
+    }
 }
 
 impl gfx::Device for WgpuDevice {

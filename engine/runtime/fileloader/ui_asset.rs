@@ -839,6 +839,10 @@ pub struct BootManifest {
     pub world_manifests: BTreeMap<AssetUid, AssetUid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streaming_budget: Option<crate::residency::AssetBudgetConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<crate::window::WindowConfig>,
 }
 
 fn default_platform() -> String {
@@ -868,7 +872,25 @@ impl BootManifest {
             )?;
             cloud.post_process.validate()?;
         }
+        if let Some(window) = &manifest.window {
+            window.validate()?;
+        }
         Ok(manifest)
+    }
+
+    pub fn effective_window_config(&self) -> crate::window::WindowConfig {
+        self.window.clone().unwrap_or_default()
+    }
+
+    pub fn effective_window_title(&self) -> &str {
+        let fallback = self
+            .name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or("Falx Game");
+        self.window
+            .as_ref()
+            .map_or(fallback, |w| w.resolved_title(fallback))
     }
 
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
@@ -1023,6 +1045,8 @@ mod tests {
             paks: vec!["shared.fpak".into(), "game.fpak".into()],
             world_manifests: BTreeMap::new(),
             streaming_budget: None,
+            name: None,
+            window: None,
         };
         let decoded_boot = BootManifest::parse_json(&boot.to_json_bytes().unwrap()).unwrap();
         let mut old = serde_json::to_value(&boot).unwrap();

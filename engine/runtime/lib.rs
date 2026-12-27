@@ -30,6 +30,8 @@ pub mod rig;
 pub mod scene;
 #[path = "ui/ui.rs"]
 pub mod ui;
+#[path = "window/window.rs"]
+pub mod window;
 #[cfg(all(
     feature = "wgpu-backend",
     any(windows, target_os = "android", target_arch = "wasm32")

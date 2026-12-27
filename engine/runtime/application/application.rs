@@ -15,6 +15,7 @@ use crate::residency::{
 };
 use crate::scene::{AssetStore, Camera, LocalTransform, StreamingStepOutput, World};
 use crate::ui::{UiPass, ensure_ui_resources};
+use crate::window::{WindowCommand, WindowState};
 mod commands;
 mod systems;
 pub use commands::AssetCommand;
@@ -44,6 +45,8 @@ pub struct Application {
     pending_gpu_evictions: Vec<(AssetUid, ResourceKind)>,
     pending_streaming_outputs: Vec<(WorldId, StreamingStepOutput)>,
     pending_input_events: Vec<InputEvent>,
+    window_state: WindowState,
+    pending_window_commands: Vec<WindowCommand>,
     transition: Vec<crate::residency::AssetLease>,
     viewport_dpi_scale: f32,
     pending_ui_passes: Vec<UiPass>,
@@ -70,6 +73,8 @@ impl Default for Application {
             pending_gpu_evictions: Vec::new(),
             pending_streaming_outputs: Vec::new(),
             pending_input_events: Vec::new(),
+            window_state: WindowState::default(),
+            pending_window_commands: Vec::new(),
             transition: Vec::new(),
             viewport_dpi_scale: 1.0,
             pending_ui_passes: Vec::new(),
@@ -105,6 +110,26 @@ impl Application {
 
     pub fn drain_streaming_outputs(&mut self) -> Vec<(WorldId, StreamingStepOutput)> {
         std::mem::take(&mut self.pending_streaming_outputs)
+    }
+
+    pub fn window_state(&self) -> &WindowState {
+        &self.window_state
+    }
+
+    pub fn window_state_mut(&mut self) -> &mut WindowState {
+        &mut self.window_state
+    }
+
+    pub fn set_window_state(&mut self, state: WindowState) {
+        self.window_state = state;
+    }
+
+    pub fn set_pie_embedded(&mut self, embedded: bool) {
+        self.window_state.is_pie_embedded = embedded;
+    }
+
+    pub fn take_window_commands(&mut self) -> Vec<WindowCommand> {
+        std::mem::take(&mut self.pending_window_commands)
     }
 
     fn apply_evicted_assets(&mut self, evicted: Vec<(AssetUid, ResourceKind)>) {
@@ -484,6 +509,16 @@ impl Application {
         }
         self.pending_input_events.clear();
         self.pending_ui_passes.clear();
+        if self.window_state.cursor_locked {
+            self.window_state.cursor_locked = false;
+            self.pending_window_commands
+                .push(WindowCommand::SetCursorLocked { locked: false });
+        }
+        if !self.window_state.cursor_visible {
+            self.window_state.cursor_visible = true;
+            self.pending_window_commands
+                .push(WindowCommand::SetCursorVisible { visible: true });
+        }
         if let Some(restore) = restore_world
             && self.worlds.contains_key(&restore)
         {
@@ -594,6 +629,11 @@ impl Application {
         let mut input = InputState::default();
         input.set_viewport(width.max(1) as f32 / dpi, height.max(1) as f32 / dpi, dpi);
         world.ecs.insert_resource(input);
+        let mut ws = self.window_state.clone();
+        ws.physical_size = [width.max(1), height.max(1)];
+        ws.logical_size = [width.max(1) as f32 / dpi, height.max(1) as f32 / dpi];
+        ws.dpi_scale = dpi;
+        world.ecs.insert_resource(ws);
         ensure_ui_resources(&mut world.ecs);
         if let Some(session) = self.play_session.as_mut() {
             if let Some(old) = self.worlds.get_mut(&world_id) {

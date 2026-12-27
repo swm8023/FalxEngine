@@ -1,10 +1,11 @@
 pub use super::material_v2::{MATERIAL_V2_MAGIC, ResolvedMaterialV2};
 pub use super::shader_v2::{SHADER_LIB_V2_MAGIC, ShaderLibraryV2};
 pub use super::ui_asset::{
-    BEHAVIOR_MAGIC, BehaviorAsset, BootManifest, FONT_MAGIC, FontAsset, UI_LAYOUT_MAGIC,
-    UiAlignItems, UiBorderDef, UiDisplay, UiFlexDirection, UiFlexWrap, UiImageDef,
-    UiImageScaleMode, UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef, UiOverflowAxis,
-    UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
+    BEHAVIOR_MAGIC, BOOT_MANIFEST_VERSION, BehaviorAsset, BootManifest, FONT_MAGIC, FontAsset,
+    UI_LAYOUT_MAGIC, UiAlignItems, UiBorderDef, UiDisplay, UiFlexDirection, UiFlexWrap,
+    UiImageDef, UiImageScaleMode, UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef,
+    UiOverflowAxis, UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal,
+    UiWidgetDef,
 };
 use super::uid::{AssetUid, ResourceKind};
 pub use super::world_format::{

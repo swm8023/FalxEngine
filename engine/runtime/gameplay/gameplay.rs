@@ -1114,4 +1114,84 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn window_commands_roundtrip_and_pie_isolation() {
+        use crate::window::{PresentMode, WindowCommand, WindowMode};
+
+        struct WindowDriver;
+        impl GameplayHost for WindowDriver {
+            fn on_start(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
+                assert_eq!(ctx.window().physical_size, [1280, 720]);
+                ctx.set_window_mode(WindowMode::BorderlessFullscreen);
+                ctx.set_window_size(1600, 900);
+                ctx.set_window_title("Should Filter In PIE");
+                ctx.set_present_mode(PresentMode::Mailbox);
+                ctx.set_frame_rate_limit(120, 20);
+                ctx.set_cursor_visible(false);
+                ctx.set_cursor_locked(true);
+                Ok(())
+            }
+            fn on_update(&mut self, ctx: &mut GameplayContext<'_>, _dt: f32) -> Result<()> {
+                ctx.request_exit();
+                Ok(())
+            }
+        }
+
+        // 1. Standalone mode forwards all commands.
+        let mut app = Application::default();
+        let scene = make_basic_scene("WinTest", None, None);
+        app.start_play_session(PlayConfig::default(), None, &scene, 1280, 720)
+            .unwrap();
+        app.play_session_mut()
+            .unwrap()
+            .set_rust_host(Box::new(WindowDriver));
+        app.game(0.016).unwrap();
+        let cmds = app.take_window_commands();
+        assert_eq!(cmds.len(), 8);
+        assert!(app.play_session().unwrap().stop_requested());
+
+        // 2. PIE mode filters window chrome/mode/present-mode commands, allows cursor & exit,
+        // and stop_play_session automatically unlocks & restores cursor visibility.
+        let mut pie = Application::default();
+        pie.set_pie_embedded(true);
+        pie.start_play_session(
+            PlayConfig {
+                world_id: WORLD_PLAY,
+                ..Default::default()
+            },
+            None,
+            &scene,
+            1280,
+            720,
+        )
+        .unwrap();
+        pie.play_session_mut()
+            .unwrap()
+            .set_rust_host(Box::new(WindowDriver));
+        pie.game(0.016).unwrap();
+        let pie_cmds = pie.take_window_commands();
+        assert_eq!(
+            pie_cmds,
+            vec![
+                WindowCommand::SetCursorVisible { visible: false },
+                WindowCommand::SetCursorLocked { locked: true },
+                WindowCommand::RequestExit,
+            ]
+        );
+        assert!(pie.play_session().unwrap().stop_requested());
+        assert!(pie.window_state().cursor_locked);
+        assert!(!pie.window_state().cursor_visible);
+
+        pie.stop_play_session(None);
+        assert!(!pie.window_state().cursor_locked);
+        assert!(pie.window_state().cursor_visible);
+        assert_eq!(
+            pie.take_window_commands(),
+            vec![
+                WindowCommand::SetCursorLocked { locked: false },
+                WindowCommand::SetCursorVisible { visible: true },
+            ]
+        );
+    }
 }

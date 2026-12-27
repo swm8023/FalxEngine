@@ -16,6 +16,7 @@ use crate::{
         StreamingSource, WorldStreamingState,
     },
     ui::{UiIdIndex, UiProgressBar, UiText, UiVisible},
+    window::{PresentMode, WindowCommand, WindowMode, WindowState},
 };
 
 impl GameplayContext<'_> {
@@ -62,9 +63,68 @@ impl GameplayContext<'_> {
     pub fn input(&self) -> &InputState {
         self.world.ecs.resource::<InputState>()
     }
+    pub fn window(&self) -> &WindowState {
+        self.world.ecs.resource::<WindowState>()
+    }
     pub fn load_scene(&mut self, name: impl Into<String>) {
         self.deferred
             .push(DeferredGameplayCmd::LoadScene(name.into()))
+    }
+    pub fn mount_ui(&mut self, target: impl Into<String>) {
+        self.deferred
+            .push(DeferredGameplayCmd::MountUi(target.into()))
+    }
+    pub fn unmount_ui(&mut self, target: impl Into<String>) {
+        self.deferred
+            .push(DeferredGameplayCmd::UnmountUi(target.into()))
+    }
+    pub fn set_window_mode(&mut self, mode: WindowMode) {
+        self.deferred
+            .push(DeferredGameplayCmd::Window(WindowCommand::SetMode { mode }));
+    }
+    pub fn toggle_fullscreen(&mut self) {
+        self.deferred
+            .push(DeferredGameplayCmd::Window(WindowCommand::ToggleFullscreen));
+    }
+    pub fn set_window_size(&mut self, width: u32, height: u32) {
+        self.deferred
+            .push(DeferredGameplayCmd::Window(WindowCommand::SetSize {
+                width: width.clamp(1, 8192),
+                height: height.clamp(1, 8192),
+            }));
+    }
+    pub fn set_window_title(&mut self, title: impl Into<String>) {
+        self.deferred
+            .push(DeferredGameplayCmd::Window(WindowCommand::SetTitle {
+                title: title.into(),
+            }));
+    }
+    pub fn set_cursor_visible(&mut self, visible: bool) {
+        self.deferred.push(DeferredGameplayCmd::Window(
+            WindowCommand::SetCursorVisible { visible },
+        ));
+    }
+    pub fn set_cursor_locked(&mut self, locked: bool) {
+        self.deferred.push(DeferredGameplayCmd::Window(
+            WindowCommand::SetCursorLocked { locked },
+        ));
+    }
+    pub fn set_present_mode(&mut self, mode: PresentMode) {
+        self.deferred.push(DeferredGameplayCmd::Window(
+            WindowCommand::SetPresentMode { mode },
+        ));
+    }
+    pub fn set_frame_rate_limit(&mut self, max_fps: u32, unfocused_fps: u32) {
+        self.deferred.push(DeferredGameplayCmd::Window(
+            WindowCommand::SetFrameRateLimit {
+                max_fps: max_fps.min(1000),
+                unfocused_fps: unfocused_fps.min(1000),
+            },
+        ));
+    }
+    pub fn request_exit(&mut self) {
+        self.deferred
+            .push(DeferredGameplayCmd::Window(WindowCommand::RequestExit));
     }
 
     /// Updates `@group(0) @binding(12) user_globals.wind` (`dir.xyz, strength`).

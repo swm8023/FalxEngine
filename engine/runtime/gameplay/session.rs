@@ -65,6 +65,7 @@ pub enum DeferredGameplayCmd {
     MountUi(String),
     UnmountUi(String),
     StopPlay,
+    Window(crate::window::WindowCommand),
 }
 
 /// Mutable runtime context passed into `GameplayHost` hooks (`on_start`, `on_ui_event`,
@@ -239,6 +240,7 @@ pub struct PlaySession {
     pending_scene_switch: Option<AssetUid>,
 
     stop_requested: bool,
+    pending_window_commands: Vec<crate::window::WindowCommand>,
     pub logs: Vec<String>,
     pub errors: Vec<String>,
     pub last_ui_draw_list: Option<Arc<UiDrawList>>,
@@ -258,10 +260,19 @@ impl PlaySession {
             pending_scene_switch: None,
 
             stop_requested: false,
+            pending_window_commands: Vec::new(),
             logs: Vec::new(),
             errors: Vec::new(),
             last_ui_draw_list: None,
         }
+    }
+
+    pub fn take_window_commands(&mut self) -> Vec<crate::window::WindowCommand> {
+        std::mem::take(&mut self.pending_window_commands)
+    }
+
+    pub fn request_stop(&mut self) {
+        self.stop_requested = true;
     }
 
     /// Transition after stopping old instances. GameInstance survives a change of map.
@@ -691,6 +702,12 @@ impl PlaySession {
                 }
                 DeferredGameplayCmd::StopPlay => {
                     self.stop_requested = true;
+                }
+                DeferredGameplayCmd::Window(window_cmd) => {
+                    if matches!(window_cmd, crate::window::WindowCommand::RequestExit) {
+                        self.stop_requested = true;
+                    }
+                    self.pending_window_commands.push(window_cmd);
                 }
             }
         }

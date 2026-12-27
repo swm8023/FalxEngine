@@ -1,6 +1,7 @@
 pub use crate::legacy_v1_toml::MaterialToml;
 use falx_runtime::render::{LightingPath, PostProcessSettings};
 use falx_runtime::residency::AssetBudgetConfig;
+use falx_runtime::window::{WINDOW_SETTINGS_PATH, WindowConfig};
 use falx_runtime::{
     fileloader::{
         cooked::{
@@ -249,6 +250,32 @@ impl RenderSettings {
         self.post_process.validate()?;
         crate::compact_toml::to_compact_toml_bytes(self, &[])
             .map_err(|e| Error(format!("serialize settings/render.toml: {e}")))
+    }
+}
+
+/// Project-level startup window & frame-pacing configuration (`settings/window.toml`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct WindowSettings(pub WindowConfig);
+
+impl WindowSettings {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| Error(format!("{WINDOW_SETTINGS_PATH}: {e}")))?;
+        let config: WindowConfig =
+            toml::from_str(text).map_err(|e| Error(format!("{WINDOW_SETTINGS_PATH}: {e}")))?;
+        config
+            .validate()
+            .map_err(|e| Error(format!("{WINDOW_SETTINGS_PATH}: {e}")))?;
+        Ok(Self(config))
+    }
+
+    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        self.0
+            .validate()
+            .map_err(|e| Error(format!("{WINDOW_SETTINGS_PATH}: {e}")))?;
+        crate::compact_toml::to_compact_toml_bytes(&self.0, &[])
+            .map_err(|e| Error(format!("serialize {WINDOW_SETTINGS_PATH}: {e}")))
     }
 }
 

@@ -829,10 +829,21 @@ pub trait Queue {
     fn wait(&self, submission: SubmissionId) -> Pin<Box<dyn Future<Output = Result<()>> + '_>>;
 }
 
+pub use crate::window::PresentMode;
+
 pub trait Surface {
     fn format(&self) -> Result<Format>;
     fn acquire(&mut self, width: u32, height: u32) -> Result<Option<FrameTarget>>;
     fn present(&mut self, image: SurfaceImage) -> Result<()>;
+    fn supported_present_modes(&self) -> Vec<PresentMode> {
+        vec![PresentMode::VSync]
+    }
+    fn present_mode(&self) -> PresentMode {
+        PresentMode::VSync
+    }
+    fn set_present_mode(&mut self, mode: PresentMode) -> Result<PresentMode> {
+        Ok(mode.resolve_supported(&self.supported_present_modes()))
+    }
 }
 
 pub trait Device {

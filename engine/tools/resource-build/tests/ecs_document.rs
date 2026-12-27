@@ -488,3 +488,65 @@ fn tracked_examples_match_compact_toml_and_preserve_cooked_semantics() {
         );
     }
 }
+
+#[test]
+fn window_settings_validation_compact_toml_and_boot_manifest_compat() {
+    use falx_build::project::WindowSettings;
+    use falx_runtime::fileloader::{
+        cooked::{BOOT_MANIFEST_VERSION, BootManifest},
+        uid::AssetUid,
+    };
+    use falx_runtime::window::{PresentMode, WindowConfig, WindowMode};
+
+    // Default config prunes all default keys to empty TOML.
+    let def = WindowSettings::default();
+    let def_bytes = def.to_toml_bytes().unwrap();
+    assert_eq!(String::from_utf8(def_bytes.clone()).unwrap().trim(), "");
+    assert_eq!(WindowSettings::parse(&def_bytes).unwrap(), def);
+
+    // Non-default fields round-trip cleanly with default pruning.
+    let custom = WindowSettings(WindowConfig {
+        title: Some("Starfall Front".into()),
+        mode: WindowMode::BorderlessFullscreen,
+        width: 1920,
+        height: 1080,
+        min_width: 640,
+        min_height: 360,
+        resizable: true,
+        present_mode: PresentMode::Mailbox,
+        max_fps: 120,
+        unfocused_fps: 15,
+        fullscreen_shortcuts: false,
+    });
+    let compact = custom.to_toml_bytes().unwrap();
+    let text = String::from_utf8(compact.clone()).unwrap();
+    assert!(text.contains("mode = \"borderless_fullscreen\""));
+    assert!(text.contains("present_mode = \"mailbox\""));
+    assert!(!text.contains("resizable"));
+    assert_eq!(WindowSettings::parse(&compact).unwrap(), custom);
+
+    // Invalid configs fail validation clearly.
+    assert!(WindowSettings::parse(b"width = 0\n").is_err());
+    assert!(WindowSettings::parse(b"width = 640\nmin_width = 800\n").is_err());
+    assert!(WindowSettings::parse(b"max_fps = 5000\n").is_err());
+
+    // BootManifest stays backward compatible when `window` is absent and round-trips when present.
+    let entry = AssetUid::deterministic("test", "/assets/scenes/main");
+    let legacy_json = serde_json::json!({
+        "version": BOOT_MANIFEST_VERSION,
+        "platform": "dx12",
+        "entry_scene": entry,
+        "shaders": "shaders.fshader",
+        "name": "Legacy Game"
+    });
+    let parsed_legacy =
+        BootManifest::parse_json(&serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+    assert_eq!(parsed_legacy.window, None);
+    assert_eq!(parsed_legacy.effective_window_title(), "Legacy Game");
+
+    let mut with_window = parsed_legacy;
+    with_window.window = Some(custom.0.clone());
+    let roundtrip = BootManifest::parse_json(&with_window.to_json_bytes().unwrap()).unwrap();
+    assert_eq!(roundtrip.window, Some(custom.0));
+    assert_eq!(roundtrip.effective_window_title(), "Starfall Front");
+}

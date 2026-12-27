@@ -363,7 +363,15 @@ pub fn export_assets(
     let Some((addr, project)) = source else {
         let (paks, library) =
             build_paks_from_store(root, store, manifest, settings, registry, target)?;
-        let boot_json = boot_manifest_json(target, manifest, settings, registry, &paks)?;
+        let window = load_window_config(store)?;
+        let boot_json = boot_manifest_json_with_window(
+            target,
+            manifest,
+            settings,
+            window.as_ref(),
+            registry,
+            &paks,
+        )?;
         return Ok(ExportAssets {
             paks,
             library,
@@ -387,11 +395,35 @@ pub fn paks_manifest_json(paks: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     serde_json::to_vec(&paks.keys().collect::<Vec<_>>()).unwrap_or_else(|_| b"[]".to_vec())
 }
 
+pub fn load_window_config(
+    store: &dyn WorkspaceStore,
+) -> Result<Option<falx_runtime::window::WindowConfig>> {
+    use falx_build::project::WindowSettings;
+    use falx_runtime::window::WINDOW_SETTINGS_PATH;
+    if !store.exists(WINDOW_SETTINGS_PATH) {
+        return Ok(None);
+    }
+    let parsed = WindowSettings::parse(&store.read_file(WINDOW_SETTINGS_PATH)?)?;
+    Ok(Some(parsed.0))
+}
+
 /// Builds the unified 4-platform `boot.json` descriptor shared by Web, DX12, PC Vulkan, and Android.
+#[allow(dead_code)]
 pub fn build_boot_manifest(
     target: Target,
     manifest: &ProjectManifest,
     settings: &RenderSettings,
+    registry: &AssetRegistry,
+    paks: &BTreeMap<String, Vec<u8>>,
+) -> Result<BootManifest> {
+    build_boot_manifest_with_window(target, manifest, settings, None, registry, paks)
+}
+
+pub fn build_boot_manifest_with_window(
+    target: Target,
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    window: Option<&falx_runtime::window::WindowConfig>,
     registry: &AssetRegistry,
     paks: &BTreeMap<String, Vec<u8>>,
 ) -> Result<BootManifest> {
@@ -437,6 +469,8 @@ pub fn build_boot_manifest(
         paks: paks.keys().cloned().collect(),
         world_manifests,
         streaming_budget,
+        name: Some(manifest.name.clone()),
+        window: window.cloned(),
     })
 }
 
@@ -449,7 +483,18 @@ pub fn boot_manifest_json(
     registry: &AssetRegistry,
     paks: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<u8>> {
-    let boot = build_boot_manifest(target, manifest, settings, registry, paks)?;
+    boot_manifest_json_with_window(target, manifest, settings, None, registry, paks)
+}
+
+pub fn boot_manifest_json_with_window(
+    target: Target,
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    window: Option<&falx_runtime::window::WindowConfig>,
+    registry: &AssetRegistry,
+    paks: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let boot = build_boot_manifest_with_window(target, manifest, settings, window, registry, paks)?;
     serialize_boot(&boot, manifest, registry, paks)
 }
 

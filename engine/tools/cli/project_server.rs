@@ -2373,6 +2373,7 @@ fn is_lightweight_authoring_file(rel: &str) -> bool {
         rel,
         "project.toml"
             | "settings/render.toml"
+            | "settings/window.toml"
             | "settings/views.json"
             | TEXTURE_SETTINGS_PATH
             | "cameras.json"

@@ -86,10 +86,12 @@ pub fn build(
 ) -> Result<PathBuf> {
     let dir = directory(source);
     let ticket = ticket(native_project::project_id(source), target)?;
-    let mut boot = project_assets::build_boot_manifest(
+    let window = project_assets::load_window_config(store)?;
+    let mut boot = project_assets::build_boot_manifest_with_window(
         target,
         project,
         settings,
+        window.as_ref(),
         registry,
         &Default::default(),
     )?;

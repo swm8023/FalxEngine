@@ -313,7 +313,13 @@ fn begin_input(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
     for event in app.pending_input_events.drain(..) {
         input.apply_event(event);
     }
-    t.ui = Some((target, input.viewport_size, input.dpi_scale));
+    let vp_size = input.viewport_size;
+    let effective_dpi = input.dpi_scale;
+    app.window_state.physical_size = [width, height];
+    app.window_state.logical_size = vp_size;
+    app.window_state.dpi_scale = effective_dpi;
+    w.ecs.insert_resource(app.window_state.clone());
+    t.ui = Some((target, vp_size, effective_dpi));
 }
 
 fn reconcile_ui(mut app: ResMut<Application>, t: Res<Tick>) {
@@ -340,13 +346,22 @@ fn process_ui_interaction(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
 fn GameUpdateSystem(mut app: ResMut<Application>, t: Res<Tick>) {
     let app = &mut *app;
     let w = app.worlds.get_mut(&t.id).unwrap();
-    app.play_session.as_mut().unwrap().step_gameplay(
-        w,
-        &app.assets,
-        &mut app.lifecycle,
-        &t.events,
-        t.dt,
-    );
+    let session = app.play_session.as_mut().unwrap();
+    session.step_gameplay(w, &app.assets, &mut app.lifecycle, &t.events, t.dt);
+    for cmd in session.take_window_commands() {
+        if !app.window_state.is_pie_embedded || cmd.allowed_in_pie() {
+            match &cmd {
+                WindowCommand::SetCursorVisible { visible } => {
+                    app.window_state.cursor_visible = *visible;
+                }
+                WindowCommand::SetCursorLocked { locked } => {
+                    app.window_state.cursor_locked = *locked;
+                }
+                _ => {}
+            }
+            app.pending_window_commands.push(cmd);
+        }
+    }
 }
 
 fn apply_scene_switch(mut app: ResMut<Application>, mut t: ResMut<Tick>) {

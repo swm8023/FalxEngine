@@ -56,6 +56,7 @@ impl WorldCommand for Mount {
                 existing.stop_host(old, &app.assets, &mut app.lifecycle);
             }
             app.pending_input_events.clear();
+            app.pending_window_commands.clear();
             app.pending_ui_passes.clear();
         }
         if matches!(destination, Destination::Reset) {
@@ -83,6 +84,11 @@ impl WorldCommand for Mount {
             let mut input = InputState::default();
             input.set_viewport(width.max(1) as f32 / dpi, height.max(1) as f32 / dpi, dpi);
             world.ecs.insert_resource(input);
+            let mut ws = app.window_state.clone();
+            ws.physical_size = [width.max(1), height.max(1)];
+            ws.logical_size = [width.max(1) as f32 / dpi, height.max(1) as f32 / dpi];
+            ws.dpi_scale = dpi;
+            world.ecs.insert_resource(ws);
             ensure_ui_resources(&mut world.ecs);
             let mut session = PlaySession::new(config);
             session.bind_entities(uid, &records);

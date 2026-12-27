@@ -206,6 +206,19 @@ impl EntryWorld {
         }
     }
 
+    pub fn window_config(&self) -> crate::window::WindowConfig {
+        self.boot
+            .as_ref()
+            .map(|b| b.effective_window_config())
+            .unwrap_or_default()
+    }
+
+    pub fn window_title(&self) -> &str {
+        self.boot
+            .as_ref()
+            .map_or("Falx Game", |b| b.effective_window_title())
+    }
+
     pub fn start(
         self,
         app: &mut crate::application::Application,
@@ -223,6 +236,17 @@ impl crate::application::WorldCommand for StartEntry {
         let StartEntry(entry, width, height) = self;
         let mut config = crate::gameplay::PlayConfig::default();
         if let Some(boot) = entry.boot {
+            let win_cfg = boot.effective_window_config();
+            let win_title = boot.effective_window_title().to_owned();
+            let mut ws = crate::window::WindowState::from_config(&win_cfg, &win_title);
+            ws.dpi_scale = app.window_state().dpi_scale;
+            ws.supported_present_modes = app.window_state().supported_present_modes.clone();
+            ws.present_mode = app.window_state().present_mode;
+            ws.safe_area_insets = app.window_state().safe_area_insets;
+            ws.focused = app.window_state().focused;
+            ws.minimized = app.window_state().minimized;
+            ws.is_pie_embedded = app.window_state().is_pie_embedded;
+            app.set_window_state(ws);
             if let Some(budget) = boot.streaming_budget {
                 app.lifecycle.set_budget(budget);
             }

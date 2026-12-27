@@ -30,6 +30,37 @@ struct Surface {
     raw: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     size: Option<[u32; 2]>,
+    present_mode: crate::window::PresentMode,
+    supported_present_modes: Vec<crate::window::PresentMode>,
+}
+
+fn to_wgpu_present_mode(mode: crate::window::PresentMode) -> wgpu::PresentMode {
+    match mode {
+        crate::window::PresentMode::VSync => wgpu::PresentMode::Fifo,
+        crate::window::PresentMode::Mailbox => wgpu::PresentMode::Mailbox,
+        crate::window::PresentMode::Immediate => wgpu::PresentMode::Immediate,
+    }
+}
+
+fn map_supported_present_modes(raw: &[wgpu::PresentMode]) -> Vec<crate::window::PresentMode> {
+    let mut out = Vec::new();
+    for mode in raw {
+        let mapped = match mode {
+            wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed => {
+                crate::window::PresentMode::VSync
+            }
+            wgpu::PresentMode::Mailbox => crate::window::PresentMode::Mailbox,
+            wgpu::PresentMode::Immediate => crate::window::PresentMode::Immediate,
+            _ => continue,
+        };
+        if !out.contains(&mapped) {
+            out.push(mapped);
+        }
+    }
+    if out.is_empty() {
+        out.push(crate::window::PresentMode::VSync);
+    }
+    out
 }
 
 fn error(value: impl std::fmt::Display) -> Error {
@@ -356,7 +387,9 @@ impl WgpuDevice {
                     .get_default_config(&adapter, 1, 1)
                     .ok_or_else(|| error("no compatible presentation configuration"))?;
                 config.present_mode = wgpu::PresentMode::Fifo;
-                let supported = raw.get_capabilities(&adapter).formats;
+                let caps = raw.get_capabilities(&adapter);
+                let supported_present_modes = map_supported_present_modes(&caps.present_modes);
+                let supported = caps.formats;
                 let unorm = config.format.remove_srgb_suffix();
                 if supported.contains(&unorm) && surface_format(unorm).is_ok() {
                     config.format = unorm;
@@ -371,6 +404,8 @@ impl WgpuDevice {
                     raw,
                     config,
                     size: None,
+                    present_mode: crate::window::PresentMode::VSync,
+                    supported_present_modes,
                 })
             })
             .transpose()?;
