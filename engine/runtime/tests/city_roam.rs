@@ -378,6 +378,10 @@ fn run_metro(ecs_only: bool) {
             *refreshes.entry(step.phase).or_insert(0) += 1;
         }
         if step.phase == "boundary" {
+            boundary.lod_scanned += b.lod_scanned;
+            boundary.lod_selected += b.lod_selected;
+            boundary.lod_reused += b.lod_reused;
+            boundary.lod_switches += b.lod_switches;
             boundary.mesh_changed += b.mesh_changed;
             boundary.materials_rebuilt += b.materials_rebuilt;
             boundary.bindings_committed += b.bindings_committed;
@@ -390,6 +394,10 @@ fn run_metro(ecs_only: bool) {
     }
     audit.report();
     println!("full binding refreshes={refreshes:?}");
+    println!(
+        "boundary LOD scanned={} evaluated={} reused={} switches={}",
+        boundary.lod_scanned, boundary.lod_selected, boundary.lod_reused, boundary.lod_switches
+    );
     println!(
         "boundary total jobs={} rebuilt={} commits={}",
         boundary.mesh_changed, boundary.materials_rebuilt, boundary.bindings_committed
@@ -404,6 +412,63 @@ fn run_metro(ecs_only: bool) {
     for (phase, samples) in &mut r.phases {
         city::report(phase, samples);
     }
+}
+
+#[test]
+#[ignore = "isolate raw distance and four thresholds on resident buildings, no hysteresis or IO"]
+fn city_hlod_math() {
+    use falx_runtime::scene::LodCutNode;
+    use std::hint::black_box;
+    let mut r = Roam::metropolis();
+    r.ecs_only = true;
+    for step in metro::route() {
+        r.advance(step.phase, step.point, true);
+        if step.phase == "still" && step.checkpoint {
+            break;
+        }
+    }
+    let ecs = &r.app.worlds[&WORLD].ecs;
+    let mut query = ecs.try_query::<&LodCutNode>().unwrap();
+    let buildings: Vec<_> = query.iter(ecs).filter(|n| n.tiers.len() == 4).collect();
+    assert!(buildings.len() >= 10_000);
+    let centers: Vec<_> = buildings.iter().map(|n| n.own_center).collect();
+    let thresholds: [f32; 4] = std::array::from_fn(|i| buildings[0].tiers[i].enter_threshold);
+    println!("buildings={} thresholds={thresholds:?}", buildings.len());
+    let mut packed = Vec::with_capacity(1024);
+    let mut indirect = Vec::with_capacity(1024);
+    for i in 0..1024 {
+        let mut eye = centers[0];
+        eye.x = 208. + (i % 128) as f32 * 0.75;
+        eye.y = 20.;
+        eye.z = 1024.;
+        let eye = black_box(eye);
+        let now = Instant::now();
+        let dense: usize = black_box(&centers)
+            .iter()
+            .map(|&center| {
+                let d = eye.distance(center);
+                thresholds.iter().position(|&t| d <= t).unwrap_or(4)
+            })
+            .sum();
+        black_box(dense);
+        packed.push(now.elapsed());
+        let now = Instant::now();
+        let from_nodes: usize = black_box(&buildings)
+            .iter()
+            .map(|n| {
+                let d = eye.distance(n.own_center);
+                n.tiers
+                    .iter()
+                    .position(|t| d <= t.enter_threshold)
+                    .unwrap_or(4)
+            })
+            .sum();
+        black_box(from_nodes);
+        indirect.push(now.elapsed());
+        assert_eq!(dense, from_nodes);
+    }
+    city::report("packed", &mut packed);
+    city::report("node_refs", &mut indirect);
 }
 
 #[test]

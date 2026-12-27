@@ -7,6 +7,7 @@ fn evaluate_groups(
     groups: &mut GroupResidencyTable,
     sources: &SourceList,
     tan_half_fov: f32,
+    split: &mut Vec<u32>,
 ) -> bool {
     let mut changed = false;
     for &idx in &groups.eval_order {
@@ -28,6 +29,9 @@ fn evaluate_groups(
             ));
         }
         changed |= old != (group.is_split, group.wants_proxy_reload);
+        if group.is_split {
+            split.push(group.group_id);
+        }
     }
     changed
 }
@@ -59,52 +63,99 @@ pub(crate) fn commit_bindings(
     mut groups: Option<ResMut<GroupResidencyTable>>,
     mut state: Option<ResMut<WorldStreamingState>>,
     mut commands: Commands,
-    cached: Query<&CachedBindings>,
-    mut nodes: Query<(
-        Option<&mut LodCutNode>,
-        Option<&mut MeshBinding>,
-        Option<&MeshRenderer>,
-        Option<&SkinPose>,
-        Option<&SectionMembership>,
-    )>,
+    cached: Query<(&LodWindow, &CachedBindings)>,
+    mut nodes: Query<
+        (
+            Entity,
+            Option<&mut LodCutNode>,
+            Option<&mut MeshBinding>,
+            Option<&MeshRenderer>,
+            Option<&SkinPose>,
+            Option<&SectionMembership>,
+        ),
+        crate::ecs::Or<(With<LodCutNode>, With<MeshRenderer>)>,
+    >,
 ) {
     let work = &mut *work;
     work.last_commit = Some(tick.this_run());
     let stats = &mut *stats;
+    work.next_split.clear();
     if work.groups_dirty
         && let Some(groups) = groups.as_mut()
         && evaluate_groups(
             groups.bypass_change_detection(),
             &work.sources,
             work.tan_half_fov,
+            &mut work.next_split,
         )
     {
         groups.set_changed();
     }
-    // Read the final parent and proxy gates only after all readiness reports.
-    // Reuse stable tiers on both sides of a handoff without a second demand pass.
-    for check in work.cut_checks.drain(..) {
-        let visible = in_cut(groups.as_deref(), check.parent, check.proxy);
-        if visible == check.displayed {
-            continue;
+    // Only a change to the final cut can affect a stable sibling. Include
+    // external changes to group membership and removal of the last group.
+    if work.groups_dirty && work.next_split != work.split_groups {
+        work.switched.clear();
+        work.switched.extend(work.split_groups.iter().copied());
+        for &id in &work.next_split {
+            if !work.switched.remove(&id) {
+                work.switched.insert(id);
+            }
         }
-        let Ok(cache) = cached.get(check.entity) else {
-            continue;
-        };
-        work.jobs.push(Job {
-            entity: check.entity,
-            visible,
-            manual: false,
-            reuse_tiers: false,
-            metric: check.metric,
-            desired: SmallVec::new(),
-            meshes: SmallVec::new(),
-            tiers: cache.tiers.clone(),
-            checked: None,
-        });
+        std::mem::swap(&mut work.next_split, &mut work.split_groups);
+        work.scheduled.clear();
+        work.scheduled.extend(work.jobs.iter().map(|j| j.entity));
+        let mut last_unchanged = None;
+        // Stream the membership columns in table order. Fetch palettes only
+        // for members of groups whose effective split actually changed.
+        for (entity, node, binding, ..) in &nodes {
+            let Some(node) = node else { continue };
+            let pair = (node.parent_group_id, node.represents_group);
+            if last_unchanged == Some(pair) {
+                continue;
+            }
+            if !pair.0.is_some_and(|id| work.switched.contains(&id))
+                && !pair.1.is_some_and(|id| work.switched.contains(&id))
+            {
+                last_unchanged = Some(pair);
+                continue;
+            }
+            let visible = in_cut(
+                groups.as_deref(),
+                node.parent_group_id,
+                node.represents_group,
+            );
+            if visible == binding.is_some_and(MeshBinding::is_visible)
+                || work.scheduled.contains(&entity)
+            {
+                continue;
+            }
+            let Ok((window, cache)) = cached.get(entity) else {
+                continue;
+            };
+            if !window.visible {
+                continue;
+            }
+            work.jobs.push(Job {
+                entity,
+                visible,
+                manual: false,
+                reuse_tiers: false,
+                metric: compute_metric_value(
+                    node.metric,
+                    &work.sources,
+                    work.tan_half_fov,
+                    node.own_center,
+                    node.own_radius,
+                ),
+                desired: SmallVec::new(),
+                meshes: SmallVec::new(),
+                tiers: cache.tiers.clone(),
+                checked: None,
+            });
+        }
     }
     for job in work.jobs.drain(..) {
-        let Ok((mut node, binding, renderer, pose, section)) = nodes.get_mut(job.entity) else {
+        let Ok((_, mut node, binding, renderer, pose, section)) = nodes.get_mut(job.entity) else {
             continue;
         };
         let ideal = if let Some(n) = node.as_ref() {

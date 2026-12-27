@@ -3,8 +3,8 @@
 use super::{DataLayerMembership, LevelActivity, PRIORITY_HIGH, WorldStreamingState};
 use crate::{
     ecs::{
-        Changed, Component, EcsWorld, Entity, IntoScheduleConfigs, Query, RemovedComponents, Res,
-        ResMut, Resource,
+        Changed, Component, DetectChanges, EcsWorld, Entity, IntoScheduleConfigs, Query, Ref,
+        RemovedComponents, Res, ResMut, Resource,
     },
     fileloader::uid::{AssetUid, ResourceKind as Kind},
     residency::{
@@ -52,6 +52,7 @@ struct Demands {
     wanted: HashSet<Key>,
     operation: HashMap<AssetKey, bool>,
     geometry: TargetCounts,
+    departed: Departed,
 }
 
 impl Demands {
@@ -357,6 +358,37 @@ fn target_keys(node: &LodCutNode) -> impl Iterator<Item = AssetKey> + '_ {
         .flat_map(|(_, leases)| leases.iter().map(|l| (l.uid, l.kind)))
 }
 
+/// A Cell retires its receipts before the ECS removal events become visible.
+/// Preserve just their target deltas until the next geometry progress pass.
+#[derive(Default)]
+pub(in crate::scene) struct Departed {
+    fixed: usize,
+    lods: usize,
+    keys: Vec<AssetKey>,
+}
+
+impl Departed {
+    pub(in crate::scene) fn lod(&mut self, node: &LodCutNode) {
+        self.lods += 1;
+        self.keys.extend(target_keys(node));
+    }
+
+    pub(in crate::scene) fn fixed(&mut self, holder: &EntityAssetLeases) {
+        self.fixed += 1;
+        self.keys
+            .extend(holder.leases.iter().map(|l| (l.uid, l.kind)));
+    }
+
+    pub(in crate::scene) fn submit(self, ecs: &mut EcsWorld) {
+        if let Some(mut state) = ecs.get_resource_mut::<Demands>() {
+            let batch = &mut state.departed;
+            batch.fixed += self.fixed;
+            batch.lods += self.lods;
+            batch.keys.extend(self.keys);
+        }
+    }
+}
+
 /// One frame's edits to the distinct target set. The authoritative receipts
 /// stay on the entity. No permanent per-entity copy or reverse index.
 #[derive(Default)]
@@ -390,8 +422,13 @@ impl TargetChanges {
         }
     }
 
-    fn apply(&self, target: &mut TargetCounts) -> bool {
-        for key in &self.removed {
+    fn apply(&self, target: &mut TargetCounts, departed: &Departed) -> bool {
+        // A teleport can retire the whole district. Recounting the small
+        // remainder then costs less than chasing every departed receipt.
+        if departed.keys.len() > target.len() {
+            return false;
+        }
+        for key in self.removed.iter().chain(&departed.keys) {
             let Some(count) = target.get_mut(key) else {
                 // The progress resource may have been reset independently.
                 return false;
@@ -411,28 +448,43 @@ impl TargetChanges {
 fn geometry_progress(
     mut state: ResMut<Demands>,
     work: Option<ResMut<super::lod_cut::BindingWork>>,
-    changed_fixed: Query<(), Changed<EntityAssetLeases>>,
+    changed_fixed: Query<Ref<EntityAssetLeases>, Changed<EntityAssetLeases>>,
     mut removed_fixed: RemovedComponents<EntityAssetLeases>,
     mut removed_lod: RemovedComponents<LodCutNode>,
     fixed: Query<&EntityAssetLeases>,
     lods: Query<&LodCutNode>,
 ) {
-    // A detached component can have its leases drained before despawn.
-    // Rebuild on structural changes and direct edits outside the LOD pipeline.
-    let removed = !removed_fixed.is_empty() || !removed_lod.is_empty();
+    // Unknown removals and external receipt edits still require a recount.
+    let Demands {
+        geometry: target,
+        departed,
+        ..
+    } = &mut *state;
+    let known = removed_fixed.len() == departed.fixed && removed_lod.len() == departed.lods;
     removed_fixed.clear();
     removed_lod.clear();
-    let target = &mut state.geometry;
+    let mut synced = false;
     if let Some(mut work) = work {
         let edits = &mut work.targets;
         edits.synced = true;
-        if std::mem::take(&mut edits.incremental)
-            && !removed
-            && changed_fixed.is_empty()
-            && edits.apply(target)
-        {
-            return;
-        }
+        synced = std::mem::take(&mut edits.incremental)
+            && known
+            && changed_fixed.iter().all(|holder| {
+                if !holder.is_added() {
+                    return false;
+                }
+                edits
+                    .added
+                    .extend(holder.leases.iter().map(|l| (l.uid, l.kind)));
+                true
+            })
+            && edits.apply(target, departed);
+    }
+    departed.fixed = 0;
+    departed.lods = 0;
+    departed.keys.clear();
+    if synced {
+        return;
     }
     target.clear();
     for mesh in &fixed {

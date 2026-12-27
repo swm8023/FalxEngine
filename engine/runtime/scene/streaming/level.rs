@@ -772,15 +772,7 @@ impl World {
             owner.is_none_or(|e| self.ecs.contains_entity(e)),
             "Level placement missing before Cell mount",
         )?;
-        let mut prepared = Vec::new();
-        if !validated {
-            cell.validate_and_prepare(|row| {
-                if prepared.is_empty() {
-                    prepared.reserve_exact(cell.entities.len());
-                }
-                prepared.push(row)
-            })?;
-        }
+        let prepared = cell.prepare_mount(validated)?;
         let spawned = (|| {
             let (v, _, _) = self.spawn_section_records(
                 FilePlacement {

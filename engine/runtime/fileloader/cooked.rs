@@ -1434,6 +1434,31 @@ pub(crate) struct PreparedRecord {
 }
 
 impl PreparedRecord {
+    /// Decode independent rows in storage order, without touching the World.
+    /// Validation, hierarchy linking and the atomic commit remain ordered.
+    pub(super) fn project_rows(
+        rows: &[Record],
+        parallel: bool,
+    ) -> impl Iterator<Item = Result<Self>> + '_ {
+        use crate::foundation::tasks::{ComputeTaskPool, ParallelSlice};
+        let chunks = if parallel
+            && cfg!(all(feature = "multi_threaded", not(target_arch = "wasm32")))
+            && rows.len() >= 192
+            && ComputeTaskPool::get().thread_num() > 1
+        {
+            let pool = ComputeTaskPool::get();
+            let size = rows.len().div_ceil(pool.thread_num()).max(64);
+            rows.par_chunk_map(pool, size, |_, chunk| {
+                chunk.iter().map(Self::project).collect::<Vec<_>>()
+            })
+        } else {
+            Vec::new()
+        };
+        let mut chunks = chunks.into_iter().flatten();
+        rows.iter()
+            .map(move |row| chunks.next().unwrap_or_else(|| Self::project(row)))
+    }
+
     pub(crate) fn project(row: &Record) -> Result<Self> {
         let hierarchy = row.require::<Hierarchy>()?;
         Ok(Self {
@@ -1464,6 +1489,7 @@ impl PreparedRecord {
 
 pub(super) fn validate_scene_entities(
     entities: &[Record],
+    parallel: bool,
     mut prepared: impl FnMut(PreparedRecord),
 ) -> Result<()> {
     ensure(
@@ -1472,8 +1498,11 @@ pub(super) fn validate_scene_entities(
     )?;
     let mut order = HierarchyOrder::default();
     let reg = registry();
-    for row in entities {
-        let projection = PreparedRecord::project(row)?;
+    for (row, projection) in entities
+        .iter()
+        .zip(PreparedRecord::project_rows(entities, parallel))
+    {
+        let projection = projection?;
         let e = &projection.render;
         order.add(row.id, u32::MAX, &projection.hierarchy)?;
         // Only legacy data requires a mutable copy for migration. The original
@@ -1556,7 +1585,7 @@ impl SceneAsset {
         if let Some(settings) = &self.world_partition {
             settings.validate()?;
         }
-        validate_scene_entities(&self.entities, |_| {})
+        validate_scene_entities(&self.entities, false, |_| {})
     }
     pub fn dependencies(&self) -> Vec<AssetUid> {
         self.entities

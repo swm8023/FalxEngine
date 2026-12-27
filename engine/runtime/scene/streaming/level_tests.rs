@@ -463,6 +463,25 @@ fn cell_budget_commits_whole_files_prioritizes_waiters_and_keeps_requesting() {
 }
 
 #[test]
+fn equally_old_waiters_favor_the_direction_of_travel_without_changing_residency() {
+    let (mut world, store, mut lifecycle) = budget_fixture();
+    store.upsert_cell(uid("cell-3"), Arc::new(cell(3, 20., 2, 9)));
+    let first = step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(first.sections_mounted, [CellId(1)]);
+    assert_eq!(
+        world.streaming_state().unwrap().mount_stats.deferred_cells,
+        2
+    );
+    camera(&mut world, 7.);
+    let next = step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(next.sections_mounted, [CellId(3)]);
+    assert!(next.sections_to_cancel.is_empty());
+    let last = step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(last.sections_mounted, [CellId(2)]);
+    assert_eq!(world.active_cells().count(), 3);
+}
+
+#[test]
 fn cell_budget_cancels_deferred_files_when_the_source_moves_away() {
     let (mut world, store, mut lifecycle) = budget_fixture();
     let first = step_world_streaming(&mut world, &store, &mut lifecycle);
@@ -571,6 +590,45 @@ fn cell_budget_measures_overruns_and_stops_at_the_time_limit() {
     budget.charge(&mut stats, 40, 120);
     assert!(!budget.admits(stats, 1));
     assert_eq!(stats.oversized_cells, 1);
+}
+
+#[test]
+fn large_cell_preserves_source_order_and_rejects_an_invalid_final_chunk_atomically() {
+    let (mut world, store, _) = budget_fixture();
+    let mut file = cell(1, 0., 385, 10);
+    let count = world.ecs.entity_count();
+    file.entities[384].put(Hierarchy {
+        parent: Some(999),
+        order: 0,
+    });
+    assert!(world.mount_cell(&file, &store, TargetId(1)).is_err());
+    assert_eq!(world.ecs.entity_count(), count);
+    assert!(world.entity_for_source_id(CellId(1), 10).is_none());
+    file.entities[384].put(Hierarchy {
+        parent: Some(10),
+        order: 0,
+    });
+    let mounted = world.mount_cell(&file, &store, TargetId(1)).unwrap();
+    assert_eq!(mounted.len(), 385);
+    for (row, &entity) in file.entities.iter().zip(&mounted) {
+        assert_eq!(world.entity_for_source_id(CellId(1), row.id), Some(entity));
+        assert_eq!(
+            world
+                .ecs
+                .get::<crate::fileloader::ecs_asset::PersistentId>(entity)
+                .unwrap()
+                .0,
+            row.id
+        );
+    }
+    assert_eq!(
+        world
+            .ecs
+            .get::<crate::ecs::ChildOf>(mounted[384])
+            .unwrap()
+            .parent(),
+        mounted[0]
+    );
 }
 
 #[test]

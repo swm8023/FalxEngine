@@ -21,6 +21,7 @@ use crate::fileloader::{
     world_format::{GroupDesc, LodMetric, SectionId, WorldManifest},
 };
 use crate::foundation::collections::HashMap;
+use crate::foundation::hash::{DefaultHasher, FixedHasher};
 use crate::foundation::math::Vec3;
 use crate::render::skinning::SkinPose;
 use crate::residency::{AssetLease, AssetLifecycleManager, AssetLoadMode};
@@ -29,14 +30,16 @@ use crate::scene::{
     WorldTransform, assets::BindingCursor, components::MeshRendererSpec,
 };
 use smallvec::SmallVec;
-use std::collections::{HashSet, hash_map::DefaultHasher};
-use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 mod binding;
 mod commit;
+mod filter;
 mod removal;
 mod selection;
+use filter::{LodWindow, MeshChanges, MeshKeys};
 
 pub(crate) use binding::material_demand;
 pub(crate) use commit::commit_bindings;
@@ -147,6 +150,7 @@ pub struct LodTierRef {
 /// `parent_group_id = Some(G1)` simultaneously.
 #[derive(Component, Clone, Debug)]
 #[component(on_remove = removal::lod_removed)]
+#[require(LodWindow)]
 pub struct LodCutNode {
     pub metric: LodMetric,
     pub own_center: Vec3,
@@ -489,6 +493,7 @@ type PreparedTiers = SmallVec<[(u8, Arc<PreparedMesh>); 2]>;
 #[require(MeshBinding)]
 pub(crate) struct CachedBindings {
     tiers: PreparedTiers,
+    meshes: MeshKeys,
 }
 
 /// Counts actual work, including scans that find no change. Cleared at selection.
@@ -497,6 +502,9 @@ pub struct BindingStats {
     pub full_refresh: bool,
     pub lod_scanned: usize,
     pub lod_selected: usize,
+    pub lod_reused: usize,
+    /// Both the previous and next targets exist and refer to different tiers.
+    pub lod_switches: usize,
     pub mesh_scanned: usize,
     pub mesh_changed: usize,
     pub materials_rebuilt: usize,
@@ -517,16 +525,6 @@ struct Job {
     checked: Option<(u64, bool)>,
 }
 
-/// A group can change its cut after the last sibling reports readiness this
-/// tick. Stable members need neither a copied dependency graph nor new leases.
-struct CutCheck {
-    entity: Entity,
-    metric: f32,
-    parent: Option<u32>,
-    proxy: Option<u32>,
-    displayed: bool,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Invalidation {
     Ready,
@@ -541,7 +539,10 @@ pub(crate) struct BindingWork {
     last_commit: Option<crate::ecs::Tick>,
     detached: removal::Detached,
     jobs: Vec<Job>,
-    cut_checks: Vec<CutCheck>,
+    split_groups: Vec<u32>,
+    next_split: Vec<u32>,
+    switched: crate::foundation::collections::HashSet<u32>,
+    scheduled: crate::ecs::entity::EntityHashSet,
     sources: SourceList,
     camera: Option<Entity>,
     tan_half_fov: f32,
@@ -553,7 +554,10 @@ pub(crate) struct BindingWork {
     readiness: u64,
     refresh: bool,
     changed_assets: HashMap<AssetKey, Invalidation>,
+    changed_inputs: fixedbitset::FixedBitSet,
     only_mesh_changes: bool,
+    mesh_changes: MeshChanges,
+    retirements: usize,
     removed: HashSet<Entity>,
     graphs: HashMap<u64, (Weak<PreparedMesh>, u64, u64)>,
     slot_sets: HashMap<u64, Weak<[MaterialOverride]>>,
@@ -897,6 +901,14 @@ mod mesh_bindings {
         world.ecs.increment_change_tick();
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert_eq!(changed(&world), before, "idle LOD dirtied its component");
+        world.ecs.get_mut::<Camera>(camera).unwrap().pose.eye = [49., 0., 0.];
+        step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+        let stats = world.ecs.resource::<BindingStats>();
+        assert_eq!(
+            (stats.lod_reused, stats.lod_selected, stats.mesh_changed),
+            (1, 0, 0)
+        );
+        assert_eq!(current(&world), (far, vec![prop, body]));
         assert_eq!(
             world.ecs.get::<MeshRenderer>(entity).unwrap().mesh.uid,
             near
@@ -927,6 +939,17 @@ mod mesh_bindings {
             lifecycle.entry(far, ResourceKind::Mesh).unwrap().ref_count,
             0
         );
+        let node = world.ecs.get::<LodCutNode>(entity).unwrap();
+        let exit = node.tiers[0].exit_threshold;
+        let mut window = LodWindow::default();
+        window.record(node, exit, false, true);
+        assert!(window.contains(exit, false));
+        assert!(!window.contains(exit.next_up(), false));
+        assert!(!window.contains(exit, true));
+        let preload = node.tiers[0].enter_threshold + node.tiers[0].preload_margin;
+        window.record(node, preload.next_up(), false, true);
+        assert!(!window.contains(preload, false));
+        assert!(window.contains(preload.next_up(), false));
         assert_eq!(
             lifecycle
                 .entry(body, ResourceKind::Material)

@@ -1,18 +1,16 @@
 //! LOD selection is independent of payload readiness. The following system
 //! resolves tier references and fixed renderers into requests for actual meshes.
 use super::*;
+use crate::ecs::{Changed, Or};
 
 #[derive(crate::ecs::query::QueryData)]
 pub(crate) struct Inputs {
-    renderer: Option<Ref<'static, MeshRenderer>>,
-    visibility: Option<Ref<'static, Visibility>>,
-    mode: Option<Ref<'static, AssetLoadMode>>,
-    level: Option<Ref<'static, LevelActivity>>,
-    source: Option<Ref<'static, SourceActivity>>,
-    layers: Option<Ref<'static, DataLayerMembership>>,
-    gameplay: Option<Ref<'static, InstanceMaterialOverrides>>,
-    authored: Option<Ref<'static, AuthoredMaterialOverrides>>,
-    skin: Option<Ref<'static, SkinPose>>,
+    renderer: Option<&'static MeshRenderer>,
+    visibility: Option<&'static Visibility>,
+    mode: Option<&'static AssetLoadMode>,
+    level: Option<&'static LevelActivity>,
+    source: Option<&'static SourceActivity>,
+    layers: Option<&'static DataLayerMembership>,
 }
 
 #[derive(crate::ecs::system::SystemParam)]
@@ -29,29 +27,22 @@ pub(crate) struct Removals<'w, 's> {
     lod: RemovedComponents<'w, 's, LodCutNode>,
 }
 
-fn changed(input: &InputsItem<'_, '_>) -> bool {
-    input
-        .renderer
-        .as_ref()
-        .is_some_and(DetectChanges::is_changed)
-        || input
-            .visibility
-            .as_ref()
-            .is_some_and(DetectChanges::is_changed)
-        || input.mode.as_ref().is_some_and(DetectChanges::is_changed)
-        || input.level.as_ref().is_some_and(DetectChanges::is_changed)
-        || input.source.as_ref().is_some_and(DetectChanges::is_changed)
-        || input.layers.as_ref().is_some_and(DetectChanges::is_changed)
-        || input
-            .gameplay
-            .as_ref()
-            .is_some_and(DetectChanges::is_changed)
-        || input
-            .authored
-            .as_ref()
-            .is_some_and(DetectChanges::is_changed)
-        || input.skin.as_ref().is_some_and(DetectChanges::is_changed)
-}
+// Stream through change ticks once for both renderer kinds. The common case
+// needs no access to the material, skin, layer or renderer payloads.
+pub(crate) type InputChanges = (
+    Or<(With<LodCutNode>, With<MeshRenderer>)>,
+    Or<(
+        Changed<MeshRenderer>,
+        Changed<Visibility>,
+        Changed<AssetLoadMode>,
+        Changed<LevelActivity>,
+        Changed<SourceActivity>,
+        Changed<DataLayerMembership>,
+        Changed<InstanceMaterialOverrides>,
+        Changed<AuthoredMaterialOverrides>,
+        Changed<SkinPose>,
+    )>,
+);
 
 fn invalidation(
     work: &BindingWork,
@@ -60,6 +51,9 @@ fn invalidation(
 ) -> Option<Invalidation> {
     let changes = &work.changed_assets;
     if changes.is_empty() {
+        return None;
+    }
+    if work.only_mesh_changes && cache.is_some_and(|c| !c.meshes.intersects(&work.mesh_changes)) {
         return None;
     }
     // Most moving frames deliver geometry only. A graph has at most one
@@ -115,12 +109,12 @@ fn gates(
             || views.draws(DEFAULT_RENDER_LAYER_MASK, true),
             |mr| views.draws(mr.render_layer_mask, mr.cast_shadow),
         );
-    let mode = input.mode.as_deref().copied().unwrap_or_default();
+    let mode = input.mode.copied().unwrap_or_default();
     (active, display, mode)
 }
 
 fn share_tiers(pool: &mut HashMap<u64, Weak<[LodTierRef]>>, node: &mut Mut<'_, LodCutNode>) {
-    let mut key = DefaultHasher::new();
+    let mut key = FixedHasher.build_hasher();
     for t in node.tiers.iter() {
         t.mesh.hash(&mut key);
         t.materials.hash(&mut key);
@@ -157,11 +151,13 @@ pub(crate) fn select_lod(
     groups: Option<Res<GroupResidencyTable>>,
     mut removed: Removals,
     live: Query<()>,
+    changes: Query<Entity, InputChanges>,
+    inputs: Query<Inputs>,
     mut nodes: Query<(
         Entity,
         &mut LodCutNode,
+        &mut LodWindow,
         Option<Ref<WorldTransform>>,
-        Inputs,
         Option<&CachedBindings>,
         Option<&MeshBinding>,
     )>,
@@ -173,15 +169,22 @@ pub(crate) fn select_lod(
     let replaced = stats.materials_rebuilt != 0 || stats.leases_released != 0;
     *stats = BindingStats::default();
     work.jobs.clear();
-    work.cut_checks.clear();
     work.targets.begin();
     work.removed.clear();
+    // A new index is built from live entities each tick. Even if an entity
+    // slot gets recycled between systems it can only cause an extra refresh.
+    work.changed_inputs.clear();
+    for entity in &changes {
+        work.changed_inputs
+            .grow_and_insert(entity.index_u32() as usize);
+    }
     // Changed<T> alone cannot detect the removal of an override or gate.
     let mut had_removals = false;
     let mut record_removal = |e| {
         had_removals = true;
         if live.contains(e) {
             work.removed.insert(e);
+            work.changed_inputs.grow_and_insert(e.index_u32() as usize);
         }
     };
     removed.renderer.read().for_each(&mut record_removal);
@@ -195,7 +198,13 @@ pub(crate) fn select_lod(
     removed.skin.read().for_each(&mut record_removal);
     removed.lod.read().for_each(&mut record_removal);
     work.detached.owners().for_each(&mut record_removal);
+    // Coalesce retirement during streaming bursts, and sweep the remaining
+    // weak keys once the queue settles. No strong asset ownership is extended.
     if had_removals || replaced {
+        work.retirements += 1;
+    }
+    if work.retirements >= 16 || (work.retirements != 0 && !had_removals && !replaced) {
+        work.retirements = 0;
         work.tier_sets.retain(|_, v| v.strong_count() != 0);
         work.slot_sets.retain(|_, v| v.strong_count() != 0);
         work.graphs.retain(|_, (v, _, _)| v.strong_count() != 0);
@@ -244,6 +253,10 @@ pub(crate) fn select_lod(
         .changed_assets
         .keys()
         .all(|key| key.1 == ResourceKind::Mesh);
+    if work.only_mesh_changes && !work.changed_assets.is_empty() {
+        work.mesh_changes
+            .reset(work.changed_assets.keys().map(|k| k.0));
+    }
     stats.full_refresh = work.refresh;
     work.readiness = readiness;
     let tan_half_fov = view
@@ -255,6 +268,7 @@ pub(crate) fn select_lod(
         });
     let scale = state.map_or(1., |s| s.global_radius_scale.max(0.01));
     let incoming = || sources.0.iter().map(|&(p, s)| (p, s * scale));
+    let source_presence_changed = work.sources.is_empty() != sources.0.is_empty();
     let camera_changed =
         work.tan_half_fov != tan_half_fov || !work.sources.iter().copied().eq(incoming());
     if camera_changed {
@@ -263,36 +277,17 @@ pub(crate) fn select_lod(
         work.tan_half_fov = tan_half_fov;
     }
     let group = |id: u32| groups.as_ref().and_then(|t| t.get(id));
-    // A sibling may close the last hole of a replacement set. Decide whether
-    // the whole cut needs reevaluation before skipping any unchanged members.
     let has_groups = groups.as_ref().is_some_and(|g| !g.states.is_empty());
-    let mut ungrouped_changed = false;
     work.groups_dirty = work.has_groups != has_groups
         || work.detached.groups_changed()
         || (has_groups
             && (camera_changed
                 || work.refresh
-                || groups.as_ref().is_some_and(DetectChanges::is_changed)
-                || nodes
-                    .iter_mut()
-                    .any(|(entity, node, transform, input, cache, binding)| {
-                        stats.lod_scanned += 1;
-                        let changed = node.is_changed()
-                            || changed(&input)
-                            || work.removed.contains(&entity)
-                            || invalidation(work, cache, binding).is_some()
-                            || node.use_live_transform
-                                && transform.as_ref().is_some_and(DetectChanges::is_changed);
-                        let grouped =
-                            node.parent_group_id.is_some() || node.represents_group.is_some();
-                        ungrouped_changed |= changed && !grouped;
-                        changed && grouped
-                    })));
+                || groups.as_ref().is_some_and(DetectChanges::is_changed)));
     work.has_groups = has_groups;
-    if has_groups && !work.groups_dirty && !ungrouped_changed {
-        return;
-    }
-    for (entity, mut node, transform, input, cache, binding) in &mut nodes {
+    let group_inputs_changed = work.groups_dirty;
+    let mut last_parent = None;
+    for (entity, mut node, mut window, transform, cache, binding) in &mut nodes {
         stats.lod_scanned += 1;
         let grouped = node.parent_group_id.is_some() || node.represents_group.is_some();
         // A lease update or cut switch since the previous selection is an
@@ -301,19 +296,17 @@ pub(crate) fn select_lod(
             && work
                 .last_commit
                 .is_none_or(|last| node.last_changed().is_newer_than(last, tick.this_run()));
-        if edited {
+        if edited && (!node.is_added() || !node.leased_lods.is_empty()) {
             work.targets.invalidate();
         }
-        let inputs_dirty = work.refresh
-            || edited
-            || changed(&input)
-            || (!work.removed.is_empty() && work.removed.contains(&entity));
+        let inputs_dirty =
+            work.refresh || edited || work.changed_inputs.contains(entity.index_u32() as usize);
         let change = if inputs_dirty {
             Some(Invalidation::Payload)
         } else {
             invalidation(work, cache, binding)
         };
-        let dirty = (grouped && work.groups_dirty) || change.is_some() || node.is_changed();
+        let dirty = (grouped && group_inputs_changed) || change.is_some() || node.is_changed();
         if !dirty
             && !camera_changed
             && !(node.use_live_transform
@@ -324,9 +317,10 @@ pub(crate) fn select_lod(
         if node.is_added() {
             share_tiers(&mut work.tier_sets, &mut node);
         }
-        stats.lod_selected += 1;
+        work.groups_dirty |= grouped;
         if node.use_live_transform
             && let Some(wt) = transform
+            && (wt.is_changed() || edited)
         {
             let pos = wt.model.w_axis.truncate();
             if node.own_center != pos {
@@ -340,16 +334,39 @@ pub(crate) fn select_lod(
             node.own_center,
             node.own_radius,
         );
+        let parent = node.parent_group_id.and_then(|id| {
+            if let Some((previous, parent)) = last_parent
+                && id == previous
+            {
+                return parent;
+            }
+            let parent = group(id);
+            last_parent = Some((id, parent));
+            parent
+        });
+        let parent_split = parent.is_some_and(|g| g.is_split);
+        let parent_pinned = parent.is_some_and(|g| g.manual_pin_count > 0);
+        let force_entry = parent_pinned || parent_split;
+        if change.is_none()
+            && !node.is_changed()
+            && !source_presence_changed
+            && window.contains(metric_val, force_entry)
+        {
+            stats.lod_reused += 1;
+            continue;
+        }
+        stats.lod_selected += 1;
+        let Ok(input) = inputs.get(entity) else {
+            continue;
+        };
         let (active, visible, load_mode) = gates(&input, views, state);
+        window.record(&node, metric_val, force_entry, visible);
         let wants_lease_any = active
             && match load_mode {
                 AssetLoadMode::AlwaysResident => true,
                 AssetLoadMode::Auto => visible && !work.sources.is_empty(),
                 AssetLoadMode::OnDemand => false,
             };
-        let parent = node.parent_group_id.and_then(group);
-        let parent_split = parent.is_some_and(|g| g.is_split);
-        let parent_pinned = parent.is_some_and(|g| g.manual_pin_count > 0);
         // If the proxy has been evicted, request it on the frame of collapse.
         // The commit stage will keep the fine children visible until it returns.
         let proxy = node.represents_group.and_then(group);
@@ -371,7 +388,7 @@ pub(crate) fn select_lod(
                         ))
         });
         let manual = load_mode == AssetLoadMode::OnDemand && visible && !work.sources.is_empty();
-        let target = select_ideal_lod_tier(&node, metric_val, parent_pinned || parent_split);
+        let target = select_ideal_lod_tier(&node, metric_val, force_entry);
         let target_lod = target
             .filter(|_| wants_lease_any || manual)
             .map(|idx| idx as u8);
@@ -423,19 +440,11 @@ pub(crate) fn select_lod(
             && !rep_wants_reload
             && !proxy.is_some_and(|g| g.self_ready != node.reported_ready_as_proxy)
         {
-            if grouped && work.groups_dirty && visible && cache.is_some() {
-                work.cut_checks.push(CutCheck {
-                    entity,
-                    metric: metric_val,
-                    parent: node.parent_group_id,
-                    proxy: node.represents_group,
-                    displayed: binding.is_some_and(MeshBinding::is_visible),
-                });
-            }
             continue;
         }
         work.targets.before(&node);
         if retarget {
+            stats.lod_switches += usize::from(node.target_lod.is_some() && target_lod.is_some());
             node.target_lod = target_lod;
         }
         let tiers = if same_tiers && change != Some(Invalidation::Payload) {
@@ -463,13 +472,9 @@ pub(crate) fn mesh_demand(
     mut stats: ResMut<BindingStats>,
     state: Option<Res<WorldStreamingState>>,
     nodes: Query<(&LodCutNode, Option<&MeshRenderer>)>,
+    inputs: Query<Inputs>,
     fixed: Query<
-        (
-            Entity,
-            Inputs,
-            Option<&CachedBindings>,
-            Option<&MeshBinding>,
-        ),
+        (Entity, Option<&CachedBindings>, Option<&MeshBinding>),
         (With<MeshRenderer>, Without<LodCutNode>),
     >,
 ) {
@@ -492,11 +497,13 @@ pub(crate) fn mesh_demand(
             });
         }
     }
-    for (entity, input, cache, binding) in &fixed {
+    if !work.refresh && work.changed_assets.is_empty() && work.changed_inputs.is_clear() {
+        stats.mesh_changed = work.jobs.len();
+        return;
+    }
+    for (entity, cache, binding) in &fixed {
         stats.mesh_scanned += 1;
-        let dirty = work.refresh
-            || changed(&input)
-            || (!work.removed.is_empty() && work.removed.contains(&entity));
+        let dirty = work.refresh || work.changed_inputs.contains(entity.index_u32() as usize);
         let tiers = if dirty {
             PreparedTiers::new()
         } else {
@@ -505,6 +512,9 @@ pub(crate) fn mesh_demand(
                 Some(Invalidation::Ready) => cache.map(|c| c.tiers.clone()).unwrap_or_default(),
                 Some(Invalidation::Payload) => PreparedTiers::new(),
             }
+        };
+        let Ok(input) = inputs.get(entity) else {
+            continue;
         };
         let (active, visible, mode) = gates(&input, work.views, state.as_deref());
         let mut desired = SmallVec::<[(u8, u8); 4]>::new();

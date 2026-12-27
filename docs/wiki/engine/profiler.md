@@ -140,9 +140,12 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 
 单测 ECS 时用 `city_hlod_ecs` 记录各阶段耗时，用 `city_hlod_ecs_timings` 单独定位系统开销。两者都调用 [Application::simulate](../../../engine/runtime/application/application.rs)。计时包含相机命令、成品安装、模拟驻留回执、玩法和世界系统、资源请求与回收队列。文件生成、回执模拟器和逐帧检查在计时区间外。测试跳过 UI 绘制列表、渲染场景提取与同步、CPU 绘制帧构造和实际 GPU 工作。完整 CPU 路径保留在 `city_hlod_roam`，Vulkan 绘制单独运行。
 
-`boundary total` 统计 128 帧跨界期间交给资源系统的任务数、实际重建的材质依赖图数和修改的绑定数。结合 `full binding refreshes`、读取次数和移动量判断是否存在重复工作。另用 `city_hlod_progress` 逐帧从固定网格和目标 LOD 租约重建唯一资源集合，与进度系统的总数和成员逐一核对。
+用 `city_hlod_math` 单独测一次距离和四个进入阈值的比较。测试在驻点取已挂载的四档建筑，分别从连续坐标数组和组件引用读取数据，按跨区路线重复取样 1,024 次并核对两组档位和。固定样本只测算术和读取，不含 ECS 查询、滞回、预取、HLOD、资源或绑定工作。
+
+跨区 128 帧的 `boundary LOD` 分别记录扫描数、完整选档数、复用决策数和目标从一个有效档位切到另一个有效档位的次数。首次出现和退出均不计入 `switches`。目标档位可以先变化，显示要等新资源就绪。`boundary total` 另统计交给资源系统的任务数、实际重建的材质依赖图数和修改的绑定数。结合 `full binding refreshes`、读取次数和移动量判断是否存在重复工作。用 `city_hlod_progress` 逐帧从固定网格和目标 LOD 租约重建唯一资源集合，与进度系统的总数和成员逐一核对。
 
 ```powershell
+cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_math --nocapture --test-threads=1
 cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_ecs --nocapture --test-threads=1
 cargo test --release --locked -p falx-runtime --features ecs-monitor --test city_roam -- --ignored --exact city_hlod_ecs_timings --nocapture --test-threads=1
 cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_progress --test-threads=1

@@ -641,10 +641,17 @@ impl World {
         &mut self,
         entity: Entity,
         lifecycle: &mut Option<&mut AssetLifecycleManager>,
+        mut departed: Option<&mut streaming::demand::Departed>,
     ) {
         let mut child_dec = None;
         let mut proxy_clear = None;
-        if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity) {
+        let Ok(mut owner) = self.ecs.get_entity_mut(entity) else {
+            return;
+        };
+        if let Some(mut node) = owner.get_mut::<LodCutNode>() {
+            if let Some(batch) = departed.as_deref_mut() {
+                batch.lod(&node);
+            }
             if let Some(mgr) = lifecycle.as_deref_mut() {
                 for (_, leases) in node.leased_lods.drain(..) {
                     for lease in leases {
@@ -663,7 +670,10 @@ impl World {
                 proxy_clear = node.represents_group;
             }
         }
-        if let Some(mut holder) = self.ecs.get_mut::<EntityAssetLeases>(entity) {
+        if let Some(mut holder) = owner.get_mut::<EntityAssetLeases>() {
+            if let Some(batch) = departed {
+                batch.fixed(&holder);
+            }
             if let Some(mgr) = lifecycle.as_deref_mut() {
                 for lease in holder.leases.drain(..) {
                     mgr.release_lease(lease);
@@ -697,7 +707,7 @@ impl World {
         let entities: Vec<Entity> = self.ecs.query::<Entity>().iter(&self.ecs).collect();
         let mut opt = Some(lifecycle);
         for entity in entities {
-            self.release_entity_residency(entity, &mut opt);
+            self.release_entity_residency(entity, &mut opt, None);
         }
         if let Some(mgr) = opt
             && let Some(mut state) = self.ecs.get_resource_mut::<WorldStreamingState>()
@@ -726,48 +736,61 @@ impl World {
     pub fn unmount_section(
         &mut self,
         section_id: SectionId,
+        lifecycle: Option<&mut AssetLifecycleManager>,
+    ) -> Vec<Entity> {
+        self.unmount_siblings(&[section_id], lifecycle)
+    }
+
+    /// Remove a sorted run of Cells belonging to one placement. Each live
+    /// sibling list, camera list and gameplay membership query is visited once.
+    fn unmount_siblings(
+        &mut self,
+        ids: &[SectionId],
         mut lifecycle: Option<&mut AssetLifecycleManager>,
     ) -> Vec<Entity> {
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
         let mut entities = Vec::new();
         let mut placement = None;
-        if let Some(cell) = self.take_mounted_cell(section_id) {
-            placement = cell.placement;
-            entities.reserve(cell.source_id_to_entity.len());
-            for entity in cell.source_id_to_entity.into_values() {
-                if self
-                    .ecs
-                    .get::<SectionMembership>(entity)
-                    .is_some_and(|m| m.0 == section_id)
-                {
-                    entities.push(entity);
+        let mut indexed = true;
+        for &section_id in ids {
+            if let Some(cell) = self.take_mounted_cell(section_id) {
+                placement = cell.placement;
+                entities.reserve(cell.source_id_to_entity.len());
+                for entity in cell.source_id_to_entity.into_values() {
+                    if self
+                        .ecs
+                        .get::<SectionMembership>(entity)
+                        .is_some_and(|m| m.0 == section_id)
+                    {
+                        entities.push(entity);
+                    }
                 }
+            } else {
+                indexed = false;
             }
+        }
+        if indexed {
             entities.extend(
                 self.ecs
                     .query_filtered::<(Entity, &SectionMembership), crate::ecs::Without<FileEntity>>()
                     .iter(&self.ecs)
-                    .filter(|(_, m)| m.0 == section_id)
+                    .filter(|(_, m)| ids.binary_search(&m.0).is_ok())
                     .map(|(e, _)| e),
             );
         } else {
             // A failed commit has no ActiveCell yet. This also covers the
             // initial persistent file, which is created with the World.
+            entities.clear();
             entities.extend(
                 self.ecs
                     .query::<(Entity, &SectionMembership)>()
                     .iter(&self.ecs)
-                    .filter(|(_, m)| m.0 == section_id)
+                    .filter(|(_, m)| ids.binary_search(&m.0).is_ok())
                     .map(|(e, _)| e),
             );
         }
-        for &e in &entities {
-            if self.ecs.get::<components::LevelSpec>(e).is_some() {
-                self.forget_placement(e, lifecycle.as_deref_mut());
-            }
-            self.release_entity_residency(e, &mut lifecycle);
-        }
         let entity_set: crate::ecs::entity::EntityHashSet = entities.iter().copied().collect();
-        if section_id.is_persistent() {
+        if ids.iter().any(|id| id.is_persistent()) {
             self.source_id_to_entity
                 .retain(|_, e| !entity_set.contains(e));
         }
@@ -801,10 +824,19 @@ impl World {
                 entities.reverse();
             }
         }
+        // Visit receipts in sibling order too, rather than walking the source
+        // map's arbitrary order across all the component tables.
+        let mut departed = streaming::demand::Departed::default();
         for &e in &entities {
-            if self.ecs.contains_entity(e) {
-                self.ecs.despawn(e);
+            if self.ecs.get::<components::LevelSpec>(e).is_some() {
+                self.forget_placement(e, lifecycle.as_deref_mut());
             }
+            self.release_entity_residency(e, &mut lifecycle, Some(&mut departed));
+        }
+        departed.submit(&mut self.ecs);
+        for &e in &entities {
+            // Cascading relationships may have already removed descendants.
+            let _ = self.ecs.try_despawn(e);
         }
         entities
     }
@@ -833,7 +865,7 @@ impl World {
             if self.ecs.get::<components::LevelSpec>(e).is_some() {
                 self.forget_placement(e, lifecycle.as_deref_mut());
             }
-            self.release_entity_residency(e, &mut lifecycle);
+            self.release_entity_residency(e, &mut lifecycle, None);
         }
         let set: std::collections::HashSet<Entity> = collected.iter().copied().collect();
         self.source_id_to_entity.retain(|_, e| !set.contains(e));

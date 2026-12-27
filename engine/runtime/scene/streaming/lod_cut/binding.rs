@@ -89,32 +89,36 @@ impl PreparedMesh {
             })
     }
 
-    /// GPU residency can change independently of the cached dependency graph.
-    /// Avoid an additional CPU lookup for every asset on already-ready tiers.
+    /// Check each dependency once. A CPU delivery satisfies material demand
+    /// immediately, but cannot implicitly complete a mesh or texture upload.
     fn ready_or_refresh(
         &self,
         priority: u8,
         store: &AssetStore,
         lifecycle: &mut AssetLifecycleManager,
     ) -> bool {
-        if self.ready(lifecycle) {
-            return true;
-        }
+        let mut ready = !self.mesh.is_nil();
         for &(uid, kind) in &self.assets {
-            if lifecycle.is_cpu_or_gpu_ready(uid, kind) {
+            if uid.is_nil() || crate::fileloader::uid::builtin_uids::is_builtin(uid) {
                 continue;
             }
-            if let Some(version) = store.resident_version(kind, uid) {
+            if let Some(entry) = lifecycle.entry(uid, kind)
+                && entry.state.is_cpu_ready()
+            {
+                ready &= kind == ResourceKind::Material || entry.state.is_gpu_ready();
+            } else if let Some(version) = store.resident_version(kind, uid) {
                 lifecycle.on_cpu_ready(uid, kind, version, store.cpu_bytes_of(kind, uid));
+                ready &= kind == ResourceKind::Material;
             } else {
                 lifecycle.request_reload(uid, kind, priority);
+                ready = false;
             }
         }
-        self.ready(lifecycle)
+        ready
     }
 }
 
-fn hash_slots(slots: &[MaterialOverride], key: &mut DefaultHasher) {
+fn hash_slots(slots: &[MaterialOverride], key: &mut DefaultHasher<'_>) {
     slots.len().hash(key);
     for item in slots {
         item.slot.hash(key);
@@ -127,7 +131,7 @@ fn share_slots(
     pool: &mut HashMap<u64, Weak<[MaterialOverride]>>,
     slots: &mut Mut<AuthoredMaterialOverrides>,
 ) {
-    let mut key = DefaultHasher::new();
+    let mut key = FixedHasher.build_hasher();
     hash_slots(&slots.0, &mut key);
     let key = key.finish();
     if let Some(existing) = pool.get(&key).and_then(Weak::upgrade)
@@ -158,7 +162,7 @@ impl MaterialPool<'_> {
         lightmap: Option<Lightmap>,
         stats: &mut BindingStats,
     ) -> Arc<PreparedMesh> {
-        let mut key = DefaultHasher::new();
+        let mut key = FixedHasher.build_hasher();
         mesh.hash(&mut key);
         positional.hash(&mut key);
         if let Some(lm) = lightmap {
@@ -277,10 +281,14 @@ fn sync_tier_leases(
     store: &AssetStore,
     lifecycle: &mut AssetLifecycleManager,
     stats: &mut BindingStats,
-) -> Option<bool> {
+) -> (Option<bool>, Option<bool>) {
     let mut target_ready = None;
+    let mut entry_ready = None;
     for ((i, prepared), &(_, priority)) in resolved.iter().zip(desired) {
         let ready = prepared.ready_or_refresh(priority, store, lifecycle);
+        if *i == node.entry_lod {
+            entry_ready = Some(ready);
+        }
         if target == Some(*i as usize) {
             target_ready = Some(ready);
         }
@@ -302,7 +310,7 @@ fn sync_tier_leases(
             .iter()
             .all(|(idx, leases)| leases_match(leases, keys(*idx), retained(*idx)))
     {
-        return target_ready;
+        return (target_ready, entry_ready);
     }
 
     // Acquire before releasing so a shared dependency never drops to zero.
@@ -328,7 +336,7 @@ fn sync_tier_leases(
         trim_leases(leases, keys(*idx), retained(*idx), lifecycle, stats);
         !leases.is_empty()
     });
-    target_ready
+    (target_ready, entry_ready)
 }
 
 fn report_ready(node: &mut Mut<LodCutNode>, groups: &mut GroupResidencyTable, ready: bool) {
@@ -437,9 +445,11 @@ pub(crate) fn material_demand(
             let graph = pool.resolve(&input, mesh, positional, idx, lightmap, stats);
             job.tiers.push((idx, graph));
         }
+        let previous = previous.and_then(|p| p.0.as_deref());
         let add_cache = cache.is_none() && !job.tiers.is_empty();
         let create_cache = || CachedBindings {
             tiers: job.tiers.clone(),
+            meshes: MeshKeys::new(&job.tiers, previous),
         };
         if let Some(mut cache) = cache {
             if job.tiers.is_empty() {
@@ -452,9 +462,9 @@ pub(crate) fn material_demand(
                     .all(|((i, p), (j, q))| i == j && Arc::ptr_eq(p, q))
             {
                 cache.tiers.clone_from(&job.tiers);
+                cache.meshes = MeshKeys::new(&job.tiers, previous);
             }
         }
-        let previous = previous.and_then(|p| p.0.as_deref());
         if let Some(node) = node.as_mut() {
             let target = node.target_lod.map(usize::from);
             let leased = if job.manual {
@@ -462,7 +472,7 @@ pub(crate) fn material_demand(
             } else {
                 job.tiers.as_slice()
             };
-            let ready = sync_tier_leases(
+            let (ready, entry_ready) = sync_tier_leases(
                 node,
                 &job.desired,
                 leased,
@@ -477,10 +487,13 @@ pub(crate) fn material_demand(
             if (node.represents_group.is_some() || node.parent_group_id.is_some())
                 && let Some(groups) = groups.as_mut()
             {
-                let ready = job
-                    .tiers
-                    .iter()
-                    .any(|(idx, p)| *idx == node.entry_lod && p.ready(lifecycle));
+                let ready = entry_ready.unwrap_or_else(|| {
+                    job.manual
+                        && job
+                            .tiers
+                            .iter()
+                            .any(|(idx, p)| *idx == node.entry_lod && p.ready(lifecycle))
+                });
                 if (node.parent_group_id.is_some() && node.reported_ready_as_child != ready)
                     || node.represents_group.is_some_and(|id| {
                         node.reported_ready_as_proxy != ready

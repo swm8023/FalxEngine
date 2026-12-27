@@ -584,16 +584,33 @@ impl CellAsset {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.validate_and_prepare(|_| {})
+        self.validate_and_prepare(false, |_| {})
     }
 
-    pub(crate) fn validate_and_prepare(&self, prepared: impl FnMut(PreparedRecord)) -> Result<()> {
+    pub(crate) fn prepare_mount(&self, validated: bool) -> Result<Vec<PreparedRecord>> {
+        ensure(
+            self.entities.len() <= MAX_SCENE_ENTITIES,
+            "too many Cell entities",
+        )?;
+        if validated {
+            return PreparedRecord::project_rows(&self.entities, true).collect();
+        }
+        let mut prepared = Vec::with_capacity(self.entities.len());
+        self.validate_and_prepare(true, |row| prepared.push(row))?;
+        Ok(prepared)
+    }
+
+    fn validate_and_prepare(
+        &self,
+        parallel: bool,
+        prepared: impl FnMut(PreparedRecord),
+    ) -> Result<()> {
         ensure(
             self.entities.len() <= MAX_SCENE_ENTITIES,
             "too many Cell entities",
         )?;
         ensure(self.local_offset.valid(), "invalid Cell local_offset")?;
-        validate_scene_entities(&self.entities, prepared)?;
+        validate_scene_entities(&self.entities, parallel, prepared)?;
         for entry in &self.asset_summary {
             ensure(
                 !entry.uid.is_nil(),

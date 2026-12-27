@@ -563,6 +563,7 @@ struct CellDecision {
     unload: bool,
     pinned: bool,
     proxy: bool,
+    queue_distance: f32,
 }
 
 #[derive(Default)]
@@ -619,11 +620,18 @@ pub(crate) fn evaluate_cells(world: &mut World) {
     }
     if !work.split_groups.is_empty() {
         let members = work.members.get_or_insert_with(|| world.ecs.query());
+        // Rows of the same Cell usually refer to the same parent. A repeated
+        // pair cannot add a new hold, even when groups span multiple Cells.
+        let mut previous = None;
         for (sec, node) in members.iter(&world.ecs) {
-            if node
-                .parent_group_id
-                .is_some_and(|g| work.split_groups.contains(&g))
-            {
+            let Some(parent) = node.parent_group_id else {
+                continue;
+            };
+            if previous == Some((sec.0, parent)) {
+                continue;
+            }
+            previous = Some((sec.0, parent));
+            if work.split_groups.contains(&parent) {
                 work.held_by_split.insert(sec.0);
             }
         }
@@ -654,6 +662,17 @@ pub(crate) fn evaluate_cells(world: &mut World) {
         part.active = active;
     }
     work.candidates.clear();
+    // A delayed file will need time for geometry and GPU residency after
+    // commit. Break equal-age ties two ticks ahead for a single moving source.
+    // Never use this prediction to request, cancel or evict a file.
+    let prediction = match (work.sources.as_slice(), sources.as_slice()) {
+        ([(old, a)], [(new, b)]) if old != new && a == b && work.scale == scale => {
+            let now = Vec3::from_array(*new);
+            let ahead = (now - Vec3::from_array(*old)) * 2.;
+            Some((now + ahead, ahead.length(), (b * scale).max(0.01)))
+        }
+        _ => None,
+    };
     if dirty {
         work.scale = scale;
         work.load_all = state.load_all_override;
@@ -728,6 +747,19 @@ pub(crate) fn evaluate_cells(world: &mut World) {
                 || (!work.load_all
                     && (!layer || (!cell.desc.always_loaded && dist > cell.desc.unload_range))));
         if cell.status != CellStatus::Unloaded || load {
+            let mut queue_distance = dist;
+            if !pinned
+                && !proxy
+                && !unload
+                && cell.waiting_frames > 0
+                && let Some((point, lead, radius)) = prediction
+                && lead < cell.desc.load_range * radius
+            {
+                let projected = part.inverse.transform_point3(point);
+                queue_distance =
+                    cell.desc.distance_to_point(projected.to_array(), cell.axes) / radius;
+                state.mount_stats.distance_tests += 1;
+            }
             work.decisions.push(CellDecision {
                 id,
                 active,
@@ -735,6 +767,7 @@ pub(crate) fn evaluate_cells(world: &mut World) {
                 unload,
                 pinned,
                 proxy,
+                queue_distance,
             });
         }
     }
@@ -830,7 +863,7 @@ pub(crate) fn commit_cells(
                         pinned: intent.pinned,
                         proxy: intent.proxy,
                         waiting_frames: cell.waiting_frames,
-                        distance: cell.last_distance,
+                        distance: intent.queue_distance,
                     });
                 } else if first {
                     output.sections_to_request.push((id, uid));
@@ -899,16 +932,31 @@ pub(crate) fn commit_cells(
         state.oldest_cell_wait = oldest_wait;
     }
 
-    for id in work.unload.drain(..) {
-        // Removing a Level may already have removed a nested Cell.
-        if world
-            .streaming_state()
-            .is_some_and(|s| s.section_to_box_index.contains_key(&id))
-        {
-            world.unmount_section(id, Some(lifecycle));
-            output.sections_unmounted.push(id);
-        }
+    let mut pending = work.unload.as_slice();
+    while let Some(&first) = pending.first() {
+        // Consecutive IDs come from the sorted candidate set. Recheck the
+        // placement at every run because an earlier Level may have closed it.
+        let state = world.ecs.resource::<WorldStreamingState>();
+        let owner = |id: &SectionId| {
+            state
+                .section_to_box_index
+                .get(id)
+                .map(|&i| state.boxes[i].placement)
+        };
+        let Some(placement) = owner(&first) else {
+            pending = &pending[1..];
+            continue;
+        };
+        let count = pending
+            .iter()
+            .take_while(|id| owner(id) == Some(placement))
+            .count();
+        let (batch, rest) = pending.split_at(count);
+        world.unmount_siblings(batch, Some(lifecycle));
+        output.sections_unmounted.extend_from_slice(batch);
+        pending = rest;
     }
+    work.unload.clear();
     if world
         .group_residency()
         .is_some_and(|g| !g.states.is_empty())

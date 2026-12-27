@@ -13,6 +13,7 @@ pub use types::{
 
 use crate::fileloader::uid::{AssetUid, ResourceKind, builtin_uids};
 use crate::foundation::collections::{HashMap as IdMap, HashSet as IdSet};
+use slotmap::{DefaultKey, Key, KeyData, SlotMap};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 struct LeaseOwner {
@@ -32,9 +33,10 @@ pub const DEFAULT_GPU_RETIRE_FRAMES: u64 = 3;
 pub struct AssetLifecycleManager {
     pub budget: AssetBudgetConfig,
     entries: IdMap<(AssetUid, ResourceKind), AssetLifecycleEntry>,
-    active_leases: IdMap<u64, LeaseOwner>,
+    // Dense recycled slots keep mass Cell teardown off the hash table. The
+    // generation in each receipt makes releasing an old copy a no-op.
+    active_leases: SlotMap<DefaultKey, LeaseOwner>,
     groups: HashMap<String, ActiveAssetGroup>,
-    next_lease_id: u64,
     next_ticket: u64,
     material_revision: u64,
     readiness_revision: u64,
@@ -160,24 +162,23 @@ impl AssetLifecycleManager {
         required: bool,
         gpu: bool,
     ) -> AssetLease {
-        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
-        let lease_id = self.next_lease_id;
+        let key = if uid.is_nil() {
+            DefaultKey::null()
+        } else {
+            self.active_leases.insert(LeaseOwner {
+                key: (uid, kind),
+                gpu,
+                required,
+            })
+        };
         let lease = AssetLease {
-            lease_id,
+            lease_id: key.data().as_ffi(),
             uid,
             kind,
         };
         if uid.is_nil() {
             return lease;
         }
-        self.active_leases.insert(
-            lease_id,
-            LeaseOwner {
-                key: (uid, kind),
-                gpu,
-                required,
-            },
-        );
         let now = self.current_frame;
         let is_builtin = builtin_uids::is_builtin(uid);
         if kind == ResourceKind::Material && self.entry(uid, kind).is_none_or(|e| e.ref_count == 0)
@@ -297,7 +298,9 @@ impl AssetLifecycleManager {
             key: (uid, kind),
             gpu,
             required,
-        }) = self.active_leases.remove(&lease.lease_id)
+        }) = self
+            .active_leases
+            .remove(KeyData::from_ffi(lease.lease_id).into())
         else {
             return;
         };
@@ -310,7 +313,7 @@ impl AssetLifecycleManager {
             self.material_revision = self.material_revision.wrapping_add(1);
         }
         entry.gpu_refs -= u32::from(gpu);
-        if entry.gpu_refs == 0 && entry.pin_count == 0 {
+        if gpu && entry.gpu_refs == 0 && entry.pin_count == 0 {
             self.upload_candidates.remove(&(uid, kind));
         }
         entry.required_refs -= u32::from(required);
@@ -432,7 +435,7 @@ impl AssetLifecycleManager {
                 }
                 let gpu = self
                     .active_leases
-                    .get(&lease.lease_id)
+                    .get(KeyData::from_ffi(lease.lease_id).into())
                     .is_some_and(|l| l.gpu);
                 if entry.state.is_gpu_ready() || (!gpu && entry.state.is_cpu_ready()) {
                     out.gpu_ready += 1;
@@ -1102,6 +1105,27 @@ mod tests {
         assert_eq!(json, format!("\"{}\"", uid.to_canonical()));
         let decoded: SoftAssetRef<MeshAsset> = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, soft);
+    }
+
+    #[test]
+    fn stale_and_empty_receipts_cannot_release_reused_slots() {
+        let mut mgr = AssetLifecycleManager::default();
+        let a = AssetUid::deterministic("test", "recycled-geometry");
+        let kind = ResourceKind::Mesh;
+        let first = mgr.acquire_cpu_lease(a, kind, 1, false);
+        mgr.release_lease(first);
+        let second = mgr.acquire_lease(a, kind, 1, true);
+        let empty = mgr.acquire_lease(AssetUid::NIL, kind, 1, true);
+        mgr.release_lease(first);
+        mgr.release_lease(empty);
+        assert_ne!(first.lease_id, second.lease_id);
+        let entry = mgr.entry(a, kind).unwrap();
+        assert_eq!(
+            (entry.ref_count, entry.gpu_refs, entry.required_refs),
+            (1, 1, 1)
+        );
+        mgr.release_lease(second);
+        assert_eq!(mgr.stats().active_leases, 0);
     }
 
     #[test]
