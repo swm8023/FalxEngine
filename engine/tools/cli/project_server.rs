@@ -8,7 +8,7 @@ use falx_build::{
         COOKER_VERSION, CacheIndex, CacheIndexEntry, cache_index_rel_path, cook_builtin,
         cook_record_uncached, cooked_cache_rel_path, encode_fcook_storage, record_rule_hash,
     },
-    ibl::irradiance_path,
+    ibl::companion_paths,
     import_gltf::import_gltf,
     import_texture::{decode_hdr_rgba32f, downsample_rgba8},
     meta::{AssetMeta, CookPlatform, MetaKind, TEXTURE_SETTINGS_PATH, TextureSettings},
@@ -1307,7 +1307,10 @@ impl ProjectServer {
         record: &AssetRecord,
         destination: Option<&str>,
     ) -> std::result::Result<ProjectState, HttpResponse> {
-        let paths = |hdr: &str| [hdr.to_owned(), format!("{hdr}.meta"), irradiance_path(hdr)];
+        let paths = |hdr: &str| {
+            let [grid, reflections] = companion_paths(hdr);
+            [hdr.to_owned(), format!("{hdr}.meta"), grid, reflections]
+        };
         let target = destination.map(paths);
         if let Some(hdr) = destination {
             if !hdr.to_ascii_lowercase().ends_with(".hdr") {
@@ -1319,22 +1322,22 @@ impl ProjectServer {
         }
         let mut files = Vec::new();
         for (i, path) in paths(&record.source_file).into_iter().enumerate() {
-            if i == 2 && !self.store.exists(&path) {
+            if i >= 2 && !self.store.exists(&path) {
                 continue;
             }
             let bytes = self.store.read_file(&path).map_err(|e| HttpResponse::text(500, e.0))?;
-            files.push((path, bytes));
+            files.push((i, path, bytes));
         }
         let mut written = 0;
         let mut removed = 0;
         let attempt = (|| -> Result<ProjectState> {
             if let Some(to) = &target {
-                for (path, (_, bytes)) in to.iter().zip(&files) {
-                    self.store.write_file_atomic(path, bytes)?;
+                for (i, _, bytes) in &files {
+                    self.store.write_file_atomic(&to[*i], bytes)?;
                     written += 1;
                 }
             }
-            for (path, _) in &files {
+            for (_, path, _) in &files {
                 self.store.remove_file(path)?;
                 removed += 1;
             }
@@ -1347,12 +1350,12 @@ impl ProjectServer {
         attempt.map_err(|error| {
             // Preserve destination copies if a damaged disk prevents recovery.
             let rollback = (|| -> Result<()> {
-                for (path, bytes) in &files[..removed] {
+                for (_, path, bytes) in &files[..removed] {
                     self.store.write_file_atomic(path, bytes)?;
                 }
                 if let Some(to) = &target {
-                    for path in &to[..written] {
-                        self.store.remove_file(path)?;
+                    for (i, _, _) in &files[..written] {
+                        self.store.remove_file(&to[*i])?;
                     }
                 }
                 Ok(())
@@ -2701,16 +2704,19 @@ mod tests {
     }
 
     #[test]
-    fn irradiance_companion_follows_ibl_edits_and_never_overwrites_another_grid() {
+    fn irradiance_and_local_reflection_companions_follow_ibl_edits_without_overwrites() {
         use falx_editor::asset_ops::{delete_asset, move_or_rename_asset};
         const HDR: &str = "assets/env/sky.hdr";
         const GRID: &str = "assets/env/sky.hdr.irradiance.bin";
         const NEW_HDR: &str = "assets/env/moved.hdr";
         const NEW_GRID: &str = "assets/env/moved.hdr.irradiance.bin";
+        const SPEC: &str = "assets/env/sky.hdr.reflections.bin";
+        const NEW_SPEC: &str = "assets/env/moved.hdr.reflections.bin";
         let hdr = falx_build::ibl::generate_studio_hdr(8, 4);
         let mut project = DirectoryProject::new("irradiance");
         project.set_file(HDR.into(), hdr.clone());
         project.set_file(GRID.into(), b"probes".to_vec());
+        project.set_file(SPEC.into(), b"local".to_vec());
         project.set_file(NEW_GRID.into(), b"unrelated".to_vec());
         project.rescan().unwrap();
         let uid = project.registry.resolve_path("/assets/env/sky").unwrap();
@@ -2723,13 +2729,17 @@ mod tests {
         move_or_rename_asset(&mut project, uid, NEW_HDR).unwrap();
         assert!(!project.files.contains_key(GRID));
         assert_eq!(project.files[NEW_GRID], b"probes");
+        assert_eq!(project.files[NEW_SPEC], b"local");
+        assert!(!project.files.contains_key(SPEC));
         delete_asset(&mut project, uid, false).unwrap();
         assert!(!project.files.contains_key(NEW_GRID));
+        assert!(!project.files.contains_key(NEW_SPEC));
 
         let dir = create_temp_project("irradiance");
         let store = DiskWorkspaceStore::new(&dir).unwrap();
         store.write_file_atomic(HDR, &hdr).unwrap();
         store.write_file_atomic(GRID, b"probes").unwrap();
+        store.write_file_atomic(SPEC, b"local").unwrap();
         store.write_file_atomic(NEW_GRID, b"unrelated").unwrap();
         let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), false).unwrap();
         let body = serde_json::to_vec(&serde_json::json!({
@@ -2740,7 +2750,7 @@ mod tests {
         assert_eq!(store.read_file(GRID).unwrap(), b"probes");
         store.remove_file(NEW_GRID).unwrap();
         // An existing PNG with the same package path fails the post-move
-        // scan. All three original files must still be available afterwards.
+        // scan. All original files must still be available afterwards.
         let conflicting = serde_json::to_vec(&serde_json::json!({
             "uid": uid.to_canonical(), "new_path": "assets/textures/brick_albedo.hdr"
         })).unwrap();
@@ -2749,12 +2759,21 @@ mod tests {
         assert_eq!(store.read_file(GRID).unwrap(), b"probes");
         assert!(store.exists("assets/env/sky.hdr.meta"));
         assert!(!store.exists("assets/textures/brick_albedo.hdr.irradiance.bin"));
+        assert_eq!(store.read_file(SPEC).unwrap(), b"local");
+        assert!(!store.exists("assets/textures/brick_albedo.hdr.reflections.bin"));
+        store.write_file_atomic(NEW_SPEC, b"unrelated").unwrap();
+        assert_eq!(srv.api_move_asset(&body).status, 409);
+        store.remove_file(NEW_SPEC).unwrap();
+        // Reflection-only IBLs must not be moved into the absent grid slot.
+        store.remove_file(GRID).unwrap();
         assert_eq!(srv.api_move_asset(&body).status, 200);
         assert!(!store.exists(GRID));
-        assert_eq!(store.read_file(NEW_GRID).unwrap(), b"probes");
+        assert!(!store.exists(NEW_GRID));
+        assert_eq!(store.read_file(NEW_SPEC).unwrap(), b"local");
         assert_eq!(srv.api_delete_asset(&body).status, 200);
         assert!(!store.exists(NEW_HDR));
         assert!(!store.exists(NEW_GRID));
+        assert!(!store.exists(NEW_SPEC));
         fs::remove_dir_all(dir).unwrap();
     }
 

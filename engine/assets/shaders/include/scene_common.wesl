@@ -35,8 +35,8 @@ public struct View {
     env_params: vec4<f32>,
     lights: array<PunctualLight, 32>,
     probe_position: vec4<f32>,
-    probe_min: vec4<f32>,
-    probe_max: vec4<f32>,
+    probe_min: vec4<f32>, // w: local reflection atlas offset in vec4s (zero when absent)
+    probe_max: vec4<f32>, // w: blend from primary to alternate baked lighting
     areas: array<vec4<f32>, 32>, // rect: half-axes, cube: tile size, near, scale, bias
     reflection: vec4<f32>, // near, far, ray length, valid SSR strength
     planar_plane: vec4<f32>, // capture pass clip plane (or zero in primary view)
@@ -72,6 +72,10 @@ public struct UserGlobals {
 //   bit 0     = prev_transform_valid
 //   bit 1     = standard_vertex_path
 //   bit 2     = receive_shadow
+//   bit 3     = fully covered transmission (OPAQUE or surviving MASK)
+//   bit 4     = blend transmission over the attachment without a snapshot
+//   bit 5     = retain earlier transparent draws over the opaque snapshot
+//   bit 6     = two side-by-side lightmap states with a shared UV transform and scale
 //   bits 15:8 = planar_receiver_index (0 = none, 1..=8 = view.planar_receivers[idx - 1])
 public struct Object {
     model_rows: array<vec4<f32>, 3>,

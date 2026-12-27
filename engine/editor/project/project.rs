@@ -610,7 +610,8 @@ impl DirectoryProject {
             .filter(|r| {
                 !r.is_builtin && r.kind != ResourceKind::Material
                     && !(r.kind == ResourceKind::Ibl
-                        && self.files.contains_key(&falx_build::ibl::irradiance_path(&r.source_file)))
+                        && falx_build::ibl::companion_paths(&r.source_file)
+                            .iter().any(|p| self.files.contains_key(p)))
             })
             .map(|r| (r.source_file.as_str(), &r.source_hash))
             .collect();

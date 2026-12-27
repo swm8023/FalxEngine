@@ -13,7 +13,10 @@ test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back"
     fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let x = array<f32, 4>(0.5, 0.125, -0.1, 0.5)[id.x];
         let n = normalize(vec3<f32>(1.0, select(0.0, 1.0, id.x == 3u), 0.0));
-        let s = sample_irradiance_volume(vec3<f32>(x, 0.5, 0.5), n, n);
+        // Test both temporal directions, with and without a reflection tail.
+        let blend = array<f32, 4>(1.0, 0.5, 0.25, 0.0)[id.x];
+        let atlas = select(0u, 99u, arrayLength(&irradiance_volume) == 100u);
+        let s = sample_irradiance_volume(vec3<f32>(x, 0.5, 0.5), n, n, atlas, blend);
         values[id.x * 2u] = vec4<f32>(s.front, s.confidence);
         values[id.x * 2u + 1u] = vec4<f32>(s.back, 0.0);
     }
@@ -44,6 +47,11 @@ test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back"
             grid.push(r, 1 + y, .5 + z, mode === "invalid" ? 0 : wall ? .2 : 2);
           }
         }
+        if (mode.startsWith("dual")) {
+          grid.push(...grid.slice(12).map((v, i) => i % 4 === 3 ? v : v * .25));
+          if (mode === "dualAtlas") grid.push(0, 0, 0, 0);
+          if (mode === "dualShort") grid.length -= 4;
+        }
         const bytes = new Float32Array(grid);
         const probes = device.createBuffer({ size: bytes.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(probes, 0, bytes);
@@ -65,7 +73,9 @@ test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back"
         return values;
       }
       const results = {};
-      for (const mode of ["open", "wall", "invalid", "legacy"]) results[mode] = await run(mode);
+      for (const mode of ["open", "wall", "invalid", "legacy", "dual", "dualAtlas", "dualShort"]) {
+        results[mode] = await run(mode);
+      }
       const error = await device.popErrorScope();
       device.destroy();
       if (error) throw Error(error.message);
@@ -80,6 +90,12 @@ test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back"
     close(result.wall[4], 1);
     close(result.wall[3], 1);
     for (const value of [...result.invalid, ...result.legacy]) close(value, 0);
+    for (const [i, v] of result.open.entries()) {
+      const factor = i % 4 === 3 ? 1 : [.25, .625, .8125, 1][Math.floor(i / 8)];
+      close(result.dual[i], v * factor);
+      close(result.dualAtlas[i], v * factor);
+      close(result.dualShort[i], v);
+    }
   } finally {
     await browser.close();
   }

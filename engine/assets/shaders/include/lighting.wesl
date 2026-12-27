@@ -5,6 +5,7 @@
 
 import super::scene_common::{view, View, PunctualLight, Object, object_planar_receiver};
 import super::irradiance_volume::{VolumeLighting, sample_irradiance_volume};
+import super::reflection_probes::{LocalReflections, choose_reflections, local_radiance};
 import super::shading::{
     ShadingParams, AoState, unit_vector, fresnel_schlick_roughness, coat_fresnel,
     fabric_brdf, evaluate_direct_brdf, scalar_specular_occlusion,
@@ -114,25 +115,40 @@ fn local_shadow(
 ) -> f32 {
     let size = page.x;
     let near = page.y;
-    let half_size = 0.5 * size * page.z;
-    let side = abs(to_light);
-    let major = max(side.x, max(side.y, side.z));
-    if (major <= near) {
+    // The CPU selects the projection once. A negative scale denotes one cone
+    // page. Point lights and wide spots retain the +X,-X,+Y,-Y,+Z,-Z layout.
+    let half_size = 0.5 * size * abs(page.z);
+    var tile = u32(light.color_intensity.w) - 1u;
+    var front = vec3<f32>(0.0);
+    var up = vec3<f32>(0.0, 1.0, 0.0);
+    var right = vec3<f32>(0.0);
+    if (page.z < 0.0) {
+        // Match look_at_rh, including its re-orthogonalized up vector.
+        front = normalize(light.dir_range.xyz);
+        let hint = select(up, vec3<f32>(0.0, 0.0, 1.0), abs(light.dir_range.y) > 0.98);
+        right = normalize(cross(front, hint));
+        up = cross(right, front);
+    } else {
+        let side = abs(to_light);
+        let axis = select(select(2u, 1u, side.y >= side.z), 0u, side.x >= max(side.y, side.z));
+        let sign_axis = select(1.0, -1.0, to_light[axis] > 0.0);
+        front[axis] = sign_axis;
+        up = select(up, vec3<f32>(0.0, 0.0, 1.0), axis == 1u);
+        right = cross(front, up);
+        tile += 2u * axis + select(0u, 1u, sign_axis < 0.0);
+    }
+    let axial = -dot(front, to_light);
+    if (axial <= near) {
         return 1.0;
     }
-    let axis = select(select(2u, 1u, side.y >= side.z), 0u, side.x >= max(side.y, side.z));
-    let sign_axis = select(1.0, -1.0, to_light[axis] > 0.0);
-    var front = vec3<f32>(0.0);
-    front[axis] = sign_axis;
-    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), axis == 1u);
-    let right = cross(front, up);
-    let tile = u32(light.color_intensity.w) - 1u + 2u * axis + select(0u, 1u, sign_axis < 0.0);
     let dims = vec2<f32>(textureDimensions(shadow_map));
     let columns = u32(dims.x) / u32(size);
     let origin = vec2<f32>(f32(tile % columns), f32(tile / columns)) * size + vec2<f32>(0.0, dims.x);
+    let lo = origin + 0.5;
+    let hi = origin + size - 0.5;
     let n = select(-normal, normal, dot(to_light, normal) > 0.0);
-    let nl = dot(n, to_light) * inverseSqrt(dot(to_light, to_light));
-    let texel = major / half_size;
+    let nl = min(1.0, dot(n, to_light) * inverseSqrt(dot(to_light, to_light)));
+    let texel = axial / half_size;
     let point = -to_light + n * texel * sqrt(max(0.0, 1.0 - nl * nl));
     let a = max(dot(point, front), near);
     let uv = origin + 0.5 * size + vec2<f32>(dot(right, point), -dot(up, point)) * (half_size / a);
@@ -152,10 +168,13 @@ fn local_shadow(
         var blocker = vec2<f32>(0.0);
         for (var i = 0; i < 12; i++) {
             let r = f32(i) / 12.0;
-            let p = vec2<i32>(uv + dir * (r * r * search));
+            // Spread the cone's samples along the whole radius so that a
+            // moving penumbra keeps finding blockers away from the center.
+            let radius = select(r * r, r, page.z < 0.0) * search;
+            let p = vec2<i32>(clamp(uv + dir * radius, lo, hi));
             let delta = vec2<f32>(p) + 0.5 - uv;
             let d = textureLoad(shadow_map, p, 0);
-            let penumbra = emitter * ((z + dot(slope, delta) - d) * a / nz);
+            let penumbra = emitter * ((min(1.0, z + dot(slope, delta)) - d) * a / nz);
             let w = smoothstep(0.0, 0.55, penumbra)
                 * (1.0 - smoothstep(penumbra + 0.5, penumbra + 1.8, length(delta)))
                 / max(1.0, penumbra);
@@ -168,8 +187,9 @@ fn local_shadow(
     var visible = 0.0;
     for (var i = 0; i < taps; i++) {
         let delta = dir * width * sqrt((f32(i) + 0.5) / f32(taps));
-        let q = clamp(uv + delta, origin + 0.5, origin + size - 0.5);
-        visible += textureSampleCompareLevel(shadow_map, shadow_sampler, q / dims, z + dot(slope, q - uv));
+        let q = clamp(uv + delta, lo, hi);
+        let receiver = clamp(z + dot(slope, q - uv), 0.0, 1.0);
+        visible += textureSampleCompareLevel(shadow_map, shadow_sampler, q / dims, receiver);
         dir = turn * dir;
     }
     return visible / f32(taps);
@@ -867,11 +887,20 @@ public fn shade_full_surface(
     let prefiltered = textureSampleLevel(prefilter_map, ibl_sampler, r_dir, sp.roughness * view.env_params.x).rgb;
     let probe_gain = view.ibl_ambient.w * view.env_params.z * inside;
     let under_hit = hit.w * (1.0 - 0.85 * smoothstep(0.04, 0.41, sp.roughness - ray_roughness) * (1.0 - mirror.sample_color.w));
+    // Captures already contain the scene's World strength. They replace
+    // only the specular fallback, leaving direct light and SSR/planar hits
+    // untouched. Reuse the selected boxes for the base, coat and silk lobes.
+    var local: LocalReflections;
+    var spec_env = prefiltered * probe_gain;
+    if (view.probe_min.w > 0.0 && under_hit < 1.0) {
+        local = choose_reflections(u32(view.probe_min.w), world, view.probe_max.w);
+        spec_env = local_radiance(local, world, r_refl, sp.roughness, spec_env);
+    }
     let static_ao = min(occlusion, horizon);
     let base_screen_so = screen_specular_occlusion(ao, r_refl, n_dot_v, sp.roughness);
     let base_so = min(scalar_specular_occlusion(n_dot_v, static_ao, sp.roughness), base_screen_so);
     let base_hit_so = mix(min(occlusion, mix(visibility, base_screen_so, 0.5)), visibility, mirror.sample_color.w);
-    let ibl_spec = mix(prefiltered * probe_gain * min(horizon, base_so), hit.rgb * base_hit_so, under_hit) * single;
+    let ibl_spec = mix(spec_env * min(horizon, base_so), hit.rgb * base_hit_so, under_hit) * single;
     let response = sp.base_color * k_d + multiple;
 
     var indirect: vec3<f32>;
@@ -880,14 +909,14 @@ public fn shade_full_surface(
         if (deferred_additive) {
             indirect = ibl_spec;
         } else {
-            let diffuse = baked_rgb * baked_rgb * baked_scale * response;
+            let diffuse = baked_rgb * baked_scale * response;
             indirect = diffuse * mix(1.0, visibility, 0.32) + ibl_spec;
         }
     } else {
         let irradiance = textureSampleLevel(irradiance_map, ibl_sampler, sp.n, 0.0).rgb;
         let ibl_diff = irradiance * response * inside;
         let ambient = view.ibl_ambient.rgb * sp.base_color * (1.0 - sp.metallic);
-        volume = sample_irradiance_volume(world, sp.geom_n, sp.n);
+        volume = sample_irradiance_volume(world, sp.geom_n, sp.n, u32(view.probe_min.w), view.probe_max.w);
         let fallback = ibl_diff * view.ibl_ambient.w * view.env_params.z + ambient;
         indirect = mix(fallback, volume.front * response, volume.confidence) * visibility + ibl_spec;
     }
@@ -912,12 +941,13 @@ public fn shade_full_surface(
         let coat_screen_so = screen_specular_occlusion(ao, coat_refl, nv, rc);
         let coat_so = min(scalar_specular_occlusion(nv, static_ao, rc), coat_screen_so);
         let coat_hit_so = mix(min(occlusion, mix(visibility, coat_screen_so, 0.5)), visibility, mirror.sample_color.w);
-        let spec = mix(top * probe_gain * min(horizon, coat_so), hit.rgb * coat_hit_so, hit.w) * (0.04 * lut.x + lut.y);
+        let coat_env = local_radiance(local, world, coat_refl, rc, top * probe_gain);
+        let spec = mix(coat_env * min(horizon, coat_so), hit.rgb * coat_hit_so, hit.w) * (0.04 * lut.x + lut.y);
         indirect = indirect * (1.0 - sp.coat_weight * coat_fresnel(nv)) + sp.coat_weight * spec;
     }
     if (any(sp.silk.rgb > vec3<f32>(0.0))) {
         let silk_so = combine_specular_occlusion(ao, r_refl, n_dot_v, max(sp.silk.w, 0.25), static_ao);
-        indirect += sp.silk.rgb * (view.ibl_ambient.rgb * visibility + prefiltered * probe_gain * min(horizon, silk_so))
+        indirect += sp.silk.rgb * (view.ibl_ambient.rgb * visibility + spec_env * min(horizon, silk_so))
             * pow(1.0 - min(n_dot_v, 1.0), mix(5.0, 1.0, sp.silk.w));
     }
 

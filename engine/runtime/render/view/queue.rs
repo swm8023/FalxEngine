@@ -14,12 +14,12 @@ use crate::render::features::{
     tiles::LightingPath,
 };
 use crate::render::resource::GpuResourceCache;
+use crate::render::scene_draw::RenderQueueRange;
 use crate::render::shader::index::MaterialVariants;
 use crate::render::shader::{PbrShaders, PipelineKey, ShaderIndex};
 use crate::render::{DebugViewMode, Frame, TargetKind};
 use crate::rhi::{gfx, gpu};
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -32,6 +32,12 @@ pub(crate) struct MaterialSummary {
     pub extra_pass_count: u16,
 }
 
+impl MaterialSummary {
+    fn in_opaque_queue(&self) -> bool {
+        RenderQueueRange::OpaqueAndAlphaTest.matches_surface(self.alpha_mode, self.transmissive)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ViewQueue {
     pub lighting: LightingPath,
@@ -42,6 +48,7 @@ pub(crate) struct ViewQueue {
     pub max_extra_passes: u16,
     pub lenses: Vec<planar::optics::Lens>,
     pub casters: Vec<shadow::Caster>,
+    pub shadow_clear: Option<PipelineKey>,
     pub meshes: Vec<Option<PreparedMesh>>,
     pub materials: HashMap<AssetUid, MaterialSummary>,
 }
@@ -63,7 +70,7 @@ impl FrameQueue {
         full: bool,
         preferred: LightingPath,
         debug_view_mode: DebugViewMode,
-        animation_seconds: f32,
+        shadow_times: [f32; 2],
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<Self> {
         let mut features = Self::default();
@@ -79,14 +86,14 @@ impl FrameQueue {
             keys.insert(k);
         }
 
-        let tiled = full
+        let sampled_target = gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED;
+        let sampled_depth = full && device.supports_texture(DEPTH, sampled_target);
+        let sampled_hdr = full && device.supports_texture(SCENE_COLOR, sampled_target);
+        let can_snapshot = sampled_hdr && sampled_depth && shader_index.has_role("opaque_snapshot");
+        let tiled = sampled_depth
             && preferred.tiled()
             && shader_index.has_builtin("build_light_tiles")
-            && shader_index.has_builtin("velocity_opaque")
-            && device.supports_texture(
-                DEPTH,
-                gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
-            );
+            && shader_index.has_builtin("velocity_opaque");
         // Physical BasePass bandwidth is 20 B/px primary (24 B/px planar/fallback), while WebGPU
         // bills each Rg11b10/Rgba16F/Rgb10a2/Rgba8 color attachment at 8 B/sample (5 * 8 = 40).
         let can_defer = tiled
@@ -108,6 +115,20 @@ impl FrameQueue {
                 },
                 ..Default::default()
             };
+            // Even a single cube may keep clean faces when a rigid caster moves.
+            if pass.lights.iter().any(|l| {
+                use crate::fileloader::cooked::LightKind;
+                l.data.cast_shadow && matches!(l.data.kind, LightKind::Point | LightKind::Spot)
+            }) {
+                view.shadow_clear = shadow::clear_key(shader_index);
+            }
+            let shadow_globals = crate::render::features::pack_user_globals(
+                shadow_times[0],
+                shadow_times[1],
+                pass.dt,
+                frame.number,
+                &pass.global_params,
+            );
             let mut has_deferred = false;
             let mut active_deferred_models = 0u8;
             let format = match pass.target.kind {
@@ -161,6 +182,7 @@ impl FrameQueue {
                 } else {
                     mesh
                 };
+                let first_caster = view.casters.len();
                 for (i, sub) in mesh.submeshes.iter().enumerate() {
                     let mat_uid = obj
                         .materials
@@ -169,7 +191,7 @@ impl FrameQueue {
                         .map(|h| h.uid)
                         .or(sub.default_material)
                         .unwrap_or_else(builtin_uids::default_material);
-                    let (_resolved_uid, mat_ver, mat) =
+                    let (resolved_uid, mat_ver, mat) =
                         GpuResourceCache::resolve_material_asset(&pass.assets, mat_uid)?;
                     let summary = if let Some(existing) = view.materials.get(&mat_uid) {
                         existing
@@ -178,7 +200,7 @@ impl FrameQueue {
                         let extra_pass_count = shader_index.extra_pass_count(mat.shader_uid);
                         view.max_extra_passes = view.max_extra_passes.max(extra_pass_count);
                         let alpha_mode = mat.alpha_mode();
-                        let transmissive = mat.is_transmissive();
+                        let transmissive = mat.has_active_transmission();
                         let s = MaterialSummary {
                             variants,
                             render_state: mat.render_state,
@@ -187,12 +209,9 @@ impl FrameQueue {
                             transmissive,
                             extra_pass_count,
                         };
-                        if matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask)
-                            && view.lighting.deferred()
-                        {
-                            // Route transmissive or non-deferred (e.g. CustomForward) materials
-                            // per-draw to ForwardOpaqueExtras without downgrading Deferred.
-                            if transmissive || !s.variants.capabilities.supports_deferred {
+                        if s.in_opaque_queue() && view.lighting.deferred() {
+                            // Only opaque BRDFs without a GBuffer program need ForwardOpaqueExtras.
+                            if !s.variants.capabilities.supports_deferred {
                                 view.forward_only.insert(mat_uid);
                             } else {
                                 has_deferred = true;
@@ -210,45 +229,31 @@ impl FrameQueue {
                         standard_vertices = false;
                     }
 
-                    if obj.cast_shadow && !summary.render_state.blend.is_transparent() {
-                        let dynamic_stamp = if summary.variants.capabilities.has_wpo
-                            || summary.variants.capabilities.has_alpha_clip
-                            || summary.variants.capabilities.has_pdo
-                        {
-                            let mut h = DefaultHasher::new();
-                            mat_uid.hash(&mut h);
-                            mat_ver.hash(&mut h);
-                            if summary.variants.capabilities.has_wpo {
-                                animation_seconds.to_bits().hash(&mut h);
-                                for f in pass.global_params.wind {
-                                    f.to_bits().hash(&mut h);
-                                }
-                            }
-                            if summary.variants.capabilities.has_alpha_clip {
-                                for (name, tex_opt) in &mat.textures {
-                                    name.hash(&mut h);
-                                    tex_opt.hash(&mut h);
-                                    if let Some(tex_uid) = tex_opt {
-                                        pass.assets.texture_version(*tex_uid).hash(&mut h);
-                                    }
-                                }
-                            }
-                            Some(h.finish())
-                        } else {
-                            None
-                        };
+                    if obj.cast_shadow
+                        && (obj.render_layer_mask & pass.view_layers.shadow) != 0
+                        && summary.in_opaque_queue()
+                    {
+                        let dynamic_stamp = shadow::material_stamp(
+                            pass,
+                            obj,
+                            (resolved_uid, mat_ver, &mat),
+                            &summary.variants.capabilities,
+                            &shadow_globals,
+                        );
                         view.casters.push(shadow::Caster {
+                            object_key: obj.object_key,
+                            rigid_bounds: Some((mesh.aabb_min, mesh.aabb_max)),
                             model: obj.model,
                             mesh: obj.mesh.uid,
                             version: mesh.version,
                             skin: skin.cloned(),
                             submesh: i,
-                            both: summary.double_sided,
+                            cull: summary.render_state.cull.to_gfx_cull(),
                             dynamic_stamp,
                         });
                     }
 
-                    if summary.transmissive && full {
+                    if summary.transmissive && sampled_hdr {
                         if let Some(glass) = mat.optical_lens() {
                             view.lenses.push(planar::optics::Lens {
                                 object_index: obj_idx as u32,
@@ -259,8 +264,17 @@ impl FrameQueue {
                                 glass,
                             });
                         }
-                        view.transmitting = true;
-                        keys.insert(shader_index.opaque_snapshot()?);
+                        if can_snapshot && !view.transmitting {
+                            view.transmitting = true;
+                            keys.insert(shader_index.opaque_snapshot()?);
+                        }
+                    }
+                }
+                // Any WPO submesh disables bounds culling for the whole mesh,
+                // including earlier submeshes and those with other materials.
+                if !static_vertices {
+                    for caster in &mut view.casters[first_caster..] {
+                        caster.rigid_bounds = None;
                     }
                 }
                 let cached_bounds = obj.bounds_valid.then_some((

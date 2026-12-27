@@ -1,4 +1,4 @@
-use crate::ibl::irradiance_path;
+use crate::ibl::companion_paths;
 use crate::import_gltf::import_gltf;
 use crate::material_v2::{
     MaterialInheritanceGraph, MaterialTomlV2, convert_v1_material_toml_to_v2,
@@ -189,13 +189,19 @@ fn record_texture_usage(mat: &MaterialToml, usages: &mut BTreeMap<AssetUid, Text
     }
 }
 
-// Include the optional companion in cache invalidation after the .hdr UID
+// Include optional companions in cache invalidation after the .hdr UID
 // has been assigned. An environment without probes keeps its original key.
-fn hdri_source_hash(source: String, volume: Option<String>) -> String {
-    match volume {
-        Some(hash) => hex_encode(&sha256(format!("{source}:FLXIRR01:{hash}").as_bytes())[..16]),
-        None => source,
+fn hdri_source_hash(
+    mut source: String,
+    hdr: &str,
+    lookup: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<String> {
+    for (path, kind) in companion_paths(hdr).into_iter().zip(["FLXIRR01", "FLXRCP01"]) {
+        if let Some(hash) = lookup(&path)? {
+            source = hex_encode(&sha256(format!("{source}:{kind}:{hash}").as_bytes())[..16]);
+        }
     }
+    Ok(source)
 }
 
 /// Scans a directory workspace (`files` map keyed by forward-slash relative path from `<ProjectRoot>`).
@@ -401,10 +407,9 @@ pub fn scan_workspace(
                     })?;
                 }
                 MetaKind::Hdri => {
-                    let volume = files
-                        .get(&irradiance_path(&rel_path))
-                        .map(|bytes| hex_encode(&sha256(bytes)[..16]));
-                    let source_hash = hdri_source_hash(source_hash, volume);
+                    let source_hash = hdri_source_hash(source_hash, &rel_path, |path| {
+                        Ok(files.get(path).map(|bytes| hex_encode(&sha256(bytes)[..16])))
+                    })?;
                     registry.insert(AssetRecord {
                         uid: meta.uid,
                         package_path: pkg,
@@ -706,9 +711,9 @@ pub fn scan_store_with_options(
                     })?;
                 }
                 MetaKind::Hdri => {
-                    let path = irradiance_path(&rel_path);
-                    let volume = store.exists(&path).then(|| store.file_hash_prefix(&path)).transpose()?;
-                    let source_hash = hdri_source_hash(source_hash, volume);
+                    let source_hash = hdri_source_hash(source_hash, &rel_path, |path| {
+                        store.exists(path).then(|| store.file_hash_prefix(path)).transpose()
+                    })?;
                     registry.insert(AssetRecord {
                         uid: meta.uid,
                         package_path: pkg,

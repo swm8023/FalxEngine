@@ -263,15 +263,14 @@ pub struct MeshRendererSpec {
     #[serde(default = "default_true")]
     #[falx(label = "接收阴影", group = "阴影与光照", group_order = 20, order = 20)]
     pub receive_shadow: bool,
-    /// 静态烘焙光照图（UV1）；移动、旋转或缩放后临时回退实时环境光，恢复烘焙姿态自动重启用
+    /// 静态烘焙光照图使用 UV1，离开烘焙姿态时回退实时环境光。双态模式要求左右两页共用 UV、亮度比例和 AO。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[falx(
         kind = "asset:Texture",
         label = "静态光照图",
         group = "阴影与光照",
         group_order = 20,
-        order = 30,
-        read_only
+        order = 30
     )]
     pub lightmap: Option<Lightmap>,
     /// 在指定局部平面上绘制实时镜面反射，表面越粗糙倒影越模糊
@@ -322,6 +321,9 @@ impl MeshRendererSpec {
 
     pub fn validate(&self) -> crate::foundation::Result<()> {
         use crate::foundation::ensure;
+        if let Some(lightmap) = &self.lightmap {
+            lightmap.validate()?;
+        }
         ensure(
             self.lod_meshes.len() <= u8::MAX as usize
                 && !self.lod_meshes.iter().any(|m| m.uid().is_nil()),

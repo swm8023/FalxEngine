@@ -234,17 +234,31 @@ impl PbrRenderer {
         &mut self.rg_cache
     }
 
+    fn ensure_shader_library(&mut self, shaders: PbrShaders<'_>) -> Result<()> {
+        if !self.shader_index.ensure_library(shaders.library) {
+            return Ok(());
+        }
+        self.last_prewarmed = false;
+        if let Err(error) = self
+            .shader_index
+            .validate_present_contracts(shaders.library, &builtin_system_shader_contracts())
+        {
+            // ensure_library records the signature before validation. A retry
+            // with the same library must still go through contract checks.
+            self.shader_index.clear();
+            return Err(error);
+        }
+        self.pipeline_cache.clear();
+        self.cache.clear_material_bind_groups();
+        // Caster keys do not include shader code (e.g. alpha clipping).
+        self.atlases.clear();
+        Ok(())
+    }
+
     #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
     pub(crate) fn warm_skinning(&mut self, device: &dyn gpu::Device, shaders: PbrShaders<'_>) -> Result<()> {
         self.cache.ensure_device(device)?;
-        if self.shader_index.ensure_library(shaders.library) {
-            self.pipeline_cache.clear();
-            self.cache.clear_material_bind_groups();
-            self.shader_index.validate_present_contracts(
-                shaders.library,
-                &builtin_system_shader_contracts(),
-            )?;
-        }
+        self.ensure_shader_library(shaders)?;
         let key = self.shader_index.compute_key("skinning", &[])?;
         self.pipeline_cache.warm_compute_keys(device, shaders, [key])
     }
@@ -330,14 +344,7 @@ impl PbrRenderer {
             self.device = Some(device.id());
         }
         self.cache.ensure_device(device)?;
-        if self.shader_index.ensure_library(shaders.library) {
-            self.pipeline_cache.clear();
-            self.cache.clear_material_bind_groups();
-            self.shader_index.validate_present_contracts(
-                shaders.library,
-                &builtin_system_shader_contracts(),
-            )?;
-        }
+        self.ensure_shader_library(shaders)?;
         self.prev_animation_seconds = self.animation_seconds;
         self.animation_seconds += f64::from(frame.pbr_passes[0].dt);
 
@@ -496,6 +503,9 @@ impl PbrRenderer {
                     shadow_size,
                     &mut lights,
                     queued.casters,
+                    queued
+                        .shadow_clear
+                        .filter(|key| self.pipeline_cache.contains_key(key)),
                     &mut frame_slot.resources,
                 )?;
                 let scope_name = match pass.target.kind {
@@ -791,7 +801,10 @@ impl PbrRenderer {
             self.pipeline_kind == PipelineKind::MainPbr,
             self.lighting_path,
             self.debug_view_mode,
-            self.animation_seconds as f32,
+            [
+                self.animation_seconds as f32,
+                self.prev_animation_seconds as f32,
+            ],
             &mut keys,
         )?;
         let empty = &self.cache.fallbacks().empty_layout;
@@ -816,7 +829,10 @@ impl PbrRenderer {
             self.pipeline_kind == PipelineKind::MainPbr,
             self.lighting_path,
             self.debug_view_mode,
-            self.animation_seconds as f32,
+            [
+                self.animation_seconds as f32,
+                self.prev_animation_seconds as f32,
+            ],
             &mut keys,
         )?;
         let mut compute_keys = Vec::new();
@@ -845,6 +861,19 @@ impl PbrRenderer {
             }
         }
         let empty_layout = self.cache.fallbacks().empty_layout.clone();
+        // Poll the optional depth-only clear separately. While it compiles,
+        // Atlas::prepare can still render the entire atlas with WriteClear.
+        if let Some(clear) = features.views.iter().find_map(|v| v.shadow_clear)
+            && !self.pipeline_cache.contains_key(&clear)
+        {
+            self.pipeline_cache.warm_keys(
+                device,
+                shaders,
+                [clear],
+                &empty_layout,
+                present_format.is_some(),
+            )?;
+        }
         let ready = self.pipeline_cache
             .warm_keys(device, shaders, keys, &empty_layout, present_format.is_some())?;
         Ok(ready.then_some(features))

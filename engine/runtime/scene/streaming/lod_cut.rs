@@ -1657,6 +1657,7 @@ mod mesh_bindings {
                         texture: lightmap,
                         uv_transform: [1., 1., 0., 0.],
                         scale: 1.,
+                        dual_state: true,
                         baked_model: None,
                     }),
                 },

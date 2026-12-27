@@ -444,11 +444,30 @@ impl ShaderIndex {
                 scoped_vals.insert((*k).to_owned(), v.clone());
             }
         }
-        let hash = compute_variant_key_hash(pass_name, &scoped_vals, scope.map(Vec::as_slice));
-        rec.by_pass_hash
-            .get(&(pass_name.to_owned(), hash))
-            .copied()
-            .or_else(|| rec.default_by_pass.get(pass_name).copied())
+        let lookup = |values: &BTreeMap<String, VariantValue>| {
+            let hash = compute_variant_key_hash(pass_name, values, scope.map(Vec::as_slice));
+            rec.by_pass_hash.get(&(pass_name.to_owned(), hash)).copied()
+        };
+        if let Some(exact) = lookup(&scoped_vals) {
+            return Some(exact);
+        }
+        // The compact startup library lacks many combinations of maps and sidedness.
+        // Prefer its glass variant with the same mask and clip over solid StandardLit.
+        if self.builtin_lit == Some(shader_idx)
+            && pass_name == "forward"
+            && scoped_vals.get("USE_TRANSMISSION") == Some(&VariantValue::Bool(true))
+        {
+            let mut glass = rec.default_keywords.clone();
+            for kw in ["USE_TRANSMISSION", "USE_ALPHA_MASK", "USE_PLANAR_CLIP"] {
+                if let Some(value) = scoped_vals.get(kw) {
+                    glass.insert(kw.into(), value.clone());
+                }
+            }
+            if let Some(fallback) = lookup(&glass) {
+                return Some(fallback);
+            }
+        }
+        rec.default_by_pass.get(pass_name).copied()
     }
 
     fn find_role_in(&self, shader_idx: Option<u16>, role: &str) -> Option<(u16, u16)> {

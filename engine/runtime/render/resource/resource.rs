@@ -5,8 +5,8 @@ pub mod decode;
 
 use crate::fileloader::{
     cooked::{
-        CookedTextureDimension, FilterMode, IblAsset, MeshAsset, ResolvedMaterialV2, SamplerConfig,
-        SubMesh, TextureAssetRef, WrapMode,
+        CookedTextureDimension, FilterMode, IblAsset, Lightmap, MeshAsset, ResolvedMaterialV2,
+        SamplerConfig, SubMesh, TextureAssetRef, WrapMode,
     },
     shader::{Binding, BindingKind},
     shader_v2::{MaterialLayout, TextureFallback},
@@ -45,6 +45,8 @@ pub struct GpuMesh {
 pub struct GpuTexture {
     pub version: u64,
     pub dimension: CookedTextureDimension,
+    /// Retained after CPU texture eviction, including compressed fallback uploads.
+    pub supports_dual_state_lightmap: bool,
     pub texture: gfx::Texture,
     pub view: gfx::TextureView,
     pub sampler: gfx::Sampler,
@@ -60,6 +62,7 @@ pub struct GpuIbl {
     pub prefilter_max_mip: f32,
     pub brdf_lut_view: gfx::TextureView,
     pub irradiance_volume: Option<gfx::Buffer>,
+    pub local_reflections_offset: u32,
     pub sampler: gfx::Sampler,
     pub vram_bytes: u64,
     _textures: Vec<gfx::Texture>,
@@ -938,6 +941,11 @@ fn upload_texture(
     Ok(GpuTexture {
         version,
         dimension: asset.dimension,
+        supports_dual_state_lightmap: Lightmap::supports_dual_state(
+            asset.dimension,
+            asset.format,
+            asset.width,
+        ),
         texture,
         view,
         sampler,
@@ -951,14 +959,25 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
     let irr = upload_texture(device, version, &asset.irradiance.as_borrowed())?;
     let pre = upload_texture(device, version, &asset.prefilter.as_borrowed())?;
     let lut = upload_texture(device, version, &asset.brdf_lut.as_borrowed())?;
-    let (irradiance_volume, volume_bytes) = if let Some(volume) = &asset.irradiance_volume {
-        let data = volume.gpu_bytes();
+    // A single storage binding covers both optional datasets. A reflection-only
+    // IBL starts with a zero diffuse gain, just like the empty fallback buffer.
+    let mut local_reflections_offset = 0;
+    let (irradiance_volume, volume_bytes) = if asset.irradiance_volume.is_some()
+        || asset.local_reflections.is_some()
+    {
+        let grid = asset.irradiance_volume.as_ref().map_or(&[0u8; 16][..], |v| v.gpu_bytes());
+        let atlas = asset.local_reflections.as_ref().map_or(&[][..], |v| v.gpu_bytes());
+        let size = (grid.len() + atlas.len()) as u64;
         let buffer = device.buffer(
-            data.len() as u64,
+            size,
             gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
         )?;
-        device.upload_buffer(&buffer, 0, data)?;
-        (Some(buffer), data.len() as u64)
+        device.upload_buffer(&buffer, 0, grid)?;
+        if !atlas.is_empty() {
+            local_reflections_offset = (grid.len() / 16) as u32;
+            device.upload_buffer(&buffer, grid.len() as u64, atlas)?;
+        }
+        (Some(buffer), size)
     } else {
         (None, 0)
     };
@@ -986,6 +1005,7 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
         prefilter_max_mip: asset.prefilter.mips.len().saturating_sub(1) as f32,
         brdf_lut_view: lut.view,
         irradiance_volume,
+        local_reflections_offset,
         sampler,
         vram_bytes,
         _textures: vec![sky.texture, irr.texture, pre.texture, lut.texture],

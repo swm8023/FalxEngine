@@ -87,13 +87,16 @@ pub struct MeshRenderer {
 #[derive(Component, Debug, Clone, Copy, Default, PartialEq)]
 pub struct RenderCustomData(pub [[f32; 4]; 2]);
 
-/// Global/view-level shader parameters uploaded to `@group(0) @binding(12) user_globals`.
+/// Per-world rendering parameters. Wind and custom values are published via
+/// user_globals. Built-in lighting controls are copied to each view instead.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlobalRenderParams {
     /// `(dir.x, dir.y, dir.z, strength)` wind vector for WPO foliage/cloth shaders.
     pub wind: [f32; 4],
     /// Up to 8 user-defined `vec4<f32>` global shader slots.
     pub custom: [[f32; 4]; 8],
+    /// 0 selects the primary bake, 1 the alternate. Single-state assets ignore it.
+    pub baked_lighting_blend: f32,
 }
 
 impl Default for GlobalRenderParams {
@@ -101,7 +104,14 @@ impl Default for GlobalRenderParams {
         Self {
             wind: [1.0, 0.0, 0.0, 0.0],
             custom: [[0.0; 4]; 8],
+            baked_lighting_blend: 0.0,
         }
+    }
+}
+
+impl GlobalRenderParams {
+    pub(crate) fn bounded_lighting_blend(value: f32) -> f32 {
+        if value.is_finite() { value.clamp(0., 1.) } else { 0. }
     }
 }
 

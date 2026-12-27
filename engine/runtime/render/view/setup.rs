@@ -5,14 +5,14 @@ use super::queue::MaterialSummary;
 use super::view_pass::{self, ViewPassResources};
 use super::{PreparedMesh, excluded_lights};
 use crate::fileloader::{
-    cooked::AlphaMode,
+    cooked::{AlphaMode, CookedTextureDimension},
     uid::{AssetUid, builtin_uids},
 };
 use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec3};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
-    PackedLights, PipelineExecEnv, SceneTextures, planar, post, shadow, tiles,
+    MAX_PLANAR_RECEIVERS, PackedLights, PipelineExecEnv, SceneTextures, planar, post, shadow, tiles,
 };
 use crate::render::graph::{RenderGraph, RgHandle, RgResolvedResources, TextureTag};
 use crate::render::pbr::PbrPass;
@@ -20,7 +20,8 @@ use crate::render::resource::{GpuResourceCache, SharedGpuMesh};
 use crate::render::scene_draw::{
     CompiledRendererList, CullFrustum, CullObjectMeta, CullViewId, CullViewKind, DrawBindingMode,
     DrawGeometry, DrawInstance, DrawItem, DrawPayload, FilterObjectMeta, FilterSubmeshMeta,
-    MatchedDrawList, ObjectStorageBindGroupCache, ObjectUniformData, ParallelRunner, PassTag,
+    MatchedDrawList, OBJECT_FLAG_DUAL_STATE_LIGHTMAP, ObjectStorageBindGroupCache, ObjectUniformData,
+    ParallelRunner, PassTag,
     PersistentObjectStorage, RegisteredRendererList, RendererListFilter, RendererListSystem,
     SortContext, SortKey, SortKeyInput, SortMode, ViewCull, filter_visible_draws,
     pack_object_flags,
@@ -41,6 +42,7 @@ struct ViewObjectRecord {
     has_previous: bool,
     lightmap_uv: [f32; 4],
     baked_scale: f32,
+    lightmap_flags: u32,
     receive_shadow: bool,
     excluded_lights: u32,
     custom_data: [[f32; 4]; 2],
@@ -280,8 +282,15 @@ impl FrameRendererLists {
                     .get(&mat_uid)
                     .map(|s| (s.alpha_mode, s.transmissive, s.double_sided))
                     .unwrap_or((AlphaMode::Opaque, false, false));
-                let lens_idx = captures.lenses.get(&(obj.object_key, sub_idx)).copied();
-                let planar_index = if transmissive { lens_idx } else { surface_idx }.map(|i| i as u16);
+                // Without a receiver transform the lens shader must use the primary
+                // snapshot, never sample a cropped capture as a full-screen image.
+                let lens_idx = captures
+                    .lenses
+                    .get(&(obj.object_key, sub_idx))
+                    .copied()
+                    .filter(|&idx| idx < MAX_PLANAR_RECEIVERS);
+                let planar_index =
+                    if transmissive { lens_idx } else { surface_idx }.map(|i| i as u16);
                 let local_center =
                     (Vec3::from_array(sub.aabb_min) + Vec3::from_array(sub.aabb_max)) * 0.5;
                 let world_center = obj.model.transform_point3(local_center).to_array();
@@ -305,12 +314,19 @@ impl FrameRendererLists {
             });
             let mut lightmap_view = default_white.clone();
             let mut scale = 0.0_f32;
+            let mut lightmap_flags = 0;
             if let Some(m) = map
                 && m.scale > 0.
+                && (!m.dual_state || m.validate().is_ok())
                 && let Some(texture) = cache.texture_by_uid(device, &pass.assets, m.texture)?
+                && texture.dimension == CookedTextureDimension::D2
+                && (!m.dual_state || texture.supports_dual_state_lightmap)
             {
                 lightmap_view = texture.view.clone();
                 scale = m.scale;
+                if m.dual_state {
+                    lightmap_flags = OBJECT_FLAG_DUAL_STATE_LIGHTMAP;
+                }
             }
             let excluded = if prepared.static_vertices {
                 excluded_lights(prepared.world_center, prepared.world_extent, &lights.punctual)
@@ -342,6 +358,7 @@ impl FrameRendererLists {
                 has_previous: prev_model.is_some(),
                 lightmap_uv: map.map_or([0.0; 4], |m| m.uv_transform),
                 baked_scale: scale,
+                lightmap_flags,
                 receive_shadow: obj.receive_shadow,
                 excluded_lights: excluded,
                 custom_data: obj.custom_data,
@@ -562,28 +579,31 @@ impl FrameRendererLists {
                     )
             };
 
-        let make_object_data =
-            |_view: &ViewSceneContext, rec: &ViewObjectRecord, receiver_idx: Option<u16>| {
-                ObjectUniformData {
-                    model: rec.model,
-                    normal_to_world: rec.normal_to_world,
-                    previous_model: rec.previous_model,
-                    lightmap_uv: rec.lightmap_uv,
-                    baked_scale: rec.baked_scale,
-                    flags_bits: pack_object_flags(
-                        rec.has_previous,
-                        rec.standard_vertices,
-                        rec.receive_shadow,
-                        receiver_idx,
-                    ),
-                    excluded_lights: rec.excluded_lights,
-                    custom_data: rec.custom_data,
-                }
-            };
+        let make_object_data = |rec: &ViewObjectRecord, surface_flags: u32| ObjectUniformData {
+            model: rec.model,
+            normal_to_world: rec.normal_to_world,
+            previous_model: rec.previous_model,
+            lightmap_uv: rec.lightmap_uv,
+            baked_scale: rec.baked_scale,
+            flags_bits: pack_object_flags(
+                rec.has_previous,
+                rec.standard_vertices,
+                rec.receive_shadow,
+                None,
+            ) | rec.lightmap_flags | surface_flags,
+            excluded_lights: rec.excluded_lights,
+            custom_data: rec.custom_data,
+        };
 
         // Pass 1: On-demand PSO resolution + persistent ObjectStorage upsert.
+        #[derive(Clone, Copy)]
+        struct PreparedDraw<'a> {
+            pkey: PipelineKey,
+            object_slot: u32,
+            planar_view: Option<&'a gfx::TextureView>,
+        }
         self.list_group0_pipe.clear();
-        let mut draw_pkeys: HashMap<u16, Vec<Option<PipelineKey>>> =
+        let mut prepared_draws: HashMap<u16, Vec<Option<PreparedDraw<'_>>>> =
             HashMap::with_capacity(alive_list_ids.len());
         let mut touched_storage_views: HashSet<u64> = HashSet::new();
         let mut storage_object_slots: HashMap<(u64, u64, Option<u16>), u32> = HashMap::new();
@@ -605,7 +625,7 @@ impl FrameRendererLists {
             let primary_fwd = is_primary_forward(view, filter);
             let planar_clip = is_planar_capture_forward(view, filter) && !filter.reuse_depth;
 
-            let mut list_pkeys = vec![None; matched.refs.len()];
+            let mut draws = vec![None; matched.refs.len()];
             let mut first_g0_pipe: Option<PipelineKey> = None;
 
             for (ref_idx, r) in matched.refs.iter().enumerate() {
@@ -623,12 +643,12 @@ impl FrameRendererLists {
                     .color_format
                     .or_else(|| primary_fwd.then_some(view.scene_color_format));
                 let is_skinned = rec.mesh.prev_vertex_buffer.is_some();
-                let Some(pkey) = shader_index.resolve_material_pass(
+                let Some(mut pkey) = shader_index.resolve_material_pass(
                     &summary.variants,
                     filter.pass_tag,
                     summary.render_state,
                     is_skinned,
-                    filter.reuse_depth,
+                    filter.reuse_depth && !r.transmissive,
                     color_format,
                     filter.depth_format,
                     planar_clip,
@@ -636,6 +656,29 @@ impl FrameRendererLists {
                 else {
                     continue;
                 };
+                let receiver_idx = if primary_fwd { r.planar_index } else { None };
+                let mut surface_flags = pack_object_flags(false, false, false, receiver_idx);
+                let mut planar_view = receiver_idx
+                    .filter(|_| matches!(filter.pass_tag, PassTag::Forward | PassTag::ExtraPass(_)))
+                    .and_then(|i| view.planar_color_handles.get(i as usize))
+                    .and_then(|&h| resolved.texture_view(h));
+                if r.transmissive && filter.pass_tag == PassTag::Forward {
+                    if primary_fwd && receiver_idx.is_none() {
+                        planar_view = view
+                            .opaque_snapshot_handle
+                            .and_then(|h| resolved.texture_view(h));
+                    }
+                    use planar::optics::GlassSource;
+                    let source = if planar_view.is_none() {
+                        GlassSource::DestinationOnly
+                    } else if receiver_idx.is_none() && matched.refs.len() > 1 {
+                        GlassSource::LayeredSnapshot
+                    } else {
+                        GlassSource::Direct
+                    };
+                    surface_flags |=
+                        planar::optics::configure_glass(&mut pkey, r.alpha_mode, source);
+                }
                 let Some(pipe) =
                     pipeline_cache.prepare_draw(device, shaders, pkey, &empty_layout)?
                 else {
@@ -670,9 +713,6 @@ impl FrameRendererLists {
                 if first_g0_pipe.is_none() {
                     first_g0_pipe = Some(pkey);
                 }
-                list_pkeys[ref_idx] = Some(pkey);
-
-                let receiver_idx = if primary_fwd { r.planar_index } else { None };
                 if touched_storage_views.insert(view.view_key) {
                     object_storages
                         .entry(view.view_key)
@@ -683,15 +723,22 @@ impl FrameRendererLists {
                         .or_default()
                         .begin_frame();
                 }
-                let skey = (view.view_key, r.object_key, receiver_idx);
-                if !storage_object_slots.contains_key(&skey) {
-                    let data = make_object_data(view, rec, receiver_idx);
-                    let slot = object_storages
+                // One mesh can combine a mirror, glass, and ordinary submeshes.
+                // Distinguish all per-surface flag bits in both storage caches.
+                let variant = (surface_flags != 0).then_some(surface_flags as u16);
+                let skey = (view.view_key, r.object_key, variant);
+                let object_slot = *storage_object_slots.entry(skey).or_insert_with(|| {
+                    let data = make_object_data(rec, surface_flags);
+                    object_storages
                         .get_mut(&view.view_key)
                         .expect("storage initialized")
-                        .upsert((r.object_key, receiver_idx), &data);
-                    storage_object_slots.insert(skey, slot);
-                }
+                        .upsert((r.object_key, variant), &data)
+                });
+                draws[ref_idx] = Some(PreparedDraw {
+                    pkey,
+                    object_slot,
+                    planar_view,
+                });
             }
 
             if let Some(g0) = first_g0_pipe {
@@ -701,7 +748,7 @@ impl FrameRendererLists {
                 }
                 self.list_group0_pipe[slot] = Some(g0);
             }
-            draw_pkeys.insert(list_id, list_pkeys);
+            prepared_draws.insert(list_id, draws);
         }
 
         // Pass 2: Flush dirty ObjectStorage buffers and the single global MaterialHeap once per
@@ -732,15 +779,8 @@ impl FrameRendererLists {
             else {
                 continue;
             };
-            let Some(list_pkeys) = draw_pkeys.get(&list_id) else {
+            let Some(draws) = prepared_draws.get(&list_id) else {
                 continue;
-            };
-            let primary_fwd = is_primary_forward(view, filter);
-            let snapshot_view = if primary_fwd {
-                view.opaque_snapshot_handle
-                    .and_then(|h| resolved.texture_view(h))
-            } else {
-                None
             };
 
             let mut out_draws: Vec<Option<ResolvedDraw>> =
@@ -757,7 +797,12 @@ impl FrameRendererLists {
                 {
                     continue;
                 }
-                let Some(pkey) = list_pkeys[ref_idx] else {
+                let Some(PreparedDraw {
+                    pkey,
+                    object_slot,
+                    planar_view,
+                }) = draws[ref_idx]
+                else {
                     continue;
                 };
                 let Some(pipe) = pipeline_cache.get(&pkey) else {
@@ -770,8 +815,6 @@ impl FrameRendererLists {
                 else {
                     continue;
                 };
-                let receiver_idx = if primary_fwd { r.planar_index } else { None };
-
                 // 100% reflection-driven @group(1) Material BindGroup + global MaterialHeap qword offset.
                 let (mat_group, material_slot) = if !pipe.has_material_group {
                     let mg = pipe
@@ -802,29 +845,7 @@ impl FrameRendererLists {
                 let Some(g2_layout) = pipe.layout(2) else {
                     continue;
                 };
-                let planar_view: &gfx::TextureView = if primary_fwd
-                    && matches!(filter.pass_tag, PassTag::Forward | PassTag::ExtraPass(_))
-                {
-                    if let Some(pi) = r.planar_index
-                        && let Some(&handle) = view.planar_color_handles.get(pi as usize)
-                        && let Some(v) = resolved.texture_view(handle)
-                    {
-                        v
-                    } else if r.transmissive {
-                        snapshot_view.unwrap_or(&black_view)
-                    } else {
-                        &black_view
-                    }
-                } else {
-                    &black_view
-                };
-
                 let Some(objects_buf) = view_storage_bufs.get(&view.view_key) else {
-                    continue;
-                };
-                let Some(&object_slot) =
-                    storage_object_slots.get(&(view.view_key, r.object_key, receiver_idx))
-                else {
                     continue;
                 };
                 let groups = object_storage_groups.entry(view.view_key).or_default();
@@ -834,7 +855,7 @@ impl FrameRendererLists {
                         g2_layout,
                         objects_buf,
                         &rec.lightmap_view,
-                        planar_view,
+                        planar_view.unwrap_or(&black_view),
                     )?,
                     ObjectGroupKind::Deferred => groups.get_or_create_deferred(
                         device,

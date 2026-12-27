@@ -613,6 +613,33 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
       assert.ok(Math.abs((r.probeDirect - r.probeOn) - (r.ambientDirect - r.ambientOnly)) < .002);
       assert.ok(r.bakedWithoutProbe > 0 && Math.abs(r.bakedWithProbe - r.bakedWithoutProbe) < .001);
     });
+    await t.test("local reflections replace global specular on the base, coat, sheen and baked surfaces", () => {
+      for (const [local, sky] of [[r.localBase, r.iblOpen], [r.localCoat, r.coatOpen],
+        [r.localSheen, r.sheenOpen], [r.localBaked, r.iblOpen]]) {
+        assert.ok(Math.abs(local / sky - .25) < .004, "local " + local + ", sky " + sky);
+      }
+      assert.ok(Math.abs(r.localOutside - r.iblOpen) < .001);
+      assert.ok(Math.abs(r.localPlanar - r.planarOpen) < .001);
+      assert.ok(Math.abs(r.singleProbe - r.iblOpen) < .001);
+    });
+    await t.test("dual irradiance and reflections share a reversible, view-local blend", () => {
+      assert.ok(r.dualOn > r.probeOn);
+      assert.ok(Math.abs(r.dualOff / r.dualOn - .25) < .002);
+      assert.ok(Math.abs(r.dualHalf - (r.dualOn + r.dualOff) * .5) < .001);
+      assert.ok(Math.abs(r.dualReverse - (.75 * r.dualOn + .25 * r.dualOff)) < .001);
+      assert.equal(r.dualRestored, r.dualOn);
+      assert.equal(r.singleGridOff, r.probeOn);
+      assert.equal(r.singleAtlasOff, r.localBase);
+    });
+    await t.test("dual lightmaps replace diffuse probes and blend in linear light alongside local reflections", () => {
+      // White dielectric, f0=.04 and the test's shared BRDF LUT (.9, .05).
+      const glossy = .04 * .9 + .05;
+      const diffuse = .5 * .5 * (1 - glossy);
+      assert.ok(Math.abs(r.dualBakedOn - (diffuse + glossy)) < .002);
+      assert.ok(Math.abs(r.dualBakedHalf - (r.dualBakedOn + r.dualBakedOff) * .5) < .001);
+      assert.ok(Math.abs(r.dualBakedOff / r.dualBakedOn - .25) < .002);
+      assert.ok(Math.abs(r.staticBakedOff - (diffuse + glossy * .25)) < .002);
+    });
     await t.test("base IBL specular separates aligned vs blocked bent normal at equal scalar AO", () => {
       assert.ok(r.iblOpen > 0.05, "open IBL specular should be visible: " + r.iblOpen);
       assert.ok(r.iblOpen > r.iblBlocked * 3.0, `iblOpen=${r.iblOpen} should far exceed iblBlocked=${r.iblBlocked}`);
@@ -836,6 +863,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
     const planarIndex = obj.planar_index ?? null;
     let flagsBits = (1 << 1); // OBJECT_FLAG_STANDARD_VERTEX_PATH
     if (receiveShadow) flagsBits |= (1 << 2);
+    if (obj.dual_state) flagsBits |= (1 << 6);
     if (planarIndex !== null && planarIndex >= 0 && planarIndex < 8) {
       flagsBits |= ((planarIndex + 1) << 8);
     }
@@ -1084,6 +1112,71 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const baked = { material: matteWhite, view: indirect, object: bakedObj, textures: { lightmap: tex2d([.5, .5, .5, 1]) } };
   const bakedWithoutProbe = await renderCenter(baked);
   const bakedWithProbe = await renderCenter({ ...baked, volume });
+  // Reflection-only environment. The local RGB=1 atlas must replace the
+  // RGB=4 sky exactly. No BRDF, AO or lightmap weight should change.
+  const atlasData = new Uint32Array((1 + 1 + 3 + 230) * 4);
+  atlasData.set([1, 16, 230, 2], 4);
+  const descriptor = new Float32Array(atlasData.buffer, 32, 12);
+  descriptor.set([0, 0, 0, 1, -1, -1, -1, .2, 1, 1, 1, 1]);
+  atlasData.fill(0x3c003c00, 20);
+  const atlas = device.createBuffer({ size: atlasData.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  queue.writeBuffer(atlas, 0, atlasData);
+  const localView = { probe_min: [0, 0, 0, 1] };
+  const localOptions = { volume: atlas, view: localView, textures: { screen_ao: aoOpen } };
+  const localBase = await renderCenter(localOptions);
+  const localBaked = await renderCenter({ ...localOptions, object: bakedObj });
+  const localPlanar = await renderCenter({
+    volume: atlas, view: { ...localView, ...planarView }, material: planarMat,
+    object: planarObj, textures: { screen_ao: aoOpen, planar_color: planarTex },
+  });
+  const singleProbe = await renderCenter({
+    textures: { screen_ao: aoOpen },
+    view: { probe_position: [0, 0, 0, 1], probe_min: [-1, -1, -1, 0], probe_max: [1, 1, 1, 1] },
+  });
+  const localCoat = await renderCenter({ ...localOptions, variantKey: "coat", material: coatMat });
+  const localSheen = await renderCenter({
+    variantKey: "cloth", view: { ...localView, eye: sheenEye }, material: sheenMat,
+    volume: atlas, textures: { screen_ao: aoSheenOpen },
+  });
+  // As in a cooked dual-state IBL, concatenate a single grid header, two
+  // lattices, one atlas descriptor table and two complete sets of mipmaps.
+  // B changes only radiance. The exact same visibility and captures apply.
+  const atlasOffset = (grid.length * 2 - 12) / 4;
+  const combined = new Uint32Array((atlasOffset + 1 + 3 + 2 * 230) * 4);
+  const floats = new Float32Array(combined.buffer);
+  floats.set(grid);
+  floats.set(grid.slice(12).map((v, i) => i % 4 === 3 ? v : v * .25), grid.length);
+  combined.set(atlasData.subarray(4), atlasOffset * 4);
+  combined.fill(0x34003400, (atlasOffset + 1 + 3 + 230) * 4); // 0.25, 0.25 in binary16
+  const dual = device.createBuffer({ size: combined.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  queue.writeBuffer(dual, 0, combined);
+  const dualCenter = (blend, options = {}) => renderCenter({
+    view: { probe_min: [0, 0, 0, atlasOffset], probe_max: [0, 0, 0, blend] },
+    material: matteWhite, volume: dual, ...options,
+  });
+  const dualOn = await dualCenter(0);
+  const dualHalf = await dualCenter(.5);
+  const dualOff = await dualCenter(1);
+  const dualReverse = await dualCenter(.25);
+  const dualRestored = await dualCenter(0);
+  // Two one-texel lightmap pages. Decode sqrt(E) before interpolation,
+  // leaving the same quarter-strength specular response as the dynamic mesh.
+  const pair = tex2d([.5, .5, .5, 1], 2);
+  queue.writeTexture({ texture: pair, origin: [1, 0, 0] }, new Float16Array([.25, .25, .25, 1]),
+    { bytesPerRow: 8 }, [1, 1]);
+  const mapped = { object: { ...bakedObj, dual_state: true }, textures: { lightmap: pair } };
+  const dualBakedOn = await dualCenter(0, mapped);
+  const dualBakedHalf = await dualCenter(.5, mapped);
+  const dualBakedOff = await dualCenter(1, mapped);
+  const staticBakedOff = await dualCenter(1, { object: bakedObj, textures: baked.textures });
+  const off = { probe_max: [0, 0, 0, 1] };
+  const singleGridOff = await renderCenter({ material: matteWhite, view: { ...indirect, ...off }, volume });
+  const singleAtlasOff = await renderCenter({ ...localOptions, view: { ...localView, ...off } });
+  descriptor[0] = 3;
+  descriptor[4] = 2;
+  descriptor[8] = 4;
+  queue.writeBuffer(atlas, 0, atlasData);
+  const localOutside = await renderCenter(localOptions);
   const sunLit = await renderCenter({ view: sunView, material: matteWhite, textures: { shadow_map: openShadow } });
   const sunShadowed = await renderCenter({ view: sunView, material: matteWhite, textures: { shadow_map: wallShadow } });
 
@@ -1142,6 +1235,9 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   if (error) throw Error(error.message);
   return {
     ambientOnly, probeOn, probeNoAmbient, ambientDirect, probeDirect, bakedWithoutProbe, bakedWithProbe,
+    localBase, localBaked, localCoat, localSheen, localOutside, localPlanar, singleProbe,
+    dualOn, dualHalf, dualOff, dualReverse, dualRestored, singleGridOff, singleAtlasOff,
+    dualBakedOn, dualBakedHalf, dualBakedOff, staticBakedOff,
     iblOpen, iblBlocked, coatOpen, coatBlocked, sheenOpen, sheenBlocked,
     rectOpen, rectBlocked, punctualOpen, punctualBlocked, shadowedOpen, shadowedBlocked,
     fallbackOpen, fallbackMatOccluded, fallbackHorizonOccluded, planarOpen, planarBlocked,

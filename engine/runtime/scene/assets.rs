@@ -220,6 +220,7 @@ fn estimate_ibl_bytes(i: &IblAsset) -> u64 {
         + estimate_texture_bytes(&i.prefilter)
         + estimate_texture_bytes(&i.brdf_lut)
         + i.irradiance_volume.as_ref().map_or(0, |v| v.gpu_bytes().len() as u64)
+        + i.local_reflections.as_ref().map_or(0, |v| v.gpu_bytes().len() as u64)
 }
 
 fn estimate_material_bytes(m: &ResolvedMaterialV2) -> u64 {

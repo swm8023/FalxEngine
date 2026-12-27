@@ -318,16 +318,28 @@ fn standard_lit_v2_guarantees_early_z_and_192b_object_abi() {
 #[test]
 fn default_shadow_and_dual_buffer_skinned_velocity_compile_cleanly() {
     let empty = ProjectSources::new();
-    let shadow = compile_single_shader_v2(
-        workspace_root(),
-        &empty,
-        &ShaderCompileRequestV2::default_only("engine/system/shadow.shader.toml"),
-        ShaderTarget::Vulkan,
-    )
-    .unwrap();
-    assert_eq!(shadow.entry.variants.len(), 1);
-    assert_eq!(shadow.entry.variants[0].role, "shadow_depth");
-    assert!(!shadow.entry.variants[0].bindings.iter().any(|b| b.group == 1));
+    let mut targets = vec![ShaderTarget::Web, ShaderTarget::Vulkan];
+    if crate::compiler().is_file() || std::env::var_os("FALX_DXC").is_some() {
+        targets.push(ShaderTarget::Dx12);
+    }
+    for target in targets {
+        let shadow = compile_single_shader_v2(
+            workspace_root(),
+            &empty,
+            &ShaderCompileRequestV2::default_only("engine/system/shadow.shader.toml"),
+            target,
+        )
+        .unwrap();
+        let passes = &shadow.entry.variants;
+        assert_eq!(passes.len(), 2);
+        let depth = passes.iter().find(|v| v.role == "shadow_depth").unwrap();
+        assert!(!depth.bindings.iter().any(|b| b.group == 1));
+        let clear = passes.iter().find(|v| v.role == "shadow_clear").unwrap();
+        assert!(clear.bindings.is_empty());
+        assert_eq!(clear.stages.len(), 1);
+        assert_eq!(clear.stages[0].kind, Stage::Vertex);
+        assert!(clear.stages[0].inputs.is_empty());
+    }
 
     let vel = compile_single_shader_v2(
         workspace_root(),

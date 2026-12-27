@@ -1,6 +1,12 @@
-// FLXIRR01 baked diffuse lighting. Slot 22 is shared by the Forward geometry
+// FLXIRR01/02 baked diffuse lighting. Slot 22 is shared by the Forward geometry
 // pass and Deferred lighting (0..21 are occupied there). No additional texture.
-@group(0) @binding(22) public var<storage, read> irradiance_volume: array<vec4<f32>>;
+// Keep integer access to the shared storage. The reflection tail contains raw
+// half pairs that must not be canonicalized as floating point NaNs.
+@group(0) @binding(22) public var<storage, read> irradiance_volume: array<vec4<u32>>;
+
+fn grid_value(index: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(irradiance_volume[index]);
+}
 
 public struct VolumeLighting {
     front: vec3<f32>,
@@ -8,15 +14,16 @@ public struct VolumeLighting {
     confidence: f32,
 };
 
-public fn sample_irradiance_volume(world: vec3<f32>, geom_n: vec3<f32>, n: vec3<f32>) -> VolumeLighting {
+public fn sample_irradiance_volume(world: vec3<f32>, geom_n: vec3<f32>, n: vec3<f32>,
+                                   atlas_offset: u32, blend: f32) -> VolumeLighting {
     let empty = VolumeLighting(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
-    let origin_gain = irradiance_volume[0];
+    let origin_gain = grid_value(0u);
     // Old environments bind a single zero vec4. Do not access the grid.
     if (origin_gain.w <= 0.0) {
         return empty;
     }
-    let step_fade = irradiance_volume[1];
-    let dims_bias = irradiance_volume[2];
+    let step_fade = grid_value(1u);
+    let dims_bias = grid_value(2u);
     let dims = vec3<u32>(dims_bias.xyz);
     let point = (world - origin_gain.xyz) / step_fade.xyz;
     let edge = min(point, dims_bias.xyz - 1.0 - point);
@@ -29,19 +36,45 @@ public fn sample_irradiance_volume(world: vec3<f32>, geom_n: vec3<f32>, n: vec3<
     let p = clamp(point + geom_n * bias / step_fade.xyz, vec3<f32>(0.0), dims_bias.xyz - 1.0);
     let cell = min(vec3<u32>(p), dims - vec3<u32>(2u));
     let t = p - vec3<f32>(cell);
+    // FLXIRR02 stores a second lattice with identical visibility. Derive its
+    // extent from the validated binding and the optional reflection boundary.
+    // Both endpoints read only one state. Legacy grids always use state A.
+    var first = 3u;
+    var alternate = 0u;
+    if (blend > 0.0) {
+        let length = arrayLength(&irradiance_volume);
+        let end = select(length, min(length, atlas_offset), atlas_offset != 0u);
+        let stride = 6u * dims.x * dims.y * dims.z;
+        if (end == first + 2u * stride) {
+            if (blend >= 1.0) {
+                first += stride;
+            } else {
+                alternate = stride;
+            }
+        }
+    }
     var even = vec3<f32>(0.0);
     var odd = vec3<f32>(0.0);
     var weights = 0.0;
     for (var i = 0u; i < 8u; i += 1u) {
         let corner = vec3<u32>(i & 1u, (i >> 1u) & 1u, i >> 2u);
         let coord = cell + corner;
-        let start = 3u + 6u * (coord.x + dims.x * (coord.y + dims.y * coord.z));
-        let px = irradiance_volume[start];
-        let nx = irradiance_volume[start + 1u];
-        let py = irradiance_volume[start + 2u];
-        let ny = irradiance_volume[start + 3u];
-        let pz = irradiance_volume[start + 4u];
-        let nz = irradiance_volume[start + 5u];
+        let start = first + 6u * (coord.x + dims.x * (coord.y + dims.y * coord.z));
+        var px = grid_value(start);
+        var nx = grid_value(start + 1u);
+        var py = grid_value(start + 2u);
+        var ny = grid_value(start + 3u);
+        var pz = grid_value(start + 4u);
+        var nz = grid_value(start + 5u);
+        if (alternate != 0u) {
+            let b = start + alternate;
+            px = mix(px, grid_value(b), blend);
+            nx = mix(nx, grid_value(b + 1u), blend);
+            py = mix(py, grid_value(b + 2u), blend);
+            ny = mix(ny, grid_value(b + 3u), blend);
+            pz = mix(pz, grid_value(b + 4u), blend);
+            nz = mix(nz, grid_value(b + 5u), blend);
+        }
         // Rays store the distance to the first blocker in units of grid
         // spacing. Reject samples behind walls before normalizing weights.
         let delta = p - vec3<f32>(coord);

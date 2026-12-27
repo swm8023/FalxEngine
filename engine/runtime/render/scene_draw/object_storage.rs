@@ -16,6 +16,7 @@ const _: () = assert!(OBJECT_UNIFORM_BYTES == 192);
 pub const OBJECT_FLAG_PREV_TRANSFORM_VALID: u32 = 1 << 0;
 pub const OBJECT_FLAG_STANDARD_VERTEX_PATH: u32 = 1 << 1;
 pub const OBJECT_FLAG_RECEIVE_SHADOW: u32 = 1 << 2;
+pub const OBJECT_FLAG_DUAL_STATE_LIGHTMAP: u32 = 1 << 6;
 
 /// Packs object boolean flags and optional 0-based planar receiver index (`0..8`) into `u32`
 /// (`bits 15:8` store `idx + 1`, where `0` means no planar receiver).

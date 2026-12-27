@@ -42,6 +42,17 @@ impl RenderQueueRange {
             Self::All => true,
         }
     }
+
+    /// Alpha mode describes coverage. Even a fully covered glass fragment needs
+    /// the opaque scene behind it, so it belongs exclusively to the late queue.
+    #[inline]
+    pub(crate) fn matches_surface(self, alpha: AlphaMode, transmissive: bool) -> bool {
+        if transmissive {
+            matches!(self, Self::Transparent | Self::All)
+        } else {
+            self.matches(alpha)
+        }
+    }
 }
 
 /// Sorting strategy selected for a `RendererList`.
@@ -343,7 +354,10 @@ pub fn filter_visible_draws(
             if filter.exclude_slot == Some((obj.object_key, sub.submesh_index as usize)) {
                 continue;
             }
-            if !filter.queue.matches(sub.alpha_mode) {
+            if !filter
+                .queue
+                .matches_surface(sub.alpha_mode, sub.transmissive)
+            {
                 continue;
             }
             if let Some(req_trans) = filter.require_transmissive

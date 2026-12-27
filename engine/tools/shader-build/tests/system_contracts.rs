@@ -1,6 +1,6 @@
 //! Zero-GPU bidirectional contract integration test compiling every built-in non-Surface
 //! system, compute, skybox, UI, and modular post-processing shader from `engine/assets/shaders/`
-//! and validating all 27 Rust `RgPassParams` / `GpuUniform` contracts against compiled Naga
+//! and validating all 28 Rust system shader contracts against compiled Naga
 //! reflection and strict `ShaderIndex` lookup.
 use falx_runtime::fileloader::shader::{BindingKind, Stage, VariantValue};
 use falx_runtime::fileloader::shader_v2::ShaderLibraryV2;
@@ -73,8 +73,8 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
     let contracts = builtin_system_shader_contracts();
     assert_eq!(
         contracts.len(),
-        27,
-        "expected 7 core system + 20 modular post contracts"
+        28,
+        "expected 8 core system + 20 modular post contracts"
     );
 
     let mut seen_roles = HashSet::new();

@@ -41,6 +41,7 @@ export interface MeshRendererData {
     texture: string;
     uv_transform: [number, number, number, number];
     scale: number;
+    dual_state?: boolean;
     baked_model?: number[];
   };
 }

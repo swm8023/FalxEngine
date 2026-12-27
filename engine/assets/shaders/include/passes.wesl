@@ -8,7 +8,7 @@ public import super::scene_common::view;
 import super::scene_common::{
     Object, user_globals, lightmap_uv_coord,
     object_baked_scale, object_receive_shadow, object_excluded_lights,
-    object_planar_index_plus_1, object_planar_receiver,
+    object_planar_index_plus_1, object_planar_receiver, object_flags_bits,
 };
 import super::surface::{FragmentIn, SurfaceData, LightingContext};
 import super::gbuffer::{
@@ -40,6 +40,27 @@ import super::lighting::{
 @group(2) @binding(1) public var lightmap: texture_2d<f32>;
 @group(2) @binding(2) public var planar_color: texture_2d<f32>;
 
+// Decode to E / scale before blending. Both states share the same horizon AO.
+// LOD 0 and half-texel insets keep filtering inside the selected page.
+fn sample_lightmap(uv: vec2<f32>, flags: u32) -> vec4<f32> {
+    var coord = uv;
+    var t = 0.0;
+    if ((flags & (1u << 6u)) != 0u) {
+        t = view.probe_max.w;
+        let inset = vec2<f32>(0.5) / vec2<f32>(textureDimensions(lightmap, 0));
+        let page = vec2<f32>(0.5, 1.0);
+        coord = clamp(uv * page, inset, page - inset);
+        coord.x += select(0.0, 0.5, t >= 1.0);
+    }
+    let first = textureSampleLevel(lightmap, ibl_sampler, coord, 0.0);
+    var irradiance = first.rgb * first.rgb;
+    if (t > 0.0 && t < 1.0) {
+        let second = textureSampleLevel(lightmap, ibl_sampler, coord + vec2<f32>(0.5, 0.0), 0.0);
+        irradiance = mix(irradiance, second.rgb * second.rgb, t);
+    }
+    return vec4<f32>(irradiance, first.a);
+}
+
 fn tile_mask_pass(position: vec2<f32>, transparent: bool) -> u32 {
     let size = light_tiles[0];
     let tile = vec2<u32>(position) / 16u;
@@ -64,6 +85,21 @@ fn compute_view_dir(world_pos: vec3<f32>, capture: bool) -> vec3<f32> {
     let rows = transpose(view.view_projection);
     let ray_to_eye = select(view.eye.xyz - world_pos, -rows[2].xyz, all(rows[3].xyz == vec3<f32>(0.0)));
     return unit_vector(ray_to_eye) * select(1.0, view.planar_transform.y, capture);
+}
+
+// A capture cannot sample its own attachment. Approximate the transmitted beam
+// by a scalar destination weight, retaining the same Fresnel and extinction
+// terms as the primary glass shader. Premultiplied blending keeps highlights
+// and emission visible even when almost all background light passes through.
+fn glass_background_weight(s: SurfaceData, normal: vec3<f32>, v: vec3<f32>) -> f32 {
+    let eta = max(1.0, s.ior);
+    let ray = refract(-v, normal, 1.0 / eta);
+    let path = max(s.thickness, 0.0) / max(-dot(ray, normal), 0.06);
+    let absorption = pow(clamp(s.attenuation_color * s.base_color, vec3<f32>(1e-6), vec3<f32>(1.0)),
+        vec3<f32>(path / max(s.attenuation_distance, 1e-4)));
+    let f = (eta - 1.0) / (eta + 1.0);
+    let escape = (1.0 - f * f) * (1.0 - pow(1.0 - clamp(dot(normal, v), 0.0, 1.0), 5.0));
+    return escape * dot(absorption, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
 public fn make_lighting_context(fin: FragmentIn) -> LightingContext {
@@ -106,8 +142,12 @@ public fn evaluate_forward_surface(
     let raw_n = unit_vector(fin.world_normal);
     let geom_n = select(raw_n, -raw_n, surface.double_sided && dot(raw_n, v) < 0.0);
     let trans_raw = clamp(surface.transmission, 0.0, 1.0);
-    let transmission = select(0.0, trans_raw * (1.0 - clamp(surface.metallic, 0.0, 1.0)), trans_raw > 0.0 && !capture);
-    let is_trans = surface.alpha < 0.999 || transmission > 0.0;
+    let transmission = trans_raw * (1.0 - clamp(surface.metallic, 0.0, 1.0));
+    let flags = object_flags_bits(obj);
+    let coverage = select(surface.alpha, 1.0, (flags & (1u << 3u)) != 0u);
+    let blend_background = (flags & (1u << 4u)) != 0u;
+    let layered_snapshot = (flags & (1u << 5u)) != 0u;
+    let is_trans = coverage < 0.999 || transmission > 0.0 || blend_background || layered_snapshot;
 
     let sp = surface_to_shading_params(surface, geom_n, v, filtered_rough, transmission);
 
@@ -116,7 +156,7 @@ public fn evaluate_forward_surface(
     var baked = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (has_bake) {
         let lm_uv = lightmap_uv_coord(obj, fin.uv1);
-        baked = textureSampleLevel(lightmap, ibl_sampler, lm_uv, 0.0);
+        baked = sample_lightmap(lm_uv, flags);
     }
 
     let glossy_coat = sp.coat_weight > 0.1 && sp.coat_roughness < sp.roughness;
@@ -132,7 +172,7 @@ public fn evaluate_forward_surface(
     let mirror = sample_plane_tex(
         view, planar_color, ibl_sampler,
         pr.transform, pr.plane,
-        trans_raw, fin.world_pos, geom_n, reflected, width,
+        transmission, fin.world_pos, geom_n, reflected, width,
     );
     let excluded = object_excluded_lights(obj);
     let t_mask = tile_mask_pass(fin.clip_pos.xy, is_trans);
@@ -148,8 +188,7 @@ public fn evaluate_forward_surface(
     );
 
     var radiance = lit * view.env_params.y;
-    var coverage = select(surface.alpha, opaque_alpha, capture && !is_trans);
-    if (transmission > 0.0) {
+    if (transmission > 0.0 && !capture && !blend_background) {
         radiance += transmission * evaluate_transmitted_glass(
             view, obj, planar_color, ibl_sampler,
             fin.world_pos, fin.clip_pos, sp.n, v,
@@ -157,10 +196,22 @@ public fn evaluate_forward_surface(
             surface.ior, surface.thickness, surface.attenuation_distance,
             surface.attenuation_color, surface.lens_radius, surface.dispersion,
         );
-    } else if (capture && trans_raw > 0.0) {
-        coverage *= 1.0 - trans_raw * dot(surface.base_color, vec3<f32>(0.2126, 0.7152, 0.0722));
     }
-    return vec4<f32>(radiance, coverage);
+    if (blend_background || layered_snapshot) {
+        var keep = transmission * glass_background_weight(surface, sp.n, v);
+        if (layered_snapshot) {
+            // Refract the opaque scene once. Preserve earlier transparent layers
+            // by adding keep * (destination - opaque) through fixed-function blending.
+            let opaque = textureLoad(planar_color, vec2<i32>(fin.clip_pos.xy), 0).rgb;
+            // Keep the source nonnegative on unsigned HDR targets at refraction edges.
+            let limits = select(vec3<f32>(1.0), radiance / max(opaque, vec3<f32>(1e-5)),
+                opaque > vec3<f32>(1e-5));
+            keep = min(keep, min(limits.r, min(limits.g, limits.b)));
+            radiance -= opaque * keep;
+        }
+        return vec4<f32>(radiance * coverage, coverage * (1.0 - keep));
+    }
+    return vec4<f32>(radiance, select(coverage, opaque_alpha, capture && !is_trans));
 }
 
 // Deferred GBuffer BasePass packer invoked by synthesized `falx_gbuffer_fs`.
@@ -210,7 +261,7 @@ public fn pack_surface_gbuffer(
     var baked = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (out.has_bake) {
         let lm_uv = lightmap_uv_coord(obj, fin.uv1);
-        baked = textureSampleLevel(lightmap, ibl_sampler, lm_uv, 0.0);
+        baked = sample_lightmap(lm_uv, object_flags_bits(obj));
     }
 
     // Accumulate HDR Emissive + BakedDiffuse directly into MRT 0 SceneColor during BasePass.
@@ -234,7 +285,7 @@ public fn pack_surface_gbuffer(
         let multiple = single * mean_f * missing / max(vec3<f32>(1e-5), 1.0 - mean_f * missing);
         let k_d = max(vec3<f32>(0.0), 1.0 - single - multiple) * (1.0 - sp.metallic);
         let response = sp.base_color * k_d + multiple;
-        var baked_diff = baked.rgb * baked.rgb * baked_scale * response * mix(1.0, visibility, 0.32);
+        var baked_diff = baked.rgb * baked_scale * response * mix(1.0, visibility, 0.32);
         if (sp.coat_weight > 0.0) {
             let coat_nv = max(dot(sp.coat_n, v), 0.0);
             baked_diff *= (1.0 - sp.coat_weight * coat_fresnel(coat_nv));

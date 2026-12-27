@@ -54,6 +54,22 @@ def _grid(bounds_min, bounds_max, spacing):
     return origin, sizes, dims, blender
 
 
+def _transparent_slot(material):
+    """Only ignore an unconditionally clear, untinted, non-volumetric surface."""
+    if not material or not material.node_tree:
+        return False
+    for node in material.node_tree.nodes:
+        if node.type != "OUTPUT_MATERIAL" or not node.is_active_output:
+            continue
+        if node.inputs["Volume"].is_linked or not node.inputs["Surface"].is_linked:
+            continue
+        shader = node.inputs["Surface"].links[0].from_node
+        if shader.type == "BSDF_TRANSPARENT":
+            color = shader.inputs["Color"]
+            return not color.is_linked and min(color.default_value[:3]) >= .999
+    return False
+
+
 def _visibility(centers, sizes):
     """Trace bounded, axial rays against evaluated geometry, including instances.
 
@@ -76,7 +92,17 @@ def _visibility(centers, sizes):
         if not near.size:
             continue
         inv = matrix.inverted_safe()
-        bvh = BVHTree.FromObject(obj, graph)
+        # A fixture may share one mesh between a transparent bulb and an
+        # opaque cage. The axial occlusion test must use the same clear
+        # material slots as the Cycles transport pass.
+        clear = {i for i, slot in enumerate(obj.material_slots) if _transparent_slot(slot.material)}
+        if clear:
+            faces = [tuple(f.vertices) for f in obj.data.polygons if f.material_index not in clear]
+            if not faces:
+                continue
+            bvh = BVHTree.FromPolygons([v.co for v in obj.data.vertices], faces)
+        else:
+            bvh = BVHTree.FromObject(obj, graph)
         local = [inv @ Vector(centers[i]) for i in near]
         for axis, normal in enumerate(AXES):
             ray = inv.to_3x3() @ Vector(normal)
@@ -174,14 +200,28 @@ def _configure_device(stack, scene, device):
         _set(stack, scene.cycles, device="GPU")
 
 
+def _lighting_groups(scene, mixed_lights, exclude, switch_lights):
+    lamps = {o.name for o in scene.objects if o.type == "LIGHT"}
+    mixed = lamps if mixed_lights is None else set(mixed_lights)
+    excluded = set(exclude)
+    unknown = (mixed - lamps) | (excluded - set(scene.objects.keys()))
+    if unknown:
+        raise ValueError(f"Unknown light or excluded object: {sorted(unknown)}")
+    switches = set(switch_lights)
+    if switches - (mixed - excluded) or any(scene.objects[n].hide_render for n in switches):
+        raise ValueError("Switchable lights must be visible, non-excluded mixed lights")
+    return mixed, excluded, switches
+
+
 def bake_volume(output_path, *, bounds_min, bounds_max, spacing=0.6, samples=64,
-                mixed_lights=None, exclude=(), fade_cells=0.75, normal_bias=0.12,
+                mixed_lights=None, exclude=(), switch_lights=(), fade_cells=0.75, normal_bias=0.12,
                 gain=1.0, scene=None, device=None):
     """Bake diffuse E/pi in scene-linear units with scene lights and World.
 
     Mixed lights contribute indirect bounce only (default: all light objects).
     Lights outside that list and emissive geometry contribute both direct and
     indirect light. Exclude dynamic objects and lights by Blender object name.
+    A nonempty switch_lights group adds a second bake with just those lamps off.
     """
     scene = scene or bpy.context.scene
     if bpy.context.mode != "OBJECT" or scene != bpy.context.scene:
@@ -190,12 +230,7 @@ def bake_volume(output_path, *, bounds_min, bounds_max, spacing=0.6, samples=64,
             and 0 <= normal_bias <= 1 and 0 <= gain <= 256):
         raise ValueError("Invalid samples, fade, normal bias or gain")
     origin, sizes, dims, centers = _grid(bounds_min, bounds_max, spacing)
-    lamps = {o.name for o in scene.objects if o.type == "LIGHT"}
-    mixed = lamps if mixed_lights is None else set(mixed_lights)
-    excluded = set(exclude)
-    unknown = (mixed - lamps) | (excluded - set(scene.objects.keys()))
-    if unknown:
-        raise ValueError(f"Unknown light or excluded object: {sorted(unknown)}")
+    mixed, excluded, switches = _lighting_groups(scene, mixed_lights, exclude, switch_lights)
     print(f"Falx probes {tuple(map(int, dims))}, {samples} samples, {len(mixed)} mixed lights", flush=True)
     with ExitStack() as stack:
         _set(stack, scene.render, engine="CYCLES")
@@ -216,31 +251,42 @@ def bake_volume(output_path, *, bounds_min, bounds_max, spacing=0.6, samples=64,
         if mixed - excluded:
             # Separating the two passes avoids Monte Carlo subtraction noise
             # and preserves direct sky alongside all static diffuse bounces.
-            rgb = capture({"INDIRECT"})
-            for name in mixed - excluded:
+            states = [capture({"INDIRECT"})]
+            if switches:
+                print(f"Alternate irradiance, switching off {sorted(switches)}", flush=True)
+                for name in switches:
+                    _set(stack, scene.objects[name], hide_render=True)
+                states.append(capture({"INDIRECT"}))
+            for name in mixed - excluded - switches:
                 _set(stack, scene.objects[name], hide_render=True)
-            rgb += capture({"DIRECT"})
+            # Direct sky and non-mixed sources are invariant across states.
+            direct = capture({"DIRECT"})
+            for rgb in states:
+                rgb += direct
         else:
-            rgb = capture({"DIRECT", "INDIRECT"})
-        if not np.isfinite(rgb).all():
+            states = [capture({"DIRECT", "INDIRECT"})]
+        if not all(np.isfinite(rgb).all() for rgb in states):
             raise ValueError("Cycles returned non-finite probe radiance")
     values = np.zeros((len(centers), 6, 4), dtype="<f4")
     values[:, :, 3] = distances
-    values[valid, :, :3] = np.clip(rgb, 0, 65504)
     path = Path(output_path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = struct.pack("<8s12f", b"FLXIRR01", *origin, gain, *sizes, fade_cells, *dims, normal_bias)
+    magic = b"FLXIRR02" if switches else b"FLXIRR01"
+    header = struct.pack("<8s12f", magic, *origin, gain, *sizes, fade_cells, *dims, normal_bias)
     # Publish only complete grids to the editor's asset watcher.
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         try:
             tmp.write(header)
-            tmp.write(values.tobytes())
+            for rgb in states:
+                values[valid, :, :3] = np.clip(rgb, 0, 65504)
+                tmp.write(values.tobytes())
             tmp.close()
             os.replace(tmp.name, path)
         finally:
             tmp.close()
             Path(tmp.name).unlink(missing_ok=True)
-    print(f"Falx volume {path}: {valid.sum()}/{len(centers)} probes, mean E/pi={rgb.mean():.4f}", flush=True)
+    energy = ", ".join(f"{rgb.mean():.4f}" for rgb in states)
+    print(f"Falx volume {path}: {valid.sum()}/{len(centers)} probes, mean E/pi={energy}", flush=True)
     return path
 
 
@@ -253,6 +299,7 @@ def main():
     parser.add_argument("--samples", type=int, default=64)
     parser.add_argument("--device", choices=["CPU", "OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"])
     parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--switch-light", dest="switch_lights", action="append", default=[])
     light_group = parser.add_mutually_exclusive_group()
     light_group.add_argument("--mixed-light", dest="mixed_lights", action="append")
     light_group.add_argument("--all-static", dest="mixed_lights", action="store_const", const=[])

@@ -27,7 +27,7 @@ pub use filter::{
 pub use object_storage::{
     DEFAULT_OBJECT_RETIRE_IDLE_FRAMES, DRAW_INSTANCE_BYTES, DRAW_INSTANCE_VERTEX_ATTRS,
     DRAW_INSTANCE_VERTEX_LAYOUT, DrawInstance, DrawInstanceBuffer,
-    OBJECT_FLAG_PREV_TRANSFORM_VALID, OBJECT_FLAG_RECEIVE_SHADOW,
+    OBJECT_FLAG_DUAL_STATE_LIGHTMAP, OBJECT_FLAG_PREV_TRANSFORM_VALID, OBJECT_FLAG_RECEIVE_SHADOW,
     OBJECT_FLAG_STANDARD_VERTEX_PATH, OBJECT_UNIFORM_BYTES, ObjectBindGroupCache,
     ObjectStorageBindGroupCache, ObjectStorageKey, ObjectUniformData, ObjectUniformSlab,
     PREV_POSITION_VERTEX_ATTRS, PREV_POSITION_VERTEX_LAYOUT, PersistentObjectStorage,
@@ -789,6 +789,25 @@ mod tests {
         assert_eq!(storage.slot_of((1, None)), None);
         let reused = storage.upsert((9999, None), &ObjectUniformData::default());
         assert_eq!(reused, 0);
+    }
+
+    #[test]
+    fn dual_state_lightmap_flag_preserves_other_object_fields() {
+        let mut object = ObjectUniformData {
+            flags_bits: pack_object_flags(true, true, true, Some(7)) | 0b11_1000,
+            lightmap_uv: [0.75, 0.5, 0.25, 0.125],
+            baked_scale: 4.0,
+            ..Default::default()
+        };
+        let mut expected = [0; OBJECT_UNIFORM_BYTES];
+        object.write_bytes(&mut expected);
+        assert_eq!(expected[76], 0x3f);
+        assert_eq!(expected[77], 8);
+        expected[76] |= 0x40;
+        object.flags_bits |= OBJECT_FLAG_DUAL_STATE_LIGHTMAP;
+        let mut actual = [0; OBJECT_UNIFORM_BYTES];
+        object.write_bytes(&mut actual);
+        assert_eq!(actual, expected);
     }
 
     #[test]

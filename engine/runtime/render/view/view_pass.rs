@@ -67,7 +67,7 @@ pub(crate) fn build_view_pass_resources(
     frame_number: u64,
     scene_color_format: gfx::Format,
 ) -> Result<(ViewPassResources, Vec<([f32; 4], [f32; 4])>)> {
-    let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl, irradiance_volume) =
+    let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl, irradiance_volume, atlas_offset) =
         if let Some(ibl_h) = pass.environment.ibl
             && let Some(gpu_ibl) = cache.ibl(device, &pass.assets, ibl_h)?
         {
@@ -80,6 +80,7 @@ pub(crate) fn build_view_pass_resources(
                 gpu_ibl.sampler.clone(),
                 1.0_f32,
                 gpu_ibl.irradiance_volume.clone(),
+                gpu_ibl.local_reflections_offset,
             )
         } else {
             let fb = cache.fallbacks();
@@ -92,6 +93,7 @@ pub(crate) fn build_view_pass_resources(
                 fb.clamp_sampler.clone(),
                 0.0_f32,
                 None,
+                0,
             )
         };
     let shadow_sampler = cache.fallbacks().shadow_sampler.clone();
@@ -140,6 +142,8 @@ pub(crate) fn build_view_pass_resources(
             animation_seconds,
             post_plan.map_or(0., |p| p.next.sample_phase()),
             pass.environment.probe,
+            atlas_offset,
+            pass.global_params.baked_lighting_blend,
             if is_capture && pass.post_process.fog {
                 let [r, g, b] = pass.post_process.exterior_color;
                 [r, g, b, -pass.post_process.exterior_density]
