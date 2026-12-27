@@ -92,6 +92,8 @@ Application                           整个应用
 
 在玩法回调或世界命令内调用 `world.set_parent(child, new_parent)?` 后，层级传播会重新计算该子树。父子两端原来都静止也会刷新。新挂载 Cell 只补算新文件的根和后代，使同帧 LOD 判断读到正确位置。
 
+[变换传播](../../../engine/runtime/scene/hierarchy.rs)按存储顺序处理变化项。只有存在变化的父节点时，才需要沿祖先链排除会被父级带动的子树。相邻兄弟可共用刚读取的父矩阵。只有平移变化时，法线矩阵保持不变。
+
 换挂保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `LocalTransform`，访问到缺失它的节点时递归会停止。编辑器的结构编辑会经场景重建预览，路径与直接操作运行中的 `World` 有区别。
 
 ## 4. 一帧的先后顺序
@@ -109,6 +111,8 @@ Application                           整个应用
 | 7 | `begin_streaming_frame` 采集来源，`step_domains` 判定编辑域，`evaluate_levels`、`commit_levels`、`evaluate_cells`、`commit_cells` 依次执行 | 选择和实际挂卸各自计时，使用同一份来源快照和每世界预算 |
 | 8 | `select_lod` → `mesh_demand` → `material_demand` → `commit_bindings`，各用途的需求系统与 `reconcile` 更新持有者，`end_streaming_frame` 释放快照 | 需求变化时先持有新资源，满足条件后提交表现 |
 | 9 | `extract_world_delta` 提取增量与相机，最后一个世界之后 `pump_evictions` 统一回收 | 先汇总所有世界的持有者，渲染端按快照绘制 |
+
+只推进模拟时调用 `Application::simulate(dt)`。它复用上述调度并推进帧号，保留 UI 布局和交互、流送、绑定与回收，跳过第 6 步的绘制列表和第 9 步的绘制数据提取。宿主仍需处理资源完成和驻留回执。恢复 `frame` 时首帧全量同步，清除暂停绘制期间消失的对象。参见[纯 ECS 漫游](profiler.md#百万建筑和分层-hlod)。
 
 设置了 `active_world` 时，普通世界循环跳过其他槽位。没有指定活动槽位时会遍历所有世界。场景预览不执行玩法行为。单击 UI 资产会在独立的只读预览 World 中运行布局和绘制，既不运行行为也不处理游戏输入。
 

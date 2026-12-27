@@ -414,6 +414,14 @@ pub(crate) fn material_demand(
         let lightmap =
             mr.and_then(|m| m.lightmap.filter(|_| work.views.color(m.render_layer_mask)));
         for (&(idx, _), &mesh) in job.desired.iter().zip(&job.meshes) {
+            if job.reuse_tiers
+                && let Some(graph) = cache
+                    .as_ref()
+                    .and_then(|c| c.tiers.iter().find(|(i, _)| *i == idx))
+            {
+                job.tiers.push(graph.clone());
+                continue;
+            }
             let tier = node.as_ref().and_then(|n| n.tiers.get(idx as usize));
             let inherited: SmallVec<[_; 4]>;
             let positional = if let Some(t) = tier
@@ -464,6 +472,7 @@ pub(crate) fn material_demand(
                 lifecycle,
                 stats,
             );
+            work.targets.after(node);
             job.checked = ready.map(|ready| (lifecycle.readiness_revision(), ready));
             if (node.represents_group.is_some() || node.parent_group_id.is_some())
                 && let Some(groups) = groups.as_mut()

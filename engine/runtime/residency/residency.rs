@@ -12,6 +12,7 @@ pub use types::{
 };
 
 use crate::fileloader::uid::{AssetUid, ResourceKind, builtin_uids};
+use crate::foundation::collections::{HashMap as IdMap, HashSet as IdSet};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 struct LeaseOwner {
@@ -30,15 +31,15 @@ pub const DEFAULT_GPU_RETIRE_FRAMES: u64 = 3;
 #[derive(Default, crate::ecs::Resource)]
 pub struct AssetLifecycleManager {
     pub budget: AssetBudgetConfig,
-    entries: HashMap<(AssetUid, ResourceKind), AssetLifecycleEntry>,
-    active_leases: HashMap<u64, LeaseOwner>,
+    entries: IdMap<(AssetUid, ResourceKind), AssetLifecycleEntry>,
+    active_leases: IdMap<u64, LeaseOwner>,
     groups: HashMap<String, ActiveAssetGroup>,
     next_lease_id: u64,
     next_ticket: u64,
     material_revision: u64,
     readiness_revision: u64,
     recent_changes: VecDeque<(AssetUid, ResourceKind)>,
-    upload_candidates: HashSet<(AssetUid, ResourceKind)>,
+    upload_candidates: IdSet<(AssetUid, ResourceKind)>,
     next_eviction_check: Option<(AssetBudgetConfig, u64)>,
     current_frame: u64,
     pending_actions: Vec<LifecycleAction>,

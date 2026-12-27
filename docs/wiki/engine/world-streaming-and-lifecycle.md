@@ -21,6 +21,8 @@
 - **Streaming Source** 提供世界位置、半径缩放和优先级。多个来源一起参与判定。预载边界早于生效边界，退出边界包含滞回。移除一个来源时，其余来源和手动请求继续有效。
 - **Data Layer** 表示昼夜、任务阶段等可切换集合。未指定层的内容遵循原规则。指定多个层时任一层激活即可。固定 Level 仍遵守数据层。
 - **LOD** 依据距离或屏占比选择目标档。HLOD 的代理和子组由 [lod_cut.rs](../../../engine/runtime/scene/streaming/lod_cut.rs) 协调。在替换表示就绪前保留上一份有效绑定。材质解析见[跨档材质](shader-and-material.md#网格档位与材质槽)。
+  - [选档](../../../engine/runtime/scene/streaming/lod_cut/selection.rs)区分档位需求和整组显隐。相机移动后，目标档、预取档、依赖和输入均稳定的成员可以复用原有租约。
+  - [提交](../../../engine/runtime/scene/streaming/lod_cut/commit.rs)先汇总本帧的就绪情况，再从父到子决定各组是否展开。最后一个成员就绪时，其余已就绪成员和代理同帧切换。需要重新取回的代理仍然优先申请。
 
 [挂载实现](../../../engine/runtime/scene/streaming/level.rs) 把源文件内的 ID 映射到当前 World 的 Entity。通过放置路径和文件内 ID 解析本地引用，路径中包含祖先放置点。检测循环只检查当前祖先链。同一文件在两处独立放置是合法的。编辑器显示已流入的子层级，双击聚焦移动视点。聚焦本身不取得固定请求。
 

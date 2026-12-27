@@ -3,8 +3,8 @@
 use super::{DataLayerMembership, LevelActivity, PRIORITY_HIGH, WorldStreamingState};
 use crate::{
     ecs::{
-        Changed, Component, EcsWorld, Entity, IntoScheduleConfigs, Or, Query, RemovedComponents,
-        Res, ResMut, Resource,
+        Changed, Component, EcsWorld, Entity, IntoScheduleConfigs, Query, RemovedComponents, Res,
+        ResMut, Resource,
     },
     fileloader::uid::{AssetUid, ResourceKind as Kind},
     residency::{
@@ -44,29 +44,28 @@ enum Usage {
 
 type Key = (Entity, Usage, AssetUid, Kind);
 type AssetKey = (AssetUid, Kind);
+type TargetCounts = crate::foundation::collections::HashMap<AssetKey, usize>;
 
 #[derive(Default, Resource)]
 struct Demands {
     leases: HashMap<Key, AssetLease>,
     wanted: HashSet<Key>,
     operation: HashMap<AssetKey, bool>,
-    geometry: HashSet<AssetKey>,
+    geometry: TargetCounts,
 }
 
 impl Demands {
     fn operation_assets(&self) -> impl Iterator<Item = (AssetKey, bool)> + '_ {
         self.geometry
-            .iter()
+            .keys()
             .map(|&key| {
                 let gpu = matches!(key.1, Kind::Mesh | Kind::Texture | Kind::Ibl)
                     || self.operation.get(&key).copied().unwrap_or_default();
                 (key, gpu)
             })
-            .chain(
-                self.operation.iter().filter_map(|(&key, &gpu)| {
-                    (!self.geometry.contains(&key)).then_some((key, gpu))
-                }),
-            )
+            .chain(self.operation.iter().filter_map(|(&key, &gpu)| {
+                (!self.geometry.contains_key(&key)).then_some((key, gpu))
+            }))
     }
 }
 
@@ -351,34 +350,99 @@ fn reconcile(
     });
 }
 
-fn geometry_changed(
-    changed: Query<(), Or<(Changed<EntityAssetLeases>, Changed<LodCutNode>)>>,
-    mut removed_fixed: RemovedComponents<EntityAssetLeases>,
-    mut removed_lod: RemovedComponents<LodCutNode>,
-) -> bool {
-    let removed = !removed_fixed.is_empty() || !removed_lod.is_empty();
-    removed_fixed.clear();
-    removed_lod.clear();
-    removed || !changed.is_empty()
+fn target_keys(node: &LodCutNode) -> impl Iterator<Item = AssetKey> + '_ {
+    node.target_lod
+        .and_then(|lod| node.leased_lods.iter().find(|(tier, _)| *tier == lod))
+        .into_iter()
+        .flat_map(|(_, leases)| leases.iter().map(|l| (l.uid, l.kind)))
+}
+
+/// One frame's edits to the distinct target set. The authoritative receipts
+/// stay on the entity. No permanent per-entity copy or reverse index.
+#[derive(Default)]
+pub(super) struct TargetChanges {
+    synced: bool,
+    incremental: bool,
+    removed: Vec<AssetKey>,
+    added: Vec<AssetKey>,
+}
+
+impl TargetChanges {
+    pub(super) fn begin(&mut self) {
+        self.incremental = std::mem::take(&mut self.synced);
+        self.removed.clear();
+        self.added.clear();
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.incremental = false;
+    }
+
+    pub(super) fn before(&mut self, node: &LodCutNode) {
+        if self.incremental {
+            self.removed.extend(target_keys(node));
+        }
+    }
+
+    pub(super) fn after(&mut self, node: &LodCutNode) {
+        if self.incremental {
+            self.added.extend(target_keys(node));
+        }
+    }
+
+    fn apply(&self, target: &mut TargetCounts) -> bool {
+        for key in &self.removed {
+            let Some(count) = target.get_mut(key) else {
+                // The progress resource may have been reset independently.
+                return false;
+            };
+            *count -= 1;
+            if *count == 0 {
+                target.remove(key);
+            }
+        }
+        for &key in &self.added {
+            *target.entry(key).or_default() += 1;
+        }
+        true
+    }
 }
 
 fn geometry_progress(
     mut state: ResMut<Demands>,
-    fixed: Query<(Entity, &EntityAssetLeases)>,
-    lods: Query<(Entity, &LodCutNode)>,
+    work: Option<ResMut<super::lod_cut::BindingWork>>,
+    changed_fixed: Query<(), Changed<EntityAssetLeases>>,
+    mut removed_fixed: RemovedComponents<EntityAssetLeases>,
+    mut removed_lod: RemovedComponents<LodCutNode>,
+    fixed: Query<&EntityAssetLeases>,
+    lods: Query<&LodCutNode>,
 ) {
-    // A render lease already names its entity and tier. Progress only needs
-    // the distinct target keys; keep no second copy of each lease/owner.
+    // A detached component can have its leases drained before despawn.
+    // Rebuild on structural changes and direct edits outside the LOD pipeline.
+    let removed = !removed_fixed.is_empty() || !removed_lod.is_empty();
+    removed_fixed.clear();
+    removed_lod.clear();
     let target = &mut state.geometry;
-    target.clear();
-    for (_, mesh) in &fixed {
-        target.extend(mesh.leases.iter().map(|lease| (lease.uid, lease.kind)));
-    }
-    for (_, node) in &lods {
-        if let Some(lod) = node.target_lod
-            && let Some((_, leases)) = node.leased_lods.iter().find(|(tier, _)| *tier == lod)
+    if let Some(mut work) = work {
+        let edits = &mut work.targets;
+        edits.synced = true;
+        if std::mem::take(&mut edits.incremental)
+            && !removed
+            && changed_fixed.is_empty()
+            && edits.apply(target)
         {
-            target.extend(leases.iter().map(|lease| (lease.uid, lease.kind)));
+            return;
+        }
+    }
+    target.clear();
+    for mesh in &fixed {
+        for lease in &mesh.leases {
+            *target.entry((lease.uid, lease.kind)).or_default() += 1;
+        }
+    }
+    for node in &lods {
+        for key in target_keys(node) {
+            *target.entry(key).or_default() += 1;
         }
     }
 }
@@ -393,7 +457,7 @@ pub(crate) fn systems() -> crate::ecs::schedule::ScheduleConfigs<crate::ecs::sys
             play_demand,
             behavior_demand,
             ui_demand,
-            geometry_progress.run_if(geometry_changed),
+            geometry_progress,
         ),
         reconcile,
     )
@@ -462,7 +526,7 @@ pub fn describe(world: &World) -> HashMap<AssetUid, Vec<String>> {
 /// walks the scene or starts a new read.
 pub fn in_operation(ecs: &EcsWorld, uid: AssetUid, kind: Kind) -> bool {
     ecs.get_resource::<Demands>().is_some_and(|state| {
-        state.operation.contains_key(&(uid, kind)) || state.geometry.contains(&(uid, kind))
+        state.operation.contains_key(&(uid, kind)) || state.geometry.contains_key(&(uid, kind))
     })
 }
 

@@ -20,6 +20,7 @@ use crate::fileloader::{
     uid::{AssetUid, ResourceKind},
     world_format::{GroupDesc, LodMetric, SectionId, WorldManifest},
 };
+use crate::foundation::collections::HashMap;
 use crate::foundation::math::Vec3;
 use crate::render::skinning::SkinPose;
 use crate::residency::{AssetLease, AssetLifecycleManager, AssetLoadMode};
@@ -28,7 +29,7 @@ use crate::scene::{
     WorldTransform, assets::BindingCursor, components::MeshRendererSpec,
 };
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
+use std::collections::{HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
@@ -493,6 +494,7 @@ pub(crate) struct CachedBindings {
 /// Counts actual work, including scans that find no change. Cleared at selection.
 #[derive(Resource, Copy, Clone, Debug, Default)]
 pub struct BindingStats {
+    pub full_refresh: bool,
     pub lod_scanned: usize,
     pub lod_selected: usize,
     pub mesh_scanned: usize,
@@ -507,11 +509,22 @@ struct Job {
     entity: Entity,
     visible: bool,
     manual: bool,
+    reuse_tiers: bool,
     metric: f32,
     desired: SmallVec<[(u8, u8); 4]>,
     meshes: SmallVec<[AssetUid; 2]>,
     tiers: PreparedTiers,
     checked: Option<(u64, bool)>,
+}
+
+/// A group can change its cut after the last sibling reports readiness this
+/// tick. Stable members need neither a copied dependency graph nor new leases.
+struct CutCheck {
+    entity: Entity,
+    metric: f32,
+    parent: Option<u32>,
+    proxy: Option<u32>,
+    displayed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -524,8 +537,11 @@ enum Invalidation {
 /// including when a whole cell is despawned before the next selection.
 #[derive(Resource, Default)]
 pub(crate) struct BindingWork {
+    pub(super) targets: super::demand::TargetChanges,
+    last_commit: Option<crate::ecs::Tick>,
     detached: removal::Detached,
     jobs: Vec<Job>,
+    cut_checks: Vec<CutCheck>,
     sources: SourceList,
     camera: Option<Entity>,
     tan_half_fov: f32,
@@ -537,6 +553,7 @@ pub(crate) struct BindingWork {
     readiness: u64,
     refresh: bool,
     changed_assets: HashMap<AssetKey, Invalidation>,
+    only_mesh_changes: bool,
     removed: HashSet<Entity>,
     graphs: HashMap<u64, (Weak<PreparedMesh>, u64, u64)>,
     slot_sets: HashMap<u64, Weak<[MaterialOverride]>>,

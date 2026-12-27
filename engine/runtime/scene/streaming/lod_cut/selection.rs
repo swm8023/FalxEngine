@@ -54,30 +54,45 @@ fn changed(input: &InputsItem<'_, '_>) -> bool {
 }
 
 fn invalidation(
-    changes: &HashMap<AssetKey, Invalidation>,
+    work: &BindingWork,
     cache: Option<&CachedBindings>,
     binding: Option<&MeshBinding>,
 ) -> Option<Invalidation> {
+    let changes = &work.changed_assets;
     if changes.is_empty() {
         return None;
     }
+    // Most moving frames deliver geometry only. A graph has at most one
+    // mesh key. Avoid chasing the full palette and texture list in that case.
+    let graph_change = |graph: &PreparedMesh| {
+        if work.only_mesh_changes {
+            return changes.get(&(graph.mesh, ResourceKind::Mesh)).copied();
+        }
+        let mut change = None;
+        for key in &graph.assets {
+            match changes.get(key) {
+                Some(Invalidation::Payload) => return Some(Invalidation::Payload),
+                Some(Invalidation::Ready) => change = Some(Invalidation::Ready),
+                None => {}
+            }
+        }
+        change
+    };
     let bound = binding.and_then(|b| b.0.as_ref());
     let mut covered = false;
     let mut reason = None;
     if let Some(cache) = cache {
         for (_, graph) in &cache.tiers {
-            for key in &graph.assets {
-                match changes.get(key) {
-                    Some(Invalidation::Payload) => return Some(Invalidation::Payload),
-                    Some(Invalidation::Ready) => reason = Some(Invalidation::Ready),
-                    None => {}
-                }
+            match graph_change(graph) {
+                Some(Invalidation::Payload) => return Some(Invalidation::Payload),
+                Some(Invalidation::Ready) => reason = Some(Invalidation::Ready),
+                None => {}
             }
             covered |= bound.is_some_and(|p| Arc::ptr_eq(p, graph));
         }
     }
     // The outgoing palette can be evicted while a replacement is pending.
-    if !covered && bound.is_some_and(|p| p.assets.iter().any(|k| changes.contains_key(k))) {
+    if !covered && bound.is_some_and(|p| graph_change(p).is_some()) {
         return Some(Invalidation::Ready);
     }
     reason
@@ -129,6 +144,7 @@ fn share_tiers(pool: &mut HashMap<u64, Weak<[LodTierRef]>>, node: &mut Mut<'_, L
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn select_lod(
+    tick: crate::ecs::system::SystemChangeTick,
     mut work: ResMut<BindingWork>,
     mut stats: ResMut<BindingStats>,
     store: Res<AssetStore>,
@@ -157,6 +173,8 @@ pub(crate) fn select_lod(
     let replaced = stats.materials_rebuilt != 0 || stats.leases_released != 0;
     *stats = BindingStats::default();
     work.jobs.clear();
+    work.cut_checks.clear();
+    work.targets.begin();
     work.removed.clear();
     // Changed<T> alone cannot detect the removal of an override or gate.
     let mut had_removals = false;
@@ -222,6 +240,11 @@ pub(crate) fn select_lod(
         work.layers = active_layers.cloned();
     }
     work.views = views;
+    work.only_mesh_changes = work
+        .changed_assets
+        .keys()
+        .all(|key| key.1 == ResourceKind::Mesh);
+    stats.full_refresh = work.refresh;
     work.readiness = readiness;
     let tan_half_fov = view
         .as_deref()
@@ -243,6 +266,7 @@ pub(crate) fn select_lod(
     // A sibling may close the last hole of a replacement set. Decide whether
     // the whole cut needs reevaluation before skipping any unchanged members.
     let has_groups = groups.as_ref().is_some_and(|g| !g.states.is_empty());
+    let mut ungrouped_changed = false;
     work.groups_dirty = work.has_groups != has_groups
         || work.detached.groups_changed()
         || (has_groups
@@ -253,28 +277,43 @@ pub(crate) fn select_lod(
                     .iter_mut()
                     .any(|(entity, node, transform, input, cache, binding)| {
                         stats.lod_scanned += 1;
-                        (node.parent_group_id.is_some() || node.represents_group.is_some())
-                            && (node.is_changed()
-                                || changed(&input)
-                                || work.removed.contains(&entity)
-                                || invalidation(&work.changed_assets, cache, binding).is_some()
-                                || node.use_live_transform
-                                    && transform.as_ref().is_some_and(DetectChanges::is_changed))
+                        let changed = node.is_changed()
+                            || changed(&input)
+                            || work.removed.contains(&entity)
+                            || invalidation(work, cache, binding).is_some()
+                            || node.use_live_transform
+                                && transform.as_ref().is_some_and(DetectChanges::is_changed);
+                        let grouped =
+                            node.parent_group_id.is_some() || node.represents_group.is_some();
+                        ungrouped_changed |= changed && !grouped;
+                        changed && grouped
                     })));
     work.has_groups = has_groups;
+    if has_groups && !work.groups_dirty && !ungrouped_changed {
+        return;
+    }
     for (entity, mut node, transform, input, cache, binding) in &mut nodes {
         stats.lod_scanned += 1;
         let grouped = node.parent_group_id.is_some() || node.represents_group.is_some();
+        // A lease update or cut switch since the previous selection is an
+        // output of this pipeline. Only later edits invalidate the tier inputs.
+        let edited = node.is_changed()
+            && work
+                .last_commit
+                .is_none_or(|last| node.last_changed().is_newer_than(last, tick.this_run()));
+        if edited {
+            work.targets.invalidate();
+        }
         let inputs_dirty = work.refresh
-            || node.is_changed()
+            || edited
             || changed(&input)
             || (!work.removed.is_empty() && work.removed.contains(&entity));
         let change = if inputs_dirty {
             Some(Invalidation::Payload)
         } else {
-            invalidation(&work.changed_assets, cache, binding)
+            invalidation(work, cache, binding)
         };
-        let dirty = (grouped && work.groups_dirty) || change.is_some();
+        let dirty = (grouped && work.groups_dirty) || change.is_some() || node.is_changed();
         if !dirty
             && !camera_changed
             && !(node.use_live_transform
@@ -313,7 +352,8 @@ pub(crate) fn select_lod(
         let parent_pinned = parent.is_some_and(|g| g.manual_pin_count > 0);
         // If the proxy has been evicted, request it on the frame of collapse.
         // The commit stage will keep the fine children visible until it returns.
-        let rep_wants_reload = node.represents_group.and_then(group).is_some_and(|g| {
+        let proxy = node.represents_group.and_then(group);
+        let rep_wants_reload = proxy.is_some_and(|g| {
             g.wants_proxy_reload
                 || g.is_split
                     && g.manual_pin_count == 0
@@ -336,9 +376,6 @@ pub(crate) fn select_lod(
             .filter(|_| wants_lease_any || manual)
             .map(|idx| idx as u8);
         let retarget = node.target_lod != target_lod;
-        if retarget {
-            node.target_lod = target_lod;
-        }
         let mut desired = SmallVec::<[(u8, u8); 4]>::new();
         if wants_lease_any {
             for (idx, tier) in node.tiers.iter().enumerate() {
@@ -380,8 +417,26 @@ pub(crate) fn select_lod(
             .iter()
             .map(|v| v.0)
             .eq(desired.iter().map(|v| v.0));
-        if !dirty && !retarget && same_tiers {
+        if change.is_none()
+            && !retarget
+            && same_tiers
+            && !rep_wants_reload
+            && !proxy.is_some_and(|g| g.self_ready != node.reported_ready_as_proxy)
+        {
+            if grouped && work.groups_dirty && visible && cache.is_some() {
+                work.cut_checks.push(CutCheck {
+                    entity,
+                    metric: metric_val,
+                    parent: node.parent_group_id,
+                    proxy: node.represents_group,
+                    displayed: binding.is_some_and(MeshBinding::is_visible),
+                });
+            }
             continue;
+        }
+        work.targets.before(&node);
+        if retarget {
+            node.target_lod = target_lod;
         }
         let tiers = if same_tiers && change != Some(Invalidation::Payload) {
             cache.map(|c| c.tiers.clone()).unwrap_or_default()
@@ -392,6 +447,7 @@ pub(crate) fn select_lod(
             entity,
             visible,
             manual,
+            reuse_tiers: change != Some(Invalidation::Payload),
             metric: metric_val,
             desired,
             meshes: SmallVec::new(),
@@ -444,7 +500,7 @@ pub(crate) fn mesh_demand(
         let tiers = if dirty {
             PreparedTiers::new()
         } else {
-            match invalidation(&work.changed_assets, cache, binding) {
+            match invalidation(work, cache, binding) {
                 None => continue,
                 Some(Invalidation::Ready) => cache.map(|c| c.tiers.clone()).unwrap_or_default(),
                 Some(Invalidation::Payload) => PreparedTiers::new(),
@@ -468,6 +524,7 @@ pub(crate) fn mesh_demand(
             entity,
             visible,
             manual: mode == AssetLoadMode::OnDemand,
+            reuse_tiers: false,
             metric: 0.,
             desired,
             meshes,

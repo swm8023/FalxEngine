@@ -825,9 +825,25 @@ fn partitioned_level_load_pin_and_nested_entity_holds_are_per_placement() {
     camera(&mut world, 0.);
     step_world_streaming(&mut world, &store, &mut lifecycle);
     assert_eq!(count(&world), 1000);
+    let children = |w: &World| {
+        w.ecs
+            .get::<crate::ecs::BevyChildren>(east)
+            .unwrap()
+            .to_vec()
+    };
+    let mut survivors = children(&world);
+    let leaving = world.ecs.get::<crate::scene::CellMembership>(b).unwrap().0;
+    survivors.retain(|&e| {
+        world
+            .ecs
+            .get::<crate::scene::CellMembership>(e)
+            .is_none_or(|m| m.0 != leaving)
+    });
     assert!(world.request_streaming(Some(west), StreamRequest::PinLevel(east), false));
     step_world_streaming(&mut world, &store, &mut lifecycle);
     assert_eq!(count(&world), 940);
+    assert!(!world.ecs.contains_entity(b));
+    assert_eq!(children(&world), survivors);
     assert_eq!(world.resolve_instance_path(&[1, 1]), Some(a));
     assert!(world.unpin_entity(c));
     step_world_streaming(&mut world, &store, &mut lifecycle);

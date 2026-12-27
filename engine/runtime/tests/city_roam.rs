@@ -369,10 +369,14 @@ fn run_metro(ecs_only: bool) {
     let mut r = Roam::metropolis();
     r.ecs_only = ecs_only;
     let mut boundary = BindingStats::default();
+    let mut refreshes = BTreeMap::new();
     let mut audit = metro::Audit::default();
     for step in metro::route() {
         r.advance(step.phase, step.point, true);
         let b = r.app.worlds[&WORLD].ecs.resource::<BindingStats>();
+        if b.full_refresh {
+            *refreshes.entry(step.phase).or_insert(0) += 1;
+        }
         if step.phase == "boundary" {
             boundary.mesh_changed += b.mesh_changed;
             boundary.materials_rebuilt += b.materials_rebuilt;
@@ -385,6 +389,7 @@ fn run_metro(ecs_only: bool) {
         }
     }
     audit.report();
+    println!("full binding refreshes={refreshes:?}");
     println!(
         "boundary total jobs={} rebuilt={} commits={}",
         boundary.mesh_changed, boundary.materials_rebuilt, boundary.bindings_committed
@@ -399,6 +404,65 @@ fn run_metro(ecs_only: bool) {
     for (phase, samples) in &mut r.phases {
         city::report(phase, samples);
     }
+}
+
+#[test]
+#[ignore = "independent full target-set check on every frame of the dense city"]
+fn city_hlod_progress() {
+    use falx_runtime::scene::{EntityAssetLeases, LodCutNode, streaming::demand};
+    let mut r = Roam::metropolis();
+    r.ecs_only = true;
+    let mut expected = HashSet::new();
+    for step in metro::route() {
+        r.advance(step.phase, step.point, true);
+        let ecs = &r.app.worlds[&WORLD].ecs;
+        expected.clear();
+        if let Some(mut fixed) = ecs.try_query::<&EntityAssetLeases>() {
+            for holder in fixed.iter(ecs) {
+                expected.extend(holder.leases.iter().map(|l| (l.uid, l.kind)));
+            }
+        }
+        if let Some(mut lods) = ecs.try_query::<&LodCutNode>() {
+            for node in lods.iter(ecs) {
+                for (tier, leases) in &node.leased_lods {
+                    if Some(*tier) == node.target_lod {
+                        expected.extend(leases.iter().map(|l| (l.uid, l.kind)));
+                    }
+                }
+            }
+        }
+        let actual = demand::scene_progress(ecs, &r.app.lifecycle);
+        assert_eq!(actual.total, expected.len(), "{}", step.phase);
+        for &(uid, kind) in &expected {
+            assert!(
+                demand::in_operation(ecs, uid, kind),
+                "{}: {uid:?} {kind:?}",
+                step.phase
+            );
+        }
+    }
+}
+
+#[test]
+fn city_hlod_stable_cut_skips_material_work() {
+    let mut r = Roam::metropolis();
+    r.ecs_only = true;
+    let mut audit = metro::Audit::default();
+    let mut point = [0.; 2];
+    for step in metro::route()
+        .into_iter()
+        .take_while(|s| s.phase == "skyline")
+    {
+        r.advance(step.phase, step.point, true);
+        audit.observe_ecs(&r.app, &step);
+        point = step.point;
+    }
+    point[0] += 1.;
+    r.advance("skyline", point, true);
+    let stats = r.app.worlds[&WORLD].ecs.resource::<BindingStats>();
+    assert!(stats.lod_selected >= city::LEVELS as usize);
+    assert_eq!(stats.mesh_changed, 0);
+    assert_eq!(stats.bindings_committed, 0);
 }
 
 #[test]

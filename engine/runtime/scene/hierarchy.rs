@@ -2,19 +2,20 @@ use super::{Children, LocalTransform, Parent, WorldTransform};
 use crate::ecs::{DetectChanges, EcsWorld, EcsWorldExt, Entity, Tick, With, Without};
 use crate::foundation::math::Mat4;
 
-use crate::ecs::{Changed, Commands, Or, Query, RemovedComponents, system::Local};
-use std::collections::HashSet;
+use crate::ecs::{Changed, Commands, Or, Query, RemovedComponents, query::Has, system::Local};
+use crate::foundation::collections::HashSet;
 
 #[derive(Default)]
 pub(crate) struct DirtySubtrees {
-    dirty: HashSet<Entity>,
+    roots: Vec<Entity>,
+    branches: HashSet<Entity>,
     stack: Vec<(Entity, Mat4)>,
 }
 
 type TransformChanges<'w, 's> = Query<
     'w,
     's,
-    Entity,
+    (Entity, Has<Children>),
     (
         With<LocalTransform>,
         Or<(
@@ -36,43 +37,81 @@ pub(crate) fn propagate_dirty_transforms(
     mut work: Local<DirtySubtrees>,
     mut commands: Commands,
 ) {
-    let DirtySubtrees { dirty, stack } = &mut *work;
-    dirty.clear();
-    dirty.extend(&changes);
-    dirty.extend(detached.read().filter(|e| poses.contains(*e)));
-    'roots: for &root in dirty.iter() {
-        let mut cursor = root;
-        while let Ok(p) = parents.get(cursor) {
-            cursor = p.parent();
-            if dirty.contains(&cursor) {
-                continue 'roots;
-            }
+    let DirtySubtrees {
+        roots,
+        branches,
+        stack,
+    } = &mut *work;
+    roots.clear();
+    branches.clear();
+    // Changed query results are unique and in storage order. Only entities
+    // with children can subsume another changed subtree.
+    for (e, branch) in &changes {
+        roots.push(e);
+        if branch {
+            branches.insert(e);
         }
-        let matrix = parents
-            .get(root)
-            .ok()
-            .and_then(|p| poses.get(p.parent()).ok()?.1)
-            .map_or(Mat4::IDENTITY, |t| t.model);
-        stack.push((root, matrix));
     }
-    while let Some((entity, parent)) = stack.pop() {
-        let Ok((local, current)) = poses.get_mut(entity) else {
-            continue;
-        };
-        let model = parent * local.0.matrices().0;
-        if current.as_ref().is_none_or(|wt| wt.model != model) {
-            let next = WorldTransform {
-                model,
-                normal_to_world: normal_matrix_from_model(model),
-            };
-            if let Some(mut wt) = current {
-                *wt = next;
-            } else {
-                commands.entity(entity).insert(next);
+    for e in detached.read() {
+        if poses.contains(e) && !changes.contains(e) && branches.insert(e) {
+            roots.push(e);
+        }
+    }
+    let mut last_parent = None;
+    'roots: for &root in roots.iter() {
+        let parent = parents.get(root).ok().map(Parent::parent);
+        if !branches.is_empty() {
+            let mut cursor = parent;
+            while let Some(e) = cursor {
+                if branches.contains(&e) {
+                    continue 'roots;
+                }
+                cursor = parents.get(e).ok().map(Parent::parent);
             }
         }
-        if let Ok(descendants) = children.get(entity) {
-            stack.extend(descendants.iter().map(|&e| (e, model)));
+        let matrix = parent.map_or(Mat4::IDENTITY, |e| {
+            if let Some((id, m)) = last_parent
+                && e == id
+            {
+                return m;
+            }
+            let m = poses
+                .get(e)
+                .ok()
+                .and_then(|(_, wt)| wt)
+                .map_or(Mat4::IDENTITY, |wt| wt.model);
+            last_parent = Some((e, m));
+            m
+        });
+        stack.push((root, matrix));
+        while let Some((entity, parent)) = stack.pop() {
+            let Ok((local, current)) = poses.get_mut(entity) else {
+                continue;
+            };
+            let model = parent * local.0.matrices().0;
+            if current.as_ref().is_none_or(|wt| wt.model != model) {
+                // Translation does not affect the inverse-transpose basis.
+                let normal_to_world = current
+                    .as_ref()
+                    .filter(|wt| {
+                        wt.model.x_axis == model.x_axis
+                            && wt.model.y_axis == model.y_axis
+                            && wt.model.z_axis == model.z_axis
+                    })
+                    .map_or_else(|| normal_matrix_from_model(model), |wt| wt.normal_to_world);
+                let next = WorldTransform {
+                    model,
+                    normal_to_world,
+                };
+                if let Some(mut wt) = current {
+                    *wt = next;
+                } else {
+                    commands.entity(entity).insert(next);
+                }
+            }
+            if let Ok(descendants) = children.get(entity) {
+                stack.extend(descendants.iter().map(|&e| (e, model)));
+            }
         }
     }
 }

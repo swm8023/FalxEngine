@@ -138,7 +138,14 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 
 父级代理等到整组子项的入口档就绪再让出显示。车辆随明细文件创建和销毁，由 World Schedule 中的 `drive` 更新位置。车辆沿各自街区内的车道循环，不参与静态建筑的替换组。每个明细文件有 384 个实体，超过默认每帧 256 个实体的软预算，因此要同时看整文件提交、延后帧和实际运动数量。
 
+单测 ECS 时用 `city_hlod_ecs` 记录各阶段耗时，用 `city_hlod_ecs_timings` 单独定位系统开销。两者都调用 [Application::simulate](../../../engine/runtime/application/application.rs)。计时包含相机命令、成品安装、模拟驻留回执、玩法和世界系统、资源请求与回收队列。文件生成、回执模拟器和逐帧检查在计时区间外。测试跳过 UI 绘制列表、渲染场景提取与同步、CPU 绘制帧构造和实际 GPU 工作。完整 CPU 路径保留在 `city_hlod_roam`，Vulkan 绘制单独运行。
+
+`boundary total` 统计 128 帧跨界期间交给资源系统的任务数、实际重建的材质依赖图数和修改的绑定数。结合 `full binding refreshes`、读取次数和移动量判断是否存在重复工作。另用 `city_hlod_progress` 逐帧从固定网格和目标 LOD 租约重建唯一资源集合，与进度系统的总数和成员逐一核对。
+
 ```powershell
+cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_ecs --nocapture --test-threads=1
+cargo test --release --locked -p falx-runtime --features ecs-monitor --test city_roam -- --ignored --exact city_hlod_ecs_timings --nocapture --test-threads=1
+cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_progress --test-threads=1
 cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_roam --nocapture --test-threads=1
 cargo test --release --locked -p falx-runtime --features ecs-monitor --test city_roam -- --ignored --exact city_hlod_system_timings --nocapture --test-threads=1
 cargo test --release --locked -p falx-shader-build --features city-gpu --test city_gpu -- --ignored --exact city_hlod_gpu --nocapture --test-threads=1
@@ -146,6 +153,6 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 
 路线在原有跨区、穿越、折返、瞬移和回访前后增加城外观测，延长落点停留以检查挂载队列排空。相机静止时车流继续运动。高速穿越时近景可能来不及展开，解读耗时要同时看 `activity` 中的实际移动车辆和精细街区数量。
 
-[逐帧检查](../../../engine/runtime/tests/city_roam/metro_audit.rs)从首轮城区代理齐备开始，在计时区间外根据 RenderScene 的可见网格和世界矩阵检查每个街区。每处应恰好由城区代理、街区代理或完整的 256 个建筑位置之一覆盖。车辆按连续两帧同一实体的位移计数。Vulkan 另与同机位的空场景做像素比较，驻点使用整幅图，其余帧采样。覆盖检查反映模型提交情况，像素比较用于排查整帧空白，不能排除所有轮廓跳变。
+[逐帧检查](../../../engine/runtime/tests/city_roam/metro_audit.rs)从首轮城区代理齐备开始，在计时区间外检查每个街区。纯 ECS 路线读取实际提交的 `MeshBinding`、固定网格、可见性与 `WorldTransform`，绘制路线读取 RenderScene 的可见网格和世界矩阵。每处应恰好由城区代理、街区代理或完整的 256 个建筑位置之一覆盖。车辆按连续两帧同一实体的位移计数。Vulkan 另与同机位的空场景做像素比较，驻点使用整幅图，其余帧采样。覆盖检查反映模型提交情况，像素比较用于排查整帧空白，不能排除所有轮廓跳变。
 
 Vulkan 输出的 `stage/<阶段>/...` 分别记录命令和资源安装、帧调度、上传同步、绘制提交、等待 GPU 与结果收集。每段独立计算分位数，整帧延迟直接读取 `wall`。开展两种场景的对照时保持设备和构建配置一致，同时记录各自的实际激活量、材质复杂度与预热状态。

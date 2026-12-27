@@ -6,8 +6,9 @@ use crate::fileloader::{
     },
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
+use crate::foundation::collections::HashMap;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,

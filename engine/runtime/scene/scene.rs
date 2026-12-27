@@ -672,7 +672,9 @@ impl World {
                 holder.leases.clear();
             }
         }
-        if let Some(mut table) = self.ecs.get_resource_mut::<GroupResidencyTable>() {
+        if (child_dec.is_some() || proxy_clear.is_some())
+            && let Some(mut table) = self.ecs.get_resource_mut::<GroupResidencyTable>()
+        {
             if let Some(gid) = child_dec
                 && let Some(g) = table.get_mut(gid)
             {
@@ -727,7 +729,9 @@ impl World {
         mut lifecycle: Option<&mut AssetLifecycleManager>,
     ) -> Vec<Entity> {
         let mut entities = Vec::new();
+        let mut placement = None;
         if let Some(cell) = self.take_mounted_cell(section_id) {
+            placement = cell.placement;
             entities.reserve(cell.source_id_to_entity.len());
             for entity in cell.source_id_to_entity.into_values() {
                 if self
@@ -762,7 +766,7 @@ impl World {
             }
             self.release_entity_residency(e, &mut lifecycle);
         }
-        let entity_set: std::collections::HashSet<Entity> = entities.iter().copied().collect();
+        let entity_set: crate::ecs::entity::EntityHashSet = entities.iter().copied().collect();
         if section_id.is_persistent() {
             self.source_id_to_entity
                 .retain(|_, e| !entity_set.contains(e));
@@ -770,6 +774,32 @@ impl World {
         for view in &mut self.views {
             view.cameras
                 .retain(|c| !entity_set.contains(c) || *c == view.main_camera);
+        }
+        // ChildOf removes from the back of an ordered list. Move the departing
+        // roots to the tail once, retaining every surviving sibling in order.
+        // Nested files and reparented entities use the usual cascading path.
+        if let Some(owner) = placement
+            && entities.len() > 1
+            && entities.iter().all(|&e| {
+                self.ecs
+                    .get::<ChildOf>(e)
+                    .is_some_and(|p| p.parent() == owner)
+            })
+            && let Some(mut children) = self.ecs.get_mut::<BevyChildren>(owner)
+        {
+            let mut keep = 0;
+            for i in 0..children.len() {
+                if !entity_set.contains(&children[i]) {
+                    if i != keep {
+                        children.swap(i, keep);
+                    }
+                    keep += 1;
+                }
+            }
+            if children.len() - keep == entities.len() {
+                entities.copy_from_slice(&children[keep..]);
+                entities.reverse();
+            }
         }
         for &e in &entities {
             if self.ecs.contains_entity(e) {
