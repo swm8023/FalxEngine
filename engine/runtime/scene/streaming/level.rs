@@ -7,7 +7,7 @@ use super::{
     WorldStreamingState,
 };
 use crate::{
-    ecs::{Component, EcsWorldExt, Entity, Resource, Tick},
+    ecs::{Component, EcsWorldExt, Entity, Resource, With},
     fileloader::{
         cooked::{CellAsset, CellId, SceneAsset, WorldManifest},
         ecs_asset::PersistentId,
@@ -18,14 +18,16 @@ use crate::{
         Result, TargetId, Transform, ensure,
         math::{Mat4, Vec3},
     },
+    platform::time::Instant,
     residency::{AssetLease, AssetLifecycleManager, AssetLoadMode, AssetResidencyState},
     scene::{
         AssetStore, LocalTransform, Name, Parent, World, WorldTransform,
-        components::{CellBoxSpec, DataLayersSpec, Hierarchy, LevelSpec, LodSpec},
+        components::{CellBoxSpec, DataLayersSpec, LevelSpec, LodSpec},
         hierarchy,
     },
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Present on a control Entity independently of whether the Cell has been read.
 /// `id` names an instance in this World. `local_id` belongs to the source file.
@@ -76,6 +78,7 @@ struct Placement {
     group_bounds: Vec<(u32, Vec3, f32)>,
     active: bool,
     revision: u64,
+    waiting_frames: u32,
 }
 
 impl Placement {
@@ -382,9 +385,8 @@ impl World {
         }
     }
 
-    pub(crate) fn forget_cell(&mut self, id: CellId) {
-        let mut files = self.ecs.resource_mut::<MountedFiles>();
-        files.mounted.remove(&id);
+    pub(crate) fn take_mounted_cell(&mut self, id: CellId) -> Option<ActiveCell> {
+        self.ecs.resource_mut::<MountedFiles>().mounted.remove(&id)
     }
 
     pub(crate) fn forget_placement(
@@ -605,6 +607,10 @@ impl World {
     }
 
     pub(crate) fn create_cell_controls(&mut self) {
+        self.create_cell_controls_from(0);
+    }
+
+    fn create_cell_controls_from(&mut self, start: usize) {
         let Some(state) = self.streaming_state() else {
             return;
         };
@@ -612,6 +618,7 @@ impl World {
             .boxes
             .iter()
             .enumerate()
+            .skip(start)
             .filter_map(|(i, b)| {
                 if b.control.is_some() {
                     return None;
@@ -670,7 +677,24 @@ impl World {
         self.unmount_section(id, lifecycle)
     }
 
-    pub(super) fn mount_cell_as(
+    /// Reuse validation only while the exact immutable decoded allocation is
+    /// alive. Eviction never keeps its payload resident, and replacing the UID
+    /// with a different revision always triggers fresh validation.
+    pub(super) fn mount_ready_cell(
+        &mut self,
+        id: CellId,
+        cell: &Arc<CellAsset>,
+        store: &AssetStore,
+        target: TargetId,
+    ) -> Result<Vec<Entity>> {
+        let entities = self.mount_cell_as(id, cell, store, target)?;
+        let mut state = self.ecs.resource_mut::<WorldStreamingState>();
+        let index = state.section_to_box_index[&id];
+        state.boxes[index].validated = Arc::downgrade(cell);
+        Ok(entities)
+    }
+
+    fn mount_cell_as(
         &mut self,
         id: CellId,
         cell: &CellAsset,
@@ -714,20 +738,34 @@ impl World {
                 .filter_map(|row| mounted.source_id_to_entity.get(&row.id).copied())
                 .collect());
         }
-        cell.validate()?;
+        let validated = self.streaming_state().is_some_and(|s| {
+            s.section_to_box_index
+                .get(&id)
+                .is_some_and(|&i| std::ptr::eq(s.boxes[i].validated.as_ptr(), cell))
+        });
+        let mut prepared = Vec::new();
+        if !validated {
+            cell.validate_and_prepare(|row| prepared.push(row))?;
+        }
         let spawned = (|| {
-            let (v, _, _) =
-                self.spawn_section_records(id, cell.local_offset, &cell.entities, store, target)?;
-            for (row, &entity) in cell.entities.iter().zip(&v) {
+            let (v, _, _) = self.spawn_section_records(
+                id,
+                cell.local_offset,
+                &cell.entities,
+                prepared,
+                store,
+                target,
+            )?;
+            for &entity in &v {
                 if let Some(owner) = owner
-                    && row.require::<Hierarchy>()?.parent.is_none()
+                    && self.ecs.get::<Parent>(entity).is_none()
                 {
                     self.set_parent(entity, owner)?;
                 }
                 self.ecs
                     .try_insert_component(entity, LevelActivity(active))?;
-                if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity)
-                    && !groups.is_empty()
+                if !groups.is_empty()
+                    && let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity)
                 {
                     node.parent_group_id =
                         node.parent_group_id.and_then(|g| groups.get(&g).copied());
@@ -764,7 +802,7 @@ impl World {
                 active,
             },
         );
-        hierarchy::propagate_transforms(&mut self.ecs, Tick::new(0));
+        hierarchy::propagate_mounted(&mut self.ecs, &spawned, owner);
         Ok(spawned)
     }
 
@@ -804,9 +842,12 @@ impl World {
         for desc in &manifest.sections {
             p.cells.insert(desc.section_id, self.take_cell_id());
         }
-        let (layers, active) = {
+        let (layers, active, start) = {
             let mut state = self.ecs.resource_mut::<WorldStreamingState>();
             let layers = state.add_layers(&manifest.data_layers);
+            let start = state.boxes.len();
+            state.boxes.reserve(manifest.sections.len());
+            state.section_to_box_index.reserve(manifest.sections.len());
             for source in &manifest.sections {
                 let mut desc = source.clone();
                 desc.section_id = p.cells[&source.section_id];
@@ -818,10 +859,10 @@ impl World {
                 state.section_to_box_index.insert(cell.desc.section_id, i);
                 state.boxes.push(cell);
             }
-            (layers, state.active_data_layers.clone())
+            (layers, state.active_data_layers.clone(), start)
         };
         self.add_groups(anchor, p, &manifest.groups, &active, Some(&layers));
-        self.create_cell_controls();
+        self.create_cell_controls_from(start);
         Ok(())
     }
 
@@ -915,6 +956,7 @@ pub(super) fn level_transforms(world: &World) -> HashMap<Entity, (Mat4, bool)> {
         .resource::<MountedFiles>()
         .placements
         .iter()
+        .filter(|(_, p)| p.cells.len() > 1)
         .map(|(&e, p)| (e, (world_matrix(world, e).inverse(), p.active)))
         .collect()
 }
@@ -1049,6 +1091,14 @@ fn mount_placement(
             manifest.world_uid == placement.scene,
             "Level target UID mismatch",
         )?;
+        if placement
+            .persistent
+            .is_some_and(|lease| lease.uid != manifest.persistent_section)
+            && let Some(lease) = placement.persistent.take()
+        {
+            lifecycle.release_lease(lease);
+            placement.waiting_frames = 0;
+        }
         let lease = placement.persistent.get_or_insert_with(|| {
             lifecycle.acquire_cpu_lease(
                 manifest.persistent_section,
@@ -1080,7 +1130,7 @@ fn mount_placement(
         world.register_source_layers(&source);
         (
             rev,
-            std::sync::Arc::new(CellAsset {
+            Arc::new(CellAsset {
                 section_id: CellId::PERSISTENT,
                 name: source.name.clone(),
                 entities: source.entities.clone(),
@@ -1088,6 +1138,23 @@ fn mount_placement(
             }),
             None,
         )
+    };
+    // A streamed Level's persistent Cell and its child Cells share the same
+    // frame budget. A source file opened for editing has no partition budget.
+    let commit = if manifest.is_some() {
+        let mut state = world.ecs.resource_mut::<WorldStreamingState>();
+        let budget = state.mount_budget;
+        if placement.waiting_frames < state.oldest_cell_wait
+            || !budget.admits(state.mount_stats, cell.entities.len())
+        {
+            placement.waiting_frames = placement.waiting_frames.saturating_add(1);
+            state.mount_stats.deferred_cells += 1;
+            return Ok(());
+        }
+        placement.waiting_frames = 0;
+        Some((budget, Instant::now()))
+    } else {
+        None
     };
     let root = world.take_cell_id();
     placement.cells.insert(CellId::PERSISTENT, root);
@@ -1113,6 +1180,13 @@ fn mount_placement(
     )?;
     placement.root = Some(root);
     placement.revision = revision;
+    if let Some((budget, start)) = commit {
+        budget.charge(
+            &mut world.ecs.resource_mut::<WorldStreamingState>().mount_stats,
+            cell.entities.len(),
+            start.elapsed().as_micros() as u64,
+        );
+    }
     Ok(())
 }
 
@@ -1157,14 +1231,18 @@ pub(super) fn step_levels(
             files.holds.remove(&key);
         }
     }
-    let anchors: Vec<_> = world
+    let mut anchors: Vec<_> = world
         .ecs
-        .query::<(Entity, &LevelSpec)>()
+        .query_filtered::<Entity, With<LevelSpec>>()
         .iter(&world.ecs)
-        .map(|(e, l)| (e, l.clone()))
         .collect();
-    if anchors.is_empty() && world.ecs.resource::<MountedFiles>().placements.is_empty() {
+    let placements = &world.ecs.resource::<MountedFiles>().placements;
+    if anchors.is_empty() && placements.is_empty() {
         return;
+    }
+    if placements.values().any(|p| p.waiting_frames > 0) {
+        anchors
+            .sort_by_key(|e| std::cmp::Reverse(placements.get(e).map_or(0, |p| p.waiting_frames)));
     }
     if world.streaming_state().is_none() {
         world.init_source_streaming(&SceneAsset {
@@ -1186,7 +1264,7 @@ pub(super) fn step_levels(
     let sources = collect_streaming_sources(world);
     let holds = world.holds();
     let editing = world.ecs.resource::<MountedFiles>().editing;
-    for (anchor, level) in anchors {
+    for anchor in anchors {
         if !world.ecs.contains_entity(anchor) {
             continue;
         }
@@ -1202,21 +1280,27 @@ pub(super) fn step_levels(
             .get::<AssetLoadMode>(anchor)
             .copied()
             .unwrap_or_default();
-        let (near, visible) = level_range(
-            world,
-            anchor,
-            &sources,
-            placement.entry.is_some(),
-            placement.active,
-        );
+        let level = world.ecs.get::<LevelSpec>(anchor).unwrap();
+        let scene = level.scene;
         let host = world.ecs.get::<LevelActivity>(anchor).is_none_or(|v| v.0)
-            && layer_gate(world, anchor, &level);
+            && layer_gate(world, anchor, level);
         let manual = holds.placements.contains(&anchor);
         let always = mode == AssetLoadMode::AlwaysResident;
         let domain = world
             .ecs
             .get::<super::SourceActivity>(anchor)
             .is_none_or(|s| s.0);
+        let (near, visible) = if host && !manual && domain && mode == AssetLoadMode::Auto {
+            level_range(
+                world,
+                anchor,
+                &sources,
+                placement.entry.is_some(),
+                placement.active,
+            )
+        } else {
+            (false, false)
+        };
         let requested =
             manual || (host && (always || mode == AssetLoadMode::Auto && domain && near));
         let active = host && (manual || always || domain && visible);
@@ -1227,13 +1311,13 @@ pub(super) fn step_levels(
             ..Default::default()
         };
         let (uid, kind) = match (!editing)
-            .then(|| store.manifest_for_scene(level.scene))
+            .then(|| store.manifest_for_scene(scene))
             .flatten()
         {
             Some(m) => (m, ResourceKind::WorldManifest),
-            None => (level.scene, ResourceKind::Scene),
+            None => (scene, ResourceKind::Scene),
         };
-        let changed = placement.scene != level.scene
+        let changed = placement.scene != scene
             || placement
                 .entry
                 .is_some_and(|e| (e.uid, e.kind) != (uid, kind))
@@ -1246,14 +1330,14 @@ pub(super) fn step_levels(
                         .get_scene_by_uid(uid)
                         .is_some_and(|(v, _)| v != placement.revision),
                 });
-        if requested && cyclic(world, anchor, level.scene) {
-            status.failure = Some(format!("cyclic Level placement {}", level.scene));
+        if requested && cyclic(world, anchor, scene) {
+            status.failure = Some(format!("cyclic Level placement {scene}"));
         }
         if changed || !requested || status.failure.is_some() {
             world.close_placement(std::mem::take(&mut placement), Some(lifecycle));
         }
         if requested && status.failure.is_none() {
-            placement.scene = level.scene;
+            placement.scene = scene;
             placement.active = active;
             placement.entry.get_or_insert_with(|| {
                 lifecycle.acquire_cpu_lease(uid, kind, PRIORITY_CRITICAL, false)

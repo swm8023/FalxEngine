@@ -21,7 +21,7 @@ use falx_runtime::{
 use std::collections::{BTreeMap, BTreeSet};
 
 use falx_runtime::{
-    ecs::{ChildOf, EcsWorld, Entity},
+    ecs::{ChildOf, EcsWorld, Entity, Resource, Schedule, schedule::InternedScheduleLabel},
     fileloader::ecs_asset::{FalxComponent, Record},
     scene::components::{Hierarchy, registry},
 };
@@ -31,23 +31,29 @@ use std::cell::RefCell;
 #[derive(Debug)]
 struct AuthoringWorld {
     ecs: EcsWorld,
+    edit_schedule: InternedScheduleLabel,
     header: SceneToml,
     ids: BTreeMap<u32, Entity>,
     order: Vec<u32>,
     pending: bool,
 }
 impl AuthoringWorld {
-    fn new(scene: &SceneToml) -> Result<Self> {
-        let mut header = scene.clone();
-        header.entities.clear();
+    fn new(mut scene: SceneToml) -> Result<Self> {
+        let rows = std::mem::take(&mut scene.entities);
+        let mut ecs = EcsWorld::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(apply_authoring_edits);
+        let edit_schedule = schedule.label();
+        ecs.add_schedule(schedule);
         let mut out = Self {
-            ecs: EcsWorld::new(),
-            header,
+            ecs,
+            edit_schedule,
+            header: scene,
             ids: BTreeMap::new(),
             order: vec![],
             pending: false,
         };
-        out.apply(scene, None)?;
+        out.sync_records(rows, Vec::new())?;
         Ok(out)
     }
     fn snapshot(&self) -> Result<SceneToml> {
@@ -59,37 +65,68 @@ impl AuthoringWorld {
         }
         Ok(scene)
     }
-    fn apply(&mut self, scene: &SceneToml, prev: Option<&SceneToml>) -> Result<()> {
-        let old: BTreeMap<_, _> = prev
-            .into_iter()
-            .flat_map(|s| s.entities.iter().map(|e| (e.id, e)))
-            .collect();
-        let incoming: BTreeMap<_, _> = scene.entities.iter().map(|e| (e.id, e)).collect();
+    // Move the two sets of records through the schedule. Return the prior
+    // records to the undo stack without copying the component trees.
+    fn sync_records(&mut self, rows: Vec<Record>, previous: Vec<Record>) -> Result<Vec<Record>> {
+        self.ecs.insert_resource(AuthoringEdits {
+            ids: std::mem::take(&mut self.ids),
+            rows,
+            previous,
+            result: None,
+        });
+        self.ecs.run_schedule(self.edit_schedule);
+        let edits = self.ecs.remove_resource::<AuthoringEdits>().unwrap();
+        self.ids = edits.ids;
+        edits.result.expect("authoring system ran")?;
+        self.order.clear();
+        self.order.extend(edits.rows.iter().map(|r| r.id));
+        Ok(edits.previous)
+    }
+}
+
+#[derive(Resource)]
+struct AuthoringEdits {
+    ids: BTreeMap<u32, Entity>,
+    previous: Vec<Record>,
+    rows: Vec<Record>,
+    result: Option<Result<()>>,
+}
+
+fn apply_authoring_edits(ecs: &mut EcsWorld) {
+    ecs.resource_scope::<AuthoringEdits, _>(|ecs, mut edits| {
+        edits.result = Some(edits.apply(ecs));
+    });
+}
+
+impl AuthoringEdits {
+    fn apply(&mut self, ecs: &mut EcsWorld) -> Result<()> {
+        let old: BTreeMap<_, _> = self.previous.iter().map(|e| (e.id, e)).collect();
+        let incoming: BTreeMap<_, _> = self.rows.iter().map(|e| (e.id, e)).collect();
         let rebuild = old.len() != incoming.len()
-            || scene.entities.iter().any(|r| {
+            || self.rows.iter().any(|r| {
                 old.get(&r.id).is_none_or(|x| {
                     x.components.get(Hierarchy::KEY) != r.components.get(Hierarchy::KEY)
                 })
             });
         if rebuild {
             for e in self.ids.values() {
-                self.ecs.entity_mut(*e).remove::<ChildOf>();
+                ecs.entity_mut(*e).remove::<ChildOf>();
             }
             self.ids.retain(|id, e| {
                 if incoming.contains_key(id) {
                     true
                 } else {
-                    self.ecs.despawn(*e);
+                    ecs.despawn(*e);
                     false
                 }
             });
             for id in incoming.keys() {
                 self.ids
                     .entry(*id)
-                    .or_insert_with(|| self.ecs.spawn_empty().id());
+                    .or_insert_with(|| ecs.spawn_empty().id());
             }
         }
-        for r in &scene.entities {
+        for r in &self.rows {
             let entity = self.ids[&r.id];
             if let Some(previous) = old.get(&r.id) {
                 for k in previous
@@ -97,26 +134,20 @@ impl AuthoringWorld {
                     .keys()
                     .filter(|k| !r.components.contains_key(*k))
                 {
-                    (registry().get(k)?.remove)(&mut self.ecs, entity);
+                    (registry().get(k)?.remove)(ecs, entity);
                 }
                 for (key, data) in &r.components {
                     if previous.components.get(key) != Some(data) {
-                        (registry().get(key)?.insert)(&mut self.ecs, entity, data)?;
+                        (registry().get(key)?.insert)(ecs, entity, data)?;
                     }
                 }
             } else {
-                r.install(&mut self.ecs, entity)?;
+                r.install(ecs, entity)?;
             }
             if rebuild && let Some(parent) = r.require::<Hierarchy>()?.parent {
-                self.ecs
-                    .entity_mut(entity)
-                    .insert(ChildOf(self.ids[&parent]));
+                ecs.entity_mut(entity).insert(ChildOf(self.ids[&parent]));
             }
         }
-        self.header.next_id = scene.next_id;
-        self.header.name = scene.name.clone();
-        self.header.world_partition = scene.world_partition.clone();
-        self.order = scene.entities.iter().map(|r| r.id).collect();
         Ok(())
     }
 }
@@ -159,7 +190,10 @@ impl DirectoryProject {
             lock_static_switches: false,
             render_state: MaterialRenderStateOverrides::default(),
             params: BTreeMap::from([
-                ("base_color".into(), ParamValue::Vec4([0.33, 0.66, 0.87, 1.0])),
+                (
+                    "base_color".into(),
+                    ParamValue::Vec4([0.33, 0.66, 0.87, 1.0]),
+                ),
                 ("metallic".into(), ParamValue::F32(0.15)),
                 ("roughness".into(), ParamValue::F32(0.35)),
             ]),
@@ -175,7 +209,10 @@ impl DirectoryProject {
             lock_static_switches: false,
             render_state: MaterialRenderStateOverrides::default(),
             params: BTreeMap::from([
-                ("base_color".into(), ParamValue::Vec4([0.28, 0.31, 0.36, 1.0])),
+                (
+                    "base_color".into(),
+                    ParamValue::Vec4([0.28, 0.31, 0.36, 1.0]),
+                ),
                 ("metallic".into(), ParamValue::F32(0.0)),
                 ("roughness".into(), ParamValue::F32(0.78)),
             ]),
@@ -570,8 +607,7 @@ impl DirectoryProject {
             .records
             .values()
             .filter(|r| {
-                !r.is_builtin
-                    && r.kind != falx_runtime::fileloader::uid::ResourceKind::Material
+                !r.is_builtin && r.kind != falx_runtime::fileloader::uid::ResourceKind::Material
             })
             .map(|r| (r.source_file.as_str(), &r.source_hash))
             .collect();
@@ -667,7 +703,7 @@ impl DirectoryProject {
         let scene = SceneToml::parse(path, bytes)?;
         ensure(scene.uid == uid, "scene UID does not match registry")?;
         scene.editor_scene()?;
-        AuthoringWorld::new(&scene)
+        AuthoringWorld::new(scene)
     }
     pub fn switch_scene(&mut self, uid: AssetUid) -> Result<()> {
         if uid == self.active_scene {
@@ -691,10 +727,10 @@ impl DirectoryProject {
     }
     pub(crate) fn apply_scene(
         &mut self,
-        before: &SceneToml,
-        scene: &SceneToml,
+        mut before: SceneToml,
+        mut scene: SceneToml,
         revision: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<SceneToml> {
         let path = self.active_scene_path()?;
         ensure(scene.uid == self.active_scene, "editing inactive scene")?;
         let live = self
@@ -702,14 +738,18 @@ impl DirectoryProject {
             .get_mut()
             .as_mut()
             .ok_or_else(|| Error("missing edit World".into()))?;
-        live.apply(scene, Some(before))?;
+        before.entities = live.sync_records(
+            std::mem::take(&mut scene.entities),
+            std::mem::take(&mut before.entities),
+        )?;
+        live.header = scene;
         live.pending = true;
         self.revision += 1;
         self.file_hashes.insert(
             path,
             revision.unwrap_or_else(|| format!("edited:{}", self.revision)),
         );
-        Ok(())
+        Ok(before)
     }
     /// Only save, export and file operations need a TOML representation.
     pub fn flush_scene(&mut self) -> Result<()> {
@@ -872,7 +912,7 @@ mod partial_tests {
         let original = project.active_scene_toml().unwrap();
         let mut edited = original.clone();
         edited.name = "Local".into();
-        project.apply_scene(&original, &edited, None).unwrap();
+        project.apply_scene(original, edited, None).unwrap();
         let pending = BTreeSet::from([path.clone()]);
         let loaded = project
             .merge_backend(

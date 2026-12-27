@@ -104,7 +104,21 @@ RenderGraph 的 Pass 名称与 `ScopeNode` 树作为单一事实来源，在启�
 
 自动化测试位于 [Rust 单元测试](../../../engine/runtime/profiler/tests.rs)、[Worker 核心单测](../../../engine/editor/ui/src/panels/profiler/profilerCore.test.mjs) 与 [端到端验证套件](../../../engine/tools/profiler.test.mjs)，覆盖范围如下：
 
-- `cargo test --workspace`：验证关闭 `profiler` 时宏零求值、开启时 `FLXPF001`/`FLXPFIDX` 编解码、RenderGraph 合并组、RFC 6455 WebSocket 升级以及原生单连接和双实例 Web 中转。
+- `cargo test --workspace --release --locked`：验证关闭 `profiler` 时宏零求值、开启时 `FLXPF001`/`FLXPFIDX` 编解码、RenderGraph 合并组、RFC 6455 WebSocket 升级以及原生单连接和双实例 Web 中转。
 - `node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs`：验证环形窗口淘汰、Self Time 并集扣除、Call Tree / Bottom-up / Hotspots / 区间统计、截断恢复与 `File.slice()` 按需分段回放。
 - `node --test engine/tools/profiler.test.mjs`：在具备对应工具链的桌面主机上验证 Web、Windows DX12、Windows PC Vulkan 与 Android ARM64 Vulkan APK 四端默认剔除与 `--profiler` 导出对比（含 `cargo tree` 依赖树、`FALX_PROFILER_RUNTIME_V1` 哨兵、Web 脚本与 Android `INTERNET` 权限），并运行浏览器 WebGPU HUD、本地零网络 Profiler 采集、OPFS 录制回放、双实例 `falx-web-server` 中转、Windows DX12 / PC Vulkan 远端单连接采集及 RenderGraph 面板回归。
 - Android ARM64 实机远端采集需连接物理设备执行 `adb forward tcp:9100 tcp:9100` 与 `external_data_path()/profiler.toml` 验证，不在无真机 CI 套件覆盖范围内。
+
+### 2,048 米城区漫游
+
+[城市数据与路线](../../../engine/runtime/tests/city_roam/city.rs)用固定坐标生成 64 个 Level、4,096 个 32 米 Cell、262,144 个模型实例。路线经过静止、45 米每秒过界、960 米每秒压力穿越、折返、瞬移和回访。固定步长为 1/60 秒。各阶段独立报告中位数、P95、P99 与最大值。
+
+```powershell
+cargo test --release --locked -p falx-runtime --test city_roam -- --include-ignored --nocapture --test-threads=1
+cargo test --release --locked -p falx-runtime --features ecs-monitor --test city_roam -- --ignored --exact city_system_timings --nocapture
+cargo test --release --locked -p falx-shader-build --features city-gpu --test city_gpu -- --ignored --nocapture
+```
+
+- [CPU 漫游](../../../engine/runtime/tests/city_roam.rs)包括命令提交、成品安装、帧调度、增量提取、RenderScene 同步与上传队列收集。虚拟文件按需生成，模拟 GPU 回执。对照开启与关闭预算两组结果时，一起检查访问、重复读取、挂卸次数、驻点就绪、延后帧和退出后的租约。
+- `city_system_timings` 单独打开 ECS Monitor 计时。统计实际执行的系统，采样和快照开销留在诊断运行中。
+- [Windows Vulkan 漫游](../../../engine/tools/shader-build/tests/city_gpu.rs)离屏绘制 1280 × 720 的低多边形城区。`wall` 包含串行等待 GPU 的开销，`gpu` 来自硬件时间戳。冷态单列 Shader 编译、设备打开与首轮绘制。额外像素校验使用同相机的空场景作参照，放在计时区间外。测试不包含真实项目的磁盘或网络传输，不能据此预测手机帧率。

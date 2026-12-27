@@ -105,6 +105,12 @@ impl<T> SlotTable<T> {
         h
     }
 
+    fn next_version(&self, uid: AssetUid) -> u64 {
+        self.uid_to_slot.get(&uid).map_or(1, |&index| {
+            self.slots[index as usize].version.wrapping_add(1).max(1)
+        })
+    }
+
     fn bump_version_without_payload(&mut self, uid: AssetUid) -> u64 {
         let h = self.handle(uid);
         let entry = &mut self.slots[h.slot as usize];
@@ -198,10 +204,9 @@ impl<T> SlotTable<T> {
 fn estimate_mesh_bytes(m: &MeshAsset) -> u64 {
     let verts = (m.vertices.len() as u64) * (std::mem::size_of::<MeshVertex>() as u64);
     let idx = (m.indices.len() as u64) * 4;
-    let weights = m
-        .binding
-        .as_ref()
-        .map_or(0, |b| (b.weights.len() as u64) * 32 + (b.rig.nodes.len() as u64) * 128);
+    let weights = m.binding.as_ref().map_or(0, |b| {
+        (b.weights.len() as u64) * 32 + (b.rig.nodes.len() as u64) * 128
+    });
     verts + idx + weights + (m.submeshes.len() as u64) * 96
 }
 
@@ -223,7 +228,9 @@ fn estimate_material_bytes(m: &ResolvedMaterialV2) -> u64 {
 fn estimate_animation_bytes(a: &AnimationClipAsset) -> u64 {
     a.tracks
         .iter()
-        .map(|t| (t.times.len() as u64) * 4 + (t.values.len() as u64) * 16 + t.target_node.len() as u64)
+        .map(|t| {
+            (t.times.len() as u64) * 4 + (t.values.len() as u64) * 16 + t.target_node.len() as u64
+        })
         .sum::<u64>()
         + 64
 }
@@ -624,6 +631,16 @@ impl AssetStore {
     pub fn mesh_generation(&self) -> u64 {
         self.inner.read().unwrap().meshes.generation
     }
+    /// Mesh slots and resolved material parameters are the only two sources
+    /// of a renderer's dependency graph. Uploads change readiness separately.
+    pub(crate) fn binding_generations(&self) -> (usize, u64, u64) {
+        let guard = self.inner.read().unwrap();
+        (
+            self.identity(),
+            guard.meshes.generation,
+            guard.materials.generation,
+        )
+    }
     pub fn mesh_bounds(&self, handle: AssetHandle<MeshAsset>) -> Option<(u64, [f32; 3], [f32; 3])> {
         let guard = self.inner.read().unwrap();
         let entry = guard.meshes.slots.get(handle.slot as usize)?;
@@ -673,16 +690,28 @@ impl AssetStore {
         height: u32,
         upload: impl FnOnce(u64) -> crate::foundation::Result<()>,
     ) -> crate::foundation::Result<u64> {
-        let next = |slots: &SlotTable<TextureAsset>| {
-            slots.uid_to_slot.get(&uid).map_or(1, |&index| {
-                slots.slots[index as usize].version.wrapping_add(1).max(1)
-            })
-        };
-        let version = next(&self.inner.read().unwrap().textures);
+        let version = self.next_texture_version(uid);
         upload(version)?;
+        self.publish_texture_upload(uid, width, height, version)
+    }
+
+    /// The GPU owner can stage borrowed pixels without mutating a slot.
+    pub(crate) fn next_texture_version(&self, uid: AssetUid) -> u64 {
+        self.inner.read().unwrap().textures.next_version(uid)
+    }
+
+    /// Publish only the exact version staged by the GPU owner. A concurrent
+    /// hot swap or eviction must win over a late upload result.
+    pub(crate) fn publish_texture_upload(
+        &self,
+        uid: AssetUid,
+        width: u32,
+        height: u32,
+        version: u64,
+    ) -> crate::foundation::Result<u64> {
         let mut guard = self.inner.write().unwrap();
         crate::foundation::ensure(
-            next(&guard.textures) == version,
+            guard.textures.next_version(uid) == version,
             "texture changed during upload",
         )?;
         guard.texture_dims.insert(uid, [width, height]);
@@ -735,7 +764,10 @@ impl AssetStore {
     pub fn get_ui_layout_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<UiLayoutAsset>)> {
         self.inner.read().unwrap().ui_layouts.get_by_uid(uid)
     }
-    pub fn get_behavior(&self, handle: AssetHandle<BehaviorAsset>) -> Option<(u64, Arc<BehaviorAsset>)> {
+    pub fn get_behavior(
+        &self,
+        handle: AssetHandle<BehaviorAsset>,
+    ) -> Option<(u64, Arc<BehaviorAsset>)> {
         self.inner.read().unwrap().behaviors.get(handle)
     }
     pub fn get_behavior_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<BehaviorAsset>)> {
@@ -972,7 +1004,9 @@ mod tests {
 
         // Hot-swap bumps version and restores CPU payload for re-upload.
         store.upsert_cooked_owned(uid, CookedAsset::Texture(make_texture(0xBB)));
-        let (v2, tex2) = store.get_texture_by_uid(uid).expect("hot-swapped texture present");
+        let (v2, tex2) = store
+            .get_texture_by_uid(uid)
+            .expect("hot-swapped texture present");
         assert!(v2 > v1);
         assert_eq!(store.texture_version(uid), Some(v2));
         assert_eq!(tex2.mips[0].data[0], 0xBB);
@@ -997,6 +1031,13 @@ mod tests {
             .install_borrowed_texture(uid, 128, 64, |_| Ok(()))
             .unwrap();
         assert!(next > version);
+        let stale = store.next_texture_version(uid);
+        store
+            .install_borrowed_texture(uid, 256, 256, |_| Ok(()))
+            .unwrap();
+        assert!(store.publish_texture_upload(uid, 512, 512, stale).is_err());
+        assert_eq!(store.texture_version(uid), Some(stale));
+        assert_eq!(store.texture_dimensions(uid), Some((256, 256)));
     }
 
     #[test]

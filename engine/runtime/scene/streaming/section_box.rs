@@ -3,14 +3,17 @@ use super::lod_cut::{GroupResidencyTable, LodCutNode};
 use crate::ecs::{Component, Entity, Resource};
 use crate::fileloader::{
     uid::{AssetUid, ResourceKind},
-    world_format::{SectionBoxDesc, SectionId, SpatialAxes, WorldManifest},
+    world_format::{CellAsset, SectionBoxDesc, SectionId, SpatialAxes, WorldManifest},
 };
 use crate::foundation::TargetId;
 use crate::foundation::math::Vec3;
+use crate::platform::time::Instant;
 use crate::residency::{AssetLease, AssetLifecycleManager};
 use crate::scene::{AssetStore, Camera, LocalTransform, World, WorldTransform};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 /// Priority tiers for `AssetLifecycleManager` requests (lower value = higher priority).
 pub const PRIORITY_CRITICAL: u8 = 0;
@@ -82,6 +85,8 @@ pub struct CellRuntime {
     pub last_distance: f32,
     pub section_lease: Option<AssetLease>,
     pub failure: Option<String>,
+    pub(super) waiting_frames: u32,
+    pub(super) validated: Weak<CellAsset>,
 }
 
 impl CellRuntime {
@@ -99,8 +104,71 @@ impl CellRuntime {
             last_distance: f32::INFINITY,
             section_lease: None,
             failure: None,
+            waiting_frames: 0,
+            validated: Weak::new(),
         }
     }
+}
+
+/// Soft limits on ready Cell commits. Zero disables the corresponding limit.
+/// A single file always commits atomically, even if it alone exceeds both limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellMountBudget {
+    pub max_entities_per_frame: usize,
+    pub max_mount_us: u64,
+}
+
+impl Default for CellMountBudget {
+    fn default() -> Self {
+        Self {
+            max_entities_per_frame: 256,
+            max_mount_us: 2_000,
+        }
+    }
+}
+
+/// Last streaming tick. Timings cover the synchronous commits, excluding IO.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellMountStats {
+    pub mounted_cells: usize,
+    pub mounted_entities: usize,
+    pub deferred_cells: usize,
+    pub oversized_cells: usize,
+    pub elapsed_us: u64,
+    pub slowest_cell_us: u64,
+}
+
+impl CellMountBudget {
+    /// The queue head always gets a turn in an empty frame. Compare against
+    /// decoded records rather than the potentially stale manifest estimate.
+    pub(super) fn admits(self, stats: CellMountStats, count: usize) -> bool {
+        stats.mounted_cells == 0
+            || ((self.max_entities_per_frame == 0
+                || stats.mounted_entities.saturating_add(count) <= self.max_entities_per_frame)
+                && (self.max_mount_us == 0 || stats.elapsed_us < self.max_mount_us))
+    }
+
+    pub(super) fn charge(self, stats: &mut CellMountStats, count: usize, elapsed_us: u64) {
+        stats.mounted_cells += 1;
+        stats.mounted_entities += count;
+        stats.elapsed_us = stats.elapsed_us.saturating_add(elapsed_us);
+        stats.slowest_cell_us = stats.slowest_cell_us.max(elapsed_us);
+        if (self.max_entities_per_frame > 0 && count > self.max_entities_per_frame)
+            || (self.max_mount_us > 0 && elapsed_us > self.max_mount_us)
+        {
+            stats.oversized_cells += 1;
+        }
+    }
+}
+
+struct ReadyCell {
+    index: usize,
+    id: SectionId,
+    cell: Arc<CellAsset>,
+    pinned: bool,
+    proxy: bool,
+    waiting_frames: u32,
+    distance: f32,
 }
 
 /// Per-world ECS resource owning Stage 1 manifest state, DataLayer toggles, manual pins,
@@ -115,6 +183,9 @@ pub struct WorldStreamingState {
     pub data_layer_name_to_id: HashMap<String, u16>,
     pub boxes: Vec<SectionBoxRuntime>,
     pub section_to_box_index: HashMap<SectionId, usize>,
+    pub mount_budget: CellMountBudget,
+    pub mount_stats: CellMountStats,
+    pub(super) oldest_cell_wait: u32,
 }
 
 impl WorldStreamingState {
@@ -143,6 +214,9 @@ impl WorldStreamingState {
             data_layer_name_to_id,
             boxes,
             section_to_box_index,
+            mount_budget: CellMountBudget::default(),
+            mount_stats: CellMountStats::default(),
+            oldest_cell_wait: 0,
         }
     }
 
@@ -261,11 +335,38 @@ pub struct StreamingStepOutput {
     pub sections_unmounted: Vec<SectionId>,
 }
 
-pub(super) fn collect_streaming_sources(world: &mut World) -> Vec<([f32; 3], f32)> {
+type SourceList = SmallVec<[([f32; 3], f32); 2]>;
+
+#[derive(Resource)]
+struct StreamingSources(SourceList);
+
+/// Freeze the streaming inputs before evaluating domains, Levels, Cells and LOD.
+/// Sources installed by a mount participate on the next tick.
+pub fn begin_streaming_frame(world: &mut World) {
+    if let Some(mut state) = world.streaming_state_mut() {
+        state.mount_stats = CellMountStats::default();
+    }
+    let sources = query_streaming_sources(world);
+    world.ecs.insert_resource(StreamingSources(sources));
+}
+
+/// Standalone system calls outside the scheduled tick read live inputs.
+pub fn end_streaming_frame(world: &mut World) {
+    world.ecs.remove_resource::<StreamingSources>();
+}
+
+pub(super) fn collect_streaming_sources(world: &mut World) -> SourceList {
+    if let Some(sources) = world.ecs.get_resource::<StreamingSources>() {
+        return sources.0.clone();
+    }
+    query_streaming_sources(world)
+}
+
+fn query_streaming_sources(world: &mut World) -> SourceList {
     let camera = world
         .streaming_state()
         .is_none_or(|s| s.camera_streaming_enabled);
-    let mut sources = Vec::new();
+    let mut sources = SourceList::new();
     for (entity, src, wt, lt, cam) in world
         .ecs
         .query::<(
@@ -361,13 +462,22 @@ pub fn step_cells(
         }
     }
 
-    let mut to_mount: Vec<(usize, SectionId, AssetUid, bool)> = Vec::new();
-    let mut to_unmount: Vec<(usize, SectionId)> = Vec::new();
+    let mut to_mount = Vec::new();
+    let mut to_unmount = Vec::new();
     let mut pinned_sections: HashSet<SectionId> = HashSet::new();
     let active_layers_snapshot: HashSet<u16>;
+    let standalone = !world.ecs.contains_resource::<StreamingSources>();
+    let (budget, mut stats);
 
     {
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
+        budget = state.mount_budget;
+        // In a scheduled frame the Level stage may already have mounted Cell 0.
+        stats = if standalone {
+            CellMountStats::default()
+        } else {
+            state.mount_stats
+        };
         let global_scale = state.global_radius_scale.max(0.01);
         let load_all = state.load_all_override;
         active_layers_snapshot = state.active_data_layers.clone();
@@ -427,38 +537,44 @@ pub fn step_cells(
                         && (!data_layer_ok
                             || (!b.desc.always_loaded && dist > b.desc.unload_range))));
 
+            let first_request = b.status == CellStatus::Unloaded;
             match b.status {
-                CellStatus::Unloaded => {
-                    if want_load {
-                        if b.section_lease.is_none() {
-                            b.section_lease = Some(lifecycle.acquire_cpu_lease(
-                                b.desc.section_uid,
-                                ResourceKind::Cell,
-                                PRIORITY_CRITICAL,
-                                false,
-                            ));
-                        }
-                        if store.section_by_uid(b.desc.section_uid).is_some() {
-                            to_mount.push((idx, b.desc.section_id, b.desc.section_uid, is_pinned));
-                        } else {
-                            b.status = CellStatus::Loading;
-                            output
-                                .sections_to_request
-                                .push((b.desc.section_id, b.desc.section_uid));
-                        }
+                CellStatus::Unloaded if !want_load => continue,
+                CellStatus::Loading if want_unload => {
+                    if let Some(lease) = b.section_lease.take() {
+                        lifecycle.release_lease(lease);
                     }
+                    b.waiting_frames = 0;
+                    b.status = CellStatus::Unloaded;
+                    output
+                        .sections_to_cancel
+                        .push((b.desc.section_id, b.desc.section_uid));
                 }
-                CellStatus::Loading => {
-                    if want_unload {
-                        if let Some(lease) = b.section_lease.take() {
-                            lifecycle.release_lease(lease);
-                        }
-                        b.status = CellStatus::Unloaded;
+                CellStatus::Unloaded | CellStatus::Loading => {
+                    // The budget limits World commits, never acquisition or IO.
+                    b.status = CellStatus::Loading;
+                    b.section_lease.get_or_insert_with(|| {
+                        lifecycle.acquire_cpu_lease(
+                            b.desc.section_uid,
+                            ResourceKind::Cell,
+                            PRIORITY_CRITICAL,
+                            false,
+                        )
+                    });
+                    if let Some((_, cell)) = store.section_by_uid(b.desc.section_uid) {
+                        to_mount.push(ReadyCell {
+                            index: idx,
+                            id: b.desc.section_id,
+                            cell,
+                            pinned: is_pinned,
+                            proxy: needed_for_proxy_reload,
+                            waiting_frames: b.waiting_frames,
+                            distance: dist,
+                        });
+                    } else if first_request {
                         output
-                            .sections_to_cancel
+                            .sections_to_request
                             .push((b.desc.section_id, b.desc.section_uid));
-                    } else if store.section_by_uid(b.desc.section_uid).is_some() {
-                        to_mount.push((idx, b.desc.section_id, b.desc.section_uid, is_pinned));
                     }
                 }
                 CellStatus::Mounted | CellStatus::Active | CellStatus::Pinned => {
@@ -469,7 +585,7 @@ pub fn step_cells(
                             if let Some(lease) = b.section_lease.take() {
                                 lifecycle.release_lease(lease);
                             }
-                            to_unmount.push((idx, b.desc.section_id));
+                            to_unmount.push(b.desc.section_id);
                         }
                     } else if is_pinned {
                         b.status = CellStatus::Pinned;
@@ -484,30 +600,55 @@ pub fn step_cells(
     for (id, active) in activation {
         world.activate_cell(id, active);
     }
-    // Apply mounts without touching any external content.
-    for (idx, section_id, section_uid, is_pinned) in to_mount {
-        if let Some((_, cell)) = store.section_by_uid(section_uid) {
-            let result = world.mount_cell_as(section_id, &cell, store, target);
-            if let Some(mut state) = world.ecs.get_resource_mut::<WorldStreamingState>()
-                && let Some(b) = state.boxes.get_mut(idx)
-            {
-                if let Err(error) = result {
-                    b.failure = Some(error.to_string());
-                    b.status = CellStatus::Loading;
-                    continue;
-                }
-                b.status = if is_pinned {
-                    CellStatus::Pinned
-                } else {
-                    CellStatus::Mounted
-                };
-            }
-            output.sections_mounted.push(section_id);
+    // An old waiter outranks even newly arrived nearby files. Stop at the first
+    // file that does not fit, so it can take the next frame by itself.
+    to_mount.sort_unstable_by(|a, b| {
+        b.waiting_frames
+            .cmp(&a.waiting_frames)
+            .then_with(|| b.proxy.cmp(&a.proxy))
+            .then_with(|| b.pinned.cmp(&a.pinned))
+            .then_with(|| a.distance.total_cmp(&b.distance))
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    let mut full = false;
+    let mut oldest_wait = 0;
+    for ready in to_mount {
+        let count = ready.cell.entities.len();
+        let mut state = world.ecs.resource_mut::<WorldStreamingState>();
+        let b = &mut state.boxes[ready.index];
+        if full || !budget.admits(stats, count) {
+            full = true;
+            b.waiting_frames = b.waiting_frames.saturating_add(1);
+            oldest_wait = oldest_wait.max(b.waiting_frames);
+            stats.deferred_cells += 1;
+            continue;
         }
+        b.waiting_frames = 0;
+        let start = Instant::now();
+        let result = world.mount_ready_cell(ready.id, &ready.cell, store, target);
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        let mut state = world.ecs.resource_mut::<WorldStreamingState>();
+        let b = &mut state.boxes[ready.index];
+        if let Err(error) = result {
+            b.failure = Some(error.to_string());
+            continue;
+        }
+        budget.charge(&mut stats, count, elapsed_us);
+        b.status = if ready.pinned {
+            CellStatus::Pinned
+        } else {
+            CellStatus::Mounted
+        };
+        output.sections_mounted.push(ready.id);
+    }
+    {
+        let mut state = world.ecs.resource_mut::<WorldStreamingState>();
+        state.mount_stats = stats;
+        state.oldest_cell_wait = oldest_wait;
     }
 
     // Apply safe unmounts.
-    for (_, section_id) in to_unmount {
+    for section_id in to_unmount {
         // Removing a Level also removes its child Cells, so indices may change.
         if let Some(mut state) = world.ecs.get_resource_mut::<WorldStreamingState>()
             && let Some(&index) = state.section_to_box_index.get(&section_id)
@@ -538,6 +679,12 @@ pub fn step_cells(
     }
     if let Some(mut table) = world.ecs.get_resource_mut::<GroupResidencyTable>() {
         table.sync_data_layers(&active_layers_snapshot);
+        if direct_group_pins.is_empty() {
+            for g in &mut table.states {
+                g.manual_pin_count = 0;
+            }
+            return output;
+        }
         let parent_links: HashMap<u32, Option<u32>> = table
             .states
             .iter()

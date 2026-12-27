@@ -1,4 +1,4 @@
-use crate::ecs::{EcsWorldExt, ecs_stage};
+use crate::ecs::EcsWorldExt;
 use crate::fileloader::cooked::{SceneAsset, SectionAsset, WorldManifest};
 use crate::fileloader::uid::{AssetUid, ResourceKind};
 use crate::foundation::{
@@ -8,19 +8,20 @@ use crate::gameplay::{PlayConfig, PlaySession, WORLD_PLAY};
 use crate::input::{InputEvent, InputState};
 use crate::render::{
     Frame, PostProcessSettings, RenderCamera, RenderPipeline, RenderScene, RenderTarget,
-    SceneDelta, TargetKind, extract_world_delta, render_frame,
+    SceneDelta, TargetKind, render_frame,
 };
 use crate::residency::{
     AssetBudgetConfig, AssetLifecycleManager, GpuResidencyEvent, LifecycleAction,
 };
-use crate::scene::{
-    AssetStore, Camera, LocalTransform, StreamingStepOutput, World, step_world_streaming,
-};
-use crate::ui::{
-    UiPass, ensure_ui_resources, extract_ui_draw_list, process_ui_interaction, update_ui_layout,
-};
+use crate::scene::{AssetStore, Camera, LocalTransform, StreamingStepOutput, World};
+use crate::ui::{UiPass, ensure_ui_resources};
+mod commands;
+mod systems;
+pub use commands::AssetCommand;
+use commands::{Control, Destination, Install, Mount, Reclaim, SceneSwitch, Source, ViewCommand};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+pub use systems::WorldCommand;
 
 #[cfg(any(
     all(target_arch = "wasm32", feature = "wgpu-backend"),
@@ -28,7 +29,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 ))]
 pub mod browser;
 
+#[derive(crate::ecs::Resource)]
 pub struct Application {
+    driver: Option<Box<systems::Driver>>,
+    in_schedule: bool,
     pub assets: AssetStore,
     pub lifecycle: AssetLifecycleManager,
     pub worlds: BTreeMap<WorldId, World>,
@@ -53,6 +57,8 @@ impl Default for Application {
         let mut pipelines = HashMap::new();
         pipelines.insert(PipelineId(2), RenderPipeline::forward_pbr(PipelineId(2)));
         Self {
+            driver: None,
+            in_schedule: false,
             assets: AssetStore::default(),
             lifecycle: AssetLifecycleManager::default(),
             worlds: BTreeMap::new(),
@@ -76,15 +82,16 @@ impl Default for Application {
 
 impl Application {
     pub fn set_asset_budget(&mut self, budget: AssetBudgetConfig) {
-        self.lifecycle.budget = budget;
+        self.dispatch(AssetCommand::Budget(budget))
     }
 
     pub fn apply_gpu_residency_events(
         &mut self,
         events: impl IntoIterator<Item = GpuResidencyEvent>,
     ) {
-        for ev in events {
-            self.lifecycle.on_gpu_event(ev);
+        let events: Vec<_> = events.into_iter().collect();
+        if !events.is_empty() {
+            self.dispatch(AssetCommand::Gpu(events));
         }
     }
 
@@ -108,38 +115,16 @@ impl Application {
     }
 
     pub fn reclaim_unused_now(&mut self) -> Vec<(AssetUid, ResourceKind)> {
-        let evicted = self.lifecycle.evict_unused_now(self.number);
-        self.apply_evicted_assets(evicted.clone());
-        evicted
+        self.dispatch(Reclaim)
     }
 
     pub fn load_scene_asset(&mut self, scene: &SceneAsset, width: u32, height: u32) -> Result<()> {
-        for world in self.worlds.values_mut() {
-            world.release_all_leases(&mut self.lifecycle);
-        }
-        self.reclaim_unused_now();
-
-        let id = WorldId(1);
-        let target = TargetId(1);
-        let world =
-            World::from_scene_asset(id, scene, &self.assets, width, height, target, ViewId(1))?;
-        self.worlds.clear();
-        self.render_scenes.clear();
-        self.targets.clear();
-        self.worlds.insert(id, world);
-        self.render_scenes.insert(id, RenderScene::new(id));
-        self.targets.insert(
-            target,
-            RenderTarget {
-                id: target,
-                width: width.max(1),
-                height: height.max(1),
-                kind: TargetKind::Present,
-            },
-        );
-        self.active_world = Some(id);
-        self.last_tick = None;
-        Ok(())
+        self.dispatch(Mount(
+            Source::Scene(scene.clone()),
+            Destination::Reset,
+            width,
+            height,
+        ))
     }
 
     pub fn load_world_manifest(
@@ -149,40 +134,27 @@ impl Application {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        for world in self.worlds.values_mut() {
-            world.release_all_leases(&mut self.lifecycle);
-        }
-        self.reclaim_unused_now();
-
-        let id = WorldId(1);
-        let target = TargetId(1);
-        let world = World::from_world_manifest(
-            id,
-            manifest,
-            persistent_section,
-            &self.assets,
+        self.dispatch(Mount(
+            Source::Partition(manifest, persistent_section.clone()),
+            Destination::Reset,
             width,
             height,
-            target,
-            ViewId(1),
-        )?;
-        self.worlds.clear();
-        self.render_scenes.clear();
-        self.targets.clear();
-        self.worlds.insert(id, world);
-        self.render_scenes.insert(id, RenderScene::new(id));
-        self.targets.insert(
-            target,
-            RenderTarget {
-                id: target,
-                width: width.max(1),
-                height: height.max(1),
-                kind: TargetKind::Present,
-            },
-        );
-        self.active_world = Some(id);
-        self.last_tick = None;
-        Ok(())
+        ))
+    }
+
+    pub fn load_owned_world_in_slot(
+        &mut self,
+        world_id: WorldId,
+        scene: SceneAsset,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        self.dispatch(Mount(
+            Source::Scene(scene),
+            Destination::Slot(world_id),
+            width,
+            height,
+        ))
     }
 
     pub fn load_world_in_slot(
@@ -192,29 +164,7 @@ impl Application {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        if let Some(old_world) = self.worlds.get_mut(&world_id) {
-            old_world.release_all_leases(&mut self.lifecycle);
-        }
-        let target = TargetId(1);
-        let world = World::from_scene_asset(
-            world_id,
-            scene,
-            &self.assets,
-            width,
-            height,
-            target,
-            ViewId(world_id.0),
-        )?;
-        self.worlds.insert(world_id, world);
-        self.render_scenes
-            .insert(world_id, RenderScene::new(world_id));
-        self.targets.entry(target).or_insert(RenderTarget {
-            id: target,
-            width: width.max(1),
-            height: height.max(1),
-            kind: TargetKind::Present,
-        });
-        Ok(())
+        self.load_owned_world_in_slot(world_id, scene.clone(), width, height)
     }
 
     pub fn load_world_manifest_in_slot(
@@ -225,33 +175,19 @@ impl Application {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        if let Some(old_world) = self.worlds.get_mut(&world_id) {
-            old_world.release_all_leases(&mut self.lifecycle);
-        }
-        let target = TargetId(1);
-        let world = World::from_world_manifest(
-            world_id,
-            manifest,
-            persistent_section,
-            &self.assets,
+        self.dispatch(Mount(
+            Source::Partition(manifest, persistent_section.clone()),
+            Destination::Slot(world_id),
             width,
             height,
-            target,
-            ViewId(world_id.0),
-        )?;
-        self.worlds.insert(world_id, world);
-        self.render_scenes
-            .insert(world_id, RenderScene::new(world_id));
-        self.targets.entry(target).or_insert(RenderTarget {
-            id: target,
-            width: width.max(1),
-            height: height.max(1),
-            kind: TargetKind::Present,
-        });
-        Ok(())
+        ))
     }
 
     pub fn set_active_world(&mut self, id: WorldId) -> Result<()> {
+        self.dispatch(ViewCommand::Activate(id))
+    }
+
+    fn apply_set_active_world(&mut self, id: WorldId) -> Result<()> {
         ensure(self.worlds.contains_key(&id), "world not found")?;
         if self.active_world != Some(id) {
             self.activation = self.activation.wrapping_add(1);
@@ -262,6 +198,15 @@ impl Application {
     }
 
     pub fn set_post_process(
+        &mut self,
+        id: WorldId,
+        settings: PostProcessSettings,
+        bypass: bool,
+    ) -> Result<()> {
+        self.dispatch(ViewCommand::Effects(id, settings, bypass))
+    }
+
+    fn apply_set_post_process(
         &mut self,
         id: WorldId,
         settings: PostProcessSettings,
@@ -282,6 +227,15 @@ impl Application {
 
     /// Keep ECS identity and animation state during interactive transforms.
     pub fn update_transform(
+        &mut self,
+        id: WorldId,
+        source: u32,
+        transform: Transform,
+    ) -> Result<()> {
+        self.dispatch(ViewCommand::Transform(id, source, transform))
+    }
+
+    fn apply_update_transform(
         &mut self,
         id: WorldId,
         source: u32,
@@ -317,6 +271,10 @@ impl Application {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        self.dispatch(Control::Resize(width, height))
+    }
+
+    fn apply_resize(&mut self, width: u32, height: u32) {
         for t in self
             .targets
             .values_mut()
@@ -347,10 +305,14 @@ impl Application {
 
     /// Invalidate temporal colour, motion and exposure histories across a hard cut.
     pub fn camera_cut(&mut self) {
-        self.activation = self.activation.wrapping_add(1);
+        self.dispatch(Control::Cut)
     }
 
     pub fn set_orthographic_height(&mut self, height: Option<f32>) -> Result<()> {
+        self.dispatch(ViewCommand::Orthographic(height))
+    }
+
+    fn apply_set_orthographic_height(&mut self, height: Option<f32>) -> Result<()> {
         ensure(
             height.is_none_or(|h| h.is_finite() && h > 0.),
             "invalid orthographic height",
@@ -369,6 +331,10 @@ impl Application {
     }
 
     pub fn set_camera(&mut self, pose: CameraPose) -> Result<()> {
+        self.dispatch(ViewCommand::Camera(pose))
+    }
+
+    fn apply_set_camera(&mut self, pose: CameraPose) -> Result<()> {
         ensure(pose.valid(), "invalid camera")?;
         let wid = self
             .active_world
@@ -376,8 +342,7 @@ impl Application {
         if let Some(wid) = wid
             && let Some(w) = self.worlds.get_mut(&wid)
         {
-            let cameras: Vec<_> = w.views.iter().map(|v| v.main_camera).collect();
-            for e in cameras {
+            for e in w.views.iter().map(|v| v.main_camera) {
                 if let Some(mut c) = w.ecs.get_mut::<Camera>(e) {
                     c.pose = pose;
                 }
@@ -419,6 +384,10 @@ impl Application {
     }
 
     pub fn set_play_paused(&mut self, paused: bool) {
+        self.dispatch(Control::Pause(paused))
+    }
+
+    fn apply_set_play_paused(&mut self, paused: bool) {
         if let Some(session) = self.play_session.as_mut() {
             session.set_paused(paused);
         }
@@ -435,11 +404,7 @@ impl Application {
         uid: AssetUid,
         asset: crate::fileloader::cooked::CookedAsset,
     ) {
-        let kind = asset.kind();
-        self.assets.upsert_cooked_owned(uid, asset);
-        let cpu_bytes = self.assets.cpu_bytes_of(kind, uid);
-        let version = self.assets.resident_version(kind, uid).unwrap_or(1);
-        self.lifecycle.on_cpu_ready(uid, kind, version, cpu_bytes);
+        self.dispatch(Install(uid, asset))
     }
 
     /// Collects pending GPU preuploads (for staged LOD/Proxy swaps) and queued GPU evictions
@@ -468,38 +433,12 @@ impl Application {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        if let Some(mut existing) = self.play_session.take()
-            && let Some(world) = self.worlds.get_mut(&existing.config.world_id)
-        {
-            existing.stop_host(world, &self.assets, &mut self.lifecycle);
-        }
-
-        let world_id = config.world_id;
-        self.load_world_in_slot(world_id, scene, width, height)?;
-        let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
-        if let Some(world) = self.worlds.get_mut(&world_id) {
-            if let Some(uid) = scene_uid {
-                world.set_root_scene_uid(uid);
-            }
-            let mut input = InputState::default();
-            input.set_viewport(
-                (width.max(1) as f32) / dpi,
-                (height.max(1) as f32) / dpi,
-                dpi,
-            );
-            world.ecs.insert_resource(input);
-            ensure_ui_resources(&mut world.ecs);
-        }
-
-        let mut session = PlaySession::new(config);
-        session.bind_scene(scene_uid, scene);
-        self.play_session = Some(session);
-        self.pending_input_events.clear();
-        self.pending_ui_passes.clear();
-        self.set_active_world(world_id)?;
-        self.activation = self.activation.wrapping_add(1);
-        self.last_tick = None;
-        Ok(())
+        self.dispatch(Mount(
+            Source::Scene(scene.clone()),
+            Destination::Play(config, scene_uid),
+            width,
+            height,
+        ))
     }
 
     /// Starts a Play simulation session backed by a partitioned `WorldManifest` (`FLXWLD01`)
@@ -513,43 +452,21 @@ impl Application {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        if let Some(mut existing) = self.play_session.take()
-            && let Some(world) = self.worlds.get_mut(&existing.config.world_id)
-        {
-            existing.stop_host(world, &self.assets, &mut self.lifecycle);
-        }
-
-        let world_id = config.world_id;
-        self.load_world_manifest_in_slot(world_id, manifest, persistent_section, width, height)?;
-        let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
-        if let Some(world) = self.worlds.get_mut(&world_id) {
-            if let Some(uid) = scene_uid {
-                world.set_root_scene_uid(uid);
-            }
-            let mut input = InputState::default();
-            input.set_viewport(
-                (width.max(1) as f32) / dpi,
-                (height.max(1) as f32) / dpi,
-                dpi,
-            );
-            world.ecs.insert_resource(input);
-            ensure_ui_resources(&mut world.ecs);
-        }
-
-        let mut session = PlaySession::new(config);
-        session.bind_entities(scene_uid, &persistent_section.entities);
-        self.play_session = Some(session);
-        self.pending_input_events.clear();
-        self.pending_ui_passes.clear();
-        self.set_active_world(world_id)?;
-        self.activation = self.activation.wrapping_add(1);
-        self.last_tick = None;
-        Ok(())
+        self.dispatch(Mount(
+            Source::Partition(manifest, persistent_section.clone()),
+            Destination::Play(config, scene_uid),
+            width,
+            height,
+        ))
     }
 
     /// Stops the active Play simulation session, runs `on_stop`, destroys isolated `WORLD_PLAY`,
     /// and optionally restores `restore_world` (e.g. `WORLD_MAIN` in Editor PIE).
     pub fn stop_play_session(&mut self, restore_world: Option<WorldId>) {
+        self.dispatch(Control::Stop(restore_world))
+    }
+
+    fn apply_stop_play_session(&mut self, restore_world: Option<WorldId>) {
         self.release_transition();
         if let Some(mut session) = self.play_session.take() {
             let wid = session.config.world_id;
@@ -590,8 +507,12 @@ impl Application {
             .any(|l| l.uid == uid && l.kind == kind)
         {
             if let Some(version) = version {
-                self.lifecycle
-                    .on_cpu_ready(uid, kind, version, self.assets.cpu_bytes_of(kind, uid));
+                self.lifecycle.on_cpu_ready(
+                    uid,
+                    kind,
+                    version,
+                    self.assets.cpu_bytes_of(kind, uid),
+                );
             }
             self.transition
                 .push(self.lifecycle.acquire_cpu_lease(uid, kind, 0, true));
@@ -602,6 +523,10 @@ impl Application {
     /// Build and validate the replacement before stopping any existing instance.
     /// The game instance survives. Release maps read their manifest and persistent Cell only.
     pub fn complete_pending_scene_switch(&mut self) -> Result<bool> {
+        self.dispatch(SceneSwitch)
+    }
+
+    fn apply_pending_scene_switch(&mut self) -> Result<bool> {
         let Some((world_id, next_uid)) = self
             .play_session
             .as_ref()
@@ -691,272 +616,7 @@ impl Application {
         crate::profile_set_frame!(self.number);
         crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::Tick", self.number);
         ensure(dt.is_finite() && dt >= 0., "invalid frame interval")?;
-        self.lifecycle.set_frame(self.number);
-        self.pending_ui_passes.clear();
-
-        // Check if an active PlaySession owns the active world.
-        let play_world_id = self.play_session.as_ref().map(|s| s.config.world_id);
-        let play_is_active = play_world_id.is_some_and(|pwid| {
-            self.active_world.is_none_or(|a| a == pwid) && self.worlds.contains_key(&pwid)
-        });
-
-        let mut play_sim_dt = dt;
-        if play_is_active && let Some(pwid) = play_world_id {
-            // Complete any previously streamed async scene switch before stepping this frame.
-            self.complete_pending_scene_switch()?;
-
-            let pending_events = std::mem::take(&mut self.pending_input_events);
-            let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
-
-            let (target_id, tw, th) = self
-                .worlds
-                .get(&pwid)
-                .and_then(|w| w.views.first())
-                .map(|v| {
-                    let t = self.targets.get(&v.viewport.target);
-                    (
-                        v.viewport.target,
-                        t.map_or(v.viewport.width.max(1), |rt| rt.width.max(1)),
-                        t.map_or(v.viewport.height.max(1), |rt| rt.height.max(1)),
-                    )
-                })
-                .unwrap_or((TargetId(1), 1280, 720));
-
-            let mut vp_size = [tw as f32 / dpi, th as f32 / dpi];
-            let mut effective_dpi = dpi;
-
-            if let Some(mut session) = self.play_session.take() {
-                if let Some(w) = self.worlds.get_mut(&pwid) {
-                    #[cfg(feature = "ecs-monitor")]
-                    if let Some(capture) = &mut w.monitor {
-                        capture.begin(&w.systems);
-                    }
-                    // Stage 1: Input state update
-                    ecs_stage!(w, "InputState::begin_frame", {
-                        if !w.ecs.contains_resource::<InputState>() {
-                            w.ecs.insert_resource(InputState::default());
-                        }
-                        let mut input = w.ecs.resource_mut::<InputState>();
-                        input.begin_frame();
-                        input.set_viewport(vp_size[0], vp_size[1], dpi);
-                        for ev in pending_events {
-                            input.apply_event(ev);
-                        }
-                        vp_size = input.viewport_size;
-                        effective_dpi = input.dpi_scale;
-                    });
-
-                    // Stage 2: Mount initial UI + pre-layout + UI HitTest / Widget State Machines
-                    ecs_stage!(w, "reconcile_ui", {
-                        ensure_ui_resources(&mut w.ecs);
-                        session.reconcile_ui(w, &self.assets, &mut self.lifecycle);
-                    });
-                    ecs_stage!(
-                        w,
-                        "update_ui_layout (pre)",
-                        update_ui_layout(&mut w.ecs, Some(&self.assets), vp_size, effective_dpi)
-                    );
-                    let ui_events = if session.is_running() {
-                        ecs_stage!(
-                            w,
-                            "process_ui_interaction",
-                            process_ui_interaction(&mut w.ecs, dt)
-                        )
-                    } else {
-                        Vec::new()
-                    };
-
-                    // Stage 3: Entity Rust hooks + deferred UI commands
-                    if session.is_running() {
-                        ecs_stage!(
-                            w,
-                            "step_gameplay",
-                            session.step_gameplay(
-                                w,
-                                &self.assets,
-                                &mut self.lifecycle,
-                                &ui_events,
-                                dt
-                            )
-                        );
-                    }
-                }
-                play_sim_dt = if session.is_running() { dt } else { 0.0 };
-                self.play_session = Some(session);
-            }
-
-            // Stage 4: Execute deferred scene switch if target SceneAsset is already resident.
-            if self.complete_pending_scene_switch()? {
-                play_sim_dt = 0.0;
-            }
-
-            // Stage 5: World 3D update + final incremental UI layout + 2D UiDrawList extraction
-            if let Some(w) = self.worlds.get_mut(&pwid) {
-                {
-                    crate::profile_scope!(
-                        crate::profiler::MODULE_CPU,
-                        "Game::WorldUpdate",
-                        self.number
-                    );
-                    w.update(&self.assets, play_sim_dt);
-                    w.validate()?;
-                }
-                ecs_stage!(
-                    w,
-                    "update_ui_layout",
-                    update_ui_layout(&mut w.ecs, Some(&self.assets), vp_size, effective_dpi)
-                );
-                let draw_list = ecs_stage!(
-                    w,
-                    "extract_ui_draw_list",
-                    extract_ui_draw_list(&mut w.ecs, Some(&self.assets))
-                );
-                if let Some(session) = self.play_session.as_mut() {
-                    session.last_ui_draw_list = Some(draw_list.clone());
-                }
-                if !draw_list.is_empty() {
-                    self.pending_ui_passes.push(UiPass {
-                        target: target_id,
-                        draw_list,
-                        assets: self.assets.clone(),
-                    });
-                }
-            }
-        }
-
-        let mut extracted = Vec::new();
-        let active = self.active_world;
-        for (&wid, w) in self.worlds.iter_mut() {
-            if let Some(a) = active
-                && wid != a
-            {
-                continue;
-            }
-            let is_play_world = play_is_active && play_world_id == Some(wid);
-            if !is_play_world {
-                #[cfg(feature = "ecs-monitor")]
-                if let Some(capture) = &mut w.monitor {
-                    capture.begin(&w.systems);
-                }
-                crate::profile_scope!(
-                    crate::profiler::MODULE_CPU,
-                    "Game::WorldUpdate",
-                    self.number
-                );
-                w.update(&self.assets, dt);
-                w.validate()?;
-                // A read-only preview has a layout but no PlaySession or input dispatch.
-                if w.ecs.contains_resource::<crate::ui::UiIdIndex>()
-                    && let Some(view) = w.views.first()
-                {
-                    let target = view.viewport.target;
-                    if let Some(rt) = self.targets.get(&target) {
-                        let dpi = self.viewport_dpi_scale.clamp(0.5, 4.);
-                        ecs_stage!(
-                            w,
-                            "update_ui_layout",
-                            update_ui_layout(
-                                &mut w.ecs,
-                                Some(&self.assets),
-                                [rt.width.max(1) as f32 / dpi, rt.height.max(1) as f32 / dpi],
-                                dpi,
-                            )
-                        );
-                        let draw_list = ecs_stage!(
-                            w,
-                            "extract_ui_draw_list",
-                            extract_ui_draw_list(&mut w.ecs, Some(&self.assets))
-                        );
-                        if !draw_list.is_empty() {
-                            self.pending_ui_passes.push(UiPass {
-                                target,
-                                draw_list,
-                                assets: self.assets.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            let cam_dt = if is_play_world { play_sim_dt } else { dt };
-            // Layer 2 + Layer 3 scene streaming & atomic LOD/HLOD cut evaluation prior to RenderScene sync.
-            let stream_out = step_world_streaming(w, &self.assets, &mut self.lifecycle);
-            if !stream_out.sections_to_request.is_empty()
-                || !stream_out.sections_to_cancel.is_empty()
-                || !stream_out.sections_mounted.is_empty()
-                || !stream_out.sections_unmounted.is_empty()
-            {
-                self.pending_streaming_outputs.push((wid, stream_out));
-            }
-
-            let delta = {
-                crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::SceneSync", self.number);
-                ecs_stage!(
-                    w,
-                    "extract_world_delta",
-                    extract_world_delta(w, &self.assets)
-                )
-            };
-            let mut cameras = Vec::new();
-            for v in &w.views {
-                ensure(
-                    self.targets.contains_key(&v.viewport.target),
-                    "Viewport target missing",
-                )?;
-                for e in &v.cameras {
-                    let c = w.ecs.get::<Camera>(*e).expect("validated camera");
-                    let target = if *e == v.main_camera {
-                        v.viewport.target
-                    } else {
-                        c.target
-                    };
-                    // `w.instance_id` uniquely identifies each World instance across reloads
-                    // even when `WorldId` is reused.
-                    let mut hash = DefaultHasher::new();
-                    (wid, w.instance_id, self.activation, v.id, e, target).hash(&mut hash);
-                    let orthographic_height = if *e == v.main_camera {
-                        v.orthographic_height
-                    } else {
-                        None
-                    };
-                    let mut post_process = if cfg!(target_os = "android") || w.bypass_post_process {
-                        PostProcessSettings::default()
-                    } else {
-                        w.post_process
-                    };
-                    if orthographic_height.is_some() {
-                        // A parallel projection has no finite lens or camera ray origin.
-                        // Skip perspective-only effects without altering the scene settings.
-                        post_process.dof = false;
-                        // Reprojection packs previous view depth as clip.w, constant in ortho.
-                        post_process.taa = false;
-                        post_process.ssr = false;
-                        post_process.fog = false;
-                        post_process.dust_intensity = 0.;
-                        post_process.exterior_density = 0.;
-                        post_process.motion_blur = false;
-                    }
-                    cameras.push(RenderCamera {
-                        orthographic_height,
-                        post_process,
-                        view_key: hash.finish(),
-                        dt: cam_dt,
-                        pose: c.pose,
-                        pipeline: c.pipeline,
-                        target,
-                        exposure: c.exposure,
-                    });
-                }
-            }
-            #[cfg(feature = "ecs-monitor")]
-            if let Some(capture) = &mut w.monitor {
-                capture.finish(self.number, &w.systems);
-            }
-            extracted.push((delta, cameras));
-        }
-        // Layer 1 Grace TTL + Soft/Hard CPU & VRAM LRU eviction pump.
-        let evicted = self.lifecycle.pump_evictions(self.number);
-        self.apply_evicted_assets(evicted);
-        Ok(extracted)
+        self.scheduled(|driver| driver.frame(dt))
     }
 
     pub fn render(&mut self, extracted: Vec<(SceneDelta, Vec<RenderCamera>)>) -> Result<Frame> {

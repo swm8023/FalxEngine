@@ -1,6 +1,6 @@
 //! Scene streaming subsystem: numeric distance bucketing math, 3-tier dependency analysis,
 //! `Cell` mount/unmount scheduler, unified `falx.lod` & multi-level HLOD atomic cut,
-//! and the single per-frame coordinator `step_world_streaming()`.
+//! and shared operations for the application frame schedule.
 
 pub mod demand;
 pub mod dependency;
@@ -29,27 +29,41 @@ pub use lod_cut::{
 };
 pub use partition_math::{cell_coord_for_position, select_bucket_index, tightened_ranges};
 pub use section_box::{
-    CellMembership, CellRuntime, CellStatus, DataLayerMembership, PRIORITY_CRITICAL, PRIORITY_HIGH,
-    PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxRuntime, SectionBoxStatus, SectionMembership,
-    StreamingSource, StreamingStepOutput, WorldStreamingState, step_cells, step_section_boxes,
+    CellMembership, CellMountBudget, CellMountStats, CellRuntime, CellStatus, DataLayerMembership,
+    PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxRuntime,
+    SectionBoxStatus, SectionMembership, StreamingSource, StreamingStepOutput, WorldStreamingState,
+    begin_streaming_frame, end_streaming_frame, step_cells, step_section_boxes,
 };
 
 use crate::residency::AssetLifecycleManager;
 use crate::scene::{AssetStore, World};
 
-/// Unified per-frame streaming coordinator invoked by `Application::game(dt)`.
-/// Runs Stage 2 `Cell` mount/unmount scheduling followed by Stage 3 unified `falx.lod`
-/// leasing, multi-level HLOD group evaluation, and atomic visibility/mesh cuts.
-pub fn step_world_streaming(
+pub(crate) fn step_domains(world: &mut World) {
+    source::step_domains(world);
+}
+
+pub(crate) fn step_levels(
+    world: &mut World,
+    store: &AssetStore,
+    lifecycle: &mut AssetLifecycleManager,
+) {
+    level::step_levels(world, store, lifecycle);
+}
+
+/// Standalone streaming step for fixtures without an Application.
+#[cfg(test)]
+pub(crate) fn step_world_streaming(
     world: &mut World,
     store: &AssetStore,
     lifecycle: &mut AssetLifecycleManager,
 ) -> StreamingStepOutput {
-    source::step_domains(world);
-    level::step_levels(world, store, lifecycle);
+    begin_streaming_frame(world);
+    step_domains(world);
+    step_levels(world, store, lifecycle);
     let out = step_cells(world, store, lifecycle);
     step_lod_residency_and_cut(world, store, lifecycle);
     demand::reconcile(world, store, lifecycle);
+    end_streaming_frame(world);
     out
 }
 
@@ -68,9 +82,7 @@ mod tests {
     };
     use crate::foundation::{CameraPose, TargetId, Transform, ViewId, WorldId};
     use crate::render::{RenderScene, extract_world_delta};
-    use crate::residency::{
-        AssetBudgetConfig, AssetLoadMode, GpuResidencyEvent, LifecycleAction,
-    };
+    use crate::residency::{AssetBudgetConfig, AssetLoadMode, GpuResidencyEvent, LifecycleAction};
     use crate::scene::{
         Camera, Visibility,
         components::{
@@ -357,7 +369,8 @@ mod tests {
 
     #[test]
     fn timeline_64m_vs_200m_3lod_vs_800m_hlod_walk_in_and_out() {
-        let (mut world, store, mut lifecycle, sec64, sec256, sec1024, meshes) = make_world_fixture();
+        let (mut world, store, mut lifecycle, sec64, sec256, sec1024, meshes) =
+            make_world_fixture();
         let [_prop_mesh, lod0_mesh, lod1_mesh, lod2_mesh, proxy_mesh] = meshes;
         let sec64_uid = AssetUid::deterministic("stream.t", "sec64");
         let sec256_uid = AssetUid::deterministic("stream.t", "sec256");
@@ -379,7 +392,10 @@ mod tests {
         step_world_streaming(&mut world, &store, &mut lifecycle);
 
         let proxy_e = world.entity_for_source_id(SectionId(3), 1).unwrap();
-        assert_eq!(world.ecs.get::<Visibility>(proxy_e), Some(&Visibility(true)));
+        assert_eq!(
+            world.ecs.get::<Visibility>(proxy_e),
+            Some(&Visibility(true))
+        );
         assert!(
             !world
                 .ecs
@@ -502,7 +518,10 @@ mod tests {
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         let out = step_section_boxes(&mut world, &store, &mut lifecycle);
         assert!(out.sections_unmounted.contains(&SectionId(2)));
-        assert_eq!(world.ecs.get::<Visibility>(proxy_e), Some(&Visibility(true)));
+        assert_eq!(
+            world.ecs.get::<Visibility>(proxy_e),
+            Some(&Visibility(true))
+        );
         rscene
             .apply_delta(extract_world_delta(&mut world, &store))
             .unwrap();
@@ -629,8 +648,15 @@ mod tests {
         let make_lod_rec = |id: u32, name: &str, mesh: AssetUid, lod: LodSpec| {
             let mut r = Record::new(id);
             r.put(DisplayName { value: name.into() });
-            r.put(Hierarchy { parent: None, order: id - 1 });
-            r.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
+            r.put(Hierarchy {
+                parent: None,
+                order: id - 1,
+            });
+            r.put(Pose {
+                translation: [0.0; 3],
+                rotation: [0.0; 3],
+                scale: [1.0; 3],
+            });
             r.put(Visible { value: true });
             r.put(MeshRendererSpec {
                 lod_meshes: vec![],
@@ -892,7 +918,10 @@ mod tests {
         set_cam_distance(&mut world, 400.0);
         step_world_streaming(&mut world, &store, &mut lifecycle);
         assert!(!vis_of(&world, SectionId(3), 1));
-        assert!(vis_of(&world, SectionId(2), 1), "HLOD0 must step in cleanly while HLOD1 reloads");
+        assert!(
+            vis_of(&world, SectionId(2), 1),
+            "HLOD0 must step in cleanly while HLOD1 reloads"
+        );
         assert!(!vis_of(&world, SectionId(1), 1));
         assert!(!vis_of(&world, SectionId(1), 2));
 
@@ -1108,7 +1137,11 @@ mod tests {
         app.load_scene_asset(&scene_a, 640, 480).unwrap();
         app.frame(0.016).unwrap();
 
-        assert!(app.lifecycle.entry(hidden_mesh, ResourceKind::Mesh).is_none());
+        assert!(
+            app.lifecycle
+                .entry(hidden_mesh, ResourceKind::Mesh)
+                .is_none()
+        );
         assert_eq!(
             app.lifecycle
                 .entry(always_mesh, ResourceKind::Mesh)

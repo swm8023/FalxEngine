@@ -120,19 +120,6 @@ pub mod __macro_exports {
     pub use alloc::vec::Vec;
 }
 
-// Keep the call itself outside of any closure so ordinary builds only run the work.
-macro_rules! ecs_stage {
-    ($world:ident, $name:literal, $work:expr $(,)?) => {{
-        #[cfg(feature = "ecs-monitor")]
-        let start = $world.monitor.as_ref().map(|_| $crate::profiler::now_ns());
-        let value = $work;
-        #[cfg(feature = "ecs-monitor")]
-        if let (Some(capture), Some(start)) = (&mut $world.monitor, start) {
-            capture.record($name, start);
-        }
-        value
-    }};
-}
 pub use self::change_detection::{DetectChanges, DetectChangesMut, Mut, Ref, Tick};
 pub use self::component::Component;
 pub use self::entity::Entity;
@@ -144,7 +131,6 @@ pub use self::prelude::{
     Schedule, With, Without,
 };
 pub use self::world::World as EcsWorld;
-pub(crate) use ecs_stage;
 
 use crate::foundation::{Error, Result};
 use std::sync::atomic::{AtomicU64, Ordering};

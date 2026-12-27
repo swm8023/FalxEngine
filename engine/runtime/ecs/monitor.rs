@@ -2,7 +2,10 @@
 //! Storage metadata is read on demand without queries or changes to the world.
 
 use super::{Schedule, component::StorageType};
-use crate::{application::Application, profiler::now_ns, scene::World};
+use crate::{
+    application::Application,
+    scene::{World, streaming::CellMountStats},
+};
 use serde::Serialize;
 use std::collections::VecDeque;
 
@@ -15,49 +18,76 @@ struct FrameSample {
     stages: Vec<u64>,
     /// Index matches Schedule::systems(). None means skipped, not zero duration.
     systems: Vec<Option<u64>>,
+    mounts: Option<CellMountStats>,
 }
 
 #[derive(Default)]
 pub(crate) struct Capture {
-    pending: Vec<(&'static str, u64)>,
-    stages: Vec<&'static str>,
+    systems: Vec<String>,
+    extension: usize,
     frames: VecDeque<FrameSample>,
 }
 
 impl Capture {
-    pub(crate) fn begin(&mut self, schedule: &Schedule) {
-        self.pending.clear();
-        if schedule.is_changed() {
-            self.frames.clear();
-        }
+    pub(crate) fn invalidate(&mut self) {
+        self.systems.clear();
+        self.frames.clear();
     }
 
-    pub(crate) fn record(&mut self, name: &'static str, start: u64) {
-        self.pending.push((name, now_ns().saturating_sub(start)));
-    }
-
-    pub(crate) fn finish(&mut self, id: u64, schedule: &Schedule) {
-        // A pause or a change of execution path changes the stage indices.
-        let names = self.pending.iter().map(|&(name, _)| name);
-        if names.clone().ne(self.stages.iter().copied()) {
-            self.frames.clear();
-            self.stages.clear();
-            self.stages.extend(names);
+    pub(crate) fn finish(
+        &mut self,
+        id: u64,
+        outer: &Schedule,
+        scene: &Schedule,
+        elapsed: u64,
+        mounts: Option<CellMountStats>,
+    ) {
+        // Replace the nested schedule call with its entries. Never add an inclusive
+        // parent time to the sum of its children.
+        if self.systems.is_empty() {
+            for (i, (_, system)) in outer.systems().expect("frame was executed").enumerate() {
+                let name = system.name().to_string();
+                if name.ends_with("::world_systems") {
+                    self.extension = i;
+                    self.systems.extend(
+                        scene
+                            .systems()
+                            .into_iter()
+                            .flatten()
+                            .map(|(_, s)| s.name().to_string()),
+                    );
+                } else {
+                    self.systems.push(name);
+                }
+            }
         }
-        // Recycle the oldest frame's buffers once the window is full.
         let mut sample = if self.frames.len() == HISTORY {
             self.frames.pop_front().unwrap()
         } else {
             FrameSample::default()
         };
         sample.id = id;
+        sample.mounts = mounts;
         sample.stages.clear();
-        sample.stages.extend(self.pending.iter().map(|&(_, ns)| ns));
+        sample.stages.push(elapsed);
         sample.systems.clear();
-        if let Some(times) = schedule.system_timings() {
-            sample
-                .systems
-                .extend(times.iter().map(|t| t.map(|d| d.as_nanos() as u64)));
+        for (i, time) in outer
+            .system_timings()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            if i == self.extension {
+                sample.systems.extend(
+                    scene
+                        .system_timings()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|d| d.map(|v| v.as_nanos() as u64)),
+                );
+            } else {
+                sample.systems.push(time.map(|v| v.as_nanos() as u64));
+            }
         }
         self.frames.push_back(sample);
     }
@@ -165,15 +195,9 @@ fn snapshot(world: &World) -> EcsSnapshot<'_> {
                 capacity: t.capacity(),
             })
             .collect(),
-        system_count: world.systems.systems_len(),
-        systems: world
-            .systems
-            .systems()
-            .into_iter()
-            .flatten()
-            .map(|(_, system)| system.name().to_string())
-            .collect(),
-        stages: &capture.stages,
+        system_count: capture.systems.len(),
+        systems: capture.systems.clone(),
+        stages: &["Schedule::run"],
         frames: &capture.frames,
     }
 }
@@ -259,6 +283,62 @@ mod tests {
     }
 
     #[test]
+    fn builtins_are_scheduled_and_gameplay_skips_editor_and_paused_frames() {
+        use crate::gameplay::{PlayConfig, WORLD_PLAY};
+        let mut app = scene();
+        let check = |app: &mut Application, running: bool| {
+            app.ecs_monitor(true).unwrap();
+            app.frame(0.016).unwrap();
+            let snap = app.ecs_monitor(true).unwrap();
+            let sample = snap.frames.back().unwrap();
+            let index = |name: &str| {
+                snap.systems
+                    .iter()
+                    .position(|s| s.ends_with(name))
+                    .unwrap_or_else(|| {
+                        panic!("missing registered system {name} in {:?}", snap.systems)
+                    })
+            };
+            let phases = [
+                "GameUpdateSystem",
+                "step_animations",
+                "propagate_transforms",
+                "step_domains",
+                "step_levels",
+                "step_cells",
+                "step_lod_residency_and_cut",
+                "reconcile",
+                "extract_world_delta",
+                "pump_evictions",
+            ];
+            for pair in phases.windows(2) {
+                assert!(index(pair[0]) < index(pair[1]));
+            }
+            assert_eq!(snap.system_count, sample.systems.len());
+            assert_eq!(sample.systems[index("GameUpdateSystem")].is_some(), running);
+            assert!(sample.systems[index("step_cells")].is_some());
+        };
+        check(&mut app, false);
+        app.start_play_session(
+            PlayConfig {
+                world_id: WORLD_PLAY,
+                ..Default::default()
+            },
+            None,
+            &SceneAsset::default(),
+            640,
+            480,
+        )
+        .unwrap();
+        assert_eq!(app.active_world, Some(WORLD_PLAY));
+        check(&mut app, true);
+        app.set_play_paused(true);
+        check(&mut app, false);
+        app.stop_play_session(Some(WorldId(1)));
+        check(&mut app, false);
+    }
+
+    #[test]
     fn observes_true_schedule_order_skips_and_deferred_flush_without_rerunning() {
         let mut app = scene();
         let w = app.worlds.get_mut(&WorldId(1)).unwrap();
@@ -269,16 +349,8 @@ mod tests {
         assert!(app.ecs_monitor(true).unwrap().frames.is_empty());
         app.frame(0.016).unwrap();
         let snap = app.ecs_monitor(true).unwrap();
-        assert_eq!(
-            snap.stages,
-            [
-                "step_animations",
-                "Schedule::run",
-                "propagate_transforms",
-                "extract_world_delta"
-            ]
-        );
-        assert_eq!(snap.system_count, 4);
+        assert_eq!(snap.stages, ["Schedule::run"]);
+        assert!(snap.system_count > 4);
         assert_eq!(snap.frames.len(), 1);
         let times = &snap.frames[0].systems;
         assert_eq!(times.len(), snap.system_count);
@@ -286,7 +358,8 @@ mod tests {
         assert!(index("spawn") < index("apply_deferred"));
         assert!(index("apply_deferred") < index("collect"));
         assert_eq!(times[index("skipped")], None);
-        assert_eq!(times.iter().flatten().count(), 3);
+        assert!(times[index("spawn")].is_some());
+        assert!(times[index("apply_deferred")].is_some());
         assert!(times[index("collect")].unwrap() > 0);
         assert_eq!(app.worlds[&WorldId(1)].ecs.resource::<Results>().0, [42]);
         assert!(app.ecs_monitor(false).is_none());
@@ -307,7 +380,8 @@ mod tests {
         let snap = app.ecs_monitor(true).unwrap();
         assert_eq!(snap.frames.len(), HISTORY);
         assert_eq!(snap.frames.front().unwrap().id, 3);
-        assert_eq!(snap.system_count, 0);
+        let builtin_count = snap.system_count;
+        assert!(builtin_count > 0);
         app.worlds
             .get_mut(&WorldId(1))
             .unwrap()
@@ -316,7 +390,7 @@ mod tests {
         app.frame(0.016).unwrap();
         let snap = app.ecs_monitor(true).unwrap();
         assert_eq!(snap.frames.len(), 1);
-        assert_eq!(snap.frames[0].systems.len(), 1);
+        assert_eq!(snap.frames[0].systems.len(), builtin_count + 1);
         app.load_world_in_slot(WorldId(1), &SceneAsset::default(), 640, 480)
             .unwrap();
         let snap = app.ecs_monitor(true).unwrap();

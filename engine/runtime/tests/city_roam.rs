@@ -1,0 +1,366 @@
+//! CPU-only Play benchmark. Run with cargo test --release --locked -p falx-runtime
+//! --test city_roam -- --ignored --nocapture --test-threads=1.
+//! Wall times include asset installation, game schedules, extraction, RenderScene sync,
+//! CPU frame construction and GPU work collection. No disk/network, shader or GPU time.
+#[path = "city_roam/city.rs"]
+mod city;
+
+use falx_runtime::{
+    application::{Application, WorldCommand},
+    fileloader::{
+        cooked::CookedAsset,
+        uid::{AssetUid, ResourceKind},
+    },
+    residency::{GpuResidencyEvent, LifecycleAction},
+    scene::streaming::CellMountBudget,
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::{Duration, Instant},
+};
+
+use city::{Point, WORLD};
+
+#[derive(Default)]
+struct Traffic {
+    requests: usize,
+    seen: HashSet<AssetUid>,
+    reads: HashSet<AssetUid>,
+    reloads: usize,
+    geometry: HashSet<([u32; 3], usize)>,
+    distinct_cells: HashSet<AssetUid>,
+    cancels: usize,
+    evictions: usize,
+    mounts: usize,
+    unmounts: usize,
+    peak_cells: usize,
+    peak_levels: usize,
+    peak_primitives: usize,
+    peak_active: usize,
+    deferred_frames: usize,
+    peak_deferred: usize,
+    oversized: usize,
+    slowest_cell_us: u64,
+}
+
+// One simulated frame to read a requested file, one further frame for GPU uploads.
+#[derive(Default)]
+struct Host {
+    cpu: Vec<(AssetUid, CookedAsset)>,
+    gpu: Vec<GpuResidencyEvent>,
+}
+
+impl Host {
+    fn dispatch(
+        &mut self,
+        app: &Application,
+        actions: Vec<LifecycleAction>,
+        uploads: Vec<(AssetUid, ResourceKind)>,
+        evictions: Vec<(AssetUid, ResourceKind)>,
+        traffic: &mut Traffic,
+    ) {
+        let mut pending = BTreeMap::new();
+        for action in actions {
+            match action {
+                LifecycleAction::RequestLoad { uid, kind, .. } => {
+                    traffic.requests += 1;
+                    traffic.seen.insert(uid);
+                    if !app.assets.is_resident(kind, uid) {
+                        pending.insert(uid, kind);
+                    }
+                }
+                LifecycleAction::CancelLoad { uid, .. } => {
+                    traffic.cancels += 1;
+                    pending.remove(&uid);
+                }
+                LifecycleAction::EvictAsset { .. } => traffic.evictions += 1,
+            }
+        }
+        for (uid, kind) in pending {
+            traffic.reloads += usize::from(!traffic.reads.insert(uid));
+            let asset = city::read(uid);
+            assert_eq!(asset.kind(), kind);
+            match &asset {
+                CookedAsset::Mesh(m) => {
+                    m.validate().unwrap();
+                    // This fixture's dimensions and index count identify distinct meshes.
+                    traffic
+                        .geometry
+                        .insert((m.aabb_max.map(f32::to_bits), m.indices.len()));
+                }
+                CookedAsset::Section(s) if !s.section_id.is_persistent() => {
+                    traffic.distinct_cells.insert(uid);
+                }
+                _ => {}
+            }
+            self.cpu.push((uid, asset));
+        }
+        for (uid, kind) in uploads {
+            self.gpu.push(GpuResidencyEvent::Ready {
+                uid,
+                kind,
+                version: app.assets.resident_version(kind, uid).unwrap(),
+                vram_bytes: 0,
+            });
+        }
+        for (uid, kind) in evictions {
+            self.gpu.push(GpuResidencyEvent::Evicted { uid, kind });
+        }
+    }
+}
+
+#[derive(Default)]
+struct Roam {
+    app: Application,
+    host: Host,
+    traffic: Traffic,
+    mounted: HashSet<u64>,
+    phases: BTreeMap<&'static str, Vec<Duration>>,
+}
+
+impl Roam {
+    fn start() -> Self {
+        let app = city::start();
+        Self {
+            app,
+            ..Default::default()
+        }
+    }
+
+    fn frame(&mut self, phase: &'static str, point: Point) {
+        let app = &mut self.app;
+        let start = Instant::now();
+        city::camera(app, point);
+        for (id, asset) in self.host.cpu.drain(..) {
+            app.install_streamed_asset(id, asset);
+        }
+        app.apply_gpu_residency_events(self.host.gpu.drain(..));
+        let frame = app.frame(1. / 60.).unwrap();
+        let (uploads, evictions) = app.take_frame_gpu_ops();
+        let actions = app.drain_lifecycle_actions();
+        drop(app.drain_streaming_outputs());
+        drop(std::hint::black_box(frame));
+        let elapsed = start.elapsed();
+        self.phases.entry(phase).or_default().push(elapsed);
+
+        let t = &mut self.traffic;
+        if matches!(phase, "still" | "return") {
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, LifecycleAction::RequestLoad { .. })),
+                "{phase}: unexpected read in warm area"
+            );
+        }
+        self.host.dispatch(app, actions, uploads, evictions, t);
+        let mut current = HashSet::new();
+        let mut levels = 0;
+        let world = &app.worlds[&WORLD];
+        let mut active = 0;
+        for cell in world.mounted_cells() {
+            if cell.local_id.is_persistent() {
+                levels += 1;
+            } else {
+                assert_eq!(
+                    cell.source_id_to_entity.len(),
+                    city::MODELS as usize,
+                    "partially committed cell in {phase}"
+                );
+                assert!(current.insert(cell.instance));
+                if cell.active {
+                    active += cell.source_id_to_entity.len();
+                }
+            }
+        }
+        if let Some(state) = world.streaming_state() {
+            let stats = state.mount_stats;
+            let limit = state.mount_budget.max_entities_per_frame;
+            assert!(limit == 0 || stats.mounted_entities <= limit || stats.mounted_cells == 1);
+            t.deferred_frames += usize::from(stats.deferred_cells > 0);
+            t.peak_deferred = t.peak_deferred.max(stats.deferred_cells);
+            t.oversized += stats.oversized_cells;
+            t.slowest_cell_us = t.slowest_cell_us.max(stats.slowest_cell_us);
+        }
+        t.mounts += current.difference(&self.mounted).count();
+        t.unmounts += self.mounted.difference(&current).count();
+        t.peak_cells = t.peak_cells.max(current.len());
+        t.peak_levels = t.peak_levels.max(levels);
+        t.peak_active = t.peak_active.max(active);
+        t.peak_primitives = t
+            .peak_primitives
+            .max(app.render_scenes[&WORLD].primitives.len());
+        self.mounted = current;
+    }
+
+    fn hold(&mut self, phase: &'static str, p: Point, frames: usize) {
+        for _ in 0..frames {
+            self.frame(phase, p);
+        }
+    }
+
+    fn check(&self, phase: &str, p: Point) {
+        city::assert_settled(&self.app, phase, p);
+        assert!(self.host.cpu.is_empty() && self.host.gpu.is_empty());
+    }
+
+    fn run(&mut self) {
+        for step in city::route() {
+            self.frame(step.phase, step.point);
+            if step.checkpoint {
+                self.check(step.phase, step.point);
+            }
+        }
+        self.finish();
+        assert!(self.traffic.geometry.len() >= city::VARIANTS as usize);
+        assert!(self.traffic.mounts > self.traffic.distinct_cells.len());
+    }
+
+    fn finish(&mut self) {
+        let far = [-1024., -1024.];
+        self.hold("exit", far, 4);
+        let stats = self.app.lifecycle.stats();
+        println!("exit: {stats:?}");
+        assert_eq!(stats.active_leases, 0);
+        assert!(stats.grace_count > 0);
+        assert_eq!(self.app.worlds[&WORLD].mounted_cells().count(), 0);
+        assert!(self.app.render_scenes[&WORLD].primitives.is_empty());
+        let budget = self.app.lifecycle.budget;
+        self.hold(
+            "grace",
+            far,
+            budget.grace_ttl_frames as usize
+                + stats
+                    .grace_count
+                    .div_ceil(budget.max_evictions_per_frame.max(1))
+                + 2,
+        );
+        let stats = self.app.lifecycle.stats();
+        println!("end: {stats:?}");
+        assert_eq!(
+            (
+                stats.active_leases,
+                stats.grace_count,
+                stats.failed_count,
+                stats.cpu_bytes,
+                stats.vram_bytes
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert!(self.host.cpu.is_empty() && self.host.gpu.is_empty());
+        let t = &self.traffic;
+        assert_eq!(t.mounts, t.unmounts);
+        println!(
+            "requests={} unique={} reads={} reloads={} cancel={} evict={} meshes={} cells={} mounts={} unmounts={} peak_levels={} peak_cells={} peak_active={} peak_primitives={}",
+            t.requests,
+            t.seen.len(),
+            t.reads.len() + t.reloads,
+            t.reloads,
+            t.cancels,
+            t.evictions,
+            t.geometry.len(),
+            t.distinct_cells.len(),
+            t.mounts,
+            t.unmounts,
+            t.peak_levels,
+            t.peak_cells,
+            t.peak_active,
+            t.peak_primitives
+        );
+        println!(
+            "deferred_frames={} peak_deferred={} oversized={} slowest_cell_us={}",
+            t.deferred_frames, t.peak_deferred, t.oversized, t.slowest_cell_us
+        );
+        for (phase, samples) in &mut self.phases {
+            city::report(phase, samples);
+        }
+    }
+}
+
+#[test]
+fn city_cell_smoke() {
+    let mut r = Roam::start();
+    r.hold("cold", [256., 256.], 20);
+    r.check("cold", [256., 256.]);
+    assert!(r.traffic.peak_levels >= 4);
+    assert!(r.traffic.peak_cells < city::CELLS as usize);
+    assert!(r.traffic.deferred_frames > 0);
+    r.finish();
+}
+
+#[test]
+#[ignore = "2 km city CPU benchmark, run alone with --nocapture"]
+fn city_roam() {
+    Roam::start().run();
+}
+
+/// Compare with the original eager commit path under the same per-frame workload.
+#[test]
+#[ignore = "2 km city CPU comparison without a Cell commit budget"]
+fn city_roam_unbudgeted() {
+    struct Unlimited;
+    impl WorldCommand for Unlimited {
+        type Reply = ();
+        fn apply(self, app: &mut Application) {
+            let world = app.worlds.get_mut(&WORLD).unwrap();
+            world.streaming_state_mut().unwrap().mount_budget = CellMountBudget {
+                max_entities_per_frame: 0,
+                max_mount_us: 0,
+            };
+        }
+    }
+    let mut r = Roam::start();
+    r.app.dispatch(Unlimited);
+    r.run();
+    assert_eq!(r.traffic.deferred_frames, 0);
+    assert_eq!(r.traffic.oversized, 0);
+}
+
+/// Enable with --features ecs-monitor and run only this test. Snapshot serialization
+/// and per-system clocks are deliberately absent from the comparison run above.
+#[cfg(feature = "ecs-monitor")]
+#[test]
+#[ignore = "ECS Monitor diagnostics for city_roam"]
+fn city_system_timings() {
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        systems: Vec<String>,
+        frames: Vec<Sample>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Sample {
+        id: u64,
+        systems: Vec<Option<u64>>,
+    }
+    let mut r = Roam::start();
+    let mut timings = BTreeMap::<(&str, String), Vec<Duration>>::new();
+    let mut observed = 0;
+    r.app.ecs_monitor(true).unwrap();
+    // Poll in batches smaller than the monitor's 120-frame history.
+    for batch in city::route().chunks(80) {
+        let first = observed as u64;
+        for step in batch {
+            r.frame(step.phase, step.point);
+        }
+        let snapshot = serde_json::to_value(r.app.ecs_monitor(true).unwrap()).unwrap();
+        let snapshot: Snapshot = serde_json::from_value(snapshot).unwrap();
+        for frame in snapshot.frames.into_iter().filter(|f| f.id >= first) {
+            let phase = batch[(frame.id - first) as usize].phase;
+            assert_eq!(snapshot.systems.len(), frame.systems.len());
+            observed += 1;
+            for (name, elapsed) in snapshot.systems.iter().zip(frame.systems) {
+                if let Some(ns) = elapsed {
+                    timings
+                        .entry((phase, name.clone()))
+                        .or_default()
+                        .push(Duration::from_nanos(ns));
+                }
+            }
+        }
+    }
+    assert!(r.app.ecs_monitor(false).is_none());
+    assert_eq!(observed, city::route().len());
+    assert!(!timings.is_empty());
+    for ((phase, name), samples) in &mut timings {
+        city::report(&format!("{phase}/{name}"), samples);
+    }
+}

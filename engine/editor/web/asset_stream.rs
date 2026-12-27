@@ -1,6 +1,7 @@
 //! Queue, invalidation and dependency discovery are identical on Windows and
 //! Wasm. Only the transport knows about worker threads or browser promises.
 use super::session::{editor_apply_cooked_asset, editor_cache_texture_variant, resource_kind};
+use falx_runtime::application::AssetCommand;
 use falx_runtime::{
     application::browser as rt,
     fileloader::{
@@ -84,6 +85,7 @@ impl EditorStream {
             use falx_runtime::residency::LifecycleAction;
             match action {
                 LifecycleAction::RequestLoad {
+                    ticket: _,
                     uid,
                     kind,
                     priority,
@@ -92,14 +94,14 @@ impl EditorStream {
                     if let Some(version) = rt::with(|s| s.app.assets.resident_version(kind, uid)) {
                         rt::with(|s| {
                             let bytes = s.app.assets.cpu_bytes_of(kind, uid);
-                            s.app.lifecycle.on_cpu_ready(uid, kind, version, bytes);
+                            s.app.dispatch(AssetCommand::Ready(uid, kind, version, bytes));
                         });
                         continue;
                     }
                     match super::session::read_local_demand(uid, kind) {
                         Ok(true) => continue,
                         Err(err) => {
-                            rt::with(|s| s.app.lifecycle.fail_read(uid, err.0.clone()));
+                            rt::with(|s| s.app.dispatch(AssetCommand::Failed(uid, err.0.clone())));
                             self.warning = Some(format!("{uid} · {err}"));
                             continue;
                         }
@@ -314,7 +316,7 @@ impl EditorStream {
         });
         if install {
             if let Err(e) = &result {
-                rt::with(|s| s.app.lifecycle.fail_read(key.0, e.clone()));
+                rt::with(|s| s.app.dispatch(AssetCommand::Failed(key.0, e.clone())));
                 self.warning = Some(format!("{} · {e}", key.0));
                 self.stream.fail(self.stream.generation(), key.0, e.clone());
             } else {

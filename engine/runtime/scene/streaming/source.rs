@@ -9,8 +9,8 @@ use crate::{
     },
     foundation::math::{Mat4, Vec3},
     scene::{
-        Parent, World, WorldTransform,
-        components::{CellBoxMode, CellBoxSpec, DataLayersSpec},
+        Children, Parent, World, WorldTransform,
+        components::{CellBoxMode, CellBoxSpec},
     },
 };
 use std::collections::HashMap;
@@ -46,64 +46,82 @@ pub(super) fn source_groups(world: &World, records: &[Record]) -> Vec<GroupDesc>
     }
 }
 
-/// Resolve inheritance once per file after all parent links have been installed.
+/// Resolve file-local inheritance once, before the file is attached to a Level.
+/// The spawn pass has already written each row's own data layers.
 pub(crate) fn install_domains(world: &mut World, entities: &[Entity]) {
-    if world.streaming_state().is_none() {
+    let Some(state) = world.streaming_state() else {
+        return;
+    };
+    let has_layers = !state.data_layer_name_to_id.is_empty();
+    if !entities.iter().any(|&e| {
+        world.ecs.get::<CellBoxSpec>(e).is_some()
+            || (has_layers
+                && world
+                    .ecs
+                    .get::<DataLayerMembership>(e)
+                    .is_some_and(|layers| !layers.layer_ids.is_empty()))
+    }) {
         return;
     }
-    for &entity in entities {
-        let mut layers = Vec::new();
-        let mut domain = None;
-        let mut node = Some(entity);
-        while let Some(e) = node {
-            if let Some(spec) = world.ecs.get::<DataLayersSpec>(e) {
-                if let Some(state) = world.streaming_state() {
-                    layers.extend(state.resolve_data_layer_ids(&spec.layers));
-                }
-            }
-            if let Some(spec) = world.ecs.get::<CellBoxSpec>(e) {
-                if let Some(state) = world.streaming_state() {
-                    layers.extend(state.resolve_data_layer_ids(&spec.data_layers));
-                }
-                if domain.is_none() {
-                    domain = Some((
-                        e,
-                        spec.mode == CellBoxMode::Manual
-                            && !spec.always_loaded
-                            && spec.load_range.is_some(),
-                    ));
-                }
-            }
-            node = world.ecs.get::<Parent>(e).map(|p| p.parent());
+
+    // Visit parents first, independent of record order. Each edge is walked
+    // once even for a deeply nested file.
+    let mut stack: Vec<_> = entities
+        .iter()
+        .copied()
+        .filter(|&e| world.ecs.get::<Parent>(e).is_none())
+        .collect();
+    while let Some(entity) = stack.pop() {
+        let parent = world.ecs.get::<Parent>(entity).map(|p| p.parent());
+        let mut inherited = Vec::new();
+        if let Some(layers) = parent.and_then(|e| world.ecs.get::<DataLayerMembership>(e)) {
+            inherited.extend_from_slice(&layers.layer_ids);
         }
-        if !layers.is_empty() {
-            layers.sort_unstable();
-            layers.dedup();
+        let domain = if let Some(spec) = world.ecs.get::<CellBoxSpec>(entity) {
+            if let Some(state) = world.streaming_state() {
+                inherited.extend(state.resolve_data_layer_ids(&spec.data_layers));
+            }
+            (spec.mode == CellBoxMode::Manual && !spec.always_loaded && spec.load_range.is_some())
+                .then_some(SourceDomain(entity))
+        } else {
+            parent.and_then(|e| world.ecs.get::<SourceDomain>(e).copied())
+        };
+        if let Some(mut layers) = world.ecs.get_mut::<DataLayerMembership>(entity)
+            && (!inherited.is_empty() || layers.layer_ids.len() > 1)
+        {
+            if layers.layer_ids.is_empty() {
+                layers.layer_ids = inherited;
+            } else {
+                layers.layer_ids.extend(inherited);
+            }
+            layers.layer_ids.sort_unstable();
+            layers.layer_ids.dedup();
+        }
+        if let Some(domain) = domain {
             world
                 .ecs
                 .entity_mut(entity)
-                .insert(DataLayerMembership { layer_ids: layers });
+                .insert((domain, SourceActivity(false)));
         }
-        if let Some((owner, true)) = domain {
-            world
-                .ecs
-                .entity_mut(entity)
-                .insert((SourceDomain(owner), SourceActivity(false)));
+        if let Some(children) = world.ecs.get::<Children>(entity) {
+            stack.extend(children.iter().copied());
         }
     }
 }
 
 fn distance(
-    bounds: Option<([f32; 3], [f32; 3])>,
+    bounds: Option<(Mat4, Vec3, Vec3)>,
     model: Mat4,
     eye: [f32; 3],
     axes: SpatialAxes,
 ) -> f32 {
-    let p = model.inverse().transform_point3(Vec3::from_array(eye));
-    let nearest = bounds.map_or(Vec3::ZERO, |(min, max)| {
-        p.clamp(Vec3::from_array(min), Vec3::from_array(max))
-    });
-    let mut delta = model.transform_vector3(p - nearest);
+    let eye = Vec3::from_array(eye);
+    let mut delta = if let Some((inverse, min, max)) = bounds {
+        let local = inverse.transform_point3(eye);
+        model.transform_vector3(local - local.clamp(min, max))
+    } else {
+        eye - model.w_axis.truncate()
+    };
     if axes == SpatialAxes::Xz {
         delta.y = 0.;
     }
@@ -141,10 +159,18 @@ pub(super) fn step_domains(world: &mut World) {
         } else {
             load
         };
-        let on = all
-            || sources.iter().any(|&(eye, k)| {
-                distance(spec.bounds_override, transform.model, eye, axes) <= threshold * k * scale
+        let on = all || {
+            let bounds = spec.bounds_override.map(|(min, max)| {
+                (
+                    transform.model.inverse(),
+                    Vec3::from_array(min),
+                    Vec3::from_array(max),
+                )
             });
+            sources.iter().any(|&(eye, k)| {
+                distance(bounds, transform.model, eye, axes) <= threshold * k * scale
+            })
+        };
         active.insert(entity, on);
     }
     for (owner, mut activity) in world

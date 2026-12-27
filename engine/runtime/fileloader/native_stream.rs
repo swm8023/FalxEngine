@@ -125,9 +125,9 @@ fn submit_read<T: Send + 'static>(tx: &mpsc::Sender<T>, read: impl FnOnce() -> T
 }
 
 pub enum StreamMessage {
-    Asset(AssetUid, Box<CookedAsset>),
+    Asset(AssetUid, Box<CookedAsset>, u64),
     RequiredFailed(AssetUid),
-    ReadFailed(AssetUid, super::uid::ResourceKind, String),
+    ReadFailed(AssetUid, super::uid::ResourceKind, String, u64),
     Settled,
 }
 
@@ -212,8 +212,17 @@ impl EntryWorld {
         width: u32,
         height: u32,
     ) -> Result<()> {
+        app.dispatch(StartEntry(self, width, height))
+    }
+}
+
+struct StartEntry(EntryWorld, u32, u32);
+impl crate::application::WorldCommand for StartEntry {
+    type Reply = Result<()>;
+    fn apply(self, app: &mut crate::application::Application) -> Self::Reply {
+        let StartEntry(entry, width, height) = self;
         let mut config = crate::gameplay::PlayConfig::default();
-        if let Some(boot) = self.boot {
+        if let Some(boot) = entry.boot {
             if let Some(budget) = boot.streaming_budget {
                 app.lifecycle.set_budget(budget);
             }
@@ -230,15 +239,15 @@ impl EntryWorld {
             config.scenes = boot.scenes;
             config.ui_layouts = boot.ui_layouts;
         }
-        match self.root {
+        match entry.root {
             EntryRoot::Scene(scene) => {
-                app.assets.upsert_scene(self.uid, Arc::new(scene.clone()));
-                app.start_play_session(config, Some(self.uid), &scene, width, height)
+                app.assets.upsert_scene(entry.uid, Arc::new(scene.clone()));
+                app.start_play_session(config, Some(entry.uid), &scene, width, height)
             }
             EntryRoot::Partitioned(manifest, cell) => {
                 let uid = app
                     .assets
-                    .manifest_for_scene(self.uid)
+                    .manifest_for_scene(entry.uid)
                     .ok_or_else(|| Error("missing startup manifest registration".into()))?;
                 app.assets
                     .upsert_world_manifest(uid, Arc::new(manifest.clone()));
@@ -246,7 +255,7 @@ impl EntryWorld {
                     .upsert_section(manifest.persistent_section, Arc::new(cell.clone()));
                 app.start_play_session_world_manifest(
                     config,
-                    Some(self.uid),
+                    Some(entry.uid),
                     manifest,
                     &cell,
                     width,
@@ -268,21 +277,30 @@ impl StreamMessage {
         self,
         app: &mut crate::application::Application,
     ) -> Result<Option<(AssetUid, super::uid::ResourceKind)>> {
+        app.dispatch(self)
+    }
+}
+
+impl crate::application::WorldCommand for StreamMessage {
+    type Reply = Result<Option<(AssetUid, super::uid::ResourceKind)>>;
+    fn apply(self, app: &mut crate::application::Application) -> Self::Reply {
+        use crate::residency::AssetResidencyState::{Fetching, Queued};
+        let current = |entry: &crate::residency::AssetLifecycleEntry, request| matches!(entry.state, Queued{ticket,..} | Fetching{ticket} if ticket == request);
         match self {
-            Self::Asset(uid, asset) => {
+            Self::Asset(uid, asset, request) => {
                 if app
                     .lifecycle
                     .entry(uid, asset.kind())
-                    .is_some_and(|e| e.state.is_in_flight())
+                    .is_some_and(|e| current(e, request))
                 {
                     app.install_streamed_asset(uid, *asset);
                 }
             }
-            Self::ReadFailed(uid, kind, message) => {
+            Self::ReadFailed(uid, kind, message, request) => {
                 if let Some(entry) = app
                     .lifecycle
                     .entry(uid, kind)
-                    .filter(|e| e.state.is_in_flight())
+                    .filter(|e| current(e, request))
                 {
                     let required = entry.required;
                     app.lifecycle.on_failed(uid, kind, message, required);
@@ -423,7 +441,10 @@ pub fn stream_package_with_requests(
                 if !stream.complete_ticket(generation, ticket, uid, &asset) {
                     continue;
                 }
-                if tx.send(StreamMessage::Asset(uid, Box::new(asset))).is_err() {
+                if tx
+                    .send(StreamMessage::Asset(uid, Box::new(asset), 0))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -472,12 +493,13 @@ pub fn stream_root_asset_with_commands(
             for action in actions {
                 match action {
                     LifecycleAction::RequestLoad {
+                        ticket: request,
                         uid,
                         kind,
                         priority,
                         required,
                     } => {
-                        kinds.insert(uid, kind);
+                        kinds.insert(uid, (kind, request));
                         stream.enqueue_demand(uid, kind, priority, required);
                     }
                     LifecycleAction::CancelLoad { uid, .. }
@@ -528,7 +550,7 @@ pub fn stream_root_asset_with_commands(
         if stream.active_ticket(uid) != Some(ticket) {
             continue;
         }
-        let Some(kind) = kinds.remove(&uid) else {
+        let Some((kind, request)) = kinds.remove(&uid) else {
             continue;
         };
         let message = match result.and_then(|asset| {
@@ -545,14 +567,14 @@ pub fn stream_root_asset_with_commands(
                 if !stream.finish_read(generation, ticket, uid) {
                     continue;
                 }
-                StreamMessage::Asset(uid, Box::new(asset))
+                StreamMessage::Asset(uid, Box::new(asset), request)
             }
             Err(error) => {
                 if !stream.fail_ticket(generation, ticket, uid, error.0.clone()) {
                     continue;
                 }
                 log::warn!(target: "falx::stream", "asset {uid} failed: {error}");
-                StreamMessage::ReadFailed(uid, kind, error.0)
+                StreamMessage::ReadFailed(uid, kind, error.0, request)
             }
         };
         if tx.send(message).is_err() {
@@ -565,6 +587,37 @@ pub fn stream_root_asset_with_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_result_cannot_fail_a_new_request_for_the_same_uid() {
+        use crate::application::Application;
+        use crate::fileloader::uid::ResourceKind;
+        use crate::residency::LifecycleAction;
+        let mut app = Application::default();
+        let uid = AssetUid::deterministic("test", "reentry");
+        let kind = ResourceKind::Mesh;
+        let begin = |app: &mut Application| {
+            let lease = app.lifecycle.acquire_cpu_lease(uid, kind, 1, true);
+            let ticket = app
+                .drain_lifecycle_actions()
+                .into_iter()
+                .find_map(|a| match a {
+                    LifecycleAction::RequestLoad { ticket, .. } => Some(ticket),
+                    _ => None,
+                })
+                .unwrap();
+            (lease, ticket)
+        };
+        let (lease, old) = begin(&mut app);
+        app.lifecycle.release_lease(lease);
+        let (_, new) = begin(&mut app);
+        assert_ne!(old, new);
+        let fail = |ticket| StreamMessage::ReadFailed(uid, kind, "network".into(), ticket);
+        assert_eq!(fail(old).install(&mut app).unwrap(), None);
+        assert!(app.lifecycle.entry(uid, kind).unwrap().state.is_in_flight());
+        assert_eq!(fail(new).install(&mut app).unwrap(), Some((uid, kind)));
+        assert!(!app.lifecycle.entry(uid, kind).unwrap().state.is_in_flight());
+    }
 
     #[test]
     fn live_stream_loads_only_requested_mesh_and_can_reopen_it() {
@@ -590,6 +643,7 @@ mod tests {
         let (out, messages) = mpsc::sync_channel(8);
         use crate::residency::LifecycleAction;
         let request = LifecycleAction::RequestLoad {
+            ticket: 1,
             uid,
             kind: ResourceKind::Mesh,
             priority: 2,
@@ -609,7 +663,7 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap()
         };
-        assert!(matches!(receive(), StreamMessage::Asset(id, _) if id == uid));
+        assert!(matches!(receive(), StreamMessage::Asset(id, _, 1) if id == uid));
         assert!(
             matches!(receive(), StreamMessage::Settled),
             "an overridden default must not be read"
@@ -623,11 +677,12 @@ mod tests {
                 request,
             ])
             .unwrap();
-        assert!(matches!(receive(), StreamMessage::Asset(id, _) if id == uid));
+        assert!(matches!(receive(), StreamMessage::Asset(id, _, 1) if id == uid));
         assert!(matches!(receive(), StreamMessage::Settled));
         let missing = AssetUid::deterministic("live", "missing");
         commands
             .send(vec![LifecycleAction::RequestLoad {
+                ticket: 2,
                 uid: missing,
                 kind: ResourceKind::Texture,
                 priority: 3,
@@ -635,7 +690,7 @@ mod tests {
             }])
             .unwrap();
         assert!(
-            matches!(receive(), StreamMessage::ReadFailed(id, ResourceKind::Texture, _) if id == missing)
+            matches!(receive(), StreamMessage::ReadFailed(id, ResourceKind::Texture, _, 2) if id == missing)
         );
         drop(commands);
         worker.join().unwrap().unwrap();

@@ -1245,12 +1245,14 @@ impl Lightmap {
         )
     }
 }
-use super::ecs_asset::{Document, Record};
+use super::ecs_asset::{FalxComponent, Record};
 pub use crate::scene::components::{
     AnimatorSpec as AnimatorData, EnvironmentSpec as EnvironmentData, LightSpec as LightData,
     MeshRendererSpec as MeshRendererData,
 };
-use crate::scene::components::{CameraSpec, DisplayName, Hierarchy, Pose, Visible};
+use crate::scene::components::{
+    CameraSpec, DisplayName, Hierarchy, HierarchyOrder, LodSpec, Pose, Visible, registry,
+};
 impl Default for LightData {
     fn default() -> Self {
         Self {
@@ -1324,6 +1326,20 @@ impl Default for EnvironmentData {
     }
 }
 
+impl From<CameraData> for CameraSpec {
+    fn from(c: CameraData) -> Self {
+        Self {
+            eye: c.pose.eye,
+            look_at: c.pose.look_at,
+            fov_y: c.pose.fov_y,
+            near: c.pose.near,
+            far: c.pose.far,
+            is_main: c.is_main,
+            exposure: c.exposure,
+        }
+    }
+}
+
 /// Temporary projection for the renderer and preview templates. Never serialized.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderBundle {
@@ -1341,11 +1357,15 @@ pub struct RenderBundle {
 
 impl RenderBundle {
     pub fn project(e: &Record) -> Result<Self> {
+        Self::project_with_parent(e, e.require::<Hierarchy>()?.parent)
+    }
+
+    fn project_with_parent(e: &Record, parent: Option<u32>) -> Result<Self> {
         let t = e.require::<Pose>()?;
         Ok(Self {
             id: e.id,
             name: e.require::<DisplayName>()?.value,
-            parent: e.require::<Hierarchy>()?.parent,
+            parent,
             transform: Transform {
                 translation: t.translation,
                 rotation: t.rotation,
@@ -1398,15 +1418,7 @@ impl RenderBundle {
             r.put(v);
         }
         if let Some(c) = self.camera {
-            r.put(CameraSpec {
-                eye: c.pose.eye,
-                look_at: c.pose.look_at,
-                fov_y: c.pose.fov_y,
-                near: c.pose.near,
-                far: c.pose.far,
-                is_main: c.is_main,
-                exposure: c.exposure,
-            });
+            r.put(CameraSpec::from(c));
         }
         r
     }
@@ -1423,26 +1435,90 @@ pub struct SceneAsset {
     pub entities: Vec<Record>,
 }
 
-pub(super) fn validate_scene_entities(name: &str, entities: &[Record]) -> Result<()> {
+/// A short-lived projection from schema validation to the current file's ECS
+/// commit. It never lives on an unloaded Cell or in a cache.
+pub(crate) struct PreparedRecord {
+    pub render: RenderBundle,
+    pub hierarchy: Hierarchy,
+    pub lod: Option<LodSpec>,
+}
+
+impl PreparedRecord {
+    pub(crate) fn project(row: &Record) -> Result<Self> {
+        let hierarchy = row.require::<Hierarchy>()?;
+        Ok(Self {
+            render: RenderBundle::project_with_parent(row, hierarchy.parent)?,
+            hierarchy,
+            lod: row.read()?,
+        })
+    }
+
+    /// These registered components have already been decoded through
+    /// Record::read. Every other key still goes through its registry descriptor.
+    pub(crate) fn projected(key: &str) -> bool {
+        matches!(
+            key,
+            DisplayName::KEY
+                | Hierarchy::KEY
+                | Pose::KEY
+                | Visible::KEY
+                | MeshRendererData::KEY
+                | LodSpec::KEY
+                | CameraSpec::KEY
+                | AnimatorData::KEY
+                | EnvironmentData::KEY
+                | LightData::KEY
+        )
+    }
+}
+
+pub(super) fn validate_scene_entities(
+    entities: &[Record],
+    mut prepared: impl FnMut(PreparedRecord),
+) -> Result<()> {
     ensure(
         entities.len() <= MAX_SCENE_ENTITIES,
         "too many scene entities",
     )?;
-    let mut doc = Document::new(
-        "scene",
-        AssetUid::deterministic("falx", "validate"),
-        name.to_string(),
-    );
-    doc.entities = entities.to_vec();
-    doc.next_id = entities
-        .iter()
-        .map(|e| e.id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
-    doc.normalize()?;
+    let mut order = HierarchyOrder::default();
+    let reg = registry();
     for row in entities {
-        let e = RenderBundle::project(row)?;
+        let projection = PreparedRecord::project(row)?;
+        let e = &projection.render;
+        order.add(row.id, u32::MAX, &projection.hierarchy)?;
+        // Only legacy data requires a mutable copy for migration. The original
+        // row and its projection retain their source representation.
+        let mut migrated;
+        let row = if row.components.contains_key("falx.section_box")
+            || row.components.contains_key("falx.level_ref")
+        {
+            migrated = row.clone();
+            migrated.migrate_keys()?;
+            &migrated
+        } else {
+            row
+        };
+        for (key, value) in &row.components {
+            if !PreparedRecord::projected(key) {
+                (reg.get(key)?.validate)(value)
+                    .map_err(|err| Error(format!("entity {} {key}: {err}", row.id)))?;
+            }
+        }
+        if projection.lod.as_ref().is_some_and(|lod| {
+            lod.levels
+                .iter()
+                .any(|t| !t.mesh.is_nil() || !t.materials.is_empty())
+        }) {
+            let mut normalized = row.clone();
+            normalized.normalize_lod_meshes()?;
+            normalized.validate_values(
+                false,
+                normalized.read::<MeshRendererData>()?.as_ref(),
+                normalized.read::<LodSpec>()?.as_ref(),
+            )?;
+        } else {
+            row.validate_values(false, e.mesh_renderer.as_ref(), projection.lod.as_ref())?;
+        }
         ensure(e.transform.valid(), "invalid entity transform")?;
         if let Some(cam) = &e.camera {
             ensure(cam.pose.valid(), "invalid camera pose")?;
@@ -1479,7 +1555,9 @@ pub(super) fn validate_scene_entities(name: &str, entities: &[Record]) -> Result
                 "invalid light parameters",
             )?;
         }
+        prepared(projection);
     }
+    order.finish()?;
     Ok(())
 }
 
@@ -1496,7 +1574,7 @@ impl SceneAsset {
         if let Some(settings) = &self.world_partition {
             settings.validate()?;
         }
-        validate_scene_entities(&self.name, &self.entities)
+        validate_scene_entities(&self.entities, |_| {})
     }
     pub fn dependencies(&self) -> Vec<AssetUid> {
         self.entities

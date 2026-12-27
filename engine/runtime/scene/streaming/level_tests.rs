@@ -261,6 +261,7 @@ fn authored_domain_inherits_layers_and_independent_sources_work_without_camera()
         mode: CellBoxMode::Manual,
         load_range: Some(100.),
         unload_range: Some(120.),
+        bounds_override: Some(([-0.5; 3], [0.5; 3])),
         data_layers: vec!["night".into()],
         ..Default::default()
     });
@@ -275,7 +276,8 @@ fn authored_domain_inherits_layers_and_independent_sources_work_without_camera()
     });
     let source = SceneAsset {
         name: "night".into(),
-        entities: vec![root, anchor],
+        // Authored storage order does not require parents to appear first.
+        entities: vec![anchor, root],
         world_partition: Some(WorldPartitionSettings {
             enabled: true,
             data_layers: vec![DataLayerDef {
@@ -298,6 +300,14 @@ fn authored_domain_inherits_layers_and_independent_sources_work_without_camera()
     )
     .unwrap();
     let anchor = world.source_id_to_entity[&2];
+    assert_eq!(
+        world
+            .ecs
+            .get::<DataLayerMembership>(anchor)
+            .unwrap()
+            .layer_ids,
+        [12]
+    );
     camera(&mut world, 0.);
     step_world_streaming(&mut world, &store, &mut lifecycle);
     assert_eq!(lifecycle.stats().active_leases, 0);
@@ -314,6 +324,13 @@ fn authored_domain_inherits_layers_and_independent_sources_work_without_camera()
     );
     step_world_streaming(&mut world, &store, &mut lifecycle);
     assert_eq!(lifecycle.stats().active_leases, 0);
+    world.ecs.spawn((
+        StreamingSource::default(),
+        LocalTransform(crate::foundation::Transform {
+            translation: [1_000., 0., 0.],
+            ..Default::default()
+        }),
+    ));
     let player = world
         .ecs
         .spawn((
@@ -363,6 +380,322 @@ fn desc(id: u32, x: f32, n: u32) -> CellDesc {
         entity_count: n,
         estimated_gpu_bytes: 0,
     }
+}
+
+fn budget_fixture() -> (World, AssetStore, AssetLifecycleManager) {
+    let store = AssetStore::default();
+    let manifest = WorldManifest {
+        world_uid: uid("city"),
+        name: "city".into(),
+        lighting_path: Default::default(),
+        post_process: Default::default(),
+        spatial_axes: SpatialAxes::Xz,
+        buckets: StreamingBucketConfig::default_buckets(),
+        data_layers: vec![],
+        persistent_section: uid("cell-0"),
+        // The actual second file has five records. Estimates are not authoritative.
+        sections: vec![desc(1, 0., 2), desc(2, 10., 1), desc(3, 20., 2)],
+        groups: vec![],
+    };
+    let mut world = World::from_world_manifest(
+        WorldId(1),
+        manifest,
+        &cell(0, 0., 1, 1),
+        &store,
+        640,
+        480,
+        TargetId(1),
+        ViewId(1),
+    )
+    .unwrap();
+    world.streaming_state_mut().unwrap().mount_budget = section_box::CellMountBudget {
+        max_entities_per_frame: 3,
+        max_mount_us: 0,
+    };
+    store.upsert_cell(uid("cell-1"), Arc::new(cell(1, 0., 2, 2)));
+    store.upsert_cell(uid("cell-2"), Arc::new(cell(2, 10., 5, 4)));
+    camera(&mut world, 0.);
+    (world, store, Default::default())
+}
+
+#[test]
+fn cell_budget_commits_whole_files_prioritizes_waiters_and_keeps_requesting() {
+    let (mut world, store, mut lifecycle) = budget_fixture();
+    let first = step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(first.sections_mounted, [CellId(1)]);
+    assert_eq!(first.sections_to_request, [(CellId(3), uid("cell-3"))]);
+    let state = world.streaming_state().unwrap();
+    assert_eq!(state.cell_status(CellId(2)), Some(CellStatus::Loading));
+    assert_eq!(state.mount_stats.mounted_entities, 2);
+    assert_eq!(state.mount_stats.deferred_cells, 1);
+    assert_eq!(world.active_cells().count(), 1);
+
+    // A newly ready nearer file cannot starve an old oversized waiter.
+    store.upsert_cell(uid("cell-3"), Arc::new(cell(3, 20., 2, 9)));
+    camera(&mut world, 20.);
+    let second = step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(second.sections_mounted, [CellId(2)]);
+    let stats = world.streaming_state().unwrap().mount_stats;
+    assert_eq!(stats.mounted_entities, 5);
+    assert_eq!(stats.oversized_cells, 1);
+    assert_eq!(stats.deferred_cells, 1);
+    assert_eq!(stats.elapsed_us, stats.slowest_cell_us);
+    assert_eq!(
+        world
+            .active_cells()
+            .find(|c| c.id == CellId(2))
+            .unwrap()
+            .source_id_to_entity
+            .len(),
+        5
+    );
+    let third = step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(third.sections_mounted, [CellId(3)]);
+    let stats = world.streaming_state().unwrap().mount_stats;
+    assert_eq!(stats.mounted_cells, 1);
+    assert_eq!(stats.deferred_cells, 0);
+    assert_eq!(stats.oversized_cells, 0);
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(
+        world.streaming_state().unwrap().mount_stats,
+        Default::default()
+    );
+}
+
+#[test]
+fn cell_budget_cancels_deferred_files_when_the_source_moves_away() {
+    let (mut world, store, mut lifecycle) = budget_fixture();
+    let first = step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(first.sections_mounted, [CellId(1)]);
+    assert_eq!(lifecycle.stats().active_leases, 3);
+    camera(&mut world, 150.);
+    let away = step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert!(away.sections_mounted.is_empty());
+    assert_eq!(away.sections_unmounted, [CellId(1)]);
+    assert_eq!(
+        world.streaming_state().unwrap().cell_status(CellId(2)),
+        Some(CellStatus::Unloaded)
+    );
+    assert_eq!(lifecycle.stats().active_leases, 0);
+    camera(&mut world, 10.);
+    let back = step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(back.sections_mounted, [CellId(2)]);
+    assert_eq!(lifecycle.stats().active_leases, 3);
+}
+
+#[test]
+fn cell_budget_counts_level_entries_and_keeps_owner_holds_during_deferral() {
+    let (mut world, store, mut lifecycle) = fixture(AssetLoadMode::OnDemand);
+    let east = world.source_id_to_entity[&1];
+    let west = world.source_id_to_entity[&2];
+    store.register_world_manifest(uid("outpost"), uid("manifest"));
+    store.upsert_world_manifest(
+        uid("manifest"),
+        Arc::new(WorldManifest {
+            world_uid: uid("outpost"),
+            name: "outpost".into(),
+            lighting_path: Default::default(),
+            post_process: Default::default(),
+            spatial_axes: SpatialAxes::Xz,
+            buckets: StreamingBucketConfig::default_buckets(),
+            data_layers: vec![],
+            persistent_section: uid("cell-0"),
+            sections: vec![desc(1, 0., 2)],
+            groups: vec![],
+        }),
+    );
+    store.upsert_cell(uid("cell-0"), Arc::new(cell(0, 0., 2, 1)));
+    store.upsert_cell(uid("cell-1"), Arc::new(cell(1, 0., 2, 3)));
+    world.streaming_state_mut().unwrap().mount_budget = section_box::CellMountBudget {
+        max_entities_per_frame: 2,
+        max_mount_us: 0,
+    };
+    assert!(world.pin_level(east));
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(world.active_cells().count(), 1);
+    assert_eq!(
+        world.streaming_state().unwrap().mount_stats.deferred_cells,
+        1
+    );
+    assert!(world.resolve_instance_path(&[1, 1]).is_some());
+    assert!(world.resolve_instance_path(&[1, 3]).is_none());
+
+    // An earlier deferred Cell has priority over a new persistent entry.
+    assert!(world.pin_level(west));
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert!(world.resolve_instance_path(&[1, 3]).is_some());
+    assert!(world.resolve_instance_path(&[2, 1]).is_none());
+    let status = world.ecs.get::<LevelStatus>(west).unwrap();
+    assert!(status.requested && !status.mounted && status.failure.is_none());
+    assert_eq!(
+        lifecycle
+            .entry(uid("cell-0"), ResourceKind::Cell)
+            .unwrap()
+            .ref_count,
+        2
+    );
+    for n in [3, 4] {
+        step_world_streaming(&mut world, &store, &mut lifecycle);
+        assert_eq!(world.active_cells().count(), n);
+        assert_eq!(
+            world
+                .streaming_state()
+                .unwrap()
+                .mount_stats
+                .mounted_entities,
+            2
+        );
+    }
+    assert!(world.unpin_level(east));
+    assert!(world.unpin_level(west));
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(lifecycle.stats().active_leases, 0);
+}
+
+#[test]
+fn cell_budget_measures_overruns_and_stops_at_the_time_limit() {
+    let budget = section_box::CellMountBudget {
+        max_entities_per_frame: 0,
+        max_mount_us: 100,
+    };
+    let mut stats = section_box::CellMountStats::default();
+    assert!(budget.admits(stats, 1_000));
+    budget.charge(&mut stats, 40, 80);
+    assert!(budget.admits(stats, 1_000));
+    budget.charge(&mut stats, 40, 20);
+    assert!(!budget.admits(stats, 1));
+    assert_eq!(stats.elapsed_us, 100);
+    assert_eq!(stats.slowest_cell_us, 80);
+    assert_eq!(stats.oversized_cells, 0);
+    let mut stats = section_box::CellMountStats::default();
+    budget.charge(&mut stats, 40, 120);
+    assert!(!budget.admits(stats, 1));
+    assert_eq!(stats.oversized_cells, 1);
+}
+
+#[test]
+fn unmount_includes_dynamic_members_and_remount_validates_a_replaced_file() {
+    let (mut world, store, mut lifecycle) = budget_fixture();
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    let dynamic = world.ecs.spawn(CellMembership(CellId(1))).id();
+    camera(&mut world, 150.);
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert!(!world.ecs.contains_entity(dynamic));
+    assert!(world.entity_for_source_id(CellId(1), 2).is_none());
+
+    let mut invalid = cell(1, 0., 2, 2);
+    invalid.local_offset.translation[0] = f32::NAN;
+    store.upsert_cell(uid("cell-1"), Arc::new(invalid));
+    camera(&mut world, 0.);
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert!(world.streaming_state().unwrap().boxes[0].failure.is_some());
+    assert!(world.entity_for_source_id(CellId(1), 2).is_none());
+    store.upsert_cell(uid("cell-1"), Arc::new(cell(1, 0., 2, 2)));
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert!(world.entity_for_source_id(CellId(1), 2).is_some());
+}
+
+#[test]
+fn mounting_a_cell_updates_its_hierarchy_without_dirtying_unrelated_roots() {
+    use crate::ecs::DetectChanges;
+    let (mut world, store, _) = budget_fixture();
+    let persistent = world.source_id_to_entity[&1];
+    let changed = |w: &World| {
+        w.ecs
+            .entity(persistent)
+            .get_ref::<WorldTransform>()
+            .unwrap()
+            .last_changed()
+    };
+    let before = changed(&world);
+    world.ecs.increment_change_tick();
+    let mut nested = cell(1, 2., 2, 2);
+    nested.entities[1].put(Hierarchy {
+        parent: Some(2),
+        order: 0,
+    });
+    let spawned = world.mount_cell(&nested, &store, TargetId(1)).unwrap();
+    let transform = world.ecs.get::<WorldTransform>(spawned[1]).unwrap();
+    assert_eq!(transform.model.w_axis.x, 4.);
+    assert_eq!(changed(&world), before);
+}
+
+#[test]
+fn prepared_cells_preserve_reflected_components_and_reject_partial_installs() {
+    use crate::fileloader::cooked::{AnimatorData, CameraData, EnvironmentData, LightData};
+    use crate::scene::components::{CameraSpec, DataLayersSpec};
+    let (mut world, store, _) = budget_fixture();
+    let mut file = cell(1, 2., 2, 2);
+    file.local_offset.translation[0] = 17.;
+    let row = &mut file.entities[1];
+    row.put(CameraSpec::from(CameraData::default()));
+    row.put(AnimatorData {
+        clip: uid("walk"),
+        speed: 0.5,
+        playing: true,
+        looping: false,
+    });
+    row.put(EnvironmentData::default());
+    row.put(LightData::default());
+    row.put(LoadModeSpec {
+        mode: AssetLoadMode::OnDemand,
+    });
+    row.put(DataLayersSpec {
+        layers: vec!["night".into()],
+    });
+    row.put(Hierarchy {
+        parent: Some(2),
+        order: 0,
+    });
+    let spawned = world.mount_cell(&file, &store, TargetId(1)).unwrap();
+    for (&entity, row) in spawned.iter().zip(&file.entities) {
+        assert_eq!(Record::capture(&world.ecs, entity).unwrap(), *row);
+    }
+    assert_eq!(
+        world
+            .ecs
+            .get::<WorldTransform>(spawned[1])
+            .unwrap()
+            .model
+            .w_axis
+            .x,
+        21.
+    );
+    world.unmount_cell(CellId(1), None);
+    for (key, field) in [
+        ("falx.transform", "unknown"),
+        ("falx.data_layers", "unknown"),
+    ] {
+        let mut broken = file.clone();
+        broken.entities[1].components.get_mut(key).unwrap()[field] = serde_json::json!(123);
+        assert!(broken.validate().is_err());
+        assert!(world.mount_cell(&broken, &store, TargetId(1)).is_err());
+        assert!(world.entity_for_source_id(CellId(1), 2).is_none());
+    }
+    let mut cycle = file.clone();
+    cycle.entities[0].put(Hierarchy {
+        parent: Some(3),
+        order: 0,
+    });
+    assert!(cycle.validate().is_err());
+    assert!(world.mount_cell(&cycle, &store, TargetId(1)).is_err());
+    assert!(world.entity_for_source_id(CellId(1), 2).is_none());
+}
+
+#[test]
+fn streaming_source_snapshot_is_scoped_to_one_scheduled_tick() {
+    let (mut world, _, _) = budget_fixture();
+    section_box::begin_streaming_frame(&mut world);
+    camera(&mut world, 50.);
+    assert_eq!(
+        section_box::collect_streaming_sources(&mut world)[0].0[0],
+        0.
+    );
+    section_box::end_streaming_frame(&mut world);
+    assert_eq!(
+        section_box::collect_streaming_sources(&mut world)[0].0[0],
+        50.
+    );
 }
 
 #[test]

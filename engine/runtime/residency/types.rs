@@ -203,6 +203,8 @@ pub enum GpuResidencyEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LifecycleAction {
     RequestLoad {
+        /// Correlates the result with this lease request across cancellation and re-entry.
+        ticket: u64,
         uid: AssetUid,
         kind: ResourceKind,
         priority: u8,

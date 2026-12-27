@@ -216,7 +216,7 @@ impl Workers {
                         while let Ok(ev) = input_rx.try_recv() {
                             if matches!(ev, InputEvent::TouchStart { .. }) && !failed.is_empty() {
                                 for (uid, kind) in failed.drain(..) {
-                                    app.lifecycle.retry_failed(uid, kind);
+                                    app.dispatch(falx_runtime::application::AssetCommand::Retry(uid, kind));
                                 }
                                 continue;
                             }

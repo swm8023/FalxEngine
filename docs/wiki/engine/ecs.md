@@ -18,7 +18,7 @@ ECS 是 Entity、Component、System 的缩写。把场景想成几张有关联�
 
 - **实体 Entity** 是运行时编号。拿着编号才知道要改哪颗球。单独创建一个编号，屏幕上不会出现东西。
 - **组件 Component** 是挂在编号上的一种数据。`LocalTransform` 存位置、旋转和缩放，`MeshRenderer` 说明画哪个模型、用哪些材质。同一实体每种组件至多一份，行为组件内部可以存放多个独立实例。
-- **系统 System** 是对满足条件的实体做事的函数。比如取出有动画播放器的实体，按时间采样动画，更新局部变换。Falx 有直接调用的函数，也有能注册到 Bevy 调度器的系统。行为回调另有调用入口。
+- **系统 System** 在 Schedule 中处理实体或资源。应用的帧系统负责执行次序，场景可以注册针对自己实体的查询系统。宿主通过有类型的命令提交编辑和异步结果，玩法回调由 `GameUpdateSystem` 驱动。
 - **查询 Query** 描述“我要哪些数据”。要求同时具备位置和网格，就能选中小球，同时跳过太阳和按钮。
 - **资源 Resource** 放一整个世界共用的数据。同一世界同一资源类型至多一份，比如本帧按下的键保存在 `InputState`，用不着给每个物体复制一份。
 - **世界 World** 划定一组实体、组件和资源的范围。编辑器里播放时修改的小球和正在编辑的小球分属不同世界。
@@ -29,10 +29,11 @@ ECS 是 Entity、Component、System 的缩写。把场景想成几张有关联�
 
 ```text
 Application                           整个应用
+├─ driver              Schedule       应用帧调度和按类型复用的命令调度
 ├─ assets              AssetStore     模型、动画、UI、行为等共享资产
 ├─ worlds[WorldId]     scene::World   每个槽位的场景
 │  ├─ ecs              EcsWorld       3D 实体、UI 实体、玩法数据和世界资源
-│  ├─ systems          Schedule       额外注册的 Bevy 系统
+│  ├─ systems          Schedule       当前场景的扩展系统
 │  ├─ views            GameView[]     视口、相机名单和主相机
 │  ├─ source_id_to_entity             资源文件编号 → 当前实体
 │  └─ instance_id / last_sync_tick / needs_full_sync
@@ -89,23 +90,13 @@ Application                           整个应用
 
 [Transform](../../../engine/runtime/foundation/math.rs#L15) 的旋转用弧度，绕固定 X、Y、Z 轴按顺序应用。90° 约为 1.5708。变换校验要求分量有限且绝对值不超过 100,000，每轴缩放绝对值大于 0.0001。行为直接写字段时没有自动执行这套完整校验。
 
-**运行中换父节点要特别留意。** `set_parent` 会更改关系并检查环路，但上述重算条件没有检查父关系本身。已经同步过的两个静止父节点之间换挂，孩子可能沿用旧矩阵。现有调用方可以在换挂成功后显式标记孩子的本地变换，下一次 `World::update` 会传播到子树。
+在玩法回调或世界命令内调用 `world.set_parent(child, new_parent)?` 后，层级传播会重新计算该子树。父子两端原来都静止也会刷新。新挂载 Cell 只补算新文件的根和后代，使同帧 LOD 判断读到正确位置。
 
-```rust
-use falx_runtime::ecs::DetectChangesMut;
-
-// 放在返回 falx_runtime::foundation::Result<()> 的函数中
-world.set_parent(child, new_parent)?;
-if let Some(mut local) = world.ecs.get_mut::<falx_runtime::scene::LocalTransform>(child) {
-    local.set_changed();
-}
-```
-
-这段保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `LocalTransform`，访问到缺失它的节点时递归会停止。编辑器的结构编辑会经场景重建预览，路径与直接操作运行中的 `World` 有区别。
+换挂保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `LocalTransform`，访问到缺失它的节点时递归会停止。编辑器的结构编辑会经场景重建预览，路径与直接操作运行中的 `World` 有区别。
 
 ## 4. 一帧的先后顺序
 
-一帧就是应用推进一次状态再准备绘制的过程。`dt` 表示经过的秒数。每秒 60 帧时通常约为 0.0167 秒。入口是 [Application::game](../../../engine/runtime/application/application.rs) 和 [Application::render](../../../engine/runtime/application/application.rs)，`frame` 串起两者。
+一帧就是应用推进一次状态再准备绘制的过程。`dt` 表示经过的秒数。每秒 60 帧时通常约为 0.0167 秒。帧系统注册在 [application/systems.rs](../../../engine/runtime/application/systems.rs)。入口是 [Application::game](../../../engine/runtime/application/application.rs) 和 [Application::render](../../../engine/runtime/application/application.rs)，`frame` 串起两者。
 
 | 顺序 | Play 世界执行的工作 | 为什么排在这里 |
 | --- | --- | --- |
@@ -113,9 +104,11 @@ if let Some(mut local) = world.ecs.get_mut::<falx_runtime::scene::LocalTransform
 | 2 | 资产就绪时挂初始 UI，预布局，计算层叠顺序、命中、焦点和控件事件 | 先知道按钮在哪，才能判断指针是否点中了它 |
 | 3 | 首次就绪时 `on_start`，逐条 `on_ui_event`，最后 `on_update(ctx, dt)` | 行为能读到刚变化的控件和输入捕获标记 |
 | 4 | 成功的回调返回后处理延迟命令。目标场景已就绪时可在本帧切图 | 切图或停止请求可能提前结束本轮回调。旧世界不会在回调中途被替换 |
-| 5 | `World::update` 依次执行节点动画、`systems.run`、层级传播，之后校验视图 | 让最终局部变换参与本帧的世界矩阵计算 |
+| 5 | `bind_clips`、`step_animations`、场景的 `world_systems`、`propagate_transforms`、`validate_world` | 让最终局部变换参与本帧的世界矩阵计算 |
 | 6 | 再布局一次 UI，提取 `UiDrawList`，非空时形成 `UiPass` | 本帧行为改的文字、偏移和显隐可以立即反映在画面上 |
-| 7 | 提取 `SceneDelta` 和单独的相机列表，渲染端应用变化并生成绘制帧 | 减少重复传递的 3D 状态，多个相机可以共用网格快照 |
+| 7 | `begin_streaming_frame` 采集来源，`step_domains` 判定编辑域，`step_levels` 和 `step_cells` 处理文件挂卸 | 全部决策使用同一份来源位置和每世界预算 |
+| 8 | `step_lod_residency_and_cut` 选择表现，`reconcile` 合并需求，`end_streaming_frame` 释放来源快照 | 绑定、租约和进度使用同一次层级决策 |
+| 9 | `extract_world_delta` 提取增量与相机，最后一个世界之后 `pump_evictions` 统一回收 | 先汇总所有世界的持有者，渲染端按快照绘制 |
 
 设置了 `active_world` 时，普通世界循环跳过其他槽位。没有指定活动槽位时会遍历所有世界。场景预览不执行玩法行为。单击 UI 资产会在独立的只读预览 World 中运行布局和绘制，既不运行行为也不处理游戏输入。
 
@@ -241,7 +234,9 @@ fn basic_ops() -> falx_runtime::foundation::Result<()> {
 use falx_runtime::{
     ecs::{Component, Query, Res, Resource},
     foundation::{Transform, WorldId},
-    scene::{AssetStore, LocalTransform, World, WorldTransform},
+    application::{Application, WorldCommand},
+    fileloader::cooked::SceneAsset,
+    scene::{LocalTransform, WorldTransform},
 };
 
 #[derive(Component)]
@@ -259,21 +254,31 @@ fn move_x(dt: Res<StepSeconds>, mut q: Query<(&SpeedX, &mut LocalTransform)>) {
     }
 }
 
+struct InstallMovement;
+impl WorldCommand for InstallMovement {
+    type Reply = falx_runtime::ecs::Entity;
+
+    fn apply(self, app: &mut Application) -> Self::Reply {
+        let world = app.worlds.get_mut(&WorldId(1)).unwrap();
+        world.ecs.insert_resource(StepSeconds(0.5));
+        world.systems.add_systems(move_x);
+        world.ecs.spawn((LocalTransform(Transform::default()), SpeedX(3.0))).id()
+    }
+}
+
 fn run_example() {
-    let assets = AssetStore::default();
-    let mut world = World::new(WorldId(1));
-    let e = world.ecs.spawn((LocalTransform(Transform::default()), SpeedX(3.0))).id();
-    world.ecs.insert_resource(StepSeconds(0.5));
-    world.systems.add_systems(move_x);
-    world.update(&assets, 0.5);
-    let x = world.ecs.get::<WorldTransform>(e).unwrap().model.w_axis.x;
-    assert_eq!(x, 1.5);
+    let mut app = Application::default();
+    app.load_scene_asset(&SceneAsset::default(), 640, 480).unwrap();
+    let e = app.dispatch(InstallMovement);
+    app.frame(0.5).unwrap();
+    let world = &app.worlds[&WorldId(1)];
+    assert_eq!(world.ecs.get::<WorldTransform>(e).unwrap().model.w_axis.x, 1.5);
 }
 ```
 
 `SpeedX` 只属于会动的实体。`StepSeconds` 为这个世界的所有运动实体共享。`move_x` 只拿到同时具备速度和局部变换的对象。调用 `run_example()` 后，3 × 0.5 = 1.5，断言读到的是层级传播后的世界坐标。要在画面里看到它，可以给现有网格实体加 `SpeedX`。
 
-`StepSeconds` 是这个例子自定义的资源。`World::update(store, dt)` 会把 `dt` 交给节点动画，**不会自动填充自定义系统的时间资源**。接入真实循环时要在调度前刷新时间，暂停时归零或设运行条件。系统按世界实例安装一次，切图后在新世界重新安装。
+`StepSeconds` 是这个例子自定义的资源。`step_animations` 会把 `dt` 交给节点动画，**不会自动填充自定义系统的时间资源**。接入真实循环时要在调度前刷新时间，暂停时归零或设运行条件。系统按世界实例安装一次，切图后在新世界重新安装。
 
 ### 三种“稍后处理”要分清
 
@@ -301,11 +306,13 @@ fn run_example() {
 
 相同的道理也适用于资源。[该版本的 Resource](../../../engine/runtime/ecs/resource.rs#L86) 由专用实体和类型索引支持，从业务角度仍按每个世界一份使用。统计游戏对象时，按 `MeshRenderer`、`UiNode` 或自己的业务标记查询会比数 ECS 内部全部实体更准确。
 
-### 为什么有调度器还要读 Application
+### 应用调度与场景调度
 
-[Schedule](../../../engine/runtime/ecs/schedule/schedule.rs#L441) 支持组合系统、排序和延迟命令。Falx 在 [World::update](../../../engine/runtime/scene/scene.rs) 留出调用点。仓库主路径里，输入、UI、实体行为、动画、层级传播和提取都由 Rust 函数显式调用。要改帧顺序，优先读这两个入口。
+[应用帧调度](../../../engine/runtime/application/systems.rs)把跨世界状态作为 ECS Resource 管理，内置阶段按依赖串行执行。`world_systems` 在各自的场景 ECS 上运行[扩展调度](../../../engine/runtime/ecs/schedule/schedule.rs)，沿用该世界的实体身份与变更时钟。只有当前 Play 世界会进入玩法链。
 
-[默认执行器](../../../engine/runtime/ecs/schedule/executor/mod.rs#L58)在原生端默认开启 `multi_threaded`。两个系统可以同时读取位置。若其中一个会写入同一批位置，调度器会错开它们。业务上必须先移动再检查碰撞时，用 `.chain()` 或 `.after(...)` 明确先后。互不冲突且没有依赖的系统可能以任意顺序完成。
+启动、换相机、暂停、编辑和异步结果通过 `Application::dispatch` 进入按命令类型复用的同步 Schedule，返回处理结果。帧间命令不会额外推进玩法或动画。在系统内触发的嵌套命令属于当前执行过程。通用操作见 [commands.rs](../../../engine/runtime/application/commands.rs)，编辑器的流送控制见 [streaming_commands.rs](../../../engine/editor/service/streaming_commands.rs)。
+
+场景的[默认执行器](../../../engine/runtime/ecs/schedule/executor/mod.rs)在原生端默认开启 `multi_threaded`。两个系统可以同时读取位置。若其中一个会写入同一批位置，调度器会错开它们。业务上必须先移动再检查碰撞时，用 `.chain()` 或 `.after(...)` 明确先后。互不冲突且没有依赖的系统可能以任意顺序完成。
 
 普通 `iter()` 仍然顺序遍历。需要在一个系统内拆分大量独立计算时可用 `par_iter()` 或 `par_iter_mut()`，共享[计算池](../../../engine/runtime/foundation/tasks/usages.rs)会在首次使用时创建。不要在并行回调里依赖实体处理顺序。Web 和关闭 `multi_threaded` 的原生 ECS 使用单线程调度。原生资源读取和图形管线编译有独立的工作线程，关闭 ECS 并行后这两类工作仍可在后台运行。场景序列化范围仍由 Falx 的资源格式决定。
 
@@ -313,12 +320,12 @@ fn run_example() {
 
 在 Web 或 Windows 编辑器底部打开 **ECS Monitor**，也可以点 **弹出**，边试玩边观察。面板跟随本机当前视口的运行时世界。世界名称后的数字是实例号。进入 Play、切图或重建预览后，先核对实例号，再比较读数。
 
-- **性能分析** 按实际调用顺序列出输入、UI、玩法、动画、调度、层级传播和场景同步等阶段。示例工程可以有 0 个 Bevy System，动画和行为仍会运行。行为回调计在 `step_gameplay` 中。调度器中的系统在 `Schedule::run` 下按执行顺序展开，包含自动插入的 `apply_deferred`。阶段合计只加顶层行，覆盖已测量的 ECS 工作，不包含渲染或整个游戏帧。
+- **性能分析** 在 `Schedule::run` 下按调度次序列出内置系统、行为入口 `GameUpdateSystem` 和场景扩展系统，包含自动插入的 `apply_deferred`。外层的 `world_systems` 用场景的实际条目展开一次。总时间取外层调度的实测区间，不累加子项。统计不含帧间命令、渲染提交和 GPU 执行。
 - **找慢帧** 时先按平均或峰值排序，再点某行的峰值、顶部峰值或柱形图，冻结并查看对应帧。暂停监视器不影响游戏。历史窗口最多保留 120 帧，P95 取实际执行样本升序排列后第 `ceil(0.95 × 样本数)` 项。条件跳过的帧不参与平均值和 P95。浏览器可能测得 0.000 ms，短任务建议结合多帧平均看。暂停 Play 后，执行阶段变化会重新开始统计。
 - **Archetype** 显示精确组件组合。`S` 代表 SparseSet。点表号可跳到 **Table**，点关联原型数量可反查。**组件** 页按类型合计实体数，支持按名称或 `#组件编号` 查找。总实体数包含资源实体、UI 和引擎内部实体，通常大于层级树中的对象数。
 - **Table** 是可扩容的列式存储。当前实现没有固定尺寸的 Chunk。总容量按表累加槽位，共用表只算一次。顶部 Table 和 Archetype 显示非空数与总数。勾选 **含空项** 并按空槽最多排序，可找到实体已经迁走、仍保留容量的表。列宽之和只统计密集组件每行的内联字节，不包含堆分配、实体 ID 和变更标记。
 
-[监视器](../../../engine/editor/ui/src/panels/EcsMonitorPanel.tsx)约每 250 ms 读取一次[运行时快照](../../../engine/runtime/ecs/monitor.rs)。选中历史帧只回看耗时，存储页保留冻结时最近的快照。冻结、切走或收起面板会停止计时，继续后重新积累样本。[单线程执行器](../../../engine/runtime/ecs/schedule/executor/single_threaded.rs)和[多线程执行器](../../../engine/runtime/ecs/schedule/executor/multi_threaded.rs)都按调度表中的位置记录耗时。跳过的系统留空。并行系统的执行区间可能重叠，不能把各系统耗时相加当作整帧耗时。编辑器默认的 `profiler` 功能启用运行时 `ecs-monitor`，普通播放器构建不带此功能。
+[监视器](../../../engine/editor/ui/src/panels/EcsMonitorPanel.tsx)约每 250 ms 读取一次[运行时快照](../../../engine/runtime/ecs/monitor.rs)。选中历史帧只回看耗时，存储页保留冻结时最近的快照。冻结、切走或收起面板会停止计时，继续后重新积累样本。[单线程执行器](../../../engine/runtime/ecs/schedule/executor/single_threaded.rs)和[多线程执行器](../../../engine/runtime/ecs/schedule/executor/multi_threaded.rs)都按调度表中的位置记录耗时。跳过的系统显示“跳过”，测得零时长仍算执行。流送世界另列当前帧挂载、延后和超预算 Cell 的数量，悬停可看挂载实体数与耗时。并行系统的执行区间可能重叠，不能把各系统耗时相加当作整帧耗时。编辑器默认的 `profiler` 功能启用运行时 `ecs-monitor`，普通播放器构建不带此功能。
 
 ## 9. 编辑、试玩、切图与排错
 

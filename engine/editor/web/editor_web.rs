@@ -5,6 +5,7 @@ use falx_build::{
     project::{AnimatorToml, EnvironmentToml, LightToml},
     registry::AssetRegistry,
 };
+use falx_runtime::application::{AssetCommand, WorldCommand};
 use falx_runtime::{
     application::browser as runtime,
     fileloader::{
@@ -100,7 +101,10 @@ fn sync_main_preview() -> Result<()> {
     EDITOR.with(|e| {
         let editor = e.borrow();
         runtime::with(|s| {
-            editor.mount_edit_streaming_world(&mut s.app, WORLD_MAIN, s.width, s.height)
+            editor.mount_edit_streaming_world(&mut s.app, WORLD_MAIN, s.width, s.height)?;
+            // Restore the edit camera on its own slot. Backend sync reactivates
+            // the user's Play or preview slot after this edit operation.
+            s.app.set_active_world(WORLD_MAIN)
         })?;
         if let Some((uid, pose)) = FREE_VIEW.get() {
             if editor.project.active_scene == uid {
@@ -433,12 +437,7 @@ pub fn editor_open_bootstrap() -> i32 {
 
         let scene = editor.project.active_scene_toml()?.editor_scene()?;
         runtime::reset_and_preview_scene(WORLD_MAIN, &scene, &[])?;
-        runtime::with(|s| {
-            if let Some(world) = s.app.worlds.get_mut(&WORLD_MAIN) {
-                world.set_root_scene_uid(editor.project.active_scene);
-                world.set_source_editing(true);
-            }
-        });
+        runtime::with(|s| s.app.dispatch(EditRoot(editor.project.active_scene)));
         #[cfg(feature = "profiler")]
         {
             #[cfg(target_arch = "wasm32")]
@@ -1129,10 +1128,10 @@ fn clear_play_files() {
     let previous = PLAY_FILES.with(|p| std::mem::take(&mut *p.borrow_mut()));
     runtime::with(|s| {
         for uid in previous.entries.keys() {
-            s.app.assets.unregister_world_manifest(*uid);
+            s.app.dispatch(AssetCommand::Manifest(*uid,None));
         }
         for (uid, file) in previous.files {
-            s.app.assets.evict_uid(file.kind(), uid);
+            s.app.dispatch(AssetCommand::Remove(uid,file.kind()));
         }
     });
 }
@@ -1145,7 +1144,7 @@ fn stage_partition(uid: AssetUid, scene: &SceneAsset) -> Result<bool> {
         return Ok(false);
     };
     runtime::with(|s| {
-        s.app.assets.register_world_manifest(uid, part.manifest_uid);
+        s.app.dispatch(AssetCommand::Manifest(uid,Some(part.manifest_uid)));
         s.app.install_streamed_asset(
             part.manifest_uid,
             CookedAsset::WorldManifest(part.manifest.clone()),
@@ -1865,15 +1864,7 @@ pub fn editor_activate_preview(
                 })?;
                 enqueue_pending_remote(&pending);
                 runtime::preview_scene(WORLD_UI_PREVIEW, &SceneAsset::default(), &batch)?;
-                runtime::with(|s| -> Result<()> {
-                    let w = s
-                        .app
-                        .worlds
-                        .get_mut(&WORLD_UI_PREVIEW)
-                        .ok_or_else(|| Error("UI preview world unavailable".into()))?;
-                    falx_runtime::ui::mount_ui_layout(&mut w.ecs, uid, &layout)?;
-                    Ok(())
-                })
+                runtime::with(|s| s.app.dispatch(PreviewUi(uid, layout)))
             }
             "model" => {
                 let uid = AssetUid::parse(&uid_str)?;
@@ -2170,5 +2161,30 @@ mod payload_tests {
         assert!(parsed.is_none());
         assert!(!commit);
         assert!(cancel);
+    }
+}
+
+struct EditRoot(AssetUid);
+
+impl WorldCommand for EditRoot {
+    type Reply = ();
+
+    fn apply(self, app: &mut falx_runtime::application::Application) {
+        if let Some(world) = app.worlds.get_mut(&WORLD_MAIN) {
+            world.set_root_scene_uid(self.0);
+            world.set_source_editing(true);
+        }
+    }
+}
+
+struct PreviewUi(AssetUid, falx_runtime::fileloader::cooked::UiLayoutAsset);
+impl WorldCommand for PreviewUi {
+    type Reply = Result<()>;
+
+    fn apply(self, app: &mut falx_runtime::application::Application) -> Self::Reply {
+        let w = app.worlds.get_mut(&WORLD_UI_PREVIEW)
+            .ok_or_else(|| Error("UI preview world unavailable".into()))?;
+        falx_runtime::ui::mount_ui_layout(&mut w.ecs, self.0, &self.1)?;
+        Ok(())
     }
 }

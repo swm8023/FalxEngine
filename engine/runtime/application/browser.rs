@@ -227,6 +227,7 @@ impl BrowserState {
         for action in self.app.drain_lifecycle_actions() {
             match action {
                 crate::residency::LifecycleAction::RequestLoad {
+                    ticket: _,
                     uid,
                     kind,
                     required,
@@ -252,7 +253,7 @@ impl BrowserState {
         let mut still_running = Vec::with_capacity(stream.inflight.len());
         let mut completed = Vec::new();
         for (generation, ticket, uid, mut job) in stream.inflight.drain(..) {
-            if stream.streamer.active_ticket(uid) != Some(ticket) {
+            if stream.streamer.generation() != generation || stream.streamer.active_ticket(uid) != Some(ticket) {
                 // Dropping the cancelled future invokes `fs_close` -> `AbortController.abort()`.
                 continue;
             }
@@ -264,6 +265,9 @@ impl BrowserState {
         stream.inflight = still_running;
 
         for (generation, ticket, uid, res) in completed {
+            if stream.streamer.generation() != generation || stream.streamer.active_ticket(uid) != Some(ticket) {
+                continue;
+            }
             match res {
                 Ok(mut cooked) => {
                     if let CookedAsset::Scene(scene) = &mut cooked {
@@ -290,9 +294,7 @@ impl BrowserState {
                         stream
                             .streamer
                             .enqueue_required(persistent_uid, Some(ResourceKind::Section));
-                        self.app
-                            .assets
-                            .upsert_world_manifest(uid, Arc::new(wm.clone()));
+                        self.app.install_streamed_asset(uid, CookedAsset::WorldManifest(wm.clone()));
                         stream.pending_manifest = Some(wm);
                         stream.streamer.finish_read(generation, ticket, uid);
                     } else if !stream.entry_scene_loaded
@@ -308,9 +310,7 @@ impl BrowserState {
                         };
                         let wm = stream.pending_manifest.take().unwrap();
                         let lp = wm.lighting_path;
-                        self.app
-                            .assets
-                            .upsert_section(uid, Arc::new(sec0.clone()));
+                        self.app.install_streamed_asset(uid, CookedAsset::Section(sec0.clone()));
                         self.app.start_play_session_world_manifest(
                             stream.play_config.clone(),
                             Some(stream.entry_scene_uid),
@@ -337,7 +337,7 @@ impl BrowserState {
                             self.error = format!("entry asset {uid} is not a scene");
                             return Err(Error(self.error.clone()));
                         };
-                        self.app.assets.upsert_scene(uid, Arc::new(scene.clone()));
+                        self.app.install_streamed_asset(uid, CookedAsset::Scene(scene.clone()));
                         self.app.start_play_session(
                             stream.play_config.clone(),
                             Some(uid),
@@ -365,9 +365,9 @@ impl BrowserState {
                     }
                 }
                 Err(err) => {
-                    self.app.lifecycle.fail_read(uid, err.0.clone());
                     let required = stream.required.contains(&uid);
-                    let _ = stream.streamer.fail_ticket(generation, ticket, uid, err.0.clone());
+                    if !stream.streamer.fail_ticket(generation, ticket, uid, err.0.clone()) { continue; }
+                    self.app.dispatch(super::AssetCommand::Failed(uid, err.0.clone()));
                     if required
                         || (!stream.entry_scene_loaded
                             && (uid == stream.entry_scene_uid
@@ -482,6 +482,28 @@ pub fn take_input() -> Vec<u8> {
     })
 }
 
+/// The GPU owner borrows the input for the upload. Only a successful result
+/// crosses the command boundary, with no borrowed pixels in the mailbox.
+struct PublishTextureUpload {
+    uid: AssetUid,
+    width: u32,
+    height: u32,
+    version: u64,
+}
+
+impl super::WorldCommand for PublishTextureUpload {
+    type Reply = Result<()>;
+
+    fn apply(self, app: &mut Application) -> Self::Reply {
+        let version =
+            app.assets
+                .publish_texture_upload(self.uid, self.width, self.height, self.version)?;
+        app.lifecycle
+            .on_cpu_ready(self.uid, ResourceKind::Texture, version, 0);
+        Ok(())
+    }
+}
+
 /// Fast zero-copy path for streaming `FLXTEX01` payloads: borrows the input slice, validates &
 /// uploads mip levels straight to WebGPU, bumps the AssetStore texture version without holding
 /// CPU pixels, and releases oversized (> 8 MiB) scratch input buffers immediately.
@@ -496,19 +518,21 @@ pub fn try_upload_input_texture_zero_copy(uid: AssetUid) -> Result<bool> {
             return Ok(false);
         }
         let tex_ref = TextureAssetRef::decode(slice)?;
-        let result =
-            s.app
-                .assets
-                .install_borrowed_texture(uid, tex_ref.width, tex_ref.height, |version| {
-                    s.pbr.upload_texture_ref(device, uid, version, &tex_ref)
-                });
+        let upload = PublishTextureUpload {
+            uid,
+            width: tex_ref.width,
+            height: tex_ref.height,
+            version: s.app.assets.next_texture_version(uid),
+        };
+        let result = s
+            .pbr
+            .upload_texture_ref(device, uid, upload.version, &tex_ref);
         s.input_len = 0;
         if s.input.capacity() > REUSABLE_INPUT_CAP_LIMIT {
             s.input = Vec::new();
         }
-        s.app
-            .lifecycle
-            .on_cpu_ready(uid, ResourceKind::Texture, result?, 0);
+        result?;
+        s.app.dispatch(upload)?;
         Ok(true)
     })
 }
@@ -540,7 +564,7 @@ pub fn reset_and_preview_scene(
 ) -> Result<()> {
     with(|s| {
         let mut app = Application::default();
-        app.assets.load_cooked_batch(assets);
+        if !assets.is_empty() { app.dispatch(super::AssetCommand::Preload(assets.to_vec())); }
         app.load_world_in_slot(world_id, scene, s.width, s.height)?;
         app.set_active_world(world_id)?;
         s.app = app;
@@ -565,7 +589,7 @@ pub fn preview_scene(
     assets: &[(AssetUid, Arc<CookedAsset>)],
 ) -> Result<()> {
     with(|s| {
-        s.app.assets.load_cooked_batch(assets);
+        if !assets.is_empty() { s.app.dispatch(super::AssetCommand::Preload(assets.to_vec())); }
         s.app
             .load_world_in_slot(world_id, scene, s.width, s.height)?;
         s.app.set_active_world(world_id)?;
@@ -584,7 +608,7 @@ pub fn preview_scene(
 
 pub fn hot_swap_asset(uid: AssetUid, cooked: &CookedAsset) {
     with(|s| {
-        s.app.assets.upsert_cooked(uid, cooked);
+        s.app.install_streamed_asset(uid,cooked.clone());
     });
 }
 
@@ -722,10 +746,10 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
     with(|s| {
         s.app = Application::default();
         for (&scene, &manifest) in &boot.world_manifests {
-            s.app.assets.register_world_manifest(scene, manifest);
+            s.app.dispatch(super::AssetCommand::Manifest(scene,Some(manifest)));
         }
         if let Some(budget) = streaming_budget {
-            s.app.lifecycle.set_budget(budget);
+            s.app.set_asset_budget(budget);
         }
         s.pbr = PbrRenderer::default();
         s.pbr.set_release_cpu_textures_after_upload(true);

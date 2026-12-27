@@ -288,9 +288,23 @@ fn ecs_monitor_command_samples_the_native_session_and_releases_history() {
     rt::with(|s| s.app.frame(0.016).unwrap());
     let snapshot = poll();
     assert_eq!(snapshot["world"], 1);
-    assert_eq!(snapshot["systemCount"], 0);
-    assert_eq!(snapshot["stages"][1], "Schedule::run");
-    assert_eq!(snapshot["frames"][0]["stages"].as_array().unwrap().len(), 4);
+    assert_eq!(snapshot["stages"], json!(["Schedule::run"]));
+    let frame = &snapshot["frames"][0];
+    assert_eq!(frame["stages"].as_array().unwrap().len(), 1);
+    let systems = snapshot["systems"].as_array().unwrap();
+    let times = frame["systems"].as_array().unwrap();
+    assert_eq!(snapshot["systemCount"], systems.len());
+    assert_eq!(times.len(), systems.len());
+    let sample = |name: &str| {
+        let i = systems
+            .iter()
+            .position(|s| s.as_str().is_some_and(|s| s.ends_with(name)))
+            .unwrap();
+        &times[i]
+    };
+    assert!(sample("GameUpdateSystem").is_null());
+    assert!(sample("step_cells").is_u64());
+    assert!(sample("extract_world_delta").is_u64());
     dispatch("editor_ecs_monitor", &[json!(false)], vec![]).unwrap();
     rt::with(|s| assert!(s.output.is_empty()));
     assert_eq!(poll()["frames"], json!([]));

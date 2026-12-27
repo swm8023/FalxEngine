@@ -104,6 +104,10 @@ impl GameplayHost for Behavior {
 
 ## Play 的启动和帧循环
 
+[GameUpdateSystem](../../../engine/runtime/application/systems.rs) 是行为更新的统一入口，原有 `GameplayHost` 回调签名保持不变。输入、UI 预布局与交互排在它之前，延迟切图、动画、变换、流送与提取排在它之后。开始一帧时还会尝试完成上一帧等待文件的切图。切图与停止命令在释放旧世界前执行 `on_stop`。
+
+编辑态和只读预览会跳过行为。暂停或玩法故障时，UI 交互和行为系统跳过，动画步长归零，布局、资源回执、Cell 挂卸与渲染仍可继续。系统有独立的运行条件，扩展系统应自行处理其暂停条件。
+
 1. 点击 Play 后才取路径映射并编译或复用匹配版本的玩法模块。准备期间可以停止。取消后到达的异步回调不得启动会话。
 2. 当前场景的未保存快照通过[公共分区器](../../../engine/tools/resource-build/partition/partition.rs)进入独立的 `WORLD_PLAY`。远处尚未挂载的 Cell 内部没有可供玩法查询的 Entity。另一场景作为跳转目标时只保存 UID。
 3. [PlaySession](../../../engine/runtime/gameplay/session.rs) 按生效的实体和 UI 实例查找行为。页面按放置实例生成身份。找不到某个布局时，依赖它的行为等到就绪再进入 `on_start`，其他行为继续更新。退出时执行 `on_stop`，重新挂载后可以创建新实例。

@@ -140,51 +140,39 @@ impl<'de> Deserialize<'de> for AssetUid {
 pub mod builtin_uids {
     use super::AssetUid;
 
-    pub fn lit_shader() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/shaders/lit")
+    use std::sync::LazyLock;
+
+    // Define the lookup and the public getters from the same list. Streaming
+    // checks membership for each dependency, including every non-builtin UID.
+    macro_rules! builtins {
+        ($($name:ident => $path:literal),+ $(,)?) => {
+            struct Builtins { $($name: AssetUid),+ }
+
+            static IDS: LazyLock<Builtins> = LazyLock::new(|| Builtins {
+                $($name: AssetUid::deterministic("falx.engine", $path)),+
+            });
+
+            $(pub fn $name() -> AssetUid { IDS.$name })+
+
+            pub fn is_builtin(uid: AssetUid) -> bool {
+                let ids = &*IDS;
+                $(uid == ids.$name)||+
+            }
+        };
     }
-    pub fn unlit_shader() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/shaders/unlit")
-    }
-    pub fn shadow_shader() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/shaders/shadow")
-    }
-    pub fn skybox_shader() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/shaders/skybox")
-    }
-    pub fn tone_map_shader() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/shaders/tone-map")
-    }
-    pub fn ui_shader() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/shaders/ui")
-    }
-    pub fn default_material() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/materials/default")
-    }
-    pub fn default_unlit_material() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/materials/default_unlit")
-    }
-    pub fn cube_mesh() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/meshes/cube")
-    }
-    pub fn plane_mesh() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/meshes/plane")
-    }
-    pub fn sphere_mesh() -> AssetUid {
-        AssetUid::deterministic("falx.engine", "/engine/meshes/sphere")
-    }
-    pub fn is_builtin(uid: AssetUid) -> bool {
-        uid == lit_shader()
-            || uid == unlit_shader()
-            || uid == shadow_shader()
-            || uid == skybox_shader()
-            || uid == tone_map_shader()
-            || uid == ui_shader()
-            || uid == default_material()
-            || uid == default_unlit_material()
-            || uid == cube_mesh()
-            || uid == plane_mesh()
-            || uid == sphere_mesh()
+
+    builtins! {
+        lit_shader => "/engine/shaders/lit",
+        unlit_shader => "/engine/shaders/unlit",
+        shadow_shader => "/engine/shaders/shadow",
+        skybox_shader => "/engine/shaders/skybox",
+        tone_map_shader => "/engine/shaders/tone-map",
+        ui_shader => "/engine/shaders/ui",
+        default_material => "/engine/materials/default",
+        default_unlit_material => "/engine/materials/default_unlit",
+        cube_mesh => "/engine/meshes/cube",
+        plane_mesh => "/engine/meshes/plane",
+        sphere_mesh => "/engine/meshes/sphere",
     }
 }
 

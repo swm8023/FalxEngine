@@ -28,28 +28,36 @@ pub trait FalxComponent: Component + Serialize + DeserializeOwned {
 }
 
 pub fn decode<T: FalxComponent>(data: &Value) -> Result<T> {
-    let mut map = data
+    let map = data
         .as_object()
-        .ok_or_else(|| Error("component must be a table".into()))?
-        .clone();
-    let version = map.remove("version").unwrap_or_else(|| json!(1));
+        .ok_or_else(|| Error("component must be a table".into()))?;
     ensure(
-        version == json!(T::VERSION),
+        map.get("version").map_or(T::VERSION == 1, |v| {
+            v.as_u64() == Some(u64::from(T::VERSION))
+        }),
         "unsupported component version",
     )?;
     for k in map.keys() {
-        ensure(
-            T::FIELDS.iter().any(|(f, _)| k == f),
-            &format!("unknown field {k}"),
-        )?;
+        if k != "version" && !T::FIELDS.iter().any(|(f, _)| k == f) {
+            return Err(Error(format!("unknown field {k}")));
+        }
     }
     for hint in T::HINTS {
         if let Some(v) = map.get(hint.field) {
             hint.validate_value(v)?;
         }
     }
-    T::init_transients(&mut map)?;
-    serde_json::from_value(Value::Object(map)).map_err(|e| Error(format!("{}: {e}", T::KEY)))
+    // Read the stored values by reference. The generated transient defaults
+    // supply extra fields without copying nested arrays or material maps.
+    let mut defaults = Map::new();
+    T::init_transients(&mut defaults)?;
+    let fields = map
+        .iter()
+        .filter(|(key, _)| key.as_str() != "version")
+        .chain(defaults.iter())
+        .map(|(key, value)| (key.as_str(), value));
+    T::deserialize(serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields))
+        .map_err(|e| Error(format!("{}: {e}", T::KEY)))
 }
 
 // TOML has no unit value. Optional members of nested style and widget objects

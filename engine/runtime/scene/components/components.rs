@@ -55,7 +55,7 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
 }
 
 impl Record {
-    fn normalize_lod_meshes(&mut self) -> Result<()> {
+    pub(crate) fn normalize_lod_meshes(&mut self) -> Result<()> {
         let Some(mut lod) = self.read::<LodSpec>()? else {
             return Ok(());
         };
@@ -124,6 +124,136 @@ impl Record {
     }
 }
 
+/// Shared hierarchy checks for authoring normalization and read-only runtime
+/// validation. Runtime never has to clone or reorder the source records.
+#[derive(Default)]
+pub(crate) struct HierarchyOrder {
+    records: BTreeSet<u32>,
+    siblings: BTreeMap<Option<u32>, BTreeMap<u32, u32>>,
+}
+
+impl HierarchyOrder {
+    pub(crate) fn add(&mut self, id: u32, next_id: u32, h: &Hierarchy) -> Result<()> {
+        if id == 0 || id >= next_id || !self.records.insert(id) {
+            return Err(Error(format!("invalid or duplicate entity {id}")));
+        }
+        if self
+            .siblings
+            .entry(h.parent)
+            .or_default()
+            .insert(h.order, id)
+            .is_some()
+        {
+            return Err(Error(format!(
+                "duplicate sibling order {} for {:?}",
+                h.order, h.parent
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<Vec<u32>> {
+        let Self {
+            mut records,
+            mut siblings,
+        } = self;
+        for id in siblings.keys().flatten() {
+            ensure(records.contains(id), &format!("missing parent {id}"))?;
+        }
+        let mut pending: Vec<_> = siblings
+            .remove(&None)
+            .unwrap_or_default()
+            .into_values()
+            .rev()
+            .collect();
+        let mut ordered = Vec::with_capacity(records.len());
+        while let Some(id) = pending.pop() {
+            records.remove(&id);
+            ordered.push(id);
+            if let Some(children) = siblings.remove(&Some(id)) {
+                pending.extend(children.into_values().rev());
+            }
+        }
+        if let Some(id) = records.first() {
+            return Err(Error(format!("hierarchy cycle at {id}")));
+        }
+        Ok(ordered)
+    }
+}
+
+impl Record {
+    pub(crate) fn migrate_keys(&mut self) -> Result<()> {
+        for (old, new) in [
+            ("falx.section_box", CellBoxSpec::KEY),
+            ("falx.level_ref", LevelSpec::KEY),
+        ] {
+            if let Some(value) = self.components.remove(old) {
+                ensure(
+                    !self.components.contains_key(new),
+                    &format!("entity {} declares both {old} and {new}", self.id),
+                )?;
+                self.components.insert(new.to_owned(), value);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_values(
+        &self,
+        ui: bool,
+        renderer: Option<&MeshRendererSpec>,
+        lod: Option<&LodSpec>,
+    ) -> Result<()> {
+        ensure(
+            self.components.contains_key(Pose::KEY) != ui
+                && self.components.contains_key(Layout::KEY) == ui,
+            &format!("invalid transform for entity {}", self.id),
+        )?;
+        if let Some(behaviors) = self.read::<Behaviors>()? {
+            let mut keys = BTreeSet::new();
+            for b in behaviors.bindings {
+                ensure(
+                    !b.behavior.is_nil() && b.key != 0 && keys.insert(b.key),
+                    &format!("invalid behavior binding on {}", self.id),
+                )?;
+            }
+        }
+        if let Some(renderer) = renderer {
+            renderer.validate().map_err(|err| {
+                Error(format!(
+                    "entity {} {}: {err}",
+                    self.id,
+                    MeshRendererSpec::KEY
+                ))
+            })?;
+        }
+        if let Some(lod) = lod {
+            lod.validate()
+                .map_err(|err| Error(format!("entity {} {}: {err}", self.id, LodSpec::KEY)))?;
+            for (i, tier) in lod.levels.iter().enumerate() {
+                ensure(
+                    !tier.mesh.is_nil()
+                        || renderer
+                            .and_then(|r| r.mesh_for_lod(i))
+                            .is_some_and(|uid| !uid.is_nil()),
+                    &format!("entity {} has no mesh for LOD {i}", self.id),
+                )?;
+            }
+        }
+        if let Some(sb) = self.read::<SectionBoxSpec>()? {
+            sb.validate().map_err(|err| {
+                Error(format!("entity {} {}: {err}", self.id, SectionBoxSpec::KEY))
+            })?;
+        }
+        if let Some(level) = self.read::<LevelRefSpec>()? {
+            level
+                .validate()
+                .map_err(|err| Error(format!("entity {} {}: {err}", self.id, LevelRefSpec::KEY)))?;
+        }
+        Ok(())
+    }
+}
+
 impl Document {
     pub fn normalize(&mut self) -> Result<()> {
         ensure(
@@ -137,26 +267,10 @@ impl Document {
             wp.validate()?;
         }
         let reg = registry();
-        let mut records = BTreeMap::new();
-        let mut siblings: BTreeMap<Option<u32>, BTreeMap<u32, u32>> = BTreeMap::new();
+        let mut order = HierarchyOrder::default();
         ensure(self.next_id > 0, "invalid next_id")?;
         for e in &mut self.entities {
-            ensure(
-                e.id > 0 && e.id < self.next_id && !records.contains_key(&e.id),
-                &format!("invalid or duplicate entity {}", e.id),
-            )?;
-            for (old, new) in [
-                ("falx.section_box", CellBoxSpec::KEY),
-                ("falx.level_ref", LevelSpec::KEY),
-            ] {
-                if let Some(value) = e.components.remove(old) {
-                    ensure(
-                        !e.components.contains_key(new),
-                        &format!("entity {} declares both {old} and {new}", e.id),
-                    )?;
-                    e.components.insert(new.to_owned(), value);
-                }
-            }
+            e.migrate_keys()?;
             for (k, v) in &mut e.components {
                 *v = reg
                     .get(k)
@@ -166,84 +280,20 @@ impl Document {
             if !e.components.contains_key(Visible::KEY) {
                 e.put(Visible { value: true });
             }
-            let h = e.require::<Hierarchy>()?;
-            ensure(
-                siblings
-                    .entry(h.parent)
-                    .or_default()
-                    .insert(h.order, e.id)
-                    .is_none(),
-                &format!("duplicate sibling order {} for {:?}", h.order, h.parent),
-            )?;
-            let ui = self.kind == "ui";
-            ensure(
-                e.components.contains_key(Pose::KEY) != ui
-                    && e.components.contains_key(Layout::KEY) == ui,
-                &format!("invalid transform for entity {}", e.id),
-            )?;
+            order.add(e.id, self.next_id, &e.require::<Hierarchy>()?)?;
             e.require::<DisplayName>()?;
-            if let Some(behaviors) = e.read::<Behaviors>()? {
-                let mut keys = BTreeSet::new();
-                for b in behaviors.bindings {
-                    ensure(
-                        !b.behavior.is_nil() && b.key != 0 && keys.insert(b.key),
-                        &format!("invalid behavior binding on {}", e.id),
-                    )?;
-                }
-            }
             e.normalize_lod_meshes()?;
-            let renderer = e.read::<MeshRendererSpec>()?;
-            if let Some(renderer) = &renderer {
-                renderer.validate().map_err(|err| {
-                    Error(format!("entity {} {}: {err}", e.id, MeshRendererSpec::KEY))
-                })?;
-            }
-            if let Some(lod) = e.read::<LodSpec>()? {
-                lod.validate()
-                    .map_err(|err| Error(format!("entity {} {}: {err}", e.id, LodSpec::KEY)))?;
-                for (i, tier) in lod.levels.iter().enumerate() {
-                    ensure(
-                        !tier.mesh.is_nil()
-                            || renderer
-                                .as_ref()
-                                .and_then(|r| r.mesh_for_lod(i))
-                                .is_some_and(|uid| !uid.is_nil()),
-                        &format!("entity {} has no mesh for LOD {i}", e.id),
-                    )?;
-                }
-            }
-            if let Some(sb) = e.read::<SectionBoxSpec>()? {
-                sb.validate().map_err(|err| {
-                    Error(format!("entity {} {}: {err}", e.id, SectionBoxSpec::KEY))
-                })?;
-            }
-            if let Some(level) = e.read::<LevelRefSpec>()? {
-                level.validate().map_err(|err| {
-                    Error(format!("entity {} {}: {err}", e.id, LevelRefSpec::KEY))
-                })?;
-            }
-            records.insert(e.id, e.clone());
+            e.validate_values(
+                self.kind == "ui",
+                e.read::<MeshRendererSpec>()?.as_ref(),
+                e.read::<LodSpec>()?.as_ref(),
+            )?;
         }
-        for id in siblings.keys().flatten() {
-            ensure(records.contains_key(id), &format!("missing parent {id}"))?;
-        }
-        let mut pending: Vec<_> = siblings
-            .remove(&None)
-            .unwrap_or_default()
-            .into_values()
-            .rev()
-            .collect();
-        let mut ordered = Vec::with_capacity(records.len());
-        while let Some(id) = pending.pop() {
-            ordered.push(records.remove(&id).unwrap());
-            if let Some(children) = siblings.remove(&Some(id)) {
-                pending.extend(children.into_values().rev());
-            }
-        }
-        if let Some(id) = records.keys().next() {
-            return Err(Error(format!("hierarchy cycle at {id}")));
-        }
-        self.entities = ordered;
+        let ordered = order.finish()?;
+        let mut records: BTreeMap<_, _> =
+            self.entities.drain(..).map(|row| (row.id, row)).collect();
+        self.entities
+            .extend(ordered.into_iter().map(|id| records.remove(&id).unwrap()));
         Ok(())
     }
 

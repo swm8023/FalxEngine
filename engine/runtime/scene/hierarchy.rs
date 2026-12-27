@@ -16,6 +16,20 @@ pub fn propagate_transforms(ecs: &mut EcsWorld, since_tick: Tick) {
     }
 }
 
+/// Newly mounted descendants need world-space bounds for this tick's LOD pass.
+/// Only roots of this file need walking; touching old roots dirties render deltas.
+pub(super) fn propagate_mounted(ecs: &mut EcsWorld, spawned: &[Entity], owner: Option<Entity>) {
+    let this_run = ecs.read_change_tick();
+    let parent_model = owner
+        .and_then(|e| ecs.get::<WorldTransform>(e))
+        .map_or(Mat4::IDENTITY, |wt| wt.model);
+    for &entity in spawned {
+        if ecs.get::<Parent>(entity).map(|p| p.parent()) == owner {
+            visit(ecs, entity, parent_model, true, this_run, this_run);
+        }
+    }
+}
+
 fn visit(
     ecs: &mut EcsWorld,
     entity: Entity,
@@ -51,7 +65,7 @@ fn visit(
         existing_world.unwrap_or(Mat4::IDENTITY)
     };
 
-    let children: Vec<Entity> = ecs
+    let children: smallvec::SmallVec<[Entity; 4]> = ecs
         .get::<Children>(entity)
         .map(|c| c.iter().copied().collect())
         .unwrap_or_default();

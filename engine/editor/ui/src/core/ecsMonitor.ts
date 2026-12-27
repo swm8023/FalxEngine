@@ -10,6 +10,14 @@ export interface EcsFrame {
   /** Inclusive stage times and individual system times, both in nanoseconds. */
   stages: number[];
   systems: (number | null)[];
+  mounts?: {
+    mounted_cells: number;
+    mounted_entities: number;
+    deferred_cells: number;
+    oversized_cells: number;
+    elapsed_us: number;
+    slowest_cell_us: number;
+  } | null;
 }
 
 export interface EcsSnapshot {

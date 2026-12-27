@@ -34,6 +34,7 @@ pub struct AssetLifecycleManager {
     active_leases: HashMap<u64, LeaseOwner>,
     groups: HashMap<String, ActiveAssetGroup>,
     next_lease_id: u64,
+    next_ticket: u64,
     material_revision: u64,
     current_frame: u64,
     pending_actions: Vec<LifecycleAction>,
@@ -142,9 +143,11 @@ impl AssetLifecycleManager {
         );
         let now = self.current_frame;
         let is_builtin = builtin_uids::is_builtin(uid);
-        if kind == ResourceKind::Material && self.entry(uid, kind).is_none_or(|e| e.ref_count == 0) {
+        if kind == ResourceKind::Material && self.entry(uid, kind).is_none_or(|e| e.ref_count == 0)
+        {
             self.material_revision = self.material_revision.wrapping_add(1);
         }
+        let next_ticket = self.next_ticket.wrapping_add(1).max(1);
         let entry = self.ensure_entry(uid, kind);
         entry.ref_count = entry.ref_count.saturating_add(1);
         entry.last_active_frame = now;
@@ -155,12 +158,14 @@ impl AssetLifecycleManager {
         entry.required = entry.required_refs != 0;
         // A promoted queued read remains the same request, even after dispatch.
         if let AssetResidencyState::Queued {
-            priority: queued, ..
+            priority: queued,
+            ticket,
         } = &mut entry.state
             && (priority < *queued || promoted)
         {
             *queued = priority.min(*queued);
             let updated = LifecycleAction::RequestLoad {
+                ticket: *ticket,
                 uid,
                 kind,
                 priority: *queued,
@@ -188,9 +193,11 @@ impl AssetLifecycleManager {
         if needs_load {
             entry.state = AssetResidencyState::Queued {
                 priority,
-                ticket: 0,
+                ticket: next_ticket,
             };
+            self.next_ticket = next_ticket;
             self.pending_actions.push(LifecycleAction::RequestLoad {
+                ticket: next_ticket,
                 uid,
                 kind,
                 priority,
@@ -223,11 +230,14 @@ impl AssetLifecycleManager {
             AssetResidencyState::Unloaded | AssetResidencyState::Evicting { .. }
         ) {
             let required = entry.required;
+            let next_ticket = self.next_ticket.wrapping_add(1).max(1);
             entry.state = AssetResidencyState::Queued {
                 priority,
-                ticket: 0,
+                ticket: next_ticket,
             };
+            self.next_ticket = next_ticket;
             self.pending_actions.push(LifecycleAction::RequestLoad {
+                ticket: next_ticket,
                 uid,
                 kind,
                 priority,
@@ -469,7 +479,8 @@ impl AssetLifecycleManager {
         cpu_bytes: u64,
     ) {
         if kind == ResourceKind::Material && self.entry(uid, kind).is_some_and(|e| {
-            e.ref_count > 0 && !matches!(e.state, AssetResidencyState::CpuReady { version: v } if v == version)
+            e.ref_count > 0
+                && !matches!(e.state, AssetResidencyState::CpuReady { version: v } if v == version)
         }) {
             self.material_revision = self.material_revision.wrapping_add(1);
         }
@@ -592,7 +603,10 @@ impl AssetLifecycleManager {
     }
 
     #[allow(clippy::type_complexity)]
-    fn evictable_candidates(&self) -> Vec<((AssetUid, ResourceKind), u64, u64, u64, u64)> {
+    fn evictable_candidates(
+        &self,
+        all: bool,
+    ) -> Vec<((AssetUid, ResourceKind), u64, u64, u64, u64)> {
         let mut out = Vec::new();
         for (&key, entry) in &self.entries {
             if entry.ref_count > 0 || entry.pin_count > 0 || builtin_uids::is_builtin(key.0) {
@@ -607,6 +621,10 @@ impl AssetLifecycleManager {
             let zero_since = entry
                 .zero_ref_since_frame
                 .unwrap_or(entry.last_active_frame);
+            if !all && self.current_frame.saturating_sub(zero_since) < self.budget.grace_ttl_frames
+            {
+                continue;
+            }
             out.push((
                 key,
                 entry.last_active_frame,
@@ -623,10 +641,15 @@ impl AssetLifecycleManager {
     /// Returns evicted `(AssetUid, ResourceKind)` pairs and enqueues matching `LifecycleAction::EvictAsset`.
     pub fn pump_evictions(&mut self, frame_id: u64) -> Vec<(AssetUid, ResourceKind)> {
         self.current_frame = frame_id;
-        let mut total_cpu: u64 = self.entries.values().map(|e| e.cpu_bytes).sum();
-        let mut total_vram: u64 = self.entries.values().map(|e| e.gpu_bytes).sum();
-
-        let candidates = self.evictable_candidates();
+        let (mut total_cpu, mut total_vram) =
+            self.entries.values().fold((0u64, 0u64), |(cpu, gpu), e| {
+                (cpu + e.cpu_bytes, gpu + e.gpu_bytes)
+            });
+        // Under budget, unexpired entries cannot be evicted on this pass.
+        // Avoid allocating and sorting the full grace-period population.
+        let pressure = total_cpu > self.budget.soft_cpu_bytes.min(self.budget.hard_cpu_bytes)
+            || total_vram > self.budget.soft_vram_bytes.min(self.budget.hard_vram_bytes);
+        let candidates = self.evictable_candidates(pressure);
         if candidates.is_empty() {
             return Vec::new();
         }
@@ -660,7 +683,7 @@ impl AssetLifecycleManager {
     /// Immediately evicts all unreferenced, unpinned, non-builtin assets (e.g. on `load_scene`).
     pub fn evict_unused_now(&mut self, frame_id: u64) -> Vec<(AssetUid, ResourceKind)> {
         self.current_frame = frame_id;
-        let candidates = self.evictable_candidates();
+        let candidates = self.evictable_candidates(true);
         let mut evicted = Vec::with_capacity(candidates.len());
         for (key, _, _, _, _) in candidates {
             if self.apply_eviction(key, frame_id) {
@@ -755,6 +778,7 @@ mod tests {
         assert_eq!(
             mgr.drain_actions(),
             vec![LifecycleAction::RequestLoad {
+                ticket: 1,
                 uid: key.0,
                 kind: key.1,
                 priority: 0,

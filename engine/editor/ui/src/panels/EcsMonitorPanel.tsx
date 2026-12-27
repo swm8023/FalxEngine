@@ -237,7 +237,9 @@ export function EcsMonitorPanel() {
         <span title="非空原型 / 全部原型">Archetype <b>{snap.archetypes.filter(a => a.entities).length} / {snap.archetypes.length}</b></span>
         <span title="已注册组件类型，含资源类型">组件 <b>{snap.components.length}</b></span>
         <span>资源 <b>{snap.resources}</b></span>
-        <span>阶段 <b>{snap.stages.length}</b></span>
+        {timing && frame?.mounts && <span title={`挂载 ${frame.mounts.mounted_entities} 个实体，累计 ${(frame.mounts.elapsed_us / 1000).toFixed(3)} ms，最慢单格 ${(frame.mounts.slowest_cell_us / 1000).toFixed(3)} ms`}>
+          Cell 挂载 <b>{frame.mounts.mounted_cells}</b> · 延后 <b>{frame.mounts.deferred_cells}</b> · 超预算 <b>{frame.mounts.oversized_cells}</b>
+        </span>}
         <span title="Bevy 调度表中的执行项，包含自动插入的 ApplyDeferred">Bevy System <b>{snap.systemCount}</b></span>
         {frozen && <span>存储快照 #{snap.frames.at(-1)?.id}</span>}
       </div>

@@ -4,7 +4,9 @@
 //! Spatial bucketing math lives in `crate::scene::streaming::partition_math`;
 //! dependency classification lives in `crate::scene::streaming::dependency`.
 
-use super::cooked::{MAX_COOKED_ENTRY, MAX_SCENE_ENTITIES, validate_scene_entities};
+use super::cooked::{
+    MAX_COOKED_ENTRY, MAX_SCENE_ENTITIES, PreparedRecord, validate_scene_entities,
+};
 use super::ecs_asset::Record;
 use super::uid::{AssetUid, ResourceKind};
 use crate::foundation::{
@@ -582,12 +584,16 @@ impl CellAsset {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_and_prepare(|_| {})
+    }
+
+    pub(crate) fn validate_and_prepare(&self, prepared: impl FnMut(PreparedRecord)) -> Result<()> {
         ensure(
             self.entities.len() <= MAX_SCENE_ENTITIES,
             "too many Cell entities",
         )?;
         ensure(self.local_offset.valid(), "invalid Cell local_offset")?;
-        validate_scene_entities(&self.name, &self.entities)?;
+        validate_scene_entities(&self.entities, prepared)?;
         for entry in &self.asset_summary {
             ensure(
                 !entry.uid.is_nil(),

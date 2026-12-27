@@ -40,21 +40,112 @@ enum Usage {
 }
 
 type Key = (Entity, Usage, AssetUid, Kind);
+type AssetKey = (AssetUid, Kind);
 
 #[derive(Default, Resource)]
 struct Demands {
     leases: HashMap<Key, AssetLease>,
-    operation: HashMap<(AssetUid, Kind), bool>,
+    wanted: HashSet<Key>,
+    operation: HashMap<AssetKey, bool>,
     images: HashMap<Entity, AssetUid>,
-    geometry: HashMap<(AssetUid, Kind), Vec<(Entity, Option<u8>)>>,
+    geometry: Geometry,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    entity: Entity,
+    tier: Option<u8>,
+    key: AssetKey,
+    required: bool,
+}
+
+/// Keep the flat ownership list in query order. Stable frames only compare
+/// adjacent memory. Swaps, despawns and target changes update the reference
+/// counts even if the caller runs multiple passes in the same ECS tick.
+#[derive(Default)]
+struct Geometry {
+    owners: Vec<Owner>,
+    required: HashMap<AssetKey, usize>,
+}
+
+impl Geometry {
+    fn detach(&mut self, old: Owner) {
+        if old.required {
+            let count = self.required.get_mut(&old.key).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                self.required.remove(&old.key);
+            }
+        }
+    }
+
+    fn update(&mut self, ecs: &mut EcsWorld) {
+        let mut cursor = 0;
+        let mut include = |entity, tier, lease: &AssetLease, required| {
+            let owner = Owner {
+                entity,
+                tier,
+                key: (lease.uid, lease.kind),
+                required,
+            };
+            let index = cursor;
+            cursor += 1;
+            if let Some(slot) = self.owners.get_mut(index) {
+                if *slot == owner {
+                    return;
+                }
+                let previous = std::mem::replace(slot, owner);
+                self.detach(previous);
+            } else {
+                self.owners.push(owner);
+            }
+            if required {
+                *self.required.entry(owner.key).or_default() += 1;
+            }
+        };
+        for (e, fixed) in ecs.query::<(Entity, &EntityAssetLeases)>().iter(ecs) {
+            for lease in &fixed.leases {
+                include(e, None, lease, true);
+            }
+        }
+        for (e, node) in ecs.query::<(Entity, &LodCutNode)>().iter(ecs) {
+            for (tier, leases) in &node.leased_lods {
+                for lease in leases {
+                    include(e, Some(*tier), lease, node.target_lod == Some(*tier));
+                }
+            }
+        }
+        while self.owners.len() > cursor {
+            let old = self.owners.pop().unwrap();
+            self.detach(old);
+        }
+    }
+}
+
+impl Demands {
+    fn operation_assets(&self) -> impl Iterator<Item = (AssetKey, bool)> + '_ {
+        self.geometry
+            .required
+            .keys()
+            .map(|&key| {
+                let gpu = matches!(key.1, Kind::Mesh | Kind::Texture | Kind::Ibl)
+                    || self.operation.get(&key).copied().unwrap_or_default();
+                (key, gpu)
+            })
+            .chain(self.operation.iter().filter_map(|(&key, &gpu)| {
+                (!self.geometry.required.contains_key(&key)).then_some((key, gpu))
+            }))
+    }
 }
 
 pub(crate) fn active(ecs: &EcsWorld, e: Entity) -> bool {
     ecs.get::<LevelActivity>(e).is_none_or(|a| a.0)
         && ecs.get::<super::SourceActivity>(e).is_none_or(|a| a.0)
         && ecs.get::<DataLayerMembership>(e).is_none_or(|m| {
-            ecs.get_resource::<WorldStreamingState>()
-                .is_none_or(|s| s.layers_match_active(&m.layer_ids))
+            m.layer_ids.is_empty()
+                || ecs
+                    .get_resource::<WorldStreamingState>()
+                    .is_none_or(|s| s.layers_match_active(&m.layer_ids))
         })
 }
 
@@ -62,7 +153,8 @@ pub fn reconcile(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycle
     let ecs = &mut world.ecs;
     let mut state = ecs.remove_resource::<Demands>().unwrap_or_default();
     state.operation.clear();
-    let mut wanted = HashSet::<Key>::new();
+    let wanted = &mut state.wanted;
+    wanted.clear();
     for (e, hard) in ecs.query::<(Entity, &RequiredAssets)>().iter(ecs) {
         for (asset, kind) in &hard.0 {
             wanted.insert((e, Usage::Hard, asset.uid(), *kind));
@@ -131,7 +223,6 @@ pub fn reconcile(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycle
         }
         ecs.insert_resource(play);
     }
-    let previous = std::mem::take(&mut state.images);
     for (e, node, image, text) in ecs
         .query::<(Entity, &UiComputedNode, Option<&UiImage>, Option<&UiText>)>()
         .iter(ecs)
@@ -143,9 +234,8 @@ pub fn reconcile(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycle
             wanted.insert((e, Usage::Image, img.texture, Kind::Texture));
             if mgr.is_gpu_ready(img.texture, Kind::Texture) {
                 state.images.insert(e, img.texture);
-            } else if let Some(&old) = previous.get(&e) {
+            } else if let Some(&old) = state.images.get(&e) {
                 wanted.insert((e, Usage::Image, old, Kind::Texture));
-                state.images.insert(e, old);
             }
         }
         if let Some(uid) = text.and_then(|t| t.font) {
@@ -153,7 +243,10 @@ pub fn reconcile(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycle
         }
     }
 
-    for &key @ (_, usage, uid, kind) in &wanted {
+    state
+        .images
+        .retain(|&e, uid| wanted.contains(&(e, Usage::Image, *uid, Kind::Texture)));
+    for &key @ (_, usage, uid, kind) in wanted.iter() {
         if uid.is_nil() {
             continue;
         }
@@ -184,33 +277,7 @@ pub fn reconcile(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycle
         mgr.release_lease(*lease);
         false
     });
-    state.geometry.clear();
-    let mut include = |entity: Entity, tier: Option<u8>, lease: &AssetLease, required: bool| {
-        state
-            .geometry
-            .entry((lease.uid, lease.kind))
-            .or_default()
-            .push((entity, tier));
-        if !required {
-            return;
-        }
-        state.operation.insert(
-            (lease.uid, lease.kind),
-            matches!(lease.kind, Kind::Mesh | Kind::Texture | Kind::Ibl),
-        );
-    };
-    for (e, fixed) in ecs.query::<(Entity, &EntityAssetLeases)>().iter(ecs) {
-        for lease in &fixed.leases {
-            include(e, None, lease, true);
-        }
-    }
-    for (e, node) in ecs.query::<(Entity, &LodCutNode)>().iter(ecs) {
-        for (tier, leases) in &node.leased_lods {
-            for lease in leases {
-                include(e, Some(*tier), lease, node.target_lod == Some(*tier));
-            }
-        }
-    }
+    state.geometry.update(ecs);
     ecs.insert_resource(state);
 }
 
@@ -232,14 +299,14 @@ pub fn describe(world: &World) -> HashMap<AssetUid, Vec<String>> {
     for &(e, role, uid, _) in d.leases.keys() {
         add(uid, e, format!("{role:?}"));
     }
-    for (&(uid, _), owners) in &d.geometry {
-        for &(e, tier) in owners {
-            add(
-                uid,
-                e,
-                tier.map_or_else(|| "MeshRenderer".into(), |i| format!("LOD{i}")),
-            );
-        }
+    for owner in &d.geometry.owners {
+        add(
+            owner.key.0,
+            owner.entity,
+            owner
+                .tier
+                .map_or_else(|| "MeshRenderer".into(), |i| format!("LOD{i}")),
+        );
     }
     for paths in out.values_mut() {
         paths.sort();
@@ -251,8 +318,10 @@ pub fn describe(world: &World) -> HashMap<AssetUid, Vec<String>> {
 /// Membership is computed by the same pass as scene progress. Inspection never
 /// walks the scene or starts a new read.
 pub fn in_operation(ecs: &EcsWorld, uid: AssetUid, kind: Kind) -> bool {
-    ecs.get_resource::<Demands>()
-        .is_some_and(|state| state.operation.contains_key(&(uid, kind)))
+    ecs.get_resource::<Demands>().is_some_and(|state| {
+        state.operation.contains_key(&(uid, kind))
+            || state.geometry.required.contains_key(&(uid, kind))
+    })
 }
 
 /// Scene preparation excludes other worlds, unrelated prefetches and page images.
@@ -261,7 +330,7 @@ pub fn scene_progress(ecs: &EcsWorld, mgr: &AssetLifecycleManager) -> AssetGroup
     let Some(state) = ecs.get_resource::<Demands>() else {
         return out;
     };
-    for (&(uid, kind), &gpu) in &state.operation {
+    for ((uid, kind), gpu) in state.operation_assets() {
         out.total += 1;
         let cpu = mgr.is_cpu_or_gpu_ready(uid, kind);
         out.cpu_ready += usize::from(cpu);
@@ -286,7 +355,7 @@ pub(crate) fn bound_image(ecs: &EcsWorld, entity: Entity) -> Option<AssetUid> {
 
 pub(crate) fn retry_scene(ecs: &EcsWorld, mgr: &mut AssetLifecycleManager) {
     if let Some(state) = ecs.get_resource::<Demands>() {
-        for &(uid, kind) in state.operation.keys() {
+        for ((uid, kind), _) in state.operation_assets() {
             mgr.retry_failed(uid, kind);
         }
     }
@@ -315,6 +384,76 @@ mod tests {
     };
     fn id(name: &str) -> AssetUid {
         AssetUid::deterministic("stream-demand", name)
+    }
+
+    #[test]
+    fn shared_geometry_counts_once_and_only_the_target_lod_gates_progress() {
+        use crate::{fileloader::world_format::LodMetric, foundation::math::Vec3};
+        let mut world = World::new(WorldId(2));
+        let store = AssetStore::default();
+        let mut mgr = AssetLifecycleManager::default();
+        let a = id("shared");
+        let b = id("prefetched");
+        let fixed = world
+            .ecs
+            .spawn((
+                EntityAssetLeases {
+                    leases: vec![mgr.acquire_lease(a, Kind::Mesh, 1, false)],
+                },
+                RequiredAssets(vec![(HardAssetRef::new(a), Kind::Mesh)]),
+            ))
+            .id();
+        let lod = world
+            .ecs
+            .spawn(LodCutNode {
+                metric: LodMetric::Distance,
+                own_center: Vec3::ZERO,
+                own_radius: 1.,
+                use_live_transform: false,
+                max_range: 100.,
+                represents_group: None,
+                parent_group_id: None,
+                entry_lod: 0,
+                tiers: vec![],
+                render_flags: Default::default(),
+                target_lod: Some(0),
+                active_lod: None,
+                leased_lods: smallvec::smallvec![
+                    (0, vec![mgr.acquire_lease(a, Kind::Mesh, 1, false)]),
+                    (1, vec![mgr.acquire_lease(b, Kind::Mesh, 1, false)]),
+                ],
+                reported_ready_as_child: false,
+                reported_ready_as_proxy: false,
+            })
+            .id();
+        mgr.on_cpu_ready(a, Kind::Mesh, 1, 16);
+        reconcile(&mut world, &store, &mut mgr);
+        reconcile(&mut world, &store, &mut mgr);
+        let progress = scene_progress(&world.ecs, &mgr);
+        assert_eq!(
+            (progress.total, progress.cpu_ready, progress.gpu_ready),
+            (1, 1, 0)
+        );
+        assert!(!in_operation(&world.ecs, b, Kind::Mesh));
+        assert_eq!(
+            describe(&world)[&b].len(),
+            1,
+            "prefetch is still inspectable"
+        );
+
+        world.ecs.get_mut::<LodCutNode>(lod).unwrap().target_lod = Some(1);
+        reconcile(&mut world, &store, &mut mgr);
+        assert_eq!(scene_progress(&world.ecs, &mgr).total, 2);
+        world.despawn_entity_tree(fixed, Some(&mut mgr));
+        reconcile(&mut world, &store, &mut mgr);
+        assert!(!in_operation(&world.ecs, a, Kind::Mesh));
+        assert!(in_operation(&world.ecs, b, Kind::Mesh));
+        assert_eq!(mgr.entry(a, Kind::Mesh).unwrap().ref_count, 1);
+        world.despawn_entity_tree(lod, Some(&mut mgr));
+        reconcile(&mut world, &store, &mut mgr);
+        assert_eq!(scene_progress(&world.ecs, &mgr).total, 0);
+        assert!(describe(&world).is_empty());
+        assert_eq!(mgr.stats().active_leases, 0);
     }
 
     #[test]

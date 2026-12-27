@@ -565,7 +565,7 @@ mod windows_player {
                                             "required cloud asset {uid} unavailable"
                                         )));
                                     }
-                                    app.lifecycle.retry_failed(uid, kind);
+                                    app.dispatch(falx_runtime::application::AssetCommand::Retry(uid, kind));
                                 }
                             }
                             Err(TryRecvError::Empty) => break,

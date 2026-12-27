@@ -1,3 +1,5 @@
+mod streaming_commands;
+
 use crate::asset_ops;
 use crate::project::DirectoryProject;
 use falx_build::{
@@ -11,7 +13,7 @@ use falx_build::{
 };
 use falx_runtime::{
     fileloader::{
-        cooked::{CookedAsset, LightKind},
+        cooked::{CellId, CookedAsset, LightKind},
         ecs_asset::{FalxComponent, Record},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
@@ -28,6 +30,8 @@ use falx_runtime::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use streaming_commands::{EditStreaming, EvictUnused, MountEditWorld, StreamingEdit};
+
 fn row_mut(scene: &mut SceneToml, id: u32) -> Result<&mut Record> {
     scene
         .entities
@@ -321,73 +325,16 @@ impl Editor {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        use falx_runtime::scene::{StreamRequest, StreamingSource};
-        let uid = self.project.active_scene;
         let mut source = self.project.active_scene_toml()?.editor_scene()?;
         source.lighting_path = self.project.settings.lighting_path;
         source.post_process = self.project.settings.post_process;
-        let previous = app
-            .worlds
-            .get(&world_id)
-            .filter(|w| w.root_scene_uid() == uid);
-        let mut holds = Vec::new();
-        if let Some(world) = previous {
-            for (&id, &entity) in &world.source_id_to_entity {
-                let loads = world.stream_request_count(None, StreamRequest::LoadLevel(entity));
-                let pins = world.stream_request_count(None, StreamRequest::PinLevel(entity));
-                let keep = world.stream_request_count(None, StreamRequest::PinEntity(entity));
-                if loads > 0 || pins > 0 || keep > 0 {
-                    holds.push((id, loads, pins, keep));
-                }
-            }
-        }
-        let mode = previous.and_then(|w| w.streaming_state()).map(|state| {
-            (
-                state.camera_streaming_enabled,
-                state.load_all_override,
-                state.global_radius_scale,
-                state
-                    .data_layer_name_to_id
-                    .keys()
-                    .map(|name| (name.clone(), state.is_data_layer_active(name)))
-                    .collect::<Vec<_>>(),
-            )
-        });
-        app.load_world_in_slot(world_id, &source, width, height)?;
-        if let Some(world) = app.worlds.get_mut(&world_id) {
-            world.set_root_scene_uid(uid);
-            world.set_source_editing(true);
-            if let Some(view) = world.views.first() {
-                world
-                    .ecs
-                    .entity_mut(view.main_camera)
-                    .insert(StreamingSource::default());
-            }
-            if let Some((camera, all, radius, layers)) = mode
-                && let Some(mut state) = world.streaming_state_mut()
-            {
-                state.camera_streaming_enabled = camera;
-                state.load_all_override = all;
-                state.global_radius_scale = radius;
-                for (name, on) in layers {
-                    state.set_data_layer(&name, on);
-                }
-            }
-            for (id, loads, pins, keep) in holds {
-                if let Some(&entity) = world.source_id_to_entity.get(&id) {
-                    for _ in 0..loads {
-                        world.load_level(entity);
-                    }
-                    for _ in 0..pins {
-                        world.pin_level(entity);
-                    }
-                    for _ in 0..keep {
-                        world.pin_entity(entity);
-                    }
-                }
-            }
-        }
-        Ok(())
+        app.dispatch(MountEditWorld {
+            world_id,
+            uid: self.project.active_scene,
+            source,
+            width,
+            height,
+        })
     }
 
     pub fn streaming_snapshot(
@@ -669,18 +616,14 @@ impl Editor {
         load_all: bool,
         radius_scale: f32,
     ) -> bool {
-        let Some(world) = app.worlds.get_mut(&world_id) else {
-            return false;
-        };
-        let Some(mut state) = world.streaming_state_mut() else {
-            return false;
-        };
-        state.camera_streaming_enabled = camera_enabled;
-        state.load_all_override = load_all;
-        if radius_scale.is_finite() && radius_scale > 0.0 {
-            state.global_radius_scale = radius_scale.clamp(0.1, 10.0);
-        }
-        true
+        app.dispatch(EditStreaming(
+            world_id,
+            StreamingEdit::SetMode {
+                camera_enabled,
+                load_all,
+                radius_scale,
+            },
+        ))
     }
 
     /// Resolve the stable placement path in the target World at command time.
@@ -691,50 +634,8 @@ impl Editor {
         path: &str,
         action: &str,
     ) -> bool {
-        let Some(world) = app.worlds.get_mut(&world_id) else {
-            return false;
-        };
-        if action == "retry_asset" {
-            let Ok(uid) = falx_runtime::fileloader::uid::AssetUid::parse(path) else {
-                return false;
-            };
-            let Some(kind) = app
-                .lifecycle
-                .entries()
-                .find(|e| e.uid == uid && e.ref_count > 0)
-                .map(|e| e.kind)
-            else {
-                return false;
-            };
-            app.lifecycle.retry_failed(uid, kind);
-            return true;
-        }
-        let Ok(ids) = path
-            .split('/')
-            .map(str::parse::<u32>)
-            .collect::<std::result::Result<Vec<_>, _>>()
-        else {
-            return false;
-        };
-        if action == "retry_cell" && ids.len() == 1 {
-            return world.retry_cell(
-                falx_runtime::fileloader::cooked::CellId(ids[0]),
-                &mut app.lifecycle,
-            );
-        }
-        let Some(target) = world.resolve_instance_path(&ids) else {
-            return false;
-        };
-        match action {
-            "retry" => world.retry_level(target, &mut app.lifecycle),
-            "load" => world.load_level(target),
-            "unload" => world.unload_level(target),
-            "pin" => world.pin_level(target),
-            "unpin" => world.unpin_level(target),
-            "pin_entity" => world.pin_entity(target),
-            "unpin_entity" => world.unpin_entity(target),
-            _ => false,
-        }
+        StreamingEdit::request(path, action)
+            .is_some_and(|edit| app.dispatch(EditStreaming(world_id, edit)))
     }
 
     pub fn streaming_pin_cell(
@@ -744,18 +645,13 @@ impl Editor {
         section_id: u32,
         pin: bool,
     ) -> bool {
-        let Some(world) = app.worlds.get_mut(&world_id) else {
-            return false;
-        };
-        let Some(mut state) = world.streaming_state_mut() else {
-            return false;
-        };
-        let sid = falx_runtime::fileloader::cooked::SectionId(section_id);
-        if pin {
-            state.pin_section(sid)
-        } else {
-            state.unpin_section(sid)
-        }
+        app.dispatch(EditStreaming(
+            world_id,
+            StreamingEdit::PinCell {
+                id: CellId(section_id),
+                pin,
+            },
+        ))
     }
 
     pub fn streaming_unload_cell(
@@ -764,13 +660,10 @@ impl Editor {
         world_id: falx_runtime::foundation::WorldId,
         section_id: u32,
     ) -> bool {
-        let Some(world) = app.worlds.get_mut(&world_id) else {
-            return false;
-        };
-        let Some(mut state) = world.streaming_state_mut() else {
-            return false;
-        };
-        state.force_unload_section(falx_runtime::fileloader::cooked::SectionId(section_id))
+        app.dispatch(EditStreaming(
+            world_id,
+            StreamingEdit::UnloadCell(CellId(section_id)),
+        ))
     }
 
     pub fn streaming_set_data_layer(
@@ -780,17 +673,17 @@ impl Editor {
         name: &str,
         active: bool,
     ) -> bool {
-        let Some(world) = app.worlds.get_mut(&world_id) else {
-            return false;
-        };
-        let Some(mut state) = world.streaming_state_mut() else {
-            return false;
-        };
-        state.set_data_layer(name, active)
+        app.dispatch(EditStreaming(
+            world_id,
+            StreamingEdit::SetDataLayer {
+                name: name.to_owned(),
+                active,
+            },
+        ))
     }
 
     pub fn streaming_evict_unused(&self, app: &mut falx_runtime::application::Application) -> usize {
-        app.reclaim_unused_now().len()
+        app.dispatch(EvictUnused)
     }
 
     pub fn acknowledge_save(&mut self) {
@@ -857,7 +750,7 @@ impl Editor {
             self.acknowledge_save();
             if let Some(local) = pending {
                 let before = self.project.active_scene_toml()?;
-                self.project.apply_scene(&before, &local, None)?;
+                self.project.apply_scene(before, local, None)?;
             } else if had_files {
                 self.undo.clear();
                 self.redo.clear();
@@ -901,7 +794,7 @@ impl Editor {
                 .file_hash(&self.project.active_scene_path()?)
                 .unwrap_or_default()
                 .to_owned();
-            self.project.apply_scene(&before, &target, Some(hash))?;
+            let before = self.project.apply_scene(before, target, Some(hash))?;
             Some((before, previous))
         } else {
             if delta.active_scene != self.project.active_scene {
@@ -1020,7 +913,7 @@ impl Editor {
                 .file_hash(&self.project.active_scene_path()?)
                 .unwrap_or_default()
                 .to_owned();
-            self.project.apply_scene(&before, &next, None)?;
+            let before = self.project.apply_scene(before, next, None)?;
             self.push_undo(UndoDelta {
                 scene: Some((before, hash)),
                 manifest: self.project.manifest.clone(),
@@ -1061,8 +954,12 @@ impl Editor {
                 .file_hash(&self.project.active_scene_path()?)
                 .unwrap_or_default()
                 .to_owned();
+            let changed_from_initial = !self.pending_scene_preview.as_ref()
+                .and_then(|delta| delta.scene.as_ref())
+                .is_some_and(|(orig,_)| orig == &next);
+            let before = self.project.apply_scene(before, next, None)?;
             let before_delta = UndoDelta {
-                scene: Some((before.clone(), hash)),
+                scene: Some((before, hash)),
                 manifest: self.project.manifest.clone(),
                 settings: self.project.settings.clone(),
                 active_scene: self.project.active_scene,
@@ -1070,13 +967,12 @@ impl Editor {
                 single_record: None,
                 file_changes: vec![],
             };
-            self.project.apply_scene(&before, &next, None)?;
             if !commit {
                 if self.pending_scene_preview.is_none() {
                     self.pending_scene_preview = Some(before_delta);
                 }
             } else if let Some(initial) = self.pending_scene_preview.take() {
-                if initial.scene.as_ref().is_none_or(|(orig, _)| orig != &next) {
+                if changed_from_initial {
                     self.push_undo(initial);
                 }
             } else {
@@ -3578,6 +3474,28 @@ mod tests {
         editor
             .mount_edit_streaming_world(&mut app, WorldId(1), 640, 480)
             .unwrap();
+        // Editor commands are synchronous and survive source replacement by
+        // stable ID. Rebuilding a preview must not itself run a gameplay tick.
+        let path = (next_base + 2).to_string();
+        assert!(!editor.streaming_request(&mut app, WorldId(1), "broken/path", "pin"));
+        assert!(!editor.streaming_request(&mut app, WorldId(1), &path, "unknown"));
+        assert!(!editor.streaming_request(&mut app, WORLD_PLAY, &path, "pin"));
+        assert!(editor.streaming_request(&mut app, WorldId(1), &path, "pin"));
+        assert!(editor.streaming_set_mode(&mut app, WorldId(1), false, true, 25.0));
+        assert!(editor.streaming_set_data_layer(&mut app, WorldId(1), "outpost", false));
+        editor
+            .mount_edit_streaming_world(&mut app, WorldId(1), 640, 480)
+            .unwrap();
+        let edit = &app.worlds[&WorldId(1)];
+        let state = edit.streaming_state().unwrap();
+        assert!(state.load_all_override && !state.camera_streaming_enabled);
+        assert_eq!(state.global_radius_scale, 10.);
+        assert!(!state.is_data_layer_active("outpost"));
+        assert!(app.lifecycle.entry(sub_uid, ResourceKind::Scene).is_none());
+        assert!(editor.streaming_request(&mut app, WorldId(1), &path, "unpin"));
+        assert!(!editor.streaming_request(&mut app, WorldId(1), &path, "unpin"));
+        assert!(editor.streaming_set_mode(&mut app, WorldId(1), true, false, 1.));
+        assert!(editor.streaming_set_data_layer(&mut app, WorldId(1), "outpost", true));
         let play_scene = editor.project.active_scene_toml().unwrap().to_cooked().unwrap();
         app.start_play_session(
             PlayConfig {
@@ -3606,7 +3524,6 @@ mod tests {
         assert!(world.source_id_to_entity.contains_key(&next_base));
         assert!(editor.streaming_snapshot(&app, WorldId(1)).cells.is_empty());
         assert!(app.lifecycle.entry(sub_uid, ResourceKind::Scene).is_none());
-        let path = (next_base + 2).to_string();
         assert!(editor.streaming_request(&mut app, WorldId(1), &path, "pin"));
         app.frame(0.016).unwrap();
         assert!(app.lifecycle.entry(sub_uid, ResourceKind::Scene).is_some());

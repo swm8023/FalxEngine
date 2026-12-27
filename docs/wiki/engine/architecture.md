@@ -80,6 +80,17 @@ flowchart LR
 
 [DebugName](../../../engine/runtime/foundation/utils/debug_name.rs) 只处理名称和显示，保持在 `utils`。对需要拼接的名称使用 `DebugName::from_fn(|| format!(...))`，关闭 `ecs-monitor` 时会跳过闭包。
 
+### 影响 World 的操作从哪里进入
+
+| 来源 | 执行位置 | 宿主职责 |
+| --- | --- | --- |
+| 游戏帧 | [应用 Schedule](../../../engine/runtime/application/systems.rs) 按活动槽位运行，场景内的扩展 Schedule 在动画和层级传播之间运行 | 提交输入和帧间隔，接收场景增量与 UI 绘制列表 |
+| 打开场景、进入 Play、暂停、相机和异步结果 | [运行时命令](../../../engine/runtime/application/commands.rs) 经同步 Schedule 执行 | IO 读取和解码，GPU 上传与绘制，携带请求票据或版本回报完成状态 |
+| 编辑工程 | [AuthoringWorld](../../../engine/editor/project/project.rs) 用独立的 `apply_authoring_edits` 系统更新组件与父子关系 | UI 提交修改，工程服务维护源文件、索引、撤销和保存 |
+| 预览 | [模型预览](../../../engine/editor/web/animation_preview.rs)、[投影控制](../../../engine/editor/web/projection.rs)、[UI 预览](../../../engine/editor/web/editor_web.rs) 在编辑器专用命令中更新对应槽位 | 编辑器外壳转发操作和显示结果 |
+
+[离线分区器](../../../engine/tools/resource-build/partition/partition.rs)处理文件与清单，Cook、Shader 编译和打包也在工具端执行。编辑器 Play 调用分区器生成临时文件后，将这些文件交给同一套运行时流送系统。工程服务不会按客户端相机位置替客户端选择 Level、Cell 或材质。
+
 ## 编辑态 World 与组件注册
 
 [派生宏](../../../engine/macros/component/lib.rs)从具名字段生成 [FalxComponent](../../../engine/runtime/fileloader/ecs_asset.rs) 的类型键、版本和属性描述。组件定义位于 `engine/runtime/scene/components/` 并在[注册表](../../../engine/runtime/scene/components/components.rs)中显式注册。持久字段可通过 `#[falx(kind = "asset:Mesh")]` 标注资源类型，`#[falx(transient)]` 标记的临时字段加载时恢复默认值。注册表负责类型校验和组件读写，行为仍由各系统按具体类型查询。

@@ -7,6 +7,14 @@ license.workspace = true
 [lib]
 path = "lib.rs"
 
+[features]
+city-gpu = ["falx-runtime/pc-vulkan", "falx-runtime/profiler"]
+
+[[test]]
+name = "city_gpu"
+path = "tests/city_gpu.rs"
+required-features = ["city-gpu"]
+
 [dependencies]
 falx-runtime = { path = "../../runtime" }
 naga = { version = "=30.0.0", features = ["wgsl-in", "wgsl-out", "hlsl-out", "spv-out"] }

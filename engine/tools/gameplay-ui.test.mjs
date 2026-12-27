@@ -65,6 +65,9 @@ test("ECS Monitor follows live worlds, freezes frames and separates Play from ed
   await page.click('[data-dock="ecs-monitor"]');
   const panel = page.locator("#ecs-monitor");
   await panel.getByText("step_animations").waitFor();
+  const gameRow = panel.locator("tbody tr").filter({ hasText: "GameUpdateSystem" });
+  await gameRow.locator(".ecs-current").filter({ hasText: "跳过" }).waitFor();
+  await panel.getByText("step_cells", { exact: true }).waitFor();
   assert.equal(await panel.getAttribute("data-world"), "1");
   assert.ok(Number(await panel.getAttribute("data-entities")) > 0);
   await panel.getByRole("button", { name: "冻结" }).click();
@@ -89,16 +92,17 @@ test("ECS Monitor follows live worlds, freezes frames and separates Play from ed
   await panel.getByRole("button", { name: "性能分析" }).click();
   await panel.getByRole("button", { name: "继续" }).click();
   await page.click("#vt-play");
-  await panel.getByText("step_gameplay").waitFor();
+  await gameRow.locator(".ecs-current").filter({ hasText: /[0-9]/ }).waitFor();
   assert.equal(await panel.getAttribute("data-world"), "4");
   await panel.locator(".ecs-history button").click();
   await panel.getByRole("button", { name: "继续" }).waitFor();
   const peak = await panel.locator(".ecs-history button").innerText();
   assert.ok((await panel.locator(".ecs-timebar b").innerText()) === peak.replace("峰值 ", ""));
   await panel.getByRole("button", { name: "继续" }).click();
-  await panel.getByText("step_gameplay").waitFor();
+  await gameRow.locator(".ecs-current").filter({ hasText: /[0-9]/ }).waitFor();
   await page.click("#vt-pause");
-  await panel.getByText("step_gameplay").waitFor({ state: "hidden" });
+  await gameRow.locator(".ecs-current").filter({ hasText: "跳过" }).waitFor();
+  await panel.locator("tbody tr").filter({ hasText: "step_cells" }).locator(".ecs-current").filter({ hasText: /[0-9]/ }).waitFor();
   await panel.getByText("propagate_transforms").waitFor();
   assert.equal(await panel.getAttribute("data-world"), "4");
   await page.click("#vt-stop");
@@ -112,17 +116,22 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
   const root = await mkdtemp("build/verification/gameplay-ui-pie-");
   const projectDir = resolve(root, "gameplay-ui-demo");
   await copyFreshProject("examples/gameplay-ui-demo", projectDir);
-  // An external texture used only by Arena makes premature map downloads observable.
+  // Only the explicit Hard binding may read a texture when Arena becomes active.
   const art = "923034cc-b7ae-5d89-856b-d0e809f878ee";
   for (const suffix of ["", ".meta"]) {
     await cp("examples/small-scene/assets/textures/stone_albedo.png" + suffix,
       resolve(projectDir, "assets/textures/arena.png" + suffix));
   }
+  const optionalArt = "23ac9e66-f57e-4ecb-a7d1-14ae0fb129f1";
+  const textures = resolve(projectDir, "assets/textures");
+  await cp(resolve(textures, "arena.png"), resolve(textures, "optional.png"));
+  const meta = await readFile(resolve(textures, "arena.png.meta"), "utf8");
+  await writeFile(resolve(textures, "optional.png.meta"), meta.replace(art, optionalArt));
   const arenaScript = resolve(projectDir, "gameplay/arena_mode.rs");
   const arenaScene = resolve(projectDir, "assets/scenes/arena.scene.toml");
-  await writeFile(arenaScript, "// @property art asset\n" + await readFile(arenaScript, "utf8"));
+  await writeFile(arenaScript, "// @property art hard_asset:Texture\n// @property optional_art asset\n" + await readFile(arenaScript, "utf8"));
   await writeFile(arenaScene, (await readFile(arenaScene, "utf8"))
-    .replace("overrides = {", `overrides = { art = { asset = "${art}" },`));
+    .replace("overrides = {", `overrides = { art = { asset = "${art}" }, optional_art = { asset = "${optionalArt}" },`));
   const titleBehaviorPath = resolve(projectDir, "gameplay/title_mode.rs");
   const titleBehaviorOrig = await readFile(titleBehaviorPath, "utf8");
   await writeFile(
@@ -140,8 +149,10 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
     const pageErrors = [];
     page.on("pageerror", err => pageErrors.push(err.message));
     let arenaReads = 0;
+    let optionalReads = 0;
     page.on("request", req => {
       if (req.url().includes(art + ".fcook")) arenaReads++;
+      if (req.url().includes(optionalArt + ".fcook")) optionalReads++;
     });
 
     await page.goto(server.base);
@@ -191,6 +202,7 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
       for (let i=0; i<5; i++) await new Promise(resolve => requestAnimationFrame(resolve));
     });
     await page.screenshot({path:resolve(root,"ui-readonly.png")});
+    await page.locator('[data-folder="/assets/ui"]').click();
     await page.locator('[data-kind="UiLayout"][data-package-path="/assets/ui/arena_hud"]').first().click();
     await page.locator('.tab.active[data-tab^="ui:"]').getByText(/arena_hud/).waitFor();
     await page.locator('.tab[data-tab="scene"]').click();
@@ -300,6 +312,8 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
     assert.equal(await page.locator("#objects .tree-row").count(), countBefore + 1, "unsaved edit entity must survive PIE");
     assert.equal(await page.locator("#saved-state").textContent(), "未保存");
 
+    assert.equal(arenaReads, 1, "the active Hard binding must share one request");
+    assert.equal(optionalReads, 0, "holding a Soft UID must never trigger a request");
     // Undo still works after PIE!
     await page.locator("#undo").click();
     await page.waitForFunction(
