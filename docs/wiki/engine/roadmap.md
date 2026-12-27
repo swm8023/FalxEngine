@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理、骨骼动画资产预览、ECS-UI / Rust Gameplay / Editor PIE、Shader 与材质 2.0、确定性资源生命周期与三阶段数值距离分桶世界流送里程碑，以及后续短中长期目标。
+> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理、骨骼动画资产预览、ECS-UI / Rust Gameplay / Editor PIE、Shader 与材质 2.0、确定性资源生命周期与三阶段数值距离分桶世界流送、四端窗口显示帧控与多指针 UI 输入及 Gameplay 工具链加固里程碑，以及后续短中长期目标。
 
 # 实施阶段
 
@@ -25,6 +25,10 @@
 6. **确定性资源生命周期与三阶段数值距离分桶世界流送**：
    - Layer 1：`AssetLifecycleManager` / `AssetLease` 引用计数、`SoftAssetRef<T>`、`AssetLoadMode`（默认 `Auto` 跳过隐藏实体重资产）、Grace TTL 与平台 CPU/VRAM 预算 LRU 淘汰、`GpuRetireQueue` 帧安全延迟释放、`MaterialHeap` 空块复用、`RenderStateDelta::RemoveEntity`、多阶段 `GpuReady` 状态机与 `RequestTicket` 取消、浏览器 `4 MiB` 分片解除 `16 MiB` 上限，以及 `falx-cli analyze` 依赖/首屏/分桶分析工具。
    - Layer 2 & 3：`FLXWLD01`/`FLXSEC01` 三阶段按需流送、纯数值距离分桶（默认 `[64, 128, 256, 512, 1024]`m + 常驻 `Section 0`）、显式 `SubLevel` 与自动分桶双入口、扁平无树化 `LodCutNode` + `GroupResidencyTable` 零闪烁原子互斥切换，以及 Web/Windows 共用 `Streaming` 编辑态流送面板（含手动 Pin 与安全保存不变量）。`examples/world-streaming-demo` 通过四端与云包全链路验证，`examples/starfall-front` 实测首屏节省 `367.44 MiB`（93.4%）。 [资源生命周期与世界流送](world-streaming-and-lifecycle.md) · [设计规格](../../scope/2026-12-25-resource-lifecycle-and-world-streaming.md)
+7. **四端窗口显示帧控、多指针 UI 输入路由与 Gameplay 工具链加固**：
+   - **窗口/显示与帧控**：新增 `settings/window.toml`、`BootManifest.window`、`WindowState` 资源与 `WindowCommand` 意图队列、RHI `gpu::Surface` 运行时 `PresentMode` 查询与重配（含 `Fifo` 回退）以及 PIE 窗口隔离；Windows 原生端落地 Per-Monitor V2 DPI、无边框全屏切换与位置恢复、RawInput/`ClipCursor` 光标锁定及混合高精度帧控；Web 与编辑器端补齐 Fullscreen/PointerLock/SafeArea/标题同步与异步输入批送；Android 落地 `FalxTheme` + `shortEdges` 刘海全屏、逻辑安全区、非阻塞帧控与完整按键映射。
+   - **多指针 UI 输入与路由**：触控 `PointerId`/`TouchPoint` 彻底与鼠标左键解耦，新增持久化 v1 组件 `falx.hit_test`、逐指针 `UiFocus.pointer_captures` 与首阻断截断命中、修复 4 处现网点击穿透/事件累积缺陷，支持祖先链冒泡与 `ctx.stop_propagation()`、`Tab`/`Shift+Tab` + `Enter`/`Space` 键盘焦点、全端归一化滚轮与中文 IME。
+   - **Gameplay 工具链加固**：`AssetRegistry` 自动识别行为入口（不污染辅助模块 `.meta`），`gameplay::source()` 全目录镜像并联合哈希支持多文件模块与 `include*!` 数据文件，`falx-editor` 与 `falx-web` 对称强制导出完整标准 `libm` 与 `compiler_builtins`（`falx-play-v5`），并修复多线程原生/Android `EntryWorld` 的跨线程 `GameplayFactory` 传递。四端自动化与硬件验证全绿。 [Gameplay 与 ECS-UI](gameplay-and-ui.md) · [公共架构](architecture.md) · [设计规格](../../scope/2026-12-27-window-display-ui-input-and-gameplay-toolchain.md)
 
 ## 项目级后处理
 
@@ -40,4 +44,4 @@ Web 编辑器可在独立的[模型预览世界](architecture.md#模型预览中
 - **中期**：场景中的骨骼网格渲染组件与动画播放、UI 动画曲线与可视化编辑器、基础物理与音频子系统、iOS Metal 宿主与 Xcode 打包、macOS 原生桌面支持、原生端多线程并行命令录制。
 - **长期**：探索 GPU 驱动渲染（Indirect Draw / Meshlet）、遮挡剔除、细粒度纹理/几何流送与虚拟几何方案。
 
-详细设计约束与阶段验收参见设计规格。[资源生命周期与世界流送分区](../../scope/2026-12-25-resource-lifecycle-and-world-streaming.md) · [Shader 与材质 2.0](../../scope/2026-12-25-shader-material-v2.md) · [Gameplay、ECS-UI 与 Play Mode](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md) · [VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)
+详细设计约束与阶段验收参见设计规格。[窗口显示、UI 输入与 Gameplay 工具链](../../scope/2026-12-27-window-display-ui-input-and-gameplay-toolchain.md) · [资源生命周期与世界流送分区](../../scope/2026-12-25-resource-lifecycle-and-world-streaming.md) · [Shader 与材质 2.0](../../scope/2026-12-25-shader-material-v2.md) · [Gameplay、ECS-UI 与 Play Mode](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md) · [VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)

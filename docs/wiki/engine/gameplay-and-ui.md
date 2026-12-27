@@ -1,4 +1,4 @@
-> 摘要：场景与 UI 的 ECS 资产格式、多源反射驱动的属性检查器（Inspector）框架、实体行为的公开属性与 `// @ui` 元数据、独立 UI 预览、书房漫游、跨地图状态和双编辑器 Play。
+> 摘要：场景与 UI 的 ECS 资产格式、多源反射驱动的属性检查器（Inspector）框架、跨平台窗口/光标/帧控模型、多指针 ECS-UI 命中路由与事件冒泡/键盘焦点/IME、多文件 Rust 行为与对称 Web Play 导出、独立 UI 预览、书房漫游、跨地图状态和双编辑器 Play。
 
 # Gameplay、ECS-UI 与 Editor Play Mode
 
@@ -12,9 +12,12 @@
 
 ## 跨平台输入与资产管线
 
-- **标准化输入模型**：[engine/runtime/input/input.rs](../../../engine/runtime/input/input.rs) 定义跨平台 `InputEvent`（键盘按下/抬起、鼠标移动/按键/滚轮、触摸、Unicode 文本输入与失焦）与每帧 ECS 资源 `InputState`，并记录 UI 拦截状态 `pointer_captured_by_ui` 与 `keyboard_captured_by_ui`。浏览器 Canvas、Windows 原生编辑器、Win32 `window_proc` 与 Android `android_activity` 均归一化到同一事件流。
+- **标准化输入与窗口模型**：
+  - [engine/runtime/input/input.rs](../../../engine/runtime/input/input.rs) 定义跨平台 `InputEvent`（键盘按下/抬起、鼠标移动/按键/离开/滚轮、锁定光标相对位移 `PointerDelta`、独立多指触控、Unicode/IME 文本输入、窗口焦点 `WindowFocusChanged`、`SafeAreaChanged` 与 `CursorLockChanged`）与每帧 ECS 资源 `InputState`。
+  - 触控通过 `PointerId::{Mouse, Touch(u64)}` 与完整 `TouchPoint`（`id`/`start`/`prev_pos`/`pos`/`delta`/`phase`/`captured_by_ui`）彻底与鼠标左键解耦（`Ended`/`Cancelled` 保留一帧供读取并在下帧清理）；滚轮在 Win32、Web 与编辑器宿主统一归一化为「行/格，向上为正」；中文与多语种 IME 分别经浏览器 `compositionend` 与 Win32 `WM_CHAR` UTF-16 代理对输入。
+  - [engine/runtime/window/window.rs](../../../engine/runtime/window/window.rs) 定义 `WindowConfig`（`settings/window.toml` 紧凑配置并随导出写入 `boot.json` 的 `window` 字段）、只读 ECS 资源 `WindowState`（标题、模式、逻辑/物理尺寸、DPI、安全区四边、焦点/最小化、光标可见/锁定、`PresentMode` 及支持列表、前后台帧率上限、`is_pie_embedded`）与单向命令队列 `WindowCommand`。Gameplay 通过 `GameplayContext` 发出窗口/光标/退出意图，PIE 嵌入式宿主仅放行光标显示/锁定与退出试玩（`RequestExit` → `StopPlay`），绝不改动编辑器外框窗口。
 - **新增资产与版本兼容**：
-  - `assets/**/*.ui.toml`（内嵌 `uid`）与 `gameplay/**/*.rs`（伴生 `.meta`）及 `.ttf`/`.otf` 字体（伴生 `.meta`）统一纳入目录扫描、`AssetUid` 注册、`DiskCooker` 懒构建缓存（`FLXUIL01` v2 / `FLXBHV01` v2 / `FLXFNT01` v1）与多 `.fpak` v3 打包。 [UI 与行为资产格式](../../../engine/runtime/fileloader/ui_asset.rs)
+  - `assets/**/*.ui.toml`（内嵌 `uid`）、`settings/window.toml`、`gameplay/**/*.rs`（仅行为入口自动生成伴生 `.meta`）及 `.ttf`/`.otf` 字体（伴生 `.meta`）统一纳入目录扫描、`AssetUid` 注册、`DiskCooker` 懒构建缓存（`FLXUIL01` v2 / `FLXBHV01` v2 / `FLXFNT01` v1）与多 `.fpak` v3 打包。 [UI 与行为资产格式](../../../engine/runtime/fileloader/ui_asset.rs)
   - 工程清单保留 `entry_scene`、`editor_startup_scene`、`default_font`。行为与 UI 的挂载关系由各自的场景保存。构建前请重新生成旧格式资产，读取器仅支持当前实体文档。
 
 ## 编辑态 World 与持久化
@@ -60,14 +63,18 @@ ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中�
 
 - **组件与布局**：[components.rs](../../../engine/runtime/ui/components.rs) 与 [loader.rs](../../../engine/runtime/ui/loader.rs) 定义 `UiId`、`UiNode`、`UiVisible`、`UiZIndex`、`UiGlobalZIndex`、`UiBackgroundColor`、`UiBorder`、`UiImage`（含 `Stretch` 与 `Sliced` 九宫格）、`UiText`、`UiComputedNode` 与全部主流控件（`UiButton`、`UiProgressBar`、`UiSlider`、`UiCheckbox`、`UiToggle`、`UiRadioGroup` / `UiRadioButton`、`UiScrollView` / `UiScrollPosition`、`UiTextInput`、`UiDropdown`、`UiModal`）。[layout.rs](../../../engine/runtime/ui/layout.rs) 通过 `taffy 0.17.0` 驱动 Flexbox / Grid / Block 布局并结合 DPI 缩放与滚动偏移计算绝对矩形和裁剪框。
 - **文本排版与字形图集**：[glyph_atlas.rs](../../../engine/runtime/ui/glyph_atlas.rs) 基于 `cosmic-text 0.19.0`（`swash` 光栅化）提供自动换行、对齐与多语种整形，内置 OFL 回退字体且零系统字体目录扫描，保证 WebGPU、Windows 与 Android 离线一致。
-- **栈序、焦点与 UI 优先拦截**：[stack.rs](../../../engine/runtime/ui/stack.rs) 按 `UiGlobalZIndex` / `UiZIndex` / 树序维护全局绘制与命中栈 `UiStack`（含活动 `UiModal` 屏障与展开的 `UiDropdown` 浮层）。[interaction.rs](../../../engine/runtime/ui/interaction.rs) 执行逆序裁剪命中测试、滚动条/滑杆拖拽、文本编辑与模态框 `Escape`/遮罩关闭，产出 `UiEvent` 并优先设置 `InputState::pointer_captured_by_ui` 与 `keyboard_captured_by_ui`，玩法代码查询原始输入时应先判断这两个标记，以免按键或点击同时触发场景操作。
+- **栈序、多指针命中、事件冒泡与键盘焦点**：
+  - [components.rs](../../../engine/runtime/ui/components.rs) 与 [core.rs](../../../engine/runtime/scene/components/core.rs) 提供持久化 v1 组件 `falx.hit_test`（`UiHitTestMode::{Auto, Block, PassThrough, Ignore}`，默认 `Auto` 紧凑落盘省略）与运行时组件 `UiHitTest`。
+  - [stack.rs](../../../engine/runtime/ui/stack.rs) 按 `UiGlobalZIndex` / `UiZIndex` / 树序维护全局绘制与命中栈 `UiStack`（含活动 `UiModal` 屏障、展开的 `UiDropdown` 浮层与子树 `Ignore` 剪枝）。
+  - [interaction.rs](../../../engine/runtime/ui/interaction.rs) 针对当前活跃指针集（未锁定光标且在视口内时的 `PointerId::Mouse` 与全部 `InputState.touches`）按 `UiFocus.pointer_captures` 执行独立逆序裁剪命中：命中首个阻断节点即终止下探（不透明背景面板阻断下层按钮，装饰性 `UiImage` 默认穿透，点击 `UiModal` 内部卡片不关闭弹窗），按指针回写 `InputState::pointer_captured_by_ui` 与逐触点 `TouchPoint.captured_by_ui`；鼠标离开视口或光标锁定时立即清除悬停并派发 `HoverExit`；支持触控拖动滚动 `UiScrollView`、`Tab`/`Shift+Tab` 循环切换焦点（派发 `FocusLost`/`FocusGained`）与 `Enter`/`Space` 激活当前聚焦控件；`UiEventQueue` 每帧覆盖清空无跨帧累积。
+  - [session.rs](../../../engine/runtime/gameplay/session.rs) 派发可冒泡 `UiEvent`（含 `PointerDown`/`PointerUp`/`HoverEnter`/`HoverExit`/`FocusGained`/`FocusLost` 与控件事件）时沿目标实体 → `ChildOf` 祖先 → 页面宿主顺序投递，任一行为调用 `ctx.stop_propagation()` 即中断后续投递；玩法代码仍可通过 `ctx.set_ui_focus` / `ctx.clear_ui_focus` 管理焦点，并优先检查 `pointer_captured_by_ui` / `keyboard_captured_by_ui` 或逐触点 `captured_by_ui`。
 - **单通道 2D UI 渲染**：[extract.rs](../../../engine/runtime/ui/extract.rs) 将可见节点、九宫格、控件视觉与字形合批为按纹理与裁剪矩形分段的 `UiDrawBatch`。[UiRenderFeature](../../../engine/runtime/render/features/ui.rs) 注册在 `MainPbrPipeline` 的 `FeaturePoint::AfterOutput`，使用 [ui.wesl](../../../engine/assets/shaders/system/ui.wesl)（离线编译为 WGSL / SM6 DXIL / SPIR-V）直接在 `DisplayOutput` 上执行 Alpha 混合与硬件 Scissor 裁剪；RenderGraph 编译器将其与紧邻的 `ToneMap` / 输出 Pass 自动合并。
 
 同一个 UI 可以挂到多个实体。每次挂载分别索引控件、焦点和事件，通过 `UiDocument` 类型的属性指向所需的挂载实体。单击资源浏览器中的 UI 资产会打开只读预览。预览独占一个 World，仅做布局和绘制。返回场景标签页即可继续编辑。
 
 ## 编写 Rust 行为
 
-直接在工程目录中编辑 Rust 文件。普通工程保存接口拒绝写入 `.rs`，避免把网页提交的代码签名后交给本机执行。每个 `gameplay/**/*.rs` 文件提供一个公开的 `Behavior`，实现 `Default` 和 [GameplayHost](../../../engine/runtime/gameplay/session.rs)。[构建工具](../../../engine/tools/cli/gameplay.rs)读取工程快照，按包路径生成工厂。每次挂载都创建新实例。
+直接在工程目录中编辑 Rust 文件。普通工程保存接口拒绝写入 `.rs`，避免把网页提交的代码签名后交给本机执行。每个行为入口文件提供一个公开的 `Behavior`，实现 `Default` 和 [GameplayHost](../../../engine/runtime/gameplay/session.rs)。[资产注册表](../../../engine/tools/resource-build/registry.rs)经词法注释/字符串剥离自动识别行为入口（存在 `impl ... GameplayHost for Behavior` 或显式 `// @behavior` 注释指令，或已有历史 `.rs.meta`），仅行为入口生成 `.rs.meta` 与 `ResourceKind::Behavior` 记录，同目录与子目录中的辅助 `.rs` 模块和数据文件不生成 `.meta`。[构建工具](../../../engine/tools/cli/gameplay.rs)通过 `WorkspaceStore::list_files()` 将 `gameplay/` 下全部非 `.meta`、非隐藏文件按原相对路径全量镜像并参与联合 SHA-256 哈希快照，支持在行为中直接使用 `mod helper;`、子目录 `mod sub;` 以及 `include_str!`/`include_bytes!`；`project.rs` 仅为行为入口生成工厂分支，每次挂载创建新实例。
 
 [原生玩法](../../../engine/gameplay/lib.rs) 和 Web 玩法统一从 `falx_runtime` 导入。旧工程使用 `bevy_ecs::prelude::Component` 和 `bevy_ecs::prelude::Query` 时，可改成 `use falx_runtime::ecs::{Component, Query};`，再直接写 `#[derive(Component)]` 和 `Query<&mut T>`。需要完整的 Bevy 预导入集合时可用 `use falx_runtime::ecs::prelude::*;`。Falx 在 `falx_runtime::ecs` 中把内核的 `World` 命名为 `EcsWorld`。
 
@@ -123,7 +130,7 @@ impl GameplayHost for Behavior {
 
 ## 触控与大学书房漫游
 
-[输入接口](../../../engine/runtime/gameplay/api.rs)中的 `ctx.input().touch_enabled` 在 Android、浏览器主指针为粗指针或收到过触摸时返回真。`ctx.input().touches` 按按下顺序返回仍在接触屏幕的点。每个点含稳定的 `id`、按下位置 `start` 和当前位置 `pos`，位置为视口逻辑像素坐标 `[x, y]`。抬起或取消只移除对应触点，失焦清空所有触点。普通 UI 控件沿用主触点模拟的鼠标事件。
+[输入接口](../../../engine/runtime/gameplay/api.rs)中的 `ctx.input().touch_enabled` 在 Android、浏览器主指针为粗指针或收到过触摸时返回真。`ctx.input().touches` 按按下顺序返回当前活跃触点，每个 `TouchPoint` 含稳定 `id`、按下位置 `start`、上帧位置 `prev_pos`、当前位置 `pos`、本帧位移 `delta`、生命周期 `phase`（`Started`/`Moved`/`Stationary`/`Ended`/`Cancelled`，结束态保留一帧后清理）与独立 UI 拦截标记 `captured_by_ui`，位置为视口逻辑像素坐标 `[x, y]`。触控与鼠标左键彻底解耦，UI 控件按 `PointerId` 独立命中与捕获各触点，支持一指操作 UI 按钮/滑杆的同时另一指拖动 3D 视角；抬起或取消只影响对应触点，失焦清空所有触点。
 
 [漫游行为](../../../examples/college-office/gameplay/roam.rs)用 `ctx.ui_entity(id)` 在当前 UI 实例中定位摇杆。`UiComputedNode::rect()` 返回预布局后的逻辑像素区域。行为修改 `UiNode` 的 `left` 和 `top` 移动摇杆，缺失或隐藏的节点不处理触摸。
 
@@ -150,9 +157,9 @@ cargo run --locked --release -p falx-cli -- export --platform android --project 
 
 - Windows 编辑器与项目 DLL 共享 Rust 引擎库。工程服务用同一组 Cargo 依赖和特性生成模块并签名。编辑器核对签名、引擎 DLL 指纹和[加载接口](../../../engine/runtime/gameplay/bridge.rs)版本，再安装 Rust 工厂。更换编译器、引擎或编译特性时应整体重建。
 - Web 编辑器的[加载器](../../../engine/launchers/web/host/gameplay.js)把独立的 Wasm 模块链接到本次引擎构建，共用内存和函数表。构建产物记录引擎摘要，缺少符号或版本不符会拒绝启动。新增依赖或未导出的引擎函数可能需要重建宿主。
-  - [构建工具](../../../engine/tools/cli/gameplay.rs)为 Web 编辑器和 Web 云包宿主使用 [Play 配置](../../../Cargo.toml)，以 `opt-level = "z"` 优化体积，关闭 LTO 以保留侧模块需要的依赖对象。编译玩法脚本时保留原有的 `cfg(debug_assertions)` 分支选择。脚本可以据此避开仅供静态播放器使用的浏览器绑定。
+  - [构建工具](../../../engine/tools/cli/gameplay.rs)为 Web 编辑器（`falx-editor`）和 Web 云包宿主（`falx-web`）共用 [Play 配置](../../../Cargo.toml) 与统一强制导出表 `WEB_PLAY_FORCED_EXPORTS`（`falx-play-v5`），向 `wasm-ld` 注入同一套完整标准 `f32`/`f64` `libm` 数学函数与 `compiler_builtins`（`i128` 移位/乘除/浮点转换及 `memcpy`/`memset`/`memmove`/`memcmp`/`bcmp`/`strlen`），并在 `wasm-bindgen` 后自动校验零缺失导出，消除两宿主间因惰性归档导致的 `unavailable exports` 差异。编译玩法脚本时保留原有的 `cfg(debug_assertions)` 分支选择。
   - [符号转换](../../../engine/tools/cli/gameplay/web_symbols.rs)把 Rust 长符号替换为当前宿主专用的短编号，同步转换玩法模块的导入、导出和函数表引用。原名表保存在构建机的 `target/gameplay/` 中，与宿主字节一起参与版本校验。交付的 Wasm 移除 `name` 和 `producers` 段，浏览器原生堆栈会少一些可读名称。编辑器的 Profiler 和 ECS Monitor 通过引擎采集接口工作。
-- 完整发行包把工程代码和 [falx-gameplay](../../../engine/gameplay/lib.rs) 一起静态链接到播放器，从 `boot.json` 的入口场景开始。Web 播放器只需一个主玩法引擎 Wasm，资源解码器仍单独构建。
+- 完整发行包把工程代码和 [falx-gameplay](../../../engine/gameplay/lib.rs) 一起静态链接到播放器，从 `boot.json` 的入口场景开始；多线程原生与 Android 启动器通过 [EntryWorld](../../../engine/runtime/fileloader/native_stream.rs) 自动把在入口线程捕获的 `GameplayFactory` 传递至 Game 线程。Web 播放器只需一个主玩法引擎 Wasm，资源解码器仍单独构建。
 - [云包](asset-loading.md#完整包和云包)使用签名清单和按内容寻址的独立模块。Windows 使用 DLL，Android 使用 SO，Web 使用 Wasm。一个会话固定清单版本和项目工厂。后续发布在下次启动时生效。离线时需要预先缓存所用依赖。
 
 当前加载接口为 ABI 3。已有云包需要重新导出一次播放器，后续只改工程行为可以单独构建并发布模块。原生云包的播放器和模块使用相同的依赖特性，并关闭跨 crate 的链接时优化，以保持运行库的类型标识一致。
