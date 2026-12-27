@@ -84,6 +84,60 @@ test("Gameplay forwards simultaneous touch contacts in canvas coordinates withou
   ]);
 });
 
+test("Gameplay web input bridges IME composition, PointerLock delta, wheel normalization, and fullscreen shortcuts", t => {
+  const events = [], commands = [];
+  const canvas = Object.assign(new EventTarget(), {
+    focus() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    setPointerCapture() {},
+  });
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  globalThis.window = new EventTarget();
+  globalThis.document = Object.assign(new EventTarget(), {
+    pointerLockElement: null,
+    fullscreenElement: null,
+    hidden: false,
+    hasFocus: () => true,
+  });
+  t.after(() => {
+    if (oldWindow === undefined) delete globalThis.window;
+    else globalThis.window = oldWindow;
+    if (oldDocument === undefined) delete globalThis.document;
+    else globalThis.document = oldDocument;
+  });
+  bindGameplayInput(canvas, {
+    pushInput: event => events.push(event),
+    applyWindowCommands: cmds => commands.push(...cmds),
+    windowConfig: { fullscreen_shortcuts: true },
+  });
+
+  // Wheel normalization (pixel mode / 36, positive = scroll up)
+  canvas.dispatchEvent(Object.assign(new Event("wheel"), { deltaMode: 0, deltaX: 0, deltaY: -108 }));
+  // Pointer leave clears hover
+  canvas.dispatchEvent(Object.assign(new Event("pointerleave"), { pointerType: "mouse" }));
+  // PointerLock emits relative pointer_delta instead of absolute pointer_move
+  globalThis.document.pointerLockElement = canvas;
+  canvas.dispatchEvent(Object.assign(new Event("pointermove"), { pointerType: "mouse", movementX: 12, movementY: -7 }));
+  globalThis.document.pointerLockElement = null;
+  // IME suppresses intermediate keydown and commits CJK text on compositionend
+  canvas.dispatchEvent(new Event("compositionstart"));
+  globalThis.window.dispatchEvent(Object.assign(new Event("keydown"), { code: "KeyA", key: "a", preventDefault() {} }));
+  canvas.dispatchEvent(Object.assign(new Event("compositionend"), { data: "你好" }));
+  // F11 toggles fullscreen and is suppressed from gameplay key_down
+  let prevented = false;
+  globalThis.window.dispatchEvent(Object.assign(new Event("keydown"), { code: "F11", key: "F11", repeat: false, preventDefault() { prevented = true; } }));
+
+  assert.equal(prevented, true);
+  assert.deepEqual(commands, [{ type: "toggle_fullscreen" }]);
+  assert.deepEqual(events, [
+    { type: "wheel", dx: -0, dy: 3 },
+    { type: "pointer_leave" },
+    { type: "pointer_delta", dx: 12, dy: -7 },
+    { type: "text_input", text: "你好" },
+  ]);
+});
+
 test("WebGPU lowers once, keeps the device available, and wraps only the resolved PSO", async () => {
   const descriptor = { label: "Forward", fragment: { module: {}, constants: { USE_ALPHA_MASK: true } } };
   const scratch = {}, compiled = {};

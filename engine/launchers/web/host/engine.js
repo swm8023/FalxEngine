@@ -444,6 +444,9 @@ export function normalizeDomWheelLines(event) {
 }
 
 function readSafeAreaInsets() {
+  if (typeof document === "undefined" || !document.body || typeof getComputedStyle !== "function") {
+    return null;
+  }
   const probe = document.createElement("div");
   probe.style.cssText =
     "position:fixed;inset:0;pointer-events:none;visibility:hidden;" +
@@ -464,6 +467,7 @@ function readSafeAreaInsets() {
 export function bindGameplayInput(canvas, engine) {
   if (canvas.tabIndex < 0) canvas.tabIndex = 0;
   let composing = false;
+  const isPointerLocked = () => typeof document !== "undefined" && document.pointerLockElement === canvas;
   const pos = event => {
     const rect = canvas.getBoundingClientRect();
     return [event.clientX - rect.left, event.clientY - rect.top];
@@ -471,13 +475,14 @@ export function bindGameplayInput(canvas, engine) {
   const send = ev => { try { engine.pushInput(ev); } catch {} };
   const syncSafeArea = () => {
     const insets = readSafeAreaInsets();
+    if (!insets) return;
     send({ type: "safe_area_changed", ...insets });
     try { engine.setWindowState?.({ safe_area_insets: insets }); } catch {}
   };
   syncSafeArea();
 
   canvas.addEventListener("pointermove", event => {
-    if (document.pointerLockElement === canvas) {
+    if (isPointerLocked()) {
       if (event.movementX || event.movementY) {
         send({ type: "pointer_delta", dx: event.movementX, dy: event.movementY });
       }
@@ -490,7 +495,7 @@ export function bindGameplayInput(canvas, engine) {
   canvas.addEventListener("pointerdown", event => {
     canvas.focus({ preventScroll: true });
     const [x, y] = pos(event);
-    if (document.pointerLockElement !== canvas) {
+    if (!isPointerLocked()) {
       try { canvas.setPointerCapture(event.pointerId); } catch {}
     }
     if (event.pointerType === "touch") return send({ type: "touch_start", id: event.pointerId, x, y });
@@ -509,7 +514,7 @@ export function bindGameplayInput(canvas, engine) {
     send(event.pointerType === "touch" ? { type: "touch_cancel", id: event.pointerId } : { type: "focus_lost" });
   });
   canvas.addEventListener("pointerleave", event => {
-    if (event.pointerType !== "touch" && document.pointerLockElement !== canvas) {
+    if (event.pointerType !== "touch" && !isPointerLocked()) {
       send({ type: "pointer_leave" });
     }
   });
@@ -551,25 +556,27 @@ export function bindGameplayInput(canvas, engine) {
     const key = mapDomKeyCode(event.code);
     if (key) send({ type: "key_up", key });
   });
-  document.addEventListener("pointerlockchange", () => {
-    const locked = document.pointerLockElement === canvas;
-    send({ type: "cursor_lock_changed", locked });
-    try { engine.setWindowState?.({ cursor_locked: locked }); } catch {}
-  });
-  document.addEventListener("pointerlockerror", () => {
-    send({ type: "cursor_lock_changed", locked: false });
-    try { engine.setWindowState?.({ cursor_locked: false }); } catch {}
-  });
-  document.addEventListener("fullscreenchange", () => {
-    const mode = document.fullscreenElement ? "borderless_fullscreen" : "windowed";
-    try { engine.setWindowState?.({ mode }); } catch {}
-  });
-  document.addEventListener("visibilitychange", () => {
-    const hidden = document.hidden;
-    const focused = !hidden && document.hasFocus();
-    send({ type: "window_focus_changed", focused });
-    try { engine.setWindowState?.({ focused, minimized: hidden }); } catch {}
-  });
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("pointerlockchange", () => {
+      const locked = document.pointerLockElement === canvas;
+      send({ type: "cursor_lock_changed", locked });
+      try { engine.setWindowState?.({ cursor_locked: locked }); } catch {}
+    });
+    document.addEventListener("pointerlockerror", () => {
+      send({ type: "cursor_lock_changed", locked: false });
+      try { engine.setWindowState?.({ cursor_locked: false }); } catch {}
+    });
+    document.addEventListener("fullscreenchange", () => {
+      const mode = document.fullscreenElement ? "borderless_fullscreen" : "windowed";
+      try { engine.setWindowState?.({ mode }); } catch {}
+    });
+    document.addEventListener("visibilitychange", () => {
+      const hidden = document.hidden;
+      const focused = !hidden && document.hasFocus();
+      send({ type: "window_focus_changed", focused });
+      try { engine.setWindowState?.({ focused, minimized: hidden }); } catch {}
+    });
+  }
   window.addEventListener("focus", () => {
     send({ type: "window_focus_changed", focused: true });
     try { engine.setWindowState?.({ focused: true, minimized: false }); } catch {}
