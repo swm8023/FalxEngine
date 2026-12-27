@@ -4,8 +4,9 @@
 // once so synthesized Forward & GBuffer wrappers import them cleanly, and dispatches both
 // Forward Shading and Deferred GBuffer Packing over the exact same `SurfaceData` contract.
 
+public import super::scene_common::view;
 import super::scene_common::{
-    View, Object, user_globals, lightmap_uv_coord,
+    Object, user_globals, lightmap_uv_coord,
     object_baked_scale, object_receive_shadow, object_excluded_lights,
     object_planar_index_plus_1, object_planar_receiver,
 };
@@ -23,7 +24,6 @@ import super::lighting::{
     sample_plane_tex, evaluate_transmitted_glass, capture_fog_transmittance, shade_full_surface,
 };
 
-@group(0) @binding(0) public var<uniform> view: View;
 @group(0) @binding(1) public var shadow_map: texture_depth_2d;
 @group(0) @binding(2) public var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) public var irradiance_map: texture_cube<f32>;
@@ -138,7 +138,7 @@ public fn evaluate_forward_surface(
     let t_mask = tile_mask_pass(fin.clip_pos.xy, is_trans);
 
     let lit = shade_full_surface(
-        view, shadow_map, shadow_sampler,
+        shadow_map, shadow_sampler,
         irradiance_map, prefilter_map, brdf_lut, ibl_sampler,
         screen_ao, reflection_depth, reflection_velocity, reflection_history,
         sp, fin.world_pos, fin.clip_pos.xy, v, surface.ao,

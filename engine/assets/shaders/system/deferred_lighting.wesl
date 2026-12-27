@@ -5,7 +5,7 @@
 // one single RenderPass). `1` (DefaultLit) strips `gb_d` and extended BRDF unpacking
 // completely at compile time.
 
-import falx::scene_common::{View, PlanarReceiver};
+import falx::scene_common::{view, PlanarReceiver};
 import falx::gbuffer::{
     SHADING_MODEL_UNLIT, SHADING_MODEL_DEFAULT_LIT, SHADING_MODEL_CLEAR_COAT,
     SHADING_MODEL_CLOTH, SHADING_MODEL_ANISOTROPIC, SHADING_MODEL_FOLIAGE,
@@ -29,7 +29,6 @@ struct DeferredLightingParams {
     debug_mode: vec4<u32>,
 };
 
-@group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var irradiance_map: texture_cube<f32>;
@@ -263,7 +262,7 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
 
     let t_mask = tile_mask_deferred(pixel.xy);
     let result = shade_full_surface(
-        view, shadow_map, shadow_sampler,
+        shadow_map, shadow_sampler,
         irradiance_map, prefilter_map, brdf_lut, ibl_sampler,
         screen_ao, reflection_depth, reflection_velocity, reflection_history,
         sp, world, pixel.xy, v, ab.ao,

@@ -3,7 +3,7 @@
 // Zero `var<private>` globals and zero `@group(...)` declarations so Forward (`falx::passes`),
 // Deferred (`deferred_lighting.wesl`), and `CustomForward` shaders share one exact lighting path.
 
-import super::scene_common::{View, PunctualLight, Object, object_planar_receiver};
+import super::scene_common::{view, View, PunctualLight, Object, object_planar_receiver};
 import super::irradiance_volume::{VolumeLighting, sample_irradiance_volume};
 import super::shading::{
     ShadingParams, AoState, unit_vector, fresnel_schlick_roughness, coat_fresnel,
@@ -696,7 +696,6 @@ public fn evaluate_transmitted_glass(
 
 // Unified Forward + Deferred Full Surface Integrator (Direct Sun + Tiled Punctual/Area + Shadow + GTAO + SSR + Planar + IBL).
 public fn shade_full_surface(
-    view: View,
     shadow_map: texture_depth_2d,
     shadow_sampler: sampler_comparison,
     irradiance_map: texture_cube<f32>,
@@ -770,6 +769,8 @@ public fn shade_full_surface(
     );
 
     // Tiled Punctual (Point / Spot / Rect Area) lights
+    // Index lights and areas directly in the uniform. With a by-value View, Naga's
+    // SPIR-V backend spills each dynamically indexed array to a function temporary.
     let light_count = min(u32(view.shadow_params.x + 0.5), 32u);
     for (var mask = tile_light_mask & ~excluded; mask != 0u; mask &= mask - 1u) {
         let i = firstTrailingBit(mask);

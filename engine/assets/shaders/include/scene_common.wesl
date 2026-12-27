@@ -45,6 +45,8 @@ public struct View {
     planar_receivers: array<PlanarReceiver, 8>,
 };
 
+@group(0) @binding(0) public var<uniform> view: View;
+
 // Layer 1 Global / Per-View shader parameters (`@group(0) @binding(12)`).
 public struct UserGlobals {
     // x = elapsed seconds, y = previous frame elapsed seconds, z = delta time, w = frame index
