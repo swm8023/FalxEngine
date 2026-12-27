@@ -144,7 +144,7 @@ impl FrameQueue {
                 if tiled {
                     plan.geometry = Some("velocity");
                 }
-                plan.warm(shader_index, format, primary_scene_fmt, keys)?;
+                plan.warm(pass, shader_index, format, primary_scene_fmt, keys)?;
                 view.post = Some(plan);
             }
             let mirrors = full

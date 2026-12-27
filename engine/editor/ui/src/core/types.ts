@@ -223,7 +223,7 @@ export const EMPTY_POST_PROCESS = {
   ao: false, ao_strength: 0.65, ao_radius: 0.5, ao_full_res: false,
   ssr: false, ssr_strength: 1, ssr_distance: 5,
   fog: false, fog_density: 0.01, fog_color: [0.27, 0.30, 0.35], fog_anisotropy: 0.4,
-  fog_sun: 1, fog_distance: 40, dust_intensity: 0, exterior_density: 0, exterior_color: [0.75, 1, 1.35],
+  fog_sun: 1, fog_local: 0, fog_distance: 40, dust_intensity: 0, exterior_density: 0, exterior_color: [0.75, 1, 1.35],
   filmic: false,
   local_exposure: false, highlight_contrast: 0.8, shadow_contrast: 0.85,
   local_detail: 1, local_radius: 4,

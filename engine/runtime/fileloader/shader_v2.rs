@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 pub const SHADER_LIB_V2_MAGIC: &[u8; 8] = b"FLXSHD02";
-pub const SHADER_LIB_V2_VERSION: u32 = 4;
+// v5 changes the canonical Forward layout (binding 22 shifts DXIL registers)
+// and the per-light shadow atlas convention used by every backend.
+pub const SHADER_LIB_V2_VERSION: u32 = 5;
 pub const MAX_SHADER_NAME: usize = 512;
 pub const MAX_TEXT_FIELD: usize = 4096;
 
@@ -956,10 +958,13 @@ impl ShaderLibraryV2 {
             r.bytes(8)? == SHADER_LIB_V2_MAGIC,
             "invalid FLXSHD02 magic",
         )?;
-        ensure(
-            r.u32()? == SHADER_LIB_V2_VERSION,
-            "unsupported FLXSHD02 version",
-        )?;
+        let version = r.u32()?;
+        if version != SHADER_LIB_V2_VERSION {
+            return Err(Error(format!(
+                "incompatible FLXSHD02 v{version} (expected v{SHADER_LIB_V2_VERSION}), \
+                 rebuild shaders with matching Falx editor and build tools"
+            )));
+        }
         let blob_count = r.u32()? as usize;
         let mut blobs = Vec::with_capacity(blob_count);
         for _ in 0..blob_count {
@@ -1261,14 +1266,6 @@ mod tests {
         assert_eq!(decoded.shaders[0].category.as_deref(), Some("Character/Skin"));
         assert_eq!(decoded.ui_schema_by_uid(uid).unwrap().display_name, "皮肤材质");
 
-        // Verify legacy FLXSHD02 v3 version header is explicitly rejected.
-        let mut bad_v3 = bytes.clone();
-        bad_v3[8..12].copy_from_slice(&3u32.to_le_bytes());
-        let len = bad_v3.len();
-        let new_hash = blake3_256(&bad_v3[..len - 32]);
-        bad_v3[len - 32..].copy_from_slice(&new_hash);
-        assert!(ShaderLibraryV2::decode(&bad_v3).is_err());
-
         let mut release_lib = decoded;
         release_lib.strip_ui_schemas();
         let rel_bytes = release_lib.encode().unwrap();
@@ -1277,8 +1274,33 @@ mod tests {
     }
 
     #[test]
-    fn flxshd02_v4_keyword_enum_options_and_ui_flags_roundtrip() {
-        assert_eq!(SHADER_LIB_V2_VERSION, 4);
+    fn flxshd02_rejects_incompatible_shader_abis_on_every_backend() {
+        for blob in [
+            StageBlob::from_wgsl("fn vs() {}".into()),
+            StageBlob::from_dxil(b"DXIL".to_vec()),
+            StageBlob::from_spirv(vec![0x0723_0203, 0x0001_0500]),
+        ] {
+            let mut lib = ShaderLibraryV2::default();
+            lib.intern_blob(blob);
+            let bytes = lib.encode().unwrap();
+            assert_eq!(&bytes[8..12], &5u32.to_le_bytes());
+            for version in [3u32, 4, 6] {
+                // Keep the checksum valid so only the ABI check rejects this object.
+                let mut stale = bytes.clone();
+                stale[8..12].copy_from_slice(&version.to_le_bytes());
+                let payload_len = stale.len() - 32;
+                let (payload, checksum) = stale.split_at_mut(payload_len);
+                checksum.copy_from_slice(&blake3_256(payload));
+                let error = ShaderLibraryV2::decode(&stale).unwrap_err().0;
+                assert!(error.contains(&format!("FLXSHD02 v{version}")));
+                assert!(error.contains("expected v5") && error.contains("rebuild"));
+            }
+            assert_eq!(ShaderLibraryV2::decode(&bytes).unwrap(), lib);
+        }
+    }
+
+    #[test]
+    fn flxshd02_keyword_enum_options_and_ui_flags_roundtrip() {
         let uid = AssetUid::deterministic("test", "/assets/shaders/enum_kw");
         let lib = ShaderLibraryV2 {
             ui_schemas: Some(vec![ShaderUiSchema {

@@ -36,6 +36,8 @@ const SHADER_ROLES: &[&str] = &[
     "post_denoise",
     "post_scatter",
     "post_fog",
+    "post_local_scatter",
+    "post_fog_local",
     "post_taa",
     "post_histogram",
     "post_adapt",
@@ -259,6 +261,163 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
             "ToneMap",
         ],
     );
+}
+
+#[test]
+fn fog_local_tracks_live_shadowed_lights_and_reuses_the_primary_grid() {
+    use crate::fileloader::cooked::{LightData, LightKind};
+    use crate::foundation::math::Vec3;
+    use crate::render::features::{SCENE_COLOR, ShaderIndex, post};
+    use crate::render::graph::ResourceStateFlags;
+    use crate::render::pbr::PbrLight;
+
+    let mut lib = deferred_library();
+    let mut fog = stack_library()
+        .shaders
+        .into_iter()
+        .find(|s| s.name == "PostStackMock")
+        .unwrap();
+    fog.variants.retain(|v| {
+        matches!(
+            v.role.as_str(),
+            "post_scatter" | "post_fog" | "post_local_scatter" | "post_fog_local"
+        )
+    });
+    lib.shaders.push(fog);
+    let index = ShaderIndex::build(&lib);
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    let mut pass = make_test_pass(1, 45, false, false);
+    pass.target.width = 129;
+    pass.target.height = 67;
+    pass.post_process.fog = true;
+    pass.post_process.fog_sun = 0.;
+    let mut number = 0;
+    let mut capture = |pass: &PbrPass, path, active: bool| {
+        let mut keys = std::collections::HashSet::new();
+        post::Plan::new(&pass.post_process, [pass.target.width, pass.target.height])
+            .warm(pass, &index, SCENE_COLOR, SCENE_COLOR, &mut keys)
+            .unwrap();
+        for role in ["post_local_scatter", "post_fog_local"] {
+            let key = index.fullscreen_key(role, SCENE_COLOR, &[]).unwrap();
+            assert_eq!(keys.contains(&key), active, "{role} prewarm");
+        }
+        number += 1;
+        renderer.set_lighting_path(path);
+        let frame = Frame {
+            number,
+            pbr_passes: vec![pass.clone()],
+            ui_passes: vec![],
+        };
+        assert!(
+            renderer
+                .draw(&mut device, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        device.validate_last_submission_bind_groups().unwrap();
+        let graph = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let has = |name| {
+            graph
+                .passes
+                .iter()
+                .any(|p| p.name == name && p.exec_order.is_some())
+        };
+        let local = graph
+            .resources
+            .iter()
+            .find(|r| r.name == "Post_local_scatter");
+        assert_eq!(has("FogLocalScatter"), active);
+        assert_eq!(local.is_some(), active);
+        assert_eq!(has("FogScatter"), pass.post_process.fog);
+        assert_eq!(has("FogComposite"), pass.post_process.fog);
+        assert_eq!(
+            samples(&graph, "FogComposite", "Post_local_scatter"),
+            active
+        );
+        if let Some(tex) = local {
+            assert_eq!((tex.width, tex.height, tex.backing), (33, 17, 0));
+            assert!(samples(&graph, "FogLocalScatter", "SceneDepth"));
+            assert!(samples(&graph, "FogLocalScatter", "ShadowAtlas"));
+            let grid = graph.accesses.iter().find(|a| {
+                graph.passes[a.pass_id as usize].name == "FogLocalScatter"
+                    && graph.resources[a.resource_id as usize].name == "LightTiles"
+            });
+            assert_eq!(
+                grid.map(|a| a.state_flags),
+                path.tiled()
+                    .then_some(ResourceStateFlags::SHADER_READ_PS.bits())
+            );
+            assert_eq!(has("GBuffer"), path.deferred());
+        }
+    };
+    pass.post_process.fog_local = 1.;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights.push(PbrLight {
+        model: Mat4::IDENTITY,
+        data: LightData {
+            kind: LightKind::Point,
+            ..Default::default()
+        },
+    });
+    capture(&pass, LightingPath::Deferred, true);
+    pass.lights[0].data.kind = LightKind::Spot;
+    capture(&pass, LightingPath::Forward, true);
+    capture(&pass, LightingPath::TiledForward, true);
+    capture(&pass, LightingPath::DeferredPrimary, true);
+    let eye = Vec3::from_array(pass.camera.eye);
+    let back = (eye - Vec3::from_array(pass.camera.look_at)).normalize();
+    pass.lights[0].model = Mat4::from_translation(eye + back * 25.);
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights[0].model = Mat4::from_translation(eye - back * 100.);
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights[0].model = Mat4::IDENTITY;
+    pass.lights[0].data.intensity = 0.;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights[0].data.intensity = 1.;
+    pass.lights[0].data.cast_shadow = false;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights[0].data.cast_shadow = true;
+    pass.post_process.fog_local = 0.;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.post_process.fog_local = 1.;
+    pass.post_process.fog_density = 0.;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.post_process.fog_density = 0.02;
+    pass.post_process.fog = false;
+    capture(&pass, LightingPath::Deferred, false);
+
+    // A 20 x 10 orthographic view. The ray through (7.5, 0, 10) crosses (7.5, 0, 2)
+    // even though that light's sphere is entirely outside the central eye's fog radius.
+    pass.target.width = 130;
+    pass.target.height = 65;
+    pass.post_process.fog = true;
+    pass.post_process.fog_distance = 4.;
+    pass.camera.eye = [0.; 3];
+    pass.camera.look_at = [0., 0., 1.];
+    pass.camera.far = 10.;
+    pass.orthographic_height = Some(10.);
+    pass.lights[0].data.kind = LightKind::Point;
+    pass.lights[0].data.range = 1.;
+    for path in [
+        LightingPath::Forward,
+        LightingPath::TiledForward,
+        LightingPath::DeferredPrimary,
+        LightingPath::Deferred,
+    ] {
+        for (position, active) in [
+            ([7.5, 0., 2.], true),
+            ([-7.5, 0., 2.], true),
+            ([1.5, 0., 2.], true), // Visible elsewhere, but excluded along the edge ray.
+            ([12., 0., 2.], false),
+            ([0., 7., 2.], false),
+            ([0., 0., 6.], false),
+            ([0., 0., -2.], false),
+        ] {
+            pass.lights[0].model = Mat4::from_translation(position.into());
+            capture(&pass, path, active);
+        }
+    }
 }
 
 #[test]

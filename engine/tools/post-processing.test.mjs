@@ -12,7 +12,7 @@ async function loadFlxShd02(filePath) {
   assert.equal(buf.subarray(0, 8).toString("ascii"), "FLXSHD02", "expected FLXSHD02 binary shader library");
   let o = 8;
   const version = buf.readUInt32LE(o); o += 4;
-  assert.equal(version, 4, "expected FLXSHD02 version 4");
+  assert.equal(version, 5, "expected FLXSHD02 version 5");
   const blobCount = buf.readUInt32LE(o); o += 4;
   const blobs = [];
   for (let i = 0; i < blobCount; ++i) {
@@ -233,6 +233,40 @@ test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => 
       assert.ok(lit > shadow + 0.005 && specks > 0.01 && moving > 0.01);
       for (const v of [hidden, occluded, off, repeat]) near(v, 0);
     });
+    await t.test("local fog follows the beam, both shadow projections, depth and the frustum tile mask", () => {
+      const { spot, point, repeat, twice, untiled, highBit, green, composite, firstPage, pair, split, dark } = result.fogLocal;
+      // 16,384 Cartesian midpoint samples along the test ray, including both extinction legs.
+      near(spot, 0.02562, 0.002);
+      near(point, 0.15428, 0.008);
+      near(result.fogLocal.parallel, 0.02546, 0.002);
+      assert.ok(result.fogLocal.parallelComposite > 0.005);
+      assert.ok(composite > 0.005);
+      near(firstPage, spot, 1e-5);
+      near(repeat, spot, 1e-6);
+      near(twice, 2 * spot, 0.001);
+      near(untiled, spot, 1e-5);
+      near(highBit, spot, 1e-5);
+      near(pair, spot + highBit, 0.0001);
+      near(split, spot, 1e-5);
+      near(green, spot * 0.5, 0.001);
+      for (const value of dark) near(value, 0, 1e-5);
+    });
+    await t.test("orthographic fog uses parallel rays for lighting, sun shadows, volume bounds and composition", () => {
+      const v = result.orthoFog;
+      // A 16,384-step Cartesian reference is 1.33020. Eight angle midpoints give 1.37604.
+      near(v.forward, 1.33020, 0.05);
+      near(v.tiled, v.forward, 1e-5);
+      for (const value of v.dark) near(value, 0, 1e-5);
+      near(v.sunPath, 4);
+      near(v.localPath, v.sunPath);
+      near(v.sunVisibility, 1);
+      const phase = (1 + 0.3) / (4 * Math.PI * (1 - 0.3) ** 2);
+      near(v.sunOnly, phase * (1 - Math.exp(-0.4)), 0.001);
+      near(v.composite, v.sunOnly + v.forward, 0.002);
+      // The wall is 6 m away, beyond the 4 m indoor integration limit.
+      near(v.exterior, 1 - Math.exp(-0.1 * (10 - 6)), 0.001);
+      near(v.outside, 1 - Math.exp(-0.1 * 10), 0.001);
+    });
     await t.test("local exposure preserves mid-tones and separates highlight and shadow slopes", () => {
       const [mid, low, raised, high, compressed, unchanged] = result.local;
       near(mid, result.gray[0]);
@@ -297,8 +331,8 @@ async function measure({ passes }) {
     queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 8 }, [w, h]);
     return tex;
   }
-  function depth(value) {
-    const tex = device.createTexture({ size: [width, height], format: "depth32float",
+  function depth(value, w = width, h = height) {
+    const tex = device.createTexture({ size: [w, h], format: "depth32float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
     const encoder = device.createCommandEncoder();
     encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
@@ -322,7 +356,8 @@ async function measure({ passes }) {
     const textures = { src, glow: black, auto_tex: white, aux: black, ...inputs };
     const entries = bindings.map(({ name: bname, kind, binding, minimum_size, fields }) => {
       if (bname === "post_sampler") return { binding, resource: sampler };
-      if (kind !== "Uniform" && bname !== "params" && bname !== "color_params" && bname !== "final_params") {
+      if (bname === "light_tiles") return { binding, resource: { buffer: inputs.light_tiles } };
+      if (kind !== "uniform" && kind !== "Uniform") {
         return { binding, resource: textures[bname].createView() };
       }
       const buffer = device.createBuffer({ size: minimum_size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -429,8 +464,8 @@ async function measure({ passes }) {
   // Real right-handed orthographic camera looking along -Z (depth 0 near, depth 1 far).
   const orthoInvVp = [1, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, -2, 0, 0, 0, 0, 1];
   const orthoBase = { inv_vp: orthoInvVp, size: [width, height, 1, 3], eye: [0, 0, 10, 1] };
-  function depthStep(splitX, leftD, rightD) {
-    const tex = device.createTexture({ size: [width, height], format: "depth32float",
+  function depthStep(splitX, leftD, rightD, w = width, h = height) {
+    const tex = device.createTexture({ size: [w, h], format: "depth32float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
     const stepMod = device.createShaderModule({ code: `
       @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -438,7 +473,7 @@ async function measure({ passes }) {
         return vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
       }
       @fragment fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
-        return select(${rightD}, ${leftD}, p.x < ${splitX});
+        return select(f32(${rightD}), f32(${leftD}), p.x < ${splitX});
       }` });
     const pipe = device.createRenderPipeline({ layout: "auto",
       vertex: { module: stepMod, entryPoint: "vs" },
@@ -501,20 +536,23 @@ async function measure({ passes }) {
   out.snapshot = [snapshot(), snapshot(0, 0, 3)];
   // Orthographic light and camera looking along +Z, with the observer inside the test volume.
   const vp = [0.2, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 0.1, 0, 0, 0, 0.5, 1];
+  const unitCamera = { size: [width, height, 0.1, 1],
+    inv_vp: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.9, 0, 0, 0, 0.1, 1] };
   const sun = { vp, sun_vp: vp, eye: [0, 0, 0, 1], sun_dir: [0, 0, 1, 1],
     medium: [0, 0, 0, 0.4], air: [6, 0, 1, 0], sun_power: [6, 4, 2, 1] };
   const open = depth(1);
   const haze = async (d, enabled) => {
     const sample = await read(draw("exterior", null, {
-      eye: [0, 0, 0, 1], room_min: [-1, -1, -0.5, enabled], room_max: [1, 1, 0.5, 1],
+      ...unitCamera, eye: [0, 0, 0, 1], room_min: [-1, -1, -0.5, enabled], room_max: [1, 1, 0.5, 1],
       exterior: [1, 0.9, 0.75, 1],
     }, { depth_tex: d }));
     return sample(32, 16, 3);
   };
   out.exterior = [await haze(depth(0.25), 1), await haze(open, 1), await haze(open, 0)];
   const fog = sun_depth => {
-    const aux = draw("scatter", null, sun, { depth_tex: open, sun_depth }, 32, 16);
-    return center(draw("fog", image(0), sun, { depth_tex: open, aux }));
+    const camera = { ...sun, ...unitCamera };
+    const aux = draw("scatter", null, camera, { depth_tex: open, sun_depth }, 32, 16);
+    return center(draw("fog", image(0), camera, { depth_tex: open, aux }));
   };
   const dust = async (sun_depth, d, seconds = 0, power = 1) => {
     const sample = await read(draw("dust", null, { ...sun, air: [6, 0, power, seconds] },
@@ -523,9 +561,100 @@ async function measure({ passes }) {
   };
   const lit = await dust(open, open);
   const diff = pixels => pixels.reduce((sum, v, i) => sum + Math.abs(v - lit[i]), 0);
-  out.sun = [await fog(open), await fog(depth_tex), Math.max(...lit),
+  out.sun = [await fog(depth(1, 64, 64)), await fog(depth(0, 64, 64)), Math.max(...lit),
     Math.max(...await dust(depth_tex, open)), Math.max(...await dust(open, depth_tex)),
     Math.max(...await dust(open, open, 2, 0)), diff(await dust(open, open, 2)), diff(await dust(open, open))];
+
+  // Camera looking along +Z. A spot at x=1 shines across its central ray at z=3.
+  const fogParams = { size: [width, height, 1, 6],
+    inv_vp: [1 / 6, 0, 0, 0, 0, 1 / 6, 0, 0, 0, 0, 0, -5 / 6, 0, 0, 1, 1],
+    eye: [0, 0, 0, 1], medium: [0, 0, 0, 0.1], air: [6, 0.3, 0, 0] };
+  // In a 32 x 16 orthographic view the ray through (14, 4) starts at (13, -1, 0).
+  // Its local volume includes this ray but excludes the center of the camera.
+  const orthoFog = { ...fogParams, inv_vp: [16, 0, 0, 0, 0, 8, 0, 0, 0, 0, 5, 0, 0, 0, 1, 1],
+    air: [22, 0.3, 0, 0], exterior: [0, 0, 0, 0.1], room_min: [11, -3, -1, 1], room_max: [15, 2, 8, 0] };
+  const atlas = depth(1, 32, 64), blocker = depth(0, 32, 64);
+  const stripe = depthStep(8, 1, 0, 32, 64); // Cone page 0 open, point -X page 1 occluded.
+  const tiles = (opaque, frustum) => {
+    const data = new Uint32Array([4, 2, ...Array(8).fill([opaque, frustum]).flat()]);
+    const buffer = device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    queue.writeBuffer(buffer, 0, data);
+    return buffer;
+  };
+  const visible = tiles(0, 1), empty = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
+  const beam = ({ point = false, axis = -1, frame = 0, power = 12, range = 4, slot = 0, pair = false,
+    shadow = atlas, end = open, grid = visible, density = 0.1, parallel = false } = {}) => {
+    const lights = new Float32Array(32 * 16), areas = new Float32Array(32 * 4);
+    lights.set([parallel ? 14 : 1, parallel ? -1 : 0, 3, point ? 1 : 2, axis, 0, 0, range, power, power / 2, 0, 1,
+      Math.cos(0.18), Math.cos(0.38), 0.07, 0], slot * 16);
+    areas.set([8, 0.02, point ? 0.82 : -0.82 / Math.tan(0.38), 0.001], slot * 4);
+    // Co-located lights use different shadow pages. With the striped atlas only one contributes.
+    if (pair) {
+      lights.copyWithin(31 * 16, 0, 16);
+      lights[31 * 16 + 11] = 2;
+      areas.copyWithin(31 * 4, 0, 4);
+    }
+    const mask = (1 << slot) | (pair ? 1 << 31 : 0);
+    return draw("local_scatter", null, { ...(parallel ? orthoFog : fogParams), lights, areas,
+      shadow_params: [pair ? 32 : slot + 1, 0, 0, 0],
+      medium: [0, 0, 0, density], temporal: [frame, 0, mask & 65535, mask >>> 16] },
+      { depth_tex: end, sun_depth: shadow, light_tiles: grid }, 16, 8);
+  };
+  const beamRed = opts => red(beam(opts), 8, 4);
+  const volume = beam();
+  const sideVolume = beam({ parallel: true });
+  const pixel = await read(volume);
+  const compose = d => center(draw("fog_local", image(0), fogParams,
+    { depth_tex: d, aux: image([1, 6, 0, 1], 32, 16), local_scatter: volume }));
+  out.fogLocal = {
+    spot: pixel(8, 4), green: pixel(8, 4, 1), point: await beamRed({ point: true }),
+    repeat: await beamRed({ frame: 19 }), twice: await beamRed({ power: 24 }),
+    untiled: await beamRed({ grid: empty }), highBit: await beamRed({ slot: 31, grid: tiles(0, 1 << 31) }),
+    composite: await compose(open),
+    parallel: await red(sideVolume, 14, 4),
+    parallelComposite: await red(draw("fog_local", image(0), orthoFog,
+      { depth_tex: open, aux: image([1, 6, 0, 1], 32, 16), local_scatter: sideVolume }), 58, 18),
+    firstPage: await beamRed({ shadow: stripe }),
+    pair: await beamRed({ pair: true, grid: empty }),
+    split: await beamRed({ pair: true, shadow: stripe, grid: tiles(0, 0x80000001) }),
+    dark: await Promise.all([
+      beamRed({ shadow: blocker }), beamRed({ shadow: blocker, point: true }),
+      beamRed({ shadow: stripe, point: true, range: 1.24 }),
+      beamRed({ axis: 1 }), beamRed({ end: depth(0.25) }), beamRed({ range: 0.25 }),
+      beamRed({ grid: tiles(1, 0) }), beamRed({ density: 0 }), beamRed({ power: 0 }),
+      red(sideVolume, 8, 4), red(beam({ parallel: true, end: depth(0.25) }), 14, 4),
+      compose(depth(0.25)), // No coarse depth agrees with the foreground.
+    ]),
+  };
+  // 20 x 10, eye at 0 looking along +Z. Pixel (0, 0) of a 4 x 1 target ends at
+  // (7.5, 0, 10). The erroneous center-eye ray crosses (1.5, 0, 2) instead of (7.5, 0, 2).
+  const sideRay = { ...fogParams, size: [width, height, 1, 10], air: [4, 0.3, 0, 0],
+    inv_vp: [-10, 0, 0, 0, 0, 5, 0, 0, 0, 0, 9, 0, 0, 0, 1, 1] };
+  const roomFog = { ...sideRay, room_min: [6, -2, -1, 1], room_max: [9, 2, 6, 0], exterior: [1, 1, 1, 0.1],
+    sun_dir: [0, 0, 1, 1], sun_power: [1, 0, 0, 1],
+    sun_vp: [0.1, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 0.05, 0, 0, 0, 0.1, 1] };
+  const pointAt = (x, grid, camera = sideRay, end = open) => draw("local_scatter", null,
+    { ...camera, lights: [x, 0, 2, 1, 0, 0, -1, 1, 12, 0, 0, 1, 1, 1, 0.07, 0],
+      areas: [8, 0.02, 0.82, 0.001], temporal: [0, 0, 1, 0], shadow_params: [1, 0, 0, 0] },
+    { depth_tex: end, sun_depth: atlas, light_tiles: grid }, 4, 1);
+  const edgePoint = pointAt(7.5, visible, roomFog);
+  const onAxis = await read(edgePoint);
+  // Only the edge of the sun map is lit. Starting at the center eye would sample the blocker.
+  const sunAux = draw("scatter", null, roomFog,
+    { depth_tex: open, sun_depth: depthStep(48, 0, 1, 64, 64) }, 4, 1);
+  const sideSun = await read(sunAux);
+  const exteriorAt = await read(draw("exterior", null, roomFog, { depth_tex: open }, 4, 1));
+  const composeSide = name => red(draw(name, image(0), roomFog,
+    { depth_tex: open, aux: sunAux, local_scatter: edgePoint }, 4, 1));
+  out.orthoFog = {
+    forward: await red(pointAt(7.5, empty)), tiled: onAxis(), localPath: onAxis(0, 0, 3),
+    sunPath: sideSun(0, 0, 1), sunVisibility: sideSun(),
+    sunOnly: await composeSide("fog"), composite: await composeSide("fog_local"),
+    exterior: exteriorAt(0, 0, 3), outside: exteriorAt(1, 0, 3),
+    dark: [await red(pointAt(1.5, empty)), await red(pointAt(1.5, tiles(0, 0))),
+      await red(pointAt(7.5, empty, sideRay, depth(0))),
+      await red(pointAt(7.5, visible, { ...roomFog, room_max: [9, 2, 1, 0] }))],
+  };
   const local = (value, high, low) => {
     const src = image(value);
     const opts = { local_ev: [high, low, 1, 5] };
@@ -595,6 +724,13 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
     normalCloth: findLitForward({ USE_NORMAL_MAP: true, SHADING_MODEL: 3 }),
     foliageCloth: findLitForward({ SHADING_MODEL: 3 }),
   };
+  // Reproduce the native DXIL fragment input (W) using WebGPU (1/W).
+  // Only replace argument 7 (position) of the generated make_fragment_in call.
+  // All rasterization, capture and receiver code still comes from the shipped shaders.
+  const positionArg = /(\b\w*make_fragment_in\((?:\s*\w+\.\w+\s*,){6}\s*)(\w+\.\w+)(?=\s*,)/g;
+  assert.equal([...variants.base.fsCode.matchAll(positionArg)].length, 1, "expected one generated fragment position argument");
+  const dxInput = variants.base.fsCode.replace(positionArg, "$1vec4<f32>($2.xyz, 1.0 / $2.w)");
+  variants.nativeW = { ...variants.base, fsCode: dxInput };
   const browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
   try {
     const page = await browser.newPage();
@@ -672,6 +808,16 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
       assert.ok(r.planarOpen > 0.05, "planar reflection should be visible: " + r.planarOpen);
       assert.ok(r.planarBlocked > r.planarOpen * 0.85,
         `planar reflection should not be darkened by blocked bent normal: ${r.planarBlocked} vs ${r.planarOpen}`);
+    });
+    await t.test("projected capture depth drives planar blur and normal distortion", () => {
+      assert.equal(r.nearAlpha, 3);
+      assert.equal(r.farAlpha, 5);
+      assert.equal(r.nativeAlpha, r.farAlpha);
+      assert.equal(r.orthoAlpha, 3);
+      assert.ok(Math.abs(r.lensAlpha - 2 / 1.5) < .002);
+      assert.ok(r.nearStripe > .1 && r.farStripe > r.nearStripe * .8);
+      assert.ok(r.farBlur > 0 && r.farBlur < r.farStripe * .3, "a distant stripe must spread with roughness");
+      assert.ok(r.farTilt < r.nearStripe * .1, "a tilted normal must move the distant stripe off center");
     });
     await t.test("grazing glossy surface with mild unbent AO avoids directional SO blackout", () => {
       assert.ok(r.grazingOpen > 0.05, "grazing open IBL should be visible: " + r.grazingOpen);
@@ -882,7 +1028,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const vp = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.5, 1];
   const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
-  async function renderCenter({ variantKey = "base", view = {}, material = {}, object = {}, textures = {}, volume = emptyTiles }) {
+  async function renderCenter({ variantKey = "base", view = {}, material = {}, object = {}, textures = {}, volume = emptyTiles, channel = 0 }) {
     const variant = variants[variantKey];
     const pipeline = pipelines.get(variantKey);
     const bindingOf = name => variant.bindings.find(b => b.name === name);
@@ -996,7 +1142,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
     const data = new Float16Array(readBuf.getMappedRange().slice(0));
     readBuf.destroy();
     const c = Math.floor(size / 2);
-    return data[c * (bytesPerRow / 2) + c * 4];
+    return data[c * (bytesPerRow / 2) + c * 4 + channel];
   }
 
   const aoOpen = tex2d([0.45, 0.6, 0, 0.8], size, size);
@@ -1066,6 +1212,32 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const planarMat = { roughness: 0.15 };
   const planarOpen = await renderCenter({ view: planarView, material: planarMat, object: planarObj, textures: { screen_ao: aoOpen, planar_color: planarTex } });
   const planarBlocked = await renderCenter({ view: planarView, material: planarMat, object: planarObj, textures: { screen_ao: aoBlocked, planar_color: planarTex } });
+
+  // Capture the same opaque quad at W=1 and W=3. In the mirror the receiver
+  // is at W=1, so these depths produce exactly zero and two units of travel.
+  const captureAlpha = (z, projection = vp, lens = false, variantKey = "base") => renderCenter({
+    channel: 3, variantKey,
+    view: { view_projection: projection, planar_transform: [-1, 1, .25, Number(lens)], planar_plane: [0, 0, -1, 0] },
+    object: { model_rows: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, z] },
+  });
+  const nearAlpha = await captureAlpha(0);
+  const farAlpha = await captureAlpha(-2);
+  const nativeAlpha = await captureAlpha(-2, vp, false, "nativeW");
+  const orthoAlpha = await captureAlpha(-2, vp.map((x, i) => i === 11 ? 0 : x));
+  const lensAlpha = await captureAlpha(-2, vp, true);
+  const stripe = async (alpha, roughness, nx) => {
+    const tex = tex2d([0, 0, 0, alpha], 129);
+    queue.writeTexture({ texture: tex, origin: [64, 0, 0] }, new Float16Array([4, 4, 4, alpha]), { bytesPerRow: 8 }, [1, 1]);
+    return renderCenter({
+      variantKey: "normalCloth", view: { ...planarView, eye: [0, 0, 1, 0] },
+      object: planarObj, material: { roughness },
+      textures: { planar_color: tex, normal_map: tex2d([nx, .5, 1, 1]), screen_ao: aoOpen },
+    });
+  };
+  const nearStripe = await stripe(nearAlpha, .43, .58);
+  const farStripe = await stripe(farAlpha, .05, .5);
+  const farBlur = await stripe(nativeAlpha, .43, .5);
+  const farTilt = await stripe(nativeAlpha, .05, .58);
 
   // Grazing glossy bevel (12 deg elevation, roughness 0.14) with mild unbent AO = 0.88.
   const shallowEye = [-0.97815, 0, 0.20791, 0];
@@ -1241,6 +1413,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
     iblOpen, iblBlocked, coatOpen, coatBlocked, sheenOpen, sheenBlocked,
     rectOpen, rectBlocked, punctualOpen, punctualBlocked, shadowedOpen, shadowedBlocked,
     fallbackOpen, fallbackMatOccluded, fallbackHorizonOccluded, planarOpen, planarBlocked,
+    nearAlpha, farAlpha, nativeAlpha, orthoAlpha, lensAlpha, nearStripe, farStripe, farBlur, farTilt,
     grazingOpen, grazingMildOccluded, sunLit, sunShadowed, rectBehind,
     terminatorOpaque, terminatorTranslucent, foldLit, foldShadowed,
   };

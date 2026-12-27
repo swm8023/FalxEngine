@@ -444,7 +444,14 @@ fn post_processing_library(target: ShaderTarget) {
         ("engine/system/post-ao.shader.toml", &["post_ao", "post_denoise"]),
         (
             "engine/system/post-atmosphere.shader.toml",
-            &["post_exterior", "post_scatter", "post_fog", "post_dust"],
+            &[
+                "post_exterior",
+                "post_scatter",
+                "post_fog",
+                "post_dust",
+                "post_local_scatter",
+                "post_fog_local",
+            ],
         ),
         ("engine/system/post-taa.shader.toml", &["post_taa"]),
         ("engine/system/post-exposure.shader.toml", &["post_histogram", "post_adapt"]),
@@ -473,6 +480,17 @@ fn post_processing_library(target: ShaderTarget) {
                 .find(|v| v.role == role)
                 .unwrap_or_else(|| panic!("{manifest} missing role '{role}'"));
             assert_eq!(pass.stages.len(), 2, "{role} must have VS + FS");
+            let expected: &[u32] = match role {
+                "post_scatter" => &[0, 2, 4],
+                "post_fog" => &[0, 1, 2, 3],
+                "post_local_scatter" => &[0, 2, 4, 5, 6],
+                "post_fog_local" => &[0, 1, 2, 3, 7],
+                _ => continue,
+            };
+            let mut slots: Vec<_> = pass.bindings.iter().map(|b| b.binding).collect();
+            slots.sort_unstable();
+            assert_eq!(slots, expected, "{target:?} {role}");
+            assert!(pass.bindings.iter().all(|b| b.group == 0));
         }
     }
 }

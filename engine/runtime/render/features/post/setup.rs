@@ -160,8 +160,9 @@ fn prepare_view_post(
 
     // Share one uploaded AtmosphereParamsGpu across exterior, fog scatter, fog composite, and dust.
     let need_atmosphere = plan.fog || (plan.exterior && pass.environment.probe.is_some());
+    let local_fog_mask = local_fog_mask(view);
     let atmosphere_buf = if need_atmosphere {
-        let ubo = frame.atmosphere_uniform(s);
+        let ubo = frame.atmosphere_uniform(s, local_fog_mask);
         Some(view.resources.uniform_pod(device, &ubo)?)
     } else {
         None
@@ -188,6 +189,7 @@ fn prepare_view_post(
         next,
         frame,
         atmosphere_buf,
+        local_fog_mask,
         geometry,
         exterior,
         old_taa,

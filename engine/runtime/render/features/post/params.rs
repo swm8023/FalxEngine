@@ -4,10 +4,13 @@
 use crate::fileloader::shader::VariantValue;
 use crate::foundation::Result;
 use crate::render::features::{
-    DEPTH, PipelineKey, SCENE_COLOR, ShaderIndex, StencilMode, SystemPipelineState,
+    DEPTH, FrameGlobals, PipelineKey, SCENE_COLOR, ShaderIndex, StencilMode, SystemPipelineState,
+    tiles::PrimaryTiles,
 };
 use crate::render::graph::{
-    GpuUniform, RgHandle, RgPassParams, RgTextureOrExternal, SystemShaderContract, TextureTag,
+    BufferTag, GpuUniform, ParamSlotKind, ParamSlotSchema, PassBuilder, PassContext,
+    ResourceStateFlags, RgHandle, RgParamBinder, RgPassParams, RgRead, RgTextureOrExternal,
+    SystemShaderContract, TextureTag,
 };
 use crate::rhi::gfx;
 
@@ -174,6 +177,76 @@ pub struct PostScatterParams {
     pub depth_tex: RgHandle<TextureTag>,
     #[rg(read_ps, name = "sun_depth")]
     pub sun_depth: RgHandle<TextureTag>,
+}
+
+/// A fragment-stage grid read, or the same zero-sized grid header as Forward when untiled.
+/// The storage_read derive registers a compute-stage access, which is incorrect for this pass.
+pub(super) struct FogTiles;
+
+pub(super) enum FogTilesBound {
+    Grid(RgRead<BufferTag>),
+    Empty(gfx::Buffer),
+}
+
+impl RgPassParams for FogTiles {
+    type Bound = FogTilesBound;
+
+    fn declare<'g, 'a, Env>(self, pass: &mut PassBuilder<'g, 'a, Env>) -> Result<Self::Bound> {
+        Ok(
+            match pass.blackboard().get::<PrimaryTiles>().and_then(|t| t.0) {
+                Some(grid) => {
+                    FogTilesBound::Grid(pass.read_buffer(grid, ResourceStateFlags::SHADER_READ_PS))
+                }
+                None => FogTilesBound::Empty(
+                    pass.blackboard()
+                        .require::<FrameGlobals>()?
+                        .empty_tiles
+                        .clone(),
+                ),
+            },
+        )
+    }
+
+    fn write_bindings<Env>(
+        bound: &Self::Bound,
+        ctx: &PassContext<'_, Env>,
+        binder: &mut dyn RgParamBinder,
+    ) -> Result<()> {
+        match bound {
+            FogTilesBound::Grid(grid) => {
+                binder.bind_buffer_slice("light_tiles", ctx.buffer_read(*grid)?)
+            }
+            FogTilesBound::Empty(buf) => binder.bind_external_buffer("light_tiles", buf),
+        }
+        Ok(())
+    }
+
+    fn collect_schema(out: &mut Vec<ParamSlotSchema>) {
+        out.push(ParamSlotSchema {
+            name: "light_tiles",
+            kind: ParamSlotKind::StorageRead,
+            optional: false,
+            uniform_layout: None,
+        });
+    }
+}
+
+#[derive(RgPassParams)]
+pub(super) struct PostLocalScatterParams {
+    #[rg(nested)]
+    pub atmosphere: PostScatterParams,
+    #[rg(external_buffer)]
+    pub fog_view: gfx::Buffer,
+    #[rg(nested)]
+    pub tiles: FogTiles,
+}
+
+#[derive(RgPassParams)]
+pub(super) struct PostFogLocalParams {
+    #[rg(nested)]
+    pub fog: PostFogParams,
+    #[rg(read_ps)]
+    pub local_scatter: RgHandle<TextureTag>,
 }
 
 #[derive(RgPassParams)]
@@ -432,7 +505,7 @@ pub fn post_final_key(shader_index: &ShaderIndex, output_format: gfx::Format) ->
     }
 }
 
-/// Complete list of all 20 built-in modular post-processing pass contracts.
+/// Complete list of built-in modular post-processing pass contracts.
 pub const POST_CONTRACTS: &[SystemShaderContract] = &[
     SystemShaderContract {
         role: "post_ao",
@@ -457,6 +530,16 @@ pub const POST_CONTRACTS: &[SystemShaderContract] = &[
     SystemShaderContract {
         role: "post_fog",
         collect_bindings: PostFogParams::collect_schema,
+        keywords: &[],
+    },
+    SystemShaderContract {
+        role: "post_local_scatter",
+        collect_bindings: PostLocalScatterParams::collect_schema,
+        keywords: &[],
+    },
+    SystemShaderContract {
+        role: "post_fog_local",
+        collect_bindings: PostFogLocalParams::collect_schema,
         keywords: &[],
     },
     SystemShaderContract {

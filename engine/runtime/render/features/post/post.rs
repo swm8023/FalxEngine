@@ -5,7 +5,7 @@ mod effects;
 mod params;
 mod setup;
 
-use crate::fileloader::cooked::ReflectionProbe;
+use crate::fileloader::cooked::{LightKind, ReflectionProbe};
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, Result};
@@ -18,7 +18,7 @@ use crate::render::graph::{
     RgHistorySlot, RgTextureDesc, RgTextureOrExternal, TextureTag,
 };
 use crate::render::pbr::{PbrDrawItem, PbrPass};
-use crate::render::{ExposureMode, PostProcessSettings as Settings};
+use crate::render::{ExposureMode, PostProcessSettings as Settings, TargetKind};
 use crate::rhi::gfx;
 pub use effects::*;
 pub use params::*;
@@ -34,6 +34,91 @@ pub const DUST_INSTANCES: u32 = 2 * 16 * 16 * 16;
 
 pub(super) fn half(size: Size) -> Size {
     size.map(|x| x.div_ceil(2))
+}
+
+// Old shader libraries and views outside the interior fog volume retain the sun-only path.
+fn local_fog_enabled(pass: &PbrPass, index: &ShaderIndex) -> bool {
+    let s = &pass.post_process;
+    s.fog
+        && s.fog_local > 0.
+        && s.fog_density > 0.
+        && (s.exterior_density <= 0.
+            || pass.orthographic_height.is_some()
+            || pass.environment.probe.is_none_or(|probe| {
+                let eye = Vec3::from_array(pass.camera.eye);
+                eye.cmpge(Vec3::from_array(probe.min)).all()
+                    && eye.cmple(Vec3::from_array(probe.max)).all()
+            }))
+        && index.has_builtin("post_local_scatter")
+        && index.has_builtin("post_fog_local")
+}
+
+// Test the finite camera volume, not a sphere about the central eye in orthographic views.
+// Pre-acquire surface sizes may change. Defer the side planes until the actual size is known.
+fn fog_bounds(pass: &PbrPass, size: Option<Size>) -> impl Fn(Vec3, f32) -> bool {
+    let eye = Vec3::from_array(pass.camera.eye);
+    let forward = (Vec3::from_array(pass.camera.look_at) - eye).normalize_or_zero();
+    let distance = pass.post_process.fog_distance;
+    let depth = distance.min(pass.camera.far);
+    let ortho = pass.orthographic_height.is_some();
+    let sides = size.map(|[w, h]| {
+        let m = pass
+            .camera
+            .viewport_projection(w as f32 / h as f32, pass.orthographic_height)
+            .view_projection()
+            .transpose();
+        // Expand the unjittered side planes by half a pixel for temporal reconstruction.
+        let x = m.w_axis * (1. + 1. / w as f32);
+        let y = m.w_axis * (1. + 1. / h as f32);
+        [x + m.x_axis, x - m.x_axis, y + m.y_axis, y - m.y_axis].map(|p| p / p.truncate().length())
+    });
+    move |position: Vec3, range: f32| {
+        let delta = position - eye;
+        let z = delta.dot(forward);
+        range > 0.
+            && z > -range
+            && z < depth + range
+            && (ortho || delta.length_squared() < (range + distance).powi(2))
+            && sides.as_ref().is_none_or(|planes| {
+                planes
+                    .iter()
+                    .all(|p| p.dot(position.extend(1.)) >= -range - 0.0001)
+            })
+    }
+}
+
+fn may_scatter(pass: &PbrPass) -> bool {
+    let size = (pass.target.kind == TargetKind::Texture)
+        .then_some([pass.target.width, pass.target.height]);
+    let reaches = fog_bounds(pass, size);
+    super::budgeted_lights(&pass.lights).any(|light| {
+        let d = light.data;
+        d.cast_shadow
+            && matches!(d.kind, LightKind::Point | LightKind::Spot)
+            && d.intensity > 0.
+            && Vec3::from_array(d.color).max_element() > 0.
+            && reaches(light.model.transform_point3(Vec3::ZERO), d.range)
+    })
+}
+
+// Mask indices must match both the primary View UBO and LightTiles. Use the final radiance
+// and the actual atlas layout after flicker, light budgeting and shadow preparation.
+fn local_fog_mask(view: &ViewBuildContext<'_>) -> u32 {
+    if !local_fog_enabled(view.pass, view.shader_index) {
+        return 0;
+    }
+    let reaches = fog_bounds(view.pass, Some(view.size));
+    let mut mask = 0;
+    for (i, light) in view.lights.punctual.iter().enumerate() {
+        if light.color_intensity[3] > 0.
+            && light.area[0] > 0.
+            && Vec3::from_slice(&light.color_intensity).max_element() > 0.
+            && reaches(Vec3::from_slice(&light.pos_kind), light.dir_range[3])
+        {
+            mask |= 1u32 << i;
+        }
+    }
+    mask
 }
 
 /// Active screen-space post-processing plan used both for PSO prewarming before surface acquire
@@ -103,6 +188,7 @@ impl Plan {
 
     pub fn warm(
         &self,
+        pass: &PbrPass,
         shader_index: &ShaderIndex,
         output_format: gfx::Format,
         scene_color_format: gfx::Format,
@@ -121,6 +207,10 @@ impl Plan {
         if self.fog {
             keys.insert(shader_index.fullscreen_key("post_scatter", SCENE_COLOR, &[])?);
             keys.insert(shader_index.fullscreen_key("post_fog", SCENE_COLOR, &[])?);
+            if local_fog_enabled(pass, shader_index) && may_scatter(pass) {
+                keys.insert(shader_index.fullscreen_key("post_local_scatter", SCENE_COLOR, &[])?);
+                keys.insert(shader_index.fullscreen_key("post_fog_local", SCENE_COLOR, &[])?);
+            }
         }
         if self.dust {
             keys.insert(post_dust_key(shader_index, SCENE_COLOR)?);
@@ -282,7 +372,7 @@ impl PostFrameParams {
         }
     }
 
-    pub fn atmosphere_uniform(&self, s: &Settings) -> AtmosphereParamsGpu {
+    pub fn atmosphere_uniform(&self, s: &Settings, local_mask: u32) -> AtmosphereParamsGpu {
         let [r, g, b] = s.fog_color;
         let [x, y, z] = s.exterior_color;
         let [low, high] = self.probe.map_or([[0.0; 3]; 2], |p| [p.min, p.max]);
@@ -290,7 +380,12 @@ impl PostFrameParams {
             inv_vp: self.inv_vp.to_cols_array_2d(),
             vp: self.vp.to_cols_array_2d(),
             sun_vp: self.sun_vp.to_cols_array_2d(),
-            eye: [self.eye[0], self.eye[1], self.eye[2], 0.0],
+            eye: [
+                self.eye[0],
+                self.eye[1],
+                self.eye[2],
+                if local_mask != 0 { s.fog_local } else { 0. },
+            ],
             size: [self.size[0] as f32, self.size[1] as f32, self.near, self.far],
             sun_dir: [
                 self.sun_dir.x,
@@ -312,8 +407,9 @@ impl PostFrameParams {
             temporal: [
                 (self.frame_number % 65536) as f32,
                 f32::from(u8::from(s.taa)),
-                0.0,
-                0.0,
+                // Two exact integers avoid bitcasting subnormals or NaNs through a float UBO.
+                (local_mask & 0xffff) as f32,
+                (local_mask >> 16) as f32,
             ],
         }
     }
@@ -455,6 +551,7 @@ pub struct ViewPostPlan {
     pub next: ViewPostState,
     pub frame: PostFrameParams,
     pub atmosphere_buf: Option<gfx::Buffer>,
+    pub local_fog_mask: u32,
     pub geometry: Option<GeometrySetup>,
     pub exterior: Option<ExteriorSetup>,
     pub old_taa: Option<RgHandle<TextureTag>>,

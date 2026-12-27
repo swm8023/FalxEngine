@@ -126,8 +126,27 @@ fn camera_cut_and_subpixel_sampling() {
 }
 
 #[test]
-fn post_contracts_cover_all_20_modular_roles_uniquely() {
-    assert_eq!(POST_CONTRACTS.len(), 20);
+fn post_contracts_cover_all_modular_roles_uniquely() {
+    assert_eq!(POST_CONTRACTS.len(), 22);
     let unique: HashSet<&str> = POST_CONTRACTS.iter().map(|c| c.role).collect();
-    assert_eq!(unique.len(), 20);
+    assert_eq!(unique.len(), POST_CONTRACTS.len());
+    assert!(unique.contains("post_local_scatter") && unique.contains("post_fog_local"));
+}
+
+#[test]
+fn fog_local_is_opt_in_even_in_legacy_fog_scenes() {
+    let mut s: Settings = serde_json::from_str(r#"{"fog":true,"fog_sun":0.0}"#).unwrap();
+    assert_eq!(s.fog_local, 0.);
+    s.fog = false;
+    s.fog_local = 2.5;
+    assert!(!s.enabled());
+    assert!(!Plan::new(&s, [1920, 1080]).enabled);
+    let saved = serde_json::to_vec(&s).unwrap();
+    assert_eq!(serde_json::from_slice::<Settings>(&saved).unwrap(), s);
+    for gain in [-0.1, 10.1, f32::NAN, f32::INFINITY] {
+        s.fog_local = gain;
+        assert!(s.validate().unwrap_err().to_string().contains("fog_local"));
+    }
+    s.fog_local = 10.;
+    s.validate().unwrap();
 }

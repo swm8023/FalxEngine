@@ -71,14 +71,19 @@ fn tile_mask_pass(position: vec2<f32>, transparent: bool) -> u32 {
     return select(pair.x, pair.y, transparent);
 }
 
-fn compute_capture_opaque_alpha(world_pos: vec3<f32>, clip_pos: vec4<f32>, capture: bool) -> f32 {
-    var opaque_alpha = select(1.0, 2.0 + 1.0 / max(0.0001, clip_pos.w), capture);
-    if (capture && view.planar_transform.w > 0.5) {
+fn compute_capture_opaque_alpha(world_pos: vec3<f32>, capture: bool) -> f32 {
+    if (!capture) {
+        return 1.0;
+    }
+    if (view.planar_transform.w > 0.5) {
         let u = dot(view.planar_plane, vec4<f32>(world_pos, 1.0));
         let d = 1.0 + u * view.planar_transform.z;
-        opaque_alpha = clamp(sign(d) * u / max(abs(d), 1e-6), -65504.0, 65504.0);
+        return clamp(sign(d) * u / max(abs(d), 1e-6), -65504.0, 65504.0);
     }
-    return opaque_alpha;
+    // Match sample_plane_tex's projected W, including vertex displacement.
+    // Fragment position.w is not consistently reciprocal across native backends.
+    let projected_w = (view.view_projection * vec4<f32>(world_pos, 1.0)).w;
+    return 2.0 + clamp(projected_w, 0.0, 10000.0);
 }
 
 fn compute_view_dir(world_pos: vec3<f32>, capture: bool) -> vec3<f32> {
@@ -130,7 +135,7 @@ public fn evaluate_forward_surface(
     let filtered_rough = min(1.0, sqrt(sqrt(a * a + variance)));
 
     let capture = view.planar_transform.x < 0.0;
-    let opaque_alpha = compute_capture_opaque_alpha(fin.world_pos, fin.clip_pos, capture);
+    let opaque_alpha = compute_capture_opaque_alpha(fin.world_pos, capture);
     let sm = select(surface.shading_model, default_shading_model, surface.shading_model == SHADING_MODEL_AUTO);
 
     if (sm == SHADING_MODEL_UNLIT) {
@@ -228,7 +233,7 @@ public fn pack_surface_gbuffer(
     let filtered_rough = min(1.0, sqrt(sqrt(a * a + variance)));
 
     let capture = view.planar_transform.x < 0.0;
-    let opaque_alpha = compute_capture_opaque_alpha(fin.world_pos, fin.clip_pos, capture);
+    let opaque_alpha = compute_capture_opaque_alpha(fin.world_pos, capture);
     let requested_sm = select(surface.shading_model, default_shading_model, surface.shading_model == SHADING_MODEL_AUTO);
 
     var out: SurfaceGBufferInput;

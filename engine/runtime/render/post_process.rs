@@ -31,6 +31,8 @@ pub struct PostProcessSettings {
     pub fog_color: [f32; 3],
     pub fog_anisotropy: f32,
     pub fog_sun: f32,
+    /// Single scattering from shadow-casting point and spot lights. Zero skips the pass.
+    pub fog_local: f32,
     pub fog_distance: f32,
     /// Scattered sunlight from individual airborne dust grains. Zero skips the draw.
     pub dust_intensity: f32,
@@ -108,6 +110,7 @@ impl Default for PostProcessSettings {
             fog_color: [0.27, 0.30, 0.35],
             fog_anisotropy: 0.4,
             fog_sun: 1.0,
+            fog_local: 0.0,
             fog_distance: 40.0,
             dust_intensity: 0.0,
             exterior_density: 0.,
@@ -212,6 +215,7 @@ impl PostProcessSettings {
         check!(fog_density, 0., 1.);
         check!(fog_anisotropy, -0.9, 0.9);
         check!(fog_sun, 0., 10.);
+        check!(fog_local, 0., 10.);
         check!(fog_distance, 0.1, 1000.);
         check!(dust_intensity, 0., 10.);
         check!(exterior_density, 0., 4.);
