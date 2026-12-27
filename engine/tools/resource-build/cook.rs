@@ -1156,17 +1156,23 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("gameplay/title_mode.rs"),
-            b"pub struct Behavior;\n",
+            b"pub struct Behavior;\nimpl GameplayHost for Behavior {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("gameplay/helper.rs"),
+            b"pub fn helper() -> f32 { 1.0 }\n",
         )
         .unwrap();
         fs::write(root.join("gameplay/README.txt"), b"ignored readme").unwrap();
 
         let store = DiskWorkspaceStore::new(&root).unwrap();
         let (reg0, created0) = scan_store(&store).unwrap();
-        assert_eq!(created0.len(), 3, "only .png, .ttf, and .rs get .meta");
+        assert_eq!(created0.len(), 3, "only .png, .ttf, and behavior .rs get .meta");
         assert!(store.exists("assets/textures/panel.png.meta"));
         assert!(store.exists("assets/fonts/ui_sans.ttf.meta"));
         assert!(store.exists("gameplay/title_mode.rs.meta"));
+        assert!(!store.exists("gameplay/helper.rs.meta"));
         assert!(!store.exists("gameplay/README.txt.meta"));
 
         let tex_uid = reg0.resolve_path("/assets/textures/panel").unwrap();

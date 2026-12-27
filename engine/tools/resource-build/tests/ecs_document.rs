@@ -604,3 +604,125 @@ fn hit_test_component_compact_toml_default_pruning_and_roundtrip() {
     assert_eq!(projected[2].hit_test, UiHitTestMode::Ignore);
     assert_eq!(projected[3].hit_test, UiHitTestMode::Block);
 }
+
+#[test]
+fn gameplay_behavior_entrypoint_detection_and_helper_exclusion() {
+    use falx_build::{
+        registry::{is_behavior_entrypoint, scan_store, scan_workspace},
+        store::{DiskWorkspaceStore, WorkspaceStore},
+    };
+    use falx_runtime::fileloader::uid::ResourceKind;
+    use std::collections::BTreeMap;
+
+    assert!(is_behavior_entrypoint(
+        "pub struct Behavior;\nimpl GameplayHost for Behavior {}"
+    ));
+    assert!(is_behavior_entrypoint(
+        "pub struct Behavior;\nimpl falx_runtime::gameplay::GameplayHost for self::Behavior {}"
+    ));
+    assert!(is_behavior_entrypoint(
+        "pub struct Behavior;\nimpl<'a> ::falx_runtime::gameplay::GameplayHost for Behavior {}"
+    ));
+    assert!(is_behavior_entrypoint(
+        "// @behavior\nmacro_rules! mk { () => {}; }"
+    ));
+    assert!(!is_behavior_entrypoint(
+        "// impl GameplayHost for Behavior {}\npub fn helper() -> f32 { 1.0 }"
+    ));
+    assert!(!is_behavior_entrypoint(
+        "/* outer /* impl GameplayHost for Behavior {} */ still comment */\npub fn helper() {}"
+    ));
+    assert!(!is_behavior_entrypoint(
+        "pub const DOC: &str = \"impl GameplayHost for Behavior {}\";"
+    ));
+    assert!(!is_behavior_entrypoint(
+        "pub const RAW: &str = r#\"// @behavior\nimpl GameplayHost for Behavior {}\"#;"
+    ));
+    assert!(!is_behavior_entrypoint(
+        "pub struct Behavior;\nimpl Default for Behavior { fn default() -> Self { Self } }"
+    ));
+    assert!(!is_behavior_entrypoint(
+        "pub struct Other;\nimpl GameplayHost for Other {}"
+    ));
+
+    let entry_src = b"pub struct Behavior;\nimpl GameplayHost for Behavior {}\n".to_vec();
+    let tagged_src = b"// @behavior\npub struct Behavior;\n".to_vec();
+    let util_src = concat!(
+        "// impl GameplayHost for Behavior {}\n",
+        "pub const NOTE: &str = \"impl GameplayHost for Behavior {}\";\n",
+        "pub fn double(x: f32) -> f32 { x * 2.0 }\n",
+    )
+    .as_bytes()
+    .to_vec();
+    let nested_helper_src = b"pub fn triple(x: f32) -> f32 { x * 3.0 }\n".to_vec();
+    let data_json = br#"{"wave": 1}"#.to_vec();
+    let legacy_src = b"pub struct Behavior;\n".to_vec();
+    let legacy_meta =
+        b"uid = \"01234567-89ab-cdef-0123-456789abcdef\"\nimporter_version = 1\nkind = \"behavior\"\n"
+            .to_vec();
+
+    // 1. In-memory scan_workspace
+    let mut files = BTreeMap::new();
+    files.insert("gameplay/entry.rs".into(), entry_src.clone());
+    files.insert("gameplay/tagged.rs".into(), tagged_src.clone());
+    files.insert("gameplay/util.rs".into(), util_src.clone());
+    files.insert("gameplay/sub/helper.rs".into(), nested_helper_src.clone());
+    files.insert("gameplay/data.json".into(), data_json.clone());
+    files.insert("gameplay/legacy.rs".into(), legacy_src.clone());
+    files.insert("gameplay/legacy.rs.meta".into(), legacy_meta.clone());
+
+    let (reg, created) = scan_workspace(&mut files).unwrap();
+    assert_eq!(created.len(), 2, "only new behavior entrypoints get .meta: {created:?}");
+    assert!(files.contains_key("gameplay/entry.rs.meta"));
+    assert!(files.contains_key("gameplay/tagged.rs.meta"));
+    assert!(!files.contains_key("gameplay/util.rs.meta"));
+    assert!(!files.contains_key("gameplay/sub/helper.rs.meta"));
+    assert!(!files.contains_key("gameplay/data.json.meta"));
+
+    assert_eq!(
+        reg.get(reg.resolve_path("/gameplay/entry").unwrap()).unwrap().kind,
+        ResourceKind::Behavior
+    );
+    assert_eq!(
+        reg.get(reg.resolve_path("/gameplay/tagged").unwrap()).unwrap().kind,
+        ResourceKind::Behavior
+    );
+    assert_eq!(
+        reg.get(reg.resolve_path("/gameplay/legacy").unwrap()).unwrap().kind,
+        ResourceKind::Behavior
+    );
+    assert!(reg.resolve_path("/gameplay/util").is_none());
+    assert!(reg.resolve_path("/gameplay/sub/helper").is_none());
+
+    // 2. Disk-backed scan_store
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "falx-behavior-discovery-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(root.join("gameplay/sub")).unwrap();
+    std::fs::write(root.join("gameplay/entry.rs"), &entry_src).unwrap();
+    std::fs::write(root.join("gameplay/tagged.rs"), &tagged_src).unwrap();
+    std::fs::write(root.join("gameplay/util.rs"), &util_src).unwrap();
+    std::fs::write(root.join("gameplay/sub/helper.rs"), &nested_helper_src).unwrap();
+    std::fs::write(root.join("gameplay/data.json"), &data_json).unwrap();
+    std::fs::write(root.join("gameplay/legacy.rs"), &legacy_src).unwrap();
+    std::fs::write(root.join("gameplay/legacy.rs.meta"), &legacy_meta).unwrap();
+
+    let store = DiskWorkspaceStore::new(&root).unwrap();
+    let (disk_reg, disk_created) = scan_store(&store).unwrap();
+    assert_eq!(disk_created.len(), 2, "disk scan created: {disk_created:?}");
+    assert!(store.exists("gameplay/entry.rs.meta"));
+    assert!(store.exists("gameplay/tagged.rs.meta"));
+    assert!(!store.exists("gameplay/util.rs.meta"));
+    assert!(!store.exists("gameplay/sub/helper.rs.meta"));
+    assert!(disk_reg.resolve_path("/gameplay/entry").is_some());
+    assert!(disk_reg.resolve_path("/gameplay/tagged").is_some());
+    assert!(disk_reg.resolve_path("/gameplay/legacy").is_some());
+    assert!(disk_reg.resolve_path("/gameplay/util").is_none());
+    assert!(disk_reg.resolve_path("/gameplay/sub/helper").is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}

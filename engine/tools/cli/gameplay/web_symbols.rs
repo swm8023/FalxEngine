@@ -1,9 +1,20 @@
 //! Only the build machine needs Rust symbol spellings. The host and its PIC
 //! modules exchange compact ordinals, scoped to one exact Web SDK.
 use crate::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasm_encoder::{EntityType, ExportSection, ImportSection, Module, RawSection};
 use wasmparser::{Parser, Payload};
+
+/// Verifies that a linked/post-bindgen Web Play host WASM exports every required
+/// symbol, returning any missing names in declaration order.
+pub(super) fn missing_exports<'a>(wasm: &[u8], required: &'a [&'a str]) -> Result<Vec<&'a str>> {
+    let present: HashSet<&str> = super::wasm_exports(wasm)?.into_iter().collect();
+    Ok(required
+        .iter()
+        .copied()
+        .filter(|sym| !present.contains(sym))
+        .collect())
+}
 
 fn bindgen_internal(name: &str) -> bool {
     [

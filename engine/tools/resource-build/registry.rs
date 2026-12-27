@@ -329,6 +329,14 @@ pub fn scan_workspace(
         } else if let Some((ext, meta_kind)) = classify_external_source(&lower) {
             let pkg = source_to_package_path(&rel_path, ext)?;
             let meta_path = format!("{rel_path}.meta");
+            if meta_kind == MetaKind::Behavior
+                && !files.contains_key(&meta_path)
+                && !std::str::from_utf8(source_bytes)
+                    .ok()
+                    .is_some_and(is_behavior_entrypoint)
+            {
+                continue;
+            }
             let meta = if let Some(meta_bytes) = files.get(&meta_path) {
                 let mut meta = AssetMeta::parse(&meta_path, meta_bytes)?;
                 if model_needs_refresh(&meta, &source_hash) {
@@ -614,6 +622,15 @@ pub fn scan_store_with_options(
         } else if let Some((ext, meta_kind)) = classify_external_source(&lower) {
             let pkg = source_to_package_path(&rel_path, ext)?;
             let meta_path = format!("{rel_path}.meta");
+            if meta_kind == MetaKind::Behavior && !store.exists(&meta_path) {
+                let source_bytes = store.read_file(&rel_path)?;
+                if !std::str::from_utf8(&source_bytes)
+                    .ok()
+                    .is_some_and(is_behavior_entrypoint)
+                {
+                    continue;
+                }
+            }
             let meta = if store.exists(&meta_path) {
                 let meta_bytes = store.read_file(&meta_path)?;
                 let mut meta = AssetMeta::parse(&meta_path, &meta_bytes)?;
@@ -986,4 +1003,244 @@ pub fn source_to_package_path(rel_path: &str, suffix: &str) -> Result<PackagePat
 
 fn is_hidden_path(path: &str) -> bool {
     path.split('/').any(|seg| seg.starts_with('.'))
+}
+
+/// Detects whether a Rust source file under `gameplay/` is a behavior entrypoint
+/// (`impl ... GameplayHost for Behavior` outside comments/strings, or an explicit
+/// `// @behavior` line comment directive). Helper modules under `gameplay/` return `false`.
+pub fn is_behavior_entrypoint(source: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Token<'a> {
+        Ident(&'a str),
+        ColonColon,
+        Punct(char),
+    }
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut tokens: Vec<Token<'_>> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment: check for explicit `// @behavior` directive.
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let start = i + 2;
+            i = start;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            let body = source[start..i].trim();
+            if body == "@behavior"
+                || body.starts_with("@behavior ")
+                || body.starts_with("@behavior\t")
+                || body.starts_with("@behavior:")
+            {
+                return true;
+            }
+            continue;
+        }
+        // Nested block comment `/* ... */`.
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // String literal `"..."`.
+        if b == b'"' {
+            i = skip_quoted_string(bytes, i + 1);
+            continue;
+        }
+        // Character literal vs lifetime `'a`.
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                i += 2;
+                if i < len {
+                    i += 1;
+                }
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(ch) = source[i + 1..].chars().next()
+                && ch != '\''
+                && ch != '\n'
+                && bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
+            {
+                i = i + 1 + ch.len_utf8() + 1;
+                continue;
+            }
+            tokens.push(Token::Punct('\''));
+            i += 1;
+            continue;
+        }
+        // Identifier or string prefix (`r#"..."#`, `br#"..."#`, `cr#"..."#`, `b"..."`, `c"..."`, `b'x'`).
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            if matches!(ident, "r" | "br" | "cr") {
+                let mut hashes = 0usize;
+                while bytes.get(i + hashes) == Some(&b'#') {
+                    hashes += 1;
+                }
+                if bytes.get(i + hashes) == Some(&b'"') {
+                    i = skip_raw_string(bytes, i + hashes + 1, hashes);
+                    continue;
+                }
+            } else if matches!(ident, "b" | "c") && bytes.get(i) == Some(&b'"') {
+                i = skip_quoted_string(bytes, i + 1);
+                continue;
+            } else if ident == "b" && bytes.get(i) == Some(&b'\'') {
+                i += 1;
+                if bytes.get(i) == Some(&b'\\') {
+                    i += 2;
+                }
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                continue;
+            }
+            tokens.push(Token::Ident(ident));
+            continue;
+        }
+        // `::` path separator.
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            tokens.push(Token::ColonColon);
+            i += 2;
+            continue;
+        }
+        if b.is_ascii() {
+            tokens.push(Token::Punct(b as char));
+            i += 1;
+        } else {
+            let ch = source[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+
+    fn skip_quoted_string(bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+            } else if bytes[i] == b'"' {
+                return i + 1;
+            } else {
+                i += 1;
+            }
+        }
+        i
+    }
+
+    fn skip_raw_string(bytes: &[u8], mut i: usize, hashes: usize) -> usize {
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                let mut matched = 0usize;
+                while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    return i + 1 + hashes;
+                }
+            }
+            i += 1;
+        }
+        i
+    }
+
+    fn skip_angle_brackets(tokens: &[Token<'_>], mut p: usize) -> usize {
+        if tokens.get(p) != Some(&Token::Punct('<')) {
+            return p;
+        }
+        let mut depth = 0usize;
+        while p < tokens.len() {
+            match tokens[p] {
+                Token::Punct('<') => depth += 1,
+                Token::Punct('>') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return p + 1;
+                    }
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        p
+    }
+
+    for idx in 0..tokens.len() {
+        if tokens[idx] != Token::Ident("impl") {
+            continue;
+        }
+        let mut p = idx + 1;
+        if tokens.get(p) == Some(&Token::Punct('<')) {
+            p = skip_angle_brackets(&tokens, p);
+        }
+        // Parse trait path before `for`.
+        let mut last_trait_ident = None;
+        while p < tokens.len() {
+            match tokens[p] {
+                Token::Ident("for") => break,
+                Token::Ident(name) => {
+                    last_trait_ident = Some(name);
+                    p += 1;
+                }
+                Token::ColonColon => p += 1,
+                Token::Punct('<') => p = skip_angle_brackets(&tokens, p),
+                _ => break,
+            }
+        }
+        if last_trait_ident != Some("GameplayHost") || tokens.get(p) != Some(&Token::Ident("for")) {
+            continue;
+        }
+        p += 1;
+        // Parse target type path (`Behavior`, `self::Behavior`, `crate::...::Behavior`).
+        let mut last_type_ident = None;
+        while p < tokens.len() {
+            match tokens[p] {
+                Token::Ident("where") => break,
+                Token::Ident(name) => {
+                    last_type_ident = Some(name);
+                    p += 1;
+                }
+                Token::ColonColon => p += 1,
+                _ => break,
+            }
+        }
+        if last_type_ident == Some("Behavior")
+            && matches!(
+                tokens.get(p),
+                Some(Token::Punct('{') | Token::Punct('<') | Token::Ident("where"))
+            )
+        {
+            return true;
+        }
+    }
+    false
 }

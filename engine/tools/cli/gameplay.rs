@@ -3,7 +3,7 @@ use crate::{Result, web_build::cargo_target_dir};
 use falx_build::{registry::AssetRegistry, store::WorkspaceStore};
 use falx_runtime::{
     fileloader::uid::ResourceKind,
-    foundation::binary::{hex_encode, sha256},
+    foundation::binary::hex_encode,
 };
 use std::{
     fs,
@@ -14,6 +14,158 @@ use std::{
 mod web_symbols;
 
 pub(crate) const WASM: &str = "wasm32-unknown-unknown";
+
+/// Standard `f32`/`f64` `libm` and `compiler_builtins` symbols forced into both
+/// `falx-editor` and `falx-web` Play hosts so PIC gameplay side modules never hit
+/// host-dependent `unavailable exports` errors regardless of which math or `i128`
+/// routines the host itself happened to reference.
+pub(crate) const WEB_PLAY_FORCED_EXPORTS: &[&str] = &[
+    // f32 libm
+    "acosf",
+    "acoshf",
+    "asinf",
+    "asinhf",
+    "atanf",
+    "atan2f",
+    "cbrtf",
+    "ceilf",
+    "copysignf",
+    "cosf",
+    "coshf",
+    "erff",
+    "erfcf",
+    "expf",
+    "exp2f",
+    "expm1f",
+    "fabsf",
+    "fdimf",
+    "floorf",
+    "fmaf",
+    "fmaxf",
+    "fmaximumf",
+    "fmaximum_numf",
+    "fminf",
+    "fminimumf",
+    "fminimum_numf",
+    "fmodf",
+    "hypotf",
+    "ldexpf",
+    "lgammaf_r",
+    "logf",
+    "log10f",
+    "log1pf",
+    "log2f",
+    "powf",
+    "rintf",
+    "roundf",
+    "roundevenf",
+    "sinf",
+    "sinhf",
+    "sqrtf",
+    "tanf",
+    "tanhf",
+    "tgammaf",
+    "truncf",
+    // f64 libm
+    "acos",
+    "acosh",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "cbrt",
+    "ceil",
+    "copysign",
+    "cos",
+    "cosh",
+    "erf",
+    "erfc",
+    "exp",
+    "exp2",
+    "expm1",
+    "fabs",
+    "fdim",
+    "floor",
+    "fma",
+    "fmax",
+    "fmaximum",
+    "fmaximum_num",
+    "fmin",
+    "fminimum",
+    "fminimum_num",
+    "fmod",
+    "hypot",
+    "ldexp",
+    "lgamma_r",
+    "log",
+    "log10",
+    "log1p",
+    "log2",
+    "pow",
+    "rint",
+    "round",
+    "roundeven",
+    "sin",
+    "sinh",
+    "sqrt",
+    "tan",
+    "tanh",
+    "tgamma",
+    "trunc",
+    // i128 & integer/float compiler_builtins
+    "__ashlti3",
+    "__ashrti3",
+    "__lshrti3",
+    "__clzti2",
+    "__ctzti2",
+    "__ffsti2",
+    "__popcountti2",
+    "__parityti2",
+    "__cmpti2",
+    "__ucmpti2",
+    "__negti2",
+    "__multi3",
+    "__muloti4",
+    "__divti3",
+    "__udivti3",
+    "__modti3",
+    "__umodti3",
+    "__divmodti4",
+    "__udivmodti4",
+    "__rust_i128_add",
+    "__rust_i128_addo",
+    "__rust_i128_sub",
+    "__rust_i128_subo",
+    "__rust_i128_mulo",
+    "__rust_u128_add",
+    "__rust_u128_addo",
+    "__rust_u128_sub",
+    "__rust_u128_subo",
+    "__rust_u128_mulo",
+    "__floattisf",
+    "__floattidf",
+    "__floatuntisf",
+    "__floatuntidf",
+    "__fixsfti",
+    "__fixdfti",
+    "__fixunssfti",
+    "__fixunsdfti",
+    "__powisf2",
+    "__powidf2",
+    // Memory / string builtins
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "bcmp",
+    "strlen",
+];
+
+fn is_gameplay_snapshot_file(path: &str) -> bool {
+    path.starts_with("gameplay/")
+        && !path.ends_with(".meta")
+        && !path.split('/').any(|seg| seg.starts_with('.'))
+}
 
 /// Use an immutable source directory, including when exporting from an archive.
 pub fn source(
@@ -34,20 +186,59 @@ pub fn source(
         let text = String::from_utf8(store.read_file(&asset.source_file)?)?;
         falx_runtime::gameplay::properties::schema(&text)?;
         falx_runtime::filesystem::validate_path(&asset.source_file)?;
-        modules.push((name, asset.source_file.as_str(), text));
+        modules.push((name, asset.source_file.as_str()));
     }
     if modules.is_empty() {
         return Ok(None);
     }
     modules.sort();
-    let hash = hex_encode(&sha256(&serde_json::to_vec(&modules)?));
+
+    let mut gameplay_paths: Vec<String> = store
+        .list_files()?
+        .into_iter()
+        .filter(|p| is_gameplay_snapshot_file(p))
+        .collect();
+    for (_, file) in &modules {
+        if !gameplay_paths.iter().any(|p| p == file) {
+            gameplay_paths.push((*file).to_owned());
+        }
+    }
+    gameplay_paths.sort();
+    gameplay_paths.dedup();
+
+    let mut mirrored_files = Vec::with_capacity(gameplay_paths.len());
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"falx-gameplay-snapshot-v2\0");
+    for (name, file) in &modules {
+        digest.update(b"B");
+        digest.update(&(name.len() as u64).to_le_bytes());
+        digest.update(name.as_bytes());
+        digest.update(&(file.len() as u64).to_le_bytes());
+        digest.update(file.as_bytes());
+    }
+    for rel in gameplay_paths {
+        falx_runtime::filesystem::validate_path(&rel)?;
+        let bytes = store.read_file(&rel)?;
+        digest.update(b"F");
+        digest.update(&(rel.len() as u64).to_le_bytes());
+        digest.update(rel.as_bytes());
+        digest.update(&(bytes.len() as u64).to_le_bytes());
+        digest.update(&bytes);
+        mirrored_files.push((rel, bytes));
+    }
+
+    let hash = hex_encode(digest.finish().as_ref());
     let dir = cargo_target_dir(root).join("gameplay").join(hash);
     fs::create_dir_all(&dir)?;
+    for (rel, bytes) in &mirrored_files {
+        write_changed(&dir.join(rel), bytes)?;
+    }
+
     let mut code = String::new();
     let mut cases = String::new();
-    // Keep project-relative paths in rustc diagnostics, including nested folders.
-    for (i, (name, file, text)) in modules.iter().enumerate() {
-        write_changed(&dir.join(file), text.as_bytes())?;
+    // Keep project-relative paths in rustc diagnostics, including nested folders,
+    // and only mount registered behavior entrypoints into the factory table.
+    for (i, (name, file)) in modules.iter().enumerate() {
         code.push_str(&format!("#[path={file:?}] mod behavior_{i};\n"));
         cases.push_str(&format!(
             "{name:?} => Some(Box::new(behavior_{i}::Behavior::default())),\n"
@@ -177,7 +368,7 @@ fn web_id(wasm: &[u8], symbols: &[String]) -> String {
     // A symbol can change without changing its ordinal or the compact bytes.
     // Include the private mapping so an old side module cannot bind by accident.
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    digest.update(b"falx-play-v4\0");
+    digest.update(b"falx-play-v5\0");
     digest.update(wasm);
     for symbol in symbols {
         digest.update(&[0]);
@@ -189,10 +380,10 @@ fn hash_bytes(bytes: &[u8]) -> String {
     hex_encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 fn sdk_path(root: &Path, package: &str) -> PathBuf {
-    // Older SDKs predate compact Play symbols.
+    // Older SDKs predate compact Play symbols and symmetric forced builtin exports.
     cargo_target_dir(root)
         .join("gameplay")
-        .join(format!("{package}.v4.json"))
+        .join(format!("{package}.v5.json"))
 }
 fn compiler() -> Result<String> {
     Ok(String::from_utf8(run(Command::new("rustc").arg("-vV"))?)?)
@@ -243,9 +434,10 @@ pub fn web_host(
         "-Clink-arg=--growable-table",
         "-Clink-arg=--export=__stack_pointer",
         "-Clink-arg=--export-all",
-        // A PIC gameplay module can need i128 shifts even when the host does not.
-        "-Clink-arg=--export=__ashlti3",
     ]);
+    for sym in WEB_PLAY_FORCED_EXPORTS {
+        cmd.arg(format!("-Clink-arg=--export={sym}"));
+    }
     let messages = run(&mut cmd)?;
     let input = target
         .join(WASM)
@@ -296,6 +488,14 @@ pub fn web_host(
         .web(true)?
         .generate(out)?;
     let wasm = fs::read(out.join(format!("{name}_bg.wasm")))?;
+    let missing = web_symbols::missing_exports(&wasm, WEB_PLAY_FORCED_EXPORTS)?;
+    if !missing.is_empty() {
+        return Err(format!(
+            "{package} Play host missing required builtin exports: {}",
+            missing.join(", ")
+        )
+        .into());
+    }
     for payload in wasmparser::Parser::new(0).parse_all(&wasm) {
         if let wasmparser::Payload::ImportSection(imports) = payload? {
             for import in imports.into_imports() {
@@ -433,4 +633,148 @@ pub fn falx_gameplay_factory(name:&str)->Option<Box<dyn falx_runtime::gameplay::
     bytes.extend_from_slice(sdk.id.as_bytes());
     write_changed(&wasm, &bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use falx_build::{registry::scan_store, store::DiskWorkspaceStore};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn source_mirrors_all_gameplay_files_hashes_changes_and_only_registers_behaviors() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let proj = std::env::temp_dir().join(format!(
+            "falx-gameplay-mirror-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(proj.join("gameplay/sub")).unwrap();
+        fs::write(
+            proj.join("gameplay/entry.rs"),
+            r#"
+mod util;
+mod sub;
+const CONFIG_JSON: &str = include_str!("data.json");
+const BLOB_BYTES: &[u8] = include_bytes!("blob.bin");
+#[derive(Default)]
+pub struct Behavior;
+impl falx_runtime::gameplay::GameplayHost for Behavior {
+    fn on_start(&mut self, _ctx: &mut falx_runtime::gameplay::GameplayContext) {
+        let _ = (util::scale(2.0), sub::bias(), CONFIG_JSON.len(), BLOB_BYTES.len());
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("gameplay/util.rs"),
+            "pub fn scale(x: f32) -> f32 { x * 2.0 }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("gameplay/sub/mod.rs"),
+            "pub fn bias() -> f32 { 0.5 }\n",
+        )
+        .unwrap();
+        fs::write(proj.join("gameplay/data.json"), br#"{"v":1}"#).unwrap();
+        fs::write(proj.join("gameplay/blob.bin"), [1u8, 2, 3, 4]).unwrap();
+        fs::write(proj.join("gameplay/.hidden.txt"), b"ignore me").unwrap();
+
+        let store = DiskWorkspaceStore::new(&proj).unwrap();
+        let (registry, _) = scan_store(&store).unwrap();
+        let ws_root = crate::workspace_root();
+        let project_rs_1 = source(&ws_root, &store, &registry)
+            .unwrap()
+            .expect("behavior snapshot generated");
+        let snap_dir_1 = project_rs_1.parent().unwrap().to_path_buf();
+
+        assert!(snap_dir_1.join("gameplay/entry.rs").is_file());
+        assert!(snap_dir_1.join("gameplay/util.rs").is_file());
+        assert!(snap_dir_1.join("gameplay/sub/mod.rs").is_file());
+        assert!(snap_dir_1.join("gameplay/data.json").is_file());
+        assert!(snap_dir_1.join("gameplay/blob.bin").is_file());
+        assert!(!snap_dir_1.join("gameplay/.hidden.txt").exists());
+        assert!(!snap_dir_1.join("gameplay/entry.rs.meta").exists());
+
+        let generated = fs::read_to_string(&project_rs_1).unwrap();
+        assert!(generated.contains("gameplay/entry.rs"), "{generated}");
+        assert!(!generated.contains("gameplay/util.rs"), "{generated}");
+        assert!(!generated.contains("gameplay/sub/mod.rs"), "{generated}");
+
+        // Mutating a helper .rs file must change the snapshot directory hash.
+        fs::write(
+            proj.join("gameplay/util.rs"),
+            "pub fn scale(x: f32) -> f32 { x * 3.0 }\n",
+        )
+        .unwrap();
+        let project_rs_2 = source(&ws_root, &store, &registry).unwrap().unwrap();
+        assert_ne!(
+            project_rs_2.parent().unwrap(),
+            snap_dir_1.as_path(),
+            "modifying helper .rs must invalidate gameplay snapshot hash"
+        );
+
+        // Mutating an include_str! data file must also change the snapshot hash.
+        fs::write(proj.join("gameplay/data.json"), br#"{"v":2}"#).unwrap();
+        let project_rs_3 = source(&ws_root, &store, &registry).unwrap().unwrap();
+        assert_ne!(
+            project_rs_3.parent().unwrap(),
+            project_rs_2.parent().unwrap(),
+            "modifying data file under gameplay/ must invalidate gameplay snapshot hash"
+        );
+
+        let _ = fs::remove_dir_all(&snap_dir_1);
+        let _ = fs::remove_dir_all(project_rs_2.parent().unwrap());
+        let _ = fs::remove_dir_all(project_rs_3.parent().unwrap());
+        let _ = fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn web_play_forced_exports_cover_required_libm_and_builtins() {
+        let unique: BTreeSet<&str> = WEB_PLAY_FORCED_EXPORTS.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            WEB_PLAY_FORCED_EXPORTS.len(),
+            "WEB_PLAY_FORCED_EXPORTS must not contain duplicate entries"
+        );
+        for required in [
+            "expf",
+            "powf",
+            "asinf",
+            "atanf",
+            "atan2f",
+            "log2f",
+            "cbrtf",
+            "sinf",
+            "cosf",
+            "tanf",
+            "exp",
+            "pow",
+            "asin",
+            "atan",
+            "atan2",
+            "log2",
+            "cbrt",
+            "__ashlti3",
+            "__ashrti3",
+            "__lshrti3",
+            "__multi3",
+            "__udivti3",
+            "__floattisf",
+            "__fixsfti",
+            "memcpy",
+            "memmove",
+            "memset",
+            "memcmp",
+            "bcmp",
+        ] {
+            assert!(
+                unique.contains(required),
+                "missing required Web Play forced export: {required}"
+            );
+        }
+    }
 }

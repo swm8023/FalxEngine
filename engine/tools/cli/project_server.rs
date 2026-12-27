@@ -192,10 +192,26 @@ impl ProjectServer {
             let digest = sha256(&serde_json::to_vec(&(rec, meta))?);
             versions.insert(rec.uid, hex_encode(&digest[..16]));
         }
+        let mut gameplay_files: Vec<(String, Option<String>)> = store
+            .list_files()?
+            .into_iter()
+            .filter(|p| {
+                p.starts_with("gameplay/")
+                    && !p.ends_with(".meta")
+                    && !p.split('/').any(|seg| seg.starts_with('.'))
+            })
+            .map(|p| {
+                let hash = store.file_hash_prefix(&p).ok();
+                (p, hash)
+            })
+            .collect();
+        gameplay_files.sort();
         let revision = hex_encode(&sha256(&serde_json::to_vec(&(
             &manifest,
             &settings,
             &versions,
+            &gameplay_files,
+            store.read_file("settings/window.toml").ok(),
             store.read_file(TEXTURE_SETTINGS_PATH).ok(),
             store.read_file("settings/views.json").ok(),
             store.read_file("cameras.json").ok(),
