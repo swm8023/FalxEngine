@@ -1,6 +1,8 @@
 //! Projective views for mirrors and lenses. Render visible apertures once in
 //! linear radiance onto RenderGraph transient textures so unused captures are culled
 //! and their depth buffers become Memoryless automatically.
+#[cfg(test)]
+mod mirror_tests;
 pub mod optics;
 
 use crate::foundation::Result;
@@ -17,6 +19,7 @@ use crate::render::pbr::PbrPass;
 use crate::render::scene_draw::{
     CullFrustum, CullViewDesc, CullViewId, CullViewKind, RendererListFilter,
 };
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
@@ -76,7 +79,8 @@ fn reflection(p: Vec4) -> Mat4 {
     Mat4::IDENTITY - Mat4::from_cols(v * p.x, v * p.y, v * p.z, v * p.w)
 }
 
-fn footprint(local: Vec4, mvp: Mat4, lo: [f32; 3], hi: [f32; 3]) -> Option<(Vec2, Vec2)> {
+// Keep the lens aperture and its dispersion guard independent of mirror cropping.
+fn lens_footprint(local: Vec4, mvp: Mat4, lo: [f32; 3], hi: [f32; 3]) -> Option<(Vec2, Vec2)> {
     let corners: [Vec4; 8] = std::array::from_fn(|i| {
         Vec4::new(
             if i & 1 == 0 { lo[0] } else { hi[0] },
@@ -124,6 +128,121 @@ fn footprint(local: Vec4, mvp: Mat4, lo: [f32; 3], hi: [f32; 3]) -> Option<(Vec2
     min.cmplt(max).all().then_some((min, max))
 }
 
+// A plane cuts a box in at most six vertices. Each half-space can add one.
+type Polygon = SmallVec<[Vec4; 12]>;
+
+fn clip_polygon(polygon: &mut Polygon, plane: Vec4) {
+    let Some(mut a) = polygon.last().copied() else {
+        return;
+    };
+    let mut da = plane.dot(a);
+    let mut clipped = Polygon::new();
+    for &b in polygon.iter() {
+        let db = plane.dot(b);
+        if (da < 0. && db > 0.) || (da > 0. && db < 0.) {
+            clipped.push(a.lerp(b, da / (da - db)));
+        }
+        if db >= 0. {
+            clipped.push(b);
+        }
+        a = b;
+        da = db;
+    }
+    *polygon = clipped;
+}
+
+fn footprint(local: Vec4, mvp: Mat4, lo: [f32; 3], hi: [f32; 3]) -> Option<(Vec2, Vec2)> {
+    // Parameterize the plane along its strongest normal component. The four
+    // corners stay in winding order even for a flat or negatively scaled mesh.
+    let axis = local.truncate().abs().max_position();
+    let u = (axis + 1) % 3;
+    let v = (axis + 2) % 3;
+    let mut polygon = Polygon::new();
+    for (x, y) in [
+        (lo[u], lo[v]),
+        (hi[u], lo[v]),
+        (hi[u], hi[v]),
+        (lo[u], hi[v]),
+    ] {
+        let mut p = Vec4::W;
+        p[u] = x;
+        p[v] = y;
+        p[axis] = -local.dot(p) / local[axis];
+        polygon.push(p);
+    }
+    // Match the existing plane/mesh tolerance, including zero-thickness bounds.
+    let mut n = Vec4::ZERO;
+    n[axis] = local[axis].abs();
+    clip_polygon(&mut polygon, n + Vec4::W * (0.002 - n[axis] * lo[axis]));
+    clip_polygon(&mut polygon, -n + Vec4::W * (0.002 + n[axis] * hi[axis]));
+    for p in &mut polygon {
+        *p = mvp * *p;
+    }
+    // Clip in homogeneous space *before* taking extrema. At grazing angles,
+    // vertices below the screen can project many screen widths to either side.
+    let w = Vec4::W;
+    for plane in [
+        Vec4::Z,
+        w - Vec4::Z,
+        w + Vec4::X,
+        w - Vec4::X,
+        w + Vec4::Y,
+        w - Vec4::Y,
+    ] {
+        clip_polygon(&mut polygon, plane);
+    }
+    let mut min = Vec2::ONE;
+    let mut max = Vec2::ZERO;
+    for p in polygon {
+        let uv = Vec2::new(p.x, p.y) * (0.5 / p.w) + Vec2::splat(0.5);
+        min = min.min(uv);
+        max = max.max(uv);
+    }
+    min = min.max(Vec2::ZERO);
+    max = max.min(Vec2::ONE);
+    min.cmplt(max).all().then_some((min, max))
+}
+
+fn viewport(pixels: Vec2, start: Vec2, span: Vec2) -> (Vec4, [u32; 2]) {
+    let resolution = span.min(pixels).max(Vec2::ONE);
+    let scale = pixels / span;
+    let shift = -start / span;
+    (
+        Vec4::new(scale.x, scale.y, shift.x, shift.y),
+        [resolution.x as u32, resolution.y as u32],
+    )
+}
+
+fn mirror_viewport(pixels: Vec2, min: Vec2, max: Vec2) -> (Vec4, [u32; 2]) {
+    let extent = (max - min) * pixels;
+    // sample_plane_tex limits its cone to 0.117 of each primary axis. Include
+    // a bilinear/jitter margin and retain the existing normal distortion guard.
+    let guard = Vec2::splat(0.14 * pixels.y);
+    let filter = guard.max(pixels * 0.117 + Vec2::splat(2.));
+    // Quantize the extent once. Snapping both ends independently resizes the
+    // transient targets under a pure pan. Leave one pixel per side for rounding
+    // the origin to a 2x2 derivative quad.
+    // Opposite rounding of the two projected edges can move a constant extent
+    // just above an exact bucket boundary. Allow a few ulps of the primary size.
+    let stable_extent = extent - pixels * (4. * f32::EPSILON);
+    let desired = ((stable_extent + filter * 2. + Vec2::splat(2.)) / 64.).ceil() * 64.;
+    // On saturated axes retain the original overscan budget: increasing it
+    // while the target is capped would reduce mirror sampling density.
+    let overscan = ((stable_extent + guard * 2.) / 64.).ceil() * 64.;
+    let span = desired.min(pixels.max(overscan));
+    // The roughness pattern is seeded in capture texels. Prefer the coarsest
+    // stable origin that fits inside the padding left by size quantization.
+    let center = ((min + max) * pixels - span) * 0.5;
+    let margin = Vec2::select(span.cmplt(desired), guard, filter);
+    let slack = (span - extent) * 0.5 - margin;
+    let mut start = (center * 0.5).round() * 2.;
+    for grid in [4., 8., 16., 32., 64.] {
+        let snapped = (center / grid).round() * grid;
+        start = Vec2::select((snapped - center).abs().cmple(slack), snapped, start);
+    }
+    viewport(pixels, start, span)
+}
+
 fn crop(t: Vec4) -> Mat4 {
     Mat4::from_cols(
         Vec4::X * t.x,
@@ -155,8 +274,9 @@ pub fn prepare_captures(
         raster_vp
     };
     let mut regions: Vec<(Vec4, Vec2, Vec2)> = Vec::new();
-    let visible_set: Option<HashSet<u32>> =
-        primary_visible.map(|ids| ids.iter().copied().collect());
+    let visible_set: Option<HashSet<u32>> = primary_visible
+        .filter(|_| !lenses.is_empty())
+        .map(|ids| ids.iter().copied().collect());
 
     let mut inspect_mirror = |obj: &crate::render::pbr::PbrDrawItem| {
         let Some(local) = obj.reflection_plane.map(Vec4::from_array) else {
@@ -171,7 +291,8 @@ pub fn prepare_captures(
         let Some((_, mesh)) = pass.assets.get_mesh(obj.mesh) else {
             return;
         };
-        let Some((min, max)) = footprint(local, mirror_vp * obj.model, mesh.aabb_min, mesh.aabb_max)
+        let Some((min, max)) =
+            footprint(local, mirror_vp * obj.model, mesh.aabb_min, mesh.aabb_max)
         else {
             return;
         };
@@ -200,20 +321,8 @@ pub fn prepare_captures(
 
     let pixels = Vec2::new(size[0] as f32, size[1] as f32);
     let forward = (Vec3::from_array(pass.camera.look_at) - eye.truncate()).normalize_or_zero();
-    let viewport = |min: Vec2, max: Vec2, guard: Vec2| -> (Vec4, [u32; 2]) {
-        let start = ((min * pixels - guard) / 64.).floor() * 64.;
-        let end = ((max * pixels + guard) / 64.).ceil() * 64.;
-        let span = end - start;
-        let resolution = [
-            size[0].min(span.x.max(1.) as u32),
-            size[1].min(span.y.max(1.) as u32),
-        ];
-        let scale = pixels / span;
-        let shift = -start / span;
-        (Vec4::new(scale.x, scale.y, shift.x, shift.y), resolution)
-    };
     for (plane, min, max) in regions {
-        let (transform, resolution) = viewport(min, max, Vec2::splat(0.14 * pixels.y));
+        let (transform, resolution) = mirror_viewport(pixels, min, max);
         let reflected = reflection(plane);
         result.views.push(View {
             plane,
@@ -238,9 +347,12 @@ pub fn prepare_captures(
         {
             continue;
         }
-        let Some((min, max)) =
-            footprint(lens.local_plane(), raster_vp * lens.model, lens.min, lens.max)
-        else {
+        let Some((min, max)) = lens_footprint(
+            lens.local_plane(),
+            raster_vp * lens.model,
+            lens.min,
+            lens.max,
+        ) else {
             continue;
         };
         let Some(image) = lens.projection(raster_vp, eye.truncate(), pass.camera.far) else {
@@ -249,7 +361,9 @@ pub fn prepare_captures(
         let index = result.views.len();
         result.lenses.insert(lens.slot, index);
         let guard = (max - min) * pixels * 0.075 + Vec2::splat(4.);
-        let (transform, resolution) = viewport(min, max, guard);
+        let start = ((min * pixels - guard) / 64.).floor() * 64.;
+        let end = ((max * pixels + guard) / 64.).ceil() * 64.;
+        let (transform, resolution) = viewport(pixels, start, end - start);
         let upright = Mat4::from_scale(Vec3::new(1., -1., 1.)) * crop(transform);
         result.views.push(View {
             plane: image.plane,
