@@ -1,4 +1,4 @@
-use crate::ibl::cook_hdri_to_ibl;
+use crate::ibl::{cook_hdri_to_ibl, irradiance_path};
 use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
 use crate::import_texture::cook_texture_with_settings;
 use crate::material_v2::MaterialInheritanceGraph;
@@ -12,7 +12,7 @@ use crate::store::WorkspaceStore;
 use falx_runtime::fileloader::cooked::{FCOOK_ZSTD_MAGIC, is_zstd_fcook};
 use falx_runtime::{
     fileloader::{
-        cooked::{BehaviorAsset, CookedAsset, FontAsset, TextureAsset},
+        cooked::{BehaviorAsset, CookedAsset, FontAsset, IrradianceVolume, TextureAsset},
         material_v2::{MaterialRenderState, ResolvedMaterialV2},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
@@ -178,9 +178,24 @@ pub fn cook_record_uncached(
     } else {
         TextureSettings::default()
     };
-    cook_record_with_bytes(record, &src_bytes, platform, &settings, &|p| {
-        store.read_file(p)
-    })
+    cook_record_with_bytes(
+        record,
+        &src_bytes,
+        platform,
+        &settings,
+        &|p| store.read_file(p),
+        &|path| {
+            if !store.exists(path) {
+                return Ok(None);
+            }
+            if store.file_len(path)? > IrradianceVolume::MAX_BYTES as u64 {
+                return Err(Error(format!("{path}: irradiance volume exceeds size limit")));
+            }
+            IrradianceVolume::decode(&store.read_file(path)?)
+                .map(Some)
+                .map_err(|e| Error(format!("{path}: {e}")))
+        },
+    )
 }
 
 /// A missing slot on a multi-part mesh is positional. Giving every unknown
@@ -199,6 +214,7 @@ fn cook_record_with_bytes(
     platform: CookPlatform,
     settings: &TextureSettings,
     read_rel: &dyn Fn(&str) -> Result<Vec<u8>>,
+    read_volume: &dyn Fn(&str) -> Result<Option<IrradianceVolume>>,
 ) -> Result<CookedAsset> {
     if record.meta_file.is_none() {
         return match record.kind {
@@ -239,7 +255,9 @@ fn cook_record_with_bytes(
         }
         MetaKind::Hdri => {
             let hdri_meta = meta.hdri.clone().unwrap_or_default();
-            let ibl = cook_hdri_to_ibl(src_bytes, &hdri_meta)?;
+            let volume = read_volume(&irradiance_path(&record.source_file))?;
+            let mut ibl = cook_hdri_to_ibl(src_bytes, &hdri_meta)?;
+            ibl.irradiance_volume = volume;
             Ok(CookedAsset::Ibl(ibl))
         }
         MetaKind::Behavior => {
@@ -761,6 +779,12 @@ impl<'a> LazyCooker<'a> {
                     .cloned()
                     .ok_or_else(|| Error(format!("missing workspace file {p}")))
             },
+            &|path| {
+                self.files.get(path)
+                    .map(|bytes| IrradianceVolume::decode(bytes))
+                    .transpose()
+                    .map_err(|e| Error(format!("{path}: {e}")))
+            },
         )
     }
 }
@@ -889,6 +913,71 @@ mod tests {
     use falx_runtime::fileloader::cooked::CookedPixelFormat;
     use std::fs;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn irradiance_companion_invalidates_both_cookers_without_changing_ibl_uid() {
+        use crate::registry::scan_workspace;
+        use crate::store::MemoryWorkspaceStore;
+        use falx_runtime::foundation::binary::Writer;
+
+        const VOLUME: &str = "assets/env/sky.hdr.irradiance.bin";
+        let uid = AssetUid::deterministic("test", "sky");
+        let mut meta = AssetMeta::new_hdri(uid);
+        meta.hdri = Some(crate::meta::HdriMeta {
+            skybox_size: 16,
+            irradiance_size: 8,
+            prefilter_size: 16,
+            brdf_lut_size: 16,
+        });
+        let mut files = BTreeMap::from([
+            ("assets/env/sky.hdr".into(), crate::ibl::generate_studio_hdr(8, 4)),
+            ("assets/env/sky.hdr.meta".into(), meta.to_toml_bytes().unwrap()),
+        ]);
+        let store = MemoryWorkspaceStore::from_files(files.clone());
+        let mut previous = None;
+        for red in [None, Some(0.25), Some(0.75), None] {
+            if let Some(r) = red {
+                let mut sidecar = Writer::default();
+                sidecar.bytes(b"FLXIRR01");
+                for f in [0., 0., 0., 1., 1., 1., 1., 0.5, 2., 2., 2., 0.1] {
+                    sidecar.f32(f);
+                }
+                for _ in 0..8 * 6 {
+                    for f in [r, 0.2, 0.1, 2.] {
+                        sidecar.f32(f);
+                    }
+                }
+                store.write_file_atomic(VOLUME, &sidecar.0).unwrap();
+                files.insert(VOLUME.into(), sidecar.0);
+            } else if files.remove(VOLUME).is_some() {
+                store.remove_file(VOLUME).unwrap();
+            }
+            let (registry, created) = scan_workspace(&mut files).unwrap();
+            assert!(created.is_empty());
+            let (disk_registry, created) = scan_store(&store).unwrap();
+            assert!(created.is_empty());
+            let record = registry.get(uid).unwrap();
+            assert_eq!(disk_registry.get(uid), Some(record));
+            assert_ne!(previous.as_ref(), Some(&record.source_hash));
+            previous = Some(record.source_hash.clone());
+            let mut cached = LazyCooker::new(&mut files, &registry);
+            let mut disk = DiskCooker::new(&store, &disk_registry);
+            let ibl = cached.cook_uid(uid, CookPlatform::Web).unwrap();
+            let ibl_disk = disk.cook_uid(uid, CookPlatform::Web).unwrap();
+            assert_eq!((cached.stats.cache_misses, disk.stats.cache_misses), (1, 1));
+            assert_eq!(ibl.encode().unwrap(), ibl_disk.encode().unwrap());
+            let CookedAsset::Ibl(ibl) = ibl else { panic!("expected IBL") };
+            assert_eq!(ibl.irradiance_volume.map(|v| {
+                f32::from_le_bytes(v.gpu_bytes()[48..52].try_into().unwrap())
+            }), red);
+            disk.cook_uid(uid, CookPlatform::Web).unwrap();
+            assert_eq!(disk.stats.cache_hits, 1);
+        }
+        store.write_file_atomic(VOLUME, b"broken").unwrap();
+        let (registry, _) = scan_store(&store).unwrap();
+        let error = DiskCooker::new(&store, &registry).cook_uid(uid, CookPlatform::Web).unwrap_err();
+        assert!(error.0.contains(VOLUME));
+    }
 
     #[test]
     fn anonymous_mesh_ranges_stay_positional_while_known_slots_share_overrides() {

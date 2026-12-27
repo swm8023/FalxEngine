@@ -298,7 +298,7 @@ fn pausing_a_feature_invalidates_only_its_own_history() {
 }
 
 // Minimal reflected subset. Real shader layouts are verified by falx-shader-build.
-fn deferred_library() -> ShaderLibraryV2 {
+pub(super) fn deferred_library() -> ShaderLibraryV2 {
     let mut lib = storage_shader_library();
     let mk_b = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
         group,
@@ -386,6 +386,7 @@ fn deferred_library() -> ShaderLibraryV2 {
                 mk_b(0, 19, "plane1", BindingKind::Texture2D),
                 mk_b(0, 20, "plane2", BindingKind::Texture2D),
                 mk_b(0, 21, "plane3", BindingKind::Texture2D),
+                mk_b(0, 22, "irradiance_volume", ro_storage),
             ],
             stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
             capabilities: ShaderCapabilities::default(),

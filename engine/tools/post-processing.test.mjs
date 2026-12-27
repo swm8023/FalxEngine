@@ -606,6 +606,13 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
       assert.ok(Number.isFinite(v), k + " must be finite: " + v);
     }
 
+    await t.test("irradiance volume replaces ambient, keeps direct light and yields to lightmaps", () => {
+      assert.ok(r.probeOn > r.ambientOnly * 3);
+      assert.ok(Math.abs(r.probeOn - r.probeNoAmbient) < .001);
+      assert.ok(r.probeDirect > r.probeOn + .05);
+      assert.ok(Math.abs((r.probeDirect - r.probeOn) - (r.ambientDirect - r.ambientOnly)) < .002);
+      assert.ok(r.bakedWithoutProbe > 0 && Math.abs(r.bakedWithProbe - r.bakedWithoutProbe) < .001);
+    });
     await t.test("base IBL specular separates aligned vs blocked bent normal at equal scalar AO", () => {
       assert.ok(r.iblOpen > 0.05, "open IBL specular should be visible: " + r.iblOpen);
       assert.ok(r.iblOpen > r.iblBlocked * 3.0, `iblOpen=${r.iblOpen} should far exceed iblBlocked=${r.iblBlocked}`);
@@ -771,7 +778,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const blackCube = texCube([0, 0, 0, 1]);
   const brightCube = texCube([4, 4, 4, 1]);
   const dummyDepth = depthTex();
-  const emptyTiles = device.createBuffer({ size: 8, usage: GPUBufferUsage.STORAGE });
+  const emptyTiles = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
   const target = device.createTexture({
     size: [size, size], format,
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
@@ -847,7 +854,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const vp = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.5, 1];
   const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
-  async function renderCenter({ variantKey = "base", view = {}, material = {}, object = {}, textures = {} }) {
+  async function renderCenter({ variantKey = "base", view = {}, material = {}, object = {}, textures = {}, volume = emptyTiles }) {
     const variant = variants[variantKey];
     const pipeline = pipelines.get(variantKey);
     const bindingOf = name => variant.bindings.find(b => b.name === name);
@@ -925,6 +932,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
       if (name === "material_heap" || name === "materials") return { binding, resource: { buffer: matBuf } };
       if (name === "objects") return { binding, resource: { buffer: objBuf } };
       if (name === "light_tiles") return { binding, resource: { buffer: emptyTiles } };
+      if (name === "irradiance_volume") return { binding, resource: { buffer: volume } };
       if (name === "shadow_sampler") return { binding, resource: shadowSampler };
       if (name === "sampler_linear_clamp") return { binding, resource: clampSampler };
       if (name === "sampler_point_clamp") return { binding, resource: pointSampler };
@@ -1060,6 +1068,22 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
     env_params: [0, 1, 0, 0],
   };
   const matteWhite = { base_color: [1, 1, 1, 1], roughness: 0.8 };
+  // Centre of a 2x2x2 volume on a +Z facing white surface. The ambient
+  // contribution must disappear, while a live light still adds the same energy.
+  const grid = [-.5, -.5, -.5, 1, 1, 1, 1, .2, 2, 2, 2, 0];
+  for (let i = 0; i < 8 * 6; ++i) grid.push(i % 6 === 4 ? .8 : .03, 0, 0, 2);
+  const volume = device.createBuffer({ size: grid.length * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  queue.writeBuffer(volume, 0, new Float32Array(grid));
+  const indirect = { env_params: [0, 1, 0, 0], ibl_ambient: [.2, .2, .2, 0] };
+  const withLamp = { ...indirect, light_color: [1, 1, 1, 0] };
+  const ambientOnly = await renderCenter({ material: matteWhite, view: indirect });
+  const probeOn = await renderCenter({ material: matteWhite, view: indirect, volume });
+  const probeNoAmbient = await renderCenter({ material: matteWhite, view: { env_params: [0, 1, 0, 0] }, volume });
+  const ambientDirect = await renderCenter({ material: matteWhite, view: withLamp });
+  const probeDirect = await renderCenter({ material: matteWhite, view: withLamp, volume });
+  const baked = { material: matteWhite, view: indirect, object: bakedObj, textures: { lightmap: tex2d([.5, .5, .5, 1]) } };
+  const bakedWithoutProbe = await renderCenter(baked);
+  const bakedWithProbe = await renderCenter({ ...baked, volume });
   const sunLit = await renderCenter({ view: sunView, material: matteWhite, textures: { shadow_map: openShadow } });
   const sunShadowed = await renderCenter({ view: sunView, material: matteWhite, textures: { shadow_map: wallShadow } });
 
@@ -1117,6 +1141,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   device.destroy();
   if (error) throw Error(error.message);
   return {
+    ambientOnly, probeOn, probeNoAmbient, ambientDirect, probeDirect, bakedWithoutProbe, bakedWithProbe,
     iblOpen, iblBlocked, coatOpen, coatBlocked, sheenOpen, sheenBlocked,
     rectOpen, rectBlocked, punctualOpen, punctualBlocked, shadowedOpen, shadowedBlocked,
     fallbackOpen, fallbackMatOccluded, fallbackHorizonOccluded, planarOpen, planarBlocked,

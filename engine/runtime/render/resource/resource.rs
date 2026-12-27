@@ -59,6 +59,7 @@ pub struct GpuIbl {
     pub prefilter_view: gfx::TextureView,
     pub prefilter_max_mip: f32,
     pub brdf_lut_view: gfx::TextureView,
+    pub irradiance_volume: Option<gfx::Buffer>,
     pub sampler: gfx::Sampler,
     pub vram_bytes: u64,
     _textures: Vec<gfx::Texture>,
@@ -744,11 +745,11 @@ fn create_fallbacks(device: &dyn gpu::Device) -> Result<FallbackGpuResources> {
     let empty_layout = device.bind_group_layout(&[])?;
     let empty_bind_group = device.bind_group(&empty_layout, &[])?;
 
+    // One zero vec4 doubles as a disabled irradiance volume (gain = 0).
+    let empty_tiles = device.buffer(16, gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST)?;
+    device.upload_buffer(&empty_tiles, 0, &[0; 16])?;
     Ok(FallbackGpuResources {
-        empty_tiles: device.buffer(
-            16,
-            gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
-        )?,
+        empty_tiles,
         empty_layout,
         empty_bind_group,
         white_view,
@@ -950,11 +951,23 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
     let irr = upload_texture(device, version, &asset.irradiance.as_borrowed())?;
     let pre = upload_texture(device, version, &asset.prefilter.as_borrowed())?;
     let lut = upload_texture(device, version, &asset.brdf_lut.as_borrowed())?;
+    let (irradiance_volume, volume_bytes) = if let Some(volume) = &asset.irradiance_volume {
+        let data = volume.gpu_bytes();
+        let buffer = device.buffer(
+            data.len() as u64,
+            gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
+        )?;
+        device.upload_buffer(&buffer, 0, data)?;
+        (Some(buffer), data.len() as u64)
+    } else {
+        (None, 0)
+    };
     let vram_bytes = sky
         .vram_bytes
         .saturating_add(irr.vram_bytes)
         .saturating_add(pre.vram_bytes)
-        .saturating_add(lut.vram_bytes);
+        .saturating_add(lut.vram_bytes)
+        .saturating_add(volume_bytes);
     let sampler = device.sampler_with(gfx::SamplerDesc {
         address_u: gfx::AddressMode::ClampToEdge,
         address_v: gfx::AddressMode::ClampToEdge,
@@ -972,6 +985,7 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
         prefilter_view: pre.view,
         prefilter_max_mip: asset.prefilter.mips.len().saturating_sub(1) as f32,
         brdf_lut_view: lut.view,
+        irradiance_volume,
         sampler,
         vram_bytes,
         _textures: vec![sky.texture, irr.texture, pre.texture, lut.texture],

@@ -4,6 +4,7 @@
 // Deferred (`deferred_lighting.wesl`), and `CustomForward` shaders share one exact lighting path.
 
 import super::scene_common::{View, PunctualLight, Object, object_planar_receiver};
+import super::irradiance_volume::{VolumeLighting, sample_irradiance_volume};
 import super::shading::{
     ShadingParams, AoState, unit_vector, fresnel_schlick_roughness, coat_fresnel,
     fabric_brdf, evaluate_direct_brdf, scalar_specular_occlusion,
@@ -873,6 +874,7 @@ public fn shade_full_surface(
     let response = sp.base_color * k_d + multiple;
 
     var indirect: vec3<f32>;
+    var volume: VolumeLighting;
     if (has_bake) {
         if (deferred_additive) {
             indirect = ibl_spec;
@@ -884,17 +886,19 @@ public fn shade_full_surface(
         let irradiance = textureSampleLevel(irradiance_map, ibl_sampler, sp.n, 0.0).rgb;
         let ibl_diff = irradiance * response * inside;
         let ambient = view.ibl_ambient.rgb * sp.base_color * (1.0 - sp.metallic);
-        indirect = (ibl_diff * view.ibl_ambient.w * view.env_params.z + ambient) * visibility + ibl_spec;
+        volume = sample_irradiance_volume(world, sp.geom_n, sp.n);
+        let fallback = ibl_diff * view.ibl_ambient.w * view.env_params.z + ambient;
+        indirect = mix(fallback, volume.front * response, volume.confidence) * visibility + ibl_spec;
     }
 
     if (sp.cloth_translucency > 0.0) {
         let opposite = textureSampleLevel(irradiance_map, ibl_sampler, -sp.n, 0.0).rgb;
-        let through = sp.base_color * k_d * (opposite * probe_gain + view.ibl_ambient.rgb);
+        let through = sp.base_color * k_d * mix(opposite * probe_gain + view.ibl_ambient.rgb, volume.back, volume.confidence);
         indirect += through * sp.cloth_translucency * mix(0.45, 1.0, min(visibility, horizon));
     }
     if (sp.subsurface_weight > 0.001) {
         let opp_sss = textureSampleLevel(irradiance_map, ibl_sampler, -sp.n, 0.0).rgb;
-        let sss_env = sp.base_color * sp.subsurface_color * k_d * (opp_sss * probe_gain + view.ibl_ambient.rgb);
+        let sss_env = sp.base_color * sp.subsurface_color * k_d * mix(opp_sss * probe_gain + view.ibl_ambient.rgb, volume.back, volume.confidence);
         indirect += sss_env * (sp.subsurface_weight * 0.35 * sp.subsurface_radius) * mix(0.5, 1.0, visibility);
     }
     if (sp.coat_weight > 0.0) {

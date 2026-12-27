@@ -413,7 +413,7 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
             | "screen_ao"
             | "reflection_depth"
             | "reflection_velocity"
-            | "reflection_history" | "light_tiles" => 0,
+            | "reflection_history" | "light_tiles" | "irradiance_volume" => 0,
             "material"
             | "materials"
             | "base_color_texture"
@@ -465,7 +465,8 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
             return Err(format!("{path}: materials storage buffer must be at @group(1) @binding(0)").into());
         }
         match binding.kind {
-            BindingKind::Storage { read_only: true } if binding.name == "light_tiles" => {}
+            BindingKind::Storage { read_only: true }
+                if matches!(binding.name.as_str(), "light_tiles" | "irradiance_volume") => {}
             BindingKind::Storage { read_only: true }
                 if matches!(binding.name.as_str(), "materials" | "objects") =>
             {

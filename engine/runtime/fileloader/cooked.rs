@@ -930,12 +930,63 @@ impl TextureAsset {
     }
 }
 
+/// Optional FLXIRR01 companion to an environment. The byte layout after the
+/// magic is shared by the Blender baker and the read-only lighting buffer.
+/// Keep the bytes private so later uploads never need to revalidate the grid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrradianceVolume(Vec<u8>);
+
+impl IrradianceVolume {
+    const MAGIC: &'static [u8; 8] = b"FLXIRR01";
+    const MAX_PROBES: usize = 262_144;
+    const PROBE_BYTES: usize = 6 * 16;
+    pub const MAX_BYTES: usize = 8 + 3 * 16 + Self::MAX_PROBES * Self::PROBE_BYTES;
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes);
+        ensure(r.bytes(8)? == Self::MAGIC, "invalid irradiance volume signature")?;
+        // origin.xyz in world units, linear gain
+        for _ in 0..3 {
+            ensure(r.f32()?.abs() <= 1e8, "invalid irradiance volume origin")?;
+        }
+        ensure((0.0..=256.0).contains(&r.f32()?), "invalid irradiance gain")?;
+        // step.xyz in world units, boundary fade in cells
+        for _ in 0..3 {
+            ensure((1e-4..=1e6).contains(&r.f32()?), "invalid irradiance spacing")?;
+        }
+        ensure((0.0..=1024.0).contains(&r.f32()?), "invalid irradiance fade")?;
+        // Integer-valued dimensions stored as f32 for uniform vec4 addressing.
+        let mut count = 1;
+        for _ in 0..3 {
+            let dim = r.f32()?;
+            ensure(
+                dim >= 2.0 && dim.fract() == 0.0 && dim <= (Self::MAX_PROBES / count) as f32,
+                "invalid irradiance grid dimensions",
+            )?;
+            count *= dim as usize;
+        }
+        ensure((0.0..=1.0).contains(&r.f32()?), "invalid irradiance normal bias")?;
+        ensure(r.remaining() == count * Self::PROBE_BYTES, "invalid irradiance data length")?;
+        // X fastest. Each probe has +X,-X,+Y,-Y,+Z,-Z linear E/pi and the
+        // corresponding distance to an occluder, measured in cells.
+        for _ in 0..count * 6 * 4 {
+            ensure((0.0..=65504.0).contains(&r.f32()?), "invalid irradiance sample")?;
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+
+    pub fn gpu_bytes(&self) -> &[u8] {
+        &self.0[Self::MAGIC.len()..]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IblAsset {
     pub skybox: TextureAsset,
     pub irradiance: TextureAsset,
     pub prefilter: TextureAsset,
     pub brdf_lut: TextureAsset,
+    pub irradiance_volume: Option<IrradianceVolume>,
 }
 
 impl IblAsset {
@@ -962,6 +1013,9 @@ impl IblAsset {
         self.irradiance.write_body(&mut w)?;
         self.prefilter.write_body(&mut w)?;
         self.brdf_lut.write_body(&mut w)?;
+        if let Some(volume) = &self.irradiance_volume {
+            w.bytes(&volume.0);
+        }
         Ok(w.0)
     }
 
@@ -978,6 +1032,10 @@ impl IblAsset {
             irradiance: TextureAsset::read_body(&mut r)?,
             prefilter: TextureAsset::read_body(&mut r)?,
             brdf_lut: TextureAsset::read_body(&mut r)?,
+            irradiance_volume: match r.remaining() {
+                0 => None,
+                n => Some(IrradianceVolume::decode(r.bytes(n)?)?),
+            },
         };
         r.done()?;
         ibl.validate()?;
@@ -2041,6 +2099,55 @@ mod tests {
     }
 
     #[test]
+    fn irradiance_volume_preserves_legacy_ibl_and_rejects_bad_grids() {
+        let mut lut = sample_cube_tex(2);
+        lut.dimension = CookedTextureDimension::D2;
+        lut.layers = 1;
+        lut.mips[0].data.truncate(2 * 2 * 8);
+        let mut ibl = IblAsset {
+            skybox: sample_cube_tex(2),
+            irradiance: sample_cube_tex(2),
+            prefilter: sample_cube_tex(2),
+            brdf_lut: lut,
+            irradiance_volume: None,
+        };
+        let legacy = ibl.encode().unwrap();
+        assert_eq!(IblAsset::decode(&legacy).unwrap(), ibl);
+        let mut sidecar = Writer::default();
+        sidecar.bytes(b"FLXIRR01");
+        for f in [-2., 0., 1., 1., 0.5, 0.5, 1., 0.75, 2., 2., 2., 0.12] {
+            sidecar.f32(f);
+        }
+        for _ in 0..8 * 6 {
+            for f in [1., 0.5, 0.2, 2.] {
+                sidecar.f32(f);
+            }
+        }
+        let volume = IrradianceVolume::decode(&sidecar.0).unwrap();
+        assert_eq!(volume.gpu_bytes(), &sidecar.0[8..]);
+        ibl.irradiance_volume = Some(volume);
+        let mut extended = legacy;
+        extended.extend_from_slice(&sidecar.0);
+        assert_eq!(ibl.encode().unwrap(), extended);
+        assert_eq!(IblAsset::decode(&extended).unwrap(), ibl);
+        for (index, value) in [
+            (0, f32::NAN), (3, -1.), (4, 0.), (7, -1.), (8, 2.5),
+            (9, 1.), (10, 1e20), (11, 2.), (12, -0.1), (15, f32::INFINITY),
+        ] {
+            let mut bad = sidecar.0.clone();
+            bad[8 + 4 * index..12 + 4 * index].copy_from_slice(&value.to_le_bytes());
+            assert!(IrradianceVolume::decode(&bad).is_err(), "field {index}");
+        }
+        for count in [1, 8, 56, sidecar.0.len() - 1] {
+            assert!(IrradianceVolume::decode(&sidecar.0[..count]).is_err());
+        }
+        extended.push(0);
+        assert!(IblAsset::decode(&extended).is_err());
+        sidecar.0[7] = b'2';
+        assert!(IrradianceVolume::decode(&sidecar.0).is_err());
+    }
+
+    #[test]
     fn all_cooked_asset_formats_roundtrip() {
         let mat_uid = AssetUid::deterministic("test", "/assets/mat/copper");
         let tex_uid = AssetUid::deterministic("test", "/assets/tex/albedo");
@@ -2124,6 +2231,7 @@ mod tests {
             skybox: sample_cube_tex(4),
             irradiance: sample_cube_tex(2),
             prefilter: sample_cube_tex(4),
+            irradiance_volume: None,
             brdf_lut: TextureAsset {
                 width: 4,
                 height: 4,

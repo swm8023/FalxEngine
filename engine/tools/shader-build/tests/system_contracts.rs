@@ -2,7 +2,7 @@
 //! system, compute, skybox, UI, and modular post-processing shader from `engine/assets/shaders/`
 //! and validating all 27 Rust `RgPassParams` / `GpuUniform` contracts against compiled Naga
 //! reflection and strict `ShaderIndex` lookup.
-use falx_runtime::fileloader::shader::VariantValue;
+use falx_runtime::fileloader::shader::{BindingKind, Stage, VariantValue};
 use falx_runtime::fileloader::shader_v2::ShaderLibraryV2;
 use falx_runtime::render::DebugViewMode;
 use falx_runtime::render::features::{
@@ -32,6 +32,39 @@ fn compile_all_builtin_system_shaders() -> ShaderLibraryV2 {
     let sources = ProjectSources::new();
     build_library_v2(&root, &sources, &reqs, ShaderTarget::Web, false)
         .expect("all built-in system/compute/post shaders must compile cleanly for Web target")
+}
+
+#[test]
+fn irradiance_volume_is_shared_by_lit_paths_without_an_extra_sampled_texture() {
+    let root = repo_root();
+    let requests = [
+        ShaderCompileRequestV2::default_only("engine/surface/lit.shader.toml"),
+        ShaderCompileRequestV2::default_only("engine/system/deferred-lighting.shader.toml"),
+    ];
+    for target in [ShaderTarget::Web, ShaderTarget::Vulkan] {
+        let library = build_library_v2(&root, &ProjectSources::new(), &requests, target, false)
+            .unwrap_or_else(|e| panic!("{target:?} lighting build failed: {e}"));
+        let mut lit_roles = HashSet::new();
+        for variant in library.shaders.iter().flat_map(|s| &s.variants) {
+            let volume = variant.bindings.iter().find(|b| b.name == "irradiance_volume");
+            if variant.pass != "forward" && variant.role != "tiled_lighting" {
+                assert!(volume.is_none(), "unexpected volume read by {}", variant.role);
+                continue;
+            }
+            lit_roles.insert(variant.role.as_str());
+            let binding = volume.unwrap_or_else(|| panic!("missing volume in {}", variant.role));
+            assert_eq!((binding.group, binding.binding), (0, 22));
+            assert_eq!(binding.kind, BindingKind::Storage { read_only: true });
+            assert_eq!(binding.stages, vec![Stage::Fragment]);
+            let fragment: Vec<_> = variant.bindings.iter()
+                .filter(|b| b.stages.contains(&Stage::Fragment)).collect();
+            assert!(fragment.iter().filter(|b| matches!(b.kind, BindingKind::Storage { .. })).count() <= 4);
+            assert!(fragment.iter().filter(|b| matches!(b.kind,
+                BindingKind::Texture2D | BindingKind::DepthTexture2D | BindingKind::Texture2DArray
+                    | BindingKind::Texture3D | BindingKind::TextureCube)).count() <= 16);
+        }
+        assert!(lit_roles.contains("forward_opaque") && lit_roles.contains("tiled_lighting"));
+    }
 }
 
 #[test]

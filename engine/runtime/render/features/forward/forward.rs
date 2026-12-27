@@ -92,6 +92,10 @@ pub(super) fn bind_tiled_forward_group0(
             binder.bind_texture("shadow_map", shadow_view);
             binder.bind_sampler("shadow_sampler", &ibl.shadow_sampler);
             binder.bind_external_texture("irradiance_map", &ibl.irr_view);
+            binder.bind_external_buffer(
+                "irradiance_volume",
+                ibl.irradiance_volume.as_ref().unwrap_or(&env.globals.empty_tiles),
+            );
             binder.bind_external_texture("prefilter_map", &ibl.pre_view);
             binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
             binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
@@ -528,6 +532,10 @@ struct DeferredLightingPassParams {
     plane2: RgHandle<TextureTag>,
     #[rg(read_ps, name = "plane3")]
     plane3: RgHandle<TextureTag>,
+    // Pre-volume FLXSHD02 libraries omit this read. New libraries always
+    // bind a valid buffer, including for environments without a volume.
+    #[rg(external_storage_read, optional, name = "irradiance_volume")]
+    irradiance_volume: gfx::Buffer,
 }
 
 pub const fn deferred_lighting_contract() -> SystemShaderContract {
@@ -649,6 +657,10 @@ pub(super) fn schedule_lighting<'g, 'e>(
                         binder.bind_texture("shadow_map", res.texture_srv(shadow)?);
                         binder.bind_sampler("shadow_sampler", &ibl.shadow_sampler);
                         binder.bind_external_texture("irradiance_map", &ibl.irr_view);
+                        binder.bind_external_buffer(
+                            "irradiance_volume",
+                            ibl.irradiance_volume.as_ref().unwrap_or(&env.globals.empty_tiles),
+                        );
                         binder.bind_external_texture("prefilter_map", &ibl.pre_view);
                         binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
                         binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);

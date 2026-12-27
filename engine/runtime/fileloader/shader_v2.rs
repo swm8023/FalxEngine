@@ -1017,7 +1017,7 @@ impl ShaderLibraryV2 {
 }
 
 /// Shader 2.0 Canonical Forward `@group(0)` bindings:
-/// extends 1.0 bindings (0..11) with `user_globals` (12) and 4 engine static samplers (13..16).
+/// extends 1.0 bindings (0..11, 22) with `user_globals` (12) and 4 engine static samplers (13..16).
 pub const CANONICAL_V2_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
     CanonicalBindingSpec { binding: 0, name: "view", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 1, name: "shadow_map", kind: BindingKind::DepthTexture2D, vertex: false, fragment: true, has_dynamic_offset: false },
@@ -1036,6 +1036,7 @@ pub const CANONICAL_V2_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
     CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 22, name: "irradiance_volume", kind: BindingKind::Storage { read_only: true }, vertex: false, fragment: true, has_dynamic_offset: false },
 ];
 
 /// Shader 2.0 Canonical Deferred BasePass `@group(0)` bindings (sparse indices match Forward).

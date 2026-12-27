@@ -18,6 +18,7 @@ use crate::rhi::{gfx, gpu};
 #[derive(Clone)]
 pub struct ForwardIblResources {
     pub irr_view: gfx::TextureView,
+    pub irradiance_volume: Option<gfx::Buffer>,
     pub pre_view: gfx::TextureView,
     pub brdf_view: gfx::TextureView,
     pub ibl_sampler: gfx::Sampler,
@@ -66,7 +67,7 @@ pub(crate) fn build_view_pass_resources(
     frame_number: u64,
     scene_color_format: gfx::Format,
 ) -> Result<(ViewPassResources, Vec<([f32; 4], [f32; 4])>)> {
-    let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl) =
+    let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl, irradiance_volume) =
         if let Some(ibl_h) = pass.environment.ibl
             && let Some(gpu_ibl) = cache.ibl(device, &pass.assets, ibl_h)?
         {
@@ -78,6 +79,7 @@ pub(crate) fn build_view_pass_resources(
                 gpu_ibl.brdf_lut_view.clone(),
                 gpu_ibl.sampler.clone(),
                 1.0_f32,
+                gpu_ibl.irradiance_volume.clone(),
             )
         } else {
             let fb = cache.fallbacks();
@@ -89,11 +91,13 @@ pub(crate) fn build_view_pass_resources(
                 fb.white_view.clone(),
                 fb.clamp_sampler.clone(),
                 0.0_f32,
+                None,
             )
         };
     let shadow_sampler = cache.fallbacks().shadow_sampler.clone();
     let ibl = ForwardIblResources {
         irr_view,
+        irradiance_volume,
         pre_view,
         brdf_view,
         ibl_sampler: ibl_sampler.clone(),

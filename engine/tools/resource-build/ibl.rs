@@ -11,6 +11,11 @@ use falx_runtime::{
 use glam::Vec3;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+/// Optional probe companion owned by the environment asset, including on moves.
+pub fn irradiance_path(hdri: &str) -> String {
+    format!("{hdri}.irradiance.bin")
+}
+
 /// Precomputes an equirectangular Radiance `.hdr` into a full Falx `IblAsset`:
 /// Skybox CubeMap + Diffuse Irradiance CubeMap + GGX Prefiltered Specular CubeMap Mips + BRDF LUT.
 pub fn cook_hdri_to_ibl(hdr_bytes: &[u8], meta: &HdriMeta) -> Result<IblAsset> {
@@ -114,6 +119,7 @@ pub fn cook_hdri_to_ibl(hdr_bytes: &[u8], meta: &HdriMeta) -> Result<IblAsset> {
         irradiance,
         prefilter,
         brdf_lut,
+        irradiance_volume: None,
     };
     ibl.validate()?;
     Ok(ibl)
