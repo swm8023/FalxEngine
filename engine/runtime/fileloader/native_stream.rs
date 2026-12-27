@@ -144,6 +144,7 @@ pub struct EntryWorld {
     uid: AssetUid,
     root: EntryRoot,
     boot: Option<super::cooked::BootManifest>,
+    factory: Option<crate::gameplay::GameplayFactory>,
 }
 
 enum EntryRoot {
@@ -192,7 +193,12 @@ impl EntryWorld {
                 };
                 EntryRoot::Scene(scene)
             };
-        Ok(Self { uid, root, boot })
+        Ok(Self {
+            uid,
+            root,
+            boot,
+            factory: crate::gameplay::bridge::factory(),
+        })
     }
 
     pub fn is_partitioned(&self) -> bool {
@@ -234,6 +240,9 @@ impl crate::application::WorldCommand for StartEntry {
     type Reply = Result<()>;
     fn apply(self, app: &mut crate::application::Application) -> Self::Reply {
         let StartEntry(entry, width, height) = self;
+        if let Some(factory) = entry.factory {
+            crate::gameplay::bridge::set_factory(Some(factory));
+        }
         let mut config = crate::gameplay::PlayConfig::default();
         if let Some(boot) = entry.boot {
             let win_cfg = boot.effective_window_config();
@@ -738,5 +747,34 @@ mod tests {
         );
         release.send(()).unwrap();
         assert_eq!(ready.recv().unwrap(), 1);
+    }
+
+    #[test]
+    fn entry_world_transfers_gameplay_factory_to_game_thread() {
+        fn dummy_factory(_name: &str) -> Option<Box<dyn crate::gameplay::GameplayHost>> {
+            None
+        }
+
+        let prev = crate::gameplay::bridge::factory();
+        crate::gameplay::bridge::set_factory(Some(dummy_factory));
+        let entry = EntryWorld {
+            uid: AssetUid::deterministic("test", "entry_factory"),
+            root: EntryRoot::Scene(SceneAsset::default()),
+            boot: None,
+            factory: crate::gameplay::bridge::factory(),
+        };
+        crate::gameplay::bridge::set_factory(prev);
+
+        std::thread::spawn(move || {
+            assert!(crate::gameplay::bridge::factory().is_none());
+            let mut app = crate::application::Application::default();
+            entry.start(&mut app, 320, 240).unwrap();
+            assert!(
+                crate::gameplay::bridge::factory().is_some(),
+                "EntryWorld::start must install captured gameplay factory on the Game thread"
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

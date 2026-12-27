@@ -8,7 +8,7 @@ thread_local! {
 pub fn set_factory(factory: Option<GameplayFactory>) {
     PROJECT.set(factory);
 }
-pub(super) fn factory() -> Option<GameplayFactory> {
+pub fn factory() -> Option<GameplayFactory> {
     PROJECT.get()
 }
 
