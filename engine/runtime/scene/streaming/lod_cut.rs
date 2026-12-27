@@ -425,6 +425,11 @@ pub struct MeshBinding(
 );
 
 impl MeshBinding {
+    /// Mesh actually committed for display, including a retained fallback.
+    pub fn mesh_uid(&self) -> Option<AssetUid> {
+        self.0.as_ref().map(|b| b.mesh)
+    }
+
     pub fn is_visible(&self) -> bool {
         self.0.is_some()
     }

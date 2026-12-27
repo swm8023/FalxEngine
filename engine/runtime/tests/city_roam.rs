@@ -1,7 +1,8 @@
 //! CPU-only Play benchmark. Run with cargo test --release --locked -p falx-runtime
 //! --test city_roam -- --ignored --nocapture --test-threads=1.
-//! Wall times include asset installation, game schedules, extraction, RenderScene sync,
-//! CPU frame construction and GPU work collection. No disk/network, shader or GPU time.
+//! All routes include asset installation, game schedules and residency queues.
+//! Except for city_hlod_ecs*, they also extract and sync RenderScene and construct
+//! the CPU frame. No disk/network, shader or GPU time.
 #[path = "city_roam/city.rs"]
 mod city;
 #[path = "city_roam/memory.rs"]
@@ -123,6 +124,7 @@ impl Host {
 
 #[derive(Default)]
 struct Roam {
+    ecs_only: bool,
     app: Application,
     host: Host,
     traffic: Traffic,
@@ -164,11 +166,14 @@ impl Roam {
             app.install_streamed_asset(id, asset);
         }
         app.apply_gpu_residency_events(self.host.gpu.drain(..));
-        let frame = app.frame(1. / 60.).unwrap();
+        if self.ecs_only {
+            app.simulate(1. / 60.).unwrap();
+        } else {
+            drop(std::hint::black_box(app.frame(1. / 60.).unwrap()));
+        }
         let (uploads, evictions) = app.take_frame_gpu_ops();
         let actions = app.drain_lifecycle_actions();
         drop(app.drain_streaming_outputs());
-        drop(std::hint::black_box(frame));
         let elapsed = start.elapsed();
         self.samples.frame(phase, before);
         self.phases.entry(phase).or_default().push(elapsed);
@@ -351,13 +356,39 @@ impl Roam {
 #[test]
 #[ignore = "million-building Play benchmark with streamed traffic and two HLOD layers"]
 fn city_hlod_roam() {
+    run_metro(false);
+}
+
+#[test]
+#[ignore = "million-building ECS benchmark without render extraction or scene sync"]
+fn city_hlod_ecs() {
+    run_metro(true);
+}
+
+fn run_metro(ecs_only: bool) {
     let mut r = Roam::metropolis();
+    r.ecs_only = ecs_only;
+    let mut boundary = BindingStats::default();
     let mut audit = metro::Audit::default();
     for step in metro::route() {
         r.advance(step.phase, step.point, true);
-        audit.observe(&r.app, &step);
+        let b = r.app.worlds[&WORLD].ecs.resource::<BindingStats>();
+        if step.phase == "boundary" {
+            boundary.mesh_changed += b.mesh_changed;
+            boundary.materials_rebuilt += b.materials_rebuilt;
+            boundary.bindings_committed += b.bindings_committed;
+        }
+        if ecs_only {
+            audit.observe_ecs(&r.app, &step);
+        } else {
+            audit.observe(&r.app, &step);
+        }
     }
     audit.report();
+    println!(
+        "boundary total jobs={} rebuilt={} commits={}",
+        boundary.mesh_changed, boundary.materials_rebuilt, boundary.bindings_committed
+    );
     let t = &r.traffic;
     println!(
         "unique_reads={} reloads={} uploads={}",
@@ -486,18 +517,25 @@ fn city_roam_unbudgeted() {
 #[test]
 #[ignore = "ECS Monitor diagnostics for city_roam"]
 fn city_system_timings() {
-    monitor_route(false);
+    monitor_route(false, false);
 }
 
 #[cfg(feature = "ecs-monitor")]
 #[test]
 #[ignore = "ECS Monitor diagnostics for the two-level HLOD city"]
 fn city_hlod_system_timings() {
-    monitor_route(true);
+    monitor_route(true, false);
 }
 
 #[cfg(feature = "ecs-monitor")]
-fn monitor_route(dense: bool) {
+#[test]
+#[ignore = "ECS Monitor diagnostics without rendering"]
+fn city_hlod_ecs_timings() {
+    monitor_route(true, true);
+}
+
+#[cfg(feature = "ecs-monitor")]
+fn monitor_route(dense: bool, ecs_only: bool) {
     #[derive(serde::Deserialize)]
     struct Snapshot {
         systems: Vec<String>,
@@ -514,6 +552,7 @@ fn monitor_route(dense: bool) {
         (Roam::start(), city::route())
     };
     let mut timings = BTreeMap::<(&str, String), Vec<Duration>>::new();
+    r.ecs_only = ecs_only;
     let mut observed = 0;
     r.app.ecs_monitor(true).unwrap();
     // Poll in batches smaller than the monitor's 120-frame history.

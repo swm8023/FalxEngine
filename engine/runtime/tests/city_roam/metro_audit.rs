@@ -1,4 +1,4 @@
-//! Untimed oracle for the actual RenderScene cut. No streaming intent, group
+//! Untimed oracle for the committed ECS or RenderScene cut. No streaming intent, group
 //! latch or aggregate primitive count can substitute for per-location coverage.
 use super::*;
 use falx_runtime::ecs::Entity;
@@ -71,9 +71,60 @@ impl Audit {
     /// Returns true once the cold-start skyline is present. Every subsequent
     /// frame must pass, including the very first frame at a teleport target.
     pub fn observe(&mut self, app: &Application, step: &Step) -> bool {
+        let shown = app.render_scenes[&WORLD]
+            .primitives
+            .iter()
+            .filter(|p| p.desc.visible)
+            .map(|p| {
+                assert!(p.bounds_valid);
+                let pos = p.model.w_axis;
+                (p.entity, p.desc.mesh.uid, pos.x, pos.z)
+            });
+        self.observe_cut(app, step, shown)
+    }
+
+    pub fn observe_ecs(&mut self, app: &Application, step: &Step) -> bool {
+        use falx_runtime::scene::{Visibility, WorldTransform, streaming::lod_cut::MeshBinding};
+        assert!(
+            app.render_scenes
+                .values()
+                .all(|s| s.primitives.is_empty() && s.transforms.is_empty())
+        );
+        assert!(app.worlds[&WORLD].needs_full_sync);
+        let ecs = &app.worlds[&WORLD].ecs;
+        let mut query = ecs.try_query::<(
+            Entity,
+            &WorldTransform,
+            &MeshRenderer,
+            Option<&MeshBinding>,
+            Option<&LodCutNode>,
+            Option<&Visibility>,
+        )>();
+        let shown = query.iter_mut().flat_map(|q| q.iter(ecs)).filter_map(
+            |(e, transform, renderer, binding, node, visibility)| {
+                if visibility.is_some_and(|v| !v.0) || !demand::active(ecs, e) {
+                    return None;
+                }
+                let uid = match binding {
+                    Some(b) => b.mesh_uid()?,
+                    None if node.is_none() => renderer.mesh.uid,
+                    None => return None,
+                };
+                let pos = transform.model.w_axis;
+                Some((e, uid, pos.x, pos.z))
+            },
+        );
+        self.observe_cut(app, step, shown)
+    }
+
+    fn observe_cut(
+        &mut self,
+        app: &Application,
+        step: &Step,
+        shown: impl Iterator<Item = (Entity, AssetUid, f32, f32)>,
+    ) -> bool {
         let phase = step.phase;
         let world = &app.worlds[&WORLD];
-        let scene = &app.render_scenes[&WORLD];
         let mut mounted = 0;
         for cell in world.mounted_cells() {
             let expected = match cell.local_id {
@@ -102,14 +153,11 @@ impl Audit {
         self.cars.clear();
         let (mut districts, mut blocks, mut moving) = (0, 0, 0);
         let mut lods = [0_usize; 4];
-        for p in scene.primitives.iter().filter(|p| p.desc.visible) {
-            assert!(p.bounds_valid);
-            let uid = p.desc.mesh.uid;
+        for (entity, uid, x, z) in shown {
             assert!(app.lifecycle.is_gpu_ready(uid, ResourceKind::Mesh));
             let tag = uid.0[0];
             let id = u32::from_le_bytes(uid.0[1..5].try_into().unwrap());
-            let pos = p.model.w_axis;
-            let (level, block, slot) = address(pos.x, pos.z);
+            let (level, block, slot) = address(x, z);
             match tag {
                 DISTRICT_MESH => {
                     assert_eq!(id, level);
@@ -130,16 +178,16 @@ impl Audit {
                     lods[(id / TYPES) as usize] += 1;
                 }
                 CAR => {
-                    let source = world.ecs.get::<PersistentId>(p.entity).unwrap().0 - RECORD_BASE;
+                    let source = world.ecs.get::<PersistentId>(entity).unwrap().0 - RECORD_BASE;
                     assert_eq!(
                         source / PER_BLOCK,
                         block % PER_LEVEL,
                         "vehicle left its Cell"
                     );
                     assert_eq!(id, (source % PER_BLOCK - BUILDINGS) % SIDE);
-                    assert!(self.cars.insert(p.entity, pos.x).is_none());
-                    if let Some(&last) = self.previous.get(&p.entity) {
-                        assert_ne!(last, pos.x, "{phase}: stationary vehicle");
+                    assert!(self.cars.insert(entity, x).is_none());
+                    if let Some(&last) = self.previous.get(&entity) {
+                        assert_ne!(last, x, "{phase}: stationary vehicle");
                         moving += 1;
                     }
                 }

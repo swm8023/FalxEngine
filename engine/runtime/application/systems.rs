@@ -77,6 +77,7 @@ pub(super) struct Driver {
 
 #[derive(Resource)]
 struct Tick {
+    extract: bool,
     id: WorldId,
     first: bool,
     last: bool,
@@ -100,6 +101,7 @@ impl Driver {
         let mut ecs = EcsWorld::new();
         ecs.insert_resource(Application::default());
         ecs.insert_resource(Tick {
+            extract: true,
             id: WorldId(0),
             first: false,
             last: false,
@@ -121,7 +123,9 @@ impl Driver {
                     (
                         preview_viewport.run_if(editing),
                         world_systems,
-                        extract_world_delta.run_if(healthy),
+                        extract_world_delta
+                            .run_if(healthy)
+                            .run_if(|t: Res<Tick>| t.extract),
                     )
                         .chain()
                         .run_if(healthy),
@@ -140,7 +144,7 @@ impl Driver {
         }
     }
 
-    pub(super) fn frame(&mut self, dt: f32) -> Result<Output> {
+    pub(super) fn frame(&mut self, dt: f32, extract: bool) -> Result<Output> {
         let app = self.ecs.resource::<Application>();
         self.ids.clear();
         if let Some(active) = app.active_world {
@@ -156,6 +160,7 @@ impl Driver {
             {
                 let mut t = self.ecs.resource_mut::<Tick>();
                 t.id = id;
+                t.extract = extract;
                 t.first = i == 0;
                 t.last = i + 1 == self.ids.len();
                 t.dt = dt;
@@ -342,7 +347,14 @@ fn world_systems(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
         &mut app.lifecycle,
         t.simulation_dt,
         t.ui.map(|(_, size, dpi)| (size, dpi)),
+        t.extract,
     );
+    if !t.extract {
+        // Removal events expire while extraction is suspended. Rebuild the
+        // render scene on the first drawn frame, including any despawns.
+        w.needs_full_sync = true;
+        w.ecs.clear_trackers();
+    }
     t.error = frame.error;
     if let Some(draw_list) = frame.ui {
         if let Some(session) = app

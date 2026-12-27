@@ -19,13 +19,13 @@ use crate::window::{WindowCommand, WindowState};
 mod commands;
 mod systems;
 mod world_frame;
-pub use world_frame::FrameView;
-pub(crate) use world_frame::{SimulationTime,WorldSchedules};
 pub use commands::AssetCommand;
 use commands::{Control, Destination, Install, Mount, Reclaim, SceneSwitch, Source, ViewCommand};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 pub use systems::WorldCommand;
+pub use world_frame::FrameView;
+pub(crate) use world_frame::{SimulationTime, WorldSchedules};
 
 #[cfg(any(
     all(target_arch = "wasm32", feature = "wgpu-backend"),
@@ -656,10 +656,22 @@ impl Application {
     }
 
     pub fn game(&mut self, dt: f32) -> Result<Vec<(SceneDelta, Vec<RenderCamera>)>> {
+        self.tick(dt, true)
+    }
+
+    /// Advances the same World schedules without producing graphics or UI draw data.
+    /// The host still drives asset completion and residency acknowledgements.
+    pub fn simulate(&mut self, dt: f32) -> Result<()> {
+        self.tick(dt, false)?;
+        self.number += 1;
+        Ok(())
+    }
+
+    fn tick(&mut self, dt: f32, extract: bool) -> Result<Vec<(SceneDelta, Vec<RenderCamera>)>> {
         crate::profile_set_frame!(self.number);
         crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::Tick", self.number);
         ensure(dt.is_finite() && dt >= 0., "invalid frame interval")?;
-        self.scheduled(|driver| driver.frame(dt))
+        self.scheduled(|driver| driver.frame(dt, extract))
     }
 
     pub fn render(&mut self, extracted: Vec<(SceneDelta, Vec<RenderCamera>)>) -> Result<Frame> {
@@ -693,6 +705,39 @@ mod tests {
     use crate::foundation::Transform;
     use crate::scene::{LocalTransform, Visibility};
     use std::sync::Arc;
+
+    #[test]
+    fn simulation_advances_without_deltas_and_resumes_with_a_full_sync() {
+        let mut app = Application::default();
+        app.load_scene_asset(&SceneAsset::default(), 640, 480)
+            .unwrap();
+        let id = WorldId(1);
+        let spawn = |app: &mut Application| {
+            app.worlds
+                .get_mut(&id)
+                .unwrap()
+                .ecs
+                .spawn(LocalTransform(Transform::default()))
+                .id()
+        };
+        let old = spawn(&mut app);
+        app.frame(0.).unwrap();
+        assert!(app.render_scenes[&id].transforms.contains_key(&old));
+        app.worlds.get_mut(&id).unwrap().ecs.despawn(old);
+        let replacement = spawn(&mut app);
+        let before = app.number;
+        for _ in 0..3 {
+            app.simulate(1. / 60.).unwrap();
+            assert!(app.render_scenes[&id].transforms.contains_key(&old));
+            assert!(!app.render_scenes[&id].transforms.contains_key(&replacement));
+        }
+        assert_eq!(app.number, before + 3);
+        assert!(app.simulate(f32::NAN).is_err());
+        assert_eq!(app.number, before + 3);
+        app.frame(0.).unwrap();
+        assert!(!app.render_scenes[&id].transforms.contains_key(&old));
+        assert!(app.render_scenes[&id].transforms.contains_key(&replacement));
+    }
 
     #[test]
     fn orthographic_height_is_temporary_and_local_to_a_view() {

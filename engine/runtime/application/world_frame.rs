@@ -25,6 +25,7 @@ struct SceneOwner(Box<World>);
 
 #[derive(Resource, Default)]
 pub(super) struct Output {
+    extract: bool,
     pub error: Option<Error>,
     pub streaming: StreamingStepOutput,
     pub ui: Option<Arc<ui::UiDrawList>>,
@@ -227,7 +228,10 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
             hierarchy::propagate_dirty_transforms,
             validate_world,
             (
-                (update_ui_layout, extract_ui_draw_list)
+                (
+                    update_ui_layout,
+                    extract_ui_draw_list.run_if(|out: Res<Output>| out.extract),
+                )
                     .chain()
                     .run_if(ui_enabled),
                 begin_streaming_frame,
@@ -382,10 +386,14 @@ pub(super) fn run(
     lifecycle: &mut AssetLifecycleManager,
     dt: f32,
     viewport: Option<([f32; 2], f32)>,
+    extract: bool,
 ) -> Output {
     let mut run = Run::enter(world, assets, lifecycle, dt, viewport);
     let ecs = &mut run.world.ecs;
-    ecs.insert_resource(Output::default());
+    ecs.insert_resource(Output {
+        extract,
+        ..Default::default()
+    });
     run.schedule.as_mut().unwrap().frame.run(ecs);
     mem::take(&mut *ecs.resource_mut::<Output>())
 }

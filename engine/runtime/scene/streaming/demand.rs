@@ -70,7 +70,8 @@ impl Demands {
     }
 }
 
-pub(crate) fn active(ecs: &EcsWorld, e: Entity) -> bool {
+/// Whether level, streaming source and layer settings allow this entity to participate.
+pub fn active(ecs: &EcsWorld, e: Entity) -> bool {
     ecs.get::<LevelActivity>(e).is_none_or(|a| a.0)
         && ecs.get::<super::SourceActivity>(e).is_none_or(|a| a.0)
         && ecs.get::<DataLayerMembership>(e).is_none_or(|m| {
