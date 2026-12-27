@@ -1,4 +1,5 @@
 mod extensions;
+mod offscreen_output;
 mod optics;
 mod post_stack;
 mod shader_library;
@@ -1216,6 +1217,111 @@ fn shadow_updates_track_two_headlights_between_light_set_changes() {
             .filter(|c| matches!(c, Cmd::DrawIndexed(..)))
             .count();
         assert_eq!((clears, indexed), expected, "step {step}");
+    }
+}
+
+#[test]
+fn shadow_tail_toggle_preserves_clean_depth_and_erases_reused_tiles() {
+    use crate::fileloader::cooked::LightKind;
+    use gpu::RenderCommand as Cmd;
+
+    let lib = shadow_clear_library();
+    let mut dev = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    let mut pass = shadow_test_pass();
+    pass.shadow_map_size = 4096;
+    pass.lights.remove(0);
+    pass.lights[0].model = Mat4::IDENTITY;
+    // The first cube sees the caster. Four more cubes and eight cones
+    // occupy the rest of the stable prefix, far outside the caster's range.
+    let mut far = pass.lights[0];
+    far.model = Mat4::from_translation([100., 0., 0.].into());
+    pass.lights.extend([far; 4]);
+    far.data.kind = LightKind::Spot;
+    pass.lights.extend([far; 8]);
+    let mut near = far;
+    near.model = Mat4::from_translation([3., 0., 3.].into());
+    let mut empty = far;
+    empty.model = Mat4::from_translation([150., 0., 0.].into());
+    let base = pass.lights.clone();
+    let view = pass.view_key;
+    let mut frame = Frame {
+        pbr_passes: vec![pass],
+        ..Default::default()
+    };
+    let x = [0, 4096, 585, 585];
+    let z = [2925, 4096, 585, 585];
+    let a = [1755, 7021, 585, 585];
+    let b = [2340, 7021, 585, 585];
+    let mut texture = None;
+    for (step, (clears, draws)) in [
+        (vec![], 1),           // initial +X
+        (vec![a, b], 2),       // insert before and between stable groups
+        (vec![], 0),           // remove, no pass
+        (vec![a, b], 0),       // append empty cones over old silhouettes
+        (vec![x, z], 1),       // remove while moving +X to -Z
+        (vec![x, z, a, b], 3), // move back and insert occupied cones
+        (vec![], 0),           // remove, no pass
+        (vec![], 3),           // forced retry on append, full redraw
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        frame.number += 1;
+        let pass = &mut frame.pbr_passes[0];
+        pass.lights.clone_from(&base);
+        match step {
+            1 | 5 => {
+                pass.lights.insert(0, near);
+                pass.lights.insert(7, near);
+            }
+            3 => pass.lights.extend([empty; 2]),
+            6 => pass.lights.reverse(),
+            7 => pass.lights.extend([near; 2]),
+            _ => {}
+        }
+        mutate_objects(pass, |objects| {
+            objects.truncate(1);
+            let center = if step == 4 {
+                [0., 0., -3.]
+            } else {
+                [3., 0., 0.]
+            };
+            objects[0].model = Mat4::from_translation(center.into());
+            objects[0].world_center = center;
+        });
+        if step == 7 {
+            renderer.atlases.get_mut(&view).unwrap().needs_redraw = true;
+        }
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        dev.validate_last_submission_bind_groups().unwrap();
+        let atlas = &renderer.atlases[&view];
+        let key = atlas.persistent.texture.resource_key();
+        assert_eq!(*texture.get_or_insert(key), key);
+        assert!(atlas.had_draws && !atlas.needs_redraw);
+        let cmds = dev.last_submission_commands();
+        let scheduled = cmds.iter().any(
+            |cmd| matches!(cmd, gpu::Command::Render { label, .. } if label.contains("ShadowMap")),
+        );
+        assert_eq!(scheduled, !matches!(step, 2 | 6), "step {step}");
+        let shadow = find_pass_commands(&cmds, "ShadowMap");
+        let mut scissor = [0; 4];
+        let mut cleared = Vec::new();
+        let mut indexed = 0;
+        for cmd in shadow {
+            match cmd {
+                Cmd::Scissor(rect) => scissor = *rect,
+                Cmd::Draw(..) => cleared.push(scissor),
+                Cmd::DrawIndexed(..) => indexed += 1,
+                _ => {}
+            }
+        }
+        cleared.sort_unstable_by_key(|r| (r[1], r[0]));
+        assert_eq!((cleared, indexed), (clears, draws), "step {step}");
     }
 }
 

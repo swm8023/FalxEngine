@@ -40,10 +40,12 @@ pub enum PipelineKind {
     Preview,
 }
 
+type OffscreenOutputs = HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureView)>;
+
 #[derive(Default)]
 struct FrameSlot {
     submission: Option<gpu::SubmissionId>,
-    offscreen_outputs: HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureView)>,
+    offscreen_outputs: OffscreenOutputs,
     resources: DrawResources,
 }
 
@@ -59,6 +61,8 @@ pub struct PbrRenderer {
     object_storage_groups: HashMap<u64, ObjectStorageBindGroupCache>,
     parallel_runner: ParallelRunner,
     frames: Vec<FrameSlot>,
+    last_submitted_slot: Option<usize>,
+    offscreen_scratch: OffscreenOutputs,
     last_prewarmed: bool,
     post_states: HashMap<u64, post::ViewPostState>,
     atlases: HashMap<u64, shadow::Atlas>,
@@ -271,6 +275,7 @@ impl PbrRenderer {
         self.shader_index.clear();
         self.pipeline_cache.clear();
         self.frames.clear();
+        self.last_submitted_slot = None;
         self.post_states.clear();
         self.atlases.clear();
         self.rg_cache.reset_device_resources();
@@ -315,11 +320,14 @@ impl PbrRenderer {
         self.last_prewarmed
     }
 
+    /// Offscreen output from the latest submitted frame on this device.
+    /// Draws skipped or rejected before submission leave it unchanged.
     pub fn output(&self, id: TargetId) -> Option<&gfx::Texture> {
         self.frames
-            .iter()
-            .rev()
-            .find_map(|slot| slot.offscreen_outputs.get(&id).map(|(_, t, _)| t))
+            .get(self.last_submitted_slot?)?
+            .offscreen_outputs
+            .get(&id)
+            .map(|(_, texture, _)| texture)
     }
 
     pub fn draw(
@@ -338,6 +346,7 @@ impl PbrRenderer {
             self.object_storages.clear();
             self.object_storage_groups.clear();
             self.frames.clear();
+            self.last_submitted_slot = None;
             self.post_states.clear();
             self.atlases.clear();
             self.rg_cache.reset_device_resources();
@@ -455,6 +464,7 @@ impl PbrRenderer {
         let mut frame_lists = FrameRendererLists::new();
         let mut atlases = HashMap::new();
         let mut pending_post_states = HashMap::new();
+        let pending_outputs = &mut self.offscreen_scratch;
 
         // Record, compile, execute, and submit while borrowing `frame_slot` in place so any
         // error preserves cached offscreen outputs and uniform/binding pools cleanly.
@@ -486,12 +496,15 @@ impl PbrRenderer {
                 let (out_tex_opt, out_view) = match pass.target.kind {
                     TargetKind::Present => (None, acquired.as_ref().unwrap().color.clone()),
                     TargetKind::Texture => {
-                        let entry = ensure_offscreen_output(
-                            device,
-                            &mut frame_slot.offscreen_outputs,
-                            pass.target,
-                            size,
-                        )?;
+                        // The slot can still hold the published frame. Stage just the
+                        // requested targets so a failed resize leaves it intact.
+                        if let Some(cached) = frame_slot.offscreen_outputs.get(&pass.target.id) {
+                            pending_outputs
+                                .entry(pass.target.id)
+                                .or_insert_with(|| cached.clone());
+                        }
+                        let entry =
+                            ensure_offscreen_output(device, pending_outputs, pass.target, size)?;
                         (Some(entry.0.clone()), entry.1.clone())
                     }
                 };
@@ -711,6 +724,13 @@ impl PbrRenderer {
             ))
         })();
 
+        // The first available slot can have a lower index than the previous one.
+        // Publish exactly this submission's targets and reuse the spare map.
+        if run_result.is_ok() {
+            std::mem::swap(&mut frame_slot.offscreen_outputs, pending_outputs);
+            self.last_submitted_slot = Some(slot_idx);
+        }
+        pending_outputs.clear();
         let (submission, pass_count, rp_group_count, compiled_lists) = match run_result {
             Ok(done) => done,
             Err(err) => {
@@ -882,7 +902,7 @@ impl PbrRenderer {
 
 fn ensure_offscreen_output<'a>(
     device: &dyn gpu::Device,
-    map: &'a mut HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureView)>,
+    map: &'a mut OffscreenOutputs,
     target: RenderTarget,
     size: [u32; 2],
 ) -> Result<(&'a gfx::Texture, &'a gfx::TextureView)> {

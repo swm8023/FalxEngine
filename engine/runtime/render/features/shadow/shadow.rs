@@ -108,6 +108,25 @@ struct Page {
     near: f32,
     far: f32,
     orthographic: bool,
+    cube: bool,
+}
+
+impl Page {
+    // Match the shader's one-based local face numbers. Zero is the sun.
+    fn slot(&self, size: u32) -> usize {
+        if self.orthographic {
+            return 0;
+        }
+        let [x, y, pitch, _] = self.viewport;
+        (1 + x / pitch + (y - size) / pitch * (size / pitch)) as usize
+    }
+
+    fn same_projection(&self, old: &Self) -> bool {
+        Self {
+            viewport: old.viewport,
+            ..*self
+        } == *old
+    }
 }
 
 #[derive(PartialEq)]
@@ -131,6 +150,10 @@ const CUBE_FACES: [Vec3; 6] = [
     Vec3::Z,
     Vec3::NEG_Z,
 ];
+
+// Include unused cells at the end of the last grid row. An oversized
+// future grid can still use the original dense layout without remapping.
+const MAX_SLOTS: usize = (6 * super::MAX_PUNCTUAL_LIGHTS).next_power_of_two();
 
 fn single_cone(light: &PackedPunctual) -> bool {
     // Beyond a 60 degree half-angle a single perspective page loses too much
@@ -157,6 +180,98 @@ fn grid(size: u32, lights: u32, faces: u32) -> (u32, u32, u32) {
 }
 
 impl Layout {
+    fn same_grid(&self, old: &Self) -> bool {
+        self.size == old.size
+            && self.pages.first().map(|p| p.orthographic)
+                == old.pages.first().map(|p| p.orthographic)
+            && self.pages.last().map(|p| p.viewport[2]) == old.pages.last().map(|p| p.viewport[2])
+    }
+
+    fn local_groups(&self) -> impl Iterator<Item = &[Page]> {
+        let mut pages = self.pages.as_slice();
+        if pages.first().is_some_and(|p| p.orthographic) {
+            pages = &pages[1..];
+        }
+        std::iter::from_fn(move || {
+            let n = if pages.first()?.cube { 6 } else { 1 };
+            let (group, rest) = pages.split_at(n);
+            pages = rest;
+            Some(group)
+        })
+    }
+
+    // The light table stays in input order. Reserve entire matching projections
+    // first, then fit new cubes before single cones. Until every group fits,
+    // both the viewports and light addresses keep their valid dense defaults.
+    fn retain_slots(&mut self, old: &Self, lights: &mut PackedLights) {
+        if !self.same_grid(old) || self.pages == old.pages {
+            return;
+        }
+        let [size, height] = self.size;
+        if height == size || lights.punctual.len() > super::MAX_PUNCTUAL_LIGHTS {
+            return;
+        }
+        let pitch = self.pages.last().unwrap().viewport[2];
+        let columns = size / pitch;
+        let capacity = (columns * ((height - size) / pitch)) as usize;
+        if capacity > MAX_SLOTS {
+            return;
+        }
+        let mut used = [false; MAX_SLOTS + 1];
+        let mut slots = [0; super::MAX_PUNCTUAL_LIGHTS];
+        let mut in_order = old.local_groups();
+        for (i, group) in self.local_groups().enumerate() {
+            let matches = |prev: &&[Page]| {
+                prev.len() == group.len()
+                    && !used[prev[0].slot(size)]
+                    && group.iter().zip(*prev).all(|(a, b)| a.same_projection(b))
+            };
+            if let Some(prev) = in_order
+                .next()
+                .filter(matches)
+                .or_else(|| old.local_groups().find(matches))
+            {
+                let slot = prev[0].slot(size);
+                used[slot..slot + group.len()].fill(true);
+                slots[i] = slot;
+            }
+        }
+        if !slots.iter().any(|&slot| slot != 0) {
+            return;
+        }
+        for n in [6, 1] {
+            for (i, group) in self.local_groups().enumerate() {
+                if group.len() != n || slots[i] != 0 {
+                    continue;
+                }
+                let Some(start) = used[1..=capacity]
+                    .windows(n)
+                    .position(|s| !s.contains(&true))
+                else {
+                    return;
+                };
+                slots[i] = start + 1;
+                used[slots[i]..slots[i] + n].fill(true);
+            }
+        }
+
+        let mut pages = self.pages[usize::from(lights.shadow_enabled)..].iter_mut();
+        for (light, slot) in lights
+            .punctual
+            .iter_mut()
+            .filter(|l| l.color_intensity[3] > 0.)
+            .zip(slots)
+        {
+            light.color_intensity[3] = slot as f32;
+            let count = if light.area[2] < 0. { 1 } else { 6 };
+            for (offset, page) in pages.by_ref().take(count).enumerate() {
+                let face = (slot + offset - 1) as u32;
+                page.viewport[0] = face % columns * pitch;
+                page.viewport[1] = size + face / columns * pitch;
+            }
+        }
+    }
+
     fn update_from(
         &self,
         old: &Self,
@@ -168,16 +283,24 @@ impl Layout {
         if same_casters && self == old {
             return PageUpdate::Reuse;
         }
-        if !can_clear_pages || casters.len() != previous.len() || !self.has_clean_pages(old) {
+        if !can_clear_pages || casters.len() != previous.len() || !self.same_grid(old) {
             return PageUpdate::Full;
         }
 
+        // Compare only against the previous frame's active occupants. Holes
+        // may still contain old depth and must be cleared before reuse.
+        let mut occupied = [None; MAX_SLOTS + 1];
+        for page in &old.pages {
+            occupied[page.slot(self.size[0])] = Some(page);
+        }
         let mut dirty: Vec<bool> = self
             .pages
             .iter()
-            .zip(&old.pages)
-            .map(|(a, b)| a != b)
+            .map(|page| occupied[page.slot(self.size[0])] != Some(page))
             .collect();
+        if dirty.iter().all(|&d| d) {
+            return PageUpdate::Full;
+        }
         if !same_casters {
             // Bound the extra CPU work during bulk edits and animation. A
             // full redraw already has to cull all of these objects once.
@@ -214,24 +337,13 @@ impl Layout {
             if dirty.iter().all(|&d| d) {
                 return PageUpdate::Full;
             }
-            if dirty.iter().all(|&d| !d) {
-                return PageUpdate::Reuse;
-            }
         }
-        PageUpdate::Partial(dirty)
-    }
-
-    // Preserve depth only if the whole packing is unchanged. A page is
-    // reusable by position and exact projection, independent of light colour.
-    fn has_clean_pages(&self, previous: &Self) -> bool {
-        self.size == previous.size
-            && self.pages.len() == previous.pages.len()
-            && self
-                .pages
-                .iter()
-                .zip(&previous.pages)
-                .all(|(a, b)| a.viewport == b.viewport)
-            && self.pages.iter().zip(&previous.pages).any(|(a, b)| a == b)
+        if dirty.iter().any(|&d| d) {
+            PageUpdate::Partial(dirty)
+        } else {
+            // A removal or permutation can leave every active tile intact.
+            PageUpdate::Reuse
+        }
     }
 
     fn new(size: u32, lights: &mut PackedLights) -> Self {
@@ -254,6 +366,7 @@ impl Layout {
                 near: 0.5,
                 far: 60.0,
                 orthographic: true,
+                cube: false,
             });
         }
         let mut face = 0;
@@ -305,6 +418,7 @@ impl Layout {
                     near,
                     far,
                     orthographic: false,
+                    cube: directions.len() == CUBE_FACES.len(),
                 });
                 face += 1;
             }
@@ -381,9 +495,12 @@ impl Atlas {
         clear: Option<PipelineKey>,
         resources: &mut DrawResources,
     ) -> Result<(Self, Option<Update>)> {
-        let layout = Layout::new(size, lights);
+        let mut layout = Layout::new(size, lights);
         let desc = RgTextureDesc::d2(layout.size[0], layout.size[1], SHADOW_DEPTH);
         let previous = old.filter(|a| a.layout.size == layout.size);
+        if let Some(old) = previous {
+            layout.retain_slots(&old.layout, lights);
+        }
         let update = match previous {
             Some(old) if !old.needs_redraw => layout.update_from(
                 &old.layout,
@@ -452,7 +569,7 @@ impl Atlas {
                 None,
             );
             tiles.push(Tile {
-                page_index,
+                page_index: page.slot(size) - usize::from(!lights.shadow_enabled),
                 matrix: page.matrix,
                 viewport: page.viewport,
                 frustum,
@@ -675,22 +792,207 @@ mod tests {
         lights.punctual[0].pos_kind[0] -= 0.1;
         lights.punctual[2].dir_range[0] += 0.01;
         let mut next = Layout::new(4096, &mut lights);
-        assert!(next.has_clean_pages(&previous));
-        let dirty = next
-            .pages
-            .iter()
-            .zip(&previous.pages)
-            .enumerate()
-            .filter_map(|(i, (a, b))| (a != b).then_some(i))
-            .collect::<Vec<_>>();
-        assert_eq!(dirty, [1, 8]);
-        next.pages.swap(1, 8);
-        assert!(!next.has_clean_pages(&previous));
-        next.pages.pop();
-        assert!(!next.has_clean_pages(&previous));
+        let update = |layout: &Layout| layout.update_from(&previous, &[], &[], true);
+        let mut dirty = vec![false; 9];
+        dirty[1] = true;
+        dirty[8] = true;
+        assert_eq!(update(&next), PageUpdate::Partial(dirty));
+        next.pages.last_mut().unwrap().viewport[2] -= 1;
+        assert_eq!(update(&next), PageUpdate::Full);
+        assert_eq!(update(&Layout::new(2048, &mut lights)), PageUpdate::Full);
         lights.punctual[1].pos_kind[0] += 0.1;
         lights.shadow_vp = Mat4::from_translation(Vec3::X);
-        assert!(!Layout::new(4096, &mut lights).has_clean_pages(&previous));
+        assert_eq!(update(&Layout::new(4096, &mut lights)), PageUpdate::Full);
+    }
+
+    fn shadow_addresses(lights: &PackedLights) -> Vec<usize> {
+        lights
+            .punctual
+            .iter()
+            .map(|l| l.color_intensity[3] as usize)
+            .collect()
+    }
+
+    #[test]
+    fn shadow_slots_follow_projections_across_reordering_and_duplicates() {
+        let cone = |x| {
+            let mut light = shadow_light(LightKind::Spot, Vec3::NEG_Z, 0.5);
+            light.pos_kind[0] = x;
+            light
+        };
+        let mut lights = with_sun(vec![
+            cone(1.),
+            shadow_light(LightKind::Point, Vec3::Y, 0.5),
+            cone(2.),
+            shadow_light(LightKind::Spot, Vec3::Y, 1.4),
+            cone(1.),
+        ]);
+        lights.punctual[3].pos_kind[0] = 3.;
+        let old = Layout::new(4096, &mut lights);
+        lights.punctual.rotate_left(2);
+        let mut disabled = cone(4.);
+        disabled.color_intensity[3] = 0.;
+        lights.punctual.insert(1, disabled);
+        let mut reordered = Layout::new(4096, &mut lights);
+        let order = |l: &PackedLights| {
+            l.punctual
+                .iter()
+                .map(|p| (p.pos_kind, p.area))
+                .collect::<Vec<_>>()
+        };
+        let original = order(&lights);
+        reordered.retain_slots(&old, &mut lights);
+        assert_eq!(order(&lights), original);
+        assert_eq!(shadow_addresses(&lights), [8, 0, 9, 1, 15, 2]);
+        assert_eq!(
+            reordered.update_from(&old, &[], &[], true),
+            PageUpdate::Reuse
+        );
+        for group in reordered.local_groups() {
+            let first = group[0].slot(4096);
+            assert!(group == &old.pages[first..first + group.len()]);
+        }
+
+        // Same eye but different near plane: invalidate all six faces.
+        lights.punctual[2].cone_params[2] *= 2.;
+        let mut moved = Layout::new(4096, &mut lights);
+        moved.retain_slots(&reordered, &mut lights);
+        let mut dirty = vec![false; 16];
+        dirty[2..8].fill(true);
+        assert_eq!(
+            moved.update_from(&reordered, &[], &[], true),
+            PageUpdate::Partial(dirty)
+        );
+    }
+
+    #[test]
+    fn shadow_slots_fit_cubes_before_cones_and_fall_back_when_fragmented() {
+        let cone = |x| {
+            let mut light = shadow_light(LightKind::Spot, Vec3::NEG_Z, 0.5);
+            light.pos_kind[0] = x as f32;
+            light
+        };
+        let cube = || shadow_light(LightKind::Point, Vec3::Y, 0.4);
+        let mut lights = with_sun((1..=12).map(cone).collect());
+        let old = Layout::new(4096, &mut lights);
+        assert_eq!(old.size, [4096, 7168]);
+
+        // Delete two interior tiles. Neither hole belongs to the new layout,
+        // so putting the very same projections back must still redraw them.
+        lights.punctual.remove(8);
+        lights.punctual.remove(1);
+        let mut sparse = Layout::new(4096, &mut lights);
+        sparse.retain_slots(&old, &mut lights);
+        assert_eq!(shadow_addresses(&lights), [1, 3, 4, 5, 6, 7, 8, 10, 11, 12]);
+        assert_eq!(sparse.update_from(&old, &[], &[], true), PageUpdate::Reuse);
+        lights.punctual.insert(1, cone(2));
+        lights.punctual.insert(8, cone(9));
+        let mut restored = Layout::new(4096, &mut lights);
+        restored.retain_slots(&sparse, &mut lights);
+        let mut dirty = vec![false; 13];
+        dirty[2] = true;
+        dirty[9] = true;
+        assert_eq!(
+            restored.update_from(&sparse, &[], &[], true),
+            PageUpdate::Partial(dirty)
+        );
+        assert_eq!(
+            restored.update_from(&sparse, &[], &[], false),
+            PageUpdate::Full
+        );
+
+        // Reserve 7..9. Only 1..6 can fit a cube, even though the new cone
+        // is earlier in the light table. Its address must skip the cube.
+        lights.punctual = vec![cone(20), cone(7), cone(8), cone(9), cube()];
+        let mut fitted = Layout::new(4096, &mut lights);
+        fitted.retain_slots(&old, &mut lights);
+        assert_eq!(shadow_addresses(&lights), [10, 7, 8, 9, 1]);
+        let mut dirty = vec![true; 11];
+        dirty[0] = false;
+        dirty[2..5].fill(false);
+        assert_eq!(
+            fitted.update_from(&old, &[], &[], true),
+            PageUpdate::Partial(dirty)
+        );
+
+        // Eight holes but no run of six. Neither the page table nor the
+        // shader addresses may contain a partially committed allocation.
+        lights.punctual = vec![cone(2), cube(), cone(5), cone(8), cone(11)];
+        let mut fragmented = Layout::new(4096, &mut lights);
+        fragmented.retain_slots(&old, &mut lights);
+        assert_eq!(shadow_addresses(&lights), [1, 2, 8, 9, 10]);
+        assert!(fragmented == Layout::new(4096, &mut lights));
+    }
+
+    #[test]
+    fn shadow_tail_pages_are_cleared_on_add_and_forgotten_on_removal() {
+        // Five cubes and eight cones fill 38 of 42 available local tiles.
+        let mut lights = with_sun(
+            (0..15)
+                .map(|i| {
+                    let kind = if i < 5 {
+                        LightKind::Point
+                    } else {
+                        LightKind::Spot
+                    };
+                    let mut light = shadow_light(kind, Vec3::NEG_Z, 0.5);
+                    light.pos_kind[0] = i as f32;
+                    light.color_intensity[3] = if i < 13 { 1. } else { 0. };
+                    light
+                })
+                .collect(),
+        );
+        lights.shadow_enabled = false;
+        let off = Layout::new(4096, &mut lights);
+        assert_eq!(off.size, [4096, 7606]);
+        assert_eq!(off.pages.len(), 38);
+        assert_eq!(lights.punctual[12].color_intensity[3], 38.);
+        assert!(
+            lights.punctual[13..]
+                .iter()
+                .all(|l| l.color_intensity[3] == 0.)
+        );
+        for light in &mut lights.punctual[13..] {
+            light.color_intensity[3] = 1.;
+        }
+        let on = Layout::new(4096, &mut lights);
+        assert_eq!(on.size, off.size);
+        assert_eq!(on.pages.len(), 40);
+        assert_eq!(on.pages[38].viewport, [1755, 7021, 585, 585]);
+        assert_eq!(on.pages[39].viewport, [2340, 7021, 585, 585]);
+        assert_eq!(lights.punctual[13].color_intensity[3], 39.);
+        assert_eq!(lights.punctual[14].color_intensity[3], 40.);
+
+        let mut dirty = vec![false; 40];
+        dirty[38..].fill(true);
+        let update = |new: &Layout, old: &Layout| new.update_from(old, &[], &[], true);
+        assert_eq!(update(&on, &off), PageUpdate::Partial(dirty.clone()));
+        assert_eq!(update(&off, &on), PageUpdate::Reuse);
+        assert_eq!(on.update_from(&off, &[], &[], false), PageUpdate::Full);
+
+        // A different projection in the shared prefix must also be redrawn.
+        lights.punctual[6].pos_kind[1] += 0.5;
+        let changed = Layout::new(4096, &mut lights);
+        dirty[31] = true;
+        assert_eq!(update(&changed, &off), PageUpdate::Partial(dirty.clone()));
+        dirty.truncate(38);
+        assert_eq!(update(&off, &changed), PageUpdate::Partial(dirty));
+
+        lights.shadow_enabled = true;
+        let sun = Layout::new(4096, &mut lights);
+        assert_eq!(update(&sun, &changed), PageUpdate::Full);
+        assert_eq!(update(&changed, &sun), PageUpdate::Full);
+
+        // No common tile: even a same-size atlas must clear on the last
+        // sun's removal and redraw when it returns.
+        lights.punctual.clear();
+        let sun_only = Layout::new(4096, &mut lights);
+        lights.shadow_enabled = false;
+        let empty = Layout::new(4096, &mut lights);
+        assert_eq!(empty.size, sun_only.size);
+        assert_eq!(update(&empty, &sun_only), PageUpdate::Full);
+        assert_eq!(update(&empty, &empty), PageUpdate::Reuse);
+        assert_eq!(update(&sun_only, &empty), PageUpdate::Full);
     }
 
     #[test]
