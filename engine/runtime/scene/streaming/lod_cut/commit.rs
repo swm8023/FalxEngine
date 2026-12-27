@@ -45,7 +45,9 @@ fn allowed_tier(job: &Job, node: &LodCutNode, groups: Option<&GroupResidencyTabl
     if !job.visible || !in_cut(groups, node.parent_group_id, node.represents_group) {
         return None;
     }
-    if node.parent_group_id.is_some() {
+    // If selection already forced the entry, the same metric and active
+    // tier would select the same target. A newly split parent needs a retry.
+    if node.parent_group_id.is_some() && !job.forced_entry {
         // The parent can become split this frame, once the entry tier is ready.
         select_ideal_lod_tier(node, job.metric, true).map(|v| v as u8)
     } else {
@@ -136,16 +138,22 @@ pub(crate) fn commit_bindings(
             }
             work.jobs.push(Job {
                 entity,
+                retargeted: false,
                 visible,
                 manual: false,
-                reuse_tiers: false,
-                metric: compute_metric_value(
-                    node.metric,
-                    &work.sources,
-                    work.tan_half_fov,
-                    node.own_center,
-                    node.own_radius,
-                ),
+                reuse_tiers: TierReuse::None,
+                forced_entry: false,
+                metric: if visible && node.parent_group_id.is_some() {
+                    compute_metric_value(
+                        node.metric,
+                        &work.sources,
+                        work.tan_half_fov,
+                        node.own_center,
+                        node.own_radius,
+                    )
+                } else {
+                    0.
+                },
                 desired: SmallVec::new(),
                 meshes: SmallVec::new(),
                 tiers: cache.tiers.clone(),

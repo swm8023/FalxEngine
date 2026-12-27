@@ -222,7 +222,7 @@ fn play_waits_for_temporary_partition_even_if_source_is_in_store() {
             data_layers: vec![],
             persistent_section: uid("cell-0"),
             sections: vec![desc(1, 0., 60)],
-            groups: vec![],
+            groups: vec![test_group()],
         }),
     );
     store.upsert_cell(uid("cell-0"), Arc::new(cell(0, 0., 20, 1)));
@@ -238,6 +238,22 @@ fn play_waits_for_temporary_partition_even_if_source_is_in_store() {
         20
     );
     assert!(world.resolve_instance_path(&[1, 90]).is_none());
+    let anchor = world.source_id_to_entity[&1];
+    let bounds = |world: &World| {
+        let group = &world.group_residency().unwrap().states[0];
+        (group.center.x, group.radius)
+    };
+    assert_eq!(bounds(&world), (500., 1.));
+    world.ecs.clear_trackers();
+    step_world_streaming(&mut world, &store, &mut lifecycle);
+    assert_eq!(bounds(&world), (500., 1.));
+    for x in [70., -40.] {
+        use crate::foundation::math::{Mat4, Vec3};
+        world.ecs.get_mut::<WorldTransform>(anchor).unwrap().model =
+            Mat4::from_translation(Vec3::X * x) * Mat4::from_scale(Vec3::new(1., 2., 3.));
+        step_world_streaming(&mut world, &store, &mut lifecycle);
+        assert_eq!(bounds(&world), (x, 3.));
+    }
     assert_eq!(
         lifecycle
             .entry(uid("outpost"), ResourceKind::Scene)
@@ -687,6 +703,97 @@ fn cell_exit_preserves_reused_slots_and_runs_hooks_before_the_next_batch() {
     assert!(!world.ecs.contains_entity(dynamic));
     assert_eq!(world.views[0].cameras, [main, slot]);
     assert_eq!(world.ecs.resource::<Removed>().0, [child, dynamic]);
+}
+
+fn test_group() -> crate::fileloader::world_format::GroupDesc {
+    crate::fileloader::world_format::GroupDesc {
+        group_id: 7,
+        center: [0.; 3],
+        radius: 1.,
+        metric: Default::default(),
+        enter_threshold: 1.,
+        exit_threshold: 2.,
+        total_children: 4,
+        proxy_section: None,
+        data_layers: vec![],
+        parent_group_id: None,
+    }
+}
+
+#[test]
+fn sibling_exit_publishes_group_counts_before_hooks_and_flushes_each_removal() {
+    use crate::ecs::{BevyChildren, ChildOf, Component, EcsWorld, Entity, Resource};
+    #[derive(Component)]
+    struct Tracked;
+    #[derive(Resource, Default)]
+    struct Events(Vec<(Entity, bool)>);
+
+    let (mut world, store, mut lifecycle) = budget_fixture();
+    let anchor = world.source_id_to_entity[&1];
+    world.streaming_state_mut().unwrap().boxes[0].placement = Some(anchor);
+    let mut manifest = (*world.streaming_state().unwrap().manifest).clone();
+    manifest.groups.push(test_group());
+    let mut table = GroupResidencyTable::from_manifest(&manifest, &Default::default());
+    table.get_mut(7).unwrap().ready_children = 4;
+    world.ecs.insert_resource(table);
+    world.ecs.insert_resource(Events::default());
+    world
+        .ecs
+        .register_component_hooks::<Tracked>()
+        .on_remove(|mut ecs, ctx| {
+            assert_eq!(
+                ecs.resource::<GroupResidencyTable>()
+                    .get(7)
+                    .unwrap()
+                    .ready_children,
+                1
+            );
+            let id = ctx.entity;
+            ecs.resource_mut::<Events>().0.push((id, false));
+            ecs.commands().queue(move |ecs: &mut EcsWorld| {
+                assert!(!ecs.contains_entity(id));
+                ecs.resource_mut::<Events>().0.push((id, true));
+            });
+        });
+    let survivor = world.ecs.spawn(ChildOf(anchor)).id();
+    let mut members = world
+        .mount_cell(&cell(1, 0., 2, 2), &store, TargetId(1))
+        .unwrap();
+    members.push(
+        world
+            .ecs
+            .spawn((ChildOf(anchor), CellMembership(CellId(1))))
+            .id(),
+    );
+    for &entity in &members {
+        let mut node = World::build_lod_cut_node(
+            &LodSpec {
+                parent_group: Some(7),
+                ..Default::default()
+            },
+            None,
+            [0.; 3],
+            Default::default(),
+        )
+        .unwrap();
+        node.reported_ready_as_child = true;
+        let lease =
+            lifecycle.acquire_lease(uid("shared"), ResourceKind::Mesh, PRIORITY_NORMAL, false);
+        node.leased_lods.push((0, vec![lease]));
+        world.ecs.entity_mut(entity).insert((Tracked, node));
+    }
+    members.reverse();
+    assert_eq!(world.unmount_cell(CellId(1), Some(&mut lifecycle)), members);
+    assert_eq!(
+        world.ecs.get::<BevyChildren>(anchor).unwrap().to_vec(),
+        [survivor]
+    );
+    assert_eq!(lifecycle.stats().active_leases, 0);
+    let expected: Vec<_> = members
+        .into_iter()
+        .flat_map(|e| [(e, false), (e, true)])
+        .collect();
+    assert_eq!(world.ecs.resource::<Events>().0, expected);
 }
 
 #[test]

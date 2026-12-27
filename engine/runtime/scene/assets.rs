@@ -485,6 +485,28 @@ impl AssetStore {
             .copied()
     }
 
+    /// Check a placement's address and revision under one read lock. Only
+    /// mounting needs an owning reference to the scene or manifest payload.
+    pub(super) fn level_entry(
+        &self,
+        scene: AssetUid,
+        editing: bool,
+    ) -> (AssetUid, ResourceKind, Option<u64>) {
+        let assets = self.inner.read().unwrap();
+        if !editing && let Some(&id) = assets.scene_manifests.get(&scene) {
+            return (
+                id,
+                ResourceKind::WorldManifest,
+                assets.world_manifests.version_by_uid(id),
+            );
+        }
+        (
+            scene,
+            ResourceKind::Scene,
+            assets.scenes.version_by_uid(scene),
+        )
+    }
+
     pub fn upsert_world_manifest(
         &self,
         uid: AssetUid,

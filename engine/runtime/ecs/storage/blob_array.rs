@@ -1,6 +1,6 @@
-use alloc::alloc::handle_alloc_error;
 use crate::foundation::ptr::{OwningPtr, Ptr, PtrMut};
 use crate::foundation::utils::OnDrop;
+use alloc::alloc::handle_alloc_error;
 use core::{alloc::Layout, cell::UnsafeCell, num::NonZeroUsize, ptr::NonNull};
 
 use crate::ecs::query::DebugCheckedUnwrap;
@@ -548,6 +548,66 @@ impl BlobArray {
         if let Some(drop) = drop {
             drop(value);
         }
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use crate::ecs::{Component, DetectChanges, EcsWorld};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn removing_a_middle_row_moves_the_tail_and_drops_each_value_once() {
+        static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Component)]
+        struct Marker;
+        impl Drop for Marker {
+            fn drop(&mut self) {
+                ZST_DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[derive(Component)]
+        struct Owned(Box<usize>);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1 << *self.0, Ordering::Relaxed);
+            }
+        }
+        #[derive(Component)]
+        #[repr(align(64))]
+        struct Wide([u8; 129]);
+        #[derive(Component)]
+        #[component(storage = "SparseSet")]
+        struct Sparse(String);
+
+        let mut world = EcsWorld::new();
+        let [first, middle, last] = [0, 1, 2].map(|i| {
+            world.increment_change_tick();
+            world
+                .spawn((
+                    Marker,
+                    Owned(Box::new(i)),
+                    Wide([i as u8; 129]),
+                    Sparse(i.to_string()),
+                ))
+                .id()
+        });
+        let tick = world.entity(last).get_ref::<Wide>().unwrap().last_changed();
+        assert!(world.despawn(middle));
+        assert_eq!(DROPS.load(Ordering::Relaxed), 2);
+        assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 1);
+        assert_eq!(world.entity(last).location().table_row.index(), 1);
+        let wide = world.entity(last).get_ref::<Wide>().unwrap();
+        assert_eq!(wide.last_changed(), tick);
+        assert_eq!(wide.0, [2; 129]);
+        assert_eq!(*world.get::<Owned>(last).unwrap().0, 2);
+        assert_eq!(world.get::<Sparse>(last).unwrap().0, "2");
+        assert!(world.despawn(first));
+        assert_eq!(world.get::<Sparse>(last).unwrap().0, "2");
+        assert!(world.despawn(last));
+        assert_eq!(DROPS.load(Ordering::Relaxed), 7);
+        assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 3);
     }
 }
 

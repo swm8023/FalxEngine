@@ -507,7 +507,10 @@ pub(crate) struct CachedBindings {
 #[derive(Resource, Copy, Clone, Debug, Default)]
 pub struct BindingStats {
     pub full_refresh: bool,
+    /// Eligible nodes, including those inspected through tick columns only.
     pub lod_scanned: usize,
+    /// Rows visited by the selection loop after stationary filtering.
+    pub lod_visited: usize,
     pub lod_selected: usize,
     pub lod_reused: usize,
     /// Both the previous and next targets exist and refer to different tiers.
@@ -520,11 +523,20 @@ pub struct BindingStats {
     pub leases_released: usize,
 }
 
+#[derive(Clone, Copy)]
+enum TierReuse {
+    None,
+    All,
+    UnchangedMeshes,
+}
+
 struct Job {
     entity: Entity,
+    retargeted: bool,
     visible: bool,
     manual: bool,
-    reuse_tiers: bool,
+    reuse_tiers: TierReuse,
+    forced_entry: bool,
     metric: f32,
     desired: SmallVec<[(u8, u8); 4]>,
     meshes: SmallVec<[AssetUid; 2]>,
@@ -562,7 +574,7 @@ pub(crate) struct BindingWork {
     readiness: u64,
     refresh: bool,
     changed_assets: HashMap<AssetKey, Invalidation>,
-    changed_inputs: fixedbitset::FixedBitSet,
+    changed_inputs: filter::ChangedInputs,
     only_mesh_changes: bool,
     mesh_changes: MeshChanges,
     retirements: usize,
@@ -800,6 +812,101 @@ mod mesh_bindings {
         let members = world.ecs.resource::<BindingWork>().members.get(7);
         assert_eq!(members.len(), 2);
         assert!(members.contains(&child) && members.contains(&proxy));
+    }
+
+    #[test]
+    fn stationary_view_tracks_live_motion_and_sparse_renderer_edits() {
+        let mut world = World::new(crate::foundation::WorldId(909));
+        let store = AssetStore::default();
+        let mut mgr = AssetLifecycleManager::default();
+        let mesh = crate::fileloader::uid::builtin_uids::cube_mesh();
+        let renderer = MeshRenderer {
+            mesh: store.mesh_handle(mesh),
+            materials: vec![],
+            lightmap: None,
+            cast_shadow: true,
+            receive_shadow: true,
+            reflection_plane: None,
+            render_layer_mask: 1,
+        };
+        world
+            .ecs
+            .insert_resource(StreamingSources(smallvec::smallvec![([0.; 3], 1.)]));
+        let fixed: Vec<_> = (0..67)
+            .map(|_| world.ecs.spawn((renderer.clone(), Visibility(true))).id())
+            .collect();
+        let moving = world
+            .ecs
+            .spawn((
+                renderer,
+                WorldTransform::default(),
+                LodCutNode {
+                    metric: LodMetric::Distance,
+                    own_center: Vec3::ZERO,
+                    own_radius: 1.,
+                    use_live_transform: true,
+                    max_range: 10.,
+                    represents_group: None,
+                    parent_group_id: None,
+                    entry_lod: 0,
+                    tiers: Arc::from([LodTierRef {
+                        mesh,
+                        materials: Box::default(),
+                        use_renderer_mesh: false,
+                        use_renderer_materials: false,
+                        enter_threshold: 10.,
+                        exit_threshold: 12.,
+                        preload_margin: 0.,
+                    }]),
+                    target_lod: None,
+                    active_lod: None,
+                    leased_lods: SmallVec::new(),
+                    reported_ready_as_child: false,
+                    reported_ready_as_proxy: false,
+                },
+            ))
+            .id();
+        let mut step = |world: &mut World| {
+            step_lod_residency_and_cut(world, &store, &mut mgr);
+            *world.ecs.resource::<BindingStats>()
+        };
+        let visible = |world: &World, e| world.ecs.get::<MeshBinding>(e).unwrap().is_visible();
+        step(&mut world);
+        step(&mut world);
+        let idle = step(&mut world);
+        assert_eq!(
+            (idle.lod_scanned, idle.lod_visited, idle.mesh_scanned),
+            (1, 0, 0)
+        );
+        assert_eq!(idle.lod_selected, 0);
+        assert!(visible(&world, moving));
+        world
+            .ecs
+            .get_mut::<WorldTransform>(moving)
+            .unwrap()
+            .model
+            .w_axis
+            .x = 14.;
+        world.ecs.get_mut::<Visibility>(fixed[65]).unwrap().0 = false;
+        world
+            .ecs
+            .get_mut::<MeshRenderer>(fixed[65])
+            .unwrap()
+            .cast_shadow = false;
+        let stats = step(&mut world);
+        assert_eq!((stats.lod_selected, stats.mesh_scanned), (1, 1));
+        assert!(!visible(&world, moving) && !visible(&world, fixed[65]));
+        assert!(visible(&world, fixed[64]));
+        world.ecs.entity_mut(fixed[65]).remove::<Visibility>();
+        world
+            .ecs
+            .get_mut::<WorldTransform>(moving)
+            .unwrap()
+            .model
+            .w_axis
+            .x = 10.;
+        step(&mut world);
+        assert!(visible(&world, moving) && visible(&world, fixed[65]));
     }
 
     #[test]

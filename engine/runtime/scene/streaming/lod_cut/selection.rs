@@ -1,7 +1,10 @@
 //! LOD selection is independent of payload readiness. The following system
 //! resolves tier references and fixed renderers into requests for actual meshes.
 use super::*;
-use crate::ecs::{Changed, Or};
+use crate::ecs::{
+    Or,
+    prelude::{Has, Local},
+};
 
 #[derive(crate::ecs::query::QueryData)]
 pub(crate) struct Inputs {
@@ -27,23 +30,113 @@ pub(crate) struct Removals<'w, 's> {
     lod: RemovedComponents<'w, 's, LodCutNode>,
 }
 
-// Stream through change ticks once for both renderer kinds. The common case
-// needs no access to the material, skin, layer or renderer payloads.
-pub(crate) type InputChanges = (
-    Or<(With<LodCutNode>, With<MeshRenderer>)>,
-    Or<(
-        Changed<MeshRenderer>,
-        Changed<Visibility>,
-        Changed<AssetLoadMode>,
-        Changed<LevelActivity>,
-        Changed<SourceActivity>,
-        Changed<DataLayerMembership>,
-        Changed<InstanceMaterialOverrides>,
-        Changed<AuthoredMaterialOverrides>,
-        Changed<SkinPose>,
-    )>,
+type InputTicks = (
+    Entity,
+    Has<LodCutNode>,
+    Option<Ref<'static, MeshRenderer>>,
+    Option<Ref<'static, Visibility>>,
+    Option<Ref<'static, AssetLoadMode>>,
+    Option<Ref<'static, LevelActivity>>,
+    Option<Ref<'static, SourceActivity>>,
+    Option<Ref<'static, DataLayerMembership>>,
+    Option<Ref<'static, InstanceMaterialOverrides>>,
+    Option<Ref<'static, AuthoredMaterialOverrides>>,
+    Option<Ref<'static, SkinPose>>,
 );
 
+type Renderables = Or<(With<LodCutNode>, With<MeshRenderer>)>;
+
+#[derive(crate::ecs::system::SystemParam)]
+pub(crate) struct Changes<'w, 's> {
+    inputs: Query<'w, 's, InputTicks, Renderables>,
+    candidates: Local<'s, Vec<Entity>>,
+}
+
+impl Changes<'_, '_> {
+    fn collect(
+        &self,
+        changed: &mut filter::ChangedInputs,
+        tick: crate::ecs::system::SystemChangeTick,
+    ) {
+        changed.clear();
+        if let Ok(tables) = self.inputs.contiguous_iter() {
+            for (
+                entities,
+                lod,
+                renderer,
+                visibility,
+                mode,
+                level,
+                source,
+                layers,
+                gameplay,
+                authored,
+                skin,
+            ) in tables
+            {
+                let columns = [
+                    renderer.map(|c| c.changed_ticks_slice()),
+                    visibility.map(|c| c.changed_ticks_slice()),
+                    mode.map(|c| c.changed_ticks_slice()),
+                    level.map(|c| c.changed_ticks_slice()),
+                    source.map(|c| c.changed_ticks_slice()),
+                    layers.map(|c| c.changed_ticks_slice()),
+                    gameplay.map(|c| c.changed_ticks_slice()),
+                    authored.map(|c| c.changed_ticks_slice()),
+                    skin.map(|c| c.changed_ticks_slice()),
+                ];
+                filter::collect_input_ticks(
+                    changed,
+                    entities,
+                    lod,
+                    &columns,
+                    tick.last_run(),
+                    tick.this_run(),
+                );
+            }
+        } else {
+            // A custom sparse disabling filter can make a query non-dense.
+            for (
+                entity,
+                lod,
+                renderer,
+                visibility,
+                mode,
+                level,
+                source,
+                layers,
+                gameplay,
+                authored,
+                skin,
+            ) in &self.inputs
+            {
+                if renderer.is_some_and(|c| c.is_changed())
+                    || visibility.is_some_and(|c| c.is_changed())
+                    || mode.is_some_and(|c| c.is_changed())
+                    || level.is_some_and(|c| c.is_changed())
+                    || source.is_some_and(|c| c.is_changed())
+                    || layers.is_some_and(|c| c.is_changed())
+                    || gameplay.is_some_and(|c| c.is_changed())
+                    || authored.is_some_and(|c| c.is_changed())
+                    || skin.is_some_and(|c| c.is_changed())
+                {
+                    changed.insert(entity, lod);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) type LodRow<'w> = (
+    Entity,
+    Mut<'w, LodCutNode>,
+    Mut<'w, LodWindow>,
+    Option<Ref<'w, WorldTransform>>,
+    Option<&'w CachedBindings>,
+    Option<&'w MeshBinding>,
+);
+
+#[inline]
 fn invalidation(
     work: &BindingWork,
     cache: Option<&CachedBindings>,
@@ -56,6 +149,15 @@ fn invalidation(
     if work.only_mesh_changes && cache.is_some_and(|c| !c.meshes.intersects(&work.mesh_changes)) {
         return None;
     }
+    exact_invalidation(work, cache, binding)
+}
+
+fn exact_invalidation(
+    work: &BindingWork,
+    cache: Option<&CachedBindings>,
+    binding: Option<&MeshBinding>,
+) -> Option<Invalidation> {
+    let changes = &work.changed_assets;
     // Most moving frames deliver geometry only. A graph has at most one
     // mesh key. Avoid chasing the full palette and texture list in that case.
     let graph_change = |graph: &PreparedMesh| {
@@ -136,6 +238,56 @@ fn share_tiers(pool: &mut HashMap<u64, Weak<[LodTierRef]>>, node: &mut Mut<'_, L
     }
 }
 
+// When the sources and groups are stable, a whole table can stay cold.
+// A moving transform, an edit or a prior commit can all invalidate a row.
+// The optional mesh filter is conservative, including outgoing bindings.
+fn collect_stationary(
+    nodes: &Query<LodRow<'static>>,
+    work: &BindingWork,
+    candidates: &mut Vec<Entity>,
+    count: usize,
+) -> bool {
+    candidates.clear();
+    let Ok(tables) = nodes.contiguous_iter() else {
+        return false;
+    };
+    let assets = !work.changed_assets.is_empty();
+    // A bulk edit or upload can invalidate most of a table. Bound scratch
+    // space and switch back to sequential access for that case.
+    let limit = (count / 8).max(64);
+    for (entities, lods, _, transforms, caches, bindings) in tables {
+        let last = lods.last_run_tick();
+        let this = lods.this_run_tick();
+        let edits = lods.changed_ticks_slice();
+        let motion = transforms.map(|t| t.changed_ticks_slice());
+        let check_assets = assets && (caches.is_some() || bindings.is_some());
+        for start in (0..entities.len()).step_by(64) {
+            let end = (start + 64).min(entities.len());
+            if !work.changed_inputs.lod
+                && !check_assets
+                && !filter::any_changed(&edits[start..end], last, this)
+                && !motion.is_some_and(|m| filter::any_changed(&m[start..end], last, this))
+            {
+                continue;
+            }
+            for i in start..end {
+                if edits[i].is_newer_than(last, this)
+                    || motion.is_some_and(|m| m[i].is_newer_than(last, this))
+                    || (work.changed_inputs.lod && work.changed_inputs.contains(entities[i]))
+                    || (check_assets
+                        && caches.is_none_or(|c| c[i].meshes.intersects(&work.mesh_changes)))
+                {
+                    candidates.push(entities[i]);
+                    if candidates.len() > limit {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn select_lod(
     tick: crate::ecs::system::SystemChangeTick,
@@ -150,17 +302,10 @@ pub(crate) fn select_lod(
     state: Option<Res<WorldStreamingState>>,
     groups: Option<Res<GroupResidencyTable>>,
     mut removed: Removals,
-    live: Query<()>,
-    changes: Query<Entity, InputChanges>,
+    live: Query<Has<LodCutNode>>,
+    mut changes: Changes,
     inputs: Query<Inputs>,
-    mut nodes: Query<(
-        Entity,
-        &mut LodCutNode,
-        &mut LodWindow,
-        Option<Ref<WorldTransform>>,
-        Option<&CachedBindings>,
-        Option<&MeshBinding>,
-    )>,
+    mut nodes: Query<LodRow<'static>>,
 ) {
     let work = &mut *work;
     let stats = &mut *stats;
@@ -173,20 +318,14 @@ pub(crate) fn select_lod(
     work.removed.clear();
     // A new index is built from live entities each tick. Even if an entity
     // slot gets recycled between systems it can only cause an extra refresh.
-    work.changed_inputs.clear();
-    // QueryIter::for_each folds whole tables, keeping optional-column checks
-    // out of the per-entity cursor on this high-volume tick scan.
-    changes.iter().for_each(|entity| {
-        work.changed_inputs
-            .grow_and_insert(entity.index_u32() as usize);
-    });
+    changes.collect(&mut work.changed_inputs, tick);
     // Changed<T> alone cannot detect the removal of an override or gate.
     let mut had_removals = false;
     let mut record_removal = |e| {
         had_removals = true;
-        if live.contains(e) {
+        if let Ok(lod) = live.get(e) {
             work.removed.insert(e);
-            work.changed_inputs.grow_and_insert(e.index_u32() as usize);
+            work.changed_inputs.insert(e, lod);
         }
     };
     removed.renderer.read().for_each(&mut record_removal);
@@ -292,26 +431,36 @@ pub(crate) fn select_lod(
     work.has_groups = has_groups;
     let group_inputs_changed = work.groups_dirty;
     stats.lod_scanned = nodes.count();
-    // No payload reads on a settled frame. Include output changes from the
-    // last commit: a new active tier can move the hysteresis boundary.
-    if !camera_changed
+    let sparse = !camera_changed
         && !group_inputs_changed
         && !work.refresh
-        && work.changed_assets.is_empty()
-        && work.changed_inputs.is_clear()
-        && !nodes
-            .iter_mut()
-            .fold(false, |changed, (_, node, _, transform, ..)| {
-                changed | node.is_changed() | transform.is_some_and(|wt| wt.is_changed())
-            })
-    {
-        work.members.finish();
-        return;
-    }
-    let check_inputs = !work.changed_inputs.is_clear();
+        && work.only_mesh_changes
+        && collect_stationary(&nodes, work, &mut changes.candidates, stats.lod_scanned);
+    stats.lod_visited = if sparse {
+        changes.candidates.len()
+    } else {
+        stats.lod_scanned
+    };
+    let check_inputs = work.changed_inputs.lod;
     let check_assets = !work.changed_assets.is_empty();
     let mut last_parent = None;
-    for (entity, mut node, mut window, transform, cache, binding) in &mut nodes {
+    // Keep one loop body for both passes. A moving source streams contiguous
+    // rows, while a stationary source visits only the recorded candidates.
+    let (mut all, mut dirty) = if sparse {
+        (
+            None,
+            Some(nodes.iter_many_mut(&*changes.candidates).matched()),
+        )
+    } else {
+        (Some(nodes.iter_mut()), None)
+    };
+    while let Some((entity, mut node, mut window, transform, cache, binding)) =
+        if let Some(all) = &mut all {
+            all.next()
+        } else {
+            dirty.as_mut().unwrap().fetch_next()
+        }
+    {
         let grouped = node.parent_group_id.is_some() || node.represents_group.is_some();
         // A lease update or cut switch since the previous selection is an
         // output of this pipeline. Only later edits invalidate the tier inputs.
@@ -330,9 +479,8 @@ pub(crate) fn select_lod(
                 work.targets.invalidate();
             }
         }
-        let inputs_dirty = work.refresh
-            || edited
-            || (check_inputs && work.changed_inputs.contains(entity.index_u32() as usize));
+        let inputs_dirty =
+            work.refresh || edited || (check_inputs && work.changed_inputs.contains(entity));
         let change = if inputs_dirty {
             Some(Invalidation::Payload)
         } else if check_assets {
@@ -469,8 +617,8 @@ pub(crate) fn select_lod(
         {
             continue;
         }
-        work.targets.before(&node);
         if retarget {
+            work.targets.before(&node);
             stats.lod_switches += usize::from(node.target_lod.is_some() && target_lod.is_some());
             node.target_lod = target_lod;
         }
@@ -481,9 +629,17 @@ pub(crate) fn select_lod(
         };
         work.jobs.push(Job {
             entity,
+            retargeted: retarget,
             visible,
             manual,
-            reuse_tiers: change != Some(Invalidation::Payload),
+            reuse_tiers: if change != Some(Invalidation::Payload) {
+                TierReuse::All
+            } else if !inputs_dirty && work.only_mesh_changes && desired.len() > 1 {
+                TierReuse::UnchangedMeshes
+            } else {
+                TierReuse::None
+            },
+            forced_entry: force_entry && target_lod.is_some(),
             metric: metric_val,
             desired,
             meshes: SmallVec::new(),
@@ -525,13 +681,18 @@ pub(crate) fn mesh_demand(
             });
         }
     }
-    if !work.refresh && work.changed_assets.is_empty() && work.changed_inputs.is_clear() {
+    let any_fixed_edits = !work.changed_inputs.fixed.is_empty();
+    let sparse = !work.refresh && work.changed_assets.is_empty();
+    if sparse && !any_fixed_edits {
         stats.mesh_changed = work.jobs.len();
         return;
     }
-    for (entity, cache, binding) in &fixed {
+    let mut all = fixed.iter();
+    let mut edited = fixed.iter_many(&work.changed_inputs.fixed).matched();
+    while let Some((entity, cache, binding)) = if sparse { edited.next() } else { all.next() } {
         stats.mesh_scanned += 1;
-        let dirty = work.refresh || work.changed_inputs.contains(entity.index_u32() as usize);
+        let dirty =
+            sparse || work.refresh || (any_fixed_edits && work.changed_inputs.contains(entity));
         let tiers = if dirty {
             PreparedTiers::new()
         } else {
@@ -560,9 +721,11 @@ pub(crate) fn mesh_demand(
         }
         work.jobs.push(Job {
             entity,
+            retargeted: false,
             visible,
             manual: mode == AssetLoadMode::OnDemand,
-            reuse_tiers: false,
+            reuse_tiers: TierReuse::None,
+            forced_entry: false,
             metric: 0.,
             desired,
             meshes,

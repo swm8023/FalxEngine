@@ -3,11 +3,10 @@
 //! reads are shared by UID, but each placement gets its own hierarchy and holds.
 use super::section_box::{CellRuntime, collect_streaming_sources};
 use super::{
-    CellMembership, GroupResidencyState, LevelActivity, LodCutNode, PRIORITY_CRITICAL,
-    WorldStreamingState,
+    CellMembership, GroupResidencyState, LevelActivity, PRIORITY_CRITICAL, WorldStreamingState,
 };
 use crate::{
-    ecs::{Component, EcsWorldExt, Entity, Resource, With},
+    ecs::{Component, DetectChanges, EcsWorldExt, Entity, Resource, Tick, With},
     fileloader::{
         cooked::{CellAsset, CellId, SceneAsset, WorldManifest},
         ecs_asset::PersistentId,
@@ -74,19 +73,37 @@ struct Placement {
     persistent: Option<AssetLease>,
     root: Option<CellId>,
     cells: HashMap<CellId, CellId>,
-    groups: HashMap<u32, u32>,
+    // Built once per placement, shared by all of its Cell commits.
+    groups: Option<Arc<HashMap<u32, u32>>>,
     group_bounds: Vec<(u32, Vec3, f32)>,
+    bounds_tick: Option<Tick>,
     active: bool,
     revision: u64,
     waiting_frames: u32,
 }
 
 impl Placement {
-    fn update_group_bounds(&self, world: &mut World, anchor: Entity) {
+    fn bounds_current(&self, world: &World, anchor: Entity) -> bool {
+        // Standalone callers may update a pose twice before the next ECS
+        // tick. Only reuse projections from an earlier, unchanged tick.
+        self.group_bounds.is_empty()
+            || self.bounds_tick.is_some_and(|tick| {
+                tick != world.ecs.read_change_tick()
+                    && world
+                        .ecs
+                        .entity(anchor)
+                        .get_ref::<WorldTransform>()
+                        .is_some_and(|pose| pose.last_changed() == tick)
+            })
+    }
+
+    fn update_group_bounds(&mut self, world: &mut World, anchor: Entity) {
         if self.group_bounds.is_empty() {
             return;
         }
-        let transform = world_matrix(world, anchor);
+        let pose = world.ecs.entity(anchor).get_ref::<WorldTransform>();
+        let transform = pose.as_ref().map_or(Mat4::IDENTITY, |pose| pose.model);
+        self.bounds_tick = pose.map(|pose| pose.last_changed());
         let scale = transform
             .x_axis
             .truncate()
@@ -107,6 +124,18 @@ impl Placement {
                 }
             }
         }
+    }
+
+    fn failure(&self, lifecycle: &AssetLifecycleManager) -> Option<String> {
+        [self.persistent, self.entry]
+            .into_iter()
+            .flatten()
+            .find_map(
+                |lease| match &lifecycle.entry(lease.uid, lease.kind)?.state {
+                    AssetResidencyState::Failed { message, .. } => Some(message.clone()),
+                    _ => None,
+                },
+            )
     }
 
     fn release(&mut self, lifecycle: &mut AssetLifecycleManager) {
@@ -470,10 +499,10 @@ impl World {
                 }
             }
         }
-        if !placement.groups.is_empty()
+        if let Some(groups) = &placement.groups
             && let Some(mut table) = self.group_residency_mut()
         {
-            let group_ids: HashSet<_> = placement.groups.values().copied().collect();
+            let group_ids: HashSet<_> = groups.values().copied().collect();
             table.states.retain(|g| !group_ids.contains(&g.group_id));
             table.reindex();
         }
@@ -740,9 +769,8 @@ impl World {
         };
         let groups = owner
             .and_then(|e| self.ecs.resource::<MountedFiles>().placements.get(&e))
-            .map(|p| p.groups.clone())
-            .unwrap_or_default();
-        self.mount_file(id, owner, active, cell, &groups, store, target)
+            .and_then(|p| p.groups.clone());
+        self.mount_file(id, owner, active, cell, groups.as_deref(), store, target)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -752,7 +780,7 @@ impl World {
         owner: Option<Entity>,
         active: bool,
         cell: &CellAsset,
-        groups: &HashMap<u32, u32>,
+        groups: Option<&HashMap<u32, u32>>,
         store: &AssetStore,
         target: TargetId,
     ) -> Result<Vec<Entity>> {
@@ -781,27 +809,17 @@ impl World {
                     id,
                     owner,
                     local_offset: cell.local_offset,
+                    groups,
                 },
                 &cell.entities,
                 prepared,
                 store,
                 target,
             )?;
-            if active && groups.is_empty() {
-                return Ok(v);
-            }
-            for &entity in &v {
-                if !active {
+            if !active {
+                for &entity in &v {
                     self.ecs
                         .try_insert_component(entity, LevelActivity(false))?;
-                }
-                if !groups.is_empty()
-                    && let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity)
-                {
-                    node.parent_group_id =
-                        node.parent_group_id.and_then(|g| groups.get(&g).copied());
-                    node.represents_group =
-                        node.represents_group.and_then(|g| groups.get(&g).copied());
                 }
             }
             Ok(v)
@@ -909,18 +927,18 @@ impl World {
         if groups.is_empty() {
             return;
         }
+        let ids = Arc::make_mut(p.groups.get_or_insert_with(Default::default));
+        ids.reserve(groups.len());
         for g in groups {
-            p.groups.insert(g.group_id, self.take_group_id());
+            ids.insert(g.group_id, self.take_group_id());
         }
         let mut table = self
             .group_residency_mut()
             .expect("manifest installs HLOD table");
         for desc in groups {
             let mut group = GroupResidencyState::from_desc(desc, active);
-            group.group_id = p.groups[&desc.group_id];
-            group.parent_group_id = desc
-                .parent_group_id
-                .and_then(|id| p.groups.get(&id).copied());
+            group.group_id = ids[&desc.group_id];
+            group.parent_group_id = desc.parent_group_id.and_then(|id| ids.get(&id).copied());
             group.proxy_section = desc.proxy_section.and_then(|id| p.cells.get(&id).copied());
             if let Some(layers) = layers {
                 group.data_layer_ids = remap_layers(&desc.data_layers, layers);
@@ -1291,7 +1309,7 @@ fn mount_placement(
         Some(anchor),
         placement.active,
         &cell,
-        &placement.groups,
+        placement.groups.as_deref(),
         store,
         target,
     )?;
@@ -1485,41 +1503,48 @@ pub(crate) fn commit_levels(
         {
             continue;
         }
-        let mut placement = world
-            .ecs
-            .resource_mut::<MountedFiles>()
-            .placements
-            .remove(&anchor)
-            .unwrap_or_default();
         let mut status = LevelStatus {
             requested,
             loads,
             pins,
             ..Default::default()
         };
-        let (uid, kind) = match (!editing)
-            .then(|| store.manifest_for_scene(scene))
-            .flatten()
-        {
-            Some(m) => (m, ResourceKind::WorldManifest),
-            None => (scene, ResourceKind::Scene),
-        };
-        let changed = placement.scene != scene
-            || placement
-                .entry
-                .is_some_and(|e| (e.uid, e.kind) != (uid, kind))
-            || (placement.root.is_some()
-                && match kind {
-                    ResourceKind::WorldManifest => store
-                        .world_manifest_by_uid(uid)
-                        .is_some_and(|(v, _)| v != placement.revision),
-                    _ => store
-                        .get_scene_by_uid(uid)
-                        .is_some_and(|(v, _)| v != placement.revision),
-                });
+        let (uid, kind, revision) = store.level_entry(scene, editing);
+        let files = world.ecs.resource::<MountedFiles>();
+        let existing = files.placements.get(&anchor);
+        let changed = existing.is_some_and(|p| {
+            p.scene != scene
+                || p.entry.is_some_and(|e| (e.uid, e.kind) != (uid, kind))
+                || (p.root.is_some() && revision.is_some_and(|v| v != p.revision))
+        });
         if requested && cyclic(world, anchor, scene) {
             status.failure = Some(format!("cyclic Level placement {scene}"));
         }
+        // Stable placements need no structural write. Holds and failed
+        // receipts can change independently of the placement's transform.
+        if requested
+            && !changed
+            && status.failure.is_none()
+            && let Some(p) = existing
+            && let Some(root) = p.root
+            && p.active == active
+            && files.mounted.get(&root).is_some_and(|c| c.active == active)
+            && p.bounds_current(world, anchor)
+        {
+            status.mounted = true;
+            status.active = active;
+            status.failure = p.failure(lifecycle);
+            if world.ecs.get::<LevelStatus>(anchor) != Some(&status) {
+                world.ecs.entity_mut(anchor).insert(status);
+            }
+            continue;
+        }
+        let mut placement = world
+            .ecs
+            .resource_mut::<MountedFiles>()
+            .placements
+            .remove(&anchor)
+            .unwrap_or_default();
         if changed || !requested || status.failure.is_some() {
             world.close_placement(std::mem::take(&mut placement), Some(lifecycle));
         }
@@ -1538,15 +1563,8 @@ pub(crate) fn commit_levels(
                 status.failure = Some(error.to_string());
                 world.close_placement(std::mem::take(&mut placement), Some(lifecycle));
             }
-            for lease in [placement.entry, placement.persistent]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(entry) = lifecycle.entry(lease.uid, lease.kind)
-                    && let AssetResidencyState::Failed { message, .. } = &entry.state
-                {
-                    status.failure = Some(message.clone());
-                }
+            if let Some(failure) = placement.failure(lifecycle) {
+                status.failure = Some(failure);
             }
             status.mounted = placement.root.is_some();
             status.active = status.mounted && active;

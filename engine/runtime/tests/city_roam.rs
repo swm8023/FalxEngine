@@ -369,6 +369,7 @@ fn run_metro(ecs_only: bool) {
     let mut r = Roam::metropolis();
     r.ecs_only = ecs_only;
     let mut boundary = BindingStats::default();
+    let mut still = BindingStats::default();
     let mut refreshes = BTreeMap::new();
     let mut audit = metro::Audit::default();
     for step in metro::route() {
@@ -376,6 +377,13 @@ fn run_metro(ecs_only: bool) {
         let b = r.app.worlds[&WORLD].ecs.resource::<BindingStats>();
         if b.full_refresh {
             *refreshes.entry(step.phase).or_insert(0) += 1;
+        }
+        if step.phase == "still" {
+            still.lod_scanned += b.lod_scanned;
+            still.lod_visited += b.lod_visited;
+            still.lod_selected += b.lod_selected;
+            still.mesh_scanned += b.mesh_scanned;
+            still.mesh_changed += b.mesh_changed;
         }
         if step.phase == "boundary" {
             boundary.lod_scanned += b.lod_scanned;
@@ -398,6 +406,14 @@ fn run_metro(ecs_only: bool) {
     r.samples.report();
     audit.report();
     println!("full binding refreshes={refreshes:?}");
+    println!(
+        "still LOD eligible={} visited={} evaluated={} mesh_scans={} jobs={}",
+        still.lod_scanned,
+        still.lod_visited,
+        still.lod_selected,
+        still.mesh_scanned,
+        still.mesh_changed
+    );
     println!(
         "boundary LOD scanned={} evaluated={} reused={} switches={}",
         boundary.lod_scanned, boundary.lod_selected, boundary.lod_reused, boundary.lod_switches

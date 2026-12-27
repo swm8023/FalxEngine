@@ -74,6 +74,20 @@ impl BindingInputs<'_> {
 }
 
 impl PreparedMesh {
+    fn matches_inputs(
+        &self,
+        input: &BindingInputs<'_>,
+        mesh: AssetUid,
+        positional: &[Option<AssetUid>],
+        lightmap: Option<Lightmap>,
+    ) -> bool {
+        self.mesh == mesh
+            && self.lightmap.as_deref() == lightmap.as_ref()
+            && self.positional.as_ref() == positional
+            && self.authored.as_ref() == input.authored
+            && self.gameplay.as_ref() == input.gameplay
+    }
+
     fn versions_match(
         &self,
         store: &AssetStore,
@@ -241,14 +255,14 @@ impl MaterialPool<'_> {
         let mesh_generation = self.generations.meshes;
         let material_generation = self.generations.materials;
         // Hashes select candidates only. Verify every input before sharing.
-        if let Some((cached, meshes, materials)) = self.graphs.get_mut(&key)
-            && let Some(graph) = cached.upgrade()
-            && graph.mesh == mesh
+        let slot = self
+            .graphs
+            .entry(key)
+            .or_insert_with(|| (Weak::new(), 0, 0));
+        let (cached, meshes, materials) = &mut *slot;
+        if let Some(graph) = cached.upgrade()
             && graph.lod == lod
-            && graph.lightmap.as_deref() == lightmap.as_ref()
-            && graph.positional.as_ref() == positional
-            && graph.authored.as_ref() == input.authored
-            && graph.gameplay.as_ref() == input.gameplay
+            && graph.matches_inputs(input, mesh, positional, lightmap)
             && ((*meshes == mesh_generation && *materials == material_generation)
                 || graph.versions_match(
                     self.store,
@@ -262,10 +276,7 @@ impl MaterialPool<'_> {
         }
         stats.materials_rebuilt += 1;
         let graph = Arc::new(input.resolve(self.store, mesh, positional, lod, lightmap));
-        self.graphs.insert(
-            key,
-            (Arc::downgrade(&graph), mesh_generation, material_generation),
-        );
+        *slot = (Arc::downgrade(&graph), mesh_generation, material_generation);
         graph
     }
 }
@@ -297,6 +308,31 @@ fn leases_match(
         })
 }
 
+fn acquire_asset(
+    (uid, kind): AssetKey,
+    priority: u8,
+    lifecycle: &mut AssetLifecycleManager,
+) -> AssetLease {
+    if kind == ResourceKind::Material {
+        lifecycle.acquire_cpu_lease(uid, kind, priority, false)
+    } else {
+        lifecycle.acquire_lease(uid, kind, priority, false)
+    }
+}
+
+fn new_leases(
+    desired: &[AssetKey],
+    priority: u8,
+    lifecycle: &mut AssetLifecycleManager,
+    stats: &mut BindingStats,
+) -> Vec<AssetLease> {
+    stats.leases_acquired += desired.len();
+    desired
+        .iter()
+        .map(|&key| acquire_asset(key, priority, lifecycle))
+        .collect()
+}
+
 fn extend_leases(
     leases: &mut Vec<AssetLease>,
     desired: &[AssetKey],
@@ -313,11 +349,7 @@ fn extend_leases(
             .any(|l| l.uid == uid && l.kind == kind)
         {
             stats.leases_acquired += 1;
-            leases.push(if kind == ResourceKind::Material {
-                lifecycle.acquire_cpu_lease(uid, kind, priority, false)
-            } else {
-                lifecycle.acquire_lease(uid, kind, priority, false)
-            });
+            leases.push(acquire_asset((uid, kind), priority, lifecycle));
         }
     }
 }
@@ -341,17 +373,21 @@ fn trim_leases(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sync_tier_leases(
     node: &mut Mut<'_, LodCutNode>,
-    desired: &[(u8, u8)],
-    resolved: &[(u8, Arc<PreparedMesh>)],
-    target: Option<usize>,
+    job: &Job,
+    targets: &mut super::super::demand::TargetChanges,
     previous: Option<&PreparedMesh>,
     pass: &mut DemandPass<'_>,
     lifecycle: &mut AssetLifecycleManager,
     stats: &mut BindingStats,
 ) -> (Option<bool>, Option<bool>) {
+    let desired = job.desired.as_slice();
+    let resolved = if job.manual {
+        &[][..]
+    } else {
+        job.tiers.as_slice()
+    };
     let mut target_ready = None;
     let mut entry_ready = None;
     for ((i, prepared), &(_, priority)) in resolved.iter().zip(desired) {
@@ -359,9 +395,19 @@ fn sync_tier_leases(
         if *i == node.entry_lod {
             entry_ready = Some(ready);
         }
-        if target == Some(*i as usize) {
+        if node.target_lod == Some(*i) {
             target_ready = Some(ready);
         }
+    }
+    if node.leased_lods.is_empty() {
+        for ((idx, graph), &(_, priority)) in resolved.iter().zip(desired) {
+            if !graph.assets.is_empty() {
+                let leases = new_leases(&graph.assets, priority, lifecycle, stats);
+                node.leased_lods.push((*idx, leases));
+            }
+        }
+        targets.after(node);
+        return (target_ready, entry_ready);
     }
     let awaiting = target_ready == Some(false);
     let active = node.active_lod;
@@ -381,6 +427,13 @@ fn sync_tier_leases(
         }
     }
     let needs_trim = settled.len() != node.leased_lods.len();
+    // Selection already recorded the old target when changing tiers. At the
+    // same tier, a prefetch, upload or fallback may leave its keys unchanged.
+    let update_target =
+        job.retargeted || node.target_lod.is_some_and(|idx| !settled.contains(&idx));
+    if update_target && !job.retargeted {
+        targets.before(node);
+    }
 
     // A ready target can take the outgoing tier's receipts and buffer. Keep
     // common materials/textures alive even when the two slot orders differ.
@@ -412,23 +465,19 @@ fn sync_tier_leases(
         if prepared.assets.is_empty() || settled.contains(idx) {
             continue;
         }
-        let slot = node
-            .leased_lods
-            .iter()
-            .position(|(i, _)| i == idx)
-            .unwrap_or_else(|| {
-                settled.push(*idx);
-                node.leased_lods
-                    .push((*idx, Vec::with_capacity(prepared.assets.len())));
-                node.leased_lods.len() - 1
-            });
-        extend_leases(
-            &mut node.leased_lods[slot].1,
-            &prepared.assets,
-            priority,
-            lifecycle,
-            stats,
-        );
+        if let Some(slot) = node.leased_lods.iter().position(|(i, _)| i == idx) {
+            extend_leases(
+                &mut node.leased_lods[slot].1,
+                &prepared.assets,
+                priority,
+                lifecycle,
+                stats,
+            );
+        } else {
+            settled.push(*idx);
+            let leases = new_leases(&prepared.assets, priority, lifecycle, stats);
+            node.leased_lods.push((*idx, leases));
+        }
     }
     if needs_trim {
         stats.leases_released += retired.len();
@@ -441,6 +490,9 @@ fn sync_tier_leases(
             }
             !leases.is_empty()
         });
+    }
+    if update_target {
+        targets.after(node);
     }
     (target_ready, entry_ready)
 }
@@ -522,79 +574,95 @@ pub(crate) fn material_demand(
         else {
             continue;
         };
-        if let Some(a) = authored.as_mut()
-            && a.is_changed()
-        {
-            share_slots(&mut work.slot_sets, a);
-        }
-        let input = BindingInputs {
-            authored: authored.as_ref().map(|a| &a.0),
-            gameplay: gameplay.map(|a| a.0.as_slice()).unwrap_or_default(),
-        };
-        let lightmap =
-            mr.and_then(|m| m.lightmap.filter(|_| work.views.color(m.render_layer_mask)));
-        for (&(idx, _), &mesh) in job.desired.iter().zip(&job.meshes) {
-            if job.reuse_tiers
-                && let Some(graph) = cache
-                    .as_ref()
-                    .and_then(|c| c.tiers.iter().find(|(i, _)| *i == idx))
-            {
-                job.tiers.push(graph.clone());
-                continue;
-            }
-            let tier = node.as_ref().and_then(|n| n.tiers.get(idx as usize));
-            let inherited: SmallVec<[_; 4]>;
-            let positional = if let Some(t) = tier
-                && !t.use_renderer_materials
-            {
-                t.materials.as_ref()
-            } else if let Some(m) = mr {
-                inherited = m.materials.iter().map(|h| h.map(|v| v.uid)).collect();
-                inherited.as_slice()
-            } else {
-                &[]
-            };
-            let graph = pool.resolve(&input, mesh, positional, idx, lightmap, stats);
-            job.tiers.push((idx, graph));
-        }
         let previous = previous.and_then(|p| p.0.as_deref());
-        let add_cache = cache.is_none() && !job.tiers.is_empty();
+        let cached = !job.tiers.is_empty() && job.meshes.is_empty();
+        let missing = cache.is_none();
+        if !cached {
+            if let Some(a) = authored.as_mut()
+                && a.is_changed()
+            {
+                share_slots(&mut work.slot_sets, a);
+            }
+            let input = BindingInputs {
+                authored: authored.as_ref().map(|a| &a.0),
+                gameplay: gameplay.map(|a| a.0.as_slice()).unwrap_or_default(),
+            };
+            let lightmap =
+                mr.and_then(|m| m.lightmap.filter(|_| work.views.color(m.render_layer_mask)));
+            let mut inherited = None;
+            for (&(idx, _), &mesh) in job.desired.iter().zip(&job.meshes) {
+                // Only a complete mesh-only journal with unchanged renderer
+                // inputs can reuse siblings of a newly delivered tier.
+                let reuse = match job.reuse_tiers {
+                    TierReuse::All => true,
+                    TierReuse::None => false,
+                    TierReuse::UnchangedMeshes => {
+                        work.changed_assets.get(&(mesh, ResourceKind::Mesh))
+                            != Some(&Invalidation::Payload)
+                    }
+                };
+                if reuse
+                    && let Some(graph) = cache.as_ref().and_then(|c| {
+                        c.tiers
+                            .iter()
+                            .find(|(i, graph)| *i == idx && graph.mesh == mesh)
+                    })
+                {
+                    job.tiers.push(graph.clone());
+                    continue;
+                }
+                let tier = node.as_ref().and_then(|n| n.tiers.get(idx as usize));
+                let positional = if let Some(t) = tier
+                    && !t.use_renderer_materials
+                {
+                    t.materials.as_ref()
+                } else if let Some(m) = mr
+                    && !m.materials.is_empty()
+                {
+                    inherited
+                        .get_or_insert_with(|| {
+                            m.materials
+                                .iter()
+                                .map(|h| h.map(|v| v.uid))
+                                .collect::<SmallVec<[_; 4]>>()
+                        })
+                        .as_slice()
+                } else {
+                    &[]
+                };
+                let graph = pool.resolve(&input, mesh, positional, idx, lightmap, stats);
+                job.tiers.push((idx, graph));
+            }
+            if let Some(mut cache) = cache {
+                if job.tiers.is_empty() {
+                    commands.entity(job.entity).remove::<CachedBindings>();
+                } else if cache.tiers.len() != job.tiers.len()
+                    || !cache
+                        .tiers
+                        .iter()
+                        .zip(&job.tiers)
+                        .all(|((i, p), (j, q))| i == j && Arc::ptr_eq(p, q))
+                {
+                    cache.tiers.clone_from(&job.tiers);
+                    cache.meshes = MeshKeys::new(&job.tiers, previous);
+                }
+            }
+        }
+        let add_cache = missing && !job.tiers.is_empty();
         let create_cache = || CachedBindings {
             tiers: job.tiers.clone(),
             meshes: MeshKeys::new(&job.tiers, previous),
         };
-        if let Some(mut cache) = cache {
-            if job.tiers.is_empty() {
-                commands.entity(job.entity).remove::<CachedBindings>();
-            } else if cache.tiers.len() != job.tiers.len()
-                || !cache
-                    .tiers
-                    .iter()
-                    .zip(&job.tiers)
-                    .all(|((i, p), (j, q))| i == j && Arc::ptr_eq(p, q))
-            {
-                cache.tiers.clone_from(&job.tiers);
-                cache.meshes = MeshKeys::new(&job.tiers, previous);
-            }
-        }
         if let Some(node) = node.as_mut() {
-            let target = node.target_lod.map(usize::from);
-            let leased = if job.manual {
-                &[][..]
-            } else {
-                job.tiers.as_slice()
-            };
             let (ready, entry_ready) = sync_tier_leases(
                 node,
-                &job.desired,
-                leased,
-                target,
+                job,
+                &mut work.targets,
                 previous,
                 &mut pass,
                 lifecycle,
                 stats,
             );
-            work.targets.after(node);
             job.checked = ready.map(|ready| (lifecycle.readiness_revision(), ready));
             if (node.represents_group.is_some() || node.parent_group_id.is_some())
                 && let Some(groups) = groups.as_mut()
@@ -632,19 +700,23 @@ pub(crate) fn material_demand(
         if node.is_none() {
             job.checked = ready.map(|ready| (lifecycle.readiness_revision(), ready));
         }
-        let pending = ready == Some(false);
-        let retained = previous.filter(|p| pending && !desired.is_empty() && p.ready(lifecycle));
         if let Some(mut holder) = holder {
-            if !leases_match(&holder.leases, desired, retained) {
-                extend_leases(&mut holder.leases, desired, priority, lifecycle, stats);
-                trim_leases(&mut holder.leases, desired, retained, lifecycle, stats);
+            // A fixed holder can be edited independently of the renderer.
+            // Validate its keys before deciding whether the outgoing graph
+            // needs a second readiness check.
+            if !leases_match(&holder.leases, desired, None) {
+                let retained = previous
+                    .filter(|p| ready == Some(false) && !desired.is_empty() && p.ready(lifecycle));
+                if retained.is_none() || !leases_match(&holder.leases, desired, retained) {
+                    extend_leases(&mut holder.leases, desired, priority, lifecycle, stats);
+                    trim_leases(&mut holder.leases, desired, retained, lifecycle, stats);
+                }
             }
             if holder.leases.is_empty() {
                 commands.entity(job.entity).remove::<EntityAssetLeases>();
             }
         } else if !desired.is_empty() {
-            let mut leases = Vec::with_capacity(desired.len());
-            extend_leases(&mut leases, desired, priority, lifecycle, stats);
+            let leases = new_leases(desired, priority, lifecycle, stats);
             let holder = EntityAssetLeases { leases };
             if add_cache {
                 commands.entity(job.entity).insert((create_cache(), holder));
@@ -667,6 +739,78 @@ mod tests {
     use super::*;
     use crate::residency::GpuResidencyEvent;
     use crate::scene::assets::fallback_cube_mesh;
+
+    #[test]
+    fn cached_tier_releases_outgoing_receipts_only_when_the_target_arrives() {
+        let mut world = World::new(crate::foundation::WorldId(24));
+        let store = AssetStore::default();
+        let mut lifecycle = AssetLifecycleManager::default();
+        let near = AssetUid::deterministic("mesh", "pending-near");
+        let far = AssetUid::deterministic("mesh", "retained-far");
+        let kind = ResourceKind::Mesh;
+        let tiers = [(near, 20.), (far, 100.)].map(|(mesh, threshold)| {
+            let mut geometry = fallback_cube_mesh();
+            geometry.submeshes[0].default_material = None;
+            store.upsert_mesh(mesh, Arc::new(geometry));
+            LodTierRef {
+                mesh,
+                materials: Box::default(),
+                use_renderer_mesh: false,
+                use_renderer_materials: false,
+                enter_threshold: threshold,
+                exit_threshold: threshold,
+                preload_margin: 0.,
+            }
+        });
+        let entity = world
+            .ecs
+            .spawn(LodCutNode {
+                metric: LodMetric::Distance,
+                own_center: Vec3::ZERO,
+                own_radius: 1.,
+                use_live_transform: false,
+                max_range: 100.,
+                parent_group_id: None,
+                represents_group: None,
+                entry_lod: 1,
+                tiers: Arc::from(tiers),
+                target_lod: None,
+                active_lod: None,
+                leased_lods: SmallVec::new(),
+                reported_ready_as_child: false,
+                reported_ready_as_proxy: false,
+            })
+            .id();
+        let ready = |uid| GpuResidencyEvent::Ready {
+            uid,
+            kind,
+            version: 1,
+            vram_bytes: 64,
+        };
+        let mut frame = |x, lifecycle: &mut AssetLifecycleManager, expected| {
+            world
+                .ecs
+                .insert_resource(StreamingSources(smallvec::smallvec![([x, 0., 0.], 1.)]));
+            step_lod_residency_and_cut(&mut world, &store, lifecycle);
+            assert_eq!(
+                world.ecs.get::<MeshBinding>(entity).unwrap().mesh_uid(),
+                expected
+            );
+            let stats = world.ecs.resource::<BindingStats>();
+            (stats.leases_acquired, stats.leases_released)
+        };
+        lifecycle.on_gpu_event(ready(far));
+        assert_eq!(frame(50., &mut lifecycle, Some(far)), (1, 0));
+        assert_eq!(frame(10., &mut lifecycle, Some(far)), (1, 0));
+        assert_eq!(lifecycle.entry(far, kind).unwrap().ref_count, 1);
+        lifecycle.on_gpu_event(ready(near));
+        assert_eq!(frame(10., &mut lifecycle, Some(near)), (0, 1));
+        assert_eq!(lifecycle.entry(far, kind).unwrap().ref_count, 0);
+        lifecycle.on_gpu_event(GpuResidencyEvent::Evicted { uid: near, kind });
+        assert_eq!(frame(10., &mut lifecycle, None), (0, 0));
+        lifecycle.on_gpu_event(ready(near));
+        assert_eq!(frame(10., &mut lifecycle, Some(near)), (0, 0));
+    }
 
     #[test]
     fn shared_graph_rechecks_gpu_eviction_without_reacquiring_or_leasing_on_demand() {

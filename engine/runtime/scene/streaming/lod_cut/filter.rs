@@ -1,6 +1,82 @@
 //! Conservative filters for the hot selection loop. A hit still goes through
 //! the normal policy, resource version and ownership checks.
 use super::*;
+use crate::ecs::Tick;
+
+/// Keep the dense membership test for moving LODs. Fixed renderers can be
+/// visited directly when only a handful of inputs changed (no asset events).
+#[derive(Default)]
+pub(super) struct ChangedInputs {
+    bits: fixedbitset::FixedBitSet,
+    pub lod: bool,
+    pub fixed: Vec<Entity>,
+}
+
+impl ChangedInputs {
+    pub fn clear(&mut self) {
+        self.bits.clear();
+        self.lod = false;
+        self.fixed.clear();
+    }
+
+    pub fn contains(&self, entity: Entity) -> bool {
+        self.bits.contains(entity.index_u32() as usize)
+    }
+
+    pub fn insert(&mut self, entity: Entity, lod: bool) {
+        if !self.contains(entity) {
+            self.bits.grow_and_insert(entity.index_u32() as usize);
+            if lod {
+                self.lod = true;
+            } else {
+                self.fixed.push(entity);
+            }
+        }
+    }
+}
+
+/// Reduce a run of adjacent change ticks without fetching any payloads.
+/// Use Tick's own wraparound rules for both the block and individual rows.
+#[inline]
+pub(super) fn any_changed(ticks: &[Tick], last: Tick, this: Tick) -> bool {
+    ticks
+        .iter()
+        .fold(false, |any, t| any | t.is_newer_than(last, this))
+}
+
+/// Most columns are absent or unchanged. Only map dirty blocks back to
+/// entities, preserving the ECS table's order even across several columns.
+pub(super) fn collect_input_ticks(
+    changed: &mut ChangedInputs,
+    entities: &[Entity],
+    lod: bool,
+    columns: &[Option<&[Tick]>],
+    last: Tick,
+    this: Tick,
+) {
+    const BLOCK: usize = 64;
+    for start in (0..entities.len()).step_by(BLOCK) {
+        let end = (start + BLOCK).min(entities.len());
+        let mut mask = 0_u64;
+        for column in columns.iter().flatten() {
+            let ticks = &column[start..end];
+            if !any_changed(ticks, last, this) {
+                continue;
+            }
+            for (i, tick) in ticks.iter().enumerate() {
+                mask |= u64::from(tick.is_newer_than(last, this)) << i;
+            }
+            if mask.count_ones() as usize == ticks.len() {
+                break;
+            }
+        }
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            changed.insert(entities[start + i], lod);
+            mask &= mask - 1;
+        }
+    }
+}
 
 /// The distance comparisons used by selection are all of the form d <= t.
 /// Keeping the open lower / closed upper bounds preserves ties exactly, even

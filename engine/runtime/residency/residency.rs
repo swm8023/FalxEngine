@@ -3,6 +3,7 @@
 //! and CPU/VRAM LRU budget eviction. Completely decoupled from scene/world logic.
 
 pub mod budget;
+mod eviction;
 pub mod types;
 
 pub use budget::AssetBudgetConfig;
@@ -42,7 +43,7 @@ pub struct AssetLifecycleManager {
     readiness_revision: u64,
     recent_changes: VecDeque<(AssetUid, ResourceKind)>,
     upload_candidates: IdSet<(AssetUid, ResourceKind)>,
-    next_eviction_check: Option<(AssetBudgetConfig, u64)>,
+    eviction: eviction::EvictionQueue,
     current_frame: u64,
     pending_actions: Vec<LifecycleAction>,
 }
@@ -83,13 +84,11 @@ impl AssetLifecycleManager {
         }
         self.recent_changes.push_back((uid, kind));
         self.readiness_revision = self.readiness_revision.wrapping_add(1);
-        self.next_eviction_check = None;
     }
 
     fn invalidate_all(&mut self) {
         self.recent_changes.clear();
         self.readiness_revision = self.readiness_revision.wrapping_add(1);
-        self.next_eviction_check = None;
     }
 
     pub fn current_frame(&self) -> u64 {
@@ -104,11 +103,18 @@ impl AssetLifecycleManager {
         self.budget = budget;
     }
 
-    fn ensure_entry(&mut self, uid: AssetUid, kind: ResourceKind) -> &mut AssetLifecycleEntry {
+    fn update_entry<T>(
+        &mut self,
+        uid: AssetUid,
+        kind: ResourceKind,
+        edit: impl FnOnce(&mut AssetLifecycleEntry) -> T,
+    ) -> T {
         let now = self.current_frame;
-        self.entries
+        let entry = self
+            .entries
             .entry((uid, kind))
-            .or_insert_with(|| AssetLifecycleEntry::new(uid, kind, now))
+            .or_insert_with(|| AssetLifecycleEntry::new(uid, kind, now));
+        self.eviction.update(entry, edit)
     }
 
     pub fn acquire_lease(
@@ -162,8 +168,11 @@ impl AssetLifecycleManager {
             .entries
             .entry((uid, kind))
             .or_insert_with(|| AssetLifecycleEntry::new(uid, kind, now));
-        if kind == ResourceKind::Material && entry.ref_count == 0 {
-            self.material_revision = self.material_revision.wrapping_add(1);
+        if entry.ref_count == 0 {
+            self.eviction.acquire(entry);
+            if kind == ResourceKind::Material {
+                self.material_revision = self.material_revision.wrapping_add(1);
+            }
         }
         entry.ref_count = entry.ref_count.saturating_add(1);
         entry.last_active_frame = now;
@@ -232,6 +241,7 @@ impl AssetLifecycleManager {
                 entry.gpu_submitted = false;
             }
             if matches!(entry.state, AssetResidencyState::Failed { .. }) {
+                self.eviction.acquire(entry);
                 entry.state = AssetResidencyState::Unloaded;
                 self.request_reload(uid, kind, 0);
             }
@@ -257,6 +267,7 @@ impl AssetLifecycleManager {
                 priority,
                 ticket: next_ticket,
             };
+            self.eviction.release(entry);
             self.next_ticket = next_ticket;
             self.pending_actions.push(LifecycleAction::RequestLoad {
                 ticket: next_ticket,
@@ -299,13 +310,13 @@ impl AssetLifecycleManager {
         }
         entry.last_active_frame = now;
         if entry.ref_count == 0 && entry.pin_count == 0 {
-            self.next_eviction_check = None;
             entry.zero_ref_since_frame = Some(now);
             if entry.state.is_in_flight() {
                 entry.state = AssetResidencyState::Unloaded;
                 self.pending_actions
                     .push(LifecycleAction::CancelLoad { uid, kind });
             }
+            self.eviction.release(entry);
         }
     }
 
@@ -314,10 +325,11 @@ impl AssetLifecycleManager {
             return;
         }
         let now = self.current_frame;
-        let entry = self.ensure_entry(uid, kind);
-        entry.pin_count = entry.pin_count.saturating_add(1);
-        entry.last_active_frame = now;
-        entry.zero_ref_since_frame = None;
+        self.update_entry(uid, kind, |entry| {
+            entry.pin_count = entry.pin_count.saturating_add(1);
+            entry.last_active_frame = now;
+            entry.zero_ref_since_frame = None;
+        });
         self.refresh_upload(uid, kind);
     }
 
@@ -326,12 +338,13 @@ impl AssetLifecycleManager {
         let Some(entry) = self.entries.get_mut(&(uid, kind)) else {
             return;
         };
-        entry.pin_count = entry.pin_count.saturating_sub(1);
-        entry.last_active_frame = now;
-        if entry.ref_count == 0 && entry.pin_count == 0 {
-            self.next_eviction_check = None;
-            entry.zero_ref_since_frame = Some(now);
-        }
+        self.eviction.update(entry, |entry| {
+            entry.pin_count = entry.pin_count.saturating_sub(1);
+            entry.last_active_frame = now;
+            if entry.ref_count == 0 && entry.pin_count == 0 {
+                entry.zero_ref_since_frame = Some(now);
+            }
+        });
         self.refresh_upload(uid, kind);
     }
 
@@ -519,20 +532,22 @@ impl AssetLifecycleManager {
             {
                 continue;
             }
-            if let AssetResidencyState::GpuReady { version, .. } = e.state {
-                e.state = AssetResidencyState::CpuReady { version };
-            }
-            e.gpu_submitted = false;
-            e.gpu_failure = None;
-            e.gpu_bytes = 0;
-            if e.state.is_cpu_ready() && !has_payload(key.1, key.0) {
-                e.state = AssetResidencyState::Unloaded;
-                e.cpu_bytes = 0;
-                self.upload_candidates.remove(&key);
-            }
-            if e.ref_count > 0 || e.pin_count > 0 {
-                restore.push(key);
-            }
+            self.eviction.update(e, |e| {
+                if let AssetResidencyState::GpuReady { version, .. } = e.state {
+                    e.state = AssetResidencyState::CpuReady { version };
+                }
+                e.gpu_submitted = false;
+                e.gpu_failure = None;
+                e.gpu_bytes = 0;
+                if e.state.is_cpu_ready() && !has_payload(key.1, key.0) {
+                    e.state = AssetResidencyState::Unloaded;
+                    e.cpu_bytes = 0;
+                    self.upload_candidates.remove(&key);
+                }
+                if e.ref_count > 0 || e.pin_count > 0 {
+                    restore.push(key);
+                }
+            });
         }
         for (uid, kind) in restore {
             self.request_reload(uid, kind, 0);
@@ -550,18 +565,21 @@ impl AssetLifecycleManager {
     }
 
     pub fn on_queued(&mut self, uid: AssetUid, kind: ResourceKind, priority: u8, ticket: u64) {
-        let entry = self.ensure_entry(uid, kind);
-        entry.state = AssetResidencyState::Queued { priority, ticket };
+        self.update_entry(uid, kind, |entry| {
+            entry.state = AssetResidencyState::Queued { priority, ticket }
+        });
     }
 
     pub fn on_fetching(&mut self, uid: AssetUid, kind: ResourceKind, ticket: u64) {
-        let entry = self.ensure_entry(uid, kind);
-        entry.state = AssetResidencyState::Fetching { ticket };
+        self.update_entry(uid, kind, |entry| {
+            entry.state = AssetResidencyState::Fetching { ticket }
+        });
     }
 
     pub fn on_decoded(&mut self, uid: AssetUid, kind: ResourceKind) {
-        let entry = self.ensure_entry(uid, kind);
-        entry.state = AssetResidencyState::Decoded;
+        self.update_entry(uid, kind, |entry| {
+            entry.state = AssetResidencyState::Decoded
+        });
     }
 
     pub fn on_cpu_ready(
@@ -572,31 +590,33 @@ impl AssetLifecycleManager {
         cpu_bytes: u64,
     ) {
         let now = self.current_frame;
-        let entry = self.ensure_entry(uid, kind);
-        if matches!(entry.state, AssetResidencyState::CpuReady {version: v} |
-            AssetResidencyState::GpuReady {version: v, ..} if v > version)
-        {
-            return;
-        }
-        let changed = !matches!(entry.state, AssetResidencyState::CpuReady {version: v} |
-            AssetResidencyState::GpuReady {version: v, ..} if v == version);
-        let bytes_changed = entry.cpu_bytes != cpu_bytes;
-        entry.cpu_bytes = cpu_bytes;
-        entry.last_active_frame = now;
-        if entry.ref_count == 0 && entry.pin_count == 0 && entry.zero_ref_since_frame.is_none() {
-            entry.zero_ref_since_frame = Some(now);
-        }
-        if changed {
+        let changed = self.update_entry(uid, kind, |entry| {
+            if matches!(entry.state, AssetResidencyState::CpuReady {version: v} |
+                AssetResidencyState::GpuReady {version: v, ..} if v > version)
+            {
+                return false;
+            }
+            entry.cpu_bytes = cpu_bytes;
+            entry.last_active_frame = now;
+            if entry.ref_count == 0 && entry.pin_count == 0 {
+                entry.zero_ref_since_frame.get_or_insert(now);
+            }
+            if matches!(entry.state, AssetResidencyState::CpuReady {version: v} |
+                AssetResidencyState::GpuReady {version: v, ..} if v == version)
+            {
+                return false;
+            }
             entry.gpu_failure = None;
             entry.gpu_submitted = false;
             entry.state = AssetResidencyState::CpuReady { version };
-            if kind == ResourceKind::Material && entry.ref_count > 0 {
+            true
+        });
+        if changed {
+            if kind == ResourceKind::Material && self.entries[&(uid, kind)].ref_count > 0 {
                 self.material_revision = self.material_revision.wrapping_add(1);
             }
             self.changed_asset(uid, kind);
             self.refresh_upload(uid, kind);
-        } else if bytes_changed {
-            self.next_eviction_check = None;
         }
     }
 
@@ -614,13 +634,13 @@ impl AssetLifecycleManager {
                 version,
                 vram_bytes,
             } => {
-                let entry = self.ensure_entry(uid, kind);
+                let accepted = self.update_entry(uid, kind, |entry| {
                 if matches!(entry.state, AssetResidencyState::CpuReady {version: cv} | AssetResidencyState::GpuReady {version: cv, ..} if cv > version)
                 {
-                    return;
+                    return false;
                 }
                 if matches!(entry.state, AssetResidencyState::Evicting { .. }) {
-                    return;
+                    return false;
                 }
                 entry.gpu_submitted = false;
                 entry.gpu_failure = None;
@@ -635,6 +655,11 @@ impl AssetLifecycleManager {
                     && entry.zero_ref_since_frame.is_none()
                 {
                     entry.zero_ref_since_frame = Some(now);
+                }
+                    true
+                });
+                if !accepted {
+                    return;
                 }
                 self.upload_candidates.remove(&(uid, kind));
             }
@@ -663,17 +688,19 @@ impl AssetLifecycleManager {
             }
             GpuResidencyEvent::Evicted { uid, kind } => {
                 if let Some(entry) = self.entries.get_mut(&(uid, kind)) {
-                    entry.gpu_bytes = 0;
-                    match entry.state {
-                        AssetResidencyState::GpuReady { version, .. } => {
-                            entry.state = AssetResidencyState::CpuReady { version };
-                            self.refresh_upload(uid, kind);
+                    self.eviction.update(entry, |entry| {
+                        entry.gpu_bytes = 0;
+                        match entry.state {
+                            AssetResidencyState::GpuReady { version, .. } => {
+                                entry.state = AssetResidencyState::CpuReady { version };
+                                Self::update_upload(&mut self.upload_candidates, entry);
+                            }
+                            AssetResidencyState::Evicting { .. } => {
+                                entry.state = AssetResidencyState::Unloaded
+                            }
+                            _ => {}
                         }
-                        AssetResidencyState::Evicting { .. } => {
-                            entry.state = AssetResidencyState::Unloaded
-                        }
-                        _ => {}
-                    }
+                    });
                 }
             }
         }
@@ -703,147 +730,60 @@ impl AssetLifecycleManager {
         message: String,
         required: bool,
     ) {
-        let entry = self.ensure_entry(uid, kind);
-        entry.required |= required;
-        entry.gpu_submitted = false;
-        entry.state = AssetResidencyState::Failed {
-            message,
-            required: entry.required,
-        };
+        self.update_entry(uid, kind, |entry| {
+            entry.required |= required;
+            entry.gpu_submitted = false;
+            entry.state = AssetResidencyState::Failed {
+                message,
+                required: entry.required,
+            };
+        });
         self.upload_candidates.remove(&(uid, kind));
         self.changed_asset(uid, kind);
     }
 
-    fn apply_eviction(&mut self, key: (AssetUid, ResourceKind), frame_id: u64) -> bool {
-        let Some(entry) = self.entries.get_mut(&key) else {
-            return false;
-        };
-        let had_gpu = entry.gpu_submitted || entry.gpu_bytes > 0 || entry.state.is_gpu_ready();
-        entry.gpu_submitted = false;
-        self.upload_candidates.remove(&key);
-        entry.gpu_failure = None;
-        entry.cpu_bytes = 0;
-        entry.gpu_bytes = 0;
-        entry.zero_ref_since_frame = None;
-        entry.required = false;
-        entry.state = if had_gpu {
-            AssetResidencyState::Evicting {
-                retire_after_frame: frame_id.saturating_add(DEFAULT_GPU_RETIRE_FRAMES),
-            }
-        } else {
-            AssetResidencyState::Unloaded
-        };
-        self.changed_asset(key.0, key.1);
-        self.pending_actions.push(LifecycleAction::EvictAsset {
-            uid: key.0,
-            kind: key.1,
-        });
-        true
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn evictable_candidates(
-        &self,
-        all: bool,
-    ) -> Vec<((AssetUid, ResourceKind), u64, u64, u64, u64)> {
-        let mut out = Vec::new();
-        for (&key, entry) in &self.entries {
-            if entry.ref_count > 0 || entry.pin_count > 0 || entry.builtin {
-                continue;
-            }
-            if matches!(
-                entry.state,
-                AssetResidencyState::Unloaded | AssetResidencyState::Evicting { .. }
-            ) {
-                continue;
-            }
-            let zero_since = entry
-                .zero_ref_since_frame
-                .unwrap_or(entry.last_active_frame);
-            if !all && self.current_frame.saturating_sub(zero_since) < self.budget.grace_ttl_frames
-            {
-                continue;
-            }
-            out.push((
-                key,
-                entry.last_active_frame,
-                zero_since,
-                entry.cpu_bytes,
-                entry.gpu_bytes,
-            ));
+    fn apply_evictions(&mut self, keys: &[(AssetUid, ResourceKind)], frame_id: u64) {
+        for &key in keys {
+            let entry = self.entries.get_mut(&key).expect("indexed residency");
+            self.upload_candidates.remove(&key);
+            self.eviction.update(entry, |entry| {
+                let had_gpu =
+                    entry.gpu_submitted || entry.gpu_bytes > 0 || entry.state.is_gpu_ready();
+                entry.gpu_submitted = false;
+                entry.gpu_failure = None;
+                entry.cpu_bytes = 0;
+                entry.gpu_bytes = 0;
+                entry.zero_ref_since_frame = None;
+                entry.required = false;
+                entry.state = if had_gpu {
+                    AssetResidencyState::Evicting {
+                        retire_after_frame: frame_id.saturating_add(DEFAULT_GPU_RETIRE_FRAMES),
+                    }
+                } else {
+                    AssetResidencyState::Unloaded
+                };
+            });
+            self.changed_asset(key.0, key.1);
+            self.pending_actions.push(LifecycleAction::EvictAsset {
+                uid: key.0,
+                kind: key.1,
+            });
         }
-        out.sort_by_key(|&(key, last_active, zero_since, _, _)| (last_active, zero_since, key));
-        out
     }
 
-    /// Evaluates Grace TTL and Soft/Hard CPU & VRAM LRU budgets for `frame_id`.
-    /// Returns evicted `(AssetUid, ResourceKind)` pairs and enqueues matching `LifecycleAction::EvictAsset`.
+    /// Select expired or over-budget assets in deterministic LRU order.
     pub fn pump_evictions(&mut self, frame_id: u64) -> Vec<(AssetUid, ResourceKind)> {
         self.current_frame = frame_id;
-        if self
-            .next_eviction_check
-            .is_some_and(|(budget, deadline)| budget == self.budget && frame_id < deadline)
-        {
-            return Vec::new();
-        }
-        let mut deadline = u64::MAX;
-        let (mut total_cpu, mut total_vram) =
-            self.entries.values().fold((0u64, 0u64), |(cpu, gpu), e| {
-                if let Some(since) = e.zero_ref_since_frame {
-                    deadline = deadline.min(since.saturating_add(self.budget.grace_ttl_frames));
-                }
-                (cpu + e.cpu_bytes, gpu + e.gpu_bytes)
-            });
-        // Under budget, unexpired entries cannot be evicted on this pass.
-        // Avoid allocating and sorting the full grace-period population.
-        let pressure = total_cpu > self.budget.soft_cpu_bytes.min(self.budget.hard_cpu_bytes)
-            || total_vram > self.budget.soft_vram_bytes.min(self.budget.hard_vram_bytes);
-        self.next_eviction_check = Some((self.budget, deadline));
-        if !pressure && frame_id < deadline {
-            return Vec::new();
-        }
-        let candidates = self.evictable_candidates(pressure);
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-
-        let max_per_frame = if self.budget.max_evictions_per_frame == 0 {
-            usize::MAX
-        } else {
-            self.budget.max_evictions_per_frame
-        };
-        let mut evicted = Vec::new();
-
-        for (key, _last_active, zero_since, cpu_b, gpu_b) in candidates {
-            if evicted.len() >= max_per_frame {
-                break;
-            }
-            let over_hard =
-                total_vram > self.budget.hard_vram_bytes || total_cpu > self.budget.hard_cpu_bytes;
-            let over_soft =
-                total_vram > self.budget.soft_vram_bytes || total_cpu > self.budget.soft_cpu_bytes;
-            let ttl_expired = frame_id.saturating_sub(zero_since) >= self.budget.grace_ttl_frames;
-
-            if (over_hard || over_soft || ttl_expired) && self.apply_eviction(key, frame_id) {
-                self.next_eviction_check = None;
-                total_cpu = total_cpu.saturating_sub(cpu_b);
-                total_vram = total_vram.saturating_sub(gpu_b);
-                evicted.push(key);
-            }
-        }
+        let evicted = self.eviction.select(&self.entries, frame_id, self.budget);
+        self.apply_evictions(&evicted, frame_id);
         evicted
     }
 
     /// Immediately evicts all unreferenced, unpinned, non-builtin assets (e.g. on `load_scene`).
     pub fn evict_unused_now(&mut self, frame_id: u64) -> Vec<(AssetUid, ResourceKind)> {
         self.current_frame = frame_id;
-        let candidates = self.evictable_candidates(true);
-        let mut evicted = Vec::with_capacity(candidates.len());
-        for (key, _, _, _, _) in candidates {
-            if self.apply_eviction(key, frame_id) {
-                evicted.push(key);
-            }
-        }
+        let evicted = self.eviction.all();
+        self.apply_evictions(&evicted, frame_id);
         evicted
     }
 
@@ -1125,6 +1065,98 @@ mod tests {
         );
         mgr.release_lease(second);
         assert_eq!(mgr.stats().active_leases, 0);
+    }
+
+    #[test]
+    fn eviction_matches_full_lru_scan_across_residency_transitions() {
+        let mut mgr = AssetLifecycleManager::default();
+        let ids: Vec<_> = (0..57)
+            .map(|i| AssetUid::deterministic("lru", &i.to_string()))
+            .collect();
+        let kind = ResourceKind::Texture;
+        let mut leases = vec![None; ids.len()];
+        let mut pinned = vec![false; ids.len()];
+        let mut rng = 7_u32;
+        for frame in 0..280 {
+            mgr.set_frame(frame);
+            if frame == 111 {
+                mgr.reset_gpu_residency(|_, id| id.0[0] & 1 == 0);
+            }
+            for _ in 0..21 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let i = rng as usize % ids.len();
+                let uid = ids[i];
+                match rng >> 29 {
+                    0 => {
+                        if let Some(token) = leases[i].take() {
+                            mgr.release_lease(token);
+                        } else {
+                            leases[i] = Some(mgr.acquire_lease(uid, kind, 2, false));
+                        }
+                    }
+                    1 => {
+                        if pinned[i] {
+                            mgr.unpin_asset(uid, kind);
+                        } else {
+                            mgr.pin_asset(uid, kind);
+                        }
+                        pinned[i] = !pinned[i];
+                    }
+                    2 => mgr.on_gpu_event(GpuResidencyEvent::Evicted { uid, kind }),
+                    3 => mgr.on_gpu_event(GpuResidencyEvent::Ready {
+                        uid,
+                        kind,
+                        version: frame,
+                        vram_bytes: 11 + (rng % 30) as u64,
+                    }),
+                    4 => mgr.on_failed(uid, kind, "missing".into(), false),
+                    5 => mgr.retry_failed(uid, kind),
+                    _ => mgr.on_cpu_ready(uid, kind, frame, 1 + (rng % 32) as u64),
+                }
+            }
+            let budget = AssetBudgetConfig {
+                soft_cpu_bytes: if frame % 9 == 0 { 390 } else { 4096 },
+                hard_cpu_bytes: 4096,
+                soft_vram_bytes: if frame % 11 == 0 { 160 } else { 4096 },
+                hard_vram_bytes: 4096,
+                grace_ttl_frames: frame % 19,
+                max_evictions_per_frame: (frame % 5) as usize,
+            };
+            mgr.set_budget(budget);
+            let mut rows: Vec<_> = mgr
+                .entries()
+                .filter(|e| {
+                    e.ref_count == 0
+                        && e.pin_count == 0
+                        && !e.builtin
+                        && !matches!(
+                            e.state,
+                            AssetResidencyState::Unloaded | AssetResidencyState::Evicting { .. }
+                        )
+                })
+                .collect();
+            let since =
+                |e: &AssetLifecycleEntry| e.zero_ref_since_frame.unwrap_or(e.last_active_frame);
+            rows.sort_by_key(|e| (e.last_active_frame, since(e), e.uid, e.kind));
+            let mut cpu: u64 = mgr.entries().map(|e| e.cpu_bytes).sum();
+            let mut gpu: u64 = mgr.entries().map(|e| e.gpu_bytes).sum();
+            let mut expected = Vec::new();
+            for e in rows {
+                if cpu > budget.soft_cpu_bytes
+                    || gpu > budget.soft_vram_bytes
+                    || frame.saturating_sub(since(e)) >= budget.grace_ttl_frames
+                {
+                    expected.push((e.uid, e.kind));
+                    cpu -= e.cpu_bytes;
+                    gpu -= e.gpu_bytes;
+                    if expected.len() == budget.max_evictions_per_frame {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(mgr.pump_evictions(frame), expected, "frame {frame}");
+            mgr.drain_actions();
+        }
     }
 
     #[test]

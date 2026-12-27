@@ -6,7 +6,7 @@ mod audit;
 pub use audit::Audit;
 use falx_runtime::{
     application::WorldCommand,
-    ecs::{Query, With, Without},
+    ecs::{Added, Commands, Component, Entity, IntoScheduleConfigs, Query, Without},
     fileloader::{cooked::GroupDesc, ecs_asset::PersistentId},
     scene::{LocalTransform, MeshRenderer, streaming::lod_cut::LodCutNode},
 };
@@ -46,18 +46,34 @@ pub fn start() -> Application {
                 .get_mut(&WORLD)
                 .unwrap()
                 .systems
-                .add_systems(drive);
+                .add_systems((attach_traffic, drive).chain());
         }
     }
     app.dispatch(InstallTraffic);
     app
 }
 
-// In this fixture vehicles are the only fixed renderers. Each file owns
-// its cars and their transforms, including when the same Cell is revisited.
-type Vehicles = (With<MeshRenderer>, Without<LodCutNode>);
-fn drive(mut cars: Query<(&PersistentId, &mut LocalTransform), Vehicles>) {
-    for (id, mut local) in &mut cars {
+// Only a newly mounted vehicle needs its route derived from the file ID.
+// Ordinary fixed renderers stay out of the motion query, even without LOD.
+#[derive(Component)]
+struct TrafficLane {
+    origin: f32,
+    step: f32,
+}
+
+type Arrivals = (
+    Added<MeshRenderer>,
+    Without<LodCutNode>,
+    Without<TrafficLane>,
+);
+fn attach_traffic(
+    mut commands: Commands,
+    arrivals: Query<(Entity, &PersistentId, &MeshRenderer), Arrivals>,
+) {
+    for (entity, id, mesh) in &arrivals {
+        if mesh.mesh.uid.0[0] != CAR {
+            continue;
+        }
         let n = id.0 - RECORD_BASE;
         let (x, _) = corner(n / PER_BLOCK);
         let lane = (n % PER_BLOCK - BUILDINGS) / SIDE;
@@ -68,8 +84,16 @@ fn drive(mut cars: Query<(&PersistentId, &mut LocalTransform), Vehicles>) {
         } else {
             -4. / 32.
         };
+        commands
+            .entity(entity)
+            .insert(TrafficLane { origin: x, step });
+    }
+}
+
+fn drive(mut cars: Query<(&TrafficLane, &mut LocalTransform)>) {
+    for (lane, mut local) in &mut cars {
         let pos = &mut local.0.translation[0];
-        *pos = x + (*pos - x + step).rem_euclid(BLOCK_M);
+        *pos = lane.origin + (*pos - lane.origin + lane.step).rem_euclid(BLOCK_M);
     }
 }
 

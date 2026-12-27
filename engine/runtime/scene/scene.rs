@@ -65,12 +65,42 @@ struct UnmountWork {
     gameplay: Option<GameplayMembers>,
 }
 
+/// Consecutive ready siblings commonly belong to one HLOD group. Keep just
+/// the current run, and publish it before any nested teardown or removal hook.
+#[derive(Default)]
+struct DepartingChildren {
+    parent: Option<u32>,
+    count: u16,
+}
+
+impl DepartingChildren {
+    fn apply(&mut self, ecs: &mut EcsWorld, proxy: Option<u32>) {
+        let parent = self.parent.take();
+        let count = std::mem::take(&mut self.count);
+        if (parent.is_some() || proxy.is_some())
+            && let Some(mut table) = ecs.get_resource_mut::<GroupResidencyTable>()
+        {
+            if let Some(id) = parent
+                && let Some(group) = table.get_mut(id)
+            {
+                group.ready_children = group.ready_children.saturating_sub(count);
+            }
+            if let Some(id) = proxy
+                && let Some(group) = table.get_mut(id)
+            {
+                group.self_ready = false;
+            }
+        }
+    }
+}
+
 /// Mount-time context only. Local parents refer to rows in this file, while
 /// its roots may attach to a pre-existing Level placement.
-struct FilePlacement {
+struct FilePlacement<'a> {
     id: SectionId,
     owner: Option<Entity>,
     local_offset: Transform,
+    groups: Option<&'a HashMap<u32, u32>>,
 }
 
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
@@ -509,7 +539,7 @@ impl World {
 
     fn spawn_section_records(
         &mut self,
-        placement: FilePlacement,
+        placement: FilePlacement<'_>,
         records: &[Record],
         prepared: Vec<PreparedRecord>,
         store: &AssetStore,
@@ -519,6 +549,7 @@ impl World {
             id: section_id,
             owner,
             local_offset,
+            groups,
         } = placement;
         let mut prepared = prepared.into_iter();
         let mut parents = Vec::new();
@@ -552,12 +583,19 @@ impl World {
             );
             let root_parent = owner.filter(|_| e.parent.is_none());
             let entity = if let Some(lod) = lod {
-                let node = Self::build_lod_cut_node(
+                let mut node = Self::build_lod_cut_node(
                     &lod,
                     e.mesh_renderer.as_ref(),
                     local_transform.translation,
                     local_offset,
                 );
+                // Resolve file-local group IDs before insertion. No second
+                // ECS walk over all rows, including those without a LOD.
+                if let (Some(node), Some(ids)) = (&mut node, groups) {
+                    node.parent_group_id = node.parent_group_id.and_then(|g| ids.get(&g).copied());
+                    node.represents_group =
+                        node.represents_group.and_then(|g| ids.get(&g).copied());
+                }
                 match node {
                     Some(node) => self.spawn_with_renderer(
                         (base, lod, node),
@@ -661,6 +699,7 @@ impl World {
         // probe absent receipt types and Level once per archetype run.
         let mut previous = None;
         let (mut level, mut lod, mut fixed) = (false, false, false);
+        let mut children = DepartingChildren::default();
         for &entity in entities {
             let Ok(owner) = self.ecs.get_entity_mut(entity) else {
                 continue;
@@ -672,16 +711,31 @@ impl World {
                 lod = owner.get::<LodCutNode>().is_some();
                 fixed = owner.get::<EntityAssetLeases>().is_some();
             }
-            if level {
+            let (parent, proxy) = if level {
+                children.apply(&mut self.ecs, None);
                 self.forget_placement(entity, lifecycle.as_deref_mut());
                 // Nested teardown can run commands and invalidate the location.
-                if let Ok(owner) = self.ecs.get_entity_mut(entity) {
-                    Self::release_receipts(owner, lifecycle, departed.as_deref_mut(), true, true);
-                }
+                let Ok(owner) = self.ecs.get_entity_mut(entity) else {
+                    continue;
+                };
+                Self::release_receipts(owner, lifecycle, departed.as_deref_mut(), true, true)
             } else if lod || fixed {
-                Self::release_receipts(owner, lifecycle, departed.as_deref_mut(), lod, fixed);
+                Self::release_receipts(owner, lifecycle, departed.as_deref_mut(), lod, fixed)
+            } else {
+                continue;
+            };
+            if parent.is_some() {
+                if children.parent != parent {
+                    children.apply(&mut self.ecs, None);
+                    children.parent = parent;
+                }
+                children.count = children.count.saturating_add(1);
+            }
+            if proxy.is_some() {
+                children.apply(&mut self.ecs, proxy);
             }
         }
+        children.apply(&mut self.ecs, None);
     }
 
     fn release_receipts(
@@ -690,7 +744,7 @@ impl World {
         mut departed: Option<&mut streaming::demand::Departed>,
         lod: bool,
         fixed: bool,
-    ) {
+    ) -> (Option<u32>, Option<u32>) {
         let mut child_dec = None;
         let mut proxy_clear = None;
         if lod && let Some(mut node) = owner.get_mut::<LodCutNode>() {
@@ -727,20 +781,7 @@ impl World {
                 holder.leases.clear();
             }
         }
-        if (child_dec.is_some() || proxy_clear.is_some())
-            && let Some(mut table) = owner.get_resource_mut::<GroupResidencyTable>()
-        {
-            if let Some(gid) = child_dec
-                && let Some(g) = table.get_mut(gid)
-            {
-                g.ready_children = g.ready_children.saturating_sub(1);
-            }
-            if let Some(gid) = proxy_clear
-                && let Some(g) = table.get_mut(gid)
-            {
-                g.self_ready = false;
-            }
-        }
+        (child_dec, proxy_clear)
     }
 
     /// Releases every active `AssetLease` held by entities or streaming boxes in this `World`
@@ -968,6 +1009,7 @@ impl World {
                 id: SectionId::PERSISTENT,
                 owner: None,
                 local_offset: persistent_section.local_offset,
+                groups: None,
             },
             &persistent_section.entities,
             Vec::new(),
@@ -1036,6 +1078,7 @@ impl World {
                 id: SectionId::PERSISTENT,
                 owner: None,
                 local_offset: Transform::default(),
+                groups: None,
             },
             &scene.entities,
             Vec::new(),

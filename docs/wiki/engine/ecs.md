@@ -120,6 +120,41 @@ Application                           整个应用
 
 **暂停仍有更新工作。** 暂停或玩法故障时跳过交互处理和玩法回调，3D 更新收到的 `dt` 为 0。播放中的动画仍可能按当前时间采样，`Schedule` 仍会运行。自行注册的系统需要自己处理暂停、时间和运行条件。
 
+### 一帧中各个 System 的工作
+
+下表按调度顺序列出会访问的主要组件与资源。同一行中的系统按名称顺序执行，需求收集组可以独立运行。系统是否执行、查询匹配多少实体、实际改了多少实体需要分开看。
+
+| System | 输入和过滤条件 | 输出与可以跳过的工作 |
+| --- | --- | --- |
+| `begin_frame` | 帧号，第一个世界 | 设置驻留帧号，清空 UI 提交队列 |
+| `resume_scene_switch` | Play 的待切场景和就绪状态 | 继续未完成的切图，随后选择要推进的世界 |
+| `begin_input` | 窗口、输入事件、会话状态 | 更新 `InputState`、视口和窗口，暂停时清理事件 |
+| `reconcile_ui`、`pre_layout` | Play 的 UI 文档、资源和视口 | 先挂载已就绪界面，再算出交互所需的布局 |
+| `process_ui_interaction`、`GameUpdateSystem` | 运行中的会话，命中结果、输入和行为 | 产生控件事件，驱动玩法，提交命令。暂停时跳过 |
+| `apply_scene_switch` | 回调返回后的切图请求 | 切换或等待，避免回调中途换世界 |
+| `preview_viewport` | 编辑器预览目标 | 提供工作区视口，跳过 Play 输入和玩法回调 |
+| `bind_clips` | `TransformAnimator`、`BoundClip`、活动状态和片段版本 | 只在绑定变化时增删或替换片段 |
+| `step_animations` | 动画器和已绑定片段，通过名称、子节点定位轨道 | 推进播放时间，写目标的 `LocalTransform` |
+| `scene_extensions` | 当前世界另行注册的系统 | 在层级传播前执行。城市测试在这里运动车辆 |
+| `propagate_dirty_transforms` | 局部变换或父关系变化、缺少世界矩阵、解除父子关系 | 单独处理叶子，父级移动时更新后代的 `WorldTransform`。静止子树仍有变化检测成本 |
+| `validate_world` | 当前世界及其视图 | 失败时中止后续布局和流送 |
+| `update_ui_layout`、`extract_ui_draw_list` | 有视口，行为可能刚修改 UI | 重算最终布局。只推进模拟时跳过绘制列表 |
+| `begin_streaming_frame`、`step_domains` | 相机、独立来源、编辑域及数据层 | 共享本帧来源快照，更新源文件中实体活动状态。没有域成员时提前返回 |
+| `evaluate_levels`、`commit_levels` | Level 引用、距离、加载模式、手动持有、成品版本和锚点变换 | 先求出意图，再挂卸和更新状态。稳定放置复用组边界，仍检查失败和请求变化 |
+| `evaluate_cells`、`commit_cells` | 空间索引、来源、层、固定需求、HLOD 和等待队列 | 选择候选，按预算整批挂载文件，撤回持有和卸载。相机静止时仍可收到文件 |
+| `select_lod` | 带 `LodCutNode` 的实体，变换、输入变化、来源和组状态 | 变更目标档和预取档。符合条件时用距离区间复用决策 |
+| `mesh_demand` | 选档结果以及有 `MeshRenderer` 且没有 `LodCutNode` 的实体 | 补全网格 UID，固定网格与多档模型分开处理 |
+| `material_demand` | 变化的需求、槽覆盖、成品版本、旧绑定和租约 | 解析实际槽位并协调租约，保留尚在显示的旧资源 |
+| `commit_bindings` | 最终 HLOD 切分、候选档和就绪回执 | 提交完整的 `MeshBinding`，只有显示内容变化才写入 |
+| `hard_demand`、`environment_demand` | `RequiredAssets` 与活动的 `Environment` | 分别收集明确要求的资源和环境贴图 |
+| `animation_demand`、`play_demand`、`behavior_demand` | 动画器、玩法显式请求、UI 文档和活动行为 | 分别声明片段、玩法与脚本依赖，采样系统无需发起读取 |
+| `ui_demand` | 布局结果、图片和文字组件 | 按实际使用更新图片、字体需求 |
+| `geometry_progress`、`reconcile` | 网格租约变化、卸载记录和上述各类请求 | 更新唯一目标集，无法确认增量时重数。统一协调非几何租约 |
+| `end_streaming_frame`、`extract_world_delta` | 帧内来源和已提交的世界状态 | 结束流送快照，启用提取时才生成绘制增量 |
+| `pump_evictions` | 最后一个世界结束，检查全局持有、宽限期、内存预算 | 选择闲置资源，移除成品并向宿主提交回收请求 |
+
+`apply_deferred` 是命令生效的同步点。添加组件可能让实体迁到另一张表，成本可能出现在同步点。父调度的耗时包含子系统，不能与子系统耗时相加。没有动画器或 UI 的漫游不能代表大量角色和复杂界面的成本。
+
 ## 5. 从组件变化到画面
 
 ### 两组增量各装什么
