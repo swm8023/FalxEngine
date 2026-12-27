@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use city::{Point, WORLD};
+use city::{Point, WORLD, metro};
 
 #[derive(Default)]
 struct Traffic {
@@ -140,11 +140,26 @@ impl Roam {
         }
     }
 
+    fn metropolis() -> Self {
+        Self {
+            app: metro::start(),
+            ..Default::default()
+        }
+    }
+
     fn frame(&mut self, phase: &'static str, point: Point) {
+        self.advance(phase, point, false);
+    }
+
+    fn advance(&mut self, phase: &'static str, point: Point, dense: bool) {
         let app = &mut self.app;
         let before = memory::begin();
         let start = Instant::now();
-        city::camera(app, point);
+        if dense {
+            metro::camera(app, point);
+        } else {
+            city::camera(app, point);
+        }
         for (id, asset) in self.host.cpu.drain(..) {
             app.install_streamed_asset(id, asset);
         }
@@ -159,7 +174,7 @@ impl Roam {
         self.phases.entry(phase).or_default().push(elapsed);
 
         let t = &mut self.traffic;
-        if matches!(phase, "still" | "return") {
+        if !dense && matches!(phase, "still" | "return") {
             assert!(
                 !actions
                     .iter()
@@ -172,6 +187,9 @@ impl Roam {
         }
         t.uploads += uploads.len();
         self.host.dispatch(app, actions, uploads, evictions, t);
+        if dense {
+            return;
+        }
         let mut current = HashSet::new();
         let mut levels = 0;
         let world = &app.worlds[&WORLD];
@@ -331,6 +349,47 @@ impl Roam {
 }
 
 #[test]
+#[ignore = "million-building Play benchmark with streamed traffic and two HLOD layers"]
+fn city_hlod_roam() {
+    let mut r = Roam::metropolis();
+    let mut audit = metro::Audit::default();
+    for step in metro::route() {
+        r.advance(step.phase, step.point, true);
+        audit.observe(&r.app, &step);
+    }
+    audit.report();
+    let t = &r.traffic;
+    println!(
+        "unique_reads={} reloads={} uploads={}",
+        t.reads.len(),
+        t.reloads,
+        t.uploads
+    );
+    for (phase, samples) in &mut r.phases {
+        city::report(phase, samples);
+    }
+}
+
+#[test]
+fn city_hlod_skyline() {
+    let mut r = Roam::metropolis();
+    let mut audit = metro::Audit::default();
+    for step in metro::route()
+        .into_iter()
+        .take_while(|s| s.phase == "skyline")
+    {
+        r.advance(step.phase, step.point, true);
+        audit.observe(&r.app, &step);
+    }
+    let scene = &r.app.render_scenes[&WORLD];
+    assert_eq!(
+        scene.primitives.iter().filter(|p| p.desc.visible).count(),
+        city::LEVELS as usize,
+        "one distant representative per district"
+    );
+}
+
+#[test]
 fn city_cell_smoke() {
     let mut r = Roam::start();
     r.hold("cold", [256., 256.], 20);
@@ -427,6 +486,18 @@ fn city_roam_unbudgeted() {
 #[test]
 #[ignore = "ECS Monitor diagnostics for city_roam"]
 fn city_system_timings() {
+    monitor_route(false);
+}
+
+#[cfg(feature = "ecs-monitor")]
+#[test]
+#[ignore = "ECS Monitor diagnostics for the two-level HLOD city"]
+fn city_hlod_system_timings() {
+    monitor_route(true);
+}
+
+#[cfg(feature = "ecs-monitor")]
+fn monitor_route(dense: bool) {
     #[derive(serde::Deserialize)]
     struct Snapshot {
         systems: Vec<String>,
@@ -437,15 +508,19 @@ fn city_system_timings() {
         id: u64,
         systems: Vec<Option<u64>>,
     }
-    let mut r = Roam::start();
+    let (mut r, route) = if dense {
+        (Roam::metropolis(), metro::route())
+    } else {
+        (Roam::start(), city::route())
+    };
     let mut timings = BTreeMap::<(&str, String), Vec<Duration>>::new();
     let mut observed = 0;
     r.app.ecs_monitor(true).unwrap();
     // Poll in batches smaller than the monitor's 120-frame history.
-    for batch in city::route().chunks(80) {
+    for batch in route.chunks(80) {
         let first = observed as u64;
         for step in batch {
-            r.frame(step.phase, step.point);
+            r.advance(step.phase, step.point, dense);
         }
         let snapshot = serde_json::to_value(r.app.ecs_monitor(true).unwrap()).unwrap();
         let snapshot: Snapshot = serde_json::from_value(snapshot).unwrap();
@@ -464,7 +539,7 @@ fn city_system_timings() {
         }
     }
     assert!(r.app.ecs_monitor(false).is_none());
-    assert_eq!(observed, city::route().len());
+    assert_eq!(observed, route.len());
     assert!(!timings.is_empty());
     for ((phase, name), samples) in &mut timings {
         city::report(&format!("{phase}/{name}"), samples);

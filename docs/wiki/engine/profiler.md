@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 实时 Profiler 与场景视口性能 HUD 的架构边界、Cargo Feature 编译剔除规则、RenderGraph 统一三端 Marker 与层级 Scope、FLXPF001 二进制分块协议、GPU 时间戳采集、远端单连接与 Web 中转、浏览器本机流式录制与分段回放。
+> 摘要：本页记录 FalxEngine 实时 Profiler 与场景视口性能 HUD 的架构边界、Cargo Feature 编译剔除规则、RenderGraph 统一三端 Marker 与层级 Scope、FLXPF001 二进制分块协议、GPU 时间戳采集、远端单连接与 Web 中转、浏览器本机流式录制与分段回放，以及城市漫游、分层 HLOD 和动态实体基准。
 
 # 实时 Profiler 与场景视口性能 HUD
 
@@ -114,9 +114,10 @@ RenderGraph 的 Pass 名称与 `ScopeNode` 树作为单一事实来源，在启�
 [城市数据与路线](../../../engine/runtime/tests/city_roam/city.rs)用固定坐标生成 64 个 Level、4,096 个 32 米 Cell、262,144 个模型实例。路线经过静止、45 米每秒过界、960 米每秒压力穿越、折返、瞬移和回访。固定步长为 1/60 秒。各阶段独立报告中位数、P95、P99 与最大值。
 
 ```powershell
-cargo test --release --locked -p falx-runtime --test city_roam -- --include-ignored --nocapture --test-threads=1
+cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_roam --nocapture --test-threads=1
+cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_roam_unbudgeted --nocapture --test-threads=1
 cargo test --release --locked -p falx-runtime --features ecs-monitor --test city_roam -- --ignored --exact city_system_timings --nocapture
-cargo test --release --locked -p falx-shader-build --features city-gpu --test city_gpu -- --ignored --nocapture
+cargo test --release --locked -p falx-shader-build --features city-gpu --test city_gpu -- --ignored --exact city_gpu --nocapture --test-threads=1
 ```
 
 - [CPU 漫游](../../../engine/runtime/tests/city_roam.rs)包括命令提交、成品安装、帧调度、增量提取、RenderScene 同步与上传队列收集。虚拟文件按需生成，模拟 GPU 回执。对照开启与关闭预算两组结果时，一起检查访问、重复读取、挂卸次数、驻点就绪、延后帧和退出后的租约。
@@ -124,3 +125,27 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 - [内存测试](../../../engine/runtime/tests/city_roam/memory.rs)用 `--ignored --exact memory::city_memory --test-threads=1 --nocapture` 单独运行。加 `--features ecs-monitor` 可查看组件名。常规耗时对照关闭 Monitor 和内存计数。表预留、组件内联及资产统计已经部分或全部包含在跟踪堆中，不应相加。
 - [Windows Vulkan 漫游](../../../engine/tools/shader-build/tests/city_gpu.rs)离屏绘制 1280 × 720 的低多边形城区。`wall` 包含串行等待 GPU 的开销，`gpu` 来自硬件时间戳。冷态单列 Shader 编译、设备打开与首轮绘制。额外像素校验使用同相机的空场景作参照，放在计时区间外。测试不包含真实项目的磁盘或网络传输，不能据此预测手机帧率。
 - 另设 `FALX_CITY_TRACE_FIRST_DRAW=1` 重跑 Vulkan 用例，可查看冷启动各帧的 CPU 作用域。诊断开销应与常规绘制分开。参见[同机三轮对照与实测范围](../../plans/2026-12-27-ecs-runtime-optimization/results.md)。
+
+#### 百万建筑和分层 HLOD
+
+[高密度场景](../../../engine/runtime/tests/city_roam/metro.rs)沿用同一张 2,048 米见方的地图。64 个 Level 始终持有各自的城区代理。每个 Level 有 64 个 32 米街区 Cell 和单独存放这 64 个街区代理的文件。4,096 个街区各定义 256 栋建筑和 128 辆车，合计 1,048,576 栋建筑、524,288 个车辆位置。测试只在请求到达时生成对应文件。
+
+| 层级 | 切换规则 |
+| --- | --- |
+| 城区 HLOD | 距城区中心 330 米内可切换到 64 个街区代理，退出阈值 363 米。代理文件按区域边界 365 米加载、390 米卸载 |
+| 街区 HLOD | 距街区中心 100 米内可切换到 256 栋建筑，退出阈值 110 米。明细文件按边界 120 米加载、136 米卸载 |
+| 单体 LOD | 4,096 种几何各有四档，阈值依次为 28、52、80、160 米。最粗档作为替换入口，包含共享材质和按档覆盖 |
+
+父级代理等到整组子项的入口档就绪再让出显示。车辆随明细文件创建和销毁，由 World Schedule 中的 `drive` 更新位置。车辆沿各自街区内的车道循环，不参与静态建筑的替换组。每个明细文件有 384 个实体，超过默认每帧 256 个实体的软预算，因此要同时看整文件提交、延后帧和实际运动数量。
+
+```powershell
+cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_roam --nocapture --test-threads=1
+cargo test --release --locked -p falx-runtime --features ecs-monitor --test city_roam -- --ignored --exact city_hlod_system_timings --nocapture --test-threads=1
+cargo test --release --locked -p falx-shader-build --features city-gpu --test city_gpu -- --ignored --exact city_hlod_gpu --nocapture --test-threads=1
+```
+
+路线在原有跨区、穿越、折返、瞬移和回访前后增加城外观测，延长落点停留以检查挂载队列排空。相机静止时车流继续运动。高速穿越时近景可能来不及展开，解读耗时要同时看 `activity` 中的实际移动车辆和精细街区数量。
+
+[逐帧检查](../../../engine/runtime/tests/city_roam/metro_audit.rs)从首轮城区代理齐备开始，在计时区间外根据 RenderScene 的可见网格和世界矩阵检查每个街区。每处应恰好由城区代理、街区代理或完整的 256 个建筑位置之一覆盖。车辆按连续两帧同一实体的位移计数。Vulkan 另与同机位的空场景做像素比较，驻点使用整幅图，其余帧采样。覆盖检查反映模型提交情况，像素比较用于排查整帧空白，不能排除所有轮廓跳变。
+
+Vulkan 输出的 `stage/<阶段>/...` 分别记录命令和资源安装、帧调度、上传同步、绘制提交、等待 GPU 与结果收集。每段独立计算分位数，整帧延迟直接读取 `wall`。开展两种场景的对照时保持设备和构建配置一致，同时记录各自的实际激活量、材质复杂度与预热状态。

@@ -23,6 +23,9 @@ use falx_runtime::{
 };
 use std::{collections::HashSet, time::Duration};
 
+#[path = "metro.rs"]
+pub mod metro;
+
 const SIDE: u32 = 8;
 pub const LEVELS: u32 = SIDE * SIDE;
 const PER_LEVEL: u32 = SIDE * SIDE;
@@ -129,6 +132,10 @@ fn entity(id: u32, x: f32, z: f32) -> Record {
 }
 
 pub fn start() -> Application {
+    start_city(MANIFEST, true)
+}
+
+fn start_city(manifest: u8, stream_levels: bool) -> Application {
     assert_eq!(WIDTH, 2048.);
     assert_eq!(LEVELS, 64);
     assert_eq!(CELLS, 4096);
@@ -140,19 +147,21 @@ pub fn start() -> Application {
     };
     for i in 0..LEVELS {
         let level = uid(LEVEL, i);
-        app.assets.register_world_manifest(level, uid(MANIFEST, i));
+        app.assets.register_world_manifest(level, uid(manifest, i));
         let center = |coord| (coord as f32 + 0.5) * DISTRICT_M;
         let mut row = entity(i + 1, center(i % SIDE), center(i / SIDE));
         row.put(LevelSpec {
             scene: level,
             data_layers: vec![],
         });
-        row.put(LodSpec {
-            lod_range: 245.,
-            preload_margin_ratio: 0.1,
-            hysteresis_ratio: 0.08,
-            ..Default::default()
-        });
+        if stream_levels {
+            row.put(LodSpec {
+                lod_range: 245.,
+                preload_margin_ratio: 0.1,
+                hysteresis_ratio: 0.08,
+                ..Default::default()
+            });
+        }
         scene.entities.push(row);
     }
     app.start_play_session(
@@ -323,7 +332,7 @@ pub fn read(id: AssetUid) -> CookedAsset {
         CELL => CookedAsset::Section(block(n)),
         MESH => CookedAsset::Mesh(building(n)),
         MATERIAL => CookedAsset::Material(ResolvedMaterialV2::default_standard_lit()),
-        _ => panic!("unexpected request {id:?}"),
+        tag => metro::read(tag, n),
     }
 }
 

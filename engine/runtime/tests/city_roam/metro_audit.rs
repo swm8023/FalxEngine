@@ -1,0 +1,241 @@
+//! Untimed oracle for the actual RenderScene cut. No streaming intent, group
+//! latch or aggregate primitive count can substitute for per-location coverage.
+use super::*;
+use falx_runtime::ecs::Entity;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Default)]
+struct Block {
+    proxy: bool,
+    slots: [u64; 4],
+}
+
+impl Block {
+    fn cover(&mut self) {
+        assert!(
+            !self.proxy && self.slots == [0; 4],
+            "proxy overlaps another representation"
+        );
+        self.proxy = true;
+    }
+
+    fn add(&mut self, slot: usize) {
+        let mask = 1 << (slot % 64);
+        let word = &mut self.slots[slot / 64];
+        assert!(
+            !self.proxy && *word & mask == 0,
+            "duplicate building or overlapping proxy"
+        );
+        *word |= mask;
+    }
+
+    fn complete(&self) -> bool {
+        self.proxy || self.slots == [u64::MAX; 4]
+    }
+}
+
+#[derive(Default)]
+pub struct Audit {
+    cut: Vec<Block>,
+    previous: HashMap<Entity, f32>,
+    cars: HashMap<Entity, f32>,
+    frames: usize,
+    peak_cells: usize,
+    peak_detail: usize,
+    peak_cars: usize,
+    peak_moving: usize,
+    peak_block_proxies: usize,
+    peak_lods: [usize; 4],
+    deferred_frames: usize,
+    oversized: usize,
+    mounted: usize,
+    warmup: usize,
+    peak_wait: usize,
+    activity: BTreeMap<&'static str, Vec<(usize, usize)>>,
+}
+
+// Derive occupancy from final world matrices, independently of manifest IDs.
+fn address(x: f32, z: f32) -> (u32, u32, u32) {
+    assert!(
+        (0.0..WIDTH).contains(&x) && (0.0..WIDTH).contains(&z),
+        "outside city at {x},{z}"
+    );
+    let (x, z) = (x as u32, z as u32);
+    let level = x / 256 + z / 256 * SIDE;
+    let local = x / 32 % SIDE + (z / 32 % SIDE) * SIDE;
+    let slot = x % 32 / 2 + (z % 32 / 2) * GRID;
+    (level, level * PER_LEVEL + local, slot)
+}
+
+impl Audit {
+    /// Returns true once the cold-start skyline is present. Every subsequent
+    /// frame must pass, including the very first frame at a teleport target.
+    pub fn observe(&mut self, app: &Application, step: &Step) -> bool {
+        let phase = step.phase;
+        let world = &app.worlds[&WORLD];
+        let scene = &app.render_scenes[&WORLD];
+        let mut mounted = 0;
+        for cell in world.mounted_cells() {
+            let expected = match cell.local_id {
+                CellId::PERSISTENT => 1,
+                PROXY_CELL => PER_LEVEL,
+                _ => {
+                    mounted += 1;
+                    PER_BLOCK
+                }
+            };
+            assert_eq!(
+                cell.source_id_to_entity.len(),
+                expected as usize,
+                "{phase}: partial file"
+            );
+        }
+        if let Some(state) = world.streaming_state() {
+            let stats = state.mount_stats;
+            self.deferred_frames += usize::from(stats.deferred_cells > 0);
+            self.peak_wait = self.peak_wait.max(stats.deferred_cells);
+            self.oversized += stats.oversized_cells;
+            self.mounted += stats.mounted_cells;
+        }
+        self.cut.clear();
+        self.cut.resize_with(CELLS as usize, Block::default);
+        self.cars.clear();
+        let (mut districts, mut blocks, mut moving) = (0, 0, 0);
+        let mut lods = [0_usize; 4];
+        for p in scene.primitives.iter().filter(|p| p.desc.visible) {
+            assert!(p.bounds_valid);
+            let uid = p.desc.mesh.uid;
+            assert!(app.lifecycle.is_gpu_ready(uid, ResourceKind::Mesh));
+            let tag = uid.0[0];
+            let id = u32::from_le_bytes(uid.0[1..5].try_into().unwrap());
+            let pos = p.model.w_axis;
+            let (level, block, slot) = address(pos.x, pos.z);
+            match tag {
+                DISTRICT_MESH => {
+                    assert_eq!(id, level);
+                    districts += 1;
+                    let from = (level * PER_LEVEL) as usize;
+                    for b in &mut self.cut[from..from + PER_LEVEL as usize] {
+                        b.cover();
+                    }
+                }
+                BLOCK_MESH => {
+                    assert_eq!(id, block);
+                    blocks += 1;
+                    self.cut[block as usize].cover();
+                }
+                BUILDING => {
+                    assert_eq!(id % TYPES, variant(block, slot));
+                    self.cut[block as usize].add(slot as usize);
+                    lods[(id / TYPES) as usize] += 1;
+                }
+                CAR => {
+                    let source = world.ecs.get::<PersistentId>(p.entity).unwrap().0 - RECORD_BASE;
+                    assert_eq!(
+                        source / PER_BLOCK,
+                        block % PER_LEVEL,
+                        "vehicle left its Cell"
+                    );
+                    assert_eq!(id, (source % PER_BLOCK - BUILDINGS) % SIDE);
+                    assert!(self.cars.insert(p.entity, pos.x).is_none());
+                    if let Some(&last) = self.previous.get(&p.entity) {
+                        assert_ne!(last, pos.x, "{phase}: stationary vehicle");
+                        moving += 1;
+                    }
+                }
+                _ => panic!("unexpected geometry {uid:?}"),
+            }
+        }
+        let cars = self.cars.len();
+        for old in self.previous.keys() {
+            if !self.cars.contains_key(old) {
+                assert!(
+                    !world.ecs.entities().contains(*old),
+                    "{phase}: vehicle survived unload"
+                );
+            }
+        }
+        std::mem::swap(&mut self.previous, &mut self.cars);
+        assert!(
+            cars <= mounted * TRAFFIC as usize,
+            "{phase}: orphan traffic"
+        );
+        if self.frames == 0 && phase == "skyline" && !step.checkpoint && districts < LEVELS as usize
+        {
+            self.warmup += 1;
+            return false;
+        }
+        for (index, b) in self.cut.iter().enumerate() {
+            assert!(
+                b.complete(),
+                "{phase} frame {}: gap at block {index}, district={} local={} slots={:x?}",
+                self.frames,
+                index / PER_LEVEL as usize,
+                index % PER_LEVEL as usize,
+                b.slots
+            );
+        }
+        let fine = lods.iter().sum::<usize>() / BUILDINGS as usize;
+        self.activity.entry(phase).or_default().push((moving, fine));
+        assert_eq!(
+            districts * PER_LEVEL as usize + blocks + fine,
+            CELLS as usize
+        );
+        self.frames += 1;
+        self.peak_detail = self.peak_detail.max(fine);
+        self.peak_block_proxies = self.peak_block_proxies.max(blocks);
+        self.peak_cars = self.peak_cars.max(cars);
+        self.peak_moving = self.peak_moving.max(moving);
+        self.peak_cells = self.peak_cells.max(mounted);
+        for (peak, count) in self.peak_lods.iter_mut().zip(lods) {
+            *peak = (*peak).max(count);
+        }
+        if step.checkpoint {
+            println!(
+                "{phase}: districts={districts} blocks={blocks} fine={fine} mounted={mounted} lods={lods:?} cars={cars} moving={moving}"
+            );
+            if matches!(phase, "skyline" | "depart") {
+                assert_eq!((districts, mounted, cars), (LEVELS as usize, 0, 0));
+            } else {
+                assert!(districts > 0 && blocks > 0 && fine > 0);
+                assert!(lods.iter().all(|&n| n > 0));
+                assert_eq!(moving, mounted * TRAFFIC as usize);
+                assert!(demand::scene_progress(&world.ecs, &app.lifecycle).is_gpu_ready());
+            }
+        }
+        true
+    }
+
+    pub fn report(&self) {
+        assert!(self.frames > 0 && self.peak_detail < CELLS as usize / 2);
+        assert!(self.peak_moving > 4096);
+        for (phase, samples) in &self.activity {
+            let range = |mut values: Vec<usize>| {
+                values.sort_unstable();
+                [
+                    values[0],
+                    values[(values.len() - 1) / 2],
+                    values[values.len() - 1],
+                ]
+            };
+            let cars = range(samples.iter().map(|v| v.0).collect());
+            let fine = range(samples.iter().map(|v| v.1).collect());
+            println!("activity/{phase}: moving(min/median/max)={cars:?} fine={fine:?}");
+        }
+        println!(
+            "warmup={} complete_frames={} peak_mounted={} peak_fine={} peak_block_proxies={} car_peak={} moving_peak={} peak_lods={:?} mounts={} oversized={} deferred_frames={} max_deferred={}",
+            self.warmup,
+            self.frames,
+            self.peak_cells,
+            self.peak_detail,
+            self.peak_block_proxies,
+            self.peak_cars,
+            self.peak_moving,
+            self.peak_lods,
+            self.mounted,
+            self.oversized,
+            self.deferred_frames,
+            self.peak_wait
+        );
+    }
+}

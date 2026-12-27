@@ -93,6 +93,13 @@ fn report_costs(frames: &[Costs]) {
             peak.uploads,
             peak.warmed
         );
+        let mut by_phase = BTreeMap::<_, Vec<Duration>>::new();
+        for f in frames {
+            by_phase.entry(f.phase).or_default().push(f.stages[i]);
+        }
+        for (phase, samples) in &mut by_phase {
+            city::report(&format!("stage/{phase}/{stage}"), samples);
+        }
     }
 }
 
@@ -115,8 +122,8 @@ fn read_colors(
     assert_eq!(pixels.len(), (target.width * target.height * 4) as usize);
     // Retain all checkpoint pixels. Sample every 31st pixel while moving so the
     // samples span different columns each row without retaining full movies.
-    pixels
-        .chunks_exact(4)
+    let (rgba, _) = pixels.as_chunks::<4>();
+    rgba.iter()
         .step_by(if checkpoint { 1 } else { 31 })
         .map(|p| [p[0], p[1], p[2]])
         .collect()
@@ -129,6 +136,7 @@ fn verify_images(
     device: &mut WgpuDevice,
     renderer: &mut PbrRenderer,
     shaders: PbrShaders<'_>,
+    dense: bool,
 ) {
     let mut moving = BTreeMap::<_, (usize, usize, usize)>::new();
     for c in captures {
@@ -165,6 +173,9 @@ fn verify_images(
         }
     }
     for (phase, (total, submitted, visible)) in moving {
+        if dense {
+            assert_eq!(visible, total, "{phase}: empty city frame");
+        }
         println!(
             "{phase}: geometry_frames={submitted}/{total} nonempty_frames={visible}/{total} ({:.1}%)",
             visible as f64 * 100. / total as f64
@@ -175,6 +186,16 @@ fn verify_images(
 #[test]
 #[ignore = "requires a Windows Vulkan adapter and compiles built-in shaders"]
 fn city_gpu() {
+    render_route(false);
+}
+
+#[test]
+#[ignore = "Windows Vulkan million-building city, two HLOD layers and moving vehicles"]
+fn city_hlod_gpu() {
+    render_route(true);
+}
+
+fn render_route(dense: bool) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let requests: Vec<_> = [
         "engine/surface/lit.shader.toml",
@@ -208,7 +229,12 @@ fn city_gpu() {
         shaders_ready.elapsed()
     );
     let mut renderer = PbrRenderer::default();
-    let mut app = city::start();
+    let mut audit = dense.then(city::metro::Audit::default);
+    let (mut app, steps) = if dense {
+        (city::metro::start(), city::metro::route())
+    } else {
+        (city::start(), city::route())
+    };
     for target in app.targets.values_mut() {
         target.kind = TargetKind::Texture;
     }
@@ -225,9 +251,13 @@ fn city_gpu() {
     let mut costs = Vec::new();
     profiler::hud_reset();
     let diagnose = std::env::var_os("FALX_CITY_TRACE_FIRST_DRAW").is_some();
-    for step in city::route() {
+    for step in steps {
         let start = Instant::now();
-        city::camera(&mut app, step.point);
+        if dense {
+            city::metro::camera(&mut app, step.point);
+        } else {
+            city::camera(&mut app, step.point);
+        }
         for (id, asset) in files.drain(..) {
             app.install_streamed_asset(id, asset);
         }
@@ -307,8 +337,13 @@ fn city_gpu() {
             assert_eq!(asset.kind(), kind);
             files.push((id, asset));
         }
+        let covered = audit
+            .as_mut()
+            .is_some_and(|audit| audit.observe(&app, &step));
         if step.checkpoint {
-            city::assert_settled(&app, step.phase, step.point);
+            if !dense {
+                city::assert_settled(&app, step.phase, step.point);
+            }
             assert!(files.is_empty());
             assert!(counts.draw_calls > 0 && counts.triangles > 0);
             println!(
@@ -320,7 +355,7 @@ fn city_gpu() {
                 hud.gpu_total_passes
             );
         }
-        if step.checkpoint || matches!(step.phase, "fast" | "backtrack") {
+        if covered || step.checkpoint || matches!(step.phase, "fast" | "backtrack") {
             let rgb = read_colors(&device, &renderer, &frame, step.checkpoint);
             let mut background = frame;
             for pass in &mut background.pbr_passes {
@@ -335,8 +370,11 @@ fn city_gpu() {
             });
         }
     }
+    if let Some(audit) = audit {
+        audit.report();
+    }
     report_costs(&costs);
-    verify_images(captures, &mut device, &mut renderer, shaders);
+    verify_images(captures, &mut device, &mut renderer, shaders, dense);
     for (phase, samples) in &mut wall {
         city::report(&format!("wall/{phase}"), samples);
     }
