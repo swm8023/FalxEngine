@@ -2,10 +2,11 @@
 
 use crate::ecs::{Component, Entity, Resource};
 use crate::fileloader::cooked::{
-    UiAlignItems, UiDisplay, UiFlexDirection, UiFlexWrap, UiImageScaleMode, UiJustifyContent,
-    UiOverflowAxis, UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiVal,
+    UiAlignItems, UiDisplay, UiFlexDirection, UiFlexWrap, UiHitTestMode, UiImageScaleMode,
+    UiJustifyContent, UiOverflowAxis, UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiVal,
 };
 use crate::fileloader::uid::AssetUid;
+use crate::input::{MouseButton, PointerId};
 use std::collections::HashMap;
 
 /// Stable string identifier for addressing a UI entity from Gameplay behaviors and events.
@@ -109,6 +110,10 @@ pub struct UiZIndex(pub i32);
 /// Global stacking context layer (e.g. popups, dropdowns, modals).
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UiGlobalZIndex(pub i32);
+
+/// Runtime pointer hit-testing behavior for a UI node.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UiHitTest(pub UiHitTestMode);
 
 /// Solid RGBA background fill in sRGB `[0.0, 1.0]`.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
@@ -568,6 +573,36 @@ pub enum UiEvent {
         id: String,
         entity: Entity,
     },
+    PointerDown {
+        id: String,
+        entity: Entity,
+        pointer: PointerId,
+        button: Option<MouseButton>,
+        pos: [f32; 2],
+    },
+    PointerUp {
+        id: String,
+        entity: Entity,
+        pointer: PointerId,
+        button: Option<MouseButton>,
+        pos: [f32; 2],
+    },
+    HoverEnter {
+        id: String,
+        entity: Entity,
+    },
+    HoverExit {
+        id: String,
+        entity: Entity,
+    },
+    FocusGained {
+        id: String,
+        entity: Entity,
+    },
+    FocusLost {
+        id: String,
+        entity: Entity,
+    },
 }
 
 impl UiEvent {
@@ -579,7 +614,13 @@ impl UiEvent {
             | Self::SelectionChanged { entity, .. }
             | Self::TextChanged { entity, .. }
             | Self::Submitted { entity, .. }
-            | Self::ModalClosed { entity, .. } => *entity,
+            | Self::ModalClosed { entity, .. }
+            | Self::PointerDown { entity, .. }
+            | Self::PointerUp { entity, .. }
+            | Self::HoverEnter { entity, .. }
+            | Self::HoverExit { entity, .. }
+            | Self::FocusGained { entity, .. }
+            | Self::FocusLost { entity, .. } => *entity,
         }
     }
 }

@@ -17,7 +17,9 @@ pub use glyph_atlas::{
     FALLBACK_FONT_BYTES, GLYPH_ATLAS_PAGE_SIZE, GlyphAtlasUpload, GlyphEntry, PositionedGlyph,
     TextShaperAndAtlas,
 };
-pub use interaction::{UiFocus, process_ui_interaction};
+pub use interaction::{
+    PointerCapture, PointerCaptureKind, UiFocus, process_ui_interaction, set_ui_focus,
+};
 pub use layout::UiSurface;
 pub use loader::{clear_all_ui, mount_ui_layout, unmount_ui_layout};
 pub use stack::{UiStack, build_ui_stack};

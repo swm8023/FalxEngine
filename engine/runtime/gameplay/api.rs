@@ -60,6 +60,12 @@ impl GameplayContext<'_> {
             bar.value = value.clamp(0., 1.);
         }
     }
+    pub fn set_ui_focus(&mut self, entity: Entity) {
+        crate::ui::set_ui_focus(&mut self.world.ecs, Some(entity));
+    }
+    pub fn clear_ui_focus(&mut self) {
+        crate::ui::set_ui_focus(&mut self.world.ecs, None);
+    }
     pub fn input(&self) -> &InputState {
         self.world.ecs.resource::<InputState>()
     }

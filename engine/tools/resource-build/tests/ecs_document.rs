@@ -550,3 +550,57 @@ fn window_settings_validation_compact_toml_and_boot_manifest_compat() {
     assert_eq!(roundtrip.window, Some(custom.0));
     assert_eq!(roundtrip.effective_window_title(), "Starfall Front");
 }
+
+#[test]
+fn hit_test_component_compact_toml_default_pruning_and_roundtrip() {
+    use falx_build::project::UiLayoutToml;
+    use falx_runtime::fileloader::{
+        cooked::{UiHitTestMode, UiNodeDef},
+        uid::AssetUid,
+    };
+
+    let auto_node = UiNodeDef {
+        id: "auto_node".into(),
+        hit_test: UiHitTestMode::Auto,
+        ..Default::default()
+    };
+    let pass_node = UiNodeDef {
+        id: "pass_node".into(),
+        parent: Some("auto_node".into()),
+        hit_test: UiHitTestMode::PassThrough,
+        ..Default::default()
+    };
+    let ignore_node = UiNodeDef {
+        id: "ignore_node".into(),
+        parent: Some("auto_node".into()),
+        hit_test: UiHitTestMode::Ignore,
+        ..Default::default()
+    };
+    let block_node = UiNodeDef {
+        id: "block_node".into(),
+        parent: Some("auto_node".into()),
+        hit_test: UiHitTestMode::Block,
+        ..Default::default()
+    };
+
+    let doc = UiLayoutToml::new(
+        AssetUid::deterministic("test", "/assets/ui/hittest_compact"),
+        "HitTestCompact".into(),
+        None,
+        vec![auto_node, pass_node, ignore_node, block_node],
+    );
+    let bytes = doc.to_toml_bytes().unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    // Auto is omitted; non-default modes serialize compactly at v1.
+    assert!(!text.contains("mode = \"auto\""), "{text}");
+    assert!(text.contains("pass_through"), "{text}");
+    assert!(text.contains("ignore"), "{text}");
+    assert!(text.contains("block"), "{text}");
+
+    let parsed = UiLayoutToml::parse("hittest.ui.toml", &bytes).unwrap();
+    let projected = parsed.to_cooked().unwrap().projected_nodes().unwrap();
+    assert_eq!(projected[0].hit_test, UiHitTestMode::Auto);
+    assert_eq!(projected[1].hit_test, UiHitTestMode::PassThrough);
+    assert_eq!(projected[2].hit_test, UiHitTestMode::Ignore);
+    assert_eq!(projected[3].hit_test, UiHitTestMode::Block);
+}

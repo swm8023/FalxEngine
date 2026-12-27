@@ -82,6 +82,7 @@ pub struct GameplayContext<'a> {
     pub logs: &'a mut Vec<String>,
     pub scenes: &'a BTreeMap<String, AssetUid>,
     pub ui_layouts: &'a BTreeMap<String, AssetUid>,
+    propagation_stopped: &'a mut bool,
 }
 
 impl GameplayContext<'_> {
@@ -89,6 +90,16 @@ impl GameplayContext<'_> {
         let text = msg.into();
         log::info!(target: "falx::gameplay", "{text}");
         self.logs.push(text);
+    }
+
+    /// Halts further bubbling of the current `UiEvent` to ancestor UI nodes, page controllers,
+    /// and global hosts.
+    pub fn stop_propagation(&mut self) {
+        *self.propagation_stopped = true;
+    }
+
+    pub fn is_propagation_stopped(&self) -> bool {
+        *self.propagation_stopped
     }
 }
 
@@ -423,6 +434,7 @@ impl PlaySession {
         world: &mut World,
         assets: &AssetStore,
         lifecycle: &mut AssetLifecycleManager,
+        propagation_stopped: &mut bool,
     ) {
         let mut deferred = Vec::new();
         let mut ctx = GameplayContext {
@@ -437,6 +449,7 @@ impl PlaySession {
             owner: item.owner,
             page: item.page,
             properties: &item.properties,
+            propagation_stopped,
         };
         let (name, result) = match hook {
             Hook::Start => ("on_start", item.host.on_start(&mut ctx)),
@@ -466,7 +479,8 @@ impl PlaySession {
         for mut item in old {
             if item.page == Some(page) {
                 if item.started {
-                    self.invoke(&mut item, Hook::Stop, w, a, lifecycle);
+                    let mut stopped = false;
+                    self.invoke(&mut item, Hook::Stop, w, a, lifecycle, &mut stopped);
                 }
             } else {
                 self.instances.push(item)
@@ -577,7 +591,8 @@ impl PlaySession {
             } else if desired.iter().any(|(e, b)| item.matches(*e, b)) {
                 old.push(item);
             } else if item.started {
-                self.invoke(&mut item, Hook::Stop, w, a, lifecycle);
+                let mut stopped = false;
+                self.invoke(&mut item, Hook::Stop, w, a, lifecycle, &mut stopped);
             }
         }
         // Each binding waits only on its own file and referenced pages.
@@ -617,28 +632,87 @@ impl PlaySession {
                 }
             }
         }
-        for hook in std::iter::once(Hook::Start)
-            .chain(ui_events.iter().map(Hook::Event))
-            .chain(std::iter::once(Hook::Update(dt)))
-        {
-            for item in &mut active {
-                if !self.is_running() || self.pending_scene_switch.is_some() || self.stop_requested
+        // 1. Start newly active instances.
+        for item in &mut active {
+            if !self.is_running() || self.pending_scene_switch.is_some() || self.stop_requested {
+                break;
+            }
+            if item.started || item.owner.is_some_and(|e| !w.ecs.entities().contains(e)) {
+                continue;
+            }
+            let mut stopped = false;
+            self.invoke(item, Hook::Start, w, a, lifecycle, &mut stopped);
+        }
+
+        // 2. Dispatch UI events in target -> ChildOf ancestor -> page controller -> native host order.
+        for ev in ui_events {
+            if !self.is_running() || self.pending_scene_switch.is_some() || self.stop_requested {
+                break;
+            }
+            let mut chain = Vec::new();
+            let mut cursor = Some(ev.entity());
+            while let Some(e) = cursor {
+                chain.push(e);
+                cursor = w.ecs.get::<crate::ecs::ChildOf>(e).map(|p| p.parent());
+            }
+
+            let mut order = Vec::with_capacity(active.len());
+            for &anc in &chain {
+                for (idx, item) in active.iter().enumerate() {
+                    if item.started && item.owner == Some(anc) {
+                        order.push(idx);
+                    }
+                }
+            }
+            for (idx, item) in active.iter().enumerate() {
+                if item.started
+                    && let Some(owner) = item.owner
+                    && w.ecs.get::<UiInstance>(owner).is_none()
+                    && item.accepts(w, ev)
+                {
+                    order.push(idx);
+                }
+            }
+            for (idx, item) in active.iter().enumerate() {
+                if item.started && item.owner.is_none() {
+                    order.push(idx);
+                }
+            }
+
+            let mut propagation_stopped = false;
+            for idx in order {
+                if !self.is_running()
+                    || self.pending_scene_switch.is_some()
+                    || self.stop_requested
+                    || propagation_stopped
                 {
                     break;
                 }
-                if matches!(hook, Hook::Start) == item.started {
-                    continue;
-                }
-                if let Hook::Event(ev) = hook
-                    && !item.accepts(w, ev)
-                {
-                    continue;
-                }
+                let item = &mut active[idx];
                 if item.owner.is_some_and(|e| !w.ecs.entities().contains(e)) {
                     continue;
                 }
-                self.invoke(item, hook, w, a, lifecycle);
+                self.invoke(
+                    item,
+                    Hook::Event(ev),
+                    w,
+                    a,
+                    lifecycle,
+                    &mut propagation_stopped,
+                );
             }
+        }
+
+        // 3. Per-frame updates.
+        for item in &mut active {
+            if !self.is_running() || self.pending_scene_switch.is_some() || self.stop_requested {
+                break;
+            }
+            if !item.started || item.owner.is_some_and(|e| !w.ecs.entities().contains(e)) {
+                continue;
+            }
+            let mut stopped = false;
+            self.invoke(item, Hook::Update(dt), w, a, lifecycle, &mut stopped);
         }
         active.extend(old);
         self.instances = active;
@@ -651,7 +725,8 @@ impl PlaySession {
     ) {
         for mut item in std::mem::take(&mut self.instances) {
             if item.started {
-                self.invoke(&mut item, Hook::Stop, w, a, lifecycle);
+                let mut stopped = false;
+                self.invoke(&mut item, Hook::Stop, w, a, lifecycle, &mut stopped);
             }
         }
     }

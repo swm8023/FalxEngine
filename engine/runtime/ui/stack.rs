@@ -2,8 +2,9 @@
 //! and active modal barrier / open dropdown tracking.
 
 use crate::ecs::{BevyChildren as Children, ChildOf, EcsWorld, Entity, Resource, With};
+use crate::fileloader::cooked::UiHitTestMode;
 use crate::ui::components::{
-    UiComputedNode, UiDropdown, UiGlobalZIndex, UiModal, UiNode, UiZIndex,
+    UiComputedNode, UiDropdown, UiGlobalZIndex, UiHitTest, UiModal, UiNode, UiZIndex,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -21,6 +22,9 @@ pub struct UiStack {
     /// Open `UiDropdown` entities in back-to-front stacking order (their floating menus render
     /// above regular nodes and receive top-priority hit-testing).
     pub open_dropdowns: Vec<Entity>,
+    /// Visible entities skipped during pointer hit-testing because they or an ancestor
+    /// declare `UiHitTestMode::Ignore`.
+    pub hit_test_ignored: HashSet<Entity>,
 }
 
 /// Builds `UiStack` from all currently visible `UiComputedNode` entities in `world`.
@@ -45,16 +49,28 @@ pub fn build_ui_stack(world: &mut EcsWorld) -> UiStack {
 
     // Partition subtrees into global stacking contexts keyed by `(global_z, insertion_seq)`.
     let mut contexts: BTreeMap<i32, Vec<Vec<Entity>>> = BTreeMap::new();
+    let mut hit_test_ignored = HashSet::new();
     for root in roots {
         let root_gz = world.get::<UiGlobalZIndex>(root).map_or(0, |z| z.0);
         let mut bucket = Vec::new();
-        collect_context(world, &live_ui, root, &mut bucket, &mut contexts);
+        collect_context(
+            world,
+            &live_ui,
+            root,
+            false,
+            &mut bucket,
+            &mut contexts,
+            &mut hit_test_ignored,
+        );
         if !bucket.is_empty() {
             contexts.entry(root_gz).or_default().push(bucket);
         }
     }
 
-    let mut stack = UiStack::default();
+    let mut stack = UiStack {
+        hit_test_ignored,
+        ..UiStack::default()
+    };
     for (_gz, groups) in contexts {
         for group in groups {
             for entity in group {
@@ -77,14 +93,24 @@ fn collect_context(
     world: &EcsWorld,
     live_ui: &HashSet<Entity>,
     entity: Entity,
+    ancestor_ignored: bool,
     current_bucket: &mut Vec<Entity>,
     global_contexts: &mut BTreeMap<i32, Vec<Vec<Entity>>>,
+    hit_test_ignored: &mut HashSet<Entity>,
 ) {
     let visible = world
         .get::<UiComputedNode>(entity)
         .is_some_and(|c| c.visible);
     if !visible {
         return;
+    }
+
+    let ignored = ancestor_ignored
+        || world
+            .get::<UiHitTest>(entity)
+            .is_some_and(|h| h.0 == UiHitTestMode::Ignore);
+    if ignored {
+        hit_test_ignored.insert(entity);
     }
 
     current_bucket.push(entity);
@@ -114,13 +140,29 @@ fn collect_context(
                 .is_some_and(|c| c.visible);
             if child_visible {
                 let mut sub_bucket = Vec::new();
-                collect_context(world, live_ui, child, &mut sub_bucket, global_contexts);
+                collect_context(
+                    world,
+                    live_ui,
+                    child,
+                    ignored,
+                    &mut sub_bucket,
+                    global_contexts,
+                    hit_test_ignored,
+                );
                 if !sub_bucket.is_empty() {
                     global_contexts.entry(gz.0).or_default().push(sub_bucket);
                 }
             }
         } else {
-            collect_context(world, live_ui, child, current_bucket, global_contexts);
+            collect_context(
+                world,
+                live_ui,
+                child,
+                ignored,
+                current_bucket,
+                global_contexts,
+                hit_test_ignored,
+            );
         }
     }
 }

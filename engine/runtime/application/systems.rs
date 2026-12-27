@@ -310,6 +310,9 @@ fn begin_input(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
     let mut input = w.ecs.resource_mut::<InputState>();
     input.begin_frame();
     input.set_viewport(width as f32 / dpi, height as f32 / dpi, dpi);
+    input.cursor_locked = app.window_state.cursor_locked;
+    input.window_focused = app.window_state.focused;
+    input.safe_area_insets = app.window_state.safe_area_insets;
     for event in app.pending_input_events.drain(..) {
         input.apply_event(event);
     }
@@ -318,7 +321,15 @@ fn begin_input(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
     app.window_state.physical_size = [width, height];
     app.window_state.logical_size = vp_size;
     app.window_state.dpi_scale = effective_dpi;
+    app.window_state.cursor_locked = input.cursor_locked;
+    app.window_state.focused = input.window_focused;
+    app.window_state.safe_area_insets = input.safe_area_insets;
     w.ecs.insert_resource(app.window_state.clone());
+    if !app.play_session.as_ref().is_some_and(|s| s.is_running())
+        && let Some(mut queue) = w.ecs.get_resource_mut::<ui::UiEventQueue>()
+    {
+        queue.events.clear();
+    }
     t.ui = Some((target, vp_size, effective_dpi));
 }
 

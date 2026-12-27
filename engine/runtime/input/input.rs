@@ -257,6 +257,29 @@ impl KeyCode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PointerId {
+    Mouse,
+    Touch { id: u64 },
+}
+
+impl PointerId {
+    pub fn touch(id: u64) -> Self {
+        Self::Touch { id }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchPhase {
+    Started,
+    Moved,
+    Stationary,
+    Ended,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
@@ -264,6 +287,7 @@ pub enum InputEvent {
     KeyUp { key: KeyCode },
     TextInput { text: String },
     PointerMove { x: f32, y: f32 },
+    PointerDelta { dx: f32, dy: f32 },
     PointerDown { button: MouseButton, x: f32, y: f32 },
     PointerUp { button: MouseButton, x: f32, y: f32 },
     PointerLeave,
@@ -273,15 +297,36 @@ pub enum InputEvent {
     TouchEnd { id: u64, x: f32, y: f32 },
     TouchCancel { id: u64 },
     ViewportResize { width: f32, height: f32, dpi_scale: f32 },
+    WindowFocusChanged { focused: bool },
+    SafeAreaChanged { top: f32, right: f32, bottom: f32, left: f32 },
+    CursorLockChanged { locked: bool },
     FocusLost,
 }
 
-/// One active contact, in the same logical viewport pixels as UI rectangles.
-#[derive(Debug, Clone, Copy)]
+/// One touch contact in logical viewport pixels (matching UI computed rects).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TouchPoint {
     pub id: u64,
     pub start: [f32; 2],
+    pub prev_pos: [f32; 2],
     pub pos: [f32; 2],
+    pub delta: [f32; 2],
+    pub phase: TouchPhase,
+    pub captured_by_ui: bool,
+}
+
+impl TouchPoint {
+    pub fn is_active(&self) -> bool {
+        !matches!(self.phase, TouchPhase::Ended | TouchPhase::Cancelled)
+    }
+
+    pub fn just_pressed(&self) -> bool {
+        self.phase == TouchPhase::Started
+    }
+
+    pub fn just_released(&self) -> bool {
+        matches!(self.phase, TouchPhase::Ended | TouchPhase::Cancelled)
+    }
 }
 
 fn primary_pointer_is_touch() -> bool {
@@ -314,10 +359,14 @@ pub struct InputState {
     pub dpi_scale: f32,
     pub pointer_captured_by_ui: bool,
     pub keyboard_captured_by_ui: bool,
-    /// All held contacts in press order. Only the primary one emulates a mouse for widgets.
+    pub cursor_locked: bool,
+    pub window_focused: bool,
+    pub safe_area_insets: crate::window::SafeAreaInsets,
+    /// Active held touch contacts in press order, decoupled from mouse state.
     pub touches: Vec<TouchPoint>,
+    /// Touch contacts that ended or cancelled during the current frame.
+    pub ended_touches: Vec<TouchPoint>,
     pub touch_enabled: bool,
-    primary_touch_id: Option<u64>,
     has_pointer_pos: bool,
 }
 
@@ -339,9 +388,12 @@ impl Default for InputState {
             dpi_scale: 1.0,
             pointer_captured_by_ui: false,
             keyboard_captured_by_ui: false,
+            cursor_locked: false,
+            window_focused: true,
+            safe_area_insets: crate::window::SafeAreaInsets::default(),
             touches: Vec::new(),
+            ended_touches: Vec::new(),
             touch_enabled: primary_pointer_is_touch(),
-            primary_touch_id: None,
             has_pointer_pos: false,
         }
     }
@@ -359,6 +411,13 @@ impl InputState {
         self.text_chars.clear();
         self.pointer_captured_by_ui = false;
         self.keyboard_captured_by_ui = false;
+        self.ended_touches.clear();
+        for touch in &mut self.touches {
+            touch.prev_pos = touch.pos;
+            touch.delta = [0.0, 0.0];
+            touch.phase = TouchPhase::Stationary;
+            touch.captured_by_ui = false;
+        }
     }
 
     pub fn set_viewport(&mut self, width: f32, height: f32, dpi_scale: f32) {
@@ -391,6 +450,14 @@ impl InputState {
             }
             InputEvent::PointerMove { x, y } => {
                 self.update_pointer(x, y);
+            }
+            InputEvent::PointerDelta { dx, dy } => {
+                if dx.is_finite() {
+                    self.pointer_delta[0] += dx;
+                }
+                if dy.is_finite() {
+                    self.pointer_delta[1] += dy;
+                }
             }
             InputEvent::PointerDown { button, x, y } => {
                 self.update_pointer(x, y);
@@ -427,45 +494,43 @@ impl InputState {
                 self.touches.push(TouchPoint {
                     id,
                     start: [x, y],
+                    prev_pos: [x, y],
                     pos: [x, y],
+                    delta: [0.0, 0.0],
+                    phase: TouchPhase::Started,
+                    captured_by_ui: false,
                 });
-                if self.primary_touch_id.is_none() {
-                    self.primary_touch_id = Some(id);
-                    self.pointer_pos = [x, y];
-                    self.has_pointer_pos = true;
-                    self.pointer_in_viewport = true;
-                    let idx = MouseButton::Left.index();
-                    if !self.pointer_down[idx] {
-                        self.pointer_down[idx] = true;
-                        self.pointer_just_pressed[idx] = true;
-                    }
-                }
             }
             InputEvent::TouchMove { id, x, y } => {
                 if !x.is_finite() || !y.is_finite() {
                     return;
                 }
                 if let Some(touch) = self.touches.iter_mut().find(|t| t.id == id) {
+                    touch.delta[0] += x - touch.pos[0];
+                    touch.delta[1] += y - touch.pos[1];
                     touch.pos = [x, y];
-                }
-                if self.primary_touch_id == Some(id) {
-                    self.update_pointer(x, y);
+                    if touch.phase == TouchPhase::Stationary {
+                        touch.phase = TouchPhase::Moved;
+                    }
                 }
             }
-            InputEvent::TouchEnd { id, .. } | InputEvent::TouchCancel { id } => {
-                self.touches.retain(|t| t.id != id);
-                if self.primary_touch_id == Some(id) {
-                    if let InputEvent::TouchEnd { x, y, .. } = event {
-                        self.update_pointer(x, y);
-                    } else {
-                        self.pointer_in_viewport = false;
+            InputEvent::TouchEnd { id, x, y } => {
+                if let Some(idx) = self.touches.iter().position(|t| t.id == id) {
+                    let mut touch = self.touches.remove(idx);
+                    if x.is_finite() && y.is_finite() {
+                        touch.delta[0] += x - touch.pos[0];
+                        touch.delta[1] += y - touch.pos[1];
+                        touch.pos = [x, y];
                     }
-                    self.primary_touch_id = None;
-                    let idx = MouseButton::Left.index();
-                    if self.pointer_down[idx] {
-                        self.pointer_down[idx] = false;
-                        self.pointer_just_released[idx] = true;
-                    }
+                    touch.phase = TouchPhase::Ended;
+                    self.ended_touches.push(touch);
+                }
+            }
+            InputEvent::TouchCancel { id } => {
+                if let Some(idx) = self.touches.iter().position(|t| t.id == id) {
+                    let mut touch = self.touches.remove(idx);
+                    touch.phase = TouchPhase::Cancelled;
+                    self.ended_touches.push(touch);
                 }
             }
             InputEvent::ViewportResize {
@@ -475,21 +540,50 @@ impl InputState {
             } => {
                 self.set_viewport(width, height, dpi_scale);
             }
+            InputEvent::SafeAreaChanged {
+                top,
+                right,
+                bottom,
+                left,
+            } => {
+                self.safe_area_insets =
+                    crate::window::SafeAreaInsets::sanitized(top, right, bottom, left);
+            }
+            InputEvent::CursorLockChanged { locked } => {
+                self.cursor_locked = locked;
+                if locked {
+                    self.pointer_in_viewport = false;
+                }
+            }
+            InputEvent::WindowFocusChanged { focused } => {
+                self.window_focused = focused;
+                if !focused {
+                    self.release_all_on_focus_lost();
+                }
+            }
             InputEvent::FocusLost => {
-                for key in self.keys_down.drain() {
-                    self.keys_just_released.insert(key);
-                }
-                for idx in 0..3 {
-                    if self.pointer_down[idx] {
-                        self.pointer_down[idx] = false;
-                        self.pointer_just_released[idx] = true;
-                    }
-                }
-                self.touches.clear();
-                self.primary_touch_id = None;
-                self.pointer_in_viewport = false;
+                self.window_focused = false;
+                self.release_all_on_focus_lost();
             }
         }
+    }
+
+    fn release_all_on_focus_lost(&mut self) {
+        for key in self.keys_down.drain() {
+            self.keys_just_released.insert(key);
+        }
+        for idx in 0..3 {
+            if self.pointer_down[idx] {
+                self.pointer_down[idx] = false;
+                self.pointer_just_released[idx] = true;
+            }
+        }
+        for mut touch in self.touches.drain(..) {
+            touch.phase = TouchPhase::Cancelled;
+            self.ended_touches.push(touch);
+        }
+        self.cursor_locked = false;
+        self.pointer_in_viewport = false;
     }
 
     fn update_pointer(&mut self, x: f32, y: f32) {
@@ -536,6 +630,36 @@ impl InputState {
     pub fn ctrl_down(&self) -> bool {
         self.is_key_down(KeyCode::ControlLeft) || self.is_key_down(KeyCode::ControlRight)
     }
+
+    pub fn alt_down(&self) -> bool {
+        self.is_key_down(KeyCode::AltLeft) || self.is_key_down(KeyCode::AltRight)
+    }
+
+    pub fn touch(&self, id: u64) -> Option<&TouchPoint> {
+        self.touches.iter().find(|t| t.id == id)
+    }
+
+    pub fn ended_touch(&self, id: u64) -> Option<&TouchPoint> {
+        self.ended_touches.iter().find(|t| t.id == id)
+    }
+
+    pub fn all_touches(&self) -> impl Iterator<Item = &TouchPoint> {
+        self.touches.iter().chain(self.ended_touches.iter())
+    }
+
+    pub fn is_pointer_captured(&self, pointer: PointerId) -> bool {
+        match pointer {
+            PointerId::Mouse => self.pointer_captured_by_ui,
+            PointerId::Touch { id } => self
+                .touch(id)
+                .or_else(|| self.ended_touch(id))
+                .is_some_and(|t| t.captured_by_ui),
+        }
+    }
+
+    pub fn any_touch_captured_by_ui(&self) -> bool {
+        self.all_touches().any(|t| t.captured_by_ui)
+    }
 }
 
 #[cfg(test)]
@@ -580,26 +704,36 @@ mod tests {
         assert!(!input.is_mouse_down(MouseButton::Left));
         assert!(input.is_mouse_just_released(MouseButton::Left));
 
-        // Touch maps cleanly to primary pointer button + movement.
+        // Touch is cleanly decoupled from mouse Left emulation and tracks per-finger delta/phase.
         input.begin_frame();
         input.apply_event(InputEvent::TouchStart {
             id: 7,
             x: 20.0,
             y: 30.0,
         });
-        assert!(input.is_mouse_just_pressed(MouseButton::Left));
+        assert!(!input.is_mouse_just_pressed(MouseButton::Left));
+        assert!(!input.is_mouse_down(MouseButton::Left));
+        assert_eq!(input.touch(7).unwrap().phase, TouchPhase::Started);
+        input.begin_frame();
         input.apply_event(InputEvent::TouchMove {
             id: 7,
             x: 28.0,
             y: 35.0,
         });
-        assert_eq!(input.pointer_delta, [8.0, 5.0]);
+        assert_eq!(input.touch(7).unwrap().delta, [8.0, 5.0]);
+        assert_eq!(input.touch(7).unwrap().phase, TouchPhase::Moved);
+        assert_eq!(input.pointer_delta, [0.0, 0.0]);
+        input.begin_frame();
         input.apply_event(InputEvent::TouchEnd {
             id: 7,
-            x: 28.0,
-            y: 35.0,
+            x: 30.0,
+            y: 36.0,
         });
-        assert!(input.is_mouse_just_released(MouseButton::Left));
+        assert!(input.touch(7).is_none());
+        let ended = input.ended_touch(7).unwrap();
+        assert_eq!(ended.phase, TouchPhase::Ended);
+        assert_eq!(ended.delta, [2.0, 1.0]);
+        assert!(!input.is_mouse_just_released(MouseButton::Left));
     }
 
     #[test]

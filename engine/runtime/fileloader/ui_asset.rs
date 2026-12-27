@@ -469,6 +469,16 @@ fn default_scrim_color() -> [f32; 4] {
     [0.0, 0.0, 0.0, 0.58]
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiHitTestMode {
+    #[default]
+    Auto,
+    Block,
+    PassThrough,
+    Ignore,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiNodeDef {
     pub id: String,
@@ -480,6 +490,8 @@ pub struct UiNodeDef {
     pub z_index: i32,
     #[serde(default)]
     pub global_z_index: Option<i32>,
+    #[serde(default)]
+    pub hit_test: UiHitTestMode,
     #[serde(default)]
     pub style: UiStyleDef,
     #[serde(default)]
@@ -504,6 +516,7 @@ impl Default for UiNodeDef {
             visible: true,
             z_index: 0,
             global_z_index: None,
+            hit_test: UiHitTestMode::Auto,
             style: UiStyleDef::default(),
             background: None,
             border: None,
@@ -550,6 +563,9 @@ impl UiLayoutAsset {
                     z_index: n.z_index,
                     global_z_index: n.global_z_index,
                 });
+                if n.hit_test != UiHitTestMode::Auto {
+                    e.put(HitTest { mode: n.hit_test });
+                }
                 if let Some(value) = n.text {
                     e.put(Text { value });
                 }
@@ -595,6 +611,7 @@ impl UiLayoutAsset {
                     visible: e.read::<Visible>()?.is_none_or(|v| v.value),
                     z_index: z.z_index,
                     global_z_index: z.global_z_index,
+                    hit_test: e.read::<HitTest>()?.map_or(UiHitTestMode::Auto, |v| v.mode),
                     text: e.read::<Text>()?.map(|v| v.value),
                     image: e.read::<Image>()?.map(|v| v.value),
                     border: e.read::<Border>()?.map(|v| v.value),

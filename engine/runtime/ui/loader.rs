@@ -6,7 +6,7 @@ use crate::fileloader::uid::AssetUid;
 use crate::foundation::{Error, Result};
 use crate::ui::components::{
     UiBackgroundColor, UiBorder, UiBorderRadius, UiButton, UiCheckbox, UiComputedNode, UiDropdown,
-    UiGlobalZIndex, UiId, UiIdIndex, UiImage, UiInteraction, UiModal, UiNode, UiOutline,
+    UiGlobalZIndex, UiHitTest, UiId, UiIdIndex, UiImage, UiInteraction, UiModal, UiNode, UiOutline,
     UiProgressBar, UiRadioButton, UiRadioGroup, UiRoot, UiScrollPosition, UiScrollView, UiSlider,
     UiText, UiTextInput, UiToggle, UiVisible, UiZIndex,
 };
@@ -50,6 +50,7 @@ pub fn mount_ui_layout(
             UiVisible(def.visible),
             node,
             UiZIndex(def.z_index),
+            UiHitTest(def.hit_test),
             UiInteraction::None,
             UiComputedNode::default(),
         ));
@@ -372,17 +373,7 @@ pub fn unmount_ui_layout(world: &mut EcsWorld, page_uid: AssetUid) -> usize {
         queue.events.retain(|ev| !removed.contains(&ev.entity()));
     }
     if let Some(mut focus) = world.get_resource_mut::<super::UiFocus>() {
-        let focus = &mut *focus;
-        for value in [
-            &mut focus.focused_text_input,
-            &mut focus.active_slider,
-            &mut focus.active_scroll,
-            &mut focus.pressed_entity,
-        ] {
-            if value.is_some_and(|e| removed.contains(&e)) {
-                *value = None;
-            }
-        }
+        focus.purge_entities(&removed);
     }
     let removed_count = all_entities.len();
     for root in roots {

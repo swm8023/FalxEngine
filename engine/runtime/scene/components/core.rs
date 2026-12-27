@@ -4,8 +4,8 @@ use crate::ecs::Component;
 pub use crate::fileloader::cooked::{MaterialOverride, SlotId};
 use crate::fileloader::{
     cooked::{
-        LightKind, Lightmap, ReflectionProbe, UiBorderDef, UiImageDef, UiOutlineDef, UiStyleDef,
-        UiTextDef, UiWidgetDef,
+        LightKind, Lightmap, ReflectionProbe, UiBorderDef, UiHitTestMode, UiImageDef, UiOutlineDef,
+        UiStyleDef, UiTextDef, UiWidgetDef,
     },
     ecs_asset::FalxComponent,
     uid::AssetUid,
@@ -189,6 +189,14 @@ pub struct Stacking {
     pub z_index: i32,
     #[serde(default)]
     pub global_z_index: Option<i32>,
+}
+
+/// Controls whether a UI node blocks, passes through, or ignores pointer hit-testing.
+#[derive(Component, FalxComponent, Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[falx(key = "falx.hit_test")]
+pub struct HitTest {
+    #[serde(default)]
+    pub mode: UiHitTestMode,
 }
 
 /// A tier normally serializes as a single UID. Legacy positional assignments

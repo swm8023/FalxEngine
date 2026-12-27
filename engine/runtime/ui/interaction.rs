@@ -2,32 +2,121 @@
 //! mainstream widget state machines, `UiEvent` emission, and `InputState` capture flags.
 
 use crate::ecs::{ChildOf, EcsWorld, Entity, Resource};
-use crate::input::{InputState, KeyCode, MouseButton};
+use crate::fileloader::cooked::UiHitTestMode;
+use crate::input::{InputState, KeyCode, MouseButton, PointerId, TouchPhase};
 use crate::ui::components::{
-    ScrollDragAxis, UiBackgroundColor, UiBorder, UiButton, UiCheckbox, UiComputedNode, UiDropdown,
-    UiEvent, UiEventQueue, UiId, UiIdIndex, UiImage, UiInteraction, UiModal, UiProgressBar,
-    UiRadioButton, UiRadioGroup, UiScrollPosition, UiScrollView, UiSlider, UiTextInput, UiToggle,
+    ScrollDragAxis, UiBackgroundColor, UiButton, UiCheckbox, UiComputedNode, UiDropdown, UiEvent,
+    UiEventQueue, UiHitTest, UiId, UiIdIndex, UiInteraction, UiModal, UiRadioButton, UiRadioGroup,
+    UiScrollPosition, UiScrollView, UiSlider, UiTextInput, UiToggle,
 };
-use crate::ui::stack::build_ui_stack;
+use crate::ui::stack::{UiStack, build_ui_stack};
+use std::collections::{HashMap, HashSet};
 
-/// Tracks focused and actively dragged UI entities across frames.
-#[derive(Resource, Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PointerCaptureKind {
+    Pressed,
+    Slider,
+    Scrollbar,
+    TouchScroll {
+        start_pointer: [f32; 2],
+        start_scroll: [f32; 2],
+        dragging: bool,
+    },
+    Backdrop,
+    Opaque,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerCapture {
+    pub entity: Entity,
+    pub kind: PointerCaptureKind,
+}
+
+/// Tracks focused, hovered, and actively captured UI entities across frames.
+#[derive(Resource, Clone, Debug, Default)]
 pub struct UiFocus {
+    pub focused_entity: Option<Entity>,
     pub focused_text_input: Option<Entity>,
+    pub hovered_entity: Option<Entity>,
     pub active_slider: Option<Entity>,
     pub active_scroll: Option<Entity>,
     pub pressed_entity: Option<Entity>,
+    pub pointer_captures: HashMap<PointerId, PointerCapture>,
+    known_touches: HashSet<u64>,
+}
+
+impl UiFocus {
+    /// Removes all focus, hover, and pointer capture references to despawned/unmounted entities.
+    pub fn purge_entities(&mut self, removed: &HashSet<Entity>) {
+        if self.focused_entity.is_some_and(|e| removed.contains(&e)) {
+            self.focused_entity = None;
+        }
+        if self
+            .focused_text_input
+            .is_some_and(|e| removed.contains(&e))
+        {
+            self.focused_text_input = None;
+        }
+        if self.hovered_entity.is_some_and(|e| removed.contains(&e)) {
+            self.hovered_entity = None;
+        }
+        if self.active_slider.is_some_and(|e| removed.contains(&e)) {
+            self.active_slider = None;
+        }
+        if self.active_scroll.is_some_and(|e| removed.contains(&e)) {
+            self.active_scroll = None;
+        }
+        if self.pressed_entity.is_some_and(|e| removed.contains(&e)) {
+            self.pressed_entity = None;
+        }
+        self.pointer_captures
+            .retain(|_, cap| !removed.contains(&cap.entity));
+    }
 }
 
 const SCROLLBAR_HIT_THICKNESS: f32 = 12.0;
 const WHEEL_SCROLL_STEP_PX: f32 = 36.0;
+const TOUCH_SCROLL_SLOP_PX: f32 = 4.0;
+const TOUCH_PROMOTE_SCROLL_SLOP_PX: f32 = 8.0;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HitResult {
+    target: Option<Entity>,
+    scroll_view: Option<Entity>,
+    captured: bool,
+}
+
+/// Programmatically moves keyboard focus to `target` (or clears focus when `None`),
+/// emitting `FocusLost` / `FocusGained` events and keeping `UiTextInput.focused` synchronized.
+pub fn set_ui_focus(world: &mut EcsWorld, target: Option<Entity>) -> Vec<UiEvent> {
+    if !world.contains_resource::<UiFocus>() {
+        world.insert_resource(UiFocus::default());
+    }
+    let mut focus = world.remove_resource::<UiFocus>().unwrap_or_default();
+    let mut events = Vec::new();
+    let validated = target.filter(|&e| {
+        world.entities().contains(e)
+            && is_interactive_widget(world, e)
+            && !is_widget_disabled(world, e)
+    });
+    apply_focus_change(world, &mut focus, validated, &mut events);
+    world.insert_resource(focus);
+    if !events.is_empty()
+        && let Some(mut queue) = world.get_resource_mut::<UiEventQueue>()
+    {
+        queue.events.extend(events.iter().cloned());
+    }
+    events
+}
 
 /// Runs one UI interaction frame:
-/// 1. Builds `UiStack` in Z-order (respecting `UiGlobalZIndex`, `UiZIndex`, and open `UiModal`).
-/// 2. Processes open dropdown popups, active slider/scrollbar drags, reverse hit-testing,
-///    wheel scrolling, widget clicks/toggles/radios, `TextInput` keyboard editing, and modal close.
-/// 3. Writes `InputState.pointer_captured_by_ui` and `InputState.keyboard_captured_by_ui`.
-/// 4. Appends emitted `UiEvent`s to `UiEventQueue` and returns them.
+/// 1. Builds `UiStack` in Z-order (respecting `UiGlobalZIndex`, `UiZIndex`, `UiHitTestMode::Ignore`, and open `UiModal`).
+/// 2. Processes multi-pointer interactions (`PointerId::Mouse` and independent `PointerId::Touch`),
+///    hover enter/exit, wheel & touch-drag scrolling, open dropdown popups, slider/scrollbar drags,
+///    widget clicks/toggles/radios, `Tab`/`Shift+Tab` + `Enter`/`Space` focus navigation,
+///    `TextInput` keyboard editing, and modal close.
+/// 3. Writes `InputState.pointer_captured_by_ui`, per-touch `captured_by_ui`, and `keyboard_captured_by_ui`.
+/// 4. Replaces `UiEventQueue.events` with the current frame's emitted `UiEvent`s and returns them.
 pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
     if !world.contains_resource::<UiFocus>() {
         world.insert_resource(UiFocus::default());
@@ -40,62 +129,734 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
     world.insert_resource(stack.clone());
 
     let Some(input) = world.get_resource::<InputState>().cloned() else {
+        if let Some(mut queue) = world.get_resource_mut::<UiEventQueue>() {
+            queue.events.clear();
+        }
         return Vec::new();
     };
 
-    let mut focus = *world.resource::<UiFocus>();
+    let mut focus = world.remove_resource::<UiFocus>().unwrap_or_default();
     let mut events = Vec::new();
-    let mut pointer_captured = false;
+    let mut mouse_captured = false;
     let mut keyboard_captured = false;
 
-    // Sanitize stale focus / active drag handles.
-    if let Some(e) = focus.focused_text_input {
-        let valid = world.get::<UiComputedNode>(e).is_some_and(|c| c.visible)
-            && world
-                .get::<UiTextInput>(e)
-                .is_some_and(|ti| ti.focused && !ti.disabled);
-        if !valid {
-            if let Some(mut ti) = world.get_mut::<UiTextInput>(e) {
-                ti.focused = false;
-            }
-            focus.focused_text_input = None;
-        }
-    }
-    if let Some(e) = focus.active_slider {
-        let valid = world.get::<UiComputedNode>(e).is_some_and(|c| c.visible)
-            && world.get::<UiSlider>(e).is_some_and(|s| !s.disabled);
-        if !valid {
-            if let Some(mut s) = world.get_mut::<UiSlider>(e) {
-                s.dragging = false;
-            }
-            focus.active_slider = None;
-        }
-    }
-    if let Some(e) = focus.active_scroll {
-        let valid = world.get::<UiComputedNode>(e).is_some_and(|c| c.visible)
-            && world.get::<UiScrollView>(e).is_some();
-        if !valid {
-            if let Some(mut sv) = world.get_mut::<UiScrollView>(e) {
-                sv.dragging_axis = None;
-            }
-            focus.active_scroll = None;
-        }
-    }
-    if let Some(e) = focus.pressed_entity {
-        let valid = world.get::<UiComputedNode>(e).is_some_and(|c| c.visible);
-        if !valid {
-            focus.pressed_entity = None;
-        }
+    sanitize_focus(world, &stack, &mut focus, &mut events);
+
+    let min_index = stack.active_modal_start_index.unwrap_or(0);
+    if stack.active_modal.is_some() {
+        // An open modal's scrim captures pointer, wheel, and keyboard input.
+        mouse_captured = true;
+        keyboard_captured = true;
     }
 
     let [px, py] = input.pointer_pos;
     let left_down = input.is_mouse_down(MouseButton::Left);
     let left_pressed = input.is_mouse_just_pressed(MouseButton::Left);
     let left_released = input.is_mouse_just_released(MouseButton::Left);
+    let mouse_hit_allowed = !input.cursor_locked && input.pointer_in_viewport;
 
-    // 1. Open dropdown floating menus take top hit-test priority.
-    let mut dropdown_consumed_click = false;
+    // 1. Mouse open-dropdown hover/click & active drag continuation.
+    let mut dropdown_consumed_mouse = false;
+    if mouse_hit_allowed {
+        let (hovered_dd, consumed) =
+            process_open_dropdowns(world, &stack, px, py, left_pressed, true, &mut events);
+        if hovered_dd {
+            mouse_captured = true;
+        }
+        dropdown_consumed_mouse = consumed;
+    } else {
+        for &dd_entity in &stack.open_dropdowns {
+            if let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity) {
+                dd.hovered_option = None;
+            }
+        }
+    }
+
+    if input.cursor_locked {
+        release_pointer_capture(world, &mut focus, PointerId::Mouse);
+    }
+
+    let mouse_hit = if mouse_hit_allowed {
+        hit_test_point(world, &stack, px, py)
+    } else {
+        HitResult {
+            target: None,
+            scroll_view: None,
+            captured: stack.active_modal.is_some(),
+        }
+    };
+    if mouse_hit.captured {
+        mouse_captured = true;
+    }
+
+    // 2. Mouse hover enter/exit transitions.
+    let next_hovered = if mouse_hit_allowed && !dropdown_consumed_mouse {
+        mouse_hit.target.filter(|&e| !is_widget_disabled(world, e))
+    } else {
+        None
+    };
+    if focus.hovered_entity != next_hovered {
+        if let Some(prev) = focus.hovered_entity
+            && world.entities().contains(prev)
+        {
+            events.push(UiEvent::HoverExit {
+                id: entity_ui_id(world, prev),
+                entity: prev,
+            });
+        }
+        if let Some(next) = next_hovered {
+            events.push(UiEvent::HoverEnter {
+                id: entity_ui_id(world, next),
+                entity: next,
+            });
+        }
+        focus.hovered_entity = next_hovered;
+    }
+
+    // 3. Mouse wheel scrolling on the topmost hovered ScrollView above any modal barrier.
+    if mouse_hit_allowed
+        && (input.wheel_delta[0].abs() > f32::EPSILON || input.wheel_delta[1].abs() > f32::EPSILON)
+        && let Some(scroll_entity) = mouse_hit.scroll_view
+        && let Some(sv) = world.get::<UiScrollView>(scroll_entity).copied()
+    {
+        mouse_captured = true;
+        if let Some(mut sp) = world.get_mut::<UiScrollPosition>(scroll_entity) {
+            if sv.scroll_x {
+                sp.x = (sp.x - input.wheel_delta[0] * WHEEL_SCROLL_STEP_PX).clamp(0.0, sp.max_x);
+            }
+            if sv.scroll_y {
+                sp.y = (sp.y - input.wheel_delta[1] * WHEEL_SCROLL_STEP_PX).clamp(0.0, sp.max_y);
+            }
+        }
+    }
+
+    // 4. Mouse right/middle PointerDown & PointerUp events.
+    if mouse_hit_allowed
+        && let Some(target) = mouse_hit.target
+        && !is_widget_disabled(world, target)
+    {
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            if input.is_mouse_just_pressed(button) {
+                events.push(UiEvent::PointerDown {
+                    id: entity_ui_id(world, target),
+                    entity: target,
+                    pointer: PointerId::Mouse,
+                    button: Some(button),
+                    pos: [px, py],
+                });
+            }
+            if input.is_mouse_just_released(button) {
+                events.push(UiEvent::PointerUp {
+                    id: entity_ui_id(world, target),
+                    entity: target,
+                    pointer: PointerId::Mouse,
+                    button: Some(button),
+                    pos: [px, py],
+                });
+            }
+        }
+    }
+
+    // 5. Mouse Left pointer state machine.
+    if left_pressed && mouse_hit_allowed && !dropdown_consumed_mouse {
+        if handle_pointer_down(
+            world,
+            &stack,
+            &mut focus,
+            PointerId::Mouse,
+            Some(MouseButton::Left),
+            [px, py],
+            false,
+            &mut events,
+        ) {
+            mouse_captured = true;
+        }
+    } else if left_down
+        && !left_released
+        && !input.cursor_locked
+        && handle_pointer_move_active(
+            world,
+            &stack,
+            &mut focus,
+            PointerId::Mouse,
+            [px, py],
+            [px, py],
+            &mut events,
+        )
+    {
+        mouse_captured = true;
+    }
+
+    if left_released {
+        let cancelled = input.cursor_locked || !input.window_focused;
+        if handle_pointer_up(
+            world,
+            &stack,
+            &mut focus,
+            PointerId::Mouse,
+            Some(MouseButton::Left),
+            [px, py],
+            cancelled,
+            mouse_hit_allowed,
+            &mut events,
+        ) {
+            mouse_captured = true;
+        }
+    } else if !left_down && focus.pointer_captures.contains_key(&PointerId::Mouse) {
+        release_pointer_capture(world, &mut focus, PointerId::Mouse);
+    }
+
+    // 6. Independent multi-touch pointer state machines (decoupled from mouse state).
+    let mut touch_captures: HashMap<u64, bool> = HashMap::new();
+    for touch in &input.touches {
+        let pointer = PointerId::Touch { id: touch.id };
+        let is_new = focus.known_touches.insert(touch.id) || touch.phase == TouchPhase::Started;
+        let captured = if is_new {
+            let (hit_dd, consumed) = process_open_dropdowns(
+                world,
+                &stack,
+                touch.pos[0],
+                touch.pos[1],
+                true,
+                false,
+                &mut events,
+            );
+            if consumed {
+                true
+            } else {
+                let c = handle_pointer_down(
+                    world,
+                    &stack,
+                    &mut focus,
+                    pointer,
+                    None,
+                    touch.pos,
+                    true,
+                    &mut events,
+                );
+                c || hit_dd
+            }
+        } else {
+            handle_pointer_move_active(
+                world,
+                &stack,
+                &mut focus,
+                pointer,
+                touch.start,
+                touch.pos,
+                &mut events,
+            )
+        };
+        touch_captures.insert(touch.id, captured);
+    }
+
+    for touch in &input.ended_touches {
+        let pointer = PointerId::Touch { id: touch.id };
+        let was_known = focus.known_touches.remove(&touch.id);
+        let cancelled = touch.phase == TouchPhase::Cancelled;
+        let mut captured = false;
+        if !was_known && !cancelled {
+            let (hit_dd, consumed) = process_open_dropdowns(
+                world,
+                &stack,
+                touch.start[0],
+                touch.start[1],
+                true,
+                false,
+                &mut events,
+            );
+            if consumed {
+                captured = true;
+            } else {
+                captured = handle_pointer_down(
+                    world,
+                    &stack,
+                    &mut focus,
+                    pointer,
+                    None,
+                    touch.start,
+                    true,
+                    &mut events,
+                ) || hit_dd;
+            }
+        }
+        if handle_pointer_up(
+            world,
+            &stack,
+            &mut focus,
+            pointer,
+            None,
+            touch.pos,
+            cancelled,
+            true,
+            &mut events,
+        ) {
+            captured = true;
+        }
+        touch_captures.insert(touch.id, captured);
+    }
+
+    // Reconcile legacy single-pointer convenience fields on UiFocus.
+    sync_legacy_focus_fields(&mut focus);
+
+    // 7. Update UiInteraction states for all stacked visible nodes.
+    let pressed_set: HashSet<Entity> = focus
+        .pointer_captures
+        .values()
+        .filter(|cap| {
+            matches!(
+                cap.kind,
+                PointerCaptureKind::Pressed | PointerCaptureKind::Slider
+            )
+        })
+        .map(|cap| cap.entity)
+        .collect();
+    for &entity in &stack.entities {
+        let next_state = if is_widget_disabled(world, entity) {
+            UiInteraction::Disabled
+        } else if pressed_set.contains(&entity)
+            || (left_down
+                && mouse_hit_allowed
+                && mouse_hit.target == Some(entity)
+                && is_interactive_widget(world, entity))
+        {
+            UiInteraction::Pressed
+        } else if focus.hovered_entity == Some(entity) {
+            UiInteraction::Hovered
+        } else {
+            UiInteraction::None
+        };
+        if let Some(mut inter) = world.get_mut::<UiInteraction>(entity)
+            && *inter != next_state
+        {
+            *inter = next_state;
+        }
+    }
+
+    // 8. Keyboard navigation (`Tab`/`Shift+Tab`), focused `TextInput`, focused widget activation,
+    //    and topmost open `UiModal` Esc close.
+    let shift = input.is_key_down(KeyCode::ShiftLeft) || input.is_key_down(KeyCode::ShiftRight);
+    let ctrl = input.is_key_down(KeyCode::ControlLeft) || input.is_key_down(KeyCode::ControlRight);
+
+    let mut tab_consumed = false;
+    if input.is_key_just_pressed(KeyCode::Tab) {
+        let focusables: Vec<Entity> = stack.entities[min_index..]
+            .iter()
+            .copied()
+            .filter(|&e| is_focusable_widget(world, &stack, e))
+            .collect();
+        if !focusables.is_empty() {
+            keyboard_captured = true;
+            tab_consumed = true;
+            let len = focusables.len();
+            let next_idx = match focus
+                .focused_entity
+                .and_then(|fe| focusables.iter().position(|&e| e == fe))
+            {
+                Some(idx) if shift => (idx + len - 1) % len,
+                Some(idx) => (idx + 1) % len,
+                None if shift => len - 1,
+                None => 0,
+            };
+            apply_focus_change(world, &mut focus, Some(focusables[next_idx]), &mut events);
+        }
+    }
+
+    if !tab_consumed {
+        if let Some(ti_entity) = focus.focused_text_input {
+            keyboard_captured = true;
+            let mut text_changed = false;
+            let mut submitted = false;
+            let mut blurred = false;
+            let mut new_value = String::new();
+
+            if let Some(mut ti) = world.get_mut::<UiTextInput>(ti_entity) {
+                ti.clamp_caret();
+                ti.caret_blink = (ti.caret_blink + dt.max(0.0)) % 1.0;
+
+                if input.is_key_just_pressed(KeyCode::Escape) {
+                    blurred = true;
+                } else {
+                    if ctrl && input.is_key_just_pressed(KeyCode::A) {
+                        let len = ti.char_len();
+                        if len > 0 {
+                            ti.selection_anchor = Some(0);
+                            ti.caret = len;
+                        }
+                    }
+                    if input.is_key_just_pressed(KeyCode::ArrowLeft) {
+                        move_caret(&mut ti, -1, shift);
+                    }
+                    if input.is_key_just_pressed(KeyCode::ArrowRight) {
+                        move_caret(&mut ti, 1, shift);
+                    }
+                    if input.is_key_just_pressed(KeyCode::Home) {
+                        move_caret_to(&mut ti, 0, shift);
+                    }
+                    if input.is_key_just_pressed(KeyCode::End) {
+                        let end = ti.char_len();
+                        move_caret_to(&mut ti, end, shift);
+                    }
+                    if input.is_key_just_pressed(KeyCode::Backspace) {
+                        if delete_selection(&mut ti) {
+                            text_changed = true;
+                        } else if ti.caret > 0 {
+                            let start = ti.byte_offset_for_char(ti.caret - 1);
+                            let end = ti.byte_offset_for_char(ti.caret);
+                            ti.value.replace_range(start..end, "");
+                            ti.caret -= 1;
+                            ti.caret_blink = 0.0;
+                            text_changed = true;
+                        }
+                    }
+                    if input.is_key_just_pressed(KeyCode::Delete) {
+                        if delete_selection(&mut ti) {
+                            text_changed = true;
+                        } else if ti.caret < ti.char_len() {
+                            let start = ti.byte_offset_for_char(ti.caret);
+                            let end = ti.byte_offset_for_char(ti.caret + 1);
+                            ti.value.replace_range(start..end, "");
+                            ti.caret_blink = 0.0;
+                            text_changed = true;
+                        }
+                    }
+                    if !ctrl {
+                        for &ch in &input.text_chars {
+                            if ch.is_control() {
+                                continue;
+                            }
+                            if delete_selection(&mut ti) {
+                                text_changed = true;
+                            }
+                            if ti.max_len.is_none_or(|limit| ti.char_len() < limit) {
+                                let byte_pos = ti.byte_offset_for_char(ti.caret);
+                                ti.value.insert(byte_pos, ch);
+                                ti.caret += 1;
+                                ti.caret_blink = 0.0;
+                                text_changed = true;
+                            }
+                        }
+                    }
+                    if input.is_key_just_pressed(KeyCode::Enter) {
+                        submitted = true;
+                    }
+                }
+                new_value = ti.value.clone();
+            }
+
+            if blurred {
+                apply_focus_change(world, &mut focus, None, &mut events);
+            }
+            if text_changed {
+                events.push(UiEvent::TextChanged {
+                    id: entity_ui_id(world, ti_entity),
+                    entity: ti_entity,
+                    text: new_value.clone(),
+                });
+            }
+            if submitted {
+                events.push(UiEvent::Submitted {
+                    id: entity_ui_id(world, ti_entity),
+                    entity: ti_entity,
+                    text: new_value,
+                });
+            }
+        } else {
+            let mut esc_consumed = false;
+            if let Some(fe) = focus.focused_entity
+                && !is_widget_disabled(world, fe)
+            {
+                if input.is_key_just_pressed(KeyCode::Enter)
+                    || input.is_key_just_pressed(KeyCode::Space)
+                {
+                    keyboard_captured = true;
+                    if world.get::<UiDropdown>(fe).is_some() {
+                        if let Some(mut dd) = world.get_mut::<UiDropdown>(fe) {
+                            dd.open = !dd.open;
+                            dd.hovered_option = None;
+                        }
+                    } else {
+                        activate_clickable_widget(world, fe, &mut events);
+                    }
+                } else if world.get::<UiSlider>(fe).is_some() {
+                    let dir = if input.is_key_just_pressed(KeyCode::ArrowRight)
+                        || input.is_key_just_pressed(KeyCode::ArrowUp)
+                    {
+                        1.0
+                    } else if input.is_key_just_pressed(KeyCode::ArrowLeft)
+                        || input.is_key_just_pressed(KeyCode::ArrowDown)
+                    {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    if dir != 0.0 {
+                        keyboard_captured = true;
+                        let mut changed = None;
+                        if let Some(mut s) = world.get_mut::<UiSlider>(fe) {
+                            let delta = if s.step > 0.0 {
+                                s.step * dir
+                            } else {
+                                (s.max - s.min) * 0.05 * dir
+                            };
+                            let next = s.clamp_and_snap(s.value + delta);
+                            if (next - s.value).abs() > 1e-6 {
+                                s.value = next;
+                                changed = Some(next);
+                            }
+                        }
+                        if let Some(val) = changed {
+                            events.push(UiEvent::ValueChanged {
+                                id: entity_ui_id(world, fe),
+                                entity: fe,
+                                value: val,
+                            });
+                        }
+                    }
+                } else if input.is_key_just_pressed(KeyCode::Escape) && stack.active_modal.is_none()
+                {
+                    keyboard_captured = true;
+                    esc_consumed = true;
+                    apply_focus_change(world, &mut focus, None, &mut events);
+                }
+            }
+
+            if !esc_consumed
+                && input.is_key_just_pressed(KeyCode::Escape)
+                && let Some(modal_entity) = stack.active_modal
+            {
+                let mut closed = false;
+                if let Some(mut modal) = world.get_mut::<UiModal>(modal_entity)
+                    && modal.open
+                    && modal.close_on_escape
+                {
+                    modal.open = false;
+                    closed = true;
+                }
+                if closed {
+                    keyboard_captured = true;
+                    apply_focus_change(world, &mut focus, None, &mut events);
+                    events.push(UiEvent::ModalClosed {
+                        id: entity_ui_id(world, modal_entity),
+                        entity: modal_entity,
+                    });
+                }
+            }
+        }
+    }
+
+    world.insert_resource(focus);
+    if let Some(mut input_mut) = world.get_resource_mut::<InputState>() {
+        input_mut.pointer_captured_by_ui = mouse_captured;
+        input_mut.keyboard_captured_by_ui = keyboard_captured;
+        for touch in &mut input_mut.touches {
+            if let Some(&cap) = touch_captures.get(&touch.id) {
+                touch.captured_by_ui = cap;
+            }
+        }
+        for touch in &mut input_mut.ended_touches {
+            if let Some(&cap) = touch_captures.get(&touch.id) {
+                touch.captured_by_ui = cap;
+            }
+        }
+    }
+    if let Some(mut queue) = world.get_resource_mut::<UiEventQueue>() {
+        queue.events = events.clone();
+    }
+    events
+}
+
+fn sanitize_focus(
+    world: &mut EcsWorld,
+    stack: &UiStack,
+    focus: &mut UiFocus,
+    events: &mut Vec<UiEvent>,
+) {
+    let min_index = stack.active_modal_start_index.unwrap_or(0);
+    let in_active_layer = |e: Entity| stack.entities[min_index..].contains(&e);
+
+    if let Some(e) = focus.focused_entity {
+        let valid = world.entities().contains(e)
+            && world.get::<UiComputedNode>(e).is_some_and(|c| c.visible)
+            && !stack.hit_test_ignored.contains(&e)
+            && !is_widget_disabled(world, e)
+            && in_active_layer(e)
+            && (focus.focused_text_input != Some(e)
+                || world.get::<UiTextInput>(e).is_some_and(|ti| ti.focused));
+        if !valid {
+            apply_focus_change(world, focus, None, events);
+        }
+    } else if let Some(e) = focus.focused_text_input {
+        let valid = world.entities().contains(e)
+            && world.get::<UiComputedNode>(e).is_some_and(|c| c.visible)
+            && world
+                .get::<UiTextInput>(e)
+                .is_some_and(|ti| ti.focused && !ti.disabled)
+            && in_active_layer(e);
+        if valid {
+            focus.focused_entity = Some(e);
+        } else {
+            if let Some(mut ti) = world.get_mut::<UiTextInput>(e) {
+                ti.focused = false;
+            }
+            focus.focused_text_input = None;
+        }
+    }
+
+    if let Some(e) = focus.hovered_entity
+        && (!world.entities().contains(e)
+            || !world.get::<UiComputedNode>(e).is_some_and(|c| c.visible)
+            || stack.hit_test_ignored.contains(&e))
+    {
+        focus.hovered_entity = None;
+    }
+
+    let stale_ptrs: Vec<PointerId> = focus
+        .pointer_captures
+        .iter()
+        .filter_map(|(&ptr, cap)| {
+            let valid = world.entities().contains(cap.entity)
+                && world
+                    .get::<UiComputedNode>(cap.entity)
+                    .is_some_and(|c| c.visible)
+                && match cap.kind {
+                    PointerCaptureKind::Slider => world
+                        .get::<UiSlider>(cap.entity)
+                        .is_some_and(|s| !s.disabled),
+                    PointerCaptureKind::Scrollbar | PointerCaptureKind::TouchScroll { .. } => {
+                        world.get::<UiScrollView>(cap.entity).is_some()
+                    }
+                    _ => true,
+                };
+            (!valid).then_some(ptr)
+        })
+        .collect();
+    for ptr in stale_ptrs {
+        release_pointer_capture(world, focus, ptr);
+    }
+
+    sync_legacy_focus_fields(focus);
+}
+
+fn sync_legacy_focus_fields(focus: &mut UiFocus) {
+    let pick = |pred: fn(&PointerCaptureKind) -> bool| -> Option<Entity> {
+        if let Some(cap) = focus.pointer_captures.get(&PointerId::Mouse)
+            && pred(&cap.kind)
+        {
+            return Some(cap.entity);
+        }
+        focus
+            .pointer_captures
+            .values()
+            .find(|cap| pred(&cap.kind))
+            .map(|cap| cap.entity)
+    };
+    focus.pressed_entity = pick(|k| matches!(k, PointerCaptureKind::Pressed));
+    focus.active_slider = pick(|k| matches!(k, PointerCaptureKind::Slider));
+    focus.active_scroll = pick(|k| matches!(k, PointerCaptureKind::Scrollbar));
+}
+
+fn release_pointer_capture(world: &mut EcsWorld, focus: &mut UiFocus, pointer: PointerId) {
+    let Some(cap) = focus.pointer_captures.remove(&pointer) else {
+        return;
+    };
+    match cap.kind {
+        PointerCaptureKind::Slider => {
+            let still_held = focus.pointer_captures.values().any(|other| {
+                other.entity == cap.entity && matches!(other.kind, PointerCaptureKind::Slider)
+            });
+            if !still_held && let Some(mut s) = world.get_mut::<UiSlider>(cap.entity) {
+                s.dragging = false;
+            }
+        }
+        PointerCaptureKind::Scrollbar => {
+            let still_held = focus.pointer_captures.values().any(|other| {
+                other.entity == cap.entity && matches!(other.kind, PointerCaptureKind::Scrollbar)
+            });
+            if !still_held && let Some(mut sv) = world.get_mut::<UiScrollView>(cap.entity) {
+                sv.dragging_axis = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_focus_change(
+    world: &mut EcsWorld,
+    focus: &mut UiFocus,
+    next: Option<Entity>,
+    events: &mut Vec<UiEvent>,
+) {
+    if focus.focused_entity == next {
+        if let Some(e) = next
+            && world.get::<UiTextInput>(e).is_some()
+        {
+            focus.focused_text_input = Some(e);
+            if let Some(mut ti) = world.get_mut::<UiTextInput>(e) {
+                ti.focused = true;
+            }
+        }
+        return;
+    }
+
+    if let Some(prev) = focus.focused_entity.take() {
+        if focus.focused_text_input == Some(prev) {
+            focus.focused_text_input = None;
+        }
+        if let Some(mut ti) = world.get_mut::<UiTextInput>(prev) {
+            ti.focused = false;
+            ti.selection_anchor = None;
+        }
+        if world.entities().contains(prev) {
+            events.push(UiEvent::FocusLost {
+                id: entity_ui_id(world, prev),
+                entity: prev,
+            });
+        }
+    } else if let Some(prev_ti) = focus.focused_text_input.take() {
+        if let Some(mut ti) = world.get_mut::<UiTextInput>(prev_ti) {
+            ti.focused = false;
+            ti.selection_anchor = None;
+        }
+        if world.entities().contains(prev_ti) {
+            events.push(UiEvent::FocusLost {
+                id: entity_ui_id(world, prev_ti),
+                entity: prev_ti,
+            });
+        }
+    }
+
+    focus.focused_entity = next;
+    if let Some(entity) = next {
+        if let Some(mut ti) = world.get_mut::<UiTextInput>(entity) {
+            ti.focused = true;
+            ti.caret = ti.char_len();
+            ti.selection_anchor = None;
+            ti.caret_blink = 0.0;
+            focus.focused_text_input = Some(entity);
+        }
+        events.push(UiEvent::FocusGained {
+            id: entity_ui_id(world, entity),
+            entity,
+        });
+    }
+}
+
+fn process_open_dropdowns(
+    world: &mut EcsWorld,
+    stack: &UiStack,
+    px: f32,
+    py: f32,
+    pressed: bool,
+    update_hover: bool,
+    events: &mut Vec<UiEvent>,
+) -> (bool, bool) {
+    let mut hit_any = false;
+    let mut consumed = false;
     for &dd_entity in stack.open_dropdowns.iter().rev() {
+        if stack.hit_test_ignored.contains(&dd_entity) {
+            continue;
+        }
         let Some(comp) = world.get::<UiComputedNode>(dd_entity).copied() else {
             continue;
         };
@@ -107,14 +868,14 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
         }
         let menu_rect = dd_snapshot.menu_rect(&comp);
         if rect_contains(menu_rect, px, py) {
-            pointer_captured = true;
+            hit_any = true;
             let rel_y = (py - menu_rect[1]).max(0.0);
             let idx = ((rel_y / dd_snapshot.item_height()) as usize)
                 .min(dd_snapshot.options.len().saturating_sub(1));
-            if let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity) {
+            if update_hover && let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity) {
                 dd.hovered_option = Some(idx);
             }
-            if left_pressed && !dd_snapshot.options.is_empty() {
+            if pressed && !dd_snapshot.options.is_empty() {
                 let changed = dd_snapshot.selected != idx;
                 let value = dd_snapshot.options[idx].clone();
                 if let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity) {
@@ -130,14 +891,14 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
                         value,
                     });
                 }
-                dropdown_consumed_click = true;
+                consumed = true;
                 break;
             }
         } else {
-            if let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity) {
+            if update_hover && let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity) {
                 dd.hovered_option = None;
             }
-            if left_pressed
+            if pressed
                 && !comp.clipped_contains(px, py)
                 && let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity)
             {
@@ -145,399 +906,478 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
             }
         }
     }
+    (hit_any, consumed)
+}
 
-    // 2. Active drag continuations (Slider and ScrollView scrollbar thumb).
-    if let Some(slider_entity) = focus.active_slider {
-        pointer_captured = true;
-        if update_slider_from_pointer(world, slider_entity, px, py)
-            && let Some(val) = world.get::<UiSlider>(slider_entity).map(|s| s.value)
-        {
-            events.push(UiEvent::ValueChanged {
-                id: entity_ui_id(world, slider_entity),
-                entity: slider_entity,
-                value: val,
-            });
-        }
-        if !left_down {
-            if let Some(mut s) = world.get_mut::<UiSlider>(slider_entity) {
-                s.dragging = false;
-            }
-            focus.active_slider = None;
-        }
-    }
-
-    if let Some(scroll_entity) = focus.active_scroll {
-        pointer_captured = true;
-        update_scroll_drag(world, scroll_entity, px, py);
-        if !left_down {
-            if let Some(mut sv) = world.get_mut::<UiScrollView>(scroll_entity) {
-                sv.dragging_axis = None;
-            }
-            focus.active_scroll = None;
-        }
-    }
-
-    // 3. Reverse Z-order hit-testing respecting active modal barrier and clip rects.
+fn hit_test_point(world: &EcsWorld, stack: &UiStack, px: f32, py: f32) -> HitResult {
     let min_index = stack.active_modal_start_index.unwrap_or(0);
-    if stack.active_modal.is_some() {
-        // An open modal's full-screen scrim strictly captures pointer, wheel, and keyboard input.
-        pointer_captured = true;
-        keyboard_captured = true;
-    }
-
-    let mut hit_entity: Option<Entity> = None;
-    let mut hit_interactive: Option<Entity> = None;
-    let mut hit_scroll: Option<Entity> = None;
+    let mut target = None;
 
     for &entity in stack.entities[min_index..].iter().rev() {
+        if stack.hit_test_ignored.contains(&entity) {
+            continue;
+        }
         let Some(comp) = world.get::<UiComputedNode>(entity).copied() else {
             continue;
         };
         if !comp.clipped_contains(px, py) {
             continue;
         }
-        if hit_scroll.is_none() && world.get::<UiScrollView>(entity).is_some() {
-            hit_scroll = Some(entity);
-        }
-        if hit_interactive.is_none() && is_interactive_widget(world, entity) {
-            hit_interactive = Some(entity);
-        }
-        if hit_entity.is_none() && is_pointer_opaque(world, entity) {
-            hit_entity = Some(entity);
-        }
-        if hit_entity.is_some() && hit_interactive.is_some() && hit_scroll.is_some() {
+        let mode = world
+            .get::<UiHitTest>(entity)
+            .map_or(UiHitTestMode::Auto, |h| h.0);
+        let blocks = match mode {
+            UiHitTestMode::Ignore | UiHitTestMode::PassThrough => false,
+            UiHitTestMode::Block => true,
+            UiHitTestMode::Auto => is_auto_blocking(world, entity),
+        };
+        if blocks {
+            target = Some(entity);
             break;
         }
     }
 
-    if hit_entity.is_some() || hit_interactive.is_some() {
-        pointer_captured = true;
+    let scroll_view = target.and_then(|t| find_ancestor_scroll_view(world, stack, t, px, py));
+    let captured = target.is_some() || stack.active_modal.is_some();
+    HitResult {
+        target,
+        scroll_view,
+        captured,
+    }
+}
+
+fn find_ancestor_scroll_view(
+    world: &EcsWorld,
+    stack: &UiStack,
+    start: Entity,
+    px: f32,
+    py: f32,
+) -> Option<Entity> {
+    let min_index = stack.active_modal_start_index.unwrap_or(0);
+    let mut cursor = Some(start);
+    while let Some(e) = cursor {
+        if stack.hit_test_ignored.contains(&e) {
+            return None;
+        }
+        if world.get::<UiScrollView>(e).is_some()
+            && world
+                .get::<UiComputedNode>(e)
+                .is_some_and(|c| c.visible && c.clipped_contains(px, py))
+            && (min_index == 0 || stack.entities[min_index..].contains(&e))
+        {
+            return Some(e);
+        }
+        if Some(e) == stack.active_modal {
+            break;
+        }
+        cursor = world.get::<ChildOf>(e).map(|p| p.parent());
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pointer_down(
+    world: &mut EcsWorld,
+    stack: &UiStack,
+    focus: &mut UiFocus,
+    pointer: PointerId,
+    button: Option<MouseButton>,
+    pos: [f32; 2],
+    is_touch: bool,
+    events: &mut Vec<UiEvent>,
+) -> bool {
+    let [px, py] = pos;
+    let hit = hit_test_point(world, stack, px, py);
+
+    // Blur focused widget if pressing outside it.
+    if focus.focused_entity.is_some() && focus.focused_entity != hit.target {
+        apply_focus_change(world, focus, None, events);
     }
 
-    // 4. Mouse wheel scrolling on the topmost hovered ScrollView above any modal barrier.
-    if (input.wheel_delta[0].abs() > f32::EPSILON || input.wheel_delta[1].abs() > f32::EPSILON)
-        && let Some(scroll_entity) = hit_scroll
-        && let Some(sv) = world.get::<UiScrollView>(scroll_entity).copied()
-    {
-        pointer_captured = true;
-        if let Some(mut sp) = world.get_mut::<UiScrollPosition>(scroll_entity) {
-            if sv.scroll_x {
-                sp.x = (sp.x - input.wheel_delta[0] * WHEEL_SCROLL_STEP_PX).clamp(0.0, sp.max_x);
-            }
-            if sv.scroll_y {
-                sp.y = (sp.y - input.wheel_delta[1] * WHEEL_SCROLL_STEP_PX).clamp(0.0, sp.max_y);
-            }
-        }
-    }
-
-    // 5. Pointer press & release transitions.
-    let active_target = hit_interactive.or(hit_entity);
-
-    if left_pressed && !dropdown_consumed_click {
-        // Blur previously focused TextInput if clicking somewhere else.
-        if let Some(prev_ti) = focus.focused_text_input
-            && active_target != Some(prev_ti)
-        {
-            if let Some(mut ti) = world.get_mut::<UiTextInput>(prev_ti) {
-                ti.focused = false;
-                ti.selection_anchor = None;
-            }
-            focus.focused_text_input = None;
-        }
-
-        // Check modal backdrop click when clicking outside the modal's inner children.
-        let mut closed_modal_by_backdrop = false;
-        if let Some(modal_entity) = stack.active_modal
-            && (active_target.is_none() || active_target == Some(modal_entity))
-        {
-            if let Some(mut modal) = world.get_mut::<UiModal>(modal_entity)
-                && modal.open
-                && modal.close_on_backdrop
-            {
-                modal.open = false;
-                closed_modal_by_backdrop = true;
-            }
-            if closed_modal_by_backdrop {
-                events.push(UiEvent::ModalClosed {
-                    id: entity_ui_id(world, modal_entity),
-                    entity: modal_entity,
-                });
-            }
-        }
-
-        if !closed_modal_by_backdrop {
-            // Check scrollbar thumb / track hit on hovered ScrollView first.
-            let mut started_scroll_drag = false;
-            if let Some(scroll_entity) = hit_scroll
-                && let Some(axis) = hit_test_scrollbar(world, scroll_entity, px, py)
-            {
-                let cur = world
-                    .get::<UiScrollPosition>(scroll_entity)
-                    .copied()
-                    .unwrap_or_default();
-                if let Some(mut sv) = world.get_mut::<UiScrollView>(scroll_entity) {
-                    sv.dragging_axis = Some(axis);
-                    sv.drag_start_pointer = [px, py];
-                    sv.drag_start_scroll = [cur.x, cur.y];
-                }
-                focus.active_scroll = Some(scroll_entity);
-                started_scroll_drag = true;
-            }
-
-            if !started_scroll_drag
-                && let Some(target) = active_target
-                && !is_widget_disabled(world, target)
-            {
-                if world.get::<UiSlider>(target).is_some() {
-                    if let Some(mut s) = world.get_mut::<UiSlider>(target) {
-                        s.dragging = true;
-                    }
-                    focus.active_slider = Some(target);
-                    if update_slider_from_pointer(world, target, px, py)
-                        && let Some(val) = world.get::<UiSlider>(target).map(|s| s.value)
-                    {
-                        events.push(UiEvent::ValueChanged {
-                            id: entity_ui_id(world, target),
-                            entity: target,
-                            value: val,
-                        });
-                    }
-                } else if world.get::<UiTextInput>(target).is_some() {
-                    if let Some(mut ti) = world.get_mut::<UiTextInput>(target) {
-                        ti.focused = true;
-                        ti.caret = ti.char_len();
-                        ti.selection_anchor = None;
-                        ti.caret_blink = 0.0;
-                    }
-                    focus.focused_text_input = Some(target);
-                } else if world.get::<UiDropdown>(target).is_some() {
-                    // Close other dropdowns, toggle this one.
-                    for &other in &stack.open_dropdowns {
-                        if other != target
-                            && let Some(mut dd) = world.get_mut::<UiDropdown>(other)
-                        {
-                            dd.open = false;
-                            dd.hovered_option = None;
-                        }
-                    }
-                    if let Some(mut dd) = world.get_mut::<UiDropdown>(target) {
-                        dd.open = !dd.open;
-                        dd.hovered_option = None;
-                    }
-                } else if is_clickable_widget(world, target) {
-                    focus.pressed_entity = Some(target);
-                }
-            }
-        }
-    }
-
-    if left_released {
-        if let Some(pressed) = focus.pressed_entity.take()
-            && input.pointer_in_viewport
-            && active_target == Some(pressed)
-            && !is_widget_disabled(world, pressed)
-        {
-            if world.get::<UiButton>(pressed).is_some() {
-                events.push(UiEvent::Click {
-                    id: entity_ui_id(world, pressed),
-                    entity: pressed,
-                });
-            } else if let Some(mut cb) = world.get_mut::<UiCheckbox>(pressed) {
-                cb.checked = !cb.checked;
-                let checked = cb.checked;
-                events.push(UiEvent::Toggled {
-                    id: entity_ui_id(world, pressed),
-                    entity: pressed,
-                    checked,
-                });
-            } else if let Some(mut tg) = world.get_mut::<UiToggle>(pressed) {
-                tg.checked = !tg.checked;
-                let checked = tg.checked;
-                events.push(UiEvent::Toggled {
-                    id: entity_ui_id(world, pressed),
-                    entity: pressed,
-                    checked,
-                });
-            } else if let Some(rb) = world.get::<UiRadioButton>(pressed).cloned()
-                && let Some((group_entity, group_id, idx, changed)) =
-                    select_radio_option(world, pressed, &rb.group, &rb.value)
-                && changed
-            {
-                events.push(UiEvent::SelectionChanged {
-                    id: group_id,
-                    entity: group_entity,
-                    index: idx,
-                    value: rb.value,
-                });
-            }
-        }
-        if let Some(slider_entity) = focus.active_slider.take()
-            && let Some(mut s) = world.get_mut::<UiSlider>(slider_entity)
-        {
-            s.dragging = false;
-        }
-        if let Some(scroll_entity) = focus.active_scroll.take()
-            && let Some(mut sv) = world.get_mut::<UiScrollView>(scroll_entity)
-        {
-            sv.dragging_axis = None;
-        }
-    }
-
-    // 6. Update UiInteraction states for all stacked visible nodes.
-    for &entity in &stack.entities {
-        let next_state = if is_widget_disabled(world, entity) {
-            UiInteraction::Disabled
-        } else if focus.pressed_entity == Some(entity)
-            || focus.active_slider == Some(entity)
-            || (left_down && active_target == Some(entity) && is_interactive_widget(world, entity))
-        {
-            UiInteraction::Pressed
-        } else if active_target == Some(entity) {
-            UiInteraction::Hovered
-        } else {
-            UiInteraction::None
-        };
-        if let Some(mut inter) = world.get_mut::<UiInteraction>(entity)
-            && *inter != next_state
-        {
-            *inter = next_state;
-        }
-    }
-
-    // 7. Keyboard handling: focused TextInput first, then topmost open Modal Esc close.
-    if let Some(ti_entity) = focus.focused_text_input {
-        keyboard_captured = true;
-        let shift = input.is_key_down(KeyCode::ShiftLeft) || input.is_key_down(KeyCode::ShiftRight);
-        let ctrl =
-            input.is_key_down(KeyCode::ControlLeft) || input.is_key_down(KeyCode::ControlRight);
-
-        let mut text_changed = false;
-        let mut submitted = false;
-        let mut blurred = false;
-        let mut new_value = String::new();
-
-        if let Some(mut ti) = world.get_mut::<UiTextInput>(ti_entity) {
-            ti.clamp_caret();
-            ti.caret_blink = (ti.caret_blink + dt.max(0.0)) % 1.0;
-
-            if input.is_key_just_pressed(KeyCode::Escape) {
-                ti.focused = false;
-                ti.selection_anchor = None;
-                blurred = true;
-            } else {
-                if ctrl && input.is_key_just_pressed(KeyCode::A) {
-                    let len = ti.char_len();
-                    if len > 0 {
-                        ti.selection_anchor = Some(0);
-                        ti.caret = len;
-                    }
-                }
-                if input.is_key_just_pressed(KeyCode::ArrowLeft) {
-                    move_caret(&mut ti, -1, shift);
-                }
-                if input.is_key_just_pressed(KeyCode::ArrowRight) {
-                    move_caret(&mut ti, 1, shift);
-                }
-                if input.is_key_just_pressed(KeyCode::Home) {
-                    move_caret_to(&mut ti, 0, shift);
-                }
-                if input.is_key_just_pressed(KeyCode::End) {
-                    let end = ti.char_len();
-                    move_caret_to(&mut ti, end, shift);
-                }
-                if input.is_key_just_pressed(KeyCode::Backspace) {
-                    if delete_selection(&mut ti) {
-                        text_changed = true;
-                    } else if ti.caret > 0 {
-                        let start = ti.byte_offset_for_char(ti.caret - 1);
-                        let end = ti.byte_offset_for_char(ti.caret);
-                        ti.value.replace_range(start..end, "");
-                        ti.caret -= 1;
-                        ti.caret_blink = 0.0;
-                        text_changed = true;
-                    }
-                }
-                if input.is_key_just_pressed(KeyCode::Delete) {
-                    if delete_selection(&mut ti) {
-                        text_changed = true;
-                    } else if ti.caret < ti.char_len() {
-                        let start = ti.byte_offset_for_char(ti.caret);
-                        let end = ti.byte_offset_for_char(ti.caret + 1);
-                        ti.value.replace_range(start..end, "");
-                        ti.caret_blink = 0.0;
-                        text_changed = true;
-                    }
-                }
-                if !ctrl {
-                    for &ch in &input.text_chars {
-                        if ch.is_control() {
-                            continue;
-                        }
-                        if delete_selection(&mut ti) {
-                            text_changed = true;
-                        }
-                        if ti.max_len.is_none_or(|limit| ti.char_len() < limit) {
-                            let byte_pos = ti.byte_offset_for_char(ti.caret);
-                            ti.value.insert(byte_pos, ch);
-                            ti.caret += 1;
-                            ti.caret_blink = 0.0;
-                            text_changed = true;
-                        }
-                    }
-                }
-                if input.is_key_just_pressed(KeyCode::Enter) {
-                    submitted = true;
-                }
-            }
-            new_value = ti.value.clone();
-        }
-
-        if blurred {
-            focus.focused_text_input = None;
-        }
-        if text_changed {
-            events.push(UiEvent::TextChanged {
-                id: entity_ui_id(world, ti_entity),
-                entity: ti_entity,
-                text: new_value.clone(),
-            });
-        }
-        if submitted {
-            events.push(UiEvent::Submitted {
-                id: entity_ui_id(world, ti_entity),
-                entity: ti_entity,
-                text: new_value,
-            });
-        }
-    } else if input.is_key_just_pressed(KeyCode::Escape)
-        && let Some(modal_entity) = stack.active_modal
+    // Check modal backdrop click when clicking outside the modal's inner children.
+    if let Some(modal_entity) = stack.active_modal
+        && (hit.target.is_none() || hit.target == Some(modal_entity))
     {
         let mut closed = false;
         if let Some(mut modal) = world.get_mut::<UiModal>(modal_entity)
             && modal.open
-            && modal.close_on_escape
+            && modal.close_on_backdrop
         {
             modal.open = false;
             closed = true;
         }
         if closed {
-            keyboard_captured = true;
+            apply_focus_change(world, focus, None, events);
             events.push(UiEvent::ModalClosed {
                 id: entity_ui_id(world, modal_entity),
                 entity: modal_entity,
             });
         }
+        focus.pointer_captures.insert(
+            pointer,
+            PointerCapture {
+                entity: modal_entity,
+                kind: PointerCaptureKind::Backdrop,
+            },
+        );
+        return true;
     }
 
-    world.insert_resource(focus);
-    if let Some(mut input_mut) = world.get_resource_mut::<InputState>() {
-        input_mut.pointer_captured_by_ui = pointer_captured;
-        input_mut.keyboard_captured_by_ui = keyboard_captured;
+    // Check scrollbar thumb / track hit on hovered ScrollView first.
+    if let Some(scroll_entity) = hit.scroll_view
+        && let Some(axis) = hit_test_scrollbar(world, scroll_entity, px, py)
+    {
+        let cur = world
+            .get::<UiScrollPosition>(scroll_entity)
+            .copied()
+            .unwrap_or_default();
+        if let Some(mut sv) = world.get_mut::<UiScrollView>(scroll_entity) {
+            sv.dragging_axis = Some(axis);
+            sv.drag_start_pointer = [px, py];
+            sv.drag_start_scroll = [cur.x, cur.y];
+        }
+        focus.pointer_captures.insert(
+            pointer,
+            PointerCapture {
+                entity: scroll_entity,
+                kind: PointerCaptureKind::Scrollbar,
+            },
+        );
+        events.push(UiEvent::PointerDown {
+            id: entity_ui_id(world, scroll_entity),
+            entity: scroll_entity,
+            pointer,
+            button,
+            pos,
+        });
+        return true;
     }
-    if let Some(mut queue) = world.get_resource_mut::<UiEventQueue>() {
-        queue.events.extend(events.iter().cloned());
+
+    let Some(target) = hit.target else {
+        return hit.captured;
+    };
+
+    if is_widget_disabled(world, target) {
+        return true;
     }
-    events
+
+    events.push(UiEvent::PointerDown {
+        id: entity_ui_id(world, target),
+        entity: target,
+        pointer,
+        button,
+        pos,
+    });
+
+    if world.get::<UiSlider>(target).is_some() {
+        if let Some(mut s) = world.get_mut::<UiSlider>(target) {
+            s.dragging = true;
+        }
+        focus.pointer_captures.insert(
+            pointer,
+            PointerCapture {
+                entity: target,
+                kind: PointerCaptureKind::Slider,
+            },
+        );
+        if update_slider_from_pointer(world, target, px, py)
+            && let Some(val) = world.get::<UiSlider>(target).map(|s| s.value)
+        {
+            events.push(UiEvent::ValueChanged {
+                id: entity_ui_id(world, target),
+                entity: target,
+                value: val,
+            });
+        }
+    } else if world.get::<UiTextInput>(target).is_some() {
+        apply_focus_change(world, focus, Some(target), events);
+        focus.pointer_captures.insert(
+            pointer,
+            PointerCapture {
+                entity: target,
+                kind: PointerCaptureKind::Opaque,
+            },
+        );
+    } else if world.get::<UiDropdown>(target).is_some() {
+        for &other in &stack.open_dropdowns {
+            if other != target
+                && let Some(mut dd) = world.get_mut::<UiDropdown>(other)
+            {
+                dd.open = false;
+                dd.hovered_option = None;
+            }
+        }
+        if let Some(mut dd) = world.get_mut::<UiDropdown>(target) {
+            dd.open = !dd.open;
+            dd.hovered_option = None;
+        }
+        focus.pointer_captures.insert(
+            pointer,
+            PointerCapture {
+                entity: target,
+                kind: PointerCaptureKind::Opaque,
+            },
+        );
+    } else if is_clickable_widget(world, target) {
+        focus.pointer_captures.insert(
+            pointer,
+            PointerCapture {
+                entity: target,
+                kind: PointerCaptureKind::Pressed,
+            },
+        );
+    } else if is_touch && let Some(scroll_entity) = hit.scroll_view {
+        let cur = world
+            .get::<UiScrollPosition>(scroll_entity)
+            .copied()
+            .unwrap_or_default();
+        focus.pointer_captures.insert(
+            pointer,
+            PointerCapture {
+                entity: scroll_entity,
+                kind: PointerCaptureKind::TouchScroll {
+                    start_pointer: pos,
+                    start_scroll: [cur.x, cur.y],
+                    dragging: false,
+                },
+            },
+        );
+    } else {
+        focus.pointer_captures.insert(
+            pointer,
+            PointerCapture {
+                entity: target,
+                kind: PointerCaptureKind::Opaque,
+            },
+        );
+    }
+
+    true
+}
+
+fn handle_pointer_move_active(
+    world: &mut EcsWorld,
+    stack: &UiStack,
+    focus: &mut UiFocus,
+    pointer: PointerId,
+    start_pos: [f32; 2],
+    pos: [f32; 2],
+    events: &mut Vec<UiEvent>,
+) -> bool {
+    let Some(cap) = focus.pointer_captures.get(&pointer).copied() else {
+        return false;
+    };
+    let [px, py] = pos;
+    match cap.kind {
+        PointerCaptureKind::Slider => {
+            if update_slider_from_pointer(world, cap.entity, px, py)
+                && let Some(val) = world.get::<UiSlider>(cap.entity).map(|s| s.value)
+            {
+                events.push(UiEvent::ValueChanged {
+                    id: entity_ui_id(world, cap.entity),
+                    entity: cap.entity,
+                    value: val,
+                });
+            }
+            true
+        }
+        PointerCaptureKind::Scrollbar => {
+            update_scroll_drag(world, cap.entity, px, py);
+            true
+        }
+        PointerCaptureKind::TouchScroll {
+            start_pointer,
+            start_scroll,
+            dragging,
+        } => {
+            let dx = px - start_pointer[0];
+            let dy = py - start_pointer[1];
+            if dragging || dx.hypot(dy) >= TOUCH_SCROLL_SLOP_PX {
+                if let Some(sv) = world.get::<UiScrollView>(cap.entity).copied()
+                    && let Some(mut sp) = world.get_mut::<UiScrollPosition>(cap.entity)
+                {
+                    if sv.scroll_x {
+                        sp.x = (start_scroll[0] - dx).clamp(0.0, sp.max_x);
+                    }
+                    if sv.scroll_y {
+                        sp.y = (start_scroll[1] - dy).clamp(0.0, sp.max_y);
+                    }
+                }
+                if let Some(entry) = focus.pointer_captures.get_mut(&pointer) {
+                    entry.kind = PointerCaptureKind::TouchScroll {
+                        start_pointer,
+                        start_scroll,
+                        dragging: true,
+                    };
+                }
+            }
+            true
+        }
+        PointerCaptureKind::Pressed => {
+            if matches!(pointer, PointerId::Touch { .. })
+                && (px - start_pos[0]).hypot(py - start_pos[1]) >= TOUCH_PROMOTE_SCROLL_SLOP_PX
+                && let Some(scroll_entity) =
+                    find_ancestor_scroll_view(world, stack, cap.entity, start_pos[0], start_pos[1])
+            {
+                let cur = world
+                    .get::<UiScrollPosition>(scroll_entity)
+                    .copied()
+                    .unwrap_or_default();
+                let dx = px - start_pos[0];
+                let dy = py - start_pos[1];
+                if let Some(sv) = world.get::<UiScrollView>(scroll_entity).copied()
+                    && let Some(mut sp) = world.get_mut::<UiScrollPosition>(scroll_entity)
+                {
+                    if sv.scroll_x {
+                        sp.x = (cur.x - dx).clamp(0.0, sp.max_x);
+                    }
+                    if sv.scroll_y {
+                        sp.y = (cur.y - dy).clamp(0.0, sp.max_y);
+                    }
+                }
+                focus.pointer_captures.insert(
+                    pointer,
+                    PointerCapture {
+                        entity: scroll_entity,
+                        kind: PointerCaptureKind::TouchScroll {
+                            start_pointer: start_pos,
+                            start_scroll: [cur.x, cur.y],
+                            dragging: true,
+                        },
+                    },
+                );
+            }
+            true
+        }
+        PointerCaptureKind::Backdrop | PointerCaptureKind::Opaque => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pointer_up(
+    world: &mut EcsWorld,
+    stack: &UiStack,
+    focus: &mut UiFocus,
+    pointer: PointerId,
+    button: Option<MouseButton>,
+    pos: [f32; 2],
+    cancelled: bool,
+    in_viewport: bool,
+    events: &mut Vec<UiEvent>,
+) -> bool {
+    let capture = focus.pointer_captures.remove(&pointer);
+    let mut captured = capture.is_some();
+
+    if cancelled {
+        if let Some(cap) = capture {
+            finish_capture_drag_flags(world, focus, cap);
+        }
+        return captured;
+    }
+
+    let [px, py] = pos;
+    let hit = if in_viewport {
+        hit_test_point(world, stack, px, py)
+    } else {
+        HitResult::default()
+    };
+    if pointer == PointerId::Mouse && hit.captured {
+        captured = true;
+    }
+
+    if let Some(cap) = capture {
+        if !matches!(cap.kind, PointerCaptureKind::Backdrop)
+            && world.entities().contains(cap.entity)
+            && !is_widget_disabled(world, cap.entity)
+        {
+            events.push(UiEvent::PointerUp {
+                id: entity_ui_id(world, cap.entity),
+                entity: cap.entity,
+                pointer,
+                button,
+                pos,
+            });
+        }
+        if matches!(cap.kind, PointerCaptureKind::Pressed)
+            && in_viewport
+            && hit.target == Some(cap.entity)
+            && !is_widget_disabled(world, cap.entity)
+        {
+            activate_clickable_widget(world, cap.entity, events);
+        }
+        finish_capture_drag_flags(world, focus, cap);
+    } else if pointer == PointerId::Mouse
+        && let Some(target) = hit.target
+        && !is_widget_disabled(world, target)
+    {
+        events.push(UiEvent::PointerUp {
+            id: entity_ui_id(world, target),
+            entity: target,
+            pointer,
+            button,
+            pos,
+        });
+    }
+
+    captured
+}
+
+fn finish_capture_drag_flags(world: &mut EcsWorld, focus: &UiFocus, cap: PointerCapture) {
+    match cap.kind {
+        PointerCaptureKind::Slider => {
+            let still_held = focus.pointer_captures.values().any(|other| {
+                other.entity == cap.entity && matches!(other.kind, PointerCaptureKind::Slider)
+            });
+            if !still_held && let Some(mut s) = world.get_mut::<UiSlider>(cap.entity) {
+                s.dragging = false;
+            }
+        }
+        PointerCaptureKind::Scrollbar => {
+            let still_held = focus.pointer_captures.values().any(|other| {
+                other.entity == cap.entity && matches!(other.kind, PointerCaptureKind::Scrollbar)
+            });
+            if !still_held && let Some(mut sv) = world.get_mut::<UiScrollView>(cap.entity) {
+                sv.dragging_axis = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn activate_clickable_widget(world: &mut EcsWorld, entity: Entity, events: &mut Vec<UiEvent>) {
+    if world.get::<UiButton>(entity).is_some() {
+        events.push(UiEvent::Click {
+            id: entity_ui_id(world, entity),
+            entity,
+        });
+    } else if let Some(mut cb) = world.get_mut::<UiCheckbox>(entity) {
+        cb.checked = !cb.checked;
+        let checked = cb.checked;
+        events.push(UiEvent::Toggled {
+            id: entity_ui_id(world, entity),
+            entity,
+            checked,
+        });
+    } else if let Some(mut tg) = world.get_mut::<UiToggle>(entity) {
+        tg.checked = !tg.checked;
+        let checked = tg.checked;
+        events.push(UiEvent::Toggled {
+            id: entity_ui_id(world, entity),
+            entity,
+            checked,
+        });
+    } else if let Some(rb) = world.get::<UiRadioButton>(entity).cloned()
+        && let Some((group_entity, group_id, idx, changed)) =
+            select_radio_option(world, entity, &rb.group, &rb.value)
+        && changed
+    {
+        events.push(UiEvent::SelectionChanged {
+            id: group_id,
+            entity: group_entity,
+            index: idx,
+            value: rb.value,
+        });
+    }
 }
 
 fn entity_ui_id(world: &EcsWorld, entity: Entity) -> String {
@@ -556,18 +1396,26 @@ fn rect_contains(rect: [f32; 4], px: f32, py: f32) -> bool {
         && py <= rect[1] + rect[3]
 }
 
-fn is_pointer_opaque(world: &EcsWorld, entity: Entity) -> bool {
-    world
-        .get::<UiBackgroundColor>(entity)
-        .is_some_and(|bg| bg.0[3] > 0.001)
-        || world.get::<UiImage>(entity).is_some()
-        || world
-            .get::<UiBorder>(entity)
-            .is_some_and(|b| b.width.iter().any(|&w| w > 0.0) && b.color[3] > 0.001)
-        || world.get::<UiProgressBar>(entity).is_some()
+fn is_auto_blocking(world: &EcsWorld, entity: Entity) -> bool {
+    is_interactive_widget(world, entity)
         || world.get::<UiScrollView>(entity).is_some()
         || world.get::<UiModal>(entity).is_some_and(|m| m.open)
-        || is_interactive_widget(world, entity)
+        || world
+            .get::<UiBackgroundColor>(entity)
+            .is_some_and(|bg| bg.0[3] > 0.001)
+}
+
+fn is_focusable_widget(world: &EcsWorld, stack: &UiStack, entity: Entity) -> bool {
+    if stack.hit_test_ignored.contains(&entity) {
+        return false;
+    }
+    let mode = world
+        .get::<UiHitTest>(entity)
+        .map_or(UiHitTestMode::Auto, |h| h.0);
+    if matches!(mode, UiHitTestMode::Ignore | UiHitTestMode::PassThrough) {
+        return false;
+    }
+    is_interactive_widget(world, entity) && !is_widget_disabled(world, entity)
 }
 
 fn is_interactive_widget(world: &EcsWorld, entity: Entity) -> bool {
@@ -1052,7 +1900,7 @@ mod tests {
                 y: by,
             }],
         );
-        assert!(matches!(evs.as_slice(), [UiEvent::Click { id, .. }] if id == "btn"));
+        assert!(evs.iter().any(|e| matches!(e, UiEvent::Click { id, .. } if id == "btn")));
 
         // Disabled button emits no Click.
         let (dbx, dby) = center_of(&world, "btn_disabled");
@@ -1085,9 +1933,9 @@ mod tests {
                 y: sc.y + sc.height * 0.5,
             }],
         );
-        assert!(
-            matches!(evs.as_slice(), [UiEvent::ValueChanged { id, value, .. }] if id == "slider" && (*value - 50.0).abs() < 0.01)
-        );
+        assert!(evs.iter().any(
+            |e| matches!(e, UiEvent::ValueChanged { id, value, .. } if id == "slider" && (*value - 50.0).abs() < 0.01)
+        ));
         let evs = run_frame(
             &mut world,
             &[InputEvent::PointerMove {
@@ -1125,9 +1973,9 @@ mod tests {
                 y: cby,
             }],
         );
-        assert!(
-            matches!(evs.as_slice(), [UiEvent::Toggled { id, checked: true, .. }] if id == "cb")
-        );
+        assert!(evs.iter().any(
+            |e| matches!(e, UiEvent::Toggled { id, checked: true, .. } if id == "cb")
+        ));
 
         let (tgx, tgy) = center_of(&world, "tg");
         run_frame(
@@ -1146,9 +1994,9 @@ mod tests {
                 y: tgy,
             }],
         );
-        assert!(
-            matches!(evs.as_slice(), [UiEvent::Toggled { id, checked: true, .. }] if id == "tg")
-        );
+        assert!(evs.iter().any(
+            |e| matches!(e, UiEvent::Toggled { id, checked: true, .. } if id == "tg")
+        ));
 
         // RadioGroup mutual exclusion.
         let (r2x, r2y) = center_of(&world, "r_hard");
@@ -1168,9 +2016,9 @@ mod tests {
                 y: r2y,
             }],
         );
-        assert!(
-            matches!(evs.as_slice(), [UiEvent::SelectionChanged { id, value, .. }] if id == "diff_group" && value == "hard")
-        );
+        assert!(evs.iter().any(
+            |e| matches!(e, UiEvent::SelectionChanged { id, value, .. } if id == "diff_group" && value == "hard")
+        ));
         let grp_e = world.resource::<UiIdIndex>().get("diff_group").unwrap();
         assert_eq!(world.get::<UiRadioGroup>(grp_e).unwrap().selected, "hard");
 
@@ -1276,9 +2124,9 @@ mod tests {
                 y: dd_menu[1] + item_h * 2.5,
             }],
         );
-        assert!(
-            matches!(evs.as_slice(), [UiEvent::SelectionChanged { id, index: 2, value, .. }] if id == "quality_dd" && value == "High")
-        );
+        assert!(evs.iter().any(
+            |e| matches!(e, UiEvent::SelectionChanged { id, index: 2, value, .. } if id == "quality_dd" && value == "High")
+        ));
         assert!(!world.get::<UiDropdown>(dd_e).unwrap().open);
     }
 
@@ -1422,7 +2270,7 @@ mod tests {
                 y: 50.0,
             }],
         );
-        assert!(matches!(evs.as_slice(), [UiEvent::Click { id, .. }] if id == "clipped_btn"));
+        assert!(evs.iter().any(|e| matches!(e, UiEvent::Click { id, .. } if id == "clipped_btn")));
 
         // Scrollbar drag on right edge (x = 196) drags scroll back up to 0.
         run_frame(
@@ -1483,5 +2331,250 @@ mod tests {
         assert!(world.resource::<InputState>().keyboard_captured_by_ui);
         assert!(matches!(evs.as_slice(), [UiEvent::ModalClosed { id, .. }] if id == "pause_modal"));
         assert!(!world.get::<UiModal>(modal_e).unwrap().open);
+    }
+
+    #[test]
+    fn hit_test_modes_auto_passthrough_opaque_blocking_and_bugs() {
+        use crate::fileloader::cooked::{
+            UiImageDef, UiImageScaleMode, UiPositionType, UiVal, UiWidgetDef,
+        };
+        use crate::fileloader::ui_asset::UiHitTestMode;
+        use crate::input::{PointerId, TouchPhase};
+
+        let mut world = EcsWorld::new();
+        world.insert_resource(InputState::default());
+        let page = AssetUid::deterministic("test", "/assets/ui/hittest");
+        let tex = AssetUid::deterministic("test", "/assets/textures/vignette.png");
+
+        let mut root = UiNodeDef {
+            id: "root".into(),
+            ..Default::default()
+        };
+        root.style.width = UiVal::Percent(100.0);
+        root.style.height = UiVal::Percent(100.0);
+
+        // Button at (10, 10, 100x40)
+        let mut under_btn = UiNodeDef {
+            id: "under_btn".into(),
+            parent: Some("root".into()),
+            background: Some([0.2, 0.5, 0.9, 1.0]),
+            widget: Some(UiWidgetDef::Button {
+                disabled: false,
+                hover_color: None,
+                pressed_color: None,
+                disabled_color: None,
+            }),
+            ..Default::default()
+        };
+        under_btn.style.position_type = UiPositionType::Absolute;
+        under_btn.style.left = UiVal::Px(10.0);
+        under_btn.style.top = UiVal::Px(10.0);
+        under_btn.style.width = UiVal::Px(100.0);
+        under_btn.style.height = UiVal::Px(40.0);
+
+        // Opaque non-interactive panel covering under_btn (must block clicks from reaching under_btn!)
+        let mut cover_panel = UiNodeDef {
+            id: "cover_panel".into(),
+            parent: Some("root".into()),
+            background: Some([0.1, 0.1, 0.1, 0.95]),
+            ..Default::default()
+        };
+        cover_panel.style.position_type = UiPositionType::Absolute;
+        cover_panel.style.left = UiVal::Px(10.0);
+        cover_panel.style.top = UiVal::Px(10.0);
+        cover_panel.style.width = UiVal::Px(50.0);
+        cover_panel.style.height = UiVal::Px(40.0);
+
+        // Full-screen decorative UiImage (Auto -> MUST pass through!)
+        let mut vignette = UiNodeDef {
+            id: "vignette".into(),
+            parent: Some("root".into()),
+            image: Some(UiImageDef {
+                texture: tex,
+                tint: [1.0; 4],
+                scale_mode: UiImageScaleMode::Stretch,
+            }),
+            ..Default::default()
+        };
+        vignette.style.position_type = UiPositionType::Absolute;
+        vignette.style.left = UiVal::Px(0.0);
+        vignette.style.top = UiVal::Px(0.0);
+        vignette.style.width = UiVal::Percent(100.0);
+        vignette.style.height = UiVal::Percent(100.0);
+
+        // Ignored container with a button inside (Ignore prunes entire subtree!)
+        let mut ignored_box = UiNodeDef {
+            id: "ignored_box".into(),
+            parent: Some("root".into()),
+            hit_test: UiHitTestMode::Ignore,
+            ..Default::default()
+        };
+        ignored_box.style.position_type = UiPositionType::Absolute;
+        ignored_box.style.left = UiVal::Px(200.0);
+        ignored_box.style.top = UiVal::Px(10.0);
+        ignored_box.style.width = UiVal::Px(100.0);
+        ignored_box.style.height = UiVal::Px(40.0);
+
+        let mut ignored_btn = UiNodeDef {
+            id: "ignored_btn".into(),
+            parent: Some("ignored_box".into()),
+            background: Some([0.8, 0.2, 0.2, 1.0]),
+            widget: Some(UiWidgetDef::Button {
+                disabled: false,
+                hover_color: None,
+                pressed_color: None,
+                disabled_color: None,
+            }),
+            ..Default::default()
+        };
+        ignored_btn.style.width = UiVal::Percent(100.0);
+        ignored_btn.style.height = UiVal::Percent(100.0);
+
+        // Second button for Tab focus & multi-touch
+        let mut action_btn = UiNodeDef {
+            id: "action_btn".into(),
+            parent: Some("root".into()),
+            background: Some([0.2, 0.8, 0.3, 1.0]),
+            widget: Some(UiWidgetDef::Button {
+                disabled: false,
+                hover_color: None,
+                pressed_color: None,
+                disabled_color: None,
+            }),
+            ..Default::default()
+        };
+        action_btn.style.position_type = UiPositionType::Absolute;
+        action_btn.style.left = UiVal::Px(350.0);
+        action_btn.style.top = UiVal::Px(10.0);
+        action_btn.style.width = UiVal::Px(100.0);
+        action_btn.style.height = UiVal::Px(40.0);
+
+        let layout = UiLayoutAsset {
+            name: "HitTest".into(),
+            default_font: None,
+            nodes: UiLayoutAsset::records(vec![
+                root,
+                under_btn,
+                cover_panel,
+                vignette,
+                ignored_box,
+                ignored_btn,
+                action_btn,
+            ]),
+        };
+        mount_ui_layout(&mut world, page, &layout).unwrap();
+        run_frame(&mut world, &[]);
+
+        // 1. Decorative vignette passes through in open space (600, 300).
+        run_frame(&mut world, &[InputEvent::PointerMove { x: 600.0, y: 300.0 }]);
+        assert!(!world.resource::<InputState>().pointer_captured_by_ui);
+
+        // 2. Clicking cover_panel at (25, 25) MUST be captured by panel and NOT fire under_btn Click!
+        run_frame(
+            &mut world,
+            &[InputEvent::PointerDown {
+                button: MouseButton::Left,
+                x: 25.0,
+                y: 25.0,
+            }],
+        );
+        let evs = run_frame(
+            &mut world,
+            &[InputEvent::PointerUp {
+                button: MouseButton::Left,
+                x: 25.0,
+                y: 25.0,
+            }],
+        );
+        assert!(world.resource::<InputState>().pointer_captured_by_ui);
+        assert!(!evs.iter().any(|e| matches!(e, UiEvent::Click { id, .. } if id == "under_btn")));
+
+        // 3. Exposed right half of under_btn at (85, 25) fires Click through decorative vignette.
+        run_frame(
+            &mut world,
+            &[InputEvent::PointerDown {
+                button: MouseButton::Left,
+                x: 85.0,
+                y: 25.0,
+            }],
+        );
+        let evs = run_frame(
+            &mut world,
+            &[InputEvent::PointerUp {
+                button: MouseButton::Left,
+                x: 85.0,
+                y: 25.0,
+            }],
+        );
+        assert!(evs.iter().any(|e| matches!(e, UiEvent::Click { id, .. } if id == "under_btn")));
+
+        // 4. Ignore subtree prunes ignored_btn.
+        run_frame(&mut world, &[InputEvent::PointerMove { x: 250.0, y: 25.0 }]);
+        assert!(!world.resource::<InputState>().pointer_captured_by_ui);
+
+        // 5. PointerLeave clears Hovered state and pointer_captured_by_ui.
+        let btn_e = world.resource::<UiIdIndex>().get("action_btn").unwrap();
+        run_frame(&mut world, &[InputEvent::PointerMove { x: 400.0, y: 25.0 }]);
+        assert_eq!(*world.get::<UiInteraction>(btn_e).unwrap(), UiInteraction::Hovered);
+        let leave_evs = run_frame(&mut world, &[InputEvent::PointerLeave]);
+        assert_eq!(*world.get::<UiInteraction>(btn_e).unwrap(), UiInteraction::None);
+        assert!(!world.resource::<InputState>().pointer_captured_by_ui);
+        assert!(leave_evs.iter().any(|e| matches!(e, UiEvent::HoverExit { id, .. } if id == "action_btn")));
+
+        // 6. Cursor lock suppresses hover & pointer capture.
+        run_frame(
+            &mut world,
+            &[
+                InputEvent::CursorLockChanged { locked: true },
+                InputEvent::PointerMove { x: 400.0, y: 25.0 },
+            ],
+        );
+        assert!(!world.resource::<InputState>().pointer_captured_by_ui);
+        assert_eq!(*world.get::<UiInteraction>(btn_e).unwrap(), UiInteraction::None);
+        run_frame(&mut world, &[InputEvent::CursorLockChanged { locked: false }]);
+
+        // 7. Multi-touch: finger 1 drags open space, finger 2 clicks action_btn without polluting mouse Left.
+        run_frame(
+            &mut world,
+            &[
+                InputEvent::TouchStart { id: 1, x: 600.0, y: 300.0 },
+                InputEvent::TouchStart { id: 2, x: 400.0, y: 25.0 },
+            ],
+        );
+        {
+            let input = world.resource::<InputState>();
+            assert!(!input.is_mouse_down(MouseButton::Left));
+            assert!(!input.is_pointer_captured(PointerId::Touch { id: 1 }));
+            assert!(input.is_pointer_captured(PointerId::Touch { id: 2 }));
+            assert_eq!(input.touch(1).unwrap().phase, TouchPhase::Started);
+        }
+        let touch_evs = run_frame(
+            &mut world,
+            &[
+                InputEvent::TouchMove { id: 1, x: 620.0, y: 310.0 },
+                InputEvent::TouchEnd { id: 2, x: 400.0, y: 25.0 },
+            ],
+        );
+        assert!(touch_evs.iter().any(|e| matches!(e, UiEvent::Click { id, .. } if id == "action_btn")));
+        {
+            let input = world.resource::<InputState>();
+            assert_eq!(input.touch(1).unwrap().delta, [20.0, 10.0]);
+            assert_eq!(input.touch(1).unwrap().phase, TouchPhase::Moved);
+            assert!(input.touch(2).is_none());
+            assert_eq!(input.ended_touch(2).unwrap().phase, TouchPhase::Ended);
+        }
+
+        // 8. Tab focus navigation + Enter activation.
+        let tab1 = run_frame(&mut world, &[InputEvent::KeyDown { key: KeyCode::Tab }]);
+        assert!(tab1.iter().any(|e| matches!(e, UiEvent::FocusGained { id, .. } if id == "under_btn")));
+        run_frame(&mut world, &[InputEvent::KeyUp { key: KeyCode::Tab }]);
+        let tab2 = run_frame(&mut world, &[InputEvent::KeyDown { key: KeyCode::Tab }]);
+        assert!(tab2.iter().any(|e| matches!(e, UiEvent::FocusGained { id, .. } if id == "action_btn")));
+        let act = run_frame(&mut world, &[InputEvent::KeyDown { key: KeyCode::Enter }]);
+        assert!(act.iter().any(|e| matches!(e, UiEvent::Click { id, .. } if id == "action_btn")));
+
+        // 9. UiEventQueue only holds the current frame's events (no unbounded leak).
+        run_frame(&mut world, &[]);
+        assert!(world.resource::<UiEventQueue>().events.is_empty());
     }
 }

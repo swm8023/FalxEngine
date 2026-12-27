@@ -41,6 +41,7 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<Background>()?;
     r.register::<Image>()?;
     r.register::<Stacking>()?;
+    r.register::<HitTest>()?;
     r.register::<MeshRendererSpec>()?;
     r.register::<LightSpec>()?;
     r.register::<EnvironmentSpec>()?;

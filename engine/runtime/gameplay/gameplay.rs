@@ -374,10 +374,10 @@ mod tests {
         let button = ecs.resource::<UiIdIndex>().get("start_btn").unwrap();
         let rect = ecs.get::<crate::ui::UiComputedNode>(button).unwrap();
         assert_eq!([rect.x, rect.y], [60.0, 90.0]);
-        assert_eq!(
-            ecs.resource::<crate::input::InputState>().pointer_pos,
-            [70.0, 440.0]
-        );
+        let input = ecs.resource::<crate::input::InputState>();
+        assert_eq!(input.touch(9).unwrap().pos, [70.0, 440.0]);
+        assert_eq!(input.touch(9).unwrap().delta, [60.0, -60.0]);
+        assert!(!input.is_mouse_down(MouseButton::Left));
         app.push_input_event(InputEvent::TouchEnd {
             id: 9,
             x: 70.0,
@@ -1193,5 +1193,139 @@ mod tests {
                 WindowCommand::SetCursorVisible { visible: true },
             ]
         );
+    }
+
+    #[test]
+    fn ui_event_ancestor_bubbling_and_stop_propagation() {
+        use std::sync::Mutex;
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static STOP_AT_CHILD: AtomicUsize = AtomicUsize::new(0);
+
+        struct NodeBehavior(&'static str);
+        impl GameplayHost for NodeBehavior {
+            fn on_ui_event(&mut self, ctx: &mut GameplayContext<'_>, ev: &UiEvent) -> Result<()> {
+                if let UiEvent::Click { id, .. } = ev {
+                    LOG.lock().unwrap().push(format!("{}:{id}", self.0));
+                    if self.0 == "child" && STOP_AT_CHILD.load(Ordering::SeqCst) == 1 {
+                        ctx.stop_propagation();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let child_bhv = AssetUid::deterministic("test", "/gameplay/bubble_child");
+        let parent_bhv = AssetUid::deterministic("test", "/gameplay/bubble_parent");
+        let page_uid = AssetUid::deterministic("test", "/assets/ui/bubble");
+
+        let mut root = UiNodeDef {
+            id: "root".into(),
+            ..Default::default()
+        };
+        root.style.width = UiVal::Percent(100.0);
+        root.style.height = UiVal::Percent(100.0);
+        let mut parent = UiNodeDef {
+            id: "parent_box".into(),
+            parent: Some("root".into()),
+            ..Default::default()
+        };
+        parent.style.width = UiVal::Px(200.0);
+        parent.style.height = UiVal::Px(80.0);
+        let mut btn = UiNodeDef {
+            id: "child_btn".into(),
+            parent: Some("parent_box".into()),
+            widget: Some(UiWidgetDef::Button {
+                disabled: false,
+                hover_color: None,
+                pressed_color: None,
+                disabled_color: None,
+            }),
+            ..Default::default()
+        };
+        btn.style.width = UiVal::Px(120.0);
+        btn.style.height = UiVal::Px(40.0);
+
+        let mut records = UiLayoutAsset::records(vec![root, parent, btn]);
+        use crate::scene::components::{Behaviors, Binding};
+        records[1].put(Behaviors {
+            bindings: vec![Binding {
+                key: 1,
+                behavior: parent_bhv,
+                enabled: true,
+                overrides: Default::default(),
+            }],
+        });
+        records[2].put(Behaviors {
+            bindings: vec![Binding {
+                key: 1,
+                behavior: child_bhv,
+                enabled: true,
+                overrides: Default::default(),
+            }],
+        });
+        let layout = UiLayoutAsset {
+            name: "Bubble".into(),
+            default_font: None,
+            nodes: records,
+        };
+
+        let mut app = Application::default();
+        app.assets.upsert_behavior(
+            child_bhv,
+            Arc::new(BehaviorAsset::from_rust("/gameplay/bubble_child", "").unwrap()),
+        );
+        app.assets.upsert_behavior(
+            parent_bhv,
+            Arc::new(BehaviorAsset::from_rust("/gameplay/bubble_parent", "").unwrap()),
+        );
+        app.assets.upsert_ui_layout(page_uid, Arc::new(layout));
+        let scene = make_basic_scene("BubbleScene", None, Some(page_uid));
+        let cfg = PlayConfig {
+            factory: Some(|name| match name {
+                "/gameplay/bubble_child" => Some(Box::new(NodeBehavior("child"))),
+                "/gameplay/bubble_parent" => Some(Box::new(NodeBehavior("parent"))),
+                _ => None,
+            }),
+            ..Default::default()
+        };
+        app.start_play_session(cfg, None, &scene, 800, 600).unwrap();
+        app.game(0.016).unwrap();
+
+        // Without stop_propagation: child receives Click first, then bubbles to parent.
+        LOG.lock().unwrap().clear();
+        STOP_AT_CHILD.store(0, Ordering::SeqCst);
+        app.push_input_event(InputEvent::PointerDown {
+            button: MouseButton::Left,
+            x: 50.0,
+            y: 20.0,
+        });
+        app.game(0.016).unwrap();
+        app.push_input_event(InputEvent::PointerUp {
+            button: MouseButton::Left,
+            x: 50.0,
+            y: 20.0,
+        });
+        app.game(0.016).unwrap();
+        assert_eq!(
+            *LOG.lock().unwrap(),
+            vec!["child:child_btn".to_string(), "parent:child_btn".to_string()]
+        );
+
+        // With stop_propagation: parent MUST NOT receive Click.
+        LOG.lock().unwrap().clear();
+        STOP_AT_CHILD.store(1, Ordering::SeqCst);
+        app.push_input_event(InputEvent::PointerDown {
+            button: MouseButton::Left,
+            x: 50.0,
+            y: 20.0,
+        });
+        app.game(0.016).unwrap();
+        app.push_input_event(InputEvent::PointerUp {
+            button: MouseButton::Left,
+            x: 50.0,
+            y: 20.0,
+        });
+        app.game(0.016).unwrap();
+        assert_eq!(*LOG.lock().unwrap(), vec!["child:child_btn".to_string()]);
     }
 }
