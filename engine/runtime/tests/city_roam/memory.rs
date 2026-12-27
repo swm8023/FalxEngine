@@ -1,0 +1,172 @@
+//! Opt-in, process-wide Rust heap metering for one isolated test process.
+//! Requested bytes exclude allocator slack, native driver allocations and VRAM.
+//! Frame deltas exclude host/fixture generation. Overall live includes both.
+use super::{Application, WORLD};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    collections::{BTreeMap, HashSet},
+    sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed},
+};
+
+struct Counted;
+#[global_allocator]
+static ALLOC: Counted = Counted;
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+static BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+fn allocated(new: usize, old: usize) {
+    if ENABLED.load(Relaxed) {
+        BYTES.fetch_add(new, Relaxed);
+        ALLOCS.fetch_add(1, Relaxed);
+        let delta = new as isize - old as isize;
+        PEAK.fetch_max(LIVE.fetch_add(delta, Relaxed) + delta, Relaxed);
+    }
+}
+
+// SAFETY: every allocation and deallocation uses System with the caller's exact
+// layout. Metering uses only atomics, with no allocation or pointer adjustment.
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            allocated(layout.size(), 0);
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            allocated(layout.size(), 0);
+        }
+        p
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let p = unsafe { System.realloc(ptr, layout, size) };
+        if !p.is_null() {
+            allocated(size, layout.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ENABLED.load(Relaxed) {
+            LIVE.fetch_sub(layout.size() as isize, Relaxed);
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Samples(BTreeMap<&'static str, (usize, usize, usize)>);
+
+pub(super) fn begin() -> Option<(usize, usize)> {
+    ENABLED
+        .load(Relaxed)
+        .then(|| (ALLOCS.load(Relaxed), BYTES.load(Relaxed)))
+}
+
+impl Samples {
+    pub(super) fn frame(&mut self, phase: &'static str, before: Option<(usize, usize)>) {
+        if let Some((n, b)) = before {
+            let count = ALLOCS.load(Relaxed) - n;
+            let bytes = BYTES.load(Relaxed) - b;
+            let row = self.0.entry(phase).or_default();
+            row.0 += 1;
+            row.1 += count;
+            row.2 += bytes;
+        }
+    }
+
+    pub(super) fn report(&self) {
+        for (phase, &(n, count, bytes)) in &self.0 {
+            println!(
+                "alloc/{phase} n={n} allocations={count} bytes={bytes} per_frame={:.2} bytes_per_frame={:.2}",
+                count as f64 / n as f64,
+                bytes as f64 / n as f64
+            );
+        }
+    }
+}
+
+pub(super) fn snapshot(app: &Application, phase: &str) {
+    if !ENABLED.load(Relaxed) {
+        return;
+    }
+    let live = LIVE.load(Relaxed);
+    let peak = PEAK.load(Relaxed);
+    let world = &app.worlds[&WORLD];
+    let ecs = &world.ecs;
+    let mut counts = BTreeMap::new();
+    let mut inline = 0;
+    let mut dense_reserved = 0;
+    let mut sparse = 0;
+    let mut seen = HashSet::new();
+    for a in ecs.archetypes().iter() {
+        for id in a.iter_components() {
+            let info = ecs.components().get_info(id).unwrap();
+            let bytes = info.layout().size();
+            let count = a.len() as usize;
+            inline += bytes * count;
+            let row = counts.entry(info.name().to_string()).or_insert((0, bytes));
+            row.0 += count;
+        }
+        if seen.insert(a.table_id().as_u32()) {
+            let cap = ecs.storages().tables.get(a.table_id()).unwrap().capacity();
+            dense_reserved += a
+                .table_components()
+                .map(|id| ecs.components().get_info(id).unwrap().layout().size() * cap)
+                .sum::<usize>();
+        }
+        sparse += a
+            .sparse_set_components()
+            .map(|id| ecs.components().get_info(id).unwrap().layout().size() * a.len() as usize)
+            .sum::<usize>();
+    }
+    let index_entries: usize = world
+        .mounted_cells()
+        .map(|c| c.source_id_to_entity.len())
+        .sum();
+    println!(
+        "heap/{phase} entities={} inline={inline} sparse={sparse} dense_reserved={dense_reserved} archetypes={} tables={} file_index={index_entries} assets={} live={live} peak={peak}",
+        ecs.entity_count(),
+        ecs.archetypes().len(),
+        seen.len(),
+        app.assets.total_cpu_bytes()
+    );
+    if phase == "intersection" {
+        for (name, (count, size)) in counts {
+            if count > 0 {
+                println!(
+                    "component {name} count={count} size={size} inline={}",
+                    count * size
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "heap accounting requires --exact memory::city_memory --test-threads=1"]
+fn city_memory() {
+    struct Meter;
+    impl Drop for Meter {
+        fn drop(&mut self) {
+            ENABLED.store(false, Relaxed);
+        }
+    }
+    let _guard = Meter;
+    assert!(!ENABLED.swap(true, Relaxed));
+    let mut run = super::Roam::start();
+    run.run();
+    run.samples.report();
+    drop(run);
+    println!(
+        "heap/drop live={} peak={} total_bytes={} total_allocations={}",
+        LIVE.load(Relaxed),
+        PEAK.load(Relaxed),
+        BYTES.load(Relaxed),
+        ALLOCS.load(Relaxed)
+    );
+}

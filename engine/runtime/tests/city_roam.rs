@@ -4,6 +4,8 @@
 //! CPU frame construction and GPU work collection. No disk/network, shader or GPU time.
 #[path = "city_roam/city.rs"]
 mod city;
+#[path = "city_roam/memory.rs"]
+mod memory;
 
 use falx_runtime::{
     application::{Application, WorldCommand},
@@ -114,6 +116,7 @@ struct Roam {
     app: Application,
     host: Host,
     traffic: Traffic,
+    samples: memory::Samples,
     mounted: HashSet<u64>,
     phases: BTreeMap<&'static str, Vec<Duration>>,
 }
@@ -129,6 +132,7 @@ impl Roam {
 
     fn frame(&mut self, phase: &'static str, point: Point) {
         let app = &mut self.app;
+        let before = memory::begin();
         let start = Instant::now();
         city::camera(app, point);
         for (id, asset) in self.host.cpu.drain(..) {
@@ -141,6 +145,7 @@ impl Roam {
         drop(app.drain_streaming_outputs());
         drop(std::hint::black_box(frame));
         let elapsed = start.elapsed();
+        self.samples.frame(phase, before);
         self.phases.entry(phase).or_default().push(elapsed);
 
         let t = &mut self.traffic;
@@ -199,6 +204,7 @@ impl Roam {
     }
 
     fn check(&self, phase: &str, p: Point) {
+        memory::snapshot(&self.app, phase);
         city::assert_settled(&self.app, phase, p);
         assert!(self.host.cpu.is_empty() && self.host.gpu.is_empty());
     }
@@ -218,6 +224,7 @@ impl Roam {
     fn finish(&mut self) {
         let far = [-1024., -1024.];
         self.hold("exit", far, 4);
+        memory::snapshot(&self.app, "exit");
         let stats = self.app.lifecycle.stats();
         println!("exit: {stats:?}");
         assert_eq!(stats.active_leases, 0);
@@ -235,6 +242,7 @@ impl Roam {
                 + 2,
         );
         let stats = self.app.lifecycle.stats();
+        memory::snapshot(&self.app, "grace");
         println!("end: {stats:?}");
         assert_eq!(
             (

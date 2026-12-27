@@ -23,10 +23,12 @@
 
 **Acceptance:** 相同输入下分段记录分配计数、峰值、组件列和表容量，采样与计时隔离。
 
-- [ ] 核查既有路线，保留基线的独立测试程序，运行常规功能测试。
-- [ ] 给测试程序增加可关闭的分配统计和驻点存储快照。
-- [ ] 运行 `cargo test --release --locked -p falx-runtime --test city_roam -- --include-ignored --test-threads=1 --nocapture`，检查驻点和释放断言。
-- [ ] Git checkpoint via `git-workflow` 仅提交测量工具。
+- [x] 核查既有路线，保留基线的独立测试程序，运行常规功能测试。
+- [x] 给测试程序增加可关闭的分配统计和驻点存储快照。
+- [x] 运行 `cargo test --release --locked -p falx-runtime --test city_roam -- --include-ignored --test-threads=1 --nocapture`，检查驻点和释放断言。
+- [x] Git checkpoint via `git-workflow` 仅提交测量工具。
+
+基线 56e1811 已运行，4 项通过。相机静止每帧 520 次、98,884 B，析构后本轮追踪分配净额为零。保留独立程序用于交替对照。
 
 ### Task 2: 统一组件和 World 系统的读写边界
 
