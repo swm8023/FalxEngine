@@ -25,7 +25,9 @@ use falx_runtime::{
         pbr::{PbrRenderer, PbrShaders},
         render_frame,
     },
+    rhi::gpu::Surface as _,
     wgpu_backend::{SurfaceTargetUnsafe, WgpuDevice, rwh},
+    window::{PresentMode, WindowCommand, WindowConfig, WindowMode},
 };
 use std::{
     collections::HashMap,
@@ -37,7 +39,7 @@ use std::{
         mpsc::{Receiver, Sender, TryRecvError, TrySendError, channel, sync_channel},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 include!(concat!(env!("OUT_DIR"), "/built_shaders.rs"));
@@ -146,9 +148,13 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
 
 struct Workers {
     size: Arc<AtomicU64>,
+    focused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    exit_requested: Arc<AtomicBool>,
     input_tx: Sender<InputEvent>,
     gpu_ev_tx: Sender<Vec<falx_runtime::residency::GpuResidencyEvent>>,
+    present_rx: Receiver<PresentMode>,
+    rhi_present_tx: Sender<(PresentMode, Vec<PresentMode>)>,
     frames: Receiver<(
         Frame,
         Vec<(AssetUid, ResourceKind)>,
@@ -160,12 +166,16 @@ struct Workers {
 }
 
 impl Workers {
-    fn start(mounted: MountedScene, activity: AndroidApp) -> Result<Self> {
+    fn start(mounted: MountedScene, window_cfg: WindowConfig, activity: AndroidApp) -> Result<Self> {
         let size = Arc::new(AtomicU64::new(0));
+        let focused = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
+        let exit_requested = Arc::new(AtomicBool::new(false));
         let (input_tx, input_rx) = channel::<InputEvent>();
         let (cmd_tx, cmd_rx) = channel::<StreamCommand>();
         let (gpu_ev_tx, gpu_ev_rx) = channel::<Vec<falx_runtime::residency::GpuResidencyEvent>>();
+        let (present_tx, present_rx) = channel::<PresentMode>();
+        let (rhi_present_tx, rhi_present_rx) = channel::<(PresentMode, Vec<PresentMode>)>();
         let (asset_tx, asset_rx) = sync_channel::<StreamMessage>(32);
         let (game_tx, game_rx) = sync_channel(1);
         let (frame_tx, frames) = sync_channel(1);
@@ -182,7 +192,9 @@ impl Workers {
 
         let entry = mounted.entry;
         let game_size = Arc::clone(&size);
+        let game_focused = Arc::clone(&focused);
         let game_stop = Arc::clone(&stop);
+        let game_exit = Arc::clone(&exit_requested);
         let game =
             thread::Builder::new()
                 .name("Falx Game".into())
@@ -190,12 +202,21 @@ impl Workers {
                     falx_runtime::profile_thread!("Falx Game");
                     let mut app = Application::default();
                     entry.start(&mut app, 1, 1)?;
-                    let origin = std::time::Instant::now();
+                    app.window_state_mut().mode = WindowMode::BorderlessFullscreen;
+                    let origin = Instant::now();
                     let mut frame_seq = 0_u64;
                     let mut failed = Vec::new();
+                    let mut max_fps = window_cfg.max_fps;
+                    let mut unfocused_fps = window_cfg.unfocused_fps;
+                    let mut next_deadline = Instant::now();
                     while !game_stop.load(Ordering::Acquire) {
                         while let Ok(events) = gpu_ev_rx.try_recv() {
                             app.apply_gpu_residency_events(events);
+                        }
+                        while let Ok((mode, supported)) = rhi_present_rx.try_recv() {
+                            let ws = app.window_state_mut();
+                            ws.present_mode = mode;
+                            ws.supported_present_modes = supported;
                         }
                         for _ in 0..16 {
                             match asset_rx.try_recv() {
@@ -223,6 +244,9 @@ impl Workers {
                             app.push_input_event(ev);
                         }
                         let dimensions = game_size.load(Ordering::Acquire);
+                        let is_focused = game_focused.load(Ordering::Acquire);
+                        app.window_state_mut().focused = is_focused;
+                        app.window_state_mut().minimized = dimensions == 0;
                         if dimensions != 0 {
                             app.resize((dimensions >> 32) as u32, dimensions as u32);
                             let dt = app.elapsed_seconds(origin.elapsed().as_secs_f64());
@@ -230,6 +254,35 @@ impl Workers {
                             frame_seq = frame_seq.wrapping_add(1);
                             app.set_frame_number(frame_id);
                             let extracted = app.game(dt)?;
+                            let mut should_exit = app
+                                .play_session()
+                                .is_some_and(|s| s.stop_requested());
+                            for cmd in app.take_window_commands() {
+                                match cmd {
+                                    WindowCommand::SetPresentMode { mode } => {
+                                        let _ = present_tx.send(mode);
+                                    }
+                                    WindowCommand::SetFrameRateLimit {
+                                        max_fps: next_max,
+                                        unfocused_fps: next_unfocused,
+                                    } => {
+                                        max_fps = next_max.min(1000);
+                                        unfocused_fps = next_unfocused.min(1000);
+                                        let ws = app.window_state_mut();
+                                        ws.max_fps = max_fps;
+                                        ws.unfocused_fps = unfocused_fps;
+                                    }
+                                    WindowCommand::RequestExit => {
+                                        should_exit = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if should_exit {
+                                game_exit.store(true, Ordering::Release);
+                                finish_activity(&activity);
+                                break;
+                            }
                             let ui_passes = app.take_ui_passes();
                             let (preuploads, evictions) = app.take_frame_gpu_ops();
                             let actions = app.drain_lifecycle_actions();
@@ -238,7 +291,7 @@ impl Workers {
                                     .send(actions)
                                     .map_err(|_| Error("asset worker disconnected".into()))?;
                             }
-                            if let Err(TrySendError::Disconnected(_)) = game_tx.try_send((
+                            let mut payload = (
                                 frame_id,
                                 extracted,
                                 ui_passes,
@@ -246,11 +299,40 @@ impl Workers {
                                 evictions,
                                 app.pipelines.clone(),
                                 app.targets.clone(),
-                            )) {
-                                break;
+                            );
+                            loop {
+                                match game_tx.try_send(payload) {
+                                    Ok(()) => break,
+                                    Err(TrySendError::Full(returned)) => {
+                                        if game_stop.load(Ordering::Acquire) {
+                                            return Ok(());
+                                        }
+                                        payload = returned;
+                                        thread::sleep(Duration::from_millis(1));
+                                    }
+                                    Err(TrySendError::Disconnected(_)) => return Ok(()),
+                                }
                             }
                         }
-                        thread::sleep(FRAME_TIME);
+                        let interval = if dimensions == 0 {
+                            Some(Duration::from_millis(50))
+                        } else {
+                            let fps = if is_focused { max_fps } else { unfocused_fps };
+                            (fps > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 1000))))
+                        };
+                        if let Some(interval) = interval {
+                            let now = Instant::now();
+                            if next_deadline + interval.saturating_mul(2) < now {
+                                next_deadline = now + interval;
+                            } else {
+                                next_deadline += interval;
+                            }
+                            if let Some(remaining) = next_deadline.checked_duration_since(now) {
+                                thread::sleep(remaining);
+                            }
+                        } else {
+                            next_deadline = Instant::now();
+                        }
                     }
                     Ok(())
                 })?;
@@ -290,9 +372,13 @@ impl Workers {
         };
         Ok(Self {
             size,
+            focused,
             stop,
+            exit_requested,
             input_tx,
             gpu_ev_tx,
+            present_rx,
+            rhi_present_tx,
             frames,
             asset_io,
             game,
@@ -302,6 +388,10 @@ impl Workers {
 
     fn push_input(&self, ev: InputEvent) {
         let _ = self.input_tx.send(ev);
+    }
+
+    fn set_focused(&self, focused: bool) {
+        self.focused.store(focused, Ordering::Release);
     }
 
     fn set_size(&self, size: [u32; 2]) {
@@ -334,7 +424,12 @@ struct Surface {
 }
 
 impl Surface {
-    fn new(window: NativeWindow, lighting_path: LightingPath) -> Result<Self> {
+    fn new(
+        window: NativeWindow,
+        lighting_path: LightingPath,
+        present_mode: PresentMode,
+        rhi_present_tx: &Sender<(PresentMode, Vec<PresentMode>)>,
+    ) -> Result<Self> {
         let target = SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(rwh::RawDisplayHandle::Android(
                 rwh::AndroidDisplayHandle::new(),
@@ -343,8 +438,17 @@ impl Surface {
                 window.ptr().cast(),
             )),
         };
-        let device = pollster::block_on(unsafe { WgpuDevice::vulkan(target) })?;
-        log::info!(target: "falx::rhi", "Android graphics adapter: {}", device.adapter_name());
+        let mut device = pollster::block_on(unsafe { WgpuDevice::vulkan(target) })?;
+        let supported = device.supported_present_modes();
+        let applied = device.set_present_mode(present_mode)?;
+        let _ = rhi_present_tx.send((applied, supported.clone()));
+        log::info!(
+            target: "falx::rhi",
+            "Android graphics adapter: {} (present={:?}, supported={:?})",
+            device.adapter_name(),
+            applied,
+            supported
+        );
         let mut pbr = PbrRenderer::default();
         pbr.set_lighting_path(lighting_path);
         log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
@@ -425,28 +529,36 @@ fn render_loop(
     workers: &Workers,
     library: &ShaderLibraryV2,
     lighting_path: LightingPath,
+    initial_present_mode: PresentMode,
     mut resumed: bool,
 ) -> Result<()> {
     let mut window_ready = app.native_window().is_some();
     let mut stopped = false;
     let mut surface: Option<Surface> = None;
+    let mut desired_present_mode = initial_present_mode;
     let mut dpi = if window_ready {
-        android_dpi(app, workers)
+        android_window_metrics(app, workers)
     } else {
         1.0
     };
-    while !stopped {
-        let timeout = (resumed && window_ready).then_some(FRAME_TIME);
+    let mut next_poll_timeout: Option<Duration> = Some(Duration::ZERO);
+    while !stopped && !workers.exit_requested.load(Ordering::Acquire) {
+        let timeout = if resumed && window_ready {
+            next_poll_timeout
+        } else {
+            None
+        };
         app.poll_events(timeout, |event| {
             if let PollEvent::Main(event) = event {
                 match event {
                     MainEvent::InitWindow { .. } => {
                         surface = None;
                         window_ready = true;
-                        dpi = android_dpi(app, workers);
+                        dpi = android_window_metrics(app, workers);
                     }
                     MainEvent::TerminateWindow { .. } => {
-                        workers.push_input(InputEvent::FocusLost);
+                        workers.set_focused(false);
+                        workers.push_input(InputEvent::WindowFocusChanged { focused: false });
                         workers.set_size([0, 0]);
                         window_ready = false;
                         surface = None;
@@ -456,40 +568,71 @@ fn render_loop(
                         log::info!(target: "falx::launcher", "Android Activity resumed");
                     }
                     MainEvent::Pause | MainEvent::Stop => {
-                        workers.push_input(InputEvent::FocusLost);
+                        workers.set_focused(false);
+                        workers.push_input(InputEvent::WindowFocusChanged { focused: false });
                         resumed = false;
                         workers.set_size([0, 0]);
                         surface = None;
                         log::info!(target: "falx::launcher", "Android Activity paused");
                     }
                     MainEvent::Destroy => stopped = true,
-                    MainEvent::LostFocus => workers.push_input(InputEvent::FocusLost),
-                    MainEvent::ConfigChanged { .. } => dpi = android_dpi(app, workers),
+                    MainEvent::GainedFocus => {
+                        workers.set_focused(true);
+                        workers.push_input(InputEvent::WindowFocusChanged { focused: true });
+                        if window_ready {
+                            dpi = android_window_metrics(app, workers);
+                        }
+                    }
+                    MainEvent::LostFocus => {
+                        workers.set_focused(false);
+                        workers.push_input(InputEvent::WindowFocusChanged { focused: false });
+                    }
+                    MainEvent::ConfigChanged { .. }
+                    | MainEvent::WindowResized { .. }
+                    | MainEvent::ContentRectChanged { .. } => {
+                        dpi = android_window_metrics(app, workers);
+                    }
                     MainEvent::InputAvailable => {
                         if let Ok(mut input) = app.input_events_iter() {
-                            while input.next(|ev| {
-                                forward_android_input(ev, workers, dpi);
-                                InputStatus::Handled
-                            }) {}
+                            while input.next(|ev| forward_android_input(ev, workers, dpi)) {}
                         }
                     }
                     _ => {}
                 }
             }
         });
-        if stopped || !resumed || !window_ready {
+        if stopped || workers.exit_requested.load(Ordering::Acquire) {
+            break;
+        }
+        if !resumed || !window_ready {
             while workers.frames.try_recv().is_ok() {}
+            next_poll_timeout = Some(Duration::ZERO);
             continue;
+        }
+        while let Ok(mode) = workers.present_rx.try_recv() {
+            desired_present_mode = mode;
+            if let Some(surface) = &mut surface {
+                let actual = surface.device.set_present_mode(mode)?;
+                let _ = workers
+                    .rhi_present_tx
+                    .send((actual, surface.device.supported_present_modes()));
+            }
         }
         if surface.is_none()
             && let Some(window) = app.native_window()
         {
-            surface = Some(Surface::new(window, lighting_path)?);
+            surface = Some(Surface::new(
+                window,
+                lighting_path,
+                desired_present_mode,
+                &workers.rhi_present_tx,
+            )?);
         }
         if let Some(surface) = &mut surface {
             let size = surface.size();
             workers.set_size(size);
             if size.contains(&0) {
+                next_poll_timeout = Some(Duration::from_millis(8));
                 continue;
             }
             if let Ok((frame, preuploads, evictions)) = workers.frames.try_recv() {
@@ -498,6 +641,9 @@ fn render_loop(
                 if !gpu_events.is_empty() {
                     let _ = workers.gpu_ev_tx.send(gpu_events);
                 }
+                next_poll_timeout = Some(Duration::ZERO);
+            } else {
+                next_poll_timeout = Some(Duration::from_millis(2));
             }
             surface.device.check()?;
         }
@@ -556,23 +702,64 @@ fn map_android_keycode(code: Keycode) -> Option<KeyCode> {
         Keycode::DpadRight => Some(KeyCode::ArrowRight),
         Keycode::DpadUp => Some(KeyCode::ArrowUp),
         Keycode::DpadDown => Some(KeyCode::ArrowDown),
+        Keycode::MoveHome => Some(KeyCode::Home),
+        Keycode::MoveEnd => Some(KeyCode::End),
+        Keycode::PageUp => Some(KeyCode::PageUp),
+        Keycode::PageDown => Some(KeyCode::PageDown),
+        Keycode::ShiftLeft => Some(KeyCode::ShiftLeft),
+        Keycode::ShiftRight => Some(KeyCode::ShiftRight),
+        Keycode::CtrlLeft => Some(KeyCode::ControlLeft),
+        Keycode::CtrlRight => Some(KeyCode::ControlRight),
+        Keycode::AltLeft => Some(KeyCode::AltLeft),
+        Keycode::AltRight => Some(KeyCode::AltRight),
+        Keycode::F1 => Some(KeyCode::F1),
+        Keycode::F2 => Some(KeyCode::F2),
+        Keycode::F3 => Some(KeyCode::F3),
+        Keycode::F4 => Some(KeyCode::F4),
+        Keycode::F5 => Some(KeyCode::F5),
+        Keycode::F6 => Some(KeyCode::F6),
+        Keycode::F7 => Some(KeyCode::F7),
+        Keycode::F8 => Some(KeyCode::F8),
+        Keycode::F9 => Some(KeyCode::F9),
+        Keycode::F10 => Some(KeyCode::F10),
+        Keycode::F11 => Some(KeyCode::F11),
+        Keycode::F12 => Some(KeyCode::F12),
         _ => None,
     }
 }
 
-fn android_dpi(app: &AndroidApp, workers: &Workers) -> f32 {
+fn android_window_metrics(app: &AndroidApp, workers: &Workers) -> f32 {
     let dpi = (app.config().density().unwrap_or(160) as f32 / 160.0).clamp(0.5, 4.0);
     if let Some(window) = app.native_window() {
+        let width = window.width().max(1);
+        let height = window.height().max(1);
         workers.push_input(InputEvent::ViewportResize {
-            width: window.width() as f32 / dpi,
-            height: window.height() as f32 / dpi,
+            width: width as f32 / dpi,
+            height: height as f32 / dpi,
             dpi_scale: dpi,
+        });
+        let content = app.content_rect();
+        let (top, right, bottom, left) = if content.right > content.left && content.bottom > content.top {
+            (
+                content.top.max(0) as f32 / dpi,
+                (width - content.right).max(0) as f32 / dpi,
+                (height - content.bottom).max(0) as f32 / dpi,
+                content.left.max(0) as f32 / dpi,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        workers.push_input(InputEvent::SafeAreaChanged {
+            top,
+            right,
+            bottom,
+            left,
         });
     }
     dpi
 }
 
-fn forward_android_input(ev: &AndroidInputEvent<'_>, workers: &Workers, dpi: f32) {
+fn forward_android_input(ev: &AndroidInputEvent<'_>, workers: &Workers, dpi: f32) -> InputStatus {
     match ev {
         AndroidInputEvent::MotionEvent(motion) => {
             let action = motion.action();
@@ -597,6 +784,7 @@ fn forward_android_input(ev: &AndroidInputEvent<'_>, workers: &Workers, dpi: f32
                     _ => {}
                 }
             }
+            InputStatus::Handled
         }
         AndroidInputEvent::KeyEvent(key_ev) => {
             if let Some(key) = map_android_keycode(key_ev.key_code()) {
@@ -605,10 +793,30 @@ fn forward_android_input(ev: &AndroidInputEvent<'_>, workers: &Workers, dpi: f32
                     KeyAction::Up => workers.push_input(InputEvent::KeyUp { key }),
                     _ => {}
                 }
+                InputStatus::Handled
+            } else {
+                // Leave system keys such as volume up/down to Android.
+                InputStatus::Unhandled
             }
         }
-        _ => {}
+        _ => InputStatus::Unhandled,
     }
+}
+
+fn finish_activity(app: &AndroidApp) {
+    use jni::{jni_sig, jni_str, objects::JObject, refs::Global};
+    let activity = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
+        if let Err(err) = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let raw = activity.activity_as_ptr() as jni::sys::jobject;
+            let obj = unsafe { env.as_cast_raw::<Global<JObject>>(&raw)? };
+            env.call_method(obj.as_ref(), jni_str!("finish"), jni_sig!("()V"), &[])?;
+            Ok(())
+        }) {
+            log::warn!(target: "falx::launcher", "activity finish: {err}");
+        }
+    }));
 }
 
 // Android's UI thread must be available while the entry scene downloads.
@@ -794,10 +1002,19 @@ fn run(app: &AndroidApp) -> Result<()> {
     let lighting_path = mounted
         .lighting_path
         .unwrap_or(mounted.entry.lighting_path());
+    let window_cfg = mounted.entry.window_config();
+    let initial_present_mode = window_cfg.present_mode;
     let mut mounted = mounted;
     let library = std::mem::take(&mut mounted.library);
-    let workers = Workers::start(mounted, app.clone())?;
-    let rendered = render_loop(app, &workers, &library, lighting_path, resumed);
+    let workers = Workers::start(mounted, window_cfg, app.clone())?;
+    let rendered = render_loop(
+        app,
+        &workers,
+        &library,
+        lighting_path,
+        initial_present_mode,
+        resumed,
+    );
     let finished = workers.finish();
     rendered.and(finished)
 }

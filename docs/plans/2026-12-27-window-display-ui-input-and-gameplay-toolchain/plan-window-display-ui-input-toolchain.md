@@ -124,11 +124,11 @@
 
 **Acceptance:** Generated `AndroidManifest.xml` configures cutout/immersive fullscreen; `android_launcher.rs` applies `BootManifest.window` `PresentMode`, eliminates `poll_events(Some(16ms))` render stalls, reports logical `SafeAreaChanged` insets and `GainedFocus`/`WindowResized`/`ContentRectChanged`, completes modifier/F-key mapping without swallowing Android volume keys, and handles `WindowCommand` (`SetPresentMode`, `SetFrameRateLimit`, `RequestExit`).
 
-- [ ] **Step 1:** Read `engine/tools/cli/android_build.rs` and `engine/launchers/android/android_launcher.rs` (lines 250-983) to verify manifest generation, event loop, and JNI/NDK APIs; add unit tests in `android_build.rs` asserting cutout/fullscreen manifest attributes.
-- [ ] **Step 2:** Run `cargo test --release --locked -p falx-cli android` to confirm RED failure on the new manifest check.
-- [ ] **Step 3:** Update `android_build.rs` manifest/theme generation for `shortEdges` cutout & fullscreen, and update `android_launcher.rs` for non-blocking `poll_events` pacing, `WindowConfig`/`WindowCommand` consumption (`PresentMode`, frame rate limit, `RequestExit`), logical safe-area insets from `content_rect` vs window bounds, `GainedFocus`/`WindowResized`/`ContentRectChanged`, full modifier/F-key mapping, and returning `InputStatus::Unhandled` for unhandled system keys (volume).
-- [ ] **Step 4:** Run `cargo test --release --locked -p falx-cli android` and `cargo check --target aarch64-linux-android -p falx-android --release --locked` (verifying zero compilation errors on Android ARM64 target).
-- [ ] **Step 5:** Git checkpoint via `git-workflow`; record commit hash + subject.
+- [x] **Step 1:** Read `engine/tools/cli/android_build.rs` and `engine/launchers/android/android_launcher.rs` (lines 250-983) to verify manifest generation, event loop, and JNI/NDK APIs; add unit tests in `android_build.rs` asserting cutout/fullscreen manifest attributes.
+- [x] **Step 2:** Run `cargo test --release --locked -p falx-cli android` to confirm RED failure on the new manifest check.
+- [x] **Step 3:** Update `android_build.rs` manifest/theme generation for `shortEdges` cutout & fullscreen, and update `android_launcher.rs` for non-blocking `poll_events` pacing, `WindowConfig`/`WindowCommand` consumption (`PresentMode`, frame rate limit, `RequestExit`), logical safe-area insets from `content_rect` vs window bounds, `GainedFocus`/`WindowResized`/`ContentRectChanged`, full modifier/F-key mapping, and returning `InputStatus::Unhandled` for unhandled system keys (volume).
+- [x] **Step 4:** Run `cargo test --release --locked -p falx-cli android` and `cargo check --target aarch64-linux-android -p falx-android --release --locked` (verifying zero compilation errors on Android ARM64 target).
+- [x] **Step 5:** Git checkpoint via `git-workflow`; record commit hash + subject.
 
 ---
 

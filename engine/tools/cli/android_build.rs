@@ -300,6 +300,27 @@ fn label_resource(name: &str) -> String {
     format!("<resources><string name=\"falx_app_name\">&quot;{label}&quot;</string></resources>")
 }
 
+fn styles_base_xml() -> &'static str {
+    r#"<resources>
+    <style name="FalxTheme" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+</resources>
+"#
+}
+
+fn styles_v28_xml() -> &'static str {
+    r#"<resources>
+    <style name="FalxTheme" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>
+"#
+}
+
 fn manifest(name: &str, network: bool) -> String {
     let id = app_id(name);
     let internet_perm = if network {
@@ -313,6 +334,7 @@ fn manifest(name: &str, network: bool) -> String {
     <uses-feature android:name="android.hardware.vulkan.version" android:version="4194304" android:required="true"/>
     <application android:label="@string/falx_app_name" android:hasCode="false" android:debuggable="true" android:extractNativeLibs="false">
         <activity android:name="android.app.NativeActivity" android:exported="true"
+            android:theme="@style/FalxTheme"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density">
             <meta-data android:name="android.app.lib_name" android:value="{LIB_NAME}"/>
             <intent-filter>
@@ -454,10 +476,13 @@ pub fn bundle_from_store(
     let resources = stage.join("res");
     let compiled_resources = stage.join("resources.zip");
     fs::create_dir_all(resources.join("values"))?;
+    fs::create_dir_all(resources.join("values-v28"))?;
     fs::write(
         resources.join("values/strings.xml"),
         label_resource(&manifest_info.name),
     )?;
+    fs::write(resources.join("values/styles.xml"), styles_base_xml())?;
+    fs::write(resources.join("values-v28/styles.xml"), styles_v28_xml())?;
     fs::write(
         &manifest_file,
         manifest(&manifest_info.name, opts.profiler || binding.is_some()),
@@ -569,5 +594,12 @@ mod tests {
         assert!(xml.contains("@string/falx_app_name"));
         assert_ne!(app_id(name), app_id("another scene"));
         assert!(xml.contains("android.app.NativeActivity"));
+        assert!(xml.contains("android:theme=\"@style/FalxTheme\""));
+        let base_styles = styles_base_xml();
+        assert!(base_styles.contains("FalxTheme"));
+        assert!(base_styles.contains("android:windowFullscreen"));
+        let v28_styles = styles_v28_xml();
+        assert!(v28_styles.contains("android:windowLayoutInDisplayCutoutMode"));
+        assert!(v28_styles.contains("shortEdges"));
     }
 }
