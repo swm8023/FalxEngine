@@ -249,6 +249,10 @@ override USE_TRANSMISSION: bool = false;
 @enum_keyword(None(0), PackedORM(1), SeparateMap(2))
 override AO_SOURCE: i32 = 0;
 
+/// 各向异性纹理过滤 | group: 贴图 | order: 6 | tip: 提升斜视地面和墙面时的贴图清晰度，增加纹理采样开销。自发光序列帧仍使用线性过滤。
+@keyword
+override USE_ANISOTROPIC_FILTER: bool = false;
+
 /// 启用基础色贴图 | group: 贴图 | order: 11
 @keyword
 @hidden
@@ -279,12 +283,22 @@ override USE_DETAIL_MAP: bool = false;
 @hidden
 override DOUBLE_SIDED: bool = false;
 
+// Shader 2.0 specializes this branch before emission. Keep one sample per map.
+fn sample_repeat_grad(tex: texture_2d<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    if (USE_ANISOTROPIC_FILTER) {
+        return textureSampleGrad(tex, sampler_aniso_repeat, uv, dx, dy);
+    } else {
+        return textureSampleGrad(tex, sampler_linear_repeat, uv, dx, dy);
+    }
+}
+
 fn sample_emissive_flipbook(uv: vec2<f32>, grid: vec2<f32>, frame: f32) -> vec3<f32> {
     let total = max(grid.x * grid.y, 1.0);
     let idx = frame % total;
     let cell = vec2<f32>(idx % grid.x, floor(idx / grid.x));
     let half_texel = 0.5 * grid / vec2<f32>(textureDimensions(emissive_map));
     let pos = cell + clamp(uv, half_texel, 1.0 - half_texel);
+    // A wider footprint could bleed across the atlas cell's half-texel inset.
     return textureSampleLevel(emissive_map, sampler_linear_repeat, pos / grid, 0.0).rgb;
 }
 
@@ -292,7 +306,11 @@ fn eval_alpha_clip(in_f: FragmentIn, mat: MaterialParams) -> f32 {
     var a = mat.base_color.a * in_f.color.a;
     if (USE_BASE_COLOR_MAP) {
         let uv = apply_uv_transform(in_f.uv0, mat.uv_transform);
-        a *= textureSample(base_color_map, sampler_linear_repeat, uv).a;
+        if (USE_ANISOTROPIC_FILTER) {
+            a *= textureSample(base_color_map, sampler_aniso_repeat, uv).a;
+        } else {
+            a *= textureSample(base_color_map, sampler_linear_repeat, uv).a;
+        }
     }
     return a - mat.alpha_cutoff + 0.5;
 }
@@ -308,7 +326,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
     // 1. Base Color + Alpha
     var base_rgba = mat.base_color * in_f.color;
     if (USE_BASE_COLOR_MAP) {
-        base_rgba *= textureSampleGrad(base_color_map, sampler_linear_repeat, uv, duv_dx, duv_dy);
+        base_rgba *= sample_repeat_grad(base_color_map, uv, duv_dx, duv_dy);
     }
     s.base_color = base_rgba.rgb;
     s.alpha = base_rgba.a;
@@ -319,7 +337,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
         n_ws = -n_ws;
     }
     if (USE_NORMAL_MAP) {
-        let ns = textureSampleGrad(normal_map, sampler_linear_repeat, uv, duv_dx, duv_dy).xyz;
+        let ns = sample_repeat_grad(normal_map, uv, duv_dx, duv_dy).xyz;
         n_ws = eval_normal_map(in_f, ns, mat.normal_scale, DOUBLE_SIDED);
     }
 
@@ -327,7 +345,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
     if (USE_DETAIL_MAP) {
         let tiling = max(mat.detail_params.x, 1.0);
         let d_uv = uv * tiling;
-        grain = textureSampleGrad(detail_map, sampler_linear_repeat, d_uv, duv_dx * tiling, duv_dy * tiling).rgb * 2.0
+        grain = sample_repeat_grad(detail_map, d_uv, duv_dx * tiling, duv_dy * tiling).rgb * 2.0
             - vec3<f32>(256.0 / 255.0);
         s.base_color = clamp(s.base_color * (1.0 + mat.detail_params.y * grain.z), vec3<f32>(0.0), vec3<f32>(1.0));
         n_ws = apply_detail_normal(in_f, n_ws, grain, mat.detail_params.z, DOUBLE_SIDED);
@@ -337,7 +355,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
     // 3. Metallic, Roughness, AO
     var mr = vec3<f32>(1.0);
     if (USE_MR_MAP) {
-        mr = textureSampleGrad(metallic_roughness_map, sampler_linear_repeat, uv, duv_dx, duv_dy).rgb;
+        mr = sample_repeat_grad(metallic_roughness_map, uv, duv_dx, duv_dy).rgb;
     }
     s.metallic = clamp(mat.metallic * mr.b, 0.0, 1.0);
     s.roughness = clamp(mat.roughness * mr.g + grain.z * mat.detail_params.w, 0.04, 1.0);
@@ -348,7 +366,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
     if (AO_SOURCE == 1) {
         occ = mr.r;
     } else if (AO_SOURCE == 2) {
-        occ = textureSampleGrad(occlusion_map, sampler_linear_repeat, uv, duv_dx, duv_dy).r;
+        occ = sample_repeat_grad(occlusion_map, uv, duv_dx, duv_dy).r;
     }
     s.ao = mix(1.0, occ, mat.occlusion_strength);
 
@@ -362,7 +380,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
             let c1 = sample_emissive_flipbook(uv, grid, floor(frame) + 1.0);
             em *= mix(c0, c1, fract(frame));
         } else {
-            em *= textureSampleGrad(emissive_map, sampler_linear_repeat, uv, duv_dx, duv_dy).rgb;
+            em *= sample_repeat_grad(emissive_map, uv, duv_dx, duv_dy).rgb;
         }
     }
     s.emissive = em;
