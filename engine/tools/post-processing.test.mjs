@@ -2,48 +2,11 @@
 // Exercise the shipped WGSL and reflection on small, controlled HDR inputs.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { loadFlxShd02 } from "./shader-test-utils.mjs";
 import { startTestEditor } from "./test-cli.mjs";
 import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { chromium } from "playwright";
-
-async function loadFlxShd02(filePath) {
-  const buf = await readFile(filePath);
-  assert.equal(buf.subarray(0, 8).toString("ascii"), "FLXSHD02", "expected FLXSHD02 binary shader library");
-  let o = 8;
-  const version = buf.readUInt32LE(o); o += 4;
-  assert.equal(version, 5, "expected FLXSHD02 version 5");
-  const blobCount = buf.readUInt32LE(o); o += 4;
-  const blobs = [];
-  for (let i = 0; i < blobCount; ++i) {
-    o += 32; // blake3 hash
-    const kind = buf.readUInt8(o); o += 1;
-    const len = buf.readUInt32LE(o); o += 4;
-    if (kind === 0) {
-      blobs.push({ kind: "wgsl", text: buf.subarray(o, o + len).toString("utf8") });
-      o += len;
-    } else if (kind === 1) {
-      blobs.push({ kind: "dxil", bytes: buf.subarray(o, o + len) });
-      o += len;
-    } else if (kind === 2) {
-      blobs.push({ kind: "spirv", bytes: buf.subarray(o, o + len * 4) });
-      o += len * 4;
-    } else {
-      throw new Error(`unknown FLXSHD02 blob kind ${kind}`);
-    }
-  }
-  const metaLen = buf.readUInt32LE(o); o += 4;
-  const shaders = JSON.parse(buf.subarray(o, o + metaLen).toString("utf8"));
-  const variants = shaders.flatMap(s => s.variants.map(v => ({ ...v, shaderName: s.name, shaderPath: s.path })));
-  const wgslOf = (variant, kind) => {
-    const st = variant.stages.find(s => s.kind === kind);
-    if (!st) return null;
-    const blob = blobs[st.blob_index];
-    assert.equal(blob?.kind, "wgsl", `expected WGSL blob for ${variant.role}/${kind}`);
-    return blob.text;
-  };
-  return { blobs, shaders, variants, wgslOf };
-}
 
 test("render settings keep one undo per drag and save the authored values during bypass", { timeout: 120000 }, async () => {
   await mkdir("build/verification", { recursive: true });
@@ -122,6 +85,8 @@ test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => 
       passes[short] = packPass(v);
     }
   }
+  assert.ok(passes.color?.fsCode && passes.color_filmic?.fsCode, "post_color requires both FILMIC variants");
+  assert.notEqual(passes.color.fsCode, passes.color_filmic.fsCode, "FILMIC must select distinct fragment WGSL");
   const snapshotVariant = library.variants.find(v => v.role === "opaque_snapshot");
   assert.ok(snapshotVariant, "opaque_snapshot variant must exist in FLXSHD02");
   passes.snapshot = packPass(snapshotVariant);
@@ -293,11 +258,18 @@ async function measure({ passes }) {
   const format = "rgba16float";
   const width = 64, height = 32;
   const moduleCache = new Map();
+  const colorFragments = new Map([
+    [passes.color.fsCode, "post_color FILMIC=false"],
+    [passes.color_filmic.fsCode, "post_color FILMIC=true"],
+  ]);
   async function getModule(code) {
     if (moduleCache.has(code)) return moduleCache.get(code);
     const mod = device.createShaderModule({ code });
-    const errors = (await mod.getCompilationInfo()).messages.filter(m => m.type === "error");
-    if (errors.length) throw Error(errors.map(m => m.message).join("\n"));
+    const colorVariant = colorFragments.get(code);
+    const issues = (await mod.getCompilationInfo()).messages.filter(m =>
+      m.type === "error" || (colorVariant && m.type === "warning" && /\b(code is unreachable|unreachable code)\b/i.test(m.message)));
+    if (issues.length) throw Error(issues.map(m =>
+      `${colorVariant ?? "WGSL"}:${m.lineNum}:${m.linePos} ${m.type}: ${m.message}`).join("\n"));
     moduleCache.set(code, mod);
     return mod;
   }
