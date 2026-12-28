@@ -482,6 +482,7 @@ fn screen_reflection(
     if (!found) {
         return miss;
     }
+    let coarse_edge = min(uv, vec2<f32>(1.0) - uv);
     for (var i = 0; i < 4; i++) {
         let mid = (low + high) * 0.5;
         let clip = origin + direction * mid;
@@ -499,7 +500,21 @@ fn screen_reflection(
     }
     let mv = textureLoad(reflection_velocity, vec2<i32>(uv * dimensions), 0);
     let old_uv = uv - mv.xy;
-    let edge = min(old_uv, vec2<f32>(1.0) - old_uv);
+    let old_edge = min(old_uv, vec2<f32>(1.0) - old_uv);
+    let hit_edge = min(uv, vec2<f32>(1.0) - uv);
+    let both = min(old_edge, hit_edge);
+    // A coarse endpoint can exit before the refined intersection. Use its
+    // margin only on an outward-moving axis inside the original fade band.
+    let outward = saturate((old_edge - hit_edge) * dimensions - vec2<f32>(1.0));
+    let inside_band = vec2<f32>(1.0) - smoothstep(vec2<f32>(0.0), vec2<f32>(0.048), hit_edge);
+    // Only the part swept beyond the coarse endpoint can use the
+    // midpoint of the projected segment. Weight it by the normalized
+    // slope of smoothstep, so confidence stays smooth near both ends.
+    let gap = both - min(both, coarse_edge);
+    let swept = min(gap, saturate(old_edge - hit_edge - gap));
+    let band_t = saturate(hit_edge * (1.0 / 0.048));
+    let midpoint = 2.0 * band_t * (vec2<f32>(1.0) - band_t);
+    let edge = both - outward * (gap * inside_band + swept * (midpoint - inside_band));
     if (mv.w < 0.5 || min(edge.x, edge.y) <= 0.0) {
         return miss;
     }
