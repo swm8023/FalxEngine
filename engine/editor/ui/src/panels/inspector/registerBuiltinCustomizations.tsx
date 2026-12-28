@@ -563,6 +563,10 @@ export function registerBuiltinCustomizations(): void {
     },
   });
 
+  customizationRegistry.registerCustomization("component", "falx.baked_light_occluder", {
+    fullWidthFields: ["half_extents", "feather_min", "feather_max"],
+  });
+
   // 2. Light: kind switch reset + directional angular diameter + coupled spot inner/outer cones
   customizationRegistry.registerCustomization("component", "falx.light", {
     headerBadge: (ctx) => LIGHT_KIND_LABELS[String(ctx.data.kind ?? "point")] ?? "Light",

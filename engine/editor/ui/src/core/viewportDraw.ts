@@ -1,4 +1,5 @@
-import type { SceneEntity } from "./types";
+import type { ComponentValue, SceneEntity } from "./types";
+import { bakedLightBounds } from "./bakedLightGuide";
 import {
   type Basis,
   type Point,
@@ -158,11 +159,40 @@ export function drawGrid(c: Ctx, s: Screen, view: number) {
   }
 }
 
-export function drawBounds(c: Ctx, s: Screen, m: Float32Array) {
+function boxEdges(c: Ctx, s: Screen, m: Float32Array, min: Vec, max: Vec) {
   const p = Array.from({ length: 8 }, (_, i) =>
-    worldPoint(m, [m[i & 1 ? 35 : 32], m[i & 2 ? 36 : 33], m[i & 4 ? 37 : 34]])
+    worldPoint(m, [i & 1 ? max[0] : min[0], i & 2 ? max[1] : min[1], i & 4 ? max[2] : min[2]])
   );
   for (let i = 0; i < 8; i++) for (const d of [1, 2, 4]) if (!(i & d)) segment(c, s, p[i], p[i | d]);
+}
+
+export function drawBounds(c: Ctx, s: Screen, m: Float32Array) {
+  boxEdges(c, s, m, tuple(m, 32), tuple(m, 35));
+}
+
+export function drawBakedLightGuide(c: Ctx, s: Screen, m: Float32Array, component: ComponentValue) {
+  const boxes = bakedLightBounds(component);
+  if (!boxes || !m.subarray(16, 32).every(Number.isFinite)) return;
+  const [x, y, z] = basisOf(m);
+  if (Math.abs(dot(x, cross(y, z))) <= 1e-10) return;
+  c.save();
+  c.shadowColor = "#000b";
+  c.shadowBlur = 2;
+  c.lineWidth = 1.5;
+  c.strokeStyle = "#ffca64";
+  c.setLineDash([]);
+  c.beginPath();
+  boxEdges(c, s, m, boxes.outer.min, boxes.outer.max);
+  c.stroke();
+  if (boxes.core) {
+    c.strokeStyle = "#85ecf5";
+    c.lineWidth = 1.25;
+    c.setLineDash([5, 4]);
+    c.beginPath();
+    boxEdges(c, s, m, boxes.core.min, boxes.core.max);
+    c.stroke();
+  }
+  c.restore();
 }
 
 function circle(center: Vec, x: Vec, y: Vec, radius: number) {

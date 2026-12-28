@@ -637,6 +637,18 @@
 .prop-vec-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .prop-vec-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .prop-vec-grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+/* Keep four decimal places and the metre suffix visible when the dock narrows. */
+[data-component-key="falx.baked_light_occluder"] .full-width .prop-vec-grid.cols-3 {
+  grid-template-columns: repeat(auto-fit, minmax(82px, 1fr));
+}
+[data-component-key="falx.baked_light_occluder"] .full-width .prop-vec-grid.cols-3 input {
+  padding-inline: 2px;
+}
+[data-component-key="falx.baked_light_occluder"] .full-width .prop-vec-grid.cols-3 .drag-num-unit {
+  padding: 0 3px 0 1px;
+}
+
 .prop-vec-wrap {
   display: flex;
   align-items: center;
