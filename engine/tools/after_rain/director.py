@@ -6,6 +6,8 @@ The IDs come from the assembler, so artists can rename or reorder objects.
 from pathlib import Path
 import tomllib
 
+from common import uid
+
 GAMEPLAY = Path(__file__).resolve().parents[3] / "examples/after-the-rain/gameplay"
 
 
@@ -47,6 +49,18 @@ def install(scene, ids):
                               cast_shadow=False, shadow_bias=.00065, baked_diffuse=0.))
         refs[key] = dict(entity=lamp["id"], component="falx.light")
     _bind(add("director", "Director"), director, **refs)
+
+    # The moving panel shades the floor behind the opening. Keep the box
+    # fixed in world space and only install it with the floor's shop-off bake.
+    floor = uid("mesh/shop_floor")
+    if "shop_door" in ids and any(
+            mesh.get("mesh") == floor and mesh.get("lightmap", {}).get("dual_state")
+            for node in scene if (mesh := node.get("mesh_renderer"))):
+        region = add("door_occluder", "Doorway • sky occlusion", position=[2.375, 0., .95],
+                     baked_light_occluder=dict(half_extents=[.375, .12, .77],
+                                              feather_min=[0., .055, .14], feather_max=[.45, .055, .14],
+                                              weight=0., lightmap_strength=.75, irradiance_strength=0., priority=0))
+        _bind(region, practical, cue="door_occluder")
 
     # The shop circuit includes shop_spill through the spokes and both sill spots.
     # Only the shop's *_glow meshes have a filament at StandardLit slot 0.

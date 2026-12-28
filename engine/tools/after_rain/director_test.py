@@ -52,6 +52,43 @@ def install(objects, ids):
 
 
 class Installation(unittest.TestCase):
+    def test_door_occluder_is_a_separate_unscaled_floor_region(self):
+        objects, ids = sample()
+        # Static receivers have no gameplay ID. The assembly may rename them.
+        objects.append(dict(id=188, name="Renamed floor", mesh_renderer=dict(
+            mesh=uid("mesh/shop_floor"), lightmap=dict(dual_state=True))))
+        rows = {r["id"]: r["components"] for r in install(objects, ids)}
+        self.assertEqual(ids["director"], 191)
+        self.assertEqual(ids["door_occluder"], 192)
+        region = rows[ids["door_occluder"]]
+        self.assertNotIn("parent", region["falx.hierarchy"])
+        self.assertEqual(region["falx.transform"], dict(
+            version=1, translation=[2.375, 0., .95], rotation=[0.] * 3, scale=[1.] * 3))
+        self.assertEqual(region["falx.baked_light_occluder"], dict(
+            version=1, half_extents=[.375, .12, .77], feather_min=[0., .055, .14],
+            feather_max=[.45, .055, .14], weight=0., lightmap_strength=.75,
+            irradiance_strength=0., priority=0))
+        binding, = region["falx.behaviors"]["bindings"]
+        door, = rows[ids["shop_door"]]["falx.behaviors"]["bindings"]
+        self.assertEqual(binding["behavior"], door["behavior"])
+        self.assertEqual(binding["overrides"], {"cue": "door_occluder"})
+        self.assertEqual(door["overrides"], {"cue": "door"})
+
+    def test_door_occlusion_requires_the_floor_alternate_and_a_hinge(self):
+        for mesh, lightmap, hinge in [
+            ("shop_floor", {}, True), ("shop_floor", {"dual_state": False}, True),
+            ("shop_wall", {"dual_state": True}, True), ("shop_floor", {"dual_state": True}, False),
+        ]:
+            with self.subTest(mesh=mesh, lightmap=lightmap, hinge=hinge):
+                objects, ids = sample()
+                if not hinge:
+                    ids.pop("shop_door")
+                objects.append(dict(id=68, name="shop_floor", mesh_renderer=dict(
+                    mesh=uid("mesh/" + mesh), lightmap=lightmap)))
+                rows = install(objects, ids)
+                self.assertNotIn("door_occluder", ids)
+                self.assertFalse(any("falx.baked_light_occluder" in row["components"] for row in rows))
+
     def test_alley_without_workshop_has_only_valid_references(self):
         objects, ids = sample()
         rows = install(objects[:1], {"camera": ids["camera"]})
