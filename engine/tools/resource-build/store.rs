@@ -26,6 +26,14 @@ pub trait WorkspaceStore: Send + Sync {
     fn file_len(&self, rel_path: &str) -> Result<u64>;
     fn read_file(&self, rel_path: &str) -> Result<Vec<u8>>;
     fn write_file_atomic(&self, rel_path: &str, bytes: &[u8]) -> Result<()>;
+    /// Content-addressed indices can be shared across independent map builds.
+    /// Avoid replacing a verified immutable file, including on a repair retry.
+    fn publish_immutable(&self, rel_path: &str, bytes: &[u8]) -> Result<()> {
+        if self.read_file(rel_path).is_ok_and(|old| old == bytes) {
+            return Ok(());
+        }
+        self.write_file_atomic(rel_path, bytes)
+    }
     fn remove_file(&self, rel_path: &str) -> Result<()>;
     /// Computes the 16-byte (32 hex char) SHA-256 prefix without requiring full in-memory storage.
     fn file_hash_prefix(&self, rel_path: &str) -> Result<String>;
@@ -220,9 +228,7 @@ impl WorkspaceStore for MemoryWorkspaceStore {
         let guard = self.files.lock().unwrap();
         let mut out: Vec<String> = guard
             .keys()
-            .filter(|rel| {
-                !rel.starts_with(".falx/cache/") && !rel.starts_with(".falx/thumbnails/")
-            })
+            .filter(|rel| !rel.starts_with(".falx/cache/") && !rel.starts_with(".falx/thumbnails/"))
             .cloned()
             .collect();
         out.sort();

@@ -82,18 +82,64 @@ pub(super) fn collect_input_ticks(
 /// Keeping the open lower / closed upper bounds preserves ties exactly, even
 /// with overlapping preload and hysteresis bands or nonuniform tier spacing.
 #[derive(Component, Default)]
-pub(crate) struct LodWindow {
+pub struct LodWindow {
     lower: f32,
     upper: f32,
     force_entry: bool,
-    pub visible: bool,
+    outside: bool,
+    pub(super) prefetch: Option<u8>,
+    pub(super) visible: bool,
     // Effective demand after activity and visibility gating. An input edit,
     // removal, view or layer change always refreshes this before use.
-    pub demand: Option<AssetLoadMode>,
+    pub(super) demand: Option<AssetLoadMode>,
 }
 
 impl LodWindow {
-    pub fn record(&mut self, node: &LodCutNode, d: f32, force_entry: bool, visible: bool) {
+    /// Adjacent tier requested for warming, separate from the bound and target tiers.
+    pub fn prefetch(&self) -> Option<u8> {
+        self.prefetch
+    }
+
+    pub(super) fn hit(&self, value: f32, outside: bool, force: bool) -> bool {
+        self.outside == outside && self.contains(value, force)
+    }
+
+    /// Compare the unscaled range gate separately. Folding it into a rounded
+    /// scaled boundary can alias the first out-of-range sample with the last
+    /// in-range one.
+    pub(super) fn record_rule(
+        &mut self,
+        rule: &rules::LodRule,
+        value: f32,
+        outside: bool,
+        force: bool,
+        proxy: bool,
+    ) {
+        self.outside = outside;
+        self.force_entry = force;
+        self.lower = f32::NEG_INFINITY;
+        self.upper = f32::INFINITY;
+        if proxy || rule.metric != LodMetric::Distance || value.is_nan() {
+            self.lower = f32::INFINITY;
+            return;
+        }
+        for b in rule.bands.iter() {
+            for t in [b.enter, b.exit, b.preload] {
+                self.bound(value, t);
+            }
+        }
+    }
+
+    #[inline]
+    fn bound(&mut self, d: f32, t: f32) {
+        if d <= t {
+            self.upper = self.upper.min(t);
+        } else {
+            self.lower = self.lower.max(t);
+        }
+    }
+
+    pub(super) fn record(&mut self, node: &LodCutNode, d: f32, force_entry: bool, visible: bool) {
         self.visible = visible;
         self.force_entry = force_entry;
         self.lower = f32::NEG_INFINITY;
@@ -102,22 +148,15 @@ impl LodWindow {
             self.lower = f32::INFINITY;
             return;
         }
-        let mut bound = |t: f32| {
-            if d <= t {
-                self.upper = self.upper.min(t);
-            } else {
-                self.lower = self.lower.max(t);
-            }
-        };
-        bound(node.max_range);
+        self.bound(d, node.max_range);
         for tier in node.tiers.iter() {
-            bound(tier.enter_threshold);
-            bound(tier.exit_threshold);
-            bound(tier.enter_threshold + tier.preload_margin);
+            self.bound(d, tier.enter_threshold);
+            self.bound(d, tier.exit_threshold);
+            self.bound(d, tier.enter_threshold + tier.preload_margin);
         }
     }
 
-    pub fn contains(&self, d: f32, force_entry: bool) -> bool {
+    pub(super) fn contains(&self, d: f32, force_entry: bool) -> bool {
         self.force_entry == force_entry && self.lower < d && d <= self.upper
     }
 }

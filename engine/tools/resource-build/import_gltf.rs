@@ -323,11 +323,11 @@ pub fn import_gltf(
                 for idx in &indices {
                     all_indices.push(base_vertex + *idx);
                 }
-                let mat_slot = prim["material"].as_u64().map(|v| v as usize);
-                ensure(
-                    mat_slot.is_none_or(|m| m < materials.len()),
-                    "material index out of range",
-                )?;
+                let mat_slot = prim.get("material").map(|v| {
+                    v.as_u64().and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n < materials.len())
+                        .ok_or_else(|| Error(format!("{source_path}: mesh {mi} primitives[{pi}].material index out of range")))
+                }).transpose()?;
                 material_slots.push(mat_slot);
                 let mut bindings = BTreeMap::new();
                 for binding in prim["extensions"]["KHR_materials_variants"]["mappings"]
@@ -354,11 +354,21 @@ pub fn import_gltf(
                 variant_slots.push(bindings);
                 // The same explicit id can be used in separately authored LOD files.
                 // A missing id is assigned from the source material's stable metadata UID at cook.
-                let slot_id = prim["extras"]["falx_slot"]
-                    .as_str()
-                    .or_else(|| json["materials"][mat_slot?]["extras"]["falx_slot"].as_str())
-                    .unwrap_or_default()
-                    .to_owned();
+                let slot_id = match prim["extras"]
+                    .get("falx_slot")
+                    .or_else(|| json["materials"][mat_slot?]["extras"].get("falx_slot"))
+                {
+                    None => String::new(),
+                    Some(Value::String(id)) if !id.trim().is_empty() && id.len() <= 256 => {
+                        id.clone()
+                    }
+                    Some(value) if value.is_u64() => value.to_string(),
+                    _ => {
+                        return Err(Error(format!(
+                            "{source_path}: mesh {mi} primitives[{pi}].extras.falx_slot must be a nonempty string (<=256 bytes) or unsigned integer"
+                        )));
+                    }
+                };
                 submeshes.push(SubMesh {
                     slot_id,
                     name: format!("slot_{pi}"),
@@ -1586,6 +1596,119 @@ pub fn build_sample_glb(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tower_old_scene_and_new_model_toml_roundtrip() {
+        use crate::project::SceneToml;
+        use falx_runtime::scene::components::{MeshDefinition, MeshRendererSpec};
+        let uid = |s: &str| AssetUid::deterministic("tower", s);
+        let geometry = ["G0", "G1", "G2", "G3"].map(uid);
+        let [g0, g1, g2, g3] = geometry;
+        let source = format!(
+            r#"
+format="falx.ecs"
+version=1
+kind="scene"
+name="Tower"
+uid="{}"
+next_id=43
+[[entities]]
+id=42
+[entities.components]
+"falx.name"={{value="Tower"}}
+"falx.transform"={{}}
+"falx.hierarchy"={{order=0}}
+"falx.lod"={{lod_range=300,levels=[{{mesh="{g0}",threshold=30,materials=["","",""]}},{{mesh="{g1}",threshold=80,materials=["",""]}},{{mesh="{g2}",threshold=160,materials=[""]}},{{mesh="{g3}",threshold=300,materials=[""]}}]}}
+"#,
+            uid("scene")
+        );
+        let mut scene = SceneToml::parse("tower.scene.toml", source.as_bytes()).unwrap();
+        let mut infos = BTreeMap::new();
+        for (id, slots) in geometry.into_iter().zip(["10 20 10", "20 10", "10", "10"]) {
+            let mut mesh = builtin_plane_mesh();
+            let range = mesh.submeshes[0].clone();
+            mesh.submeshes = slots
+                .split_whitespace()
+                .map(|slot| SubMesh {
+                    slot_id: slot.into(),
+                    default_material: Some(uid(if slot == "10" {
+                        "stone"
+                    } else if id == g1 {
+                        "frost"
+                    } else {
+                        "glass"
+                    })),
+                    ..range.clone()
+                })
+                .collect();
+            infos.insert(id, mesh.geometry_info());
+        }
+        let read = |s: &SceneToml| {
+            MeshDefinition::from_record("tower.scene.toml", &s.entities[0], |id| infos.get(&id))
+                .unwrap()
+        };
+        let (mut model, mut renderer) = read(&scene);
+        let bytes = scene.to_toml_bytes().unwrap();
+        let old = SceneToml::parse("old.scene.toml", &bytes).unwrap();
+        assert_eq!(old.to_toml_bytes().unwrap(), bytes);
+        assert_eq!(read(&old), (model.clone(), renderer.clone()));
+        renderer = model.logical_renderer("tower.scene.toml",42,&renderer,uid("tower")).unwrap();
+        model.uid = uid("tower");
+        renderer.set_material("10", None, Some(uid("red")));
+        scene.entities[0].put(renderer.clone());
+        let saved = scene.to_toml_bytes().unwrap();
+        let reopened = SceneToml::parse("new.scene.toml", &saved).unwrap();
+        assert_eq!(reopened.to_toml_bytes().unwrap(), saved);
+        let current = reopened.entities[0].require::<MeshRendererSpec>().unwrap();
+        let text = toml::to_string(&model).unwrap();
+        let loaded: MeshDefinition = toml::from_str(&text).unwrap();
+        assert_eq!(loaded, model);
+        assert_eq!(current, renderer);
+        for i in 0..4 {
+            assert_eq!(
+                loaded.resolve(i, &current, &[]).unwrap(),
+                model.resolve(i, &renderer, &[]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn tower_reimport_preserves_explicit_slots() {
+        let glb = build_sample_glb(&[("tower", &builtin_plane_mesh(), None)], &[], None);
+        let (mut doc, bin) = parse_glb(&glb).unwrap();
+        doc["buffers"][0]["uri"] = json!("tower.bin");
+        let mut stone = doc["meshes"][0]["primitives"][0].clone();
+        stone["extras"] = json!({"falx_slot":10});
+        let mut glass = stone.clone();
+        glass["extras"]["falx_slot"] = json!("20");
+        let read = |value: &Value| {
+            import_gltf(
+                "tower.gltf",
+                &serde_json::to_vec(value).unwrap(),
+                1.,
+                false,
+                &|_| bin.clone(),
+            )
+        };
+        for (prims, expected) in [
+            (json!([stone, glass, stone]), vec!["10", "20", "10"]),
+            (json!([glass, stone]), vec!["20", "10"]),
+            (json!([stone]), vec!["10"]),
+        ] {
+            doc["meshes"][0]["primitives"] = prims;
+            let src = read(&doc).unwrap();
+            let mesh = MeshAsset::decode(&src.meshes[0].mesh.encode().unwrap()).unwrap();
+            assert_eq!(
+                mesh.submeshes
+                    .iter()
+                    .map(|s| s.slot_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        doc["meshes"][0]["primitives"][0]["extras"]["falx_slot"] = json!(-1);
+        assert!(read(&doc).unwrap_err().0.contains("falx_slot"));
+    }
 
     #[test]
     fn preview_spheres_have_outward_winding_for_single_sided_materials() {

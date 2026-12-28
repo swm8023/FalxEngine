@@ -75,14 +75,14 @@ pub type SlotId = String;
 
 /// Shared table entry in the cooked file. Decoding also projects the entry
 /// onto each range for direct use by existing draw and thumbnail code.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaterialSlot {
     pub id: SlotId,
     pub display_name: String,
     pub default_material: Option<AssetUid>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialOverride {
     pub slot: SlotId,
@@ -93,14 +93,18 @@ pub struct MaterialOverride {
 
 impl MaterialOverride {
     pub fn resolve(overrides: &[Self], slot: &str, lod: u8) -> Option<AssetUid> {
+        Self::assignment(overrides, slot, lod).map(|item| item.material)
+    }
+
+    pub fn assignment<'a>(overrides: &'a [Self], slot: &str, lod: u8) -> Option<&'a Self> {
         let mut shared = None;
         for entry in overrides {
             if entry.slot != slot || entry.material.is_nil() {
                 continue;
             }
             match entry.lod {
-                Some(tier) if tier == lod => return Some(entry.material),
-                None => shared = Some(entry.material),
+                Some(tier) if tier == lod => return Some(entry),
+                None => shared = Some(entry),
                 _ => {}
             }
         }
@@ -130,7 +134,31 @@ pub struct MeshAsset {
     pub aabb_max: [f32; 3],
 }
 
+/// Import-time projection in draw order. Does not retain vertices, indices or skin data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeometryInfo {
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+    pub ranges: Vec<MaterialSlot>,
+}
+
 impl MeshAsset {
+    pub fn geometry_info(&self) -> GeometryInfo {
+        GeometryInfo {
+            aabb_min: self.aabb_min,
+            aabb_max: self.aabb_max,
+            ranges: self
+                .submeshes
+                .iter()
+                .map(|s| MaterialSlot {
+                    id: s.slot_id.clone(),
+                    display_name: s.name.clone(),
+                    default_material: s.default_material.filter(|uid| !uid.is_nil()),
+                })
+                .collect(),
+        }
+    }
+
     pub fn material_slots(&self) -> Vec<MaterialSlot> {
         let mut seen = BTreeSet::new();
         self.submeshes

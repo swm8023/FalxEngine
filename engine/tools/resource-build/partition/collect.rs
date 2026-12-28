@@ -36,7 +36,7 @@ pub struct CollectedUnit {
     pub inherited_layers: BTreeSet<String>,
 }
 
-fn compose_transform(parent: Transform, local: Transform) -> Transform {
+pub(super) fn compose_transform(parent: Transform, local: Transform) -> Transform {
     if parent == Transform::default() {
         return local;
     }
@@ -55,7 +55,7 @@ fn compose_transform(parent: Transform, local: Transform) -> Transform {
     }
 }
 
-fn pose_to_transform(pose: &Pose) -> Transform {
+pub(super) fn pose_to_transform(pose: &Pose) -> Transform {
     Transform {
         translation: pose.translation,
         rotation: pose.rotation,
@@ -63,7 +63,11 @@ fn pose_to_transform(pose: &Pose) -> Transform {
     }
 }
 
-fn transform_aabb(offset: Transform, min: [f32; 3], max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+pub(super) fn transform_aabb(
+    offset: Transform,
+    min: [f32; 3],
+    max: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
     if offset == Transform::default() {
         return (min, max);
     }
@@ -171,7 +175,6 @@ fn collect_intact_subtree(
 }
 
 struct CollectContext {
-    next_manual_box_id: u32,
     out: Vec<CollectedUnit>,
 }
 
@@ -183,14 +186,12 @@ impl CollectContext {
         incoming_layers: &BTreeSet<String>,
         world_offset: Transform,
     ) -> Result<()> {
-        let play_doc = doc.for_play()?;
-
-        let mut by_id: HashMap<u32, Record> = HashMap::with_capacity(play_doc.entities.len());
+        let mut by_id: HashMap<u32, Record> = HashMap::with_capacity(doc.entities.len());
         let mut children: HashMap<Option<u32>, Vec<u32>> = HashMap::new();
-        for rec in play_doc.entities {
+        for rec in &doc.entities {
             let h = rec.require::<Hierarchy>()?;
             children.entry(h.parent).or_default().push(rec.id);
-            by_id.insert(rec.id, rec);
+            by_id.insert(rec.id, rec.clone());
         }
 
         let roots = children.get(&None).cloned().unwrap_or_default();
@@ -258,8 +259,7 @@ impl CollectContext {
                     always_loaded: sb.always_loaded,
                 },
                 SectionBoxMode::Manual => {
-                    let box_id = self.next_manual_box_id;
-                    self.next_manual_box_id = self.next_manual_box_id.saturating_add(1);
+                    let box_id = node_id;
                     let label = rec
                         .read::<DisplayName>()?
                         .map(|n| n.value)
@@ -377,10 +377,11 @@ impl CollectContext {
 
 /// Unannotated roots use automatic bucketing unless marked AlwaysResident.
 pub fn collect_partition_units(doc: &Document) -> Result<Vec<CollectedUnit>> {
-    let mut ctx = CollectContext {
-        next_manual_box_id: 1,
-        out: Vec::new(),
-    };
+    collect_normalized(&doc.for_play()?)
+}
+
+pub(super) fn collect_normalized(doc: &Document) -> Result<Vec<CollectedUnit>> {
+    let mut ctx = CollectContext { out: Vec::new() };
     let empty_layers = BTreeSet::new();
     ctx.walk_document(
         doc,

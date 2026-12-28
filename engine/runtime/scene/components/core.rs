@@ -201,7 +201,7 @@ pub struct HitTest {
 
 /// A tier normally serializes as a single UID. Legacy positional assignments
 /// stay paired with the geometry that authored them, including empty slots.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LodMeshRef {
     Mesh(AssetUid),
@@ -300,6 +300,19 @@ pub struct MeshRendererSpec {
 }
 
 impl MeshRendererSpec {
+    /// Removing the assignment restores inheritance at this layer only.
+    pub fn set_material(&mut self, slot: &str, lod: Option<u8>, material: Option<AssetUid>) {
+        self.material_overrides
+            .retain(|item| item.slot != slot || item.lod != lod);
+        if let Some(material) = material {
+            self.material_overrides.push(MaterialOverride {
+                slot: slot.into(),
+                material,
+                lod,
+            });
+        }
+    }
+
     pub fn mesh_for_lod(&self, lod: usize) -> Option<AssetUid> {
         let mesh = lod
             .checked_sub(1)

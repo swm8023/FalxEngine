@@ -1,5 +1,6 @@
 mod compression;
 mod documents;
+mod map_cache;
 
 use crate::{Result, export, mesh_thumbnail, project_assets};
 use falx_build::{
@@ -50,6 +51,7 @@ struct CookedBytes {
 }
 
 struct ProjectState {
+    manifest_owners: BTreeMap<AssetUid, AssetUid>,
     revision: String,
     versions: BTreeMap<AssetUid, String>,
     manifest: ProjectManifest,
@@ -65,6 +67,7 @@ struct ProjectState {
 /// - Strict isolation forbidding direct HTTP reads of raw `/assets/*` source binaries
 /// - Full `/api/*` editing, inspection, import, shader compile, export & archive endpoints
 pub struct ProjectServer {
+    maps: map_cache::Cache,
     workspace_root: PathBuf,
     project_root: PathBuf,
     store: DiskWorkspaceStore,
@@ -127,6 +130,7 @@ impl ProjectServer {
         let project_root = store.root().to_owned();
         let state = Self::load_state(&store, !read_only)?;
         let mut server = Self {
+            maps: map_cache::Cache::default(),
             workspace_root,
             project_root,
             store,
@@ -218,6 +222,7 @@ impl ProjectServer {
             store.read_file("cameras.json").ok(),
         ))?));
         Ok(ProjectState {
+            manifest_owners: ProjectState::map_owners(&registry),
             revision,
             versions,
             manifest,
@@ -789,6 +794,10 @@ impl ProjectServer {
                     Err(e) => HttpResponse::text(500, e.to_string()),
                 }
             }
+            ("POST", "/api/project/map") => self.api_map(&req.body),
+            ("GET" | "HEAD", path) if path.starts_with("/api/project/map/") => {
+                self.api_map_object(req, &path["/api/project/map/".len()..])
+            }
             ("GET", "/api/project/bootstrap") => self.api_bootstrap(),
             ("GET", "/api/project/analyze") => self.api_analyze(req.query.as_deref()),
             ("GET", "/api/project/document") => self.api_document(req.query.as_deref()),
@@ -882,65 +891,6 @@ impl ProjectServer {
                 HttpResponse::text(404, "API endpoint not found")
             }
         }
-    }
-
-    fn try_cook_partition_asset(
-        &self,
-        platform: CookPlatform,
-        uid: AssetUid,
-    ) -> std::result::Result<Option<CookedBytes>, String> {
-        let (registry, settings) = {
-            let guard = self.state.read().unwrap();
-            (guard.registry.clone(), guard.settings.clone())
-        };
-        let scenes: Vec<_> = registry
-            .records
-            .values()
-            .filter(|r| r.kind == ResourceKind::Scene && !r.is_builtin)
-            .cloned()
-            .collect();
-        for rec in scenes {
-            let Ok(src_bytes) = self.store.read_file(&rec.source_file) else {
-                continue;
-            };
-            let Ok(scene_toml) =
-                falx_build::project::SceneToml::parse(&rec.source_file, &src_bytes)
-            else {
-                continue;
-            };
-            let part = match falx_build::partition::partition_scene_document(
-                &scene_toml.0,
-                &registry,
-                &|p| self.store.read_file(p),
-            ) {
-                Ok(Some(p)) => p,
-                Ok(None) => continue,
-                Err(e) => return Err(e.0),
-            };
-            let mut matched = if uid == part.manifest_uid {
-                let mut m = part.manifest;
-                m.lighting_path = settings.lighting_path;
-                m.post_process = settings.post_process;
-                Some(CookedAsset::WorldManifest(m))
-            } else if uid == part.manifest.persistent_section {
-                Some(CookedAsset::Section(part.persistent_section))
-            } else {
-                part.sections
-                    .get(&uid)
-                    .cloned()
-                    .map(CookedAsset::Section)
-            };
-            if let Some(asset) = matched.as_mut() {
-                falx_build::cook::resolve_bindings(asset, &registry, &|p| self.store.read_file(p))
-                    .map_err(|e| e.0)?;
-                let bytes = encode_fcook_storage(asset).map_err(|e| e.0)?;
-                let rel = cooked_cache_rel_path(platform, uid);
-                let _ = self.store.write_file_atomic(&rel, &bytes);
-                let etag = format!("\"{}\"", hex_encode(&sha256(&bytes)));
-                return Ok(Some(CookedBytes { bytes, etag }));
-            }
-        }
-        Ok(None)
     }
 
     fn api_analyze(&self, query: Option<&str>) -> HttpResponse {
@@ -2660,7 +2610,7 @@ mod tests {
         encode_png_rgba8(&pixels, w, h).unwrap()
     }
 
-    fn create_temp_project(name: &str) -> PathBuf {
+    pub(super) fn create_temp_project(name: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -2690,7 +2640,7 @@ mod tests {
         dir
     }
 
-    fn http_req(addr: std::net::SocketAddr, raw: &str) -> (String, Vec<u8>) {
+    pub(super) fn http_req(addr: std::net::SocketAddr, raw: &str) -> (String, Vec<u8>) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(raw.as_bytes()).unwrap();
         let _ = s.shutdown(std::net::Shutdown::Write);

@@ -1,0 +1,289 @@
+use super::*;
+use falx_build::project::Source;
+use falx_runtime::fileloader::world_format::cell_codec::MapEntry;
+use falx_runtime::{
+    fileloader::{ecs_asset::Document, uid::builtin_uids, world_format::WorldPartitionSettings},
+    scene::components::{DisplayName, Hierarchy, MeshRendererSpec, Pose},
+};
+use serde_json::json;
+use std::fs;
+
+fn row(id: u32, x: f32) -> Record {
+    let mut r = Record::new(id);
+    r.put(DisplayName {
+        value: format!("house{id}"),
+    });
+    r.put(Hierarchy {
+        parent: None,
+        order: id,
+    });
+    r.put(Pose {
+        translation: [x, 0., 0.],
+        rotation: [0.; 3],
+        scale: [1.; 3],
+    });
+    r.put(
+        serde_json::from_value::<MeshRendererSpec>(
+            json!({"mesh":builtin_uids::cube_mesh(),"materials":[""]}),
+        )
+        .unwrap(),
+    );
+    r
+}
+
+fn request(
+    server: &ProjectServer,
+    method: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> HttpResponse {
+    let req = HttpRequest {
+        method: method.into(),
+        path: path.into(),
+        target: path.into(),
+        query: None,
+        headers: HashMap::new(),
+        body: serde_json::to_vec(&body).unwrap(),
+    };
+    let RouteResult::Handled(response) = server.route(req) else {
+        panic!("missing {path}")
+    };
+    response
+}
+fn open(server: &ProjectServer, purpose: Purpose, delta: Vec<Record>) -> serde_json::Value {
+    let state = server.state.read().unwrap();
+    let body = json!({"project_id":crate::native_project::project_id(server.project_root()),"revision":state.revision,"map":state.startup_scene(),"platform":"pc","purpose":purpose,"upsert":delta});
+    drop(state);
+    let response = request(server, "POST", "/api/project/map", body);
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    serde_json::from_slice(&response.body).unwrap()
+}
+fn fetch(server: &ProjectServer, v: &serde_json::Value, id: AssetUid) -> Vec<u8> {
+    let path = format!("/api/project/map/{}/{id}", v["version"].as_str().unwrap());
+    let resp = request(server, "GET", &path, json!(null));
+    assert_eq!(
+        resp.status,
+        200,
+        "{path}: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+    assert!(
+        resp.headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store")
+    );
+    resp.body
+}
+
+#[test]
+fn map_versions_isolate_play_incremental_and_repair() {
+    let dir = super::super::tests::create_temp_project("map-cache");
+    let server = Arc::new(ProjectServer::open(dir.clone(), dir.clone(), false).unwrap());
+    let (map, path) = {
+        let state = server.state.read().unwrap();
+        let id = state.startup_scene();
+        (id, state.registry.get(id).unwrap().source_file.clone())
+    };
+    let mut source = Source::<false>(Document::new("scene", map, "Map".into()));
+    source.next_id = 10;
+    source.world_partition = Some(WorldPartitionSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    source.entities = vec![row(1, 1.), row(2, 20.), row(3, 200.), row(4, 500.)];
+    let save = |src: &Source<false>| {
+        server
+            .store
+            .write_file_atomic(&path, &src.to_toml_bytes().unwrap())
+            .unwrap();
+        assert_eq!(server.api_rescan().status, 200);
+    };
+    save(&source);
+    let manifest = world_manifest_uid_for_scene(map);
+    let read = |v: &serde_json::Value| MapEntry::decode(&fetch(&server, v, manifest)).unwrap();
+    let cold = open(&server, Purpose::Edit, vec![]);
+    assert_eq!(cold["encoded"], 4);
+    let old = read(&cold);
+    network_pair(&server, &cold, manifest);
+    assert_eq!(old.manifest.sections.len(), 3);
+    let warm = open(&server, Purpose::Edit, vec![]);
+    assert_eq!(warm["version"], cold["version"]);
+    assert_eq!(warm["hit"], true);
+    let reopened = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
+    assert_eq!(open(&reopened, Purpose::Edit, vec![])["hit"], true);
+    source.entities[0] = row(1, 4.);
+    save(&source);
+    let local = open(&server, Purpose::Edit, vec![]);
+    assert_eq!(local["encoded"], 1);
+    source.entities[0] = row(1, 220.);
+    save(&source);
+    let moved = open(&server, Purpose::Edit, vec![]);
+    assert_eq!(moved["encoded"], 2);
+    let moved_entry = read(&moved);
+    assert_eq!(
+        old.hashes
+            .iter()
+            .filter(|(id, hash)| moved_entry.hashes.get(id) != Some(*hash))
+            .count(),
+        3
+    );
+    source
+        .world_partition
+        .as_mut()
+        .unwrap()
+        .default_entity_range = 200.;
+    save(&source);
+    let global = open(&server, Purpose::Edit, vec![]);
+    assert_eq!(global["encoded"], 3);
+    let before = server.store.read_file(&path).unwrap();
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| open(&server, Purpose::Play, vec![row(1, 11.)]));
+        let b = s.spawn(|| open(&server, Purpose::Play, vec![row(1, 23.)]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(a["version"], b["version"]);
+    for (play, x) in [(&a, 11.), (&b, 23.)] {
+        let entry = read(play);
+        let uid = entry
+            .manifest
+            .sections
+            .iter()
+            .find(|s| s.cell_coord[0] == 0)
+            .unwrap()
+            .section_uid;
+        let decoded = entry.decode_cell(uid, &fetch(&server, play, uid)).unwrap();
+        assert_eq!(decoded.models.len(), 1);
+        let record = decoded.cell.entities.iter().find(|r| r.id == 1).unwrap();
+        assert_eq!(record.require::<Pose>().unwrap().translation[0], x);
+    }
+    assert_eq!(server.store.read_file(&path).unwrap(), before);
+    assert_eq!(
+        open(&server, Purpose::Edit, vec![])["version"],
+        global["version"]
+    );
+    let entry = read(&global);
+    let uid = entry.manifest.sections[0].section_uid;
+    let original = fetch(&server, &global, uid);
+    let object = object_path(&entry.hashes[&uid]);
+    server.store.remove_file(&object).unwrap();
+    assert_eq!(fetch(&server, &global, uid), original);
+    let release = open(&server, Purpose::Release, vec![]);
+    let cooked = server.get_or_cook_fcook(CookPlatform::Pc, uid).unwrap();
+    assert!(read(&release).decode_cell(uid, &cooked.bytes).is_ok());
+    assert!(
+        server
+            .get_or_cook_fcook(CookPlatform::Pc, AssetUid::generate(42, 8))
+            .is_err()
+    );
+    let readonly = ProjectServer::open(dir.clone(), dir.clone(), true).unwrap();
+    let readonly_open = open(&readonly, Purpose::Edit, vec![]);
+    assert_eq!(
+        read(&global).manifest,
+        MapEntry::decode(&fetch(&readonly, &readonly_open, manifest))
+            .unwrap()
+            .manifest
+    );
+    assert!(
+        readonly
+            .maps
+            .transient
+            .exists(&object_path(&entry.hashes[&uid]))
+    );
+    let reject = request(
+        &readonly,
+        "POST",
+        "/api/project/map",
+        json!({"project_id":crate::native_project::project_id(readonly.project_root()),"revision":readonly.state.read().unwrap().revision,"map":map,"platform":"pc","purpose":"play","upsert":[row(1,3.)]}),
+    );
+    assert_eq!(reject.status, 403);
+    let current = head_path(map, CookPlatform::Pc, Purpose::Edit);
+    let formal = server.store.read_file(&current).unwrap();
+    source.entities[0] = row(1, 27.);
+    save(&source);
+    let versions = dir.join(ROOT).join("versions");
+    let backup = dir.join(ROOT).join("versions-backup");
+    fs::rename(&versions, &backup).unwrap();
+    fs::write(&versions, b"block publication").unwrap();
+    let body = json!({"project_id":crate::native_project::project_id(server.project_root()),"revision":server.state.read().unwrap().revision,"map":map,"platform":"pc","purpose":"edit"});
+    assert_eq!(
+        request(&server, "POST", "/api/project/map", body).status,
+        500
+    );
+    assert_eq!(server.store.read_file(&current).unwrap(), formal);
+    fs::remove_file(versions.clone()).unwrap();
+    fs::rename(backup, versions).unwrap();
+    assert_eq!(fetch(&server, &global, uid), original);
+    let retry = open(&server, Purpose::Edit, vec![]);
+    assert_ne!(retry["version"], global["version"]);
+    eprintln!(
+        "source={} cold={cold} warm={warm} local={local} moved={moved} global={global} play={a},{b} retry={retry} repaired={uid} hash={}",
+        digest(&before),
+        entry.hashes[&uid]
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn map_route_rejects_stale_project() {
+    let dir = super::super::tests::create_temp_project("map-route");
+    let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
+    let path = "/api/project/map";
+    let request=HttpRequest{method:"POST".into(),path:path.into(),target:path.into(),query:None,headers:HashMap::new(),
+        body:serde_json::to_vec(&serde_json::json!({"project_id":"stale","revision":"old","map":server.state.read().unwrap().startup_scene(),"platform":"pc","purpose":"edit"})).unwrap()};
+    let RouteResult::Handled(response) = server.route(request) else {
+        panic!("missing map route")
+    };
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(response.status, 409);
+}
+
+/// Trace the actual object paths delivered to the HTTP router. Getting the
+/// selection inputs for this Cell must not require another request.
+fn network_pair(server: &Arc<ProjectServer>, receipt: &serde_json::Value, manifest: AssetUid) {
+    use falx_runtime::platform::http_server::StaticServer;
+    let http = StaticServer::bind_addr("127.0.0.1", 0, server.project_root()).unwrap();
+    let addr = http.address();
+    let shutdown = http.shutdown_handle();
+    let service = server.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let trace = requests.clone();
+    let worker = std::thread::spawn(move || {
+        http.run_router(move |req| {
+            trace.lock().unwrap().push(req.path.clone());
+            service.route(req)
+        })
+    });
+    let get = |uid| {
+        let path = format!(
+            "/api/project/map/{}/{uid}",
+            receipt["version"].as_str().unwrap()
+        );
+        let (headers, data) = super::super::tests::http_req(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        );
+        assert!(
+            headers.starts_with("HTTP/1.1 200")
+                && headers.to_lowercase().contains("cache-control: no-store"),
+            "{headers}"
+        );
+        data
+    };
+    let entry = MapEntry::decode(&get(manifest)).unwrap();
+    let uid = entry.manifest.sections[0].section_uid;
+    let decoded = entry.decode_cell(uid, &get(uid)).unwrap();
+    shutdown.stop();
+    worker.join().unwrap().unwrap();
+    assert_eq!(
+        decoded.models[0].tiers[0].geometry,
+        builtin_uids::cube_mesh()
+    );
+    let trace = requests.lock().unwrap();
+    assert_eq!(trace.len(), 2);
+    eprintln!("HTTP reads={trace:?} objects={:?}", entry.hashes);
+}

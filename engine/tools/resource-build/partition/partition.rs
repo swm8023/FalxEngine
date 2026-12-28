@@ -5,7 +5,8 @@ pub mod bucketing;
 pub mod collect;
 pub use falx_runtime::scene::streaming::groups;
 
-use crate::registry::AssetRegistry;
+use crate::{meta::CookPlatform, registry::AssetRegistry};
+use falx_runtime::fileloader::world_format::cell_codec::*;
 use falx_runtime::{
     fileloader::{
         cooked::SceneAsset,
@@ -76,6 +77,18 @@ fn partition_scene(doc: &Document, registry: &AssetRegistry) -> Result<Option<Pa
         return Ok(None);
     }
 
+    Ok(Some(partition_normalized(
+        &doc.for_play()?,
+        registry,
+        &BTreeMap::new(),
+    )?))
+}
+
+fn partition_normalized(
+    doc: &Document,
+    registry: &AssetRegistry,
+    inputs: &BTreeMap<u32, ResolvedInput>,
+) -> Result<PartitionedWorld> {
     let settings = doc
         .world_partition
         .clone()
@@ -85,9 +98,17 @@ fn partition_scene(doc: &Document, registry: &AssetRegistry) -> Result<Option<Pa
         });
     settings.validate()?;
 
-    let units = collect::collect_partition_units(doc)?;
+    let units = if needs_world_partition(doc) {
+        collect::collect_normalized(doc)?
+    } else {
+        vec![collect::CollectedUnit {
+            records: doc.entities.clone(),
+            domain: collect::PartitionDomain::Persistent,
+            inherited_layers: Default::default(),
+        }]
+    };
     let bucketed =
-        bucketing::bucket_units_into_sections(doc.uid, &doc.name, &settings, units, registry)?;
+        bucketing::bucket_resolved(doc.uid, &doc.name, &settings, units, registry, inputs)?;
     let group_descs = groups::build_and_validate_groups(
         &bucketed.persistent_section.entities,
         &bucketed.section_descs,
@@ -110,12 +131,12 @@ fn partition_scene(doc: &Document, registry: &AssetRegistry) -> Result<Option<Pa
     };
     manifest.validate()?;
 
-    Ok(Some(PartitionedWorld {
+    Ok(PartitionedWorld {
         manifest_uid,
         manifest,
         persistent_section: bucketed.persistent_section,
         sections: bucketed.sections,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -499,3 +520,189 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn effective_range_exceeds_last_bucket() {
+    use falx_runtime::scene::components::{DisplayName, Hierarchy, LodSpec, Pose};
+    let mut doc = Document::new("scene", AssetUid::generate(2, 1), "far".into());
+    doc.world_partition = Some(WorldPartitionSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    let mut row = falx_runtime::fileloader::ecs_asset::Record::new(1);
+    row.put(DisplayName {
+        value: "far".into(),
+    });
+    row.put(Hierarchy {
+        parent: None,
+        order: 0,
+    });
+    row.put(Pose {
+        translation: [0.; 3],
+        rotation: [0.; 3],
+        scale: [1.; 3],
+    });
+    row.put(LodSpec {
+        lod_range: 2400.,
+        ..Default::default()
+    });
+    doc.entities.push(row);
+    doc.next_id = 2;
+    let part = partition_scene(&doc, &AssetRegistry::default())
+        .unwrap()
+        .unwrap();
+    assert!(part.manifest.sections[0].load_range >= 2400.);
+}
+
+pub struct BuiltMap {
+    pub entry: MapEntry,
+    pub hierarchy: Vec<u8>,
+    pub cells: BTreeMap<AssetUid, Vec<u8>>,
+    pub dependencies: std::collections::BTreeSet<AssetUid>,
+    pub reuse: BTreeMap<AssetUid, CellBuild>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CellBuild {
+    pub input: String,
+    pub hash: String,
+    pub resources: Vec<AssetUid>,
+}
+
+/// Provide effective inputs by persistent id, after resolving inheritance.
+/// Placement targets are references only. No external files are opened here.
+pub fn build_map(
+    source: &Document,
+    registry: &AssetRegistry,
+    platform: CookPlatform,
+    purpose: Purpose,
+    revision: &str,
+    inputs: &BTreeMap<u32, ResolvedInput>,
+) -> Result<BuiltMap> {
+    build_map_incremental(
+        source,
+        registry,
+        platform,
+        purpose,
+        revision,
+        inputs,
+        &BTreeMap::new(),
+    )
+}
+
+/// A prior Cell may only be reused if its complete validated object is available.
+/// The returned cells map contains just the newly encoded files.
+pub fn build_map_incremental(
+    source: &Document,
+    registry: &AssetRegistry,
+    platform: CookPlatform,
+    purpose: Purpose,
+    revision: &str,
+    inputs: &BTreeMap<u32, ResolvedInput>,
+    previous: &BTreeMap<AssetUid, CellBuild>,
+) -> Result<BuiltMap> {
+    use falx_runtime::scene::components::{DisplayName, Hierarchy};
+    let doc = if purpose == Purpose::Edit {
+        let mut d = source.clone();
+        d.normalize()?;
+        d.check_refs()?;
+        d
+    } else {
+        source.for_play()?
+    };
+    let mut part = partition_normalized(&doc, registry, inputs)?;
+    part.sections
+        .insert(part.manifest.persistent_section, part.persistent_section);
+    // Avoid changing existing siblings' source order for ordinary resident maps.
+    if !needs_world_partition(&doc) {
+        part.sections
+            .get_mut(&part.manifest.persistent_section)
+            .unwrap()
+            .entities
+            .clone_from(&doc.entities);
+    }
+    let mut cells = BTreeMap::new();
+    let mut owners = BTreeMap::new();
+    let mut hashes = BTreeMap::new();
+    let mut dependencies = std::collections::BTreeSet::new();
+    let mut reuse = BTreeMap::new();
+    for (uid, cell) in part.sections {
+        for row in &cell.entities {
+            owners.insert(row.id, uid);
+        }
+        let resolved: Vec<_> = cell.entities.iter().map(|r| inputs.get(&r.id)).collect();
+        let input = digest(
+            &serde_json::to_vec(&(
+                MAP_VERSION,
+                crate::cook::COOKER_VERSION,
+                platform,
+                doc.uid,
+                &doc.world_partition,
+                &cell,
+                resolved,
+            ))
+            .map_err(|e| falx_runtime::foundation::Error(e.to_string()))?,
+        );
+        if let Some(old) = previous.get(&uid).filter(|old| old.input == input) {
+            dependencies.extend(old.resources.iter().copied());
+            hashes.insert(uid, old.hash.clone());
+            reuse.insert(uid, old.clone());
+            continue;
+        }
+        let packed = DecodedCell::build(doc.uid, uid, cell, inputs)?;
+        dependencies.extend(packed.resources.iter().copied());
+        let bytes = packed.encode()?;
+        let hash = digest(&bytes);
+        hashes.insert(uid, hash.clone());
+        reuse.insert(
+            uid,
+            CellBuild {
+                input,
+                hash,
+                resources: packed.resources,
+            },
+        );
+        cells.insert(uid, bytes);
+    }
+    let mut tree = Vec::with_capacity(doc.entities.len());
+    let mut worlds = BTreeMap::new();
+    for row in &doc.entities {
+        let h = row.require::<Hierarchy>()?;
+        let parent = h
+            .parent
+            .and_then(|id| worlds.get(&id).copied())
+            .unwrap_or_default();
+        let (world, min, max) = bucketing::world_bounds(row, parent, inputs.get(&row.id))?;
+        worlds.insert(row.id, world);
+        tree.push(HierarchyItem {
+            id: row.id,
+            parent: h.parent,
+            order: h.order,
+            name: row.require::<DisplayName>()?.value,
+            bounds: (min, max),
+            cell: owners.get(&row.id).copied(),
+        });
+    }
+    let hierarchy = encode_hierarchy(&part.manifest, &tree)?;
+    let hierarchy_uid = AssetUid::deterministic("falx.hierarchy", &doc.uid.to_canonical());
+    hashes.insert(hierarchy_uid, digest(&hierarchy));
+    let entry = MapEntry {
+        manifest: part.manifest,
+        revision: revision.to_owned(),
+        platform: platform.as_str().into(),
+        purpose,
+        hierarchy_uid,
+        hashes,
+    };
+    entry.encode()?;
+    Ok(BuiltMap {
+        entry,
+        cells,
+        hierarchy,
+        dependencies,
+        reuse,
+    })
+}
+
+#[cfg(test)]
+mod map_tests;

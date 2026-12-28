@@ -38,8 +38,12 @@ mod binding;
 mod commit;
 mod filter;
 mod removal;
+#[cfg(test)]
+mod rule_tests;
+pub mod rules;
 mod selection;
-use filter::{LodWindow, MeshChanges, MeshKeys};
+pub use filter::LodWindow;
+use filter::{MeshChanges, MeshKeys};
 
 pub(crate) use binding::material_demand;
 pub(crate) use commit::commit_bindings;
@@ -150,7 +154,7 @@ pub struct LodTierRef {
 /// `parent_group_id = Some(G1)` simultaneously.
 #[derive(Component, Clone, Debug)]
 #[component(on_remove = removal::lod_removed)]
-#[require(LodWindow)]
+#[require(LodWindow, rules::EffectiveLod)]
 // Keep the fields read on every camera move together, ahead of the tier
 // descriptors and inline lease storage. No second copy of the bounds is needed.
 #[repr(C)]
@@ -174,20 +178,6 @@ pub struct LodCutNode {
     pub tiers: Arc<[LodTierRef]>,
     /// Per-tier active leases so close `LOD0` can be released and evicted early while coarser tiers remain resident.
     pub leased_lods: SmallVec<[(u8, Vec<AssetLease>); 2]>,
-}
-
-fn wants_enter_detail(metric: LodMetric, metric_value: f32, enter_threshold: f32) -> bool {
-    match metric {
-        LodMetric::Distance => metric_value <= enter_threshold,
-        LodMetric::ScreenSize => metric_value >= enter_threshold,
-    }
-}
-
-fn wants_exit_detail(metric: LodMetric, metric_value: f32, exit_threshold: f32) -> bool {
-    match metric {
-        LodMetric::Distance => metric_value > exit_threshold,
-        LodMetric::ScreenSize => metric_value < exit_threshold,
-    }
 }
 
 fn is_within_preload(metric: LodMetric, metric_value: f32, tier: &LodTierRef) -> bool {
@@ -264,31 +254,9 @@ impl GroupResidencyState {
     /// - Exiting detail requires this group's HLOD representative (`self_ready`) to be `GpuReady`;
     ///   if evicted, holds `is_split = true` and flags `wants_proxy_reload = true`.
     pub fn evaluate_split(&mut self, metric_value: f32) -> bool {
-        if !self.is_split {
-            self.wants_proxy_reload = false;
-            let want_split = self.manual_pin_count > 0
-                || (self.data_layer_active
-                    && wants_enter_detail(self.metric, metric_value, self.enter_threshold));
-            let children_ready =
-                self.total_children > 0 && self.ready_children >= self.total_children;
-            if want_split && children_ready {
-                self.is_split = true;
-            }
-        } else {
-            let want_unsplit = self.manual_pin_count == 0
-                && (!self.data_layer_active
-                    || wants_exit_detail(self.metric, metric_value, self.exit_threshold));
-            if want_unsplit {
-                if self.self_ready {
-                    self.is_split = false;
-                    self.wants_proxy_reload = false;
-                } else {
-                    self.wants_proxy_reload = true;
-                }
-            } else {
-                self.wants_proxy_reload = false;
-            }
-        }
+        let intent = self.intent(metric_value);
+        self.is_split = intent.split;
+        self.wants_proxy_reload = intent.need_proxy && !self.self_ready;
         self.is_split
     }
 }
@@ -512,6 +480,8 @@ pub struct BindingStats {
     /// Rows visited by the selection loop after stationary filtering.
     pub lod_visited: usize,
     pub lod_selected: usize,
+    /// Indexed reads only. Legacy inline tiers never touch the rule table.
+    pub lod_rule_reads: usize,
     pub lod_reused: usize,
     /// Both the previous and next targets exist and refer to different tiers.
     pub lod_switches: usize,
@@ -637,12 +607,21 @@ struct StandaloneBindings(Schedule);
 impl Default for StandaloneBindings {
     fn default() -> Self {
         let mut schedule = Schedule::default();
-        schedule.add_systems((select_lod, mesh_demand, material_demand, commit_bindings).chain());
+        schedule.add_systems(
+            (
+                rules::apply_lod_rules,
+                select_lod,
+                mesh_demand,
+                material_demand,
+                commit_bindings,
+            )
+                .chain(),
+        );
         Self(schedule)
     }
 }
 
-/// Standalone Worlds use the same four systems and retain their change ticks.
+/// Standalone Worlds use the same binding systems and retain their change ticks.
 pub fn step_lod_residency_and_cut(
     world: &mut World,
     store: &AssetStore,
@@ -654,6 +633,7 @@ pub fn step_lod_residency_and_cut(
         world.ecs.insert_resource(StreamingSources(sources));
     }
     let ecs = &mut world.ecs;
+    ecs.init_resource::<rules::LodRuleTable>();
     ecs.init_resource::<BindingWork>();
     ecs.resource_mut::<BindingWork>().camera = world.views.first().map(|v| v.main_camera);
     ecs.init_resource::<BindingStats>();

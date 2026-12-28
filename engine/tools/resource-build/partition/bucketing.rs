@@ -1,7 +1,11 @@
 //! Spatial bucketing and manual `Section Box` packing into `Persistent Section 0` + `FLXSEC01`.
 
-use super::collect::{CollectedUnit, ManualBoxConfig, PartitionDomain};
+use super::collect::{
+    CollectedUnit, ManualBoxConfig, PartitionDomain, compose_transform, pose_to_transform,
+    transform_aabb,
+};
 use crate::registry::AssetRegistry;
+use falx_runtime::fileloader::world_format::cell_codec::ResolvedInput;
 use falx_runtime::{
     fileloader::{
         cooked::LightKind,
@@ -15,9 +19,7 @@ use falx_runtime::{
     foundation::{Result, Transform},
     scene::{
         components::{DataLayersSpec, Hierarchy, LightSpec, LodSpec, Pose},
-        streaming::partition_math::{
-            cell_coord_for_position, select_bucket_index, tightened_ranges,
-        },
+        streaming::partition_math::{cell_coord_for_position, select_bucket_index},
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,29 +33,47 @@ pub struct BucketedSections {
     pub sections: BTreeMap<AssetUid, SectionAsset>,
 }
 
+pub(super) fn world_bounds(
+    rec: &Record,
+    parent: Transform,
+    input: Option<&ResolvedInput>,
+) -> Result<(Transform, [f32; 3], [f32; 3])> {
+    let world = compose_transform(parent, pose_to_transform(&rec.require::<Pose>()?));
+    let (min, max) = input
+        .and_then(|v| v.model.as_ref())
+        .map(|m| m.bounds)
+        .unwrap_or(([-1.; 3], [1.; 3]));
+    let (min, max) = transform_aabb(world, min, max);
+    Ok((world, min, max))
+}
+
 fn compute_unit_aabb_and_range(
     unit: &CollectedUnit,
     default_range: f32,
+    inputs: &BTreeMap<u32, ResolvedInput>,
 ) -> Result<([f32; 3], [f32; 3], f32)> {
     let mut aabb_min = [f32::INFINITY; 3];
     let mut aabb_max = [f32::NEG_INFINITY; 3];
     let mut lod_range = 0.0_f32;
     let mut local_light_range = 0.0_f32;
-
+    let mut worlds = BTreeMap::new();
     for rec in &unit.records {
-        if let Some(pose) = rec.read::<Pose>()? {
-            let ext = [
-                pose.scale[0].abs().max(0.5),
-                pose.scale[1].abs().max(0.5),
-                pose.scale[2].abs().max(0.5),
-            ];
-            for i in 0..3 {
-                aabb_min[i] = aabb_min[i].min(pose.translation[i] - ext[i]);
-                aabb_max[i] = aabb_max[i].max(pose.translation[i] + ext[i]);
-            }
+        let parent = rec
+            .require::<Hierarchy>()?
+            .parent
+            .and_then(|p| worlds.get(&p).copied())
+            .unwrap_or_default();
+        let input = inputs.get(&rec.id);
+        let (world, min, max) = world_bounds(rec, parent, input)?;
+        worlds.insert(rec.id, world);
+        for i in 0..3 {
+            aabb_min[i] = aabb_min[i].min(min[i]);
+            aabb_max[i] = aabb_max[i].max(max[i]);
         }
+        let effective = input.and_then(|v| v.range);
+        lod_range = lod_range.max(effective.unwrap_or_default());
         if let Some(lod) = rec.read::<LodSpec>()? {
-            lod_range = lod_range.max(lod.lod_range);
+            lod_range = lod_range.max(effective.unwrap_or(lod.lod_range));
             if let Some((c, r)) = lod.bounds_override {
                 for i in 0..3 {
                     aabb_min[i] = aabb_min[i].min(c[i] - r);
@@ -74,7 +94,7 @@ fn compute_unit_aabb_and_range(
     }
 
     let range = if lod_range > 0.0 {
-        lod_range
+        lod_range.max(local_light_range)
     } else if local_light_range > 0.0 {
         local_light_range
     } else {
@@ -171,6 +191,24 @@ pub fn bucket_units_into_sections(
     units: Vec<CollectedUnit>,
     registry: &AssetRegistry,
 ) -> Result<BucketedSections> {
+    bucket_resolved(
+        world_uid,
+        world_name,
+        settings,
+        units,
+        registry,
+        &BTreeMap::new(),
+    )
+}
+
+pub(super) fn bucket_resolved(
+    world_uid: AssetUid,
+    world_name: &str,
+    settings: &WorldPartitionSettings,
+    units: Vec<CollectedUnit>,
+    registry: &AssetRegistry,
+    inputs: &BTreeMap<u32, ResolvedInput>,
+) -> Result<BucketedSections> {
     let mut data_layers: Vec<DataLayerDef> = settings.data_layers.clone();
     let mut layer_name_to_id: BTreeMap<String, u16> = BTreeMap::new();
     let mut next_layer_id = 1u16;
@@ -222,7 +260,7 @@ pub fn bucket_units_into_sections(
             }
             PartitionDomain::ManualBox(cfg) => {
                 let (umin, umax, range) =
-                    compute_unit_aabb_and_range(&unit, settings.default_entity_range)?;
+                    compute_unit_aabb_and_range(&unit, settings.default_entity_range, inputs)?;
                 let layer_names = collect_unit_layers(&unit)?;
                 let entry = manual_boxes.entry(cfg.box_id).or_insert_with(|| ManualAcc {
                     config: cfg.clone(),
@@ -245,7 +283,7 @@ pub fn bucket_units_into_sections(
             PartitionDomain::AutoPartition { always_loaded } => {
                 let always_loaded = *always_loaded;
                 let (umin, umax, range) =
-                    compute_unit_aabb_and_range(&unit, settings.default_entity_range)?;
+                    compute_unit_aabb_and_range(&unit, settings.default_entity_range, inputs)?;
                 let bucket_idx = select_bucket_index(&settings.buckets, range);
                 let bucket = settings.buckets[bucket_idx];
                 let center = [
@@ -299,22 +337,36 @@ pub fn bucket_units_into_sections(
 
     let mut section_descs = Vec::with_capacity(manual_boxes.len() + auto_cells.len());
     let mut sections = BTreeMap::new();
-    let mut next_section_id = 1u32;
+    let mut assigned = BTreeSet::from([0]);
+    let mut stable_id = |uid: AssetUid| {
+        let mut id = u32::from_le_bytes(uid.0[..4].try_into().unwrap());
+        while !assigned.insert(id) {
+            id = id.wrapping_add(1);
+        }
+        SectionId(id)
+    };
 
     // 1. Emit Manual Section Boxes.
     for (_, acc) in manual_boxes {
-        let section_id = SectionId(next_section_id);
-        next_section_id += 1;
         let bucket_idx = select_bucket_index(&settings.buckets, acc.actual_max_range);
         let bucket = settings.buckets[bucket_idx];
-        let (default_load, default_unload) = tightened_ranges(&bucket, acc.actual_max_range);
-        let load_range = acc.config.load_range.unwrap_or(default_load);
+        let default_load = acc.actual_max_range + bucket.preload_margin;
+        let default_unload = default_load + bucket.hysteresis;
+        let load_range = acc
+            .config
+            .load_range
+            .unwrap_or(default_load)
+            .max(acc.actual_max_range);
         let unload_range = acc
             .config
             .unload_range
-            .unwrap_or_else(|| default_unload.max(load_range + bucket.hysteresis));
+            .unwrap_or_else(|| default_unload.max(load_range + bucket.hysteresis))
+            .max(load_range);
         let (aabb_min, aabb_max) = match acc.config.bounds_override {
-            Some((mn, mx)) => (mn, mx),
+            Some((mn, mx)) => (
+                std::array::from_fn(|i| mn[i].min(acc.aabb_min[i])),
+                std::array::from_fn(|i| mx[i].max(acc.aabb_max[i])),
+            ),
             None if acc.aabb_min[0].is_finite() => (acc.aabb_min, acc.aabb_max),
             None => ([-1.0; 3], [1.0; 3]),
         };
@@ -324,13 +376,9 @@ pub fn bucket_units_into_sections(
         let label = acc.config.label.clone();
         let section_uid = AssetUid::deterministic(
             "falx.section",
-            &format!(
-                "{}:sec{}:manual:{label}:{}",
-                world_uid.to_canonical(),
-                section_id.0,
-                entities.len()
-            ),
+            &format!("{world_uid}:manual:{}", acc.config.box_id),
         );
+        let section_id = stable_id(section_uid);
         let sec = SectionAsset {
             section_id,
             name: label.clone(),
@@ -361,10 +409,9 @@ pub fn bucket_units_into_sections(
 
     // 2. Emit AutoPartition Numeric Distance Bucket Section Boxes.
     for ((bucket_idx, cell_coord, layer_ids, always_loaded), acc) in auto_cells {
-        let section_id = SectionId(next_section_id);
-        next_section_id += 1;
         let bucket = settings.buckets[bucket_idx];
-        let (load_range, unload_range) = tightened_ranges(&bucket, acc.actual_max_range);
+        let load_range = acc.actual_max_range + bucket.preload_margin;
+        let unload_range = load_range + bucket.hysteresis;
         let entities = units_into_records(&acc.units)?;
         let (summary, est_gpu) = build_section_asset_summary(&entities, registry);
         let label = format!(
@@ -373,13 +420,9 @@ pub fn bucket_units_into_sections(
         );
         let section_uid = AssetUid::deterministic(
             "falx.section",
-            &format!(
-                "{}:sec{}:{label}:{}",
-                world_uid.to_canonical(),
-                section_id.0,
-                entities.len()
-            ),
+            &format!("{world_uid}:auto:{bucket_idx}:{cell_coord:?}:{layer_ids:?}:{always_loaded}"),
         );
+        let section_id = stable_id(section_uid);
         let sec = SectionAsset {
             section_id,
             name: label.clone(),
