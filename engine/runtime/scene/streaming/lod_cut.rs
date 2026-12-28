@@ -38,9 +38,12 @@ mod binding;
 mod commit;
 mod filter;
 mod removal;
+#[cfg(test)]
+mod rule_tests;
 pub mod rules;
 mod selection;
-use filter::{LodWindow, MeshChanges, MeshKeys};
+pub use filter::LodWindow;
+use filter::{MeshChanges, MeshKeys};
 
 pub(crate) use binding::material_demand;
 pub(crate) use commit::commit_bindings;
@@ -177,20 +180,6 @@ pub struct LodCutNode {
     pub leased_lods: SmallVec<[(u8, Vec<AssetLease>); 2]>,
 }
 
-fn wants_enter_detail(metric: LodMetric, metric_value: f32, enter_threshold: f32) -> bool {
-    match metric {
-        LodMetric::Distance => metric_value <= enter_threshold,
-        LodMetric::ScreenSize => metric_value >= enter_threshold,
-    }
-}
-
-fn wants_exit_detail(metric: LodMetric, metric_value: f32, exit_threshold: f32) -> bool {
-    match metric {
-        LodMetric::Distance => metric_value > exit_threshold,
-        LodMetric::ScreenSize => metric_value < exit_threshold,
-    }
-}
-
 fn is_within_preload(metric: LodMetric, metric_value: f32, tier: &LodTierRef) -> bool {
     match metric {
         LodMetric::Distance => metric_value <= tier.enter_threshold + tier.preload_margin,
@@ -265,31 +254,9 @@ impl GroupResidencyState {
     /// - Exiting detail requires this group's HLOD representative (`self_ready`) to be `GpuReady`;
     ///   if evicted, holds `is_split = true` and flags `wants_proxy_reload = true`.
     pub fn evaluate_split(&mut self, metric_value: f32) -> bool {
-        if !self.is_split {
-            self.wants_proxy_reload = false;
-            let want_split = self.manual_pin_count > 0
-                || (self.data_layer_active
-                    && wants_enter_detail(self.metric, metric_value, self.enter_threshold));
-            let children_ready =
-                self.total_children > 0 && self.ready_children >= self.total_children;
-            if want_split && children_ready {
-                self.is_split = true;
-            }
-        } else {
-            let want_unsplit = self.manual_pin_count == 0
-                && (!self.data_layer_active
-                    || wants_exit_detail(self.metric, metric_value, self.exit_threshold));
-            if want_unsplit {
-                if self.self_ready {
-                    self.is_split = false;
-                    self.wants_proxy_reload = false;
-                } else {
-                    self.wants_proxy_reload = true;
-                }
-            } else {
-                self.wants_proxy_reload = false;
-            }
-        }
+        let intent = self.intent(metric_value);
+        self.is_split = intent.split;
+        self.wants_proxy_reload = intent.need_proxy && !self.self_ready;
         self.is_split
     }
 }
@@ -513,6 +480,8 @@ pub struct BindingStats {
     /// Rows visited by the selection loop after stationary filtering.
     pub lod_visited: usize,
     pub lod_selected: usize,
+    /// Indexed reads only. Legacy inline tiers never touch the rule table.
+    pub lod_rule_reads: usize,
     pub lod_reused: usize,
     /// Both the previous and next targets exist and refer to different tiers.
     pub lod_switches: usize,

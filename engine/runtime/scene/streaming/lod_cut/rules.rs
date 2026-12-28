@@ -150,34 +150,50 @@ impl LodRule {
         active: Option<u8>,
         force: bool,
     ) -> Intent {
-        let within = |threshold| match self.metric {
+        Self::select_bands(
+            &self.bands,
+            self.metric,
+            self.entry,
+            value,
+            outside,
+            active,
+            force,
+        )
+    }
+
+    pub(super) fn select_bands(
+        bands: &[Band],
+        metric: LodMetric,
+        entry: u8,
+        value: f32,
+        outside: bool,
+        active: Option<u8>,
+        force: bool,
+    ) -> Intent {
+        let within = |threshold| match metric {
             LodMetric::Distance => value <= threshold,
             LodMetric::ScreenSize => value >= threshold,
         };
         let target = if outside && !force {
             None
         } else {
-            let raw = self
-                .bands
+            let raw = bands
                 .iter()
                 .position(|b| within(b.enter))
                 .unwrap_or(if force {
-                    self.entry as usize
+                    entry as usize
                 } else {
-                    self.bands.len() - 1
+                    bands.len() - 1
                 });
             Some(match active.map(usize::from) {
-                Some(i) if i < raw && within(self.bands[i].exit) => i,
+                Some(i) if i < raw && within(bands[i].exit) => i,
                 _ => raw,
             })
         };
-        let prefetch = target
-            .unwrap_or(self.bands.len())
-            .checked_sub(1)
-            .filter(|&i| {
-                let b = self.bands[i];
-                !within(b.enter) && within(b.preload)
-            });
+        let prefetch = target.unwrap_or(bands.len()).checked_sub(1).filter(|&i| {
+            let b = bands[i];
+            !within(b.enter) && within(b.preload)
+        });
         Intent { target, prefetch }
     }
 }
@@ -424,6 +440,9 @@ impl LodRuleTable {
         *input = next;
         // The compatibility binder reads entry and retries a newly split child
         // with the unscaled metric. Only children need mirrored thresholds.
+        // EffectiveLod carries the change tick. Do not classify this as an
+        // external ownership or parent edit in the binding pipeline.
+        let node = node.bypass_change_detection();
         node.metric = rule.metric;
         node.entry_lod = rule.entry;
         node.max_range = max_range;
@@ -440,7 +459,6 @@ impl LodRuleTable {
                 tier.exit_threshold = threshold(b.exit);
             }
         }
-        node.set_changed();
     }
 
     fn apply(&mut self, nodes: &mut Consumers, edit: RuleEdit) -> RuleResult<()> {

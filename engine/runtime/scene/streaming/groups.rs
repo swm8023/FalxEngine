@@ -233,3 +233,34 @@ pub fn build_and_validate_groups(
 
     Ok(groups)
 }
+
+/// Pure cut decision. Selection can request a proxy before the binding
+/// pass has updated readiness. Only the latter commits the split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupIntent {
+    pub split: bool,
+    pub need_proxy: bool,
+}
+
+impl super::lod_cut::GroupResidencyState {
+    pub fn intent(&self, value: f32) -> GroupIntent {
+        let pinned = self.manual_pin_count > 0;
+        let enter = match self.metric {
+            LodMetric::Distance => value <= self.enter_threshold,
+            LodMetric::ScreenSize => value >= self.enter_threshold,
+        };
+        let exit = match self.metric {
+            LodMetric::Distance => value > self.exit_threshold,
+            LodMetric::ScreenSize => value < self.exit_threshold,
+        };
+        let need_proxy = self.is_split && !pinned && (!self.data_layer_active || exit);
+        let split = if self.is_split {
+            !need_proxy || !self.self_ready
+        } else {
+            (pinned || self.data_layer_active && enter)
+                && self.total_children > 0
+                && self.ready_children >= self.total_children
+        };
+        GroupIntent { split, need_proxy }
+    }
+}
