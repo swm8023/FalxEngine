@@ -13,8 +13,10 @@
 ### Task 1: E1 按需请求和原子切换
 
 **Files:**
-- Modify: `engine/runtime/scene/streaming/demand.rs`
-- Modify: `engine/runtime/scene/streaming/dependency.rs`
+- Create: `engine/runtime/scene/streaming/lod_cut/compact_tests.rs`
+- Modify: `engine/runtime/scene/streaming/lod_cut.rs`、`engine/runtime/scene/streaming/lod_cut/selection.rs`、`engine/runtime/scene/streaming/lod_cut/rules.rs`
+- Test/Verify: `engine/runtime/scene/streaming/demand.rs`
+- Test/Verify: `engine/runtime/scene/streaming/dependency.rs`
 - Modify: `engine/runtime/scene/streaming/lod_cut/binding.rs`
 - Modify: `engine/runtime/scene/streaming/lod_cut/commit.rs`
 - Modify: `engine/runtime/render/sync.rs`
@@ -22,11 +24,17 @@
 
 **Acceptance:** 静止视角下异步完成仍会触发绑定。切换期间保持旧表现，HLOD 交接无空洞或重叠，稳定帧没有重复申请或上传。
 
-- [ ] **Step 1:** 构造换装、Soft 查询、Hard 安装、预取、隐藏骨骼采样、UI 打开、热更新、迟到完成和重试的请求序列。
-- [ ] **Step 2:** 以 B 的目标和预取、A 的实际槽及 D 的激活为输入。按需解析每个依赖，按消费者合并，发现子依赖先登记再结束上游。
-- [ ] **Step 3:** 分离准备和提交。仅在必要阶段就绪时切换实际档位和 HLOD 组合，首次缺资源时保留可识别状态。取消和失败应有终态。
-- [ ] **Step 4:** 运行 `cargo test --release --locked -p falx-runtime --lib --features pc-vulkan`。检查网络与 GPU 事件、绑定来源、显式等待、重试次数和每帧有效组合。
-- [ ] **Step 5:** 通过后更新本计划的进度和证据，按 E1 负责的文件执行 git-workflow checkpoint。
+- [x] **Step 1:** 构造换装、Soft 查询、Hard 安装、预取、隐藏骨骼采样、UI 打开、热更新、迟到完成和重试的请求序列。
+- [x] **Step 2:** 以 B 的目标和预取、A 的实际槽及 D 的激活为输入。按需解析每个依赖，按消费者合并，发现子依赖先登记再结束上游。
+- [x] **Step 3:** 分离准备和提交。仅在必要阶段就绪时切换实际档位和 HLOD 组合，首次缺资源时保留可识别状态。取消和失败应有终态。
+- [x] **Step 4:** 运行 `cargo test --release --locked -p falx-runtime --lib --features pc-vulkan`。检查网络与 GPU 事件、绑定来源、显式等待、重试次数和每帧有效组合。
+- [x] **Step 5:** 通过后更新本计划的进度和证据，按 E1 负责的文件执行 git-workflow checkpoint。
+
+基线库测试 374 通过、1 忽略。复用现有 Hard、隐藏采样、UI、等待组与 CPU/GPU 就绪测试。新增紧凑实例测试从编码、解码和安装走到绑定与提取，覆盖选档、预取、只读查询、材质切换和重试。
+
+紧凑安装的四条用例在改动前均失败（单档没有几何租约，双 Cell 实际档为空，HLOD 和换装没有可用组合）。沿用原来的变化列、资源版本日志、弱缓存和按消费者持有。紧凑路径按描述取得几何，在材料准备时解析实际段。显式空例外使用内置回退材质，阻止绘制队列再次继承几何默认。原有组窗口判定未改。
+
+验证通过 379 项、忽略 1 项。120 米倍率 1、2 分别提交 G2 [paint] 与 G1 [frost, paint]，G0 到达前保留两份旧绑定，切入后重复段复用同一租约。稳定帧访问、变化、依赖重建、申请和提交均为 0。纹理上传失败后显式重试一次，成功后停发。入口档仅作为普通预取时维持低优先级。单档提取保留反射面，移除后发送 RemoveMesh。验证的是生命周期动作及模拟 GPU 事件，实际网络、显卡和编辑器联测由集成和 H 执行。
 
 ### Task 2: E2 离城、重入与回收
 

@@ -573,12 +573,32 @@ impl LodRuleTable {
 pub fn apply_lod_rules(
     mut table: ResMut<LodRuleTable>,
     mut removed: RemovedComponents<LodCutNode>,
+    mut retired_models: RemovedComponents<CompactMeshRenderer>,
+    orphaned: Query<
+        (),
+        (
+            With<LodCutNode>,
+            Without<MeshRenderer>,
+            Without<CompactMeshRenderer>,
+        ),
+    >,
+    mut commands: Commands,
     mut nodes: Consumers,
 ) {
     for entity in removed.read() {
         table.unlink(entity);
         if let Ok((mut input, _)) = nodes.get_mut(entity) {
             *input = EffectiveLod::default();
+        }
+    }
+    // Removing just the logical model also retires its derived tiers. Leaving
+    // them around would turn the next ready payload into a procedural proxy.
+    for entity in retired_models.read() {
+        if orphaned.contains(entity) {
+            table.unlink(entity);
+            commands
+                .entity(entity)
+                .remove::<(LodCutNode, LodWindow, EffectiveLod)>();
         }
     }
     table.errors.clear();

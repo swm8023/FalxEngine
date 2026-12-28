@@ -19,6 +19,8 @@ pub(crate) struct Inputs {
 
 #[derive(crate::ecs::system::SystemParam)]
 pub(crate) struct Removals<'w, 's> {
+    compact: RemovedComponents<'w, 's, CompactMeshRenderer>,
+    extras: RemovedComponents<'w, 's, MeshExtras>,
     renderer: RemovedComponents<'w, 's, MeshRenderer>,
     visibility: RemovedComponents<'w, 's, Visibility>,
     mode: RemovedComponents<'w, 's, AssetLoadMode>,
@@ -35,6 +37,8 @@ type InputTicks = (
     Entity,
     Has<LodCutNode>,
     Option<Ref<'static, MeshRenderer>>,
+    Option<Ref<'static, CompactMeshRenderer>>,
+    Option<Ref<'static, MeshExtras>>,
     Option<Ref<'static, Visibility>>,
     Option<Ref<'static, AssetLoadMode>>,
     Option<Ref<'static, LevelActivity>>,
@@ -45,7 +49,11 @@ type InputTicks = (
     Option<Ref<'static, SkinPose>>,
 );
 
-type Renderables = Or<(With<LodCutNode>, With<MeshRenderer>)>;
+type Renderables = Or<(
+    With<LodCutNode>,
+    With<MeshRenderer>,
+    With<CompactMeshRenderer>,
+)>;
 
 #[derive(crate::ecs::system::SystemParam)]
 pub(crate) struct Changes<'w, 's> {
@@ -66,6 +74,8 @@ impl Changes<'_, '_> {
                 entities,
                 lod,
                 renderer,
+                compact,
+                extras,
                 visibility,
                 mode,
                 level,
@@ -77,6 +87,8 @@ impl Changes<'_, '_> {
             ) in tables
             {
                 let columns = [
+                    compact.map(|c| c.changed_ticks_slice()),
+                    extras.map(|c| c.changed_ticks_slice()),
                     renderer.map(|c| c.changed_ticks_slice()),
                     visibility.map(|c| c.changed_ticks_slice()),
                     mode.map(|c| c.changed_ticks_slice()),
@@ -102,6 +114,8 @@ impl Changes<'_, '_> {
                 entity,
                 lod,
                 renderer,
+                compact,
+                extras,
                 visibility,
                 mode,
                 level,
@@ -112,7 +126,9 @@ impl Changes<'_, '_> {
                 skin,
             ) in &self.inputs
             {
-                if renderer.is_some_and(|c| c.is_changed())
+                if compact.is_some_and(|c| c.is_changed())
+                    || extras.is_some_and(|c| c.is_changed())
+                    || renderer.is_some_and(|c| c.is_changed())
                     || visibility.is_some_and(|c| c.is_changed())
                     || mode.is_some_and(|c| c.is_changed())
                     || level.is_some_and(|c| c.is_changed())
@@ -339,6 +355,8 @@ pub(crate) fn select_lod(
             work.changed_inputs.insert(e, lod);
         }
     };
+    removed.compact.read().for_each(&mut record_removal);
+    removed.extras.read().for_each(&mut record_removal);
     removed.renderer.read().for_each(&mut record_removal);
     removed.visibility.read().for_each(&mut record_removal);
     removed.mode.read().for_each(&mut record_removal);
@@ -639,7 +657,11 @@ pub(crate) fn select_lod(
                 if target == Some(idx) || in_preload || keep_entry_safety || force_reload {
                     let prio = if force_reload {
                         PRIORITY_CRITICAL
-                    } else if is_entry || node.represents_group.is_some() || resident {
+                    } else if keep_entry_safety
+                        || (is_entry && !in_preload)
+                        || node.represents_group.is_some()
+                        || resident
+                    {
                         PRIORITY_HIGH
                     } else if in_preload {
                         PRIORITY_LOW
@@ -704,26 +726,43 @@ pub(crate) fn mesh_demand(
     mut work: ResMut<BindingWork>,
     mut stats: ResMut<BindingStats>,
     state: Option<Res<WorldStreamingState>>,
-    nodes: Query<(&LodCutNode, Option<&MeshRenderer>)>,
+    descriptors: Option<Res<MeshDescriptors>>,
+    nodes: Query<(
+        &LodCutNode,
+        Option<&MeshRenderer>,
+        Option<&CompactMeshRenderer>,
+    )>,
     inputs: Query<Inputs>,
     fixed: Query<
         (Entity, Option<&CachedBindings>, Option<&MeshBinding>),
-        (With<MeshRenderer>, Without<LodCutNode>),
+        (
+            Or<(With<MeshRenderer>, With<CompactMeshRenderer>)>,
+            Without<LodCutNode>,
+        ),
     >,
 ) {
     let work = &mut *work;
     let stats = &mut *stats;
+    let geometry = |renderer: &CompactMeshRenderer, tier: u8| {
+        descriptors
+            .as_deref()
+            .and_then(|d| d.get(renderer.handle()))
+            .and_then(|model| model.levels.get(tier as usize))
+            .map_or(AssetUid::NIL, |level| level.geometry)
+    };
     for job in &mut work.jobs {
         if !job.tiers.is_empty() || job.desired.is_empty() {
             continue;
         }
-        let Ok((node, mr)) = nodes.get(job.entity) else {
+        let Ok((node, mr, compact)) = nodes.get(job.entity) else {
             continue;
         };
         stats.mesh_scanned += 1;
         for &(tier, _) in &job.desired {
             let t = &node.tiers[tier as usize];
-            job.meshes.push(if t.use_renderer_mesh {
+            job.meshes.push(if let Some(renderer) = compact {
+                geometry(renderer, tier)
+            } else if t.use_renderer_mesh {
                 mr.map_or(AssetUid::NIL, |m| m.mesh.uid)
             } else {
                 t.mesh
@@ -765,7 +804,10 @@ pub(crate) fn mesh_demand(
             };
             desired.push((0, priority));
             if tiers.is_empty() {
-                meshes.push(input.renderer.unwrap().mesh.uid);
+                meshes.push(input.compact.map_or_else(
+                    || input.renderer.unwrap().mesh.uid,
+                    |renderer| geometry(renderer, 0),
+                ));
             }
         }
         work.jobs.push(Job {

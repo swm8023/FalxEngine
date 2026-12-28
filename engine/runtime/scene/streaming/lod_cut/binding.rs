@@ -8,6 +8,8 @@ use crate::residency::AssetResidencyState;
 pub(super) struct BindingInputs<'a> {
     authored: Option<&'a Arc<[MaterialOverride]>>,
     gameplay: &'a [MaterialOverride],
+    // Compact models already resolved the palette in draw order.
+    resolved: bool,
 }
 
 impl BindingInputs<'_> {
@@ -23,13 +25,16 @@ impl BindingInputs<'_> {
         lod: u8,
         lightmap: Option<Lightmap>,
     ) -> PreparedMesh {
-        // Wait for the actual geometry before requesting a slot. Overrides for
-        // absent geometry, including a retired LOD, cannot introduce demand.
         let geometry = store.get_mesh_by_uid(mesh);
-        let materials = geometry
-            .as_ref()
-            .map(|(_, m)| m.resolved_materials(positional, self.slots(), self.gameplay, lod))
-            .unwrap_or_default();
+        let materials = if self.resolved {
+            positional.to_vec()
+        } else {
+            // Legacy geometry owns the range map, so absent slots cannot create demand.
+            geometry
+                .as_ref()
+                .map(|(_, m)| m.resolved_materials(positional, self.slots(), self.gameplay, lod))
+                .unwrap_or_default()
+        };
         let mut assets = Vec::with_capacity(1 + materials.len());
         let mut versions = SmallVec::new();
         if !mesh.is_nil() {
@@ -61,7 +66,12 @@ impl BindingInputs<'_> {
         }
         PreparedMesh {
             mesh,
-            positional: positional.into(),
+            resolved: self.resolved,
+            positional: if self.resolved {
+                Box::default()
+            } else {
+                positional.into()
+            },
             authored: self.authored.cloned(),
             gameplay: self.gameplay.into(),
             lod,
@@ -83,7 +93,12 @@ impl PreparedMesh {
     ) -> bool {
         self.mesh == mesh
             && self.lightmap.as_deref() == lightmap.as_ref()
-            && self.positional.as_ref() == positional
+            && self.resolved == input.resolved
+            && (if self.resolved {
+                self.materials.as_slice()
+            } else {
+                &self.positional
+            }) == positional
             && self.authored.as_ref() == input.authored
             && self.gameplay.as_ref() == input.gameplay
     }
@@ -234,6 +249,7 @@ impl MaterialPool<'_> {
     ) -> Arc<PreparedMesh> {
         let mut key = FixedHasher.build_hasher();
         mesh.hash(&mut key);
+        input.resolved.hash(&mut key);
         positional.hash(&mut key);
         if let Some(lm) = lightmap {
             lm.texture.hash(&mut key);
@@ -526,10 +542,13 @@ pub(crate) fn material_demand(
     store: Res<AssetStore>,
     mut lifecycle: ResMut<AssetLifecycleManager>,
     mut groups: Option<ResMut<GroupResidencyTable>>,
+    descriptors: Option<Res<MeshDescriptors>>,
     mut checked: Local<HashMap<usize, bool>>,
     mut commands: Commands,
     mut renderers: Query<(
         Option<&MeshRenderer>,
+        Option<&CompactMeshRenderer>,
+        Option<&MeshExtras>,
         Option<&mut LodCutNode>,
         Option<&mut AuthoredMaterialOverrides>,
         Option<&InstanceMaterialOverrides>,
@@ -557,7 +576,7 @@ pub(crate) fn material_demand(
     // A renderer may be removed without despawning its owner. Release only
     // this consumer. Cell teardown has already drained despawned entities.
     for &entity in &work.removed {
-        if let Ok((None, None, _, _, binding, cache, holder)) = renderers.get_mut(entity)
+        if let Ok((None, None, _, None, _, _, binding, cache, holder)) = renderers.get_mut(entity)
             && (holder.is_some() || cache.is_some() || binding.is_some())
         {
             if let Some(mut holder) = holder {
@@ -569,7 +588,7 @@ pub(crate) fn material_demand(
         }
     }
     for job in &mut work.jobs {
-        let Ok((mr, mut node, mut authored, gameplay, previous, cache, holder)) =
+        let Ok((mr, compact, extras, mut node, mut authored, gameplay, previous, cache, holder)) =
             renderers.get_mut(job.entity)
         else {
             continue;
@@ -584,11 +603,17 @@ pub(crate) fn material_demand(
                 share_slots(&mut work.slot_sets, a);
             }
             let input = BindingInputs {
+                resolved: false,
                 authored: authored.as_ref().map(|a| &a.0),
                 gameplay: gameplay.map(|a| a.0.as_slice()).unwrap_or_default(),
             };
-            let lightmap =
-                mr.and_then(|m| m.lightmap.filter(|_| work.views.color(m.render_layer_mask)));
+            let lightmap = if let Some(renderer) = compact {
+                extras
+                    .and_then(|e| e.lightmap)
+                    .filter(|_| work.views.color(renderer.render_layer_mask))
+            } else {
+                mr.and_then(|m| m.lightmap.filter(|_| work.views.color(m.render_layer_mask)))
+            };
             let mut inherited = None;
             for (&(idx, _), &mesh) in job.desired.iter().zip(&job.meshes) {
                 // Only a complete mesh-only journal with unchanged renderer
@@ -609,6 +634,31 @@ pub(crate) fn material_demand(
                     })
                 {
                     job.tiers.push(graph.clone());
+                    continue;
+                }
+                if let Some(renderer) = compact {
+                    // A model's explicit empty exception must survive the render
+                    // queue's legacy fallback to the geometry's default material.
+                    let mut palette = SmallVec::<[Option<AssetUid>; 4]>::new();
+                    let draw = descriptors
+                        .as_deref()
+                        .and_then(|table| table.resolve(renderer, idx, input.gameplay).ok());
+                    let geometry = if let Some(draw) = draw {
+                        palette.extend(draw.ranges.into_iter().map(|r| {
+                            Some(r.material.unwrap_or_else(
+                                crate::fileloader::uid::builtin_uids::default_material,
+                            ))
+                        }));
+                        draw.geometry
+                    } else {
+                        AssetUid::NIL
+                    };
+                    let resolved = BindingInputs {
+                        resolved: true,
+                        ..Default::default()
+                    };
+                    let graph = pool.resolve(&resolved, geometry, &palette, idx, lightmap, stats);
+                    job.tiers.push((idx, graph));
                     continue;
                 }
                 let tier = node.as_ref().and_then(|n| n.tiers.get(idx as usize));

@@ -72,10 +72,15 @@ pub(crate) fn commit_bindings(
             Option<&mut LodCutNode>,
             Option<&mut MeshBinding>,
             Option<&MeshRenderer>,
+            Option<&CompactMeshRenderer>,
             Option<&SkinPose>,
             Option<&SectionMembership>,
         ),
-        crate::ecs::Or<(With<LodCutNode>, With<MeshRenderer>)>,
+        crate::ecs::Or<(
+            With<LodCutNode>,
+            With<MeshRenderer>,
+            With<CompactMeshRenderer>,
+        )>,
     >,
 ) {
     let work = &mut *work;
@@ -162,7 +167,9 @@ pub(crate) fn commit_bindings(
         }
     }
     for job in work.jobs.drain(..) {
-        let Ok((_, mut node, binding, renderer, pose, section)) = nodes.get_mut(job.entity) else {
+        let Ok((_, mut node, binding, renderer, compact, pose, section)) =
+            nodes.get_mut(job.entity)
+        else {
             continue;
         };
         let ideal = if let Some(n) = node.as_ref() {
@@ -210,7 +217,7 @@ pub(crate) fn commit_bindings(
                 n.active_lod = next;
             }
             if let Some((_, graph)) = candidate {
-                if renderer.is_none() {
+                if renderer.is_none() && compact.is_none() {
                     // Procedural proxy tiers can exist without an authored renderer.
                     commands.entity(job.entity).insert(MeshRenderer {
                         mesh: store.mesh_handle(graph.mesh),
