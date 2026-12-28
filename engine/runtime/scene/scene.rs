@@ -23,6 +23,7 @@ pub mod assets;
 #[path = "components/components.rs"]
 pub mod components;
 pub mod hierarchy;
+pub mod mesh_descriptors;
 #[path = "streaming/streaming.rs"]
 pub mod streaming;
 
@@ -30,6 +31,7 @@ pub use crate::application::FrameView;
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
 pub use components::{BakedLightOccluder, CellBox, Level, Lod, TransformAnimator};
+pub use mesh_descriptors::{CompactMeshRenderer, MeshDescriptors, MeshExtras, MeshHandle, MeshKey, MeshRemap};
 pub use streaming::{
     ActiveCell, Cell, CellMembership, CellRuntime, CellStatus, DataLayerMembership,
     EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LevelActivity, LevelStatus,

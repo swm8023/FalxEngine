@@ -362,6 +362,12 @@ impl AssetStore {
         );
     }
 
+    /// Includes unresolved and evicted slots. A descriptor-only installation
+    /// must not create any entries here.
+    pub fn mesh_slot_count(&self) -> usize {
+        self.inner.read().unwrap().meshes.slots.len()
+    }
+
     pub fn mesh_handle(&self, uid: AssetUid) -> AssetHandle<MeshAsset> {
         self.inner.write().unwrap().meshes.handle(uid)
     }

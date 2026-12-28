@@ -9,7 +9,10 @@ use crate::{
     },
     foundation::{CameraPose, PipelineId, TargetId, Transform},
     residency::AssetLoadMode,
-    scene::{AssetHandle, AssetStore, AuthoredMaterialOverrides},
+    scene::{
+        AssetHandle, AssetStore, AuthoredMaterialOverrides, CompactMeshRenderer, MeshDescriptors,
+        MeshExtras,
+    },
 };
 
 pub(super) mod clip_uid {
@@ -161,6 +164,7 @@ impl ComponentFields for MeshRendererSpec {
     type Component = MeshRenderer;
     fn install(self, world: &mut EcsWorld, entity: Entity) {
         let mut e = world.entity_mut(entity);
+        e.remove::<(CompactMeshRenderer, MeshExtras)>();
         e.insert(self.renderer(None));
         if self.lod_meshes.is_empty() {
             e.remove::<ExtraMeshes>();
@@ -174,11 +178,16 @@ impl ComponentFields for MeshRendererSpec {
         }
     }
     fn remove(world: &mut EcsWorld, entity: Entity) {
-        world
-            .entity_mut(entity)
-            .remove::<(MeshRenderer, ExtraMeshes, AuthoredMaterialOverrides)>();
+        world.entity_mut(entity).remove::<(
+            MeshRenderer, ExtraMeshes, AuthoredMaterialOverrides, CompactMeshRenderer, MeshExtras,
+        )>();
     }
     fn capture(world: &EcsWorld, entity: Entity) -> Result<Option<Value>> {
+        if let Some(renderer) = world.get::<CompactMeshRenderer>(entity) {
+            let table = world.get_resource::<MeshDescriptors>()
+                .ok_or_else(|| Error("missing MeshDescriptors during capture".into()))?;
+            return encode(&renderer.project(table, world.get::<MeshExtras>(entity))?).map(Some);
+        }
         world
             .get::<MeshRenderer>(entity)
             .map(|r| {
