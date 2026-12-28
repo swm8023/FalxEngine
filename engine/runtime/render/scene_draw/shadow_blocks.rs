@@ -1,12 +1,59 @@
-//! CPU bounds for trimming the ends of large indexed shadow draws. The source
-//! index order, primitive boundaries, base vertex and instance stay unchanged.
+//! CPU bounds for skipping fully clipped runs of large indexed shadow draws.
+//! Primitive boundaries, base vertex and instance stay unchanged.
 
 use super::{CullFrustum, ObjectClip};
 use crate::fileloader::cooked::{MeshAsset, SubMesh};
 use crate::foundation::math::{Mat4, Vec3, Vec4};
+use std::ops::Range;
 
 const MIN_INDICES: u32 = 16_384 * 3;
 const BLOCK_INDICES: u32 = 1_024 * 3;
+const MIN_GAP_BLOCKS: usize = (32_768 * 3 / BLOCK_INDICES) as usize;
+
+/// Original index-buffer offsets and lengths for one or two complete triangle runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexRanges {
+    pub first: (u32, u32),
+    pub second: Option<(u32, u32)>,
+}
+
+impl IndexRanges {
+    pub(crate) fn single(first_index: u32, index_count: u32) -> Self {
+        Self {
+            first: (first_index, index_count),
+            second: None,
+        }
+    }
+}
+
+// Only a longer gap can improve the answer. Probe that far ahead. A visible
+// block rules out every earlier start. Otherwise measure its entire empty run.
+fn largest_gap(first: usize, last: usize, visible: impl Fn(usize) -> bool) -> Option<Range<usize>> {
+    let mut best = None;
+    let mut width = MIN_GAP_BLOCKS;
+    let mut next = first + 1;
+    while next + width < last {
+        let probe = next + width;
+        if visible(probe) {
+            next = probe + 1;
+            continue;
+        }
+        let mut start = probe;
+        let mut end = probe + 1;
+        while start > next && !visible(start - 1) {
+            start -= 1;
+        }
+        while end < last && !visible(end) {
+            end += 1;
+        }
+        if end - start > width {
+            width = end - start;
+            best = Some(start..end);
+        }
+        next = end + 1;
+    }
+    best
+}
 
 struct Bounds {
     min: [f32; 3],
@@ -65,39 +112,47 @@ impl ShadowBlocks {
         Some(Self { submeshes, abs_max })
     }
 
-    /// One contiguous (first_index, index_count), or None when every block is outside.
+    /// Retain at most two runs, or None when every block is outside.
     pub(crate) fn visible_indices(
         &self,
         submesh_index: usize,
         sub: &SubMesh,
         frustum: &CullFrustum,
         model: Mat4,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<IndexRanges> {
         let blocks = &self.submeshes[submesh_index];
         if blocks.is_empty()
             || !model.is_finite()
             || model.row(3) != Vec4::W
             || !frustum.view_proj.is_finite()
         {
-            return Some((sub.first_index, sub.index_count));
+            return Some(IndexRanges::single(sub.first_index, sub.index_count));
         }
         // The shader rounds to world space before projection. Bound both dot
         // products before cancellation, including large opposing translations.
         let magnitude = frustum.view_proj.abs() * (model.abs() * self.abs_max.extend(1.));
         if !magnitude.is_finite() {
-            return Some((sub.first_index, sub.index_count));
+            return Some(IndexRanges::single(sub.first_index, sub.index_count));
         }
         let tolerance = (32. * f32::EPSILON * magnitude.max_element()).max(0.0001);
         let clip = ObjectClip::new(frustum.view_proj, model, frustum.clip_plane);
         let visible = |b: &Bounds| clip.visible_with_tolerance(b.min, b.max, tolerance);
-        let first = blocks.iter().position(visible)? as u32;
-        // Leave holes inside the draw alone so no extra draw or instance slot is needed.
-        let last = blocks.iter().rposition(visible)? as u32;
-        let start = first * BLOCK_INDICES;
-        let end = (last + 1)
+        let first = blocks.iter().position(visible)?;
+        let last = blocks.iter().rposition(visible)?;
+        let start = first as u32 * BLOCK_INDICES;
+        let end = (last as u32 + 1)
             .saturating_mul(BLOCK_INDICES)
             .min(sub.index_count);
-        Some((sub.first_index + start, end - start))
+        if let Some(gap) = largest_gap(first, last, |i| visible(&blocks[i])) {
+            let left = gap.start as u32 * BLOCK_INDICES;
+            let right = gap.end as u32 * BLOCK_INDICES;
+            Some(IndexRanges {
+                first: (sub.first_index + start, left - start),
+                second: Some((sub.first_index + right, end - right)),
+            })
+        } else {
+            Some(IndexRanges::single(sub.first_index + start, end - start))
+        }
     }
 }
 

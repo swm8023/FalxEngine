@@ -17,7 +17,8 @@ use crate::render::features::{
 use crate::render::graph::{RenderGraph, RgHandle, RgResolvedResources, TextureTag};
 use crate::render::pbr::PbrPass;
 use crate::render::resource::{GpuResourceCache, SharedGpuMesh};
-use crate::render::scene_draw::shadow_blocks::ShadowBlocks;
+use crate::render::scene_draw::DrawInstanceBuffer;
+use crate::render::scene_draw::shadow_blocks::{IndexRanges, ShadowBlocks};
 use crate::render::scene_draw::{
     CompiledRendererList, CullFrustum, CullObjectMeta, CullViewId, CullViewKind, DrawBindingMode,
     DrawGeometry, DrawInstance, DrawItem, DrawPayload, FilterObjectMeta, FilterSubmeshMeta,
@@ -68,11 +69,31 @@ struct ViewSceneContext {
     assets: AssetStore,
 }
 
+// A split shadow draw keeps one instance regardless of where its two ranges
+// land after sorting. Each matched reference has its own state.
+enum StorageInstance {
+    Pending(DrawInstance),
+    Packed(u32),
+}
+
+impl StorageInstance {
+    fn slot(&mut self, buffer: &mut DrawInstanceBuffer) -> Result<u32> {
+        match *self {
+            Self::Packed(slot) => Ok(slot),
+            Self::Pending(inst) => {
+                let slot = buffer.push(inst)?;
+                *self = Self::Packed(slot);
+                Ok(slot)
+            }
+        }
+    }
+}
+
 struct ResolvedDraw {
     pkey: PipelineKey,
     mat_group: Option<(gfx::Bindings, u32)>,
     obj_group: (gfx::Bindings, u32),
-    storage_instance: Option<DrawInstance>,
+    storage_instance: Option<StorageInstance>,
     stencil_ref: Option<u8>,
 }
 
@@ -881,10 +902,12 @@ impl FrameRendererLists {
                     }
                 };
 
-                let storage_instance = pipe.uses_instance_slot1.then_some(DrawInstance {
-                    object_index: object_slot,
-                    material_index: material_slot,
-                });
+                let storage_instance =
+                    pipe.uses_instance_slot1
+                        .then_some(StorageInstance::Pending(DrawInstance {
+                            object_index: object_slot,
+                            material_index: material_slot,
+                        }));
                 let stencil_ref = (filter.pass_tag == PassTag::Deferred).then(|| {
                     view.material_summaries
                         .get(&r.material_uid)
@@ -929,8 +952,13 @@ impl FrameRendererLists {
                     return Ok(CompiledRendererList::default());
                 };
                 let frustum = cull_res.frustum;
+                // Each matched reference can emit two items. Keep both the draw
+                // count and the byte length of the CPU item vector representable.
+                let item_limit =
+                    (isize::MAX as usize / std::mem::size_of::<DrawItem>()).min(u32::MAX as usize);
                 let local_shadow = matches!(cull_res.kind, CullViewKind::ShadowTile(_))
                     && !frustum.orthographic
+                    && matched.refs.len() <= item_limit / 2
                     && matches!(filter.pass_tag, PassTag::ShadowDepth | PassTag::ShadowMask);
                 let sort_ctx = SortContext {
                     is_tile_based,
@@ -964,20 +992,19 @@ impl FrameRendererLists {
                     let Some(sub) = rec.mesh.submeshes.get(r.submesh_index as usize) else {
                         continue;
                     };
-                    let (first_index, index_count) =
-                        if local_shadow && let Some(blocks) = &rec.shadow_blocks {
-                            let Some(range) = blocks.visible_indices(
-                                r.submesh_index as usize,
-                                sub,
-                                &frustum,
-                                rec.model,
-                            ) else {
-                                continue;
-                            };
-                            range
-                        } else {
-                            (sub.first_index, sub.index_count)
+                    let ranges = if local_shadow && let Some(blocks) = &rec.shadow_blocks {
+                        let Some(range) = blocks.visible_indices(
+                            r.submesh_index as usize,
+                            sub,
+                            &frustum,
+                            rec.model,
+                        ) else {
+                            continue;
                         };
+                        range
+                    } else {
+                        IndexRanges::single(sub.first_index, sub.index_count)
+                    };
 
                     let pipeline_idx = *local_pipe_map.entry(rd.pkey).or_insert_with(|| {
                         let idx = out_pipelines.len() as u16;
@@ -1043,27 +1070,31 @@ impl FrameRendererLists {
                     {
                         active_shading_models |= 1u8 << sm_id;
                     }
-                    items.push(DrawItem {
-                        sort_key: sort_key.0,
-                        pipeline_idx,
-                        material_group_idx,
-                        object_group_idx,
-                        binding_mode,
-                        stencil_ref: rd.stencil_ref,
-                        geometry: DrawGeometry::IndexedMesh {
-                            vertex_buffer: rec.mesh.vertex_buffer.clone(),
-                            prev_vertex_buffer: pipe
-                                .uses_prev_vertex_slot2
-                                .then(|| rec.mesh.prev_vertex_buffer.clone())
-                                .flatten(),
-                            vertex_bytes: rec.mesh.vertex_bytes,
-                            index_buffer: rec.mesh.index_buffer.clone(),
-                            index_bytes: rec.mesh.index_bytes,
-                            first_index,
-                            index_count,
-                            base_vertex: sub.base_vertex,
-                        },
-                    });
+                    for (first_index, index_count) in
+                        std::iter::once(ranges.first).chain(ranges.second)
+                    {
+                        items.push(DrawItem {
+                            sort_key: sort_key.0,
+                            pipeline_idx,
+                            material_group_idx,
+                            object_group_idx,
+                            binding_mode,
+                            stencil_ref: rd.stencil_ref,
+                            geometry: DrawGeometry::IndexedMesh {
+                                vertex_buffer: rec.mesh.vertex_buffer.clone(),
+                                prev_vertex_buffer: pipe
+                                    .uses_prev_vertex_slot2
+                                    .then(|| rec.mesh.prev_vertex_buffer.clone())
+                                    .flatten(),
+                                vertex_bytes: rec.mesh.vertex_bytes,
+                                index_buffer: rec.mesh.index_buffer.clone(),
+                                index_bytes: rec.mesh.index_bytes,
+                                first_index,
+                                index_count,
+                                base_vertex: sub.base_vertex,
+                            },
+                        });
+                    }
                 }
 
                 if filter.sort_mode != SortMode::None {
@@ -1084,7 +1115,7 @@ impl FrameRendererLists {
         // Pass 4: Pack Vertex Slot 1 `DrawInstanceBuffer` sequentially in sorted draw order.
         let mut storage_lists = Vec::new();
         for &list_id in alive_list_ids {
-            let Some(resolved_draws) = resolved_lists.get(&list_id) else {
+            let Some(resolved_draws) = resolved_lists.get_mut(&list_id) else {
                 continue;
             };
             let Some(compiled) = self.system.compiled_mut(list_id) else {
@@ -1096,11 +1127,11 @@ impl FrameRendererLists {
                 if let DrawBindingMode::Storage { instance_slot } = &mut item.binding_mode {
                     let ref_idx = *instance_slot as usize;
                     if let Some(inst) = resolved_draws
-                        .get(ref_idx)
-                        .and_then(Option::as_ref)
-                        .and_then(|rd| rd.storage_instance)
+                        .get_mut(ref_idx)
+                        .and_then(Option::as_mut)
+                        .and_then(|rd| rd.storage_instance.as_mut())
                     {
-                        *instance_slot = resources.draw_instances.push(inst)?;
+                        *instance_slot = inst.slot(&mut resources.draw_instances)?;
                         list_has_storage = true;
                     }
                 }
@@ -1118,5 +1149,29 @@ impl FrameRendererLists {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shadow_instance_tests {
+    use super::*;
+
+    #[test]
+    fn split_ranges_reuse_one_slot_even_when_interleaved_after_sorting() {
+        let mut buf = DrawInstanceBuffer::new();
+        let mut first = StorageInstance::Pending(DrawInstance {
+            object_index: 15,
+            material_index: 9,
+        });
+        let mut second = StorageInstance::Pending(DrawInstance {
+            object_index: 27,
+            material_index: 5,
+        });
+        assert_eq!(buf.push(DrawInstance::default()).unwrap(), 0);
+        assert_eq!(first.slot(&mut buf).unwrap(), 1);
+        assert_eq!(second.slot(&mut buf).unwrap(), 2);
+        assert_eq!(first.slot(&mut buf).unwrap(), 1);
+        assert_eq!(second.slot(&mut buf).unwrap(), 2);
+        assert_eq!(buf.used_instances(), 3);
     }
 }

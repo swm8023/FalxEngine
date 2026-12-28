@@ -51,9 +51,12 @@ fn trims_only_whole_blocks_relative_to_each_indexed_draw() {
             )
         };
         // The prefix is ineligible. Two separated visible blocks stay in one draw.
-        assert_eq!(range(0, 8.), Some((0, 3)));
-        assert_eq!(range(1, 0.), Some((3 + 3 * 3072, 10 * 3072)));
-        assert_eq!(range(1, -2.), Some((3 + 16 * 3072, 3)));
+        assert_eq!(range(0, 8.), Some(IndexRanges::single(0, 3)));
+        assert_eq!(
+            range(1, 0.),
+            Some(IndexRanges::single(3 + 3 * 3072, 10 * 3072))
+        );
+        assert_eq!(range(1, -2.), Some(IndexRanges::single(3 + 16 * 3072, 3)));
         assert_eq!(range(1, 8.), None);
     }
 }
@@ -79,7 +82,7 @@ fn large_world_offsets_keep_boundary_blocks_visible_to_the_shader() {
     let bounds = ShadowBlocks::build(&mesh).unwrap();
     assert_eq!(
         bounds.visible_indices(1, &mesh.submeshes[1], &frustum(vp), model),
-        Some((3, 3072))
+        Some(IndexRanges::single(3, 3072))
     );
 }
 
@@ -88,7 +91,7 @@ fn invalid_transforms_conservatively_keep_the_full_range() {
     let mesh = fixture(3);
     let bounds = ShadowBlocks::build(&mesh).unwrap();
     let sub = &mesh.submeshes[1];
-    let full = Some((sub.first_index, sub.index_count));
+    let full = Some(IndexRanges::single(sub.first_index, sub.index_count));
     let projection = frustum(Mat4::IDENTITY);
     let mut model = Mat4::IDENTITY;
     model.x_axis.w = 0.01;
@@ -166,14 +169,18 @@ fn retains_every_potentially_visible_triangle_in_homogeneous_clip_space() {
             * Mat4::from_scale(Vec3::new(-1., 0.8, 1.3));
         let range = bounds.visible_indices(1, sub, &light, model);
         if i == 0 {
-            assert_eq!(range, Some((sub.first_index, 3072)));
+            assert_eq!(range, Some(IndexRanges::single(sub.first_index, 3072)));
         }
         for (tri, indices) in mesh.indices[sub.first_index as usize..]
             .chunks_exact(3)
             .enumerate()
         {
             let first = sub.first_index + (tri * 3) as u32;
-            if range.is_some_and(|(start, count)| first >= start && first + 3 <= start + count) {
+            if range.is_some_and(|r| {
+                std::iter::once(r.first)
+                    .chain(r.second)
+                    .any(|(start, count)| first >= start && first + 3 <= start + count)
+            }) {
                 retained += 1;
                 continue;
             }
@@ -190,4 +197,58 @@ fn retains_every_potentially_visible_triangle_in_homogeneous_clip_space() {
         }
     }
     assert!(retained > 0 && skipped > 0);
+}
+
+#[test]
+fn split_keeps_only_one_large_gap_and_preserves_the_tail() {
+    let mut mesh = fixture(-7);
+    let visible = mesh.indices[3 + 3 * 3072..6 + 3 * 3072].to_vec();
+    let hidden = mesh.indices[3..6].to_vec();
+    mesh.indices.truncate(3);
+    for (block, n) in [
+        (&hidden, 2),
+        (&visible, 1),
+        (&hidden, 33),
+        (&visible, 1),
+        (&hidden, 51),
+    ] {
+        mesh.indices.extend(block.repeat(n * 1024));
+    }
+    mesh.indices.extend(visible);
+    mesh.submeshes[1].index_count = mesh.indices.len() as u32 - 3;
+    let bounds = ShadowBlocks::build(&mesh).unwrap();
+    let ranges = bounds
+        .visible_indices(
+            1,
+            &mesh.submeshes[1],
+            &frustum(Mat4::IDENTITY),
+            Mat4::IDENTITY,
+        )
+        .unwrap();
+    assert_eq!(ranges.first, (3 + 2 * 3072, 35 * 3072));
+    assert_eq!(ranges.second, Some((3 + 88 * 3072, 3)));
+}
+
+#[test]
+fn gap_search_matches_exhaustive_scan_and_never_splits_at_the_threshold() {
+    for a in [0, 1, 31, 32, 33, 34, 64, 95, 128] {
+        for b in [0, 1, 31, 32, 33, 34, 64, 95, 128] {
+            for c in [0, 1, 32, 33, 65, 137] {
+                let live = [5, 6 + a, 7 + a + b, 8 + a + b + c];
+                let mut expected = None;
+                let mut width = 32;
+                for pair in live.windows(2) {
+                    let gap = pair[0] + 1..pair[1];
+                    if gap.len() > width {
+                        width = gap.len();
+                        expected = Some(gap);
+                    }
+                }
+                assert_eq!(
+                    largest_gap(live[0], live[3], |i| live.contains(&i)),
+                    expected
+                );
+            }
+        }
+    }
 }
