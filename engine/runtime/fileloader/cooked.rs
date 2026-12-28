@@ -135,7 +135,7 @@ pub struct MeshAsset {
 }
 
 /// Import-time projection in draw order. Does not retain vertices, indices or skin data.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GeometryInfo {
     pub aabb_min: [f32; 3],
     pub aabb_max: [f32; 3],

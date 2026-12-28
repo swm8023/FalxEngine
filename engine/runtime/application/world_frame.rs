@@ -213,6 +213,7 @@ fn play_schedule() -> Schedule {
 }
 
 fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
+    ecs.init_resource::<lod_cut::rules::LodRuleTable>();
     ecs.init_resource::<lod_cut::BindingWork>();
     ecs.init_resource::<lod_cut::BindingStats>();
     demand::init(ecs);
@@ -240,6 +241,7 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
                 commit_levels,
                 evaluate_cells,
                 commit_cells,
+                lod_cut::rules::apply_lod_rules,
                 lod_cut::select_lod,
                 lod_cut::mesh_demand,
                 lod_cut::material_demand,

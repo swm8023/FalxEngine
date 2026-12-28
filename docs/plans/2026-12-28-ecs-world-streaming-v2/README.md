@@ -33,6 +33,29 @@
 
 距离分界为 30、80、160 米，最大范围为 300 米。两份实例初始都距相机 120 米，倍率 1 选 LOD2，倍率 2 选 LOD1。超过最大范围两者都退出正常显示。A 比对各档几何、槽与来源，B 验证规则共享、倍率、窗口和撤销，C 验证从入口和一个 Cell 获得完整选档输入。再用两个 Cell 验证局部编号不同、共享定义复用和卸载后的有效性。最终联测必须走真实接口。
 
+## 首批集成接口与第二批边界
+
+[集成记录](plan-integration.md)对应提交 `88dc5c3` 之后的联测。A、B、C 各计划保留独立验证时的接口和测量。后续以以下签名和仓库源码为准。
+
+### 数据和顺序
+
+1. 旧单档和多档几何经 `cook::map::resolve_inputs` 调用 `MeshDefinition::from_renderer`。逻辑资产用 `ResolvedInput::from_model`。同版本中相同几何序列和默认参数复用一份定义。实例覆盖与距离倍率单独传入，不能把实例覆盖写回默认值。
+2. `MAP_VERSION = 6`，工程缓存为 `.falx/cache/maps-v6/`。版本 5 中的模型槽、空例外及阈值表示已经更换。重新 Cook，不迁移或删除用户源文件。通过 `MapEntry::decode_cell` 校验入口与字节，保留整个 `DecodedCell` 到安装完成。只调用兼容接口 `CellAsset::decode` 会丢失局部表。
+3. D 创建新的基础实体并提供与文件行对齐的 `&[Option<Entity>]`，删除或已游离的行传 `None`。模型行由 `streaming::install_cell_models(ecs, platform, &cell, entities)` 安装。禁止在同一行预装旧 MeshRenderer、CompactMeshRenderer 或 LodCutNode。无模型的范围、层和分组另按原组件处理。安装失败回滚整份基础实体和关系，在所有步骤成功后才发布激活。基本变换和实例组编号以放置路径为准。
+4. 公共帧顺序为 `commit_cells → apply_lod_rules → select_lod → mesh_demand → material_demand → commit_bindings`。规则含每档的完整阈值，末档预取边界、最大显示距离和倍率相互独立。规则源使用 `MeshHandle::rule_source()`，相同规则可由不同来源共享。游离只转移归属和持有。真实卸载才移除组件，释放描述并使下次规则提交处理移除事件。
+5. E 按已安装的紧凑实例与选定档位调用 `MeshDescriptors::resolve`。仅在相关需求改变时重算。保护最后一份可用表现直到新绑定与代理交接成功。既有直接创建的渲染组件仍须可用，检查无选档的单档实例、蒙皮及延迟释放。
+6. F 在编辑命令中使用 `app.dispatch(ResidenceEdit { world, instance, address, change, action })`。类型在 `scene::streaming::edit_residency`。地址是源地图 UID 和 `World::instance_path` 的完整持久 ID 路径。修改序号单调递增，保存回执携带冻结时的序号。第一次有效修改以及保存中再次编辑提交 Detach，删除提交 Delete，取消或恢复干净状态提交 Restore。确认 Cook 版本后才可提交 Saved，目标为新 Cell UID，已删除则为空。返回 true 表示命令已被接收。D 在结构提交点、Level 或 Cell 退出前恰好一次调用 `world.take_residence_edits()`，执行子树转移、抑制旧内容、归回及实际结果通知。不能将接收回执当成归回完成。
+
+### 文件与交接
+
+| 专项 | 额外写入边界 | 联测要求 |
+|---|---|---|
+| D | 负责 runtime 的文件挂卸、版本化字节解码、放置与结构提交。可改 `scene/streaming/streaming.rs`、`scene/scene.rs`、`scene/streaming/cell_models.rs` 和文件加载模块。独占结构消费者，保持对外命令兼容 | 从入口和 Cell 实际装入、退出及重入，测试重复放置和失效回执。保留局部表，校验放置变换及组映射 |
+| E | 负责需求、绑定、提取、资源持有及回收。可改 `scene/streaming/lod_cut/`、`scene/streaming/lod_cut.rs` 与 `scene/assets.rs`。避免触及 D 的结构文件 | 以已解码的真实紧凑实例验证目标几何、槽位、原址 HLOD 及释放。校验未改变帧的实际访问和上传量 |
+| F | 负责 editor Rust 和工程服务命令生产。可改 `engine/tools/cli/project_server/` 相关协议与 `engine/runtime/application/world_frame.rs` 的事件投影。保留首批帧序 | 真实服务差量保存、临时 Play 版本、冲突和撤销。使用正式命令接口。D 的结构结果在集成时做联合验证 |
+
+各自仅操作本工作树。新增跨模块改动在交接中列明，由集成统一合入、检查兼容迁移并验证。编辑器实际归回、渲染绑定和大地图客户端通路仍属于第二批验收。
+
 ## 同步后基线
 
 集成提交 `44d94df` 包含 ECS 分支 `f715a8f`、批准稿 `e27f417` 和主线 `5d2d6c2`。合并保留了烘焙光遮挡组件、光照混合限制、前后帧动画时间、阴影清除预热及 ECS 性能计时。

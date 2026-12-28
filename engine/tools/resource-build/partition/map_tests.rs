@@ -3,7 +3,8 @@ use crate::meta::CookPlatform;
 use falx_runtime::{
     fileloader::{cooked::MaterialOverride, ecs_asset::Record, world_format::LodMetric},
     scene::components::{
-        DisplayName, EditorOnly, Hierarchy, LevelRefSpec, MeshRendererSpec, Pose, SectionBoxMode,
+        DisplayName, EditorOnly, Hierarchy, LevelRefSpec, LodSpec, MeshRendererSpec, Pose,
+        SectionBoxMode,
     },
 };
 fn uid(i: u64) -> AssetUid {
@@ -25,48 +26,225 @@ fn row(id: u32, x: f32) -> Record {
     });
     r
 }
-fn tower() -> ResolvedInput {
-    ResolvedInput {
-        model: Some(ModelTableEntry {
-            uid: uid(1),
-            version: "rev1".into(),
-            bounds: ([-2.; 3], [2.; 3]),
-            slots: [("10".into(), Some(uid(2))), ("20".into(), Some(uid(3)))].into(),
-            tiers: [
-                vec!["10", "20", "10"],
-                vec!["20", "10"],
-                vec!["10"],
-                vec!["10"],
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, slots)| GeometryRef {
-                geometry: uid(i as u64 + 10),
-                segments: slots.into_iter().map(String::from).collect(),
-                exceptions: if i == 1 {
-                    [("20".into(), uid(4))].into()
-                } else {
-                    Default::default()
-                },
-            })
-            .collect(),
-        }),
-        rule: Some(RuleTableEntry {
-            metric: LodMetric::Distance,
-            entry: 0,
-            thresholds: vec![30., 80., 160.],
-            hysteresis: 0.1,
-            preload: 0.15,
-        }),
-        range: Some(300.),
-        multiplier: 1.,
-        overrides: vec![MaterialOverride {
-            slot: "10".into(),
-            material: uid(5),
-            lod: None,
-        }],
+#[test]
+fn cook_reuses_descriptors_across_instance_assignments() {
+    use crate::cook::map::{project_geometry, resolve_inputs};
+    use falx_runtime::{fileloader::cooked::CookedAsset, scene::assets::fallback_cube_mesh};
+
+    let mut doc = Document::new("scene", uid(92), "repeated geometry".into());
+    for id in 1..=10_000 {
+        let mut r = row(id, id as f32);
+        let renderer = serde_json::json!({
+            "mesh":uid(1), "lod_meshes":[if id == 10_000 { uid(3) } else { uid(2) }],
+            "materials": if id == 1 { vec![uid(17)] } else { vec![] }
+        });
+        r.put(serde_json::from_value::<MeshRendererSpec>(renderer).unwrap());
+        r.put(
+            serde_json::from_value::<LodSpec>(serde_json::json!({
+                "levels":[{"threshold":50.},{"threshold":250.}], "lod_range":300.
+            }))
+            .unwrap(),
+        );
+        doc.entities.push(r);
     }
+    doc.next_id = 10_001;
+    let mut loads = 0;
+    let inputs = resolve_inputs(&doc, |id| {
+        loads += 1;
+        project_geometry(id, "v1".into(), CookedAsset::Mesh(fallback_cube_mesh()))
+    })
+    .unwrap();
+    assert_eq!(loads, 3);
+    let model = |id| inputs[&id].model.as_ref().unwrap();
+    assert!((2..10_000).all(|id| std::sync::Arc::ptr_eq(model(1), model(id))));
+    assert_ne!(model(1).version, model(10_000).version);
+    assert_eq!(inputs[&1].rule.as_ref().unwrap().thresholds, [50., 250.]);
+    assert_eq!(inputs[&1].range, Some(300.));
+    assert!(inputs[&2].overrides.is_empty());
 }
+
+fn tower() -> ResolvedInput {
+    use falx_runtime::{
+        fileloader::cooked::MaterialSlot,
+        scene::components::{MeshDefinition, MeshLevel, MeshLodDefaults},
+    };
+    let slot = |id: &str, material| MaterialSlot {
+        id: id.into(),
+        display_name: format!("slot {id}"),
+        default_material: material,
+    };
+    let definition = MeshDefinition {
+        uid: uid(1),
+        aabb_min: [-2.; 3],
+        aabb_max: [2.; 3],
+        slots: vec![slot("10", Some(uid(2))), slot("20", Some(uid(3)))],
+        levels: [
+            vec!["10", "20", "10"],
+            vec!["20", "10"],
+            vec!["10"],
+            vec!["10"],
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, slots)| MeshLevel {
+            geometry: uid(i as u64 + 10),
+            ranges: slots.into_iter().map(String::from).collect(),
+            exceptions: match i {
+                1 => vec![slot("20", Some(uid(4)))],
+                3 => vec![slot("10", None)],
+                _ => vec![],
+            },
+        })
+        .collect(),
+        lod: MeshLodDefaults {
+            metric: LodMetric::Distance,
+            entry_lod: 0,
+            thresholds: vec![30., 80., 160., 275.],
+            lod_range: Some(300.),
+            hysteresis_ratio: 0.1,
+            preload_margin_ratio: 0.15,
+        },
+    };
+    let mut renderer: MeshRendererSpec =
+        serde_json::from_value(serde_json::json!({"mesh":definition.uid})).unwrap();
+    renderer.material_overrides.push(MaterialOverride {
+        slot: "10".into(),
+        material: uid(5),
+        lod: None,
+    });
+    ResolvedInput::from_model(
+        ModelTableEntry {
+            version: "rev1".into(),
+            definition,
+        },
+        &renderer,
+        None,
+        1.,
+    )
+    .unwrap()
+}
+/// Input comes solely from MapEntry::decode_cell; neither model nor LOD is injected at mount.
+fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &str) {
+    use falx_runtime::{
+        fileloader::ecs_asset::PersistentId,
+        foundation::WorldId,
+        residency::AssetLifecycleManager,
+        scene::{
+            AssetStore, CompactMeshRenderer, LodCutNode, MeshDescriptors, MeshRenderer, World,
+            WorldTransform,
+            components::MaterialSource,
+            streaming::{
+                StreamingSource, install_cell_models,
+                lod_cut::rules::{EffectiveLod, LodRuleTable},
+                step_lod_residency_and_cut,
+            },
+        },
+    };
+    let mut world = World::new(WorldId(92));
+    let source = world
+        .ecs
+        .spawn((StreamingSource::default(), WorldTransform::default()))
+        .id();
+    let mut ids = Vec::new();
+    for cell in [first, second] {
+        let destinations: Vec<_> = cell
+            .cell
+            .entities
+            .iter()
+            .map(|r| {
+                let mut wt = WorldTransform::default();
+                wt.model.w_axis.x = r.require::<Pose>().unwrap().translation[0];
+                Some(world.ecs.spawn((PersistentId(r.id), wt)).id())
+            })
+            .collect();
+        let mut invalid = destinations.clone();
+        invalid[1] = invalid[0];
+        assert!(install_cell_models(&mut world.ecs, platform, cell, &invalid).is_err());
+        assert!(
+            world
+                .ecs
+                .get::<CompactMeshRenderer>(destinations[0].unwrap())
+                .is_none()
+        );
+        install_cell_models(&mut world.ecs, platform, cell, &destinations).unwrap();
+        ids.extend(destinations.into_iter().flatten());
+    }
+    assert_eq!(ids.len(), 4);
+    let store = AssetStore::default();
+    let mut lifecycle = AssetLifecycleManager::default();
+    step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+    let rules = world.ecs.resource::<LodRuleTable>();
+    assert!(rules.errors().is_empty(), "{:?}", rules.errors());
+    let receipt = rules.receipt(ids[0]).unwrap();
+    assert_eq!(rules.references(receipt.index), 4);
+    let descriptors = world.ecs.resource::<MeshDescriptors>();
+    assert_eq!(descriptors.len(), 2);
+    let renderer = |i: usize| world.ecs.get::<CompactMeshRenderer>(ids[i]).unwrap();
+    let handle = renderer(0).handle();
+    assert_eq!(handle, renderer(3).handle());
+    assert_eq!(descriptors.references(handle), 3);
+    assert_eq!(
+        descriptors.get(handle).unwrap().lod.thresholds.last(),
+        Some(&275.)
+    );
+    for (i, expected) in [Some(2), Some(1), None, None].into_iter().enumerate() {
+        assert!(world.ecs.get::<MeshRenderer>(ids[i]).is_none());
+        let params = world.ecs.get::<EffectiveLod>(ids[i]).unwrap();
+        assert_eq!(params.rule_index(), receipt.index);
+        assert_eq!(params.max_range(), 300.);
+        let node = world.ecs.get::<LodCutNode>(ids[i]).unwrap();
+        assert_eq!(node.target_lod, expected);
+        if let Some(level) = node.target_lod {
+            let draw = descriptors.resolve(renderer(i), level, &[]).unwrap();
+            assert_eq!(draw.geometry, uid(10 + level as u64));
+            assert_eq!(node.tiers[level as usize].mesh, draw.geometry);
+            assert_eq!(draw.ranges.last().unwrap().material, Some(uid(5)));
+            if level == 1 {
+                assert_eq!(draw.ranges[0].material, Some(uid(4)));
+                assert_eq!(draw.ranges[0].source, MaterialSource::ModelLod);
+            } else {
+                assert_eq!(draw.ranges.len(), 1);
+            }
+        }
+    }
+    let unmodified = descriptors.resolve(renderer(3), 3, &[]).unwrap();
+    assert_eq!(unmodified.ranges[0].material, None);
+    assert_eq!(unmodified.ranges[0].source, MaterialSource::Fallback);
+
+    world
+        .ecs
+        .get_mut::<WorldTransform>(source)
+        .unwrap()
+        .model
+        .w_axis
+        .x = -181.;
+    step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+    assert!(
+        ids.iter()
+            .all(|&e| world.ecs.get::<LodCutNode>(e).unwrap().target_lod.is_none())
+    );
+    for group in ids.chunks_exact(2) {
+        for &e in group {
+            assert!(world.ecs.despawn(e));
+        }
+        step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+        let live = usize::from(group[0] == ids[0]);
+        assert_eq!(
+            world.ecs.resource::<MeshDescriptors>().references(handle),
+            live
+        );
+        assert_eq!(
+            world
+                .ecs
+                .resource::<LodRuleTable>()
+                .references(receipt.index),
+            live * 2
+        );
+    }
+    assert!(world.ecs.resource::<MeshDescriptors>().is_empty());
+    assert!(!world.ecs.resource::<LodRuleTable>().accepts(receipt));
+}
+
 #[test]
 fn map_roundtrip_tower_and_domains() {
     let mut doc = Document::new("scene", uid(9), "Tower".into());
@@ -76,12 +254,17 @@ fn map_roundtrip_tower_and_domains() {
         let mut r = row(id, if id < 3 { 120. } else { 1200. });
         let mut input = tower();
         if id == 3 {
-            input.model.as_mut().unwrap().uid = uid(6);
+            std::sync::Arc::make_mut(input.model.as_mut().unwrap())
+                .definition
+                .uid = uid(6);
         }
         if id == 2 {
             input.multiplier = 2.;
         }
-        r.put(serde_json::from_value::<MeshRendererSpec>(serde_json::json!({"mesh":input.model.as_ref().unwrap().uid,"material_overrides":input.overrides})).unwrap());
+        if id == 4 {
+            input.overrides.clear();
+        }
+        r.put(serde_json::from_value::<MeshRendererSpec>(serde_json::json!({"mesh":input.model.as_ref().unwrap().definition.uid,"material_overrides":input.overrides})).unwrap());
         inputs.insert(id, input);
         doc.entities.push(r);
     }
@@ -195,14 +378,15 @@ fn map_roundtrip_tower_and_domains() {
         assert_eq!(first.rules.len(), 1);
         assert_eq!(first.instances[0].model, Some(0));
         assert_eq!(first.instances[1].multiplier, 2.);
-        assert_eq!(first.models[0], tower().model.unwrap());
+        assert_eq!(&first.models[0], tower().model.as_deref().unwrap());
         assert_eq!(first.rules[0], tower().rule.unwrap());
         assert_eq!(first.overrides[0], tower().overrides);
         assert_eq!(first.instances[0].range, Some(300.));
         let second = read(4);
         assert_eq!(second.instances[1].model, Some(1));
+        check_runtime_models(&first, &second, &entry.platform);
         drop(first);
-        assert_eq!(second.models[1], tower().model.unwrap());
+        assert_eq!(&second.models[1], tower().model.as_deref().unwrap());
         let mut bad = second;
         bad.instances[0].model = Some(10);
         assert!(bad.encode().is_err());
@@ -233,14 +417,10 @@ fn map_roundtrip_tower_and_domains() {
     };
     assert!(cook(&doc, &BTreeMap::new()).is_err());
     let mut invalid = inputs.clone();
-    invalid
-        .get_mut(&1)
-        .unwrap()
-        .model
-        .as_mut()
-        .unwrap()
+    std::sync::Arc::make_mut(invalid.get_mut(&1).unwrap().model.as_mut().unwrap())
+        .definition
         .slots
-        .remove("20");
+        .retain(|s| s.id != "20");
     assert!(cook(&doc, &invalid).is_err());
     doc.entities[0].put(Hierarchy {
         parent: Some(1),

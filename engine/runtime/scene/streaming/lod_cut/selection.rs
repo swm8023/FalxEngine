@@ -9,6 +9,7 @@ use crate::ecs::{
 #[derive(crate::ecs::query::QueryData)]
 pub(crate) struct Inputs {
     renderer: Option<&'static MeshRenderer>,
+    compact: Option<&'static crate::scene::CompactMeshRenderer>,
     visibility: Option<&'static Visibility>,
     mode: Option<&'static AssetLoadMode>,
     level: Option<&'static LevelActivity>,
@@ -210,7 +211,12 @@ fn gates(
     let display = active
         && input.visibility.as_ref().is_none_or(|v| v.0)
         && input.renderer.as_ref().map_or_else(
-            || views.draws(DEFAULT_RENDER_LAYER_MASK, true),
+            || {
+                input.compact.map_or_else(
+                    || views.draws(DEFAULT_RENDER_LAYER_MASK, true),
+                    |mr| views.draws(mr.render_layer_mask, mr.cast_shadow()),
+                )
+            },
             |mr| views.draws(mr.render_layer_mask, mr.cast_shadow),
         );
     let mode = input.mode.copied().unwrap_or_default();
@@ -539,7 +545,9 @@ pub(crate) fn select_lod(
         if change.is_none()
             && !node_changed
             && !source_presence_changed
-            && !(grouped && handoff_changed)
+            // A leaf depends only on its own parent's force_entry, already
+            // checked by both window paths. Proxies never cache their group
+            // intent. The commit pass still evaluates changes to the cut.
             && !projection_changed
             && if indexed {
                 window.hit(value, outside, force_entry)

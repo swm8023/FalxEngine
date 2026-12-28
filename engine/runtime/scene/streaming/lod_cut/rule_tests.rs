@@ -50,6 +50,55 @@ fn tower_world() -> (World, Entity) {
 }
 
 #[test]
+fn leaf_window_tracks_its_parent_not_unrelated_group_edits() {
+    let (mut world, e) = tower_world();
+    world.ecs.get_mut::<LodCutNode>(e).unwrap().parent_group_id = Some(7);
+    let mut groups = GroupResidencyTable::default();
+    for group_id in [7, 8] {
+        groups.states.push(GroupResidencyState::from_desc(
+            &GroupDesc {
+                group_id,
+                parent_group_id: None,
+                center: [0.; 3],
+                radius: 1.,
+                metric: LodMetric::Distance,
+                enter_threshold: 10.,
+                exit_threshold: 12.,
+                total_children: 1,
+                proxy_section: None,
+                data_layers: vec![],
+            },
+            &HashSet::new(),
+        ));
+    }
+    groups.reindex();
+    world.ecs.insert_resource(groups);
+    world
+        .ecs
+        .insert_resource(StreamingSources(smallvec::smallvec![([700., 0., 0.], 1.)]));
+    let store = AssetStore::default();
+    let mut mgr = AssetLifecycleManager::default();
+    let mut frame = |world: &mut World| {
+        step_lod_residency_and_cut(world, &store, &mut mgr);
+        world.ecs.get::<LodCutNode>(e).unwrap().target_lod
+    };
+    assert_eq!(frame(&mut world), None);
+    assert_eq!(frame(&mut world), None);
+    for (id, expect, reads) in [(8, None, 0), (7, Some(0), 1)] {
+        world
+            .ecs
+            .resource_mut::<GroupResidencyTable>()
+            .get_mut(id)
+            .unwrap()
+            .manual_pin_count = 1;
+        assert_eq!(frame(&mut world), expect);
+        let stats = world.ecs.resource::<BindingStats>();
+        assert_eq!(stats.lod_rule_reads, reads);
+        assert_eq!(stats.lod_reused, 1 - reads);
+    }
+}
+
+#[test]
 fn indexed_window_motion_and_gates() {
     let (mut world, e) = tower_world();
     let store = AssetStore::default();

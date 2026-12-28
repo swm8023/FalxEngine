@@ -326,8 +326,8 @@ fn release_map_includes_delayed_geometry_without_description_objects() {
         assert_eq!(map.cells.len(), 1);
         let cell = entry.manifest.persistent_section;
         let decoded = entry.decode_cell(cell, &map.cells[&cell]).unwrap();
-        assert_eq!(decoded.models[0].tiers[1].geometry, far);
-        assert_eq!(decoded.rules[0].thresholds, [30.]);
+        assert_eq!(decoded.models[0].definition.levels[1].geometry, far);
+        assert_eq!(decoded.rules[0].thresholds, [30., 300.]);
         assert_eq!(
             decoded.cell.entities[0]
                 .require::<MeshRendererSpec>()

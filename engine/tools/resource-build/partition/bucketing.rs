@@ -41,7 +41,7 @@ pub(super) fn world_bounds(
     let world = compose_transform(parent, pose_to_transform(&rec.require::<Pose>()?));
     let (min, max) = input
         .and_then(|v| v.model.as_ref())
-        .map(|m| m.bounds)
+        .map(|m| (m.definition.aabb_min, m.definition.aabb_max))
         .unwrap_or(([-1.; 3], [1.; 3]));
     let (min, max) = transform_aabb(world, min, max);
     Ok((world, min, max))

@@ -280,7 +280,7 @@ fn network_pair(server: &Arc<ProjectServer>, receipt: &serde_json::Value, manife
     shutdown.stop();
     worker.join().unwrap().unwrap();
     assert_eq!(
-        decoded.models[0].tiers[0].geometry,
+        decoded.models[0].definition.levels[0].geometry,
         builtin_uids::cube_mesh()
     );
     let trace = requests.lock().unwrap();

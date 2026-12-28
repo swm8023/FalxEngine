@@ -1,58 +1,44 @@
-//! Adapter for existing single-geometry assets. Once projected, retain only
-//! bounds, slot identities and defaults. A logical model importer may instead
-//! pass resolved inputs straight to partition::build_map.
+//! Project geometry once per source UID. Use the same model and slot semantics
+//! for source import, map Cook, and the editor's effective-material view.
 use super::*;
 use falx_runtime::{
-    fileloader::{ecs_asset::Document, world_format::cell_codec::*},
+    fileloader::{cooked::GeometryInfo, ecs_asset::Document, world_format::cell_codec::*},
     foundation::ensure,
-    scene::components::{LodSpec, MeshRendererSpec},
+    scene::components::{LodSpec, MeshDefinition, MeshLodDefaults, MeshRendererSpec},
 };
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct GeometryProjection {
+    pub uid: AssetUid,
+    pub version: String,
+    info: GeometryInfo,
+}
 
 pub fn project_geometry(
     uid: AssetUid,
     version: String,
     asset: CookedAsset,
-) -> Result<ModelTableEntry> {
+) -> Result<GeometryProjection> {
     let CookedAsset::Mesh(mesh) = asset else {
         return Err(Error(format!("{uid}: expected geometry")));
     };
-    let mut slots = BTreeMap::new();
-    let mut segments = Vec::new();
-    for (n, sub) in mesh.submeshes.into_iter().enumerate() {
-        let id = if sub.slot_id.is_empty() {
-            format!("legacy/{uid}/{n}")
-        } else {
-            sub.slot_id
-        };
-        if let Some(old) = slots.insert(id.clone(), sub.default_material) {
-            ensure(
-                old == sub.default_material,
-                &format!("{uid}: conflicting defaults for {id}"),
-            )?;
-        }
-        segments.push(id);
-    }
-    Ok(ModelTableEntry {
+    Ok(GeometryProjection {
         uid,
         version,
-        bounds: (mesh.aabb_min, mesh.aabb_max),
-        slots,
-        tiers: vec![GeometryRef {
-            geometry: uid,
-            segments,
-            exceptions: BTreeMap::new(),
-        }],
+        info: mesh.geometry_info(),
     })
 }
 
-/// Input must already have passed Document::normalize, including legacy inline LOD migration.
-/// Positional assignments (including empty slots) stay on the original component row.
+/// The source has been normalized by the document loader. Projection is pure:
+/// it neither mutates the scene nor persists an instance override on the model.
 pub fn resolve_inputs(
     doc: &Document,
-    mut load: impl FnMut(AssetUid) -> Result<ModelTableEntry>,
+    mut load: impl FnMut(AssetUid) -> Result<GeometryProjection>,
 ) -> Result<BTreeMap<u32, ResolvedInput>> {
     let mut projections = BTreeMap::new();
+    let mut descriptors = BTreeMap::<_, std::sync::Arc<ModelTableEntry>>::new();
     let mut result = BTreeMap::new();
+    let file = doc.uid.to_string();
     for row in &doc.entities {
         let renderer = row.read::<MeshRendererSpec>()?.filter(|m| !m.mesh.is_nil());
         let lod = row.read::<LodSpec>()?;
@@ -64,76 +50,68 @@ pub fn resolve_inputs(
             overrides: vec![],
             range: lod.as_ref().map(|l| l.lod_range),
             multiplier: 1.,
-            rule: lod.as_ref().map(|l| RuleTableEntry {
-                metric: l.metric,
-                entry: l.entry_lod,
-                hysteresis: l.hysteresis_ratio,
-                preload: l.preload_margin_ratio,
-                // The legacy last tier has its own terminal threshold in the Lod record.
-                thresholds: l
-                    .levels
-                    .iter()
-                    .take(l.levels.len().saturating_sub(1))
-                    .map(|t| t.threshold)
-                    .collect(),
-            }),
+            rule: lod
+                .as_ref()
+                .filter(|l| !l.levels.is_empty())
+                .map(RuleTableEntry::from_lod),
         };
         if let Some(renderer) = renderer {
-            let count = lod.as_ref().map_or(1, |l| l.levels.len().max(1));
-            let mut model = ModelTableEntry {
-                uid: renderer.mesh,
-                version: String::new(),
-                bounds: ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
-                slots: BTreeMap::new(),
-                tiers: vec![],
-            };
-            let mut versions = Vec::new();
+            let count =
+                (renderer.lod_meshes.len() + 1).max(lod.as_ref().map_or(0, |l| l.levels.len()));
+            let mut geometry = Vec::with_capacity(count);
             for level in 0..count {
                 let uid = renderer.mesh_for_lod(level).ok_or_else(|| {
                     Error(format!(
-                        "{} entity {} LOD {level}: missing mesh",
-                        doc.uid, row.id
+                        "{file} entity {} LOD {level}: missing mesh",
+                        row.id
                     ))
                 })?;
                 if let std::collections::btree_map::Entry::Vacant(slot) = projections.entry(uid) {
-                    slot.insert(load(uid).map_err(|e| {
-                        Error(format!("{} entity {} LOD {level}: {e}", doc.uid, row.id))
-                    })?);
+                    let item = load(uid)
+                        .map_err(|e| Error(format!("{file} entity {} LOD {level}: {e}", row.id)))?;
+                    ensure(
+                        item.uid == uid && !item.version.is_empty(),
+                        "wrong geometry projection",
+                    )?;
+                    slot.insert(item);
                 }
-                let item = &projections[&uid];
-                ensure(
-                    item.uid == uid && item.tiers.len() == 1,
-                    "expected single geometry projection",
-                )?;
-                versions.push((uid, item.version.clone()));
-                for i in 0..3 {
-                    model.bounds.0[i] = model.bounds.0[i].min(item.bounds.0[i]);
-                    model.bounds.1[i] = model.bounds.1[i].max(item.bounds.1[i]);
-                }
-                let mut tier = item.tiers[0].clone();
-                for (slot, mat) in &item.slots {
-                    let default = model.slots.entry(slot.clone()).or_insert(*mat);
-                    if *default != *mat {
-                        if let Some(mat) = mat {
-                            tier.exceptions.insert(slot.clone(), *mat);
-                        } else {
-                            // Absence of a legacy default must not inherit a different tier's material.
-                            let unique = format!("legacy/{uid}/{slot}");
-                            for segment in &mut tier.segments {
-                                if segment == slot {
-                                    segment.clone_from(&unique);
-                                }
-                            }
-                            model.slots.insert(unique, None);
-                        }
-                    }
-                }
-                model.tiers.push(tier);
+                geometry.push(uid);
             }
-            model.version =
-                digest(&serde_json::to_vec(&versions).map_err(|e| Error(e.to_string()))?);
-            resolved.model = Some(model);
-            resolved.overrides = renderer.material_overrides;
+            // The projection cache lives for one map version. A base mesh can be
+            // reused in different tier orders. Instance overrides do not split it.
+            let profile = MeshLodDefaults::from_lod(lod.as_ref());
+            let key = (
+                geometry,
+                serde_json::to_vec(&profile).map_err(|e| Error(e.to_string()))?,
+            );
+            let model = match descriptors.entry(key) {
+                std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let definition = MeshDefinition::from_renderer(
+                        &file,
+                        row.id,
+                        &renderer,
+                        lod.as_ref(),
+                        |id| projections.get(&id).map(|p| &p.info),
+                    )?;
+                    let versions: Vec<_> = e
+                        .key()
+                        .0
+                        .iter()
+                        .map(|uid| &projections[uid].version)
+                        .collect();
+                    let version = digest(
+                        &serde_json::to_vec(&(versions, &definition))
+                            .map_err(|e| Error(e.to_string()))?,
+                    );
+                    e.insert(std::sync::Arc::new(ModelTableEntry {
+                        version,
+                        definition,
+                    }))
+                    .clone()
+                }
+            };
+            resolved = ResolvedInput::from_model(model, &renderer, None, 1.)?;
         }
         result.insert(row.id, resolved);
     }

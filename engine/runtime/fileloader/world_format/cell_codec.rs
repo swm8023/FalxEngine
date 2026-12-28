@@ -7,13 +7,16 @@ use crate::{
         ecs_asset::{Document, FalxComponent},
     },
     foundation::binary::{hex_encode, sha256},
-    scene::components::{EditorOnly, LodSpec, MeshRendererSpec},
+    scene::{
+        components::{EditorOnly, LodSpec, MeshDefinition, MeshLodDefaults, MeshRendererSpec},
+        streaming::lod_cut::rules::LodRule,
+    },
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const MAP_VERSION: u32 = 5;
+pub const MAP_VERSION: u32 = 6;
 const TREE: &[u8; 8] = b"FLXTRE01";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,31 +50,88 @@ pub struct HierarchyItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct GeometryRef {
-    pub geometry: AssetUid,
-    pub segments: Vec<String>,
-    pub exceptions: BTreeMap<String, AssetUid>,
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelTableEntry {
-    pub uid: AssetUid,
     pub version: String,
-    pub bounds: ([f32; 3], [f32; 3]),
-    pub slots: BTreeMap<String, Option<AssetUid>>,
-    pub tiers: Vec<GeometryRef>,
+    pub definition: MeshDefinition,
 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RuleTableEntry {
     pub metric: LodMetric,
     pub entry: u8,
+    /// One per level. The last threshold is used for prefetch, independent of range.
     pub thresholds: Vec<f32>,
     pub hysteresis: f32,
     pub preload: f32,
 }
+
+impl RuleTableEntry {
+    pub fn from_lod(lod: &LodSpec) -> Self {
+        Self::from_defaults(&MeshLodDefaults::from_lod(Some(lod)))
+    }
+
+    pub fn from_defaults(defaults: &MeshLodDefaults) -> Self {
+        Self {
+            metric: defaults.metric,
+            entry: defaults.entry_lod,
+            thresholds: defaults.thresholds.clone(),
+            hysteresis: defaults.hysteresis_ratio,
+            preload: defaults.preload_margin_ratio,
+        }
+    }
+
+    pub fn compile(&self) -> Result<LodRule> {
+        LodRule::new(
+            self.metric,
+            self.entry,
+            self.hysteresis,
+            self.preload,
+            &self.thresholds,
+        )
+        .map_err(|reason| Error(format!("invalid map LOD rule: {reason}")))
+    }
+}
+
+impl ResolvedInput {
+    pub fn from_model(
+        model: impl Into<std::sync::Arc<ModelTableEntry>>,
+        renderer: &MeshRendererSpec,
+        instance: Option<&LodSpec>,
+        multiplier: f32,
+    ) -> Result<Self> {
+        let model = model.into();
+        let defaults = &model.definition.lod;
+        let rule = if let Some(lod) = instance.filter(|lod| !lod.levels.is_empty()) {
+            Some(RuleTableEntry::from_lod(lod))
+        } else {
+            (!defaults.thresholds.is_empty()).then(|| RuleTableEntry::from_defaults(defaults))
+        };
+        ensure(
+            renderer.mesh == model.definition.uid,
+            "model identity mismatch",
+        )?;
+        let range = instance.map(|l| l.lod_range).or(defaults.lod_range);
+        Ok(Self {
+            model: Some(model),
+            rule,
+            overrides: renderer.material_overrides.clone(),
+            range,
+            multiplier,
+        })
+    }
+}
+fn serialize_model<S: serde::Serializer>(
+    model: &Option<std::sync::Arc<ModelTableEntry>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    model.as_deref().serialize(serializer)
+}
+
 /// Per-record builder input. No runtime slots or selection state.
 #[derive(Clone, Debug, Serialize)]
 pub struct ResolvedInput {
-    pub model: Option<ModelTableEntry>,
+    #[serde(serialize_with = "serialize_model")]
+    pub model: Option<std::sync::Arc<ModelTableEntry>>,
     pub rule: Option<RuleTableEntry>,
     pub overrides: Vec<MaterialOverride>,
     pub range: Option<f32>,
@@ -397,7 +457,7 @@ impl DecodedCell {
                 multiplier: 1.,
             };
             if let Some(v) = inputs.get(&row.id) {
-                if let Some(model) = &v.model {
+                if let Some(model) = v.model.as_deref() {
                     refs.model = Some(intern(&mut out.models, &mut models, model)?);
                 }
                 if let Some(rule) = &v.rule {
@@ -425,13 +485,19 @@ impl DecodedCell {
         // Logical identity travels inside the Cell. Only the geometry UIDs
         // below denote payloads, even if legacy files used the same UID.
         for model in &self.models {
-            deps.remove(&model.uid);
+            deps.remove(&model.definition.uid);
         }
         for model in &self.models {
-            deps.extend(model.slots.values().flatten().copied());
-            for tier in &model.tiers {
+            deps.extend(
+                model
+                    .definition
+                    .slots
+                    .iter()
+                    .filter_map(|s| s.default_material),
+            );
+            for tier in &model.definition.levels {
                 deps.insert(tier.geometry);
-                deps.extend(tier.exceptions.values().copied());
+                deps.extend(tier.exceptions.iter().filter_map(|s| s.default_material));
             }
         }
         for list in &self.overrides {
@@ -474,44 +540,22 @@ impl DecodedCell {
             "incomplete Cell batches",
         )?;
         for model in &self.models {
-            ensure(
-                !model.uid.is_nil()
-                    && !model.version.is_empty()
-                    && valid_bounds(model.bounds)
-                    && (1..=256).contains(&model.tiers.len())
-                    && model.slots.keys().all(|s| !s.trim().is_empty()),
-                "invalid model table",
-            )?;
-            for (level, tier) in model.tiers.iter().enumerate() {
-                ensure(
-                    !tier.geometry.is_nil()
-                        && !tier.segments.is_empty()
-                        && tier.segments.iter().all(|s| model.slots.contains_key(s))
-                        && tier.exceptions.keys().all(|s| tier.segments.contains(s)),
-                    &format!("{} invalid geometry or slot at LOD {level}", model.uid),
-                )?;
+            ensure(!model.version.is_empty(), "missing model version")?;
+            model.definition.validate(&self.cell.name, 0)?;
+            if !model.definition.lod.thresholds.is_empty() {
+                RuleTableEntry::from_defaults(&model.definition.lod).compile()?;
             }
         }
         for rule in &self.rules {
-            ensure(
-                rule.thresholds.len() < 256
-                    && rule.entry as usize <= rule.thresholds.len()
-                    && rule.thresholds.iter().all(|t| t.is_finite() && *t >= 0.)
-                    && rule.thresholds.windows(2).all(|w| match rule.metric {
-                        LodMetric::Distance => w[0] < w[1],
-                        LodMetric::ScreenSize => w[0] > w[1],
-                    })
-                    && (0.0..=1.).contains(&rule.hysteresis)
-                    && (0.0..=2.).contains(&rule.preload),
-                "invalid rule table",
-            )?;
+            rule.compile()?;
         }
         for (row, refs) in self.cell.entities.iter().zip(&self.instances) {
             let model = refs.model.map(|i| lookup(&self.models, i)).transpose()?;
             let rule = refs.rule.map(|i| lookup(&self.rules, i)).transpose()?;
             let renderer = row.read::<MeshRendererSpec>()?;
             ensure(
-                model.map(|m| m.uid) == renderer.as_ref().map(|m| m.mesh).filter(|u| !u.is_nil()),
+                model.map(|m| m.definition.uid)
+                    == renderer.as_ref().map(|m| m.mesh).filter(|u| !u.is_nil()),
                 &format!("entity {} missing/mismatched model", row.id),
             )?;
             ensure(
@@ -526,30 +570,20 @@ impl DecodedCell {
                     "missing effective LOD input",
                 )?;
             }
-            if let Some(m) = model
-                && (m.tiers.len() > 1 || rule.is_some())
-            {
+            if let (Some(model), Some(mut spec)) = (model, renderer) {
+                let definition = &model.definition;
                 ensure(
-                    rule.is_some_and(|r| r.thresholds.len() + 1 == m.tiers.len()),
+                    rule.map_or(1, |r| r.thresholds.len()) == definition.levels.len(),
                     "LOD count mismatch",
                 )?;
-            }
-            if let Some(i) = refs.overrides {
-                let mut seen = HashSet::new();
-                for o in lookup(&self.overrides, i)? {
-                    ensure(
-                        seen.insert((&o.slot, o.lod))
-                            && model.is_some_and(|m| {
-                                m.slots.contains_key(&o.slot)
-                                    && o.lod.is_none_or(|l| {
-                                        m.tiers
-                                            .get(l as usize)
-                                            .is_some_and(|t| t.segments.contains(&o.slot))
-                                    })
-                            }),
-                        "invalid material override",
-                    )?;
-                }
+                spec.material_overrides = refs
+                    .overrides
+                    .map(|index| lookup(&self.overrides, index).cloned())
+                    .transpose()?
+                    .unwrap_or_default();
+                definition.validate_renderer(&self.cell.name, row.id, &spec)?;
+            } else {
+                ensure(refs.overrides.is_none(), "material override without model")?;
             }
         }
         Ok(())

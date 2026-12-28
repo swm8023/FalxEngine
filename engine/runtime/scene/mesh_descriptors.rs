@@ -26,6 +26,13 @@ pub struct MeshHandle {
     generation: u32,
 }
 
+impl MeshHandle {
+    /// World-local identity of this model revision for scoped default edits.
+    pub fn rule_source(self) -> u64 {
+        (u64::from(self.generation) << 32) | u64::from(self.slot)
+    }
+}
+
 #[must_use = "release the remap after the batch is installed or cancelled"]
 pub struct MeshRemap(Vec<MeshHandle>);
 impl MeshRemap {

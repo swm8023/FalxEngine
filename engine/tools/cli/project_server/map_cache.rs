@@ -4,7 +4,7 @@ use super::*;
 use falx_build::{
     cook::{
         compress_fcook_bytes,
-        map::{project_geometry, resolve_inputs},
+        map::{GeometryProjection, project_geometry, resolve_inputs},
         resolve_bindings,
     },
     partition::{CellBuild, build_map_incremental, world_manifest_uid_for_scene},
@@ -14,12 +14,12 @@ use falx_build::{
 use falx_runtime::fileloader::{
     cooked::decompress_fcook_if_zstd,
     ecs_asset::Record,
-    world_format::cell_codec::{MAP_VERSION, ModelTableEntry, Purpose, digest},
+    world_format::cell_codec::{MAP_VERSION, Purpose, digest},
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-const ROOT: &str = ".falx/cache/maps-v5";
+const ROOT: &str = ".falx/cache/maps-v6";
 fn object_path(hash: &str) -> String {
     format!("{ROOT}/objects/{hash}")
 }
@@ -150,7 +150,7 @@ impl ProjectServer {
         state: &ProjectState,
         platform: CookPlatform,
         uid: AssetUid,
-    ) -> falx_runtime::foundation::Result<ModelTableEntry> {
+    ) -> falx_runtime::foundation::Result<GeometryProjection> {
         use falx_runtime::foundation::Error;
         let record = state
             .registry
@@ -169,7 +169,7 @@ impl ProjectServer {
             platform.as_str()
         );
         if let Ok(bytes) = self.map_store().read_file(&path)
-            && let Ok((hash, model)) = serde_json::from_slice::<(String, ModelTableEntry)>(&bytes)
+            && let Ok((hash, model)) = serde_json::from_slice::<(String, GeometryProjection)>(&bytes)
             && model.uid == uid
             && model.version == version
             && key(&model).ok() == Some(hash)
