@@ -26,8 +26,9 @@ use crate::foundation::math::Vec3;
 use crate::render::skinning::SkinPose;
 use crate::residency::{AssetLease, AssetLifecycleManager, AssetLoadMode};
 use crate::scene::{
-    AssetStore, AuthoredMaterialOverrides, Camera, FrameView, MeshRenderer, Visibility, World,
-    WorldTransform, assets::BindingCursor, components::MeshRendererSpec,
+    AssetStore, AuthoredMaterialOverrides, Camera, CompactMeshRenderer, FrameView, MeshDescriptors,
+    MeshExtras, MeshRenderer, Visibility, World, WorldTransform, assets::BindingCursor,
+    components::MeshRendererSpec,
 };
 use smallvec::SmallVec;
 use std::collections::HashSet;
@@ -36,6 +37,8 @@ use std::sync::{Arc, Weak};
 
 mod binding;
 mod commit;
+#[cfg(test)]
+mod compact_tests;
 mod filter;
 mod removal;
 #[cfg(test)]
@@ -410,6 +413,15 @@ impl MeshBinding {
         self.0.as_ref().map(|b| b.mesh)
     }
 
+    /// Committed draw order. This query never resolves descriptors or acquires assets.
+    pub fn materials(&self) -> &[Option<AssetUid>] {
+        self.0.as_ref().map_or(&[], |b| &b.materials)
+    }
+
+    pub(crate) fn lightmap(&self) -> Option<Lightmap> {
+        self.0.as_ref().and_then(|b| b.lightmap.as_deref().copied())
+    }
+
     pub fn is_visible(&self) -> bool {
         self.0.is_some()
     }
@@ -434,6 +446,7 @@ impl MeshBinding {
 #[derive(Debug)]
 struct PreparedMesh {
     mesh: AssetUid,
+    resolved: bool,
     positional: Box<[Option<AssetUid>]>,
     authored: Option<Arc<[MaterialOverride]>>,
     gameplay: Box<[MaterialOverride]>,

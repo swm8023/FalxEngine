@@ -80,3 +80,46 @@ cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor -p fa
 | 瞬移 | 116 | 2.219 | 3.714 | 20.323 | 23.917 |
 
 这是本轮单次运行观测。耗时受并发构建、机器负载和挂载预算影响，评估性能还需在相同负载下复测。D、E、F 继续从实际文件接入 World、资源与编辑器。
+
+### Task 3: 第二批合入与交接检查
+
+**Files:**
+- Modify: `docs/plans/2026-12-28-ecs-world-streaming-v2/plan-integration.md`
+- Test/Verify: `cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor -p falx-cli --lib --bins --quiet --no-fail-fast -- --test-threads=1`
+
+**Acceptance:** 首批提交是三个分支的共同起点。六项独立交付进入同一基线，记录生产入口尚未衔接的位置。
+
+- [x] 核验三个交付、六个提交、工作树状态与写入边界，按 D、E、F 合入。只读核验与合并使用基线检查。
+- [x] 验证四包 all-targets 及原有库、二进制测试，检查计划并对合并结果执行 git-workflow checkpoint。四包检查通过，527 项通过，3 项默认忽略，0 失败。
+
+### Task 4: 统一挂载与编辑回执
+
+**Files:**
+- Modify: `engine/runtime/fileloader/cooked.rs`
+- Modify: `engine/runtime/fileloader/world_format/cell_codec.rs`
+- Modify: `engine/runtime/fileloader/native_stream.rs`
+- Modify: `engine/runtime/fileloader/world_format.rs`
+- Modify: `engine/runtime/fileloader/streamer.rs`
+- Modify: `engine/runtime/scene/scene.rs`
+- Modify: `engine/runtime/scene/streaming/level_tests.rs`
+- Modify: `engine/tools/resource-build/partition/map_tests.rs`
+- Modify: `engine/runtime/scene/assets.rs`
+- Modify: `engine/runtime/scene/streaming/cell_install.rs`
+- Modify: `engine/runtime/scene/streaming/detached.rs`
+- Modify: `engine/runtime/scene/streaming/section_box.rs`
+- Modify: `engine/runtime/application/commands.rs`
+- Modify: `engine/runtime/application/application.rs`
+- Modify: `engine/runtime/application/browser.rs`
+- Modify: `engine/runtime/gameplay/api.rs`
+- Modify: `engine/editor/service/map_session.rs`
+- Modify: `engine/editor/service/editor_changes.rs`
+- Modify: `engine/editor/web/editor_web.rs`
+- Modify: `engine/launchers/editor-win/commands.rs`
+- Modify: `engine/tools/cli/project_server/map_cache/session_tests.rs`
+- Test/Verify: `cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor -p falx-cli --quiet --no-fail-fast`
+
+**Acceptance:** 加载入口、流送 Cell、重复放置和切图都使用完整的 v6 描述。按序号改材质跟随稳定槽。保存后的实际归属和失败反馈由结构系统确认。UI 可通过同一套桌面及 Web 命令取得增量层级和选中对象数据。
+
+- [ ] 增加真实 Cook 联测和保存回执复现，记录适配器丢表或归回缺失的验证信号。
+- [ ] 接通完整解码、实际绑定、旧脚本槽位、换图、保存与结构回执，保留旧文件路径与 Play 隔离。
+- [ ] 四包和桌面、Wasm 检查及城市路线通过后，记录实测数据、剩余风险与下一批边界，执行 git-workflow checkpoint。

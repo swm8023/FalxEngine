@@ -308,7 +308,46 @@ fn estimate_world_manifest_bytes(w: &WorldManifest) -> u64 {
 }
 
 fn estimate_section_bytes(s: &SectionAsset) -> u64 {
-    256 + (s.entities.len() as u64) * 256 + (s.asset_summary.len() as u64) * 32
+    use serde_json::Value;
+
+    // Files retain decoded Records during grace. The small component maps and
+    // nested objects generally occupy one BTreeMap leaf each. Account for
+    // key/value storage even when that leaf has only one live field. This is
+    // a budget estimate, not allocator introspection or a wire-format limit.
+    fn fields<'a>(entries: impl ExactSizeIterator<Item = (&'a String, &'a Value)>) -> usize {
+        let len = entries.len();
+        if len == 0 {
+            return 0;
+        }
+        let slots = len.max(11);
+        slots * size_of::<(String, Value)>()
+            + 2 * size_of::<usize>()
+            + entries
+                .map(|(key, value)| key.capacity() + payload(value))
+                .sum::<usize>()
+    }
+    fn payload(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.capacity(),
+            Value::Object(object) => fields(object.iter()),
+            Value::Array(items) => {
+                items.capacity() * size_of::<Value>() + items.iter().map(payload).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+    fn buffer<T>(v: &Vec<T>) -> usize {
+        v.capacity() * size_of::<T>()
+    }
+    (size_of::<SectionAsset>()
+        + 2 * size_of::<usize>()
+        + s.name.capacity()
+        + buffer(&s.asset_summary)
+        + buffer(&s.entities)
+        + s.entities
+            .iter()
+            .map(|row| fields(row.components.iter()))
+            .sum::<usize>()) as u64
 }
 
 #[derive(Default)]

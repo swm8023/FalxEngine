@@ -27,6 +27,18 @@ use falx_runtime::{
 };
 use std::cell::RefCell;
 
+#[cfg(test)]
+thread_local! {
+    // Full source captures, scene clones, TOML serializations, World rebuilds.
+    pub(crate) static SCENE_WORK: std::cell::Cell<[usize;4]> = const {std::cell::Cell::new([0;4])};
+}
+#[cfg(test)]
+pub(crate) fn count_scene_work(stage: usize) {
+    let mut counts = SCENE_WORK.get();
+    counts[stage] += 1;
+    SCENE_WORK.set(counts);
+}
+
 /// Only source entities are owned here. The viewport, Play and UI instances have separate worlds.
 #[derive(Debug)]
 struct AuthoringWorld {
@@ -39,6 +51,8 @@ struct AuthoringWorld {
 }
 impl AuthoringWorld {
     fn new(mut scene: SceneToml) -> Result<Self> {
+        #[cfg(test)]
+        count_scene_work(3);
         let rows = std::mem::take(&mut scene.entities);
         let mut ecs = EcsWorld::new();
         let mut schedule = Schedule::default();
@@ -57,6 +71,8 @@ impl AuthoringWorld {
         Ok(out)
     }
     fn snapshot(&self) -> Result<SceneToml> {
+        #[cfg(test)]
+        count_scene_work(0);
         let mut scene = self.header.clone();
         for id in &self.order {
             scene
@@ -761,6 +777,8 @@ impl DirectoryProject {
             return Ok(());
         }
         let path = self.active_scene_path()?;
+        #[cfg(test)]
+        count_scene_work(2);
         let bytes = self.active_scene_toml()?.to_toml_bytes()?;
         self.update_native_asset_file(self.active_scene, path, bytes)?;
         self.authoring.get_mut().as_mut().unwrap().pending = false;

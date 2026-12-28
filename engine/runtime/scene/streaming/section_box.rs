@@ -113,6 +113,8 @@ pub struct CellRuntime {
     pub last_distance: f32,
     pub section_lease: Option<AssetLease>,
     pub failure: Option<String>,
+    // Legacy fixtures have no explicit activation band. v6 derives it once on arrival.
+    activation_range: Option<f32>,
     pub(super) waiting_frames: u32,
     pub(super) validated: Weak<CellAsset>,
     remapped_layers: Option<Box<[u16]>>,
@@ -144,6 +146,7 @@ impl CellRuntime {
             last_distance: f32::INFINITY,
             section_lease: None,
             failure: None,
+            activation_range: None,
             waiting_frames: 0,
             validated: Weak::new(),
             remapped_layers,
@@ -187,6 +190,10 @@ pub struct CellMountStats {
     pub oversized_cells: usize,
     pub elapsed_us: u64,
     pub slowest_cell_us: u64,
+    #[serde(default)]
+    pub prepare_us: u64,
+    #[serde(default)]
+    pub structure_us: u64,
 }
 
 impl CellMountBudget {
@@ -215,7 +222,7 @@ impl CellMountBudget {
 struct ReadyCell {
     index: usize,
     id: SectionId,
-    cell: Arc<CellAsset>,
+    cell: super::cell_install::CellFile,
     pinned: bool,
     proxy: bool,
     waiting_frames: u32,
@@ -430,6 +437,7 @@ struct SourceQuery(QueryState<SourceInputs>);
 /// Freeze the streaming inputs before evaluating domains, Levels, Cells and LOD.
 /// Sources installed by a mount participate on the next tick.
 pub fn begin_streaming_frame(world: &mut World) {
+    world.commit_residence();
     if let Some(mut state) = world.streaming_state_mut() {
         state.mount_stats = CellMountStats::default();
     }
@@ -586,8 +594,10 @@ struct CellWork {
     pinned_sections: HashSet<SectionId>,
     direct_groups: HashMap<u32, u16>,
     group_pins: HashMap<u32, u16>,
+    guarded: HashSet<u32>,
     activate: Vec<(SectionId, bool)>,
     ready: Vec<ReadyCell>,
+    loading: Vec<(usize, CellDecision, bool)>,
     unload: Vec<SectionId>,
     unmount: crate::scene::UnmountWork,
 }
@@ -735,7 +745,13 @@ pub(crate) fn evaluate_cells(world: &mut World) {
         }
         let layer =
             cell.layers().is_empty() || cell.layers().iter().any(|i| work.layers.contains(i));
-        let active = layer && part.active;
+        let active = layer
+            && part.active
+            && (pinned
+                || work.load_all
+                || cell.desc.always_loaded
+                || cell.active
+                || cell.activation_range.is_none_or(|range| dist <= range));
         let proxy = work.proxies.contains(&id);
         let load = pinned
             || proxy
@@ -829,6 +845,7 @@ pub(crate) fn commit_cells(
             } else {
                 work.unload.push(id);
             }
+            cell.activation_range = None;
             cell.status = CellStatus::Unloaded;
             cell.waiting_frames = 0;
             cell.failure = None;
@@ -856,19 +873,7 @@ pub(crate) fn commit_cells(
                         }
                         _ => None,
                     });
-                if let Some((_, asset)) = store.section_by_uid(uid) {
-                    work.ready.push(ReadyCell {
-                        index,
-                        id,
-                        cell: asset,
-                        pinned: intent.pinned,
-                        proxy: intent.proxy,
-                        waiting_frames: cell.waiting_frames,
-                        distance: intent.queue_distance,
-                    });
-                } else if first {
-                    output.sections_to_request.push((id, uid));
-                }
+                work.loading.push((index, intent, first));
             }
             CellStatus::Unloaded => {}
             _ if intent.pinned => cell.status = CellStatus::Pinned,
@@ -877,6 +882,24 @@ pub(crate) fn commit_cells(
         }
     }
 
+    for (index, intent, first) in work.loading.drain(..) {
+        let cell = &world.streaming_state().unwrap().boxes[index];
+        let uid = cell.desc.section_uid;
+        let id = intent.id;
+        if let Some(asset) = world.read_cell(&cell.desc.manifest, uid, store) {
+            work.ready.push(ReadyCell {
+                index,
+                id,
+                cell: asset,
+                pinned: intent.pinned,
+                proxy: intent.proxy,
+                waiting_frames: cell.waiting_frames,
+                distance: intent.queue_distance,
+            });
+        } else if first {
+            output.sections_to_request.push((id, uid));
+        }
+    }
     for (id, active) in work.activate.drain(..) {
         world.activate_cell(id, active);
     }
@@ -909,6 +932,36 @@ pub(crate) fn commit_cells(
         }
         b.waiting_frames = 0;
         let start = Instant::now();
+        // Auto buckets are cooked at effective range + preload margin.
+        // Manual boxes may author their own load distance. Never clip an
+        // explicit effective instance range or gate explicit holds.
+        if let super::cell_install::CellFile::Map(file) = &ready.cell {
+            let margin = b
+                .desc
+                .manifest
+                .buckets
+                .iter()
+                .find(|bucket| bucket.max_range == b.desc.bucket_range)
+                .map_or(0., |bucket| bucket.preload_margin);
+            let inferred = if b.desc.is_manual {
+                0.
+            } else {
+                (b.desc.load_range - margin).max(0.)
+            };
+            let range = file
+                .data
+                .instances
+                .iter()
+                .filter_map(|row| row.range)
+                .fold(inferred, f32::max);
+            if range > 0. {
+                b.activation_range = Some(range);
+                b.active &= ready.pinned
+                    || work.load_all
+                    || b.desc.always_loaded
+                    || b.last_distance <= range;
+            }
+        }
         let result = world.mount_ready_cell(ready.id, &ready.cell, store, target);
         let elapsed_us = start.elapsed().as_micros() as u64;
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
@@ -929,6 +982,8 @@ pub(crate) fn commit_cells(
     }
     {
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
+        stats.prepare_us = state.mount_stats.prepare_us;
+        stats.structure_us = state.mount_stats.structure_us;
         state.mount_stats = stats;
         state.oldest_cell_wait = oldest_wait;
     }
@@ -973,6 +1028,8 @@ fn sync_groups(world: &mut World, work: &mut CellWork) {
     // Sync DataLayer activation & manual pin counts into GroupResidencyTable.
     // Propagate pin counts up ancestor HLOD groups so pinning a fine SectionBox causes
     // all covering HLOD levels (HLOD1 -> HLOD0) to yield atomically once children are ready.
+    work.guarded.clear();
+    world.protect_groups(&mut work.guarded);
     work.direct_groups.clear();
     work.group_pins.clear();
     if !work.pinned_sections.is_empty() {
@@ -1000,11 +1057,26 @@ fn sync_groups(world: &mut World, work: &mut CellWork) {
         }
         for i in 0..table.states.len() {
             let g = &table.states[i];
-            let pins = work.group_pins.get(&g.group_id).copied().unwrap_or(0);
+            let guarded = work.guarded.contains(&g.group_id);
+            let pins = work
+                .group_pins
+                .get(&g.group_id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(u16::from(guarded));
             let active = g.data_layer_ids.is_empty()
                 || g.data_layer_ids.iter().any(|id| work.layers.contains(id));
-            if g.manual_pin_count != pins || g.data_layer_active != active {
+            if g.manual_pin_count != pins
+                || g.data_layer_active != active
+                || (guarded && !g.is_split)
+            {
                 let g = &mut table.states[i];
+                // An old proxy contains the edited geometry, so it can never be
+                // used as fallback for this placement while the guard is held.
+                if guarded {
+                    g.is_split = true;
+                    g.wants_proxy_reload = false;
+                }
                 g.manual_pin_count = pins;
                 g.data_layer_active = active;
             }

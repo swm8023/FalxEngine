@@ -13,8 +13,8 @@ use crate::scene::streaming::{
     demand::active, lod_cut::MeshBinding,
 };
 use crate::scene::{
-    AssetHandle, AssetStore, Environment, GlobalRenderParams, Light, MeshRenderer,
-    RenderCustomData, Visibility, World, WorldTransform,
+    AssetHandle, AssetStore, CompactMeshRenderer, Environment, GlobalRenderParams, Light,
+    MeshExtras, MeshRenderer, RenderCustomData, Visibility, World, WorldTransform,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -102,10 +102,13 @@ pub struct RenderCamera {
     pub exposure: f32,
 }
 
+type Renderers = Or<(With<MeshRenderer>, With<CompactMeshRenderer>)>;
 type MeshChanges = (
-    With<MeshRenderer>,
+    Renderers,
     Or<(
         Changed<MeshRenderer>,
+        Changed<CompactMeshRenderer>,
+        Changed<MeshExtras>,
         Changed<Visibility>,
         Changed<MeshBinding>,
         Changed<super::skinning::SkinPose>,
@@ -127,7 +130,7 @@ struct ExtractionCache(Option<Box<ExtractionQueries>>);
 
 struct ExtractionQueries {
     transforms: QueryState<(Entity, Ref<'static, WorldTransform>)>,
-    meshes: QueryState<Entity, With<MeshRenderer>>,
+    meshes: QueryState<Entity, Renderers>,
     mesh_changes: QueryState<Entity, MeshChanges>,
     gates: QueryState<Entity, GateChanges>,
     layered: QueryState<(Entity, &'static DataLayerMembership)>,
@@ -208,6 +211,7 @@ impl ExtractionQueries {
                 removed.push(e);
             }
         }
+        removed_component::<CompactMeshRenderer>(ecs, removed, out, RenderStateDelta::RemoveMesh);
         removed_component::<MeshRenderer>(ecs, removed, out, RenderStateDelta::RemoveMesh);
         removed_component::<Light>(ecs, removed, out, RenderStateDelta::RemoveLight);
         removed_component::<Environment>(ecs, removed, out, RenderStateDelta::RemoveEnvironment);
@@ -226,6 +230,7 @@ impl ExtractionQueries {
         let meshes = &mut self.dirty_meshes;
         meshes.extend(self.mesh_changes.iter(ecs));
         meshes.extend(ecs.removed::<super::skinning::SkinPose>().filter(live));
+        meshes.extend(ecs.removed::<MeshExtras>().filter(live));
         meshes.extend(ecs.removed::<Visibility>().filter(live));
         meshes.extend(ecs.removed::<MeshBinding>().filter(live));
         meshes.extend(ecs.removed::<LodCutNode>().filter(live));
@@ -264,7 +269,39 @@ impl ExtractionQueries {
             self.collect_changes(ecs, &mut states);
         }
         for &entity in &self.dirty_meshes {
-            if let Some(renderer) = ecs.get::<MeshRenderer>(entity) {
+            if let Some(renderer) = ecs.get::<CompactMeshRenderer>(entity) {
+                let binding = ecs.get::<MeshBinding>(entity);
+                if let Some(binding) = binding
+                    && let Some(mesh) = binding.mesh_uid()
+                {
+                    states.push(RenderStateDelta::UpsertMesh(
+                        entity,
+                        MeshProxyDesc {
+                            skin: binding.1.clone(),
+                            mesh: store.mesh_handle(mesh),
+                            materials: binding
+                                .materials()
+                                .iter()
+                                .map(|id| id.map(|id| store.material_handle(id)))
+                                .collect(),
+                            visible: active(ecs, entity)
+                                && ecs.get::<Visibility>(entity).is_none_or(|v| v.0),
+                            cast_shadow: renderer.cast_shadow(),
+                            receive_shadow: renderer.receive_shadow(),
+                            lightmap: binding.lightmap(),
+                            reflection_plane: ecs
+                                .get::<MeshExtras>(entity)
+                                .and_then(|e| e.reflection_plane),
+                            render_layer_mask: renderer.render_layer_mask,
+                            custom_data: ecs
+                                .get::<RenderCustomData>(entity)
+                                .map_or([[0.; 4]; 2], |v| v.0),
+                        },
+                    ));
+                } else if !reset {
+                    states.push(RenderStateDelta::RemoveMesh(entity));
+                }
+            } else if let Some(renderer) = ecs.get::<MeshRenderer>(entity) {
                 states.push(RenderStateDelta::UpsertMesh(
                     entity,
                     mesh_proxy(ecs, entity, renderer, store),

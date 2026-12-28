@@ -44,6 +44,9 @@ pub struct AssetLifecycleManager {
     recent_changes: VecDeque<(AssetUid, ResourceKind)>,
     upload_candidates: IdSet<(AssetUid, ResourceKind)>,
     eviction: eviction::EvictionQueue,
+    // A queued upload may be skipped because its CPU payload was already
+    // evicted. In that case there is no GPU object to acknowledge removal.
+    retirements: VecDeque<(u64, AssetUid, ResourceKind)>,
     current_frame: u64,
     pending_actions: Vec<LifecycleAction>,
 }
@@ -339,10 +342,18 @@ impl AssetLifecycleManager {
             return;
         };
         self.eviction.update(entry, |entry| {
-            entry.pin_count = entry.pin_count.saturating_sub(1);
+            if entry.pin_count == 0 {
+                return;
+            }
+            entry.pin_count -= 1;
             entry.last_active_frame = now;
             if entry.ref_count == 0 && entry.pin_count == 0 {
                 entry.zero_ref_since_frame = Some(now);
+                if entry.state.is_in_flight() {
+                    entry.state = AssetResidencyState::Unloaded;
+                    self.pending_actions
+                        .push(LifecycleAction::CancelLoad { uid, kind });
+                }
             }
         });
         self.refresh_upload(uid, kind);
@@ -539,7 +550,10 @@ impl AssetLifecycleManager {
                 e.gpu_submitted = false;
                 e.gpu_failure = None;
                 e.gpu_bytes = 0;
-                if e.state.is_cpu_ready() && !has_payload(key.1, key.0) {
+                if let AssetResidencyState::CpuReady { version } = e.state
+                    && !has_payload(key.1, key.0)
+                {
+                    e.retired_version = e.retired_version.max(version);
                     e.state = AssetResidencyState::Unloaded;
                     e.cpu_bytes = 0;
                     self.upload_candidates.remove(&key);
@@ -591,6 +605,9 @@ impl AssetLifecycleManager {
     ) {
         let now = self.current_frame;
         let changed = self.update_entry(uid, kind, |entry| {
+            if entry.retired_version != 0 && version <= entry.retired_version {
+                return false;
+            }
             if matches!(entry.state, AssetResidencyState::CpuReady {version: v} |
                 AssetResidencyState::GpuReady {version: v, ..} if v > version)
             {
@@ -625,8 +642,20 @@ impl AssetLifecycleManager {
         let (uid, kind) = match &event {
             GpuResidencyEvent::Ready { uid, kind, .. }
             | GpuResidencyEvent::Failed { uid, kind, .. }
+            | GpuResidencyEvent::RemovedVersion { uid, kind, .. }
             | GpuResidencyEvent::Evicted { uid, kind } => (*uid, *kind),
         };
+        // A lease can re-enter Queued before an old GPU receipt arrives.
+        // In that window there is no current CPU version to compare against.
+        if let GpuResidencyEvent::Ready { version, .. } | GpuResidencyEvent::Failed { version, .. } =
+            &event
+            && self
+                .entries
+                .get(&(uid, kind))
+                .is_some_and(|e| e.retired_version != 0 && *version <= e.retired_version)
+        {
+            return;
+        }
         match event {
             GpuResidencyEvent::Ready {
                 uid,
@@ -686,8 +715,18 @@ impl AssetLifecycleManager {
                 entry.gpu_submitted = false;
                 self.upload_candidates.remove(&(uid, kind));
             }
-            GpuResidencyEvent::Evicted { uid, kind } => {
+            GpuResidencyEvent::Evicted { .. } | GpuResidencyEvent::RemovedVersion { .. } => {
                 if let Some(entry) = self.entries.get_mut(&(uid, kind)) {
+                    if let GpuResidencyEvent::RemovedVersion { version, .. } = event {
+                        match entry.state {
+                            AssetResidencyState::GpuReady {
+                                version: current, ..
+                            } if current == version => {}
+                            AssetResidencyState::Evicting { .. }
+                                if version == entry.retired_version => {}
+                            _ => return,
+                        }
+                    }
                     self.eviction.update(entry, |entry| {
                         entry.gpu_bytes = 0;
                         match entry.state {
@@ -747,6 +786,11 @@ impl AssetLifecycleManager {
             let entry = self.entries.get_mut(&key).expect("indexed residency");
             self.upload_candidates.remove(&key);
             self.eviction.update(entry, |entry| {
+                if let AssetResidencyState::CpuReady { version }
+                | AssetResidencyState::GpuReady { version, .. } = entry.state
+                {
+                    entry.retired_version = entry.retired_version.max(version);
+                }
                 let had_gpu =
                     entry.gpu_submitted || entry.gpu_bytes > 0 || entry.state.is_gpu_ready();
                 entry.gpu_submitted = false;
@@ -763,6 +807,10 @@ impl AssetLifecycleManager {
                     AssetResidencyState::Unloaded
                 };
             });
+            if let AssetResidencyState::Evicting { retire_after_frame } = entry.state {
+                self.retirements
+                    .push_back((retire_after_frame, key.0, key.1));
+            }
             self.changed_asset(key.0, key.1);
             self.pending_actions.push(LifecycleAction::EvictAsset {
                 uid: key.0,
@@ -774,6 +822,19 @@ impl AssetLifecycleManager {
     /// Select expired or over-budget assets in deterministic LRU order.
     pub fn pump_evictions(&mut self, frame_id: u64) -> Vec<(AssetUid, ResourceKind)> {
         self.current_frame = frame_id;
+        // This settles only logical state. Actual GPU resources are owned by
+        // the renderer's frame-safe queue. Never touch a reacquired entry.
+        while let Some(&(deadline, uid, kind)) = self.retirements.front() {
+            if deadline > frame_id {
+                break;
+            }
+            self.retirements.pop_front();
+            if let Some(entry) = self.entries.get_mut(&(uid, kind))
+                && matches!(entry.state, AssetResidencyState::Evicting { retire_after_frame } if retire_after_frame == deadline)
+            {
+                entry.state = AssetResidencyState::Unloaded;
+            }
+        }
         let evicted = self.eviction.select(&self.entries, frame_id, self.budget);
         self.apply_evictions(&evicted, frame_id);
         evicted

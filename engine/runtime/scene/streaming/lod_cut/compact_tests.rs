@@ -1,0 +1,498 @@
+use super::*;
+use crate::{
+    fileloader::{
+        cooked::ResolvedMaterialV2,
+        ecs_asset::Record,
+        world_format::{
+            CellAsset,
+            cell_codec::{DecodedCell, ModelTableEntry, ResolvedInput},
+        },
+    },
+    foundation::WorldId,
+    render::sync::{RenderStateDelta, extract_world_delta},
+    residency::GpuResidencyEvent,
+    scene::{
+        CompactMeshRenderer, MeshDescriptors,
+        assets::fallback_plane_mesh,
+        components::{
+            MeshLodDefaults,
+            mesh_definition::tests::{tower, uid},
+        },
+        streaming::install_cell_models,
+    },
+};
+
+fn slot(name: &str, lod: Option<u8>) -> MaterialOverride {
+    MaterialOverride {
+        slot: "10".into(),
+        material: uid(name),
+        lod,
+    }
+}
+
+fn install(world: &mut World, fixed: bool, scale: f32) -> Entity {
+    let (mut definition, _) = tower();
+    definition.uid = uid(if fixed { "fixed" } else { "tower" });
+    if fixed {
+        definition.levels.truncate(1);
+        definition.lod = MeshLodDefaults::from_lod(None);
+    }
+    if !fixed {
+        definition.lod.preload_margin_ratio = 0.15;
+        definition.levels[3]
+            .exceptions
+            .push(crate::fileloader::cooked::MaterialSlot {
+                id: "10".into(),
+                display_name: "wall".into(),
+                default_material: None,
+            });
+    }
+    let mut spec: MeshRendererSpec =
+        serde_json::from_value(serde_json::json!({"mesh":definition.uid})).unwrap();
+    spec.material_overrides.push(slot("paint", None));
+    spec.reflection_plane = Some([0., 1., 0., 0.]);
+    let input = ResolvedInput::from_model(
+        ModelTableEntry {
+            definition,
+            version: "v1".into(),
+        },
+        &spec,
+        None,
+        scale,
+    )
+    .unwrap();
+    let mut row = Record::new(42);
+    use crate::scene::components::{DisplayName, Hierarchy, Pose};
+    row.put(DisplayName {
+        value: "Tower".into(),
+    });
+    row.put(Pose {
+        translation: [0.; 3],
+        rotation: [0.; 3],
+        scale: [1.; 3],
+    });
+    row.put(Hierarchy {
+        parent: None,
+        order: 0,
+    });
+    row.put(spec);
+    let cell = DecodedCell::build(
+        uid("world"),
+        uid(&format!("cell-{scale}")),
+        CellAsset {
+            entities: vec![row],
+            ..Default::default()
+        },
+        &[(42, input)].into(),
+    )
+    .unwrap();
+    use crate::fileloader::world_format::cell_codec::{MapEntry, Purpose, digest};
+    let bytes = cell.encode().unwrap();
+    let map = MapEntry {
+        manifest: WorldManifest {
+            world_uid: cell.owner,
+            name: "city".into(),
+            lighting_path: Default::default(),
+            post_process: Default::default(),
+            spatial_axes: Default::default(),
+            buckets: vec![],
+            data_layers: vec![],
+            persistent_section: cell.uid,
+            sections: vec![],
+            groups: vec![],
+        },
+        revision: "1".into(),
+        platform: "win".into(),
+        purpose: Purpose::Play,
+        hierarchy_uid: uid("hierarchy"),
+        hashes: [(cell.uid, digest(&bytes))].into(),
+    };
+    let cell = map.decode_cell(cell.uid, &bytes).unwrap();
+    let entity = world.ecs.spawn_empty().id();
+    install_cell_models(&mut world.ecs, "win", &cell, &[Some(entity)]).unwrap();
+    entity
+}
+
+fn frame(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycleManager, d: f32) {
+    world.ecs.increment_change_tick();
+    world
+        .ecs
+        .insert_resource(StreamingSources(smallvec::smallvec![([d, 0., 0.], 1.)]));
+    step_lod_residency_and_cut(world, store, mgr);
+}
+
+fn upload(store: &AssetStore, mgr: &mut AssetLifecycleManager, name: &str, parts: usize) {
+    let mut mesh = fallback_plane_mesh();
+    mesh.submeshes[0].default_material = Some(uid("wrong"));
+    mesh.submeshes.resize(parts, mesh.submeshes[0].clone());
+    store.upsert_mesh(uid(name), Arc::new(mesh));
+    mgr.on_gpu_event(GpuResidencyEvent::Ready {
+        uid: uid(name),
+        kind: ResourceKind::Mesh,
+        version: 1,
+        vram_bytes: 100,
+    });
+}
+
+fn materials(store: &AssetStore) {
+    for name in ["paint", "glass", "frost", "game", "stone", "shared"] {
+        store.upsert_material(
+            uid(name),
+            Arc::new(ResolvedMaterialV2::default_standard_lit()),
+        );
+    }
+}
+
+fn assert_bound(w: &World, e: Entity, mesh: &str, palette: &[&str]) {
+    assert!(w.ecs.get::<MeshRenderer>(e).is_none());
+    let b = w.ecs.get::<MeshBinding>(e).unwrap().0.as_ref().unwrap();
+    assert_eq!(b.mesh, uid(mesh));
+    assert_eq!(
+        b.materials,
+        palette
+            .iter()
+            .map(|name| Some(uid(name)))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn fixed_draw_uses_only_committed_ranges_and_releases_on_remove() {
+    let mut w = World::new(WorldId(21));
+    let mut m = AssetLifecycleManager::default();
+    let s = AssetStore::default();
+    let e = install(&mut w, true, 1.);
+    let r = w.ecs.get::<CompactMeshRenderer>(e).unwrap();
+    assert_eq!(
+        w.ecs
+            .resource::<MeshDescriptors>()
+            .resolve(r, 0, &[])
+            .unwrap()
+            .ranges
+            .len(),
+        3
+    );
+    assert_eq!(m.entries().count(), 0);
+    materials(&s);
+    frame(&mut w, &s, &mut m, 0.);
+    assert_eq!(
+        m.entry(uid("G0"), ResourceKind::Mesh).map(|e| e.ref_count),
+        Some(1)
+    );
+    assert_eq!(
+        m.entry(uid("paint"), ResourceKind::Material)
+            .unwrap()
+            .ref_count,
+        1
+    );
+    assert!(!w.ecs.get::<MeshBinding>(e).unwrap().is_visible());
+    upload(&s, &mut m, "G0", 3);
+    frame(&mut w, &s, &mut m, 0.);
+    assert_bound(&w, e, "G0", &["paint", "glass", "paint"]);
+    let delta = extract_world_delta(&mut w, &s);
+    let [RenderStateDelta::UpsertMesh(id, proxy)] = delta.render_states.as_slice() else {
+        panic!()
+    };
+    assert_eq!(*id, e);
+    assert!(proxy.visible);
+    assert_eq!(proxy.reflection_plane, Some([0., 1., 0., 0.]));
+    assert_eq!(proxy.materials[2].unwrap().uid, uid("paint"));
+    frame(&mut w, &s, &mut m, 0.);
+    assert!(extract_world_delta(&mut w, &s).render_states.is_empty());
+    CompactMeshRenderer::remove(&mut w.ecs, e);
+    frame(&mut w, &s, &mut m, 0.);
+    assert_eq!(m.stats().active_leases, 0);
+    assert!(
+        matches!(extract_world_delta(&mut w,&s).render_states.as_slice(),[RenderStateDelta::RemoveMesh(id)] if *id==e)
+    );
+}
+
+#[test]
+fn two_cells_switch_after_gpu_and_revert_gameplay_while_stationary() {
+    let mut w = World::new(WorldId(22));
+    let mut m = AssetLifecycleManager::default();
+    let s = AssetStore::default();
+    let a = install(&mut w, false, 1.);
+    let b = install(&mut w, false, 2.);
+    assert_eq!(w.ecs.resource::<MeshDescriptors>().len(), 1);
+    materials(&s);
+    upload(&s, &mut m, "G2", 1);
+    upload(&s, &mut m, "G1", 2);
+    frame(&mut w, &s, &mut m, 120.);
+    assert_eq!(w.ecs.get::<LodCutNode>(a).unwrap().active_lod, Some(2));
+    assert_eq!(w.ecs.get::<LodCutNode>(b).unwrap().active_lod, Some(1));
+    assert_bound(&w, a, "G2", &["paint"]);
+    assert_bound(&w, b, "G1", &["frost", "paint"]);
+    for name in ["wrong", "stone", "glass"] {
+        assert!(m.entry(uid(name), ResourceKind::Material).is_none());
+    }
+    w.ecs.entity_mut(b).insert(InstanceMaterialOverrides(vec![
+        slot("game", Some(1)),
+        slot("shared", None),
+    ]));
+    frame(&mut w, &s, &mut m, 120.);
+    assert_bound(&w, b, "G1", &["frost", "game"]);
+    w.ecs.entity_mut(b).remove::<InstanceMaterialOverrides>();
+    frame(&mut w, &s, &mut m, 120.);
+    assert_bound(&w, b, "G1", &["frost", "paint"]);
+    frame(&mut w, &s, &mut m, 10.);
+    assert_bound(&w, a, "G2", &["paint"]);
+    assert_eq!(m.entry(uid("G0"), ResourceKind::Mesh).unwrap().ref_count, 2);
+    upload(&s, &mut m, "G0", 3);
+    for _ in 0..4 {
+        frame(&mut w, &s, &mut m, 10.);
+    }
+    assert_bound(&w, a, "G0", &["paint", "glass", "paint"]);
+    assert_bound(&w, b, "G0", &["paint", "glass", "paint"]);
+    let stats = w.ecs.resource::<BindingStats>();
+    assert_eq!(
+        (
+            stats.lod_visited,
+            stats.mesh_changed,
+            stats.materials_rebuilt,
+            stats.leases_acquired,
+            stats.bindings_committed
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    w.ecs.despawn(a);
+    frame(&mut w, &s, &mut m, 10.);
+    assert_eq!(m.entry(uid("G0"), ResourceKind::Mesh).unwrap().ref_count, 1);
+    w.ecs.despawn(b);
+    frame(&mut w, &s, &mut m, 10.);
+    assert_eq!(m.stats().active_leases, 0);
+    assert!(w.ecs.resource::<MeshDescriptors>().is_empty());
+}
+
+#[test]
+fn scaled_child_enters_cut_only_when_entry_ready() {
+    let mut w = World::new(WorldId(23));
+    let mut m = AssetLifecycleManager::default();
+    let s = AssetStore::default();
+    let proxy = install(&mut w, false, 1.);
+    let child = install(&mut w, false, 2.);
+    w.ecs.get_mut::<LodCutNode>(proxy).unwrap().represents_group = Some(7);
+    w.ecs.get_mut::<LodCutNode>(child).unwrap().parent_group_id = Some(7);
+    let mut table = GroupResidencyTable::default();
+    table.states.push(GroupResidencyState::from_desc(
+        &GroupDesc {
+            group_id: 7,
+            parent_group_id: None,
+            center: [0.; 3],
+            radius: 1.,
+            metric: LodMetric::Distance,
+            enter_threshold: 130.,
+            exit_threshold: 150.,
+            total_children: 1,
+            proxy_section: None,
+            data_layers: vec![],
+        },
+        &HashSet::new(),
+    ));
+    table.reindex();
+    w.ecs.insert_resource(table);
+    materials(&s);
+    upload(&s, &mut m, "G2", 1);
+    upload(&s, &mut m, "G1", 2);
+    frame(&mut w, &s, &mut m, 120.);
+    assert_bound(&w, proxy, "G2", &["paint"]);
+    assert!(!w.ecs.get::<MeshBinding>(child).unwrap().is_visible());
+    upload(&s, &mut m, "G0", 3);
+    frame(&mut w, &s, &mut m, 120.);
+    assert_bound(&w, child, "G1", &["frost", "paint"]);
+    assert!(!w.ecs.get::<MeshBinding>(proxy).unwrap().is_visible());
+    frame(&mut w, &s, &mut m, 155.);
+    assert_bound(&w, proxy, "G2", &["paint"]);
+    assert!(!w.ecs.get::<MeshBinding>(child).unwrap().is_visible());
+}
+
+#[test]
+fn stationary_retry_and_hot_reload_do_not_upload_twice() {
+    use ResourceKind::{Mesh, Texture};
+    let mut w = World::new(WorldId(24));
+    let mut m = AssetLifecycleManager::default();
+    let s = AssetStore::default();
+    let e = install(&mut w, true, 1.);
+    materials(&s);
+    upload(&s, &mut m, "G0", 3);
+    frame(&mut w, &s, &mut m, 0.);
+    let mut changed = ResolvedMaterialV2::default_standard_lit();
+    let tex = uid("new-texture");
+    changed.textures.insert("base".into(), Some(tex));
+    s.upsert_material(uid("game"), Arc::new(changed));
+    w.ecs
+        .entity_mut(e)
+        .insert(InstanceMaterialOverrides(vec![slot("game", None)]));
+    frame(&mut w, &s, &mut m, 0.);
+    assert_bound(&w, e, "G0", &["paint", "glass", "paint"]);
+    m.on_cpu_ready(tex, Texture, 1, 16);
+    assert_eq!(m.pending_gpu_uploads(|_, _| true), [(tex, Texture)]);
+    m.on_gpu_event(GpuResidencyEvent::Failed {
+        uid: tex,
+        kind: Texture,
+        version: 1,
+        message: "lost".into(),
+    });
+    frame(&mut w, &s, &mut m, 0.);
+    assert_bound(&w, e, "G0", &["paint", "glass", "paint"]);
+    assert!(m.pending_gpu_uploads(|_, _| true).is_empty());
+    m.retry_failed(tex, Texture);
+    assert_eq!(m.pending_gpu_uploads(|_, _| true), [(tex, Texture)]);
+    m.on_gpu_event(GpuResidencyEvent::Ready {
+        uid: tex,
+        kind: Texture,
+        version: 1,
+        vram_bytes: 16,
+    });
+    frame(&mut w, &s, &mut m, 0.);
+    assert_bound(&w, e, "G0", &["game", "glass", "game"]);
+    s.upsert_material(
+        uid("game"),
+        Arc::new(ResolvedMaterialV2::default_standard_lit()),
+    );
+    frame(&mut w, &s, &mut m, 0.);
+    assert_eq!(m.entry(tex, Texture).unwrap().ref_count, 0);
+    assert_eq!(m.entry(uid("G0"), Mesh).unwrap().ref_count, 1);
+    assert!(m.pending_gpu_uploads(|_, _| true).is_empty());
+}
+
+#[test]
+fn prefetch_cancels_and_empty_exception_does_not_restore_geometry_default() {
+    use crate::{
+        residency::{LifecycleAction, SoftAssetRef},
+        scene::streaming::demand,
+    };
+    let mut w = World::new(WorldId(25));
+    let mut m = AssetLifecycleManager::default();
+    let s = AssetStore::default();
+    let e = install(&mut w, false, 1.);
+    let near = uid("G0");
+    let kind = ResourceKind::Mesh;
+    let soft = SoftAssetRef::<()>::new(near);
+    assert!(soft.status(&m, kind).is_none());
+    w.ecs.entity_mut(e).insert(AssetLoadMode::OnDemand);
+    frame(&mut w, &s, &mut m, 35.);
+    assert!(m.drain_actions().is_empty());
+    w.ecs.entity_mut(e).remove::<AssetLoadMode>();
+    frame(&mut w, &s, &mut m, 35.);
+    assert_eq!(w.ecs.get::<LodWindow>(e).unwrap().prefetch(), Some(0));
+    assert_eq!(soft.status(&m, kind).unwrap().ref_count, 1);
+    demand::test_reconcile(&mut w, &s, &mut m);
+    assert!(!demand::in_operation(&w.ecs, near, kind));
+    assert!(demand::in_operation(&w.ecs, uid("G1"), kind));
+    let requests = m.drain_actions();
+    let priorities: Vec<_> = requests
+        .iter()
+        .filter_map(|a| match a {
+            LifecycleAction::RequestLoad { uid, priority, .. } if *uid == near => Some(*priority),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(priorities, [PRIORITY_LOW]);
+    let handle = w.ecs.get::<CompactMeshRenderer>(e).unwrap().handle();
+    let spec: MeshRendererSpec =
+        serde_json::from_value(serde_json::json!({"mesh":uid("tower")})).unwrap();
+    CompactMeshRenderer::install(&mut w.ecs, e, handle, spec).unwrap();
+    upload(&s, &mut m, "G3", 1);
+    frame(&mut w, &s, &mut m, 220.);
+    assert!(
+        m.drain_actions()
+            .contains(&LifecycleAction::CancelLoad { uid: near, kind })
+    );
+    assert_eq!(
+        w.ecs
+            .get::<MeshBinding>(e)
+            .unwrap()
+            .0
+            .as_ref()
+            .unwrap()
+            .materials,
+        [Some(
+            crate::fileloader::uid::builtin_uids::default_material()
+        )]
+    );
+    upload(&s, &mut m, "G0", 3);
+    frame(&mut w, &s, &mut m, 220.);
+    assert_eq!(
+        w.ecs.get::<MeshBinding>(e).unwrap().mesh_uid(),
+        Some(uid("G3"))
+    );
+    assert_eq!(soft.status(&m, kind).unwrap().ref_count, 0);
+    CompactMeshRenderer::remove(&mut w.ecs, e);
+    frame(&mut w, &s, &mut m, 220.);
+    assert_eq!(m.stats().active_leases, 0);
+    assert!(w.ecs.get::<MeshRenderer>(e).is_none());
+    assert!(w.ecs.get::<MeshBinding>(e).is_none());
+}
+
+#[test]
+fn repeated_play_stop_drains_live_and_detached_holders() {
+    use crate::{
+        application::{Application, WorldCommand},
+        fileloader::cooked::SceneAsset,
+        gameplay::{PlayConfig, WORLD_PLAY},
+    };
+    struct Install;
+    impl WorldCommand for Install {
+        type Reply = Entity;
+        fn apply(self, app: &mut Application) -> Entity {
+            let w = app.worlds.get_mut(&WORLD_PLAY).unwrap();
+            install(w, true, 1.);
+            install(w, true, 1.)
+        }
+    }
+    struct Remove(Entity);
+    impl WorldCommand for Remove {
+        type Reply = ();
+        fn apply(self, app: &mut Application) {
+            app.worlds.get_mut(&WORLD_PLAY).unwrap().ecs.despawn(self.0);
+        }
+    }
+    let mut app = Application::default();
+    let scene = SceneAsset::default();
+    let mesh = uid("G0");
+    for _ in 0..4 {
+        app.start_play_session(
+            PlayConfig {
+                world_id: WORLD_PLAY,
+                ..Default::default()
+            },
+            None,
+            &scene,
+            640,
+            480,
+        )
+        .unwrap();
+        let entity = app.dispatch(Install);
+        app.simulate(1. / 60.).unwrap();
+        assert_eq!(
+            app.lifecycle
+                .entry(mesh, ResourceKind::Mesh)
+                .unwrap()
+                .ref_count,
+            2
+        );
+        let w = &app.worlds[&WORLD_PLAY];
+        let table = w.ecs.resource::<MeshDescriptors>();
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.override_count(), 1);
+        println!(
+            "PIE descriptors={:?} leases={}",
+            table.memory(),
+            app.lifecycle.stats().active_leases
+        );
+        app.dispatch(Remove(entity));
+        // No intervening demand tick: stop must drain the hook's queue too.
+        app.stop_play_session(None);
+        assert!(!app.worlds.contains_key(&WORLD_PLAY));
+        assert_eq!(app.lifecycle.stats().active_leases, 0);
+        assert_eq!(
+            app.lifecycle
+                .entry(mesh, ResourceKind::Mesh)
+                .unwrap()
+                .ref_count,
+            0
+        );
+        assert_eq!(app.drain_lifecycle_actions().iter().filter(|action| matches!(action,crate::residency::LifecycleAction::CancelLoad { uid, kind:ResourceKind::Mesh } if *uid==mesh)).count(),1);
+    }
+}

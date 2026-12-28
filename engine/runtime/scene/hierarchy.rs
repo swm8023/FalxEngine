@@ -15,6 +15,44 @@ pub(crate) struct DirtySubtrees {
     stack: Vec<(Entity, Mat4)>,
 }
 
+/// Preserve world pose when a file parent is about to leave or is replaced by
+/// a new placement instance. Refuse non-representable shears before unlinking.
+pub(super) fn rebase(
+    world: &mut super::World,
+    e: Entity,
+    parent: Option<Entity>,
+) -> crate::foundation::Result<()> {
+    if world.ecs.get::<Parent>(e).map(Parent::parent) == parent {
+        return Ok(());
+    }
+    let pose = world
+        .ecs
+        .get::<WorldTransform>(e)
+        .ok_or_else(|| crate::foundation::Error("missing world pose".into()))?
+        .model;
+    let local = parent
+        .and_then(|p| world.ecs.get::<WorldTransform>(p))
+        .map_or(pose, |p| p.model.inverse() * pose);
+    let (scale, rot, pos) = local.to_scale_rotation_translation();
+    let (x, y, z) = rot.to_euler(glam::EulerRot::XYZEx);
+    let value = crate::foundation::Transform {
+        translation: pos.to_array(),
+        rotation: [x, y, z],
+        scale: scale.to_array(),
+    };
+    crate::foundation::ensure(
+        value.valid() && value.matrices().0.abs_diff_eq(local, 0.001),
+        "cannot preserve detached transform",
+    )?;
+    if let Some(p) = parent {
+        world.set_parent(e, p)?
+    } else {
+        world.ecs.entity_mut(e).remove::<Parent>();
+    }
+    world.ecs.entity_mut(e).insert(LocalTransform(value));
+    Ok(())
+}
+
 type NeedsTransform = Or<(
     Changed<LocalTransform>,
     Changed<Parent>,

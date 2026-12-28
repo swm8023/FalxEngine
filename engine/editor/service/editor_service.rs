@@ -1,3 +1,6 @@
+pub mod editor_changes;
+pub mod map_session;
+pub mod world_events;
 mod scene_change;
 mod streaming_commands;
 
@@ -903,6 +906,8 @@ impl Editor {
     ) -> Result<T> {
         self.flush_pending_previews();
         let before = self.project.active_scene_toml()?;
+        #[cfg(test)]
+        crate::project::count_scene_work(1);
         let mut next = before.clone();
         let result = change(&self.project, &mut next)?;
         if next != before {
@@ -944,6 +949,8 @@ impl Editor {
             return Ok(None);
         }
         let before = self.project.active_scene_toml()?;
+        #[cfg(test)]
+        crate::project::count_scene_work(1);
         let mut next = before.clone();
         let result = change(&self.project, &mut next)?;
         if next != before {

@@ -2,7 +2,9 @@
 //! `Cell` mount/unmount scheduler, unified `falx.lod` & multi-level HLOD atomic cut,
 //! and shared operations for the application frame schedule.
 
+mod cell_install;
 mod cell_models;
+pub use cell_install::{DeliverMap, MapDelivery};
 pub use cell_models::install_cell_models;
 pub mod demand;
 pub mod dependency;
@@ -28,7 +30,7 @@ pub struct LevelActivity(pub bool);
 #[derive(crate::ecs::Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceActivity(pub bool);
 
-pub use level::{ActiveCell, Cell, LevelStatus, StreamRequest};
+pub use level::{ActiveCell, Cell, LevelStatus, ResidenceReceipt, StreamRequest};
 pub use lod_cut::{
     EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LodCutNode, LodTierRef,
     MeshRenderFlags, step_lod_residency_and_cut,

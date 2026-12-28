@@ -189,17 +189,19 @@ impl GpuResourceCache {
                 let Some(old) = self.meshes.remove(&uid) else {
                     return false;
                 };
+                let version = old.gpu.version;
                 let bytes = old.gpu.vram_bytes;
                 self.active_vram_bytes = self.active_vram_bytes.saturating_sub(bytes);
                 self.retire_object(bytes, RetiredGpuObject::Mesh(old.gpu));
                 self.residency_events
-                    .push(GpuResidencyEvent::Evicted { uid, kind });
+                    .push(GpuResidencyEvent::RemovedVersion { uid, kind, version });
                 true
             }
             ResourceKind::Texture => {
                 let Some(old) = self.textures.remove(&uid) else {
                     return false;
                 };
+                let version = old.version;
                 let bytes = old.vram_bytes;
                 self.active_vram_bytes = self.active_vram_bytes.saturating_sub(bytes);
                 self.retire_object(bytes, RetiredGpuObject::Texture(old));
@@ -207,18 +209,19 @@ impl GpuResourceCache {
                     self.retire_object(0, RetiredGpuObject::BindGroup(bindings));
                 }
                 self.residency_events
-                    .push(GpuResidencyEvent::Evicted { uid, kind });
+                    .push(GpuResidencyEvent::RemovedVersion { uid, kind, version });
                 true
             }
             ResourceKind::Ibl => {
                 let Some(old) = self.ibls.remove(&uid) else {
                     return false;
                 };
+                let version = old.version;
                 let bytes = old.vram_bytes;
                 self.active_vram_bytes = self.active_vram_bytes.saturating_sub(bytes);
                 self.retire_object(bytes, RetiredGpuObject::Ibl(old));
                 self.residency_events
-                    .push(GpuResidencyEvent::Evicted { uid, kind });
+                    .push(GpuResidencyEvent::RemovedVersion { uid, kind, version });
                 true
             }
             ResourceKind::Material => {
@@ -1173,6 +1176,21 @@ mod tests {
         assert_eq!(cache.active_vram_bytes(), 0);
         assert_eq!(cache.retired_vram_bytes(), active_before);
         assert_eq!(cache.retired_object_count(), 2);
+        assert_eq!(
+            cache.drain_residency_events(),
+            [
+                GpuResidencyEvent::RemovedVersion {
+                    uid: mesh_uid,
+                    kind: ResourceKind::Mesh,
+                    version: 1
+                },
+                GpuResidencyEvent::RemovedVersion {
+                    uid: tex_uid,
+                    kind: ResourceKind::Texture,
+                    version: 1
+                },
+            ]
+        );
 
         // Objects must stay retired until frame 10 + GPU_RETIRE_IN_FLIGHT_FRAMES (13).
         assert_eq!(cache.advance_frame(12), 0);

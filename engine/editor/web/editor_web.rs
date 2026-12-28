@@ -98,6 +98,9 @@ fn record_loaded_asset(project: &DirectoryProject, uid: AssetUid) {
 }
 
 fn sync_main_preview() -> Result<()> {
+    if maps_active() {
+        return Ok(());
+    }
     EDITOR.with(|e| {
         let editor = e.borrow();
         runtime::with(|s| {
@@ -300,6 +303,9 @@ pub fn editor_set_post_process_bypass(bypass: bool) -> i32 {
 }
 
 fn execute<T>(f: impl FnOnce(&mut Editor) -> Result<T>) -> i32 {
+    if maps_active() {
+        return runtime::result(Err(Error("use a scoped Map patch".into())));
+    }
     let result = EDITOR
         .with(|e| f(&mut e.borrow_mut()))
         .and_then(|_| sync_main_preview());
@@ -685,11 +691,17 @@ fn apply_history(change: fn(&mut Editor) -> Result<()>) -> i32 {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_undo() -> i32 {
+    if maps_active() {
+        return map_edit(|tx, app| tx.undo(app));
+    }
     apply_history(Editor::undo)
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_redo() -> i32 {
+    if maps_active() {
+        return map_edit(|tx, app| tx.redo(app));
+    }
     apply_history(Editor::redo)
 }
 
@@ -709,6 +721,9 @@ pub fn editor_add_entity(kind: String, parent_id: u32, asset_uid: String) -> i32
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_delete_entity(id: u32) -> i32 {
+    if maps_active() {
+        return map_edit(|tx, app| tx.delete(app, vec![id]));
+    }
     execute(|e| e.remove_entity(id))
 }
 
@@ -727,11 +742,30 @@ pub fn editor_duplicate_entity(id: u32) -> i32 {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_reparent_entity(id: u32, parent_id: u32) -> i32 {
+    if maps_active() {
+        return map_edit(|tx, app| {
+            tx.reparent(
+                app,
+                vec![id],
+                (parent_id != 0).then_some(parent_id),
+                u32::MAX,
+            )
+        });
+    }
     execute(|e| e.reparent_entity(id, (parent_id != 0).then_some(parent_id)))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_rename_entity(id: u32, name: String) -> i32 {
+    if maps_active() {
+        return map_edit(|tx, app| {
+            tx.component(app, vec![id], "falx.name", true, |v| {
+                ensure(!name.trim().is_empty(), "empty name")?;
+                *v = Some(json!({"value":name}));
+                Ok(())
+            })
+        });
+    }
     execute(|e| e.rename_entity(id, name))
 }
 
@@ -754,6 +788,9 @@ pub fn editor_transform(
         rotation: [rx, ry, rz],
         scale: [sx, sy, sz],
     };
+    if maps_active() {
+        return map_edit(|tx, app| tx.transform(app, vec![id], transform, true));
+    }
     if runtime::with(|s| {
         s.app.worlds.get(&WORLD_MAIN).is_some_and(|world| {
             world.source_id_to_entity.get(&id).is_some_and(|&entity| {
@@ -788,6 +825,14 @@ pub fn editor_preview_transform(
     sy: f32,
     sz: f32,
 ) -> i32 {
+    if maps_active() {
+        let transform = Transform {
+            translation: [x, y, z],
+            rotation: [rx, ry, rz],
+            scale: [sx, sy, sz],
+        };
+        return map_edit(|tx, app| tx.transform(app, vec![id], transform, false));
+    }
     runtime::result(runtime::update_transform(
         WORLD_MAIN,
         id,
@@ -809,6 +854,14 @@ pub fn editor_set_entity_camera(id: u32) -> i32 {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_visibility(id: u32, visible: bool) -> i32 {
+    if maps_active() {
+        return map_edit(|tx, app| {
+            tx.component(app, vec![id], "falx.visibility", true, |v| {
+                *v = Some(json!({"value":visible}));
+                Ok(())
+            })
+        });
+    }
     execute(|e| e.set_visibility(id, visible))
 }
 
@@ -1080,6 +1133,49 @@ pub fn editor_component_command() -> i32 {
         cancel_preview: bool,
     }
     match serde_json::from_slice::<Command>(&runtime::input()) {
+        Ok(cmd) if maps_active() => map_edit(|tx, app| {
+            if cmd.cancel_preview {
+                return tx.cancel(app);
+            }
+            tx.component(app, vec![cmd.id], &cmd.key, cmd.commit, |value| {
+                let Some((field, parents)) = cmd.path.split_last() else {
+                    *value = cmd.value;
+                    return Ok(());
+                };
+                ensure(field != "version", "reserved component version")?;
+                let mut target = value
+                    .as_mut()
+                    .ok_or_else(|| Error("missing component".into()))?;
+                if let Some(binding) = cmd.binding {
+                    ensure(
+                        cmd.key == "falx.behaviors"
+                            && matches!(cmd.path[0].as_str(), "overrides" | "enabled" | "behavior"),
+                        "invalid binding path",
+                    )?;
+                    target = target["bindings"]
+                        .as_array_mut()
+                        .and_then(|items| items.iter_mut().find(|v| v["key"] == binding))
+                        .ok_or_else(|| Error("missing binding".into()))?;
+                    if target.get("overrides").is_none() {
+                        target["overrides"] = json!({});
+                    }
+                }
+                for k in parents {
+                    target = target
+                        .get_mut(k)
+                        .ok_or_else(|| Error(format!("missing field {k}")))?;
+                }
+                let fields = target
+                    .as_object_mut()
+                    .ok_or_else(|| Error("expected object".into()))?;
+                if let Some(v) = cmd.value {
+                    fields.insert(field.clone(), v);
+                } else {
+                    fields.remove(field);
+                }
+                Ok(())
+            })
+        }),
         Ok(cmd) if !cmd.path.is_empty() => execute(|e| {
             e.edit_component_field_with_mode(
                 cmd.id,
@@ -1106,6 +1202,11 @@ pub fn editor_component_command() -> i32 {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_move_entity(id: u32, parent: u32, index: u32) -> i32 {
+    if maps_active() {
+        return map_edit(|tx, app| {
+            tx.reparent(app, vec![id], (parent != 0).then_some(parent), index)
+        });
+    }
     execute(|e| e.move_entity(id, (parent != 0).then_some(parent), index))
 }
 
@@ -1173,6 +1274,14 @@ fn stage_partition(uid: AssetUid, scene: &SceneAsset) -> Result<bool> {
 /// A source may already have a lease from the edit world, so there need
 /// not be a new host read when Play encounters the same Level.
 pub(crate) fn prepare_cached_play_files() -> Result<()> {
+    if maps_active() {
+        MAPS.with(|m| {
+            if let Some(play) = m.borrow_mut().as_mut().and_then(|m| m.play.as_mut()) {
+                runtime::with(|s| play.sync_play_world(&s.app));
+            }
+        });
+        return Ok(());
+    }
     let pending = runtime::with(|s| {
         let Some(session) = s.app.play_session() else {
             return BTreeMap::new();
@@ -1210,6 +1319,13 @@ fn install_requested(uid: AssetUid, asset: CookedAsset) -> Result<()> {
 }
 
 pub(crate) fn read_local_demand(uid: AssetUid, kind: ResourceKind) -> Result<bool> {
+    if maps_active() {
+        return MAPS.with(|m| {
+            let mut m = m.borrow_mut();
+            let run = m.as_mut().unwrap();
+            run.play.as_mut().unwrap_or(&mut run.edit).demand(uid, kind)
+        });
+    }
     if matches!(kind, ResourceKind::Section | ResourceKind::WorldManifest) {
         if let Some(file) = PLAY_FILES.with(|p| p.borrow().files.get(&uid).cloned()) {
             runtime::hot_swap_asset_owned(uid, file);
@@ -1242,6 +1358,21 @@ pub fn editor_play_start() -> i32 {
             }
         }
     };
+    if maps_active() {
+        return map_json(|maps, _| {
+            ensure(maps.play.is_none(), "Play already pending")?;
+            let req = maps.tx()?.play_request()?;
+            let config = PlayConfig {
+                world_id: WORLD_PLAY,
+                scenes: payload.scenes,
+                ui_layouts: payload.ui_layouts,
+                default_font: maps.default_font,
+                ..Default::default()
+            };
+            maps.play = Some(MapSession::new(req, Some(config))?);
+            Ok(serde_json::json!([]))
+        });
+    }
     let res = (|| -> Result<Vec<u8>> {
         let (active_scene_uid, active_scene, play_config) = EDITOR.with(|e| -> Result<_> {
             let mut ed = e.borrow_mut();
@@ -1332,6 +1463,14 @@ pub fn editor_play_pause(paused: bool) -> i32 {
 /// Destroys isolated `WORLD_PLAY` and restores `WORLD_MAIN`, edit camera, and undo stack losslessly.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_play_stop() -> i32 {
+    if maps_active() {
+        return map_json(|maps, s| {
+            if let Some(mut play) = maps.play.take() {
+                play.stop(&mut s.app);
+            }
+            Ok(serde_json::Value::Null)
+        });
+    }
     runtime::with(|s| {
         s.app.stop_play_session(Some(WORLD_MAIN));
     });
@@ -2266,4 +2405,323 @@ impl WorldCommand for PreviewUi {
         falx_runtime::ui::mount_ui_layout(&mut w.ecs, self.0, &self.1)?;
         Ok(())
     }
+}
+
+// v6 entry points share the normal editor input/output buffers. Transport
+// performs the returned request, then gives the raw response to editor_map_reply.
+use crate::service::{
+    editor_changes::{EditorChanges, MapRequest, Patch, SaveReply},
+    map_session::MapSession,
+    world_events::{Cursor, PollHierarchy, selected},
+};
+use serde_json::{Value, json};
+
+struct Maps {
+    edit: MapSession,
+    play: Option<MapSession>,
+    changes: Option<EditorChanges>,
+    read_only: bool,
+    default_font: Option<AssetUid>,
+}
+
+impl Maps {
+    fn tx(&mut self) -> Result<&mut EditorChanges> {
+        ensure(self.play.is_none(), "Play is read-only")?;
+        self.changes
+            .as_mut()
+            .ok_or_else(|| Error("Map is not ready".into()))
+    }
+}
+
+thread_local! {
+    static MAPS: RefCell<Option<Maps>> = const { RefCell::new(None) };
+}
+
+fn maps_active() -> bool {
+    MAPS.with(|m| m.borrow().is_some())
+}
+
+fn map_json(f: impl FnOnce(&mut Maps, &mut runtime::BrowserState) -> Result<Value>) -> i32 {
+    let result = MAPS.with(|m| {
+        let mut state = m.borrow_mut();
+        let maps = state
+            .as_mut()
+            .ok_or_else(|| Error("no Map session".into()))?;
+        runtime::with(|s| f(maps, s))
+    });
+    match result {
+        Ok(out) => {
+            runtime::output(out.to_string().into_bytes());
+            0
+        }
+        Err(e) => runtime::result(Err(e)),
+    }
+}
+
+fn map_edit(
+    f: impl FnOnce(&mut EditorChanges, &mut falx_runtime::application::Application) -> Result<()>,
+) -> i32 {
+    map_json(|m, s| {
+        let tx = m.tx()?;
+        f(tx, &mut s.app)?;
+        Ok(json!({"dirty":tx.dirty(),"undo":tx.undo_len()}))
+    })
+}
+
+#[derive(Deserialize)]
+struct MapBootstrap {
+    project_id: String,
+    revision: String,
+    editor_startup_scene: AssetUid,
+    read_only: bool,
+    default_font: Option<AssetUid>,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_map_open() -> i32 {
+    let input = runtime::take_input();
+    runtime::result(MAPS.with(|m| {
+        let info: MapBootstrap =
+            serde_json::from_slice(&input).map_err(|e| Error(e.to_string()))?;
+        let mut slot = m.borrow_mut();
+        let edit = MapSession::new(
+            MapRequest {
+                project_id: info.project_id,
+                revision: info.revision,
+                purpose: falx_runtime::fileloader::world_format::cell_codec::Purpose::Edit,
+                map: info.editor_startup_scene,
+                platform: EDITOR_PLATFORM,
+                patches: vec![],
+            },
+            None,
+        )?;
+        if let Some(old) = slot.as_mut() {
+            ensure(
+                !old.changes.as_ref().is_some_and(EditorChanges::dirty),
+                "unsaved Map changes",
+            )?;
+            runtime::with(|s| {
+                if let Some(play) = old.play.as_mut() {
+                    play.stop(&mut s.app);
+                }
+                old.edit.stop(&mut s.app);
+            });
+        }
+        *slot = Some(Maps {
+            edit,
+            play: None,
+            changes: None,
+            read_only: info.read_only,
+            default_font: info.default_font,
+        });
+        Ok(())
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum MapOperation {
+    Next,
+    Edit {
+        patch: Patch,
+        commit: bool,
+    },
+    Transform {
+        path: Vec<u32>,
+        value: Transform,
+        commit: bool,
+    },
+    Row {
+        path: Vec<u32>,
+        row: falx_runtime::fileloader::ecs_asset::Record,
+        create: bool,
+    },
+    Reparent {
+        path: Vec<u32>,
+        parent: Option<u32>,
+        order: u32,
+    },
+    Cancel,
+    Save,
+    Saved {
+        reply: SaveReply,
+    },
+    Rejected {
+        ticket: String,
+    },
+    Rebase {
+        revision: String,
+    },
+    Retry {
+        map: AssetUid,
+    },
+    Index {
+        map: AssetUid,
+    },
+    Hierarchy {
+        since: Option<Cursor>,
+        subscribe: bool,
+    },
+    Selected {
+        cursor: Cursor,
+        entity: String,
+    },
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_map_command() -> i32 {
+    let input = runtime::take_input();
+    map_json(|m, s| {
+        let app = &mut s.app;
+        let world = streaming_world(app);
+        let op: MapOperation = serde_json::from_slice(&input).map_err(|e| Error(e.to_string()))?;
+        match op {
+            MapOperation::Next => {
+                let fetch = m.play.as_mut().unwrap_or(&mut m.edit).next_fetch();
+                return Ok(json!(fetch));
+            }
+            MapOperation::Edit { patch, commit } => m.tx()?.edit(app, patch, commit)?,
+            MapOperation::Transform {
+                path,
+                value,
+                commit,
+            } => m.tx()?.transform(app, path, value, commit)?,
+            MapOperation::Row { path, row, create } => m.tx()?.row(app, path, row, create)?,
+            MapOperation::Reparent {
+                path,
+                parent,
+                order,
+            } => m.tx()?.reparent(app, path, parent, order)?,
+            MapOperation::Cancel => m.tx()?.cancel(app)?,
+            MapOperation::Save => {
+                let body = m.tx()?.freeze(app)?;
+                return Ok(
+                    json!({"method":"PUT","path":"/api/project/map","ticket":body.ticket()?,"body":body}),
+                );
+            }
+            MapOperation::Saved { reply } => {
+                if let Some(p) = &reply.published {
+                    let tx = m.tx()?;
+                    ensure(tx.matches_save(&reply), "stale publication")?;
+                    m.edit.publication(&reply, p)?;
+                } else {
+                    m.tx()?.acknowledge(app, &reply)?;
+                }
+            }
+            MapOperation::Rejected { ticket } => m.tx()?.rejected(app, &ticket)?,
+            MapOperation::Rebase { revision } => m.tx()?.rebase(app, revision)?,
+            MapOperation::Retry { map } => {
+                m.play.as_mut().unwrap_or(&mut m.edit).require_map(map)?;
+                return Ok(Value::Null);
+            }
+            MapOperation::Index { map } => {
+                ensure(world == WORLD_MAIN, "Play projects the live World")?;
+                let entry = m.edit.entry(map).ok_or_else(|| Error("map is not open".into()))?;
+                let version = m.edit.version(map).unwrap();
+                let path = format!("/api/project/map/{version}/{}", entry.hierarchy_uid);
+                return Ok(json!({"version":version, "path":path, "method":"GET"}));
+            }
+            MapOperation::Hierarchy { since, subscribe } => {
+                let map = app
+                    .worlds
+                    .get(&world)
+                    .ok_or_else(|| Error("no World".into()))?
+                    .root_scene_uid();
+                let run = if world == WORLD_PLAY {
+                    m.play.as_ref().unwrap_or(&m.edit)
+                } else {
+                    &m.edit
+                };
+                let version = run
+                    .version(map)
+                    .ok_or_else(|| Error("missing Map version".into()))?
+                    .to_owned();
+                return Ok(json!(app.dispatch(PollHierarchy {
+                    world,
+                    version,
+                    since,
+                    subscribe
+                })?));
+            }
+            MapOperation::Selected { cursor, entity } => {
+                let w = app
+                    .worlds
+                    .get(&world)
+                    .ok_or_else(|| Error("missing World".into()))?;
+                return selected(w, &cursor, &entity);
+            }
+        }
+        let tx = m.tx()?;
+        Ok(
+            json!({"dirty":tx.dirty(),"revision":tx.base().revision,"awaiting":tx.pending_returns()}),
+        )
+    })
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_map_reply(ticket: u32, status: u16) -> i32 {
+    let bytes = runtime::take_input();
+    map_json(|m, s| {
+        let playing = m.play.as_ref().is_some_and(|p| p.pending(ticket));
+        let run = if playing {
+            m.play.as_mut().unwrap()
+        } else {
+            &mut m.edit
+        };
+        let root = run.base().map;
+        let starting = run.entry(root).is_none();
+        let result = if status == 200 {
+            run.accept(&mut s.app, ticket, &bytes, s.width, s.height)
+        } else {
+            let uid = run.failed(ticket)?;
+            let message = format!(
+                "Map {uid} HTTP {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            s.app.dispatch(AssetCommand::Failed(uid, message.clone()));
+            Err(Error(message))
+        };
+        if let Err(e) = result {
+            if playing && starting {
+                m.play.take().unwrap().stop(&mut s.app);
+            }
+            return Err(e);
+        }
+        if let Some(reply) = run.take_publication() {
+            m.changes
+                .as_mut()
+                .ok_or_else(|| Error("missing transaction".into()))?
+                .acknowledge(&mut s.app, &reply)?;
+        }
+        let ready = run.version(root);
+        if starting && ready.is_some() {
+            if !playing {
+                m.changes = Some(EditorChanges::attach(
+                    &s.app,
+                    WORLD_MAIN,
+                    run.base().clone(),
+                    m.read_only,
+                )?);
+            }
+            s.status = 2;
+            s.error.clear();
+        }
+        Ok(json!({"map":root,"version":ready,"play":playing}))
+    })
+}
+
+/// The edit tree is fetched only when subscribed. Live Play uses PollHierarchy.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_map_index(map: String, version: String) -> i32 {
+    let bytes = runtime::take_input();
+    map_json(|m, s| {
+        let uid = AssetUid::parse(&map)?;
+        ensure(
+            streaming_world(&s.app) == WORLD_MAIN && m.edit.version(uid) == Some(&version),
+            "stale edit hierarchy",
+        )?;
+        let entry = m.edit.entry(uid).ok_or_else(|| Error("map is not open".into()))?;
+        let rows = entry.decode_hierarchy(&bytes)?;
+        Ok(json!({"map":uid, "version":version, "rows":rows}))
+    })
 }
