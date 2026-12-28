@@ -7,6 +7,8 @@
 mod city;
 #[path = "city_roam/memory.rs"]
 mod memory;
+#[path = "city_roam/spatial.rs"]
+mod spatial;
 
 use falx_runtime::{
     application::{Application, WorldCommand},

@@ -13,25 +13,25 @@ use falx_runtime::{
 
 const MAP: u8 = 10;
 const SKYLINE: u8 = 11;
-const PROXIES: u8 = 12;
-const DETAIL: u8 = 13;
+pub(crate) const PROXIES: u8 = 12;
+pub(crate) const DETAIL: u8 = 13;
 const DISTRICT_MESH: u8 = 14;
 const BLOCK_MESH: u8 = 15;
 const BUILDING: u8 = 16;
 const CAR: u8 = 17;
 
-const GRID: u32 = 16;
-const BUILDINGS: u32 = GRID * GRID;
-const TRAFFIC: u32 = 128;
-const PER_BLOCK: u32 = BUILDINGS + TRAFFIC;
+pub(crate) const GRID: u32 = 16;
+pub(crate) const BUILDINGS: u32 = GRID * GRID;
+pub(crate) const TRAFFIC: u32 = 128;
+pub(crate) const PER_BLOCK: u32 = BUILDINGS + TRAFFIC;
 const TYPES: u32 = 4096;
-const THRESHOLDS: [f32; 4] = [28., 52., 80., 160.];
-const DETAIL_RANGE: f32 = 100.;
-const DISTRICT_RANGE: f32 = 330.;
+pub(crate) const THRESHOLDS: [f32; 4] = [28., 52., 80., 160.];
+pub(crate) const DETAIL_RANGE: f32 = 100.;
+pub(crate) const DISTRICT_RANGE: f32 = 330.;
 const ROOT: u32 = PER_LEVEL + 1;
-const PROXY_CELL: CellId = CellId(ROOT);
+pub(crate) const PROXY_CELL: CellId = CellId(ROOT);
 const FAR: [f32; 2] = [-512., WIDTH * 0.5];
-const RECORD_BASE: u32 = 1000;
+pub(crate) const RECORD_BASE: u32 = 1000;
 
 pub fn start() -> Application {
     assert_eq!(CELLS * BUILDINGS, 1_048_576);
@@ -56,9 +56,9 @@ pub fn start() -> Application {
 // Only a newly mounted vehicle needs its route derived from the file ID.
 // Ordinary fixed renderers stay out of the motion query, even without LOD.
 #[derive(Component)]
-struct TrafficLane {
-    origin: f32,
-    step: f32,
+pub(crate) struct TrafficLane {
+    pub(crate) origin: f32,
+    pub(crate) step: f32,
 }
 
 type Arrivals = (
@@ -66,7 +66,7 @@ type Arrivals = (
     Without<LodCutNode>,
     Without<TrafficLane>,
 );
-fn attach_traffic(
+pub(crate) fn attach_traffic(
     mut commands: Commands,
     arrivals: Query<(Entity, &PersistentId, &MeshRenderer), Arrivals>,
 ) {

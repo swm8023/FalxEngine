@@ -164,7 +164,11 @@ fn city_hlod_ecs_memory() {
     measure(|| super::run_metro(true));
 }
 
-fn measure(run: impl FnOnce()) {
+pub(super) fn live() -> isize {
+    LIVE.load(Relaxed)
+}
+
+pub(super) fn measure(run: impl FnOnce()) {
     struct Meter;
     impl Drop for Meter {
         fn drop(&mut self) {
