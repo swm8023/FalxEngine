@@ -143,7 +143,7 @@ pub fn package_inputs(
         });
     }
     ensure(
-        files.len() == map.entry.manifest.sections.len() + 1,
+        files.len() == map.entry.manifest.cells.len() + 1,
         "export requires a full map",
     )?;
     files.push(PakV3Input {

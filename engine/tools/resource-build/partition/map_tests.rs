@@ -3,8 +3,8 @@ use crate::meta::CookPlatform;
 use falx_runtime::{
     fileloader::{cooked::MaterialOverride, ecs_asset::Record, world_format::LodMetric},
     scene::components::{
-        DisplayName, EditorOnly, Hierarchy, LevelRefSpec, LodSpec, MeshRendererSpec, Pose,
-        SectionBoxMode,
+        CellBoxMode, DisplayName, EditorOnly, Hierarchy, LevelRefSpec, LodSpec, MeshRendererSpec,
+        Pose,
     },
 };
 fn uid(i: u64) -> AssetUid {
@@ -296,12 +296,12 @@ fn map_roundtrip_tower_and_domains() {
             )
         };
         let full = cook(&doc).unwrap();
-        assert!(full.entry.manifest.sections.is_empty());
+        assert!(full.entry.manifest.cells.is_empty());
         let decoded = full
             .entry
             .decode_cell(
-                full.entry.manifest.persistent_section,
-                &full.cells[&full.entry.manifest.persistent_section],
+                full.entry.manifest.persistent_cell,
+                &full.cells[&full.entry.manifest.persistent_cell],
             )
             .unwrap();
         assert_eq!(
@@ -330,8 +330,8 @@ fn map_roundtrip_tower_and_domains() {
             ..Default::default()
         });
         let mut manual = row(9, 500.);
-        manual.put(SectionBoxSpec {
-            mode: SectionBoxMode::Manual,
+        manual.put(CellBox {
+            mode: CellBoxMode::Manual,
             ..Default::default()
         });
         spatial.entities.push(manual);
@@ -343,16 +343,16 @@ fn map_roundtrip_tower_and_domains() {
         assert_eq!(map.cells, cook(&spatial).unwrap().cells);
         let bytes = map.entry.encode().unwrap();
         let entry = MapEntry::decode(&bytes).unwrap();
-        assert!(entry.manifest.sections.iter().any(|s| s.is_manual));
+        assert!(entry.manifest.cells.iter().any(|s| s.is_manual));
         let index = entry.decode_hierarchy(&map.hierarchy).unwrap();
         assert_eq!(index.iter().find(|e| e.id == 7).unwrap().parent, Some(9));
         let read = |id| {
             let owner = index.iter().find(|e| e.id == id).unwrap().cell.unwrap();
             let desc = entry
                 .manifest
-                .sections
+                .cells
                 .iter()
-                .find(|s| s.section_uid == owner)
+                .find(|s| s.cell_uid == owner)
                 .unwrap();
             assert!(desc.load_range >= 300.);
             entry.decode_cell(owner, &map.cells[&owner]).unwrap()
@@ -363,7 +363,7 @@ fn map_roundtrip_tower_and_domains() {
         assert!((10..14).all(|id| map.dependencies.contains(&uid(id))));
         assert_eq!(WorldManifest::decode(&bytes).unwrap(), entry.manifest);
         assert_eq!(
-            SectionAsset::decode(&map.cells[&first.uid]).unwrap(),
+            CellAsset::decode(&map.cells[&first.uid]).unwrap(),
             *first.cell
         );
         let mut wrong = entry.clone();
@@ -394,11 +394,11 @@ fn map_roundtrip_tower_and_domains() {
         broken[8] = 0;
         assert!(MapEntry::decode(&broken).is_err());
         assert!(MapEntry::decode(&bytes[..bytes.len() - 1]).is_err());
-        let mut bad = map.cells[&entry.manifest.persistent_section].clone();
+        let mut bad = map.cells[&entry.manifest.persistent_cell].clone();
         bad[20] ^= 1;
         assert!(
             entry
-                .decode_cell(entry.manifest.persistent_section, &bad)
+                .decode_cell(entry.manifest.persistent_cell, &bad)
                 .is_err()
         );
         let mut missing = entry;

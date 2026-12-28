@@ -395,8 +395,6 @@ pub struct LoadModeSpec {
 
 // Retain source compatibility for games built against the original component names.
 pub use CellBox as CellBoxSpec;
-pub use CellBox as SectionBoxSpec;
-pub use CellBoxMode as SectionBoxMode;
 pub use DataLayers as DataLayersSpec;
 pub use Level as LevelSpec;
 pub use Level as LevelRefSpec;

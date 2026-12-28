@@ -1,5 +1,5 @@
 use crate::ecs::EcsWorldExt;
-use crate::fileloader::cooked::{SceneAsset, SectionAsset, WorldManifest};
+use crate::fileloader::cooked::{CellAsset, SceneAsset, WorldManifest};
 use crate::fileloader::uid::{AssetUid, ResourceKind};
 use crate::foundation::{
     CameraPose, Error, PipelineId, Result, TargetId, Transform, ViewId, WorldId, ensure,
@@ -169,7 +169,7 @@ impl Application {
             .ok_or_else(|| crate::foundation::Error("missing Map entry".into()))?;
         let (_, c) = self
             .assets
-            .section_by_uid(m.persistent_section)
+            .cell_by_uid(m.persistent_cell)
             .ok_or_else(|| crate::foundation::Error("missing persistent Cell".into()))?;
         let dest = match play {
             Some(cfg) => Destination::Play(cfg, Some(m.world_uid)),
@@ -181,12 +181,12 @@ impl Application {
     pub fn load_world_manifest(
         &mut self,
         manifest: WorldManifest,
-        persistent_section: &SectionAsset,
+        persistent_cell: &CellAsset,
         width: u32,
         height: u32,
     ) -> Result<()> {
         self.dispatch(Mount(
-            Source::Partition(manifest.into(), persistent_section.clone().into()),
+            Source::Partition(manifest.into(), persistent_cell.clone().into()),
             Destination::Reset,
             width,
             height,
@@ -222,12 +222,12 @@ impl Application {
         &mut self,
         world_id: WorldId,
         manifest: WorldManifest,
-        persistent_section: &SectionAsset,
+        persistent_cell: &CellAsset,
         width: u32,
         height: u32,
     ) -> Result<()> {
         self.dispatch(Mount(
-            Source::Partition(manifest.into(), persistent_section.clone().into()),
+            Source::Partition(manifest.into(), persistent_cell.clone().into()),
             Destination::Slot(world_id),
             width,
             height,
@@ -449,7 +449,7 @@ impl Application {
     }
 
     /// Installs an asynchronously streamed cooked asset into `AssetStore` and updates
-    /// `AssetLifecycleManager` residency immediately so GPU staging and section mounting proceed.
+    /// `AssetLifecycleManager` residency immediately so GPU staging and cell mounting proceed.
     pub fn install_streamed_asset(
         &mut self,
         uid: AssetUid,
@@ -493,18 +493,18 @@ impl Application {
     }
 
     /// Starts a Play simulation session backed by a partitioned `WorldManifest` (`FLXWLD01`)
-    /// and its persistent `Section 0` (`FLXSEC01`) without loading distant buckets up front.
+    /// and its persistent `Cell 0` without loading distant buckets up front.
     pub fn start_play_session_world_manifest(
         &mut self,
         config: PlayConfig,
         scene_uid: Option<AssetUid>,
         manifest: WorldManifest,
-        persistent_section: &SectionAsset,
+        persistent_cell: &CellAsset,
         width: u32,
         height: u32,
     ) -> Result<()> {
         self.dispatch(Mount(
-            Source::Partition(manifest.into(), persistent_section.clone().into()),
+            Source::Partition(manifest.into(), persistent_cell.clone().into()),
             Destination::Play(config, scene_uid),
             width,
             height,
@@ -608,10 +608,10 @@ impl Application {
             let Some((_, manifest)) = self.assets.world_manifest_by_uid(uid) else {
                 return Ok(false);
             };
-            if !self.require_transition_file(manifest.persistent_section, ResourceKind::Section) {
+            if !self.require_transition_file(manifest.persistent_cell, ResourceKind::Cell) {
                 return Ok(false);
             }
-            let Some((_, cell)) = self.assets.section_by_uid(manifest.persistent_section) else {
+            let Some((_, cell)) = self.assets.cell_by_uid(manifest.persistent_cell) else {
                 return Ok(false);
             };
             (

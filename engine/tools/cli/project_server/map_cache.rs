@@ -221,6 +221,7 @@ impl ProjectServer {
         let entry = world_manifest_uid_for_scene(map);
         let input = key(&(
             MAP_VERSION,
+            falx_build::partition::CELL_UID_NAMESPACE,
             COOKER_VERSION,
             &request.project_id,
             map,
@@ -280,15 +281,14 @@ impl ProjectServer {
             scene.0 = scene.for_play()?;
         }
         // Resolve behavior defaults on this frozen document before partitioning.
-        let mut snapshot =
-            CookedAsset::Section(falx_runtime::fileloader::world_format::CellAsset {
-                entities: std::mem::take(&mut scene.entities),
-                ..Default::default()
-            });
+        let mut snapshot = CookedAsset::Cell(falx_runtime::fileloader::world_format::CellAsset {
+            entities: std::mem::take(&mut scene.entities),
+            ..Default::default()
+        });
         resolve_bindings(&mut snapshot, &state.registry, &|path| {
             self.store.read_file(path)
         })?;
-        if let CookedAsset::Section(cell) = snapshot {
+        if let CookedAsset::Cell(cell) = snapshot {
             scene.entities = cell.entities;
         }
         let inputs = resolve_inputs(&scene, |uid| self.geometry(state, platform, uid))?;

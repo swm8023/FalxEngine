@@ -509,9 +509,9 @@ const DocumentHierarchy: React.FC = () => {
             { id: "add-empty", label: "空节点 (Group)", onClick: () => addEntity("empty") },
             { divider: true },
             { section: "流送与分区域" },
-            { id: "add-persistent-section", label: "Persistent Cell (常驻域)", onClick: () => addEntity("persistent_section", 0) },
-            { id: "add-streaming-section", label: "Streaming 域 (自动分桶)", onClick: () => addEntity("streaming_section", 0) },
-            { id: "add-section-box", label: "Manual CellBox (手动流送盒)", onClick: () => addEntity("cell_box") },
+            { id: "add-persistent-cell", label: "Persistent Cell (常驻域)", onClick: () => addEntity("persistent_cell", 0) },
+            { id: "add-streaming-cell", label: "Streaming Cell (自动分桶)", onClick: () => addEntity("streaming_cell", 0) },
+            { id: "add-cell-box", label: "Manual CellBox (手动流送盒)", onClick: () => addEntity("cell_box") },
           ]}
         />
       </div>

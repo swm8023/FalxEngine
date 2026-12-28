@@ -1,4 +1,4 @@
-//! Spatial bucketing and manual `Section Box` packing into `Persistent Section 0` + `FLXSEC01`.
+//! Spatial bucketing and manual Cell packing into persistent Cell 0 and streamable Cells.
 
 use super::collect::{
     CollectedUnit, ManualBoxConfig, PartitionDomain, compose_transform, pose_to_transform,
@@ -12,8 +12,7 @@ use falx_runtime::{
         ecs_asset::Record,
         uid::{AssetUid, ResourceKind},
         world_format::{
-            DataLayerDef, SectionAsset, SectionAssetSummary, SectionBoxDesc, SectionId,
-            WorldPartitionSettings,
+            CellAsset, CellAssetSummary, CellDesc, CellId, DataLayerDef, WorldPartitionSettings,
         },
     },
     foundation::{Result, Transform},
@@ -24,13 +23,13 @@ use falx_runtime::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub struct BucketedSections {
+pub struct BucketedCells {
     pub data_layers: Vec<DataLayerDef>,
     pub layer_name_to_id: BTreeMap<String, u16>,
-    pub persistent_section: SectionAsset,
+    pub persistent_cell: CellAsset,
     pub persistent_uid: AssetUid,
-    pub section_descs: Vec<SectionBoxDesc>,
-    pub sections: BTreeMap<AssetUid, SectionAsset>,
+    pub cell_descs: Vec<CellDesc>,
+    pub cells: BTreeMap<AssetUid, CellAsset>,
 }
 
 pub(super) fn world_bounds(
@@ -144,10 +143,10 @@ fn units_into_records(units: &[CollectedUnit]) -> Result<Vec<Record>> {
     Ok(out)
 }
 
-fn build_section_asset_summary(
+fn build_cell_asset_summary(
     records: &[Record],
     registry: &AssetRegistry,
-) -> (Vec<SectionAssetSummary>, u64) {
+) -> (Vec<CellAssetSummary>, u64) {
     let mut uids = BTreeSet::new();
     for rec in records {
         uids.extend(rec.all_package_dependencies());
@@ -173,7 +172,7 @@ fn build_section_asset_summary(
         ) {
             est_gpu = est_gpu.saturating_add(est);
         }
-        summary.push(SectionAssetSummary {
+        summary.push(CellAssetSummary {
             uid,
             kind,
             estimated_bytes: est,
@@ -182,15 +181,15 @@ fn build_section_asset_summary(
     (summary, est_gpu)
 }
 
-/// Packs collected units into `Persistent Section 0`, dedicated `Manual` `SectionBoxDesc`s,
-/// and auto-partitioned numeric distance bucket `SectionBoxDesc`s.
-pub fn bucket_units_into_sections(
+/// Packs collected units into `Persistent Cell 0`, dedicated `Manual` `CellDesc`s,
+/// and auto-partitioned numeric distance bucket `CellDesc`s.
+pub fn bucket_units_into_cells(
     world_uid: AssetUid,
     world_name: &str,
     settings: &WorldPartitionSettings,
     units: Vec<CollectedUnit>,
     registry: &AssetRegistry,
-) -> Result<BucketedSections> {
+) -> Result<BucketedCells> {
     bucket_resolved(
         world_uid,
         world_name,
@@ -208,7 +207,7 @@ pub(super) fn bucket_resolved(
     units: Vec<CollectedUnit>,
     registry: &AssetRegistry,
     inputs: &BTreeMap<u32, ResolvedInput>,
-) -> Result<BucketedSections> {
+) -> Result<BucketedCells> {
     let mut data_layers: Vec<DataLayerDef> = settings.data_layers.clone();
     let mut layer_name_to_id: BTreeMap<String, u16> = BTreeMap::new();
     let mut next_layer_id = 1u16;
@@ -319,34 +318,34 @@ pub(super) fn bucket_resolved(
         }
     }
 
-    // Build Persistent Section 0.
+    // Build Persistent Cell 0.
     let persistent_entities = units_into_records(&persistent_units)?;
-    let (persistent_summary, _) = build_section_asset_summary(&persistent_entities, registry);
+    let (persistent_summary, _) = build_cell_asset_summary(&persistent_entities, registry);
     let persistent_uid = AssetUid::deterministic(
-        "falx.section",
-        &format!("{}:sec0", world_uid.to_canonical()),
+        super::CELL_UID_NAMESPACE,
+        &format!("{}:cell0", world_uid.to_canonical()),
     );
-    let persistent_section = SectionAsset {
-        section_id: SectionId::PERSISTENT,
+    let persistent_cell = CellAsset {
+        cell_id: CellId::PERSISTENT,
         name: format!("{world_name}_persistent"),
         local_offset: Transform::default(),
         entities: persistent_entities,
         asset_summary: persistent_summary,
     };
-    persistent_section.validate()?;
+    persistent_cell.validate()?;
 
-    let mut section_descs = Vec::with_capacity(manual_boxes.len() + auto_cells.len());
-    let mut sections = BTreeMap::new();
+    let mut cell_descs = Vec::with_capacity(manual_boxes.len() + auto_cells.len());
+    let mut cells = BTreeMap::new();
     let mut assigned = BTreeSet::from([0]);
     let mut stable_id = |uid: AssetUid| {
         let mut id = u32::from_le_bytes(uid.0[..4].try_into().unwrap());
         while !assigned.insert(id) {
             id = id.wrapping_add(1);
         }
-        SectionId(id)
+        CellId(id)
     };
 
-    // 1. Emit Manual Section Boxes.
+    // 1. Emit Manual Cells.
     for (_, acc) in manual_boxes {
         let bucket_idx = select_bucket_index(&settings.buckets, acc.actual_max_range);
         let bucket = settings.buckets[bucket_idx];
@@ -372,24 +371,24 @@ pub(super) fn bucket_resolved(
         };
 
         let entities = units_into_records(&acc.units)?;
-        let (summary, est_gpu) = build_section_asset_summary(&entities, registry);
+        let (summary, est_gpu) = build_cell_asset_summary(&entities, registry);
         let label = acc.config.label.clone();
-        let section_uid = AssetUid::deterministic(
-            "falx.section",
+        let cell_uid = AssetUid::deterministic(
+            super::CELL_UID_NAMESPACE,
             &format!("{world_uid}:manual:{}", acc.config.box_id),
         );
-        let section_id = stable_id(section_uid);
-        let sec = SectionAsset {
-            section_id,
+        let cell_id = stable_id(cell_uid);
+        let cell = CellAsset {
+            cell_id,
             name: label.clone(),
             local_offset: Transform::default(),
             entities,
             asset_summary: summary,
         };
-        sec.validate()?;
+        cell.validate()?;
 
-        section_descs.push(SectionBoxDesc {
-            section_id,
+        cell_descs.push(CellDesc {
+            cell_id,
             label,
             bucket_range: bucket.max_range,
             cell_coord: [0, 0, 0],
@@ -400,40 +399,40 @@ pub(super) fn bucket_resolved(
             always_loaded: acc.config.always_loaded,
             is_manual: true,
             data_layers: acc.layer_ids.into_iter().collect(),
-            section_uid,
-            entity_count: sec.entities.len() as u32,
+            cell_uid,
+            entity_count: cell.entities.len() as u32,
             estimated_gpu_bytes: est_gpu,
         });
-        sections.insert(section_uid, sec);
+        cells.insert(cell_uid, cell);
     }
 
-    // 2. Emit AutoPartition Numeric Distance Bucket Section Boxes.
+    // 2. Emit AutoPartition Numeric Distance Bucket Cells.
     for ((bucket_idx, cell_coord, layer_ids, always_loaded), acc) in auto_cells {
         let bucket = settings.buckets[bucket_idx];
         let load_range = acc.actual_max_range + bucket.preload_margin;
         let unload_range = load_range + bucket.hysteresis;
         let entities = units_into_records(&acc.units)?;
-        let (summary, est_gpu) = build_section_asset_summary(&entities, registry);
+        let (summary, est_gpu) = build_cell_asset_summary(&entities, registry);
         let label = format!(
             "bucket_{}m_({},{},{})",
             bucket.max_range as u32, cell_coord[0], cell_coord[1], cell_coord[2]
         );
-        let section_uid = AssetUid::deterministic(
-            "falx.section",
+        let cell_uid = AssetUid::deterministic(
+            super::CELL_UID_NAMESPACE,
             &format!("{world_uid}:auto:{bucket_idx}:{cell_coord:?}:{layer_ids:?}:{always_loaded}"),
         );
-        let section_id = stable_id(section_uid);
-        let sec = SectionAsset {
-            section_id,
+        let cell_id = stable_id(cell_uid);
+        let cell = CellAsset {
+            cell_id,
             name: label.clone(),
             local_offset: Transform::default(),
             entities,
             asset_summary: summary,
         };
-        sec.validate()?;
+        cell.validate()?;
 
-        section_descs.push(SectionBoxDesc {
-            section_id,
+        cell_descs.push(CellDesc {
+            cell_id,
             label,
             bucket_range: bucket.max_range,
             cell_coord,
@@ -444,19 +443,19 @@ pub(super) fn bucket_resolved(
             always_loaded,
             is_manual: false,
             data_layers: layer_ids,
-            section_uid,
-            entity_count: sec.entities.len() as u32,
+            cell_uid,
+            entity_count: cell.entities.len() as u32,
             estimated_gpu_bytes: est_gpu,
         });
-        sections.insert(section_uid, sec);
+        cells.insert(cell_uid, cell);
     }
 
-    Ok(BucketedSections {
+    Ok(BucketedCells {
         data_layers,
         layer_name_to_id,
-        persistent_section,
+        persistent_cell,
         persistent_uid,
-        section_descs,
-        sections,
+        cell_descs,
+        cells,
     })
 }

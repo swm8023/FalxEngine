@@ -1,16 +1,16 @@
-//! Three-tier scene & section dependency classification (`all_package` / `startup` / `initial_stream`)
-//! honoring explicit `falx.section_box` domains (`Persistent` / `Manual always_loaded`),
+//! Three-tier scene & cell dependency classification (`all_package` / `startup` / `initial_stream`)
+//! honoring explicit `falx.cell_box` domains (`Persistent` / `Manual always_loaded`),
 //! `falx.load_mode`, unified `falx.lod` (`entry_lod`), and `SoftAssetRef` exclusion.
 
 use crate::fileloader::{
     ecs_asset::{Document, Record},
     uid::{AssetUid, ResourceKind},
-    world_format::SectionAsset,
+    world_format::CellAsset,
 };
 use crate::residency::AssetLoadMode;
 use crate::scene::components::{
-    AnimatorSpec, Behaviors, EnvironmentSpec, Hierarchy, LoadModeSpec, LodSpec, MeshRendererSpec,
-    SectionBoxMode, SectionBoxSpec, UiDocument, Visible, registry,
+    AnimatorSpec, Behaviors, CellBox, CellBoxMode, EnvironmentSpec, Hierarchy, LoadModeSpec,
+    LodSpec, MeshRendererSpec, UiDocument, Visible, registry,
 };
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -31,9 +31,9 @@ impl Document {
 
     /// Returns assets that MUST be ready for startup / first-frame activation.
     ///
-    /// - In partitioned worlds (`world_partition.enabled == true` or explicit `falx.section_box`
+    /// - In partitioned worlds (`world_partition.enabled == true` or explicit `falx.cell_box`
     ///   domains present), only entities inside a `Persistent` domain, an `always_loaded = true`
-    ///   `SectionBox`, or tagged `LoadMode::AlwaysResident` contribute startup dependencies.
+    ///   `CellBox`, or tagged `LoadMode::AlwaysResident` contribute startup dependencies.
     ///   Entities under `Streaming` (`auto_partition`) or non-`always_loaded` `Manual` boxes
     ///   (including local scripts, local UIs, and local lights) are streamed spatially on demand.
     /// - In unpartitioned single scenes, all entities follow the single-scene startup rule
@@ -46,7 +46,7 @@ impl Document {
             || self
                 .entities
                 .iter()
-                .any(|e| e.read::<SectionBoxSpec>().ok().flatten().is_some());
+                .any(|e| e.read::<CellBox>().ok().flatten().is_some());
 
         if !uses_domains {
             for e in &self.entities {
@@ -71,8 +71,8 @@ impl Document {
                 return false;
             }
             let resident = if let Some(rec) = by_id.get(&id) {
-                if let Ok(Some(sb)) = rec.read::<SectionBoxSpec>() {
-                    sb.mode == SectionBoxMode::Persistent || sb.always_loaded
+                if let Ok(Some(sb)) = rec.read::<CellBox>() {
+                    sb.mode == CellBoxMode::Persistent || sb.always_loaded
                 } else if let Ok(Some(h)) = rec.read::<Hierarchy>()
                     && let Some(parent_id) = h.parent
                 {
@@ -155,7 +155,7 @@ impl Record {
         ids
     }
 
-    /// Returns typed assets to enqueue when an unpartitioned `SceneAsset` or persistent `Section 0`
+    /// Returns typed assets to enqueue when an unpartitioned `SceneAsset` or persistent `Cell 0`
     /// is loaded:
     /// - Always enqueues `Behaviors` and `UiDocument` (excluding `SoftAssetRef`).
     /// - Enqueues heavy render assets (`MeshRenderer`, `LodSpec` entry tier only, `Environment`,
@@ -276,9 +276,9 @@ impl Record {
     }
 }
 
-impl SectionAsset {
-    /// Returns ALL referenced asset UIDs in this section for packaging and offline analysis.
-    /// Stage 2 runtime streaming MUST NOT eagerly load these for non-persistent sections.
+impl CellAsset {
+    /// Returns ALL referenced asset UIDs in this cell for packaging and offline analysis.
+    /// Stage 2 runtime streaming MUST NOT eagerly load these for non-persistent cells.
     pub fn dependencies(&self) -> Vec<AssetUid> {
         let mut deps = BTreeSet::new();
         for row in &self.entities {
@@ -292,10 +292,10 @@ impl SectionAsset {
         deps.into_iter().collect()
     }
 
-    /// Returns required startup dependencies: populated only for persistent `Section 0`,
-    /// always empty for streamed Stage 2 sections.
+    /// Returns required startup dependencies: populated only for persistent `Cell 0`,
+    /// always empty for streamed Stage 2 cells.
     pub fn startup_dependencies(&self) -> Vec<AssetUid> {
-        if !self.section_id.is_persistent() {
+        if !self.cell_id.is_persistent() {
             return Vec::new();
         }
         self.entities
@@ -361,7 +361,7 @@ mod tests {
     use super::*;
     use crate::fileloader::world_format::{LodMetric, WorldPartitionSettings};
     use crate::scene::components::{
-        Binding, DisplayName, LevelRefSpec, LodLevelSpec, Pose, SectionBoxMode, SectionBoxSpec,
+        Binding, CellBox, CellBoxMode, DisplayName, LevelRefSpec, LodLevelSpec, Pose,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -407,8 +407,8 @@ mod tests {
 
         // 1: Persistent domain
         let mut persistent = make_base(1, "Persistent", None, 0);
-        persistent.put(SectionBoxSpec {
-            mode: SectionBoxMode::Persistent,
+        persistent.put(CellBox {
+            mode: CellBoxMode::Persistent,
             ..Default::default()
         });
         // 2: Global controller + HUD + IBL under Persistent
@@ -431,10 +431,10 @@ mod tests {
             }],
         });
 
-        // 3: Manual always_loaded Section Box
+        // 3: Manual always_loaded Cell
         let mut manual_box = make_base(3, "AlwaysLoadedLandmark", None, 1);
-        manual_box.put(SectionBoxSpec {
-            mode: SectionBoxMode::Manual,
+        manual_box.put(CellBox {
+            mode: CellBoxMode::Manual,
             always_loaded: true,
             ..Default::default()
         });
@@ -453,8 +453,8 @@ mod tests {
 
         // 5: Streaming (auto_partition) domain
         let mut streaming = make_base(5, "Streaming", None, 2);
-        streaming.put(SectionBoxSpec {
-            mode: SectionBoxMode::AutoPartition,
+        streaming.put(CellBox {
+            mode: CellBoxMode::AutoPartition,
             ..Default::default()
         });
         // 6: Local trigger behavior + local UI + multi-LOD + soft_asset under Streaming

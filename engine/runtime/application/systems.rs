@@ -373,10 +373,10 @@ fn world_systems(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
         }
     }
     let out = frame.streaming;
-    if !out.sections_to_request.is_empty()
-        || !out.sections_to_cancel.is_empty()
-        || !out.sections_mounted.is_empty()
-        || !out.sections_unmounted.is_empty()
+    if !out.cells_to_request.is_empty()
+        || !out.cells_to_cancel.is_empty()
+        || !out.cells_mounted.is_empty()
+        || !out.cells_unmounted.is_empty()
     {
         app.pending_streaming_outputs.push((t.id, out));
     }

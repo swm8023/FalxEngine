@@ -6,6 +6,7 @@ mod cell_install;
 mod cell_models;
 pub use cell_install::{DeliverMap, MapDelivery};
 pub use cell_models::install_cell_models;
+pub mod cell_box;
 pub mod demand;
 pub mod dependency;
 pub mod edit_residency;
@@ -15,7 +16,6 @@ pub mod level;
 mod level_tests;
 pub mod lod_cut;
 pub mod partition_math;
-pub mod section_box;
 pub(crate) mod source;
 mod spatial;
 #[cfg(test)]
@@ -30,18 +30,18 @@ pub struct LevelActivity(pub bool);
 #[derive(crate::ecs::Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceActivity(pub bool);
 
+pub use cell_box::{
+    CellMembership, CellMountBudget, CellMountStats, CellRuntime, CellStatus, DataLayerMembership,
+    PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, StreamingSource,
+    StreamingStepOutput, WorldStreamingState, begin_streaming_frame, end_streaming_frame,
+    step_cells,
+};
 pub use level::{ActiveCell, Cell, LevelStatus, ResidenceReceipt, StreamRequest};
 pub use lod_cut::{
     EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LodCutNode, LodTierRef,
     MeshRenderFlags, step_lod_residency_and_cut,
 };
 pub use partition_math::{cell_coord_for_position, select_bucket_index, tightened_ranges};
-pub use section_box::{
-    CellMembership, CellMountBudget, CellMountStats, CellRuntime, CellStatus, DataLayerMembership,
-    PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxRuntime,
-    SectionBoxStatus, SectionMembership, StreamingSource, StreamingStepOutput, WorldStreamingState,
-    begin_streaming_frame, end_streaming_frame, step_cells, step_section_boxes,
-};
 
 use crate::scene::World;
 #[cfg(test)]
@@ -67,8 +67,8 @@ pub(crate) fn step_domains(world: &mut World) {
     source::step_domains(world);
 }
 
+pub(crate) use cell_box::{commit_cells, evaluate_cells};
 pub(crate) use level::{commit_levels, evaluate_levels};
-pub(crate) use section_box::{commit_cells, evaluate_cells};
 
 /// Standalone streaming step for fixtures without an Application.
 #[cfg(test)]
@@ -98,8 +98,8 @@ mod tests {
         ecs_asset::Record,
         uid::{AssetUid, ResourceKind},
         world_format::{
-            DataLayerDef, GroupDesc, LodMetric, SectionAsset, SectionBoxDesc, SectionId,
-            SpatialAxes, StreamingBucketConfig, WorldManifest,
+            CellAsset, CellDesc, CellId, DataLayerDef, GroupDesc, LodMetric, SpatialAxes,
+            StreamingBucketConfig, WorldManifest,
         },
     };
     use crate::foundation::{CameraPose, TargetId, Transform, ViewId, WorldId};
@@ -126,9 +126,9 @@ mod tests {
         World,
         AssetStore,
         AssetLifecycleManager,
-        SectionAsset,
-        SectionAsset,
-        SectionAsset,
+        CellAsset,
+        CellAsset,
+        CellAsset,
         [AssetUid; 5],
     ) {
         let store = AssetStore::default();
@@ -147,12 +147,12 @@ mod tests {
         let lod2_mesh = AssetUid::deterministic("stream.t", "bldg_lod2");
         let proxy_mesh = AssetUid::deterministic("stream.t", "bldg_proxy");
 
-        let sec0_uid = AssetUid::deterministic("stream.t", "sec0");
-        let sec64_uid = AssetUid::deterministic("stream.t", "sec64");
-        let sec256_uid = AssetUid::deterministic("stream.t", "sec256");
-        let sec1024_uid = AssetUid::deterministic("stream.t", "sec1024");
+        let cell0_uid = AssetUid::deterministic("stream.t", "cell0");
+        let cell64_uid = AssetUid::deterministic("stream.t", "cell64");
+        let cell256_uid = AssetUid::deterministic("stream.t", "cell256");
+        let cell1024_uid = AssetUid::deterministic("stream.t", "cell1024");
 
-        // Section 1: 64m prop bucket
+        // Cell 1: 64m prop bucket
         let prop_rec = RenderBundle {
             id: 1,
             parent: None,
@@ -176,15 +176,15 @@ mod tests {
             animator: None,
         }
         .record(0);
-        let sec64 = SectionAsset {
-            section_id: SectionId(1),
+        let cell64 = CellAsset {
+            cell_id: CellId(1),
             name: "bucket_64m".into(),
             local_offset: Transform::default(),
             entities: vec![prop_rec],
             asset_summary: vec![],
         };
 
-        // Section 2: 200m 3-LOD building in 256m bucket (parent_group = 10, entry_lod = 2)
+        // Cell 2: 200m 3-LOD building in 256m bucket (parent_group = 10, entry_lod = 2)
         let mut bldg_rec = Record::new(1);
         bldg_rec.put(DisplayName {
             value: "Building200".into(),
@@ -230,15 +230,15 @@ mod tests {
         bldg_rec.put(DataLayersSpec {
             layers: vec!["city".into()],
         });
-        let sec256 = SectionAsset {
-            section_id: SectionId(2),
+        let cell256 = CellAsset {
+            cell_id: CellId(2),
             name: "bucket_256m".into(),
             local_offset: Transform::default(),
             entities: vec![bldg_rec],
             asset_summary: vec![],
         };
 
-        // Section 3: 800m distant HLOD in 1024m bucket (represents_group = 10)
+        // Cell 3: 800m distant HLOD in 1024m bucket (represents_group = 10)
         let mut proxy_rec = Record::new(1);
         proxy_rec.put(DisplayName {
             value: "Proxy800".into(),
@@ -276,8 +276,8 @@ mod tests {
             split_threshold: Some(200.0),
             bounds_override: Some(([0.0; 3], 10.0)),
         });
-        let sec1024 = SectionAsset {
-            section_id: SectionId(3),
+        let cell1024 = CellAsset {
+            cell_id: CellId(3),
             name: "bucket_1024m".into(),
             local_offset: Transform::default(),
             entities: vec![proxy_rec],
@@ -296,10 +296,10 @@ mod tests {
                 name: "city".into(),
                 default_active: true,
             }],
-            persistent_section: sec0_uid,
-            sections: vec![
-                SectionBoxDesc {
-                    section_id: SectionId(1),
+            persistent_cell: cell0_uid,
+            cells: vec![
+                CellDesc {
+                    cell_id: CellId(1),
                     label: "b64".into(),
                     bucket_range: 64.0,
                     cell_coord: [0, 0, 0],
@@ -310,12 +310,12 @@ mod tests {
                     always_loaded: false,
                     is_manual: false,
                     data_layers: vec![],
-                    section_uid: sec64_uid,
+                    cell_uid: cell64_uid,
                     entity_count: 1,
                     estimated_gpu_bytes: 16_000,
                 },
-                SectionBoxDesc {
-                    section_id: SectionId(2),
+                CellDesc {
+                    cell_id: CellId(2),
                     label: "b256".into(),
                     bucket_range: 256.0,
                     cell_coord: [0, 0, 0],
@@ -326,12 +326,12 @@ mod tests {
                     always_loaded: false,
                     is_manual: false,
                     data_layers: vec![1],
-                    section_uid: sec256_uid,
+                    cell_uid: cell256_uid,
                     entity_count: 1,
                     estimated_gpu_bytes: 512_000,
                 },
-                SectionBoxDesc {
-                    section_id: SectionId(3),
+                CellDesc {
+                    cell_id: CellId(3),
                     label: "b1024".into(),
                     bucket_range: 1024.0,
                     cell_coord: [0, 0, 0],
@@ -342,7 +342,7 @@ mod tests {
                     always_loaded: false,
                     is_manual: false,
                     data_layers: vec![],
-                    section_uid: sec1024_uid,
+                    cell_uid: cell1024_uid,
                     entity_count: 1,
                     estimated_gpu_bytes: 32_000,
                 },
@@ -355,7 +355,7 @@ mod tests {
                 enter_threshold: 200.0,
                 exit_threshold: 220.0,
                 total_children: 1,
-                proxy_section: Some(SectionId(3)),
+                proxy_cell: Some(CellId(3)),
                 data_layers: vec![1],
                 parent_group_id: None,
             }],
@@ -377,9 +377,9 @@ mod tests {
             world,
             store,
             lifecycle,
-            sec64,
-            sec256,
-            sec1024,
+            cell64,
+            cell256,
+            cell1024,
             [prop_mesh, lod0_mesh, lod1_mesh, lod2_mesh, proxy_mesh],
         )
     }
@@ -399,20 +399,20 @@ mod tests {
 
     #[test]
     fn timeline_64m_vs_200m_3lod_vs_800m_hlod_walk_in_and_out() {
-        let (mut world, store, mut lifecycle, sec64, sec256, sec1024, meshes) =
+        let (mut world, store, mut lifecycle, cell64, cell256, cell1024, meshes) =
             make_world_fixture();
         let [_prop_mesh, lod0_mesh, lod1_mesh, lod2_mesh, proxy_mesh] = meshes;
-        let sec64_uid = AssetUid::deterministic("stream.t", "sec64");
-        let sec256_uid = AssetUid::deterministic("stream.t", "sec256");
-        let sec1024_uid = AssetUid::deterministic("stream.t", "sec1024");
+        let cell64_uid = AssetUid::deterministic("stream.t", "cell64");
+        let cell256_uid = AssetUid::deterministic("stream.t", "cell256");
+        let cell1024_uid = AssetUid::deterministic("stream.t", "cell1024");
 
         // 800m: ONLY 1024m HLOD box is requested/mounted; 256m & 64m stay Unloaded.
         set_cam_distance(&mut world, 800.0);
         let out = step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert_eq!(out.sections_to_request, vec![(SectionId(3), sec1024_uid)]);
-        store.upsert_section(sec1024_uid, Arc::new(sec1024));
+        assert_eq!(out.cells_to_request, vec![(CellId(3), cell1024_uid)]);
+        store.upsert_cell(cell1024_uid, Arc::new(cell1024));
         let out = step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert_eq!(out.sections_mounted, vec![SectionId(3)]);
+        assert_eq!(out.cells_mounted, vec![CellId(3)]);
         lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
             uid: proxy_mesh,
             kind: ResourceKind::Mesh,
@@ -421,7 +421,7 @@ mod tests {
         });
         step_world_streaming(&mut world, &store, &mut lifecycle);
 
-        let proxy_e = world.entity_for_source_id(SectionId(3), 1).unwrap();
+        let proxy_e = world.entity_for_source_id(CellId(3), 1).unwrap();
         assert!(drawn(&world, proxy_e));
         assert_eq!(
             world.ecs.get::<Visibility>(proxy_e),
@@ -439,22 +439,22 @@ mod tests {
             world
                 .ecs
                 .resource::<WorldStreamingState>()
-                .box_status(SectionId(2)),
-            Some(SectionBoxStatus::Unloaded)
+                .cell_status(CellId(2)),
+            Some(CellStatus::Unloaded)
         );
         assert_eq!(
             world
                 .ecs
                 .resource::<WorldStreamingState>()
-                .box_status(SectionId(1)),
-            Some(SectionBoxStatus::Unloaded)
+                .cell_status(CellId(1)),
+            Some(CellStatus::Unloaded)
         );
 
         // 230m: 256m box mounts (Stage 2), ONLY LOD2 is leased (64m box & LOD0/LOD1 = 0 requests).
         set_cam_distance(&mut world, 230.0);
         let out = step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert_eq!(out.sections_to_request, vec![(SectionId(2), sec256_uid)]);
-        store.upsert_section(sec256_uid, Arc::new(sec256));
+        assert_eq!(out.cells_to_request, vec![(CellId(2), cell256_uid)]);
+        store.upsert_cell(cell256_uid, Arc::new(cell256));
         step_world_streaming(&mut world, &store, &mut lifecycle);
         assert!(lifecycle.entry(lod2_mesh, ResourceKind::Mesh).is_some());
         assert!(lifecycle.entry(lod1_mesh, ResourceKind::Mesh).is_none());
@@ -469,7 +469,7 @@ mod tests {
             vram_bytes: 128_000,
         });
         step_world_streaming(&mut world, &store, &mut lifecycle);
-        let bldg_e = world.entity_for_source_id(SectionId(2), 1).unwrap();
+        let bldg_e = world.entity_for_source_id(CellId(2), 1).unwrap();
         assert_eq!(
             world.ecs.get::<Visibility>(proxy_e),
             Some(&Visibility(true))
@@ -483,7 +483,7 @@ mod tests {
 
         // 50m -> 35m: 64m box mounts; LOD0 preloads and becomes active once GpuReady.
         set_cam_distance(&mut world, 50.0);
-        store.upsert_section(sec64_uid, Arc::new(sec64));
+        store.upsert_cell(cell64_uid, Arc::new(cell64));
         step_world_streaming(&mut world, &store, &mut lifecycle);
         assert!(lifecycle.entry(lod0_mesh, ResourceKind::Mesh).is_some());
         lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
@@ -548,8 +548,8 @@ mod tests {
 
         set_cam_distance(&mut world, 320.0);
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
-        let out = step_section_boxes(&mut world, &store, &mut lifecycle);
-        assert!(out.sections_unmounted.contains(&SectionId(2)));
+        let out = step_cells(&mut world, &store, &mut lifecycle);
+        assert!(out.cells_unmounted.contains(&CellId(2)));
         assert!(drawn(&world, proxy_e));
         assert_eq!(
             world.ecs.get::<Visibility>(proxy_e),
@@ -563,14 +563,14 @@ mod tests {
 
     #[test]
     fn delayed_async_load_boundary_jitter_and_proxy_eviction_have_zero_hole_or_flicker() {
-        let (mut world, store, mut lifecycle, _sec64, sec256, sec1024, meshes) =
+        let (mut world, store, mut lifecycle, _cell64, cell256, cell1024, meshes) =
             make_world_fixture();
         let [_prop_mesh, _lod0, _lod1, lod2_mesh, proxy_mesh] = meshes;
-        let sec256_uid = AssetUid::deterministic("stream.t", "sec256");
-        let sec1024_uid = AssetUid::deterministic("stream.t", "sec1024");
+        let cell256_uid = AssetUid::deterministic("stream.t", "cell256");
+        let cell1024_uid = AssetUid::deterministic("stream.t", "cell1024");
 
-        store.upsert_section(sec1024_uid, Arc::new(sec1024));
-        store.upsert_section(sec256_uid, Arc::new(sec256));
+        store.upsert_cell(cell1024_uid, Arc::new(cell1024));
+        store.upsert_cell(cell256_uid, Arc::new(cell256));
 
         set_cam_distance(&mut world, 500.0);
         step_world_streaming(&mut world, &store, &mut lifecycle);
@@ -583,9 +583,9 @@ mod tests {
         step_world_streaming(&mut world, &store, &mut lifecycle);
 
         set_cam_distance(&mut world, 190.0);
-        step_section_boxes(&mut world, &store, &mut lifecycle);
-        let proxy_e = world.entity_for_source_id(SectionId(3), 1).unwrap();
-        let bldg_e = world.entity_for_source_id(SectionId(2), 1).unwrap();
+        step_cells(&mut world, &store, &mut lifecycle);
+        let proxy_e = world.entity_for_source_id(CellId(3), 1).unwrap();
+        let bldg_e = world.entity_for_source_id(CellId(2), 1).unwrap();
 
         for frame in 1..=30u64 {
             lifecycle.set_frame(frame);
@@ -636,9 +636,9 @@ mod tests {
 
         set_cam_distance(&mut world, 300.0);
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
-        let out = step_section_boxes(&mut world, &store, &mut lifecycle);
+        let out = step_cells(&mut world, &store, &mut lifecycle);
         assert!(
-            out.sections_unmounted.is_empty(),
+            out.cells_unmounted.is_empty(),
             "must hold detail box while HLOD reloads"
         );
         assert!(drawn(&world, bldg_e));
@@ -665,20 +665,20 @@ mod tests {
             vram_bytes: 32_000,
         });
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
-        let out = step_section_boxes(&mut world, &store, &mut lifecycle);
+        let out = step_cells(&mut world, &store, &mut lifecycle);
         assert!(drawn(&world, proxy_e));
-        assert!(out.sections_unmounted.contains(&SectionId(2)));
+        assert!(out.cells_unmounted.contains(&CellId(2)));
     }
 
     #[test]
     fn pin_and_unpin_recompute_hlod_without_camera_or_readiness_changes() {
         let (mut world, store, mut lifecycle, _, detail, proxy, meshes) = make_world_fixture();
-        store.upsert_section(
-            AssetUid::deterministic("stream.t", "sec1024"),
+        store.upsert_cell(
+            AssetUid::deterministic("stream.t", "cell1024"),
             Arc::new(proxy),
         );
-        store.upsert_section(
-            AssetUid::deterministic("stream.t", "sec256"),
+        store.upsert_cell(
+            AssetUid::deterministic("stream.t", "cell256"),
             Arc::new(detail),
         );
         set_cam_distance(&mut world, 230.);
@@ -693,8 +693,8 @@ mod tests {
         for _ in 0..4 {
             step_world_streaming(&mut world, &store, &mut lifecycle);
         }
-        let coarse = world.entity_for_source_id(SectionId(3), 1).unwrap();
-        let fine = world.entity_for_source_id(SectionId(2), 1).unwrap();
+        let coarse = world.entity_for_source_id(CellId(3), 1).unwrap();
+        let fine = world.entity_for_source_id(CellId(2), 1).unwrap();
         assert!(drawn(&world, coarse) && !drawn(&world, fine));
         for (count, split) in [(1, true), (0, false)] {
             world
@@ -718,10 +718,10 @@ mod tests {
         let fine_b_mesh = AssetUid::deterministic("hlod2", "fine_b");
         let hlod0_mesh = AssetUid::deterministic("hlod2", "hlod0");
         let hlod1_mesh = AssetUid::deterministic("hlod2", "hlod1");
-        let sec0_uid = AssetUid::deterministic("hlod2", "sec0");
-        let sec_fine_uid = AssetUid::deterministic("hlod2", "sec_fine");
-        let sec_hlod0_uid = AssetUid::deterministic("hlod2", "sec_hlod0");
-        let sec_hlod1_uid = AssetUid::deterministic("hlod2", "sec_hlod1");
+        let cell0_uid = AssetUid::deterministic("hlod2", "cell0");
+        let cell_fine_uid = AssetUid::deterministic("hlod2", "cell_fine");
+        let cell_hlod0_uid = AssetUid::deterministic("hlod2", "cell_hlod0");
+        let cell_hlod1_uid = AssetUid::deterministic("hlod2", "cell_hlod1");
 
         let make_lod_rec = |id: u32, name: &str, mesh: AssetUid, lod: LodSpec| {
             let mut r = Record::new(id);
@@ -752,8 +752,8 @@ mod tests {
         };
 
         // Group 100 (HLOD1, split at 300m, exit at 330m) -> Group 10 (HLOD0, split at 120m, exit at 132m) -> fine_a & fine_b
-        let sec_fine = SectionAsset {
-            section_id: SectionId(1),
+        let cell_fine = CellAsset {
+            cell_id: CellId(1),
             name: "fine".into(),
             local_offset: Transform::default(),
             entities: vec![
@@ -780,8 +780,8 @@ mod tests {
             ],
             asset_summary: vec![],
         };
-        let sec_hlod0 = SectionAsset {
-            section_id: SectionId(2),
+        let cell_hlod0 = CellAsset {
+            cell_id: CellId(2),
             name: "hlod0".into(),
             local_offset: Transform::default(),
             entities: vec![make_lod_rec(
@@ -799,8 +799,8 @@ mod tests {
             )],
             asset_summary: vec![],
         };
-        let sec_hlod1 = SectionAsset {
-            section_id: SectionId(3),
+        let cell_hlod1 = CellAsset {
+            cell_id: CellId(3),
             name: "hlod1".into(),
             local_offset: Transform::default(),
             entities: vec![make_lod_rec(
@@ -819,9 +819,9 @@ mod tests {
             asset_summary: vec![],
         };
 
-        store.upsert_section(sec_fine_uid, Arc::new(sec_fine));
-        store.upsert_section(sec_hlod0_uid, Arc::new(sec_hlod0));
-        store.upsert_section(sec_hlod1_uid, Arc::new(sec_hlod1));
+        store.upsert_cell(cell_fine_uid, Arc::new(cell_fine));
+        store.upsert_cell(cell_hlod0_uid, Arc::new(cell_hlod0));
+        store.upsert_cell(cell_hlod1_uid, Arc::new(cell_hlod1));
 
         let manifest = WorldManifest {
             world_uid: AssetUid::deterministic("hlod2", "world"),
@@ -831,10 +831,10 @@ mod tests {
             spatial_axes: SpatialAxes::Xz,
             buckets: StreamingBucketConfig::default_buckets(),
             data_layers: vec![],
-            persistent_section: sec0_uid,
-            sections: vec![
-                SectionBoxDesc {
-                    section_id: SectionId(1),
+            persistent_cell: cell0_uid,
+            cells: vec![
+                CellDesc {
+                    cell_id: CellId(1),
                     label: "fine".into(),
                     bucket_range: 128.0,
                     cell_coord: [0, 0, 0],
@@ -845,12 +845,12 @@ mod tests {
                     always_loaded: false,
                     is_manual: false,
                     data_layers: vec![],
-                    section_uid: sec_fine_uid,
+                    cell_uid: cell_fine_uid,
                     entity_count: 2,
                     estimated_gpu_bytes: 0,
                 },
-                SectionBoxDesc {
-                    section_id: SectionId(2),
+                CellDesc {
+                    cell_id: CellId(2),
                     label: "hlod0".into(),
                     bucket_range: 512.0,
                     cell_coord: [0, 0, 0],
@@ -861,12 +861,12 @@ mod tests {
                     always_loaded: false,
                     is_manual: false,
                     data_layers: vec![],
-                    section_uid: sec_hlod0_uid,
+                    cell_uid: cell_hlod0_uid,
                     entity_count: 1,
                     estimated_gpu_bytes: 0,
                 },
-                SectionBoxDesc {
-                    section_id: SectionId(3),
+                CellDesc {
+                    cell_id: CellId(3),
                     label: "hlod1".into(),
                     bucket_range: 1024.0,
                     cell_coord: [0, 0, 0],
@@ -877,7 +877,7 @@ mod tests {
                     always_loaded: false,
                     is_manual: false,
                     data_layers: vec![],
-                    section_uid: sec_hlod1_uid,
+                    cell_uid: cell_hlod1_uid,
                     entity_count: 1,
                     estimated_gpu_bytes: 0,
                 },
@@ -892,7 +892,7 @@ mod tests {
                     enter_threshold: 120.0,
                     exit_threshold: 132.0,
                     total_children: 2,
-                    proxy_section: Some(SectionId(2)),
+                    proxy_cell: Some(CellId(2)),
                     data_layers: vec![],
                     parent_group_id: Some(100),
                 },
@@ -904,7 +904,7 @@ mod tests {
                     enter_threshold: 300.0,
                     exit_threshold: 330.0,
                     total_children: 1,
-                    proxy_section: Some(SectionId(3)),
+                    proxy_cell: Some(CellId(3)),
                     data_layers: vec![],
                     parent_group_id: None,
                 },
@@ -923,8 +923,9 @@ mod tests {
         .unwrap();
         world.init_world_streaming(manifest);
 
-        let vis_of = |w: &World, sec: SectionId, id: u32| -> bool {
-            w.entity_for_source_id(sec, id).is_some_and(|e| drawn(w, e))
+        let vis_of = |w: &World, cell: CellId, id: u32| -> bool {
+            w.entity_for_source_id(cell, id)
+                .is_some_and(|e| drawn(w, e))
         };
 
         // 1. 700m: Only HLOD1 visible.
@@ -937,14 +938,14 @@ mod tests {
             vram_bytes: 16_000,
         });
         step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert!(vis_of(&world, SectionId(3), 1));
-        assert!(!vis_of(&world, SectionId(2), 1));
+        assert!(vis_of(&world, CellId(3), 1));
+        assert!(!vis_of(&world, CellId(2), 1));
 
         // 2. 280m (< 300m): HLOD0 mounts but not yet GpuReady -> HLOD1 MUST still hold!
         set_cam_distance(&mut world, 280.0);
         step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert!(vis_of(&world, SectionId(3), 1));
-        assert!(!vis_of(&world, SectionId(2), 1));
+        assert!(vis_of(&world, CellId(3), 1));
+        assert!(!vis_of(&world, CellId(2), 1));
 
         // 3. HLOD0 hits GpuReady -> atomic swap HLOD1(false) -> HLOD0(true)!
         lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
@@ -954,8 +955,8 @@ mod tests {
             vram_bytes: 32_000,
         });
         step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert!(!vis_of(&world, SectionId(3), 1));
-        assert!(vis_of(&world, SectionId(2), 1));
+        assert!(!vis_of(&world, CellId(3), 1));
+        assert!(vis_of(&world, CellId(2), 1));
 
         // 4. 100m (< 120m): FineA ready, FineB NOT ready yet -> HLOD0 MUST still hold (zero partial hole)!
         set_cam_distance(&mut world, 100.0);
@@ -967,10 +968,10 @@ mod tests {
             vram_bytes: 64_000,
         });
         step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert!(!vis_of(&world, SectionId(3), 1));
-        assert!(vis_of(&world, SectionId(2), 1));
-        assert!(!vis_of(&world, SectionId(1), 1));
-        assert!(!vis_of(&world, SectionId(1), 2));
+        assert!(!vis_of(&world, CellId(3), 1));
+        assert!(vis_of(&world, CellId(2), 1));
+        assert!(!vis_of(&world, CellId(1), 1));
+        assert!(!vis_of(&world, CellId(1), 2));
 
         // 5. FineB hits GpuReady -> atomic swap HLOD0(false) -> FineA & FineB(true)!
         lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
@@ -980,10 +981,10 @@ mod tests {
             vram_bytes: 64_000,
         });
         step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert!(!vis_of(&world, SectionId(3), 1));
-        assert!(!vis_of(&world, SectionId(2), 1));
-        assert!(vis_of(&world, SectionId(1), 1));
-        assert!(vis_of(&world, SectionId(1), 2));
+        assert!(!vis_of(&world, CellId(3), 1));
+        assert!(!vis_of(&world, CellId(2), 1));
+        assert!(vis_of(&world, CellId(1), 1));
+        assert!(vis_of(&world, CellId(1), 2));
 
         // 6. Evict HLOD1 while HLOD0 stays GpuReady, then jump directly to 400m (> both exits):
         //    Group 100 holds split (awaiting HLOD1 reload) while Group 10 collapses cleanly to HLOD0!
@@ -993,13 +994,13 @@ mod tests {
         });
         set_cam_distance(&mut world, 400.0);
         step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert!(!vis_of(&world, SectionId(3), 1));
+        assert!(!vis_of(&world, CellId(3), 1));
         assert!(
-            vis_of(&world, SectionId(2), 1),
+            vis_of(&world, CellId(2), 1),
             "HLOD0 must step in cleanly while HLOD1 reloads"
         );
-        assert!(!vis_of(&world, SectionId(1), 1));
-        assert!(!vis_of(&world, SectionId(1), 2));
+        assert!(!vis_of(&world, CellId(1), 1));
+        assert!(!vis_of(&world, CellId(1), 2));
 
         // 7. HLOD1 finishes reload -> atomic collapse HLOD0(false) -> HLOD1(true)!
         lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
@@ -1009,21 +1010,21 @@ mod tests {
             vram_bytes: 16_000,
         });
         step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert!(vis_of(&world, SectionId(3), 1));
-        assert!(!vis_of(&world, SectionId(2), 1));
-        assert!(!vis_of(&world, SectionId(1), 1));
+        assert!(vis_of(&world, CellId(3), 1));
+        assert!(!vis_of(&world, CellId(2), 1));
+        assert!(!vis_of(&world, CellId(1), 1));
     }
 
     #[test]
-    fn always_loaded_section_box_loads_and_stays_resident_at_any_distance() {
+    fn always_loaded_cell_box_loads_and_stays_resident_at_any_distance() {
         let store = AssetStore::default();
         let mut lifecycle = AssetLifecycleManager::default();
-        let sec0_uid = AssetUid::deterministic("alw", "sec0");
-        let sec_alw_uid = AssetUid::deterministic("alw", "sec_alw");
+        let cell0_uid = AssetUid::deterministic("alw", "cell0");
+        let cell_alw_uid = AssetUid::deterministic("alw", "cell_alw");
         let mesh_uid = AssetUid::deterministic("alw", "landmark");
 
-        let sec_alw = SectionAsset {
-            section_id: SectionId(1),
+        let cell_alw = CellAsset {
+            cell_id: CellId(1),
             name: "ManualAlwaysLoaded".into(),
             local_offset: Transform::default(),
             entities: vec![
@@ -1053,7 +1054,7 @@ mod tests {
             ],
             asset_summary: vec![],
         };
-        store.upsert_section(sec_alw_uid, Arc::new(sec_alw));
+        store.upsert_cell(cell_alw_uid, Arc::new(cell_alw));
 
         let manifest = WorldManifest {
             world_uid: AssetUid::deterministic("alw", "world"),
@@ -1063,9 +1064,9 @@ mod tests {
             spatial_axes: SpatialAxes::Xz,
             buckets: StreamingBucketConfig::default_buckets(),
             data_layers: vec![],
-            persistent_section: sec0_uid,
-            sections: vec![SectionBoxDesc {
-                section_id: SectionId(1),
+            persistent_cell: cell0_uid,
+            cells: vec![CellDesc {
+                cell_id: CellId(1),
                 label: "ManualAlwaysLoaded".into(),
                 bucket_range: 64.0,
                 cell_coord: [0, 0, 0],
@@ -1076,7 +1077,7 @@ mod tests {
                 always_loaded: true,
                 is_manual: true,
                 data_layers: vec![],
-                section_uid: sec_alw_uid,
+                cell_uid: cell_alw_uid,
                 entity_count: 1,
                 estimated_gpu_bytes: 0,
             }],
@@ -1098,13 +1099,13 @@ mod tests {
         // Camera 5000m away -> always_loaded box STILL mounts immediately and stays mounted!
         set_cam_distance(&mut world, 5000.0);
         let out = step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert_eq!(out.sections_mounted, vec![SectionId(1)]);
-        assert!(world.entity_for_source_id(SectionId(1), 1).is_some());
+        assert_eq!(out.cells_mounted, vec![CellId(1)]);
+        assert!(world.entity_for_source_id(CellId(1), 1).is_some());
 
         // Second step at 5000m -> remains resident (never unmounts).
         let out2 = step_world_streaming(&mut world, &store, &mut lifecycle);
-        assert!(out2.sections_unmounted.is_empty());
-        assert!(world.entity_for_source_id(SectionId(1), 1).is_some());
+        assert!(out2.cells_unmounted.is_empty());
+        assert!(world.entity_for_source_id(CellId(1), 1).is_some());
     }
 
     #[test]

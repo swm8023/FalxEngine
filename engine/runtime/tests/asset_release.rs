@@ -145,7 +145,7 @@ fn city_release() {
                 .entries()
                 .filter(|e| e.kind == ResourceKind::Cell && e.ref_count == 0 && e.pin_count == 0)
             {
-                if let Some((_, cell)) = app.assets.section_by_uid(entry.uid) {
+                if let Some((_, cell)) = app.assets.cell_by_uid(entry.uid) {
                     estimate += entry.cpu_bytes;
                     idle.push(cell);
                 }

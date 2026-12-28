@@ -4,9 +4,7 @@ use super::spatial::{Bounds, SpatialIndex};
 use crate::ecs::{Component, Entity, Resource, query::QueryState};
 use crate::fileloader::{
     uid::{AssetUid, ResourceKind},
-    world_format::{
-        CellAsset, DataLayerDef, SectionBoxDesc, SectionId, SpatialAxes, WorldManifest,
-    },
+    world_format::{CellAsset, CellDesc, CellId, DataLayerDef, SpatialAxes, WorldManifest},
 };
 use crate::foundation::TargetId;
 use crate::foundation::math::{Mat4, Vec3};
@@ -24,12 +22,9 @@ pub const PRIORITY_HIGH: u8 = 1;
 pub const PRIORITY_NORMAL: u8 = 2;
 pub const PRIORITY_LOW: u8 = 3;
 
-/// Marks which streaming section owns an entity inside a persistent `World`.
+/// Marks which streaming cell owns an entity inside a persistent `World`.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CellMembership(pub SectionId);
-pub use CellMembership as SectionMembership;
-pub use CellRuntime as SectionBoxRuntime;
-pub use CellStatus as SectionBoxStatus;
+pub struct CellMembership(pub CellId);
 
 /// Runtime streaming source component (attached to cameras, player anchors, or editor viewport).
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
@@ -60,7 +55,7 @@ pub struct DataLayerMembership {
 #[serde(rename_all = "snake_case")]
 pub enum CellStatus {
     Unloaded,
-    #[serde(rename = "loading_cell", alias = "loading_section")]
+    #[serde(rename = "loading_cell")]
     Loading,
     #[serde(rename = "mounted", alias = "stage2_loaded")]
     Mounted,
@@ -68,32 +63,26 @@ pub enum CellStatus {
     Pinned,
 }
 
-#[allow(non_upper_case_globals)]
-impl CellStatus {
-    pub const LoadingSection: Self = Self::Loading;
-    pub const Stage2Loaded: Self = Self::Mounted;
-}
-
 /// A placement has its own ID, but all placements of the same file read the
 /// one immutable description from the loaded manifest.
 #[derive(Clone)]
 pub struct CellDescription {
-    pub section_id: SectionId,
+    pub cell_id: CellId,
     manifest: Arc<WorldManifest>,
     row: usize,
 }
 
 impl std::ops::Deref for CellDescription {
-    type Target = SectionBoxDesc;
-    fn deref(&self) -> &SectionBoxDesc {
-        &self.manifest.sections[self.row]
+    type Target = CellDesc;
+    fn deref(&self) -> &CellDesc {
+        &self.manifest.cells[self.row]
     }
 }
 
 impl std::fmt::Debug for CellDescription {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CellDescription")
-            .field("id", &self.section_id)
+            .field("id", &self.cell_id)
             .field("row", &self.row)
             .finish()
     }
@@ -103,15 +92,15 @@ impl std::fmt::Debug for CellDescription {
 pub struct CellRuntime {
     pub control: Option<Entity>,
     pub placement: Option<Entity>,
-    pub local_id: SectionId,
+    pub local_id: CellId,
     pub axes: SpatialAxes,
     pub active: bool,
     pub desc: CellDescription,
-    pub status: SectionBoxStatus,
+    pub status: CellStatus,
     pub manual_pin_count: u16,
     pub force_unloaded: bool,
     pub last_distance: f32,
-    pub section_lease: Option<AssetLease>,
+    pub cell_lease: Option<AssetLease>,
     pub failure: Option<String>,
     // Legacy fixtures have no explicit activation band. v6 derives it once on arrival.
     activation_range: Option<f32>,
@@ -124,19 +113,19 @@ impl CellRuntime {
     pub(super) fn new(
         manifest: &Arc<WorldManifest>,
         row: usize,
-        section_id: SectionId,
+        cell_id: CellId,
         placement: Option<Entity>,
         remapped_layers: Option<Box<[u16]>>,
     ) -> Self {
         let desc = CellDescription {
-            section_id,
+            cell_id,
             row,
             manifest: Arc::clone(manifest),
         };
         Self {
             control: None,
             placement,
-            local_id: manifest.sections[row].section_id,
+            local_id: manifest.cells[row].cell_id,
             axes: manifest.spatial_axes,
             active: true,
             desc,
@@ -144,7 +133,7 @@ impl CellRuntime {
             manual_pin_count: 0,
             force_unloaded: false,
             last_distance: f32::INFINITY,
-            section_lease: None,
+            cell_lease: None,
             failure: None,
             activation_range: None,
             waiting_frames: 0,
@@ -221,7 +210,7 @@ impl CellMountBudget {
 
 struct ReadyCell {
     index: usize,
-    id: SectionId,
+    id: CellId,
     cell: super::cell_install::CellFile,
     pinned: bool,
     proxy: bool,
@@ -230,7 +219,7 @@ struct ReadyCell {
 }
 
 /// Per-world ECS resource owning Stage 1 manifest state, DataLayer toggles, manual pins,
-/// and per-`SectionBox` Stage 2 residency status.
+/// and the residency status of each Cell.
 #[derive(Resource, Clone, Debug)]
 pub struct WorldStreamingState {
     pub manifest: Arc<WorldManifest>,
@@ -240,12 +229,12 @@ pub struct WorldStreamingState {
     pub global_radius_scale: f32,
     pub active_data_layers: HashSet<u16>,
     pub data_layer_name_to_id: HashMap<String, u16>,
-    pub boxes: Vec<SectionBoxRuntime>,
-    pub section_to_box_index: HashMap<SectionId, usize>,
+    pub cells: Vec<CellRuntime>,
+    pub cell_index: HashMap<CellId, usize>,
     pub mount_budget: CellMountBudget,
     pub mount_stats: CellMountStats,
     pub(super) oldest_cell_wait: u32,
-    pub(super) manual_pins: HashSet<SectionId>,
+    pub(super) manual_pins: HashSet<CellId>,
     index: CellIndex,
 }
 
@@ -260,17 +249,11 @@ impl WorldStreamingState {
                 active_data_layers.insert(dl.id);
             }
         }
-        let mut boxes = Vec::with_capacity(manifest.sections.len());
-        let mut section_to_box_index = HashMap::with_capacity(manifest.sections.len());
-        for (idx, desc) in manifest.sections.iter().enumerate() {
-            section_to_box_index.insert(desc.section_id, idx);
-            boxes.push(CellRuntime::new(
-                &manifest,
-                idx,
-                desc.section_id,
-                None,
-                None,
-            ));
+        let mut cells = Vec::with_capacity(manifest.cells.len());
+        let mut cell_index = HashMap::with_capacity(manifest.cells.len());
+        for (idx, desc) in manifest.cells.iter().enumerate() {
+            cell_index.insert(desc.cell_id, idx);
+            cells.push(CellRuntime::new(&manifest, idx, desc.cell_id, None, None));
         }
         let mut state = Self {
             manifest,
@@ -280,8 +263,8 @@ impl WorldStreamingState {
             global_radius_scale: 1.0,
             active_data_layers,
             data_layer_name_to_id,
-            boxes,
-            section_to_box_index,
+            cells,
+            cell_index,
             mount_budget: CellMountBudget::default(),
             mount_stats: CellMountStats::default(),
             oldest_cell_wait: 0,
@@ -329,52 +312,39 @@ impl WorldStreamingState {
     }
 
     pub fn cells(&self) -> &[CellRuntime] {
-        &self.boxes
+        &self.cells
     }
 
-    pub fn pin_cell(&mut self, id: SectionId) -> bool {
-        self.pin_section(id)
-    }
-    pub fn unpin_cell(&mut self, id: SectionId) -> bool {
-        self.unpin_section(id)
-    }
-    pub fn cell_status(&self, id: SectionId) -> Option<CellStatus> {
-        self.box_status(id)
-    }
-    pub fn find_cell_by_label(&self, label: &str) -> Option<SectionId> {
-        self.find_section_by_label(label)
-    }
-
-    pub fn pin_section(&mut self, section_id: SectionId) -> bool {
-        let Some(&idx) = self.section_to_box_index.get(&section_id) else {
+    pub fn pin_cell(&mut self, cell_id: CellId) -> bool {
+        let Some(&idx) = self.cell_index.get(&cell_id) else {
             return false;
         };
-        let b = &mut self.boxes[idx];
+        let b = &mut self.cells[idx];
         b.force_unloaded = false;
         b.manual_pin_count = b.manual_pin_count.saturating_add(1);
-        self.manual_pins.insert(section_id);
+        self.manual_pins.insert(cell_id);
         self.index.dirty = true;
         true
     }
 
-    pub fn unpin_section(&mut self, section_id: SectionId) -> bool {
-        let Some(&idx) = self.section_to_box_index.get(&section_id) else {
+    pub fn unpin_cell(&mut self, cell_id: CellId) -> bool {
+        let Some(&idx) = self.cell_index.get(&cell_id) else {
             return false;
         };
-        let b = &mut self.boxes[idx];
+        let b = &mut self.cells[idx];
         b.manual_pin_count = b.manual_pin_count.saturating_sub(1);
         if b.manual_pin_count == 0 {
-            self.manual_pins.remove(&section_id);
+            self.manual_pins.remove(&cell_id);
         }
         self.index.dirty = true;
         true
     }
 
-    pub fn force_unload_section(&mut self, section_id: SectionId) -> bool {
-        let Some(&idx) = self.section_to_box_index.get(&section_id) else {
+    pub fn force_unload_cell(&mut self, cell_id: CellId) -> bool {
+        let Some(&idx) = self.cell_index.get(&cell_id) else {
             return false;
         };
-        let b = &mut self.boxes[idx];
+        let b = &mut self.cells[idx];
         if b.manual_pin_count > 0 {
             return false;
         }
@@ -383,40 +353,38 @@ impl WorldStreamingState {
         true
     }
 
-    pub fn clear_force_unload(&mut self, section_id: SectionId) -> bool {
-        let Some(&idx) = self.section_to_box_index.get(&section_id) else {
+    pub fn clear_force_unload(&mut self, cell_id: CellId) -> bool {
+        let Some(&idx) = self.cell_index.get(&cell_id) else {
             return false;
         };
-        self.boxes[idx].force_unloaded = false;
+        self.cells[idx].force_unloaded = false;
         self.index.dirty = true;
         true
     }
 
-    pub fn is_box_pinned(&self, b: &SectionBoxRuntime) -> bool {
+    pub fn is_cell_pinned(&self, b: &CellRuntime) -> bool {
         b.manual_pin_count > 0
     }
 
-    pub fn box_status(&self, section_id: SectionId) -> Option<SectionBoxStatus> {
-        self.section_to_box_index
-            .get(&section_id)
-            .map(|&i| self.boxes[i].status)
+    pub fn cell_status(&self, cell_id: CellId) -> Option<CellStatus> {
+        self.cell_index.get(&cell_id).map(|&i| self.cells[i].status)
     }
 
-    pub fn find_section_by_label(&self, label: &str) -> Option<SectionId> {
-        self.boxes
+    pub fn find_cell_by_label(&self, label: &str) -> Option<CellId> {
+        self.cells
             .iter()
             .find(|b| b.desc.label == label)
-            .map(|b| b.desc.section_id)
+            .map(|b| b.desc.cell_id)
     }
 }
 
-/// Per-frame streaming actions returned by `step_section_boxes` / `step_world_streaming`.
+/// Per-frame streaming actions returned by `step_cells` / `step_world_streaming`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamingStepOutput {
-    pub sections_to_request: Vec<(SectionId, AssetUid)>,
-    pub sections_to_cancel: Vec<(SectionId, AssetUid)>,
-    pub sections_mounted: Vec<SectionId>,
-    pub sections_unmounted: Vec<SectionId>,
+    pub cells_to_request: Vec<(CellId, AssetUid)>,
+    pub cells_to_cancel: Vec<(CellId, AssetUid)>,
+    pub cells_mounted: Vec<CellId>,
+    pub cells_unmounted: Vec<CellId>,
 }
 
 pub(crate) type SourceList = SmallVec<[([f32; 3], f32); 2]>;
@@ -501,9 +469,9 @@ fn query_streaming_sources(world: &mut World) -> SourceList {
 
 #[derive(Clone, Debug)]
 struct Partition {
-    tree: SpatialIndex<SectionId>,
+    tree: SpatialIndex<CellId>,
     axes: SpatialAxes,
-    always: Vec<SectionId>,
+    always: Vec<CellId>,
     inverse: Mat4,
     active: bool,
     local_sources: SourceList,
@@ -512,24 +480,24 @@ struct Partition {
 #[derive(Clone, Debug, Default)]
 struct CellIndex {
     partitions: HashMap<Option<Entity>, Partition>,
-    resident: HashSet<SectionId>,
-    waiting: HashSet<SectionId>,
+    resident: HashSet<CellId>,
+    waiting: HashSet<CellId>,
     dirty: bool,
 }
 
 impl WorldStreamingState {
     pub(super) fn add_partition(&mut self, owner: Option<Entity>, start: usize) {
-        let cells = &self.boxes[start..];
+        let cells = &self.cells[start..];
         let Some(first) = cells.first() else { return };
         let mut entries = Vec::with_capacity(cells.len());
         let mut always = Vec::new();
         for cell in cells {
             let d = &cell.desc;
             if d.always_loaded {
-                always.push(d.section_id);
+                always.push(d.cell_id);
             }
             entries.push(Bounds {
-                id: d.section_id,
+                id: d.cell_id,
                 min: Vec3::from_array(d.aabb_min),
                 max: Vec3::from_array(d.aabb_max),
                 range: d.load_range,
@@ -551,12 +519,11 @@ impl WorldStreamingState {
         self.index.dirty = true;
     }
 
-    pub(super) fn remove_control(&mut self, id: SectionId) -> Option<CellRuntime> {
-        let index = self.section_to_box_index.remove(&id)?;
-        let cell = self.boxes.swap_remove(index);
-        if let Some(moved) = self.boxes.get(index) {
-            self.section_to_box_index
-                .insert(moved.desc.section_id, index);
+    pub(super) fn remove_control(&mut self, id: CellId) -> Option<CellRuntime> {
+        let index = self.cell_index.remove(&id)?;
+        let cell = self.cells.swap_remove(index);
+        if let Some(moved) = self.cells.get(index) {
+            self.cell_index.insert(moved.desc.cell_id, index);
         }
         self.index.partitions.remove(&cell.placement);
         self.index.resident.remove(&id);
@@ -584,7 +551,7 @@ impl World {
         let old = &state.manifest;
         ensure(
             old.world_uid == next.world_uid
-                && old.persistent_section == next.persistent_section
+                && old.persistent_cell == next.persistent_cell
                 && !self.ecs.contains_resource::<PendingDirectory>(),
             "wrong or pending edit directory",
         )?;
@@ -592,11 +559,11 @@ impl World {
             old.data_layers == next.data_layers && old.groups == next.groups,
             "layer or HLOD topology changed, reopen the new map revision",
         )?;
-        for row in &next.sections {
-            if let Some(&i) = state.section_to_box_index.get(&row.section_id) {
-                let b = &state.boxes[i];
+        for row in &next.cells {
+            if let Some(&i) = state.cell_index.get(&row.cell_id) {
+                let b = &state.cells[i];
                 ensure(
-                    b.placement.is_none() && b.desc.section_uid == row.section_uid,
+                    b.placement.is_none() && b.desc.cell_uid == row.cell_uid,
                     "conflicting Cell identity",
                 )?;
             }
@@ -614,7 +581,7 @@ impl World {
         let mut old = HashMap::new();
         let mut controls = Vec::new();
         let mut retained = Vec::new();
-        for b in state.boxes.drain(..) {
+        for b in state.cells.drain(..) {
             if b.placement.is_some() {
                 retained.push(b);
             } else {
@@ -622,9 +589,9 @@ impl World {
             }
         }
         let start = retained.len();
-        for (row, d) in next.sections.iter().enumerate() {
-            let mut cell = CellRuntime::new(&next, row, d.section_id, None, None);
-            if let Some(mut prev) = old.remove(&d.section_id) {
+        for (row, d) in next.cells.iter().enumerate() {
+            let mut cell = CellRuntime::new(&next, row, d.cell_id, None, None);
+            if let Some(mut prev) = old.remove(&d.cell_id) {
                 if *prev.desc != *d {
                     controls.extend(prev.control.take());
                     prev.activation_range = None;
@@ -636,12 +603,12 @@ impl World {
             }
             retained.push(cell);
         }
-        state.boxes = retained;
-        state.section_to_box_index = state
-            .boxes
+        state.cells = retained;
+        state.cell_index = state
+            .cells
             .iter()
             .enumerate()
-            .map(|(i, b)| (b.desc.section_id, i))
+            .map(|(i, b)| (b.desc.cell_id, i))
             .collect();
         state.index.partitions.remove(&None);
         state.index.dirty = true;
@@ -650,7 +617,7 @@ impl World {
         self.ecs.insert_resource(state);
         let mut life = self.ecs.remove_resource::<AssetLifecycleManager>();
         for (id, b) in old {
-            if let Some(lease) = b.section_lease
+            if let Some(lease) = b.cell_lease
                 && let Some(mgr) = life.as_mut()
             {
                 mgr.release_lease(lease);
@@ -673,7 +640,7 @@ impl World {
 }
 
 struct CellDecision {
-    id: SectionId,
+    id: CellId,
     active: bool,
     load: bool,
     unload: bool,
@@ -689,24 +656,24 @@ struct CellWork {
     load_all: bool,
     layers: HashSet<u16>,
     pinned_levels: HashSet<Entity>,
-    pinned_cells: HashSet<SectionId>,
+    pinned_cells: HashSet<CellId>,
     transforms: HashMap<Entity, (Mat4, bool)>,
-    proxies: HashSet<SectionId>,
-    previous_proxies: HashSet<SectionId>,
+    proxies: HashSet<CellId>,
+    previous_proxies: HashSet<CellId>,
     split_groups: crate::foundation::collections::HashSet<u32>,
-    held_by_split: crate::foundation::collections::HashSet<SectionId>,
-    previous_held: crate::foundation::collections::HashSet<SectionId>,
-    members: Option<QueryState<(&'static SectionMembership, &'static LodCutNode)>>,
-    candidates: Vec<SectionId>,
+    held_by_split: crate::foundation::collections::HashSet<CellId>,
+    previous_held: crate::foundation::collections::HashSet<CellId>,
+    members: Option<QueryState<(&'static CellMembership, &'static LodCutNode)>>,
+    candidates: Vec<CellId>,
     decisions: Vec<CellDecision>,
-    pinned_sections: HashSet<SectionId>,
+    effective_pins: HashSet<CellId>,
     direct_groups: HashMap<u32, u16>,
     group_pins: HashMap<u32, u16>,
     guarded: HashSet<u32>,
-    activate: Vec<(SectionId, bool)>,
+    activate: Vec<(CellId, bool)>,
     ready: Vec<ReadyCell>,
     loading: Vec<(usize, CellDecision, bool)>,
-    unload: Vec<SectionId>,
+    unload: Vec<CellId>,
     unmount: crate::scene::UnmountWork,
 }
 
@@ -731,7 +698,7 @@ pub(crate) fn evaluate_cells(world: &mut World) {
                 work.split_groups.insert(g.group_id);
             }
             if g.wants_proxy_reload
-                && let Some(id) = g.proxy_section
+                && let Some(id) = g.proxy_cell
             {
                 work.proxies.insert(id);
             }
@@ -742,16 +709,16 @@ pub(crate) fn evaluate_cells(world: &mut World) {
         // Rows of the same Cell usually refer to the same parent. A repeated
         // pair cannot add a new hold, even when groups span multiple Cells.
         let mut previous = None;
-        for (sec, node) in members.iter(&world.ecs) {
+        for (cell, node) in members.iter(&world.ecs) {
             let Some(parent) = node.parent_group_id else {
                 continue;
             };
-            if previous == Some((sec.0, parent)) {
+            if previous == Some((cell.0, parent)) {
                 continue;
             }
-            previous = Some((sec.0, parent));
+            previous = Some((cell.0, parent));
             if work.split_groups.contains(&parent) {
-                work.held_by_split.insert(sec.0);
+                work.held_by_split.insert(cell.0);
             }
         }
     }
@@ -799,7 +766,7 @@ pub(crate) fn evaluate_cells(world: &mut World) {
         work.layers.clone_from(&state.active_data_layers);
         work.pinned_cells = holds.cells;
         work.pinned_levels = holds.pinned_levels;
-        work.pinned_sections.clear();
+        work.effective_pins.clear();
         for (&owner, part) in &mut state.index.partitions {
             let pinned = owner.is_some_and(|e| work.pinned_levels.contains(&e));
             part.local_sources.clear();
@@ -827,10 +794,10 @@ pub(crate) fn evaluate_cells(world: &mut World) {
     work.candidates.dedup();
     work.decisions.clear();
     for &id in &work.candidates {
-        let Some(&idx) = state.section_to_box_index.get(&id) else {
+        let Some(&idx) = state.cell_index.get(&id) else {
             continue;
         };
-        let cell = &mut state.boxes[idx];
+        let cell = &mut state.cells[idx];
         let Some(part) = state.index.partitions.get(&cell.placement) else {
             continue;
         };
@@ -849,7 +816,7 @@ pub(crate) fn evaluate_cells(world: &mut World) {
                 .placement
                 .is_some_and(|e| work.pinned_levels.contains(&e));
         if pinned {
-            work.pinned_sections.insert(id);
+            work.effective_pins.insert(id);
         }
         let layer =
             cell.layers().is_empty() || cell.layers().iter().any(|i| work.layers.contains(i));
@@ -900,7 +867,6 @@ pub(crate) fn evaluate_cells(world: &mut World) {
 }
 
 /// Standalone entry for callers that need to run both phases synchronously.
-pub use step_cells as step_section_boxes;
 pub fn step_cells(
     world: &mut World,
     store: &AssetStore,
@@ -927,15 +893,15 @@ pub(crate) fn commit_cells(
     let state = &mut *state;
     for intent in work.decisions.drain(..) {
         let id = intent.id;
-        let Some(&index) = state.section_to_box_index.get(&id) else {
+        let Some(&index) = state.cell_index.get(&id) else {
             continue;
         };
-        let cell = &mut state.boxes[index];
+        let cell = &mut state.cells[index];
         if cell.active != intent.active {
             cell.active = intent.active;
             work.activate.push((id, intent.active));
         }
-        let uid = cell.desc.section_uid;
+        let uid = cell.desc.cell_uid;
         if intent.unload {
             if cell.status != CellStatus::Loading
                 && !cell.force_unloaded
@@ -943,13 +909,13 @@ pub(crate) fn commit_cells(
             {
                 continue;
             }
-            if let Some(lease) = cell.section_lease.take() {
+            if let Some(lease) = cell.cell_lease.take() {
                 lifecycle.release_lease(lease);
             }
             state.index.waiting.remove(&id);
             state.index.resident.remove(&id);
             if cell.status == CellStatus::Loading {
-                output.sections_to_cancel.push((id, uid));
+                output.cells_to_cancel.push((id, uid));
             } else {
                 work.unload.push(id);
             }
@@ -963,7 +929,7 @@ pub(crate) fn commit_cells(
         if first && intent.load {
             cell.status = CellStatus::Loading;
             state.index.waiting.insert(id);
-            cell.section_lease = Some(lifecycle.acquire_cpu_lease(
+            cell.cell_lease = Some(lifecycle.acquire_cpu_lease(
                 uid,
                 ResourceKind::Cell,
                 PRIORITY_CRITICAL,
@@ -973,7 +939,7 @@ pub(crate) fn commit_cells(
         match cell.status {
             CellStatus::Loading => {
                 cell.failure = cell
-                    .section_lease
+                    .cell_lease
                     .and_then(|lease| lifecycle.entry(lease.uid, lease.kind))
                     .and_then(|entry| match &entry.state {
                         crate::residency::AssetResidencyState::Failed { message, .. } => {
@@ -991,8 +957,8 @@ pub(crate) fn commit_cells(
     }
 
     for (index, intent, first) in work.loading.drain(..) {
-        let cell = &world.streaming_state().unwrap().boxes[index];
-        let uid = cell.desc.section_uid;
+        let cell = &world.streaming_state().unwrap().cells[index];
+        let uid = cell.desc.cell_uid;
         let id = intent.id;
         if let Some(asset) = world.read_cell(&cell.desc.manifest, uid, store) {
             work.ready.push(ReadyCell {
@@ -1005,7 +971,7 @@ pub(crate) fn commit_cells(
                 distance: intent.queue_distance,
             });
         } else if first {
-            output.sections_to_request.push((id, uid));
+            output.cells_to_request.push((id, uid));
         }
     }
     for (id, active) in work.activate.drain(..) {
@@ -1030,7 +996,7 @@ pub(crate) fn commit_cells(
     for ready in work.ready.drain(..) {
         let count = ready.cell.entities.len();
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
-        let b = &mut state.boxes[ready.index];
+        let b = &mut state.cells[ready.index];
         if full || !budget.admits(stats, count) {
             full = true;
             b.waiting_frames = b.waiting_frames.saturating_add(1);
@@ -1041,7 +1007,7 @@ pub(crate) fn commit_cells(
         b.waiting_frames = 0;
         let start = Instant::now();
         // Auto buckets are cooked at effective range + preload margin.
-        // Manual boxes may author their own load distance. Never clip an
+        // Manual cells may author their own load distance. Never clip an
         // explicit effective instance range or gate explicit holds.
         if let super::cell_install::CellFile::Map(file) = &ready.cell {
             let margin = b
@@ -1073,7 +1039,7 @@ pub(crate) fn commit_cells(
         let result = world.mount_ready_cell(ready.id, &ready.cell, store, target);
         let elapsed_us = start.elapsed().as_micros() as u64;
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
-        let b = &mut state.boxes[ready.index];
+        let b = &mut state.cells[ready.index];
         if let Err(error) = result {
             b.failure = Some(error.to_string());
             continue;
@@ -1086,7 +1052,7 @@ pub(crate) fn commit_cells(
         };
         state.index.waiting.remove(&ready.id);
         state.index.resident.insert(ready.id);
-        output.sections_mounted.push(ready.id);
+        output.cells_mounted.push(ready.id);
     }
     {
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
@@ -1101,12 +1067,7 @@ pub(crate) fn commit_cells(
         // Consecutive IDs come from the sorted candidate set. Recheck the
         // placement at every run because an earlier Level may have closed it.
         let state = world.ecs.resource::<WorldStreamingState>();
-        let owner = |id: &SectionId| {
-            state
-                .section_to_box_index
-                .get(id)
-                .map(|&i| state.boxes[i].placement)
-        };
+        let owner = |id: &CellId| state.cell_index.get(id).map(|&i| state.cells[i].placement);
         let Some(placement) = owner(&first) else {
             pending = &pending[1..];
             continue;
@@ -1117,7 +1078,7 @@ pub(crate) fn commit_cells(
             .count();
         let (batch, rest) = pending.split_at(count);
         world.unmount_siblings(batch, Some(lifecycle), &mut work.unmount);
-        output.sections_unmounted.extend_from_slice(batch);
+        output.cells_unmounted.extend_from_slice(batch);
         pending = rest;
     }
     work.unload.clear();
@@ -1134,16 +1095,16 @@ pub(crate) fn commit_cells(
 
 fn sync_groups(world: &mut World, work: &mut CellWork) {
     // Sync DataLayer activation & manual pin counts into GroupResidencyTable.
-    // Propagate pin counts up ancestor HLOD groups so pinning a fine SectionBox causes
+    // Propagate pin counts up ancestor HLOD groups so pinning a fine Cell causes
     // all covering HLOD levels (HLOD1 -> HLOD0) to yield atomically once children are ready.
     work.guarded.clear();
     world.protect_groups(&mut work.guarded);
     work.direct_groups.clear();
     work.group_pins.clear();
-    if !work.pinned_sections.is_empty() {
+    if !work.effective_pins.is_empty() {
         let members = work.members.get_or_insert_with(|| world.ecs.query());
-        for (sec, node) in members.iter(&world.ecs) {
-            if work.pinned_sections.contains(&sec.0)
+        for (cell, node) in members.iter(&world.ecs) {
+            if work.effective_pins.contains(&cell.0)
                 && let Some(gid) = node.parent_group_id
             {
                 let entry = work.direct_groups.entry(gid).or_insert(0);

@@ -12,12 +12,15 @@ use falx_runtime::{
         cooked::SceneAsset,
         ecs_asset::{Document, FalxComponent},
         uid::AssetUid,
-        world_format::{SectionAsset, WorldManifest, WorldPartitionSettings},
+        world_format::{CellAsset, WorldManifest, WorldPartitionSettings},
     },
     foundation::Result,
-    scene::components::SectionBoxSpec,
+    scene::components::CellBox,
 };
 use std::collections::BTreeMap;
+
+/// Included in map build keys so cached owners and freshly partitioned Cells share one UID scheme.
+pub const CELL_UID_NAMESPACE: &str = "falx.cell";
 
 /// Output of cook-time partitioning for a world scene that enables `[world_partition]`
 /// or authors explicit `falx.cell_box` components.
@@ -25,8 +28,8 @@ use std::collections::BTreeMap;
 pub struct PartitionedWorld {
     pub manifest_uid: AssetUid,
     pub manifest: WorldManifest,
-    pub persistent_section: SectionAsset,
-    pub sections: BTreeMap<AssetUid, SectionAsset>,
+    pub persistent_cell: CellAsset,
+    pub cells: BTreeMap<AssetUid, CellAsset>,
 }
 
 /// Deterministic `WorldManifest` UID derived from a source scene UID.
@@ -42,7 +45,7 @@ pub fn needs_world_partition(doc: &Document) -> bool {
     }
     doc.entities
         .iter()
-        .any(|r| r.components.contains_key(SectionBoxSpec::KEY))
+        .any(|r| r.components.contains_key(CellBox::KEY))
 }
 
 /// Partition a loaded Play snapshot without opening external Levels or model payloads.
@@ -61,8 +64,8 @@ pub fn partition_scene_asset(
     Ok(partition)
 }
 
-/// Partitions `doc` into `WorldManifest` (`FLXWLD01`) + persistent `Section 0` + streamable
-/// `Section Box` `SectionAsset`s (`FLXSEC01`).
+/// Partitions `doc` into `WorldManifest` (`FLXWLD01`) + persistent `Cell 0` + streamable
+/// `CellAsset` files.
 /// Returns `Ok(None)` when `doc` is a standard unpartitioned single scene (zero-migration path).
 pub fn partition_scene_document(
     doc: &Document,
@@ -110,9 +113,9 @@ fn partition_normalized(
     let bucketed =
         bucketing::bucket_resolved(doc.uid, &doc.name, &settings, units, registry, inputs)?;
     let group_descs = groups::build_and_validate_groups(
-        &bucketed.persistent_section.entities,
-        &bucketed.section_descs,
-        &bucketed.sections,
+        &bucketed.persistent_cell.entities,
+        &bucketed.cell_descs,
+        &bucketed.cells,
         &bucketed.layer_name_to_id,
     )?;
 
@@ -125,8 +128,8 @@ fn partition_normalized(
         spatial_axes: settings.spatial_axes,
         buckets: settings.buckets,
         data_layers: bucketed.data_layers,
-        persistent_section: bucketed.persistent_uid,
-        sections: bucketed.section_descs,
+        persistent_cell: bucketed.persistent_uid,
+        cells: bucketed.cell_descs,
         groups: group_descs,
     };
     manifest.validate()?;
@@ -134,8 +137,8 @@ fn partition_normalized(
     Ok(PartitionedWorld {
         manifest_uid,
         manifest,
-        persistent_section: bucketed.persistent_section,
-        sections: bucketed.sections,
+        persistent_cell: bucketed.persistent_cell,
+        cells: bucketed.cells,
     })
 }
 
@@ -146,8 +149,8 @@ mod tests {
     use falx_runtime::{
         fileloader::{cooked::LightKind, ecs_asset::Record, world_format::LodMetric},
         scene::components::{
-            Behaviors, Binding, CameraSpec, DisplayName, Hierarchy, LevelRefSpec, LightSpec,
-            LodLevelSpec, LodSpec, MeshRendererSpec, Pose, SectionBoxMode, UiDocument, Visible,
+            Behaviors, Binding, CameraSpec, CellBoxMode, DisplayName, Hierarchy, LevelRefSpec,
+            LightSpec, LodLevelSpec, LodSpec, MeshRendererSpec, Pose, UiDocument, Visible,
         },
     };
 
@@ -179,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_domains_put_streaming_lights_scripts_and_ui_in_spatial_boxes_not_section_zero() {
+    fn explicit_domains_put_streaming_lights_scripts_and_ui_in_spatial_boxes_not_cell_zero() {
         let world_uid = AssetUid::deterministic("part.t", "domain_world");
         let beh_uid = AssetUid::deterministic("part.t", "local_trigger");
         let ui_uid = AssetUid::deterministic("part.t", "local_kiosk");
@@ -194,8 +197,8 @@ mod tests {
 
         // 1: Persistent domain -> Sun + MainCamera
         let mut persistent = make_entity(1, "Persistent", None, 0, [0.0; 3]);
-        persistent.put(SectionBoxSpec {
-            mode: SectionBoxMode::Persistent,
+        persistent.put(CellBox {
+            mode: CellBoxMode::Persistent,
             ..Default::default()
         });
         let mut sun = make_entity(2, "SunLight", Some(1), 0, [0.0, 50.0, 0.0]);
@@ -216,8 +219,8 @@ mod tests {
 
         // 4: Manual always_loaded box -> LandmarkMesh
         let mut manual = make_entity(4, "AlwaysLandmarkBox", None, 1, [300.0, 0.0, 0.0]);
-        manual.put(SectionBoxSpec {
-            mode: SectionBoxMode::Manual,
+        manual.put(CellBox {
+            mode: CellBoxMode::Manual,
             always_loaded: true,
             load_range: Some(150.0),
             unload_range: Some(180.0),
@@ -229,8 +232,8 @@ mod tests {
         // 6: Streaming (AutoPartition) domain -> Local PointLight (35m range -> 64m bucket),
         //    Local Behavior (128m default bucket), Local UI (128m default bucket)
         let mut streaming = make_entity(6, "Streaming", None, 2, [0.0; 3]);
-        streaming.put(SectionBoxSpec {
-            mode: SectionBoxMode::AutoPartition,
+        streaming.put(CellBox {
+            mode: CellBoxMode::AutoPartition,
             ..Default::default()
         });
         let mut local_light = make_entity(7, "TorchPointLight", Some(6), 0, [10.0, 2.0, 10.0]);
@@ -271,57 +274,57 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        // Section 0 contains ONLY SunLight & MainCamera (zero local lights, scripts, or UIs!).
-        let sec0_names: Vec<String> = part
-            .persistent_section
+        // Cell 0 contains ONLY SunLight & MainCamera (zero local lights, scripts, or UIs!).
+        let cell0_names: Vec<String> = part
+            .persistent_cell
             .entities
             .iter()
             .map(|r| r.require::<DisplayName>().unwrap().value)
             .collect();
-        assert_eq!(sec0_names, vec!["SunLight", "MainCamera"]);
+        assert_eq!(cell0_names, vec!["SunLight", "MainCamera"]);
 
         // Manual always_loaded box is present with is_manual=true, always_loaded=true, and world-composed LandmarkMesh.
         let manual_desc = part
             .manifest
-            .sections
+            .cells
             .iter()
             .find(|s| s.is_manual)
-            .expect("manual section box");
+            .expect("manual cell");
         assert!(manual_desc.always_loaded);
         assert_eq!(manual_desc.label, "AlwaysLandmarkBox");
         assert_eq!(manual_desc.load_range, 150.0);
         assert_eq!(manual_desc.unload_range, 180.0);
-        let manual_sec = &part.sections[&manual_desc.section_uid];
+        let manual_cell = &part.cells[&manual_desc.cell_uid];
         assert_eq!(
-            manual_sec.entities[0]
+            manual_cell.entities[0]
                 .require::<Pose>()
                 .unwrap()
                 .translation,
             [300.0, 5.0, 0.0]
         );
 
-        // Local point light (range 35m) landed in 64m spatial bucket (NOT Section 0!).
+        // Local point light (range 35m) landed in 64m spatial bucket (NOT Cell 0!).
         let b64 = part
             .manifest
-            .sections
+            .cells
             .iter()
             .find(|s| !s.is_manual && (s.bucket_range - 64.0).abs() < 1e-3)
             .expect("64m bucket for local point light");
-        let b64_names: Vec<String> = part.sections[&b64.section_uid]
+        let b64_names: Vec<String> = part.cells[&b64.cell_uid]
             .entities
             .iter()
             .map(|r| r.require::<DisplayName>().unwrap().value)
             .collect();
         assert_eq!(b64_names, vec!["TorchPointLight"]);
 
-        // Local script & local UI landed in 128m spatial bucket (NOT Section 0!).
+        // Local script & local UI landed in 128m spatial bucket (NOT Cell 0!).
         let b128 = part
             .manifest
-            .sections
+            .cells
             .iter()
             .find(|s| !s.is_manual && (s.bucket_range - 128.0).abs() < 1e-3)
             .expect("128m bucket for local script and UI");
-        let b128_names: Vec<String> = part.sections[&b128.section_uid]
+        let b128_names: Vec<String> = part.cells[&b128.cell_uid]
             .entities
             .iter()
             .map(|r| r.require::<DisplayName>().unwrap().value)
@@ -350,8 +353,8 @@ mod tests {
             !needs_world_partition(&doc),
             "link alone must not enable partition"
         );
-        doc.entities[0].put(SectionBoxSpec {
-            mode: SectionBoxMode::Persistent,
+        doc.entities[0].put(CellBox {
+            mode: CellBoxMode::Persistent,
             ..Default::default()
         });
         let part = partition_scene_document(&doc, &AssetRegistry::default(), &|_| {
@@ -359,7 +362,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        let cells = &part.persistent_section.entities;
+        let cells = &part.persistent_cell.entities;
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].require::<LevelRefSpec>().unwrap().scene, child);
     }
@@ -394,11 +397,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(play.manifest, offline.manifest);
-        assert_eq!(play.sections, offline.sections);
-        let desc = &play.manifest.sections[0];
+        assert_eq!(play.cells, offline.cells);
+        let desc = &play.manifest.cells[0];
         assert_eq!(desc.bucket_range, 256.);
         assert_eq!(desc.data_layers.len(), 1);
-        let placement = &play.sections[&desc.section_uid].entities[0];
+        let placement = &play.cells[&desc.cell_uid].entities[0];
         assert_eq!(placement.id, 42);
         assert_eq!(
             placement.require::<Pose>().unwrap().translation,
@@ -551,7 +554,7 @@ fn effective_range_exceeds_last_bucket() {
     let part = partition_scene(&doc, &AssetRegistry::default())
         .unwrap()
         .unwrap();
-    assert!(part.manifest.sections[0].load_range >= 2400.);
+    assert!(part.manifest.cells[0].load_range >= 2400.);
 }
 
 pub struct BuiltMap {
@@ -611,12 +614,12 @@ pub fn build_map_incremental(
         source.for_play()?
     };
     let mut part = partition_normalized(&doc, registry, inputs)?;
-    part.sections
-        .insert(part.manifest.persistent_section, part.persistent_section);
+    part.cells
+        .insert(part.manifest.persistent_cell, part.persistent_cell);
     // Avoid changing existing siblings' source order for ordinary resident maps.
     if !needs_world_partition(&doc) {
-        part.sections
-            .get_mut(&part.manifest.persistent_section)
+        part.cells
+            .get_mut(&part.manifest.persistent_cell)
             .unwrap()
             .entities
             .clone_from(&doc.entities);
@@ -626,7 +629,7 @@ pub fn build_map_incremental(
     let mut hashes = BTreeMap::new();
     let mut dependencies = std::collections::BTreeSet::new();
     let mut reuse = BTreeMap::new();
-    for (uid, cell) in part.sections {
+    for (uid, cell) in part.cells {
         for row in &cell.entities {
             owners.insert(row.id, uid);
         }
@@ -634,6 +637,7 @@ pub fn build_map_incremental(
         let input = digest(
             &serde_json::to_vec(&(
                 MAP_VERSION,
+                CELL_UID_NAMESPACE,
                 crate::cook::COOKER_VERSION,
                 platform,
                 doc.uid,

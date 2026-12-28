@@ -4,8 +4,8 @@ use crate::ecs::{
 };
 use crate::fileloader::{
     cooked::{
-        IblAsset, LightData, Lightmap, LodMetric, MeshAsset, PreparedRecord, ReflectionProbe,
-        ResolvedMaterialV2, SceneAsset, SectionAsset, SectionId, WorldManifest,
+        CellAsset, CellId, IblAsset, LightData, Lightmap, LodMetric, MeshAsset, PreparedRecord,
+        ReflectionProbe, ResolvedMaterialV2, SceneAsset, WorldManifest,
     },
     ecs_asset::{PersistentId, Record},
 };
@@ -38,9 +38,8 @@ pub use streaming::{
     ActiveCell, Cell, CellMembership, CellRuntime, CellStatus, DataLayerMembership,
     EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LevelActivity, LevelStatus,
     LodCutNode, LodTierRef, MeshRenderFlags, PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW,
-    PRIORITY_NORMAL, SectionBoxRuntime, SectionBoxStatus, SectionMembership, StreamRequest,
-    StreamingSource, StreamingStepOutput, WorldStreamingState, step_lod_residency_and_cut,
-    step_section_boxes,
+    PRIORITY_NORMAL, StreamRequest, StreamingSource, StreamingStepOutput, WorldStreamingState,
+    step_cells, step_lod_residency_and_cut,
 };
 
 #[derive(Component, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -57,7 +56,7 @@ pub struct LocalTransform(pub Transform);
 struct FileEntity;
 
 type GameplayMembers = crate::ecs::query::QueryState<
-    (Entity, &'static SectionMembership),
+    (Entity, &'static CellMembership),
     crate::ecs::Without<FileEntity>,
 >;
 
@@ -101,7 +100,7 @@ impl DepartingChildren {
 /// Mount-time context only. Local parents refer to rows in this file, while
 /// its roots may attach to a pre-existing Level placement.
 struct FilePlacement<'a> {
-    id: SectionId,
+    id: CellId,
     owner: Option<Entity>,
     local_offset: Transform,
     groups: Option<&'a HashMap<u32, u32>>,
@@ -287,11 +286,11 @@ impl World {
         }
     }
 
-    pub fn entity_for_source_id(&self, section: SectionId, id: u32) -> Option<Entity> {
-        if section.is_persistent() {
+    pub fn entity_for_source_id(&self, cell: CellId, id: u32) -> Option<Entity> {
+        if cell.is_persistent() {
             self.source_id_to_entity.get(&id).copied()
         } else {
-            self.mounted_entity_for_source(section, id)
+            self.mounted_entity_for_source(cell, id)
         }
     }
 
@@ -388,7 +387,7 @@ impl World {
         Ok(())
     }
 
-    fn compose_section_offset(offset: Transform, local: Transform) -> Transform {
+    fn compose_cell_offset(offset: Transform, local: Transform) -> Transform {
         if offset == Transform::default() {
             return local;
         }
@@ -557,7 +556,7 @@ impl World {
         }
     }
 
-    fn spawn_section_records(
+    fn spawn_cell_records(
         &mut self,
         placement: FilePlacement<'_>,
         records: &[Record],
@@ -566,7 +565,7 @@ impl World {
         target: TargetId,
     ) -> Result<(Vec<Entity>, Vec<Entity>, Option<Entity>)> {
         let FilePlacement {
-            id: section_id,
+            id: cell_id,
             owner,
             local_offset,
             groups,
@@ -615,7 +614,7 @@ impl World {
                     continue;
                 }
                 let local_transform = if e.parent.is_none() {
-                    Self::compose_section_offset(local_offset, e.transform)
+                    Self::compose_cell_offset(local_offset, e.transform)
                 } else {
                     e.transform
                 };
@@ -624,7 +623,7 @@ impl World {
                     LocalTransform(local_transform),
                     WorldTransform::default(),
                     Visibility(e.visible),
-                    SectionMembership(section_id),
+                    CellMembership(cell_id),
                     FileEntity,
                     PersistentId(e.id),
                     hierarchy,
@@ -678,7 +677,7 @@ impl World {
                     parents.push((entity, parent));
                 }
                 spawned.push(entity);
-                if section_id.is_persistent() {
+                if cell_id.is_persistent() {
                     self.source_id_to_entity.insert(e.id, entity);
                 }
                 for (key, value) in &row.canonical_record()?.components {
@@ -732,7 +731,7 @@ impl World {
                 }
             }
 
-            if section_id.is_persistent() {
+            if cell_id.is_persistent() {
                 for (child, parent_id) in parents {
                     self.set_parent(child, self.source_id_to_entity[&parent_id])?;
                 }
@@ -748,7 +747,7 @@ impl World {
                     let parent = local
                         .get(&parent_id)
                         .copied()
-                        .or_else(|| self.entity_for_source_id(section_id, parent_id))
+                        .or_else(|| self.entity_for_source_id(cell_id, parent_id))
                         .ok_or_else(|| {
                             crate::foundation::Error("missing parent after filtering".into())
                         })?;
@@ -803,7 +802,7 @@ impl World {
             // Never query the whole World or touch independently enrolled members
             // on rollback. These are the only destinations created by this batch.
             for entity in spawned.into_iter().rev() {
-                if section_id.is_persistent()
+                if cell_id.is_persistent()
                     && let Some(id) = self.ecs.get::<PersistentId>(entity)
                 {
                     self.source_id_to_entity.remove(&id.0);
@@ -912,7 +911,7 @@ impl World {
         (child_dec, proxy_clear)
     }
 
-    /// Releases every active `AssetLease` held by entities or streaming boxes in this `World`
+    /// Releases every active `AssetLease` held by entities or streaming cells in this `World`
     /// (called prior to dropping/replacing the world on `load_scene` or PIE stop).
     pub fn release_all_leases(&mut self, lifecycle: &mut AssetLifecycleManager) {
         self.release_file_leases(lifecycle);
@@ -924,34 +923,23 @@ impl World {
         if let Some(mgr) = opt
             && let Some(mut state) = self.ecs.get_resource_mut::<WorldStreamingState>()
         {
-            for b in &mut state.boxes {
-                if let Some(lease) = b.section_lease.take() {
+            for b in &mut state.cells {
+                if let Some(lease) = b.cell_lease.take() {
                     mgr.release_lease(lease);
                 }
             }
         }
     }
 
-    /// Incrementally mounts a Stage 2 `SectionAsset` into this persistent `World` with ZERO
-    /// eager heavy Mesh/Texture fetches.
-    pub fn mount_section(
-        &mut self,
-        section: &SectionAsset,
-        store: &AssetStore,
-        target: TargetId,
-    ) -> Result<Vec<Entity>> {
-        self.mount_cell(section, store, target)
-    }
-
-    /// Unmounts all entities belonging to `section_id`, releases all held `AssetLease`s,
+    /// Unmounts all entities belonging to `cell_id`, releases all held `AssetLease`s,
     /// cleans scoped source ID maps & view camera lists, and triggers `RenderStateDelta::RemoveEntity`.
-    pub fn unmount_section(
+    pub fn unmount_cell(
         &mut self,
-        section_id: SectionId,
+        cell_id: CellId,
         lifecycle: Option<&mut AssetLifecycleManager>,
     ) -> Vec<Entity> {
         let mut work = UnmountWork::default();
-        self.unmount_siblings(&[section_id], lifecycle, &mut work);
+        self.unmount_siblings(&[cell_id], lifecycle, &mut work);
         work.entities
     }
 
@@ -959,7 +947,7 @@ impl World {
     /// sibling list, camera list and gameplay membership query is visited once.
     fn unmount_siblings(
         &mut self,
-        ids: &[SectionId],
+        ids: &[CellId],
         mut lifecycle: Option<&mut AssetLifecycleManager>,
         work: &mut UnmountWork,
     ) {
@@ -969,16 +957,16 @@ impl World {
         let mut placement = None;
         let mut indexed = true;
         let mut flat = true;
-        for &section_id in ids {
-            if let Some(cell) = self.take_mounted_cell(section_id) {
+        for &cell_id in ids {
+            if let Some(cell) = self.take_mounted_cell(cell_id) {
                 flat &= entities.is_empty() || placement == cell.placement;
                 placement = cell.placement;
                 entities.reserve(cell.source_id_to_entity.len());
                 for entity in cell.source_id_to_entity.into_values() {
                     if let Ok(member) = self.ecs.get_entity(entity)
                         && member
-                            .get::<SectionMembership>()
-                            .is_some_and(|m| m.0 == section_id)
+                            .get::<CellMembership>()
+                            .is_some_and(|m| m.0 == cell_id)
                     {
                         if flat && let Some(owner) = placement {
                             flat = member.get::<ChildOf>().is_some_and(|p| p.parent() == owner);
@@ -1006,7 +994,7 @@ impl World {
             entities.clear();
             entities.extend(
                 self.ecs
-                    .query::<(Entity, &SectionMembership)>()
+                    .query::<(Entity, &CellMembership)>()
                     .iter(&self.ecs)
                     .filter(|(_, m)| ids.binary_search(&m.0).is_ok())
                     .map(|(e, _)| e),
@@ -1111,12 +1099,12 @@ impl World {
         collected
     }
 
-    /// Instantiates a Stage 1 `WorldManifest` and its persistent `Section 0` into a new `World`.
+    /// Instantiates a Stage 1 `WorldManifest` and its persistent `Cell 0` into a new `World`.
     #[allow(clippy::too_many_arguments)]
     pub fn from_world_manifest(
         id: WorldId,
         manifest: impl Into<std::sync::Arc<WorldManifest>>,
-        persistent_section: &SectionAsset,
+        persistent_cell: &CellAsset,
         store: &AssetStore,
         width: u32,
         height: u32,
@@ -1125,32 +1113,32 @@ impl World {
     ) -> Result<Self> {
         let manifest = manifest.into();
         manifest.validate()?;
-        let root = store.map_cell(&manifest, manifest.persistent_section)?;
-        let persistent_section = root
+        let root = store.map_cell(&manifest, manifest.persistent_cell)?;
+        let persistent_cell = root
             .as_ref()
-            .map_or(persistent_section, |r| r.data.cell.as_ref());
+            .map_or(persistent_cell, |r| r.data.cell.as_ref());
         if root.is_none() {
-            persistent_section.validate()?;
+            persistent_cell.validate()?;
         }
         ensure(
-            persistent_section.section_id.is_persistent(),
+            persistent_cell.cell_id.is_persistent(),
             "world entry must reference Cell 0",
         )?;
         let mut world = Self::new(id);
         world.post_process = manifest.post_process;
         world.init_world_streaming(manifest);
-        let (_, cameras, main_camera) = world.spawn_section_records(
+        let (_, cameras, main_camera) = world.spawn_cell_records(
             FilePlacement {
-                id: SectionId::PERSISTENT,
+                id: CellId::PERSISTENT,
                 owner: None,
-                local_offset: persistent_section.local_offset,
+                local_offset: persistent_cell.local_offset,
                 groups: None,
                 decoded: root.as_ref(),
                 skip: None,
             },
-            &persistent_section.entities,
+            &persistent_cell.entities,
             if root.is_some() {
-                persistent_section.prepare_mount(true)?
+                persistent_cell.prepare_mount(true)?
             } else {
                 Vec::new()
             },
@@ -1179,7 +1167,7 @@ impl World {
                     .spawn((
                         Name("MainCamera".into()),
                         LocalTransform(Transform::default()),
-                        SectionMembership(SectionId::PERSISTENT),
+                        CellMembership(CellId::PERSISTENT),
                         Camera {
                             pose: CameraPose::default(),
                             pipeline: PipelineId(2),
@@ -1228,9 +1216,9 @@ impl World {
                 "Post-processing bypassed on Android Vulkan: compatibility mode. Project settings retained."
             );
         }
-        let (_, mut cameras, main_camera) = world.spawn_section_records(
+        let (_, mut cameras, main_camera) = world.spawn_cell_records(
             FilePlacement {
-                id: SectionId::PERSISTENT,
+                id: CellId::PERSISTENT,
                 owner: None,
                 local_offset: Transform::default(),
                 groups: None,
@@ -1251,7 +1239,7 @@ impl World {
                     .spawn((
                         Name("MainCamera".into()),
                         LocalTransform(Transform::default()),
-                        SectionMembership(SectionId::PERSISTENT),
+                        CellMembership(CellId::PERSISTENT),
                         Camera {
                             pose: CameraPose::default(),
                             pipeline: PipelineId(2),

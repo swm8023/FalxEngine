@@ -111,7 +111,7 @@ impl World {
             MapDelivery::Entry(root) => {
                 let file = root.file.clone();
                 let map = file.entry.manifest.world_uid;
-                if root.data.uid != file.entry.manifest.persistent_section {
+                if root.data.uid != file.entry.manifest.persistent_cell {
                     return false;
                 }
                 let revision = files.0.get(&map).map_or(1, |old| old.revision + 1);
@@ -178,7 +178,7 @@ impl World {
         }
         match store.map_cell(manifest, uid) {
             Ok(Some(cell)) => Some(CellFile::Map(cell)),
-            Ok(None) => store.section_by_uid(uid).map(|(_, c)| CellFile::Legacy(c)),
+            Ok(None) => store.cell_by_uid(uid).map(|(_, c)| CellFile::Legacy(c)),
             Err(_) => None,
         }
     }
@@ -203,9 +203,9 @@ impl World {
         let manifest = world.map_directory(root.data.owner).unwrap().2.clone();
         world.post_process = manifest.post_process;
         world.init_world_streaming(manifest);
-        let (_, cameras, main) = world.spawn_section_records(
+        let (_, cameras, main) = world.spawn_cell_records(
             crate::scene::FilePlacement {
-                id: root.data.cell.section_id,
+                id: root.data.cell.cell_id,
                 owner: None,
                 local_offset: root.data.cell.local_offset,
                 groups: None,

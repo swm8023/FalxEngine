@@ -191,9 +191,7 @@ impl HierarchyOrder {
 
 impl Record {
     pub(crate) fn canonical_record(&self) -> Result<std::borrow::Cow<'_, Self>> {
-        if self.components.contains_key("falx.section_box")
-            || self.components.contains_key("falx.level_ref")
-        {
+        if self.components.contains_key("falx.level_ref") {
             let mut row = self.clone();
             row.migrate_keys()?;
             Ok(std::borrow::Cow::Owned(row))
@@ -203,17 +201,13 @@ impl Record {
     }
 
     pub(crate) fn migrate_keys(&mut self) -> Result<()> {
-        for (old, new) in [
-            ("falx.section_box", CellBox::KEY),
-            ("falx.level_ref", Level::KEY),
-        ] {
-            if let Some(value) = self.components.remove(old) {
-                ensure(
-                    !self.components.contains_key(new),
-                    &format!("entity {} declares both {old} and {new}", self.id),
-                )?;
-                self.components.insert(new.to_owned(), value);
-            }
+        let (old, new) = ("falx.level_ref", Level::KEY);
+        if let Some(value) = self.components.remove(old) {
+            ensure(
+                !self.components.contains_key(new),
+                &format!("entity {} declares both {old} and {new}", self.id),
+            )?;
+            self.components.insert(new.to_owned(), value);
         }
         Ok(())
     }
@@ -269,10 +263,9 @@ impl Record {
                 )?;
             }
         }
-        if let Some(sb) = self.read::<SectionBoxSpec>()? {
-            sb.validate().map_err(|err| {
-                Error(format!("entity {} {}: {err}", self.id, SectionBoxSpec::KEY))
-            })?;
+        if let Some(sb) = self.read::<CellBox>()? {
+            sb.validate()
+                .map_err(|err| Error(format!("entity {} {}: {err}", self.id, CellBox::KEY)))?;
         }
         if let Some(level) = self.read::<LevelRefSpec>()? {
             level
@@ -421,7 +414,7 @@ mod tests {
 
     #[test]
     fn baked_light_occluder_survives_compaction_cook_and_play() {
-        use crate::fileloader::cooked::{SceneAsset, SectionId};
+        use crate::fileloader::cooked::{CellId, SceneAsset};
         use crate::foundation::{TargetId, ViewId, WorldId};
         use crate::scene::{AssetStore, World};
 
@@ -462,9 +455,7 @@ mod tests {
         )
         .unwrap();
         for (id, expected) in [(7, region), (3, BakedLightOccluder::default())] {
-            let e = world
-                .entity_for_source_id(SectionId::PERSISTENT, id)
-                .unwrap();
+            let e = world.entity_for_source_id(CellId::PERSISTENT, id).unwrap();
             assert_eq!(world.ecs.get::<BakedLightOccluder>(e), Some(&expected));
         }
         for invalid in [
@@ -647,8 +638,8 @@ mod tests {
             scale: [1.0; 3],
         });
         r1.put(Visible { value: true });
-        r1.put(SectionBoxSpec {
-            mode: SectionBoxMode::Persistent,
+        r1.put(CellBox {
+            mode: CellBoxMode::Persistent,
             always_loaded: false,
             data_layers: vec![],
             bounds_override: None,
@@ -758,10 +749,10 @@ mod tests {
         });
         assert!(bad_lod.normalize().is_err());
 
-        // Reject inverted SectionBox load/unload ranges
+        // Reject inverted CellBox load/unload ranges
         let mut bad_sb = doc.clone();
-        bad_sb.entities[0].put(SectionBoxSpec {
-            mode: SectionBoxMode::Manual,
+        bad_sb.entities[0].put(CellBox {
+            mode: CellBoxMode::Manual,
             always_loaded: false,
             data_layers: vec![],
             bounds_override: None,

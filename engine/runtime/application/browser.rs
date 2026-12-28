@@ -294,11 +294,11 @@ impl BrowserState {
                             self.error = format!("entry manifest {uid} is not a WorldManifest");
                             return Err(Error(self.error.clone()));
                         };
-                        let persistent_uid = wm.persistent_section;
+                        let persistent_uid = wm.persistent_cell;
                         stream.required.insert(persistent_uid);
                         stream
                             .streamer
-                            .enqueue_required(persistent_uid, Some(ResourceKind::Section));
+                            .enqueue_required(persistent_uid, Some(ResourceKind::Cell));
                         self.app.install_streamed_asset(uid, cooked);
                         stream.pending_manifest = Some(wm);
                         stream.streamer.finish_read(generation, ticket, uid);
@@ -306,11 +306,11 @@ impl BrowserState {
                         && stream
                             .pending_manifest
                             .as_ref()
-                            .is_some_and(|m| m.persistent_section == uid)
+                            .is_some_and(|m| m.persistent_cell == uid)
                     {
-                        if cooked.kind() != ResourceKind::Section {
+                        if cooked.kind() != ResourceKind::Cell {
                             self.status = -1;
-                            self.error = format!("persistent section {uid} is not a SectionAsset");
+                            self.error = format!("persistent cell {uid} is not a CellAsset");
                             return Err(Error(self.error.clone()));
                         };
                         let wm = stream.pending_manifest.take().unwrap();

@@ -7,7 +7,7 @@ use crate::{
     fileloader::{
         ecs_asset::Record,
         uid::AssetUid,
-        world_format::{GroupDesc, LodMetric, SectionAsset, SectionBoxDesc, SectionId},
+        world_format::{CellAsset, CellDesc, CellId, GroupDesc, LodMetric},
     },
     foundation::{Result, ensure},
     scene::components::{DataLayersSpec, LodSpec, Pose},
@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 struct RepresentativeInfo {
     parent_group_id: Option<u32>,
-    section_id: SectionId,
+    cell_id: CellId,
     metric: LodMetric,
     hysteresis_ratio: f32,
     split_threshold: Option<f32>,
@@ -73,72 +73,71 @@ impl MemberStats {
 /// Build the same replacement hierarchy for an entire source file or a set of Cells.
 pub fn build_and_validate_groups(
     persistent_entities: &[Record],
-    section_descs: &[SectionBoxDesc],
-    sections: &BTreeMap<AssetUid, SectionAsset>,
+    cell_descs: &[CellDesc],
+    cells: &BTreeMap<AssetUid, CellAsset>,
     layer_name_to_id: &BTreeMap<String, u16>,
 ) -> Result<Vec<GroupDesc>> {
     let mut reps: BTreeMap<u32, RepresentativeInfo> = BTreeMap::new();
     let mut members: BTreeMap<u32, MemberStats> = BTreeMap::new();
     let mut referenced_groups: BTreeSet<u32> = BTreeSet::new();
 
-    let mut scan_section =
-        |section_id: SectionId, records: &[Record], sec_layers: &[u16]| -> Result<()> {
-            for rec in records {
-                let Some(lod) = rec.read::<LodSpec>()? else {
-                    continue;
-                };
-                lod.validate()?;
-                let pose_pos = rec.read::<Pose>()?.map_or([0.0; 3], |p| p.translation);
+    let mut scan_cell = |cell_id: CellId, records: &[Record], cell_layers: &[u16]| -> Result<()> {
+        for rec in records {
+            let Some(lod) = rec.read::<LodSpec>()? else {
+                continue;
+            };
+            lod.validate()?;
+            let pose_pos = rec.read::<Pose>()?.map_or([0.0; 3], |p| p.translation);
 
-                let mut entity_layers: BTreeSet<u16> = sec_layers.iter().copied().collect();
-                if let Some(dl) = rec.read::<DataLayersSpec>()? {
-                    for name in &dl.layers {
-                        if let Some(&id) = layer_name_to_id.get(name) {
-                            entity_layers.insert(id);
-                        }
-                    }
-                }
-
-                if let Some(rgid) = lod.represents_group {
-                    ensure(
-                        !reps.contains_key(&rgid),
-                        &format!("duplicate falx.lod represents_group {rgid}"),
-                    )?;
-                    reps.insert(
-                        rgid,
-                        RepresentativeInfo {
-                            parent_group_id: lod.parent_group,
-                            section_id,
-                            metric: lod.metric,
-                            hysteresis_ratio: lod.hysteresis_ratio,
-                            split_threshold: lod.split_threshold,
-                            bounds_override: lod.bounds_override,
-                            pose_pos,
-                            data_layers: entity_layers.iter().copied().collect(),
-                        },
-                    );
-                }
-
-                if let Some(pgid) = lod.parent_group {
-                    referenced_groups.insert(pgid);
-                    let stats = members.entry(pgid).or_default();
-                    stats.count = stats.count.saturating_add(1);
-                    stats.max_lod_range = stats.max_lod_range.max(lod.lod_range);
-                    stats.data_layers.extend(entity_layers.iter().copied());
-                    if let Some((c, r)) = lod.bounds_override {
-                        stats.include_point(c, r);
-                    } else {
-                        stats.include_point(pose_pos, 1.0);
+            let mut entity_layers: BTreeSet<u16> = cell_layers.iter().copied().collect();
+            if let Some(dl) = rec.read::<DataLayersSpec>()? {
+                for name in &dl.layers {
+                    if let Some(&id) = layer_name_to_id.get(name) {
+                        entity_layers.insert(id);
                     }
                 }
             }
-            Ok(())
-        };
 
-    scan_section(SectionId::PERSISTENT, persistent_entities, &[])?;
-    for desc in section_descs {
-        if let Some(sec) = sections.get(&desc.section_uid) {
-            scan_section(sec.section_id, &sec.entities, &desc.data_layers)?;
+            if let Some(rgid) = lod.represents_group {
+                ensure(
+                    !reps.contains_key(&rgid),
+                    &format!("duplicate falx.lod represents_group {rgid}"),
+                )?;
+                reps.insert(
+                    rgid,
+                    RepresentativeInfo {
+                        parent_group_id: lod.parent_group,
+                        cell_id,
+                        metric: lod.metric,
+                        hysteresis_ratio: lod.hysteresis_ratio,
+                        split_threshold: lod.split_threshold,
+                        bounds_override: lod.bounds_override,
+                        pose_pos,
+                        data_layers: entity_layers.iter().copied().collect(),
+                    },
+                );
+            }
+
+            if let Some(pgid) = lod.parent_group {
+                referenced_groups.insert(pgid);
+                let stats = members.entry(pgid).or_default();
+                stats.count = stats.count.saturating_add(1);
+                stats.max_lod_range = stats.max_lod_range.max(lod.lod_range);
+                stats.data_layers.extend(entity_layers.iter().copied());
+                if let Some((c, r)) = lod.bounds_override {
+                    stats.include_point(c, r);
+                } else {
+                    stats.include_point(pose_pos, 1.0);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    scan_cell(CellId::PERSISTENT, persistent_entities, &[])?;
+    for desc in cell_descs {
+        if let Some(cell) = cells.get(&desc.cell_uid) {
+            scan_cell(cell.cell_id, &cell.entities, &desc.data_layers)?;
         }
     }
 
@@ -221,10 +220,10 @@ pub fn build_and_validate_groups(
             enter_threshold,
             exit_threshold,
             total_children: mem.count,
-            proxy_section: if rep.section_id.is_persistent() {
+            proxy_cell: if rep.cell_id.is_persistent() {
                 None
             } else {
-                Some(rep.section_id)
+                Some(rep.cell_id)
             },
             data_layers: layers.into_iter().collect(),
             parent_group_id: rep.parent_group_id,

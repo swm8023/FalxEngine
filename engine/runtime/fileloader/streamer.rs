@@ -81,7 +81,7 @@ impl LoadPolicy for LoadAllAsyncPolicy {
             Some(
                 ResourceKind::Scene
                 | ResourceKind::WorldManifest
-                | ResourceKind::Section
+                | ResourceKind::Cell
                 | ResourceKind::Behavior
                 | ResourceKind::UiLayout,
             ) => Some(LoadPriority::Critical),
@@ -344,21 +344,19 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
                     }
                 }
             }
-            CookedAsset::Map(entry) => {
-                push(entry.manifest.persistent_section, ResourceKind::Section)
-            }
+            CookedAsset::Map(entry) => push(entry.manifest.persistent_cell, ResourceKind::Cell),
             // Demand systems decide which geometry and materials to read.
             CookedAsset::MapCell(..) => {}
             CookedAsset::WorldManifest(manifest) => {
-                // Stage 1 -> Stage 2: ONLY enqueue persistent Section 0; streaming sections are
+                // Stage 1 -> Stage 2: ONLY enqueue persistent Cell 0; streaming cells are
                 // pulled strictly on demand by StreamingBucketSystem.
-                push(manifest.persistent_section, ResourceKind::Section);
+                push(manifest.persistent_cell, ResourceKind::Cell);
             }
-            CookedAsset::Section(section) => {
-                // Stage 2 streaming sections mount lightweight ECS metadata with ZERO eager heavy
-                // mesh/texture loading; only persistent Section 0 streams initial startup assets.
-                if section.section_id.is_persistent() {
-                    for rec in &section.entities {
+            CookedAsset::Cell(cell) => {
+                // Stage 2 streaming cells mount lightweight ECS metadata with ZERO eager heavy
+                // mesh/texture loading; only persistent Cell 0 streams initial startup assets.
+                if cell.cell_id.is_persistent() {
+                    for rec in &cell.entities {
                         for (uid, kind) in rec.initial_stream_dependencies() {
                             push(uid, kind);
                         }
@@ -691,21 +689,20 @@ mod tests {
     #[test]
     fn three_stage_and_hidden_auto_gating_in_streamer() {
         use crate::fileloader::world_format::{
-            SectionAsset, SectionBoxDesc, SectionId, SpatialAxes, StreamingBucketConfig,
-            WorldManifest,
+            CellAsset, CellDesc, CellId, SpatialAxes, StreamingBucketConfig, WorldManifest,
         };
         use crate::foundation::Transform;
         use crate::residency::AssetLoadMode;
         use crate::scene::components::LoadModeSpec;
 
         let mut streamer = AsyncAssetStreamer::default();
-        let persistent_uid = AssetUid::deterministic("test.s", "sec0");
-        let stream_sec_uid = AssetUid::deterministic("test.s", "sec1");
+        let persistent_uid = AssetUid::deterministic("test.s", "cell0");
+        let stream_cell_uid = AssetUid::deterministic("test.s", "cell1");
         let hidden_mesh = AssetUid::deterministic("test.s", "hidden_mesh");
         let visible_mesh = AssetUid::deterministic("test.s", "visible_mesh");
         let always_mesh = AssetUid::deterministic("test.s", "always_mesh");
 
-        // Stage 1: WorldManifest ONLY enqueues persistent Section 0, never streaming boxes.
+        // Stage 1: WorldManifest ONLY enqueues persistent Cell 0, never streaming cells.
         let wm = WorldManifest {
             world_uid: AssetUid::deterministic("test.s", "world"),
             name: "W".into(),
@@ -714,9 +711,9 @@ mod tests {
             spatial_axes: SpatialAxes::Xz,
             buckets: StreamingBucketConfig::default_buckets(),
             data_layers: vec![],
-            persistent_section: persistent_uid,
-            sections: vec![SectionBoxDesc {
-                section_id: SectionId(1),
+            persistent_cell: persistent_uid,
+            cells: vec![CellDesc {
+                cell_id: CellId(1),
                 label: "b256".into(),
                 bucket_range: 256.0,
                 cell_coord: [0, 0, 0],
@@ -727,7 +724,7 @@ mod tests {
                 always_loaded: false,
                 is_manual: false,
                 data_layers: vec![],
-                section_uid: stream_sec_uid,
+                cell_uid: stream_cell_uid,
                 entity_count: 1,
                 estimated_gpu_bytes: 0,
             }],
@@ -735,11 +732,11 @@ mod tests {
         };
         let added_wm = streamer.enqueue_dependencies(&CookedAsset::WorldManifest(wm));
         assert_eq!(added_wm, vec![persistent_uid]);
-        assert_eq!(streamer.state(stream_sec_uid), &AssetLoadState::Missing);
+        assert_eq!(streamer.state(stream_cell_uid), &AssetLoadState::Missing);
 
-        // Stage 2: Non-persistent SectionAsset mounts metadata with ZERO heavy mesh fetches.
-        let streamed_section = SectionAsset {
-            section_id: SectionId(1),
+        // Stage 2: Non-persistent CellAsset mounts metadata with ZERO heavy mesh fetches.
+        let streamed_cell = CellAsset {
+            cell_id: CellId(1),
             name: "b256".into(),
             local_offset: Transform::default(),
             entities: vec![
@@ -771,7 +768,7 @@ mod tests {
         };
         assert!(
             streamer
-                .enqueue_dependencies(&CookedAsset::Section(streamed_section))
+                .enqueue_dependencies(&CookedAsset::Cell(streamed_cell))
                 .is_empty()
         );
         assert_eq!(streamer.state(visible_mesh), &AssetLoadState::Missing);

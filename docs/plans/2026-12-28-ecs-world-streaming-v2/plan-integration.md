@@ -109,7 +109,7 @@ cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor -p fa
 - Modify: `engine/runtime/scene/assets.rs`
 - Modify: `engine/runtime/scene/streaming/cell_install.rs`
 - Modify: `engine/runtime/scene/streaming/detached.rs`
-- Modify: `engine/runtime/scene/streaming/section_box.rs`
+- Modify: `engine/runtime/scene/streaming/cell_box.rs`
 - Modify: `engine/runtime/application/commands.rs`
 - Modify: `engine/runtime/application/application.rs`
 - Modify: `engine/runtime/application/browser.rs`

@@ -1695,7 +1695,7 @@ mod windows_player {
         let rgba0 = pollster::block_on(falx_runtime::rhi::gpu::Device::read_rgba(&device, tex0))?;
 
         if is_partitioned {
-            // Advance camera tour frames and drain streamed sections/LODs before capturing frame1.
+            // Advance camera tour frames and drain streamed cells/LODs before capturing frame1.
             for _ in 0..8 {
                 let f = app.frame(0.25)?;
                 let (pre, evict) = app.take_frame_gpu_ops();

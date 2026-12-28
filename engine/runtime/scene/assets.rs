@@ -1,7 +1,7 @@
 use crate::fileloader::{
     cooked::{
         AnimationClipAsset, BehaviorAsset, CookedAsset, FontAsset, IblAsset, MeshAsset, MeshVertex,
-        ResolvedMaterialV2, SceneAsset, SectionAsset, SubMesh, TextureAsset, UiLayoutAsset,
+        ResolvedMaterialV2, SceneAsset, CellAsset, SubMesh, TextureAsset, UiLayoutAsset,
         WorldManifest,
     },
     uid::{AssetUid, ResourceKind, builtin_uids},
@@ -304,17 +304,17 @@ fn estimate_font_bytes(f: &FontAsset) -> u64 {
 }
 
 fn estimate_world_manifest_bytes(w: &WorldManifest) -> u64 {
-    256 + (w.sections.len() as u64) * 128 + (w.groups.len() as u64) * 96
+    256 + (w.cells.len() as u64) * 128 + (w.groups.len() as u64) * 96
 }
 
-fn estimate_section_bytes(s: &SectionAsset) -> u64 {
-    section_capacity(
+fn estimate_cell_bytes(s: &CellAsset) -> u64 {
+    cell_capacity(
         s,
         cfg!(all(feature = "multi_threaded", not(target_arch = "wasm32"))),
     )
 }
 
-fn section_capacity(s: &SectionAsset, parallel: bool) -> u64 {
+fn cell_capacity(s: &CellAsset, parallel: bool) -> u64 {
     use crate::fileloader::ecs_asset::Record;
     use crate::foundation::tasks::{ComputeTaskPool, ParallelSlice};
     use serde_json::Value;
@@ -365,7 +365,7 @@ fn section_capacity(s: &SectionAsset, parallel: bool) -> u64 {
     } else {
         charge(rows)
     };
-    (size_of::<SectionAsset>()
+    (size_of::<CellAsset>()
         + 2 * size_of::<usize>()
         + s.name.capacity()
         + buffer(&s.asset_summary)
@@ -422,7 +422,7 @@ pub(crate) fn decoded_bytes(data: &DecodedCell) -> u64 {
     for list in &data.overrides {
         bytes += vec_bytes(list) + list.iter().map(|o| o.slot.capacity()).sum::<usize>();
     }
-    bytes as u64 + estimate_section_bytes(&data.cell)
+    bytes as u64 + estimate_cell_bytes(&data.cell)
 }
 
 impl AssetStoreInner {
@@ -430,10 +430,10 @@ impl AssetStoreInner {
         if let Some((_, m)) = self.world_manifests.get_by_uid(uid)
             && self
                 .maps
-                .get(&m.persistent_section)
+                .get(&m.persistent_cell)
                 .is_some_and(|f| f.uid == uid)
         {
-            self.maps.remove(&m.persistent_section);
+            self.maps.remove(&m.persistent_cell);
         }
     }
 }
@@ -452,7 +452,7 @@ struct AssetStoreInner {
     fonts: SlotTable<FontAsset>,
     world_manifests: SlotTable<WorldManifest>,
     scene_manifests: HashMap<AssetUid, AssetUid>,
-    sections: SlotTable<SectionAsset>,
+    cells: SlotTable<CellAsset>,
     maps: HashMap<AssetUid, MapFile>,
     locals: HashMap<AssetUid, LocalTables>,
 }
@@ -657,22 +657,12 @@ impl AssetStore {
     pub fn upsert_cell(
         &self,
         uid: AssetUid,
-        asset: Arc<SectionAsset>,
-    ) -> AssetHandle<SectionAsset> {
-        self.upsert_section(uid, asset)
-    }
-    pub fn cell_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<SectionAsset>)> {
-        self.section_by_uid(uid)
-    }
-    pub fn upsert_section(
-        &self,
-        uid: AssetUid,
-        asset: Arc<SectionAsset>,
-    ) -> AssetHandle<SectionAsset> {
-        let bytes = estimate_section_bytes(&asset);
+        asset: Arc<CellAsset>,
+    ) -> AssetHandle<CellAsset> {
+        let bytes = estimate_cell_bytes(&asset);
         let mut a = self.inner.write().unwrap();
         a.locals.remove(&uid);
-        a.sections.upsert(uid, asset, bytes)
+        a.cells.upsert(uid, asset, bytes)
     }
     pub fn world_manifest_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<WorldManifest>)> {
         self.inner.read().unwrap().world_manifests.get_by_uid(uid)
@@ -689,7 +679,7 @@ impl AssetStore {
     ) -> crate::foundation::Result<Option<MapCell>> {
         let a = self.inner.read().unwrap();
         let local = a.locals.get(&uid);
-        let Some(file) = a.maps.get(&m.persistent_section) else {
+        let Some(file) = a.maps.get(&m.persistent_cell) else {
             crate::foundation::ensure(local.is_none(), "missing Map directory")?;
             return Ok(None);
         };
@@ -706,8 +696,8 @@ impl AssetStore {
             data: item.data.clone(),
         }))
     }
-    pub fn section_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<SectionAsset>)> {
-        self.inner.read().unwrap().sections.get_by_uid(uid)
+    pub fn cell_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<CellAsset>)> {
+        self.inner.read().unwrap().cells.get_by_uid(uid)
     }
 
     /// Evicts a single non-builtin asset's CPU payload and residency flag while keeping its
@@ -733,7 +723,7 @@ impl AssetStore {
             }
             ResourceKind::Cell => {
                 guard.locals.remove(&uid);
-                guard.sections.evict(uid)
+                guard.cells.evict(uid)
             }
             ResourceKind::ShaderLibrary => false,
         }
@@ -763,7 +753,7 @@ impl AssetStore {
             ResourceKind::Behavior => guard.behaviors.is_resident(uid),
             ResourceKind::Font => guard.fonts.is_resident(uid),
             ResourceKind::WorldManifest => guard.world_manifests.is_resident(uid),
-            ResourceKind::Cell => guard.sections.is_resident(uid),
+            ResourceKind::Cell => guard.cells.is_resident(uid),
             ResourceKind::ShaderLibrary => false,
         }
     }
@@ -781,7 +771,7 @@ impl AssetStore {
             ResourceKind::Behavior => guard.behaviors.version_by_uid(uid),
             ResourceKind::Font => guard.fonts.version_by_uid(uid),
             ResourceKind::WorldManifest => guard.world_manifests.version_by_uid(uid),
-            ResourceKind::Cell => guard.sections.version_by_uid(uid),
+            ResourceKind::Cell => guard.cells.version_by_uid(uid),
             ResourceKind::ShaderLibrary => None,
         }
     }
@@ -799,7 +789,7 @@ impl AssetStore {
             ResourceKind::Behavior => guard.behaviors.cpu_bytes_of(uid),
             ResourceKind::Font => guard.fonts.cpu_bytes_of(uid),
             ResourceKind::WorldManifest => guard.world_manifests.cpu_bytes_of(uid),
-            ResourceKind::Cell => guard.sections.cpu_bytes_of(uid),
+            ResourceKind::Cell => guard.cells.cpu_bytes_of(uid),
             ResourceKind::ShaderLibrary => 0,
         }
     }
@@ -816,7 +806,7 @@ impl AssetStore {
             + guard.behaviors.total_cpu_bytes
             + guard.fonts.total_cpu_bytes
             + guard.world_manifests.total_cpu_bytes
-            + guard.sections.total_cpu_bytes
+            + guard.cells.total_cpu_bytes
     }
 
     /// Inserts or hot-swaps a cooked asset in place without dirtying any scene entities.
@@ -865,7 +855,7 @@ impl AssetStore {
                 a.world_manifests
                     .upsert(uid, Arc::new(entry.manifest.clone()), size);
                 a.maps.insert(
-                    entry.manifest.persistent_section,
+                    entry.manifest.persistent_cell,
                     MapFile {
                         uid,
                         entry,
@@ -876,11 +866,11 @@ impl AssetStore {
             CookedAsset::MapCell(data, digest) => {
                 let bytes = decoded_bytes(&data) + digest.capacity() as u64;
                 let mut a = self.inner.write().unwrap();
-                a.sections.upsert(uid, data.cell.clone(), bytes);
+                a.cells.upsert(uid, data.cell.clone(), bytes);
                 a.locals.insert(uid, LocalTables { data, digest });
             }
-            CookedAsset::Section(s) => {
-                self.upsert_section(uid, Arc::new(s));
+            CookedAsset::Cell(s) => {
+                self.upsert_cell(uid, Arc::new(s));
             }
             CookedAsset::ShaderLibrary(_) => {}
         }
@@ -1288,7 +1278,7 @@ mod tests {
     #[test]
     fn cell_capacity_counts_every_nested_allocation_including_the_tail() {
         use crate::fileloader::ecs_asset::Record;
-        let mut cell = SectionAsset::default();
+        let mut cell = CellAsset::default();
         for n in [0, 191, 192, 384, 391] {
             while cell.entities.len() < n {
                 let i = cell.entities.len() as u32;
@@ -1302,13 +1292,13 @@ mod tests {
                 cell.entities.push(row);
             }
             assert_eq!(
-                section_capacity(&cell, true),
-                section_capacity(&cell, false)
+                cell_capacity(&cell, true),
+                cell_capacity(&cell, false)
             );
         }
-        let bytes = estimate_section_bytes(&cell);
+        let bytes = estimate_cell_bytes(&cell);
         cell.entities.last_mut().unwrap().components.clear();
-        assert!(estimate_section_bytes(&cell) < bytes);
+        assert!(estimate_cell_bytes(&cell) < bytes);
     }
 
     #[test]

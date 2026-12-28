@@ -34,7 +34,7 @@
 
 **Files:**
 - Modify: `engine/runtime/scene/scene.rs`, `engine/runtime/scene/components/core.rs`, `engine/runtime/scene/components/streaming.rs`, `engine/runtime/fileloader/cooked.rs`, `engine/runtime/fileloader/ecs_asset.rs`, `engine/runtime/scene/streaming/level_tests.rs`
-- Modify: `engine/runtime/application/systems.rs`, `engine/runtime/application/application.rs`, `engine/runtime/ecs/monitor.rs`, `engine/runtime/scene/animation.rs`, `engine/runtime/scene/hierarchy.rs`, `engine/runtime/scene/streaming/demand.rs`, `engine/runtime/scene/streaming/level.rs`, `engine/runtime/scene/streaming/section_box.rs`, `engine/runtime/scene/streaming/lod_cut.rs`, `engine/runtime/residency/residency.rs`
+- Modify: `engine/runtime/application/systems.rs`, `engine/runtime/application/application.rs`, `engine/runtime/ecs/monitor.rs`, `engine/runtime/scene/animation.rs`, `engine/runtime/scene/hierarchy.rs`, `engine/runtime/scene/streaming/demand.rs`, `engine/runtime/scene/streaming/level.rs`, `engine/runtime/scene/streaming/cell_box.rs`, `engine/runtime/scene/streaming/lod_cut.rs`, `engine/runtime/residency/residency.rs`
 - Test: `engine/editor/service/editor_service.rs`, `engine/runtime/tests/city_roam.rs`, `engine/runtime/scene/streaming/level_tests.rs`
 
 **Acceptance:** 规格 01 至 10，只有一份可写配置，撤销与 Play 隔离，按需收集依赖与上传，完整 Cell 和回收保持正确。

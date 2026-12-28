@@ -194,22 +194,22 @@ pub fn analyze_project_store(
             if uid == manifest.entry_scene {
                 is_partitioned = true;
                 entry_root_containers.insert(part.manifest_uid);
-                entry_root_containers.insert(part.manifest.persistent_section);
+                entry_root_containers.insert(part.manifest.persistent_cell);
                 // When partitioned, startup only downloads manifest + persistent Cell 0
                 // + explicit `always_loaded` manual Cells (not spatially streamed entities!).
                 startup_required_seeds.clear();
                 startup_initial_seeds.clear();
-                for row in &part.persistent_section.entities {
+                for row in &part.persistent_cell.entities {
                     startup_required_seeds.extend(row.startup_dependencies());
                     for (d, _) in row.initial_stream_dependencies() {
                         startup_initial_seeds.insert(d);
                     }
                 }
-                for box_desc in &part.manifest.sections {
-                    if box_desc.always_loaded {
-                        entry_root_containers.insert(box_desc.section_uid);
-                        if let Some(sec) = part.sections.get(&box_desc.section_uid) {
-                            for row in &sec.entities {
+                for cell_desc in &part.manifest.cells {
+                    if cell_desc.always_loaded {
+                        entry_root_containers.insert(cell_desc.cell_uid);
+                        if let Some(cell) = part.cells.get(&cell_desc.cell_uid) {
+                            for row in &cell.entities {
                                 startup_required_seeds.extend(row.startup_dependencies());
                                 for (d, _) in row.initial_stream_dependencies() {
                                     startup_initial_seeds.insert(d);
@@ -238,21 +238,21 @@ pub fn analyze_project_store(
                     });
             }
 
-            for box_desc in &part.manifest.sections {
-                let bkey = box_desc.bucket_range.round() as u32;
+            for cell_desc in &part.manifest.cells {
+                let bkey = cell_desc.bucket_range.round() as u32;
                 let b = buckets_map.entry(bkey).or_insert(BucketBreakdown {
-                    bucket_range_m: box_desc.bucket_range,
+                    bucket_range_m: cell_desc.bucket_range,
                     cell_count: 0,
                     entity_count: 0,
                     estimated_bytes: 0,
                 });
                 b.cell_count += 1;
-                b.entity_count += box_desc.entity_count;
+                b.entity_count += cell_desc.entity_count;
                 b.estimated_bytes = b
                     .estimated_bytes
-                    .saturating_add(box_desc.estimated_gpu_bytes);
+                    .saturating_add(cell_desc.estimated_gpu_bytes);
 
-                for dl_id in &box_desc.data_layers {
+                for dl_id in &cell_desc.data_layers {
                     if let Some((name, default_active)) = layer_id_to_def.get(dl_id) {
                         let d = datalayers_map
                             .entry(name.clone())
@@ -265,7 +265,7 @@ pub fn analyze_project_store(
                         d.cell_count += 1;
                         d.estimated_bytes = d
                             .estimated_bytes
-                            .saturating_add(box_desc.estimated_gpu_bytes);
+                            .saturating_add(cell_desc.estimated_gpu_bytes);
                     }
                 }
             }
@@ -299,26 +299,26 @@ pub fn analyze_project_store(
                     );
                     Ok(())
                 };
-            let persistent_uid = part.manifest.persistent_section;
+            let persistent_uid = part.manifest.persistent_cell;
             let wm_asset = CookedAsset::WorldManifest(part.manifest);
             record_virtual(
                 part.manifest_uid,
                 format!("{}:world_manifest", rec.package_path.as_str()),
                 &wm_asset,
             )?;
-            let sec0_asset = CookedAsset::Section(part.persistent_section);
+            let cell0_asset = CookedAsset::Cell(part.persistent_cell);
             record_virtual(
                 persistent_uid,
-                format!("{}:section_0", rec.package_path.as_str()),
-                &sec0_asset,
+                format!("{}:cell_0", rec.package_path.as_str()),
+                &cell0_asset,
             )?;
-            for (suid, sec) in part.sections {
-                let sname = sec.name.clone();
-                let sasset = CookedAsset::Section(sec);
+            for (cell_uid, cell) in part.cells {
+                let cell_name = cell.name.clone();
+                let cell_asset = CookedAsset::Cell(cell);
                 record_virtual(
-                    suid,
-                    format!("{}:section/{sname}", rec.package_path.as_str()),
-                    &sasset,
+                    cell_uid,
+                    format!("{}:cell/{cell_name}", rec.package_path.as_str()),
+                    &cell_asset,
                 )?;
             }
         }
@@ -553,7 +553,7 @@ mod tests {
     use falx_runtime::fileloader::uid::builtin_uids;
     use falx_runtime::fileloader::world_format::WorldPartitionSettings;
     use falx_runtime::residency::AssetLoadMode;
-    use falx_runtime::scene::components::{CellBoxMode, CellBoxSpec, LoadModeSpec};
+    use falx_runtime::scene::components::{CellBox, CellBoxMode, LoadModeSpec};
     use std::collections::BTreeMap;
 
     fn make_mat_v2(uid: AssetUid) -> Vec<u8> {
@@ -722,7 +722,7 @@ mod tests {
             animator: None,
         }
         .create(0);
-        persistent_root.put(CellBoxSpec {
+        persistent_root.put(CellBox {
             mode: CellBoxMode::Persistent,
             ..Default::default()
         });
@@ -771,7 +771,7 @@ mod tests {
             animator: None,
         }
         .create(1);
-        manual_box.put(CellBoxSpec {
+        manual_box.put(CellBox {
             mode: CellBoxMode::Manual,
             always_loaded: true,
             ..Default::default()
@@ -821,7 +821,7 @@ mod tests {
             animator: None,
         }
         .create(2);
-        streaming_root.put(CellBoxSpec {
+        streaming_root.put(CellBox {
             mode: CellBoxMode::AutoPartition,
             ..Default::default()
         });

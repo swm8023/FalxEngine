@@ -185,24 +185,24 @@ pub fn editor_streaming_request(path: String, action: String) -> i32 {
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn editor_streaming_pin_cell(section_id: u32, pin: bool) -> i32 {
+pub fn editor_streaming_pin_cell(cell_id: u32, pin: bool) -> i32 {
     EDITOR.with(|e| {
         let ed = e.borrow();
         runtime::with(|s| {
             let id = streaming_world(&s.app);
-            ed.streaming_pin_cell(&mut s.app, id, section_id, pin);
+            ed.streaming_pin_cell(&mut s.app, id, cell_id, pin);
         });
     });
     0
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn editor_streaming_unload_cell(section_id: u32) -> i32 {
+pub fn editor_streaming_unload_cell(cell_id: u32) -> i32 {
     EDITOR.with(|e| {
         let ed = e.borrow();
         runtime::with(|s| {
             let id = streaming_world(&s.app);
-            ed.streaming_unload_cell(&mut s.app, id, section_id);
+            ed.streaming_unload_cell(&mut s.app, id, cell_id);
         });
     });
     0
@@ -1251,21 +1251,21 @@ fn stage_partition(uid: AssetUid, scene: &SceneAsset) -> Result<bool> {
             CookedAsset::WorldManifest(part.manifest.clone()),
         );
         s.app.install_streamed_asset(
-            part.manifest.persistent_section,
-            CookedAsset::Section(part.persistent_section.clone()),
+            part.manifest.persistent_cell,
+            CookedAsset::Cell(part.persistent_cell.clone()),
         );
     });
     PLAY_FILES.with(|p| {
         let mut p = p.borrow_mut();
         p.entries.insert(uid, part.manifest_uid);
         p.files.insert(
-            part.manifest.persistent_section,
-            CookedAsset::Section(part.persistent_section),
+            part.manifest.persistent_cell,
+            CookedAsset::Cell(part.persistent_cell),
         );
         p.files
             .insert(part.manifest_uid, CookedAsset::WorldManifest(part.manifest));
-        for (id, cell) in part.sections {
-            p.files.insert(id, CookedAsset::Section(cell));
+        for (id, cell) in part.cells {
+            p.files.insert(id, CookedAsset::Cell(cell));
         }
     });
     Ok(true)
@@ -1326,7 +1326,7 @@ pub(crate) fn read_local_demand(uid: AssetUid, kind: ResourceKind) -> Result<boo
             run.play.as_mut().unwrap_or(&mut run.edit).demand(uid, kind)
         });
     }
-    if matches!(kind, ResourceKind::Section | ResourceKind::WorldManifest) {
+    if matches!(kind, ResourceKind::Cell | ResourceKind::WorldManifest) {
         if let Some(file) = PLAY_FILES.with(|p| p.borrow().files.get(&uid).cloned()) {
             runtime::hot_swap_asset_owned(uid, file);
             return Ok(true);
@@ -1418,7 +1418,7 @@ pub fn editor_play_start() -> i32 {
                 let (_, cell) = s
                     .app
                     .assets
-                    .section_by_uid(manifest.persistent_section)
+                    .cell_by_uid(manifest.persistent_cell)
                     .unwrap();
                 s.app.start_play_session_world_manifest(
                     play_config,
@@ -2796,8 +2796,8 @@ pub fn editor_map_index(map: String, version: String) -> i32 {
         )?;
         let entry = m.edit.entry(uid).ok_or_else(|| Error("map is not open".into()))?;
         let rows = entry.decode_hierarchy(&bytes)?;
-        let cells: BTreeMap<_, _> = entry.manifest.sections.iter()
-            .map(|d| (d.section_uid, d.section_id.0)).collect();
+        let cells: BTreeMap<_, _> = entry.manifest.cells.iter()
+            .map(|d| (d.cell_uid, d.cell_id.0)).collect();
         Ok(json!({"map":uid, "version":version, "rows":rows, "cells":cells}))
     })
 }

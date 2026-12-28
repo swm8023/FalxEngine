@@ -219,7 +219,7 @@ impl MapEntry {
         )?;
         let deps = self.manifest.dependencies();
         ensure(
-            deps.len() == self.manifest.sections.len() + 1
+            deps.len() == self.manifest.cells.len() + 1
                 && !self.hierarchy_uid.is_nil()
                 && !deps.contains(&self.hierarchy_uid)
                 && self.hashes.len() == deps.len() + 1,
@@ -270,7 +270,7 @@ impl MapEntry {
         };
         let hierarchy_uid = AssetUid(r.fixed()?);
         let count = r.u32()? as usize;
-        ensure(count <= MAX_WORLD_SECTIONS + 2, "oversize directory")?;
+        ensure(count <= MAX_WORLD_CELLS + 2, "oversize directory")?;
         let mut hashes = BTreeMap::new();
         let mut ids = Vec::new();
         for _ in 0..count {
@@ -310,13 +310,13 @@ impl MapEntry {
             out.uid == uid && out.owner == self.manifest.world_uid,
             "wrong Cell owner",
         )?;
-        if uid == self.manifest.persistent_section {
-            ensure(out.cell.section_id.is_persistent(), "wrong persistent Cell")?;
+        if uid == self.manifest.persistent_cell {
+            ensure(out.cell.cell_id.is_persistent(), "wrong persistent Cell")?;
         } else {
             ensure(
-                self.manifest.sections.iter().any(|s| {
-                    s.section_uid == uid
-                        && s.section_id == out.cell.section_id
+                self.manifest.cells.iter().any(|s| {
+                    s.cell_uid == uid
+                        && s.cell_id == out.cell.cell_id
                         && s.entity_count as usize == out.cell.entities.len()
                 }),
                 "Cell directory mismatch",
@@ -598,7 +598,7 @@ impl DecodedCell {
         let mut w = Writer::default();
         w.bytes(self.owner.as_bytes());
         w.bytes(self.uid.as_bytes());
-        w.u32(self.cell.section_id.0);
+        w.u32(self.cell.cell_id.0);
         w.string(&self.cell.name);
         block(&mut w, &self.cell.local_offset)?;
         block(&mut w, &self.cell.asset_summary)?;
@@ -651,7 +651,7 @@ impl DecodedCell {
         let owner = AssetUid(r.fixed()?);
         let uid = AssetUid(r.fixed()?);
         let mut cell = CellAsset {
-            section_id: CellId(r.u32()?),
+            cell_id: CellId(r.u32()?),
             name: r.string(bytes.len())?,
             local_offset: read(&mut r)?,
             asset_summary: read(&mut r)?,

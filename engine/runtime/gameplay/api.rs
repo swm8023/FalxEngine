@@ -4,7 +4,7 @@ use crate::{
     fileloader::{
         material_v2::ResolvedMaterialV2,
         uid::{AssetUid, ResourceKind},
-        world_format::{CellId, SectionId},
+        world_format::CellId,
     },
     foundation::Result,
     gameplay::{DeferredGameplayCmd, GameplayContext},
@@ -397,26 +397,6 @@ impl GameplayContext<'_> {
             .streaming_state()
             .and_then(|s| s.find_cell_by_label(label))
             .is_some_and(|id| self.unpin_cell(id))
-    }
-
-    /// Compatibility aliases for older games.
-    pub fn pin_section(&mut self, section_id: SectionId) -> bool {
-        self.pin_cell(section_id)
-    }
-
-    /// Releases a manual pin on a `Section Box`.
-    pub fn unpin_section(&mut self, section_id: SectionId) -> bool {
-        self.unpin_cell(section_id)
-    }
-
-    /// Manually pins a `Section Box` looked up by label.
-    pub fn pin_section_by_label(&mut self, label: &str) -> bool {
-        self.pin_cell_by_label(label)
-    }
-
-    /// Releases a manual pin on a `Section Box` looked up by label.
-    pub fn unpin_section_by_label(&mut self, label: &str) -> bool {
-        self.unpin_cell_by_label(label)
     }
 
     /// Registers or updates an entity as an active world `StreamingSource`.

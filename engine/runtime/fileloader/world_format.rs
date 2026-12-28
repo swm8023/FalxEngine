@@ -1,4 +1,4 @@
-//! Pure binary wire protocols for partitioned world streaming (`FLXWLD01` / `FLXSEC01`)
+//! Pure binary wire protocols for partitioned world streaming (WorldManifest and CellAsset)
 //! and persisted `[world_partition]` schema types.
 //!
 //! Spatial bucketing math lives in `crate::scene::streaming::partition_math`;
@@ -19,17 +19,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 
 pub const WORLD_MANIFEST_MAGIC: &[u8; 8] = b"FLXWLD01";
-pub const SECTION_ASSET_MAGIC: &[u8; 8] = b"FLXSEC01";
+pub const CELL_ASSET_MAGIC: &[u8; 8] = b"FLXSEC01";
 pub const WORLD_STREAMING_VERSION: u32 = 4;
 pub mod cell_codec;
 
-// Existing clients can keep the original Rust names and binary discriminant.
-pub use CellAsset as SectionAsset;
-pub use CellAssetSummary as SectionAssetSummary;
-pub use CellDesc as SectionBoxDesc;
-pub use CellId as SectionId;
-pub use SECTION_ASSET_MAGIC as CELL_ASSET_MAGIC;
-pub const MAX_WORLD_SECTIONS: usize = 65_536;
+pub const MAX_WORLD_CELLS: usize = 65_536;
 pub const MAX_WORLD_GROUPS: usize = 65_536;
 
 /// Deterministic `WorldManifest` UID derived from a source partitioned scene UID.
@@ -236,12 +230,11 @@ impl WorldPartitionSettings {
     }
 }
 
-/// Unified runtime spatial directory entry for one streamable `SectionAsset` (`Section Box`).
+/// Unified runtime spatial directory entry for one streamable `CellAsset`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CellDesc {
-    #[serde(rename = "cell_id", alias = "section_id")]
-    pub section_id: SectionId,
+    pub cell_id: CellId,
     #[serde(default)]
     pub label: String,
     pub bucket_range: f32,
@@ -256,8 +249,7 @@ pub struct CellDesc {
     pub is_manual: bool,
     #[serde(default)]
     pub data_layers: Vec<u16>,
-    #[serde(rename = "cell_uid", alias = "section_uid")]
-    pub section_uid: AssetUid,
+    pub cell_uid: AssetUid,
     pub entity_count: u32,
     #[serde(default)]
     pub estimated_gpu_bytes: u64,
@@ -265,18 +257,18 @@ pub struct CellDesc {
 
 impl CellDesc {
     pub fn cell_id(&self) -> CellId {
-        self.section_id
+        self.cell_id
     }
     pub fn cell_uid(&self) -> AssetUid {
-        self.section_uid
+        self.cell_uid
     }
 
     pub fn validate(&self) -> Result<()> {
         ensure(
-            !self.section_id.is_persistent(),
-            "Cell cannot use persistent SectionId(0)",
+            !self.cell_id.is_persistent(),
+            "Cell cannot use persistent CellId(0)",
         )?;
-        ensure(!self.section_uid.is_nil(), "Cell cell_uid cannot be nil")?;
+        ensure(!self.cell_uid.is_nil(), "Cell UID cannot be nil")?;
         ensure(
             self.bucket_range.is_finite() && self.bucket_range > 0.0,
             "Cell bucket_range must be finite and > 0",
@@ -343,8 +335,7 @@ pub struct GroupDesc {
     pub exit_threshold: f32,
     pub total_children: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "proxy_cell", alias = "proxy_section")]
-    pub proxy_section: Option<SectionId>,
+    pub proxy_cell: Option<CellId>,
     #[serde(default)]
     pub data_layers: Vec<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,21 +391,19 @@ pub struct WorldManifest {
     pub buckets: Vec<StreamingBucketConfig>,
     #[serde(default)]
     pub data_layers: Vec<DataLayerDef>,
-    #[serde(rename = "persistent_cell", alias = "persistent_section")]
-    pub persistent_section: AssetUid,
+    pub persistent_cell: AssetUid,
     #[serde(default)]
-    #[serde(rename = "cells", alias = "sections")]
-    pub sections: Vec<SectionBoxDesc>,
+    pub cells: Vec<CellDesc>,
     #[serde(default)]
     pub groups: Vec<GroupDesc>,
 }
 
 impl WorldManifest {
     pub fn cells(&self) -> &[CellDesc] {
-        &self.sections
+        &self.cells
     }
     pub fn persistent_cell(&self) -> AssetUid {
-        self.persistent_section
+        self.persistent_cell
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -423,13 +412,13 @@ impl WorldManifest {
             "world manifest world_uid cannot be nil",
         )?;
         ensure(
-            !self.persistent_section.is_nil(),
+            !self.persistent_cell.is_nil(),
             "world manifest persistent_cell cannot be nil",
         )?;
         self.post_process.validate()?;
         validate_bucket_list(&self.buckets)?;
         ensure(
-            self.sections.len() <= MAX_WORLD_SECTIONS,
+            self.cells.len() <= MAX_WORLD_CELLS,
             "too many streaming Cells in world manifest",
         )?;
         ensure(
@@ -449,13 +438,13 @@ impl WorldManifest {
                 "duplicate data layer name",
             )?;
         }
-        let mut section_ids = HashSet::new();
-        let mut uids = HashSet::from([self.persistent_section]);
-        for s in &self.sections {
+        let mut cell_ids = HashSet::new();
+        let mut uids = HashSet::from([self.persistent_cell]);
+        for s in &self.cells {
             s.validate()?;
-            ensure(uids.insert(s.section_uid), "duplicate Cell UID")?;
+            ensure(uids.insert(s.cell_uid), "duplicate Cell UID")?;
             ensure(
-                section_ids.insert(s.section_id),
+                cell_ids.insert(s.cell_id),
                 "duplicate cell_id in world manifest",
             )?;
             for &dl in &s.data_layers {
@@ -469,8 +458,8 @@ impl WorldManifest {
         for g in &self.groups {
             g.validate()?;
             ensure(
-                g.proxy_section
-                    .is_none_or(|id| id.is_persistent() || section_ids.contains(&id)),
+                g.proxy_cell
+                    .is_none_or(|id| id.is_persistent() || cell_ids.contains(&id)),
                 "unknown group proxy Cell",
             )?;
             ensure(
@@ -508,15 +497,15 @@ impl WorldManifest {
         Ok(())
     }
 
-    /// Returns all section UIDs required for packaging/analysis (persistent + all section boxes).
+    /// Returns all cell UIDs required for packaging/analysis (persistent + all cells).
     pub fn dependencies(&self) -> Vec<AssetUid> {
         let mut deps = BTreeSet::new();
-        if !self.persistent_section.is_nil() {
-            deps.insert(self.persistent_section);
+        if !self.persistent_cell.is_nil() {
+            deps.insert(self.persistent_cell);
         }
-        for s in &self.sections {
-            if !s.section_uid.is_nil() {
-                deps.insert(s.section_uid);
+        for s in &self.cells {
+            if !s.cell_uid.is_nil() {
+                deps.insert(s.cell_uid);
             }
         }
         deps.into_iter().collect()
@@ -563,7 +552,7 @@ impl WorldManifest {
     }
 }
 
-/// Informational per-asset size entry stored in `SectionAsset` for budgeting and analysis
+/// Informational per-asset size entry stored in `CellAsset` for budgeting and analysis
 /// without triggering eager Stage 2 loading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -573,12 +562,11 @@ pub struct CellAssetSummary {
     pub estimated_bytes: u64,
 }
 
-/// Stage 2 lightweight ECS entity & LOD metadata section (`FLXSEC01`).
+/// A Cell holds lightweight ECS records and LOD metadata.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CellAsset {
-    #[serde(rename = "cell_id", alias = "section_id")]
-    pub section_id: SectionId,
+    pub cell_id: CellId,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -586,12 +574,12 @@ pub struct CellAsset {
     #[serde(default)]
     pub entities: Vec<Record>,
     #[serde(default)]
-    pub asset_summary: Vec<SectionAssetSummary>,
+    pub asset_summary: Vec<CellAssetSummary>,
 }
 
 impl CellAsset {
     pub fn cell_id(&self) -> CellId {
-        self.section_id
+        self.cell_id
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -639,7 +627,7 @@ impl CellAsset {
             "Cell asset exceeds size limit",
         )?;
         let mut w = Writer::default();
-        w.bytes(SECTION_ASSET_MAGIC);
+        w.bytes(CELL_ASSET_MAGIC);
         w.u32(WORLD_STREAMING_VERSION);
         w.u32(data.len() as u32);
         w.bytes(&data);
@@ -658,7 +646,7 @@ impl CellAsset {
         )?;
         let mut r = Reader::new(bytes);
         ensure(
-            r.bytes(8)? == SECTION_ASSET_MAGIC,
+            r.bytes(8)? == CELL_ASSET_MAGIC,
             "invalid Cell asset signature",
         )?;
         ensure(
@@ -668,9 +656,9 @@ impl CellAsset {
         let size = r.u32()? as usize;
         let data = r.bytes(size)?;
         r.done()?;
-        let section: Self = serde_json::from_slice(data).map_err(|e| Error(e.to_string()))?;
-        section.validate()?;
-        Ok(section)
+        let cell: Self = serde_json::from_slice(data).map_err(|e| Error(e.to_string()))?;
+        cell.validate()?;
+        Ok(cell)
     }
 }
 
@@ -707,10 +695,10 @@ mod tests {
     }
 
     #[test]
-    fn world_manifest_and_section_asset_binary_and_zstd_roundtrip() {
+    fn world_manifest_and_cell_asset_binary_and_zstd_roundtrip() {
         let world_uid = AssetUid::deterministic("world", "demo");
-        let persistent_uid = AssetUid::deterministic("section", "persistent");
-        let sec_uid = AssetUid::deterministic("section", "b256_0_0");
+        let persistent_uid = AssetUid::deterministic("cell", "persistent");
+        let cell_uid = AssetUid::deterministic("cell", "b256_0_0");
         let mesh_uid = AssetUid::deterministic("mesh", "building_lod2");
 
         let manifest = WorldManifest {
@@ -725,9 +713,9 @@ mod tests {
                 name: "night_props".into(),
                 default_active: false,
             }],
-            persistent_section: persistent_uid,
-            sections: vec![SectionBoxDesc {
-                section_id: SectionId(1),
+            persistent_cell: persistent_uid,
+            cells: vec![CellDesc {
+                cell_id: CellId(1),
                 label: "bucket_256m_(0,0,0)".into(),
                 bucket_range: 256.0,
                 cell_coord: [0, 0, 0],
@@ -738,7 +726,7 @@ mod tests {
                 always_loaded: true,
                 is_manual: true,
                 data_layers: vec![1],
-                section_uid: sec_uid,
+                cell_uid,
                 entity_count: 1,
                 estimated_gpu_bytes: 512_000,
             }],
@@ -751,7 +739,7 @@ mod tests {
                     enter_threshold: 500.0,
                     exit_threshold: 550.0,
                     total_children: 1,
-                    proxy_section: Some(SectionId(1)),
+                    proxy_cell: Some(CellId(1)),
                     data_layers: vec![],
                     parent_group_id: None,
                 },
@@ -763,12 +751,23 @@ mod tests {
                     enter_threshold: 200.0,
                     exit_threshold: 220.0,
                     total_children: 2,
-                    proxy_section: Some(SectionId(1)),
+                    proxy_cell: Some(CellId(1)),
                     data_layers: vec![],
                     parent_group_id: Some(20),
                 },
             ],
         };
+
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(json["persistent_cell"], serde_json::json!(persistent_uid));
+        assert_eq!(json["cells"][0]["cell_id"], 1);
+        assert_eq!(json["cells"][0]["cell_uid"], serde_json::json!(cell_uid));
+        assert_eq!(json["groups"][0]["proxy_cell"], 1);
+        assert_eq!(
+            serde_json::from_value::<WorldManifest>(json).unwrap(),
+            manifest
+        );
+        assert_eq!(serde_json::json!(ResourceKind::Cell), "Cell");
 
         let raw_manifest = manifest.encode().unwrap();
         assert_eq!(&raw_manifest[..8], WORLD_MANIFEST_MAGIC);
@@ -784,8 +783,8 @@ mod tests {
         assert_eq!(decoded_wm.kind(), ResourceKind::WorldManifest);
         assert_eq!(decoded_wm.dependencies().len(), 2);
 
-        let section = SectionAsset {
-            section_id: SectionId(1),
+        let cell = CellAsset {
+            cell_id: CellId(1),
             name: "bucket_256m_(0,0,0)".into(),
             local_offset: Transform::default(),
             entities: vec![
@@ -813,26 +812,26 @@ mod tests {
                 }
                 .record(0),
             ],
-            asset_summary: vec![SectionAssetSummary {
+            asset_summary: vec![CellAssetSummary {
                 uid: mesh_uid,
                 kind: ResourceKind::Mesh,
                 estimated_bytes: 512_000,
             }],
         };
-        let raw_sec = section.encode().unwrap();
-        assert_eq!(&raw_sec[..8], SECTION_ASSET_MAGIC);
-        assert_eq!(SectionAsset::decode(&raw_sec).unwrap(), section);
-        assert!(SectionAsset::decode(&raw_sec[..raw_sec.len() - 1]).is_err());
-        assert!(section.startup_dependencies().is_empty());
-        assert_eq!(section.dependencies(), vec![mesh_uid]);
+        let raw_cell = cell.encode().unwrap();
+        assert_eq!(&raw_cell[..8], CELL_ASSET_MAGIC);
+        assert_eq!(CellAsset::decode(&raw_cell).unwrap(), cell);
+        assert!(CellAsset::decode(&raw_cell[..raw_cell.len() - 1]).is_err());
+        assert!(cell.startup_dependencies().is_empty());
+        assert_eq!(cell.dependencies(), vec![mesh_uid]);
 
-        let zstd_sec = wrap_flxz_raw_zstd(&raw_sec);
+        let zstd_cell = wrap_flxz_raw_zstd(&raw_cell);
         assert_eq!(
-            CookedAsset::detect_kind(&zstd_sec).unwrap(),
-            ResourceKind::Section
+            CookedAsset::detect_kind(&zstd_cell).unwrap(),
+            ResourceKind::Cell
         );
-        let decoded_sec = CookedAsset::decode_auto(&zstd_sec).unwrap();
-        assert_eq!(decoded_sec.kind(), ResourceKind::Section);
+        let decoded_cell = CookedAsset::decode_auto(&zstd_cell).unwrap();
+        assert_eq!(decoded_cell.kind(), ResourceKind::Cell);
 
         let legacy_scene = SceneAsset::default();
         let legacy_bytes = legacy_scene.encode().unwrap();
@@ -856,7 +855,7 @@ mod tests {
             enter_threshold: 220.0,
             exit_threshold: 200.0,
             total_children: 1,
-            proxy_section: None,
+            proxy_cell: None,
             data_layers: vec![],
             parent_group_id: None,
         };
@@ -870,7 +869,7 @@ mod tests {
             enter_threshold: 0.08,
             exit_threshold: 0.12,
             total_children: 1,
-            proxy_section: None,
+            proxy_cell: None,
             data_layers: vec![],
             parent_group_id: None,
         };
@@ -884,8 +883,8 @@ mod tests {
             spatial_axes: SpatialAxes::Xz,
             buckets: StreamingBucketConfig::default_buckets(),
             data_layers: vec![],
-            persistent_section: AssetUid::deterministic("section", "p"),
-            sections: vec![],
+            persistent_cell: AssetUid::deterministic("cell", "p"),
+            cells: vec![],
             groups: vec![GroupDesc {
                 group_id: 1,
                 center: [0.0; 3],
@@ -894,7 +893,7 @@ mod tests {
                 enter_threshold: 50.0,
                 exit_threshold: 60.0,
                 total_children: 1,
-                proxy_section: None,
+                proxy_cell: None,
                 data_layers: vec![],
                 parent_group_id: Some(999),
             }],

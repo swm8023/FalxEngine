@@ -314,7 +314,7 @@ impl PlaySession {
     }
 
     /// Binds behavior instances and entity order from a record list (used by both legacy scenes
-    /// and partitioned world persistent `Section 0`).
+    /// and partitioned world persistent `Cell 0`).
     pub fn bind_entities(&mut self, scene_uid: Option<AssetUid>, entities: &[Record]) {
         self.active_scene_uid = scene_uid;
         self.mounts.clear();

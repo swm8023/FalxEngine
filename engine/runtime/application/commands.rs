@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub(super) enum Source {
     Scene(SceneAsset),
-    Partition(Arc<WorldManifest>, Arc<SectionAsset>),
+    Partition(Arc<WorldManifest>, Arc<CellAsset>),
 }
 
 pub(super) enum Destination {

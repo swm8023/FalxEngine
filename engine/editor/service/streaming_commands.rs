@@ -211,7 +211,7 @@ impl WorldCommand for EditStreaming {
             }
             StreamingEdit::UnloadCell(id) => world
                 .streaming_state_mut()
-                .is_some_and(|mut s| s.force_unload_section(id)),
+                .is_some_and(|mut s| s.force_unload_cell(id)),
             StreamingEdit::SetDataLayer { name, active } => world
                 .streaming_state_mut()
                 .is_some_and(|mut s| s.set_data_layer(&name, active)),

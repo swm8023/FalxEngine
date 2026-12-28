@@ -14,7 +14,7 @@
 
 **Files:**
 - Modify: `engine/runtime/scene/streaming/level.rs`
-- Modify: `engine/runtime/scene/streaming/section_box.rs`
+- Modify: `engine/runtime/scene/streaming/cell_box.rs`
 - Modify: `engine/runtime/fileloader/mount.rs`
 - Modify: `engine/runtime/scene/streaming/level_tests.rs`
 - Create: `engine/runtime/scene/streaming/cell_install.rs`
@@ -39,7 +39,7 @@ GREEN 运行 `cargo test --release --locked -p falx-runtime --lib --quiet -- --n
 **Files:**
 - Modify: `engine/runtime/scene/streaming/level.rs`
 - Modify: `engine/runtime/scene/hierarchy.rs`
-- Modify: `engine/runtime/scene/streaming/section_box.rs`（复用 sync_groups 的既有分组遍历与组意图）
+- Modify: `engine/runtime/scene/streaming/cell_box.rs`（复用 sync_groups 的既有分组遍历与组意图）
 - Modify: `engine/runtime/scene/scene.rs`、`engine/runtime/scene/streaming/streaming.rs`、`engine/runtime/scene/streaming/level_tests.rs`
 - Modify: `engine/runtime/fileloader/mount.rs`、`engine/runtime/scene/streaming/cell_install.rs`（带版本的回执和 CPU 就绪通知）
 - Create: `engine/runtime/scene/streaming/detached.rs`

@@ -1414,9 +1414,9 @@ pub fn cook_play_assets(
     cook_streaming_queue(project, roots, Some(store), platform, loaded_keys)
 }
 
-/// Partitions the active scene into `WorldManifest` (`FLXWLD01`) + per-bucket `SectionAsset`s
-/// (`FLXSEC01`) when `[world_partition]`, explicit `falx.section_box`, or `falx.level_ref`
-/// components are present. Returns `Ok(None)` for standard single-file scenes (Section 0 zero-migration path).
+/// Partitions the active scene into `WorldManifest` (`FLXWLD01`) + per-bucket `CellAsset`s
+/// when `[world_partition]`, explicit `falx.cell_box`, or `falx.level_ref`
+/// components are present. Returns `Ok(None)` for standard single-file scenes (Cell 0 zero-migration path).
 pub fn partition_active_scene(
     project: &DirectoryProject,
 ) -> Result<Option<falx_build::partition::PartitionedWorld>> {

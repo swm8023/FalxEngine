@@ -59,7 +59,7 @@
 - Modify: `engine/runtime/fileloader/world_format.rs`
 - Modify: `engine/runtime/scene/components/streaming.rs`
 - Modify: `engine/runtime/scene/scene.rs`
-- Modify: `engine/runtime/scene/streaming/section_box.rs`
+- Modify: `engine/runtime/scene/streaming/cell_box.rs`
 - Modify: `engine/tools/resource-build/partition/partition.rs`
 - Modify: `engine/tools/resource-build/partition/collect.rs`
 - Modify: `engine/runtime/gameplay/api.rs`

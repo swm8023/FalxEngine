@@ -182,10 +182,10 @@ pub fn camera(app: &mut Application, [x, z]: Point) {
 
 pub(crate) fn district(index: u32) -> WorldManifest {
     let mut map = manifest(index);
-    map.persistent_section = uid(SKYLINE, index);
-    for (i, desc) in map.sections.iter_mut().enumerate() {
+    map.persistent_cell = uid(SKYLINE, index);
+    for (i, desc) in map.cells.iter_mut().enumerate() {
         let local = i as u32;
-        desc.section_uid = uid(DETAIL, index * PER_LEVEL + local);
+        desc.cell_uid = uid(DETAIL, index * PER_LEVEL + local);
         desc.entity_count = PER_BLOCK;
         desc.bucket_range = 128.;
         desc.load_range = 120.;
@@ -194,7 +194,7 @@ pub(crate) fn district(index: u32) -> WorldManifest {
         map.groups.push(GroupDesc {
             group_id: local + 1,
             parent_group_id: Some(ROOT),
-            proxy_section: Some(PROXY_CELL),
+            proxy_cell: Some(PROXY_CELL),
             center: [x + 16., 0., z + 16.],
             radius: 24.,
             metric: Default::default(),
@@ -205,8 +205,8 @@ pub(crate) fn district(index: u32) -> WorldManifest {
         });
     }
     let half = DISTRICT_M * 0.5;
-    map.sections.push(CellDesc {
-        section_id: PROXY_CELL,
+    map.cells.push(CellDesc {
+        cell_id: PROXY_CELL,
         label: "block-proxies".into(),
         bucket_range: 512.,
         cell_coord: [0, 0, 0],
@@ -217,14 +217,14 @@ pub(crate) fn district(index: u32) -> WorldManifest {
         always_loaded: false,
         is_manual: false,
         data_layers: vec![],
-        section_uid: uid(PROXIES, index),
+        cell_uid: uid(PROXIES, index),
         entity_count: PER_LEVEL,
         estimated_gpu_bytes: 0,
     });
     map.groups.push(GroupDesc {
         group_id: ROOT,
         parent_group_id: None,
-        proxy_section: None,
+        proxy_cell: None,
         center: [0.; 3],
         radius: 182.,
         metric: Default::default(),
@@ -273,7 +273,7 @@ pub(crate) fn proxy_page(level: u32, root: bool) -> CellAsset {
         rows.push(row);
     }
     CellAsset {
-        section_id: if root { CellId::PERSISTENT } else { PROXY_CELL },
+        cell_id: if root { CellId::PERSISTENT } else { PROXY_CELL },
         name: format!("proxies-{level}-{root}"),
         entities: rows,
         ..Default::default()
@@ -337,7 +337,7 @@ pub(crate) fn detail(index: u32) -> CellAsset {
         rows.push(car);
     }
     CellAsset {
-        section_id: CellId(local + 1),
+        cell_id: CellId(local + 1),
         name: format!("detail-{index}"),
         entities: rows,
         ..Default::default()
@@ -436,8 +436,8 @@ fn skyline_mesh(index: u32, district: bool) -> MeshAsset {
 pub(super) fn read(tag: u8, n: u32) -> CookedAsset {
     match tag {
         MAP => CookedAsset::WorldManifest(district(n)),
-        SKYLINE | PROXIES => CookedAsset::Section(proxy_page(n, tag == SKYLINE)),
-        DETAIL => CookedAsset::Section(detail(n)),
+        SKYLINE | PROXIES => CookedAsset::Cell(proxy_page(n, tag == SKYLINE)),
+        DETAIL => CookedAsset::Cell(detail(n)),
         DISTRICT_MESH | BLOCK_MESH => CookedAsset::Mesh(skyline_mesh(n, tag == DISTRICT_MESH)),
         BUILDING => CookedAsset::Mesh(tower(n)),
         CAR => CookedAsset::Mesh(cuboid("body", 0.8 + n as f32 * 0.05, 0.25, 0.3, 0.)),

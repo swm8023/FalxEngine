@@ -128,7 +128,7 @@ fn map_versions_isolate_play_incremental_and_repair() {
     assert_eq!(cold["encoded"], 4);
     let old = read(&cold);
     network_pair(&server, &cold, manifest);
-    assert_eq!(old.manifest.sections.len(), 3);
+    assert_eq!(old.manifest.cells.len(), 3);
     let warm = open(&server, Purpose::Edit, vec![]);
     assert_eq!(warm["version"], cold["version"]);
     assert_eq!(warm["hit"], true);
@@ -169,11 +169,11 @@ fn map_versions_isolate_play_incremental_and_repair() {
         let entry = read(play);
         let uid = entry
             .manifest
-            .sections
+            .cells
             .iter()
             .find(|s| s.cell_coord[0] == 0)
             .unwrap()
-            .section_uid;
+            .cell_uid;
         let decoded = entry.decode_cell(uid, &fetch(&server, play, uid)).unwrap();
         assert_eq!(decoded.models.len(), 1);
         let record = decoded.cell.entities.iter().find(|r| r.id == 1).unwrap();
@@ -185,7 +185,7 @@ fn map_versions_isolate_play_incremental_and_repair() {
         global["version"]
     );
     let entry = read(&global);
-    let uid = entry.manifest.sections[0].section_uid;
+    let uid = entry.manifest.cells[0].cell_uid;
     let original = fetch(&server, &global, uid);
     let object = object_path(&entry.hashes[&uid]);
     server.store.remove_file(&object).unwrap();
@@ -293,7 +293,7 @@ fn network_pair(server: &Arc<ProjectServer>, receipt: &serde_json::Value, manife
         data
     };
     let entry = MapEntry::decode(&get(manifest)).unwrap();
-    let uid = entry.manifest.sections[0].section_uid;
+    let uid = entry.manifest.cells[0].cell_uid;
     let decoded = entry.decode_cell(uid, &get(uid)).unwrap();
     shutdown.stop();
     worker.join().unwrap().unwrap();

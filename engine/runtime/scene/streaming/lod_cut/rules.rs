@@ -707,7 +707,7 @@ mod tests {
             world
                 .ecs
                 .entity_mut(entity)
-                .insert(SectionMembership(SectionId(cell)));
+                .insert(CellMembership(CellId(cell)));
         }
         let queue = |w: &mut World, cmd| w.ecs.resource_mut::<LodRuleTable>().queue(cmd);
         let receipt = |w: &World, e| w.ecs.resource::<LodRuleTable>().receipt(e).unwrap();
@@ -730,7 +730,7 @@ mod tests {
             );
         }
         frame(&mut world, 120.);
-        world.ecs.entity_mut(detached).remove::<SectionMembership>();
+        world.ecs.entity_mut(detached).remove::<CellMembership>();
         let old = receipt(&world, left);
         let other = receipt(&world, right);
         assert_eq!(old.index, other.index);

@@ -102,18 +102,18 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
         .entry(map)
         .unwrap()
         .manifest
-        .sections
+        .cells
         .iter()
         .find(|d| d.entity_count == 2)
         .unwrap()
         .clone();
     let w = app.worlds.get_mut(&id).unwrap();
     w.streaming_state_mut().unwrap().camera_streaming_enabled = false;
-    assert!(w.pin_cell(first.section_id));
+    assert!(w.pin_cell(first.cell_id));
     app.simulate(0.016).unwrap();
     assert!(
         session
-            .demand(first.section_uid, ResourceKind::Cell)
+            .demand(first.cell_uid, ResourceKind::Cell)
             .unwrap()
     );
     assert_eq!(serve(&server, &mut app, &mut session).len(), 1);
@@ -172,7 +172,7 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
     let reply: SaveReply = serde_json::from_slice(&response.body).unwrap();
     let p = reply.published.as_ref().unwrap();
     let dst = p.cells[&1].unwrap();
-    assert_ne!(dst, first.section_uid);
+    assert_ne!(dst, first.cell_uid);
     session.publication(&reply, p).unwrap();
     let paths = serve(&server, &mut app, &mut session);
     assert!(paths.iter().all(|x| !x.ends_with(&dst.to_string())));
@@ -190,11 +190,11 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
         .entry(map)
         .unwrap()
         .manifest
-        .sections
+        .cells
         .iter()
-        .find(|s| s.section_uid == dst)
+        .find(|s| s.cell_uid == dst)
         .unwrap();
-    assert!(w.pin_cell(next.section_id));
+    assert!(w.pin_cell(next.cell_id));
     app.simulate(0.016).unwrap();
     assert!(session.demand(dst, ResourceKind::Cell).unwrap());
     assert_eq!(serve(&server, &mut app, &mut session).len(), 1);
@@ -296,7 +296,7 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         tx.transform(&mut app, vec![1], value, true).unwrap();
         assert_eq!(
             tx.original_cell(&[1]),
-            Some(edit.entry(map).unwrap().manifest.persistent_section)
+            Some(edit.entry(map).unwrap().manifest.persistent_cell)
         );
         let mut play = MapSession::new(tx.play_request().unwrap(), Some(config.clone())).unwrap();
         assert_eq!(serve(&server, &mut app, &mut play).len(), 3);
@@ -407,7 +407,7 @@ fn map_session_two_plays_cancel_switch_and_stop() {
     // adapter. No source document or geometry is installed in either run.
     let observe = |directory: &MapEntry, receipt: &serde_json::Value| {
         let mut runtime = Application::default();
-        let uid = directory.manifest.persistent_section;
+        let uid = directory.manifest.persistent_cell;
         let file = directory
             .decode_cell(uid, &fetch(&server, receipt, uid))
             .unwrap();
@@ -495,7 +495,7 @@ fn map_session_two_plays_cancel_switch_and_stop() {
                 .entry(map)
                 .unwrap()
                 .manifest
-                .persistent_section
+                .persistent_cell
                 .to_string()
         )
     );

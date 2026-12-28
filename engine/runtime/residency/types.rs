@@ -106,10 +106,10 @@ impl<'de, T> Deserialize<'de> for SoftAssetRef<T> {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum AssetLoadMode {
-    /// Leases heavy render assets only when the entity is inside an active section and visible.
+    /// Leases heavy render assets only when the entity is inside an active cell and visible.
     #[default]
     Auto,
-    /// Leases heavy render assets as soon as the owning section is mounted, even when hidden.
+    /// Leases heavy render assets as soon as the owning cell is mounted, even when hidden.
     AlwaysResident,
     /// Leases heavy render assets only when explicitly requested via `AssetGroup` or gameplay API.
     OnDemand,

@@ -131,11 +131,11 @@ impl World {
     }
     pub(super) fn file_uid(&self, id: CellId, owner: Option<Entity>) -> AssetUid {
         if let Some(state) = self.streaming_state() {
-            if let Some(&i) = state.section_to_box_index.get(&id) {
-                return state.boxes[i].desc.section_uid;
+            if let Some(&i) = state.cell_index.get(&id) {
+                return state.cells[i].desc.cell_uid;
             }
-            if id.is_persistent() && !state.manifest.persistent_section.is_nil() {
-                return state.manifest.persistent_section;
+            if id.is_persistent() && !state.manifest.persistent_cell.is_nil() {
+                return state.manifest.persistent_cell;
             }
         }
         if let Some(anchor) = owner {
@@ -364,7 +364,7 @@ impl World {
                 self.read_cell(&m.manifest, b.origin, &store)
             } else {
                 store
-                    .section_by_uid(b.origin)
+                    .cell_by_uid(b.origin)
                     .map(|(_, c)| CellFile::Legacy(c))
             }
         }
@@ -383,7 +383,7 @@ impl World {
         let groups = owner
             .and_then(|e| self.ecs.resource::<MountedFiles>().placements.get(&e))
             .and_then(|p| p.groups.clone());
-        let (rows, _, _) = self.spawn_section_records(
+        let (rows, _, _) = self.spawn_cell_records(
             FilePlacement {
                 id,
                 owner,

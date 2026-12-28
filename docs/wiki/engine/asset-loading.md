@@ -295,6 +295,6 @@ Web 首次 GPU 提交在 1.19–1.29 秒，当前帧所需图形管线全部就�
 
 ## 相关文档与代码索引
 
-- 总体架构：[公共架构与数据流](architecture.md) · [资源生命周期与世界流送分区](world-streaming-and-lifecycle.md)（含确定性 `AssetLease`、CPU/VRAM 预算淘汰、`FLXWLD01`/`FLXSEC01` 数值距离分桶、浏览器 `4 MiB` 分片解除 `16 MiB` 上限与 `falx-cli analyze`）
+- 总体架构：[公共架构与数据流](architecture.md) · [资源生命周期与世界流送分区](world-streaming-and-lifecycle.md)（含确定性 `AssetLease`、CPU/VRAM 预算淘汰、`WorldManifest`/`CellAsset` 数值距离分桶、浏览器 `4 MiB` 分片解除 `16 MiB` 上限与 `falx-cli analyze`）
 - 规格与实施记录：[资源生命周期与世界流送分区](../../scope/2026-12-25-resource-lifecycle-and-world-streaming.md) · [VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [10 秒内 zstd 流式加载优化规格](../../scope/2026-12-14-zstd-streaming-under-10s.md)
 - 核心实现：[cooked.rs](../../../engine/runtime/fileloader/cooked.rs) · [mount.rs](../../../engine/runtime/fileloader/mount.rs) · [streamer.rs](../../../engine/runtime/fileloader/streamer.rs) · [cook.rs](../../../engine/tools/resource-build/cook.rs) · [project_server.rs](../../../engine/tools/cli/project_server.rs) · [web_server.rs](../../../engine/launchers/web-server/web_server.rs) · [zstd-pool.js](../../../engine/launchers/web/host/zstd-pool.js) · [projectStorage.ts](../../../engine/editor/ui/src/core/projectStorage.ts)

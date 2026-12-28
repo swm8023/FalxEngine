@@ -1,7 +1,7 @@
 //! Source files install every Entity. The hierarchy supplies authored domains
 //! and inherited data layers directly, without generating or requesting Cells.
 use super::{
-    CellMembership, DataLayerMembership, SourceActivity, section_box::collect_streaming_sources,
+    CellMembership, DataLayerMembership, SourceActivity, cell_box::collect_streaming_sources,
 };
 use crate::{
     ecs::{Changed, Component, EcsWorld, EcsWorldExt, Entity, Or, With, query::QueryState},
@@ -12,7 +12,7 @@ use crate::{
     foundation::math::{Mat4, Vec3},
     scene::{
         Children, Parent, World, WorldTransform,
-        components::{CellBoxMode, CellBoxSpec, DataLayersSpec},
+        components::{CellBox, CellBoxMode, DataLayersSpec},
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -53,7 +53,7 @@ pub(super) fn source_groups(world: &World, records: &[Record]) -> Vec<GroupDesc>
 pub(crate) fn install_domains(world: &mut World, entities: &[Entity]) {
     if world.streaming_state().is_none()
         || !entities.iter().any(|&e| {
-            world.ecs.get::<CellBoxSpec>(e).is_some()
+            world.ecs.get::<CellBox>(e).is_some()
                 || world.ecs.get::<DataLayersSpec>(e).is_some()
         })
     {
@@ -84,7 +84,7 @@ fn propagate_domains(world: &mut World, stack: &mut Vec<Entity>) {
             ids.extend_from_slice(&layers.layer_ids);
         }
         let state = world.ecs.resource::<super::WorldStreamingState>();
-        let spec = world.ecs.get::<CellBoxSpec>(entity);
+        let spec = world.ecs.get::<CellBox>(entity);
         let local_names = world
             .ecs
             .get::<DataLayersSpec>(entity)
@@ -137,19 +137,19 @@ fn propagate_domains(world: &mut World, stack: &mut Vec<Entity>) {
 }
 
 type DomainInputs = Or<(
-    With<CellBoxSpec>,
+    With<CellBox>,
     With<DataLayersSpec>,
     With<SourceDomain>,
     With<DataLayerMembership>,
 )>;
 type DomainChanges = Or<(
     Changed<Parent>,
-    Changed<CellBoxSpec>,
+    Changed<CellBox>,
     Changed<DataLayersSpec>,
 )>;
 type DomainRoots = (
     Entity,
-    &'static CellBoxSpec,
+    &'static CellBox,
     &'static WorldTransform,
     &'static SourceActivity,
 );
@@ -187,7 +187,7 @@ impl DomainWork {
             world
                 .ecs
                 .removed::<Parent>()
-                .chain(world.ecs.removed::<CellBoxSpec>())
+                .chain(world.ecs.removed::<CellBox>())
                 .chain(world.ecs.removed::<DataLayersSpec>())
                 .filter(|&e| world.ecs.contains_entity(e)),
         );

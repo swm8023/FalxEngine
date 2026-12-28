@@ -3,13 +3,13 @@
 //! Every `falx.lod` entity (single-LOD, multi-tier LOD, HLOD0, HLOD1, ...) shares one uniform
 //! `LodCutNode` representation and a flat O(1) parent-gated `GroupResidencyTable`.
 
-use super::section_box::{
-    PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxStatus,
-    SectionMembership, WorldStreamingState,
+use super::cell_box::{
+    CellMembership, CellStatus, PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL,
+    WorldStreamingState,
 };
 use super::{
     DataLayerMembership, LevelActivity, SourceActivity,
-    section_box::{SourceList, StreamingSources},
+    cell_box::{SourceList, StreamingSources},
 };
 use crate::ecs::{
     Commands, Component, DetectChanges, Entity, IntoScheduleConfigs, Mut, Query, Ref,
@@ -18,7 +18,7 @@ use crate::ecs::{
 use crate::fileloader::{
     cooked::{DEFAULT_RENDER_LAYER_MASK, Lightmap, MaterialOverride},
     uid::{AssetUid, ResourceKind},
-    world_format::{GroupDesc, LodMetric, SectionId, WorldManifest},
+    world_format::{CellId, GroupDesc, LodMetric, WorldManifest},
 };
 use crate::foundation::collections::HashMap;
 use crate::foundation::hash::{DefaultHasher, FixedHasher};
@@ -225,7 +225,7 @@ pub struct GroupResidencyState {
     pub data_layer_ids: Vec<u16>,
     pub data_layer_active: bool,
     pub wants_proxy_reload: bool,
-    pub proxy_section: Option<SectionId>,
+    pub proxy_cell: Option<CellId>,
 }
 
 impl GroupResidencyState {
@@ -248,7 +248,7 @@ impl GroupResidencyState {
             data_layer_ids: desc.data_layers.clone(),
             data_layer_active,
             wants_proxy_reload: false,
-            proxy_section: desc.proxy_section,
+            proxy_cell: desc.proxy_cell,
         }
     }
 
@@ -642,7 +642,7 @@ pub fn step_lod_residency_and_cut(
 ) {
     let standalone = !world.ecs.contains_resource::<StreamingSources>();
     if standalone {
-        let sources = super::section_box::collect_streaming_sources(world);
+        let sources = super::cell_box::collect_streaming_sources(world);
         world.ecs.insert_resource(StreamingSources(sources));
     }
     let ecs = &mut world.ecs;
@@ -747,7 +747,7 @@ mod mesh_bindings {
                 enter_threshold: 10.,
                 exit_threshold: 12.,
                 total_children: 1,
-                proxy_section: None,
+                proxy_cell: None,
                 data_layers: vec![],
             },
             &HashSet::new(),

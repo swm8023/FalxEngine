@@ -5,7 +5,7 @@ use crate::fileloader::ecs_asset::PersistentId;
 use crate::foundation::math::{Mat4, Vec3, Vec4};
 use crate::render::scene_draw::ObjectClip;
 use crate::scene::{
-    BakedLightOccluder, GlobalRenderParams, SectionMembership, Visibility, WorldTransform,
+    BakedLightOccluder, CellMembership, GlobalRenderParams, Visibility, WorldTransform,
     streaming::demand::active,
 };
 use std::cmp::Reverse;
@@ -91,7 +91,8 @@ impl BakedLightOcclusion {
             // and repeated instances of the same file use the full entity handle.
             let order = (
                 Reverse(region.priority),
-                ecs.get::<SectionMembership>(entity).map_or(0, |s| (s.0).0),
+                ecs.get::<CellMembership>(entity)
+                    .map_or(0, |cell| (cell.0).0),
                 ecs.get::<PersistentId>(entity).map_or(u32::MAX, |id| id.0),
                 entity.to_bits(),
             );

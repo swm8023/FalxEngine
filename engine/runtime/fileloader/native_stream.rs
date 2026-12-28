@@ -184,11 +184,11 @@ impl EntryWorld {
                 if manifest.world_uid != uid {
                     return Err(Error("wrong entry map owner".into()));
                 }
-                let cell = loader.entry(manifest.persistent_section)?;
-                if cell.kind() != super::uid::ResourceKind::Section {
+                let cell = loader.entry(manifest.persistent_cell)?;
+                if cell.kind() != super::uid::ResourceKind::Cell {
                     return Err(Error(format!(
                         "expected persistent Cell {}",
-                        manifest.persistent_section
+                        manifest.persistent_cell
                     )));
                 }
                 EntryRoot::Partitioned(Box::new((entry, cell)))
@@ -288,7 +288,7 @@ impl crate::application::WorldCommand for StartEntry {
                     .assets
                     .manifest_for_scene(entry.uid)
                     .ok_or_else(|| Error("missing startup manifest registration".into()))?;
-                let persistent = manifest.manifest().unwrap().persistent_section;
+                let persistent = manifest.manifest().unwrap().persistent_cell;
                 app.install_streamed_asset(uid, manifest);
                 app.install_streamed_asset(persistent, cell);
                 app.mount_cached_map(uid, Some(config), width, height)

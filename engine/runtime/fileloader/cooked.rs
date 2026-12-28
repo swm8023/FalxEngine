@@ -10,8 +10,7 @@ pub use super::ui_asset::{
 use super::uid::{AssetUid, ResourceKind};
 pub use super::world_format::{
     CELL_ASSET_MAGIC, CellAsset, CellAssetSummary, CellDesc, CellId, DataLayerDef, GroupDesc,
-    LodMetric, SECTION_ASSET_MAGIC, SectionAsset, SectionAssetSummary, SectionBoxDesc, SectionId,
-    SpatialAxes, StreamingBucketConfig, WORLD_MANIFEST_MAGIC, WorldManifest,
+    LodMetric, SpatialAxes, StreamingBucketConfig, WORLD_MANIFEST_MAGIC, WorldManifest,
     WorldPartitionSettings, world_manifest_uid_for_scene,
 };
 use crate::foundation::{
@@ -1782,10 +1781,10 @@ pub(super) fn validate_scene_entities(
 impl SceneAsset {
     pub fn needs_play_partition(&self) -> bool {
         self.world_partition.as_ref().is_some_and(|p| p.enabled)
-            || self.entities.iter().any(|r| {
-                r.components.contains_key("falx.cell_box")
-                    || r.components.contains_key("falx.section_box")
-            })
+            || self
+                .entities
+                .iter()
+                .any(|r| r.components.contains_key("falx.cell_box"))
     }
     pub fn validate(&self) -> Result<()> {
         self.post_process.validate()?;
@@ -1876,7 +1875,7 @@ pub enum CookedAsset {
     Behavior(BehaviorAsset),
     Font(FontAsset),
     WorldManifest(WorldManifest),
-    Section(SectionAsset),
+    Cell(CellAsset),
     /// Versioned files retain the side tables required for structural commit.
     Map(std::sync::Arc<super::world_format::cell_codec::MapEntry>),
     MapCell(
@@ -1913,7 +1912,7 @@ impl CookedAsset {
             Self::Behavior(_) => ResourceKind::Behavior,
             Self::Font(_) => ResourceKind::Font,
             Self::WorldManifest(_) | Self::Map(_) => ResourceKind::WorldManifest,
-            Self::Section(_) | Self::MapCell(..) => ResourceKind::Section,
+            Self::Cell(_) | Self::MapCell(..) => ResourceKind::Cell,
         }
     }
 
@@ -1924,7 +1923,7 @@ impl CookedAsset {
             Self::Material(m) => m.dependencies(),
             Self::UiLayout(u) => u.dependencies(),
             Self::WorldManifest(w) => w.dependencies(),
-            Self::Section(s) => s.dependencies(),
+            Self::Cell(s) => s.dependencies(),
             Self::Map(m) => m.manifest.dependencies(),
             Self::MapCell(c, _) => c.resources.clone(),
             Self::Texture(_)
@@ -1949,7 +1948,7 @@ impl CookedAsset {
             Self::Behavior(s) => s.encode(),
             Self::Font(f) => f.encode(),
             Self::WorldManifest(w) => w.encode(),
-            Self::Section(s) => s.encode(),
+            Self::Cell(s) => s.encode(),
             Self::Map(m) => m.encode(),
             Self::MapCell(c, _) => c.encode(),
         }
@@ -1974,12 +1973,12 @@ impl CookedAsset {
             ResourceKind::WorldManifest if versioned => {
                 Self::Map(maps::MapEntry::decode(bytes)?.into())
             }
-            ResourceKind::Section if versioned => Self::MapCell(
+            ResourceKind::Cell if versioned => Self::MapCell(
                 maps::DecodedCell::decode(bytes)?.into(),
                 maps::digest(bytes),
             ),
             ResourceKind::WorldManifest => Self::WorldManifest(WorldManifest::decode(bytes)?),
-            ResourceKind::Section => Self::Section(SectionAsset::decode(bytes)?),
+            ResourceKind::Cell => Self::Cell(CellAsset::decode(bytes)?),
         })
     }
 
@@ -2003,7 +2002,7 @@ impl CookedAsset {
                 b if b == BEHAVIOR_MAGIC => return Ok(ResourceKind::Behavior),
                 b if b == FONT_MAGIC => return Ok(ResourceKind::Font),
                 b if b == WORLD_MANIFEST_MAGIC => return Ok(ResourceKind::WorldManifest),
-                b if b == SECTION_ASSET_MAGIC => return Ok(ResourceKind::Section),
+                b if b == CELL_ASSET_MAGIC => return Ok(ResourceKind::Cell),
                 _ => {}
             }
         }
@@ -2073,13 +2072,13 @@ mod tests {
                 spatial_axes: SpatialAxes::Xz,
                 buckets: StreamingBucketConfig::default_buckets(),
                 data_layers: vec![],
-                persistent_section: AssetUid::deterministic("test", "sec0"),
-                sections: vec![],
+                persistent_cell: AssetUid::deterministic("test", "cell0"),
+                cells: vec![],
                 groups: vec![],
             }),
-            CookedAsset::Section(SectionAsset {
-                section_id: SectionId::PERSISTENT,
-                name: "Sec0".into(),
+            CookedAsset::Cell(CellAsset {
+                cell_id: CellId::PERSISTENT,
+                name: "Cell0".into(),
                 local_offset: Transform::default(),
                 entities: vec![],
                 asset_summary: vec![],

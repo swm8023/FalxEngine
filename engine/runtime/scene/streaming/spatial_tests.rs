@@ -14,13 +14,13 @@ use std::sync::Arc;
 
 #[test]
 fn sparse_layer_membership_follows_domain_edits_without_crossing_files() {
-    use crate::scene::components::{CellBoxMode, CellBoxSpec, DataLayersSpec};
+    use crate::scene::components::{CellBox, CellBoxMode, DataLayersSpec};
     let (mut w, _, _) = fixture();
     let domain = w
         .ecs
         .spawn((
             CellMembership(CellId(1)),
-            CellBoxSpec {
+            CellBox {
                 data_layers: vec!["shops".into()],
                 load_range: Some(2.),
                 mode: CellBoxMode::Manual,
@@ -74,7 +74,7 @@ fn uid(i: u32) -> AssetUid {
 fn file(i: u32) -> CellAsset {
     CellAsset {
         name: format!("cell-{i}"),
-        section_id: CellId(i),
+        cell_id: CellId(i),
         ..Default::default()
     }
 }
@@ -93,12 +93,12 @@ fn fixture() -> (World, AssetStore, AssetLifecycleManager) {
             name: "shops".into(),
             default_active: true,
         }],
-        persistent_section: uid(0),
-        sections: (1..=1024)
+        persistent_cell: uid(0),
+        cells: (1..=1024)
             .map(|id| {
                 let x = (id - 1) as f32 * 64.;
                 CellDesc {
-                    section_id: CellId(id),
+                    cell_id: CellId(id),
                     label: format!("cell-{id}"),
                     bucket_range: 64.,
                     cell_coord: [0; 3],
@@ -109,7 +109,7 @@ fn fixture() -> (World, AssetStore, AssetLifecycleManager) {
                     always_loaded: false,
                     is_manual: false,
                     data_layers: vec![7],
-                    section_uid: uid(id),
+                    cell_uid: uid(id),
                     entity_count: 0,
                     estimated_gpu_bytes: 0,
                 }
@@ -178,16 +178,16 @@ fn stationary_cells_handle_receipts_without_repeating_distance_queries() {
     let state = w.streaming_state().unwrap();
     assert!(std::ptr::eq(
         &*state.cells()[0].desc,
-        &state.manifest.sections[0]
+        &state.manifest.cells[0]
     ));
     let first = step_world_streaming(&mut w, &store, &mut lifecycle);
-    assert_eq!(first.sections_to_request, [(CellId(1), uid(1))]);
+    assert_eq!(first.cells_to_request, [(CellId(1), uid(1))]);
     assert!(w.streaming_state().unwrap().mount_stats.distance_tests < 24);
     let payload = Arc::new(file(1));
     let old = Arc::downgrade(&payload);
     store.upsert_cell(uid(1), payload);
     let second = step_world_streaming(&mut w, &store, &mut lifecycle);
-    assert_eq!(second.sections_mounted, [CellId(1)]);
+    assert_eq!(second.cells_mounted, [CellId(1)]);
     assert_eq!(w.streaming_state().unwrap().mount_stats.distance_tests, 0);
     step_world_streaming(&mut w, &store, &mut lifecycle);
     let stats = w.streaming_state().unwrap().mount_stats;
@@ -196,18 +196,18 @@ fn stationary_cells_handle_receipts_without_repeating_distance_queries() {
     move_eye(&mut w, 21.);
     assert!(
         step_world_streaming(&mut w, &store, &mut lifecycle)
-            .sections_unmounted
+            .cells_unmounted
             .is_empty()
     );
     move_eye(&mut w, 64. * 1023.);
     let out = step_world_streaming(&mut w, &store, &mut lifecycle);
-    assert_eq!(out.sections_unmounted, [CellId(1)]);
-    assert_eq!(out.sections_to_request, [(CellId(1024), uid(1024))]);
+    assert_eq!(out.cells_unmounted, [CellId(1)]);
+    assert_eq!(out.cells_to_request, [(CellId(1024), uid(1024))]);
     assert!(store.evict_uid(crate::fileloader::uid::ResourceKind::Cell, uid(1)));
     assert!(old.upgrade().is_none());
     w.streaming_state_mut().unwrap().camera_streaming_enabled = false;
     let out = step_world_streaming(&mut w, &store, &mut lifecycle);
-    assert_eq!(out.sections_to_cancel, [(CellId(1024), uid(1024))]);
+    assert_eq!(out.cells_to_cancel, [(CellId(1024), uid(1024))]);
     assert_eq!(lifecycle.stats().active_leases, 0);
 }
 
@@ -220,44 +220,44 @@ fn stationary_scope_changes_revisit_ranges_layers_and_pins() {
     step_world_streaming(&mut w, &store, &mut lifecycle);
     w.streaming_state_mut().unwrap().global_radius_scale = 2.;
     let out = step_world_streaming(&mut w, &store, &mut lifecycle);
-    assert_eq!(out.sections_mounted, [CellId(1)]);
-    assert_eq!(out.sections_to_request, [(CellId(2), uid(2))]);
+    assert_eq!(out.cells_mounted, [CellId(1)]);
+    assert_eq!(out.cells_to_request, [(CellId(2), uid(2))]);
     w.streaming_state_mut()
         .unwrap()
         .set_data_layer("shops", false);
     let out = step_world_streaming(&mut w, &store, &mut lifecycle);
-    assert_eq!(out.sections_unmounted, [CellId(1)]);
-    assert_eq!(out.sections_to_cancel, [(CellId(2), uid(2))]);
+    assert_eq!(out.cells_unmounted, [CellId(1)]);
+    assert_eq!(out.cells_to_cancel, [(CellId(2), uid(2))]);
     w.streaming_state_mut().unwrap().pin_cell(CellId(800));
     assert_eq!(
-        step_world_streaming(&mut w, &store, &mut lifecycle).sections_mounted,
+        step_world_streaming(&mut w, &store, &mut lifecycle).cells_mounted,
         [CellId(800)]
     );
     assert_eq!(w.active_cells().count(), 0);
     w.streaming_state_mut().unwrap().unpin_cell(CellId(800));
     assert_eq!(
-        step_world_streaming(&mut w, &store, &mut lifecycle).sections_unmounted,
+        step_world_streaming(&mut w, &store, &mut lifecycle).cells_unmounted,
         [CellId(800)]
     );
     w.streaming_state_mut()
         .unwrap()
         .set_data_layer("shops", true);
     assert_eq!(
-        step_world_streaming(&mut w, &store, &mut lifecycle).sections_mounted,
+        step_world_streaming(&mut w, &store, &mut lifecycle).cells_mounted,
         [CellId(1)]
     );
     w.streaming_state_mut()
         .unwrap()
-        .force_unload_section(CellId(1));
+        .force_unload_cell(CellId(1));
     assert_eq!(
-        step_world_streaming(&mut w, &store, &mut lifecycle).sections_unmounted,
+        step_world_streaming(&mut w, &store, &mut lifecycle).cells_unmounted,
         [CellId(1)]
     );
     w.streaming_state_mut()
         .unwrap()
         .clear_force_unload(CellId(1));
     assert_eq!(
-        step_world_streaming(&mut w, &store, &mut lifecycle).sections_mounted,
+        step_world_streaming(&mut w, &store, &mut lifecycle).cells_mounted,
         [CellId(1)]
     );
 }
@@ -278,7 +278,7 @@ fn proxy_requests_survive_idle_frames_without_full_cell_traversal() {
             enter_threshold: 5.,
             exit_threshold: 8.,
             total_children: 2,
-            proxy_section: Some(CellId(333)),
+            proxy_cell: Some(CellId(333)),
             data_layers: vec![],
         },
         &Default::default(),
@@ -287,12 +287,12 @@ fn proxy_requests_survive_idle_frames_without_full_cell_traversal() {
     group.wants_proxy_reload = true;
     w.group_residency_mut().unwrap().states.push(group);
     assert_eq!(
-        step_cells(&mut w, &store, &mut lifecycle).sections_to_request,
+        step_cells(&mut w, &store, &mut lifecycle).cells_to_request,
         [(CellId(333), uid(333))]
     );
     store.upsert_cell(uid(333), Arc::new(file(333)));
     assert_eq!(
-        step_cells(&mut w, &store, &mut lifecycle).sections_mounted,
+        step_cells(&mut w, &store, &mut lifecycle).cells_mounted,
         [CellId(333)]
     );
     assert_eq!(w.streaming_state().unwrap().mount_stats.distance_tests, 0);
@@ -307,7 +307,7 @@ fn proxy_requests_survive_idle_frames_without_full_cell_traversal() {
     );
     w.group_residency_mut().unwrap().states[0].wants_proxy_reload = false;
     assert_eq!(
-        step_cells(&mut w, &store, &mut lifecycle).sections_unmounted,
+        step_cells(&mut w, &store, &mut lifecycle).cells_unmounted,
         [CellId(333)]
     );
     assert_eq!(lifecycle.stats().active_leases, 0);
@@ -319,14 +319,14 @@ fn max_scope_and_late_receipts_return_to_empty_idle_work() {
     w.streaming_state_mut().unwrap().camera_streaming_enabled = false;
     w.streaming_state_mut().unwrap().load_all_override = true;
     let first = step_world_streaming(&mut w, &store, &mut lifecycle);
-    assert_eq!(first.sections_to_request.len(), 1024);
+    assert_eq!(first.cells_to_request.len(), 1024);
     assert_eq!(
         w.streaming_state().unwrap().mount_stats.candidate_cells,
         1024
     );
     w.streaming_state_mut().unwrap().load_all_override = false;
     let cancel = step_world_streaming(&mut w, &store, &mut lifecycle);
-    assert_eq!(cancel.sections_to_cancel.len(), 1024);
+    assert_eq!(cancel.cells_to_cancel.len(), 1024);
     assert_eq!(lifecycle.stats().active_leases, 0);
     store.upsert_cell(uid(333), Arc::new(file(333)));
     assert_eq!(

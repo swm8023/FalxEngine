@@ -30,7 +30,7 @@ use falx_runtime::{
     render::{LightingPath, PostProcessSettings},
     scene::{
         LocalTransform, Name, TransformAnimator, Visibility,
-        components::{Behaviors, Hierarchy, SectionBoxMode, SectionBoxSpec, registry},
+        components::{Behaviors, CellBox, CellBoxMode, Hierarchy, registry},
     },
 };
 use scene_change::SceneChange;
@@ -550,10 +550,10 @@ impl Editor {
         }
         levels.sort_by(|a, b| a.path.cmp(&b.path));
         let cells = state
-            .boxes
+            .cells
             .iter()
             .map(|b| StreamingCellSnapshot {
-                cell_id: b.desc.section_id.0,
+                cell_id: b.desc.cell_id.0,
                 label: b.desc.label.clone(),
                 bucket_range: b.desc.bucket_range,
                 always_loaded: b.desc.always_loaded,
@@ -594,7 +594,7 @@ impl Editor {
             .unwrap_or_default();
         StreamingSnapshot {
             mesh_lods,
-            is_partitioned: !state.manifest.persistent_section.is_nil(),
+            is_partitioned: !state.manifest.persistent_cell.is_nil(),
             camera_streaming_enabled: state.camera_streaming_enabled,
             load_all_override: state.load_all_override,
             global_radius_scale: state.global_radius_scale,
@@ -642,13 +642,13 @@ impl Editor {
         &self,
         app: &mut falx_runtime::application::Application,
         world_id: falx_runtime::foundation::WorldId,
-        section_id: u32,
+        cell_id: u32,
         pin: bool,
     ) -> bool {
         app.dispatch(EditStreaming(
             world_id,
             StreamingEdit::PinCell {
-                id: CellId(section_id),
+                id: CellId(cell_id),
                 pin,
             },
         ))
@@ -658,11 +658,11 @@ impl Editor {
         &self,
         app: &mut falx_runtime::application::Application,
         world_id: falx_runtime::foundation::WorldId,
-        section_id: u32,
+        cell_id: u32,
     ) -> bool {
         app.dispatch(EditStreaming(
             world_id,
-            StreamingEdit::UnloadCell(CellId(section_id)),
+            StreamingEdit::UnloadCell(CellId(cell_id)),
         ))
     }
 
@@ -1238,15 +1238,15 @@ impl Editor {
                         flicker: 0.,
                     });
                 }
-                "persistent_section" => {
-                    entity.name = "Persistent".into();
+                "persistent_cell" => {
+                    entity.name = "Persistent Cell".into();
                     entity.position = [0.0; 3];
                 }
-                "streaming_section" => {
-                    entity.name = "Streaming".into();
+                "streaming_cell" => {
+                    entity.name = "Streaming Cell".into();
                     entity.position = [0.0; 3];
                 }
-                "cell_box" | "section_box" => {
+                "cell_box" => {
                     entity.name = format!("CellBox {id}");
                     entity.position = [0.0; 3];
                 }
@@ -1259,16 +1259,16 @@ impl Editor {
 
             let mut row = entity.create(0);
             match kind {
-                "persistent_section" => row.put(SectionBoxSpec {
-                    mode: SectionBoxMode::Persistent,
+                "persistent_cell" => row.put(CellBox {
+                    mode: CellBoxMode::Persistent,
                     ..Default::default()
                 }),
-                "streaming_section" => row.put(SectionBoxSpec {
-                    mode: SectionBoxMode::AutoPartition,
+                "streaming_cell" => row.put(CellBox {
+                    mode: CellBoxMode::AutoPartition,
                     ..Default::default()
                 }),
-                "cell_box" | "section_box" => row.put(SectionBoxSpec {
-                    mode: SectionBoxMode::Manual,
+                "cell_box" => row.put(CellBox {
+                    mode: CellBoxMode::Manual,
                     ..Default::default()
                 }),
                 _ => {}
@@ -3465,12 +3465,12 @@ mod tests {
         use falx_runtime::foundation::WorldId;
         use falx_runtime::gameplay::{PlayConfig, WORLD_PLAY};
         use falx_runtime::scene::components::{
-            LevelRefSpec, LodLevelSpec, LodSpec, SectionBoxMode, SectionBoxSpec,
+            CellBox, CellBoxMode, LevelRefSpec, LodLevelSpec, LodSpec,
         };
 
         let mut editor = Editor::new(DirectoryProject::new("StreamEditTest"));
-        let pers_id = editor.add_entity("persistent_section", None, None).unwrap();
-        let stream_id = editor.add_entity("streaming_section", None, None).unwrap();
+        let pers_id = editor.add_entity("persistent_cell", None, None).unwrap();
+        let stream_id = editor.add_entity("streaming_cell", None, None).unwrap();
         let manual_id = editor.add_entity("cell_box", None, None).unwrap();
         {
             let sc = editor.project.active_scene_toml().unwrap();
@@ -3479,33 +3479,33 @@ mod tests {
                     .iter()
                     .find(|e| e.id == pers_id)
                     .unwrap()
-                    .read::<SectionBoxSpec>()
+                    .read::<CellBox>()
                     .unwrap()
                     .unwrap()
                     .mode,
-                SectionBoxMode::Persistent
+                CellBoxMode::Persistent
             );
             assert_eq!(
                 sc.entities
                     .iter()
                     .find(|e| e.id == stream_id)
                     .unwrap()
-                    .read::<SectionBoxSpec>()
+                    .read::<CellBox>()
                     .unwrap()
                     .unwrap()
                     .mode,
-                SectionBoxMode::AutoPartition
+                CellBoxMode::AutoPartition
             );
             assert_eq!(
                 sc.entities
                     .iter()
                     .find(|e| e.id == manual_id)
                     .unwrap()
-                    .read::<SectionBoxSpec>()
+                    .read::<CellBox>()
                     .unwrap()
                     .unwrap()
                     .mode,
-                SectionBoxMode::Manual
+                CellBoxMode::Manual
             );
         }
 

@@ -429,7 +429,7 @@ fn resident(steps: &[Step], trace: &[Files], indexed: bool, small: bool) {
         .unwrap()
         .cells()
         .iter()
-        .map(|c| c.desc.section_uid)
+        .map(|c| c.desc.cell_uid)
         .collect();
     cells.sort_by_key(|u| (u.0[0], u32::from_le_bytes(u.0[1..5].try_into().unwrap())));
     assert_eq!(cells.len(), N + D);
@@ -456,16 +456,16 @@ fn resident(steps: &[Step], trace: &[Files], indexed: bool, small: bool) {
         }
         assert!(matches!(u.0[0], DETAIL | PROXIES));
         let t = Instant::now();
-        let CookedAsset::Section(cell) = city::read(u) else {
+        let CookedAsset::Cell(cell) = city::read(u) else {
             panic!()
         };
         generated += t.elapsed();
-        r.app.assets.upsert_section(u, std::sync::Arc::new(cell));
+        r.app.assets.upsert_cell(u, std::sync::Arc::new(cell));
     }
     let installed = load.elapsed();
     let commit = step_cells(w, &r.app.assets, &mut r.app.lifecycle);
     assert_eq!(
-        commit.sections_mounted.len(),
+        commit.cells_mounted.len(),
         D + required.iter().filter(|&&x| x).count()
     );
     let mounted = load.elapsed();

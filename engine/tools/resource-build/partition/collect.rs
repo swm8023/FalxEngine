@@ -6,8 +6,8 @@ use falx_runtime::{
     foundation::{Error, Result, Transform},
     residency::AssetLoadMode,
     scene::components::{
-        DataLayersSpec, DisplayName, Hierarchy, LevelRefSpec, LoadModeSpec, LodSpec, Pose,
-        SectionBoxMode, SectionBoxSpec, Visible,
+        CellBox, CellBoxMode, DataLayersSpec, DisplayName, Hierarchy, LevelRefSpec, LoadModeSpec,
+        LodSpec, Pose, Visible,
     },
 };
 use std::collections::{BTreeSet, HashMap};
@@ -100,7 +100,7 @@ fn has_payload_components(rec: &Record) -> bool {
                 | Hierarchy::KEY
                 | Pose::KEY
                 | Visible::KEY
-                | SectionBoxSpec::KEY
+                | CellBox::KEY
                 | DataLayersSpec::KEY
                 | LoadModeSpec::KEY
         )
@@ -115,7 +115,7 @@ fn subtree_has_boundary_marker(
     if let Some(kids) = children.get(&Some(id)) {
         for &k in kids {
             if let Some(rec) = by_id.get(&k)
-                && rec.components.contains_key(SectionBoxSpec::KEY)
+                && rec.components.contains_key(CellBox::KEY)
             {
                 return true;
             }
@@ -246,7 +246,7 @@ impl CollectContext {
         }
 
         // Explicit CellBox domain.
-        if let Some(sb) = rec.read::<SectionBoxSpec>()? {
+        if let Some(sb) = rec.read::<CellBox>()? {
             sb.validate()?;
             for name in &sb.data_layers {
                 if !name.trim().is_empty() {
@@ -254,11 +254,11 @@ impl CollectContext {
                 }
             }
             let child_domain = match sb.mode {
-                SectionBoxMode::Persistent => PartitionDomain::Persistent,
-                SectionBoxMode::AutoPartition => PartitionDomain::AutoPartition {
+                CellBoxMode::Persistent => PartitionDomain::Persistent,
+                CellBoxMode::AutoPartition => PartitionDomain::AutoPartition {
                     always_loaded: sb.always_loaded,
                 },
-                SectionBoxMode::Manual => {
+                CellBoxMode::Manual => {
                     let box_id = node_id;
                     let label = rec
                         .read::<DisplayName>()?
@@ -281,7 +281,7 @@ impl CollectContext {
 
             if has_payload_components(rec) {
                 let mut single = rec.clone();
-                single.components.remove(SectionBoxSpec::KEY);
+                single.components.remove(CellBox::KEY);
                 let mut h = single.require::<Hierarchy>()?;
                 h.parent = None;
                 single.put(h);

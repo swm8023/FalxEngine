@@ -30,7 +30,7 @@
 #### B1 本地证据
 
 - 基线 `0a08b21b56af832247b82d769451538a06789e59`，B1 已在切换前使用 `E:/_Code/FalxEngine-KS/target/` 验证（仅历史记录）。先运行 `cargo test --release --locked -p falx-runtime --lib two_cells_defaults_override_and_retirement` 确认缺失规则接口，接入后专项通过。再跑 `cargo test --release --locked -p falx-runtime --lib -- --nocapture`，364 通过，0 失败。
-- 真实独立 World Schedule 使用两个 SectionMembership、两套四档不同几何、三个实体。重复挂载不增持，移除一个成员标记模拟游离。30/80/160/300 米、倍率 1/2 时 120 米目标 2/1，300 米仍有目标，下一浮点值退出。两模型初始共用 1 槽 3 引用，稳定后改一个实例只选 1 行。改默认跳过覆盖者，撤销不复活旧回执。无效更新保留旧值。卸载后异步持有剩 1，释放后复用原槽并换代，迟到持有和重复释放被拒。
+- 真实独立 World Schedule 使用两个 CellMembership、两套四档不同几何、三个实体。重复挂载不增持，移除一个成员标记模拟游离。30/80/160/300 米、倍率 1/2 时 120 米目标 2/1，300 米仍有目标，下一浮点值退出。两模型初始共用 1 槽 3 引用，稳定后改一个实例只选 1 行。改默认跳过覆盖者，撤销不复活旧回执。无效更新保留旧值。卸载后异步持有剩 1，释放后复用原槽并换代，迟到持有和重复释放被拒。
 - Windows x64 运行 `rule_layout` 得到字节数。EffectiveLod 16（含 slot + generation 共 8），Band 12，LodRule 24，Slot 40，表头 240，User 32，Source 72，RuleReceipt 32，RuleEdit 48。四档共享连续数据 48 B 加 Arc 计数，额外有查重表、按实体的 User 表、按模型的成员集合、延迟持有表、空槽及命令队列的容量与哈希桶开销，未测分配器实际占用。兼容 Lod 88、LodCutNode 136、此步 LodWindow 12。保留原组件和实际档位写入路径，未做 A/C 格式迁移。
 - 接入时初始化 `LodRuleTable`，将 `rules::apply_lod_rules` 排在挂卸之后、`select_lod` 之前。按共享默认身份分配 World 局部 source，Cell 本地序号先映射，按实体排队 Mount。独立入口已接，应用帧 `application/world_frame.rs` 和 `scene/scene.rs` 的默认装配仍用旧路径。真实 Cook 解码、跨文件重映射、编辑归回和 E 的异步回执联测由集成接续。仅修改本计划与 lod_cut 自有代码，保留原 Lod 源结构。
 

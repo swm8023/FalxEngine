@@ -182,11 +182,11 @@ fn corner(local: u32) -> (f32, f32) {
 
 fn manifest(level: u32) -> WorldManifest {
     assert!(level < LEVELS);
-    let sections = (0..PER_LEVEL)
+    let cells = (0..PER_LEVEL)
         .map(|local| {
             let (x, z) = corner(local);
             CellDesc {
-                section_id: CellId(local + 1),
+                cell_id: CellId(local + 1),
                 label: format!("block-{local}"),
                 bucket_range: 64.,
                 cell_coord: [(local % SIDE) as i32 - 4, 0, (local / SIDE) as i32 - 4],
@@ -197,7 +197,7 @@ fn manifest(level: u32) -> WorldManifest {
                 always_loaded: false,
                 is_manual: false,
                 data_layers: vec![],
-                section_uid: uid(CELL, level * PER_LEVEL + local),
+                cell_uid: uid(CELL, level * PER_LEVEL + local),
                 entity_count: MODELS,
                 estimated_gpu_bytes: 0,
             }
@@ -211,8 +211,8 @@ fn manifest(level: u32) -> WorldManifest {
         spatial_axes: SpatialAxes::Xz,
         buckets: StreamingBucketConfig::default_buckets(),
         data_layers: vec![],
-        persistent_section: uid(PERSISTENT, level),
-        sections,
+        persistent_cell: uid(PERSISTENT, level),
+        cells,
         groups: vec![],
     }
 }
@@ -276,7 +276,7 @@ fn block(index: u32) -> CellAsset {
         })
         .collect();
     CellAsset {
-        section_id: CellId(local + 1),
+        cell_id: CellId(local + 1),
         name: format!("block-{index}"),
         entities,
         ..Default::default()
@@ -324,12 +324,12 @@ pub fn read(id: AssetUid) -> CookedAsset {
     let n = u32::from_le_bytes(id.0[1..5].try_into().unwrap());
     match id.0[0] {
         MANIFEST => CookedAsset::WorldManifest(manifest(n)),
-        PERSISTENT => CookedAsset::Section(CellAsset {
-            section_id: CellId(0),
+        PERSISTENT => CookedAsset::Cell(CellAsset {
+            cell_id: CellId(0),
             name: format!("district-{n}"),
             ..Default::default()
         }),
-        CELL => CookedAsset::Section(block(n)),
+        CELL => CookedAsset::Cell(block(n)),
         MESH => CookedAsset::Mesh(building(n)),
         MATERIAL => CookedAsset::Material(ResolvedMaterialV2::default_standard_lit()),
         tag => metro::read(tag, n),

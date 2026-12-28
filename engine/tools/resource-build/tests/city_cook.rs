@@ -18,7 +18,7 @@ use falx_runtime::{
         uid::AssetUid,
         world_format::cell_codec::{MAP_VERSION, Purpose, digest},
     },
-    scene::components::{DisplayName, Hierarchy, Pose, SectionBoxMode, SectionBoxSpec},
+    scene::components::{CellBox, CellBoxMode, DisplayName, Hierarchy, Pose},
 };
 use std::{
     collections::BTreeSet,
@@ -31,12 +31,12 @@ fn source(level: u32) -> Document {
     let manifest = metro::district(level);
     let mut doc = Document::new("scene", manifest.world_uid, manifest.name);
     let mut root = metro::proxy_page(level, true).entities.pop().unwrap();
-    root.put(SectionBoxSpec {
-        mode: SectionBoxMode::Persistent,
+    root.put(CellBox {
+        mode: CellBoxMode::Persistent,
         ..Default::default()
     });
     doc.entities.push(root);
-    for (i, desc) in manifest.sections.into_iter().enumerate() {
+    for (i, desc) in manifest.cells.into_iter().enumerate() {
         let id = 100 + i as u32;
         let mut marker = Record::new(id);
         marker.put(DisplayName { value: desc.label });
@@ -49,15 +49,15 @@ fn source(level: u32) -> Document {
             rotation: [0.; 3],
             scale: [1.; 3],
         });
-        marker.put(SectionBoxSpec {
-            mode: SectionBoxMode::Manual,
+        marker.put(CellBox {
+            mode: CellBoxMode::Manual,
             load_range: Some(desc.load_range),
             unload_range: Some(desc.unload_range),
             bounds_override: Some((desc.aabb_min, desc.aabb_max)),
             ..Default::default()
         });
         doc.entities.push(marker);
-        let cell = if desc.section_id == metro::PROXY_CELL {
+        let cell = if desc.cell_id == metro::PROXY_CELL {
             metro::proxy_page(level, false)
         } else {
             metro::detail(level * 64 + i as u32)
@@ -134,7 +134,7 @@ fn city_cook() {
         assert_eq!(inputs.len(), 1 + 64 + 64 * 384);
         rows += inputs.len();
         if level == 0 {
-            for s in &map.entry.manifest.sections {
+            for s in &map.entry.manifest.cells {
                 if s.entity_count == 64 || s.label == "block-0" {
                     println!(
                         "{} load={} unload={} count={}",
@@ -186,16 +186,16 @@ fn city_verify() {
         let entry = MapEntry::decode(&read(id)).unwrap();
         assert_eq!(entry.manifest.world_uid, expected.world_uid);
         assert_eq!(entry.manifest.groups.len(), 65);
-        assert_eq!(entry.manifest.sections.len(), 65);
+        assert_eq!(entry.manifest.cells.len(), 65);
         let hierarchy = entry.decode_hierarchy(&read(entry.hierarchy_uid)).unwrap();
         let mut rows = 0;
-        let root = entry.manifest.persistent_section;
+        let root = entry.manifest.persistent_cell;
         let skyline = read(root);
         for uid in entry
             .manifest
-            .sections
+            .cells
             .iter()
-            .map(|s| s.section_uid)
+            .map(|s| s.cell_uid)
             .chain([root])
         {
             let bytes = read(uid);

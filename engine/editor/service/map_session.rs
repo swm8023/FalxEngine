@@ -155,7 +155,7 @@ impl MapSession {
     // single-unit project in the compatibility editor.
     pub fn single_unit_pending(&self) -> bool {
         self.directories.is_empty() && self.pending.values().any(|p| {
-            matches!(&p.read, Read::Persistent(dir) if dir.entry.manifest.sections.is_empty()
+            matches!(&p.read, Read::Persistent(dir) if dir.entry.manifest.cells.is_empty()
                 && dir.entry.manifest.groups.is_empty() && dir.entry.manifest.data_layers.is_empty())
         })
     }
@@ -220,10 +220,10 @@ impl MapSession {
         });
         self.queue.retain(|r| self.pending.contains_key(&r.ticket));
         self.cells.retain(|_, (owner, _)| *owner != map);
-        let persistent = entry.manifest.persistent_section;
+        let persistent = entry.manifest.persistent_cell;
         self.cells.insert(persistent, (map, persistent));
-        for d in &entry.manifest.sections {
-            self.cells.insert(d.section_uid, (map, d.section_uid));
+        for d in &entry.manifest.cells {
+            self.cells.insert(d.cell_uid, (map, d.cell_uid));
         }
         self.directories.insert(map, dir);
         self.base.revision.clone_from(&reply.revision);
@@ -302,7 +302,7 @@ impl MapSession {
                 }
                 Ok(true)
             }
-            ResourceKind::Section => {
+            ResourceKind::Cell => {
                 let Some(&(map, wire)) = self.cells.get(&uid) else {
                     return Ok(false);
                 };
@@ -402,7 +402,7 @@ impl MapSession {
                     if uid != entry.hierarchy_uid
                         && (old.entry.hashes.get(&uid) != Some(hash)
                             || !app.assets.is_resident(ResourceKind::Cell, uid))
-                        && (uid == entry.manifest.persistent_section
+                        && (uid == entry.manifest.persistent_cell
                             || app.assets.is_resident(ResourceKind::Cell, uid)
                             || self
                                 .pending
@@ -452,7 +452,7 @@ impl MapSession {
                 )?;
                 let path = format!(
                     "/api/project/map/{version}/{}",
-                    entry.manifest.persistent_section
+                    entry.manifest.persistent_cell
                 );
                 self.enqueue(
                     map,
@@ -468,10 +468,10 @@ impl MapSession {
             Read::Persistent(dir) => {
                 let cell = dir
                     .entry
-                    .decode_cell(dir.entry.manifest.persistent_section, bytes)?;
+                    .decode_cell(dir.entry.manifest.persistent_cell, bytes)?;
                 let entry = self.alias(falx_build::partition::world_manifest_uid_for_scene(map));
                 let runtime = self.runtime_entry(&dir.entry);
-                let persistent = runtime.manifest.persistent_section;
+                let persistent = runtime.manifest.persistent_cell;
                 app.install_streamed_asset(entry, CookedAsset::Map(runtime));
                 self.install(app, persistent, cell, &dir.entry);
                 if map == self.base.map && self.directories.is_empty() {
@@ -497,11 +497,11 @@ impl MapSession {
                         self.queue.clear();
                     }
                 }
-                let persistent = dir.entry.manifest.persistent_section;
+                let persistent = dir.entry.manifest.persistent_cell;
                 self.cells.insert(self.alias(persistent), (map, persistent));
-                for desc in &dir.entry.manifest.sections {
+                for desc in &dir.entry.manifest.cells {
                     self.cells
-                        .insert(self.alias(desc.section_uid), (map, desc.section_uid));
+                        .insert(self.alias(desc.cell_uid), (map, desc.cell_uid));
                 }
                 self.instance = app.worlds.get(&id).map(|w| w.instance_id);
                 self.directories.insert(map, dir);
@@ -527,9 +527,9 @@ impl MapSession {
             *id = self.alias(*id);
             entry.hashes.insert(*id, hash);
         };
-        rekey(&mut entry.manifest.persistent_section);
-        for d in &mut entry.manifest.sections {
-            rekey(&mut d.section_uid)
+        rekey(&mut entry.manifest.persistent_cell);
+        for d in &mut entry.manifest.cells {
+            rekey(&mut d.cell_uid)
         }
         Arc::new(entry)
     }
@@ -571,7 +571,7 @@ impl MapSession {
             }
         }
         for uid in std::mem::take(&mut self.installed) {
-            app.dispatch(AssetCommand::Remove(uid, ResourceKind::Section));
+            app.dispatch(AssetCommand::Remove(uid, ResourceKind::Cell));
         }
         if let Some(pie) = self.previous_pie.take() {
             app.set_pie_embedded(pie);

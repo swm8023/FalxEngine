@@ -242,6 +242,7 @@ fn release_map(
     })?;
     let version = digest(&serde_json::to_vec(&(
         MAP_VERSION,
+        falx_build::partition::CELL_UID_NAMESPACE,
         COOKER_VERSION,
         platform,
         settings,
@@ -324,7 +325,7 @@ fn release_map_includes_delayed_geometry_without_description_objects() {
         assert_eq!(entry.purpose, Purpose::Release);
         assert!(map.dependencies.contains(&near) && map.dependencies.contains(&far));
         assert_eq!(map.cells.len(), 1);
-        let cell = entry.manifest.persistent_section;
+        let cell = entry.manifest.persistent_cell;
         let decoded = entry.decode_cell(cell, &map.cells[&cell]).unwrap();
         assert_eq!(decoded.models[0].definition.levels[1].geometry, far);
         assert_eq!(decoded.rules[0].thresholds, [30., 300.]);

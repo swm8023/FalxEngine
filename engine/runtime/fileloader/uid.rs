@@ -282,15 +282,10 @@ pub enum ResourceKind {
     Behavior = 9,
     Font = 10,
     WorldManifest = 11,
-    #[serde(alias = "Section")]
     Cell = 12,
 }
 
 impl ResourceKind {
-    /// Legacy Rust spelling. Wire kind 12 remains stable.
-    #[allow(non_upper_case_globals)]
-    pub const Section: Self = Self::Cell;
-
     pub fn from_u32(v: u32) -> Result<Self> {
         match v {
             1 => Ok(Self::Scene),
@@ -444,8 +439,8 @@ mod tests {
             ResourceKind::WorldManifest
         );
         assert_eq!(
-            ResourceKind::from_u32(ResourceKind::Section as u32).unwrap(),
-            ResourceKind::Section
+            ResourceKind::from_u32(ResourceKind::Cell as u32).unwrap(),
+            ResourceKind::Cell
         );
         assert!(builtin_uids::is_builtin(builtin_uids::cube_mesh()));
         assert!(builtin_uids::is_builtin(builtin_uids::default_material()));

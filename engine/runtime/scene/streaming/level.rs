@@ -3,8 +3,8 @@
 //! reads are shared by UID, but each placement gets its own hierarchy and holds.
 #[path = "detached.rs"]
 mod detached;
+use super::cell_box::{CellRuntime, collect_streaming_sources};
 use super::cell_install::CellFile;
-use super::section_box::{CellRuntime, collect_streaming_sources};
 use super::{
     CellMembership, GroupResidencyState, LevelActivity, PRIORITY_CRITICAL, WorldStreamingState,
 };
@@ -24,7 +24,7 @@ use crate::{
     residency::{AssetLease, AssetLifecycleManager, AssetLoadMode, AssetResidencyState},
     scene::{
         AssetStore, FilePlacement, LocalTransform, Name, Parent, World, WorldTransform,
-        components::{CellBoxSpec, DataLayersSpec, LevelSpec, LodSpec},
+        components::{CellBox, DataLayersSpec, LevelSpec, LodSpec},
         hierarchy,
     },
 };
@@ -263,10 +263,10 @@ impl World {
         let Some(state) = self.streaming_state() else {
             return false;
         };
-        let Some(&index) = state.section_to_box_index.get(&id) else {
+        let Some(&index) = state.cell_index.get(&id) else {
             return false;
         };
-        let Some(lease) = state.boxes[index].section_lease else {
+        let Some(lease) = state.cells[index].cell_lease else {
             return false;
         };
         lifecycle.retry_failed(lease.uid, lease.kind);
@@ -370,7 +370,7 @@ impl World {
                     id.is_persistent()
                         || self
                             .streaming_state()
-                            .is_some_and(|s| s.section_to_box_index.contains_key(&id))
+                            .is_some_and(|s| s.cell_index.contains_key(&id))
                         || self
                             .ecs
                             .resource::<MountedFiles>()
@@ -434,7 +434,7 @@ impl World {
             };
             if !self
                 .streaming_state()
-                .is_some_and(|s| s.section_to_box_index.contains_key(&id))
+                .is_some_and(|s| s.cell_index.contains_key(&id))
             {
                 return id;
             }
@@ -464,7 +464,7 @@ impl World {
         let Some(state) = self.streaming_state() else {
             return;
         };
-        let cell = state.manifest.persistent_section;
+        let cell = state.manifest.persistent_cell;
         let Some(entry) = store.map_key(cell) else {
             return;
         };
@@ -545,7 +545,7 @@ impl World {
                 let Some(b) = state.remove_control(id) else {
                     continue;
                 };
-                if let Some(lease) = b.section_lease
+                if let Some(lease) = b.cell_lease
                     && let Some(mgr) = lifecycle.as_deref_mut()
                 {
                     mgr.release_lease(lease);
@@ -615,11 +615,7 @@ impl World {
                 .get(&id)
                 .and_then(|c| c.placement)
                 .or_else(|| {
-                    state.and_then(|s| {
-                        s.section_to_box_index
-                            .get(&id)
-                            .and_then(|&i| s.boxes[i].placement)
-                    })
+                    state.and_then(|s| s.cell_index.get(&id).and_then(|&i| s.cells[i].placement))
                 });
             if let Some(e) = owner
                 && holds.placements.insert(e)
@@ -638,7 +634,6 @@ impl World {
                     "falx.level",
                     "falx.level_ref",
                     "falx.cell_box",
-                    "falx.section_box",
                     "falx.data_layers",
                     "falx.lod",
                 ]
@@ -658,8 +653,8 @@ impl World {
             spatial_axes: settings.spatial_axes,
             buckets: settings.buckets,
             data_layers: settings.data_layers,
-            persistent_section: AssetUid::NIL,
-            sections: Vec::new(),
+            persistent_cell: AssetUid::NIL,
+            cells: Vec::new(),
             groups: Vec::new(),
         });
         self.register_source_layers(scene);
@@ -699,7 +694,7 @@ impl World {
                 .into_iter()
                 .flat_map(|dl| dl.layers)
                 .chain(
-                    row.read::<CellBoxSpec>()
+                    row.read::<CellBox>()
                         .ok()
                         .flatten()
                         .into_iter()
@@ -727,7 +722,7 @@ impl World {
             return;
         };
         let controls: Vec<_> = state
-            .boxes
+            .cells
             .iter()
             .enumerate()
             .skip(start)
@@ -755,9 +750,9 @@ impl World {
                     }),
                     lod,
                     Cell {
-                        id: desc.section_id,
+                        id: desc.cell_id,
                         local_id: b.local_id,
-                        asset: desc.section_uid,
+                        asset: desc.cell_uid,
                         placement: b.placement,
                     },
                 ))
@@ -771,7 +766,7 @@ impl World {
             } else {
                 self.ecs.spawn((name, transform, lod, cell)).id()
             };
-            self.ecs.resource_mut::<WorldStreamingState>().boxes[i].control = Some(entity);
+            self.ecs.resource_mut::<WorldStreamingState>().cells[i].control = Some(entity);
         }
     }
 
@@ -781,15 +776,7 @@ impl World {
         store: &AssetStore,
         target: TargetId,
     ) -> Result<Vec<Entity>> {
-        self.mount_cell_as(cell.section_id, cell, None, store, target)
-    }
-
-    pub fn unmount_cell(
-        &mut self,
-        id: CellId,
-        lifecycle: Option<&mut AssetLifecycleManager>,
-    ) -> Vec<Entity> {
-        self.unmount_section(id, lifecycle)
+        self.mount_cell_as(cell.cell_id, cell, None, store, target)
     }
 
     /// Reuse validation only while the exact immutable decoded allocation is
@@ -808,8 +795,8 @@ impl World {
         };
         let entities = self.mount_cell_as(id, cell, None, store, target)?;
         let mut state = self.ecs.resource_mut::<WorldStreamingState>();
-        let index = state.section_to_box_index[&id];
-        state.boxes[index].validated = Arc::downgrade(cell);
+        let index = state.cell_index[&id];
+        state.cells[index].validated = Arc::downgrade(cell);
         Ok(entities)
     }
 
@@ -823,10 +810,10 @@ impl World {
     ) -> Result<Vec<Entity>> {
         let (owner, active) = if let Some(b) = self
             .streaming_state()
-            .and_then(|s| s.section_to_box_index.get(&id).map(|&i| &s.boxes[i]))
+            .and_then(|s| s.cell_index.get(&id).map(|&i| &s.cells[i]))
         {
             ensure(
-                cell.section_id == b.local_id,
+                cell.cell_id == b.local_id,
                 "Cell file does not match its control Entity",
             )?;
             (b.placement, b.active)
@@ -868,9 +855,9 @@ impl World {
                 .collect());
         }
         let validated = self.streaming_state().is_some_and(|s| {
-            s.section_to_box_index
+            s.cell_index
                 .get(&id)
-                .is_some_and(|&i| std::ptr::eq(s.boxes[i].validated.as_ptr(), cell))
+                .is_some_and(|&i| std::ptr::eq(s.cells[i].validated.as_ptr(), cell))
         });
         // The placement predates this validated file-local tree. Attaching
         // each freshly spawned root to it cannot introduce a parent cycle.
@@ -892,7 +879,7 @@ impl World {
         let include = |row: &&crate::fileloader::ecs_asset::Record| {
             skip.as_ref().is_none_or(|ids| !ids.contains(&row.id))
         };
-        let (spawned, _, _) = self.spawn_section_records(
+        let (spawned, _, _) = self.spawn_cell_records(
             FilePlacement {
                 id,
                 owner,
@@ -926,7 +913,7 @@ impl World {
             ActiveCell {
                 instance,
                 id,
-                local_id: cell.section_id,
+                local_id: cell.cell_id,
                 placement: owner,
                 source_id_to_entity: map,
                 active,
@@ -976,23 +963,23 @@ impl World {
             manifest.world_uid == p.scene,
             "Level manifest belongs to a different scene",
         )?;
-        for desc in &manifest.sections {
-            p.cells.insert(desc.section_id, self.take_cell_id());
+        for desc in &manifest.cells {
+            p.cells.insert(desc.cell_id, self.take_cell_id());
         }
         let (layers, active, start) = {
             let mut state = self.ecs.resource_mut::<WorldStreamingState>();
             let layers = state.add_layers(&manifest.data_layers);
-            let start = state.boxes.len();
-            state.boxes.reserve(manifest.sections.len());
-            state.section_to_box_index.reserve(manifest.sections.len());
-            for (row, source) in manifest.sections.iter().enumerate() {
-                let id = p.cells[&source.section_id];
+            let start = state.cells.len();
+            state.cells.reserve(manifest.cells.len());
+            state.cell_index.reserve(manifest.cells.len());
+            for (row, source) in manifest.cells.iter().enumerate() {
+                let id = p.cells[&source.cell_id];
                 let remapped = (!source.data_layers.is_empty())
                     .then(|| remap_layers(&source.data_layers, &layers).into_boxed_slice());
                 let cell = CellRuntime::new(manifest, row, id, Some(anchor), remapped);
-                let i = state.boxes.len();
-                state.section_to_box_index.insert(cell.desc.section_id, i);
-                state.boxes.push(cell);
+                let i = state.cells.len();
+                state.cell_index.insert(cell.desc.cell_id, i);
+                state.cells.push(cell);
             }
             state.add_partition(Some(anchor), start);
             (layers, state.active_data_layers.clone(), start)
@@ -1025,7 +1012,7 @@ impl World {
             let mut group = GroupResidencyState::from_desc(desc, active);
             group.group_id = ids[&desc.group_id];
             group.parent_group_id = desc.parent_group_id.and_then(|id| ids.get(&id).copied());
-            group.proxy_section = desc.proxy_section.and_then(|id| p.cells.get(&id).copied());
+            group.proxy_cell = desc.proxy_cell.and_then(|id| p.cells.get(&id).copied());
             if let Some(layers) = layers {
                 group.data_layer_ids = remap_layers(&desc.data_layers, layers);
             }
@@ -1139,7 +1126,7 @@ fn layer_gate(world: &World, anchor: Entity, level: &LevelSpec) -> bool {
             .chain(
                 world
                     .ecs
-                    .get::<CellBoxSpec>(e)
+                    .get::<CellBox>(e)
                     .into_iter()
                     .flat_map(|b| &b.data_layers),
             )
@@ -1214,7 +1201,7 @@ struct LevelDecision {
 struct LevelWork {
     query: Option<crate::ecs::query::QueryState<Entity, With<LevelSpec>>>,
     anchors: Vec<Entity>,
-    inputs: super::section_box::SourceList,
+    inputs: super::cell_box::SourceList,
     scale: f32,
     bounds: HashMap<Entity, LevelBounds>,
     tree: super::spatial::SpatialIndex<Entity>,
@@ -1318,7 +1305,7 @@ fn mount_placement(
         )?;
         if placement
             .persistent
-            .is_some_and(|lease| lease.uid != manifest.persistent_section)
+            .is_some_and(|lease| lease.uid != manifest.persistent_cell)
             && let Some(lease) = placement.persistent.take()
         {
             lifecycle.release_lease(lease);
@@ -1326,7 +1313,7 @@ fn mount_placement(
         }
         let lease = placement.persistent.get_or_insert_with(|| {
             lifecycle.acquire_cpu_lease(
-                manifest.persistent_section,
+                manifest.persistent_cell,
                 ResourceKind::Cell,
                 PRIORITY_CRITICAL,
                 false,
@@ -1336,7 +1323,7 @@ fn mount_placement(
             return Ok(());
         };
         ensure(
-            cell.section_id.is_persistent(),
+            cell.cell_id.is_persistent(),
             "Level entry must reference Cell 0",
         )?;
         (rev, cell, Some(manifest))
@@ -1356,7 +1343,7 @@ fn mount_placement(
         (
             rev,
             CellFile::Legacy(Arc::new(CellAsset {
-                section_id: CellId::PERSISTENT,
+                cell_id: CellId::PERSISTENT,
                 name: source.name.clone(),
                 entities: source.entities.clone(),
                 ..Default::default()
@@ -1440,7 +1427,7 @@ pub(crate) fn evaluate_levels(world: &mut World) {
                         !id.is_persistent()
                             && world
                                 .streaming_state()
-                                .is_none_or(|s| !s.section_to_box_index.contains_key(&id))
+                                .is_none_or(|s| !s.cell_index.contains_key(&id))
                             && !world
                                 .ecs
                                 .resource::<MountedFiles>()

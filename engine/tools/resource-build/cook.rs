@@ -559,11 +559,11 @@ impl<'a> DiskCooker<'a> {
                     cooked_map.insert(asset_uid, asset);
                     Ok(())
                 };
-                let persistent_uid = part.manifest.persistent_section;
+                let persistent_uid = part.manifest.persistent_cell;
                 persist(part.manifest_uid, CookedAsset::WorldManifest(part.manifest))?;
-                persist(persistent_uid, CookedAsset::Section(part.persistent_section))?;
-                for (sec_uid, sec) in part.sections {
-                    persist(sec_uid, CookedAsset::Section(sec))?;
+                persist(persistent_uid, CookedAsset::Cell(part.persistent_cell))?;
+                for (cell_uid, cell) in part.cells {
+                    persist(cell_uid, CookedAsset::Cell(cell))?;
                 }
             }
             cooked_map.insert(uid, cooked);
@@ -582,7 +582,7 @@ fn validate_dual_state_lightmaps(assets: &BTreeMap<AssetUid, CookedAsset>) -> Re
     for asset in assets.values() {
         let rows = match asset {
             CookedAsset::Scene(scene) => &scene.entities,
-            CookedAsset::Section(section) => &section.entities,
+            CookedAsset::Cell(cell) => &cell.entities,
             _ => continue,
         };
         for row in rows {
@@ -801,11 +801,11 @@ impl<'a> LazyCooker<'a> {
                     cooked_map.insert(asset_uid, asset);
                     Ok(())
                 };
-                let persistent_uid = part.manifest.persistent_section;
+                let persistent_uid = part.manifest.persistent_cell;
                 persist(part.manifest_uid, CookedAsset::WorldManifest(part.manifest))?;
-                persist(persistent_uid, CookedAsset::Section(part.persistent_section))?;
-                for (sec_uid, sec) in part.sections {
-                    persist(sec_uid, CookedAsset::Section(sec))?;
+                persist(persistent_uid, CookedAsset::Cell(part.persistent_cell))?;
+                for (cell_uid, cell) in part.cells {
+                    persist(cell_uid, CookedAsset::Cell(cell))?;
                 }
             }
             cooked_map.insert(uid, cooked);
@@ -854,7 +854,7 @@ pub fn resolve_bindings(
     };
     let rows = match asset {
         CookedAsset::Scene(scene) => &mut scene.entities,
-        CookedAsset::Section(sec) => &mut sec.entities,
+        CookedAsset::Cell(cell) => &mut cell.entities,
         CookedAsset::UiLayout(ui) => &mut ui.nodes,
         _ => return Ok(()),
     };

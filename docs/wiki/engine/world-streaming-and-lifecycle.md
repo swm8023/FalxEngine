@@ -18,6 +18,10 @@
 
 ## Level、Cell 与数据层
 
+[源场景](../../../engine/runtime/scene/components/streaming.rs)里的 `falx.cell_box` 描述分区规则。[Cook](../../../engine/tools/resource-build/partition/bucketing.rs) 生成常驻 Cell 0 和独立的流送 Cell。入口 `WorldManifest.persistent_cell` 指向常驻文件，`cells` 列出其他文件。`CellDesc.cell_uid` 标识文件，`cell_id` 是地图内编号。同一 Level 放置多次时共享文件，在 World 中各自拥有独立的运行时编号。实体通过 `CellMembership` 记录归属。
+
+构建器用 `falx.cell` 命名空间生成文件 UID。[编辑和 Play 的缓存键](../../../engine/tools/cli/project_server/map_cache.rs)与[发布版本](../../../engine/tools/cli/release.rs)都包含这个命名空间。升级后首次打开地图会按需重建派生数据。跨版本保存选择时使用源实体身份，运行时编号从当前入口解析。
+
 - **Level** 由放置 Entity 上的 `falx.level` 组件表示。它给出子场景 UID 和数据层。普通跳转属性只保留 UID。两个位置指向同一场景可以共享一次读取，各自有变换、内部实体和行为实例。
 - **Cell** 是可独立挂载的完整文件。`falx.cell_box` 定义常驻域、自动分桶域或手动聚合域。分区器按层级和配置收集单元并生成清单。跨出范围后卸载该 Cell 的内部 Entity。重新进入会产生新的 ECS 身份。
 - **Streaming Source** 提供世界位置、半径缩放和优先级。多个来源一起参与判定。预载边界早于生效边界，退出边界包含滞回。移除一个来源时，其余来源和手动请求继续有效。
@@ -41,7 +45,7 @@
 
 ## 同一帧内怎样选择和挂载 Cell
 
-[帧调度](../../../engine/runtime/application/world_frame.rs)只采集一次 Streaming Source。编辑态的[范围和层](../../../engine/runtime/scene/streaming/source.rs)、[Level](../../../engine/runtime/scene/streaming/level.rs) 与 [Cell](../../../engine/runtime/scene/streaming/section_box.rs) 共用快照。普通文件中的实体随文件创建，分区世界的 Cell 只有挂载后才产生内部实体。
+[帧调度](../../../engine/runtime/application/world_frame.rs)只采集一次 Streaming Source。编辑态的[范围和层](../../../engine/runtime/scene/streaming/source.rs)、[Level](../../../engine/runtime/scene/streaming/level.rs) 与 [Cell](../../../engine/runtime/scene/streaming/cell_box.rs) 共用快照。普通文件中的实体随文件创建，分区世界的 Cell 只有挂载后才产生内部实体。
 
 每个分区的只读清单由实例共享。[空间索引](../../../engine/runtime/scene/streaming/spatial.rs)按分区的局部坐标选出候选。范围、来源、所属 Level 变换、数据层、固定请求和代理组变化都会使判定失效。重新判定时还要合入常驻、已挂载、等待和需要退出的 Cell。静止时仍处理文件完成事件与等待队列，避免全量距离计算。
 
@@ -80,6 +84,6 @@
 
 排查等待时，展开文件查看 UID、版本、当前阶段、目标阶段、持有者和最近活动帧。操作进度只统计当前世界的必要项，持有者覆盖共享该资源的其他世界。已取得网格仍可能需要等待当前槽位的材质和纹理。单项重试只恢复对应的失败项。模型替换过程中保留上一组网格、材质与骨骼姿势。没有可用的 UI 图片时跳过该图的绘制，其他控件仍能显示。
 
-[版本化地图](../../../engine/runtime/fileloader/world_format/cell_codec.rs)使用 v6。入口包含文件哈希和常驻 Cell 身份，Cell 包含实体与文件内的模型、覆盖、规则和批次。读取同一 UID 时还要匹配所属地图、版本及内容哈希。[兼容格式](../../../engine/runtime/fileloader/world_format.rs)沿用 `FLXWLD01` 和 `FLXSEC01` 签名及独立的 v4 读写逻辑。入口和文件不能跨版本拼装。`falx-cli analyze` 估计静态可达范围，实际下载量由相机、操作与缓存决定。可在 [world-streaming-demo](../../../examples/world-streaming-demo/) 检查主文件和子关卡。
+[版本化地图](../../../engine/runtime/fileloader/world_format/cell_codec.rs)使用 v6。入口包含文件哈希和常驻 Cell 身份，Cell 包含实体与文件内的模型、覆盖、规则和批次。读取同一 UID 时还要匹配所属地图、版本及内容哈希。[兼容格式](../../../engine/runtime/fileloader/world_format.rs)沿用 `WORLD_MANIFEST_MAGIC` 和 `CELL_ASSET_MAGIC` 文件签名及独立的 v4 读写逻辑。入口和文件不能跨版本拼装。`falx-cli analyze` 估计静态可达范围，实际下载量由相机、操作与缓存决定。可在 [world-streaming-demo](../../../examples/world-streaming-demo/) 检查主文件和子关卡。
 
 相关资料包括[资源加载](asset-loading.md)、[玩法与 UI](gameplay-and-ui.md)、[ECS 世界流送 2.0 规格](../../scope/2026-12-28-ecs-world-streaming-v2.md)和[挂载回归测试](../../../engine/runtime/scene/streaming/level_tests.rs)。

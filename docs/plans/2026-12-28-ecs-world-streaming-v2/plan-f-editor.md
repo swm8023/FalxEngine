@@ -59,7 +59,7 @@
 - G 和桌面宿主可将 bootstrap 响应送入 `editor_map_open`。随后向 `editor_map_command` 送入 `{"op":"next"}`，按返回的 method、path、body 进行 IO，原始响应交 `editor_map_reply(ticket,status)`。Play 沿用 `editor_play_start` 的 scenes 和 ui_layouts 参数，停止沿用 `editor_play_stop`。启用 v6 后，`read_local_demand` 将地图与 Cell 转交当前 MapSession，其他资源仍由现有加载器按需读取。旧的文件工程入口继续兼容，未在此工作树替换 G 的 TypeScript 或桌面命令分发表。
 - `editor_map_command` 的 transform、edit、row、reparent、cancel 使用完整实例路径。save 返回 PUT 请求及冻结凭据，成功后用 saved 提交回执，再用 next 读已发布入口。明确未写入的拒绝用 rejected，刷新后用 rebase，后续服务端仍校验被改字段旧值。断线或写入后 Cook 失败重发 save。相同源文件重复放置可独立寻址，单次保存的目标是一份源地图，重复修改同一源行会报冲突。
 - index 返回编辑层级文件 URL，`editor_map_index` 校验版本并解码。hierarchy 首次返回实际 World 的快照，后续传回 since 游标。订阅通过 ECS 观察者记录插入、移除、父级变化和卸载，selected 仅读当前选择。取消订阅移除观察者。未修改公共帧顺序或相机投影。若脚本用可变借用原地改名字或顺序，调用方需在修改点接 `world_events::invalidate`。组件插入式改名已自动采集。
-- D 在 `MapSession::set_cell_commit` 接收 World 槽、缓存键与完整 DecodedCell。当前普通流送和子 Level 走现有 Section 适配，局部模型表的结构安装、切图后的紧凑绑定和卸载重入仍需换接 D/E。Play 私有缓存键与源 UID 分开，路径和文件校验始终用源身份。D 还需消费 `take_residence_edits`、切换已确认的清单及归属，并在真实结构完成时回调 `EditorChanges::structural_commit`。跨卸载寻址、子树保护、重复放置的结构恢复、HLOD 和 GPU 释放在此工作树没有联测。
+- D 在 `MapSession::set_cell_commit` 接收 World 槽、缓存键与完整 DecodedCell。当前普通流送和子 Level 走现有 Cell 适配，局部模型表的结构安装、切图后的紧凑绑定和卸载重入仍需换接 D/E。Play 私有缓存键与源 UID 分开，路径和文件校验始终用源身份。D 还需消费 `take_residence_edits`、切换已确认的清单及归属，并在真实结构完成时回调 `EditorChanges::structural_commit`。跨卸载寻址、子树保护、重复放置的结构恢复、HLOD 和 GPU 释放在此工作树没有联测。
 
 ### F2 独立测试范围
 

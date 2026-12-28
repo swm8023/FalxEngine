@@ -132,7 +132,7 @@ impl Host {
                         .geometry
                         .insert((m.aabb_max.map(f32::to_bits), m.indices.len()));
                 }
-                CookedAsset::Section(s) if !s.section_id.is_persistent() => {
+                CookedAsset::Cell(s) if !s.cell_id.is_persistent() => {
                     traffic.distinct_cells.insert(uid);
                 }
                 _ => {}
@@ -216,7 +216,7 @@ impl Roam {
         self.unmounts = app
             .drain_streaming_outputs()
             .iter()
-            .map(|(_, o)| o.sections_unmounted.len())
+            .map(|(_, o)| o.cells_unmounted.len())
             .sum();
         let elapsed = start.elapsed();
         self.samples.frame(phase, before);
@@ -432,7 +432,7 @@ fn city_hlod_install() {
     let mut cells = 0;
     let start = Instant::now();
     for (uid, asset) in batch {
-        if let CookedAsset::Section(cell) = &asset {
+        if let CookedAsset::Cell(cell) = &asset {
             rows += cell.entities.len();
             cells += 1;
         }

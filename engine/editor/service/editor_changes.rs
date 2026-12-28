@@ -336,15 +336,9 @@ impl EditorChanges {
                 let id = w.ecs.get::<falx_runtime::scene::CellMembership>(e)?.0;
                 let state = w.streaming_state()?;
                 if id.is_persistent() {
-                    Some(state.manifest.persistent_section)
+                    Some(state.manifest.persistent_cell)
                 } else {
-                    Some(
-                        state
-                            .boxes
-                            .get(*state.section_to_box_index.get(&id)?)?
-                            .desc
-                            .section_uid,
-                    )
+                    Some(state.cells.get(*state.cell_index.get(&id)?)?.desc.cell_uid)
                 }
             })
         } else {

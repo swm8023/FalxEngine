@@ -74,7 +74,7 @@ pub(crate) fn commit_bindings(
             Option<&MeshRenderer>,
             Option<&CompactMeshRenderer>,
             Option<&SkinPose>,
-            Option<&SectionMembership>,
+            Option<&CellMembership>,
         ),
         crate::ecs::Or<(
             With<LodCutNode>,
@@ -167,8 +167,7 @@ pub(crate) fn commit_bindings(
         }
     }
     for job in work.jobs.drain(..) {
-        let Ok((_, mut node, binding, renderer, compact, pose, section)) =
-            nodes.get_mut(job.entity)
+        let Ok((_, mut node, binding, renderer, compact, pose, cell)) = nodes.get_mut(job.entity)
         else {
             continue;
         };
@@ -229,12 +228,12 @@ pub(crate) fn commit_bindings(
                         render_layer_mask: DEFAULT_RENDER_LAYER_MASK,
                     });
                 }
-                if let Some(section) = section
+                if let Some(cell) = cell
                     && let Some(state) = state.as_mut()
-                    && let Some(&idx) = state.section_to_box_index.get(&section.0)
-                    && state.boxes[idx].status == SectionBoxStatus::Stage2Loaded
+                    && let Some(&idx) = state.cell_index.get(&cell.0)
+                    && state.cells[idx].status == CellStatus::Mounted
                 {
-                    state.boxes[idx].status = SectionBoxStatus::Active;
+                    state.cells[idx].status = CellStatus::Active;
                 }
             }
         }
