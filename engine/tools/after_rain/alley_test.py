@@ -1,5 +1,6 @@
 """Fast host-side tests. Run with python -B engine/tools/after_rain/alley_test.py."""
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
@@ -14,6 +15,7 @@ import alley_check
 from alley_materials import intermediate
 import assemble
 import common_bake
+import source_cache
 from alley_ground import LEVEL, puddle_mesh
 from common import WORK, cache_output, cache_valid, meta, uid, write
 
@@ -24,6 +26,8 @@ class AlleyBuild(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir=WORK)
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.sources = self.root / "sources"
+        self.enterContext(patch.multiple(source_cache, SOURCES=self.sources, STAGING=self.root / "staging"))
         assets = self.root / "assets"
         self.textures = assets / "textures/alley"
         self.materials = assets / "materials/alley"
@@ -193,7 +197,8 @@ class AlleyBuild(unittest.TestCase):
             self.assertEqual(alley_check.unchanged_mesh(path, draft.read_bytes(), 1), expected)
 
     def test_zip_rejects_traversal_and_absolute_paths(self):
-        archive = self.root / "hidden_alley.zip"
+        archive = self.sources / "alley/hidden_alley.zip"
+        archive.parent.mkdir(parents=True)
         for filename in ("textures/../escape.jpg", "../escape.blend", "C:/escape.png", "/escape.exr"):
             with self.subTest(filename=filename):
                 with ZipFile(archive, "w") as handle:
@@ -202,6 +207,48 @@ class AlleyBuild(unittest.TestCase):
                 with patch.multiple(assemble, WORK=self.root, ARCHIVE_SHA256=digest):
                     with self.assertRaisesRegex(ValueError, "Unsafe asset path"):
                         assemble.source(offline=True)
+
+    def test_sources_only_imports_the_verified_archive_without_building(self):
+        archive = self.root / "hidden_alley.zip"
+        cached = self.sources / "alley/hidden_alley.zip"
+        archive.write_bytes(b"fixture, not a ZIP")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        args = ["assemble.py", "--offline", "--sources-only"]
+        with (patch.object(sys, "argv", args), patch.multiple(assemble, WORK=self.root, ARCHIVE_SHA256=digest),
+              patch.object(assemble, "environment", side_effect=AssertionError("Scene write")),
+              patch.object(assemble, "urlopen", side_effect=AssertionError("Network")),
+              patch("subprocess.run", side_effect=AssertionError("Blender")),
+              patch("shop_assets.fetch_all") as shop):
+            assemble.main()
+            shop.assert_called_once_with(offline=True)
+            self.assertEqual(cached.read_bytes(), archive.read_bytes())
+            cached.write_bytes(b"broken")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                assemble.main()
+            self.assertEqual(cached.read_bytes(), b"broken")
+            self.assertEqual(archive.read_bytes(), b"fixture, not a ZIP")
+            cached.unlink()
+            assemble.main()
+            archive.unlink()
+            stamp = cached.stat().st_mtime_ns
+            assemble.main()
+            self.assertEqual(cached.stat().st_mtime_ns, stamp)
+            cached.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "Offline input missing"):
+                assemble.main()
+
+    def test_archive_publishes_only_a_verified_complete_transfer(self):
+        data = b"some bytes"
+        digest = hashlib.sha256(data).hexdigest()
+        first, second = BytesIO(data[:4]), BytesIO(data[4:])
+        first.status, second.status = 200, 206
+        second.headers = {"Content-Range": "bytes 4-9/10"}
+        with (patch.multiple(assemble, WORK=self.root, ARCHIVE_SHA256=digest),
+              patch.object(assemble, "urlopen", side_effect=[first, second]) as get):
+            cached = assemble.source_archive(False)
+            self.assertEqual(cached.read_bytes(), data)
+            self.assertEqual(get.call_args.args[0].get_header("Range"), "bytes=4-")
+            self.assertFalse(list(self.root.rglob("*.part")))
 
     def test_zip_repairs_same_size_damage_and_preserves_clean_files(self):
         archive = self.root / "hidden_alley.zip"

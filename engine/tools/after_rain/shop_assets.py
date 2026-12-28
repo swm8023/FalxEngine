@@ -6,18 +6,19 @@ The scene builder itself is offline, and only reads prepared local files.
 """
 
 import argparse
-import hashlib
 import os
 import shutil
 import subprocess
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
+import source_cache
+
 CACHE = Path(__file__).resolve().parents[3] / "build/verification/after-rain/shop"
 PBR = CACHE / "pbr"
+CC0 = source_cache.SOURCES / "shop/cc0"
 BASE = "https://dl.polyhaven.org/file/ph-assets"
 
 # Each pin covers a specific local source file. Verify it before publishing
@@ -200,40 +201,28 @@ def urls(name):
             yield local + ".jpg", f"Textures/jpg/{resolution}/{name}/{file}"
 
 
-def _sha256(path):
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
-
-
 def _download(path, remote, expected):
     """Keep an existing input intact until a verified replacement is ready."""
     import requests
 
-    path.parent.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": "FalxEngine After the Rain workshop"}
     for attempt in range(3):
-        staged = None
         try:
-            with requests.get(f"{BASE}/{remote}", timeout=(15, 90), headers=headers, stream=True) as response:
-                response.raise_for_status()
-                with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as temp:
-                    staged = Path(temp.name)
-                    for chunk in response.iter_content(256 * 1024):
-                        temp.write(chunk)
-            # Close all handles before replacing the file on Windows.
-            actual = _sha256(staged)
-            if actual == expected:
-                staged.replace(path)
+            with source_cache.staging_file() as staged:
+                with requests.get(f"{BASE}/{remote}", timeout=(15, 90), headers=headers, stream=True) as response:
+                    response.raise_for_status()
+                    with source_cache.checked(staged).open("wb") as temp:
+                        for chunk in response.iter_content(256 * 1024):
+                            temp.write(chunk)
+                source_cache.publish(staged, path, expected, repair=True)
                 return
-            problem = ValueError(f"SHA-256 mismatch, expected {expected}, got {actual}")
+        except source_cache.ChecksumMismatch as error:
+            problem = error
         except requests.exceptions.RequestException as error:
             status = error.response.status_code if error.response is not None else None
             if status is not None and 400 <= status < 500 and status not in {408, 429}:
                 raise RuntimeError(f"Cannot download {path}: {error}") from error
             problem = error
-        finally:
-            if staged is not None:
-                staged.unlink(missing_ok=True)
         if attempt < 2:
             time.sleep(2 ** attempt)
     raise RuntimeError(f"Cannot download {path} after 3 attempts: {problem}") from problem
@@ -242,17 +231,16 @@ def _download(path, remote, expected):
 def fetch(name, *, offline=False):
     pins = (MODELS if name in MODELS else TEXTURES)[name][1]
     for filename, remote in urls(name):
-        path = CACHE / "cc0" / name / filename
+        path = CC0 / name / filename
+        legacy = CACHE / "cc0" / name / filename
         expected = pins[filename]
-        if path.is_file():
-            actual = _sha256(path)
-            if actual == expected:
-                continue
-            if offline:
-                raise ValueError(f"Offline SHA-256 mismatch for {path}: expected {expected}, got {actual}")
-        elif offline:
-            raise FileNotFoundError(f"Offline input missing: {path}")
-        _download(path, remote, expected)
+        if not source_cache.available(path, legacy, expected, offline=offline, repair=True):
+            _download(path, remote, expected)
+
+
+def fetch_all(*, offline):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(partial(fetch, offline=offline), [*MODELS, *TEXTURES]))
 
 
 def prepare():
@@ -261,33 +249,36 @@ def prepare():
     import numpy as np
     from PIL import Image
 
-    PBR.mkdir(parents=True, exist_ok=True)
+    source_cache.checked(PBR, directory=True).mkdir(parents=True, exist_ok=True)
+
+    def output(filename):
+        return source_cache.checked(PBR / filename)
 
     def write(tag, channel, value):
         # Keep normal and scalar maps out of sRGB during subsequent import.
         pixels = (np.clip(value, 0, 1) * 255 + .5).astype(np.uint8)
-        Image.fromarray(pixels).save(PBR / f"shop_{tag}_{channel}.png", compress_level=2)
+        Image.fromarray(pixels).save(output(f"shop_{tag}_{channel}.png"), compress_level=2)
 
     for name in MODELS:
-        original = CACHE / "cc0" / name / "textures" / (name + "_arm_1k.jpg")
+        original = CC0 / name / "textures" / (name + "_arm_1k.jpg")
         for channel in ("diff", "nor_gl"):
             source = original.parent / f"{name}_{channel}_1k.jpg"
-            shutil.copyfile(source, PBR / ("shop_" + source.name))
+            shutil.copyfile(source, output("shop_" + source.name))
         with Image.open(original) as arm:
             for channel, index in [("rough", 1), ("metal", 2)]:
-                arm.getchannel(index).save(PBR / f"shop_{name}_{channel}.png")
+                arm.getchannel(index).save(output(f"shop_{name}_{channel}.png"))
 
     # Falx identifies texture sources by basename. Even a reused original
     # normal map needs a unique name rather than a generic nor_gl.jpg.
     for name, (_, pins) in TEXTURES.items():
         for filename in pins:
-            source = CACHE / "cc0" / name / filename
-            shutil.copyfile(source, PBR / f"shop_{name}_{source.name}")
+            source = CC0 / name / filename
+            shutil.copyfile(source, output(f"shop_{name}_{source.name}"))
 
     # Scanned metal with layered finishes. Paint loss follows the actual
     # corrosion patches so roughness and color change at the same edge.
     def sample(tag, channel, mode):
-        file = CACHE / "cc0" / tag / f"{channel}.jpg"
+        file = CC0 / tag / f"{channel}.jpg"
         with Image.open(file) as image:
             return np.asarray(image.convert(mode), dtype=np.float32) / 255
 
@@ -614,8 +605,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="Verify local inputs without downloading")
     args = parser.parse_args()
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(partial(fetch, offline=args.offline), [*MODELS, *TEXTURES]))
+    fetch_all(offline=args.offline)
     prepare()
     print("Workshop PBR inputs verified and prepared.", flush=True)
     blender = os.environ.get("BLENDER") or shutil.which("blender")

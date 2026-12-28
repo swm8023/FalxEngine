@@ -1,15 +1,18 @@
 """Run with python -B engine/tools/after_rain/shop_assets_test.py. No network or Blender."""
 import hashlib
 from io import BytesIO
+import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import requests
 
 import shop_assets as shop
+import source_cache
 from shop_finishes import burnish, road_rubber, weather_door
 
 
@@ -26,11 +29,13 @@ class SourceFiles(unittest.TestCase):
         shop.CACHE.mkdir(parents=True, exist_ok=True)
         cache = tempfile.TemporaryDirectory(prefix="修理铺 测试 ", dir=shop.CACHE)
         self.addCleanup(cache.cleanup)
-        self.enterContext(patch.object(shop, "CACHE", Path(cache.name)))
+        root = Path(cache.name)
+        self.enterContext(patch.multiple(source_cache, SOURCES=root / "sources", STAGING=root / "staging"))
+        self.enterContext(patch.multiple(shop, CACHE=root / "work", CC0=source_cache.SOURCES / "shop/cc0"))
         self.get = self.enterContext(patch("requests.get", side_effect=AssertionError("Unexpected download")))
         self.wait = self.enterContext(patch("shop_assets.time.sleep"))
         self.name = "pliers"
-        self.folder = shop.CACHE / "cc0" / self.name
+        self.folder = shop.CC0 / self.name
         self.files = {key: remote.encode() for key, remote in shop.urls(self.name)}
         pins = {key: hashlib.sha256(data).hexdigest() for key, data in self.files.items()}
         self.enterContext(patch.dict(shop.MODELS, {self.name: ("4k", pins)}))
@@ -40,6 +45,55 @@ class SourceFiles(unittest.TestCase):
             path.write_bytes(data)
         self.key = "textures/pliers_diff_1k.jpg"
         self.path = self.folder / self.key
+
+    def test_only_pinned_files_are_migrated_and_bad_cache_is_not_silently_replaced(self):
+        legacy = shop.CACHE / "cc0" / self.name
+        legacy.parent.mkdir(parents=True)
+        self.folder.rename(legacy)
+        (legacy / "extra.txt").write_bytes(b"unrelated")
+        original = legacy / self.key
+        original.write_bytes(b"broken")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            shop.fetch(self.name, offline=True)
+        self.assertFalse(self.path.exists())
+        original.write_bytes(self.files[self.key])
+        shop.fetch(self.name, offline=True)
+        self.assertEqual(self.path.read_bytes(), self.files[self.key])
+        self.assertFalse((self.folder / "extra.txt").exists())
+        self.path.write_bytes(b"other content")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            shop.fetch(self.name, offline=True)
+        self.assertEqual(original.read_bytes(), self.files[self.key])
+        self.assertEqual(self.path.read_bytes(), b"other content")
+        self.get.assert_not_called()
+
+    def test_copy_is_rechecked_after_migration_before_publication(self):
+        legacy = shop.CACHE / "cc0" / self.name / self.key
+        legacy.parent.mkdir(parents=True)
+        self.path.rename(legacy)
+        with (patch("shutil.copyfile", side_effect=lambda src, dst: dst.write_bytes(b"bad copy")),
+              self.assertRaisesRegex(ValueError, "SHA-256 mismatch")):
+            shop.fetch(self.name, offline=True)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(legacy.read_bytes(), self.files[self.key])
+        self.assertFalse(list(source_cache.STAGING.iterdir()))
+
+    def test_redirected_cache_parent_and_linked_file_are_rejected(self):
+        # Exercise the Windows junction check even where creating links requires elevation.
+        lstat = Path.lstat
+
+        def reparse(path):
+            info = lstat(path)
+            if path == self.folder:
+                info = Mock(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return info
+
+        with patch.object(Path, "lstat", reparse), self.assertRaisesRegex(ValueError, "Unsafe source path"):
+            shop.fetch(self.name)
+        os.link(self.path, self.folder / "shared")
+        with self.assertRaisesRegex(ValueError, "Unsafe source path"):
+            shop.fetch(self.name)
+        self.get.assert_not_called()
 
     def test_offline_reports_exact_input_and_never_requests_it(self):
         shop.fetch(self.name, offline=True)
@@ -73,6 +127,7 @@ class SourceFiles(unittest.TestCase):
         self.assertTrue(all(c.args[0].endswith(self.path.name) for c in self.get.call_args_list))
         self.assertEqual(self.wait.call_count, 2)
         self.assertFalse(list(self.folder.rglob("*.part")))
+        self.assertEqual([p.read_bytes() for p in source_cache.STAGING.iterdir()], [damaged])
 
     def test_bad_response_leaves_old_file_and_allows_a_later_retry(self):
         self.path.write_bytes(b"old")
@@ -82,6 +137,7 @@ class SourceFiles(unittest.TestCase):
         self.assertIn(str(self.path), str(error.exception))
         self.assertEqual(self.path.read_bytes(), b"old")
         self.assertFalse(list(self.folder.rglob("*.part")))
+        self.assertFalse(list(source_cache.STAGING.iterdir()))
         shop.fetch(self.name)
         self.assertEqual(self.path.read_bytes(), self.files[self.key])
 
@@ -131,6 +187,7 @@ class SurfaceFinishes(unittest.TestCase):
 
 class SourceManifest(unittest.TestCase):
     def test_all_declared_downloads_have_exactly_one_pin(self):
+        self.assertEqual(sum(len(pins) for _, pins in (shop.MODELS | shop.TEXTURES).values()), 104)
         for name, (_, pins) in (shop.MODELS | shop.TEXTURES).items():
             self.assertCountEqual(pins, [key for key, _ in shop.urls(name)])
             for digest in pins.values():

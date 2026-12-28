@@ -4,11 +4,11 @@ Run with Python 3.11+, numpy, Pillow, requests and Blender 5.3 on PATH:
     python -B engine/tools/after_rain/assemble.py
 For a complete build with baked indirect light, reflections and lightmaps:
     python -B engine/tools/after_rain/assemble.py --bake-probes --bake-lightmaps
-The immutable source archive, intermediate geometry and reports live under
-build/verification/after-rain/alley. Never edit the generated assets by hand.
+Use --sources-only --offline to verify and import existing pinned sources.
+Only originals persist in the project's .falx/after-rain/sources directory.
+Intermediate geometry and reports live under build/verification/after-rain/alley.
 """
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -31,6 +31,7 @@ from alley_check import check
 from alley_ground import LEVEL, puddle_mesh
 from alley_materials import convert_materials
 from lightmap import invalidate as invalidate_maps, load_lightmaps
+import source_cache
 import wet
 from wet_far import far_puddles
 
@@ -43,9 +44,8 @@ MATERIAL_IDS = WORK / "materials.json"
 SCENE = ASSETS / "scenes/main.scene.toml"
 
 
-def download(archive):
+def download(archive, partial):
     """Resume interrupted transfers, accepting only the known complete file."""
-    partial = archive.with_suffix(".zip.part")
     print(f"Downloading {ORIGIN} (~1.5 GB)", flush=True)
     for attempt in range(3):
         offset = partial.stat().st_size if partial.is_file() else 0
@@ -56,7 +56,7 @@ def download(archive):
             with urlopen(Request(ORIGIN, headers=headers), timeout=90) as response:
                 resume = (offset and response.status == 206 and
                           response.headers.get("Content-Range", "").startswith(f"bytes {offset}-"))
-                with partial.open("ab" if resume else "wb") as target:
+                with source_cache.checked(partial).open("ab" if resume else "wb") as target:
                     shutil.copyfileobj(response, target, 2 ** 20)
         except HTTPError as exc:
             if exc.code != 416:
@@ -65,13 +65,12 @@ def download(archive):
             if attempt == 2:
                 raise
             continue
-        with partial.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() == ARCHIVE_SHA256:
-                partial.replace(archive)
-                return
-        if partial.stat().st_size >= 1_505_326_815:
-            break
-    raise ValueError(f"Unexpected Hidden Alley download. Inspect {partial} before retrying.")
+        try:
+            source_cache.publish(partial, archive, ARCHIVE_SHA256)
+            return
+        except source_cache.ChecksumMismatch:
+            if partial.stat().st_size >= 1_505_326_815 or attempt == 2:
+                raise
 
 
 def matches_member(path, info):
@@ -84,18 +83,18 @@ def matches_member(path, info):
     return crc == info.CRC
 
 
+def source_archive(offline):
+    archive = source_cache.SOURCES / "alley/hidden_alley.zip"
+    if not source_cache.available(archive, WORK / archive.name, ARCHIVE_SHA256, offline=offline):
+        with source_cache.staging_file() as partial:
+            download(archive, partial)
+    return archive
+
+
 def source(offline):
     """Pin the exact upstream archive before decompressing any bytes."""
-    WORK.mkdir(exist_ok=True, parents=True)
-    archive = WORK / "hidden_alley.zip"
-    if not archive.exists():
-        if offline:
-            raise FileNotFoundError(archive)
-        download(archive)
-    else:
-        with archive.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != ARCHIVE_SHA256:
-                raise ValueError(f"Unexpected Hidden Alley archive checksum: {archive}")
+    archive = source_archive(offline)
+    source_cache.checked(WORK, directory=True).mkdir(exist_ok=True, parents=True)
     with ZipFile(archive) as z:
         seen = set()
         for item in z.infolist():
@@ -109,6 +108,7 @@ def source(offline):
                                               and target.suffix.lower() in {".jpg", ".png", ".exr", ".hdr"})):
                 raise ValueError(f"Unsafe asset path {item.filename!r}")
             seen.add(target)
+            source_cache.checked(target)
             if matches_member(target, item):
                 continue
             with atomic_output(target) as dest, z.open(item) as src:
@@ -223,7 +223,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--blender", default=os.environ.get("BLENDER", "blender"), help="Path to Blender 5.3")
     ap.add_argument("--threads", type=int, default=0, help="Blender shading threads, 0 uses all available cores")
-    ap.add_argument("--offline", action="store_true", help="Require the local source archive")
+    ap.add_argument("--offline", action="store_true", help="Verify local source files without downloading")
     ap.add_argument("--alley-only", action="store_true", help="Only convert the original alley")
     ap.add_argument("--no-courtyard", action="store_true", help="Skip the courtyard set")
     ap.add_argument("--no-shop", action="store_true", help="Skip the workshop")
@@ -236,11 +236,22 @@ def main():
                     help="Cycles device for probes and lightmaps")
     ap.add_argument("--probe-quality", choices=("preview", "final"), default="final")
     stage = ap.add_mutually_exclusive_group()
+    stage.add_argument("--sources-only", action="store_true",
+                       help="Cache and verify originals without extracting, running Blender or writing scene assets")
     stage.add_argument("--reuse-export", action="store_true", help="Reuse evaluated Blender geometry")
     stage.add_argument("--scene-only", action="store_true", help="Reuse geometry and converted PBR maps")
     args = ap.parse_args()
     if args.threads < 0:
         ap.error("--threads must be zero or positive")
+    if args.sources_only:
+        if args.bake_probes or args.bake_lightmaps:
+            ap.error("--sources-only cannot be combined with baking")
+        source_archive(args.offline)
+        if not (args.no_shop or args.alley_only):
+            from shop_assets import fetch_all
+            fetch_all(offline=args.offline)
+        print(f"Verified sources in {source_cache.SOURCES}")
+        return
     # All subprocesses run in WORK, so resolve explicit paths before changing
     # directories. Leave a bare command name to the system's PATH lookup.
     if os.path.dirname(args.blender):
