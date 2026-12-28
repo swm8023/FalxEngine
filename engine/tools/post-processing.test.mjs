@@ -702,10 +702,22 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
     }
     return val;
   };
-  const findLitForward = (wantOverrides = {}) => {
+  const withStages = v => ({
+    ...v,
+    vsCode: library.wgslOf(v, "vertex"),
+    fsCode: library.wgslOf(v, "fragment"),
+    vsEntry: v.stages.find(s => s.kind === "vertex").entry,
+    fsEntry: v.stages.find(s => s.kind === "fragment").entry,
+  });
+  const findLighting = model => {
+    const v = library.variants.find(v => v.role === "tiled_lighting" && unwrapVal(v.values.DEFERRED_SHADING_MODEL) === model);
+    assert.ok(v, `missing tiled lighting variant ${model}`);
+    return withStages(v);
+  };
+  const findLit = (wantOverrides = {}, role = "forward_opaque") => {
     const defaults = { SHADING_MODEL: 1, AO_SOURCE: 0 };
     const v = litShader.variants.find(v => {
-      if (v.role !== "forward_opaque") return false;
+      if (v.role !== role) return false;
       const vals = v.values || {};
       for (const [k, raw] of Object.entries(vals)) {
         const actual = unwrapVal(raw);
@@ -717,22 +729,23 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
       }
       return true;
     });
-    assert.ok(v, `StandardLit forward_opaque variant ${JSON.stringify(wantOverrides)} must exist in FLXSHD02`);
-    return {
-      ...v,
-      vsCode: library.wgslOf(v, "vertex"),
-      fsCode: library.wgslOf(v, "fragment"),
-      vsEntry: v.stages.find(s => s.kind === "vertex").entry,
-      fsEntry: v.stages.find(s => s.kind === "fragment").entry,
-    };
+    assert.ok(v, `StandardLit ${role} variant ${JSON.stringify(wantOverrides)} must exist in FLXSHD02`);
+    return withStages(v);
   };
   const variants = {
-    base: findLitForward({}),
-    coat: findLitForward({ SHADING_MODEL: 2 }),
-    cloth: findLitForward({ SHADING_MODEL: 3 }),
-    occlusion: findLitForward({ AO_SOURCE: 2 }),
-    normalCloth: findLitForward({ USE_NORMAL_MAP: true, SHADING_MODEL: 3 }),
-    foliageCloth: findLitForward({ SHADING_MODEL: 3 }),
+    base: findLit({}),
+    coat: findLit({ SHADING_MODEL: 2 }),
+    cloth: findLit({ SHADING_MODEL: 3 }),
+    occlusion: findLit({ AO_SOURCE: 2 }),
+    normalCloth: findLit({ USE_NORMAL_MAP: true, SHADING_MODEL: 3 }),
+    foliageCloth: findLit({ SHADING_MODEL: 3 }),
+    gbBase: findLit({}, "deferred"),
+    gbCoat: findLit({ SHADING_MODEL: 2 }, "deferred"),
+    gbLeaf: findLit({ SHADING_MODEL: 5 }, "deferred"),
+    generic: findLighting(0),
+    resolveBase: findLighting(1),
+    resolveCoat: findLighting(2),
+    resolveLeaf: findLighting(5),
   };
   // Reproduce the native DXIL fragment input (W) using WebGPU (1/W).
   // Only replace argument 7 (position) of the generated make_fragment_in call.
@@ -869,6 +882,39 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
       assert.ok(r.terminatorTranslucent > 0.04,
         `back-side cloth translucency scatter should stay visible behind geom_n: ${r.terminatorTranslucent}`);
     });
+    await t.test("specular AA measures the normal change on each row and column of a pixel quad", () => {
+      assert.ok(r.quadFlat > 1 && Math.abs(r.quadFlat - r.quadDiagonal) < .02 * r.quadFlat);
+      assert.ok(r.quadAbove > 0 && r.quadAbove < .2 * r.quadFlat);
+      assert.ok(r.quadLeft > 0 && r.quadLeft < .2 * r.quadFlat);
+      assert.ok(Math.abs(r.quadAbove - r.quadLeft) < .05 * r.quadAbove);
+    });
+    await t.test("a one-pixel post keeps the same light as a solid wall in both deferred paths", () => {
+      assert.ok(r.postForward > .15);
+      for (const value of [r.postWall, r.postBase, r.postGeneric, r.coatWall, r.coatGeneric]) {
+        assert.ok(Math.abs(value - r.postForward) < .02 * r.postForward,
+          `expected direct light ${r.postForward}, got ${value}`);
+      }
+      assert.equal(r.postCode, 0x81);
+      assert.equal(r.coatCode, 0x82);
+      assert.ok(r.legacyBase < .001 && r.legacyGeneric < .001);
+    });
+    await t.test("DefaultLit preserves the geometric terminator independently of the shading normal", () => {
+      assert.equal(r.octX, Math.round(65535 * (.5 + .5 * 12 / 19)));
+      assert.equal(r.octY, Math.round(65535 * (.5 + .5 * 4 / 19)));
+      assert.ok(r.tiltBase < .001 && r.tiltGeneric < .001);
+      // smoothstep(0, .15, dot(normalize(12,4,3), normalize(-.2,0,1))).
+      // Reading the two high bytes alone gives .255 instead of .218.
+      assert.ok(Math.abs(r.grazingRatio - .218) < .005);
+    });
+    await t.test("foliage keeps the baked horizon beside two 12-bit normal components", () => {
+      assert.equal(r.leafCode, 0x85);
+      assert.equal(r.leafHorizon, Math.round(255 * .25));
+      assert.equal(r.leafX, Math.round(4095 * (.5 + .5 * 12 / 19)));
+      assert.equal(r.leafY, Math.round(4095 * (.5 + .5 * 4 / 19)));
+      assert.ok(r.leafBase < .001 && r.leafGeneric < .001);
+      assert.ok(Math.abs(r.leafGrazingRatio - .213) < .005);
+      assert.ok(Math.abs(r.legacyLeaf - r.postWall) < .02 * r.postWall);
+    });
     await t.test("soft_shadow scales slope clamp at grazing incidence to avoid leaking across thin curtain folds", () => {
       assert.ok(r.foldLit > 0.1, "unoccluded grazing fold should still receive sunlight: " + r.foldLit);
       assert.ok(r.foldShadowed < 0.005,
@@ -886,6 +932,8 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const { queue } = device;
   const format = "rgba16float";
   const size = 9;
+  const center = Math.floor(size / 2);
+  const origin = [center, center];
   device.pushErrorScope("validation");
 
   const vertexBuffer = device.createBuffer({ size: 6 * 96, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
@@ -901,8 +949,16 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   });
   queue.writeBuffer(vertexBuffer, 0, vRaw);
 
+  // No emission or baked light. Ignore SceneColor to fit the default 32 B
+  // attachment budget while retaining all four production GBuffer formats.
+  const mrt = [null, "rgb10a2unorm", "rgba8unorm-srgb", "rgba8unorm", "rgba8unorm"]
+    .map(format => format && device.createTexture({
+      size: [size, size], format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+    }));
   const pipelines = new Map();
   for (const [key, variant] of Object.entries(variants)) {
+    const gbuffer = variant.role === "deferred";
     const vsMod = device.createShaderModule({ code: variant.vsCode });
     const fsMod = variant.fsCode === variant.vsCode ? vsMod : device.createShaderModule({ code: variant.fsCode });
     for (const mod of vsMod === fsMod ? [vsMod] : [vsMod, fsMod]) {
@@ -914,7 +970,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
       vertex: {
         module: vsMod,
         entryPoint: variant.vsEntry,
-        buffers: [{
+        buffers: variant.role === "tiled_lighting" ? [] : [{
           arrayStride: 96,
           attributes: [
             { shaderLocation: 0, offset: 0, format: "float32x3" },
@@ -931,8 +987,9 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
       fragment: {
         module: fsMod,
         entryPoint: variant.fsEntry,
-        targets: [{ format }],
+        targets: gbuffer ? mrt.map(tex => tex && ({ format: tex.format })) : [{ format }],
       },
+      depthStencil: gbuffer ? { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" } : undefined,
       primitive: { topology: "triangle-list", cullMode: "none" },
     }));
   }
@@ -981,6 +1038,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const blackCube = texCube([0, 0, 0, 1]);
   const brightCube = texCube([4, 4, 4, 1]);
   const dummyDepth = depthTex();
+  const postDepth = depthTex(1, size);
   const emptyTiles = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
   const target = device.createTexture({
     size: [size, size], format,
@@ -1058,15 +1116,24 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const vp = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.5, 1];
   const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
-  async function renderCenter({ variantKey = "base", view = {}, material = {}, object = {}, textures = {}, volume = emptyTiles, channel = 0 }) {
+  async function renderPixels({
+    variantKey = "base", view = {}, material = {}, object = {}, textures = {},
+    volume = emptyTiles, channel = 0, post = false, deferred = {},
+  }) {
     const variant = variants[variantKey];
+    const gbuffer = variant.role === "deferred";
+    const lighting = variant.role === "tiled_lighting";
     const pipeline = pipelines.get(variantKey);
     const bindingOf = name => variant.bindings.find(b => b.name === name);
     const viewMeta = bindingOf("view");
     const objMeta = bindingOf("objects");
 
-    const viewBuf = device.createBuffer({ size: viewMeta.minimum_size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    queue.writeBuffer(viewBuf, 0, packStruct(viewMeta, {
+    const uniform = (meta, values) => {
+      const buffer = device.createBuffer({ size: meta.minimum_size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      queue.writeBuffer(buffer, 0, packStruct(meta, values));
+      return buffer;
+    };
+    const viewBuf = uniform(viewMeta, {
       view_projection: vp,
       shadow_view_projection: identity,
       eye: [-0.6, 0, 0.8, 0],
@@ -1080,7 +1147,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
       planar_plane: [0, 0, 0, 0],
       planar_transform: [0, 0, 0, 0],
       ...view,
-    }));
+    });
 
     const matData = packMaterialHeap(litLayout, {
       base_color: [0, 0, 0, 1],
@@ -1107,7 +1174,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
     queue.writeBuffer(matBuf, 0, matData);
 
     const objData = packObject192(object);
-    const objBuf = device.createBuffer({ size: Math.max(objMeta.minimum_size, objData.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const objBuf = device.createBuffer({ size: Math.max(objMeta?.minimum_size ?? 0, objData.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     queue.writeBuffer(objBuf, 0, objData);
 
     const tMap = {
@@ -1116,7 +1183,9 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
       prefilter_map: brightCube,
       brdf_lut: brdf2d,
       screen_ao: white2d,
-      reflection_depth: dummyDepth,
+      reflection_depth: lighting ? postDepth : dummyDepth,
+      gb_a: mrt[1], gb_b: mrt[2], gb_c: mrt[3], gb_d: mrt[4],
+      plane0: black2d, plane1: black2d, plane2: black2d, plane3: black2d,
       reflection_velocity: black2d,
       reflection_history: black2d,
       base_color_map: white2d,
@@ -1132,6 +1201,9 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
 
     const groupBindings = g => variant.bindings.filter(b => b.group === g).map(({ name, binding }) => {
       if (name === "view") return { binding, resource: { buffer: viewBuf } };
+      if (name === "deferred_params" || name === "planar_receivers") {
+        return { binding, resource: { buffer: uniform(bindingOf(name), deferred) } };
+      }
       if (name === "user_globals") return { binding, resource: { buffer: userGlobalsBuf } };
       if (name === "material_heap" || name === "materials") return { binding, resource: { buffer: matBuf } };
       if (name === "objects") return { binding, resource: { buffer: objBuf } };
@@ -1149,11 +1221,17 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
     });
 
     const enc = device.createCommandEncoder();
-    const pass = enc.beginRenderPass({ colorAttachments: [{
-      view: target.createView(), loadOp: "clear", clearValue: [0, 0, 0, 0], storeOp: "store",
-    }] });
+    const pass = enc.beginRenderPass({
+      colorAttachments: (gbuffer ? mrt : [target]).map(tex => tex && ({
+        view: tex.createView(), loadOp: "clear", clearValue: [0, 0, 0, 0], storeOp: "store",
+      })),
+      depthStencilAttachment: gbuffer ? {
+        view: postDepth.createView(), depthLoadOp: "clear", depthClearValue: .8, depthStoreOp: "store",
+      } : undefined,
+    });
     pass.setPipeline(pipeline);
-    pass.setVertexBuffer(0, vertexBuffer);
+    if (post) pass.setScissorRect(center, 0, 1, size);
+    if (!lighting) pass.setVertexBuffer(0, vertexBuffer);
     for (let g = 0; g < 3; ++g) {
       const entries = groupBindings(g);
       if (entries.length === 0) continue;
@@ -1162,17 +1240,31 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
         entries,
       }));
     }
-    pass.draw(6);
+    pass.draw(lighting ? 3 : 6);
     pass.end();
     const bytesPerRow = 256;
     const readBuf = device.createBuffer({ size: bytesPerRow * size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    enc.copyTextureToBuffer({ texture: target }, { buffer: readBuf, bytesPerRow }, [size, size]);
+    if (gbuffer) {
+      for (const i of [1, 3, 4]) {
+        enc.copyTextureToBuffer({ texture: mrt[i], origin }, { buffer: readBuf, offset: i * 4 }, [1, 1]);
+      }
+    } else {
+      enc.copyTextureToBuffer({ texture: target }, { buffer: readBuf, bytesPerRow }, [size, size]);
+    }
     queue.submit([enc.finish()]);
     await readBuf.mapAsync(GPUMapMode.READ);
-    const data = new Float16Array(readBuf.getMappedRange().slice(0));
+    const raw = readBuf.getMappedRange().slice(0);
     readBuf.destroy();
-    const c = Math.floor(size / 2);
-    return data[c * (bytesPerRow / 2) + c * 4 + channel];
+    if (gbuffer) {
+      const pixel = i => new Uint8Array(raw, i * 4, 4);
+      return { a: pixel(1), c: pixel(3), d: pixel(4) };
+    }
+    const data = new Float16Array(raw);
+    return (x, y) => data[y * (bytesPerRow / 2) + x * 4 + channel];
+  }
+
+  async function renderCenter(options) {
+    return (await renderPixels(options))(center, center);
   }
 
   const aoOpen = tex2d([0.45, 0.6, 0, 0.8], size, size);
@@ -1459,6 +1551,82 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const foldLit = await renderCenter({ view: foldView, material: matteWhite, textures: { shadow_map: openShadow } });
   const foldShadowed = await renderCenter({ view: foldView, material: matteWhite, textures: { shadow_map: foldShadow } });
 
+  // One texel per pixel. Only (3,3) tilts, so the other three lanes have
+  // identical N, V, L. Fine derivatives broaden the highlight above and left
+  // of the tilt but spare the diagonal. Coarse derivatives affect all alike.
+  quad.forEach(([x, y], i) => vF32.set([(x + 1) / 2, (1 - y) / 2], i * 24 + 10));
+  queue.writeBuffer(vertexBuffer, 0, vRaw);
+  const normalPatch = tex2d([.5, .5, 0, 1], size, size);
+  queue.writeTexture({ texture: normalPatch, origin: [3, 3] }, new Float16Array([.65, .5, 0, 1]),
+    { bytesPerRow: 8 }, [1, 1]);
+  const ortho = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, .5, 1];
+  const highlight = await renderPixels({
+    variantKey: "normalCloth",
+    view: { view_projection: ortho, light_color: [1, 1, 1, 0], env_params: [0, 1, 0, 0] },
+    material: { roughness: .15 },
+    textures: { normal_map: normalPatch, prefilter_map: blackCube },
+  });
+
+  // The orthographic projection is its own inverse. The post at depth .5
+  // has background at .8 just one pixel (2/9 world units) to either side.
+  // Reconstructing across this gap would turn +Z away from the light.
+  const sunPost = {
+    material: matteWhite,
+    deferred: { inverse_vp: ortho },
+    view: { view_projection: ortho, light_direction: [-.8, 0, .6, 0], light_color: [1, 1, 1, 0], env_params: [0, 1, 0, 0] },
+    textures: { prefilter_map: blackCube },
+  };
+  const light = (variantKey, post = false) => renderCenter({ ...sunPost, variantKey, post });
+  const grazing = (variantKey = "resolveBase") => renderCenter({
+    ...sunPost, variantKey, view: { ...sunPost.view, light_direction: [-.2, 0, 1, 0] },
+  });
+  const postForward = await light("base", true);
+  await renderPixels({ ...sunPost, variantKey: "gbBase" });
+  const postWall = await light("resolveBase");
+  const grazingWall = await grazing();
+  const flat = await renderPixels({ ...sunPost, variantKey: "gbBase", post: true });
+  const postBase = await light("resolveBase");
+  const postGeneric = await light("generic");
+  // Clear only the new marker. A legacy pixel still reconstructs from depth.
+  const clearMarker = ({ c }) => {
+    const legacy = c.slice();
+    legacy[3] &= 0x7f;
+    queue.writeTexture({ texture: mrt[3], origin }, legacy, {}, [1, 1]);
+  };
+  clearMarker(flat);
+  const legacyBase = await light("resolveBase");
+  const legacyGeneric = await light("generic");
+  // ClearCoat uses the same bit for a different payload. Its geometry is flat.
+  const coat = await renderPixels({ ...sunPost, variantKey: "gbCoat" });
+  const coatWall = await light("resolveCoat");
+  const coatGeneric = await light("generic");
+
+  // (12,4,3)/13 faces away from the sun. Replace the low 20 bits of A to
+  // simulate a normal map facing the light, preserving roughness and flags.
+  const flattenShading = ({ a }) => {
+    a.set(flat.a.subarray(0, 2));
+    a[2] = (a[2] & 0xf0) | (flat.a[2] & 0x0f);
+    queue.writeTexture({ texture: mrt[1], origin }, a, {}, [1, 1]);
+  };
+  quad.forEach((_, i) => vF32.set([12 / 13, 4 / 13, 3 / 13], i * 24 + 3));
+  queue.writeBuffer(vertexBuffer, 0, vRaw);
+  const tilted = await renderPixels({ ...sunPost, variantKey: "gbBase" });
+  flattenShading(tilted);
+  const tiltBase = await light("resolveBase");
+  const tiltGeneric = await light("generic");
+  const grazingRatio = (await grazing()) / grazingWall;
+
+  const leaf = await renderPixels({
+    ...sunPost, variantKey: "gbLeaf", object: { baked_scale: 1 },
+    textures: { ...sunPost.textures, lightmap: tex2d([0, 0, 0, .25]) },
+  });
+  flattenShading(leaf);
+  const leafBase = await light("resolveLeaf");
+  const leafGeneric = await light("generic");
+  const leafGrazingRatio = (await grazing("resolveLeaf")) / grazingWall;
+  clearMarker(leaf);
+  const legacyLeaf = await light("resolveLeaf");
+
   const error = await device.popErrorScope();
   device.destroy();
   if (error) throw Error(error.message);
@@ -1475,6 +1643,12 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
     nearAlpha, farAlpha, nativeAlpha, orthoAlpha, lensAlpha, nearStripe, farStripe, farBlur, farTilt,
     grazingOpen, grazingMildOccluded, sunLit, sunShadowed, rectBehind,
     terminatorOpaque, terminatorTranslucent, foldLit, foldShadowed,
+    quadFlat: highlight(6, 6), quadDiagonal: highlight(2, 2), quadAbove: highlight(3, 2), quadLeft: highlight(2, 3),
+    postForward, postWall, postCode: flat.c[3], postBase, postGeneric, legacyBase, legacyGeneric,
+    coatCode: coat.c[3], coatWall, coatGeneric, tiltBase, tiltGeneric, grazingRatio,
+    octX: tilted.d[0] * 256 + tilted.d[2], octY: tilted.d[1] * 256 + tilted.d[3],
+    leafCode: leaf.c[3], leafHorizon: leaf.d[0], leafBase, leafGeneric, leafGrazingRatio, legacyLeaf,
+    leafX: leaf.d[1] * 16 + (leaf.d[3] & 15), leafY: leaf.d[2] * 16 + (leaf.d[3] >> 4),
   };
 }
 

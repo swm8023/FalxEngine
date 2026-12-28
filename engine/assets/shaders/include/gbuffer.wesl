@@ -10,12 +10,14 @@
 //   @location(2) gb_b        : Rgba8UnormSrgb (4 B)
 //                              RGB  = BaseColor (hardware sRGB), A = MaterialAO / StaticAO (linear)
 //   @location(3) gb_c        : Rgba8Unorm (4 B)
-//                              R    = Metallic (or Curvature on Subsurface)
+//                              R    = Metallic
 //                              G    = Specular (F0 = 0.08 * Specular; F90 on SpecularTint)
 //                              B    = ExtParam (Horizon on DefaultLit, CoatWeight, Translucency, Anisotropy, SubsurfaceWeight)
 //                              A    = [3:0] ShadingModelID (0..7) | [6:4] MirrorSlot/DivergingFar | [7] SelectiveFlag
 //   @location(4) gb_d        : Rgba8Unorm (4 B)
-//                              RGBA = 32-bit CustomData multiplexed by ShadingModelID (skipped on DefaultLit)
+//                              RGBA = 32-bit CustomData multiplexed by ShadingModelID
+//                              DefaultLit: RGBA = oct16x2 geometry normal. Foliage: R = Horizon, GBA = oct12x2.
+//                              For these two models only, C.a[7] marks a valid geometry normal in D.
 
 public const SHADING_MODEL_UNLIT: u32 = 0u;
 public const SHADING_MODEL_DEFAULT_LIT: u32 = 1u;
@@ -102,6 +104,42 @@ public fn oct_pack_unorm(n: vec3<f32>) -> vec2<f32> {
 
 public fn oct_unpack_unorm(encoded: vec2<f32>) -> vec3<f32> {
     return oct_unpack(encoded * 2.0 - 1.0);
+}
+
+// Store the same facing-corrected vertex normal used by Forward, independently
+// of the normal-mapped shading normal in A. Degenerate inputs keep the depth fallback.
+public fn valid_geom_normal(n: vec3<f32>) -> bool {
+    let len2 = dot(n, n);
+    return len2 > 0.999 && len2 < 1.001;
+}
+
+// DefaultLit stores the high bytes of both coordinates first, then the low bytes.
+public fn pack_geom_normal_16(n: vec3<f32>) -> vec4<f32> {
+    let oct16 = round(oct_pack_unorm(n) * 65535.0);
+    let high_bytes = floor(oct16 / 256.0);
+    return vec4<f32>(high_bytes, oct16 - high_bytes * 256.0) / 255.0;
+}
+
+public fn unpack_geom_normal_16(d: vec4<f32>) -> vec3<f32> {
+    // The texture has already divided each byte by 255, and 65535 = 255 * 257.
+    return oct_unpack_unorm((d.xy * 256.0 + d.zw) / 257.0);
+}
+
+// Foliage reserves D.r for horizon. D.gb hold the high bytes and D.a contains
+// the low four bits of X followed by the low four bits of Y.
+public fn pack_geom_normal_12(n: vec3<f32>) -> vec3<f32> {
+    let oct12 = round(oct_pack_unorm(n) * 4095.0);
+    let high_bytes = floor(oct12 / 16.0);
+    let low_pair = oct12 - high_bytes * 16.0;
+    let packed_low = dot(low_pair, vec2<f32>(1.0, 16.0));
+    return vec3<f32>(high_bytes, packed_low) / 255.0;
+}
+
+public fn unpack_geom_normal_12(gba: vec3<f32>) -> vec3<f32> {
+    let low = round(gba.z * 255.0);
+    let low_y = floor(low / 16.0);
+    let low_pair = vec2<f32>(low - low_y * 16.0, low_y);
+    return oct_unpack_unorm((round(gba.xy * 255.0) * 16.0 + low_pair) / 4095.0);
 }
 
 // Branchless orthonormal basis around a unit normal (Duff et al. 2017).
@@ -195,7 +233,7 @@ fn unproject_pixel(pixel_center: vec2<f32>, depth: f32, inv_size: vec2<f32>, inv
     return p.xyz / max(abs(p.w), 1e-8) * select(1.0, -1.0, p.w < 0.0);
 }
 
-// Reconstruct a silhouette-guarded geometric face normal from Depth32Float using
+// Reconstruct a silhouette-guarded geometric face normal from depth using
 // 3-tap minimum depth difference along X and Y.
 public fn reconstruct_geom_normal(
     depth_tex: texture_depth_2d,

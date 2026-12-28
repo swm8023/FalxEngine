@@ -8,7 +8,9 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 
 **升级至 `FLXSHD02` v6 必须重编着色器库。** [视图常量缓冲](../../../engine/assets/shaders/include/scene_common.wesl)在原有字段后追加 336 B 的[烘焙光遮挡数据](#烘焙光遮挡)，总长从 3136 B 增至 3472 B。[解码器](../../../engine/runtime/fileloader/shader_v2.rs)在 Web、DX12 和 Vulkan 上均拒绝其他版本，即使文件校验和正确也无法混用。用配套的编辑器和构建工具从源码重新生成内置库、工程变体与目标平台发布库，连同匹配的运行时一起更新。[Shader Cook](#独立-shader-cook-与发布合并)会检查缓存对象能否解码。
 
-旧工程沿用 `schema_version = 2` 的材质和原有后处理设置。未指定的各向异性过滤与[局部灯散射](architecture.md#局部灯雾散射)保持关闭。已有的单态光照图和探针继续使用原数据，升级着色器库本身无需重烘。
+旧工程沿用 `schema_version = 2` 的材质和原有后处理设置。未指定的各向异性过滤与[局部灯散射](architecture.md#局部灯雾散射)保持关闭。已有的光照图和探针无需重烘。
+
+几何法线编码与高光抗锯齿沿用 v6 的资源布局。较早的 v6 库仍可解码，但其中已编译的着色器保留原行为。要启用[两类法线的处理](#几何法线与着色法线)，应从同一版本源码重编 Surface 与延迟光照着色器，更新工程和发布包中的着色器库。
 
 内置着色器源位于 `engine/assets/shaders/`，按职责拆分为四个目录，不再平铺混放：
 
@@ -60,13 +62,43 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 | --- | --- |
 | [scene_common.wesl](../../../engine/assets/shaders/include/scene_common.wesl) | 定义 3472 B `View`（含 8 个 `planar_receivers` 和 4 个 `baked_occluders`）、160 B `UserGlobals`、192 B `Object`（3×4 `model_rows`/`prev_model_rows` + 3×3 `normal_meta` 位域压缩）及统一变换/位域读取辅助函数 |
 | [surface.wesl](../../../engine/assets/shaders/include/surface.wesl) | 定义 `VertexIn`、`VertexOut`、`FragmentIn`、`SurfaceData`、`LightingContext` 与法线/细节/UV 辅助函数 |
-| [gbuffer.wesl](../../../engine/assets/shaders/include/gbuffer.wesl) | 固定 5-MRT 紧凑 GBuffer 协议（`SceneColor` + 4×32-bit `GBufferA..D`，物理 20/24 B/px，WebGPU 计费 40 B/sample），编码 8 种 `ShadingModelID`（`0..7`）与轮廓保护几何法线重建 |
+| [gbuffer.wesl](../../../engine/assets/shaders/include/gbuffer.wesl) | 定义[固定 5-MRT 布局](architecture.md#主视图与平面捕获的光照路径)、8 种 `ShadingModelID`、两种几何法线编码和轮廓保护深度重建 |
 | [shading.wesl](../../../engine/assets/shaders/include/shading.wesl) 与 [lighting.wesl](../../../engine/assets/shaders/include/lighting.wesl) | 无 `var<private>` 全局状态的统一多散射 GGX BRDF、方向性 Specular Occlusion、局部光分块与玻璃折射求值，前向与延迟共用 |
 | [passes.wesl](../../../engine/assets/shaders/include/passes.wesl) | 统一声明几何 Pass 规范 `@group(0)` / `@group(2)`，实现 `evaluate_forward_surface` 与 `pack_surface_gbuffer` |
-| [deferred_lighting.wesl](../../../engine/assets/shaders/system/deferred_lighting.wesl) | 通过 `override DEFERRED_SHADING_MODEL: i32 = 0` 编译 8 个变体（`0` = DebugView / 通用回退，`1..=7` = 单模型特化变体，其中 `1 = DefaultLit` 在编译期彻底剥离 `gb_d` 绑定）；单 RenderPass 内按 3-bit 硬件 Stencil 模板测试只遍历当前视图活跃着色模型；同时支持 GBuffer/材质调试视图（`BaseColor`/`Normal`/`Roughness`/`Metallic`/`AO`/`ShadingModel`/`Velocity`） |
+| [deferred_lighting.wesl](../../../engine/assets/shaders/system/deferred_lighting.wesl) | `DEFERRED_SHADING_MODEL` 有 8 个变体。`0` 负责调试视图与通用光照，`1..=7` 各自解码一个模型。Lit 模式在单个 RenderPass 内按 3 位 Stencil 分发活跃模型。`DefaultLit` 特化变体保留 `gb_d` 绑定 |
 | [lit.wesl](../../../engine/assets/shaders/surface/lit.wesl) 与 [unlit.wesl](../../../engine/assets/shaders/surface/unlit.wesl) | 内置 2.0 `StandardLit`（已收敛为单选 `@surface_option @enum_keyword SHADING_MODEL`、`@surface_option USE_TRANSMISSION`、`@enum_keyword AO_SOURCE`、隐藏的 `@bind_keyword` 贴图开关与随 `cull == none` 自动推导的 `DOUBLE_SIDED`）与 `Unlit` 单文件 Surface 着色器 |
 
 内置延迟 `ShadingModelID` 只能选一种。可选值为 `0 = Unlit`、`1 = DefaultLit`、`2 = ClearCoat`、`3 = Cloth`（保留 `translucency` 透光滑条）、`4 = Anisotropic`、`5 = Foliage`、`6 = SpecularTint`、`7 = Subsurface`。自定义前向光照（`CustomForward = 255`）与光学透射走 Forward，不占用延迟模型的 Stencil 位。
+
+### 几何法线与着色法线
+
+[前向与延迟几何入口](../../../engine/assets/shaders/include/passes.wesl)使用两条独立的世界空间法线。几何法线来自插值后的 `fin.world_normal`，归一化后，双面材质会将背向观察者的法线翻转。它参与阴影接收偏移、直射光的半球判断与方向性高光遮蔽。着色法线 `surface.normal_ws` 可以包含法线贴图和细节扰动，延迟路径把它写入 `GBufferA.rg`。调试视图 `Normal` 显示这条着色法线。
+
+#### 写入几何法线
+
+`pack_surface_gbuffer` 为 `DefaultLit` 和 `Foliage` 检查 `0.999 < dot(geom_n, geom_n) < 1.001`。通过时将 `GBufferC.a` 的 bit 7（`selective_flag`）置为 1，在已有 `GBufferD` 中保存八面体编码的两个坐标。该位独立于模板缓冲中的模型编号。
+
+| 模型 | `GBufferD` 布局 | 其余通道 |
+| --- | --- | --- |
+| `DefaultLit`（1） | X、Y 各量化为 16 位。`D.rg` 分别存 X、Y 的高 8 位，`D.ba` 分别存低 8 位 | `C.b` 保存烘焙 `horizon`，`B.a` 保存材质 AO |
+| `Foliage`（5） | `D.r` 保留烘焙 `horizon`。X、Y 各量化为 12 位，`D.gb` 分别存高 8 位，`D.a` 的低半字节存 X 的低 4 位，高半字节存 Y 的低 4 位 | `C.b` 保存透光量，`B.a` 保存 `min(surface.ao, horizon)` |
+
+#### 延迟光照读取与回退
+
+[通用变体与模型特化变体](../../../engine/assets/shaders/system/deferred_lighting.wesl)按相同规则检查模型编号和 bit 7。
+
+- `DefaultLit` 的通用光照分支（`0`）和特化变体（`1`）仅在标记有效时读取 `gb_d`，调用 `unpack_geom_normal_16`。
+- `Foliage` 的通用光照分支（`0`）和特化变体（`5`）都从 `D.r` 读取 `horizon`。标记有效时，`unpack_geom_normal_12` 使用同一次读取取得的 `D.gba`。
+
+旧版或自定义 GBuffer 写入端未提供几何法线时，应为这两种模型保留 `selective_flag = false`。此时 `DefaultLit` 不依赖 D 的内容，`Foliage` 仍要写 `D.r`。旧版 v6 光照着色器只使用原有通道，无法利用新增的几何法线。几何法线退化或标记未置位时，`reconstruct_geom_normal` 分别沿 X、Y 选取深度最接近中心的有效邻点，重建受轮廓保护的面法线。邻点不足或叉积退化时使用着色法线。
+
+其余受光模型继续使用深度重建，bit 7 仍由各模型解释。`ClearCoat` 用它标识 `D.ba` 中的独立清漆法线，`Cloth` 用它区分 `D.r` 中的光泽强度和 `D.rgba` 中的丝绸参数。`Anisotropic`、`SpecularTint`、`Subsurface` 沿用各自的 D 通道布局。
+
+#### 着色法线与粗糙度
+
+`evaluate_forward_surface` 和 `pack_surface_gbuffer` 在一致控制流中对 `surface.normal_ws` 调用 `dpdxFine`、`dpdyFine`。这样每个 2×2 像素组分别按行和列求差，避免部分后端将同一对梯度复用于整组。
+
+设梯度为 `dx`、`dy`，输入粗糙度为 `r`，高光抗锯齿使用 `variance = min(0.015, 0.08 * (dot(dx, dx) + dot(dy, dy)))`，过滤后粗糙度为 `min(1, sqrt(sqrt(r * r * r * r + variance)))`。前向光照直接使用过滤结果，延迟路径将它写入 `GBufferA.b`。`StandardLit` 的纹理 UV 梯度仍用 `dpdx(uv)`、`dpdy(uv)`，各向异性过滤开关保持独立。
 
 ### StandardLit 的纹理过滤与玻璃透射
 
@@ -78,7 +110,7 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 | 沿切线拉长高光 | `SHADING_MODEL` 选 `Anisotropic`，调整 `anisotropy` 和 `anisotropy_rotation` | 只改变着色模型。可与各向异性纹理过滤独立使用 |
 | 让玻璃折射背景 | `USE_TRANSMISSION = true`，`transmission` 大于零 | [队列判定](../../../engine/runtime/fileloader/material_v2.rs)排除没有金属粗糙度贴图的纯金属。贴图可能含非金属像素，着色时逐像素乘以 `1 - metallic` |
 
-[StandardLit](../../../engine/assets/shaders/surface/lit.wesl) 使用引擎的[共享采样器](../../../engine/runtime/render/resource/resource.rs)。各向异性采样器在 Android 上请求 4 倍，其余平台请求 8 倍。优先给掠射角下能看出差异的材质开启。[过滤测试](../../../engine/tools/shader-build/tests/standard_lit_filter.rs)检查默认变体、贴图与采样器配对，以及裁切材质的几何 Pass。
+[StandardLit](../../../engine/assets/shaders/surface/lit.wesl) 使用引擎的[共享采样器](../../../engine/runtime/render/resource/resource.rs)。各向异性采样器在 Android 上请求 4 倍，其余平台请求 8 倍。优先给掠射角下能看出差异的材质开启。[过滤测试](../../../engine/tools/shader-build/tests/standard_lit_filter.rs)检查默认变体、贴图与采样器配对、表面法线的细导数以及裁切材质的几何 Pass。
 
 透射量描述光穿过表面的比例，Alpha 描述覆盖率。透射生效时，Opaque 像素及通过裁剪的 Mask 像素按完全覆盖处理，Blend 保留 Alpha。三者均进入透明队列，与其他透明物一起按深度排序，不写深度和 GBuffer，也不投实心阴影。透射量回到零时恢复原有队列分类。主视图与镜中玻璃的背景来源见[透射快照与镜中玻璃](architecture.md#透射快照与镜中玻璃)。
 

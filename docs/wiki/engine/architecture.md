@@ -211,19 +211,25 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 ### 主视图与平面捕获的光照路径
 
-[主渲染器](../../../engine/runtime/render/pipeline/pipeline.rs) 默认使用 `LightingPath::Deferred`。延迟主视图即使关闭后处理也先运行 `PrePassVelocity`，写深度和速度。开启 AO 时在延迟几何之前运行 `PostPreAoFeature` 产出 `ScreenAO`。Opaque 与 Mask 的 `GBuffer` BasePass 以 `Equal` 比较预通道深度，复用同一 [`Depth24PlusStencil8` 附件](shader-and-material.md#3-bit-stencil-单-renderpass-延迟分发与-depth24plusstencil8)，只更新模板值。BasePass 直接把 HDR `Emissive + BakedDiffuse（含 contact AO、多散射能量与清漆衰减）+ Unlit`（平面捕获同步叠加雾基底并在 `.a` 保留 `opaque_alpha`）写入 `@location(0) SceneColor`，同时通过公共模块 [gbuffer.wesl](../../../engine/assets/shaders/include/gbuffer.wesl)（`falx::gbuffer`）将表面 BRDF 与 `ShadingModelID` 打包写入固定 4×32-bit 的 `GBufferA..D`（纯 GBuffer 16 B/px，`GBufferA/B/D` 采用 `LoadOp::DontCare`，仅 `SceneColor` 与 `GBufferC` 清屏）。`TiledLighting` 与 `PlanarLighting` 首先按深度和 `GBufferC.a` 提前丢弃天空、`Unlit` 及发散透镜非当前场像素，对 `DefaultLit` 跳过 `GBufferD` 读取（仅读 12 B/px），利用 3-tap min-diff 从预通道深度重建受轮廓保护的几何法线（配合阴影通道的硬件 `DepthBias` 抑制自阴影粉刺），再结合 `LightTiles`、阴影、IBL、GTAO、SSR 与 4 槽 `planar_receivers` Uniform，以 `Blend::AdditiveRgb` 仅累加 RGB 辐射度并保留平面捕获 Alpha。关闭后处理时使用独立 `ToneMap`。
+[主渲染器](../../../engine/runtime/render/pipeline/pipeline.rs) 默认使用 `LightingPath::Deferred`。延迟主视图即使关闭后处理也先运行 `PrePassVelocity`，写入深度和速度。开启 AO 时，`PostPreAoFeature` 在延迟几何之前生成 `ScreenAO`。Opaque 与 Mask 的 `GBuffer` BasePass 以 `Equal` 比较预通道深度，复用同一 [`Depth24PlusStencil8` 附件](shader-and-material.md#3-bit-stencil-单-renderpass-延迟分发与-depth24plusstencil8)，只更新模板值。
+
+BasePass 将 HDR `Emissive + BakedDiffuse + Unlit` 写入 `@location(0) SceneColor`。烘焙漫反射已计入接触 AO、多散射能量与清漆衰减。平面捕获还叠加雾基底，并在 Alpha 中保留 `opaque_alpha`。公共模块 [gbuffer.wesl](../../../engine/assets/shaders/include/gbuffer.wesl) 将表面 BRDF 与 `ShadingModelID` 写入 `GBufferA..D`。仅 `SceneColor` 与 `GBufferC` 需要清屏。
+
+`TiledLighting` 与 `PlanarLighting` 通过深度、模板和 `GBufferC.a` 排除天空、`Unlit` 和发散透镜非当前场的像素。`DefaultLit` 与 `Foliage` 可以从 `GBufferD` 取回前向路径使用的插值几何法线，用于阴影偏移、光照方向判断和反射遮蔽。缺少有效编码或模型另有通道用途时，从相邻深度重建。`GBufferA` 独立保存受法线贴图影响的着色法线与经过高光抗锯齿的粗糙度。[两类法线的编码与回退](shader-and-material.md#几何法线与着色法线)在主视图和延迟平面捕获中相同。
+
+光照阶段结合 `LightTiles`、阴影、IBL、GTAO、SSR 与 4 槽 `planar_receivers`，以 `Blend::AdditiveRgb` 仅累加 RGB 辐射度并保留平面捕获 Alpha。关闭后处理时使用独立 `ToneMap`。
 
 [LightTiles](../../../engine/assets/shaders/system/light_tiles.wesl) 每个 16×16 像素块计算两个 32 位掩码。不透明物体使用预深度覆盖的世界坐标包围盒，透明物体使用整块视锥，避免近处玻璃被背后的表面深度剔除。两张表共用一块存储缓冲，支持最多 32 盏局部灯。主方向光独立求值。视图没有局部灯时跳过分块计算。镜子和透镜使用各自的捕获矩阵，发散透镜近场和远场分别生成灯表。
 
-[Lit](../../../engine/assets/shaders/surface/lit.wesl) 与自定义延迟着色器统一采用固定 5-MRT BasePass 协议（`SceneColor` + 4×32-bit GBuffer），物理写入带宽为主视图 20 B/px、平面捕获与回退模式 24 B/px（纯 GBuffer 16 B/px），光照阶段精确 16 张采样纹理（无需 18 纹理特化扩展），并按 WebGPU `target_pixel_byte_cost` 计费规则（`Rgba8`/`Rgb10a2`/`Rg11b10`/`Rgba16F` 各计 8 B/sample，合计 40 B/sample）在设备支持时请求 `max_color_attachment_bytes_per_sample = 40`（不支持时自动降级 `TiledForward`），彻底移除旧 6-RT `deferred_layered`/`tiled_lighting_layered` 变体与 15-bit ID 槽位编码：
+[Lit](../../../engine/assets/shaders/surface/lit.wesl) 与自定义延迟着色器共用固定 5-MRT BasePass（`SceneColor` + 4×32-bit GBuffer）。四张 GBuffer 共占 16 B/px，计入 `SceneColor` 后主视图为 20 B/px，平面捕获与 HDR 格式回退时为 24 B/px。几何法线复用现有通道，无需增加附件或 RenderGraph Pass。光照阶段使用 16 个采样纹理槽。WebGPU 的 `target_pixel_byte_cost` 对这五个附件各计 8 B/sample，设备需支持 `max_color_attachment_bytes_per_sample = 40`。旧的 6-RT `deferred_layered` / `tiled_lighting_layered` 变体和 15-bit ID 槽位编码已移除。
 
 | 目标 | 格式与字节 | 加载策略 | 通道布局与用途 |
 | --- | --- | --- | --- |
 | `@location(0) SceneColor` | 主视图 `Rg11b10Ufloat`（4 B，缺 `RG11B10UFLOAT_RENDERABLE` 自动回退 `Rgba16Float`）；平面捕获固定 `Rgba16Float`（8 B） | `Clear` | BasePass 写入 HDR `Emissive + BakedDiffuse + Unlit` 与平面 `opaque_alpha`；Lighting Pass 通过 `Blend::AdditiveRgb` 累加直射与动态 IBL |
-| `@location(1) GBufferA` | `Rgb10a2Unorm`（4 B） | `DontCare` | `RG10` 10-bit 八面体着色法线，`B10` Roughness，`A2` 标志位（`bit0 ReceiveShadow`、`bit1 HasBake`） |
+| `@location(1) GBufferA` | `Rgb10a2Unorm`（4 B） | `DontCare` | `RG` 存放每轴 10 位的八面体着色法线，`B` 存放 10 位过滤后粗糙度，`A` 的 bit 0 与 bit 1 分别表示 `ReceiveShadow` 和 `HasBake` |
 | `@location(2) GBufferB` | `Rgba8Srgb`（4 B） | `DontCare` | `RGB` 硬件 sRGB BaseColor，`A` 线性 MaterialAO（`DefaultLit`/`ClearCoat`）或 StaticAO |
-| `@location(3) GBufferC` | `Rgba8`（4 B） | `Clear([0;4])` | `R` Metallic（`Subsurface` 复用为曲率），`G` Specular（`F0 = 0.08 * Specular`；`SpecularTint` 复用为 `F90`），`B` ExtParam，`A` 位域（`[3:0] ShadingModelID 0..7`、`[6:4] MirrorSlot/DivergingFar`、`[7] SelectiveFlag`） |
-| `@location(4) GBufferD` | `Rgba8`（4 B） | `DontCare` | 按 `ShadingModelID` 复用的 32-bit `CustomData`（清漆参数与独立 16-bit 清漆法线、织物光泽、各向异性切线角+叠清漆+逆反射、植被透光、着色高光/薄膜 F0、次表面散射颜色与半径）；**`DefaultLit` 跳过采样** |
+| `@location(3) GBufferC` | `Rgba8`（4 B） | `Clear([0;4])` | `R` 为 Metallic，`G` 为 Specular（`F0 = 0.08 * Specular`，`SpecularTint` 用作 `F90`），`B` 为模型扩展参数。`A` 的 `[3:0]` 存 `ShadingModelID`，`[6:4]` 存 `MirrorSlot/DivergingFar`，`[7]` 是按模型解释的 `SelectiveFlag` |
+| `@location(4) GBufferD` | `Rgba8`（4 B） | `DontCare` | `DefaultLit` 可用 RGBA 存每轴 16 位的八面体几何法线。`Foliage` 在 R 保留烘焙 `horizon`，GBA 可存每轴 12 位的几何法线。两者以 `GBufferC.a` 的 bit 7 标记法线有效。其他模型沿用清漆、织物、各向异性、着色高光或次表面散射数据 |
 
 [材质队列](../../../engine/runtime/render/view/queue.rs) 启用延迟路径需要可采样深度、5 个颜色附件、40 B/sample 的附件预算、16 个片元采样纹理槽，以及对应的分块、速度和延迟着色器。能力不足时按可用条件选择 `TiledForward` 或 `Forward`。支持延迟的表面共用 [GBuffer 打包与模型分发](shader-and-material.md#surface-20-协议与-8-种延迟-shadingmodel)。透明、透射及不支持延迟的自定义材质走 Forward。`deferred_primary` 只为主视图启用延迟路径，平面捕获走前向。
 

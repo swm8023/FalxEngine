@@ -16,6 +16,7 @@ import super::gbuffer::{
     SHADING_MODEL_CLOTH, SHADING_MODEL_ANISOTROPIC, SHADING_MODEL_FOLIAGE,
     SHADING_MODEL_SPECULAR_TINT, SHADING_MODEL_SUBSURFACE, SHADING_MODEL_AUTO,
     GBufferOutputs, SurfaceGBufferInput, pack_gbuffer, oct_pack_unorm, encode_tangent_angle,
+    valid_geom_normal, pack_geom_normal_16, pack_geom_normal_12,
 };
 import super::shading::{
     unit_vector, coat_fresnel, surface_to_shading_params,
@@ -127,9 +128,10 @@ public fn evaluate_forward_surface(
     default_shading_model: u32,
     obj: Object,
 ) -> vec4<f32> {
-    // Specular anti-aliasing via normal variance in strictly uniform control flow.
-    let dx = dpdx(surface.normal_ws);
-    let dy = dpdy(surface.normal_ws);
+    // Keep specular AA in uniform flow. Some backends reuse one pair of
+    // normal gradients for the whole pixel quad with default derivatives.
+    let dx = dpdxFine(surface.normal_ws);
+    let dy = dpdyFine(surface.normal_ws);
     let variance = min(0.015, 0.08 * (dot(dx, dx) + dot(dy, dy)));
     let a = surface.roughness * surface.roughness;
     let filtered_rough = min(1.0, sqrt(sqrt(a * a + variance)));
@@ -226,8 +228,9 @@ public fn pack_surface_gbuffer(
     default_shading_model: u32,
     obj: Object,
 ) -> GBufferOutputs {
-    let dx = dpdx(surface.normal_ws);
-    let dy = dpdy(surface.normal_ws);
+    // Match the per-row and per-column normal gradients used by Forward.
+    let dx = dpdxFine(surface.normal_ws);
+    let dy = dpdyFine(surface.normal_ws);
     let variance = min(0.015, 0.08 * (dot(dx, dx) + dot(dy, dy)));
     let a = surface.roughness * surface.roughness;
     let filtered_rough = min(1.0, sqrt(sqrt(a * a + variance)));
@@ -361,6 +364,10 @@ public fn pack_surface_gbuffer(
             out.ao = static_ao;
             out.ext_param = sp.cloth_translucency;
             out.custom_data = vec4<f32>(horizon, 0.0, 0.0, 0.0);
+            out.selective_flag = valid_geom_normal(geom_n);
+            if (out.selective_flag) {
+                out.custom_data = vec4<f32>(horizon, pack_geom_normal_12(geom_n));
+            }
         }
         case SHADING_MODEL_SPECULAR_TINT: {
             out.shading_model = SHADING_MODEL_SPECULAR_TINT;
@@ -383,7 +390,10 @@ public fn pack_surface_gbuffer(
             out.shading_model = SHADING_MODEL_DEFAULT_LIT;
             out.ao = surface.ao;
             out.ext_param = horizon;
-            out.custom_data = vec4<f32>(0.0);
+            out.selective_flag = valid_geom_normal(geom_n);
+            if (out.selective_flag) {
+                out.custom_data = pack_geom_normal_16(geom_n);
+            }
         }
     }
 

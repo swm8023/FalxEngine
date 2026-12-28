@@ -42,6 +42,33 @@ fn check_samples(wgsl: &str, shader: &ShaderEntry, surface: bool, sampler: u32) 
         }
     }
     assert_eq!(actual, expected, "{}", module.entry_points[0].name);
+
+    // Specular AA must measure each row/column of the pixel quad, even on
+    // backends where the default derivative is coarse. Ignore vec2 UV gradients.
+    if surface {
+        use naga::{DerivativeAxis as Axis, DerivativeControl::Fine, Expression, TypeInner};
+        let mut normal_gradients = BTreeSet::new();
+        for (handle, function) in module.functions.iter() {
+            for (_, expression) in function.expressions.iter() {
+                let Expression::Derivative { axis, ctrl, expr } = *expression else {
+                    continue;
+                };
+                if let TypeInner::Vector {
+                    size: naga::VectorSize::Tri,
+                    ..
+                } = info[handle][expr].ty.inner_with(&module.types)
+                {
+                    normal_gradients.insert((axis, ctrl));
+                }
+            }
+        }
+        assert_eq!(
+            normal_gradients,
+            BTreeSet::from([(Axis::X, Fine), (Axis::Y, Fine)]),
+            "{} normal derivatives",
+            module.entry_points[0].name
+        );
+    }
 }
 
 #[test]

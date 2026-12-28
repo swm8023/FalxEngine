@@ -1222,20 +1222,17 @@ fn custom_deferred_shader_shares_gbuffer_and_non_deferred_routes_to_extras() {
 
 #[test]
 fn stencil_deferred_dispatches_only_active_shading_models_in_single_render_pass() {
-    let mut lib = deferred_library();
-    let mk_b = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
-        group,
-        binding,
-        name: name.into(),
-        kind,
-        stages: vec![Stage::Vertex, Stage::Fragment],
-        minimum_size: None,
-        fields: Vec::new(),
-    };
-    let ro_storage = BindingKind::Storage { read_only: true };
+    check_stencil_deferred_dispatch(false);
+}
 
-    // Upgrade DeferredLighting in this test library to 8 specialized variants (0..=7),
-    // with variant 1 (DefaultLit) stripping `gb_d`.
+#[test]
+fn stencil_deferred_accepts_legacy_default_lit_without_gbuffer_d() {
+    check_stencil_deferred_dispatch(true);
+}
+
+fn check_stencil_deferred_dispatch(legacy_default_lit: bool) {
+    let mut lib = deferred_library();
+    // Older libraries stripped gb_d only from the specialized DefaultLit variant.
     let dl = lib
         .shaders
         .iter_mut()
@@ -1253,7 +1250,7 @@ fn stencil_deferred_dispatches_only_active_shading_models_in_single_render_pass(
             &v.values,
             Some(&["DEFERRED_SHADING_MODEL".into()]),
         );
-        if sm == 1 {
+        if legacy_default_lit && sm == 1 {
             v.bindings.retain(|b| b.name != "gb_d");
         }
         dl.variants.push(v);
@@ -1391,5 +1388,4 @@ fn stencil_deferred_dispatches_only_active_shading_models_in_single_render_pass(
         vec![1, 7],
         "must emit exactly 2 specialized fullscreen lighting draws paired with active models [1, 7]"
     );
-    let _ = (mk_b, ro_storage);
 }

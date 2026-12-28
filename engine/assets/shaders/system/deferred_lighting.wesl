@@ -2,8 +2,7 @@
 //
 // Specializes per ShadingModel via `DEFERRED_SHADING_MODEL` (`0` = DebugView / generic,
 // `1..=7` = single-model minimal variants dispatched via 3-bit hardware Stencil inside
-// one single RenderPass). `1` (DefaultLit) strips `gb_d` and extended BRDF unpacking
-// completely at compile time.
+// one single RenderPass). Each specialized variant only decodes its own GBufferD layout.
 
 import falx::scene_common::{view, PlanarReceiver};
 import falx::gbuffer::{
@@ -12,6 +11,7 @@ import falx::gbuffer::{
     SHADING_MODEL_SPECULAR_TINT, SHADING_MODEL_SUBSURFACE,
     unpack_gbuffer_c, unpack_gbuffer_ab, unpack_gbuffer_d,
     oct_unpack_unorm, decode_tangent_angle, reconstruct_geom_normal,
+    unpack_geom_normal_16, unpack_geom_normal_12,
 };
 import falx::shading::{unit_vector, default_shading_params};
 import falx::lighting::{empty_planar_hit, sample_plane_tex, shade_full_surface};
@@ -130,7 +130,22 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
         * select(1.0, view.planar_transform.y, capture);
 
     let n = ab.normal;
-    let geom_n = reconstruct_geom_normal(reflection_depth, coord, dims, deferred_params.inverse_vp, world, depth, v, n);
+    // Share the extended models' D load with Foliage. Legacy DefaultLit
+    // writers leave bit 7 clear and do not need to supply data in D.
+    var d = vec4<f32>(0.0);
+    if (DEFERRED_SHADING_MODEL != 1 && (DEFERRED_SHADING_MODEL != 0 || c.shading_model != SHADING_MODEL_DEFAULT_LIT)) {
+        d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
+    }
+    var geom_n = n;
+    if ((DEFERRED_SHADING_MODEL == 0 || DEFERRED_SHADING_MODEL == 1)
+        && c.shading_model == SHADING_MODEL_DEFAULT_LIT && c.selective_flag) {
+        geom_n = unpack_geom_normal_16(textureLoad(gb_d, coord, 0));
+    } else if ((DEFERRED_SHADING_MODEL == 0 || DEFERRED_SHADING_MODEL == 5)
+        && c.shading_model == SHADING_MODEL_FOLIAGE && c.selective_flag) {
+        geom_n = unpack_geom_normal_12(d.gba);
+    } else {
+        geom_n = reconstruct_geom_normal(reflection_depth, coord, dims, deferred_params.inverse_vp, world, depth, v, n);
+    }
 
     let dielectric_scalar = 0.08 * c.specular;
     let base_f0 = mix(vec3<f32>(dielectric_scalar), ab.base_color, c.metallic);
@@ -138,16 +153,13 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
     var horizon = ab.ao;
 
     if (DEFERRED_SHADING_MODEL == 1) {
-        // Specialized DefaultLit: completely skips GBuffer D (binding stripped at compile time).
         horizon = c.ext_param;
     } else if (DEFERRED_SHADING_MODEL == 2) {
-        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
         sp.coat_weight = c.ext_param;
         sp.coat_roughness = d.r;
         horizon = d.g;
         sp.coat_n = select(unit_vector(mix(geom_n, n, 0.67)), oct_unpack_unorm(d.ba), c.selective_flag);
     } else if (DEFERRED_SHADING_MODEL == 3) {
-        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
         sp.cloth_translucency = c.ext_param;
         if (c.selective_flag) {
             sp.cloth_sheen = d.r;
@@ -155,21 +167,17 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
             sp.silk = vec4<f32>(d.rgb * d.rgb, d.a);
         }
     } else if (DEFERRED_SHADING_MODEL == 4) {
-        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
         sp.anisotropy = c.ext_param;
         sp.fiber_axis = decode_tangent_angle(n, d.r);
         sp.retro = d.a;
     } else if (DEFERRED_SHADING_MODEL == 5) {
-        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
         sp.cloth_translucency = c.ext_param;
         horizon = d.r;
     } else if (DEFERRED_SHADING_MODEL == 6) {
-        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
         sp.f0 = d.rgb * d.rgb;
         sp.f90 = vec3<f32>(c.specular);
         sp.retro = c.ext_param;
     } else if (DEFERRED_SHADING_MODEL == 7) {
-        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
         sp.subsurface_weight = c.ext_param;
         sp.subsurface_color = d.rgb * d.rgb;
         sp.subsurface_radius = d.a * 2.0;
@@ -178,7 +186,6 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
         if (c.shading_model == SHADING_MODEL_DEFAULT_LIT) {
             horizon = c.ext_param;
         } else {
-            let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
             switch c.shading_model {
                 case SHADING_MODEL_CLEAR_COAT: {
                     sp.coat_weight = c.ext_param;
