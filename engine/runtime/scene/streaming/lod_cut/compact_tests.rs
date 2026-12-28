@@ -424,3 +424,75 @@ fn prefetch_cancels_and_empty_exception_does_not_restore_geometry_default() {
     assert!(w.ecs.get::<MeshRenderer>(e).is_none());
     assert!(w.ecs.get::<MeshBinding>(e).is_none());
 }
+
+#[test]
+fn repeated_play_stop_drains_live_and_detached_holders() {
+    use crate::{
+        application::{Application, WorldCommand},
+        fileloader::cooked::SceneAsset,
+        gameplay::{PlayConfig, WORLD_PLAY},
+    };
+    struct Install;
+    impl WorldCommand for Install {
+        type Reply = Entity;
+        fn apply(self, app: &mut Application) -> Entity {
+            let w = app.worlds.get_mut(&WORLD_PLAY).unwrap();
+            install(w, true, 1.);
+            install(w, true, 1.)
+        }
+    }
+    struct Remove(Entity);
+    impl WorldCommand for Remove {
+        type Reply = ();
+        fn apply(self, app: &mut Application) {
+            app.worlds.get_mut(&WORLD_PLAY).unwrap().ecs.despawn(self.0);
+        }
+    }
+    let mut app = Application::default();
+    let scene = SceneAsset::default();
+    let mesh = uid("G0");
+    for _ in 0..4 {
+        app.start_play_session(
+            PlayConfig {
+                world_id: WORLD_PLAY,
+                ..Default::default()
+            },
+            None,
+            &scene,
+            640,
+            480,
+        )
+        .unwrap();
+        let entity = app.dispatch(Install);
+        app.simulate(1. / 60.).unwrap();
+        assert_eq!(
+            app.lifecycle
+                .entry(mesh, ResourceKind::Mesh)
+                .unwrap()
+                .ref_count,
+            2
+        );
+        let w = &app.worlds[&WORLD_PLAY];
+        let table = w.ecs.resource::<MeshDescriptors>();
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.override_count(), 1);
+        println!(
+            "PIE descriptors={:?} leases={}",
+            table.memory(),
+            app.lifecycle.stats().active_leases
+        );
+        app.dispatch(Remove(entity));
+        // No intervening demand tick: stop must drain the hook's queue too.
+        app.stop_play_session(None);
+        assert!(!app.worlds.contains_key(&WORLD_PLAY));
+        assert_eq!(app.lifecycle.stats().active_leases, 0);
+        assert_eq!(
+            app.lifecycle
+                .entry(mesh, ResourceKind::Mesh)
+                .unwrap()
+                .ref_count,
+            0
+        );
+        assert_eq!(app.drain_lifecycle_actions().iter().filter(|action| matches!(action,crate::residency::LifecycleAction::CancelLoad { uid, kind:ResourceKind::Mesh } if *uid==mesh)).count(),1);
+    }
+}

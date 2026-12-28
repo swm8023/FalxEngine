@@ -174,6 +174,8 @@ pub struct AssetLifecycleEntry {
     pub gpu_refs: u32,
     // Set when the current CPU version is handed to the renderer.
     pub(crate) gpu_submitted: bool,
+    // AssetStore keeps monotonically increasing versions across eviction.
+    pub(crate) retired_version: u64,
     pub gpu_failure: Option<String>,
     pub required_refs: u32,
     pub pin_count: u32,
@@ -195,6 +197,7 @@ impl AssetLifecycleEntry {
             ref_count: 0,
             gpu_refs: 0,
             gpu_submitted: false,
+            retired_version: 0,
             gpu_failure: None,
             required_refs: 0,
             pin_count: 0,
@@ -229,10 +232,15 @@ pub enum GpuResidencyEvent {
         version: u64,
         vram_bytes: u64,
     },
-    Evicted {
+    /// A renderer cache removed this specific payload. Its GPU object may
+    /// still be in the frame-safe retire queue.
+    RemovedVersion {
         uid: AssetUid,
         kind: ResourceKind,
+        version: u64,
     },
+    /// Unversioned invalidation for legacy hosts and explicit device events.
+    Evicted { uid: AssetUid, kind: ResourceKind },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
