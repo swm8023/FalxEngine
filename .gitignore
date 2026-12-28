@@ -19,6 +19,15 @@
 !/examples/college-office/assets/ui/tour_sc.ttf
 !/examples/college-office/assets/ui/tour_sc.ttf.meta
 !/examples/college-office/assets/ui/tour_sc.LICENSE.txt
+# Rebuild the converted Hidden Alley and workshop with engine/tools/after_rain/assemble.py.
+/examples/after-the-rain/assets/models/alley/
+/examples/after-the-rain/assets/materials/alley/
+# The rain material binds the generated asphalt map and selected ripple quality.
+/examples/after-the-rain/assets/materials/rain/puddle.material.toml
+/examples/after-the-rain/assets/materials/rain/puddle.material.toml.meta
+/examples/after-the-rain/assets/textures/alley/
+/examples/after-the-rain/assets/scenes/main.scene.toml
+/examples/after-the-rain/assets/env/street.hdr*
 .falx/
 __pycache__/
 *.pyc

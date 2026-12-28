@@ -113,8 +113,11 @@ def bake_reflections(output_path, *, probes, width=512, size=256, samples=64,
         # +X is forward, +Z is up, -Y is right. This matches equirect_uv()
         # in the Falx IBL cooker after converting coordinates to (x,z,-y).
         obj.rotation_euler = (math.pi / 2, 0, -math.pi / 2)
-        output = Path(tmp) / "capture.bin"
-        with output.open("wb") as out:
+        # Only the EXR belongs in the private scratch directory. On Windows
+        # a rename would carry its restricted permissions into the asset tree.
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as out:
+            output = Path(out.name)
+            stack.callback(output.unlink, missing_ok=True)
             magic = b"FLXRCP02" if switches else b"FLXRCP01"
             out.write(struct.pack("<8sIII", magic, len(probes), size, width))
             for descriptor in descriptors:
