@@ -33,7 +33,7 @@ export interface MeshProjection {
   model: {
     uid: string;
     slots: MeshSlot[];
-    levels: { geometry: string; ranges: string[]; exceptions: MeshSlot[] }[];
+    levels: { geometry: string; ranges: string[]; exceptions?: MeshSlot[] }[];
     lod: { metric: string; thresholds: number[]; lod_range: number | null; entry_lod: number; hysteresis_ratio: number; preload_margin_ratio: number };
   };
   component: MeshRendererData;

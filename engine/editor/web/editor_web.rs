@@ -2581,7 +2581,9 @@ enum MapOperation {
     Cancel,
     Save,
     Saved {
-        reply: SaveReply,
+        // Internally tagged enums buffer object keys as strings. Let the
+        // JSON deserializer convert published.cells keys back to u32.
+        reply: Value,
     },
     Rejected {
         ticket: String,
@@ -2649,6 +2651,7 @@ pub fn editor_map_command() -> i32 {
                 );
             }
             MapOperation::Saved { reply } => {
+                let reply: SaveReply = serde_json::from_value(reply).map_err(|e| Error(e.to_string()))?;
                 if let Some(p) = &reply.published {
                     let tx = m.tx()?;
                     ensure(tx.matches_save(&reply), "stale publication")?;

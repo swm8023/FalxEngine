@@ -39,7 +39,7 @@ export class WorldHierarchy {
   get selected() { return this.nodes.get(this.selection.get(this.world) ?? ""); }
   get(key: string) { return this.nodes.get(key); }
   get indexed() { return this.indexVersion === this.cursor?.version; }
-  select(key: string) { this.selection.set(this.world, key); }
+  select(key: string, world = this.world) { this.selection.set(world, key); }
   subscribe(world: number) {
     this.world = world;
     this.cursor = null;

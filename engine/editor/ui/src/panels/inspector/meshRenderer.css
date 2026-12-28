@@ -1,0 +1,24 @@
+.mesh-inspector, .mesh-block, .mesh-slot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.mesh-block {
+  padding: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.mesh-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.mesh-slot { padding-top: 7px; border-top: 1px solid var(--border); }
+.mesh-inspector code { display:block; font-size:11px; color:var(--text-secondary); }
+.mesh-inspector select { max-width:100%; min-width:0; }
+.mesh-inspector b { color:var(--kind-mesh); }

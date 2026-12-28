@@ -182,13 +182,24 @@ export class EditorEngineBridge implements EngineBridge {
 
     this.client.attachMap(bootstrapData);
     const maps = new MapClient(engine, bootstrapData, message => pushLog(message, true));
-    await maps.open();
+    const disposeMap = () => maps.dispose();
+    signal.addEventListener("abort", disposeMap, {once:true});
+    try {
+      await maps.open();
+      signal.throwIfAborted();
+    } finally {
+      signal.removeEventListener("abort", disposeMap);
+    }
     let opened = bootstrapData;
     if (maps.legacy) {
       maps.dispose();
       opened = await this.client.bootstrap();
     } else {
       this.maps = maps;
+      if (engine.attached && maps.status().play) {
+        const play = this.getPlayState();
+        useEditorStore.setState({playStatus:play.status, playActiveScene:play.activeScene});
+      }
       if (isNative) void this.compileProjectShaders();
     }
     signal.throwIfAborted();

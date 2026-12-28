@@ -1,6 +1,37 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { WorldHierarchy, focusPose } from "./worldHierarchy.ts";
+import { requestMap } from "./mapClient.ts";
+
+test("Map reads, Cook and saves bypass cache, and writes never auto-replay", async t => {
+  const signal = new AbortController().signal;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(options.cache, "no-store");
+    assert.equal(options.credentials, "same-origin");
+    calls.push(options.method);
+    return options.method === "PUT" ? new Response("lost", {status:503}) : new Response("ok");
+  });
+  for (const method of ["GET","POST"]) {
+    const output = await requestMap({method,path:"/api/project/map",body:{}},signal,assert.fail);
+    assert.equal(new TextDecoder().decode(output),"ok");
+  }
+  await assert.rejects(requestMap({method:"PUT",path:"/api/project/map",body:{}},signal,assert.fail),/503/);
+  assert.deepEqual(calls,["GET","POST","PUT"]);
+});
+
+test("collapse, search and reparent update the visible window", () => {
+  const h = new WorldHierarchy();
+  h.subscribe(4);
+  h.apply(page(4,1,[row("a",[1]),row("b",[2],"a"),row("c",[3],"b"),row("d",[4])],true));
+  assert.equal(h.window(2,1)[0].depth,2);
+  h.toggle("1");
+  assert.equal(h.count(),2);
+  assert.equal(h.window(0,1,"c")[0].node.key,"3");
+  h.apply(page(4,2,[row("b",[2],"d")]));
+  assert.equal(h.count(),4);
+  assert.deepEqual(h.window(1,3).map(r=>r.node.key),["4","2","3"]);
+});
 
 const row = (entity, path, parent = null) => ({ entity, path, parent, name: entity, order: 0 });
 const page = (world, sequence, rows, snapshot = false, removed = [], version = "a", instance = world) =>

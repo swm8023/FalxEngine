@@ -6,6 +6,7 @@ import { PropertyRow } from "@/components/properties/PropertySheet";
 import { ToggleSwitch } from "@/components/properties/SelectAndFlags";
 import { VectorInput } from "@/components/properties/VectorInput";
 import { confirmRemoval } from "@/core/entityReferences";
+import { MapInspector } from "./inspector/MapInspector";
 import { ComponentInspector } from "./ComponentInspector";
 import { useMotion } from "@/core/motion";
 import { MotionInspector } from "./MotionPreview";
@@ -724,6 +725,7 @@ export const InspectorPanel: React.FC = () => {
       ? "贴图导入规则"
       : "属性检查器";
 
+  const mapInspector = bridge?.maps && activeTab.kind === "scene" && (playLocked || !asset) ? bridge.maps : undefined;
   const showToolbar =
     (activeTab.kind === "scene" && Boolean(entity)) ||
     activeTab.kind === "material" ||
@@ -788,8 +790,9 @@ export const InspectorPanel: React.FC = () => {
             <span>Play Mode 运行中（检查器只读锁定，点击 Stop 后恢复编辑）</span>
           </div>
         )}
+        {mapInspector && <MapInspector maps={mapInspector}/>}
         <div style={playLocked ? { pointerEvents: "none", opacity: 0.65, display: "flex", flexDirection: "column", gap: 7 } : { display: "flex", flexDirection: "column", gap: 7 }}>
-          {activeTab.kind === "material" ? (
+          {mapInspector ? null : activeTab.kind === "material" ? (
             snapshot.assets.find((a) => a.uid === activeTab.uid)?.subName ? (
               <PropCard title="内嵌材质" badge="只读">
                 <strong>{activeTab.packagePath}</strong>

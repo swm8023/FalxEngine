@@ -103,7 +103,14 @@ export class MapClient {
   async open(uid = this.map, initial = true, data = this.info) {
     if (this.busy || this.playing) throw new Error("请先结束当前地图操作");
     if (initial && this.engine.attached) {
-      const state = this.status();
+      let state: Status;
+      try { state = this.status(); }
+      catch (error) {
+        // A WebView reload can also reattach to an existing source editor.
+        if (!String(error).includes("no Map session")) throw error;
+        this.legacy = true;
+        return;
+      }
       this.map = state.map;
       this.playing = state.play;
     } else {
@@ -214,15 +221,18 @@ export class MapClient {
     const ticket = this.command<RequestSpec & { ticket: string }>("save");
     const signal = this.transport.signal;
     this.busy = true;
+    let written = false;
     try {
       const bytes = await requestMap(ticket, signal, this.report);
+      written = true;
       signal.throwIfAborted();
       const reply = JSON.parse(this.engine.decoder.decode(bytes));
       this.command("saved", { reply });
       await this.drain(signal);
       this.info.revision = reply.revision;
     } catch (e) {
-      if (!signal.aborted && e instanceof HttpError && e.status < 500) this.command("rejected", { ticket: ticket.ticket });
+      if (!written && !signal.aborted && e instanceof HttpError && e.status < 500)
+        this.command("rejected", { ticket: ticket.ticket });
       throw e;
     } finally { this.busy = false; }
   }
@@ -306,7 +316,7 @@ export class MapClient {
     if (changed) this.notify();
   }
   select(key: string) {
-    this.tree.select(key);
+    this.tree.select(key, this.playing ? 4 : 1);
     this.subscribe();
     this.notify();
   }
@@ -320,7 +330,7 @@ export class MapClient {
   }
   edit(key: string, value: object) {
     const path = this.tree.selected?.live?.path;
-    if (!path || this.playing || this.info.read_only) throw new Error("当前对象不可写");
+    if (path?.length !== 1 || this.playing || this.info.read_only) throw new Error("当前对象不可写");
     this.command("component", { path, key, value });
     this.refresh();
   }
