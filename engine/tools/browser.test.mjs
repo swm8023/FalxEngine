@@ -1371,8 +1371,8 @@ test(
 );
 
 test("Shader downloads recover from interruptions without reloading successful objects", { timeout: 150000 }, async () => {
-  await mkdir("build/verification", { recursive: true });
-  const root = await mkdtemp("build/verification/shader-delivery-");
+  await mkdir("build/verification/ecs-v2-h-validation", { recursive: true });
+  const root = await mkdtemp("build/verification/ecs-v2-h-validation/shader-delivery-");
   const project = resolve(root, "project");
   let server, browser;
   try {
@@ -1446,8 +1446,8 @@ test(
   "Shader & Material 2.0 demo: Auto-UI, incremental single-shader compile, .wesl error line reporting, ghost-texture cleanup, and GBuffer debug views",
   { timeout: 240000 },
   async t => {
-    await mkdir("build/verification", { recursive: true });
-    const root = await mkdtemp("build/verification/shader-v2-e2e-");
+    await mkdir("build/verification/ecs-v2-h-validation", { recursive: true });
+    const root = await mkdtemp("build/verification/ecs-v2-h-validation/shader-v2-e2e-");
     t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
     const projectDir = resolve(root, "shader-material-v2-demo");
     await copyFreshProject("examples/shader-material-v2-demo", projectDir);
@@ -1597,3 +1597,100 @@ test(
     }
   }
 );
+
+for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"]) {
+  const local = example === "rain" || example === "starfall";
+  test("Play and return to the editor in " + example, {
+    timeout: 480000, skip: local && !process.env["FALX_CITY_" + example.toUpperCase()],
+  }, async t => {
+    const dir = "build/verification/ecs-v2-h-validation";
+    await mkdir(dir, { recursive: true });
+    const root = await mkdtemp(dir + "/play-");
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+    const project = resolve(root, "project");
+    await copyFreshProject(resolve(local ? dir : "examples", example), project);
+    const server = await start(buildCli(), ["serve", "--project", project, "--host", "127.0.0.1", "--port", "0"]);
+    let browser;
+    try {
+      browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      const errors = [], counts = new Map();
+      page.on("pageerror", err => errors.push(err.message));
+      page.on("response", res => {
+        const path = new URL(res.url()).pathname;
+        if (path.startsWith("/api/gameplay/") || path.startsWith("/api/project/") || path.endsWith(".fcook")) {
+          const key = (path.endsWith(".fcook") ? "fcook" : path) + "/" + res.status();
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+      });
+      let delayed, attempts = 0;
+      if (example === "starfall") {
+        await page.route(/\.fcook(\?|$)/, async route => {
+          const url = route.request().url();
+          delayed ??= url;
+          if (url === delayed && ++attempts === 1) {
+            await new Promise(resolve => setTimeout(resolve, 300));
+            return route.fulfill({ status: 503, body: "temporary interruption" });
+          }
+          return route.continue();
+        });
+      }
+      const viewport = page.locator("#viewport");
+      const startTime = performance.now();
+      const report = phase => t.diagnostic(JSON.stringify({
+        phase, ms: Math.round(performance.now() - startTime), requests: Object.fromEntries(counts),
+      }));
+      try {
+        await page.goto(server.base);
+        await page.waitForSelector('#viewport[data-assets-settled="true"]', { timeout: 120000 });
+        report("edit");
+        assert.equal(counts.get("/api/gameplay/build/200"), undefined);
+        await page.locator('[data-dock="console"]').click();
+        const [build] = await Promise.all([
+          page.waitForResponse(r => new URL(r.url()).pathname === "/api/gameplay/build", { timeout: 180000 }),
+          page.locator("#vt-play").click(),
+        ]);
+        if (!build.ok()) assert.fail("Gameplay build " + build.status() + ": " + (await build.text()).slice(-2000));
+        await page.waitForSelector('#vt-play-status[data-status="playing"]', { timeout: 180000 });
+        await page.waitForSelector('#viewport[data-assets-settled="true"]', { timeout: 90000 });
+        report("play");
+        assert.ok(counts.get("/api/gameplay/build/200"));
+        if (example === "starfall") {
+          assert.ok(attempts >= 2, "interrupted Cook request was not retried");
+          await page.waitForFunction(() => document.querySelector("#logs")?.textContent.includes("STARFALL ready"), undefined, { timeout: 75000 });
+        }
+        if (example === "world-streaming-demo") {
+          // Stage 6 begins the retreat at 320 m. Stage 0 logs the state after
+          // reaching 520 m, before the next approach changes residency.
+          await page.waitForFunction(() => document.querySelector("#logs")?.textContent.includes("WORLD_STREAMING_STAGE stage=0"));
+          const logs = await page.locator("#logs").textContent();
+          const stage = n => logs.match(new RegExp("WORLD_STREAMING_STAGE stage=" + n + " z=[0-9.]+ mounted_boxes=(\\d+) split_groups=(\\d+)"));
+          const near = stage(4), far = stage(0);
+          assert.ok(near && far && +near[1] > +far[1] && +near[2] > +far[2], logs);
+          assert.match(logs, /WORLD_STREAMING_EVICT reclaimed=[1-9]/);
+          assert.match(logs, /night_lights=true.*night_lights=false/s);
+          t.diagnostic(near[0] + " -> " + far[0]);
+        }
+        if (example === "rain") {
+          await viewport.click();
+          for (const key of ["1", "l", "o"]) {
+            await page.keyboard.press(key, { delay: 120 });
+            await page.waitForTimeout(1700);
+            const image = await viewport.screenshot({ path: resolve(dir, "rain-" + key + ".png") });
+            assert.ok(image.length > 15000);
+          }
+        }
+        await page.keyboard.press("Shift+Escape");
+        await page.waitForSelector('#viewport[data-play-status="editing"]');
+        assert.deepEqual(errors, []);
+      } finally {
+        report("end");
+        t.diagnostic(JSON.stringify(await viewport.evaluate(el => el.dataset).catch(() => ({}))));
+        t.diagnostic((await page.locator("#logs").textContent({ timeout: 1000 }).catch(() => ""))?.slice(-500));
+      }
+    } finally {
+      await browser?.close();
+      server.process.kill();
+    }
+  });
+}

@@ -46,15 +46,20 @@
 
 **Files:**
 - Modify: `engine/tools/browser.test.mjs`
-- Modify: `engine/tools/host.test.mjs`
+- Test/Verify: `engine/tools/host.test.mjs`（沿用已有协议重试与 Wasm 测试）
 - Modify: `engine/tools/web-compression.test.mjs`
 - Create: `docs/plans/2026-12-28-ecs-world-streaming-v2/workflow-results.md`
 - Test/Verify: `cargo test --workspace --release --locked`
 
 **Acceptance:** 逐项留存目标端、构建、加载、材质和失败恢复证据，未执行的检查单列，禁止用样例替代真实工程通过结论。
 
-- [ ] **Step 1:** 运行 cargo test --workspace --release --locked 和 npm run editor:typecheck，核查 Windows、Web 与 Android 工具链及主线混合光照样例。
+- [x] **Step 1:** 运行 cargo test --workspace --release --locked 和 npm run editor:typecheck，核查 Windows、Web 与 Android 工具链及主线混合光照样例。
 - [ ] **Step 2:** 用小场景和流送样例走打开、移动、保存、重开和 Play。以隔离验证副本检查星陨前线机库、三张战斗地图及返回，不覆盖用户资产。
-- [ ] **Step 3:** 检查静态发布、预压缩、外部 no-store、贴图策略、Shader 增量与回退、弱网失败重试，记录分阶段请求与画面。
+- [x] **Step 3:** 检查静态发布、预压缩、外部 no-store、贴图策略、Shader 增量与回退、弱网失败重试，记录分阶段请求与画面。
 - [ ] **Step 4:** 运行 `cargo test --workspace --release --locked`。保存各平台命令、版本、日志结论和未测项。将证据交集成核对 16 项验收并按实测结果更新总规格指定的七篇 wiki。
-- [ ] **Step 5:** 通过后更新本计划的进度和证据，按 H2 负责的文件执行 git-workflow checkpoint。
+- [x] **Step 5:** 已验证的 H2 回归、复现用例和[工作流报告](workflow-results.md)独立执行 git-workflow checkpoint。
+
+- [x] Release 工作区与 editor:typecheck 通过。Windows 编辑器、静态 Web 和 Android APK 构建通过。DX12 与 Vulkan 光照读回通过。host 11、压缩与服务 5、浏览器筛选 6 项全部通过。
+- [x] 两个样例现版 Web Play 和返回，工程服务浮点保真对照的移动、重试保存、重开与 Play。独立工程副本的混合光照操作、星陨前线模块与三图任务、返回、WebGPU 材质和遮挡检查通过。
+- [ ] Step 2 的 JS 普通整数往返失败。复现与调用点交集成。G 新 UI 的编辑至 Play 串联待合入后联测。
+- [ ] Step 4 的工作区复跑和证据已完成，16 项合验与七篇 wiki 留给集成。无专用实体设备，未跑 Android 安装、桌面 UI 和真实公网测试。
