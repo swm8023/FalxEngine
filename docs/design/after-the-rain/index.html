@@ -1,0 +1,945 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0e1012">
+<title>雨后巷口 / After the Rain · Falx 实机剪辑</title>
+<style>
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  :root {
+    --paper: #f2eee6;
+    --muted: #afb3b7;
+    --gold: #e5be88;
+    --edge: #35383b;
+    --serif: "Songti SC", STSong, "Noto Serif CJK SC", SimSun, serif;
+    --mono: "SFMono-Regular", Consolas, monospace;
+    --ratio: calc(16 / 9);
+    --top: clamp(68px, 8.8svh, 92px);
+    --bottom: clamp(86px, 11.4svh, 120px);
+    --gutter: max(20px, 3.5vw, env(safe-area-inset-left), env(safe-area-inset-right));
+    background: #0e1012;
+    color: var(--paper);
+    font: 14px/1.5 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  body { margin: 0; min-height: 100svh; display: grid; grid-template-columns: 100%; place-items: center }
+  h1, h2, h3, p, figure { margin: 0 }
+  button, a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 0;
+    border: none;
+    min-height: 44px;
+    cursor: pointer;
+    font: inherit;
+    color: var(--muted);
+    background: none;
+    text-decoration: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  :focus-visible { outline: 2px solid var(--gold); outline-offset: 3px }
+  @media (hover: hover) {
+    button:hover, a:hover { color: var(--paper) }
+    .thumb:hover { outline: 1px solid var(--muted); outline-offset: 2px }
+  }
+  svg {
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.55;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
+  }
+
+  /* Keep the header, uncut frame and transport in one viewport on a laptop. */
+  main {
+    --room: calc(100svh - var(--top) - var(--bottom));
+    width: min(100% - 2 * var(--gutter), max(1440px, 75vw), var(--room) * var(--ratio));
+    display: grid;
+    grid-template-columns: 1fr auto auto auto auto;
+    grid-template-areas: "title source watch download help" "picture picture picture picture picture";
+    align-items: center;
+    container-type: inline-size;
+  }
+  h1 {
+    grid-area: title;
+    display: flex;
+    gap: 18px;
+    align-items: baseline;
+    min-height: var(--top);
+    align-content: center;
+    flex-wrap: wrap;
+    font: 500 clamp(28px, 2.25vw, 36px)/1.25 var(--serif);
+    letter-spacing: .13em;
+  }
+  h1 span {
+    font: italic 18px/1.25 Georgia, "Times New Roman", serif;
+    letter-spacing: .025em;
+    color: var(--gold);
+  }
+  .source {
+    grid-area: source;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    color: var(--muted);
+    letter-spacing: .1em;
+    font-size: 12px;
+  }
+  .source .engine { font: 13px var(--mono); letter-spacing: .09em; text-transform: uppercase; color: #dcdbd7 }
+  .source b { font-weight: 400; color: var(--gold) }
+  #watch { grid-area: watch; font-size: 13px; color: var(--gold); white-space: nowrap; margin-left: 28px }
+  #watch svg { width: 15px; height: 15px; fill: currentColor; stroke: none }
+  #watch small { font: 12px var(--mono) }
+  #watch:hover { color: var(--paper) }
+  #download { grid-area: download; margin-left: 24px; color: var(--paper); font-size: 13px; white-space: nowrap }
+  #download:hover { color: var(--gold) }
+  #help { grid-area: help; margin-left: 24px; font-size: 13px }
+  #help::before { content: ""; width: 1px; height: 15px; margin-right: 16px; background: var(--edge) }
+  figure { grid-area: picture; min-width: 0; container-type: inline-size }
+  #frame {
+    position: relative;
+    aspect-ratio: var(--ratio);
+    width: 100%;
+    background: #090a0b;
+    user-select: none;
+  }
+  #zoom { display: block; width: 100%; height: 100%; cursor: zoom-in }
+  img { display: block; width: 100%; height: 100%; object-fit: contain; -webkit-user-drag: none }
+  #frame video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none }
+  #error { position: absolute; inset: 0; display: grid; place-items: center; background: #17191b }
+  #split, #slider { position: absolute; inset: 0 }
+  #split { overflow: hidden; --point: 50% }
+  #second { clip-path: inset(0 0 0 var(--point)) }
+  #slider { appearance: none; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: ew-resize; touch-action: pan-y pinch-zoom }
+  #slider::-webkit-slider-thumb { appearance: none; width: 1px; height: 1px }
+  #slider::-moz-range-thumb { width: 1px; height: 1px; border: 0 }
+  #split:has(:focus-visible) { outline: 1px solid var(--gold); outline-offset: 3px }
+  #line {
+    position: absolute;
+    pointer-events: none;
+    top: 0;
+    left: var(--point);
+    width: 2px;
+    height: 100%;
+    transform: translateX(-50%);
+    background: var(--paper);
+    box-shadow: 0 0 3px #000;
+  }
+  #line::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 7px;
+    height: 34px;
+    border-radius: 4px;
+    background: inherit;
+    box-shadow: 0 0 3px #000;
+  }
+  #legend { display: grid; font-size: 13px; line-height: 1.6; white-space: nowrap }
+  #legend a { font-size: 13px; min-height: 28px; justify-content: start; color: var(--paper); gap: 2px }
+  #legend a::after { content: "↗"; margin-left: 5px; color: var(--muted); font-size: 12px }
+  #legend a:hover { color: var(--gold) }
+  #legend a::before { color: var(--gold); margin-right: 9px }
+  #left::before { content: "左" }
+  #right::before { content: "右" }
+
+  figcaption {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    min-height: var(--bottom);
+    gap: 14px;
+  }
+  .caption, nav, .actions, #strip { display: flex; align-items: center }
+  .caption { gap: 18px }
+  .number { white-space: nowrap; font: 14px var(--mono); color: var(--muted); letter-spacing: .04em }
+  #index { color: var(--gold); font-size: 18px }
+  .number i { color: #797c7e; font-style: normal; margin: 0 4px }
+  #name { font-weight: 500; font-size: 17px; line-height: 1.4; letter-spacing: .08em }
+  #pixels, #film-clock { display: block; margin-top: 3px; font: 12px var(--mono); color: var(--muted); letter-spacing: .04em }
+  #film-clock { white-space: nowrap }
+  .showing-film .number { display: none }
+  nav { gap: 8px }
+  .arrow { width: 44px }
+  .arrow svg { width: 22px; height: 22px }
+  #strip { gap: 12px }
+  .thumb { width: clamp(54px, 5.75cqw, 102px); aspect-ratio: var(--ratio); min-height: 0; display: block }
+  .thumb[aria-current] { outline: 2px solid var(--gold); outline-offset: 3px; color: var(--gold) }
+  .thumb:focus-visible { outline-style: dashed; outline-offset: 5px }
+  .thumb span { display: none }
+  .thumb[data-other] { position: relative }
+  .thumb[data-other]::after {
+    content: attr(data-switch);
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    top: calc(100% + 6px);
+    font-size: 11px;
+    line-height: 14px;
+    letter-spacing: .05em;
+    color: var(--gold);
+  }
+  .thumb[data-note]:not([aria-current])::after { color: var(--muted) }
+  @container (min-width: 621px) and (max-width: 1020px) {
+    .thumb[data-other]::after { letter-spacing: 0 }
+  }
+  @container (max-width: 620px) {
+    .thumb[data-other]::after { display: none }
+    .thumb[data-other] span::before {
+      content: "";
+      display: inline-block;
+      vertical-align: .04em;
+      width: 9px;
+      height: 8px;
+      border: 1px solid var(--gold);
+      box-shadow: inset 4px 0 var(--gold);
+      margin-right: 4px;
+    }
+  }
+  @container (max-width: 400px) {
+    .thumb[data-other] span { white-space: nowrap }
+    .thumb[data-other][data-camera="9"] span { letter-spacing: 0; font-size: 12px }
+    .thumb[data-other][data-camera="9"] span::before { box-sizing: border-box; width: 7px; margin-right: 3px }
+  }
+  @container (max-width: 350px) {
+    .thumb[data-other][data-camera="9"] span { font-size: 11px }
+    .thumb[data-other][data-camera="9"] span::before { width: 6px; margin-right: 2px; box-shadow: inset 2px 0 var(--gold) }
+  }
+  .actions { justify-content: flex-end; gap: 16px; font-size: 13px; white-space: nowrap }
+  #original svg { width: 16px; height: 16px }
+  #compare { color: var(--gold) }
+  #compare:hover { color: var(--paper) }
+  #compare[aria-busy=true] { cursor: progress }
+  @container (max-width: 1040px) {
+    .comparing .number, #compare svg { display: none }
+  }
+  @container (max-width: 570px) {
+    .large #play span, .large.comparing #play { display: none }
+    .large #play { width: 34px }
+  }
+  .comparing #original, main:not(.large):not(.showing-film) #play { display: none }
+  #play { color: var(--gold) }
+  #play svg, #stop svg { width: 16px; height: 16px; fill: currentColor; stroke: none }
+  /* Enlarged view also works in file viewers without a Fullscreen API. */
+  main.large {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100dvh;
+    background: #070809;
+    display: grid;
+    grid-template: "picture" 1fr / 100%;
+    justify-items: center;
+    --bottom: calc(56px + env(safe-area-inset-bottom));
+  }
+  body:has(.large) { overflow: hidden }
+  .large :is(h1, .source, #watch, #download, #help, #strip, #pixels) { display: none }
+  .large figure {
+    width: min(100vw - 2 * max(env(safe-area-inset-left), env(safe-area-inset-right)),
+               (100dvh - var(--bottom)) * var(--ratio));
+  }
+  .large #zoom { cursor: zoom-out }
+  .large figcaption { gap: 8px; padding: 0 14px env(safe-area-inset-bottom) }
+  .large .caption { gap: 12px }
+  .large #name { font-size: 14px }
+  .large #enter-icon, main:not(.large) #exit-icon { display: none }
+
+  dialog {
+    width: min(500px, 100vw - 32px);
+    max-height: 88dvh;
+    padding: clamp(20px, 4vw, 32px);
+    border: 1px solid #424446;
+    background: #17191b;
+    color: var(--paper);
+  }
+  dialog::backdrop { background: rgb(0 0 0 / .76) }
+  dialog header { display: flex; align-items: center; justify-content: space-between }
+  dialog h2 { font: 500 24px/1.4 var(--serif); letter-spacing: .1em }
+  dialog button { width: 44px; margin-right: -10px }
+  dialog section { border-top: 1px solid var(--edge); margin-top: 14px; padding-top: 14px }
+  dialog h3 { font-size: 15px; color: var(--gold); font-weight: 500; margin-bottom: 10px }
+  dialog p { color: #ccced1; line-height: 1.75; font-size: 14px }
+  .references { display: flex; gap: 20px; flex-wrap: wrap; margin: 5px 0 -7px }
+  .references a { color: var(--gold); font-size: 14px; min-height: 36px }
+  .references a:hover { text-decoration: underline; text-underline-offset: 4px }
+  dialog p + p, dialog code { margin-top: 7px }
+  kbd, code { font: 13px/1.7 var(--mono); color: var(--paper) }
+  kbd { display: inline-block; border: 1px solid #494c4f; padding: 0 6px; text-align: center; border-radius: 3px }
+  code { display: block; margin-bottom: 8px; overflow-wrap: anywhere; user-select: all }
+  .keys { display: flex; align-items: center; gap: 6px 13px; flex-wrap: wrap }
+  .keys span { white-space: nowrap }
+
+  @media (max-aspect-ratio: 6/5) {
+    body { align-items: start }
+    main { margin-top: min(3svh, 36px) }
+    main.large { margin: 0 }
+  }
+  @media (max-width: 720px) and (orientation: portrait) {
+    :root { --gutter: 0px; --top: 88px }
+    main {
+      margin-top: 0;
+      grid-template-areas: "title title watch download help" "picture picture picture picture picture" "source source source source source";
+    }
+    h1 { display: grid; gap: 3px; padding-left: 16px; font-size: 25px }
+    h1 span { font-size: 15px }
+    #help { margin: 0 12px 0 0 }
+    #help::before { display: none }
+    .source { justify-content: center; padding: 18px 0 calc(18px + env(safe-area-inset-bottom)); border-top: 1px solid var(--edge) }
+  }
+  @media (max-height: 610px) and (orientation: landscape) {
+    :root { --top: 52px; --bottom: 62px }
+    h1 { font-size: 22px; gap: 10px }
+    h1 span { font-size: 15px }
+    @container (max-width: 680px) {
+      .source, #help::before { display: none }
+    }
+    main { width: min(100% - 2 * var(--gutter), max(280px, var(--room) * var(--ratio))) }
+    main:not(.large) #strip { display: none }
+  }
+  @container (max-width: 1080px) {
+    .caption { gap: 12px }
+    .actions { gap: 14px }
+    nav { gap: 4px }
+    #strip { gap: 10px }
+    #help { margin-left: 14px }
+    #help::before { margin-right: 6px }
+    #download { width: 40px; margin-left: 8px }
+    #download span { display: none }
+  }
+  @container (max-width: 980px) {
+    .actions :is(#original, #stop, #full) span { display: none }
+    .actions :is(#original, #stop, #full) { width: 38px }
+    .actions { gap: 6px }
+    #name { font-size: 16px }
+    #watch { margin-left: 14px }
+  }
+  @container (max-width: 860px) {
+    .number { font-size: 12px }
+    #index { font-size: 15px }
+    .number i { margin: 0 1px }
+    #kind { display: none }
+  }
+  @container (max-width: 710px) {
+    #help { margin-left: 4px; width: 40px }
+    #help span, #help::before { display: none }
+    #watch { gap: 5px }
+    #download { margin-left: 4px }
+  }
+  @media (min-height: 611px), (orientation: portrait) {
+    @container (max-width: 740px) {
+      main:not(.large) figcaption {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        grid-template-areas: "caption actions" "navigation navigation";
+        padding: 14px 16px 24px;
+        gap: 14px;
+      }
+      main:not(.large) .caption { grid-area: caption }
+      main:not(.large) .actions { grid-area: actions }
+      main:not(.large) nav { grid-area: navigation; justify-content: space-between; gap: 10px }
+      #strip { flex: 1; display: grid; grid-template-columns: repeat(7, 1fr); gap: 12px }
+      .thumb { width: 100% }
+    }
+    @container (max-width: 620px) {
+      main:not(.large) nav { display: grid; grid-template-columns: 1fr 1fr; gap: 18px 14px }
+      #strip {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 14px 12px;
+      }
+      .thumb { width: calc((100% - 36px) / 4); aspect-ratio: auto }
+      .thumb img { aspect-ratio: var(--ratio); height: auto }
+      .thumb span { display: block; font-size: 13px; margin: 6px 0 2px; letter-spacing: .04em }
+      .thumb[aria-current] { outline: none }
+      .thumb[aria-current] img { outline: 1.5px solid var(--gold); outline-offset: 3px }
+      .thumb:focus-visible { outline: 1px dashed var(--gold) }
+      main:not(.large) .arrow { width: 100%; border: 1px solid var(--edge) }
+      main:not(.large) .arrow::after { content: "上一张"; font-size: 13px }
+      main:not(.large) #next::after { content: "下一张" }
+      main:not(.large) #next { flex-direction: row-reverse }
+      main:not(.large) .arrow svg { width: 16px }
+    }
+  }
+  @container (min-width: 741px) and (max-width: 904px) {
+    .number { display: none }
+    #strip { gap: 9px }
+    .thumb { width: 48px }
+  }
+  @media (min-height: 611px) and (max-height: 672px) and (orientation: landscape) {
+    :root { --top: 54px }
+    @container (max-width: 740px) {
+      main:not(.large) figcaption { gap: 6px; padding-top: 6px }
+    }
+  }
+  @container (max-width: 570px) {
+    .large #name, .large #original { display: none }
+    .large .actions, .large nav { gap: 0 }
+    figcaption { display: flex; justify-content: space-between; gap: 4px }
+    #compare { min-width: 40px }
+  }
+  @container (max-width: 460px) {
+    #watch { margin-left: 0 }
+    #help { margin-left: 0 }
+    #kind { display: inline }
+    .number { display: none }
+    .large figcaption { padding-inline: 6px }
+    .large #film-length { display: none }
+  }
+  @container (max-width: 370px) {
+    .large .arrow, #help, #download { width: 34px }
+    .large figcaption { padding-inline: 2px }
+    #watch small { display: none }
+    main:not(.large) .actions { gap: 2px }
+    .thumb span { font-size: 12px; letter-spacing: 0 }
+    .thumb[data-other] span::before { width: 7px; margin-right: 3px }
+  }
+  @media (orientation: landscape) {
+    @container (max-width: 440px) { h1 span { display: none } }
+  }
+  @media (orientation: portrait) and (min-width: 410px) {
+    main:not(.large) .actions :is(#full, #original) { width: auto; gap: 6px }
+    main:not(.large) .actions :is(#full, #original) span { display: inline }
+    main:not(.large) .actions { gap: 12px }
+  }
+  @media (min-width: 721px) and (max-aspect-ratio: 4/5) {
+    main { margin-top: 0 }
+    main:not(.large) figcaption {
+      grid-template-columns: 1fr 44px 44px 1fr;
+      grid-template-areas: "caption prev next actions" "strip strip strip strip";
+      padding: 16px 0 24px;
+      gap: 16px;
+    }
+    main:not(.large) nav { display: contents }
+    main:not(.large) #prev { grid-area: prev }
+    main:not(.large) #next { grid-area: next }
+    main:not(.large) .caption { grid-area: caption }
+    main:not(.large) .actions { grid-area: actions }
+    #strip { display: flex; grid-area: strip; flex-wrap: wrap; justify-content: center; gap: 32px 16px }
+    .thumb { width: calc((100% - 48px) / 4) }
+  }
+
+  /* Transport stays below the full, uncropped picture. */
+  main.showing-film figcaption {
+    display: flex;
+    gap: clamp(8px, 2cqw, 30px);
+    justify-content: space-between;
+  }
+  main.showing-film nav { display: flex; flex: 1; min-width: 0; gap: 8px }
+  .showing-film #strip { display: none }
+  #seek {
+    appearance: none;
+    flex: 1;
+    width: 0;
+    min-width: 0;
+    height: 44px;
+    margin: 0;
+    cursor: pointer;
+    touch-action: pan-y;
+    background: linear-gradient(to right, var(--gold) var(--played, 0%), #56595c var(--played, 0%)) center / calc(100% - 10px) 3px no-repeat;
+  }
+  #seek::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; border-radius: 50%; background: var(--paper) }
+  #seek::-moz-range-track { background: none }
+  #seek::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; border: 0; background: var(--paper) }
+  @container (max-width: 680px) {
+    main.showing-film nav .arrow { display: none }
+    main.showing-film .actions { gap: 0 }
+    main.showing-film .actions span { display: none }
+    main.showing-film .actions :is(#play, #full, #stop) { width: 38px }
+    main.showing-film #name { display: none }
+  }
+  @container (max-width: 430px) {
+    main.showing-film #film-length { display: none }
+  }
+</style>
+</head>
+<body>
+<main id="gallery">
+  <h1>雨后巷口 <span lang="en">After the Rain</span></h1>
+  <p class="source"><span class="engine">Falx <b>+</b> Vulkan</span> <span id="kind">实机读回</span></p>
+  <button id="watch" title="全屏播放实机剪辑（V 播放或暂停）" aria-label="全屏播放 18 秒实机剪辑" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3v18l15-9z"/></svg>
+    实机剪辑 <small>18s</small>
+  </button>
+  <a id="download" hidden target="_blank" rel="noopener" download="After-the-Rain.webm"
+     aria-label="下载实机剪辑，WebM" title="下载实机剪辑（WebM）">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+    <span>下载剪辑</span>
+  </a>
+  <button id="help" aria-label="评审、启动与按键" title="评审、启动与按键" aria-haspopup="dialog" aria-controls="notes">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v.6"/></svg>
+    <span>评审与按键</span>
+  </button>
+
+  <figure>
+    <div id="frame">
+      <button id="zoom" aria-label="全屏查看实机图">
+        <img id="shot" src="wide.webp" width="2560" height="1440" fetchpriority="high" alt="巷尾拱门透出一线暖光，右侧修理铺敞着门，灯影落在积水里。">
+      </button>
+      <div id="split" hidden>
+        <img id="second" alt="">
+        <span id="line"></span>
+        <input id="slider" aria-label="左右分割位置" title="拖动分界线或按左右键" type="range" min="0" max="100" value="50">
+      </div>
+      <p id="error" role="alert" hidden>未找到实机图，请检查本地文件。</p>
+    </div>
+    <figcaption>
+      <div class="caption" aria-live="polite" aria-atomic="true">
+        <span class="number"><span id="index">01</span><i> / </i><span id="count">07</span></span>
+        <div id="description">
+          <h2 id="name">蓝调巷口</h2>
+          <span id="pixels">2560 × 1440</span>
+          <span id="film-clock" hidden aria-hidden="true"><span id="film-elapsed"></span><span id="film-length"></span></span>
+        </div>
+        <div id="legend" hidden><a id="left" target="_blank" rel="noopener"></a><a id="right" target="_blank" rel="noopener"></a></div>
+      </div>
+      <nav aria-label="切换镜头">
+        <button id="prev" class="arrow" aria-label="上一张" title="上一张（←）">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>
+        </button>
+        <input id="seek" type="range" min="0" max="539" value="0" step="1" hidden
+               aria-label="实机剪辑进度" title="拖动定位，暂停后按左右键逐帧查看">
+        <div id="strip">
+          <button class="thumb" aria-current="true" data-video="reel.webm" data-camera="1" aria-label="第 1 张，蓝调巷口"
+                  data-switch="局部雾散射" data-other="wide-no-local-fog.webp" data-left="局部雾散射开" data-right="局部雾散射关"
+                  data-frame="54" data-note="看右侧店窗。局部灯雾强度从 0.74 降至 0，保留基础雾散射与合成。">
+            <img src="wide.webp" alt="巷尾拱门透出一线暖光，右侧修理铺敞着门，灯影落在积水里。" width="2560" height="1440" decoding="async"><span>蓝调巷口</span>
+          </button>
+          <button class="thumb" data-camera="4" aria-label="第 2 张，灯影涟漪"
+                  data-switch="平面反射" data-other="mirror-no-planar.webp" data-left="平面反射开" data-right="平面反射关"
+                  data-frame="52" data-note="看水面中部的立柱倒影与暖色灯带。只关闭主水洼的平面反射，保留波纹、屏幕空间反射和探针回退。">
+            <img src="mirror.webp" alt="贴近湿路面，涟漪打散了门前的两道金色倒影。" width="2560" height="1440" decoding="async" fetchpriority="low"><span>灯影涟漪</span>
+          </button>
+          <button class="thumb" data-camera="5" aria-label="第 3 张，修理铺，可对比店灯开关"
+                  data-switch="店灯对比" data-other="unlit.webp" data-left="店灯开" data-right="店灯关">
+            <img src="store.webp" alt="吊灯照亮工具墙和门口的街车，暖光从玻璃窗和门槛透出。" width="2560" height="1440" decoding="async" fetchpriority="low"><span>修理铺</span>
+          </button>
+          <button class="thumb" data-camera="8" aria-label="第 4 张，整车侧影"
+                  data-switch="漫反射探针" data-other="motor-no-grid.webp" data-left="漫反射探针开" data-right="漫反射探针关"
+                  data-frame="85" data-note="看整车背光面。移除辐照度网格，保留静态灯图、直接光和镜面反射。">
+            <img src="motor.webp" alt="棕红色街车停在工作台前，轮辐、发动机和排气管朝向镜头。" width="2560" height="1440" decoding="async" fetchpriority="low"><span>整车侧影</span>
+          </button>
+          <button class="thumb" data-camera="9" aria-label="第 5 张，油箱与车把"
+                  data-switch="镜面探针" data-other="tank-no-reflections.webp" data-left="镜面探针开" data-right="镜面探针关"
+                  data-frame="118" data-note="看车灯、把手与车漆上的环境反光。移除局部反射探针，保留环境贴图和屏幕空间反射。">
+            <img src="tank.webp" alt="车把上的高光沿着油箱边缘延伸，漆面留着细小的磨痕。" width="2560" height="1440" decoding="async" fetchpriority="low"><span>油箱与车把</span>
+          </button>
+          <button class="thumb" data-camera="3" aria-label="第 6 张，雨后橱窗，可对比车灯开关"
+                  data-switch="车灯对比" data-other="windowlit.webp" data-left="车灯关" data-right="车灯开">
+            <img src="window.webp" alt="隔着沾有水珠的玻璃，熄灭的圆形车灯映出窗棂。" width="2560" height="1440" decoding="async" fetchpriority="low"><span>雨后橱窗</span>
+          </button>
+          <button class="thumb" data-camera="6" aria-label="第 7 张，巷尾庭院">
+            <img src="court.webp" alt="藤蔓垂在庭院拱门上方，门缝透出的光映在落叶间的水面上。" width="2560" height="1440" decoding="async" fetchpriority="low"><span>巷尾庭院</span>
+          </button>
+        </div>
+        <button id="next" class="arrow" aria-label="下一张" title="下一张（→）">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+        </button>
+      </nav>
+      <div class="actions">
+        <button id="play" hidden title="原速静音播放（V）" aria-label="播放实机剪辑">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3v18l15-9z"/></svg>
+          <span>播放</span>
+        </button>
+        <button id="stop" hidden title="停止并返回静帧（Esc）" aria-label="停止并返回静帧">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14"/></svg>
+          <span>停止</span>
+        </button>
+        <button id="compare" hidden aria-pressed="false" title="同机位对比（C）" aria-controls="split">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H3v14h6M15 5h6v14h-6M12 2v20"/></svg>
+          <span>对比</span>
+        </button>
+        <a id="original" href="wide.webp" target="_blank" rel="noopener" title="新标签页查看原尺寸文件" aria-label="在新标签页查看原尺寸文件">
+          <span>原图</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4 9 15M10 5H4v15h15v-6"/></svg>
+        </a>
+        <button id="full" title="全屏（F）" aria-label="全屏">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path id="enter-icon" d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/>
+            <path id="exit-icon" d="M9 4v5H4m16 0h-5V4m0 16v-5h5M4 15h5v5"/>
+          </svg>
+          <span>全屏</span>
+        </button>
+      </div>
+    </figcaption>
+  </figure>
+
+  <dialog id="notes" aria-labelledby="notes-title">
+    <header>
+      <h2 id="notes-title">评审与按键</h2>
+      <button id="close" aria-label="关闭" autofocus>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 14 14M5 19 19 5"/></svg>
+      </button>
+    </header>
+    <div class="references">
+      <a href="../2026-12-28-rendering-review.md" target="_blank" rel="noopener">渲染管线评审 ↗</a>
+      <a href="../../../examples/after-the-rain/README.md" target="_blank" rel="noopener">场景复现说明 ↗</a>
+    </div>
+    <section>
+      <h3>浏览本页</h3>
+      <p class="keys"><span><kbd>←</kbd> <kbd>→</kbd> 切换</span><span><kbd id="numbers">1–7</kbd> 选图</span><span><kbd>F</kbd> 全屏</span><span><kbd>Esc</kbd> 返回</span></p>
+      <p>点按大图进入全屏，左右滑动切换镜头。</p>
+      <p>在带分割标记或文字提示的镜头按 <kbd>C</kbd> 对比。拖动分界线或按左右键调整，点按左右图名打开原图。</p>
+      <p id="movie-help" hidden><kbd>V</kbd> 播放或暂停实机剪辑，<kbd>Esc</kbd> 返回静帧。拖动进度条定位。暂停后选中进度条，用左右键逐帧查看。</p>
+    </section>
+    <section id="effects" hidden>
+      <h3>同帧渲染对比</h3>
+      <p>左侧为完整效果，右侧仅关闭标注项。店灯和车灯两组另行展示场景开关。</p>
+    </section>
+    <section>
+      <h3>在 Falx 中复现</h3>
+      <p>按场景复现说明生成资源，再从仓库根目录启动。</p>
+      <code>.\editor-after-the-rain.cmd</code>
+      <p>进入 Play 并点按视口。下列按键用于场景操作。</p>
+      <p class="keys"><span><kbd>1–9</kbd> 机位</span><span><kbd>R</kbd> 重播</span><span><kbd>O</kbd> 开关门</span><span><kbd>L</kbd> 店灯</span><span><kbd>B</kbd> 车灯</span><span><kbd>T</kbd> 过车扫光</span></p>
+    </section>
+    <section>
+      <h3>实机读回</h3>
+      <p>Falx Play · Release · Vulkan · GeForce RTX 5070</p>
+      <p>延迟渲染（Deferred），保留项目后处理。QA 在固定机位预热后离屏读回无界面的 2560 × 1440 静帧，以原分辨率转存 WebP。</p>
+      <p>影片按 30 fps 原速播放，1600 × 900，共 18 秒。剪接自五段无界面的 Play 读回，保留项目后处理，无声轨。</p>
+    </section>
+  </dialog>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const gallery = byId('gallery'), shot = byId('shot'), notes = byId('notes');
+  const full = byId('full'), zoom = byId('zoom'), compare = byId('compare');
+  const split = byId('split'), second = byId('second'), slider = byId('slider');
+  const thumbs = Array.from(document.querySelectorAll('.thumb'));
+  const pad = n => String(n).padStart(2, '0');
+  let current = 0;
+  byId('count').textContent = pad(thumbs.length);
+  byId('numbers').textContent = '1–' + thumbs.length;
+
+  // A new element per playback keeps late events from a discarded clip out of the next shot.
+  const play = byId('play'), stop = byId('stop'), original = byId('original');
+  const seek = byId('seek');
+  const fps = 30;
+  let movie = null;
+  const poster = thumbs.find(button => button.dataset.video);
+  if (poster) {
+    const link = byId('download');
+    byId('kind').hidden = true;
+    byId('watch').hidden = false;
+    byId('watch').onclick = () => {
+      if (!movie) select(thumbs.indexOf(poster));
+      if (!gallery.classList.contains('large')) toggleLarge();
+      if (!movie || movie.paused) toggleMovie();
+      play.focus({ preventScroll: true });
+    };
+    link.href = poster.dataset.video;
+    link.hidden = byId('movie-help').hidden = false;
+    // Chromium ignores download on file URLs. Keep the review open and expose the original WebM.
+    if (location.protocol === 'file:') {
+      link.removeAttribute('download');
+      link.title = '在新标签页打开原片，可另存为 WebM';
+      link.setAttribute('aria-label', link.title);
+      link.querySelector('span').textContent = '打开原片';
+      link.querySelector('path').setAttribute('d', 'M14 4h6v6M20 4 9 15M10 5H4v15h15v-6');
+    }
+  }
+  for (const [index, button] of thumbs.entries()) {
+    const info = button.dataset.note;
+    if (info) {
+      const detail = document.createElement('p');
+      const title = document.createElement('strong');
+      title.textContent = pad(index + 1) + ' · ' + button.dataset.switch;
+      detail.append(title, '　', info);
+      byId('effects').append(detail);
+      byId('effects').hidden = false;
+      button.setAttribute('aria-label', button.getAttribute('aria-label') + '，可对比' + button.dataset.switch);
+    }
+    if (button.dataset.video) button.setAttribute('aria-label', button.getAttribute('aria-label') + '，含实机剪辑');
+    button.title = button.getAttribute('aria-label') + ' · Play 机位 ' + button.dataset.camera;
+  }
+  function updateClock() {
+    if (!movie) return;
+    const time = seconds => pad(Math.floor(seconds / 60)) + ':' + pad(seconds % 60);
+    const elapsed = time(Math.floor(movie.currentTime));
+    if (!seek.matches(':active')) {
+      seek.value = Math.floor((movie.currentTime + 0.0004) * fps);
+      paintSeek();
+    }
+    if (byId('film-elapsed').textContent !== elapsed) byId('film-elapsed').textContent = elapsed;
+    const length = Number.isFinite(movie.duration) ? ' / ' + time(Math.round(movie.duration)) : '';
+    if (byId('film-length').textContent !== length) byId('film-length').textContent = length;
+  }
+  function paintSeek() {
+    seek.style.setProperty('--played', (100 * seek.valueAsNumber / Number(seek.max)) + '%');
+    seek.setAttribute('aria-valuetext', '第 ' + (seek.valueAsNumber + 1) + ' 帧，共 540 帧');
+  }
+  seek.oninput = () => {
+    if (!movie || !movie.readyState) return;
+    // Use the exact WebM millisecond timestamp for each frame, including 33/34 ms boundaries.
+    movie.currentTime = Math.round(seek.valueAsNumber * 1000 / fps) / 1000;
+    paintSeek();
+  };
+  function updatePlayer() {
+    const running = movie && !movie.paused;
+    const label = running ? '暂停' : movie ? '继续' : '播放';
+    play.querySelector('span').textContent = label;
+    play.querySelector('path').setAttribute('d', running ? 'M5 4h5v16H5zM14 4h5v16h-5z' : 'M5 3v18l15-9z');
+    play.setAttribute('aria-label', label + '实机剪辑');
+    play.title = label + '实机剪辑 · 原速静音（V）';
+    stop.hidden = seek.hidden = !movie;
+    compare.hidden = !!movie || !thumbs[current].dataset.other;
+    original.hidden = !!movie;
+    gallery.classList.toggle('showing-film', !!movie);
+    byId('name').textContent = movie ? '实机剪辑' : thumbs[current].querySelector('span').textContent;
+    byId('pixels').hidden = !!movie;
+    byId('film-clock').hidden = !movie;
+    byId('pixels').textContent = shot.naturalWidth + ' × ' + shot.naturalHeight;
+    updateClock();
+  }
+  function stopMovie(failed = false) {
+    if (!movie) return;
+    const video = movie;
+    movie = null;
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    video.remove();
+    const restoreFocus = [stop, play, seek].includes(document.activeElement);
+    updatePlayer();
+    if (restoreFocus) (gallery.classList.contains('large') ? play : byId('watch')).focus({ preventScroll: true });
+    if (failed) byId('pixels').textContent = '视频不可用';
+  }
+  async function toggleMovie() {
+    if (play.hidden) return;
+    if (movie && !movie.paused) {
+      movie.pause();
+      updatePlayer();
+      return;
+    }
+    if (!movie) {
+      setComparison(false);
+      const video = document.createElement('video');
+      movie = video;
+      video.muted = video.defaultMuted = true;
+      video.playbackRate = video.defaultPlaybackRate = 1;
+      video.playsInline = true;
+      video.preload = 'none';
+      video.disablePictureInPicture = true;
+      video.disableRemotePlayback = true;
+      video.poster = shot.src;
+      video.setAttribute('aria-label', '雨后巷口，实机剪辑');
+      video.ontimeupdate = video.onseeked = () => { if (movie === video) updateClock(); };
+      video.onended = () => { if (movie === video) stopMovie(); };
+      video.onerror = () => { if (movie === video) stopMovie(true); };
+      video.onloadedmetadata = () => {
+        if (movie === video) updateClock();
+        if (movie === video && video.videoWidth * shot.naturalHeight !== video.videoHeight * shot.naturalWidth) {
+          stopMovie(true);
+        }
+      };
+      video.onplay = video.onpause = () => { if (movie === video) updatePlayer(); };
+      video.src = thumbs[current].dataset.video;
+      byId('frame').append(video);
+    }
+    const video = movie;
+    try {
+      const started = video.play();
+      updatePlayer();
+      await started;
+    } catch (error) {
+      if (movie === video && error.name !== 'AbortError') stopMovie(true);
+    }
+  }
+  play.onclick = toggleMovie;
+  stop.onclick = () => stopMovie();
+  window.addEventListener('pagehide', () => stopMovie());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) movie?.pause(); });
+
+  // Load the alternate capture only on demand. Late decodes must never reopen a
+  // comparison after a shot change, a second C press or a switch to the film.
+  let comparisonRequest = 0;
+  async function setComparison(on) {
+    const request = ++comparisonRequest;
+    const labels = thumbs[current].dataset;
+    const label = compare.querySelector('span');
+    if (!on) {
+      if (document.activeElement === slider) compare.focus({ preventScroll: true });
+      compare.removeAttribute('aria-busy');
+      compare.setAttribute('aria-pressed', 'false');
+      label.textContent = labels.switch || '对比';
+      compare.title = labels.note ? labels.note + '（第 ' + labels.frame + ' 帧，C 对比）' : '同机位对比（C）';
+      compare.setAttribute('aria-label', '对比' + (labels.switch || '').replace(/对比$/, ''));
+      gallery.classList.remove('comparing');
+      split.hidden = byId('legend').hidden = true;
+      byId('description').hidden = zoom.inert = false;
+      second.removeAttribute('src');
+      return;
+    }
+    if (movie || compare.hidden || !labels.other) return;
+    compare.setAttribute('aria-busy', 'true');
+    label.textContent = '载入中';
+    second.alt = labels.right;
+    second.src = labels.other;
+    try {
+      await Promise.all([shot.decode(), second.decode()]);
+      if (shot.naturalWidth !== second.naturalWidth || shot.naturalHeight !== second.naturalHeight) {
+        throw Error('Image size mismatch');
+      }
+    } catch {
+      if (request !== comparisonRequest) return;
+      setComparison(false);
+      label.textContent = '重试对比';
+      compare.setAttribute('aria-label', label.textContent);
+      compare.title = '对照图缺失或尺寸不符，请检查本地文件';
+      return;
+    }
+    if (request !== comparisonRequest) return;
+    compare.removeAttribute('aria-busy');
+    compare.setAttribute('aria-pressed', 'true');
+    label.textContent = '单张';
+    compare.setAttribute('aria-label', '返回单张');
+    compare.title = '返回单张（C）';
+    gallery.classList.add('comparing');
+    byId('description').hidden = zoom.inert = true;
+    byId('left').textContent = labels.left;
+    byId('right').textContent = labels.right;
+    byId('left').href = shot.src;
+    byId('right').href = second.src;
+    byId('left').setAttribute('aria-label', labels.left + '，打开左侧原图');
+    byId('right').setAttribute('aria-label', labels.right + '，打开右侧原图');
+    slider.setAttribute('aria-label', labels.left + '与' + labels.right + '的分割位置');
+    slider.value = 50;
+    slider.oninput();
+    split.hidden = byId('legend').hidden = false;
+    slider.focus({ preventScroll: true });
+  }
+  slider.oninput = () => {
+    split.style.setProperty('--point', slider.value + '%');
+    slider.setAttribute('aria-valuetext', '左图占 ' + slider.value + '%');
+  };
+  compare.onclick = () => setComparison(split.hidden && !compare.hasAttribute('aria-busy'));
+
+  function select(index) {
+    stopMovie();
+    current = (index + thumbs.length) % thumbs.length;
+    const button = thumbs[current], source = button.querySelector('img');
+    play.hidden = !button.dataset.video;
+    gallery.classList.toggle('has-movie', !play.hidden);
+    setComparison(false);
+    compare.hidden = !button.dataset.other;
+    thumbs.forEach(item => item.removeAttribute('aria-current'));
+    button.setAttribute('aria-current', 'true');
+    byId('index').textContent = pad(current + 1);
+    byId('name').textContent = button.querySelector('span').textContent;
+    byId('pixels').title = 'Play 机位 ' + button.dataset.camera;
+    original.href = source.src;
+    byId('error').hidden = true;
+    shot.alt = source.alt;
+    zoom.setAttribute('aria-description', source.alt);
+    shot.src = source.src;
+    updateFrame();
+    if (byId('frame').getBoundingClientRect().top < 0) byId('frame').scrollIntoView({ block: 'nearest' });
+  }
+  function updateFrame() {
+    if (!shot.complete) return;
+    byId('error').hidden = !!shot.naturalWidth;
+    if (!shot.naturalWidth) return;
+    gallery.style.setProperty('--ratio', shot.naturalWidth / shot.naturalHeight);
+    if (!movie) byId('pixels').textContent = shot.naturalWidth + ' × ' + shot.naturalHeight;
+  }
+  shot.onload = shot.onerror = updateFrame;
+  thumbs.forEach((button, index) => button.onclick = () => select(index));
+  byId('prev').onclick = () => select(current - 1);
+  byId('next').onclick = () => select(current + 1);
+  select(0);
+
+  let windowOnly = false;
+  function updateSize() {
+    const active = windowOnly || document.fullscreenElement === gallery;
+    gallery.classList.toggle('large', active);
+    const label = active ? '退出全屏' : '全屏';
+    full.title = label + '（F）';
+    full.setAttribute('aria-label', label);
+    full.querySelector('span').textContent = label;
+    zoom.setAttribute('aria-label', active ? '退出全屏' : '全屏查看');
+  }
+  async function toggleLarge() {
+    if (document.fullscreenElement === gallery) {
+      await document.exitFullscreen();
+    } else if (windowOnly || !document.fullscreenEnabled) {
+      windowOnly = !windowOnly;
+    } else {
+      try { await gallery.requestFullscreen(); } catch { windowOnly = true; }
+    }
+    updateSize();
+  }
+  document.onfullscreenchange = updateSize;
+  full.onclick = toggleLarge;
+  zoom.onclick = toggleLarge;
+  byId('help').onclick = () => { movie?.pause(); notes.showModal(); };
+  byId('close').onclick = () => notes.close();
+  notes.onclick = event => {
+    if (event.target !== notes) return;
+    const box = notes.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right ||
+        event.clientY < box.top || event.clientY > box.bottom) notes.close();
+  };
+  document.addEventListener('keydown', event => {
+    if (notes.open || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+    const key = event.key.toLowerCase();
+    if ((event.target === slider || event.target === seek) && key.startsWith('arrow')) return;
+    if (event.target === seek && key === ' ' && movie) {
+      event.preventDefault();
+      if (!event.repeat) toggleMovie();
+      return;
+    }
+    if (key === 'arrowleft' || key === 'arrowright') {
+      const inStrip = thumbs.includes(document.activeElement);
+      select(current + (key === 'arrowright' ? 1 : -1));
+      if (inStrip) thumbs[current].focus({ preventScroll: true });
+    } else if (/^[1-9]$/.test(key) && +key <= thumbs.length) select(+key - 1);
+    else if (key === 'f' && !event.repeat) toggleLarge();
+    else if (key === 'v' && !event.repeat && poster) {
+      if (play.hidden) select(thumbs.indexOf(poster));
+      toggleMovie();
+    }
+    else if (key === 'c' && !event.repeat && !compare.hidden) compare.click();
+    else if (key === 'escape' && movie) stopMovie();
+    else if (key === 'escape' && (!split.hidden || compare.hasAttribute('aria-busy'))) setComparison(false);
+    else if (key === 'escape' && gallery.classList.contains('large')) toggleLarge();
+    else return;
+    event.preventDefault();
+  });
+
+  let start;
+  zoom.addEventListener('touchstart', event => {
+    const zoomedIn = window.visualViewport?.scale > 1;
+    start = !zoomedIn && event.touches.length === 1 ? event.touches[0] : null;
+  }, { passive: true });
+  zoom.addEventListener('touchmove', event => {
+    if (!start || !event.cancelable || event.touches.length !== 1) return;
+    const dx = Math.abs(event.touches[0].clientX - start.clientX);
+    const dy = Math.abs(event.touches[0].clientY - start.clientY);
+    if (dx > 10 && dx > dy * 1.5) event.preventDefault();
+  }, { passive: false });
+  zoom.addEventListener('touchcancel', () => { start = null; });
+  zoom.addEventListener('touchend', event => {
+    if (!start) return;
+    const dx = event.changedTouches[0].clientX - start.clientX;
+    const dy = event.changedTouches[0].clientY - start.clientY;
+    start = null;
+    if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      select(current + (dx < 0 ? 1 : -1));
+    }
+  }, { passive: true });
+</script>
+</body>
+</html>
