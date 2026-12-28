@@ -21,6 +21,15 @@ public struct PlanarReceiver {
     transform: vec4<f32>,
 };
 
+public struct BakedLightOccluder {
+    // World to normalized local box. Each axis spans [-1, 1].
+    local_x: vec4<f32>,
+    local_y: vec4<f32>,
+    local_z: vec4<f32>,
+    feather_min: vec4<f32>, // xyz = inward width at negative faces, w = weighted lightmap strength
+    feather_max: vec4<f32>, // xyz = inward width at positive faces, w = weighted volume strength
+};
+
 public struct View {
     view_projection: mat4x4<f32>,
     shadow_view_projection: mat4x4<f32>,
@@ -41,11 +50,39 @@ public struct View {
     reflection: vec4<f32>, // near, far, ray length, valid SSR strength
     planar_plane: vec4<f32>, // capture pass clip plane (or zero in primary view)
     planar_transform: vec4<f32>, // x < 0: capture (view sign, lens power, is lens), 0: primary
-    // Per-view planar mirror / refractive lens receiver side table (8 x 32 B = 256 B; total View = 3136 B).
+    // Per-view planar mirror / refractive lens receiver side table (8 x 32 B).
     planar_receivers: array<PlanarReceiver, 8>,
+    // Offset 3136: count, channel mask (bit 0 lightmaps, bit 1 volume), reserved, reserved.
+    baked_occlusion: vec4<u32>,
+    baked_occluders: array<BakedLightOccluder, 4>, // total View = 3472 B
 };
 
 @group(0) @binding(0) public var<uniform> view: View;
+
+fn baked_face_weight(inside: vec3<f32>, width: vec3<f32>) -> vec3<f32> {
+    // Zero-width faces include their boundary. Keep smoothstep edges distinct.
+    let soft = smoothstep(vec3<f32>(0.0), max(width, vec3<f32>(1e-6)), inside);
+    return select(vec3<f32>(1.0), soft, width > vec3<f32>(0.0));
+}
+
+public fn baked_visibility(world: vec3<f32>, channel: u32) -> f32 {
+    if ((view.baked_occlusion.y & channel) == 0u) {
+        return 1.0;
+    }
+    let p = vec4<f32>(world, 1.0);
+    var remaining = 1.0;
+    for (var i = 0u; i < min(view.baked_occlusion.x, 4u); i += 1u) {
+        let region = view.baked_occluders[i];
+        let local = vec3<f32>(dot(region.local_x, p), dot(region.local_y, p), dot(region.local_z, p));
+        if (all(abs(local) <= vec3<f32>(1.0))) {
+            let mask = baked_face_weight(1.0 + local, region.feather_min.xyz)
+                     * baked_face_weight(1.0 - local, region.feather_max.xyz);
+            let strength = select(region.feather_min.w, region.feather_max.w, channel == 2u);
+            remaining *= 1.0 - strength * mask.x * mask.y * mask.z;
+        }
+    }
+    return remaining;
+}
 
 // Layer 1 Global / Per-View shader parameters (`@group(0) @binding(12)`).
 public struct UserGlobals {

@@ -21,7 +21,7 @@ pub use crate::render::shader::{
 use crate::fileloader::cooked::LightKind;
 use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec3};
-use crate::render::DebugViewMode;
+use crate::render::{BakedLightOcclusion, DebugViewMode};
 use crate::render::draw_resources::DrawResources;
 use crate::render::graph::{
     Blackboard, GpuUniform, PassContext, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle,
@@ -61,8 +61,8 @@ pub const VERTEX_STRIDE: u64 = crate::fileloader::cooked::MeshVertex::STRIDE as 
 pub const MAX_PUNCTUAL_LIGHTS: usize = 32;
 pub const MAX_PLANAR_RECEIVERS: usize = 8;
 pub const VIEW_UNIFORM_BYTES: usize =
-    320 + 80 * MAX_PUNCTUAL_LIGHTS + 32 * MAX_PLANAR_RECEIVERS;
-const _: () = assert!(VIEW_UNIFORM_BYTES == 3136);
+    320 + 80 * MAX_PUNCTUAL_LIGHTS + 32 * MAX_PLANAR_RECEIVERS + BakedLightOcclusion::UNIFORM_BYTES;
+const _: () = assert!(VIEW_UNIFORM_BYTES == 3472);
 /// Byte size of `falx::scene_common::UserGlobals` (`time: vec4 + wind: vec4 + custom: array<vec4, 8>`).
 pub const USER_GLOBALS_BYTES: usize = 160;
 
@@ -708,7 +708,7 @@ pub(crate) fn pack_view_uniform(
     }
     debug_assert_eq!(
         out.len(),
-        VIEW_UNIFORM_BYTES - 32 - 32 * MAX_PLANAR_RECEIVERS
+        VIEW_UNIFORM_BYTES - 32 - 32 * MAX_PLANAR_RECEIVERS - BakedLightOcclusion::UNIFORM_BYTES
     );
     out
 }

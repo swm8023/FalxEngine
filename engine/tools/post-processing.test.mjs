@@ -2,11 +2,31 @@
 // Exercise the shipped WGSL and reflection on small, controlled HDR inputs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { loadFlxShd02 } from "./shader-test-utils.mjs";
+import { loadFlxShd02, VIEW_BYTES } from "./shader-test-utils.mjs";
 import { startTestEditor } from "./test-cli.mjs";
 import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { chromium } from "playwright";
+
+test("FLXSHD02 View ABI is shared by scene, tiled lighting and local fog passes", async () => {
+  const { variants } = await loadFlxShd02("dist/editor/shaders.fshader");
+  for (const role of ["forward_opaque", "deferred", "tiled_lighting", "build_light_tiles", "post_local_scatter"]) {
+    const passes = variants.filter(v => v.role === role);
+    assert.ok(passes.length, role);
+    const fog = role === "post_local_scatter";
+    for (const { bindings } of passes) {
+      const view = bindings.find(b => b.name === (fog ? "fog_view" : "view"));
+      assert.ok(view, role);
+      assert.deepEqual([view.group, view.binding, view.minimum_size], [0, fog ? 5 : 0, VIEW_BYTES], role);
+      assert.deepEqual(Object.fromEntries(view.fields.map(f => [f.name, f.offset])), {
+        view_projection: 0, shadow_view_projection: 64, eye: 128, light_direction: 144, light_color: 160,
+        shadow_params: 176, ibl_ambient: 192, env_params: 208, lights: 224, probe_position: 2272,
+        probe_min: 2288, probe_max: 2304, areas: 2320, reflection: 2832, planar_plane: 2848,
+        planar_transform: 2864, planar_receivers: 2880, baked_occlusion: 3136, baked_occluders: 3152,
+      }, role);
+    }
+  }
+});
 
 test("render settings keep one undo per drag and save the authored values during bypass", { timeout: 120000 }, async () => {
   await mkdir("build/verification", { recursive: true });
@@ -748,6 +768,26 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
       assert.ok(Math.abs(r.dualBakedOff / r.dualBakedOn - .25) < .002);
       assert.ok(Math.abs(r.staticBakedOff - (diffuse + glossy * .25)) < .002);
     });
+    await t.test("baked light occluders feather and multiply in linear RGB, preserving horizon and reflections", () => {
+      assert.ok(Math.abs(r.mapCenter - r.bakedWithProbe * .625) < .001);
+      // At 1/4 of the inward feather, smoothstep is 5/32.
+      assert.ok(Math.abs(r.mapFeather - r.bakedWithProbe * (1 - 5 / 32)) < .001);
+      assert.ok(Math.abs(r.mapOverlap - r.bakedWithProbe * .25) < .001);
+      assert.equal(r.mapOutside, r.bakedWithProbe);
+      assert.equal(r.mapVolumeOnly, r.bakedWithProbe);
+      assert.ok(r.fallbackHorizonOccluded > 0);
+      assert.equal(r.mapHorizon, r.fallbackHorizonOccluded);
+      const glossy = .04 * .9 + .05;
+      const blendedDiffuse = (.5 ** 2 + .25 ** 2) * .5 * (1 - glossy);
+      assert.ok(Math.abs(r.dualMapOccluded - (blendedDiffuse * .75 + glossy * .625)) < .002);
+    });
+    await t.test("occluding a valid volume keeps direct light and missing-volume fallback intact", () => {
+      assert.equal(r.probeMapOnly, r.probeOn);
+      assert.ok(Math.abs(r.probeOccluded) < .001);
+      assert.ok(Math.abs(r.directOccluded - (r.probeDirect - r.probeOn)) < .002);
+      assert.ok(r.ambientOnly > .05);
+      assert.equal(r.ambientOccluded, r.ambientOnly);
+    });
     await t.test("base IBL specular separates aligned vs blocked bent normal at equal scalar AO", () => {
       assert.ok(r.iblOpen > 0.05, "open IBL specular should be visible: " + r.iblOpen);
       assert.ok(r.iblOpen > r.iblBlocked * 3.0, `iblOpen=${r.iblOpen} should far exceed iblBlocked=${r.iblBlocked}`);
@@ -929,14 +969,14 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
   });
 
-  const packStruct = (meta, values, u32Fields = new Set()) => {
+  const packStruct = (meta, values) => {
     const buf = new ArrayBuffer(meta.minimum_size);
     const f32 = new Float32Array(buf);
     const u32 = new Uint32Array(buf);
     for (const field of meta.fields) {
       const val = values[field.name];
       if (val === undefined) continue;
-      if (u32Fields.has(field.name)) u32[field.offset / 4] = val;
+      if (val instanceof Uint32Array) u32.set(val, field.offset / 4);
       else if (typeof val === "number") f32[field.offset / 4] = val;
       else f32.set(val, field.offset / 4);
     }
@@ -1172,11 +1212,12 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
     material: { occlusion_strength: 1 },
     textures: { occlusion_map: tex2d([0.25, 0.25, 0.25, 1]) },
   });
-  const fallbackHorizonOccluded = await renderCenter({
+  const horizonCase = {
     view: { eye: grazingEye },
     object: { lighting: [1, 1, 0, 0] },
     textures: { lightmap: tex2d([0, 0, 0, 0.25]) },
-  });
+  };
+  const fallbackHorizonOccluded = await renderCenter(horizonCase);
 
   const planarView = { planar_receivers: [0, 0, 1, 0, 1, 1, 0, 0] };
   const planarObj = { planar_index: 0 };
@@ -1256,6 +1297,31 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const baked = { material: matteWhite, view: indirect, object: bakedObj, textures: { lightmap: tex2d([.5, .5, .5, 1]) } };
   const bakedWithoutProbe = await renderCenter(baked);
   const bakedWithProbe = await renderCenter({ ...baked, volume });
+  // The centre pixel is at the world origin. Translate it in box space,
+  // with only the +X face feathered. Strengths already include the weight.
+  const box = (lightmap, irradiance = 0, x = 0) => [
+    1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, 0,
+    0, 0, 0, lightmap, .5, 0, 0, irradiance,
+  ];
+  const regions = (channels, ...boxes) => ({
+    baked_occlusion: new Uint32Array([boxes.length, channels, 0, 0]),
+    baked_occluders: boxes.flat(),
+  });
+  const mapOnly = regions(1, box(1));
+  const volumeOnly = regions(2, box(0, 1));
+  const mapSample = (mask, channel = 0) =>
+    renderCenter({ ...baked, volume, view: { ...indirect, ...mask }, channel });
+  const mapCenter = await mapSample(regions(1, box(.375)));
+  const mapFeather = await mapSample(regions(1, box(1, 0, .875)), 1);
+  const outside = box(1, 0, -1.01);
+  const mapOutside = await mapSample(regions(1, outside));
+  const mapOverlap = await mapSample(regions(1, outside, box(.5, 0, -.875), outside, box(.5)), 2);
+  const mapVolumeOnly = await mapSample(volumeOnly);
+  const mapHorizon = await renderCenter({ ...horizonCase, view: { ...horizonCase.view, ...mapOnly } });
+  const probeMapOnly = await renderCenter({ material: matteWhite, view: { ...indirect, ...mapOnly }, volume });
+  const probeOccluded = await renderCenter({ material: matteWhite, view: { ...indirect, ...volumeOnly }, volume });
+  const directOccluded = await renderCenter({ material: matteWhite, view: { ...withLamp, ...volumeOnly }, volume });
+  const ambientOccluded = await renderCenter({ material: matteWhite, view: { ...indirect, ...volumeOnly } });
   // Reflection-only environment. The local RGB=1 atlas must replace the
   // RGB=4 sky exactly. No BRDF, AO or lightmap weight should change.
   const atlasData = new Uint32Array((1 + 1 + 3 + 230) * 4);
@@ -1294,8 +1360,8 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   combined.fill(0x34003400, (atlasOffset + 1 + 3 + 230) * 4); // 0.25, 0.25 in binary16
   const dual = device.createBuffer({ size: combined.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   queue.writeBuffer(dual, 0, combined);
-  const dualCenter = (blend, options = {}) => renderCenter({
-    view: { probe_min: [0, 0, 0, atlasOffset], probe_max: [0, 0, 0, blend] },
+  const dualCenter = (blend, options = {}, mask = {}) => renderCenter({
+    view: { probe_min: [0, 0, 0, atlasOffset], probe_max: [0, 0, 0, blend], ...mask },
     material: matteWhite, volume: dual, ...options,
   });
   const dualOn = await dualCenter(0);
@@ -1312,6 +1378,7 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const dualBakedOn = await dualCenter(0, mapped);
   const dualBakedHalf = await dualCenter(.5, mapped);
   const dualBakedOff = await dualCenter(1, mapped);
+  const dualMapOccluded = await dualCenter(.5, mapped, regions(3, box(.25, 1)));
   const staticBakedOff = await dualCenter(1, { object: bakedObj, textures: baked.textures });
   const off = { probe_max: [0, 0, 0, 1] };
   const singleGridOff = await renderCenter({ material: matteWhite, view: { ...indirect, ...off }, volume });
@@ -1379,6 +1446,8 @@ async function measureLitSpecularOcclusion({ variants, litLayout }) {
   if (error) throw Error(error.message);
   return {
     ambientOnly, probeOn, probeNoAmbient, ambientDirect, probeDirect, bakedWithoutProbe, bakedWithProbe,
+    mapCenter, mapFeather, mapOutside, mapOverlap, mapVolumeOnly, mapHorizon, dualMapOccluded,
+    probeMapOnly, probeOccluded, directOccluded, ambientOccluded,
     localBase, localBaked, localCoat, localSheen, localOutside, localPlanar, singleProbe,
     dualOn, dualHalf, dualOff, dualReverse, dualRestored, singleGridOff, singleAtlasOff,
     dualBakedOn, dualBakedHalf, dualBakedOff, staticBakedOff,
@@ -1406,7 +1475,8 @@ test("WebGPU deferred GBuffer bitfield and conservative transparent light tiles"
     const page = await browser.newPage();
     await page.route("http://localhost/**", route => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
     await page.goto("http://localhost/");
-    const { masks, badSlots } = await page.evaluate(async ({ tiles, lighting, unpackFn }) => {
+    const viewBytes = tilesVariant.bindings.find(b => b.name === "view").minimum_size;
+    const { masks, badSlots } = await page.evaluate(async ({ tiles, lighting, unpackFn, viewBytes }) => {
       const adapter = await navigator.gpu?.requestAdapter();
       if (!adapter) throw Error("WebGPU adapter required");
       const device = await adapter.requestDevice();
@@ -1427,7 +1497,7 @@ test("WebGPU deferred GBuffer bitfield and conservative transparent light tiles"
       };
       const identity = new Float32Array(16);
       for (let i = 0; i < 4; ++i) identity[i * 5] = 1;
-      const view = new Float32Array(3136 / 4);
+      const view = new Float32Array(viewBytes / 4);
       view.set(identity);
       view[44] = 32;
       const light = (i, x, z, r) => view.set([x, 0, z, 1, 0, 0, 1, r], 56 + i * 16);
@@ -1471,7 +1541,7 @@ test("WebGPU deferred GBuffer bitfield and conservative transparent light tiles"
       const data = [...new Uint32Array(read.getMappedRange())];
       device.destroy();
       return { masks: data.slice(0, 6), badSlots: data[6] };
-    }, { tiles: tilesCode, lighting: lightingCode, unpackFn });
+    }, { tiles: tilesCode, lighting: lightingCode, unpackFn, viewBytes });
     assert.deepEqual(masks, [2, 1, 0x80000001, 0x80000003, 4, 4]);
     assert.equal(badSlots, 0);
   } finally {

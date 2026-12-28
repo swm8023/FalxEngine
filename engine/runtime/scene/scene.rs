@@ -30,6 +30,7 @@ pub mod streaming;
 
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
+pub use components::BakedLightOccluder;
 pub use streaming::{
     ActiveCell, AuthoredVisibility, Cell, CellMembership, CellRuntime, CellStatus,
     DataLayerMembership, EntityAssetLeases, GroupResidencyState, GroupResidencyTable,

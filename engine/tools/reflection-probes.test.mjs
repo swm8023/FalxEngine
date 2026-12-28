@@ -1,14 +1,12 @@
 // Validate the exact portable WGSL routines independently of the editor.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { loadWgslIncludes } from "./shader-test-utils.mjs";
 import test from "node:test";
 import { chromium } from "playwright";
 
 test("WebGPU local reflection boxes project, blend, filter and guard their storage range", async () => {
-  const include = async name => (await readFile(new URL("../assets/shaders/include/" + name + ".wesl", import.meta.url), "utf8"))
-    .replace(/\bpublic\s+/g, "").replace(/^import [^;]*;/gm, "");
-  const shader = await include("irradiance_volume") + "\n" + await include("reflection_probes") + `
-    @group(0) @binding(0) var<storage, read_write> results: array<vec4<f32>>;
+  const shader = await loadWgslIncludes("scene_common", "irradiance_volume", "reflection_probes") + `
+    @group(0) @binding(1) var<storage, read_write> results: array<vec4<f32>>;
     @compute @workgroup_size(1)
     fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let i = id.x;
@@ -71,7 +69,7 @@ test("WebGPU local reflection boxes project, blend, filter and guard their stora
       const readback = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       async function run(bytes) {
         const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
-          { binding: 0, resource: { buffer: output } }, { binding: 22, resource: { buffer, size: bytes } },
+          { binding: 1, resource: { buffer: output } }, { binding: 22, resource: { buffer, size: bytes } },
         ] });
         const encoder = device.createCommandEncoder();
         const pass = encoder.beginComputePass();

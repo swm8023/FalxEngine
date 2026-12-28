@@ -1,3 +1,5 @@
+import super::scene_common::baked_visibility;
+
 // FLXIRR01/02 baked diffuse lighting. Slot 22 is shared by the Forward geometry
 // pass and Deferred lighting (0..21 are occupied there). No additional texture.
 // Keep integer access to the shared storage. The reflection tail contains raw
@@ -94,7 +96,8 @@ public fn sample_irradiance_volume(world: vec3<f32>, geom_n: vec3<f32>, n: vec3<
              +  (pz.rgb - nz.rgb) * n.z) * w;
         weights += w;
     }
-    let scale = 0.5 * origin_gain.w / max(weights, 1e-5);
+    // Reduce both lobes of the baked field without raising fallback sky light.
+    let scale = 0.5 * origin_gain.w / max(weights, 1e-5) * baked_visibility(world, 2u);
     return VolumeLighting(
         max(vec3<f32>(0.0), (even + odd) * scale),
         max(vec3<f32>(0.0), (even - odd) * scale),

@@ -814,7 +814,7 @@ mod tests {
     #[test]
     fn object_uniform_192b_packs_affine_rows_and_normal_meta_bitfields() {
         assert_eq!(OBJECT_UNIFORM_BYTES, 192);
-        assert_eq!(crate::render::features::VIEW_UNIFORM_BYTES, 3136);
+        assert_eq!(crate::render::features::VIEW_UNIFORM_BYTES, 3472);
 
         let model = Mat4::from_translation(Vec3::new(10.0, 20.0, 30.0))
             * Mat4::from_scale(Vec3::new(2.0, 3.0, 4.0));

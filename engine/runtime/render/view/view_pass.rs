@@ -3,7 +3,7 @@
 //! coarse culling and `RendererList` compilation.
 
 use crate::foundation::Result;
-use crate::foundation::math::{Mat4, Vec3};
+use crate::foundation::math::{Mat4, Vec3, Vec4};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     MAX_PLANAR_RECEIVERS, PackedLights, SCENE_COLOR, SkyDraw, VIEW_UNIFORM_BYTES,
@@ -169,6 +169,14 @@ pub(crate) fn build_view_pass_resources(
                 bytes.extend_from_slice(&x.to_le_bytes());
             }
         }
+        pass.baked_light_occlusion.append_uniform(
+            &mut bytes,
+            vp,
+            is_capture.then(|| Vec4::from_array(plane)),
+            post_plan
+                .filter(|_| !is_capture && pass.post_process.taa)
+                .map(|p| (p.next.jitter, p.next.size)),
+        );
         debug_assert_eq!(bytes.len(), VIEW_UNIFORM_BYTES);
         resources.uniform(device, &bytes)
     };

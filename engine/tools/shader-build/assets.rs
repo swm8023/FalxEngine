@@ -527,6 +527,12 @@ fn validate_forward_buffer_fields(
 ) -> Result<()> {
     for field in &binding.fields {
         let ok = match binding.name.as_str() {
+            "view" if field.name == "baked_occlusion" => {
+                field.offset == 3136 && field.ty == "vec4<u32>"
+            }
+            "view" if field.name == "baked_occluders" => {
+                field.offset == 3152 && field.ty == "array<BakedLightOccluder, 4>"
+            }
             "view" => {
                 matches!(
                     (field.name.as_str(), field.ty.as_str()),

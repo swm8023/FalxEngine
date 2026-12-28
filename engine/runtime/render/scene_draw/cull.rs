@@ -48,7 +48,7 @@ impl ObjectClip {
         self.visible_with_tolerance(min, max, 0.0001)
     }
 
-    pub(super) fn visible_with_tolerance(
+    pub(in crate::render) fn visible_with_tolerance(
         &self,
         min: [f32; 3],
         max: [f32; 3],

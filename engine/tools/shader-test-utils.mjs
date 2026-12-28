@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
+export const VIEW_BYTES = 3472;
+
+// Standalone WebGPU tests provide the dependency list in declaration order.
+export async function loadWgslIncludes(...names) {
+  const sources = await Promise.all(names.map(name =>
+    readFile(new URL("../assets/shaders/include/" + name + ".wesl", import.meta.url), "utf8")));
+  return sources.join("\n").replace(/\bpublic\s+/g, "").replace(/^import [^;]*;/gm, "");
+}
+
 export async function loadFlxShd02(filePath) {
   const buf = await readFile(filePath);
   assert.equal(buf.subarray(0, 8).toString("ascii"), "FLXSHD02", "expected FLXSHD02 binary shader library");
   let o = 8;
   const version = buf.readUInt32LE(o); o += 4;
-  assert.equal(version, 5, "expected FLXSHD02 version 5");
+  assert.equal(version, 6, "expected FLXSHD02 version 6");
   const blobCount = buf.readUInt32LE(o); o += 4;
   const blobs = [];
   for (let i = 0; i < blobCount; ++i) {

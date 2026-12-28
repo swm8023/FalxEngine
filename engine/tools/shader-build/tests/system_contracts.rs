@@ -46,6 +46,24 @@ fn irradiance_volume_is_shared_by_lit_paths_without_an_extra_sampled_texture() {
             .unwrap_or_else(|e| panic!("{target:?} lighting build failed: {e}"));
         let mut lit_roles = HashSet::new();
         for variant in library.shaders.iter().flat_map(|s| &s.variants) {
+            if matches!(
+                variant.role.as_str(),
+                "forward_opaque" | "deferred" | "tiled_lighting"
+            ) {
+                let view = variant.bindings.iter().find(|b| b.name == "view").unwrap();
+                assert_eq!(
+                    (view.group, view.binding, view.kind),
+                    (0, 0, BindingKind::Uniform)
+                );
+                assert_eq!(
+                    view.minimum_size,
+                    Some(falx_runtime::render::pbr::VIEW_UNIFORM_BYTES as u32)
+                );
+                for (name, offset) in [("baked_occlusion", 3136), ("baked_occluders", 3152)] {
+                    let field = view.fields.iter().find(|f| f.name == name).unwrap();
+                    assert_eq!(field.offset, offset, "{target:?} {name}");
+                }
+            }
             let volume = variant.bindings.iter().find(|b| b.name == "irradiance_volume");
             if variant.pass != "forward" && variant.role != "tiled_lighting" {
                 assert!(volume.is_none(), "unexpected volume read by {}", variant.role);

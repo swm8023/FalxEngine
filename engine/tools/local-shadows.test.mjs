@@ -24,9 +24,9 @@ async function withGpuPage(body) {
 test("local shadow projection, soft filtering, bias and atlas isolation", async () => {
   const include = name => readFile(new URL(`../assets/shaders/include/${name}.wesl`, import.meta.url), "utf8");
   const [common, lighting] = await Promise.all([include("scene_common"), include("lighting")]);
-  const structs = common.match(/struct (?:PunctualLight|PlanarReceiver|View) \{[^}]+\};/g);
+  const structs = common.match(/struct (?:PunctualLight|PlanarReceiver|BakedLightOccluder|View) \{[^}]+\};/g);
   const lookup = lighting.match(/^fn local_shadow\([\s\S]*?^}/m);
-  assert.equal(structs?.length, 3);
+  assert.equal(structs?.length, 4);
   assert.ok(lookup);
   const code = structs.join("\n") + "\n" + lookup[0] + probe;
   const cases = [];

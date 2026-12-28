@@ -6,7 +6,7 @@
 
 public import super::scene_common::view;
 import super::scene_common::{
-    Object, user_globals, lightmap_uv_coord,
+    Object, user_globals, lightmap_uv_coord, baked_visibility,
     object_baked_scale, object_receive_shadow, object_excluded_lights,
     object_planar_index_plus_1, object_planar_receiver, object_flags_bits,
 };
@@ -42,7 +42,7 @@ import super::lighting::{
 
 // Decode to E / scale before blending. Both states share the same horizon AO.
 // LOD 0 and half-texel insets keep filtering inside the selected page.
-fn sample_lightmap(uv: vec2<f32>, flags: u32) -> vec4<f32> {
+fn sample_lightmap(uv: vec2<f32>, flags: u32, world: vec3<f32>) -> vec4<f32> {
     var coord = uv;
     var t = 0.0;
     if ((flags & (1u << 6u)) != 0u) {
@@ -58,7 +58,7 @@ fn sample_lightmap(uv: vec2<f32>, flags: u32) -> vec4<f32> {
         let second = textureSampleLevel(lightmap, ibl_sampler, coord + vec2<f32>(0.5, 0.0), 0.0);
         irradiance = mix(irradiance, second.rgb * second.rgb, t);
     }
-    return vec4<f32>(irradiance, first.a);
+    return vec4<f32>(irradiance * baked_visibility(world, 1u), first.a);
 }
 
 fn tile_mask_pass(position: vec2<f32>, transparent: bool) -> u32 {
@@ -161,7 +161,7 @@ public fn evaluate_forward_surface(
     var baked = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (has_bake) {
         let lm_uv = lightmap_uv_coord(obj, fin.uv1);
-        baked = sample_lightmap(lm_uv, flags);
+        baked = sample_lightmap(lm_uv, flags, fin.world_pos);
     }
 
     let glossy_coat = sp.coat_weight > 0.1 && sp.coat_roughness < sp.roughness;
@@ -266,7 +266,7 @@ public fn pack_surface_gbuffer(
     var baked = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (out.has_bake) {
         let lm_uv = lightmap_uv_coord(obj, fin.uv1);
-        baked = sample_lightmap(lm_uv, object_flags_bits(obj));
+        baked = sample_lightmap(lm_uv, object_flags_bits(obj), fin.world_pos);
     }
 
     // Accumulate HDR Emissive + BakedDiffuse directly into MRT 0 SceneColor during BasePass.

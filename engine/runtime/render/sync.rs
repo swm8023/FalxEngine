@@ -78,6 +78,7 @@ pub struct SceneDelta {
     pub reset: bool,
     pub assets: AssetStore,
     pub global_params: GlobalRenderParams,
+    pub baked_light_occlusion: super::BakedLightOcclusion,
     pub transforms: Vec<TransformDelta>,
     pub render_states: Vec<RenderStateDelta>,
 }
@@ -373,6 +374,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
         reset,
         assets: store.clone(),
         global_params: world.global_params,
+        baked_light_occlusion: super::BakedLightOcclusion::extract(&world.ecs),
         transforms,
         render_states,
     }
@@ -449,6 +451,7 @@ pub struct RenderScene {
     pub lights: HashMap<Entity, LightProxy>,
     pub environments: HashMap<Entity, EnvironmentProxyDesc>,
     pub global_params: GlobalRenderParams,
+    pub baked_light_occlusion: super::BakedLightOcclusion,
     pub assets: AssetStore,
     last_assets_id: usize,
     last_mesh_generation: u64,
@@ -467,6 +470,7 @@ impl RenderScene {
             lights: HashMap::new(),
             environments: HashMap::new(),
             global_params: GlobalRenderParams::default(),
+            baked_light_occlusion: Default::default(),
             assets,
             last_assets_id,
             last_mesh_generation: 0,
@@ -521,6 +525,7 @@ impl RenderScene {
         }
         self.assets = delta.assets;
         self.global_params = delta.global_params;
+        self.baked_light_occlusion = delta.baked_light_occlusion;
         if delta.reset {
             self.transforms.clear();
             self.primitives.clear();

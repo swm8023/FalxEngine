@@ -1,14 +1,13 @@
 // Run with node --test engine/tools/irradiance.test.mjs. Exercise the actual
 // lighting include without requiring a pre-built editor shader library.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { loadWgslIncludes, VIEW_BYTES } from "./shader-test-utils.mjs";
 import test from "node:test";
 import { chromium } from "playwright";
 
 test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back", async () => {
-  const include = await readFile(new URL("../assets/shaders/include/irradiance_volume.wesl", import.meta.url), "utf8");
-  const shader = include.replace(/\bpublic\s+/g, "") + `
-    @group(0) @binding(0) var<storage, read_write> values: array<vec4<f32>>;
+  const shader = await loadWgslIncludes("scene_common", "irradiance_volume") + `
+    @group(0) @binding(1) var<storage, read_write> values: array<vec4<f32>>;
     @compute @workgroup_size(1)
     fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let x = array<f32, 4>(0.5, 0.125, -0.1, 0.5)[id.x];
@@ -26,7 +25,7 @@ test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back"
     const page = await browser.newPage();
     await page.route("http://localhost/**", route => route.fulfill({ body: "<!doctype html>", contentType: "text/html" }));
     await page.goto("http://localhost/");
-    const result = await page.evaluate(async code => {
+    const result = await page.evaluate(async ({ code, viewBytes }) => {
       const adapter = await navigator.gpu?.requestAdapter();
       if (!adapter) throw Error("WebGPU adapter required");
       const device = await adapter.requestDevice();
@@ -37,7 +36,18 @@ test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back"
       const size = 8 * 16;
       const output = device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
       const readback = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const view = device.createBuffer({ size: viewBytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       async function run(mode) {
+        const uniforms = new ArrayBuffer(viewBytes);
+        if (mode === "dualOccluded") {
+          // Include samples at x=.5 exactly on the hard +X face.
+          new Uint32Array(uniforms, 3136, 4).set([1, 2]);
+          new Float32Array(uniforms, 3152, 20).set([
+            1, 0, 0, .5, 0, 1, 0, 0, 0, 0, 1, 0,
+            0, 0, 0, 0, 0, 0, 0, .375,
+          ]);
+        }
+        device.queue.writeBuffer(view, 0, uniforms);
         const grid = mode === "legacy" ? [0, 0, 0, 0] : [0, 0, 0, 1, 1, 1, 1, .25, 2, 2, 2, 0];
         for (let i = 0; mode !== "legacy" && i < 8; ++i) {
           for (let face = 0; face < 6; ++face) {
@@ -56,7 +66,8 @@ test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back"
         const probes = device.createBuffer({ size: bytes.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(probes, 0, bytes);
         const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
-          { binding: 0, resource: { buffer: output } }, { binding: 22, resource: { buffer: probes } },
+          { binding: 0, resource: { buffer: view } }, { binding: 1, resource: { buffer: output } },
+          { binding: 22, resource: { buffer: probes } },
         ] });
         const encoder = device.createCommandEncoder();
         const pass = encoder.beginComputePass();
@@ -73,14 +84,14 @@ test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back"
         return values;
       }
       const results = {};
-      for (const mode of ["open", "wall", "invalid", "legacy", "dual", "dualAtlas", "dualShort"]) {
+      for (const mode of ["open", "wall", "invalid", "legacy", "dual", "dualOccluded", "dualAtlas", "dualShort"]) {
         results[mode] = await run(mode);
       }
       const error = await device.popErrorScope();
       device.destroy();
       if (error) throw Error(error.message);
       return results;
-    }, shader);
+    }, { code: shader, viewBytes: VIEW_BYTES });
     const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-4, `${actual} != ${expected}`);
     [5, 1.5, 1, 1, 3, 1.5, 1, 0].forEach((value, i) => close(result.open[i], value));
     close(result.open[11], .5);
@@ -93,6 +104,7 @@ test("WebGPU irradiance volume interpolates E/pi, respects walls and falls back"
     for (const [i, v] of result.open.entries()) {
       const factor = i % 4 === 3 ? 1 : [.25, .625, .8125, 1][Math.floor(i / 8)];
       close(result.dual[i], v * factor);
+      close(result.dualOccluded[i], v * factor * (i % 4 === 3 ? 1 : .625));
       close(result.dualAtlas[i], v * factor);
       close(result.dualShort[i], v);
     }

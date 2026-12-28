@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 pub const SHADER_LIB_V2_MAGIC: &[u8; 8] = b"FLXSHD02";
-// v5 changes the canonical Forward layout (binding 22 shifts DXIL registers)
-// and the per-light shadow atlas convention used by every backend.
-pub const SHADER_LIB_V2_VERSION: u32 = 5;
+// v6 extends View with baked diffuse occluders on all backends. Older libraries
+// would silently ignore regions or expose a shorter buffer to the new shaders.
+pub const SHADER_LIB_V2_VERSION: u32 = 6;
 pub const MAX_SHADER_NAME: usize = 512;
 pub const MAX_TEXT_FIELD: usize = 4096;
 
@@ -1283,8 +1283,8 @@ mod tests {
             let mut lib = ShaderLibraryV2::default();
             lib.intern_blob(blob);
             let bytes = lib.encode().unwrap();
-            assert_eq!(&bytes[8..12], &5u32.to_le_bytes());
-            for version in [3u32, 4, 6] {
+            assert_eq!(&bytes[8..12], &6u32.to_le_bytes());
+            for version in [3u32, 4, 5, 7] {
                 // Keep the checksum valid so only the ABI check rejects this object.
                 let mut stale = bytes.clone();
                 stale[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1293,7 +1293,7 @@ mod tests {
                 checksum.copy_from_slice(&blake3_256(payload));
                 let error = ShaderLibraryV2::decode(&stale).unwrap_err().0;
                 assert!(error.contains(&format!("FLXSHD02 v{version}")));
-                assert!(error.contains("expected v5") && error.contains("rebuild"));
+                assert!(error.contains("expected v6") && error.contains("rebuild"));
             }
             assert_eq!(ShaderLibraryV2::decode(&bytes).unwrap(), lib);
         }

@@ -456,6 +456,7 @@ pub(super) fn make_test_pass(
         shadow_map_size: 256,
         environment: Default::default(),
         global_params: Default::default(),
+        baked_light_occlusion: Default::default(),
         lights: Vec::new(),
         objects: Arc::from(objects),
         assets,

@@ -748,6 +748,87 @@ fn default_ambient_intensity() -> f32 {
     0.25
 }
 
+/// 在跟随实体变换的盒子内衰减烘焙漫反射，保留实时光、镜面和环境光回退。
+#[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[falx(
+    key = "falx.baked_light_occluder",
+    addable,
+    label = "烘焙光遮挡",
+    category = "灯光与环境",
+    icon = "cube",
+    order = 45
+)]
+pub struct BakedLightOccluder {
+    /// 以实体原点为中心，沿局部 X、Y、Z 轴量取的半长。
+    #[falx(label = "半长", order = 10, speed = 0.01, unit = "m")]
+    pub half_extents: [f32; 3],
+    /// 从三个负轴面向盒内的过渡距离。零表示硬边。
+    #[falx(label = "负轴面羽化", order = 20, speed = 0.01, unit = "m")]
+    pub feather_min: [f32; 3],
+    /// 从三个正轴面向盒内的过渡距离。两侧羽化重叠时相乘。
+    #[falx(label = "正轴面羽化", order = 30, speed = 0.01, unit = "m")]
+    pub feather_max: [f32; 3],
+    /// 运行时可动画的总遮挡量。零关闭区域，一使用设定的衰减比例。
+    #[falx(
+        label = "遮挡权重",
+        order = 40,
+        widget = "slider",
+        min = 0.0,
+        max = 1.0,
+        step = 0.01
+    )]
+    pub weight: f32,
+    /// 从静态物体的线性灯图照度中减去的比例。
+    #[falx(
+        label = "灯图衰减",
+        order = 50,
+        widget = "slider",
+        min = 0.0,
+        max = 1.0,
+        step = 0.01
+    )]
+    pub lightmap_strength: f32,
+    /// 从辐照度体的正面和背面照度中减去的比例，不改变探针置信度。
+    #[falx(
+        label = "辐照度体衰减",
+        order = 60,
+        widget = "slider",
+        min = 0.0,
+        max = 1.0,
+        step = 0.01
+    )]
+    pub irradiance_strength: f32,
+    /// 每个视图最多启用四个可见区域，数值大的优先。重叠区域的剩余光照比例相乘。
+    #[falx(label = "优先级", order = 70, step = 1)]
+    pub priority: i32,
+}
+
+impl Default for BakedLightOccluder {
+    fn default() -> Self {
+        Self {
+            half_extents: [1.; 3],
+            feather_min: [0.1; 3],
+            feather_max: [0.1; 3],
+            weight: 1.,
+            lightmap_strength: 1.,
+            irradiance_strength: 0.,
+            priority: 0,
+        }
+    }
+}
+
+impl BakedLightOccluder {
+    pub(crate) fn valid_shape(&self) -> bool {
+        self.half_extents.iter().all(|&v| v.is_finite() && v > 0.)
+            && self
+                .feather_min
+                .iter()
+                .chain(&self.feather_max)
+                .all(|&v| v.is_finite() && v >= 0.)
+    }
+}
+
 /// 播放绑定在实体上的关键帧或骨骼动画片段
 #[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(

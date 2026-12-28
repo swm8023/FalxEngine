@@ -1,6 +1,7 @@
 use crate::foundation::{Error, PipelineId, Result, TargetId, WorldId, ensure};
 use std::collections::HashMap;
 
+mod baked_light_occlusion;
 pub(crate) mod draw_resources;
 #[path = "features/features.rs"]
 pub mod features;
@@ -25,6 +26,7 @@ pub mod sync;
 #[path = "view/view.rs"]
 pub mod view;
 
+pub use baked_light_occlusion::BakedLightOcclusion;
 pub use features::tiles::LightingPath;
 pub use frame::{Frame, RenderTarget, TargetKind};
 pub use post_process::{ExposureMode, PostProcessSettings};
@@ -156,6 +158,7 @@ pub fn render_frame(
                 shadow_map_size: pipeline.shadow_map_size,
                 environment: scene.active_environment(),
                 global_params: scene.global_params,
+                baked_light_occlusion: scene.baked_light_occlusion.clone(),
                 lights,
                 objects: std::sync::Arc::clone(&objects),
                 assets: scene.assets.clone(),
