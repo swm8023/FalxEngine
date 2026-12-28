@@ -1,6 +1,7 @@
 //! File instances live in the ECS World. A Level is one placement in a mounted
 //! file. Its entry can be an ordinary scene or a manifest plus Cells. Asset
 //! reads are shared by UID, but each placement gets its own hierarchy and holds.
+use super::cell_install::CellFile;
 use super::section_box::{CellRuntime, collect_streaming_sources};
 use super::{
     CellMembership, GroupResidencyState, LevelActivity, PRIORITY_CRITICAL, WorldStreamingState,
@@ -720,7 +721,7 @@ impl World {
         store: &AssetStore,
         target: TargetId,
     ) -> Result<Vec<Entity>> {
-        self.mount_cell_as(cell.section_id, cell, store, target)
+        self.mount_cell_as(cell.section_id, cell, None, store, target)
     }
 
     pub fn unmount_cell(
@@ -737,11 +738,15 @@ impl World {
     pub(super) fn mount_ready_cell(
         &mut self,
         id: CellId,
-        cell: &Arc<CellAsset>,
+        cell: &CellFile,
         store: &AssetStore,
         target: TargetId,
     ) -> Result<Vec<Entity>> {
-        let entities = self.mount_cell_as(id, cell, store, target)?;
+        let cell = match cell {
+            CellFile::Map(file) => return self.mount_cell_as(id, cell, Some(file), store, target),
+            CellFile::Legacy(cell) => cell,
+        };
+        let entities = self.mount_cell_as(id, cell, None, store, target)?;
         let mut state = self.ecs.resource_mut::<WorldStreamingState>();
         let index = state.section_to_box_index[&id];
         state.boxes[index].validated = Arc::downgrade(cell);
@@ -752,6 +757,7 @@ impl World {
         &mut self,
         id: CellId,
         cell: &CellAsset,
+        decoded: Option<&crate::fileloader::mount::MapCell>,
         store: &AssetStore,
         target: TargetId,
     ) -> Result<Vec<Entity>> {
@@ -770,7 +776,16 @@ impl World {
         let groups = owner
             .and_then(|e| self.ecs.resource::<MountedFiles>().placements.get(&e))
             .and_then(|p| p.groups.clone());
-        self.mount_file(id, owner, active, cell, groups.as_deref(), store, target)
+        self.mount_file(
+            id,
+            owner,
+            active,
+            cell,
+            decoded,
+            groups.as_deref(),
+            store,
+            target,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -780,6 +795,7 @@ impl World {
         owner: Option<Entity>,
         active: bool,
         cell: &CellAsset,
+        decoded: Option<&crate::fileloader::mount::MapCell>,
         groups: Option<&HashMap<u32, u32>>,
         store: &AssetStore,
         target: TargetId,
@@ -802,35 +818,30 @@ impl World {
             owner.is_none_or(|e| self.ecs.contains_entity(e)),
             "Level placement missing before Cell mount",
         )?;
-        let prepared = cell.prepare_mount(validated)?;
-        let spawned = (|| {
-            let (v, _, _) = self.spawn_section_records(
-                FilePlacement {
-                    id,
-                    owner,
-                    local_offset: cell.local_offset,
-                    groups,
-                },
-                &cell.entities,
-                prepared,
-                store,
-                target,
-            )?;
-            if !active {
-                for &entity in &v {
-                    self.ecs
-                        .try_insert_component(entity, LevelActivity(false))?;
-                }
+        let start = Instant::now();
+        let prepared = cell.prepare_mount(validated || decoded.is_some())?;
+        if let Some(mut state) = self.streaming_state_mut() {
+            state.mount_stats.prepare_us += start.elapsed().as_micros() as u64;
+        }
+        let start = Instant::now();
+        let (spawned, _, _) = self.spawn_section_records(
+            FilePlacement {
+                id,
+                owner,
+                local_offset: cell.local_offset,
+                groups,
+                decoded,
+            },
+            &cell.entities,
+            prepared,
+            store,
+            target,
+        )?;
+        if !active {
+            for &entity in &spawned {
+                self.ecs.entity_mut(entity).insert(LevelActivity(false));
             }
-            Ok(v)
-        })();
-        let spawned = match spawned {
-            Ok(v) => v,
-            Err(e) => {
-                self.unmount_section(id, None);
-                return Err(e);
-            }
-        };
+        }
         let map = cell
             .entities
             .iter()
@@ -851,7 +862,12 @@ impl World {
                 active,
             },
         );
-        hierarchy::propagate_mounted(&mut self.ecs, &spawned, owner);
+        if decoded.is_none() {
+            hierarchy::propagate_mounted(&mut self.ecs, &spawned, owner);
+        }
+        if let Some(mut state) = self.streaming_state_mut() {
+            state.mount_stats.structure_us += start.elapsed().as_micros() as u64;
+        }
         Ok(spawned)
     }
 
@@ -1219,7 +1235,11 @@ fn mount_placement(
         .first()
         .map_or(TargetId(1), |v| v.viewport.target);
     let (revision, cell, manifest) = if entry.kind == ResourceKind::WorldManifest {
-        let Some((rev, manifest)) = store.world_manifest_by_uid(entry.uid) else {
+        let Some((rev, manifest)) = world
+            .map_directory(placement.scene)
+            .map(|(_, v, m)| (v, m.clone()))
+            .or_else(|| store.world_manifest_by_uid(entry.uid))
+        else {
             return Ok(());
         };
         ensure(
@@ -1242,7 +1262,7 @@ fn mount_placement(
                 false,
             )
         });
-        let Some((_, cell)) = store.section_by_uid(lease.uid) else {
+        let Some(cell) = world.read_cell(&manifest, lease.uid, store) else {
             return Ok(());
         };
         ensure(
@@ -1265,12 +1285,12 @@ fn mount_placement(
         world.register_source_layers(&source);
         (
             rev,
-            Arc::new(CellAsset {
+            CellFile::Legacy(Arc::new(CellAsset {
                 section_id: CellId::PERSISTENT,
                 name: source.name.clone(),
                 entities: source.entities.clone(),
                 ..Default::default()
-            }),
+            })),
             None,
         )
     };
@@ -1309,6 +1329,10 @@ fn mount_placement(
         Some(anchor),
         placement.active,
         &cell,
+        match &cell {
+            CellFile::Map(c) => Some(c),
+            _ => None,
+        },
         placement.groups.as_deref(),
         store,
         target,
@@ -1509,7 +1533,10 @@ pub(crate) fn commit_levels(
             pins,
             ..Default::default()
         };
-        let (uid, kind, revision) = store.level_entry(scene, editing);
+        let (uid, kind, revision) = world
+            .map_directory(scene)
+            .map(|(uid, v, _)| (uid, ResourceKind::WorldManifest, Some(v)))
+            .unwrap_or_else(|| store.level_entry(scene, editing));
         let files = world.ecs.resource::<MountedFiles>();
         let existing = files.placements.get(&anchor);
         let changed = existing.is_some_and(|p| {

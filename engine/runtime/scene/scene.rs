@@ -31,7 +31,9 @@ pub use crate::application::FrameView;
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
 pub use components::{BakedLightOccluder, CellBox, Level, Lod, TransformAnimator};
-pub use mesh_descriptors::{CompactMeshRenderer, MeshDescriptors, MeshExtras, MeshHandle, MeshKey, MeshRemap};
+pub use mesh_descriptors::{
+    CompactMeshRenderer, MeshDescriptors, MeshExtras, MeshHandle, MeshKey, MeshRemap,
+};
 pub use streaming::{
     ActiveCell, Cell, CellMembership, CellRuntime, CellStatus, DataLayerMembership,
     EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LevelActivity, LevelStatus,
@@ -103,6 +105,7 @@ struct FilePlacement<'a> {
     owner: Option<Entity>,
     local_offset: Transform,
     groups: Option<&'a HashMap<u32, u32>>,
+    decoded: Option<&'a crate::fileloader::mount::MapCell>,
 }
 
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
@@ -171,7 +174,11 @@ impl Default for GlobalRenderParams {
 
 impl GlobalRenderParams {
     pub(crate) fn bounded_lighting_blend(value: f32) -> f32 {
-        if value.is_finite() { value.clamp(0., 1.) } else { 0. }
+        if value.is_finite() {
+            value.clamp(0., 1.)
+        } else {
+            0.
+        }
     }
 }
 
@@ -562,140 +569,230 @@ impl World {
             owner,
             local_offset,
             groups,
+            decoded,
         } = placement;
+        if decoded.is_some() {
+            for row in &prepared {
+                if let Some(lod) = &row.lod {
+                    for g in [lod.parent_group, lod.represents_group]
+                        .into_iter()
+                        .flatten()
+                    {
+                        ensure(
+                            groups.map_or_else(
+                                || {
+                                    self.group_residency()
+                                        .is_some_and(|table| table.get(g).is_some())
+                                },
+                                |ids| ids.contains_key(&g),
+                            ),
+                            "Cell references unknown HLOD group",
+                        )?;
+                    }
+                }
+            }
+        }
         let mut prepared = prepared.into_iter();
         let mut parents = Vec::new();
         let mut spawned = Vec::with_capacity(records.len());
         let mut cameras = Vec::new();
         let mut main_camera = None;
 
-        for row in records {
-            let PreparedRecord {
-                render: e,
-                hierarchy,
-                lod,
-            } = match prepared.next() {
-                Some(record) => record,
-                None => PreparedRecord::project(row)?,
-            };
-            let local_transform = if e.parent.is_none() {
-                Self::compose_section_offset(local_offset, e.transform)
-            } else {
-                e.transform
-            };
-            let base = (
-                Name(e.name),
-                LocalTransform(local_transform),
-                WorldTransform::default(),
-                Visibility(e.visible),
-                SectionMembership(section_id),
-                FileEntity,
-                PersistentId(e.id),
-                hierarchy,
-            );
-            let root_parent = owner.filter(|_| e.parent.is_none());
-            let entity = if let Some(lod) = lod {
-                let mut node = Self::build_lod_cut_node(
-                    &lod,
-                    e.mesh_renderer.as_ref(),
-                    local_transform.translation,
-                    local_offset,
+        let result = (|| -> Result<()> {
+            for (index, row) in records.iter().enumerate() {
+                let PreparedRecord {
+                    render: e,
+                    hierarchy,
+                    lod,
+                } = match prepared.next() {
+                    Some(record) => record,
+                    None => PreparedRecord::project(row)?,
+                };
+                let local_transform = if e.parent.is_none() {
+                    Self::compose_section_offset(local_offset, e.transform)
+                } else {
+                    e.transform
+                };
+                let base = (
+                    Name(e.name),
+                    LocalTransform(local_transform),
+                    WorldTransform::default(),
+                    Visibility(e.visible),
+                    SectionMembership(section_id),
+                    FileEntity,
+                    PersistentId(e.id),
+                    hierarchy,
                 );
-                // Resolve file-local group IDs before insertion. No second
-                // ECS walk over all rows, including those without a LOD.
-                if let (Some(node), Some(ids)) = (&mut node, groups) {
-                    node.parent_group_id = node.parent_group_id.and_then(|g| ids.get(&g).copied());
-                    node.represents_group =
-                        node.represents_group.and_then(|g| ids.get(&g).copied());
+                let root_parent = owner.filter(|_| e.parent.is_none());
+                let refs = decoded.map(|file| &file.data.instances[index]);
+                let lod = lod.map(|mut lod| {
+                    if let Some(range) = refs.and_then(|r| r.range) {
+                        lod.lod_range = range;
+                    }
+                    lod
+                });
+                let entity = if refs.is_some_and(|r| r.model.is_some()) {
+                    match lod {
+                        Some(lod) => self.spawn_at((base, lod), root_parent),
+                        None => self.spawn_at(base, root_parent),
+                    }
+                } else if let Some(lod) = lod {
+                    let mut node = Self::build_lod_cut_node(
+                        &lod,
+                        e.mesh_renderer.as_ref(),
+                        local_transform.translation,
+                        local_offset,
+                    );
+                    // Resolve file-local group IDs before insertion. No second
+                    // ECS walk over all rows, including those without a LOD.
+                    if let (Some(node), Some(ids)) = (&mut node, groups) {
+                        node.parent_group_id =
+                            node.parent_group_id.and_then(|g| ids.get(&g).copied());
+                        node.represents_group =
+                            node.represents_group.and_then(|g| ids.get(&g).copied());
+                    }
+                    match node {
+                        Some(node) => self.spawn_with_renderer(
+                            (base, lod, node),
+                            root_parent,
+                            e.mesh_renderer,
+                            store,
+                        ),
+                        None => self.spawn_with_renderer(
+                            (base, lod),
+                            root_parent,
+                            e.mesh_renderer,
+                            store,
+                        ),
+                    }
+                } else {
+                    self.spawn_with_renderer(base, root_parent, e.mesh_renderer, store)
+                };
+                if let Some(parent) = e.parent {
+                    parents.push((entity, parent));
                 }
-                match node {
-                    Some(node) => self.spawn_with_renderer(
-                        (base, lod, node),
-                        root_parent,
-                        e.mesh_renderer,
-                        store,
-                    ),
-                    None => {
-                        self.spawn_with_renderer((base, lod), root_parent, e.mesh_renderer, store)
+                spawned.push(entity);
+                if section_id.is_persistent() {
+                    self.source_id_to_entity.insert(e.id, entity);
+                }
+                for (key, value) in &row.canonical_record()?.components {
+                    if !PreparedRecord::projected(key) {
+                        (components::registry().get(key)?.insert)(&mut self.ecs, entity, value)?;
                     }
                 }
-            } else {
-                self.spawn_with_renderer(base, root_parent, e.mesh_renderer, store)
-            };
-            if let Some(parent) = e.parent {
-                parents.push((entity, parent));
+
+                if let Some(light) = e.light {
+                    self.ecs.try_insert_component(entity, Light(light))?;
+                }
+                if let Some(env) = e.environment {
+                    self.ecs.try_insert_component(
+                        entity,
+                        Environment {
+                            ibl: env.ibl.map(|uid| store.ibl_handle(uid)),
+                            skybox_intensity: env.skybox_intensity,
+                            ibl_intensity: env.ibl_intensity,
+                            ambient_color: env.ambient_color,
+                            ambient_intensity: env.ambient_intensity,
+                            probe: env.probe,
+                        },
+                    )?;
+                }
+                if let Some(anim) = e.animator {
+                    self.ecs.try_insert_component(
+                        entity,
+                        TransformAnimator {
+                            clip: store.animation_handle(anim.clip),
+                            time: 0.0,
+                            speed: anim.speed,
+                            playing: anim.playing,
+                            looping: anim.looping,
+                        },
+                    )?;
+                }
+                if let Some(cam) = e.camera {
+                    self.ecs.try_insert_component(
+                        entity,
+                        Camera {
+                            pose: cam.pose,
+                            pipeline: PipelineId(2),
+                            target,
+                            exposure: cam.exposure,
+                        },
+                    )?;
+                    cameras.push(entity);
+                    if cam.is_main || main_camera.is_none() {
+                        main_camera = Some(entity);
+                    }
+                }
             }
-            spawned.push(entity);
+
             if section_id.is_persistent() {
-                self.source_id_to_entity.insert(e.id, entity);
-            }
-            for (key, value) in &row.canonical_record()?.components {
-                if !PreparedRecord::projected(key) {
-                    (components::registry().get(key)?.insert)(&mut self.ecs, entity, value)?;
+                for (child, parent_id) in parents {
+                    self.set_parent(child, self.source_id_to_entity[&parent_id])?;
+                }
+            } else if !parents.is_empty() {
+                // Child references are file-local. Flat Cells need no temporary lookup.
+                let local: HashMap<_, _> = records
+                    .iter()
+                    .zip(&spawned)
+                    .map(|(record, &entity)| (record.id, entity))
+                    .collect();
+                for (child, parent_id) in parents {
+                    self.set_parent(child, local[&parent_id])?;
                 }
             }
 
-            if let Some(light) = e.light {
-                self.ecs.try_insert_component(entity, Light(light))?;
-            }
-            if let Some(env) = e.environment {
-                self.ecs.try_insert_component(
-                    entity,
-                    Environment {
-                        ibl: env.ibl.map(|uid| store.ibl_handle(uid)),
-                        skybox_intensity: env.skybox_intensity,
-                        ibl_intensity: env.ibl_intensity,
-                        ambient_color: env.ambient_color,
-                        ambient_intensity: env.ambient_intensity,
-                        probe: env.probe,
-                    },
+            if let Some(file) = decoded {
+                hierarchy::propagate_mounted(&mut self.ecs, &spawned, owner);
+                let destinations: Vec<_> = spawned.iter().copied().map(Some).collect();
+                streaming::install_cell_models(
+                    &mut self.ecs,
+                    &file.file.entry.platform,
+                    &file.data,
+                    &destinations,
                 )?;
-            }
-            if let Some(anim) = e.animator {
-                self.ecs.try_insert_component(
-                    entity,
-                    TransformAnimator {
-                        clip: store.animation_handle(anim.clip),
-                        time: 0.0,
-                        speed: anim.speed,
-                        playing: anim.playing,
-                        looping: anim.looping,
-                    },
-                )?;
-            }
-            if let Some(cam) = e.camera {
-                self.ecs.try_insert_component(
-                    entity,
-                    Camera {
-                        pose: cam.pose,
-                        pipeline: PipelineId(2),
-                        target,
-                        exposure: cam.exposure,
-                    },
-                )?;
-                cameras.push(entity);
-                if cam.is_main || main_camera.is_none() {
-                    main_camera = Some(entity);
+                let transform = owner
+                    .and_then(|e| self.ecs.get::<WorldTransform>(e))
+                    .map_or(Mat4::IDENTITY, |p| p.model);
+                let offset = transform * local_offset.matrices().0;
+                let scale = offset
+                    .x_axis
+                    .truncate()
+                    .length()
+                    .max(offset.y_axis.truncate().length())
+                    .max(offset.z_axis.truncate().length());
+                for (&entity, refs) in spawned.iter().zip(&file.data.instances) {
+                    if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity) {
+                        if refs.model.is_some()
+                            && let Some(ids) = groups
+                        {
+                            node.parent_group_id =
+                                node.parent_group_id.and_then(|g| ids.get(&g).copied());
+                            node.represents_group =
+                                node.represents_group.and_then(|g| ids.get(&g).copied());
+                        }
+                        if !node.use_live_transform {
+                            node.own_center = transform.transform_point3(node.own_center);
+                            node.own_radius *= scale;
+                        }
+                    }
                 }
             }
-        }
-
-        if section_id.is_persistent() {
-            for (child, parent_id) in parents {
-                self.set_parent(child, self.source_id_to_entity[&parent_id])?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // Never query the whole World or touch independently enrolled members
+            // on rollback. These are the only destinations created by this batch.
+            for entity in spawned.into_iter().rev() {
+                if section_id.is_persistent()
+                    && let Some(id) = self.ecs.get::<PersistentId>(entity)
+                {
+                    self.source_id_to_entity.remove(&id.0);
+                }
+                let _ = self.ecs.try_despawn(entity);
             }
-        } else if !parents.is_empty() {
-            // Child references are file-local. Flat Cells need no temporary lookup.
-            let local: HashMap<_, _> = records
-                .iter()
-                .zip(&spawned)
-                .map(|(record, &entity)| (record.id, entity))
-                .collect();
-            for (child, parent_id) in parents {
-                self.set_parent(child, local[&parent_id])?;
-            }
+            return Err(error);
         }
-
         streaming::source::install_domains(self, &spawned);
         Ok((spawned, cameras, main_camera))
     }
@@ -1016,18 +1113,33 @@ impl World {
         let mut world = Self::new(id);
         world.post_process = manifest.post_process;
         world.init_world_streaming(manifest);
-        let (_, mut cameras, main_camera) = world.spawn_section_records(
+        let (_, cameras, main_camera) = world.spawn_section_records(
             FilePlacement {
                 id: SectionId::PERSISTENT,
                 owner: None,
                 local_offset: persistent_section.local_offset,
                 groups: None,
+                decoded: None,
             },
             &persistent_section.entities,
             Vec::new(),
             store,
             target,
         )?;
+        world.finish_manifest(cameras, main_camera, width, height, target, view_id)
+    }
+
+    fn finish_manifest(
+        mut self,
+        mut cameras: Vec<Entity>,
+        main_camera: Option<Entity>,
+        width: u32,
+        height: u32,
+        target: TargetId,
+        view_id: ViewId,
+    ) -> Result<Self> {
+        let id = self.id;
+        let world = &mut self;
         let main_cam = match main_camera {
             Some(c) => c,
             None => {
@@ -1063,7 +1175,7 @@ impl World {
         });
         hierarchy::propagate_transforms(&mut world.ecs, Tick::new(0));
         world.validate()?;
-        Ok(world)
+        Ok(self)
     }
 
     /// Instantiates a cooked `SceneAsset` into this `World` using indirect `AssetHandle`s.
@@ -1091,6 +1203,7 @@ impl World {
                 owner: None,
                 local_offset: Transform::default(),
                 groups: None,
+                decoded: None,
             },
             &scene.entities,
             Vec::new(),

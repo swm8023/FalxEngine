@@ -18,6 +18,215 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[test]
+fn v6_level_from_mount_keeps_local_tables_and_placement() {
+    use crate::{
+        fileloader::{
+            cooked::MaterialSlot,
+            mount::{CookedAssetSource, MemoryCookedMount, MultiMountLoader},
+            world_format::cell_codec::*,
+        },
+        filesystem::ready,
+        scene::{
+            CompactMeshRenderer, MeshDescriptors, MeshRenderer,
+            components::{MeshDefinition, MeshLevel, MeshLodDefaults, MeshRendererSpec},
+        },
+    };
+    let (mut world, store, mut life) = fixture(AssetLoadMode::Auto);
+    let map = uid("outpost");
+    let mut child = cell(1, 3., 2, 10);
+    child.local_offset.translation = [4., 0., 0.];
+    child.entities[1].put(Hierarchy {
+        parent: Some(10),
+        order: 0,
+    });
+    let renderer: MeshRendererSpec =
+        serde_json::from_value(serde_json::json!({"mesh":uid("building")})).unwrap();
+    child.entities[0].put(renderer.clone());
+    let lod = LodSpec {
+        lod_range: 100.,
+        parent_group: Some(7),
+        bounds_override: Some(([3., 0., 0.], 1.)),
+        ..Default::default()
+    };
+    child.entities[0].put(lod.clone());
+    let input = ResolvedInput::from_model(
+        ModelTableEntry {
+            version: "v1".into(),
+            definition: MeshDefinition {
+                uid: renderer.mesh,
+                aabb_min: [-1.; 3],
+                aabb_max: [1.; 3],
+                slots: vec![MaterialSlot {
+                    id: "10".into(),
+                    display_name: "wall".into(),
+                    default_material: None,
+                }],
+                levels: vec![MeshLevel {
+                    geometry: uid("geometry"),
+                    ranges: vec!["10".into()],
+                    exceptions: vec![],
+                }],
+                lod: MeshLodDefaults::from_lod(None),
+            },
+        },
+        &renderer,
+        Some(&lod),
+        1.,
+    )
+    .unwrap();
+    let mut mount = MemoryCookedMount::new("map");
+    let mut entry = MapEntry {
+        manifest: WorldManifest {
+            world_uid: map,
+            name: "outpost".into(),
+            lighting_path: Default::default(),
+            post_process: Default::default(),
+            spatial_axes: SpatialAxes::Xz,
+            buckets: StreamingBucketConfig::default_buckets(),
+            data_layers: vec![],
+            persistent_section: uid("cell-0"),
+            sections: vec![desc(1, 0., 2)],
+            groups: vec![test_group()],
+        },
+        revision: "r1".into(),
+        platform: "pc".into(),
+        purpose: Purpose::Edit,
+        hierarchy_uid: uid("tree"),
+        hashes: [(uid("tree"), digest(b"tree"))].into(),
+    };
+    for (file, inputs) in [
+        (cell(0, 0., 1, 1), Default::default()),
+        (child, [(10, input)].into()),
+    ] {
+        let id = uid(&file.name);
+        let bytes = DecodedCell::build(map, id, file, &inputs)
+            .unwrap()
+            .encode()
+            .unwrap();
+        entry.hashes.insert(id, digest(&bytes));
+        mount.upsert(id, ResourceKind::Cell, bytes, vec![]);
+    }
+    let key = uid("manifest");
+    mount.upsert(
+        key,
+        ResourceKind::WorldManifest,
+        entry.encode().unwrap(),
+        vec![],
+    );
+    let mut loader = MultiMountLoader::default();
+    loader.mount(1, Box::new(mount));
+    let file = ready(loader.load_map(key)).unwrap();
+    let root = ready(loader.load_map_cell(&file, uid("cell-0"))).unwrap();
+    let detail = ready(loader.load_map_cell(&file, uid("cell-1"))).unwrap();
+    let old = ready(loader.load_map(key)).unwrap();
+    assert!(file.decode_cell(uid("cell-0"), &[0; 4]).is_err());
+    let mut app = crate::application::Application::default();
+    let id = world.id;
+    let instance = world.instance_id;
+    app.worlds.insert(id, world);
+    assert!(app.dispatch(DeliverMap(id, instance, MapDelivery::Entry(root.clone()))));
+    assert!(!app.dispatch(DeliverMap(
+        id,
+        instance,
+        MapDelivery::Cell(ready(loader.load_map_cell(&old, uid("cell-1"))).unwrap())
+    )));
+    assert!(app.dispatch(DeliverMap(id, instance, MapDelivery::Cell(detail.clone()))));
+    world = app.worlds.remove(&id).unwrap();
+    let mut boot = World::from_map(id, root, &store, 640, 480, TargetId(1), ViewId(1)).unwrap();
+    let mut conflict = detail.data.models[0].definition.clone();
+    conflict.aabb_max = [2.; 3];
+    let version = u64::from_le_bytes(
+        crate::foundation::binary::sha256(b"v1")[..8]
+            .try_into()
+            .unwrap(),
+    );
+    let held = boot
+        .ecs
+        .get_resource_or_init::<MeshDescriptors>()
+        .remap("old", "pc", [(version, conflict)])
+        .unwrap();
+    assert!(boot.receive_map(MapDelivery::Cell(detail)));
+    camera(&mut boot, 0.);
+    let dynamic = boot.ecs.spawn(CellMembership(CellId(1))).id();
+    let rows = |world: &mut World| {
+        world
+            .ecs
+            .query::<&crate::fileloader::ecs_asset::PersistentId>()
+            .iter(&world.ecs)
+            .count()
+    };
+    let count = rows(&mut boot);
+    step_world_streaming(&mut boot, &store, &mut life);
+    assert!(
+        boot.streaming_state().unwrap().boxes[0]
+            .failure
+            .as_ref()
+            .unwrap()
+            .contains("conflicting Mesh")
+    );
+    assert_eq!(rows(&mut boot), count);
+    assert!(boot.ecs.contains_entity(dynamic));
+    assert!(boot.resolve_instance_path(&[10]).is_none());
+    boot.ecs
+        .resource_mut::<MeshDescriptors>()
+        .release(held)
+        .unwrap();
+    step_world_streaming(&mut boot, &store, &mut life);
+    let obj = boot.resolve_instance_path(&[10]).unwrap();
+    assert!(boot.ecs.get::<CompactMeshRenderer>(obj).is_some());
+    boot.release_all_leases(&mut life);
+    let west = world.source_id_to_entity[&2];
+    camera(&mut world, 269.);
+    step_world_streaming(&mut world, &store, &mut life);
+    assert_eq!(world.active_cells().count(), 0);
+    assert!(world.pin_level(west));
+    camera(&mut world, 500.);
+    step_world_streaming(&mut world, &store, &mut life);
+    let a = world.resolve_instance_path(&[1, 10]).unwrap();
+    let b = world.resolve_instance_path(&[2, 10]).unwrap();
+    for (obj, x) in [(a, 507.), (b, -493.)] {
+        assert!(world.ecs.get::<CompactMeshRenderer>(obj).is_some());
+        assert!(world.ecs.get::<MeshRenderer>(obj).is_none());
+        let node = world.ecs.get::<LodCutNode>(obj).unwrap();
+        assert_eq!(node.own_center.x, x);
+        assert_eq!(node.max_range, 100.);
+        assert_eq!(node.tiers[0].mesh, uid("geometry"));
+        let child = world.resolve_file_entity(obj, 11).unwrap();
+        assert_eq!(
+            world
+                .ecs
+                .get::<WorldTransform>(child)
+                .unwrap()
+                .model
+                .w_axis
+                .x,
+            x + 3.
+        );
+    }
+    assert_ne!(
+        world.ecs.get::<LodCutNode>(a).unwrap().parent_group_id,
+        world.ecs.get::<LodCutNode>(b).unwrap().parent_group_id
+    );
+    let handle = world.ecs.get::<CompactMeshRenderer>(a).unwrap().handle();
+    assert_eq!(
+        world.ecs.resource::<MeshDescriptors>().references(handle),
+        2
+    );
+    camera(&mut world, 2000.);
+    step_world_streaming(&mut world, &store, &mut life);
+    assert_eq!(
+        world.ecs.resource::<MeshDescriptors>().references(handle),
+        1
+    );
+    assert!(world.unpin_level(west));
+    step_world_streaming(&mut world, &store, &mut life);
+    assert_eq!(
+        world.ecs.resource::<MeshDescriptors>().references(handle),
+        0
+    );
+}
+
 fn uid(name: &str) -> AssetUid {
     AssetUid::deterministic("test.level", name)
 }
@@ -626,6 +835,11 @@ fn large_cell_preserves_source_order_and_rejects_an_invalid_final_chunk_atomical
     });
     let mounted = world.mount_cell(&file, &store, TargetId(1)).unwrap();
     assert_eq!(mounted.len(), 385);
+    let stats = world.streaming_state().unwrap().mount_stats;
+    eprintln!(
+        "385 rows preparation {} us, structural commit {} us",
+        stats.prepare_us, stats.structure_us
+    );
     for (row, &entity) in file.entities.iter().zip(&mounted) {
         assert_eq!(world.entity_for_source_id(CellId(1), row.id), Some(entity));
         assert_eq!(
@@ -652,9 +866,11 @@ fn unmount_includes_dynamic_members_and_remount_validates_a_replaced_file() {
     let (mut world, store, mut lifecycle) = budget_fixture();
     step_world_streaming(&mut world, &store, &mut lifecycle);
     let dynamic = world.ecs.spawn(CellMembership(CellId(1))).id();
+    let independent = world.ecs.spawn_empty().id();
     camera(&mut world, 150.);
     step_world_streaming(&mut world, &store, &mut lifecycle);
     assert!(!world.ecs.contains_entity(dynamic));
+    assert!(world.ecs.contains_entity(independent));
     assert!(world.entity_for_source_id(CellId(1), 2).is_none());
 
     let mut invalid = cell(1, 0., 2, 2);

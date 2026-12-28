@@ -1,5 +1,6 @@
 use super::cooked::{CookedAsset, MAX_COOKED_ENTRY};
 use super::uid::{AssetUid, MAX_PACKAGE_PATH, PackagePath, ResourceKind};
+use super::world_format::cell_codec::{DecodedCell, MapEntry};
 use super::{PACKAGE_MAGIC, PC_VULKAN_PACKAGE_TARGET};
 use crate::filesystem::{FileSystem, Metadata};
 use crate::foundation::{
@@ -129,12 +130,55 @@ pub trait CookedMount: Send + Sync {
 /// Unified asynchronous UID-addressed cooked asset source shared across cache-directory mounts
 /// (Web Editor & Web Release) and local `.fpak` mounts (Native / Android).
 pub trait CookedAssetSource {
+    /// Keep the signed-off directory alive through every dependent read.
+    fn load_map<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, MapFile> {
+        Box::pin(async move { MapFile::decode(uid, &self.read_cooked_bytes(uid).await?) })
+    }
+    fn load_map_cell<'a>(
+        &'a self,
+        map: &'a MapFile,
+        uid: AssetUid,
+    ) -> crate::filesystem::IoFuture<'a, MapCell> {
+        Box::pin(async move { map.decode_cell(uid, &self.read_cooked_bytes(uid).await?) })
+    }
     fn resolve_path(&self, path: &str) -> Option<AssetUid>;
     fn read_cooked_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>>;
     fn load_cooked<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, CookedAsset> {
         Box::pin(async move {
             let bytes = self.read_cooked_bytes(uid).await?;
             CookedAsset::decode_auto(&bytes)
+        })
+    }
+}
+
+/// Immutable read results. A completion from a replaced directory cannot be
+/// applied to another generation, even when the Cell UID has not changed.
+#[derive(Clone, Debug)]
+pub struct MapFile {
+    pub(crate) uid: AssetUid,
+    pub(crate) entry: Arc<MapEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MapCell {
+    pub(crate) file: MapFile,
+    pub(crate) data: Arc<DecodedCell>,
+}
+impl MapFile {
+    pub fn decode(uid: AssetUid, bytes: &[u8]) -> Result<Self> {
+        ensure(!uid.is_nil(), "missing map entry UID")?;
+        Ok(Self {
+            uid,
+            entry: Arc::new(MapEntry::decode(bytes)?),
+        })
+    }
+    pub fn entry(&self) -> &MapEntry {
+        &self.entry
+    }
+    pub fn decode_cell(&self, uid: AssetUid, bytes: &[u8]) -> Result<MapCell> {
+        Ok(MapCell {
+            file: self.clone(),
+            data: Arc::new(self.entry.decode_cell(uid, bytes)?),
         })
     }
 }
@@ -651,7 +695,9 @@ mod tests {
         .unwrap();
 
         let mut resolved_mat = ResolvedMaterialV2::default_standard_lit();
-        resolved_mat.textures.insert("albedo_map".into(), Some(tex_uid));
+        resolved_mat
+            .textures
+            .insert("albedo_map".into(), Some(tex_uid));
         let mat = CookedAsset::Material(resolved_mat);
         let scene_pak_bytes = PakV3Writer::write(
             1,
@@ -720,7 +766,9 @@ mod tests {
         let mat_uid = AssetUid::deterministic("test", "/assets/mat/body");
         let tex = CookedAsset::Texture(solid_tex([10, 20, 30, 255]));
         let mut resolved_mat = ResolvedMaterialV2::default_standard_lit();
-        resolved_mat.textures.insert("albedo_map".into(), Some(tex_uid));
+        resolved_mat
+            .textures
+            .insert("albedo_map".into(), Some(tex_uid));
         let mat = CookedAsset::Material(resolved_mat);
         let fs = MemoryFileSystem::default();
         fs.insert(

@@ -187,6 +187,10 @@ pub struct CellMountStats {
     pub oversized_cells: usize,
     pub elapsed_us: u64,
     pub slowest_cell_us: u64,
+    #[serde(default)]
+    pub prepare_us: u64,
+    #[serde(default)]
+    pub structure_us: u64,
 }
 
 impl CellMountBudget {
@@ -215,7 +219,7 @@ impl CellMountBudget {
 struct ReadyCell {
     index: usize,
     id: SectionId,
-    cell: Arc<CellAsset>,
+    cell: super::cell_install::CellFile,
     pinned: bool,
     proxy: bool,
     waiting_frames: u32,
@@ -588,6 +592,7 @@ struct CellWork {
     group_pins: HashMap<u32, u16>,
     activate: Vec<(SectionId, bool)>,
     ready: Vec<ReadyCell>,
+    loading: Vec<(usize, CellDecision, bool)>,
     unload: Vec<SectionId>,
     unmount: crate::scene::UnmountWork,
 }
@@ -856,19 +861,7 @@ pub(crate) fn commit_cells(
                         }
                         _ => None,
                     });
-                if let Some((_, asset)) = store.section_by_uid(uid) {
-                    work.ready.push(ReadyCell {
-                        index,
-                        id,
-                        cell: asset,
-                        pinned: intent.pinned,
-                        proxy: intent.proxy,
-                        waiting_frames: cell.waiting_frames,
-                        distance: intent.queue_distance,
-                    });
-                } else if first {
-                    output.sections_to_request.push((id, uid));
-                }
+                work.loading.push((index, intent, first));
             }
             CellStatus::Unloaded => {}
             _ if intent.pinned => cell.status = CellStatus::Pinned,
@@ -877,6 +870,24 @@ pub(crate) fn commit_cells(
         }
     }
 
+    for (index, intent, first) in work.loading.drain(..) {
+        let cell = &world.streaming_state().unwrap().boxes[index];
+        let uid = cell.desc.section_uid;
+        let id = intent.id;
+        if let Some(asset) = world.read_cell(&cell.desc.manifest, uid, store) {
+            work.ready.push(ReadyCell {
+                index,
+                id,
+                cell: asset,
+                pinned: intent.pinned,
+                proxy: intent.proxy,
+                waiting_frames: cell.waiting_frames,
+                distance: intent.queue_distance,
+            });
+        } else if first {
+            output.sections_to_request.push((id, uid));
+        }
+    }
     for (id, active) in work.activate.drain(..) {
         world.activate_cell(id, active);
     }
@@ -929,6 +940,8 @@ pub(crate) fn commit_cells(
     }
     {
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
+        stats.prepare_us = state.mount_stats.prepare_us;
+        stats.structure_us = state.mount_stats.structure_us;
         state.mount_stats = stats;
         state.oldest_cell_wait = oldest_wait;
     }

@@ -2,7 +2,9 @@
 //! `Cell` mount/unmount scheduler, unified `falx.lod` & multi-level HLOD atomic cut,
 //! and shared operations for the application frame schedule.
 
+mod cell_install;
 mod cell_models;
+pub use cell_install::{DeliverMap, MapDelivery};
 pub use cell_models::install_cell_models;
 pub mod demand;
 pub mod dependency;
