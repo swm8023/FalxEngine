@@ -1,6 +1,7 @@
 //! Built-in scene & UI component registry and `Document` / `Record` normalization & compaction.
 
 pub mod core;
+pub mod mesh_definition;
 mod persistence;
 pub mod streaming;
 
@@ -8,6 +9,7 @@ pub use crate::scene::{
     Camera, Environment, Light, LocalTransform, MeshRenderer, Name, Visibility,
 };
 pub use core::*;
+pub use mesh_definition::*;
 pub use streaming::*;
 
 use crate::ecs::{EcsWorld, Entity};
