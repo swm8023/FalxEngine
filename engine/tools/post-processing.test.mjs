@@ -4,8 +4,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { loadFlxShd02, VIEW_BYTES } from "./shader-test-utils.mjs";
 import { startTestEditor } from "./test-cli.mjs";
+import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { chromium } from "playwright";
 
 test("FLXSHD02 View ABI is shared by scene, tiled lighting and local fog passes", async () => {
@@ -30,17 +31,18 @@ test("FLXSHD02 View ABI is shared by scene, tiled lighting and local fog passes"
 
 test("render settings keep one undo per drag and save the authored values during bypass", { timeout: 120000 }, async () => {
   await mkdir("build/verification", { recursive: true });
-  const projectDir = await mkdtemp("build/verification/post-");
-  await cp("examples/small-scene", projectDir, { recursive: true, force: true });
-  await rm(resolve(projectDir, ".falx"), { recursive: true, force: true });
-  const { base, process: child } = await startTestEditor(projectDir, false);
-  let browser;
+  const projectDir = await mkdtemp(resolve("build/verification/post-"));
+  let browser, child, closed;
   try {
+    await cp("examples/small-scene", projectDir, { recursive: true, filter: src => basename(src) !== ".falx" });
+    const server = await startTestEditor(projectDir, false);
+    child = server.process;
+    closed = once(child, "close");
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
-    await page.goto(base);
+    await page.goto(server.base);
     await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.psoWarm === "true" &&
       document.querySelector("#viewport")?.dataset.assetsSettled === "true", undefined, { timeout: 30000 });
     assert.match(await page.getAttribute("#viewport", "data-backend"), /BrowserWebGpu/);
@@ -84,8 +86,16 @@ test("render settings keep one undo per drag and save the authored values during
     assert.doesNotMatch(toml, /bypass/);
     assert.deepEqual(errors, []);
   } finally {
-    await browser?.close();
-    child.kill();
+    try {
+      try {
+        await browser?.close();
+      } finally {
+        if (child?.exitCode === null && child.signalCode === null) child.kill();
+        await closed;
+      }
+    } finally {
+      await rm(projectDir, { recursive: true, force: true, maxRetries: 5 });
+    }
   }
 });
 
