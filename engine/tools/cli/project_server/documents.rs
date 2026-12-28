@@ -64,6 +64,14 @@ impl ProjectChange {
 }
 
 impl ProjectState {
+    // Compute reverse entry ownership once per project revision, with no scene reads.
+    pub(super) fn map_owners(registry: &AssetRegistry) -> BTreeMap<AssetUid, AssetUid> {
+        registry.records.values()
+            .filter(|r| r.kind == ResourceKind::Scene && !r.is_builtin)
+            .map(|r| (falx_build::partition::world_manifest_uid_for_scene(r.uid), r.uid))
+            .collect()
+    }
+
     fn query_versions(&self, registry: &AssetRegistry) -> BTreeMap<AssetUid, String> {
         registry
             .records

@@ -165,41 +165,31 @@ pub fn build(
         roots.extend(asset.dependencies());
         assets.insert(uid, release::publish_object(&dir, &bytes)?);
 
-        // Publish the same Cell layout as Play, derived from the resolved snapshot.
-        if let falx_runtime::fileloader::cooked::CookedAsset::Scene(scene) = &asset
-            && let Some(mut part) =
-                falx_build::partition::partition_scene_asset(uid, scene, registry)?
-        {
-            part.manifest.lighting_path = settings.lighting_path;
-            part.manifest.post_process = settings.post_process;
-            let mut publish_virtual =
-                |vuid: falx_runtime::fileloader::uid::AssetUid,
-                 mut vasset: falx_runtime::fileloader::cooked::CookedAsset|
-                 -> Result<()> {
-                    falx_build::cook::resolve_bindings(&mut vasset, registry, &|path| {
-                        store.read_file(path)
-                    })?;
-                    let vbytes = falx_build::cook::encode_fcook_storage(&vasset)?;
-                    roots.extend(vasset.dependencies());
-                    assets.insert(vuid, release::publish_object(&dir, &vbytes)?);
-                    Ok(())
-                };
-            let persistent_uid = part.manifest.persistent_section;
-            boot.world_manifests.insert(uid, part.manifest_uid);
-            publish_virtual(
-                part.manifest_uid,
-                falx_runtime::fileloader::cooked::CookedAsset::WorldManifest(part.manifest),
+        if let falx_runtime::fileloader::cooked::CookedAsset::Scene(scene) = &asset {
+            let mut map = release_map(
+                uid,
+                scene,
+                registry,
+                &mut cooker,
+                target.cook_platform(),
+                settings,
             )?;
-            publish_virtual(
-                persistent_uid,
-                falx_runtime::fileloader::cooked::CookedAsset::Section(part.persistent_section),
-            )?;
-            for (sec_uid, sec) in part.sections {
-                publish_virtual(
-                    sec_uid,
-                    falx_runtime::fileloader::cooked::CookedAsset::Section(sec),
-                )?;
+            let entry = falx_build::partition::world_manifest_uid_for_scene(uid);
+            let typed = falx_build::cook::map::package_inputs(&mut map)?;
+            roots.extend(map.dependencies);
+            let hierarchy = falx_build::cook::compress_fcook_bytes(map.hierarchy)?;
+            for (id, storage) in std::iter::once((map.entry.hierarchy_uid, hierarchy))
+                .chain(typed.into_iter().map(|item| (item.uid, item.payload)))
+            {
+                if registry.get(id).is_some()
+                    || assets
+                        .insert(id, release::publish_object(&dir, &storage)?)
+                        .is_some()
+                {
+                    return Err(format!("map product UID collision {id}").into());
+                }
             }
+            boot.world_manifests.insert(uid, entry);
         }
     }
     boot.ui_layouts.retain(|_, uid| assets.contains_key(uid));
@@ -219,4 +209,168 @@ pub fn build(
     }
     release::atomic_write(&dir.join(format!("{}.manifest", target.name())), &signed)?;
     Ok(dir)
+}
+
+/// Resolve the exact, behavior-expanded scene used in the export closure. The
+/// boot index remains unpublished until all deferred geometry/materials exist.
+fn release_map(
+    uid: falx_runtime::fileloader::uid::AssetUid,
+    scene: &falx_runtime::fileloader::cooked::SceneAsset,
+    registry: &AssetRegistry,
+    cooker: &mut DiskCooker<'_>,
+    platform: falx_build::meta::CookPlatform,
+    settings: &RenderSettings,
+) -> Result<falx_build::partition::BuiltMap> {
+    use falx_build::{
+        cook::map::{project_geometry, resolve_inputs},
+        partition::build_map,
+        project::SceneToml,
+    };
+    use falx_runtime::fileloader::{
+        cooked::CookedAsset,
+        world_format::cell_codec::{MAP_VERSION, Purpose, digest},
+    };
+    let doc = SceneToml::from_cooked(uid, scene);
+    let inputs = resolve_inputs(&doc, |id| {
+        let (kind, bytes, hash) = cooker.cook_uid_bytes(id, platform)?;
+        if digest(&bytes) != hash {
+            return Err(falx_runtime::foundation::Error(format!(
+                "damaged geometry {id}"
+            )));
+        }
+        project_geometry(id, hash, CookedAsset::decode(kind, &bytes)?)
+    })?;
+    let version = digest(&serde_json::to_vec(&(
+        MAP_VERSION,
+        COOKER_VERSION,
+        platform,
+        settings,
+        &doc.0,
+        &inputs,
+    ))?);
+    let mut map = build_map(
+        &doc,
+        registry,
+        platform,
+        Purpose::Release,
+        &version,
+        &inputs,
+    )?;
+    map.entry.manifest.lighting_path = settings.lighting_path;
+    map.entry.manifest.post_process = settings.post_process;
+    Ok(map)
+}
+
+#[cfg(test)]
+#[test]
+fn release_map_includes_delayed_geometry_without_description_objects() {
+    use falx_build::{meta::CookPlatform, project::Source, store::MemoryWorkspaceStore};
+    use falx_runtime::{
+        fileloader::{
+            ecs_asset::{Document, Record},
+            uid::{AssetUid, builtin_uids},
+            world_format::cell_codec::{MapEntry, Purpose},
+        },
+        scene::components::{DisplayName, Hierarchy, LodSpec, MeshRendererSpec, Pose},
+    };
+    let mut registry = AssetRegistry::default();
+    registry.register_builtins().unwrap();
+    let store = MemoryWorkspaceStore::default();
+    let mut cooker = DiskCooker::new(&store, &registry);
+    let uid = AssetUid::generate(100, 1);
+    let mut doc = Document::new("scene", uid, "release".into());
+    doc.next_id = 2;
+    let mut r = Record::new(1);
+    r.put(DisplayName {
+        value: "legacy".into(),
+    });
+    r.put(Hierarchy {
+        parent: None,
+        order: 0,
+    });
+    r.put(Pose {
+        translation: [0.; 3],
+        rotation: [0.; 3],
+        scale: [1.; 3],
+    });
+    let near = builtin_uids::cube_mesh();
+    let far = builtin_uids::plane_mesh();
+    r.put(
+        serde_json::from_value::<MeshRendererSpec>(
+            serde_json::json!({"mesh":near,"materials":[""],"lod_meshes":[far]}),
+        )
+        .unwrap(),
+    );
+    r.put(
+        serde_json::from_value::<LodSpec>(
+            serde_json::json!({"levels":[{"threshold":30.},{"threshold":300.}],"lod_range":300.}),
+        )
+        .unwrap(),
+    );
+    doc.entities.push(r);
+    let scene = Source::<false>(doc).to_cooked().unwrap();
+    for platform in [CookPlatform::Web, CookPlatform::Android, CookPlatform::Pc] {
+        let mut map = release_map(
+            uid,
+            &scene,
+            &registry,
+            &mut cooker,
+            platform,
+            &RenderSettings::default(),
+        )
+        .unwrap();
+        let entry = MapEntry::decode(&map.entry.encode().unwrap()).unwrap();
+        assert_eq!(entry.platform, platform.as_str());
+        assert_eq!(entry.purpose, Purpose::Release);
+        assert!(map.dependencies.contains(&near) && map.dependencies.contains(&far));
+        assert_eq!(map.cells.len(), 1);
+        let cell = entry.manifest.persistent_section;
+        let decoded = entry.decode_cell(cell, &map.cells[&cell]).unwrap();
+        assert_eq!(decoded.models[0].tiers[1].geometry, far);
+        assert_eq!(decoded.rules[0].thresholds, [30.]);
+        assert_eq!(
+            decoded.cell.entities[0]
+                .require::<MeshRendererSpec>()
+                .unwrap()
+                .materials,
+            [None]
+        );
+
+        use falx_runtime::{
+            fileloader::mount::{CookedMount, PakMount, PakV3Input, PakV3Writer},
+            filesystem::{MemoryFileSystem, ready},
+        };
+        let mut files = falx_build::cook::map::package_inputs(&mut map).unwrap();
+        for dep in &map.dependencies {
+            let (kind, payload, _) = cooker.cook_uid_bytes(*dep, platform).unwrap();
+            files.push(PakV3Input {
+                uid: *dep,
+                kind,
+                payload,
+                dependencies: vec![],
+            });
+        }
+        let target = match platform {
+            CookPlatform::Pc => 2,
+            CookPlatform::Web => 1,
+            CookPlatform::Android => falx_runtime::fileloader::ANDROID_PACKAGE_TARGET,
+        };
+        let bytes = PakV3Writer::write(target, &[], &files).unwrap();
+        let pak = ready(PakMount::open(
+            MemoryFileSystem::from_file("test.fpak", bytes),
+            "test.fpak",
+            target,
+        ))
+        .unwrap();
+        let directory =
+            ready(pak.read_entry_bytes(falx_build::partition::world_manifest_uid_for_scene(uid)))
+                .unwrap();
+        let roundtrip = MapEntry::decode(&directory).unwrap();
+        assert!(
+            roundtrip
+                .decode_cell(cell, &ready(pak.read_entry_bytes(cell)).unwrap())
+                .is_ok()
+        );
+        assert!(!ready(pak.read_entry_bytes(far)).unwrap().is_empty());
+    }
 }
