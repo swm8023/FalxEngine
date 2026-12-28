@@ -12,6 +12,10 @@ FalxEngine 是使用 Rust 实现的跨平台 3D 引擎框架，浏览器承载�
 
 [混合光照与辐照度探针](irradiance-volumes.md)介绍如何给移动物体和缺少 Lightmap 的表面烘焙分布于空间中的反弹光，以及如何验证天光、实时直射和静态光照的叠加。
 
+[局部镜面反射探针](reflection-probes.md)介绍如何捕获室内和街道的局部全景、布置视差修正盒，并与平面反射和屏幕空间反射配合。
+
+[雨后巷口](../../../examples/after-the-rain/README.md#画面检查)演示如何用[烘焙光遮挡](shader-and-material.md#烘焙光遮挡)近似关门后的天光变化，以及怎样检查[高光拖影](architecture.md#时域抗锯齿与高光拖影)和[屏幕边缘的倒影](reflection-probes.md#屏幕空间反射的边缘过渡)。
+
 运行 `cargo run --release --locked -- editor --project <dir>`、默认命令 `cargo run --release --locked`、`restart_editor.ps1` 或 `editor-<example>.cmd`，都会构建静态工作台并启动单工程服务。`cargo run --release --locked -- build` 仅打包到 `dist/editor/`。`cargo run --release --locked -- serve --project <dir>` 复用已有发布文件。所有日常 Rust 构建与检查统一使用 `--release` 并复用根目录 `target/`（详见 [AGENTS.md](../../../AGENTS.md)）。`examples/small-scene/` 是全链路小型 3D 场景基准，`examples/gameplay-ui-demo/` 是多地图 Gameplay 与全量 ECS-UI 演示工程，`examples/shader-material-v2-demo/` 是 Shader 与材质 2.0 全特性演示工程，`examples/world-streaming-demo/` 是三阶段数值距离分桶世界流送与资源生命周期基准工程。
 
 架构页说明模块边界、资产格式、同步模型与四端宿主；资源生命周期与世界流送页记录确定性 `AssetLease`、CPU/VRAM 预算淘汰、`FLXWLD01`/`FLXSEC01` 数值分桶、无树化 `LodCutNode`/`GroupResidencyTable`、`falx-cli analyze` 与编辑态 `Streaming` 工作台；Shader 与材质 2.0 页记录单文件 Surface WESL、自动 Keyword 作用域与默认回退门控、SRP Batcher 2.0、材质多层继承、`FLXSHD02`/`FLXMAT02` 与全反射编辑器 Auto-UI；Gameplay 与 ECS-UI 页记录 `bevy_ecs` 底座、UI 管线、Rust 实例、`boot.json` 多地图切换与双编辑器 PIE；资源加载页详解单文件无损压缩流式加载链路、核心优化点与多平台处理；Profiler 页记录实时性能分析器、视口 HUD 与编译期剔除机制；路线图区分已完成基线与后续目标。[架构](architecture.md) · [资源生命周期与世界流送](world-streaming-and-lifecycle.md) · [Shader 与材质 2.0](shader-and-material.md) · [Gameplay、ECS-UI 与 PIE](gameplay-and-ui.md) · [资源加载流程与多平台处理](asset-loading.md) · [实时 Profiler 与 HUD](profiler.md) · [路线图](roadmap.md)
