@@ -124,6 +124,7 @@ impl ProjectServer {
                 }
                 req.patches.clone_from(&edit.patches);
                 req.apply(&mut scene)?;
+                scene.check_refs()?;
                 req.patches.clear();
                 Ok(scene.to_toml_bytes()?)
             };
@@ -180,6 +181,7 @@ impl ProjectServer {
                 }
             }
             Ok(Publication {
+                entry_hash: receipt.entry_hash,
                 version: receipt.version,
                 entry: receipt.entry,
                 cells,

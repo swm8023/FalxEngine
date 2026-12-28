@@ -98,6 +98,7 @@ struct Index {
 
 #[derive(Serialize)]
 struct Receipt {
+    entry_hash: String,
     version: String,
     entry: AssetUid,
     hit: bool,
@@ -256,6 +257,7 @@ impl ProjectServer {
                 .is_some_and(|h| store.exists(&object_path(h)))
         {
             return Ok(Receipt {
+                entry_hash: index.hashes[&entry].clone(),
                 version: version.clone(),
                 entry,
                 hit: true,
@@ -357,6 +359,7 @@ impl ProjectServer {
         if repair.is_some() {
             // Never advance a head during targeted recovery.
             return Ok(Receipt {
+                entry_hash: index.hashes[&entry].clone(),
                 version,
                 entry,
                 hit: false,
@@ -370,6 +373,7 @@ impl ProjectServer {
         }
         store.write_file_atomic(&head, version.as_bytes())?;
         Ok(Receipt {
+            entry_hash: index.hashes[&entry].clone(),
             version,
             entry,
             hit: false,
@@ -479,5 +483,7 @@ impl ProjectServer {
             .map_err(|e| e.to_string())
     }
 }
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;

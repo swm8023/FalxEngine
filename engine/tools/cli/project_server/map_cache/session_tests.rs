@@ -1,0 +1,374 @@
+use super::tests::{fetch, open, request, row};
+use super::*;
+use falx_build::project::Source;
+use falx_editor::service::{
+    editor_changes::EditorChanges, map_session::MapSession, world_events::PollHierarchy,
+};
+use falx_runtime::{
+    application::Application,
+    fileloader::{ecs_asset::Document, world_format::cell_codec::MapEntry},
+    foundation::{Transform, WorldId},
+    gameplay::{PlayConfig, WORLD_PLAY},
+    scene::LocalTransform,
+};
+use std::fs;
+
+struct Switch;
+impl falx_runtime::gameplay::GameplayHost for Switch {
+    fn on_start(
+        &mut self,
+        ctx: &mut falx_runtime::gameplay::GameplayContext<'_>,
+    ) -> falx_runtime::foundation::Result<()> {
+        ctx.instance
+            .set("visits", falx_runtime::gameplay::GameplayValue::Int(1));
+        ctx.load_scene("second");
+        Ok(())
+    }
+    fn on_stop(
+        &mut self,
+        ctx: &mut falx_runtime::gameplay::GameplayContext<'_>,
+    ) -> falx_runtime::foundation::Result<()> {
+        ctx.instance
+            .set("stopped", falx_runtime::gameplay::GameplayValue::Bool(true));
+        Ok(())
+    }
+}
+
+fn serve(server: &ProjectServer, app: &mut Application, session: &mut MapSession) -> Vec<String> {
+    let mut paths = vec![];
+    while let Some(io) = session.next_fetch() {
+        let response = request(server, io.method, &io.path, io.body);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        paths.push(io.path);
+        session
+            .accept(app, io.ticket, &response.body, 640, 480)
+            .unwrap();
+    }
+    paths
+}
+
+#[test]
+fn map_session_two_plays_cancel_switch_and_stop() {
+    let dir = super::super::tests::create_temp_project("map-play");
+    let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
+    let map = server.state.read().unwrap().startup_scene();
+    let path = server
+        .state
+        .read()
+        .unwrap()
+        .registry
+        .get(map)
+        .unwrap()
+        .source_file
+        .clone();
+    let child = AssetUid::generate(68, 2);
+    let level = AssetUid::generate(68, 3);
+    for (uid, file) in [
+        (map, path.as_str()),
+        (child, "assets/second.scene.toml"),
+        (level, "assets/level.scene.toml"),
+    ] {
+        let mut source = Source::<false>(Document::new("scene", uid, "Map".into()));
+        source.next_id = 5;
+        source.entities = vec![row(1, 1.)];
+        if uid == map {
+            let mut anchor = row(2, 4.);
+            anchor.put(falx_runtime::scene::Level {
+                scene: level,
+                data_layers: vec![],
+            });
+            anchor.put(falx_runtime::scene::components::LoadModeSpec {
+                mode: falx_runtime::residency::AssetLoadMode::AlwaysResident,
+            });
+            source.entities.push(anchor);
+        }
+        server
+            .store
+            .write_file_atomic(file, &source.to_toml_bytes().unwrap())
+            .unwrap();
+    }
+    assert_eq!(server.api_rescan().status, 200);
+    let base = MapRequest {
+        project_id: crate::native_project::project_id(server.project_root()),
+        revision: server.state.read().unwrap().revision.clone(),
+        map,
+        platform: CookPlatform::Pc,
+        purpose: Purpose::Edit,
+        patches: vec![],
+    };
+    let mut app = Application::default();
+    let mut edit = MapSession::new(base.clone(), None).unwrap();
+    assert_eq!(serve(&server, &mut app, &mut edit).len(), 3);
+    let main = WorldId(1);
+    let instance = app.worlds[&main].instance_id;
+    let mut tx = EditorChanges::attach(&app, main, base, false).unwrap();
+    let formal = open(&server, Purpose::Edit, vec![]);
+    let before = server.store.read_file(&path).unwrap();
+    let transform = |app: &Application, id| {
+        let w = &app.worlds[&id];
+        w.ecs
+            .get::<LocalTransform>(w.source_id_to_entity[&1])
+            .unwrap()
+            .0
+    };
+    let config = PlayConfig {
+        world_id: WORLD_PLAY,
+        scenes: BTreeMap::from([("second".into(), child), ("level".into(), level)]),
+        ..Default::default()
+    };
+    let mut cancelled = MapSession::new(tx.play_request().unwrap(), Some(config.clone())).unwrap();
+    let ticket = cancelled.next_fetch().unwrap().ticket;
+    cancelled.stop(&mut app);
+    assert!(
+        cancelled
+            .accept(&mut app, ticket, b"late", 640, 480)
+            .is_err()
+    );
+    let mut last = None;
+    for x in [11., 22.] {
+        let value = Transform {
+            translation: [x, 0., 0.],
+            ..Default::default()
+        };
+        tx.transform(&mut app, vec![1], value, true).unwrap();
+        assert_eq!(
+            tx.original_cell(&[1]),
+            Some(edit.entry(map).unwrap().manifest.persistent_section)
+        );
+        let mut play = MapSession::new(tx.play_request().unwrap(), Some(config.clone())).unwrap();
+        assert_eq!(serve(&server, &mut app, &mut play).len(), 3);
+        assert_eq!(transform(&app, WORLD_PLAY), value);
+        let version = play.version(map).unwrap().to_owned();
+        assert_ne!(last.as_ref(), Some(&version));
+        last = Some(version.clone());
+        app.update_transform(WORLD_PLAY, 1, Transform::default())
+            .unwrap();
+        app.set_play_paused(true);
+        let page = app
+            .dispatch(PollHierarchy {
+                world: WORLD_PLAY,
+                version,
+                since: None,
+                subscribe: true,
+            })
+            .unwrap()
+            .unwrap();
+        assert!(page.rows.iter().any(|r| r.path == Some(vec![1])));
+        assert_eq!(transform(&app, main), value);
+        app.simulate(0.016).unwrap();
+        let uid = app.assets.manifest_for_scene(level).unwrap();
+        let requested=app.drain_lifecycle_actions().into_iter().any(|action|matches!(action,falx_runtime::residency::LifecycleAction::RequestLoad{uid:id,kind:ResourceKind::WorldManifest,..} if uid==id));
+        assert!(requested);
+        assert!(play.demand(uid, ResourceKind::WorldManifest).unwrap());
+        assert_eq!(serve(&server, &mut app, &mut play).len(), 3);
+        app.simulate(0.016).unwrap();
+        let mounted = app.worlds[&WORLD_PLAY].resolve_instance_path(&[2, 1]);
+        assert!(mounted.is_some());
+        let changes = app
+            .dispatch(PollHierarchy {
+                world: WORLD_PLAY,
+                version: page.cursor.version.clone(),
+                since: Some(page.cursor),
+                subscribe: true,
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!changes.snapshot && changes.rows.iter().any(|r| r.path == Some(vec![2, 1])));
+        app.set_play_paused(false);
+        app.play_session_mut()
+            .unwrap()
+            .set_rust_host(Box::new(Switch));
+        app.simulate(0.016).unwrap();
+        assert_eq!(
+            app.play_session().unwrap().pending_scene_switch(),
+            Some(child)
+        );
+        app.set_play_paused(true);
+        play.require_map(child).unwrap();
+        let bad = play.next_fetch().unwrap();
+        assert!(
+            play.accept(&mut app, bad.ticket, b"broken", 640, 480)
+                .is_err()
+        );
+        assert_eq!(app.worlds[&WORLD_PLAY].root_scene_uid(), map);
+        play.require_map(child).unwrap();
+        assert_eq!(serve(&server, &mut app, &mut play).len(), 3);
+        assert!(app.assets.manifest_for_scene(child).is_some());
+        assert_eq!(app.worlds[&WORLD_PLAY].root_scene_uid(), child);
+        let game_state = &app.play_session().unwrap().instance;
+        assert_eq!(
+            game_state.get("visits"),
+            Some(&falx_runtime::gameplay::GameplayValue::Int(1))
+        );
+        assert_eq!(
+            game_state.get("stopped"),
+            Some(&falx_runtime::gameplay::GameplayValue::Bool(true))
+        );
+        app.set_play_paused(false);
+        play.stop(&mut app);
+        assert!(app.assets.manifest_for_scene(child).is_none());
+        assert!(!app.worlds.contains_key(&WORLD_PLAY));
+        assert_eq!(app.worlds[&main].instance_id, instance);
+        assert_eq!(transform(&app, main), value);
+        assert_eq!(server.store.read_file(&path).unwrap(), before);
+        assert_eq!(
+            open(&server, Purpose::Edit, vec![])["version"],
+            formal["version"]
+        );
+    }
+    tx.undo(&mut app).unwrap();
+    assert_eq!(transform(&app, main).translation[0], 11.);
+    let release = open(&server, Purpose::Release, vec![]);
+    let entry =
+        MapEntry::decode(&fetch(&server, &release, world_manifest_uid_for_scene(map))).unwrap();
+    assert_eq!(entry.manifest, edit.entry(map).unwrap().manifest);
+    let clean = open(&server, Purpose::Play, vec![]);
+    let play_entry =
+        MapEntry::decode(&fetch(&server, &clean, world_manifest_uid_for_scene(map))).unwrap();
+    assert_eq!(entry.manifest, play_entry.manifest);
+    assert_eq!(entry.hashes, play_entry.hashes);
+    // Compare the common runtime entry method independently of the editor
+    // adapter. No source document or geometry is installed in either run.
+    let observe = |directory: &MapEntry, receipt: &serde_json::Value| {
+        let mut runtime = Application::default();
+        let uid = directory.manifest.persistent_section;
+        let file = directory
+            .decode_cell(uid, &fetch(&server, receipt, uid))
+            .unwrap();
+        runtime
+            .start_play_session_world_manifest(
+                config.clone(),
+                Some(map),
+                directory.manifest.clone(),
+                &file.cell,
+                640,
+                480,
+            )
+            .unwrap();
+        runtime
+            .play_session_mut()
+            .unwrap()
+            .set_rust_host(Box::new(Switch));
+        runtime.simulate(0.016).unwrap();
+        let mut ids = runtime.worlds[&WORLD_PLAY]
+            .source_id_to_entity
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        let mut loads = runtime
+            .drain_lifecycle_actions()
+            .into_iter()
+            .filter_map(|action| match action {
+                falx_runtime::residency::LifecycleAction::RequestLoad {
+                    uid,
+                    kind,
+                    priority,
+                    required,
+                    ..
+                } => Some((uid, format!("{kind:?}"), priority, required)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        loads.sort();
+        assert!(!loads.is_empty());
+        let session = runtime.play_session().unwrap();
+        assert_eq!(session.pending_scene_switch(), Some(child));
+        let game = session.instance.clone();
+        runtime.stop_play_session(None);
+        (ids, loads, game)
+    };
+    assert_eq!(observe(&entry, &release), observe(&play_entry, &clean));
+    // Reopen a projection of the unchanged source in both domains, then use
+    // the same transaction client for row creation, reparent, delete and undo.
+    let mut added = Record::new(7);
+    added.put(falx_runtime::scene::Name("detail".into()));
+    added.put(falx_runtime::scene::components::Hierarchy {
+        parent: None,
+        order: 7,
+    });
+    added.put(LocalTransform(Transform::default()));
+    added.put(falx_runtime::scene::Visibility(true));
+    tx.row(&mut app, vec![7], added, true).unwrap();
+    tx.reparent(&mut app, vec![7], Some(1), 0).unwrap();
+    let frozen = tx.freeze(&app).unwrap();
+    let response = request(
+        &server,
+        "PUT",
+        "/api/project/map",
+        serde_json::json!(frozen),
+    );
+    let reply: SaveReply = serde_json::from_slice(&response.body).unwrap();
+    assert!(tx.matches_save(&reply));
+    edit.publication(&reply, reply.published.as_ref().unwrap())
+        .unwrap();
+    let stale = edit.next_fetch().unwrap();
+    let old_bytes = fetch(&server, &formal, world_manifest_uid_for_scene(map));
+    assert!(
+        edit.accept(&mut app, stale.ticket, &old_bytes, 640, 480)
+            .is_err()
+    );
+    assert!(tx.dirty() && edit.take_publication().is_none());
+    edit.publication(&reply, reply.published.as_ref().unwrap())
+        .unwrap();
+    assert_eq!(serve(&server, &mut app, &mut edit).len(), 1);
+    tx.acknowledge(&mut app, &edit.take_publication().unwrap())
+        .unwrap();
+    assert_eq!(edit.base().revision, tx.base().revision);
+    assert!(!tx.dirty());
+    let read = || SceneToml::parse(&path, &server.store.read_file(&path).unwrap()).unwrap();
+    assert_eq!(
+        read()
+            .entities
+            .iter()
+            .find(|r| r.id == 7)
+            .unwrap()
+            .require::<falx_runtime::scene::components::Hierarchy>()
+            .unwrap()
+            .parent,
+        Some(1)
+    );
+    tx.delete(&mut app, vec![7]).unwrap();
+    let commit = |tx: &mut EditorChanges, app: &mut Application| {
+        let response = request(
+            &server,
+            "PUT",
+            "/api/project/map",
+            serde_json::json!(tx.freeze(app).unwrap()),
+        );
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let reply: SaveReply = serde_json::from_slice(&response.body).unwrap();
+        tx.acknowledge(app, &reply).unwrap();
+    };
+    commit(&mut tx, &mut app);
+    assert!(!read().entities.iter().any(|r| r.id == 7));
+    tx.undo(&mut app).unwrap();
+    tx.component(&mut app, vec![7], "falx.name", true, |v| {
+        *v = Some(serde_json::json!({"value":"restored"}));
+        Ok(())
+    })
+    .unwrap();
+    commit(&mut tx, &mut app);
+    assert_eq!(
+        read()
+            .entities
+            .iter()
+            .find(|r| r.id == 7)
+            .unwrap()
+            .require::<falx_runtime::scene::Name>()
+            .unwrap()
+            .0,
+        "restored"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

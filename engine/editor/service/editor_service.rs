@@ -1,4 +1,6 @@
 pub mod editor_changes;
+pub mod map_session;
+pub mod world_events;
 mod scene_change;
 mod streaming_commands;
 

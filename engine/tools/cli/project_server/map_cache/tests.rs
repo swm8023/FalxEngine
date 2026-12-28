@@ -8,7 +8,7 @@ use falx_runtime::{
 use serde_json::json;
 use std::fs;
 
-fn row(id: u32, x: f32) -> Record {
+pub(super) fn row(id: u32, x: f32) -> Record {
     let mut r = Record::new(id);
     r.put(DisplayName {
         value: format!("house{id}"),
@@ -31,7 +31,7 @@ fn row(id: u32, x: f32) -> Record {
     r
 }
 
-fn request(
+pub(super) fn request(
     server: &ProjectServer,
     method: &str,
     path: &str,
@@ -50,7 +50,11 @@ fn request(
     };
     response
 }
-fn open(server: &ProjectServer, purpose: Purpose, delta: Vec<Record>) -> serde_json::Value {
+pub(super) fn open(
+    server: &ProjectServer,
+    purpose: Purpose,
+    delta: Vec<Record>,
+) -> serde_json::Value {
     let state = server.state.read().unwrap();
     let body = json!({"project_id":crate::native_project::project_id(server.project_root()),"revision":state.revision,"map":state.startup_scene(),"platform":"pc","purpose":purpose,"upsert":delta});
     drop(state);
@@ -63,7 +67,7 @@ fn open(server: &ProjectServer, purpose: Purpose, delta: Vec<Record>) -> serde_j
     );
     serde_json::from_slice(&response.body).unwrap()
 }
-fn fetch(server: &ProjectServer, v: &serde_json::Value, id: AssetUid) -> Vec<u8> {
+pub(super) fn fetch(server: &ProjectServer, v: &serde_json::Value, id: AssetUid) -> Vec<u8> {
     let path = format!("/api/project/map/{}/{id}", v["version"].as_str().unwrap());
     let resp = request(server, "GET", &path, json!(null));
     assert_eq!(
@@ -391,9 +395,14 @@ fn editor_drag_reopen_conflict_and_publish_retry() {
     let frozen = tx.freeze(&app).unwrap();
     assert_eq!(frozen.patches.len(), 1);
     assert_eq!(frozen.patches[0].after.as_ref().unwrap().len(), 1);
-    let mut wrong = frozen.clone();
-    wrong.revision = "conflict".into();
-    assert_eq!(save(&wrong).status, 409);
+    fs::write(dir.join("cameras.json"), b"{}").unwrap();
+    assert_eq!(server.api_rescan().status, 200);
+    assert_eq!(save(&frozen).status, 409);
+    tx.rejected(&mut app, &frozen.ticket().unwrap()).unwrap();
+    assert!(tx.dirty() && tx.undo_len() == 1);
+    tx.rebase(&app, server.state.read().unwrap().revision.clone())
+        .unwrap();
+    let frozen = tx.freeze(&app).unwrap();
     assert_eq!(read().entities, original.entities);
     tx.transform(&mut app, vec![1], pos(401.), true).unwrap();
     let again = drain(&mut app);

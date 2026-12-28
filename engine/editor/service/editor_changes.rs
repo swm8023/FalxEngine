@@ -106,14 +106,15 @@ pub struct MapRequest {
     pub patches: Vec<Patch>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Publication {
+    pub entry_hash: String,
     pub version: String,
     pub entry: AssetUid,
     pub cells: BTreeMap<u32, Option<AssetUid>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SaveReply {
     pub project_id: String,
     pub map: AssetUid,
@@ -143,6 +144,9 @@ pub struct EditorChanges {
     readonly: bool,
     serial: u64,
     dirty: BTreeMap<Vec<u32>, Patch>,
+    // Original file for a detached placement, retained through the queued
+    // return. Cell instance numbers never escape the World.
+    origins: BTreeMap<Vec<u32>, AssetUid>,
     gesture: Option<Patch>,
     undo: Vec<Patch>,
     redo: Vec<Patch>,
@@ -177,6 +181,7 @@ impl EditorChanges {
             readonly,
             serial: 0,
             dirty: BTreeMap::new(),
+            origins: BTreeMap::new(),
             gesture: None,
             undo: vec![],
             redo: vec![],
@@ -193,6 +198,9 @@ impl EditorChanges {
     pub fn dirty(&self) -> bool {
         !self.dirty.is_empty()
     }
+    pub fn original_cell(&self, path: &[u32]) -> Option<AssetUid> {
+        self.origins.get(path).copied()
+    }
     pub fn pending_returns(&self) -> usize {
         self.awaiting.len()
     }
@@ -205,6 +213,7 @@ impl EditorChanges {
             return false;
         }
         self.awaiting.remove(&edit.address.path);
+        self.origins.remove(&edit.address.path);
         true
     }
     fn live(&self, app: &Application) -> Result<()> {
@@ -260,12 +269,35 @@ impl EditorChanges {
         if !send || clean {
             net.change = old.unwrap().change;
         }
+        let origin = if old.is_none() && edit.before.is_some() {
+            let w = &app.worlds[&self.world];
+            w.resolve_instance_path(path).and_then(|e| {
+                let id = w.ecs.get::<falx_runtime::scene::CellMembership>(e)?.0;
+                let state = w.streaming_state()?;
+                if id.is_persistent() {
+                    Some(state.manifest.persistent_section)
+                } else {
+                    Some(
+                        state
+                            .boxes
+                            .get(*state.section_to_box_index.get(&id)?)?
+                            .desc
+                            .section_uid,
+                    )
+                }
+            })
+        } else {
+            None
+        };
         let command = self.command(path, net.change, action);
         app.dispatch(ApplyPatch {
             edit: edit.clone(),
             command,
             send,
         })?;
+        if let Some(uid) = origin.filter(|id| !id.is_nil()) {
+            self.origins.entry(path.clone()).or_insert(uid);
+        }
         if clean {
             self.awaiting.insert(path.clone(), (net.change, action));
             self.dirty.remove(path);
@@ -274,6 +306,48 @@ impl EditorChanges {
             self.dirty.insert(path.clone(), net);
         }
         Ok(())
+    }
+
+    /// Read only the target component in the authoritative World.
+    pub fn component(
+        &mut self,
+        app: &mut Application,
+        path: Vec<u32>,
+        key: &str,
+        commit: bool,
+        edit: impl FnOnce(&mut Option<Value>) -> Result<()>,
+    ) -> Result<()> {
+        self.live(app)?;
+        let w = &app.worlds[&self.world];
+        let entity = w
+            .resolve_instance_path(&path)
+            .ok_or_else(|| Error("component target left World".into()))?;
+        let desc = registry().get(key)?;
+        let before = (desc.read)(&w.ecs, entity)?;
+        let mut after = before.clone();
+        edit(&mut after)?;
+        let after = after.as_ref().map(desc.canonicalize).transpose()?;
+        let field = |value| Some(BTreeMap::from([(key.to_owned(), value)]));
+        self.edit(
+            app,
+            Patch {
+                path,
+                change: 0,
+                before: field(before),
+                after: field(after),
+            },
+            commit,
+        )
+    }
+
+    pub fn delete(&mut self, app: &mut Application, path: Vec<u32>) -> Result<()> {
+        self.live(app)?;
+        let w = &app.worlds[&self.world];
+        let entity = w
+            .resolve_instance_path(&path)
+            .ok_or_else(|| Error("missing delete target".into()))?;
+        let row = Record::capture(&w.ecs, entity)?;
+        self.row(app, path, row, false)
     }
 
     pub fn transform(
@@ -421,20 +495,19 @@ impl EditorChanges {
         }
         Ok(())
     }
-    pub fn acknowledge(&mut self, app: &mut Application, reply: &SaveReply) -> Result<()> {
-        self.live(app)?;
-        let f = self
-            .saving
-            .as_mut()
-            .ok_or_else(|| Error("no save in progress".into()))?;
-        ensure(
+    pub fn matches_save(&self, reply: &SaveReply) -> bool {
+        self.saving.as_ref().is_some_and(|f| {
             reply.ticket == f.ticket
                 && reply.project_id == self.base.project_id
                 && reply.map == self.base.map
                 && !reply.revision.is_empty()
-                && f.written.as_ref().is_none_or(|r| r == &reply.revision),
-            "stale save",
-        )?;
+                && f.written.as_ref().is_none_or(|r| r == &reply.revision)
+        })
+    }
+    pub fn acknowledge(&mut self, app: &mut Application, reply: &SaveReply) -> Result<()> {
+        self.live(app)?;
+        ensure(self.matches_save(reply), "stale save")?;
+        let f = self.saving.as_mut().unwrap();
         f.written = Some(reply.revision.clone());
         let published = reply.published.as_ref().ok_or_else(|| {
             Error(
@@ -446,7 +519,10 @@ impl EditorChanges {
         })?;
         ensure(
             published.entry == falx_build::partition::world_manifest_uid_for_scene(reply.map)
+                && published.entry_hash.len() == 64
+                && published.entry_hash.bytes().all(|b| b.is_ascii_hexdigit())
                 && published.version.len() == 64
+                && published.version.bytes().all(|b| b.is_ascii_hexdigit())
                 && reply.build_error.is_none(),
             "invalid publication",
         )?;
@@ -467,6 +543,11 @@ impl EditorChanges {
         for p in frozen.request.patches {
             let current = self.dirty.remove(&p.path).unwrap();
             let remaining = p.inverse().then(&current);
+            if let Some(uid) = published.cells[&p.id()?] {
+                self.origins.insert(p.path.clone(), uid);
+            } else {
+                self.origins.remove(&p.path);
+            }
             if remaining.before != remaining.after {
                 self.dirty.insert(p.path, remaining);
                 continue;
@@ -501,7 +582,10 @@ impl WorldCommand for ApplyPatch {
     fn apply(self, app: &mut Application) -> Result<()> {
         use falx_runtime::{
             fileloader::ecs_asset::{PersistentId, decode},
-            scene::{Level, WorldTransform},
+            scene::{
+                CompactMeshRenderer, Level, MeshDescriptors, MeshRenderer, WorldTransform,
+                components::MeshRendererSpec,
+            },
         };
         let Self {
             edit,
@@ -530,6 +614,7 @@ impl WorldCommand for ApplyPatch {
             ensure(target.is_some(), "edit target is not mounted")?;
         }
         let mut parent = None;
+        let mut mesh = None;
         if let Some(fields) = &edit.after {
             if let Some(old) = &edit.before {
                 ensure(old.keys().eq(fields.keys()), "mismatched component patch")?;
@@ -543,6 +628,20 @@ impl WorldCommand for ApplyPatch {
                 let desc = registry().get(key)?;
                 if let Some(v) = v {
                     (desc.validate)(v)?;
+                    if key == MeshRenderer::KEY
+                        && let Some(renderer) =
+                            target.and_then(|e| w.ecs.get::<CompactMeshRenderer>(e))
+                    {
+                        let spec = decode::<MeshRendererSpec>(v)?;
+                        let model = renderer.handle();
+                        let def = w
+                            .ecs
+                            .resource::<MeshDescriptors>()
+                            .get(model)
+                            .ok_or_else(|| Error("stale Mesh".into()))?;
+                        def.validate_renderer("edit", id, &spec)?;
+                        mesh = Some((model, spec));
+                    }
                     if key == LocalTransform::KEY {
                         ensure(decode::<LocalTransform>(v)?.0.valid(), "invalid transform")?;
                     }
@@ -593,6 +692,12 @@ impl WorldCommand for ApplyPatch {
                 e
             });
             for (key, v) in fields {
+                if key == MeshRenderer::KEY
+                    && let Some((model, spec)) = mesh.take()
+                {
+                    CompactMeshRenderer::install(&mut w.ecs, entity, model, spec)?;
+                    continue;
+                }
                 let desc = registry().get(&key)?;
                 if let Some(v) = v {
                     (desc.insert)(&mut w.ecs, entity, &v)?;
