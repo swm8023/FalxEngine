@@ -10,6 +10,7 @@ pub mod filter;
 pub mod object_storage;
 pub mod parallel;
 pub mod registry;
+pub(crate) mod shadow_blocks;
 pub mod sort;
 
 pub use cull::{

@@ -17,6 +17,7 @@ use crate::render::features::{
 use crate::render::graph::{RenderGraph, RgHandle, RgResolvedResources, TextureTag};
 use crate::render::pbr::PbrPass;
 use crate::render::resource::{GpuResourceCache, SharedGpuMesh};
+use crate::render::scene_draw::shadow_blocks::ShadowBlocks;
 use crate::render::scene_draw::{
     CompiledRendererList, CullFrustum, CullObjectMeta, CullViewId, CullViewKind, DrawBindingMode,
     DrawGeometry, DrawInstance, DrawItem, DrawPayload, FilterObjectMeta, FilterSubmeshMeta,
@@ -32,9 +33,11 @@ use crate::render::shader::{
 use crate::rhi::{gfx, gpu};
 use crate::scene::AssetStore;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 struct ViewObjectRecord {
     mesh: SharedGpuMesh,
+    shadow_blocks: Option<Arc<ShadowBlocks>>,
     standard_vertices: bool,
     model: Mat4,
     normal_to_world: Mat4,
@@ -201,6 +204,7 @@ impl FrameRendererLists {
             .as_deref()
             .map(|u| u.tiles.iter().map(|t| t.frustum).collect())
             .unwrap_or_default();
+        let dirty_local_shadows = shadow_frustums.iter().any(|f| !f.orthographic);
 
         let mut view_cull = {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewCull::Stage1");
@@ -349,8 +353,17 @@ impl FrameRendererLists {
                 cullable: prepared.static_vertices,
                 submeshes,
             });
+            // Match the mesh-wide culling decision. Any WPO submesh or active skin
+            // invalidates the source positions, including for masked shadow draws.
+            let shadow_blocks =
+                if dirty_local_shadows && obj.cast_shadow && prepared.static_vertices {
+                    cache.shadow_blocks(obj.mesh.uid, &prepared.mesh)
+                } else {
+                    None
+                };
             object_records[obj_idx] = Some(ViewObjectRecord {
                 mesh: prepared.mesh.clone(),
+                shadow_blocks,
                 standard_vertices: prepared.standard_vertices,
                 model: obj.model,
                 normal_to_world: obj.normal_to_world,
@@ -916,6 +929,9 @@ impl FrameRendererLists {
                     return Ok(CompiledRendererList::default());
                 };
                 let frustum = cull_res.frustum;
+                let local_shadow = matches!(cull_res.kind, CullViewKind::ShadowTile(_))
+                    && !frustum.orthographic
+                    && matches!(filter.pass_tag, PassTag::ShadowDepth | PassTag::ShadowMask);
                 let sort_ctx = SortContext {
                     is_tile_based,
                     reuse_depth: filter.reuse_depth,
@@ -948,6 +964,20 @@ impl FrameRendererLists {
                     let Some(sub) = rec.mesh.submeshes.get(r.submesh_index as usize) else {
                         continue;
                     };
+                    let (first_index, index_count) =
+                        if local_shadow && let Some(blocks) = &rec.shadow_blocks {
+                            let Some(range) = blocks.visible_indices(
+                                r.submesh_index as usize,
+                                sub,
+                                &frustum,
+                                rec.model,
+                            ) else {
+                                continue;
+                            };
+                            range
+                        } else {
+                            (sub.first_index, sub.index_count)
+                        };
 
                     let pipeline_idx = *local_pipe_map.entry(rd.pkey).or_insert_with(|| {
                         let idx = out_pipelines.len() as u16;
@@ -1029,8 +1059,8 @@ impl FrameRendererLists {
                             vertex_bytes: rec.mesh.vertex_bytes,
                             index_buffer: rec.mesh.index_buffer.clone(),
                             index_bytes: rec.mesh.index_bytes,
-                            first_index: sub.first_index,
-                            index_count: sub.index_count,
+                            first_index,
+                            index_count,
                             base_vertex: sub.base_vertex,
                         },
                     });
