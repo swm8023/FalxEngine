@@ -133,11 +133,15 @@ Root Motion 默认关闭，预览会抵消运动根节点相对片段起点的�
 | 操作 | 客户端读取 | 后续触发条件 |
 | --- | --- | --- |
 | 打开工程 | `GET /api/project/bootstrap` 获取工程身份、版本与入口等摘要 | 服务端维护完整工程索引。客户端无需下载全部注册表、源文件、伴生 Meta 和哈希 |
-| 自动进入场景 | `GET /api/project/document?uid=…&root=1&revision=…` 获取入口场景、工程配置、渲染设置及相关记录和行为属性声明 | 浏览器同时准备 Wasm、WebGPU 和 Shader。临时请求失败保留目标，配置无效时按入口规则回退 |
+| 自动进入场景 | [工程请求](../../../engine/editor/ui/src/core/projectRequests.ts)先以 `GET /api/project/document?root=1&revision=…` 获取设置。分区入口用 `POST /api/project/map` 确认目标版本 | 首先取得入口和常驻 Cell。没有分区、HLOD 组及数据层的单文件工作台可继续通过携带 `uid` 的文档接口打开源场景 |
 | 使用视口 | 显示当前文件的 ECS 世界，读取有效 Level、选档网格、环境、动画等需求 | 网格到达后解析所用材质槽，材质到达后申请有效纹理。布局、未选动作、备选装备、其他地图有独立触发条件 |
 | 浏览资产 | `/api/project/catalog` 取得指定目录的条目。打开文档、预览、缩略图各有独立请求 | 目录查询不会自动打开其中每个文档。预览允许复用在途文件 |
 | Play | `/api/project/gameplay` 获取场景和 UI 的路径映射，按版本准备玩法模块 | 以当前快照创建游戏世界，行为和页面由激活的组件驱动。切图只先申请目标入口 |
 | 重连与保存 | 客户端提交已知版本、打开的文档和待确认变更 | [工程服务](../../../engine/tools/cli/project_server/documents.rs)按相同工程身份返回有变化的记录和删除项。保存回执只确认对应版本，保留在途编辑 |
+
+[地图服务](../../../engine/tools/cli/project_server/map_cache.rs)按工程版本、场景、平台、构建用途和输入取得成品。可写工程在 `.falx/cache/maps-v6` 存放可重建的内容对象与版本索引。只读服务用临时存储。`GET /api/project/map/<version>/<uid>` 通过指定版本解析文件。客户端按命令票号接收结果，验证文件身份和摘要，迟到响应不得写入新会话。服务端缓存命中和外部浏览器的 `no-store` 可以同时生效。
+
+[地图事务](../../../engine/editor/service/editor_changes.rs)冻结本次修改，`PUT /api/project/map` 按当前源版本和触及的组件核对。只在比较和生成回执时统一 JS 安全整数范围内的整数浮点写法。例如 `-0.0` 和 `0` 表示同一位置。没有浮点容差，真实差异仍引起冲突。丢失回执后可重试相同事务，结构变更要等 ECS 确认。
 
 编辑器优先使用配置有效的 `editor_startup_scene`，游戏入口使用 `entry_scene`。工程数据请求的实现见 [projectRequests.ts](../../../engine/editor/ui/src/core/projectRequests.ts) 和 [projectStorage.ts](../../../engine/editor/ui/src/core/projectStorage.ts)。外部编辑器请求使用 `no-store`。同一会话中，已打开的文档、在途票据和运行时内存仍可复用。
 
@@ -145,10 +149,12 @@ Root Motion 默认关闭，预览会抵消运动根节点相对片段起点的�
 
 1. [World](../../../engine/runtime/scene/scene.rs) 挂载一个文件的全部实体。文件内记录的 UID 可以用于构建和查询。只有当前需求取得租约，详情见[世界流送](world-streaming-and-lifecycle.md)。
 2. [驻留管理器](../../../engine/runtime/residency/residency.rs) 区分 CPU 读取和 GPU 使用。用 `SoftAssetRef::status` 查询不会触发加载。申请 Hard 引用、准备动作或切换 LOD 时，系统合并同一资源的请求。一个使用者可以在另一使用者仍等待 GPU 时开始采样。
-3. [Web 与 Windows 编辑器](../../../engine/editor/web/asset_stream.rs)、[Web 播放器](../../../engine/runtime/application/browser.rs)以及 [Native 和 Android](../../../engine/runtime/fileloader/native_stream.rs) 消费读取、取消和淘汰动作。编辑器能用已打开的可加工文档和临时 Cell 直接满足请求。其他 UID 通过平台适配器读取成品。
+3. [Web 与 Windows 编辑器](../../../engine/editor/web/asset_stream.rs)、[Web 播放器](../../../engine/runtime/application/browser.rs)以及 [Native 和 Android](../../../engine/runtime/fileloader/native_stream.rs) 消费读取、取消和淘汰动作。[地图会话](../../../engine/editor/service/map_session.rs)通过入口和对象请求供给 Cell，兼容工作台可使用已打开的文档。其他 UID 通过平台适配器读取成品。
 4. 安装网格不会自动遍历其全部素材。渲染准备根据实际绑定产生下游请求。显式的离线依赖分析与预览工具仍能遍历引用。运行时的文件完成票据只结算该次读取。
 5. 在相机保持不动时，帧循环也会处理完成回执。上传成功才切换已提交的 GPU 表现。Streaming 面板可查看目标阶段、来源和失败信息。单个使用者退出后，其他持有相同文件的使用者仍可继续。
 6. 发布端的启动索引将分区场景映射到世界清单。启动、切图和嵌套 Level 读取相应入口，随后由 ECS 决定需要挂载的 Cell。普通场景继续整文件进入。
+
+[驻留计费](../../../engine/runtime/scene/assets.rs)包括解码后的组件映射、嵌套容器、字符串和局部表。成品文件长度不能代表内存用量。原生多线程版在写入资源仓库前用计算线程池分块累加大文件的容量，小文件及 Wasm 走串行路径。两条路径采用相同估算公式。持有者清零后还需经过宽限期和逐帧回收队列，判断泄漏时要同时检查延迟回收、列容量和仍在使用的租约。
 
 [需求系统](../../../engine/runtime/scene/streaming/demand.rs)分别处理 Hard、环境、动画、Play、行为与 UI。玩法声明动作，动画采样只读取已经绑定的片段。资产安装、移除和就绪状态有独立的变更记录，各 World 按自己的进度消费。消费者落后超出记录范围时，重新检查相关依赖。
 

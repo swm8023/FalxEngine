@@ -142,14 +142,7 @@ for (const [example, scene, id, translation, scale] of [
       const initial = await bootstrap();
       const base = { project_id: initial.project_id, revision: initial.revision, map: initial.entry_scene, platform: "web", purpose: "edit" };
       const request = async (body, method = "POST", expected = 200) => {
-        // Preserve the Rust bridge's float representation. Opt into the JS
-        // decode/re-encode path to reproduce integer-valued pose conflicts.
-        const wire = JSON.stringify(body, (key, value) => {
-          if (!process.env.FALX_CITY_JS_ROUNDTRIP && ["translation", "rotation", "scale"].includes(key)) {
-            return value.map(n => Number.isInteger(n) ? JSON.rawJSON(n.toFixed(1)) : n);
-          }
-          return value;
-        });
+        const wire = JSON.stringify(body);
         const res = await fetch(server.base + "/api/project/map", {
           method, body: wire, headers: { Origin: server.base, "Content-Type": "application/json" },
         });
@@ -178,11 +171,11 @@ for (const [example, scene, id, translation, scale] of [
       const pose = translation => ({ "falx.transform": { version: 1, translation, rotation: [0, 0, 0], scale } });
       const patches = [{ path: [id], change: 1, before: pose(translation), after: pose([6400, ...translation.slice(1)]) }];
       const previous = await readFile(source);
-      if (process.env.FALX_CITY_JS_ROUNDTRIP === "save") {
-        const result = await request({ ...base, patches }, "PUT");
-        assert.ok(result.published, result.build_error);
-        return;
-      }
+      // A real edit to the same component must still conflict.
+      const stale = structuredClone(patches);
+      stale[0].before["falx.transform"].translation[0] += 0.125;
+      await request({ ...base, patches: stale }, "PUT", 409);
+      assert.deepEqual(await readFile(source), previous);
       const play = await request({ ...base, purpose: "play", patches });
       assert.notEqual(play.version, cold.version);
       await object(play, play.entry);

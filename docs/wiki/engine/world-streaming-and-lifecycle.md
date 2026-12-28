@@ -8,11 +8,13 @@
 
 | 操作 | 创建的内容 | 后续读取 |
 | --- | --- | --- |
-| 在编辑器直接打开源场景 | 当前文件的全部 Entity，包括相机远处的对象和 Level 放置点 | 编辑视口通过 [SourceActivity](../../../engine/runtime/scene/streaming/source.rs)、LOD 和组件状态选择生效内容。移动相机保留主文件里的 Entity |
-| 在编辑器 Play | 独立的 `WORLD_PLAY`。当前文件包含未保存修改，剔除仅编辑器子树 | [Play 快照](../../../engine/editor/web/editor_web.rs) 调用发布所用的 [分区器](../../../engine/tools/resource-build/partition/partition.rs)。有分区时先挂清单及 Cell 0，其他临时 Cell 根据请求装入 |
+| 编辑器打开分区地图 | [地图会话](../../../engine/editor/service/map_session.rs)先取版本化入口和常驻 Cell，附近 Cell 随流送安装 | 层级面板单独取轻量索引。未挂载项显示灰色，单击只选中，双击或 F 移动相机。需要持续保留时显式固定 |
+| 编辑器 Play | 将当前未保存的改动送入单独的 Play 构建，剔除仅编辑器子树，挂入 `WORLD_PLAY` | 使用同一套入口、Cell 和资源流送规则，运行期间的移动不写回编辑世界 |
 | 发布播放器 | 从启动清单的场景 UID 查找入口。已分区入口指向世界清单与常驻 Cell，普通入口直接指向场景 | 通过平台读取器取得命中的文件。切换场景和放置子 Level 复用同一份入口映射 |
 
-未配置分区的场景整文件挂载，没有配置距离规则的远景保留。编辑器不会为了展示远处对象的层级而请求预切分 Cell。相机进入范围会激活已存在的对象，或使另一个文件的挂载条件成立。
+未分区项目可走单文件兼容工作台，直接创建当前文件内的全部实体，保留原有距离语义。分区地图由文件挂载决定 ECS 中实际存在的对象。层级索引里的记录不能被玩法查询。
+
+[编辑事务](../../../engine/editor/service/editor_changes.rs)通过[游离与归回](../../../engine/runtime/scene/streaming/detached.rs)保留正在编辑的分支。移动过程中无需重新 Cook，原 Cell 退出时也不会销毁该分支。保存时服务端把改动合并到源文件，重新计算归属。客户端校验新入口并更新变化的驻留文件，再由结构系统确认。目标 Cell 未挂载时，确认后带走临时实体，下一次挂入目标文件时从已保存的值恢复。数据层定义或 HLOD 组拓扑发生改变时，当前目录保留，需重开新版本。
 
 ## Level、Cell 与数据层
 
@@ -78,6 +80,6 @@
 
 排查等待时，展开文件查看 UID、版本、当前阶段、目标阶段、持有者和最近活动帧。操作进度只统计当前世界的必要项，持有者覆盖共享该资源的其他世界。已取得网格仍可能需要等待当前槽位的材质和纹理。单项重试只恢复对应的失败项。模型替换过程中保留上一组网格、材质与骨骼姿势。没有可用的 UI 图片时跳过该图的绘制，其他控件仍能显示。
 
-[世界格式](../../../engine/runtime/fileloader/world_format.rs) 使用 `FLXWLD01`、`FLXSEC01` 和版本 3。旧二进制签名和部分 Rust 别名保留，格式版本不匹配时需要重新 Cook。用于检查打包可达范围的 `falx-cli analyze` 给出静态估计，实际流量取决于相机、操作顺序和命中的缓存。可在 [world-streaming-demo](../../../examples/world-streaming-demo/) 检查主文件和两个哨站。
+[版本化地图](../../../engine/runtime/fileloader/world_format/cell_codec.rs)使用 v6。入口包含文件哈希和常驻 Cell 身份，Cell 包含实体与文件内的模型、覆盖、规则和批次。读取同一 UID 时还要匹配所属地图、版本及内容哈希。[兼容格式](../../../engine/runtime/fileloader/world_format.rs)沿用 `FLXWLD01` 和 `FLXSEC01` 签名及独立的 v4 读写逻辑。入口和文件不能跨版本拼装。`falx-cli analyze` 估计静态可达范围，实际下载量由相机、操作与缓存决定。可在 [world-streaming-demo](../../../examples/world-streaming-demo/) 检查主文件和子关卡。
 
-相关资料包括[资源加载](asset-loading.md)、[玩法与 UI](gameplay-and-ui.md)、[ECS 世界流送与资源按需加载规格](../../scope/2026-12-26-ecs-cell-streaming.md)及[挂载回归测试](../../../engine/runtime/scene/streaming/level_tests.rs)。
+相关资料包括[资源加载](asset-loading.md)、[玩法与 UI](gameplay-and-ui.md)、[ECS 世界流送 2.0 规格](../../scope/2026-12-28-ecs-world-streaming-v2.md)和[挂载回归测试](../../../engine/runtime/scene/streaming/level_tests.rs)。

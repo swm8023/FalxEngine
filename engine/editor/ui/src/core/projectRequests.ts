@@ -39,14 +39,16 @@ export async function fetchRootDocument(
     signal, onRetry: n => report(`工程连接重试 ${n}/3`, "project"),
   });
   if (info.protocol !== 2 || !info.project_id || !info.revision) throw new Error("工程协议或版本无效");
-  report("正在读取启动场景", "scene");
-  // The project service includes settings and manifest references on root=1.
-  // A built-in has no source file and cannot recursively pull a scene document.
-  const uid = settingsOnly ? "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" : info.editor_startup_scene || info.entry_scene;
-  const query = new URLSearchParams({ uid, root: "1", revision: info.revision });
+  const uid = info.editor_startup_scene || info.entry_scene;
+  const label = settingsOnly ? "工程设置" : "启动场景 " + uid;
+  report("正在读取" + label, "scene");
+  const query = new URLSearchParams();
+  if (!settingsOnly) query.set("uid", uid);
+  query.set("root", "1");
+  query.set("revision", info.revision);
   const doc = await download<DocumentSlice>("/api/project/document?" + query, r => r.json(), {
-    signal, onRetry: n => report(`启动场景重试 ${n}/3`, "scene"),
-  }).catch(error => { throw new Error(`读取启动场景 ${uid} 失败 · ${error.message}`); });
+    signal, onRetry: n => report(`${label}重试 ${n}/3`, "scene"),
+  }).catch(error => { throw new Error(`读取${label} 失败 · ${error.message}`); });
   if (doc.project_id !== info.project_id || doc.revision !== info.revision) {
     throw new Error("工程身份或版本已改变，请重新连接");
   }

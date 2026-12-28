@@ -76,7 +76,7 @@ Application                           整个应用
 | `Name`、`Visibility` | 查询用名字、当前网格可见性。名字不保证唯一 |
 | `LocalTransform`、`WorldTransform` | 相对父节点的平移、旋转、缩放，以及由层级计算出的模型矩阵和法线矩阵 |
 | `ChildOf`、`Children` | 从子到父和从父到子。场景模块把 `ChildOf` 也导出为 `Parent` |
-| `MeshRenderer` | 网格、材质槽、投射与接收阴影、光照贴图、反射平面、渲染层掩码 |
+| `MeshRenderer` 或 `CompactMeshRenderer` | 源组件路径使用完整定义。带局部模型表的 Cell 挂载后用紧凑组件引用共享定义，光照图和反射平面按需放入 `MeshExtras` |
 | `Light`、`Environment` | 光源参数、环境贴图、天空与环境强度、环境色、反射探针 |
 | `Camera` | 观察点、目标、视野、近远裁剪面、曝光、管线和目标 |
 | `TransformAnimator`、`SkinPose` | 前者驱动节点变换轨道，后者提供骨骼蒙皮矩阵。它们走不同路径 |
@@ -94,7 +94,7 @@ Application                           整个应用
 
 帧内的 [`propagate_dirty_transforms`](../../../engine/runtime/scene/hierarchy.rs) 先检查有子节点的实体及解除父子关系的事件。只有叶节点变化时，系统按组件存储顺序直接更新叶节点，相邻兄弟共用刚读取的父矩阵。有变化的父节点时，系统沿祖先链排除已被上级覆盖的变化项，再遍历受影响的子树。平移只改世界矩阵的最后一列，法线矩阵保持不变。重复写入相同局部位置时，若最终矩阵没变，`WorldTransform` 的变更标记也保持不变。
 
-换挂保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `LocalTransform`，访问到缺失它的节点时递归会停止。编辑器的结构编辑会经场景重建预览，路径与直接操作运行中的 `World` 有区别。
+换挂保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `LocalTransform`，访问到缺失它的节点时递归会停止。分区编辑把移动的分支转入游离状态，保存确认后更新归属。单文件兼容工作台的结构编辑可重建预览。
 
 ## 4. 一帧的先后顺序
 
@@ -108,8 +108,8 @@ Application                           整个应用
 | 4 | 成功的回调返回后处理延迟命令。目标场景已就绪时可在本帧切图 | 切图或停止请求可能提前结束本轮回调。旧世界不会在回调中途被替换 |
 | 5 | `bind_clips`、`step_animations`、`scene_extensions`、`propagate_dirty_transforms`、`validate_world` | 动画与扩展改过的局部变换在本帧传给子树 |
 | 6 | 再布局一次 UI，提取 `UiDrawList`，非空时形成 `UiPass` | 本帧行为改的文字、偏移和显隐可以立即反映在画面上 |
-| 7 | `begin_streaming_frame` 采集来源，`step_domains` 判定编辑域，`evaluate_levels`、`commit_levels`、`evaluate_cells`、`commit_cells` 依次执行 | 选择和实际挂卸各自计时，使用同一份来源快照和每世界预算 |
-| 8 | `select_lod` → `mesh_demand` → `material_demand` → `commit_bindings`，各用途的需求系统与 `reconcile` 更新持有者，`end_streaming_frame` 释放快照 | 需求变化时先持有新资源，满足条件后提交表现 |
+| 7 | `begin_streaming_frame` 处理游离与归回、发布目录、采集来源，`step_domains` 判定编辑域，`evaluate_levels`、`commit_levels`、`evaluate_cells`、`commit_cells` 依次执行 | 选择和实际挂卸各自计时，使用同一份来源快照和每世界预算 |
+| 8 | `apply_lod_rules` → `select_lod` → `mesh_demand` → `material_demand` → `commit_bindings`，各用途的需求系统与 `reconcile` 更新持有者，`end_streaming_frame` 释放快照 | 需求变化时先持有新资源，满足条件后提交表现 |
 | 9 | `extract_world_delta` 提取增量与相机，最后一个世界之后 `pump_evictions` 统一回收 | 先汇总所有世界的持有者，渲染端按快照绘制 |
 
 只推进模拟时调用 `Application::simulate(dt)`。它复用上述调度并推进帧号，保留 UI 布局和交互、流送、绑定与回收，跳过第 6 步的绘制列表和第 9 步的绘制数据提取。宿主仍需处理资源完成和驻留回执。恢复 `frame` 时首帧全量同步，清除暂停绘制期间消失的对象。参见[纯 ECS 漫游](profiler.md#百万建筑和分层-hlod)。
@@ -142,8 +142,8 @@ Application                           整个应用
 | `begin_streaming_frame`、`step_domains` | 相机、独立来源、编辑域及数据层 | 共享本帧来源快照，更新源文件中实体活动状态。没有域成员时提前返回 |
 | `evaluate_levels`、`commit_levels` | Level 引用、距离、加载模式、手动持有、成品版本和锚点变换 | 先求出意图，再挂卸和更新状态。稳定放置复用组边界，仍检查失败和请求变化 |
 | `evaluate_cells`、`commit_cells` | 空间索引、来源、层、固定需求、HLOD 和等待队列 | 选择候选，按预算整批挂载文件，撤回持有和卸载。相机静止时仍可收到文件 |
-| `select_lod` | 带 `LodCutNode` 的实体，变换、输入变化、来源和组状态 | 变更目标档和预取档。符合条件时用距离区间复用决策 |
-| `mesh_demand` | 选档结果以及有 `MeshRenderer` 且没有 `LodCutNode` 的实体 | 补全网格 UID，固定网格与多档模型分开处理 |
+| `select_lod` | `LodCutNode`、`EffectiveLod`、`LodWindow`，变换、输入变化、来源和组状态 | 变更目标档和预取档。符合条件时用距离区间复用决策 |
+| `mesh_demand` | 多档模型的选档结果，以及没有 `LodCutNode` 的完整或紧凑固定模型 | 将有效档位解析为几何需求，固定网格与多档模型分开处理 |
 | `material_demand` | 变化的需求、槽覆盖、成品版本、旧绑定和租约 | 解析实际槽位并协调租约，保留尚在显示的旧资源 |
 | `commit_bindings` | 最终 HLOD 切分、候选档和就绪回执 | 提交完整的 `MeshBinding`，只有显示内容变化才写入 |
 | `hard_demand`、`environment_demand` | `RequiredAssets` 与活动的 `Environment` | 分别收集明确要求的资源和环境贴图 |
@@ -370,7 +370,11 @@ fn run_example() {
 
 [编辑态 World](../../../engine/editor/project/project.rs)持有当前场景的可编辑组件。左侧层级树可拖动排序、换父节点或点击眼睛切换可见性。右侧查看和修改变换及已挂载组件。保存时逐实体生成文档，运行时缓存、选择和预览状态不写入源文件。参见[组件注册和持久化](gameplay-and-ui.md#编辑态-world-与持久化)。
 
-[编辑器服务](../../../engine/editor/service/editor_service.rs)支持新增、重命名、复制子树、级联删除、换父节点、修改变换、撤销与重做。复制时会分配新的源 ID、改子树内部引用、取消复制相机的主相机标记。结构性修改通常经 [sync_main_preview](../../../engine/editor/web/editor_web.rs) 重新生成预览。普通变换拖动可用 [update_transform](../../../engine/runtime/application/application.rs) 在现有世界更新，保留实体身份和动画状态。相机有专门的编辑路径。
+[版本化地图命令](../../../engine/editor/web/editor_web.rs)按 World 和放置路径定位实体。修改前只读取涉及的组件，拖动期间保留对象身份，保存结构回执与组件撤销分别处理。加载[文件内模型表](../../../engine/runtime/scene/streaming/cell_models.rs)时，局部序号只在安装期间使用。运行时的 [MeshDescriptors](../../../engine/runtime/scene/mesh_descriptors.rs) 以模型身份、版本和平台区分共享定义。卸载只释放该实例的引用。
+
+[选档规则表](../../../engine/runtime/scene/streaming/lod_cut/rules.rs)属于单个 World。`EffectiveLod` 持有槽位与代际、范围和距离缩放。规则相同的模型可以共享阈值。规则变更先处理受影响的消费者，旧代际的回执不能写入新槽位。选档系统决定目标和预取，已显示的几何与材质由绑定提交更新。
+
+在单文件兼容工作台中，[编辑器服务](../../../engine/editor/service/editor_service.rs)支持新增、重命名、复制子树、级联删除、换父节点、修改变换、撤销与重做。复制时会分配新的源 ID、改子树内部引用、取消复制相机的主相机标记。结构性修改通常经 [sync_main_preview](../../../engine/editor/web/editor_web.rs) 重新生成预览。普通变换拖动可用 [update_transform](../../../engine/runtime/application/application.rs) 在现有世界更新，保留实体身份和动画状态。相机有专门的编辑路径。
 
 [进入 Play](../../../engine/runtime/application/application.rs) 会在指定槽位加载新世界，编辑器使用独立的 `WORLD_PLAY`。停止时调用已启动宿主的 `on_stop`，删除播放世界和对应渲染场景，恢复主场景。Play 内的移动、生成和属性修改不会自动回写场景文件。
 

@@ -126,10 +126,45 @@ pub struct SaveReply {
 
 impl MapRequest {
     pub fn ticket(&self) -> Result<String> {
+        let mut key = serde_json::to_value(self).map_err(|e| Error(e.to_string()))?;
+        normalize_wire_numbers(&mut key);
         Ok(hex_encode(&sha256(
-            &serde_json::to_vec(self).map_err(|e| Error(e.to_string()))?,
+            &serde_json::to_vec(&key).map_err(|e| Error(e.to_string()))?,
         )))
     }
+}
+
+// JSON.stringify drops the decimal point of integer-valued floats (including
+// -0.0). Only normalize that exact, JS-safe subset, never coerce integer IDs
+// to f64 or change the data that we persist.
+fn normalize_wire_numbers(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.is_f64() => {
+            if let Some(f) = n.as_f64()
+                && f.fract() == 0.
+                && f.abs() < (1_u64 << 53) as f64
+            {
+                *n = (f as i64).into();
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(normalize_wire_numbers),
+        Value::Object(o) => o.values_mut().for_each(normalize_wire_numbers),
+        _ => {}
+    }
+}
+
+/// Same numeric semantics as the save ticket. Do not conflate absence with null.
+pub fn component_matches(a: Option<&Value>, b: Option<&Value>) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    let (mut a, mut b) = (a.clone(), b.clone());
+    normalize_wire_numbers(&mut a);
+    normalize_wire_numbers(&mut b);
+    a == b
 }
 
 struct Frozen {
@@ -878,6 +913,38 @@ impl EditorChanges {
 mod tests {
     use super::*;
     use falx_runtime::scene::World;
+    #[test]
+    fn save_ticket_survives_browser_numbers_without_rounding_other_values() {
+        use serde_json::json;
+        let make = |v: Value| MapRequest {
+            project_id: "test".into(),
+            revision: "r".into(),
+            map: AssetUid::generate(52, 1),
+            platform: CookPlatform::Web,
+            purpose: Purpose::Edit,
+            patches: vec![Patch {
+                path: vec![7],
+                change: 1,
+                before: Some(BTreeMap::from([("c".into(), Some(v))])),
+                after: None,
+            }],
+        };
+        let wire = json!({"nested":[0, -18, 0.5, 1]});
+        let rust = json!({"nested":[-0.0, -18.0, 0.5, 1.0]});
+        assert!(component_matches(Some(&wire), Some(&rust)));
+        assert_eq!(make(wire).ticket().unwrap(), make(rust).ticket().unwrap());
+        for (a, b) in [
+            (json!(0.5), json!(0.5000000000000001)),
+            (json!(9007199254740992_u64), json!(9007199254740993_u64)),
+            (json!(9007199254740992.0), json!(9007199254740993_u64)),
+            (json!("0"), json!(0)),
+        ] {
+            assert!(!component_matches(Some(&a), Some(&b)));
+            assert_ne!(make(a).ticket().unwrap(), make(b).ticket().unwrap());
+        }
+        assert!(!component_matches(None, Some(&Value::Null)));
+    }
+
     #[test]
     fn sparse_creation_parent_delete_and_generation() {
         let id = WorldId(1);

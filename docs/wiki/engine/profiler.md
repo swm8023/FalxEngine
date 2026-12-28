@@ -140,6 +140,17 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 
 单测 ECS 时用 `city_hlod_ecs` 记录各阶段耗时，用 `city_hlod_ecs_timings` 单独定位系统开销。两者都调用 [Application::simulate](../../../engine/runtime/application/application.rs)。计时包含相机命令、成品安装、模拟驻留回执、玩法和世界系统、资源请求与回收队列。文件生成、回执模拟器和逐帧检查在计时区间外。测试跳过 UI 绘制列表、渲染场景提取与同步、CPU 绘制帧构造和实际 GPU 工作。完整 CPU 路径保留在 `city_hlod_roam`，Vulkan 绘制单独运行。
 
+磁盘对照依次运行 [city_cook 与 city_verify](../../../engine/tools/resource-build/tests/city_cook.rs) 和 [city_hlod_files](../../../engine/runtime/tests/city_roam.rs)。三项测试都需显式启用。真实文件逐条核验版本、哈希和局部表，其预取范围和活动车辆数量可能与虚拟数据不同。记录读取字节、解压、解码、活动量和帧时间后再比较。CPU 覆盖检查与实际 GPU 呈现应分开报告。
+
+```powershell
+cargo test --release --locked --workspace --test city_cook -- --ignored --exact city_cook --nocapture --test-threads=1
+cargo test --release --locked --workspace --test city_cook -- --ignored --exact city_verify --nocapture --test-threads=1
+cargo test --release --locked --workspace --test city_roam -- --ignored --exact city_hlod_files --nocapture --test-threads=1
+cargo test --release --locked --workspace --test city_roam -- --ignored --exact city_hlod_install --nocapture --test-threads=1
+```
+
+`city_hlod_install` 取瞬移产生的同一批文件装入空 AssetStore，计时只覆盖安装和计数。它可以定位整帧慢在文件安装还是 ECS 挂载。用 `FALX_CITY_TRACE=1` 按帧对齐安装、准备、结构提交、释放和绑定，保留单文件超预算次数。对同一配置重复计时，分别取各次运行的指标，复测时避开其他编译任务。
+
 用 [`memory::city_hlod_ecs_memory`](../../../engine/runtime/tests/city_roam/memory.rs) 在独立进程跑同一条纯 ECS 路线。驻点的 `inline` 是活跃实体组件按布局计算的内联字节数，`dense_reserved` 按表容量计，`live` 和 `peak` 是整个进程从测试开始跟踪的 Rust 堆请求量，包含虚拟文件、资产和校验数据。各项有重叠。分阶段的 `bytes_per_frame` 只统计帧计时区间内的分配请求，回收不会抵消该值。分配计数会改变耗时，比较帧时间时单独跑 `city_hlod_ecs`。
 
 用 `city_hlod_math` 单独测一次距离和四个进入阈值的比较。测试在驻点取已挂载的四档建筑，分别从连续坐标数组和组件引用读取数据，按跨区路线重复取样 1,024 次并核对两组档位和。固定样本只测算术和读取，不含 ECS 查询、滞回、预取、HLOD、资源或绑定工作。

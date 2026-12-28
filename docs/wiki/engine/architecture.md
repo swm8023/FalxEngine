@@ -86,10 +86,10 @@ flowchart LR
 | --- | --- | --- |
 | 游戏帧 | [应用 Schedule](../../../engine/runtime/application/systems.rs) 选择世界并处理切图。[World Schedule](../../../engine/runtime/application/world_frame.rs) 处理输入、UI、玩法、动画、变换、流送与绑定。项目扩展排在动画和层级传播之间 | 提交输入和帧间隔，接收场景增量与 UI 绘制列表 |
 | 打开场景、进入 Play、暂停、相机和异步结果 | [运行时命令](../../../engine/runtime/application/commands.rs) 经同步 Schedule 执行 | IO 读取和解码，GPU 上传与绘制，携带请求票据或版本回报完成状态 |
-| 编辑工程 | [AuthoringWorld](../../../engine/editor/project/project.rs) 用独立的 `apply_authoring_edits` 系统更新组件与父子关系 | UI 提交修改，工程服务维护源文件、索引、撤销和保存 |
+| 编辑工程 | 分区地图使用 [EditorChanges](../../../engine/editor/service/editor_changes.rs) 提交增量命令，World 调度处理游离和归回。普通单文件兼容工作台使用 [AuthoringWorld](../../../engine/editor/project/project.rs) | 界面提交操作，工程服务维护源文件、工程版本、地图索引和构建缓存 |
 | 预览 | [模型预览](../../../engine/editor/web/animation_preview.rs)、[投影控制](../../../engine/editor/web/projection.rs)、[UI 预览](../../../engine/editor/web/editor_web.rs) 在编辑器专用命令中更新对应槽位 | 编辑器外壳转发操作和显示结果 |
 
-[离线分区器](../../../engine/tools/resource-build/partition/partition.rs)处理文件与清单，Cook、Shader 编译和打包也在工具端执行。编辑器 Play 调用分区器生成临时文件后，将这些文件交给同一套运行时流送系统。工程服务不会按客户端相机位置替客户端选择 Level、Cell 或材质。
+[工程服务](../../../engine/tools/cli/project_server/map_cache.rs) 负责解析源文件、版本校验和调用[分区器](../../../engine/tools/resource-build/partition/partition.rs)。编辑、Play、发布分别选择构建用途。编辑视口和 Play 使用独立 World 和地图会话，相机位置、Level、Cell、档位和材质需求由客户端 ECS 判定。Play 把尚未保存的组件变更交给临时构建，正式版本保持原样。
 
 ## 编辑态 World 与组件注册
 
@@ -130,7 +130,7 @@ flowchart LR
   2. **Web 完整包**：`falx-cli export --platform web` 产出独立包，内含可单独启动的轻量静态/切片服务端 `FalxWebServer.exe`（`engine/launchers/web-server`）、Web Player 静态文件、`boot.json`、`shaders.fshader`、`paks.json` 与 `*.fpak` v3。`FalxWebServer` 在后端以 `PakSliceVfs` 挂载所有 `.fpak` v3（拒绝直接下载 `.fpak`），并将 `GET /.falx/cache/web/<uid>.fcook` 零拷贝切片映射到对应 `.fpak` 载荷，使 Web 发布端与 Web 编辑器共用完全相同的加载协议。
   3. **Native（Windows DX12 / PC Vulkan）与 Android 完整包**：客户端启动时仅同步解码入口 `SceneAsset` 并立即启动渲染，`AsyncAssetStreamer` 控制每批读取数量，`IoTaskPool` 通过 `PakMount` 读取本地磁盘或 APK 资产并解码，再由流送线程经有界通道逐帧投递至 `Application::assets`。
   4. **[四端云包](asset-loading.md#完整包和云包)** 在开发机导出时固定上游和公钥。[构建工具](../../../engine/tools/cli/release.rs)生成平台清单与按摘要存储的内容（分区世界同步逐桶发布 `FLXWLD01` 与独立 `FLXSEC01` 对象）。[独立服务](../../../engine/runtime/fileloader/release.rs)和工程服务共享只读路由，提供最近一次成功构建的版本。原生启动器直接取回已签名版本，Web 随包服务执行验签并向浏览器提供同源读取接口。设备用远端平台 Shader 库创建管线，按需加载独立玩法模块和项目内容。
-- **确定性资源驻留与世界流送分区**：[residency.rs](../../../engine/runtime/residency/residency.rs)（Layer 1 资产驻留与预算淘汰）与 [streaming.rs](../../../engine/runtime/scene/streaming/streaming.rs)（Layer 2 显式 `Section Box` 空间分桶挂卸载 + Layer 3 统一 `falx.lod` / 多级 `GroupResidencyTable` 原子互斥切换）协同 `PbrRenderer::sync_gpu_residency()`、`GpuRetireQueue` 帧安全延迟销毁与全局 `MaterialHeap` 空块复用，并经由 `FLXWLD01`/`FLXSEC01` v2 协议驱动四端按需流送；Web 与 Windows 编辑器通过共享 `Hierarchy`（显式 `Persistent`/`Streaming`/`Section Box` 域节点）与 `Streaming` 面板支持视口相机流送、手动 Pin/Unload、DataLayer 切换与 `falx-cli analyze` 依赖分析。完整设计见[资源生命周期与世界流送分区](world-streaming-and-lifecycle.md)。
+- **驻留与世界流送**　[资源生命周期](../../../engine/runtime/residency/residency.rs)按消费者管理持有与回收，[流送系统](../../../engine/runtime/scene/streaming/streaming.rs)协调 Level、Cell、LOD 和 HLOD。Web 和 Windows 共用[地图客户端](../../../engine/editor/ui/src/core/mapClient.ts)与[增量层级](../../../engine/editor/ui/src/core/worldHierarchy.ts)。版本化地图的入口、常驻文件与局部表见[世界流送与资源生命周期](world-streaming-and-lifecycle.md)。
 
 ### 从 UE 关卡生成大学办公室本地示例
 

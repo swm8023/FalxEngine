@@ -212,7 +212,7 @@ impl ProjectServer {
         let Some(active) = active else {
             return HttpResponse::text(409, "活动场景已从工程中删除，请先保留本地更改");
         };
-        let mut doc = match self.document(&next, active, true) {
+        let mut doc = match self.document(&next, Some(active), true) {
             Ok(data) => data,
             Err(e) => return HttpResponse::text(422, e.to_string()),
         };
@@ -221,7 +221,7 @@ impl ProjectServer {
             let Some(rec) = next.registry.get(uid) else {
                 continue;
             };
-            let data = match self.document(&next, rec, false) {
+            let data = match self.document(&next, Some(rec), false) {
                 Ok(data) => data,
                 Err(e) => return HttpResponse::text(422, e.to_string()),
             };
@@ -343,33 +343,42 @@ impl ProjectServer {
 
     pub(super) fn api_document(&self, query: Option<&str>) -> HttpResponse {
         let params = parse_query(query);
-        let Some(uid) = params.get("uid").and_then(|s| AssetUid::parse(s).ok()) else {
-            return HttpResponse::text(400, "expected an asset UID");
-        };
+        let root = params.get("root").is_some_and(|s| s == "1");
         let state = self.state.read().unwrap();
         if let Some(rev) = params.get("revision")
             && rev != &state.revision
         {
             return HttpResponse::text(409, "工程版本已改变，请重新连接");
         }
-        let Some(rec) = state.registry.get(uid) else {
-            return HttpResponse::text(404, format!("unknown asset {uid}"));
+        // A Map session starts from settings and a versioned directory. It
+        // has no reason to name a dummy asset or request the source scene.
+        let rec = match params.get("uid") {
+            None if root => None,
+            Some(raw) => {
+                let Ok(uid) = AssetUid::parse(raw) else {
+                    return HttpResponse::text(400, "expected an asset UID");
+                };
+                let Some(asset) = state.registry.get(uid) else {
+                    return HttpResponse::text(404, format!("unknown asset {uid}"));
+                };
+                Some(asset)
+            }
+            None => return HttpResponse::text(400, "expected an asset UID"),
         };
-        let root = params.get("root").is_some_and(|s| s == "1");
         match self.document(&state, rec, root) {
             Ok(doc) => HttpResponse::json(200, serde_json::to_vec(&doc).unwrap()),
-            Err(e) => HttpResponse::text(422, format!("reading {uid}: {e}")),
+            Err(e) => HttpResponse::text(422, format!("reading project document: {e}")),
         }
     }
 
     fn document(
         &self,
         state: &ProjectState,
-        rec: &AssetRecord,
+        rec: Option<&AssetRecord>,
         root: bool,
     ) -> Result<ProjectDocument> {
         let mut files = BTreeMap::<String, String>::new();
-        let mut refs = BTreeSet::from([rec.uid]);
+        let mut refs: BTreeSet<_> = rec.into_iter().map(|r| r.uid).collect();
         let mut registry = AssetRegistry::default();
         if root {
             registry.register_builtins()?;
@@ -391,7 +400,7 @@ impl ProjectServer {
         }
         // Only the selected document is opened. Level/UI/animation references
         // supply type and identity, never recursive document or asset reads.
-        if !rec.is_builtin {
+        if let Some(rec) = rec.filter(|r| !r.is_builtin) {
             if let Some(meta) = &rec.meta_file
                 && self.store.exists(meta)
             {
@@ -459,7 +468,7 @@ impl ProjectServer {
         }
         for id in refs {
             if let Some(record) = state.registry.get(id) {
-                if rec.kind == ResourceKind::Material
+                if rec.is_some_and(|r| r.kind == ResourceKind::Material)
                     && record.kind == ResourceKind::Texture
                     && let Some(meta) = &record.meta_file
                     && self.store.exists(meta)

@@ -33,6 +33,17 @@ test("startup reads only the editor scene before device initialization resolves"
   assert.ok(stages.some(s => s.includes("场景")));
 });
 
+test("Map startup requests settings without naming a model or opening the source scene", async t => {
+  const requested = [];
+  const info = { protocol: 2, project_id: "demo", revision: "r1", entry_scene: "game" };
+  t.mock.method(globalThis, "fetch", async url => {
+    requested.push(url);
+    return Response.json(url.endsWith("/bootstrap") ? info : { ...info, files: {} });
+  });
+  await fetchRootDocument(undefined, undefined, true);
+  assert.deepEqual(requested, ["/api/project/bootstrap", "/api/project/document?root=1&revision=r1"]);
+});
+
 test("a missing startup document never silently opens the game entry", async t => {
   const urls = [];
   t.mock.method(globalThis, "fetch", async url => {

@@ -115,10 +115,12 @@ impl GameplayHost for Behavior {
 
 编辑态和只读预览会跳过行为。暂停或玩法故障时，UI 交互和行为系统跳过，动画步长归零，布局、资源回执、Cell 挂卸与渲染仍可继续。系统有独立的运行条件，扩展系统应自行处理其暂停条件。
 
-编辑器按[撤销差量](../../../engine/editor/service/scene_change.rs)保存被修改组件的原值、移除的实体和新增编号。启动 Play 时从当前编辑结果生成独立快照。例如，角色局部 X 从 5 编辑到 8，未保存时点 Play，游戏从 8 移动到 30。脚本此时查 `LocalTransform` 得到 30。停止后回到 8，撤销回到 5，重做并保存后重开得到 8。若游戏需要出生点，应在玩法中显式记录。
+分区地图使用[组件事务](../../../engine/editor/service/editor_changes.rs)保存改动前后的字段。单文件编辑保留[撤销差量](../../../engine/editor/service/scene_change.rs)。启动 Play 时从当前编辑结果生成独立快照。例如，角色局部 X 从 5 编辑到 8，未保存时点 Play，游戏从 8 移动到 30。脚本此时查 `LocalTransform` 得到 30。停止后回到 8，撤销回到 5，重做并保存后重开得到 8。若游戏需要出生点，应在玩法中显式记录。
 
 1. 点击 Play 后才取路径映射并编译或复用匹配版本的玩法模块。准备期间可以停止。取消后到达的异步回调不得启动会话。
-2. 当前场景的未保存快照通过[公共分区器](../../../engine/tools/resource-build/partition/partition.rs)进入独立的 `WORLD_PLAY`。远处尚未挂载的 Cell 内部没有可供玩法查询的 Entity。另一场景作为跳转目标时只保存 UID。
+2. [地图会话](../../../engine/editor/service/map_session.rs)将未保存的改动交给独立的 Play Cook，编辑和运行各自持有地图版本。运行时以独立键安装成品，向服务端请求时仍使用文件 UID 校验。单文件兼容路径使用[公共分区器](../../../engine/tools/resource-build/partition/partition.rs)。两者都进入 `WORLD_PLAY`。远处未挂载 Cell 的实体无法被玩法查询，跳转链接仍只记录 UID。
+
+   [层级事件](../../../engine/editor/service/world_events.rs)按 World、实例、地图版本和序号传递快照与增量。运行时层级按实际存在的实体显示，只读且暂停时仍可查看。切图、丢序时重取快照，关闭面板即可取消订阅。停止后恢复编辑态选择。
 3. [PlaySession](../../../engine/runtime/gameplay/session.rs) 按生效的实体和 UI 实例查找行为。页面按放置实例生成身份。找不到某个布局时，依赖它的行为等到就绪再进入 `on_start`，其他行为继续更新。退出时执行 `on_stop`，重新挂载后可以创建新实例。
 4. 每帧处理输入、布局、控件事件、行为和延迟命令。最终布局决定当前可见图片和字体需求。渲染与动画在数据到达后更新绑定。运行时可以单独请求页面，卸载时撤回需求。
 5. `ctx.load_scene(...)` 保留现有世界直至目标入口准备好。替换时旧行为退出，新的世界实例拥有独立的实体身份，`GameInstance` 跨地图保留。停止 Play 后回到编辑世界，相机、选择和撤销历史保持独立。

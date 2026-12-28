@@ -181,12 +181,56 @@ cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor -p fa
 - Modify: `engine/tools/cli/project_server/map_cache/save.rs`
 - Modify: `engine/tools/web-compression.test.mjs`
 - Modify: `engine/runtime/scene/assets.rs`
+- Modify: `engine/tools/cli/project_server/documents.rs`
+- Modify: `engine/tools/cli/project_server/map_cache/session_tests.rs`
+- Modify: `engine/editor/ui/src/core/projectRequests.ts`
+- Modify: `engine/editor/ui/src/core/projectRequests.test.mjs`
+- Modify: `engine/editor/ui/src/core/mapWorkbench.test.mjs`
+- Modify: `engine/editor/ui/src/panels/inspector/MeshRendererInspector.tsx`
+- Modify: `engine/editor/ui/src/panels/inspector/meshRenderer.css`
+- Modify: `engine/tools/browser.test.mjs`
+- Modify: `docs/plans/2026-12-28-ecs-world-streaming-v2/city-results.md`
+- Modify: `docs/plans/2026-12-28-ecs-world-streaming-v2/workflow-results.md`
+- Modify: `docs/plans/2026-12-28-ecs-world-streaming-v2/plan-h-validation.md`
+- Modify: `docs/plans/2026-12-28-ecs-world-streaming-v2/README.md`
+- Modify: `docs/wiki/engine/architecture.md`
+- Modify: `docs/wiki/engine/ecs.md`
+- Modify: `docs/wiki/engine/world-streaming-and-lifecycle.md`
+- Modify: `docs/wiki/engine/asset-loading.md`
+- Modify: `docs/wiki/engine/gameplay-and-ui.md`
+- Modify: `docs/wiki/engine/shader-and-material.md`
+- Modify: `docs/wiki/engine/profiler.md`
 - Test/Verify: `node --test --test-name-pattern "isolates Play" engine/tools/web-compression.test.mjs`
 - Test/Verify: `cargo test --workspace --release --locked --no-fail-fast -- --test-threads=1`
 
 **Acceptance:** 浏览器编码后保存、重试和 Play 通过，真实冲突仍被拒绝。文件持有量计费保持一致，按同一条路线对照安装和整帧开销。
 
-- [ ] 修复数值表示差异，检查回执、一致性与冲突。
-- [ ] 复测文件安装和漫游，分别报告虚拟与磁盘结果。
-- [ ] 联合验证两端新界面与服务，列明未测项，按实测结论同步七篇 wiki 并核对验收。
-- [ ] 验证通过后执行 git-workflow checkpoint，核对提交和远端版本。
+- [x] 修复数值表示差异，检查回执、一致性与冲突。普通 JS 往返和重试通过，服务仍拒绝实际不匹配的值。只拿工程设置时去掉占位网格 UID。
+- [x] 复测文件安装和漫游，分别报告虚拟与磁盘结果。66 份文件共 23424 行，同批安装三轮中位从 20.924 降到 8.116 ms。
+- [x] 联合验证两端新界面与服务，列明未测项，按实测结论同步七篇 wiki 并核对验收。
+- [x] 验证通过后执行 git-workflow checkpoint。远端版本由 finalize 在本次提交后核对。
+
+## 联合验收对照
+
+[总规格](../../scope/2026-12-28-ecs-world-streaming-v2.md)按以下入口核对。单专项结论的适用平台和数据以各自计划为准。第三批的服务、页面与性能复验见[工作流记录](workflow-results.md)和[城市记录](city-results.md)。
+
+| 项目 | 已核对的操作和结果 | 证据与适用范围 |
+|---|---|---|
+| A1 | 模型重导、旧数组兼容、绘制段重排和空位、无效槽位诊断 | [模型定义](plan-a-mesh.md)，通过真实 Cook 的同塔多档往返 |
+| A2 | 两个 Cell 共用一个描述，10000 个实例仅修改一个，游离后句柄仍有效 | [模型共享](plan-a-mesh.md)，Win64 紧凑渲染组件 16 B |
+| B1 | 规则共享、实例覆盖、默认替换和撤销，只失效对应用户，旧代际失效 | [规则生命期](plan-b-lod.md)，同一 World 内验证 |
+| B2 | 1 万、10 万与 100 万候选，内联、间接、复用、分组、SIMD 输出一致 | [选档对照](plan-b-lod.md)，未测硬件缓存命中率 |
+| C1 | 入口与 Cell 局部表复原、损坏拒收、重复放置，包中通用读取也保留模型 | [地图产物](plan-c-cook.md)和任务 4 |
+| C2 | 版本命中、局部失效、隔离 Play、源文件不变、丢回执重试 | [版本索引](plan-c-cook.md)和地图 HTTP 回归 |
+| D1 | 同一帧按预算整批挂卸，超预算单元整批提交，车辆活动和 HLOD 覆盖逐帧核对 | [World 挂卸](plan-d-world.md)、[真实与虚拟路线](city-results.md) |
+| D2 | 单个实体和子树游离、撤销、归回与跨区重开，旧回执不影响新状态 | [结构命令](plan-d-world.md)和任务 4，数据层及 HLOD 组定义变更需重开 |
+| E1 | 固定模型与多档模型的几何、槽和贴图需求，等待期间保留已提交表现 | [绑定](plan-e-assets.md)、[中央塔](plan-g-ui.md) |
+| E2 | 统计离城待回收、宽限期、三轮排空和宿主释放 | [计费与回收](plan-e-assets.md)、[分配与容量](city-results.md)，不含驱动内部显存 |
+| F1 | 连续拖动 100 次合为一次撤销，冻结保存后继续改，冲突、失败重试与重开 | [事务](plan-f-editor.md)和两种样例的 PUT 回归 |
+| F2 | 不同未保存快照各自运行，暂停、切图与停止后恢复，比较发布和 Play 初次资源请求 | [Play](plan-f-editor.md)，比较范围不含所有目标的网络与像素 |
+| G1 | 灰项单击不取文件，聚焦后才流入。暂停可选中，停止恢复选择，丢序与解绑有回归用例 | [层级](plan-g-ui.md)，创建、删除、换父和插入式改名在 ECS 测试和前端事件序列中核对，原地修改名称需显式通知 |
+| G2 | 中央塔在全部及单档视图切换、共享槽、例外、重置、撤销、绑定与几何预览 | [检查器](plan-g-ui.md)，浏览不改版本，不请求几何 |
+| H1 | 百万城市真实文件、虚拟文件、三轮同机安装对照及覆盖检查 | [性能报告](city-results.md)，GPU 驻点由 H 独立执行。未做操作系统冷缓存和全部历史版本同机重编 |
+| H2 | 工作区、静态压缩、桌面、浏览器、Android 构建和独立工程 | [工作流报告](workflow-results.md)，设备安装、真实公网和持续断网未测 |
+
+内存试验目标按实测保留完整布局。Win64 下 `CompactMeshRenderer` 和 `EffectiveLod` 分别为 16 B。距离窗口区间为 8 B，完整 `LodWindow` 为 16 B。`LodCutNode` 为 136 B，保留活动档、目标档、组、档位描述引用和租约。完整 `MeshBinding` 为 24 B，原始 `Lod` 仍有 88 B。不能把目标档或索引字段的大小作为整列开销。共享表、间接堆和列预留另见城市报告。

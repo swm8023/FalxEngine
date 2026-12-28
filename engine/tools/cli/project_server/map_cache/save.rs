@@ -1,6 +1,7 @@
 //! Compare only touched components. The source is always read by its owner,
 //! never reconstructed from a client's currently installed Cells.
 use super::*;
+use falx_editor::service::editor_changes::component_matches;
 use falx_runtime::fileloader::{ecs_asset::collect_uids, world_format::cell_codec::MapEntry};
 
 pub(super) fn merge(
@@ -19,7 +20,7 @@ pub(super) fn merge(
                 .get(&id)
                 .ok_or_else(|| format!("missing entity {id}"))?;
             for (k, v) in old {
-                if row.components.get(k) != v.as_ref() {
+                if !component_matches(row.components.get(k), v.as_ref()) {
                     return Err(format!("conflict {:?} {k}", p.path).into());
                 }
             }

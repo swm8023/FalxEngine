@@ -66,6 +66,14 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
         (map, s.registry.get(map).unwrap().source_file.clone())
     };
     let mut doc = Source::<false>(Document::new("scene", map, "District".into()));
+    let settings = server.api_document(Some("root=1"));
+    assert_eq!(settings.status, 200);
+    let settings: serde_json::Value = serde_json::from_slice(&settings.body).unwrap();
+    let files = settings["files"].as_object().unwrap();
+    assert!(files.contains_key("project.toml") && !files.contains_key(&path));
+    assert_eq!(server.api_document(Some("root=1&revision=stale")).status, 409);
+    assert_eq!(server.api_document(Some("root=1&uid=invalid")).status, 400);
+    assert_eq!(server.api_document(None).status, 400);
     doc.next_id = 4;
     doc.world_partition = Some(WorldPartitionSettings {
         enabled: true,

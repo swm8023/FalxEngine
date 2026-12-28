@@ -308,6 +308,15 @@ fn estimate_world_manifest_bytes(w: &WorldManifest) -> u64 {
 }
 
 fn estimate_section_bytes(s: &SectionAsset) -> u64 {
+    section_capacity(
+        s,
+        cfg!(all(feature = "multi_threaded", not(target_arch = "wasm32"))),
+    )
+}
+
+fn section_capacity(s: &SectionAsset, parallel: bool) -> u64 {
+    use crate::fileloader::ecs_asset::Record;
+    use crate::foundation::tasks::{ComputeTaskPool, ParallelSlice};
     use serde_json::Value;
 
     // Files retain decoded Records during grace. The small component maps and
@@ -339,15 +348,29 @@ fn estimate_section_bytes(s: &SectionAsset) -> u64 {
     fn buffer<T>(v: &Vec<T>) -> usize {
         v.capacity() * size_of::<T>()
     }
+    // Walk each decoded allocation exactly once, before taking the Store lock.
+    // Use the same pool and minimum chunk size as PreparedRecord projection.
+    let charge = |rows: &[Record]| {
+        rows.iter()
+            .map(|row| fields(row.components.iter()))
+            .sum::<usize>()
+    };
+    let rows = &s.entities;
+    let components = if parallel && rows.len() >= 192 && ComputeTaskPool::get().thread_num() > 1 {
+        let pool = ComputeTaskPool::get();
+        let size = rows.len().div_ceil(pool.thread_num()).max(64);
+        rows.par_chunk_map(pool, size, |_, chunk| charge(chunk))
+            .into_iter()
+            .sum::<usize>()
+    } else {
+        charge(rows)
+    };
     (size_of::<SectionAsset>()
         + 2 * size_of::<usize>()
         + s.name.capacity()
         + buffer(&s.asset_summary)
-        + buffer(&s.entities)
-        + s.entities
-            .iter()
-            .map(|row| fields(row.components.iter()))
-            .sum::<usize>()) as u64
+        + buffer(rows)
+        + components) as u64
 }
 
 use crate::fileloader::{
@@ -1260,6 +1283,32 @@ mod tests {
                 data: vec![fill; 4 * 4 * 4],
             }],
         }
+    }
+
+    #[test]
+    fn cell_capacity_counts_every_nested_allocation_including_the_tail() {
+        use crate::fileloader::ecs_asset::Record;
+        let mut cell = SectionAsset::default();
+        for n in [0, 191, 192, 384, 391] {
+            while cell.entities.len() < n {
+                let i = cell.entities.len() as u32;
+                let mut row = Record::new(i + 1);
+                row.components.insert(
+                    format!("key-{i}"),
+                    serde_json::json!({
+                        "list": [{"label": "x".repeat((i % 97) as usize)}, i, 1.5],
+                    }),
+                );
+                cell.entities.push(row);
+            }
+            assert_eq!(
+                section_capacity(&cell, true),
+                section_capacity(&cell, false)
+            );
+        }
+        let bytes = estimate_section_bytes(&cell);
+        cell.entities.last_mut().unwrap().components.clear();
+        assert!(estimate_section_bytes(&cell) < bytes);
     }
 
     #[test]

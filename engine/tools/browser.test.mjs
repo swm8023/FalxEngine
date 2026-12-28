@@ -1640,11 +1640,42 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
       const report = phase => t.diagnostic(JSON.stringify({
         phase, ms: Math.round(performance.now() - startTime), requests: Object.fromEntries(counts),
       }));
+      // The empty bootstrap World can report settled before the Map has opened.
+      // These four fixtures all require external assets in the startup scene.
+      const settle = () => page.waitForSelector(
+        '#viewport[data-pso-warm="true"][data-assets-settled="true"][data-pending-assets="0"][data-shader-state="ready"]',
+        { timeout: 120000 },
+      );
+      const openScene = async navigate => {
+        await Promise.all([
+          page.waitForResponse(r => new URL(r.url()).pathname.endsWith(".fcook") && r.ok(), { timeout: 120000 }),
+          navigate(),
+        ]);
+        await page.waitForSelector(example === "world-streaming-demo"
+          ? '.tree-row[data-loaded="true"]' : '.tree-row[data-id]', { timeout: 120000 });
+        await settle();
+      };
       try {
-        await page.goto(server.base);
-        await page.waitForSelector('#viewport[data-assets-settled="true"]', { timeout: 120000 });
+        await openScene(() => page.goto(server.base));
         report("edit");
         assert.equal(counts.get("/api/gameplay/build/200"), undefined);
+        if (example === "small-scene") {
+          const select = () => page.locator('.tree-row[data-id="7"]').click();
+          await select();
+          const x = page.locator("#px");
+          assert.equal(+await x.inputValue(), 0);
+          await x.fill("2");
+          await x.press("Tab");
+          const saved = page.waitForResponse(r => r.request().method() === "PUT" &&
+            new URL(r.url()).pathname === "/api/project/files");
+          await page.locator("#save-project").click();
+          assert.ok((await saved).ok());
+          await page.waitForFunction(() => document.querySelector("#saved-state")?.textContent === "已保存");
+          await openScene(() => page.reload());
+          await select();
+          assert.equal(+await x.inputValue(), 2);
+          assert.equal(counts.get("/api/gameplay/build/200"), undefined);
+        }
         await page.locator('[data-dock="console"]').click();
         const [build] = await Promise.all([
           page.waitForResponse(r => new URL(r.url()).pathname === "/api/gameplay/build", { timeout: 180000 }),
@@ -1652,7 +1683,7 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
         ]);
         if (!build.ok()) assert.fail("Gameplay build " + build.status() + ": " + (await build.text()).slice(-2000));
         await page.waitForSelector('#vt-play-status[data-status="playing"]', { timeout: 180000 });
-        await page.waitForSelector('#viewport[data-assets-settled="true"]', { timeout: 90000 });
+        await settle();
         report("play");
         assert.ok(counts.get("/api/gameplay/build/200"));
         if (example === "starfall") {
@@ -1682,6 +1713,7 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
         }
         await page.keyboard.press("Shift+Escape");
         await page.waitForSelector('#viewport[data-play-status="editing"]');
+        await settle();
         assert.deepEqual(errors, []);
       } finally {
         report("end");

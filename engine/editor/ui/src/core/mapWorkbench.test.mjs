@@ -122,6 +122,8 @@ test("real Map session, cold focus, Play, pause and edit restoration", {
     await assertDraw(lod,5-lod);
   }
   await filter.selectOption("all");
+  const tierFlags = lod => page.locator('[data-tier="'+lod+'"] .mesh-flags');
+  await tierFlags(0).getByText("当前",{exact:true}).waitFor();
   assert.equal(await revision(),original);
   assert.deepEqual(requests,[]);
   const override = slot => page.locator('[data-override="'+slot+'"][data-slot="main"]');
@@ -150,9 +152,25 @@ test("real Map session, cold focus, Play, pause and edit restoration", {
     await sleep(400);
   }
   await committed(readOnly ? 4 : 7);
+  await tierFlags(1).getByText("当前",{exact:true}).waitFor();
+  await tierFlags(1).getByText("目标",{exact:true}).waitFor();
   assert.equal(await mesh.getAttribute("data-mesh"),logical);
   console.log({logical, revision:original, binding:await binding.innerText()});
   assert.equal(await revision(),original);
+  // Send a real transform through the JS bridge, both in the Play snapshot
+  // and in the later PUT. This row has no HLOD membership.
+  const moved = page.locator("#map-translation-x");
+  const waitForX = x => page.waitForFunction(expected =>
+    document.getElementById("map-translation-x")?.valueAsNumber === expected, x, {timeout:12000});
+  if (!readOnly) {
+    await row(9).dblclick();
+    await waitForX(18);
+    await moved.fill("6400");
+    await moved.press("Enter");
+    await waitForX(6400);
+    await row(12).click();
+    await assertDraw(1,7);
+  }
   await page.click("#vt-play");
   await page.locator("#vt-pause:enabled").waitFor({timeout:150000});
   await page.click("#vt-pause");
@@ -163,6 +181,11 @@ test("real Map session, cold focus, Play, pause and edit restoration", {
   await page.click("#vt-stop");
   await page.locator('.tree-row.selected[data-id="12"][data-loaded="true"]').waitFor();
   if (!readOnly) {
+    await assertDraw(1,7);
+    assert.equal(await revision(),original);
+    await row(9).click();
+    await waitForX(6400);
+    await row(12).click();
     await assertDraw(1,7);
     const saved = page.waitForResponse(r=>r.request().method()==="PUT" && r.url().endsWith("/api/project/map"),{timeout:9000});
     await page.keyboard.press("Control+s");
@@ -195,5 +218,12 @@ test("real Map session, cold focus, Play, pause and edit restoration", {
     await page.locator('.editor-tab.active[data-tab="material:'+material(7)+'"]').waitFor({timeout:8000});
   }
   assert.equal(await revision(),afterSave);
+  if (!readOnly) {
+    await page.locator('[data-tab="scene"]').click();
+    await page.locator('.tree-row[data-id="9"][data-loaded="false"]').waitFor();
+    await row(9).dblclick();
+    await waitForX(6400);
+    console.log({native, restoredX:await moved.inputValue()});
+  }
   assert.deepEqual(errors,[]);
 });

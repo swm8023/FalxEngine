@@ -176,11 +176,13 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 
 ## 网格档位与材质槽
 
-`MeshRenderer` 保存基础网格、后续档位的 `lod_meshes` 和 `material_overrides`。单档模型不要求额外的 LOD 组件。LOD 决定当前目标档，几何文件描述绘制段及各段使用的稳定 `slot_id`。同一网格可以使用多个材质，多个绘制段也可以共享一个槽。
+[MeshDefinition](../../../engine/runtime/scene/components/mesh_definition.rs)保存逻辑模型 UID、局部包围盒、稳定材质槽、各档几何和默认 LOD 参数。每档的 `ranges` 按绘制次序列出槽 ID，允许重复、重排和省略。原有 `mesh`、`lod_meshes` 和位置材质数组可由兼容路径解析。换档只改变目标和已提交资源，逻辑模型 UID 保持不变。
 
 例如 LOD0 有 Body、Weapon 两个槽，LOD1 的绘制段顺序相反。为 Weapon 配置一次材质即可跨档复用。若只有 LOD1 需要低成本的身体材质，给 Body 增加 `lod = 1` 的覆盖。目标几何没有的槽不会产生读取，清除例外后恢复继承。
 
-[槽位解析](../../../engine/runtime/fileloader/cooked.rs)按玩法覆盖、组件覆盖、旧版位置数组、网格默认材质的顺序取值。在同一层内优先查询指定档位的覆盖。旧数组中的空位仍保留原索引。网格成品用版本 5 保存槽位，旧模型按兼容路径读取。
+[槽位解析](../../../engine/runtime/scene/components/mesh_definition.rs)逐绘制段查找玩法覆盖、实例覆盖、旧版位置值、模型单档例外和共享默认值。玩法与实例各自优先匹配具体档位。没有材质时走回退。旧数组中的空位仍保留原索引。模型描述随地图文件中的局部表到达，目标档不使用的槽无需申请贴图。
+
+[分区地图检查器](../../../engine/editor/ui/src/panels/inspector/MeshRendererInspector.tsx)在共享区按稳定槽列出材质。下方选择全部或单档查看阈值、几何、绘制段、有效材质和来源。目标、预取、当前档和已绑定几何分别展示。切换查看范围只改变界面。显式预览才打开资产，编辑实例覆盖、恢复继承与撤销通过地图事务提交。
 
 [渲染准备](../../../engine/runtime/scene/streaming/lod_cut.rs)先读所选几何，再解析实际命中的材质。需要的贴图来自已解析材质的纹理绑定。材质继承关系用于构建，父材质 UID 不会作为贴图下载。切档时保留上一份可用的绑定，目标几何、材质和纹理满足各自阶段后再提交。只做 CPU 骨骼采样不触发这条绘制链。
 

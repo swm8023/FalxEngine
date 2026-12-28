@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import type { MapClient } from "@/core/mapClient";
@@ -76,20 +76,32 @@ export function MeshRendererInspector({ maps, view, disabled }: {
 }) {
   const [filter,setFilter] = useState("all");
   const play = useEditorStore(s => s.playStatus !== "editing");
+  // Only use names already in the editor's catalog. Inspecting a tier must
+  // never fetch its asset document or create another streaming consumer.
+  const assets = useEditorStore(s => s.snapshot.assets);
+  const paths = useMemo(() => new Map(assets.map(a => [a.uid, a.packagePath])), [assets]);
+  function ref(uid: string | null, empty = "引擎回退") {
+    if (!uid) return <span className="mesh-empty">{empty}</span>;
+    const path = paths.get(uid);
+    return <span className="mesh-ref" title={path ? path + "\n" + uid : uid}>
+      {path && <span className="mesh-path">{path}</span>}
+      <code>{uid}</code>
+    </span>;
+  }
   const {model,tiers} = view;
   const percent = (value: number) => Number((value * 100).toFixed(2)) + "%";
   const unit = model.lod.metric.toLowerCase().includes("screen") ? "" : " m";
   return <section className="mesh-inspector" data-component-key="falx.mesh_renderer">
     <div className="mesh-block">
       <strong>MeshRenderer · 逻辑 Mesh</strong>
-      <code data-mesh={model.uid}>{model.uid}</code>
+      <div data-mesh={model.uid}>{ref(model.uid)}</div>
       <div>{model.lod.metric} · 默认范围 {model.lod.lod_range ?? "不限"} · 入口 {lodLabel(model.lod.entry_lod)}</div>
       <div>生效范围 {view.range == null ? "不限" : view.range+" m"} · 距离倍率 ×{view.multiplier ?? 1}</div>
       <div>滞回 {percent(model.lod.hysteresis_ratio)} · 预取余量 {percent(model.lod.preload_margin_ratio)}</div>
       <strong>共享材质槽</strong>
       {model.slots.map(s=><div key={s.id} className="mesh-slot">
         <b>{s.display_name || "槽"} · {s.id}</b>
-        <div>模型默认</div><code>{s.default_material ?? "引擎回退"}</code>
+        <div>模型默认</div>{ref(s.default_material)}
         <Override maps={maps} slot={s.id} view={view} disabled={disabled}/>
       </div>)}
     </div>
@@ -100,8 +112,8 @@ export function MeshRendererInspector({ maps, view, disabled }: {
         <span>目标 {lodLabel(view.target_lod)}</span>
         <span>预取 {lodLabel(view.prefetch_lod)}</span>
       </div>
-      <code>{view.bound_geometry ?? "暂无 Geometry"}</code>
-      {view.bound_materials?.map((m,i)=><code key={i}>段 {i} · {m ?? "引擎回退"}</code>)}
+      {ref(view.bound_geometry, "暂无几何")}
+      {view.bound_materials?.map((m,i)=><div key={i}>段 {i} · 材质{ref(m)}</div>)}
     </div>
     <div className="mesh-line">
       <strong>逐档解析</strong>
@@ -116,13 +128,21 @@ export function MeshRendererInspector({ maps, view, disabled }: {
           <strong>LOD{t.lod} · 阈值 {t.threshold == null ? "—" : t.threshold + unit}</strong>
           <button className="btn xs" disabled={play} onClick={()=>openAsset(t.geometry)}>预览几何</button>
         </div>
-        <code>{t.geometry}</code>
+        <div className="mesh-line">
+          <span>几何</span>
+          <span className="mesh-flags">
+            {t.lod === view.active_lod && <span className="mesh-active">当前</span>}
+            {t.lod === view.target_lod && <span>目标</span>}
+            {t.lod === view.prefetch_lod && <span>预取</span>}
+          </span>
+        </div>
+        {ref(t.geometry)}
         <span>模型阈值 {model.lod.thresholds[t.lod] == null || model.lod.thresholds[t.lod] > 1e30 ? "—" : model.lod.thresholds[t.lod]+unit}</span>
         {usedSlots(t).map(({slot,draws})=>{
           const source = model.levels[t.lod]?.exceptions?.find(s=>s.id===slot);
           return <div className="mesh-slot" key={slot}>
             <b>槽 {slot}</b>
-            {source && <div>模型单档默认 <code>{source.default_material ?? "引擎回退"}</code></div>}
+            {source && <div>模型单档默认{ref(source.default_material)}</div>}
             {draws.map(i=>{
               const range = t.ranges[i];
               return <div key={i} data-source={range.source} data-material={range.material ?? ""}>
@@ -131,7 +151,7 @@ export function MeshRendererInspector({ maps, view, disabled }: {
                   {range.material && <button className="btn xs ghost" disabled={disabled}
                     onClick={()=>openAsset(range.material!)}>编辑材质资产</button>}
                 </div>
-                <code>{range.material ?? "引擎回退"}</code>
+                {ref(range.material)}
               </div>;
             })}
             <Override maps={maps} slot={slot} lod={t.lod} view={view} disabled={disabled}/>
