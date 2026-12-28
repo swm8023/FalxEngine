@@ -28,6 +28,28 @@ export interface MaterialOverride {
   material: string;
 }
 export type LodMeshRef = string | { mesh: string; materials: Array<string | null> };
+export interface MeshSlot { id: string; display_name: string; default_material: string | null }
+export interface MeshProjection {
+  model: {
+    uid: string;
+    slots: MeshSlot[];
+    levels: { geometry: string; ranges: string[]; exceptions?: MeshSlot[] }[];
+    lod: { metric: string; thresholds: number[]; lod_range: number | null; entry_lod: number; hysteresis_ratio: number; preload_margin_ratio: number };
+  };
+  component: MeshRendererData;
+  tiers: {
+    lod: number; geometry: string; threshold: number | null;
+    ranges: { slot: string; material: string | null; source: string }[];
+  }[];
+  target_lod: number | null;
+  active_lod: number | null;
+  prefetch_lod: number | null;
+  range: number | null;
+  multiplier: number | null;
+  bound_geometry: string | null;
+  bound_materials: (string | null)[] | null;
+  visible: boolean;
+}
 export interface MeshRendererData {
   mesh: string;
   lod_meshes?: LodMeshRef[];

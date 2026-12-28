@@ -193,7 +193,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     set((s) => {
       const entityExists =
         s.selectedEntityId !== null &&
-        (snapshot.scene?.entities || []).some((e) => e.id === s.selectedEntityId);
+        (!!bridge.maps || (snapshot.scene?.entities || []).some((e) => e.id === s.selectedEntityId));
       const assetExists =
         s.selectedAssetUid !== null &&
         snapshot.assets.some((a) => a.uid === s.selectedAssetUid);
@@ -326,7 +326,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }
   },
 
-  selectEntity: (id) => set({ selectedEntityId: id, selectedAssetUid: null }),
+  selectEntity: (id) => {
+    get().bridge?.maps?.select(id === null ? "" : String(id));
+    set({ selectedEntityId: id, selectedAssetUid: null });
+  },
   selectAsset: (uid) => set({ selectedAssetUid: uid, selectedEntityId: null }),
 
   openAssetTab: async (asset) => {
@@ -335,7 +338,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const request = ++openRequest;
     if (useStreamProgressStore.getState().phases.switch?.status === "active") markPhase("switch", "stopped");
     if (asset.kind === "Scene") markPhase("switch", "active", asset.packagePath);
-    if (bridge.readAssetDocument && !asset.builtin) {
+    if (bridge.readAssetDocument && !asset.builtin && !(bridge.maps && asset.kind === "Scene")) {
       try {
         await bridge.readAssetDocument(asset.uid);
         if (request !== openRequest || bridge !== get().bridge) return;
@@ -365,7 +368,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }
     if (asset.kind === "Scene") {
       try {
-        bridge.switchScene(asset.uid);
+        await bridge.switchScene(asset.uid);
         markPhase("switch", "done", asset.packagePath);
         markPhase("frame", "active");
         get().activateTab("scene");

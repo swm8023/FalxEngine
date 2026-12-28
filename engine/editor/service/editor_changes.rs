@@ -195,6 +195,9 @@ impl EditorChanges {
     pub fn undo_len(&self) -> usize {
         self.undo.len()
     }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
     pub fn dirty(&self) -> bool {
         !self.dirty.is_empty()
     }

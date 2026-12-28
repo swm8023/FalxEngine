@@ -160,3 +160,33 @@ cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor -p fa
 | 瞬移 | 116 | 2.356 | 4.046 | 29.635 | 37.914 |
 
 本表是单次虚拟文件路线的 ECS 耗时，关闭绘制和渲染提取。实际文件联测覆盖上述小型工程与包。百万城市的真实文件、多轮内存、硬件呈现及真实项目留给 H。G 接入层级树和检查器后再联合验证页面、权限和网络请求。
+
+### Task 5: 核对 G 与 H 的交付
+
+**Files:**
+- Test/Verify: `cargo check --workspace --all-targets --release --locked --quiet`
+- Test/Verify: `npm run editor:typecheck`
+
+**Acceptance:** 四个提交均基于 `4412723`。区分 UI、服务、模拟和硬件的证据，保留联合复现入口。
+
+- [x] 核对 G 的 `0c0b6ff`、`2323804` 和 H 的 `8928293`、`2e6d0b0`。两个工作树干净，37 个文件没有交集，合并后检查通过。
+- [x] 运行工作区 all-targets 检查、TypeScript 和前端测试。48 项通过，1 项实连单独运行。用 H 的原始 CLI 与默认 JS 数字编码对照，确认 small-scene、world-streaming-demo 均出现 Play 500 和保存 409。此处只记录失败，下一步修复后再验收。
+
+- [x] 基线检查通过后执行 git-workflow checkpoint，保留两个专项的历史。
+
+### Task 6: 浏览器保存与文件安装
+
+**Files:**
+- Modify: `engine/editor/service/editor_changes.rs`
+- Modify: `engine/tools/cli/project_server/map_cache/save.rs`
+- Modify: `engine/tools/web-compression.test.mjs`
+- Modify: `engine/runtime/scene/assets.rs`
+- Test/Verify: `node --test --test-name-pattern "isolates Play" engine/tools/web-compression.test.mjs`
+- Test/Verify: `cargo test --workspace --release --locked --no-fail-fast -- --test-threads=1`
+
+**Acceptance:** 浏览器编码后保存、重试和 Play 通过，真实冲突仍被拒绝。文件持有量计费保持一致，按同一条路线对照安装和整帧开销。
+
+- [ ] 修复数值表示差异，检查回执、一致性与冲突。
+- [ ] 复测文件安装和漫游，分别报告虚拟与磁盘结果。
+- [ ] 联合验证两端新界面与服务，列明未测项，按实测结论同步七篇 wiki 并核对验收。
+- [ ] 验证通过后执行 git-workflow checkpoint，核对提交和远端版本。

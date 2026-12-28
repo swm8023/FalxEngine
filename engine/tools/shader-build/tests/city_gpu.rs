@@ -8,6 +8,8 @@
 
 #[path = "../../../runtime/tests/city_roam/city.rs"]
 mod city;
+#[path = "../../../runtime/tests/city_roam/files.rs"]
+mod files;
 
 use falx_runtime::{
     foundation::tasks::block_on,
@@ -186,17 +188,24 @@ fn verify_images(
 #[test]
 #[ignore = "requires a Windows Vulkan adapter and compiles built-in shaders"]
 fn city_gpu() {
-    render_route(false);
+    render_route(false, false);
 }
 
 #[test]
 #[ignore = "Windows Vulkan million-building city, two HLOD layers and moving vehicles"]
 fn city_hlod_gpu() {
-    render_route(true);
+    render_route(true, false);
 }
 
-fn render_route(dense: bool) {
+#[test]
+#[ignore = "requires city_cook and a Windows Vulkan adapter"]
+fn city_hlod_files_gpu() {
+    render_route(true, true);
+}
+
+fn render_route(dense: bool, disk: bool) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut reader = disk.then(|| files::Files::new(&root));
     let requests: Vec<_> = [
         "engine/surface/lit.shader.toml",
         "engine/surface/unlit.shader.toml",
@@ -231,7 +240,7 @@ fn render_route(dense: bool) {
     let mut renderer = PbrRenderer::default();
     let mut audit = dense.then(city::metro::Audit::default);
     let (mut app, steps) = if dense {
-        (city::metro::start(), city::metro::route())
+        (city::metro::start_with_files(disk), city::metro::route())
     } else {
         (city::start(), city::route())
     };
@@ -333,7 +342,10 @@ fn render_route(dense: bool) {
             }
         }
         for (id, kind) in pending {
-            let asset = city::read(id);
+            let asset = match &mut reader {
+                Some(reader) => reader.load(id, kind),
+                None => city::read(id),
+            };
             assert_eq!(asset.kind(), kind);
             files.push((id, asset));
         }
@@ -344,7 +356,13 @@ fn render_route(dense: bool) {
             if !dense {
                 city::assert_settled(&app, step.phase, step.point);
             }
-            assert!(files.is_empty());
+            // The v6 proxy Cells have a 4096 m load radius. The entire skyline
+            // is drawn before this background prefetch has drained at frame 24.
+            if disk && step.phase == "skyline" {
+                println!("skyline: pending files={}", files.len());
+            } else {
+                assert!(files.is_empty(), "pending files at {}", step.phase);
+            }
             assert!(counts.draw_calls > 0 && counts.triangles > 0);
             println!(
                 "{}: draws={} triangles={} timed_passes={}/{}",
@@ -372,6 +390,9 @@ fn render_route(dense: bool) {
     }
     if let Some(audit) = audit {
         audit.report();
+    }
+    if let Some(reader) = reader {
+        reader.report();
     }
     report_costs(&costs);
     verify_images(captures, &mut device, &mut renderer, shaders, dense);

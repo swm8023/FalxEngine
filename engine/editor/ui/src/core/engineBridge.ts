@@ -37,6 +37,7 @@ export interface ExportBuildOptions {
 }
 
 export interface EngineBridge {
+  readonly maps?: import("./mapClient").MapClient;
   readonly mode: "wasm" | "mock" | "native";
   readonly backendLabel: string;
   readonly storageLabel: string;
@@ -66,7 +67,7 @@ export interface EngineBridge {
   // Undo / Redo & Scenes
   undo(): void;
   redo(): void;
-  switchScene(sceneUid: string): void;
+  switchScene(sceneUid: string): void | Promise<void>;
   editComponentField(
     id: number,
     key: string,

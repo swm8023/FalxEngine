@@ -151,6 +151,14 @@ impl MapSession {
             self.queue.clear();
         }
     }
+    // Inspect only the validated directory, before mounting a source-backed
+    // single-unit project in the compatibility editor.
+    pub fn single_unit_pending(&self) -> bool {
+        self.directories.is_empty() && self.pending.values().any(|p| {
+            matches!(&p.read, Read::Persistent(dir) if dir.entry.manifest.sections.is_empty()
+                && dir.entry.manifest.groups.is_empty() && dir.entry.manifest.data_layers.is_empty())
+        })
+    }
     pub fn pending(&self, ticket: u32) -> bool {
         self.pending.contains_key(&ticket)
     }

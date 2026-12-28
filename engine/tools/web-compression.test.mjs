@@ -6,9 +6,11 @@ import { precompressWeb } from "./precompress-web.mjs";
 import { buildCli, start } from "./test-cli.mjs";
 import { validateWebCompression } from "./zip-test-utils.mjs";
 
+const verification = "build/verification/ecs-v2-h-validation";
+
 test("project bootstrap negotiates compression and keeps external edits and rescans fresh", async t => {
-  await mkdir("build/verification", { recursive: true });
-  const root = await mkdtemp("build/verification/bootstrap-");
+  await mkdir(verification, { recursive: true });
+  const root = await mkdtemp(join(verification, "bootstrap-"));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const project = join(root, "project"), web = join(root, "web");
   await mkdir(web);
@@ -87,8 +89,8 @@ test("project bootstrap negotiates compression and keeps external edits and resc
 });
 
 test("Web compression reuses unchanged bytes, repairs corruption and skips packaged data", async t => {
-  await mkdir("build/verification", { recursive: true });
-  const root = await mkdtemp("build/verification/compression-");
+  await mkdir(verification, { recursive: true });
+  const root = await mkdtemp(join(verification, "compression-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const out = join(root, "web"), cache = join(root, "cache");
   await mkdir(join(out, "ui-assets"), { recursive: true });
@@ -118,4 +120,148 @@ test("Web compression reuses unchanged bytes, repairs corruption and skips packa
   await utimes(wasm, 0, 0);
   assert.deepEqual(await precompressWeb(out, cache), { files: 5, hits: 8 });
   await check();
+});
+
+// Exercise the deployed HTTP protocol without going through the editor panels.
+for (const [example, scene, id, translation, scale] of [
+  ["small-scene", "main", 7, [0, 0.5, 0], [1, 1, 1]],
+  ["world-streaming-demo", "world", 9, [18, 4, -18], [3, 3, 3]],
+]) {
+  test(example + " isolates Play, retries a lost save reply and reopens v6 files", async t => {
+    await mkdir(verification, { recursive: true });
+    const root = await mkdtemp(join(verification, "map-"));
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+    const project = join(root, "project"), web = join(root, "web");
+    await mkdir(web);
+    await cp(join("examples", example), project, { recursive: true, filter: p => basename(p) !== ".falx" });
+    const source = join(project, "assets/scenes", scene + ".scene.toml");
+    const launch = () => start(buildCli(), ["serve", "--directory", web, "--project", project, "--host", "127.0.0.1", "--port", "0"]);
+    let server = await launch();
+    try {
+      const bootstrap = async () => (await fetch(server.base + "/api/project/bootstrap")).json();
+      const initial = await bootstrap();
+      const base = { project_id: initial.project_id, revision: initial.revision, map: initial.entry_scene, platform: "web", purpose: "edit" };
+      const request = async (body, method = "POST", expected = 200) => {
+        // Preserve the Rust bridge's float representation. Opt into the JS
+        // decode/re-encode path to reproduce integer-valued pose conflicts.
+        const wire = JSON.stringify(body, (key, value) => {
+          if (!process.env.FALX_CITY_JS_ROUNDTRIP && ["translation", "rotation", "scale"].includes(key)) {
+            return value.map(n => Number.isInteger(n) ? JSON.rawJSON(n.toFixed(1)) : n);
+          }
+          return value;
+        });
+        const res = await fetch(server.base + "/api/project/map", {
+          method, body: wire, headers: { Origin: server.base, "Content-Type": "application/json" },
+        });
+        const text = await res.text();
+        assert.equal(res.status, expected, text);
+        if (expected === 200) return JSON.parse(text);
+      };
+      const object = async (receipt, uid) => {
+        const url = server.base + "/api/project/map/" + receipt.version + "/" + uid;
+        const res = await fetch(url);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("cache-control"), "no-store");
+        const bytes = Buffer.from(await res.arrayBuffer());
+        assert.ok(bytes.length > 16);
+        const etag = res.headers.get("etag");
+        assert.ok(etag);
+        assert.equal((await fetch(url, { headers: { "If-None-Match": etag } })).status, 304);
+        return bytes;
+      };
+      const cold = await request(base);
+      assert.equal(cold.hit, false);
+      assert.ok(cold.encoded >= (example === "small-scene" ? 1 : 2));
+      const original = await object(cold, cold.entry);
+      const warm = await request(base);
+      assert.deepEqual([warm.version, warm.hit, warm.encoded, warm.written], [cold.version, true, 0, []]);
+      const pose = translation => ({ "falx.transform": { version: 1, translation, rotation: [0, 0, 0], scale } });
+      const patches = [{ path: [id], change: 1, before: pose(translation), after: pose([6400, ...translation.slice(1)]) }];
+      const previous = await readFile(source);
+      if (process.env.FALX_CITY_JS_ROUNDTRIP === "save") {
+        const result = await request({ ...base, patches }, "PUT");
+        assert.ok(result.published, result.build_error);
+        return;
+      }
+      const play = await request({ ...base, purpose: "play", patches });
+      assert.notEqual(play.version, cold.version);
+      await object(play, play.entry);
+      assert.deepEqual(await readFile(source), previous);
+      assert.equal((await request(base)).version, cold.version);
+      const save = () => request({ ...base, patches }, "PUT");
+      const saved = await save();
+      assert.ok(saved.published, saved.build_error);
+      assert.deepEqual(await save(), saved);
+      assert.notEqual(saved.revision, initial.revision);
+      assert.match(await readFile(source, "utf8"), /6400/);
+      const cell = saved.published.cells[id];
+      assert.ok(cell);
+      const bytes = await object(saved.published, cell);
+      assert.deepEqual(await object(cold, cold.entry), original);
+      await request(base, "POST", 409);
+      server.process.kill();
+      server = await launch();
+      const reopened = await bootstrap();
+      const next = await request({ ...base, revision: reopened.revision });
+      assert.equal(next.entry_hash, saved.published.entry_hash);
+      assert.deepEqual(await object(next, cell), bytes);
+      const replay = await request({ ...base, revision: reopened.revision, purpose: "play" });
+      await object(replay, replay.entry);
+      await object(replay, cell);
+      t.diagnostic(example + " encoded=" + cold.encoded + " entry=" + original.length + " savedCell=" + bytes.length + " reopenHit=" + next.hit);
+    } finally {
+      server.process.kill();
+    }
+  });
+}
+
+// This test consumes only an isolated copy. Never launch a server on an external project.
+test("local four-map project publishes independent Play versions on each target", {
+  skip: !process.env.FALX_CITY_STARFALL,
+}, async t => {
+  const project = join(verification, "starfall");
+  const web = join(verification, "web");
+  await mkdir(web, { recursive: true });
+  const server = await start(buildCli(), [
+    "serve", "--directory", web, "--project", project, "--host", "127.0.0.1", "--port", "0", "--read-only",
+  ]);
+  try {
+    const get = async path => (await fetch(server.base + "/api/project/" + path)).json();
+    const info = await get("bootstrap");
+    const index = await get("gameplay");
+    assert.equal(info.read_only, true);
+    assert.equal(info.revision, index.revision);
+    assert.equal(info.entry_scene, info.editor_startup_scene);
+    assert.ok(!info.files && !info.registry && !index.files);
+    const ids = new Map(Object.entries(index.scenes).map(([path, uid]) => [basename(path).split(".")[0], uid]));
+    assert.equal(ids.get("front"), info.entry_scene);
+    const versions = new Set();
+    for (const platform of ["web", "pc", "android"]) {
+      for (const name of ["front", "daybreak", "cinder", "eclipse", "front"]) {
+        const start = performance.now();
+        const map = ids.get(name);
+        assert.ok(map);
+        const body = { project_id: info.project_id, revision: index.revision, map, platform, purpose: "play" };
+        const reply = await fetch(server.base + "/api/project/map", {
+          method: "POST", body: JSON.stringify(body), headers: { Origin: server.base, "Content-Type": "application/json" },
+        });
+        const payload = await reply.text();
+        assert.equal(reply.status, 200, name + " " + payload);
+        const receipt = JSON.parse(payload);
+        assert.equal(receipt.hit, versions.has(receipt.version));
+        versions.add(receipt.version);
+        const entry = await fetch(server.base + "/api/project/map/" + receipt.version + "/" + receipt.entry);
+        assert.equal(entry.status, 200);
+        assert.equal(entry.headers.get("cache-control"), "no-store");
+        const length = (await entry.arrayBuffer()).byteLength;
+        assert.ok(length > 16);
+        t.diagnostic([platform, name, "hit=" + receipt.hit, "cells=" + receipt.encoded, "bytes=" + length,
+          "ms=" + (performance.now() - start).toFixed(2)].join(" "));
+      }
+    }
+    assert.equal(versions.size, 12);
+    assert.equal((await get("bootstrap")).revision, index.revision);
+  } finally {
+    server.process.kill();
+  }
 });

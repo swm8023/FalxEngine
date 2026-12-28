@@ -2420,6 +2420,7 @@ struct Maps {
     edit: MapSession,
     play: Option<MapSession>,
     changes: Option<EditorChanges>,
+    compatibility: bool,
     read_only: bool,
     default_font: Option<AssetUid>,
 }
@@ -2480,6 +2481,9 @@ struct MapBootstrap {
     editor_startup_scene: AssetUid,
     read_only: bool,
     default_font: Option<AssetUid>,
+    settings: Option<BootstrapPayload>,
+    #[serde(default)]
+    compatibility: bool,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -2512,12 +2516,34 @@ pub fn editor_map_open() -> i32 {
                 old.edit.stop(&mut s.app);
             });
         }
+        let mut default_font = info.default_font;
+        if let Some(payload) = info.settings {
+            let files = authoring_files(payload.files, payload.behavior_schemas)?;
+            let project = DirectoryProject::from_bootstrap(payload.registry, files)?;
+            default_font = project.manifest.default_font;
+            runtime::set_lighting_path(project.settings.lighting_path);
+            let mut editor = Editor::new(project);
+            editor.acknowledge_save();
+            runtime::with(|s| {
+                for pipeline in s.app.pipelines.values_mut() {
+                    pipeline.shadow_map_size = editor.project.settings.shadow_map_size;
+                }
+            });
+            EDITOR.with(|e| *e.borrow_mut() = editor);
+            LOADED_ASSET_KEYS.with(|k| k.borrow_mut().clear());
+            TEXTURE_VARIANTS.with(|v| v.borrow_mut().clear());
+            PENDING_REMOTE_DEPS.with(|p| p.borrow_mut().clear());
+        }
+        FREE_VIEW.set(None);
+        projection::clear();
+        EDITOR.with(|e| e.borrow_mut().project.active_scene = info.editor_startup_scene);
         *slot = Some(Maps {
             edit,
             play: None,
             changes: None,
+            compatibility: info.compatibility,
             read_only: info.read_only,
-            default_font: info.default_font,
+            default_font,
         });
         Ok(())
     }))
@@ -2527,6 +2553,12 @@ pub fn editor_map_open() -> i32 {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum MapOperation {
     Next,
+    Status,
+    Component {
+        path: Vec<u32>,
+        key: String,
+        value: Value,
+    },
     Edit {
         patch: Patch,
         commit: bool,
@@ -2549,7 +2581,9 @@ enum MapOperation {
     Cancel,
     Save,
     Saved {
-        reply: SaveReply,
+        // Internally tagged enums buffer object keys as strings. Let the
+        // JSON deserializer convert published.cells keys back to u32.
+        reply: Value,
     },
     Rejected {
         ticket: String,
@@ -2581,6 +2615,18 @@ pub fn editor_map_command() -> i32 {
         let world = streaming_world(app);
         let op: MapOperation = serde_json::from_slice(&input).map_err(|e| Error(e.to_string()))?;
         match op {
+            MapOperation::Status => {
+                let tx = m.changes.as_ref().ok_or_else(|| Error("Map is not ready".into()))?;
+                return Ok(json!({"dirty":tx.dirty(),"revision":tx.base().revision,
+                    "map":tx.base().map,"undo":tx.undo_len()>0,"redo":tx.can_redo(),
+                    "play":m.play.is_some(),"awaiting":tx.pending_returns()}));
+            }
+            MapOperation::Component { path, key, value } => {
+                m.tx()?.component(app, path, &key, true, |field| {
+                    *field = Some(value);
+                    Ok(())
+                })?;
+            }
             MapOperation::Next => {
                 let fetch = m.play.as_mut().unwrap_or(&mut m.edit).next_fetch();
                 return Ok(json!(fetch));
@@ -2605,6 +2651,7 @@ pub fn editor_map_command() -> i32 {
                 );
             }
             MapOperation::Saved { reply } => {
+                let reply: SaveReply = serde_json::from_value(reply).map_err(|e| Error(e.to_string()))?;
                 if let Some(p) = &reply.published {
                     let tx = m.tx()?;
                     ensure(tx.matches_save(&reply), "stale publication")?;
@@ -2627,6 +2674,15 @@ pub fn editor_map_command() -> i32 {
                 return Ok(json!({"version":version, "path":path, "method":"GET"}));
             }
             MapOperation::Hierarchy { since, subscribe } => {
+                if !subscribe {
+                    app.dispatch(PollHierarchy {
+                        world: since.map_or(world, |c| WorldId(c.world)),
+                        version: String::new(),
+                        since: None,
+                        subscribe: false,
+                    })?;
+                    return Ok(Value::Null);
+                }
                 let map = app
                     .worlds
                     .get(&world)
@@ -2666,7 +2722,8 @@ pub fn editor_map_command() -> i32 {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_map_reply(ticket: u32, status: u16) -> i32 {
     let bytes = runtime::take_input();
-    map_json(|m, s| {
+    let mut legacy = false;
+    let code = map_json(|m, s| {
         let playing = m.play.as_ref().is_some_and(|p| p.pending(ticket));
         let run = if playing {
             m.play.as_mut().unwrap()
@@ -2692,6 +2749,10 @@ pub fn editor_map_reply(ticket: u32, status: u16) -> i32 {
             }
             return Err(e);
         }
+        if !playing && m.compatibility && run.single_unit_pending() {
+            legacy = true;
+            return Ok(json!({"legacy":true}));
+        }
         if let Some(reply) = run.take_publication() {
             m.changes
                 .as_mut()
@@ -2707,12 +2768,20 @@ pub fn editor_map_reply(ticket: u32, status: u16) -> i32 {
                     run.base().clone(),
                     m.read_only,
                 )?);
+                EDITOR.with(|e| {
+                    let ed = e.borrow();
+                    s.app.set_post_process(WORLD_MAIN, ed.project.settings.post_process, ed.post_process_bypass)
+                })?;
             }
             s.status = 2;
             s.error.clear();
         }
         Ok(json!({"map":root,"version":ready,"play":playing}))
-    })
+    });
+    if legacy {
+        MAPS.with(|m| m.borrow_mut().take());
+    }
+    code
 }
 
 /// The edit tree is fetched only when subscribed. Live Play uses PollHierarchy.
@@ -2727,6 +2796,8 @@ pub fn editor_map_index(map: String, version: String) -> i32 {
         )?;
         let entry = m.edit.entry(uid).ok_or_else(|| Error("map is not open".into()))?;
         let rows = entry.decode_hierarchy(&bytes)?;
-        Ok(json!({"map":uid, "version":version, "rows":rows}))
+        let cells: BTreeMap<_, _> = entry.manifest.sections.iter()
+            .map(|d| (d.section_uid, d.section_id.0)).collect();
+        Ok(json!({"map":uid, "version":version, "rows":rows, "cells":cells}))
     })
 }
