@@ -81,6 +81,20 @@ fn fetch(server: &ProjectServer, v: &serde_json::Value, id: AssetUid) -> Vec<u8>
 }
 
 #[test]
+fn editor_sparse_save_route_requires_a_valid_base() {
+    let dir = super::super::tests::create_temp_project("edit-save");
+    let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
+    let reply = request(&server, "PUT", "/api/project/map", json!({}));
+    assert_eq!(reply.status, 400);
+    let readonly = ProjectServer::open(dir.clone(), dir.clone(), true).unwrap();
+    assert_eq!(
+        request(&readonly, "PUT", "/api/project/map", json!({})).status,
+        403
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn map_versions_isolate_play_incremental_and_repair() {
     let dir = super::super::tests::create_temp_project("map-cache");
     let server = Arc::new(ProjectServer::open(dir.clone(), dir.clone(), false).unwrap());
@@ -286,4 +300,155 @@ fn network_pair(server: &Arc<ProjectServer>, receipt: &serde_json::Value, manife
     let trace = requests.lock().unwrap();
     assert_eq!(trace.len(), 2);
     eprintln!("HTTP reads={trace:?} objects={:?}", entry.hashes);
+}
+
+use falx_editor::service::editor_changes::EditorChanges;
+use falx_runtime::{
+    application::Application,
+    foundation::{Transform, WorldId},
+    scene::{LocalTransform, World, streaming::edit_residency::ResidenceAction},
+};
+
+#[test]
+fn editor_drag_reopen_conflict_and_publish_retry() {
+    let dir = super::super::tests::create_temp_project("editor-transactions");
+    let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
+    let map = server.state.read().unwrap().startup_scene();
+    let path = server
+        .state
+        .read()
+        .unwrap()
+        .registry
+        .get(map)
+        .unwrap()
+        .source_file
+        .clone();
+    let mut doc = Source::<false>(Document::new("scene", map, "Map".into()));
+    doc.next_id = 8;
+    doc.world_partition = Some(WorldPartitionSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    doc.entities = vec![row(1, 1.), row(2, 600.)];
+    server
+        .store
+        .write_file_atomic(&path, &doc.to_toml_bytes().unwrap())
+        .unwrap();
+    assert_eq!(server.api_rescan().status, 200);
+    let read = || SceneToml::parse(&path, &server.store.read_file(&path).unwrap()).unwrap();
+    let original = read();
+    let formal = open(&server, Purpose::Edit, vec![]);
+    let mut app = Application::default();
+    let id = WorldId(1);
+    let mut world = World::new(id);
+    world.set_root_scene_uid(map);
+    // The edit World has only one transform, no copy of the Mesh or distant row.
+    let e = world
+        .ecs
+        .spawn(original.entities[0].require::<LocalTransform>().unwrap())
+        .id();
+    world.source_id_to_entity.insert(1, e);
+    app.worlds.insert(id, world);
+    let base = MapRequest {
+        project_id: crate::native_project::project_id(server.project_root()),
+        revision: server.state.read().unwrap().revision.clone(),
+        map,
+        platform: CookPlatform::Pc,
+        purpose: Purpose::Edit,
+        patches: vec![],
+    };
+    let mut tx = EditorChanges::attach(&app, id, base, false).unwrap();
+    let pos = |x| Transform {
+        translation: [x, 0., 0.],
+        ..Default::default()
+    };
+    let drain = |app: &mut Application| app.worlds.get_mut(&id).unwrap().take_residence_edits();
+    tx.transform(&mut app, vec![1], pos(7.), false).unwrap();
+    tx.cancel(&mut app).unwrap();
+    assert!(!tx.dirty());
+    assert_eq!(drain(&mut app)[1].action, ResidenceAction::Restore);
+    tx.transform(&mut app, vec![1], pos(4.), false).unwrap();
+    tx.transform(&mut app, vec![1], pos(1.), true).unwrap();
+    assert!(!tx.dirty());
+    assert_eq!(drain(&mut app).len(), 2);
+    let cooks = || server.maps.calls.load(std::sync::atomic::Ordering::Relaxed);
+    let before = cooks();
+    for n in 1..=100 {
+        tx.transform(&mut app, vec![1], pos(1. + n as f32 * 3.), false)
+            .unwrap();
+    }
+    tx.transform(&mut app, vec![1], pos(301.), true).unwrap();
+    assert_eq!(tx.undo_len(), 1);
+    assert_eq!(cooks() - before, 0);
+    assert_eq!(drain(&mut app).len(), 1);
+    assert_eq!(app.worlds[&id].source_id_to_entity[&1], e);
+    let save = |r: &MapRequest| request(&server, "PUT", "/api/project/map", json!(r));
+    let ack = |r: &MapRequest| -> SaveReply {
+        let resp = save(r);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        serde_json::from_slice(&resp.body).unwrap()
+    };
+    let frozen = tx.freeze(&app).unwrap();
+    assert_eq!(frozen.patches.len(), 1);
+    assert_eq!(frozen.patches[0].after.as_ref().unwrap().len(), 1);
+    let mut wrong = frozen.clone();
+    wrong.revision = "conflict".into();
+    assert_eq!(save(&wrong).status, 409);
+    assert_eq!(read().entities, original.entities);
+    tx.transform(&mut app, vec![1], pos(401.), true).unwrap();
+    let again = drain(&mut app);
+    assert!(again[0].change > frozen.patches[0].change);
+    let versions = dir.join(ROOT).join("versions");
+    let backup = dir.join(ROOT).join("backup");
+    fs::rename(&versions, &backup).unwrap();
+    fs::write(&versions, b"block publication").unwrap();
+    let failed = ack(&frozen);
+    assert!(failed.build_error.is_some());
+    assert!(tx.acknowledge(&mut app, &failed).is_err());
+    assert!(tx.dirty() && drain(&mut app).is_empty());
+    assert_eq!(
+        read().entities[0].require::<LocalTransform>().unwrap().0,
+        pos(301.)
+    );
+    let head = head_path(map, CookPlatform::Pc, Purpose::Edit);
+    assert_eq!(
+        server.store.read_file(&head).unwrap(),
+        formal["version"].as_str().unwrap().as_bytes()
+    );
+    fs::remove_file(&versions).unwrap();
+    fs::rename(backup, versions).unwrap();
+    let reply = ack(&tx.freeze(&app).unwrap());
+    assert_eq!(reply.revision, failed.revision);
+    tx.acknowledge(&mut app, &reply).unwrap();
+    assert!(tx.dirty() && drain(&mut app).is_empty());
+    let newer = tx.freeze(&app).unwrap();
+    let reply = ack(&newer);
+    tx.acknowledge(&mut app, &reply).unwrap();
+    assert!(!tx.dirty());
+    assert_eq!(tx.pending_returns(), 1);
+    let returned = drain(&mut app);
+    assert_eq!(returned.len(), 1);
+    assert!(matches!(
+        returned[0].action,
+        ResidenceAction::Saved { cell: Some(_) }
+    ));
+    assert_eq!(returned[0].change, again[0].change);
+    assert_eq!(save(&frozen).status, 409);
+    let reopened = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
+    assert_eq!(reopened.state.read().unwrap().revision, reply.revision);
+    assert_eq!(
+        open(&reopened, Purpose::Edit, vec![])["version"],
+        reply.published.unwrap().version
+    );
+    let mut expected = original.entities.clone();
+    expected[0].put(LocalTransform(pos(401.)));
+    assert_eq!(read().entities, expected);
+    tx.undo(&mut app).unwrap();
+    assert_eq!(
+        app.worlds[&id].ecs.get::<LocalTransform>(e).unwrap().0,
+        pos(301.)
+    );
+    tx.redo(&mut app).unwrap();
+    assert!(!tx.dirty());
+    fs::remove_dir_all(dir).unwrap();
 }

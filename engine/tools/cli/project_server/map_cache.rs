@@ -1,6 +1,8 @@
 //! A version points at an immutable owner index, never at "latest" files.
 //! Mutable heads are replaced last. Play has no formal head.
 use super::*;
+use falx_editor::service::editor_changes::{MapRequest, Patch, Publication, SaveReply};
+mod save;
 use falx_build::{
     cook::{
         compress_fcook_bytes,
@@ -35,6 +37,8 @@ fn key(value: &impl Serialize) -> Result<String> {
 
 #[derive(Default)]
 pub(super) struct Cache {
+    #[cfg(test)]
+    calls: std::sync::atomic::AtomicUsize,
     transient: MemoryWorkspaceStore,
     versions: Mutex<HashMap<String, Arc<Index>>>,
 }
@@ -51,6 +55,8 @@ struct Request {
     upsert: Vec<Record>,
     #[serde(default)]
     delete: BTreeSet<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    patches: Vec<Patch>,
 }
 impl Request {
     fn apply(&self, scene: &mut SceneToml) -> Result<()> {
@@ -71,6 +77,10 @@ impl Request {
             scene.next_id = scene.next_id.max(row.id + 1);
             rows.insert(row.id, row.clone());
         }
+        if !self.patches.is_empty() && (!self.upsert.is_empty() || !self.delete.is_empty()) {
+            return Err("mixed row and component edits".into());
+        }
+        save::merge(&mut rows, &mut scene.next_id, &self.patches)?;
         scene.entities = rows.into_values().collect();
         scene.normalize()?;
         Ok(())
@@ -169,7 +179,8 @@ impl ProjectServer {
             platform.as_str()
         );
         if let Ok(bytes) = self.map_store().read_file(&path)
-            && let Ok((hash, model)) = serde_json::from_slice::<(String, GeometryProjection)>(&bytes)
+            && let Ok((hash, model)) =
+                serde_json::from_slice::<(String, GeometryProjection)>(&bytes)
             && model.uid == uid
             && model.version == version
             && key(&model).ok() == Some(hash)
@@ -193,6 +204,10 @@ impl ProjectServer {
         request: &Request,
         repair: Option<AssetUid>,
     ) -> Result<Receipt> {
+        #[cfg(test)]
+        self.maps
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let map = request.map;
         let platform = request.platform;
         let purpose = request.purpose;
@@ -214,6 +229,7 @@ impl ProjectServer {
             &state.settings,
             &request.upsert,
             &request.delete,
+            &request.patches,
         ))?;
         let head = if purpose == Purpose::Play {
             format!("{ROOT}/play/{input}")
@@ -395,7 +411,7 @@ impl ProjectServer {
         {
             return HttpResponse::text(409, "map base revision changed");
         }
-        if (!req.upsert.is_empty() || !req.delete.is_empty())
+        if (!req.upsert.is_empty() || !req.delete.is_empty() || !req.patches.is_empty())
             && (self.read_only || req.purpose != Purpose::Play)
         {
             return HttpResponse::text(403, "map changes require writable Play");
@@ -452,6 +468,7 @@ impl ProjectServer {
             purpose: Purpose::Release,
             upsert: vec![],
             delete: BTreeSet::new(),
+            patches: vec![],
         };
         let receipt = self
             .cook_map(&state, &request, None)

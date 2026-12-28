@@ -51,6 +51,7 @@ struct CookedBytes {
 }
 
 struct ProjectState {
+    gameplay_files: Vec<(String, Option<String>)>,
     manifest_owners: BTreeMap<AssetUid, AssetUid>,
     revision: String,
     versions: BTreeMap<AssetUid, String>,
@@ -211,17 +212,9 @@ impl ProjectServer {
             })
             .collect();
         gameplay_files.sort();
-        let revision = hex_encode(&sha256(&serde_json::to_vec(&(
-            &manifest,
-            &settings,
-            &versions,
-            &gameplay_files,
-            store.read_file("settings/window.toml").ok(),
-            store.read_file(TEXTURE_SETTINGS_PATH).ok(),
-            store.read_file("settings/views.json").ok(),
-            store.read_file("cameras.json").ok(),
-        ))?));
+        let revision = Self::revision(store, &manifest, &settings, &versions, &gameplay_files)?;
         Ok(ProjectState {
+            gameplay_files,
             manifest_owners: ProjectState::map_owners(&registry),
             revision,
             versions,
@@ -231,6 +224,25 @@ impl ProjectServer {
             cache_indices,
             thumb_index,
         })
+    }
+
+    fn revision(
+        store: &DiskWorkspaceStore,
+        manifest: &ProjectManifest,
+        settings: &RenderSettings,
+        versions: &BTreeMap<AssetUid, String>,
+        gameplay_files: &[(String, Option<String>)],
+    ) -> Result<String> {
+        Ok(hex_encode(&sha256(&serde_json::to_vec(&(
+            manifest,
+            settings,
+            versions,
+            gameplay_files,
+            store.read_file("settings/window.toml").ok(),
+            store.read_file(TEXTURE_SETTINGS_PATH).ok(),
+            store.read_file("settings/views.json").ok(),
+            store.read_file("cameras.json").ok(),
+        ))?)))
     }
 
     pub fn project_root(&self) -> &Path {
@@ -794,6 +806,9 @@ impl ProjectServer {
                     Err(e) => HttpResponse::text(500, e.to_string()),
                 }
             }
+            ("PUT", "/api/project/map") => self
+                .api_save_map(&req.body)
+                .with_header("Cache-Control", "no-store"),
             ("POST", "/api/project/map") => self.api_map(&req.body),
             ("GET" | "HEAD", path) if path.starts_with("/api/project/map/") => {
                 self.api_map_object(req, &path["/api/project/map/".len()..])
