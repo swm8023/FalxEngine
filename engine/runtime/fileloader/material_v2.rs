@@ -735,21 +735,42 @@ impl ResolvedMaterialV2 {
         self.render_state.cull == MaterialCullMode::None
     }
 
+    /// Static feature used when retaining planar-clip variants in a package.
+    /// StandardLit defaults the switch to false. A stored slider value alone
+    /// must not turn it back on after the author disables transmission.
     pub fn is_transmissive(&self) -> bool {
-        if matches!(
+        // Custom surfaces may drive transmission without a StandardLit switch.
+        matches!(
             self.keywords.get("USE_TRANSMISSION"),
             Some(VariantValue::Bool(true))
-        ) {
+        ) || (self.shader_uid != builtin_uids::lit_shader() && self.transmission_amount().is_some())
+    }
+
+    /// Queue membership follows the current StandardLit dielectric transmission.
+    /// Animating the material parameters does not require a new variant.
+    pub(crate) fn has_active_transmission(&self) -> bool {
+        if !self.is_transmissive() {
+            return false;
+        }
+        if self.shader_uid != builtin_uids::lit_shader() {
             return true;
         }
-        matches!(self.params.get("transmission"), Some(ParamValue::F32(v)) if *v > 0.0)
+        // StandardLit multiplies transmission by (1 - metallic). glTF defaults
+        // metallicFactor to 1, but a texture can still make individual pixels glass.
+        self.transmission_amount().is_some()
+            && (!matches!(self.params.get("metallic"), Some(ParamValue::F32(m)) if *m >= 1.0)
+                || matches!(self.textures.get("metallic_roughness_map"), Some(Some(_))))
+    }
+
+    fn transmission_amount(&self) -> Option<f32> {
+        match self.params.get("transmission") {
+            Some(ParamValue::F32(v)) if *v > 0.0 => Some(*v),
+            _ => None,
+        }
     }
 
     pub fn optical_lens(&self) -> Option<super::cooked::Transmission> {
-        let amount = match self.params.get("transmission") {
-            Some(ParamValue::F32(v)) if *v > 0.0 => *v,
-            _ => return None,
-        };
+        let amount = self.transmission_amount()?;
         let ior = match self.params.get("ior") {
             Some(ParamValue::F32(v)) => *v,
             _ => 1.5,

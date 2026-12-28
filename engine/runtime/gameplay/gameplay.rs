@@ -864,6 +864,44 @@ mod tests {
     }
 
     #[test]
+    fn baked_lighting_blend_is_world_local_and_resets_on_play() {
+        struct Blend;
+        impl GameplayHost for Blend {
+            fn on_start(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
+                assert_eq!(ctx.world.global_params.baked_lighting_blend, 0.);
+                ctx.set_global_param(7, [1., 2., 3., 4.]);
+                for (input, expected) in [
+                    (1.5, 1.), (0.5, 0.5), (-1., 0.), (f32::NAN, 0.),
+                    (f32::INFINITY, 0.), (f32::NEG_INFINITY, 0.), (0.75, 0.75),
+                ] {
+                    ctx.set_baked_lighting_blend(input);
+                    assert_eq!(ctx.world.global_params.baked_lighting_blend, expected);
+                }
+                assert_eq!(ctx.world.global_params.custom[7], [1., 2., 3., 4.]);
+                Ok(())
+            }
+        }
+        let mut app = Application::default();
+        let uid = AssetUid::deterministic("test", "lighting_blend");
+        let scene = make_basic_scene("Blend", Some(uid), None);
+        app.assets.upsert_behavior(uid, Arc::new(BehaviorAsset::from_rust("blend", "").unwrap()));
+        app.load_scene_asset(&scene, 640, 480).unwrap();
+        for _ in 0..2 {
+            let play = PlayConfig {
+                world_id: WORLD_PLAY,
+                factory: Some(|_| Some(Box::new(Blend))),
+                ..Default::default()
+            };
+            app.start_play_session(play, None, &scene, 640, 480).unwrap();
+            app.frame(0.016).unwrap();
+            assert_eq!(app.worlds[&WORLD_PLAY].global_params.baked_lighting_blend, 0.75);
+            assert_eq!(app.worlds[&WorldId(1)].global_params.baked_lighting_blend, 0.);
+            app.stop_play_session(Some(WorldId(1)));
+            assert!(!app.worlds.contains_key(&WORLD_PLAY));
+        }
+    }
+
+    #[test]
     fn missing_or_failing_behavior_faults_only_play() {
         struct Failing;
         impl GameplayHost for Failing {

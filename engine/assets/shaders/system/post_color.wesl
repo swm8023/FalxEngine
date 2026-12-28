@@ -133,8 +133,9 @@ fn display_at(uv: vec2<f32>, exposure: f32, balance: vec3<f32>) -> vec3<f32> {
     rgb = rgb * color_params.gain.rgb * color_params.gain.w + color_params.offset.rgb + color_params.offset.w;
     if (FILMIC) {
         return film_response(max(rgb, vec3<f32>(0.0)));
+    } else {
+        return aces_filmic(max(rgb, vec3<f32>(0.0)));
     }
-    return aces_filmic(max(rgb, vec3<f32>(0.0)));
 }
 
 @pass(role(post_color), vertex(vertex_main), cull(none), depth_write(false))

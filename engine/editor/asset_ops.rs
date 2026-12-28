@@ -2,6 +2,7 @@ use crate::project::DirectoryProject;
 use falx_build::{
     compress::decompress_to_rgba8,
     cook::LazyCooker,
+    ibl::companion_paths,
     import_gltf::import_gltf,
     material_v2::{
         MATERIAL_TOML_SCHEMA_V2, MaterialInheritanceGraph, MaterialTomlV2,
@@ -202,7 +203,7 @@ pub fn create_scene_asset(
     Ok(uid)
 }
 
-/// Moves or renames an asset under `assets/`. Companion `.meta` moves with external sources;
+/// Moves or renames an asset under `assets/`. Companion metadata and probes move with their source;
 /// because all cross-asset links store `AssetUid`, referencing TOML files need zero edits.
 pub fn move_or_rename_asset(
     project: &mut DirectoryProject,
@@ -227,11 +228,27 @@ pub fn move_or_rename_asset(
         !project.files.contains_key(new_rel_path),
         "destination file already exists",
     )?;
+    if rec.kind == ResourceKind::Ibl {
+        ensure(new_rel_path.to_ascii_lowercase().ends_with(".hdr"), "IBL must remain an HDR")?;
+        ensure(
+            companion_paths(new_rel_path).iter().all(|p| !project.files.contains_key(p))
+                && !project.files.contains_key(&format!("{new_rel_path}.meta")),
+            "destination environment companion already exists",
+        )?;
+    }
     let bytes = project
         .files
         .remove(&rec.source_file)
         .ok_or_else(|| Error("source file missing".into()))?;
     project.files.insert(new_rel_path.to_owned(), bytes);
+    if rec.kind == ResourceKind::Ibl {
+        let sources = companion_paths(&rec.source_file);
+        for (src, dst) in sources.into_iter().zip(companion_paths(new_rel_path)) {
+            if let Some(bytes) = project.files.remove(&src) {
+                project.files.insert(dst, bytes);
+            }
+        }
+    }
     if let Some(old_meta) = &rec.meta_file
         && let Some(meta_bytes) = project.files.remove(old_meta)
     {
@@ -267,6 +284,11 @@ pub fn delete_asset(
         return Ok(refs);
     }
     project.files.remove(&rec.source_file);
+    if rec.kind == ResourceKind::Ibl {
+        for path in companion_paths(&rec.source_file) {
+            project.files.remove(&path);
+        }
+    }
     if let Some(meta) = &rec.meta_file {
         project.files.remove(meta);
     }

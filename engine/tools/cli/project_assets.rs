@@ -269,6 +269,21 @@ pub fn editor_shader_library_v2(root: &Path) -> Result<ShaderLibraryV2> {
         ]),
         BTreeMap::from([("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true))]),
         BTreeMap::from([("USE_TRANSMISSION".into(), VariantValue::Bool(true))]),
+        // Until project shaders arrive, glass still needs coverage and planar
+        // clipping together. A missing tuple falls back to solid StandardLit.
+        BTreeMap::from([
+            ("USE_TRANSMISSION".into(), VariantValue::Bool(true)),
+            ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
+        ]),
+        BTreeMap::from([
+            ("USE_TRANSMISSION".into(), VariantValue::Bool(true)),
+            ("USE_PLANAR_CLIP".into(), VariantValue::Bool(true)),
+        ]),
+        BTreeMap::from([
+            ("USE_TRANSMISSION".into(), VariantValue::Bool(true)),
+            ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
+            ("USE_PLANAR_CLIP".into(), VariantValue::Bool(true)),
+        ]),
         BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(2))]),
         BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(3))]),
         BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(4))]),

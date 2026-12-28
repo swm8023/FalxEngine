@@ -16,7 +16,9 @@ export interface Effect {
 
 export const POST_GROUPS: { title: string; effects: Effect[] }[] = [
   { title: "抗锯齿", effects: [
-    { key: "taa", label: "时域抗锯齿 · TAA", fields: [["history_weight", "历史权重", 0, 0.98]] },
+    { key: "taa", label: "时域抗锯齿 · TAA", hint: "高光拖影抑制可加快反光和灯光消退。设为 0 时关闭额外采样。", fields: [
+      ["history_weight", "历史权重", 0, 0.98], ["taa_reactivity", "高光拖影抑制", 0, 1],
+    ] },
   ] },
   { title: "环境遮蔽", effects: [
     { key: "ao", label: "环境遮蔽 · GTAO", fields: [
@@ -29,10 +31,11 @@ export const POST_GROUPS: { title: string; effects: Effect[] }[] = [
     ] },
   ] },
   { title: "空气透视", effects: [
-    { key: "fog", label: "体积雾与光束", hint: "方向光的阴影决定光束形状和浮尘的可见范围。室外雾从局部反射探针的边界开始。", fields: [
+    { key: "fog", label: "体积雾与光束", hint: "方向光阴影决定光束和浮尘的可见范围。局部灯散射仅支持投射阴影的点光灯、窄角聚光灯和广角聚光灯。设为 0 或没有有效投影灯时保留原有雾效。室外雾从局部反射探针边界开始。", fields: [
       ["fog_density", "雾密度", 0, 1, 0.0005, "/m"],
       ["fog_color", "环境散射色", 0, 16, 0.01],
       ["fog_sun", "阳光散射", 0, 10, 0.01],
+      ["fog_local", "局部灯散射", 0, 10, 0.01],
       ["dust_intensity", "阳光浮尘", 0, 10, 0.01],
       ["fog_anisotropy", "前向散射", -0.9, 0.9, 0.01],
       ["fog_distance", "计算距离", 0.1, 1000, 0.1, "m", true],

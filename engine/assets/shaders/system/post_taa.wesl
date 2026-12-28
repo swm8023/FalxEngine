@@ -3,10 +3,13 @@ import falx::post_common::{
 };
 
 @shader(domain(post_process), hidden)
+@keyword
+override TAA_REACTIVE: bool = false;
+
 struct TaaParams {
     inv_vp: mat4x4<f32>,
     prev_vp: mat4x4<f32>,
-    eye: vec4<f32>,    // world position, 0
+    eye: vec4<f32>,    // world position, highlight reactivity
     size: vec4<f32>,   // width, height, near, far
     time: vec4<f32>,   // dt, frame, valid_history, history_weight
     jitter: vec4<f32>, // current and previous jitter in UV space
@@ -62,6 +65,49 @@ fn history_color(uv: vec2<f32>, speed: f32) -> vec3<f32> {
     return (s + (x0 * w0.x + x3 * w3.x) * w12.y + (y0 * w0.y + y3 * w3.y) * w12.x) / total;
 }
 
+// Lighting and reflections can fade without generating a motion vector.
+// Compare four disjoint 2x2 footprints around the reprojected pixel. A
+// single glint, silhouette or mismatched surface should retain normal TAA.
+fn fade_response(
+    uv: vec2<f32>, old_uv: vec2<f32>, old_z: f32, speed: f32, z_error: f32,
+    old_y: f32, mean_y: f32, sigma_y: f32, peak_y: f32,
+) -> f32 {
+    let edge = min(min(uv, vec2<f32>(1.0) - uv), min(old_uv, vec2<f32>(1.0) - old_uv));
+    let contrast = sigma_y / (mean_y + 0.02);
+    let confidence = (1.0 - smoothstep(0.13, 0.21, contrast))
+                   * (1.0 - smoothstep(1.0, 6.0, speed))
+                   * (1.0 - smoothstep(0.006, 0.025, z_error));
+    let above_mean = smoothstep(0.03, 0.09, (old_y - mean_y) / (mean_y + 0.018));
+    let near_peak = smoothstep(-0.056, 0.028, (old_y - peak_y) / (mean_y + 0.025));
+    if (any(edge < 2.0 / params.size.xy) || above_mean * near_peak * confidence <= 0.0) {
+        return 0.0;
+    }
+
+    var total = 0.0;
+    var energy = 0.0;
+    var depth_spread = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let dir = vec2<f32>(select(-1.0, 1.0, (k & 1) != 0), select(-1.0, 1.0, k >= 2));
+        let shift = 1.5 * dir / params.size.xy;
+        let prev = textureSampleLevel(history, post_sampler, old_uv + shift, 0.0);
+        let curr = textureSampleLevel(src, post_sampler, uv + shift, 0.0);
+        let delta = to_working(max(prev.rgb, vec3<f32>(0.0))).x
+                  - to_working(max(curr.rgb, vec3<f32>(0.0))).x;
+        total += delta;
+        energy += delta * delta;
+        depth_spread = max(depth_spread, abs(prev.a - old_z));
+    }
+    // Use a noise floor in shadows and raise the threshold near the
+    // compressed HDR shoulder, where jitter can shift specular peaks.
+    let diff = total * 0.25;
+    let noise = sqrt(max(energy * 0.25 - diff * diff, 0.0));
+    let scale = 0.03 + mean_y + 16.0 * mean_y * mean_y;
+    let agreement = 1.0 - smoothstep(0.37, 0.70, noise / max(diff, 0.0001));
+    let fade = smoothstep(0.4 * 0.072, 0.072, (diff - 0.5 * noise) / scale);
+    let surface = 1.0 - smoothstep(0.018, 0.075, depth_spread / max(0.02, old_z));
+    return fade * confidence * agreement * surface * above_mean * near_peak;
+}
+
 @pass(role(post_taa), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_taa(input: Screen) -> @location(0) vec4<f32> {
@@ -109,6 +155,7 @@ fn post_taa(input: Screen) -> @location(0) vec4<f32> {
             squares += c * c;
         }
     }
+    let peak_y = hi.x;
     let mean = sum / 9.0;
     let sigma = sqrt(max(squares / 9.0 - mean * mean, vec3<f32>(0.0)));
     let range = sigma * mix(1.75, 0.85, smoothstep(0.0, 16.0, speed));
@@ -119,7 +166,13 @@ fn post_taa(input: Screen) -> @location(0) vec4<f32> {
     let extent = max((hi - lo) * 0.5, vec3<f32>(1e-5));
     let dist = abs((old - center) / extent);
     let clip_factor = 1.0 / max(1.0, max(max(dist.x, dist.y), dist.z));
-    let clipped = mix(center, old, clip_factor);
+    var clipped = mix(center, old, clip_factor);
+    if (TAA_REACTIVE) {
+        // Correct the clipped sample without increasing the weight of
+        // individual jittered pixels or altering the stored history depth.
+        let fade = fade_response(input.uv, old_uv, mv.z, speed, z_error, old.x, mean.x, sigma.x, peak_y);
+        clipped = mix(clipped, mean, params.eye.w * fade);
+    }
     let confidence = (1.0 - smoothstep(0.006, 0.035, z_error)) / (1.0 + 0.045 * speed);
     let weight = params.time.w * confidence * (0.5 + 0.5 * clip_factor);
     return vec4<f32>(from_working(mix(to_working(current), clipped, weight)), z);

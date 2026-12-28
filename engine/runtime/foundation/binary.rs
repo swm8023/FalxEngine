@@ -7,6 +7,9 @@ impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, position: 0 }
     }
+    pub fn remaining(&self) -> usize {
+        self.bytes.len() - self.position
+    }
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
             .position

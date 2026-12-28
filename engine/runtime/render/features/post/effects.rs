@@ -152,16 +152,20 @@ impl RenderFeature for FogFeature {
         let params_buf = match &post.atmosphere_buf {
             Some(buf) => buf.clone(),
             None => {
-                let ubo = post.frame.atmosphere_uniform(&view.pass.post_process);
+                let ubo = post
+                    .frame
+                    .atmosphere_uniform(&view.pass.post_process, post.local_fog_mask);
                 view.resources.uniform_pod(view.device, &ubo)?
             }
         };
         let scatter_key = view
             .shader_index
             .fullscreen_key("post_scatter", SCENE_COLOR, &[])?;
+        let local = post.local_fog_mask != 0;
+        let fog_role = if local { "post_fog_local" } else { "post_fog" };
         let fog_key = view
             .shader_index
-            .fullscreen_key("post_fog", SCENE_COLOR, &[])?;
+            .fullscreen_key(fog_role, SCENE_COLOR, &[])?;
         let draw_dust = post.plan.dust && post.has_shadow_sun;
         let dust_key = if draw_dust {
             Some(post_dust_key(view.shader_index, SCENE_COLOR)?)
@@ -170,28 +174,65 @@ impl RenderFeature for FogFeature {
         };
 
         let mut scoped = graph.scope("Fog");
+        let atmosphere = || PostScatterParams {
+            params: params_buf.clone(),
+            depth_tex: depth,
+            sun_depth: chain.shadow_atlas,
+        };
         let scatter = create_post_tex(&mut scoped, "Post_scatter", half(view.size));
         common::add_fullscreen_pass(
             &mut scoped,
             "FogScatter",
             scatter,
-            PostScatterParams {
-                params: params_buf.clone(),
-                depth_tex: depth,
-                sun_depth: chain.shadow_atlas,
-            },
+            atmosphere(),
             move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&scatter_key),
         )?;
 
+        let local_scatter = if local {
+            let key = view
+                .shader_index
+                .fullscreen_key("post_local_scatter", SCENE_COLOR, &[])?;
+            let view_data = view
+                .prepared
+                .view_pass_data
+                .as_ref()
+                .ok_or_else(|| Error("local fog requires the primary view".into()))?;
+            let tex = create_post_tex(&mut scoped, "Post_local_scatter", half(half(view.size)));
+            common::add_fullscreen_pass(
+                &mut scoped,
+                "FogLocalScatter",
+                tex,
+                PostLocalScatterParams {
+                    atmosphere: atmosphere(),
+                    fog_view: view_data.primary_view_buf.clone(),
+                    tiles: FogTiles,
+                },
+                move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&key),
+            )?;
+            Some(tex)
+        } else {
+            None
+        };
+
         let fog_out = create_post_tex(&mut scoped, "Post_fog", view.size);
         {
+            enum FogBound {
+                Sun(PostFogParamsBound),
+                Local(PostFogLocalParamsBound),
+            }
             let mut pass = scoped.add_raster_pass("FogComposite");
-            let fog_bound = pass.bind_params(PostFogParams {
+            let fog = PostFogParams {
                 params: params_buf.clone(),
                 src: chain.color,
                 depth_tex: depth,
                 aux: scatter,
-            })?;
+            };
+            let fog_bound = match local_scatter {
+                Some(local_scatter) => {
+                    FogBound::Local(pass.bind_params(PostFogLocalParams { fog, local_scatter })?)
+                }
+                None => FogBound::Sun(pass.bind_params(fog)?),
+            };
             let dust_bound = if let Some(dk) = dust_key {
                 Some((
                     dk,
@@ -206,10 +247,21 @@ impl RenderFeature for FogFeature {
             };
             pass.use_color_target(0, fog_out, AttachmentAccess::WriteOverwrite);
             pass.execute(move |ctx| {
-                let fog_bg = ctx.build_params_bind_group_with::<PostFogParams, _>(&fog_bound, |env| {
-                    let (_, layout, reflection) = env.pipelines.fullscreen_entry(&fog_key)?;
-                    Ok((layout, reflection))
-                })?;
+                let fog_bg = match &fog_bound {
+                    FogBound::Sun(bound) => {
+                        ctx.build_params_bind_group_with::<PostFogParams, _>(bound, |env| {
+                            let (_, layout, reflection) =
+                                env.pipelines.fullscreen_entry(&fog_key)?;
+                            Ok((layout, reflection))
+                        })?
+                    }
+                    FogBound::Local(bound) => ctx
+                        .build_params_bind_group_with::<PostFogLocalParams, _>(bound, |env| {
+                            let (_, layout, reflection) =
+                                env.pipelines.fullscreen_entry(&fog_key)?;
+                            Ok((layout, reflection))
+                        })?,
+                };
                 let dust_bg = if let Some((dk, ref db)) = dust_bound {
                     Some((
                         dk,
@@ -268,9 +320,7 @@ impl RenderFeature for TemporalFeature {
         let velocity = require_velocity(&chain, "post_taa")?;
         let ubo = post.frame.taa_uniform(&view.pass.post_process);
         let params_buf = view.resources.uniform_pod(view.device, &ubo)?;
-        let taa_key = view
-            .shader_index
-            .fullscreen_key("post_taa", SCENE_COLOR, &[])?;
+        let taa_key = post_taa_key(view.shader_index, post.plan.taa_reactive)?;
         let taa_slot = post.next.taa_slot;
 
         let mut scoped = graph.scope("Temporal");

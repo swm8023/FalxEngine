@@ -577,6 +577,7 @@ mod tests {
         let mut settings = RenderSettings::parse(old).unwrap();
         assert!(!settings.post_process.enabled());
         settings.post_process.taa = true;
+        settings.post_process.taa_reactivity = 0.75;
         settings.post_process.saturation = [0.82, 0.85, 1., 1.];
         let saved = settings.with_post_process_bytes(Some(old)).unwrap();
         let table: toml::Table = toml::from_slice(&saved).unwrap();
@@ -588,6 +589,7 @@ mod tests {
             falx_runtime::render::ExposureMode::Manual
         );
         assert_eq!(partial.post_process.history_weight, 0.9);
+        assert_eq!(partial.post_process.taa_reactivity, 0.0);
         assert!(partial.post_process.enabled());
     }
 
@@ -619,6 +621,9 @@ mod tests {
             ("min_ev=4\nmax_ev=-1", "min_ev"),
             ("temperature=nan", "temperature"),
             ("history_weight=0.99", "history_weight"),
+            ("taa_reactivity=-0.01", "taa_reactivity"),
+            ("taa_reactivity=1.01", "taa_reactivity"),
+            ("taa_reactivity=nan", "taa_reactivity"),
             ("aperture=0", "aperture"),
             ("focal_length=-10", "focal_length"),
             ("focus_distance=0.05\nfocal_length=50", "focus_distance"),

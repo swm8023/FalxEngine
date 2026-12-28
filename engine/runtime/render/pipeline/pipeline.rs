@@ -40,10 +40,12 @@ pub enum PipelineKind {
     Preview,
 }
 
+type OffscreenOutputs = HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureView)>;
+
 #[derive(Default)]
 struct FrameSlot {
     submission: Option<gpu::SubmissionId>,
-    offscreen_outputs: HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureView)>,
+    offscreen_outputs: OffscreenOutputs,
     resources: DrawResources,
 }
 
@@ -59,6 +61,8 @@ pub struct PbrRenderer {
     object_storage_groups: HashMap<u64, ObjectStorageBindGroupCache>,
     parallel_runner: ParallelRunner,
     frames: Vec<FrameSlot>,
+    last_submitted_slot: Option<usize>,
+    offscreen_scratch: OffscreenOutputs,
     last_prewarmed: bool,
     post_states: HashMap<u64, post::ViewPostState>,
     atlases: HashMap<u64, shadow::Atlas>,
@@ -238,17 +242,31 @@ impl PbrRenderer {
         &mut self.rg_cache
     }
 
+    fn ensure_shader_library(&mut self, shaders: PbrShaders<'_>) -> Result<()> {
+        if !self.shader_index.ensure_library(shaders.library) {
+            return Ok(());
+        }
+        self.last_prewarmed = false;
+        if let Err(error) = self
+            .shader_index
+            .validate_present_contracts(shaders.library, &builtin_system_shader_contracts())
+        {
+            // ensure_library records the signature before validation. A retry
+            // with the same library must still go through contract checks.
+            self.shader_index.clear();
+            return Err(error);
+        }
+        self.pipeline_cache.clear();
+        self.cache.clear_material_bind_groups();
+        // Caster keys do not include shader code (e.g. alpha clipping).
+        self.atlases.clear();
+        Ok(())
+    }
+
     #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
     pub(crate) fn warm_skinning(&mut self, device: &dyn gpu::Device, shaders: PbrShaders<'_>) -> Result<()> {
         self.cache.ensure_device(device)?;
-        if self.shader_index.ensure_library(shaders.library) {
-            self.pipeline_cache.clear();
-            self.cache.clear_material_bind_groups();
-            self.shader_index.validate_present_contracts(
-                shaders.library,
-                &builtin_system_shader_contracts(),
-            )?;
-        }
+        self.ensure_shader_library(shaders)?;
         let key = self.shader_index.compute_key("skinning", &[])?;
         self.pipeline_cache.warm_compute_keys(device, shaders, [key])
     }
@@ -261,6 +279,7 @@ impl PbrRenderer {
         self.shader_index.clear();
         self.pipeline_cache.clear();
         self.frames.clear();
+        self.last_submitted_slot = None;
         self.post_states.clear();
         self.atlases.clear();
         self.rg_cache.reset_device_resources();
@@ -305,11 +324,14 @@ impl PbrRenderer {
         self.last_prewarmed
     }
 
+    /// Offscreen output from the latest submitted frame on this device.
+    /// Draws skipped or rejected before submission leave it unchanged.
     pub fn output(&self, id: TargetId) -> Option<&gfx::Texture> {
         self.frames
-            .iter()
-            .rev()
-            .find_map(|slot| slot.offscreen_outputs.get(&id).map(|(_, t, _)| t))
+            .get(self.last_submitted_slot?)?
+            .offscreen_outputs
+            .get(&id)
+            .map(|(_, texture, _)| texture)
     }
 
     pub fn draw(
@@ -328,20 +350,14 @@ impl PbrRenderer {
             self.object_storages.clear();
             self.object_storage_groups.clear();
             self.frames.clear();
+            self.last_submitted_slot = None;
             self.post_states.clear();
             self.atlases.clear();
             self.rg_cache.reset_device_resources();
             self.device = Some(device.id());
         }
         self.cache.ensure_device(device)?;
-        if self.shader_index.ensure_library(shaders.library) {
-            self.pipeline_cache.clear();
-            self.cache.clear_material_bind_groups();
-            self.shader_index.validate_present_contracts(
-                shaders.library,
-                &builtin_system_shader_contracts(),
-            )?;
-        }
+        self.ensure_shader_library(shaders)?;
         self.prev_animation_seconds = self.animation_seconds;
         self.animation_seconds += f64::from(frame.pbr_passes[0].dt);
 
@@ -452,6 +468,7 @@ impl PbrRenderer {
         let mut frame_lists = FrameRendererLists::new();
         let mut atlases = HashMap::new();
         let mut pending_post_states = HashMap::new();
+        let pending_outputs = &mut self.offscreen_scratch;
 
         // Record, compile, execute, and submit while borrowing `frame_slot` in place so any
         // error preserves cached offscreen outputs and uniform/binding pools cleanly.
@@ -483,12 +500,15 @@ impl PbrRenderer {
                 let (out_tex_opt, out_view) = match pass.target.kind {
                     TargetKind::Present => (None, acquired.as_ref().unwrap().color.clone()),
                     TargetKind::Texture => {
-                        let entry = ensure_offscreen_output(
-                            device,
-                            &mut frame_slot.offscreen_outputs,
-                            pass.target,
-                            size,
-                        )?;
+                        // The slot can still hold the published frame. Stage just the
+                        // requested targets so a failed resize leaves it intact.
+                        if let Some(cached) = frame_slot.offscreen_outputs.get(&pass.target.id) {
+                            pending_outputs
+                                .entry(pass.target.id)
+                                .or_insert_with(|| cached.clone());
+                        }
+                        let entry =
+                            ensure_offscreen_output(device, pending_outputs, pass.target, size)?;
                         (Some(entry.0.clone()), entry.1.clone())
                     }
                 };
@@ -500,6 +520,9 @@ impl PbrRenderer {
                     shadow_size,
                     &mut lights,
                     queued.casters,
+                    queued
+                        .shadow_clear
+                        .filter(|key| self.pipeline_cache.contains_key(key)),
                     &mut frame_slot.resources,
                 )?;
                 let scope_name = match pass.target.kind {
@@ -705,6 +728,13 @@ impl PbrRenderer {
             ))
         })();
 
+        // The first available slot can have a lower index than the previous one.
+        // Publish exactly this submission's targets and reuse the spare map.
+        if run_result.is_ok() {
+            std::mem::swap(&mut frame_slot.offscreen_outputs, pending_outputs);
+            self.last_submitted_slot = Some(slot_idx);
+        }
+        pending_outputs.clear();
         let (submission, pass_count, rp_group_count, compiled_lists) = match run_result {
             Ok(done) => done,
             Err(err) => {
@@ -795,7 +825,10 @@ impl PbrRenderer {
             self.pipeline_kind == PipelineKind::MainPbr,
             self.lighting_path,
             self.debug_view_mode,
-            self.animation_seconds as f32,
+            [
+                self.animation_seconds as f32,
+                self.prev_animation_seconds as f32,
+            ],
             &mut keys,
         )?;
         let empty = &self.cache.fallbacks().empty_layout;
@@ -822,7 +855,10 @@ impl PbrRenderer {
                 self.pipeline_kind == PipelineKind::MainPbr,
                 self.lighting_path,
                 self.debug_view_mode,
-                self.animation_seconds as f32,
+                [
+                    self.animation_seconds as f32,
+                    self.prev_animation_seconds as f32,
+                ],
                 &mut keys,
             )?
         };
@@ -855,6 +891,19 @@ impl PbrRenderer {
         let empty_layout = self.cache.fallbacks().empty_layout.clone();
         let ready = {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::WarmGraphics", frame.number);
+            // Poll the optional depth-only clear separately. While it compiles,
+            // Atlas::prepare can still render the entire atlas with WriteClear.
+            if let Some(clear) = features.views.iter().find_map(|v| v.shadow_clear)
+                && !self.pipeline_cache.contains_key(&clear)
+            {
+                self.pipeline_cache.warm_keys(
+                    device,
+                    shaders,
+                    [clear],
+                    &empty_layout,
+                    present_format.is_some(),
+                )?;
+            }
             self.pipeline_cache
                 .warm_keys(device, shaders, keys, &empty_layout, present_format.is_some())?
         };
@@ -864,7 +913,7 @@ impl PbrRenderer {
 
 fn ensure_offscreen_output<'a>(
     device: &dyn gpu::Device,
-    map: &'a mut HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureView)>,
+    map: &'a mut OffscreenOutputs,
     target: RenderTarget,
     size: [u32; 2],
 ) -> Result<(&'a gfx::Texture, &'a gfx::TextureView)> {

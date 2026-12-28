@@ -36,6 +36,8 @@ const SHADER_ROLES: &[&str] = &[
     "post_denoise",
     "post_scatter",
     "post_fog",
+    "post_local_scatter",
+    "post_fog_local",
     "post_taa",
     "post_histogram",
     "post_adapt",
@@ -60,6 +62,7 @@ fn stack_library() -> ShaderLibraryV2 {
             continue;
         }
         let kw: Option<&str> = match role {
+            "post_taa" => Some("TAA_REACTIVE"),
             "post_bright" => Some("ENABLE_FLARE"),
             "post_color" => Some("FILMIC"),
             "post_final" => Some("OUTPUT_SRGB"),
@@ -101,11 +104,13 @@ fn stack_library() -> ShaderLibraryV2 {
         path: "engine/system/post-color.shader.toml".into(),
         name: "PostStackMock".into(),
         default_keywords: BTreeMap::from([
+            ("TAA_REACTIVE".into(), VariantValue::Bool(false)),
             ("ENABLE_FLARE".into(), VariantValue::Bool(false)),
             ("FILMIC".into(), VariantValue::Bool(false)),
             ("OUTPUT_SRGB".into(), VariantValue::Bool(false)),
         ]),
         inferred_pass_keywords: BTreeMap::from([
+            ("post_taa".into(), vec!["TAA_REACTIVE".into()]),
             ("post_bright".into(), vec!["ENABLE_FLARE".into()]),
             ("post_color".into(), vec!["FILMIC".into()]),
             ("post_final".into(), vec!["OUTPUT_SRGB".into()]),
@@ -143,6 +148,48 @@ fn samples(graph: &RgDebugSnapshot, pass: &str, texture: &str) -> bool {
 }
 
 #[test]
+fn taa_warms_only_the_active_variant_and_accepts_base_only_libraries() {
+    use crate::render::features::{SCENE_COLOR, ShaderIndex, post};
+
+    let mut lib = stack_library();
+    let index = ShaderIndex::build(&lib);
+    let base = index.fullscreen_key("post_taa", SCENE_COLOR, &[]).unwrap();
+    let reactive = post::post_taa_key(&index, true).unwrap();
+    assert_ne!(base, reactive);
+    let mut pass = make_test_pass(1, 10, false, false);
+    pass.post_process.taa = true;
+    for value in [0.0, 0.25, 1.0] {
+        pass.post_process.taa_reactivity = value;
+        let mut keys = std::collections::HashSet::new();
+        post::Plan::new(&pass.post_process, [17, 9])
+            .warm(&pass, &index, SCENE_COLOR, SCENE_COLOR, &mut keys)
+            .unwrap();
+        assert_eq!(keys.contains(&base), value == 0.0);
+        assert_eq!(keys.contains(&reactive), value > 0.0);
+    }
+
+    // Simulate stripping the optional specialization, then a pre-keyword library.
+    for legacy in [false, true] {
+        let shader = lib.shaders.iter_mut().find(|s| s.name == "PostStackMock").unwrap();
+        shader.variants.retain(|v| {
+            v.role != "post_taa" || v.values["TAA_REACTIVE"] == VariantValue::Bool(false)
+        });
+        if legacy {
+            shader.default_keywords.remove("TAA_REACTIVE");
+            shader.inferred_pass_keywords.remove("post_taa");
+            let v = shader.variants.iter_mut().find(|v| v.role == "post_taa").unwrap();
+            v.values.clear();
+            v.variant_key_hash = compute_variant_key_hash("post_taa", &v.values, None);
+        }
+        let fallback = ShaderIndex::build(&lib);
+        assert_eq!(
+            post::post_taa_key(&fallback, true).unwrap(),
+            fallback.fullscreen_key("post_taa", SCENE_COLOR, &[]).unwrap()
+        );
+    }
+}
+
+#[test]
 fn main_stack_preserves_pass_order_history_and_preview_isolation() {
     let lib = stack_library();
     let mut device = FakeDevice::default_wgpu_like();
@@ -156,6 +203,7 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
         ao: true,
         fog: true,
         taa: true,
+        taa_reactivity: 1.0,
         ssr: true,
         exposure_mode: ExposureMode::Auto,
         dof: true,
@@ -262,6 +310,163 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
 }
 
 #[test]
+fn fog_local_tracks_live_shadowed_lights_and_reuses_the_primary_grid() {
+    use crate::fileloader::cooked::{LightData, LightKind};
+    use crate::foundation::math::Vec3;
+    use crate::render::features::{SCENE_COLOR, ShaderIndex, post};
+    use crate::render::graph::ResourceStateFlags;
+    use crate::render::pbr::PbrLight;
+
+    let mut lib = deferred_library();
+    let mut fog = stack_library()
+        .shaders
+        .into_iter()
+        .find(|s| s.name == "PostStackMock")
+        .unwrap();
+    fog.variants.retain(|v| {
+        matches!(
+            v.role.as_str(),
+            "post_scatter" | "post_fog" | "post_local_scatter" | "post_fog_local"
+        )
+    });
+    lib.shaders.push(fog);
+    let index = ShaderIndex::build(&lib);
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    let mut pass = make_test_pass(1, 45, false, false);
+    pass.target.width = 129;
+    pass.target.height = 67;
+    pass.post_process.fog = true;
+    pass.post_process.fog_sun = 0.;
+    let mut number = 0;
+    let mut capture = |pass: &PbrPass, path, active: bool| {
+        let mut keys = std::collections::HashSet::new();
+        post::Plan::new(&pass.post_process, [pass.target.width, pass.target.height])
+            .warm(pass, &index, SCENE_COLOR, SCENE_COLOR, &mut keys)
+            .unwrap();
+        for role in ["post_local_scatter", "post_fog_local"] {
+            let key = index.fullscreen_key(role, SCENE_COLOR, &[]).unwrap();
+            assert_eq!(keys.contains(&key), active, "{role} prewarm");
+        }
+        number += 1;
+        renderer.set_lighting_path(path);
+        let frame = Frame {
+            number,
+            pbr_passes: vec![pass.clone()],
+            ui_passes: vec![],
+        };
+        assert!(
+            renderer
+                .draw(&mut device, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        device.validate_last_submission_bind_groups().unwrap();
+        let graph = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let has = |name| {
+            graph
+                .passes
+                .iter()
+                .any(|p| p.name == name && p.exec_order.is_some())
+        };
+        let local = graph
+            .resources
+            .iter()
+            .find(|r| r.name == "Post_local_scatter");
+        assert_eq!(has("FogLocalScatter"), active);
+        assert_eq!(local.is_some(), active);
+        assert_eq!(has("FogScatter"), pass.post_process.fog);
+        assert_eq!(has("FogComposite"), pass.post_process.fog);
+        assert_eq!(
+            samples(&graph, "FogComposite", "Post_local_scatter"),
+            active
+        );
+        if let Some(tex) = local {
+            assert_eq!((tex.width, tex.height, tex.backing), (33, 17, 0));
+            assert!(samples(&graph, "FogLocalScatter", "SceneDepth"));
+            assert!(samples(&graph, "FogLocalScatter", "ShadowAtlas"));
+            let grid = graph.accesses.iter().find(|a| {
+                graph.passes[a.pass_id as usize].name == "FogLocalScatter"
+                    && graph.resources[a.resource_id as usize].name == "LightTiles"
+            });
+            assert_eq!(
+                grid.map(|a| a.state_flags),
+                path.tiled()
+                    .then_some(ResourceStateFlags::SHADER_READ_PS.bits())
+            );
+            assert_eq!(has("GBuffer"), path.deferred());
+        }
+    };
+    pass.post_process.fog_local = 1.;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights.push(PbrLight {
+        model: Mat4::IDENTITY,
+        data: LightData {
+            kind: LightKind::Point,
+            ..Default::default()
+        },
+    });
+    capture(&pass, LightingPath::Deferred, true);
+    pass.lights[0].data.kind = LightKind::Spot;
+    capture(&pass, LightingPath::Forward, true);
+    capture(&pass, LightingPath::TiledForward, true);
+    capture(&pass, LightingPath::DeferredPrimary, true);
+    let eye = Vec3::from_array(pass.camera.eye);
+    let back = (eye - Vec3::from_array(pass.camera.look_at)).normalize();
+    pass.lights[0].model = Mat4::from_translation(eye + back * 25.);
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights[0].model = Mat4::from_translation(eye - back * 100.);
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights[0].model = Mat4::IDENTITY;
+    pass.lights[0].data.intensity = 0.;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights[0].data.intensity = 1.;
+    pass.lights[0].data.cast_shadow = false;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.lights[0].data.cast_shadow = true;
+    pass.post_process.fog_local = 0.;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.post_process.fog_local = 1.;
+    pass.post_process.fog_density = 0.;
+    capture(&pass, LightingPath::Deferred, false);
+    pass.post_process.fog_density = 0.02;
+    pass.post_process.fog = false;
+    capture(&pass, LightingPath::Deferred, false);
+
+    // A 20 x 10 orthographic view. The ray through (7.5, 0, 10) crosses (7.5, 0, 2)
+    // even though that light's sphere is entirely outside the central eye's fog radius.
+    pass.target.width = 130;
+    pass.target.height = 65;
+    pass.post_process.fog = true;
+    pass.post_process.fog_distance = 4.;
+    pass.camera.eye = [0.; 3];
+    pass.camera.look_at = [0., 0., 1.];
+    pass.camera.far = 10.;
+    pass.orthographic_height = Some(10.);
+    pass.lights[0].data.kind = LightKind::Point;
+    pass.lights[0].data.range = 1.;
+    for path in [
+        LightingPath::Forward,
+        LightingPath::TiledForward,
+        LightingPath::DeferredPrimary,
+        LightingPath::Deferred,
+    ] {
+        for (position, active) in [
+            ([7.5, 0., 2.], true),
+            ([-7.5, 0., 2.], true),
+            ([1.5, 0., 2.], true), // Visible elsewhere, but excluded along the edge ray.
+            ([12., 0., 2.], false),
+            ([0., 7., 2.], false),
+            ([0., 0., 6.], false),
+            ([0., 0., -2.], false),
+        ] {
+            pass.lights[0].model = Mat4::from_translation(position.into());
+            capture(&pass, path, active);
+        }
+    }
+}
+
+#[test]
 fn pausing_a_feature_invalidates_only_its_own_history() {
     let lib = stack_library();
     let mut device = FakeDevice::default_wgpu_like();
@@ -298,7 +503,7 @@ fn pausing_a_feature_invalidates_only_its_own_history() {
 }
 
 // Minimal reflected subset. Real shader layouts are verified by falx-shader-build.
-fn deferred_library() -> ShaderLibraryV2 {
+pub(super) fn deferred_library() -> ShaderLibraryV2 {
     let mut lib = storage_shader_library();
     let mk_b = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
         group,
@@ -386,6 +591,7 @@ fn deferred_library() -> ShaderLibraryV2 {
                 mk_b(0, 19, "plane1", BindingKind::Texture2D),
                 mk_b(0, 20, "plane2", BindingKind::Texture2D),
                 mk_b(0, 21, "plane3", BindingKind::Texture2D),
+                mk_b(0, 22, "irradiance_volume", ro_storage),
             ],
             stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
             capabilities: ShaderCapabilities::default(),
@@ -1016,20 +1222,17 @@ fn custom_deferred_shader_shares_gbuffer_and_non_deferred_routes_to_extras() {
 
 #[test]
 fn stencil_deferred_dispatches_only_active_shading_models_in_single_render_pass() {
-    let mut lib = deferred_library();
-    let mk_b = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
-        group,
-        binding,
-        name: name.into(),
-        kind,
-        stages: vec![Stage::Vertex, Stage::Fragment],
-        minimum_size: None,
-        fields: Vec::new(),
-    };
-    let ro_storage = BindingKind::Storage { read_only: true };
+    check_stencil_deferred_dispatch(false);
+}
 
-    // Upgrade DeferredLighting in this test library to 8 specialized variants (0..=7),
-    // with variant 1 (DefaultLit) stripping `gb_d`.
+#[test]
+fn stencil_deferred_accepts_legacy_default_lit_without_gbuffer_d() {
+    check_stencil_deferred_dispatch(true);
+}
+
+fn check_stencil_deferred_dispatch(legacy_default_lit: bool) {
+    let mut lib = deferred_library();
+    // Older libraries stripped gb_d only from the specialized DefaultLit variant.
     let dl = lib
         .shaders
         .iter_mut()
@@ -1047,7 +1250,7 @@ fn stencil_deferred_dispatches_only_active_shading_models_in_single_render_pass(
             &v.values,
             Some(&["DEFERRED_SHADING_MODEL".into()]),
         );
-        if sm == 1 {
+        if legacy_default_lit && sm == 1 {
             v.bindings.retain(|b| b.name != "gb_d");
         }
         dl.variants.push(v);
@@ -1185,5 +1388,4 @@ fn stencil_deferred_dispatches_only_active_shading_models_in_single_render_pass(
         vec![1, 7],
         "must emit exactly 2 specialized fullscreen lighting draws paired with active models [1, 7]"
     );
-    let _ = (mk_b, ro_storage);
 }

@@ -1,8 +1,48 @@
 //! Projective image formation through a symmetric thin lens. The aperture
 //! uses a cropped scene render, so objects hidden from the main camera can
 //! become visible through the glass. The fragment stage adds dispersion.
-use crate::fileloader::cooked::Transmission;
+use crate::fileloader::cooked::{AlphaMode, Transmission};
 use crate::foundation::math::{Mat4, Vec3, Vec4};
+use crate::render::shader::PipelineKey;
+use crate::rhi::gfx;
+
+// Object.flags_bits in scene_common.wesl. Coverage and refraction are independent:
+// a surviving MASK fragment covers the whole pixel, even in a planar capture.
+const FULL_COVERAGE: u32 = 1 << 3;
+const BLEND_BACKGROUND: u32 = 1 << 4;
+const LAYERED_SNAPSHOT: u32 = 1 << 5;
+
+pub(crate) enum GlassSource {
+    /// A cropped lens image or an opaque snapshot with no other transparent draw.
+    Direct,
+    /// Earlier back-to-front draws may have changed the destination since the copy.
+    LayeredSnapshot,
+    /// Captures and previews cannot recursively refract their own attachment.
+    DestinationOnly,
+}
+
+/// Apply only after resolving the authored shader variant, keeping its alpha clip.
+/// The transparent pass tests the opaque depth but cannot write or reuse it.
+pub(crate) fn configure_glass(key: &mut PipelineKey, alpha: AlphaMode, source: GlassSource) -> u32 {
+    key.depth_write = false;
+    let coverage = if matches!(alpha, AlphaMode::Opaque | AlphaMode::Mask) {
+        FULL_COVERAGE
+    } else {
+        0
+    };
+    let composite = match source {
+        GlassSource::DestinationOnly => BLEND_BACKGROUND,
+        GlassSource::LayeredSnapshot
+            if matches!(key.blend, gfx::Blend::Replace | gfx::Blend::Alpha) =>
+        {
+            LAYERED_SNAPSHOT
+        }
+        _ => return coverage,
+    };
+    // Keep reflected/emissive radiance independent of the transmitted fraction.
+    key.blend = gfx::Blend::Premultiply;
+    coverage | composite
+}
 
 #[derive(Clone)]
 pub struct Lens {

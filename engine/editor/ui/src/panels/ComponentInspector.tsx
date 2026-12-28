@@ -127,6 +127,7 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
         };
       case "falx.light":
         return { value: { kind: "point" } };
+      case "falx.baked_light_occluder":
       case "falx.environment":
         return { value: {} };
       case "falx.mesh_renderer": {
@@ -245,6 +246,14 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
         const title = componentLabel(type);
         const customization = customizationRegistry.getCustomization("component", type.key);
         const fields = componentToPropertyFields(type, item);
+        if (type.key === "falx.baked_light_occluder") {
+          // Reflected ranges validate scalars. These bounds apply to each axis
+          // separately, down to the smallest positive value shown by the input.
+          for (const field of fields) {
+            if (field.name === "half_extents") field.min = 0.0001;
+            if (field.name === "feather_min" || field.name === "feather_max") field.min = 0;
+          }
+        }
         const sectionsAll = groupPropertyFields(fields);
         const { matchedComponent, sections } = filterPropertySections(
           sectionsAll,

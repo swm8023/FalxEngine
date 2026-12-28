@@ -12,7 +12,7 @@ use crate::{
     render::material::DynamicMaterial,
     residency::AssetGroupProgress,
     scene::{
-        AssetHandle, MeshRenderer, Name, PRIORITY_HIGH, RenderCustomData, StreamRequest,
+        AssetHandle, GlobalRenderParams, MeshRenderer, Name, PRIORITY_HIGH, RenderCustomData, StreamRequest,
         StreamingSource, WorldStreamingState,
     },
     ui::{UiIdIndex, UiProgressBar, UiText, UiVisible},
@@ -143,6 +143,14 @@ impl GameplayContext<'_> {
         if let Some(dst) = self.world.global_params.custom.get_mut(slot) {
             *dst = value;
         }
+    }
+
+    /// Cross-fade dual-state lightmaps, irradiance and local reflections in
+    /// this world. 0 selects the primary bake and 1 the alternate. Non-finite
+    /// values reset to 0. Animate live lights separately with the same curve.
+    pub fn set_baked_lighting_blend(&mut self, blend: f32) {
+        self.world.global_params.baked_lighting_blend =
+            GlobalRenderParams::bounded_lighting_blend(blend);
     }
 
     /// Sets per-entity `Object.custom_data` without breaking material batching.

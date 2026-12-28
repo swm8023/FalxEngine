@@ -1,4 +1,4 @@
-use crate::ibl::cook_hdri_to_ibl;
+use crate::ibl::{MAX_REFLECTION_BYTES, companion_paths, cook_hdri_to_ibl, cook_local_reflections};
 use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
 use crate::import_texture::cook_texture_with_settings;
 use crate::material_v2::MaterialInheritanceGraph;
@@ -12,7 +12,7 @@ use crate::store::WorkspaceStore;
 use falx_runtime::fileloader::cooked::{FCOOK_ZSTD_MAGIC, is_zstd_fcook};
 use falx_runtime::{
     fileloader::{
-        cooked::{BehaviorAsset, CookedAsset, FontAsset, TextureAsset},
+        cooked::{BehaviorAsset, CookedAsset, FontAsset, IrradianceVolume, TextureAsset},
         material_v2::{MaterialRenderState, ResolvedMaterialV2},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
@@ -178,9 +178,22 @@ pub fn cook_record_uncached(
     } else {
         TextureSettings::default()
     };
-    cook_record_with_bytes(record, &src_bytes, platform, &settings, &|p| {
-        store.read_file(p)
-    })
+    cook_record_with_bytes(
+        record,
+        &src_bytes,
+        platform,
+        &settings,
+        &|p| store.read_file(p),
+        &|path, max_bytes| {
+            if !store.exists(path) {
+                return Ok(None);
+            }
+            if store.file_len(path)? > max_bytes as u64 {
+                return Err(Error(format!("{path}: environment companion exceeds size limit")));
+            }
+            store.read_file(path).map(Some)
+        },
+    )
 }
 
 /// A missing slot on a multi-part mesh is positional. Giving every unknown
@@ -193,12 +206,13 @@ fn inferred_slot(source: Option<AssetUid>, single_part: bool) -> String {
     }
 }
 
-fn cook_record_with_bytes(
+fn cook_record_with_bytes<T: AsRef<[u8]>>(
     record: &AssetRecord,
     src_bytes: &[u8],
     platform: CookPlatform,
     settings: &TextureSettings,
     read_rel: &dyn Fn(&str) -> Result<Vec<u8>>,
+    read_companion: &dyn Fn(&str, usize) -> Result<Option<T>>,
 ) -> Result<CookedAsset> {
     if record.meta_file.is_none() {
         return match record.kind {
@@ -239,7 +253,18 @@ fn cook_record_with_bytes(
         }
         MetaKind::Hdri => {
             let hdri_meta = meta.hdri.clone().unwrap_or_default();
-            let ibl = cook_hdri_to_ibl(src_bytes, &hdri_meta)?;
+            let [grid, capture] = companion_paths(&record.source_file);
+            let volume = read_companion(&grid, IrradianceVolume::MAX_BYTES)?
+                .map(|bytes| IrradianceVolume::decode(bytes.as_ref()))
+                .transpose()
+                .map_err(|e| Error(format!("{grid}: {e}")))?;
+            let reflections = read_companion(&capture, MAX_REFLECTION_BYTES)?
+                .map(|bytes| cook_local_reflections(bytes.as_ref()))
+                .transpose()
+                .map_err(|e| Error(format!("{capture}: {e}")))?;
+            let mut ibl = cook_hdri_to_ibl(src_bytes, &hdri_meta)?;
+            ibl.irradiance_volume = volume;
+            ibl.local_reflections = reflections;
             Ok(CookedAsset::Ibl(ibl))
         }
         MetaKind::Behavior => {
@@ -541,8 +566,54 @@ impl<'a> DiskCooker<'a> {
             }
             cooked_map.insert(uid, cooked);
         }
+        validate_dual_state_lightmaps(&cooked_map)?;
         Ok(cooked_map)
     }
+}
+
+/// Validate the final platform texture, including cache hits and partitioned scenes.
+/// A page may be shared by many renderers, so scan its AO channel only once.
+fn validate_dual_state_lightmaps(assets: &BTreeMap<AssetUid, CookedAsset>) -> Result<()> {
+    use falx_runtime::fileloader::cooked::{CookedPixelFormat, Lightmap, MeshRendererData};
+
+    let mut checked = BTreeSet::new();
+    for asset in assets.values() {
+        let rows = match asset {
+            CookedAsset::Scene(scene) => &scene.entities,
+            CookedAsset::Section(section) => &section.entities,
+            _ => continue,
+        };
+        for row in rows {
+            let Some(map) = row.read::<MeshRendererData>()?.and_then(|mr| mr.lightmap) else {
+                continue;
+            };
+            if !map.dual_state || !checked.insert(map.texture) {
+                continue;
+            }
+            let uid = map.texture;
+            let Some(CookedAsset::Texture(tex)) = assets.get(&uid) else {
+                return Err(Error(format!("entity {}: missing dual-state lightmap {uid}", row.id)));
+            };
+            tex.validate()?;
+            if !Lightmap::supports_dual_state(tex.dimension, tex.format, tex.width) {
+                return Err(Error(format!(
+                    "dual-state lightmap {uid} needs two equal block-aligned linear LDR pages, got {:?} {:?} {}x{}",
+                    tex.dimension, tex.format, tex.width, tex.height
+                )));
+            }
+            // Level zero is the only sampled level. Lossy block formats may
+            // quantize the same alpha differently for different RGB values.
+            if tex.format == CookedPixelFormat::Rgba8Unorm {
+                for row in tex.mips[0].data.chunks_exact(tex.width as usize * 4) {
+                    let (a, b) = row.split_at(row.len() / 2);
+                    if !a.chunks_exact(4).zip(b.chunks_exact(4)).all(|(a, b)| a[3] == b[3]) {
+                        return Err(Error(format!("dual-state lightmap {uid} has mismatched AO alpha")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Content-addressed per-platform lazy cooker backed by `.falx/cache/<platform>/<uid>.fcook`
@@ -737,6 +808,7 @@ impl<'a> LazyCooker<'a> {
             }
             cooked_map.insert(uid, cooked);
         }
+        validate_dual_state_lightmaps(&cooked_map)?;
         Ok(cooked_map)
     }
 
@@ -761,6 +833,7 @@ impl<'a> LazyCooker<'a> {
                     .cloned()
                     .ok_or_else(|| Error(format!("missing workspace file {p}")))
             },
+            &|path, _| Ok(self.files.get(path)),
         )
     }
 }
@@ -891,6 +964,103 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     #[test]
+    fn irradiance_and_local_reflection_companions_invalidate_both_cookers_without_changing_ibl_uid() {
+        use crate::registry::scan_workspace;
+        use crate::store::MemoryWorkspaceStore;
+        use falx_runtime::foundation::binary::Writer;
+
+        const VOLUME: &str = "assets/env/sky.hdr.irradiance.bin";
+        const CAPTURE: &str = "assets/env/sky.hdr.reflections.bin";
+        let uid = AssetUid::deterministic("test", "sky");
+        let mut meta = AssetMeta::new_hdri(uid);
+        meta.hdri = Some(crate::meta::HdriMeta {
+            skybox_size: 16,
+            irradiance_size: 8,
+            prefilter_size: 16,
+            brdf_lut_size: 16,
+        });
+        let mut files = BTreeMap::from([
+            ("assets/env/sky.hdr".into(), crate::ibl::generate_studio_hdr(8, 4)),
+            ("assets/env/sky.hdr.meta".into(), meta.to_toml_bytes().unwrap()),
+        ]);
+        let store = MemoryWorkspaceStore::from_files(files.clone());
+        let mut previous = None;
+        for (red, blue) in [
+            (None, None), (Some(0.25), None), (Some(0.75), None),
+            (Some(0.75), Some(1.)), (Some(0.75), Some(2.)),
+            (None, Some(2.)), (None, None),
+        ] {
+            if let Some(b) = blue {
+                let mut capture = Writer::default();
+                capture.bytes(b"FLXRCP01");
+                for field in [1, 16, 32] {
+                    capture.u32(field);
+                }
+                for f in [0., 0., 0., 1., -1., -1., -1., 0.2, 1., 1., 1., 1.] {
+                    capture.f32(f);
+                }
+                for _ in 0..32 * 16 {
+                    capture.u32(0);
+                    capture.u16(crate::compress::f32_to_f16(b));
+                }
+                store.write_file_atomic(CAPTURE, &capture.0).unwrap();
+                files.insert(CAPTURE.into(), capture.0);
+            } else if files.remove(CAPTURE).is_some() {
+                store.remove_file(CAPTURE).unwrap();
+            }
+            if let Some(r) = red {
+                let mut sidecar = Writer::default();
+                sidecar.bytes(b"FLXIRR01");
+                for f in [0., 0., 0., 1., 1., 1., 1., 0.5, 2., 2., 2., 0.1] {
+                    sidecar.f32(f);
+                }
+                for _ in 0..8 * 6 {
+                    for f in [r, 0.2, 0.1, 2.] {
+                        sidecar.f32(f);
+                    }
+                }
+                store.write_file_atomic(VOLUME, &sidecar.0).unwrap();
+                files.insert(VOLUME.into(), sidecar.0);
+            } else if files.remove(VOLUME).is_some() {
+                store.remove_file(VOLUME).unwrap();
+            }
+            let (registry, created) = scan_workspace(&mut files).unwrap();
+            assert!(created.is_empty());
+            let (disk_registry, created) = scan_store(&store).unwrap();
+            assert!(created.is_empty());
+            let record = registry.get(uid).unwrap();
+            assert_eq!(disk_registry.get(uid), Some(record));
+            assert_ne!(previous.as_ref(), Some(&record.source_hash));
+            previous = Some(record.source_hash.clone());
+            let mut cached = LazyCooker::new(&mut files, &registry);
+            let mut disk = DiskCooker::new(&store, &disk_registry);
+            let ibl = cached.cook_uid(uid, CookPlatform::Web).unwrap();
+            let ibl_disk = disk.cook_uid(uid, CookPlatform::Web).unwrap();
+            assert_eq!((cached.stats.cache_misses, disk.stats.cache_misses), (1, 1));
+            assert_eq!(ibl.encode().unwrap(), ibl_disk.encode().unwrap());
+            let CookedAsset::Ibl(ibl) = ibl else { panic!("expected IBL") };
+            assert_eq!(ibl.local_reflections.map(|atlas| {
+                let blue = &atlas.gpu_bytes()[68..70];
+                crate::compress::f16_to_f32(u16::from_le_bytes(blue.try_into().unwrap()))
+            }), blue);
+            assert_eq!(ibl.irradiance_volume.map(|v| {
+                f32::from_le_bytes(v.gpu_bytes()[48..52].try_into().unwrap())
+            }), red);
+            disk.cook_uid(uid, CookPlatform::Web).unwrap();
+            assert_eq!(disk.stats.cache_hits, 1);
+        }
+        store.write_file_atomic(VOLUME, b"broken").unwrap();
+        let (registry, _) = scan_store(&store).unwrap();
+        let error = DiskCooker::new(&store, &registry).cook_uid(uid, CookPlatform::Web).unwrap_err();
+        assert!(error.0.contains(VOLUME));
+        store.remove_file(VOLUME).unwrap();
+        store.write_file_atomic(CAPTURE, b"broken").unwrap();
+        let (registry, _) = scan_store(&store).unwrap();
+        let error = DiskCooker::new(&store, &registry).cook_uid(uid, CookPlatform::Web).unwrap_err();
+        assert!(error.0.contains(CAPTURE));
+    }
+
+    #[test]
     fn anonymous_mesh_ranges_stay_positional_while_known_slots_share_overrides() {
         use falx_runtime::fileloader::cooked::{MaterialOverride, MeshAsset};
         let body = AssetUid::deterministic("material", "body");
@@ -936,6 +1106,79 @@ mod tests {
             writer.write_image_data(&pixels).unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn dual_state_lightmap_roundtrips_both_cookers_and_checks_texture() {
+        use crate::registry::scan_workspace;
+        use crate::store::MemoryWorkspaceStore;
+        use falx_runtime::fileloader::cooked::{MeshRendererData, SceneAsset};
+
+        let scene_uid = AssetUid::deterministic("test", "dual-state-scene");
+        let tex_uid = AssetUid::deterministic("test", "dual-state-page");
+        let mesh = builtin_uids::plane_mesh();
+        let path = "assets/room.scene.toml";
+        let meta = AssetMeta::new_texture(tex_uid, "room_lightmap.png").to_toml_bytes().unwrap();
+        for (dual, width) in [(false, 3), (true, 4), (true, 3)] {
+            let flag = if dual { ", dual_state=true" } else { "" };
+            let src = format!(r#"
+format="falx.ecs"
+version=1
+kind="scene"
+name="Room"
+uid="{scene_uid}"
+next_id=2
+[[entities]]
+id=1
+[entities.components]
+"falx.name"={{version=1,value="Wall"}}
+"falx.hierarchy"={{version=1,order=0}}
+"falx.transform"={{version=1}}
+"falx.mesh_renderer"={{version=1,mesh="{mesh}",lightmap={{texture="{tex_uid}",scale=4.0,uv_transform=[0.5,1.0,0.25,0.0]{flag}}}}}
+"#);
+            let source = SceneToml::parse(path, src.as_bytes()).unwrap();
+            let saved = source.to_toml_bytes().unwrap();
+            assert_eq!(String::from_utf8_lossy(&saved).contains("dual_state"), dual);
+            assert_eq!(source.referenced_uids().iter().filter(|&&id| id == tex_uid).count(), 1);
+            let mut files = BTreeMap::from([
+                (path.into(), saved),
+                ("assets/room_lightmap.png".into(), make_png(width, 2, [80, 60, 40, 130])),
+                ("assets/room_lightmap.png.meta".into(), meta.clone()),
+            ]);
+            let store = MemoryWorkspaceStore::from_files(files.clone());
+            let (reg, _) = scan_workspace(&mut files).unwrap();
+            let (disk_reg, _) = scan_store(&store).unwrap();
+            let mut lazy = LazyCooker::new(&mut files, &reg);
+            let mut disk = DiskCooker::new(&store, &disk_reg);
+            for _ in 0..2 {
+                for result in [
+                    lazy.cook_closure(&[scene_uid], CookPlatform::Web),
+                    disk.cook_closure(&[scene_uid], CookPlatform::Web),
+                ] {
+                    if dual && width == 3 {
+                        assert!(result.err().unwrap().to_string().contains("dual-state lightmap"));
+                        continue;
+                    }
+                    let mut assets = result.unwrap();
+                    let CookedAsset::Scene(scene) = &assets[&scene_uid] else { panic!() };
+                    let bytes = scene.encode().unwrap();
+                    assert_eq!(&bytes[8..12], &8u32.to_le_bytes());
+                    let decoded = SceneAsset::decode(&bytes).unwrap();
+                    let map = decoded.entities[0].require::<MeshRendererData>().unwrap().lightmap.unwrap();
+                    assert_eq!(map.dual_state, dual);
+                    assert_eq!(map.texture, tex_uid);
+                    assert_eq!(map.uv_transform, [0.5, 1., 0.25, 0.]);
+                    assert_eq!(map.scale, 4.);
+                    if dual {
+                        let Some(CookedAsset::Texture(tex)) = assets.get_mut(&tex_uid) else { panic!() };
+                        *tex.mips[0].data.last_mut().unwrap() = 0;
+                        let err = validate_dual_state_lightmaps(&assets).unwrap_err();
+                        assert!(err.to_string().contains("AO alpha"));
+                    }
+                }
+            }
+            assert!(lazy.stats.cache_hits > 0 && disk.stats.cache_hits > 0);
+        }
     }
 
     #[test]

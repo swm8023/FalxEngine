@@ -930,12 +930,153 @@ impl TextureAsset {
     }
 }
 
+/// Optional FLXIRR01/02 companion to an environment. The byte layout after the
+/// magic is shared by the Blender baker and the read-only lighting buffer.
+/// Keep the bytes private so later uploads never need to revalidate the grid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrradianceVolume(Vec<u8>);
+
+impl IrradianceVolume {
+    const MAGIC: &'static [u8; 8] = b"FLXIRR01";
+    const DUAL_MAGIC: &'static [u8; 8] = b"FLXIRR02";
+    const MAX_PROBES: usize = 262_144;
+    const PROBE_BYTES: usize = 6 * 16;
+    pub const MAX_BYTES: usize = 8 + 3 * 16 + 2 * Self::MAX_PROBES * Self::PROBE_BYTES;
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes);
+        let magic = r.bytes(8)?;
+        let dual = magic == Self::DUAL_MAGIC;
+        ensure(dual || magic == Self::MAGIC, "invalid irradiance volume signature")?;
+        // origin.xyz in world units, linear gain
+        for _ in 0..3 {
+            ensure(r.f32()?.abs() <= 1e8, "invalid irradiance volume origin")?;
+        }
+        ensure((0.0..=256.0).contains(&r.f32()?), "invalid irradiance gain")?;
+        // step.xyz in world units, boundary fade in cells
+        for _ in 0..3 {
+            ensure((1e-4..=1e6).contains(&r.f32()?), "invalid irradiance spacing")?;
+        }
+        ensure((0.0..=1024.0).contains(&r.f32()?), "invalid irradiance fade")?;
+        // Integer-valued dimensions stored as f32 for uniform vec4 addressing.
+        let mut count = 1;
+        for _ in 0..3 {
+            let dim = r.f32()?;
+            ensure(
+                dim >= 2.0 && dim.fract() == 0.0 && dim <= (Self::MAX_PROBES / count) as f32,
+                "invalid irradiance grid dimensions",
+            )?;
+            count *= dim as usize;
+        }
+        ensure((0.0..=1.0).contains(&r.f32()?), "invalid irradiance normal bias")?;
+        let state_bytes = count * Self::PROBE_BYTES;
+        let states = if dual { 2 } else { 1 };
+        ensure(r.remaining() == states * state_bytes, "invalid irradiance data length")?;
+        if dual {
+            // One lattice and visibility field serves both light states.
+            // Reject captures made with different occluders or transforms.
+            let (a, b) = bytes[bytes.len() - r.remaining()..].split_at(state_bytes);
+            ensure(
+                a.chunks_exact(16).zip(b.chunks_exact(16)).all(|(x, y)| x[12..] == y[12..]),
+                "irradiance states must share visibility",
+            )?;
+        }
+        // X fastest. Each probe has +X,-X,+Y,-Y,+Z,-Z linear E/pi and the
+        // corresponding distance to an occluder, measured in cells.
+        for _ in 0..states * count * 6 * 4 {
+            ensure((0.0..=65504.0).contains(&r.f32()?), "invalid irradiance sample")?;
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+
+    pub fn gpu_bytes(&self) -> &[u8] {
+        &self.0[Self::MAGIC.len()..]
+    }
+}
+
+/// GGX-filtered octahedral maps for a bounded set of local reflection probes.
+/// All offsets are vec4 indices in the shared environment storage buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReflectionAtlas(Vec<u8>);
+
+impl ReflectionAtlas {
+    pub const MAGIC: &'static [u8; 8] = b"FLXRFL01";
+    pub const DUAL_MAGIC: &'static [u8; 8] = b"FLXRFL02";
+    pub const MAX_PROBES: u32 = 8;
+    pub const DESCRIPTOR_BYTES: usize = 48;
+
+    /// Each probe has a one-texel seam gutter at every mip. Stop at 4x4 so
+    /// directions are still defined for a fully rough, coloured environment.
+    pub fn layout(count: u32, size: u32) -> Result<[u32; 4]> {
+        ensure((1..=Self::MAX_PROBES).contains(&count), "invalid reflection count")?;
+        ensure(
+            (16..=512).contains(&size) && size.is_power_of_two(),
+            "invalid reflection map size",
+        )?;
+        let max_mip = size.ilog2() - 2;
+        let stride = (0..=max_mip).map(|m| ((size >> m) + 2).pow(2) / 2).sum();
+        Ok([count, size, stride, max_mip])
+    }
+
+    pub fn validate_descriptors(bytes: &[u8]) -> Result<()> {
+        let mut r = Reader::new(bytes);
+        while r.remaining() != 0 {
+            let position = [r.f32()?, r.f32()?, r.f32()?];
+            let gain = r.f32()?;
+            let min = [r.f32()?, r.f32()?, r.f32()?];
+            let fade = r.f32()?;
+            let max = [r.f32()?, r.f32()?, r.f32()?];
+            let weight = r.f32()?;
+            ReflectionProbe { position, min, max }.validate()?;
+            ensure(
+                (0..3).all(|i| min[i] >= -1e8 && max[i] <= 1e8 && max[i] - min[i] >= 1e-4)
+                    && (0.0..=256.0).contains(&gain)
+                    && fade > 0.0 && fade <= 1e6
+                    && (0.0..=256.0).contains(&weight),
+                "invalid local reflection parameters",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn split_prefix(bytes: &[u8]) -> Result<(Self, &[u8])> {
+        let mut r = Reader::new(bytes);
+        let magic = r.bytes(8)?;
+        let dual = magic == Self::DUAL_MAGIC;
+        ensure(dual || magic == Self::MAGIC, "invalid reflection atlas signature")?;
+        let [count, _, stride, max_mip] = Self::layout(r.u32()?, r.u32()?)?;
+        ensure(r.u32()? == stride && r.u32()? == max_mip, "invalid reflection atlas layout")?;
+        Self::validate_descriptors(r.bytes(count as usize * Self::DESCRIPTOR_BYTES)?)?;
+        let states = if dual { 2 } else { 1 };
+        let pixels = r.bytes((states * count * stride * 16) as usize)?;
+        // Only finite, non-negative half floats are valid scene radiance.
+        ensure(
+            pixels.chunks_exact(2).all(|h| u16::from_le_bytes([h[0], h[1]]) <= 0x7bff),
+            "invalid reflection sample",
+        )?;
+        let (atlas, rest) = bytes.split_at(bytes.len() - r.remaining());
+        Ok((Self(atlas.to_vec()), rest))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let (atlas, rest) = Self::split_prefix(bytes)?;
+        ensure(rest.is_empty(), "unexpected trailing reflection data")?;
+        Ok(atlas)
+    }
+
+    pub fn gpu_bytes(&self) -> &[u8] {
+        &self.0[Self::MAGIC.len()..]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IblAsset {
     pub skybox: TextureAsset,
     pub irradiance: TextureAsset,
     pub prefilter: TextureAsset,
     pub brdf_lut: TextureAsset,
+    pub irradiance_volume: Option<IrradianceVolume>,
+    pub local_reflections: Option<ReflectionAtlas>,
 }
 
 impl IblAsset {
@@ -962,6 +1103,13 @@ impl IblAsset {
         self.irradiance.write_body(&mut w)?;
         self.prefilter.write_body(&mut w)?;
         self.brdf_lut.write_body(&mut w)?;
+        if let Some(atlas) = &self.local_reflections {
+            w.bytes(&atlas.0);
+        }
+        if let Some(volume) = &self.irradiance_volume {
+            w.bytes(&volume.0);
+        }
+        ensure(w.0.len() as u64 <= MAX_COOKED_ENTRY, "IBL exceeds size limit")?;
         Ok(w.0)
     }
 
@@ -973,12 +1121,23 @@ impl IblAsset {
         let mut r = Reader::new(bytes);
         ensure(r.bytes(8)? == IBL_MAGIC, "invalid IBL signature")?;
         ensure(r.u32()? == COOKED_FORMAT_VERSION, "unsupported IBL version")?;
-        let ibl = Self {
+        let mut ibl = Self {
             skybox: TextureAsset::read_body(&mut r)?,
             irradiance: TextureAsset::read_body(&mut r)?,
             prefilter: TextureAsset::read_body(&mut r)?,
             brdf_lut: TextureAsset::read_body(&mut r)?,
+            irradiance_volume: None,
+            local_reflections: None,
         };
+        let mut tail = r.bytes(r.remaining())?;
+        if tail.starts_with(ReflectionAtlas::MAGIC) || tail.starts_with(ReflectionAtlas::DUAL_MAGIC) {
+            let (atlas, rest) = ReflectionAtlas::split_prefix(tail)?;
+            ibl.local_reflections = Some(atlas);
+            tail = rest;
+        }
+        if !tail.is_empty() {
+            ibl.irradiance_volume = Some(IrradianceVolume::decode(tail)?);
+        }
         r.done()?;
         ibl.validate()?;
         Ok(ibl)
@@ -1222,12 +1381,34 @@ pub struct Lightmap {
     pub texture: AssetUid,
     pub uv_transform: [f32; 4],
     pub scale: f32,
+    /// Two equal, side-by-side LDR pages (A on the left, B on the right).
+    /// Both use this page-relative UV transform, decode scale and the same AO alpha.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dual_state: bool,
     /// Column-major world transform at bake time, for moved-object fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baked_model: Option<[f32; 16]>,
 }
 
 impl Lightmap {
+    /// Each half must start on its own block, even if the GPU decodes a
+    /// compressed source to RGBA8 during upload. RGB stores linear sqrt(E/scale).
+    pub fn supports_dual_state(
+        dimension: CookedTextureDimension,
+        format: CookedPixelFormat,
+        width: u32,
+    ) -> bool {
+        use CookedPixelFormat::*;
+        dimension == CookedTextureDimension::D2
+            && width > 0
+            && width.is_multiple_of(2 * format.block_dimensions().0)
+            && matches!(
+                format,
+                Rgba8Unorm | Bc1RgbaUnorm | Bc3RgbaUnorm | Bc7RgbaUnorm
+                    | Astc4x4Unorm | Astc6x6Unorm
+            )
+    }
+
     pub fn validate(&self) -> Result<()> {
         let [x, y, u, v] = self.uv_transform;
         ensure(
@@ -1239,6 +1420,7 @@ impl Lightmap {
                 && u + x <= 1.00001
                 && v + y <= 1.00001
                 && (0.0..=65504.).contains(&self.scale)
+                && (!self.dual_state || self.scale > 0.)
                 && self
                     .baked_model
                     .is_none_or(|m| m.into_iter().all(f32::is_finite)),
@@ -1540,9 +1722,6 @@ pub(super) fn validate_scene_entities(
         }
         if let Some(probe) = e.environment.and_then(|e| e.probe) {
             probe.validate()?;
-        }
-        if let Some(map) = e.mesh_renderer.as_ref().and_then(|m| m.lightmap) {
-            map.validate()?;
         }
         if let Some([x, y, z, d]) = e.mesh_renderer.as_ref().and_then(|m| m.reflection_plane) {
             ensure(
@@ -1939,6 +2118,48 @@ mod tests {
     }
 
     #[test]
+    fn dual_state_lightmap_defaults_and_layout_validation() {
+        use CookedPixelFormat::*;
+        use CookedTextureDimension::*;
+
+        let uid = AssetUid::deterministic("test", "baked");
+        let legacy = serde_json::json!({
+            "texture": uid, "uv_transform": [0.5, 1.0, 0.25, 0.0], "scale": 4.0
+        });
+        let mut map: Lightmap = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!map.dual_state);
+        assert_eq!(serde_json::to_value(map).unwrap(), legacy);
+        map.dual_state = true;
+        map.validate().unwrap();
+        let mut value = serde_json::to_value(map).unwrap();
+        assert_eq!(value["dual_state"], true);
+        assert_eq!(serde_json::from_value::<Lightmap>(value.clone()).unwrap(), map);
+        value["dual_state"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<Lightmap>(value).is_err());
+        for scale in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+            assert!(Lightmap { scale, ..map }.validate().is_err());
+        }
+        map.uv_transform[2] = 0.75;
+        assert!(map.validate().is_err());
+
+        assert!(Lightmap::supports_dual_state(D2, Rgba8Unorm, 2));
+        assert!(Lightmap::supports_dual_state(D2, Rgba8Unorm, 4096));
+        assert!(Lightmap::supports_dual_state(D2, Astc4x4Unorm, 1024));
+        for (dim, format, width) in [
+            (D2, Rgba8Unorm, 0),
+            (D2, Rgba8Unorm, 3),
+            (D2, Rgba8UnormSrgb, 8),
+            (D2, Rgba16Float, 8),
+            (D2, Bc5RgUnorm, 8),
+            (D2, Bc7RgbaUnorm, 12),
+            (Cube, Rgba8Unorm, 8),
+            (D2Array, Rgba8Unorm, 8),
+        ] {
+            assert!(!Lightmap::supports_dual_state(dim, format, width));
+        }
+    }
+
+    #[test]
     fn interior_lighting_roundtrip_and_invalid_placements() {
         let tex = AssetUid::deterministic("test", "GI");
         let renderer = MeshRendererData {
@@ -1954,6 +2175,7 @@ mod tests {
                 texture: tex,
                 uv_transform: [0.25, 0.25, 0.5, 0.5],
                 scale: 13.6,
+                dual_state: false,
                 baked_model: Some([
                     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
                 ]),
@@ -2051,6 +2273,139 @@ mod tests {
     }
 
     #[test]
+    fn baked_lighting_dual_states_roundtrip_and_require_consistent_visibility() {
+        let mut grid = Writer::default();
+        grid.bytes(b"FLXIRR02");
+        for f in [-2., 0., 1., 1., 0.5, 0.5, 1., 0.75, 2., 2., 2., 0.12] {
+            grid.f32(f);
+        }
+        for red in [1., 0.1] {
+            for _ in 0..8 * 6 {
+                for f in [red, 0.5, 0.2, 2.] {
+                    grid.f32(f);
+                }
+            }
+        }
+        let volume = IrradianceVolume::decode(&grid.0).unwrap();
+        assert_eq!(volume.gpu_bytes().len(), 48 + 2 * 8 * 96);
+        assert!(IrradianceVolume::decode(&grid.0[..56 + 8 * 96]).is_err());
+        let end = grid.0.len();
+        grid.0[end - 4..].copy_from_slice(&0.25f32.to_le_bytes());
+        assert!(IrradianceVolume::decode(&grid.0).is_err());
+
+        let mut raw = Writer::default();
+        raw.bytes(ReflectionAtlas::DUAL_MAGIC);
+        let layout = ReflectionAtlas::layout(1, 16).unwrap();
+        for value in layout {
+            raw.u32(value);
+        }
+        for f in [0., 0., 0., 1., -1., -1., -1., 0.1, 1., 1., 1., 0.] {
+            raw.f32(f);
+        }
+        raw.bytes(&vec![0; layout[2] as usize * 16]);
+        assert!(ReflectionAtlas::decode(&raw.0).is_err());
+        raw.bytes(&vec![0; layout[2] as usize * 16]);
+        let atlas = ReflectionAtlas::decode(&raw.0).unwrap();
+        let end = raw.0.len();
+        raw.0[end - 2..].copy_from_slice(&0x7fffu16.to_le_bytes());
+        assert!(ReflectionAtlas::decode(&raw.0).is_err());
+        let mut lut = sample_cube_tex(2);
+        lut.dimension = CookedTextureDimension::D2;
+        lut.layers = 1;
+        lut.mips[0].data.truncate(2 * 2 * 8);
+        let ibl = IblAsset {
+            skybox: sample_cube_tex(2),
+            irradiance: sample_cube_tex(2),
+            prefilter: sample_cube_tex(2),
+            brdf_lut: lut,
+            irradiance_volume: Some(volume),
+            local_reflections: Some(atlas),
+        };
+        assert_eq!(IblAsset::decode(&ibl.encode().unwrap()).unwrap(), ibl);
+    }
+
+    #[test]
+    fn local_reflection_atlas_checks_dimensions_descriptors_and_complete_pixels() {
+        let mut raw = Writer::default();
+        raw.bytes(ReflectionAtlas::MAGIC);
+        let layout = ReflectionAtlas::layout(1, 16).unwrap();
+        assert_eq!(layout, [1, 16, (18 * 18 + 10 * 10 + 6 * 6) / 2, 2]);
+        for field in layout {
+            raw.u32(field);
+        }
+        for v in [0., 0., 0., 1., -2., -1., -1., 0.1, 2., 1., 1., 1.] {
+            raw.f32(v);
+        }
+        raw.bytes(&vec![0; layout[2] as usize * 16]);
+        let atlas = ReflectionAtlas::decode(&raw.0).unwrap();
+        assert_eq!(atlas.gpu_bytes(), &raw.0[8..]);
+        for (count, size) in [(0, 16), (9, 16), (4, 0), (1, 33), (8, 1024)] {
+            assert!(ReflectionAtlas::layout(count, size).is_err());
+        }
+        for (i, word) in [
+            (0, 0), (2, 0), (3, 1), (4, f32::NAN.to_bits()), (8, 0),
+            (11, 0), (15, (-1f32).to_bits()), (16, 0x7c00),
+        ] {
+            let mut bad = raw.0.clone();
+            bad[8 + i * 4..12 + i * 4].copy_from_slice(&word.to_le_bytes());
+            assert!(ReflectionAtlas::decode(&bad).is_err(), "field {i}");
+        }
+        assert!(ReflectionAtlas::decode(&raw.0[..raw.0.len() - 1]).is_err());
+        raw.u8(0);
+        assert!(ReflectionAtlas::decode(&raw.0).is_err());
+    }
+
+    #[test]
+    fn irradiance_volume_preserves_legacy_ibl_and_rejects_bad_grids() {
+        let mut lut = sample_cube_tex(2);
+        lut.dimension = CookedTextureDimension::D2;
+        lut.layers = 1;
+        lut.mips[0].data.truncate(2 * 2 * 8);
+        let mut ibl = IblAsset {
+            skybox: sample_cube_tex(2),
+            irradiance: sample_cube_tex(2),
+            prefilter: sample_cube_tex(2),
+            brdf_lut: lut,
+            irradiance_volume: None,
+            local_reflections: None,
+        };
+        let legacy = ibl.encode().unwrap();
+        assert_eq!(IblAsset::decode(&legacy).unwrap(), ibl);
+        let mut sidecar = Writer::default();
+        sidecar.bytes(b"FLXIRR01");
+        for f in [-2., 0., 1., 1., 0.5, 0.5, 1., 0.75, 2., 2., 2., 0.12] {
+            sidecar.f32(f);
+        }
+        for _ in 0..8 * 6 {
+            for f in [1., 0.5, 0.2, 2.] {
+                sidecar.f32(f);
+            }
+        }
+        let volume = IrradianceVolume::decode(&sidecar.0).unwrap();
+        assert_eq!(volume.gpu_bytes(), &sidecar.0[8..]);
+        ibl.irradiance_volume = Some(volume);
+        let mut extended = legacy;
+        extended.extend_from_slice(&sidecar.0);
+        assert_eq!(ibl.encode().unwrap(), extended);
+        assert_eq!(IblAsset::decode(&extended).unwrap(), ibl);
+        for (index, value) in [
+            (0, f32::NAN), (3, -1.), (4, 0.), (7, -1.), (8, 2.5),
+            (9, 1.), (10, 1e20), (11, 2.), (12, -0.1), (15, f32::INFINITY),
+        ] {
+            let mut bad = sidecar.0.clone();
+            bad[8 + 4 * index..12 + 4 * index].copy_from_slice(&value.to_le_bytes());
+            assert!(IrradianceVolume::decode(&bad).is_err(), "field {index}");
+        }
+        for count in [1, 8, 56, sidecar.0.len() - 1] {
+            assert!(IrradianceVolume::decode(&sidecar.0[..count]).is_err());
+        }
+        extended.push(0);
+        assert!(IblAsset::decode(&extended).is_err());
+        sidecar.0[7] = b'2';
+        assert!(IrradianceVolume::decode(&sidecar.0).is_err());
+    }
+
+    #[test]
     fn all_cooked_asset_formats_roundtrip() {
         let mat_uid = AssetUid::deterministic("test", "/assets/mat/copper");
         let tex_uid = AssetUid::deterministic("test", "/assets/tex/albedo");
@@ -2134,6 +2489,8 @@ mod tests {
             skybox: sample_cube_tex(4),
             irradiance: sample_cube_tex(2),
             prefilter: sample_cube_tex(4),
+            irradiance_volume: None,
+            local_reflections: None,
             brdf_lut: TextureAsset {
                 width: 4,
                 height: 4,

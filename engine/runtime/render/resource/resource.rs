@@ -5,8 +5,8 @@ pub mod decode;
 
 use crate::fileloader::{
     cooked::{
-        CookedTextureDimension, FilterMode, IblAsset, MeshAsset, ResolvedMaterialV2, SamplerConfig,
-        SubMesh, TextureAssetRef, WrapMode,
+        CookedTextureDimension, FilterMode, IblAsset, Lightmap, MeshAsset, ResolvedMaterialV2,
+        SamplerConfig, SubMesh, TextureAssetRef, WrapMode,
     },
     shader::{Binding, BindingKind},
     shader_v2::{MaterialLayout, TextureFallback},
@@ -14,6 +14,7 @@ use crate::fileloader::{
 };
 use crate::foundation::{Error, Result};
 use crate::render::material::{MaterialBindGroupCache, MaterialHeap};
+use crate::render::scene_draw::shadow_blocks::ShadowBlocks;
 use crate::residency::GpuResidencyEvent;
 use crate::rhi::{gfx, gpu};
 use crate::scene::{AssetHandle, AssetStore};
@@ -25,6 +26,11 @@ use std::sync::Arc;
 pub(crate) type SharedGpuMesh = std::rc::Rc<GpuMesh>;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type SharedGpuMesh = std::sync::Arc<GpuMesh>;
+
+struct CachedMesh {
+    gpu: SharedGpuMesh,
+    shadow_blocks: Option<Arc<ShadowBlocks>>,
+}
 
 #[derive(Clone)]
 pub struct GpuMesh {
@@ -45,6 +51,8 @@ pub struct GpuMesh {
 pub struct GpuTexture {
     pub version: u64,
     pub dimension: CookedTextureDimension,
+    /// Retained after CPU texture eviction, including compressed fallback uploads.
+    pub supports_dual_state_lightmap: bool,
     pub texture: gfx::Texture,
     pub view: gfx::TextureView,
     pub sampler: gfx::Sampler,
@@ -59,6 +67,8 @@ pub struct GpuIbl {
     pub prefilter_view: gfx::TextureView,
     pub prefilter_max_mip: f32,
     pub brdf_lut_view: gfx::TextureView,
+    pub irradiance_volume: Option<gfx::Buffer>,
+    pub local_reflections_offset: u32,
     pub sampler: gfx::Sampler,
     pub vram_bytes: u64,
     _textures: Vec<gfx::Texture>,
@@ -111,7 +121,7 @@ pub struct FallbackGpuResources {
 pub struct GpuResourceCache {
     pub(crate) skinning: crate::render::skinning::SkinCache,
     device_id: Option<gfx::DeviceId>,
-    meshes: HashMap<AssetUid, SharedGpuMesh>,
+    meshes: HashMap<AssetUid, CachedMesh>,
     textures: HashMap<AssetUid, GpuTexture>,
     ibls: HashMap<AssetUid, GpuIbl>,
     materials: MaterialBindGroupCache,
@@ -179,9 +189,9 @@ impl GpuResourceCache {
                 let Some(old) = self.meshes.remove(&uid) else {
                     return false;
                 };
-                let bytes = old.vram_bytes;
+                let bytes = old.gpu.vram_bytes;
                 self.active_vram_bytes = self.active_vram_bytes.saturating_sub(bytes);
-                self.retire_object(bytes, RetiredGpuObject::Mesh(old));
+                self.retire_object(bytes, RetiredGpuObject::Mesh(old.gpu));
                 self.residency_events
                     .push(GpuResidencyEvent::Evicted { uid, kind });
                 true
@@ -246,7 +256,10 @@ impl GpuResourceCache {
         // A fresh lifecycle manager can reuse an existing render cache. Cache hits
         // need the same acknowledgement as newly uploaded resources.
         let resident = match kind {
-            ResourceKind::Mesh => self.meshes.get(&uid).map(|g| (g.version, g.vram_bytes)),
+            ResourceKind::Mesh => self
+                .meshes
+                .get(&uid)
+                .map(|m| (m.gpu.version, m.gpu.vram_bytes)),
             ResourceKind::Texture => self.textures.get(&uid).map(|g| (g.version, g.vram_bytes)),
             ResourceKind::Ibl => self.ibls.get(&uid).map(|g| (g.version, g.vram_bytes)),
             _ => None,
@@ -324,25 +337,7 @@ impl GpuResourceCache {
         let Some((ver, asset)) = store.get_mesh(handle) else {
             return Ok(None);
         };
-        let uid = handle.uid;
-        let needs_upload = self.meshes.get(&uid).is_none_or(|g| g.version != ver);
-        if needs_upload {
-            let gpu_mesh = upload_mesh(device, ver, &asset)?;
-            let vram_bytes = gpu_mesh.vram_bytes;
-            if let Some(old) = self.meshes.insert(uid, SharedGpuMesh::new(gpu_mesh)) {
-                let old_bytes = old.vram_bytes;
-                self.active_vram_bytes = self.active_vram_bytes.saturating_sub(old_bytes);
-                self.retire_object(old_bytes, RetiredGpuObject::Mesh(old));
-            }
-            self.active_vram_bytes = self.active_vram_bytes.saturating_add(vram_bytes);
-            self.residency_events.push(GpuResidencyEvent::Ready {
-                uid,
-                kind: ResourceKind::Mesh,
-                version: ver,
-                vram_bytes,
-            });
-        }
-        Ok(self.meshes.get(&uid))
+        self.cache_mesh(device, handle.uid, ver, &asset).map(Some)
     }
 
     pub(crate) fn shared_mesh(
@@ -361,14 +356,27 @@ impl GpuResourceCache {
                 (fb.uid, v, a)
             }
         };
-        let needs_upload = self.meshes.get(&uid).is_none_or(|g| g.version != ver);
+        self.cache_mesh(device, uid, ver, &asset)
+    }
+
+    fn cache_mesh(
+        &mut self,
+        device: &dyn gpu::Device,
+        uid: AssetUid,
+        ver: u64,
+        asset: &MeshAsset,
+    ) -> Result<&SharedGpuMesh> {
+        let needs_upload = self.meshes.get(&uid).is_none_or(|m| m.gpu.version != ver);
         if needs_upload {
-            let gpu_mesh = upload_mesh(device, ver, &asset)?;
-            let vram_bytes = gpu_mesh.vram_bytes;
-            if let Some(old) = self.meshes.insert(uid, SharedGpuMesh::new(gpu_mesh)) {
-                let old_bytes = old.vram_bytes;
+            let mesh = CachedMesh {
+                gpu: SharedGpuMesh::new(upload_mesh(device, ver, asset)?),
+                shadow_blocks: ShadowBlocks::build(asset).map(Arc::new),
+            };
+            let vram_bytes = mesh.gpu.vram_bytes;
+            if let Some(old) = self.meshes.insert(uid, mesh) {
+                let old_bytes = old.gpu.vram_bytes;
                 self.active_vram_bytes = self.active_vram_bytes.saturating_sub(old_bytes);
-                self.retire_object(old_bytes, RetiredGpuObject::Mesh(old));
+                self.retire_object(old_bytes, RetiredGpuObject::Mesh(old.gpu));
             }
             self.active_vram_bytes = self.active_vram_bytes.saturating_add(vram_bytes);
             self.residency_events.push(GpuResidencyEvent::Ready {
@@ -378,7 +386,20 @@ impl GpuResourceCache {
                 vram_bytes,
             });
         }
-        Ok(&self.meshes[&uid])
+        Ok(&self.meshes[&uid].gpu)
+    }
+
+    pub(crate) fn shadow_blocks(
+        &self,
+        uid: AssetUid,
+        mesh: &SharedGpuMesh,
+    ) -> Option<Arc<ShadowBlocks>> {
+        // A different view may have replaced this UID since the queue was collected.
+        let cached = self.meshes.get(&uid)?;
+        if !SharedGpuMesh::ptr_eq(&cached.gpu, mesh) {
+            return None;
+        }
+        cached.shadow_blocks.clone()
     }
 
     pub fn texture_by_uid(
@@ -747,11 +768,11 @@ fn create_fallbacks(device: &dyn gpu::Device) -> Result<FallbackGpuResources> {
     let empty_layout = device.bind_group_layout(&[])?;
     let empty_bind_group = device.bind_group(&empty_layout, &[])?;
 
+    // One zero vec4 doubles as a disabled irradiance volume (gain = 0).
+    let empty_tiles = device.buffer(16, gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST)?;
+    device.upload_buffer(&empty_tiles, 0, &[0; 16])?;
     Ok(FallbackGpuResources {
-        empty_tiles: device.buffer(
-            16,
-            gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
-        )?,
+        empty_tiles,
         empty_layout,
         empty_bind_group,
         white_view,
@@ -940,6 +961,11 @@ fn upload_texture(
     Ok(GpuTexture {
         version,
         dimension: asset.dimension,
+        supports_dual_state_lightmap: Lightmap::supports_dual_state(
+            asset.dimension,
+            asset.format,
+            asset.width,
+        ),
         texture,
         view,
         sampler,
@@ -953,11 +979,34 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
     let irr = upload_texture(device, version, &asset.irradiance.as_borrowed())?;
     let pre = upload_texture(device, version, &asset.prefilter.as_borrowed())?;
     let lut = upload_texture(device, version, &asset.brdf_lut.as_borrowed())?;
+    // A single storage binding covers both optional datasets. A reflection-only
+    // IBL starts with a zero diffuse gain, just like the empty fallback buffer.
+    let mut local_reflections_offset = 0;
+    let (irradiance_volume, volume_bytes) = if asset.irradiance_volume.is_some()
+        || asset.local_reflections.is_some()
+    {
+        let grid = asset.irradiance_volume.as_ref().map_or(&[0u8; 16][..], |v| v.gpu_bytes());
+        let atlas = asset.local_reflections.as_ref().map_or(&[][..], |v| v.gpu_bytes());
+        let size = (grid.len() + atlas.len()) as u64;
+        let buffer = device.buffer(
+            size,
+            gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
+        )?;
+        device.upload_buffer(&buffer, 0, grid)?;
+        if !atlas.is_empty() {
+            local_reflections_offset = (grid.len() / 16) as u32;
+            device.upload_buffer(&buffer, grid.len() as u64, atlas)?;
+        }
+        (Some(buffer), size)
+    } else {
+        (None, 0)
+    };
     let vram_bytes = sky
         .vram_bytes
         .saturating_add(irr.vram_bytes)
         .saturating_add(pre.vram_bytes)
-        .saturating_add(lut.vram_bytes);
+        .saturating_add(lut.vram_bytes)
+        .saturating_add(volume_bytes);
     let sampler = device.sampler_with(gfx::SamplerDesc {
         address_u: gfx::AddressMode::ClampToEdge,
         address_v: gfx::AddressMode::ClampToEdge,
@@ -975,6 +1024,8 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
         prefilter_view: pre.view,
         prefilter_max_mip: asset.prefilter.mips.len().saturating_sub(1) as f32,
         brdf_lut_view: lut.view,
+        irradiance_volume,
+        local_reflections_offset,
         sampler,
         vram_bytes,
         _textures: vec![sky.texture, irr.texture, pre.texture, lut.texture],
@@ -1019,6 +1070,41 @@ mod tests {
         CookedPixelFormat, CookedTextureDimension, TextureAsset, TextureMip,
     };
     use crate::render::graph::tests::FakeDevice;
+
+    #[test]
+    fn shadow_blocks_follow_the_uploaded_mesh_across_replacement_and_eviction() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = GpuResourceCache::default();
+        cache.ensure_device(&device).unwrap();
+        let uid = AssetUid::deterministic("test", "shadow_blocks");
+        let store = AssetStore::default();
+        let mut mesh = crate::scene::assets::fallback_cube_mesh();
+        mesh.indices = [0, 1, 2].repeat(16_384);
+        mesh.submeshes[0].index_count = mesh.indices.len() as u32;
+        let handle = store.upsert_mesh(uid, Arc::new(mesh.clone()));
+        let gpu = cache.shared_mesh(&device, &store, handle).unwrap().clone();
+        let blocks = cache.shadow_blocks(uid, &gpu).unwrap();
+        let same = cache
+            .try_shared_mesh(&device, &store, handle)
+            .unwrap()
+            .unwrap()
+            .clone();
+        assert!(Arc::ptr_eq(
+            &blocks,
+            &cache.shadow_blocks(uid, &same).unwrap()
+        ));
+
+        mesh.vertices[0].position[0] *= -1.;
+        let handle = store.upsert_mesh(uid, Arc::new(mesh));
+        let replaced = cache.shared_mesh(&device, &store, handle).unwrap().clone();
+        assert!(cache.shadow_blocks(uid, &gpu).is_none());
+        assert!(!Arc::ptr_eq(
+            &blocks,
+            &cache.shadow_blocks(uid, &replaced).unwrap()
+        ));
+        assert!(cache.evict_uid(ResourceKind::Mesh, uid));
+        assert!(cache.shadow_blocks(uid, &replaced).is_none());
+    }
 
     #[test]
     fn material_heap_recycles_evicted_blocks_and_gpu_retire_queue_defers_vram_release() {

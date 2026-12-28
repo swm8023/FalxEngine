@@ -1,15 +1,24 @@
-use crate::compress::f32_to_f16;
+use crate::compress::{f16_to_f32, f32_to_f16};
 use crate::import_texture::{decode_hdr_rgba32f, encode_hdr_rgba32f};
 use crate::meta::HdriMeta;
 use falx_runtime::{
     fileloader::cooked::{
-        CookedPixelFormat, CookedTextureDimension, FilterMode, IblAsset, SamplerConfig,
-        TextureAsset, TextureMip, WrapMode,
+        CookedPixelFormat, CookedTextureDimension, FilterMode, IblAsset, ReflectionAtlas,
+        SamplerConfig, TextureAsset, TextureMip, WrapMode,
     },
-    foundation::Result,
+    foundation::{Result, binary::{Reader, Writer}, ensure},
 };
 use glam::Vec3;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+/// Optional files owned by the environment, in a stable order even when only
+/// one kind is present. Keep cooking, cache invalidation and edits in sync.
+pub fn companion_paths(hdri: &str) -> [String; 2] {
+    [format!("{hdri}.irradiance.bin"), format!("{hdri}.reflections.bin")]
+}
+
+pub const MAX_REFLECTION_BYTES: usize = 20 + ReflectionAtlas::MAX_PROBES as usize
+    * (ReflectionAtlas::DESCRIPTOR_BYTES + 2 * 1024 * 512 * 6);
 
 /// Precomputes an equirectangular Radiance `.hdr` into a full Falx `IblAsset`:
 /// Skybox CubeMap + Diffuse Irradiance CubeMap + GGX Prefiltered Specular CubeMap Mips + BRDF LUT.
@@ -114,6 +123,8 @@ pub fn cook_hdri_to_ibl(hdr_bytes: &[u8], meta: &HdriMeta) -> Result<IblAsset> {
         irradiance,
         prefilter,
         brdf_lut,
+        irradiance_volume: None,
+        local_reflections: None,
     };
     ibl.validate()?;
     Ok(ibl)
@@ -336,6 +347,83 @@ fn prefilter_ggx(panorama: &Panorama, normal: Vec3, kernel: &[(Vec3, f32)]) -> V
     color / total.max(1.0e-6)
 }
 
+/// Convert a padded octahedral texel to a unit vector. The outer row/column
+/// copies its mirrored neighbour across the fold, including at all corners.
+fn octahedral_direction(mut x: i32, mut y: i32, side: i32) -> Vec3 {
+    if x < 0 || x >= side {
+        x = x.clamp(0, side - 1);
+        y = side - 1 - y;
+    }
+    if y < 0 || y >= side {
+        y = y.clamp(0, side - 1);
+        x = side - 1 - x;
+    }
+    let u = (2 * x + 1) as f32 / side as f32 - 1.;
+    let v = (2 * y + 1) as f32 / side as f32 - 1.;
+    let z = 1. - u.abs() - v.abs();
+    Vec3::new(u + u.signum() * z.min(0.), v + v.signum() * z.min(0.), z).normalize()
+}
+
+/// FLXRCP01/02 store linear RGB16F panoramas, in the same orientation as the
+/// skybox. Reuse the global IBL filter so roughness has one meaning throughout
+/// the renderer. No extra per-probe textures or samplers are required.
+pub fn cook_local_reflections(bytes: &[u8]) -> Result<ReflectionAtlas> {
+    let mut src = Reader::new(bytes);
+    let magic = src.bytes(8)?;
+    let dual = magic == b"FLXRCP02";
+    ensure(dual || magic == b"FLXRCP01", "invalid reflection capture signature")?;
+    let layout = ReflectionAtlas::layout(src.u32()?, src.u32()?)?;
+    let [count, size, stride, max_mip] = layout;
+    let width = src.u32()?;
+    ensure(
+        (32..=1024).contains(&width) && width.is_power_of_two() && width >= size,
+        "invalid reflection panorama width",
+    )?;
+    let descriptors = src.bytes(count as usize * ReflectionAtlas::DESCRIPTOR_BYTES)?;
+    ReflectionAtlas::validate_descriptors(descriptors)?;
+    let height = width / 2;
+    let texels = (width * height) as usize;
+    let maps = if dual { count * 2 } else { count };
+    ensure(src.remaining() == maps as usize * texels * 6, "invalid reflection panorama length")?;
+    let mut out = Writer(Vec::with_capacity(24 + descriptors.len() + (maps * stride * 16) as usize));
+    out.bytes(if dual { ReflectionAtlas::DUAL_MAGIC } else { ReflectionAtlas::MAGIC });
+    for value in layout {
+        out.u32(value);
+    }
+    out.bytes(descriptors);
+    for _ in 0..maps {
+        let mut pixels = Vec::with_capacity(texels);
+        for _ in 0..texels {
+            let mut pixel = [1.; 4];
+            for channel in &mut pixel[..3] {
+                *channel = f16_to_f32(src.u16()?);
+                ensure((0.0..=65504.0).contains(channel), "invalid reflection panorama sample")?;
+            }
+            pixels.push(pixel);
+        }
+        let panorama = Panorama::new(width, height, pixels);
+        for mip in 0..=max_mip {
+            let side = (size >> mip) as i32;
+            let roughness = mip as f32 / max_mip as f32;
+            let kernel = (mip != 0).then(|| ggx_kernel(roughness, (32 << mip).min(1024)));
+            let footprint = 4. * PI / (side * side) as f32;
+            for y in -1..=side {
+                for x in -1..=side {
+                    let dir = octahedral_direction(x, y, side);
+                    let rgb = match kernel.as_ref() {
+                        None => panorama.sample(dir, footprint),
+                        Some(k) => prefilter_ggx(&panorama, dir, k),
+                    };
+                    for v in [rgb.x, rgb.y, rgb.z, 1.] {
+                        out.u16(f32_to_f16(v.clamp(0., 65504.)));
+                    }
+                }
+            }
+        }
+    }
+    ReflectionAtlas::decode(&out.0)
+}
+
 /// Uniform disk for visible-normal GGX sampling. All LUT cells use the same
 /// low-discrepancy sequence so bilinear filtering is continuous at grazing angles.
 fn brdf_disk() -> Vec<[f32; 2]> {
@@ -401,6 +489,89 @@ fn integrate_brdf_lut(size: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_reflection_gutters_mirror_across_all_octahedral_edges() {
+        for side in [4, 16, 256] {
+            let n = side - 1;
+            for i in 0..side {
+                let dir = |x, y| octahedral_direction(x, y, side);
+                assert_eq!(dir(-1, i), dir(0, n - i));
+                assert_eq!(dir(side, i), dir(n, n - i));
+                assert_eq!(dir(i, -1), dir(n - i, 0));
+                assert_eq!(dir(i, side), dir(n - i, n));
+                assert_eq!(dir(-1, -1), dir(n, n));
+                assert_eq!(dir(side, -1), dir(0, n));
+            }
+        }
+    }
+
+    #[test]
+    fn baked_lighting_ggx_filters_both_states_independently() {
+        let mut src = Writer::default();
+        src.bytes(b"FLXRCP02");
+        for field in [1, 16, 32] {
+            src.u32(field);
+        }
+        for v in [0., 0., 0., 1., -1., -1., -1., 0.25, 1., 1., 1., 1.] {
+            src.f32(v);
+        }
+        for red in [4., 0.25] {
+            for _ in 0..32 * 16 {
+                src.u16(f32_to_f16(red));
+                src.u32(0);
+            }
+        }
+        let atlas = cook_local_reflections(&src.0).unwrap();
+        let pixels = &atlas.gpu_bytes()[16 + 48..];
+        assert_eq!(pixels.len(), 2 * 230 * 16);
+        for (state, expected) in pixels.chunks_exact(230 * 16).zip([4., 0.25]) {
+            for pixel in state.chunks_exact(8) {
+                let red = f16_to_f32(u16::from_le_bytes([pixel[0], pixel[1]]));
+                assert!((red - expected).abs() < 0.005);
+            }
+        }
+        src.0[7] = b'1';
+        assert!(cook_local_reflections(&src.0).is_err());
+        src.0[7] = b'2';
+        src.0.truncate(20 + 48 + 32 * 16 * 6);
+        assert!(cook_local_reflections(&src.0).is_err());
+    }
+
+    #[test]
+    fn local_reflection_prefilter_preserves_linear_hdr_and_rejects_malformed_captures() {
+        let mut src = Writer::default();
+        src.bytes(b"FLXRCP01");
+        for field in [2, 16, 32] {
+            src.u32(field);
+        }
+        for _ in 0..2 {
+            for v in [0., 0., 0., 1., -1., -1., -1., 0.25, 1., 1., 1., 1.] {
+                src.f32(v);
+            }
+        }
+        for red in [4., 0.25] {
+            for _ in 0..32 * 16 {
+                for v in [red, 0.5, 1.] {
+                    src.u16(f32_to_f16(v));
+                }
+            }
+        }
+        let atlas = cook_local_reflections(&src.0).unwrap();
+        let pixels = &atlas.gpu_bytes()[16 + 2 * 48..];
+        for (probe, expected) in pixels.chunks_exact(pixels.len() / 2).zip([4., 0.25]) {
+            for pixel in probe.chunks_exact(8) {
+                let r = f16_to_f32(u16::from_le_bytes([pixel[0], pixel[1]]));
+                assert!((r - expected).abs() < 0.005);
+            }
+        }
+        for offset in [0, 8, 12, 16, 20, 116] {
+            let mut bad = src.0.clone();
+            bad[offset..offset + 4].fill(0xff);
+            assert!(cook_local_reflections(&bad).is_err());
+        }
+        assert!(cook_local_reflections(&src.0[..src.0.len() - 2]).is_err());
+    }
 
     #[test]
     fn white_furnace_and_smooth_mirror() {

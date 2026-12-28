@@ -12,8 +12,10 @@ use crate::{
 };
 use falx_runtime::fileloader::{
     material_v2::MaterialBlendMode,
-    shader::VariantValue,
-    shader_v2::{ShaderLibraryV2, ShadingModelId, TextureDim, TextureFallback, UiWidgetKind},
+    shader::{BindingKind, Stage, VariantValue},
+    shader_v2::{
+        ShaderEntry, ShaderLibraryV2, ShadingModelId, TextureDim, TextureFallback, UiWidgetKind,
+    },
     uid::AssetUid,
 };
 use std::collections::BTreeMap;
@@ -775,6 +777,46 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
     assert_eq!(parsed.ui_schema.category.as_deref(), Some("Effects/Helpers"));
 }
 
+fn assert_deferred_lighting_variants(entry: &ShaderEntry) {
+    assert_eq!(
+        entry.variants.len(),
+        8,
+        "expected generic and seven specialized variants"
+    );
+    for sm in 0..=7i32 {
+        let variant = entry
+            .variants
+            .iter()
+            .find(|v| v.values.get("DEFERRED_SHADING_MODEL") == Some(&VariantValue::Int(sm)))
+            .unwrap_or_else(|| panic!("missing DEFERRED_SHADING_MODEL = {sm} variant"));
+        // DefaultLit and Foliage now read the interpolated geometry normal from D.
+        let mut bindings = variant.bindings.iter().filter(|b| b.name == "gb_d");
+        let d = bindings
+            .next()
+            .unwrap_or_else(|| panic!("model {sm} missing gb_d"));
+        assert!(
+            bindings.next().is_none(),
+            "model {sm} has duplicate gb_d bindings"
+        );
+        assert_eq!(
+            (d.group, d.binding, d.kind),
+            (0, 16, BindingKind::Texture2D)
+        );
+        assert!(d.stages.contains(&Stage::Fragment));
+        let textures = variant
+            .bindings
+            .iter()
+            .filter(|b| {
+                b.stages.contains(&Stage::Fragment) && crate::v2::is_sampled_texture_kind(b.kind)
+            })
+            .count();
+        assert!(
+            textures <= 16,
+            "model {sm} requires {textures} sampled textures"
+        );
+    }
+}
+
 #[test]
 fn builtin_shaders_compile_v2_surface_and_system_across_backends() {
     let root = crate::workspace_root();
@@ -996,12 +1038,11 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
                 "root-module underscore binding 'inverse_vp' must not be corrupted by WESL unmangler: {names:?}"
             );
         }
+        let vk_out = compile_single_shader_v2(root, &empty, &req, ShaderTarget::Vulkan)
+            .unwrap_or_else(|e| panic!("system shader {sys} Vulkan failed: {e}"));
         if sys.ends_with("deferred-lighting.shader.toml") {
-            assert_eq!(
-                web_out.entry.variants.len(),
-                8,
-                "deferred-lighting must compile 8 specialized DEFERRED_SHADING_MODEL variants (0..=7)"
-            );
+            assert_deferred_lighting_variants(&web_out.entry);
+            assert_deferred_lighting_variants(&vk_out.entry);
             let names: Vec<&str> = web_out.entry.variants[0]
                 .bindings
                 .iter()
@@ -1011,32 +1052,7 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
                 names.contains(&"deferred_params") && names.contains(&"planar_receivers"),
                 "deferred-lighting root bindings must preserve full underscore names: {names:?}"
             );
-            let default_lit_v = web_out
-                .entry
-                .variants
-                .iter()
-                .find(|v| v.values.get("DEFERRED_SHADING_MODEL") == Some(&VariantValue::Int(1)))
-                .expect("missing DEFERRED_SHADING_MODEL = 1 variant");
-            assert!(
-                !default_lit_v.bindings.iter().any(|b| b.name == "gb_d"),
-                "DefaultLit specialized deferred lighting variant must strip gb_d binding: {:?}",
-                default_lit_v.bindings.iter().map(|b| &b.name).collect::<Vec<_>>()
-            );
-            for sm in 2..=7i32 {
-                let v = web_out
-                    .entry
-                    .variants
-                    .iter()
-                    .find(|v| v.values.get("DEFERRED_SHADING_MODEL") == Some(&VariantValue::Int(sm)))
-                    .unwrap_or_else(|| panic!("missing DEFERRED_SHADING_MODEL = {sm} variant"));
-                assert!(
-                    v.bindings.iter().any(|b| b.name == "gb_d"),
-                    "DEFERRED_SHADING_MODEL = {sm} must retain gb_d binding"
-                );
-            }
         }
-        compile_single_shader_v2(root, &empty, &req, ShaderTarget::Vulkan)
-            .unwrap_or_else(|e| panic!("system shader {sys} Vulkan failed: {e}"));
     }
 
     // 5. DX12 SM6 DXIL compilation when DXC is present in Windows SDK or FALX_DXC
@@ -1045,8 +1061,14 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
             .expect("StandardLit DX12 DXIL build failed");
         compile_single_shader_v2(root, &empty, &unlit_req, ShaderTarget::Dx12)
             .expect("Unlit DX12 DXIL build failed");
-        compile_single_shader_v2(root, &empty, &ShaderCompileRequestV2::default_only("engine/system/deferred-lighting.shader.toml"), ShaderTarget::Dx12)
-            .expect("DeferredLighting DX12 DXIL build failed");
+        let dx_out = compile_single_shader_v2(
+            root,
+            &empty,
+            &ShaderCompileRequestV2::default_only("engine/system/deferred-lighting.shader.toml"),
+            ShaderTarget::Dx12,
+        )
+        .expect("DeferredLighting DX12 DXIL build failed");
+        assert_deferred_lighting_variants(&dx_out.entry);
         compile_single_shader_v2(root, &empty, &ShaderCompileRequestV2::default_only("engine/system/velocity.shader.toml"), ShaderTarget::Dx12)
             .expect("Velocity DX12 DXIL build failed");
     }

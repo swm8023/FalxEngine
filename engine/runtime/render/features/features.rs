@@ -21,13 +21,13 @@ pub use crate::render::shader::{
 use crate::fileloader::cooked::LightKind;
 use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec3};
-use crate::render::DebugViewMode;
+use crate::render::{BakedLightOcclusion, DebugViewMode};
 use crate::render::draw_resources::DrawResources;
 use crate::render::graph::{
     Blackboard, GpuUniform, PassContext, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle,
     RgParamBinder, RgPassParams, SystemShaderContract, TextureTag,
 };
-use crate::render::pbr::{PbrPass, matrix_bytes};
+use crate::render::pbr::{PbrLight, PbrPass, matrix_bytes};
 use crate::render::resource::GpuResourceCache;
 use crate::render::scene_draw::{
     CompiledRendererList, CullViewId, DrawSubmitter, IndexedDrawSubmitter, RegisteredRendererList,
@@ -61,8 +61,8 @@ pub const VERTEX_STRIDE: u64 = crate::fileloader::cooked::MeshVertex::STRIDE as 
 pub const MAX_PUNCTUAL_LIGHTS: usize = 32;
 pub const MAX_PLANAR_RECEIVERS: usize = 8;
 pub const VIEW_UNIFORM_BYTES: usize =
-    320 + 80 * MAX_PUNCTUAL_LIGHTS + 32 * MAX_PLANAR_RECEIVERS;
-const _: () = assert!(VIEW_UNIFORM_BYTES == 3136);
+    320 + 80 * MAX_PUNCTUAL_LIGHTS + 32 * MAX_PLANAR_RECEIVERS + BakedLightOcclusion::UNIFORM_BYTES;
+const _: () = assert!(VIEW_UNIFORM_BYTES == 3472);
 /// Byte size of `falx::scene_common::UserGlobals` (`time: vec4 + wind: vec4 + custom: array<vec4, 8>`).
 pub const USER_GLOBALS_BYTES: usize = 160;
 
@@ -384,6 +384,12 @@ pub fn builtin_system_shader_contracts() -> Vec<SystemShaderContract> {
     let mut contracts = vec![
         forward::deferred_lighting_contract(),
         forward::opaque_snapshot_contract(),
+        // The scissored depth clear uses only the built-in vertex index.
+        SystemShaderContract {
+            role: "shadow_clear",
+            collect_bindings: |_| {},
+            keywords: &[],
+        },
         tiles::contract(),
         crate::render::skinning::contract(),
         skybox_contract(),
@@ -432,6 +438,8 @@ pub struct PackedPunctual {
     pub dir_range: [f32; 4],
     pub color_intensity: [f32; 4],
     pub cone_params: [f32; 4],
+    /// Rectangle half-axes, or [pitch, near, signed projection scale, bias]
+    /// after shadow layout. Negative scale selects a single spot page.
     pub area: [f32; 4],
 }
 
@@ -459,6 +467,52 @@ pub(crate) fn upload_uniform(device: &dyn gpu::Device, bytes: &[u8]) -> Result<g
     Ok(buf)
 }
 
+fn budgeted_lights(lights: &[PbrLight]) -> impl Iterator<Item = &PbrLight> {
+    // RenderScene supplies HashMap values without entity IDs. Rank by the
+    // authored peak channel before flicker, then break ties on all source
+    // fields. Identical keys therefore have identical shader inputs.
+    let rank = |l: &&PbrLight| {
+        let d = l.data;
+        let peak = Vec3::from_array(d.color).max_element() * d.intensity;
+        (
+            std::cmp::Reverse(if peak > 0. { peak.to_bits() } else { 0 }),
+            !(d.cast_shadow && d.kind != LightKind::Rect),
+            d.kind as u8,
+            d.color.map(f32::to_bits),
+            [
+                d.intensity,
+                d.range,
+                d.inner_cone,
+                d.outer_cone,
+                d.source_radius,
+                d.shadow_bias,
+                d.rect_size[0],
+                d.rect_size[1],
+                d.baked_diffuse,
+                d.flicker,
+            ]
+            .map(f32::to_bits),
+            l.model.to_cols_array().map(f32::to_bits),
+        )
+    };
+    let mut sun = None;
+    let mut local = smallvec::SmallVec::<[&PbrLight; MAX_PUNCTUAL_LIGHTS]>::new();
+    for light in lights {
+        if light.data.kind != LightKind::Directional {
+            local.push(light);
+        } else if sun.is_none_or(|old| rank(&light) < rank(&old)) {
+            sun = Some(light);
+        }
+    }
+    // Preserve the normal path's page order and sort only the winning slice.
+    if local.len() > MAX_PUNCTUAL_LIGHTS {
+        local.select_nth_unstable_by_key(MAX_PUNCTUAL_LIGHTS, rank);
+        local.truncate(MAX_PUNCTUAL_LIGHTS);
+        local.sort_unstable_by_key(rank);
+    }
+    sun.into_iter().chain(local)
+}
+
 pub(crate) fn collect_lights(pass: &PbrPass, seconds: f32) -> PackedLights {
     let mut sun_radius = 0.;
     let mut sun_baked = 0.;
@@ -466,10 +520,9 @@ pub(crate) fn collect_lights(pass: &PbrPass, seconds: f32) -> PackedLights {
     let mut sun_color = Vec3::new(3.2, 3.05, 2.85);
     let mut shadow_enabled = false;
     let mut shadow_bias = 0.0025_f32;
-    let mut has_dir = false;
-    let mut punctual = Vec::new();
+    let mut punctual = Vec::with_capacity(pass.lights.len().min(MAX_PUNCTUAL_LIGHTS));
 
-    for l in &pass.lights {
+    for l in budgeted_lights(&pass.lights) {
         let pos = l.model.transform_point3(Vec3::ZERO);
         let forward = l
             .model
@@ -485,43 +538,39 @@ pub(crate) fn collect_lights(pass: &PbrPass, seconds: f32) -> PackedLights {
         }
         match l.data.kind {
             LightKind::Directional => {
-                if !has_dir {
-                    sun_dir = (-forward).try_normalize().unwrap_or(Vec3::Y);
-                    sun_color = radiance;
-                    shadow_enabled = l.data.cast_shadow;
-                    shadow_bias = l.data.shadow_bias;
-                    sun_radius = l.data.source_radius;
-                    sun_baked = l.data.baked_diffuse;
-                    has_dir = true;
-                }
+                sun_dir = (-forward).try_normalize().unwrap_or(Vec3::Y);
+                sun_color = radiance;
+                shadow_enabled = l.data.cast_shadow;
+                shadow_bias = l.data.shadow_bias;
+                sun_radius = l.data.source_radius;
+                sun_baked = l.data.baked_diffuse;
             }
             LightKind::Point | LightKind::Spot | LightKind::Rect => {
-                if punctual.len() < MAX_PUNCTUAL_LIGHTS {
-                    let kind_f = l.data.kind as u8 as f32;
+                let kind_f = l.data.kind as u8 as f32;
+                let shadow = l.data.cast_shadow && l.data.kind != LightKind::Rect;
+                let area = if shadow {
+                    [0., 0., 0., l.data.shadow_bias]
+                } else {
                     let axis = l.model.transform_vector3(Vec3::X);
                     let right = (axis - forward * axis.dot(forward))
                         .try_normalize()
                         .unwrap_or(Vec3::X);
-                    let cube = l.data.cast_shadow && l.data.kind != LightKind::Rect;
-                    punctual.push(PackedPunctual {
-                        pos_kind: [pos.x, pos.y, pos.z, kind_f],
-                        dir_range: [forward.x, forward.y, forward.z, l.data.range],
-                        color_intensity: [radiance.x, radiance.y, radiance.z, f32::from(cube)],
-                        cone_params: [
-                            l.data.inner_cone.cos(),
-                            l.data.outer_cone.cos(),
-                            l.data.source_radius,
-                            l.data.baked_diffuse,
-                        ],
-                        area: if cube {
-                            [l.data.shadow_bias, 0., 0., 0.]
-                        } else {
-                            (right * (0.5 * l.data.rect_size[0]))
-                                .extend(0.5 * l.data.rect_size[1])
-                                .to_array()
-                        },
-                    });
-                }
+                    (right * (0.5 * l.data.rect_size[0]))
+                        .extend(0.5 * l.data.rect_size[1])
+                        .to_array()
+                };
+                punctual.push(PackedPunctual {
+                    pos_kind: [pos.x, pos.y, pos.z, kind_f],
+                    dir_range: [forward.x, forward.y, forward.z, l.data.range],
+                    color_intensity: [radiance.x, radiance.y, radiance.z, f32::from(shadow)],
+                    cone_params: [
+                        l.data.inner_cone.cos(),
+                        l.data.outer_cone.cos(),
+                        l.data.source_radius,
+                        l.data.baked_diffuse,
+                    ],
+                    area,
+                });
             }
         }
     }
@@ -588,6 +637,8 @@ pub(crate) fn pack_view_uniform(
     seconds: f32,
     sample_phase: f32,
     probe: Option<crate::fileloader::cooked::ReflectionProbe>,
+    local_reflections_offset: u32,
+    baked_lighting_blend: f32,
     reflection: [f32; 4],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(VIEW_UNIFORM_BYTES);
@@ -637,14 +688,15 @@ pub(crate) fn pack_view_uniform(
             out.extend_from_slice(&[0_u8; 64]);
         }
     }
-    if let Some(p) = probe {
-        for point in [p.position, p.min, p.max] {
-            for f in point.into_iter().chain([1.0]) {
-                out.extend_from_slice(&f.to_le_bytes());
-            }
+    let active = if probe.is_some() { 1.0 } else { 0.0 };
+    let points = probe.map_or([[0.; 3]; 3], |p| [p.position, p.min, p.max]);
+    // Preserve the active flag. Reuse the two box padding words for the atlas
+    // offset and the world-local lighting blend, without growing the view ABI.
+    let blend = GlobalRenderParams::bounded_lighting_blend(baked_lighting_blend);
+    for (point, w) in points.into_iter().zip([active, local_reflections_offset as f32, blend]) {
+        for f in point.into_iter().chain([w]) {
+            out.extend_from_slice(&f.to_le_bytes());
         }
-    } else {
-        out.extend_from_slice(&[0; 48]);
     }
     for i in 0..MAX_PUNCTUAL_LIGHTS {
         for f in punctual.get(i).map_or([0.; 4], |p| p.area) {
@@ -656,7 +708,7 @@ pub(crate) fn pack_view_uniform(
     }
     debug_assert_eq!(
         out.len(),
-        VIEW_UNIFORM_BYTES - 32 - 32 * MAX_PLANAR_RECEIVERS
+        VIEW_UNIFORM_BYTES - 32 - 32 * MAX_PLANAR_RECEIVERS - BakedLightOcclusion::UNIFORM_BYTES
     );
     out
 }

@@ -413,7 +413,7 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
             | "screen_ao"
             | "reflection_depth"
             | "reflection_velocity"
-            | "reflection_history" | "light_tiles" => 0,
+            | "reflection_history" | "light_tiles" | "irradiance_volume" => 0,
             "material"
             | "materials"
             | "base_color_texture"
@@ -465,7 +465,8 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
             return Err(format!("{path}: materials storage buffer must be at @group(1) @binding(0)").into());
         }
         match binding.kind {
-            BindingKind::Storage { read_only: true } if binding.name == "light_tiles" => {}
+            BindingKind::Storage { read_only: true }
+                if matches!(binding.name.as_str(), "light_tiles" | "irradiance_volume") => {}
             BindingKind::Storage { read_only: true }
                 if matches!(binding.name.as_str(), "materials" | "objects") =>
             {
@@ -526,6 +527,12 @@ fn validate_forward_buffer_fields(
 ) -> Result<()> {
     for field in &binding.fields {
         let ok = match binding.name.as_str() {
+            "view" if field.name == "baked_occlusion" => {
+                field.offset == 3136 && field.ty == "vec4<u32>"
+            }
+            "view" if field.name == "baked_occluders" => {
+                field.offset == 3152 && field.ty == "array<BakedLightOccluder, 4>"
+            }
             "view" => {
                 matches!(
                     (field.name.as_str(), field.ty.as_str()),

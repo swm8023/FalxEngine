@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { startTestEditor } from "./test-cli.mjs";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { chromium } from "playwright";
 
@@ -31,6 +31,19 @@ function chart() {
   }
   const side = triangles.length / 2;
   for (let i = side; i < triangles.length; i += 3) [triangles[i], triangles[i+1]] = [triangles[i+1], triangles[i]];
+  return glb([
+    [points, normals, uv, triangles],
+    quad(0.02, 0.17, 5, -4.5),
+    quad(-9, 9, 5, -4.52),
+  ]);
+}
+
+function quad(x0, x1, h, z, material, y = 0) {
+  return [[x0,y-h,z, x1,y-h,z, x1,y+h,z, x0,y+h,z], [0,0,1, 0,0,1, 0,0,1, 0,0,1],
+    [0,0, 1,0, 1,1, 0,1], [0,1,2, 0,2,3], material];
+}
+
+function glb(parts, materials) {
   const primitives = [], accessors = [], bufferViews = [], chunks = [];
   let byteLength = 0;
   const stream = (values, type) => {
@@ -43,16 +56,13 @@ function chart() {
     accessors.push({ type, count: values.length / n, componentType: n === 1 ? 5125 : 5126, bufferView: index });
     return index;
   };
-  const add = (p, n, tex, idx) => primitives.push({ attributes: {
-    POSITION: stream(p, "VEC3"), NORMAL: stream(n, "VEC3"), TEXCOORD_0: stream(tex, "VEC2")
-  }, indices: stream(idx, "SCALAR") });
-  add(points, normals, uv, triangles);
-  for (const [x0, x1] of [[0.02, 0.17], [-9, 9]]) {
-    const z = x0 < 0 ? -4.52 : -4.5;
-    add([x0,-5,z, x1,-5,z, x1,5,z, x0,5,z], [0,0,1, 0,0,1, 0,0,1, 0,0,1],
-      [0,0, 1,0, 1,1, 0,1], [0,1,2, 0,2,3]);
+  for (const [p, n, tex, idx, material] of parts) {
+    primitives.push({ attributes: {
+      POSITION: stream(p, "VEC3"), NORMAL: stream(n, "VEC3"), TEXCOORD_0: stream(tex, "VEC2")
+    }, indices: stream(idx, "SCALAR"), material });
   }
   const json = JSON.stringify({ asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: [0] }],
+    materials, extensionsUsed: materials && ["KHR_materials_transmission"],
     nodes: [{ mesh: 0 }], meshes: [{ primitives }], accessors, bufferViews, buffers: [{ byteLength }] });
   const header = Buffer.from(json.padEnd(Math.ceil(json.length/4)*4));
   const u32 = (...v) => Buffer.from(new Uint32Array(v).buffer);
@@ -60,24 +70,10 @@ function chart() {
     header, u32(byteLength, 0x004e4942), ...chunks]);
 }
 
-function fixture() {
-  const scene = randomUUID(), model = randomUUID(), glass = randomUUID(), red = randomUUID(), green = randomUUID();
-  const pose = z => ({ eye: [0,0,z], look_at: [0,0,0], fov_y: 0.67, near: 0.03, far: 50 });
-  const frames = [{ shot: "near", ...pose(1.2) }, { shot: "far", ...pose(3.5), cut: true }];
-  const views = { scene, aspect: 2, fps: 24, frames, bookmarks: frames.map(p => ({ id:p.shot, label:p.shot, pose:p })) };
+function lensChart() {
+  const glass = randomUUID(), red = randomUUID(), green = randomUUID();
   const swatch = (uid, rgb) => `uid = "${uid}"\nbase_color = [0,0,0,1]\nemissive_factor = [${rgb}]\n`;
-  const files = {
-    "project.toml": `name = "Lens"\nengine_version = "0.2"\nentry_scene = "${scene}"\n`,
-    "settings/views.json": JSON.stringify(views),
-    "settings/render.toml": "shadow_map_size = 512\nmax_lights = 8\ndefault_exposure = 1.0\n[post_process]\ntaa = true\n",
-    "assets/models/chart.glb": chart(),
-    "assets/models/chart.glb.meta": `uid = "${model}"
-importer_version = 1
-kind = "model"
-[model]
-scale = 1.0
-generate_tangents = true
-`,
+  return { mesh: chart(), slots: [glass, red, green], files: {
     "assets/materials/red.material.toml": swatch(red, [2,0,0]),
     "assets/materials/green.material.toml": swatch(green, [0,2,0]),
     "assets/materials/lens.material.toml": `uid = "${glass}"
@@ -92,12 +88,117 @@ attenuation_distance = 1.0
 lens_radius = 1.55
 dispersion = 0.008
 `,
+  } };
+}
+
+// Each pane emits red and transmits a green/blue backing. A missing draw, a solid
+// pane and a pane using fractional alpha instead of binary coverage look different.
+const paneCenters = [-0.6, -0.3, 0, 0.3, 0.6];
+const standardLit = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568";
+function windowChart(layered = false) {
+  const pane = (name, alphaMode, alpha) => ({
+    // A two-sided pane also exercises a missing optional keyword combination
+    // when only the compact startup library is available.
+    name, alphaMode, alphaCutoff: 0.5, doubleSided: name === "opaque",
+    pbrMetallicRoughness: { baseColorFactor: [1,1,1,alpha], metallicFactor: 0, roughnessFactor: 0.05 },
+    emissiveFactor: [0.45,0,0],
+    extensions: { KHR_materials_transmission: { transmissionFactor: 0.55 } },
+  });
+  const materials = [
+    pane("opaque", "OPAQUE", 0),
+    pane("mask", "MASK", 0.65),
+    pane("hole", "MASK", 0.35),
+    pane("blend", "BLEND", 0.25),
+    ...[[0,1,0], [0,0,1]].map((emissiveFactor, i) => ({
+      name: `target_${i}`, alphaMode: layered ? "BLEND" : "OPAQUE", emissiveFactor,
+      pbrMetallicRoughness: { baseColorFactor: [0,0,0,layered ? 0.75 : 1], metallicFactor: 0 },
+    })),
+  ];
+  const height = 2 * 1.2 * Math.tan(0.67 / 2);
+  const parts = paneCenters.map((x, i) => quad((x - 0.12) * height, (x + 0.12) * height, 0.2, 0, i < 4 ? i : undefined));
+  parts.push(quad(-3, 3, 1, -0.5, 4, 1), quad(-3, 3, 1, -0.5, 5, -1));
+  if (layered) {
+    // Only the black wall is in the snapshot. Both colored targets must survive
+    // the later glass draw through normal back-to-front compositing.
+    parts.push(quad(-3, 3, 2, -0.8, materials.length));
+    materials.push({ name: "wall", pbrMetallicRoughness: { baseColorFactor: [0,0,0,1], metallicFactor: 0 } });
+  }
+  const slots = materials.map(() => randomUUID());
+  const embedded = materials.map(({name}, i) =>
+    `{ kind = "Material", sub_name = "${name}", source_index = ${i}, uid = "${slots[i]}" }`);
+  const v2 = randomUUID();
+  slots.splice(4, 0, v2);
+  return { mesh: glb(parts, materials), embedded, slots, files: {
+    "assets/materials/pane.material.toml": `schema_version = 2
+uid = "${v2}"
+shader = "${standardLit}"
+[keywords]
+USE_TRANSMISSION = true
+[params]
+base_color = { type = "vec4", value = [1,1,1,0] }
+roughness = { type = "f32", value = 0.05 }
+transmission = { type = "f32", value = 0.55 }
+emissive_factor = { type = "vec4", value = [0.45,0,0,1] }
+`,
+  } };
+}
+
+function fixture({ mesh, embedded = [], slots, files, mirror = false }) {
+  const scene = randomUUID(), model = randomUUID();
+  const pose = z => ({ eye: [0,0,z], look_at: [0,0,0], fov_y: 0.67, near: 0.03, far: 50 });
+  const frames = [{ shot: "near", ...pose(1.2) }, { shot: "far", ...pose(3.5), cut: true }];
+  const views = { scene, aspect: 2, fps: 24, frames, bookmarks: frames.map(p => ({ id:p.shot, label:p.shot, pose:p })) };
+  const meta = (uid, materials = []) => `uid = "${uid}"
+importer_version = 1
+kind = "model"
+[model]
+scale = 1.0
+generate_tangents = true
+sub_assets = [${materials.join(",\n")}]
+`;
+  const instance = (id, name, meshId, materials, transform = "") => `[[entities]]
+id = ${id}
+[entities.components]
+"falx.name" = { version = 1, value = "${name}" }
+"falx.hierarchy" = { version = 1, order = ${id - 1} }
+"falx.transform" = { version = 1${transform} }
+[entities.components."falx.mesh_renderer"]
+version = 1
+mesh = "${meshId}"
+materials = ${JSON.stringify(materials)}
+`;
+  const extra = {};
+  let transform = "", receiver = "";
+  if (mirror) {
+    // The chart faces away from the camera behind its eye. Only the mirror can see it.
+    // Its distance to the reflected eye is 2.5 times the original camera distance.
+    transform = `, translation = [0,0,1.8], rotation = [0,${Math.PI},0], scale = [2.5,2.5,2.5]`;
+    const plane = randomUUID(), metal = randomUUID();
+    extra["assets/models/mirror.glb"] = glb([quad(-3, 3, 2, 0)]);
+    extra["assets/models/mirror.glb.meta"] = meta(plane);
+    extra["assets/materials/mirror.material.toml"] = `schema_version = 2
+uid = "${metal}"
+shader = "${standardLit}"
+[params]
+metallic = { type = "f32", value = 1.0 }
+roughness = { type = "f32", value = 0.04 }
+`;
+    receiver = instance(3, "Mirror", plane, [metal]) + "reflection_plane = [0,0,1,0]\n";
+  }
+  return {
+    ...files,
+    ...extra,
+    "project.toml": `name = "Lens"\nengine_version = "0.2"\nentry_scene = "${scene}"\n`,
+    "settings/views.json": JSON.stringify(views),
+    "settings/render.toml": "shadow_map_size = 512\nmax_lights = 8\ndefault_exposure = 1.0\n[post_process]\ntaa = true\n",
+    "assets/models/chart.glb": mesh,
+    "assets/models/chart.glb.meta": meta(model, embedded),
     "assets/scenes/chart.scene.toml": `format = "falx.ecs"
 version = 1
 kind = "scene"
 uid = "${scene}"
 name = "Optics"
-next_id = 3
+next_id = ${mirror ? 4 : 3}
 [[entities]]
 id = 1
 [entities.components]
@@ -113,31 +214,25 @@ near = 0.03
 far = 50.0
 is_main = true
 exposure = 1.0
-[[entities]]
-id = 2
-[entities.components]
-"falx.name" = { version = 1, value = "Lens and target" }
-"falx.hierarchy" = { version = 1, order = 1 }
-"falx.transform" = { version = 1 }
-[entities.components."falx.mesh_renderer"]
-version = 1
-mesh = "${model}"
-materials = ["${glass}", "${red}", "${green}"]
-`
+${instance(2, "Optics chart", model, slots, transform)}${receiver}`
   };
-  return files;
 }
 
-async function captureStripe(canvas) {
+async function captureStripe(canvas, panes) {
   await canvas.evaluate(async () => {
     for (let i=0; i<20; ++i) await new Promise(resolve => requestAnimationFrame(resolve));
   });
   const png = await canvas.screenshot();
-  return canvas.evaluate(async (_, data) => {
+  return canvas.evaluate(async (_, {data, panes}) => {
     const bitmap = await createImageBitmap(new Blob([data], { type: "image/png" }));
     const { width, height } = bitmap;
     const ctx = new OffscreenCanvas(width, height).getContext("2d");
     ctx.drawImage(bitmap, 0, 0);
+    if (panes) {
+      const pixel = (x, y) => [...ctx.getImageData(
+        Math.round(width / 2 + x * height), Math.round(height * y), 1, 1).data].slice(0, 3);
+      return panes.map(x => [pixel(x, 0.4), pixel(x, 0.6)]);
+    }
     const measure = y => {
       const row = ctx.getImageData(0, Math.floor(y*height), width, 1).data;
       const stripe = [];
@@ -145,13 +240,15 @@ async function captureStripe(canvas) {
       return { count: stripe.length, center: stripe.reduce((a,b)=>a+b,0) / stripe.length };
     };
     return { glass: measure(0.5), outside: measure(0.09) };
-  }, new Uint8Array(png));
+  }, {data: new Uint8Array(png), panes});
 }
 
-test("WebGPU glass resolves both focal regions and camera preview stays transient", { timeout: 90000 }, async t => {
-  await mkdir("build/verification", { recursive: true });
-  const projectDir = await mkdtemp("build/verification/optics-");
-  const files = fixture();
+async function renderChart(t, chart, check) {
+  const root = resolve(process.env.FALX_TEST_VERIFICATION_DIR || "build/verification");
+  await mkdir(root, { recursive: true });
+  const projectDir = await mkdtemp(resolve(root, "optics-"));
+  t.after(() => rm(projectDir, { recursive: true, force: true, maxRetries: 3 }));
+  const files = fixture(chart);
   for (const [rel, data] of Object.entries(files)) {
     const full = resolve(projectDir, rel);
     await mkdir(dirname(full), { recursive: true });
@@ -165,18 +262,62 @@ test("WebGPU glass resolves both focal regions and camera preview stays transien
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
     page.on("console", e => { if (e.type() === "error") errors.push(e.text()); });
+    if (chart.builtin) {
+      // An incomplete manifest leaves the editor's built-in library installed.
+      await page.route("**/api/shaders/manifest?*", route => route.fulfill({ json: { shaders: [] } }));
+    }
     await page.goto(server.base + "/?screen=1&view=near");
     const canvas = page.locator("#viewport"), views = page.locator("#view-bookmarks");
-    await views.waitFor({timeout:25000}).catch(async err => {
+    const explain = async err => {
       throw new Error(err.message + " " + errors.join(" ") + " " + (await page.locator("body").innerText()).slice(-800));
-    });
+    };
+    await views.waitFor({timeout:25000}).catch(explain);
     // The first render can settle the mesh before the transmission pipeline is ready.
     await page.waitForFunction(() => {
       const state = document.querySelector("#viewport")?.dataset;
-      return state?.assetsSettled === "true" && state.psoWarm === "true";
-    }, undefined, { timeout: 45000 });
+      return state?.assetsSettled === "true" && state.psoWarm === "true" &&
+        (state.shaderState === "ready" || state.shaderState === "fallback");
+    }, undefined, { timeout: 45000 }).catch(explain);
     assert.match(await canvas.getAttribute("data-backend"), /BrowserWebGpu/);
+    assert.equal(await canvas.getAttribute("data-shader-state"), chart.builtin ? "fallback" : "ready");
     assert.equal(await views.inputValue(), "near");
+    await check({ page, canvas, views });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    server.process.kill();
+  }
+}
+
+for (const {view, mirror = false, layered = false, builtin = false} of [
+  { view: "over an opaque target" },
+  { view: "over an earlier BLEND target", layered: true },
+  { view: "in a planar reflection", mirror: true },
+  { view: "with built-in shaders", builtin: true },
+  { view: "in a planar reflection with built-in shaders", mirror: true, builtin: true },
+]) {
+  test(`WebGPU glTF and Material V2 glass preserve coverage ${view}`, { timeout: 90000 }, async t => {
+    await renderChart(t, { ...windowChart(layered), mirror, builtin }, async ({ canvas }) => {
+      const centers = mirror ? paneCenters.map(x => -x) : paneCenters;
+      const samples = await captureStripe(canvas, centers);
+      t.diagnostic(JSON.stringify(samples));
+      const [opaque, mask, hole, blend, v2] = samples;
+      for (const [top, bottom] of samples) {
+        assert.ok(top[1] > bottom[1] + 15 && bottom[2] > top[2] + 15, "both backing colors must transmit");
+      }
+      for (const side of [0, 1]) {
+        const red = opaque[side][0];
+        assert.ok(hole[side][0] < 25, "below-cutoff MASK must discard the red pane");
+        assert.ok(blend[side][0] > red * 0.45 && blend[side][0] < red * 0.75, "BLEND must retain 25% coverage");
+        assert.ok(Math.abs(mask[side][0] - red) < 10, "above-cutoff MASK must have full coverage");
+        assert.ok(Math.abs(v2[side][0] - red) < 10, "Material V2 and glTF must agree on OPAQUE coverage");
+      }
+    });
+  });
+}
+
+test("WebGPU glass resolves both focal regions and camera preview stays transient", { timeout: 90000 }, async t => {
+  await renderChart(t, lensChart(), async ({ page, canvas, views }) => {
     const near = await captureStripe(canvas);
     await page.locator("#view-timeline").fill("1");
     assert.equal(await views.inputValue(), "far");
@@ -193,9 +334,5 @@ test("WebGPU glass resolves both focal regions and camera preview stays transien
     await page.locator("#vt-views").click();
     await page.locator("#reset-views").click();
     assert.equal(await views.inputValue(), "");
-    assert.deepEqual(errors, []);
-  } finally {
-    await browser?.close();
-    server.process.kill();
-  }
+  });
 });

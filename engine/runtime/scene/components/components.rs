@@ -49,6 +49,7 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<MeshRenderer>()?;
     r.register::<Light>()?;
     r.register::<Environment>()?;
+    r.register::<BakedLightOccluder>()?;
     r.register::<TransformAnimator>()?;
     r.register::<Camera>()?;
     r.register::<Lod>()?;
@@ -244,6 +245,15 @@ impl Record {
                 ))
             })?;
         }
+        if let Some(region) = self.read::<BakedLightOccluder>()? {
+            ensure(
+                !ui && region.valid_shape(),
+                &format!(
+                    "entity {} falx.baked_light_occluder requires a scene transform, positive half extents and nonnegative feather distances",
+                    self.id
+                ),
+            )?;
+        }
         if let Some(lod) = lod {
             lod.validate()
                 .map_err(|err| Error(format!("entity {} {}: {err}", self.id, LodSpec::KEY)))?;
@@ -405,6 +415,67 @@ mod tests {
             "falx.hierarchy":{"version":1,"order":order,"parent":parent},
             "falx.transform":{"version":1}
         }})
+    }
+
+    #[test]
+    fn baked_light_occluder_survives_compaction_cook_and_play() {
+        use crate::fileloader::cooked::{SceneAsset, SectionId};
+        use crate::foundation::{TargetId, ViewId, WorldId};
+        use crate::scene::{AssetStore, World};
+
+        let mut doc = fixture();
+        let region = BakedLightOccluder {
+            half_extents: [1., 2., 3.],
+            feather_min: [0., 0.1, 0.2],
+            feather_max: [1.2, 0.5, 0.],
+            weight: 0.35,
+            lightmap_strength: 0.9,
+            irradiance_strength: 0.4,
+            priority: -2,
+        };
+        doc.entities[0].put(region);
+        doc.entities[1].put(BakedLightOccluder::default());
+        let compact = doc.to_compact_value().unwrap();
+        assert_eq!(
+            compact["entities"][2]["components"][BakedLightOccluder::KEY],
+            json!({})
+        );
+        let parsed: Document = serde_json::from_value(compact).unwrap();
+        let scene = SceneAsset {
+            name: "Soft box".into(),
+            entities: parsed.for_play().unwrap().entities,
+            world_partition: None,
+            lighting_path: Default::default(),
+            post_process: Default::default(),
+        };
+        let loaded = SceneAsset::decode(&scene.encode().unwrap()).unwrap();
+        let world = World::from_scene_asset(
+            WorldId(1),
+            &loaded,
+            &AssetStore::default(),
+            640,
+            480,
+            TargetId(1),
+            ViewId(1),
+        )
+        .unwrap();
+        for (id, expected) in [(7, region), (3, BakedLightOccluder::default())] {
+            let e = world
+                .entity_for_source_id(SectionId::PERSISTENT, id)
+                .unwrap();
+            assert_eq!(world.ecs.get::<BakedLightOccluder>(e), Some(&expected));
+        }
+        for invalid in [
+            json!({"half_extents":[1,0,1]}),
+            json!({"feather_min":[0,-1,0]}),
+            json!({"irradiance_strength":1.1}),
+        ] {
+            let mut bad = fixture();
+            bad.entities[0]
+                .components
+                .insert(BakedLightOccluder::KEY.into(), invalid);
+            assert!(bad.normalize().is_err());
+        }
     }
 
     #[test]

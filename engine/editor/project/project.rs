@@ -600,14 +600,18 @@ impl DirectoryProject {
     }
 
     /// A fresh registry already contains the SHA-256 prefixes of the large
-    /// sources. Only sidecars and files outside the registry need hashing.
+    /// sources. Materials and HDR environments with probes have dependency
+    /// hashes, which must not be used as the digest of the individual file.
     fn collect_scan_hashes(&mut self) {
         let hashes: BTreeMap<_, _> = self
             .registry
             .records
             .values()
             .filter(|r| {
-                !r.is_builtin && r.kind != falx_runtime::fileloader::uid::ResourceKind::Material
+                !r.is_builtin && r.kind != ResourceKind::Material
+                    && !(r.kind == ResourceKind::Ibl
+                        && falx_build::ibl::companion_paths(&r.source_file)
+                            .iter().any(|p| self.files.contains_key(p)))
             })
             .map(|r| (r.source_file.as_str(), &r.source_hash))
             .collect();

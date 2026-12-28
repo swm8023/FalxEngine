@@ -25,12 +25,14 @@ cargo run --release --locked
 
 ### 统一启动脚本与各示例快捷入口
 
-仓库最外层提供统一的 Release 启动脚本 [restart_editor.ps1](restart_editor.ps1)，以及按 example 命名的可双击入口（`editor-small-scene.cmd`、`editor-pbr.cmd`、`editor-gameplay-ui-demo.cmd`、`editor-shader-material-v2-demo.cmd`、`editor-world-streaming-demo.cmd`、`editor-college-office.cmd`、`editor-starfall-front.cmd`）。所有示例目录内部均不再放置启动脚本。
+仓库最外层提供统一的 Release 启动脚本 [restart_editor.ps1](restart_editor.ps1)，以及按 example 命名的可双击入口（`editor-small-scene.cmd`、`editor-pbr.cmd`、`editor-gameplay-ui-demo.cmd`、`editor-shader-material-v2-demo.cmd`、`editor-world-streaming-demo.cmd`、`editor-college-office.cmd`、`editor-starfall-front.cmd`、[editor-after-the-rain.cmd](editor-after-the-rain.cmd)）。所有示例目录内部均不再放置启动脚本。
 
-先保存工程，再双击对应 `editor-<example>.cmd` 或在 PowerShell 运行 `.\restart_editor.ps1`。默认模式在统一 `target/` 中编译 Release 版桌面端与工程服务，关闭本仓库 `dist/editor-win` 下的旧 Falx Editor 和指定端口上的本仓库服务，随后打开桌面端并在当前终端启动静态工作台和工程 API。看到 `Serving Falx Editor` 后，在桌面端连接 `localhost:8810`。按 Ctrl+C 可停止服务。
+保存工程并关闭本仓库的桌面编辑器，再双击对应的 `editor-<example>.cmd` 或在 PowerShell 运行 `.\restart_editor.ps1`。默认模式通过 Release 版 `falx-cli build-editor-win` 将桌面端和 Rust 玩法所需的共享运行时一起发布到 `dist/editor-win/`。看到 `Serving Falx Editor` 后，在桌面端连接 `localhost:8810`。指定了其他端口时，请按终端显示的地址连接。按 Ctrl+C 可停止服务。
 
 - 默认打开 `examples/college-office`，本机没有该工程时回落到 `examples/small-scene`。
-- 可用 `.\restart_editor.ps1 -Project examples/pbr -Port 8811` 指定工程和端口。传 `-Web` 切换为自动打开浏览器编辑器。传 `-NoOpen` 仅启动静态工作台和工程服务。
+- 可用 `.\restart_editor.ps1 -Project examples/pbr -Port 8811` 指定工程和端口。要保留正在使用的桌面会话，可选空闲端口并加 `-Web` 自动打开浏览器，或加 `-NoOpen` 仅启动服务。`-WhatIf` 可预览本次操作。
+- 桌面端可连接不同工程，脚本默认保留已打开的会话。显式传入 `-RestartDesktop` 会请求正常关闭本仓库唯一运行的桌面编辑器，无论它当前连接哪个工程。多个实例、取消关闭或 30 秒内未退出时，脚本将中止重启并保留原服务。
+- 脚本只重启指定端口上识别出的本仓库工程服务，保留其他端口的服务。Windows 锁定正在运行的程序时，脚本会在 `target/release/` 和 `target/x86_64-pc-windows-msvc/release/` 中优先选用空闲的 CLI。两份程序都被其他服务占用时，请先在对应终端停止占用其中一份的服务，再重试。
 - 三种启动方式都通过 Release CLI 构建并预压缩工作台和 Web 运行时。只需本机只读预览时，加上 `-Loopback -ReadOnly`。
 - 只需通过 Release CLI 构建共享运行时 Windows 桌面端时运行 `.\build_editor.ps1`。
 
@@ -76,10 +78,11 @@ cargo run --release --locked
 
 ## 基准样例与资源流水线
 
-仓库提供两个目录式样例工程：
+以下目录式样例可用于对照材质和照明效果。
 
 - [小型 3D 展示场景](examples/small-scene/project.toml)：包含多网格 glTF 模型（`pavilion.glb` + TRS 转盘动画）、5 通道 PBR 贴图（Albedo/Normal/MR/AO/Emissive）、工作室 HDRI/IBL 天空盒、方向光 3x3 PCF 软阴影、点光与聚光灯，并配置了多 `.fpak` 分包（`shared.fpak` + `game.fpak`）。
 - [PBR 材质对比样例](examples/pbr/project.toml)：展示金属度、粗糙度与贴图材质差异。
+- [雨后巷口 · After the Rain](examples/after-the-rain/README.md) 展示湿路与水洼倒影、实时车灯和可切换的双态烘焙光照。可先查看[实机评片页](docs/design/after-the-rain/index.html)和[渲染管线评审](docs/design/2026-12-28-rendering-review.md)。首次打开前需按说明用 Blender 和 Python 从 CC0 素材生成本地场景。
 
 使用 CLI 执行按平台懒压缩、检查变体或打多 `.fpak` 包：
 

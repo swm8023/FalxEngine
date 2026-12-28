@@ -2,7 +2,9 @@
 .SYNOPSIS
 Unified Release launcher for the Falx Editor and static Web editor with project API.
 .DESCRIPTION
-Save your work first. By default this builds and starts the Windows desktop editor
+Save your work and close this checkout's desktop editor before republishing it,
+or use -RestartDesktop to request a normal close of its sole running instance.
+By default this builds and starts the Windows desktop editor with its shared runtime
 (dist/editor-win/FalxEditor.exe) and the static Web editor with the project API using Release
 artifacts in the unified root target/ directory. Pass -Web to open the browser editor
 instead, or -NoOpen to start only the project server. Press Ctrl+C to stop the server.
@@ -22,24 +24,37 @@ param(
     [switch]$Web,
     [switch]$NoOpen,
     [switch]$Loopback,
-    [switch]$ReadOnly
+    [switch]$ReadOnly,
+    [switch]$RestartDesktop
 )
 $ErrorActionPreference = 'Stop'
 
-function Get-FalxProjectServer([string]$ServerExe) {
+function Get-FalxProjectServer([string[]]$ServerExes) {
     # Recognize a legacy Vite child only when this repository's CLI is its parent.
     $owners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue |
         Select-Object -ExpandProperty OwningProcess -Unique)
-    if (!$owners.Count) { return }
+    if (!$owners.Count) {
+        # A denied CIM query also returns no rows. Never treat an unidentified
+        # listener as a free port or connect the browser to that listener.
+        $network = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+        if ($network.GetActiveTcpListeners().Port -contains $Port) {
+            throw "Cannot identify the service on port $Port. Choose a different -Port."
+        }
+        return
+    }
     if ($owners.Count -eq 1) {
         $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($owners[0])"
-        if ($proc.ExecutablePath -eq $ServerExe) {
-            return @{ Cli = Get-Process -Id $proc.ProcessId }
+        $listener = Get-Process -Id $owners[0]
+        # A cloud or static-only server may use the same executable.
+        if ($ServerExes -contains $listener.Path -and $listener.Path -eq $proc.ExecutablePath -and
+            ($proc.CommandLine -notmatch '\s--directory\s' -or $proc.CommandLine -match '\s--project\s') -and
+            $proc.CommandLine -match '^\s*(?:"[^"]+"|\S+)(?:\s+(?:editor|serve|--project|--port|--host|--read-only)(?:\s|$)|\s*$)') {
+            return @{ Cli = $listener; Started = $listener.StartTime }
         }
-        if ($proc.Name -eq 'node.exe' -and $proc.CommandLine -match "\sengine/editor/ui/dev\.mjs\s+$Port\s") {
+        if ($proc.Name -eq 'node.exe' -and $proc.CommandLine -match "\sengine/editor/ui/dev\.mjs\s+$Port(\s|$)") {
             $cli = Get-Process -Id $proc.ParentProcessId -ErrorAction SilentlyContinue
-            if ($cli -and $cli.Path -eq $ServerExe) {
-                return @{ Cli = $cli; Vite = Get-Process -Id $proc.ProcessId }
+            if ($cli -and $ServerExes -contains $cli.Path -and $cli.StartTime -le $listener.StartTime) {
+                return @{ Cli = $cli; Started = $cli.StartTime; Vite = $listener }
             }
         }
     }
@@ -50,6 +65,45 @@ function Stop-FalxProcess([System.Diagnostics.Process]$Process) {
     if ($Process.HasExited) { return }
     Stop-Process -InputObject $Process -Force
     if (!$Process.WaitForExit(10000)) { throw "Timed out stopping PID $($Process.Id)." }
+}
+
+function Stop-FalxProjectServer($Previous, [string[]]$ServerExes) {
+    # A build may take minutes. A new process on the same port was never
+    # selected for restart, even if it is another copy of our own CLI.
+    $current = Get-FalxProjectServer -ServerExes $ServerExes
+    if (!$current) { return }
+    if (!$Previous -or $Previous.Cli.HasExited -or $current.Cli.Id -ne $Previous.Cli.Id -or
+        $current.Started -ne $Previous.Started -or $current.Vite.Id -ne $Previous.Vite.Id) {
+        throw "Port $Port changed owners. Retry or choose a different -Port."
+    }
+    Write-Host "Stopping the previous project server on port $Port"
+    Stop-FalxProcess $Previous.Cli
+    if ($Previous.Vite -and !$Previous.Vite.WaitForExit(10000)) { throw "Vite did not release port $Port." }
+}
+
+function Resolve-FalxServerBuild([string[]]$ServerExes, $Server, [object[]]$Busy) {
+    # Prefer a free Release binary so a failed build doesn't take the current server offline.
+    foreach ($candidate in $ServerExes) {
+        if ($Busy.Path -notcontains $candidate) { return @{ Path = $candidate; Reclaim = $false } }
+    }
+    if (!$Server -or ($Busy | Where-Object { $_.Path -eq $Server.Cli.Path -and $_.Id -ne $Server.Cli.Id })) {
+        throw "Both Release CLI paths are in use. Stop one project's server in its own terminal and retry."
+    }
+    # Only this port's old server is preventing a rebuild of its binary.
+    return @{ Path = $Server.Cli.Path; Reclaim = $true }
+}
+
+function Request-FalxEditorExit([string]$EditorExe, [switch]$AllowClose) {
+    # The desktop client connects independently and may have unsaved work on another server.
+    $running = @(Get-Process -Name FalxEditor -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $EditorExe })
+    if (!$running.Count) { return }
+    if (!$AllowClose -or $running.Count -ne 1) {
+        throw "Save and close $EditorExe before updating its runtime. Use -RestartDesktop for one instance, or -Web or -NoOpen on a free port."
+    }
+    $editor = $running[0]
+    if (!$editor.HasExited -and (!$editor.CloseMainWindow() -or !$editor.WaitForExit(30000))) {
+        throw "The desktop editor did not close. Save your work and close it before retrying."
+    }
 }
 
 function Test-LocalEditorReady([string]$Url) {
@@ -88,45 +142,48 @@ try {
     }
 
     $launchDesktop = !$Web -and !$NoOpen
+    if ($RestartDesktop -and !$launchDesktop) { throw "-RestartDesktop cannot be combined with -Web or -NoOpen." }
     $modeLabel = if ($NoOpen) { 'ServerOnly' } elseif ($Web) { 'Web' } else { 'Desktop' }
-    $editorExe = Join-Path $PSScriptRoot 'dist/editor-win/FalxEditor.exe'
-    $builtEditorExe = Join-Path $PSScriptRoot 'target/release/FalxEditor.exe'
-    $serverExe = Join-Path $PSScriptRoot 'target/release/falx-cli.exe'
+    $editorDir = Join-Path $PSScriptRoot 'dist/editor-win'
+    $editorExe = Join-Path $editorDir 'FalxEditor.exe'
+    $windowsTarget = 'x86_64-pc-windows-msvc'
+    $serverExes = @(
+        (Join-Path $PSScriptRoot 'target/release/falx-cli.exe')
+        (Join-Path $PSScriptRoot "target/$windowsTarget/release/falx-cli.exe")
+    )
     $actionSummary = if ($launchDesktop) {
-        "Rebuild and restart ($modeLabel) $editorExe (from $builtEditorExe) and $serverExe"
+        "Publish $editorExe with its shared runtime and restart the Release project server ($modeLabel)"
     } else {
-        "Rebuild and restart ($modeLabel) $serverExe"
+        "Rebuild and restart the Release project server ($modeLabel)"
     }
+    if ($RestartDesktop) { $actionSummary = "Request a normal close of this checkout's sole desktop editor. $actionSummary" }
     if (!$PSCmdlet.ShouldProcess("$Project on port $Port", $actionSummary)) { return }
 
-    if ($launchDesktop) {
-        Write-Host 'Building Windows editor (Release, target/)'
-        & cargo build --locked --release -p falx-editor-win --target-dir target
-        if ($LASTEXITCODE -ne 0) { throw "Windows editor build failed ($LASTEXITCODE)." }
+    $server = Get-FalxProjectServer -ServerExes $serverExes
+    $busy = @(Get-Process -Name falx-cli -ErrorAction SilentlyContinue)
+    $build = Resolve-FalxServerBuild $serverExes $server $busy
+    $serverExe = $build.Path
+    if ($launchDesktop) { Request-FalxEditorExit $editorExe -AllowClose:$RestartDesktop }
+    if ($build.Reclaim) {
+        Stop-FalxProjectServer $server $serverExes
+        $server = $null
     }
 
-    $server = Get-FalxProjectServer -ServerExe $serverExe
-    Write-Host "Stopping the previous project server on port $Port"
-    if ($launchDesktop) {
-        foreach ($editor in Get-Process -Name FalxEditor -ErrorAction SilentlyContinue) {
-            if ($editor.Path -eq $editorExe) { Stop-FalxProcess $editor }
-        }
-    }
-    if ($server) {
-        Stop-FalxProcess $server.Cli
-        if ($server.Vite -and !$server.Vite.WaitForExit(10000)) { throw "Vite did not release port $Port." }
-    }
-
-    Write-Host 'Building project server (Release, target/)'
-    & cargo build --locked --release -p falx-cli --target-dir target
+    Write-Host "Building project server ($serverExe)"
+    $buildArgs = @('build', '--locked', '--release', '-p', 'falx-cli', '--target-dir', 'target')
+    if ($serverExe -eq $serverExes[1]) { $buildArgs += @('--target', $windowsTarget) }
+    & cargo @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "Project server build failed ($LASTEXITCODE)." }
 
     if ($launchDesktop) {
-        Write-Host 'Publishing and starting Windows editor'
-        New-Item -ItemType Directory -Path (Split-Path -Parent $editorExe) -Force | Out-Null
-        Copy-Item -LiteralPath $builtEditorExe -Destination $editorExe -Force
-        Start-Process -FilePath $editorExe
+        # A newly opened instance was never selected for restart.
+        Request-FalxEditorExit $editorExe
+        Write-Host "Publishing the Windows editor and shared runtime to $editorDir"
+        & $serverExe build-editor-win --directory $editorDir
+        if ($LASTEXITCODE -ne 0) { throw "Windows editor build failed ($LASTEXITCODE)." }
     }
+    Stop-FalxProjectServer $server $serverExes
+    if ($launchDesktop) { Start-Process -FilePath $editorExe }
 
     # The CLI builds and precompresses dist/editor before serving the UI and project API.
     $serverArgs = @('editor', '--project', $Project, '--port', "$Port")

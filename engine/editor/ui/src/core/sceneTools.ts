@@ -21,7 +21,16 @@ import {
   rotated,
   preservePivot,
 } from "./viewportMath";
-import { drawAxes, drawBounds, drawGrid, drawGuide, drawGizmo, type Gizmo, type Handle } from "./viewportDraw";
+import {
+  drawAxes,
+  drawBakedLightGuide,
+  drawBounds,
+  drawGrid,
+  drawGuide,
+  drawGizmo,
+  type Gizmo,
+  type Handle,
+} from "./viewportDraw";
 import type { SceneEntity } from "./types";
 
 const tools = useViewportTools.getState;
@@ -258,6 +267,9 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
         if (hovered && entities.find((e) => e.id === hover)?.mesh_renderer)
           highlight(hover, hovered, "#b9dfff", now);
       } else outlines.clear();
+      const occluder = selected?.components?.["falx.baked_light_occluder"];
+      if (state.playStatus === "editing" && t.lights && data[41] && occluder)
+        drawBakedLightGuide(ctx, screen, data, occluder);
       for (const entity of entities) {
         if (!((entity.light && t.lights) || (entity.camera && t.cameras))) continue;
         const m = entity.id === id ? data : getGeometry(entity.id, w / h);

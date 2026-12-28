@@ -253,6 +253,14 @@ pub const CANONICAL_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
         fragment: true,
         has_dynamic_offset: false,
     },
+    CanonicalBindingSpec {
+        binding: 22,
+        name: "irradiance_volume",
+        kind: BindingKind::Storage { read_only: true },
+        vertex: false,
+        fragment: true,
+        has_dynamic_offset: false,
+    },
 ];
 
 /// Canonical Deferred BasePass `@group(0)` uses the exact same sparse binding indices as

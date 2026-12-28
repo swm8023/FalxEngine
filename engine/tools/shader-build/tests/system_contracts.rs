@@ -1,8 +1,8 @@
 //! Zero-GPU bidirectional contract integration test compiling every built-in non-Surface
 //! system, compute, skybox, UI, and modular post-processing shader from `engine/assets/shaders/`
-//! and validating all 27 Rust `RgPassParams` / `GpuUniform` contracts against compiled Naga
+//! and validating the Rust system shader contracts against compiled Naga
 //! reflection and strict `ShaderIndex` lookup.
-use falx_runtime::fileloader::shader::VariantValue;
+use falx_runtime::fileloader::shader::{BindingKind, Stage, VariantValue};
 use falx_runtime::fileloader::shader_v2::ShaderLibraryV2;
 use falx_runtime::render::DebugViewMode;
 use falx_runtime::render::features::{
@@ -35,13 +35,64 @@ fn compile_all_builtin_system_shaders() -> ShaderLibraryV2 {
 }
 
 #[test]
+fn irradiance_volume_is_shared_by_lit_paths_without_an_extra_sampled_texture() {
+    let root = repo_root();
+    let requests = [
+        ShaderCompileRequestV2::default_only("engine/surface/lit.shader.toml"),
+        ShaderCompileRequestV2::default_only("engine/system/deferred-lighting.shader.toml"),
+    ];
+    for target in [ShaderTarget::Web, ShaderTarget::Vulkan] {
+        let library = build_library_v2(&root, &ProjectSources::new(), &requests, target, false)
+            .unwrap_or_else(|e| panic!("{target:?} lighting build failed: {e}"));
+        let mut lit_roles = HashSet::new();
+        for variant in library.shaders.iter().flat_map(|s| &s.variants) {
+            if matches!(
+                variant.role.as_str(),
+                "forward_opaque" | "deferred" | "tiled_lighting"
+            ) {
+                let view = variant.bindings.iter().find(|b| b.name == "view").unwrap();
+                assert_eq!(
+                    (view.group, view.binding, view.kind),
+                    (0, 0, BindingKind::Uniform)
+                );
+                assert_eq!(
+                    view.minimum_size,
+                    Some(falx_runtime::render::pbr::VIEW_UNIFORM_BYTES as u32)
+                );
+                for (name, offset) in [("baked_occlusion", 3136), ("baked_occluders", 3152)] {
+                    let field = view.fields.iter().find(|f| f.name == name).unwrap();
+                    assert_eq!(field.offset, offset, "{target:?} {name}");
+                }
+            }
+            let volume = variant.bindings.iter().find(|b| b.name == "irradiance_volume");
+            if variant.pass != "forward" && variant.role != "tiled_lighting" {
+                assert!(volume.is_none(), "unexpected volume read by {}", variant.role);
+                continue;
+            }
+            lit_roles.insert(variant.role.as_str());
+            let binding = volume.unwrap_or_else(|| panic!("missing volume in {}", variant.role));
+            assert_eq!((binding.group, binding.binding), (0, 22));
+            assert_eq!(binding.kind, BindingKind::Storage { read_only: true });
+            assert_eq!(binding.stages, vec![Stage::Fragment]);
+            let fragment: Vec<_> = variant.bindings.iter()
+                .filter(|b| b.stages.contains(&Stage::Fragment)).collect();
+            assert!(fragment.iter().filter(|b| matches!(b.kind, BindingKind::Storage { .. })).count() <= 4);
+            assert!(fragment.iter().filter(|b| matches!(b.kind,
+                BindingKind::Texture2D | BindingKind::DepthTexture2D | BindingKind::Texture2DArray
+                    | BindingKind::Texture3D | BindingKind::TextureCube)).count() <= 16);
+        }
+        assert!(lit_roles.contains("forward_opaque") && lit_roles.contains("tiled_lighting"));
+    }
+}
+
+#[test]
 fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
     let library = compile_all_builtin_system_shaders();
     let contracts = builtin_system_shader_contracts();
     assert_eq!(
         contracts.len(),
-        27,
-        "expected 7 core system + 20 modular post contracts"
+        8 + post::POST_CONTRACTS.len(),
+        "expected 8 core system contracts plus all modular post contracts"
     );
 
     let mut seen_roles = HashSet::new();
@@ -111,6 +162,9 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
     // Modular post-processing roles & specialization keywords
     post::post_exterior_key(&index, SCENE_COLOR).expect("resolve post_exterior");
     post::post_dust_key(&index, SCENE_COLOR).expect("resolve post_dust");
+    for role in ["post_local_scatter", "post_fog_local"] {
+        index.fullscreen_key(role, SCENE_COLOR, &[]).unwrap();
+    }
     for flare in [false, true] {
         index
             .fullscreen_key(

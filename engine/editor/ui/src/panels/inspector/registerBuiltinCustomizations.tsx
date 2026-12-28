@@ -11,7 +11,7 @@ import { useEditorStore } from "@/core/editorStore";
 import { useStreamingStore } from "@/core/streamingStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { MaterialInspector2 } from "@/panels/MaterialInspector2";
-import type { CameraData, EnvironmentData, LightData, LodMeshRef, MaterialOverride, ModelInspection, ModelSlotInfo } from "@/core/types";
+import type { CameraData, EnvironmentData, LightData, LodMeshRef, MaterialOverride, MeshRendererData, ModelInspection, ModelSlotInfo } from "@/core/types";
 
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
@@ -521,8 +521,8 @@ export function registerBuiltinCustomizations(): void {
           />
         );
       },
-      lightmap: ({ value }) => {
-        const lm = value as { texture?: string } | null | undefined;
+      lightmap: ({ value, disabled, onCommit }) => {
+        const lm = value as MeshRendererData["lightmap"] | null;
         if (!lm?.texture) {
           return (
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>未烘焙（使用实时环境光）</span>
@@ -530,9 +530,11 @@ export function registerBuiltinCustomizations(): void {
         }
         return (
           <span
+            title={`${lm.texture} · UV1 · 双态灯图的左半页为开灯，右半页为关灯。两页共用 UV、亮度比例和 AO。`}
             style={{
               display: "inline-flex",
               alignItems: "center",
+              flexWrap: "wrap",
               gap: 6,
               fontFamily: "var(--font-mono)",
               fontSize: 11,
@@ -540,7 +542,14 @@ export function registerBuiltinCustomizations(): void {
             }}
           >
             <span>{lm.texture.slice(0, 10)}…</span>
-            <span className="prop-meta-badge">UV1 · GI</span>
+            <span className="prop-meta-badge">UV1 · 双态</span>
+            <ToggleSwitch
+              id="ins-lightmap-dual-state"
+              label="双态静态光照图"
+              checked={lm.dual_state === true}
+              disabled={disabled}
+              onChange={(on) => onCommit({ ...lm, dual_state: on || undefined })}
+            />
           </span>
         );
       },
@@ -552,6 +561,10 @@ export function registerBuiltinCustomizations(): void {
         />
       ),
     },
+  });
+
+  customizationRegistry.registerCustomization("component", "falx.baked_light_occluder", {
+    fullWidthFields: ["half_extents", "feather_min", "feather_max"],
   });
 
   // 2. Light: kind switch reset + directional angular diameter + coupled spot inner/outer cones

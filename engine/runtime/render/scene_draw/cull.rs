@@ -45,6 +45,15 @@ impl ObjectClip {
     }
 
     pub fn visible(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        self.visible_with_tolerance(min, max, 0.0001)
+    }
+
+    pub(in crate::render) fn visible_with_tolerance(
+        &self,
+        min: [f32; 3],
+        max: [f32; 3],
+        tolerance: f32,
+    ) -> bool {
         let lo = Vec3::from_array(min);
         let hi = Vec3::from_array(max);
         if !lo.cmple(hi).all() {
@@ -52,7 +61,7 @@ impl ObjectClip {
         }
         let center = ((lo + hi) * 0.5).extend(1.0);
         let extent = (hi - lo) * 0.5;
-        let outside = |n: Vec4| n.dot(center) + n.truncate().abs().dot(extent) < -0.0001;
+        let outside = |n: Vec4| n.dot(center) + n.truncate().abs().dot(extent) < -tolerance;
         !self.plane.is_some_and(outside) && !self.frustum.into_iter().any(outside)
     }
 }

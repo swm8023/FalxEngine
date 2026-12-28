@@ -3,7 +3,7 @@
 //! coarse culling and `RendererList` compilation.
 
 use crate::foundation::Result;
-use crate::foundation::math::{Mat4, Vec3};
+use crate::foundation::math::{Mat4, Vec3, Vec4};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     MAX_PLANAR_RECEIVERS, PackedLights, SCENE_COLOR, SkyDraw, VIEW_UNIFORM_BYTES,
@@ -18,6 +18,7 @@ use crate::rhi::{gfx, gpu};
 #[derive(Clone)]
 pub struct ForwardIblResources {
     pub irr_view: gfx::TextureView,
+    pub irradiance_volume: Option<gfx::Buffer>,
     pub pre_view: gfx::TextureView,
     pub brdf_view: gfx::TextureView,
     pub ibl_sampler: gfx::Sampler,
@@ -66,7 +67,7 @@ pub(crate) fn build_view_pass_resources(
     frame_number: u64,
     scene_color_format: gfx::Format,
 ) -> Result<(ViewPassResources, Vec<([f32; 4], [f32; 4])>)> {
-    let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl) =
+    let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl, irradiance_volume, atlas_offset) =
         if let Some(ibl_h) = pass.environment.ibl
             && let Some(gpu_ibl) = cache.ibl(device, &pass.assets, ibl_h)?
         {
@@ -78,6 +79,8 @@ pub(crate) fn build_view_pass_resources(
                 gpu_ibl.brdf_lut_view.clone(),
                 gpu_ibl.sampler.clone(),
                 1.0_f32,
+                gpu_ibl.irradiance_volume.clone(),
+                gpu_ibl.local_reflections_offset,
             )
         } else {
             let fb = cache.fallbacks();
@@ -89,11 +92,14 @@ pub(crate) fn build_view_pass_resources(
                 fb.white_view.clone(),
                 fb.clamp_sampler.clone(),
                 0.0_f32,
+                None,
+                0,
             )
         };
     let shadow_sampler = cache.fallbacks().shadow_sampler.clone();
     let ibl = ForwardIblResources {
         irr_view,
+        irradiance_volume,
         pre_view,
         brdf_view,
         ibl_sampler: ibl_sampler.clone(),
@@ -136,6 +142,8 @@ pub(crate) fn build_view_pass_resources(
             animation_seconds,
             post_plan.map_or(0., |p| p.next.sample_phase()),
             pass.environment.probe,
+            atlas_offset,
+            pass.global_params.baked_lighting_blend,
             if is_capture && pass.post_process.fog {
                 let [r, g, b] = pass.post_process.exterior_color;
                 [r, g, b, -pass.post_process.exterior_density]
@@ -161,6 +169,14 @@ pub(crate) fn build_view_pass_resources(
                 bytes.extend_from_slice(&x.to_le_bytes());
             }
         }
+        pass.baked_light_occlusion.append_uniform(
+            &mut bytes,
+            vp,
+            is_capture.then(|| Vec4::from_array(plane)),
+            post_plan
+                .filter(|_| !is_capture && pass.post_process.taa)
+                .map(|p| (p.next.jitter, p.next.size)),
+        );
         debug_assert_eq!(bytes.len(), VIEW_UNIFORM_BYTES);
         resources.uniform(device, &bytes)
     };
