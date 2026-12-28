@@ -48,6 +48,7 @@ type Renderables = Or<(With<LodCutNode>, With<MeshRenderer>)>;
 
 #[derive(crate::ecs::system::SystemParam)]
 pub(crate) struct Changes<'w, 's> {
+    rules: Option<Res<'w, rules::LodRuleTable>>,
     inputs: Query<'w, 's, InputTicks, Renderables>,
     candidates: Local<'s, Vec<Entity>>,
 }
@@ -131,6 +132,7 @@ pub(crate) type LodRow<'w> = (
     Entity,
     Mut<'w, LodCutNode>,
     Mut<'w, LodWindow>,
+    &'w rules::EffectiveLod,
     Option<Ref<'w, WorldTransform>>,
     Option<&'w CachedBindings>,
     Option<&'w MeshBinding>,
@@ -255,7 +257,7 @@ fn collect_stationary(
     // A bulk edit or upload can invalidate most of a table. Bound scratch
     // space and switch back to sequential access for that case.
     let limit = (count / 8).max(64);
-    for (entities, lods, _, transforms, caches, bindings) in tables {
+    for (entities, lods, _, _, transforms, caches, bindings) in tables {
         let last = lods.last_run_tick();
         let this = lods.this_run_tick();
         let edits = lods.changed_ticks_slice();
@@ -454,7 +456,7 @@ pub(crate) fn select_lod(
     } else {
         (Some(nodes.iter_mut()), None)
     };
-    while let Some((entity, mut node, mut window, transform, cache, binding)) =
+    while let Some((entity, mut node, mut window, effective, transform, cache, binding)) =
         if let Some(all) = &mut all {
             all.next()
         } else {
@@ -529,6 +531,7 @@ pub(crate) fn select_lod(
         if change.is_none()
             && !node.is_changed()
             && !source_presence_changed
+            && !effective.registered()
             && window.contains(metric_val, force_entry)
         {
             stats.lod_reused += 1;
@@ -545,7 +548,9 @@ pub(crate) fn select_lod(
                 (active && (visible || mode == AssetLoadMode::AlwaysResident)).then_some(mode);
         }
         let visible = window.visible;
-        window.record(&node, metric_val, force_entry, visible);
+        if !effective.registered() {
+            window.record(&node, metric_val, force_entry, visible);
+        }
         let resident = window.demand == Some(AssetLoadMode::AlwaysResident);
         let wants_lease_any =
             resident || (window.demand == Some(AssetLoadMode::Auto) && !work.sources.is_empty());
@@ -570,21 +575,47 @@ pub(crate) fn select_lod(
                         ))
         });
         let manual = window.demand == Some(AssetLoadMode::OnDemand) && !work.sources.is_empty();
-        let target = select_ideal_lod_tier(&node, metric_val, force_entry);
+        let intent = if effective.registered() {
+            let Some(rule) = changes
+                .rules
+                .as_deref()
+                .and_then(|t| t.get(effective.index))
+            else {
+                continue;
+            };
+            let (value, outside) = match rule.metric {
+                LodMetric::Distance => {
+                    let d = metric_val / effective.scale;
+                    (d * d, metric_val > effective.max_range)
+                }
+                LodMetric::ScreenSize => (metric_val, false),
+            };
+            rule.select(value, outside, node.active_lod, force_entry)
+        } else {
+            let target = select_ideal_lod_tier(&node, metric_val, force_entry);
+            let prefetch = target
+                .unwrap_or(node.tiers.len())
+                .checked_sub(1)
+                .filter(|&i| {
+                    let tier = &node.tiers[i];
+                    !is_within_enter(node.metric, metric_val, tier)
+                        && is_within_preload(node.metric, metric_val, tier)
+                });
+            rules::Intent { target, prefetch }
+        };
+        let target = intent.target;
         let target_lod = target
             .filter(|_| wants_lease_any || manual)
             .map(|idx| idx as u8);
         let retarget = node.target_lod != target_lod;
         let mut desired = SmallVec::<[(u8, u8); 4]>::new();
         if wants_lease_any {
-            for (idx, tier) in node.tiers.iter().enumerate() {
+            for idx in 0..node.tiers.len() {
                 let idx_u8 = idx as u8;
                 let is_entry = idx_u8 == node.entry_lod;
                 // A near camera falls inside every coarser range. Keep the
                 // selected tier and only the immediately approaching boundary.
-                let in_preload = idx + 1 == target.unwrap_or(node.tiers.len())
-                    && !is_within_enter(node.metric, metric_val, tier)
-                    && is_within_preload(node.metric, metric_val, tier);
+                let in_preload = intent.prefetch == Some(idx);
                 let keep_entry_safety = is_entry && (force_entry || (grouped && target.is_some()));
                 let force_reload = is_entry && rep_wants_reload;
                 if target == Some(idx) || in_preload || keep_entry_safety || force_reload {

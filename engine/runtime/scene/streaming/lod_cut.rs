@@ -38,6 +38,7 @@ mod binding;
 mod commit;
 mod filter;
 mod removal;
+pub mod rules;
 mod selection;
 use filter::{LodWindow, MeshChanges, MeshKeys};
 
@@ -150,7 +151,7 @@ pub struct LodTierRef {
 /// `parent_group_id = Some(G1)` simultaneously.
 #[derive(Component, Clone, Debug)]
 #[component(on_remove = removal::lod_removed)]
-#[require(LodWindow)]
+#[require(LodWindow, rules::EffectiveLod)]
 // Keep the fields read on every camera move together, ahead of the tier
 // descriptors and inline lease storage. No second copy of the bounds is needed.
 #[repr(C)]
@@ -637,12 +638,21 @@ struct StandaloneBindings(Schedule);
 impl Default for StandaloneBindings {
     fn default() -> Self {
         let mut schedule = Schedule::default();
-        schedule.add_systems((select_lod, mesh_demand, material_demand, commit_bindings).chain());
+        schedule.add_systems(
+            (
+                rules::apply_lod_rules,
+                select_lod,
+                mesh_demand,
+                material_demand,
+                commit_bindings,
+            )
+                .chain(),
+        );
         Self(schedule)
     }
 }
 
-/// Standalone Worlds use the same four systems and retain their change ticks.
+/// Standalone Worlds use the same binding systems and retain their change ticks.
 pub fn step_lod_residency_and_cut(
     world: &mut World,
     store: &AssetStore,
@@ -654,6 +664,7 @@ pub fn step_lod_residency_and_cut(
         world.ecs.insert_resource(StreamingSources(sources));
     }
     let ecs = &mut world.ecs;
+    ecs.init_resource::<rules::LodRuleTable>();
     ecs.init_resource::<BindingWork>();
     ecs.resource_mut::<BindingWork>().camera = world.views.first().map(|v| v.main_camera);
     ecs.init_resource::<BindingStats>();
