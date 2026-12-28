@@ -6,7 +6,7 @@
 **Scope Source:** `docs/scope/2026-12-28-ecs-world-streaming-v2.md`（G1、G2）
 **Architecture:** 前端消费 F 的快照、增量事件和选择投影。浏览只改变视图，预览和编辑分别产生独立命令。
 **Tech Stack:** React、TypeScript、编辑桥接、Node 测试与浏览器验证
-**Verification:** `npm run editor:typecheck`。按[集成约定](README.md)复用仓库根 target，附各任务的专项证据。
+**Verification:** `npm run editor:typecheck`。按[集成约定](README.md)仅复用当前工作树根目录的 `target/`，附各任务的专项证据。
 
 ---
 

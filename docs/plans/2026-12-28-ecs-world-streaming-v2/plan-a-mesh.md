@@ -6,7 +6,7 @@
 **Scope Source:** `docs/scope/2026-12-28-ecs-world-streaming-v2.md`（A1、A2）
 **Architecture:** 导入时将旧数据投影到按稳定 SlotId 组织的 Mesh 定义。实例只保存引用、覆盖、层和标志，描述按 UID、有效版本与平台共享。
 **Tech Stack:** Rust、Serde、glTF、FalxComponent、ECS 资源表
-**Verification:** `cargo test --release --locked -p falx-runtime -p falx-build --lib`。按[集成约定](README.md)复用仓库根 target，附各任务的专项证据。
+**Verification:** `cargo test --release --locked -p falx-runtime -p falx-build --lib`。仅复用当前工作树根目录的 target/，附各任务的专项证据。先从命令环境移除 `CARGO_TARGET_DIR`、`CARGO_BUILD_TARGET_DIR`、`CARGO_BUILD_BUILD_DIR`、`FALX_TEST_TARGET_DIR` 四项覆盖。
 
 ---
 

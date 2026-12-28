@@ -6,7 +6,7 @@
 **Scope Source:** `docs/scope/2026-12-28-ecs-world-streaming-v2.md`（D1、D2）
 **Architecture:** 以地图、放置路径、文件内身份定位对象，另校验 World 世代。ECS 按来源和持有者合并意图，并在安全点提交完整文件。
 **Tech Stack:** Rust、ECS Schedule、实体关系、版本回执
-**Verification:** `cargo test --release --locked -p falx-runtime --lib`。按[集成约定](README.md)复用仓库根 target，附各任务的专项证据。
+**Verification:** `cargo test --release --locked -p falx-runtime --lib`。按[集成约定](README.md)仅复用当前工作树根目录的 `target/`，附各任务的专项证据。
 
 ---
 

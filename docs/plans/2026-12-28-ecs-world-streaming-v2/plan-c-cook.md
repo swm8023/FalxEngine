@@ -6,7 +6,7 @@
 **Scope Source:** `docs/scope/2026-12-28-ecs-world-streaming-v2.md`（C1、C2）
 **Architecture:** Map Builder 从记录和已解析的轻量依赖生成分区、索引、局部表与批量数据。工程服务维护产物归属，按版本写完整依赖后发布入口。
 **Tech Stack:** Rust、二进制格式、falx-build、falx-cli、工程 .falx 派生缓存
-**Verification:** `cargo test --release --locked -p falx-build -p falx-runtime -p falx-cli`。按[集成约定](README.md)复用仓库根 target，附各任务的专项证据。
+**Verification:** `cargo test --release --locked -p falx-build -p falx-runtime -p falx-cli`。按[集成约定](README.md)仅复用当前工作树根目录的 target/，附各任务的专项证据。
 
 ---
 

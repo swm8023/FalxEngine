@@ -6,7 +6,7 @@
 **Scope Source:** `docs/scope/2026-12-28-ecs-world-streaming-v2.md`（H1、H2）
 **Architecture:** 分别测量模拟和真实地图输入，严格区分首帧、首次可用和完全就绪。相同输入与活动量先验 ECS，再恢复渲染并做工程回归。
 **Tech Stack:** Release Rust、CPU 计时、内存跟踪、Vulkan、Web、Windows、Android
-**Verification:** `cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_ecs --nocapture --test-threads=1`。按[集成约定](README.md)复用仓库根 target，附各任务的专项证据。
+**Verification:** `cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_ecs --nocapture --test-threads=1`。按[集成约定](README.md)仅复用当前工作树根目录的 `target/`，附各任务的专项证据。
 
 ---
 

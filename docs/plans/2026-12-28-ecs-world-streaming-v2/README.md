@@ -35,10 +35,17 @@
 
 ## 同步后基线
 
-集成提交 `44d94df` 包含 ECS 分支 `f715a8f`、批准稿 `e27f417` 和主线 `5d2d6c2`。合并保留了烘焙光遮挡组件、光照混合限制、前后帧动画时间、阴影清除预热及 ECS 性能计时。各工作树的 PowerShell 先指向原仓库根目录的同一 Cargo 输出目录。临时验证文件只放在各自的 `build/verification/<task>/`。
+集成提交 `44d94df` 包含 ECS 分支 `f715a8f`、批准稿 `e27f417` 和主线 `5d2d6c2`。合并保留了烘焙光遮挡组件、光照混合限制、前后帧动画时间、阴影清除预热及 ECS 性能计时。
+
+每个任务从自己的 Git 工作树根目录执行验证，使用 Cargo 默认的 `target/`。例如 A 使用 `.worktree/ecs-world-streaming-v2-a-mesh/target/`，集成使用 `.worktree/ecs-world-streaming-v2/target/`。同一工作树内合并或串行执行构建，避免相互等待构建目录锁。不同工作树可并行编译，首次各自构建依赖。临时验证文件只放在各自的 `build/verification/<task>/`。
+
+在任务的 PowerShell 进程中清除继承的输出路径覆盖，再运行验证。保持系统和用户级环境配置不变。
 
 ```powershell
-$env:CARGO_TARGET_DIR='E:/_Code/FalxEngine-KS/target'
+$env:CARGO_TARGET_DIR = $null
+$env:CARGO_BUILD_TARGET_DIR = $null
+$env:CARGO_BUILD_BUILD_DIR = $null
+$env:FALX_TEST_TARGET_DIR = $null
 cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor --features falx-runtime/pc-vulkan --lib --quiet
 cargo check --release --locked -p falx-cli --all-targets
 cargo test --release --locked -p falx-runtime --test city_roam -- --test-threads=1

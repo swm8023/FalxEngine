@@ -6,7 +6,7 @@
 **Scope Source:** `docs/scope/2026-12-28-ecs-world-streaming-v2.md`（F1、F2）
 **Architecture:** 编辑桥接只提交命令和差量。归属由 D 维护，C 负责版本与构建。编辑世界和运行世界的选择、生命周期、等待和只读订阅独立。
 **Tech Stack:** Rust、编辑服务、ECS 命令、工程协议
-**Verification:** `cargo test --release --locked -p falx-editor -p falx-runtime --lib`。按[集成约定](README.md)复用仓库根 target，附各任务的专项证据。
+**Verification:** `cargo test --release --locked -p falx-editor -p falx-runtime --lib`。按[集成约定](README.md)仅复用当前工作树根目录的 `target/`，附各任务的专项证据。
 
 ---
 

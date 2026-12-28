@@ -6,7 +6,7 @@
 **Scope Source:** `docs/scope/2026-12-28-ecs-world-streaming-v2.md`（E1、E2）
 **Architecture:** 准备系统根据有效变化发出请求。调度器按消费者维护租约与完成阶段，绑定与提取共用一份已提交组合。
 **Tech Stack:** Rust、ECS、资源生命周期、CPU 与 GPU 回执
-**Verification:** `cargo test --release --locked -p falx-runtime --lib --features pc-vulkan`。按[集成约定](README.md)复用仓库根 target，附各任务的专项证据。
+**Verification:** `cargo test --release --locked -p falx-runtime --lib --features pc-vulkan`。按[集成约定](README.md)仅复用当前工作树根目录的 `target/`，附各任务的专项证据。
 
 ---
 

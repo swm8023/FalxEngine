@@ -6,7 +6,7 @@
 **Scope Source:** `docs/scope/2026-12-28-ecs-world-streaming-v2.md`（B1、B2）
 **Architecture:** 按计算内容共享连续规则。安装或改动时更新消费者索引和世代。帧内先检查变化与有效窗口，仅在必要时访问规则并输出意图。
 **Tech Stack:** Rust、ECS Schedule、距离平方与投影计算、Release 对照实验
-**Verification:** `cargo test --release --locked -p falx-runtime --lib`。按[集成约定](README.md)复用仓库根 target，附各任务的专项证据。
+**Verification:** `cargo test --release --locked -p falx-runtime --lib`。仅复用当前工作树根目录的 target/，附各任务的专项证据。
 
 ---
 
