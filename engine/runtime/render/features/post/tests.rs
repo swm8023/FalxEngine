@@ -61,6 +61,28 @@ fn post_plan_dependencies_and_uniform_sizes() {
 }
 
 #[test]
+fn highlight_response_requires_accumulated_taa_history() {
+    let mut settings = Settings::default();
+    assert_eq!(settings.taa_reactivity, 0.0);
+    settings.taa_reactivity = 0.75;
+    assert!(!Plan::new(&settings, [17, 9]).enabled);
+    for (taa, ssr, weight, expected) in [
+        (false, true, 0.9, 0.0),
+        (true, true, 0.0, 0.0),
+        (true, false, 0.9, 0.75),
+        (true, true, 0.9, 0.75),
+    ] {
+        settings.taa = taa;
+        settings.ssr = ssr;
+        settings.history_weight = weight;
+        let plan = Plan::new(&settings, [17, 9]);
+        assert!(plan.temporal);
+        assert_eq!(plan.taa_reactive, expected > 0.0);
+        assert_eq!(taa_reactivity(&settings), expected);
+    }
+}
+
+#[test]
 fn dust_and_exterior_require_fog_and_active_intensities() {
     let mut s = Settings {
         dust_intensity: 0.8,

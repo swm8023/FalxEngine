@@ -219,7 +219,7 @@ export type PlayWindowCommand =
 // Used only before engine initialization and by the UI mock. Live defaults
 // (including all per-effect resets) come from Rust alongside the settings.
 export const EMPTY_POST_PROCESS = {
-  taa: false, history_weight: 0.9,
+  taa: false, history_weight: 0.9, taa_reactivity: 0,
   ao: false, ao_strength: 0.65, ao_radius: 0.5, ao_full_res: false,
   ssr: false, ssr_strength: 1, ssr_distance: 5,
   fog: false, fog_density: 0.01, fog_color: [0.27, 0.30, 0.35], fog_anisotropy: 0.4,

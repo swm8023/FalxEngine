@@ -62,6 +62,7 @@ fn stack_library() -> ShaderLibraryV2 {
             continue;
         }
         let kw: Option<&str> = match role {
+            "post_taa" => Some("TAA_REACTIVE"),
             "post_bright" => Some("ENABLE_FLARE"),
             "post_color" => Some("FILMIC"),
             "post_final" => Some("OUTPUT_SRGB"),
@@ -103,11 +104,13 @@ fn stack_library() -> ShaderLibraryV2 {
         path: "engine/system/post-color.shader.toml".into(),
         name: "PostStackMock".into(),
         default_keywords: BTreeMap::from([
+            ("TAA_REACTIVE".into(), VariantValue::Bool(false)),
             ("ENABLE_FLARE".into(), VariantValue::Bool(false)),
             ("FILMIC".into(), VariantValue::Bool(false)),
             ("OUTPUT_SRGB".into(), VariantValue::Bool(false)),
         ]),
         inferred_pass_keywords: BTreeMap::from([
+            ("post_taa".into(), vec!["TAA_REACTIVE".into()]),
             ("post_bright".into(), vec!["ENABLE_FLARE".into()]),
             ("post_color".into(), vec!["FILMIC".into()]),
             ("post_final".into(), vec!["OUTPUT_SRGB".into()]),
@@ -145,6 +148,48 @@ fn samples(graph: &RgDebugSnapshot, pass: &str, texture: &str) -> bool {
 }
 
 #[test]
+fn taa_warms_only_the_active_variant_and_accepts_base_only_libraries() {
+    use crate::render::features::{SCENE_COLOR, ShaderIndex, post};
+
+    let mut lib = stack_library();
+    let index = ShaderIndex::build(&lib);
+    let base = index.fullscreen_key("post_taa", SCENE_COLOR, &[]).unwrap();
+    let reactive = post::post_taa_key(&index, true).unwrap();
+    assert_ne!(base, reactive);
+    let mut pass = make_test_pass(1, 10, false, false);
+    pass.post_process.taa = true;
+    for value in [0.0, 0.25, 1.0] {
+        pass.post_process.taa_reactivity = value;
+        let mut keys = std::collections::HashSet::new();
+        post::Plan::new(&pass.post_process, [17, 9])
+            .warm(&pass, &index, SCENE_COLOR, SCENE_COLOR, &mut keys)
+            .unwrap();
+        assert_eq!(keys.contains(&base), value == 0.0);
+        assert_eq!(keys.contains(&reactive), value > 0.0);
+    }
+
+    // Simulate stripping the optional specialization, then a pre-keyword library.
+    for legacy in [false, true] {
+        let shader = lib.shaders.iter_mut().find(|s| s.name == "PostStackMock").unwrap();
+        shader.variants.retain(|v| {
+            v.role != "post_taa" || v.values["TAA_REACTIVE"] == VariantValue::Bool(false)
+        });
+        if legacy {
+            shader.default_keywords.remove("TAA_REACTIVE");
+            shader.inferred_pass_keywords.remove("post_taa");
+            let v = shader.variants.iter_mut().find(|v| v.role == "post_taa").unwrap();
+            v.values.clear();
+            v.variant_key_hash = compute_variant_key_hash("post_taa", &v.values, None);
+        }
+        let fallback = ShaderIndex::build(&lib);
+        assert_eq!(
+            post::post_taa_key(&fallback, true).unwrap(),
+            fallback.fullscreen_key("post_taa", SCENE_COLOR, &[]).unwrap()
+        );
+    }
+}
+
+#[test]
 fn main_stack_preserves_pass_order_history_and_preview_isolation() {
     let lib = stack_library();
     let mut device = FakeDevice::default_wgpu_like();
@@ -158,6 +203,7 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
         ao: true,
         fog: true,
         taa: true,
+        taa_reactivity: 1.0,
         ssr: true,
         exposure_mode: ExposureMode::Auto,
         dof: true,

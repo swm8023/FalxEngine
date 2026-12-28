@@ -320,9 +320,7 @@ impl RenderFeature for TemporalFeature {
         let velocity = require_velocity(&chain, "post_taa")?;
         let ubo = post.frame.taa_uniform(&view.pass.post_process);
         let params_buf = view.resources.uniform_pod(view.device, &ubo)?;
-        let taa_key = view
-            .shader_index
-            .fullscreen_key("post_taa", SCENE_COLOR, &[])?;
+        let taa_key = post_taa_key(view.shader_index, post.plan.taa_reactive)?;
         let taa_slot = post.next.taa_slot;
 
         let mut scoped = graph.scope("Temporal");

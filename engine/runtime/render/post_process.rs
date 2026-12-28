@@ -16,6 +16,8 @@ pub enum ExposureMode {
 pub struct PostProcessSettings {
     pub taa: bool,
     pub history_weight: f32,
+    /// Suppress trails from fading highlights. Zero selects the base TAA shader.
+    pub taa_reactivity: f32,
     pub ao: bool,
     pub ao_strength: f32,
     pub ao_radius: f32,
@@ -98,6 +100,7 @@ impl Default for PostProcessSettings {
         Self {
             taa: false,
             history_weight: 0.9,
+            taa_reactivity: 0.0,
             ao: false,
             ao_strength: 0.65,
             ao_radius: 0.5,
@@ -208,6 +211,7 @@ impl PostProcessSettings {
             };
         }
         check!(history_weight, 0., 0.98);
+        check!(taa_reactivity, 0., 1.);
         check!(ao_strength, 0., 1.);
         check!(ao_radius, 0.01, 10.);
         check!(ssr_strength, 0., 1.);

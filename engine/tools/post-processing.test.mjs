@@ -63,6 +63,11 @@ test("render settings keep one undo per drag and save the authored values during
     assert.equal(await weight(), 0.9);
     await page.keyboard.press("Control+y");
     assert.equal(await weight(), dragged);
+    const reactivity = page.locator("#pp-taa_reactivity-number");
+    assert.equal(Number(await reactivity.inputValue()), 0);
+    await reactivity.fill("0.75");
+    await reactivity.blur();
+    assert.equal(Number(await reactivity.inputValue()), 0.75);
     await page.check("#pp-ao");
     await page.selectOption("#pp-exposure_mode", "auto");
     await page.click("#pp-bypass");
@@ -72,6 +77,7 @@ test("render settings keep one undo per drag and save the authored values during
     const toml = await readFile(resolve(projectDir, "settings/render.toml"), "utf8");
     assert.match(toml, /\[post_process\]/);
     assert.match(toml, /^taa = true$/m);
+    assert.equal(Number(toml.match(/^taa_reactivity = (.+)$/m)?.[1]), 0.75);
     assert.match(toml, /^ao = true$/m);
     assert.match(toml, /^exposure_mode = "auto"$/m);
     assert.ok(Math.abs(Number(toml.match(/^history_weight = (.+)$/m)?.[1]) - dragged) < 1e-5);
@@ -95,7 +101,9 @@ test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => 
   for (const v of library.variants) {
     if (!v.role.startsWith("post_")) continue;
     const short = v.role.slice(5);
-    if (short === "bright") {
+    if (short === "taa") {
+      passes[isTrue(v, "TAA_REACTIVE") ? "taa_reactive" : "taa"] = packPass(v);
+    } else if (short === "bright") {
       passes[isTrue(v, "ENABLE_FLARE") ? "bright_flare" : "bright"] = packPass(v);
     } else if (short === "color") {
       passes[isTrue(v, "FILMIC") ? "color_filmic" : "color"] = packPass(v);

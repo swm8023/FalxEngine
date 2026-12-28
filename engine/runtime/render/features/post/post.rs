@@ -133,6 +133,7 @@ pub struct Plan {
     pub dust: bool,
     pub exterior: bool,
     pub temporal: bool,
+    pub taa_reactive: bool,
     pub exposure: bool,
     pub dof: bool,
     pub motion_blur: bool,
@@ -140,6 +141,14 @@ pub struct Plan {
     pub flare: bool,
     pub local_exposure: bool,
     pub filmic: bool,
+}
+
+fn taa_reactivity(s: &Settings) -> f32 {
+    if s.taa && s.history_weight > 0.0 {
+        s.taa_reactivity
+    } else {
+        0.0
+    }
 }
 
 impl Plan {
@@ -176,6 +185,7 @@ impl Plan {
             dust,
             exterior,
             temporal,
+            taa_reactive: taa_reactivity(s) > 0.0,
             exposure,
             dof,
             motion_blur,
@@ -216,7 +226,7 @@ impl Plan {
             keys.insert(post_dust_key(shader_index, SCENE_COLOR)?);
         }
         if self.temporal {
-            keys.insert(shader_index.fullscreen_key("post_taa", SCENE_COLOR, &[])?);
+            keys.insert(post_taa_key(shader_index, self.taa_reactive)?);
         }
         if self.exposure {
             keys.insert(shader_index.fullscreen_key("post_histogram", SCENE_COLOR, &[])?);
@@ -418,7 +428,7 @@ impl PostFrameParams {
         TaaParamsGpu {
             inv_vp: self.inv_vp.to_cols_array_2d(),
             prev_vp: self.prev_vp.to_cols_array_2d(),
-            eye: [self.eye[0], self.eye[1], self.eye[2], 0.0],
+            eye: [self.eye[0], self.eye[1], self.eye[2], taa_reactivity(s)],
             size: [self.size[0] as f32, self.size[1] as f32, self.near, self.far],
             time: [
                 self.dt.min(0.25),

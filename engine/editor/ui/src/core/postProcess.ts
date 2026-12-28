@@ -16,7 +16,9 @@ export interface Effect {
 
 export const POST_GROUPS: { title: string; effects: Effect[] }[] = [
   { title: "抗锯齿", effects: [
-    { key: "taa", label: "时域抗锯齿 · TAA", fields: [["history_weight", "历史权重", 0, 0.98]] },
+    { key: "taa", label: "时域抗锯齿 · TAA", hint: "高光拖影抑制可加快反光和灯光消退。设为 0 时关闭额外采样。", fields: [
+      ["history_weight", "历史权重", 0, 0.98], ["taa_reactivity", "高光拖影抑制", 0, 1],
+    ] },
   ] },
   { title: "环境遮蔽", effects: [
     { key: "ao", label: "环境遮蔽 · GTAO", fields: [

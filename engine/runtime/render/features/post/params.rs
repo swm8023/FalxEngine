@@ -468,6 +468,22 @@ pub fn post_dust_key(shader_index: &ShaderIndex, color: gfx::Format) -> Result<P
     )
 }
 
+pub fn post_taa_key(shader_index: &ShaderIndex, reactive: bool) -> Result<PipelineKey> {
+    // Older libraries lack the keyword. A stripped package may also declare
+    // it but contain only the default variant. Keep normal TAA in both cases.
+    if reactive
+        && shader_index.has_role_keyword("post_taa", "TAA_REACTIVE")
+        && let Ok(key) = shader_index.fullscreen_key(
+            "post_taa",
+            SCENE_COLOR,
+            &[("TAA_REACTIVE", VariantValue::Bool(true))],
+        )
+    {
+        return Ok(key);
+    }
+    shader_index.fullscreen_key("post_taa", SCENE_COLOR, &[])
+}
+
 pub fn post_bright_key(shader_index: &ShaderIndex, enable_flare: bool) -> Result<PipelineKey> {
     if shader_index.has_role_keyword("post_bright", "ENABLE_FLARE") {
         shader_index.fullscreen_key(
