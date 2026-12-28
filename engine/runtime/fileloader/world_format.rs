@@ -20,7 +20,8 @@ use std::collections::{BTreeSet, HashSet};
 
 pub const WORLD_MANIFEST_MAGIC: &[u8; 8] = b"FLXWLD01";
 pub const SECTION_ASSET_MAGIC: &[u8; 8] = b"FLXSEC01";
-pub const WORLD_STREAMING_VERSION: u32 = 3;
+pub const WORLD_STREAMING_VERSION: u32 = 4;
+pub mod cell_codec;
 
 // Existing clients can keep the original Rust names and binary discriminant.
 pub use CellAsset as SectionAsset;
@@ -449,8 +450,10 @@ impl WorldManifest {
             )?;
         }
         let mut section_ids = HashSet::new();
+        let mut uids = HashSet::from([self.persistent_section]);
         for s in &self.sections {
             s.validate()?;
+            ensure(uids.insert(s.section_uid), "duplicate Cell UID")?;
             ensure(
                 section_ids.insert(s.section_id),
                 "duplicate cell_id in world manifest",
@@ -465,6 +468,11 @@ impl WorldManifest {
         let mut group_ids = HashSet::new();
         for g in &self.groups {
             g.validate()?;
+            ensure(
+                g.proxy_section
+                    .is_none_or(|id| id.is_persistent() || section_ids.contains(&id)),
+                "unknown group proxy Cell",
+            )?;
             ensure(
                 group_ids.insert(g.group_id),
                 "duplicate group_id in world manifest",
@@ -530,6 +538,9 @@ impl WorldManifest {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.get(8..12) == Some(&cell_codec::MAP_VERSION.to_le_bytes()) {
+            return Ok(cell_codec::MapEntry::decode(bytes)?.manifest);
+        }
         ensure(
             bytes.len() as u64 <= MAX_COOKED_ENTRY,
             "world manifest exceeds size limit",
@@ -636,6 +647,9 @@ impl CellAsset {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.get(8..12) == Some(&cell_codec::MAP_VERSION.to_le_bytes()) {
+            return Ok(cell_codec::DecodedCell::decode(bytes)?.cell);
+        }
         ensure(
             bytes.len() as u64 <= MAX_COOKED_ENTRY,
             "Cell asset exceeds size limit",

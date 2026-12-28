@@ -33,7 +33,9 @@ use std::collections::{BTreeMap, BTreeSet};
 // v10: Shader & Material 2.0 (FLXSHD02 / FLXMAT02) with material inheritance graph resolution.
 // v11: FLXSHD02 v4 enum keyword reflection, converged StandardLit keywords, and 3-bit Stencil Deferred.
 // v12: mesh material-slot tables and per-LOD assignments.
-pub const COOKER_VERSION: u32 = 12;
+// v13: versioned map directory, hierarchy, and local Cell tables.
+pub const COOKER_VERSION: u32 = 13;
+pub mod map;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 
