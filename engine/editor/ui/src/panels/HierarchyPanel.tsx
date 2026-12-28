@@ -51,7 +51,14 @@ function entityIconName(e: SceneEntity) {
   return { icon: "folder" as const, color: "var(--text-secondary)", tag: "Node" };
 }
 
+import { MapHierarchy } from "./MapHierarchy";
+
 export const HierarchyPanel: React.FC = () => {
+  const maps = useEditorStore(s => s.ready && s.bridge?.maps);
+  return maps ? <MapHierarchy maps={maps} /> : <DocumentHierarchy />;
+};
+
+const DocumentHierarchy: React.FC = () => {
   const {
     bridge,
     snapshot,

@@ -21,6 +21,8 @@ pub struct HierarchyRow {
     pub parent: Option<String>,
     pub name: String,
     pub order: u32,
+    pub visible: bool,
+    pub level: bool,
 }
 fn key(e: Entity) -> String {
     e.to_bits().to_string()
@@ -39,6 +41,8 @@ fn project(w: &World, e: Entity) -> Option<HierarchyRow> {
         path: w.instance_path(e).or_else(|| id.map(|i| vec![i.0])),
         parent: w.ecs.get::<Parent>(e).map(|p| key(p.parent())),
         name: name.map(|n| n.0.clone()).unwrap_or_default(),
+        visible: w.ecs.get::<Visibility>(e).is_none_or(|v| v.0),
+        level: w.ecs.get::<falx_runtime::scene::Level>(e).is_some(),
         order: w.ecs.get::<Hierarchy>(e).map_or(0, |h| h.order),
     })
 }
@@ -64,7 +68,7 @@ struct Feed {
     observers: Vec<Entity>,
     cursor: Option<Cursor>,
 }
-type Structural = (Name, Hierarchy, Parent, PersistentId, CellMembership);
+type Structural = (Name, Hierarchy, Parent, PersistentId, CellMembership, Visibility, falx_runtime::scene::Level);
 fn created(ev: On<Add<LocalTransform>>, mut feed: ResMut<Feed>) {
     feed.changed.insert(ev.entity);
 }
@@ -228,7 +232,7 @@ pub fn selected(w: &World, cursor: &Cursor, entity: &str) -> Result<Value> {
         .ok_or_else(|| Error("invalid entity".into()))?;
     let row = project(w, e).ok_or_else(|| Error("entity left World".into()))?;
     Ok(
-        json!({"row":row,"transform":w.ecs.get::<LocalTransform>(e),"visible":w.ecs.get::<Visibility>(e).map(|v|v.0),"mesh_renderer":renderer_view(w,e)?}),
+        json!({"row":row,"transform":w.ecs.get::<LocalTransform>(e).map(|v|v.0),"visible":w.ecs.get::<Visibility>(e).map(|v|v.0),"mesh_renderer":renderer_view(w,e)?}),
     )
 }
 

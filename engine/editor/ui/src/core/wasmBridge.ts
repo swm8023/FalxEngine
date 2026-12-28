@@ -1,3 +1,4 @@
+import { MapClient } from "./mapClient";
 import { createNativeEngine, isNative } from "./nativeEngine";
 import { textureSettingsPath } from "./textureSettings";
 import type { EngineBridge, ExportBuildOptions, SingleShaderCompileResult } from "./engineBridge";
@@ -64,6 +65,7 @@ export class EditorEngineBridge implements EngineBridge {
   backendLabel = "WebGPU";
   private engine: RuntimeHandle | null = null;
   private client: ProjectClient | null = null;
+  maps?: MapClient;
   private detachNavigation?: () => void;
   private watchTimer?: number;
   private lastWatchFingerprint = "";
@@ -143,12 +145,12 @@ export class EditorEngineBridge implements EngineBridge {
     });
     const [engine, bootstrapData] = await Promise.all([
       engineReady,
-      isNative ? undefined : fetchRootDocument(signal, (message, target) => {
+      fetchRootDocument(signal, (message, target) => {
         if (signal.aborted) return;
         if (target === "scene" && !useStreamProgressStore.getState().phases.scene) markPhase("project", "done");
         markPhase(target, "active", message);
         stage(2, message);
-      })
+      }, true)
         .then(data => {
           signal.throwIfAborted();
           markPhase("scene", "active", "文件已读取，等待挂载");
@@ -178,7 +180,17 @@ export class EditorEngineBridge implements EngineBridge {
       }
     );
 
-    const opened = await this.client.bootstrap(bootstrapData);
+    this.client.attachMap(bootstrapData);
+    const maps = new MapClient(engine, bootstrapData, message => pushLog(message, true));
+    await maps.open();
+    let opened = bootstrapData;
+    if (maps.legacy) {
+      maps.dispose();
+      opened = await this.client.bootstrap();
+    } else {
+      this.maps = maps;
+      if (isNative) void this.compileProjectShaders();
+    }
     signal.throwIfAborted();
     markPhase("scene", "done", opened.editor_startup_scene);
     markPhase("frame", "active");
@@ -220,7 +232,7 @@ export class EditorEngineBridge implements EngineBridge {
         shaders: Array<{ uid: string; path: string; hash: string }>;
         wesl_hashes: Record<string, string>;
       };
-      if (useEditorStore.getState().playStatus === "editing" && await this.client?.syncRevision(data.project_revision)) {
+      if (!this.maps && useEditorStore.getState().playStatus === "editing" && await this.client?.syncRevision(data.project_revision)) {
         useEditorStore.getState().syncFromBridge();
       }
       if (!this.lastWatchFingerprint) {
@@ -267,6 +279,8 @@ export class EditorEngineBridge implements EngineBridge {
       window.clearInterval(this.watchTimer);
       this.watchTimer = undefined;
     }
+    this.maps?.dispose();
+    this.maps = undefined;
     this.client?.dispose();
     this.client = null;
     useStreamProgressStore.getState().reset();
@@ -278,11 +292,23 @@ export class EditorEngineBridge implements EngineBridge {
   getState(): EditorStateSnapshot {
     const engine = this.reqEngine();
     const state = engine.state() as unknown as EditorStateSnapshot;
+    if (this.maps) {
+      const tx = this.maps.status();
+      return { ...state, dirty: tx.dirty || state.dirty, undo: !tx.play && tx.undo, redo: !tx.play && tx.redo,
+        activeScene: tx.map, scene: { uid:tx.map, name:state.assets.find(a => a.uid === tx.map)?.packagePath ?? tx.map, entities:[] } };
+    }
     return { ...state, lightingPath: state.lightingPath ?? "deferred" };
   }
 
   async saveProject(): Promise<void> {
-    await this.reqClient().saveFiles();
+    const client = this.reqClient();
+    if (this.maps) {
+      await this.maps.save();
+      client.projectRevision = this.maps.status().revision;
+    }
+    await client.saveFiles();
+    if (this.maps && this.maps.status().revision !== client.projectRevision)
+      this.maps.command("rebase", { revision: client.projectRevision });
   }
 
   readAssetDocument(uid: string) {
@@ -295,7 +321,15 @@ export class EditorEngineBridge implements EngineBridge {
 
   async rescanProject(): Promise<void> {
     const client = this.reqClient();
-    await client.rescan();
+    if (this.maps) {
+      const response = await fetch("/api/project/rescan", { method:"POST", cache:"no-store" });
+      if (!response.ok) throw new Error(await response.text());
+      const data = await fetchRootDocument(this.lifetime.signal, undefined, true);
+      if (data.project_id !== this.reqEngine().projectId) throw new Error("工程已切换，请重新连接");
+      if (this.maps.status().dirty) throw new Error("存在本地修改，请先保存或撤销");
+      await this.maps.open(this.maps.map, false, data);
+      client.attachMap(data);
+    } else await client.rescan();
     useStreamProgressStore.getState().setProgress(client.progress);
     useEditorStore.setState({
       storageLabel: client.label,
@@ -546,13 +580,16 @@ export class EditorEngineBridge implements EngineBridge {
 
   undo(): void {
     this.reqEngine().call("editor_undo");
+    this.maps?.refresh();
     this.client?.drainPendingDeps();
   }
   redo(): void {
     this.reqEngine().call("editor_redo");
+    this.maps?.refresh();
     this.client?.drainPendingDeps();
   }
-  switchScene(sceneUid: string): void {
+  switchScene(sceneUid: string) {
+    if (this.maps) return this.maps.open(sceneUid, false);
     this.reqEngine().call("editor_switch_scene", sceneUid);
     this.client?.drainPendingDeps();
   }
@@ -588,7 +625,9 @@ export class EditorEngineBridge implements EngineBridge {
   }
   focusEntity(id: number, aspect: number): void {
     try {
-      this.reqEngine().call("editor_focus_entity", id, aspect);
+      const node = this.maps?.tree.get(String(id));
+      if (this.maps && node?.bounds && !node.live) this.maps.focus(node.key);
+      else this.reqEngine().call("editor_focus_entity", id, aspect);
       useViewState.setState({ free: true });
     } catch (error) {
       useConsoleStore.getState().push(String(error), "error");
@@ -878,7 +917,9 @@ export class EditorEngineBridge implements EngineBridge {
   }
 
   async playStart(signal: AbortSignal): Promise<void> {
-    await startPlaySession(this.reqEngine(), AbortSignal.any([signal, this.lifetime.signal]));
+    const active = AbortSignal.any([signal, this.lifetime.signal]);
+    await startPlaySession(this.reqEngine(), active);
+    if (this.maps) return this.maps.startPlay(active);
     this.client?.drainPendingDeps();
   }
 
@@ -887,6 +928,7 @@ export class EditorEngineBridge implements EngineBridge {
   }
 
   playStop(): void {
+    if (this.maps) return this.maps.stopPlay();
     this.reqEngine().call("editor_play_stop");
   }
 

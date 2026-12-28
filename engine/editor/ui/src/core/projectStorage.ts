@@ -223,6 +223,15 @@ export class ProjectClient {
     this.engine.assetStream.sync?.(false, []);
   }
 
+  attachMap(data: BootstrapResponse) {
+    this.track(data, this.engine.attached);
+    this.label = data.project_label || data.name;
+    this.readOnly = data.read_only;
+  }
+
+  get projectRevision() { return this.revision; }
+  set projectRevision(value: string) { this.revision = value; }
+
   async bootstrap(prefetched?: BootstrapResponse): Promise<BootstrapResponse> {
     if (this.engine.assetStream.open) return this.openNative(false);
     const data = prefetched ?? await fetchRootDocument(this.lifetime.signal);

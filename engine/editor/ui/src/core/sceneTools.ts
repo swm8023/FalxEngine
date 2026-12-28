@@ -258,6 +258,14 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       screen = new Screen(view, w, h);
       const entities = state.snapshot.scene?.entities ?? [];
       selected = drag?.item.camera ? previewCamera(drag) : entities.find((e) => e.id === id);
+      const live = bridge.maps?.selected;
+      if (live?.transform && live.row.path?.length === 1 && live.row.path[0] === id) {
+        selected = {
+          id, name:live.row.name, parent:null, visible:live.visible ?? true,
+          position:live.transform.translation, rotation:live.transform.rotation, scale:live.transform.scale,
+          mesh_renderer:live.mesh_renderer?.component ?? null, light:null, camera:null, environment:null, animator:null,
+        };
+      }
       matrix = data;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
@@ -283,7 +291,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
         );
         if (at) markers.set(entity.id, at);
       }
-      if (t.tool && selected && data[41])
+      if (t.tool && selected && data[41] && !state.isReadOnly)
         gizmo = drawGizmo(ctx, screen, data, selected, t.tool, t.local, t.center, drag?.handle.index ?? handle);
       if (t.axes) drawAxes(ctx, screen);
     }
@@ -318,7 +326,8 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       if (commit && changed) {
         bridge.setTransform(e.id, v.position, v.rotation, v.scale);
         editor().syncFromBridge();
-      } else if (restore) preview(e);
+      } else if (restore && bridge.maps) bridge.maps.command("cancel");
+      else if (restore) preview(e);
     } catch (err) {
       report(err);
       try {
@@ -440,6 +449,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     },
     { capture: true, signal }
   );
+  const offMap = bridge.maps?.listen(refresh);
   const offTools = useViewportTools.subscribe(refresh);
   const offView = useViewState.subscribe((state) => {
     pointer = null;
@@ -463,6 +473,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
   return () => {
     abort.abort();
     cancelAnimationFrame(frame);
+    offMap?.();
     offTools();
     offView();
     offEditor();

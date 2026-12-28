@@ -258,6 +258,13 @@ fn execute(call: Call, stream: &mut Streaming) -> Result<Vec<u8>, String> {
             ));
         }
         "attached" => return Ok(packet(json!(stream.opened), &[])),
+        // Map startup bypasses the legacy source-document "open". Start the
+        // session clock only once the persistent Cell has mounted.
+        "editor_map_reply" => {
+            let value = commands::dispatch(&name, &args, input)?;
+            stream.opened |= rt::with(|s| s.status == 2);
+            value
+        }
         "editor_open_bootstrap" | "editor_apply_cooked_asset" | "editor_cache_texture_variant" => {
             return Err("请更新桌面编辑器工作台".into());
         }
