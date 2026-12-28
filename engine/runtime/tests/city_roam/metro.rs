@@ -11,8 +11,8 @@ use falx_runtime::{
     scene::{LocalTransform, MeshRenderer, streaming::lod_cut::LodCutNode},
 };
 
-const MAP: u8 = 10;
-const SKYLINE: u8 = 11;
+pub(crate) const MAP: u8 = 10;
+pub(crate) const SKYLINE: u8 = 11;
 pub(crate) const PROXIES: u8 = 12;
 pub(crate) const DETAIL: u8 = 13;
 const DISTRICT_MESH: u8 = 14;
@@ -37,11 +37,23 @@ pub fn start() -> Application {
     assert_eq!(CELLS * BUILDINGS, 1_048_576);
     // All 64 placement files supply the coarsest cut even after a teleport.
     // Their child proxy pages and detail files stream independently.
+    start_with_files(false)
+}
+
+pub fn start_with_files(files: bool) -> Application {
     let mut app = start_city(MAP, false);
-    struct InstallTraffic;
+    struct InstallTraffic(bool);
     impl WorldCommand for InstallTraffic {
         type Reply = ();
         fn apply(self, app: &mut Application) {
+            if self.0 {
+                app.worlds
+                    .get_mut(&WORLD)
+                    .unwrap()
+                    .systems
+                    .add_systems((attach_compact, drive).chain());
+                return;
+            }
             app.worlds
                 .get_mut(&WORLD)
                 .unwrap()
@@ -49,7 +61,7 @@ pub fn start() -> Application {
                 .add_systems((attach_traffic, drive).chain());
         }
     }
-    app.dispatch(InstallTraffic);
+    app.dispatch(InstallTraffic(files));
     app
 }
 
@@ -74,20 +86,49 @@ pub(crate) fn attach_traffic(
         if mesh.mesh.uid.0[0] != CAR {
             continue;
         }
-        let n = id.0 - RECORD_BASE;
-        let (x, _) = corner(n / PER_BLOCK);
-        let lane = (n % PER_BLOCK - BUILDINGS) / SIDE;
-        // Exactly representable steps keep the half-open lane inside its Cell
-        // after composing the district transform near the 2048 m boundary.
-        let step = if lane.is_multiple_of(2) {
-            3. / 32.
-        } else {
-            -4. / 32.
-        };
-        commands
-            .entity(entity)
-            .insert(TrafficLane { origin: x, step });
+        add_lane(&mut commands, entity, id);
     }
+}
+
+fn attach_compact(
+    mut commands: Commands,
+    arrivals: Query<
+        (
+            Entity,
+            &PersistentId,
+            &falx_runtime::scene::CompactMeshRenderer,
+        ),
+        (
+            Added<falx_runtime::scene::CompactMeshRenderer>,
+            Without<LodCutNode>,
+            Without<TrafficLane>,
+        ),
+    >,
+    models: Option<falx_runtime::ecs::Res<falx_runtime::scene::MeshDescriptors>>,
+) {
+    for (entity, id, mesh) in &arrivals {
+        assert_eq!(
+            models.as_ref().unwrap().get(mesh.handle()).unwrap().uid.0[0],
+            CAR
+        );
+        add_lane(&mut commands, entity, id);
+    }
+}
+
+fn add_lane(commands: &mut Commands, entity: Entity, id: &PersistentId) {
+    let n = id.0 - RECORD_BASE;
+    let (x, _) = corner(n / PER_BLOCK);
+    let lane = (n % PER_BLOCK - BUILDINGS) / SIDE;
+    // Exactly representable steps keep the half-open lane inside its Cell
+    // after composing the district transform near the 2048 m boundary.
+    let step = if lane.is_multiple_of(2) {
+        3. / 32.
+    } else {
+        -4. / 32.
+    };
+    commands
+        .entity(entity)
+        .insert(TrafficLane { origin: x, step });
 }
 
 fn drive(mut cars: Query<(&TrafficLane, &mut LocalTransform)>) {
@@ -139,7 +180,7 @@ pub fn camera(app: &mut Application, [x, z]: Point) {
     app.set_camera(pose).unwrap();
 }
 
-fn district(index: u32) -> WorldManifest {
+pub(crate) fn district(index: u32) -> WorldManifest {
     let mut map = manifest(index);
     map.persistent_section = uid(SKYLINE, index);
     for (i, desc) in map.sections.iter_mut().enumerate() {
@@ -209,7 +250,7 @@ fn renderer(mesh: AssetUid) -> MeshRendererSpec {
     }
 }
 
-fn proxy_page(level: u32, root: bool) -> CellAsset {
+pub(crate) fn proxy_page(level: u32, root: bool) -> CellAsset {
     let mut rows = Vec::new();
     for local in 0..if root { 1 } else { PER_LEVEL } {
         let (mut row, mesh) = if root {
@@ -243,7 +284,7 @@ fn variant(block: u32, slot: u32) -> u32 {
     (block * 541 + slot * 193) % TYPES
 }
 
-fn detail(index: u32) -> CellAsset {
+pub(crate) fn detail(index: u32) -> CellAsset {
     let local = index % PER_LEVEL;
     let (x, z) = corner(local);
     let first = RECORD_BASE + local * PER_BLOCK;

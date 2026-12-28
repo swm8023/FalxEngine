@@ -1,10 +1,30 @@
 //! CPU-only Play benchmark. Run with cargo test --release --locked -p falx-runtime
 //! --test city_roam -- --ignored --nocapture --test-threads=1.
 //! All routes include asset installation, game schedules and residency queues.
-//! Except for city_hlod_ecs*, they also extract and sync RenderScene and construct
-//! the CPU frame. No disk/network, shader or GPU time.
+//! ECS-only runs skip RenderScene extraction. File runs use the v6 Cook output.
+//! GPU acknowledgements here are simulated, see city_gpu for pixel verification.
 #[path = "city_roam/city.rs"]
 mod city;
+#[path = "city_roam/files.rs"]
+mod files;
+
+#[test]
+#[ignore = "run falx-build city_cook before reading the v6 files"]
+fn city_hlod_files() {
+    run_route(true, true);
+}
+
+#[test]
+#[ignore = "v6 CPU extraction, simulated GPU acknowledgements"]
+fn city_hlod_extract() {
+    run_route(false, true);
+}
+
+#[test]
+#[ignore = "isolated allocator measurement with actual v6 files"]
+fn city_hlod_heap() {
+    memory::measure(|| run_route(true, true));
+}
 #[path = "city_roam/memory.rs"]
 mod memory;
 #[path = "city_roam/spatial.rs"]
@@ -61,6 +81,8 @@ struct Traffic {
 // One simulated frame to read a requested file, one further frame for GPU uploads.
 #[derive(Default)]
 struct Host {
+    files: Option<files::Files>,
+    generate: Duration,
     cpu: Vec<(AssetUid, CookedAsset)>,
     gpu: Vec<GpuResidencyEvent>,
 }
@@ -93,7 +115,14 @@ impl Host {
         }
         for (uid, kind) in pending {
             traffic.reloads += usize::from(!traffic.reads.insert(uid));
-            let asset = city::read(uid);
+            let asset = if let Some(files) = &mut self.files {
+                files.load(uid, kind)
+            } else {
+                let start = Instant::now();
+                let asset = city::read(uid);
+                self.generate += start.elapsed();
+                asset
+            };
             assert_eq!(asset.kind(), kind);
             match &asset {
                 CookedAsset::Mesh(m) => {
@@ -131,6 +160,10 @@ struct Roam {
     host: Host,
     traffic: Traffic,
     samples: memory::Samples,
+    unmounts: usize,
+    files_applied: usize,
+    install: Duration,
+    receipts: Duration,
     mounted: HashSet<u64>,
     phases: BTreeMap<&'static str, Vec<Duration>>,
 }
@@ -164,10 +197,15 @@ impl Roam {
         } else {
             city::camera(app, point);
         }
+        self.files_applied = self.host.cpu.len();
+        let install = Instant::now();
         for (id, asset) in self.host.cpu.drain(..) {
             app.install_streamed_asset(id, asset);
         }
+        self.install = install.elapsed();
+        let receipts = Instant::now();
         app.apply_gpu_residency_events(self.host.gpu.drain(..));
+        self.receipts = receipts.elapsed();
         if self.ecs_only {
             app.simulate(1. / 60.).unwrap();
         } else {
@@ -175,7 +213,11 @@ impl Roam {
         }
         let (uploads, evictions) = app.take_frame_gpu_ops();
         let actions = app.drain_lifecycle_actions();
-        drop(app.drain_streaming_outputs());
+        self.unmounts = app
+            .drain_streaming_outputs()
+            .iter()
+            .map(|(_, o)| o.sections_unmounted.len())
+            .sum();
         let elapsed = start.elapsed();
         self.samples.frame(phase, before);
         self.phases.entry(phase).or_default().push(elapsed);
@@ -367,8 +409,55 @@ fn city_hlod_ecs() {
     run_metro(true);
 }
 
+/// Consume the actual first teleport batch once in an empty store. No simulation,
+/// lifecycle notification, mounting or retirement occurs inside this timer.
+#[test]
+#[ignore = "separate store-only control for the teleport spike"]
+fn city_hlod_install() {
+    let mut r = Roam {
+        app: metro::start(),
+        ecs_only: true,
+        ..Default::default()
+    };
+    for step in metro::route() {
+        r.advance(step.phase, step.point, true);
+        if step.phase == "teleport" {
+            break;
+        }
+    }
+    let store = falx_runtime::scene::AssetStore::default();
+    let batch = std::mem::take(&mut r.host.cpu);
+    let count = batch.len();
+    let mut rows = 0;
+    let mut cells = 0;
+    let start = Instant::now();
+    for (uid, asset) in batch {
+        if let CookedAsset::Section(cell) = &asset {
+            rows += cell.entities.len();
+            cells += 1;
+        }
+        store.upsert_cooked_owned(uid, asset);
+    }
+    let elapsed = start.elapsed();
+    assert!(rows > 0);
+    println!("store only: files={count} cells={cells} rows={rows} elapsed={elapsed:?}");
+}
+
 fn run_metro(ecs_only: bool) {
-    let mut r = Roam::metropolis();
+    run_route(ecs_only, false);
+}
+
+fn run_route(ecs_only: bool, disk: bool) {
+    let mut r = Roam {
+        app: metro::start_with_files(disk),
+        ..Default::default()
+    };
+    r.host.files = disk.then(|| {
+        files::Files::new(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    });
+    let mut frames = Vec::new();
+    let start = Instant::now();
+    let mut ready = false;
     r.ecs_only = ecs_only;
     let mut boundary = BindingStats::default();
     let mut still = BindingStats::default();
@@ -376,7 +465,27 @@ fn run_metro(ecs_only: bool) {
     let mut audit = metro::Audit::default();
     for step in metro::route() {
         r.advance(step.phase, step.point, true);
-        let b = r.app.worlds[&WORLD].ecs.resource::<BindingStats>();
+        let world = &r.app.worlds[&WORLD];
+        let b = world.ecs.resource::<BindingStats>();
+        let stats = world
+            .streaming_state()
+            .map(|s| s.mount_stats)
+            .unwrap_or_default();
+        frames.push((
+            step.phase,
+            *r.phases[step.phase].last().unwrap(),
+            stats,
+            *b,
+            r.unmounts,
+            r.traffic.evictions,
+            world.ecs.entity_count(),
+            r.files_applied,
+            r.install.as_micros(),
+            r.receipts.as_micros(),
+        ));
+        if frames.len() == 1 {
+            println!("first={:?}", start.elapsed());
+        }
         if b.full_refresh {
             *refreshes.entry(step.phase).or_insert(0) += 1;
         }
@@ -396,13 +505,62 @@ fn run_metro(ecs_only: bool) {
             boundary.materials_rebuilt += b.materials_rebuilt;
             boundary.bindings_committed += b.bindings_committed;
         }
-        if ecs_only {
-            audit.observe_ecs(&r.app, &step);
+        let covered = if ecs_only {
+            audit.observe_ecs(&r.app, &step)
         } else {
-            audit.observe(&r.app, &step);
+            audit.observe(&r.app, &step)
+        };
+        if covered && !ready {
+            ready = true;
+            println!(
+                "first coverage frame={} wall={:?}",
+                frames.len(),
+                start.elapsed()
+            );
         }
         if step.checkpoint {
+            println!(
+                "checkpoint/{} wall={:?} {:?}",
+                step.phase,
+                start.elapsed(),
+                r.app.lifecycle.stats()
+            );
             memory::snapshot(&r.app, step.phase);
+        }
+    }
+    println!(
+        "route wall={:?} virtual generation={:?}",
+        start.elapsed(),
+        r.host.generate
+    );
+    if let Some(files) = &r.host.files {
+        files.report();
+    }
+    if std::env::var_os("FALX_CITY_TRACE").is_some() {
+        println!(
+            "phase,frame,us,prepare,structure,mount_us,mounts,rows,oversize,deferred,unmounts,releases,evict_total,eligible,visited,selected,reused,rules,switches,jobs,commits,entities,files,install,receipts"
+        );
+        for (i, (p, d, s, b, u, e, n, files, install, receipts)) in frames.iter().enumerate() {
+            println!(
+                "{p},{i},{},{},{},{},{},{},{},{},{u},{},{e},{},{},{},{},{},{},{},{},{n},{files},{install},{receipts}",
+                d.as_micros(),
+                s.prepare_us,
+                s.structure_us,
+                s.elapsed_us,
+                s.mounted_cells,
+                s.mounted_entities,
+                s.oversized_cells,
+                s.deferred_cells,
+                b.leases_released,
+                b.lod_scanned,
+                b.lod_visited,
+                b.lod_selected,
+                b.lod_reused,
+                b.lod_rule_reads,
+                b.lod_switches,
+                b.mesh_changed,
+                b.bindings_committed
+            );
         }
     }
     r.samples.report();
@@ -433,6 +591,9 @@ fn run_metro(ecs_only: bool) {
     );
     for (phase, samples) in &mut r.phases {
         city::report(phase, samples);
+    }
+    if memory::begin().is_some() {
+        memory::drain(&mut r);
     }
 }
 
@@ -709,8 +870,19 @@ fn monitor_route(dense: bool, ecs_only: bool) {
     // Poll in batches smaller than the monitor's 120-frame history.
     for batch in route.chunks(80) {
         let first = observed as u64;
+        let mut work = Vec::new();
         for step in batch {
             r.advance(step.phase, step.point, dense);
+            work.push((
+                r.unmounts,
+                r.install.as_micros(),
+                r.receipts.as_micros(),
+                r.app.worlds[&WORLD]
+                    .streaming_state()
+                    .map(|s| s.mount_stats)
+                    .unwrap_or_default(),
+                *r.phases[step.phase].last().unwrap(),
+            ));
         }
         let snapshot = serde_json::to_value(r.app.ecs_monitor(true).unwrap()).unwrap();
         let snapshot: Snapshot = serde_json::from_value(snapshot).unwrap();
@@ -720,6 +892,20 @@ fn monitor_route(dense: bool, ecs_only: bool) {
             observed += 1;
             for (name, elapsed) in snapshot.systems.iter().zip(frame.systems) {
                 if let Some(ns) = elapsed {
+                    if matches!(phase, "fast" | "teleport") {
+                        let (unloads, install, receipts, stats, wall) =
+                            work[(frame.id - first) as usize];
+                        if wall.as_millis() >= 8 {
+                            println!(
+                                "slow,{phase},{},{},{},{},{},{unloads},{install},{receipts},{name},{ns}",
+                                frame.id,
+                                wall.as_micros(),
+                                stats.prepare_us,
+                                stats.structure_us,
+                                stats.elapsed_us
+                            );
+                        }
+                    }
                     timings
                         .entry((phase, name.clone()))
                         .or_default()

@@ -190,3 +190,75 @@ pub(super) fn measure(run: impl FnOnce()) {
         ALLOCS.load(Relaxed)
     );
 }
+pub(super) fn drain(r: &mut super::Roam) {
+    use falx_runtime::scene::{
+        CompactMeshRenderer, Lod, LodCutNode, MeshRenderer,
+        streaming::lod_cut::{LodWindow, MeshBinding, rules::EffectiveLod},
+    };
+    println!(
+        "layout compact={} legacy={} lod={} effective={} node={} window={} binding={}",
+        size_of::<CompactMeshRenderer>(),
+        size_of::<MeshRenderer>(),
+        size_of::<Lod>(),
+        size_of::<EffectiveLod>(),
+        size_of::<LodCutNode>(),
+        size_of::<LodWindow>(),
+        size_of::<MeshBinding>()
+    );
+    // Keep the same Application, Level placements, host and allocator for each revisit.
+    for cycle in 0..3 {
+        if cycle != 0 {
+            for _ in 0..150 {
+                r.advance("reenter", [304., 1024.], true);
+            }
+            snapshot(&r.app, "reenter");
+        }
+        let budget = r.app.lifecycle.budget;
+        let frames = budget.grace_ttl_frames as usize
+            + r.app
+                .lifecycle
+                .stats()
+                .total_entries
+                .div_ceil(budget.max_evictions_per_frame.max(1))
+            + 32;
+        for _ in 0..frames {
+            r.advance("away", [-512., 1024.], true);
+        }
+        let stats = r.app.lifecycle.stats();
+        println!("cycle={cycle} after_grace={stats:?}");
+        snapshot(&r.app, "away");
+        if let Some(models) = r.app.worlds[&WORLD]
+            .ecs
+            .get_resource::<falx_runtime::scene::MeshDescriptors>()
+        {
+            println!(
+                "after_grace definitions={} overrides={} {:?}",
+                models.len(),
+                models.override_count(),
+                models.memory()
+            );
+        }
+        assert_eq!((stats.grace_count, stats.failed_count), (0, 0));
+        assert!(r.host.cpu.is_empty() && r.host.gpu.is_empty());
+        assert!(
+            r.app.worlds[&WORLD]
+                .mounted_cells()
+                .all(|c| c.local_id.is_persistent() || c.source_id_to_entity.contains_key(&2))
+        );
+    }
+    r.app.stop_play_session(None);
+    println!(
+        "stopped world_retained={} live={}",
+        r.app.worlds.contains_key(&WORLD),
+        live()
+    );
+    let assets = r.app.assets.clone();
+    drop(std::mem::take(&mut r.app));
+    println!(
+        "retaining_store live={} slots={}",
+        live(),
+        assets.mesh_slot_count()
+    );
+    drop(assets);
+    println!("after_app live={}", live());
+}

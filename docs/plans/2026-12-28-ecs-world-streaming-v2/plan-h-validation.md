@@ -10,23 +10,37 @@
 
 ---
 
+本工作树基线 `4412723`，仅本地 checkpoint。G 合并后由集成补做 UI 联测并统一维护 wiki。保行为验收沿用集成两轮观测，无产品代码 RED/GREEN。新增读回先检查缺失文件，再用真实产物和错误版本对照。
+
 ### Task 1: H1 全量城市与内存对照
 
 **Files:**
 - Modify: `engine/runtime/tests/city_roam.rs`
 - Modify: `engine/runtime/tests/city_roam/metro.rs`
 - Modify: `engine/runtime/tests/city_roam/memory.rs`
-- Modify: `engine/runtime/tests/city_roam/spatial.rs`
+- Modify: `engine/runtime/tests/city_roam/metro_audit.rs`
+- Create: `engine/runtime/tests/city_roam/files.rs`
+- Create: `engine/tools/resource-build/tests/city_cook.rs`（使用 falx-build 的公开 Cook 接口，避免 runtime 反向依赖）
+- Modify: `engine/tools/shader-build/tests/city_gpu.rs`（同一路线读回 v6 并离屏比对）
+- Test/Verify: `engine/runtime/tests/city_roam/spatial.rs`
 - Create: `docs/plans/2026-12-28-ecs-world-streaming-v2/city-results.md`
 - Test/Verify: `cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_ecs --nocapture --test-threads=1`
 
 **Acceptance:** 保持 2048 米见方、64 个 Level、4096 个街区、1048576 栋楼、524288 辆随区车辆、四档、双层 HLOD 和原几何种类。远景就绪后逐帧无遗漏或重复。
 
 - [ ] **Step 1:** 固定硬件、输入、路线、活动量和就绪口径。记录基线与新版本的生成、Cook、冷读、解压、挂载、绑定、首帧和就绪。
-- [ ] **Step 2:** 先禁用渲染，分别跑模拟文件和真实构建，覆盖静止、连续移动、折返、瞬移、离开和回访。重复同机采样，记录每段候选、实际工作、分配和驻留。
-- [ ] **Step 3:** 运行 city_hlod_roam 并恢复实际绘制检查覆盖。区分 CPU 提取与硬件呈现。采集实例、共享表、容量、GPU 延迟与释放后的存量。
-- [ ] **Step 4:** 运行 `cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_ecs --nocapture --test-threads=1`。报告中位数、P95、最大值、峰值和各轮差异，说明未测计数器与异常。区分模拟就绪和真实端到端就绪。
-- [ ] **Step 5:** 通过后更新本计划的进度和证据，按 H1 负责的文件执行 git-workflow checkpoint。
+- [x] **Step 2:** 先禁用渲染，分别跑模拟文件和真实构建，覆盖静止、连续移动、折返、瞬移、离开和回访。重复同机采样，记录每段候选、实际工作、分配和驻留。
+- [x] **Step 3:** 运行 city_hlod_roam 并恢复实际绘制检查覆盖。区分 CPU 提取与硬件呈现。采集实例、共享表、容量、GPU 延迟与释放后的存量。
+- [x] **Step 4:** 运行 `cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_ecs --nocapture --test-threads=1`。报告中位数、P95、最大值、峰值和各轮差异，说明未测计数器与异常。区分模拟就绪和真实端到端就绪。
+- [x] **Step 5:** 已验证的 H1 测试、基准和报告独立执行 git-workflow checkpoint。历史对照的限制见下。
+
+- [x] 分支与输入核对。固定 1168 帧路线，新增真实 Play 地图生成、版本和文件读回用例，跟踪非预期活动量变化。
+- [x] 基线 `cargo test --workspace --release --locked --no-fail-fast -- --test-threads=1` 通过 621，默认忽略 20。新增测试后重跑 621 通过、0 失败、26 忽略。
+
+- [x] 真实 v6 Cook 和全部 4224 个 Cell、64 份层级及 20589 份资源完整性读回。错配输入被拒绝。实际分区的预取范围扩大，活动量差异见[城市报告](city-results.md)。
+- [x] 五轮虚拟与三轮 v6 关渲染测试通过。另做三轮带编译和三轮低负载监控、三次排空以及独立引用释放对照。高速 P95 的升幅未稳定复现，瞬移峰值稳定复现，历史差额仍待同条件跨版本验证。
+- [x] 两条路线的 CPU 提取和 Vulkan 绘制、驻点全像素和高速移动采样通过。首个真实远景点有预取积压，画面和文件排空分别记录。
+- [ ] 旧提交没有匹配的全尺寸 Cook 或分段安装计时。未清系统页缓存，未测真实网络到屏幕延迟和独立驱动显存。Step 1 历史对照保留未完成。
 
 ### Task 2: H2 真实工程和目标端
 

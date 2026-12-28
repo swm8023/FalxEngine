@@ -95,21 +95,48 @@ impl Audit {
         let mut query = ecs.try_query::<(
             Entity,
             &WorldTransform,
-            &MeshRenderer,
+            Option<&MeshRenderer>,
+            Option<&falx_runtime::scene::CompactMeshRenderer>,
             Option<&MeshBinding>,
             Option<&LodCutNode>,
             Option<&Visibility>,
         )>();
         let shown = query.iter_mut().flat_map(|q| q.iter(ecs)).filter_map(
-            |(e, transform, renderer, binding, node, visibility)| {
+            |(e, transform, renderer, compact, binding, node, visibility)| {
                 if visibility.is_some_and(|v| !v.0) || !demand::active(ecs, e) {
                     return None;
                 }
+                if renderer.is_none() && compact.is_none() {
+                    return None;
+                }
+                assert_ne!(renderer.is_some(), compact.is_some());
                 let uid = match binding {
                     Some(b) => b.mesh_uid()?,
-                    None if node.is_none() => renderer.mesh.uid,
+                    None if node.is_none() => renderer?.mesh.uid,
                     None => return None,
                 };
+                if let Some(model) = compact {
+                    let models = ecs.resource::<falx_runtime::scene::MeshDescriptors>();
+                    let key = models.key(model.handle()).unwrap();
+                    assert_eq!(key.platform.as_ref(), "pc");
+                    if uid.0[0] == BUILDING {
+                        let index = u32::from_le_bytes(uid.0[1..5].try_into().unwrap());
+                        let k = index % TYPES;
+                        let lod = index / TYPES;
+                        assert_eq!(key.uid, super::uid(BUILDING, k));
+                        assert_eq!(node.unwrap().active_lod, Some(lod as u8));
+                        let wall = if lod == 3 && k.is_multiple_of(2) {
+                            32 + k % 8
+                        } else {
+                            k % 32
+                        };
+                        let materials = binding.unwrap().materials();
+                        assert_eq!(materials[0], Some(super::uid(MATERIAL, wall)));
+                        if lod != 3 {
+                            assert_eq!(materials[1], Some(super::uid(MATERIAL, 40)));
+                        }
+                    }
+                }
                 let pos = transform.model.w_axis;
                 Some((e, uid, pos.x, pos.z))
             },
@@ -126,15 +153,22 @@ impl Audit {
         let phase = step.phase;
         let world = &app.worlds[&WORLD];
         let mut mounted = 0;
+        let mut rows = 0;
+        let mut active_rows = 0;
         for cell in world.mounted_cells() {
             let expected = match cell.local_id {
                 CellId::PERSISTENT => 1,
-                PROXY_CELL => PER_LEVEL,
+                // Cook uses a stable hashed file ID. Source 2 is the first block proxy.
+                _ if cell.source_id_to_entity.contains_key(&2) => PER_LEVEL,
                 _ => {
                     mounted += 1;
                     PER_BLOCK
                 }
             };
+            rows += expected;
+            if cell.active {
+                active_rows += expected;
+            }
             assert_eq!(
                 cell.source_id_to_entity.len(),
                 expected as usize,
@@ -143,6 +177,18 @@ impl Audit {
         }
         if let Some(state) = world.streaming_state() {
             let stats = state.mount_stats;
+            if stats.mounted_entities > state.mount_budget.max_entities_per_frame
+                && state.mount_budget.max_entities_per_frame > 0
+            {
+                assert_eq!(
+                    (
+                        stats.mounted_cells,
+                        stats.mounted_entities,
+                        stats.oversized_cells
+                    ),
+                    (1, PER_BLOCK as usize, 1)
+                );
+            }
             self.deferred_frames += usize::from(stats.deferred_cells > 0);
             self.peak_wait = self.peak_wait.max(stats.deferred_cells);
             self.oversized += stats.oversized_cells;
@@ -239,8 +285,29 @@ impl Audit {
             *peak = (*peak).max(count);
         }
         if step.checkpoint {
+            use falx_runtime::scene::{
+                CompactMeshRenderer, MeshDescriptors, streaming::lod_cut::GroupResidencyTable,
+            };
+            let ecs = &world.ecs;
+            let groups = &ecs.resource::<GroupResidencyTable>().states;
+            assert_eq!(groups.len(), (CELLS + LEVELS) as usize);
+            let split = groups.iter().filter(|g| g.is_split).count();
+            if let Some(mut q) = ecs.try_query::<&CompactMeshRenderer>() {
+                let count = q.iter(ecs).count();
+                if count > 0 {
+                    assert_eq!(count, rows as usize);
+                    let models = ecs.resource::<MeshDescriptors>();
+                    println!(
+                        "compact/{phase} rows={count} definitions={} overrides={} {:?}",
+                        models.len(),
+                        models.override_count(),
+                        models.memory()
+                    );
+                }
+            }
             println!(
-                "{phase}: districts={districts} blocks={blocks} fine={fine} mounted={mounted} lods={lods:?} cars={cars} moving={moving}"
+                "{phase}: rows={rows} active={active_rows} groups={} split={split} districts={districts} blocks={blocks} fine={fine} mounted={mounted} lods={lods:?} cars={cars} moving={moving}",
+                groups.len()
             );
             if matches!(phase, "skyline" | "depart") {
                 assert_eq!((districts, mounted, cars), (LEVELS as usize, 0, 0));
