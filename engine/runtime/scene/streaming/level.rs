@@ -157,6 +157,7 @@ impl Placement {
 #[derive(Resource, Default)]
 pub(crate) struct MountedFiles {
     edits: detached::Edits,
+    root_leases: Option<[AssetLease; 2]>,
     root: AssetUid,
     editing: bool,
     last_instance: u64,
@@ -454,7 +455,39 @@ impl World {
         }
     }
 
+    // Root files are part of the live World, even while Play is paused.
+    pub(crate) fn retain_root_files(
+        &mut self,
+        store: &AssetStore,
+        lifecycle: &mut AssetLifecycleManager,
+    ) {
+        let Some(state) = self.streaming_state() else {
+            return;
+        };
+        let cell = state.manifest.persistent_section;
+        let Some(entry) = store.map_key(cell) else {
+            return;
+        };
+        let mut files = self.ecs.resource_mut::<MountedFiles>();
+        if files.root_leases.is_none() {
+            files.root_leases = Some([
+                lifecycle.acquire_cpu_lease(
+                    entry,
+                    ResourceKind::WorldManifest,
+                    PRIORITY_CRITICAL,
+                    false,
+                ),
+                lifecycle.acquire_cpu_lease(cell, ResourceKind::Cell, PRIORITY_CRITICAL, false),
+            ]);
+        }
+    }
+
     pub(crate) fn release_file_leases(&mut self, lifecycle: &mut AssetLifecycleManager) {
+        if let Some(leases) = self.ecs.resource_mut::<MountedFiles>().root_leases.take() {
+            for lease in leases {
+                lifecycle.release_lease(lease);
+            }
+        }
         for placement in self
             .ecs
             .resource_mut::<MountedFiles>()

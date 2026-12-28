@@ -98,6 +98,9 @@ cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor -p fa
 - Modify: `engine/runtime/fileloader/cooked.rs`
 - Modify: `engine/runtime/fileloader/world_format/cell_codec.rs`
 - Modify: `engine/runtime/fileloader/native_stream.rs`
+- Modify: `engine/runtime/fileloader/mount.rs`
+- Modify: `engine/runtime/scene/streaming/level.rs`
+- Modify: `engine/editor/service/world_events.rs`
 - Modify: `engine/runtime/fileloader/world_format.rs`
 - Modify: `engine/runtime/fileloader/streamer.rs`
 - Modify: `engine/runtime/scene/scene.rs`
@@ -120,6 +123,40 @@ cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor -p fa
 
 **Acceptance:** 加载入口、流送 Cell、重复放置和切图都使用完整的 v6 描述。按序号改材质跟随稳定槽。保存后的实际归属和失败反馈由结构系统确认。UI 可通过同一套桌面及 Web 命令取得增量层级和选中对象数据。
 
-- [ ] 增加真实 Cook 联测和保存回执复现，记录适配器丢表或归回缺失的验证信号。
-- [ ] 接通完整解码、实际绑定、旧脚本槽位、换图、保存与结构回执，保留旧文件路径与 Play 隔离。
-- [ ] 四包和桌面、Wasm 检查及城市路线通过后，记录实测数据、剩余风险与下一批边界，执行 git-workflow checkpoint。
+- [x] 增加真实 Cook 联测和保存回执复现，记录适配器丢表或归回缺失的验证信号。
+- [x] 接通完整解码、实际绑定、旧脚本槽位、换图、保存与结构回执，保留旧文件路径与 Play 隔离。
+- [x] 四包和桌面、Wasm 检查及城市路线通过后，记录实测数据、剩余风险与下一批边界，执行 git-workflow checkpoint。
+
+### 第二批联测覆盖
+
+合并提交 `3431f73` 包含 D 的 `0a1d4cc`、`46ae0cd`，E 的 `3c9a7f4`、`8458989` 和 F 的 `6596c7b`、`de7f2ab`。合并后四包库与二进制基线 527 项通过，3 项按默认设置忽略。
+
+- 首次用同一 .fpak 走两套读取路径，`v6_level_from_mount_keeps_local_tables_and_placement` 报告通用 Cell 读取丢失模型表。现经 CookedAsset、AssetStore、World 和结构提交保留局部表。实体行与表共享同一份分配，旧文件仍可读取。校验覆盖局部描述、双放置、退场重入和错误输入。
+- 首次对实际编辑帧收取回执，`map_session_two_plays_cancel_switch_and_stop` 报告新建行没有源文件。新对象以无原属的游离分支开始。编辑器按 World、实例、路径和修改序号确认结构结果，结构错误会向调用者报告。两条失败复现均经同一组筛选重跑通过。
+- 编辑发布先校验入口，再取有变化的驻留文件。编辑世界在结构提交时更新分区目录、空间索引和控制实体。普通拖动不重建索引。若数据层或 HLOD 组的定义变化，在线切换会保留之前的目录并提示重开。本轮未验证此类拓扑热替换。
+- 模型位置材质 API 先经基础档绘制范围映射到稳定槽。选中对象按需投影逻辑模型、可编辑配置、各档有效槽位、当前与目标、预取和已绑定资源。浏览不申请对应几何。
+- 跨 Cell 保存测试 `map_session_saves_to_a_cold_cell_then_mounts_the_new_revision` 使用真实工程服务和磁盘文件。选中只读检查没有新增下载和脏标记。将第一个实体移至 X=6400，保存时没有请求未挂入的目标 Cell。结构回执到达后，原 Cell 保留第二个实体。固定新 Cell 后只取一次目标文件，恢复保存后的变换，共享描述的引用数依次为 2、1、2。
+
+### 第二批回归结果
+
+同一工作树按顺序运行以下检查。四包默认测试通过 568 项、失败 0 项，默认忽略 16 项。其中两条城市路线按上方命令单独执行，均通过。
+
+```powershell
+cargo check --release --locked -p falx-runtime -p falx-editor -p falx-build -p falx-cli --all-targets --quiet
+cargo check --release --locked -p falx-editor-win -p falx-editor --features falx-editor/native-editor --all-targets --quiet
+cargo check --release --locked --target wasm32-unknown-unknown -p falx-editor -p falx-web --quiet
+cargo test --release --locked -p falx-runtime -p falx-build -p falx-editor -p falx-cli --quiet --no-fail-fast -- --test-threads=1
+```
+
+预热 11 帧，后续 1157 帧覆盖完整，活动车辆峰值 8448。挂载 646 次，505 次超出单帧行数预算并整批提交，534 帧有推迟。静止段 1606400 个 LOD 候选行次，实际访问、重算、模型扫描和任务均为零。边界段扫描 2167424 行次，完整选档 202637 次，复用 1964787 次，切档 13346 次。任务 49838 次，材质重建 10527 次，提交 24632 次。进度与逐 UID 的归属检查通过。
+
+与上表对照，高速段 P95 从 12.983 ms 上升到 15.634 ms，瞬移最大值从 23.917 ms 上升到 37.914 ms。选档和挂载次数相同，尚不能从单次计时确定耗时变化的原因。H 需在同机、相近负载下重复采样，拆分准备、结构提交、回收和超预算帧。
+
+| 阶段 | 帧数 | 中位数 ms | P95 ms | P99 ms | 最大 ms |
+|---|---:|---:|---:|---:|---:|
+| 静止 | 100 | 0.390 | 0.581 | 0.664 | 0.686 |
+| 边界 | 128 | 2.185 | 5.038 | 7.223 | 7.356 |
+| 高速 | 104 | 4.829 | 15.634 | 17.901 | 18.799 |
+| 瞬移 | 116 | 2.356 | 4.046 | 29.635 | 37.914 |
+
+本表是单次虚拟文件路线的 ECS 耗时，关闭绘制和渲染提取。实际文件联测覆盖上述小型工程与包。百万城市的真实文件、多轮内存、硬件呈现及真实项目留给 H。G 接入层级树和检查器后再联合验证页面、权限和网络请求。

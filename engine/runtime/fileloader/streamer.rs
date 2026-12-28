@@ -344,6 +344,11 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
                     }
                 }
             }
+            CookedAsset::Map(entry) => {
+                push(entry.manifest.persistent_section, ResourceKind::Section)
+            }
+            // Demand systems decide which geometry and materials to read.
+            CookedAsset::MapCell(..) => {}
             CookedAsset::WorldManifest(manifest) => {
                 // Stage 1 -> Stage 2: ONLY enqueue persistent Section 0; streaming sections are
                 // pulled strictly on demand by StreamingBucketSystem.

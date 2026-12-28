@@ -187,11 +187,40 @@ impl World {
         let root = self
             .resolve_instance_path(&edit.address.path)
             .ok_or_else(|| crate::foundation::Error("missing edit target".into()))?;
-        let id = self
-            .ecs
-            .get::<CellMembership>(root)
-            .ok_or_else(|| crate::foundation::Error("target has no file".into()))?
-            .0;
+        let Some(&CellMembership(id)) = self.ecs.get::<CellMembership>(root) else {
+            // A newly created editor row has never belonged to a file. The
+            // tombstone on undo discards it instead of inventing a Cell 0 row.
+            let path = &edit.address.path;
+            let source = *path.last().unwrap();
+            ensure(
+                path.len() == 1
+                    && edit.address.map == self.root_scene_uid()
+                    && self.source_id_to_entity.get(&source) == Some(&root)
+                    && self
+                        .ecs
+                        .get::<PersistentId>(root)
+                        .is_some_and(|id| id.0 == source),
+                "target has no file",
+            )?;
+            self.source_id_to_entity.remove(&source);
+            self.ecs
+                .entity_mut(root)
+                .insert(DetachedRow(edit.address.clone()));
+            self.ecs
+                .resource_mut::<MountedFiles>()
+                .edits
+                .live
+                .insert(path.clone(), root);
+            return Ok(Branch {
+                origin: AssetUid::NIL,
+                parent: None,
+                rows: vec![(source, root)],
+                change: edit.change,
+                groups: Vec::new(),
+                deleted: false,
+                redirected: HashSet::new(),
+            });
+        };
         let owner = self
             .ecs
             .resource::<MountedFiles>()
@@ -328,9 +357,16 @@ impl World {
         let file = if let Some((_, _, m)) = self.map_directory(key.map) {
             self.read_cell(m, b.origin, &store)
         } else {
-            store
-                .section_by_uid(b.origin)
-                .map(|(_, c)| CellFile::Legacy(c))
+            if let Some(m) = self
+                .streaming_state()
+                .filter(|s| s.manifest.world_uid == key.map)
+            {
+                self.read_cell(&m.manifest, b.origin, &store)
+            } else {
+                store
+                    .section_by_uid(b.origin)
+                    .map(|(_, c)| CellFile::Legacy(c))
+            }
         }
         .ok_or_else(|| crate::foundation::Error("original Cell unavailable".into()))?;
         let ids: HashSet<_> = b.rows.iter().map(|r| r.0).collect();
@@ -384,7 +420,7 @@ impl World {
         life: Option<&mut AssetLifecycleManager>,
     ) -> Result<Option<CellId>> {
         let target = match action {
-            ResidenceAction::Restore => Some(b.origin),
+            ResidenceAction::Restore => (!b.origin.is_nil()).then_some(b.origin),
             ResidenceAction::Saved { cell } => cell,
             _ => unreachable!(),
         };

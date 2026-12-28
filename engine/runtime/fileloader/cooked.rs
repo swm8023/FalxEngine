@@ -1877,9 +1877,29 @@ pub enum CookedAsset {
     Font(FontAsset),
     WorldManifest(WorldManifest),
     Section(SectionAsset),
+    /// Versioned files retain the side tables required for structural commit.
+    Map(std::sync::Arc<super::world_format::cell_codec::MapEntry>),
+    MapCell(
+        std::sync::Arc<super::world_format::cell_codec::DecodedCell>,
+        String,
+    ),
 }
 
 impl CookedAsset {
+    pub fn manifest(&self) -> Option<&WorldManifest> {
+        match self {
+            Self::WorldManifest(m) => Some(m),
+            Self::Map(m) => Some(&m.manifest),
+            _ => None,
+        }
+    }
+    pub fn manifest_mut(&mut self) -> Option<&mut WorldManifest> {
+        match self {
+            Self::WorldManifest(m) => Some(m),
+            Self::Map(m) => Some(&mut std::sync::Arc::make_mut(m).manifest),
+            _ => None,
+        }
+    }
     pub fn kind(&self) -> ResourceKind {
         match self {
             Self::Scene(_) => ResourceKind::Scene,
@@ -1892,8 +1912,8 @@ impl CookedAsset {
             Self::UiLayout(_) => ResourceKind::UiLayout,
             Self::Behavior(_) => ResourceKind::Behavior,
             Self::Font(_) => ResourceKind::Font,
-            Self::WorldManifest(_) => ResourceKind::WorldManifest,
-            Self::Section(_) => ResourceKind::Section,
+            Self::WorldManifest(_) | Self::Map(_) => ResourceKind::WorldManifest,
+            Self::Section(_) | Self::MapCell(..) => ResourceKind::Section,
         }
     }
 
@@ -1905,6 +1925,8 @@ impl CookedAsset {
             Self::UiLayout(u) => u.dependencies(),
             Self::WorldManifest(w) => w.dependencies(),
             Self::Section(s) => s.dependencies(),
+            Self::Map(m) => m.manifest.dependencies(),
+            Self::MapCell(c, _) => c.resources.clone(),
             Self::Texture(_)
             | Self::Ibl(_)
             | Self::ShaderLibrary(_)
@@ -1928,12 +1950,16 @@ impl CookedAsset {
             Self::Font(f) => f.encode(),
             Self::WorldManifest(w) => w.encode(),
             Self::Section(s) => s.encode(),
+            Self::Map(m) => m.encode(),
+            Self::MapCell(c, _) => c.encode(),
         }
     }
 
     pub fn decode(kind: ResourceKind, bytes: &[u8]) -> Result<Self> {
         let raw = decompress_fcook_if_zstd(bytes)?;
         let bytes = raw.as_ref();
+        use super::world_format::cell_codec as maps;
+        let versioned = bytes.get(8..12) == Some(&maps::MAP_VERSION.to_le_bytes());
         Ok(match kind {
             ResourceKind::Scene => Self::Scene(SceneAsset::decode(bytes)?),
             ResourceKind::Mesh => Self::Mesh(MeshAsset::decode(bytes)?),
@@ -1945,6 +1971,13 @@ impl CookedAsset {
             ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
             ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
             ResourceKind::Font => Self::Font(FontAsset::decode(bytes)?),
+            ResourceKind::WorldManifest if versioned => {
+                Self::Map(maps::MapEntry::decode(bytes)?.into())
+            }
+            ResourceKind::Section if versioned => Self::MapCell(
+                maps::DecodedCell::decode(bytes)?.into(),
+                maps::digest(bytes),
+            ),
             ResourceKind::WorldManifest => Self::WorldManifest(WorldManifest::decode(bytes)?),
             ResourceKind::Section => Self::Section(SectionAsset::decode(bytes)?),
         })

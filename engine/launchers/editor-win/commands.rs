@@ -33,6 +33,10 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
         Ok(arg::<u32>(a, 0)? as u64 | ((arg::<u32>(a, 1)? as u64) << 32))
     };
     Ok(match name {
+        "editor_map_open" => json!(status(e::editor_map_open())?),
+        "editor_map_command" => json!(status(e::editor_map_command())?),
+        "editor_map_reply" => json!(status(e::editor_map_reply(arg(a, 0)?, arg(a, 1)?))?),
+        "editor_map_index" => json!(status(e::editor_map_index(arg(a, 0)?, arg(a, 1)?))?),
         "editor_post_warning" => json!(e::editor_post_warning()),
         "editor_streaming_snapshot" => json!(status(e::editor_streaming_snapshot())?),
         "editor_streaming_set_mode" => json!(status(e::editor_streaming_set_mode(

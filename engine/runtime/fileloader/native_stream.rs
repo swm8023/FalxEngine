@@ -149,7 +149,7 @@ pub struct EntryWorld {
 
 enum EntryRoot {
     Scene(SceneAsset),
-    Partitioned(super::cooked::WorldManifest, super::cooked::SectionAsset),
+    Partitioned(Box<(CookedAsset, CookedAsset)>),
 }
 
 impl MountedScene {
@@ -177,16 +177,21 @@ impl EntryWorld {
     ) -> Result<Self> {
         let root =
             if let Some(manifest_uid) = boot.as_ref().and_then(|b| b.world_manifests.get(&uid)) {
-                let CookedAsset::WorldManifest(manifest) = loader.entry(*manifest_uid)? else {
-                    return Err(Error(format!("expected world manifest {manifest_uid}")));
-                };
-                let CookedAsset::Section(cell) = loader.entry(manifest.persistent_section)? else {
+                let entry = loader.entry(*manifest_uid)?;
+                let manifest = entry
+                    .manifest()
+                    .ok_or_else(|| Error(format!("expected world manifest {manifest_uid}")))?;
+                if manifest.world_uid != uid {
+                    return Err(Error("wrong entry map owner".into()));
+                }
+                let cell = loader.entry(manifest.persistent_section)?;
+                if cell.kind() != super::uid::ResourceKind::Section {
                     return Err(Error(format!(
                         "expected persistent Cell {}",
                         manifest.persistent_section
                     )));
-                };
-                EntryRoot::Partitioned(manifest, cell)
+                }
+                EntryRoot::Partitioned(Box::new((entry, cell)))
             } else {
                 let CookedAsset::Scene(scene) = loader.entry(uid)? else {
                     return Err(Error(format!("expected entry scene {uid}")));
@@ -208,7 +213,7 @@ impl EntryWorld {
     pub fn lighting_path(&self) -> crate::render::LightingPath {
         match &self.root {
             EntryRoot::Scene(scene) => scene.lighting_path,
-            EntryRoot::Partitioned(manifest, _) => manifest.lighting_path,
+            EntryRoot::Partitioned(files) => files.0.manifest().unwrap().lighting_path,
         }
     }
 
@@ -277,23 +282,16 @@ impl crate::application::WorldCommand for StartEntry {
                 app.assets.upsert_scene(entry.uid, Arc::new(scene.clone()));
                 app.start_play_session(config, Some(entry.uid), &scene, width, height)
             }
-            EntryRoot::Partitioned(manifest, cell) => {
+            EntryRoot::Partitioned(files) => {
+                let (manifest, cell) = *files;
                 let uid = app
                     .assets
                     .manifest_for_scene(entry.uid)
                     .ok_or_else(|| Error("missing startup manifest registration".into()))?;
-                app.assets
-                    .upsert_world_manifest(uid, Arc::new(manifest.clone()));
-                app.assets
-                    .upsert_section(manifest.persistent_section, Arc::new(cell.clone()));
-                app.start_play_session_world_manifest(
-                    config,
-                    Some(entry.uid),
-                    manifest,
-                    &cell,
-                    width,
-                    height,
-                )
+                let persistent = manifest.manifest().unwrap().persistent_section;
+                app.install_streamed_asset(uid, manifest);
+                app.install_streamed_asset(persistent, cell);
+                app.mount_cached_map(uid, Some(config), width, height)
             }
         }
     }

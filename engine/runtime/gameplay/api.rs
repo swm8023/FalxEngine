@@ -172,6 +172,26 @@ impl GameplayContext<'_> {
         slot: usize,
         material: AssetHandle<ResolvedMaterialV2>,
     ) {
+        // A position names a draw range of the authored base mesh, even if
+        // only a coarser tier is resident or its ranges are reordered.
+        if let Some(renderer) = self
+            .world
+            .ecs
+            .get::<crate::scene::CompactMeshRenderer>(entity)
+        {
+            let slot = self
+                .world
+                .ecs
+                .get_resource::<crate::scene::MeshDescriptors>()
+                .and_then(|table| table.get(renderer.handle()))
+                .and_then(|model| model.levels.first())
+                .and_then(|level| level.ranges.get(slot))
+                .cloned();
+            if let Some(name) = slot {
+                self.set_entity_slot_material(entity, &name, None, Some(material));
+            }
+            return;
+        }
         // Preserve the positional API for legacy assets. Once a logical slot is
         // known, the override follows it across reordering and future LODs.
         if let Some(mr) = self.world.ecs.get::<MeshRenderer>(entity)

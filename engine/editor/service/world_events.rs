@@ -150,6 +150,69 @@ impl WorldCommand for PollHierarchy {
     }
 }
 
+fn renderer_view(w: &World, e: Entity) -> Result<Option<Value>> {
+    use falx_runtime::scene::{
+        CompactMeshRenderer, MeshDescriptors, MeshExtras,
+        streaming::lod_cut::{
+            InstanceMaterialOverrides, LodCutNode, LodWindow, MeshBinding, rules::EffectiveLod,
+        },
+    };
+    let Some(mr) = w.ecs.get::<CompactMeshRenderer>(e) else {
+        return Ok(None);
+    };
+    let table = w.ecs.resource::<MeshDescriptors>();
+    let model = table
+        .get(mr.handle())
+        .ok_or_else(|| Error("retired Mesh descriptor".into()))?;
+    let config = mr.project(table, w.ecs.get::<MeshExtras>(e))?;
+    let node = w.ecs.get::<LodCutNode>(e);
+    let binding = w.ecs.get::<MeshBinding>(e);
+    let game = w
+        .ecs
+        .get::<InstanceMaterialOverrides>(e)
+        .map_or(&[][..], |v| &v.0);
+    let mut tiers = Vec::with_capacity(model.levels.len());
+    for i in 0..model.levels.len() {
+        let draw = table.resolve(mr, i as u8, game)?;
+        let ranges = draw
+            .ranges
+            .iter()
+            .map(|r| {
+                json!({
+                    "slot":r.slot,"material":r.material,"source":format!("{:?}",r.source)
+                })
+            })
+            .collect::<Vec<_>>();
+        let threshold = node
+            .and_then(|n| n.tiers.get(i))
+            .map(|t| t.enter_threshold)
+            .filter(|t| t.is_finite() && *t != f32::MAX);
+        tiers.push(
+            json!({"lod":i, "geometry":draw.geometry, "threshold":threshold,"ranges":ranges}),
+        );
+    }
+    let effective = w.ecs.get::<EffectiveLod>(e);
+    let actual = binding.and_then(MeshBinding::mesh_uid);
+    let active = if node.is_none() {
+        actual.map(|_| 0)
+    } else {
+        node.and_then(|n| n.active_lod)
+    };
+    Ok(Some(json!({
+        "model":model,
+        "component":falx_runtime::fileloader::ecs_asset::encode(&config)?,
+        "tiers":tiers,
+        "target_lod":node.map_or(Some(0),|n|n.target_lod),
+        "active_lod":active,
+        "prefetch_lod":w.ecs.get::<LodWindow>(e).and_then(LodWindow::prefetch),
+        "range":effective.map(EffectiveLod::max_range).filter(|v|v.is_finite() && *v != f32::MAX),
+        "multiplier":effective.map(EffectiveLod::distance_scale),
+        "bound_geometry":actual,
+        "bound_materials":binding.map(MeshBinding::materials),
+        "visible":binding.is_some_and(MeshBinding::is_visible)
+    })))
+}
+
 /// A selection never pins a Cell or fetches a Mesh.
 pub fn selected(w: &World, cursor: &Cursor, entity: &str) -> Result<Value> {
     ensure(
@@ -165,7 +228,7 @@ pub fn selected(w: &World, cursor: &Cursor, entity: &str) -> Result<Value> {
         .ok_or_else(|| Error("invalid entity".into()))?;
     let row = project(w, e).ok_or_else(|| Error("entity left World".into()))?;
     Ok(
-        json!({"row":row,"transform":w.ecs.get::<LocalTransform>(e),"visible":w.ecs.get::<Visibility>(e).map(|v|v.0)}),
+        json!({"row":row,"transform":w.ecs.get::<LocalTransform>(e),"visible":w.ecs.get::<Visibility>(e).map(|v|v.0),"mesh_renderer":renderer_view(w,e)?}),
     )
 }
 

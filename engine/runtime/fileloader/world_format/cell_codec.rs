@@ -149,7 +149,7 @@ pub struct LocalIndices {
 pub struct DecodedCell {
     pub owner: AssetUid,
     pub uid: AssetUid,
-    pub cell: CellAsset,
+    pub cell: std::sync::Arc<CellAsset>,
     pub models: Vec<ModelTableEntry>,
     pub rules: Vec<RuleTableEntry>,
     pub overrides: Vec<Vec<MaterialOverride>>,
@@ -302,6 +302,10 @@ impl MapEntry {
             "wrong Cell version",
         )?;
         let out = DecodedCell::decode(&raw)?;
+        self.validate_cell(uid, &out)?;
+        Ok(out)
+    }
+    pub(crate) fn validate_cell(&self, uid: AssetUid, out: &DecodedCell) -> Result<()> {
         ensure(
             out.uid == uid && out.owner == self.manifest.world_uid,
             "wrong Cell owner",
@@ -327,7 +331,7 @@ impl MapEntry {
                 "unexpected editor row",
             )?;
         }
-        Ok(out)
+        Ok(())
     }
     pub fn decode_hierarchy(&self, bytes: &[u8]) -> Result<Vec<HierarchyItem>> {
         let raw = decompress_fcook_if_zstd(bytes)?;
@@ -433,7 +437,7 @@ impl DecodedCell {
         let mut out = Self {
             owner,
             uid,
-            cell,
+            cell: cell.into(),
             models: vec![],
             rules: vec![],
             overrides: vec![],
@@ -642,7 +646,7 @@ impl DecodedCell {
         }
         framed(CELL_ASSET_MAGIC, w)
     }
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = payload(CELL_ASSET_MAGIC, bytes)?;
         let owner = AssetUid(r.fixed()?);
         let uid = AssetUid(r.fixed()?);
@@ -714,7 +718,7 @@ impl DecodedCell {
         let out = Self {
             owner,
             uid,
-            cell,
+            cell: cell.into(),
             models,
             rules,
             overrides,

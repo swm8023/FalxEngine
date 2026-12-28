@@ -216,6 +216,29 @@ impl EditorChanges {
         self.origins.remove(&edit.address.path);
         true
     }
+    /// Only the structural system can complete a return. Drain even with no
+    /// outstanding saves so errors from detach/delete reach the user too.
+    pub fn collect_receipts(&mut self, app: &mut Application) -> Result<()> {
+        let Some(w) = app
+            .worlds
+            .get_mut(&self.world)
+            .filter(|w| w.instance_id == self.instance)
+        else {
+            return Ok(());
+        };
+        let mut errors = Vec::new();
+        for receipt in w.take_residence_receipts() {
+            if let Some(reason) = receipt.error {
+                errors.push(format!(
+                    "{:?} ({:?}) {reason}",
+                    receipt.edit.address.path, receipt.edit.action
+                ));
+            } else {
+                self.structural_commit(&receipt.edit);
+            }
+        }
+        ensure(errors.is_empty(), &errors.join(", "))
+    }
     fn live(&self, app: &Application) -> Result<()> {
         ensure(
             !self.readonly
@@ -323,7 +346,19 @@ impl EditorChanges {
             .resolve_instance_path(&path)
             .ok_or_else(|| Error("component target left World".into()))?;
         let desc = registry().get(key)?;
-        let before = (desc.read)(&w.ecs, entity)?;
+        let before = if key == falx_runtime::scene::MeshRenderer::KEY
+            && let Some(mr) = w
+                .ecs
+                .get::<falx_runtime::scene::CompactMeshRenderer>(entity)
+        {
+            let spec = mr.project(
+                w.ecs.resource::<falx_runtime::scene::MeshDescriptors>(),
+                w.ecs.get::<falx_runtime::scene::MeshExtras>(entity),
+            )?;
+            Some(falx_runtime::fileloader::ecs_asset::encode(&spec)?)
+        } else {
+            (desc.read)(&w.ecs, entity)?
+        };
         let mut after = before.clone();
         edit(&mut after)?;
         let after = after.as_ref().map(desc.canonicalize).transpose()?;
@@ -346,7 +381,17 @@ impl EditorChanges {
         let entity = w
             .resolve_instance_path(&path)
             .ok_or_else(|| Error("missing delete target".into()))?;
-        let row = Record::capture(&w.ecs, entity)?;
+        let mut row = Record::capture(&w.ecs, entity)?;
+        if let Some(mr) = w
+            .ecs
+            .get::<falx_runtime::scene::CompactMeshRenderer>(entity)
+        {
+            let spec = mr.project(
+                w.ecs.resource::<falx_runtime::scene::MeshDescriptors>(),
+                w.ecs.get::<falx_runtime::scene::MeshExtras>(entity),
+            )?;
+            row.put(spec);
+        }
         self.row(app, path, row, false)
     }
 
@@ -712,7 +757,10 @@ impl WorldCommand for ApplyPatch {
                     w.ecs.entity_mut(entity).remove::<Parent>();
                 }
             }
-        } else if discard_new && let Some(e) = target {
+        } else if discard_new
+            && w.streaming_state().is_none()
+            && let Some(e) = target
+        {
             w.source_id_to_entity.remove(&id);
             w.ecs.despawn(e);
         }

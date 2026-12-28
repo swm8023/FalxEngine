@@ -364,7 +364,7 @@ fn map_roundtrip_tower_and_domains() {
         assert_eq!(WorldManifest::decode(&bytes).unwrap(), entry.manifest);
         assert_eq!(
             SectionAsset::decode(&map.cells[&first.uid]).unwrap(),
-            first.cell
+            *first.cell
         );
         let mut wrong = entry.clone();
         wrong

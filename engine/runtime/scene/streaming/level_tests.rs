@@ -155,6 +155,33 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
         MapDelivery::Cell(ready(loader.load_map_cell(&old, uid("cell-1"))).unwrap())
     )));
     assert!(app.dispatch(DeliverMap(id, instance, MapDelivery::Cell(detail.clone()))));
+    // The generic asynchronous pipeline must preserve the local model table
+    // too. It is used for ordinary reads outside the typed mount API.
+    let generic = crate::scene::AssetStore::default();
+    for file_uid in [key, uid("cell-0"), uid("cell-1")] {
+        generic.upsert_cooked_owned(file_uid, ready(loader.load_cooked(file_uid)).unwrap());
+    }
+    let (_, manifest) = generic.world_manifest_by_uid(key).unwrap();
+    let (_, base) = generic.section_by_uid(manifest.persistent_section).unwrap();
+    let mut ordinary = World::from_world_manifest(
+        id,
+        manifest,
+        &base,
+        &generic,
+        640,
+        480,
+        TargetId(1),
+        ViewId(1),
+    )
+    .unwrap();
+    camera(&mut ordinary, 0.);
+    step_world_streaming(&mut ordinary, &generic, &mut Default::default());
+    let tower = ordinary.resolve_instance_path(&[10]).unwrap();
+    assert!(
+        ordinary.ecs.get::<CompactMeshRenderer>(tower).is_some(),
+        "generic Cell load discarded v6 model table"
+    );
+    assert!(ordinary.ecs.get::<MeshRenderer>(tower).is_none());
     drop(loader);
     std::fs::remove_file(dir.join(path)).unwrap();
     let _ = std::fs::remove_dir(dir);

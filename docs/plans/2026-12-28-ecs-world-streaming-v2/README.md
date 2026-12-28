@@ -56,6 +56,15 @@
 
 各自仅操作本工作树。新增跨模块改动在交接中列明，由集成统一合入、检查兼容迁移并验证。编辑器实际归回、渲染绑定和大地图客户端通路仍属于第二批验收。
 
+## 第二批接口与下一批验证
+
+第二批合并与补充检查见[集成记录](plan-integration.md)。D、E、F 的计划保留单独执行时的证据。当前编辑客户端、引擎与前端按下列接口连接。
+
+1. `CookedAsset::Map` 和 `MapCell` 保留 v6 描述及内容摘要。普通读取和包启动共用 AssetStore 的目录与 Cell 生命周期。通过 `Application::mount_cached_map` 安装已校验的常驻对，后续文件仍由 World 的挂载调度读取。旧格式测试可以走原有 Scene 或 WorldManifest 路径。Play 的缓存键在会话内隔离，原始文件 UID 仍用于请求和哈希校验。
+2. 浏览器和桌面均提供 `editor_map_open`、`editor_map_command`、`editor_map_reply`、`editor_map_index`。按 `engine/editor/web/editor_web.rs` 的 MapBootstrap 和 MapOperation 传值。调用 Next 取一个传输请求，按票号提交原始响应。票号只对所属会话有效。保存的响应须执行 Saved，再消费新目录和发生变化的驻留文件。EditorChanges 在命令边界收取 World 的执行回执，分别观察 dirty 和 awaiting。
+3. G 使用 Index 展示编辑地图未挂载的记录，Hierarchy 按游标增量同步活动世界。Selected 只读查询的 `mesh_renderer` 提供 `model`、`component`、`tiers[].ranges`、`target_lod`、`active_lod`、`prefetch_lod`、`bound_geometry`、`bound_materials`。配置与绑定可能在异步准备期不同。按稳定槽编辑实例覆盖，禁止把投影视图本身保存成组件。
+4. H 优先验证 ECS、真实文件、回收和 HLOD，区分 CPU 提取和硬件呈现。H2 可先验证现有平台与工程路径。G 完成前，新增界面和端到端操作保留待联测状态。各工作树使用各自的 Release 缓存，第三批也按此执行。
+
 ## 同步后基线
 
 集成提交 `44d94df` 包含 ECS 分支 `f715a8f`、批准稿 `e27f417` 和主线 `5d2d6c2`。合并保留了烘焙光遮挡组件、光照混合限制、前后帧动画时间、阴影清除预热及 ECS 性能计时。

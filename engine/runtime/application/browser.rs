@@ -280,7 +280,7 @@ impl BrowserState {
                             scene.post_process = settings;
                             scene.lighting_path = stream.lighting_path.unwrap_or_default();
                         }
-                    } else if let CookedAsset::WorldManifest(wm) = &mut cooked {
+                    } else if let Some(wm) = cooked.manifest_mut() {
                         if let Some(settings) = stream.cloud_post_process {
                             wm.post_process = settings;
                             wm.lighting_path = stream.lighting_path.unwrap_or_default();
@@ -289,7 +289,7 @@ impl BrowserState {
                     if !stream.entry_scene_loaded
                         && stream.entry_manifest_uid == Some(uid)
                     {
-                        let CookedAsset::WorldManifest(wm) = cooked else {
+                        let Some(wm) = cooked.manifest().cloned() else {
                             self.status = -1;
                             self.error = format!("entry manifest {uid} is not a WorldManifest");
                             return Err(Error(self.error.clone()));
@@ -299,7 +299,7 @@ impl BrowserState {
                         stream
                             .streamer
                             .enqueue_required(persistent_uid, Some(ResourceKind::Section));
-                        self.app.install_streamed_asset(uid, CookedAsset::WorldManifest(wm.clone()));
+                        self.app.install_streamed_asset(uid, cooked);
                         stream.pending_manifest = Some(wm);
                         stream.streamer.finish_read(generation, ticket, uid);
                     } else if !stream.entry_scene_loaded
@@ -308,22 +308,15 @@ impl BrowserState {
                             .as_ref()
                             .is_some_and(|m| m.persistent_section == uid)
                     {
-                        let CookedAsset::Section(sec0) = cooked else {
+                        if cooked.kind() != ResourceKind::Section {
                             self.status = -1;
                             self.error = format!("persistent section {uid} is not a SectionAsset");
                             return Err(Error(self.error.clone()));
                         };
                         let wm = stream.pending_manifest.take().unwrap();
                         let lp = wm.lighting_path;
-                        self.app.install_streamed_asset(uid, CookedAsset::Section(sec0.clone()));
-                        self.app.start_play_session_world_manifest(
-                            stream.play_config.clone(),
-                            Some(stream.entry_scene_uid),
-                            wm,
-                            &sec0,
-                            self.width,
-                            self.height,
-                        )?;
+                        self.app.install_streamed_asset(uid, cooked);
+                        self.app.mount_cached_map(stream.entry_manifest_uid.unwrap(), Some(stream.play_config.clone()), self.width, self.height)?;
                         if stream.lighting_path.is_none() {
                             self.pbr.set_lighting_path(lp);
                         }

@@ -54,8 +54,6 @@ impl WorldCommand for DeliverMap {
         }
         if let Some((cell, entry)) = read {
             let (_, version, _) = world.map_directory(cell.data.owner).unwrap();
-            // Wire lengths are conservative CPU accounting until E supplies
-            // retained-size accounting for typed map deliveries.
             if entry {
                 app.lifecycle.on_cpu_ready(
                     cell.file.uid,
@@ -64,8 +62,12 @@ impl WorldCommand for DeliverMap {
                     cell.file.wire_bytes,
                 );
             }
-            app.lifecycle
-                .on_cpu_ready(cell.data.uid, ResourceKind::Cell, version, cell.wire_bytes);
+            app.lifecycle.on_cpu_ready(
+                cell.data.uid,
+                ResourceKind::Cell,
+                version,
+                crate::scene::assets::decoded_bytes(&cell.data),
+            );
         }
         true
     }
@@ -174,7 +176,11 @@ impl World {
                 .then(|| dir.cells.get(&uid).cloned().map(CellFile::Map))
                 .flatten();
         }
-        store.section_by_uid(uid).map(|(_, c)| CellFile::Legacy(c))
+        match store.map_cell(manifest, uid) {
+            Ok(Some(cell)) => Some(CellFile::Map(cell)),
+            Ok(None) => store.section_by_uid(uid).map(|(_, c)| CellFile::Legacy(c)),
+            Err(_) => None,
+        }
     }
 
     /// Bootstrap before publishing this World. Child files still enter exclusively

@@ -350,6 +350,71 @@ fn estimate_section_bytes(s: &SectionAsset) -> u64 {
             .sum::<usize>()) as u64
 }
 
+use crate::fileloader::{
+    mount::{MapCell, MapFile},
+    world_format::cell_codec::DecodedCell,
+};
+
+/// A Cell slot and its side tables share the same Record allocation. The
+/// directory may arrive later than the Cell. Pair them only at consumption.
+struct LocalTables {
+    data: Arc<DecodedCell>,
+    digest: String,
+}
+
+pub(crate) fn decoded_bytes(data: &DecodedCell) -> u64 {
+    fn vec_bytes<T>(v: &Vec<T>) -> usize {
+        v.capacity() * size_of::<T>()
+    }
+    let slots = |slots: &Vec<crate::fileloader::cooked::MaterialSlot>| {
+        vec_bytes(slots)
+            + slots
+                .iter()
+                .map(|s| s.id.capacity() + s.display_name.capacity())
+                .sum::<usize>()
+    };
+    let mut bytes = size_of::<DecodedCell>()
+        + vec_bytes(&data.instances)
+        + vec_bytes(&data.models)
+        + vec_bytes(&data.rules)
+        + vec_bytes(&data.overrides)
+        + vec_bytes(&data.resources)
+        + vec_bytes(&data.batches)
+        + data.batches.iter().map(vec_bytes).sum::<usize>();
+    for row in &data.models {
+        let m = &row.definition;
+        bytes += row.version.capacity()
+            + slots(&m.slots)
+            + vec_bytes(&m.levels)
+            + vec_bytes(&m.lod.thresholds);
+        for l in &m.levels {
+            bytes += slots(&l.exceptions)
+                + vec_bytes(&l.ranges)
+                + l.ranges.iter().map(String::capacity).sum::<usize>();
+        }
+    }
+    for r in &data.rules {
+        bytes += vec_bytes(&r.thresholds);
+    }
+    for list in &data.overrides {
+        bytes += vec_bytes(list) + list.iter().map(|o| o.slot.capacity()).sum::<usize>();
+    }
+    bytes as u64 + estimate_section_bytes(&data.cell)
+}
+
+impl AssetStoreInner {
+    fn remove_map(&mut self, uid: AssetUid) {
+        if let Some((_, m)) = self.world_manifests.get_by_uid(uid)
+            && self
+                .maps
+                .get(&m.persistent_section)
+                .is_some_and(|f| f.uid == uid)
+        {
+            self.maps.remove(&m.persistent_section);
+        }
+    }
+}
+
 #[derive(Default)]
 struct AssetStoreInner {
     meshes: SlotTable<MeshAsset, true>,
@@ -365,6 +430,8 @@ struct AssetStoreInner {
     world_manifests: SlotTable<WorldManifest>,
     scene_manifests: HashMap<AssetUid, AssetUid>,
     sections: SlotTable<SectionAsset>,
+    maps: HashMap<AssetUid, MapFile>,
+    locals: HashMap<AssetUid, LocalTables>,
 }
 
 /// Thread-safe runtime store of cooked CPU assets shared across `World`, `RenderScene`, and `GpuResourceCache`.
@@ -560,11 +627,9 @@ impl AssetStore {
         asset: Arc<WorldManifest>,
     ) -> AssetHandle<WorldManifest> {
         let bytes = estimate_world_manifest_bytes(&asset);
-        self.inner
-            .write()
-            .unwrap()
-            .world_manifests
-            .upsert(uid, asset, bytes)
+        let mut a = self.inner.write().unwrap();
+        a.remove_map(uid);
+        a.world_manifests.upsert(uid, asset, bytes)
     }
     pub fn upsert_cell(
         &self,
@@ -582,14 +647,41 @@ impl AssetStore {
         asset: Arc<SectionAsset>,
     ) -> AssetHandle<SectionAsset> {
         let bytes = estimate_section_bytes(&asset);
-        self.inner
-            .write()
-            .unwrap()
-            .sections
-            .upsert(uid, asset, bytes)
+        let mut a = self.inner.write().unwrap();
+        a.locals.remove(&uid);
+        a.sections.upsert(uid, asset, bytes)
     }
     pub fn world_manifest_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<WorldManifest>)> {
         self.inner.read().unwrap().world_manifests.get_by_uid(uid)
+    }
+    pub(crate) fn map_key(&self, root: AssetUid) -> Option<AssetUid> {
+        self.inner.read().unwrap().maps.get(&root).map(|m| m.uid)
+    }
+    /// None means an ordinary legacy file. A rejected pair must never fall
+    /// through to the legacy projection and silently lose the model table.
+    pub(crate) fn map_cell(
+        &self,
+        m: &WorldManifest,
+        uid: AssetUid,
+    ) -> crate::foundation::Result<Option<MapCell>> {
+        let a = self.inner.read().unwrap();
+        let local = a.locals.get(&uid);
+        let Some(file) = a.maps.get(&m.persistent_section) else {
+            crate::foundation::ensure(local.is_none(), "missing Map directory")?;
+            return Ok(None);
+        };
+        let item =
+            local.ok_or_else(|| crate::foundation::Error("missing versioned Cell".into()))?;
+        crate::foundation::ensure(
+            m.world_uid == file.entry.manifest.world_uid
+                && file.entry.hashes.get(&uid) == Some(&item.digest),
+            "wrong cached Cell version",
+        )?;
+        file.entry.validate_cell(uid, &item.data)?;
+        Ok(Some(MapCell {
+            file: file.clone(),
+            data: item.data.clone(),
+        }))
     }
     pub fn section_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<SectionAsset>)> {
         self.inner.read().unwrap().sections.get_by_uid(uid)
@@ -612,8 +704,14 @@ impl AssetStore {
             ResourceKind::UiLayout => guard.ui_layouts.evict(uid),
             ResourceKind::Behavior => guard.behaviors.evict(uid),
             ResourceKind::Font => guard.fonts.evict(uid),
-            ResourceKind::WorldManifest => guard.world_manifests.evict(uid),
-            ResourceKind::Cell => guard.sections.evict(uid),
+            ResourceKind::WorldManifest => {
+                guard.remove_map(uid);
+                guard.world_manifests.evict(uid)
+            }
+            ResourceKind::Cell => {
+                guard.locals.remove(&uid);
+                guard.sections.evict(uid)
+            }
             ResourceKind::ShaderLibrary => false,
         }
     }
@@ -735,6 +833,28 @@ impl AssetStore {
             }
             CookedAsset::WorldManifest(w) => {
                 self.upsert_world_manifest(uid, Arc::new(w));
+            }
+            CookedAsset::Map(entry) => {
+                let mut a = self.inner.write().unwrap();
+                a.remove_map(uid);
+                let size = estimate_world_manifest_bytes(&entry.manifest) * 2
+                    + 128 * entry.hashes.len() as u64;
+                a.world_manifests
+                    .upsert(uid, Arc::new(entry.manifest.clone()), size);
+                a.maps.insert(
+                    entry.manifest.persistent_section,
+                    MapFile {
+                        uid,
+                        entry,
+                        wire_bytes: 0,
+                    },
+                );
+            }
+            CookedAsset::MapCell(data, digest) => {
+                let bytes = decoded_bytes(&data) + digest.capacity() as u64;
+                let mut a = self.inner.write().unwrap();
+                a.sections.upsert(uid, data.cell.clone(), bytes);
+                a.locals.insert(uid, LocalTables { data, digest });
             }
             CookedAsset::Section(s) => {
                 self.upsert_section(uid, Arc::new(s));

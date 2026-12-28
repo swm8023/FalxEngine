@@ -155,6 +155,29 @@ impl Application {
         ))
     }
 
+    /// Edit, isolated Play and package boot all use the same cached pair.
+    pub fn mount_cached_map(
+        &mut self,
+        entry: AssetUid,
+        play: Option<PlayConfig>,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let (_, m) = self
+            .assets
+            .world_manifest_by_uid(entry)
+            .ok_or_else(|| crate::foundation::Error("missing Map entry".into()))?;
+        let (_, c) = self
+            .assets
+            .section_by_uid(m.persistent_section)
+            .ok_or_else(|| crate::foundation::Error("missing persistent Cell".into()))?;
+        let dest = match play {
+            Some(cfg) => Destination::Play(cfg, Some(m.world_uid)),
+            None => Destination::Slot(WorldId(1)),
+        };
+        self.dispatch(Mount(Source::Partition(m, c), dest, width, height))
+    }
+
     pub fn load_world_manifest(
         &mut self,
         manifest: WorldManifest,
@@ -163,7 +186,7 @@ impl Application {
         height: u32,
     ) -> Result<()> {
         self.dispatch(Mount(
-            Source::Partition(manifest, persistent_section.clone()),
+            Source::Partition(manifest.into(), persistent_section.clone().into()),
             Destination::Reset,
             width,
             height,
@@ -204,7 +227,7 @@ impl Application {
         height: u32,
     ) -> Result<()> {
         self.dispatch(Mount(
-            Source::Partition(manifest, persistent_section.clone()),
+            Source::Partition(manifest.into(), persistent_section.clone().into()),
             Destination::Slot(world_id),
             width,
             height,
@@ -481,7 +504,7 @@ impl Application {
         height: u32,
     ) -> Result<()> {
         self.dispatch(Mount(
-            Source::Partition(manifest, persistent_section.clone()),
+            Source::Partition(manifest.into(), persistent_section.clone().into()),
             Destination::Play(config, scene_uid),
             width,
             height,
@@ -646,6 +669,7 @@ impl Application {
             session.bind_entities(Some(next_uid), &entities);
             session.reconcile_ui(&mut world, &self.assets, &mut self.lifecycle);
         }
+        world.retain_root_files(&self.assets, &mut self.lifecycle);
         self.worlds.insert(world_id, world);
         self.render_scenes
             .insert(world_id, RenderScene::new(world_id));

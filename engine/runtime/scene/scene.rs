@@ -1125,7 +1125,13 @@ impl World {
     ) -> Result<Self> {
         let manifest = manifest.into();
         manifest.validate()?;
-        persistent_section.validate()?;
+        let root = store.map_cell(&manifest, manifest.persistent_section)?;
+        let persistent_section = root
+            .as_ref()
+            .map_or(persistent_section, |r| r.data.cell.as_ref());
+        if root.is_none() {
+            persistent_section.validate()?;
+        }
         ensure(
             persistent_section.section_id.is_persistent(),
             "world entry must reference Cell 0",
@@ -1139,11 +1145,15 @@ impl World {
                 owner: None,
                 local_offset: persistent_section.local_offset,
                 groups: None,
-                decoded: None,
+                decoded: root.as_ref(),
                 skip: None,
             },
             &persistent_section.entities,
-            Vec::new(),
+            if root.is_some() {
+                persistent_section.prepare_mount(true)?
+            } else {
+                Vec::new()
+            },
             store,
             target,
         )?;

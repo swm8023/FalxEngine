@@ -164,7 +164,6 @@ pub struct MapFile {
 pub struct MapCell {
     pub(crate) file: MapFile,
     pub(crate) data: Arc<DecodedCell>,
-    pub(crate) wire_bytes: u64,
 }
 impl MapFile {
     pub fn decode(uid: AssetUid, bytes: &[u8]) -> Result<Self> {
@@ -182,7 +181,6 @@ impl MapFile {
         Ok(MapCell {
             file: self.clone(),
             data: Arc::new(self.entry.decode_cell(uid, bytes)?),
-            wire_bytes: bytes.len() as u64,
         })
     }
 }

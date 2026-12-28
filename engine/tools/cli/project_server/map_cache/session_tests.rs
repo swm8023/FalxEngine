@@ -53,6 +53,156 @@ fn serve(server: &ProjectServer, app: &mut Application, session: &mut MapSession
 }
 
 #[test]
+fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
+    use falx_runtime::{
+        fileloader::{uid::builtin_uids, world_format::WorldPartitionSettings},
+        scene::{CellMembership, CompactMeshRenderer, MeshDescriptors, MeshRenderer},
+    };
+    let dir = super::super::tests::create_temp_project("map-streaming-commit");
+    let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
+    let (map, path) = {
+        let s = server.state.read().unwrap();
+        let map = s.startup_scene();
+        (map, s.registry.get(map).unwrap().source_file.clone())
+    };
+    let mut doc = Source::<false>(Document::new("scene", map, "District".into()));
+    doc.next_id = 4;
+    doc.world_partition = Some(WorldPartitionSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    doc.entities = vec![row(1, 1.), row(2, 20.), row(3, 500.)];
+    server
+        .store
+        .write_file_atomic(&path, &doc.to_toml_bytes().unwrap())
+        .unwrap();
+    assert_eq!(server.api_rescan().status, 200);
+    let base = MapRequest {
+        project_id: crate::native_project::project_id(server.project_root()),
+        revision: server.state.read().unwrap().revision.clone(),
+        map,
+        platform: CookPlatform::Pc,
+        purpose: Purpose::Edit,
+        patches: vec![],
+    };
+    let id = WorldId(1);
+    let mut app = Application::default();
+    let mut session = MapSession::new(base.clone(), None).unwrap();
+    assert_eq!(serve(&server, &mut app, &mut session).len(), 3);
+    let mut tx = EditorChanges::attach(&app, id, base, false).unwrap();
+    let first = session
+        .entry(map)
+        .unwrap()
+        .manifest
+        .sections
+        .iter()
+        .find(|d| d.entity_count == 2)
+        .unwrap()
+        .clone();
+    let w = app.worlds.get_mut(&id).unwrap();
+    w.streaming_state_mut().unwrap().camera_streaming_enabled = false;
+    assert!(w.pin_cell(first.section_id));
+    app.simulate(0.016).unwrap();
+    assert!(
+        session
+            .demand(first.section_uid, ResourceKind::Cell)
+            .unwrap()
+    );
+    assert_eq!(serve(&server, &mut app, &mut session).len(), 1);
+    app.simulate(0.016).unwrap();
+    let w = &app.worlds[&id];
+    let e = w.resolve_instance_path(&[1]).unwrap();
+    let old = w.ecs.get::<CompactMeshRenderer>(e).unwrap().handle();
+    assert!(w.ecs.get::<MeshRenderer>(e).is_none());
+    assert_eq!(w.ecs.resource::<MeshDescriptors>().references(old), 2);
+    let view = app
+        .dispatch(PollHierarchy {
+            world: id,
+            version: session.version(map).unwrap().into(),
+            since: None,
+            subscribe: true,
+        })
+        .unwrap()
+        .unwrap();
+    let key = view
+        .rows
+        .iter()
+        .find(|v| v.path.as_deref() == Some(&[1][..]))
+        .unwrap();
+    let selected =
+        falx_editor::service::world_events::selected(&app.worlds[&id], &view.cursor, &key.entity)
+            .unwrap();
+    assert_eq!(
+        selected["mesh_renderer"]["tiers"][0]["geometry"],
+        serde_json::json!(builtin_uids::cube_mesh())
+    );
+    assert!(session.next_fetch().is_none() && !tx.dirty());
+    let moved = Transform {
+        translation: [6400., 0., 0.],
+        ..Default::default()
+    };
+    tx.transform(&mut app, vec![1], moved, true).unwrap();
+    app.simulate(0.016).unwrap();
+    tx.collect_receipts(&mut app).unwrap();
+    let w = &app.worlds[&id];
+    assert_eq!(w.resolve_instance_path(&[1]), Some(e));
+    assert!(w.ecs.get::<CellMembership>(e).is_none());
+    assert_eq!(w.ecs.get::<CompactMeshRenderer>(e).unwrap().handle(), old);
+    let frozen = tx.freeze(&app).unwrap();
+    let response = request(
+        &server,
+        "PUT",
+        "/api/project/map",
+        serde_json::json!(frozen),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let reply: SaveReply = serde_json::from_slice(&response.body).unwrap();
+    let p = reply.published.as_ref().unwrap();
+    let dst = p.cells[&1].unwrap();
+    assert_ne!(dst, first.section_uid);
+    session.publication(&reply, p).unwrap();
+    let paths = serve(&server, &mut app, &mut session);
+    assert!(paths.iter().all(|x| !x.ends_with(&dst.to_string())));
+    tx.acknowledge(&mut app, &session.take_publication().unwrap())
+        .unwrap();
+    assert_eq!(tx.pending_returns(), 1);
+    app.simulate(0.016).unwrap();
+    tx.collect_receipts(&mut app).unwrap();
+    assert_eq!(tx.pending_returns(), 0);
+    let w = app.worlds.get_mut(&id).unwrap();
+    assert!(w.resolve_instance_path(&[1]).is_none());
+    assert!(w.resolve_instance_path(&[2]).is_some());
+    assert_eq!(w.ecs.resource::<MeshDescriptors>().references(old), 1);
+    let next = session
+        .entry(map)
+        .unwrap()
+        .manifest
+        .sections
+        .iter()
+        .find(|s| s.section_uid == dst)
+        .unwrap();
+    assert!(w.pin_cell(next.section_id));
+    app.simulate(0.016).unwrap();
+    assert!(session.demand(dst, ResourceKind::Cell).unwrap());
+    assert_eq!(serve(&server, &mut app, &mut session).len(), 1);
+    app.simulate(0.016).unwrap();
+    let w = &app.worlds[&id];
+    let restored = w.resolve_instance_path(&[1]).unwrap();
+    assert_eq!(w.ecs.get::<LocalTransform>(restored).unwrap().0, moved);
+    assert_eq!(
+        w.ecs.get::<CompactMeshRenderer>(restored).unwrap().handle(),
+        old
+    );
+    assert_eq!(w.ecs.resource::<MeshDescriptors>().references(old), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn map_session_two_plays_cancel_switch_and_stop() {
     let dir = super::super::tests::create_temp_project("map-play");
     let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
@@ -169,6 +319,19 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         app.simulate(0.016).unwrap();
         let mounted = app.worlds[&WORLD_PLAY].resolve_instance_path(&[2, 1]);
         assert!(mounted.is_some());
+        let level_world = &app.worlds[&WORLD_PLAY];
+        assert!(
+            level_world
+                .ecs
+                .get::<falx_runtime::scene::CompactMeshRenderer>(mounted.unwrap())
+                .is_some()
+        );
+        assert!(
+            level_world
+                .ecs
+                .get::<falx_runtime::scene::MeshRenderer>(mounted.unwrap())
+                .is_none()
+        );
         let changes = app
             .dispatch(PollHierarchy {
                 world: WORLD_PLAY,
@@ -316,10 +479,31 @@ fn map_session_two_plays_cancel_switch_and_stop() {
     assert!(tx.dirty() && edit.take_publication().is_none());
     edit.publication(&reply, reply.published.as_ref().unwrap())
         .unwrap();
-    assert_eq!(serve(&server, &mut app, &mut edit).len(), 1);
+    let published_paths = serve(&server, &mut app, &mut edit);
+    assert_eq!(published_paths.len(), 2);
+    assert!(
+        published_paths[1].ends_with(
+            &edit
+                .entry(map)
+                .unwrap()
+                .manifest
+                .persistent_section
+                .to_string()
+        )
+    );
     tx.acknowledge(&mut app, &edit.take_publication().unwrap())
         .unwrap();
     assert_eq!(edit.base().revision, tx.base().revision);
+    app.simulate(0.016).unwrap();
+    tx.collect_receipts(&mut app).unwrap();
+    assert_eq!(tx.pending_returns(), 0);
+    let saved = app.worlds[&main].resolve_instance_path(&[7]).unwrap();
+    assert!(
+        app.worlds[&main]
+            .ecs
+            .get::<falx_runtime::scene::CellMembership>(saved)
+            .is_some()
+    );
     assert!(!tx.dirty());
     let read = || SceneToml::parse(&path, &server.store.read_file(&path).unwrap()).unwrap();
     assert_eq!(

@@ -648,7 +648,9 @@ impl CellAsset {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.get(8..12) == Some(&cell_codec::MAP_VERSION.to_le_bytes()) {
-            return Ok(cell_codec::DecodedCell::decode(bytes)?.cell);
+            return Ok(std::sync::Arc::unwrap_or_clone(
+                cell_codec::DecodedCell::decode(bytes)?.cell,
+            ));
         }
         ensure(
             bytes.len() as u64 <= MAX_COOKED_ENTRY,

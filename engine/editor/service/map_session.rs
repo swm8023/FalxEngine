@@ -9,7 +9,7 @@ use falx_runtime::{
     fileloader::world_format::cell_codec::{DecodedCell, MapEntry, Purpose},
     foundation::WorldId,
     gameplay::{PlayConfig, WORLD_PLAY},
-    scene::{StreamingSource, streaming::install_cell_models},
+    scene::StreamingSource,
 };
 use serde::Deserialize;
 use std::{
@@ -41,7 +41,14 @@ struct Directory {
     version: String,
     entry: Arc<MapEntry>,
 }
+struct PublishedFiles {
+    reply: SaveReply,
+    entry: Arc<MapEntry>,
+    required: Vec<AssetUid>,
+    received: Vec<DecodedCell>,
+}
 enum Read {
+    Replacement(Box<PublishedFiles>, AssetUid),
     Cook,
     Publication(SaveReply),
     Entry(String, String),
@@ -67,7 +74,6 @@ pub struct MapSession {
     generation: u32,
     publication: Option<SaveReply>,
     previous_pie: Option<bool>,
-    commit: CellCommit,
     instance: Option<falx_runtime::ecs::WorldInstanceId>,
 }
 fn verified_entry(bytes: &[u8], hash: &str) -> Result<Arc<MapEntry>> {
@@ -103,7 +109,6 @@ impl MapSession {
             installed: BTreeSet::new(),
             publication: None,
             previous_pie: None,
-            commit: install_compatible,
             instance: None,
             generation: SERIAL.fetch_add(1, Ordering::Relaxed),
         };
@@ -149,9 +154,6 @@ impl MapSession {
     pub fn pending(&self, ticket: u32) -> bool {
         self.pending.contains_key(&ticket)
     }
-    pub fn set_cell_commit(&mut self, commit: CellCommit) {
-        self.commit = commit;
-    }
     pub fn publication(&mut self, reply: &SaveReply, p: &Publication) -> Result<()> {
         ensure(
             self.config.is_none()
@@ -163,7 +165,7 @@ impl MapSession {
                 && !self
                     .pending
                     .values()
-                    .any(|r| matches!(r.read, Read::Publication(_))),
+                    .any(|r| matches!(r.read, Read::Publication(_) | Read::Replacement(..))),
             "invalid or pending publication",
         )?;
         self.enqueue(
@@ -172,6 +174,52 @@ impl MapSession {
             format!("/api/project/map/{}/{}", p.version, p.entry),
             Value::Null,
         );
+        Ok(())
+    }
+    fn advance_publication(
+        &mut self,
+        app: &mut Application,
+        mut stage: Box<PublishedFiles>,
+    ) -> Result<()> {
+        let p = stage.reply.published.as_ref().unwrap();
+        let map = stage.reply.map;
+        if let Some(uid) = stage.required.pop() {
+            let path = format!("/api/project/map/{}/{uid}", p.version);
+            self.enqueue(map, Read::Replacement(stage, uid), path, Value::Null);
+            return Ok(());
+        }
+        let PublishedFiles {
+            reply,
+            entry,
+            received,
+            ..
+        } = *stage;
+        let p = reply.published.as_ref().unwrap();
+        let dir = Directory {
+            entry_hash: p.entry_hash.clone(),
+            version: p.version.clone(),
+            entry: entry.clone(),
+        };
+        app.dispatch(ReplaceDirectory(entry.clone()))?;
+        app.install_streamed_asset(p.entry, CookedAsset::Map(entry.clone()));
+        for cell in received {
+            self.install(app, cell.uid, cell, &entry);
+        }
+        self.pending.retain(|_, r| {
+            r.map != map
+                || matches!(r.read,Read::Cell(id)
+            if self.directories[&map].entry.hashes.get(&id) == entry.hashes.get(&id))
+        });
+        self.queue.retain(|r| self.pending.contains_key(&r.ticket));
+        self.cells.retain(|_, (owner, _)| *owner != map);
+        let persistent = entry.manifest.persistent_section;
+        self.cells.insert(persistent, (map, persistent));
+        for d in &entry.manifest.sections {
+            self.cells.insert(d.section_uid, (map, d.section_uid));
+        }
+        self.directories.insert(map, dir);
+        self.base.revision.clone_from(&reply.revision);
+        self.publication = Some(reply);
         Ok(())
     }
     pub fn take_publication(&mut self) -> Option<SaveReply> {
@@ -335,24 +383,41 @@ impl MapSession {
                         }),
                     "wrong published Map",
                 )?;
-                self.pending.retain(|_, r| r.map != map);
-                self.queue.retain(|r| self.pending.contains_key(&r.ticket));
-                self.cells.retain(|_, (owner, _)| *owner != map);
-                let persistent = entry.manifest.persistent_section;
-                self.cells.insert(persistent, (map, persistent));
-                for desc in &entry.manifest.sections {
-                    self.cells.insert(desc.section_uid, (map, desc.section_uid));
+                let old = self
+                    .directories
+                    .get(&map)
+                    .ok_or_else(|| error("missing edited map"))?;
+                // A changed resident file must not be read against the new
+                // directory until its digest is verified. Leave cold files cold.
+                let mut required = Vec::new();
+                for (&uid, hash) in &entry.hashes {
+                    if uid != entry.hierarchy_uid
+                        && (old.entry.hashes.get(&uid) != Some(hash)
+                            || !app.assets.is_resident(ResourceKind::Cell, uid))
+                        && (uid == entry.manifest.persistent_section
+                            || app.assets.is_resident(ResourceKind::Cell, uid)
+                            || self
+                                .pending
+                                .values()
+                                .any(|r| r.map == map && matches!(r.read,Read::Cell(c) if c==uid)))
+                    {
+                        required.push(uid);
+                    }
                 }
-                self.directories.insert(
-                    map,
-                    Directory {
-                        entry_hash: p.entry_hash.clone(),
-                        version: p.version.clone(),
+                self.advance_publication(
+                    app,
+                    Box::new(PublishedFiles {
+                        reply,
                         entry,
-                    },
-                );
-                self.base.revision.clone_from(&reply.revision);
-                self.publication = Some(reply);
+                        required,
+                        received: Vec::new(),
+                    }),
+                )?;
+            }
+            Read::Replacement(mut stage, uid) => {
+                let file = stage.entry.decode_cell(uid, bytes)?;
+                stage.received.push(file);
+                self.advance_publication(app, stage)?;
             }
             Read::Cook => {
                 let Receipt {
@@ -396,22 +461,20 @@ impl MapSession {
                 let cell = dir
                     .entry
                     .decode_cell(dir.entry.manifest.persistent_section, bytes)?;
-                let mut manifest = dir.entry.manifest.clone();
-                manifest.persistent_section = self.alias(manifest.persistent_section);
-                for desc in &mut manifest.sections {
-                    desc.section_uid = self.alias(desc.section_uid);
-                }
+                let entry = self.alias(falx_build::partition::world_manifest_uid_for_scene(map));
+                let runtime = self.runtime_entry(&dir.entry);
+                let persistent = runtime.manifest.persistent_section;
+                app.install_streamed_asset(entry, CookedAsset::Map(runtime));
+                self.install(app, persistent, cell, &dir.entry);
                 if map == self.base.map && self.directories.is_empty() {
                     if self.config.is_some() {
                         self.previous_pie = Some(app.window_state().is_pie_embedded);
                     }
                     app.dispatch(MountRoot {
-                        cell,
-                        manifest,
+                        entry,
                         config: self.config.clone(),
                         width,
                         height,
-                        platform: self.base.platform,
                     })?;
                     self.register(app, map);
                     if let Some(config) = &self.config {
@@ -420,11 +483,7 @@ impl MapSession {
                         }
                     }
                 } else {
-                    let entry = self.register(app, map);
-                    // Existing AssetStore adapter for scene switches and placed Levels.
-                    // D takes ownership of the full decoded file at this boundary.
-                    self.install(app, manifest.persistent_section, cell)?;
-                    app.install_streamed_asset(entry, CookedAsset::WorldManifest(manifest));
+                    self.register(app, map);
                     if self.config.is_some() && app.complete_pending_scene_switch()? {
                         self.pending.clear();
                         self.queue.clear();
@@ -442,20 +501,41 @@ impl MapSession {
             Read::Cell(uid) => {
                 let (_, wire) = self.cells[&uid];
                 let decoded = self.directories[&map].entry.decode_cell(wire, bytes)?;
-                self.install(app, uid, decoded)?;
+                let entry = self.directories[&map].entry.clone();
+                self.install(app, uid, decoded, &entry);
             }
         }
         Ok(())
     }
-    fn install(&mut self, app: &mut Application, uid: AssetUid, file: DecodedCell) -> Result<()> {
-        let world = if self.config.is_some() {
-            WORLD_PLAY
-        } else {
-            MAIN
+    // Hash validation is always on the original wire identity. Only the
+    // process-local directory and decoded slot use private Play keys.
+    fn runtime_entry(&self, source: &Arc<MapEntry>) -> Arc<MapEntry> {
+        if self.config.is_none() {
+            return source.clone();
+        }
+        let mut entry = (**source).clone();
+        let mut rekey = |id: &mut AssetUid| {
+            let hash = entry.hashes.remove(id).unwrap();
+            *id = self.alias(*id);
+            entry.hashes.insert(*id, hash);
         };
-        (self.commit)(app, world, uid, file)?;
+        rekey(&mut entry.manifest.persistent_section);
+        for d in &mut entry.manifest.sections {
+            rekey(&mut d.section_uid)
+        }
+        Arc::new(entry)
+    }
+    fn install(
+        &mut self,
+        app: &mut Application,
+        uid: AssetUid,
+        mut file: DecodedCell,
+        entry: &MapEntry,
+    ) {
+        let hash = entry.hashes[&file.uid].clone();
+        file.uid = uid;
+        app.install_streamed_asset(uid, CookedAsset::MapCell(file.into(), hash));
         self.installed.insert(uid);
-        Ok(())
     }
     pub fn stop(&mut self, app: &mut Application) {
         if self.closed {
@@ -493,80 +573,44 @@ impl MapSession {
     }
 }
 
-/// The structural owner receives the validated file, including all local
-/// tables. Cache key may be private to Play. file.uid remains the wire UID.
-pub type CellCommit = fn(&mut Application, WorldId, AssetUid, DecodedCell) -> Result<()>;
-fn install_compatible(
-    app: &mut Application,
-    _: WorldId,
-    uid: AssetUid,
-    file: DecodedCell,
-) -> Result<()> {
-    app.install_streamed_asset(uid, CookedAsset::Section(file.cell));
-    Ok(())
+struct ReplaceDirectory(Arc<MapEntry>);
+impl WorldCommand for ReplaceDirectory {
+    type Reply = Result<()>;
+    fn apply(self, app: &mut Application) -> Result<()> {
+        app.worlds
+            .get_mut(&MAIN)
+            .ok_or_else(|| error("edit World left"))?
+            .publish_edit_directory(Arc::new(self.0.manifest.clone()))
+    }
 }
-
 struct MountRoot {
-    manifest: falx_runtime::fileloader::world_format::WorldManifest,
-    cell: DecodedCell,
+    entry: AssetUid,
     config: Option<PlayConfig>,
-    platform: CookPlatform,
     width: u32,
     height: u32,
 }
 impl WorldCommand for MountRoot {
     type Reply = Result<()>;
     fn apply(self, app: &mut Application) -> Result<()> {
-        let Self {
-            manifest,
-            cell,
-            config,
-            platform,
-            width,
-            height,
-        } = self;
-        let mut base = cell.cell.clone();
-        for (row, local) in base.entities.iter_mut().zip(&cell.instances) {
-            if local.model.is_some() {
-                row.components
-                    .remove(falx_runtime::scene::MeshRenderer::KEY);
-                row.components.remove(falx_runtime::scene::Lod::KEY);
-            }
-        }
-        let id = if let Some(config) = config {
+        let playing = self.config.is_some();
+        let previous = app.window_state().is_pie_embedded;
+        if playing {
             app.set_pie_embedded(true);
-            app.start_play_session_world_manifest(
-                config,
-                Some(cell.owner),
-                manifest,
-                &base,
-                width,
-                height,
-            )?;
-            WORLD_PLAY
-        } else {
-            app.load_world_manifest_in_slot(MAIN, manifest, &base, width, height)?;
-            app.set_active_world(MAIN)?;
-            MAIN
-        };
-        let w = app.worlds.get_mut(&id).unwrap();
-        let rows = base
-            .entities
-            .iter()
-            .map(|r| w.source_id_to_entity.get(&r.id).copied())
-            .collect::<Vec<_>>();
-        if let Err(e) = install_cell_models(&mut w.ecs, platform.as_str(), &cell, &rows) {
-            if id == WORLD_PLAY {
-                app.stop_play_session(Some(MAIN));
-            }
-            return Err(e);
         }
-        if id == MAIN
-            && let Some(view) = w.views.first()
-        {
-            w.ecs
-                .entity_mut(view.main_camera)
-                .insert(StreamingSource::default());
+        if let Err(err) = app.mount_cached_map(self.entry, self.config, self.width, self.height) {
+            if playing {
+                app.set_pie_embedded(previous);
+            }
+            return Err(err);
+        }
+        if !playing {
+            app.set_active_world(MAIN)?;
+            let w = app.worlds.get_mut(&MAIN).unwrap();
+            if let Some(view) = w.views.first() {
+                w.ecs
+                    .entity_mut(view.main_camera)
+                    .insert(StreamingSource::default());
+            }
         }
         Ok(())
     }

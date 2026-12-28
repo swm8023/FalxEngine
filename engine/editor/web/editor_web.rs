@@ -2447,7 +2447,12 @@ fn map_json(f: impl FnOnce(&mut Maps, &mut runtime::BrowserState) -> Result<Valu
         let maps = state
             .as_mut()
             .ok_or_else(|| Error("no Map session".into()))?;
-        runtime::with(|s| f(maps, s))
+        runtime::with(|s| {
+            if let Some(tx) = &mut maps.changes {
+                tx.collect_receipts(&mut s.app)?;
+            }
+            f(maps, s)
+        })
     });
     match result {
         Ok(out) => {

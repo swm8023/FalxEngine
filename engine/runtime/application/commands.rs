@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub(super) enum Source {
     Scene(SceneAsset),
-    Partition(WorldManifest, SectionAsset),
+    Partition(Arc<WorldManifest>, Arc<SectionAsset>),
 }
 
 pub(super) enum Destination {
@@ -29,23 +29,23 @@ impl WorldCommand for Mount {
         let target = TargetId(1);
         let view = ViewId(id.0);
         // Construct first. A broken file must not tear down a working scene.
-        let (mut world, records) = match source {
+        let (mut world, records) = match &source {
             Source::Scene(scene) => (
-                World::from_scene_asset(id, &scene, &app.assets, width, height, target, view)?,
-                scene.entities,
+                World::from_scene_asset(id, scene, &app.assets, width, height, target, view)?,
+                &scene.entities,
             ),
             Source::Partition(manifest, persistent) => (
                 World::from_world_manifest(
                     id,
-                    manifest,
-                    &persistent,
+                    manifest.clone(),
+                    persistent,
                     &app.assets,
                     width,
                     height,
                     target,
                     view,
                 )?,
-                persistent.entities,
+                &persistent.entities,
             ),
         };
         if !matches!(destination, Destination::Slot(_)) {
@@ -91,9 +91,10 @@ impl WorldCommand for Mount {
             world.ecs.insert_resource(ws);
             ensure_ui_resources(&mut world.ecs);
             let mut session = PlaySession::new(config);
-            session.bind_entities(uid, &records);
+            session.bind_entities(uid, records);
             app.play_session = Some(session);
         }
+        world.retain_root_files(&app.assets, &mut app.lifecycle);
         app.worlds.insert(id, world);
         app.render_scenes.insert(id, RenderScene::new(id));
         app.targets.entry(target).or_insert(RenderTarget {

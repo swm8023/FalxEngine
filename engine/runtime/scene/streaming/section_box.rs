@@ -438,6 +438,9 @@ struct SourceQuery(QueryState<SourceInputs>);
 /// Sources installed by a mount participate on the next tick.
 pub fn begin_streaming_frame(world: &mut World) {
     world.commit_residence();
+    if let Some(PendingDirectory(next)) = world.ecs.remove_resource::<PendingDirectory>() {
+        world.commit_edit_directory(next);
+    }
     if let Some(mut state) = world.streaming_state_mut() {
         state.mount_stats = CellMountStats::default();
     }
@@ -561,6 +564,111 @@ impl WorldStreamingState {
         self.manual_pins.remove(&id);
         self.index.dirty = true;
         Some(cell)
+    }
+}
+
+/// The editor delivers a complete, verified revision. Apply its directory
+/// after the detached rows have returned, before any new range decisions.
+#[derive(Resource)]
+struct PendingDirectory(Arc<WorldManifest>);
+
+impl World {
+    pub fn publish_edit_directory(
+        &mut self,
+        next: Arc<WorldManifest>,
+    ) -> crate::foundation::Result<()> {
+        use crate::foundation::{Error, ensure};
+        let state = self
+            .streaming_state()
+            .ok_or_else(|| Error("not a partitioned World".into()))?;
+        let old = &state.manifest;
+        ensure(
+            old.world_uid == next.world_uid
+                && old.persistent_section == next.persistent_section
+                && !self.ecs.contains_resource::<PendingDirectory>(),
+            "wrong or pending edit directory",
+        )?;
+        ensure(
+            old.data_layers == next.data_layers && old.groups == next.groups,
+            "layer or HLOD topology changed, reopen the new map revision",
+        )?;
+        for row in &next.sections {
+            if let Some(&i) = state.section_to_box_index.get(&row.section_id) {
+                let b = &state.boxes[i];
+                ensure(
+                    b.placement.is_none() && b.desc.section_uid == row.section_uid,
+                    "conflicting Cell identity",
+                )?;
+            }
+        }
+        if **old != *next {
+            self.ecs.insert_resource(PendingDirectory(next));
+        }
+        Ok(())
+    }
+
+    fn commit_edit_directory(&mut self, next: Arc<WorldManifest>) {
+        let Some(mut state) = self.ecs.remove_resource::<WorldStreamingState>() else {
+            return;
+        };
+        let mut old = HashMap::new();
+        let mut controls = Vec::new();
+        let mut retained = Vec::new();
+        for b in state.boxes.drain(..) {
+            if b.placement.is_some() {
+                retained.push(b);
+            } else {
+                old.insert(b.local_id, b);
+            }
+        }
+        let start = retained.len();
+        for (row, d) in next.sections.iter().enumerate() {
+            let mut cell = CellRuntime::new(&next, row, d.section_id, None, None);
+            if let Some(mut prev) = old.remove(&d.section_id) {
+                if *prev.desc != *d {
+                    controls.extend(prev.control.take());
+                    prev.activation_range = None;
+                }
+                prev.desc = cell.desc;
+                prev.axes = cell.axes;
+                prev.validated = Weak::new();
+                cell = prev;
+            }
+            retained.push(cell);
+        }
+        state.boxes = retained;
+        state.section_to_box_index = state
+            .boxes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.desc.section_id, i))
+            .collect();
+        state.index.partitions.remove(&None);
+        state.index.dirty = true;
+        state.manifest = next;
+        state.add_partition(None, start);
+        self.ecs.insert_resource(state);
+        let mut life = self.ecs.remove_resource::<AssetLifecycleManager>();
+        for (id, b) in old {
+            if let Some(lease) = b.section_lease
+                && let Some(mgr) = life.as_mut()
+            {
+                mgr.release_lease(lease);
+            }
+            self.unmount_cell(id, life.as_mut());
+            controls.extend(b.control);
+            let mut state = self.ecs.resource_mut::<WorldStreamingState>();
+            state.manual_pins.remove(&id);
+            state.index.resident.remove(&id);
+            state.index.waiting.remove(&id);
+        }
+        if let Some(life) = life {
+            self.ecs.insert_resource(life);
+        }
+        for e in controls {
+            let _ = self.ecs.despawn(e);
+        }
+        self.create_cell_controls();
     }
 }
 
