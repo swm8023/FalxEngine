@@ -130,7 +130,7 @@ pub trait CookedMount: Send + Sync {
 /// Unified asynchronous UID-addressed cooked asset source shared across cache-directory mounts
 /// (Web Editor & Web Release) and local `.fpak` mounts (Native / Android).
 pub trait CookedAssetSource {
-    /// Keep the signed-off directory alive through every dependent read.
+    /// Keep the validated directory alive through every dependent read.
     fn load_map<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, MapFile> {
         Box::pin(async move { MapFile::decode(uid, &self.read_cooked_bytes(uid).await?) })
     }
@@ -157,12 +157,14 @@ pub trait CookedAssetSource {
 pub struct MapFile {
     pub(crate) uid: AssetUid,
     pub(crate) entry: Arc<MapEntry>,
+    pub(crate) wire_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
 pub struct MapCell {
     pub(crate) file: MapFile,
     pub(crate) data: Arc<DecodedCell>,
+    pub(crate) wire_bytes: u64,
 }
 impl MapFile {
     pub fn decode(uid: AssetUid, bytes: &[u8]) -> Result<Self> {
@@ -170,6 +172,7 @@ impl MapFile {
         Ok(Self {
             uid,
             entry: Arc::new(MapEntry::decode(bytes)?),
+            wire_bytes: bytes.len() as u64,
         })
     }
     pub fn entry(&self) -> &MapEntry {
@@ -179,6 +182,7 @@ impl MapFile {
         Ok(MapCell {
             file: self.clone(),
             data: Arc::new(self.entry.decode_cell(uid, bytes)?),
+            wire_bytes: bytes.len() as u64,
         })
     }
 }

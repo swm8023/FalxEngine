@@ -30,7 +30,7 @@ pub struct LevelActivity(pub bool);
 #[derive(crate::ecs::Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceActivity(pub bool);
 
-pub use level::{ActiveCell, Cell, LevelStatus, StreamRequest};
+pub use level::{ActiveCell, Cell, LevelStatus, ResidenceReceipt, StreamRequest};
 pub use lod_cut::{
     EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LodCutNode, LodTierRef,
     MeshRenderFlags, step_lod_residency_and_cut,

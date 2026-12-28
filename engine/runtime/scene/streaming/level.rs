@@ -1,6 +1,8 @@
 //! File instances live in the ECS World. A Level is one placement in a mounted
 //! file. Its entry can be an ordinary scene or a manifest plus Cells. Asset
 //! reads are shared by UID, but each placement gets its own hierarchy and holds.
+#[path = "detached.rs"]
+mod detached;
 use super::cell_install::CellFile;
 use super::section_box::{CellRuntime, collect_streaming_sources};
 use super::{
@@ -26,6 +28,7 @@ use crate::{
         hierarchy,
     },
 };
+pub use detached::ResidenceReceipt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -153,6 +156,7 @@ impl Placement {
 /// is represented by the Level or Cell component on its owner, never a shadow tree.
 #[derive(Resource, Default)]
 pub(crate) struct MountedFiles {
+    edits: detached::Edits,
     root: AssetUid,
     editing: bool,
     last_instance: u64,
@@ -273,6 +277,11 @@ impl World {
     }
 
     pub fn resolve_file_entity(&self, owner: Entity, source_id: u32) -> Option<Entity> {
+        if let Some(path) = self.detached_path(owner) {
+            let mut path = path.to_vec();
+            *path.last_mut()? = source_id;
+            return self.resolve_instance_path(&path);
+        }
         let id = self.ecs.get::<CellMembership>(owner)?.0;
         if let Some(entity) = self.entity_for_source_id(id, source_id) {
             return Some(entity);
@@ -283,6 +292,13 @@ impl World {
             && let Some(&entity) = self.source_id_to_entity.get(&source_id)
         {
             return Some(entity);
+        }
+        if self.has_detached() {
+            let mut path = self.instance_path(owner)?;
+            *path.last_mut()? = source_id;
+            if let Some(e) = self.detached_at(&path) {
+                return Some(e);
+            }
         }
         files
             .mounted
@@ -297,6 +313,10 @@ impl World {
         let files = self.ecs.resource::<MountedFiles>();
         let mut result = Vec::new();
         loop {
+            if let Some(path) = self.detached_path(entity) {
+                result.extend(path.iter().rev().copied());
+                break;
+            }
             result.push(self.ecs.get::<PersistentId>(entity)?.0);
             let id = self.ecs.get::<CellMembership>(entity)?.0;
             let Some(owner) = files.mounted.get(&id).and_then(|c| c.placement) else {
@@ -310,7 +330,14 @@ impl World {
 
     pub fn resolve_instance_path(&self, path: &[u32]) -> Option<Entity> {
         let mut placement = None;
-        for &id in path {
+        if let Some(e) = self.detached_at(path) {
+            return Some(e);
+        }
+        for (i, &id) in path.iter().enumerate() {
+            if let Some(e) = self.detached_at(&path[..=i]) {
+                placement = Some(e);
+                continue;
+            }
             let entity = if placement.is_none() {
                 self.source_id_to_entity.get(&id).copied()
             } else {
@@ -824,6 +851,14 @@ impl World {
             state.mount_stats.prepare_us += start.elapsed().as_micros() as u64;
         }
         let start = Instant::now();
+        let skip = self.skip_records(
+            owner,
+            decoded.map_or_else(|| self.file_uid(id, owner), |file| file.data.uid),
+            &cell.entities,
+        );
+        let include = |row: &&crate::fileloader::ecs_asset::Record| {
+            skip.as_ref().is_none_or(|ids| !ids.contains(&row.id))
+        };
         let (spawned, _, _) = self.spawn_section_records(
             FilePlacement {
                 id,
@@ -831,6 +866,7 @@ impl World {
                 local_offset: cell.local_offset,
                 groups,
                 decoded,
+                skip: skip.as_ref(),
             },
             &cell.entities,
             prepared,
@@ -845,6 +881,7 @@ impl World {
         let map = cell
             .entities
             .iter()
+            .filter(include)
             .zip(&spawned)
             .map(|(r, &e)| (r.id, e))
             .collect();

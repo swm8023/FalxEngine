@@ -28,6 +28,8 @@ struct Directory {
 /// the last directory. Evict follows the corresponding CPU lifecycle event.
 pub enum MapDelivery {
     Entry(MapCell),
+    /// A nested Level replacement must name the directory it supersedes.
+    Replace(MapFile, MapCell),
     Cell(MapCell),
     Evict(MapFile, AssetUid),
 }
@@ -41,7 +43,31 @@ impl WorldCommand for DeliverMap {
         if world.instance_id != self.1 {
             return false;
         }
-        world.receive_map(self.2)
+        use crate::fileloader::uid::ResourceKind;
+        let read = match &self.2 {
+            MapDelivery::Entry(root) | MapDelivery::Replace(_, root) => Some((root.clone(), true)),
+            MapDelivery::Cell(cell) => Some((cell.clone(), false)),
+            MapDelivery::Evict(..) => None,
+        };
+        if !world.receive_map(self.2) {
+            return false;
+        }
+        if let Some((cell, entry)) = read {
+            let (_, version, _) = world.map_directory(cell.data.owner).unwrap();
+            // Wire lengths are conservative CPU accounting until E supplies
+            // retained-size accounting for typed map deliveries.
+            if entry {
+                app.lifecycle.on_cpu_ready(
+                    cell.file.uid,
+                    ResourceKind::WorldManifest,
+                    version,
+                    cell.file.wire_bytes,
+                );
+            }
+            app.lifecycle
+                .on_cpu_ready(cell.data.uid, ResourceKind::Cell, version, cell.wire_bytes);
+        }
+        true
     }
 }
 
@@ -61,8 +87,25 @@ impl std::ops::Deref for CellFile {
 
 impl World {
     pub(super) fn receive_map(&mut self, delivery: MapDelivery) -> bool {
+        let root_map = self.root_scene_uid();
         let mut files = self.ecs.get_resource_or_init::<MapFiles>();
+        let delivery = match delivery {
+            MapDelivery::Replace(previous, root) => {
+                if root_map == root.data.owner
+                    || files
+                        .0
+                        .get(&root.data.owner)
+                        .is_none_or(|d| !Arc::ptr_eq(&d.file.entry, &previous.entry))
+                {
+                    return false;
+                }
+                MapDelivery::Entry(root)
+            }
+            MapDelivery::Entry(ref root) if files.0.contains_key(&root.data.owner) => return false,
+            other => other,
+        };
         match delivery {
+            MapDelivery::Replace(..) => unreachable!(),
             MapDelivery::Entry(root) => {
                 let file = root.file.clone();
                 let map = file.entry.manifest.world_uid;
@@ -98,6 +141,9 @@ impl World {
                     return false;
                 }
                 if id == file.uid {
+                    if root_map == file.entry.manifest.world_uid {
+                        return false;
+                    }
                     files.0.remove(&file.entry.manifest.world_uid);
                 } else {
                     return dir.cells.remove(&id).is_some();
@@ -158,6 +204,7 @@ impl World {
                 local_offset: root.data.cell.local_offset,
                 groups: None,
                 decoded: Some(&root),
+                skip: None,
             },
             &root.data.cell.entities,
             root.data.cell.prepare_mount(true)?,

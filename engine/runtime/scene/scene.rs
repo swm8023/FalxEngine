@@ -106,6 +106,7 @@ struct FilePlacement<'a> {
     local_offset: Transform,
     groups: Option<&'a HashMap<u32, u32>>,
     decoded: Option<&'a crate::fileloader::mount::MapCell>,
+    skip: Option<&'a std::collections::HashSet<u32>>,
 }
 
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
@@ -570,7 +571,9 @@ impl World {
             local_offset,
             groups,
             decoded,
+            skip,
         } = placement;
+        let include = |row: &Record| skip.is_none_or(|ids| !ids.contains(&row.id));
         if decoded.is_some() {
             for row in &prepared {
                 if let Some(lod) = &row.lod {
@@ -608,6 +611,9 @@ impl World {
                     Some(record) => record,
                     None => PreparedRecord::project(row)?,
                 };
+                if !include(row) {
+                    continue;
+                }
                 let local_transform = if e.parent.is_none() {
                     Self::compose_section_offset(local_offset, e.transform)
                 } else {
@@ -734,17 +740,29 @@ impl World {
                 // Child references are file-local. Flat Cells need no temporary lookup.
                 let local: HashMap<_, _> = records
                     .iter()
+                    .filter(|row| include(row))
                     .zip(&spawned)
                     .map(|(record, &entity)| (record.id, entity))
                     .collect();
                 for (child, parent_id) in parents {
-                    self.set_parent(child, local[&parent_id])?;
+                    let parent = local
+                        .get(&parent_id)
+                        .copied()
+                        .or_else(|| self.entity_for_source_id(section_id, parent_id))
+                        .ok_or_else(|| {
+                            crate::foundation::Error("missing parent after filtering".into())
+                        })?;
+                    self.set_parent(child, parent)?;
                 }
             }
 
             if let Some(file) = decoded {
                 hierarchy::propagate_mounted(&mut self.ecs, &spawned, owner);
-                let destinations: Vec<_> = spawned.iter().copied().map(Some).collect();
+                let mut entities = spawned.iter().copied();
+                let destinations: Vec<_> = records
+                    .iter()
+                    .map(|row| if include(row) { entities.next() } else { None })
+                    .collect();
                 streaming::install_cell_models(
                     &mut self.ecs,
                     &file.file.entry.platform,
@@ -761,7 +779,8 @@ impl World {
                     .length()
                     .max(offset.y_axis.truncate().length())
                     .max(offset.z_axis.truncate().length());
-                for (&entity, refs) in spawned.iter().zip(&file.data.instances) {
+                for (&entity, refs) in destinations.iter().zip(&file.data.instances) {
+                    let Some(entity) = entity else { continue };
                     if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity) {
                         if refs.model.is_some()
                             && let Some(ids) = groups
@@ -995,6 +1014,7 @@ impl World {
             flat = true;
             0
         };
+        self.protect_detached_children(entities);
         let persistent = ids.iter().any(|id| id.is_persistent());
         let reorder = placement.filter(|&owner| {
             flat && entities.len() > 1
@@ -1120,6 +1140,7 @@ impl World {
                 local_offset: persistent_section.local_offset,
                 groups: None,
                 decoded: None,
+                skip: None,
             },
             &persistent_section.entities,
             Vec::new(),
@@ -1204,6 +1225,7 @@ impl World {
                 local_offset: Transform::default(),
                 groups: None,
                 decoded: None,
+                skip: None,
             },
             &scene.entities,
             Vec::new(),
