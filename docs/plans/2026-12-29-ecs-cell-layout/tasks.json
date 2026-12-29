@@ -219,7 +219,12 @@
         "T04"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c2b2-a80f-7e80-8934-4b2828a36134",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t07",
+      "worktree": ".worktree/ecs-cell-layout-t07",
+      "baseCommit": "0e7ede5415afa4ada72b698fc48459f050e32f16",
       "ownedFiles": [
         "engine/runtime/foundation/math.rs",
         "engine/runtime/scene/components/components.rs",
@@ -252,7 +257,12 @@
         "T05"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c2b2-b78a-7563-ab70-966dc974ed2e",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t08",
+      "worktree": ".worktree/ecs-cell-layout-t08",
+      "baseCommit": "0e7ede5415afa4ada72b698fc48459f050e32f16",
       "ownedFiles": [
         "engine/tools/resource-build/partition/partition.rs",
         "engine/tools/resource-build/partition/bucketing.rs",
