@@ -7,27 +7,23 @@ use falx_build::{
     cook::{
         compress_fcook_bytes,
         map::{GeometryProjection, project_geometry, resolve_inputs},
-        resolve_bindings,
+        resolve_map_source,
     },
-    partition::{CellBuild, build_map_incremental, world_manifest_uid_for_scene},
+    partition::{CellBuild, ColumnCook, build_map_incremental, world_manifest_uid_for_scene},
     project::SceneToml,
     store::MemoryWorkspaceStore,
 };
 use falx_runtime::fileloader::{
     cooked::decompress_fcook_if_zstd,
     ecs_asset::Record,
-    world_format::cell_codec::{MAP_VERSION, Purpose, digest},
+    world_format::{
+        cell_codec::{MAP_VERSION, Purpose, digest},
+        columns,
+    },
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-const ROOT: &str = ".falx/cache/maps-v7";
-fn object_path(hash: &str) -> String {
-    format!("{ROOT}/objects/{hash}")
-}
-fn head_path(map: AssetUid, platform: CookPlatform, purpose: Purpose) -> String {
-    format!("{ROOT}/heads/{}/{purpose:?}/{map}", platform.as_str())
-}
 fn valid_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -37,10 +33,41 @@ fn key(value: &impl Serialize) -> Result<String> {
 
 #[derive(Default)]
 pub(super) struct Cache {
+    // One encoder per server. A request cannot select a different wire format.
+    columns: Option<fn() -> falx_runtime::foundation::Result<ColumnCook>>,
     #[cfg(test)]
     calls: std::sync::atomic::AtomicUsize,
     transient: MemoryWorkspaceStore,
     versions: Mutex<HashMap<String, Arc<Index>>>,
+}
+
+impl Cache {
+    pub(super) fn current() -> Self {
+        Self {
+            columns: (MAP_VERSION == columns::VERSION).then_some(ColumnCook::new),
+            ..Default::default()
+        }
+    }
+
+    fn root(&self) -> &'static str {
+        if self.columns.is_some() {
+            ".falx/cache/maps-v8"
+        } else {
+            ".falx/cache/maps-v7"
+        }
+    }
+
+    fn object_path(&self, hash: &str) -> String {
+        format!("{}/objects/{hash}", self.root())
+    }
+
+    fn head_path(&self, map: AssetUid, platform: CookPlatform, purpose: Purpose) -> String {
+        format!(
+            "{}/heads/{}/{purpose:?}/{map}",
+            self.root(),
+            platform.as_str()
+        )
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -89,6 +116,8 @@ impl Request {
 
 #[derive(Serialize, Deserialize)]
 struct Index {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    column_version: Option<String>,
     next_id: u32,
     next_order: u32,
     request: Request,
@@ -129,11 +158,14 @@ impl ProjectServer {
         }
         let data = self
             .map_store()
-            .read_file(&format!("{ROOT}/versions/{version}.json"))?;
+            .read_file(&format!("{}/versions/{version}.json", self.maps.root()))?;
         if digest(&data) != version {
             return Err("damaged map index".into());
         }
         let index: Arc<Index> = Arc::new(serde_json::from_slice(&data)?);
+        if index.column_version.is_some() != self.maps.columns.is_some() {
+            return Err("incompatible map version; rebuild from source".into());
+        }
         if index.request.project_id != crate::native_project::project_id(&self.project_root)
             || !index.hashes.values().all(|h| valid_hash(h))
         {
@@ -154,7 +186,7 @@ impl ProjectServer {
     }
 
     fn object(&self, hash: &str) -> Result<Vec<u8>> {
-        let bytes = self.map_store().read_file(&object_path(hash))?;
+        let bytes = self.map_store().read_file(&self.maps.object_path(hash))?;
         if digest(&decompress_fcook_if_zstd(&bytes)?) != hash {
             return Err("damaged map object".into());
         }
@@ -181,7 +213,8 @@ impl ProjectServer {
         // Old glTF meta has no ranges. Import once per geometry version, retaining
         // only its small projection for subsequent edits and Play snapshots.
         let path = format!(
-            "{ROOT}/inputs/{COOKER_VERSION}/{}/{uid}/{version}",
+            "{}/inputs/{COOKER_VERSION}/{}/{uid}/{version}",
+            self.maps.root(),
             platform.as_str()
         );
         if let Ok(bytes) = self.map_store().read_file(&path)
@@ -208,7 +241,7 @@ impl ProjectServer {
         &self,
         state: &ProjectState,
         request: &Request,
-        repair: Option<AssetUid>,
+        repair: Option<(AssetUid, &str)>,
     ) -> Result<Receipt> {
         #[cfg(test)]
         self.maps
@@ -222,10 +255,17 @@ impl ProjectServer {
             .registry
             .get(map)
             .filter(|r| r.kind == ResourceKind::Scene)
-            .ok_or("unknown scene")?;
+            .ok_or("unknown scene; incompatible map cache requires source to rebuild")?;
+        let root = self.maps.root();
+        let mut columns = self.maps.columns.map(|make| make()).transpose()?;
+        let column_version = columns.as_ref().map(ColumnCook::version).transpose()?;
         let entry = world_manifest_uid_for_scene(map);
-        let input = key(&(
-            MAP_VERSION,
+        let source_key = key(&(
+            if columns.is_some() {
+                columns::VERSION
+            } else {
+                MAP_VERSION
+            },
             falx_build::partition::CELL_UID_NAMESPACE,
             COOKER_VERSION,
             &request.project_id,
@@ -238,20 +278,34 @@ impl ProjectServer {
             &request.delete,
             &request.patches,
         ))?;
+        let input = match &column_version {
+            Some(version) => key(&(&source_key, version))?,
+            None => source_key,
+        };
         let head = if purpose == Purpose::Play {
-            format!("{ROOT}/play/{input}")
+            let snapshot = key(&(
+                &request.project_id,
+                map,
+                platform,
+                &request.upsert,
+                &request.delete,
+                &request.patches,
+            ))?;
+            format!("{root}/play/{snapshot}")
         } else {
-            head_path(map, platform, purpose)
+            self.maps.head_path(map, platform, purpose)
         };
         let prior = self.head(&head);
+        let textures = state.texture_versions.get(&platform);
         let dep_version = |uid: &AssetUid| {
-            state
-                .versions
-                .get(uid)
+            textures
+                .and_then(|versions| versions.get(uid))
+                .or_else(|| state.versions.get(uid))
                 .or_else(|| state.registry.get(*uid).map(|r| &r.source_hash))
         };
         if repair.is_none()
             && let Some((version, index)) = &prior
+            && index.column_version == column_version
             && index.input == input
             && index
                 .models
@@ -264,7 +318,7 @@ impl ProjectServer {
             && index
                 .hashes
                 .get(&entry)
-                .is_some_and(|h| store.exists(&object_path(h)))
+                .is_some_and(|h| store.exists(&self.maps.object_path(h)))
         {
             return Ok(Receipt {
                 next_id: index.next_id,
@@ -277,7 +331,12 @@ impl ProjectServer {
                 written: vec![],
             });
         }
-        let bytes = self.store.read_file(&source.source_file)?;
+        let bytes = self.store.read_file(&source.source_file).map_err(|e| {
+            format!(
+                "{}: cannot rebuild missing or incompatible map cache without source: {e}",
+                source.source_file
+            )
+        })?;
         if digest(&bytes)[..32] != source.source_hash {
             return Err("scene changed, refresh project".into());
         }
@@ -288,28 +347,25 @@ impl ProjectServer {
         if purpose == Purpose::Play {
             request.apply(&mut scene)?;
         }
-        if purpose != Purpose::Edit {
-            scene.0 = scene.for_play()?;
-        }
-        // Resolve behavior defaults on this frozen document before partitioning.
-        let mut snapshot = CookedAsset::Cell(falx_runtime::fileloader::world_format::CellAsset {
-            entities: std::mem::take(&mut scene.entities),
-            ..Default::default()
-        });
-        resolve_bindings(&mut snapshot, &state.registry, &|path| {
-            self.store.read_file(path)
-        })?;
-        if let CookedAsset::Cell(cell) = snapshot {
-            scene.entities = cell.entities;
-        }
-        let inputs = resolve_inputs(&scene, &state.registry.models, |uid| {
-            self.geometry(state, platform, uid)
-        })?;
+        resolve_map_source(
+            &mut scene,
+            purpose,
+            columns.as_ref(),
+            &state.registry,
+            &|path| self.store.read_file(path),
+        )?;
+        // Logical model UIDs are not necessarily downloadable resources.
+        // Keep only the definitions referenced by the filtered snapshot.
         let mut models = BTreeMap::new();
-        for uid in inputs
-            .values()
-            .filter_map(|v| v.model.as_ref().map(|m| m.definition.uid))
-        {
+        for row in &scene.entities {
+            let Some(renderer) = row.read::<falx_runtime::scene::components::MeshRendererSpec>()?
+            else {
+                continue;
+            };
+            let uid = renderer.mesh;
+            if uid.is_nil() {
+                continue;
+            }
             if let std::collections::btree_map::Entry::Vacant(entry) = models.entry(uid) {
                 entry.insert(
                     state
@@ -322,8 +378,8 @@ impl ProjectServer {
             }
         }
         let previous = prior.or_else(|| {
-            (purpose == Purpose::Play)
-                .then(|| self.head(&head_path(map, platform, Purpose::Edit)))
+            (purpose == Purpose::Play && columns.is_none())
+                .then(|| self.head(&self.maps.head_path(map, platform, Purpose::Edit)))
                 .flatten()
         });
         let mut reusable = previous
@@ -331,17 +387,36 @@ impl ProjectServer {
             .map(|(_, v)| v.cells.clone())
             .unwrap_or_default();
         reusable.retain(|id, c| {
-            Some(*id) != repair && valid_hash(&c.hash) && store.exists(&object_path(&c.hash))
+            repair.is_none_or(|(uid, _)| uid != *id)
+                && valid_hash(&c.hash)
+                && self.object(&c.hash).is_ok()
         });
-        let mut built = build_map_incremental(
-            &scene,
-            &state.registry,
-            platform,
-            purpose,
-            &input,
-            &inputs,
-            &reusable,
-        )?;
+        let geometry = |uid| self.geometry(state, platform, uid);
+        let mut built = if let Some(cook) = &mut columns {
+            cook.dependency_versions.clone_from(&state.versions);
+            if let Some(textures) = textures {
+                cook.dependency_versions.extend(textures.clone());
+            }
+            cook.build_map_incremental(
+                &scene,
+                &state.registry,
+                platform,
+                purpose,
+                &reusable,
+                geometry,
+            )?
+        } else {
+            let inputs = resolve_inputs(&scene, &state.registry.models, geometry)?;
+            build_map_incremental(
+                &scene,
+                &state.registry,
+                platform,
+                purpose,
+                &input,
+                &inputs,
+                &reusable,
+            )?
+        };
         let dependencies = built
             .dependencies
             .iter()
@@ -361,22 +436,14 @@ impl ProjectServer {
         built
             .cells
             .insert(built.entry.hierarchy_uid, built.hierarchy);
-        let directory = built.entry.encode()?;
+        let directory = if columns.is_some() {
+            built.entry.encode_v8()?
+        } else {
+            built.entry.encode()?
+        };
         hashes.insert(entry, digest(&directory));
-        for (uid, raw) in built.cells.into_iter().chain([(entry, directory)]) {
-            let hash = &hashes[&uid];
-            if self.object(hash).is_err() {
-                store.write_file_atomic(&object_path(hash), &compress_fcook_bytes(raw)?)?;
-                written.push(uid);
-            }
-        }
-        if purpose != Purpose::Play {
-            for uid in hashes.keys() {
-                let owner = format!("{ROOT}/owners/{uid}");
-                store.publish_immutable(&owner, map.as_bytes())?;
-            }
-        }
         let index = Index {
+            column_version,
             next_id: scene.next_id,
             next_order: built.next_order,
             request: request.clone(),
@@ -388,24 +455,35 @@ impl ProjectServer {
         };
         let data = serde_json::to_vec(&index)?;
         let version = digest(&data);
-        if repair.is_some() {
-            // Never advance a head during targeted recovery.
-            return Ok(Receipt {
-                next_id: scene.next_id,
-                next_order: built.next_order,
-                entry_hash: index.hashes[&entry].clone(),
-                version,
-                entry,
-                hit: false,
-                encoded,
-                written,
-            });
+        // Verify the entire snapshot before restoring a single immutable
+        // object. A GET never publishes new ownership or advances a head.
+        if repair.is_some_and(|(_, expected)| version != expected) {
+            return Err("repair version mismatch".into());
         }
-        store.publish_immutable(&format!("{ROOT}/versions/{version}.json"), &data)?;
-        if self.store.file_hash_prefix(&source.source_file)? != source.source_hash {
-            return Err("scene changed during build".into());
+        for (uid, raw) in built.cells.into_iter().chain([(entry, directory)]) {
+            if repair.is_some_and(|(target, _)| target != uid) {
+                continue;
+            }
+            let hash = &index.hashes[&uid];
+            if self.object(hash).is_err() {
+                store
+                    .write_file_atomic(&self.maps.object_path(hash), &compress_fcook_bytes(raw)?)?;
+                written.push(uid);
+            }
         }
-        store.write_file_atomic(&head, version.as_bytes())?;
+        if repair.is_none() {
+            if self.store.file_hash_prefix(&source.source_file)? != source.source_hash {
+                return Err("scene changed during build".into());
+            }
+            store.publish_immutable(&format!("{root}/versions/{version}.json"), &data)?;
+            if purpose != Purpose::Play {
+                for uid in index.hashes.keys() {
+                    let owner = format!("{root}/owners/{uid}");
+                    store.publish_immutable(&owner, map.as_bytes())?;
+                }
+            }
+            store.write_file_atomic(&head, version.as_bytes())?;
+        }
         Ok(Receipt {
             next_id: scene.next_id,
             next_order: built.next_order,
@@ -425,13 +503,9 @@ impl ProjectServer {
             Ok(data) => data,
             Err(_) => {
                 let state = self.state.read().unwrap();
-                if index.request.revision != state.revision {
-                    return Err("missing historical object".into());
-                }
-                let repaired = self.cook_map(&state, &index.request, Some(uid))?;
-                if repaired.version != version {
-                    return Err("repair version mismatch".into());
-                }
+                // Project-wide changes (e.g. camera bookmarks) can leave the
+                // exact snapshot valid. Only its immutable index can prove it.
+                self.cook_map(&state, &index.request, Some((uid, version)))?;
                 self.object(hash)?
             }
         };
@@ -494,7 +568,7 @@ impl ProjectServer {
         let Some(map) = state.manifest_owners.get(&uid).copied().or_else(|| {
             let bytes = self
                 .map_store()
-                .read_file(&format!("{ROOT}/owners/{uid}"))
+                .read_file(&format!("{}/owners/{uid}", self.maps.root()))
                 .ok()?;
             Some(AssetUid(bytes.try_into().ok()?))
         }) else {
@@ -519,6 +593,8 @@ impl ProjectServer {
             .map_err(|e| e.to_string())
     }
 }
+#[cfg(test)]
+mod delivery_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]

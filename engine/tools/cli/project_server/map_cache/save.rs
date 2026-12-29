@@ -84,7 +84,7 @@ impl ProjectServer {
             return HttpResponse::text(404, "unknown map");
         };
         let path = &source.source_file;
-        let journal = format!("{ROOT}/saves/{ticket}");
+        let journal = format!("{}/saves/{ticket}", self.maps.root());
         let conflict = || HttpResponse::text(409, format!("map revision conflict {map} {path}"));
         if self.store.file_hash_prefix(path).ok().as_ref() != Some(&source.source_hash) {
             return conflict();
@@ -175,12 +175,23 @@ impl ProjectServer {
             }
             let receipt = self.cook_map(&state, &req, None)?;
             let index = self.version_index(&receipt.version)?;
-            let entry = MapEntry::decode(&self.object(&index.hashes[&receipt.entry])?)?;
+            let bytes = self.object(&index.hashes[&receipt.entry])?;
+            let entry = if index.column_version.is_some() {
+                MapEntry::decode_v8(&bytes)?
+            } else {
+                MapEntry::decode(&bytes)?
+            };
             let mut cells = BTreeMap::new();
             for p in &edit.patches {
                 cells.insert(p.id()?, None);
             }
-            for row in entry.decode_hierarchy(&self.object(&index.hashes[&entry.hierarchy_uid])?)? {
+            let hierarchy = self.object(&index.hashes[&entry.hierarchy_uid])?;
+            let rows = if index.column_version.is_some() {
+                entry.decode_hierarchy_v8(&hierarchy)?
+            } else {
+                entry.decode_hierarchy(&hierarchy)?
+            };
+            for row in rows {
                 if let Some(cell) = cells.get_mut(&row.id) {
                     *cell = row.cell;
                 }

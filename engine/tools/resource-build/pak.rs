@@ -17,6 +17,65 @@ use std::collections::BTreeMap;
 type PakGroupBucket = (Vec<(PackagePath, AssetUid)>, Vec<PakV3Input>);
 pub type EncodedCookedEntry = (AssetUid, ResourceKind, Vec<u8>, Vec<AssetUid>);
 
+/// Validate the complete v8 release before draining any Cell. The hierarchy
+/// remains a separate sidecar and the caller publishes the boot index last.
+pub fn package_column_map(map: &mut crate::partition::BuiltMap) -> Result<Vec<PakV3Input>> {
+    use crate::cook::compress_fcook_bytes;
+    use falx_runtime::{
+        fileloader::world_format::{cell_codec::Purpose, columns::scene_registry},
+        foundation::{Error, ensure},
+    };
+    let entry = &map.entry;
+    let cells = entry.manifest.dependencies();
+    ensure(entry.purpose == Purpose::Release, "expected Release map")?;
+    ensure(
+        map.cells.len() == cells.len() && map.reuse.len() == cells.len(),
+        "export requires a full map",
+    )?;
+    let directory = compress_fcook_bytes(entry.encode_v8()?)?;
+    entry.decode_hierarchy_v8(&map.hierarchy)?;
+    let registry = scene_registry()?;
+    let mut dependencies = std::collections::BTreeSet::new();
+    for &uid in &cells {
+        let (raw, build) = map
+            .cells
+            .get(&uid)
+            .zip(map.reuse.get(&uid))
+            .ok_or_else(|| Error(format!("missing package Cell {uid}")))?;
+        let cell = entry.decode_cell_v8(uid, raw, &registry)?;
+        ensure(
+            build.hash == entry.hashes[&uid]
+                && cell
+                    .dependencies
+                    .iter()
+                    .map(|d| d.uid)
+                    .eq(build.resources.iter().copied()),
+            &format!("inconsistent package index for Cell {uid}"),
+        )?;
+        dependencies.extend(build.resources.iter().copied());
+    }
+    ensure(
+        dependencies == map.dependencies,
+        "incomplete map dependency closure",
+    )?;
+    let mut files = Vec::with_capacity(cells.len() + 1);
+    for (uid, raw) in std::mem::take(&mut map.cells) {
+        files.push(PakV3Input {
+            uid,
+            kind: ResourceKind::Cell,
+            payload: compress_fcook_bytes(raw)?,
+            dependencies: map.reuse[&uid].resources.clone(),
+        });
+    }
+    files.push(PakV3Input {
+        uid: crate::partition::world_manifest_uid_for_scene(entry.manifest.world_uid),
+        kind: ResourceKind::WorldManifest,
+        payload: directory,
+        dependencies: cells,
+    });
+    Ok(files)
+}
+
 /// Deterministic UID used when embedding the Web shader library inside a `.fpak` v3 bundle.
 pub fn web_shader_library_uid() -> AssetUid {
     AssetUid::deterministic("falx.runtime", "/engine/shaders/library")

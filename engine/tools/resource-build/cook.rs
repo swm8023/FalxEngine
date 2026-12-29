@@ -89,16 +89,6 @@ pub struct CacheIndexEntry {
     pub byte_len: u64,
 }
 
-impl CacheIndexEntry {
-    fn matches_payload(&self, bytes: &[u8]) -> bool {
-        // The byte-serving path can forward a graph directly into a package.
-        // Catch same-size damage there, before any runtime plan verification.
-        bytes.len() as u64 == self.byte_len
-            && (self.kind != ResourceKind::AnimationGraph
-                || hex_encode(&sha256(bytes)) == self.content_hash)
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CacheIndex {
     #[serde(default = "default_cache_index_version")]
@@ -128,6 +118,12 @@ impl CacheIndex {
 
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
         serde_json::to_vec_pretty(self).map_err(|e| Error(format!("serialize cache index: {e}")))
+    }
+}
+
+impl CacheIndexEntry {
+    pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        bytes.len() as u64 == self.byte_len && hex_encode(&sha256(bytes)) == self.content_hash
     }
 }
 
@@ -532,7 +528,7 @@ impl<'a> DiskCooker<'a> {
         if let Some(entry) = hit_entry
             && self.store.file_len(&cache_path).ok() == Some(entry.byte_len)
             && let Ok(bytes) = self.store.read_file(&cache_path)
-            && entry.matches_payload(&bytes)
+            && entry.matches_bytes(&bytes)
         {
             self.stats.cache_hits += 1;
             return Ok((record.kind, bytes, entry.content_hash));
@@ -796,7 +792,7 @@ impl<'a> LazyCooker<'a> {
             && entry.rule_hash == rule_hash
             && entry.cooker_version == COOKER_VERSION
             && let Some(cached_bytes) = self.files.get(&cache_key)
-            && entry.matches_payload(cached_bytes)
+            && entry.matches_bytes(cached_bytes)
         {
             self.stats.cache_hits += 1;
             return CookedAsset::decode(record.kind, cached_bytes);
@@ -886,16 +882,41 @@ pub fn resolve_bindings(
     registry: &AssetRegistry,
     read_behavior: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
-    use falx_runtime::{
-        fileloader::ecs_asset::Document,
-        gameplay::properties,
-        scene::components::{Behaviors, registry as components},
-    };
     let rows = match asset {
         CookedAsset::Scene(scene) => &mut scene.entities,
         CookedAsset::Cell(cell) => &mut cell.entities,
         CookedAsset::UiLayout(ui) => &mut ui.nodes,
         _ => return Ok(()),
+    };
+    resolve_rows(rows, registry, read_behavior)
+}
+
+/// Freeze the same rows used for model discovery and for encoding. The column
+/// filter preserves authored sibling keys when removing editor-only subtrees.
+pub fn resolve_map_source(
+    scene: &mut SceneToml,
+    purpose: falx_runtime::fileloader::world_format::cell_codec::Purpose,
+    columns: Option<&crate::partition::ColumnCook>,
+    registry: &AssetRegistry,
+    read_behavior: &dyn Fn(&str) -> Result<Vec<u8>>,
+) -> Result<()> {
+    if let Some(cook) = columns {
+        scene.0 = crate::partition::column_source(scene, purpose, &cook.registry)?;
+    } else if purpose != falx_runtime::fileloader::world_format::cell_codec::Purpose::Edit {
+        scene.0 = scene.for_play()?;
+    }
+    resolve_rows(&mut scene.entities, registry, read_behavior)
+}
+
+fn resolve_rows(
+    rows: &mut [falx_runtime::fileloader::ecs_asset::Record],
+    registry: &AssetRegistry,
+    read_behavior: &dyn Fn(&str) -> Result<Vec<u8>>,
+) -> Result<()> {
+    use falx_runtime::{
+        fileloader::ecs_asset::Document,
+        gameplay::properties,
+        scene::components::{Behaviors, registry as components},
     };
     let mut sources = BTreeMap::new();
     for row in rows.iter_mut() {

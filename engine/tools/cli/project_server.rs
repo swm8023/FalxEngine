@@ -57,6 +57,7 @@ struct ProjectState {
     manifest_owners: BTreeMap<AssetUid, AssetUid>,
     revision: String,
     versions: BTreeMap<AssetUid, String>,
+    texture_versions: BTreeMap<CookPlatform, BTreeMap<AssetUid, String>>,
     manifest: ProjectManifest,
     settings: RenderSettings,
     registry: AssetRegistry,
@@ -133,7 +134,7 @@ impl ProjectServer {
         let project_root = store.root().to_owned();
         let state = Self::load_state(&store, !read_only)?;
         let mut server = Self {
-            maps: map_cache::Cache::default(),
+            maps: map_cache::Cache::current(),
             workspace_root,
             project_root,
             store,
@@ -168,7 +169,7 @@ impl ProjectServer {
             .is_none_or(|r| r.kind != ResourceKind::Scene)
         {
             return Err(format!(
-                "project.toml entry_scene {} not found under assets/",
+                "project.toml entry_scene {} not found under assets/; incompatible map caches require source to rebuild",
                 manifest.entry_scene
             )
             .into());
@@ -190,7 +191,26 @@ impl ProjectServer {
         // Compute the version once per index update, never per client connection.
         let mut meta_hashes = HashMap::new();
         let mut versions = BTreeMap::new();
+        let mut texture_versions = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let texture_settings = TextureSettings::load(store)?;
         for rec in registry.records.values().filter(|r| !r.is_builtin) {
+            // A platform override or an inherited project default changes
+            // only references using that effective rule.
+            if rec.kind == ResourceKind::Texture
+                && let Some(path) = &rec.meta_file
+                && let Ok(bytes) = store.read_file(path)
+            {
+                let meta = AssetMeta::parse(path, &bytes)?;
+                for platform in [CookPlatform::Pc, CookPlatform::Web, CookPlatform::Android] {
+                    let rule = meta.rule_hash_with_settings(platform, &texture_settings);
+                    let version = sha256(&serde_json::to_vec(&(rec, rule))?);
+                    texture_versions
+                        .entry(platform)
+                        .or_default()
+                        .insert(rec.uid, hex_encode(&version));
+                }
+                meta_hashes.insert(path, Some(hex_encode(&sha256(&bytes)[..16])));
+            }
             let meta = rec.meta_file.as_ref().map(|path| {
                 meta_hashes
                     .entry(path)
@@ -227,6 +247,7 @@ impl ProjectServer {
             manifest_owners: ProjectState::map_owners(&registry),
             revision,
             versions,
+            texture_versions,
             manifest,
             settings,
             registry,
@@ -435,7 +456,10 @@ impl ProjectServer {
             return None;
         }
         let cache_rel = cooked_cache_rel_path(platform, uid);
-        if self.store.file_len(&cache_rel).ok() != Some(entry.byte_len) {
+        if self.store.file_len(&cache_rel).ok() != Some(entry.byte_len)
+            || (record.kind == ResourceKind::Scene
+                && hex_encode(&self.store.file_digest(&cache_rel).ok()?) != entry.content_hash)
+        {
             return None;
         }
         Some(self.project_root.join(cache_rel))
@@ -588,7 +612,7 @@ impl ProjectServer {
             return None;
         }
         let bytes = self.store.read_file(cache_rel).ok()?;
-        if bytes.len() as u64 != entry.byte_len {
+        if !entry.matches_bytes(&bytes) {
             return None;
         }
         Some(CookedBytes {
@@ -2868,10 +2892,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "falx-proj-srv-{name}-{}-{stamp}",
-            std::process::id()
-        ));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../build/verification/ecs-cell-layout")
+            .join(format!(
+                "falx-proj-srv-{name}-{}-{stamp}",
+                std::process::id()
+            ));
         fs::create_dir_all(&dir).unwrap();
         let proj = DirectoryProject::new(name);
         for (rel, bytes) in &proj.files {

@@ -13,7 +13,7 @@ use falx_runtime::{
 };
 use std::fs;
 
-struct Switch;
+struct Switch(&'static str);
 impl falx_runtime::gameplay::GameplayHost for Switch {
     fn on_start(
         &mut self,
@@ -21,7 +21,7 @@ impl falx_runtime::gameplay::GameplayHost for Switch {
     ) -> falx_runtime::foundation::Result<()> {
         ctx.instance
             .set("visits", falx_runtime::gameplay::GameplayValue::Int(1));
-        ctx.load_scene("second");
+        ctx.load_scene(self.0);
         Ok(())
     }
     fn on_stop(
@@ -50,6 +50,103 @@ fn serve(server: &ProjectServer, app: &mut Application, session: &mut MapSession
             .unwrap();
     }
     paths
+}
+
+#[test]
+fn save_validates_new_demand_while_a_replacement_is_in_flight() {
+    use falx_runtime::{
+        fileloader::world_format::WorldPartitionSettings, scene::components::DisplayName,
+    };
+    let dir = super::super::tests::create_temp_project("save-demand");
+    let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
+    let (map, path) = {
+        let state = server.state.read().unwrap();
+        let map = state.startup_scene();
+        (map, state.registry.get(map).unwrap().source_file.clone())
+    };
+    let mut doc = Source::<false>(Document::new("scene", map, "Two cells".into()));
+    doc.world_partition = Some(WorldPartitionSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    doc.next_id = 3;
+    doc.entities = vec![row(1, 1.), row(2, 500.)];
+    server
+        .store
+        .write_file_atomic(&path, &doc.to_toml_bytes().unwrap())
+        .unwrap();
+    assert_eq!(server.api_rescan().status, 200);
+    let mut edit = MapRequest {
+        project_id: crate::native_project::project_id(server.project_root()),
+        revision: server.state.read().unwrap().revision.clone(),
+        map,
+        platform: CookPlatform::Pc,
+        purpose: Purpose::Edit,
+        patches: vec![],
+    };
+    let mut session = MapSession::new(edit.clone(), None).unwrap();
+    let mut app = Application::default();
+    serve(&server, &mut app, &mut session);
+    let original = session.version(map).unwrap().to_owned();
+    for mut record in doc.entities.clone() {
+        let name = |r: &Record| {
+            BTreeMap::from([(
+                "falx.name".to_owned(),
+                Some(r.components["falx.name"].clone()),
+            )])
+        };
+        let before = Some(name(&record));
+        record.put(DisplayName {
+            value: format!("new{}", record.id),
+        });
+        edit.patches.push(Patch {
+            path: vec![record.id],
+            change: 1,
+            before,
+            after: Some(name(&record)),
+        });
+    }
+    let response = request(&server, "PUT", "/api/project/map", serde_json::json!(edit));
+    let reply: SaveReply = serde_json::from_slice(&response.body).unwrap();
+    let p = reply.published.as_ref().unwrap();
+    let a = p.cells[&1].unwrap();
+    let b = p.cells[&2].unwrap();
+    assert_ne!(a, b);
+    assert!(session.demand(a, ResourceKind::Cell).unwrap());
+    serve(&server, &mut app, &mut session);
+    session.publication(&reply, p).unwrap();
+    let entry = session.next_fetch().unwrap();
+    let bytes = request(&server, entry.method, &entry.path, entry.body).body;
+    session
+        .accept(&mut app, entry.ticket, &bytes, 640, 480)
+        .unwrap();
+    let replacement = session.next_fetch().unwrap();
+    assert!(replacement.path.ends_with(&a.to_string()));
+    assert!(session.demand(b, ResourceKind::Cell).unwrap());
+    let late = session.next_fetch().unwrap();
+    let old = request(&server, late.method, &late.path, late.body).body;
+    let bytes = request(
+        &server,
+        replacement.method,
+        &replacement.path,
+        replacement.body,
+    )
+    .body;
+    session
+        .accept(&mut app, replacement.ticket, &bytes, 640, 480)
+        .unwrap();
+    let current = session.version(map).unwrap().to_owned();
+    let reads = serve(&server, &mut app, &mut session);
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(current, original);
+    assert_eq!(reads, [format!("/api/project/map/{}/{b}", p.version)]);
+    assert_eq!(session.take_publication().unwrap().ticket, reply.ticket);
+    assert!(
+        session
+            .accept(&mut app, late.ticket, &old, 640, 480)
+            .is_err()
+    );
+    assert_eq!(session.version(map), Some(p.version.as_str()));
 }
 
 #[test]
@@ -270,7 +367,11 @@ fn map_session_two_plays_cancel_switch_and_stop() {
     };
     let config = PlayConfig {
         world_id: WORLD_PLAY,
-        scenes: BTreeMap::from([("second".into(), child), ("level".into(), level)]),
+        scenes: BTreeMap::from([
+            ("main".into(), map),
+            ("second".into(), child),
+            ("level".into(), level),
+        ]),
         ..Default::default()
     };
     let mut cancelled = MapSession::new(tx.play_request().unwrap(), Some(config.clone())).unwrap();
@@ -293,7 +394,9 @@ fn map_session_two_plays_cancel_switch_and_stop() {
             Some(edit.entry(map).unwrap().manifest.persistent_cell)
         );
         let mut play = MapSession::new(tx.play_request().unwrap(), Some(config.clone())).unwrap();
-        assert_eq!(serve(&server, &mut app, &mut play).len(), 3);
+        let start = serve(&server, &mut app, &mut play);
+        assert_eq!(start.len(), 3);
+        assert!(play.entry(level).is_none());
         assert_eq!(transform(&app, WORLD_PLAY), value);
         let version = play.version(map).unwrap().to_owned();
         assert_ne!(last.as_ref(), Some(&version));
@@ -317,7 +420,9 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         let requested=app.drain_lifecycle_actions().into_iter().any(|action|matches!(action,falx_runtime::residency::LifecycleAction::RequestLoad{uid:id,kind:ResourceKind::WorldManifest,..} if uid==id));
         assert!(requested);
         assert!(play.demand(uid, ResourceKind::WorldManifest).unwrap());
-        assert_eq!(serve(&server, &mut app, &mut play).len(), 3);
+        let external = serve(&server, &mut app, &mut play);
+        assert_eq!(external.len(), 3);
+        eprintln!("Play start={start:?} Level demand={external:?}");
         app.simulate(0.016).unwrap();
         let mounted = app.worlds[&WORLD_PLAY].resolve_instance_path(&[2, 1]);
         assert!(mounted.is_some());
@@ -354,7 +459,7 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         app.set_play_paused(false);
         app.play_session_mut()
             .unwrap()
-            .set_rust_host(Box::new(Switch));
+            .set_rust_host(Box::new(Switch("second")));
         app.simulate(0.016).unwrap();
         assert_eq!(
             app.play_session().unwrap().pending_scene_switch(),
@@ -368,8 +473,18 @@ fn map_session_two_plays_cancel_switch_and_stop() {
                 .is_err()
         );
         assert_eq!(app.worlds[&WORLD_PLAY].root_scene_uid(), map);
+        let alias = app.assets.manifest_for_scene(map).unwrap();
+        assert!(play.demand(alias, ResourceKind::WorldManifest).unwrap());
+        let old = play.next_fetch().unwrap();
+        let late = request(&server, old.method, &old.path, old.body);
+        assert_eq!(late.status, 200);
         play.require_map(child).unwrap();
-        assert_eq!(serve(&server, &mut app, &mut play).len(), 3);
+        let switch = serve(&server, &mut app, &mut play);
+        assert_eq!(switch.len(), 3);
+        assert!(
+            play.accept(&mut app, old.ticket, &late.body, 640, 480)
+                .is_err()
+        );
         assert!(app.assets.manifest_for_scene(child).is_some());
         assert_eq!(app.worlds[&WORLD_PLAY].root_scene_uid(), child);
         let game_state = &app.play_session().unwrap().instance;
@@ -382,6 +497,16 @@ fn map_session_two_plays_cancel_switch_and_stop() {
             Some(&falx_runtime::gameplay::GameplayValue::Bool(true))
         );
         app.set_play_paused(false);
+        app.play_session_mut()
+            .unwrap()
+            .set_rust_host(Box::new(Switch("main")));
+        app.simulate(0.016).unwrap();
+        play.sync_play_world(&app);
+        assert_eq!(app.worlds[&WORLD_PLAY].root_scene_uid(), map);
+        assert_eq!(transform(&app, WORLD_PLAY), value);
+        assert_eq!(play.version(map), last.as_deref());
+        assert!(play.next_fetch().is_none());
+        eprintln!("switch={switch:?} return to snapshot={last:?} network reads=0");
         play.stop(&mut app);
         assert!(app.assets.manifest_for_scene(child).is_none());
         assert!(!app.worlds.contains_key(&WORLD_PLAY));
@@ -425,7 +550,7 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         runtime
             .play_session_mut()
             .unwrap()
-            .set_rust_host(Box::new(Switch));
+            .set_rust_host(Box::new(Switch("second")));
         runtime.simulate(0.016).unwrap();
         let mut ids = runtime.worlds[&WORLD_PLAY]
             .source_id_to_entity
@@ -485,6 +610,21 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         edit.accept(&mut app, stale.ticket, &old_bytes, 640, 480)
             .is_err()
     );
+    assert!(tx.dirty() && edit.take_publication().is_none());
+    edit.publication(&reply, reply.published.as_ref().unwrap())
+        .unwrap();
+    let directory = edit.next_fetch().unwrap();
+    let response = request(&server, directory.method, &directory.path, directory.body);
+    edit.accept(&mut app, directory.ticket, &response.body, 640, 480)
+        .unwrap();
+    let replacement = edit.next_fetch().unwrap();
+    let cell = edit.entry(map).unwrap().manifest.persistent_cell;
+    let old_cell = fetch(&server, &formal, cell);
+    assert!(
+        edit.accept(&mut app, replacement.ticket, &old_cell, 640, 480)
+            .is_err()
+    );
+    assert_eq!(edit.version(map), formal["version"].as_str());
     assert!(tx.dirty() && edit.take_publication().is_none());
     edit.publication(&reply, reply.published.as_ref().unwrap())
         .unwrap();

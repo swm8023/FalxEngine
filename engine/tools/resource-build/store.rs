@@ -61,6 +61,21 @@ impl DiskWorkspaceStore {
         &self.root
     }
 
+    /// Verify a cached file without allocating its full contents.
+    pub fn file_digest(&self, rel_path: &str) -> Result<[u8; 32]> {
+        let mut file = fs::File::open(self.resolve_existing(rel_path)?)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0_u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize())
+    }
+
     fn resolve_existing(&self, rel_path: &str) -> Result<PathBuf> {
         validate_path(rel_path)?;
         let candidate = self.root.join(rel_path);
@@ -185,19 +200,7 @@ impl WorkspaceStore for DiskWorkspaceStore {
     }
 
     fn file_hash_prefix(&self, rel_path: &str) -> Result<String> {
-        let path = self.resolve_existing(rel_path)?;
-        let mut file = fs::File::open(path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0_u8; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let digest = hasher.finalize();
-        Ok(hex_encode(&digest[..16]))
+        Ok(hex_encode(&self.file_digest(rel_path)?[..16]))
     }
 }
 

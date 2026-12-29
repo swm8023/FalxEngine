@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile, readdir, utimes } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { precompressWeb } from "./precompress-web.mjs";
@@ -15,16 +16,53 @@ test("project bootstrap negotiates compression and keeps external edits and resc
   const project = join(root, "project"), web = join(root, "web");
   await mkdir(web);
   await cp("examples/small-scene", project, { recursive: true, filter: p => basename(p) !== ".falx" });
+  const script = Buffer.from("export const ready = true;\n" + "// editor runtime\n".repeat(512));
+  await writeFile(join(web, "engine.js"), script);
+  await precompressWeb(web, join(root, "cache"));
   const server = await start(buildCli(), [
     "serve", "--directory", web, "--project", project, "--host", "127.0.0.1", "--port", "0", "--read-only",
   ]);
   try {
+    for (const [coding, suffix] of [["br", ".br"], ["gzip", ".gz"], ["identity", ""]]) {
+      const res = await fetch(server.base + "/engine.js", { headers: { "Accept-Encoding": coding } });
+      const stored = await readFile(join(web, "engine.js" + suffix));
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("cache-control"), "no-store");
+      assert.match(res.headers.get("vary"), /Accept-Encoding/i);
+      assert.equal(res.headers.get("content-encoding"), suffix ? coding : null);
+      assert.equal(Number(res.headers.get("content-length")), stored.length);
+      assert.deepEqual(Buffer.from(await res.arrayBuffer()), script);
+      t.diagnostic("GET /engine.js " + coding + " no-store " + stored.length + " bytes");
+    }
     const request = (accept, rescan = false) => fetch(server.base + "/api/project/" + (rescan ? "rescan" : "bootstrap"), {
       method: rescan ? "POST" : "GET", headers: { "Accept-Encoding": accept, Origin: server.base },
     });
     const plain = await (await request("identity")).text();
     const info = JSON.parse(plain);
     for (const key of ["files", "registry", "file_hashes"]) assert.ok(!(key in info));
+    const openMap = async () => {
+      const res = await fetch(server.base + "/api/project/map", {
+        method: "POST", headers: { Origin: server.base, "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id: info.project_id, revision: info.revision,
+          map: info.entry_scene, platform: "web", purpose: "play" }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("cache-control"), "no-store");
+      return res.json();
+    };
+    const cold = await openMap();
+    assert.equal(cold.hit, false);
+    const warm = await openMap();
+    assert.equal(warm.hit, true);
+    assert.equal(cold.version, warm.version);
+    const url = "/api/project/map/" + warm.version + "/" + warm.entry;
+    const entry = await fetch(server.base + url, { headers: { "Accept-Encoding": "br, gzip" } });
+    assert.equal(entry.status, 200);
+    assert.equal(entry.headers.get("cache-control"), "no-store");
+    assert.equal(entry.headers.get("content-encoding"), null);
+    const wire = Buffer.from(await entry.arrayBuffer());
+    assert.equal(entry.headers.get("etag"), '"' + createHash("sha256").update(wire).digest("hex") + '"');
+    t.diagnostic("read-only GET " + url + " no-store bytes=" + wire.length);
     const rootDoc = async accept => {
       const res = await fetch(server.base + "/api/project/document?root=1", {
         headers: { "Accept-Encoding": accept },
@@ -82,6 +120,7 @@ test("project bootstrap negotiates compression and keeps external edits and resc
     const binary = await fetch(server.base + "/.falx/cache/web/" + uid + ".fcook", { headers });
     assert.equal(binary.status, 200);
     assert.equal(binary.headers.get("content-encoding"), null);
+    assert.equal(binary.headers.get("cache-control"), "no-store");
     await binary.arrayBuffer();
   } finally {
     server.process.kill();
@@ -127,7 +166,7 @@ for (const [example, scene, id, translation, scale] of [
   ["small-scene", "main", 7, [0, 0.5, 0], [1, 1, 1]],
   ["world-streaming-demo", "world", 9, [18, 4, -18], [3, 3, 3]],
 ]) {
-  test(example + " isolates Play, retries a lost save reply and reopens v7 files", async t => {
+  test(example + " isolates Play, retries a lost save reply and reopens published files", async t => {
     await mkdir(verification, { recursive: true });
     const root = await mkdtemp(join(verification, "map-"));
     t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
@@ -148,18 +187,24 @@ for (const [example, scene, id, translation, scale] of [
         });
         const text = await res.text();
         assert.equal(res.status, expected, text);
+        assert.equal(res.headers.get("cache-control"), "no-store");
         if (expected === 200) return JSON.parse(text);
       };
       const object = async (receipt, uid) => {
         const url = server.base + "/api/project/map/" + receipt.version + "/" + uid;
-        const res = await fetch(url);
+        const res = await fetch(url, { headers: { "Accept-Encoding": "br, gzip" } });
         assert.equal(res.status, 200);
         assert.equal(res.headers.get("cache-control"), "no-store");
+        assert.equal(res.headers.get("content-encoding"), null);
         const bytes = Buffer.from(await res.arrayBuffer());
         assert.ok(bytes.length > 16);
         const etag = res.headers.get("etag");
-        assert.ok(etag);
-        assert.equal((await fetch(url, { headers: { "If-None-Match": etag } })).status, 304);
+        assert.equal(etag, '"' + createHash("sha256").update(bytes).digest("hex") + '"');
+        const cached = await fetch(url, { headers: { "If-None-Match": etag } });
+        assert.equal(cached.status, 304);
+        assert.equal(cached.headers.get("cache-control"), "no-store");
+        assert.equal(cached.headers.get("etag"), etag);
+        t.diagnostic("GET " + new URL(url).pathname + " 200/304 no-store bytes=" + bytes.length);
         return bytes;
       };
       const cold = await request(base);

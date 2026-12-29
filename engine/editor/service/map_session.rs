@@ -47,14 +47,14 @@ struct PublishedFiles {
     reply: SaveReply,
     entry: Arc<MapEntry>,
     required: Vec<AssetUid>,
-    received: Vec<DecodedCell>,
+    received: BTreeMap<AssetUid, DecodedCell>,
 }
 enum Read {
     Replacement(Box<PublishedFiles>, AssetUid),
     Cook,
     Publication(SaveReply),
-    Entry(String, String),
-    Persistent(Directory),
+    Entry(Receipt),
+    Persistent(Directory, u32, u32),
     Cell(AssetUid),
 }
 struct Pending {
@@ -179,12 +179,24 @@ impl MapSession {
     }
     pub fn publication(&mut self, reply: &SaveReply, p: &Publication) -> Result<()> {
         ensure(
-            self.config.is_none()
+            !self.closed
+                && self.config.is_none()
+                && self.publication.is_none()
+                && reply.build_error.is_none()
+                && !reply.revision.is_empty()
+                && reply.published.as_ref().is_some_and(|published| {
+                    published.version == p.version
+                        && published.entry == p.entry
+                        && published.entry_hash == p.entry_hash
+                        && published.cells == p.cells
+                })
                 && reply.map == self.base.map
                 && reply.project_id == self.base.project_id
                 && p.entry == falx_build::partition::world_manifest_uid_for_scene(reply.map)
                 && p.version.len() == 64
                 && p.version.bytes().all(|b| b.is_ascii_hexdigit())
+                && p.entry_hash.len() == 64
+                && p.entry_hash.bytes().all(|b| b.is_ascii_hexdigit())
                 && !self
                     .pending
                     .values()
@@ -206,6 +218,35 @@ impl MapSession {
     ) -> Result<()> {
         let p = stage.reply.published.as_ref().unwrap();
         let map = stage.reply.map;
+        // A demand may arrive (or finish) while replacements are in flight.
+        // Recheck before committing, without reading other cold cells.
+        if stage.required.is_empty() {
+            let old = self
+                .directories
+                .get(&map)
+                .ok_or_else(|| error("missing edited map"))?;
+            let pending: BTreeSet<_> = self
+                .pending
+                .values()
+                .filter_map(|r| match r.read {
+                    Read::Cell(uid) if r.map == map => Some(uid),
+                    _ => None,
+                })
+                .collect();
+            for (&uid, hash) in &stage.entry.hashes {
+                if uid == stage.entry.hierarchy_uid || stage.received.contains_key(&uid) {
+                    continue;
+                }
+                let resident = app.assets.is_resident(ResourceKind::Cell, uid);
+                let persistent = uid == stage.entry.manifest.persistent_cell;
+                if (persistent && !resident)
+                    || (old.entry.hashes.get(&uid) != Some(hash)
+                        && (resident || pending.contains(&uid)))
+                {
+                    stage.required.push(uid);
+                }
+            }
+        }
         if let Some(uid) = stage.required.pop() {
             let path = format!("/api/project/map/{}/{uid}", p.version);
             self.enqueue(map, Read::Replacement(stage, uid), path, Value::Null);
@@ -225,7 +266,7 @@ impl MapSession {
         };
         app.dispatch(ReplaceDirectory(entry.clone()))?;
         app.install_streamed_asset(p.entry, CookedAsset::Map(entry.clone()));
-        for cell in received {
+        for cell in received.into_values() {
             self.install(app, cell.uid, cell, &entry);
         }
         self.pending.retain(|_, r| {
@@ -307,7 +348,13 @@ impl MapSession {
                         let wire = falx_build::partition::world_manifest_uid_for_scene(map);
                         self.enqueue(
                             map,
-                            Read::Entry(version.clone(), dir.entry_hash.clone()),
+                            Read::Entry(Receipt {
+                                next_id: self.next_id,
+                                next_order: self.next_order,
+                                entry: wire,
+                                version: version.clone(),
+                                entry_hash: dir.entry_hash.clone(),
+                            }),
                             format!("/api/project/map/{version}/{wire}"),
                             Value::Null,
                         );
@@ -406,64 +453,42 @@ impl MapSession {
                         }),
                     "wrong published Map",
                 )?;
-                let old = self
-                    .directories
-                    .get(&map)
-                    .ok_or_else(|| error("missing edited map"))?;
-                // A changed resident file must not be read against the new
-                // directory until its digest is verified. Leave cold files cold.
-                let mut required = Vec::new();
-                for (&uid, hash) in &entry.hashes {
-                    if uid != entry.hierarchy_uid
-                        && (old.entry.hashes.get(&uid) != Some(hash)
-                            || !app.assets.is_resident(ResourceKind::Cell, uid))
-                        && (uid == entry.manifest.persistent_cell
-                            || app.assets.is_resident(ResourceKind::Cell, uid)
-                            || self
-                                .pending
-                                .values()
-                                .any(|r| r.map == map && matches!(r.read,Read::Cell(c) if c==uid)))
-                    {
-                        required.push(uid);
-                    }
-                }
                 self.advance_publication(
                     app,
                     Box::new(PublishedFiles {
                         reply,
                         entry,
-                        required,
-                        received: Vec::new(),
+                        required: Vec::new(),
+                        received: BTreeMap::new(),
                     }),
                 )?;
             }
             Read::Replacement(mut stage, uid) => {
                 let file = stage.entry.decode_cell(uid, bytes)?;
-                stage.received.push(file);
+                stage.received.insert(uid, file);
                 self.advance_publication(app, stage)?;
             }
             Read::Cook => {
-                let Receipt {
-                    next_id,
-                    next_order,
-                    version,
-                    entry,
-                    entry_hash,
-                } = serde_json::from_slice(bytes).map_err(error)?;
+                let receipt: Receipt = serde_json::from_slice(bytes).map_err(error)?;
                 ensure(
-                    version.len() == 64
-                        && version.bytes().all(|b| b.is_ascii_hexdigit())
-                        && entry == falx_build::partition::world_manifest_uid_for_scene(map),
+                    receipt.version.len() == 64
+                        && receipt.version.bytes().all(|b| b.is_ascii_hexdigit())
+                        && receipt.entry_hash.len() == 64
+                        && receipt.entry_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                        && receipt.entry
+                            == falx_build::partition::world_manifest_uid_for_scene(map),
                     "invalid Map receipt",
                 )?;
-                if map == self.base.map {
-                    self.next_id = self.next_id.max(next_id);
-                    self.next_order = self.next_order.max(next_order);
-                }
-                let path = format!("/api/project/map/{version}/{entry}");
-                self.enqueue(map, Read::Entry(version, entry_hash), path, Value::Null);
+                let path = format!("/api/project/map/{}/{}", receipt.version, receipt.entry);
+                self.enqueue(map, Read::Entry(receipt), path, Value::Null);
             }
-            Read::Entry(version, entry_hash) => {
+            Read::Entry(Receipt {
+                version,
+                entry_hash,
+                next_id,
+                next_order,
+                ..
+            }) => {
                 let entry = verified_entry(bytes, &entry_hash)?;
                 ensure(
                     entry.purpose == self.base.purpose
@@ -477,16 +502,20 @@ impl MapSession {
                 );
                 self.enqueue(
                     map,
-                    Read::Persistent(Directory {
-                        version,
-                        entry,
-                        entry_hash,
-                    }),
+                    Read::Persistent(
+                        Directory {
+                            version,
+                            entry,
+                            entry_hash,
+                        },
+                        next_id,
+                        next_order,
+                    ),
                     path,
                     Value::Null,
                 );
             }
-            Read::Persistent(dir) => {
+            Read::Persistent(dir, next_id, next_order) => {
                 let cell = dir
                     .entry
                     .decode_cell(dir.entry.manifest.persistent_cell, bytes)?;
@@ -525,6 +554,12 @@ impl MapSession {
                         .insert(self.alias(desc.cell_uid), (map, desc.cell_uid));
                 }
                 self.instance = app.worlds.get(&id).map(|w| w.instance_id);
+                // The receipt is provisional until the directory and resident
+                // file have both been verified and the root has mounted.
+                if map == self.base.map {
+                    self.next_id = self.next_id.max(next_id);
+                    self.next_order = self.next_order.max(next_order);
+                }
                 self.directories.insert(map, dir);
             }
             Read::Cell(uid) => {
@@ -572,6 +607,7 @@ impl MapSession {
         }
         self.sync_play_world(app);
         self.closed = true;
+        self.publication = None;
         self.pending.clear();
         self.queue.clear();
         if self.config.is_some()
@@ -642,5 +678,80 @@ impl WorldCommand for MountRoot {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use falx_build::meta::CookPlatform;
+
+    fn edit() -> MapSession {
+        MapSession::new(
+            MapRequest {
+                project_id: "edit".into(),
+                revision: "first".into(),
+                map: AssetUid::generate(13, 1),
+                platform: CookPlatform::Pc,
+                purpose: Purpose::Edit,
+                patches: vec![],
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rejected_entry_cannot_advance_the_editor_id_or_order() {
+        let mut edit = edit();
+        let mut app = Application::default();
+        let cook = edit.next_fetch().unwrap();
+        let receipt = json!({
+            "next_id": 900, "next_order": 400, "version": "a".repeat(64),
+            "entry": falx_build::partition::world_manifest_uid_for_scene(edit.base.map),
+            "entry_hash": "b".repeat(64)
+        });
+        edit.accept(
+            &mut app,
+            cook.ticket,
+            &serde_json::to_vec(&receipt).unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        let read = edit.next_fetch().unwrap();
+        assert!(
+            edit.accept(&mut app, read.ticket, b"damaged", 1, 1)
+                .is_err()
+        );
+        assert!(edit.allocate_id().is_err());
+        assert_eq!(edit.allocate_order().unwrap(), 0);
+        edit.require_map(edit.base.map).unwrap();
+        assert!(edit.next_fetch().is_some());
+    }
+
+    #[test]
+    fn stopped_session_rejects_late_save_publication() {
+        let mut edit = edit();
+        let map = edit.base.map;
+        let reply = SaveReply {
+            project_id: edit.base.project_id.clone(),
+            map,
+            revision: "second".into(),
+            ticket: "c".repeat(64),
+            published: Some(Publication {
+                entry: falx_build::partition::world_manifest_uid_for_scene(map),
+                version: "a".repeat(64),
+                entry_hash: "b".repeat(64),
+                cells: BTreeMap::new(),
+            }),
+            build_error: None,
+        };
+        edit.stop(&mut Application::default());
+        assert!(
+            edit.publication(&reply, reply.published.as_ref().unwrap())
+                .is_err()
+        );
+        assert!(edit.next_fetch().is_none());
     }
 }
