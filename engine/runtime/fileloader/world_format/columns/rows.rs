@@ -104,20 +104,31 @@ impl Column<'_> {
     }
 
     pub fn read_fixed<T: ComponentFields + FixedRow>(&self) -> Result<Vec<T>> {
+        self.read_fixed_into::<T, T>()
+    }
+
+    /// Decode directly into the final column, including when field and ECS
+    /// types differ. A failed read drops the already initialized prefix.
+    pub(in crate::fileloader::world_format) fn read_fixed_into<
+        T: ComponentFields + FixedRow,
+        U: From<T>,
+    >(
+        &self,
+    ) -> Result<Vec<U>> {
         ensure(self.key == T::Component::KEY, "wrong fixed component type")?;
         ensure(
             T::WIDTH != 0 && self.data.len().is_multiple_of(T::WIDTH),
             "invalid fixed column length",
         )?;
-        self.data
-            .chunks_exact(T::WIDTH)
-            .map(|row| {
-                let mut input = Reader::new(row);
-                let value = T::read(&mut input)?;
-                input.done()?;
-                Ok(value)
-            })
-            .collect()
+        let rows = self.data.chunks_exact(T::WIDTH);
+        let mut values = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut input = Reader::new(row);
+            let value = T::read(&mut input)?;
+            input.done()?;
+            values.push(U::from(value));
+        }
+        Ok(values)
     }
 }
 

@@ -56,7 +56,9 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut persistent = true;
     let mut column = None;
     let mut fixed_column = false;
+    let mut column_check = None;
     let columns = quote!(falx_runtime::fileloader::world_format::columns);
+    let adapter = quote!(falx_runtime::fileloader::world_format::column_install::ColumnAdapter);
     let mut comp_label: Option<LitStr> = None;
     let mut comp_category: Option<LitStr> = None;
     let mut comp_icon: Option<LitStr> = None;
@@ -75,16 +77,28 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 addable = true
             } else if m.path.is_ident("transient") {
                 persistent = false
-            } else if m.path.is_ident("column") {
+            } else if m.path.is_ident("column") || m.path.is_ident("column_with") {
                 if column.is_some() {
                     return Err(m.error("duplicate column declaration"));
                 }
-                column = Some(if m.input.peek(syn::Token![=]) {
+                column = Some(if m.path.is_ident("column_with") {
+                    let expr = m.value()?.parse::<Expr>()?;
+                    quote!(const COLUMN_ADAPTER: Option<#adapter> = Some(#expr);)
+                } else if m.input.peek(syn::Token![=]) {
                     let schema = m.value()?.parse::<Expr>()?;
-                    quote!(#schema)
+                    quote!(const COLUMN: Option<#columns::ColumnSchema> = Some(#schema);)
                 } else {
+                    if m.input.peek(syn::token::Paren) {
+                        m.parse_nested_meta(|arg| {
+                            if !arg.path.is_ident("check") || column_check.is_some() {
+                                return Err(arg.error("expected check = predicate"));
+                            }
+                            column_check = Some(arg.value()?.parse::<syn::Path>()?);
+                            Ok(())
+                        })?;
+                    }
                     fixed_column = true;
-                    quote!(#columns::ColumnSchema::new(#columns::Encoding::fixed::<#name>()))
+                    quote!(const COLUMN_ADAPTER: Option<#adapter> = Some(#adapter::fixed::<#name>());)
                 });
             } else if m.path.is_ident("label") {
                 comp_label = Some(m.value()?.parse::<LitStr>()?);
@@ -98,7 +112,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 comp_order = m.value()?.parse::<LitInt>()?.base10_parse()?;
             } else {
                 return Err(m.error(
-                    "expected key, component, version, transient, column, addable, label, category, icon, description or order",
+                    "expected key, component, version, transient, column, column_with, addable, label, category, icon, description or order",
                 ));
             }
             Ok(())
@@ -312,17 +326,23 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     }
 
-    let schema = column.map(|expr| {
-        quote! {
-            const COLUMN: Option<#columns::ColumnSchema> = Some(#expr);
-        }
-    });
     // Only declared portable fields contribute bytes. The Rust struct may have
     // different padding, field order and transient members on different targets.
     let fixed = fixed_column.then(|| {
         let fields: Vec<_> = stored.iter().map(|(field, _)| field).collect();
         let types: Vec<_> = stored.iter().map(|(_, ty)| ty).collect();
         let row = quote!(#columns::FixedRow);
+        let validate = if let Some(check) = column_check {
+            quote! {
+                let value = <Self as #row>::read(input)?;
+                falx_runtime::foundation::ensure(#check(&value), concat!("invalid ", #key))
+            }
+        } else {
+            quote! {
+                #(<#types as #row>::validate_fields(input)?;)*
+                Ok(())
+            }
+        };
         quote! {
             impl #row for #name {
                 const WIDTH: usize = 0 #(+ <#types as #row>::WIDTH)*;
@@ -336,8 +356,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     })
                 }
                 fn validate_fields(input: &mut falx_runtime::foundation::binary::Reader<'_>) -> falx_runtime::foundation::Result<()> {
-                    #(<#types as #row>::validate_fields(input)?;)*
-                    Ok(())
+                    #validate
                 }
             }
         }
@@ -365,7 +384,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             const VERSION: u32 = #version;
             const ADDABLE: bool = #addable;
             const PERSISTENT: bool = #persistent;
-            #schema
+            #column
             const META: falx_runtime::fileloader::ecs_asset::ComponentMeta = falx_runtime::fileloader::ecs_asset::ComponentMeta {
                 label: #meta_label,
                 category: #meta_category,

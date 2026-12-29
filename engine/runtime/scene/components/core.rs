@@ -9,6 +9,10 @@ use crate::fileloader::{
     },
     ecs_asset::FalxComponent,
     uid::AssetUid,
+    world_format::{
+        column_install::{ColumnAdapter, PreparedColumn, source_values},
+        columns::{ColumnSchema, Encoding, pack_variable, variable_rows},
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -35,10 +39,30 @@ pub struct Binding {
 }
 
 #[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(component = crate::scene::Name, key = "falx.name")]
+#[falx(component = crate::scene::Name, key = "falx.name", column_with = NAME_COLUMN)]
 pub struct DisplayName {
     pub value: String,
 }
+
+fn name_text(row: &[u8]) -> crate::foundation::Result<&str> {
+    std::str::from_utf8(row).map_err(|_| crate::foundation::Error("invalid UTF-8 name".into()))
+}
+
+const NAME_COLUMN: ColumnAdapter = ColumnAdapter {
+    schema: ColumnSchema::new(Encoding::Variable(|row, _| name_text(row).map(|_| ()))),
+    encode: |rows| {
+        let names = source_values::<DisplayName>(rows)?;
+        let text: Vec<_> = names.iter().map(|name| name.value.as_bytes()).collect();
+        pack_variable(&text)
+    },
+    prepare: |column, count| {
+        let mut names = Vec::with_capacity(count);
+        for row in variable_rows(&column.data, count)? {
+            names.push(crate::scene::Name(name_text(row)?.to_owned()));
+        }
+        Ok(PreparedColumn::values(names))
+    },
+};
 
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(key = "falx.hierarchy")]
@@ -54,6 +78,7 @@ pub struct Hierarchy {
 #[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(
     key = "falx.transform",
+    column(check = Pose::valid),
     label = "Transform",
     category = "核心",
     icon = "move",

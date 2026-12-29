@@ -45,6 +45,69 @@ fn scene_and_ui_roundtrip() {
     );
     assert_eq!(layout.to_cooked().unwrap().nodes.len(), 1);
 }
+
+#[test]
+fn edited_scene_fields_cook_to_registered_pose_and_name_columns() {
+    use falx_runtime::{
+        ecs::EcsWorld,
+        fileloader::{
+            ecs_asset::FalxComponent,
+            uid::AssetUid,
+            world_format::{
+                CellId,
+                column_install::PreparedCell,
+                columns::{Batch, CellColumns},
+            },
+        },
+        scene::{Name, Pose, components::registry},
+    };
+
+    let mut scene = SceneToml::parse("before.scene.toml", SCENE.as_bytes()).unwrap();
+    let root = &mut scene.entities[0];
+    let pose = Pose {
+        translation: [12., 0., -2.],
+        rotation: [0., 0.75, 0.],
+        ..Default::default()
+    };
+    root.put(pose);
+    root.put(Name("入口".into()));
+    let saved = scene.to_toml_bytes().unwrap();
+    let reopened = SceneToml::parse("after.scene.toml", &saved).unwrap();
+    let cooked = reopened.to_cooked().unwrap();
+    let rows: Vec<_> = cooked.entities.iter().collect();
+    assert_eq!(rows.len(), 1); // The editor-only child is excluded by the existing Cook.
+    assert_eq!(rows[0].require::<Pose>().unwrap(), pose);
+    assert_eq!(rows[0].require::<Name>().unwrap().0, "入口");
+
+    let reg = registry();
+    let batch = Batch {
+        ids: rows.iter().map(|row| row.id).collect(),
+        columns: [Pose::KEY, Name::KEY]
+            .map(|key| reg.get(key).unwrap().encode_column(&rows).unwrap())
+            .into(),
+    };
+    let file = CellColumns {
+        owner: reopened.uid,
+        uid: AssetUid::deterministic("test", "edited"),
+        cell_id: CellId::PERSISTENT,
+        local_offset: Pose::default(),
+        name: reopened.name.clone(),
+        dependencies: vec![],
+        shared: vec![],
+        batches: vec![batch],
+    };
+    let bytes = file.encode(reg).unwrap();
+    let prepared = PreparedCell::decode("edited", &bytes, reg).unwrap();
+    let mut world = EcsWorld::new();
+    let mut installed = prepared.install(&mut world).unwrap();
+    let entity = installed.entity(7).unwrap();
+    assert_eq!(world.get::<Pose>(entity), Some(&pose));
+    assert_eq!(world.get::<Name>(entity).unwrap().0, "入口");
+    assert!(installed.entity(8).is_none());
+    installed.unload(&mut world).unwrap();
+    assert!(world.get_entity(entity).is_err());
+}
+
 #[test]
 fn reject_obsolete_and_invalid() {
     let mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49";

@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashSet};
 pub const WORLD_MANIFEST_MAGIC: &[u8; 8] = b"FLXWLD01";
 pub const CELL_ASSET_MAGIC: &[u8; 8] = b"FLXCEL01";
 pub mod cell_codec;
+pub mod column_install;
 pub mod columns;
 
 pub const MAX_WORLD_CELLS: usize = 65_536;

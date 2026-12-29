@@ -7,7 +7,7 @@
 use crate::ecs::{Component, EcsWorld, Entity};
 use crate::fileloader::{
     uid::AssetUid,
-    world_format::{WorldPartitionSettings, columns::ColumnSchema},
+    world_format::{WorldPartitionSettings, column_install::ColumnAdapter, columns::ColumnSchema},
 };
 pub use crate::foundation::property_meta::{ComponentMeta, FieldHint, PropertyUiMeta};
 use crate::foundation::{Error, Result, ensure};
@@ -25,9 +25,13 @@ pub trait FalxComponent: Component {
     const VERSION: u32;
     const ADDABLE: bool;
     const PERSISTENT: bool;
-    /// Opt in with `#[falx(column)]` for packed numbers or `column = SCHEMA`
-    /// for a component-specific wire layout. The key and version cover its tables too.
-    const COLUMN: Option<ColumnSchema> = None;
+    /// `column` derives the packed numeric adapter. Use `column_with = ADAPTER`
+    /// for a component-specific conversion, or `column = SCHEMA` for wire only.
+    const COLUMN_ADAPTER: Option<ColumnAdapter> = None;
+    const COLUMN: Option<ColumnSchema> = match Self::COLUMN_ADAPTER {
+        Some(adapter) => Some(adapter.schema),
+        None => None,
+    };
     const META: ComponentMeta = ComponentMeta::EMPTY;
     const HINTS: &'static [FieldHint] = &[];
     const FIELDS: &'static [(&'static str, &'static str)];
@@ -241,6 +245,8 @@ pub struct Descriptor {
     pub component_type: std::any::TypeId,
     #[serde(skip)]
     pub column: Option<ColumnSchema>,
+    #[serde(skip)]
+    pub column_adapter: Option<ColumnAdapter>,
     pub key: &'static str,
     pub version: u32,
     pub addable: bool,
@@ -291,6 +297,7 @@ impl Registry {
             Descriptor {
                 component_type: std::any::TypeId::of::<T>(),
                 column: T::COLUMN,
+                column_adapter: T::COLUMN_ADAPTER,
                 key: T::KEY,
                 version: T::VERSION,
                 addable: T::ADDABLE,
