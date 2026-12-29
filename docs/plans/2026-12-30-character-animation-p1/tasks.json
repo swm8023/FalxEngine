@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "slug": "character-animation-p1",
+  "goal": "自研动画图编译与 ECS 角色运行时，打通 P1 资产、编辑、动作、事件、运动和渲染。",
+  "source": "docs/plans/2026-12-30-character-animation-p1/brief.md",
+  "isolation": "shared-workspace",
+  "integrationBranch": "main",
+  "tasks": [
+    {
+      "id": "T01",
+      "title": "导入、重导入与图 Cook",
+      "file": "T01.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/resource-build"
+      ],
+      "acceptance": [
+        "独立源能出 Clip，三种插值、索引与路径可往返，歧义不静默复用，.animgraph.json 能编译导出。"
+      ],
+      "verify": "cargo test --release --locked -p falx-build"
+    },
+    {
+      "id": "T02",
+      "title": "骨架绑定、混合与基础 IK",
+      "file": "T02.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/pose.rs",
+        "engine/runtime/animation/pose"
+      ],
+      "acceptance": [
+        "与 Rig::sample 数值对照，重排和重名、等长错绑、遮罩和 IK 退化均有测试。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime animation::pose"
+    },
+    {
+      "id": "T03",
+      "title": "图编译器与移动状态机",
+      "file": "T03.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/graph.rs",
+        "engine/runtime/animation/graph"
+      ],
+      "acceptance": [
+        "图可编译及反序列化，可驱动 Idle/走跑/跳落，非法引用、同步、过渡、类型、边界有单测。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime animation::graph"
+    },
+    {
+      "id": "T04",
+      "title": "动作、区间和时间事件",
+      "file": "T04.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/timeline.rs",
+        "engine/runtime/animation/timeline"
+      ],
+      "acceptance": [
+        "令牌失效、持续窗口、阻塞、打断与多循环顺序有单测，正确返回运动区间。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime animation::timeline"
+    },
+    {
+      "id": "T05",
+      "title": "蒙皮历史与动态包围盒",
+      "file": "T05.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/render",
+        "engine/runtime/scene/extract.rs",
+        "engine/runtime/scene/extract"
+      ],
+      "acceptance": [
+        "失败帧不污染上一帧，重复视图安全，动态姿态不被静态盒误剔除，有回归。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime skinning"
+    },
+    {
+      "id": "T06",
+      "title": "动画工作台前端",
+      "file": "T06.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/editor/ui/src",
+        "engine/tools/animation-workbench.test.mjs"
+      ],
+      "acceptance": [
+        "工作台可发现，能制作、保存、回读、预览图和查看 Play；TS 类型检查通过。"
+      ],
+      "verify": "npm run editor:typecheck"
+    },
+    {
+      "id": "T07",
+      "title": "双编辑器编译预览与服务",
+      "file": "T07.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/editor/web",
+        "engine/editor/service",
+        "engine/editor/asset_ops.rs",
+        "engine/editor/lib.rs",
+        "engine/launchers/editor-win",
+        "engine/tools/cli/project_server.rs",
+        "engine/tools/cli/project_server"
+      ],
+      "acceptance": [
+        "图源读写校验、预览隔离和 Play 诊断有测试，保留既有 Rig 预览。"
+      ],
+      "verify": "cargo test --release --locked -p falx-editor"
+    },
+    {
+      "id": "T08",
+      "title": "本机 Starfall 接入",
+      "file": "T08.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "examples/starfall-front/gameplay",
+        "examples/starfall-front/assets/animations",
+        "examples/starfall-front/tests"
+      ],
+      "acceptance": [
+        "本机可从原入口体验新动画，避免旧数值硬编码依赖，给出原样例验证流程。"
+      ],
+      "verify": "node --check examples/starfall-front/tools/check-play.mjs"
+    },
+    {
+      "id": "T09",
+      "title": "公共角色验收样例",
+      "file": "T09.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/character-animation.test.mjs",
+        "engine/tools/character-animation",
+        "examples/small-scene/assets/animations"
+      ],
+      "acceptance": [
+        "两个实例、移动、翻滚、开火、脚步和挂点可从公共夹具重建，不依赖本机 Starfall；有可运行的自动化断言。"
+      ],
+      "verify": "node --test engine/tools/character-animation.test.mjs"
+    }
+  ]
+}

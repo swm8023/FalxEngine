@@ -1,0 +1,247 @@
+//! Versioned authoring data shared by Cook, Gameplay and both editors.
+//! Clip ranges are absolute source seconds. Timeline entries use seconds from range start.
+use crate::fileloader::uid::AssetUid;
+use serde::{Deserialize, Serialize};
+
+fn one() -> f32 {
+    1.0
+}
+fn yes() -> bool {
+    true
+}
+fn identity() -> [f32; 4] {
+    [0., 0., 0., 1.]
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphSource {
+    pub uid: AssetUid,
+    /// Geometry subasset containing the Rig. Optional for in-memory graphs.
+    #[serde(default)]
+    pub skeleton: AssetUid,
+    #[serde(default)]
+    pub parameters: Vec<Parameter>,
+    pub clips: Vec<Clip>,
+    pub states: Vec<State>,
+    pub initial: String,
+    #[serde(default)]
+    pub transitions: Vec<Transition>,
+    #[serde(default)]
+    pub masks: Vec<Mask>,
+    /// Bottom to top, applied after the state machine.
+    #[serde(default)]
+    pub slots: Vec<Slot>,
+    #[serde(default)]
+    pub actions: Vec<Action>,
+    #[serde(default)]
+    pub sockets: Vec<Socket>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Parameter {
+    pub name: String,
+    pub default: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Value {
+    Float(f32),
+    Bool(bool),
+    Int(i32),
+    Trigger(bool),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clip {
+    pub name: String,
+    pub asset: AssetUid,
+    #[serde(default)]
+    pub start: f32,
+    pub end: f32,
+    #[serde(default = "one")]
+    pub speed: f32,
+    #[serde(default = "yes")]
+    pub looping: bool,
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    #[serde(default)]
+    pub events: Vec<Notify>,
+    #[serde(default)]
+    pub curves: Vec<Curve>,
+    /// Explicit motion track in character space, or extract from this bone.
+    #[serde(default)]
+    pub motion: Vec<MotionKey>,
+    #[serde(default)]
+    pub motion_bone: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub name: String,
+    pub time: f32,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notify {
+    pub name: String,
+    pub time: f32,
+    #[serde(default)]
+    pub end: Option<f32>,
+    #[serde(default)]
+    pub socket: Option<String>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Curve {
+    pub name: String,
+    pub keys: Vec<[f32; 2]>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MotionKey {
+    pub time: f32,
+    pub translation: [f32; 3],
+    #[serde(default)]
+    pub yaw: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct State {
+    pub name: String,
+    pub pose: SourcePose,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourcePose {
+    Clip {
+        clip: String,
+    },
+    Blend1d {
+        x: String,
+        samples: Vec<BlendPoint>,
+    },
+    Blend2d {
+        x: String,
+        y: String,
+        samples: Vec<BlendPoint>,
+    },
+    Select {
+        parameter: String,
+        off: String,
+        on: String,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlendPoint {
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    pub clip: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Transition {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub duration: f32,
+    #[serde(default)]
+    pub exit_phase: Option<f32>,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Condition {
+    pub parameter: String,
+    pub op: Op,
+    pub value: Value,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Op {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mask {
+    pub name: String,
+    pub branches: Vec<Branch>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Branch {
+    pub bone: String,
+    #[serde(default = "one")]
+    pub weight: f32,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Slot {
+    pub name: String,
+    #[serde(default)]
+    pub mask: Option<String>,
+    #[serde(default)]
+    pub additive: bool,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Action {
+    pub name: String,
+    pub slot: String,
+    pub clip: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub fade_in: f32,
+    #[serde(default)]
+    pub fade_out: f32,
+    #[serde(default)]
+    pub sections: Vec<Marker>,
+    #[serde(default)]
+    pub cancel: Vec<[f32; 2]>,
+    /// While active, block these other slots except during cancel windows.
+    #[serde(default)]
+    pub blocks: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Socket {
+    pub name: String,
+    pub bone: String,
+    #[serde(default)]
+    pub translation: [f32; 3],
+    #[serde(default = "identity")]
+    pub rotation: [f32; 4],
+}
+
+/// A single weighted contribution at source time. None for base blend, Some for ordered overlays.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Sample {
+    pub clip: usize,
+    pub time: f32,
+    pub weight: f32,
+    pub slot: Option<usize>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Motion {
+    pub translation: [f32; 3],
+    pub yaw: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Edge {
+    Point,
+    Begin,
+    End,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Event {
+    pub clip: usize,
+    pub notify: usize,
+    pub token: u64,
+    pub cycle: i64,
+    /// Seconds from beginning of this step.
+    pub offset: f32,
+    pub edge: Edge,
+}
