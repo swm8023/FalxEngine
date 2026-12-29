@@ -5,7 +5,7 @@ use crate::scene::components::Hierarchy;
 use crate::scene::streaming::{
     HlodMember, LodLeases,
     edit_residency::{EditAddress, ResidenceAction, ResidenceEdit},
-    lod_cut::FixedBounds,
+    lod_cut::{FixedBounds, FixedPlacement},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,7 +321,13 @@ impl World {
             }
             self.ecs
                 .entity_mut(e)
-                .remove::<(CellMembership, LevelActivity, FixedBounds, HlodMember)>()
+                .remove::<(
+                    CellMembership,
+                    LevelActivity,
+                    FixedBounds,
+                    FixedPlacement,
+                    HlodMember,
+                )>()
                 .insert(DetachedRow(address.clone(), local));
             if id.is_persistent() {
                 self.source_id_to_entity.remove(&source);

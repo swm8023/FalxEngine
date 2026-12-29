@@ -702,6 +702,166 @@ fn camera(world: &mut World, x: f32) {
     world.ecs.get_mut::<Camera>(cam).unwrap().pose.eye = [x, 0., 0.];
 }
 
+// A nested Level and a model share a file-space sphere. Neither object's
+// local pose participates in the override, even when a Cell folds translation
+// into its roots. Use the real mount, streaming and eviction paths.
+fn placed_spheres(offset: Pose) -> (World, AssetStore, AssetLifecycleManager) {
+    let (mut world, store, mut life) = fixture(AssetLoadMode::OnDemand);
+    let outer = world.source_id_to_entity[&1];
+    *world.ecs.get_mut::<Pose>(outer).unwrap() = Pose {
+        translation: [100., 0., 0.],
+        scale: [2.; 3],
+        ..Default::default()
+    };
+    let mut file = cell(0, 37., 2, 10);
+    file.local_offset = offset;
+    for row in &mut file.entities {
+        row.put(LodSpec {
+            lod_range: Some(10.),
+            bounds_override: Some(([3., 0., 0.], 1.)),
+            preload_margin_ratio: 0.25,
+            hysteresis_ratio: 0.,
+            ..Default::default()
+        });
+    }
+    file.entities[0].put(LevelSpec {
+        scene: uid("nested"),
+        data_layers: vec![],
+    });
+    file.entities[0].put(LoadModeSpec {
+        mode: AssetLoadMode::Auto,
+    });
+    let (model, spec) = crate::scene::components::mesh_definition::tests::tower();
+    file.models.insert(model.uid, model);
+    file.entities[1].put(spec);
+    store.upsert_scene(
+        uid("nested"),
+        Arc::new(SceneAsset {
+            entities: vec![entity(20, 0, 0.)],
+            ..Default::default()
+        }),
+    );
+    store.register_world_manifest(uid("outpost"), uid("manifest"));
+    store.upsert_world_manifest(
+        uid("manifest"),
+        Arc::new(WorldManifest {
+            world_uid: uid("outpost"),
+            name: "outpost".into(),
+            lighting_path: Default::default(),
+            post_process: Default::default(),
+            spatial_axes: SpatialAxes::Xz,
+            buckets: StreamingBucketConfig::default_buckets(),
+            data_layers: vec![],
+            persistent_cell: uid(&file.name),
+            cells: vec![],
+            groups: vec![],
+        }),
+    );
+    store.upsert_cell(uid(&file.name), Arc::new(file));
+    assert!(world.load_level(outer));
+    move_and_step(&mut world, &store, &mut life);
+    (world, store, life)
+}
+
+fn move_and_step(world: &mut World, store: &AssetStore, life: &mut AssetLifecycleManager) {
+    crate::scene::hierarchy::propagate_transforms(&mut world.ecs, crate::ecs::Tick::new(0));
+    step_world_streaming(world, store, life);
+}
+
+#[test]
+fn affine_nested_level_activates_at_the_placed_sphere_and_follows_its_owner() {
+    let (mut world, store, mut life) = placed_spheres(Pose {
+        translation: [4., 0., 0.],
+        ..Default::default()
+    });
+    let outer = world.source_id_to_entity[&1];
+    let inner = world.resolve_instance_path(&[1, 10]).unwrap();
+    let model = world.resolve_instance_path(&[1, 11]).unwrap();
+    assert!(world.ecs.get::<lod_cut::FixedModels>(outer).is_some());
+    assert!(world.ecs.get::<lod_cut::FixedPlacement>(inner).is_none());
+    let check = |w: &World, x, active| {
+        let sphere = w.ecs.get::<WorldBounds>(model).unwrap();
+        assert_eq!((sphere.center.x, sphere.radius), (x, 2.));
+        let status = w.ecs.get::<LevelStatus>(inner).unwrap();
+        assert!(status.mounted, "{status:?}");
+        assert_eq!(status.active, active);
+    };
+    // x = 100 + 2 * (4 + 3), radius 2, activation range 10.
+    for (x, active) in [(126.125, false), (126., true)] {
+        camera(&mut world, x);
+        step_world_streaming(&mut world, &store, &mut life);
+        check(&world, 114., active);
+    }
+    for row in [inner, model] {
+        world.ecs.get_mut::<Pose>(row).unwrap().translation[0] -= 200.;
+    }
+    move_and_step(&mut world, &store, &mut life);
+    check(&world, 114., true);
+    // The existing active placement stays active through the preload band.
+    world.ecs.get_mut::<Pose>(outer).unwrap().translation[0] = 125.;
+    move_and_step(&mut world, &store, &mut life);
+    check(&world, 139., true);
+    // Crossing the unload boundary invalidates a stationary camera's index.
+    world.ecs.get_mut::<Pose>(outer).unwrap().translation[0] = 127.;
+    move_and_step(&mut world, &store, &mut life);
+    assert!(!world.ecs.get::<LevelStatus>(inner).unwrap().mounted);
+    world.ecs.get_mut::<Pose>(outer).unwrap().translation[0] = 125.;
+    move_and_step(&mut world, &store, &mut life);
+    check(&world, 139., false);
+    camera(&mut world, 127.);
+    step_world_streaming(&mut world, &store, &mut life);
+    check(&world, 139., true);
+    assert!(world.unload_level(outer));
+    step_world_streaming(&mut world, &store, &mut life);
+    assert!(!world.ecs.contains_entity(inner) && !world.ecs.contains_entity(model));
+    assert!(world.ecs.get::<lod_cut::FixedModels>(outer).is_none());
+    assert_eq!(world.mounted_cells().count(), 0);
+    assert!(world.load_level(outer));
+    step_world_streaming(&mut world, &store, &mut life);
+    let replacement = world.resolve_instance_path(&[1, 11]).unwrap();
+    assert_ne!(replacement, model);
+    assert_eq!(
+        world.ecs.get::<WorldBounds>(replacement).unwrap().center.x,
+        139.
+    );
+}
+
+#[test]
+fn affine_fixed_model_tracks_sheared_placement_without_accumulating_offsets() {
+    use crate::foundation::math::Vec3;
+    let offset = Pose {
+        translation: [4., 1., 0.],
+        rotation: [0., 0., std::f32::consts::FRAC_PI_4],
+        scale: [2.; 3],
+    };
+    let (mut world, store, mut life) = placed_spheres(offset);
+    let outer = world.source_id_to_entity[&1];
+    let model = world.resolve_instance_path(&[1, 11]).unwrap();
+    for x in [6., 19., 6.] {
+        let pose = Pose {
+            translation: [x, -3., 0.],
+            rotation: [0.1, -0.4, 0.3],
+            scale: [-3., 1., 2.],
+        };
+        *world.ecs.get_mut::<Pose>(outer).unwrap() = pose;
+        move_and_step(&mut world, &store, &mut life);
+        let reference = pose.matrices().0 * offset.matrices().0;
+        let bounds = world.ecs.get::<WorldBounds>(model).unwrap();
+        let center = Vec3::X * 3.;
+        assert!(
+            bounds
+                .center
+                .abs_diff_eq(reference.transform_point3(center), 1e-5),
+            "{bounds:?}"
+        );
+        assert!((bounds.radius - 6.).abs() < 1e-5);
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z, (Vec3::X - Vec3::Y).normalize()] {
+            let p = reference.transform_point3(center + axis);
+            assert!(p.distance(bounds.center) <= bounds.radius + 1e-5);
+        }
+    }
+}
+
 #[test]
 fn source_placements_share_reads_not_transforms_and_only_reject_ancestor_cycles() {
     let (mut world, store, mut lifecycle) = fixture(AssetLoadMode::Auto);

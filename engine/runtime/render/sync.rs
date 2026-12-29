@@ -449,21 +449,42 @@ thread_local! {
     static NORMAL_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Factor M^-T into cofactors and a signed multiplier. Scale out the largest
+/// entry before forming products so uniform changes of units cannot overflow
+/// or underflow the determinant. Reject poorly conditioned maps using
+/// rcond_inf(A) = |det(A)| / (||A||_inf * ||adj(A)||_inf).
+fn normal_factors(linear: Mat3) -> Option<(Mat3, f32)> {
+    if !linear.is_finite() {
+        return None;
+    }
+    let abs = linear.abs();
+    let scale = abs.x_axis.max(abs.y_axis).max(abs.z_axis).max_element();
+    if !scale.recip().is_finite() {
+        return None;
+    }
+    let a = linear / scale;
+    let (x, y, z) = (a.x_axis, a.y_axis, a.z_axis);
+    let cof = Mat3::from_cols(y.cross(z), z.cross(x), x.cross(y));
+    let det = x.dot(cof.x_axis);
+    let norm = (x.abs() + y.abs() + z.abs()).max_element();
+    let adj_norm = (cof.abs().transpose() * Vec3::ONE).max_element();
+    if det.abs() <= 8. * f32::EPSILON * norm * adj_norm {
+        return None;
+    }
+    let factor = det.recip() / scale;
+    (factor.abs() * adj_norm)
+        .is_finite()
+        .then_some((cof, factor))
+}
+
 pub(crate) fn invertible(linear: Mat3) -> bool {
-    let det = linear.determinant();
-    det.is_finite() && det.abs() > 1e-10
+    normal_factors(linear).is_some()
 }
 
 fn normal_matrix(linear: Mat3) -> Mat3 {
     #[cfg(test)]
     NORMAL_EVALUATIONS.set(NORMAL_EVALUATIONS.get() + 1);
-    if invertible(linear) {
-        let normal = linear.inverse().transpose();
-        if normal.is_finite() {
-            return normal;
-        }
-    }
-    Mat3::IDENTITY
+    normal_factors(linear).map_or(Mat3::IDENTITY, |(cof, factor)| cof * factor)
 }
 
 impl ScenePrimitive {
@@ -1032,12 +1053,31 @@ mod tests {
     }
 
     #[test]
+    fn affine_normals_preserve_tiny_rotations_and_mirrors() {
+        let rotation = Mat3::from_rotation_z(0.63) * Mat3::from_rotation_x(-0.42);
+        for sign in [1., -1.] {
+            let basis = rotation * Mat3::from_diagonal(Vec3::new(sign, 1., 1.));
+            for scale in [0.0002, 1e-16, 1e16] {
+                let normal = normal_matrix(basis * scale);
+                assert!(
+                    (normal * scale).abs_diff_eq(basis, 1e-5),
+                    "{scale} {normal:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn affine_invalid_linear_map_uses_finite_normal_fallback() {
         for x in [0., 1e-12, f32::INFINITY, f32::NAN] {
             assert_eq!(
                 normal_matrix(Mat3::from_diagonal(Vec3::new(x, 1., 1.))),
                 Mat3::IDENTITY
             );
+        }
+        for scale in [0.0002, 1., 1e8] {
+            let dependent = Mat3::from_cols(Vec3::X, Vec3::X + Vec3::Y * 1e-9, Vec3::Z);
+            assert_eq!(normal_matrix(dependent * scale), Mat3::IDENTITY);
         }
     }
 

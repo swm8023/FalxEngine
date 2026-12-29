@@ -16,7 +16,7 @@ use crate::foundation::{
 use crate::residency::AssetLifecycleManager;
 use std::collections::HashMap;
 use streaming::lod_cut::{
-    FixedBounds,
+    FixedBounds, FixedPlacement,
     rules::{LodRule, LodRuleTable, RuleEdit},
 };
 
@@ -506,6 +506,7 @@ impl World {
                 .map(|r| r.hierarchy.order)
                 .is_sorted();
         let mut source_models = Vec::new();
+        let mut fixed_spheres = Vec::new();
         let mut prepared = prepared.into_iter();
         let mut parents = Vec::new();
         let mut spawned = Vec::with_capacity(records.len());
@@ -560,6 +561,23 @@ impl World {
                 };
                 spawned.push(entity);
                 if let Some(spec) = &lod {
+                    if let Some((center, radius)) = spec.bounds_override {
+                        if offset != Affine3::IDENTITY && row.components.contains_key("falx.level")
+                        {
+                            self.ecs
+                                .entity_mut(entity)
+                                .insert(streaming::level::LevelOffset(offset));
+                        }
+                        if owner.is_some() {
+                            fixed_spheres.push((
+                                entity,
+                                WorldBounds {
+                                    center: center.into(),
+                                    radius,
+                                },
+                            ));
+                        }
+                    }
                     if !uses_model {
                         self.install_procedural_lod(
                             entity,
@@ -725,6 +743,22 @@ impl World {
                         {
                             self.remap_groups(e, ids);
                         }
+                    }
+                }
+            }
+            // Both source and decoded model selection are now known. A single
+            // unbounded tier, or a pure Level anchor, has no LOD sphere to track.
+            if let Some(owner) = owner
+                && !fixed_spheres.is_empty()
+            {
+                let offset = std::sync::Arc::new(offset);
+                for (entity, local) in fixed_spheres {
+                    if self.ecs.get::<FixedBounds>(entity).is_some() {
+                        self.ecs.entity_mut(entity).insert(FixedPlacement {
+                            owner,
+                            offset: offset.clone(),
+                            local,
+                        });
                     }
                 }
             }

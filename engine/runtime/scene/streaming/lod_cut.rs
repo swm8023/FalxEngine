@@ -135,7 +135,7 @@ impl MeshRenderFlags {
     }
 }
 
-/// Current world-space sampling sphere. Static overrides opt out of transform propagation.
+/// Current world-space sampling sphere. Overrides ignore the object's own pose.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct WorldBounds {
     pub center: Vec3,
@@ -188,6 +188,22 @@ impl WorldBounds {
 #[derive(Component, Default)]
 pub struct FixedBounds;
 
+/// Only fixed models inside a Level need to follow a moving placement. Keep
+/// the original sphere in file space and share the Cell offset across rows.
+#[derive(Component)]
+#[relationship(relationship_target = FixedModels)]
+pub(crate) struct FixedPlacement {
+    #[relationship]
+    pub owner: Entity,
+    pub offset: Arc<Affine3>,
+    pub local: WorldBounds,
+}
+
+/// A non-owning reverse index. Removing a row or its placement unlinks it.
+#[derive(Component)]
+#[relationship_target(relationship = FixedPlacement)]
+pub(crate) struct FixedModels(crate::ecs::entity::EntityHashSet);
+
 #[derive(Component, Clone, Copy, Debug)]
 pub struct HlodMember(pub u32);
 
@@ -208,6 +224,7 @@ pub(crate) type LodComponents = (
     WorldBounds,
     LodState,
     FixedBounds,
+    FixedPlacement,
     HlodMember,
     HlodProxy,
     LodLeases,

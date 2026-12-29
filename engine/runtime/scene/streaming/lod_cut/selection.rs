@@ -172,6 +172,8 @@ pub(super) struct Decision {
 #[allow(clippy::type_complexity)]
 pub(crate) fn update_world_bounds(
     descriptors: Option<Res<MeshDescriptors>>,
+    placements: Query<(&WorldTransform, &FixedModels), crate::ecs::Changed<WorldTransform>>,
+    mut fixed: Query<(&FixedPlacement, &mut WorldBounds), With<FixedBounds>>,
     mut moving: Query<
         (&WorldTransform, Option<&MeshRenderer>, &mut WorldBounds),
         (
@@ -185,6 +187,18 @@ pub(crate) fn update_world_bounds(
         ),
     >,
 ) {
+    for (placement, models) in &placements {
+        for &entity in &models.0 {
+            let Ok((source, mut bounds)) = fixed.get_mut(entity) else {
+                continue;
+            };
+            bounds.set_if_neq(WorldBounds::placed(
+                placement.model * *source.offset,
+                source.local.center.to_array(),
+                source.local.radius,
+            ));
+        }
+    }
     for (transform, renderer, mut bounds) in &mut moving {
         let definition = renderer.and_then(|r| descriptors.as_ref()?.get(r.handle()));
         let next = match definition {

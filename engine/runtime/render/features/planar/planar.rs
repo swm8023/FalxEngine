@@ -886,6 +886,25 @@ mod tests {
     }
 
     #[test]
+    fn affine_tiny_mirror_plane_matches_transformed_points() {
+        let rotation = Quat::from_rotation_y(0.61);
+        for sign in [1., -1.] {
+            let scale = Vec3::new(1., 1., sign) * 0.0002;
+            let model =
+                Mat4::from_scale_rotation_translation(scale, rotation, Vec3::new(2., 3., 4.));
+            let normal = Mat4::from_scale_rotation_translation(scale.recip(), rotation, Vec3::ZERO);
+            let p = to_world(model, normal, Vec4::new(0., 0., 1., -2.)).unwrap();
+            assert!(p.truncate().abs_diff_eq(rotation * Vec3::Z * sign, 1e-5));
+            let point = model * Vec4::new(2.5, -1., 2., 1.);
+            assert!(p.dot(point).abs() < 1e-5);
+        }
+        for x in [0., 1e-12, f32::INFINITY, f32::NAN] {
+            let model = Mat4::from_scale(Vec3::new(x, 1., 1.));
+            assert!(to_world(model, Mat4::IDENTITY, Vec4::Z).is_none());
+        }
+    }
+
+    #[test]
     fn affine_local_plane_follows_translated_rotated_scaled_receiver() {
         let model = Mat4::from_scale_rotation_translation(
             Vec3::new(2., 0.25, 3.),

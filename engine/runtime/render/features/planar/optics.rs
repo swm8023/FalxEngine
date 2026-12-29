@@ -158,6 +158,26 @@ mod tests {
     }
 
     #[test]
+    fn affine_lens_keeps_well_conditioned_small_apertures() {
+        let mut lens = fixture();
+        let pose = lens.model * Mat4::from_rotation_y(0.4);
+        for sign in [1., -1.] {
+            lens.model = pose * Mat4::from_scale(Vec3::new(1., 1., sign) * 0.0002);
+            lens.axis = pose.transform_vector3(Vec3::Z) * (sign / 0.0002);
+            let view = lens.projection(Mat4::IDENTITY, Vec3::ZERO, 100.).unwrap();
+            assert!(
+                view.plane
+                    .truncate()
+                    .abs_diff_eq(-pose.z_axis.truncate(), 1e-5)
+            );
+        }
+        for x in [0., 1e-12, f32::INFINITY, f32::NAN] {
+            lens.model = pose * Mat4::from_scale(Vec3::new(x, 1., 1.));
+            assert!(lens.projection(Mat4::IDENTITY, Vec3::ZERO, 100.).is_none());
+        }
+    }
+
+    #[test]
     fn both_conjugates_match_rays_on_the_aperture() {
         let lens = fixture();
         for distance in [0.38, 1.4] {

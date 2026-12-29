@@ -18,7 +18,7 @@ use crate::{
     },
     foundation::{
         Result, TargetId, ensure,
-        math::{Mat4, Vec3},
+        math::{Affine3, Mat4, Vec3},
     },
     platform::time::Instant,
     residency::{AssetLease, AssetLifecycleManager, AssetLoadMode, AssetResidencyState},
@@ -1129,6 +1129,11 @@ fn layer_gate(world: &World, anchor: Entity, level: &LevelSpec) -> bool {
     !any
 }
 
+/// Only needed on Level overrides with a non-identity Cell transform. A
+/// translation folded into the anchor Pose must still apply to the file sphere.
+#[derive(Component)]
+pub(crate) struct LevelOffset(pub Affine3);
+
 #[derive(Clone, Copy, PartialEq)]
 struct LevelBounds {
     center: Vec3,
@@ -1140,7 +1145,7 @@ struct LevelBounds {
 
 fn level_bounds(world: &World, anchor: Entity) -> Option<LevelBounds> {
     let lod = world.ecs.get::<LodSpec>(anchor)?;
-    let (center, radius) = match lod.bounds_override {
+    let sphere = match lod.bounds_override {
         Some((center, radius)) => {
             let placement = world.ecs.get::<CellMembership>(anchor).and_then(|m| {
                 world
@@ -1150,20 +1155,25 @@ fn level_bounds(world: &World, anchor: Entity) -> Option<LevelBounds> {
                     .get(&m.0)
                     .and_then(|file| file.placement)
             });
-            let world_center = placement.map_or(center, |e| {
-                world_matrix(world, e)
-                    .transform_point3(Vec3::from_array(center))
-                    .to_array()
-            });
-            (world_center, radius)
+            let owner = placement
+                .and_then(|e| world.ecs.get::<WorldTransform>(e))
+                .map_or(Affine3::IDENTITY, |wt| wt.model);
+            let transform = world
+                .ecs
+                .get::<LevelOffset>(anchor)
+                .map_or(owner, |offset| owner * offset.0);
+            super::WorldBounds::placed(transform, center, radius)
         }
-        None => (world_matrix(world, anchor).w_axis.truncate().to_array(), 0.),
+        None => super::WorldBounds {
+            center: world_matrix(world, anchor).w_axis.truncate(),
+            radius: 0.,
+        },
     };
 
     let preload = lod.effective_range(None) * (1. + lod.preload_margin_ratio);
     Some(LevelBounds {
-        center: Vec3::from_array(center),
-        radius,
+        center: sphere.center,
+        radius: sphere.radius,
         activate: lod.effective_range(None),
         preload,
         unload: preload + lod.effective_range(None) * lod.hysteresis_ratio,
