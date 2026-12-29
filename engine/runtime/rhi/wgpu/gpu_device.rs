@@ -86,7 +86,9 @@ struct GraphicsPipeline {
 #[cfg(feature = "profiler")]
 const MAX_GPU_QUERY_SLOTS: usize = 6;
 #[cfg(feature = "profiler")]
-const MAX_QUERIES_PER_FRAME: u32 = 128;
+// Each visible skin has its own compute pass. Leave room for 100 characters
+// and the remaining passes, with two timestamps per pass.
+const MAX_QUERIES_PER_FRAME: u32 = 512;
 
 #[cfg(feature = "profiler")]
 struct RecordedGpuPass {
