@@ -418,7 +418,9 @@
         "T11"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "d90a10ddbaf63710240c1759c48b2dd33a000d0b",
+      "verification": "原会话第 2 轮在 3d85a73 上追加 a3410eb，两提交变基为 bae22b8 和 d90a10d，15 个文件均在授权范围内，变基前后内容一致。父会话复跑 cell_commit 13、cell_batches 6、streaming_activity 9、运行时库 446（含流送 82），共 474 项通过。与 T13 联合验证 682 项通过，仅过滤直接重写样例的 regenerate_example_projects。主机工作区全目标检查与 git diff --check 通过。",
       "sessionId": "01a2c354-b878-76e0-8d21-4ba2a63a37af",
       "lastMessageId": 2,
       "branch": "ecs-cell-layout-t12",
