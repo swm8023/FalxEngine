@@ -8,6 +8,12 @@
 2. 模型、覆盖、规则、组与附件在所属模块声明共享表、真实引用和安装参数。保留模型默认、实例例外、状态初值与热更新区分，兼容 T05 的通用组件测试。
 3. 执行规格中的 256 行用例，打印各批组件、列字节、表条数、重映射次数及缺列负例。再测多档、两次放置与资源释放。将业务模块适配器置于各自组件目录，留给 T12 接入挂载点。
 
+### 同步主线后的第 2 轮
+
+保留首轮提交和验收。主线 `6d613d9` 新增三个持久化组件，当前源注册表已有 32 个组件。父会话在工作区实测 `every_persistent_component_has_a_versioned_scene_column` 报 `unknown component falx.character_animator`。
+
+先用上述用例核实缺口，再让 CharacterAnimator、SkinPart、SocketBinding 走真实的 v8 注册、Cook、校验、挂载和卸载。按类型选择数值、字符串、资源引用列。动画图保留 AnimationGraph 资源类型和依赖，检查非法引用、stride 等无效配置不能产生半挂载。不得遗漏字段或为旧格式增加分支。补测 Edit、Play 和 Release 中角色、子部件、挂点的值、父子关系及资源标识，并确保未使用动画的批次没有额外列。使用原三组验证命令和 `cargo test --release --locked -p falx-build --test animation`。编辑器接口、预览和最终浏览器验收分别交 T14、T15。
+
 ## 写入边界
 
 限父会话分配的独立工作树。以下范围只改与本任务直接相关的调用点和测试。需要扩大范围时先反馈文件与原因。
@@ -19,6 +25,8 @@
 - `engine/runtime/fileloader/world_format.rs`
 - `engine/runtime/scene/mesh_descriptors.rs`
 - `engine/tools/resource-build/cook/map.rs`
+- `engine/runtime/animation/character.rs`
+- `engine/tools/resource-build/tests/animation.rs`
 - `engine/tools/resource-build/partition`
 - `engine/tools/resource-build/tests/cell_cook.rs`
 - `engine/runtime/tests/cell_columns.rs`
