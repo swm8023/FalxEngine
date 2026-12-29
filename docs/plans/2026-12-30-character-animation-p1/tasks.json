@@ -12,14 +12,16 @@
       "file": "T01.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/tools/resource-build"
       ],
       "acceptance": [
         "独立源能出 Clip，三种插值、索引与路径可往返，歧义不静默复用，.animgraph.json 能编译导出。"
       ],
-      "verify": "cargo test --release --locked -p falx-build"
+      "verify": "cargo test --release --locked -p falx-build",
+      "sessionId": "01a2c2b6-caa4-73f0-966d-388b99bacc1b",
+      "lastMessageId": 1
     },
     {
       "id": "T02",
@@ -27,7 +29,7 @@
       "file": "T02.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/runtime/animation/pose.rs",
         "engine/runtime/animation/pose"
@@ -35,7 +37,9 @@
       "acceptance": [
         "与 Rig::sample 数值对照，重排和重名、等长错绑、遮罩和 IK 退化均有测试。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime animation::pose"
+      "verify": "cargo test --release --locked -p falx-runtime animation::pose",
+      "sessionId": "01a2c2b6-e30e-7322-9aa9-cb44ee3256dc",
+      "lastMessageId": 1
     },
     {
       "id": "T03",
@@ -43,7 +47,7 @@
       "file": "T03.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/runtime/animation/graph.rs",
         "engine/runtime/animation/graph"
@@ -51,7 +55,9 @@
       "acceptance": [
         "图可编译及反序列化，可驱动 Idle/走跑/跳落，非法引用、同步、过渡、类型、边界有单测。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime animation::graph"
+      "verify": "cargo test --release --locked -p falx-runtime animation::graph",
+      "sessionId": "01a2c2b6-f9e6-7b50-be28-aa0a1e463578",
+      "lastMessageId": 1
     },
     {
       "id": "T04",
@@ -59,7 +65,7 @@
       "file": "T04.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/runtime/animation/timeline.rs",
         "engine/runtime/animation/timeline"
@@ -67,7 +73,9 @@
       "acceptance": [
         "令牌失效、持续窗口、阻塞、打断与多循环顺序有单测，正确返回运动区间。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime animation::timeline"
+      "verify": "cargo test --release --locked -p falx-runtime animation::timeline",
+      "sessionId": "01a2c2b6-ee68-7e61-b0fe-7fb9e126fd72",
+      "lastMessageId": 1
     },
     {
       "id": "T05",
@@ -75,7 +83,7 @@
       "file": "T05.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/runtime/render",
         "engine/runtime/scene/extract.rs",
@@ -84,7 +92,9 @@
       "acceptance": [
         "失败帧不污染上一帧，重复视图安全，动态姿态不被静态盒误剔除，有回归。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime skinning"
+      "verify": "cargo test --release --locked -p falx-runtime skinning",
+      "sessionId": "01a2c2b7-2e20-7702-9ff9-779507f5efbe",
+      "lastMessageId": 1
     },
     {
       "id": "T06",
@@ -92,7 +102,7 @@
       "file": "T06.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/editor/ui/src",
         "engine/tools/animation-workbench.test.mjs"
@@ -100,7 +110,9 @@
       "acceptance": [
         "工作台可发现，能制作、保存、回读、预览图和查看 Play；TS 类型检查通过。"
       ],
-      "verify": "npm run editor:typecheck"
+      "verify": "npm run editor:typecheck",
+      "sessionId": "01a2c2b6-d742-7d50-ba61-b36e62d80643",
+      "lastMessageId": 1
     },
     {
       "id": "T07",
@@ -108,7 +120,7 @@
       "file": "T07.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/editor/web",
         "engine/editor/service",
@@ -121,7 +133,9 @@
       "acceptance": [
         "图源读写校验、预览隔离和 Play 诊断有测试，保留既有 Rig 预览。"
       ],
-      "verify": "cargo test --release --locked -p falx-editor"
+      "verify": "cargo test --release --locked -p falx-editor",
+      "sessionId": "01a2c2b7-1363-7be3-8bcf-8ed740114f5c",
+      "lastMessageId": 1
     },
     {
       "id": "T08",
@@ -129,7 +143,7 @@
       "file": "T08.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "examples/starfall-front/gameplay",
         "examples/starfall-front/assets/animations",
@@ -138,7 +152,9 @@
       "acceptance": [
         "本机可从原入口体验新动画，避免旧数值硬编码依赖，给出原样例验证流程。"
       ],
-      "verify": "node --check examples/starfall-front/tools/check-play.mjs"
+      "verify": "node --check examples/starfall-front/tools/check-play.mjs",
+      "sessionId": "01a2c2b7-222d-7892-b881-1088f6e85fa0",
+      "lastMessageId": 1
     },
     {
       "id": "T09",
@@ -146,7 +162,7 @@
       "file": "T09.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/tools/character-animation.test.mjs",
         "engine/tools/character-animation",
@@ -155,7 +171,9 @@
       "acceptance": [
         "两个实例、移动、翻滚、开火、脚步和挂点可从公共夹具重建，不依赖本机 Starfall；有可运行的自动化断言。"
       ],
-      "verify": "node --test engine/tools/character-animation.test.mjs"
+      "verify": "node --test engine/tools/character-animation.test.mjs",
+      "sessionId": "01a2c2b7-0739-7a53-bb90-2a0eb524021e",
+      "lastMessageId": 1
     }
   ]
 }
