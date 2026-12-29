@@ -297,7 +297,12 @@
         "T08"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c2f3-1e73-7693-b017-0303b8c2dafc",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t09",
+      "worktree": ".worktree/ecs-cell-layout-t09",
+      "baseCommit": "97e9dc94de09d986dd7055be0183b8cb967e5326",
       "ownedFiles": [
         "engine/runtime/scene",
         "engine/runtime/application/application.rs",
