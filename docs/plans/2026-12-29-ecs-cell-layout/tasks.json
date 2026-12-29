@@ -418,7 +418,12 @@
         "T11"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c354-b878-76e0-8d21-4ba2a63a37af",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t12",
+      "worktree": ".worktree/ecs-cell-layout-t12",
+      "baseCommit": "7500e2c57389f31db07cb6595fab3b89bf6014b1",
       "ownedFiles": [
         "engine/runtime/scene/scene.rs",
         "engine/runtime/scene/assets.rs",
@@ -444,7 +449,12 @@
         "T11"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c354-cb7c-7923-9097-cbe6a39f8aaa",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t13",
+      "worktree": ".worktree/ecs-cell-layout-t13",
+      "baseCommit": "7500e2c57389f31db07cb6595fab3b89bf6014b1",
       "ownedFiles": [
         "engine/tools/cli/project_server",
         "engine/tools/cli/project_server.rs",
