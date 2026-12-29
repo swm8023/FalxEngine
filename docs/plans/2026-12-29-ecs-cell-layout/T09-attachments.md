@@ -7,6 +7,7 @@
 1. 以 T06 的四种样本和 T07 的世界变换验证新键 falx.lightmap 与 falx.planar_reflection。移除 MeshExtras 和渲染器嵌入字段，保留独立光照图的数据、局部反射平面与组件通知。
 2. 贯通注册、检查器、保存、依赖、独立资源持有、提取和预览。仅有附件且无模型不产生绘制。比较四种组合和移动后的同机位画面。
 3. 用 T06 工具更新实际含旧字段的已跟踪样例及测试，逐项核对 UID、槽与覆盖、光照和反射。运行 lod_cut 的 compact_tests 与 rule_tests，记录慢加载和失败时继续显示旧档的证据。
+4. 核对检查器“添加组件”的实际入口。光照图需要有效纹理和四元素 UV 变换，反射平面需要有效的四元素局部平面方程。验证默认值、资源目录未打开时的按需查询和缺少纹理时的提示。
 
 ## 写入边界
 
@@ -22,6 +23,7 @@
 - `engine/editor/project`
 - `engine/editor/web`
 - `engine/editor/ui/src/panels/inspector`
+- `engine/editor/ui/src/panels/ComponentInspector.tsx` 仅限两种独立附件的添加、默认值及显示。
 - `engine/editor/ui/src/core`
 - `engine/launchers/editor-win/commands.rs`
 - `engine/tools/cli`

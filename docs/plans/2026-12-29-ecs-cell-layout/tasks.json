@@ -309,6 +309,7 @@
         "engine/editor/project",
         "engine/editor/web",
         "engine/editor/ui/src/panels/inspector",
+        "engine/editor/ui/src/panels/ComponentInspector.tsx",
         "engine/editor/ui/src/core",
         "engine/launchers/editor-win/commands.rs",
         "engine/tools/cli",
