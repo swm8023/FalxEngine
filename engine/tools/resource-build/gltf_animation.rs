@@ -93,8 +93,9 @@ impl<'a> Targets<'a> {
             .ok_or_else(|| Error(format!("invalid animation node {i}")))?;
         let path = self.path(i)?;
         for &other in &self.by_name[node.name.as_str()] {
-            // The runtime must also be able to resolve a single-segment root as a unique name.
-            if other != i && (node.parent.is_none() || self.path(other)? == path) {
+            // A root and its child can share a label. The indexed model preview
+            // can still address each one, and their complete paths differ.
+            if other != i && self.path(other)? == path {
                 return Err(Error(format!(
                     "ambiguous animation target {path:?}: nodes {i} and {other}"
                 )));
@@ -232,6 +233,21 @@ pub(super) fn catalog(
             tracks: 0,
             keyframes: 0,
         };
+        // Keep the rest of a model inspectable if one embedded clip points
+        // outside its node table. Do not assign it a content identity. Opening
+        // or cooking that clip still runs the strict channel validation below.
+        let embedded = json["meshes"].as_array().is_some_and(|m| !m.is_empty());
+        if embedded
+            && a["channels"].as_array().into_iter().flatten().any(|ch| {
+                ch["target"]["node"]
+                    .as_u64()
+                    .is_some_and(|n| n >= nodes.len() as u64)
+            })
+        {
+            entries.push(info);
+            names.push(name);
+            continue;
+        }
         let mut hashes = Vec::new();
         for ch in channels(a, &mut targets, accessors)
             .map_err(|e| Error(format!("animation {}: {e}", info.name)))?
@@ -310,4 +326,23 @@ pub(super) fn clip(
     }
     clip.validate()?;
     Ok(clip)
+}
+
+#[test]
+fn model_catalog_preserves_an_indexed_root_and_defers_a_broken_sibling_clip() {
+    let mut doc = serde_json::json!({
+        "meshes":[{}],
+        "nodes":[{"name":"joint","children":[1]},{"name":"joint"}],
+        "animations":[{"name":"bad","channels":[{"target":{"node":99,"path":"translation"}}]}]
+    });
+    let nodes = super::read_nodes(&doc, 1.).unwrap();
+    let mut paths = Targets::new(&nodes);
+    assert_eq!(paths.resolve(0).unwrap(), "joint");
+    assert_eq!(paths.resolve(1).unwrap(), "joint/joint");
+    let (_, clips) = catalog(&doc, &nodes, &[], &[], &[]).unwrap();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].track_hash, None);
+    assert!(clip(&doc, &nodes, &[], &[], &[], 0, 1.).is_err());
+    doc["meshes"] = serde_json::json!([]);
+    assert!(catalog(&doc, &nodes, &[], &[], &[]).is_err());
 }
