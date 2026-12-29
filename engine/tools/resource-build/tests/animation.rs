@@ -1152,6 +1152,81 @@ mod character_columns {
     }
 
     #[test]
+    fn v8_play_samples_a_graph_socket_and_an_independent_transform_then_restores_edit() -> Result<()>
+    {
+        use falx_runtime::{
+            application::Application,
+            fileloader::mount::{ColumnCell, ColumnMap},
+            foundation::WorldId,
+            gameplay::{PlayConfig, WORLD_PLAY},
+        };
+        let (mut files, graph, rig, clip) = graph_fixture();
+        let mut program: Value = serde_json::from_slice(&files[GRAPH]).unwrap();
+        program["sockets"] = json!([{"name":"右手","bone":"Root"}]);
+        files.insert(GRAPH.into(), serde_json::to_vec(&program).unwrap());
+        let (assets, _) = scan_workspace(&mut files)?;
+        let mut scene = source(graph);
+        scene.entities.retain(|r| matches!(r.id, 1 | 4 | 6));
+        scene.entities[0].put(CharacterAnimator::new(graph));
+        scene.entities[2].put(AnimatorSpec {
+            clip,
+            speed: 2.,
+            playing: true,
+            looping: true,
+        });
+        let doc = SceneToml::parse("cast.scene.toml", &scene.to_toml_bytes()?)?;
+        let root = |purpose| -> Result<ColumnCell> {
+            let map = cook(&doc, &assets, purpose)?;
+            assert_eq!(map.dependencies, [graph, clip].into());
+            let key = falx_build::partition::world_manifest_uid_for_scene(doc.uid);
+            let reader = ColumnMap::decode(key, &map.entry.encode()?)?;
+            let wire = reader.manifest.persistent_cell;
+            let reader = if purpose == Purpose::Play {
+                reader.isolated_play(|id| AssetUid::deterministic("play", &id.to_string()))?
+            } else {
+                reader
+            };
+            reader.prepare_cell_as(reader.manifest.persistent_cell, wire, &map.cells[&wire])
+        };
+        let mut app = Application::default();
+        let edit = WorldId(1);
+        app.mount_column_map(root(Purpose::Edit)?, None, 640, 480)?;
+        app.set_active_world(edit)?;
+        let original = app.worlds[&edit].instance_id;
+        let config = PlayConfig {
+            world_id: WORLD_PLAY,
+            ..Default::default()
+        };
+        app.mount_column_map(root(Purpose::Play)?, Some(config), 640, 480)?;
+        let mut cooker = LazyCooker::new(&mut files, &assets);
+        for uid in [graph, rig, clip] {
+            app.install_streamed_asset(uid, cooker.cook_uid(uid, WEB)?);
+        }
+        app.simulate(0.05)?;
+        let world = &app.worlds[&WORLD_PLAY];
+        let entity = |id| world.source_id_to_entity[&id];
+        let actor = world.ecs.get::<RuntimeAnimator>(entity(1)).unwrap();
+        assert!(actor.error.is_none() && actor.solved > 0);
+        let socket = actor.player.socket("右手").unwrap().w_axis;
+        let child = world.ecs.get::<Pose>(entity(4)).unwrap();
+        assert_eq!(child.translation, socket.truncate().to_array());
+        assert!((socket.x - 0.05).abs() < 1e-5);
+        let ordinary = world.ecs.get::<Pose>(entity(6)).unwrap();
+        assert!((ordinary.translation[0] - 0.1).abs() < 1e-5);
+        assert!(world.ecs.get::<TransformAnimator>(entity(1)).is_none());
+        assert!(world.ecs.get::<RuntimeAnimator>(entity(6)).is_none());
+        app.stop_play_session(Some(edit));
+        assert!(!app.worlds.contains_key(&WORLD_PLAY));
+        let world = &app.worlds[&edit];
+        assert_eq!(world.instance_id, original);
+        for row in &doc.entities {
+            let e = world.source_id_to_entity[&row.id];
+            assert_eq!(*world.ecs.get::<Pose>(e).unwrap(), row.require::<Pose>()?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn invalid_character_columns_are_rejected_before_placement() -> Result<()> {
         use falx_runtime::{
             fileloader::world_format::columns::Column, foundation::binary::sha256,

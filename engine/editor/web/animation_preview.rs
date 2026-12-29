@@ -68,11 +68,12 @@ fn open() -> Result<serde_json::Value> {
     let meshes: Vec<(usize, AssetUid)> =
         serde_json::from_slice(&runtime::take_input()).map_err(|e| Error(e.to_string()))?;
     let PreparedRig {
-        scene,
+        mut scene,
         preview,
         center,
         response,
     } = runtime::with(|s| s.app.dispatch(PrepareRigPreview(meshes)))?;
+    EDITOR.with(|e| project_asset_preview(&e.borrow().project, &mut scene))?;
     // GPU work stays on the browser owner. A failed warm-up leaves the
     // working static preview in place.
     if !preview.rig.skins.is_empty() {
@@ -141,12 +142,6 @@ impl WorldCommand for PrepareRigPreview {
                 .ok_or_else(|| Error("缺少子网格".into()))?
                 .1;
             let asset = mesh(uid)?;
-            if let std::collections::btree_map::Entry::Vacant(slot) = scene.models.entry(uid) {
-                slot.insert(falx_build::mesh_source::geometry_model(
-                    uid,
-                    &asset.geometry_info(),
-                )?);
-            }
             let binding = asset
                 .binding
                 .as_ref()
@@ -450,6 +445,7 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use falx_build::registry::{AssetRecord, source_to_package_path};
     use falx_runtime::{
         fileloader::cooked::{TrackProperty, TransformTrack},
         rig::{Binding, Node, Rig},
@@ -536,7 +532,6 @@ mod tests {
     #[test]
     fn graph_and_clip_refresh_replace_only_the_in_flight_revision() {
         use crate::asset_stream::EditorStream;
-        use falx_build::registry::{AssetRecord, source_to_package_path};
 
         let mut stream = EditorStream::new("pc", 4);
         let mut registry = AssetRegistry::default();
@@ -583,6 +578,107 @@ mod tests {
         assert!(stream.warning.is_none());
     }
 
+    fn imported_project(uid: AssetUid, sub_index: Option<u32>) -> DirectoryProject {
+        let mut project = DirectoryProject::new("Preview");
+        let path = "assets/models/layers.glb";
+        project
+            .registry
+            .insert(AssetRecord {
+                uid,
+                kind: ResourceKind::Mesh,
+                source_file: path.into(),
+                package_path: source_to_package_path(path, ".glb").unwrap(),
+                meta_file: Some(format!("{path}.meta")),
+                sub_name: sub_index.map(|_| "pedestal".into()),
+                sub_index,
+                source_hash: "imported".into(),
+                is_builtin: false,
+            })
+            .unwrap();
+        project
+    }
+
+    #[test]
+    fn only_asset_previews_accept_a_raw_import_before_geometry_arrives() {
+        use falx_runtime::{fileloader::cooked::ResolvedMaterialV2, residency::GpuResidencyEvent};
+
+        let uid = AssetUid::deterministic("test", "pedestal");
+        let mut preview = build_asset_preview_scene(uid, None, None);
+        assert!(project_asset_preview(&DirectoryProject::new("Unknown"), &mut preview).is_err());
+        for index in [None, Some(0)] {
+            let project = imported_project(uid, index);
+            project_asset_preview(&project, &mut preview).unwrap();
+            assert!(preview.models.is_empty());
+            let mut scene = preview.clone();
+            scene.name = "Level".into();
+            let error = falx_build::mesh_source::project_scene(&mut scene, |id| project.model(id))
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&falx_build::mesh_source::model_path(uid))
+            );
+        }
+
+        let mut app = Application::default();
+        app.load_world_in_slot(WORLD_MODEL_PREVIEW, &preview, 640, 480)
+            .unwrap();
+        app.set_active_world(WORLD_MODEL_PREVIEW).unwrap();
+        for variant in ["coat", "flat"] {
+            let mut mesh = fallback_cube_mesh();
+            assert!(mesh.binding.is_none());
+            let material = AssetUid::deterministic("variant", variant);
+            mesh.submeshes[0].default_material = Some(material);
+            app.install_streamed_asset(uid, CookedAsset::Mesh(mesh));
+            app.simulate(0.).unwrap();
+            assert!(
+                app.lifecycle
+                    .entry(material, ResourceKind::Material)
+                    .is_some()
+            );
+            app.install_streamed_asset(
+                material,
+                CookedAsset::Material(ResolvedMaterialV2::default_standard_lit()),
+            );
+            app.apply_gpu_residency_events([GpuResidencyEvent::Ready {
+                uid,
+                kind: ResourceKind::Mesh,
+                version: app.assets.get_mesh_by_uid(uid).unwrap().0,
+                vram_bytes: 64,
+            }]);
+            app.simulate(0.).unwrap();
+            let world = &app.worlds[&WORLD_MODEL_PREVIEW];
+            let e = world.source_id_to_entity[&PREVIEW_SUBJECT];
+            let draw = MeshRenderer::projection(&world.ecs, e).unwrap();
+            assert_eq!(draw.mesh.uid, uid);
+            assert_eq!(draw.materials[0].as_ref().unwrap().uid, material);
+        }
+    }
+
+    #[test]
+    fn asset_preview_keeps_authored_geometry_and_materials_over_import_defaults() {
+        let uid = AssetUid::deterministic("test", "authored");
+        let mut project = imported_project(uid, Some(1));
+        let mut model =
+            falx_build::mesh_source::geometry_model(uid, &fallback_cube_mesh().geometry_info())
+                .unwrap();
+        let geometry = AssetUid::deterministic("test", "lod0");
+        let material = AssetUid::deterministic("test", "authored-slot");
+        model.levels[0].geometry = geometry;
+        model.slots[0].default_material = Some(material);
+        project.registry.models.insert(uid, model);
+        let mut scene = build_asset_preview_scene(uid, None, None);
+        project_asset_preview(&project, &mut scene).unwrap();
+        let mut app = Application::default();
+        app.load_world_in_slot(WORLD_MODEL_PREVIEW, &scene, 640, 480)
+            .unwrap();
+        let world = &app.worlds[&WORLD_MODEL_PREVIEW];
+        let e = world.source_id_to_entity[&PREVIEW_SUBJECT];
+        let draw = MeshRenderer::projection(&world.ecs, e).unwrap();
+        assert_eq!(draw.mesh.uid, geometry);
+        assert_eq!(draw.materials[0].as_ref().unwrap().uid, material);
+    }
+
     #[test]
     fn rig_commands_own_only_the_current_preview_world() {
         let mut app = Application::default();
@@ -605,7 +701,9 @@ mod tests {
             weights: Vec::new(),
         }));
         app.assets.upsert_mesh(uid, Arc::new(mesh));
-        let prepared = app.dispatch(PrepareRigPreview(vec![(0, uid)])).unwrap();
+        let mut prepared = app.dispatch(PrepareRigPreview(vec![(0, uid)])).unwrap();
+        project_asset_preview(&imported_project(uid, Some(0)), &mut prepared.scene).unwrap();
+        assert!(prepared.scene.models.is_empty());
         assert!(app.worlds.is_empty());
         app.load_world_in_slot(WORLD_MODEL_PREVIEW, &prepared.scene, 640, 480)
             .unwrap();
@@ -643,6 +741,18 @@ mod tests {
             1.
         );
         app.dispatch(sample(vec![0])).unwrap();
+        let mut model =
+            falx_build::mesh_source::geometry_model(uid, &fallback_cube_mesh().geometry_info())
+                .unwrap();
+        for name in ["flat", "glass"] {
+            let material = AssetUid::deterministic("variant", name);
+            model.slots[0].default_material = Some(material);
+            app.dispatch(RefreshPreviewModels(BTreeMap::from([(uid, model.clone())])))
+                .unwrap();
+            let world = &app.worlds[&WORLD_MODEL_PREVIEW];
+            let draw = MeshRenderer::projection(&world.ecs, e).unwrap();
+            assert_eq!(draw.materials[0].as_ref().unwrap().uid, material);
+        }
         assert!(
             !app.worlds[&WORLD_MODEL_PREVIEW]
                 .ecs

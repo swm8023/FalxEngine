@@ -81,6 +81,49 @@ fn graph_commands_round_trip_uid_and_prepare_writes_without_mutating_the_project
 }
 
 #[test]
+fn partial_catalog_defers_unknown_graph_dependencies_and_cooking_to_the_server() {
+    use falx_build::meta::CookPlatform;
+
+    let (mut full, source) = fixture();
+    let graph: AssetUid = serde_json::from_value(source["uid"].clone()).unwrap();
+    full.set_file(
+        "assets/hero.animgraph.json".into(),
+        serde_json::to_vec(&source).unwrap(),
+    );
+    full.rescan().unwrap();
+    let mut registry = full.registry.clone();
+    registry
+        .records
+        .retain(|_, r| r.source_file != "assets/actor.glb");
+    let mut files = full.files.clone();
+    files.remove("assets/actor.glb");
+    let mut partial = DirectoryProject::from_bootstrap(registry, files).unwrap();
+    let mut app = Application::default();
+    let mut draft = source;
+    draft["clips"][0]["asset"] = json!(AssetUid::deterministic("test", "unknown-clip"));
+    let write = json!({"op":"write","source":draft});
+    assert!(call(&full, &mut app, write.clone()).is_err());
+    let prepared = call(&partial, &mut app, write).unwrap();
+    assert_eq!(prepared["path"], "assets/hero.animgraph.json");
+    let graph_source =
+        parse_source("draft", prepared["content"].as_str().unwrap().as_bytes()).unwrap();
+    assert!(prepare(&full.registry, graph_source, false).is_err());
+
+    // An indexed asset with a known wrong type must still fail locally.
+    draft["skeleton"] = json!(partial.active_scene);
+    assert!(call(&partial, &mut app, json!({"op":"validate","source":draft})).is_err());
+    let (local, remote) = crate::asset_ops::cook_closure_streaming(
+        &mut partial,
+        &[graph],
+        CookPlatform::Web,
+        &mut BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(local.is_empty());
+    assert_eq!(remote, [graph]);
+}
+
+#[test]
 fn invalid_graphs_and_untrusted_save_paths_are_rejected() {
     let (mut project, source) = fixture();
     let mut app = Application::default();

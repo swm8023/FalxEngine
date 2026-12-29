@@ -217,6 +217,11 @@ pub struct DirectoryProject {
 }
 
 impl DirectoryProject {
+    /// A bootstrap contains only a slice of the server's asset registry.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.partial
+    }
+
     pub fn new(name: &str) -> Self {
         let name = if name.trim().is_empty() {
             "MyGame"

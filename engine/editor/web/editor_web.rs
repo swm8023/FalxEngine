@@ -23,7 +23,10 @@ use falx_runtime::{
     gameplay::{PlayConfig, PlayStatus, WORLD_PLAY},
     input::InputState,
     render::{LightingPath, PostProcessSettings, compute_world_aabb},
-    scene::{MeshRenderer, Pose, WorldBounds, WorldTransform},
+    scene::{
+        MeshDescriptors, MeshRenderer, Pose, WorldBounds, WorldTransform,
+        components::MeshDefinition,
+    },
 };
 use serde::Deserialize;
 use std::{
@@ -391,6 +394,17 @@ pub fn editor_sync_backend() -> i32 {
         let payload: BackendSyncPayload = serde_json::from_slice(&runtime::take_input())
             .map_err(|e| Error(format!("invalid backend sync payload: {e}")))?;
         let files = authoring_files(payload.files.unwrap_or_default(), payload.behavior_schemas)?;
+        let model_updates: Vec<_> = files
+            .keys()
+            .chain(payload.updated_files.iter().flat_map(|files| files.keys()))
+            .filter_map(|path| {
+                AssetUid::parse(
+                    path.strip_prefix("assets/meshes/")?
+                        .strip_suffix(".mesh.toml")?,
+                )
+                .ok()
+            })
+            .collect();
         let invalidated: Vec<AssetUid> = payload
             .invalidated_uids
             .iter()
@@ -442,6 +456,23 @@ pub fn editor_sync_backend() -> i32 {
             }
             Ok(())
         })?;
+        if !model_updates.is_empty() {
+            runtime::with(|s| -> Result<()> {
+                if s.app.active_world == Some(WORLD_MODEL_PREVIEW) {
+                    let models = EDITOR.with(|e| {
+                        let editor = e.borrow();
+                        model_updates
+                            .into_iter()
+                            .filter_map(|uid| {
+                                editor.project.registry.model(uid).map(|m| (uid, m.clone()))
+                            })
+                            .collect()
+                    });
+                    s.app.dispatch(RefreshPreviewModels(models))?;
+                }
+                Ok(())
+            })?;
+        }
         // Catalog and editor queries must not rebuild the scene or reset a preview.
         if payload.query_only {
             return Ok(b"[]".to_vec());
@@ -1666,26 +1697,72 @@ fn prepare_model_write(
     }
 }
 
-fn preview_model(
-    project: &DirectoryProject,
-    uid: AssetUid,
-) -> Result<Option<falx_runtime::scene::components::MeshDefinition>> {
-    if let Some(model) = project.model(uid)? {
-        return Ok(Some(model));
+/// A GLTF file can be inspected before any model documents have been created.
+/// Leave such renderers on the direct geometry path: their ranges and materials
+/// follow the streamed mesh, including later importer variant changes.
+fn project_asset_preview(project: &DirectoryProject, scene: &mut SceneAsset) -> Result<()> {
+    for row in &scene.entities {
+        let Some(spec) = row.read::<MeshRendererData>()? else {
+            continue;
+        };
+        let uid = spec.mesh;
+        if let Some(model) = project.model(uid)? {
+            model.validate_renderer(&scene.name, row.id, &spec)?;
+            scene.models.insert(uid, model);
+        } else {
+            ensure(
+                project.registry.get(uid).is_some_and(|r| {
+                    r.kind == ResourceKind::Mesh
+                        && matches!(
+                            falx_build::registry::classify_external_source(
+                                &r.source_file.to_ascii_lowercase()
+                            ),
+                            Some((_, MetaKind::Model))
+                        )
+                }),
+                &format!(
+                    "{} entity {}: missing {}",
+                    scene.name,
+                    row.id,
+                    falx_build::mesh_source::model_path(uid)
+                ),
+            )?;
+        }
     }
-    // A graph can use a geometry subasset without a model document.
-    // Only use the already loaded rig mesh in this preview.
-    if !project
-        .registry
-        .get(uid)
-        .is_some_and(|r| r.kind == ResourceKind::Mesh && r.sub_name.is_some())
-    {
-        return Ok(None);
+    Ok(())
+}
+
+/// A refreshed model document can change a slot without changing its geometry
+/// UID. Replace just those descriptors, preserving the camera, rig and solo state.
+struct RefreshPreviewModels(BTreeMap<AssetUid, MeshDefinition>);
+
+impl WorldCommand for RefreshPreviewModels {
+    type Reply = Result<()>;
+
+    fn apply(self, app: &mut falx_runtime::application::Application) -> Self::Reply {
+        let Some(world) = app.worlds.get_mut(&WORLD_MODEL_PREVIEW) else {
+            return Ok(());
+        };
+        for &entity in world.source_id_to_entity.values() {
+            let Some(renderer) = world.ecs.get::<MeshRenderer>(entity) else {
+                continue;
+            };
+            let table = world.ecs.resource::<MeshDescriptors>();
+            let spec = renderer.project(table)?;
+            if let Some(model) = self.0.get(&spec.mesh)
+                && table.get(renderer.handle()) != Some(model)
+            {
+                falx_runtime::scene::streaming::install_source_model(
+                    &mut world.ecs,
+                    entity,
+                    model,
+                    spec,
+                    None,
+                )?;
+            }
+        }
+        Ok(())
     }
-    let mesh = runtime::with(|s| s.app.assets.get_mesh_by_uid(uid));
-    mesh.filter(|(_, mesh)| mesh.binding.is_some())
-        .map(|(_, mesh)| falx_build::mesh_source::geometry_model(uid, &mesh.geometry_info()))
-        .transpose()
 }
 
 /// Switches the shared WebGPU viewport to Main Scene (`kind = "scene"`), Model Preview (`"model"`),
@@ -1783,12 +1860,7 @@ pub fn editor_activate_preview(
                 })?;
                 enqueue_pending_remote(&pending_remote);
                 let mut preview = build_asset_preview_scene(uid, None, anim_uid);
-                EDITOR.with(|e| {
-                    let editor = e.borrow();
-                    falx_build::mesh_source::project_scene(&mut preview, |uid| {
-                        preview_model(&editor.project, uid)
-                    })
-                })?;
+                EDITOR.with(|e| project_asset_preview(&e.borrow().project, &mut preview))?;
                 runtime::preview_scene(WORLD_MODEL_PREVIEW, &preview, &batch)?;
                 frame_preview_mesh(uid);
                 Ok(())
