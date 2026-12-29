@@ -34,10 +34,10 @@ flowchart TD
   T08["T08 · 按最终组合 Cook 与重映射 [done]"]
   T09["T09 · 拆分光照贴图与平面反射 [done]"]
   T10["T10 · 统一流送活动判断 [done]"]
-  T11["T11 · 实际组件列与共享资源表 [running]"]
+  T11["T11 · 实际组件列与共享资源表 [done]"]
   T12["T12 · 整 Cell 提交、卸载与失败回滚 [done]"]
   T13["T13 · 缓存、独立 Play 与发布交付 [done]"]
-  T14["T14 · 统一启用 v8 并移除旧路径 [blocked]"]
+  T14["T14 · 统一启用 v8 并移除旧路径"]
   T15["T15 · 八工程与跨平台工作流验收 [blocked]"]
   T16["T16 · 百万城市真实文件与性能对照"]
   T02 --> T04
@@ -160,6 +160,8 @@ Core Ultra 9 285，Release 单测试线程，无并发编译。两种树各预�
 1. 父会话在 `cell_batches` 复现 `unknown component falx.character_animator`。T11 回原会话补验 CharacterAnimator、SkinPart、SocketBinding 的正式列、图引用、安装与卸载。T12、T13 的提交保留，组合行为在 T14 复验。
 2. 工作区检查在 `asset_ops.rs` 和 `animation_graph.rs` 缺少 `DirectoryProject::is_partial`。T14 回原会话处理局部工程接口，验证主线预览方法能否处理缺少模型文档的 GLB 子网格，并复验动画角色的 v8 地图、交付和 Play。
 3. T15 保留原分支和副本。T14 通过后，只将 `687ca55..8a60a29` 的单项提交变基到新的整合点，回原会话验证玩法和八工程。完成前 T16 继续等待。
+
+- **T11 第 2 轮** · `d5cc369`。32 个持久化组件均能找到对应的 v8 列。CharacterAnimator 每行 10 B，图引用保留 AnimationGraph 类型。SkinPart 每行 4 B，SocketBinding 按偏移读取 UTF-8。Edit、Play、Release 均验证父子顺序、角色配置往返及卸载。错误资源、无效步长、动画冲突和损坏的字符串均在挂载前拒绝。无动画的 256 实体样例仍为 192、48、16 三批，共 21,648 B，模型重映射 1 次，结构迁移 0 次。原 T14 会话继续复验编辑器和交付。
 
 ## 整体验证
 
