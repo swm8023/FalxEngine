@@ -167,8 +167,8 @@ test("character fixture synchronizes footsteps, masks Fire and blocks it until R
 const cli = resolve(process.env.FALX_CLI ||
   "target/release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
 
-function runCli(project, command, ...options) {
-  execFileSync(cli, [command, "--directory", project, "--platform", "web", ...options],
+function runCli(project, command, platform = "web", ...options) {
+  execFileSync(cli, [command, "--directory", project, "--platform", platform, ...options],
     { windowsHide: true, timeout: 180000, encoding: "utf8" });
 }
 
@@ -201,7 +201,7 @@ test("Falx imports and packages the Cell → graph → geometry and clip depende
   const { project, graph, read } = await fixture(t);
   const out = join(project, ".falx/paks");
   // pack runs the disk cooker on a cold cache, traversing the entry scene.
-  runCli(project, "pack", "--output", out);
+  runCli(project, "pack", "web", "--output", out);
   const { records } = JSON.parse(await read(".falx/registry.json"));
   const entries = packageEntries(await readFile(join(out, "game.fpak")));
   const hex = uid => uid.replaceAll("-", "");
@@ -226,6 +226,20 @@ test("Falx imports and packages the Cell → graph → geometry and clip depende
   assert.equal(source.uid, graph.uid);
   assert.equal(source.skeleton, graph.skeleton);
   assert.deepEqual(source.clips.map(c => c.asset), graph.clips.map(c => c.asset));
+
+  // Compare the authored motion data after platform compression. No GPU or
+  // connected Android device is needed to exercise these package writers.
+  for (const platform of ["dx12", "vulkan", "android"]) {
+    const dir = join(project, ".falx", platform + "-paks");
+    runCli(project, "pack", platform, "--output", dir);
+    const packed = packageEntries(await readFile(join(dir, "game.fpak")));
+    for (const id of [hex(graph.uid), ...entry.deps]) {
+      const asset = packed.get(id);
+      assert.equal(asset?.kind, entries.get(id).kind, platform + ": missing asset " + id);
+      assert.ok(decode(asset.payload).equals(decode(entries.get(id).payload)),
+        platform + ": different animation data for " + id);
+    }
+  }
 });
 
 test("editor project service assembles the two actors and serves one graph on Web and PC", async t => {

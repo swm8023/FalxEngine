@@ -18,6 +18,7 @@ test("edit, sample and save a graph, then inspect two live actors and stop Play"
     server = await startTestEditor(project, false);
     // The Windows run uses a dedicated WebView2 profile at the connection screen.
     const port = process.env.FALX_TEST_CDP_PORT;
+    let graphRequests = 0;
     if (port) {
       browser = await chromium.connectOverCDP("http://127.0.0.1:" + Number(port));
       const pages = browser.contexts()[0].pages();
@@ -32,6 +33,14 @@ test("edit, sample and save a graph, then inspect two live actors and stop Play"
       browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
       page = await browser.newPage({ viewport: { width: 1680, height: 1000 } });
       page.on("pageerror", e => errors.push(e.message));
+      const source = JSON.parse(await readFile(join(project, graphPath), "utf8"));
+      await page.route(url => url.pathname.endsWith("/" + source.uid + ".fcook"), async route => {
+        if (++graphRequests === 1) {
+          await new Promise(resolve => setTimeout(resolve, 160));
+          return route.fulfill({ status: 503, body: "temporary graph interruption" });
+        }
+        return route.continue();
+      });
       await page.goto(server.base, { waitUntil: "commit" });
     }
     await page.waitForSelector('#viewport[data-assets-settled="true"]', { timeout: 90000 });
@@ -78,6 +87,7 @@ test("edit, sample and save a graph, then inspect two live actors and stop Play"
     await page.getByLabel("诊断历史").waitFor();
     await page.locator("#vt-stop").click();
     await page.locator("#animation-inspect").waitFor({ state: "detached" });
+    if (!port) assert.ok(graphRequests >= 2, "a transient graph download must be retried");
     assert.deepEqual(errors, []);
   } catch (e) {
     console.error(errors, server?.errors().slice(-1500), (await page?.locator("body").innerText())?.slice(-1800));

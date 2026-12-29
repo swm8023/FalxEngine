@@ -245,6 +245,52 @@ fn additive_layer_applies_weighted_local_delta_from_reference() {
     assert!(base[0].rotation.abs_diff_eq(expected, 1e-5));
 }
 
+#[test]
+fn two_handed_grip_remains_on_both_targets_after_spine_aim() {
+    let rig = Rig {
+        nodes: vec![
+            node("spine", None, Vec3::Y),
+            node("shoulder_l", Some(0), Vec3::X * 0.3),
+            node("elbow_l", Some(1), Vec3::X * 0.45),
+            node("hand_l", Some(2), Vec3::X * 0.4),
+            node("shoulder_r", Some(0), -Vec3::X * 0.3),
+            node("elbow_r", Some(4), -Vec3::X * 0.45),
+            node("hand_r", Some(5), -Vec3::X * 0.4),
+        ],
+        roots: vec![0],
+        ..Rig::default()
+    };
+    let skeleton = Skeleton::new(&rig).unwrap();
+    let grip = |root, target, pole| Limb {
+        root,
+        mid: root + 1,
+        tip: root + 2,
+        target,
+        pole,
+        weight: 1.,
+        normal: None,
+    };
+    let mut ik = IkTargets {
+        aim: vec![Aim {
+            bone: 0,
+            axis: Vec3::Z,
+            direction: Vec3::Z,
+            weight: 1.,
+        }],
+        limbs: vec![
+            grip(1, Vec3::new(0.02, 1.1, 0.6), Vec3::X),
+            grip(4, Vec3::new(-0.04, 1.1, 0.3), -Vec3::X),
+        ],
+    };
+    for yaw in [-0.3_f32, 0., 0.3] {
+        ik.aim[0].direction = Quat::from_rotation_y(yaw) * Vec3::Z;
+        let matrices = solve(&skeleton, &ik);
+        for arm in &ik.limbs {
+            assert!(position(matrices[arm.tip]).abs_diff_eq(arm.target, 1e-5));
+        }
+    }
+}
+
 fn position(m: Mat4) -> Vec3 {
     m.w_axis.truncate()
 }
