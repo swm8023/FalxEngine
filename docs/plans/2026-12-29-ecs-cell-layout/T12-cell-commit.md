@@ -7,6 +7,7 @@
 1. 用测试把 v8 数据送到 cell_install.rs 和 cell_box.rs。IO 只准备数据，提交前核验世界、版本、路径和请求。先预留全文件实体，后填列、重映射父子和脚本引用，最后发布活动、成员、组与资源。
 2. 在 T02 批量接口和 T11 共享表每个所有权转移点做失败注入，测试目录替换、卸载、跨 Cell 游离、旧版本保留和重试。精确记录实体、共享表、租约、回执和请求队列差异。
 3. 对照独立 World 与应用调度。用游戏查询检查同帧多个文件、单个超预算文件及失败时只能看见完整内容。通过测试入口贯通真实事务，生产版本在 T14 切换。
+4. 复核预加载距离内的驻留子 Cell 在目录替换后是否仍按新文件的激活距离流送，覆盖首次消费、靠近及显式固定。Play 挂载根文件后，首次调度前即可从 ECS 正确报告已启用的脚本，禁用或无脚本的场景不误报。失败替换保留旧会话状态。
 
 ## 写入边界
 
@@ -16,6 +17,7 @@
 - `engine/runtime/scene/assets.rs`
 - `engine/runtime/scene/streaming`
 - `engine/runtime/application`
+- `engine/runtime/gameplay/session.rs`
 - `engine/runtime/fileloader/mount.rs`
 - `engine/runtime/fileloader/cooked.rs`
 - `engine/runtime/tests/cell_commit.rs`

@@ -429,6 +429,7 @@
         "engine/runtime/scene/assets.rs",
         "engine/runtime/scene/streaming",
         "engine/runtime/application",
+        "engine/runtime/gameplay/session.rs",
         "engine/runtime/fileloader/mount.rs",
         "engine/runtime/fileloader/cooked.rs",
         "engine/runtime/tests/cell_commit.rs",
