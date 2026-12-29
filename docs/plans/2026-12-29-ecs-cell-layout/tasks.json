@@ -532,7 +532,12 @@
         "T14"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c3c4-de8b-7461-8a41-2a4bf52e3eea",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t15",
+      "worktree": ".worktree/ecs-cell-layout-t15",
+      "baseCommit": "687ca55b530282b5270c2fe5cd8871b467b97cae",
       "ownedFiles": [
         "engine/tools/map-examples.test.mjs",
         "engine/tools/browser.test.mjs",
