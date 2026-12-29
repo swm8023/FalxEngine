@@ -39,8 +39,8 @@ pub use cell_box::{
 };
 pub use level::{ActiveCell, Cell, LevelStatus, ResidenceReceipt, StreamRequest};
 pub use lod_cut::{
-    EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LodCutNode, LodTierRef,
-    MeshRenderFlags, step_lod_residency_and_cut,
+    EntityAssetLeases, GroupResidencyState, GroupResidencyTable, HlodMember, HlodProxy, Lod,
+    LodLeases, LodState, MeshRenderFlags, WorldBounds, step_lod_residency_and_cut,
 };
 pub use partition_math::{cell_coord_for_position, select_bucket_index, tightened_ranges};
 
@@ -483,7 +483,7 @@ mod tests {
         assert!(!drawn(&world, proxy_e));
         assert!(drawn(&world, bldg_e));
         assert_eq!(
-            world.ecs.get::<LodCutNode>(bldg_e).unwrap().active_lod,
+            world.ecs.get::<LodState>(bldg_e).unwrap().active_lod(),
             Some(2)
         );
 
@@ -507,7 +507,7 @@ mod tests {
         set_cam_distance(&mut world, 35.0);
         step_world_streaming(&mut world, &store, &mut lifecycle);
         assert_eq!(
-            world.ecs.get::<LodCutNode>(bldg_e).unwrap().active_lod,
+            world.ecs.get::<LodState>(bldg_e).unwrap().active_lod(),
             Some(0)
         );
 
@@ -516,7 +516,7 @@ mod tests {
         lifecycle.set_frame(10);
         step_world_streaming(&mut world, &store, &mut lifecycle);
         assert_eq!(
-            world.ecs.get::<LodCutNode>(bldg_e).unwrap().active_lod,
+            world.ecs.get::<LodState>(bldg_e).unwrap().active_lod(),
             Some(2)
         );
         assert_eq!(

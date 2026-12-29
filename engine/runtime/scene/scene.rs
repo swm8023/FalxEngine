@@ -4,7 +4,7 @@ use crate::ecs::{
 };
 use crate::fileloader::{
     cooked::{
-        CellAsset, CellId, IblAsset, LightData, Lightmap, LodMetric, MeshAsset, PreparedRecord,
+        CellAsset, CellId, IblAsset, LightData, Lightmap, MeshAsset, PreparedRecord,
         ReflectionProbe, ResolvedMaterialV2, SceneAsset, WorldManifest,
     },
     ecs_asset::{PersistentId, Record},
@@ -14,9 +14,11 @@ use crate::foundation::{
     CameraPose, PipelineId, Result, TargetId, Transform, ViewId, WorldId, ensure,
 };
 use crate::residency::AssetLifecycleManager;
-use components::MeshRendererSpec;
-use smallvec::SmallVec;
 use std::collections::HashMap;
+use streaming::lod_cut::{
+    FixedBounds,
+    rules::{LodRule, LodRuleTable, RuleEdit},
+};
 
 pub mod animation;
 pub mod assets;
@@ -30,16 +32,16 @@ pub mod streaming;
 pub use crate::application::FrameView;
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
-pub use components::{BakedLightOccluder, CellBox, Level, Lod, TransformAnimator};
+pub use components::{BakedLightOccluder, CellBox, Level, LodSpec, TransformAnimator};
 pub use mesh_descriptors::{
     MeshDescriptors, MeshExtras, MeshHandle, MeshKey, MeshRemap, MeshRenderer,
 };
 pub use streaming::{
     ActiveCell, Cell, CellMembership, CellRuntime, CellStatus, DataLayerMembership,
-    EntityAssetLeases, GroupResidencyState, GroupResidencyTable, LevelActivity, LevelStatus,
-    LodCutNode, LodTierRef, MeshRenderFlags, PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW,
-    PRIORITY_NORMAL, StreamRequest, StreamingSource, StreamingStepOutput, WorldStreamingState,
-    step_cells, step_lod_residency_and_cut,
+    EntityAssetLeases, GroupResidencyState, GroupResidencyTable, HlodMember, HlodProxy,
+    LevelActivity, LevelStatus, Lod, LodLeases, LodState, MeshRenderFlags, PRIORITY_CRITICAL,
+    PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, StreamRequest, StreamingSource,
+    StreamingStepOutput, WorldBounds, WorldStreamingState, step_cells, step_lod_residency_and_cut,
 };
 
 #[derive(Component, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -407,97 +409,68 @@ impl World {
         }
     }
 
-    fn build_lod_tier_ref(
-        metric: LodMetric,
-        hysteresis_ratio: f32,
-        preload_margin_ratio: f32,
-        threshold: f32,
-    ) -> LodTierRef {
-        let (exit_threshold, preload_margin) = match metric {
-            LodMetric::Distance => {
-                let exit = threshold * (1.0 + hysteresis_ratio);
-                let raw_margin = threshold * preload_margin_ratio;
-                let margin = if preload_margin_ratio > 0.0 {
-                    raw_margin.max(10.0).min(threshold * 0.5)
-                } else {
-                    0.0
-                };
-                (exit, margin)
-            }
-            LodMetric::ScreenSize => {
-                let exit = (threshold * (1.0 - hysteresis_ratio)).max(0.0);
-                let margin = threshold * preload_margin_ratio;
-                (exit, margin)
-            }
-        };
-        LodTierRef {
-            enter_threshold: threshold,
-            exit_threshold,
-            preload_margin,
+    fn remap_groups(&mut self, entity: Entity, ids: &HashMap<u32, u32>) {
+        if let Some(mut member) = self.ecs.get_mut::<HlodMember>(entity) {
+            member.0 = ids[&member.0];
+        }
+        if let Some(mut proxy) = self.ecs.get_mut::<HlodProxy>(entity) {
+            proxy.0 = ids[&proxy.0];
         }
     }
 
-    fn build_lod_cut_node(
-        lod: &Lod,
-        mr: Option<&MeshRendererSpec>,
-        world_pos: [f32; 3],
+    // Procedural geometry and HLOD placeholders have no model descriptor.
+    fn install_procedural_lod(
+        &mut self,
+        entity: Entity,
+        spec: &LodSpec,
+        position: [f32; 3],
         local_offset: Transform,
-    ) -> Option<LodCutNode> {
-        let tiers: Vec<LodTierRef> = if !lod.levels.is_empty() {
-            lod.levels
-                .iter()
-                .map(|lvl| {
-                    Self::build_lod_tier_ref(
-                        lod.metric,
-                        lod.hysteresis_ratio,
-                        lod.preload_margin_ratio,
-                        lvl.threshold,
-                    )
-                })
-                .collect()
-        } else if mr.is_some() {
-            vec![Self::build_lod_tier_ref(
-                lod.metric,
-                lod.hysteresis_ratio,
-                lod.preload_margin_ratio,
-                lod.effective_range(None),
-            )]
-        } else {
-            Vec::new()
-        };
-
-        // Non-mesh entities using `falx.lod` strictly for spatial `lod_range` bucketing
-        // (e.g. local point lights, behaviors, or UI) do not attach a renderable `LodCutNode`.
-        if tiers.is_empty() && lod.represents_group.is_none() && lod.parent_group.is_none() {
-            return None;
+        renderer: bool,
+    ) -> Result<()> {
+        if spec.levels.is_empty()
+            && spec.parent_group.is_none()
+            && spec.represents_group.is_none()
+            && (!renderer || spec.lod_range.is_none())
+        {
+            return Ok(());
         }
-
-        let (own_center, own_radius, use_live_transform) = match lod.bounds_override {
-            Some((center, radius)) => (Vec3::from_array(local_offset.point(center)), radius, false),
-            None => (Vec3::from_array(world_pos), 1.0, true),
+        let bounds = match spec.bounds_override {
+            Some((center, radius)) => WorldBounds {
+                center: Vec3::from_array(local_offset.point(center)),
+                radius,
+            },
+            None => WorldBounds {
+                center: Vec3::from_array(position),
+                radius: 1.,
+            },
         };
-        let entry_lod = if tiers.is_empty() {
-            0
-        } else {
-            lod.entry_lod.min((tiers.len() - 1) as u8)
-        };
-
-        Some(LodCutNode {
-            metric: lod.metric,
-            own_center,
-            own_radius,
-            use_live_transform,
-            max_range: lod.effective_range(None),
-            represents_group: lod.represents_group,
-            parent_group_id: lod.parent_group,
-            entry_lod,
-            tiers: tiers.into(),
-            target_lod: None,
-            active_lod: None,
-            leased_lods: SmallVec::new(),
-            reported_ready_as_child: false,
-            reported_ready_as_proxy: false,
-        })
+        let max_range = spec.effective_range(None);
+        let scale = spec.distance_scale;
+        let mut e = self.ecs.entity_mut(entity);
+        e.insert((Lod::single(max_range, scale), bounds));
+        if spec.bounds_override.is_some() {
+            e.insert(FixedBounds);
+        }
+        if let Some(id) = spec.parent_group {
+            e.insert(HlodMember(id));
+        }
+        if let Some(id) = spec.represents_group {
+            e.insert(HlodProxy(id));
+        }
+        if !spec.levels.is_empty() || renderer {
+            let rule = LodRule::from_lod(spec).map_err(|e| crate::foundation::Error(e.into()))?;
+            // Model handles always have a nonzero generation in the high word.
+            self.ecs
+                .get_resource_or_init::<LodRuleTable>()
+                .queue(RuleEdit::Mount {
+                    entity,
+                    source: u64::from(entity.index_u32()),
+                    rule,
+                    max_range,
+                    scale,
+                });
+        }
+        Ok(())
     }
 
     fn spawn_at(&mut self, bundle: impl Bundle, owner: Option<Entity>) -> Entity {
@@ -585,34 +558,35 @@ impl World {
                 let refs = decoded.map(|file| &file.data.instances[index]);
                 let model = e.mesh_renderer.as_ref().and_then(|m| models.get(&m.mesh));
                 let uses_model = model.is_some() || refs.is_some_and(|r| r.model.is_some());
-                let mut node = if uses_model {
-                    None
-                } else {
-                    lod.as_ref().and_then(|l| {
-                        Self::build_lod_cut_node(
-                            l,
-                            e.mesh_renderer.as_ref(),
+                let entity = self.spawn_at(base, root_parent);
+                spawned.push(entity);
+                if let Some(spec) = &lod {
+                    if !uses_model {
+                        self.install_procedural_lod(
+                            entity,
+                            spec,
                             local_transform.translation,
                             local_offset,
-                        )
-                    })
-                };
-                if let (Some(node), Some(ids)) = (&mut node, groups) {
-                    node.parent_group_id = node.parent_group_id.and_then(|g| ids.get(&g).copied());
-                    node.represents_group =
-                        node.represents_group.and_then(|g| ids.get(&g).copied());
+                            e.mesh_renderer.is_some(),
+                        )?;
+                        if let Some(ids) = groups {
+                            self.remap_groups(entity, ids);
+                        }
+                    }
+                    // Only the edit World needs exact inheritance/override provenance.
+                    // Level anchors still use their authored streaming distances.
+                    if decoded.is_some_and(|f| {
+                        f.file.entry.purpose
+                            == crate::fileloader::world_format::cell_codec::Purpose::Edit
+                    }) || row.components.contains_key("falx.level")
+                    {
+                        self.ecs.entity_mut(entity).insert(spec.clone());
+                    }
                 }
-                let entity = match (lod, node) {
-                    (Some(lod), Some(node)) => self.spawn_at((base, lod, node), root_parent),
-                    (Some(lod), None) => self.spawn_at((base, lod), root_parent),
-                    _ => self.spawn_at(base, root_parent),
-                };
-                spawned.push(entity);
                 if decoded.is_none()
                     && let Some(spec) = e.mesh_renderer
                 {
                     if let Some(definition) = model {
-                        let lod = self.ecs.get::<Lod>(entity).cloned();
                         let version = match source_revisions.entry(definition.uid) {
                             std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                             std::collections::hash_map::Entry::Vacant(e) => {
@@ -631,13 +605,8 @@ impl World {
                             version,
                             local_offset,
                         )?;
-                        if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity)
-                            && let Some(ids) = groups
-                        {
-                            node.parent_group_id =
-                                node.parent_group_id.and_then(|g| ids.get(&g).copied());
-                            node.represents_group =
-                                node.represents_group.and_then(|g| ids.get(&g).copied());
+                        if let Some(ids) = groups {
+                            self.remap_groups(entity, ids);
                         }
                     } else {
                         MeshRenderer::install_geometry(&mut self.ecs, entity, spec)?;
@@ -745,19 +714,16 @@ impl World {
                     .max(offset.z_axis.truncate().length());
                 for (&entity, refs) in destinations.iter().zip(&file.data.instances) {
                     let Some(entity) = entity else { continue };
-                    if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity) {
-                        if refs.model.is_some()
-                            && let Some(ids) = groups
-                        {
-                            node.parent_group_id =
-                                node.parent_group_id.and_then(|g| ids.get(&g).copied());
-                            node.represents_group =
-                                node.represents_group.and_then(|g| ids.get(&g).copied());
-                        }
-                        if !node.use_live_transform {
-                            node.own_center = transform.transform_point3(node.own_center);
-                            node.own_radius *= scale;
-                        }
+                    if refs.model.is_some()
+                        && let Some(ids) = groups
+                    {
+                        self.remap_groups(entity, ids);
+                    }
+                    if self.ecs.get::<FixedBounds>(entity).is_some()
+                        && let Some(mut bounds) = self.ecs.get_mut::<WorldBounds>(entity)
+                    {
+                        bounds.center = transform.transform_point3(bounds.center);
+                        bounds.radius *= scale;
                     }
                 }
             }
@@ -800,7 +766,7 @@ impl World {
             if previous != Some(layout) {
                 previous = Some(layout);
                 level = close_levels && owner.get::<components::LevelSpec>().is_some();
-                lod = owner.get::<LodCutNode>().is_some();
+                lod = owner.get::<LodLeases>().is_some();
                 fixed = owner.get::<EntityAssetLeases>().is_some();
             }
             let (parent, proxy) = if level {
@@ -839,9 +805,12 @@ impl World {
     ) -> (Option<u32>, Option<u32>) {
         let mut child_dec = None;
         let mut proxy_clear = None;
-        if lod && let Some(mut node) = owner.get_mut::<LodCutNode>() {
+        let target = lod
+            .then(|| owner.get::<LodState>().and_then(LodState::target_lod))
+            .flatten();
+        if lod && let Some(mut node) = owner.get_mut::<LodLeases>() {
             if let Some(batch) = departed.as_deref_mut() {
-                batch.lod(&node);
+                batch.lod(&node, target);
             }
             if let Some(mgr) = lifecycle.as_deref_mut() {
                 for (_, leases) in node.leased_lods.drain(..) {
@@ -852,13 +821,13 @@ impl World {
             } else {
                 node.leased_lods.clear();
             }
-            if node.reported_ready_as_child {
-                node.reported_ready_as_child = false;
-                child_dec = node.parent_group_id;
+            let child = std::mem::take(&mut node.reported_ready_as_child);
+            let proxy = std::mem::take(&mut node.reported_ready_as_proxy);
+            if child {
+                child_dec = owner.get::<HlodMember>().map(|m| m.0);
             }
-            if node.reported_ready_as_proxy {
-                node.reported_ready_as_proxy = false;
-                proxy_clear = node.represents_group;
+            if proxy {
+                proxy_clear = owner.get::<HlodProxy>().map(|m| m.0);
             }
         }
         if fixed && let Some(mut holder) = owner.get_mut::<EntityAssetLeases>() {

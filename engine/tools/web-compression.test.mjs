@@ -127,7 +127,7 @@ for (const [example, scene, id, translation, scale] of [
   ["small-scene", "main", 7, [0, 0.5, 0], [1, 1, 1]],
   ["world-streaming-demo", "world", 9, [18, 4, -18], [3, 3, 3]],
 ]) {
-  test(example + " isolates Play, retries a lost save reply and reopens v6 files", async t => {
+  test(example + " isolates Play, retries a lost save reply and reopens v7 files", async t => {
     await mkdir(verification, { recursive: true });
     const root = await mkdtemp(join(verification, "map-"));
     t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));

@@ -10,7 +10,7 @@ use falx_runtime::{
     fileloader::{cooked::CookedAsset, ecs_asset::PersistentId},
     foundation::math::Vec3,
     scene::{
-        LocalTransform, LodCutNode, World, WorldTransform,
+        HlodMember, HlodProxy, LocalTransform, Lod, World, WorldTransform,
         streaming::{CellMountBudget, demand, step_cells},
     },
 };
@@ -86,14 +86,20 @@ impl Grid {
                 .collect(),
             moves: Vec::new(),
         };
-        for (e, t, l) in w
+        for (e, t, _, _, proxy) in w
             .ecs
-            .query::<(Entity, &WorldTransform, &LodCutNode)>()
+            .query::<(
+                Entity,
+                &WorldTransform,
+                &Lod,
+                Option<&HlodMember>,
+                Option<&HlodProxy>,
+            )>()
             .iter(&w.ecs)
         {
-            if l.represents_group.is_some() {
+            if proxy.is_some() {
                 g.proxies.push(e);
-            } else if l.tiers.len() == 4 {
+            } else {
                 g.houses[block(t.model.w_axis.truncate())].push(e);
             }
         }
@@ -231,8 +237,14 @@ type Cars<'a> = (
 );
 fn tick(
     mut state: ResMut<Probe>,
-    nodes: Query<(Entity, &WorldTransform, &LodCutNode)>,
-    mut cars: Query<Cars, Without<LodCutNode>>,
+    nodes: Query<(
+        Entity,
+        &WorldTransform,
+        &Lod,
+        Option<&HlodMember>,
+        Option<&HlodProxy>,
+    )>,
+    mut cars: Query<Cars, Without<Lod>>,
 ) {
     let s = &mut *state;
     let start = Instant::now();
@@ -245,21 +257,25 @@ fn tick(
             && s.eye.distance(corner(d * 64) + Vec3::new(128., 0., 128.)) <= DISTRICT_RANGE;
     }
     let mut visit = |row| {
-        let (_, t, l): (Entity, &WorldTransform, &LodCutNode) = row;
+        let (_, t, _, member, proxy): (
+            Entity,
+            &WorldTransform,
+            &Lod,
+            Option<&HlodMember>,
+            Option<&HlodProxy>,
+        ) = row;
         let p = t.model.w_axis.truncate();
         let b = block(p);
-        if l.represents_group.is_some() {
-            if l.parent_group_id.is_none() {
+        if proxy.is_some() {
+            if member.is_none() {
                 s.districts[b / 64] = !split[b / 64];
             } else if split[b / 64] {
                 s.fine[b] = s.row[b].is_some() && s.eye.distance(p) <= DETAIL_RANGE;
                 s.proxies[b] = !s.fine[b];
             }
-        } else if l.tiers.len() == 4
-            && let Some(row) = s.row[b]
-        {
+        } else if let Some(row) = s.row[b] {
             let slot = p.z as usize % 32 / 2 * 16 + p.x as usize % 32 / 2;
-            candidates.push((row * HOUSES + slot, p, l));
+            candidates.push((row * HOUSES + slot, p));
         }
     };
     if let Some(g) = &s.grid {
@@ -276,13 +292,10 @@ fn tick(
         }
     }
     let selected = Instant::now();
-    for (i, p, node) in candidates {
+    for (i, p) in candidates {
         let distance = s.eye.distance(p);
-        s.tiers[i] = node
-            .tiers
-            .iter()
-            .position(|t| distance <= t.enter_threshold)
-            .unwrap_or(4) as u8;
+        // Independent spatial experiment uses the fixture's authored thresholds.
+        s.tiers[i] = THRESHOLDS.iter().position(|&t| distance <= t).unwrap_or(4) as u8;
     }
     let motion = Instant::now();
     let mut advance =
@@ -481,9 +494,8 @@ fn resident(steps: &[Step], trace: &[Files], indexed: bool, small: bool) {
     );
     assert_eq!(
         w.ecs
-            .query::<&LodCutNode>()
+            .query_filtered::<&Lod, Without<HlodProxy>>()
             .iter(&w.ecs)
-            .filter(|l| l.tiers.len() == 4)
             .count(),
         blocks * HOUSES
     );
@@ -636,7 +648,10 @@ fn compare() {
 // Independent full-resident editor-style search. No C trace, no pass over
 // the available file list. Also try only the file maps that already exist.
 fn nearby(w: &World, steps: &[Step]) {
-    let mut q = w.ecs.try_query::<(&WorldTransform, &LodCutNode)>().unwrap();
+    let mut q = w
+        .ecs
+        .try_query::<(&WorldTransform, &Lod, Option<&HlodProxy>)>()
+        .unwrap();
     let grid = w.ecs.resource::<Probe>().grid.as_ref();
     let mut samples = Vec::new();
     let mut existing = Vec::new();
@@ -648,9 +663,9 @@ fn nearby(w: &World, steps: &[Step]) {
         .step_by(4)
     {
         let eye = Vec3::new(s.point[0], 20., s.point[1]);
-        let mut search = |t: &WorldTransform, l: &LodCutNode| {
+        let mut search = |t: &WorldTransform, proxy: Option<&HlodProxy>| {
             let p = t.model.w_axis.truncate();
-            if l.tiers.len() == 4 && p.distance_squared(eye) <= 160. * 160. {
+            if proxy.is_none() && p.distance_squared(eye) <= 160. * 160. {
                 hits.push((p.x as u32, p.z as u32));
             }
         };
@@ -664,13 +679,13 @@ fn nearby(w: &World, steps: &[Step]) {
                 {
                     let b = (z / 8 * 8 + x / 8) * 64 + z % 8 * 8 + x % 8;
                     for &e in &g.houses[b] {
-                        let (t, l) = q.get(&w.ecs, e).unwrap();
+                        let (t, _, l) = q.get(&w.ecs, e).unwrap();
                         search(t, l);
                     }
                 }
             }
         } else {
-            for (t, l) in q.iter(&w.ecs) {
+            for (t, _, l) in q.iter(&w.ecs) {
                 search(t, l);
             }
         }
@@ -704,7 +719,7 @@ fn nearby(w: &World, steps: &[Step]) {
                     continue;
                 }
                 for &e in c.source_id_to_entity.values() {
-                    if let Ok((t, _)) = q.get(&w.ecs, e) {
+                    if let Ok((t, _, None)) = q.get(&w.ecs, e) {
                         let p = t.model.w_axis.truncate();
                         if p.distance_squared(eye) <= 25600. {
                             hits.push((p.x as u32, p.z as u32));

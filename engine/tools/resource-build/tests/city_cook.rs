@@ -97,7 +97,7 @@ impl Output {
 #[test]
 #[ignore = "64 real Play maps and their geometry, requires isolated verification directory"]
 fn city_cook() {
-    assert_eq!(MAP_VERSION, 6);
+    assert_eq!(MAP_VERSION, 7);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../build/verification/ecs-v2-h-validation/maps");
     fs::create_dir_all(&dir).unwrap();
@@ -126,7 +126,7 @@ fn city_cook() {
             &AssetRegistry::default(),
             CookPlatform::Pc,
             Purpose::Play,
-            "metro-v6",
+            "metro-v7",
             &inputs,
         )
         .unwrap();

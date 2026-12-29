@@ -3,8 +3,9 @@
 use super::*;
 use crate::ecs::BevyChildren;
 use crate::scene::streaming::{
-    LodCutNode,
+    HlodMember, LodLeases,
     edit_residency::{EditAddress, ResidenceAction, ResidenceEdit},
+    lod_cut::FixedBounds,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,7 +19,7 @@ pub struct ResidenceReceipt {
 }
 
 #[derive(Component)]
-struct DetachedRow(EditAddress);
+struct DetachedRow(EditAddress, Option<u32>);
 
 struct Branch {
     change: u64,
@@ -230,7 +231,7 @@ impl World {
             self.source_id_to_entity.remove(&source);
             self.ecs
                 .entity_mut(root)
-                .insert(DetachedRow(edit.address.clone()));
+                .insert(DetachedRow(edit.address.clone(), None));
             self.ecs
                 .resource_mut::<MountedFiles>()
                 .edits
@@ -282,13 +283,25 @@ impl World {
         for &(source, e) in &rows {
             let mut address = key.clone();
             address.path.push(source);
-            if let Some(g) = self.ecs.get::<LodSpec>(e).and_then(|lod| lod.parent_group) {
-                groups.push(g)
-            }
-            if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(e) {
-                let parent = node.parent_group_id.take();
+            let parent = self.ecs.get::<HlodMember>(e).map(|m| m.0);
+            // Remember the file-local parent before removing membership. A
+            // reloaded placement can assign different world-local group IDs.
+            let local = parent.and_then(|id| match owner {
+                None => Some(id),
+                Some(anchor) => self
+                    .ecs
+                    .resource::<MountedFiles>()
+                    .placements
+                    .get(&anchor)?
+                    .groups
+                    .as_ref()?
+                    .iter()
+                    .find_map(|(&local, &mapped)| (mapped == id).then_some(local)),
+            });
+            groups.extend(local);
+            if let Some(mut node) = self.ecs.get_mut::<LodLeases>(e) {
                 let ready = std::mem::take(&mut node.reported_ready_as_child);
-                node.use_live_transform = true;
+
                 if ready
                     && let Some(id) = parent
                     && let Some(mut table) = self.group_residency_mut()
@@ -299,8 +312,8 @@ impl World {
             }
             self.ecs
                 .entity_mut(e)
-                .remove::<(CellMembership, LevelActivity)>()
-                .insert(DetachedRow(address.clone()));
+                .remove::<(CellMembership, LevelActivity, FixedBounds, HlodMember)>()
+                .insert(DetachedRow(address.clone(), local));
             if id.is_persistent() {
                 self.source_id_to_entity.remove(&source);
             }
@@ -483,15 +496,14 @@ impl World {
                 let group = self
                     .ecs
                     .get::<LodSpec>(e)
-                    .and_then(|l| l.parent_group)
+                    .map(|l| l.parent_group)
+                    .unwrap_or_else(|| self.ecs.get::<DetachedRow>(e).and_then(|r| r.1))
                     .and_then(|g| self.mapped_group(owner, g));
-                if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(e) {
-                    node.parent_group_id =
-                        if target == Some(b.origin) && !b.redirected.contains(&source) {
-                            group
-                        } else {
-                            None
-                        };
+                if target == Some(b.origin)
+                    && !b.redirected.contains(&source)
+                    && let Some(g) = group
+                {
+                    self.ecs.entity_mut(e).insert(HlodMember(g));
                 }
                 self.ecs
                     .entity_mut(e)

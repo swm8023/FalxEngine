@@ -505,8 +505,8 @@ impl Editor {
             .source_id_to_entity
             .iter()
             .filter_map(|(&id, &entity)| {
-                let node = world.ecs.get::<falx_runtime::scene::LodCutNode>(entity)?;
-                Some((id, [node.target_lod, node.active_lod]))
+                let node = world.ecs.get::<falx_runtime::scene::LodState>(entity)?;
+                Some((id, [node.target_lod(), node.active_lod()]))
             })
             .collect();
         let Some(state) = world.streaming_state() else {

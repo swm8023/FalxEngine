@@ -37,7 +37,7 @@ pub struct LodLevelSpec {
     icon = "layers",
     order = 80
 )]
-pub struct Lod {
+pub struct LodSpec {
     /// 实体的最大可见与自动分桶距离（单位：米）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[falx(
@@ -149,7 +149,7 @@ pub struct Lod {
     pub bounds_override: Option<([f32; 3], f32)>,
 }
 
-impl Default for Lod {
+impl Default for LodSpec {
     fn default() -> Self {
         Self {
             lod_range: None,
@@ -167,7 +167,7 @@ impl Default for Lod {
     }
 }
 
-impl Lod {
+impl LodSpec {
     pub fn effective_range(&self, model: Option<f32>) -> f32 {
         self.lod_range.or(model).unwrap_or(128.)
     }
@@ -408,4 +408,3 @@ pub use CellBox as CellBoxSpec;
 pub use DataLayers as DataLayersSpec;
 pub use Level as LevelSpec;
 pub use Level as LevelRefSpec;
-pub use Lod as LodSpec;

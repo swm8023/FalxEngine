@@ -8,7 +8,7 @@ use falx_runtime::{
     application::WorldCommand,
     ecs::{Added, Commands, Component, Entity, IntoScheduleConfigs, Query, Without},
     fileloader::{cooked::GroupDesc, ecs_asset::PersistentId},
-    scene::{LocalTransform, MeshRenderer, streaming::lod_cut::LodCutNode},
+    scene::{LocalTransform, Lod, MeshRenderer},
 };
 
 pub(crate) const MAP: u8 = 10;
@@ -65,11 +65,7 @@ pub(crate) struct TrafficLane {
     pub(crate) step: f32,
 }
 
-type Arrivals = (
-    Added<MeshRenderer>,
-    Without<LodCutNode>,
-    Without<TrafficLane>,
-);
+type Arrivals = (Added<MeshRenderer>, Without<Lod>, Without<TrafficLane>);
 pub(crate) fn attach_traffic(
     mut commands: Commands,
     arrivals: Query<(Entity, &PersistentId, &MeshRenderer), Arrivals>,

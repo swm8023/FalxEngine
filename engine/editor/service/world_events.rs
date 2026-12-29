@@ -193,7 +193,7 @@ fn renderer_view(w: &World, e: Entity) -> Result<Option<Value>> {
     use falx_runtime::scene::{
         MeshDescriptors, MeshExtras, MeshRenderer,
         streaming::lod_cut::{
-            InstanceMaterialOverrides, LodCutNode, LodWindow, MeshBinding, rules::EffectiveLod,
+            InstanceMaterialOverrides, Lod, LodState, MeshBinding, rules::LodRuleTable,
         },
     };
     let Some(mr) = w.ecs.get::<MeshRenderer>(e) else {
@@ -204,12 +204,15 @@ fn renderer_view(w: &World, e: Entity) -> Result<Option<Value>> {
         .get(mr.handle())
         .ok_or_else(|| Error("retired Mesh descriptor".into()))?;
     let config = mr.project(table, w.ecs.get::<MeshExtras>(e))?;
-    let node = w.ecs.get::<LodCutNode>(e);
+    let node = w.ecs.get::<LodState>(e);
     let binding = w.ecs.get::<MeshBinding>(e);
     let game = w
         .ecs
         .get::<InstanceMaterialOverrides>(e)
         .map_or(&[][..], |v| &v.0);
+    let effective = w.ecs.get::<Lod>(e);
+    let rule = effective.and_then(|p| w.ecs.get_resource::<LodRuleTable>()?.get(p.rule_index()));
+    let authored = w.ecs.get::<falx_runtime::scene::LodSpec>(e);
     let mut tiers = Vec::with_capacity(model.levels.len());
     for i in 0..model.levels.len() {
         let draw = table.resolve(mr, i as u8, game)?;
@@ -222,30 +225,29 @@ fn renderer_view(w: &World, e: Entity) -> Result<Option<Value>> {
                 })
             })
             .collect::<Vec<_>>();
-        let threshold = node
-            .and_then(|n| n.tiers.get(i))
-            .map(|t| t.enter_threshold)
-            .filter(|t| t.is_finite() && *t != f32::MAX);
+        let threshold = rule
+            .and_then(|r| r.threshold(i))
+            .or_else(|| authored?.levels.get(i).map(|l| l.threshold))
+            .or_else(|| model.lod.thresholds.get(i).copied());
         tiers.push(
             json!({"lod":i, "geometry":draw.geometry, "threshold":threshold,"ranges":ranges}),
         );
     }
-    let effective = w.ecs.get::<EffectiveLod>(e);
     let actual = binding.and_then(MeshBinding::mesh_uid);
     let active = if node.is_none() {
         actual.map(|_| 0)
     } else {
-        node.and_then(|n| n.active_lod)
+        node.and_then(|n| n.active_lod())
     };
     Ok(Some(json!({
         "model":model,
         "component":falx_runtime::fileloader::ecs_asset::encode(&config)?,
         "tiers":tiers,
-        "target_lod":node.map_or(Some(0),|n|n.target_lod),
+        "target_lod":node.map_or(Some(0),|n|n.target_lod()),
         "active_lod":active,
-        "prefetch_lod":w.ecs.get::<LodWindow>(e).and_then(LodWindow::prefetch),
-        "range":effective.map(EffectiveLod::max_range).filter(|v|v.is_finite() && *v != f32::MAX),
-        "multiplier":effective.map(EffectiveLod::distance_scale),
+        "prefetch_lod":node.and_then(LodState::prefetch),
+        "range":effective.map(Lod::max_range).filter(|v|v.is_finite() && *v != f32::MAX),
+        "multiplier":effective.map(Lod::distance_scale),
         "bound_geometry":actual,
         "bound_materials":binding.map(MeshBinding::materials),
         "visible":binding.is_some_and(MeshBinding::is_visible)

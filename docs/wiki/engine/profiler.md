@@ -155,7 +155,7 @@ cargo test --release --locked --workspace --test city_roam -- --ignored --exact 
 
 用 [`memory::city_hlod_ecs_memory`](../../../engine/runtime/tests/city_roam/memory.rs) 在独立进程跑同一条纯 ECS 路线。驻点的 `inline` 是活跃实体组件按布局计算的内联字节数，`dense_reserved` 按表容量计，`live` 和 `peak` 是整个进程从测试开始跟踪的 Rust 堆请求量，包含虚拟文件、资产和校验数据。各项有重叠。分阶段的 `bytes_per_frame` 只统计帧计时区间内的分配请求，回收不会抵消该值。分配计数会改变耗时，比较帧时间时单独跑 `city_hlod_ecs`。
 
-用 `city_hlod_math` 单独测一次距离和四个进入阈值的比较。测试在驻点取已挂载的四档建筑，分别从连续坐标数组和组件引用读取数据，按跨区路线重复取样 1,024 次并核对两组档位和。固定样本只测算术和读取，不含 ECS 查询、滞回、预取、HLOD、资源或绑定工作。
+用 `city_hlod_math` 单独测一次距离和四个进入阈值的比较。测试在驻点取已挂载的四档建筑，分别从连续坐标数组和带规则索引的包围球读取数据，按跨区路线重复取样 1,024 次并核对两组档位和。固定样本只测算术和读取，不含 ECS 查询、滞回、预取、HLOD、资源或绑定工作。
 
 跨区 128 帧的 `boundary LOD` 分别记录扫描数、完整选档数、复用决策数和目标从一个有效档位切到另一个有效档位的次数。首次出现和退出均不计入 `switches`。目标档位可以先变化，显示要等新资源就绪。`boundary total` 另统计交给资源系统的任务数、实际重建的材质依赖图数和修改的绑定数。结合 `full binding refreshes`、读取次数和移动量判断是否存在重复工作。用 `city_hlod_progress` 逐帧从固定网格和目标 LOD 租约重建唯一资源集合，与进度系统的总数和成员逐一核对。
 
@@ -171,6 +171,8 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 ```
 
 路线在原有跨区、穿越、折返、瞬移和回访前后增加城外观测，延长落点停留以检查挂载队列排空。相机静止时车流继续运动。高速穿越时近景可能来不及展开，解读耗时要同时看 `activity` 中的实际移动车辆和精细街区数量。
+
+用 `scene::streaming::lod_cut::rules::tests::rule_layout` 检查选档组件布局。64 位 Release 下，`WorldBounds` 和 `Lod` 各 16 字节，`LodState` 为 12 字节。三列合计 44 字节。每个可选 HLOD 组号另占 4 字节。本次 Windows 测得 `LodLeases` 内联 48 字节，`MeshBinding` 24 字节。租约容器的外部分配、共享表和 ECS 预留容量单独计量。
 
 `still LOD` 的 `eligible` 是满足查询条件的节点数累计值，`visited` 是通过变化筛选后进入选档循环的行数，`evaluated` 是完整选档数。三者可以不同。即使后两项为零，读取变化标记、更新车辆和传播变换仍然消耗 CPU。结合 [System 执行顺序](ecs.md#一帧中各个-system-的工作)和单独开启的 Monitor 排查。
 

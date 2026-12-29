@@ -361,8 +361,10 @@ fn trim_leases(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_tier_leases(
-    node: &mut Mut<'_, LodCutNode>,
+    node: &mut Mut<'_, LodLeases>,
+    state: &LodState,
     job: &Job,
     targets: &mut super::super::demand::TargetChanges,
     previous: Option<&PreparedMesh>,
@@ -380,10 +382,10 @@ fn sync_tier_leases(
     let mut entry_ready = None;
     for ((i, prepared), &(_, priority)) in resolved.iter().zip(desired) {
         let ready = pass.check(prepared, priority, lifecycle);
-        if *i == node.entry_lod {
+        if *i == job.entry {
             entry_ready = Some(ready);
         }
-        if node.target_lod == Some(*i) {
+        if state.target_lod() == Some(*i) {
             target_ready = Some(ready);
         }
     }
@@ -394,11 +396,11 @@ fn sync_tier_leases(
                 node.leased_lods.push((*idx, leases));
             }
         }
-        targets.after(node);
+        targets.after(node, state.target_lod());
         return (target_ready, entry_ready);
     }
     let awaiting = target_ready == Some(false);
-    let active = node.active_lod;
+    let active = state.active_lod();
     let keys = |idx| {
         resolved
             .iter()
@@ -417,10 +419,12 @@ fn sync_tier_leases(
     let needs_trim = settled.len() != node.leased_lods.len();
     // Selection already recorded the old target when changing tiers. At the
     // same tier, a prefetch, upload or fallback may leave its keys unchanged.
-    let update_target =
-        job.retargeted || node.target_lod.is_some_and(|idx| !settled.contains(&idx));
+    let update_target = job.retargeted
+        || state
+            .target_lod()
+            .is_some_and(|idx| !settled.contains(&idx));
     if update_target && !job.retargeted {
-        targets.before(node);
+        targets.before(node, state.target_lod());
     }
 
     // A ready target can take the outgoing tier's receipts and buffer. Keep
@@ -429,7 +433,7 @@ fn sync_tier_leases(
     let mut retired = SmallVec::<[AssetLease; 2]>::new();
     if needs_trim
         && target_ready == Some(true)
-        && let Some(next) = node.target_lod
+        && let Some(next) = state.target_lod()
         && !node.leased_lods.iter().any(|&(idx, _)| idx == next)
         && let Some(slot) = node.leased_lods.iter().position(|(idx, _)| {
             Some(*idx) == active && keys(*idx).is_empty() && retained(*idx).is_none()
@@ -480,13 +484,19 @@ fn sync_tier_leases(
         });
     }
     if update_target {
-        targets.after(node);
+        targets.after(node, state.target_lod());
     }
     (target_ready, entry_ready)
 }
 
-fn report_ready(node: &mut Mut<LodCutNode>, groups: &mut GroupResidencyTable, ready: bool) {
-    if let Some(id) = node.parent_group_id
+fn report_ready(
+    node: &mut Mut<LodLeases>,
+    parent: Option<u32>,
+    proxy: Option<u32>,
+    groups: &mut GroupResidencyTable,
+    ready: bool,
+) {
+    if let Some(id) = parent
         && node.reported_ready_as_child != ready
         && let Some(group) = groups.get_mut(id)
     {
@@ -497,7 +507,7 @@ fn report_ready(node: &mut Mut<LodCutNode>, groups: &mut GroupResidencyTable, re
             group.ready_children.saturating_sub(1)
         };
     }
-    if let Some(id) = node.represents_group
+    if let Some(id) = proxy
         && let Some(group) = groups.get_mut(id)
     {
         if node.reported_ready_as_proxy != ready {
@@ -520,7 +530,12 @@ pub(crate) fn material_demand(
     mut renderers: Query<(
         Option<&MeshRenderer>,
         Option<&MeshExtras>,
-        Option<&mut LodCutNode>,
+        Option<(
+            &mut LodLeases,
+            &LodState,
+            Option<&HlodMember>,
+            Option<&HlodProxy>,
+        )>,
         Option<&InstanceMaterialOverrides>,
         Option<&MeshBinding>,
         Option<&mut CachedBindings>,
@@ -649,9 +664,12 @@ pub(crate) fn material_demand(
             tiers: job.tiers.clone(),
             meshes: MeshKeys::new(&job.tiers, previous),
         };
-        if let Some(node) = node.as_mut() {
+        if let Some((node, state, member, rep)) = node.as_mut() {
+            let parent = member.map(|m| m.0);
+            let proxy = rep.map(|m| m.0);
             let (ready, entry_ready) = sync_tier_leases(
                 node,
+                state,
                 job,
                 &mut work.targets,
                 previous,
@@ -660,7 +678,7 @@ pub(crate) fn material_demand(
                 stats,
             );
             job.checked = ready.map(|ready| (lifecycle.readiness_revision(), ready));
-            if (node.represents_group.is_some() || node.parent_group_id.is_some())
+            if (proxy.is_some() || parent.is_some())
                 && let Some(groups) = groups.as_mut()
             {
                 let ready = entry_ready.unwrap_or_else(|| {
@@ -668,15 +686,15 @@ pub(crate) fn material_demand(
                         && job
                             .tiers
                             .iter()
-                            .any(|(idx, p)| *idx == node.entry_lod && p.ready(lifecycle))
+                            .any(|(idx, p)| *idx == job.entry && p.ready(lifecycle))
                 });
-                if (node.parent_group_id.is_some() && node.reported_ready_as_child != ready)
-                    || node.represents_group.is_some_and(|id| {
+                if (parent.is_some() && node.reported_ready_as_child != ready)
+                    || proxy.is_some_and(|id| {
                         node.reported_ready_as_proxy != ready
                             || groups.get(id).is_some_and(|g| g.self_ready != ready)
                     })
                 {
-                    report_ready(node, groups, ready);
+                    report_ready(node, parent, proxy, groups, ready);
                 }
             }
             if holder.is_none() {
@@ -793,7 +811,7 @@ mod tests {
             wall,
             Arc::new(crate::fileloader::cooked::ResolvedMaterialV2::default_standard_lit()),
         );
-        let lod = crate::scene::Lod {
+        let lod = crate::scene::LodSpec {
             lod_range: Some(100.),
             entry_lod: 1,
             hysteresis_ratio: 0.,

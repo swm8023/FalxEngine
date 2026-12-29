@@ -8,14 +8,14 @@ use crate::ecs::Tick;
 #[derive(Default)]
 pub(super) struct ChangedInputs {
     bits: fixedbitset::FixedBitSet,
-    pub lod: bool,
+    pub lod: Vec<Entity>,
     pub fixed: Vec<Entity>,
 }
 
 impl ChangedInputs {
     pub fn clear(&mut self) {
         self.bits.clear();
-        self.lod = false;
+        self.lod.clear();
         self.fixed.clear();
     }
 
@@ -27,7 +27,7 @@ impl ChangedInputs {
         if !self.contains(entity) {
             self.bits.grow_and_insert(entity.index_u32() as usize);
             if lod {
-                self.lod = true;
+                self.lod.push(entity);
             } else {
                 self.fixed.push(entity);
             }
@@ -81,27 +81,82 @@ pub(super) fn collect_input_ticks(
 /// The distance comparisons used by selection are all of the form d <= t.
 /// Keeping the open lower / closed upper bounds preserves ties exactly, even
 /// with overlapping preload and hysteresis bands or nonuniform tier spacing.
-#[derive(Component, Default)]
-pub struct LodWindow {
+#[derive(Component, Default, Clone, Copy, Debug)]
+#[repr(C)]
+pub struct LodState {
     lower: f32,
     upper: f32,
-    force_entry: bool,
-    outside: bool,
-    pub(super) prefetch: Option<u8>,
-    pub(super) visible: bool,
-    // Effective demand after activity and visibility gating. An input edit,
-    // removal, view or layer change always refreshes this before use.
-    pub(super) demand: Option<AssetLoadMode>,
+    active: u8,
+    target: u8,
+    prefetch: u8,
+    flags: u8,
 }
 
-impl LodWindow {
-    /// Adjacent tier requested for warming, separate from the bound and target tiers.
+const ACTIVE: u8 = 1;
+const TARGET: u8 = 2;
+const PREFETCH: u8 = 4;
+const OUTSIDE: u8 = 8;
+const FORCE: u8 = 16;
+const VISIBLE: u8 = 32;
+const MODE: u8 = 6;
+
+impl LodState {
+    // A validity bit per tier leaves all 256 tier ordinals available.
+    pub fn active_lod(&self) -> Option<u8> {
+        self.has(ACTIVE).then_some(self.active)
+    }
+    pub fn target_lod(&self) -> Option<u8> {
+        self.has(TARGET).then_some(self.target)
+    }
     pub fn prefetch(&self) -> Option<u8> {
-        self.prefetch
+        self.has(PREFETCH).then_some(self.prefetch)
+    }
+    fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+    fn set(&mut self, bit: u8, enabled: bool) {
+        self.flags = (self.flags & !bit) | if enabled { bit } else { 0 };
+    }
+    pub(super) fn set_active(&mut self, value: Option<u8>) {
+        if self.active_lod() != value {
+            self.active = value.unwrap_or_default();
+            self.set(ACTIVE, value.is_some());
+            // Hysteresis depends on what was actually committed.
+            self.lower = f32::INFINITY;
+        }
+    }
+    pub(in crate::scene) fn set_target(&mut self, value: Option<u8>) {
+        self.target = value.unwrap_or_default();
+        self.set(TARGET, value.is_some());
+    }
+    pub(super) fn set_prefetch(&mut self, value: Option<u8>) {
+        self.prefetch = value.unwrap_or_default();
+        self.set(PREFETCH, value.is_some());
+    }
+    pub(super) fn visible(&self) -> bool {
+        self.has(VISIBLE)
+    }
+    pub(super) fn demand(&self) -> Option<AssetLoadMode> {
+        match self.flags >> MODE {
+            1 => Some(AssetLoadMode::Auto),
+            2 => Some(AssetLoadMode::OnDemand),
+            3 => Some(AssetLoadMode::AlwaysResident),
+            _ => None,
+        }
+    }
+    pub(super) fn gates(&mut self, visible: bool, demand: Option<AssetLoadMode>) {
+        self.set(VISIBLE, visible);
+        let mode = match demand {
+            None => 0,
+            Some(AssetLoadMode::Auto) => 1,
+            Some(AssetLoadMode::OnDemand) => 2,
+            Some(AssetLoadMode::AlwaysResident) => 3,
+        };
+        self.flags = (self.flags & ((1 << MODE) - 1)) | (mode << MODE);
     }
 
     pub(super) fn hit(&self, value: f32, outside: bool, force: bool) -> bool {
-        self.outside == outside && self.contains(value, force)
+        self.has(OUTSIDE) == outside && self.contains(value, force)
     }
 
     /// Compare the unscaled range gate separately. Folding it into a rounded
@@ -115,8 +170,8 @@ impl LodWindow {
         force: bool,
         proxy: bool,
     ) {
-        self.outside = outside;
-        self.force_entry = force;
+        self.set(OUTSIDE, outside);
+        self.set(FORCE, force);
         self.lower = f32::NEG_INFINITY;
         self.upper = f32::INFINITY;
         if proxy || rule.metric != LodMetric::Distance || value.is_nan() {
@@ -139,25 +194,8 @@ impl LodWindow {
         }
     }
 
-    pub(super) fn record(&mut self, node: &LodCutNode, d: f32, force_entry: bool, visible: bool) {
-        self.visible = visible;
-        self.force_entry = force_entry;
-        self.lower = f32::NEG_INFINITY;
-        self.upper = f32::INFINITY;
-        if node.represents_group.is_some() || node.metric != LodMetric::Distance || d.is_nan() {
-            self.lower = f32::INFINITY;
-            return;
-        }
-        self.bound(d, node.max_range);
-        for tier in node.tiers.iter() {
-            self.bound(d, tier.enter_threshold);
-            self.bound(d, tier.exit_threshold);
-            self.bound(d, tier.enter_threshold + tier.preload_margin);
-        }
-    }
-
     pub(super) fn contains(&self, d: f32, force_entry: bool) -> bool {
-        self.force_entry == force_entry && self.lower < d && d <= self.upper
+        self.has(FORCE) == force_entry && self.lower < d && d <= self.upper
     }
 }
 
@@ -176,11 +214,8 @@ impl GroupMembers {
         self.removed.grow_and_insert(entity.index_u32() as usize);
     }
 
-    pub fn add(&mut self, entity: Entity, node: &LodCutNode) {
-        for id in [node.parent_group_id, node.represents_group]
-            .into_iter()
-            .flatten()
-        {
+    pub fn add(&mut self, entity: Entity, parent: Option<u32>, proxy: Option<u32>) {
+        for id in [parent, proxy].into_iter().flatten() {
             self.pending.push((id, entity));
         }
     }

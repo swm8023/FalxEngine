@@ -1,7 +1,6 @@
 //! Stage 3 unified flat LOD / multi-level HLOD residency & atomic zero-flicker cut system.
 //!
-//! Every `falx.lod` entity (single-LOD, multi-tier LOD, HLOD0, HLOD1, ...) shares one uniform
-//! `LodCutNode` representation and a flat O(1) parent-gated `GroupResidencyTable`.
+//! Selection touches numeric inputs only. HLOD membership and binding receipts are separate.
 
 use super::cell_box::{
     CellMembership, CellStatus, PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL,
@@ -44,13 +43,16 @@ mod removal;
 mod rule_tests;
 pub mod rules;
 mod selection;
-pub use filter::LodWindow;
+pub use filter::LodState;
 use filter::{MeshChanges, MeshKeys};
+pub use rules::Lod;
 
 pub(crate) use binding::material_demand;
 pub(crate) use commit::commit_bindings;
 pub(crate) use removal::release_pending;
-pub(crate) use selection::{mesh_demand, select_lod};
+pub(crate) use selection::{
+    mesh_demand, prepare_lod, queue_lod_demand, select_lod, update_world_bounds,
+};
 
 /// A world's requested render layers. The preparation system uses their union,
 /// while each culling pass consumes only its own mask. Zero disables a view.
@@ -133,72 +135,40 @@ impl MeshRenderFlags {
     }
 }
 
-/// Runtime descriptor for one LOD tier inside a unified `LodCutNode`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LodTierRef {
-    /// Active enter threshold: upper distance bound (`Distance`) or lower screen size (`ScreenSize`).
-    pub enter_threshold: f32,
-    /// Hysteresis exit threshold: `>= enter_threshold` (`Distance`) or `<= enter_threshold` (`ScreenSize`).
-    pub exit_threshold: f32,
-    /// Preload margin beyond `enter_threshold`.
-    pub preload_margin: f32,
+/// Current world-space sampling sphere. Static overrides opt out of transform propagation.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct WorldBounds {
+    pub center: Vec3,
+    pub radius: f32,
 }
 
-/// Unified flat ECS node shared identically by single-mesh `falx.lod`, multi-LOD entities,
-/// intermediate HLOD0 clusters, and coarse HLOD1+ clusters.
-///
-/// An intermediate HLOD0 entity may carry BOTH `represents_group = Some(G0)` AND
-/// `parent_group_id = Some(G1)` simultaneously.
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Default)]
+pub struct FixedBounds;
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct HlodMember(pub u32);
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct HlodProxy(pub u32);
+
+/// Owned by the binding pass. Selection never visits lease vectors.
+#[derive(Component, Default, Debug)]
 #[component(on_remove = removal::lod_removed)]
-#[require(LodWindow, rules::EffectiveLod)]
-// Keep the fields read on every camera move together, ahead of the tier
-// descriptors and inline lease storage. No second copy of the bounds is needed.
-#[repr(C)]
-pub struct LodCutNode {
-    pub own_center: Vec3,
-    pub own_radius: f32,
-    /// Optional parent HLOD group ID that this entity replaces when split (`falx.lod.parent_group`).
-    pub parent_group_id: Option<u32>,
-    /// Optional coarse HLOD group ID that this entity represents (`falx.lod.represents_group`).
-    pub represents_group: Option<u32>,
-    pub metric: LodMetric,
-    pub use_live_transform: bool,
-    pub entry_lod: u8,
-    /// The selected display tier. Adjacent prefetch and an outgoing binding are separate.
-    pub target_lod: Option<u8>,
-    /// Currently displayed LOD tier index (`None` when hidden/cut-off or not yet `GpuReady`).
-    pub active_lod: Option<u8>,
+pub struct LodLeases {
+    pub leased_lods: SmallVec<[(u8, Vec<AssetLease>); 1]>,
     pub reported_ready_as_child: bool,
     pub reported_ready_as_proxy: bool,
-    pub max_range: f32,
-    pub tiers: Arc<[LodTierRef]>,
-    /// Per-tier active leases so close `LOD0` can be released and evicted early while coarser tiers remain resident.
-    pub leased_lods: SmallVec<[(u8, Vec<AssetLease>); 2]>,
 }
 
-fn is_within_preload(metric: LodMetric, metric_value: f32, tier: &LodTierRef) -> bool {
-    match metric {
-        LodMetric::Distance => metric_value <= tier.enter_threshold + tier.preload_margin,
-        LodMetric::ScreenSize => {
-            metric_value >= (tier.enter_threshold - tier.preload_margin).max(0.0)
-        }
-    }
-}
-
-fn is_within_enter(metric: LodMetric, metric_value: f32, tier: &LodTierRef) -> bool {
-    match metric {
-        LodMetric::Distance => metric_value <= tier.enter_threshold,
-        LodMetric::ScreenSize => metric_value >= tier.enter_threshold,
-    }
-}
-
-fn is_within_exit(metric: LodMetric, metric_value: f32, tier: &LodTierRef) -> bool {
-    match metric {
-        LodMetric::Distance => metric_value <= tier.exit_threshold,
-        LodMetric::ScreenSize => metric_value >= tier.exit_threshold,
-    }
-}
+pub(crate) type LodComponents = (
+    Lod,
+    WorldBounds,
+    LodState,
+    FixedBounds,
+    HlodMember,
+    HlodProxy,
+    LodLeases,
+);
 
 /// One flat O(1) entry in `GroupResidencyTable` coordinating atomic swaps between a coarse HLOD
 /// representative and its replacement children (which may themselves be finer HLOD representatives).
@@ -486,7 +456,7 @@ pub struct BindingStats {
     /// Rows visited by the selection loop after stationary filtering.
     pub lod_visited: usize,
     pub lod_selected: usize,
-    /// Indexed reads only. Legacy inline tiers never touch the rule table.
+    /// Distance-window hits and single-tier gates bypass the rule table.
     pub lod_rule_reads: usize,
     pub lod_reused: usize,
     /// Both the previous and next targets exist and refer to different tiers.
@@ -508,6 +478,7 @@ enum TierReuse {
 
 struct Job {
     entity: Entity,
+    entry: u8,
     retargeted: bool,
     visible: bool,
     manual: bool,
@@ -531,7 +502,7 @@ enum Invalidation {
 #[derive(Resource, Default)]
 pub(crate) struct BindingWork {
     pub(super) targets: super::demand::TargetChanges,
-    last_commit: Option<crate::ecs::Tick>,
+    invalidated: crate::ecs::entity::EntityHashMap<Invalidation>,
     detached: removal::Detached,
     jobs: Vec<Job>,
     split_groups: Vec<u32>,
@@ -556,54 +527,24 @@ pub(crate) struct BindingWork {
     retirements: usize,
     removed: HashSet<Entity>,
     graphs: HashMap<u64, (Weak<PreparedMesh>, u64, u64)>,
-    tier_sets: HashMap<u64, Weak<[LodTierRef]>>,
+    camera_changed: bool,
+    reset_windows: bool,
+    decisions: Vec<selection::Decision>,
 }
 
-fn select_ideal_lod_tier(
-    node: &LodCutNode,
-    metric_val: f32,
-    force_keep_entry: bool,
-) -> Option<usize> {
-    if node.tiers.is_empty() {
-        return None;
-    }
-    let out_of_range = match node.metric {
-        LodMetric::Distance => metric_val > node.max_range && !force_keep_entry,
-        LodMetric::ScreenSize => false,
-    };
-    if out_of_range {
-        if let Some(cur) = node.active_lod.map(|v| v as usize)
-            && let Some(cur_tier) = node.tiers.get(cur)
-            && is_within_exit(node.metric, metric_val, cur_tier)
-        {
-            return Some(cur);
-        }
-        return None;
-    }
-
-    let mut raw_best = None;
-    for (idx, tier) in node.tiers.iter().enumerate() {
-        if is_within_enter(node.metric, metric_val, tier) {
-            raw_best = Some(idx);
-            break;
-        }
-    }
-    let raw_best = raw_best.unwrap_or_else(|| {
-        if force_keep_entry {
-            (node.entry_lod as usize).min(node.tiers.len() - 1)
-        } else {
-            node.tiers.len() - 1
-        }
-    });
-
-    if let Some(cur) = node.active_lod.map(|v| v as usize)
-        && raw_best > cur
-        && let Some(cur_tier) = node.tiers.get(cur)
-        && is_within_exit(node.metric, metric_val, cur_tier)
-    {
-        return Some(cur);
-    }
-    Some(raw_best)
+pub(crate) fn systems() -> crate::ecs::schedule::ScheduleConfigs<crate::ecs::system::ScheduleSystem>
+{
+    (
+        rules::apply_lod_rules,
+        update_world_bounds,
+        prepare_lod,
+        select_lod,
+        queue_lod_demand,
+        mesh_demand,
+        material_demand,
+        commit_bindings,
+    )
+        .chain()
 }
 
 #[derive(Resource)]
@@ -612,16 +553,7 @@ struct StandaloneBindings(Schedule);
 impl Default for StandaloneBindings {
     fn default() -> Self {
         let mut schedule = Schedule::default();
-        schedule.add_systems(
-            (
-                rules::apply_lod_rules,
-                select_lod,
-                mesh_demand,
-                material_demand,
-                commit_bindings,
-            )
-                .chain(),
-        );
+        schedule.add_systems(systems());
         Self(schedule)
     }
 }
@@ -704,28 +636,9 @@ mod mesh_bindings {
         ));
         table.reindex();
         world.ecs.insert_resource(table);
-        let node = |proxy: bool| LodCutNode {
-            own_center: Vec3::ZERO,
-            own_radius: 1.,
-            use_live_transform: false,
-            metric: LodMetric::Distance,
-            max_range: 100.,
-            parent_group_id: (!proxy).then_some(7),
-            represents_group: proxy.then_some(7),
-            entry_lod: 0,
-            tiers: Arc::from([LodTierRef {
-                enter_threshold: 100.,
-                exit_threshold: 110.,
-                preload_margin: 5.,
-            }]),
-            target_lod: None,
-            active_lod: None,
-            leased_lods: SmallVec::new(),
-            reported_ready_as_child: false,
-            reported_ready_as_proxy: false,
-        };
-        let proxy = world.ecs.spawn(node(true)).id();
-        let child = world.ecs.spawn(node(false)).id();
+        let node = Lod::single(100., 1.);
+        let proxy = world.ecs.spawn((node, HlodProxy(7))).id();
+        let child = world.ecs.spawn((node, HlodMember(7))).id();
         for entity in [proxy, child] {
             MeshRenderer::install_geometry(
                 &mut world.ecs,
@@ -750,11 +663,7 @@ mod mesh_bindings {
         frame(&mut world, 20., true);
         frame(&mut world, 24., true);
         frame(&mut world, 24.0_f32.next_up(), false);
-        world
-            .ecs
-            .entity_mut(child)
-            .remove::<LodCutNode>()
-            .insert(node(false));
+        world.ecs.entity_mut(child).remove::<Lod>().insert(node);
         frame(&mut world, 20., true);
         let members = world.ecs.resource::<BindingWork>().members.get(7);
         assert_eq!(members.len(), 2);
@@ -780,29 +689,7 @@ mod mesh_bindings {
             .collect();
         let moving = world
             .ecs
-            .spawn((
-                WorldTransform::default(),
-                LodCutNode {
-                    metric: LodMetric::Distance,
-                    own_center: Vec3::ZERO,
-                    own_radius: 1.,
-                    use_live_transform: true,
-                    max_range: 10.,
-                    represents_group: None,
-                    parent_group_id: None,
-                    entry_lod: 0,
-                    tiers: Arc::from([LodTierRef {
-                        enter_threshold: 10.,
-                        exit_threshold: 12.,
-                        preload_margin: 0.,
-                    }]),
-                    target_lod: None,
-                    active_lod: None,
-                    leased_lods: SmallVec::new(),
-                    reported_ready_as_child: false,
-                    reported_ready_as_proxy: false,
-                },
-            ))
+            .spawn((WorldTransform::default(), Lod::single(10., 1.)))
             .id();
         MeshRenderer::install_geometry(&mut world.ecs, moving, renderer.clone()).unwrap();
         let mut step = |world: &mut World| {
@@ -998,6 +885,8 @@ mod mesh_bindings {
                 .unwrap();
         let camera = world.views[0].main_camera;
         let entity = world.source_id_to_entity[&1];
+        assert!(world.ecs.get::<LodSpec>(entity).is_none());
+        assert!(world.ecs.get::<Lod>(entity).is_some());
         let current = |world: &World| {
             let mut mr = MeshRenderer::projection(&world.ecs, entity).unwrap();
             assert!(
@@ -1040,7 +929,7 @@ mod mesh_bindings {
             world
                 .ecs
                 .entity(entity)
-                .get_ref::<LodCutNode>()
+                .get_ref::<LodState>()
                 .unwrap()
                 .last_changed()
         };
@@ -1091,15 +980,20 @@ mod mesh_bindings {
             lifecycle.entry(far, ResourceKind::Mesh).unwrap().ref_count,
             0
         );
-        let node = world.ecs.get::<LodCutNode>(entity).unwrap();
-        let exit = node.tiers[0].exit_threshold;
-        let mut window = LodWindow::default();
-        window.record(node, exit, false, true);
+        let input = world.ecs.get::<Lod>(entity).unwrap();
+        let rule = world
+            .ecs
+            .resource::<rules::LodRuleTable>()
+            .get(input.index)
+            .unwrap();
+        let exit = rule.bands[0].exit;
+        let mut window = LodState::default();
+        window.record_rule(rule, exit, false, false, false);
         assert!(window.contains(exit, false));
         assert!(!window.contains(exit.next_up(), false));
         assert!(!window.contains(exit, true));
-        let preload = node.tiers[0].enter_threshold + node.tiers[0].preload_margin;
-        window.record(node, preload.next_up(), false, true);
+        let preload = rule.bands[0].preload;
+        window.record_rule(rule, preload.next_up(), false, false, false);
         assert!(!window.contains(preload, false));
         assert!(window.contains(preload.next_up(), false));
         assert_eq!(
@@ -1126,10 +1020,10 @@ mod mesh_bindings {
             lifecycle.entry(near, ResourceKind::Mesh).unwrap().ref_count,
             0
         );
-        // Removing LodCutNode promotes the same renderer to fixed ownership.
+        // Removing Lod promotes the same renderer to fixed ownership.
         world.ecs.entity_mut(entity).insert(AssetLoadMode::Auto);
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
-        world.ecs.entity_mut(entity).remove::<LodCutNode>();
+        world.ecs.entity_mut(entity).remove::<Lod>();
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert_eq!(
             lifecycle.entry(near, ResourceKind::Mesh).unwrap().ref_count,

@@ -1,7 +1,7 @@
 //! CPU-only Play benchmark. Run with cargo test --release --locked -p falx-runtime
 //! --test city_roam -- --ignored --nocapture --test-threads=1.
 //! All routes include asset installation, game schedules and residency queues.
-//! ECS-only runs skip RenderScene extraction. File runs use the v6 Cook output.
+//! ECS-only runs skip RenderScene extraction. File runs use the v7 Cook output.
 //! GPU acknowledgements here are simulated, see city_gpu for pixel verification.
 #[path = "city_roam/city.rs"]
 mod city;
@@ -9,19 +9,19 @@ mod city;
 mod files;
 
 #[test]
-#[ignore = "run falx-build city_cook before reading the v6 files"]
+#[ignore = "run falx-build city_cook before reading the v7 files"]
 fn city_hlod_files() {
     run_route(true, true);
 }
 
 #[test]
-#[ignore = "v6 CPU extraction, simulated GPU acknowledgements"]
+#[ignore = "v7 CPU extraction, simulated GPU acknowledgements"]
 fn city_hlod_extract() {
     run_route(false, true);
 }
 
 #[test]
-#[ignore = "isolated allocator measurement with actual v6 files"]
+#[ignore = "isolated allocator measurement with actual v7 files"]
 fn city_hlod_heap() {
     memory::measure(|| run_route(true, true));
 }
@@ -600,7 +600,7 @@ fn run_route(ecs_only: bool, disk: bool) {
 #[test]
 #[ignore = "isolate raw distance and four thresholds on resident buildings, no hysteresis or IO"]
 fn city_hlod_math() {
-    use falx_runtime::scene::LodCutNode;
+    use falx_runtime::scene::{Lod, WorldBounds, streaming::lod_cut::rules::LodRuleTable};
     use std::hint::black_box;
     let mut r = Roam::metropolis();
     r.ecs_only = true;
@@ -611,11 +611,25 @@ fn city_hlod_math() {
         }
     }
     let ecs = &r.app.worlds[&WORLD].ecs;
-    let mut query = ecs.try_query::<&LodCutNode>().unwrap();
-    let buildings: Vec<_> = query.iter(ecs).filter(|n| n.tiers.len() == 4).collect();
+    let rules = ecs.resource::<LodRuleTable>();
+    let mut query = ecs.try_query::<(&WorldBounds, &Lod)>().unwrap();
+    let buildings: Vec<_> = query
+        .iter(ecs)
+        .filter(|(_, l)| {
+            rules
+                .get(l.rule_index())
+                .is_some_and(|r| r.level_count() == 4)
+        })
+        .collect();
     assert!(buildings.len() >= 10_000);
-    let centers: Vec<_> = buildings.iter().map(|n| n.own_center).collect();
-    let thresholds: [f32; 4] = std::array::from_fn(|i| buildings[0].tiers[i].enter_threshold);
+    let centers: Vec<_> = buildings.iter().map(|(n, _)| n.center).collect();
+    let thresholds: [f32; 4] = std::array::from_fn(|i| {
+        rules
+            .get(buildings[0].1.rule_index())
+            .unwrap()
+            .threshold(i)
+            .unwrap()
+    });
     println!("buildings={} thresholds={thresholds:?}", buildings.len());
     let mut packed = Vec::with_capacity(1024);
     let mut indirect = Vec::with_capacity(1024);
@@ -638,11 +652,11 @@ fn city_hlod_math() {
         let now = Instant::now();
         let from_nodes: usize = black_box(&buildings)
             .iter()
-            .map(|n| {
-                let d = eye.distance(n.own_center);
-                n.tiers
-                    .iter()
-                    .position(|t| d <= t.enter_threshold)
+            .map(|(bounds, input)| {
+                let d = eye.distance(bounds.center);
+                let rule = rules.get(input.rule_index()).unwrap();
+                (0..rule.level_count())
+                    .position(|i| d <= rule.threshold(i).unwrap())
                     .unwrap_or(4)
             })
             .sum();
@@ -651,13 +665,13 @@ fn city_hlod_math() {
         assert_eq!(dense, from_nodes);
     }
     city::report("packed", &mut packed);
-    city::report("node_refs", &mut indirect);
+    city::report("rule_lookup", &mut indirect);
 }
 
 #[test]
 #[ignore = "independent full target-set check on every frame of the dense city"]
 fn city_hlod_progress() {
-    use falx_runtime::scene::{EntityAssetLeases, LodCutNode, streaming::demand};
+    use falx_runtime::scene::{EntityAssetLeases, LodLeases, LodState, streaming::demand};
     let mut r = Roam::metropolis();
     r.ecs_only = true;
     let mut expected = HashSet::new();
@@ -670,10 +684,10 @@ fn city_hlod_progress() {
                 expected.extend(holder.leases.iter().map(|l| (l.uid, l.kind)));
             }
         }
-        if let Some(mut lods) = ecs.try_query::<&LodCutNode>() {
-            for node in lods.iter(ecs) {
+        if let Some(mut lods) = ecs.try_query::<(&LodState, &LodLeases)>() {
+            for (state, node) in lods.iter(ecs) {
                 for (tier, leases) in &node.leased_lods {
-                    if Some(*tier) == node.target_lod {
+                    if Some(*tier) == state.target_lod() {
                         expected.extend(leases.iter().map(|l| (l.uid, l.kind)));
                     }
                 }

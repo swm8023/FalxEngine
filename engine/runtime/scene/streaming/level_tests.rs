@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn v6_level_from_mount_keeps_local_tables_and_placement() {
+fn v7_level_from_mount_keeps_local_tables_and_placement() {
     use crate::{
         fileloader::{
             cooked::MaterialSlot,
@@ -177,9 +177,10 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
     camera(&mut ordinary, 0.);
     step_world_streaming(&mut ordinary, &generic, &mut Default::default());
     let tower = ordinary.resolve_instance_path(&[10]).unwrap();
+    assert_eq!(ordinary.ecs.get::<LodSpec>(tower), Some(&lod));
     assert!(
         ordinary.ecs.get::<MeshRenderer>(tower).is_some(),
-        "generic Cell load discarded v6 model table"
+        "generic Cell load discarded v7 model table"
     );
     drop(loader);
     std::fs::remove_file(dir.join(path)).unwrap();
@@ -301,9 +302,9 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
     let b = world.resolve_instance_path(&[2, 10]).unwrap();
     for (obj, x) in [(a, 507.), (b, -493.)] {
         let renderer = world.ecs.get::<MeshRenderer>(obj).unwrap();
-        let node = world.ecs.get::<LodCutNode>(obj).unwrap();
-        assert_eq!(node.own_center.x, x);
-        assert_eq!(node.max_range, 100.);
+        let node = world.ecs.get::<WorldBounds>(obj).unwrap();
+        assert_eq!(node.center.x, x);
+        assert_eq!(world.ecs.get::<Lod>(obj).unwrap().max_range(), 100.);
         let table = world.ecs.resource::<MeshDescriptors>();
         assert_eq!(table.key(renderer.handle()).unwrap().uid, uid("building"));
         assert_eq!(
@@ -323,8 +324,8 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
         );
     }
     assert_ne!(
-        world.ecs.get::<LodCutNode>(a).unwrap().parent_group_id,
-        world.ecs.get::<LodCutNode>(b).unwrap().parent_group_id
+        world.ecs.get::<HlodMember>(a).unwrap().0,
+        world.ecs.get::<HlodMember>(b).unwrap().0
     );
     let handle = world.ecs.get::<MeshRenderer>(a).unwrap().handle();
     assert_eq!(
@@ -1498,21 +1499,17 @@ fn sibling_exit_publishes_group_counts_before_hooks_and_flushes_each_removal() {
             .id(),
     );
     for &entity in &members {
-        let mut node = World::build_lod_cut_node(
-            &LodSpec {
-                parent_group: Some(7),
-                ..Default::default()
-            },
-            None,
-            [0.; 3],
-            Default::default(),
-        )
-        .unwrap();
-        node.reported_ready_as_child = true;
+        let mut node = LodLeases {
+            reported_ready_as_child: true,
+            ..Default::default()
+        };
         let lease =
             lifecycle.acquire_lease(uid("shared"), ResourceKind::Mesh, PRIORITY_NORMAL, false);
         node.leased_lods.push((0, vec![lease]));
-        world.ecs.entity_mut(entity).insert((Tracked, node));
+        world
+            .ecs
+            .entity_mut(entity)
+            .insert((Tracked, Lod::single(128., 1.), HlodMember(7), node));
     }
     members.reverse();
     assert_eq!(world.unmount_cell(CellId(1), Some(&mut lifecycle)), members);

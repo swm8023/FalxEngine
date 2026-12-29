@@ -45,7 +45,7 @@ impl Files {
         self.decode += start.elapsed();
         match &asset {
             CookedAsset::Map(m) => {
-                assert_eq!(m.revision, "metro-v6");
+                assert_eq!(m.revision, "metro-v7");
                 assert_eq!(m.purpose, Purpose::Play);
                 assert_eq!(m.platform, "pc");
                 assert_eq!(m.manifest.groups.len(), 65);

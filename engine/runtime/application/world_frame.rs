@@ -241,11 +241,7 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
                 commit_levels,
                 evaluate_cells,
                 commit_cells,
-                lod_cut::rules::apply_lod_rules,
-                lod_cut::select_lod,
-                lod_cut::mesh_demand,
-                lod_cut::material_demand,
-                lod_cut::commit_bindings,
+                lod_cut::systems(),
                 demand::systems(),
                 end_streaming_frame,
             )

@@ -192,16 +192,15 @@ pub(super) fn measure(run: impl FnOnce()) {
 }
 pub(super) fn drain(r: &mut super::Roam) {
     use falx_runtime::scene::{
-        Lod, LodCutNode, MeshRenderer,
-        streaming::lod_cut::{LodWindow, MeshBinding, rules::EffectiveLod},
+        Lod, LodLeases, LodState, MeshRenderer, WorldBounds, streaming::lod_cut::MeshBinding,
     };
     println!(
-        "layout renderer={} lod={} effective={} node={} window={} binding={}",
+        "layout renderer={} lod={} bounds={} leases={} state={} binding={}",
         size_of::<MeshRenderer>(),
         size_of::<Lod>(),
-        size_of::<EffectiveLod>(),
-        size_of::<LodCutNode>(),
-        size_of::<LodWindow>(),
+        size_of::<WorldBounds>(),
+        size_of::<LodLeases>(),
+        size_of::<LodState>(),
         size_of::<MeshBinding>()
     );
     // Keep the same Application, Level placements, host and allocator for each revisit.

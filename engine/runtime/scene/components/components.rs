@@ -54,7 +54,7 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<BakedLightOccluder>()?;
     r.register::<TransformAnimator>()?;
     r.register::<Camera>()?;
-    r.register::<Lod>()?;
+    r.register::<LodSpec>()?;
     r.register::<CellBox>()?;
     r.register::<Level>()?;
     r.register::<DataLayers>()?;
@@ -473,7 +473,7 @@ mod tests {
         check::<Camera>();
         check::<MeshRenderer>();
         check::<Level>();
-        check::<Lod>();
+        check::<LodSpec>();
         check::<CellBox>();
         check::<crate::residency::AssetLoadMode>();
         let mut row = Record::new(1);

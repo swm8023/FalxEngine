@@ -9,7 +9,7 @@ use crate::fileloader::cooked::{
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, PipelineId, Result, TargetId, WorldId, ensure};
 use crate::scene::streaming::{
-    DataLayerMembership, LevelActivity, LodCutNode, SourceActivity, WorldStreamingState,
+    DataLayerMembership, LevelActivity, Lod, SourceActivity, WorldStreamingState,
     demand::active,
     lod_cut::{InstanceMaterialOverrides, MeshBinding},
 };
@@ -113,7 +113,7 @@ type MeshChanges = (
         Changed<MeshBinding>,
         Changed<super::skinning::SkinPose>,
         Changed<RenderCustomData>,
-        Added<LodCutNode>,
+        Added<Lod>,
     )>,
 );
 
@@ -232,7 +232,7 @@ impl ExtractionQueries {
         meshes.extend(ecs.removed::<MeshExtras>().filter(live));
         meshes.extend(ecs.removed::<Visibility>().filter(live));
         meshes.extend(ecs.removed::<MeshBinding>().filter(live));
-        meshes.extend(ecs.removed::<LodCutNode>().filter(live));
+        meshes.extend(ecs.removed::<Lod>().filter(live));
         meshes.extend(ecs.removed::<RenderCustomData>().filter(live));
         meshes.extend_from_slice(gates);
         meshes.sort_unstable();
@@ -359,7 +359,7 @@ fn mesh_proxy(
                 materials,
                 ecs.get::<super::skinning::SkinPose>(entity).cloned(),
                 extras.and_then(|v| v.lightmap),
-                enabled && ecs.get::<LodCutNode>(entity).is_none(),
+                enabled && ecs.get::<Lod>(entity).is_none(),
             )
         };
     Some(MeshProxyDesc {

@@ -19,7 +19,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const MAP_VERSION: u32 = 6;
+pub const MAP_VERSION: u32 = 7;
 const TREE: &[u8; 8] = b"FLXTRE01";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -703,6 +703,11 @@ impl DecodedCell {
             w.f32(refs.range.unwrap_or(0.));
             w.f32(refs.multiplier);
         }
+        let columns = SharedFields {
+            models: &self.models,
+            rules: &self.rules,
+            overrides: &self.overrides,
+        };
         w.u32(self.batches.len() as u32);
         for batch in &self.batches {
             ensure(!batch.is_empty(), "empty batch")?;
@@ -719,7 +724,7 @@ impl DecodedCell {
                         .components
                         .get(key)
                         .ok_or_else(|| Error("batch column mismatch".into()))?;
-                    write_value(&mut w, value, &ids, 0)?;
+                    columns.write(&mut w, &ids, key, &self.instances[i as usize], value)?;
                 }
             }
         }
@@ -741,9 +746,9 @@ impl DecodedCell {
         for _ in 0..r.u32()? {
             resources.push(AssetUid(r.fixed()?));
         }
-        let models = read_table(&mut r, &resources)?;
-        let rules = read_table(&mut r, &resources)?;
-        let overrides = read_table(&mut r, &resources)?;
+        let models: Vec<_> = read_table(&mut r, &resources)?;
+        let rules: Vec<_> = read_table(&mut r, &resources)?;
+        let overrides: Vec<_> = read_table(&mut r, &resources)?;
         let n = r.u32()? as usize;
         ensure(
             n <= MAX_SCENE_ENTITIES && n <= r.remaining() / 24,
@@ -765,6 +770,11 @@ impl DecodedCell {
                 multiplier: r.f32()?,
             });
         }
+        let columns = SharedFields {
+            models: &models,
+            rules: &rules,
+            overrides: &overrides,
+        };
         let mut batches = vec![];
         let mut seen = HashSet::new();
         for _ in 0..r.u32()? {
@@ -781,7 +791,7 @@ impl DecodedCell {
             for _ in 0..r.u32()? {
                 let key = r.string(1024)?;
                 for &i in &batch {
-                    let value = read_value(&mut r, &resources, 0)?;
+                    let value = columns.read(&mut r, &resources, &key, &instances[i as usize])?;
                     ensure(
                         cell.entities[i as usize]
                             .components
@@ -808,6 +818,160 @@ impl DecodedCell {
         };
         out.validate()?;
         Ok(out)
+    }
+}
+
+/// v7 stores repeated renderer and LOD fields as presence bits. A missing
+/// field, a declared default and an explicit per-instance rule remain distinct.
+/// Values that cannot be derived exactly (e.g. a platform-adjusted multiplier)
+/// stay in the residual object, along with unrelated component properties.
+struct SharedFields<'a> {
+    models: &'a [ModelTableEntry],
+    rules: &'a [RuleTableEntry],
+    overrides: &'a [Vec<MaterialOverride>],
+}
+
+const EXTRA_FIELDS: u16 = 1 << 15;
+const CUSTOM_LEVELS: u16 = 1 << 14;
+impl SharedFields<'_> {
+    fn template(&self, key: &str, refs: &LocalIndices, custom: bool) -> Result<Value> {
+        use crate::fileloader::ecs_asset::encode;
+        if key == MeshRendererSpec::KEY {
+            let mesh = refs
+                .model
+                .map(|i| lookup(self.models, i))
+                .transpose()?
+                .map_or(AssetUid::NIL, |m| m.definition.uid);
+            let mut renderer = MeshRendererSpec::new(mesh);
+            if let Some(i) = refs.overrides {
+                renderer.material_overrides = lookup(self.overrides, i)?.clone();
+            }
+            return encode(&renderer);
+        }
+        let mut lod = LodSpec {
+            lod_range: refs.range,
+            distance_scale: refs.multiplier,
+            ..Default::default()
+        };
+        if custom {
+            let i = refs
+                .rule
+                .ok_or_else(|| Error("missing explicit LOD rule".into()))?;
+            let rule = lookup(self.rules, i)?;
+            lod.metric = rule.metric;
+            lod.entry_lod = rule.entry;
+            lod.hysteresis_ratio = rule.hysteresis;
+            lod.preload_margin_ratio = rule.preload;
+            lod.levels = rule
+                .thresholds
+                .iter()
+                .map(|&threshold| crate::scene::components::LodLevelSpec { threshold })
+                .collect();
+        }
+        encode(&lod)
+    }
+
+    fn write(
+        &self,
+        w: &mut Writer,
+        ids: &BTreeMap<String, u32>,
+        key: &str,
+        refs: &LocalIndices,
+        value: &Value,
+    ) -> Result<()> {
+        if key != MeshRendererSpec::KEY && key != LodSpec::KEY {
+            return write_value(w, value, ids, 0);
+        }
+        let custom = key == LodSpec::KEY
+            && value
+                .get("levels")
+                .and_then(Value::as_array)
+                .is_some_and(|levels| !levels.is_empty());
+        let template = self.template(key, refs, custom)?;
+        let mut mask = if custom { CUSTOM_LEVELS } else { 0 };
+        let mut residual = value.clone();
+        let fields = residual
+            .as_object_mut()
+            .ok_or_else(|| Error("invalid model component".into()))?;
+        // Explicit bit positions keep the wire independent of serde object ordering.
+        for (bit, name) in Self::keys(key).iter().copied().enumerate() {
+            if let Some(expected) = template.get(name)
+                && fields.get(name) == Some(expected)
+            {
+                mask |= 1 << bit;
+                fields.remove(name);
+            }
+        }
+        if fields.is_empty() {
+            w.u16(mask);
+        } else {
+            w.u16(mask | EXTRA_FIELDS);
+            write_value(w, &residual, ids, 0)?;
+        }
+        Ok(())
+    }
+
+    fn keys(key: &str) -> &'static [&'static str] {
+        if key == MeshRendererSpec::KEY {
+            &[
+                "version",
+                "mesh",
+                "material_overrides",
+                "cast_shadow",
+                "receive_shadow",
+            ]
+        } else {
+            &[
+                "version",
+                "lod_range",
+                "distance_scale",
+                "metric",
+                "entry_lod",
+                "hysteresis_ratio",
+                "preload_margin_ratio",
+                "levels",
+            ]
+        }
+    }
+
+    fn read(
+        &self,
+        r: &mut Reader,
+        ids: &[AssetUid],
+        key: &str,
+        refs: &LocalIndices,
+    ) -> Result<Value> {
+        if key != MeshRendererSpec::KEY && key != LodSpec::KEY {
+            return read_value(r, ids, 0);
+        }
+        let mask = r.u16()?;
+        let custom = mask & CUSTOM_LEVELS != 0;
+        let known = (1u16 << Self::keys(key).len()) - 1;
+        ensure(
+            mask & !(known | EXTRA_FIELDS | CUSTOM_LEVELS) == 0 && (!custom || key == LodSpec::KEY),
+            "invalid shared field mask",
+        )?;
+        let mut template = self.template(key, refs, custom)?;
+        let fields = template.as_object_mut().unwrap();
+        for (bit, name) in Self::keys(key).iter().copied().enumerate() {
+            if mask & (1 << bit) == 0 {
+                fields.remove(name);
+            } else {
+                ensure(fields.contains_key(name), "missing shared field")?;
+            }
+        }
+        if mask & EXTRA_FIELDS != 0 {
+            let Value::Object(rest) = read_value(r, ids, 0)? else {
+                return Err(Error("invalid component fields".into()));
+            };
+            for (name, value) in rest {
+                ensure(
+                    fields.insert(name, value).is_none(),
+                    "duplicate shared field",
+                )?;
+            }
+        }
+        Ok(template)
     }
 }
 

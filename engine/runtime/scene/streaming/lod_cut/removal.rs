@@ -27,19 +27,17 @@ pub(super) fn fixed_removed(mut ecs: DeferredWorld, event: HookContext) {
 }
 
 pub(super) fn lod_removed(mut ecs: DeferredWorld, event: HookContext) {
-    let Some(mut node) = ecs.get_mut::<LodCutNode>(event.entity) else {
+    let parent = ecs.get::<HlodMember>(event.entity).map(|m| m.0);
+    let proxy = ecs.get::<HlodProxy>(event.entity).map(|m| m.0);
+    let Some(mut node) = ecs.get_mut::<LodLeases>(event.entity) else {
         return;
     };
     if node.leased_lods.is_empty() && !node.reported_ready_as_child && !node.reported_ready_as_proxy
     {
         return;
     }
-    let parent = node
-        .parent_group_id
-        .filter(|_| node.reported_ready_as_child);
-    let proxy = node
-        .represents_group
-        .filter(|_| node.reported_ready_as_proxy);
+    let parent = parent.filter(|_| std::mem::take(&mut node.reported_ready_as_child));
+    let proxy = proxy.filter(|_| std::mem::take(&mut node.reported_ready_as_proxy));
     let tiers = std::mem::take(&mut node.leased_lods);
     if let Some(mut work) = ecs.get_resource_mut::<BindingWork>() {
         work.detached.children.extend(parent);

@@ -180,6 +180,8 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 
 例如 LOD0 有 Body、Weapon 两个槽，LOD1 的绘制段顺序相反。为 Weapon 配置一次材质即可跨档复用。若只有 LOD1 需要低成本的身体材质，给 Body 增加 `lod = 1` 的覆盖。目标几何没有的槽不会产生读取，清除例外后恢复继承。
 
+每份逻辑模型在 `[lod]` 中保存一组默认参数，`[[levels]]` 逐档保存几何 UID 和绘制段对应的槽位。实例可以复用同一份数值规则并单独覆盖材质。不同几何或材质的模型也能共享相同的选档规则。[检查器](../../../engine/editor/service/world_events.rs)通过模型描述符解析每档的槽位与来源，读取运行时规则的阈值、实例倍率、目标档、当前档与预取档。选中实体不会为浏览其他档位申请常驻资源。
+
 在[中央塔的模型源文件](../../../examples/world-streaming-demo/assets/meshes/c4ab358f-efeb-541f-b963-91865d21f273.mesh.toml)中，`[lod]` 的距离阈值为 40、100、200 米，`[[slots]]` 定义共享槽 `main`。`[[levels]]` 的出现顺序依次对应 LOD0、LOD1、LOD2。三档的 `ranges` 都是 `["main"]`。近档引用球体并继承默认材质，后两档引用同一份立方体，各自用 `exceptions` 指定不同材质。[场景](../../../examples/world-streaming-demo/assets/scenes/world.scene.toml)中 `CentralTower_Detail` 的渲染组件只存模型 UID。只改一座塔的某一档可参考[西侧哨站](../../../examples/world-streaming-demo/assets/scenes/sublevels/outpost_west.scene.toml)对 `main` 的实例覆盖。
 
 [槽位解析](../../../engine/runtime/scene/components/mesh_definition.rs)逐绘制段查找玩法覆盖、实例覆盖、模型单档例外和共享默认值。玩法与实例各自优先匹配具体档位。没有材质时走回退。缺少稳定槽的导入绘制段通过几何 UID 和段号区分。模型描述随地图文件中的局部表到达，目标档不使用的槽无需申请贴图。

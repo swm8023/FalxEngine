@@ -7,29 +7,14 @@ fn tower_world() -> (World, Entity) {
     world.ecs.init_resource::<LodRuleTable>();
     let entity = world
         .ecs
-        .spawn(LodCutNode {
-            own_center: Vec3::ZERO,
-            own_radius: 1.,
-            use_live_transform: false,
-            parent_group_id: None,
-            represents_group: None,
-            metric: LodMetric::Distance,
-            entry_lod: 0,
-            target_lod: None,
-            active_lod: None,
-            reported_ready_as_child: false,
-            reported_ready_as_proxy: false,
-            max_range: 300.,
-            leased_lods: SmallVec::new(),
-            tiers: [30., 80., 160., 300.]
-                .into_iter()
-                .map(|t| LodTierRef {
-                    enter_threshold: t,
-                    exit_threshold: t * 1.1,
-                    preload_margin: 0.,
-                })
-                .collect(),
-        })
+        .spawn((
+            Lod::single(300., 2.),
+            WorldBounds {
+                center: Vec3::ZERO,
+                radius: 1.,
+            },
+            FixedBounds,
+        ))
         .id();
     world
         .ecs
@@ -47,7 +32,7 @@ fn tower_world() -> (World, Entity) {
 #[test]
 fn leaf_window_tracks_its_parent_not_unrelated_group_edits() {
     let (mut world, e) = tower_world();
-    world.ecs.get_mut::<LodCutNode>(e).unwrap().parent_group_id = Some(7);
+    world.ecs.entity_mut(e).insert(HlodMember(7));
     let mut groups = GroupResidencyTable::default();
     for group_id in [7, 8] {
         groups.states.push(GroupResidencyState::from_desc(
@@ -75,7 +60,7 @@ fn leaf_window_tracks_its_parent_not_unrelated_group_edits() {
     let mut mgr = AssetLifecycleManager::default();
     let mut frame = |world: &mut World| {
         step_lod_residency_and_cut(world, &store, &mut mgr);
-        world.ecs.get::<LodCutNode>(e).unwrap().target_lod
+        world.ecs.get::<LodState>(e).unwrap().target_lod()
     };
     assert_eq!(frame(&mut world), None);
     assert_eq!(frame(&mut world), None);
@@ -104,18 +89,14 @@ fn indexed_window_motion_and_gates() {
             ([500., 0., 0.], 1.)
         ]));
         step_lod_residency_and_cut(w, &store, &mut mgr);
-        w.ecs.get::<LodCutNode>(e).unwrap().target_lod
+        w.ecs.get::<LodState>(e).unwrap().target_lod()
     };
     assert_eq!(frame(&mut world, 120.), Some(1));
     frame(&mut world, 120.);
     assert_eq!(frame(&mut world, 121.), Some(1));
     assert_eq!(world.ecs.resource::<BindingStats>().lod_reused, 1);
     assert_eq!(world.ecs.resource::<BindingStats>().lod_rule_reads, 0);
-    world
-        .ecs
-        .get_mut::<LodCutNode>(e)
-        .unwrap()
-        .use_live_transform = true;
+    world.ecs.entity_mut(e).remove::<FixedBounds>();
     world.ecs.entity_mut(e).insert(WorldTransform::default());
     frame(&mut world, 121.);
     frame(&mut world, 121.);
@@ -178,7 +159,7 @@ fn indexed_window_motion_and_gates() {
     assert_eq!(frame(&mut world, 61.), Some(0));
     assert_eq!(frame(&mut world, 300.), Some(2));
     assert_eq!(frame(&mut world, 300.0_f32.next_up()), None);
-    assert_eq!(world.ecs.get::<LodCutNode>(e).unwrap().active_lod, None);
+    assert_eq!(world.ecs.get::<LodState>(e).unwrap().active_lod(), None);
 }
 
 fn reference(
@@ -252,7 +233,7 @@ fn boundary_sweep_and_return() {
         positions.sort_by(f32::total_cmp);
         for force in [false, true] {
             for active in [None, Some(0), Some(1), Some(2), Some(3)] {
-                let mut window = LodWindow::default();
+                let mut window = LodState::default();
                 let mut saved = None;
                 for &x in positions.iter().chain(positions.iter().rev()) {
                     let value = if distance { x * x } else { x };
@@ -384,10 +365,10 @@ fn stationary_projection_edit_and_screen_prefetch() {
         world.ecs.get_mut::<Camera>(camera).unwrap().pose.fov_y = 2. * f32::atan(tan);
         step_lod_residency_and_cut(&mut world, &store, &mut mgr);
         assert_eq!(
-            world.ecs.get::<LodCutNode>(e).unwrap().target_lod,
+            world.ecs.get::<LodState>(e).unwrap().target_lod(),
             Some(expected)
         );
-        assert_eq!(world.ecs.get::<LodWindow>(e).unwrap().prefetch(), warm);
+        assert_eq!(world.ecs.get::<LodState>(e).unwrap().prefetch(), warm);
         assert_eq!(world.ecs.resource::<BindingStats>().lod_rule_reads, 1);
     }
 }
@@ -460,7 +441,7 @@ fn compare_case(n: usize, k: usize, random: bool, motion: usize) {
             if i == 0 {
                 return e;
             }
-            let node = world.ecs.get::<LodCutNode>(e).unwrap().clone();
+            let node = *world.ecs.get::<Lod>(e).unwrap();
             let entity = world.ecs.spawn(node).id();
             world
                 .ecs
@@ -510,7 +491,7 @@ fn compare_case(n: usize, k: usize, random: bool, motion: usize) {
         groups[j].push(i);
     }
     let setup = start.elapsed().as_secs_f64() * 1000.;
-    let mut windows: Vec<_> = (0..n).map(|_| LodWindow::default()).collect();
+    let mut windows: Vec<_> = (0..n).map(|_| LodState::default()).collect();
     let mut previous = vec![None; n];
     let mut expected = vec![
         Intent {

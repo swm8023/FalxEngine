@@ -2,7 +2,7 @@
 //! resolves tier references and fixed renderers into requests for actual meshes.
 use super::*;
 use crate::ecs::{
-    Or,
+    DetectChangesMut, Or,
     prelude::{Has, Local},
 };
 
@@ -27,12 +27,17 @@ pub(crate) struct Removals<'w, 's> {
     layers: RemovedComponents<'w, 's, DataLayerMembership>,
     gameplay: RemovedComponents<'w, 's, InstanceMaterialOverrides>,
     skin: RemovedComponents<'w, 's, SkinPose>,
-    lod: RemovedComponents<'w, 's, LodCutNode>,
+    lod: RemovedComponents<'w, 's, Lod>,
+    members: RemovedComponents<'w, 's, HlodMember>,
+    proxies: RemovedComponents<'w, 's, HlodProxy>,
+    fixed: RemovedComponents<'w, 's, FixedBounds>,
 }
 
 type InputTicks = (
     Entity,
-    Has<LodCutNode>,
+    Option<Ref<'static, Lod>>,
+    Option<Ref<'static, HlodMember>>,
+    Option<Ref<'static, HlodProxy>>,
     Option<Ref<'static, MeshRenderer>>,
     Option<Ref<'static, MeshExtras>>,
     Option<Ref<'static, Visibility>>,
@@ -44,13 +49,21 @@ type InputTicks = (
     Option<Ref<'static, SkinPose>>,
 );
 
-type Renderables = Or<(With<LodCutNode>, With<MeshRenderer>)>;
+type Renderables = Or<(With<Lod>, With<MeshRenderer>)>;
 
 #[derive(crate::ecs::system::SystemParam)]
 pub(crate) struct Changes<'w, 's> {
-    rules: Option<Res<'w, rules::LodRuleTable>>,
     inputs: Query<'w, 's, InputTicks, Renderables>,
-    candidates: Local<'s, Vec<Entity>>,
+    caches: Query<
+        'w,
+        's,
+        (
+            Entity,
+            Option<&'static CachedBindings>,
+            Option<&'static MeshBinding>,
+        ),
+        With<Lod>,
+    >,
 }
 
 impl Changes<'_, '_> {
@@ -64,6 +77,8 @@ impl Changes<'_, '_> {
             for (
                 entities,
                 lod,
+                member,
+                proxy,
                 renderer,
                 extras,
                 visibility,
@@ -75,7 +90,11 @@ impl Changes<'_, '_> {
                 skin,
             ) in tables
             {
+                let managed = lod.is_some();
                 let columns = [
+                    lod.map(|c| c.changed_ticks_slice()),
+                    member.map(|c| c.changed_ticks_slice()),
+                    proxy.map(|c| c.changed_ticks_slice()),
                     extras.map(|c| c.changed_ticks_slice()),
                     renderer.map(|c| c.changed_ticks_slice()),
                     visibility.map(|c| c.changed_ticks_slice()),
@@ -89,7 +108,7 @@ impl Changes<'_, '_> {
                 filter::collect_input_ticks(
                     changed,
                     entities,
-                    lod,
+                    managed,
                     &columns,
                     tick.last_run(),
                     tick.this_run(),
@@ -100,6 +119,8 @@ impl Changes<'_, '_> {
             for (
                 entity,
                 lod,
+                member,
+                proxy,
                 renderer,
                 extras,
                 visibility,
@@ -111,7 +132,10 @@ impl Changes<'_, '_> {
                 skin,
             ) in &self.inputs
             {
-                if extras.is_some_and(|c| c.is_changed())
+                if lod.as_ref().is_some_and(DetectChanges::is_changed)
+                    || member.is_some_and(|m| m.is_changed())
+                    || proxy.is_some_and(|p| p.is_changed())
+                    || extras.is_some_and(|c| c.is_changed())
                     || renderer.is_some_and(|c| c.is_changed())
                     || visibility.is_some_and(|c| c.is_changed())
                     || mode.is_some_and(|c| c.is_changed())
@@ -121,7 +145,7 @@ impl Changes<'_, '_> {
                     || gameplay.is_some_and(|c| c.is_changed())
                     || skin.is_some_and(|c| c.is_changed())
                 {
-                    changed.insert(entity, lod);
+                    changed.insert(entity, lod.is_some());
                 }
             }
         }
@@ -130,13 +154,39 @@ impl Changes<'_, '_> {
 
 pub(crate) type LodRow<'w> = (
     Entity,
-    Mut<'w, LodCutNode>,
-    Mut<'w, LodWindow>,
-    Ref<'w, rules::EffectiveLod>,
-    Option<Ref<'w, WorldTransform>>,
-    Option<&'w CachedBindings>,
-    Option<&'w MeshBinding>,
+    Ref<'w, Lod>,
+    Mut<'w, LodState>,
+    Ref<'w, WorldBounds>,
+    Option<&'w HlodMember>,
+    Option<&'w HlodProxy>,
 );
+
+pub(super) struct Decision {
+    entity: Entity,
+    previous: Option<u8>,
+    value: f32,
+    entry: u8,
+    force: bool,
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn update_world_bounds(
+    mut moving: Query<
+        (&WorldTransform, &mut WorldBounds),
+        (
+            With<Lod>,
+            Without<FixedBounds>,
+            Or<(crate::ecs::Changed<WorldTransform>, crate::ecs::Added<Lod>)>,
+        ),
+    >,
+) {
+    for (transform, mut bounds) in &mut moving {
+        let center = transform.model.w_axis.truncate();
+        if center != bounds.center {
+            bounds.center = center;
+        }
+    }
+}
 
 #[inline]
 fn invalidation(
@@ -217,25 +267,6 @@ fn gates(
     (active, display, mode)
 }
 
-fn share_tiers(pool: &mut HashMap<u64, Weak<[LodTierRef]>>, node: &mut Mut<'_, LodCutNode>) {
-    let mut key = FixedHasher.build_hasher();
-    for t in node.tiers.iter() {
-        t.enter_threshold.to_bits().hash(&mut key);
-        t.exit_threshold.to_bits().hash(&mut key);
-        t.preload_margin.to_bits().hash(&mut key);
-    }
-    let key = key.finish();
-    if let Some(existing) = pool.get(&key).and_then(Weak::upgrade)
-        && existing == node.tiers
-    {
-        if !Arc::ptr_eq(&existing, &node.tiers) {
-            node.tiers = existing;
-        }
-    } else {
-        pool.insert(key, Arc::downgrade(&node.tiers));
-    }
-}
-
 // When the sources and groups are stable, a whole table can stay cold.
 // A moving transform, an edit or a prior commit can all invalidate a row.
 // The optional mesh filter is conservative, including outgoing bindings.
@@ -249,34 +280,30 @@ fn collect_stationary(
     let Ok(tables) = nodes.contiguous_iter() else {
         return false;
     };
-    let assets = !work.changed_assets.is_empty();
-    // A bulk edit or upload can invalidate most of a table. Bound scratch
-    // space and switch back to sequential access for that case.
     let limit = (count / 8).max(64);
-    for (entities, lods, _, rules, transforms, caches, bindings) in tables {
+    for (entities, lods, states, bounds, _, _) in tables {
         let last = lods.last_run_tick();
         let this = lods.this_run_tick();
-        let edits = lods.changed_ticks_slice();
-        let resolved = rules.changed_ticks_slice();
-        let motion = transforms.map(|t| t.changed_ticks_slice());
-        let check_assets = assets && (caches.is_some() || bindings.is_some());
+        let columns = [
+            lods.changed_ticks_slice(),
+            states.changed_ticks_slice(),
+            bounds.changed_ticks_slice(),
+        ];
         for start in (0..entities.len()).step_by(64) {
             let end = (start + 64).min(entities.len());
-            if !work.changed_inputs.lod
-                && !check_assets
-                && !filter::any_changed(&edits[start..end], last, this)
-                && !filter::any_changed(&resolved[start..end], last, this)
-                && !motion.is_some_and(|m| filter::any_changed(&m[start..end], last, this))
+            if work.changed_inputs.lod.is_empty()
+                && work.invalidated.is_empty()
+                && !columns
+                    .iter()
+                    .any(|col| filter::any_changed(&col[start..end], last, this))
             {
                 continue;
             }
             for i in start..end {
-                if edits[i].is_newer_than(last, this)
-                    || resolved[i].is_newer_than(last, this)
-                    || motion.is_some_and(|m| m[i].is_newer_than(last, this))
-                    || (work.changed_inputs.lod && work.changed_inputs.contains(entities[i]))
-                    || (check_assets
-                        && caches.is_none_or(|c| c[i].meshes.intersects(&work.mesh_changes)))
+                if columns.iter().any(|col| col[i].is_newer_than(last, this))
+                    || (!work.changed_inputs.lod.is_empty()
+                        && work.changed_inputs.contains(entities[i]))
+                    || (!work.invalidated.is_empty() && work.invalidated.contains_key(&entities[i]))
                 {
                     candidates.push(entities[i]);
                     if candidates.len() > limit {
@@ -290,7 +317,7 @@ fn collect_stationary(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) fn select_lod(
+pub(crate) fn prepare_lod(
     tick: crate::ecs::system::SystemChangeTick,
     mut work: ResMut<BindingWork>,
     mut stats: ResMut<BindingStats>,
@@ -303,10 +330,16 @@ pub(crate) fn select_lod(
     state: Option<Res<WorldStreamingState>>,
     groups: Option<Res<GroupResidencyTable>>,
     mut removed: Removals,
-    live: Query<Has<LodCutNode>>,
-    mut changes: Changes,
+    live: Query<Has<Lod>>,
+    changes: Changes,
     inputs: Query<Inputs>,
-    mut nodes: Query<LodRow<'static>>,
+    mut nodes: Query<(
+        Entity,
+        Ref<Lod>,
+        &mut LodState,
+        Option<Ref<HlodMember>>,
+        Option<Ref<HlodProxy>>,
+    )>,
 ) {
     let work = &mut *work;
     let stats = &mut *stats;
@@ -338,6 +371,15 @@ pub(crate) fn select_lod(
     removed.layers.read().for_each(&mut record_removal);
     removed.gameplay.read().for_each(&mut record_removal);
     removed.skin.read().for_each(&mut record_removal);
+    for entity in removed
+        .members
+        .read()
+        .chain(removed.proxies.read())
+        .chain(removed.fixed.read())
+    {
+        work.members.remove(entity);
+        record_removal(entity);
+    }
     for entity in removed.lod.read() {
         work.members.remove(entity);
         record_removal(entity);
@@ -350,7 +392,6 @@ pub(crate) fn select_lod(
     }
     if work.retirements >= 16 || (work.retirements != 0 && !had_removals && !replaced) {
         work.retirements = 0;
-        work.tier_sets.retain(|_, v| v.strong_count() != 0);
         work.graphs.retain(|_, (v, _, _)| v.strong_count() != 0);
     }
     let state = state.as_deref();
@@ -420,230 +461,257 @@ pub(crate) fn select_lod(
         work.sources.extend(incoming());
         work.tan_half_fov = tan_half_fov;
     }
-    let group = |id: u32| groups.as_ref().and_then(|t| t.get(id));
+
     let has_groups = groups.as_ref().is_some_and(|g| !g.states.is_empty());
     let handoff_changed = work.has_groups != has_groups
         || work.detached.groups_changed()
         || (has_groups && groups.as_ref().is_some_and(DetectChanges::is_changed));
     work.groups_dirty = handoff_changed || (has_groups && (camera_changed || work.refresh));
     work.has_groups = has_groups;
+    work.camera_changed = camera_changed;
+    work.reset_windows = projection_changed || source_presence_changed;
+    work.invalidated.clear();
+    if !work.refresh && !work.changed_assets.is_empty() {
+        for (entity, cache, binding) in &changes.caches {
+            if let Some(change) = invalidation(work, cache, binding) {
+                work.invalidated.insert(entity, change);
+            }
+        }
+    }
+    // Only changed gates need to read render data, even on moving frames.
+    let (mut all, mut dirty) = if work.refresh {
+        (Some(nodes.iter_mut()), None)
+    } else {
+        (
+            None,
+            Some(nodes.iter_many_mut(&work.changed_inputs.lod).matched()),
+        )
+    };
+    while let Some((entity, lod, mut state_row, member, proxy)) = if let Some(all) = &mut all {
+        all.next()
+    } else {
+        dirty.as_mut().unwrap().fetch_next()
+    } {
+        let membership = member.as_ref().is_some_and(DetectChanges::is_changed)
+            || proxy.as_ref().is_some_and(DetectChanges::is_changed)
+            || work.removed.contains(&entity);
+        if membership || lod.is_added() {
+            if !lod.is_added() {
+                work.members.remove(entity);
+            }
+            work.members
+                .add(entity, member.map(|m| m.0), proxy.map(|m| m.0));
+            work.groups_dirty |= has_groups;
+        }
+        let Ok(input) = inputs.get(entity) else {
+            continue;
+        };
+        let (active, visible, mode) = gates(&input, views, state);
+        state_row.gates(
+            visible,
+            (active && (visible || mode == AssetLoadMode::AlwaysResident)).then_some(mode),
+        );
+    }
+    work.members.finish();
+}
+
+/// The hot query contains only spatial values, numeric parameters and group IDs.
+/// On a distance-window hit no rule, descriptor, lease or binding is fetched.
+pub(crate) fn select_lod(
+    mut work: ResMut<BindingWork>,
+    mut stats: ResMut<BindingStats>,
+    groups: Option<Res<GroupResidencyTable>>,
+    rules: Res<rules::LodRuleTable>,
+    mut nodes: Query<LodRow<'static>>,
+    mut candidates: Local<Vec<Entity>>,
+) {
+    let work = &mut *work;
+    work.decisions.clear();
     let group_inputs_changed = work.groups_dirty;
     stats.lod_scanned = nodes.count();
-    let sparse = !camera_changed
+    let sparse = !work.camera_changed
         && !group_inputs_changed
         && !work.refresh
-        && work.only_mesh_changes
-        && collect_stationary(&nodes, work, &mut changes.candidates, stats.lod_scanned);
+        && collect_stationary(&nodes, work, &mut candidates, stats.lod_scanned);
     stats.lod_visited = if sparse {
-        changes.candidates.len()
+        candidates.len()
     } else {
         stats.lod_scanned
     };
-    let check_inputs = work.changed_inputs.lod;
-    let check_assets = !work.changed_assets.is_empty();
-    let mut last_parent = None;
-    // Keep one loop body for both passes. A moving source streams contiguous
-    // rows, while a stationary source visits only the recorded candidates.
     let (mut all, mut dirty) = if sparse {
-        (
-            None,
-            Some(nodes.iter_many_mut(&*changes.candidates).matched()),
-        )
+        (None, Some(nodes.iter_many_mut(&*candidates).matched()))
     } else {
         (Some(nodes.iter_mut()), None)
     };
-    while let Some((entity, mut node, mut window, effective, transform, cache, binding)) =
-        if let Some(all) = &mut all {
-            all.next()
-        } else {
-            dirty.as_mut().unwrap().fetch_next()
-        }
-    {
-        let grouped = node.parent_group_id.is_some() || node.represents_group.is_some();
-        // A lease update or cut switch since the previous selection is an
-        // output of this pipeline. Only later edits invalidate the tier inputs.
-        let node_changed = node.is_changed();
-        let edited = node_changed
-            && work
-                .last_commit
-                .is_none_or(|last| node.last_changed().is_newer_than(last, tick.this_run()));
-        let added = node_changed && node.is_added();
-        if edited || added {
-            if !added {
-                work.members.remove(entity);
-            }
-            work.members.add(entity, &node);
-            if edited && (!added || !node.leased_lods.is_empty()) {
-                work.targets.invalidate();
-            }
-        }
-        let inputs_dirty =
-            work.refresh || edited || (check_inputs && work.changed_inputs.contains(entity));
-        let change = if inputs_dirty || effective.is_changed() {
-            Some(Invalidation::Payload)
-        } else if check_assets {
-            invalidation(work, cache, binding)
-        } else {
-            None
-        };
-        let dirty = (grouped && group_inputs_changed) || change.is_some() || node_changed;
-        if !dirty
-            && !camera_changed
-            && !(node.use_live_transform
-                && transform.as_ref().is_some_and(DetectChanges::is_changed))
+    let mut last_parent = None;
+    while let Some((entity, lod, mut state, bounds, member, proxy)) = if let Some(all) = &mut all {
+        all.next()
+    } else {
+        dirty.as_mut().unwrap().fetch_next()
+    } {
+        let grouped = member.is_some() || proxy.is_some();
+        let changed = work.refresh
+            || lod.is_changed()
+            || state.is_changed()
+            || (!work.changed_inputs.lod.is_empty() && work.changed_inputs.contains(entity))
+            || (!work.invalidated.is_empty() && work.invalidated.contains_key(&entity));
+        if !changed
+            && !work.camera_changed
+            && !bounds.is_changed()
+            && !(grouped && group_inputs_changed)
         {
             continue;
         }
-        if added {
-            share_tiers(&mut work.tier_sets, &mut node);
-        }
         work.groups_dirty |= grouped;
-        if node.use_live_transform
-            && let Some(wt) = transform
-            && (wt.is_changed() || edited)
-        {
-            let pos = wt.model.w_axis.truncate();
-            if node.own_center != pos {
-                node.own_center = pos;
-            }
-        }
-        let metric_val = compute_metric_value(
-            node.metric,
-            &work.sources,
-            tan_half_fov,
-            node.own_center,
-            node.own_radius,
-        );
-        let force_entry = node.parent_group_id.is_some_and(|id| {
-            if let Some((previous, force)) = last_parent
-                && id == previous
+        let force = member.is_some_and(|m| {
+            if let Some((id, force)) = last_parent
+                && id == m.0
             {
                 return force;
             }
-            let force = group(id).is_some_and(|g| g.is_split || g.manual_pin_count > 0);
-            last_parent = Some((id, force));
+            let force = groups
+                .as_ref()
+                .and_then(|t| t.get(m.0))
+                .is_some_and(|g| g.is_split || g.manual_pin_count > 0);
+            last_parent = Some((m.0, force));
             force
         });
-        let indexed = effective.registered();
-        let (value, outside) = if indexed && node.metric == LodMetric::Distance {
-            let d = metric_val / effective.scale;
-            (d * d, metric_val > effective.max_range)
-        } else {
-            (metric_val, false)
-        };
-        if change.is_none()
-            && !node_changed
-            && !source_presence_changed
-            // A leaf depends only on its own parent's force_entry, already
-            // checked by both window paths. Proxies never cache their group
-            // intent. The commit pass still evaluates changes to the cut.
-            && !projection_changed
-            && if indexed {
-                window.hit(value, outside, force_entry)
-            } else {
-                window.contains(metric_val, force_entry)
-            }
-        {
+        let distance = compute_metric_value(
+            LodMetric::Distance,
+            &work.sources,
+            work.tan_half_fov,
+            bounds.center,
+            bounds.radius,
+        );
+        let d = distance / lod.scale;
+        let (mut value, mut outside) = (d * d, distance > lod.max_range);
+        if !changed && !work.reset_windows && state.hit(value, outside, force) {
             stats.lod_reused += 1;
             continue;
         }
-        stats.lod_selected += 1;
-        if inputs_dirty || added {
-            let Ok(input) = inputs.get(entity) else {
+        let rule = if lod.registered() {
+            let Some(rule) = rules.get(lod.index) else {
                 continue;
             };
-            let (active, visible, mode) = gates(&input, views, state);
-            window.visible = visible;
-            window.demand =
-                (active && (visible || mode == AssetLoadMode::AlwaysResident)).then_some(mode);
+            stats.lod_rule_reads += 1;
+            rule
+        } else {
+            rules::LodRule::single()
+        };
+        if rule.metric == LodMetric::ScreenSize {
+            value = bounds.radius.max(0.01) / (distance.max(0.001) * work.tan_half_fov);
+            outside = false;
         }
-        let visible = window.visible;
-        if !indexed {
-            window.record(&node, metric_val, force_entry, visible);
+        stats.lod_selected += 1;
+        // Refreshing private comparison bounds alone is not an ECS state change.
+        state
+            .bypass_change_detection()
+            .record_rule(rule, value, outside, force, proxy.is_some());
+        let previous = state.target_lod();
+        let intent = rule.select(value, outside, state.active_lod(), force);
+        let request = state
+            .demand()
+            .is_some_and(|mode| mode == AssetLoadMode::AlwaysResident || !work.sources.is_empty());
+        let target = intent.target.filter(|_| request).map(|i| i as u8);
+        let prefetch = intent
+            .prefetch
+            .filter(|_| request && state.demand() != Some(AssetLoadMode::OnDemand))
+            .map(|i| i as u8);
+        stats.lod_switches +=
+            usize::from(previous != target && previous.is_some() && target.is_some());
+        if previous != target {
+            state.set_target(target);
         }
-        let resident = window.demand == Some(AssetLoadMode::AlwaysResident);
-        let wants_lease_any =
-            resident || (window.demand == Some(AssetLoadMode::Auto) && !work.sources.is_empty());
-        // If the proxy has been evicted, request it on the frame of collapse.
-        // The commit stage will keep the fine children visible until it returns.
-        let proxy = node.represents_group.and_then(group);
-        let rep_wants_reload = proxy.is_some_and(|g| {
+        if state.prefetch() != prefetch {
+            state.set_prefetch(prefetch);
+        }
+        work.decisions.push(Decision {
+            entity,
+            previous,
+            value,
+            entry: rule.entry,
+            force,
+        });
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn queue_lod_demand(
+    mut work: ResMut<BindingWork>,
+    groups: Option<Res<GroupResidencyTable>>,
+    nodes: Query<(
+        &LodState,
+        &LodLeases,
+        Option<&HlodMember>,
+        Option<&HlodProxy>,
+        Option<&CachedBindings>,
+    )>,
+) {
+    let work = &mut *work;
+    let group = |id| groups.as_ref().and_then(|t| t.get(id));
+    for Decision {
+        entity,
+        previous,
+        value,
+        entry,
+        force,
+    } in work.decisions.drain(..)
+    {
+        let Ok((state, leases, member, rep, cache)) = nodes.get(entity) else {
+            continue;
+        };
+        let inputs_dirty = work.refresh || work.changed_inputs.contains(entity);
+        let change = if inputs_dirty {
+            Some(Invalidation::Payload)
+        } else {
+            work.invalidated.get(&entity).copied()
+        };
+        let target = state.target_lod();
+        let prefetch = state.prefetch();
+        let retarget = target != previous;
+        let visible = state.visible();
+        let resident = state.demand() == Some(AssetLoadMode::AlwaysResident);
+        let manual = state.demand() == Some(AssetLoadMode::OnDemand) && !work.sources.is_empty();
+        let proxy = rep.and_then(|p| group(p.0));
+        let reload = proxy.is_some_and(|g| {
             g.wants_proxy_reload
                 || (g.is_split
                     && g.intent(compute_metric_value(
                         g.metric,
                         &work.sources,
-                        tan_half_fov,
+                        work.tan_half_fov,
                         g.center,
                         g.radius,
                     ))
                     .need_proxy)
         });
-        let manual = window.demand == Some(AssetLoadMode::OnDemand) && !work.sources.is_empty();
-        let intent = if indexed {
-            let Some(rule) = changes
-                .rules
-                .as_deref()
-                .and_then(|t| t.get(effective.index))
-            else {
-                continue;
-            };
-            stats.lod_rule_reads += 1;
-            window.record_rule(
-                rule,
-                value,
-                outside,
-                force_entry,
-                node.represents_group.is_some(),
-            );
-            rule.select(value, outside, node.active_lod, force_entry)
-        } else {
-            let target = select_ideal_lod_tier(&node, metric_val, force_entry);
-            let prefetch = target
-                .unwrap_or(node.tiers.len())
-                .checked_sub(1)
-                .filter(|&i| {
-                    let tier = &node.tiers[i];
-                    !is_within_enter(node.metric, metric_val, tier)
-                        && is_within_preload(node.metric, metric_val, tier)
-                });
-            rules::Intent { target, prefetch }
-        };
-        window.prefetch = intent.prefetch.filter(|_| wants_lease_any).map(|i| i as u8);
-        let target = intent.target;
-        let target_lod = target
-            .filter(|_| wants_lease_any || manual)
-            .map(|idx| idx as u8);
-        let retarget = node.target_lod != target_lod;
+        let safety = force || ((member.is_some() || rep.is_some()) && target.is_some());
         let mut desired = SmallVec::<[(u8, u8); 4]>::new();
-        if wants_lease_any {
-            for idx in 0..node.tiers.len() {
-                let idx_u8 = idx as u8;
-                let is_entry = idx_u8 == node.entry_lod;
-                // A near camera falls inside every coarser range. Keep the
-                // selected tier and only the immediately approaching boundary.
-                let in_preload = intent.prefetch == Some(idx);
-                let keep_entry_safety = is_entry && (force_entry || (grouped && target.is_some()));
-                let force_reload = is_entry && rep_wants_reload;
-                if target == Some(idx) || in_preload || keep_entry_safety || force_reload {
-                    let prio = if force_reload {
-                        PRIORITY_CRITICAL
-                    } else if keep_entry_safety
-                        || (is_entry && !in_preload)
-                        || node.represents_group.is_some()
-                        || resident
-                    {
-                        PRIORITY_HIGH
-                    } else if in_preload {
-                        PRIORITY_LOW
-                    } else {
-                        PRIORITY_NORMAL
-                    };
-                    desired.push((idx_u8, prio));
+        if resident || (state.demand() == Some(AssetLoadMode::Auto) && !work.sources.is_empty()) {
+            // At most three distinct tiers can be live. Keep their stable ordering.
+            for tier in [target, prefetch, (safety || reload).then_some(entry)]
+                .into_iter()
+                .flatten()
+            {
+                if desired.iter().any(|p| p.0 == tier) {
+                    continue;
                 }
+                let prio = if tier == entry && reload {
+                    PRIORITY_CRITICAL
+                } else if (tier == entry && (safety || prefetch != Some(tier)))
+                    || rep.is_some()
+                    || resident
+                {
+                    PRIORITY_HIGH
+                } else if prefetch == Some(tier) {
+                    PRIORITY_LOW
+                } else {
+                    PRIORITY_NORMAL
+                };
+                desired.push((tier, prio));
             }
-        }
-        if manual && let Some(idx) = target_lod {
+            desired.sort_unstable_by_key(|v| v.0);
+        } else if manual && let Some(idx) = target {
             desired.push((idx, PRIORITY_NORMAL));
         }
         let same_tiers = cache
@@ -654,15 +722,13 @@ pub(crate) fn select_lod(
         if change.is_none()
             && !retarget
             && same_tiers
-            && !rep_wants_reload
-            && !proxy.is_some_and(|g| g.self_ready != node.reported_ready_as_proxy)
+            && !reload
+            && !proxy.is_some_and(|g| g.self_ready != leases.reported_ready_as_proxy)
         {
             continue;
         }
         if retarget {
-            work.targets.before(&node);
-            stats.lod_switches += usize::from(node.target_lod.is_some() && target_lod.is_some());
-            node.target_lod = target_lod;
+            work.targets.before(leases, previous);
         }
         let tiers = if same_tiers && change != Some(Invalidation::Payload) {
             cache.map(|c| c.tiers.clone()).unwrap_or_default()
@@ -671,6 +737,7 @@ pub(crate) fn select_lod(
         };
         work.jobs.push(Job {
             entity,
+            entry,
             retargeted: retarget,
             visible,
             manual,
@@ -681,15 +748,14 @@ pub(crate) fn select_lod(
             } else {
                 TierReuse::None
             },
-            forced_entry: force_entry && target_lod.is_some(),
-            metric: metric_val,
+            forced_entry: force && target.is_some(),
+            metric: value,
             desired,
             meshes: SmallVec::new(),
             tiers,
             checked: None,
         });
     }
-    work.members.finish();
 }
 
 #[allow(clippy::type_complexity)]
@@ -698,11 +764,11 @@ pub(crate) fn mesh_demand(
     mut stats: ResMut<BindingStats>,
     state: Option<Res<WorldStreamingState>>,
     descriptors: Option<Res<MeshDescriptors>>,
-    nodes: Query<&MeshRenderer, With<LodCutNode>>,
+    nodes: Query<&MeshRenderer, With<Lod>>,
     inputs: Query<Inputs>,
     fixed: Query<
         (Entity, Option<&CachedBindings>, Option<&MeshBinding>),
-        (With<MeshRenderer>, Without<LodCutNode>),
+        (With<MeshRenderer>, Without<Lod>),
     >,
 ) {
     let work = &mut *work;
@@ -773,6 +839,7 @@ pub(crate) fn mesh_demand(
         }
         work.jobs.push(Job {
             entity,
+            entry: 0,
             retargeted: false,
             visible,
             manual: mode == AssetLoadMode::OnDemand,

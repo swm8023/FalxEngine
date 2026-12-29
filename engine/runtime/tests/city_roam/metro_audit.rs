@@ -97,7 +97,7 @@ impl Audit {
             &WorldTransform,
             &MeshRenderer,
             Option<&MeshBinding>,
-            Option<&LodCutNode>,
+            Option<&falx_runtime::scene::LodState>,
             Option<&Visibility>,
         )>();
         let shown = query.iter_mut().flat_map(|q| q.iter(ecs)).filter_map(
@@ -123,7 +123,7 @@ impl Audit {
                         let lod = index / TYPES;
                         assert_eq!(key.uid, model_uid(super::uid(BUILDING, k)));
                         assert_ne!(key.uid, uid);
-                        assert_eq!(node.unwrap().active_lod, Some(lod as u8));
+                        assert_eq!(node.unwrap().active_lod(), Some(lod as u8));
                         let wall = if lod == 3 && k.is_multiple_of(2) {
                             32 + k % 8
                         } else {

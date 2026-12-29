@@ -727,14 +727,6 @@ impl World {
                 let desc = &b.desc;
                 let center =
                     (Vec3::from_array(desc.aabb_min) + Vec3::from_array(desc.aabb_max)) * 0.5;
-                let lod = LodSpec {
-                    lod_range: Some(desc.load_range.max(0.001)),
-                    preload_margin_ratio: 0.,
-                    hysteresis_ratio: ((desc.unload_range - desc.load_range)
-                        / desc.load_range.max(0.001))
-                    .clamp(0., 1.),
-                    ..Default::default()
-                };
                 Some((
                     i,
                     Name(desc.label.clone()),
@@ -742,7 +734,6 @@ impl World {
                         translation: center.to_array(),
                         ..Default::default()
                     }),
-                    lod,
                     Cell {
                         id: desc.cell_id,
                         local_id: b.local_id,
@@ -752,13 +743,11 @@ impl World {
                 ))
             })
             .collect();
-        for (i, name, transform, lod, cell) in controls {
+        for (i, name, transform, cell) in controls {
             let entity = if let Some(owner) = cell.placement {
-                self.ecs
-                    .spawn((name, transform, lod, cell, Parent(owner)))
-                    .id()
+                self.ecs.spawn((name, transform, cell, Parent(owner))).id()
             } else {
-                self.ecs.spawn((name, transform, lod, cell)).id()
+                self.ecs.spawn((name, transform, cell)).id()
             };
             self.ecs.resource_mut::<WorldStreamingState>().cells[i].control = Some(entity);
         }

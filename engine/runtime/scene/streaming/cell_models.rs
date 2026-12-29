@@ -8,82 +8,83 @@ use crate::{
     },
     foundation::{Error, Result, binary::sha256, ensure, math::Vec3},
     scene::{
-        LocalTransform, Lod, LodCutNode, LodTierRef, MeshDescriptors, MeshRenderer, World,
+        HlodMember, HlodProxy, LocalTransform, Lod, MeshDescriptors, MeshRenderer, WorldBounds,
         WorldTransform,
-        components::{MeshDefinition, MeshRendererSpec},
+        components::{LodSpec, MeshDefinition, MeshRendererSpec},
         streaming::lod_cut::rules::{LodRuleTable, RuleEdit},
+        streaming::lod_cut::{FixedBounds, LodComponents},
     },
 };
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::HashSet;
 
-#[allow(clippy::too_many_arguments)]
-fn build_node(
+struct Selection {
+    input: Lod,
+    bounds: WorldBounds,
+    fixed: bool,
+    parent: Option<u32>,
+    proxy: Option<u32>,
+}
+
+impl Selection {
+    fn install(self, ecs: &mut EcsWorld, entity: Entity) {
+        let mut e = ecs.entity_mut(entity);
+        e.insert((self.input, self.bounds));
+        if self.fixed {
+            e.insert(FixedBounds);
+        }
+        if let Some(id) = self.parent {
+            e.insert(HlodMember(id));
+        }
+        if let Some(id) = self.proxy {
+            e.insert(HlodProxy(id));
+        }
+    }
+}
+
+fn selection(
     ecs: &EcsWorld,
     entity: Entity,
     definition: &MeshDefinition,
-    lod: &Lod,
-    rule: Option<&RuleTableEntry>,
+    lod: &LodSpec,
     range: Option<f32>,
+    scale: f32,
     offset: crate::foundation::Transform,
-    tiers: &mut Option<Arc<[LodTierRef]>>,
-) -> Option<LodCutNode> {
-    if rule.is_some()
-        || range.is_some()
-        || lod.represents_group.is_some()
-        || lod.parent_group.is_some()
+) -> Option<Selection> {
+    // A lone threshold does not limit visibility. With no range or group
+    // gate the only possible target is always tier zero.
+    if definition.levels.len() == 1
+        && range.is_none()
+        && lod.represents_group.is_none()
+        && lod.parent_group.is_none()
     {
-        let metric = rule.map_or(lod.metric, |r| r.metric);
-        let tiers = tiers.get_or_insert_with(|| {
-            definition
-                .levels
-                .iter()
-                .enumerate()
-                .map(|(i, _)| {
-                    World::build_lod_tier_ref(
-                        metric,
-                        rule.map_or(0., |r| r.hysteresis),
-                        rule.map_or(0., |r| r.preload),
-                        rule.map_or(f32::MAX, |r| r.thresholds[i]),
-                    )
-                })
-                .collect()
-        });
-        let pos = ecs
-            .get::<WorldTransform>(entity)
-            .map(|wt| wt.model.w_axis.truncate())
-            .or_else(|| {
-                ecs.get::<LocalTransform>(entity)
-                    .map(|lt| Vec3::from_array(lt.0.translation))
-            })
-            .unwrap_or(Vec3::ZERO);
-        let min = Vec3::from_array(definition.aabb_min);
-        let max = Vec3::from_array(definition.aabb_max);
-        let (own_center, own_radius, use_live_transform) = match lod.bounds_override {
-            Some((center, radius)) => (Vec3::from_array(offset.point(center)), radius, false),
-            None => (pos, (max - min).length() * 0.5, true),
-        };
-        Some(LodCutNode {
-            own_center,
-            own_radius,
-            use_live_transform,
-            parent_group_id: lod.parent_group,
-            represents_group: lod.represents_group,
-            metric,
-            entry_lod: rule.map_or(0, |r| r.entry),
-            target_lod: None,
-            active_lod: None,
-            reported_ready_as_child: false,
-            reported_ready_as_proxy: false,
-            max_range: range.unwrap_or(f32::MAX),
-            tiers: tiers.clone(),
-            leased_lods: Default::default(),
-        })
-    } else {
-        None
+        return None;
     }
+    let bounds = match lod.bounds_override {
+        Some((center, radius)) => WorldBounds {
+            center: Vec3::from_array(offset.point(center)),
+            radius,
+        },
+        None => WorldBounds {
+            center: ecs
+                .get::<WorldTransform>(entity)
+                .map(|wt| wt.model.w_axis.truncate())
+                .or_else(|| {
+                    ecs.get::<LocalTransform>(entity)
+                        .map(|lt| Vec3::from_array(lt.0.translation))
+                })
+                .unwrap_or_default(),
+            radius: (Vec3::from_array(definition.aabb_max) - Vec3::from_array(definition.aabb_min))
+                .length()
+                * 0.5,
+        },
+    };
+    Some(Selection {
+        input: Lod::single(range.unwrap_or(f32::MAX), scale),
+        bounds,
+        fixed: lod.bounds_override.is_some(),
+        parent: lod.parent_group,
+        proxy: lod.represents_group,
+    })
 }
 
 /// Install a source model using exactly the same descriptors, tiers and rules as a cooked Cell.
@@ -92,7 +93,7 @@ pub fn install_source_model(
     entity: Entity,
     definition: &MeshDefinition,
     spec: MeshRendererSpec,
-    instance: Option<&Lod>,
+    instance: Option<&LodSpec>,
 ) -> Result<()> {
     let digest = sha256(&serde_json::to_vec(definition).map_err(|e| Error(e.to_string()))?);
     let version = u64::from_le_bytes(digest[..8].try_into().unwrap());
@@ -112,7 +113,7 @@ pub(crate) fn install_source_revision(
     entity: Entity,
     definition: &MeshDefinition,
     spec: MeshRendererSpec,
-    instance: Option<&Lod>,
+    instance: Option<&LodSpec>,
     version: u64,
     offset: crate::foundation::Transform,
 ) -> Result<()> {
@@ -134,15 +135,22 @@ pub(crate) fn install_source_revision(
     let range = instance
         .map(|lod| lod.effective_range(defaults.lod_range))
         .or(defaults.lod_range);
-    let lod = instance.cloned().unwrap_or_default();
-    let node = build_node(
-        ecs, entity, definition, &lod, rule, range, offset, &mut None,
+    let fallback = LodSpec::default();
+    let lod = instance.unwrap_or(&fallback);
+    let node = selection(
+        ecs,
+        entity,
+        definition,
+        lod,
+        range,
+        lod.distance_scale,
+        offset,
     );
-    let selected = rule.map(RuleTableEntry::compile).transpose()?;
     let shared = default_rule
         .as_ref()
         .map(RuleTableEntry::compile)
         .transpose()?;
+    let selected = custom.as_ref().map(RuleTableEntry::compile).transpose()?;
     let remap = ecs
         .get_resource_or_init::<MeshDescriptors>()
         .retain_source(version, definition)?;
@@ -152,20 +160,14 @@ pub(crate) fn install_source_revision(
     result?;
     // Replacing a managed node through insert alone bypasses its on_remove hook.
     // Drain the outgoing leases and unlink the prior rule before scheduling a new one.
-    if ecs.get::<LodCutNode>(entity).is_some() {
-        ecs.entity_mut(entity).remove::<(
-            LodCutNode,
-            super::lod_cut::LodWindow,
-            super::lod_cut::rules::EffectiveLod,
-        )>();
+    if ecs.get::<Lod>(entity).is_some() {
+        ecs.entity_mut(entity).remove::<LodComponents>();
     }
     if let Some(node) = node {
-        let max_range = node.max_range;
-        ecs.entity_mut(entity).insert(node);
-        if let Some(rule) = selected {
+        let max_range = node.input.max_range();
+        node.install(ecs, entity);
+        if let Some(default) = shared.or_else(|| selected.clone()) {
             let mut table = ecs.get_resource_or_init::<LodRuleTable>();
-            let default = shared.unwrap_or_else(|| rule.clone());
-            let overridden = default != rule;
             table.queue(RuleEdit::Mount {
                 entity,
                 source: handle.rule_source(),
@@ -173,10 +175,10 @@ pub(crate) fn install_source_revision(
                 max_range,
                 scale: lod.distance_scale,
             });
-            if overridden {
+            if selected.is_some() {
                 table.queue(RuleEdit::Override {
                     entity,
-                    rule: Some(rule),
+                    rule: selected,
                 });
             }
         }
@@ -221,7 +223,6 @@ pub fn install_cell_models(
     // Resolve every fallible row before touching any existing World ownership.
     let mut seen = HashSet::new();
     let mut pending = Vec::new();
-    let mut tier_sets = HashMap::<(u32, Option<u32>), Option<Arc<[LodTierRef]>>>::new();
     for ((dest, local), row) in entities
         .iter()
         .zip(&cell.instances)
@@ -238,7 +239,7 @@ pub fn install_cell_models(
                     .get::<PersistentId>(entity)
                     .is_none_or(|id| id.0 == row.id)
                 && ecs.get::<MeshRenderer>(entity).is_none()
-                && ecs.get::<LodCutNode>(entity).is_none(),
+                && ecs.get::<Lod>(entity).is_none(),
             "invalid or occupied Cell model destination",
         )?;
         let definition = &cell
@@ -247,22 +248,24 @@ pub fn install_cell_models(
             .ok_or_else(missing)?
             .definition;
         let spec = renderer.ok_or_else(missing)?;
-        let rule = local
-            .rule
-            .map(|i| cell.rules.get(i as usize).ok_or_else(missing))
-            .transpose()?;
         let lod = lod.unwrap_or_default();
-        let node = build_node(
+        let node = selection(
             ecs,
             entity,
             definition,
             &lod,
-            rule,
             local.range,
+            local.multiplier,
             cell.cell.local_offset,
-            tier_sets.entry((index, local.rule)).or_default(),
         );
-        pending.push((entity, index as usize, spec, node, local));
+        pending.push((
+            entity,
+            index as usize,
+            spec,
+            node,
+            local,
+            !lod.levels.is_empty(),
+        ));
     }
     if pending.is_empty() {
         return Ok(());
@@ -281,13 +284,13 @@ pub fn install_cell_models(
     let mut installed = Vec::with_capacity(pending.len());
     let mut edits = Vec::with_capacity(pending.len());
     let result = (|| -> Result<()> {
-        for (entity, index, spec, node, local) in pending {
+        for (entity, index, spec, node, local, custom) in pending {
             let handle = remap.handle(index).ok_or_else(missing)?;
             MeshRenderer::install(ecs, entity, handle, spec)?;
             installed.push(entity);
             if let Some(node) = node {
-                let max_range = node.max_range;
-                ecs.entity_mut(entity).insert(node);
+                let max_range = node.input.max_range();
+                node.install(ecs, entity);
                 if let Some(i) = local.rule {
                     let rule = &rules[i as usize];
                     let default = defaults[index].as_ref().unwrap_or(rule);
@@ -298,7 +301,7 @@ pub fn install_cell_models(
                         max_range,
                         scale: local.multiplier,
                     });
-                    if default != rule {
+                    if custom {
                         edits.push(RuleEdit::Override {
                             entity,
                             rule: Some(rule.clone()),
@@ -312,7 +315,7 @@ pub fn install_cell_models(
     ecs.resource_mut::<MeshDescriptors>().release(remap)?;
     if let Err(error) = result {
         for e in installed {
-            ecs.entity_mut(e).remove::<LodCutNode>();
+            ecs.entity_mut(e).remove::<LodComponents>();
             MeshRenderer::remove(ecs, e);
         }
         return Err(error);

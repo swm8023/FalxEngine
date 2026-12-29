@@ -356,7 +356,7 @@ fn render_route(dense: bool, disk: bool) {
             if !dense {
                 city::assert_settled(&app, step.phase, step.point);
             }
-            // The v6 proxy Cells have a 4096 m load radius. The entire skyline
+            // The v7 proxy Cells have a 4096 m load radius. The entire skyline
             // is drawn before this background prefetch has drained at frame 24.
             if disk && step.phase == "skyline" {
                 println!("skyline: pending files={}", files.len());

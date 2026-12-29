@@ -5,14 +5,14 @@ use crate::{
         ecs_asset::Record,
         world_format::{
             CellAsset,
-            cell_codec::{DecodedCell, ModelTableEntry, ResolvedInput},
+            cell_codec::{DecodedCell, ModelTableEntry, ResolvedInput, RuleTableEntry},
         },
     },
     foundation::WorldId,
     render::sync::{RenderStateDelta, extract_world_delta},
     residency::GpuResidencyEvent,
     scene::{
-        Lod, MeshDescriptors, MeshRenderer,
+        LodSpec, MeshDescriptors, MeshRenderer,
         assets::fallback_plane_mesh,
         components::{
             MeshLodDefaults,
@@ -118,6 +118,108 @@ fn install(world: &mut World, fixed: bool, scale: f32) -> Entity {
 }
 
 #[test]
+fn explicit_equal_rule_survives_cook_and_model_default_change() {
+    use rules::{LodRule, LodRuleTable, RuleEdit};
+    let mut cell = decoded_fixture(false, 1.);
+    let r = &cell.rules[0];
+    let spec = LodSpec {
+        levels: r
+            .thresholds
+            .iter()
+            .map(|&threshold| crate::scene::components::LodLevelSpec { threshold })
+            .collect(),
+        entry_lod: r.entry,
+        metric: r.metric,
+        hysteresis_ratio: r.hysteresis,
+        preload_margin_ratio: r.preload,
+        ..Default::default()
+    };
+    // The multiplier includes a platform adjustment. Keep the original field
+    // for editing and use the cooked value for the selector.
+    let rows = &mut Arc::make_mut(&mut cell.cell).entities;
+    let mut custom = rows[0].clone();
+    custom.id = 43;
+    custom.put(crate::scene::components::Hierarchy {
+        parent: None,
+        order: 1,
+    });
+    custom.put(spec);
+    rows[0].put(LodSpec {
+        distance_scale: 2.,
+        ..Default::default()
+    });
+    rows.push(custom);
+    cell.instances.push(cell.instances[0].clone());
+    cell.batches[0].push(1);
+    let wire = cell.encode().unwrap();
+    let decoded = DecodedCell::decode(&wire).unwrap();
+    assert_eq!(decoded.cell.entities, cell.cell.entities);
+    assert_eq!(decoded.encode().unwrap(), wire);
+    for key in ["material_overrides", "distance_scale", "entry_lod"] {
+        assert!(
+            wire.windows(key.len())
+                .filter(|w| *w == key.as_bytes())
+                .count()
+                <= 1
+        );
+    }
+    let mut stale = wire;
+    stale[8..12].copy_from_slice(&6u32.to_le_bytes());
+    assert!(DecodedCell::decode(&stale).is_err());
+    let mut w = World::new(WorldId(95));
+    let [a, b] = std::array::from_fn(|_| w.ecs.spawn_empty().id());
+    install_cell_models(&mut w.ecs, "win", &decoded, &[Some(a), Some(b)]).unwrap();
+    let mut life = AssetLifecycleManager::default();
+    let store = AssetStore::default();
+    frame(&mut w, &store, &mut life, 60.);
+    let index = |w: &World, e| w.ecs.get::<Lod>(e).unwrap().rule_index();
+    let target = |w: &World, e| w.ecs.get::<LodState>(e).unwrap().target_lod();
+    assert_eq!(index(&w, a), index(&w, b));
+    assert_eq!((target(&w, a), target(&w, b)), (Some(1), Some(1)));
+    let source = w.ecs.get::<MeshRenderer>(a).unwrap().handle().rule_source();
+    let rule = LodRule::new(LodMetric::Distance, 0, 0., 0., &[70., 80., 160., 300.]).unwrap();
+    w.ecs
+        .resource_mut::<LodRuleTable>()
+        .queue(RuleEdit::SetDefault { source, rule });
+    frame(&mut w, &store, &mut life, 60.);
+    assert_ne!(index(&w, a), index(&w, b));
+    assert_eq!((target(&w, a), target(&w, b)), (Some(0), Some(1)));
+    w.ecs
+        .resource_mut::<LodRuleTable>()
+        .queue(RuleEdit::Override {
+            entity: b,
+            rule: None,
+        });
+    frame(&mut w, &store, &mut life, 60.);
+    assert_eq!(index(&w, a), index(&w, b));
+    assert_eq!(target(&w, b), Some(0));
+}
+
+#[test]
+fn packed_state_preserves_all_256_ordinals_and_gate_flags() {
+    let mut state = LodState::default();
+    for tier in (0..=u8::MAX).map(Some).chain([None]) {
+        state.set_active(tier);
+        state.set_target(tier);
+        state.set_prefetch(tier);
+        for mode in [
+            None,
+            Some(AssetLoadMode::OnDemand),
+            Some(AssetLoadMode::Auto),
+            Some(AssetLoadMode::AlwaysResident),
+        ] {
+            state.gates(true, mode);
+            assert_eq!(state.demand(), mode);
+            assert!(state.visible());
+            assert_eq!(
+                (state.active_lod(), state.target_lod(), state.prefetch()),
+                (tier, tier, tier)
+            );
+        }
+    }
+}
+
+#[test]
 fn malformed_cell_rejected_before_installing_descriptors() {
     fn reject(cell: DecodedCell) {
         assert!(cell.encode().is_err());
@@ -210,7 +312,7 @@ fn source_model_inherits_default_range_and_releases_old_rules_on_edit() {
     let mut m = AssetLifecycleManager::default();
     let store = AssetStore::default();
     let entity = w.ecs.spawn_empty().id();
-    let mut lod = Lod {
+    let mut lod = LodSpec {
         distance_scale: 2.,
         ..Default::default()
     };
@@ -218,9 +320,9 @@ fn source_model_inherits_default_range_and_releases_old_rules_on_edit() {
     materials(&store);
     upload(&store, &mut m, "G1", 2);
     frame(&mut w, &store, &mut m, 120.);
-    let node = w.ecs.get::<LodCutNode>(entity).unwrap();
-    assert_eq!(node.max_range, 300.);
-    assert_eq!(node.active_lod, Some(1));
+    let node = w.ecs.get::<LodState>(entity).unwrap();
+    assert_eq!(w.ecs.get::<Lod>(entity).unwrap().max_range(), 300.);
+    assert_eq!(node.active_lod(), Some(1));
     assert_bound(&w, entity, "G1", &["frost", "stone"]);
     assert!(m.entry(model.uid, ResourceKind::Mesh).is_none());
     lod.lod_range = Some(550.);
@@ -228,7 +330,7 @@ fn source_model_inherits_default_range_and_releases_old_rules_on_edit() {
     install_source_model(&mut w.ecs, entity, &model, spec.clone(), Some(&lod)).unwrap();
     upload(&store, &mut m, "G2", 1);
     frame(&mut w, &store, &mut m, 120.);
-    assert_eq!(w.ecs.get::<LodCutNode>(entity).unwrap().max_range, 550.);
+    assert_eq!(w.ecs.get::<Lod>(entity).unwrap().max_range(), 550.);
     assert_bound(&w, entity, "G2", &["stone"]);
     w.ecs.despawn(entity);
     frame(&mut w, &store, &mut m, 120.);
@@ -237,11 +339,38 @@ fn source_model_inherits_default_range_and_releases_old_rules_on_edit() {
 }
 
 #[test]
+fn single_threshold_without_range_or_group_stays_fixed_in_source_and_cell() {
+    let mut cell = decoded_fixture(true, 1.);
+    let model = &mut cell.models[0].definition;
+    model.lod.thresholds = vec![40.];
+    cell.rules.push(RuleTableEntry::from_defaults(&model.lod));
+    cell.instances[0].rule = Some(0);
+    let spec: MeshRendererSpec =
+        serde_json::from_value(serde_json::json!({"mesh":model.uid})).unwrap();
+
+    let mut w = World::new(WorldId(23));
+    let source = w.ecs.spawn_empty().id();
+    let cooked = w.ecs.spawn_empty().id();
+    install_source_model(&mut w.ecs, source, model, spec, None).unwrap();
+    install_cell_models(&mut w.ecs, "win", &cell, &[Some(cooked)]).unwrap();
+    for entity in [source, cooked] {
+        assert!(w.ecs.get::<MeshRenderer>(entity).is_some());
+        assert!(w.ecs.get::<Lod>(entity).is_none());
+        assert!(w.ecs.get::<LodState>(entity).is_none());
+        assert!(w.ecs.get::<LodLeases>(entity).is_none());
+    }
+}
+
+#[test]
 fn fixed_draw_uses_only_committed_ranges_and_releases_on_remove() {
     let mut w = World::new(WorldId(21));
     let mut m = AssetLifecycleManager::default();
     let s = AssetStore::default();
     let e = install(&mut w, true, 1.);
+    assert!(w.ecs.get::<Lod>(e).is_none());
+    assert!(w.ecs.get::<WorldBounds>(e).is_none());
+    assert!(w.ecs.get::<LodState>(e).is_none());
+    assert!(w.ecs.get::<LodLeases>(e).is_none());
     let r = w.ecs.get::<MeshRenderer>(e).unwrap();
     assert_eq!(
         w.ecs
@@ -300,8 +429,8 @@ fn two_cells_switch_after_gpu_and_revert_gameplay_while_stationary() {
     upload(&s, &mut m, "G2", 1);
     upload(&s, &mut m, "G1", 2);
     frame(&mut w, &s, &mut m, 120.);
-    assert_eq!(w.ecs.get::<LodCutNode>(a).unwrap().active_lod, Some(2));
-    assert_eq!(w.ecs.get::<LodCutNode>(b).unwrap().active_lod, Some(1));
+    assert_eq!(w.ecs.get::<LodState>(a).unwrap().active_lod(), Some(2));
+    assert_eq!(w.ecs.get::<LodState>(b).unwrap().active_lod(), Some(1));
     assert_bound(&w, a, "G2", &["paint"]);
     assert_bound(&w, b, "G1", &["frost", "paint"]);
     for name in ["wrong", "stone", "glass"] {
@@ -352,8 +481,8 @@ fn scaled_child_enters_cut_only_when_entry_ready() {
     let s = AssetStore::default();
     let proxy = install(&mut w, false, 1.);
     let child = install(&mut w, false, 2.);
-    w.ecs.get_mut::<LodCutNode>(proxy).unwrap().represents_group = Some(7);
-    w.ecs.get_mut::<LodCutNode>(child).unwrap().parent_group_id = Some(7);
+    w.ecs.entity_mut(proxy).insert(HlodProxy(7));
+    w.ecs.entity_mut(child).insert(HlodMember(7));
     let mut table = GroupResidencyTable::default();
     table.states.push(GroupResidencyState::from_desc(
         &GroupDesc {
@@ -456,7 +585,7 @@ fn prefetch_cancels_and_empty_exception_does_not_restore_geometry_default() {
     assert!(m.drain_actions().is_empty());
     w.ecs.entity_mut(e).remove::<AssetLoadMode>();
     frame(&mut w, &s, &mut m, 35.);
-    assert_eq!(w.ecs.get::<LodWindow>(e).unwrap().prefetch(), Some(0));
+    assert_eq!(w.ecs.get::<LodState>(e).unwrap().prefetch(), Some(0));
     assert_eq!(soft.status(&m, kind).unwrap().ref_count, 1);
     demand::test_reconcile(&mut w, &s, &mut m);
     assert!(!demand::in_operation(&w.ecs, near, kind));

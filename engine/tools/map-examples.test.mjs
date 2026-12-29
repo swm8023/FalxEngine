@@ -53,7 +53,7 @@ for (const name of projects) test("Map and Cell sources in " + name, async t => 
         const raw = compressed ? zlib.zstdDecompressSync(body.subarray(16)) : body;
         assert.equal(sha(raw), receipt.entry_hash);
         assert.equal(raw.toString("ascii", 0, 8), "FLXWLD01");
-        assert.equal(raw.readUInt32LE(8), 6);
+        assert.equal(raw.readUInt32LE(8), 7);
         assert.equal(raw.readUInt32LE(12), raw.length - 48);
         assert.equal(sha(raw.subarray(48)), raw.toString("hex", 16, 48));
       }

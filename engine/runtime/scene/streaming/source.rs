@@ -68,8 +68,7 @@ pub(super) fn source_groups(
 pub(crate) fn install_domains(world: &mut World, entities: &[Entity]) {
     if world.streaming_state().is_none()
         || !entities.iter().any(|&e| {
-            world.ecs.get::<CellBox>(e).is_some()
-                || world.ecs.get::<DataLayersSpec>(e).is_some()
+            world.ecs.get::<CellBox>(e).is_some() || world.ecs.get::<DataLayersSpec>(e).is_some()
         })
     {
         return;
@@ -157,11 +156,7 @@ type DomainInputs = Or<(
     With<SourceDomain>,
     With<DataLayerMembership>,
 )>;
-type DomainChanges = Or<(
-    Changed<Parent>,
-    Changed<CellBox>,
-    Changed<DataLayersSpec>,
-)>;
+type DomainChanges = Or<(Changed<Parent>, Changed<CellBox>, Changed<DataLayersSpec>)>;
 type DomainRoots = (
     Entity,
     &'static CellBox,
@@ -293,7 +288,7 @@ mod tests {
     use super::*;
     use crate::{
         foundation::WorldId,
-        scene::components::{Lod, mesh_definition::tests::tower},
+        scene::components::{LodSpec, mesh_definition::tests::tower},
     };
 
     #[test]
@@ -307,12 +302,12 @@ mod tests {
         let split = |range, threshold| {
             let mut proxy = proxy.clone();
             let mut child = child.clone();
-            proxy.put(Lod {
+            proxy.put(LodSpec {
                 represents_group: Some(1),
                 split_threshold: threshold,
                 ..Default::default()
             });
-            child.put(Lod {
+            child.put(LodSpec {
                 parent_group: Some(1),
                 lod_range: range,
                 distance_scale: 2.,

@@ -41,43 +41,55 @@ fn in_cut(groups: Option<&GroupResidencyTable>, parent: Option<u32>, proxy: Opti
     parent.is_none_or(split) && !proxy.is_some_and(split)
 }
 
-fn allowed_tier(job: &Job, node: &LodCutNode, groups: Option<&GroupResidencyTable>) -> Option<u8> {
-    if !job.visible || !in_cut(groups, node.parent_group_id, node.represents_group) {
+fn allowed_tier(
+    job: &Job,
+    state: &LodState,
+    input: &Lod,
+    parent: Option<u32>,
+    proxy: Option<u32>,
+    groups: Option<&GroupResidencyTable>,
+    rules: &rules::LodRuleTable,
+) -> Option<u8> {
+    if !job.visible || !in_cut(groups, parent, proxy) {
         return None;
     }
-    // If selection already forced the entry, the same metric and active
-    // tier would select the same target. A newly split parent needs a retry.
-    if node.parent_group_id.is_some() && !job.forced_entry {
-        // The parent can become split this frame, once the entry tier is ready.
-        select_ideal_lod_tier(node, job.metric, true).map(|v| v as u8)
+    if parent.is_some() && !job.forced_entry {
+        // A parent can split after selection once its last child becomes ready.
+        let rule = if input.registered() {
+            rules.get(input.index)?
+        } else {
+            rules::LodRule::single()
+        };
+        rule.select(job.metric, false, state.active_lod(), true)
+            .target
+            .map(|i| i as u8)
     } else {
-        node.target_lod
+        state.target_lod()
     }
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn commit_bindings(
-    tick: crate::ecs::system::SystemChangeTick,
+    rules: Res<rules::LodRuleTable>,
     mut work: ResMut<BindingWork>,
     mut stats: ResMut<BindingStats>,
     lifecycle: Res<AssetLifecycleManager>,
     mut groups: Option<ResMut<GroupResidencyTable>>,
     mut state: Option<ResMut<WorldStreamingState>>,
     mut commands: Commands,
-    cached: Query<(&LodWindow, &CachedBindings)>,
+    cached: Query<(&WorldBounds, &CachedBindings)>,
     mut nodes: Query<
         (
             Entity,
-            Option<&mut LodCutNode>,
+            Option<(&mut LodState, &Lod, Option<&HlodMember>, Option<&HlodProxy>)>,
             Option<&mut MeshBinding>,
             Option<&SkinPose>,
             Option<&CellMembership>,
         ),
-        crate::ecs::Or<(With<LodCutNode>, With<MeshRenderer>)>,
+        crate::ecs::Or<(With<Lod>, With<MeshRenderer>)>,
     >,
 ) {
     let work = &mut *work;
-    work.last_commit = Some(tick.this_run());
     let stats = &mut *stats;
     work.next_split.clear();
     if work.groups_dirty
@@ -117,38 +129,50 @@ pub(crate) fn commit_bindings(
             if !work.scheduled.insert(entity) {
                 continue;
             }
-            let Ok((_, Some(node), binding, ..)) = nodes.get(entity) else {
+            let Ok((_, Some((state, input, member, proxy)), binding, ..)) = nodes.get(entity)
+            else {
                 continue;
             };
-            let visible = in_cut(
-                groups.as_deref(),
-                node.parent_group_id,
-                node.represents_group,
-            );
+            let visible = in_cut(groups.as_deref(), member.map(|m| m.0), proxy.map(|m| m.0));
             if visible == binding.is_some_and(MeshBinding::is_visible) {
                 continue;
             }
-            let Ok((window, cache)) = cached.get(entity) else {
+            let Ok((bounds, cache)) = cached.get(entity) else {
                 continue;
             };
-            if !window.visible {
+            if !state.visible() {
                 continue;
             }
+            let rule = if input.registered() {
+                let Some(rule) = rules.get(input.index) else {
+                    continue;
+                };
+                rule
+            } else {
+                rules::LodRule::single()
+            };
             work.jobs.push(Job {
+                entry: rule.entry,
                 entity,
                 retargeted: false,
                 visible,
                 manual: false,
                 reuse_tiers: TierReuse::None,
                 forced_entry: false,
-                metric: if visible && node.parent_group_id.is_some() {
-                    compute_metric_value(
-                        node.metric,
+                metric: if visible && member.is_some() {
+                    let metric = compute_metric_value(
+                        rule.metric,
                         &work.sources,
                         work.tan_half_fov,
-                        node.own_center,
-                        node.own_radius,
-                    )
+                        bounds.center,
+                        bounds.radius,
+                    );
+                    if rule.metric == LodMetric::Distance {
+                        let d = metric / input.scale;
+                        d * d
+                    } else {
+                        metric
+                    }
                 } else {
                     0.
                 },
@@ -160,20 +184,29 @@ pub(crate) fn commit_bindings(
         }
     }
     for job in work.jobs.drain(..) {
-        let Ok((_, mut node, binding, pose, cell)) = nodes.get_mut(job.entity) else {
+        let Ok((_, node, binding, pose, cell)) = nodes.get_mut(job.entity) else {
             continue;
         };
-        let ideal = if let Some(n) = node.as_ref() {
-            allowed_tier(&job, n, groups.as_deref())
+        let ideal = if let Some((n, input, parent, proxy)) = node.as_ref() {
+            allowed_tier(
+                &job,
+                n,
+                input,
+                parent.map(|p| p.0),
+                proxy.map(|p| p.0),
+                groups.as_deref(),
+                &rules,
+            )
         } else {
             job.visible.then_some(0)
         };
+        let mut node = node.map(|n| n.0);
         let candidate = ideal.and_then(|ideal| {
             let checked = job.checked.filter(|&(revision, _)| {
                 revision == lifecycle.readiness_revision()
                     && node
                         .as_ref()
-                        .is_none_or(|node| node.target_lod == Some(ideal))
+                        .is_none_or(|node| node.target_lod() == Some(ideal))
             });
             job.tiers
                 .iter()
@@ -182,18 +215,18 @@ pub(crate) fn commit_bindings(
                 })
                 .or_else(|| {
                     let n = node.as_ref()?;
-                    if n.active_lod.is_some() || n.entry_lod == ideal {
+                    if n.active_lod().is_some() || job.entry == ideal {
                         return None;
                     }
                     job.tiers
                         .iter()
-                        .find(|(idx, p)| *idx == n.entry_lod && p.ready(&lifecycle))
+                        .find(|(idx, p)| *idx == job.entry && p.ready(&lifecycle))
                 })
         });
         if candidate.is_none()
             && ideal.is_some()
             && !job.tiers.is_empty()
-            && node.as_ref().is_none_or(|n| n.active_lod.is_some())
+            && node.as_ref().is_none_or(|n| n.active_lod().is_some())
             && binding
                 .as_ref()
                 .and_then(|b| b.0.as_ref())
@@ -204,8 +237,8 @@ pub(crate) fn commit_bindings(
         }
         if let Some(n) = node.as_mut() {
             let next = candidate.map(|(idx, _)| *idx);
-            if n.active_lod != next {
-                n.active_lod = next;
+            if n.active_lod() != next {
+                n.set_active(next);
             }
             if candidate.is_some()
                 && let Some(cell) = cell

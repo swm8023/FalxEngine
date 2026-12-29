@@ -67,7 +67,7 @@ Application                           整个应用
 ## 3. 从场景文件到第一帧
 
 1. [falx.ecs](../../../engine/runtime/fileloader/ecs_asset.rs) 的场景源文件使用版本 2，UI 文件使用版本 1。实体用 `id` 保存身份，`components` 保存独立版本的组件。场景节点有 `falx.transform`，控件用 `falx.layout`。加载时检查 ID、引用、组件版本和父子关系。Play 和发布构建剔除 `falx.editor_only` 子树并检查剩余引用。单份场景资产的实体校验上限是 65,536，单份 [UI 布局资产](../../../engine/runtime/fileloader/ui_asset.rs)的节点上限是 8,192。
-2. 编辑、Play 和发布的工程地图使用 [v6 入口和 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)。[World::from_map](../../../engine/runtime/scene/scene.rs)从常驻 Cell 开始，未分区地图的全部实体都在这个 Cell。分区后，其他 Cell 由流送系统按文件整批创建和销毁。每份文件实例都有独立的源 ID 映射。程序化场景和预览也可通过 `World::from_scene_asset` 创建。文件字段在[读写边界](../../../engine/runtime/scene/components/persistence.rs)转成组件，脚本和编辑器都查 `Name`、`LocalTransform`、`Visibility`。
+2. 编辑、Play 和发布的工程地图使用 [v7 入口和 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)。[World::from_map](../../../engine/runtime/scene/scene.rs)从常驻 Cell 开始，未分区地图的全部实体都在这个 Cell。分区后，其他 Cell 由流送系统按文件整批创建和销毁。每份文件实例都有独立的源 ID 映射。程序化场景和预览也可通过 `World::from_scene_asset` 创建。文件字段在[读写边界](../../../engine/runtime/scene/components/persistence.rs)转成组件，脚本和编辑器都查 `Name`、`LocalTransform`、`Visibility`。
 3. `falx.hierarchy` 保存父节点的持久 ID 和同级顺序 `order`，根节点也按顺序排列。原始记录可以子在前、父在后。加载时按映射调用 `set_parent`。Bevy 在子节点上保存 `ChildOf`，自动维护父节点的 `Children`。
 4. 收集相机，优先选择标为主相机的相机，未指定时取第一台，没有相机时补建 `MainCamera`。自动补建的相机不对应源 ID。创建视图，传播一次世界矩阵，校验视口、相机归属和投影。
 5. Play 模式安装输入与 UI 资源。[PlaySession](../../../engine/runtime/gameplay/session.rs) 从 `falx.ui_document` 创建 UI 实例，并按实体和挂载顺序调度 `falx.behaviors` 中启用的行为。一个实体可以多次挂载同一行为。每次挂载有独立的参数、状态和生命周期。
@@ -78,7 +78,11 @@ Application                           整个应用
 | `LocalTransform`、`WorldTransform` | 相对父节点的平移、旋转、缩放，以及由层级计算出的模型矩阵和法线矩阵 |
 | `ChildOf`、`Children` | 从子到父和从父到子。场景模块把 `ChildOf` 也导出为 `Parent` |
 | `MeshRenderer` | 每个模型实体只有一份紧凑组件。持有模型句柄、命名槽覆盖表索引、阴影开关和渲染层掩码。存在光照图或反射平面时另挂 `MeshExtras` |
-| `Lod`、`LodCutNode`、`EffectiveLod` | 实例配置、选档与 HLOD 的运行状态、当前规则索引和范围。单档且没有范围或分组的模型可以直接走固定网格流程 |
+| `WorldBounds` | 世界空间中心和半径。带 `FixedBounds` 的实例使用指定包围球 |
+| `Lod` | 规则槽和代际、范围和距离倍率。单档且没有范围和分组的模型跳过选档 |
+| `LodState` | 当前、目标和预取档位，区间上下界，以及可见性、请求策略和范围判定标志 |
+| `HlodMember`、`HlodProxy` | 各持有一个组号。中间层代理可以同时属于父组并代表子组 |
+| `LodLeases` | 绑定系统持有的分档资源租约和向组报告的就绪状态 |
 | `MeshBinding` | 当前提交的几何、按绘制顺序解析的材质及相关绑定。等待首个可用档位时可以为空 |
 | `Light`、`Environment` | 光源参数、环境贴图、天空与环境强度、环境色、反射探针 |
 | `Camera` | 观察点、目标、视野、近远裁剪面、曝光、管线和目标 |
@@ -153,9 +157,12 @@ Application                           整个应用
 | `begin_streaming_frame`、`step_domains` | 相机、独立来源、编辑域及数据层 | 共享本帧来源快照，更新源文件中实体活动状态。没有域成员时提前返回 |
 | `evaluate_levels`、`commit_levels` | Level 引用、距离、加载模式、手动持有、成品版本和锚点变换 | 先求出意图，再挂卸和更新状态。稳定放置复用组边界，仍检查失败和请求变化 |
 | `evaluate_cells`、`commit_cells` | 空间索引、来源、层、固定需求、HLOD 和等待队列 | 选择候选，按预算整批挂载文件，撤回持有和卸载。相机静止时仍可收到文件 |
-| `apply_lod_rules` | 模型挂载、规则变更、实体移除和规则持有回执 | 按受影响的成员更新 `EffectiveLod`，回收无引用的规则槽 |
-| `select_lod` | `LodCutNode`、`EffectiveLod`、`LodWindow`，变换、输入变化、来源和组状态 | 变更目标档和预取档。符合条件时用距离区间复用决策 |
-| `mesh_demand` | 选档结果、`MeshRenderer` 和共享模型描述符 | 按实际目标和预取档取得几何 UID。没有 `LodCutNode` 的固定模型只需解析单档 |
+| `apply_lod_rules` | 模型挂载、规则变更、实体移除和规则持有回执 | 按受影响的成员更新 `Lod`，回收无引用的规则槽 |
+| `update_world_bounds` | 已移动或刚挂载的选档实体，排除 `FixedBounds` | 根据世界变换更新包围球中心 |
+| `prepare_lod` | 渲染层、可见性、活动状态、资源通知、分组变更与流送来源 | 更新请求条件与组成员索引，记录需要重查的实例 |
+| `select_lod` | `WorldBounds`、`Lod`、`LodState` 和可选组号 | 计算目标档与预取档。命中有效距离区间时跳过读表 |
+| `queue_lod_demand` | 选档结果、组切换需求和已有绑定 | 合并目标档、相邻预取档与组入口档，给出优先级 |
+| `mesh_demand` | 选档结果、`MeshRenderer` 和共享模型描述符 | 按实际目标和预取档取得几何 UID。没有 `Lod` 的固定模型只需解析单档 |
 | `material_demand` | 变化的需求、槽覆盖、成品版本、旧绑定和租约 | 解析实际槽位并协调租约，保留尚在显示的旧资源 |
 | `commit_bindings` | 最终 HLOD 切分、候选档和就绪回执 | 提交完整的 `MeshBinding`，只有显示内容变化才写入 |
 | `hard_demand`、`environment_demand` | `RequiredAssets` 与活动的 `Environment` | 分别收集明确要求的资源和环境贴图 |
@@ -384,7 +391,7 @@ fn run_example() {
 
 [版本化地图命令](../../../engine/editor/web/editor_web.rs)按 World 和放置路径定位实体。修改前只读取涉及的组件，拖动期间保留对象身份，保存结构回执与组件撤销分别处理。加载[文件内模型表](../../../engine/runtime/scene/streaming/cell_models.rs)时，局部序号只在安装期间使用。运行时的 [MeshDescriptors](../../../engine/runtime/scene/mesh_descriptors.rs) 以模型身份、版本和平台区分共享定义。卸载只释放该实例的引用。
 
-[选档规则表](../../../engine/runtime/scene/streaming/lod_cut/rules.rs)属于单个 World。`EffectiveLod` 保存规则槽位与代际、有效距离范围和距离倍率。`Lod.levels` 留空会沿用模型默认规则，`lod_range` 省略会继承模型范围。`distance_scale` 缺省为 1，调成 2 可把距离分界从 30 米推至 60 米，同时保留原来的最大范围。阈值相同、倍率不同的实例仍能共享规则。选档系统决定目标和预取，已显示的几何与材质由绑定提交更新。
+[选档规则表](../../../engine/runtime/scene/streaming/lod_cut/rules.rs)属于单个 World。`Lod` 保存规则槽位与代际、有效距离范围和距离倍率。源组件 `falx.lod` 的 `levels` 留空会沿用模型默认规则，`lod_range` 省略会继承模型范围。`distance_scale` 缺省为 1，调成 2 可把距离分界从 30 米推至 60 米，同时保留原来的最大范围。编译后的度量方式、入口档和各档边界相同即可共享规则，距离倍率按实例计算。编辑地图为保存与撤销保留 `LodSpec`，Play 和发布的普通模型实体仅挂运行所需的组件。Level 锚点仍可用 `LodSpec` 表达流送范围。选档系统决定目标和预取，已显示的几何与材质由绑定提交更新。
 
 [编辑事务](../../../engine/editor/service/editor_changes.rs)支持新增、重命名、复制子树、级联删除、换父节点、修改组件、撤销与重做。保存后[流送系统](../../../engine/runtime/scene/streaming/cell_box.rs)在结构提交阶段更新目录。数据层按名称保留开关，HLOD 按新分组重建并保留现有组的切换状态。普通地图和分区地图共用这套保存流程，修改层定义或代理组无需重开场景。
 

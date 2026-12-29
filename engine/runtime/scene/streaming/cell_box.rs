@@ -1,5 +1,5 @@
 //! File residency for Cell control entities in one ECS World.
-use super::lod_cut::{GroupResidencyTable, LodCutNode};
+use super::lod_cut::{GroupResidencyTable, HlodMember};
 use super::spatial::{Bounds, SpatialIndex};
 use crate::ecs::{Component, Entity, Resource, query::QueryState};
 use crate::fileloader::{
@@ -102,7 +102,7 @@ pub struct CellRuntime {
     pub last_distance: f32,
     pub cell_lease: Option<AssetLease>,
     pub failure: Option<String>,
-    // Legacy fixtures have no explicit activation band. v6 derives it once on arrival.
+    // Legacy fixtures have no explicit activation band. v7 derives it once on arrival.
     activation_range: Option<f32>,
     pub(super) waiting_frames: u32,
     pub(super) validated: Weak<CellAsset>,
@@ -758,7 +758,7 @@ struct CellWork {
     split_groups: crate::foundation::collections::HashSet<u32>,
     held_by_split: crate::foundation::collections::HashSet<CellId>,
     previous_held: crate::foundation::collections::HashSet<CellId>,
-    members: Option<QueryState<(&'static CellMembership, &'static LodCutNode)>>,
+    members: Option<QueryState<(&'static CellMembership, &'static HlodMember)>>,
     candidates: Vec<CellId>,
     decisions: Vec<CellDecision>,
     effective_pins: HashSet<CellId>,
@@ -805,9 +805,7 @@ pub(crate) fn evaluate_cells(world: &mut World) {
         // pair cannot add a new hold, even when groups span multiple Cells.
         let mut previous = None;
         for (cell, node) in members.iter(&world.ecs) {
-            let Some(parent) = node.parent_group_id else {
-                continue;
-            };
+            let parent = node.0;
             if previous == Some((cell.0, parent)) {
                 continue;
             }
@@ -1199,10 +1197,8 @@ fn sync_groups(world: &mut World, work: &mut CellWork) {
     if !work.effective_pins.is_empty() {
         let members = work.members.get_or_insert_with(|| world.ecs.query());
         for (cell, node) in members.iter(&world.ecs) {
-            if work.effective_pins.contains(&cell.0)
-                && let Some(gid) = node.parent_group_id
-            {
-                let entry = work.direct_groups.entry(gid).or_insert(0);
+            if work.effective_pins.contains(&cell.0) {
+                let entry = work.direct_groups.entry(node.0).or_insert(0);
                 *entry = entry.saturating_add(1);
             }
         }

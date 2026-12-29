@@ -1,4 +1,4 @@
-> 摘要：场景如何构建成 v6 地图、按 Level 和 Cell 挂载，编辑保存如何更新数据层与 HLOD，以及模型选档、资源租约与回收。
+> 摘要：场景如何构建成 v7 地图、按 Level 和 Cell 挂载，编辑保存如何更新数据层与 HLOD，以及模型选档、资源租约与回收。
 
 # 世界流送与资源生命周期
 
@@ -12,9 +12,9 @@
 | 编辑器 Play | 将当前未保存的改动送入单独的 Play 构建，剔除仅编辑器子树，挂入 `WORLD_PLAY` | 使用同一套入口、Cell 和资源流送规则，运行期间的移动不写回编辑世界 |
 | 发布播放器 | 从启动清单的场景 UID 查找 Release 入口，再读取它指向的常驻 Cell | 通过平台读取器取得命中的文件。切换场景和放置子 Level 复用同一份入口映射 |
 
-[地图构建](../../../engine/tools/resource-build/partition/partition.rs)对普通工程场景也生成 v6 入口。未开启 `world_partition` 且没有 `falx.cell_box` 时，全部实体放入常驻 Cell 0。配置分区后，其他 Cell 随来源和手动请求挂卸。两者使用同一套文件、组件和选档规则。层级索引只保存导航所需的信息，未挂载的实体不会出现在玩法查询里。
+[地图构建](../../../engine/tools/resource-build/partition/partition.rs)对普通工程场景也生成 v7 入口。未开启 `world_partition` 且没有 `falx.cell_box` 时，全部实体放入常驻 Cell 0。配置分区后，其他 Cell 随来源和手动请求挂卸。两者使用同一套文件、组件和选档规则。层级索引只保存导航所需的信息，未挂载的实体不会出现在玩法查询里。
 
-[工程服务](../../../engine/tools/cli/project_server/map_cache.rs)在 `.falx/cache/maps-v6` 下按平台、用途和地图管理版本。每个版本指向确定的文件哈希，客户端按该版本读取。Edit 和 Play 分开构建，发布时由[打包器](../../../engine/tools/resource-build/cook/map.rs)把入口、Cell 和可达资源写入包。运行时的 `SceneAsset`、`CellAsset` 仍可用于程序化场景和预览。
+[工程服务](../../../engine/tools/cli/project_server/map_cache.rs)在 `.falx/cache/maps-v7` 下按平台、用途和地图管理版本。每个版本指向确定的文件哈希，客户端按该版本读取。Edit 和 Play 分开构建，发布时由[打包器](../../../engine/tools/resource-build/cook/map.rs)把入口、Cell 和可达资源写入包。运行时的 `SceneAsset`、`CellAsset` 仍可用于程序化场景和预览。
 
 [编辑事务](../../../engine/editor/service/editor_changes.rs)通过[游离与归回](../../../engine/runtime/scene/streaming/detached.rs)保留正在编辑的分支。拖动期间原 Cell 退出不会销毁该分支，也无需逐帧 Cook。保存时服务端将改动合并到源文件，重新计算归属。客户端校验新入口、更新变化的驻留文件并确认归回。目标 Cell 未挂载时，确认后释放临时实体，下次挂入目标文件时从已保存的值恢复。
 
@@ -75,6 +75,10 @@
 
 [逻辑模型源文件](../../../engine/tools/resource-build/mesh_source.rs)位于 `assets/meshes/<uid>.mesh.toml`。模型包含包围盒、稳定材质槽、各档几何 UID、每档按绘制顺序排列的槽名、逐档例外和默认 LOD 规则。场景的 `falx.mesh_renderer.mesh` 指向该模型。实例用 `material_overrides` 指定跨档覆盖或某一档的覆盖。
 
+每个模型的 `[lod]` 是默认规则的来源。单档模型可以用空阈值。单档模型没有距离上限且不参与 HLOD 时直接绑定第 0 档，即便源文件写了一个阈值也跳过选档。多档模型在 [World 规则表](../../../engine/runtime/scene/streaming/lod_cut/rules.rs)共享编译后的数值边界。默认值修改只传播到继承实例。即使显式覆盖的数值恰好与默认值相同，实例也会保留覆盖身份。清除覆盖后重新继承。实例和延迟回执都释放后，规则槽才能回收，槽重用时递增代际。
+
+以 [world-streaming-demo 中央塔](../../../examples/world-streaming-demo/assets/scenes/world.scene.toml)为例，`CentralTower_Detail` 只设置模型 UID 和 HLOD 父组 10。[塔的模型文件](../../../examples/world-streaming-demo/assets/meshes/c4ab358f-efeb-541f-b963-91865d21f273.mesh.toml)定义 40、100、200 米三个阈值，入口档为 LOD2。LOD1 和 LOD2 复用几何，分别覆盖 `main` 槽的材质。多座塔可以共享规则和模型，实例各自记录目标档与显示档。
+
 [构建器](../../../engine/tools/resource-build/cook/map.rs)把实体引用的模型、规则和覆盖列表分别去重，写入各 Cell 的本地表。挂载时[安装系统](../../../engine/runtime/scene/streaming/cell_models.rs)检查模型 UID、档数、规则和覆盖，校验通过后把文件内的序号映射为当前 World 的句柄。两个文件可以共享同一模型描述符。下载请求使用目标档的几何 UID、实际材质和贴图，逻辑模型本身无需单独下载。
 
 [实例 LOD](../../../engine/runtime/scene/components/streaming.rs)的 `levels` 留空时继承模型默认阈值，给出阈值时档数必须和模型一致。`lod_range` 优先取实例值，其次取模型值。两者都未填写时，带 `falx.lod` 的实体使用 128 米，未挂该组件且模型也没有范围的实体不另外设置距离上限。
@@ -88,11 +92,11 @@
 3. 宿主提交 CPU 成品和版本，命令系统安装成品。CPU 采样无需等待几何上传。渲染侧按 GPU 租约预上传并回报就绪、失败和回收。重新导入时旧版本的成功或失败回执不能覆盖新版本。
 4. 切换绑定时先取得新需求，再撤回旧需求。停止 Play 会销毁独立世界并释放其持有权。无持有者的成品进入宽限期，按 CPU 和显存预算回收。手动清理闲置缓存仍可主动触发。
 
-[选档](../../../engine/runtime/scene/streaming/lod_cut/selection.rs)读取来源、相机视角、世界变换和组件变化。[材质需求](../../../engine/runtime/scene/streaming/lod_cut/binding.rs)按稳定槽位解析网格默认值、跨档复用和实例覆盖。共享不可变档位与槽表，单个实例改装不改写其他实例。[绑定提交](../../../engine/runtime/scene/streaming/lod_cut/commit.rs)等待新依赖就绪后切换，期间保留旧表现。[移除处理](../../../engine/runtime/scene/streaming/lod_cut/removal.rs)回收失效持有者。几何进度按持有者增量更新，同一资源被多个实体引用时只算一次。
+[包围球和选档](../../../engine/runtime/scene/streaming/lod_cut/selection.rs)由多个 System 顺序完成。世界变换变化时先更新可移动包围球，渲染和资源通知更新请求条件。选档阶段按来源、包围球和组状态计算档位，不解析网格或材质。选择目标档后，需求阶段合并预取与 HLOD 入口保底。[材质需求](../../../engine/runtime/scene/streaming/lod_cut/binding.rs)按稳定槽位解析网格默认值、跨档复用和实例覆盖。共享不可变档位与槽表，单个实例改装不改写其他实例。[绑定提交](../../../engine/runtime/scene/streaming/lod_cut/commit.rs)等待新依赖就绪后切换，期间保留旧表现。[移除处理](../../../engine/runtime/scene/streaming/lod_cut/removal.rs)回收失效持有者。几何进度按持有者增量更新，同一资源被多个实体引用时只算一次。
 
-距离选档会记录包含当前距离的[有效区间](../../../engine/runtime/scene/streaming/lod_cut/filter.rs)。区间左开右闭，边界取自每档进入、滞回退出、预取距离和最大范围。移动后若距离仍在区间内，组件、资源状态和父组要求也保持不变，可以复用上次决策。屏占比选档和 HLOD 代理按原规则求值。组切换等所有成员报告就绪后统一决定，只有切换组内的稳定成员需要复查绑定。仅网格发生变更时先按短键筛选候选，命中后仍核对完整 UID。
+距离选档会记录包含当前距离的[有效区间](../../../engine/runtime/scene/streaming/lod_cut/filter.rs)。区间左开右闭，区间边界取自每档进入、滞回退出和预取的距离平方。最大范围单独比较，以免倍率造成舍入误判。移动后若距离仍在区间内，组件、资源状态和父组要求也保持不变，可以复用上次决策。屏占比选档和 HLOD 代理按原规则求值。组切换等所有成员报告就绪后统一决定，只有切换组内的稳定成员需要复查绑定。仅网格发生变更时先按短键筛选候选，命中后仍核对完整 UID。
 
-`select_lod` 维护 HLOD 组到实体的索引，同帧先删除旧成员再加新成员。[绑定提交](../../../engine/runtime/scene/streaming/lod_cut/commit.rs)等所有组的展开状态确定后才检查切换组。嵌套代理可同时出现在父组和子组中，每帧只提交一次。
+`prepare_lod` 维护 HLOD 组到实体的索引，同帧先删除旧成员再加新成员。[绑定提交](../../../engine/runtime/scene/streaming/lod_cut/commit.rs)等所有组的展开状态确定后才检查切换组。嵌套代理可同时出现在父组和子组中，每帧只提交一次。
 
 动静分离取决于每个系统的输入。车辆移动需要传播变换，网格和槽位没变时无需重建材质。静态建筑在镜头移动时仍参与距离判断。来源、组和全局配置稳定时，[选档系统](../../../engine/runtime/scene/streaming/lod_cut/selection.rs)按连续的变化标记筛选出局部编辑、移动或依赖变化的节点。候选很多时恢复顺序遍历。固定网格在没有资源事件和全局变化时只访问输入变化的实体。组件移除有单独的事件路径。
 
@@ -104,6 +108,6 @@
 
 排查等待时，展开文件查看 UID、版本、当前阶段、目标阶段、持有者和最近活动帧。操作进度只统计当前世界的必要项，持有者覆盖共享该资源的其他世界。已取得网格仍可能需要等待当前槽位的材质和纹理。单项重试只恢复对应的失败项。模型替换过程中保留上一组网格、材质与骨骼姿势。没有可用的 UI 图片时跳过该图的绘制，其他控件仍能显示。
 
-[地图入口和 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)统一使用 v6。入口包含文件哈希和常驻 Cell 身份。Cell 包含实体、文件内模型表、覆盖、规则和批次。读取时核对版本、所属地图、文件 UID 和内容哈希。旧版本地图和混用版本的文件均会被拒绝，需要从新格式的源场景重新构建。`falx-cli analyze` 估计静态可达范围，实际下载量由相机、操作与缓存决定。可在 [world-streaming-demo](../../../examples/world-streaming-demo/) 检查主文件和子关卡。
+[地图入口和 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)统一使用 v7。入口包含文件哈希和常驻 Cell 身份。Cell 包含实体、文件内模型表、覆盖、规则和批次。读取时核对版本、所属地图、文件 UID 和内容哈希。旧版本地图和混用版本的文件均会被拒绝，需要从新格式的源场景重新构建。`falx-cli analyze` 估计静态可达范围，实际下载量由相机、操作与缓存决定。可在 [world-streaming-demo](../../../examples/world-streaming-demo/) 检查主文件和子关卡。
 
 相关资料包括[资源加载](asset-loading.md)、[玩法与 UI](gameplay-and-ui.md)、[ECS 世界流送 2.0 规格](../../scope/2026-12-28-ecs-world-streaming-v2.md)和[挂载回归测试](../../../engine/runtime/scene/streaming/level_tests.rs)。

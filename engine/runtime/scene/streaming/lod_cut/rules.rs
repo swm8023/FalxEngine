@@ -1,6 +1,6 @@
 //! Numeric selection rules and world-local consumer lifetimes.
 use super::*;
-use crate::scene::components::Lod;
+use crate::scene::components::LodSpec;
 
 use crate::ecs::world::WorldId;
 
@@ -11,14 +11,30 @@ pub struct RuleIndex {
     generation: u32,
 }
 
-#[derive(Component, Default, Clone, Copy, Debug, PartialEq)]
-pub struct EffectiveLod {
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[require(LodState, WorldBounds, LodLeases)]
+#[component(on_remove = removal::lod_removed)]
+pub struct Lod {
     pub(super) index: RuleIndex,
     pub(super) max_range: f32,
     pub(super) scale: f32,
 }
 
-impl EffectiveLod {
+impl Default for Lod {
+    fn default() -> Self {
+        Self::single(f32::MAX, 1.)
+    }
+}
+
+impl Lod {
+    pub(in crate::scene) fn single(max_range: f32, scale: f32) -> Self {
+        Self {
+            index: RuleIndex::default(),
+            max_range,
+            scale,
+        }
+    }
+
     pub(super) fn registered(&self) -> bool {
         self.index.generation != 0
     }
@@ -61,8 +77,38 @@ pub struct LodRule {
 type RuleResult<T> = Result<T, &'static str>;
 
 impl LodRule {
-    pub fn from_lod(lod: &Lod) -> RuleResult<Self> {
-        lod.validate().map_err(|_| "invalid Lod")?;
+    /// Source units for the inspector and independent checks, never used by selection.
+    pub fn threshold(&self, level: usize) -> Option<f32> {
+        let value = self.bands.get(level)?.enter;
+        Some(if self.metric == LodMetric::Distance {
+            value.sqrt()
+        } else {
+            value
+        })
+    }
+    pub fn entry_lod(&self) -> u8 {
+        self.entry
+    }
+    pub fn level_count(&self) -> usize {
+        self.bands.len()
+    }
+
+    // A single tier with a range or HLOD gate needs no rule table slot.
+    pub(super) fn single() -> &'static Self {
+        static RULE: std::sync::LazyLock<LodRule> = std::sync::LazyLock::new(|| LodRule {
+            metric: LodMetric::Distance,
+            entry: 0,
+            bands: Arc::from([Band {
+                enter: f32::INFINITY,
+                exit: f32::INFINITY,
+                preload: f32::INFINITY,
+            }]),
+        });
+        &RULE
+    }
+
+    pub fn from_lod(lod: &LodSpec) -> RuleResult<Self> {
+        lod.validate().map_err(|_| "invalid LodSpec")?;
         let single = [lod.effective_range(None)];
         let thresholds: SmallVec<[f32; 4]> = lod.levels.iter().map(|l| l.threshold).collect();
         Self::new(
@@ -105,7 +151,7 @@ impl LodRule {
             let threshold = threshold.abs();
             let (enter, exit, preload) = match metric {
                 LodMetric::Distance => {
-                    // Match World::build_lod_tier_ref including its small-object cap.
+                    // Cap the minimum preload margin on small objects.
                     let margin = if preload > 0. {
                         (threshold * preload).max(10.).min(threshold * 0.5)
                     } else {
@@ -248,9 +294,10 @@ struct Slot {
 }
 struct Source {
     default: LodRule,
-    members: HashSet<Entity>,
+    members: Vec<Entity>,
 }
 struct User {
+    position: u32,
     source: u64,
     custom: bool,
     index: RuleIndex,
@@ -265,7 +312,7 @@ pub struct LodRuleTable {
     free: Vec<u32>,
     lookup: HashMap<LodRule, RuleIndex>,
     sources: HashMap<u64, Source>,
-    users: HashMap<Entity, User>,
+    users: crate::ecs::entity::EntityHashMap<User>,
     holds: HashMap<RuleReceipt, usize>,
     pending: Vec<RuleEdit>,
     errors: Vec<(usize, &'static str)>,
@@ -280,7 +327,7 @@ impl crate::ecs::world::FromWorld for LodRuleTable {
             free: Vec::new(),
             lookup: HashMap::default(),
             sources: HashMap::default(),
-            users: HashMap::default(),
+            users: Default::default(),
             holds: HashMap::default(),
             pending: Vec::new(),
             errors: Vec::new(),
@@ -361,7 +408,11 @@ impl LodRuleTable {
     fn unlink(&mut self, entity: Entity) {
         if let Some(old) = self.users.remove(&entity) {
             let source = self.sources.get_mut(&old.source).unwrap();
-            source.members.remove(&entity);
+            let position = old.position as usize;
+            source.members.swap_remove(position);
+            if let Some(swapped) = source.members.get(position) {
+                self.users.get_mut(swapped).unwrap().position = old.position;
+            }
             if source.members.is_empty() {
                 self.sources.remove(&old.source);
             }
@@ -370,11 +421,15 @@ impl LodRuleTable {
     }
 }
 
-type Consumers<'w, 's> =
-    Query<'w, 's, (&'static mut EffectiveLod, Option<&'static mut LodCutNode>)>;
+type Consumers<'w, 's> = Query<'w, 's, &'static mut Lod>;
 
-fn validate(node: &LodCutNode, rule: &LodRule, max_range: f32, scale: f32) -> RuleResult<()> {
-    if node.tiers.len() != rule.bands.len() {
+fn validate(
+    current: Option<&LodRule>,
+    rule: &LodRule,
+    max_range: f32,
+    scale: f32,
+) -> RuleResult<()> {
+    if current.is_some_and(|r| r.bands.len() != rule.bands.len()) {
         return Err("tier count does not match installed geometry");
     }
     if !max_range.is_finite() || max_range <= 0. || !scale.is_finite() || scale <= 0. {
@@ -394,11 +449,9 @@ impl LodRuleTable {
         max_range: f32,
         scale: f32,
     ) {
-        use crate::ecs::DetectChangesMut;
-        let (mut input, node) = nodes.get_mut(entity).unwrap();
-        let mut node = node.unwrap();
+        let mut input = nodes.get_mut(entity).unwrap();
         let index = self.acquire(rule.clone());
-        let next = EffectiveLod {
+        let next = Lod {
             index,
             max_range,
             scale,
@@ -411,19 +464,20 @@ impl LodRuleTable {
             self.release(index);
             return;
         }
-        if self.users.get(&entity).is_some_and(|u| u.source == source) {
-            self.release(self.users[&entity].index);
+        let position = if let Some(user) = self.users.get(&entity).filter(|u| u.source == source) {
+            let position = user.position;
+            self.release(user.index);
+            position
         } else {
             self.unlink(entity);
-        }
-        self.sources
-            .entry(source)
-            .or_insert_with(|| Source {
+            let group = self.sources.entry(source).or_insert_with(|| Source {
                 default: rule.clone(),
-                members: HashSet::new(),
-            })
-            .members
-            .insert(entity);
+                members: Vec::new(),
+            });
+            let position = group.members.len() as u32;
+            group.members.push(entity);
+            position
+        };
         self.revision = self
             .revision
             .checked_add(1)
@@ -431,6 +485,7 @@ impl LodRuleTable {
         self.users.insert(
             entity,
             User {
+                position,
                 source,
                 custom,
                 index,
@@ -438,27 +493,6 @@ impl LodRuleTable {
             },
         );
         *input = next;
-        // The compatibility binder reads entry and retries a newly split child
-        // with the unscaled metric. Only children need mirrored thresholds.
-        // EffectiveLod carries the change tick. Do not classify this as an
-        // external ownership or parent edit in the binding pipeline.
-        let node = node.bypass_change_detection();
-        node.metric = rule.metric;
-        node.entry_lod = rule.entry;
-        node.max_range = max_range;
-        if node.parent_group_id.is_some() {
-            for (tier, b) in Arc::make_mut(&mut node.tiers)
-                .iter_mut()
-                .zip(rule.bands.iter())
-            {
-                let threshold = |t: f32| match rule.metric {
-                    LodMetric::Distance => t.sqrt() * scale,
-                    LodMetric::ScreenSize => t,
-                };
-                tier.enter_threshold = threshold(b.enter);
-                tier.exit_threshold = threshold(b.exit);
-            }
-        }
     }
 
     fn apply(&mut self, nodes: &mut Consumers, edit: RuleEdit) -> RuleResult<()> {
@@ -485,13 +519,11 @@ impl LodRuleTable {
                 max_range,
                 scale,
             } => {
-                let (_, Some(node)) = nodes.get(entity).map_err(|_| "unknown entity")? else {
-                    return Err("missing node");
-                };
+                let input = nodes.get(entity).map_err(|_| "unknown entity")?;
                 if self.sources.get(&source).is_some_and(|s| s.default != rule) {
                     return Err("conflicting default");
                 }
-                validate(node, &rule, max_range, scale)?;
+                validate(self.get(input.index), &rule, max_range, scale)?;
                 self.install(nodes, entity, source, false, rule, max_range, scale);
             }
             RuleEdit::SetDefault { source, rule } => {
@@ -503,11 +535,8 @@ impl LodRuleTable {
                 // override must also be able to restore the inherited value.
                 let mut inherited = Vec::new();
                 for &entity in &group.members {
-                    let (input, Some(node)) = nodes.get(entity).map_err(|_| "unknown entity")?
-                    else {
-                        return Err("missing node");
-                    };
-                    validate(node, &rule, input.max_range, input.scale)?;
+                    let input = nodes.get(entity).map_err(|_| "unknown entity")?;
+                    validate(self.get(input.index), &rule, input.max_range, input.scale)?;
                     if !self.users[&entity].custom {
                         inherited.push((entity, *input));
                     }
@@ -529,10 +558,8 @@ impl LodRuleTable {
                 let source = self.users.get(&entity).ok_or("unknown user")?.source;
                 let custom = rule.is_some();
                 let rule = rule.unwrap_or_else(|| self.sources[&source].default.clone());
-                let (input, Some(node)) = nodes.get(entity).map_err(|_| "unknown entity")? else {
-                    return Err("missing node");
-                };
-                validate(node, &rule, input.max_range, input.scale)?;
+                let input = nodes.get(entity).map_err(|_| "unknown entity")?;
+                validate(self.get(input.index), &rule, input.max_range, input.scale)?;
                 self.install(
                     nodes,
                     entity,
@@ -550,10 +577,8 @@ impl LodRuleTable {
             } => {
                 let user = self.users.get(&entity).ok_or("unknown user")?;
                 let rule = self.get(user.index).unwrap().clone();
-                let (_, Some(node)) = nodes.get(entity).map_err(|_| "unknown entity")? else {
-                    return Err("missing node");
-                };
-                validate(node, &rule, max_range, scale)?;
+                let input = nodes.get(entity).map_err(|_| "unknown entity")?;
+                validate(self.get(input.index), &rule, max_range, scale)?;
                 self.install(
                     nodes,
                     entity,
@@ -572,16 +597,18 @@ impl LodRuleTable {
 /// Chain after mount/unmount and before select_lod. No scan of other models.
 pub fn apply_lod_rules(
     mut table: ResMut<LodRuleTable>,
-    mut removed: RemovedComponents<LodCutNode>,
+    mut removed: RemovedComponents<Lod>,
     mut retired_models: RemovedComponents<MeshRenderer>,
-    orphaned: Query<(), (With<LodCutNode>, Without<MeshRenderer>)>,
+    orphaned: Query<(), (With<Lod>, Without<MeshRenderer>)>,
     mut commands: Commands,
     mut nodes: Consumers,
 ) {
     for entity in removed.read() {
         table.unlink(entity);
-        if let Ok((mut input, _)) = nodes.get_mut(entity) {
-            *input = EffectiveLod::default();
+        if nodes.get(entity).is_err()
+            && let Ok(mut e) = commands.get_entity(entity)
+        {
+            e.remove::<LodComponents>();
         }
     }
     // Removing just the logical model also retires its derived tiers. Leaving
@@ -589,9 +616,7 @@ pub fn apply_lod_rules(
     for entity in retired_models.read() {
         if orphaned.contains(entity) {
             table.unlink(entity);
-            commands
-                .entity(entity)
-                .remove::<(LodCutNode, LodWindow, EffectiveLod)>();
+            commands.entity(entity).remove::<LodComponents>();
         }
     }
     table.errors.clear();
@@ -611,14 +636,19 @@ mod tests {
     #[test]
     fn rule_layout() {
         use std::mem::size_of;
-        assert_eq!(size_of::<EffectiveLod>(), 16);
+        assert_eq!(size_of::<Lod>(), 16);
         assert_eq!(size_of::<Band>(), 12);
+        assert_eq!(size_of::<WorldBounds>(), 16);
+        assert_eq!(size_of::<LodState>(), 12);
+        assert_eq!(size_of::<HlodMember>(), 4);
+        assert_eq!(size_of::<HlodProxy>(), 4);
+        assert_eq!(size_of::<MeshRenderer>(), 16);
         println!(
-            "bytes Lod={} node={} effective={} window={} rule={} band={} slot={} table={} user={} source={} receipt={} index={} edit={}",
+            "bytes spec={} bounds={} input={} state={} rule={} band={} slot={} table={} user={} source={} receipt={} index={} edit={}",
+            size_of::<LodSpec>(),
+            size_of::<WorldBounds>(),
             size_of::<Lod>(),
-            size_of::<LodCutNode>(),
-            size_of::<EffectiveLod>(),
-            size_of::<LodWindow>(),
+            size_of::<LodState>(),
             size_of::<LodRule>(),
             size_of::<Band>(),
             size_of::<Slot>(),
@@ -631,8 +661,8 @@ mod tests {
         );
     }
 
-    fn tower(_offset: u8) -> Lod {
-        Lod {
+    fn tower(_offset: u8) -> LodSpec {
+        LodSpec {
             lod_range: Some(300.),
             levels: [30., 80., 160., 300.]
                 .into_iter()
@@ -641,33 +671,10 @@ mod tests {
             ..Default::default()
         }
     }
-    fn spawn(world: &mut World, lod: &Lod) -> Entity {
+    fn spawn(world: &mut World, lod: &LodSpec) -> Entity {
         world
             .ecs
-            .spawn(LodCutNode {
-                own_center: Vec3::ZERO,
-                own_radius: 1.,
-                use_live_transform: false,
-                parent_group_id: None,
-                represents_group: None,
-                metric: lod.metric,
-                entry_lod: 0,
-                target_lod: None,
-                active_lod: None,
-                reported_ready_as_child: false,
-                reported_ready_as_proxy: false,
-                max_range: lod.effective_range(None),
-                leased_lods: SmallVec::new(),
-                tiers: lod
-                    .levels
-                    .iter()
-                    .map(|l| LodTierRef {
-                        enter_threshold: l.threshold,
-                        exit_threshold: l.threshold * 1.1,
-                        preload_margin: 0.,
-                    })
-                    .collect(),
-            })
+            .spawn((Lod::single(lod.effective_range(None), 1.), FixedBounds))
             .id()
     }
 
@@ -695,7 +702,7 @@ mod tests {
         }
         let queue = |w: &mut World, cmd| w.ecs.resource_mut::<LodRuleTable>().queue(cmd);
         let receipt = |w: &World, e| w.ecs.resource::<LodRuleTable>().receipt(e).unwrap();
-        let target = |w: &World, e| w.ecs.get::<LodCutNode>(e).unwrap().target_lod;
+        let target = |w: &World, e| w.ecs.get::<LodState>(e).unwrap().target_lod();
         for (e, key, lod, scale) in [
             (left, 1, &a, 1.),
             (detached, 1, &a, 1.),

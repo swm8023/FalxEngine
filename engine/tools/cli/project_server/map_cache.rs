@@ -21,7 +21,7 @@ use falx_runtime::fileloader::{
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-const ROOT: &str = ".falx/cache/maps-v6";
+const ROOT: &str = ".falx/cache/maps-v7";
 fn object_path(hash: &str) -> String {
     format!("{ROOT}/objects/{hash}")
 }

@@ -11,7 +11,7 @@ use crate::{
         AssetGroupProgress, AssetLease, AssetLifecycleManager, AssetResidencyState, HardAssetRef,
     },
     scene::{
-        AssetStore, EntityAssetLeases, Environment, LodCutNode, TransformAnimator, World,
+        AssetStore, EntityAssetLeases, Environment, LodLeases, LodState, TransformAnimator, World,
         animation::BoundClip,
         components::{Behaviors, UiDocument},
     },
@@ -351,8 +351,8 @@ fn reconcile(
     });
 }
 
-fn target_keys(node: &LodCutNode) -> impl Iterator<Item = AssetKey> + '_ {
-    node.target_lod
+fn target_keys(node: &LodLeases, target: Option<u8>) -> impl Iterator<Item = AssetKey> + '_ {
+    target
         .and_then(|lod| node.leased_lods.iter().find(|(tier, _)| *tier == lod))
         .into_iter()
         .flat_map(|(_, leases)| leases.iter().map(|l| (l.uid, l.kind)))
@@ -368,9 +368,9 @@ pub(in crate::scene) struct Departed {
 }
 
 impl Departed {
-    pub(in crate::scene) fn lod(&mut self, node: &LodCutNode) {
+    pub(in crate::scene) fn lod(&mut self, node: &LodLeases, target: Option<u8>) {
         self.lods += 1;
-        self.keys.extend(target_keys(node));
+        self.keys.extend(target_keys(node, target));
     }
 
     pub(in crate::scene) fn fixed(&mut self, holder: &EntityAssetLeases) {
@@ -406,19 +406,15 @@ impl TargetChanges {
         self.added.clear();
     }
 
-    pub(super) fn invalidate(&mut self) {
-        self.incremental = false;
-    }
-
-    pub(super) fn before(&mut self, node: &LodCutNode) {
+    pub(super) fn before(&mut self, node: &LodLeases, target: Option<u8>) {
         if self.incremental {
-            self.removed.extend(target_keys(node));
+            self.removed.extend(target_keys(node, target));
         }
     }
 
-    pub(super) fn after(&mut self, node: &LodCutNode) {
+    pub(super) fn after(&mut self, node: &LodLeases, target: Option<u8>) {
         if self.incremental {
-            self.added.extend(target_keys(node));
+            self.added.extend(target_keys(node, target));
         }
     }
 
@@ -450,9 +446,9 @@ fn geometry_progress(
     work: Option<ResMut<super::lod_cut::BindingWork>>,
     changed_fixed: Query<Ref<EntityAssetLeases>, Changed<EntityAssetLeases>>,
     mut removed_fixed: RemovedComponents<EntityAssetLeases>,
-    mut removed_lod: RemovedComponents<LodCutNode>,
+    mut removed_lod: RemovedComponents<LodLeases>,
     fixed: Query<&EntityAssetLeases>,
-    lods: Query<&LodCutNode>,
+    lods: Query<(&LodLeases, &LodState)>,
 ) {
     // Unknown removals and external receipt edits still require a recount.
     let Demands {
@@ -492,8 +488,8 @@ fn geometry_progress(
             *target.entry((lease.uid, lease.kind)).or_default() += 1;
         }
     }
-    for node in &lods {
-        for key in target_keys(node) {
+    for (node, state) in &lods {
+        for key in target_keys(node, state.target_lod()) {
             *target.entry(key).or_default() += 1;
         }
     }
@@ -558,7 +554,7 @@ pub fn describe(world: &World) -> HashMap<AssetUid, Vec<String>> {
             }
         }
     }
-    if let Some(mut query) = world.ecs.try_query::<(Entity, &LodCutNode)>() {
+    if let Some(mut query) = world.ecs.try_query::<(Entity, &LodLeases)>() {
         for (entity, node) in query.iter(&world.ecs) {
             for (tier, leases) in &node.leased_lods {
                 for lease in leases {
@@ -646,7 +642,6 @@ mod tests {
 
     #[test]
     fn shared_geometry_counts_once_and_only_the_target_lod_gates_progress() {
-        use crate::{fileloader::world_format::LodMetric, foundation::math::Vec3};
         let mut world = World::new(WorldId(2));
         let store = AssetStore::default();
         let mut mgr = AssetLifecycleManager::default();
@@ -663,25 +658,21 @@ mod tests {
             .id();
         let lod = world
             .ecs
-            .spawn(LodCutNode {
-                metric: LodMetric::Distance,
-                own_center: Vec3::ZERO,
-                own_radius: 1.,
-                use_live_transform: false,
-                max_range: 100.,
-                represents_group: None,
-                parent_group_id: None,
-                entry_lod: 0,
-                tiers: Default::default(),
-                target_lod: Some(0),
-                active_lod: None,
-                leased_lods: smallvec::smallvec![
-                    (0, vec![mgr.acquire_lease(a, Kind::Mesh, 1, false)]),
-                    (1, vec![mgr.acquire_lease(b, Kind::Mesh, 1, false)]),
-                ],
-                reported_ready_as_child: false,
-                reported_ready_as_proxy: false,
-            })
+            .spawn((
+                {
+                    let mut state = LodState::default();
+                    state.set_target(Some(0));
+                    state
+                },
+                LodLeases {
+                    leased_lods: smallvec::smallvec![
+                        (0, vec![mgr.acquire_lease(a, Kind::Mesh, 1, false)]),
+                        (1, vec![mgr.acquire_lease(b, Kind::Mesh, 1, false)]),
+                    ],
+                    reported_ready_as_child: false,
+                    reported_ready_as_proxy: false,
+                },
+            ))
             .id();
         mgr.on_cpu_ready(a, Kind::Mesh, 1, 16);
         test_reconcile(&mut world, &store, &mut mgr);
@@ -698,7 +689,11 @@ mod tests {
             "prefetch is still inspectable"
         );
 
-        world.ecs.get_mut::<LodCutNode>(lod).unwrap().target_lod = Some(1);
+        world
+            .ecs
+            .get_mut::<LodState>(lod)
+            .unwrap()
+            .set_target(Some(1));
         test_reconcile(&mut world, &store, &mut mgr);
         assert_eq!(scene_progress(&world.ecs, &mgr).total, 2);
         world.despawn_entity_tree(fixed, Some(&mut mgr));

@@ -139,11 +139,11 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
         foundation::WorldId,
         residency::AssetLifecycleManager,
         scene::{
-            AssetStore, LodCutNode, MeshDescriptors, MeshRenderer, World, WorldTransform,
+            AssetStore, LodLeases, LodState, MeshDescriptors, MeshRenderer, World, WorldTransform,
             components::MaterialSource,
             streaming::{
                 StreamingSource, install_cell_models,
-                lod_cut::rules::{EffectiveLod, LodRuleTable},
+                lod_cut::rules::{Lod, LodRuleTable},
                 step_lod_residency_and_cut,
             },
         },
@@ -197,21 +197,29 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
     );
     for (i, expected) in [Some(2), Some(1), None, None].into_iter().enumerate() {
         assert!(world.ecs.get::<MeshRenderer>(ids[i]).is_some());
-        let params = world.ecs.get::<EffectiveLod>(ids[i]).unwrap();
+        let params = world.ecs.get::<Lod>(ids[i]).unwrap();
         assert_eq!(params.rule_index(), receipt.index);
         assert_eq!(params.max_range(), 300.);
-        let node = world.ecs.get::<LodCutNode>(ids[i]).unwrap();
-        assert_eq!(node.target_lod, expected);
-        if let Some(level) = node.target_lod {
+        let node = world.ecs.get::<LodState>(ids[i]).unwrap();
+        assert_eq!(node.target_lod(), expected);
+        if let Some(level) = node.target_lod() {
             let draw = descriptors.resolve(renderer(i), level, &[]).unwrap();
             assert_eq!(draw.geometry, uid(10 + level as u64));
-            assert!(node.leased_lods.iter().any(|(tier, leases)| {
-                *tier == level
-                    && leases.iter().any(|lease| {
-                        lease.kind == falx_runtime::fileloader::uid::ResourceKind::Mesh
-                            && lease.uid == draw.geometry
+            assert!(
+                world
+                    .ecs
+                    .get::<LodLeases>(ids[i])
+                    .unwrap()
+                    .leased_lods
+                    .iter()
+                    .any(|(tier, leases)| {
+                        *tier == level
+                            && leases.iter().any(|lease| {
+                                lease.kind == falx_runtime::fileloader::uid::ResourceKind::Mesh
+                                    && lease.uid == draw.geometry
+                            })
                     })
-            }));
+            );
             assert_eq!(draw.ranges.last().unwrap().material, Some(uid(5)));
             if level == 1 {
                 assert_eq!(draw.ranges[0].material, Some(uid(4)));
@@ -235,7 +243,7 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
     step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
     assert!(
         ids.iter()
-            .all(|&e| world.ecs.get::<LodCutNode>(e).unwrap().target_lod.is_none())
+            .all(|&e| world.ecs.get::<LodState>(e).unwrap().target_lod().is_none())
     );
     for group in ids.chunks_exact(2) {
         for &e in group {
