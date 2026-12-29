@@ -450,6 +450,65 @@ impl Tables {
     }
 }
 
+#[test]
+fn play_reports_enabled_root_bindings_before_the_first_tick_and_preserves_them_on_failure()
+-> Result<()> {
+    let mut app = Application::default();
+    let world = WorldId(1);
+    let scene = uid("play-root");
+    for enabled in [None, Some(false), Some(true)] {
+        let mut record = row(1);
+        let mut rows = batch(&[&record], &[[0, 0]])?;
+        let mut tables = Tables::default();
+        if let Some(enabled) = enabled {
+            let behavior = uid("script");
+            record.put(Behaviors {
+                bindings: vec![Binding {
+                    key: 1,
+                    behavior,
+                    enabled,
+                    overrides: Default::default(),
+                }],
+            });
+            tables.deps.push((behavior, ResourceKind::Behavior));
+            tables.add::<Behaviors>(&mut rows, &[&record])?;
+        }
+        let root = tables.finish(scene, 0, vec![rows])?;
+        let map = open(&directory(scene, &root))?;
+        app.mount_column_map(prepare(&map, &root)?, Some(PlayConfig::default()), 640, 480)?;
+        let w = &app.worlds[&world];
+        let e = w.resolve_instance_path(&[1]).unwrap();
+        assert_eq!(
+            w.ecs.get::<Behaviors>(e).map(|b| b.bindings[0].enabled),
+            enabled
+        );
+        let session = app.play_session().unwrap();
+        assert_eq!(session.active_scene_uid, Some(scene));
+        assert!(session.errors.is_empty());
+        assert_eq!(
+            session.has_behaviors(),
+            enabled == Some(true),
+            "root binding {enabled:?}"
+        );
+    }
+
+    // A rejected root must leave the pre-tick flag and session intact.
+    let instance = app.worlds[&world].instance_id;
+    app.play_session_mut().unwrap().set_paused(true);
+    let (entry, _, details) = files(&[1])?;
+    let invalid = prepare(&open(&entry)?, &details[0])?;
+    assert!(
+        app.mount_column_map(invalid, Some(PlayConfig::default()), 640, 480)
+            .is_err()
+    );
+    assert_eq!(app.worlds[&world].instance_id, instance);
+    let session = app.play_session().unwrap();
+    assert_eq!(session.active_scene_uid, Some(scene));
+    assert!(session.is_paused());
+    assert!(session.has_behaviors());
+    Ok(())
+}
+
 fn host(purpose: Purpose) -> Result<ColumnCell> {
     let owner = uid("host");
     let scene = uid("nested");
@@ -683,10 +742,11 @@ fn model(size: f32) -> MeshDefinition {
     }
 }
 
-fn models(scene: AssetUid, version: &str, size: f32) -> Result<Wire> {
+fn models(scene: AssetUid, version: &str, size: f32, lod_range: Option<f32>) -> Result<Wire> {
     let mut spec = MeshRendererSpec::new(uid("building"));
     spec.set_material("10", None, Some(uid("material")));
     let lod = LodSpec {
+        lod_range,
         parent_group: Some(7),
         ..Default::default()
     };
@@ -733,7 +793,7 @@ fn models(scene: AssetUid, version: &str, size: f32) -> Result<Wire> {
 fn replacement(revision: &str, version: &str, size: f32) -> Result<(ColumnMap, Wire, Wire)> {
     let scene = uid("nested");
     let root = scripted(scene, 0, size)?;
-    let detail = models(scene, version, size)?;
+    let detail = models(scene, version, size, None)?;
     let mut entry = directory(scene, &root);
     describe(&mut entry, &detail, 1, 4);
     night(&mut entry);
@@ -871,6 +931,129 @@ fn load_two() -> Result<(World, AssetStore, AssetLifecycleManager, Wire, Wire)> 
     step_world_streaming(&mut w, &store, &mut life);
     assert_eq!(w.mounted_cells().count(), 4);
     Ok((w, store, life, root, detail))
+}
+
+#[test]
+fn replacement_recomputes_resident_preload_distance_before_first_use() -> Result<()> {
+    use falx_runtime::residency::AssetLoadMode;
+    let store = AssetStore::default();
+    let mut life = AssetLifecycleManager::default();
+    let mut w = boot(host(Purpose::Play)?, &store)?;
+    let anchor = w.resolve_instance_path(&[1]).unwrap();
+    let other = w.resolve_instance_path(&[2]).unwrap();
+    w.ecs.entity_mut(other).insert(AssetLoadMode::OnDemand);
+    w.streaming_state_mut().unwrap().mount_budget.max_mount_us = 0;
+    let (base, root, detail) = replacement("initial", "m1", 1.)?;
+    let directory_at = |revision: &str, load_range, file: &Wire| {
+        let mut entry = base.entry().clone();
+        entry.revision = revision.into();
+        entry.hashes.insert(file.0, digest(&file.1));
+        let desc = &mut entry.manifest.cells[0];
+        desc.always_loaded = false;
+        desc.is_manual = false;
+        desc.bucket_range = 256.; // 32 m preload margin
+        desc.load_range = load_range;
+        desc.unload_range = 224.;
+        open(&entry)
+    };
+    let camera = w.views[0].main_camera;
+    let set_distance = |w: &mut World, distance: f32| {
+        // Anchor x = 1, local AABB ends at x = 1.
+        w.ecs.get_mut::<Camera>(camera).unwrap().pose.eye = [distance + 2., 0., 0.];
+    };
+    set_distance(&mut w, 170.);
+    step_world_streaming(&mut w, &store, &mut life);
+    let initial = directory_at("r1", 192., &detail)?;
+    assert!(w.queue_columns(DeliverColumns(
+        w.level_column_request(anchor).unwrap(),
+        prepare(&initial, &root)?,
+        vec![]
+    )));
+    let out = step_world_streaming(&mut w, &store, &mut life);
+    assert_eq!(out.cells_to_request.len(), 1);
+    let id = out.cells_to_request[0].0;
+    assert!(w.queue_columns(DeliverColumns(
+        w.cell_column_request(id).unwrap(),
+        prepare(&initial, &detail)?,
+        vec![]
+    )));
+    step_world_streaming(&mut w, &store, &mut life);
+    let check = |w: &World, distance, enabled, phase: &str| {
+        let b = &w.streaming_state().unwrap().cells[0];
+        assert_eq!(b.last_distance, distance, "{phase}");
+        let e = w.resolve_instance_path(&[1, 20]).unwrap();
+        assert_eq!(w.ecs.get::<CellMembership>(e).unwrap().0, id);
+        assert_eq!(
+            active(&w.ecs, e),
+            enabled,
+            "first consumer at {distance} m: {phase}"
+        );
+        assert_eq!(b.active, enabled, "{phase}");
+        assert_eq!(
+            w.mounted_cells().find(|c| c.id == id).unwrap().active,
+            enabled
+        );
+    };
+    check(&w, 170., false, "first mount");
+    let swap = |w: &mut World,
+                life: &mut AssetLifecycleManager,
+                revision,
+                load_range,
+                file: &Wire|
+     -> Result<()> {
+        let map = directory_at(revision, load_range, file)?;
+        let old = w.resolve_instance_path(&[1, 20]).unwrap();
+        assert!(w.queue_columns(DeliverColumns(
+            w.level_column_request(anchor).unwrap(),
+            prepare(&map, &root)?,
+            vec![prepare(&map, file)?]
+        )));
+        step_world_streaming(w, &store, life);
+        assert!(!w.ecs.contains_entity(old));
+        let stats = w.streaming_state().unwrap().mount_stats;
+        assert_eq!(
+            (
+                stats.mounted_cells,
+                stats.mounted_entities,
+                stats.columns.reserved_rows
+            ),
+            (2, 7, 7)
+        );
+        assert_eq!(refs(life, file.0, ResourceKind::Cell), 1);
+        Ok(())
+    };
+
+    // New column range 156 wins over 180 - 32. The old threshold was 160.
+    let changed = models(uid("nested"), "m1", 1., Some(156.))?;
+    swap(&mut w, &mut life, "r2", 180., &changed)?;
+    check(&w, 170., false, "replaced in preload band");
+    for (distance, enabled) in [(158., false), (156., true)] {
+        set_distance(&mut w, distance);
+        step_world_streaming(&mut w, &store, &mut life);
+        check(&w, distance, enabled, "column range");
+    }
+
+    // An active old file must not bypass the new file's first distance check.
+    set_distance(&mut w, 170.);
+    swap(&mut w, &mut life, "r3", 192., &detail)?;
+    check(&w, 170., false, "previous file was active");
+    set_distance(&mut w, 160.);
+    step_world_streaming(&mut w, &store, &mut life);
+    check(&w, 160., true, "directory range exceeds model range");
+
+    set_distance(&mut w, 170.);
+    swap(&mut w, &mut life, "r4", 180., &changed)?;
+    check(&w, 170., false, "before manual pin");
+    assert!(w.streaming_state_mut().unwrap().pin_cell(id));
+    step_world_streaming(&mut w, &store, &mut life);
+    check(&w, 170., true, "manual pin");
+    swap(&mut w, &mut life, "r5", 192., &detail)?;
+    check(&w, 170., true, "manual pin across replacement");
+    assert_eq!(
+        w.streaming_state().unwrap().cells[0].status,
+        CellStatus::Pinned
+    );
+    Ok(())
 }
 
 #[test]
@@ -1155,7 +1338,7 @@ fn rule_conflict_after_staging_rolls_back_every_placement_and_allows_retry() -> 
 fn gameplay_failure_preserves_view_and_loading_ticket_then_retries_and_evicts() -> Result<()> {
     let owner = uid("resident");
     let root = encode(owner, 0, vec![batch(&[&row(1)], &[[0, 0]])?])?;
-    let detail = models(owner, "m1", 1.)?;
+    let detail = models(owner, "m1", 1., None)?;
     let mut entry = directory(owner, &root);
     describe(&mut entry, &detail, 1, 4);
     entry.manifest.groups = replacement("r1", "m1", 1.)?

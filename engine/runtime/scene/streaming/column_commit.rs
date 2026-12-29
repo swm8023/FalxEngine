@@ -190,10 +190,38 @@ impl Stage {
         }
     }
 
-    pub(super) fn publish(self, world: &mut World) -> (usize, u64) {
+    // Ordinary loads and replacement children must derive the same activation
+    // band from the newly staged columns and the installed directory.
+    fn init_activation(&mut self, world: &mut World, bypass_range: bool) {
+        let range = self
+            .scene
+            .columns
+            .entities()
+            .iter()
+            .filter_map(|&e| world.ecs.get::<Lod>(e).map(Lod::max_range))
+            .filter(|&r| r != f32::MAX)
+            .fold(0., f32::max);
+        let mut state = world.ecs.resource_mut::<WorldStreamingState>();
+        let index = state.cell_index[&self.id];
+        let cell = &mut state.cells[index];
+        cell.set_activation_range(range, bypass_range);
+        if self.active != cell.active {
+            self.active = cell.active;
+            for &e in self.scene.columns.entities() {
+                if let Some(mut gate) = world.ecs.get_mut::<LevelActivity>(e) {
+                    gate.0 = self.active;
+                }
+            }
+        }
+    }
+
+    pub(super) fn publish(mut self, world: &mut World, bypass_range: bool) -> (usize, u64) {
         let count = self.scene.columns.entities().len();
         let elapsed = self.prepare_us + self.structure_us;
         let start = Instant::now();
+        if !self.local_id.is_persistent() {
+            self.init_activation(world, bypass_range);
+        }
         let (id, local_id, placement, active) = (self.id, self.local_id, self.owner, self.active);
         let rows = self.transfer(world);
         if let Some(view) = world.views.first_mut() {
@@ -254,7 +282,7 @@ impl World {
         file: &ColumnCell,
         store: &AssetStore,
         target: TargetId,
-        allow_preload: bool,
+        bypass_range: bool,
     ) -> Result<()> {
         let state = self.ecs.resource::<WorldStreamingState>();
         let index = state.cell_index[&id];
@@ -303,27 +331,8 @@ impl World {
             conditional,
             None,
         )?;
-        let range = stage
-            .scene
-            .columns
-            .entities()
-            .iter()
-            .filter_map(|&e| self.ecs.get::<Lod>(e).map(Lod::max_range))
-            .filter(|&r| r != f32::MAX)
-            .fold(0., f32::max);
         Stage::commit(self, std::slice::from_mut(&mut stage))?;
-        let mut state = self.ecs.resource_mut::<WorldStreamingState>();
-        let cell = &mut state.cells[index];
-        cell.set_activation_range(range, allow_preload);
-        if stage.active != cell.active {
-            stage.active = cell.active;
-            for &e in stage.scene.columns.entities() {
-                if let Some(mut gate) = self.ecs.get_mut::<LevelActivity>(e) {
-                    gate.0 = stage.active;
-                }
-            }
-        }
-        stage.publish(self);
+        stage.publish(self, bypass_range);
         Ok(())
     }
 }

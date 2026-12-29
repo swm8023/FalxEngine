@@ -30,29 +30,23 @@ impl WorldCommand for Mount {
         let target = TargetId(1);
         let view = ViewId(id.0);
         // Construct first. A broken file must not tear down a working scene.
-        let (mut world, records): (_, &[_]) = match &source {
-            Source::Columns(root) => (
-                World::from_column_map(id, root.clone(), &app.assets, width, height, target, view)?,
-                // The gameplay reconciliation pass reads Behaviors from ECS.
-                &[],
-            ),
-            Source::Scene(scene) => (
-                World::from_scene_asset(id, scene, &app.assets, width, height, target, view)?,
-                &scene.entities,
-            ),
-            Source::Partition(manifest, persistent) => (
-                World::from_world_manifest(
-                    id,
-                    manifest.clone(),
-                    persistent,
-                    &app.assets,
-                    width,
-                    height,
-                    target,
-                    view,
-                )?,
-                &persistent.entities,
-            ),
+        let mut world = match source {
+            Source::Columns(root) => {
+                World::from_column_map(id, root, &app.assets, width, height, target, view)?
+            }
+            Source::Scene(scene) => {
+                World::from_scene_asset(id, &scene, &app.assets, width, height, target, view)?
+            }
+            Source::Partition(manifest, persistent) => World::from_world_manifest(
+                id,
+                manifest,
+                &persistent,
+                &app.assets,
+                width,
+                height,
+                target,
+                view,
+            )?,
         };
         if !matches!(destination, Destination::Slot(_)) {
             app.release_transition();
@@ -97,7 +91,7 @@ impl WorldCommand for Mount {
             world.ecs.insert_resource(ws);
             ensure_ui_resources(&mut world.ecs);
             let mut session = PlaySession::new(config);
-            session.bind_entities(uid, records);
+            session.bind_world(uid, &mut world);
             app.play_session = Some(session);
         }
         world.retain_root_files(&app.assets, &mut app.lifecycle);

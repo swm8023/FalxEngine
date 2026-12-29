@@ -304,7 +304,7 @@ impl World {
         next.persistent = placement.persistent.take();
         self.install_manifest(anchor, &mut next, &manifest);
         *placement = next;
-        stage.publish(self);
+        stage.publish(self, false);
         let mut state = self.ecs.resource_mut::<WorldStreamingState>();
         state.mount_budget.charge(
             &mut state.mount_stats,
@@ -400,7 +400,7 @@ impl World {
             let mut children = Vec::new();
             for desc in &manifest.cells {
                 if let Some(&id) = old.cells.get(&desc.cell_id)
-                    && let Some(mounted) = files.mounted.get(&id)
+                    && files.mounted.contains_key(&id)
                 {
                     let Some(CellFile::Columns(child)) = dir.cells.get(&desc.cell_uid) else {
                         return Err(Error(format!(
@@ -410,7 +410,10 @@ impl World {
                     };
                     rows += child.rows;
                     let pins = state.cells[state.cell_index[&id]].manual_pin_count;
-                    children.push((id, child, active && mounted.active, pins));
+                    // Activation hysteresis belongs to the old file. Distance-gated
+                    // children start closed until evaluate_cells checks the new
+                    // bounds, current sources and holds later in this same tick.
+                    children.push((id, child, active && desc.always_loaded, pins));
                 }
             }
             let CellFile::Columns(root) = &dir.cells[&manifest.persistent_cell] else {
@@ -499,7 +502,7 @@ impl World {
             .elapsed_us;
         let single = stages.len() == 1;
         for stage in stages {
-            let (count, elapsed) = stage.publish(self);
+            let (count, elapsed) = stage.publish(self, false);
             let elapsed = if single {
                 start.elapsed().as_micros() as u64
             } else {

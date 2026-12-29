@@ -313,21 +313,35 @@ impl PlaySession {
         self.bind_entities(scene_uid, &scene.entities);
     }
 
-    /// Binds behavior instances and entity order from a record list (used by both legacy scenes
-    /// and partitioned world persistent `Cell 0`).
+    /// Input can ask about scripts before the first tick. Only inspect the
+    /// mounted components here. Host creation and callbacks stay in the schedule.
+    pub(crate) fn bind_world(&mut self, scene_uid: Option<AssetUid>, world: &mut World) {
+        let enabled = PlayQueries::for_world(&mut self.queries, world)
+            .bindings
+            .iter(&world.ecs)
+            .any(|(_, behaviors, _)| behaviors.bindings.iter().any(|b| b.enabled));
+        self.reset_bindings(scene_uid, enabled);
+    }
+
     pub fn bind_entities(&mut self, scene_uid: Option<AssetUid>, entities: &[Record]) {
-        self.active_scene_uid = scene_uid;
-        self.mounts.clear();
-        self.instances.clear();
-        self.explicit_pages.clear();
-        self.has_bindings = entities.iter().any(|r| {
+        let enabled = entities.iter().any(|r| {
             r.read::<Behaviors>()
                 .ok()
                 .flatten()
                 .is_some_and(|b| b.bindings.iter().any(|b| b.enabled))
         });
+        self.reset_bindings(scene_uid, enabled);
+    }
+
+    fn reset_bindings(&mut self, scene_uid: Option<AssetUid>, enabled: bool) {
+        self.active_scene_uid = scene_uid;
+        self.mounts.clear();
+        self.instances.clear();
+        self.explicit_pages.clear();
+        self.has_bindings = enabled;
         self.pending_scene_switch = None;
     }
+
     pub fn set_rust_host(&mut self, host: Box<dyn GameplayHost>) {
         self.instances.push(Instance {
             host,
