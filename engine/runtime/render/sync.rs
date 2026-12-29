@@ -10,11 +10,12 @@ use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, PipelineId, Result, TargetId, WorldId, ensure};
 use crate::scene::streaming::{
     DataLayerMembership, LevelActivity, LodCutNode, SourceActivity, WorldStreamingState,
-    demand::active, lod_cut::MeshBinding,
+    demand::active,
+    lod_cut::{InstanceMaterialOverrides, MeshBinding},
 };
 use crate::scene::{
-    AssetHandle, AssetStore, CompactMeshRenderer, Environment, GlobalRenderParams, Light,
-    MeshExtras, MeshRenderer, RenderCustomData, Visibility, World, WorldTransform,
+    AssetHandle, AssetStore, Environment, GlobalRenderParams, Light, MeshDescriptors, MeshExtras,
+    MeshRenderer, RenderCustomData, Visibility, World, WorldTransform,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -102,12 +103,11 @@ pub struct RenderCamera {
     pub exposure: f32,
 }
 
-type Renderers = Or<(With<MeshRenderer>, With<CompactMeshRenderer>)>;
+type Renderers = With<MeshRenderer>;
 type MeshChanges = (
     Renderers,
     Or<(
         Changed<MeshRenderer>,
-        Changed<CompactMeshRenderer>,
         Changed<MeshExtras>,
         Changed<Visibility>,
         Changed<MeshBinding>,
@@ -211,7 +211,6 @@ impl ExtractionQueries {
                 removed.push(e);
             }
         }
-        removed_component::<CompactMeshRenderer>(ecs, removed, out, RenderStateDelta::RemoveMesh);
         removed_component::<MeshRenderer>(ecs, removed, out, RenderStateDelta::RemoveMesh);
         removed_component::<Light>(ecs, removed, out, RenderStateDelta::RemoveLight);
         removed_component::<Environment>(ecs, removed, out, RenderStateDelta::RemoveEnvironment);
@@ -269,43 +268,12 @@ impl ExtractionQueries {
             self.collect_changes(ecs, &mut states);
         }
         for &entity in &self.dirty_meshes {
-            if let Some(renderer) = ecs.get::<CompactMeshRenderer>(entity) {
-                let binding = ecs.get::<MeshBinding>(entity);
-                if let Some(binding) = binding
-                    && let Some(mesh) = binding.mesh_uid()
-                {
-                    states.push(RenderStateDelta::UpsertMesh(
-                        entity,
-                        MeshProxyDesc {
-                            skin: binding.1.clone(),
-                            mesh: store.mesh_handle(mesh),
-                            materials: binding
-                                .materials()
-                                .iter()
-                                .map(|id| id.map(|id| store.material_handle(id)))
-                                .collect(),
-                            visible: active(ecs, entity)
-                                && ecs.get::<Visibility>(entity).is_none_or(|v| v.0),
-                            cast_shadow: renderer.cast_shadow(),
-                            receive_shadow: renderer.receive_shadow(),
-                            lightmap: binding.lightmap(),
-                            reflection_plane: ecs
-                                .get::<MeshExtras>(entity)
-                                .and_then(|e| e.reflection_plane),
-                            render_layer_mask: renderer.render_layer_mask,
-                            custom_data: ecs
-                                .get::<RenderCustomData>(entity)
-                                .map_or([[0.; 4]; 2], |v| v.0),
-                        },
-                    ));
+            if let Some(renderer) = ecs.get::<MeshRenderer>(entity) {
+                if let Some(proxy) = mesh_proxy(ecs, entity, renderer, store) {
+                    states.push(RenderStateDelta::UpsertMesh(entity, proxy));
                 } else if !reset {
                     states.push(RenderStateDelta::RemoveMesh(entity));
                 }
-            } else if let Some(renderer) = ecs.get::<MeshRenderer>(entity) {
-                states.push(RenderStateDelta::UpsertMesh(
-                    entity,
-                    mesh_proxy(ecs, entity, renderer, store),
-                ));
             }
         }
         for (entity, light) in self.lights.iter(ecs) {
@@ -345,42 +313,69 @@ fn mesh_proxy(
     entity: Entity,
     renderer: &MeshRenderer,
     store: &AssetStore,
-) -> MeshProxyDesc {
-    let binding = ecs.get::<MeshBinding>(entity);
-    let skin = match binding {
-        Some(value) => value.1.clone(),
-        None => ecs.get::<super::skinning::SkinPose>(entity).cloned(),
-    };
-    let enabled = ecs.get::<Visibility>(entity).is_none_or(|v| v.0) && active(ecs, entity);
-    // A committed binding supplies its own materials. Copy authored slots
-    // only when they will survive into the render descriptor.
-    let mut mr = if enabled && binding.is_some_and(MeshBinding::is_visible) {
-        MeshRenderer {
-            materials: Vec::new(),
-            ..*renderer
-        }
-    } else {
-        renderer.clone()
-    };
-    let visible = enabled
-        && match binding {
-            Some(value) => value.apply(&mut mr, store),
-            None => ecs.get::<LodCutNode>(entity).is_none(),
+) -> Option<MeshProxyDesc> {
+    let extras = ecs.get::<MeshExtras>(entity);
+    let enabled = active(ecs, entity) && ecs.get::<Visibility>(entity).is_none_or(|v| v.0);
+    let (mesh, materials, skin, lightmap, visible) =
+        if let Some(binding) = ecs.get::<MeshBinding>(entity) {
+            (
+                binding.mesh_uid()?,
+                binding
+                    .materials()
+                    .iter()
+                    .map(|id| id.map(|id| store.material_handle(id)))
+                    .collect(),
+                binding.1.clone(),
+                binding.lightmap(),
+                enabled,
+            )
+        } else {
+            // Only direct procedural geometry can render before the first demand pass.
+            // A logical model must wait for the selected tier's committed binding.
+            let table = ecs.get_resource::<MeshDescriptors>()?;
+            if !table.geometry_only(renderer.handle()) {
+                return None;
+            }
+            let mesh = table.key(renderer.handle())?.uid;
+            let authored = table.list(renderer).map_or(&[][..], |a| a.as_ref());
+            let gameplay = ecs
+                .get::<InstanceMaterialOverrides>(entity)
+                .map_or(&[][..], |g| g.0.as_slice());
+            let materials = if authored.is_empty() && gameplay.is_empty() {
+                Vec::new()
+            } else {
+                store
+                    .get_mesh_by_uid(mesh)
+                    .map_or_else(Vec::new, |(_, geometry)| {
+                        geometry
+                            .resolved_materials(authored, gameplay, 0)
+                            .into_iter()
+                            .map(|id| id.map(|id| store.material_handle(id)))
+                            .collect()
+                    })
+            };
+            (
+                mesh,
+                materials,
+                ecs.get::<super::skinning::SkinPose>(entity).cloned(),
+                extras.and_then(|v| v.lightmap),
+                enabled && ecs.get::<LodCutNode>(entity).is_none(),
+            )
         };
-    MeshProxyDesc {
+    Some(MeshProxyDesc {
         skin,
-        mesh: mr.mesh,
-        materials: mr.materials,
+        mesh: store.mesh_handle(mesh),
+        materials,
         visible,
-        cast_shadow: mr.cast_shadow,
-        receive_shadow: mr.receive_shadow,
-        lightmap: mr.lightmap,
-        reflection_plane: mr.reflection_plane,
-        render_layer_mask: mr.render_layer_mask,
+        cast_shadow: renderer.cast_shadow(),
+        receive_shadow: renderer.receive_shadow(),
+        lightmap,
+        reflection_plane: extras.and_then(|v| v.reflection_plane),
+        render_layer_mask: renderer.render_layer_mask,
         custom_data: ecs
             .get::<RenderCustomData>(entity)
             .map_or([[0.; 4]; 2], |v| v.0),
-    }
+    })
 }
 
 /// Extracts transforms and render state using the tick of the previous
@@ -774,23 +769,21 @@ mod tests {
         let assets = AssetStore::default();
         let mesh = assets.mesh_handle(crate::fileloader::uid::builtin_uids::cube_mesh());
         let mut spawn = |layers| {
-            world
+            let e = world
                 .ecs
                 .spawn((
-                    MeshRenderer {
-                        mesh,
-                        materials: Vec::new(),
-                        cast_shadow: true,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: 1,
-                    },
                     Light(LightData::default()),
                     Environment::default(),
                     DataLayerMembership { layer_ids: layers },
                 ))
-                .id()
+                .id();
+            MeshRenderer::install_geometry(
+                &mut world.ecs,
+                e,
+                crate::scene::components::MeshRendererSpec::new(mesh.uid),
+            )
+            .unwrap();
+            e
         };
         let one = spawn(vec![1]);
         let both = spawn(vec![1, 2]);
@@ -862,21 +855,9 @@ mod tests {
                     }),
                 )
                 .unwrap();
-            world
-                .ecs
-                .try_insert_component(
-                    e,
-                    MeshRenderer {
-                        mesh: mesh_h,
-                        materials: Vec::new(),
-                        cast_shadow: true,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: layer,
-                    },
-                )
-                .unwrap();
+            let mut spec = crate::scene::components::MeshRendererSpec::new(mesh_h.uid);
+            spec.render_layer_mask = layer;
+            MeshRenderer::install_geometry(&mut world.ecs, e, spec).unwrap();
         }
         propagate_transforms(&mut world.ecs, Tick::new(0));
 
@@ -946,21 +927,9 @@ mod tests {
             .ecs
             .try_insert_component(e1, LocalTransform(Transform::default()))
             .unwrap();
-        world
-            .ecs
-            .try_insert_component(
-                e1,
-                MeshRenderer {
-                    mesh: mesh_h,
-                    materials: Vec::new(),
-                    cast_shadow: true,
-                    receive_shadow: true,
-                    lightmap: None,
-                    reflection_plane: None,
-                    render_layer_mask: 1,
-                },
-            )
-            .unwrap();
+        let mut spec = crate::scene::components::MeshRendererSpec::new(mesh_h.uid);
+        spec.render_layer_mask = 1;
+        MeshRenderer::install_geometry(&mut world.ecs, e1, spec).unwrap();
         propagate_transforms(&mut world.ecs, Tick::new(0));
 
         let mut scene = RenderScene::new(WorldId(2));
@@ -1018,33 +987,28 @@ mod tests {
     fn removed_components_of_one_despawn_emit_one_removal_even_if_the_slot_is_reused() {
         let mut world = World::new(WorldId(77));
         let assets = AssetStore::default();
-        let renderer = MeshRenderer {
-            mesh: assets.mesh_handle(crate::fileloader::uid::builtin_uids::cube_mesh()),
-            materials: Vec::new(),
-            cast_shadow: true,
-            receive_shadow: true,
-            lightmap: None,
-            reflection_plane: None,
-            render_layer_mask: 1,
-        };
+        let renderer = crate::scene::components::MeshRendererSpec::new(
+            crate::fileloader::uid::builtin_uids::cube_mesh(),
+        );
         let old = world
             .ecs
             .spawn((
                 LocalTransform(Transform::default()),
-                renderer.clone(),
                 Visibility(true),
                 Light(LightData::default()),
                 Environment::default(),
                 SourceActivity(true),
             ))
             .id();
+        MeshRenderer::install_geometry(&mut world.ecs, old, renderer.clone()).unwrap();
         propagate_transforms(&mut world.ecs, Tick::new(0));
         let mut scene = RenderScene::new(world.id);
         scene
             .apply_delta(extract_world_delta(&mut world, &assets))
             .unwrap();
         let slot = world.ecs.despawn_no_free(old).unwrap();
-        let replacement = world.ecs.spawn_at(slot, renderer).unwrap().id();
+        let replacement = world.ecs.spawn_at(slot, ()).unwrap().id();
+        MeshRenderer::install_geometry(&mut world.ecs, replacement, renderer).unwrap();
         assert_eq!(old.index(), replacement.index());
         assert_ne!(old, replacement);
         let delta = extract_world_delta(&mut world, &assets);
@@ -1070,22 +1034,17 @@ mod tests {
         let parent = world.ecs.spawn(LocalTransform(Transform::default())).id();
         let child = world
             .ecs
-            .spawn((
-                LocalTransform(Transform {
-                    translation: [1.0, 0.0, 0.0],
-                    ..Default::default()
-                }),
-                MeshRenderer {
-                    mesh: mesh_h,
-                    materials: Vec::new(),
-                    cast_shadow: true,
-                    receive_shadow: true,
-                    lightmap: None,
-                    reflection_plane: None,
-                    render_layer_mask: 1,
-                },
-            ))
+            .spawn((LocalTransform(Transform {
+                translation: [1.0, 0.0, 0.0],
+                ..Default::default()
+            }),))
             .id();
+        MeshRenderer::install_geometry(
+            &mut world.ecs,
+            child,
+            crate::scene::components::MeshRendererSpec::new(mesh_h.uid),
+        )
+        .unwrap();
         world.set_parent(child, parent).unwrap();
         propagate_transforms(&mut world.ecs, Tick::new(0));
 

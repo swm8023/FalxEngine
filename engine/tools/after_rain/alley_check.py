@@ -113,6 +113,12 @@ def generated_assets():
                 if content.resolve() != content or content.parent != folder or not content.is_file():
                     raise ValueError(f"Invalid source of {file}")
                 files.append(content)
+            if role == "mesh":
+                definition = ASSETS / f"meshes/{asset}.mesh.toml"
+                if definition.exists():
+                    model = load(definition)
+                    if model["uid"] == asset and [d["geometry"] for d in model["levels"]] == [asset]:
+                        files.append(definition)
             if asset in found:
                 raise ValueError(f"Duplicate UID: {file}")
             found[asset] = files
@@ -120,14 +126,20 @@ def generated_assets():
 
 
 def catalog():
-    """Catch duplicate IDs even when one copy is outside a generated directory."""
+    """A model and its geometry share a UID but belong to separate catalogs."""
     found = {}
+    models = {}
     for root in (ASSETS, PROJECT / "gameplay"):
         for file in root.rglob("*"):
             if file.suffix not in {".toml", ".meta"}:
                 continue
             asset = load(file).get("uid")
             if not asset:
+                continue
+            if file.name.endswith(".mesh.toml"):
+                if asset in models:
+                    raise ValueError(f"Duplicate model UID: {models[asset]} and {file}")
+                models[asset] = file
                 continue
             if asset in found:
                 raise ValueError(f"Duplicate asset UID: {found[asset]} and {file}")
@@ -140,7 +152,7 @@ def catalog():
 def retain_other_references(used, generated):
     """Preserve imported art referenced by another scene or an authored material."""
     pattern = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-    owned = {files[0] for files in generated.values()}
+    owned = {path for files in generated.values() for path in files}
     for file in ASSETS.rglob("*.toml"):
         if file != SCENE and file not in owned:
             used.update(asset for asset in pattern.findall(file.read_text(encoding="utf8")) if asset in generated)
@@ -159,7 +171,7 @@ def retire_unused(files):
     if not backup.resolve().is_relative_to(WORK.resolve()):
         raise ValueError(f"Unexpected archive path {backup}")
     for src in files:
-        if src.parent not in {MATERIALS, MODELS, TEXTURES} or src.resolve() != src:
+        if src.parent not in {MATERIALS, MODELS, TEXTURES, ASSETS / "meshes"} or src.resolve() != src:
             raise ValueError(f"Unexpected asset {src}")
         dest = backup / src.relative_to(ASSETS)
         dest.parent.mkdir(exist_ok=True, parents=True)
@@ -228,8 +240,26 @@ def check_bakes(meshes, assignments):
     print(f"Verified {states} probe state(s), {len(expected)} lightmapped meshes ({dual} dual-state)")
 
 
+def draw_materials(renderer):
+    """The alley exporter writes one model level with an explicit material for every range."""
+    asset = renderer["mesh"]
+    model = load(ASSETS / f"meshes/{asset}.mesh.toml")
+    level, = model["levels"]
+    slots = {slot["id"] for slot in model["slots"]}
+    assignments = renderer["material_overrides"]
+    materials = {entry["slot"]: entry["material"] for entry in assignments if "lod" not in entry}
+    if (model["uid"] != asset or level["geometry"] != asset or
+            len(assignments) != len(materials) or len(slots) != len(model["slots"]) or
+            set(level["ranges"]) != slots or materials.keys() != slots or
+            {"materials", "lod_meshes"}.intersection(renderer)):
+        raise ValueError(f"Invalid mesh or slot assignments for {asset}")
+    return [materials[slot] for slot in level["ranges"]]
+
+
 def check(*, deep=True, retire=False, require_baked=False):
     doc = load(SCENE)
+    if (doc["format"], doc["kind"], doc["version"]) != ("falx.ecs", "scene", 2):
+        raise ValueError("Expected a falx.ecs v2 scene")
     if doc["uid"] != load(PROJECT / "project.toml")["entry_scene"]:
         raise ValueError("Scene UID does not match the project")
     assets = generated_assets()
@@ -269,9 +299,10 @@ def check(*, deep=True, retire=False, require_baked=False):
         meshes.append(dict(name=model.stem, dynamic=moving))
         if "lightmap" in mesh:
             assignments[model.stem] = mesh["lightmap"]
+        materials = draw_materials(mesh)
         if deep:
-            total += geometry(model, len(mesh["materials"]), moving)
-        for material in mesh["materials"]:
+            total += geometry(model, len(materials), moving)
+        for material in materials:
             file = files[material]
             used.add(material)
             for texture in load(file).get("textures", {}).values():

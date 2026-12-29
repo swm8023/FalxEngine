@@ -435,7 +435,7 @@ impl<const UI: bool> std::ops::DerefMut for Source<UI> {
 impl<const UI: bool> Source<UI> {
     pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
         let mut d: Document = toml::from_slice(bytes)
-            .map_err(|e| Error(format!("{path}: expected falx.ecs v1: {e}")))?;
+            .map_err(|e| Error(format!("{path}: expected falx.ecs: {e}")))?;
         ensure(
             d.kind == if UI { "ui" } else { "scene" },
             &format!("{path}: incorrect asset kind"),

@@ -117,6 +117,7 @@ fn partition_normalized(
         &bucketed.cell_descs,
         &bucketed.cells,
         &bucketed.layer_name_to_id,
+        |row| inputs.get(&row.id).and_then(|input| input.range),
     )?;
 
     let manifest_uid = world_manifest_uid_for_scene(doc.uid);
@@ -170,9 +171,7 @@ mod tests {
     fn make_mesh_spec(mesh: AssetUid) -> MeshRendererSpec {
         MeshRendererSpec {
             mesh,
-            lod_meshes: vec![],
             material_overrides: vec![],
-            materials: vec![None],
             cast_shadow: true,
             receive_shadow: true,
             lightmap: None,
@@ -382,7 +381,7 @@ mod tests {
             data_layers: vec!["outpost".into()],
         });
         anchor.put(LodSpec {
-            lod_range: 200.,
+            lod_range: Some(200.),
             ..Default::default()
         });
         doc.entities = vec![anchor];
@@ -424,28 +423,25 @@ mod tests {
         });
 
         let mut fine_a = make_entity(1, "FineA", None, 0, [0.0, 0.0, 0.0]);
+        fine_a.put(make_mesh_spec(fine_mesh));
         fine_a.put(LodSpec {
-            lod_range: 120.0,
+            lod_range: Some(120.0),
             metric: LodMetric::Distance,
-            levels: vec![LodLevelSpec {
-                mesh: fine_mesh,
-                materials: vec![None],
-                threshold: 120.0,
-            }],
+            levels: vec![LodLevelSpec { threshold: 120.0 }],
             parent_group: Some(10),
             ..LodSpec::default()
         });
         let mut fine_b = make_entity(2, "FineB", None, 1, [10.0, 0.0, 0.0]);
         fine_b.put(make_mesh_spec(fine_mesh));
         fine_b.put(LodSpec {
-            lod_range: 120.0,
+            lod_range: Some(120.0),
             parent_group: Some(10),
             ..LodSpec::default()
         });
         let mut hlod0 = make_entity(3, "Hlod0", None, 2, [5.0, 0.0, 0.0]);
         hlod0.put(make_mesh_spec(hlod0_mesh));
         hlod0.put(LodSpec {
-            lod_range: 320.0,
+            lod_range: Some(320.0),
             represents_group: Some(10),
             parent_group: Some(100),
             split_threshold: Some(120.0),
@@ -454,7 +450,7 @@ mod tests {
         let mut hlod1 = make_entity(4, "Hlod1", None, 3, [5.0, 0.0, 0.0]);
         hlod1.put(make_mesh_spec(hlod1_mesh));
         hlod1.put(LodSpec {
-            lod_range: 900.0,
+            lod_range: Some(900.0),
             represents_group: Some(100),
             parent_group: None,
             split_threshold: Some(320.0),
@@ -481,7 +477,7 @@ mod tests {
         let mut orphan = doc.clone();
         let mut bad_child = make_entity(5, "Orphan", None, 4, [0.0; 3]);
         bad_child.put(LodSpec {
-            lod_range: 100.0,
+            lod_range: Some(100.0),
             parent_group: Some(999),
             ..LodSpec::default()
         });
@@ -491,7 +487,7 @@ mod tests {
         // Negative 2: Cyclic HLOD chain (group 10 -> 100 -> 10)
         let mut cyclic = doc.clone();
         cyclic.entities[3].put(LodSpec {
-            lod_range: 900.0,
+            lod_range: Some(900.0),
             represents_group: Some(100),
             parent_group: Some(10),
             split_threshold: Some(320.0),
@@ -503,7 +499,7 @@ mod tests {
         let mut dup = doc.clone();
         let mut dup_rep = make_entity(6, "DupHlod0", None, 4, [5.0, 0.0, 0.0]);
         dup_rep.put(LodSpec {
-            lod_range: 320.0,
+            lod_range: Some(320.0),
             represents_group: Some(10),
             split_threshold: Some(120.0),
             ..LodSpec::default()
@@ -546,7 +542,7 @@ fn effective_range_exceeds_last_bucket() {
         scale: [1.; 3],
     });
     row.put(LodSpec {
-        lod_range: 2400.,
+        lod_range: Some(2400.),
         ..Default::default()
     });
     doc.entities.push(row);
@@ -558,6 +554,8 @@ fn effective_range_exceeds_last_bucket() {
 }
 
 pub struct BuiltMap {
+    /// Source sibling order, independent of entity IDs and unloaded Cells.
+    pub next_order: u32,
     pub entry: MapEntry,
     pub hierarchy: Vec<u8>,
     pub cells: BTreeMap<AssetUid, Vec<u8>>,
@@ -668,10 +666,12 @@ pub fn build_map_incremental(
         );
         cells.insert(uid, bytes);
     }
+    let mut next_order = 0;
     let mut tree = Vec::with_capacity(doc.entities.len());
     let mut worlds = BTreeMap::new();
     for row in &doc.entities {
         let h = row.require::<Hierarchy>()?;
+        next_order = next_order.max(h.order.saturating_add(1));
         let parent = h
             .parent
             .and_then(|id| worlds.get(&id).copied())
@@ -700,6 +700,7 @@ pub fn build_map_incremental(
     };
     entry.encode()?;
     Ok(BuiltMap {
+        next_order,
         entry,
         cells,
         hierarchy,

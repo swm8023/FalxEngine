@@ -73,7 +73,8 @@ fn pack_cooked_closure(
                 scene.lighting_path = settings.lighting_path;
                 scene.post_process = settings.post_process;
             }
-            CookedAsset::WorldManifest(wm) => {
+            CookedAsset::Map(entry) => {
+                let wm = &mut std::sync::Arc::make_mut(entry).manifest;
                 wm.lighting_path = settings.lighting_path;
                 wm.post_process = settings.post_process;
             }
@@ -107,7 +108,10 @@ fn pack_cooked_closure(
             uid: *uid,
             kind: asset.kind(),
             payload: encode_fcook_storage(asset)?,
-            dependencies: asset.dependencies(),
+            dependencies: match asset {
+                CookedAsset::Scene(_) => vec![crate::partition::world_manifest_uid_for_scene(*uid)],
+                _ => asset.dependencies(),
+            },
         });
     }
 
@@ -214,7 +218,22 @@ mod tests {
             );
             for uid in roots {
                 let loaded = ready(loader.load_with_deps(uid)).unwrap();
-                let CookedAsset::Scene(scene) = loaded[0].1.as_ref() else {
+                let asset = |wanted| {
+                    loaded
+                        .iter()
+                        .find(|(id, _)| *id == wanted)
+                        .unwrap()
+                        .1
+                        .as_ref()
+                };
+                let CookedAsset::Map(entry) =
+                    asset(crate::partition::world_manifest_uid_for_scene(uid))
+                else {
+                    panic!("release map expected")
+                };
+                assert_eq!(entry.manifest.lighting_path, settings.lighting_path);
+                assert_eq!(entry.manifest.post_process, settings.post_process);
+                let CookedAsset::Scene(scene) = asset(uid) else {
                     panic!("scene expected")
                 };
                 assert_eq!(scene.lighting_path, settings.lighting_path);
@@ -268,6 +287,12 @@ mod tests {
         let albedo_uid = reg1.resolve_path("/assets/arts/albedo").unwrap();
         let normal_uid = reg1.resolve_path("/assets/arts/surface_normal").unwrap();
         let hero_body_uid = reg1.resolve_path("/assets/props/hero.body").unwrap();
+        let store = crate::store::MemoryWorkspaceStore::from_files(files.clone());
+        let models =
+            crate::mesh_source::import_definitions(&store, &reg1, "assets/props/hero.glb").unwrap();
+        let path = crate::mesh_source::model_path(hero_body_uid);
+        let model = crate::mesh_source::parse_model(&path, &models[&path]).unwrap();
+        files.extend(models);
         let ibl_uid = reg1.resolve_path("/assets/env/studio").unwrap();
 
         // Add native TOML assets (no .meta generated) referencing external assets by UID ONLY.
@@ -339,10 +364,14 @@ mod tests {
                     scale: [1.0; 3],
                     visible: true,
                     mesh_renderer: Some(MeshRendererToml {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
+                        material_overrides: vec![
+                            falx_runtime::fileloader::cooked::MaterialOverride {
+                                slot: model.slots[0].id.clone(),
+                                lod: None,
+                                material: mat_uid,
+                            },
+                        ],
                         mesh: hero_body_uid,
-                        materials: vec![Some(mat_uid)],
                         cast_shadow: true,
                         receive_shadow: true,
                         lightmap: None,

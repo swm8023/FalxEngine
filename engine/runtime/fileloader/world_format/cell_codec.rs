@@ -3,10 +3,13 @@
 use super::*;
 use crate::{
     fileloader::{
-        cooked::{MaterialOverride, decompress_fcook_if_zstd},
+        cooked::{MAX_COOKED_ENTRY, MaterialOverride, decompress_fcook_if_zstd},
         ecs_asset::{Document, FalxComponent},
     },
-    foundation::binary::{hex_encode, sha256},
+    foundation::{
+        Error,
+        binary::{Reader, Writer, hex_encode, sha256},
+    },
     scene::{
         components::{EditorOnly, LodSpec, MeshDefinition, MeshLodDefaults, MeshRendererSpec},
         streaming::lod_cut::rules::LodRule,
@@ -106,11 +109,16 @@ impl ResolvedInput {
         } else {
             (!defaults.thresholds.is_empty()).then(|| RuleTableEntry::from_defaults(defaults))
         };
-        ensure(
-            renderer.mesh == model.definition.uid,
-            "model identity mismatch",
-        )?;
-        let range = instance.map(|l| l.lod_range).or(defaults.lod_range);
+        model
+            .definition
+            .validate_renderer("Cell input", 0, renderer)?;
+        if let Some(lod) = instance {
+            lod.validate()?;
+        }
+        let range = instance
+            .map(|l| l.effective_range(defaults.lod_range))
+            .or(defaults.lod_range);
+        let multiplier = multiplier * instance.map_or(1., |l| l.distance_scale);
         Ok(Self {
             model: Some(model),
             rule,
@@ -487,7 +495,7 @@ impl DecodedCell {
             deps.extend(row.all_package_dependencies());
         }
         // Logical identity travels inside the Cell. Only the geometry UIDs
-        // below denote payloads, even if legacy files used the same UID.
+        // below denote payloads, including single-tier geometry with the same UID.
         for model in &self.models {
             deps.remove(&model.definition.uid);
         }
@@ -543,8 +551,13 @@ impl DecodedCell {
             members.len() == self.instances.len(),
             "incomplete Cell batches",
         )?;
+        let mut model_uids = HashSet::new();
         for model in &self.models {
             ensure(!model.version.is_empty(), "missing model version")?;
+            ensure(
+                model_uids.insert(model.definition.uid),
+                "duplicate logical Mesh in Cell",
+            )?;
             model.definition.validate(&self.cell.name, 0)?;
             if !model.definition.lod.thresholds.is_empty() {
                 RuleTableEntry::from_defaults(&model.definition.lod).compile()?;
@@ -553,44 +566,110 @@ impl DecodedCell {
         for rule in &self.rules {
             rule.compile()?;
         }
+        let mut used_models = vec![false; self.models.len()];
+        let mut used_rules = vec![false; self.rules.len()];
+        let mut used_lists = vec![false; self.overrides.len()];
         for (row, refs) in self.cell.entities.iter().zip(&self.instances) {
-            let model = refs.model.map(|i| lookup(&self.models, i)).transpose()?;
-            let rule = refs.rule.map(|i| lookup(&self.rules, i)).transpose()?;
-            let renderer = row.read::<MeshRendererSpec>()?;
-            ensure(
-                model.map(|m| m.definition.uid)
-                    == renderer.as_ref().map(|m| m.mesh).filter(|u| !u.is_nil()),
-                &format!("entity {} missing/mismatched model", row.id),
-            )?;
-            ensure(
-                refs.range.is_none_or(|r| r.is_finite() && r > 0.)
-                    && refs.multiplier.is_finite()
-                    && refs.multiplier > 0.,
-                "invalid effective range or multiplier",
-            )?;
-            if let Some(lod) = row.read::<LodSpec>()? {
-                ensure(
-                    refs.range.is_some() && (lod.levels.is_empty() || rule.is_some()),
-                    "missing effective LOD input",
-                )?;
-            }
-            if let (Some(model), Some(mut spec)) = (model, renderer) {
-                let definition = &model.definition;
-                ensure(
-                    rule.map_or(1, |r| r.thresholds.len()) == definition.levels.len(),
-                    "LOD count mismatch",
-                )?;
-                spec.material_overrides = refs
-                    .overrides
-                    .map(|index| lookup(&self.overrides, index).cloned())
-                    .transpose()?
-                    .unwrap_or_default();
-                definition.validate_renderer(&self.cell.name, row.id, &spec)?;
-            } else {
-                ensure(refs.overrides.is_none(), "material override without model")?;
+            self.validate_instance(row, refs)?;
+            for (idx, used) in [
+                (refs.model, &mut used_models),
+                (refs.rule, &mut used_rules),
+                (refs.overrides, &mut used_lists),
+            ] {
+                if let Some(i) = idx {
+                    used[i as usize] = true;
+                }
             }
         }
-        Ok(())
+        ensure(
+            used_models
+                .into_iter()
+                .chain(used_rules)
+                .chain(used_lists)
+                .all(|v| v),
+            "unreferenced Cell table entry",
+        )
+    }
+
+    /// Validate the selected table rows against the source projection before installation.
+    /// In particular, never silently replace an instance assignment with a different list.
+    pub(crate) fn validate_instance(
+        &self,
+        row: &Record,
+        refs: &LocalIndices,
+    ) -> Result<(Option<MeshRendererSpec>, Option<LodSpec>)> {
+        row.validate_model_fields()?;
+        let model = refs
+            .model
+            .map(|i| lookup(&self.models, i))
+            .transpose()?
+            .map(|m| &m.definition);
+        let rule = refs.rule.map(|i| lookup(&self.rules, i)).transpose()?;
+        let overrides = refs
+            .overrides
+            .map(|i| lookup(&self.overrides, i))
+            .transpose()?;
+        let renderer = row.read::<MeshRendererSpec>()?;
+        let lod = row.read::<LodSpec>()?;
+        if model.map(|m| m.uid) != renderer.as_ref().map(|m| m.mesh).filter(|u| !u.is_nil()) {
+            return Err(Error(format!("entity {} missing/mismatched model", row.id)));
+        }
+        let defaults = model.map(|m| &m.lod);
+        let range = lod
+            .as_ref()
+            .map(|l| l.effective_range(defaults.and_then(|d| d.lod_range)))
+            .or_else(|| defaults.and_then(|d| d.lod_range));
+        ensure(
+            refs.range == range
+                && refs.range.is_none_or(|r| r.is_finite() && r > 0.)
+                && refs.multiplier.is_finite()
+                && refs.multiplier > 0.,
+            "invalid effective range or multiplier",
+        )?;
+        let matches = if let Some(l) = lod.as_ref().filter(|l| !l.levels.is_empty()) {
+            rule.is_some_and(|r| {
+                r.metric == l.metric
+                    && r.entry == l.entry_lod
+                    && r.hysteresis == l.hysteresis_ratio
+                    && r.preload == l.preload_margin_ratio
+                    && r.thresholds
+                        .iter()
+                        .copied()
+                        .eq(l.levels.iter().map(|t| t.threshold))
+            })
+        } else if let Some(d) = defaults.filter(|d| !d.thresholds.is_empty()) {
+            rule.is_some_and(|r| {
+                r.metric == d.metric
+                    && r.entry == d.entry_lod
+                    && r.hysteresis == d.hysteresis_ratio
+                    && r.preload == d.preload_margin_ratio
+                    && r.thresholds == d.thresholds
+            })
+        } else {
+            rule.is_none()
+        };
+        ensure(matches, "mismatched Cell LOD rule")?;
+        if let (Some(definition), Some(spec)) = (model, renderer.as_ref()) {
+            ensure(
+                rule.map_or(1, |r| r.thresholds.len()) == definition.levels.len(),
+                "LOD count mismatch",
+            )?;
+            ensure(
+                overrides
+                    == (!spec.material_overrides.is_empty()).then_some(&spec.material_overrides),
+                "mismatched Cell material overrides",
+            )?;
+            definition.validate_renderer(&self.cell.name, row.id, spec)?;
+        } else {
+            ensure(
+                overrides.is_none()
+                    && renderer
+                        .as_ref()
+                        .is_none_or(|r| r.material_overrides.is_empty()),
+                "material override without model",
+            )?;
+        }
+        Ok((renderer, lod))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -651,6 +730,7 @@ impl DecodedCell {
         let owner = AssetUid(r.fixed()?);
         let uid = AssetUid(r.fixed()?);
         let mut cell = CellAsset {
+            models: Default::default(),
             cell_id: CellId(r.u32()?),
             name: r.string(bytes.len())?,
             local_offset: read(&mut r)?,

@@ -178,8 +178,7 @@ pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
                 continue;
             }
             let result = match call.name.as_str() {
-                "open"
-                | "library"
+                "library"
                 | "patch_shader"
                 | "preview"
                 | "editor_sync_backend"
@@ -258,14 +257,13 @@ fn execute(call: Call, stream: &mut Streaming) -> Result<Vec<u8>, String> {
             ));
         }
         "attached" => return Ok(packet(json!(stream.opened), &[])),
-        // Map startup bypasses the legacy source-document "open". Start the
-        // session clock only once the persistent Cell has mounted.
+        // Start the session clock only once the persistent Cell has mounted.
         "editor_map_reply" => {
             let value = commands::dispatch(&name, &args, input)?;
             stream.opened |= rt::with(|s| s.status == 2);
             value
         }
-        "editor_open_bootstrap" | "editor_apply_cooked_asset" | "editor_cache_texture_variant" => {
+        "editor_apply_cooked_asset" | "editor_cache_texture_variant" => {
             return Err("请更新桌面编辑器工作台".into());
         }
         _ => commands::dispatch(&name, &args, input)?,

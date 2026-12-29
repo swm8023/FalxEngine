@@ -63,7 +63,7 @@ type RuleResult<T> = Result<T, &'static str>;
 impl LodRule {
     pub fn from_lod(lod: &Lod) -> RuleResult<Self> {
         lod.validate().map_err(|_| "invalid Lod")?;
-        let single = [lod.lod_range];
+        let single = [lod.effective_range(None)];
         let thresholds: SmallVec<[f32; 4]> = lod.levels.iter().map(|l| l.threshold).collect();
         Self::new(
             lod.metric,
@@ -573,15 +573,8 @@ impl LodRuleTable {
 pub fn apply_lod_rules(
     mut table: ResMut<LodRuleTable>,
     mut removed: RemovedComponents<LodCutNode>,
-    mut retired_models: RemovedComponents<CompactMeshRenderer>,
-    orphaned: Query<
-        (),
-        (
-            With<LodCutNode>,
-            Without<MeshRenderer>,
-            Without<CompactMeshRenderer>,
-        ),
-    >,
+    mut retired_models: RemovedComponents<MeshRenderer>,
+    orphaned: Query<(), (With<LodCutNode>, Without<MeshRenderer>)>,
     mut commands: Commands,
     mut nodes: Consumers,
 ) {
@@ -638,17 +631,12 @@ mod tests {
         );
     }
 
-    fn tower(offset: u8) -> Lod {
+    fn tower(_offset: u8) -> Lod {
         Lod {
-            lod_range: 300.,
+            lod_range: Some(300.),
             levels: [30., 80., 160., 300.]
                 .into_iter()
-                .enumerate()
-                .map(|(i, threshold)| crate::scene::components::LodLevelSpec {
-                    mesh: AssetUid([offset + i as u8; 16]),
-                    materials: vec![],
-                    threshold,
-                })
+                .map(|threshold| crate::scene::components::LodLevelSpec { threshold })
                 .collect(),
             ..Default::default()
         }
@@ -668,16 +656,12 @@ mod tests {
                 active_lod: None,
                 reported_ready_as_child: false,
                 reported_ready_as_proxy: false,
-                max_range: lod.lod_range,
+                max_range: lod.effective_range(None),
                 leased_lods: SmallVec::new(),
                 tiers: lod
                     .levels
                     .iter()
                     .map(|l| LodTierRef {
-                        mesh: l.mesh,
-                        materials: Box::default(),
-                        use_renderer_mesh: false,
-                        use_renderer_materials: false,
                         enter_threshold: l.threshold,
                         exit_threshold: l.threshold * 1.1,
                         preload_margin: 0.,

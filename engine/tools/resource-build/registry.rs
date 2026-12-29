@@ -37,11 +37,28 @@ pub struct AssetRecord {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AssetRegistry {
+    /// Authoring-only data, separate from the downloadable geometry namespace.
+    #[serde(skip)]
+    pub models: BTreeMap<AssetUid, falx_runtime::scene::components::MeshDefinition>,
+    #[serde(skip)]
+    pub model_hashes: BTreeMap<AssetUid, String>,
     pub records: BTreeMap<AssetUid, AssetRecord>,
     pub path_to_uid: BTreeMap<String, AssetUid>,
 }
 
 impl AssetRegistry {
+    pub fn model(&self, uid: AssetUid) -> Option<&falx_runtime::scene::components::MeshDefinition> {
+        self.models.get(&uid)
+    }
+
+    pub fn add_model(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
+        let model = crate::mesh_source::parse_model(path, bytes)?;
+        self.model_hashes
+            .insert(model.uid, hex_encode(&sha256(bytes)));
+        self.models.insert(model.uid, model);
+        Ok(())
+    }
+
     pub fn insert(&mut self, record: AssetRecord) -> Result<()> {
         if let Some(existing) = self.path_to_uid.get(record.package_path.as_str()) {
             ensure(
@@ -240,6 +257,10 @@ pub fn scan_workspace(
             continue;
         }
         let source_bytes = &files[&rel_path];
+        if lower.ends_with(".mesh.toml") {
+            registry.add_model(&rel_path, source_bytes)?;
+            continue;
+        }
         let source_hash = hex_encode(&sha256(source_bytes)[..16]);
 
         if lower.ends_with(".scene.toml") {
@@ -531,6 +552,10 @@ pub fn scan_store_with_options(
         if lower.ends_with(".wesl") || lower.ends_with(".bin") {
             continue;
         }
+        if lower.ends_with(".mesh.toml") {
+            registry.add_model(&rel_path, &store.read_file(&rel_path)?)?;
+            continue;
+        }
         let source_hash = store.file_hash_prefix(&rel_path)?;
 
         if lower.ends_with(".scene.toml") {
@@ -816,6 +841,12 @@ pub fn find_referencers_in_store(
                 .ok()
                 .and_then(|b| crate::project::ProjectManifest::parse(&b).ok())
                 .is_some_and(|m| m.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(".mesh.toml") {
+            store.read_file(&path).is_ok_and(|data| {
+                crate::mesh_source::parse_model(&path, &data).is_ok_and(|model| {
+                    crate::mesh_source::references(&model).any(|id| id == target_uid)
+                })
+            })
         } else if lower.ends_with(".scene.toml") {
             store
                 .read_file(&path)
@@ -865,6 +896,10 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
         let matched = if path == "project.toml" {
             crate::project::ProjectManifest::parse(bytes)
                 .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(".mesh.toml") {
+            crate::mesh_source::parse_model(path, bytes).is_ok_and(|model| {
+                crate::mesh_source::references(&model).any(|id| id == target_uid)
+            })
         } else if lower.ends_with(".scene.toml") {
             SceneToml::parse(path, bytes).is_ok_and(|s| s.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".ui.toml") {

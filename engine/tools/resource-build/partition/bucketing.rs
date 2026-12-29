@@ -72,7 +72,7 @@ fn compute_unit_aabb_and_range(
         let effective = input.and_then(|v| v.range);
         lod_range = lod_range.max(effective.unwrap_or_default());
         if let Some(lod) = rec.read::<LodSpec>()? {
-            lod_range = lod_range.max(effective.unwrap_or(lod.lod_range));
+            lod_range = lod_range.max(effective.unwrap_or_else(|| lod.effective_range(None)));
             if let Some((c, r)) = lod.bounds_override {
                 for i in 0..3 {
                     aabb_min[i] = aabb_min[i].min(c[i] - r);
@@ -326,6 +326,7 @@ pub(super) fn bucket_resolved(
         &format!("{}:cell0", world_uid.to_canonical()),
     );
     let persistent_cell = CellAsset {
+        models: Default::default(),
         cell_id: CellId::PERSISTENT,
         name: format!("{world_name}_persistent"),
         local_offset: Transform::default(),
@@ -379,6 +380,7 @@ pub(super) fn bucket_resolved(
         );
         let cell_id = stable_id(cell_uid);
         let cell = CellAsset {
+            models: Default::default(),
             cell_id,
             name: label.clone(),
             local_offset: Transform::default(),
@@ -423,6 +425,7 @@ pub(super) fn bucket_resolved(
         );
         let cell_id = stable_id(cell_uid);
         let cell = CellAsset {
+            models: Default::default(),
             cell_id,
             name: label.clone(),
             local_offset: Transform::default(),

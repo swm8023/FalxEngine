@@ -174,39 +174,28 @@ impl GameplayContext<'_> {
     ) {
         // A position names a draw range of the authored base mesh, even if
         // only a coarser tier is resident or its ranges are reordered.
-        if let Some(renderer) = self
+        let Some(renderer) = self.world.ecs.get::<MeshRenderer>(entity) else {
+            return;
+        };
+        let Some(table) = self
             .world
             .ecs
-            .get::<crate::scene::CompactMeshRenderer>(entity)
-        {
-            let slot = self
-                .world
-                .ecs
-                .get_resource::<crate::scene::MeshDescriptors>()
-                .and_then(|table| table.get(renderer.handle()))
-                .and_then(|model| model.levels.first())
-                .and_then(|level| level.ranges.get(slot))
-                .cloned();
-            if let Some(name) = slot {
-                self.set_entity_slot_material(entity, &name, None, Some(material));
-            }
+            .get_resource::<crate::scene::MeshDescriptors>()
+        else {
             return;
-        }
-        // Preserve the positional API for legacy assets. Once a logical slot is
-        // known, the override follows it across reordering and future LODs.
-        if let Some(mr) = self.world.ecs.get::<MeshRenderer>(entity)
-            && let Some((_, mesh)) = self.assets.get_mesh(mr.mesh)
-            && let Some(sub) = mesh.submeshes.get(slot)
-            && !sub.slot_id.is_empty()
-        {
-            self.set_entity_slot_material(entity, &sub.slot_id, None, Some(material));
+        };
+        let Some(model) = table.get(renderer.handle()) else {
             return;
-        }
-        if let Some(mut mr) = self.world.ecs.get_mut::<MeshRenderer>(entity) {
-            if mr.materials.len() <= slot {
-                mr.materials.resize(slot + 1, None);
-            }
-            mr.materials[slot] = Some(material);
+        };
+        let Some(level) = model.levels.first() else {
+            return;
+        };
+        let name = level.ranges.get(slot).cloned().or_else(|| {
+            let (_, geometry) = self.assets.get_mesh_by_uid(level.geometry)?;
+            Some(geometry.submeshes.get(slot)?.slot_id.clone())
+        });
+        if let Some(name) = name {
+            self.set_entity_slot_material(entity, &name, None, Some(material));
         }
     }
 

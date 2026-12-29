@@ -34,7 +34,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // v11: FLXSHD02 v4 enum keyword reflection, converged StandardLit keywords, and 3-bit Stencil Deferred.
 // v12: mesh material-slot tables and per-LOD assignments.
 // v13: versioned map directory, hierarchy, and local Cell tables.
-pub const COOKER_VERSION: u32 = 13;
+// v14: strict logical model sources, unified versioned Map + Cell output.
+pub const COOKER_VERSION: u32 = 14;
 pub mod map;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
@@ -208,6 +209,55 @@ fn inferred_slot(source: Option<AssetUid>, single_part: bool) -> String {
     }
 }
 
+/// Both import and Cook must agree on slot identity, variant, and material.
+pub(crate) fn imported_geometry(
+    mesh_entry: &crate::import_gltf::ImportedGltfMesh,
+    model_meta: &crate::meta::ModelMeta,
+) -> falx_runtime::fileloader::cooked::GeometryInfo {
+    let mut info = mesh_entry.mesh.geometry_info();
+    let single_part = info.ranges.len() == 1;
+    for (slot_idx, submesh) in info.ranges.iter_mut().enumerate() {
+        if submesh.id.is_empty() {
+            // Identify the original material, never the selected variant,
+            // an extracted replacement, the mesh name or a geometry index.
+            let source = mesh_entry.material_slots[slot_idx]
+                .and_then(|i| {
+                    model_meta
+                        .sub_assets
+                        .iter()
+                        .find(|s| s.kind == ResourceKind::Material && s.source_index == i as u32)
+                })
+                .map(|s| s.uid);
+            submesh.id = inferred_slot(source, single_part);
+        }
+        let slot_key = format!("{}:{}", mesh_entry.name, slot_idx);
+        let logical_key = (!submesh.id.is_empty()).then(|| format!("slot:{}", submesh.id));
+        if let Some(&overridden) = logical_key
+            .as_ref()
+            .and_then(|key| model_meta.material_overrides.get(key))
+            .or_else(|| model_meta.material_overrides.get(&slot_key))
+            .or_else(|| model_meta.material_overrides.get(&submesh.display_name))
+        {
+            submesh.default_material = Some(overridden);
+        } else if let Some(mat_idx) = model_meta
+            .active_variant
+            .and_then(|id| mesh_entry.variants.get(slot_idx)?.get(&id))
+            .or_else(|| mesh_entry.material_slots.get(slot_idx)?.as_ref())
+        {
+            if let Some(mat_sub) = model_meta
+                .sub_assets
+                .iter()
+                .find(|s| s.kind == ResourceKind::Material && s.source_index == *mat_idx as u32)
+            {
+                submesh.default_material = Some(mat_sub.extracted_to.unwrap_or(mat_sub.uid));
+            }
+        } else {
+            submesh.default_material = Some(builtin_uids::default_material());
+        }
+    }
+    info
+}
+
 fn cook_record_with_bytes<T: AsRef<[u8]>>(
     record: &AssetRecord,
     src_bytes: &[u8],
@@ -318,46 +368,10 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
                         ))
                     })?;
                     let mut mesh = mesh_entry.mesh.clone();
-                    let single_part = mesh.submeshes.len() == 1;
-                    for (slot_idx, submesh) in mesh.submeshes.iter_mut().enumerate() {
-                        if submesh.slot_id.is_empty() {
-                            // Identify the original material, never the selected variant,
-                            // an extracted replacement, the mesh name or a geometry index.
-                            let source = mesh_entry.material_slots[slot_idx]
-                                .and_then(|i| {
-                                    model_meta.sub_assets.iter().find(|s| {
-                                        s.kind == ResourceKind::Material
-                                            && s.source_index == i as u32
-                                    })
-                                })
-                                .map(|s| s.uid);
-                            submesh.slot_id = inferred_slot(source, single_part);
-                        }
-                        let slot_key = format!("{}:{}", mesh_entry.name, slot_idx);
-                        let logical_key = (!submesh.slot_id.is_empty())
-                            .then(|| format!("slot:{}", submesh.slot_id));
-                        if let Some(&overridden) = logical_key
-                            .as_ref()
-                            .and_then(|key| model_meta.material_overrides.get(key))
-                            .or_else(|| model_meta.material_overrides.get(&slot_key))
-                            .or_else(|| model_meta.material_overrides.get(&submesh.name))
-                        {
-                            submesh.default_material = Some(overridden);
-                        } else if let Some(mat_idx) = model_meta
-                            .active_variant
-                            .and_then(|id| mesh_entry.variants.get(slot_idx)?.get(&id))
-                            .or_else(|| mesh_entry.material_slots.get(slot_idx)?.as_ref())
-                        {
-                            if let Some(mat_sub) = model_meta.sub_assets.iter().find(|s| {
-                                s.kind == ResourceKind::Material
-                                    && s.source_index == *mat_idx as u32
-                            }) {
-                                submesh.default_material =
-                                    Some(mat_sub.extracted_to.unwrap_or(mat_sub.uid));
-                            }
-                        } else {
-                            submesh.default_material = Some(builtin_uids::default_material());
-                        }
+                    let info = imported_geometry(mesh_entry, &model_meta);
+                    for (submesh, slot) in mesh.submeshes.iter_mut().zip(info.ranges) {
+                        submesh.slot_id = slot.id;
+                        submesh.default_material = slot.default_material;
                     }
                     Ok(CookedAsset::Mesh(mesh))
                 }
@@ -514,63 +528,66 @@ impl<'a> DiskCooker<'a> {
         roots: &[AssetUid],
         platform: CookPlatform,
     ) -> Result<BTreeMap<AssetUid, CookedAsset>> {
-        let mut cooked_map = BTreeMap::new();
-        let mut queue: Vec<AssetUid> = roots.to_vec();
-        let mut visited = BTreeSet::new();
-        while let Some(uid) = queue.pop() {
-            if !visited.insert(uid) {
-                continue;
-            }
-            if self
-                .registry
+        let registry = self.registry;
+        cook_project(roots, platform, registry, |uid| {
+            let mut cooked = self.cook_uid(uid, platform)?;
+            resolve_bindings(&mut cooked, registry, &|path| self.store.read_file(path))?;
+            Ok(cooked)
+        })
+    }
+}
+
+/// Logical model UIDs in a scene are not payloads. Traverse the exact resources
+/// encoded in the Cell, even for a map containing only the resident Cell.
+fn cook_project(
+    roots: &[AssetUid],
+    platform: CookPlatform,
+    registry: &AssetRegistry,
+    mut load: impl FnMut(AssetUid) -> Result<CookedAsset>,
+) -> Result<BTreeMap<AssetUid, CookedAsset>> {
+    let mut output = BTreeMap::new();
+    let mut queue = roots.to_vec();
+    let mut visited = BTreeSet::new();
+    while let Some(uid) = queue.pop() {
+        if !visited.insert(uid)
+            || registry
                 .get(uid)
                 .is_some_and(|r| r.kind == ResourceKind::ShaderLibrary)
-            {
-                continue;
-            }
-            let mut cooked = self.cook_uid(uid, platform)?;
-            resolve_bindings(&mut cooked, self.registry, &|path| {
-                self.store.read_file(path)
-            })?;
-            for dep in cooked.dependencies() {
-                if !visited.contains(&dep) {
-                    queue.push(dep);
-                }
-            }
-            // Partition the exact resolved scene snapshot used for this package.
-            // Other scenes join the export queue via dependencies, never during partition.
-            if let CookedAsset::Scene(scene) = &cooked
-                && let Some(part) =
-                    crate::partition::partition_scene_asset(uid, scene, self.registry)?
-            {
-                let mut persist = |asset_uid: AssetUid, mut asset: CookedAsset| -> Result<()> {
-                    resolve_bindings(&mut asset, self.registry, &|path| {
-                        self.store.read_file(path)
-                    })?;
-                    let encoded = encode_fcook_storage(&asset)?;
-                    let rel = cooked_cache_rel_path(platform, asset_uid);
-                    let _ = self.store.write_file_atomic(&rel, &encoded);
-                    for dep in asset.dependencies() {
-                        if !visited.contains(&dep) {
-                            queue.push(dep);
-                        }
-                    }
-                    visited.insert(asset_uid);
-                    cooked_map.insert(asset_uid, asset);
-                    Ok(())
-                };
-                let persistent_uid = part.manifest.persistent_cell;
-                persist(part.manifest_uid, CookedAsset::WorldManifest(part.manifest))?;
-                persist(persistent_uid, CookedAsset::Cell(part.persistent_cell))?;
-                for (cell_uid, cell) in part.cells {
-                    persist(cell_uid, CookedAsset::Cell(cell))?;
-                }
-            }
-            cooked_map.insert(uid, cooked);
+        {
+            continue;
         }
-        validate_dual_state_lightmaps(&cooked_map)?;
-        Ok(cooked_map)
+        let asset = load(uid)?;
+        if let CookedAsset::Scene(scene) = &asset {
+            let map = map::release_map(uid, scene, registry, platform, &mut load)?;
+            queue.extend(map.dependencies);
+            for (id, bytes) in map.cells {
+                let cell = map.entry.decode_cell(id, &bytes)?;
+                if registry.get(id).is_some()
+                    || output
+                        .insert(
+                            id,
+                            CookedAsset::MapCell(cell.into(), map.entry.hashes[&id].clone()),
+                        )
+                        .is_some()
+                {
+                    return Err(Error(format!("Cell UID collision {id}")));
+                }
+            }
+            let entry = crate::partition::world_manifest_uid_for_scene(uid);
+            if registry.get(entry).is_some()
+                || output
+                    .insert(entry, CookedAsset::Map(map.entry.into()))
+                    .is_some()
+            {
+                return Err(Error(format!("map entry UID collision {entry}")));
+            }
+        } else {
+            queue.extend(asset.dependencies());
+        }
+        output.insert(uid, asset);
     }
+    validate_dual_state_lightmaps(&output)?;
+    Ok(output)
 }
 
 /// Validate the final platform texture, including cache hits and partitioned scenes.
@@ -583,6 +600,7 @@ fn validate_dual_state_lightmaps(assets: &BTreeMap<AssetUid, CookedAsset>) -> Re
         let rows = match asset {
             CookedAsset::Scene(scene) => &scene.entities,
             CookedAsset::Cell(cell) => &cell.entities,
+            CookedAsset::MapCell(cell, _) => &cell.cell.entities,
             _ => continue,
         };
         for row in rows {
@@ -752,66 +770,17 @@ impl<'a> LazyCooker<'a> {
         roots: &[AssetUid],
         platform: CookPlatform,
     ) -> Result<BTreeMap<AssetUid, CookedAsset>> {
-        let mut cooked_map = BTreeMap::new();
-        let mut queue: Vec<AssetUid> = roots.to_vec();
-        let mut visited = BTreeSet::new();
-        while let Some(uid) = queue.pop() {
-            if !visited.insert(uid) {
-                continue;
-            }
-            if self
-                .registry
-                .get(uid)
-                .is_some_and(|r| r.kind == ResourceKind::ShaderLibrary)
-            {
-                continue;
-            }
+        let registry = self.registry;
+        cook_project(roots, platform, registry, |uid| {
             let mut cooked = self.cook_uid(uid, platform)?;
-            resolve_bindings(&mut cooked, self.registry, &|path| {
+            resolve_bindings(&mut cooked, registry, &|path| {
                 self.files
                     .get(path)
                     .cloned()
                     .ok_or_else(|| Error(format!("missing behavior {path}")))
             })?;
-            for dep in cooked.dependencies() {
-                if !visited.contains(&dep) {
-                    queue.push(dep);
-                }
-            }
-            if let CookedAsset::Scene(scene) = &cooked
-                && let Some(part) =
-                    crate::partition::partition_scene_asset(uid, scene, self.registry)?
-            {
-                let mut persist = |asset_uid: AssetUid, mut asset: CookedAsset| -> Result<()> {
-                    resolve_bindings(&mut asset, self.registry, &|path| {
-                        self.files
-                            .get(path)
-                            .cloned()
-                            .ok_or_else(|| Error(format!("missing behavior {path}")))
-                    })?;
-                    let encoded = encode_fcook_storage(&asset)?;
-                    let rel = cooked_cache_rel_path(platform, asset_uid);
-                    self.files.insert(rel, encoded);
-                    for dep in asset.dependencies() {
-                        if !visited.contains(&dep) {
-                            queue.push(dep);
-                        }
-                    }
-                    visited.insert(asset_uid);
-                    cooked_map.insert(asset_uid, asset);
-                    Ok(())
-                };
-                let persistent_uid = part.manifest.persistent_cell;
-                persist(part.manifest_uid, CookedAsset::WorldManifest(part.manifest))?;
-                persist(persistent_uid, CookedAsset::Cell(part.persistent_cell))?;
-                for (cell_uid, cell) in part.cells {
-                    persist(cell_uid, CookedAsset::Cell(cell))?;
-                }
-            }
-            cooked_map.insert(uid, cooked);
-        }
-        validate_dual_state_lightmaps(&cooked_map)?;
-        Ok(cooked_map)
+            Ok(cooked)
+        })
     }
 
     fn cook_uncached(&self, record: &AssetRecord, platform: CookPlatform) -> Result<CookedAsset> {
@@ -877,10 +846,16 @@ pub fn resolve_bindings(
                 };
                 for uid in values {
                     let target = AssetUid::parse(uid)?;
-                    if !registry
-                        .get(target)
-                        .is_some_and(|r| format!("{:?}", r.kind) == expected)
-                    {
+                    // A renderer references its logical model. A multi-LOD
+                    // model does not need a same-UID geometry asset.
+                    let valid = if key == "falx.mesh_renderer" && *name == "mesh" {
+                        registry.model(target).is_some()
+                    } else {
+                        registry
+                            .get(target)
+                            .is_some_and(|r| format!("{:?}", r.kind) == expected)
+                    };
+                    if !valid {
                         return Err(Error(format!(
                             "entity {} {key}.{name}: expected {expected} asset {target}",
                             row.id
@@ -1063,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_mesh_ranges_stay_positional_while_known_slots_share_overrides() {
+    fn anonymous_mesh_ranges_keep_defaults_while_known_slots_share_overrides() {
         use falx_runtime::fileloader::cooked::{MaterialOverride, MeshAsset};
         let body = AssetUid::deterministic("material", "body");
         let visor = AssetUid::deterministic("material", "visor");
@@ -1078,6 +1053,8 @@ mod tests {
                 sub
             })
             .collect();
+        mesh.submeshes[0].default_material = Some(body);
+        mesh.submeshes[1].default_material = Some(visor);
         let decoded = MeshAsset::decode(&mesh.encode().unwrap()).unwrap();
         assert!(decoded.submeshes[..2].iter().all(|s| s.slot_id.is_empty()));
         assert_eq!(inferred_slot(None, true), "main");
@@ -1087,7 +1064,7 @@ mod tests {
             lod: None,
         });
         assert_eq!(
-            decoded.resolved_materials(&[Some(body), Some(visor)], &changes, &[], 0),
+            decoded.resolved_materials(&changes, &[], 0),
             vec![Some(body), Some(visor), Some(paint), Some(paint)]
         );
         assert_ne!(imported_rule_hash(ResourceKind::Mesh, "v".into()), "v");
@@ -1125,7 +1102,7 @@ mod tests {
             let flag = if dual { ", dual_state=true" } else { "" };
             let src = format!(r#"
 format="falx.ecs"
-version=1
+version=2
 kind="scene"
 name="Room"
 uid="{scene_uid}"
@@ -1147,6 +1124,13 @@ id=1
                 ("assets/room_lightmap.png".into(), make_png(width, 2, [80, 60, 40, 130])),
                 ("assets/room_lightmap.png.meta".into(), meta.clone()),
             ]);
+            let model =
+                crate::mesh_source::geometry_model(mesh, &builtin_plane_mesh().geometry_info())
+                    .unwrap();
+            files.insert(
+                crate::mesh_source::model_path(mesh),
+                crate::mesh_source::encode_model(&model).unwrap(),
+            );
             let store = MemoryWorkspaceStore::from_files(files.clone());
             let (reg, _) = scan_workspace(&mut files).unwrap();
             let (disk_reg, _) = scan_store(&store).unwrap();

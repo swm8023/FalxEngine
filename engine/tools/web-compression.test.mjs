@@ -26,7 +26,7 @@ test("project bootstrap negotiates compression and keeps external edits and resc
     const info = JSON.parse(plain);
     for (const key of ["files", "registry", "file_hashes"]) assert.ok(!(key in info));
     const rootDoc = async accept => {
-      const res = await fetch(server.base + "/api/project/document?root=1&uid=" + info.editor_startup_scene, {
+      const res = await fetch(server.base + "/api/project/document?root=1", {
         headers: { "Accept-Encoding": accept },
       });
       assert.equal(res.status, 200);
@@ -37,7 +37,7 @@ test("project bootstrap negotiates compression and keeps external edits and resc
     const { files } = await rootDoc("br");
     assert.ok(files["project.toml"]);
     assert.ok(!files["assets/textures/stone_albedo.png"]);
-    assert.ok(!Object.keys(files).some(p => p.endsWith(".rs") || p.endsWith(".ui.toml")));
+    assert.ok(!Object.keys(files).some(p => /\.(?:rs|ui\.toml|scene\.toml|mesh\.toml)$/.test(p)));
     const check = async (accept, expected, rescan) => {
       const res = await request(accept, rescan);
       assert.equal(res.status, 200);
@@ -208,11 +208,11 @@ for (const [example, scene, id, translation, scale] of [
   });
 }
 
-// This test consumes only an isolated copy. Never launch a server on an external project.
+// A read-only server keeps its Map cache in memory, isolated from the local project's .falx.
 test("local four-map project publishes independent Play versions on each target", {
-  skip: !process.env.FALX_CITY_STARFALL,
+  skip: process.env.FALX_CITY_STARFALL !== "1",
 }, async t => {
-  const project = join(verification, "starfall");
+  const project = join("examples", "starfall-front");
   const web = join(verification, "web");
   await mkdir(web, { recursive: true });
   const server = await start(buildCli(), [
@@ -228,7 +228,7 @@ test("local four-map project publishes independent Play versions on each target"
     assert.ok(!info.files && !info.registry && !index.files);
     const ids = new Map(Object.entries(index.scenes).map(([path, uid]) => [basename(path).split(".")[0], uid]));
     assert.equal(ids.get("front"), info.entry_scene);
-    const versions = new Set();
+    const versions = new Map();
     for (const platform of ["web", "pc", "android"]) {
       for (const name of ["front", "daybreak", "cinder", "eclipse", "front"]) {
         const start = performance.now();
@@ -238,11 +238,15 @@ test("local four-map project publishes independent Play versions on each target"
         const reply = await fetch(server.base + "/api/project/map", {
           method: "POST", body: JSON.stringify(body), headers: { Origin: server.base, "Content-Type": "application/json" },
         });
-        const payload = await reply.text();
-        assert.equal(reply.status, 200, name + " " + payload);
-        const receipt = JSON.parse(payload);
-        assert.equal(receipt.hit, versions.has(receipt.version));
-        versions.add(receipt.version);
+        const key = platform + "/" + name;
+        assert.equal(reply.status, 200, key);
+        const receipt = await reply.json();
+        assert.equal(receipt.hit, versions.has(key), key);
+        if (versions.has(key)) {
+          assert.equal(receipt.version, versions.get(key), key);
+          assert.equal(receipt.encoded, 0, key);
+        }
+        versions.set(key, receipt.version);
         const entry = await fetch(server.base + "/api/project/map/" + receipt.version + "/" + receipt.entry);
         assert.equal(entry.status, 200);
         assert.equal(entry.headers.get("cache-control"), "no-store");
@@ -252,7 +256,7 @@ test("local four-map project publishes independent Play versions on each target"
           "ms=" + (performance.now() - start).toFixed(2)].join(" "));
       }
     }
-    assert.equal(versions.size, 12);
+    assert.equal(new Set(versions.values()).size, 12);
     assert.equal((await get("bootstrap")).revision, index.revision);
   } finally {
     server.process.kill();

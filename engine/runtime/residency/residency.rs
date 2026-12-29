@@ -781,6 +781,18 @@ impl AssetLifecycleManager {
         self.changed_asset(uid, kind);
     }
 
+    /// A host can discard a map before replacing its World. Keep the old
+    /// owners' receipts valid, but never let a new lease reuse a missing file.
+    /// The next acquisition drives IO. Closing a session must not start a read.
+    pub(crate) fn retire_cached_payload(&mut self, uid: AssetUid, kind: ResourceKind) {
+        if self
+            .entry(uid, kind)
+            .is_some_and(|entry| !entry.builtin && entry.state.is_cpu_ready())
+        {
+            self.apply_evictions(&[(uid, kind)], self.current_frame);
+        }
+    }
+
     fn apply_evictions(&mut self, keys: &[(AssetUid, ResourceKind)], frame_id: u64) {
         for &key in keys {
             let entry = self.entries.get_mut(&key).expect("indexed residency");
@@ -798,7 +810,7 @@ impl AssetLifecycleManager {
                 entry.cpu_bytes = 0;
                 entry.gpu_bytes = 0;
                 entry.zero_ref_since_frame = None;
-                entry.required = false;
+                entry.required = entry.required_refs != 0;
                 entry.state = if had_gpu {
                     AssetResidencyState::Evicting {
                         retire_after_frame: frame_id.saturating_add(DEFAULT_GPU_RETIRE_FRAMES),

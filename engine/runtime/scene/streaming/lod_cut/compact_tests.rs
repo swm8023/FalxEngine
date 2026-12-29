@@ -12,13 +12,13 @@ use crate::{
     render::sync::{RenderStateDelta, extract_world_delta},
     residency::GpuResidencyEvent,
     scene::{
-        CompactMeshRenderer, MeshDescriptors,
+        Lod, MeshDescriptors, MeshRenderer,
         assets::fallback_plane_mesh,
         components::{
             MeshLodDefaults,
             mesh_definition::tests::{tower, uid},
         },
-        streaming::install_cell_models,
+        streaming::{install_cell_models, install_source_model},
     },
 };
 
@@ -30,7 +30,7 @@ fn slot(name: &str, lod: Option<u8>) -> MaterialOverride {
     }
 }
 
-fn install(world: &mut World, fixed: bool, scale: f32) -> Entity {
+fn decoded_fixture(fixed: bool, scale: f32) -> DecodedCell {
     let (mut definition, _) = tower();
     definition.uid = uid(if fixed { "fixed" } else { "tower" });
     if fixed {
@@ -107,10 +107,58 @@ fn install(world: &mut World, fixed: bool, scale: f32) -> Entity {
         hierarchy_uid: uid("hierarchy"),
         hashes: [(cell.uid, digest(&bytes))].into(),
     };
-    let cell = map.decode_cell(cell.uid, &bytes).unwrap();
+    map.decode_cell(cell.uid, &bytes).unwrap()
+}
+
+fn install(world: &mut World, fixed: bool, scale: f32) -> Entity {
+    let cell = decoded_fixture(fixed, scale);
     let entity = world.ecs.spawn_empty().id();
     install_cell_models(&mut world.ecs, "win", &cell, &[Some(entity)]).unwrap();
     entity
+}
+
+#[test]
+fn malformed_cell_rejected_before_installing_descriptors() {
+    fn reject(cell: DecodedCell) {
+        assert!(cell.encode().is_err());
+        let mut world = World::new(WorldId(99));
+        let entity = world.ecs.spawn_empty().id();
+        assert!(install_cell_models(&mut world.ecs, "win", &cell, &[Some(entity)]).is_err());
+        assert!(world.ecs.get::<MeshRenderer>(entity).is_none());
+        assert!(
+            world
+                .ecs
+                .get_resource::<MeshDescriptors>()
+                .is_none_or(|table| table.is_empty())
+        );
+    }
+    let mut cell = decoded_fixture(false, 1.);
+    assert!(!cell.resources.contains(&uid("tower")));
+    for name in ["G0", "G1", "G2", "G3", "paint"] {
+        assert!(cell.resources.contains(&uid(name)));
+    }
+    cell.instances[0].overrides = None;
+    reject(cell);
+    let mut cell = decoded_fixture(false, 1.);
+    cell.rules[0].thresholds[0] = 10.;
+    reject(cell);
+    let mut cell = decoded_fixture(false, 1.);
+    cell.models[0].definition.uid = uid("G0");
+    reject(cell);
+    for key in ["materials", "lod_meshes"] {
+        let mut cell = decoded_fixture(false, 1.);
+        Arc::make_mut(&mut cell.cell).entities[0]
+            .components
+            .get_mut(MeshRendererSpec::KEY)
+            .unwrap()[key] = serde_json::json!([uid("G0")]);
+        reject(cell);
+    }
+    let mut cell = decoded_fixture(false, 1.);
+    Arc::make_mut(&mut cell.cell).entities[0].components.insert(
+        "falx.lod".into(),
+        serde_json::json!({"levels":[{"threshold":30., "mesh":uid("G0")}]}),
+    );
+    reject(cell);
 }
 
 fn frame(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycleManager, d: f32) {
@@ -144,7 +192,6 @@ fn materials(store: &AssetStore) {
 }
 
 fn assert_bound(w: &World, e: Entity, mesh: &str, palette: &[&str]) {
-    assert!(w.ecs.get::<MeshRenderer>(e).is_none());
     let b = w.ecs.get::<MeshBinding>(e).unwrap().0.as_ref().unwrap();
     assert_eq!(b.mesh, uid(mesh));
     assert_eq!(
@@ -157,12 +204,45 @@ fn assert_bound(w: &World, e: Entity, mesh: &str, palette: &[&str]) {
 }
 
 #[test]
+fn source_model_inherits_default_range_and_releases_old_rules_on_edit() {
+    let (model, spec) = tower();
+    let mut w = World::new(WorldId(98));
+    let mut m = AssetLifecycleManager::default();
+    let store = AssetStore::default();
+    let entity = w.ecs.spawn_empty().id();
+    let mut lod = Lod {
+        distance_scale: 2.,
+        ..Default::default()
+    };
+    install_source_model(&mut w.ecs, entity, &model, spec.clone(), Some(&lod)).unwrap();
+    materials(&store);
+    upload(&store, &mut m, "G1", 2);
+    frame(&mut w, &store, &mut m, 120.);
+    let node = w.ecs.get::<LodCutNode>(entity).unwrap();
+    assert_eq!(node.max_range, 300.);
+    assert_eq!(node.active_lod, Some(1));
+    assert_bound(&w, entity, "G1", &["frost", "stone"]);
+    assert!(m.entry(model.uid, ResourceKind::Mesh).is_none());
+    lod.lod_range = Some(550.);
+    lod.distance_scale = 1.;
+    install_source_model(&mut w.ecs, entity, &model, spec.clone(), Some(&lod)).unwrap();
+    upload(&store, &mut m, "G2", 1);
+    frame(&mut w, &store, &mut m, 120.);
+    assert_eq!(w.ecs.get::<LodCutNode>(entity).unwrap().max_range, 550.);
+    assert_bound(&w, entity, "G2", &["stone"]);
+    w.ecs.despawn(entity);
+    frame(&mut w, &store, &mut m, 120.);
+    assert_eq!(m.stats().active_leases, 0);
+    assert!(w.ecs.resource::<MeshDescriptors>().is_empty());
+}
+
+#[test]
 fn fixed_draw_uses_only_committed_ranges_and_releases_on_remove() {
     let mut w = World::new(WorldId(21));
     let mut m = AssetLifecycleManager::default();
     let s = AssetStore::default();
     let e = install(&mut w, true, 1.);
-    let r = w.ecs.get::<CompactMeshRenderer>(e).unwrap();
+    let r = w.ecs.get::<MeshRenderer>(e).unwrap();
     assert_eq!(
         w.ecs
             .resource::<MeshDescriptors>()
@@ -175,6 +255,7 @@ fn fixed_draw_uses_only_committed_ranges_and_releases_on_remove() {
     assert_eq!(m.entries().count(), 0);
     materials(&s);
     frame(&mut w, &s, &mut m, 0.);
+    assert!(m.entry(uid("fixed"), ResourceKind::Mesh).is_none());
     assert_eq!(
         m.entry(uid("G0"), ResourceKind::Mesh).map(|e| e.ref_count),
         Some(1)
@@ -199,7 +280,7 @@ fn fixed_draw_uses_only_committed_ranges_and_releases_on_remove() {
     assert_eq!(proxy.materials[2].unwrap().uid, uid("paint"));
     frame(&mut w, &s, &mut m, 0.);
     assert!(extract_world_delta(&mut w, &s).render_states.is_empty());
-    CompactMeshRenderer::remove(&mut w.ecs, e);
+    MeshRenderer::remove(&mut w.ecs, e);
     frame(&mut w, &s, &mut m, 0.);
     assert_eq!(m.stats().active_leases, 0);
     assert!(
@@ -389,10 +470,10 @@ fn prefetch_cancels_and_empty_exception_does_not_restore_geometry_default() {
         })
         .collect();
     assert_eq!(priorities, [PRIORITY_LOW]);
-    let handle = w.ecs.get::<CompactMeshRenderer>(e).unwrap().handle();
+    let handle = w.ecs.get::<MeshRenderer>(e).unwrap().handle();
     let spec: MeshRendererSpec =
         serde_json::from_value(serde_json::json!({"mesh":uid("tower")})).unwrap();
-    CompactMeshRenderer::install(&mut w.ecs, e, handle, spec).unwrap();
+    MeshRenderer::install(&mut w.ecs, e, handle, spec).unwrap();
     upload(&s, &mut m, "G3", 1);
     frame(&mut w, &s, &mut m, 220.);
     assert!(
@@ -418,7 +499,7 @@ fn prefetch_cancels_and_empty_exception_does_not_restore_geometry_default() {
         Some(uid("G3"))
     );
     assert_eq!(soft.status(&m, kind).unwrap().ref_count, 0);
-    CompactMeshRenderer::remove(&mut w.ecs, e);
+    MeshRenderer::remove(&mut w.ecs, e);
     frame(&mut w, &s, &mut m, 220.);
     assert_eq!(m.stats().active_leases, 0);
     assert!(w.ecs.get::<MeshRenderer>(e).is_none());

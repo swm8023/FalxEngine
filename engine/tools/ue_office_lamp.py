@@ -319,5 +319,5 @@ def add_shade(scene, assets, parent):
     scene.add(
         "Dragonfly",
         parent=parent,
-        mesh_renderer={"mesh": mesh, "materials": ids, "cast_shadow": True, "receive_shadow": True},
+        mesh_renderer={"mesh": mesh, "draw_materials": ids, "cast_shadow": True, "receive_shadow": True},
     )

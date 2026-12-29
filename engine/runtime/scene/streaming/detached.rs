@@ -47,6 +47,31 @@ fn scope(address: &EditAddress) -> EditAddress {
 }
 
 impl World {
+    /// Root map entities for editor picking, focus and selection. A detached
+    /// branch moves out of its file index until it returns to its destination.
+    /// Nested placements require a full instance path and may reuse the same ID.
+    pub fn iter_edit_instances(&self) -> impl Iterator<Item = (u32, Entity)> + '_ {
+        let files = self.ecs.resource::<MountedFiles>();
+        let mounted = files
+            .mounted
+            .values()
+            .filter(|cell| cell.placement.is_none() && !cell.id.is_persistent())
+            .flat_map(|cell| cell.source_id_to_entity.iter());
+        let detached = files
+            .edits
+            .live
+            .iter()
+            .filter_map(|(path, entity)| match path.as_slice() {
+                [id] => Some((id, entity)),
+                _ => None,
+            });
+        self.source_id_to_entity
+            .iter()
+            .chain(mounted)
+            .chain(detached)
+            .filter_map(|(&id, &entity)| self.ecs.contains_entity(entity).then_some((id, entity)))
+    }
+
     pub(super) fn has_detached(&self) -> bool {
         !self.ecs.resource::<MountedFiles>().edits.live.is_empty()
     }
@@ -388,6 +413,7 @@ impl World {
                 id,
                 owner,
                 local_offset: file.local_offset,
+                models: &file.models,
                 groups: groups.as_deref(),
                 decoded: match &file {
                     CellFile::Map(c) => Some(c),

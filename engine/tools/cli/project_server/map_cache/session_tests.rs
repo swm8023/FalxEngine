@@ -56,7 +56,7 @@ fn serve(server: &ProjectServer, app: &mut Application, session: &mut MapSession
 fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
     use falx_runtime::{
         fileloader::{uid::builtin_uids, world_format::WorldPartitionSettings},
-        scene::{CellMembership, CompactMeshRenderer, MeshDescriptors, MeshRenderer},
+        scene::{CellMembership, MeshDescriptors, MeshRenderer},
     };
     let dir = super::super::tests::create_temp_project("map-streaming-commit");
     let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
@@ -120,8 +120,8 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
     app.simulate(0.016).unwrap();
     let w = &app.worlds[&id];
     let e = w.resolve_instance_path(&[1]).unwrap();
-    let old = w.ecs.get::<CompactMeshRenderer>(e).unwrap().handle();
-    assert!(w.ecs.get::<MeshRenderer>(e).is_none());
+    let old = w.ecs.get::<MeshRenderer>(e).unwrap().handle();
+    assert!(w.ecs.get::<MeshRenderer>(e).is_some());
     assert_eq!(w.ecs.resource::<MeshDescriptors>().references(old), 2);
     let view = app
         .dispatch(PollHierarchy {
@@ -155,7 +155,7 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
     let w = &app.worlds[&id];
     assert_eq!(w.resolve_instance_path(&[1]), Some(e));
     assert!(w.ecs.get::<CellMembership>(e).is_none());
-    assert_eq!(w.ecs.get::<CompactMeshRenderer>(e).unwrap().handle(), old);
+    assert_eq!(w.ecs.get::<MeshRenderer>(e).unwrap().handle(), old);
     let frozen = tx.freeze(&app).unwrap();
     let response = request(
         &server,
@@ -202,10 +202,7 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
     let w = &app.worlds[&id];
     let restored = w.resolve_instance_path(&[1]).unwrap();
     assert_eq!(w.ecs.get::<LocalTransform>(restored).unwrap().0, moved);
-    assert_eq!(
-        w.ecs.get::<CompactMeshRenderer>(restored).unwrap().handle(),
-        old
-    );
+    assert_eq!(w.ecs.get::<MeshRenderer>(restored).unwrap().handle(), old);
     assert_eq!(w.ecs.resource::<MeshDescriptors>().references(old), 2);
     fs::remove_dir_all(dir).unwrap();
 }
@@ -331,13 +328,14 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         assert!(
             level_world
                 .ecs
-                .get::<falx_runtime::scene::CompactMeshRenderer>(mounted.unwrap())
+                .get::<falx_runtime::scene::MeshRenderer>(mounted.unwrap())
                 .is_some()
         );
+        // A basic instance has no optional lightmap or reflection payload.
         assert!(
             level_world
                 .ecs
-                .get::<falx_runtime::scene::MeshRenderer>(mounted.unwrap())
+                .get::<falx_runtime::scene::MeshExtras>(mounted.unwrap())
                 .is_none()
         );
         let changes = app

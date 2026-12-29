@@ -89,15 +89,20 @@ impl Request {
 
 #[derive(Serialize, Deserialize)]
 struct Index {
+    next_id: u32,
+    next_order: u32,
     request: Request,
     input: String,
     dependencies: BTreeMap<AssetUid, String>,
+    models: BTreeMap<AssetUid, String>,
     hashes: BTreeMap<AssetUid, String>,
     cells: BTreeMap<AssetUid, CellBuild>,
 }
 
 #[derive(Serialize)]
 struct Receipt {
+    next_id: u32,
+    next_order: u32,
     entry_hash: String,
     version: String,
     entry: AssetUid,
@@ -249,6 +254,10 @@ impl ProjectServer {
             && let Some((version, index)) = &prior
             && index.input == input
             && index
+                .models
+                .iter()
+                .all(|(id, hash)| state.registry.model_hashes.get(id) == Some(hash))
+            && index
                 .dependencies
                 .iter()
                 .all(|(id, ver)| dep_version(id) == Some(ver))
@@ -258,6 +267,8 @@ impl ProjectServer {
                 .is_some_and(|h| store.exists(&object_path(h)))
         {
             return Ok(Receipt {
+                next_id: index.next_id,
+                next_order: index.next_order,
                 entry_hash: index.hashes[&entry].clone(),
                 version: version.clone(),
                 entry,
@@ -291,7 +302,25 @@ impl ProjectServer {
         if let CookedAsset::Cell(cell) = snapshot {
             scene.entities = cell.entities;
         }
-        let inputs = resolve_inputs(&scene, |uid| self.geometry(state, platform, uid))?;
+        let inputs = resolve_inputs(&scene, &state.registry.models, |uid| {
+            self.geometry(state, platform, uid)
+        })?;
+        let mut models = BTreeMap::new();
+        for uid in inputs
+            .values()
+            .filter_map(|v| v.model.as_ref().map(|m| m.definition.uid))
+        {
+            if let std::collections::btree_map::Entry::Vacant(entry) = models.entry(uid) {
+                entry.insert(
+                    state
+                        .registry
+                        .model_hashes
+                        .get(&uid)
+                        .ok_or_else(|| format!("missing model hash {uid}"))?
+                        .clone(),
+                );
+            }
+        }
         let previous = prior.or_else(|| {
             (purpose == Purpose::Play)
                 .then(|| self.head(&head_path(map, platform, Purpose::Edit)))
@@ -323,7 +352,7 @@ impl ProjectServer {
                     .ok_or_else(|| format!("{map}: missing dependency {id}"))
             })
             .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
-        built.entry.revision = key(&(&input, &dependencies))?;
+        built.entry.revision = key(&(&input, &dependencies, &models))?;
         built.entry.manifest.lighting_path = state.settings.lighting_path;
         built.entry.manifest.post_process = state.settings.post_process;
         let mut hashes = built.entry.hashes.clone();
@@ -348,9 +377,12 @@ impl ProjectServer {
             }
         }
         let index = Index {
+            next_id: scene.next_id,
+            next_order: built.next_order,
             request: request.clone(),
             input,
             dependencies,
+            models,
             hashes,
             cells: built.reuse,
         };
@@ -359,6 +391,8 @@ impl ProjectServer {
         if repair.is_some() {
             // Never advance a head during targeted recovery.
             return Ok(Receipt {
+                next_id: scene.next_id,
+                next_order: built.next_order,
                 entry_hash: index.hashes[&entry].clone(),
                 version,
                 entry,
@@ -373,6 +407,8 @@ impl ProjectServer {
         }
         store.write_file_atomic(&head, version.as_bytes())?;
         Ok(Receipt {
+            next_id: scene.next_id,
+            next_order: built.next_order,
             entry_hash: index.hashes[&entry].clone(),
             version,
             entry,

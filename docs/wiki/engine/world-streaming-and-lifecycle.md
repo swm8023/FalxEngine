@@ -1,20 +1,22 @@
-> 摘要：场景文件的 ECS 挂载单位、编辑态与 Play 的区别、Level 放置、Cell 分区、流送源、数据层、LOD、资源租约与回收。
+> 摘要：场景如何构建成 v6 地图、按 Level 和 Cell 挂载，编辑保存如何更新数据层与 HLOD，以及模型选档、资源租约与回收。
 
 # 世界流送与资源生命周期
 
-打开一份场景文件时，世界为这个文件里的每条实体定义创建 Entity。一个 Entity 可以持有其他文件的 UID。是否打开下一个文件由负责该组件的系统决定。资源的读取、解码、GPU 上传和绑定各有独立的完成条件。
+打开工程场景时，客户端先读地图入口和常驻 Cell 0。每挂载一个 Cell，World 就一次性创建该文件中的全部 Entity。组件可以引用其他文件的 UID，是否打开下一个文件由对应的系统决定。文件挂载、资产读取、GPU 上传和显示绑定各有独立的完成条件。
 
 ## 一个场景在三种入口中的形态
 
 | 操作 | 创建的内容 | 后续读取 |
 | --- | --- | --- |
-| 编辑器打开分区地图 | [地图会话](../../../engine/editor/service/map_session.rs)先取版本化入口和常驻 Cell，附近 Cell 随流送安装 | 层级面板单独取轻量索引。未挂载项显示灰色，单击只选中，双击或 F 移动相机。需要持续保留时显式固定 |
+| 编辑器打开地图 | [地图会话](../../../engine/editor/service/map_session.rs)取 Edit 入口和常驻 Cell，保留仅编辑器可见的实体 | 层级面板单独取轻量索引。未挂载项显示灰色，单击只选中，双击或 F 移动相机。需要持续保留时显式固定 |
 | 编辑器 Play | 将当前未保存的改动送入单独的 Play 构建，剔除仅编辑器子树，挂入 `WORLD_PLAY` | 使用同一套入口、Cell 和资源流送规则，运行期间的移动不写回编辑世界 |
-| 发布播放器 | 从启动清单的场景 UID 查找入口。已分区入口指向世界清单与常驻 Cell，普通入口直接指向场景 | 通过平台读取器取得命中的文件。切换场景和放置子 Level 复用同一份入口映射 |
+| 发布播放器 | 从启动清单的场景 UID 查找 Release 入口，再读取它指向的常驻 Cell | 通过平台读取器取得命中的文件。切换场景和放置子 Level 复用同一份入口映射 |
 
-未分区项目可走单文件兼容工作台，直接创建当前文件内的全部实体，保留原有距离语义。分区地图由文件挂载决定 ECS 中实际存在的对象。层级索引里的记录不能被玩法查询。
+[地图构建](../../../engine/tools/resource-build/partition/partition.rs)对普通工程场景也生成 v6 入口。未开启 `world_partition` 且没有 `falx.cell_box` 时，全部实体放入常驻 Cell 0。配置分区后，其他 Cell 随来源和手动请求挂卸。两者使用同一套文件、组件和选档规则。层级索引只保存导航所需的信息，未挂载的实体不会出现在玩法查询里。
 
-[编辑事务](../../../engine/editor/service/editor_changes.rs)通过[游离与归回](../../../engine/runtime/scene/streaming/detached.rs)保留正在编辑的分支。移动过程中无需重新 Cook，原 Cell 退出时也不会销毁该分支。保存时服务端把改动合并到源文件，重新计算归属。客户端校验新入口并更新变化的驻留文件，再由结构系统确认。目标 Cell 未挂载时，确认后带走临时实体，下一次挂入目标文件时从已保存的值恢复。数据层定义或 HLOD 组拓扑发生改变时，当前目录保留，需重开新版本。
+[工程服务](../../../engine/tools/cli/project_server/map_cache.rs)在 `.falx/cache/maps-v6` 下按平台、用途和地图管理版本。每个版本指向确定的文件哈希，客户端按该版本读取。Edit 和 Play 分开构建，发布时由[打包器](../../../engine/tools/resource-build/cook/map.rs)把入口、Cell 和可达资源写入包。运行时的 `SceneAsset`、`CellAsset` 仍可用于程序化场景和预览。
+
+[编辑事务](../../../engine/editor/service/editor_changes.rs)通过[游离与归回](../../../engine/runtime/scene/streaming/detached.rs)保留正在编辑的分支。拖动期间原 Cell 退出不会销毁该分支，也无需逐帧 Cook。保存时服务端将改动合并到源文件，重新计算归属。客户端校验新入口、更新变化的驻留文件并确认归回。目标 Cell 未挂载时，确认后释放临时实体，下次挂入目标文件时从已保存的值恢复。
 
 ## Level、Cell 与数据层
 
@@ -27,10 +29,18 @@
 - **Streaming Source** 提供世界位置、半径缩放和优先级。多个来源一起参与判定。预载边界早于生效边界，退出边界包含滞回。移除一个来源时，其余来源和手动请求继续有效。
 - **Data Layer** 表示昼夜、任务阶段等可切换集合。未指定层的内容遵循原规则。指定多个层时任一层激活即可。固定 Level 仍遵守数据层。
 - **LOD** 依据距离或屏占比选择目标档。HLOD 的代理和子组由 [lod_cut.rs](../../../engine/runtime/scene/streaming/lod_cut.rs) 协调。在替换表示就绪前保留上一份有效绑定。材质解析见[跨档材质](shader-and-material.md#网格档位与材质槽)。
+  - [组构建](../../../engine/runtime/scene/streaming/groups.rs)优先采用代理指定的 `split_threshold`。省略时，距离模式取成员有效范围的最大值，最低为 1 米。成员未覆盖范围时继承模型的设置，实例选档倍率不改变整组的展开范围。屏占比模式默认分界为 0.1。
   - [选档](../../../engine/runtime/scene/streaming/lod_cut/selection.rs)区分档位需求和整组显隐。相机移动后，目标档、预取档、依赖和输入均稳定的成员可以复用原有租约。
   - [提交](../../../engine/runtime/scene/streaming/lod_cut/commit.rs)先汇总本帧的就绪情况，再从父到子决定各组是否展开。最后一个成员就绪时，其余已就绪成员和代理同帧切换。需要重新取回的代理仍然优先申请。
 
-[挂载实现](../../../engine/runtime/scene/streaming/level.rs) 把源文件内的 ID 映射到当前 World 的 Entity。通过放置路径和文件内 ID 解析本地引用，路径中包含祖先放置点。检测循环只检查当前祖先链。同一文件在两处独立放置是合法的。编辑器显示已流入的子层级，双击聚焦移动视点。聚焦本身不取得固定请求。
+[挂载实现](../../../engine/runtime/scene/streaming/level.rs)把文件内的 ID 映射到当前 World 的 Entity。通过放置路径和文件内 ID 解析本地引用，路径中包含祖先放置点。检测循环只检查当前祖先链。同一文件在两处独立放置是合法的。编辑器显示已流入的子层级，双击聚焦移动视点。聚焦本身不取得固定请求。
+
+### 保存后怎样更新数据层和 HLOD
+
+[目录发布](../../../engine/runtime/scene/streaming/cell_box.rs)先校验地图 UID、常驻 Cell、文件身份和组号，等到结构提交阶段应用新目录。修改数据层或 HLOD 分组后可继续使用当前 World，无需重开地图。
+
+- 数据层开关按名称保留。已有层即使编号变化也继续沿用当前开关，新增层使用 `default_active`。放置 Level 的局部编号遇到冲突时重新分配，并更新实体和 Cell 上的层引用。
+- HLOD 组表按新目录重建。已有组沿用展开状态和回取代理的意图，放置 Level 的独立组继续保留。新根组与已放置 Level 的运行时组号冲突时拒绝该目录，避免错误接管其他实例。
 
 ## 加载、固定与撤回
 
@@ -41,11 +51,11 @@
 | `pin_cell` | 保持指定 Cell | `unpin_cell` |
 | `pin_entity` | 保持实体所在文件的挂载关系 | `unpin_entity` |
 
-例如，哨站有 1,000 个内容 Entity，其中常驻和近处 Cell 共含 80 个。直接打开源文件会创建 1,000 个。按分区规则普通加载创建 80 个。固定整个哨站后保留全部符合数据层条件的内容。两个请求者分别持有时，一方撤回不会解除另一方的请求。固定也不会遍历所有候选贴图和网格档位。
+例如，某哨站共有 1,000 个 Entity，常驻和近处 Cell 含 80 个。普通加载这张分区地图时先创建这 80 个。固定整个哨站后保留全部符合数据层条件的内容。未分区的哨站把 1,000 个 Entity 全部放在常驻 Cell，两种操作都会创建全部实体。各实体仍按当前档位请求资源。两个请求者分别持有时，一方撤回不会解除另一方的请求。
 
 ## 同一帧内怎样选择和挂载 Cell
 
-[帧调度](../../../engine/runtime/application/world_frame.rs)只采集一次 Streaming Source。编辑态的[范围和层](../../../engine/runtime/scene/streaming/source.rs)、[Level](../../../engine/runtime/scene/streaming/level.rs) 与 [Cell](../../../engine/runtime/scene/streaming/cell_box.rs) 共用快照。普通文件中的实体随文件创建，分区世界的 Cell 只有挂载后才产生内部实体。
+[帧调度](../../../engine/runtime/application/world_frame.rs)每帧采集一次 Streaming Source。[源场景范围和层](../../../engine/runtime/scene/streaming/source.rs)、[Level](../../../engine/runtime/scene/streaming/level.rs) 与 [Cell](../../../engine/runtime/scene/streaming/cell_box.rs) 共用这份快照。只有挂载的文件才向 World 提供内部实体。
 
 每个分区的只读清单由实例共享。[空间索引](../../../engine/runtime/scene/streaming/spatial.rs)按分区的局部坐标选出候选。范围、来源、所属 Level 变换、数据层、固定请求和代理组变化都会使判定失效。重新判定时还要合入常驻、已挂载、等待和需要退出的 Cell。静止时仍处理文件完成事件与等待队列，避免全量距离计算。
 
@@ -53,13 +63,23 @@
 
 同一 Level 实例的各个 Cell 共享文件组号到世界组号的映射，创建 LOD 节点时直接填入目标组号。另一个实例有独立的映射。锚点的世界变换没有变化时可复用 HLOD 组的世界边界。移动或缩放锚点需要从文件局部边界重新投影。同一 ECS tick 内的连续改动不能仅凭相同的变化标记跳过。文件换版、活动状态、失败回执和手动请求独立检查。
 
-每个世界的 `WorldStreamingState.mount_budget` 默认允许每帧新挂 256 个文件内实体、累计提交时间 2,000 微秒。两项都属于软限制，任一项设为 0 可单独关闭。判断发生在文件之间。队首即使单独超限也能整批提交，耗时计入统计，玩法查询只看到完整文件。首次打开主文件和编辑态整文件创建不消耗这份运行中预算。动态子 Level 的常驻 Cell 和普通分区 Cell 共享预算。
+每个世界的 `WorldStreamingState.mount_budget` 默认允许每帧新挂 256 个文件内实体、累计提交时间 2,000 微秒。两项都属于软限制，任一项设为 0 可单独关闭。判断发生在文件之间。队首即使单独超限也能整批提交，耗时计入统计，玩法查询只看到完整文件。首次打开根地图的常驻 Cell 不消耗这份运行中预算。动态子 Level 的常驻 Cell 和普通分区 Cell 共享预算。
 
 文件可提前请求。等待提交期间来源移走或请求撤回，已失效的候选不会继续挂载。就绪队列先看等待帧数，再看代理和固定优先级。单个来源移动时，已延后的普通 Cell 用两帧后的位置打破同优先级的平局。预测位移达到加载半径、存在多个来源或缩放变化时使用当前位置。申请、取消和卸载始终按当前来源判断。
 
 原生多线程环境可以用计算线程池并行[解码组件](../../../engine/runtime/fileloader/cooked.rs)。校验、父子关系和 ECS 提交保持文件顺序。挂载后补算新子树的世界矩阵。`mount_stats` 记录本帧提交的 Cell 和实体数、延后数、单个超限数以及累计与最长提交时间，统计范围不含网络 IO。
 
 [卸载](../../../engine/runtime/scene/scene.rs)时，同一放置点的连续 Cell 共用一次兄弟列表整理和动态成员查询。系统跨批次复用查询和临时缓冲区，按当前成员关系核对实体，同一原型下的相邻实体共用组件存在性判断。嵌套 Level 单独处理，仍通过 ECS 的销毁路径触发移除钩子和代际回收。退出与租约释放在当帧完成。
+
+## 从模型定义到当前档位
+
+[逻辑模型源文件](../../../engine/tools/resource-build/mesh_source.rs)位于 `assets/meshes/<uid>.mesh.toml`。模型包含包围盒、稳定材质槽、各档几何 UID、每档按绘制顺序排列的槽名、逐档例外和默认 LOD 规则。场景的 `falx.mesh_renderer.mesh` 指向该模型。实例用 `material_overrides` 指定跨档覆盖或某一档的覆盖。
+
+[构建器](../../../engine/tools/resource-build/cook/map.rs)把实体引用的模型、规则和覆盖列表分别去重，写入各 Cell 的本地表。挂载时[安装系统](../../../engine/runtime/scene/streaming/cell_models.rs)检查模型 UID、档数、规则和覆盖，校验通过后把文件内的序号映射为当前 World 的句柄。两个文件可以共享同一模型描述符。下载请求使用目标档的几何 UID、实际材质和贴图，逻辑模型本身无需单独下载。
+
+[实例 LOD](../../../engine/runtime/scene/components/streaming.rs)的 `levels` 留空时继承模型默认阈值，给出阈值时档数必须和模型一致。`lod_range` 优先取实例值，其次取模型值。两者都未填写时，带 `falx.lod` 的实体使用 128 米，未挂该组件且模型也没有范围的实体不另外设置距离上限。
+
+`distance_scale` 默认是 1，必须为正的有限值。距离选档将来源距离除以该倍率后比较共享阈值，最大范围仍按实际距离判断。比如原始分界为 30 米，倍率设为 2 后分界为 60 米，若 `lod_range` 为 100 米，最大范围依然是 100 米。屏占比选档使用屏占比阈值。
 
 ## 资产驻留与帧同步
 
@@ -84,6 +104,6 @@
 
 排查等待时，展开文件查看 UID、版本、当前阶段、目标阶段、持有者和最近活动帧。操作进度只统计当前世界的必要项，持有者覆盖共享该资源的其他世界。已取得网格仍可能需要等待当前槽位的材质和纹理。单项重试只恢复对应的失败项。模型替换过程中保留上一组网格、材质与骨骼姿势。没有可用的 UI 图片时跳过该图的绘制，其他控件仍能显示。
 
-[版本化地图](../../../engine/runtime/fileloader/world_format/cell_codec.rs)使用 v6。入口包含文件哈希和常驻 Cell 身份，Cell 包含实体与文件内的模型、覆盖、规则和批次。读取同一 UID 时还要匹配所属地图、版本及内容哈希。[兼容格式](../../../engine/runtime/fileloader/world_format.rs)沿用 `WORLD_MANIFEST_MAGIC` 和 `CELL_ASSET_MAGIC` 文件签名及独立的 v4 读写逻辑。入口和文件不能跨版本拼装。`falx-cli analyze` 估计静态可达范围，实际下载量由相机、操作与缓存决定。可在 [world-streaming-demo](../../../examples/world-streaming-demo/) 检查主文件和子关卡。
+[地图入口和 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)统一使用 v6。入口包含文件哈希和常驻 Cell 身份。Cell 包含实体、文件内模型表、覆盖、规则和批次。读取时核对版本、所属地图、文件 UID 和内容哈希。旧版本地图和混用版本的文件均会被拒绝，需要从新格式的源场景重新构建。`falx-cli analyze` 估计静态可达范围，实际下载量由相机、操作与缓存决定。可在 [world-streaming-demo](../../../examples/world-streaming-demo/) 检查主文件和子关卡。
 
 相关资料包括[资源加载](asset-loading.md)、[玩法与 UI](gameplay-and-ui.md)、[ECS 世界流送 2.0 规格](../../scope/2026-12-28-ecs-world-streaming-v2.md)和[挂载回归测试](../../../engine/runtime/scene/streaming/level_tests.rs)。

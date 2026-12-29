@@ -632,7 +632,6 @@ impl World {
             && !scene.entities.iter().any(|e| {
                 [
                     "falx.level",
-                    "falx.level_ref",
                     "falx.cell_box",
                     "falx.data_layers",
                     "falx.lod",
@@ -658,7 +657,7 @@ impl World {
             groups: Vec::new(),
         });
         self.register_source_layers(scene);
-        let groups = super::source::source_groups(self, &scene.entities);
+        let groups = super::source::source_groups(self, &scene.entities, &scene.models);
         if !groups.is_empty() {
             let active = self
                 .ecs
@@ -682,11 +681,6 @@ impl World {
             state.add_layers(&wp.data_layers);
         }
         for row in &scene.entities {
-            // Invalid legacy rows are rejected by file validation. This pass
-            // only discovers names from the canonical component keys.
-            let Ok(row) = row.canonical_record() else {
-                continue;
-            };
             let names = row
                 .read::<DataLayersSpec>()
                 .ok()
@@ -734,7 +728,7 @@ impl World {
                 let center =
                     (Vec3::from_array(desc.aabb_min) + Vec3::from_array(desc.aabb_max)) * 0.5;
                 let lod = LodSpec {
-                    lod_range: desc.load_range.max(0.001),
+                    lod_range: Some(desc.load_range.max(0.001)),
                     preload_margin_ratio: 0.,
                     hysteresis_ratio: ((desc.unload_range - desc.load_range)
                         / desc.load_range.max(0.001))
@@ -884,6 +878,7 @@ impl World {
                 id,
                 owner,
                 local_offset: cell.local_offset,
+                models: &cell.models,
                 groups,
                 decoded,
                 skip: skip.as_ref(),
@@ -1178,13 +1173,13 @@ fn level_bounds(world: &World, anchor: Entity) -> Option<LevelBounds> {
         None => (world_matrix(world, anchor).w_axis.truncate().to_array(), 0.),
     };
 
-    let preload = lod.lod_range * (1. + lod.preload_margin_ratio);
+    let preload = lod.effective_range(None) * (1. + lod.preload_margin_ratio);
     Some(LevelBounds {
         center: Vec3::from_array(center),
         radius,
-        activate: lod.lod_range,
+        activate: lod.effective_range(None),
         preload,
-        unload: preload + lod.lod_range * lod.hysteresis_ratio,
+        unload: preload + lod.effective_range(None) * lod.hysteresis_ratio,
     })
 }
 
@@ -1346,6 +1341,7 @@ fn mount_placement(
                 cell_id: CellId::PERSISTENT,
                 name: source.name.clone(),
                 entities: source.entities.clone(),
+                models: source.models.clone(),
                 ..Default::default()
             })),
             None,
@@ -1373,7 +1369,7 @@ fn mount_placement(
     if let Some(manifest) = manifest {
         world.open_manifest(anchor, placement, &manifest)?;
     } else {
-        let groups = super::source::source_groups(world, &cell.entities);
+        let groups = super::source::source_groups(world, &cell.entities, &cell.models);
         let active = world
             .ecs
             .resource::<WorldStreamingState>()

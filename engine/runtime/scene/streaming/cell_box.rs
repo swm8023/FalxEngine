@@ -555,9 +555,23 @@ impl World {
                 && !self.ecs.contains_resource::<PendingDirectory>(),
             "wrong or pending edit directory",
         )?;
+        next.validate()?;
+        if old.groups != next.groups
+            && let Some(table) = self.ecs.get_resource::<GroupResidencyTable>()
+        {
+            let root: HashSet<_> = old.groups.iter().map(|g| g.group_id).collect();
+            ensure(
+                next.groups
+                    .iter()
+                    .all(|g| root.contains(&g.group_id) || table.get(g.group_id).is_none()),
+                "group ID collides with a placed Level",
+            )?;
+        }
+        let mut names: HashSet<_> = next.data_layers.iter().map(|d| &d.name).collect();
+        names.extend(state.extra_layers.iter().map(|d| &d.name));
         ensure(
-            old.data_layers == next.data_layers && old.groups == next.groups,
-            "layer or HLOD topology changed, reopen the new map revision",
+            names.len() <= usize::from(u16::MAX) + 1,
+            "too many data layers",
         )?;
         for row in &next.cells {
             if let Some(&i) = state.cell_index.get(&row.cell_id) {
@@ -574,10 +588,91 @@ impl World {
         Ok(())
     }
 
+    // Called once at the structural boundary. Layer IDs are file-local; preserve
+    // the user's switches by name, even when the new root reuses a nested ID.
+    fn replace_directory_topology(
+        &mut self,
+        state: &mut WorldStreamingState,
+        next: &WorldManifest,
+    ) {
+        let mut remap = HashMap::new();
+        if state.manifest.data_layers != next.data_layers {
+            let previous = std::mem::take(&mut state.data_layer_name_to_id);
+            let active = std::mem::take(&mut state.active_data_layers);
+            let mut occupied: HashSet<_> = next.data_layers.iter().map(|l| l.id).collect();
+            let root_names: HashSet<_> = next.data_layers.iter().map(|l| &l.name).collect();
+            state.extra_layers.retain(|l| !root_names.contains(&l.name));
+            let mut free = 0..=u16::MAX;
+            for layer in &mut state.extra_layers {
+                if !occupied.insert(layer.id) {
+                    layer.id = free
+                        .find(|id| occupied.insert(*id))
+                        .expect("validated layer count");
+                }
+            }
+            for layer in next.data_layers.iter().chain(&state.extra_layers) {
+                state
+                    .data_layer_name_to_id
+                    .insert(layer.name.clone(), layer.id);
+                let enabled = if let Some(id) = previous.get(&layer.name) {
+                    remap.insert(*id, layer.id);
+                    active.contains(id)
+                } else {
+                    layer.default_active
+                };
+                if enabled {
+                    state.active_data_layers.insert(layer.id);
+                }
+            }
+            for cell in &mut state.cells {
+                if let Some(ids) = &mut cell.remapped_layers {
+                    *ids = ids.iter().filter_map(|id| remap.get(id).copied()).collect();
+                }
+            }
+            let mut query = self.ecs.query::<&mut DataLayerMembership>();
+            for mut item in query.iter_mut(&mut self.ecs) {
+                item.layer_ids.retain_mut(|id| {
+                    if let Some(next) = remap.get(id) {
+                        *id = *next;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        let mut groups = GroupResidencyTable::from_manifest(next, &state.active_data_layers);
+        if let Some(previous) = self.ecs.remove_resource::<GroupResidencyTable>() {
+            let root: HashSet<_> = state.manifest.groups.iter().map(|g| g.group_id).collect();
+            for mut old in previous.states {
+                if !root.contains(&old.group_id) {
+                    if state.manifest.data_layers != next.data_layers {
+                        old.data_layer_ids = old
+                            .data_layer_ids
+                            .iter()
+                            .filter_map(|id| remap.get(id).copied())
+                            .collect();
+                    }
+                    groups.states.push(old);
+                } else if let Some(current) = groups.get_mut(old.group_id) {
+                    // Preserve the latch until the replacement is actually ready.
+                    current.is_split = old.is_split;
+                    current.wants_proxy_reload = old.wants_proxy_reload;
+                }
+            }
+            groups.reindex();
+            groups.sync_data_layers(&state.active_data_layers);
+        }
+        self.ecs.insert_resource(groups);
+    }
+
     fn commit_edit_directory(&mut self, next: Arc<WorldManifest>) {
         let Some(mut state) = self.ecs.remove_resource::<WorldStreamingState>() else {
             return;
         };
+        if state.manifest.data_layers != next.data_layers || state.manifest.groups != next.groups {
+            self.replace_directory_topology(&mut state, &next);
+        }
         let mut old = HashMap::new();
         let mut controls = Vec::new();
         let mut retained = Vec::new();

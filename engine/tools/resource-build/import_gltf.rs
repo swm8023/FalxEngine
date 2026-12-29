@@ -1598,16 +1598,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn tower_old_scene_and_new_model_toml_roundtrip() {
+    fn tower_named_model_and_scene_toml_roundtrip() {
         use crate::project::SceneToml;
         use falx_runtime::scene::components::{MeshDefinition, MeshRendererSpec};
         let uid = |s: &str| AssetUid::deterministic("tower", s);
         let geometry = ["G0", "G1", "G2", "G3"].map(uid);
-        let [g0, g1, g2, g3] = geometry;
+        let g1 = geometry[1];
+        let model_id = uid("tower");
         let source = format!(
             r#"
 format="falx.ecs"
-version=1
+version=2
 kind="scene"
 name="Tower"
 uid="{}"
@@ -1618,7 +1619,7 @@ id=42
 "falx.name"={{value="Tower"}}
 "falx.transform"={{}}
 "falx.hierarchy"={{order=0}}
-"falx.lod"={{lod_range=300,levels=[{{mesh="{g0}",threshold=30,materials=["","",""]}},{{mesh="{g1}",threshold=80,materials=["",""]}},{{mesh="{g2}",threshold=160,materials=[""]}},{{mesh="{g3}",threshold=300,materials=[""]}}]}}
+"falx.mesh_renderer"={{mesh="{model_id}"}}
 "#,
             uid("scene")
         );
@@ -1643,25 +1644,29 @@ id=42
                 .collect();
             infos.insert(id, mesh.geometry_info());
         }
-        let read = |s: &SceneToml| {
-            MeshDefinition::from_record("tower.scene.toml", &s.entities[0], |id| infos.get(&id))
-                .unwrap()
-        };
-        let (mut model, mut renderer) = read(&scene);
-        let bytes = scene.to_toml_bytes().unwrap();
-        let old = SceneToml::parse("old.scene.toml", &bytes).unwrap();
-        assert_eq!(old.to_toml_bytes().unwrap(), bytes);
-        assert_eq!(read(&old), (model.clone(), renderer.clone()));
-        renderer = model.logical_renderer("tower.scene.toml",42,&renderer,uid("tower")).unwrap();
-        model.uid = uid("tower");
+        let lod = serde_json::from_value(json!({
+            "lod_range":300, "levels":[{"threshold":30},{"threshold":80},{"threshold":160},{"threshold":300}]
+        })).unwrap();
+        let model = MeshDefinition::from_geometries(
+            "tower.scene.toml",
+            42,
+            model_id,
+            &geometry,
+            Some(&lod),
+            |id| infos.get(&id),
+        )
+        .unwrap();
+        let mut renderer = scene.entities[0].require::<MeshRendererSpec>().unwrap();
         renderer.set_material("10", None, Some(uid("red")));
         scene.entities[0].put(renderer.clone());
         let saved = scene.to_toml_bytes().unwrap();
         let reopened = SceneToml::parse("new.scene.toml", &saved).unwrap();
         assert_eq!(reopened.to_toml_bytes().unwrap(), saved);
         let current = reopened.entities[0].require::<MeshRendererSpec>().unwrap();
-        let text = toml::to_string(&model).unwrap();
-        let loaded: MeshDefinition = toml::from_str(&text).unwrap();
+        let bytes = crate::mesh_source::encode_model(&model).unwrap();
+        let loaded =
+            crate::mesh_source::parse_model(&crate::mesh_source::model_path(model_id), &bytes)
+                .unwrap();
         assert_eq!(loaded, model);
         assert_eq!(current, renderer);
         for i in 0..4 {

@@ -14,8 +14,8 @@ function cliExport(executable, target, project, output) {
 }
 
 async function copyFreshProject(src, dst) {
-  await cp(src, dst, { recursive: true, force: true });
-  await rm(resolve(dst, ".falx"), { recursive: true, force: true });
+  const cache = resolve(src, ".falx");
+  await cp(src, dst, { recursive: true, force: true, filter: path => resolve(path) !== cache });
 }
 
 async function gltfMaterialFixture() {
@@ -296,26 +296,34 @@ test("editor serves the compressed static UI, project backend, protected assets 
     const gate = new Promise(resolveGate => { release = resolveGate; });
     await page.route("**" + path, async route => { await gate; await route.continue(); });
     const loading = page.waitForRequest(req => req.url().endsWith(path));
-    // Hold the host before WebGPU initialization. Project and root scene reads
-    // have independent progress and must not wait for an adapter.
+    // Settings can arrive before WebGPU. The scene is mounted by the Map
+    // client after the host starts, including maps with only a persistent Cell.
     let startEngine;
     const deviceGate = new Promise(resolve => { startEngine = resolve; });
     await page.route("**/editor-runtime_bg.wasm", async route => { await deviceGate; await route.continue(); });
     const infoRead = page.waitForResponse(r => r.url().endsWith("/api/project/bootstrap"));
-    const sceneRead = page.waitForResponse(r => r.url().includes("/api/project/document?"));
+    const settingsRead = page.waitForResponse(r => r.url().includes("/api/project/document?"));
+    const mapRead = page.waitForResponse(r => r.request().method() === "POST" &&
+      new URL(r.url()).pathname === "/api/project/map" && r.ok());
     await page.goto(base, { waitUntil: "commit" });
     try {
       const info = await (await infoRead).json();
       assert.ok(!info.files && !info.registry && !info.file_hashes);
-      const scene = await sceneRead;
-      assert.equal(new URL(scene.url()).searchParams.get("uid"), info.editor_startup_scene);
-      const { files } = await scene.json();
-      assert.equal(Object.keys(files).filter(p => p.endsWith(".scene.toml")).length, 1);
+      const settings = await settingsRead;
+      const query = new URL(settings.url()).searchParams;
+      assert.equal(query.get("root"), "1");
+      assert.equal(query.get("uid"), null);
+      const { files } = await settings.json();
+      assert.ok(Object.hasOwn(files, "project.toml"));
+      assert.ok(!Object.keys(files).some(p => p.endsWith(".scene.toml") || p.endsWith(".mesh.toml")));
       assert.ok(!Object.keys(files).some(p => p.endsWith(".rs") || p.endsWith(".ui.toml")));
       assert.ok(!requestedUrls.some(url => url.includes("/api/gameplay/build")));
     } finally {
       startEngine();
     }
+    const cooked = await mapRead;
+    assert.equal(cooked.request().postDataJSON().map, (await (await infoRead).json()).editor_startup_scene);
+    assert.ok((await cooked.json()).version);
     await loading;
     try {
       await page.locator('[data-folder="/assets/textures"]').click();
@@ -562,20 +570,23 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     }
 
     // Hierarchy add, duplicate (Ctrl+D), transform edit, undo/redo
-    const initialObjects = await page.locator(".tree-row").count();
-    await page.locator("#hier-add-btn").click();
-    await page.locator("#add-cube").click();
-    assert.equal(await page.locator(".tree-row").count(), initialObjects + 1);
-    await page.locator(".tree-row").last().click();
+    const rows = page.locator('.tree-row[data-loaded="true"]');
+    await rows.first().waitFor();
+    const initialObjects = await rows.count();
+    const waitCount = n => page.waitForFunction(expected =>
+      document.querySelectorAll('.tree-row[data-loaded="true"]').length === expected, n);
+    await page.getByLabel("新增实体", {exact:true}).selectOption("cube");
+    await waitCount(initialObjects + 1);
+    await rows.last().click();
     await page.keyboard.press("Control+d");
-    assert.equal(await page.locator(".tree-row").count(), initialObjects + 2);
+    await waitCount(initialObjects + 2);
     await page.locator("#undo").click();
-    assert.equal(await page.locator(".tree-row").count(), initialObjects + 1);
+    await waitCount(initialObjects + 1);
 
-    await page.locator(".tree-row").last().click();
+    await rows.last().click();
     assert.equal(await page.locator("#ins-parent, #ins-visible").count(), 0);
     assert.equal(await page.getByText("节点层级与可见性", { exact: true }).count(), 0);
-    assert.ok(await page.locator('#objects .tree-row.selected [title="隐藏节点"]').isVisible());
+    assert.ok(await page.locator('.tree-row.selected [title="隐藏"]').isVisible());
     await page.locator("#px").fill("2");
     await page.locator("#px").press("Tab");
     assert.equal(await page.locator("#px").inputValue(), "2");
@@ -626,14 +637,18 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     await page.locator("#inspector-toggle-descriptions").click();
     assert.equal(await page.locator(".prop-inline-desc").count(), 0);
 
-    await page.locator('#ins-mat0 [role="button"]').click();
-    await page.locator('.prop-popover input[type="search"]').fill("polished_gold");
-    await page.locator(".prop-popover .prop-picker-item").filter({ hasText: "polished_gold" }).first().click();
-    await page.locator(".mat-slot-pill.override").waitFor({ state: "visible" });
-    await page.locator('[data-component-key="falx.mesh_renderer"]').getByRole("button", { name: "调参" }).click();
-    await page.locator("[data-inline-material]").waitFor({ state: "visible" });
-    await page.locator('[aria-label="恢复槽位 0 默认材质"]').click();
-    await page.locator("[data-inline-material]").waitFor({ state: "detached" });
+    const shared = page.locator('[data-override="shared"][data-slot="main"]');
+    await shared.getByRole("button",{name:/设置|更换/}).click();
+    const material = shared.locator("select option").filter({hasText:"polished_gold"});
+    await material.waitFor({state:"attached"});
+    const selected = await material.getAttribute("value");
+    await shared.locator("select").selectOption(selected);
+    await shared.getByText(selected, {exact:true}).waitFor();
+    await shared.getByRole("button", {name:"调参"}).click();
+    await shared.locator("[data-inline-material]").waitFor({state:"visible"});
+    await shared.getByRole("button", {name:"恢复继承"}).click();
+    await shared.locator("[data-inline-material]").waitFor({state:"detached"});
+    assert.ok(await shared.getByRole("button",{name:"恢复继承"}).isDisabled());
 
     // Backend asset upload import (PNG) + backend thumbnail serving
     const initialTexCount = await page.locator('.asset-card[data-kind="Texture"]').count();
@@ -774,6 +789,9 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     await page.waitForFunction(() => document.querySelector("#saved-state").textContent === "已保存", undefined, { timeout: 10000 });
     const savedSceneToml = await readFile(resolve(projectDir, "assets/scenes/main.scene.toml"), "utf8");
     assert.match(savedSceneToml, /Cube/);
+    assert.match(savedSceneToml, /^version\s*=\s*2\s*$/m);
+    assert.match(savedSceneToml, /material_overrides\s*=/);
+    assert.doesNotMatch(savedSceneToml, /\b(?:materials|lod_meshes)\s*=/);
 
     // Download project ZIP from backend /api/project/archive.zip
     const zipDownload = page.waitForEvent("download");
@@ -1608,7 +1626,8 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
     const root = await mkdtemp(dir + "/play-");
     t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
     const project = resolve(root, "project");
-    await copyFreshProject(resolve(local ? dir : "examples", example), project);
+    const source = { rain: "after-the-rain", starfall: "starfall-front" }[example] ?? example;
+    await copyFreshProject(resolve("examples", source), project);
     const server = await start(buildCli(), ["serve", "--project", project, "--host", "127.0.0.1", "--port", "0"]);
     let browser;
     try {
@@ -1651,8 +1670,7 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
           page.waitForResponse(r => new URL(r.url()).pathname.endsWith(".fcook") && r.ok(), { timeout: 120000 }),
           navigate(),
         ]);
-        await page.waitForSelector(example === "world-streaming-demo"
-          ? '.tree-row[data-loaded="true"]' : '.tree-row[data-id]', { timeout: 120000 });
+        await page.waitForSelector('.tree-row[data-loaded="true"]', { timeout: 120000 });
         await settle();
       };
       try {
@@ -1667,7 +1685,7 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
           await x.fill("2");
           await x.press("Tab");
           const saved = page.waitForResponse(r => r.request().method() === "PUT" &&
-            new URL(r.url()).pathname === "/api/project/files");
+            new URL(r.url()).pathname === "/api/project/map");
           await page.locator("#save-project").click();
           assert.ok((await saved).ok());
           await page.waitForFunction(() => document.querySelector("#saved-state")?.textContent === "已保存");

@@ -4,8 +4,9 @@ use super::*;
 use falx_runtime::{
     application::{Application, WorldCommand},
     ecs::{
-        Entity, Or, ResMut, Resource, With,
+        Changed, Entity, Or, Query, ResMut, Resource, With,
         prelude::{Add, Insert, On, Remove},
+        system::SystemId,
     },
     fileloader::ecs_asset::PersistentId,
     foundation::WorldId,
@@ -19,6 +20,7 @@ pub struct HierarchyRow {
     pub entity: String,
     pub path: Option<Vec<u32>>,
     pub parent: Option<String>,
+    pub source_parent: Option<u32>,
     pub name: String,
     pub order: u32,
     pub visible: bool,
@@ -40,6 +42,7 @@ fn project(w: &World, e: Entity) -> Option<HierarchyRow> {
         entity: key(e),
         path: w.instance_path(e).or_else(|| id.map(|i| vec![i.0])),
         parent: w.ecs.get::<Parent>(e).map(|p| key(p.parent())),
+        source_parent: w.ecs.get::<Hierarchy>(e).and_then(|h| h.parent),
         name: name.map(|n| n.0.clone()).unwrap_or_default(),
         visible: w.ecs.get::<Visibility>(e).is_none_or(|v| v.0),
         level: w.ecs.get::<falx_runtime::scene::Level>(e).is_some(),
@@ -61,14 +64,25 @@ pub struct HierarchyPage {
     pub snapshot: bool,
     pub rows: Vec<HierarchyRow>,
     pub removed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<u32>,
 }
 #[derive(Default, Resource)]
 struct Feed {
     changed: BTreeSet<Entity>,
     observers: Vec<Entity>,
+    in_place: Option<SystemId>,
     cursor: Option<Cursor>,
 }
-type Structural = (Name, Hierarchy, Parent, PersistentId, CellMembership, Visibility, falx_runtime::scene::Level);
+type Structural = (
+    Name,
+    Hierarchy,
+    Parent,
+    PersistentId,
+    CellMembership,
+    Visibility,
+    falx_runtime::scene::Level,
+);
 fn created(ev: On<Add<LocalTransform>>, mut feed: ResMut<Feed>) {
     feed.changed.insert(ev.entity);
 }
@@ -79,7 +93,16 @@ fn removed(ev: On<Remove<(Structural, LocalTransform)>>, mut feed: ResMut<Feed>)
     feed.changed.insert(ev.entity);
 }
 
-/// For systems which mutate an existing name/order in place without an insert.
+// Structural observers cannot see an in-place write through Mut<T>. Use an
+// independent change cursor, only while the tree is subscribed.
+fn collect_edits(
+    changed: Query<Entity, Or<(Changed<Name>, Changed<Hierarchy>, Changed<Visibility>)>>,
+    mut feed: ResMut<Feed>,
+) {
+    feed.changed.extend(changed.iter());
+}
+
+/// Explicit notification after a synchronous editor command.
 pub fn invalidate(ecs: &mut falx_runtime::ecs::EcsWorld, entity: Entity) {
     if let Some(mut f) = ecs.get_resource_mut::<Feed>() {
         f.changed.insert(entity);
@@ -101,6 +124,9 @@ impl WorldCommand for PollHierarchy {
             .ok_or_else(|| Error("world closed".into()))?;
         if !self.subscribe {
             if let Some(feed) = w.ecs.remove_resource::<Feed>() {
+                if let Some(id) = feed.in_place {
+                    let _ = w.ecs.unregister_system(id);
+                }
                 for id in feed.observers {
                     w.ecs.despawn(id);
                 }
@@ -114,7 +140,15 @@ impl WorldCommand for PollHierarchy {
                 w.ecs.add_observer(inserted).flush(),
                 w.ecs.add_observer(removed).flush(),
             ];
-            w.ecs.resource_mut::<Feed>().observers = ids;
+            let id = w.ecs.register_system(collect_edits);
+            let mut feed = w.ecs.resource_mut::<Feed>();
+            feed.observers = ids;
+            feed.in_place = Some(id);
+        }
+        if let Some(id) = w.ecs.resource::<Feed>().in_place {
+            w.ecs
+                .run_system(id)
+                .map_err(|e| Error(format!("hierarchy changes: {e}")))?;
         }
         let mut feed = w.ecs.resource_mut::<Feed>();
         let snapshot = self.since.is_none()
@@ -142,6 +176,7 @@ impl WorldCommand for PollHierarchy {
             snapshot,
             rows: vec![],
             removed: vec![],
+            deleted: vec![],
         };
         for e in changed {
             if let Some(row) = project(w, e) {
@@ -156,12 +191,12 @@ impl WorldCommand for PollHierarchy {
 
 fn renderer_view(w: &World, e: Entity) -> Result<Option<Value>> {
     use falx_runtime::scene::{
-        CompactMeshRenderer, MeshDescriptors, MeshExtras,
+        MeshDescriptors, MeshExtras, MeshRenderer,
         streaming::lod_cut::{
             InstanceMaterialOverrides, LodCutNode, LodWindow, MeshBinding, rules::EffectiveLod,
         },
     };
-    let Some(mr) = w.ecs.get::<CompactMeshRenderer>(e) else {
+    let Some(mr) = w.ecs.get::<MeshRenderer>(e) else {
         return Ok(None);
     };
     let table = w.ecs.resource::<MeshDescriptors>();
@@ -231,9 +266,33 @@ pub fn selected(w: &World, cursor: &Cursor, entity: &str) -> Result<Value> {
         .and_then(Entity::try_from_bits)
         .ok_or_else(|| Error("invalid entity".into()))?;
     let row = project(w, e).ok_or_else(|| Error("entity left World".into()))?;
-    Ok(
-        json!({"row":row,"transform":w.ecs.get::<LocalTransform>(e).map(|v|v.0),"visible":w.ecs.get::<Visibility>(e).map(|v|v.0),"mesh_renderer":renderer_view(w,e)?}),
-    )
+    let owner = row
+        .path
+        .as_ref()
+        .and_then(|path| path.split_last())
+        .and_then(|(_, prefix)| {
+            if prefix.is_empty() {
+                Some(w.root_scene_uid())
+            } else {
+                w.resolve_instance_path(prefix)
+                    .and_then(|host| w.ecs.get::<falx_runtime::scene::Level>(host))
+                    .map(|level| level.scene)
+            }
+        });
+    let components =
+        if w.id != falx_runtime::gameplay::WORLD_PLAY && w.ecs.get::<PersistentId>(e).is_some() {
+            Some(Record::capture(&w.ecs, e)?.components)
+        } else {
+            None
+        };
+    Ok(json!({
+        "row":row,
+        "source_map":owner,
+        "components":components,
+        "transform":w.ecs.get::<LocalTransform>(e).map(|v|v.0),
+        "visible":w.ecs.get::<Visibility>(e).map(|v|v.0),
+        "mesh_renderer":renderer_view(w,e)?
+    }))
 }
 
 #[cfg(test)]
@@ -270,8 +329,21 @@ mod tests {
         assert_eq!(renamed.rows[0].parent, Some(key(parent)));
         assert_eq!(renamed.rows[0].name, "door");
         assert!(selected(&app.worlds[&world], &renamed.cursor, &key(child)).is_ok());
+        let w = app.worlds.get_mut(&world).unwrap();
+        w.ecs.entity_mut(child).insert(Hierarchy {
+            parent: None,
+            order: 1,
+        });
+        let initial_order = poll(&mut app, Some(renamed.cursor));
+        let w = app.worlds.get_mut(&world).unwrap();
+        w.ecs.get_mut::<Name>(child).unwrap().0 = "in-place".into();
+        w.ecs.get_mut::<Hierarchy>(child).unwrap().order = 17;
+        let updated = poll(&mut app, Some(initial_order.cursor));
+        assert_eq!(updated.rows.len(), 1);
+        assert_eq!(updated.rows[0].name, "in-place");
+        assert_eq!(updated.rows[0].order, 17);
         app.worlds.get_mut(&world).unwrap().ecs.despawn(child);
-        let gone = poll(&mut app, Some(renamed.cursor));
+        let gone = poll(&mut app, Some(updated.cursor));
         assert_eq!(gone.removed, [key(child)]);
         let reset = poll(&mut app, Some(initial.cursor));
         assert!(reset.snapshot);

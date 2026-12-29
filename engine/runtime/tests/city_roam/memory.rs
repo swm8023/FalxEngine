@@ -192,12 +192,11 @@ pub(super) fn measure(run: impl FnOnce()) {
 }
 pub(super) fn drain(r: &mut super::Roam) {
     use falx_runtime::scene::{
-        CompactMeshRenderer, Lod, LodCutNode, MeshRenderer,
+        Lod, LodCutNode, MeshRenderer,
         streaming::lod_cut::{LodWindow, MeshBinding, rules::EffectiveLod},
     };
     println!(
-        "layout compact={} legacy={} lod={} effective={} node={} window={} binding={}",
-        size_of::<CompactMeshRenderer>(),
+        "layout renderer={} lod={} effective={} node={} window={} binding={}",
         size_of::<MeshRenderer>(),
         size_of::<Lod>(),
         size_of::<EffectiveLod>(),

@@ -1,6 +1,5 @@
 //! Streaming, explicit hierarchy domain, level reference, and unified LOD/HLOD authoring components.
 
-use super::core::material_slots;
 use crate::ecs::Component;
 pub use crate::fileloader::world_format::{
     DataLayerDef, LodMetric, SpatialAxes, StreamingBucketConfig, WorldPartitionSettings,
@@ -10,8 +9,8 @@ use crate::foundation::{Result as FalxResult, ensure};
 use crate::residency::AssetLoadMode;
 use serde::{Deserialize, Serialize};
 
-fn default_lod_range() -> f32 {
-    128.0
+fn default_distance_scale() -> f32 {
+    1.0
 }
 fn default_hysteresis_ratio() -> f32 {
     0.1
@@ -20,18 +19,10 @@ fn default_preload_margin_ratio() -> f32 {
     0.15
 }
 
-/// LOD selection threshold. Inline mesh/materials are accepted for legacy scenes.
+/// Only the threshold belongs in a serialized tier. Geometry lives on the model.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LodLevelSpec {
-    #[serde(default, skip_serializing_if = "AssetUid::is_nil")]
-    pub mesh: AssetUid,
-    #[serde(
-        default,
-        with = "material_slots",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub materials: Vec<Option<AssetUid>>,
     pub threshold: f32,
 }
 
@@ -48,7 +39,7 @@ pub struct LodLevelSpec {
 )]
 pub struct Lod {
     /// 实体的最大可见与自动分桶距离（单位：米）
-    #[serde(default = "default_lod_range")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[falx(
         label = "可视与分桶距离",
         group = "基础距离",
@@ -57,7 +48,17 @@ pub struct Lod {
         min = 1.0,
         unit = "m"
     )]
-    pub lod_range: f32,
+    pub lod_range: Option<f32>,
+    /// 缩放本实例的距离选档阈值，保留模型共享规则
+    #[serde(default = "default_distance_scale")]
+    #[falx(
+        label = "距离倍率",
+        group = "基础距离",
+        group_order = 10,
+        order = 15,
+        min = 0.0
+    )]
+    pub distance_scale: f32,
     /// LOD / HLOD 切分阈值评估方式（世界距离或屏幕占比）
     #[serde(default)]
     #[falx(
@@ -151,7 +152,8 @@ pub struct Lod {
 impl Default for Lod {
     fn default() -> Self {
         Self {
-            lod_range: default_lod_range(),
+            lod_range: None,
+            distance_scale: default_distance_scale(),
             metric: LodMetric::Distance,
             hysteresis_ratio: default_hysteresis_ratio(),
             preload_margin_ratio: default_preload_margin_ratio(),
@@ -166,10 +168,18 @@ impl Default for Lod {
 }
 
 impl Lod {
+    pub fn effective_range(&self, model: Option<f32>) -> f32 {
+        self.lod_range.or(model).unwrap_or(128.)
+    }
+
     pub fn validate(&self) -> FalxResult<()> {
         ensure(
-            self.lod_range.is_finite() && self.lod_range > 0.0,
+            self.lod_range.is_none_or(|r| r.is_finite() && r > 0.0),
             "falx.lod lod_range must be finite and > 0",
+        )?;
+        ensure(
+            self.distance_scale.is_finite() && self.distance_scale > 0.,
+            "invalid LOD distance_scale",
         )?;
         ensure(
             self.hysteresis_ratio.is_finite() && (0.0..=1.0).contains(&self.hysteresis_ratio),

@@ -4,7 +4,7 @@ use super::*;
 use falx_runtime::{
     fileloader::{cooked::GeometryInfo, ecs_asset::Document, world_format::cell_codec::*},
     foundation::ensure,
-    scene::components::{LodSpec, MeshDefinition, MeshLodDefaults, MeshRendererSpec},
+    scene::components::{LodSpec, MeshDefinition, MeshRendererSpec},
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -33,6 +33,7 @@ pub fn project_geometry(
 /// it neither mutates the scene nor persists an instance override on the model.
 pub fn resolve_inputs(
     doc: &Document,
+    models: &BTreeMap<AssetUid, MeshDefinition>,
     mut load: impl FnMut(AssetUid) -> Result<GeometryProjection>,
 ) -> Result<BTreeMap<u32, ResolvedInput>> {
     let mut projections = BTreeMap::new();
@@ -48,74 +49,110 @@ pub fn resolve_inputs(
         let mut resolved = ResolvedInput {
             model: None,
             overrides: vec![],
-            range: lod.as_ref().map(|l| l.lod_range),
-            multiplier: 1.,
+            range: lod.as_ref().map(|l| l.effective_range(None)),
+            multiplier: lod.as_ref().map_or(1., |l| l.distance_scale),
             rule: lod
                 .as_ref()
                 .filter(|l| !l.levels.is_empty())
                 .map(RuleTableEntry::from_lod),
         };
         if let Some(renderer) = renderer {
-            let count =
-                (renderer.lod_meshes.len() + 1).max(lod.as_ref().map_or(0, |l| l.levels.len()));
-            let mut geometry = Vec::with_capacity(count);
-            for level in 0..count {
-                let uid = renderer.mesh_for_lod(level).ok_or_else(|| {
-                    Error(format!(
-                        "{file} entity {} LOD {level}: missing mesh",
-                        row.id
-                    ))
-                })?;
-                if let std::collections::btree_map::Entry::Vacant(slot) = projections.entry(uid) {
-                    let item = load(uid)
-                        .map_err(|e| Error(format!("{file} entity {} LOD {level}: {e}", row.id)))?;
-                    ensure(
-                        item.uid == uid && !item.version.is_empty(),
-                        "wrong geometry projection",
-                    )?;
-                    slot.insert(item);
-                }
-                geometry.push(uid);
-            }
-            // The projection cache lives for one map version. A base mesh can be
-            // reused in different tier orders. Instance overrides do not split it.
-            let profile = MeshLodDefaults::from_lod(lod.as_ref());
-            let key = (
-                geometry,
-                serde_json::to_vec(&profile).map_err(|e| Error(e.to_string()))?,
-            );
-            let model = match descriptors.entry(key) {
+            let model = match descriptors.entry(renderer.mesh) {
                 std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    let definition = MeshDefinition::from_renderer(
-                        &file,
-                        row.id,
-                        &renderer,
-                        lod.as_ref(),
-                        |id| projections.get(&id).map(|p| &p.info),
-                    )?;
-                    let versions: Vec<_> = e
-                        .key()
-                        .0
-                        .iter()
-                        .map(|uid| &projections[uid].version)
-                        .collect();
+                    let definition = models.get(&renderer.mesh).ok_or_else(|| {
+                        Error(format!(
+                            "{file} entity {}: missing {}",
+                            row.id,
+                            crate::mesh_source::model_path(renderer.mesh)
+                        ))
+                    })?;
+                    definition.validate(&file, row.id)?;
+                    let mut versions = Vec::with_capacity(definition.levels.len());
+                    for (level, tier) in definition.levels.iter().enumerate() {
+                        let uid = tier.geometry;
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            projections.entry(uid)
+                        {
+                            let item = load(uid).map_err(|e| {
+                                Error(format!("{file} entity {} LOD {level}: {e}", row.id))
+                            })?;
+                            ensure(
+                                item.uid == uid && !item.version.is_empty(),
+                                "wrong geometry projection",
+                            )?;
+                            slot.insert(item);
+                        }
+                        let projection = &projections[&uid];
+                        ensure(
+                            projection.info.ranges.len() == tier.ranges.len(),
+                            &format!(
+                                "{file} entity {} LOD {level}: range count does not match geometry {uid}",
+                                row.id
+                            ),
+                        )?;
+                        versions.push(projection.version.clone());
+                    }
                     let version = digest(
-                        &serde_json::to_vec(&(versions, &definition))
+                        &serde_json::to_vec(&(versions, definition))
                             .map_err(|e| Error(e.to_string()))?,
                     );
                     e.insert(std::sync::Arc::new(ModelTableEntry {
                         version,
-                        definition,
+                        definition: definition.clone(),
                     }))
                     .clone()
                 }
             };
-            resolved = ResolvedInput::from_model(model, &renderer, None, 1.)?;
+            model
+                .definition
+                .validate_renderer(&file, row.id, &renderer)?;
+            resolved = ResolvedInput::from_model(model, &renderer, lod.as_ref(), 1.)?;
         }
         result.insert(row.id, resolved);
     }
     Ok(result)
+}
+
+/// Shared release builder for disk packages, memory packages, cloud and analysis.
+/// The caller has already resolved gameplay defaults on this exact snapshot.
+pub fn release_map(
+    uid: AssetUid,
+    scene: &falx_runtime::fileloader::cooked::SceneAsset,
+    registry: &AssetRegistry,
+    platform: CookPlatform,
+    mut geometry: impl FnMut(AssetUid) -> Result<CookedAsset>,
+) -> Result<crate::partition::BuiltMap> {
+    let doc = SceneToml::from_cooked(uid, scene);
+    let inputs = resolve_inputs(&doc, &registry.models, |id| {
+        let asset = geometry(id)?;
+        let version = digest(&asset.encode()?);
+        project_geometry(id, version, asset)
+    })?;
+    let version = digest(
+        &serde_json::to_vec(&(
+            MAP_VERSION,
+            crate::partition::CELL_UID_NAMESPACE,
+            COOKER_VERSION,
+            platform,
+            scene.lighting_path,
+            &scene.post_process,
+            &doc.0,
+            &inputs,
+        ))
+        .map_err(|e| Error(e.to_string()))?,
+    );
+    let mut map = crate::partition::build_map(
+        &doc,
+        registry,
+        platform,
+        Purpose::Release,
+        &version,
+        &inputs,
+    )?;
+    map.entry.manifest.lighting_path = scene.lighting_path;
+    map.entry.manifest.post_process = scene.post_process;
+    Ok(map)
 }
 
 /// Encode typed map objects for a package writer. The optional hierarchy is an

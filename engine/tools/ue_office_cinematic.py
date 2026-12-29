@@ -261,7 +261,7 @@ def placements(data, orders, used):
         if not renderer:
             continue
         item["file"] = fn = files[renderer["mesh"]]
-        item["surfaces"] = subs = [names[k] for k in renderer["materials"]]
+        item["surfaces"] = subs = [names[k] for k in renderer["draw_materials"]]
         if set(subs) <= HIDDEN:
             item["visible"] = False
         if item["name"] in offsets:
@@ -314,7 +314,7 @@ def refine_props(assets, objects, scans, *, replace_shade=False):
                 assets, item, bool(labels), stock=stock, replace_shade=replace_shade
             )
         if item["surfaces"] == ["MI_Magnifier01"]:
-            assignments[item["id"]] = [*item["mesh_renderer"]["materials"], curves.lens_material(assets)]
+            assignments[item["id"]] = [*item["mesh_renderer"]["draw_materials"], curves.lens_material(assets)]
         if labels and item.get("surfaces") == ["MI_Coffeeshop_ShowboxHZ001"]:
             assignments[item["id"]] = labels[packet_index % len(labels)]
             packet_index += 1
@@ -340,7 +340,7 @@ def describe_detail(manifest, objects, scans, work):
     bindings = binding.spines(assets, scans)
     replacements, assignments = refine_props(assets, objects, scans)
     # A refined mesh may retain some of the original material slots.
-    original = {item["id"]: item["mesh_renderer"]["materials"] for item in objects if "mesh_renderer" in item}
+    original = {item["id"]: item["mesh_renderer"]["draw_materials"] for item in objects if "mesh_renderer" in item}
     generated = {u: index for e in entries for u, index in zip(original[e["id"]], e["mats"], strict=True)}
     for path in sorted((assets / "materials").glob("*.material.toml")):
         surface = tomllib.loads(path.read_text(encoding="utf8"))
@@ -396,7 +396,7 @@ def describe_detail(manifest, objects, scans, work):
     for page in pages:
         if "mesh_renderer" not in page:
             continue
-        mat = page.pop("mesh_renderer")["materials"][0]
+        mat = page.pop("mesh_renderer")["draw_materials"][0]
         mesh = assets / "models" / (page["name"] + ".glb")
         entries.append(dict(page, file=str(mesh.resolve()), mats=[generated[mat]]))
     return manifest
@@ -1025,7 +1025,7 @@ def assemble(args, data, orders, used, items, cams):
     for item in items[len(scene.rows) :]:
         renderer = item.get("mesh_renderer")
         if renderer and item["id"] in assignments:
-            renderer["materials"] = assignments[item["id"]]
+            renderer["draw_materials"] = assignments[item["id"]]
         if renderer and (plane := polished_plane(item)):
             renderer["reflection_plane"] = plane
         if "cell" in item:
@@ -1037,12 +1037,12 @@ def assemble(args, data, orders, used, items, cams):
                 if family not in cover_meshes:
                     cover_meshes[family] = binding.bound_book(assets, office.RAW / item["file"], family)
                 cover_mesh = cover_meshes[family]
-            key = renderer["materials"][0], cell
+            key = renderer["draw_materials"][0], cell
             if key not in variants:
                 variants[key] = book_variant(assets, *key)
-            renderer["materials"] = [variants[key]]
+            renderer["draw_materials"] = [variants[key]]
             if bound:
-                renderer.update(mesh=cover_mesh, materials=[variants[key], spines[volume]])
+                renderer.update(mesh=cover_mesh, draw_materials=[variants[key], spines[volume]])
         components = {"mesh_renderer": renderer} if renderer else {}
         idx = scene.add(
             item["name"],

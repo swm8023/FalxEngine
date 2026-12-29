@@ -208,6 +208,7 @@ impl World {
                 id: root.data.cell.cell_id,
                 owner: None,
                 local_offset: root.data.cell.local_offset,
+                models: &root.data.cell.models,
                 groups: None,
                 decoded: Some(&root),
                 skip: None,

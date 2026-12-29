@@ -150,7 +150,7 @@ export class EditorEngineBridge implements EngineBridge {
         if (target === "scene" && !useStreamProgressStore.getState().phases.scene) markPhase("project", "done");
         markPhase(target, "active", message);
         stage(2, message);
-      }, true)
+      })
         .then(data => {
           signal.throwIfAborted();
           markPhase("scene", "active", "文件已读取，等待挂载");
@@ -190,20 +190,14 @@ export class EditorEngineBridge implements EngineBridge {
     } finally {
       signal.removeEventListener("abort", disposeMap);
     }
-    let opened = bootstrapData;
-    if (maps.legacy) {
-      maps.dispose();
-      opened = await this.client.bootstrap();
-    } else {
-      this.maps = maps;
-      if (engine.attached && maps.status().play) {
-        const play = this.getPlayState();
-        useEditorStore.setState({playStatus:play.status, playActiveScene:play.activeScene});
-      }
-      if (isNative) void this.compileProjectShaders();
+    this.maps = maps;
+    if (engine.attached && maps.status().play) {
+      const play = this.getPlayState();
+      useEditorStore.setState({playStatus:play.status, playActiveScene:play.activeScene});
     }
+    if (isNative) void this.compileProjectShaders();
     signal.throwIfAborted();
-    markPhase("scene", "done", opened.editor_startup_scene);
+    markPhase("scene", "done", bootstrapData.editor_startup_scene);
     markPhase("frame", "active");
     useStreamProgressStore.getState().setProgress(this.client.progress);
     useEditorStore.setState({
@@ -243,9 +237,6 @@ export class EditorEngineBridge implements EngineBridge {
         shaders: Array<{ uid: string; path: string; hash: string }>;
         wesl_hashes: Record<string, string>;
       };
-      if (!this.maps && useEditorStore.getState().playStatus === "editing" && await this.client?.syncRevision(data.project_revision)) {
-        useEditorStore.getState().syncFromBridge();
-      }
       if (!this.lastWatchFingerprint) {
         this.lastWatchFingerprint = data.fingerprint;
         this.lastWeslHashes = data.wesl_hashes ?? {};
@@ -305,25 +296,50 @@ export class EditorEngineBridge implements EngineBridge {
     const state = engine.state() as unknown as EditorStateSnapshot;
     if (this.maps) {
       const tx = this.maps.status();
+      const entity = this.maps.selectedEntity;
       return { ...state, dirty: tx.dirty || state.dirty, undo: !tx.play && tx.undo, redo: !tx.play && tx.redo,
-        activeScene: tx.map, scene: { uid:tx.map, name:state.assets.find(a => a.uid === tx.map)?.packagePath ?? tx.map, entities:[] } };
+        activeScene: tx.map, scene: { uid:tx.map, name:state.assets.find(a => a.uid === tx.map)?.packagePath ?? tx.map, entities: entity ? [entity] : [] } };
     }
     return { ...state, lightingPath: state.lightingPath ?? "deferred" };
   }
 
   async saveProject(): Promise<void> {
     const client = this.reqClient();
+    // New materials and imported definitions must exist before the Map cook.
+    await client.saveFiles();
     if (this.maps) {
+      this.maps.rebase(client.projectRevision);
       await this.maps.save();
       client.projectRevision = this.maps.status().revision;
     }
-    await client.saveFiles();
-    if (this.maps && this.maps.status().revision !== client.projectRevision)
-      this.maps.command("rebase", { revision: client.projectRevision });
   }
 
   readAssetDocument(uid: string) {
     return this.reqClient().readDocument(uid);
+  }
+
+  async readModelDefinition(uid: string) {
+    const maps = this.maps;
+    if (!maps) throw new Error("请先载入地图");
+    await this.reqClient().readDocument(uid, true);
+    if (maps !== this.maps) throw new Error("工程已切换");
+    return maps.command<import("./types").ModelDocument>("model", {uid});
+  }
+  async writeModelDefinition(doc: import("./types").ModelDocument) {
+    const maps = this.maps;
+    if (!maps || !doc.hash) throw new Error("请重新读取模型定义");
+    const map = maps.map;
+    const client = this.reqClient();
+    const status = maps.status();
+    if (status.play || this.getState().dirty) throw new Error("请先停止 Play 并保存工程与地图修改");
+    const { path, content } = maps.command<{path:string;content:string}>("encode_model", {model:doc.model});
+    await client.persistMetaAndHotSwap(null, path, content, doc.hash);
+    if (maps !== this.maps || maps.map !== map || maps.status().play || this.getState().dirty)
+      throw new Error("模型定义已写入，保留了当前编辑状态。请保存修改后重新打开地图");
+    const previous = maps.tree.selected?.key;
+    maps.rebase(client.projectRevision);
+    await maps.open(map, false);
+    if (previous) maps.select(previous);
   }
 
   queryAssets(folder: string, search?: string, kind?: string) {
@@ -335,12 +351,12 @@ export class EditorEngineBridge implements EngineBridge {
     if (this.maps) {
       const response = await fetch("/api/project/rescan", { method:"POST", cache:"no-store" });
       if (!response.ok) throw new Error(await response.text());
-      const data = await fetchRootDocument(this.lifetime.signal, undefined, true);
+      const data = await fetchRootDocument(this.lifetime.signal);
       if (data.project_id !== this.reqEngine().projectId) throw new Error("工程已切换，请重新连接");
-      if (this.maps.status().dirty) throw new Error("存在本地修改，请先保存或撤销");
+      if (this.getState().dirty) throw new Error("存在本地修改，请先保存或撤销");
       await this.maps.open(this.maps.map, false, data);
-      client.attachMap(data);
-    } else await client.rescan();
+      client.attachMap(data, false);
+    } else throw new Error("地图会话尚未就绪");
     useStreamProgressStore.getState().setProgress(client.progress);
     useEditorStore.setState({
       storageLabel: client.label,
@@ -600,9 +616,16 @@ export class EditorEngineBridge implements EngineBridge {
     this.client?.drainPendingDeps();
   }
   switchScene(sceneUid: string) {
-    if (this.maps) return this.maps.open(sceneUid, false);
-    this.reqEngine().call("editor_switch_scene", sceneUid);
-    this.client?.drainPendingDeps();
+    if (this.maps) {
+      const state = this.reqEngine().state();
+      const record = state.assets?.find(asset => asset.uid === sceneUid);
+      if (record && state.pendingWrites?.includes(record.sourceFile)) {
+        throw new Error("请先保存新场景，再打开地图");
+      }
+      this.maps.rebase(this.reqClient().projectRevision);
+      return this.maps.open(sceneUid, false);
+    }
+    throw new Error("地图会话尚未就绪");
   }
   previewCamera(pose: ViewPose, cut: boolean): void {
     const engine = this.reqEngine();
@@ -633,6 +656,7 @@ export class EditorEngineBridge implements EngineBridge {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(camera));
     engine.call("editor_set_entity_camera", id);
+    this.maps?.refresh();
   }
   focusEntity(id: number, aspect: number): void {
     try {
@@ -663,22 +687,33 @@ export class EditorEngineBridge implements EngineBridge {
   }
 
   addEntity(kind: string, parentId: number, assetUid = ""): void {
-    this.reqEngine().call("editor_add_entity", kind, parentId, assetUid);
+    const engine = this.reqEngine();
+    engine.call("editor_add_entity", kind, parentId, assetUid);
+    if (this.maps) {
+      const id = Number(engine.decoder.decode(engine.output()));
+      this.maps.refresh();
+      if (id) useEditorStore.getState().selectEntity(id);
+    }
     this.client?.drainPendingDeps();
   }
   deleteEntity(id: number): void {
     this.reqEngine().call("editor_delete_entity", id);
+    this.maps?.refresh();
   }
   duplicateEntity(id: number): number {
     const engine = this.reqEngine();
     engine.call("editor_duplicate_entity", id);
-    return Number(engine.decoder.decode(engine.output())) || 0;
+    const created = Number(engine.decoder.decode(engine.output())) || 0;
+    this.maps?.refresh();
+    return created;
   }
   reparentEntity(id: number, parentId: number): void {
     this.reqEngine().call("editor_reparent_entity", id, parentId);
+    this.maps?.refresh();
   }
   renameEntity(id: number, name: string): void {
     this.reqEngine().call("editor_rename_entity", id, name);
+    this.maps?.refresh();
   }
   setTransform(
     id: number,
@@ -699,37 +734,45 @@ export class EditorEngineBridge implements EngineBridge {
       scale[1],
       scale[2]
     );
+    this.maps?.refresh();
   }
   setVisibility(id: number, visible: boolean): void {
     this.reqEngine().call("editor_set_visibility", id, visible);
+    this.maps?.refresh();
   }
   setEntityMaterial(id: number, slot: number, matUid: string): void {
     this.reqEngine().call("editor_set_entity_material", id, slot, matUid);
+    this.maps?.refresh();
     this.client?.drainPendingDeps();
   }
   setEntityShadows(id: number, cast: boolean, receive: boolean): void {
     this.reqEngine().call("editor_set_entity_shadows", id, cast, receive);
+    this.maps?.refresh();
   }
   setReflectionPlane(id: number, plane: [number, number, number, number] | null): void {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(plane));
     engine.call("editor_set_reflection_plane", id);
+    this.maps?.refresh();
   }
   setEntityLight(id: number, light: unknown): void {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(light));
     engine.call("editor_set_entity_light", id);
+    this.maps?.refresh();
   }
   setEntityEnvironment(id: number, env: unknown): void {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(env));
     engine.call("editor_set_entity_environment", id);
+    this.maps?.refresh();
     this.client?.drainPendingDeps();
   }
   setEntityAnimator(id: number, anim: unknown | null): void {
     const engine = this.reqEngine();
     engine.input(anim ? JSON.stringify(anim) : "");
     engine.call("editor_set_entity_animator", id);
+    this.maps?.refresh();
     this.client?.drainPendingDeps();
   }
 
@@ -900,6 +943,7 @@ export class EditorEngineBridge implements EngineBridge {
       })
     );
     engine.call("editor_component_command");
+    this.maps?.refresh();
     this.client?.drainPendingDeps();
   }
 
@@ -920,18 +964,21 @@ export class EditorEngineBridge implements EngineBridge {
       })
     );
     engine.call("editor_component_command");
+    this.maps?.refresh();
     this.client?.drainPendingDeps();
   }
 
   moveEntity(id: number, parent: number, index: number): void {
     this.reqEngine().call("editor_move_entity", id, parent, index);
+    this.maps?.refresh();
   }
 
   async playStart(signal: AbortSignal): Promise<void> {
     const active = AbortSignal.any([signal, this.lifetime.signal]);
+    if (!this.maps) throw new Error("请先载入地图");
+    this.maps.rebase(this.reqClient().projectRevision);
     await startPlaySession(this.reqEngine(), active);
-    if (this.maps) return this.maps.startPlay(active);
-    this.client?.drainPendingDeps();
+    return this.maps.startPlay(active);
   }
 
   playPause(paused: boolean): void {

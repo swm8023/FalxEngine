@@ -57,7 +57,7 @@ fn start() -> Application {
         format!(
             r#"
         format = "falx.ecs"
-        version = 1
+        version = 2
         kind = "scene"
         next_id = 4
         uid = "e8784d57-17c9-5250-b7a8-fceb614b8e20"

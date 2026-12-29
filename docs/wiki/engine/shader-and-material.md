@@ -176,13 +176,15 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 
 ## 网格档位与材质槽
 
-[MeshDefinition](../../../engine/runtime/scene/components/mesh_definition.rs)保存逻辑模型 UID、局部包围盒、稳定材质槽、各档几何和默认 LOD 参数。每档的 `ranges` 按绘制次序列出槽 ID，允许重复、重排和省略。原有 `mesh`、`lod_meshes` 和位置材质数组可由兼容路径解析。换档只改变目标和已提交资源，逻辑模型 UID 保持不变。
+[MeshDefinition](../../../engine/runtime/scene/components/mesh_definition.rs)保存逻辑模型 UID、局部包围盒、稳定材质槽、各档几何和默认 LOD 参数。每档的 `ranges` 按绘制次序列出槽 ID，允许重复、重排和省略。[模型源文件](../../../engine/tools/resource-build/mesh_source.rs)位于 `assets/meshes/<uid>.mesh.toml`。导入几何时生成，重导入按稳定槽保留名称、默认材质、单档例外和 LOD 参数。多档模型可独立编排，场景里的 `falx.mesh_renderer.mesh` 只指向这份逻辑模型。不同实例可分别指定 `material_overrides`、距离倍率和范围。
 
 例如 LOD0 有 Body、Weapon 两个槽，LOD1 的绘制段顺序相反。为 Weapon 配置一次材质即可跨档复用。若只有 LOD1 需要低成本的身体材质，给 Body 增加 `lod = 1` 的覆盖。目标几何没有的槽不会产生读取，清除例外后恢复继承。
 
-[槽位解析](../../../engine/runtime/scene/components/mesh_definition.rs)逐绘制段查找玩法覆盖、实例覆盖、旧版位置值、模型单档例外和共享默认值。玩法与实例各自优先匹配具体档位。没有材质时走回退。旧数组中的空位仍保留原索引。模型描述随地图文件中的局部表到达，目标档不使用的槽无需申请贴图。
+在[中央塔的模型源文件](../../../examples/world-streaming-demo/assets/meshes/c4ab358f-efeb-541f-b963-91865d21f273.mesh.toml)中，`[lod]` 的距离阈值为 40、100、200 米，`[[slots]]` 定义共享槽 `main`。`[[levels]]` 的出现顺序依次对应 LOD0、LOD1、LOD2。三档的 `ranges` 都是 `["main"]`。近档引用球体并继承默认材质，后两档引用同一份立方体，各自用 `exceptions` 指定不同材质。[场景](../../../examples/world-streaming-demo/assets/scenes/world.scene.toml)中 `CentralTower_Detail` 的渲染组件只存模型 UID。只改一座塔的某一档可参考[西侧哨站](../../../examples/world-streaming-demo/assets/scenes/sublevels/outpost_west.scene.toml)对 `main` 的实例覆盖。
 
-[分区地图检查器](../../../engine/editor/ui/src/panels/inspector/MeshRendererInspector.tsx)在共享区按稳定槽列出材质。下方选择全部或单档查看阈值、几何、绘制段、有效材质和来源。目标、预取、当前档和已绑定几何分别展示。切换查看范围只改变界面。显式预览才打开资产，编辑实例覆盖、恢复继承与撤销通过地图事务提交。
+[槽位解析](../../../engine/runtime/scene/components/mesh_definition.rs)逐绘制段查找玩法覆盖、实例覆盖、模型单档例外和共享默认值。玩法与实例各自优先匹配具体档位。没有材质时走回退。缺少稳定槽的导入绘制段通过几何 UID 和段号区分。模型描述随地图文件中的局部表到达，目标档不使用的槽无需申请贴图。
+
+[地图检查器](../../../engine/editor/ui/src/panels/inspector/MeshRendererInspector.tsx)在共享区按稳定槽列出材质。下方选择全部或单档查看阈值、几何、绘制段、有效材质和来源。目标、预取、当前档和已绑定几何分别展示。切换查看范围只改变界面。显式预览才打开资产，编辑实例覆盖、恢复继承与撤销通过地图事务提交。编辑模型默认值时单独读取源文件，保存时按文件哈希检查冲突。先保存地图上的待提交修改，刷新后所有引用该模型的实例使用新默认值。
 
 [渲染准备](../../../engine/runtime/scene/streaming/lod_cut.rs)先读所选几何，再解析实际命中的材质。需要的贴图来自已解析材质的纹理绑定。材质继承关系用于构建，父材质 UID 不会作为贴图下载。切档时保留上一份可用的绑定，目标几何、材质和纹理满足各自阶段后再提交。只做 CPU 骨骼采样不触发这条绘制链。
 

@@ -1,10 +1,10 @@
 //! World-local model metadata. A decoded file owns a temporary remap, while
 //! installed entities retain their own references independently of Cell membership.
 //! No descriptor holds loaded geometry, leases or the committed MeshBinding.
-use super::components::{LodMeshRef, MaterialOverride, MeshDefinition, MeshDraw, MeshRendererSpec};
+use super::components::{MaterialOverride, MeshDefinition, MeshDraw, MeshRendererSpec};
 use crate::{
     ecs::{Component, EcsWorld, Entity, Resource, lifecycle::HookContext, world::DeferredWorld},
-    fileloader::{cooked::Lightmap, ecs_asset::ComponentFields, uid::AssetUid},
+    fileloader::{cooked::Lightmap, uid::AssetUid},
     foundation::{Error, Result, collections::HashMap},
 };
 use std::sync::{
@@ -46,33 +46,19 @@ struct Descriptor {
     generation: u32,
     references: usize,
     model: MeshDefinition,
+    // A direct procedural geometry gets its range names from the loaded payload.
+    geometry_only: bool,
 }
 
-/// The legacy lists are present only for unmigrated source projections.
-#[derive(Default, Hash, PartialEq, Eq)]
-struct Assignments {
-    named: Vec<MaterialOverride>,
-    base: Vec<Option<AssetUid>>,
-    tiers: Vec<LodMeshRef>,
-}
-
-impl Assignments {
-    fn positions(&self, lod: u8) -> &[Option<AssetUid>] {
-        match lod.checked_sub(1).and_then(|i| self.tiers.get(i as usize)) {
-            Some(LodMeshRef::Positional { materials, .. }) => materials,
-            Some(LodMeshRef::Mesh(_)) => &[],
-            None => &self.base,
-        }
-    }
-}
+type Assignments = Arc<[MaterialOverride]>;
 
 #[derive(Resource, Default)]
 pub struct MeshDescriptors {
     by_key: HashMap<MeshKey, MeshHandle>,
     models: Vec<Option<Descriptor>>,
     free: Vec<u32>,
-    overrides: HashMap<Arc<Assignments>, u32>,
-    lists: Vec<Option<(Arc<Assignments>, usize)>>,
+    overrides: HashMap<Assignments, u32>,
+    lists: Vec<Option<(Assignments, usize)>>,
     free_lists: Vec<u32>,
 }
 
@@ -109,7 +95,7 @@ impl MeshDescriptors {
         self.descriptor(h).map_or(0, |m| m.references)
     }
 
-    /// Version is the effective per-model revision, including resolved legacy inputs.
+    /// Version is the effective per-model revision, including geometry and slot metadata.
     /// The caller may discard its entire decode buffer after registration.
     pub fn remap(
         &mut self,
@@ -127,6 +113,7 @@ impl MeshDescriptors {
                     platform: platform.into(),
                 },
                 model,
+                false,
             ) {
                 Ok(h) => handles.0.push(h),
                 Err(e) => {
@@ -138,10 +125,39 @@ impl MeshDescriptors {
         Ok(handles)
     }
 
-    fn register(&mut self, file: &str, key: MeshKey, model: MeshDefinition) -> Result<MeshHandle> {
+    /// Repeated source instances share the descriptor without copying its levels or strings.
+    pub(crate) fn retain_source(
+        &mut self,
+        version: u64,
+        model: &MeshDefinition,
+    ) -> Result<MeshRemap> {
+        let key = MeshKey {
+            uid: model.uid,
+            version,
+            platform: "preview".into(),
+        };
+        if let Some(handle) = self.find(&key) {
+            if self.get(handle) != Some(model) {
+                return Err(Error(format!(
+                    "source: conflicting Mesh definition for {key:?}"
+                )));
+            }
+            return self.retain(handle);
+        }
+        self.register("source", key, model.clone(), false)
+            .map(|handle| MeshRemap(vec![handle]))
+    }
+
+    fn register(
+        &mut self,
+        file: &str,
+        key: MeshKey,
+        model: MeshDefinition,
+        geometry_only: bool,
+    ) -> Result<MeshHandle> {
         if let Some(h) = self.find(&key) {
             let entry = self.models[h.slot as usize].as_mut().unwrap();
-            if entry.model != model {
+            if entry.model != model || entry.geometry_only != geometry_only {
                 return Err(Error(format!(
                     "{file}: conflicting Mesh definition for {key:?}"
                 )));
@@ -152,7 +168,9 @@ impl MeshDescriptors {
         if key.platform.is_empty() {
             return Err(Error(format!("{file}: missing Mesh platform")));
         }
-        model.validate(file, 0)?;
+        if !geometry_only {
+            model.validate(file, 0)?;
+        }
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let generation = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -173,6 +191,7 @@ impl MeshDescriptors {
             generation,
             references: 1,
             model,
+            geometry_only,
         });
         Ok(h)
     }
@@ -207,11 +226,11 @@ impl MeshDescriptors {
 
     // Private one-based index. Its lifetime is exactly the lifetime of the
     // immutable ECS component. It never appears in handles or async messages.
-    fn acquire_list(&mut self, list: Assignments) -> Result<u32> {
-        if list == Assignments::default() {
+    fn acquire_list(&mut self, list: Vec<MaterialOverride>) -> Result<u32> {
+        if list.is_empty() {
             return Ok(0);
         }
-        if let Some(&id) = self.overrides.get(&list) {
+        if let Some(&id) = self.overrides.get(list.as_slice()) {
             self.lists[id as usize - 1].as_mut().unwrap().1 += 1;
             return Ok(id);
         }
@@ -224,7 +243,7 @@ impl MeshDescriptors {
             self.lists.push(None);
             self.lists.len() as u32
         };
-        let list = Arc::new(list);
+        let list: Assignments = list.into();
         self.overrides.insert(list.clone(), id);
         self.lists[id as usize - 1] = Some((list, 1));
         Ok(id)
@@ -244,23 +263,25 @@ impl MeshDescriptors {
         }
     }
 
-    fn list(&self, renderer: &CompactMeshRenderer) -> Option<&Assignments> {
+    pub(crate) fn geometry_only(&self, h: MeshHandle) -> bool {
+        self.descriptor(h).is_some_and(|m| m.geometry_only)
+    }
+
+    pub(crate) fn list(&self, renderer: &MeshRenderer) -> Option<&Arc<[MaterialOverride]>> {
         let i = renderer.list().checked_sub(1)?;
         Some(&self.lists[i as usize].as_ref().unwrap().0)
     }
 
     pub fn resolve(
         &self,
-        renderer: &CompactMeshRenderer,
+        renderer: &MeshRenderer,
         lod: u8,
         gameplay: &[MaterialOverride],
     ) -> Result<MeshDraw> {
         let model = self.get(renderer.model).ok_or_else(stale)?;
-        let overrides = self.list(renderer);
         model.draw(
             lod,
-            overrides.map_or(&[], |v| v.positions(lod)),
-            overrides.map_or(&[], |v| &v.named),
+            self.list(renderer).map_or(&[], |a| a.as_ref()),
             gameplay,
         )
     }
@@ -272,22 +293,22 @@ const LIST_MASK: u32 = RECEIVE - 1;
 
 /// Logical renderer for the compact installation path. Retain before replacing,
 /// and release on discard, including despawn. No persistent runtime indices.
-#[derive(Component, Debug)]
+#[derive(Component, Debug, PartialEq, Eq)]
 #[component(immutable, on_discard = discard_renderer)]
-pub struct CompactMeshRenderer {
+pub struct MeshRenderer {
     model: MeshHandle,
     flags_and_list: u32,
     pub render_layer_mask: u32,
 }
 
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct MeshExtras {
     pub lightmap: Option<Lightmap>,
     pub reflection_plane: Option<[f32; 4]>,
 }
 
 fn discard_renderer(mut world: DeferredWorld, context: HookContext) {
-    let renderer = world.get::<CompactMeshRenderer>(context.entity).unwrap();
+    let renderer = world.get::<MeshRenderer>(context.entity).unwrap();
     let (h, id) = (renderer.model, renderer.list());
     if let Some(mut table) = world.get_resource_mut::<MeshDescriptors>()
         && table.get(h).is_some()
@@ -297,7 +318,7 @@ fn discard_renderer(mut world: DeferredWorld, context: HookContext) {
     }
 }
 
-impl CompactMeshRenderer {
+impl MeshRenderer {
     pub fn handle(&self) -> MeshHandle {
         self.model
     }
@@ -326,15 +347,18 @@ impl CompactMeshRenderer {
         let mut table = world
             .get_resource_mut::<MeshDescriptors>()
             .ok_or_else(stale)?;
-        table
-            .get(model)
-            .ok_or_else(stale)?
-            .validate_renderer("install", source_id, &spec)?;
-        let mut flags_and_list = table.acquire_list(Assignments {
-            named: spec.material_overrides,
-            base: spec.materials,
-            tiers: spec.lod_meshes,
-        })?;
+        if table.geometry_only(model) {
+            spec.validate()?;
+            if table.key(model).ok_or_else(stale)?.uid != spec.mesh {
+                return Err(stale());
+            }
+        } else {
+            table
+                .get(model)
+                .ok_or_else(stale)?
+                .validate_renderer("install", source_id, &spec)?;
+        }
+        let mut flags_and_list = table.acquire_list(spec.material_overrides)?;
         table.models[model.slot as usize]
             .as_mut()
             .unwrap()
@@ -344,9 +368,6 @@ impl CompactMeshRenderer {
         }
         if spec.receive_shadow {
             flags_and_list |= RECEIVE;
-        }
-        if world.get::<super::MeshRenderer>(entity).is_some() {
-            <MeshRendererSpec as ComponentFields>::remove(world, entity);
         }
         let mut e = world.entity_mut(entity);
         if spec.lightmap.is_some() || spec.reflection_plane.is_some() {
@@ -365,6 +386,88 @@ impl CompactMeshRenderer {
         Ok(())
     }
 
+    /// Create or update an unsaved renderer. Reuse an existing model identity for edits.
+    pub fn install_geometry(
+        world: &mut EcsWorld,
+        entity: Entity,
+        spec: MeshRendererSpec,
+    ) -> Result<()> {
+        let previous = world.get::<Self>(entity).map(Self::handle);
+        let mut table = world.get_resource_or_init::<MeshDescriptors>();
+        if let Some(handle) =
+            previous.filter(|h| table.key(*h).is_some_and(|key| key.uid == spec.mesh))
+        {
+            return Self::install(world, entity, handle, spec);
+        }
+        let key = MeshKey {
+            uid: spec.mesh,
+            version: 0,
+            platform: "procedural".into(),
+        };
+        let handle = if let Some(handle) = table.find(&key) {
+            return Self::install(world, entity, handle, spec);
+        } else {
+            table.register(
+                "geometry",
+                key,
+                MeshDefinition {
+                    uid: spec.mesh,
+                    aabb_min: [-0.5; 3],
+                    aabb_max: [0.5; 3],
+                    levels: vec![super::components::MeshLevel {
+                        geometry: spec.mesh,
+                        ranges: vec![],
+                        exceptions: vec![],
+                    }],
+                    slots: vec![],
+                    lod: super::components::MeshLodDefaults::from_lod(None),
+                },
+                true,
+            )?
+        };
+        let result = Self::install(world, entity, handle, spec);
+        world.resource_mut::<MeshDescriptors>().drop_model(handle);
+        result
+    }
+
+    /// Read only the committed draw, with an initial geometry preview before the first frame.
+    pub fn projection(world: &EcsWorld, entity: Entity) -> Option<super::MeshProjection> {
+        use super::{AssetHandle, streaming::lod_cut::MeshBinding};
+        let r = world.get::<Self>(entity)?;
+        let extras = world.get::<MeshExtras>(entity);
+        let binding = world.get::<MeshBinding>(entity);
+        let (mesh, materials) = if let Some(b) = binding {
+            (
+                b.mesh_uid()?,
+                b.materials()
+                    .iter()
+                    .map(|m| m.map(AssetHandle::unresolved))
+                    .collect(),
+            )
+        } else {
+            let table = world.get_resource::<MeshDescriptors>()?;
+            let model = table.get(r.handle())?;
+            let draw = table.resolve(r, model.lod.entry_lod, &[]).ok()?;
+            (
+                draw.geometry,
+                draw.ranges
+                    .into_iter()
+                    .map(|range| range.material.map(AssetHandle::unresolved))
+                    .collect(),
+            )
+        };
+        Some(super::MeshProjection {
+            mesh: AssetHandle::unresolved(mesh),
+            materials,
+            cast_shadow: r.cast_shadow(),
+            receive_shadow: r.receive_shadow(),
+            lightmap: binding
+                .map_or_else(|| extras.and_then(|v| v.lightmap), MeshBinding::lightmap),
+            reflection_plane: extras.and_then(|v| v.reflection_plane),
+            render_layer_mask: r.render_layer_mask,
+        })
+    }
+
     pub fn remove(world: &mut EcsWorld, entity: Entity) {
         world.entity_mut(entity).remove::<(Self, MeshExtras)>();
     }
@@ -378,9 +481,7 @@ impl CompactMeshRenderer {
         let list = table.list(self);
         Ok(MeshRendererSpec {
             mesh,
-            materials: list.map_or_else(Vec::new, |v| v.base.clone()),
-            material_overrides: list.map_or_else(Vec::new, |v| v.named.clone()),
-            lod_meshes: list.map_or_else(Vec::new, |v| v.tiers.clone()),
+            material_overrides: list.map_or_else(Vec::new, |v| v.to_vec()),
             render_layer_mask: self.render_layer_mask,
             cast_shadow: self.cast_shadow(),
             receive_shadow: self.receive_shadow(),
@@ -400,15 +501,6 @@ pub struct MeshMemory {
 
 fn buffer<T>(values: &Vec<T>) -> usize {
     values.capacity() * size_of::<T>()
-}
-fn legacy_heap(tiers: &[LodMeshRef]) -> usize {
-    tiers
-        .iter()
-        .map(|t| match t {
-            LodMeshRef::Mesh(_) => 0,
-            LodMeshRef::Positional { materials, .. } => buffer(materials),
-        })
-        .sum()
 }
 
 impl MeshDescriptors {
@@ -451,12 +543,8 @@ impl MeshDescriptors {
         }
         for a in self.overrides.keys() {
             bytes.override_heap += header
-                + size_of::<Assignments>()
-                + buffer(&a.base)
-                + buffer(&a.tiers)
-                + legacy_heap(&a.tiers)
-                + buffer(&a.named)
-                + a.named.iter().map(|v| v.slot.capacity()).sum::<usize>();
+                + std::mem::size_of_val(a.as_ref())
+                + a.iter().map(|v| v.slot.capacity()).sum::<usize>();
         }
         bytes
     }
@@ -472,7 +560,7 @@ mod tests {
         },
         residency::AssetLifecycleManager,
         scene::{
-            AssetStore, CellMembership, MeshRenderer,
+            AssetStore, CellMembership,
             components::mesh_definition::tests::{tower, uid},
             streaming::lod_cut::MeshBinding,
         },
@@ -484,12 +572,7 @@ mod tests {
 
     #[test]
     fn tower_two_cells_and_detached_owner() {
-        let (mut def, mut spec) = tower();
-        let legacy = spec.clone();
-        def.uid = uid("tower");
-        spec.mesh = def.uid;
-        spec.lod_meshes.clear();
-        spec.materials.clear();
+        let (def, spec) = tower();
         let stone = uid("stone");
         let mut world = EcsWorld::new();
         world.init_resource::<MeshDescriptors>();
@@ -518,7 +601,7 @@ mod tests {
             let e = world
                 .spawn((PersistentId(n + 1), CellMembership(CellId(cell))))
                 .id();
-            CompactMeshRenderer::install(&mut world, e, index.unwrap(), spec.clone()).unwrap();
+            MeshRenderer::install(&mut world, e, index.unwrap(), spec.clone()).unwrap();
             entities.push(e);
         }
         let mut table = world.resource_mut::<MeshDescriptors>();
@@ -541,12 +624,11 @@ mod tests {
             dual_state: false,
             baked_model: None,
         });
-        CompactMeshRenderer::install(&mut world, detached, handle, edited.clone()).unwrap();
+        MeshRenderer::install(&mut world, detached, handle, edited.clone()).unwrap();
         assert_eq!(capture(&world, detached), edited);
-        assert!(world.get::<MeshRenderer>(detached).is_none());
         assert!(world.get::<MeshBinding>(detached).is_none());
         let draw = |world: &EcsWorld, e: Entity, lod| {
-            let r = world.get::<CompactMeshRenderer>(e).unwrap();
+            let r = world.get::<MeshRenderer>(e).unwrap();
             world
                 .resource::<MeshDescriptors>()
                 .resolve(r, lod, &[])
@@ -555,10 +637,10 @@ mod tests {
         let table = world.resource::<MeshDescriptors>();
         assert_eq!(table.references(handle), 10000);
         assert_eq!(table.overrides.len(), 1);
-        assert_eq!(size_of::<CompactMeshRenderer>(), 16);
+        assert_eq!(size_of::<MeshRenderer>(), 16);
         println!(
             "10000 towers: inline compact={} extras={} compat={} binding={} table={} heap={:?}",
-            size_of::<CompactMeshRenderer>(),
+            size_of::<MeshRenderer>(),
             size_of::<MeshExtras>(),
             size_of::<MeshRenderer>(),
             size_of::<MeshBinding>(),
@@ -594,7 +676,7 @@ mod tests {
             world.despawn(e);
         }
         assert_eq!(world.resource::<MeshDescriptors>().references(handle), 1);
-        CompactMeshRenderer::install(&mut world, detached, handle, spec.clone()).unwrap();
+        MeshRenderer::install(&mut world, detached, handle, spec.clone()).unwrap();
         assert_eq!(capture(&world, detached), spec);
         assert!(world.get::<MeshExtras>(detached).is_none());
         assert_eq!(draw(&world, detached, 2).ranges[0].material, Some(stone));
@@ -617,21 +699,12 @@ mod tests {
         assert!(table.get(next).is_some());
         table.release(pending).unwrap();
         assert!(table.get(next).is_none());
-
-        let compatibility = legacy.renderer(None);
-        println!(
-            "compat: logical heap={} positional heap={} extra meshes heap={} extra column={} authored column={}",
-            buffer(&spec.renderer(None).materials),
-            buffer(&compatibility.materials),
-            legacy_heap(&legacy.lod_meshes) + std::mem::size_of_val(legacy.lod_meshes.as_slice()),
-            size_of::<Box<[LodMeshRef]>>(),
-            size_of::<crate::scene::AuthoredMaterialOverrides>()
-        );
     }
 
     #[test]
-    fn reimport_legacy_projection_rejects_stale_and_conflicting_handles() {
-        let (def, spec) = tower();
+    fn reimport_rejects_stale_and_conflicting_handles() {
+        let (def, mut spec) = tower();
+        spec.set_material("10", None, Some(uid("paint")));
         let mut world = EcsWorld::new();
         world.init_resource::<MeshDescriptors>();
         let mut table = world.resource_mut::<MeshDescriptors>();
@@ -663,11 +736,11 @@ mod tests {
         let x = world.spawn(PersistentId(1)).id();
         let y = world.spawn(PersistentId(2)).id();
         for e in [x, y] {
-            CompactMeshRenderer::install(&mut world, e, old, spec.clone()).unwrap();
+            MeshRenderer::install(&mut world, e, old, spec.clone()).unwrap();
         }
         assert_eq!(world.resource::<MeshDescriptors>().overrides.len(), 1);
         world.resource_mut::<MeshDescriptors>().release(a).unwrap();
-        CompactMeshRenderer::install(&mut world, x, new, spec.clone()).unwrap();
+        MeshRenderer::install(&mut world, x, new, spec.clone()).unwrap();
         world.resource_mut::<MeshDescriptors>().release(b).unwrap();
         let table = world.resource::<MeshDescriptors>();
         assert_eq!(
@@ -681,15 +754,16 @@ mod tests {
         assert_eq!(capture(&world, x), spec);
         let mut invalid = spec.clone();
         invalid.set_material("20", Some(2), Some(uid("invalid")));
-        assert!(CompactMeshRenderer::install(&mut world, x, new, invalid).is_err());
+        assert!(MeshRenderer::install(&mut world, x, new, invalid).is_err());
         assert_eq!(capture(&world, x), spec);
         let row = Record::capture(&world, y).unwrap();
         row.install(&mut world, y).unwrap();
-        assert!(world.get::<CompactMeshRenderer>(y).is_none());
+        assert_eq!(world.get::<MeshRenderer>(y).unwrap().handle(), old);
         assert_eq!(capture(&world, y), spec);
-        assert!(CompactMeshRenderer::install(&mut world, x, old, spec.clone()).is_err());
+        MeshRenderer::remove(&mut world, y);
+        assert!(MeshRenderer::install(&mut world, x, old, spec.clone()).is_err());
         assert_eq!(capture(&world, x), spec);
-        CompactMeshRenderer::remove(&mut world, x);
+        MeshRenderer::remove(&mut world, x);
         assert!(world.resource::<MeshDescriptors>().is_empty());
         assert!(world.resource::<MeshDescriptors>().overrides.is_empty());
     }

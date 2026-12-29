@@ -5,7 +5,8 @@
 mod cell_install;
 mod cell_models;
 pub use cell_install::{DeliverMap, MapDelivery};
-pub use cell_models::install_cell_models;
+pub(crate) use cell_models::install_source_revision;
+pub use cell_models::{install_cell_models, install_source_model};
 pub mod cell_box;
 pub mod demand;
 pub mod dependency;
@@ -160,10 +161,8 @@ mod tests {
             transform: Transform::default(),
             visible: true,
             mesh_renderer: Some(MeshRendererData {
-                lod_meshes: vec![],
                 material_overrides: vec![],
                 mesh: prop_mesh,
-                materials: vec![None],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -177,6 +176,7 @@ mod tests {
         }
         .record(0);
         let cell64 = CellAsset {
+            models: Default::default(),
             cell_id: CellId(1),
             name: "bucket_64m".into(),
             local_offset: Transform::default(),
@@ -199,27 +199,22 @@ mod tests {
             scale: [1.0; 3],
         });
         bldg_rec.put(Visible { value: true });
+        bldg_rec.put(
+            serde_json::from_value::<MeshRendererSpec>(serde_json::json!({
+                "mesh":lod0_mesh
+            }))
+            .unwrap(),
+        );
         bldg_rec.put(LodSpec {
-            lod_range: 200.0,
+            lod_range: Some(200.0),
+            distance_scale: 1.,
             metric: LodMetric::Distance,
             hysteresis_ratio: 0.1,
             preload_margin_ratio: 0.15,
             levels: vec![
-                LodLevelSpec {
-                    mesh: lod0_mesh,
-                    materials: vec![None],
-                    threshold: 40.0,
-                },
-                LodLevelSpec {
-                    mesh: lod1_mesh,
-                    materials: vec![None],
-                    threshold: 100.0,
-                },
-                LodLevelSpec {
-                    mesh: lod2_mesh,
-                    materials: vec![None],
-                    threshold: 200.0,
-                },
+                LodLevelSpec { threshold: 40.0 },
+                LodLevelSpec { threshold: 100.0 },
+                LodLevelSpec { threshold: 200.0 },
             ],
             entry_lod: 2,
             represents_group: None,
@@ -230,7 +225,18 @@ mod tests {
         bldg_rec.put(DataLayersSpec {
             layers: vec!["city".into()],
         });
+        let info = crate::scene::assets::fallback_cube_mesh().geometry_info();
+        let model = crate::scene::components::MeshDefinition::from_geometries(
+            "world",
+            1,
+            lod0_mesh,
+            &[lod0_mesh, lod1_mesh, lod2_mesh],
+            bldg_rec.read::<LodSpec>().unwrap().as_ref(),
+            |_| Some(&info),
+        )
+        .unwrap();
         let cell256 = CellAsset {
+            models: [(lod0_mesh, model)].into(),
             cell_id: CellId(2),
             name: "bucket_256m".into(),
             local_offset: Transform::default(),
@@ -254,10 +260,8 @@ mod tests {
         });
         proxy_rec.put(Visible { value: true });
         proxy_rec.put(MeshRendererSpec {
-            lod_meshes: vec![],
             material_overrides: vec![],
             mesh: proxy_mesh,
-            materials: vec![None],
             cast_shadow: false,
             receive_shadow: false,
             lightmap: None,
@@ -265,7 +269,8 @@ mod tests {
             render_layer_mask: 1,
         });
         proxy_rec.put(LodSpec {
-            lod_range: 800.0,
+            lod_range: Some(800.0),
+            distance_scale: 1.,
             metric: LodMetric::Distance,
             hysteresis_ratio: 0.1,
             preload_margin_ratio: 0.15,
@@ -277,6 +282,7 @@ mod tests {
             bounds_override: Some(([0.0; 3], 10.0)),
         });
         let cell1024 = CellAsset {
+            models: Default::default(),
             cell_id: CellId(3),
             name: "bucket_1024m".into(),
             local_offset: Transform::default(),
@@ -432,7 +438,7 @@ mod tests {
                 .ecs
                 .get::<crate::scene::MeshRenderer>(proxy_e)
                 .unwrap()
-                .cast_shadow,
+                .cast_shadow(),
             "MeshRenderFlags must preserve cast_shadow=false on HLOD"
         );
         assert_eq!(
@@ -737,10 +743,8 @@ mod tests {
             });
             r.put(Visible { value: true });
             r.put(MeshRendererSpec {
-                lod_meshes: vec![],
                 material_overrides: vec![],
                 mesh,
-                materials: vec![None],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -753,6 +757,7 @@ mod tests {
 
         // Group 100 (HLOD1, split at 300m, exit at 330m) -> Group 10 (HLOD0, split at 120m, exit at 132m) -> fine_a & fine_b
         let cell_fine = CellAsset {
+            models: Default::default(),
             cell_id: CellId(1),
             name: "fine".into(),
             local_offset: Transform::default(),
@@ -762,7 +767,7 @@ mod tests {
                     "FineA",
                     fine_a_mesh,
                     LodSpec {
-                        lod_range: 120.0,
+                        lod_range: Some(120.0),
                         parent_group: Some(10),
                         ..LodSpec::default()
                     },
@@ -772,7 +777,7 @@ mod tests {
                     "FineB",
                     fine_b_mesh,
                     LodSpec {
-                        lod_range: 120.0,
+                        lod_range: Some(120.0),
                         parent_group: Some(10),
                         ..LodSpec::default()
                     },
@@ -781,6 +786,7 @@ mod tests {
             asset_summary: vec![],
         };
         let cell_hlod0 = CellAsset {
+            models: Default::default(),
             cell_id: CellId(2),
             name: "hlod0".into(),
             local_offset: Transform::default(),
@@ -789,7 +795,7 @@ mod tests {
                 "Hlod0Cluster",
                 hlod0_mesh,
                 LodSpec {
-                    lod_range: 300.0,
+                    lod_range: Some(300.0),
                     represents_group: Some(10),
                     parent_group: Some(100),
                     split_threshold: Some(120.0),
@@ -800,6 +806,7 @@ mod tests {
             asset_summary: vec![],
         };
         let cell_hlod1 = CellAsset {
+            models: Default::default(),
             cell_id: CellId(3),
             name: "hlod1".into(),
             local_offset: Transform::default(),
@@ -808,7 +815,7 @@ mod tests {
                 "Hlod1District",
                 hlod1_mesh,
                 LodSpec {
-                    lod_range: 900.0,
+                    lod_range: Some(900.0),
                     represents_group: Some(100),
                     parent_group: None,
                     split_threshold: Some(300.0),
@@ -1024,6 +1031,7 @@ mod tests {
         let mesh_uid = AssetUid::deterministic("alw", "landmark");
 
         let cell_alw = CellAsset {
+            models: Default::default(),
             cell_id: CellId(1),
             name: "ManualAlwaysLoaded".into(),
             local_offset: Transform::default(),
@@ -1035,10 +1043,8 @@ mod tests {
                     transform: Transform::default(),
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
-                        lod_meshes: vec![],
                         material_overrides: vec![],
                         mesh: mesh_uid,
-                        materials: vec![None],
                         cast_shadow: true,
                         receive_shadow: true,
                         lightmap: None,
@@ -1128,10 +1134,8 @@ mod tests {
             transform: Transform::default(),
             visible: false,
             mesh_renderer: Some(MeshRendererData {
-                lod_meshes: vec![],
                 material_overrides: vec![],
                 mesh: hidden_mesh,
-                materials: vec![None],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -1155,10 +1159,8 @@ mod tests {
             transform: Transform::default(),
             visible: false,
             mesh_renderer: Some(MeshRendererData {
-                lod_meshes: vec![],
                 material_overrides: vec![],
                 mesh: always_mesh,
-                materials: vec![None],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -1182,10 +1184,8 @@ mod tests {
             transform: Transform::default(),
             visible: true,
             mesh_renderer: Some(MeshRendererData {
-                lod_meshes: vec![],
                 material_overrides: vec![],
                 mesh: scene_a_mesh,
-                materials: vec![None],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,

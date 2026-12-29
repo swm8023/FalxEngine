@@ -83,10 +83,21 @@ def prepare(source, output):
     scene = Path("assets/scenes/main.scene.toml")
     text = (source / scene).read_text(encoding="utf8")
     document = tomllib.loads(text)
-    if (document.get("format"), document.get("kind"), document.get("version")) != ("falx.ecs", "scene", 1):
-        raise ValueError("Expected a falx.ecs v1 scene")
+    if (document.get("format"), document.get("kind"), document.get("version")) != ("falx.ecs", "scene", 2):
+        raise ValueError("Expected a falx.ecs v2 scene")
     if not any("lightmap" in row["components"].get("falx.mesh_renderer", {}) for row in document["entities"]):
         raise ValueError("This mobile material requires the lightmapped College Office scene")
+    for row in document["entities"]:
+        components = row["components"]
+        renderer = components.get("falx.mesh_renderer")
+        if renderer:
+            renderer.pop("reflection_plane", None)
+            if not (source / f"assets/meshes/{renderer['mesh']}.mesh.toml").is_file():
+                raise ValueError(f"Missing model definition for {renderer['mesh']}")
+        light = components.get("falx.light")
+        if light is not None and light["kind"] != "directional":
+            light["cast_shadow"] = False
+    mobile_scene = encode(document)
 
     output.mkdir(parents=True)
     shutil.copy2(source / "project.toml", output)
@@ -108,13 +119,7 @@ def prepare(source, output):
             continue
         size = {"lightmap": 2048, "color": 1024}.get(texture["texture_type"], 512)
         path.write_text(_rewrite_android_texture_meta(text_meta, size), encoding="utf8")
-    for row in document["entities"]:
-        components = row["components"]
-        components.get("falx.mesh_renderer", {}).pop("reflection_plane", None)
-        light = components.get("falx.light")
-        if light is not None and light["kind"] != "directional":
-            light["cast_shadow"] = False
-    (output / scene).write_text(encode(document), encoding="utf8")
+    (output / scene).write_text(mobile_scene, encoding="utf8")
     (output / "settings").mkdir()
     (output / "settings/render.toml").write_text(
         'lighting_path = "forward"\nshadow_map_size = 2048\nmax_lights = 32\n', encoding="utf8"

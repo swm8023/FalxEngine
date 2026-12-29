@@ -1,6 +1,10 @@
 //! One document in one edit World. Only changed components (or a created/deleted
 //! row) are retained. A path is relative to the World, even for a child document.
 use super::*;
+use falx_runtime::scene::{
+    MeshDescriptors, MeshExtras, MeshRenderer,
+    components::{LodSpec, MeshDefinition},
+};
 use falx_runtime::{
     application::{Application, WorldCommand},
     ecs::WorldInstanceId,
@@ -12,8 +16,26 @@ use falx_runtime::{
     },
 };
 use serde::Deserialize;
+use std::sync::Arc;
 
 pub type Fields = BTreeMap<String, Option<Value>>;
+
+fn live_parent_model(
+    w: &falx_runtime::scene::World,
+    entity: falx_runtime::ecs::Entity,
+) -> Result<Mat4> {
+    let mut model = Mat4::IDENTITY;
+    let mut current = entity;
+    while let Some(parent) = w.ecs.get::<Parent>(current) {
+        current = parent.parent();
+        let pose = w
+            .ecs
+            .get::<LocalTransform>(current)
+            .ok_or_else(|| Error("missing parent transform".into()))?;
+        model = pose.0.matrices().0 * model;
+    }
+    Ok(model)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -183,8 +205,11 @@ pub struct EditorChanges {
     // return. Cell instance numbers never escape the World.
     origins: BTreeMap<Vec<u32>, AssetUid>,
     gesture: Option<Patch>,
-    undo: Vec<Patch>,
-    redo: Vec<Patch>,
+    undo: Vec<Vec<Patch>>,
+    redo: Vec<Vec<Patch>>,
+    // Retain only descriptors actually referenced by edits. Undo must not
+    // depend on an old Cell (and its descriptor remap) still being resident.
+    models: BTreeMap<AssetUid, Arc<MeshDefinition>>,
     saving: Option<Frozen>,
     // Structural completion belongs to the World. In particular an accepted
     // Saved command does not clear this set.
@@ -215,6 +240,7 @@ impl EditorChanges {
             base,
             readonly,
             serial: 0,
+            models: BTreeMap::new(),
             dirty: BTreeMap::new(),
             origins: BTreeMap::new(),
             gesture: None,
@@ -238,6 +264,13 @@ impl EditorChanges {
     }
     pub fn original_cell(&self, path: &[u32]) -> Option<AssetUid> {
         self.origins.get(path).copied()
+    }
+    pub fn deleted_rows(&self) -> Vec<u32> {
+        self.dirty
+            .values()
+            .filter(|patch| patch.after.is_none())
+            .map(|patch| patch.path[0])
+            .collect()
     }
     pub fn pending_returns(&self) -> usize {
         self.awaiting.len()
@@ -307,6 +340,54 @@ impl EditorChanges {
             .ok()
             .map(|i| &patches[i])
     }
+    pub fn remember_model(&mut self, model: MeshDefinition) {
+        self.models.insert(model.uid, Arc::new(model));
+    }
+
+    pub fn remember_entity_model(&mut self, app: &Application, id: u32) -> Result<()> {
+        let w = &app.worlds[&self.world];
+        if let Some(entity) = w.resolve_instance_path(&[id])
+            && let Some(renderer) = w.ecs.get::<MeshRenderer>(entity)
+        {
+            let model = w
+                .ecs
+                .resource::<MeshDescriptors>()
+                .get(renderer.handle())
+                .ok_or_else(|| Error("stale model".into()))?;
+            self.models
+                .entry(model.uid)
+                .or_insert_with(|| Arc::new(model.clone()));
+        }
+        Ok(())
+    }
+
+    pub fn set_material(
+        &mut self,
+        app: &mut Application,
+        id: u32,
+        index: usize,
+        material: Option<AssetUid>,
+    ) -> Result<()> {
+        let w = &app.worlds[&self.world];
+        let slot = w
+            .resolve_instance_path(&[id])
+            .and_then(|e| w.ecs.get::<MeshRenderer>(e))
+            .and_then(|renderer| w.ecs.resource::<MeshDescriptors>().get(renderer.handle()))
+            .and_then(|model| model.slots.get(index))
+            .map(|slot| slot.id.clone())
+            .ok_or_else(|| Error("missing material slot".into()))?;
+        self.component(app, vec![id], MeshRendererToml::KEY, true, |value| {
+            let mut spec = falx_runtime::fileloader::ecs_asset::decode::<MeshRendererToml>(
+                value
+                    .as_ref()
+                    .ok_or_else(|| Error("missing renderer".into()))?,
+            )?;
+            spec.set_material(&slot, None, material);
+            *value = Some(falx_runtime::fileloader::ecs_asset::encode(&spec)?);
+            Ok(())
+        })
+    }
+
     fn apply(&mut self, app: &mut Application, mut edit: Patch) -> Result<()> {
         self.live(app)?;
         if edit.before == edit.after {
@@ -314,7 +395,40 @@ impl EditorChanges {
         }
         self.serial += 1;
         edit.change = self.serial;
-        edit.id()?;
+        let id = edit.id()?;
+        ensure(edit.path.len() == 1, "open the owning Level before editing")?;
+        let model_change = edit.before.iter().chain(&edit.after).any(|fields| {
+            fields.contains_key(MeshRenderer::KEY) || fields.contains_key(LodSpec::KEY)
+        });
+        let model = if model_change {
+            self.remember_entity_model(app, id)?;
+            let w = &app.worlds[&self.world];
+            let existing = w
+                .resolve_instance_path(&edit.path)
+                .and_then(|entity| w.ecs.get::<MeshRenderer>(entity))
+                .and_then(|r| w.ecs.resource::<MeshDescriptors>().get(r.handle()))
+                .map(|m| m.uid);
+            let uid = match edit
+                .after
+                .as_ref()
+                .and_then(|fields| fields.get(MeshRenderer::KEY))
+            {
+                Some(Some(data)) => Some(
+                    falx_runtime::fileloader::ecs_asset::decode::<MeshRendererToml>(data)?.mesh,
+                ),
+                Some(None) => None,
+                None => existing,
+            };
+            uid.map(|uid| {
+                self.models
+                    .get(&uid)
+                    .cloned()
+                    .ok_or_else(|| Error(format!("missing model {uid}")))
+            })
+            .transpose()?
+        } else {
+            None
+        };
         let path = &edit.path;
         let old = self.dirty.get(path);
         let mut net = old.cloned().map_or_else(|| edit.clone(), |p| p.then(&edit));
@@ -346,6 +460,7 @@ impl EditorChanges {
         };
         let command = self.command(path, net.change, action);
         app.dispatch(ApplyPatch {
+            model,
             edit: edit.clone(),
             command,
             send,
@@ -378,33 +493,67 @@ impl EditorChanges {
             .resolve_instance_path(&path)
             .ok_or_else(|| Error("component target left World".into()))?;
         let desc = registry().get(key)?;
-        let before = if key == falx_runtime::scene::MeshRenderer::KEY
-            && let Some(mr) = w
-                .ecs
-                .get::<falx_runtime::scene::CompactMeshRenderer>(entity)
-        {
-            let spec = mr.project(
-                w.ecs.resource::<falx_runtime::scene::MeshDescriptors>(),
-                w.ecs.get::<falx_runtime::scene::MeshExtras>(entity),
-            )?;
-            Some(falx_runtime::fileloader::ecs_asset::encode(&spec)?)
-        } else {
-            (desc.read)(&w.ecs, entity)?
-        };
+        let before = (desc.read)(&w.ecs, entity)?;
         let mut after = before.clone();
         edit(&mut after)?;
         let after = after.as_ref().map(desc.canonicalize).transpose()?;
-        let field = |value| Some(BTreeMap::from([(key.to_owned(), value)]));
+        let mut previous = BTreeMap::from([(key.to_owned(), before)]);
+        let mut next = BTreeMap::from([(key.to_owned(), after)]);
+        if key == CameraToml::KEY
+            && let Some(camera) = &next[key]
+        {
+            use falx_runtime::fileloader::ecs_asset::{decode, encode};
+            let camera = decode::<CameraToml>(camera)?;
+            validate_camera(&camera)?;
+            let pose = w
+                .ecs
+                .get::<LocalTransform>(entity)
+                .ok_or_else(|| Error("missing camera transform".into()))?;
+            let mut local = *pose;
+            local.0.translation = live_parent_model(w, entity)?
+                .inverse()
+                .transform_point3(Vec3::from_array(camera.eye))
+                .to_array();
+            previous.insert(LocalTransform::KEY.into(), Some(encode(pose)?));
+            next.insert(LocalTransform::KEY.into(), Some(encode(&local)?));
+        }
         self.edit(
             app,
             Patch {
                 path,
                 change: 0,
-                before: field(before),
-                after: field(after),
+                before: Some(previous),
+                after: Some(next),
             },
             commit,
         )
+    }
+
+    /// Snapshot the mounted descendants of this placement only. A child Level
+    /// owns a separate document even when its root is parented to this entity.
+    pub fn subtree(&mut self, app: &Application, id: u32) -> Result<Vec<Record>> {
+        use falx_runtime::{fileloader::ecs_asset::PersistentId, scene::Children};
+        self.live(app)?;
+        let w = &app.worlds[&self.world];
+        let root = w
+            .resolve_instance_path(&[id])
+            .ok_or_else(|| Error("missing edit target".into()))?;
+        let mut stack = vec![root];
+        let mut rows = Vec::new();
+        while let Some(entity) = stack.pop() {
+            let Some(source) = w.ecs.get::<PersistentId>(entity) else {
+                continue;
+            };
+            if w.resolve_instance_path(&[source.0]) != Some(entity) {
+                continue;
+            }
+            self.remember_entity_model(app, source.0)?;
+            rows.push(Record::capture(&w.ecs, entity)?);
+            if let Some(children) = w.ecs.get::<Children>(entity) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        Ok(rows)
     }
 
     pub fn delete(&mut self, app: &mut Application, path: Vec<u32>) -> Result<()> {
@@ -413,18 +562,7 @@ impl EditorChanges {
         let entity = w
             .resolve_instance_path(&path)
             .ok_or_else(|| Error("missing delete target".into()))?;
-        let mut row = Record::capture(&w.ecs, entity)?;
-        if let Some(mr) = w
-            .ecs
-            .get::<falx_runtime::scene::CompactMeshRenderer>(entity)
-        {
-            let spec = mr.project(
-                w.ecs.resource::<falx_runtime::scene::MeshDescriptors>(),
-                w.ecs.get::<falx_runtime::scene::MeshExtras>(entity),
-            )?;
-            row.put(spec);
-        }
-        self.row(app, path, row, false)
+        self.row(app, path, Record::capture(&w.ecs, entity)?, false)
     }
 
     pub fn transform(
@@ -450,19 +588,27 @@ impl EditorChanges {
             }
             return Ok(());
         }
-        let field = |value: LocalTransform| -> Result<_> {
-            Ok(Some(BTreeMap::from([(
-                LocalTransform::KEY.into(),
-                Some(falx_runtime::fileloader::ecs_asset::encode(&value)?),
-            )])))
-        };
+        use falx_runtime::fileloader::ecs_asset::{decode, encode};
+        let mut before = BTreeMap::from([(LocalTransform::KEY.into(), Some(encode(old)?))]);
+        let mut after = BTreeMap::from([(
+            LocalTransform::KEY.into(),
+            Some(encode(&LocalTransform(value))?),
+        )]);
+        if w.ecs.get::<falx_runtime::scene::Camera>(e).is_some()
+            && let Some(data) = (registry().get(CameraToml::KEY)?.read)(&w.ecs, e)?
+        {
+            let mut camera = decode::<CameraToml>(&data)?;
+            move_camera(&mut camera, live_parent_model(w, e)?, old.0, value)?;
+            before.insert(CameraToml::KEY.into(), Some(data));
+            after.insert(CameraToml::KEY.into(), Some(encode(&camera)?));
+        }
         self.edit(
             app,
             Patch {
                 path,
                 change: 0,
-                before: field(*old)?,
-                after: field(LocalTransform(value))?,
+                before: Some(before),
+                after: Some(after),
             },
             commit,
         )
@@ -487,7 +633,7 @@ impl EditorChanges {
     }
     pub fn commit_gesture(&mut self) {
         if let Some(g) = self.gesture.take() {
-            self.undo.push(g);
+            self.undo.push(vec![g]);
             self.redo.clear();
         }
     }
@@ -498,17 +644,54 @@ impl EditorChanges {
         }
         Ok(())
     }
+    /// A subtree operation is one command. Restore earlier rows if a later
+    /// command fails, and never expose a partially completed undo entry.
+    pub fn group<T>(
+        &mut self,
+        app: &mut Application,
+        f: impl FnOnce(&mut Self, &mut Application) -> Result<T>,
+    ) -> Result<T> {
+        self.commit_gesture();
+        let start = self.undo.len();
+        let redo = std::mem::take(&mut self.redo);
+        let result = f(self, app);
+        let batch: Vec<_> = self.undo.drain(start..).flatten().collect();
+        if result.is_err() {
+            for p in batch.iter().rev() {
+                self.apply(app, p.inverse())?;
+            }
+            self.redo = redo;
+        } else if batch.is_empty() {
+            self.redo = redo;
+        } else {
+            self.undo.push(batch);
+        }
+        result
+    }
+
+    fn replay(&mut self, app: &mut Application, changes: Vec<Patch>) -> Result<()> {
+        for (index, patch) in changes.iter().enumerate() {
+            if let Err(error) = self.apply(app, patch.clone()) {
+                for applied in changes[..index].iter().rev() {
+                    self.apply(app, applied.inverse())?;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub fn undo(&mut self, app: &mut Application) -> Result<()> {
         self.commit_gesture();
         if let Some(p) = self.undo.last() {
-            self.apply(app, p.inverse())?;
+            self.replay(app, p.iter().rev().map(Patch::inverse).collect())?;
             self.redo.push(self.undo.pop().unwrap());
         }
         Ok(())
     }
     pub fn redo(&mut self, app: &mut Application) -> Result<()> {
         if let Some(p) = self.redo.last() {
-            self.apply(app, p.clone())?;
+            self.replay(app, p.clone())?;
             self.undo.push(self.redo.pop().unwrap());
         }
         Ok(())
@@ -650,6 +833,7 @@ impl EditorChanges {
 }
 
 struct ApplyPatch {
+    model: Option<Arc<MeshDefinition>>,
     edit: Patch,
     command: ResidenceEdit,
     send: bool,
@@ -659,13 +843,11 @@ impl WorldCommand for ApplyPatch {
     fn apply(self, app: &mut Application) -> Result<()> {
         use falx_runtime::{
             fileloader::ecs_asset::{PersistentId, decode},
-            scene::{
-                CompactMeshRenderer, Level, MeshDescriptors, MeshRenderer, WorldTransform,
-                components::MeshRendererSpec,
-            },
+            scene::{Level, WorldTransform, components::MeshRendererSpec},
         };
         let Self {
             edit,
+            model,
             command,
             send,
         } = self;
@@ -705,19 +887,12 @@ impl WorldCommand for ApplyPatch {
                 let desc = registry().get(key)?;
                 if let Some(v) = v {
                     (desc.validate)(v)?;
-                    if key == MeshRenderer::KEY
-                        && let Some(renderer) =
-                            target.and_then(|e| w.ecs.get::<CompactMeshRenderer>(e))
-                    {
+                    if key == MeshRenderer::KEY {
                         let spec = decode::<MeshRendererSpec>(v)?;
-                        let model = renderer.handle();
-                        let def = w
-                            .ecs
-                            .resource::<MeshDescriptors>()
-                            .get(model)
-                            .ok_or_else(|| Error("stale Mesh".into()))?;
-                        def.validate_renderer("edit", id, &spec)?;
-                        mesh = Some((model, spec));
+                        let definition =
+                            model.as_ref().ok_or_else(|| Error("missing mesh".into()))?;
+                        definition.validate_renderer("edit", id, &spec)?;
+                        mesh = Some(spec);
                     }
                     if key == LocalTransform::KEY {
                         ensure(decode::<LocalTransform>(v)?.0.valid(), "invalid transform")?;
@@ -750,6 +925,35 @@ impl WorldCommand for ApplyPatch {
                 }
             }
         }
+        if let Some(fields) = &edit.after
+            && let Some(definition) = &model
+            && mesh.is_none()
+            && !fields.contains_key(MeshRenderer::KEY)
+            && let Some(e) = target
+            && let Some(renderer) = w.ecs.get::<MeshRenderer>(e)
+        {
+            let spec = renderer.project(
+                w.ecs.resource::<MeshDescriptors>(),
+                w.ecs.get::<MeshExtras>(e),
+            )?;
+            definition.validate_renderer("edit", id, &spec)?;
+            mesh = Some(spec);
+        }
+        if let Some(definition) = &model
+            && let Some(fields) = &edit.after
+        {
+            let instance = match fields.get(LodSpec::KEY) {
+                Some(v) => v.as_ref().map(decode::<LodSpec>).transpose()?,
+                None => target.and_then(|e| w.ecs.get::<LodSpec>(e)).cloned(),
+            };
+            if let Some(lod) = instance {
+                lod.validate()?;
+                ensure(
+                    lod.levels.is_empty() || lod.levels.len() == definition.levels.len(),
+                    "LOD threshold count must match the model",
+                )?;
+            }
+        }
         let discard_new = command.action == ResidenceAction::Restore && edit.after.is_none();
         if send {
             ensure(app.dispatch(command), "residence edit rejected")?;
@@ -769,10 +973,7 @@ impl WorldCommand for ApplyPatch {
                 e
             });
             for (key, v) in fields {
-                if key == MeshRenderer::KEY
-                    && let Some((model, spec)) = mesh.take()
-                {
-                    CompactMeshRenderer::install(&mut w.ecs, entity, model, spec)?;
+                if key == MeshRenderer::KEY && mesh.is_some() {
                     continue;
                 }
                 let desc = registry().get(&key)?;
@@ -782,6 +983,19 @@ impl WorldCommand for ApplyPatch {
                     (desc.remove)(&mut w.ecs, entity);
                 }
             }
+            if let Some(spec) = mesh
+                && let Some(definition) = model
+            {
+                let lod = w.ecs.get::<LodSpec>(entity).cloned();
+                falx_runtime::scene::streaming::install_source_model(
+                    &mut w.ecs,
+                    entity,
+                    &definition,
+                    spec,
+                    lod.as_ref(),
+                )?;
+            }
+            world_events::invalidate(&mut w.ecs, entity);
             if let Some(parent) = parent {
                 if let Some(p) = parent {
                     w.set_parent(entity, p)?;
@@ -834,6 +1048,59 @@ impl EditorChanges {
         self.edit(app, if create { patch } else { patch.inverse() }, true)
     }
 
+    /// Rotate existing order keys only within the affected range. Cold Cells
+    /// keep their reserved keys. A move into a new parent also gets a fresh key.
+    pub fn move_to(
+        &mut self,
+        app: &mut Application,
+        id: u32,
+        parent: Option<u32>,
+        before: u32,
+        last: u32,
+    ) -> Result<()> {
+        self.live(app)?;
+        let w = &app.worlds[&self.world];
+        let current = w
+            .resolve_instance_path(&[id])
+            .and_then(|e| w.ecs.get::<Hierarchy>(e))
+            .ok_or_else(|| Error("missing hierarchy target".into()))?;
+        let mut hole = if current.parent == parent {
+            current.order
+        } else {
+            last
+        };
+        let mut siblings: Vec<_> = w
+            .iter_edit_instances()
+            .filter_map(|(key, entity)| {
+                let h = w.ecs.get::<Hierarchy>(entity)?;
+                (key != id
+                    && h.parent == parent
+                    && (before.min(hole)..before.max(hole)).contains(&h.order))
+                .then_some((h.order, key))
+            })
+            .collect();
+        siblings.sort_unstable();
+        if before < hole {
+            siblings.reverse();
+        }
+        self.group(app, |tx, app| {
+            // Stage the move (including cycle and transform checks) first.
+            let order = siblings.last().map_or(hole, |s| s.0);
+            tx.reparent(app, vec![id], parent, order)?;
+            for (old_order, sibling) in siblings {
+                tx.component(app, vec![sibling], Hierarchy::KEY, true, |field| {
+                    *field = Some(falx_runtime::fileloader::ecs_asset::encode(&Hierarchy {
+                        parent,
+                        order: hole,
+                    })?);
+                    Ok(())
+                })?;
+                hole = old_order;
+            }
+            Ok(())
+        })
+    }
+
     pub fn reparent(
         &mut self,
         app: &mut Application,
@@ -846,6 +1113,15 @@ impl EditorChanges {
         let missing = || Error("missing hierarchy target".into());
         let e = w.resolve_instance_path(&path).ok_or_else(missing)?;
         let h = w.ecs.get::<Hierarchy>(e).ok_or_else(missing)?;
+        if h.parent == parent {
+            return self.component(app, path, Hierarchy::KEY, true, |field| {
+                *field = Some(falx_runtime::fileloader::ecs_asset::encode(&Hierarchy {
+                    parent,
+                    order,
+                })?);
+                Ok(())
+            });
+        }
         let local = w.ecs.get::<LocalTransform>(e).ok_or_else(missing)?;
         let mut dest = path[..path.len() - 1].to_vec();
         dest.extend(parent);
@@ -937,6 +1213,72 @@ mod tests {
             assert_ne!(make(a).ticket().unwrap(), make(b).ticket().unwrap());
         }
         assert!(!component_matches(None, Some(&Value::Null)));
+    }
+
+    #[test]
+    fn model_edits_order_and_undo_share_the_play_snapshot() {
+        let project = DirectoryProject::new("MapTest");
+        let id = WorldId(1);
+        let mut app = Application::default();
+        let mut world = World::new(id);
+        world.set_root_scene_uid(project.active_scene);
+        app.worlds.insert(id, world);
+        let base = MapRequest {
+            project_id: "p".into(),
+            revision: "v".into(),
+            map: project.active_scene,
+            platform: CookPlatform::Pc,
+            purpose: Purpose::Edit,
+            patches: vec![],
+        };
+        let mut tx = EditorChanges::attach(&app, id, base, false).unwrap();
+        let mesh = builtin_uids::cube_mesh();
+        let model = project.model(mesh).unwrap().unwrap();
+        let slot = model.slots[0].id.clone();
+        tx.remember_model(model);
+        for key in 1..=3 {
+            let mut row = Editor::create_entity_record(&project, key, "cube", None, None).unwrap();
+            row.put(Hierarchy {
+                parent: None,
+                order: key * 100,
+            });
+            tx.row(&mut app, vec![key], row, true).unwrap();
+        }
+        let get_order = |app: &Application, key| {
+            let w = &app.worlds[&id];
+            w.ecs
+                .get::<Hierarchy>(w.source_id_to_entity[&key])
+                .unwrap()
+                .order
+        };
+        tx.move_to(&mut app, 3, None, 100, 310).unwrap();
+        assert_eq!([1, 2, 3].map(|key| get_order(&app, key)), [200, 300, 100]);
+        tx.undo(&mut app).unwrap();
+        assert_eq!([1, 2, 3].map(|key| get_order(&app, key)), [100, 200, 300]);
+        tx.redo(&mut app).unwrap();
+        let material = AssetUid::generate(52, 98);
+        tx.set_material(&mut app, 1, 0, Some(material)).unwrap();
+        let snapshot = tx.play_request().unwrap();
+        assert_eq!(snapshot.patches.len(), 3);
+        let data = snapshot.patches[0].after.as_ref().unwrap()[MeshRendererToml::KEY]
+            .as_ref()
+            .unwrap();
+        assert_eq!(data["mesh"], json!(mesh));
+        assert_eq!(data["material_overrides"][0]["slot"], slot);
+        assert_eq!(data["material_overrides"][0]["material"], json!(material));
+        let rows = tx.subtree(&app, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        tx.row(&mut app, vec![1], rows[0].clone(), false).unwrap();
+        tx.undo(&mut app).unwrap();
+        let restored = tx.subtree(&app, 1).unwrap();
+        assert_eq!(
+            restored[0]
+                .require::<MeshRendererToml>()
+                .unwrap()
+                .material_overrides[0]
+                .material,
+            material
+        );
     }
 
     #[test]

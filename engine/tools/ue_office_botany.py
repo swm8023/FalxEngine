@@ -354,6 +354,6 @@ def replace(assets, item, scan, mats, subdivide):
         for _ in range(2):
             pot = subdivide(*pot)
         parts.append(pot)
-        materials = [mats["palm_fronds"], mats["petioles"], item["mesh_renderer"]["materials"][1]]
+        materials = [mats["palm_fronds"], mats["petioles"], item["mesh_renderer"]["draw_materials"][1]]
     write_mesh(assets / file, parts)
     return materials

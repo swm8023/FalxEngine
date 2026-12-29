@@ -53,6 +53,8 @@ export interface EngineBridge {
   saveProject(): Promise<void>;
   rescanProject(): Promise<void>;
   readAssetDocument?(uid: string): Promise<void>;
+  readModelDefinition?(uid: string): Promise<import("./types").ModelDocument>;
+  writeModelDefinition?(doc: import("./types").ModelDocument): Promise<void>;
   queryAssets?(folder: string, search?: string, kind?: string): Promise<Record<string, number>>;
   downloadZip(): void;
   exportTarget(target: ExportPlatform, options?: ExportBuildOptions): Promise<void>;

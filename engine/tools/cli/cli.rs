@@ -976,19 +976,76 @@ mod tests {
     #[ignore = "run explicitly to regenerate examples/pbr and examples/small-scene on disk"]
     fn regenerate_example_projects() {
         use falx_build::{
+            cook::cook_record_uncached,
             ibl::generate_studio_hdr,
             import_gltf::{build_sample_glb, builtin_cube_mesh},
+            material_v2::convert_v1_material_toml_to_v2,
+            mesh_source::{encode_model, geometry_model, model_path},
+            meta::CookPlatform,
             project::{
                 AnimatorToml, CameraToml, EnvironmentToml, LightToml, MaterialToml,
                 MeshRendererToml, ProjectManifest, RenderSettings, SceneTemplate, SceneToml,
             },
-            registry::scan_workspace,
+            registry::{AssetRegistry, scan_workspace},
+            store::MemoryWorkspaceStore,
         };
         use falx_runtime::fileloader::{
-            cooked::{AlphaMode, LightKind},
+            cooked::{AlphaMode, CookedAsset, LightKind, MaterialOverride},
             uid::{AssetUid, builtin_uids},
         };
         use std::collections::BTreeMap;
+
+        // These examples use one range per geometry. A GLB's slot ID can be its
+        // original material UID, even when an instance supplies a different material.
+        fn generate_meshes(
+            files: &mut BTreeMap<String, Vec<u8>>,
+            registry: &AssetRegistry,
+            imported: &[AssetUid],
+        ) -> BTreeMap<AssetUid, String> {
+            let store = MemoryWorkspaceStore::from_files(std::mem::take(files));
+            let mut slots = BTreeMap::new();
+            let builtins = [
+                builtin_uids::cube_mesh(),
+                builtin_uids::sphere_mesh(),
+                builtin_uids::plane_mesh(),
+            ];
+            for uid in builtins.into_iter().chain(imported.iter().copied()) {
+                let record = registry.get(uid).unwrap();
+                let CookedAsset::Mesh(mesh) =
+                    cook_record_uncached(&store, record, CookPlatform::Pc).unwrap()
+                else {
+                    panic!("expected mesh {uid}");
+                };
+                let model = geometry_model(uid, &mesh.geometry_info()).unwrap();
+                assert_eq!(model.slots.len(), 1, "expected one material slot on {uid}");
+                slots.insert(uid, model.slots[0].id.clone());
+                files.insert(model_path(uid), encode_model(&model).unwrap());
+            }
+            files.extend(store.into_files());
+            slots
+        }
+
+        fn renderer(
+            slots: &BTreeMap<AssetUid, String>,
+            mesh: AssetUid,
+            material: AssetUid,
+            cast_shadow: bool,
+            receive_shadow: bool,
+        ) -> MeshRendererToml {
+            MeshRendererToml {
+                mesh,
+                material_overrides: vec![MaterialOverride {
+                    slot: slots[&mesh].clone(),
+                    lod: None,
+                    material,
+                }],
+                cast_shadow,
+                receive_shadow,
+                lightmap: None,
+                reflection_plane: None,
+                render_layer_mask: 1,
+            }
+        }
 
         let root = workspace_root();
 
@@ -1001,6 +1058,7 @@ mod tests {
             let mut files = BTreeMap::<String, Vec<u8>>::new();
             files.insert("assets/textures/tiles.png".into(), tiles_png);
             let (reg, _) = scan_workspace(&mut files).unwrap();
+            let slots = generate_meshes(&mut files, &reg, &[]);
             let tiles_uid = reg.resolve_path("/assets/textures/tiles").unwrap();
 
             let mat_polished =
@@ -1014,8 +1072,8 @@ mod tests {
                 AssetUid::deterministic("falx.example.pbr", "/assets/materials/ground");
             let scene_uid = AssetUid::deterministic("falx.example.pbr", "/assets/scenes/main");
 
-            let make_mat =
-                |uid, base_color, metallic, roughness, base_color_texture| MaterialToml {
+            let make_mat = |uid, base_color, metallic, roughness, base_color_texture| {
+                convert_v1_material_toml_to_v2(&MaterialToml {
                     pbr: None,
                     uid,
                     shader: builtin_uids::lit_shader(),
@@ -1041,7 +1099,8 @@ mod tests {
                     metallic_roughness_texture: None,
                     occlusion_texture: None,
                     emissive_texture: None,
-                };
+                })
+            };
 
             files.insert(
                 "assets/materials/polished-copper.material.toml".into(),
@@ -1086,17 +1145,13 @@ mod tests {
                         rotation: [0.0, 0.32, 0.0],
                         scale: [1.2, 1.2, 1.2],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: builtin_uids::cube_mesh(),
-                            materials: vec![Some(mat_polished)],
-                            cast_shadow: true,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(
+                            &slots,
+                            builtin_uids::cube_mesh(),
+                            mat_polished,
+                            true,
+                            true,
+                        )),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1110,17 +1165,13 @@ mod tests {
                         rotation: [0.0, 0.32, 0.0],
                         scale: [1.2, 1.2, 1.2],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: builtin_uids::cube_mesh(),
-                            materials: vec![Some(mat_rough)],
-                            cast_shadow: true,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(
+                            &slots,
+                            builtin_uids::cube_mesh(),
+                            mat_rough,
+                            true,
+                            true,
+                        )),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1134,17 +1185,13 @@ mod tests {
                         rotation: [0.0, 0.32, 0.0],
                         scale: [1.2, 1.2, 1.2],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: builtin_uids::cube_mesh(),
-                            materials: vec![Some(mat_ceramic)],
-                            cast_shadow: true,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(
+                            &slots,
+                            builtin_uids::cube_mesh(),
+                            mat_ceramic,
+                            true,
+                            true,
+                        )),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1158,17 +1205,13 @@ mod tests {
                         rotation: [0.0, 0.32, 0.0],
                         scale: [1.2, 1.2, 1.2],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: builtin_uids::cube_mesh(),
-                            materials: vec![Some(mat_tiles)],
-                            cast_shadow: true,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(
+                            &slots,
+                            builtin_uids::cube_mesh(),
+                            mat_tiles,
+                            true,
+                            true,
+                        )),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1182,17 +1225,13 @@ mod tests {
                         rotation: [0.0, 0.0, 0.0],
                         scale: [10.0, 1.0, 8.0],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: builtin_uids::plane_mesh(),
-                            materials: vec![Some(mat_ground)],
-                            cast_shadow: false,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(
+                            &slots,
+                            builtin_uids::plane_mesh(),
+                            mat_ground,
+                            false,
+                            true,
+                        )),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1403,6 +1442,8 @@ mod tests {
                 .resolve_path("/assets/models/pavilion.sculpture")
                 .unwrap();
             let beacon_uid = reg.resolve_path("/assets/models/pavilion.beacon").unwrap();
+            let slots =
+                generate_meshes(&mut files, &reg, &[pedestal_uid, sculpture_uid, beacon_uid]);
             let anim_uid = reg
                 .resolve_path("/assets/models/pavilion.turntable")
                 .unwrap();
@@ -1419,7 +1460,7 @@ mod tests {
 
             files.insert(
                 "assets/materials/carved_stone.material.toml".into(),
-                MaterialToml {
+                convert_v1_material_toml_to_v2(&MaterialToml {
                     pbr: None,
                     uid: mat_stone,
                     shader: builtin_uids::lit_shader(),
@@ -1445,13 +1486,13 @@ mod tests {
                     metallic_roughness_texture: Some(mr_uid),
                     occlusion_texture: Some(ao_uid),
                     emissive_texture: None,
-                }
+                })
                 .to_toml_bytes()
                 .unwrap(),
             );
             files.insert(
                 "assets/materials/polished_gold.material.toml".into(),
-                MaterialToml {
+                convert_v1_material_toml_to_v2(&MaterialToml {
                     pbr: None,
                     uid: mat_gold,
                     shader: builtin_uids::lit_shader(),
@@ -1477,13 +1518,13 @@ mod tests {
                     metallic_roughness_texture: None,
                     occlusion_texture: None,
                     emissive_texture: None,
-                }
+                })
                 .to_toml_bytes()
                 .unwrap(),
             );
             files.insert(
                 "assets/materials/emissive_beacon.material.toml".into(),
-                MaterialToml {
+                convert_v1_material_toml_to_v2(&MaterialToml {
                     pbr: None,
                     uid: mat_emissive,
                     shader: builtin_uids::lit_shader(),
@@ -1509,13 +1550,13 @@ mod tests {
                     metallic_roughness_texture: None,
                     occlusion_texture: None,
                     emissive_texture: Some(emissive_uid),
-                }
+                })
                 .to_toml_bytes()
                 .unwrap(),
             );
             files.insert(
                 "assets/materials/floor_slate.material.toml".into(),
-                MaterialToml {
+                convert_v1_material_toml_to_v2(&MaterialToml {
                     pbr: None,
                     uid: mat_floor,
                     shader: builtin_uids::lit_shader(),
@@ -1541,7 +1582,7 @@ mod tests {
                     metallic_roughness_texture: None,
                     occlusion_texture: Some(ao_uid),
                     emissive_texture: None,
-                }
+                })
                 .to_toml_bytes()
                 .unwrap(),
             );
@@ -1683,17 +1724,13 @@ mod tests {
                         rotation: [0.0; 3],
                         scale: [12.0, 1.0, 12.0],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: builtin_uids::plane_mesh(),
-                            materials: vec![Some(mat_floor)],
-                            cast_shadow: false,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(
+                            &slots,
+                            builtin_uids::plane_mesh(),
+                            mat_floor,
+                            false,
+                            true,
+                        )),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1707,17 +1744,7 @@ mod tests {
                         rotation: [0.0; 3],
                         scale: [1.0; 3],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: pedestal_uid,
-                            materials: vec![Some(mat_stone)],
-                            cast_shadow: true,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(&slots, pedestal_uid, mat_stone, true, true)),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1750,17 +1777,7 @@ mod tests {
                         rotation: [0.0; 3],
                         scale: [1.0; 3],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: sculpture_uid,
-                            materials: vec![Some(mat_gold)],
-                            cast_shadow: true,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(&slots, sculpture_uid, mat_gold, true, true)),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1774,17 +1791,13 @@ mod tests {
                         rotation: [0.0, 0.4, 0.35],
                         scale: [0.36, 0.36, 0.36],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: beacon_uid,
-                            materials: vec![Some(mat_emissive)],
-                            cast_shadow: true,
-                            receive_shadow: false,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(
+                            &slots,
+                            beacon_uid,
+                            mat_emissive,
+                            true,
+                            false,
+                        )),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1798,17 +1811,7 @@ mod tests {
                         rotation: [0.0, 0.25, 0.0],
                         scale: [0.65, 1.8, 0.65],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: pedestal_uid,
-                            materials: vec![Some(mat_stone)],
-                            cast_shadow: true,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(&slots, pedestal_uid, mat_stone, true, true)),
                         light: None,
                         camera: None,
                         environment: None,
@@ -1822,17 +1825,7 @@ mod tests {
                         rotation: [0.0, -0.25, 0.0],
                         scale: [0.65, 1.8, 0.65],
                         visible: true,
-                        mesh_renderer: Some(MeshRendererToml {
-                            lod_meshes: vec![],
-                            material_overrides: vec![],
-                            mesh: pedestal_uid,
-                            materials: vec![Some(mat_gold)],
-                            cast_shadow: true,
-                            receive_shadow: true,
-                            lightmap: None,
-                            reflection_plane: None,
-                            render_layer_mask: 1,
-                        }),
+                        mesh_renderer: Some(renderer(&slots, pedestal_uid, mat_gold, true, true)),
                         light: None,
                         camera: None,
                         environment: None,

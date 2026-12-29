@@ -25,7 +25,7 @@ pub struct MeshDefinition {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshLodDefaults {
-    /// None preserves unlimited legacy scenes without a Lod component.
+    /// None leaves range unlimited until the instance supplies one.
     pub lod_range: Option<f32>,
     pub metric: LodMetric,
     pub hysteresis_ratio: f32,
@@ -39,7 +39,7 @@ impl MeshLodDefaults {
         let defaults = LodSpec::default();
         let lod = input.unwrap_or(&defaults);
         Self {
-            lod_range: input.map(|v| v.lod_range),
+            lod_range: input.and_then(|v| v.lod_range),
             metric: lod.metric,
             hysteresis_ratio: lod.hysteresis_ratio,
             preload_margin_ratio: lod.preload_margin_ratio,
@@ -66,7 +66,6 @@ pub enum MaterialSource {
     Gameplay,
     InstanceLod,
     Instance,
-    Positional,
     ModelLod,
     Model,
     Fallback,
@@ -93,34 +92,22 @@ fn invalid(file: &str, entity: u32, lod: usize, field: impl std::fmt::Display) -
 }
 
 impl MeshDefinition {
-    /// Normalize on a private record. The metadata lookup is only needed by legacy import.
+    /// Construct a single-geometry model from a named renderer without mutating the record.
     pub fn from_record<'a>(
         file: &str,
         row: &Record,
         lookup: impl Fn(AssetUid) -> Option<&'a GeometryInfo>,
     ) -> Result<(Self, MeshRendererSpec)> {
-        let mut source = row.clone();
-        let (spec, lod) = (|| -> Result<_> {
-            source.normalize_lod_meshes()?;
-            Ok((
-                source.require::<MeshRendererSpec>()?,
-                source.read::<LodSpec>()?,
-            ))
-        })()
-        .map_err(|e| {
-            Error(format!(
-                "{file}: entity {} falx.mesh_renderer / falx.lod: {e}",
-                row.id
-            ))
-        })?;
+        let spec = row.require::<MeshRendererSpec>()?;
+        let lod = row.read::<LodSpec>()?;
         Ok((
             Self::from_renderer(file, row.id, &spec, lod.as_ref(), lookup)?,
             spec,
         ))
     }
 
-    /// Legacy scenes use the base mesh UID. Include the effective legacy tier list and
-    /// defaults in the descriptor version when the same base appears in multiple sets.
+    /// Build a model from an in-memory list of geometry UIDs and the source LOD profile.
+    /// The caller supplies the logical UID before publishing the definition.
     pub fn from_renderer<'a>(
         file: &str,
         entity: u32,
@@ -128,35 +115,52 @@ impl MeshDefinition {
         lod: Option<&LodSpec>,
         lookup: impl Fn(AssetUid) -> Option<&'a GeometryInfo>,
     ) -> Result<Self> {
-        if let Some(lod) = lod
-            && lod
-                .levels
-                .iter()
-                .any(|v| !v.mesh.is_nil() || !v.materials.is_empty())
-        {
-            let mut row = Record::new(entity);
-            row.put(spec.clone());
-            row.put(lod.clone());
-            return Self::from_record(file, &row, lookup).map(|(model, _)| model);
+        let model = Self::from_geometries(file, entity, spec.mesh, &[spec.mesh], lod, lookup)?;
+        model.validate_renderer(file, entity, spec)?;
+        Ok(model)
+    }
+
+    pub fn from_geometries<'a>(
+        file: &str,
+        entity: u32,
+        uid: AssetUid,
+        geometries: &[AssetUid],
+        lod: Option<&LodSpec>,
+        lookup: impl Fn(AssetUid) -> Option<&'a GeometryInfo>,
+    ) -> Result<Self> {
+        if let Some(lod) = lod {
+            lod.validate().map_err(|e| invalid(file, entity, 0, e))?;
         }
         let mut model = Self {
-            uid: spec.mesh,
+            uid,
             aabb_min: [f32::INFINITY; 3],
             aabb_max: [f32::NEG_INFINITY; 3],
             slots: Vec::new(),
             levels: Vec::new(),
             lod: MeshLodDefaults::from_lod(lod),
         };
-        let count = (spec.lod_meshes.len() + 1).max(model.lod.thresholds.len());
+        let count = geometries.len();
         if count > 256 {
-            return Err(invalid(file, entity, 256, "lod_meshes exceeds 256 tiers"));
+            return Err(invalid(file, entity, 256, "model exceeds 256 tiers"));
         }
-        let mut shared = BTreeMap::new();
-        for i in 0..count {
+        // Reserve explicit names across all levels before deriving anonymous ones.
+        let mut inputs = Vec::with_capacity(count);
+        let mut explicit = BTreeSet::new();
+        for (i, &geometry) in geometries.iter().enumerate() {
             let err = |field: &str| invalid(file, entity, i, field);
-            let geometry = spec.mesh_for_lod(i).ok_or_else(|| err("mesh is nil"))?;
             let info = lookup(geometry)
                 .ok_or_else(|| err(&format!("mesh {geometry} missing metadata")))?;
+            explicit.extend(
+                info.ranges
+                    .iter()
+                    .map(|slot| slot.id.as_str())
+                    .filter(|id| !id.is_empty()),
+            );
+            inputs.push((geometry, info));
+        }
+        let mut shared = BTreeMap::new();
+        for (i, (geometry, info)) in inputs.into_iter().enumerate() {
+            let err = |field: &str| invalid(file, entity, i, field);
             for axis in 0..3 {
                 let (min, max) = (info.aabb_min[axis], info.aabb_max[axis]);
                 if !min.is_finite() || !max.is_finite() || min > max {
@@ -173,12 +177,14 @@ impl MeshDefinition {
             let mut seen = BTreeMap::new();
             for (j, range) in info.ranges.iter().enumerate() {
                 let mut slot = range.clone();
-                // Anonymous legacy ranges have positional identity only. Never share
-                // them across distinct geometry UIDs or with explicit names.
                 if slot.id.is_empty() {
-                    slot.id = format!("@legacy/{geometry}/{j}");
-                } else if slot.id.starts_with("@legacy/") {
-                    return Err(err(&format!("ranges[{j}] reserved slot ID")));
+                    let base = format!("range/{geometry}/{j}");
+                    slot.id = base.clone();
+                    let mut suffix = 0;
+                    while explicit.contains(slot.id.as_str()) {
+                        suffix += 1;
+                        slot.id = format!("{base}/{suffix}");
+                    }
                 }
                 level.ranges.push(slot.id.clone());
                 if let Some(previous) = seen.insert(slot.id.clone(), slot.default_material) {
@@ -202,7 +208,6 @@ impl MeshDefinition {
             model.levels.push(level);
         }
         model.validate(file, entity)?;
-        model.validate_renderer(file, entity, spec)?;
         Ok(model)
     }
 
@@ -276,33 +281,13 @@ impl MeshDefinition {
         spec: &MeshRendererSpec,
     ) -> Result<()> {
         spec.validate().map_err(|e| invalid(file, entity, 0, e))?;
-        if spec.mesh != self.uid || spec.lod_meshes.len() >= self.levels.len() {
-            return Err(invalid(file, entity, 0, "mesh or lod_meshes mismatch"));
+        if spec.mesh != self.uid {
+            return Err(invalid(file, entity, 0, "logical mesh UID mismatch"));
         }
-        for (i, level) in self.levels.iter().enumerate() {
-            if !spec.lod_meshes.is_empty() && spec.mesh_for_lod(i) != Some(level.geometry) {
-                return Err(invalid(file, entity, i, "lod_meshes geometry mismatch"));
-            }
-            let mut seen = BTreeMap::new();
-            for (j, value) in spec.materials_for_lod(i).iter().enumerate() {
-                let Some(id) = level.ranges.get(j) else {
-                    return Err(invalid(
-                        file,
-                        entity,
-                        i,
-                        format!("materials[{j}] out of range"),
-                    ));
-                };
-                if seen.insert(id, value).is_some_and(|prev| prev != value) {
-                    return Err(invalid(
-                        file,
-                        entity,
-                        i,
-                        format!("materials[{j}] conflicting assignments for {id}"),
-                    ));
-                }
-            }
-        }
+        self.validate_overrides(file, entity, spec)
+    }
+
+    fn validate_overrides(&self, file: &str, entity: u32, spec: &MeshRendererSpec) -> Result<()> {
         for (j, item) in spec.material_overrides.iter().enumerate() {
             let valid = match item.lod {
                 Some(i) => self
@@ -323,50 +308,6 @@ impl MeshDefinition {
         Ok(())
     }
 
-    /// Explicit conversion for a save to a new model UID. The old scene stays
-    /// untouched. Named overrides keep precedence over legacy positional values.
-    pub fn logical_renderer(
-        &self,
-        file: &str,
-        entity: u32,
-        legacy: &MeshRendererSpec,
-        uid: AssetUid,
-    ) -> Result<MeshRendererSpec> {
-        self.validate_renderer(file, entity, legacy)?;
-        if uid.is_nil() {
-            return Err(invalid(file, entity, 0, "mesh is nil"));
-        }
-        let mut spec = legacy.clone();
-        spec.mesh = uid;
-        spec.lod_meshes.clear();
-        spec.materials.clear();
-        for (i, level) in self.levels.iter().enumerate() {
-            let positions = legacy.materials_for_lod(i);
-            for (j, slot) in level.ranges.iter().enumerate() {
-                if let Some(value) = positions.get(j).copied().flatten().filter(|v| !v.is_nil())
-                    && MaterialOverride::assignment(&legacy.material_overrides, slot, i as u8)
-                        .is_none()
-                {
-                    if level
-                        .ranges
-                        .iter()
-                        .enumerate()
-                        .any(|(k, id)| id == slot && positions.get(k) != Some(&Some(value)))
-                    {
-                        return Err(invalid(
-                            file,
-                            entity,
-                            i,
-                            format!("materials[{j}] ambiguous shared slot {slot}"),
-                        ));
-                    }
-                    spec.set_material(slot, Some(i as u8), Some(value));
-                }
-            }
-        }
-        Ok(spec)
-    }
-
     pub fn resolve(
         &self,
         lod: u8,
@@ -374,18 +315,12 @@ impl MeshDefinition {
         gameplay: &[MaterialOverride],
     ) -> Result<MeshDraw> {
         self.validate_renderer("renderer", 0, spec)?;
-        self.draw(
-            lod,
-            spec.materials_for_lod(lod as usize),
-            &spec.material_overrides,
-            gameplay,
-        )
+        self.draw(lod, &spec.material_overrides, gameplay)
     }
 
     pub(crate) fn draw(
         &self,
         lod: u8,
-        positional: &[Option<AssetUid>],
         instance: &[MaterialOverride],
         gameplay: &[MaterialOverride],
     ) -> Result<MeshDraw> {
@@ -415,9 +350,6 @@ impl MeshDefinition {
                             Instance
                         },
                     )
-                } else if let Some(v) = positional.get(j).copied().flatten().filter(|v| !v.is_nil())
-                {
-                    (Some(v), Positional)
                 } else if let Some(slot) = level.exceptions.iter().find(|s| s.id == *id) {
                     (slot.default_material, ModelLod)
                 } else {
@@ -452,19 +384,13 @@ pub(crate) mod tests {
     }
 
     pub fn tower() -> (MeshDefinition, MeshRendererSpec) {
-        let mut row = Record::new(42);
-        row.put(
-            serde_json::from_value::<LodSpec>(json!({
+        let geometry = [uid("G0"), uid("G1"), uid("G2"), uid("G3")];
+        let lod: LodSpec = serde_json::from_value(json!({
                 "lod_range":300., "levels":[
-                    {"mesh":uid("G0"),"threshold":30,"materials":["","",""]},
-                    {"mesh":uid("G1"),"threshold":80,"materials":["",""]},
-                    {"mesh":uid("G2"),"threshold":160,"materials":[""]},
-                    {"mesh":uid("G3"),"threshold":300,"materials":[""]}
+                    {"threshold":30},{"threshold":80},{"threshold":160},{"threshold":300}
                 ]
-            }))
-            .unwrap(),
-        );
-        let original = row.components.clone();
+        }))
+        .unwrap();
         let geometries = [
             vec!["10", "20", "10"],
             vec!["20", "10"],
@@ -501,16 +427,17 @@ pub(crate) mod tests {
                 .find(|i| uid(&format!("G{i}")) == id)
                 .map(|i| &geometries[i])
         };
-        let result = MeshDefinition::from_record("city.scene", &row, lookup).unwrap();
-        assert_eq!(original, row.components);
-        row.normalize_lod_meshes().unwrap();
-        let saved = serde_json::to_vec(&row).unwrap();
-        let reopened = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(
-            MeshDefinition::from_record("city.scene", &reopened, lookup).unwrap(),
-            result
-        );
-        result
+        let model = MeshDefinition::from_geometries(
+            "city.scene",
+            42,
+            uid("tower"),
+            &geometry,
+            Some(&lod),
+            lookup,
+        )
+        .unwrap();
+        let spec = serde_json::from_value(json!({"mesh":model.uid})).unwrap();
+        (model, spec)
     }
 
     #[test]
@@ -542,7 +469,6 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>(),
                 expected
             );
-            assert_eq!(spec.materials_for_lod(i), vec![None; expected.len()]);
             for r in draw.ranges {
                 let (name, source) = match (r.slot.as_str(), i) {
                     ("10", _) => ("gold", Instance),
@@ -582,61 +508,45 @@ pub(crate) mod tests {
             Some(uid("stone"))
         );
         assert!(def.resolve(4, &spec, &[]).is_err());
-        spec.materials = vec![None, Some(uid("paint")), None];
-        let logical = def
-            .logical_renderer("city.scene", 42, &spec, def.uid)
-            .unwrap();
+        spec.set_material("20", Some(0), Some(uid("paint")));
         let mut reordered = def.clone();
         reordered.levels[0].ranges.swap(0, 1);
         assert_eq!(
-            reordered.resolve(0, &logical, &[]).unwrap().ranges[0].material,
+            reordered.resolve(0, &spec, &[]).unwrap().ranges[0].material,
             Some(uid("paint"))
         );
         for i in 0..4 {
             let mut bad = spec.clone();
+            bad.material_overrides.clear();
             bad.set_material("missing", Some(i), Some(uid("paint")));
             let msg = def.validate_renderer("city.scene", 42, &bad).unwrap_err().0;
             assert!(msg.contains(&format!("LOD {i}")) && msg.contains("material_overrides[0]"));
-            bad.material_overrides.clear();
-            if i == 0 {
-                bad.materials.push(None);
-            } else if let super::super::LodMeshRef::Positional { materials, .. } =
-                &mut bad.lod_meshes[i as usize - 1]
-            {
-                materials.push(None);
-            }
-            assert!(
-                def.validate_renderer("city.scene", 42, &bad)
-                    .unwrap_err()
-                    .0
-                    .contains("out of range")
-            );
         }
-        spec.materials = vec![Some(uid("paint")), None, Some(uid("other"))];
-        assert!(
-            def.validate_renderer("city.scene", 42, &spec)
-                .unwrap_err()
-                .0
-                .contains("materials[2]")
-        );
     }
 
     #[test]
-    fn single_legacy_anonymous_ranges_keep_holes() {
+    fn anonymous_ranges_avoid_explicit_names_in_other_tiers() {
         let mut mesh = fallback_plane_mesh();
         mesh.submeshes[0].slot_id.clear();
-        mesh.submeshes[0].default_material = None;
         mesh.submeshes.push(mesh.submeshes[0].clone());
-        let info = mesh.geometry_info();
-        let spec = serde_json::from_value::<MeshRendererSpec>(
-            json!({"mesh":uid("G0"),"materials":["",uid("paint")]}),
+        let near = mesh.geometry_info();
+        let base = format!("range/{}/0", uid("G0"));
+        mesh.submeshes[0].slot_id = base.clone();
+        mesh.submeshes[1].slot_id = format!("{base}/1");
+        let far = mesh.geometry_info();
+        let def = MeshDefinition::from_geometries(
+            "city",
+            7,
+            uid("model"),
+            &[uid("G0"), uid("G1")],
+            None,
+            |id| Some(if id == uid("G0") { &near } else { &far }),
         )
         .unwrap();
-        let def =
-            MeshDefinition::from_renderer("old.scene", 7, &spec, None, |_| Some(&info)).unwrap();
-        let draw = def.resolve(0, &spec, &[]).unwrap();
-        assert_eq!(draw.ranges[0].source, MaterialSource::Fallback);
-        assert_eq!(draw.ranges[1].material, Some(uid("paint")));
-        assert_eq!(draw.ranges[1].source, MaterialSource::Positional);
+        assert_eq!(
+            def.levels[0].ranges,
+            [format!("{base}/2"), format!("range/{}/1", uid("G0"))]
+        );
+        assert_eq!(def.levels[1].ranges, [base.clone(), format!("{base}/1")]);
     }
 }

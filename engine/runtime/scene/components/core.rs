@@ -199,29 +199,9 @@ pub struct HitTest {
     pub mode: UiHitTestMode,
 }
 
-/// A tier normally serializes as a single UID. Legacy positional assignments
-/// stay paired with the geometry that authored them, including empty slots.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum LodMeshRef {
-    Mesh(AssetUid),
-    Positional {
-        mesh: AssetUid,
-        #[serde(with = "material_slots")]
-        materials: Vec<Option<AssetUid>>,
-    },
-}
-
-impl LodMeshRef {
-    pub fn uid(&self) -> AssetUid {
-        match self {
-            Self::Mesh(uid) | Self::Positional { mesh: uid, .. } => *uid,
-        }
-    }
-}
-
 /// 绑定 3D 网格与多材质槽位，控制阴影、光照贴图、平面反射与渲染分层
 #[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 #[falx(component = crate::scene::MeshRenderer,
     key = "falx.mesh_renderer",
     addable,
@@ -240,13 +220,8 @@ pub struct MeshRendererSpec {
         order = 10
     )]
     pub mesh: AssetUid,
-    // Additional meshes from LOD1 onwards. A single mesh can serve every tier.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lod_meshes: Vec<LodMeshRef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub material_overrides: Vec<MaterialOverride>,
-    /// 按子网格槽位覆写模型默认材质，独立材质可就地展开实时微调
-    #[serde(default, with = "material_slots")]
+    /// 按模型的稳定槽名设置共享材质或指定 LOD 的覆盖
+    #[serde(default)]
     #[falx(
         kind = "asset:Material",
         label = "材质槽位",
@@ -254,7 +229,7 @@ pub struct MeshRendererSpec {
         group_order = 10,
         order = 20
     )]
-    pub materials: Vec<Option<AssetUid>>,
+    pub material_overrides: Vec<MaterialOverride>,
     /// 开启后该网格会写入阴影贴图并向其他表面投射阴影
     #[serde(default = "default_true")]
     #[falx(label = "投射阴影", group = "阴影与光照", group_order = 20, order = 10)]
@@ -300,6 +275,31 @@ pub struct MeshRendererSpec {
 }
 
 impl MeshRendererSpec {
+    pub fn new(mesh: AssetUid) -> Self {
+        Self {
+            mesh,
+            material_overrides: Vec::new(),
+            cast_shadow: true,
+            receive_shadow: true,
+            lightmap: None,
+            reflection_plane: None,
+            render_layer_mask: default_render_layer_mask(),
+        }
+    }
+
+    /// Check source keys before canonicalization can discard explicit empty arrays.
+    pub fn validate_source(data: &serde_json::Value) -> crate::foundation::Result<()> {
+        for field in ["materials", "lod_meshes"] {
+            if data.get(field).is_some() {
+                return Err(crate::foundation::Error(format!(
+                    "{}.{field} is unsupported, use a model and material_overrides",
+                    Self::KEY
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Removing the assignment restores inheritance at this layer only.
     pub fn set_material(&mut self, slot: &str, lod: Option<u8>, material: Option<AssetUid>) {
         self.material_overrides
@@ -313,35 +313,11 @@ impl MeshRendererSpec {
         }
     }
 
-    pub fn mesh_for_lod(&self, lod: usize) -> Option<AssetUid> {
-        let mesh = lod
-            .checked_sub(1)
-            .and_then(|i| self.lod_meshes.get(i))
-            .map_or(self.mesh, LodMeshRef::uid);
-        (!mesh.is_nil()).then_some(mesh)
-    }
-
-    pub fn materials_for_lod(&self, lod: usize) -> &[Option<AssetUid>] {
-        if lod == 0 || lod > self.lod_meshes.len() {
-            &self.materials
-        } else if let Some(LodMeshRef::Positional { materials, .. }) = self.lod_meshes.get(lod - 1)
-        {
-            materials
-        } else {
-            &[]
-        }
-    }
-
     pub fn validate(&self) -> crate::foundation::Result<()> {
         use crate::foundation::ensure;
         if let Some(lightmap) = &self.lightmap {
             lightmap.validate()?;
         }
-        ensure(
-            self.lod_meshes.len() <= u8::MAX as usize
-                && !self.lod_meshes.iter().any(|m| m.uid().is_nil()),
-            "invalid LOD mesh list",
-        )?;
         let mut seen = std::collections::BTreeSet::new();
         for assignment in &self.material_overrides {
             ensure(
@@ -353,34 +329,6 @@ impl MeshRendererSpec {
             )?;
         }
         Ok(())
-    }
-}
-
-// Empty slots still occupy an index. TOML has no null literal, and an empty
-// string is never a valid asset UID.
-pub(super) mod material_slots {
-    use super::*;
-    pub fn serialize<S: serde::Serializer>(
-        slots: &[Option<AssetUid>],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(
-            slots
-                .iter()
-                .map(|id| id.map(|uid| uid.to_canonical()).unwrap_or_default()),
-        )
-    }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<Option<AssetUid>>, D::Error> {
-        Vec::<Option<String>>::deserialize(deserializer)?
-            .into_iter()
-            .map(|s| {
-                s.filter(|id| !id.is_empty())
-                    .map(|id| AssetUid::parse(&id).map_err(serde::de::Error::custom))
-                    .transpose()
-            })
-            .collect()
     }
 }
 

@@ -29,7 +29,7 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
         },
         filesystem::{LocalFileSystem, ready},
         scene::{
-            CompactMeshRenderer, MeshDescriptors, MeshRenderer,
+            MeshDescriptors, MeshRenderer,
             components::{MeshDefinition, MeshLevel, MeshLodDefaults, MeshRendererSpec},
         },
     };
@@ -45,7 +45,7 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
         serde_json::from_value(serde_json::json!({"mesh":uid("building")})).unwrap();
     child.entities[0].put(renderer.clone());
     let lod = LodSpec {
-        lod_range: 100.,
+        lod_range: Some(100.),
         parent_group: Some(7),
         bounds_override: Some(([3., 0., 0.], 1.)),
         ..Default::default()
@@ -178,10 +178,9 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
     step_world_streaming(&mut ordinary, &generic, &mut Default::default());
     let tower = ordinary.resolve_instance_path(&[10]).unwrap();
     assert!(
-        ordinary.ecs.get::<CompactMeshRenderer>(tower).is_some(),
+        ordinary.ecs.get::<MeshRenderer>(tower).is_some(),
         "generic Cell load discarded v6 model table"
     );
-    assert!(ordinary.ecs.get::<MeshRenderer>(tower).is_none());
     drop(loader);
     std::fs::remove_file(dir.join(path)).unwrap();
     let _ = std::fs::remove_dir(dir);
@@ -236,10 +235,10 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
         .unwrap();
     step_world_streaming(&mut boot, &store, &mut life);
     let obj = boot.resolve_instance_path(&[10]).unwrap();
-    assert!(boot.ecs.get::<CompactMeshRenderer>(obj).is_some());
+    assert!(boot.ecs.get::<MeshRenderer>(obj).is_some());
     // The same decoded rows are used after a real departure and remount.
     let selected = boot.entity_handle(obj).unwrap();
-    let h = boot.ecs.get::<CompactMeshRenderer>(obj).unwrap().handle();
+    let h = boot.ecs.get::<MeshRenderer>(obj).unwrap().handle();
     let mut edit = crate::application::Application::default();
     edit.load_scene_asset(&SceneAsset::default(), 640, 480)
         .unwrap();
@@ -278,10 +277,7 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
     edit.simulate(0.016).unwrap();
     let boot = edit.worlds.get_mut(&id).unwrap();
     assert_eq!(boot.entity_for_source_id(CellId(1), 10), Some(obj));
-    assert_eq!(
-        boot.ecs.get::<CompactMeshRenderer>(obj).unwrap().handle(),
-        h
-    );
+    assert_eq!(boot.ecs.get::<MeshRenderer>(obj).unwrap().handle(), h);
     boot.release_all_leases(&mut edit.lifecycle);
     let west = world.source_id_to_entity[&2];
     camera(&mut world, 269.);
@@ -304,12 +300,16 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
     assert!(demand::active(&world.ecs, a));
     let b = world.resolve_instance_path(&[2, 10]).unwrap();
     for (obj, x) in [(a, 507.), (b, -493.)] {
-        assert!(world.ecs.get::<CompactMeshRenderer>(obj).is_some());
-        assert!(world.ecs.get::<MeshRenderer>(obj).is_none());
+        let renderer = world.ecs.get::<MeshRenderer>(obj).unwrap();
         let node = world.ecs.get::<LodCutNode>(obj).unwrap();
         assert_eq!(node.own_center.x, x);
         assert_eq!(node.max_range, 100.);
-        assert_eq!(node.tiers[0].mesh, uid("geometry"));
+        let table = world.ecs.resource::<MeshDescriptors>();
+        assert_eq!(table.key(renderer.handle()).unwrap().uid, uid("building"));
+        assert_eq!(
+            table.resolve(renderer, 0, &[]).unwrap().geometry,
+            uid("geometry")
+        );
         let child = world.resolve_file_entity(obj, 11).unwrap();
         assert_eq!(
             world
@@ -326,7 +326,7 @@ fn v6_level_from_mount_keeps_local_tables_and_placement() {
         world.ecs.get::<LodCutNode>(a).unwrap().parent_group_id,
         world.ecs.get::<LodCutNode>(b).unwrap().parent_group_id
     );
-    let handle = world.ecs.get::<CompactMeshRenderer>(a).unwrap().handle();
+    let handle = world.ecs.get::<MeshRenderer>(a).unwrap().handle();
     assert_eq!(
         world.ecs.resource::<MeshDescriptors>().references(handle),
         2
@@ -415,6 +415,11 @@ fn residence_moves_before_parent_exit_and_tracks_real_commits() {
     let world = &app.worlds[&id];
     assert_eq!(world.resolve_entity(selected), Some(e));
     assert_eq!(world.instance_path(e), Some(vec![1, 10]));
+    assert!(
+        !world
+            .iter_edit_instances()
+            .any(|(_, entity)| entity == e || entity == child)
+    );
     assert_eq!(world.resolve_file_entity(e, 11), Some(child));
     assert_eq!(world.ecs.get::<Parent>(child).unwrap().parent(), e);
     assert_eq!(
@@ -493,6 +498,66 @@ fn residence_moves_before_parent_exit_and_tracks_real_commits() {
 }
 
 #[test]
+fn same_frame_undo_redo_commits_only_the_latest_new_rows() {
+    use super::edit_residency::*;
+    use crate::fileloader::ecs_asset::PersistentId;
+    use ResidenceAction::*;
+    let (mut world, _, _) = budget_fixture();
+    let id = world.id;
+    let instance = world.instance_id;
+    let create = |world: &mut World, n| {
+        let e = world.ecs.spawn(PersistentId(n)).id();
+        world.source_id_to_entity.insert(n, e);
+        e
+    };
+    let dropped = create(&mut world, 101);
+    let kept = create(&mut world, 102);
+    let mut app = crate::application::Application::default();
+    app.worlds.insert(id, world);
+    let cmd = |n, change, action| ResidenceEdit {
+        world: id,
+        instance,
+        address: EditAddress {
+            map: uid("city"),
+            path: vec![n],
+        },
+        change,
+        action,
+    };
+    for edit in [
+        cmd(101, 1, Detach),
+        cmd(101, 1, Restore),
+        cmd(102, 2, Detach),
+        cmd(102, 2, Restore),
+        cmd(101, 3, Detach),
+        cmd(102, 4, Detach),
+        cmd(101, 3, Restore),
+    ] {
+        assert!(app.dispatch(edit));
+    }
+    let world = app.worlds.get_mut(&id).unwrap();
+    world.commit_residence();
+    let receipts = world.take_residence_receipts();
+    assert!(receipts.iter().all(|r| r.error.is_none()), "{receipts:?}");
+    assert_eq!(
+        receipts.into_iter().map(|r| r.edit).collect::<Vec<_>>(),
+        [
+            cmd(101, 3, Detach),
+            cmd(102, 4, Detach),
+            cmd(101, 3, Restore),
+        ]
+    );
+    assert!(!world.ecs.contains_entity(dropped));
+    assert!(!world.source_id_to_entity.contains_key(&102));
+    assert_eq!(world.resolve_instance_path(&[102]), Some(kept));
+    let rows = world
+        .iter_edit_instances()
+        .filter(|&(n, _)| n >= 101)
+        .collect::<Vec<_>>();
+    assert_eq!(rows, [(102, kept)]);
+}
+
+#[test]
 fn residence_restore_deleted_rows_and_ignore_missing_edit() {
     use super::edit_residency::*;
     use ResidenceAction::*;
@@ -522,6 +587,13 @@ fn residence_restore_deleted_rows_and_ignore_missing_edit() {
     app.simulate(0.).unwrap();
     let original = app.worlds[&id].resolve_instance_path(&[2]).unwrap();
     let sibling = app.worlds[&id].resolve_instance_path(&[3]).unwrap();
+    assert_eq!(
+        app.worlds[&id]
+            .iter_edit_instances()
+            .filter(|&(source, _)| source == 2)
+            .collect::<Vec<_>>(),
+        [(2, original)]
+    );
     assert!(app.dispatch(cmd(2, 1, Delete)));
     assert!(app.dispatch(cmd(9999, 2, Detach)));
     app.simulate(0.).unwrap();
@@ -548,6 +620,7 @@ fn residence_restore_deleted_rows_and_ignore_missing_edit() {
     app.simulate(0.).unwrap();
     let world = app.worlds.get_mut(&id).unwrap();
     assert_eq!(world.resolve_instance_path(&[2]), Some(restored));
+    assert!(world.iter_edit_instances().any(|row| row == (2, restored)));
     assert!(!world.ecs.contains_entity(sibling));
     assert!(app.dispatch(cmd(
         2,
@@ -596,7 +669,7 @@ fn fixture(mode: AssetLoadMode) -> (World, AssetStore, AssetLifecycleManager) {
     });
     east.put(LoadModeSpec { mode });
     east.put(LodSpec {
-        lod_range: 200.,
+        lod_range: Some(200.),
         preload_margin_ratio: 0.16,
         hysteresis_ratio: 0.16,
         ..Default::default()
@@ -942,6 +1015,111 @@ fn desc(id: u32, x: f32, n: u32) -> CellDesc {
         cell_uid: uid(&format!("cell-{id}")),
         entity_count: n,
         estimated_gpu_bytes: 0,
+    }
+}
+
+#[test]
+fn reopening_same_map_requests_removed_cell_again_and_mounts_it() {
+    use crate::{
+        application::{Application, AssetCommand},
+        fileloader::{
+            cooked::CookedAsset,
+            world_format::cell_codec::{DecodedCell, MapEntry, Purpose, digest},
+        },
+        residency::LifecycleAction,
+    };
+    let mut app = Application::default();
+    let map = uid("reopened-city");
+    let entry = uid("city-entry");
+    let root = uid("cell-0");
+    let detail = uid("cell-1");
+    let file = |id, n| {
+        let row = cell(n, 0., 1, 1 + 10 * n);
+        let data = DecodedCell::build(map, id, row, &Default::default()).unwrap();
+        let hash = digest(&data.encode().unwrap());
+        (CookedAsset::MapCell(Arc::new(data), hash.clone()), hash)
+    };
+    let (persistent, a) = file(root, 0);
+    let (nearby, b) = file(detail, 1);
+    let directory = CookedAsset::Map(Arc::new(MapEntry {
+        manifest: WorldManifest {
+            world_uid: map,
+            name: "city".into(),
+            lighting_path: Default::default(),
+            post_process: Default::default(),
+            spatial_axes: SpatialAxes::Xz,
+            buckets: StreamingBucketConfig::default_buckets(),
+            data_layers: vec![],
+            persistent_cell: root,
+            cells: vec![desc(1, 0., 1)],
+            groups: vec![],
+        },
+        revision: "rev".into(),
+        platform: "pc".into(),
+        purpose: Purpose::Edit,
+        hierarchy_uid: uid("tree"),
+        hashes: [(root, a), (detail, b), (uid("tree"), digest(b"tree"))].into(),
+    }));
+    let step = |app: &mut Application| {
+        let world = app.worlds.get_mut(&WorldId(1)).unwrap();
+        camera(world, 0.);
+        step_world_streaming(world, &app.assets, &mut app.lifecycle)
+    };
+    let requests = |app: &mut Application| {
+        app.drain_lifecycle_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                LifecycleAction::RequestLoad {
+                    uid,
+                    kind: ResourceKind::Cell,
+                    ticket,
+                    ..
+                } if uid == detail => Some(ticket),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut previous = None;
+    for _ in 0..2 {
+        app.install_streamed_asset(entry, directory.clone());
+        app.install_streamed_asset(root, persistent.clone());
+        app.mount_cached_map(entry, None, 640, 480).unwrap();
+        assert_eq!(step(&mut app).cells_to_request, [(CellId(1), detail)]);
+        let tickets = requests(&mut app);
+        assert_eq!(tickets.len(), 1, "each open needs its own read");
+        assert_ne!(previous, Some(tickets[0]));
+        previous = Some(tickets[0]);
+        step(&mut app);
+        assert!(requests(&mut app).is_empty());
+        app.install_streamed_asset(detail, nearby.clone());
+        assert_eq!(step(&mut app).cells_mounted, [CellId(1)]);
+        assert!(
+            app.worlds[&WorldId(1)]
+                .resolve_instance_path(&[11])
+                .is_some()
+        );
+
+        // Edit sessions close while their World still owns leases. Slot replacement
+        // happens only once the next directory and persistent Cell have arrived.
+        let version = app
+            .assets
+            .resident_version(ResourceKind::Cell, detail)
+            .unwrap();
+        app.dispatch(AssetCommand::Remove(entry, ResourceKind::WorldManifest));
+        for key in [root, detail] {
+            app.dispatch(AssetCommand::Remove(key, ResourceKind::Cell));
+        }
+        app.dispatch(AssetCommand::Ready(
+            detail,
+            ResourceKind::Cell,
+            version,
+            128,
+        ));
+        let existing = app.lifecycle.entry(detail, ResourceKind::Cell).unwrap();
+        assert_eq!(existing.ref_count, 1);
+        assert_eq!(existing.cpu_bytes, 0);
+        assert!(!existing.state.is_cpu_ready());
+        assert!(requests(&mut app).is_empty(), "closing must not refetch");
     }
 }
 
@@ -1376,7 +1554,7 @@ fn mounting_a_cell_updates_its_hierarchy_without_dirtying_unrelated_roots() {
 }
 
 #[test]
-fn cell_box_and_legacy_level_mount_and_capture_as_canonical_components() {
+fn cell_box_and_level_reject_renamed_component_before_mount() {
     use crate::scene::components::{CellBox, Level};
     let (mut world, store, _) = budget_fixture();
     let mut file = cell(1, 0., 2, 2);
@@ -1391,13 +1569,13 @@ fn cell_box_and_legacy_level_mount_and_capture_as_canonical_components() {
     row.components.insert("falx.level_ref".into(), value);
     let mut authoring = crate::ecs::EcsWorld::new();
     let edited = authoring.spawn_empty().id();
-    row.install(&mut authoring, edited).unwrap();
-    assert_eq!(Record::capture(&authoring, edited).unwrap(), canonical);
-    let mut conflict = file.clone();
-    conflict.entities[0].put(canonical.read::<Level>().unwrap().unwrap());
+    assert!(row.install(&mut authoring, edited).is_err());
     let count = world.ecs.entities().len();
-    assert!(world.mount_cell(&conflict, &store, TargetId(1)).is_err());
+    assert!(world.mount_cell(&file, &store, TargetId(1)).is_err());
     assert_eq!(world.ecs.entities().len(), count);
+    canonical.install(&mut authoring, edited).unwrap();
+    assert_eq!(Record::capture(&authoring, edited).unwrap(), canonical);
+    file.entities[0] = canonical;
     let mounted = world.mount_cell(&file, &store, TargetId(1)).unwrap();
     let entity = mounted[0];
     assert_eq!(
@@ -1418,6 +1596,10 @@ fn prepared_cells_preserve_reflected_components_and_reject_partial_installs() {
     let (mut world, store, _) = budget_fixture();
     let mut file = cell(1, 2., 2, 2);
     file.local_offset.translation[0] = 17.;
+    file.entities[0].put(CameraSpec::from(CameraData {
+        is_main: false,
+        ..Default::default()
+    }));
     let row = &mut file.entities[1];
     row.put(CameraSpec::from(CameraData::default()));
     row.put(AnimatorData {
@@ -1456,7 +1638,11 @@ fn prepared_cells_preserve_reflected_components_and_reject_partial_installs() {
     );
     assert_eq!(ecs.get::<Name>(child).unwrap().0, "object3");
     assert!(ecs.get::<Visibility>(child).unwrap().0);
-    assert_eq!(ecs.get::<Camera>(child).unwrap().target, TargetId(1));
+    for (entity, is_main) in [(root, false), (child, true)] {
+        assert_eq!(ecs.get::<Camera>(entity).unwrap().target, TargetId(1));
+        let captured = Record::capture(ecs, entity).unwrap();
+        assert_eq!(captured.require::<CameraSpec>().unwrap().is_main, is_main);
+    }
     assert_eq!(ecs.get::<Environment>(child), Some(&Environment::default()));
     assert_eq!(ecs.get::<Light>(child).unwrap().0, LightData::default());
     let animator = ecs.get::<TransformAnimator>(child).unwrap();

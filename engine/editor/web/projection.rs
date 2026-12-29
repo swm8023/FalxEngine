@@ -37,11 +37,11 @@ pub(super) fn remember_pan(pose: CameraPose) -> bool {
     true
 }
 
-/// Reapply after an edit or undo rebuilds the same scene's runtime world.
-pub(super) fn restore(scene: AssetUid) -> Result<()> {
+/// Apply the editor camera policy when mounting a new Map.
+pub(super) fn restore(app: &mut Application, scene: AssetUid) -> Result<()> {
     let view = VIEW.get().filter(|v| v.scene == scene);
     VIEW.set(view);
-    runtime::with(|s| s.app.dispatch(RestoreEditorProjection(view)))
+    app.dispatch(RestoreEditorProjection(view))
 }
 
 struct RestoreEditorProjection(Option<StandardView>);
@@ -50,11 +50,36 @@ impl WorldCommand for RestoreEditorProjection {
     type Reply = Result<()>;
 
     fn apply(self, app: &mut Application) -> Self::Reply {
-        // Scene assets can contain multiple camera entities, all with the same
-        // present target. Only one should render into the editor viewport.
+        // A free camera or bookmark must never mutate the authoring entity.
+        // Each editor viewport owns a transient camera with no source record.
         if let Some(world) = app.worlds.get_mut(&WORLD_MAIN) {
+            use falx_runtime::{
+                fileloader::ecs_asset::PersistentId,
+                scene::{Camera, StreamingSource},
+            };
             for view in &mut world.views {
-                view.cameras.retain(|&camera| camera == view.main_camera);
+                if world.ecs.get::<PersistentId>(view.main_camera).is_some() {
+                    let camera = *world
+                        .ecs
+                        .get::<Camera>(view.main_camera)
+                        .ok_or_else(|| Error("missing main camera".into()))?;
+                    // MountRoot attaches the viewport's source to the original
+                    // camera until the editor view exists. Move it too, so Cell
+                    // selection follows navigation and keeps no stale source.
+                    view.main_camera = if let Some(source) =
+                        world.ecs.get::<StreamingSource>(view.main_camera).copied()
+                    {
+                        world
+                            .ecs
+                            .entity_mut(view.main_camera)
+                            .remove::<StreamingSource>();
+                        world.ecs.spawn((camera, source)).id()
+                    } else {
+                        world.ecs.spawn(camera).id()
+                    };
+                }
+                view.cameras.clear();
+                view.cameras.push(view.main_camera);
             }
         }
         if let Some(view) = self.0 {
@@ -213,6 +238,47 @@ impl WorldCommand for FocusEditorProjection {
 mod tests {
     use super::*;
     use falx_runtime::fileloader::cooked::SceneAsset;
+
+    #[test]
+    fn navigation_and_bookmarks_do_not_edit_the_authored_camera() {
+        use falx_runtime::{
+            fileloader::ecs_asset::PersistentId,
+            scene::{Camera, StreamingSource},
+        };
+        let mut app = Application::default();
+        app.load_scene_asset(&SceneAsset::default(), 640, 480)
+            .unwrap();
+        let before = app.camera_pose().unwrap();
+        let world = app.worlds.get_mut(&WORLD_MAIN).unwrap();
+        let source = world.views[0].main_camera;
+        world
+            .ecs
+            .entity_mut(source)
+            .insert((PersistentId(42), StreamingSource::default()));
+        app.dispatch(RestoreEditorProjection(None)).unwrap();
+        let preview = CameraPose {
+            eye: [10., 11., 12.],
+            ..before
+        };
+        app.set_camera(preview).unwrap();
+        let world = &app.worlds[&WORLD_MAIN];
+        assert_eq!(world.ecs.get::<Camera>(source).unwrap().pose, before);
+        assert_eq!(app.camera_pose(), Some(preview));
+        assert!(world.ecs.get::<StreamingSource>(source).is_none());
+        assert!(
+            world
+                .ecs
+                .get::<StreamingSource>(world.views[0].main_camera)
+                .is_some()
+        );
+        assert_eq!(world.views[0].cameras, [world.views[0].main_camera]);
+        assert!(
+            world
+                .ecs
+                .get::<PersistentId>(world.views[0].main_camera)
+                .is_none()
+        );
+    }
 
     #[test]
     fn editor_projection_commands_restore_perspective_after_focus_and_rebuild() {

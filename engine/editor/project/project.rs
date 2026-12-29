@@ -1,5 +1,6 @@
 use falx_build::{
     material_v2::{MATERIAL_TOML_SCHEMA_V2, MaterialTomlV2},
+    mesh_source::{encode_model, geometry_model, model_path, project_scene},
     project::{
         CameraToml, EnvironmentToml, LightToml, MeshRendererToml, ProjectManifest, RenderSettings,
         SceneTemplate, SceneToml,
@@ -8,7 +9,7 @@ use falx_build::{
 };
 use falx_runtime::{
     fileloader::{
-        cooked::LightKind,
+        cooked::{CookedAsset, LightKind, SceneAsset},
         material_v2::{MaterialRenderStateOverrides, ParamValue},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
@@ -23,9 +24,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use falx_runtime::{
     ecs::{ChildOf, EcsWorld, Entity, Resource, Schedule, schedule::InternedScheduleLabel},
     fileloader::ecs_asset::{FalxComponent, Record},
-    scene::components::{Hierarchy, registry},
+    scene::components::{Hierarchy, MeshDefinition, registry},
 };
 use std::cell::RefCell;
+
+pub(crate) fn new_renderer(
+    mesh: AssetUid,
+    main_material: Option<AssetUid>,
+    cast_shadow: bool,
+) -> MeshRendererToml {
+    let mut renderer = MeshRendererToml {
+        mesh,
+        material_overrides: vec![],
+        cast_shadow,
+        receive_shadow: true,
+        lightmap: None,
+        reflection_plane: None,
+        render_layer_mask: 1,
+    };
+    renderer.set_material("main", None, main_material);
+    renderer
+}
+
+fn index_models(registry: &mut AssetRegistry, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+    for (path, bytes) in files {
+        if path.ends_with(".mesh.toml") {
+            registry.add_model(path, bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn builtin_model(uid: AssetUid) -> Result<MeshDefinition> {
+    let CookedAsset::Mesh(mesh) = falx_build::cook::cook_builtin(uid)? else {
+        return Err(Error(format!("expected builtin mesh {uid}")));
+    };
+    geometry_model(uid, &mesh.geometry_info())
+}
 
 #[cfg(test)]
 thread_local! {
@@ -318,17 +353,11 @@ impl DirectoryProject {
                     rotation: [0.0; 3],
                     scale: [1.0; 3],
                     visible: true,
-                    mesh_renderer: Some(MeshRendererToml {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
-                        mesh: builtin_uids::cube_mesh(),
-                        materials: vec![Some(mat_cube_uid)],
-                        cast_shadow: true,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: 1,
-                    }),
+                    mesh_renderer: Some(new_renderer(
+                        builtin_uids::cube_mesh(),
+                        Some(mat_cube_uid),
+                        true,
+                    )),
                     light: None,
                     camera: None,
                     environment: None,
@@ -342,17 +371,11 @@ impl DirectoryProject {
                     rotation: [0.0; 3],
                     scale: [12.0, 1.0, 12.0],
                     visible: true,
-                    mesh_renderer: Some(MeshRendererToml {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
-                        mesh: builtin_uids::plane_mesh(),
-                        materials: vec![Some(mat_ground_uid)],
-                        cast_shadow: false,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: 1,
-                    }),
+                    mesh_renderer: Some(new_renderer(
+                        builtin_uids::plane_mesh(),
+                        Some(mat_ground_uid),
+                        false,
+                    )),
                     light: None,
                     camera: None,
                     environment: None,
@@ -391,6 +414,17 @@ impl DirectoryProject {
             "assets/scenes/main.scene.toml".into(),
             scene.to_toml_bytes().unwrap(),
         );
+        for uid in [
+            builtin_uids::cube_mesh(),
+            builtin_uids::plane_mesh(),
+            builtin_uids::sphere_mesh(),
+        ] {
+            let model = builtin_model(uid).expect("valid builtin model");
+            files.insert(
+                model_path(uid),
+                encode_model(&model).expect("builtin model"),
+            );
+        }
         Self::from_files(files).expect("default project valid")
     }
 
@@ -439,7 +473,7 @@ impl DirectoryProject {
 
     /// Open the requested root document and its slice of the server index.
     pub fn from_bootstrap(
-        registry: AssetRegistry,
+        mut registry: AssetRegistry,
         files: BTreeMap<String, Vec<u8>>,
     ) -> Result<Self> {
         let manifest_bytes = files
@@ -467,6 +501,7 @@ impl DirectoryProject {
         } else {
             manifest.entry_scene
         };
+        index_models(&mut registry, &files)?;
         let mut proj = Self {
             manifest,
             settings,
@@ -487,7 +522,7 @@ impl DirectoryProject {
     /// after server-side operations (rescan, upload import, move, delete, sub-asset extract).
     pub fn sync_from_backend(
         &mut self,
-        registry: AssetRegistry,
+        mut registry: AssetRegistry,
         files: Option<BTreeMap<String, Vec<u8>>>,
     ) -> Result<()> {
         if let Some(files) = files {
@@ -504,6 +539,7 @@ impl DirectoryProject {
             return Ok(());
         }
         self.flush_scene()?;
+        index_models(&mut registry, &self.files)?;
         self.registry = registry;
         if self.registry.get(self.active_scene).is_none()
             && self.registry.get(self.manifest.entry_scene).is_some()
@@ -526,6 +562,14 @@ impl DirectoryProject {
     ) -> Result<BTreeSet<String>> {
         let mut next = self.registry.clone();
         let mut old_paths = BTreeSet::new();
+        for &uid in removed {
+            if next.models.remove(&uid).is_some() {
+                next.model_hashes.remove(&uid);
+                old_paths.insert(model_path(uid));
+            }
+        }
+        next.models.extend(delta.models);
+        next.model_hashes.extend(delta.model_hashes);
         // Release old names before installing replacements (including path swaps).
         for id in removed.iter().chain(delta.records.keys()) {
             if let Some(old) = next.records.remove(id) {
@@ -538,7 +582,7 @@ impl DirectoryProject {
             next.insert(record)?;
         }
         ensure(
-            next.get(self.active_scene).is_some(),
+            !removed.contains(&self.active_scene) || next.get(self.active_scene).is_some(),
             "cannot remove the active scene",
         )?;
         for rec in next.records.values() {
@@ -555,6 +599,7 @@ impl DirectoryProject {
             .into_iter()
             .filter(|(path, _)| !pending.contains(path))
             .collect();
+        index_models(&mut next, &incoming)?;
         let manifest = incoming
             .get("project.toml")
             .map(|bytes| ProjectManifest::parse(bytes))
@@ -563,8 +608,10 @@ impl DirectoryProject {
             .get("settings/render.toml")
             .map(|bytes| RenderSettings::parse(bytes))
             .transpose()?;
-        let scene = &next.get(self.active_scene).unwrap().source_file;
-        if let Some(bytes) = incoming.get(scene) {
+        // A nested Map may have been opened by UID without fetching its source.
+        if let Some(scene) = next.get(self.active_scene).map(|rec| &rec.source_file)
+            && let Some(bytes) = incoming.get(scene)
+        {
             let source = SceneToml::parse(scene, bytes)?;
             ensure(
                 source.uid == self.active_scene,
@@ -624,10 +671,12 @@ impl DirectoryProject {
             .records
             .values()
             .filter(|r| {
-                !r.is_builtin && r.kind != ResourceKind::Material
+                !r.is_builtin
+                    && r.kind != ResourceKind::Material
                     && !(r.kind == ResourceKind::Ibl
                         && falx_build::ibl::companion_paths(&r.source_file)
-                            .iter().any(|p| self.files.contains_key(p)))
+                            .iter()
+                            .any(|p| self.files.contains_key(p)))
             })
             .map(|r| (r.source_file.as_str(), &r.source_hash))
             .collect();
@@ -735,6 +784,33 @@ impl DirectoryProject {
         *self.authoring.get_mut() = Some(next);
         Ok(())
     }
+    /// Full projects already index model files. Partial projects receive just the
+    /// model documents referenced by an open scene or requested by the editor.
+    pub(crate) fn model(&self, uid: AssetUid) -> Result<Option<MeshDefinition>> {
+        if let Some(model) = self.registry.model(uid) {
+            return Ok(Some(model.clone()));
+        }
+        if self.partial
+            && [
+                builtin_uids::cube_mesh(),
+                builtin_uids::plane_mesh(),
+                builtin_uids::sphere_mesh(),
+            ]
+            .contains(&uid)
+        {
+            return builtin_model(uid).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Only the display copy is resolved to draw geometry. AuthoringWorld, undo
+    /// snapshots, and the persisted scene always retain logical model UIDs.
+    pub(crate) fn preview_scene(&self) -> Result<SceneAsset> {
+        let mut scene = self.active_scene_toml()?.editor_scene()?;
+        project_scene(&mut scene, |uid| self.model(uid))?;
+        Ok(scene)
+    }
+
     pub fn active_scene_toml(&self) -> Result<SceneToml> {
         let mut live = self.authoring.borrow_mut();
         if live

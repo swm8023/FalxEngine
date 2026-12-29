@@ -32,6 +32,8 @@ pub struct Fetch {
 }
 #[derive(Deserialize)]
 struct Receipt {
+    next_id: u32,
+    next_order: u32,
     entry_hash: String,
     version: String,
     entry: AssetUid,
@@ -60,6 +62,8 @@ struct Pending {
     read: Read,
 }
 pub struct MapSession {
+    next_id: u32,
+    next_order: u32,
     base: MapRequest,
     config: Option<PlayConfig>,
     closed: bool,
@@ -98,6 +102,8 @@ impl MapSession {
         )?;
         let root = base.map;
         let mut run = Self {
+            next_id: 0,
+            next_order: 0,
             base,
             config,
             closed: false,
@@ -117,6 +123,9 @@ impl MapSession {
     }
     pub fn base(&self) -> &MapRequest {
         &self.base
+    }
+    pub fn rebase(&mut self, revision: String) {
+        self.base.revision = revision;
     }
     pub fn version(&self, map: AssetUid) -> Option<&str> {
         self.directories.get(&map).map(|d| d.version.as_str())
@@ -151,13 +160,19 @@ impl MapSession {
             self.queue.clear();
         }
     }
-    // Inspect only the validated directory, before mounting a source-backed
-    // single-unit project in the compatibility editor.
-    pub fn single_unit_pending(&self) -> bool {
-        self.directories.is_empty() && self.pending.values().any(|p| {
-            matches!(&p.read, Read::Persistent(dir) if dir.entry.manifest.cells.is_empty()
-                && dir.entry.manifest.groups.is_empty() && dir.entry.manifest.data_layers.is_empty())
-        })
+    /// The document high-water mark also covers entities in unloaded Cells.
+    pub fn allocate_order(&mut self) -> Result<u32> {
+        let order = self.next_order;
+        self.next_order = order
+            .checked_add(1)
+            .ok_or_else(|| Error("entity order exhausted".into()))?;
+        Ok(order)
+    }
+    pub fn allocate_id(&mut self) -> Result<u32> {
+        let id = self.next_id;
+        ensure(id != 0 && id != u32::MAX, "invalid or exhausted entity ID")?;
+        self.next_id += 1;
+        Ok(id)
     }
     pub fn pending(&self, ticket: u32) -> bool {
         self.pending.contains_key(&ticket)
@@ -429,6 +444,8 @@ impl MapSession {
             }
             Read::Cook => {
                 let Receipt {
+                    next_id,
+                    next_order,
                     version,
                     entry,
                     entry_hash,
@@ -439,6 +456,10 @@ impl MapSession {
                         && entry == falx_build::partition::world_manifest_uid_for_scene(map),
                     "invalid Map receipt",
                 )?;
+                if map == self.base.map {
+                    self.next_id = self.next_id.max(next_id);
+                    self.next_order = self.next_order.max(next_order);
+                }
                 let path = format!("/api/project/map/{version}/{entry}");
                 self.enqueue(map, Read::Entry(version, entry_hash), path, Value::Null);
             }

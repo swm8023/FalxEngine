@@ -1,4 +1,4 @@
-//! Old files contain named fields, stable UIDs and logical slots. The editor
+//! Persist named fields, stable UIDs and logical slots. The editor
 //! stores the same ECS types as Play, without resolving slots in a live store.
 use super::*;
 use crate::{
@@ -9,10 +9,7 @@ use crate::{
     },
     foundation::{CameraPose, PipelineId, TargetId, Transform},
     residency::AssetLoadMode,
-    scene::{
-        AssetHandle, AssetStore, AuthoredMaterialOverrides, CompactMeshRenderer, MeshDescriptors,
-        MeshExtras,
-    },
+    scene::{AssetHandle, MeshDescriptors, MeshExtras},
 };
 
 pub(super) mod clip_uid {
@@ -50,8 +47,9 @@ macro_rules! fields {
         }
         impl ComponentFields for $form {
             type Component = $ty;
-            fn install(self, world: &mut EcsWorld, entity: Entity) {
+            fn install(self, world: &mut EcsWorld, entity: Entity) -> Result<()> {
                 world.entity_mut(entity).insert(<$ty>::from(self));
+                Ok(())
             }
             fn capture(world: &EcsWorld, entity: Entity) -> Result<Option<Value>> {
                 world
@@ -88,9 +86,13 @@ fields!(EnvironmentSpec => Environment, |v| Environment {
 #[derive(Component)]
 struct MainCamera;
 
-impl ComponentFields for CameraSpec {
-    type Component = Camera;
-    fn install(self, world: &mut EcsWorld, entity: Entity) {
+impl CameraSpec {
+    pub(in crate::scene) fn install_for_target(
+        self,
+        world: &mut EcsWorld,
+        entity: Entity,
+        target: TargetId,
+    ) {
         let mut e = world.entity_mut(entity);
         e.insert(Camera {
             pose: CameraPose {
@@ -102,13 +104,24 @@ impl ComponentFields for CameraSpec {
             },
             exposure: self.exposure,
             pipeline: PipelineId(2),
-            target: TargetId(0),
+            target,
         });
         if self.is_main {
             e.insert(MainCamera);
         } else {
             e.remove::<MainCamera>();
         }
+    }
+}
+
+impl ComponentFields for CameraSpec {
+    type Component = Camera;
+    fn install(self, world: &mut EcsWorld, entity: Entity) -> Result<()> {
+        let target = world
+            .get::<Camera>(entity)
+            .map_or(TargetId(0), |camera| camera.target);
+        self.install_for_target(world, entity, target);
+        Ok(())
     }
     fn remove(world: &mut EcsWorld, entity: Entity) {
         world.entity_mut(entity).remove::<(Camera, MainCamera)>();
@@ -127,86 +140,21 @@ impl ComponentFields for CameraSpec {
     }
 }
 
-/// Additional authored meshes have no selected LOD or render binding in the
-/// editing World. Play consumes these references in its LOD tiers instead.
-#[derive(Component)]
-struct ExtraMeshes(Box<[LodMeshRef]>);
-
-impl MeshRendererSpec {
-    pub(crate) fn renderer(&self, store: Option<&AssetStore>) -> MeshRenderer {
-        MeshRenderer {
-            mesh: store.map_or_else(
-                || AssetHandle::unresolved(self.mesh),
-                |s| s.mesh_handle(self.mesh),
-            ),
-            materials: self
-                .materials
-                .iter()
-                .map(|v| {
-                    v.map(|uid| {
-                        store.map_or_else(
-                            || AssetHandle::unresolved(uid),
-                            |s| s.material_handle(uid),
-                        )
-                    })
-                })
-                .collect(),
-            cast_shadow: self.cast_shadow,
-            receive_shadow: self.receive_shadow,
-            lightmap: self.lightmap,
-            reflection_plane: self.reflection_plane,
-            render_layer_mask: self.render_layer_mask,
-        }
-    }
-}
-
 impl ComponentFields for MeshRendererSpec {
     type Component = MeshRenderer;
-    fn install(self, world: &mut EcsWorld, entity: Entity) {
-        let mut e = world.entity_mut(entity);
-        e.remove::<(CompactMeshRenderer, MeshExtras)>();
-        e.insert(self.renderer(None));
-        if self.lod_meshes.is_empty() {
-            e.remove::<ExtraMeshes>();
-        } else {
-            e.insert(ExtraMeshes(self.lod_meshes.into_boxed_slice()));
-        }
-        if self.material_overrides.is_empty() {
-            e.remove::<AuthoredMaterialOverrides>();
-        } else {
-            e.insert(AuthoredMaterialOverrides(self.material_overrides.into()));
-        }
+    fn install(self, world: &mut EcsWorld, entity: Entity) -> Result<()> {
+        MeshRenderer::install_geometry(world, entity, self)
     }
     fn remove(world: &mut EcsWorld, entity: Entity) {
-        world.entity_mut(entity).remove::<(
-            MeshRenderer, ExtraMeshes, AuthoredMaterialOverrides, CompactMeshRenderer, MeshExtras,
-        )>();
+        MeshRenderer::remove(world, entity);
     }
     fn capture(world: &EcsWorld, entity: Entity) -> Result<Option<Value>> {
-        if let Some(renderer) = world.get::<CompactMeshRenderer>(entity) {
-            let table = world.get_resource::<MeshDescriptors>()
-                .ok_or_else(|| Error("missing MeshDescriptors during capture".into()))?;
-            return encode(&renderer.project(table, world.get::<MeshExtras>(entity))?).map(Some);
-        }
-        world
-            .get::<MeshRenderer>(entity)
-            .map(|r| {
-                encode(&Self {
-                    mesh: r.mesh.uid,
-                    materials: r.materials.iter().map(|v| v.map(|h| h.uid)).collect(),
-                    lod_meshes: world
-                        .get::<ExtraMeshes>(entity)
-                        .map_or_else(Vec::new, |x| x.0.to_vec()),
-                    material_overrides: world
-                        .get::<AuthoredMaterialOverrides>(entity)
-                        .map_or_else(Vec::new, |x| x.0.to_vec()),
-                    cast_shadow: r.cast_shadow,
-                    receive_shadow: r.receive_shadow,
-                    lightmap: r.lightmap,
-                    reflection_plane: r.reflection_plane,
-                    render_layer_mask: r.render_layer_mask,
-                })
-            })
-            .transpose()
+        let Some(renderer) = world.get::<MeshRenderer>(entity) else {
+            return Ok(None);
+        };
+        let table = world
+            .get_resource::<MeshDescriptors>()
+            .ok_or_else(|| Error("missing MeshDescriptors during capture".into()))?;
+        encode(&renderer.project(table, world.get::<MeshExtras>(entity))?).map(Some)
     }
 }

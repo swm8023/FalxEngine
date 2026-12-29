@@ -8,9 +8,11 @@ use falx_build::{
         MATERIAL_TOML_SCHEMA_V2, MaterialInheritanceGraph, MaterialTomlV2,
         convert_v1_material_toml_to_v2, is_v2_material_toml,
     },
+    mesh_source::{model_path, refresh_definitions},
     meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta, TextureType},
     project::{AnimationToml, MaterialToml, SceneToml},
     registry::{AssetRecord, find_referencers, source_to_package_path},
+    store::MemoryWorkspaceStore,
 };
 use falx_runtime::{
     fileloader::{
@@ -106,6 +108,11 @@ pub fn import_external_asset(
     validate_path(&rel)?;
     project.files.insert(rel.clone(), bytes);
     project.rescan()?;
+    // A glTF exposes a root mesh and individually draggable mesh sub-assets.
+    // Material/animation records sharing the source do not own model files.
+    if !model_uids(project, &rel).is_empty() {
+        refresh_models(project, &rel, None)?;
+    }
     project
         .registry
         .records
@@ -117,6 +124,33 @@ pub fn import_external_asset(
                 "imported file {rel} was not recognized as an asset"
             ))
         })
+}
+
+fn model_uids(project: &DirectoryProject, source: &str) -> Vec<AssetUid> {
+    project
+        .registry
+        .records
+        .values()
+        .filter(|rec| rec.source_file == source && rec.kind == ResourceKind::Mesh)
+        .map(|rec| rec.uid)
+        .collect()
+}
+
+fn refresh_models(
+    project: &mut DirectoryProject,
+    source: &str,
+    previous: Option<&[u8]>,
+) -> Result<()> {
+    // Use the service importer without cloning the raw GLB, textures or caches.
+    let store = MemoryWorkspaceStore::from_files(std::mem::take(&mut project.files));
+    let outputs = refresh_definitions(&store, &project.registry, source, previous);
+    project.files = store.into_files();
+    let outputs = outputs?;
+    if !outputs.is_empty() {
+        project.files.extend(outputs);
+        project.rescan()?;
+    }
+    Ok(())
 }
 
 /// Creates a native `.material.toml` asset (no `.meta`) inside `assets/`.
@@ -229,9 +263,14 @@ pub fn move_or_rename_asset(
         "destination file already exists",
     )?;
     if rec.kind == ResourceKind::Ibl {
-        ensure(new_rel_path.to_ascii_lowercase().ends_with(".hdr"), "IBL must remain an HDR")?;
         ensure(
-            companion_paths(new_rel_path).iter().all(|p| !project.files.contains_key(p))
+            new_rel_path.to_ascii_lowercase().ends_with(".hdr"),
+            "IBL must remain an HDR",
+        )?;
+        ensure(
+            companion_paths(new_rel_path)
+                .iter()
+                .all(|p| !project.files.contains_key(p))
                 && !project.files.contains_key(&format!("{new_rel_path}.meta")),
             "destination environment companion already exists",
         )?;
@@ -279,11 +318,19 @@ pub fn delete_asset(
         !rec.is_builtin && rec.sub_name.is_none(),
         "cannot delete builtin or sub-asset",
     )?;
-    let refs = find_referencers(&project.files, uid);
+    let owned_models: Vec<_> = model_uids(project, &rec.source_file)
+        .into_iter()
+        .map(model_path)
+        .collect();
+    let mut refs = find_referencers(&project.files, uid);
+    refs.retain(|path| !owned_models.contains(path));
     if !refs.is_empty() && !force {
         return Ok(refs);
     }
     project.files.remove(&rec.source_file);
+    for path in owned_models {
+        project.files.remove(&path);
+    }
     if rec.kind == ResourceKind::Ibl {
         for path in companion_paths(&rec.source_file) {
             project.files.remove(&path);
@@ -941,8 +988,9 @@ pub fn override_model_material_slot(
     } else {
         model_meta.material_overrides.remove(slot_key);
     }
-    project.files.insert(meta_path, meta.to_toml_bytes()?);
+    let old = project.files.insert(meta_path, meta.to_toml_bytes()?);
     project.rescan()?;
+    refresh_models(project, &rec.source_file, old.as_deref())?;
     let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
     cooker.cook_uid(model_uid, platform)
 }
@@ -1004,8 +1052,9 @@ pub fn extract_model_sub_asset(
         entry.extracted_to = Some(new_uid);
     }
     project.files.insert(rel, bytes);
-    project.files.insert(meta_path, meta.to_toml_bytes()?);
+    let old = project.files.insert(meta_path, meta.to_toml_bytes()?);
     project.rescan()?;
+    refresh_models(project, &rec.source_file, old.as_deref())?;
     Ok(new_uid)
 }
 
@@ -1165,13 +1214,13 @@ fn preview_scene_dependencies(
     project: &DirectoryProject,
     scene: &falx_runtime::fileloader::cooked::SceneAsset,
 ) -> Vec<AssetUid> {
-    use falx_runtime::scene::components::LevelRefSpec;
+    use falx_runtime::scene::components::LevelSpec;
 
     let mut deps = scene.dependencies();
     exclude_scene_links(project, &mut deps);
-    // Explicit LevelRef sub-scenes compose this map, even if a script also links them.
+    // Explicit Level sub-scenes compose this map, even if a script also links them.
     for row in &scene.entities {
-        if let Ok(Some(lref)) = row.read::<LevelRefSpec>() {
+        if let Ok(Some(lref)) = row.read::<LevelSpec>() {
             deps.push(lref.scene);
         }
     }
@@ -1415,7 +1464,7 @@ pub fn cook_play_assets(
 }
 
 /// Partitions the active scene into `WorldManifest` (`FLXWLD01`) + per-bucket `CellAsset`s
-/// when `[world_partition]`, explicit `falx.cell_box`, or `falx.level_ref`
+/// when `[world_partition]`, explicit `falx.cell_box`, or `falx.level`
 /// components are present. Returns `Ok(None)` for standard single-file scenes (Cell 0 zero-migration path).
 pub fn partition_active_scene(
     project: &DirectoryProject,
@@ -1440,11 +1489,7 @@ pub fn cook_active_scene_streaming(
     BTreeMap<AssetUid, CookedAsset>,
     Vec<AssetUid>,
 )> {
-    Ok((
-        project.active_scene_toml()?.editor_scene()?,
-        BTreeMap::new(),
-        Vec::new(),
-    ))
+    Ok((project.preview_scene()?, BTreeMap::new(), Vec::new()))
 }
 
 /// Prepare live scripts and documents for one Play map. Return its binary roots separately.
@@ -1476,7 +1521,9 @@ pub fn cook_requested_document(
     platform: CookPlatform,
 ) -> Result<Option<CookedAsset>> {
     let mut asset = if uid == project.active_scene {
-        CookedAsset::Scene(project.active_scene_toml()?.to_cooked()?)
+        let mut scene = project.active_scene_toml()?.to_cooked()?;
+        falx_build::mesh_source::project_scene(&mut scene, |uid| project.model(uid))?;
+        CookedAsset::Scene(scene)
     } else {
         let Some(rec) = project.registry.get(uid) else {
             return Ok(None);
@@ -1535,7 +1582,7 @@ pub fn cook_active_scene_delta(
     falx_runtime::fileloader::cooked::SceneAsset,
     BTreeMap<AssetUid, CookedAsset>,
 )> {
-    let scene = project.active_scene_toml()?.editor_scene()?;
+    let scene = project.preview_scene()?;
     let roots = preview_scene_dependencies(project, &scene);
     let delta = cook_closure_delta(project, &roots, platform, loaded_keys)?;
     Ok((scene, delta))

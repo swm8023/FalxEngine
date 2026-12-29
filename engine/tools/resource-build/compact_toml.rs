@@ -368,7 +368,7 @@ mod tests {
         let raw: toml::Table = toml::from_str(
             r#"
 format = "falx.ecs"
-version = 1
+version = 2
 kind = "scene"
 uid = "66f6a102-569a-5a83-a8ec-7a50aeb9fc45"
 name = "Test \"Quoted\"\nLine"

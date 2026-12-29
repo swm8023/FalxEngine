@@ -8,9 +8,10 @@ import json
 import math
 from pathlib import Path
 import shutil
-import struct
 import tomllib
 import uuid
+
+from ecs_scene import glb_header, office_scene
 
 ROOT = Path(__file__).resolve().parents[2]
 RAW = ROOT / "build/office-raw"
@@ -96,21 +97,12 @@ def slot_order(info, gltf):
     return order
 
 
-def glb_header(path):
-    with path.open("rb") as f:
-        magic, version, _, size, kind = struct.unpack("<4sIII4s", f.read(20))
-        if (magic, version, kind) != (b"glTF", 2, b"JSON"):
-            raise ValueError(f"Invalid GLB: {path}")
-        return json.loads(f.read(size))
-
-
 def fields(values):
     return "".join(f"{k} = {json.dumps(v, ensure_ascii=False, allow_nan=False)}\n"
                    for k, v in values.items() if v is not None)
 
 
 def serialize_scene(project, scene_id, name, scene):
-    from ecs_scene import office_scene
     return office_scene(project, scene_id, name, tomllib.loads("\n".join(scene.rows))["entities"])
 
 
@@ -210,7 +202,7 @@ def place(scene, data, orders, materials, report):
         # The depth pass is opaque. Don't let invisible panes occlude the sun.
         transparent = any("BLEND_TRANSLUCENT" in data["materials"][s]["blend"] or
                           "BLEND_ADDITIVE" in data["materials"][s]["blend"] for s in overrides if s)
-        renderer = dict(mesh=uid(key), materials=uids, cast_shadow=component["shadow"] and not transparent,
+        renderer = dict(mesh=uid(key), draw_materials=uids, cast_shadow=component["shadow"] and not transparent,
                         receive_shadow=True)
         for i, transform in enumerate(component["transforms"]):
             pos, rot, scale = to_falx(transform)

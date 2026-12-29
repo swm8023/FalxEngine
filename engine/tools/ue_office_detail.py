@@ -192,5 +192,5 @@ def add_prints(scene, assets, scans):
             "base_color_texture": uid("detail/" + key),
         }
         (assets / f"materials/{key}.material.toml").write_text(fields(surface), encoding="utf8")
-        renderer = {"mesh": mesh, "materials": [mat], "cast_shadow": True, "receive_shadow": True}
+        renderer = {"mesh": mesh, "draw_materials": [mat], "cast_shadow": True, "receive_shadow": True}
         scene.add(title, pos, rot=[0.0, math.radians(yaw), 0.0], parent=group, mesh_renderer=renderer)

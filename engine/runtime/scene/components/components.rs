@@ -63,67 +63,9 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
 }
 
 impl Record {
-    pub(crate) fn normalize_lod_meshes(&mut self) -> Result<()> {
-        let Some(mut lod) = self.read::<LodSpec>()? else {
-            return Ok(());
-        };
-        if lod
-            .levels
-            .iter()
-            .all(|t| t.mesh.is_nil() && t.materials.is_empty())
-        {
-            return Ok(());
-        }
-        let mut renderer = match self.read::<MeshRendererSpec>()? {
-            Some(r) => r,
-            None => serde_json::from_value(json!({ "mesh": lod.levels[0].mesh }))
-                .map_err(|err| Error(format!("entity {} falx.mesh_renderer: {err}", self.id)))?,
-        };
-        let mut meshes = Vec::new();
-        for (i, tier) in lod.levels.iter_mut().enumerate() {
-            let old = !tier.mesh.is_nil();
-            let mesh = if old {
-                ensure(
-                    renderer.lod_meshes.is_empty() || renderer.mesh_for_lod(i) == Some(tier.mesh),
-                    &format!(
-                        "entity {} has conflicting mesh assignments at LOD {i}",
-                        self.id
-                    ),
-                )?;
-                std::mem::take(&mut tier.mesh)
-            } else {
-                renderer.mesh_for_lod(i).unwrap_or_default()
-            };
-            ensure(
-                !mesh.is_nil(),
-                &format!("entity {} has no mesh for LOD {i}", self.id),
-            )?;
-            let materials = if old || !tier.materials.is_empty() {
-                std::mem::take(&mut tier.materials)
-            } else {
-                renderer.materials_for_lod(i).to_vec()
-            };
-            meshes.push((mesh, materials));
-        }
-        let mut meshes = meshes.into_iter();
-        (renderer.mesh, renderer.materials) = meshes.next().unwrap();
-        renderer.lod_meshes = meshes
-            .map(|(mesh, materials)| {
-                if materials.is_empty() {
-                    LodMeshRef::Mesh(mesh)
-                } else {
-                    LodMeshRef::Positional { mesh, materials }
-                }
-            })
-            .collect();
-        self.put(renderer);
-        self.put(lod);
-        Ok(())
-    }
-
     /// Installs this record's registered components onto `entity` in `world`.
     pub fn install(&self, world: &mut EcsWorld, e: Entity) -> Result<()> {
-        self.canonical_record()?.install_with(registry(), world, e)
+        self.install_with(registry(), world, e)
     }
 
     /// Captures all registered persistent components on `entity` from `world`.
@@ -190,24 +132,11 @@ impl HierarchyOrder {
 }
 
 impl Record {
-    pub(crate) fn canonical_record(&self) -> Result<std::borrow::Cow<'_, Self>> {
-        if self.components.contains_key("falx.level_ref") {
-            let mut row = self.clone();
-            row.migrate_keys()?;
-            Ok(std::borrow::Cow::Owned(row))
-        } else {
-            Ok(std::borrow::Cow::Borrowed(self))
-        }
-    }
-
-    pub(crate) fn migrate_keys(&mut self) -> Result<()> {
-        let (old, new) = ("falx.level_ref", Level::KEY);
-        if let Some(value) = self.components.remove(old) {
-            ensure(
-                !self.components.contains_key(new),
-                &format!("entity {} declares both {old} and {new}", self.id),
-            )?;
-            self.components.insert(new.to_owned(), value);
+    /// Validate the source keys before serde defaults can discard an empty array.
+    pub(crate) fn validate_model_fields(&self) -> Result<()> {
+        if let Some(data) = self.components.get(MeshRendererSpec::KEY) {
+            MeshRendererSpec::validate_source(data)
+                .map_err(|e| Error(format!("entity {}: {e}", self.id)))?;
         }
         Ok(())
     }
@@ -253,15 +182,10 @@ impl Record {
         if let Some(lod) = lod {
             lod.validate()
                 .map_err(|err| Error(format!("entity {} {}: {err}", self.id, LodSpec::KEY)))?;
-            for (i, tier) in lod.levels.iter().enumerate() {
-                ensure(
-                    !tier.mesh.is_nil()
-                        || renderer
-                            .and_then(|r| r.mesh_for_lod(i))
-                            .is_some_and(|uid| !uid.is_nil()),
-                    &format!("entity {} has no mesh for LOD {i}", self.id),
-                )?;
-            }
+            ensure(
+                lod.levels.is_empty() || renderer.is_some_and(|r| !r.mesh.is_nil()),
+                &format!("entity {} has LOD thresholds without a model", self.id),
+            )?;
         }
         if let Some(sb) = self.read::<CellBox>()? {
             sb.validate()
@@ -280,9 +204,11 @@ impl Document {
     pub fn normalize(&mut self) -> Result<()> {
         ensure(
             self.format == "falx.ecs"
-                && self.version == 1
                 && !self.uid.is_nil()
-                && matches!(self.kind.as_str(), "scene" | "ui"),
+                && matches!(
+                    (self.kind.as_str(), self.version),
+                    ("scene", Self::SCENE_VERSION) | ("ui", Self::UI_VERSION)
+                ),
             "invalid ECS document header or unsupported format",
         )?;
         if let Some(wp) = &self.world_partition {
@@ -292,7 +218,9 @@ impl Document {
         let mut order = HierarchyOrder::default();
         ensure(self.next_id > 0, "invalid next_id")?;
         for e in &mut self.entities {
-            e.migrate_keys()?;
+            if self.kind == "scene" {
+                e.validate_model_fields()?;
+            }
             for (k, v) in &mut e.components {
                 *v = reg
                     .get(k)
@@ -304,7 +232,6 @@ impl Document {
             }
             order.add(e.id, self.next_id, &e.require::<Hierarchy>()?)?;
             e.require::<Name>()?;
-            e.normalize_lod_meshes()?;
             e.validate_values(
                 self.kind == "ui",
                 e.read::<MeshRendererSpec>()?.as_ref(),
@@ -397,7 +324,7 @@ mod tests {
 
     fn fixture() -> Document {
         serde_json::from_value(json!({
-            "format":"falx.ecs","version":1,"uid":"e8784d57-17c9-5250-b7a8-fceb614b8e20",
+            "format":"falx.ecs","version":2,"uid":"e8784d57-17c9-5250-b7a8-fceb614b8e20",
             "kind":"scene","name":"test","next_id":19,
             "entities":[node(7,Some(9),0),node(3,None,1),node(9,None,0)]
         }))
@@ -437,6 +364,7 @@ mod tests {
         );
         let parsed: Document = serde_json::from_value(compact).unwrap();
         let scene = SceneAsset {
+            models: Default::default(),
             name: "Soft box".into(),
             entities: parsed.for_play().unwrap().entities,
             world_partition: None,
@@ -468,6 +396,28 @@ mod tests {
                 .components
                 .insert(BakedLightOccluder::KEY.into(), invalid);
             assert!(bad.normalize().is_err());
+        }
+    }
+
+    #[test]
+    fn scene_v2_rejects_old_headers_and_empty_renderer_arrays() {
+        let mut doc = fixture();
+        let mut ui = Document::new("ui", doc.uid, "Hud".into());
+        assert_eq!(ui.version, 1);
+        ui.normalize().unwrap();
+        ui.version = 2;
+        assert!(ui.normalize().is_err());
+        doc.version = 1;
+        assert!(doc.normalize().is_err());
+        doc.version = 2;
+        for field in ["materials", "lod_meshes"] {
+            let mut data = json!({"mesh": doc.uid});
+            data[field] = json!([]);
+            doc.entities[0]
+                .components
+                .insert(MeshRendererSpec::KEY.into(), data);
+            assert!(doc.clone().normalize().unwrap_err().0.contains(field));
+            assert!(doc.to_compact_value().is_err());
         }
     }
 
@@ -568,12 +518,9 @@ mod tests {
 
     #[test]
     fn mesh_slots_and_overrides_follow_the_live_renderer() {
-        use crate::scene::AuthoredMaterialOverrides;
         let uid = |name| AssetUid::deterministic("mesh-registry", name);
         let mut renderer: MeshRendererSpec = serde_json::from_value(json!({
             "mesh": uid("near"),
-            "materials": [uid("glass"), "", uid("concrete")],
-            "lod_meshes": [{"mesh":uid("far"),"materials":["",uid("concrete")]}],
             "material_overrides": [
                 {"slot":"wall","material":uid("paint")},
                 {"slot":"wall","material":uid("matte"),"lod":1}
@@ -586,17 +533,18 @@ mod tests {
         let entity = ecs.spawn_empty().id();
         row.install(&mut ecs, entity).unwrap();
         assert_eq!(Record::capture(&ecs, entity).unwrap(), row);
-        let overrides = ecs.get::<AuthoredMaterialOverrides>(entity).unwrap();
+        let table = ecs.resource::<crate::scene::MeshDescriptors>();
+        let overrides = table
+            .list(ecs.get::<MeshRenderer>(entity).unwrap())
+            .unwrap();
         assert_eq!(
-            MaterialOverride::resolve(&overrides.0, "wall", 0),
+            MaterialOverride::resolve(overrides, "wall", 0),
             Some(uid("paint"))
         );
         assert_eq!(
-            MaterialOverride::resolve(&overrides.0, "wall", 1),
+            MaterialOverride::resolve(overrides, "wall", 1),
             Some(uid("matte"))
         );
-        ecs.get_mut::<MeshRenderer>(entity).unwrap().materials[0] = None;
-        renderer.materials[0] = None;
         assert_eq!(
             Record::capture(&ecs, entity)
                 .unwrap()
@@ -605,10 +553,13 @@ mod tests {
             renderer
         );
         renderer.material_overrides.clear();
-        renderer.lod_meshes.clear();
         row.put(renderer);
         row.install(&mut ecs, entity).unwrap();
-        assert!(ecs.get::<AuthoredMaterialOverrides>(entity).is_none());
+        assert_eq!(
+            ecs.resource::<crate::scene::MeshDescriptors>()
+                .override_count(),
+            0
+        );
         assert_eq!(Record::capture(&ecs, entity).unwrap(), row);
     }
 
@@ -681,21 +632,14 @@ mod tests {
         });
         r3.put(Visible { value: true });
         r3.put(LodSpec {
-            lod_range: 500.0,
+            lod_range: Some(500.0),
+            distance_scale: 1.,
             metric: LodMetric::Distance,
             hysteresis_ratio: 0.1,
             preload_margin_ratio: 0.15,
             levels: vec![
-                LodLevelSpec {
-                    mesh: lod0_mesh,
-                    materials: vec![None],
-                    threshold: 100.0,
-                },
-                LodLevelSpec {
-                    mesh: lod2_mesh,
-                    materials: vec![None],
-                    threshold: 500.0,
-                },
+                LodLevelSpec { threshold: 100.0 },
+                LodLevelSpec { threshold: 500.0 },
             ],
             entry_lod: 1,
             represents_group: Some(10),
@@ -710,25 +654,23 @@ mod tests {
             mode: crate::residency::AssetLoadMode::Auto,
         });
 
+        r3.put(serde_json::from_value::<MeshRendererSpec>(json!({"mesh": lod0_mesh})).unwrap());
         doc.entities = vec![r1, r2, r3];
-        doc.normalize().unwrap();
-        let renderer = doc.entities[2].require::<MeshRendererSpec>().unwrap();
-        assert_eq!(renderer.mesh_for_lod(0), Some(lod0_mesh));
-        assert_eq!(renderer.mesh_for_lod(1), Some(lod2_mesh));
-        assert_eq!(renderer.materials_for_lod(1), &[None]);
+        let mut invalid = doc.clone();
+        invalid.entities[2]
+            .components
+            .get_mut(LodSpec::KEY)
+            .unwrap()["levels"][0]["mesh"] = json!(lod2_mesh);
         assert!(
-            doc.entities[2]
-                .require::<LodSpec>()
-                .unwrap()
-                .levels
-                .iter()
-                .all(|level| level.mesh.is_nil() && level.materials.is_empty())
+            invalid.normalize().is_err(),
+            "inline tier geometry must be rejected"
         );
+        doc.normalize().unwrap();
         let compact = doc.to_compact_value().unwrap();
         let mesh_data = &compact["entities"][2]["components"][MeshRendererSpec::KEY];
         assert_eq!(mesh_data["mesh"], json!(lod0_mesh));
-        assert_eq!(mesh_data["lod_meshes"][0]["mesh"], json!(lod2_mesh));
-        assert_eq!(mesh_data["lod_meshes"][0]["materials"], json!([""]));
+        assert!(mesh_data.get("lod_meshes").is_none());
+        assert!(mesh_data.get("materials").is_none());
         let mut parsed: Document = serde_json::from_value(compact.clone()).unwrap();
         parsed.normalize().unwrap();
         assert_eq!(parsed.to_compact_value().unwrap(), compact);
@@ -804,10 +746,8 @@ mod tests {
         });
         e1.put(Visible { value: true });
         e1.put(MeshRendererSpec {
-            lod_meshes: vec![],
             material_overrides: vec![],
             mesh,
-            materials: vec![],
             cast_shadow: true,
             receive_shadow: true,
             lightmap: None,

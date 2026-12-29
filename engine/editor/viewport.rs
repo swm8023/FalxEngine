@@ -5,8 +5,8 @@ use falx_runtime::{
     fileloader::cooked::{MeshAsset, SubMesh},
     foundation::math::{Mat4, Vec2, Vec3, Vec4},
     scene::{
-        AssetStore, MeshRenderer, Visibility, World, WorldTransform,
-        streaming::lod_cut::{MeshBinding, RenderViewLayers},
+        AssetStore, MeshProjection, MeshRenderer, Visibility, World, WorldTransform,
+        streaming::lod_cut::RenderViewLayers,
     },
 };
 
@@ -20,18 +20,10 @@ pub(crate) struct Viewport<'a> {
 impl Viewport<'_> {
     // Picking must use the same material culling and geometry as render extraction,
     // including the previous binding while a replacement is being prepared.
-    fn committed_renderer(&self, entity: Entity) -> Option<MeshRenderer> {
-        let ecs = &self.world.ecs;
-        let mut renderer = ecs.get::<MeshRenderer>(entity)?.clone();
-        if renderer.render_layer_mask & RenderViewLayers::for_world(self.world).primary == 0 {
-            return None;
-        }
-        if let Some(binding) = ecs.get::<MeshBinding>(entity)
-            && !binding.apply(&mut renderer, self.assets)
-        {
-            return None;
-        }
-        Some(renderer)
+    fn committed_renderer(&self, entity: Entity) -> Option<MeshProjection> {
+        let renderer = MeshRenderer::projection(&self.world.ecs, entity)?;
+        (renderer.render_layer_mask & RenderViewLayers::for_world(self.world).primary != 0)
+            .then_some(renderer)
     }
 
     /// Stable JS layout: unjittered VP, world, local bounds, eye, visibility.
@@ -45,7 +37,7 @@ impl Viewport<'_> {
             return data;
         }
         let ecs = &self.world.ecs;
-        let Some(&entity) = self.world.source_id_to_entity.get(&id) else {
+        let Some(entity) = self.world.resolve_instance_path(&[id]) else {
             return Vec::new();
         };
         let Some(transform) = ecs.get::<WorldTransform>(entity) else {
@@ -54,7 +46,7 @@ impl Viewport<'_> {
         data[16..32].copy_from_slice(&transform.model.to_cols_array());
         let renderer = self.committed_renderer(entity);
         if let Some(renderer) = &renderer
-            && let Some((_, mesh)) = self.assets.get_mesh(renderer.mesh)
+            && let Some((_, mesh)) = self.assets.get_mesh_by_uid(renderer.mesh.uid)
         {
             data[32..35].copy_from_slice(&mesh.aabb_min);
             data[35..38].copy_from_slice(&mesh.aabb_max);
@@ -87,7 +79,7 @@ impl Viewport<'_> {
         };
         let ecs = &self.world.ecs;
         let mut candidates = Vec::new();
-        for (&id, &entity) in &self.world.source_id_to_entity {
+        for (id, entity) in self.world.iter_edit_instances() {
             if ecs.get::<Visibility>(entity).is_some_and(|v| !v.0) {
                 continue;
             }
@@ -97,7 +89,7 @@ impl Viewport<'_> {
             let Some(model) = ecs.get::<WorldTransform>(entity).map(|t| t.model) else {
                 continue;
             };
-            let Some((_, mesh)) = self.assets.get_mesh(renderer.mesh) else {
+            let Some((_, mesh)) = self.assets.get_mesh_by_uid(renderer.mesh.uid) else {
                 continue;
             };
             let local = model.inverse();
@@ -146,7 +138,7 @@ impl Viewport<'_> {
     /// Outline only the selected/hovered mesh. Taking the union of projected
     /// triangles preserves holes without drawing interior edges or UV seams.
     pub fn outline(&self, id: u32, width: u32, height: u32) -> Vec<f32> {
-        let Some(&entity) = self.world.source_id_to_entity.get(&id) else {
+        let Some(entity) = self.world.resolve_instance_path(&[id]) else {
             return Vec::new();
         };
         let ecs = &self.world.ecs;
@@ -159,7 +151,7 @@ impl Viewport<'_> {
         let Some(renderer) = self.committed_renderer(entity) else {
             return Vec::new();
         };
-        let Some((_, mesh)) = self.assets.get_mesh(renderer.mesh) else {
+        let Some((_, mesh)) = self.assets.get_mesh_by_uid(renderer.mesh.uid) else {
             return Vec::new();
         };
         // Keep temporary storage and work bounded. The UI falls back to an OBB.
@@ -359,30 +351,29 @@ mod tests {
         ecs::{EcsWorldExt, Tick},
         fileloader::uid::AssetUid,
         foundation::{CameraPose, Transform, WorldId},
-        scene::{LocalTransform, assets::fallback_cube_mesh, hierarchy::propagate_transforms},
+        scene::{
+            LocalTransform, assets::fallback_cube_mesh, hierarchy::propagate_transforms,
+            streaming::lod_cut::MeshBinding,
+        },
     };
 
     fn object(world: &mut World, assets: &AssetStore, id: u32, z: f32, mesh: MeshAsset) {
         let key = AssetUid::deterministic("test", &id.to_string());
         let entity = world
             .ecs
-            .spawn((
-                LocalTransform(Transform {
-                    translation: [0., 0., z],
-                    scale: [2., 1., 1.],
-                    ..Default::default()
-                }),
-                MeshRenderer {
-                    mesh: assets.upsert_mesh(key, mesh.into()),
-                    materials: Vec::new(),
-                    cast_shadow: false,
-                    receive_shadow: false,
-                    lightmap: None,
-                    reflection_plane: None,
-                    render_layer_mask: 1,
-                },
-            ))
+            .spawn((LocalTransform(Transform {
+                translation: [0., 0., z],
+                scale: [2., 1., 1.],
+                ..Default::default()
+            }),))
             .id();
+        assets.upsert_mesh(key, mesh.into());
+        MeshRenderer::install_geometry(
+            &mut world.ecs,
+            entity,
+            crate::project::new_renderer(key, None, false),
+        )
+        .unwrap();
         world.source_id_to_entity.insert(id, entity);
         propagate_transforms(&mut world.ecs, Tick::new(0));
     }
@@ -507,19 +498,14 @@ mod tests {
         let pending_uid = AssetUid::deterministic("test", "pending_mesh");
         let entity = world
             .ecs
-            .spawn((
-                LocalTransform(Transform::default()),
-                MeshRenderer {
-                    mesh: assets.mesh_handle(pending_uid),
-                    materials: Vec::new(),
-                    cast_shadow: true,
-                    receive_shadow: true,
-                    lightmap: None,
-                    reflection_plane: None,
-                    render_layer_mask: 1,
-                },
-            ))
+            .spawn((LocalTransform(Transform::default()),))
             .id();
+        MeshRenderer::install_geometry(
+            &mut world.ecs,
+            entity,
+            crate::project::new_renderer(pending_uid, None, true),
+        )
+        .unwrap();
         world.source_id_to_entity.insert(9, entity);
         propagate_transforms(&mut world.ecs, Tick::new(0));
 

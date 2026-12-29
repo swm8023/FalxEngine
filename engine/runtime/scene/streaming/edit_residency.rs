@@ -106,14 +106,44 @@ impl World {
         if inbox.pending.is_empty() {
             return Vec::new();
         }
-        let mut edits = std::mem::take(&mut inbox.pending);
-        edits.retain(|edit| {
-            !matches!(
-                edit.action,
-                ResidenceAction::Saved { .. } | ResidenceAction::Restore
-            ) || !inbox.dirty.contains_key(&edit.address)
-        });
+        let edits = std::mem::take(&mut inbox.pending);
+        // The editor already applied component changes to the live Entity. Undoing a
+        // creation removes that Entity, so a superseded undo must never run before
+        // the later creation's detach. Keep the order across different addresses.
+        let mut resumed = HashMap::new();
+        for (index, edit) in edits.iter().enumerate() {
+            match edit.action {
+                ResidenceAction::Restore => {
+                    resumed.entry(edit.address.clone()).or_insert(0);
+                }
+                ResidenceAction::Detach | ResidenceAction::Delete => {
+                    if let Some(first) = resumed.get_mut(&edit.address) {
+                        *first = index;
+                    }
+                }
+                ResidenceAction::Saved { .. } => {}
+            }
+        }
         edits
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, edit)| {
+                if resumed
+                    .get(&edit.address)
+                    .is_some_and(|&first| index < first)
+                {
+                    return None;
+                }
+                if matches!(
+                    edit.action,
+                    ResidenceAction::Saved { .. } | ResidenceAction::Restore
+                ) && inbox.dirty.contains_key(&edit.address)
+                {
+                    return None;
+                }
+                Some(edit)
+            })
+            .collect()
     }
 }
 

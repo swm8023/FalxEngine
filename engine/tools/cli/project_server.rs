@@ -212,7 +212,14 @@ impl ProjectServer {
             })
             .collect();
         gameplay_files.sort();
-        let revision = Self::revision(store, &manifest, &settings, &versions, &gameplay_files)?;
+        let revision = Self::revision(
+            store,
+            &manifest,
+            &settings,
+            &versions,
+            &registry.model_hashes,
+            &gameplay_files,
+        )?;
         Ok(ProjectState {
             gameplay_files,
             manifest_owners: ProjectState::map_owners(&registry),
@@ -231,12 +238,14 @@ impl ProjectServer {
         manifest: &ProjectManifest,
         settings: &RenderSettings,
         versions: &BTreeMap<AssetUid, String>,
+        models: &BTreeMap<AssetUid, String>,
         gameplay_files: &[(String, Option<String>)],
     ) -> Result<String> {
         Ok(hex_encode(&sha256(&serde_json::to_vec(&(
             manifest,
             settings,
             versions,
+            models,
             gameplay_files,
             store.read_file("settings/window.toml").ok(),
             store.read_file(TEXTURE_SETTINGS_PATH).ok(),
@@ -1010,9 +1019,56 @@ impl ProjectServer {
         }
     }
 
+    /// An explicit rescan can discover a changed GLB outside the import API.
+    /// Reproject just those sources, preserving independently authored models.
+    fn rescanned_state(&self) -> Result<ProjectState> {
+        let mut next = Self::load_state(&self.store, !self.read_only)?;
+        if self.read_only {
+            return Ok(next);
+        }
+        let changed = {
+            let prior = self.state.read().unwrap();
+            next.registry
+                .records
+                .values()
+                .filter(|r| {
+                    !r.is_builtin
+                        && r.kind == ResourceKind::Mesh
+                        && next.versions.get(&r.uid) != prior.versions.get(&r.uid)
+                })
+                .map(|r| r.source_file.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut outputs = BTreeMap::new();
+        for source in changed {
+            outputs.extend(falx_build::mesh_source::import_definitions(
+                &self.store,
+                &next.registry,
+                &source,
+            )?);
+        }
+        if !outputs.is_empty() {
+            for (path, bytes) in &outputs {
+                next.registry.add_model(path, bytes)?;
+            }
+            next.revision = Self::revision(
+                &self.store,
+                &next.manifest,
+                &next.settings,
+                &next.versions,
+                &next.registry.model_hashes,
+                &next.gameplay_files,
+            )?;
+            for (path, bytes) in outputs {
+                self.store.write_file_atomic(&path, &bytes)?;
+            }
+        }
+        Ok(next)
+    }
+
     fn api_rescan(&self) -> HttpResponse {
         let _guard = self.import_lock.lock().unwrap();
-        match Self::load_state(&self.store, !self.read_only) {
+        match self.rescanned_state() {
             Ok(next) => {
                 *self.state.write().unwrap() = next;
                 self.api_bootstrap()
@@ -1071,6 +1127,19 @@ impl ProjectServer {
                 );
             }
         }
+        // Validate authoring formats before replacing any source file.
+        for (path, text) in &req.writes {
+            let result = if path.ends_with(".mesh.toml") {
+                falx_build::mesh_source::parse_model(path, text.as_bytes()).map(|_| ())
+            } else if path.ends_with(".scene.toml") {
+                falx_build::project::SceneToml::parse(path, text.as_bytes()).map(|_| ())
+            } else {
+                continue;
+            };
+            if let Err(e) = result {
+                return HttpResponse::text(400, e.0);
+            }
+        }
         // Validate the complete policy before writing any part of this save.
         let compression = if let Some(content) = req.writes.get(TEXTURE_SETTINGS_PATH) {
             match TextureSettings::parse(content.as_bytes()) {
@@ -1124,21 +1193,113 @@ impl ProjectServer {
             }
         }
 
-        for (path, text) in &req.writes {
-            if let Err(e) = self.store.write_file_atomic(path, text.as_bytes()) {
-                return HttpResponse::text(500, format!("write {path} failed: {e}"));
+        let model_sources: std::collections::BTreeSet<_> = req
+            .writes
+            .keys()
+            .filter_map(|p| p.strip_suffix(".meta"))
+            .filter(|path| {
+                matches!(
+                    classify_external_source(&path.to_ascii_lowercase()),
+                    Some((_, MetaKind::Model))
+                )
+            })
+            .collect();
+        let mut restore = BTreeMap::new();
+        let update = (|| -> Result<_> {
+            // A failed import, model validation, or rescan must leave the
+            // authoring sources on the same revision as the live registry.
+            for path in req.writes.keys().chain(&req.deletes) {
+                let previous = self
+                    .store
+                    .exists(path)
+                    .then(|| self.store.read_file(path))
+                    .transpose()?;
+                restore.insert(path.clone(), previous);
             }
-        }
-        for path in &req.deletes {
-            if self.store.exists(path)
-                && let Err(e) = self.store.remove_file(path)
+            for (path, text) in &req.writes {
+                self.store.write_file_atomic(path, text.as_bytes())?;
+            }
+            for path in &req.deletes {
+                if self.store.exists(path) {
+                    self.store.remove_file(path)?;
+                }
+            }
+            let mut next = Self::load_state(&self.store, true)?;
+            for source in model_sources {
+                let previous = restore
+                    .get(&format!("{source}.meta"))
+                    .and_then(Option::as_deref);
+                for (path, bytes) in falx_build::mesh_source::refresh_definitions(
+                    &self.store,
+                    &next.registry,
+                    source,
+                    previous,
+                )? {
+                    if req.writes.contains_key(&path) || req.deletes.contains(&path) {
+                        continue;
+                    }
+                    let old = self
+                        .store
+                        .exists(&path)
+                        .then(|| self.store.read_file(&path))
+                        .transpose()?;
+                    restore.insert(path.clone(), old);
+                    self.store.write_file_atomic(&path, &bytes)?;
+                    next.registry.add_model(&path, &bytes)?;
+                }
+            }
+            for path in req.writes.keys().filter(|p| p.ends_with(".mesh.toml")) {
+                let model =
+                    falx_build::mesh_source::parse_model(path, req.writes[path].as_bytes())?;
+                for tier in &model.levels {
+                    if !next
+                        .registry
+                        .get(tier.geometry)
+                        .is_some_and(|r| r.kind == ResourceKind::Mesh)
+                    {
+                        return Err(format!("{path}: missing geometry {}", tier.geometry).into());
+                    }
+                }
+                for slot in model
+                    .slots
+                    .iter()
+                    .chain(model.levels.iter().flat_map(|tier| &tier.exceptions))
+                {
+                    if let Some(id) = slot.default_material
+                        && !next
+                            .registry
+                            .get(id)
+                            .is_some_and(|r| r.kind == ResourceKind::Material)
+                    {
+                        return Err(format!("{path}: missing material {id}").into());
+                    }
+                }
+            }
+            if restore
+                .keys()
+                .any(|p| !req.writes.contains_key(p) && !req.deletes.contains(p))
             {
-                return HttpResponse::text(500, format!("delete {path} failed: {e}"));
+                next.revision = Self::revision(
+                    &self.store,
+                    &next.manifest,
+                    &next.settings,
+                    &next.versions,
+                    &next.registry.model_hashes,
+                    &next.gameplay_files,
+                )?;
             }
-        }
-
-        match Self::load_state(&self.store, true) {
+            Ok(next)
+        })();
+        match update {
             Ok(next) => {
+                for (path, text) in &req.writes {
+                    if path.ends_with(".mesh.toml")
+                        && let Ok(model) =
+                            falx_build::mesh_source::parse_model(path, text.as_bytes())
+                    {
+                        invalidated_uids.push(model.uid);
+                    }
+                }
                 // Propagate Material 2.0 parent edits to all transitive child material UIDs.
                 if let Ok(graph) = falx_build::material_v2::MaterialInheritanceGraph::from_store(&self.store) {
                     let existing: Vec<AssetUid> = invalidated_uids.clone();
@@ -1158,7 +1319,22 @@ impl ProjectServer {
                 });
                 change.response(payload)
             }
-            Err(e) => HttpResponse::text(400, format!("saved files failed validation: {e}")),
+            Err(e) => {
+                for (path, old) in restore {
+                    let result = match old {
+                        Some(bytes) => self.store.write_file_atomic(&path, &bytes),
+                        None if self.store.exists(&path) => self.store.remove_file(&path),
+                        None => Ok(()),
+                    };
+                    if let Err(err) = result {
+                        return HttpResponse::text(
+                            500,
+                            format!("{e}, restoring {path} failed: {err}"),
+                        );
+                    }
+                }
+                HttpResponse::text(400, format!("saved files failed validation: {e}"))
+            }
         }
     }
 
@@ -1207,7 +1383,8 @@ impl ProjectServer {
             (Ok(src), Ok(meta)) => (src, meta),
             _ => return HttpResponse::text(500, "cannot back up previous asset"),
         };
-        // Explicit reimports also upgrade legacy sidecars, preserving overrides and UIDs.
+        let mut model_backups = Vec::new();
+        // Keep the geometry source, importer metadata and model definitions together.
         let result = (|| -> Result<_> {
             if kind == MetaKind::Model
                 && let Some(bytes) = old_meta.as_ref()
@@ -1221,7 +1398,16 @@ impl ProjectServer {
                     .write_file_atomic(&sidecar, &meta.to_toml_bytes()?)?;
             }
             self.store.write_file_atomic(&rel, &req.body)?;
-            let next = Self::load_state(&self.store, true)?;
+            let mut next = Self::load_state(&self.store, true)?;
+            if kind == MetaKind::Model {
+                let outputs =
+                    falx_build::mesh_source::import_definitions(&self.store, &next.registry, &rel)?;
+                for (path, bytes) in outputs {
+                    model_backups.push((path.clone(), read_old(&path)?));
+                    self.store.write_file_atomic(&path, &bytes)?;
+                }
+                next = Self::load_state(&self.store, false)?;
+            }
             let record = next
                 .registry
                 .records
@@ -1241,7 +1427,10 @@ impl ProjectServer {
                 };
                 let src = restore(&rel, old_source);
                 let meta = restore(&sidecar, old_meta);
-                if let Err(err) = src.and(meta) {
+                let models = model_backups
+                    .into_iter()
+                    .try_for_each(|(p, old)| restore(&p, old));
+                if let Err(err) = src.and(meta).and(models) {
                     return HttpResponse::text(
                         500,
                         format!("import failed: {e}; restoring {rel} failed: {err}"),
@@ -2975,6 +3164,27 @@ mod tests {
         let uid = data["uid"].as_str().unwrap();
         let meta = fs::read(dir.join("assets/prop.glb.meta")).unwrap();
         let parsed_meta = AssetMeta::parse("assets/prop.glb.meta", &meta).unwrap();
+        let imported: Vec<_> = srv
+            .state
+            .read()
+            .unwrap()
+            .registry
+            .records
+            .values()
+            .filter(|r| r.source_file == "assets/prop.glb" && r.kind == ResourceKind::Mesh)
+            .map(|r| r.uid)
+            .collect();
+        assert!(imported.len() >= 2);
+        for &id in &imported {
+            let model_path = falx_build::mesh_source::model_path(id);
+            let model_bytes = fs::read(dir.join(&model_path)).unwrap();
+            let model = falx_build::mesh_source::parse_model(&model_path, &model_bytes).unwrap();
+            assert_eq!(model.levels[0].geometry, id);
+            let response = srv.api_document(Some(&format!("uid={id}")));
+            let doc: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert!(doc["files"][&model_path].is_string());
+            assert!(doc["files"]["assets/prop.glb"].is_null());
+        }
         assert!(
             !parsed_meta
                 .model
@@ -3001,6 +3211,25 @@ mod tests {
         );
         // Updating a source refreshes its summary without changing the model or shared mesh UID.
         let old_mesh = data["sub_assets"][0]["uid"].clone();
+        let logical = AssetUid::parse(uid).unwrap();
+        let source = falx_build::mesh_source::model_path(logical);
+        let mut authored = srv
+            .state
+            .read()
+            .unwrap()
+            .registry
+            .model(logical)
+            .unwrap()
+            .clone();
+        authored.slots[0].display_name = "Body".into();
+        authored.slots[0].default_material =
+            Some(falx_runtime::fileloader::uid::builtin_uids::default_material());
+        authored.lod.lod_range = Some(300.);
+        fs::write(
+            dir.join(&source),
+            falx_build::mesh_source::encode_model(&authored).unwrap(),
+        )
+        .unwrap();
         fs::write(
             &path,
             build_sample_glb(&[("Box", &builtin_cube_mesh(), None)], &[], None),
@@ -3010,6 +3239,11 @@ mod tests {
         let updated: serde_json::Value =
             serde_json::from_slice(&srv.api_inspect_model(uid).body).unwrap();
         assert_eq!(updated["sub_assets"][0]["uid"], old_mesh);
+        let imported =
+            falx_build::mesh_source::parse_model(&source, &fs::read(dir.join(&source)).unwrap())
+                .unwrap();
+        assert_eq!(imported.slots, authored.slots);
+        assert_eq!(imported.lod, authored.lod);
         assert_eq!(updated["animations"], serde_json::json!([]));
         fs::remove_dir_all(dir).unwrap();
     }

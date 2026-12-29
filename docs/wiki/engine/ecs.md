@@ -52,12 +52,13 @@ Application                           整个应用
 | --- | --- | --- |
 | `WorldId` | Falx 的逻辑槽位。编辑器 1 是主场景，2 是模型预览，3 是材质预览，4 是 Play | 槽位可以装入新场景。独立播放器默认用 1 |
 | `WorldInstanceId` | 一次新建的场景实例，由原子计数器分配 | 同槽位重载也会变化。适合检查缓存归属 |
-| `PersistentId` | [实体记录](../../../engine/runtime/fileloader/ecs_asset.rs)中的正整数 `id`，如小球为 5 | 只在所属资产内解释。场景用 `source_id_to_entity` 找到当前实体 |
+| `PersistentId` | [源文件记录](../../../engine/runtime/fileloader/ecs_asset.rs)中的正整数 `id`，如小球为 5 | 结合放置路径解释。`resolve_instance_path` 可找已挂载的对象，同一 Level 的多次放置各有独立的 Entity |
 | `Entity` | 当前 ECS 世界中的索引和代数。代数用于区分同一位置前后两任实体 | 销毁后失效。不同世界可能产生完全相同的编号 |
 | `EntityHandle` | [来源世界的实例号和 Entity](../../../engine/runtime/scene/scene.rs) | 由来源 `World::entity_handle` 创建。用 `World::resolve_entity` 解析时，世界不匹配或实体已销毁都会返回 `None` |
 | `ctx.owner` | 本次行为挂载到的 `Option<Entity>` | [绑定解析](../../../engine/runtime/gameplay/api.rs)使用当前 World，销毁实体或换图后须重新查找 |
 | `UiId` | 例如 `btn_pulse`，经 `UiIdIndex` 查找控件 | 在对应的挂载实例内有效。两个实例可使用相同的控件名 |
 | `AssetUid` 和 `AssetHandle<T>` | 前者标识资产，后者带类型、槽号和 UID | 持久引用用 UID。槽号由相应的 `AssetStore` 解释 |
+| `MeshHandle` | [共享模型描述符](../../../engine/runtime/scene/mesh_descriptors.rs)的槽号和代际 | 只在注册它的 World 和该代际有效。不能把文件内的模型序号、几何 UID 或另一个世界的句柄填到这里 |
 
 跨帧使用实体时，在来源世界调用 `world.entity_handle(entity)` 保存句柄。需要读写组件时，先在目标世界调用 `world.resolve_entity(handle)`。裸 `Entity` 只带索引和代数，两个世界的值可以恰好相同。跨图可保存分数、任务标识等业务值，进入新图后重新查找实体。
 
@@ -65,8 +66,8 @@ Application                           整个应用
 
 ## 3. 从场景文件到第一帧
 
-1. 场景和 UI 都用 [falx.ecs 实体文档](../../../engine/runtime/fileloader/ecs_asset.rs)。每个实体用 `id` 保存身份，`components` 保存有版本的组件。场景节点有 `falx.transform`，控件用 `falx.layout`。加载时检查 ID、引用、组件版本和父子关系。Play 和构建都会剔除带 `falx.editor_only` 的子树，并检查剩余引用。每份场景资产最多 65,536 个实体，每份 [UI 布局资产](../../../engine/runtime/fileloader/ui_asset.rs)最多 8,192 个节点。这两个数是文件校验上限，不能用作帧率承诺。
-2. [World::from_scene_asset](../../../engine/runtime/scene/scene.rs) 创建文件中的实体。每个文件实例有自己的源 ID 映射。同一文件放置两次时，查找要带上实例身份。文件的字段在[读写边界](../../../engine/runtime/scene/components/persistence.rs)转成组件，脚本和编辑器都查 `Name`、`LocalTransform`、`Visibility`。文件字段结构没有独立的 ECS 列。
+1. [falx.ecs](../../../engine/runtime/fileloader/ecs_asset.rs) 的场景源文件使用版本 2，UI 文件使用版本 1。实体用 `id` 保存身份，`components` 保存独立版本的组件。场景节点有 `falx.transform`，控件用 `falx.layout`。加载时检查 ID、引用、组件版本和父子关系。Play 和发布构建剔除 `falx.editor_only` 子树并检查剩余引用。单份场景资产的实体校验上限是 65,536，单份 [UI 布局资产](../../../engine/runtime/fileloader/ui_asset.rs)的节点上限是 8,192。
+2. 编辑、Play 和发布的工程地图使用 [v6 入口和 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)。[World::from_map](../../../engine/runtime/scene/scene.rs)从常驻 Cell 开始，未分区地图的全部实体都在这个 Cell。分区后，其他 Cell 由流送系统按文件整批创建和销毁。每份文件实例都有独立的源 ID 映射。程序化场景和预览也可通过 `World::from_scene_asset` 创建。文件字段在[读写边界](../../../engine/runtime/scene/components/persistence.rs)转成组件，脚本和编辑器都查 `Name`、`LocalTransform`、`Visibility`。
 3. `falx.hierarchy` 保存父节点的持久 ID 和同级顺序 `order`，根节点也按顺序排列。原始记录可以子在前、父在后。加载时按映射调用 `set_parent`。Bevy 在子节点上保存 `ChildOf`，自动维护父节点的 `Children`。
 4. 收集相机，优先选择标为主相机的相机，未指定时取第一台，没有相机时补建 `MainCamera`。自动补建的相机不对应源 ID。创建视图，传播一次世界矩阵，校验视口、相机归属和投影。
 5. Play 模式安装输入与 UI 资源。[PlaySession](../../../engine/runtime/gameplay/session.rs) 从 `falx.ui_document` 创建 UI 实例，并按实体和挂载顺序调度 `falx.behaviors` 中启用的行为。一个实体可以多次挂载同一行为。每次挂载有独立的参数、状态和生命周期。
@@ -76,11 +77,21 @@ Application                           整个应用
 | `Name`、`Visibility` | 查询用名字、当前网格可见性。名字不保证唯一 |
 | `LocalTransform`、`WorldTransform` | 相对父节点的平移、旋转、缩放，以及由层级计算出的模型矩阵和法线矩阵 |
 | `ChildOf`、`Children` | 从子到父和从父到子。场景模块把 `ChildOf` 也导出为 `Parent` |
-| `MeshRenderer` 或 `CompactMeshRenderer` | 源组件路径使用完整定义。带局部模型表的 Cell 挂载后用紧凑组件引用共享定义，光照图和反射平面按需放入 `MeshExtras` |
+| `MeshRenderer` | 每个模型实体只有一份紧凑组件。持有模型句柄、命名槽覆盖表索引、阴影开关和渲染层掩码。存在光照图或反射平面时另挂 `MeshExtras` |
+| `Lod`、`LodCutNode`、`EffectiveLod` | 实例配置、选档与 HLOD 的运行状态、当前规则索引和范围。单档且没有范围或分组的模型可以直接走固定网格流程 |
+| `MeshBinding` | 当前提交的几何、按绘制顺序解析的材质及相关绑定。等待首个可用档位时可以为空 |
 | `Light`、`Environment` | 光源参数、环境贴图、天空与环境强度、环境色、反射探针 |
 | `Camera` | 观察点、目标、视野、近远裁剪面、曝光、管线和目标 |
 | `TransformAnimator`、`SkinPose` | 前者驱动节点变换轨道，后者提供骨骼蒙皮矩阵。它们走不同路径 |
 | `GameplayTags`、`GameplayProps` | 运行时标签集合和键值属性。可保存布尔、整数、浮点、字符串与三维向量 |
+
+### 一个模型在磁盘和内存里分别有什么
+
+`falx.mesh_renderer` 在文件中用 `mesh` 指向逻辑模型，用 `material_overrides` 记录按槽名设置的实例覆盖。模型的[源定义](../../../engine/tools/resource-build/mesh_source.rs)在 `assets/meshes/<uid>.mesh.toml`，集中保存默认规则、包围盒、共享材质槽，以及每档的几何和槽位映射。场景只保存实例设置。场景加载会拒绝旧版组件的按位置材质数组、内联几何和逐档几何数组。
+
+[安装模型](../../../engine/runtime/scene/streaming/cell_models.rs)时把 Cell 内的模型序号映射到当前世界的 `MeshHandle`。`MeshDescriptors` 对相同版本、相同平台的同一模型共享定义，对相同的覆盖列表也只存一份。`MeshRenderer` 占 16 字节，包括 8 字节的模型句柄、4 字节的覆盖列表索引与阴影标记、4 字节的渲染层掩码。这个数字不含可选组件、共享表和资产载荷。`MeshRendererSpec` 是序列化字段，读取它不会在 Entity 上多建一列。
+
+例如同一座塔的 LOD0 使用墙、窗、墙三个绘制范围，LOD1 使用窗、墙两个。给“墙”设置一次金色覆盖，两档的墙面都会更新。再给 LOD1 的“窗”指定磨砂材质，LOD0 的窗保留原值。实例换档时只改变需要的几何和材质，逻辑模型 UID 保持不变。`MeshRenderer::project` 读回持久字段，`MeshRenderer::projection` 提供显示用的只读 UID 投影。访问已加载的几何时使用 `AssetStore::get_mesh_by_uid`，或先在目标 `AssetStore` 中取得本地句柄。
 
 ### 位置如何传给孩子
 
@@ -94,7 +105,7 @@ Application                           整个应用
 
 帧内的 [`propagate_dirty_transforms`](../../../engine/runtime/scene/hierarchy.rs) 先检查有子节点的实体及解除父子关系的事件。只有叶节点变化时，系统按组件存储顺序直接更新叶节点，相邻兄弟共用刚读取的父矩阵。有变化的父节点时，系统沿祖先链排除已被上级覆盖的变化项，再遍历受影响的子树。平移只改世界矩阵的最后一列，法线矩阵保持不变。重复写入相同局部位置时，若最终矩阵没变，`WorldTransform` 的变更标记也保持不变。
 
-换挂保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `LocalTransform`，访问到缺失它的节点时递归会停止。分区编辑把移动的分支转入游离状态，保存确认后更新归属。单文件兼容工作台的结构编辑可重建预览。
+换挂保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `LocalTransform`，访问到缺失它的节点时递归会停止。编辑时移动的分支进入游离状态，保存确认后更新所属 Cell。
 
 ## 4. 一帧的先后顺序
 
@@ -142,8 +153,9 @@ Application                           整个应用
 | `begin_streaming_frame`、`step_domains` | 相机、独立来源、编辑域及数据层 | 共享本帧来源快照，更新源文件中实体活动状态。没有域成员时提前返回 |
 | `evaluate_levels`、`commit_levels` | Level 引用、距离、加载模式、手动持有、成品版本和锚点变换 | 先求出意图，再挂卸和更新状态。稳定放置复用组边界，仍检查失败和请求变化 |
 | `evaluate_cells`、`commit_cells` | 空间索引、来源、层、固定需求、HLOD 和等待队列 | 选择候选，按预算整批挂载文件，撤回持有和卸载。相机静止时仍可收到文件 |
+| `apply_lod_rules` | 模型挂载、规则变更、实体移除和规则持有回执 | 按受影响的成员更新 `EffectiveLod`，回收无引用的规则槽 |
 | `select_lod` | `LodCutNode`、`EffectiveLod`、`LodWindow`，变换、输入变化、来源和组状态 | 变更目标档和预取档。符合条件时用距离区间复用决策 |
-| `mesh_demand` | 多档模型的选档结果，以及没有 `LodCutNode` 的完整或紧凑固定模型 | 将有效档位解析为几何需求，固定网格与多档模型分开处理 |
+| `mesh_demand` | 选档结果、`MeshRenderer` 和共享模型描述符 | 按实际目标和预取档取得几何 UID。没有 `LodCutNode` 的固定模型只需解析单档 |
 | `material_demand` | 变化的需求、槽覆盖、成品版本、旧绑定和租约 | 解析实际槽位并协调租约，保留尚在显示的旧资源 |
 | `commit_bindings` | 最终 HLOD 切分、候选档和就绪回执 | 提交完整的 `MeshBinding`，只有显示内容变化才写入 |
 | `hard_demand`、`environment_demand` | `RequiredAssets` 与活动的 `Environment` | 分别收集明确要求的资源和环境贴图 |
@@ -186,7 +198,7 @@ Application                           整个应用
 
 ### 换材质和修改材质的区别
 
-给球从红材质换到蓝材质，实体的 `MeshRenderer.materials` 改了，需要一个网格状态更新。如果仍引用红材质，只把红色调深，[AssetStore](../../../engine/runtime/scene/assets.rs#L48)会原位更新对应槽位、递增版本。共享该句柄的物体都能读到新内容。[缓存](../../../engine/runtime/render/resource/resource.rs)按版本更新，网格数据到达时还会更新世界空间包围盒。句柄存在时，实际资产仍可能在加载中。
+给球从红材质换到蓝材质时，编辑器更新实体的命名槽覆盖，玩法也可用 `InstanceMaterialOverrides` 临时指定。`material_demand` 解析当前档实际使用的槽并取得新资源，`commit_bindings` 在就绪后切换绑定，渲染提取再发出 `UpsertMesh`。如果仍引用红材质，只把红色调深，[AssetStore](../../../engine/runtime/scene/assets.rs)会原位更新对应槽位、递增版本。共享该句柄的物体都能读到新内容。[缓存](../../../engine/runtime/render/resource/resource.rs)按版本更新，网格数据到达时还会更新世界空间包围盒。
 
 ## 6. 写玩法和 UI 时能做什么
 
@@ -368,13 +380,13 @@ fn run_example() {
 
 ## 9. 编辑、试玩、切图与排错
 
-[编辑态 World](../../../engine/editor/project/project.rs)持有当前场景的可编辑组件。左侧层级树可拖动排序、换父节点或点击眼睛切换可见性。右侧查看和修改变换及已挂载组件。保存时逐实体生成文档，运行时缓存、选择和预览状态不写入源文件。参见[组件注册和持久化](gameplay-and-ui.md#编辑态-world-与持久化)。
+[地图会话](../../../engine/editor/service/map_session.rs)单独读取层级索引。未挂载的实体可以在层级树上灰显和定位，移动视点会触发正常流送。编辑态 World 持有已挂载的实体。保存时提交改动和来源身份，工程服务将其合并到源文件，保留未挂载的内容。运行时缓存、选择与预览状态不写入场景。参见[组件注册和持久化](gameplay-and-ui.md#编辑态-world-与持久化)。
 
 [版本化地图命令](../../../engine/editor/web/editor_web.rs)按 World 和放置路径定位实体。修改前只读取涉及的组件，拖动期间保留对象身份，保存结构回执与组件撤销分别处理。加载[文件内模型表](../../../engine/runtime/scene/streaming/cell_models.rs)时，局部序号只在安装期间使用。运行时的 [MeshDescriptors](../../../engine/runtime/scene/mesh_descriptors.rs) 以模型身份、版本和平台区分共享定义。卸载只释放该实例的引用。
 
-[选档规则表](../../../engine/runtime/scene/streaming/lod_cut/rules.rs)属于单个 World。`EffectiveLod` 持有槽位与代际、范围和距离缩放。规则相同的模型可以共享阈值。规则变更先处理受影响的消费者，旧代际的回执不能写入新槽位。选档系统决定目标和预取，已显示的几何与材质由绑定提交更新。
+[选档规则表](../../../engine/runtime/scene/streaming/lod_cut/rules.rs)属于单个 World。`EffectiveLod` 保存规则槽位与代际、有效距离范围和距离倍率。`Lod.levels` 留空会沿用模型默认规则，`lod_range` 省略会继承模型范围。`distance_scale` 缺省为 1，调成 2 可把距离分界从 30 米推至 60 米，同时保留原来的最大范围。阈值相同、倍率不同的实例仍能共享规则。选档系统决定目标和预取，已显示的几何与材质由绑定提交更新。
 
-在单文件兼容工作台中，[编辑器服务](../../../engine/editor/service/editor_service.rs)支持新增、重命名、复制子树、级联删除、换父节点、修改变换、撤销与重做。复制时会分配新的源 ID、改子树内部引用、取消复制相机的主相机标记。结构性修改通常经 [sync_main_preview](../../../engine/editor/web/editor_web.rs) 重新生成预览。普通变换拖动可用 [update_transform](../../../engine/runtime/application/application.rs) 在现有世界更新，保留实体身份和动画状态。相机有专门的编辑路径。
+[编辑事务](../../../engine/editor/service/editor_changes.rs)支持新增、重命名、复制子树、级联删除、换父节点、修改组件、撤销与重做。保存后[流送系统](../../../engine/runtime/scene/streaming/cell_box.rs)在结构提交阶段更新目录。数据层按名称保留开关，HLOD 按新分组重建并保留现有组的切换状态。普通地图和分区地图共用这套保存流程，修改层定义或代理组无需重开场景。
 
 [进入 Play](../../../engine/runtime/application/application.rs) 会在指定槽位加载新世界，编辑器使用独立的 `WORLD_PLAY`。停止时调用已启动宿主的 `on_stop`，删除播放世界和对应渲染场景，恢复主场景。Play 内的移动、生成和属性修改不会自动回写场景文件。
 

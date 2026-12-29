@@ -49,7 +49,7 @@ class AlleyBuild(unittest.TestCase):
         old = uid("material/old")
         write(self.materials / "old.material.toml",
               f'uid = "{old}"\n[textures]\nbase_color_map = "{active}"\n')
-        write(alley_check.ASSETS / "other.scene.toml", f'materials = ["{old}"]\n')
+        write(alley_check.ASSETS / "other.scene.toml", f'material_overrides = [{{slot = "main", material = "{old}"}}]\n')
         generated, used = alley_check.generated_assets(), set()
         alley_check.retain_other_references(used, generated)
         self.assertEqual(used, {old, active})
@@ -57,6 +57,24 @@ class AlleyBuild(unittest.TestCase):
         self.assertEqual(set(alley_check.generated_assets()), used)
         self.assertIn(custom, alley_check.catalog())
         self.assertEqual(len(list((self.root / "previous").rglob("stale.png*"))), 2)
+
+    def test_model_uid_can_match_geometry_and_order_comes_from_ranges(self):
+        source = alley_check.MODELS / "alley.glb"
+        write(source, b"source")
+        asset = meta(source, "mesh/alley", "model", scale=1.)
+        definition = alley_check.ASSETS / f"meshes/{asset}.mesh.toml"
+        write(definition, f'uid = "{asset}"\nslots = [{{id="a"}}, {{id="b"}}]\n'
+                          f'levels = [{{geometry="{asset}", ranges=["b","a","b"]}}]\n')
+        self.assertIn(asset, alley_check.catalog())
+        renderer = dict(mesh=asset, material_overrides=[dict(slot="a", material="A"), dict(slot="b", material="B")])
+        self.assertEqual(alley_check.draw_materials(renderer), ["B", "A", "B"])
+        renderer["material_overrides"].pop()
+        with self.assertRaisesRegex(ValueError, "slot assignments"):
+            alley_check.draw_materials(renderer)
+        generated, used = alley_check.generated_assets(), set()
+        alley_check.retain_other_references(used, generated)
+        self.assertFalse(used)
+        self.assertIn(definition, generated[asset])
 
     def test_stable_metadata_and_duplicate_detection(self):
         self.texture("scan")

@@ -855,6 +855,7 @@ mod tests {
         );
 
         let scene = SceneAsset {
+            models: Default::default(),
             world_partition: None,
             lighting_path: Default::default(),
             post_process: Default::default(),
@@ -867,10 +868,12 @@ mod tests {
                     transform: Transform::default(),
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
+                        material_overrides: vec![crate::fileloader::cooked::MaterialOverride {
+                            slot: "main".into(),
+                            material: mat_uid,
+                            lod: None,
+                        }],
                         mesh: builtin_uids::cube_mesh(),
-                        materials: vec![Some(mat_uid)],
                         cast_shadow: true,
                         receive_shadow: true,
                         lightmap: None,
@@ -953,12 +956,11 @@ mod tests {
         let mesh = ecs
             .get::<crate::scene::MeshRenderer>(cube_entity)
             .unwrap()
-            .clone();
+            .project(ecs.resource::<crate::scene::MeshDescriptors>(), None)
+            .unwrap();
         let next_slot = ecs.despawn_no_free(cube_entity).unwrap();
-        let replacement = ecs
-            .spawn_at(next_slot, (LocalTransform(moved), mesh))
-            .unwrap()
-            .id();
+        let replacement = ecs.spawn_at(next_slot, LocalTransform(moved)).unwrap().id();
+        crate::scene::MeshRenderer::install_geometry(ecs, replacement, mesh).unwrap();
         assert_eq!(replacement.index(), cube_entity.index());
         assert_ne!(replacement, cube_entity);
         let replaced = app.frame(0.).unwrap().pbr_passes.remove(0);

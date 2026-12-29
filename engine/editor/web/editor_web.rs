@@ -23,7 +23,7 @@ use falx_runtime::{
 };
 use serde::Deserialize;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
@@ -48,13 +48,9 @@ const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
 const PREVIEW_SUBJECT: u32 = 5;
 
 thread_local! {
-    // Only the editor's free view survives a rebuild of the same scene.
-    // Never put navigation in the project, asset registry or undo history.
-    static FREE_VIEW: Cell<Option<(AssetUid, CameraPose)>> = const { Cell::new(None) };
     static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
     static LOADED_ASSET_KEYS: RefCell<BTreeMap<AssetUid, String>> = const { RefCell::new(BTreeMap::new()) };
     static PENDING_REMOTE_DEPS: RefCell<Vec<AssetUid>> = const { RefCell::new(Vec::new()) };
-    static PLAY_FILES: RefCell<PlayFiles> = RefCell::new(PlayFiles::default());
     // Bounded working buffer for active Texture Editor mip/channel inspection (all platforms,
     // including Web after scene CPU texture pixels have been released post-WebGPU upload).
     static TEXTURE_VARIANTS: RefCell<VecDeque<(AssetUid, CookPlatform, Arc<TextureAsset>)>> =
@@ -95,40 +91,6 @@ fn record_loaded_asset(project: &DirectoryProject, uid: AssetUid) {
             k.borrow_mut().insert(uid, key);
         });
     }
-}
-
-fn sync_main_preview() -> Result<()> {
-    if maps_active() {
-        return Ok(());
-    }
-    EDITOR.with(|e| {
-        let editor = e.borrow();
-        runtime::with(|s| {
-            editor.mount_edit_streaming_world(&mut s.app, WORLD_MAIN, s.width, s.height)?;
-            // Restore the edit camera on its own slot. Backend sync reactivates
-            // the user's Play or preview slot after this edit operation.
-            s.app.set_active_world(WORLD_MAIN)
-        })?;
-        if let Some((uid, pose)) = FREE_VIEW.get() {
-            if editor.project.active_scene == uid {
-                runtime::with(|s| s.app.set_camera(pose))?;
-            } else {
-                FREE_VIEW.set(None);
-                projection::clear();
-            }
-        }
-        projection::restore(editor.project.active_scene)?;
-        sync_render_settings(&editor)
-    })
-}
-
-fn sync_render_settings(editor: &Editor) -> Result<()> {
-    runtime::set_lighting_path(editor.project.settings.lighting_path);
-    runtime::set_post_process(
-        WORLD_MAIN,
-        editor.project.settings.post_process,
-        editor.post_process_bypass,
-    )
 }
 
 fn streaming_world(app: &falx_runtime::application::Application) -> WorldId {
@@ -302,16 +264,6 @@ pub fn editor_set_post_process_bypass(bypass: bool) -> i32 {
     }))
 }
 
-fn execute<T>(f: impl FnOnce(&mut Editor) -> Result<T>) -> i32 {
-    if maps_active() {
-        return runtime::result(Err(Error("use a scoped Map patch".into())));
-    }
-    let result = EDITOR
-        .with(|e| f(&mut e.borrow_mut()))
-        .and_then(|_| sync_main_preview());
-    runtime::result(result)
-}
-
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 #[cfg(target_arch = "wasm32")]
 pub fn editor_load_shaders() -> i32 {
@@ -428,57 +380,6 @@ struct BackendSyncPayload {
     invalidated_uids: Vec<String>,
 }
 
-/// Opens a backend-hosted project from lightweight bootstrap JSON (`registry` + text authoring
-/// files, zero raw binary assets) and activates WORLD_MAIN. The first ECS tick
-/// selects assets. The legacy return list is always empty.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn editor_open_bootstrap() -> i32 {
-    let res = (|| -> Result<Vec<u8>> {
-        let payload: BootstrapPayload = serde_json::from_slice(&runtime::take_input())
-            .map_err(|e| Error(format!("invalid bootstrap payload: {e}")))?;
-        let files = authoring_files(payload.files, payload.behavior_schemas)?;
-        let project = DirectoryProject::from_bootstrap(payload.registry, files)?;
-        let mut editor = Editor::new(project);
-        editor.acknowledge_save();
-
-        let scene = editor.project.active_scene_toml()?.editor_scene()?;
-        runtime::reset_and_preview_scene(WORLD_MAIN, &scene, &[])?;
-        runtime::with(|s| s.app.dispatch(EditRoot(editor.project.active_scene)));
-        #[cfg(feature = "profiler")]
-        {
-            #[cfg(target_arch = "wasm32")]
-            falx_runtime::profiler::configure_target(
-                falx_runtime::profiler::PlatformKind::WebEditor,
-                "Falx Editor",
-                "",
-            );
-            runtime::profiler_reset_hud();
-        }
-        runtime::with(|s| {
-            for pipeline in s.app.pipelines.values_mut() {
-                pipeline.shadow_map_size = editor.project.settings.shadow_map_size;
-            }
-        });
-        sync_render_settings(&editor)?;
-        FREE_VIEW.set(None);
-        projection::clear();
-        projection::restore(editor.project.active_scene)?;
-
-        EDITOR.with(|e| *e.borrow_mut() = editor);
-        LOADED_ASSET_KEYS.with(|k| k.borrow_mut().clear());
-        TEXTURE_VARIANTS.with(|v| v.borrow_mut().clear());
-        PENDING_REMOTE_DEPS.with(|p| p.borrow_mut().clear());
-        Ok(b"[]".to_vec())
-    })();
-    match res {
-        Ok(out) => {
-            runtime::output(out);
-            0
-        }
-        Err(err) => runtime::result(Err(err)),
-    }
-}
-
 /// Synchronizes registry and optional lightweight text files from backend responses (after
 /// `rescan`, `import`, `move`, `delete`, `extract`, or `.meta` writes) and outputs any pending
 /// cooked UIDs that should be fetched/re-fetched.
@@ -528,6 +429,9 @@ pub fn editor_sync_backend() -> i32 {
             }
             if let Some(updated) = payload.updated_files {
                 for (path, content) in updated {
+                    if path.ends_with(".mesh.toml") {
+                        ed.project.registry.add_model(&path, content.as_bytes())?;
+                    }
                     ed.project.set_file(path, content.into_bytes());
                 }
             }
@@ -555,15 +459,6 @@ pub fn editor_sync_backend() -> i32 {
                     map.remove(uid);
                 }
             });
-        }
-        // Syncing metadata rebuilds the scene, but the user is still on the asset tab or Play world.
-        let preview = runtime::with(|s| s.app.active_world);
-        sync_main_preview()?;
-        if let Some(
-            world @ (WORLD_MODEL_PREVIEW | WORLD_MATERIAL_PREVIEW | WORLD_UI_PREVIEW | WORLD_PLAY),
-        ) = preview
-        {
-            let _ = runtime::activate_world(world);
         }
         Ok(take_pending_remote_json())
     })();
@@ -605,7 +500,7 @@ pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
         })?;
         drop(bytes);
         let is_mesh = matches!(cooked, CookedAsset::Mesh(_));
-        install_requested(uid, cooked)?;
+        runtime::hot_swap_asset_owned(uid, cooked);
         if is_mesh {
             frame_preview_mesh(uid);
         }
@@ -632,7 +527,7 @@ pub fn editor_pending_scene_deps() -> i32 {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_state() {
-    runtime::output(EDITOR.with(|e| e.borrow().state_json().into_bytes()));
+    runtime::output(EDITOR.with(|e| e.borrow().workspace_state_json(None).into_bytes()));
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -663,46 +558,14 @@ pub fn editor_ack_save() {
     EDITOR.with(|e| e.borrow_mut().acknowledge_save());
 }
 
-fn apply_history(change: fn(&mut Editor) -> Result<()>) -> i32 {
-    let settings_changed = EDITOR.with(|e| -> Result<bool> {
-        let mut editor = e.borrow_mut();
-        let before = (
-            editor.project.settings.post_process,
-            editor.project.settings.lighting_path,
-        );
-        change(&mut editor)?;
-        Ok(before
-            != (
-                editor.project.settings.post_process,
-                editor.project.settings.lighting_path,
-            ))
-    });
-    let settings_changed = match settings_changed {
-        Ok(v) => v,
-        Err(err) => return runtime::result(Err(err)),
-    };
-    // Settings transactions never mutate scene files or the asset registry.
-    runtime::result(if settings_changed {
-        EDITOR.with(|e| sync_render_settings(&e.borrow()))
-    } else {
-        sync_main_preview()
-    })
-}
-
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_undo() -> i32 {
-    if maps_active() {
-        return map_edit(|tx, app| tx.undo(app));
-    }
-    apply_history(Editor::undo)
+    map_edit(|tx, app| tx.undo(app))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_redo() -> i32 {
-    if maps_active() {
-        return map_edit(|tx, app| tx.redo(app));
-    }
-    apply_history(Editor::redo)
+    map_edit(|tx, app| tx.redo(app))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -716,57 +579,73 @@ pub fn editor_add_entity(kind: String, parent_id: u32, asset_uid: String) -> i32
             Err(e) => return runtime::result(Err(e)),
         }
     };
-    execute(|e| e.add_entity(&kind, parent, uid).map(|_| ()))
+    map_json(|maps, s| maps.place(&mut s.app, &kind, parent, uid, None))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_delete_entity(id: u32) -> i32 {
-    if maps_active() {
-        return map_edit(|tx, app| tx.delete(app, vec![id]));
-    }
-    execute(|e| e.remove_entity(id))
+    map_edit(|tx, app| {
+        let rows = tx.subtree(app, id)?;
+        tx.group(app, |tx, app| {
+            for row in rows.into_iter().rev() {
+                tx.row(app, vec![row.id], row, false)?;
+            }
+            Ok(())
+        })
+    })
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_duplicate_entity(id: u32) -> i32 {
-    let mut created_id = 0_u32;
-    let code = execute(|e| {
-        created_id = e.duplicate_entity(id)?;
-        Ok(())
-    });
-    if code == 0 {
-        runtime::output(created_id.to_string().into_bytes());
-    }
-    code
+    map_json(|maps, s| {
+        let rows = maps.tx()?.subtree(&s.app, id)?;
+        let mut ids = BTreeMap::new();
+        for row in &rows {
+            ids.insert(row.id, maps.edit.allocate_id()?);
+        }
+        let root = ids[&id];
+        let order = maps.edit.allocate_order()?;
+        maps.tx()?.group(&mut s.app, |tx, app| {
+            for mut row in rows {
+                row.remap(&ids);
+                if row.id == root {
+                    let mut hierarchy =
+                        row.require::<falx_runtime::scene::components::Hierarchy>()?;
+                    hierarchy.order = order;
+                    row.put(hierarchy);
+                    let mut name = row.require::<falx_runtime::scene::Name>()?;
+                    name.0.push_str(" (Copy)");
+                    row.put(name);
+                    let mut pose = row.require::<falx_runtime::scene::LocalTransform>()?;
+                    pose.0.translation[0] += 0.5;
+                    row.put(pose);
+                }
+                if let Some(mut camera) = row.read::<falx_build::project::CameraToml>()? {
+                    camera.is_main = false;
+                    row.put(camera);
+                }
+                tx.row(app, vec![row.id], row, true)?;
+            }
+            Ok(())
+        })?;
+        Ok(json!(root))
+    })
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_reparent_entity(id: u32, parent_id: u32) -> i32 {
-    if maps_active() {
-        return map_edit(|tx, app| {
-            tx.reparent(
-                app,
-                vec![id],
-                (parent_id != 0).then_some(parent_id),
-                u32::MAX,
-            )
-        });
-    }
-    execute(|e| e.reparent_entity(id, (parent_id != 0).then_some(parent_id)))
+    editor_move_entity(id, parent_id, u32::MAX)
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_rename_entity(id: u32, name: String) -> i32 {
-    if maps_active() {
-        return map_edit(|tx, app| {
-            tx.component(app, vec![id], "falx.name", true, |v| {
-                ensure(!name.trim().is_empty(), "empty name")?;
-                *v = Some(json!({"value":name}));
-                Ok(())
-            })
-        });
-    }
-    execute(|e| e.rename_entity(id, name))
+    map_edit(|tx, app| {
+        tx.component(app, vec![id], "falx.name", true, |v| {
+            ensure(!name.trim().is_empty(), "empty name")?;
+            *v = Some(json!({"value":name}));
+            Ok(())
+        })
+    })
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -788,26 +667,7 @@ pub fn editor_transform(
         rotation: [rx, ry, rz],
         scale: [sx, sy, sz],
     };
-    if maps_active() {
-        return map_edit(|tx, app| tx.transform(app, vec![id], transform, true));
-    }
-    if runtime::with(|s| {
-        s.app.worlds.get(&WORLD_MAIN).is_some_and(|world| {
-            world.source_id_to_entity.get(&id).is_some_and(|&entity| {
-                world
-                    .ecs
-                    .get::<falx_runtime::scene::Camera>(entity)
-                    .is_some()
-            })
-        })
-    }) {
-        // A camera has its own authored pose in addition to the entity TRS.
-        return execute(|e| e.set_transform(id, transform));
-    }
-    runtime::result(EDITOR.with(|e| {
-        e.borrow_mut().set_transform(id, transform)?;
-        runtime::update_transform(WORLD_MAIN, id, transform)
-    }))
+    map_edit(|tx, app| tx.transform(app, vec![id], transform, true))
 }
 
 /// Preview and cancellation deliberately do not touch the project or undo stack.
@@ -825,44 +685,30 @@ pub fn editor_preview_transform(
     sy: f32,
     sz: f32,
 ) -> i32 {
-    if maps_active() {
-        let transform = Transform {
-            translation: [x, y, z],
-            rotation: [rx, ry, rz],
-            scale: [sx, sy, sz],
-        };
-        return map_edit(|tx, app| tx.transform(app, vec![id], transform, false));
-    }
-    runtime::result(runtime::update_transform(
-        WORLD_MAIN,
-        id,
-        Transform {
-            translation: [x, y, z],
-            rotation: [rx, ry, rz],
-            scale: [sx, sy, sz],
-        },
-    ))
+    let transform = Transform {
+        translation: [x, y, z],
+        rotation: [rx, ry, rz],
+        scale: [sx, sy, sz],
+    };
+    map_edit(|tx, app| tx.transform(app, vec![id], transform, false))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_entity_camera(id: u32) -> i32 {
-    match serde_json::from_slice(&runtime::input()) {
-        Ok(camera) => execute(|e| e.set_entity_camera(id, camera)),
+    match serde_json::from_slice::<falx_build::project::CameraToml>(&runtime::input()) {
+        Ok(camera) => map_component(id, "falx.camera", Some(json!(camera))),
         Err(e) => runtime::result(Err(Error(format!("invalid camera JSON: {e}")))),
     }
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_visibility(id: u32, visible: bool) -> i32 {
-    if maps_active() {
-        return map_edit(|tx, app| {
-            tx.component(app, vec![id], "falx.visibility", true, |v| {
-                *v = Some(json!({"value":visible}));
-                Ok(())
-            })
-        });
-    }
-    execute(|e| e.set_visibility(id, visible))
+    map_edit(|tx, app| {
+        tx.component(app, vec![id], "falx.visibility", true, |v| {
+            *v = Some(json!({"value":visible}));
+            Ok(())
+        })
+    })
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -875,18 +721,31 @@ pub fn editor_set_entity_material(id: u32, slot: u32, mat_uid: String) -> i32 {
             Err(e) => return runtime::result(Err(e)),
         }
     };
-    execute(|e| e.set_entity_material(id, slot as usize, uid))
+    map_edit(|tx, app| tx.set_material(app, id, slot as usize, uid))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_entity_shadows(id: u32, cast: bool, receive: bool) -> i32 {
-    execute(|e| e.set_entity_shadows(id, cast, receive))
+    map_edit(|tx, app| {
+        tx.component(app, vec![id], "falx.mesh_renderer", true, |v| {
+            let renderer = v.as_mut().ok_or_else(|| Error("missing renderer".into()))?;
+            renderer["cast_shadow"] = json!(cast);
+            renderer["receive_shadow"] = json!(receive);
+            Ok(())
+        })
+    })
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_reflection_plane(id: u32) -> i32 {
     match serde_json::from_slice::<Option<[f32; 4]>>(&runtime::input()) {
-        Ok(plane) => execute(|e| e.set_reflection_plane(id, plane)),
+        Ok(plane) => map_edit(|tx, app| {
+            tx.component(app, vec![id], "falx.mesh_renderer", true, |v| {
+                let renderer = v.as_mut().ok_or_else(|| Error("missing renderer".into()))?;
+                renderer["reflection_plane"] = json!(plane);
+                Ok(())
+            })
+        }),
         Err(e) => runtime::result(Err(Error(format!("invalid plane JSON: {e}")))),
     }
 }
@@ -897,7 +756,7 @@ pub fn editor_set_entity_light(id: u32) -> i32 {
     let res = serde_json::from_slice::<LightToml>(&bytes)
         .map_err(|e| Error(format!("invalid light JSON: {e}")));
     match res {
-        Ok(light) => execute(|e| e.set_entity_light(id, light)),
+        Ok(light) => map_component(id, "falx.light", Some(json!(light))),
         Err(e) => runtime::result(Err(e)),
     }
 }
@@ -908,7 +767,7 @@ pub fn editor_set_entity_environment(id: u32) -> i32 {
     let res = serde_json::from_slice::<EnvironmentToml>(&bytes)
         .map_err(|e| Error(format!("invalid environment JSON: {e}")));
     match res {
-        Ok(env) => execute(|e| e.set_entity_environment(id, env)),
+        Ok(env) => map_component(id, "falx.environment", Some(json!(env))),
         Err(e) => runtime::result(Err(e)),
     }
 }
@@ -917,12 +776,12 @@ pub fn editor_set_entity_environment(id: u32) -> i32 {
 pub fn editor_set_entity_animator(id: u32) -> i32 {
     let bytes = runtime::input();
     if bytes.is_empty() {
-        return execute(|e| e.set_entity_animator(id, None));
+        return map_component(id, "falx.animator", None);
     }
     let res = serde_json::from_slice::<AnimatorToml>(&bytes)
         .map_err(|e| Error(format!("invalid animator JSON: {e}")));
     match res {
-        Ok(anim) => execute(|e| e.set_entity_animator(id, Some(anim))),
+        Ok(anim) => map_component(id, "falx.animator", Some(json!(anim))),
         Err(e) => runtime::result(Err(e)),
     }
 }
@@ -967,7 +826,6 @@ pub fn editor_preview_camera(cut: bool) -> i32 {
             }
             s.app.set_orthographic_height(None)?;
             s.app.set_camera(camera)?;
-            FREE_VIEW.set(None);
             projection::clear();
             s.app
                 .set_post_process(WORLD_MAIN, post, editor.post_process_bypass)?;
@@ -979,13 +837,86 @@ pub fn editor_preview_camera(cut: bool) -> i32 {
     }))
 }
 
+/// Read the authoring camera, even when the active viewport is a bookmark.
+fn authored_camera(
+    world: &falx_runtime::scene::World,
+) -> Result<Option<(u32, falx_build::project::CameraToml)>> {
+    use falx_build::project::CameraToml;
+    use falx_runtime::fileloader::ecs_asset::decode;
+    let reader = falx_runtime::scene::components::registry()
+        .get("falx.camera")?
+        .read;
+    let mut target = None;
+    for (id, entity) in world.iter_edit_instances() {
+        if world
+            .ecs
+            .get::<falx_runtime::scene::Camera>(entity)
+            .is_some()
+            && let Some(data) = reader(&world.ecs, entity)?
+        {
+            let camera = decode::<CameraToml>(&data)?;
+            if camera.is_main || target.as_ref().is_none_or(|(previous, _)| id < *previous) {
+                let is_main = camera.is_main;
+                target = Some((id, camera));
+                if is_main {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(target)
+}
+
 /// Explicit authoring API. Navigation never calls this.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_commit_camera() -> i32 {
-    match runtime::with(|s| s.app.camera_pose()) {
-        Some(pose) => runtime::result(EDITOR.with(|e| e.borrow_mut().set_main_camera(pose))),
-        None => runtime::result(Err(Error("camera missing".into()))),
-    }
+    map_json(|maps, s| {
+        use falx_build::project::CameraToml;
+        use falx_runtime::fileloader::ecs_asset::encode;
+        let pose = s
+            .app
+            .camera_pose()
+            .ok_or_else(|| Error("camera missing".into()))?;
+        let world = &s.app.worlds[&WORLD_MAIN];
+        let target = authored_camera(world)?;
+        if let Some((id, mut camera)) = target {
+            camera.eye = pose.eye;
+            camera.look_at = pose.look_at;
+            camera.fov_y = pose.fov_y;
+            camera.near = pose.near;
+            camera.far = pose.far;
+            maps.tx()?
+                .component(&mut s.app, vec![id], "falx.camera", true, |value| {
+                    *value = Some(encode(&camera)?);
+                    Ok(())
+                })?;
+        } else {
+            let id = maps.edit.allocate_id()?;
+            let order = maps.edit.allocate_order()?;
+            let mut row = EDITOR.with(|e| {
+                Editor::create_entity_record(&e.borrow().project, id, "camera", None, None)
+            })?;
+            row.put(falx_runtime::scene::components::Hierarchy {
+                parent: None,
+                order,
+            });
+            row.put(falx_runtime::scene::LocalTransform(Transform {
+                translation: pose.eye,
+                ..Default::default()
+            }));
+            row.put(CameraToml {
+                eye: pose.eye,
+                look_at: pose.look_at,
+                fov_y: pose.fov_y,
+                near: pose.near,
+                far: pose.far,
+                is_main: true,
+                exposure: 1.0,
+            });
+            maps.tx()?.row(&mut s.app, vec![id], row, true)?;
+        }
+        Ok(Value::Null)
+    })
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -1004,10 +935,7 @@ pub fn editor_navigate(x: f32, y: f32, z: f32, tx: f32, ty: f32, tz: f32, cut: b
         if cut {
             s.app.camera_cut();
         }
-        let uid = EDITOR.with(|e| e.borrow().project.active_scene);
-        if !projection::remember_pan(pose) {
-            FREE_VIEW.set(Some((uid, pose)));
-        }
+        projection::remember_pan(pose);
         Ok(())
     }))
 }
@@ -1017,12 +945,10 @@ pub fn editor_navigate(x: f32, y: f32, z: f32, tx: f32, ty: f32, tz: f32, cut: b
 pub fn editor_focus_entity(id: u32, aspect: f32) -> i32 {
     let bounds = runtime::with(|s| {
         let world = s.app.worlds.get(&WORLD_MAIN)?;
-        let entity = *world.source_id_to_entity.get(&id)?;
+        let entity = world.resolve_instance_path(&[id])?;
         let model = world.ecs.get::<WorldTransform>(entity)?.model;
-        let mesh = world
-            .ecs
-            .get::<MeshRenderer>(entity)
-            .and_then(|r| s.app.assets.get_mesh(r.mesh));
+        let mesh = MeshRenderer::projection(&world.ecs, entity)
+            .and_then(|r| s.app.assets.get_mesh_by_uid(r.mesh.uid));
         let (center, radius) = if let Some((_, mesh)) = mesh {
             let min = Vec3::from_array(mesh.aabb_min);
             let max = Vec3::from_array(mesh.aabb_max);
@@ -1092,27 +1018,6 @@ pub fn editor_outline(id: u32, aspect: f32, width: u32, height: u32) -> Vec<f32>
     with_viewport(aspect, |view| view.outline(id, width, height))
 }
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn editor_switch_scene(scene_uid: String) -> i32 {
-    runtime::with(|s| {
-        if s.app.play_session.is_some() {
-            s.app.stop_play_session(Some(WORLD_MAIN));
-        }
-    });
-    clear_play_files();
-    match AssetUid::parse(&scene_uid) {
-        Ok(uid) => {
-            #[cfg(feature = "profiler")]
-            {
-                runtime::profiler_reset_hud();
-                falx_runtime::profile_marker!(falx_runtime::profiler::MODULE_CPU, "SceneSwitch");
-            }
-            execute(|e| e.switch_scene(uid))
-        }
-        Err(e) => runtime::result(Err(e)),
-    }
-}
-
 fn default_commit_true() -> bool {
     true
 }
@@ -1133,9 +1038,22 @@ pub fn editor_component_command() -> i32 {
         cancel_preview: bool,
     }
     match serde_json::from_slice::<Command>(&runtime::input()) {
-        Ok(cmd) if maps_active() => map_edit(|tx, app| {
+        Ok(cmd) => map_edit(|tx, app| {
             if cmd.cancel_preview {
                 return tx.cancel(app);
+            }
+            if cmd.key == "falx.mesh_renderer" {
+                let next = match cmd.path.as_slice() {
+                    [] => cmd.value.as_ref().and_then(|v| v.get("mesh")),
+                    [field] if field == "mesh" => cmd.value.as_ref(),
+                    _ => None,
+                };
+                if let Some(uid) = next.and_then(Value::as_str) {
+                    let uid = AssetUid::parse(uid)?;
+                    if let Some(model) = EDITOR.with(|e| e.borrow().project.model(uid))? {
+                        tx.remember_model(model);
+                    }
+                }
             }
             tx.component(app, vec![cmd.id], &cmd.key, cmd.commit, |value| {
                 let Some((field, parents)) = cmd.path.split_last() else {
@@ -1173,28 +1091,18 @@ pub fn editor_component_command() -> i32 {
                 } else {
                     fields.remove(field);
                 }
+                if cmd.key == "falx.mesh_renderer" && parents.is_empty() && field == "mesh" {
+                    EDITOR.with(|e| {
+                        crate::service::validate_renderer_edit(
+                            &e.borrow().project,
+                            cmd.id,
+                            target,
+                            true,
+                        )
+                    })?;
+                }
                 Ok(())
             })
-        }),
-        Ok(cmd) if !cmd.path.is_empty() => execute(|e| {
-            e.edit_component_field_with_mode(
-                cmd.id,
-                &cmd.key,
-                cmd.binding,
-                &cmd.path,
-                cmd.value,
-                cmd.commit,
-                cmd.cancel_preview,
-            )
-        }),
-        Ok(cmd) => execute(|e| {
-            e.change_component_with_mode(
-                cmd.id,
-                &cmd.key,
-                cmd.value,
-                cmd.commit,
-                cmd.cancel_preview,
-            )
         }),
         Err(err) => runtime::result(Err(Error(format!("invalid component command: {err}")))),
     }
@@ -1202,12 +1110,12 @@ pub fn editor_component_command() -> i32 {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_move_entity(id: u32, parent: u32, index: u32) -> i32 {
-    if maps_active() {
-        return map_edit(|tx, app| {
-            tx.reparent(app, vec![id], (parent != 0).then_some(parent), index)
-        });
-    }
-    execute(|e| e.move_entity(id, (parent != 0).then_some(parent), index))
+    map_json(|maps, s| {
+        let last = maps.edit.allocate_order()?;
+        maps.tx()?
+            .move_to(&mut s.app, id, (parent != 0).then_some(parent), index, last)?;
+        Ok(Value::Null)
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -1218,129 +1126,24 @@ struct PlayStartPayload {
     ui_layouts: BTreeMap<String, AssetUid>,
 }
 
-/// Play snapshots are a local file source. Only requested Cells enter AssetStore.
-#[derive(Default)]
-struct PlayFiles {
-    entries: BTreeMap<AssetUid, AssetUid>,
-    files: BTreeMap<AssetUid, CookedAsset>,
-}
-
-fn clear_play_files() {
-    let previous = PLAY_FILES.with(|p| std::mem::take(&mut *p.borrow_mut()));
-    runtime::with(|s| {
-        for uid in previous.entries.keys() {
-            s.app.dispatch(AssetCommand::Manifest(*uid,None));
-        }
-        for (uid, file) in previous.files {
-            s.app.dispatch(AssetCommand::Remove(uid,file.kind()));
+/// Observe the service-cooked Play session when gameplay switches maps
+/// without issuing an additional network read.
+pub(crate) fn sync_play_world() {
+    MAPS.with(|m| {
+        if let Some(play) = m.borrow_mut().as_mut().and_then(|m| m.play.as_mut()) {
+            runtime::with(|s| play.sync_play_world(&s.app));
         }
     });
-}
-
-fn stage_partition(uid: AssetUid, scene: &SceneAsset) -> Result<bool> {
-    let Some(part) = EDITOR.with(|e| {
-        falx_build::partition::partition_scene_asset(uid, scene, &e.borrow().project.registry)
-    })?
-    else {
-        return Ok(false);
-    };
-    runtime::with(|s| {
-        s.app.dispatch(AssetCommand::Manifest(uid,Some(part.manifest_uid)));
-        s.app.install_streamed_asset(
-            part.manifest_uid,
-            CookedAsset::WorldManifest(part.manifest.clone()),
-        );
-        s.app.install_streamed_asset(
-            part.manifest.persistent_cell,
-            CookedAsset::Cell(part.persistent_cell.clone()),
-        );
-    });
-    PLAY_FILES.with(|p| {
-        let mut p = p.borrow_mut();
-        p.entries.insert(uid, part.manifest_uid);
-        p.files.insert(
-            part.manifest.persistent_cell,
-            CookedAsset::Cell(part.persistent_cell),
-        );
-        p.files
-            .insert(part.manifest_uid, CookedAsset::WorldManifest(part.manifest));
-        for (id, cell) in part.cells {
-            p.files.insert(id, CookedAsset::Cell(cell));
-        }
-    });
-    Ok(true)
-}
-
-/// A source may already have a lease from the edit world, so there need
-/// not be a new host read when Play encounters the same Level.
-pub(crate) fn prepare_cached_play_files() -> Result<()> {
-    if maps_active() {
-        MAPS.with(|m| {
-            if let Some(play) = m.borrow_mut().as_mut().and_then(|m| m.play.as_mut()) {
-                runtime::with(|s| play.sync_play_world(&s.app));
-            }
-        });
-        return Ok(());
-    }
-    let pending = runtime::with(|s| {
-        let Some(session) = s.app.play_session() else {
-            return BTreeMap::new();
-        };
-        let Some(world) = s.app.worlds.get(&WORLD_PLAY) else {
-            return BTreeMap::new();
-        };
-        world
-            .pending_level_sources()
-            .chain(session.pending_scene_switch())
-            .filter(|uid| s.app.assets.manifest_for_scene(*uid).is_none())
-            .filter_map(|uid| {
-                s.app
-                    .assets
-                    .get_scene_by_uid(uid)
-                    .map(|(_, scene)| (uid, scene))
-            })
-            .filter(|(_, sc)| sc.needs_play_partition())
-            .collect::<BTreeMap<_, _>>()
-    });
-    for (uid, scene) in pending {
-        stage_partition(uid, &scene)?;
-    }
-    Ok(())
-}
-
-fn install_requested(uid: AssetUid, asset: CookedAsset) -> Result<()> {
-    if let CookedAsset::Scene(scene) = &asset
-        && runtime::with(|s| s.app.play_session().is_some())
-    {
-        stage_partition(uid, scene)?;
-    }
-    runtime::hot_swap_asset_owned(uid, asset);
-    Ok(())
 }
 
 pub(crate) fn read_local_demand(uid: AssetUid, kind: ResourceKind) -> Result<bool> {
-    if maps_active() {
-        return MAPS.with(|m| {
-            let mut m = m.borrow_mut();
-            let run = m.as_mut().unwrap();
-            run.play.as_mut().unwrap_or(&mut run.edit).demand(uid, kind)
-        });
-    }
-    if matches!(kind, ResourceKind::Cell | ResourceKind::WorldManifest) {
-        if let Some(file) = PLAY_FILES.with(|p| p.borrow().files.get(&uid).cloned()) {
-            runtime::hot_swap_asset_owned(uid, file);
-            return Ok(true);
-        }
-        return Ok(false);
-    }
-    let local = EDITOR.with(|e| {
-        asset_ops::cook_requested_document(&mut e.borrow_mut().project, uid, EDITOR_PLATFORM)
-    })?;
-    if let Some(asset) = local {
-        install_requested(uid, asset)?;
-        return Ok(true);
-    }
-    Ok(false)
+    MAPS.with(|m| {
+        let mut m = m.borrow_mut();
+        let Some(run) = m.as_mut() else {
+            return Ok(false);
+        };
+        run.play.as_mut().unwrap_or(&mut run.edit).demand(uid, kind)
+    })
 }
 
 /// Start the edited map in the isolated Play world. Other maps stay addressable
@@ -1358,100 +1161,19 @@ pub fn editor_play_start() -> i32 {
             }
         }
     };
-    if maps_active() {
-        return map_json(|maps, _| {
-            ensure(maps.play.is_none(), "Play already pending")?;
-            let req = maps.tx()?.play_request()?;
-            let config = PlayConfig {
-                world_id: WORLD_PLAY,
-                scenes: payload.scenes,
-                ui_layouts: payload.ui_layouts,
-                default_font: maps.default_font,
-                ..Default::default()
-            };
-            maps.play = Some(MapSession::new(req, Some(config))?);
-            Ok(serde_json::json!([]))
-        });
-    }
-    let res = (|| -> Result<Vec<u8>> {
-        let (active_scene_uid, active_scene, play_config) = EDITOR.with(|e| -> Result<_> {
-            let mut ed = e.borrow_mut();
-            let target = ed.project.active_scene;
-            let (scene, _, _) = asset_ops::cook_play_map(&mut ed.project, target, EDITOR_PLATFORM)?;
-            // Include unopened destinations without fetching their source documents.
-            // Locally created or moved files take precedence over the server index.
-            let mut scenes = payload.scenes;
-            let mut ui_layouts = payload.ui_layouts;
-            for rec in ed.project.registry.records.values() {
-                if rec.is_builtin {
-                    continue;
-                }
-                match rec.kind {
-                    ResourceKind::Scene => {
-                        scenes.insert(rec.package_path.as_str().to_owned(), rec.uid);
-                    }
-                    ResourceKind::UiLayout => {
-                        ui_layouts.insert(rec.package_path.as_str().to_owned(), rec.uid);
-                    }
-                    _ => {}
-                }
-            }
-            let play_config = PlayConfig {
-                world_id: WORLD_PLAY,
-                default_font: ed.project.manifest.default_font,
-                scenes,
-                ui_layouts,
-                ..Default::default()
-            };
-            Ok((ed.project.active_scene, scene, play_config))
-        })?;
-
-        clear_play_files();
-        let partitioned = stage_partition(active_scene_uid, &active_scene)?;
-        runtime::with(|s| -> Result<()> {
-            s.app.set_pie_embedded(true);
-            s.app
-                .install_streamed_asset(active_scene_uid, CookedAsset::Scene(active_scene.clone()));
-            if partitioned {
-                let manifest_uid = s.app.assets.manifest_for_scene(active_scene_uid).unwrap();
-                let (_, manifest) = s.app.assets.world_manifest_by_uid(manifest_uid).unwrap();
-                let (_, cell) = s
-                    .app
-                    .assets
-                    .cell_by_uid(manifest.persistent_cell)
-                    .unwrap();
-                s.app.start_play_session_world_manifest(
-                    play_config,
-                    Some(active_scene_uid),
-                    (*manifest).clone(),
-                    &cell,
-                    s.width,
-                    s.height,
-                )?;
-            } else {
-                s.app.start_play_session(
-                    play_config,
-                    Some(active_scene_uid),
-                    &active_scene,
-                    s.width,
-                    s.height,
-                )?;
-            }
-            s.status = 2;
-            s.error.clear();
-            Ok(())
-        })?;
-
-        Ok(take_pending_remote_json())
-    })();
-
-    match res {
-        Ok(out) => {
-            runtime::output(out);
-            0
-        }
-        Err(err) => runtime::result(Err(err)),
-    }
+    map_json(|maps, _| {
+        ensure(maps.play.is_none(), "Play already pending")?;
+        let req = maps.tx()?.play_request()?;
+        let config = PlayConfig {
+            world_id: WORLD_PLAY,
+            scenes: payload.scenes,
+            ui_layouts: payload.ui_layouts,
+            default_font: maps.default_font,
+            ..Default::default()
+        };
+        maps.play = Some(MapSession::new(req, Some(config))?);
+        Ok(json!([]))
+    })
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -1474,7 +1196,6 @@ pub fn editor_play_stop() -> i32 {
     runtime::with(|s| {
         s.app.stop_play_session(Some(WORLD_MAIN));
     });
-    clear_play_files();
     0
 }
 
@@ -2040,7 +1761,13 @@ pub fn editor_activate_preview(
                     ))
                 })?;
                 enqueue_pending_remote(&pending_remote);
-                let preview = build_asset_preview_scene(uid, None, anim_uid);
+                let mut preview = build_asset_preview_scene(uid, None, anim_uid);
+                EDITOR.with(|e| {
+                    let editor = e.borrow();
+                    falx_build::mesh_source::project_scene(&mut preview, |uid| {
+                        editor.project.model(uid)
+                    })
+                })?;
                 runtime::preview_scene(WORLD_MODEL_PREVIEW, &preview, &batch)?;
                 frame_preview_mesh(uid);
                 Ok(())
@@ -2069,7 +1796,13 @@ pub fn editor_activate_preview(
                     ))
                 })?;
                 enqueue_pending_remote(&pending_remote);
-                let preview = build_asset_preview_scene(mesh_uid, Some(mat_uid), None);
+                let mut preview = build_asset_preview_scene(mesh_uid, Some(mat_uid), None);
+                EDITOR.with(|e| {
+                    let editor = e.borrow();
+                    falx_build::mesh_source::project_scene(&mut preview, |uid| {
+                        editor.project.model(uid)
+                    })
+                })?;
                 runtime::preview_scene(WORLD_MATERIAL_PREVIEW, &preview, &batch)
             }
             other => Err(Error(format!("unknown preview tab kind {other}"))),
@@ -2091,13 +1824,13 @@ fn frame_preview_mesh(uid: AssetUid) {
         let Some(&entity) = world.source_id_to_entity.get(&PREVIEW_SUBJECT) else {
             return;
         };
-        let Some(subject) = world.ecs.get::<MeshRenderer>(entity) else {
+        let Some(subject) = MeshRenderer::projection(&world.ecs, entity) else {
             return;
         };
         if subject.mesh.uid != uid {
             return;
         }
-        let Some((_, mesh)) = s.app.assets.get_mesh(subject.mesh) else {
+        let Some((_, mesh)) = s.app.assets.get_mesh_by_uid(subject.mesh.uid) else {
             return;
         };
         let Some(mut pose) = s.app.camera_pose() else {
@@ -2127,6 +1860,7 @@ fn build_asset_preview_scene(
     anim: Option<AssetUid>,
 ) -> SceneAsset {
     SceneAsset {
+        models: Default::default(),
         world_partition: None,
         lighting_path: Default::default(),
         post_process: Default::default(),
@@ -2235,15 +1969,8 @@ fn build_asset_preview_scene(
                 transform: Transform::default(),
                 visible: true,
                 mesh_renderer: Some(MeshRendererData {
-                    lod_meshes: vec![],
-                    material_overrides: vec![],
-                    mesh,
-                    materials: material_override.map(|m| vec![Some(m)]).unwrap_or_default(),
-                    cast_shadow: false,
                     receive_shadow: false,
-                    lightmap: None,
-                    reflection_plane: None,
-                    render_layer_mask: 1,
+                    ..crate::project::new_renderer(mesh, material_override, false)
                 }),
                 light: None,
                 camera: None,
@@ -2340,7 +2067,25 @@ mod payload_tests {
             s.app = falx_runtime::application::Application::default();
         });
 
-        assert_eq!(editor_play_start(), 0);
+        // A browser Play request must go through a Map session. Exercise
+        // window isolation independently using the embedded test World.
+        assert_ne!(editor_play_start(), 0);
+        let scene = EDITOR.with(|e| e.borrow().project.preview_scene()).unwrap();
+        runtime::with(|s| {
+            s.app.set_pie_embedded(true);
+            s.app
+                .start_play_session(
+                    PlayConfig {
+                        world_id: WORLD_PLAY,
+                        ..Default::default()
+                    },
+                    None,
+                    &scene,
+                    s.width,
+                    s.height,
+                )
+                .unwrap();
+        });
         assert!(runtime::with(|s| s.app.window_state().is_pie_embedded));
 
         runtime::with(|s| {
@@ -2382,25 +2127,14 @@ mod payload_tests {
     }
 }
 
-struct EditRoot(AssetUid);
-
-impl WorldCommand for EditRoot {
-    type Reply = ();
-
-    fn apply(self, app: &mut falx_runtime::application::Application) {
-        if let Some(world) = app.worlds.get_mut(&WORLD_MAIN) {
-            world.set_root_scene_uid(self.0);
-            world.set_source_editing(true);
-        }
-    }
-}
-
 struct PreviewUi(AssetUid, falx_runtime::fileloader::cooked::UiLayoutAsset);
 impl WorldCommand for PreviewUi {
     type Reply = Result<()>;
 
     fn apply(self, app: &mut falx_runtime::application::Application) -> Self::Reply {
-        let w = app.worlds.get_mut(&WORLD_UI_PREVIEW)
+        let w = app
+            .worlds
+            .get_mut(&WORLD_UI_PREVIEW)
             .ok_or_else(|| Error("UI preview world unavailable".into()))?;
         falx_runtime::ui::mount_ui_layout(&mut w.ecs, self.0, &self.1)?;
         Ok(())
@@ -2420,12 +2154,45 @@ struct Maps {
     edit: MapSession,
     play: Option<MapSession>,
     changes: Option<EditorChanges>,
-    compatibility: bool,
     read_only: bool,
     default_font: Option<AssetUid>,
+    restore_pose: Option<CameraPose>,
 }
 
 impl Maps {
+    fn place(
+        &mut self,
+        app: &mut falx_runtime::application::Application,
+        kind: &str,
+        parent: Option<u32>,
+        uid: Option<AssetUid>,
+        position: Option<[f32; 3]>,
+    ) -> Result<Value> {
+        let id = self.edit.allocate_id()?;
+        let order = self.edit.allocate_order()?;
+        let tx = self.tx()?;
+        let mut row = EDITOR.with(|e| {
+            let editor = e.borrow();
+            let project = &editor.project;
+            let row = Editor::create_entity_record(project, id, kind, parent, uid)?;
+            if let Some(spec) = row.read::<MeshRendererData>()? {
+                tx.remember_model(
+                    project
+                        .model(spec.mesh)?
+                        .ok_or_else(|| Error(format!("missing model {}", spec.mesh)))?,
+                );
+            }
+            Ok::<_, Error>(row)
+        })?;
+        row.put(falx_runtime::scene::components::Hierarchy { parent, order });
+        if let Some(translation) = position {
+            let mut pose = row.require::<falx_runtime::scene::LocalTransform>()?;
+            pose.0.translation = translation;
+            row.put(pose);
+        }
+        tx.row(app, vec![id], row, true)?;
+        Ok(json!(id))
+    }
     fn tx(&mut self) -> Result<&mut EditorChanges> {
         ensure(self.play.is_none(), "Play is read-only")?;
         self.changes
@@ -2464,6 +2231,15 @@ fn map_json(f: impl FnOnce(&mut Maps, &mut runtime::BrowserState) -> Result<Valu
     }
 }
 
+fn map_component(id: u32, key: &str, value: Option<Value>) -> i32 {
+    map_edit(|tx, app| {
+        tx.component(app, vec![id], key, true, |current| {
+            *current = value;
+            Ok(())
+        })
+    })
+}
+
 fn map_edit(
     f: impl FnOnce(&mut EditorChanges, &mut falx_runtime::application::Application) -> Result<()>,
 ) -> i32 {
@@ -2482,8 +2258,6 @@ struct MapBootstrap {
     read_only: bool,
     default_font: Option<AssetUid>,
     settings: Option<BootstrapPayload>,
-    #[serde(default)]
-    compatibility: bool,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -2504,6 +2278,7 @@ pub fn editor_map_open() -> i32 {
             },
             None,
         )?;
+        let mut restore_pose = None;
         if let Some(old) = slot.as_mut() {
             ensure(
                 !old.changes.as_ref().is_some_and(EditorChanges::dirty),
@@ -2513,10 +2288,33 @@ pub fn editor_map_open() -> i32 {
                 if let Some(play) = old.play.as_mut() {
                     play.stop(&mut s.app);
                 }
+                if old.edit.base().map == info.editor_startup_scene {
+                    restore_pose = s.app.worlds.get(&WORLD_MAIN).and_then(|w| {
+                        let view = w.views.first()?;
+                        Some(
+                            w.ecs
+                                .get::<falx_runtime::scene::Camera>(view.main_camera)?
+                                .pose,
+                        )
+                    });
+                }
                 old.edit.stop(&mut s.app);
             });
         }
-        let mut default_font = info.default_font;
+        #[cfg(feature = "profiler")]
+        {
+            #[cfg(target_arch = "wasm32")]
+            falx_runtime::profiler::configure_target(
+                falx_runtime::profiler::PlatformKind::WebEditor,
+                "Falx Editor",
+                "",
+            );
+            runtime::profiler_reset_hud();
+            falx_runtime::profile_marker!(falx_runtime::profiler::MODULE_CPU, "SceneSwitch");
+        }
+        let mut default_font = info
+            .default_font
+            .or_else(|| EDITOR.with(|e| e.borrow().project.manifest.default_font));
         if let Some(payload) = info.settings {
             let files = authoring_files(payload.files, payload.behavior_schemas)?;
             let project = DirectoryProject::from_bootstrap(payload.registry, files)?;
@@ -2534,16 +2332,17 @@ pub fn editor_map_open() -> i32 {
             TEXTURE_VARIANTS.with(|v| v.borrow_mut().clear());
             PENDING_REMOTE_DEPS.with(|p| p.borrow_mut().clear());
         }
-        FREE_VIEW.set(None);
-        projection::clear();
+        if restore_pose.is_none() {
+            projection::clear();
+        }
         EDITOR.with(|e| e.borrow_mut().project.active_scene = info.editor_startup_scene);
         *slot = Some(Maps {
             edit,
             play: None,
             changes: None,
-            compatibility: info.compatibility,
             read_only: info.read_only,
             default_font,
+            restore_pose,
         });
         Ok(())
     }))
@@ -2552,6 +2351,17 @@ pub fn editor_map_open() -> i32 {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum MapOperation {
+    MainCamera,
+    PlaceMesh {
+        uid: AssetUid,
+        position: [f32; 3],
+    },
+    Model {
+        uid: AssetUid,
+    },
+    EncodeModel {
+        model: Box<falx_runtime::scene::components::MeshDefinition>,
+    },
     Next,
     Status,
     Component {
@@ -2615,8 +2425,52 @@ pub fn editor_map_command() -> i32 {
         let world = streaming_world(app);
         let op: MapOperation = serde_json::from_slice(&input).map_err(|e| Error(e.to_string()))?;
         match op {
+            MapOperation::MainCamera => {
+                let scene = app
+                    .worlds
+                    .get(&WORLD_MAIN)
+                    .ok_or_else(|| Error("edit World left".into()))?;
+                let camera = authored_camera(scene)?.map(|(_, c)| c).unwrap_or_else(|| {
+                    falx_build::project::CameraToml::from(CameraData {
+                        pose: CameraPose::default(),
+                        exposure: 1.,
+                        is_main: true,
+                    })
+                });
+                return Ok(json!(camera));
+            }
+            MapOperation::PlaceMesh { uid, position } => {
+                return m.place(app, "mesh", None, Some(uid), Some(position));
+            }
+            MapOperation::Model { uid } => {
+                return EDITOR.with(|e| {
+                    let ed = e.borrow();
+                    let model = ed
+                        .project
+                        .registry
+                        .model(uid)
+                        .ok_or_else(|| Error(format!("missing Mesh definition {uid}")))?;
+                    let hash = ed
+                        .project
+                        .registry
+                        .model_hashes
+                        .get(&uid)
+                        .ok_or_else(|| Error("missing Mesh definition version".into()))?;
+                    Ok(json!({"model":model,"hash":hash}))
+                });
+            }
+            MapOperation::EncodeModel { model } => {
+                ensure(!m.tx()?.dirty(), "save Map changes before editing a model")?;
+                let path = falx_build::mesh_source::model_path(model.uid);
+                let bytes = falx_build::mesh_source::encode_model(&model)?;
+                let content = String::from_utf8(bytes).map_err(|e| Error(e.to_string()))?;
+                return Ok(json!({"path":path,"content":content}));
+            }
             MapOperation::Status => {
-                let tx = m.changes.as_ref().ok_or_else(|| Error("Map is not ready".into()))?;
+                let tx = m
+                    .changes
+                    .as_ref()
+                    .ok_or_else(|| Error("Map is not ready".into()))?;
                 return Ok(json!({"dirty":tx.dirty(),"revision":tx.base().revision,
                     "map":tx.base().map,"undo":tx.undo_len()>0,"redo":tx.can_redo(),
                     "play":m.play.is_some(),"awaiting":tx.pending_returns()}));
@@ -2651,24 +2505,32 @@ pub fn editor_map_command() -> i32 {
                 );
             }
             MapOperation::Saved { reply } => {
-                let reply: SaveReply = serde_json::from_value(reply).map_err(|e| Error(e.to_string()))?;
+                let reply: SaveReply =
+                    serde_json::from_value(reply).map_err(|e| Error(e.to_string()))?;
                 if let Some(p) = &reply.published {
                     let tx = m.tx()?;
                     ensure(tx.matches_save(&reply), "stale publication")?;
                     m.edit.publication(&reply, p)?;
                 } else {
                     m.tx()?.acknowledge(app, &reply)?;
+                    m.edit.rebase(reply.revision);
                 }
             }
             MapOperation::Rejected { ticket } => m.tx()?.rejected(app, &ticket)?,
-            MapOperation::Rebase { revision } => m.tx()?.rebase(app, revision)?,
+            MapOperation::Rebase { revision } => {
+                m.tx()?.rebase(app, revision.clone())?;
+                m.edit.rebase(revision);
+            }
             MapOperation::Retry { map } => {
                 m.play.as_mut().unwrap_or(&mut m.edit).require_map(map)?;
                 return Ok(Value::Null);
             }
             MapOperation::Index { map } => {
                 ensure(world == WORLD_MAIN, "Play projects the live World")?;
-                let entry = m.edit.entry(map).ok_or_else(|| Error("map is not open".into()))?;
+                let entry = m
+                    .edit
+                    .entry(map)
+                    .ok_or_else(|| Error("map is not open".into()))?;
                 let version = m.edit.version(map).unwrap();
                 let path = format!("/api/project/map/{version}/{}", entry.hierarchy_uid);
                 return Ok(json!({"version":version, "path":path, "method":"GET"}));
@@ -2697,12 +2559,20 @@ pub fn editor_map_command() -> i32 {
                     .version(map)
                     .ok_or_else(|| Error("missing Map version".into()))?
                     .to_owned();
-                return Ok(json!(app.dispatch(PollHierarchy {
+                let mut page = app.dispatch(PollHierarchy {
                     world,
                     version,
                     since,
-                    subscribe
-                })?));
+                    subscribe,
+                })?;
+                if world == WORLD_MAIN
+                    && let Some(p) = &mut page
+                    && (p.snapshot || !p.removed.is_empty())
+                    && let Some(changes) = &m.changes
+                {
+                    p.deleted = changes.deleted_rows();
+                }
+                return Ok(json!(page));
             }
             MapOperation::Selected { cursor, entity } => {
                 let w = app
@@ -2722,8 +2592,7 @@ pub fn editor_map_command() -> i32 {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_map_reply(ticket: u32, status: u16) -> i32 {
     let bytes = runtime::take_input();
-    let mut legacy = false;
-    let code = map_json(|m, s| {
+    map_json(|m, s| {
         let playing = m.play.as_ref().is_some_and(|p| p.pending(ticket));
         let run = if playing {
             m.play.as_mut().unwrap()
@@ -2749,10 +2618,6 @@ pub fn editor_map_reply(ticket: u32, status: u16) -> i32 {
             }
             return Err(e);
         }
-        if !playing && m.compatibility && run.single_unit_pending() {
-            legacy = true;
-            return Ok(json!({"legacy":true}));
-        }
         if let Some(reply) = run.take_publication() {
             m.changes
                 .as_mut()
@@ -2762,6 +2627,11 @@ pub fn editor_map_reply(ticket: u32, status: u16) -> i32 {
         let ready = run.version(root);
         if starting && ready.is_some() {
             if !playing {
+                projection::restore(&mut s.app, root)?;
+                if let Some(pose) = m.restore_pose.take() {
+                    s.app.set_camera(pose)?;
+                    s.app.camera_cut();
+                }
                 m.changes = Some(EditorChanges::attach(
                     &s.app,
                     WORLD_MAIN,
@@ -2770,18 +2640,18 @@ pub fn editor_map_reply(ticket: u32, status: u16) -> i32 {
                 )?);
                 EDITOR.with(|e| {
                     let ed = e.borrow();
-                    s.app.set_post_process(WORLD_MAIN, ed.project.settings.post_process, ed.post_process_bypass)
+                    s.app.set_post_process(
+                        WORLD_MAIN,
+                        ed.project.settings.post_process,
+                        ed.post_process_bypass,
+                    )
                 })?;
             }
             s.status = 2;
             s.error.clear();
         }
         Ok(json!({"map":root,"version":ready,"play":playing}))
-    });
-    if legacy {
-        MAPS.with(|m| m.borrow_mut().take());
-    }
-    code
+    })
 }
 
 /// The edit tree is fetched only when subscribed. Live Play uses PollHierarchy.
@@ -2794,10 +2664,17 @@ pub fn editor_map_index(map: String, version: String) -> i32 {
             streaming_world(&s.app) == WORLD_MAIN && m.edit.version(uid) == Some(&version),
             "stale edit hierarchy",
         )?;
-        let entry = m.edit.entry(uid).ok_or_else(|| Error("map is not open".into()))?;
+        let entry = m
+            .edit
+            .entry(uid)
+            .ok_or_else(|| Error("map is not open".into()))?;
         let rows = entry.decode_hierarchy(&bytes)?;
-        let cells: BTreeMap<_, _> = entry.manifest.cells.iter()
-            .map(|d| (d.cell_uid, d.cell_id.0)).collect();
+        let cells: BTreeMap<_, _> = entry
+            .manifest
+            .cells
+            .iter()
+            .map(|d| (d.cell_uid, d.cell_id.0))
+            .collect();
         Ok(json!({"map":uid, "version":version, "rows":rows, "cells":cells}))
     })
 }

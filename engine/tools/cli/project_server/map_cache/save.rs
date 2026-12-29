@@ -11,6 +11,9 @@ pub(super) fn merge(
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
     for p in patches {
+        if p.path.len() != 1 {
+            return Err("edit a nested entity through the map that owns it".into());
+        }
         let id = p.id()?;
         if !seen.insert(id) || p.before == p.after {
             return Err(format!("duplicate placement or empty edit {:?}", p.path).into());
@@ -119,7 +122,7 @@ impl ProjectServer {
                     }
                 }
                 for uid in refs {
-                    if state.registry.get(uid).is_none() {
+                    if state.registry.get(uid).is_none() && state.registry.model(uid).is_none() {
                         return Err(format!("missing reference {uid}").into());
                     }
                 }
@@ -143,6 +146,7 @@ impl ProjectServer {
                 &state.manifest,
                 &state.settings,
                 &versions,
+                &state.registry.model_hashes,
                 &state.gameplay_files,
             ) {
                 Ok(r) => r,

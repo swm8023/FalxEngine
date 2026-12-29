@@ -193,7 +193,7 @@ impl ProjectServer {
         }
         let _guard = self.import_lock.lock().unwrap();
         if !request.reuse_index {
-            match Self::load_state(&self.store, !self.read_only) {
+            match self.rescanned_state() {
                 Ok(next) => *self.state.write().unwrap() = next,
                 Err(e) => return HttpResponse::text(422, e.to_string()),
             }
@@ -352,20 +352,25 @@ impl ProjectServer {
         }
         // A Map session starts from settings and a versioned directory. It
         // has no reason to name a dummy asset or request the source scene.
+        let mut requested_model = None;
         let rec = match params.get("uid") {
             None if root => None,
             Some(raw) => {
                 let Ok(uid) = AssetUid::parse(raw) else {
                     return HttpResponse::text(400, "expected an asset UID");
                 };
-                let Some(asset) = state.registry.get(uid) else {
+                if let Some(record) = state.registry.get(uid) {
+                    Some(record)
+                } else if state.registry.model(uid).is_some() {
+                    requested_model = Some(uid);
+                    None
+                } else {
                     return HttpResponse::text(404, format!("unknown asset {uid}"));
-                };
-                Some(asset)
+                }
             }
             None => return HttpResponse::text(400, "expected an asset UID"),
         };
-        match self.document(&state, rec, root) {
+        match self.document_with_model(&state, rec, root, requested_model) {
             Ok(doc) => HttpResponse::json(200, serde_json::to_vec(&doc).unwrap()),
             Err(e) => HttpResponse::text(422, format!("reading project document: {e}")),
         }
@@ -377,8 +382,22 @@ impl ProjectServer {
         rec: Option<&AssetRecord>,
         root: bool,
     ) -> Result<ProjectDocument> {
+        self.document_with_model(state, rec, root, None)
+    }
+
+    fn document_with_model(
+        &self,
+        state: &ProjectState,
+        rec: Option<&AssetRecord>,
+        root: bool,
+        requested_model: Option<AssetUid>,
+    ) -> Result<ProjectDocument> {
         let mut files = BTreeMap::<String, String>::new();
-        let mut refs: BTreeSet<_> = rec.into_iter().map(|r| r.uid).collect();
+        let mut refs: BTreeSet<_> = rec
+            .into_iter()
+            .map(|r| r.uid)
+            .chain(requested_model)
+            .collect();
         let mut registry = AssetRegistry::default();
         if root {
             registry.register_builtins()?;
@@ -446,6 +465,25 @@ impl ProjectServer {
                     _ => {}
                 }
                 files.insert(path.clone(), String::from_utf8(bytes)?);
+            }
+        }
+        // Deliver only descriptors referenced by the requested authoring document.
+        // Bootstrap and cooked-map reads never fetch geometry or expand all models.
+        if rec.is_some() || requested_model.is_some() {
+            let model_ids: Vec<_> = refs
+                .iter()
+                .copied()
+                .filter(|&id| state.registry.model(id).is_some())
+                .collect();
+            for uid in model_ids {
+                let model = &state.registry.models[&uid];
+                let path = falx_build::mesh_source::model_path(uid);
+                let bytes = self.store.read_file(&path)?;
+                if state.registry.model_hashes.get(&uid) != Some(&hex_encode(&sha256(&bytes))) {
+                    return Err(format!("{path}: refresh project after model change").into());
+                }
+                files.insert(path, String::from_utf8(bytes)?);
+                refs.extend(falx_build::mesh_source::references(model));
             }
         }
         // Binding resolution in the editor only needs typed declarations.

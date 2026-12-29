@@ -149,6 +149,8 @@ cargo test --release --locked --workspace --test city_roam -- --ignored --exact 
 cargo test --release --locked --workspace --test city_roam -- --ignored --exact city_hlod_install --nocapture --test-threads=1
 ```
 
+[场景版本 2 验收](../../plans/2026-12-28-ecs-world-streaming-v2/source-acceptance.md)把文件体积、安装时间、漫游路线和堆分配分开统计。`city_hlod_heap` 在独立进程内运行真实地图，通过分配器记录活跃堆、总分配和峰值。内联组件、容量预留、共享定义和外部资源分别报告，各列可能重叠。可用同一路线的 `city_hlod_files_gpu` 核对 Vulkan 像素和绘制覆盖。
+
 `city_hlod_install` 取瞬移产生的同一批文件装入空 AssetStore，计时只覆盖安装和计数。它可以定位整帧慢在文件安装还是 ECS 挂载。用 `FALX_CITY_TRACE=1` 按帧对齐安装、准备、结构提交、释放和绑定，保留单文件超预算次数。对同一配置重复计时，分别取各次运行的指标，复测时避开其他编译任务。
 
 用 [`memory::city_hlod_ecs_memory`](../../../engine/runtime/tests/city_roam/memory.rs) 在独立进程跑同一条纯 ECS 路线。驻点的 `inline` 是活跃实体组件按布局计算的内联字节数，`dense_reserved` 按表容量计，`live` 和 `peak` 是整个进程从测试开始跟踪的 Rust 堆请求量，包含虚拟文件、资产和校验数据。各项有重叠。分阶段的 `bytes_per_frame` 只统计帧计时区间内的分配请求，回收不会抵消该值。分配计数会改变耗时，比较帧时间时单独跑 `city_hlod_ecs`。

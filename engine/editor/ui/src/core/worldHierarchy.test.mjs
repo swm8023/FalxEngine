@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { WorldHierarchy, focusPose } from "./worldHierarchy.ts";
-import { requestMap } from "./mapClient.ts";
+import { MapClient, requestMap } from "./mapClient.ts";
 
 test("Map reads, Cook and saves bypass cache, and writes never auto-replay", async t => {
   const signal = new AbortController().signal;
@@ -18,6 +18,81 @@ test("Map reads, Cook and saves bypass cache, and writes never auto-replay", asy
   }
   await assert.rejects(requestMap({method:"PUT",path:"/api/project/map",body:{}},signal,assert.fail),/503/);
   assert.deepEqual(calls,["GET","POST","PUT"]);
+});
+
+test("single Cell opens a Map, saves sparse edits and requests a Play cook", async t => {
+  const calls = [];
+  const queue = [];
+  let input, output, ready = false, dirty = false, play = false, revision = "a";
+  const engine = {
+    attached:true, assetStream:{sync(){}}, decoder:new TextDecoder(),
+    input(data) { input = typeof data === "string" ? JSON.parse(data) : data; },
+    output() { return new TextEncoder().encode(JSON.stringify(output)); },
+    call(name) {
+      if (name === "editor_map_open") {
+        assert.equal(input.editor_startup_scene,"scene");
+        queue.push({ticket:1,method:"POST",path:"/api/project/map",body:{purpose:"edit"}});
+      } else if (name === "editor_map_reply") {
+        ready = true;
+        play = input[0] === 2;
+      } else if (name === "editor_play_stop") play=false;
+      else if (name === "editor_map_command") {
+        switch (input.op) {
+          case "status":
+            if (!ready) throw Error("no Map session");
+            output = {dirty,revision,map:"scene",play}; break;
+          case "next": output = queue.shift() ?? null; break;
+          case "rebase": revision=input.revision; break;
+          case "save": output = {ticket:11,method:"PUT",path:"/api/project/map",body:{revision}}; break;
+          case "saved": revision=input.reply.revision; dirty=false; output={}; break;
+          default: assert.fail(input.op);
+        }
+      } else assert.equal(name,"editor_pending_scene_deps");
+    },
+  };
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url,"/api/project/map");
+    const body = JSON.parse(options.body);
+    calls.push(body.purpose ?? options.method);
+    if (options.method === "PUT") {
+      assert.equal(body.revision, "b");
+      return Response.json({revision:"c"});
+    }
+    return new Response(new Uint8Array([body.purpose === "play" ? 2 : 1]));
+  });
+  const maps = new MapClient(engine,{project_id:"p",revision,editor_startup_scene:"scene"},assert.fail);
+  t.after(() => maps.dispose());
+  await maps.open();
+  dirty = true;
+  await assert.rejects(maps.open("next", false), /先保存/);
+  maps.rebase("b");
+  await maps.save();
+  assert.equal(maps.status().revision,"c");
+  queue.push({ticket:2,method:"POST",path:"/api/project/map",body:{purpose:"play"}});
+  await maps.startPlay(new AbortController().signal);
+  assert.equal(maps.status().play,true);
+  maps.stopPlay();
+  assert.deepEqual(calls,["edit","PUT","play"]);
+});
+
+test("selected component projection ignores the nested instance and stale source order", () => {
+  const maps = new MapClient({}, {entry_scene:"main"},assert.fail);
+  const h = maps.tree;
+  h.subscribe(1);
+  const item = {...row("live",[3]), name:"changed", order:30, source_parent:null};
+  h.apply(page(1,1,[item,{...row("sibling",[8]),order:10},row("nested",[3,5])],true));
+  h.index("a",[{id:3,order:1,name:"old",parent:8}]);
+  h.select("3");
+  const components = {"falx.mesh_renderer":{mesh:"model",material_overrides:[]}};
+  const current = {row:item,components,transform:{translation:[0,0,0],rotation:[0,0,0],scale:[1,1,1]}};
+  maps.selected = current;
+  assert.equal(maps.selectedEntity.mesh_renderer.mesh, "model");
+  assert.equal(maps.selectedEntity.name, "changed");
+  assert.deepEqual(h.window(0,2).map(r=>r.node.key),["8","3"]);
+  h.select("3/5");
+  assert.equal(maps.selectedEntity,undefined);
+  maps.selected = {...current,row:row("nested",[3,5])};
+  assert.equal(maps.selectedEntity,undefined);
 });
 
 test("collapse, search and reparent update the visible window", () => {
@@ -85,6 +160,19 @@ test("cold selection survives remount and stop, focus uses the index only", () =
   h.subscribe(1);
   h.apply(page(1, 4, [row("returned",[12])], true));
   assert.equal(h.selected.live.entity, "returned");
+});
+
+test("deletion hides the cold index row until undo restores it", () => {
+  const h = new WorldHierarchy();
+  h.subscribe(1);
+  h.apply(page(1,1,[row("live",[9])],true));
+  h.apply({...page(1,2,[],false,["live"]),deleted:[9]});
+  h.index("a",[{id:9,parent:null,name:"cold",order:2}]);
+  assert.equal(h.get("9"),undefined);
+  h.apply(page(1,3,[row("restored",[9])]));
+  assert.equal(h.get("9").name,"restored");
+  h.apply(page(1,4,[],false,["restored"]));
+  assert.equal(h.get("9").name,"cold");
 });
 
 test("100k rows, one rename, bounded visible slice", () => {

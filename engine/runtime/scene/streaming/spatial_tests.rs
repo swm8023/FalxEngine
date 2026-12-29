@@ -263,6 +263,55 @@ fn stationary_scope_changes_revisit_ranges_layers_and_pins() {
 }
 
 #[test]
+fn saved_directory_can_reassign_layers_and_rebuild_hlod_without_reopening() {
+    use crate::fileloader::world_format::{GroupDesc, LodMetric};
+    let (mut w, store, mut lifecycle) = fixture();
+    let mut next = (*w.streaming_state().unwrap().manifest).clone();
+    w.streaming_state_mut()
+        .unwrap()
+        .set_data_layer("shops", false);
+    next.data_layers[0].id = 12;
+    next.data_layers.push(DataLayerDef {
+        name: "night".into(),
+        id: 7,
+        default_active: true,
+    });
+    next.groups.push(GroupDesc {
+        group_id: 9,
+        parent_group_id: None,
+        center: [0.; 3],
+        radius: 1.,
+        metric: LodMetric::Distance,
+        enter_threshold: 5.,
+        exit_threshold: 8.,
+        total_children: 2,
+        proxy_cell: Some(CellId(333)),
+        data_layers: vec![12],
+    });
+    let entity = w.ecs.spawn(DataLayerMembership { layer_ids: vec![7] }).id();
+    w.publish_edit_directory(Arc::new(next.clone())).unwrap();
+    assert!(w.streaming_state().unwrap().manifest.groups.is_empty());
+    step_world_streaming(&mut w, &store, &mut lifecycle);
+    let state = w.streaming_state().unwrap();
+    assert!(!state.is_data_layer_active("shops") && state.is_data_layer_active("night"));
+    assert_eq!(
+        w.ecs.get::<DataLayerMembership>(entity).unwrap().layer_ids,
+        [12]
+    );
+    assert!(
+        !w.group_residency_mut()
+            .unwrap()
+            .get(9)
+            .unwrap()
+            .data_layer_active
+    );
+    next.groups.clear();
+    w.publish_edit_directory(Arc::new(next)).unwrap();
+    step_world_streaming(&mut w, &store, &mut lifecycle);
+    assert!(w.group_residency_mut().unwrap().get(9).is_none());
+}
+
+#[test]
 fn proxy_requests_survive_idle_frames_without_full_cell_traversal() {
     use crate::ecs::DetectChanges;
     use crate::fileloader::world_format::{GroupDesc, LodMetric};
@@ -353,7 +402,7 @@ fn level_range_index_updates_bounds_and_stops_testing_stationary_sources() {
                         data_layers: vec![],
                     },
                     LodSpec {
-                        lod_range: 32.,
+                        lod_range: Some(32.),
                         bounds_override: Some(([index as f32 * 128., 500., 0.], 0.)),
                         ..Default::default()
                     },

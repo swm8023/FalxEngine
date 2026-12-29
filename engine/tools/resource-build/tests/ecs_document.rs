@@ -2,7 +2,7 @@ use falx_build::project::{SceneToml, UiLayoutToml};
 
 const SCENE: &str = r#"
 format="falx.ecs"
-version=1
+version=2
 kind="scene"
 name="Office"
 uid="e8784d57-17c9-5250-b7a8-fceb614b8e20"
@@ -32,6 +32,7 @@ fn scene_and_ui_roundtrip() {
     assert_eq!(loaded.to_cooked().unwrap().entities.len(), 1);
     let ui = SCENE
         .replace("scene", "ui")
+        .replace("version=2", "version=1")
         .replace("falx.transform", "falx.layout");
     let layout = UiLayoutToml::parse("test.ui.toml", ui.as_bytes()).unwrap();
     let saved = layout.to_toml_bytes().unwrap();
@@ -46,11 +47,18 @@ fn scene_and_ui_roundtrip() {
 }
 #[test]
 fn reject_obsolete_and_invalid() {
+    let mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49";
     for raw in [
         SCENE.replace("format=\"falx.ecs\"", ""),
         SCENE.replace("order=0,parent=7", "order=0,parent=8"),
         SCENE.replace("falx.transform", "falx.unknown"),
         SCENE.replace("version=1", "version=7"),
+        SCENE.replace("version=2", "version=1"),
+        SCENE.replace("falx.transform", "falx.level_ref"),
+        format!("{SCENE}\n\"falx.mesh_renderer\"={{ mesh=\"{mesh}\", materials=[] }}"),
+        format!("{SCENE}\n\"falx.mesh_renderer\"={{ mesh=\"{mesh}\", lod_meshes=[] }}"),
+        format!("{SCENE}\n\"falx.lod\"={{ levels=[{{ threshold=10.0, mesh=\"{mesh}\" }}] }}"),
+        format!("{SCENE}\n\"falx.lod\"={{ levels=[{{ threshold=10.0, materials=[] }}] }}"),
     ] {
         assert!(SceneToml::parse("bad", raw.as_bytes()).is_err());
     }
@@ -107,14 +115,17 @@ fn shipped_assets_load_and_cook() {
     }
 }
 #[test]
-fn preserve_sparse_material_slots_and_refuse_unknown_nested_ui_fields() {
+fn preserve_named_shared_and_lod_material_overrides() {
     use falx_runtime::{fileloader::uid::AssetUid, scene::components::MeshRendererSpec};
     let mut doc = SceneToml::parse("mesh.scene.toml", SCENE.as_bytes()).unwrap();
     let mesh = AssetUid::deterministic("test", "mesh");
     let mat = AssetUid::deterministic("test", "mat");
     let mut renderer: MeshRendererSpec =
         serde_json::from_value(serde_json::json!({"mesh":mesh})).unwrap();
-    renderer.materials = vec![None, Some(mat), None];
+    let detail = AssetUid::deterministic("test", "detail");
+    renderer.set_material("paint", None, Some(mat));
+    renderer.set_material("paint", Some(1), Some(detail));
+    let expected = renderer.material_overrides.clone();
     doc.entities[0].put(renderer);
     let bytes = doc.to_toml_bytes().unwrap();
     let again = SceneToml::parse("mesh.scene.toml", &bytes).unwrap();
@@ -122,12 +133,19 @@ fn preserve_sparse_material_slots_and_refuse_unknown_nested_ui_fields() {
         again.entities[0]
             .require::<MeshRendererSpec>()
             .unwrap()
-            .materials,
-        [None, Some(mat), None]
+            .material_overrides,
+        expected
     );
     assert_eq!(bytes, again.to_toml_bytes().unwrap());
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(!text.contains("materials =") && !text.contains("lod_meshes"));
+}
+
+#[test]
+fn refuse_unknown_nested_ui_fields() {
     let invalid = SCENE
         .replace("scene", "ui")
+        .replace("version=2", "version=1")
         .replace("falx.transform", "falx.layout")
         .replace(
             "\"falx.layout\"={version=1}",
@@ -183,6 +201,7 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
     // 2. UiLayoutToml: compact single-line components + pruned UiStyleDef
     let ui_src = SCENE
         .replace("scene", "ui")
+        .replace("version=2", "version=1")
         .replace("falx.transform", "falx.layout");
     let ui = UiLayoutToml::parse("test.ui.toml", ui_src.as_bytes()).unwrap();
     let ui_bytes = ui.to_toml_bytes().unwrap();
@@ -338,9 +357,11 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
 fn tracked_examples_match_compact_toml_and_preserve_cooked_semantics() {
     use falx_build::{
         material_v2::MaterialTomlV2,
+        mesh_source::{encode_model, model_path, parse_model},
         meta::{AssetMeta, CookPlatform},
         project::{ProjectManifest, RenderSettings},
     };
+    use falx_runtime::scene::components::MeshRendererSpec;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../");
     let tracked = [
         "examples/college-office/assets/ui/roam.ui.toml",
@@ -420,6 +441,7 @@ fn tracked_examples_match_compact_toml_and_preserve_cooked_semantics() {
         "examples/world-streaming-demo/settings/render.toml",
     ];
 
+    let mut models = std::collections::BTreeMap::new();
     for rel in tracked {
         let full = root.join(rel);
         let raw = std::fs::read(&full).unwrap_or_else(|e| panic!("read {rel}: {e}"));
@@ -430,6 +452,24 @@ fn tracked_examples_match_compact_toml_and_preserve_cooked_semantics() {
 
         let compact = if rel.ends_with(".scene.toml") {
             let parsed = SceneToml::parse(rel, &raw).unwrap();
+            let project = root.join(rel.split_once("/assets/").unwrap().0);
+            for row in &parsed.entities {
+                let Some(renderer) = row.read::<MeshRendererSpec>().unwrap() else {
+                    continue;
+                };
+                let path = model_path(renderer.mesh);
+                let full = project.join(&path);
+                let model = models.entry(full.clone()).or_insert_with(|| {
+                    let raw = std::fs::read_to_string(&full)
+                        .unwrap_or_else(|e| panic!("read {}: {e}", full.display()));
+                    let model = parse_model(&path, raw.as_bytes()).unwrap();
+                    let encoded = encode_model(&model).unwrap();
+                    assert_eq!(raw.replace("\r\n", "\n").as_bytes(), encoded, "{path}");
+                    assert_eq!(parse_model(&path, &encoded).unwrap(), model);
+                    model
+                });
+                model.validate_renderer(rel, row.id, &renderer).unwrap();
+            }
             let cooked_before = parsed.to_cooked().unwrap();
             let out = parsed.to_toml_bytes().unwrap();
             let reparsed = SceneToml::parse(rel, &out).unwrap();

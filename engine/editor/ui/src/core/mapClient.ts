@@ -1,10 +1,12 @@
 import type { BootstrapResponse, RuntimeHandle } from "./projectStorage";
 import { WorldHierarchy, focusPose, type Page, type IndexRow, type LiveRow } from "./worldHierarchy.ts";
-import type { MeshProjection } from "./types";
+import type { ComponentValue, MeshProjection, SceneEntity } from "./types";
 
 type Vector = [number, number, number];
 export interface Selected {
   row: LiveRow;
+  source_map?: string;
+  components?: Record<string, ComponentValue>;
   transform?: { translation: Vector; rotation: Vector; scale: Vector };
   visible: boolean | null;
   mesh_renderer: MeshProjection | null;
@@ -59,15 +61,31 @@ export class MapClient {
   private listeners = new Set<() => void>();
   private revision = 0;
   private inspector = 0;
+  private tools = 0;
+  private focusKey = "";
   private hierarchy = 0;
   private projection = "";
   private lastSample = 0;
   private playing = false;
   private info: BootstrapResponse;
   private failed: Ticket[] = [];
-  legacy = false;
   error = "";
   selected?: Selected;
+  /** Project only the inspected entity, never the whole map or a second scene. */
+  get selectedEntity(): SceneEntity | undefined {
+    const selected = this.selected;
+    const { row, transform, components } = selected ?? {};
+    if (!row || !components || !transform || row.path?.length !== 1 ||
+        this.tree.selected?.live?.entity !== row.entity) return undefined;
+    const component = <K extends keyof SceneEntity>(key: K) =>
+      (components["falx." + key] ?? null) as SceneEntity[K];
+    return {
+      id: row.path[0], name: row.name, order: row.order, parent: Number(components["falx.hierarchy"]?.parent) || null,
+      position: transform.translation, rotation: transform.rotation, scale: transform.scale, visible: row.visible !== false,
+      mesh_renderer: component("mesh_renderer"), light: component("light"), camera: component("camera"),
+      environment: component("environment"), animator: component("animator"), components,
+    };
+  }
   cells: Record<string,number> = {};
   readonly pins = new Set<string>();
   map: string;
@@ -100,17 +118,25 @@ export class MapClient {
   }
   status() { return this.command<Status>("status"); }
 
+  rebase(revision: string) {
+    if (this.status().revision !== revision) this.command("rebase", { revision });
+    this.info.revision = revision;
+  }
+
+  private attachedSession() {
+    try { return this.status(); }
+    catch (error) {
+      // A native host may have a live graphics surface but no mounted document.
+      if (String(error).includes("no Map session")) return undefined;
+      throw error;
+    }
+  }
+
   async open(uid = this.map, initial = true, data = this.info) {
     if (this.busy || this.playing) throw new Error("请先结束当前地图操作");
-    if (initial && this.engine.attached) {
-      let state: Status;
-      try { state = this.status(); }
-      catch (error) {
-        // A WebView reload can also reattach to an existing source editor.
-        if (!String(error).includes("no Map session")) throw error;
-        this.legacy = true;
-        return;
-      }
+    if (!initial && this.status().dirty) throw new Error("切换关卡前请先保存或撤销当前地图修改");
+    const state = initial && this.engine.attached ? this.attachedSession() : undefined;
+    if (state) {
       this.map = state.map;
       this.playing = state.play;
     } else {
@@ -120,16 +146,16 @@ export class MapClient {
       this.engine.input(JSON.stringify({
         project_id: this.info.project_id, revision: this.info.revision,
         editor_startup_scene: uid, read_only: this.info.read_only,
-        compatibility: initial && new URLSearchParams(location.search).get("map") !== "1",
         settings: initial || settingsChanged ? { files, registry, behavior_schemas } : undefined,
       }));
       this.engine.call("editor_map_open");
       this.map = uid;
       this.pins.clear();
-      this.tree.select("");
+      this.tree.select("", 1);
+      this.tree.select("", 4);
+      this.focusKey = "";
       this.resetTransport();
       await this.drain(this.transport.signal);
-      if (this.legacy) return;
       this.status();
       this.engine.call("editor_pending_scene_deps");
       this.engine.assetStream.sync?.(initial, []);
@@ -154,7 +180,6 @@ export class MapClient {
     signal.throwIfAborted();
     this.engine.input(bytes);
     this.engine.call("editor_map_reply", ticket.ticket, 200);
-    this.legacy = !!this.read<{ legacy?: boolean }>().legacy;
   }
   private async drain(signal: AbortSignal) {
     this.busy = true;
@@ -164,7 +189,6 @@ export class MapClient {
         const ticket = this.command<Ticket | null>("next");
         if (!ticket) break;
         await this.deliver(ticket, signal);
-        if (this.legacy) return;
       }
     } finally { this.busy = false; }
   }
@@ -234,9 +258,9 @@ export class MapClient {
       if (!written && !signal.aborted && e instanceof HttpError && e.status < 500)
         this.command("rejected", { ticket: ticket.ticket });
       throw e;
-    } finally { this.busy = false; }
+    } finally { this.busy = false; this.refresh(); }
   }
-  watch(kind: "hierarchy" | "inspector") {
+  watch(kind: "hierarchy" | "inspector" | "tools") {
     this[kind]++;
     this.subscribe();
     return () => {
@@ -257,8 +281,9 @@ export class MapClient {
     this.selected = undefined;
     this.projection = "";
   }
+  private get needsSelection() { return this.inspector > 0 || this.tools > 0 && !this.playing; }
   private subscribe() {
-    if (!this.hierarchy && !(this.inspector && this.tree.hasSelection(this.playing ? 4 : 1))) {
+    if (!this.hierarchy && !(this.needsSelection && this.tree.hasSelection(this.playing ? 4 : 1))) {
       this.disconnect();
       return;
     }
@@ -280,6 +305,11 @@ export class MapClient {
       const data = this.read<{ rows: IndexRow[]; cells: Record<string, number> }>();
       this.cells = data.cells;
       this.tree.index(spec.version, data.rows);
+      if (this.focusKey) {
+        const target = this.focusKey;
+        this.focusKey = "";
+        if (this.tree.selected?.key === target) this.focus(target);
+      }
       this.notify();
     } catch (error) { if (!signal.aborted) this.fail(error); }
     finally { if (!signal.aborted) this.loadingIndex = false; }
@@ -292,10 +322,10 @@ export class MapClient {
     if (!this.subscription || this.busy) return;
     const page = this.command<Page>("hierarchy", { subscribe:true, since:this.tree.cursor });
     let changed = this.tree.apply(page);
-    if (this.hierarchy && !this.playing && !this.tree.indexed && !this.loadingIndex && !this.error && this.tree.cursor)
+    if ((this.hierarchy || this.focusKey) && !this.playing && !this.tree.indexed && !this.loadingIndex && !this.error && this.tree.cursor)
       void this.index(this.subscription.signal);
     const entity = this.tree.selected?.live?.entity;
-    if (this.inspector && entity && this.tree.cursor) {
+    if (this.needsSelection && entity && this.tree.cursor) {
       const now = performance.now();
       if (changed || !this.lastSample || now - this.lastSample > 200) {
         this.lastSample = now;
@@ -316,9 +346,18 @@ export class MapClient {
     if (changed) this.notify();
   }
   select(key: string) {
+    this.focusKey = "";
     this.tree.select(key, this.playing ? 4 : 1);
+    this.lastSample = 0;
     this.subscribe();
     this.notify();
+  }
+  focusAfterOpen(key: string) {
+    if (this.tree.indexed) this.focus(key);
+    else {
+      this.focusKey = key;
+      this.refresh();
+    }
   }
   focus(key: string) {
     if (this.playing) return;

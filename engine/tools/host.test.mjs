@@ -1,13 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFile, readdir } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { HttpFileSystem } from "../launchers/web/host/file-system.js";
 import { bindGameplayInput, prepareRenderPipeline, viewportSize } from "../launchers/web/host/engine.js";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { validateWebCompression } from "./zip-test-utils.mjs";
+import { startTestEditor } from "./test-cli.mjs";
 
 test("asset downloads retry transient responses and truncated bodies but never 404 or cancellation", async t => {
   const attempts = new Map();
@@ -234,205 +235,96 @@ test("HTTP readAll, ranges, bounded fallback, versions, read-only and conditiona
   } finally { await host.close(); }
 });
 
-test("editor Wasm bindings support zero-raw-image bootstrap, async cooked streaming, and .meta default/override serialization", async () => {
+test("editor Wasm mounts Maps on demand, streams cooked assets and serializes texture metadata", async t => {
   const exports = await import(pathToFileURL(resolve("dist/editor/editor-runtime.js")));
   const wasm = await exports.default({ module_or_path: await readFile("dist/editor/editor-runtime_bg.wasm") });
+  const zstd = await import(pathToFileURL(resolve("dist/editor/zstd-decoder.js")));
+  await zstd.default({ module_or_path: await readFile("dist/editor/zstd-decoder_bg.wasm") });
   const input = data => {
     const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
     const pointer = exports.engine_input(bytes.length);
     new Uint8Array(wasm.memory.buffer, pointer, bytes.length).set(bytes);
   };
   const output = () => new Uint8Array(wasm.memory.buffer, exports.engine_output_ptr(), exports.engine_output_len()).slice();
-  const textOut = () => new TextDecoder().decode(output());
-  const state = () => { exports.editor_state(); return JSON.parse(textOut()); };
+  const result = () => JSON.parse(new TextDecoder().decode(output()));
   const error = () => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, exports.engine_error_ptr(), exports.engine_error_len()));
-  // Run the real ECS frame and editor reader without a GPU. Leave remote reads
-  // outstanding so the test can distinguish first demand from repeated polling.
-  input(await readFile("dist/editor/shaders.fshader"));
-  assert.equal(exports.editor_load_shaders(), 0, error());
-  const stream = new exports.WebEditorStream();
-  const pump = () => {
-    const reads = [];
-    for (let i = 0; i < 4; i++) {
-      assert.equal(exports.engine_tick(640, 480), 0, error());
-      const dispatch = stream.pump_play_scene();
-      if (dispatch) {
-        const { reads: batch, progress } = JSON.parse(dispatch);
-        assert.ok(!progress.warning, progress.warning);
-        reads.push(...batch.map(([, [uid]]) => uid));
-      }
-    }
-    return reads;
+  const call = (fn, ...args) => assert.equal(exports[fn](...args), 0, fn + ": " + error());
+  const command = (op, data = {}) => {
+    input(JSON.stringify({ op, ...data }));
+    call("editor_map_command");
+    return result();
   };
-  const streaming = () => {
-    assert.equal(exports.editor_streaming_snapshot(), 0, error());
-    return JSON.parse(textOut());
+  const hierarchy = () => command("hierarchy", { subscribe: true, since: null });
+  const selected = id => {
+    const { rows, cursor } = hierarchy();
+    const row = rows.find(r => r.path?.length === 1 && r.path[0] === id);
+    assert.ok(row, "missing entity " + id);
+    return command("selected", { cursor, entity: row.entity });
   };
-  const open = (project) => {
-    input(JSON.stringify(project));
-    assert.equal(exports.editor_open_bootstrap(), 0, error());
-    assert.deepEqual(JSON.parse(textOut()), [], "mounting the source file cannot enqueue its dependencies");
-    assert.deepEqual(JSON.parse(stream.sync(true, [])).reads, []);
-  };
-
-  // Legacy raw-texture / manifest / ZIP Wasm entrypoints must be completely absent.
-  for (const removed of [
-    "editor_new",
-    "editor_open_zip",
-    "editor_manifest_json",
-    "editor_texture_source",
-    "editor_cook_web_texture",
-  ]) {
-    assert.equal(exports[removed], undefined, `legacy Wasm export ${removed} must be removed`);
+  for (const removed of ["editor_new", "editor_open_zip", "editor_manifest_json", "editor_texture_source",
+    "editor_cook_web_texture", "editor_open_bootstrap", "editor_switch_scene"]) {
+    assert.equal(exports[removed], undefined, "unexpected legacy Wasm export " + removed);
   }
 
+  // Keep the source files on the project service. The Wasm client receives
+  // settings, a Map entry, then the individual Cells it actually requests.
   const sceneUid = "11111111-1111-4111-8111-111111111111";
   const matUid = "22222222-2222-4222-8222-222222222222";
-  const texUid = "33333333-3333-4333-8333-333333333333";
+  const texUid = "923034cc-b7ae-5d89-856b-d0e809f878ee";
   const cubeUid = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49";
-  const litUid = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568";
+  const next = "44444444-4444-4444-8444-444444444444";
+  const mesh = "43283304-2681-5fde-a99b-582ff2877446";
+  const script = "66666666-6666-4666-8666-666666666666";
+  const verification = resolve("build/verification");
+  await mkdir(verification, { recursive: true });
+  const project = await mkdtemp(resolve(verification, "host-map-"));
+  let server;
+  t.after(async () => {
+    if (server?.process.exitCode === null) {
+      const exited = once(server.process, "exit");
+      server.process.kill();
+      await exited;
+    }
+    await rm(project, { recursive: true, force: true, maxRetries: 5 });
+  });
+  await cp("examples/small-scene/assets", resolve(project, "assets"), { recursive: true });
+  await mkdir(resolve(project, "gameplay"));
+  const write = (path, text) => writeFile(resolve(project, path), text);
+  await write("project.toml", `name = "Bootstrap 中文"
+engine_version = "0.2"
+entry_scene = "${sceneUid}"
+`);
+  await write("gameplay/gate.rs.meta", `uid = "${script}"\nimporter_version = 2\nkind = "behavior"\n`);
+  await write("gameplay/gate.rs", "// @property target asset\n");
+  await write("assets/materials/brick.material.toml", `schema_version = 2
+uid = "${matUid}"
+shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
-  // Lightweight bootstrap payload: zero raw PNG/GLB bytes in memory.
-  const bootstrap = {
-    registry: {
-      records: {
-        [sceneUid]: {
-          uid: sceneUid,
-          package_path: "/assets/scenes/main",
-          kind: "Scene",
-          source_file: "assets/scenes/main.scene.toml",
-          meta_file: null,
-          sub_name: null,
-          sub_index: null,
-          source_hash: "aaaaaaaaaaaaaaaa",
-          is_builtin: false,
-        },
-        [matUid]: {
-          uid: matUid,
-          package_path: "/assets/materials/brick",
-          kind: "Material",
-          source_file: "assets/materials/brick.material.toml",
-          meta_file: null,
-          sub_name: null,
-          sub_index: null,
-          source_hash: "bbbbbbbbbbbbbbbb",
-          is_builtin: false,
-        },
-        [texUid]: {
-          uid: texUid,
-          package_path: "/assets/textures/albedo",
-          kind: "Texture",
-          source_file: "assets/textures/albedo.png",
-          meta_file: "assets/textures/albedo.png.meta",
-          sub_name: null,
-          sub_index: null,
-          source_hash: "cccccccccccccccc",
-          is_builtin: false,
-        },
-      },
-      path_to_uid: {
-        "/assets/scenes/main": sceneUid,
-        "/assets/materials/brick": matUid,
-        "/assets/textures/albedo": texUid,
-      },
-    },
-    files: {
-      "project.toml": `name = "Bootstrap 中文"\nengine_version = "0.2"\nentry_scene = "${sceneUid}"\n`,
-      "settings/render.toml": "shadow_map_size = 1024\nmax_lights = 16\ndefault_exposure = 1.0\n",
-      "assets/textures/albedo.png.meta": `uid = "${texUid}"\nimporter_version = 1\nkind = "texture"\n\n[texture]\ncolor_space = "srgb"\ngenerate_mips = true\nmax_size = 2048\n`,
-      "assets/materials/brick.material.toml": `schema_version = 2\nuid = "${matUid}"\nshader = "${litUid}"\n\n[params.base_color]\ntype = "vec4"\nvalue = [1.0, 1.0, 1.0, 1.0]\n\n[params.metallic]\ntype = "f32"\nvalue = 0.1\n\n[params.roughness]\ntype = "f32"\nvalue = 0.5\n\n[textures]\nbase_color_map = "${texUid}"\n\n[keywords]\nUSE_BASE_COLOR_MAP = true\n`,
-      "assets/scenes/main.scene.toml": `format = "falx.ecs"
-version = 1
+[keywords]
+USE_BASE_COLOR_MAP = true
+
+[textures]
+base_color_map = "${texUid}"
+`);
+  const scene = (id, name, count) => `format = "falx.ecs"
+version = 2
 kind = "scene"
-uid = "${sceneUid}"
-name = "Main"
-next_id = 2
+uid = "${id}"
+name = "${name}"
+next_id = ${count + 1}
+
 [[entities]]
 id = 1
 [entities.components]
-"falx.name" = { version = 1, value = "Cube" }
-"falx.hierarchy" = { version = 1, order = 0 }
-"falx.transform" = { version = 1, translation = [0.0, 0.5, 0.0] }
-"falx.mesh_renderer" = { version = 1, mesh = "${cubeUid}", materials = ["${matUid}"] }
-`,
-    },
-  };
+"falx.name" = { value = "${name}" }
+"falx.hierarchy" = {}
+"falx.transform" = { translation = [0.0, 0.5, 0.0] }
+`;
+  await write("assets/scenes/next.scene.toml", scene(next, "Next", 1) +
+    `"falx.mesh_renderer" = { mesh = "${mesh}" }\n`);
+  await write("assets/scenes/main.scene.toml", scene(sceneUid, "Cube", 2) + `"falx.mesh_renderer" = { mesh = "${cubeUid}", material_overrides = [{ slot = "main", material = "${matUid}" }] }
+"falx.behaviors" = { bindings = [{ key = 1, behavior = "${script}", overrides = { target = { asset = "${next}" } } }] }
 
-  open(bootstrap);
-  assert.deepEqual(pump(), [texUid], "the visible Cube's resolved material requests its texture once");
-  assert.equal(state().dirty, false);
-  assert.equal(state().name, "Bootstrap 中文");
-
-  // Add entity, undo, redo, transform validation
-  const initialCount = state().scene.entities.length;
-  assert.equal(exports.editor_add_entity("cube", 0, ""), 0);
-  assert.equal(state().scene.entities.length, initialCount + 1);
-  assert.equal(exports.editor_undo(), 0);
-  assert.equal(state().dirty, false);
-  assert.equal(exports.editor_redo(), 0);
-  const addedId = state().scene.entities.at(-1).id;
-  assert.equal(exports.editor_transform(addedId, 2, 0.5, 0, 0, 0, 0, 1, 1, 1), 0);
-  assert.equal(state().scene.entities.find(e => e.id === addedId).position[0], 2);
-  const before = state();
-  assert.equal(exports.editor_transform(addedId, 0, 0, 0, 0, 0, 0, 0, 1, 1), -1);
-  assert.deepEqual(state(), before);
-
-  // Creating a native material preserves external registry entries without rescanning raw binaries.
-  assert.equal(exports.editor_create_material("assets/materials", "extra"), 0);
-  const extraMatUid = textOut();
-  assert.ok(state().assets.some(a => a.uid === texUid), "external texture record must stay intact");
-  assert.ok(state().assets.some(a => a.uid === extraMatUid));
-
-  // Prepare texture .meta write: explicit override vs empty platforms (reset to default)
-  input(JSON.stringify({
-    texture_type: "color",
-    color_space: "srgb",
-    generate_mips: true,
-    max_size: 2048,
-    platforms: { web: { format: "rgba8_unorm_srgb" } },
-  }));
-  assert.equal(exports.editor_prepare_texture_meta_write(texUid), 0);
-  const overrideWrite = JSON.parse(textOut());
-  assert.equal(overrideWrite.path, "assets/textures/albedo.png.meta");
-  assert.match(overrideWrite.content, /rgba8_unorm_srgb/);
-
-  input(JSON.stringify({
-    texture_type: "color",
-    platforms: {},
-  }));
-  assert.equal(exports.editor_prepare_texture_meta_write(texUid), 0);
-  const defaultWrite = JSON.parse(textOut());
-  assert.doesNotMatch(defaultWrite.content, /\[texture\.platforms/);
-
-  // A scene referenced by a script remains selectable, but its mesh belongs to that scene.
-  const next = "44444444-4444-4444-8444-444444444444";
-  const mesh = "55555555-5555-4555-8555-555555555555";
-  const script = "66666666-6666-4666-8666-666666666666";
-  for (const [uid, kind, path, ext] of [
-    [next, "Scene", "assets/scenes/next", ".scene.toml"],
-    [mesh, "Mesh", "assets/models/next", ".glb"],
-    [script, "Behavior", "gameplay/gate", ".rs"],
-  ]) {
-    bootstrap.registry.records[uid] = {
-      ...bootstrap.registry.records[sceneUid], uid, kind, package_path: "/" + path, source_file: path + ext,
-    };
-    bootstrap.registry.path_to_uid["/" + path] = uid;
-  }
-  const scenePath = "assets/scenes/main.scene.toml";
-  bootstrap.registry.records[script].meta_file = "gameplay/gate.rs.meta";
-  bootstrap.files["gameplay/gate.rs.meta"] = `uid = "${script}"\nimporter_version = 2\nkind = "behavior"\n`;
-  bootstrap.files["gameplay/gate.rs"] = "// @property target asset\n";
-  bootstrap.files["assets/scenes/next.scene.toml"] = bootstrap.files[scenePath]
-    .replace(sceneUid, next).replace(cubeUid, mesh).replace("Main", "Next");
-  bootstrap.files[scenePath] += `"falx.behaviors" = { bindings = [{ key = 1, behavior = "${script}", overrides = { target = { asset = "${next}" } } }] }\n`;
-  open(bootstrap);
-  assert.deepEqual(pump(), [texUid], "a gameplay link does not open its destination");
-  assert.equal(exports.editor_switch_scene(next), 0, error());
-  exports.editor_pending_scene_deps();
-  assert.deepEqual(JSON.parse(textOut()), []);
-  assert.ok(pump().includes(mesh), "the destination viewport requests its mesh");
-
-  bootstrap.files[scenePath] = bootstrap.files[scenePath].replace("next_id = 2", "next_id = 3") + `
 [[entities]]
 id = 2
 [entities.components]
@@ -441,23 +333,138 @@ id = 2
 "falx.transform" = { translation = [400.0, 0.0, 0.0] }
 "falx.level" = { scene = "${next}" }
 "falx.lod" = { lod_range = 50.0 }
-`;
-  open(bootstrap);
-  assert.equal(state().scene.entities.length, 2);
-  assert.deepEqual(pump(), [texUid], "a distant Level placement must not request the child mesh");
-  const distant = streaming();
-  assert.equal(distant.levels[0].requested, false);
-  assert.deepEqual(distant.mounted_entities, []);
-  assert.equal(exports.editor_focus_entity(2, 4 / 3), 0, error());
-  assert.deepEqual(pump(), [mesh], "camera proximity mounts the local child and requests its mesh");
-  const entered = streaming();
-  assert.equal(entered.levels[0].active, true);
-  assert.equal(entered.levels[0].pins, 0);
-  assert.equal(entered.mounted_entities[0].path, "2/1");
-  assert.equal(exports.editor_navigate(0, 1, 5, 0, 0, 0, true), 0, error());
-  pump();
-  assert.deepEqual(streaming().mounted_entities, [], "leaving the range releases only the child instance");
-  stream.free();
+`);
+  server = await startTestEditor(project, false);
+  const request = async (path, method = "GET", body) => {
+    const response = await fetch(server.base + path, {
+      method, headers: method === "GET" ? {} : { Origin: server.base, "Content-Type": "application/json" },
+      body: method === "GET" ? undefined : JSON.stringify(body),
+    });
+    if (!response.ok) assert.fail(path + " " + response.status + " " + await response.text());
+    return response;
+  };
+  const info = await (await request("/api/project/bootstrap")).json();
+  assert.equal(info.editor_startup_scene, sceneUid);
+  const settings = await (await request("/api/project/document?root=1&revision=" + info.revision)).json();
+  assert.equal(settings.revision, info.revision);
+  assert.ok(!Object.keys(settings.files).some(path => /\.(?:scene\.toml|mesh\.toml|glb|png)$/.test(path)));
+  const readDocument = async uid => {
+    const { registry, files, behavior_schemas } = await (await request("/api/project/document?uid=" + uid)).json();
+    input(JSON.stringify({ partial: true, query_only: true, registry, files, behavior_schemas }));
+    call("editor_sync_backend");
+  };
+  input(await readFile("dist/editor/shaders.fshader"));
+  call("editor_load_shaders");
+  const stream = new exports.WebEditorStream();
+  t.after(() => stream.free());
+  const maps = [];
+  const drain = async () => {
+    for (let ticket; (ticket = command("next")); ) {
+      if (ticket.method === "POST") maps.push(ticket.body.map);
+      const response = await request(ticket.path, ticket.method, ticket.body);
+      input(new Uint8Array(await response.arrayBuffer()));
+      call("editor_map_reply", ticket.ticket, 200);
+    }
+  };
+  const open = async (map, initial) => {
+    input(JSON.stringify({
+      project_id: info.project_id, revision: info.revision, editor_startup_scene: map,
+      read_only: info.read_only, settings: initial ? settings : undefined,
+    }));
+    call("editor_map_open");
+    await drain();
+    assert.equal(command("status").map, map);
+    call("editor_pending_scene_deps");
+    assert.deepEqual(result(), []);
+    assert.deepEqual(JSON.parse(stream.sync(initial, [])).reads, []);
+  };
+  // Resolve the real cooked material, leaving the texture and geometry in
+  // flight so duplicate requests are observable without a GPU.
+  const reads = [];
+  const dispatch = async batch => {
+    const { reads: pending, progress } = JSON.parse(batch);
+    assert.ok(!progress.warning, progress.warning);
+    for (const [ticket, [uid, platform]] of pending) {
+      reads.push(uid);
+      if (uid !== matUid) continue;
+      const response = await request(`/.falx/cache/${platform}/${uid}.fcook`);
+      input(zstd.decode_zstd(new Uint8Array(await response.arrayBuffer())));
+      await dispatch(stream.finish(ticket));
+    }
+  };
+  const pump = async () => {
+    for (let i = 0; i < 6; i++) {
+      call("engine_tick", 640, 480);
+      const batch = stream.pump_play_scene();
+      if (batch) await dispatch(batch);
+      await drain();
+    }
+  };
+
+  await open(sceneUid, true);
+  assert.equal(command("status").dirty, false);
+  exports.editor_state();
+  assert.equal(result().name, "Bootstrap 中文");
+  await pump();
+  assert.deepEqual(maps, [sceneUid], "neither a script link nor a distant placement opens its target");
+  assert.equal(reads.filter(uid => uid === texUid).length, 1, "the Cube requests its texture once");
+  assert.ok(!reads.includes(mesh));
+  assert.equal(hierarchy().rows.filter(row => row.path?.length === 1).length, 2);
+
+  await readDocument(cubeUid);
+  call("editor_add_entity", "cube", 0, "");
+  const addedId = result();
+  await pump();
+  assert.ok(selected(addedId).mesh_renderer);
+  call("editor_undo");
+  await pump();
+  assert.equal(command("status").dirty, false);
+  call("editor_redo");
+  await pump();
+  call("editor_transform", addedId, 2, 0.5, 0, 0, 0, 0, 1, 1, 1);
+  await pump();
+  assert.equal(selected(addedId).transform.translation[0], 2);
+  assert.equal(exports.editor_transform(addedId, 0, 0, 0, 0, 0, 0, 0, 1, 1), -1);
+  assert.equal(selected(addedId).transform.translation[0], 2);
+  call("editor_undo");
+  await pump();
+  call("editor_undo");
+  await pump();
+  assert.equal(command("status").dirty, false);
+
+  await readDocument(texUid);
+  input(JSON.stringify({
+    texture_type: "color", color_space: "srgb", generate_mips: true, max_size: 2048,
+    platforms: { web: { format: "rgba8_unorm_srgb" } },
+  }));
+  call("editor_prepare_texture_meta_write", texUid);
+  const overrideWrite = result();
+  assert.equal(overrideWrite.path, "assets/textures/stone_albedo.png.meta");
+  assert.match(overrideWrite.content, /rgba8_unorm_srgb/);
+  input(JSON.stringify({ texture_type: "color", platforms: {} }));
+  call("editor_prepare_texture_meta_write", texUid);
+  assert.doesNotMatch(result().content, /\[texture\.platforms/);
+
+  call("editor_focus_entity", 2, 4 / 3);
+  await pump();
+  assert.deepEqual(maps, [sceneUid, next]);
+  assert.ok(reads.includes(mesh), "camera proximity requests the child geometry");
+  const hasChild = () => hierarchy().rows.some(row => row.path?.join("/") === "2/1");
+  assert.ok(hasChild());
+  call("editor_navigate", 0, 1, 5, 0, 0, 0, true);
+  await pump();
+  assert.ok(!hasChild(), "leaving the range releases only the child instance");
+  await open(next, false);
+  await pump();
+  assert.equal(selected(1).row.name, "Next");
+
+  // Creating an asset must preserve the metadata previously loaded on demand.
+  call("editor_create_material", "assets/materials", "extra");
+  const extraMatUid = new TextDecoder().decode(output());
+  exports.editor_state();
+  const { assets } = result();
+  assert.ok(assets.some(a => a.uid === texUid), "external texture record must stay intact");
+  assert.ok(assets.some(a => a.uid === extraMatUid));
 });
 
 test("zstd-decoder Wasm decodes FLXZ0001 and raw RFC 8878 frames and passes uncompressed payloads through", async () => {

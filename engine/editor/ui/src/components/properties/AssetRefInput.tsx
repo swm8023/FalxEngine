@@ -118,7 +118,7 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
 
   const select = async (id: string) => {
     try {
-      if (assetKind === "Behavior") {
+      if (assetKind === "Behavior" || assetKind === "Mesh") {
         await bridge?.readAssetDocument?.(id);
         syncFromBridge();
       }

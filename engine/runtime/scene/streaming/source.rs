@@ -7,21 +7,26 @@ use crate::{
     ecs::{Changed, Component, EcsWorld, EcsWorldExt, Entity, Or, With, query::QueryState},
     fileloader::{
         ecs_asset::Record,
+        uid::AssetUid,
         world_format::{GroupDesc, SpatialAxes},
     },
     foundation::math::{Mat4, Vec3},
     scene::{
         Children, Parent, World, WorldTransform,
-        components::{CellBox, CellBoxMode, DataLayersSpec},
+        components::{CellBox, CellBoxMode, DataLayersSpec, MeshDefinition, MeshRendererSpec},
     },
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 struct SourceDomain(Entity);
 
 /// Build just the HLOD hierarchy from an open file. No additional file reads.
-pub(super) fn source_groups(world: &World, records: &[Record]) -> Vec<GroupDesc> {
+pub(super) fn source_groups(
+    world: &World,
+    records: &[Record],
+    models: &BTreeMap<AssetUid, MeshDefinition>,
+) -> Vec<GroupDesc> {
     if !records.iter().any(|row| {
         row.components
             .get("falx.lod")
@@ -38,7 +43,17 @@ pub(super) fn source_groups(world: &World, records: &[Record]) -> Vec<GroupDesc>
                 .collect()
         })
         .unwrap_or_default();
-    match super::groups::build_and_validate_groups(records, &[], &Default::default(), &names) {
+    let inherited_range = |row: &Record| {
+        let renderer = row.read::<MeshRendererSpec>().ok()??;
+        models.get(&renderer.mesh)?.lod.lod_range
+    };
+    match super::groups::build_and_validate_groups(
+        records,
+        &[],
+        &Default::default(),
+        &names,
+        inherited_range,
+    ) {
         Ok(groups) => groups,
         Err(error) => {
             // An author may still be assembling a group. Keep the file editable.
@@ -271,4 +286,42 @@ pub(super) fn step_domains(world: &mut World) {
         }
     }
     super::Scratch::put(&mut world.ecs, work);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        foundation::WorldId,
+        scene::components::{Lod, mesh_definition::tests::tower},
+    };
+
+    #[test]
+    fn automatic_split_inherits_model_range_before_instance_or_group_override() {
+        let (model, renderer) = tower();
+        let models = BTreeMap::from([(model.uid, model)]);
+        let world = World::new(WorldId(97));
+        let proxy = Record::new(1);
+        let mut child = Record::new(2);
+        child.put(renderer);
+        let split = |range, threshold| {
+            let mut proxy = proxy.clone();
+            let mut child = child.clone();
+            proxy.put(Lod {
+                represents_group: Some(1),
+                split_threshold: threshold,
+                ..Default::default()
+            });
+            child.put(Lod {
+                parent_group: Some(1),
+                lod_range: range,
+                distance_scale: 2.,
+                ..Default::default()
+            });
+            source_groups(&world, &[proxy, child], &models)[0].enter_threshold
+        };
+        assert_eq!(split(None, None), 300.);
+        assert_eq!(split(Some(90.), None), 90.);
+        assert_eq!(split(Some(90.), Some(40.)), 40.);
+    }
 }

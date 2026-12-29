@@ -76,6 +76,7 @@ pub fn build_and_validate_groups(
     cell_descs: &[CellDesc],
     cells: &BTreeMap<AssetUid, CellAsset>,
     layer_name_to_id: &BTreeMap<String, u16>,
+    inherited_range: impl Fn(&Record) -> Option<f32>,
 ) -> Result<Vec<GroupDesc>> {
     let mut reps: BTreeMap<u32, RepresentativeInfo> = BTreeMap::new();
     let mut members: BTreeMap<u32, MemberStats> = BTreeMap::new();
@@ -122,7 +123,10 @@ pub fn build_and_validate_groups(
                 referenced_groups.insert(pgid);
                 let stats = members.entry(pgid).or_default();
                 stats.count = stats.count.saturating_add(1);
-                stats.max_lod_range = stats.max_lod_range.max(lod.lod_range);
+                let range = lod
+                    .lod_range
+                    .unwrap_or_else(|| lod.effective_range(inherited_range(rec)));
+                stats.max_lod_range = stats.max_lod_range.max(range);
                 stats.data_layers.extend(entity_layers.iter().copied());
                 if let Some((c, r)) = lod.bounds_override {
                     stats.include_point(c, r);

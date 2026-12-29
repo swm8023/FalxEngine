@@ -95,35 +95,34 @@ impl Audit {
         let mut query = ecs.try_query::<(
             Entity,
             &WorldTransform,
-            Option<&MeshRenderer>,
-            Option<&falx_runtime::scene::CompactMeshRenderer>,
+            &MeshRenderer,
             Option<&MeshBinding>,
             Option<&LodCutNode>,
             Option<&Visibility>,
         )>();
         let shown = query.iter_mut().flat_map(|q| q.iter(ecs)).filter_map(
-            |(e, transform, renderer, compact, binding, node, visibility)| {
+            |(e, transform, model, binding, node, visibility)| {
                 if visibility.is_some_and(|v| !v.0) || !demand::active(ecs, e) {
                     return None;
                 }
-                if renderer.is_none() && compact.is_none() {
-                    return None;
-                }
-                assert_ne!(renderer.is_some(), compact.is_some());
+                let models = ecs.resource::<falx_runtime::scene::MeshDescriptors>();
+                let key = models.key(model.handle()).unwrap();
                 let uid = match binding {
                     Some(b) => b.mesh_uid()?,
-                    None if node.is_none() => renderer?.mesh.uid,
+                    None if node.is_none() => models.get(model.handle())?.levels[0].geometry,
                     None => return None,
                 };
-                if let Some(model) = compact {
-                    let models = ecs.resource::<falx_runtime::scene::MeshDescriptors>();
-                    let key = models.key(model.handle()).unwrap();
-                    assert_eq!(key.platform.as_ref(), "pc");
+                {
+                    assert!(matches!(
+                        key.platform.as_ref(),
+                        "pc" | "preview" | "procedural"
+                    ));
                     if uid.0[0] == BUILDING {
                         let index = u32::from_le_bytes(uid.0[1..5].try_into().unwrap());
                         let k = index % TYPES;
                         let lod = index / TYPES;
-                        assert_eq!(key.uid, super::uid(BUILDING, k));
+                        assert_eq!(key.uid, model_uid(super::uid(BUILDING, k)));
+                        assert_ne!(key.uid, uid);
                         assert_eq!(node.unwrap().active_lod, Some(lod as u8));
                         let wall = if lod == 3 && k.is_multiple_of(2) {
                             32 + k % 8
@@ -286,13 +285,13 @@ impl Audit {
         }
         if step.checkpoint {
             use falx_runtime::scene::{
-                CompactMeshRenderer, MeshDescriptors, streaming::lod_cut::GroupResidencyTable,
+                MeshDescriptors, MeshRenderer, streaming::lod_cut::GroupResidencyTable,
             };
             let ecs = &world.ecs;
             let groups = &ecs.resource::<GroupResidencyTable>().states;
             assert_eq!(groups.len(), (CELLS + LEVELS) as usize);
             let split = groups.iter().filter(|g| g.is_split).count();
-            if let Some(mut q) = ecs.try_query::<&CompactMeshRenderer>() {
+            if let Some(mut q) = ecs.try_query::<&MeshRenderer>() {
                 let count = q.iter(ecs).count();
                 if count > 0 {
                     assert_eq!(count, rows as usize);

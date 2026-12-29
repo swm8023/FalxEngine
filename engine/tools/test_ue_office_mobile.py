@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 import ue_office_mobile as mobile
+from ecs_scene import CUBE, DEFAULT_MATERIAL, office_scene
 
 
 class OfficeMobileTest(unittest.TestCase):
@@ -19,16 +20,16 @@ class OfficeMobileTest(unittest.TestCase):
         shutil.copytree(mobile.PROJECT / "mobile", self.src / "mobile")
         (self.src / "project.toml").write_text('name = "office"\n', encoding="utf8")
         self.scene = Path("assets/scenes/main.scene.toml")
-        from ecs_scene import office_scene
         shutil.copytree(mobile.PROJECT / "gameplay", self.src / "gameplay", dirs_exist_ok=True)
         shutil.copytree(mobile.PROJECT / "assets/ui", self.src / "assets/ui")
-        mesh = dict(cast_shadow=True, reflection_plane=[0., 1., 0., 0.], lightmap=dict(scale=2.0))
+        mesh = dict(mesh=CUBE, draw_materials=[DEFAULT_MATERIAL], cast_shadow=True,
+                    reflection_plane=[0., 1., 0., 0.], lightmap=dict(scale=2.0))
         nodes = [
             dict(id=1, name="Office", camera=dict(is_main=True)),
             dict(id=2, name="Sunlight", light=dict(kind="directional", cast_shadow=True)),
             dict(id=3, name="Lamp", light=dict(kind="point", cast_shadow=True)),
             dict(id=4, name="Caster", mesh_renderer=mesh),
-            dict(id=5, name="Desk", mesh_renderer=dict(cast_shadow=False)),
+            dict(id=5, name="Desk", mesh_renderer=dict(mesh=CUBE, draw_materials=[None], cast_shadow=False)),
         ]
         document = office_scene(self.src, "e8784d57-17c9-5250-b7a8-fceb614b8e20", "Office", nodes)
         (self.src / self.scene).write_text(document, encoding="utf8")
@@ -36,6 +37,8 @@ class OfficeMobileTest(unittest.TestCase):
     def test_sun_casters_and_gameplay_survive_without_point_shadow_cubes(self):
         mobile.prepare(self.src, self.out)
         scene = tomllib.loads((self.out / self.scene).read_text(encoding="utf8"))
+        self.assertEqual(scene["version"], 2)
+        self.assertTrue((self.out / f"assets/meshes/{CUBE}.mesh.toml").is_file())
         rows = [row["components"] for row in scene["entities"]]
         self.assertEqual(scene["next_id"], 8)
         self.assertEqual(rows[5]["falx.ui_document"]["asset"], "cb29f87f-778f-5db3-926b-d1d079a70741")
@@ -45,12 +48,22 @@ class OfficeMobileTest(unittest.TestCase):
         self.assertEqual(binding["overrides"]["camera"]["entity"], 1)
         self.assertEqual(binding["overrides"]["move_speed"], 1.65)
         sun, point, caster, other = rows[1:5]
+        self.assertEqual(caster["falx.mesh_renderer"]["material_overrides"],
+                         [dict(slot="main", material=DEFAULT_MATERIAL)])
+        self.assertEqual(other["falx.mesh_renderer"]["material_overrides"], [])
         self.assertTrue(sun["falx.light"]["cast_shadow"])
         self.assertFalse(point["falx.light"]["cast_shadow"])
         self.assertTrue(caster["falx.mesh_renderer"]["cast_shadow"])
         self.assertFalse(other["falx.mesh_renderer"]["cast_shadow"])
         self.assertNotIn("reflection_plane", caster["falx.mesh_renderer"])
         self.assertEqual(caster["falx.mesh_renderer"]["lightmap"]["scale"], 2.0)
+
+    def test_old_scene_rejected_before_copy(self):
+        scene = self.src / self.scene
+        scene.write_text(scene.read_text("utf8").replace("version = 2", "version = 1", 1), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "v2 scene"):
+            mobile.prepare(self.src, self.out)
+        self.assertFalse(self.out.exists())
 
     def test_keep_material_inputs_and_limit_only_android_texture_size(self):
         wood = Path("assets/materials/wood.material.toml")

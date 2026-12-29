@@ -1,14 +1,22 @@
 // Run with node --test engine/tools/projection.test.mjs after cargo run --release -- build.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { once } from "node:events";
 import { chromium } from "playwright";
 import { startTestEditor } from "./test-cli.mjs";
 
 test(
   "standard views share projection with picking and keep the editable scene intact",
   { timeout: 90000 },
-  async () => {
-    const server = await startTestEditor();
+  async t => {
+    const root = "build/verification";
+    await mkdir(root, { recursive: true });
+    const project = await mkdtemp(join(root, "projection-"));
+    t.after(() => rm(project, { recursive: true, force: true, maxRetries: 5 }));
+    await cp("examples/small-scene", project, { recursive: true, filter: path => basename(path) !== ".falx" });
+    const server = await startTestEditor(project, false);
     let browser;
     try {
       browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge" });
@@ -18,16 +26,30 @@ test(
       await page.goto(server.base);
       await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.psoWarm === "true");
 
+      // The animated sculpture advances its child transforms independently.
+      // Compare the hierarchy, edit history and the actual edited transform.
       const read = () =>
-        page.evaluate(async () => {
+        page.evaluate(async columnId => {
           const api = await import("./editor-runtime.js");
           const { memory } = await api.default();
           const bytes = () =>
             new Uint8Array(memory.buffer, api.engine_output_ptr(), api.engine_output_len()).slice();
           api.engine_camera();
           const pose = [...new Float32Array(bytes().buffer)];
-          api.editor_state();
-          const { scene, pendingWrites, undo, redo } = JSON.parse(new TextDecoder().decode(bytes()));
+          const command = (op, data = {}) => {
+            const body = new TextEncoder().encode(JSON.stringify({ op, ...data }));
+            const ptr = api.engine_input(body.length);
+            new Uint8Array(memory.buffer, ptr, body.length).set(body);
+            if (api.editor_map_command() !== 0) throw Error("Map command failed: " + op);
+            return JSON.parse(new TextDecoder().decode(bytes()));
+          };
+          const { dirty, undo, redo } = command("status");
+          const { cursor, rows } = command("hierarchy", { subscribe: true, since: null });
+          // Runtime entity handles can change when undo returns a detached row to its Cell.
+          const scene = rows.filter(row => row.path?.length === 1).map(({ path, entity, name, source_parent, order }) => ({
+            id: path[0], name, parent: source_parent, order,
+            transform: path[0] === columnId ? command("selected", { cursor, entity }).transform : undefined,
+          })).sort((a, b) => a.id - b.id);
           const canvas = document.querySelector("#viewport");
           const aspect = canvas.clientWidth / canvas.clientHeight;
           return {
@@ -36,9 +58,9 @@ test(
             axis: api.editor_projection_axis(),
             vp: [...api.editor_geometry(0, aspect)].slice(0, 16),
             picked: api.editor_pick(0, 0, aspect),
-            document: { scene, pendingWrites, undo, redo },
+            document: { scene, dirty, undo, redo },
           };
-        });
+        }, columnId);
       const choose = async (axis) => {
         await page.click("#vt-projection");
         await page.locator("#vt-projection-menu button").nth(axis).click();
@@ -49,17 +71,18 @@ test(
 
       // A known edit provides a nonempty history and a pivot away from the
       // initial camera target, so the focus and undo assertions are meaningful.
-      const initial = await read();
       // The center pedestal has an animated sculpture above it. Use the
       // unobstructed column so a top-down pick always hits the edited mesh.
-      const column = page.locator(".tree-row").filter({ hasText: "West Stone Column" });
+      const column = page.locator('.tree-row[data-loaded="true"]').filter({ hasText: "West Stone Column" });
       const columnId = Number(await column.getAttribute("data-id"));
-      const original = initial.document.scene.entities.find(entity => entity.id === columnId);
+      const initial = await read();
+      const original = initial.document.scene.find(entity => entity.id === columnId);
       await column.click();
       await page.fill("#px", "-2");
       await page.press("#px", "Tab");
       const edited = await read();
       assert.ok(edited.document.undo);
+      assert.equal(edited.document.scene.find(entity => entity.id === columnId).transform.translation[0], -2);
       assert.equal(edited.height, 0);
 
       // Signed world axis numbers for screen right, up and camera back.
@@ -99,7 +122,7 @@ test(
       await column.click();
       await page.keyboard.press("f");
       const focused = await read();
-      assert.deepEqual(focused.pose.slice(3, 6), [-2, ...original.position.slice(1)]);
+      assert.deepEqual(focused.pose.slice(3, 6), [-2, ...original.transform.translation.slice(1)].map(Math.fround));
       assert.ok(focused.height > 0 && focused.height < zoomed.height);
       assert.equal(focused.picked, columnId, "a parallel ray through the focused pivot hits the column");
       assert.deepEqual(focused.document, edited.document);
@@ -114,7 +137,11 @@ test(
       assert.deepEqual(errors, []);
     } finally {
       await browser?.close();
-      server.process.kill();
+      if (server.process.exitCode === null) {
+        const exited = once(server.process, "exit");
+        server.process.kill();
+        await exited;
+      }
     }
   }
 );

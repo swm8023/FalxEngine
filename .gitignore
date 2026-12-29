@@ -19,7 +19,10 @@
 !/examples/college-office/assets/ui/tour_sc.ttf
 !/examples/college-office/assets/ui/tour_sc.ttf.meta
 !/examples/college-office/assets/ui/tour_sc.LICENSE.txt
+# Local project with private assets and scripts.
+/examples/starfall-front/
 # Rebuild the converted Hidden Alley and workshop with engine/tools/after_rain/assemble.py.
+/examples/after-the-rain/assets/meshes/
 /examples/after-the-rain/assets/models/alley/
 /examples/after-the-rain/assets/materials/alley/
 # The rain material binds the generated asphalt map and selected ripple quality.

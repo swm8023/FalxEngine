@@ -122,11 +122,15 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
           value: {
             eye: [x, y, z],
             look_at: [x, y, z - 1],
-            is_main: !snapshot.scene?.entities.some((e) => e.camera?.is_main),
+            is_main: !bridge?.maps && !snapshot.scene?.entities.some((e) => e.camera?.is_main),
           },
         };
       case "falx.light":
         return { value: { kind: "point" } };
+      case "falx.lod":
+      case "falx.load_mode":
+      case "falx.cell_box":
+      case "falx.data_layers":
       case "falx.baked_light_occluder":
       case "falx.environment":
         return { value: {} };
@@ -214,6 +218,11 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
         if (def.missingReason) pushLog(def.missingReason, "warn");
         return;
       }
+      if (type.key === "falx.mesh_renderer" && bridge.readAssetDocument) {
+        await bridge.readAssetDocument(String(def.value.mesh));
+        if (bridge !== useEditorStore.getState().bridge) return;
+        syncFromBridge();
+      }
       if (type.key === BEHAVIORS && bridge.readAssetDocument) {
         const binding = (def.value.bindings as Binding[]).at(-1)!;
         await bridge.readAssetDocument(binding.behavior);
@@ -222,7 +231,7 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
       }
       const current = useEditorStore.getState();
       if (current.playStatus !== "editing" || current.selectedEntityId !== entity.id || current.snapshot.activeScene !== snapshot.activeScene) return;
-      const selected = current.snapshot.scene?.entities.find(e => e.id === entity.id);
+      const selected = bridge.maps?.selectedEntity ?? current.snapshot.scene?.entities.find(e => e.id === entity.id);
       if (!selected || JSON.stringify(selected.components?.[type.key]) !== JSON.stringify(attached[type.key])) return;
       change(type.key, { version: type.version, ...def.value });
     } catch (err) {

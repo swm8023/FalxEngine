@@ -4,7 +4,7 @@
 use crate::{Result, export::Target, project_assets};
 use falx_build::{
     cook::{DiskCooker, collect_project_export_roots, encode_fcook_storage, resolve_bindings},
-    partition::partition_scene_asset,
+    partition::world_manifest_uid_for_scene,
     project::{ProjectManifest, RenderSettings},
     registry::AssetRegistry,
     store::WorkspaceStore,
@@ -173,53 +173,25 @@ pub fn analyze_project_store(
         };
         let uncompressed_len = decompress_fcook_if_zstd(&final_bytes)?.len() as u64;
         let content_hash = hex_encode(&sha256(&final_bytes));
-        let deps = cooked.dependencies();
-
-        if uid == manifest.entry_scene
-            && let CookedAsset::Scene(scene) = &cooked
-        {
-            for row in &scene.entities {
-                startup_required_seeds.extend(row.startup_dependencies());
-                for (d, _) in row.initial_stream_dependencies() {
-                    startup_initial_seeds.insert(d);
-                }
-                entry_all_seeds.extend(row.all_package_dependencies());
-            }
-        }
-
-        // Partition inspection for partitioned worlds (entry or secondary scenes).
-        if let CookedAsset::Scene(scene) = &cooked
-            && let Some(part) = partition_scene_asset(uid, scene, registry)?
-        {
+        let mut deps = cooked.dependencies();
+        if let CookedAsset::Scene(scene) = &cooked {
+            let map = falx_build::cook::map::release_map(uid, scene, registry, platform, |id| {
+                cooker.cook_uid(id, platform)
+            })?;
+            let manifest_uid = world_manifest_uid_for_scene(uid);
+            let part = &map.entry;
+            deps = vec![manifest_uid];
             if uid == manifest.entry_scene {
-                is_partitioned = true;
-                entry_root_containers.insert(part.manifest_uid);
+                is_partitioned = !part.manifest.cells.is_empty();
+                entry_root_containers.insert(manifest_uid);
                 entry_root_containers.insert(part.manifest.persistent_cell);
-                // When partitioned, startup only downloads manifest + persistent Cell 0
-                // + explicit `always_loaded` manual Cells (not spatially streamed entities!).
-                startup_required_seeds.clear();
-                startup_initial_seeds.clear();
-                for row in &part.persistent_cell.entities {
-                    startup_required_seeds.extend(row.startup_dependencies());
-                    for (d, _) in row.initial_stream_dependencies() {
-                        startup_initial_seeds.insert(d);
+                for d in &part.manifest.cells {
+                    if d.always_loaded {
+                        entry_root_containers.insert(d.cell_uid);
                     }
                 }
-                for cell_desc in &part.manifest.cells {
-                    if cell_desc.always_loaded {
-                        entry_root_containers.insert(cell_desc.cell_uid);
-                        if let Some(cell) = part.cells.get(&cell_desc.cell_uid) {
-                            for row in &cell.entities {
-                                startup_required_seeds.extend(row.startup_dependencies());
-                                for (d, _) in row.initial_stream_dependencies() {
-                                    startup_initial_seeds.insert(d);
-                                }
-                            }
-                        }
-                    }
-                }
+                entry_all_seeds.extend(&map.dependencies);
             }
-
             let layer_id_to_def: BTreeMap<u16, (String, bool)> = part
                 .manifest
                 .data_layers
@@ -300,25 +272,53 @@ pub fn analyze_project_store(
                     Ok(())
                 };
             let persistent_uid = part.manifest.persistent_cell;
-            let wm_asset = CookedAsset::WorldManifest(part.manifest);
             record_virtual(
-                part.manifest_uid,
+                manifest_uid,
                 format!("{}:world_manifest", rec.package_path.as_str()),
-                &wm_asset,
+                &CookedAsset::Map(map.entry.clone().into()),
             )?;
-            let cell0_asset = CookedAsset::Cell(part.persistent_cell);
-            record_virtual(
-                persistent_uid,
-                format!("{}:cell_0", rec.package_path.as_str()),
-                &cell0_asset,
-            )?;
-            for (cell_uid, cell) in part.cells {
-                let cell_name = cell.name.clone();
-                let cell_asset = CookedAsset::Cell(cell);
+            for (cell_uid, bytes) in &map.cells {
+                let cell = part.decode_cell(*cell_uid, bytes)?;
+                if uid == manifest.entry_scene && entry_root_containers.contains(cell_uid) {
+                    for row in &cell.cell.entities {
+                        let mut required = row.startup_dependencies();
+                        let mut initial: BTreeSet<_> = row
+                            .initial_stream_dependencies()
+                            .into_iter()
+                            .map(|(id, _)| id)
+                            .collect();
+                        if let Some(renderer) =
+                            row.read::<falx_runtime::scene::components::MeshRendererSpec>()?
+                            && let Some(model) = registry.model(renderer.mesh)
+                        {
+                            let lod = row
+                                .read::<falx_runtime::scene::components::LodSpec>()?
+                                .filter(|l| !l.levels.is_empty())
+                                .map_or(model.lod.entry_lod, |l| l.entry_lod);
+                            let draw = model.resolve(lod, &renderer, &[])?;
+                            for ids in [&mut initial, &mut required] {
+                                if ids.remove(&renderer.mesh) {
+                                    for a in &renderer.material_overrides {
+                                        ids.remove(&a.material);
+                                    }
+                                    ids.insert(draw.geometry);
+                                    ids.extend(draw.ranges.iter().filter_map(|r| r.material));
+                                }
+                            }
+                        }
+                        startup_required_seeds.extend(required);
+                        startup_initial_seeds.extend(initial);
+                    }
+                }
+                let suffix = if *cell_uid == persistent_uid {
+                    "cell_0".to_string()
+                } else {
+                    format!("cell/{}", cell.cell.name)
+                };
                 record_virtual(
-                    cell_uid,
-                    format!("{}:cell/{cell_name}", rec.package_path.as_str()),
-                    &cell_asset,
+                    *cell_uid,
+                    format!("{}:{suffix}", rec.package_path.as_str()),
+                    &CookedAsset::MapCell(cell.into(), part.hashes[cell_uid].clone()),
                 )?;
             }
         }
@@ -598,10 +598,12 @@ mod tests {
             scale: [1.0; 3],
             visible: false,
             mesh_renderer: Some(MeshRendererToml {
-                lod_meshes: vec![],
-                material_overrides: vec![],
+                material_overrides: vec![falx_runtime::fileloader::cooked::MaterialOverride {
+                    slot: "main".into(),
+                    lod: None,
+                    material: mat_b,
+                }],
                 mesh: falx_runtime::fileloader::uid::builtin_uids::cube_mesh(),
-                materials: vec![Some(mat_b)],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -627,10 +629,12 @@ mod tests {
             scale: [1.0; 3],
             visible: true,
             mesh_renderer: Some(MeshRendererToml {
-                lod_meshes: vec![],
-                material_overrides: vec![],
+                material_overrides: vec![falx_runtime::fileloader::cooked::MaterialOverride {
+                    slot: "main".into(),
+                    lod: None,
+                    material: mat_a,
+                }],
                 mesh: falx_runtime::fileloader::uid::builtin_uids::cube_mesh(),
-                materials: vec![Some(mat_a)],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -661,6 +665,16 @@ mod tests {
             default_font: None,
         };
         files.insert("project.toml".into(), manifest.to_toml_bytes().unwrap());
+        let cube = falx_runtime::fileloader::uid::builtin_uids::cube_mesh();
+        let model = falx_build::mesh_source::geometry_model(
+            cube,
+            &falx_build::import_gltf::builtin_cube_mesh().geometry_info(),
+        )
+        .unwrap();
+        files.insert(
+            falx_build::mesh_source::model_path(cube),
+            falx_build::mesh_source::encode_model(&model).unwrap(),
+        );
         let (registry, _) = scan_workspace(&mut files).unwrap();
         let store = MemoryWorkspaceStore::from_files(files);
 
@@ -736,10 +750,12 @@ mod tests {
             scale: [1.0; 3],
             visible: true,
             mesh_renderer: Some(MeshRendererToml {
-                lod_meshes: vec![],
-                material_overrides: vec![],
+                material_overrides: vec![falx_runtime::fileloader::cooked::MaterialOverride {
+                    slot: "main".into(),
+                    lod: None,
+                    material: mat_persistent,
+                }],
                 mesh: builtin_uids::cube_mesh(),
-                materials: vec![Some(mat_persistent)],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -786,10 +802,12 @@ mod tests {
             scale: [1.0; 3],
             visible: true,
             mesh_renderer: Some(MeshRendererToml {
-                lod_meshes: vec![],
-                material_overrides: vec![],
+                material_overrides: vec![falx_runtime::fileloader::cooked::MaterialOverride {
+                    slot: "main".into(),
+                    lod: None,
+                    material: mat_always_box,
+                }],
                 mesh: builtin_uids::cube_mesh(),
-                materials: vec![Some(mat_always_box)],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -835,10 +853,12 @@ mod tests {
             scale: [1.0; 3],
             visible: true,
             mesh_renderer: Some(MeshRendererToml {
-                lod_meshes: vec![],
-                material_overrides: vec![],
+                material_overrides: vec![falx_runtime::fileloader::cooked::MaterialOverride {
+                    slot: "main".into(),
+                    lod: None,
+                    material: mat_streaming,
+                }],
                 mesh: builtin_uids::cube_mesh(),
-                materials: vec![Some(mat_streaming)],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -879,6 +899,16 @@ mod tests {
             default_font: None,
         };
         files.insert("project.toml".into(), manifest.to_toml_bytes().unwrap());
+        let cube = falx_runtime::fileloader::uid::builtin_uids::cube_mesh();
+        let model = falx_build::mesh_source::geometry_model(
+            cube,
+            &falx_build::import_gltf::builtin_cube_mesh().geometry_info(),
+        )
+        .unwrap();
+        files.insert(
+            falx_build::mesh_source::model_path(cube),
+            falx_build::mesh_source::encode_model(&model).unwrap(),
+        );
         let (registry, _) = scan_workspace(&mut files).unwrap();
         let store = MemoryWorkspaceStore::from_files(files);
 

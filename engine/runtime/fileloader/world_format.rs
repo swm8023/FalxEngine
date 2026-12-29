@@ -4,23 +4,16 @@
 //! Spatial bucketing math lives in `crate::scene::streaming::partition_math`;
 //! dependency classification lives in `crate::scene::streaming::dependency`.
 
-use super::cooked::{
-    MAX_COOKED_ENTRY, MAX_SCENE_ENTITIES, PreparedRecord, validate_scene_entities,
-};
+use super::cooked::{MAX_SCENE_ENTITIES, PreparedRecord, validate_scene_entities};
 use super::ecs_asset::Record;
 use super::uid::{AssetUid, ResourceKind};
-use crate::foundation::{
-    Error, Result, Transform,
-    binary::{Reader, Writer},
-    ensure,
-};
+use crate::foundation::{Result, Transform, ensure};
 use crate::render::{LightingPath, PostProcessSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 
 pub const WORLD_MANIFEST_MAGIC: &[u8; 8] = b"FLXWLD01";
-pub const CELL_ASSET_MAGIC: &[u8; 8] = b"FLXSEC01";
-pub const WORLD_STREAMING_VERSION: u32 = 4;
+pub const CELL_ASSET_MAGIC: &[u8; 8] = b"FLXCEL01";
 pub mod cell_codec;
 
 pub const MAX_WORLD_CELLS: usize = 65_536;
@@ -511,44 +504,8 @@ impl WorldManifest {
         deps.into_iter().collect()
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        let data = serde_json::to_vec(self).map_err(|e| Error(e.to_string()))?;
-        ensure(
-            (data.len() as u64) + 16 <= MAX_COOKED_ENTRY,
-            "world manifest exceeds size limit",
-        )?;
-        let mut w = Writer::default();
-        w.bytes(WORLD_MANIFEST_MAGIC);
-        w.u32(WORLD_STREAMING_VERSION);
-        w.u32(data.len() as u32);
-        w.bytes(&data);
-        Ok(w.0)
-    }
-
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.get(8..12) == Some(&cell_codec::MAP_VERSION.to_le_bytes()) {
-            return Ok(cell_codec::MapEntry::decode(bytes)?.manifest);
-        }
-        ensure(
-            bytes.len() as u64 <= MAX_COOKED_ENTRY,
-            "world manifest exceeds size limit",
-        )?;
-        let mut r = Reader::new(bytes);
-        ensure(
-            r.bytes(8)? == WORLD_MANIFEST_MAGIC,
-            "invalid world manifest signature",
-        )?;
-        ensure(
-            r.u32()? == WORLD_STREAMING_VERSION,
-            "unsupported world manifest version",
-        )?;
-        let size = r.u32()? as usize;
-        let data = r.bytes(size)?;
-        r.done()?;
-        let manifest: Self = serde_json::from_slice(data).map_err(|e| Error(e.to_string()))?;
-        manifest.validate()?;
-        Ok(manifest)
+        Ok(cell_codec::MapEntry::decode(bytes)?.manifest)
     }
 }
 
@@ -566,6 +523,9 @@ pub struct CellAssetSummary {
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CellAsset {
+    /// Transient model definitions for procedural or preview Cells.
+    #[serde(skip)]
+    pub models: std::collections::BTreeMap<AssetUid, crate::scene::components::MeshDefinition>,
     pub cell_id: CellId,
     #[serde(default)]
     pub name: String,
@@ -619,55 +579,17 @@ impl CellAsset {
         Ok(())
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        let data = serde_json::to_vec(self).map_err(|e| Error(e.to_string()))?;
-        ensure(
-            (data.len() as u64) + 16 <= MAX_COOKED_ENTRY,
-            "Cell asset exceeds size limit",
-        )?;
-        let mut w = Writer::default();
-        w.bytes(CELL_ASSET_MAGIC);
-        w.u32(WORLD_STREAMING_VERSION);
-        w.u32(data.len() as u32);
-        w.bytes(&data);
-        Ok(w.0)
-    }
-
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.get(8..12) == Some(&cell_codec::MAP_VERSION.to_le_bytes()) {
-            return Ok(std::sync::Arc::unwrap_or_clone(
-                cell_codec::DecodedCell::decode(bytes)?.cell,
-            ));
-        }
-        ensure(
-            bytes.len() as u64 <= MAX_COOKED_ENTRY,
-            "Cell asset exceeds size limit",
-        )?;
-        let mut r = Reader::new(bytes);
-        ensure(
-            r.bytes(8)? == CELL_ASSET_MAGIC,
-            "invalid Cell asset signature",
-        )?;
-        ensure(
-            r.u32()? == WORLD_STREAMING_VERSION,
-            "unsupported Cell asset version",
-        )?;
-        let size = r.u32()? as usize;
-        let data = r.bytes(size)?;
-        r.done()?;
-        let cell: Self = serde_json::from_slice(data).map_err(|e| Error(e.to_string()))?;
-        cell.validate()?;
-        Ok(cell)
+        Ok(std::sync::Arc::unwrap_or_clone(
+            cell_codec::DecodedCell::decode(bytes)?.cell,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fileloader::cooked::{
-        CookedAsset, FCOOK_ZSTD_MAGIC, MeshRendererData, RenderBundle, SceneAsset,
-    };
+    use crate::fileloader::cooked::{CookedAsset, FCOOK_ZSTD_MAGIC, SceneAsset};
 
     fn wrap_flxz_raw_zstd(payload: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(payload.len() + 32);
@@ -699,7 +621,7 @@ mod tests {
         let world_uid = AssetUid::deterministic("world", "demo");
         let persistent_uid = AssetUid::deterministic("cell", "persistent");
         let cell_uid = AssetUid::deterministic("cell", "b256_0_0");
-        let mesh_uid = AssetUid::deterministic("mesh", "building_lod2");
+        let hierarchy_uid = AssetUid::deterministic("hierarchy", "demo");
 
         let manifest = WorldManifest {
             world_uid,
@@ -769,7 +691,18 @@ mod tests {
         );
         assert_eq!(serde_json::json!(ResourceKind::Cell), "Cell");
 
-        let raw_manifest = manifest.encode().unwrap();
+        let entry = cell_codec::MapEntry {
+            manifest: manifest.clone(),
+            revision: "test".into(),
+            platform: "pc".into(),
+            purpose: cell_codec::Purpose::Release,
+            hierarchy_uid,
+            hashes: [persistent_uid, cell_uid, hierarchy_uid]
+                .into_iter()
+                .map(|id| (id, cell_codec::digest(id.as_bytes())))
+                .collect(),
+        };
+        let raw_manifest = entry.encode().unwrap();
         assert_eq!(&raw_manifest[..8], WORLD_MANIFEST_MAGIC);
         assert_eq!(WorldManifest::decode(&raw_manifest).unwrap(), manifest);
         assert!(WorldManifest::decode(&raw_manifest[..raw_manifest.len() - 1]).is_err());
@@ -786,44 +719,25 @@ mod tests {
         let cell = CellAsset {
             cell_id: CellId(1),
             name: "bucket_256m_(0,0,0)".into(),
-            local_offset: Transform::default(),
-            entities: vec![
-                RenderBundle {
-                    id: 1,
-                    parent: None,
-                    name: "Building".into(),
-                    transform: Transform::default(),
-                    visible: true,
-                    mesh_renderer: Some(MeshRendererData {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
-                        mesh: mesh_uid,
-                        materials: vec![None],
-                        cast_shadow: true,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: 1,
-                    }),
-                    light: None,
-                    camera: None,
-                    environment: None,
-                    animator: None,
-                }
-                .record(0),
-            ],
-            asset_summary: vec![CellAssetSummary {
-                uid: mesh_uid,
-                kind: ResourceKind::Mesh,
-                estimated_bytes: 512_000,
-            }],
+            ..Default::default()
         };
-        let raw_cell = cell.encode().unwrap();
+        let raw_cell =
+            cell_codec::DecodedCell::build(world_uid, cell_uid, cell.clone(), &Default::default())
+                .unwrap()
+                .encode()
+                .unwrap();
         assert_eq!(&raw_cell[..8], CELL_ASSET_MAGIC);
         assert_eq!(CellAsset::decode(&raw_cell).unwrap(), cell);
         assert!(CellAsset::decode(&raw_cell[..raw_cell.len() - 1]).is_err());
         assert!(cell.startup_dependencies().is_empty());
-        assert_eq!(cell.dependencies(), vec![mesh_uid]);
+        for raw in [&raw_cell, &raw_manifest] {
+            let mut previous = raw.clone();
+            previous[8..12].copy_from_slice(&4_u32.to_le_bytes());
+            assert!(CookedAsset::decode_auto(&previous).is_err());
+        }
+        let mut foreign = raw_cell.clone();
+        foreign[..8].copy_from_slice(b"OBSOLETE");
+        assert!(CookedAsset::decode_auto(&foreign).is_err());
 
         let zstd_cell = wrap_flxz_raw_zstd(&raw_cell);
         assert_eq!(

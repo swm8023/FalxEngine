@@ -386,7 +386,7 @@ pub fn stream_package_with_requests(
         scene
             .entities
             .iter()
-            .flat_map(|row| row.startup_dependencies()),
+            .flat_map(|row| row.startup_dependencies_with_models(&scene.models)),
     );
     let policy = LoadAllAsyncPolicy::default();
     let loader = Arc::new(loader);
@@ -458,7 +458,7 @@ pub fn stream_package_with_requests(
                     for dep in scene
                         .entities
                         .iter()
-                        .flat_map(|row| row.startup_dependencies())
+                        .flat_map(|row| row.startup_dependencies_with_models(&scene.models))
                     {
                         required.insert(dep);
                         stream.mark_required(dep);

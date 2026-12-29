@@ -14,6 +14,8 @@ export function MapHierarchy({ maps }: { maps: MapClient }) {
   const readOnly = useEditorStore(s => s.isReadOnly) || play;
   const scroll = useRef<HTMLDivElement>(null);
   const [search, setSearch] = useState("");
+  const state = useEditorStore.getState;
+  const report = (error: unknown) => useConsoleStore.getState().push(String(error), "error");
   const [offset, setOffset] = useState(0);
   const [rows, setRows] = useState(40);
   useSyncExternalStore(maps.listen, maps.snapshot);
@@ -46,6 +48,52 @@ export function MapHierarchy({ maps }: { maps: MapClient }) {
     }
   }
   const current = tree.selected;
+  const currentId = current?.live?.path?.length === 1 ? current.live.path[0] : 0;
+  const editable = !!currentId && !readOnly;
+  const sync = () => {
+    maps.refresh();
+    state().syncFromBridge();
+  };
+  const add = async (kind: string, parentId = 0, uid?: string) => {
+    if (readOnly) return;
+    const map = maps.map;
+    try {
+      const asset = uid ?? state().snapshot.assets.find(a => a.packagePath === "/engine/meshes/" + kind)?.uid;
+      if (asset) await bridge.readAssetDocument?.(asset);
+      if (state().bridge !== bridge || maps.map !== map || state().playStatus !== "editing") return;
+      bridge.addEntity(kind, parentId, uid);
+      sync();
+    } catch (error) { report(error); }
+  };
+  const drop = async (event: React.DragEvent, target?: TreeNode) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (readOnly || (target && target.live?.path?.length !== 1)) return;
+    const id = target?.live?.path?.[0] ?? 0;
+    const dragged = Number(event.dataTransfer.getData("application/x-falx-entity"));
+    const raw = event.dataTransfer.getData("application/x-falx-asset");
+    try {
+      if (dragged && dragged !== id) {
+        if (target) {
+          const rect = event.currentTarget.getBoundingClientRect();
+          const y = (event.clientY - rect.top) / rect.height;
+          if (y < 0.25 || y > 0.75) {
+            const parent = Number(target.parent) || 0;
+            bridge.moveEntity(dragged, parent, target.order + (y > 0.75 ? 1 : 0));
+          } else bridge.reparentEntity(dragged, id);
+        } else bridge.reparentEntity(dragged, 0);
+        sync();
+      } else if (raw) {
+        const asset = JSON.parse(raw) as { kind: string; uid: string };
+        if (asset.kind === "Mesh") {
+          await add("mesh", id, asset.uid);
+        } else if (id && asset.kind === "Material") {
+          bridge.setEntityMaterial(id, 0, asset.uid);
+          sync();
+        }
+      }
+    } catch (error) { report(error); }
+  };
   const cell = current?.cell && maps.cells[current.cell];
   const pinKey = current && (cell ? "cell:" + current.cell : current.key);
   const pinned = !!pinKey && maps.pins.has(pinKey);
@@ -62,6 +110,33 @@ export function MapHierarchy({ maps }: { maps: MapClient }) {
       <div className="panel-title">{play ? "运行层级 · 只读" : "场景层级"}</div>
       <span className="tree-tag">{count}</span>
       <div className="panel-header-spacer" />
+      {!readOnly && <select aria-label="新增实体" className="btn xs" value=""
+        onChange={event => add(event.target.value, currentId)}>
+        <option value="" disabled>{currentId ? "+ 子实体" : "+ 新增"}</option>
+        <option value="empty">空实体</option>
+        <option value="cube">立方体</option>
+        <option value="sphere">球体</option>
+        <option value="plane">平面</option>
+        <option value="camera">相机</option>
+        <option value="directional_light">方向光</option>
+        <option value="point_light">点光源</option>
+        <option value="spot_light">聚光灯</option>
+        <option value="persistent_cell">常驻 Cell</option>
+        <option value="streaming_cell">流送 Cell</option>
+        <option value="cell_box">手动 CellBox</option>
+      </select>}
+      {editable && <>
+        <button type="button" className="btn ghost xs" title="复制实体" onClick={() => run(() => {
+          const copy = bridge.duplicateEntity(currentId);
+          state().selectEntity(copy);
+          sync();
+        })}>复制</button>
+        <button type="button" className="btn ghost xs" title="删除实体" onClick={() => run(() => {
+          bridge.deleteEntity(currentId);
+          state().selectEntity(null);
+          sync();
+        })}>删除</button>
+      </>}
       <button className="btn ghost xs" title="收起场景层级" onClick={() => useWorkbenchStore.getState().setRegionOpen("left",false)}>‹</button>
     </div>
     <div className="panel-toolbar">
@@ -73,7 +148,10 @@ export function MapHierarchy({ maps }: { maps: MapClient }) {
     </div>
     {maps.error && <div className="prop-diagnostic warn" role="alert">{maps.error}
       <button className="btn xs" onClick={() => maps.retry()}>重试</button></div>}
-    <div className="tree-scroll" ref={scroll} onScroll={e => setOffset(Math.floor(e.currentTarget.scrollTop / height))}>
+    <div className="tree-scroll" ref={scroll}
+      onClick={e=>{ if (!(e.target as Element).closest(".tree-row")) state().selectEntity(null); }}
+      onDragOver={e => e.preventDefault()}
+      onDrop={e => void drop(e)} onScroll={e => setOffset(Math.floor(e.currentTarget.scrollTop / height))}>
       <div style={{height: count * height, position:"relative"}}>
         {tree.window(start,rows,search).map(({node, depth}, i) => {
           const { key, live } = node;
@@ -81,6 +159,10 @@ export function MapHierarchy({ maps }: { maps: MapClient }) {
           return <div key={key} data-id={key} data-loaded={!!live}
             className={"tree-row" + (current === node ? " selected" : "") + (cold ? " dimmed" : "")}
             style={{position:"absolute", top:(start+i)*height, left:0, right:0, paddingLeft:depth*14}}
+            draggable={!readOnly && live?.path?.length === 1}
+            onDragStart={e => e.dataTransfer.setData("application/x-falx-entity", key)}
+            onDragOver={e => e.preventDefault()}
+            onDrop={e => void drop(e, node)}
             onClick={() => select(node)}
             onDoubleClick={() => !play && run(() => {
               if (/^\d+$/.test(key)) bridge.focusEntity?.(Number(key),1);

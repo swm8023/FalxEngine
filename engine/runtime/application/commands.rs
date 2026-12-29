@@ -215,7 +215,9 @@ impl WorldCommand for AssetCommand {
             }
             Self::Manifest(uid, None) => app.assets.unregister_world_manifest(uid),
             Self::Remove(uid, kind) => {
-                app.assets.evict_uid(kind, uid);
+                if app.assets.evict_uid(kind, uid) {
+                    app.lifecycle.retire_cached_payload(uid, kind);
+                }
             }
         }
     }

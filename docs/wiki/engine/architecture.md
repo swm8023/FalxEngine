@@ -86,7 +86,7 @@ flowchart LR
 | --- | --- | --- |
 | 游戏帧 | [应用 Schedule](../../../engine/runtime/application/systems.rs) 选择世界并处理切图。[World Schedule](../../../engine/runtime/application/world_frame.rs) 处理输入、UI、玩法、动画、变换、流送与绑定。项目扩展排在动画和层级传播之间 | 提交输入和帧间隔，接收场景增量与 UI 绘制列表 |
 | 打开场景、进入 Play、暂停、相机和异步结果 | [运行时命令](../../../engine/runtime/application/commands.rs) 经同步 Schedule 执行 | IO 读取和解码，GPU 上传与绘制，携带请求票据或版本回报完成状态 |
-| 编辑工程 | 分区地图使用 [EditorChanges](../../../engine/editor/service/editor_changes.rs) 提交增量命令，World 调度处理游离和归回。普通单文件兼容工作台使用 [AuthoringWorld](../../../engine/editor/project/project.rs) | 界面提交操作，工程服务维护源文件、工程版本、地图索引和构建缓存 |
+| 编辑工程 | 全部地图使用 [EditorChanges](../../../engine/editor/service/editor_changes.rs) 提交增量命令，World 调度处理游离和归回。普通场景只有一个常驻 Cell | 界面提交操作，工程服务维护源文件、工程版本、地图索引和构建缓存 |
 | 预览 | [模型预览](../../../engine/editor/web/animation_preview.rs)、[投影控制](../../../engine/editor/web/projection.rs)、[UI 预览](../../../engine/editor/web/editor_web.rs) 在编辑器专用命令中更新对应槽位 | 编辑器外壳转发操作和显示结果 |
 
 [工程服务](../../../engine/tools/cli/project_server/map_cache.rs) 负责解析源文件、版本校验和调用[分区器](../../../engine/tools/resource-build/partition/partition.rs)。编辑、Play、发布分别选择构建用途。编辑视口和 Play 使用独立 World 和地图会话，相机位置、Level、Cell、档位和材质需求由客户端 ECS 判定。Play 把尚未保存的组件变更交给临时构建，正式版本保持原样。

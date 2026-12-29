@@ -32,7 +32,7 @@ pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
 pub use components::{BakedLightOccluder, CellBox, Level, Lod, TransformAnimator};
 pub use mesh_descriptors::{
-    CompactMeshRenderer, MeshDescriptors, MeshExtras, MeshHandle, MeshKey, MeshRemap,
+    MeshDescriptors, MeshExtras, MeshHandle, MeshKey, MeshRemap, MeshRenderer,
 };
 pub use streaming::{
     ActiveCell, Cell, CellMembership, CellRuntime, CellStatus, DataLayerMembership,
@@ -105,6 +105,10 @@ struct FilePlacement<'a> {
     local_offset: Transform,
     groups: Option<&'a HashMap<u32, u32>>,
     decoded: Option<&'a crate::fileloader::mount::MapCell>,
+    models: &'a std::collections::BTreeMap<
+        crate::fileloader::uid::AssetUid,
+        components::MeshDefinition,
+    >,
     skip: Option<&'a std::collections::HashSet<u32>>,
 }
 
@@ -129,12 +133,9 @@ pub use crate::ecs::{BevyChildren as Children, ChildOf as Parent};
 #[serde(from = "components::Visible", into = "components::Visible")]
 pub struct Visibility(pub bool);
 
-/// Present only when the file assigns a material by slot or LOD.
-#[derive(Component, Debug, Clone, PartialEq)]
-pub struct AuthoredMaterialOverrides(pub std::sync::Arc<[components::MaterialOverride]>);
-
-#[derive(Component, Debug, Clone, PartialEq)]
-pub struct MeshRenderer {
+/// Read-only projection for editor and script clients. Never an ECS component.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshProjection {
     pub mesh: AssetHandle<MeshAsset>,
     pub materials: Vec<Option<AssetHandle<ResolvedMaterialV2>>>,
     pub cast_shadow: bool,
@@ -410,8 +411,6 @@ impl World {
         metric: LodMetric,
         hysteresis_ratio: f32,
         preload_margin_ratio: f32,
-        mesh: crate::fileloader::uid::AssetUid,
-        materials: Vec<Option<crate::fileloader::uid::AssetUid>>,
         threshold: f32,
     ) -> LodTierRef {
         let (exit_threshold, preload_margin) = match metric {
@@ -432,10 +431,6 @@ impl World {
             }
         };
         LodTierRef {
-            mesh,
-            materials: materials.into(),
-            use_renderer_mesh: false,
-            use_renderer_materials: false,
             enter_threshold: threshold,
             exit_threshold,
             preload_margin,
@@ -451,45 +446,22 @@ impl World {
         let tiers: Vec<LodTierRef> = if !lod.levels.is_empty() {
             lod.levels
                 .iter()
-                .enumerate()
-                .map(|(index, lvl)| {
-                    let base = index == 0 && mr.is_some() && lvl.mesh.is_nil();
-                    let mesh = if !base && lvl.mesh.is_nil() {
-                        mr.and_then(|r| r.mesh_for_lod(index)).unwrap_or_default()
-                    } else {
-                        lvl.mesh
-                    };
-                    let positional = mr
-                        .filter(|_| !base && lvl.mesh.is_nil() && lvl.materials.is_empty())
-                        .map_or_else(
-                            || lvl.materials.clone(),
-                            |r| r.materials_for_lod(index).to_vec(),
-                        );
-                    let mut tier = Self::build_lod_tier_ref(
+                .map(|lvl| {
+                    Self::build_lod_tier_ref(
                         lod.metric,
                         lod.hysteresis_ratio,
                         lod.preload_margin_ratio,
-                        mesh,
-                        positional,
                         lvl.threshold,
-                    );
-                    tier.use_renderer_mesh = base;
-                    tier.use_renderer_materials = base && lvl.materials.is_empty();
-                    tier
+                    )
                 })
                 .collect()
         } else if mr.is_some() {
-            let mut tier = Self::build_lod_tier_ref(
+            vec![Self::build_lod_tier_ref(
                 lod.metric,
                 lod.hysteresis_ratio,
                 lod.preload_margin_ratio,
-                Default::default(),
-                Vec::new(),
-                lod.lod_range,
-            );
-            tier.use_renderer_mesh = true;
-            tier.use_renderer_materials = true;
-            vec![tier]
+                lod.effective_range(None),
+            )]
         } else {
             Vec::new()
         };
@@ -515,7 +487,7 @@ impl World {
             own_center,
             own_radius,
             use_live_transform,
-            max_range: lod.lod_range,
+            max_range: lod.effective_range(None),
             represents_group: lod.represents_group,
             parent_group_id: lod.parent_group,
             entry_lod,
@@ -535,27 +507,6 @@ impl World {
         }
     }
 
-    /// Install the render bundle and placement together. This avoids moving
-    /// every mesh between several tables while a Cell is being committed.
-    fn spawn_with_renderer(
-        &mut self,
-        base: impl Bundle,
-        owner: Option<Entity>,
-        renderer: Option<MeshRendererSpec>,
-        store: &AssetStore,
-    ) -> Entity {
-        let Some(spec) = renderer else {
-            return self.spawn_at(base, owner);
-        };
-        let mesh = spec.renderer(Some(store));
-        if spec.material_overrides.is_empty() {
-            self.spawn_at((base, mesh), owner)
-        } else {
-            let overrides = AuthoredMaterialOverrides(spec.material_overrides.into());
-            self.spawn_at((base, mesh, overrides), owner)
-        }
-    }
-
     fn spawn_cell_records(
         &mut self,
         placement: FilePlacement<'_>,
@@ -570,6 +521,7 @@ impl World {
             local_offset,
             groups,
             decoded,
+            models,
             skip,
         } = placement;
         let include = |row: &Record| skip.is_none_or(|ids| !ids.contains(&row.id));
@@ -594,6 +546,7 @@ impl World {
                 }
             }
         }
+        let mut source_revisions = HashMap::new();
         let mut prepared = prepared.into_iter();
         let mut parents = Vec::new();
         let mut spawned = Vec::with_capacity(records.len());
@@ -630,57 +583,73 @@ impl World {
                 );
                 let root_parent = owner.filter(|_| e.parent.is_none());
                 let refs = decoded.map(|file| &file.data.instances[index]);
-                let lod = lod.map(|mut lod| {
-                    if let Some(range) = refs.and_then(|r| r.range) {
-                        lod.lod_range = range;
-                    }
-                    lod
-                });
-                let entity = if refs.is_some_and(|r| r.model.is_some()) {
-                    match lod {
-                        Some(lod) => self.spawn_at((base, lod), root_parent),
-                        None => self.spawn_at(base, root_parent),
-                    }
-                } else if let Some(lod) = lod {
-                    let mut node = Self::build_lod_cut_node(
-                        &lod,
-                        e.mesh_renderer.as_ref(),
-                        local_transform.translation,
-                        local_offset,
-                    );
-                    // Resolve file-local group IDs before insertion. No second
-                    // ECS walk over all rows, including those without a LOD.
-                    if let (Some(node), Some(ids)) = (&mut node, groups) {
-                        node.parent_group_id =
-                            node.parent_group_id.and_then(|g| ids.get(&g).copied());
-                        node.represents_group =
-                            node.represents_group.and_then(|g| ids.get(&g).copied());
-                    }
-                    match node {
-                        Some(node) => self.spawn_with_renderer(
-                            (base, lod, node),
-                            root_parent,
-                            e.mesh_renderer,
-                            store,
-                        ),
-                        None => self.spawn_with_renderer(
-                            (base, lod),
-                            root_parent,
-                            e.mesh_renderer,
-                            store,
-                        ),
-                    }
+                let model = e.mesh_renderer.as_ref().and_then(|m| models.get(&m.mesh));
+                let uses_model = model.is_some() || refs.is_some_and(|r| r.model.is_some());
+                let mut node = if uses_model {
+                    None
                 } else {
-                    self.spawn_with_renderer(base, root_parent, e.mesh_renderer, store)
+                    lod.as_ref().and_then(|l| {
+                        Self::build_lod_cut_node(
+                            l,
+                            e.mesh_renderer.as_ref(),
+                            local_transform.translation,
+                            local_offset,
+                        )
+                    })
                 };
+                if let (Some(node), Some(ids)) = (&mut node, groups) {
+                    node.parent_group_id = node.parent_group_id.and_then(|g| ids.get(&g).copied());
+                    node.represents_group =
+                        node.represents_group.and_then(|g| ids.get(&g).copied());
+                }
+                let entity = match (lod, node) {
+                    (Some(lod), Some(node)) => self.spawn_at((base, lod, node), root_parent),
+                    (Some(lod), None) => self.spawn_at((base, lod), root_parent),
+                    _ => self.spawn_at(base, root_parent),
+                };
+                spawned.push(entity);
+                if decoded.is_none()
+                    && let Some(spec) = e.mesh_renderer
+                {
+                    if let Some(definition) = model {
+                        let lod = self.ecs.get::<Lod>(entity).cloned();
+                        let version = match source_revisions.entry(definition.uid) {
+                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let bytes = serde_json::to_vec(definition)
+                                    .map_err(|e| crate::foundation::Error(e.to_string()))?;
+                                let digest = crate::foundation::binary::sha256(&bytes);
+                                *e.insert(u64::from_le_bytes(digest[..8].try_into().unwrap()))
+                            }
+                        };
+                        streaming::install_source_revision(
+                            &mut self.ecs,
+                            entity,
+                            definition,
+                            spec,
+                            lod.as_ref(),
+                            version,
+                            local_offset,
+                        )?;
+                        if let Some(mut node) = self.ecs.get_mut::<LodCutNode>(entity)
+                            && let Some(ids) = groups
+                        {
+                            node.parent_group_id =
+                                node.parent_group_id.and_then(|g| ids.get(&g).copied());
+                            node.represents_group =
+                                node.represents_group.and_then(|g| ids.get(&g).copied());
+                        }
+                    } else {
+                        MeshRenderer::install_geometry(&mut self.ecs, entity, spec)?;
+                    }
+                }
                 if let Some(parent) = e.parent {
                     parents.push((entity, parent));
                 }
-                spawned.push(entity);
                 if cell_id.is_persistent() {
                     self.source_id_to_entity.insert(e.id, entity);
                 }
-                for (key, value) in &row.canonical_record()?.components {
+                for (key, value) in &row.components {
                     if !PreparedRecord::projected(key) {
                         (components::registry().get(key)?.insert)(&mut self.ecs, entity, value)?;
                     }
@@ -715,15 +684,11 @@ impl World {
                     )?;
                 }
                 if let Some(cam) = e.camera {
-                    self.ecs.try_insert_component(
+                    components::CameraSpec::from(cam).install_for_target(
+                        &mut self.ecs,
                         entity,
-                        Camera {
-                            pose: cam.pose,
-                            pipeline: PipelineId(2),
-                            target,
-                            exposure: cam.exposure,
-                        },
-                    )?;
+                        target,
+                    );
                     cameras.push(entity);
                     if cam.is_main || main_camera.is_none() {
                         main_camera = Some(entity);
@@ -1134,6 +1099,7 @@ impl World {
                 local_offset: persistent_cell.local_offset,
                 groups: None,
                 decoded: root.as_ref(),
+                models: &persistent_cell.models,
                 skip: None,
             },
             &persistent_cell.entities,
@@ -1223,6 +1189,7 @@ impl World {
                 local_offset: Transform::default(),
                 groups: None,
                 decoded: None,
+                models: &scene.models,
                 skip: None,
             },
             &scene.entities,
@@ -1362,6 +1329,7 @@ mod tests {
             }),
         );
         let scene = SceneAsset {
+            models: Default::default(),
             world_partition: None,
             lighting_path: Default::default(),
             post_process: Default::default(),

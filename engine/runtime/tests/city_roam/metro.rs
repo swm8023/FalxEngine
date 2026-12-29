@@ -40,20 +40,12 @@ pub fn start() -> Application {
     start_with_files(false)
 }
 
-pub fn start_with_files(files: bool) -> Application {
+pub fn start_with_files(_files: bool) -> Application {
     let mut app = start_city(MAP, false);
-    struct InstallTraffic(bool);
+    struct InstallTraffic;
     impl WorldCommand for InstallTraffic {
         type Reply = ();
         fn apply(self, app: &mut Application) {
-            if self.0 {
-                app.worlds
-                    .get_mut(&WORLD)
-                    .unwrap()
-                    .systems
-                    .add_systems((attach_compact, drive).chain());
-                return;
-            }
             app.worlds
                 .get_mut(&WORLD)
                 .unwrap()
@@ -61,7 +53,7 @@ pub fn start_with_files(files: bool) -> Application {
                 .add_systems((attach_traffic, drive).chain());
         }
     }
-    app.dispatch(InstallTraffic(files));
+    app.dispatch(InstallTraffic);
     app
 }
 
@@ -81,37 +73,12 @@ type Arrivals = (
 pub(crate) fn attach_traffic(
     mut commands: Commands,
     arrivals: Query<(Entity, &PersistentId, &MeshRenderer), Arrivals>,
-) {
-    for (entity, id, mesh) in &arrivals {
-        if mesh.mesh.uid.0[0] != CAR {
-            continue;
-        }
-        add_lane(&mut commands, entity, id);
-    }
-}
-
-fn attach_compact(
-    mut commands: Commands,
-    arrivals: Query<
-        (
-            Entity,
-            &PersistentId,
-            &falx_runtime::scene::CompactMeshRenderer,
-        ),
-        (
-            Added<falx_runtime::scene::CompactMeshRenderer>,
-            Without<LodCutNode>,
-            Without<TrafficLane>,
-        ),
-    >,
     models: Option<falx_runtime::ecs::Res<falx_runtime::scene::MeshDescriptors>>,
 ) {
     for (entity, id, mesh) in &arrivals {
-        assert_eq!(
-            models.as_ref().unwrap().get(mesh.handle()).unwrap().uid.0[0],
-            CAR
-        );
-        add_lane(&mut commands, entity, id);
+        if models.as_ref().unwrap().get(mesh.handle()).unwrap().uid.0[0] == CAR {
+            add_lane(&mut commands, entity, id);
+        }
     }
 }
 
@@ -239,9 +206,7 @@ pub(crate) fn district(index: u32) -> WorldManifest {
 fn renderer(mesh: AssetUid) -> MeshRendererSpec {
     MeshRendererSpec {
         mesh,
-        lod_meshes: vec![],
         material_overrides: vec![],
-        materials: vec![],
         cast_shadow: true,
         receive_shadow: true,
         lightmap: None,
@@ -264,7 +229,7 @@ pub(crate) fn proxy_page(level: u32, root: bool) -> CellAsset {
         };
         row.put(renderer(mesh));
         row.put(LodSpec {
-            lod_range: WIDTH * 2.,
+            lod_range: Some(WIDTH * 2.),
             parent_group: (!root).then_some(ROOT),
             represents_group: Some(if root { ROOT } else { local + 1 }),
             split_threshold: Some(if root { DISTRICT_RANGE } else { DETAIL_RANGE }),
@@ -284,11 +249,49 @@ fn variant(block: u32, slot: u32) -> u32 {
     (block * 541 + slot * 193) % TYPES
 }
 
+fn building_model(k: u32) -> MeshDefinition {
+    let ids = [0, 1, 2, 3].map(|i| uid(BUILDING, i * TYPES + k));
+    let lod = LodSpec {
+        lod_range: Some(THRESHOLDS[3]),
+        entry_lod: 3,
+        levels: THRESHOLDS
+            .map(|threshold| LodLevelSpec { threshold })
+            .to_vec(),
+        ..Default::default()
+    };
+    model_definition(model_uid(ids[0]), &ids, Some(&lod))
+}
+
+/// The Cook fixture receives the same logical UIDs and geometry choices as the virtual Cells.
+#[allow(dead_code)]
+pub(crate) fn cook_source(
+    doc: &mut falx_runtime::fileloader::ecs_asset::Document,
+) -> std::collections::BTreeMap<AssetUid, MeshDefinition> {
+    let mut models = std::collections::BTreeMap::new();
+    for row in &mut doc.entities {
+        let Some(mut renderer) = row.read::<MeshRendererSpec>().unwrap() else {
+            continue;
+        };
+        let id = renderer.mesh;
+        renderer.mesh = model_uid(id);
+        models.entry(renderer.mesh).or_insert_with(|| {
+            if id.0[0] == BUILDING {
+                building_model(u32::from_le_bytes(id.0[1..5].try_into().unwrap()))
+            } else {
+                model_definition(renderer.mesh, &[id], None)
+            }
+        });
+        row.put(renderer);
+    }
+    models
+}
+
 pub(crate) fn detail(index: u32) -> CellAsset {
     let local = index % PER_LEVEL;
     let (x, z) = corner(local);
     let first = RECORD_BASE + local * PER_BLOCK;
     let mut rows = Vec::with_capacity(PER_BLOCK as usize);
+    let mut models = std::collections::BTreeMap::new();
     for slot in 0..BUILDINGS {
         let center = |i| (i as f32 + 0.5) * BLOCK_M / GRID as f32;
         let mut row = entity(
@@ -297,10 +300,8 @@ pub(crate) fn detail(index: u32) -> CellAsset {
             z + center(slot / GRID),
         );
         let k = variant(index, slot);
-        let mut mr = renderer(uid(BUILDING, k));
-        mr.lod_meshes = (1..4)
-            .map(|i| LodMeshRef::Mesh(uid(BUILDING, i * TYPES + k)))
-            .collect();
+        let mut mr = renderer(model_uid(uid(BUILDING, k)));
+        models.entry(mr.mesh).or_insert_with(|| building_model(k));
         mr.material_overrides.push(MaterialOverride {
             slot: "wall".into(),
             material: uid(MATERIAL, k % 32),
@@ -315,15 +316,6 @@ pub(crate) fn detail(index: u32) -> CellAsset {
         }
         row.put(mr);
         row.put(LodSpec {
-            lod_range: THRESHOLDS[3],
-            entry_lod: 3,
-            levels: THRESHOLDS
-                .map(|threshold| LodLevelSpec {
-                    mesh: AssetUid::NIL,
-                    materials: vec![],
-                    threshold,
-                })
-                .to_vec(),
             parent_group: Some(local + 1),
             ..Default::default()
         });
@@ -339,6 +331,7 @@ pub(crate) fn detail(index: u32) -> CellAsset {
     CellAsset {
         cell_id: CellId(local + 1),
         name: format!("detail-{index}"),
+        models,
         entities: rows,
         ..Default::default()
     }

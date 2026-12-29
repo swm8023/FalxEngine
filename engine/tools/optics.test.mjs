@@ -35,7 +35,7 @@ function chart() {
     [points, normals, uv, triangles],
     quad(0.02, 0.17, 5, -4.5),
     quad(-9, 9, 5, -4.52),
-  ]);
+  ], undefined, ["lens", "stripe", "screen"]);
 }
 
 function quad(x0, x1, h, z, material, y = 0) {
@@ -43,8 +43,11 @@ function quad(x0, x1, h, z, material, y = 0) {
     [0,0, 1,0, 1,1, 0,1], [0,1,2, 0,2,3], material];
 }
 
-function glb(parts, materials) {
+function glb(parts, materials, names = ["main"]) {
   const primitives = [], accessors = [], bufferViews = [], chunks = [];
+  const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+  assert.equal(parts.length, names.length);
+  assert.equal(new Set(names).size, names.length);
   let byteLength = 0;
   const stream = (values, type) => {
     const n = type === "SCALAR" ? 1 : Number(type.at(-1));
@@ -56,37 +59,65 @@ function glb(parts, materials) {
     accessors.push({ type, count: values.length / n, componentType: n === 1 ? 5125 : 5126, bufferView: index });
     return index;
   };
-  for (const [p, n, tex, idx, material] of parts) {
+  for (const [i, [p, n, tex, idx, material]] of parts.entries()) {
+    for (let j = 0; j < p.length; ++j) {
+      const axis = j % 3, value = Math.fround(p[j]);
+      low[axis] = Math.min(low[axis], value);
+      high[axis] = Math.max(high[axis], value);
+    }
     primitives.push({ attributes: {
       POSITION: stream(p, "VEC3"), NORMAL: stream(n, "VEC3"), TEXCOORD_0: stream(tex, "VEC2")
-    }, indices: stream(idx, "SCALAR"), material });
+    }, indices: stream(idx, "SCALAR"), material, extras: { falx_slot: names[i] } });
   }
   const json = JSON.stringify({ asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: [0] }],
     materials, extensionsUsed: materials && ["KHR_materials_transmission"],
     nodes: [{ mesh: 0 }], meshes: [{ primitives }], accessors, bufferViews, buffers: [{ byteLength }] });
   const header = Buffer.from(json.padEnd(Math.ceil(json.length/4)*4));
   const u32 = (...v) => Buffer.from(new Uint32Array(v).buffer);
-  return Buffer.concat([u32(0x46546c67, 2, 28 + header.length + byteLength, header.length, 0x4e4f534a),
+  const data = Buffer.concat([u32(0x46546c67, 2, 28 + header.length + byteLength, header.length, 0x4e4f534a),
     header, u32(byteLength, 0x004e4942), ...chunks]);
+  return { data, low, high, names, primitives };
+}
+
+function modelSource(uid, mesh, embedded) {
+  const defaults = mesh.primitives.map(({ material }) =>
+    material === undefined ? "69cc0ffa-e38b-5db4-86fd-a51067c1dcfa" : embedded[material].uid);
+  const slots = mesh.names.map((id, i) =>
+    `{ id = "${id}", display_name = "slot_${i}", default_material = "${defaults[i]}" }`);
+  return `uid = "${uid}"
+aabb_min = ${JSON.stringify(mesh.low)}
+aabb_max = ${JSON.stringify(mesh.high)}
+slots = [${slots.join(", ")}]
+levels = [{geometry = "${uid}", ranges = ${JSON.stringify(mesh.names)}}]
+lod = { metric = "distance", hysteresis_ratio = 0.1, preload_margin_ratio = 0.15, entry_lod = 0, thresholds = [] }
+`;
 }
 
 function lensChart() {
   const glass = randomUUID(), red = randomUUID(), green = randomUUID();
-  const swatch = (uid, rgb) => `uid = "${uid}"\nbase_color = [0,0,0,1]\nemissive_factor = [${rgb}]\n`;
+  const swatch = (uid, rgb) => `schema_version = 2
+uid = "${uid}"
+shader = "${standardLit}"
+[params]
+base_color = { type = "vec4", value = [0,0,0,1] }
+emissive_factor = { type = "vec4", value = [${rgb},1] }
+`;
   return { mesh: chart(), slots: [glass, red, green], files: {
     "assets/materials/red.material.toml": swatch(red, [2,0,0]),
     "assets/materials/green.material.toml": swatch(green, [0,2,0]),
-    "assets/materials/lens.material.toml": `uid = "${glass}"
-base_color = [1,1,1,1]
-roughness = 0.045
-alpha_mode = "blend"
-[transmission]
-amount = 1.0
-ior = 1.52
-thickness = 0.06
-attenuation_distance = 1.0
-lens_radius = 1.55
-dispersion = 0.008
+    "assets/materials/lens.material.toml": `schema_version = 2
+uid = "${glass}"
+shader = "${standardLit}"
+[render_state]
+blend = "blend"
+depth_write = false
+[keywords]
+USE_TRANSMISSION = true
+[params]
+roughness = { type = "f32", value = 0.045 }
+transmission = { type = "f32", value = 1.0 }
+ior = { type = "f32", value = 1.52 }
+optics_params = { type = "vec4", value = [0.06, 1.0, 1.55, 0.008] }
 `,
   } };
 }
@@ -124,11 +155,12 @@ function windowChart(layered = false) {
     materials.push({ name: "wall", pbrMetallicRoughness: { baseColorFactor: [0,0,0,1], metallicFactor: 0 } });
   }
   const slots = materials.map(() => randomUUID());
-  const embedded = materials.map(({name}, i) =>
-    `{ kind = "Material", sub_name = "${name}", source_index = ${i}, uid = "${slots[i]}" }`);
+  const embedded = materials.map(({name}, i) => ({ name, uid: slots[i] }));
+  const slotNames = materials.map(({name}) => name);
+  slotNames.splice(4, 0, "standard_lit");
   const v2 = randomUUID();
   slots.splice(4, 0, v2);
-  return { mesh: glb(parts, materials), embedded, slots, files: {
+  return { mesh: glb(parts, materials, slotNames), embedded, slots, files: {
     "assets/materials/pane.material.toml": `schema_version = 2
 uid = "${v2}"
 shader = "${standardLit}"
@@ -154,9 +186,13 @@ kind = "model"
 [model]
 scale = 1.0
 generate_tangents = true
-sub_assets = [${materials.join(",\n")}]
+sub_assets = [${materials.map(({name, uid}, i) =>
+    `{ kind = "Material", sub_name = "${name}", source_index = ${i}, uid = "${uid}" }`).join(",\n")}]
 `;
-  const instance = (id, name, meshId, materials, transform = "") => `[[entities]]
+  const instance = (id, name, meshId, slots, materials, transform = "") => {
+    assert.equal(slots.length, materials.length);
+    const overrides = slots.map((slot, i) => `{ slot = "${slot}", material = "${materials[i]}" }`);
+    return `[[entities]]
 id = ${id}
 [entities.components]
 "falx.name" = { version = 1, value = "${name}" }
@@ -165,8 +201,9 @@ id = ${id}
 [entities.components."falx.mesh_renderer"]
 version = 1
 mesh = "${meshId}"
-materials = ${JSON.stringify(materials)}
+material_overrides = [${overrides.join(", ")}]
 `;
+  };
   const extra = {};
   let transform = "", receiver = "";
   if (mirror) {
@@ -174,7 +211,9 @@ materials = ${JSON.stringify(materials)}
     // Its distance to the reflected eye is 2.5 times the original camera distance.
     transform = `, translation = [0,0,1.8], rotation = [0,${Math.PI},0], scale = [2.5,2.5,2.5]`;
     const plane = randomUUID(), metal = randomUUID();
-    extra["assets/models/mirror.glb"] = glb([quad(-3, 3, 2, 0)]);
+    const reflector = glb([quad(-3, 3, 2, 0)]);
+    extra["assets/models/mirror.glb"] = reflector.data;
+    extra[`assets/meshes/${plane}.mesh.toml`] = modelSource(plane, reflector, []);
     extra["assets/models/mirror.glb.meta"] = meta(plane);
     extra["assets/materials/mirror.material.toml"] = `schema_version = 2
 uid = "${metal}"
@@ -183,7 +222,7 @@ shader = "${standardLit}"
 metallic = { type = "f32", value = 1.0 }
 roughness = { type = "f32", value = 0.04 }
 `;
-    receiver = instance(3, "Mirror", plane, [metal]) + "reflection_plane = [0,0,1,0]\n";
+    receiver = instance(3, "Mirror", plane, reflector.names, [metal]) + "reflection_plane = [0,0,1,0]\n";
   }
   return {
     ...files,
@@ -191,10 +230,11 @@ roughness = { type = "f32", value = 0.04 }
     "project.toml": `name = "Lens"\nengine_version = "0.2"\nentry_scene = "${scene}"\n`,
     "settings/views.json": JSON.stringify(views),
     "settings/render.toml": "shadow_map_size = 512\nmax_lights = 8\ndefault_exposure = 1.0\n[post_process]\ntaa = true\n",
-    "assets/models/chart.glb": mesh,
+    "assets/models/chart.glb": mesh.data,
     "assets/models/chart.glb.meta": meta(model, embedded),
+    [`assets/meshes/${model}.mesh.toml`]: modelSource(model, mesh, embedded),
     "assets/scenes/chart.scene.toml": `format = "falx.ecs"
-version = 1
+version = 2
 kind = "scene"
 uid = "${scene}"
 name = "Optics"
@@ -214,13 +254,21 @@ near = 0.03
 far = 50.0
 is_main = true
 exposure = 1.0
-${instance(2, "Optics chart", model, slots, transform)}${receiver}`
+${instance(2, "Optics chart", model, mesh.names, slots, transform)}${receiver}`
   };
 }
 
 async function captureStripe(canvas, panes) {
-  await canvas.evaluate(async () => {
-    for (let i=0; i<20; ++i) await new Promise(resolve => requestAnimationFrame(resolve));
+  await canvas.evaluate(async canvas => {
+    // The mirror and transmission passes can enqueue new pipelines on a
+    // later frame. Count settled frames after that last warm-up transition.
+    const deadline = performance.now() + 45000;
+    for (let stable = 0; stable < 20;) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      if (performance.now() > deadline) throw Error("Optics pipelines did not settle");
+      const { psoWarm, assetsSettled, shaderState } = canvas.dataset;
+      stable = psoWarm === "true" && assetsSettled === "true" && shaderState !== "pending" ? stable + 1 : 0;
+    }
   });
   const png = await canvas.screenshot();
   return canvas.evaluate(async (_, {data, panes}) => {
@@ -272,16 +320,25 @@ async function renderChart(t, chart, check) {
       throw new Error(err.message + " " + errors.join(" ") + " " + (await page.locator("body").innerText()).slice(-800));
     };
     await views.waitFor({timeout:25000}).catch(explain);
-    // The first render can settle the mesh before the transmission pipeline is ready.
-    await page.waitForFunction(() => {
+    // An empty request queue can look settled before the streamed Map has
+    // submitted both the chart and its mirror to the GPU.
+    const geometry = Object.keys(files).filter(path => path.endsWith(".mesh.toml"))
+      .map(path => path.slice("assets/meshes/".length, -".mesh.toml".length));
+    await page.waitForFunction(async ids => {
       const state = document.querySelector("#viewport")?.dataset;
-      return state?.assetsSettled === "true" && state.psoWarm === "true" &&
-        (state.shaderState === "ready" || state.shaderState === "fallback");
-    }, undefined, { timeout: 45000 }).catch(explain);
+      if (state?.assetsSettled !== "true" || state.psoWarm !== "true" ||
+          !["ready", "fallback"].includes(state.shaderState)) return false;
+      const api = await import("./editor-runtime.js");
+      const { memory } = await api.default();
+      if (api.editor_streaming_snapshot() !== 0) return false;
+      const bytes = new Uint8Array(memory.buffer, api.engine_output_ptr(), api.engine_output_len());
+      const { budget } = JSON.parse(new TextDecoder().decode(bytes));
+      return ids.every(id => budget.files.some(f => f.uid === id && f.stage === "GPU"));
+    }, geometry, { timeout: 45000, polling: 100 }).catch(explain);
     assert.match(await canvas.getAttribute("data-backend"), /BrowserWebGpu/);
-    assert.equal(await canvas.getAttribute("data-shader-state"), chart.builtin ? "fallback" : "ready");
     assert.equal(await views.inputValue(), "near");
     await check({ page, canvas, views });
+    assert.equal(await canvas.getAttribute("data-shader-state"), chart.builtin ? "fallback" : "ready");
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();

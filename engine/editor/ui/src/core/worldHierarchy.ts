@@ -2,13 +2,13 @@ type Vec = [number, number, number];
 export interface Cursor { world: number; instance: number; version: string; sequence: number }
 export interface LiveRow {
   entity: string; path: number[] | null; parent: string | null; name: string; order: number;
-  visible?: boolean; level?: boolean;
+  visible?: boolean; level?: boolean; source_parent?: number | null;
 }
 export interface IndexRow {
   id: number; parent: number | null; order: number; name: string; cell: string | null;
   bounds: [Vec, Vec];
 }
-export interface Page { cursor: Cursor; rows: LiveRow[]; removed: string[]; snapshot: boolean }
+export interface Page { cursor: Cursor; rows: LiveRow[]; removed: string[]; deleted?: number[]; snapshot: boolean }
 export interface TreeNode {
   key: string; name: string; order: number; parent: string; live?: LiveRow;
   bounds?: [Vec, Vec]; cell?: string | null;
@@ -26,6 +26,7 @@ export class WorldHierarchy {
   cursor: Cursor | null = null;
   world = 0;
   private source = new Map<string, IndexRow>();
+  private deleted = new Set<string>();
   private handles = new Map<string, string>();
   private nodes = new Map<string, TreeNode>();
   private children = new Map<string, Group>();
@@ -45,6 +46,7 @@ export class WorldHierarchy {
     this.cursor = null;
     this.indexVersion = "";
     this.source.clear();
+    this.deleted.clear();
     this.nodes.clear();
     this.children.clear();
     this.handles.clear();
@@ -70,12 +72,13 @@ export class WorldHierarchy {
   }
   private update(key: string, live?: LiveRow) {
     const old = this.nodes.get(key);
-    const src = this.source.get(key);
+    const src = this.deleted.has(key) ? undefined : this.source.get(key);
+    const sourceParent = live?.source_parent !== undefined ? live.source_parent : src?.parent;
     const parent = (live?.parent && this.handles.get(live.parent)) ??
-      (src?.parent && (!live || this.source.get(String(src.parent))?.cell == null) ? String(src.parent) :
+      (sourceParent && !key.includes("/") ? String(sourceParent) :
         key.includes("/") ? key.slice(0, key.lastIndexOf("/")) : "");
-    const order = src && parent === String(src.parent) && !live?.parent ? src.order : live?.order ?? src?.order ?? 0;
-    const name = live?.name || src?.name || key;
+    const order = live?.order ?? src?.order ?? 0;
+    const name = live?.name ?? src?.name ?? key;
     if (old && (live || src) && old.parent === parent && old.order === order) {
       if (this.query && old.name !== name) this.invalidate(parent);
       Object.assign(old, { name, live, bounds: src?.bounds, cell: src?.cell });
@@ -112,13 +115,22 @@ export class WorldHierarchy {
       this.subscribe(this.world);
     }
     this.cursor = c;
+    for (const id of page.deleted ?? []) {
+      const key = String(id);
+      this.deleted.add(key);
+      this.update(key);
+    }
     for (const id of removed) {
       const key = this.handles.get(id);
       if (key && this.nodes.get(key)?.live?.entity === id) this.update(key);
       this.handles.delete(id);
     }
     for (const row of rows) this.handles.set(row.entity, identity(row));
-    for (const row of rows) this.update(identity(row), row);
+    for (const row of rows) {
+      const key = identity(row);
+      this.deleted.delete(key);
+      this.update(key, row);
+    }
     return snapshot || rows.length > 0 || removed.length > 0;
   }
   expanded(key: string) { return !this.collapsed.has(key); }

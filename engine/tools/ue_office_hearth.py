@@ -196,7 +196,7 @@ def candles(scene, assets, group, write_texture, emit):
         ),
         encoding="utf8",
     )
-    render = {"mesh": char, "materials": [material], "cast_shadow": False, "receive_shadow": False}
+    render = {"mesh": char, "draw_materials": [material], "cast_shadow": False, "receive_shadow": False}
     for i, p in enumerate(
         [
             (-8.6818, 1.3586, 4.998),
@@ -275,7 +275,7 @@ def add_fire(scene, assets, heat, write_texture, rebuild):
         src = fields(settings)
         src += "\n[emissive_animation]\n" + fields({"columns": 8, "rows": 8, "fps": 24.0})
         (assets / f"materials/{name}.material.toml").write_text(src, encoding="utf8")
-        return {"mesh": index, "materials": [mat], "cast_shadow": False, "receive_shadow": False}
+        return {"mesh": index, "draw_materials": [mat], "cast_shadow": False, "receive_shadow": False}
 
     for i, z in enumerate((0.16, 0.078, 0.0, -0.08, -0.166)):
         name = f"Embers_{i}"

@@ -194,14 +194,14 @@ def build_scene(data, materials, ibl, args, lighting_key, dual):
         mat = [materials[m] for m in record["materials"]]
         key = record["name"] if record["dynamic"] else None
         glass = all(m.endswith(("_glass", "_bulb", "_RainGlass", "LanternGlass", "LanternCore", "SillDiffuser")) for m in record["materials"])
-        renderer = dict(mesh=record["mesh"], materials=mat, cast_shadow=not glass, receive_shadow=True)
+        renderer = dict(mesh=record["mesh"], draw_materials=mat, cast_shadow=not glass, receive_shadow=True)
         if not key and record["name"] in maps:
             renderer["lightmap"] = maps[record["name"]]
         add(record["name"], key, parent=interactive if key else static,
             mesh_renderer=renderer, **(record["dynamic"] or {}))
     surface = wet.generate(quality=args.ripples)
     for key, level, mesh in water():
-        renderer = dict(mesh=mesh, materials=[surface], cast_shadow=False, receive_shadow=True)
+        renderer = dict(mesh=mesh, draw_materials=[surface], cast_shadow=False, receive_shadow=True)
         # Only the near pool receives a mirrored view. Small pools use SSR.
         if key == "puddles":
             renderer["reflection_plane"] = [0., 1., 0., 0.]

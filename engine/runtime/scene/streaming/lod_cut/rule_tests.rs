@@ -23,12 +23,7 @@ fn tower_world() -> (World, Entity) {
             leased_lods: SmallVec::new(),
             tiers: [30., 80., 160., 300.]
                 .into_iter()
-                .enumerate()
-                .map(|(i, t)| LodTierRef {
-                    mesh: AssetUid([1 + i as u8; 16]),
-                    materials: Box::default(),
-                    use_renderer_mesh: false,
-                    use_renderer_materials: false,
+                .map(|t| LodTierRef {
                     enter_threshold: t,
                     exit_threshold: t * 1.1,
                     preload_margin: 0.,

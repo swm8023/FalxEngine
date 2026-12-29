@@ -172,27 +172,17 @@ impl MeshAsset {
     }
 
     /// One result per geometry range. Missing assignments use the engine's fallback.
-    /// Positional assignments only apply to the specific mesh that declared them.
     pub fn resolved_materials(
         &self,
-        positional: &[Option<AssetUid>],
         authored: &[MaterialOverride],
         gameplay: &[MaterialOverride],
         lod: u8,
     ) -> Vec<Option<AssetUid>> {
         self.submeshes
             .iter()
-            .enumerate()
-            .map(|(index, sub)| {
+            .map(|sub| {
                 MaterialOverride::resolve(gameplay, &sub.slot_id, lod)
                     .or_else(|| MaterialOverride::resolve(authored, &sub.slot_id, lod))
-                    .or_else(|| {
-                        positional
-                            .get(index)
-                            .copied()
-                            .flatten()
-                            .filter(|id| !id.is_nil())
-                    })
                     .or_else(|| sub.default_material.filter(|id| !id.is_nil()))
             })
             .collect()
@@ -1626,6 +1616,12 @@ impl RenderBundle {
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneAsset {
+    /// Source preview definitions. Cooked maps carry file-local model tables.
+    #[serde(skip)]
+    pub models: std::collections::BTreeMap<
+        crate::fileloader::uid::AssetUid,
+        crate::scene::components::MeshDefinition,
+    >,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_partition: Option<crate::fileloader::world_format::WorldPartitionSettings>,
     pub lighting_path: LightingPath,
@@ -1714,31 +1710,13 @@ pub(super) fn validate_scene_entities(
         let projection = projection?;
         let e = &projection.render;
         order.add(row.id, u32::MAX, &projection.hierarchy)?;
-        // Only legacy data requires a mutable copy for migration. The original
-        // row and its projection retain their source representation.
-        let canonical = row.canonical_record()?;
-        let row = canonical.as_ref();
         for (key, value) in &row.components {
             if !PreparedRecord::projected(key) {
                 (reg.get(key)?.validate)(value)
                     .map_err(|err| Error(format!("entity {} {key}: {err}", row.id)))?;
             }
         }
-        if projection.lod.as_ref().is_some_and(|lod| {
-            lod.levels
-                .iter()
-                .any(|t| !t.mesh.is_nil() || !t.materials.is_empty())
-        }) {
-            let mut normalized = row.clone();
-            normalized.normalize_lod_meshes()?;
-            normalized.validate_values(
-                false,
-                normalized.read::<MeshRendererData>()?.as_ref(),
-                normalized.read::<LodSpec>()?.as_ref(),
-            )?;
-        } else {
-            row.validate_values(false, e.mesh_renderer.as_ref(), projection.lod.as_ref())?;
-        }
+        row.validate_values(false, e.mesh_renderer.as_ref(), projection.lod.as_ref())?;
         ensure(e.transform.valid(), "invalid entity transform")?;
         if let Some(cam) = &e.camera {
             ensure(cam.pose.valid(), "invalid camera pose")?;
@@ -1803,6 +1781,9 @@ impl SceneAsset {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
+        for row in &self.entities {
+            row.validate_model_fields()?;
+        }
         let data = serde_json::to_vec(self).map_err(|e| Error(e.to_string()))?;
         let mut w = Writer::default();
         w.bytes(SCENE_V3_MAGIC);
@@ -1822,6 +1803,9 @@ impl SceneAsset {
         r.done()?;
         let scene: Self = serde_json::from_slice(data).map_err(|e| Error(e.to_string()))?;
         scene.validate()?;
+        for row in &scene.entities {
+            row.validate_model_fields()?;
+        }
         Ok(scene)
     }
 }
@@ -1947,8 +1931,9 @@ impl CookedAsset {
             Self::UiLayout(u) => u.encode(),
             Self::Behavior(s) => s.encode(),
             Self::Font(f) => f.encode(),
-            Self::WorldManifest(w) => w.encode(),
-            Self::Cell(s) => s.encode(),
+            Self::WorldManifest(_) | Self::Cell(_) => Err(Error(
+                "a map must be built with its directory and Cell tables before encoding".into(),
+            )),
             Self::Map(m) => m.encode(),
             Self::MapCell(c, _) => c.encode(),
         }
@@ -1958,7 +1943,6 @@ impl CookedAsset {
         let raw = decompress_fcook_if_zstd(bytes)?;
         let bytes = raw.as_ref();
         use super::world_format::cell_codec as maps;
-        let versioned = bytes.get(8..12) == Some(&maps::MAP_VERSION.to_le_bytes());
         Ok(match kind {
             ResourceKind::Scene => Self::Scene(SceneAsset::decode(bytes)?),
             ResourceKind::Mesh => Self::Mesh(MeshAsset::decode(bytes)?),
@@ -1970,15 +1954,11 @@ impl CookedAsset {
             ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
             ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
             ResourceKind::Font => Self::Font(FontAsset::decode(bytes)?),
-            ResourceKind::WorldManifest if versioned => {
-                Self::Map(maps::MapEntry::decode(bytes)?.into())
-            }
-            ResourceKind::Cell if versioned => Self::MapCell(
+            ResourceKind::WorldManifest => Self::Map(maps::MapEntry::decode(bytes)?.into()),
+            ResourceKind::Cell => Self::MapCell(
                 maps::DecodedCell::decode(bytes)?.into(),
                 maps::digest(bytes),
             ),
-            ResourceKind::WorldManifest => Self::WorldManifest(WorldManifest::decode(bytes)?),
-            ResourceKind::Cell => Self::Cell(CellAsset::decode(bytes)?),
         })
     }
 
@@ -2064,25 +2044,6 @@ mod tests {
                 name: "fallback".into(),
                 bytes: vec![0, 1, 0, 0],
             }),
-            CookedAsset::WorldManifest(WorldManifest {
-                world_uid: AssetUid::deterministic("test", "world"),
-                name: "World".into(),
-                lighting_path: LightingPath::default(),
-                post_process: PostProcessSettings::default(),
-                spatial_axes: SpatialAxes::Xz,
-                buckets: StreamingBucketConfig::default_buckets(),
-                data_layers: vec![],
-                persistent_cell: AssetUid::deterministic("test", "cell0"),
-                cells: vec![],
-                groups: vec![],
-            }),
-            CookedAsset::Cell(CellAsset {
-                cell_id: CellId::PERSISTENT,
-                name: "Cell0".into(),
-                local_offset: Transform::default(),
-                entities: vec![],
-                asset_summary: vec![],
-            }),
         ];
         for sample in samples {
             let expected_kind = sample.kind();
@@ -2126,6 +2087,7 @@ mod tests {
     #[test]
     fn scene_lighting_path_versioned_payload() {
         let mut scene = SceneAsset {
+            models: Default::default(),
             world_partition: None,
             lighting_path: LightingPath::Deferred,
             post_process: Default::default(),
@@ -2223,10 +2185,8 @@ mod tests {
     fn interior_lighting_roundtrip_and_invalid_placements() {
         let tex = AssetUid::deterministic("test", "GI");
         let renderer = MeshRendererData {
-            lod_meshes: vec![],
             material_overrides: vec![],
             mesh: AssetUid::deterministic("test", "desk"),
-            materials: vec![None],
             cast_shadow: true,
             receive_shadow: true,
             reflection_plane: None,
@@ -2242,6 +2202,7 @@ mod tests {
             }),
         };
         let mut scene = SceneAsset {
+            models: Default::default(),
             world_partition: None,
             lighting_path: Default::default(),
             name: "Study".into(),
@@ -2594,6 +2555,7 @@ mod tests {
         );
 
         let scene = SceneAsset {
+            models: Default::default(),
             world_partition: None,
             lighting_path: Default::default(),
             post_process: Default::default(),
@@ -2630,10 +2592,12 @@ mod tests {
                     },
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
+                        material_overrides: vec![MaterialOverride {
+                            slot: "main".into(),
+                            material: mat_uid,
+                            lod: None,
+                        }],
                         mesh: mesh_uid,
-                        materials: vec![Some(mat_uid)],
                         cast_shadow: true,
                         receive_shadow: true,
                         lightmap: None,

@@ -170,11 +170,6 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
   let raf = 0;
   let rendering = false;
   const assetStream: RuntimeHandle["assetStream"] = {
-    open: async (rescan) => {
-      const { value } = await request("open", [rescan]);
-      snapshot = undefined;
-      return value;
-    },
     preview: async (uid, platform, retain) => {
       await request("preview", [uid, platform, retain]);
       snapshot = undefined;

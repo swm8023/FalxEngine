@@ -7,6 +7,7 @@ import { ToggleSwitch } from "@/components/properties/SelectAndFlags";
 import { VectorInput } from "@/components/properties/VectorInput";
 import { confirmRemoval } from "@/core/entityReferences";
 import { MapInspector } from "./inspector/MapInspector";
+import { MeshDefinitionEditor } from "./inspector/MeshDefinitionEditor";
 import { ComponentInspector } from "./ComponentInspector";
 import { useMotion } from "@/core/motion";
 import { MotionInspector } from "./MotionPreview";
@@ -571,7 +572,13 @@ function TransformSection({
     const st = useEditorStore.getState();
     if (st.projectEpoch !== projectEpoch || st.snapshot.activeScene !== activeScene) return;
     const { bridge } = st;
-    const current = st.snapshot.scene?.entities.find((e) => e.id === entity.id);
+    const current = bridge?.maps ? bridge.maps.selectedEntity : st.snapshot.scene?.entities.find((e) => e.id === entity.id);
+    if (current?.id !== entity.id) return;
+    if (bridge?.maps && nextVec === null) {
+      bridge.maps.command("cancel");
+      bridge.maps.refresh();
+      return;
+    }
     if (!bridge || !current) return;
     const next = {
       position: [...current.position] as [number, number, number],
@@ -727,7 +734,7 @@ export const InspectorPanel: React.FC = () => {
 
   const mapInspector = bridge?.maps && activeTab.kind === "scene" && (playLocked || !asset) ? bridge.maps : undefined;
   const showToolbar =
-    (activeTab.kind === "scene" && Boolean(entity)) ||
+    (activeTab.kind === "scene" && !!(entity || mapInspector)) ||
     activeTab.kind === "material" ||
     activeTab.kind === "model" ||
     activeTab.kind === "texture";
@@ -790,7 +797,8 @@ export const InspectorPanel: React.FC = () => {
             <span>Play Mode 运行中（检查器只读锁定，点击 Stop 后恢复编辑）</span>
           </div>
         )}
-        {mapInspector && <MapInspector maps={mapInspector}/>}
+        {mapInspector && <MapInspector maps={mapInspector} searchQuery={searchQuery}
+          showDescriptions={inspectorShowDescriptions} TransformSection={TransformSection}/>}
         <div style={playLocked ? { pointerEvents: "none", opacity: 0.65, display: "flex", flexDirection: "column", gap: 7 } : { display: "flex", flexDirection: "column", gap: 7 }}>
           {mapInspector ? null : activeTab.kind === "material" ? (
             snapshot.assets.find((a) => a.uid === activeTab.uid)?.subName ? (
@@ -919,6 +927,7 @@ export const InspectorPanel: React.FC = () => {
               <ShaderInspector key={asset.uid} uid={asset.uid} />
             ) : (
               <>
+                {asset.kind === "Mesh" && <MeshDefinitionEditor key={asset.uid} uid={asset.uid}/>}
                 {assetPreviewUrl && (
                   <div className="ins-asset-preview">
                     <img src={assetPreviewUrl} alt={asset.packagePath} />
@@ -961,9 +970,10 @@ export const InspectorPanel: React.FC = () => {
                         id="ins-place-mesh"
                         type="button"
                         className="btn"
-                        onClick={() => {
+                        onClick={async () => {
                           if (!bridge) return;
                           try {
+                            await bridge.readAssetDocument?.(asset.uid);
                             bridge.addEntity("mesh", 0, asset.uid);
                             syncFromBridge();
                           } catch (err) {

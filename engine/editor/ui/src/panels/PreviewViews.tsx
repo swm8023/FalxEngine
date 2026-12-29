@@ -195,10 +195,15 @@ export const PreviewViews: React.FC<{
     setPlaying(false);
     cursor.current = 0;
     showTime(0);
-    const entities = useEditorStore.getState().snapshot.scene?.entities ?? [];
-    const main = entities.find(e => e.camera?.is_main)?.camera ?? entities.find(e => e.camera)?.camera;
-    const pose = key ? views?.bookmarks.find(v => v.id === key)?.pose : main;
-    if (pose && show(pose, true)) setSelected(key);
+    try {
+      const entities = useEditorStore.getState().snapshot.scene?.entities ?? [];
+      const pose = key ? views?.bookmarks.find(v => v.id === key)?.pose
+        : bridge.maps ? bridge.maps.command<ViewPose>("main_camera")
+        : entities.find(e => e.camera?.is_main)?.camera ?? entities.find(e => e.camera)?.camera;
+      if (pose && show(pose, true)) setSelected(key);
+    } catch (error) {
+      useConsoleStore.getState().push(String(error), "error");
+    }
   };
   // Both reset controls stop playback and clear the selected bookmark.
   useImperativeHandle(ref, () => ({ reset: () => choose("") }));

@@ -339,7 +339,7 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         match asset {
             CookedAsset::Scene(scene) => {
                 for rec in &scene.entities {
-                    for (uid, kind) in rec.initial_stream_dependencies() {
+                    for (uid, kind) in rec.initial_stream_dependencies_with_models(&scene.models) {
                         push(uid, kind);
                     }
                 }
@@ -357,7 +357,8 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
                 // mesh/texture loading; only persistent Cell 0 streams initial startup assets.
                 if cell.cell_id.is_persistent() {
                     for rec in &cell.entities {
-                        for (uid, kind) in rec.initial_stream_dependencies() {
+                        for (uid, kind) in rec.initial_stream_dependencies_with_models(&cell.models)
+                        {
                             push(uid, kind);
                         }
                     }
@@ -584,10 +585,12 @@ mod tests {
                 transform: Default::default(),
                 visible: true,
                 mesh_renderer: Some(MeshRendererData {
-                    lod_meshes: vec![],
-                    material_overrides: vec![],
+                    material_overrides: vec![crate::fileloader::cooked::MaterialOverride {
+                        slot: "main".into(),
+                        material: mat_uid,
+                        lod: None,
+                    }],
                     mesh: mesh_uid,
-                    materials: vec![Some(mat_uid)],
                     cast_shadow: true,
                     receive_shadow: true,
                     lightmap: None,
@@ -736,6 +739,7 @@ mod tests {
 
         // Stage 2: Non-persistent CellAsset mounts metadata with ZERO heavy mesh fetches.
         let streamed_cell = CellAsset {
+            models: Default::default(),
             cell_id: CellId(1),
             name: "b256".into(),
             local_offset: Transform::default(),
@@ -747,10 +751,8 @@ mod tests {
                     transform: Transform::default(),
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
-                        lod_meshes: vec![],
                         material_overrides: vec![],
                         mesh: visible_mesh,
-                        materials: vec![None],
                         cast_shadow: true,
                         receive_shadow: true,
                         lightmap: None,
@@ -781,10 +783,8 @@ mod tests {
             transform: Transform::default(),
             visible: false,
             mesh_renderer: Some(MeshRendererData {
-                lod_meshes: vec![],
                 material_overrides: vec![],
                 mesh: hidden_mesh,
-                materials: vec![None],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -808,10 +808,8 @@ mod tests {
             transform: Transform::default(),
             visible: false,
             mesh_renderer: Some(MeshRendererData {
-                lod_meshes: vec![],
                 material_overrides: vec![],
                 mesh: always_mesh,
-                materials: vec![None],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -835,10 +833,8 @@ mod tests {
             transform: Transform::default(),
             visible: true,
             mesh_renderer: Some(MeshRendererData {
-                lod_meshes: vec![],
                 material_overrides: vec![],
                 mesh: visible_mesh,
-                materials: vec![None],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,

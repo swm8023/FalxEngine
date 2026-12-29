@@ -3,8 +3,7 @@ use crate::meta::CookPlatform;
 use falx_runtime::{
     fileloader::{cooked::MaterialOverride, ecs_asset::Record, world_format::LodMetric},
     scene::components::{
-        CellBoxMode, DisplayName, EditorOnly, Hierarchy, LevelRefSpec, LodSpec, MeshRendererSpec,
-        Pose,
+        CellBoxMode, DisplayName, EditorOnly, Hierarchy, LevelRefSpec, MeshRendererSpec, Pose,
     },
 };
 fn uid(i: u64) -> AssetUid {
@@ -32,24 +31,33 @@ fn cook_reuses_descriptors_across_instance_assignments() {
     use falx_runtime::{fileloader::cooked::CookedAsset, scene::assets::fallback_cube_mesh};
 
     let mut doc = Document::new("scene", uid(92), "repeated geometry".into());
+    let mut models = BTreeMap::new();
+    for i in [2, 3] {
+        let mut m =
+            crate::mesh_source::geometry_model(uid(1), &fallback_cube_mesh().geometry_info())
+                .unwrap();
+        m.uid = uid(100 + i);
+        let mut second = m.levels[0].clone();
+        second.geometry = uid(i);
+        m.levels.push(second);
+        m.lod.thresholds = vec![50., 250.];
+        m.lod.lod_range = Some(300.);
+        models.insert(m.uid, m);
+    }
     for id in 1..=10_000 {
         let mut r = row(id, id as f32);
-        let renderer = serde_json::json!({
-            "mesh":uid(1), "lod_meshes":[if id == 10_000 { uid(3) } else { uid(2) }],
-            "materials": if id == 1 { vec![uid(17)] } else { vec![] }
-        });
-        r.put(serde_json::from_value::<MeshRendererSpec>(renderer).unwrap());
-        r.put(
-            serde_json::from_value::<LodSpec>(serde_json::json!({
-                "levels":[{"threshold":50.},{"threshold":250.}], "lod_range":300.
-            }))
-            .unwrap(),
-        );
+        let model = &models[&uid(if id == 10_000 { 103 } else { 102 })];
+        let mut renderer: MeshRendererSpec =
+            serde_json::from_value(serde_json::json!({"mesh":model.uid})).unwrap();
+        if id == 1 {
+            renderer.set_material(&model.slots[0].id, None, Some(uid(17)));
+        }
+        r.put(renderer);
         doc.entities.push(r);
     }
     doc.next_id = 10_001;
     let mut loads = 0;
-    let inputs = resolve_inputs(&doc, |id| {
+    let inputs = resolve_inputs(&doc, &models, |id| {
         loads += 1;
         project_geometry(id, "v1".into(), CookedAsset::Mesh(fallback_cube_mesh()))
     })
@@ -60,6 +68,7 @@ fn cook_reuses_descriptors_across_instance_assignments() {
     assert_ne!(model(1).version, model(10_000).version);
     assert_eq!(inputs[&1].rule.as_ref().unwrap().thresholds, [50., 250.]);
     assert_eq!(inputs[&1].range, Some(300.));
+    assert_eq!(inputs[&1].overrides[0].material, uid(17));
     assert!(inputs[&2].overrides.is_empty());
 }
 
@@ -130,8 +139,7 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
         foundation::WorldId,
         residency::AssetLifecycleManager,
         scene::{
-            AssetStore, CompactMeshRenderer, LodCutNode, MeshDescriptors, MeshRenderer, World,
-            WorldTransform,
+            AssetStore, LodCutNode, MeshDescriptors, MeshRenderer, World, WorldTransform,
             components::MaterialSource,
             streaming::{
                 StreamingSource, install_cell_models,
@@ -163,7 +171,7 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
         assert!(
             world
                 .ecs
-                .get::<CompactMeshRenderer>(destinations[0].unwrap())
+                .get::<MeshRenderer>(destinations[0].unwrap())
                 .is_none()
         );
         install_cell_models(&mut world.ecs, platform, cell, &destinations).unwrap();
@@ -179,7 +187,7 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
     assert_eq!(rules.references(receipt.index), 4);
     let descriptors = world.ecs.resource::<MeshDescriptors>();
     assert_eq!(descriptors.len(), 2);
-    let renderer = |i: usize| world.ecs.get::<CompactMeshRenderer>(ids[i]).unwrap();
+    let renderer = |i: usize| world.ecs.get::<MeshRenderer>(ids[i]).unwrap();
     let handle = renderer(0).handle();
     assert_eq!(handle, renderer(3).handle());
     assert_eq!(descriptors.references(handle), 3);
@@ -188,7 +196,7 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
         Some(&275.)
     );
     for (i, expected) in [Some(2), Some(1), None, None].into_iter().enumerate() {
-        assert!(world.ecs.get::<MeshRenderer>(ids[i]).is_none());
+        assert!(world.ecs.get::<MeshRenderer>(ids[i]).is_some());
         let params = world.ecs.get::<EffectiveLod>(ids[i]).unwrap();
         assert_eq!(params.rule_index(), receipt.index);
         assert_eq!(params.max_range(), 300.);
@@ -197,7 +205,13 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
         if let Some(level) = node.target_lod {
             let draw = descriptors.resolve(renderer(i), level, &[]).unwrap();
             assert_eq!(draw.geometry, uid(10 + level as u64));
-            assert_eq!(node.tiers[level as usize].mesh, draw.geometry);
+            assert!(node.leased_lods.iter().any(|(tier, leases)| {
+                *tier == level
+                    && leases.iter().any(|lease| {
+                        lease.kind == falx_runtime::fileloader::uid::ResourceKind::Mesh
+                            && lease.uid == draw.geometry
+                    })
+            }));
             assert_eq!(draw.ranges.last().unwrap().material, Some(uid(5)));
             if level == 1 {
                 assert_eq!(draw.ranges[0].material, Some(uid(4)));

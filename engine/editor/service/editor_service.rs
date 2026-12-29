@@ -1,11 +1,11 @@
 pub mod editor_changes;
 pub mod map_session;
-pub mod world_events;
 mod scene_change;
 mod streaming_commands;
+pub mod world_events;
 
 use crate::asset_ops;
-use crate::project::DirectoryProject;
+use crate::project::{DirectoryProject, new_renderer};
 use falx_build::{
     material_v2::MaterialTomlV2,
     meta::{CookPlatform, TextureMeta},
@@ -85,9 +85,45 @@ fn behavior_source(project: &DirectoryProject, uid: AssetUid) -> Result<&str> {
     .map_err(|e| Error(format!("{path}: {e}")))
 }
 
+pub(crate) fn validate_renderer_edit(
+    project: &DirectoryProject,
+    id: u32,
+    value: &mut Value,
+    replacing_model: bool,
+) -> Result<()> {
+    let mut renderer = falx_runtime::fileloader::ecs_asset::decode::<MeshRendererToml>(value)?;
+    if renderer.mesh.is_nil() {
+        return Ok(());
+    }
+    let model = project
+        .model(renderer.mesh)?
+        .ok_or_else(|| Error(format!("missing model {}", renderer.mesh)))?;
+    if replacing_model {
+        // Keep only assignments the new model can use. Replacing the model and
+        // dropping incompatible slots form a single reversible scene edit.
+        renderer.material_overrides.retain(|item| match item.lod {
+            Some(lod) => model
+                .levels
+                .get(lod as usize)
+                .is_some_and(|level| level.ranges.contains(&item.slot)),
+            None => model.slots.iter().any(|slot| slot.id == item.slot),
+        });
+        value["material_overrides"] = json!(renderer.material_overrides);
+    }
+    model.validate_renderer("edit", id, &renderer)
+}
+
 fn inspector_snapshot(project: &DirectoryProject, scene: &SceneToml) -> Result<Value> {
     let mut entities = vec![];
+    let mut models = BTreeMap::new();
     for r in &scene.entities {
+        if let Some(renderer) = r.read::<MeshRendererToml>()?
+            && !renderer.mesh.is_nil()
+            && let std::collections::btree_map::Entry::Vacant(entry) = models.entry(renderer.mesh)
+            && let Some(model) = project.model(renderer.mesh)?
+        {
+            entry.insert(model);
+        }
         let h = r.require::<Hierarchy>()?;
         let pose = r.require::<LocalTransform>()?.0;
         let mut v = json!({"id":r.id,"parent":h.parent,"order":h.order,"name":r.require::<Name>()?.0,
@@ -113,7 +149,7 @@ fn inspector_snapshot(project: &DirectoryProject, scene: &SceneToml) -> Result<V
         entities.push(v);
     }
     Ok(
-        json!({"uid":scene.uid,"name":scene.name,"entities":entities,"diagnostic":scene.check_refs().err().map(|e|e.0)}),
+        json!({"uid":scene.uid,"name":scene.name,"entities":entities,"models":models,"diagnostic":scene.check_refs().err().map(|e|e.0)}),
     )
 }
 
@@ -135,6 +171,34 @@ fn parent_model(entities: &[Record], mut parent: Option<u32>) -> Result<Mat4> {
         parent = parent_id(e);
     }
     Ok(model)
+}
+
+fn move_camera(
+    camera: &mut CameraToml,
+    parent: Mat4,
+    pose: Transform,
+    transform: Transform,
+) -> Result<()> {
+    let delta = Vec3::from_array(transform.translation) - Vec3::from_array(pose.translation);
+    let eye = Vec3::from_array(camera.eye);
+    let mut direction = Vec3::from_array(camera.look_at) - eye;
+    if pose.rotation != transform.rotation {
+        let basis = |rotation| {
+            parent
+                * Transform {
+                    rotation,
+                    ..Default::default()
+                }
+                .matrices()
+                .0
+        };
+        let turn = basis(transform.rotation) * basis(pose.rotation).inverse();
+        direction = turn.transform_vector3(direction).normalize() * direction.length();
+    }
+    let eye = eye + parent.transform_vector3(delta);
+    camera.eye = eye.to_array();
+    camera.look_at = (eye + direction).to_array();
+    validate_camera(camera)
 }
 
 fn validate_camera(camera: &CameraToml) -> Result<()> {
@@ -326,7 +390,7 @@ impl Editor {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        let mut source = self.project.active_scene_toml()?.editor_scene()?;
+        let mut source = self.project.preview_scene()?;
         source.lighting_path = self.project.settings.lighting_path;
         source.post_process = self.project.settings.post_process;
         app.dispatch(MountEditWorld {
@@ -1081,6 +1145,167 @@ impl Editor {
         Ok(())
     }
 
+    pub(crate) fn create_entity_record(
+        p: &DirectoryProject,
+        id: u32,
+        kind: &str,
+        parent: Option<u32>,
+        asset_uid: Option<AssetUid>,
+    ) -> Result<Record> {
+        let mut entity = SceneTemplate {
+            id,
+            parent,
+            name: format!("Entity {id}"),
+            position: [0.0, 0.5, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            visible: true,
+            mesh_renderer: None,
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        };
+
+        match kind {
+            "cube" => {
+                entity.name = format!("Cube {id}");
+                entity.mesh_renderer = Some(new_renderer(builtin_uids::cube_mesh(), None, true));
+            }
+            "plane" => {
+                entity.name = format!("Plane {id}");
+                entity.position = [0.0, 0.0, 0.0];
+                entity.scale = [6.0, 1.0, 6.0];
+                entity.mesh_renderer = Some(new_renderer(builtin_uids::plane_mesh(), None, false));
+            }
+            "sphere" => {
+                entity.name = format!("Sphere {id}");
+                entity.mesh_renderer = Some(new_renderer(builtin_uids::sphere_mesh(), None, true));
+            }
+            "mesh" => {
+                let uid =
+                    asset_uid.ok_or_else(|| Error("mesh entity requires asset uid".into()))?;
+                let model = p
+                    .model(uid)?
+                    .ok_or_else(|| Error(format!("missing model {uid}")))?;
+                let label = p
+                    .registry
+                    .get(uid)
+                    .or_else(|| p.registry.get(model.levels[0].geometry))
+                    .filter(|r| r.kind == ResourceKind::Mesh)
+                    .and_then(|r| r.package_path.as_str().rsplit('/').next())
+                    .unwrap_or("Model");
+                entity.name = format!("{label} {id}");
+                entity.position = [0.0, 0.0, 0.0];
+                entity.mesh_renderer = Some(new_renderer(uid, None, true));
+            }
+            "camera" => {
+                entity.name = format!("Camera {id}");
+                entity.position = [0.0, 1.5, 5.0];
+                entity.camera = Some(CameraToml {
+                    eye: entity.position,
+                    look_at: [0.0, 1.5, 0.0],
+                    fov_y: std::f32::consts::FRAC_PI_4,
+                    near: 0.1,
+                    far: 1000.0,
+                    is_main: false,
+                    exposure: 1.0,
+                });
+            }
+            "directional_light" => {
+                entity.name = format!("Directional Light {id}");
+                entity.position = [0.0, 5.0, 0.0];
+                entity.rotation = [-0.8, 0.5, 0.0];
+                entity.light = Some(LightToml {
+                    kind: LightKind::Directional,
+                    color: [1.0, 0.96, 0.9],
+                    intensity: 3.0,
+                    range: 30.0,
+                    inner_cone: 0.4,
+                    outer_cone: 0.6,
+                    cast_shadow: true,
+                    shadow_bias: 0.0025,
+                    source_radius: 0.,
+                    rect_size: [1., 1.],
+                    baked_diffuse: 0.,
+                    flicker: 0.,
+                });
+            }
+            "point_light" => {
+                entity.name = format!("Point Light {id}");
+                entity.position = [2.0, 2.5, 2.0];
+                entity.light = Some(LightToml {
+                    kind: LightKind::Point,
+                    color: [1.0, 0.85, 0.65],
+                    intensity: 6.0,
+                    range: 12.0,
+                    inner_cone: 0.4,
+                    outer_cone: 0.6,
+                    cast_shadow: false,
+                    shadow_bias: 0.002,
+                    source_radius: 0.,
+                    rect_size: [1., 1.],
+                    baked_diffuse: 0.,
+                    flicker: 0.,
+                });
+            }
+            "spot_light" => {
+                entity.name = format!("Spot Light {id}");
+                entity.position = [-2.0, 3.5, 2.0];
+                entity.rotation = [-0.9, -0.5, 0.0];
+                entity.light = Some(LightToml {
+                    kind: LightKind::Spot,
+                    color: [0.8, 0.9, 1.0],
+                    intensity: 10.0,
+                    range: 18.0,
+                    inner_cone: 0.35,
+                    outer_cone: 0.65,
+                    cast_shadow: false,
+                    shadow_bias: 0.002,
+                    source_radius: 0.,
+                    rect_size: [1., 1.],
+                    baked_diffuse: 0.,
+                    flicker: 0.,
+                });
+            }
+            "persistent_cell" => {
+                entity.name = "Persistent Cell".into();
+                entity.position = [0.0; 3];
+            }
+            "streaming_cell" => {
+                entity.name = "Streaming Cell".into();
+                entity.position = [0.0; 3];
+            }
+            "cell_box" => {
+                entity.name = format!("CellBox {id}");
+                entity.position = [0.0; 3];
+            }
+            "empty" => {
+                entity.name = format!("Group {id}");
+                entity.position = [0.0; 3];
+            }
+            other => return Err(Error(format!("unknown entity kind {other}"))),
+        }
+
+        let mut row = entity.create(0);
+        match kind {
+            "persistent_cell" => row.put(CellBox {
+                mode: CellBoxMode::Persistent,
+                ..Default::default()
+            }),
+            "streaming_cell" => row.put(CellBox {
+                mode: CellBoxMode::AutoPartition,
+                ..Default::default()
+            }),
+            "cell_box" => row.put(CellBox {
+                mode: CellBoxMode::Manual,
+                ..Default::default()
+            }),
+            _ => {}
+        }
+        Ok(row)
+    }
+
     pub fn add_entity(
         &mut self,
         kind: &str,
@@ -1095,184 +1320,7 @@ impl Editor {
                 )?;
             }
             let id = allocate(scene)?;
-            let mut entity = SceneTemplate {
-                id,
-                parent,
-                name: format!("Entity {id}"),
-                position: [0.0, 0.5, 0.0],
-                rotation: [0.0; 3],
-                scale: [1.0; 3],
-                visible: true,
-                mesh_renderer: None,
-                light: None,
-                camera: None,
-                environment: None,
-                animator: None,
-            };
-
-            match kind {
-                "cube" => {
-                    entity.name = format!("Cube {id}");
-                    entity.mesh_renderer = Some(MeshRendererToml {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
-                        mesh: builtin_uids::cube_mesh(),
-                        materials: vec![Some(builtin_uids::default_material())],
-                        cast_shadow: true,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: 1,
-                    });
-                }
-                "plane" => {
-                    entity.name = format!("Plane {id}");
-                    entity.position = [0.0, 0.0, 0.0];
-                    entity.scale = [6.0, 1.0, 6.0];
-                    entity.mesh_renderer = Some(MeshRendererToml {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
-                        mesh: builtin_uids::plane_mesh(),
-                        materials: vec![Some(builtin_uids::default_material())],
-                        cast_shadow: false,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: 1,
-                    });
-                }
-                "sphere" => {
-                    entity.name = format!("Sphere {id}");
-                    entity.mesh_renderer = Some(MeshRendererToml {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
-                        mesh: builtin_uids::sphere_mesh(),
-                        materials: vec![Some(builtin_uids::default_material())],
-                        cast_shadow: true,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: 1,
-                    });
-                }
-                "mesh" => {
-                    let uid =
-                        asset_uid.ok_or_else(|| Error("mesh entity requires asset uid".into()))?;
-                    let rec = p
-                        .registry
-                        .get(uid)
-                        .ok_or_else(|| Error("mesh asset not found".into()))?;
-                    let label = rec
-                        .package_path
-                        .as_str()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("Model");
-                    entity.name = format!("{label} {id}");
-                    entity.position = [0.0, 0.0, 0.0];
-                    entity.mesh_renderer = Some(MeshRendererToml {
-                        lod_meshes: vec![],
-                        material_overrides: vec![],
-                        mesh: uid,
-                        materials: Vec::new(),
-                        cast_shadow: true,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: 1,
-                    });
-                }
-                "directional_light" => {
-                    entity.name = format!("Directional Light {id}");
-                    entity.position = [0.0, 5.0, 0.0];
-                    entity.rotation = [-0.8, 0.5, 0.0];
-                    entity.light = Some(LightToml {
-                        kind: LightKind::Directional,
-                        color: [1.0, 0.96, 0.9],
-                        intensity: 3.0,
-                        range: 30.0,
-                        inner_cone: 0.4,
-                        outer_cone: 0.6,
-                        cast_shadow: true,
-                        shadow_bias: 0.0025,
-                        source_radius: 0.,
-                        rect_size: [1., 1.],
-                        baked_diffuse: 0.,
-                        flicker: 0.,
-                    });
-                }
-                "point_light" => {
-                    entity.name = format!("Point Light {id}");
-                    entity.position = [2.0, 2.5, 2.0];
-                    entity.light = Some(LightToml {
-                        kind: LightKind::Point,
-                        color: [1.0, 0.85, 0.65],
-                        intensity: 6.0,
-                        range: 12.0,
-                        inner_cone: 0.4,
-                        outer_cone: 0.6,
-                        cast_shadow: false,
-                        shadow_bias: 0.002,
-                        source_radius: 0.,
-                        rect_size: [1., 1.],
-                        baked_diffuse: 0.,
-                        flicker: 0.,
-                    });
-                }
-                "spot_light" => {
-                    entity.name = format!("Spot Light {id}");
-                    entity.position = [-2.0, 3.5, 2.0];
-                    entity.rotation = [-0.9, -0.5, 0.0];
-                    entity.light = Some(LightToml {
-                        kind: LightKind::Spot,
-                        color: [0.8, 0.9, 1.0],
-                        intensity: 10.0,
-                        range: 18.0,
-                        inner_cone: 0.35,
-                        outer_cone: 0.65,
-                        cast_shadow: false,
-                        shadow_bias: 0.002,
-                        source_radius: 0.,
-                        rect_size: [1., 1.],
-                        baked_diffuse: 0.,
-                        flicker: 0.,
-                    });
-                }
-                "persistent_cell" => {
-                    entity.name = "Persistent Cell".into();
-                    entity.position = [0.0; 3];
-                }
-                "streaming_cell" => {
-                    entity.name = "Streaming Cell".into();
-                    entity.position = [0.0; 3];
-                }
-                "cell_box" => {
-                    entity.name = format!("CellBox {id}");
-                    entity.position = [0.0; 3];
-                }
-                "empty" => {
-                    entity.name = format!("Group {id}");
-                    entity.position = [0.0; 3];
-                }
-                other => return Err(Error(format!("unknown entity kind {other}"))),
-            }
-
-            let mut row = entity.create(0);
-            match kind {
-                "persistent_cell" => row.put(CellBox {
-                    mode: CellBoxMode::Persistent,
-                    ..Default::default()
-                }),
-                "streaming_cell" => row.put(CellBox {
-                    mode: CellBoxMode::AutoPartition,
-                    ..Default::default()
-                }),
-                "cell_box" => row.put(CellBox {
-                    mode: CellBoxMode::Manual,
-                    ..Default::default()
-                }),
-                _ => {}
-            }
+            let row = Self::create_entity_record(p, id, kind, parent, asset_uid)?;
             scene.entities.push(row);
             Ok(id)
         })
@@ -1441,27 +1489,7 @@ impl Editor {
             let pose = current.require::<LocalTransform>()?.0;
             if let Some(mut camera) = current.read::<CameraToml>()? {
                 let parent = parent_model(&scene.entities, parent_id(current))?;
-                let delta =
-                    Vec3::from_array(transform.translation) - Vec3::from_array(pose.translation);
-                let eye = Vec3::from_array(camera.eye);
-                let mut direction = Vec3::from_array(camera.look_at) - eye;
-                if pose.rotation != transform.rotation {
-                    let basis = |rotation| {
-                        parent
-                            * Transform {
-                                rotation,
-                                ..Default::default()
-                            }
-                            .matrices()
-                            .0
-                    };
-                    let turn = basis(transform.rotation) * basis(pose.rotation).inverse();
-                    direction = turn.transform_vector3(direction).normalize() * direction.length();
-                }
-                let eye = eye + parent.transform_vector3(delta);
-                camera.eye = eye.to_array();
-                camera.look_at = (eye + direction).to_array();
-                validate_camera(&camera)?;
+                move_camera(&mut camera, parent, pose, transform)?;
                 scene.entities[index].put(camera);
             }
             scene.entities[index].put(LocalTransform(transform));
@@ -1490,12 +1518,22 @@ impl Editor {
         slot: usize,
         material: Option<AssetUid>,
     ) -> Result<()> {
-        ensure(slot < 65536, "material slot out of range")?;
-        self.edit_mesh(id, |m| {
-            if m.materials.len() <= slot {
-                m.materials.resize(slot + 1, None);
-            }
-            m.materials[slot] = material;
+        self.transaction_active_scene(|project, scene| {
+            let row = row_mut(scene, id)?;
+            let mut renderer = row.require::<MeshRendererToml>()?;
+            // The desktop/Web bridge passes a displayed slot number. Resolve it
+            // once against the selected model, then persist only its stable ID.
+            let model = project
+                .model(renderer.mesh)?
+                .ok_or_else(|| Error(format!("model {} is not loaded", renderer.mesh)))?;
+            let slot = model
+                .slots
+                .get(slot)
+                .ok_or_else(|| Error("material slot out of range".into()))?;
+            renderer.set_material(&slot.id, None, material);
+            model.validate_renderer("edit", id, &renderer)?;
+            row.put(renderer);
+            Ok(())
         })
     }
     pub fn set_entity_shadows(&mut self, id: u32, cast: bool, receive: bool) -> Result<()> {
@@ -1842,12 +1880,15 @@ impl Editor {
             desc.addable,
             "component is required or not applicable to scenes",
         )?;
-        self.transaction_active_scene_with_mode(commit, false, |_, scene| {
+        self.transaction_active_scene_with_mode(commit, false, |project, scene| {
             let row = row_mut(scene, id)?;
             if let Some(mut v) = value {
                 ensure(v.is_object(), "expected component object")?;
                 if v.get("version").is_none() {
                     v["version"] = json!(desc.version);
+                }
+                if key == MeshRendererToml::KEY {
+                    validate_renderer_edit(project, id, &mut v, false)?;
                 }
                 (desc.validate)(&v)?;
                 row.components.insert(key.into(), v);
@@ -1948,6 +1989,9 @@ impl Editor {
             } else {
                 fields.remove(field);
             }
+            if key == MeshRendererToml::KEY {
+                validate_renderer_edit(project, id, data, parents.is_empty() && field == "mesh")?;
+            }
             (desc.validate)(data)?;
             if key == CameraToml::KEY && field == "is_main" && data["is_main"] == json!(true) {
                 for other in &mut scene.entities {
@@ -1970,6 +2014,12 @@ impl Editor {
             .active_scene_toml()
             .and_then(|scene| inspector_snapshot(&self.project, &scene))
             .ok();
+        self.workspace_state_json(scene)
+    }
+
+    /// The Map workbench only requests project data here. The hierarchy
+    /// and the inspected row are live projections of the selected World.
+    pub fn workspace_state_json(&self, scene: Option<Value>) -> String {
         let behaviors: BTreeMap<_, _> = self
             .project
             .registry
@@ -2728,12 +2778,35 @@ mod tests {
             Some(0),
         );
         let model_uid = editor.import_asset("props", "turret.glb", glb).unwrap();
+        for mesh in
+            editor.project.registry.records.values().filter(|r| {
+                r.source_file == "assets/props/turret.glb" && r.kind == ResourceKind::Mesh
+            })
+        {
+            let model = editor.project.registry.model(mesh.uid).unwrap();
+            assert_eq!(model.levels[0].geometry, mesh.uid);
+            assert!(
+                editor
+                    .project
+                    .files
+                    .contains_key(&falx_build::mesh_source::model_path(mesh.uid))
+            );
+        }
         let minsp =
             asset_ops::inspect_model(&mut editor.project, model_uid, CookPlatform::Web).unwrap();
         assert_eq!(minsp.animations.len(), 1);
         editor
-            .override_model_slot(model_uid, "turret:0", Some(mat_uid), CookPlatform::Web)
+            .override_model_slot(
+                model_uid,
+                &minsp.material_slots[0].slot_key,
+                Some(mat_uid),
+                CookPlatform::Web,
+            )
             .unwrap();
+        assert_eq!(
+            editor.project.registry.model(model_uid).unwrap().slots[0].default_material,
+            Some(mat_uid)
+        );
         let extracted_anim = editor
             .extract_model_sub_asset(model_uid, "turntable", "anims")
             .unwrap();
@@ -3465,7 +3538,7 @@ mod tests {
         use falx_runtime::foundation::WorldId;
         use falx_runtime::gameplay::{PlayConfig, WORLD_PLAY};
         use falx_runtime::scene::components::{
-            CellBox, CellBoxMode, LevelRefSpec, LodLevelSpec, LodSpec,
+            CellBox, CellBoxMode, LevelSpec, LodLevelSpec, LodSpec,
         };
 
         let mut editor = Editor::new(DirectoryProject::new("StreamEditTest"));
@@ -3519,8 +3592,8 @@ mod tests {
             .clone();
 
         // A lightless child Level with its own file and stable local IDs.
-        let tower_mesh = AssetUid::deterministic("edit.stream", "tower_mesh");
-        let far_prop_mesh = AssetUid::deterministic("edit.stream", "far_prop");
+        let tower_mesh = builtin_uids::cube_mesh();
+        let far_prop_mesh = builtin_uids::sphere_mesh();
         {
             let mut sub_doc = Document::new("scene", sub_uid, "Outpost".into());
             sub_doc.next_id = 10;
@@ -3538,14 +3611,11 @@ mod tests {
                 scale: [1.0; 3],
             });
             r.put(Visible { value: true });
+            r.put(new_renderer(tower_mesh, None, true));
             r.put(LodSpec {
                 metric: LodMetric::Distance,
-                lod_range: 200.0,
-                levels: vec![LodLevelSpec {
-                    mesh: tower_mesh,
-                    materials: vec![None],
-                    threshold: 200.0,
-                }],
+                lod_range: Some(200.0),
+                levels: vec![LodLevelSpec { threshold: 200.0 }],
                 ..LodSpec::default()
             });
             sub_doc.entities.push(r);
@@ -3581,42 +3651,39 @@ mod tests {
             scale: [1.0; 3],
         });
         far_prop.put(Visible { value: true });
+        far_prop.put(new_renderer(far_prop_mesh, None, true));
         far_prop.put(LodSpec {
             metric: LodMetric::Distance,
-            lod_range: 64.0,
-            levels: vec![LodLevelSpec {
-                mesh: far_prop_mesh,
-                materials: vec![None],
-                threshold: 64.0,
-            }],
+            lod_range: Some(64.0),
+            levels: vec![LodLevelSpec { threshold: 64.0 }],
             ..LodSpec::default()
         });
 
-        let mut level_ref = Record::new(next_base + 2);
-        level_ref.put(LodSpec {
-            lod_range: 200.,
+        let mut level = Record::new(next_base + 2);
+        level.put(LodSpec {
+            lod_range: Some(200.),
             ..Default::default()
         });
-        level_ref.put(DisplayName {
+        level.put(DisplayName {
             value: "OutpostRef".into(),
         });
-        level_ref.put(Hierarchy {
+        level.put(Hierarchy {
             parent: Some(stream_id),
             order: 2,
         });
-        level_ref.put(Pose {
+        level.put(Pose {
             translation: [400.0, 0.0, 0.0],
             rotation: [0.0; 3],
             scale: [1.0; 3],
         });
-        level_ref.put(Visible { value: true });
-        level_ref.put(LevelRefSpec {
+        level.put(Visible { value: true });
+        level.put(LevelSpec {
             scene: sub_uid,
             data_layers: vec!["outpost".into()],
         });
 
         main_scene.entities.push(far_prop);
-        main_scene.entities.push(level_ref);
+        main_scene.entities.push(level);
         let main_path = editor.project.active_scene_path().unwrap();
         let main_bytes = main_scene.to_toml_bytes().unwrap();
         editor
@@ -3718,12 +3785,12 @@ mod tests {
         assert!(pending.writes.contains(&main_path));
         assert!(
             !pending.writes.contains(&sub_path),
-            "unloaded LevelRef file must never be marked for overwrite on main scene save"
+            "unloaded Level file must never be marked for overwrite on main scene save"
         );
         editor.project.flush_scene().unwrap();
         assert_eq!(
             editor.project.files[&sub_path], original_sub_bytes,
-            "unloaded LevelRef .scene.toml must stay byte-for-byte identical"
+            "unloaded Level .scene.toml must stay byte-for-byte identical"
         );
         let saved_main = SceneToml::parse(&main_path, &editor.project.files[&main_path]).unwrap();
         assert!(
@@ -3734,6 +3801,46 @@ mod tests {
             "un-streamed auto-bucket entity must never be lost on save"
         );
         assert!(saved_main.world_partition.is_some());
+    }
+
+    #[test]
+    fn renderer_edits_roundtrip_named_slots_and_logical_model() {
+        let mut editor = Editor::new(DirectoryProject::new("NamedSlots"));
+        let cube = builtin_uids::cube_mesh();
+        let material = editor.create_material("materials", "named").unwrap();
+        let entity = editor.add_entity("cube", None, None).unwrap();
+        let read = |editor: &Editor| {
+            editor
+                .project
+                .active_scene_toml()
+                .unwrap()
+                .entities
+                .iter()
+                .find(|r| r.id == entity)
+                .unwrap()
+                .require::<MeshRendererToml>()
+                .unwrap()
+        };
+        let before = read(&editor);
+        editor
+            .set_entity_material(entity, 0, Some(material))
+            .unwrap();
+        let assigned = read(&editor);
+        assert_eq!(assigned.mesh, cube);
+        assert_eq!(assigned.material_overrides.len(), 1);
+        assert_eq!(assigned.material_overrides[0].slot, "main");
+        assert_eq!(assigned.material_overrides[0].material, material);
+        assert!(editor.set_entity_material(entity, 1, None).is_err());
+        editor.undo().unwrap();
+        assert_eq!(read(&editor), before);
+        editor.redo().unwrap();
+        assert_eq!(read(&editor), assigned);
+        let preview = editor.project.preview_scene().unwrap();
+        assert!(preview.models.contains_key(&cube));
+        let zip = editor.project.to_zip_bytes().unwrap();
+        let reopened = Editor::new(DirectoryProject::from_zip_bytes(&zip).unwrap());
+        assert_eq!(read(&reopened), assigned);
+        assert_eq!(reopened.project.active_scene_toml().unwrap().version, 2);
     }
 
     #[test]

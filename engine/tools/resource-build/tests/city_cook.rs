@@ -108,9 +108,10 @@ fn city_cook() {
     let mut rows = 0;
     for level in 0..LEVELS {
         let t = Instant::now();
-        let doc = source(level);
+        let mut doc = source(level);
+        let models = metro::cook_source(&mut doc);
         generated += t.elapsed();
-        let inputs = resolve_inputs(&doc, |id| {
+        let inputs = resolve_inputs(&doc, &models, |id| {
             let mesh = city::read(id);
             let raw = mesh.encode()?;
             let version = digest(&raw);

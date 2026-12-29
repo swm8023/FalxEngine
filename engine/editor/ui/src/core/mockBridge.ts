@@ -1,3 +1,4 @@
+import { assignSlot } from "@/panels/inspector/meshSlots";
 import { readCompression, textureSettings, textureSettingsPath } from "./textureSettings";
 import type { EngineBridge, ExportBuildOptions, SingleShaderCompileResult } from "./engineBridge";
 import {
@@ -145,19 +146,19 @@ export class MockEngineBridge implements EngineBridge {
       id: 5, parent: 4, name: "Pavilion_Body", visible: true,
       position: [0, 0.8, 0], rotation: [0, 0, 0], scale: [1.3, 1.3, 1.3],
       light: null, camera: null, environment: null, animator: null,
-      mesh_renderer: { mesh: "00000000-0000-4000-8000-000000000002", materials: ["00000000-0000-4000-8000-000000000003"], cast_shadow: true, receive_shadow: true },
+      mesh_renderer: { mesh: "00000000-0000-4000-8000-000000000002", material_overrides: [{ slot: "main", material: "00000000-0000-4000-8000-000000000003" }], cast_shadow: true, receive_shadow: true },
     },
     {
       id: 6, parent: 4, name: "Gold_Finial", visible: true,
       position: [0, 2.2, 0], rotation: [0, 0, 0], scale: [0.55, 0.55, 0.55],
       light: null, camera: null, environment: null, animator: null,
-      mesh_renderer: { mesh: "builtin-sphere", materials: ["00000000-0000-4000-8000-000000000004"], cast_shadow: true, receive_shadow: true },
+      mesh_renderer: { mesh: "builtin-sphere", material_overrides: [{ slot: "main", material: "00000000-0000-4000-8000-000000000004" }], cast_shadow: true, receive_shadow: true },
     },
     {
       id: 7, parent: null, name: "Ground", visible: true,
       position: [0, 0, 0], rotation: [0, 0, 0], scale: [12, 1, 12],
       light: null, camera: null, environment: null, animator: null,
-      mesh_renderer: { mesh: "builtin-plane", materials: ["00000000-0000-4000-8000-000000000005"], cast_shadow: false, receive_shadow: true },
+      mesh_renderer: { mesh: "builtin-plane", material_overrides: [{ slot: "main", material: "00000000-0000-4000-8000-000000000005" }], cast_shadow: false, receive_shadow: true },
     },
   ];
 
@@ -492,6 +493,16 @@ export class MockEngineBridge implements EngineBridge {
       scene: {
         uid: this.activeSceneUid,
         name: "Main Scene",
+        models: Object.fromEntries(this.entities.flatMap(({ mesh_renderer }) => {
+          if (!mesh_renderer) return [];
+          const uid = mesh_renderer.mesh;
+          return [[uid, {
+            uid, aabb_min: [-0.5, -0.5, -0.5], aabb_max: [0.5, 0.5, 0.5],
+            slots: [{ id: "main", display_name: "主材质", default_material: null }],
+            levels: [{ geometry: uid, ranges: ["main"] }],
+            lod: { metric: "distance", thresholds: [], lod_range: null, entry_lod: 0, hysteresis_ratio: 0, preload_margin_ratio: 0 },
+          }]];
+        })),
         entities: JSON.parse(JSON.stringify(this.entities)),
       },
       assets: this.assets.map((a) => ({ ...a })),
@@ -588,7 +599,7 @@ export class MockEngineBridge implements EngineBridge {
     if (kind === "cube" || kind === "sphere" || kind === "plane" || kind === "mesh") {
       entity.mesh_renderer = {
         mesh: assetUid || `builtin-${kind}`,
-        materials: ["00000000-0000-4000-8000-000000000003"],
+        material_overrides: kind === "mesh" ? [] : [{ slot: "main", material: "00000000-0000-4000-8000-000000000003" }],
         cast_shadow: kind !== "plane",
         receive_shadow: true,
       };
@@ -698,8 +709,9 @@ export class MockEngineBridge implements EngineBridge {
   setEntityMaterial(id: number, slot: number, matUid: string): void {
     const e = this.entities.find((x) => x.id === id);
     if (!e?.mesh_renderer) return;
+    if (slot !== 0) throw new Error("材质槽位不存在");
     this.pushUndo();
-    e.mesh_renderer.materials[slot] = matUid || null;
+    e.mesh_renderer = assignSlot(e.mesh_renderer, "main", undefined, matUid || null);
   }
 
   setEntityShadows(id: number, cast: boolean, receive: boolean): void {

@@ -4,11 +4,13 @@ import { useConsoleStore } from "@/core/consoleStore";
 import type { MapClient } from "@/core/mapClient";
 import type { MeshProjection } from "@/core/types";
 import { assignSlot, bindingState, usedSlots } from "./meshSlots";
+import { MeshDefinitionEditor } from "./MeshDefinitionEditor";
+import { MaterialInspector2 } from "../MaterialInspector2";
 import "./meshRenderer.css";
 
 const sources: Record<string,string> = {
   GameplayLod:"玩法单档", Gameplay:"玩法共享", InstanceLod:"实例单档",
-  Instance:"实例共享", Positional:"旧版位置覆盖", ModelLod:"模型单档",
+  Instance:"实例共享", ModelLod:"模型单档",
   Model:"模型默认", Fallback:"引擎回退",
 };
 const lodLabel = (lod: number | null) => lod == null ? "—" : "LOD" + lod;
@@ -36,8 +38,11 @@ function Override({maps, view, slot, lod, disabled}: {
   maps: MapClient; view: MeshProjection; slot:string; lod?: number; disabled:boolean;
 }) {
   const [choose, setChoose] = useState(false);
+  const [inline, setInline] = useState(false);
   const assets = useEditorStore(s => s.snapshot.assets);
   const current = view.component.material_overrides?.find(item=>item.slot === slot && item.lod === lod);
+  const value = current?.material ?? (lod === undefined ? view.model.slots.find(s=>s.id===slot)?.default_material : null);
+  const material = assets.find(a => a.uid === value);
   const label = lod === undefined ? "实例共享" : "单档例外";
   const change = (uid: string | null) => {
     if (disabled || !uid && !current || current?.material === uid) return;
@@ -45,6 +50,7 @@ function Override({maps, view, slot, lod, disabled}: {
       maps.edit("falx.mesh_renderer", assignSlot(view.component, slot, lod, uid));
       useEditorStore.getState().syncFromBridge();
       setChoose(false);
+      setInline(false);
     } catch (e) { error(e); }
   };
   async function browse() {
@@ -60,9 +66,15 @@ function Override({maps, view, slot, lod, disabled}: {
     <div className="mesh-line">
       <span>{label}</span>
       <button className="btn xs" disabled={disabled} onClick={browse}>{choose ? "关闭" : current ? "更换" : "设置"}</button>
+      {material && !material.builtin && !material.subName && !disabled &&
+        <button type="button" className="btn xs ghost" aria-expanded={inline}
+          onClick={() => setInline(!inline)}>{inline ? "收起" : "调参"}</button>}
       <button className="btn xs ghost" disabled={disabled || !current} onClick={()=>change(null)}>恢复继承</button>
     </div>
     {current && <code>{current.material}</code>}
+    {inline && material && !disabled && <div className="mat-inline-embed" data-inline-material={value}>
+      <MaterialInspector2 key={material.uid} uid={material.uid} embedded/>
+    </div>}
     {choose && <select aria-label={label + " " + slot} value={current?.material ?? ""} disabled={disabled}
       onChange={e=>change(e.target.value)}>
       <option disabled value="">选择材质…</option>
@@ -91,13 +103,14 @@ export function MeshRendererInspector({ maps, view, disabled }: {
   const {model,tiers} = view;
   const percent = (value: number) => Number((value * 100).toFixed(2)) + "%";
   const unit = model.lod.metric.toLowerCase().includes("screen") ? "" : " m";
-  return <section className="mesh-inspector" data-component-key="falx.mesh_renderer">
+  return <section className="mesh-inspector">
     <div className="mesh-block">
       <strong>MeshRenderer · 逻辑 Mesh</strong>
       <div data-mesh={model.uid}>{ref(model.uid)}</div>
       <div>{model.lod.metric} · 默认范围 {model.lod.lod_range ?? "不限"} · 入口 {lodLabel(model.lod.entry_lod)}</div>
       <div>生效范围 {view.range == null ? "不限" : view.range+" m"} · 距离倍率 ×{view.multiplier ?? 1}</div>
       <div>滞回 {percent(model.lod.hysteresis_ratio)} · 预取余量 {percent(model.lod.preload_margin_ratio)}</div>
+      <MeshDefinitionEditor key={model.uid} uid={model.uid} disabled={disabled}/>
       <strong>共享材质槽</strong>
       {model.slots.map(s=><div key={s.id} className="mesh-slot">
         <b>{s.display_name || "槽"} · {s.id}</b>

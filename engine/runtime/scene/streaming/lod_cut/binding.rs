@@ -1,7 +1,7 @@
 //! Resolve only the slots present on selected meshes. Cache immutable dependency
 //! graphs across entities, while keeping lease ownership with the consumer.
 use super::*;
-use crate::ecs::{DetectChangesMut, system::Local};
+use crate::ecs::system::Local;
 use crate::residency::AssetResidencyState;
 
 #[derive(Default)]
@@ -21,18 +21,18 @@ impl BindingInputs<'_> {
         &self,
         store: &AssetStore,
         mesh: AssetUid,
-        positional: &[Option<AssetUid>],
+        palette: &[Option<AssetUid>],
         lod: u8,
         lightmap: Option<Lightmap>,
     ) -> PreparedMesh {
         let geometry = store.get_mesh_by_uid(mesh);
         let materials = if self.resolved {
-            positional.to_vec()
+            palette.to_vec()
         } else {
-            // Legacy geometry owns the range map, so absent slots cannot create demand.
+            // A procedural geometry owns its slot names. Ignore any missing slots.
             geometry
                 .as_ref()
-                .map(|(_, m)| m.resolved_materials(positional, self.slots(), self.gameplay, lod))
+                .map(|(_, m)| m.resolved_materials(self.slots(), self.gameplay, lod))
                 .unwrap_or_default()
         };
         let mut assets = Vec::with_capacity(1 + materials.len());
@@ -67,11 +67,6 @@ impl BindingInputs<'_> {
         PreparedMesh {
             mesh,
             resolved: self.resolved,
-            positional: if self.resolved {
-                Box::default()
-            } else {
-                positional.into()
-            },
             authored: self.authored.cloned(),
             gameplay: self.gameplay.into(),
             lod,
@@ -88,17 +83,13 @@ impl PreparedMesh {
         &self,
         input: &BindingInputs<'_>,
         mesh: AssetUid,
-        positional: &[Option<AssetUid>],
+        palette: &[Option<AssetUid>],
         lightmap: Option<Lightmap>,
     ) -> bool {
         self.mesh == mesh
             && self.lightmap.as_deref() == lightmap.as_ref()
             && self.resolved == input.resolved
-            && (if self.resolved {
-                self.materials.as_slice()
-            } else {
-                &self.positional
-            }) == positional
+            && (!self.resolved || self.materials == palette)
             && self.authored.as_ref() == input.authored
             && self.gameplay.as_ref() == input.gameplay
     }
@@ -212,25 +203,6 @@ fn hash_slots(slots: &[MaterialOverride], key: &mut DefaultHasher<'_>) {
     }
 }
 
-fn share_slots(
-    pool: &mut HashMap<u64, Weak<[MaterialOverride]>>,
-    slots: &mut Mut<AuthoredMaterialOverrides>,
-) {
-    let mut key = FixedHasher.build_hasher();
-    hash_slots(&slots.0, &mut key);
-    let key = key.finish();
-    if let Some(existing) = pool.get(&key).and_then(Weak::upgrade)
-        && existing == slots.0
-    {
-        if !Arc::ptr_eq(&existing, &slots.0) {
-            // Only the allocation changes. Preserve the caller's change tick.
-            slots.bypass_change_detection().0 = existing;
-        }
-    } else {
-        pool.insert(key, Arc::downgrade(&slots.0));
-    }
-}
-
 struct MaterialPool<'a> {
     store: &'a AssetStore,
     generations: BindingCursor,
@@ -242,7 +214,7 @@ impl MaterialPool<'_> {
         &mut self,
         input: &BindingInputs<'_>,
         mesh: AssetUid,
-        positional: &[Option<AssetUid>],
+        palette: &[Option<AssetUid>],
         lod: u8,
         lightmap: Option<Lightmap>,
         stats: &mut BindingStats,
@@ -250,7 +222,7 @@ impl MaterialPool<'_> {
         let mut key = FixedHasher.build_hasher();
         mesh.hash(&mut key);
         input.resolved.hash(&mut key);
-        positional.hash(&mut key);
+        palette.hash(&mut key);
         if let Some(lm) = lightmap {
             lm.texture.hash(&mut key);
             lm.uv_transform.map(f32::to_bits).hash(&mut key);
@@ -278,7 +250,7 @@ impl MaterialPool<'_> {
         let (cached, meshes, materials) = &mut *slot;
         if let Some(graph) = cached.upgrade()
             && graph.lod == lod
-            && graph.matches_inputs(input, mesh, positional, lightmap)
+            && graph.matches_inputs(input, mesh, palette, lightmap)
             && ((*meshes == mesh_generation && *materials == material_generation)
                 || graph.versions_match(
                     self.store,
@@ -291,7 +263,7 @@ impl MaterialPool<'_> {
             return graph;
         }
         stats.materials_rebuilt += 1;
-        let graph = Arc::new(input.resolve(self.store, mesh, positional, lod, lightmap));
+        let graph = Arc::new(input.resolve(self.store, mesh, palette, lod, lightmap));
         *slot = (Arc::downgrade(&graph), mesh_generation, material_generation);
         graph
     }
@@ -547,10 +519,8 @@ pub(crate) fn material_demand(
     mut commands: Commands,
     mut renderers: Query<(
         Option<&MeshRenderer>,
-        Option<&CompactMeshRenderer>,
         Option<&MeshExtras>,
         Option<&mut LodCutNode>,
-        Option<&mut AuthoredMaterialOverrides>,
         Option<&InstanceMaterialOverrides>,
         Option<&MeshBinding>,
         Option<&mut CachedBindings>,
@@ -576,7 +546,7 @@ pub(crate) fn material_demand(
     // A renderer may be removed without despawning its owner. Release only
     // this consumer. Cell teardown has already drained despawned entities.
     for &entity in &work.removed {
-        if let Ok((None, None, _, None, _, _, binding, cache, holder)) = renderers.get_mut(entity)
+        if let Ok((None, _, None, _, binding, cache, holder)) = renderers.get_mut(entity)
             && (holder.is_some() || cache.is_some() || binding.is_some())
         {
             if let Some(mut holder) = holder {
@@ -588,7 +558,7 @@ pub(crate) fn material_demand(
         }
     }
     for job in &mut work.jobs {
-        let Ok((mr, compact, extras, mut node, mut authored, gameplay, previous, cache, holder)) =
+        let Ok((renderer, extras, mut node, gameplay, previous, cache, holder)) =
             renderers.get_mut(job.entity)
         else {
             continue;
@@ -597,24 +567,17 @@ pub(crate) fn material_demand(
         let cached = !job.tiers.is_empty() && job.meshes.is_empty();
         let missing = cache.is_none();
         if !cached {
-            if let Some(a) = authored.as_mut()
-                && a.is_changed()
-            {
-                share_slots(&mut work.slot_sets, a);
-            }
+            let table = descriptors.as_deref();
             let input = BindingInputs {
                 resolved: false,
-                authored: authored.as_ref().map(|a| &a.0),
+                authored: renderer.and_then(|r| table?.list(r)),
                 gameplay: gameplay.map(|a| a.0.as_slice()).unwrap_or_default(),
             };
-            let lightmap = if let Some(renderer) = compact {
+            let lightmap = renderer.and_then(|r| {
                 extras
                     .and_then(|e| e.lightmap)
-                    .filter(|_| work.views.color(renderer.render_layer_mask))
-            } else {
-                mr.and_then(|m| m.lightmap.filter(|_| work.views.color(m.render_layer_mask)))
-            };
-            let mut inherited = None;
+                    .filter(|_| work.views.color(r.render_layer_mask))
+            });
             for (&(idx, _), &mesh) in job.desired.iter().zip(&job.meshes) {
                 // Only a complete mesh-only journal with unchanged renderer
                 // inputs can reuse siblings of a newly delivered tier.
@@ -636,9 +599,11 @@ pub(crate) fn material_demand(
                     job.tiers.push(graph.clone());
                     continue;
                 }
-                if let Some(renderer) = compact {
+                if let Some(renderer) = renderer
+                    && table.is_some_and(|d| !d.geometry_only(renderer.handle()))
+                {
                     // A model's explicit empty exception must survive the render
-                    // queue's legacy fallback to the geometry's default material.
+                    // queue's fallback to the geometry's default material.
                     let mut palette = SmallVec::<[Option<AssetUid>; 4]>::new();
                     let draw = descriptors
                         .as_deref()
@@ -661,26 +626,7 @@ pub(crate) fn material_demand(
                     job.tiers.push((idx, graph));
                     continue;
                 }
-                let tier = node.as_ref().and_then(|n| n.tiers.get(idx as usize));
-                let positional = if let Some(t) = tier
-                    && !t.use_renderer_materials
-                {
-                    t.materials.as_ref()
-                } else if let Some(m) = mr
-                    && !m.materials.is_empty()
-                {
-                    inherited
-                        .get_or_insert_with(|| {
-                            m.materials
-                                .iter()
-                                .map(|h| h.map(|v| v.uid))
-                                .collect::<SmallVec<[_; 4]>>()
-                        })
-                        .as_slice()
-                } else {
-                    &[]
-                };
-                let graph = pool.resolve(&input, mesh, positional, idx, lightmap, stats);
+                let graph = pool.resolve(&input, mesh, &[], idx, lightmap, stats);
                 job.tiers.push((idx, graph));
             }
             if let Some(mut cache) = cache {
@@ -791,6 +737,43 @@ mod tests {
     use crate::scene::assets::fallback_cube_mesh;
 
     #[test]
+    fn default_material_controls_handoff_and_unused_slots_are_not_requested() {
+        let store = AssetStore::default();
+        let model = AssetUid::deterministic("mesh", "tower");
+        let wall = AssetUid::deterministic("material", "wall");
+        let missing = AssetUid::deterministic("material", "absent-slot");
+        let mut mesh = fallback_cube_mesh();
+        mesh.submeshes[0].default_material = Some(wall);
+        store.upsert_mesh(model, Arc::new(mesh));
+        let mut lifecycle = AssetLifecycleManager::default();
+        lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
+            uid: model,
+            kind: ResourceKind::Mesh,
+            version: 1,
+            vram_bytes: 1024,
+        });
+        let inputs = BindingInputs::default();
+        assert!(
+            !inputs
+                .resolve(&store, model, &[], 0, None)
+                .ready(&lifecycle),
+            "geometry alone cannot replace a working binding"
+        );
+        let missing_slot = [MaterialOverride {
+            slot: "unused-slot".into(),
+            material: missing,
+            lod: None,
+        }];
+        let inputs = BindingInputs {
+            gameplay: &missing_slot,
+            ..Default::default()
+        };
+        let assets = inputs.resolve(&store, model, &[], 0, None).assets;
+        assert!(assets.contains(&(wall, ResourceKind::Material)));
+        assert!(!assets.contains(&(missing, ResourceKind::Material)));
+    }
+
+    #[test]
     fn cached_tier_releases_outgoing_receipts_only_when_the_target_arrives() {
         let mut world = World::new(crate::foundation::WorldId(24));
         let store = AssetStore::default();
@@ -798,39 +781,46 @@ mod tests {
         let near = AssetUid::deterministic("mesh", "pending-near");
         let far = AssetUid::deterministic("mesh", "retained-far");
         let kind = ResourceKind::Mesh;
-        let tiers = [(near, 20.), (far, 100.)].map(|(mesh, threshold)| {
-            let mut geometry = fallback_cube_mesh();
-            geometry.submeshes[0].default_material = None;
-            store.upsert_mesh(mesh, Arc::new(geometry));
-            LodTierRef {
-                mesh,
-                materials: Box::default(),
-                use_renderer_mesh: false,
-                use_renderer_materials: false,
-                enter_threshold: threshold,
-                exit_threshold: threshold,
-                preload_margin: 0.,
-            }
-        });
-        let entity = world
-            .ecs
-            .spawn(LodCutNode {
-                metric: LodMetric::Distance,
-                own_center: Vec3::ZERO,
-                own_radius: 1.,
-                use_live_transform: false,
-                max_range: 100.,
-                parent_group_id: None,
-                represents_group: None,
-                entry_lod: 1,
-                tiers: Arc::from(tiers),
-                target_lod: None,
-                active_lod: None,
-                leased_lods: SmallVec::new(),
-                reported_ready_as_child: false,
-                reported_ready_as_proxy: false,
-            })
-            .id();
+        let model = AssetUid::deterministic("model", "cached-tiers");
+        let wall = AssetUid::deterministic("material", "cached-wall");
+        let mut geometry = fallback_cube_mesh();
+        geometry.submeshes[0].default_material = Some(wall);
+        let info = geometry.geometry_info();
+        for mesh in [near, far] {
+            store.upsert_mesh(mesh, Arc::new(geometry.clone()));
+        }
+        store.upsert_material(
+            wall,
+            Arc::new(crate::fileloader::cooked::ResolvedMaterialV2::default_standard_lit()),
+        );
+        let lod = crate::scene::Lod {
+            lod_range: Some(100.),
+            entry_lod: 1,
+            hysteresis_ratio: 0.,
+            preload_margin_ratio: 0.,
+            levels: [20., 100.]
+                .map(|threshold| crate::scene::components::LodLevelSpec { threshold })
+                .to_vec(),
+            ..Default::default()
+        };
+        let definition = crate::scene::components::MeshDefinition::from_geometries(
+            "cached-tiers",
+            1,
+            model,
+            &[near, far],
+            Some(&lod),
+            |_| Some(&info),
+        )
+        .unwrap();
+        let entity = world.ecs.spawn_empty().id();
+        crate::scene::streaming::install_source_model(
+            &mut world.ecs,
+            entity,
+            &definition,
+            MeshRendererSpec::new(model),
+            None,
+        )
+        .unwrap();
         let ready = |uid| GpuResidencyEvent::Ready {
             uid,
             kind,
@@ -850,11 +840,14 @@ mod tests {
             (stats.leases_acquired, stats.leases_released)
         };
         lifecycle.on_gpu_event(ready(far));
-        assert_eq!(frame(50., &mut lifecycle, Some(far)), (1, 0));
-        assert_eq!(frame(10., &mut lifecycle, Some(far)), (1, 0));
+        // Each tier holds its own geometry and a receipt for the shared material.
+        assert_eq!(frame(50., &mut lifecycle, Some(far)), (2, 0));
+        assert_eq!(frame(10., &mut lifecycle, Some(far)), (2, 0));
         assert_eq!(lifecycle.entry(far, kind).unwrap().ref_count, 1);
+        assert_eq!(lifecycle.entry(near, kind).unwrap().ref_count, 1);
+        assert!(lifecycle.entry(model, kind).is_none());
         lifecycle.on_gpu_event(ready(near));
-        assert_eq!(frame(10., &mut lifecycle, Some(near)), (0, 1));
+        assert_eq!(frame(10., &mut lifecycle, Some(near)), (0, 2));
         assert_eq!(lifecycle.entry(far, kind).unwrap().ref_count, 0);
         lifecycle.on_gpu_event(GpuResidencyEvent::Evicted { uid: near, kind });
         assert_eq!(frame(10., &mut lifecycle, None), (0, 0));
@@ -871,18 +864,13 @@ mod tests {
         let kind = ResourceKind::Mesh;
         let mut mesh = fallback_cube_mesh();
         mesh.submeshes[0].default_material = None;
-        let renderer = MeshRenderer {
-            mesh: store.upsert_mesh(uid, Arc::new(mesh)),
-            materials: vec![],
-            lightmap: None,
-            cast_shadow: true,
-            receive_shadow: true,
-            reflection_plane: None,
-            render_layer_mask: 1,
-        };
-        let a = world.ecs.spawn(renderer.clone()).id();
-        let b = world.ecs.spawn(renderer.clone()).id();
-        let manual = world.ecs.spawn((renderer, AssetLoadMode::OnDemand)).id();
+        store.upsert_mesh(uid, Arc::new(mesh));
+        let a = world.ecs.spawn_empty().id();
+        let b = world.ecs.spawn_empty().id();
+        let manual = world.ecs.spawn(AssetLoadMode::OnDemand).id();
+        for e in [a, b, manual] {
+            MeshRenderer::install_geometry(&mut world.ecs, e, MeshRendererSpec::new(uid)).unwrap();
+        }
         let uploaded = GpuResidencyEvent::Ready {
             uid,
             kind,

@@ -129,6 +129,12 @@ impl WorldCommand for PrepareRigPreview {
                 .ok_or_else(|| Error("缺少子网格".into()))?
                 .1;
             let asset = mesh(uid)?;
+            if let std::collections::btree_map::Entry::Vacant(slot) = scene.models.entry(uid) {
+                slot.insert(falx_build::mesh_source::geometry_model(
+                    uid,
+                    &asset.geometry_info(),
+                )?);
+            }
             let binding = asset
                 .binding
                 .as_ref()

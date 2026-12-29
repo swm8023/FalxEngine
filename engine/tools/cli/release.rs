@@ -162,7 +162,12 @@ pub fn build(
         } else {
             bytes
         };
-        roots.extend(asset.dependencies());
+        if !matches!(
+            asset,
+            falx_runtime::fileloader::cooked::CookedAsset::Scene(_)
+        ) {
+            roots.extend(asset.dependencies());
+        }
         assets.insert(uid, release::publish_object(&dir, &bytes)?);
 
         if let falx_runtime::fileloader::cooked::CookedAsset::Scene(scene) = &asset {
@@ -221,42 +226,9 @@ fn release_map(
     platform: falx_build::meta::CookPlatform,
     settings: &RenderSettings,
 ) -> Result<falx_build::partition::BuiltMap> {
-    use falx_build::{
-        cook::map::{project_geometry, resolve_inputs},
-        partition::build_map,
-        project::SceneToml,
-    };
-    use falx_runtime::fileloader::{
-        cooked::CookedAsset,
-        world_format::cell_codec::{MAP_VERSION, Purpose, digest},
-    };
-    let doc = SceneToml::from_cooked(uid, scene);
-    let inputs = resolve_inputs(&doc, |id| {
-        let (kind, bytes, hash) = cooker.cook_uid_bytes(id, platform)?;
-        if digest(&bytes) != hash {
-            return Err(falx_runtime::foundation::Error(format!(
-                "damaged geometry {id}"
-            )));
-        }
-        project_geometry(id, hash, CookedAsset::decode(kind, &bytes)?)
+    let mut map = falx_build::cook::map::release_map(uid, scene, registry, platform, |id| {
+        cooker.cook_uid(id, platform)
     })?;
-    let version = digest(&serde_json::to_vec(&(
-        MAP_VERSION,
-        falx_build::partition::CELL_UID_NAMESPACE,
-        COOKER_VERSION,
-        platform,
-        settings,
-        &doc.0,
-        &inputs,
-    ))?);
-    let mut map = build_map(
-        &doc,
-        registry,
-        platform,
-        Purpose::Release,
-        &version,
-        &inputs,
-    )?;
     map.entry.manifest.lighting_path = settings.lighting_path;
     map.entry.manifest.post_process = settings.post_process;
     Ok(map)
@@ -277,13 +249,12 @@ fn release_map_includes_delayed_geometry_without_description_objects() {
     let mut registry = AssetRegistry::default();
     registry.register_builtins().unwrap();
     let store = MemoryWorkspaceStore::default();
-    let mut cooker = DiskCooker::new(&store, &registry);
     let uid = AssetUid::generate(100, 1);
     let mut doc = Document::new("scene", uid, "release".into());
     doc.next_id = 2;
     let mut r = Record::new(1);
     r.put(DisplayName {
-        value: "legacy".into(),
+        value: "Tower".into(),
     });
     r.put(Hierarchy {
         parent: None,
@@ -296,12 +267,19 @@ fn release_map_includes_delayed_geometry_without_description_objects() {
     });
     let near = builtin_uids::cube_mesh();
     let far = builtin_uids::plane_mesh();
-    r.put(
-        serde_json::from_value::<MeshRendererSpec>(
-            serde_json::json!({"mesh":near,"materials":[""],"lod_meshes":[far]}),
-        )
-        .unwrap(),
-    );
+    let logical = AssetUid::generate(100, 2);
+    let mut model = falx_build::mesh_source::geometry_model(
+        near,
+        &falx_build::import_gltf::builtin_cube_mesh().geometry_info(),
+    )
+    .unwrap();
+    model.uid = logical;
+    model.levels.push(model.levels[0].clone());
+    model.levels[1].geometry = far;
+    model.lod.thresholds = vec![30., 300.];
+    registry.models.insert(logical, model);
+    let mut cooker = DiskCooker::new(&store, &registry);
+    r.put(serde_json::from_value::<MeshRendererSpec>(serde_json::json!({"mesh":logical})).unwrap());
     r.put(
         serde_json::from_value::<LodSpec>(
             serde_json::json!({"levels":[{"threshold":30.},{"threshold":300.}],"lod_range":300.}),
@@ -333,8 +311,8 @@ fn release_map_includes_delayed_geometry_without_description_objects() {
             decoded.cell.entities[0]
                 .require::<MeshRendererSpec>()
                 .unwrap()
-                .materials,
-            [None]
+                .mesh,
+            logical
         );
 
         use falx_runtime::{

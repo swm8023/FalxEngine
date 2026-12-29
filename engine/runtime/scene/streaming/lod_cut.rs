@@ -26,9 +26,8 @@ use crate::foundation::math::Vec3;
 use crate::render::skinning::SkinPose;
 use crate::residency::{AssetLease, AssetLifecycleManager, AssetLoadMode};
 use crate::scene::{
-    AssetStore, AuthoredMaterialOverrides, Camera, CompactMeshRenderer, FrameView, MeshDescriptors,
-    MeshExtras, MeshRenderer, Visibility, World, WorldTransform, assets::BindingCursor,
-    components::MeshRendererSpec,
+    AssetStore, Camera, FrameView, MeshDescriptors, MeshExtras, MeshProjection, MeshRenderer,
+    Visibility, World, WorldTransform, assets::BindingCursor, components::MeshRendererSpec,
 };
 use smallvec::SmallVec;
 use std::collections::HashSet;
@@ -137,11 +136,6 @@ impl MeshRenderFlags {
 /// Runtime descriptor for one LOD tier inside a unified `LodCutNode`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LodTierRef {
-    pub mesh: AssetUid,
-    pub materials: Box<[Option<AssetUid>]>,
-    /// Resolve inherited slots against the current renderer, including gameplay edits.
-    pub use_renderer_mesh: bool,
-    pub use_renderer_materials: bool,
     /// Active enter threshold: upper distance bound (`Distance`) or lower screen size (`ScreenSize`).
     pub enter_threshold: f32,
     /// Hysteresis exit threshold: `>= enter_threshold` (`Distance`) or `<= enter_threshold` (`ScreenSize`).
@@ -426,7 +420,7 @@ impl MeshBinding {
         self.0.is_some()
     }
 
-    pub fn apply(&self, renderer: &mut MeshRenderer, store: &AssetStore) -> bool {
+    pub fn apply(&self, renderer: &mut MeshProjection, store: &AssetStore) -> bool {
         let Some(binding) = &self.0 else {
             return false;
         };
@@ -447,7 +441,6 @@ impl MeshBinding {
 struct PreparedMesh {
     mesh: AssetUid,
     resolved: bool,
-    positional: Box<[Option<AssetUid>]>,
     authored: Option<Arc<[MaterialOverride]>>,
     gameplay: Box<[MaterialOverride]>,
     lod: u8,
@@ -459,7 +452,7 @@ struct PreparedMesh {
     versions: SmallVec<[u64; 2]>,
 }
 
-// Positional overrides and asset versions invalidate dependency resolution.
+// Slot overrides and asset versions invalidate dependency resolution.
 // Only the effective binding should invalidate render extraction, so a
 // parameter-only hot swap can continue using its existing handles.
 impl PartialEq for PreparedMesh {
@@ -563,7 +556,6 @@ pub(crate) struct BindingWork {
     retirements: usize,
     removed: HashSet<Entity>,
     graphs: HashMap<u64, (Weak<PreparedMesh>, u64, u64)>,
-    slot_sets: HashMap<u64, Weak<[MaterialOverride]>>,
     tier_sets: HashMap<u64, Weak<[LodTierRef]>>,
 }
 
@@ -670,54 +662,12 @@ pub fn step_lod_residency_and_cut(
 }
 
 #[cfg(test)]
-use binding::BindingInputs;
-#[cfg(test)]
 mod mesh_bindings {
     use super::*;
     use crate::ecs::prelude::DetectChanges;
     use crate::residency::GpuResidencyEvent;
     use crate::scene::assets::fallback_cube_mesh;
     use std::sync::Arc;
-
-    #[test]
-    fn default_material_controls_handoff_and_unused_slots_are_not_requested() {
-        let store = AssetStore::default();
-        let model = AssetUid::deterministic("mesh", "tower");
-        let wall = AssetUid::deterministic("material", "wall");
-        let missing = AssetUid::deterministic("material", "absent-slot");
-        let mut mesh = fallback_cube_mesh();
-        mesh.submeshes[0].default_material = Some(wall);
-        store.upsert_mesh(model, Arc::new(mesh));
-        let mut lifecycle = AssetLifecycleManager::default();
-        lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
-            uid: model,
-            kind: ResourceKind::Mesh,
-            version: 1,
-            vram_bytes: 1024,
-        });
-        let mut tier = LodTierRef {
-            mesh: model,
-            materials: Box::default(),
-            use_renderer_mesh: false,
-            use_renderer_materials: false,
-            enter_threshold: 100.,
-            exit_threshold: 110.,
-            preload_margin: 10.,
-        };
-        let inputs = BindingInputs::default();
-        assert!(
-            !inputs
-                .resolve(&store, tier.mesh, &tier.materials, 0, None)
-                .ready(&lifecycle),
-            "geometry alone cannot replace a working binding"
-        );
-        tier.materials = vec![None, Some(missing)].into();
-        let assets = inputs
-            .resolve(&store, tier.mesh, &tier.materials, 0, None)
-            .assets;
-        assert!(assets.contains(&(wall, ResourceKind::Material)));
-        assert!(!assets.contains(&(missing, ResourceKind::Material)));
-    }
 
     fn material(name: &str) -> AssetUid {
         AssetUid::deterministic("material", name)
@@ -764,10 +714,6 @@ mod mesh_bindings {
             represents_group: proxy.then_some(7),
             entry_lod: 0,
             tiers: Arc::from([LodTierRef {
-                mesh: crate::fileloader::uid::builtin_uids::cube_mesh(),
-                materials: Box::default(),
-                use_renderer_mesh: false,
-                use_renderer_materials: false,
                 enter_threshold: 100.,
                 exit_threshold: 110.,
                 preload_margin: 5.,
@@ -780,6 +726,14 @@ mod mesh_bindings {
         };
         let proxy = world.ecs.spawn(node(true)).id();
         let child = world.ecs.spawn(node(false)).id();
+        for entity in [proxy, child] {
+            MeshRenderer::install_geometry(
+                &mut world.ecs,
+                entity,
+                MeshRendererSpec::new(crate::fileloader::uid::builtin_uids::cube_mesh()),
+            )
+            .unwrap();
+        }
         let mut frame = |world: &mut World, x: f32, split: bool| {
             world
                 .ecs
@@ -813,25 +767,20 @@ mod mesh_bindings {
         let store = AssetStore::default();
         let mut mgr = AssetLifecycleManager::default();
         let mesh = crate::fileloader::uid::builtin_uids::cube_mesh();
-        let renderer = MeshRenderer {
-            mesh: store.mesh_handle(mesh),
-            materials: vec![],
-            lightmap: None,
-            cast_shadow: true,
-            receive_shadow: true,
-            reflection_plane: None,
-            render_layer_mask: 1,
-        };
+        let mut renderer = MeshRendererSpec::new(mesh);
         world
             .ecs
             .insert_resource(StreamingSources(smallvec::smallvec![([0.; 3], 1.)]));
         let fixed: Vec<_> = (0..67)
-            .map(|_| world.ecs.spawn((renderer.clone(), Visibility(true))).id())
+            .map(|_| {
+                let e = world.ecs.spawn(Visibility(true)).id();
+                MeshRenderer::install_geometry(&mut world.ecs, e, renderer.clone()).unwrap();
+                e
+            })
             .collect();
         let moving = world
             .ecs
             .spawn((
-                renderer,
                 WorldTransform::default(),
                 LodCutNode {
                     metric: LodMetric::Distance,
@@ -843,10 +792,6 @@ mod mesh_bindings {
                     parent_group_id: None,
                     entry_lod: 0,
                     tiers: Arc::from([LodTierRef {
-                        mesh,
-                        materials: Box::default(),
-                        use_renderer_mesh: false,
-                        use_renderer_materials: false,
                         enter_threshold: 10.,
                         exit_threshold: 12.,
                         preload_margin: 0.,
@@ -859,6 +804,7 @@ mod mesh_bindings {
                 },
             ))
             .id();
+        MeshRenderer::install_geometry(&mut world.ecs, moving, renderer.clone()).unwrap();
         let mut step = |world: &mut World| {
             step_lod_residency_and_cut(world, &store, &mut mgr);
             *world.ecs.resource::<BindingStats>()
@@ -881,11 +827,8 @@ mod mesh_bindings {
             .w_axis
             .x = 14.;
         world.ecs.get_mut::<Visibility>(fixed[65]).unwrap().0 = false;
-        world
-            .ecs
-            .get_mut::<MeshRenderer>(fixed[65])
-            .unwrap()
-            .cast_shadow = false;
+        renderer.cast_shadow = false;
+        MeshRenderer::install_geometry(&mut world.ecs, fixed[65], renderer).unwrap();
         let stats = step(&mut world);
         assert_eq!((stats.lod_selected, stats.mesh_scanned), (1, 1));
         assert!(!visible(&world, moving) && !visible(&world, fixed[65]));
@@ -946,17 +889,17 @@ mod mesh_bindings {
             ];
             let i = slots.iter().position(|s| *s == "Body").unwrap();
             assert_eq!(
-                decoded.resolved_materials(&[], &authored, &gameplay, lod)[i],
+                decoded.resolved_materials(&authored, &gameplay, lod)[i],
                 Some(material("detail"))
             );
             gameplay.pop();
             assert_eq!(
-                decoded.resolved_materials(&[], &authored, &gameplay, lod)[i],
+                decoded.resolved_materials(&authored, &gameplay, lod)[i],
                 Some(material("dynamic"))
             );
             gameplay.clear();
             assert_eq!(
-                decoded.resolved_materials(&[], &authored, &gameplay, lod),
+                decoded.resolved_materials(&authored, &gameplay, lod),
                 expected
                     .into_iter()
                     .map(|s| Some(material(s)))
@@ -975,6 +918,7 @@ mod mesh_bindings {
         use crate::scene::components::{DisplayName, Hierarchy, LodSpec, Pose, Visible};
         let store = AssetStore::default();
         let mut lifecycle = AssetLifecycleManager::default();
+        let model = AssetUid::deterministic("model", "hero");
         let near = AssetUid::deterministic("mesh", "near");
         let far = AssetUid::deterministic("mesh", "far");
         let body = material("body");
@@ -1011,7 +955,7 @@ mod mesh_bindings {
             scale: [1.; 3],
         });
         let renderer: MeshRendererSpec = serde_json::from_value(serde_json::json!({
-            "mesh": near, "lod_meshes": [far],
+            "mesh": model,
             "material_overrides": [
                 {"slot":"Body","material":body},
                 {"slot":"Prop","material":prop},
@@ -1024,20 +968,38 @@ mod mesh_bindings {
             "lod_range": 100., "levels": [{"threshold": 25.}, {"threshold": 100.}]
         }))
         .unwrap();
+        let a = store.get_mesh_by_uid(near).unwrap().1.geometry_info();
+        let b = store.get_mesh_by_uid(far).unwrap().1.geometry_info();
+        let mut definition = crate::scene::components::MeshDefinition::from_geometries(
+            "hero",
+            1,
+            model,
+            &[near, far],
+            Some(&lod),
+            |uid| Some(if uid == near { &a } else { &b }),
+        )
+        .unwrap();
+        definition
+            .slots
+            .push(crate::fileloader::cooked::MaterialSlot {
+                id: "Armor".into(),
+                display_name: "".into(),
+                default_material: None,
+            });
         record.put(lod);
         let scene = SceneAsset {
             name: "hero".into(),
             entities: vec![record],
+            models: [(model, definition)].into(),
             ..Default::default()
         };
-        let scene = SceneAsset::decode(&scene.encode().unwrap()).unwrap();
         let mut world =
             World::from_scene_asset(WorldId(2), &scene, &store, 80, 60, TargetId(1), ViewId(1))
                 .unwrap();
         let camera = world.views[0].main_camera;
         let entity = world.source_id_to_entity[&1];
         let current = |world: &World| {
-            let mut mr = world.ecs.get::<MeshRenderer>(entity).unwrap().clone();
+            let mut mr = MeshRenderer::projection(&world.ecs, entity).unwrap();
             assert!(
                 world
                     .ecs
@@ -1062,6 +1024,7 @@ mod mesh_bindings {
         });
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert!(lifecycle.entry(near, ResourceKind::Mesh).is_none());
+        assert!(lifecycle.entry(model, ResourceKind::Mesh).is_none());
         assert!(
             lifecycle
                 .entry(material("absent"), ResourceKind::Material)
@@ -1094,8 +1057,13 @@ mod mesh_bindings {
         );
         assert_eq!(current(&world), (far, vec![prop, body]));
         assert_eq!(
-            world.ecs.get::<MeshRenderer>(entity).unwrap().mesh.uid,
-            near
+            world
+                .ecs
+                .resource::<MeshDescriptors>()
+                .key(world.ecs.get::<MeshRenderer>(entity).unwrap().handle())
+                .unwrap()
+                .uid,
+            model
         );
         world.ecs.get_mut::<Visibility>(entity).unwrap().0 = false;
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
@@ -1183,18 +1151,14 @@ mod mesh_bindings {
         let mut mgr = AssetLifecycleManager::default();
         let store = AssetStore::default();
         let cube = builtin_uids::cube_mesh();
-        let mr = MeshRenderer {
-            mesh: store.mesh_handle(cube),
-            materials: vec![],
-            lightmap: None,
-            cast_shadow: true,
-            receive_shadow: true,
-            reflection_plane: None,
-            render_layer_mask: 1,
-        };
-        let slots = || AuthoredMaterialOverrides(vec![assignment("unused", "shared", None)].into());
-        let a = world.ecs.spawn((mr.clone(), slots())).id();
-        let b = world.ecs.spawn((mr, slots())).id();
+        let mut spec = MeshRendererSpec::new(cube);
+        spec.material_overrides
+            .push(assignment("unused", "shared", None));
+        let a = world.ecs.spawn_empty().id();
+        let b = world.ecs.spawn_empty().id();
+        for e in [a, b] {
+            MeshRenderer::install_geometry(&mut world.ecs, e, spec.clone()).unwrap();
+        }
         let frame = |world: &mut World, mgr: &mut AssetLifecycleManager| {
             step_lod_residency_and_cut(world, &store, mgr);
             *world.ecs.resource::<BindingStats>()
@@ -1213,9 +1177,9 @@ mod mesh_bindings {
         let slot_table = |world: &World, entity| {
             world
                 .ecs
-                .get::<AuthoredMaterialOverrides>(entity)
+                .resource::<MeshDescriptors>()
+                .list(world.ecs.get::<MeshRenderer>(entity).unwrap())
                 .unwrap()
-                .0
                 .clone()
         };
         let canonical = slot_table(&world, a);
@@ -1289,27 +1253,18 @@ mod mesh_bindings {
         let store = AssetStore::default();
         let mesh = AssetUid::deterministic("mesh", "tower");
         let lightmap = AssetUid::deterministic("tex", "baked");
-        let entity = world
-            .ecs
-            .spawn((
-                Visibility(true),
-                MeshRenderer {
-                    mesh: store.mesh_handle(mesh),
-                    materials: vec![],
-                    cast_shadow: false,
-                    receive_shadow: true,
-                    reflection_plane: None,
-                    render_layer_mask: 4,
-                    lightmap: Some(Lightmap {
-                        texture: lightmap,
-                        uv_transform: [1., 1., 0., 0.],
-                        scale: 1.,
-                        dual_state: true,
-                        baked_model: None,
-                    }),
-                },
-            ))
-            .id();
+        let entity = world.ecs.spawn(Visibility(true)).id();
+        let mut renderer = MeshRendererSpec::new(mesh);
+        renderer.cast_shadow = false;
+        renderer.render_layer_mask = 4;
+        renderer.lightmap = Some(Lightmap {
+            texture: lightmap,
+            uv_transform: [1., 1., 0., 0.],
+            scale: 1.,
+            dual_state: true,
+            baked_model: None,
+        });
+        MeshRenderer::install_geometry(&mut world.ecs, entity, renderer.clone()).unwrap();
         let layers = RenderViewLayers {
             primary: 1,
             shadow: 4,
@@ -1318,11 +1273,8 @@ mod mesh_bindings {
         world.ecs.insert_resource(layers);
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert!(lifecycle.entry(mesh, ResourceKind::Mesh).is_none());
-        world
-            .ecs
-            .get_mut::<MeshRenderer>(entity)
-            .unwrap()
-            .cast_shadow = true;
+        renderer.cast_shadow = true;
+        MeshRenderer::install_geometry(&mut world.ecs, entity, renderer).unwrap();
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert_eq!(
             lifecycle.entry(mesh, ResourceKind::Mesh).unwrap().ref_count,
@@ -1376,21 +1328,8 @@ mod mesh_bindings {
         for uid in [a, b] {
             store.upsert_mesh(uid, Arc::new(fallback_cube_mesh()));
         }
-        let entity = world
-            .ecs
-            .spawn((
-                Visibility(true),
-                MeshRenderer {
-                    mesh: store.mesh_handle(a),
-                    materials: vec![],
-                    lightmap: None,
-                    cast_shadow: true,
-                    receive_shadow: true,
-                    reflection_plane: None,
-                    render_layer_mask: 1,
-                },
-            ))
-            .id();
+        let entity = world.ecs.spawn(Visibility(true)).id();
+        MeshRenderer::install_geometry(&mut world.ecs, entity, MeshRendererSpec::new(a)).unwrap();
         let frame = |world: &mut World, lifecycle: &mut AssetLifecycleManager| {
             step_lod_residency_and_cut(world, &store, lifecycle);
             world.needs_full_sync = true;
@@ -1412,7 +1351,7 @@ mod mesh_bindings {
         };
         lifecycle.on_gpu_event(uploaded(a));
         assert_eq!(frame(&mut world, &mut lifecycle), Some((a, None)));
-        world.ecs.get_mut::<MeshRenderer>(entity).unwrap().mesh = store.mesh_handle(b);
+        MeshRenderer::install_geometry(&mut world.ecs, entity, MeshRendererSpec::new(b)).unwrap();
         world
             .ecs
             .entity_mut(entity)
@@ -1442,18 +1381,9 @@ mod mesh_bindings {
         mesh.submeshes[0].default_material = Some(wall);
         let handle = store.upsert_mesh(model, Arc::new(mesh));
         store.upsert_material(wall, Arc::new(ResolvedMaterialV2::default_standard_lit()));
-        let entity = world
-            .ecs
-            .spawn(MeshRenderer {
-                mesh: handle,
-                materials: vec![],
-                lightmap: None,
-                cast_shadow: true,
-                receive_shadow: true,
-                reflection_plane: None,
-                render_layer_mask: 1,
-            })
-            .id();
+        let entity = world.ecs.spawn_empty().id();
+        MeshRenderer::install_geometry(&mut world.ecs, entity, MeshRendererSpec::new(handle.uid))
+            .unwrap();
         let frame = |world: &mut World, lifecycle: &mut AssetLifecycleManager| {
             world.ecs.increment_change_tick();
             step_lod_residency_and_cut(world, &store, lifecycle);
@@ -1548,21 +1478,9 @@ mod mesh_bindings {
         replacement.textures.insert("diffuse".into(), Some(texture));
         replacement.parent_uid = Some(parent);
         store.upsert_material(new, Arc::new(replacement));
-        let entity = world
-            .ecs
-            .spawn((
-                Visibility(false),
-                MeshRenderer {
-                    mesh: store.mesh_handle(model),
-                    materials: vec![],
-                    lightmap: None,
-                    cast_shadow: true,
-                    receive_shadow: true,
-                    reflection_plane: None,
-                    render_layer_mask: 1,
-                },
-            ))
-            .id();
+        let entity = world.ecs.spawn(Visibility(false)).id();
+        MeshRenderer::install_geometry(&mut world.ecs, entity, MeshRendererSpec::new(model))
+            .unwrap();
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert!(lifecycle.entry(model, ResourceKind::Mesh).is_none());
         world.ecs.entity_mut(entity).insert(Visibility(true));

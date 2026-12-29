@@ -33,17 +33,14 @@ export interface CatalogSlice extends IndexSlice {
 export async function fetchRootDocument(
   signal?: AbortSignal,
   report: (message: string, target: "project" | "scene") => void = () => {},
-  settingsOnly = false,
 ): Promise<ProjectInfo & DocumentSlice> {
   const info = await download<ProjectInfo>("/api/project/bootstrap", r => r.json(), {
     signal, onRetry: n => report(`工程连接重试 ${n}/3`, "project"),
   });
   if (info.protocol !== 2 || !info.project_id || !info.revision) throw new Error("工程协议或版本无效");
-  const uid = info.editor_startup_scene || info.entry_scene;
-  const label = settingsOnly ? "工程设置" : "启动场景 " + uid;
+  const label = "工程设置";
   report("正在读取" + label, "scene");
   const query = new URLSearchParams();
-  if (!settingsOnly) query.set("uid", uid);
   query.set("root", "1");
   query.set("revision", info.revision);
   const doc = await download<DocumentSlice>("/api/project/document?" + query, r => r.json(), {

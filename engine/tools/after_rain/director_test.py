@@ -13,10 +13,10 @@ import tempfile
 import tomllib
 import unittest
 
-from common import PROJECT, ROOT, TOOLS, uid
+from common import PROJECT, ROOT, TOOLS, WORK, uid
 
 sys.path.insert(1, str(TOOLS))
-from ecs_scene import office_scene
+from ecs_scene import CUBE, office_scene
 
 
 def sample():
@@ -40,14 +40,21 @@ def sample():
     for key in ("bike_headlamp", "bike_tail_lamp", "shop_pendant_glow", "shop_task_glow",
                 "shop_fill_glow", "shop_sill_glow"):
         mat = "test/lens" if key.startswith("bike_") else "test/bulb"
-        add(key, mesh_renderer=dict(mesh=uid("test/mesh"), materials=[uid(mat)]))
+        add(key, mesh_renderer=dict(mesh=CUBE, draw_materials=[uid(mat)]))
     return objects, ids
 
 
 def install(objects, ids):
     import director
     director.install(objects, ids)
-    scene = office_scene(PROJECT, uid("main"), "After the Rain", objects)
+    # The director needs the source floor ID. The isolated Play fixture uses only built-in geometry.
+    for node in objects:
+        renderer = node.get("mesh_renderer")
+        if renderer and "lightmap" in renderer:
+            renderer.update(mesh=CUBE, draw_materials=[None])
+    WORK.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=WORK) as temporary:
+        scene = office_scene(Path(temporary), uid("main"), "After the Rain", objects)
     return tomllib.loads(scene)["entities"]
 
 
@@ -159,7 +166,7 @@ def play():
             'const SCENE: &[u8] = include_bytes!("scene.json");',
             f'#[path="{(gameplay / "director_tests.rs").as_posix()}"] mod after_rain;',
         ]), encoding="utf8")
-        env = dict(os.environ, FALX_GAMEPLAY_SOURCE=str(project), CARGO_TARGET_DIR=str(ROOT / "target"))
+        env = dict(os.environ, FALX_GAMEPLAY_SOURCE=str(project))
         subprocess.run(["cargo", "test", "--release", "--locked", "-p", "falx-gameplay",
                         "--lib", "after_rain", "--", "--nocapture"], cwd=ROOT, env=env, check=True)
 

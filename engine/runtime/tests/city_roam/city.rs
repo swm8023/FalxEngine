@@ -15,8 +15,8 @@ use falx_runtime::{
     scene::{
         assets::fallback_cube_mesh,
         components::{
-            DisplayName, Hierarchy, LevelSpec, LodLevelSpec, LodMeshRef, LodSpec, MeshRendererSpec,
-            Pose, Visible,
+            DisplayName, Hierarchy, LevelSpec, LodLevelSpec, LodSpec, MeshDefinition,
+            MeshRendererSpec, Pose, Visible,
         },
         streaming::demand,
     },
@@ -156,7 +156,7 @@ fn start_city(manifest: u8, stream_levels: bool) -> Application {
         });
         if stream_levels {
             row.put(LodSpec {
-                lod_range: 245.,
+                lod_range: Some(245.),
                 preload_margin_ratio: 0.1,
                 hysteresis_ratio: 0.08,
                 ..Default::default()
@@ -217,6 +217,29 @@ fn manifest(level: u32) -> WorldManifest {
     }
 }
 
+fn model_uid(mut geometry: AssetUid) -> AssetUid {
+    // Keep the geometry tag useful to the benchmark, while distinguishing the two assets.
+    geometry.0[15] = 1;
+    geometry
+}
+
+fn model_definition(
+    logical: AssetUid,
+    tiers: &[AssetUid],
+    lod: Option<&LodSpec>,
+) -> MeshDefinition {
+    let info: std::collections::BTreeMap<_, _> = tiers
+        .iter()
+        .map(|&id| {
+            let CookedAsset::Mesh(mesh) = read(id) else {
+                panic!("expected geometry {id}")
+            };
+            (id, mesh.geometry_info())
+        })
+        .collect();
+    MeshDefinition::from_geometries("city", 0, logical, tiers, lod, |id| info.get(&id)).unwrap()
+}
+
 fn block(index: u32) -> CellAsset {
     assert!(index < CELLS);
     let level = index / PER_LEVEL;
@@ -224,6 +247,7 @@ fn block(index: u32) -> CellAsset {
     let (x, z) = corner(local);
     let col = level % SIDE * SIDE + local % SIDE;
     let row = level / SIDE * SIDE + local / SIDE;
+    let mut models = std::collections::BTreeMap::new();
     let entities = (0..MODELS)
         .map(|slot| {
             let offset = |n| (n as f32 + 0.5) * (BLOCK_M / SIDE as f32);
@@ -233,26 +257,30 @@ fn block(index: u32) -> CellAsset {
                 z + offset(slot / SIDE),
             );
             let variant = ((col + 5 * row) * MODELS + slot) % VARIANTS;
-            let mut lod_meshes = vec![];
+            let mut mesh = uid(MESH, variant);
             let mut material_overrides = vec![MaterialOverride {
                 slot: "wall".into(),
                 material: uid(MATERIAL, variant % 32),
                 lod: None,
             }];
             if !(slot + row).is_multiple_of(4) {
-                lod_meshes.push(LodMeshRef::Mesh(uid(MESH, variant + VARIANTS)));
+                mesh = model_uid(mesh);
                 model.put(LodSpec {
-                    lod_range: 112.,
+                    lod_range: Some(112.),
                     entry_lod: 1,
                     levels: [28., 112.]
-                        .map(|threshold| LodLevelSpec {
-                            mesh: AssetUid::NIL,
-                            materials: vec![],
-                            threshold,
-                        })
+                        .map(|threshold| LodLevelSpec { threshold })
                         .to_vec(),
                     ..Default::default()
                 });
+                models.insert(
+                    mesh,
+                    model_definition(
+                        mesh,
+                        &[uid(MESH, variant), uid(MESH, variant + VARIANTS)],
+                        model.read::<LodSpec>().unwrap().as_ref(),
+                    ),
+                );
                 if slot.is_multiple_of(2) {
                     material_overrides.push(MaterialOverride {
                         slot: "wall".into(),
@@ -262,10 +290,8 @@ fn block(index: u32) -> CellAsset {
                 }
             }
             model.put(MeshRendererSpec {
-                mesh: uid(MESH, variant),
-                lod_meshes,
+                mesh,
                 material_overrides,
-                materials: vec![],
                 cast_shadow: true,
                 receive_shadow: true,
                 lightmap: None,
@@ -278,6 +304,7 @@ fn block(index: u32) -> CellAsset {
     CellAsset {
         cell_id: CellId(local + 1),
         name: format!("block-{index}"),
+        models,
         entities,
         ..Default::default()
     }

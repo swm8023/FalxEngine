@@ -60,7 +60,6 @@ pub(crate) fn commit_bindings(
     tick: crate::ecs::system::SystemChangeTick,
     mut work: ResMut<BindingWork>,
     mut stats: ResMut<BindingStats>,
-    store: Res<AssetStore>,
     lifecycle: Res<AssetLifecycleManager>,
     mut groups: Option<ResMut<GroupResidencyTable>>,
     mut state: Option<ResMut<WorldStreamingState>>,
@@ -71,16 +70,10 @@ pub(crate) fn commit_bindings(
             Entity,
             Option<&mut LodCutNode>,
             Option<&mut MeshBinding>,
-            Option<&MeshRenderer>,
-            Option<&CompactMeshRenderer>,
             Option<&SkinPose>,
             Option<&CellMembership>,
         ),
-        crate::ecs::Or<(
-            With<LodCutNode>,
-            With<MeshRenderer>,
-            With<CompactMeshRenderer>,
-        )>,
+        crate::ecs::Or<(With<LodCutNode>, With<MeshRenderer>)>,
     >,
 ) {
     let work = &mut *work;
@@ -167,8 +160,7 @@ pub(crate) fn commit_bindings(
         }
     }
     for job in work.jobs.drain(..) {
-        let Ok((_, mut node, binding, renderer, compact, pose, cell)) = nodes.get_mut(job.entity)
-        else {
+        let Ok((_, mut node, binding, pose, cell)) = nodes.get_mut(job.entity) else {
             continue;
         };
         let ideal = if let Some(n) = node.as_ref() {
@@ -215,26 +207,13 @@ pub(crate) fn commit_bindings(
             if n.active_lod != next {
                 n.active_lod = next;
             }
-            if let Some((_, graph)) = candidate {
-                if renderer.is_none() && compact.is_none() {
-                    // Procedural proxy tiers can exist without an authored renderer.
-                    commands.entity(job.entity).insert(MeshRenderer {
-                        mesh: store.mesh_handle(graph.mesh),
-                        materials: Vec::new(),
-                        cast_shadow: true,
-                        receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
-                        render_layer_mask: DEFAULT_RENDER_LAYER_MASK,
-                    });
-                }
-                if let Some(cell) = cell
-                    && let Some(state) = state.as_mut()
-                    && let Some(&idx) = state.cell_index.get(&cell.0)
-                    && state.cells[idx].status == CellStatus::Mounted
-                {
-                    state.cells[idx].status = CellStatus::Active;
-                }
+            if candidate.is_some()
+                && let Some(cell) = cell
+                && let Some(state) = state.as_mut()
+                && let Some(&idx) = state.cell_index.get(&cell.0)
+                && state.cells[idx].status == CellStatus::Mounted
+            {
+                state.cells[idx].status = CellStatus::Active;
             }
         }
         let next = MeshBinding(

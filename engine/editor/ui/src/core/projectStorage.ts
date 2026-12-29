@@ -1,5 +1,5 @@
 import { download } from "../../../../launchers/web/host/download.js";
-import { fetchRootDocument, baseHashes, type ProjectInfo, type DocumentSlice, type CatalogSlice } from "./projectRequests";
+import { baseHashes, type ProjectInfo, type DocumentSlice, type CatalogSlice } from "./projectRequests";
 import { EMPTY_STREAM_PROGRESS, useStreamProgressStore } from "./streamProgressStore";
 import type {
   AssetRecord,
@@ -18,7 +18,6 @@ export interface RuntimeHandle {
   attached?: boolean;
   assetStream: {
     sync?: (reset: boolean, changed: string[]) => void;
-    open?: (rescan: boolean) => Promise<{ data: BootstrapResponse; progress: StreamProgress & { warning?: string } }>;
     preview: (uid: string, platform: TexturePlatform, retain: boolean) => Promise<void>;
     report?: (progress: StreamProgress & { warning?: string }) => void;
   };
@@ -195,17 +194,6 @@ export class ProjectClient {
     }
   }
 
-  private async openNative(rescan: boolean) {
-    const { data, progress } = await this.engine.assetStream.open!(rescan);
-    this.track(data, !rescan && this.engine.attached);
-    this.label = data.project_label || `后端工程 · ${data.name}`;
-    this.readOnly = Boolean(data.read_only);
-    this.opened.add(data.editor_startup_scene);
-    if (this.engine.attached && !rescan) await this.rescan(true);
-    this.reportProgress(progress);
-    return data;
-  }
-
   dispose(): void {
     this.lifetime.abort();
     this.engine.assetStream.report = undefined;
@@ -223,28 +211,16 @@ export class ProjectClient {
     this.engine.assetStream.sync?.(false, []);
   }
 
-  attachMap(data: BootstrapResponse) {
-    this.track(data, this.engine.attached);
+  attachMap(data: BootstrapResponse, resume = this.engine.attached) {
+    this.generation++;
+    this.opened.clear();
+    this.track(data, resume);
     this.label = data.project_label || data.name;
     this.readOnly = data.read_only;
   }
 
   get projectRevision() { return this.revision; }
   set projectRevision(value: string) { this.revision = value; }
-
-  async bootstrap(prefetched?: BootstrapResponse): Promise<BootstrapResponse> {
-    if (this.engine.assetStream.open) return this.openNative(false);
-    const data = prefetched ?? await fetchRootDocument(this.lifetime.signal);
-    this.opened.add(data.editor_startup_scene);
-    this.track(data, this.engine.attached);
-    this.label = data.project_label || `后端工程 · ${data.name}`;
-    this.readOnly = Boolean(data.read_only);
-
-    this.engine.input(JSON.stringify({ registry: data.registry, files: data.files, behavior_schemas: data.behavior_schemas }));
-    this.engine.call("editor_open_bootstrap");
-    this.engine.assetStream.sync?.(true, []);
-    return data;
-  }
 
   private merge(data: DocumentSlice | CatalogSlice, refresh = false) {
     if (this.disposed || this.engine.projectId !== data.project_id) throw new Error("工程已切换，请重新连接");
@@ -277,11 +253,11 @@ export class ProjectClient {
     return data.folders;
   }
 
-  async readDocument(uid: string): Promise<void> {
-    if (this.opened.has(uid)) return;
+  async readDocument(uid: string, forceModel = false): Promise<void> {
+    if (!forceModel && this.opened.has(uid)) return;
     const state = this.engine.state();
     const record = state.assets?.find(a => a.uid === uid);
-    if (record && (record.builtin || state.pendingWrites?.includes(record.sourceFile))) return;
+    if (!forceModel && record && (record.builtin && record.kind !== "Mesh" || state.pendingWrites?.includes(record.sourceFile))) return;
     const existing = this.fetching.get(uid);
     if (existing) return existing;
     const generation = this.generation;
@@ -294,38 +270,6 @@ export class ProjectClient {
       }).finally(() => this.fetching.delete(uid));
     this.fetching.set(uid, request);
     return request;
-  }
-
-  async syncRevision(revision: string): Promise<boolean> {
-    if (!revision || revision === this.revision || this.disposed) return false;
-    await this.rescan(true);
-    return true;
-  }
-
-  async rescan(reuseIndex = false): Promise<void> {
-    const generation = this.generation;
-    const state = this.engine.state();
-    const resp = await fetch("/api/project/rescan", {
-      method: "POST", credentials: "same-origin", cache: "no-store",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        project_id: this.engine.projectId,
-        versions: this.versions, reuse_index: reuseIndex,
-        documents: [...this.opened], hashes: this.hashes, active: state.activeScene,
-      }),
-    });
-    if (!resp.ok) throw new Error((await resp.text()) || `重新扫描工程失败 (HTTP ${resp.status})`);
-    const data = await resp.json() as BootstrapResponse;
-    if (this.generation !== generation) return;
-    this.generation++;
-    const conflicts = [...(state.pendingWrites ?? []), ...(state.pendingDeletes ?? [])]
-      .filter(path => Object.hasOwn(data.file_hashes, path));
-    if (conflicts.length) this.onLog(`磁盘文件已变更，保留本地修改 · ${conflicts.join("、")}`, "warn");
-    this.merge(data, true);
-    this.revision = data.revision;
-    data.removed_uids?.forEach(uid => this.opened.delete(uid));
-    this.label = data.project_label || `后端工程 · ${data.name}`;
-    this.readOnly = Boolean(data.read_only);
   }
 
   async analyzeProject<T = unknown>(platform = "web"): Promise<T> {
@@ -381,7 +325,7 @@ export class ProjectClient {
     this.engine.assetStream.sync?.(false, saved.invalidated_uids || []);
   }
 
-  async persistMetaAndHotSwap(uid: string | null, path: string, content: string): Promise<void> {
+  async persistMetaAndHotSwap(uid: string | null, path: string, content: string, originalHash?: string): Promise<void> {
     if (this.readOnly) {
       throw new Error("当前工程后端处于只读模式，无法修改资产或项目设置");
     }
@@ -389,7 +333,7 @@ export class ProjectClient {
       method: "PUT",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ writes: { [path]: content }, deletes: [], project_id: this.engine.projectId, base_hashes: baseHashes(this.hashes, [path], []) }),
+      body: JSON.stringify({ writes: { [path]: content }, deletes: [], project_id: this.engine.projectId, base_hashes: originalHash ? { [path]: originalHash } : baseHashes(this.hashes, [path], []) }),
     });
     if (!resp.ok) {
       throw new Error((await resp.text()) || `写入 ${path} 失败 (HTTP ${resp.status})`);
@@ -409,7 +353,10 @@ export class ProjectClient {
     );
     this.engine.call("editor_sync_backend");
     this.engine.assetStream.sync?.(false, invalidated);
-    if (uid && this.engine.state().assets?.some(a => a.uid === uid && a.kind === "Texture")) {
+    const kind = uid && this.engine.state().assets?.find(a => a.uid === uid)?.kind;
+    if (uid && kind === "Mesh") {
+      await this.readDocument(uid, true);
+    } else if (uid && kind === "Texture") {
       await this.engine.assetStream.preview(uid, this.platform, true);
     }
   }

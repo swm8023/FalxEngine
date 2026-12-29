@@ -315,7 +315,7 @@ const DocumentHierarchy: React.FC = () => {
           onDragLeave={() => {
             if (dragOverId === e.id) setDragOverId(null);
           }}
-          onDrop={(ev) => {
+          onDrop={async (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
             setDragOverId(null);
@@ -348,6 +348,7 @@ const DocumentHierarchy: React.FC = () => {
               try {
                 const asset = JSON.parse(rawAsset) as { uid: string; kind: string };
                 if (asset.kind === "Mesh") {
+                  await bridge.readAssetDocument?.(asset.uid);
                   bridge.addEntity("mesh", e.id, asset.uid);
                   syncFromBridge();
                 } else if (asset.kind === "Material" && e.mesh_renderer) {

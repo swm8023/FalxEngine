@@ -193,12 +193,13 @@ export async function createEngine(canvas, bindingsUrl, report = console.log, ph
     new Uint8Array(wasm.memory.buffer, pointer, bytes.length).set(bytes);
   };
   const output = () => new Uint8Array(wasm.memory.buffer, exports.engine_output_ptr(), exports.engine_output_len()).slice();
+  const isEditor = typeof exports.editor_map_open === "function";
   let running = true, lastError = "", raf, lastStreamFrameAt = 0, pendingRelease;
   function frame(now = performance.now()) {
     if (!running) return;
     // While streaming assets, including partially ready PSOs, pace viewport redraws to
     // ~25 FPS so main-thread texture uploads and network/worker completions stay uncontested.
-    if (exports.editor_open_bootstrap && canvas.dataset.assetsSettled === "false") {
+    if (isEditor && canvas.dataset.assetsSettled === "false") {
       if (now - lastStreamFrameAt < 40) {
         raf = requestAnimationFrame(frame);
         return;
@@ -218,12 +219,12 @@ export async function createEngine(canvas, bindingsUrl, report = console.log, ph
         // forward them, including the resources needed to recover next frame.
         assetStream?.pumpPlayScene();
       }
-      if (!exports.editor_open_bootstrap && typeof exports.engine_take_window_commands === "function") {
+      if (!isEditor && typeof exports.engine_take_window_commands === "function") {
         engine.applyWindowCommands?.(engine.takeWindowCommands());
       }
       const warmed = String(exports.engine_pso_warm());
       if (canvas.dataset.psoWarm !== warmed) canvas.dataset.psoWarm = warmed;
-      if (!exports.editor_open_bootstrap && typeof exports.engine_assets_settled === "function") {
+      if (!isEditor && typeof exports.engine_assets_settled === "function") {
         const settled = String(exports.engine_assets_settled());
         if (canvas.dataset.assetsSettled !== settled) canvas.dataset.assetsSettled = settled;
         if (pendingRelease && settled === "true" && !lastError) {

@@ -60,9 +60,7 @@ impl EditorStream {
     pub fn pump_play_scene(&mut self) -> bool {
         // Editor preview owns the reader when no standalone player is running.
         // Drain it even if we have no Play session or scene switch.
-        if let Err(err) = super::session::prepare_cached_play_files() {
-            self.warning = Some(err.to_string());
-        }
+        super::session::sync_play_world();
         let events = rt::drain_gpu_residency_events();
         for event in &events {
             use falx_runtime::residency::GpuResidencyEvent;

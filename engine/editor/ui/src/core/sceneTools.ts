@@ -165,6 +165,49 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     !immersive() &&
     editor().activeTabId === "scene" &&
     editor().ready;
+  const canDrop = (ev: DragEvent) => !!bridge.maps && active() && !editor().isReadOnly &&
+    editor().playStatus === "editing" && ev.dataTransfer?.types.includes("application/x-falx-asset");
+  canvas.addEventListener("dragover", ev => {
+    if (canDrop(ev)) ev.preventDefault();
+  }, {signal});
+  canvas.addEventListener("drop", async ev => {
+    const maps = bridge.maps;
+    if (!maps || !canDrop(ev)) return;
+    ev.preventDefault();
+    const map = maps.map;
+    const stale = () => signal.aborted || maps.map !== map || !active() ||
+      editor().playStatus !== "editing" || editor().isReadOnly;
+    try {
+      const asset = JSON.parse(ev.dataTransfer!.getData("application/x-falx-asset"));
+      const rect = canvas.getBoundingClientRect();
+      const x = 2 * (ev.clientX - rect.left) / rect.width - 1;
+      const y = 1 - 2 * (ev.clientY - rect.top) / rect.height;
+      if (asset.kind === "Mesh") {
+        const vp = getGeometry(0, aspect());
+        if (vp.length < 16) return;
+        const inverse = DOMMatrix.fromFloat32Array(vp.slice(0,16)).inverse();
+        const unproject = (depth: number): Vec => {
+          const p = inverse.transformPoint(new DOMPoint(x, y, depth, 1));
+          return [p.x/p.w, p.y/p.w, p.z/p.w];
+        };
+        const start = unproject(0);
+        const ray = unit(plus(unproject(0.5), start, -1));
+        const t = -start[1]/ray[1];
+        const position = plus(start, ray, t > 0 && Number.isFinite(t) ? t : 5);
+        if (!position.every(Number.isFinite)) throw Error("无法计算模型落点");
+        await bridge.readAssetDocument?.(asset.uid);
+        if (stale()) return;
+        const id = maps.command<number>("place_mesh", {uid:asset.uid, position});
+        maps.refresh();
+        editor().selectEntity(id);
+      } else if (asset.kind === "Material") {
+        const id = await bridge.pick!(x, y, aspect());
+        if (!id || stale()) return;
+        bridge.setEntityMaterial(id, 0, asset.uid);
+      } else return;
+      editor().syncFromBridge();
+    } catch (error) { report(error); }
+  }, {signal});
   let hoverVersion = 0;
   let clickVersion = 0;
   const query = (p: Point) => {
@@ -258,13 +301,9 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       screen = new Screen(view, w, h);
       const entities = state.snapshot.scene?.entities ?? [];
       selected = drag?.item.camera ? previewCamera(drag) : entities.find((e) => e.id === id);
-      const live = bridge.maps?.selected;
-      if (live?.transform && live.row.path?.length === 1 && live.row.path[0] === id) {
-        selected = {
-          id, name:live.row.name, parent:null, visible:live.visible ?? true,
-          position:live.transform.translation, rotation:live.transform.rotation, scale:live.transform.scale,
-          mesh_renderer:live.mesh_renderer?.component ?? null, light:null, camera:null, environment:null, animator:null,
-        };
+      if (bridge.maps && !drag) {
+        const current = bridge.maps.selectedEntity;
+        selected = current?.id === id ? current : undefined;
       }
       matrix = data;
       ctx.lineCap = "round";
@@ -272,7 +311,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       if (t.grid) drawGrid(ctx, screen, t.projection);
       if (t.outline) {
         if (selected?.mesh_renderer) highlight(id, data, "#58abff", now);
-        if (hovered && entities.find((e) => e.id === hover)?.mesh_renderer)
+        if (hovered && (bridge.maps || entities.find((e) => e.id === hover)?.mesh_renderer))
           highlight(hover, hovered, "#b9dfff", now);
       } else outlines.clear();
       const occluder = selected?.components?.["falx.baked_light_occluder"];
@@ -450,6 +489,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     { capture: true, signal }
   );
   const offMap = bridge.maps?.listen(refresh);
+  const offSelection = bridge.maps?.watch("tools");
   const offTools = useViewportTools.subscribe(refresh);
   const offView = useViewState.subscribe((state) => {
     pointer = null;
@@ -474,6 +514,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     abort.abort();
     cancelAnimationFrame(frame);
     offMap?.();
+    offSelection?.();
     offTools();
     offView();
     offEditor();

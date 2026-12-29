@@ -1,5 +1,5 @@
 //! Generic ECS component reflection registry and `.scene.toml` / `.ui.toml` entity document
-//! wire format (`format = "falx.ecs"`, `version = 1`).
+//! wire format (falx.ecs version 2 for scenes, version 1 for UI).
 //!
 //! Scene-specific component definitions and normalization rules live in `crate::scene::components`;
 //! streaming dependency classification lives in `crate::scene::streaming::dependency`.
@@ -32,7 +32,7 @@ pub trait FalxComponent: Component {
 /// The reflected key, validation and field metadata always belong to the ECS type.
 pub trait ComponentFields: Serialize + DeserializeOwned {
     type Component: FalxComponent;
-    fn install(self, world: &mut EcsWorld, entity: Entity);
+    fn install(self, world: &mut EcsWorld, entity: Entity) -> Result<()>;
     fn capture(world: &EcsWorld, entity: Entity) -> Result<Option<Value>>;
     fn remove(world: &mut EcsWorld, entity: Entity) {
         world.entity_mut(entity).remove::<Self::Component>();
@@ -41,8 +41,9 @@ pub trait ComponentFields: Serialize + DeserializeOwned {
 
 impl<T: FalxComponent + Serialize + DeserializeOwned> ComponentFields for T {
     type Component = Self;
-    fn install(self, world: &mut EcsWorld, entity: Entity) {
+    fn install(self, world: &mut EcsWorld, entity: Entity) -> Result<()> {
         world.entity_mut(entity).insert(self);
+        Ok(())
     }
     fn capture(world: &EcsWorld, entity: Entity) -> Result<Option<Value>> {
         world.get::<Self>(entity).map(encode).transpose()
@@ -284,10 +285,7 @@ impl Registry {
                 meta: T::META,
                 fields: T::FIELDS,
                 hints: T::HINTS,
-                insert: |w, e, v| {
-                    decode::<T::Fields>(v)?.install(w, e);
-                    Ok(())
-                },
+                insert: |w, e, v| decode::<T::Fields>(v)?.install(w, e),
                 remove: T::Fields::remove,
                 read: T::Fields::capture,
                 validate: |v| decode::<T::Fields>(v).map(|_| ()),
@@ -426,13 +424,20 @@ pub struct Document {
 pub type EntityDocument = Document;
 
 impl Document {
+    pub const SCENE_VERSION: u32 = 2;
+    pub const UI_VERSION: u32 = 1;
+
     pub fn new(kind: &str, uid: AssetUid, name: String) -> Self {
         Self {
             kind: kind.into(),
             uid,
             name,
             format: "falx.ecs".into(),
-            version: 1,
+            version: if kind == "scene" {
+                Self::SCENE_VERSION
+            } else {
+                Self::UI_VERSION
+            },
             next_id: 1,
             default_font: None,
             world_partition: None,

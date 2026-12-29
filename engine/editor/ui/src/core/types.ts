@@ -27,11 +27,16 @@ export interface MaterialOverride {
   lod?: number;
   material: string;
 }
-export type LodMeshRef = string | { mesh: string; materials: Array<string | null> };
 export interface MeshSlot { id: string; display_name: string; default_material: string | null }
+export interface ModelDocument {
+  model: MeshProjection["model"];
+  hash: string;
+}
 export interface MeshProjection {
   model: {
     uid: string;
+    aabb_min: number[];
+    aabb_max: number[];
     slots: MeshSlot[];
     levels: { geometry: string; ranges: string[]; exceptions?: MeshSlot[] }[];
     lod: { metric: string; thresholds: number[]; lod_range: number | null; entry_lod: number; hysteresis_ratio: number; preload_margin_ratio: number };
@@ -52,9 +57,7 @@ export interface MeshProjection {
 }
 export interface MeshRendererData {
   mesh: string;
-  lod_meshes?: LodMeshRef[];
   material_overrides?: MaterialOverride[];
-  materials: Array<string | null>;
   cast_shadow: boolean;
   receive_shadow: boolean;
   render_layer_mask?: number;
@@ -194,6 +197,7 @@ export interface EditModeOptions {
 }
 
 export interface SceneData {
+  models?: Record<string, MeshProjection["model"]>;
   uid: string;
   name: string;
   diagnostic?: string | null;

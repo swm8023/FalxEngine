@@ -481,9 +481,10 @@ export const ContentBrowserPanel: React.FC = () => {
         ? [
             {
               label: "放入主场景",
-              onClick: () => {
+              onClick: async () => {
                 if (!bridge) return;
                 try {
+                  await bridge.readAssetDocument?.(asset.uid);
                   bridge.addEntity("mesh", 0, asset.uid);
                   syncFromBridge();
                 } catch (err) {

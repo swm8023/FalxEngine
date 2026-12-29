@@ -74,7 +74,6 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
             json!(status(e::editor_set_debug_view_mode(arg(a, 0)?))?)
         }
         "editor_get_debug_view_mode" => json!(e::editor_get_debug_view_mode()),
-        "editor_open_bootstrap" => json!(status(e::editor_open_bootstrap())?),
         "editor_sync_backend" => json!(status(e::editor_sync_backend())?),
         "editor_apply_cooked_asset" => json!(status(e::editor_apply_cooked_asset(arg(a, 0)?))?),
         "editor_pending_scene_deps" => json!(status(e::editor_pending_scene_deps())?),
@@ -162,7 +161,6 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
             arg(a, 2)?,
             arg(a, 3)?
         )),
-        "editor_switch_scene" => json!(status(e::editor_switch_scene(arg(a, 0)?))?),
         "editor_component_command" => json!(status(e::editor_component_command())?),
         "editor_move_entity" => json!(status(e::editor_move_entity(
             arg(a, 0)?,

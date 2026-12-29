@@ -10,10 +10,10 @@ use crate::fileloader::{
 use crate::residency::AssetLoadMode;
 use crate::scene::components::{
     AnimatorSpec, Behaviors, CellBox, CellBoxMode, EnvironmentSpec, Hierarchy, LoadModeSpec,
-    LodSpec, MeshRendererSpec, UiDocument, Visible, registry,
+    LodSpec, MeshDefinition, MeshRendererSpec, UiDocument, Visible, registry,
 };
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 impl Document {
     pub fn dependencies(&self) -> Vec<AssetUid> {
@@ -120,7 +120,7 @@ impl Record {
     }
 
     /// Returns ALL assets referenced by this entity (including hidden entities, `OnDemand`,
-    /// `SoftAssetRef`, all LOD tiers, and `falx.level_ref` scene references) for packaging and analysis.
+    /// `SoftAssetRef`, all LOD tiers, and `falx.level` scene references) for packaging and analysis.
     pub fn all_package_dependencies(&self) -> BTreeSet<AssetUid> {
         self.filtered_dependencies(|_| true, true)
     }
@@ -134,6 +134,13 @@ impl Record {
     /// - Heavy render assets ONLY when `LoadMode::AlwaysResident` is explicitly set
     ///   (and for multi-level `LodSpec`, strictly only the `entry_lod` tier).
     pub fn startup_dependencies(&self) -> BTreeSet<AssetUid> {
+        self.startup_dependencies_with_models(&BTreeMap::new())
+    }
+
+    pub(crate) fn startup_dependencies_with_models(
+        &self,
+        models: &BTreeMap<AssetUid, MeshDefinition>,
+    ) -> BTreeSet<AssetUid> {
         let mut ids = BTreeSet::new();
         if let Ok(Some(behaviors)) = self.read::<Behaviors>() {
             for b in behaviors.bindings {
@@ -148,7 +155,7 @@ impl Record {
             ids.insert(ui.asset);
         }
         if self.load_mode() == AssetLoadMode::AlwaysResident {
-            for (uid, _) in self.render_stream_dependencies(true) {
+            for (uid, _) in self.render_stream_dependencies(models) {
                 ids.insert(uid);
             }
         }
@@ -160,9 +167,16 @@ impl Record {
     /// - Always enqueues `Behaviors` and `UiDocument` (excluding `SoftAssetRef`).
     /// - Enqueues heavy render assets (`MeshRenderer`, `LodSpec` entry tier only, `Environment`,
     ///   `Animator`) ONLY when `LoadMode::AlwaysResident` or (`LoadMode::Auto && Visible(true)`).
-    /// - Skips hidden `Auto` entities, `OnDemand` entities, non-entry LOD tiers, and `falx.level_ref`
+    /// - Skips hidden `Auto` entities, `OnDemand` entities, non-entry LOD tiers, and `falx.level`
     ///   child scenes (handled by offline partitioning / Stage 2 streaming).
     pub fn initial_stream_dependencies(&self) -> Vec<(AssetUid, ResourceKind)> {
+        self.initial_stream_dependencies_with_models(&BTreeMap::new())
+    }
+
+    pub(crate) fn initial_stream_dependencies_with_models(
+        &self,
+        models: &BTreeMap<AssetUid, MeshDefinition>,
+    ) -> Vec<(AssetUid, ResourceKind)> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         let mut push = |uid: AssetUid, kind: ResourceKind| {
@@ -184,50 +198,48 @@ impl Record {
             AssetLoadMode::OnDemand => false,
         };
         if should_stream_render {
-            for (uid, kind) in self.render_stream_dependencies(true) {
+            for (uid, kind) in self.render_stream_dependencies(models) {
                 push(uid, kind);
             }
         }
         out
     }
 
-    fn render_stream_dependencies(&self, entry_lod_only: bool) -> Vec<(AssetUid, ResourceKind)> {
+    fn render_stream_dependencies(
+        &self,
+        models: &BTreeMap<AssetUid, MeshDefinition>,
+    ) -> Vec<(AssetUid, ResourceKind)> {
         let mut out = Vec::new();
-        let lod_spec = self.read::<LodSpec>().ok().flatten();
-        let has_lod_levels = lod_spec.as_ref().is_some_and(|l| !l.levels.is_empty());
-
-        if has_lod_levels && let Some(lod) = lod_spec {
-            let renderer = self.read::<MeshRendererSpec>().ok().flatten();
-            for (index, level) in lod.levels.iter().enumerate() {
-                if entry_lod_only && index != lod.entry_lod as usize {
-                    continue;
-                }
-                if let Some(mesh) = (!level.mesh.is_nil())
-                    .then_some(level.mesh)
-                    .or_else(|| renderer.as_ref()?.mesh_for_lod(index))
-                {
-                    out.push((mesh, ResourceKind::Mesh));
-                }
-                let materials = renderer
+        if let Ok(Some(renderer)) = self.read::<MeshRendererSpec>() {
+            let lod = self.read::<LodSpec>().ok().flatten();
+            if let Some(model) = models.get(&renderer.mesh) {
+                // A logical model UID is not a geometry payload. Follow the same entry
+                // tier and stable slot precedence as the World binding system.
+                let entry = lod
                     .as_ref()
-                    .filter(|_| level.mesh.is_nil() && level.materials.is_empty())
-                    .map_or(&level.materials[..], |renderer| {
-                        renderer.materials_for_lod(index)
-                    });
-                for mat in materials.iter().flatten().filter(|m| !m.is_nil()) {
-                    out.push((*mat, ResourceKind::Material));
+                    .filter(|v| !v.levels.is_empty())
+                    .map_or(model.lod.entry_lod, |v| v.entry_lod);
+                if let Ok(draw) = model.resolve(entry, &renderer, &[]) {
+                    out.push((draw.geometry, ResourceKind::Mesh));
+                    out.extend(
+                        draw.ranges
+                            .into_iter()
+                            .filter_map(|v| v.material)
+                            .map(|uid| (uid, ResourceKind::Material)),
+                    );
+                }
+            } else {
+                let entry = lod.as_ref().map_or(0, |v| v.entry_lod);
+                if !renderer.mesh.is_nil() {
+                    out.push((renderer.mesh, ResourceKind::Mesh));
+                }
+                for assignment in renderer.material_overrides {
+                    if assignment.lod.is_none_or(|i| i == entry) {
+                        out.push((assignment.material, ResourceKind::Material));
+                    }
                 }
             }
-        } else if let Ok(Some(mr)) = self.read::<MeshRendererSpec>() {
-            if !mr.mesh.is_nil() {
-                out.push((mr.mesh, ResourceKind::Mesh));
-            }
-            for mat in mr.materials.into_iter().flatten() {
-                if !mat.is_nil() {
-                    out.push((mat, ResourceKind::Material));
-                }
-            }
-            if let Some(lm) = mr.lightmap
+            if let Some(lm) = renderer.lightmap
                 && !lm.texture.is_nil()
             {
                 out.push((lm.texture, ResourceKind::Texture));
@@ -300,7 +312,7 @@ impl CellAsset {
         }
         self.entities
             .iter()
-            .flat_map(Record::startup_dependencies)
+            .flat_map(|row| row.startup_dependencies_with_models(&self.models))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -327,7 +339,6 @@ fn collect(v: &Value, asset: bool, include_soft: bool, set: &mut BTreeSet<AssetU
                                 | "texture"
                                 | "font"
                                 | "mesh"
-                                | "lod_meshes"
                                 | "material"
                                 | "hard_asset"
                                 | "materials"
@@ -380,6 +391,33 @@ mod tests {
     }
 
     #[test]
+    fn startup_resolves_model_entry_and_uses_only_its_effective_slots() {
+        use crate::scene::components::mesh_definition::tests::{tower, uid};
+        let (mut model, mut spec) = tower();
+        model.lod.entry_lod = 1;
+        spec.set_material("10", None, Some(uid("stone_override")));
+        spec.set_material("10", Some(0), Some(uid("near_override")));
+        let models = BTreeMap::from([(model.uid, model)]);
+        let mut entity = make_base(4, "tower", None, 0);
+        entity.put(spec);
+        entity.put(LoadModeSpec {
+            mode: AssetLoadMode::AlwaysResident,
+        });
+        entity.put(LodSpec {
+            distance_scale: 2.,
+            ..Default::default()
+        });
+        let expected = BTreeSet::from([uid("G1"), uid("frost"), uid("stone_override")]);
+        assert_eq!(entity.startup_dependencies_with_models(&models), expected);
+        let initial: BTreeSet<_> = entity
+            .initial_stream_dependencies_with_models(&models)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(initial, expected);
+    }
+
+    #[test]
     fn explicit_persistent_and_manual_always_loaded_vs_streaming_domain_dependencies() {
         let global_beh = AssetUid::deterministic("dep", "global_ctrl");
         let global_hud = AssetUid::deterministic("dep", "global_hud");
@@ -387,9 +425,8 @@ mod tests {
         let manual_mesh = AssetUid::deterministic("dep", "manual_always_mesh");
         let local_beh = AssetUid::deterministic("dep", "local_trigger_beh");
         let local_ui = AssetUid::deterministic("dep", "local_kiosk_ui");
-        let lod0_mesh = AssetUid::deterministic("dep", "bldg_lod0");
-        let lod1_mesh = AssetUid::deterministic("dep", "bldg_lod1");
-        let lod2_mesh = AssetUid::deterministic("dep", "bldg_lod2");
+        let model = AssetUid::deterministic("dep", "building");
+        let lod0_mat = AssetUid::deterministic("dep", "bldg_lod0_mat");
         let lod2_mat = AssetUid::deterministic("dep", "bldg_lod2_mat");
         let sub_scene = AssetUid::deterministic("dep", "sub_outpost");
         let soft_tex = AssetUid::deterministic("dep", "soft_banner_tex");
@@ -440,10 +477,8 @@ mod tests {
         });
         let mut landmark = make_base(4, "LandmarkMesh", Some(3), 0);
         landmark.put(MeshRendererSpec {
-            lod_meshes: vec![],
             material_overrides: vec![],
             mesh: manual_mesh,
-            materials: vec![None],
             cast_shadow: true,
             receive_shadow: true,
             lightmap: None,
@@ -470,25 +505,17 @@ mod tests {
                 overrides,
             }],
         });
+        local_kiosk.put(serde_json::from_value::<MeshRendererSpec>(json!({
+            "mesh":model,
+            "material_overrides":[{"slot":"main","lod":0,"material":lod0_mat}, {"slot":"main","lod":2,"material":lod2_mat}]
+        })).unwrap());
         local_kiosk.put(LodSpec {
-            lod_range: 200.0,
+            lod_range: Some(200.0),
             metric: LodMetric::Distance,
             levels: vec![
-                LodLevelSpec {
-                    mesh: lod0_mesh,
-                    materials: vec![None],
-                    threshold: 40.0,
-                },
-                LodLevelSpec {
-                    mesh: lod1_mesh,
-                    materials: vec![None],
-                    threshold: 100.0,
-                },
-                LodLevelSpec {
-                    mesh: lod2_mesh,
-                    materials: vec![Some(lod2_mat)],
-                    threshold: 200.0,
-                },
+                LodLevelSpec { threshold: 40.0 },
+                LodLevelSpec { threshold: 100.0 },
+                LodLevelSpec { threshold: 200.0 },
             ],
             entry_lod: 2,
             ..LodSpec::default()
@@ -520,9 +547,9 @@ mod tests {
         assert!(startup.contains(&manual_mesh));
         assert!(!startup.contains(&local_beh));
         assert!(!startup.contains(&local_ui));
-        assert!(!startup.contains(&lod0_mesh));
-        assert!(!startup.contains(&lod1_mesh));
-        assert!(!startup.contains(&lod2_mesh));
+        assert!(!startup.contains(&model));
+        assert!(!startup.contains(&lod0_mat));
+        assert!(!startup.contains(&lod2_mat));
         assert!(!startup.contains(&sub_scene));
         assert!(!startup.contains(&soft_tex));
 
@@ -538,10 +565,9 @@ mod tests {
             .collect();
         assert!(kiosk_stream.contains(&local_beh));
         assert!(kiosk_stream.contains(&local_ui));
-        assert!(kiosk_stream.contains(&lod2_mesh));
+        assert!(kiosk_stream.contains(&model));
         assert!(kiosk_stream.contains(&lod2_mat));
-        assert!(!kiosk_stream.contains(&lod0_mesh));
-        assert!(!kiosk_stream.contains(&lod1_mesh));
+        assert!(!kiosk_stream.contains(&lod0_mat));
         assert!(!kiosk_stream.contains(&soft_tex));
 
         // All package dependencies still preserve EVERYTHING.
@@ -553,9 +579,8 @@ mod tests {
             manual_mesh,
             local_beh,
             local_ui,
-            lod0_mesh,
-            lod1_mesh,
-            lod2_mesh,
+            model,
+            lod0_mat,
             lod2_mat,
             sub_scene,
             soft_tex,
@@ -583,10 +608,8 @@ mod tests {
             mode: AssetLoadMode::Auto,
         });
         r1.put(MeshRendererSpec {
-            lod_meshes: vec![],
             material_overrides: vec![],
             mesh: hidden_mesh,
-            materials: vec![None],
             cast_shadow: true,
             receive_shadow: true,
             lightmap: None,
@@ -600,10 +623,8 @@ mod tests {
             mode: AssetLoadMode::AlwaysResident,
         });
         r2.put(MeshRendererSpec {
-            lod_meshes: vec![],
             material_overrides: vec![],
             mesh: resident_mesh,
-            materials: vec![None],
             cast_shadow: true,
             receive_shadow: true,
             lightmap: None,
@@ -616,10 +637,8 @@ mod tests {
             mode: AssetLoadMode::OnDemand,
         });
         r3.put(MeshRendererSpec {
-            lod_meshes: vec![],
             material_overrides: vec![],
             mesh: on_demand_mesh,
-            materials: vec![None],
             cast_shadow: true,
             receive_shadow: true,
             lightmap: None,

@@ -23,10 +23,8 @@ pub(super) fn row(id: u32, x: f32) -> Record {
         scale: [1.; 3],
     });
     r.put(
-        serde_json::from_value::<MeshRendererSpec>(
-            json!({"mesh":builtin_uids::cube_mesh(),"materials":[""]}),
-        )
-        .unwrap(),
+        serde_json::from_value::<MeshRendererSpec>(json!({"mesh":builtin_uids::cube_mesh()}))
+            .unwrap(),
     );
     r
 }
@@ -99,6 +97,77 @@ fn editor_sparse_save_route_requires_a_valid_base() {
 }
 
 #[test]
+fn model_edit_rebuilds_only_its_cells_and_invalidates_play() {
+    use falx_build::mesh_source::{encode_model, model_path};
+    let dir = super::super::tests::create_temp_project("model-cache");
+    let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
+    let (map, path, mut model) = {
+        let state = server.state.read().unwrap();
+        let id = state.startup_scene();
+        (
+            id,
+            state.registry.get(id).unwrap().source_file.clone(),
+            state
+                .registry
+                .model(builtin_uids::cube_mesh())
+                .unwrap()
+                .clone(),
+        )
+    };
+    let mut source = Source::<false>(Document::new("scene", map, "Map".into()));
+    source.next_id = 3;
+    source.world_partition = Some(WorldPartitionSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    let mut other = row(2, 500.);
+    let mut spec = other.require::<MeshRendererSpec>().unwrap();
+    spec.mesh = builtin_uids::sphere_mesh();
+    other.put(spec);
+    model.uid = AssetUid::generate(2026, 12);
+    let mut first = row(1, 1.);
+    let mut renderer = first.require::<MeshRendererSpec>().unwrap();
+    renderer.mesh = model.uid;
+    first.put(renderer);
+    server
+        .store
+        .write_file_atomic(&model_path(model.uid), &encode_model(&model).unwrap())
+        .unwrap();
+    source.entities = vec![first, other];
+    let original = source.to_toml_bytes().unwrap();
+    server.store.write_file_atomic(&path, &original).unwrap();
+    assert_eq!(server.api_rescan().status, 200);
+    let prior = open(&server, Purpose::Edit, vec![]);
+    let play = open(&server, Purpose::Play, vec![]);
+    let revision = server.state.read().unwrap().revision.clone();
+    let asset = model_path(model.uid);
+    let hash = digest(&server.store.read_file(&asset).unwrap());
+    model.slots[0].display_name.push_str(" renamed");
+    let body = json!({
+        "project_id": crate::native_project::project_id(server.project_root()),
+        "base_hashes": { (asset.clone()): hash },
+        "writes": { (asset): String::from_utf8(encode_model(&model).unwrap()).unwrap() }
+    });
+    let save = request(&server, "PUT", "/api/project/files", body.clone());
+    assert_eq!(save.status, 200, "{}", String::from_utf8_lossy(&save.body));
+    assert_eq!(
+        request(&server, "PUT", "/api/project/files", body).status,
+        409
+    );
+    assert_ne!(server.state.read().unwrap().revision, revision);
+    let updated = open(&server, Purpose::Edit, vec![]);
+    assert_ne!(updated["version"], prior["version"]);
+    assert_eq!(updated["encoded"], 1);
+    assert_eq!(open(&server, Purpose::Edit, vec![])["hit"], true);
+    assert_ne!(
+        open(&server, Purpose::Play, vec![])["version"],
+        play["version"]
+    );
+    assert_eq!(server.store.read_file(&path).unwrap(), original);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn map_versions_isolate_play_incremental_and_repair() {
     let dir = super::super::tests::create_temp_project("map-cache");
     let server = Arc::new(ProjectServer::open(dir.clone(), dir.clone(), false).unwrap());
@@ -126,12 +195,16 @@ fn map_versions_isolate_play_incremental_and_repair() {
     let read = |v: &serde_json::Value| MapEntry::decode(&fetch(&server, v, manifest)).unwrap();
     let cold = open(&server, Purpose::Edit, vec![]);
     assert_eq!(cold["encoded"], 4);
+    assert_eq!(cold["next_id"], 10);
+    assert_eq!(cold["next_order"], 5);
     let old = read(&cold);
     network_pair(&server, &cold, manifest);
     assert_eq!(old.manifest.cells.len(), 3);
     let warm = open(&server, Purpose::Edit, vec![]);
     assert_eq!(warm["version"], cold["version"]);
     assert_eq!(warm["hit"], true);
+    assert_eq!(warm["next_id"], 10);
+    assert_eq!(warm["next_order"], 5);
     let reopened = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
     assert_eq!(open(&reopened, Purpose::Edit, vec![])["hit"], true);
     source.entities[0] = row(1, 4.);

@@ -22,13 +22,11 @@ enum Work {
     Asset(Key, u32),
     Library(u64),
     PatchShader(u64, String),
-    Open(u64, bool, bool),
 }
 enum Completion {
     Asset(Key, u32, Reply),
     Library(u64, Result<ShaderLibraryV2, String>),
     PatchShader(u64, Result<ShaderLibraryV2, String>),
-    Open(u64, Result<Value, String>, bool),
 }
 
 fn read(project: &Project, work: Work) -> Completion {
@@ -48,16 +46,6 @@ fn read(project: &Project, work: Work) -> Completion {
         Work::Library(id) => Completion::Library(id, project.fetch_library()),
         Work::PatchShader(id, uid) => {
             Completion::PatchShader(id, project.fetch_single_shader(&uid))
-        }
-        Work::Open(id, rescan, attached) => {
-            let data = project.bootstrap(rescan, attached).and_then(|data| {
-                if data["project_id"] != project.server.project || !data["file_hashes"].is_object()
-                {
-                    return Err("工程身份或版本不匹配，请重新连接".into());
-                }
-                Ok(data)
-            });
-            Completion::Open(id, data, rescan)
         }
     }
 }
@@ -100,23 +88,6 @@ impl Streaming {
             .push(IoTaskPool::get().spawn(async move { read(&project, job) }));
     }
 
-    fn open(&mut self, mut data: Value, rescan: bool) -> Reply {
-        if !self.opened || rescan {
-            let input = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
-            commands::dispatch("editor_open_bootstrap", &[], input)?;
-            self.assets.sync(self.opened, &[])?;
-            self.opened = true;
-        }
-        // The UI needs optimistic-save hashes and labels only.
-        data["registry"] = Value::Null;
-        data["behavior_schemas"] = Value::Null;
-        data["files"] = json!({});
-        Ok(packet(
-            json!({"data": data, "progress": self.status()}),
-            &[],
-        ))
-    }
-
     /// None means the matching asynchronous completion will reply to the caller.
     pub fn handle(&mut self, call: Call) -> Result<Option<Vec<u8>>, String> {
         let Call {
@@ -126,18 +97,6 @@ impl Streaming {
             input,
         } = call;
         match name.as_str() {
-            "open" => {
-                self.submit(Work::Open(
-                    id,
-                    args.first() == Some(&Value::Bool(true)),
-                    self.opened,
-                ));
-                // Opening the editor and streaming assets do not wait for the shader server.
-                if !self.library_ready && self.latest_library.is_none() {
-                    self.submit(Work::Library(0));
-                    self.latest_library = Some(0);
-                }
-            }
             "library" => {
                 self.submit(Work::Library(id));
                 self.latest_library = Some(id);
@@ -178,7 +137,6 @@ impl Streaming {
     fn finish(&mut self, job: Completion) {
         let (id, result) = match job {
             Completion::Asset(key, ticket, bytes) => return self.assets.finish(key, ticket, bytes),
-            Completion::Open(id, data, rescan) => (id, data.and_then(|v| self.open(v, rescan))),
             Completion::Library(id, library) => {
                 if self.latest_library != Some(id) {
                     if id != 0 {

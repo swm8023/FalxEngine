@@ -24,7 +24,7 @@
 
 打开场景时，[工程服务](../../../engine/editor/project/project.rs)用组件注册表把资产装入独立的编辑态 World。用户在层级树选择实体，Inspector 按实际组件显示字段。“添加组件”可将网格、灯光、相机和行为组合到同一实体。网格可独立存在。层级树行上、下边缘用于同级排序，行中间用于建立父子关系。复制子树时内部引用随新 ID 重映射，主相机的副本不会抢占主机位。
 
-场景和 UI 共用 [Document](../../../engine/runtime/fileloader/ecs_asset.rs)。文档头含 `format = "falx.ecs"`、版本 1、种类、UID、名称和 `next_id`。每条实体记录以 `id` 保存持久身份，`components` 以类型键索引组件字段（组件内 `version` 解析时缺省按 `1` 处理，仅 `version != 1` 显式落盘）。名称允许重复。层级由 `falx.hierarchy` 的 `parent` 和 `order`（默认 `0`）恢复，根节点省略父 ID；默认可见性 `falx.visibility = true` 落盘省略，仅 `false` 写出。场景实体保留 `falx.transform`，UI 控件保留 `falx.layout`（全默认字段时缩为 `{}`）。示例见[标题场景](../../../examples/gameplay-ui-demo/assets/scenes/title.scene.toml)和[标题界面](../../../examples/gameplay-ui-demo/assets/ui/title.ui.toml)。
+场景和 UI 共用 [Document](../../../engine/runtime/fileloader/ecs_asset.rs)。文档头含 `format = "falx.ecs"`、版本（场景 2、UI 1）、种类、UID、名称和 `next_id`。每条实体记录以 `id` 保存持久身份，`components` 以类型键索引组件字段（组件内 `version` 解析时缺省按 `1` 处理，仅 `version != 1` 显式落盘）。名称允许重复。层级由 `falx.hierarchy` 的 `parent` 和 `order`（默认 `0`）恢复，根节点省略父 ID；默认可见性 `falx.visibility = true` 落盘省略，仅 `false` 写出。场景实体保留 `falx.transform`，UI 控件保留 `falx.layout`（全默认字段时缩为 `{}`）。示例见[标题场景](../../../examples/gameplay-ui-demo/assets/scenes/title.scene.toml)和[标题界面](../../../examples/gameplay-ui-demo/assets/ui/title.ui.toml)。
 
 全引擎所有源资产与工程配置 TOML（`.scene.toml`、`.ui.toml`、`.material.toml`、`*.meta`、`settings/render.toml`、`project.toml`、`.anim.toml`）统一经 [compact_toml.rs](../../../engine/tools/resource-build/compact_toml.rs) 与 `prune_serde_defaults` 落盘：以各类型的 `serde` 反序列化默认值为基准递归裁剪所有默认字段（含 `UiStyleDef`、`UiWidgetDef`、`PostProcessSettings`、`WorldPartitionSettings` 与 `.meta` 默认项），输出标准 TOML 1.0 紧凑格式（标量数组与 `[entities.components]` / `[params]` / `[texture.platforms]` 条目保持单行内联表，顶层文件头键保持显式），并 100% 兼容读取历史显式默认值与多行写法。内存中 `Document::normalize()` 与 `Record::capture()` 仍自动补齐完整规范字段，确保编辑态 World 与 Inspector 始终读取完整属性。
 
@@ -115,10 +115,10 @@ impl GameplayHost for Behavior {
 
 编辑态和只读预览会跳过行为。暂停或玩法故障时，UI 交互和行为系统跳过，动画步长归零，布局、资源回执、Cell 挂卸与渲染仍可继续。系统有独立的运行条件，扩展系统应自行处理其暂停条件。
 
-分区地图使用[组件事务](../../../engine/editor/service/editor_changes.rs)保存改动前后的字段。单文件编辑保留[撤销差量](../../../engine/editor/service/scene_change.rs)。启动 Play 时从当前编辑结果生成独立快照。例如，角色局部 X 从 5 编辑到 8，未保存时点 Play，游戏从 8 移动到 30。脚本此时查 `LocalTransform` 得到 30。停止后回到 8，撤销回到 5，重做并保存后重开得到 8。若游戏需要出生点，应在玩法中显式记录。
+所有场景使用[组件事务](../../../engine/editor/service/editor_changes.rs)保存改动前后的字段。启动 Play 时从当前编辑结果生成独立快照。例如，角色局部 X 从 5 编辑到 8，未保存时点 Play，游戏从 8 移动到 30。脚本此时查 `LocalTransform` 得到 30。停止后回到 8，撤销回到 5，重做并保存后重开得到 8。若游戏需要出生点，应在玩法中显式记录。
 
 1. 点击 Play 后才取路径映射并编译或复用匹配版本的玩法模块。准备期间可以停止。取消后到达的异步回调不得启动会话。
-2. [地图会话](../../../engine/editor/service/map_session.rs)将未保存的改动交给独立的 Play Cook，编辑和运行各自持有地图版本。运行时以独立键安装成品，向服务端请求时仍使用文件 UID 校验。单文件兼容路径使用[公共分区器](../../../engine/tools/resource-build/partition/partition.rs)。两者都进入 `WORLD_PLAY`。远处未挂载 Cell 的实体无法被玩法查询，跳转链接仍只记录 UID。
+2. [地图会话](../../../engine/editor/service/map_session.rs)将未保存的改动交给独立的 Play Cook，编辑和运行各自持有地图版本。运行时以独立键安装成品，向服务端请求时仍使用文件 UID 校验。[公共分区器](../../../engine/tools/resource-build/partition/partition.rs)为普通场景生成常驻 Cell，按配置为分区场景生成流送 Cell。游戏实体只进入 `WORLD_PLAY`。远处未挂载 Cell 的实体无法被玩法查询，跳转链接仍只记录 UID。
 
    [层级事件](../../../engine/editor/service/world_events.rs)按 World、实例、地图版本和序号传递快照与增量。运行时层级按实际存在的实体显示，只读且暂停时仍可查看。切图、丢序时重取快照，关闭面板即可取消订阅。停止后恢复编辑态选择。
 3. [PlaySession](../../../engine/runtime/gameplay/session.rs) 按生效的实体和 UI 实例查找行为。页面按放置实例生成身份。找不到某个布局时，依赖它的行为等到就绪再进入 `on_start`，其他行为继续更新。退出时执行 `on_stop`，重新挂载后可以创建新实例。

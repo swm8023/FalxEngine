@@ -6,6 +6,7 @@ pub mod import_gltf;
 pub mod import_texture;
 pub mod legacy_v1_toml;
 pub mod material_v2;
+pub mod mesh_source;
 pub mod meta;
 pub mod pak;
 #[path = "partition/partition.rs"]
