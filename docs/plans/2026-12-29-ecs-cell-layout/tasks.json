@@ -148,7 +148,9 @@
         "T03"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "4eaf874f6c14c915801988646386c1a127e05b87",
+      "verification": "父会话核实第 1 轮、授权内 8 个文件及变基后等价补丁。Release 复验 cell_columns 7、ecs_document 11、column_batch 10、world_format 17、ecs_asset 4、pose 7 均通过。运行时全库 424 通过，1 项默认忽略。跨批、两次放置、World 注册顺序、失败析构及标准创建语义对照通过。",
       "sessionId": "01a2c28c-f32e-7212-a406-58c0dc562cce",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t05",
