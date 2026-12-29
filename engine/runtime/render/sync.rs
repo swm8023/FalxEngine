@@ -9,15 +9,14 @@ use crate::fileloader::cooked::{
 use crate::foundation::math::{Affine3, Mat3, Mat4, Vec3};
 use crate::foundation::{CameraPose, PipelineId, Result, TargetId, WorldId, ensure};
 use crate::scene::streaming::{
-    DataLayerMembership, LevelActivity, Lod, SourceActivity, WorldStreamingState,
-    demand::active,
+    Lod, StreamingActivity, StreamingActivitySystem, active,
     lod_cut::{InstanceMaterialOverrides, MeshBinding},
 };
 use crate::scene::{
     AssetHandle, AssetStore, Environment, GlobalRenderParams, Light, MeshDescriptors, MeshRenderer,
     PlanarReflection, RenderCustomData, Visibility, World, WorldTransform,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Bucket 1: WorldTransform matrix delta (most frequent: animations, gizmos, camera/parent motion).
 #[derive(Clone, Copy, Debug)]
@@ -117,12 +116,6 @@ type MeshChanges = (
     )>,
 );
 
-type GateChanges = Or<(
-    Changed<LevelActivity>,
-    Changed<SourceActivity>,
-    Changed<DataLayerMembership>,
-)>;
-
 /// Keep the query state and entity scratch space with this ECS World. The
 /// outgoing delta owns only the changes consumed by the renderer this frame.
 #[derive(Resource, Default)]
@@ -132,11 +125,9 @@ struct ExtractionQueries {
     transforms: QueryState<(Entity, Ref<'static, WorldTransform>)>,
     meshes: QueryState<Entity, Renderers>,
     mesh_changes: QueryState<Entity, MeshChanges>,
-    gates: QueryState<Entity, GateChanges>,
-    layered: QueryState<(Entity, &'static DataLayerMembership)>,
+    gates: QueryState<(Entity, Ref<'static, StreamingActivity>)>,
     lights: QueryState<(Entity, Ref<'static, Light>)>,
     environments: QueryState<(Entity, Ref<'static, Environment>)>,
-    layers: Option<HashSet<u16>>,
     dirty_gates: Vec<Entity>,
     dirty_meshes: Vec<Entity>,
     removed: Vec<Entity>,
@@ -148,41 +139,12 @@ impl ExtractionQueries {
             transforms: ecs.query(),
             meshes: ecs.query_filtered(),
             mesh_changes: ecs.query_filtered(),
-            gates: ecs.query_filtered(),
-            layered: ecs.query(),
+            gates: ecs.query(),
             lights: ecs.query(),
             environments: ecs.query(),
-            layers: None,
             dirty_gates: Vec::new(),
             dirty_meshes: Vec::new(),
             removed: Vec::new(),
-        }
-    }
-
-    fn update_layers(&mut self, ecs: &EcsWorld, reset: bool) {
-        let layers = ecs
-            .get_resource::<WorldStreamingState>()
-            .map(|s| &s.active_data_layers);
-        if self.layers.as_ref() == layers {
-            return;
-        }
-        if !reset {
-            let matches = |active: Option<&HashSet<u16>>, m: &DataLayerMembership| {
-                m.layer_ids.is_empty()
-                    || active.is_none_or(|set| m.layer_ids.iter().any(|id| set.contains(id)))
-            };
-            for (e, m) in self.layered.iter(ecs) {
-                if matches(self.layers.as_ref(), m) != matches(layers, m) {
-                    self.dirty_gates.push(e);
-                }
-            }
-        }
-        if let Some(layers) = layers {
-            self.layers
-                .get_or_insert_with(Default::default)
-                .clone_from(layers);
-        } else {
-            self.layers = None;
         }
     }
 
@@ -219,10 +181,26 @@ impl ExtractionQueries {
 
         let live = |&entity: &Entity| ecs.contains_entity(entity);
         let gates = &mut self.dirty_gates;
-        gates.extend(self.gates.iter(ecs));
-        gates.extend(ecs.removed::<LevelActivity>().filter(live));
-        gates.extend(ecs.removed::<SourceActivity>().filter(live));
-        gates.extend(ecs.removed::<DataLayerMembership>().filter(live));
+        if let Ok(tables) = self.gates.contiguous_iter(ecs) {
+            for (entities, column) in tables {
+                let (_, ticks) = crate::ecs::prelude::ContiguousRef::split(column);
+                if ticks.summary_tick_is_changed() != Some(false) {
+                    gates.extend(
+                        entities
+                            .iter()
+                            .zip(ticks.is_changed_iter())
+                            .filter_map(|(&e, changed)| changed.then_some(e)),
+                    );
+                }
+            }
+        } else {
+            gates.extend(
+                self.gates
+                    .iter(ecs)
+                    .filter_map(|(e, a)| a.is_changed().then_some(e)),
+            );
+        }
+        gates.extend(ecs.removed::<StreamingActivity>().filter(live));
         gates.sort_unstable();
         gates.dedup();
 
@@ -252,7 +230,6 @@ impl ExtractionQueries {
         let mut states = Vec::new();
         self.dirty_gates.clear();
         self.dirty_meshes.clear();
-        self.update_layers(ecs, reset);
         for (entity, transform) in self.transforms.iter(ecs) {
             if reset || transform.is_changed() {
                 transforms.push(TransformDelta {
@@ -377,6 +354,8 @@ fn mesh_proxy(
 /// Extracts transforms and render state using the tick of the previous
 /// extraction, independently of intermediate schedule or editor operations.
 pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta {
+    // Standalone tools can extract immediately after an edit, without a frame schedule.
+    StreamingActivitySystem(&mut world.ecs);
     let reset = world.needs_full_sync;
     let this_run = world.ecs.read_change_tick();
     let cached = world.ecs.get_resource_or_init::<ExtractionCache>().0.take();
@@ -1171,7 +1150,7 @@ mod tests {
                 Visibility(true),
                 Light(LightData::default()),
                 Environment::default(),
-                SourceActivity(true),
+                crate::scene::streaming::SourceActivity(true),
             ))
             .id();
         MeshRenderer::install_geometry(&mut world.ecs, old, renderer.clone()).unwrap();

@@ -1,7 +1,7 @@
 //! Resolve only the slots present on selected meshes. Cache immutable dependency
 //! graphs across entities, while keeping lease ownership with the consumer.
 use super::*;
-use crate::ecs::system::Local;
+use crate::ecs::{Changed, Or, system::Local};
 use crate::residency::AssetResidencyState;
 
 #[derive(Default)]
@@ -510,6 +510,7 @@ pub(crate) fn material_demand(
     descriptors: Option<Res<MeshDescriptors>>,
     mut checked: Local<HashMap<usize, bool>>,
     mut commands: Commands,
+    activity: super::super::Activity,
     mut renderers: Query<(
         Option<&MeshRenderer>,
         Option<(
@@ -622,7 +623,7 @@ pub(crate) fn material_demand(
                 job.tiers.push((idx, graph));
             }
             if let Some(mut cache) = cache {
-                if job.tiers.is_empty() {
+                if job.tiers.is_empty() && activity.active(job.entity) {
                     commands.entity(job.entity).remove::<CachedBindings>();
                 } else if cache.tiers.len() != job.tiers.len()
                     || !cache
@@ -699,11 +700,16 @@ pub(crate) fn material_demand(
                 let retained = previous
                     .filter(|p| ready == Some(false) && !desired.is_empty() && p.ready(lifecycle));
                 if retained.is_none() || !leases_match(&holder.leases, desired, retained) {
+                    if !holder.is_changed() {
+                        work.targets.before_fixed(&holder);
+                    }
                     extend_leases(&mut holder.leases, desired, priority, lifecycle, stats);
                     trim_leases(&mut holder.leases, desired, retained, lifecycle, stats);
                 }
             }
-            if holder.leases.is_empty() {
+            // Suspend ownership in place. Policy changes while active and
+            // actual component removal still retire obsolete storage.
+            if holder.leases.is_empty() && (node.is_some() || activity.active(job.entity)) {
                 commands.entity(job.entity).remove::<EntityAssetLeases>();
             }
         } else if !desired.is_empty() {
@@ -725,31 +731,90 @@ pub(crate) fn material_demand(
     stats.leases_released += work.detached.release(lifecycle);
 }
 
-/// Cached tiers already encode activity, visibility, range and HLOD demand.
-/// A shadow-only pass doesn't sample lightmaps. A missing chart falls back to
-/// ambient lighting without blocking geometry or invalidating its materials.
-#[allow(clippy::type_complexity)]
+#[derive(crate::ecs::system::SystemParam)]
+pub(super) struct ChartChanges<'w, 's> {
+    edited: Query<
+        'w,
+        's,
+        Entity,
+        (
+            With<Lightmap>,
+            Or<(
+                Changed<Lightmap>,
+                Changed<WorldTransform>,
+                Changed<CachedBindings>,
+                Changed<MeshRenderer>,
+                Changed<AssetLoadMode>,
+                Changed<StreamingActivity>,
+            )>,
+        ),
+    >,
+    charts: RemovedComponents<'w, 's, Lightmap>,
+    transforms: RemovedComponents<'w, 's, WorldTransform>,
+    caches: RemovedComponents<'w, 's, CachedBindings>,
+    receipts: RemovedComponents<'w, 's, LightmapLease>,
+    dirty: Local<'s, Vec<Entity>>,
+}
+
+/// Resolve only changed receivers. A shadow-only pass doesn't sample charts.
+/// A late texture upload needs the distinct UID, not another receiver walk.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(super) fn lightmap_demand(
-    work: Res<BindingWork>,
+    mut work: ResMut<BindingWork>,
     store: Res<AssetStore>,
     mut lifecycle: ResMut<AssetLifecycleManager>,
     mut stats: ResMut<BindingStats>,
     mut commands: Commands,
+    mut changes: ChartChanges,
     mut receivers: Query<
         (
             Entity,
             Option<(&Lightmap, &MeshRenderer, &CachedBindings)>,
             Option<&WorldTransform>,
             Option<&AssetLoadMode>,
+            Option<&StreamingActivity>,
             Option<&mut LightmapLease>,
         ),
         crate::ecs::Or<(With<Lightmap>, With<LightmapLease>)>,
     >,
 ) {
     let kind = ResourceKind::Texture;
-    for (entity, receiver, transform, mode, holder) in &mut receivers {
+    let work = &mut *work;
+    let dirty = &mut *changes.dirty;
+    dirty.clear();
+    if work.refresh || receivers.is_empty() {
+        changes.charts.clear();
+        changes.transforms.clear();
+        changes.caches.clear();
+        changes.receipts.clear();
+    } else {
+        let affected = |e: &Entity| receivers.contains(*e);
+        dirty.extend(changes.charts.read().filter(affected));
+        dirty.extend(changes.transforms.read().filter(affected));
+        dirty.extend(changes.caches.read().filter(affected));
+        dirty.extend(changes.receipts.read().filter(affected));
+        dirty.extend(work.removed.iter().copied().filter(affected));
+        dirty.extend(&changes.edited);
+        dirty.sort_unstable();
+        dirty.dedup();
+    }
+    let (mut all, mut edits) = if work.refresh {
+        (Some(receivers.iter_mut()), None)
+    } else {
+        (None, Some(receivers.iter_many_mut(&*dirty).matched()))
+    };
+    while let Some((entity, receiver, transform, mode, activity, holder)) =
+        if let Some(all) = &mut all {
+            all.next()
+        } else {
+            edits.as_mut().unwrap().fetch_next()
+        }
+    {
+        stats.lightmap_visited += 1;
+        let active = activity.is_none_or(StreamingActivity::is_active);
         let wanted = receiver.and_then(|(map, renderer, cache)| {
-            (!cache.tiers.is_empty()
+            (active
+                && !cache.tiers.is_empty()
                 && mode != Some(&AssetLoadMode::OnDemand)
                 && work.views.color(renderer.render_layer_mask)
                 && !map.texture.is_nil()
@@ -757,34 +822,49 @@ pub(super) fn lightmap_demand(
             .then_some(map.texture)
         });
         let current = holder.as_ref().and_then(|v| v.0.map(|l| l.uid));
-        // Upload late or reimported textures without replacing the receipt.
-        // on_cpu_ready discards stale versions and preserves matching GPU data.
-        if let Some(uid) = wanted
-            && (current != wanted || work.refresh || work.changed_assets.contains_key(&(uid, kind)))
-        {
-            if let Some(version) = store.resident_version(kind, uid) {
-                lifecycle.on_cpu_ready(uid, kind, version, store.cpu_bytes_of(kind, uid));
-            } else if current == wanted {
-                lifecycle.request_reload(uid, kind, PRIORITY_HIGH);
-            }
+        if holder.is_some() && wanted.is_none() && (active || receiver.is_none()) {
+            commands.entity(entity).remove::<LightmapLease>();
         }
         if current == wanted {
             continue;
         }
         let next = wanted.map(|uid| {
             stats.leases_acquired += 1;
+            let count = work.lightmaps.entry(uid).or_default();
+            if *count == 0
+                && let Some(version) = store.resident_version(kind, uid)
+            {
+                lifecycle.on_cpu_ready(uid, kind, version, store.cpu_bytes_of(kind, uid));
+            }
+            *count += 1;
             lifecycle.acquire_lease(uid, kind, PRIORITY_HIGH, false)
         });
         if let Some(mut holder) = holder {
             if let Some(old) = std::mem::replace(&mut holder.0, next) {
+                work.retire_lightmap(old.uid);
                 lifecycle.release_lease(old);
                 stats.leases_released += 1;
             }
-            if next.is_none() {
-                commands.entity(entity).remove::<LightmapLease>();
-            }
         } else if next.is_some() {
             commands.entity(entity).insert(LightmapLease(next));
+        }
+    }
+    let mut refresh = |uid| {
+        if let Some(version) = store.resident_version(kind, uid) {
+            lifecycle.on_cpu_ready(uid, kind, version, store.cpu_bytes_of(kind, uid));
+        } else {
+            lifecycle.request_reload(uid, kind, PRIORITY_HIGH);
+        }
+    };
+    if work.refresh {
+        for &uid in work.lightmaps.keys() {
+            refresh(uid);
+        }
+    } else {
+        for &(uid, changed_kind) in work.changed_assets.keys() {
+            if changed_kind == kind && work.lightmaps.contains_key(&uid) {
+                refresh(uid);
+            }
         }
     }
 }

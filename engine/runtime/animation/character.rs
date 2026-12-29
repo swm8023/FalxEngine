@@ -14,7 +14,7 @@ use crate::{
     render::skinning::SkinPose,
     scene::{
         AssetStore, Name, Parent, Pose, Visibility,
-        streaming::{demand::Activity, lod_cut::MeshBinding},
+        streaming::{Activity, lod_cut::MeshBinding},
     },
 };
 use glam::{EulerRot, Mat4, Vec3};

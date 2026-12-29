@@ -7,7 +7,7 @@ use super::cell_box::{
     WorldStreamingState,
 };
 use super::{
-    DataLayerMembership, LevelActivity, SourceActivity,
+    StreamingActivity,
     cell_box::{SourceList, StreamingSources},
 };
 use crate::ecs::{
@@ -93,7 +93,7 @@ impl RenderViewLayers {
 
 /// Active heavy asset leases held by a non-LOD `MeshRenderer` entity (driven by `AssetLoadMode` & `Visibility`).
 #[derive(Component, Clone, Debug, Default)]
-#[component(on_remove = removal::fixed_removed)]
+#[component(on_remove = removal::fixed_removed, summary_tick)]
 pub struct EntityAssetLeases {
     pub leases: Vec<AssetLease>,
 }
@@ -516,6 +516,8 @@ pub struct BindingStats {
     pub lod_switches: usize,
     pub mesh_scanned: usize,
     pub mesh_changed: usize,
+    /// Receiver payloads visited after filtering attachment and binding changes.
+    pub lightmap_visited: usize,
     pub materials_rebuilt: usize,
     pub bindings_committed: usize,
     pub leases_acquired: usize,
@@ -555,6 +557,8 @@ enum Invalidation {
 #[derive(Resource, Default)]
 pub(crate) struct BindingWork {
     pub(super) targets: super::demand::TargetChanges,
+    // Progress and late uploads need one entry per chart, not per receiver.
+    pub(super) lightmaps: HashMap<AssetUid, usize>,
     invalidated: crate::ecs::entity::EntityHashMap<Invalidation>,
     detached: removal::Detached,
     jobs: Vec<Job>,
@@ -567,7 +571,6 @@ pub(crate) struct BindingWork {
     camera: Option<Entity>,
     tan_half_fov: f32,
     views: RenderViewLayers,
-    layers: Option<HashSet<u16>>,
     has_groups: bool,
     groups_dirty: bool,
     generations: BindingCursor,
@@ -583,6 +586,17 @@ pub(crate) struct BindingWork {
     camera_changed: bool,
     reset_windows: bool,
     decisions: Vec<selection::Decision>,
+}
+
+impl BindingWork {
+    pub(in crate::scene) fn retire_lightmap(&mut self, uid: AssetUid) {
+        if let Some(count) = self.lightmaps.get_mut(&uid) {
+            *count -= 1;
+            if *count == 0 {
+                self.lightmaps.remove(&uid);
+            }
+        }
+    }
 }
 
 pub(crate) fn systems() -> crate::ecs::schedule::ScheduleConfigs<crate::ecs::system::ScheduleSystem>
@@ -618,6 +632,7 @@ pub fn step_lod_residency_and_cut(
     store: &AssetStore,
     lifecycle: &mut AssetLifecycleManager,
 ) {
+    super::StreamingActivitySystem(&mut world.ecs);
     let standalone = !world.ecs.contains_resource::<StreamingSources>();
     if standalone {
         let sources = super::cell_box::collect_streaming_sources(world);

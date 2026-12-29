@@ -18,6 +18,7 @@ pub(super) fn lightmap_removed(mut ecs: DeferredWorld, event: HookContext) {
         .and_then(|mut v| v.0.take())
         && let Some(mut work) = ecs.get_resource_mut::<BindingWork>()
     {
+        work.retire_lightmap(lease.uid);
         work.detached.leases.push(lease);
     }
 }

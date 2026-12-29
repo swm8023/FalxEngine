@@ -1,6 +1,7 @@
 //! Independent scalar reference, scheduled boundary checks and isolated Release comparison.
 use super::rules::{Intent, LodRule, LodRuleTable, RuleEdit};
 use super::*;
+use crate::scene::DataLayerMembership;
 
 fn tower_world() -> (World, Entity) {
     let mut world = World::new(crate::foundation::WorldId(92));

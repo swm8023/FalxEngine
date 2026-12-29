@@ -6,7 +6,7 @@ use crate::foundation::math::{Mat4, Vec3, Vec4};
 use crate::render::scene_draw::ObjectClip;
 use crate::scene::{
     BakedLightOccluder, CellMembership, GlobalRenderParams, Visibility, WorldTransform,
-    streaming::demand::active,
+    streaming::active,
 };
 use std::cmp::Reverse;
 use std::sync::Arc;

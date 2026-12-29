@@ -853,9 +853,13 @@ impl World {
             && let Some(lease) = owner
                 .get_mut::<LightmapLease>()
                 .and_then(|mut v| v.0.take())
-            && let Some(mgr) = lifecycle.as_deref_mut()
         {
-            mgr.release_lease(lease);
+            if let Some(mut work) = owner.get_resource_mut::<streaming::lod_cut::BindingWork>() {
+                work.retire_lightmap(lease.uid);
+            }
+            if let Some(mgr) = lifecycle.as_deref_mut() {
+                mgr.release_lease(lease);
+            }
         }
         let mut child_dec = None;
         let mut proxy_clear = None;
@@ -1192,7 +1196,18 @@ impl World {
         let now = world.ecs.read_change_tick();
         hierarchy::propagate_transforms(&mut world.ecs, now);
         world.validate()?;
+        world.initialize_activity();
         Ok(self)
+    }
+
+    fn initialize_activity(&mut self) {
+        // The fallback streaming camera is available only after view creation.
+        // Resolve its own gates before using it to activate authored domains.
+        streaming::StreamingActivitySystem(&mut self.ecs);
+        if self.streaming_state().is_some() {
+            streaming::step_domains(self);
+            streaming::StreamingActivitySystem(&mut self.ecs);
+        }
     }
 
     /// Instantiates a cooked `SceneAsset` into this `World` using indirect `AssetHandle`s.
@@ -1267,6 +1282,7 @@ impl World {
         let now = world.ecs.read_change_tick();
         hierarchy::propagate_transforms(&mut world.ecs, now);
         world.validate()?;
+        world.initialize_activity();
         Ok(world)
     }
 }

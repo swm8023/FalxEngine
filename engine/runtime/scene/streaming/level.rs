@@ -760,7 +760,9 @@ impl World {
         store: &AssetStore,
         target: TargetId,
     ) -> Result<Vec<Entity>> {
-        self.mount_cell_as(cell.cell_id, cell, None, store, target)
+        let rows = self.mount_cell_as(cell.cell_id, cell, None, store, target)?;
+        super::StreamingActivitySystem(&mut self.ecs);
+        Ok(rows)
     }
 
     /// Reuse validation only while the exact immutable decoded allocation is

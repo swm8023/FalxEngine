@@ -1,12 +1,11 @@
 //! File mounting and resource use have different lifetimes. Diff each consumer's
 //! declarations, acquiring replacements before releasing old references.
-use super::{
-    DataLayerMembership, LevelActivity, PRIORITY_HIGH, WorldStreamingState, lod_cut::LightmapLease,
-};
+pub use super::active;
+use super::{Activity, PRIORITY_HIGH, lod_cut::LightmapLease};
 use crate::{
     ecs::{
-        Changed, Component, DetectChanges, EcsWorld, Entity, IntoScheduleConfigs, Query, Ref,
-        RemovedComponents, Res, ResMut, Resource,
+        Component, EcsWorld, Entity, IntoScheduleConfigs, Query, Ref, RemovedComponents, Res,
+        ResMut, Resource,
     },
     fileloader::uid::{AssetUid, ResourceKind as Kind},
     residency::{
@@ -69,48 +68,6 @@ impl Demands {
             .chain(self.operation.iter().filter_map(|(&key, &gpu)| {
                 (!self.geometry.contains_key(&key)).then_some((key, gpu))
             }))
-    }
-}
-
-/// Whether level, streaming source and layer settings allow this entity to participate.
-pub fn active(ecs: &EcsWorld, e: Entity) -> bool {
-    ecs.get::<LevelActivity>(e).is_none_or(|a| a.0)
-        && ecs.get::<super::SourceActivity>(e).is_none_or(|a| a.0)
-        && ecs.get::<DataLayerMembership>(e).is_none_or(|m| {
-            m.layer_ids.is_empty()
-                || ecs
-                    .get_resource::<WorldStreamingState>()
-                    .is_none_or(|s| s.layers_match_active(&m.layer_ids))
-        })
-}
-
-#[derive(crate::ecs::system::SystemParam)]
-pub(crate) struct Activity<'w, 's> {
-    gates: Query<
-        'w,
-        's,
-        (
-            Option<&'static LevelActivity>,
-            Option<&'static super::SourceActivity>,
-            Option<&'static DataLayerMembership>,
-        ),
-    >,
-    streaming: Option<Res<'w, WorldStreamingState>>,
-}
-
-impl Activity<'_, '_> {
-    pub(crate) fn active(&self, e: Entity) -> bool {
-        self.gates.get(e).is_ok_and(|(level, source, layers)| {
-            level.is_none_or(|a| a.0)
-                && source.is_none_or(|a| a.0)
-                && layers.is_none_or(|layers| {
-                    layers.layer_ids.is_empty()
-                        || self
-                            .streaming
-                            .as_ref()
-                            .is_none_or(|s| s.layers_match_active(&layers.layer_ids))
-                })
-        })
     }
 }
 
@@ -216,9 +173,8 @@ fn animation_demand(
         if animator.playing && activity.active(e) {
             out.0
                 .push((e, Usage::Animation, animator.clip.uid, Kind::AnimationClip));
-            if let Some(clip) = current {
-                out.0
-                    .push((e, Usage::Animation, clip.0, Kind::AnimationClip));
+            if let Some(uid) = current.and_then(BoundClip::uid) {
+                out.0.push((e, Usage::Animation, uid, Kind::AnimationClip));
             }
         }
     }
@@ -236,7 +192,7 @@ fn play_demand(
     retired.clear();
     let Some(mut play) = play else { return };
     for (e, uid, kind) in play.sampling.drain() {
-        if alive.contains(e) {
+        if activity.active(e) {
             wanted.push((e, Usage::Sample, uid, kind));
         }
     }
@@ -296,13 +252,14 @@ fn behavior_demand(
 
 fn ui_demand(
     nodes: Query<(Entity, &UiComputedNode, Option<&UiImage>, Option<&UiText>)>,
+    activity: Activity,
     mgr: Res<AssetLifecycleManager>,
     mut out: ResMut<UiRequests>,
 ) {
     let UiRequests(wanted, images) = &mut *out;
     wanted.clear();
     for (e, node, image, text) in &nodes {
-        if !node.visible {
+        if !node.visible || !activity.active(e) {
             continue;
         }
         if let Some(img) = image.filter(|img| !img.texture.is_nil() && img.tint[3] > 0.001) {
@@ -319,7 +276,9 @@ fn ui_demand(
     }
     images.retain(|e, _| {
         nodes.get(*e).is_ok_and(|(_, n, img, _)| {
-            n.visible && img.is_some_and(|i| !i.texture.is_nil() && i.tint[3] > 0.001)
+            n.visible
+                && activity.active(*e)
+                && img.is_some_and(|i| !i.texture.is_nil() && i.tint[3] > 0.001)
         })
     });
 }
@@ -336,7 +295,7 @@ struct Requests<'w> {
 
 fn reconcile(
     requests: Requests,
-    lightmaps: Query<&LightmapLease>,
+    work: Option<Res<super::lod_cut::BindingWork>>,
     store: Res<AssetStore>,
     mut mgr: ResMut<AssetLifecycleManager>,
     mut state: ResMut<Demands>,
@@ -348,8 +307,12 @@ fn reconcile(
         ..
     } = &mut *state;
     operation.clear();
-    for lease in lightmaps.iter().filter_map(|holder| holder.0) {
-        operation.insert((lease.uid, lease.kind), true);
+    if let Some(work) = work {
+        operation.extend(
+            work.lightmaps
+                .keys()
+                .map(|&uid| ((uid, Kind::Texture), true)),
+        );
     }
     wanted.clear();
     for &key @ (_, usage, uid, kind) in [
@@ -442,6 +405,7 @@ impl Departed {
 pub(super) struct TargetChanges {
     synced: bool,
     incremental: bool,
+    edited_fixed: usize,
     removed: Vec<AssetKey>,
     added: Vec<AssetKey>,
 }
@@ -449,6 +413,7 @@ pub(super) struct TargetChanges {
 impl TargetChanges {
     pub(super) fn begin(&mut self) {
         self.incremental = std::mem::take(&mut self.synced);
+        self.edited_fixed = 0;
         self.removed.clear();
         self.added.clear();
     }
@@ -456,6 +421,16 @@ impl TargetChanges {
     pub(super) fn before(&mut self, node: &LodLeases, target: Option<u8>) {
         if self.incremental {
             self.removed.extend(target_keys(node, target));
+        }
+    }
+
+    // Inactive fixed receivers retain an empty holder. Account for both
+    // suspension and resume without recounting all other geometry receipts.
+    pub(super) fn before_fixed(&mut self, holder: &EntityAssetLeases) {
+        if self.incremental {
+            self.edited_fixed += 1;
+            self.removed
+                .extend(holder.leases.iter().map(|l| (l.uid, l.kind)));
         }
     }
 
@@ -491,10 +466,9 @@ impl TargetChanges {
 fn geometry_progress(
     mut state: ResMut<Demands>,
     work: Option<ResMut<super::lod_cut::BindingWork>>,
-    changed_fixed: Query<Ref<EntityAssetLeases>, Changed<EntityAssetLeases>>,
     mut removed_fixed: RemovedComponents<EntityAssetLeases>,
     mut removed_lod: RemovedComponents<LodLeases>,
-    fixed: Query<&EntityAssetLeases>,
+    fixed: Query<(Entity, Ref<EntityAssetLeases>)>,
     lods: Query<(&LodLeases, &LodState)>,
 ) {
     // Unknown removals and external receipt edits still require a recount.
@@ -510,18 +484,16 @@ fn geometry_progress(
     if let Some(mut work) = work {
         let edits = &mut work.targets;
         edits.synced = true;
-        synced = std::mem::take(&mut edits.incremental)
-            && known
-            && changed_fixed.iter().all(|holder| {
-                if !holder.is_added() {
-                    return false;
-                }
+        if std::mem::take(&mut edits.incremental) && known {
+            let mut changed = 0;
+            super::activity::visit_changed(&fixed, |_, holder, added| {
+                changed += usize::from(!added);
                 edits
                     .added
                     .extend(holder.leases.iter().map(|l| (l.uid, l.kind)));
-                true
-            })
-            && edits.apply(target, departed);
+            });
+            synced = changed == edits.edited_fixed && edits.apply(target, departed);
+        }
     }
     departed.fixed = 0;
     departed.lods = 0;
@@ -530,7 +502,7 @@ fn geometry_progress(
         return;
     }
     target.clear();
-    for mesh in &fixed {
+    for (_, mesh) in &fixed {
         for lease in &mesh.leases {
             *target.entry((lease.uid, lease.kind)).or_default() += 1;
         }
@@ -567,6 +539,7 @@ pub(crate) fn test_reconcile(
 ) {
     let ecs = &mut world.ecs;
     init(ecs);
+    super::StreamingActivitySystem(ecs);
     ecs.insert_resource(store.clone());
     ecs.insert_resource(std::mem::take(mgr));
     let mut schedule = crate::ecs::Schedule::default();
@@ -846,6 +819,19 @@ mod tests {
             }
         }
         assert_eq!(mgr.entry(a, Kind::Texture).unwrap().ref_count, 0);
+        world
+            .ecs
+            .entity_mut(e)
+            .insert(crate::scene::streaming::SourceActivity(false));
+        world
+            .ecs
+            .resource_mut::<PlayDemands>()
+            .sampling
+            .insert((e, rig, Kind::Mesh));
+        test_reconcile(&mut world, &store, &mut mgr);
+        assert_eq!(mgr.entry(rig, Kind::Mesh).unwrap().ref_count, 0);
+        assert_eq!(mgr.entry(b, Kind::Texture).unwrap().ref_count, 0);
+        assert_eq!(bound_image(&world.ecs, e), None);
         assert_eq!(scene_progress(&world.ecs, &mgr).total, 0);
         world.release_all_leases(&mut mgr);
         assert_eq!(mgr.stats().active_leases, 0);

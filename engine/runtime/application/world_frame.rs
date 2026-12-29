@@ -1,5 +1,5 @@
 use super::*;
-use crate::ecs::{Entity, ResMut, Resource};
+use crate::ecs::{Changed, Entity, Or, Query, RemovedComponents, ResMut, Resource, With};
 
 #[derive(Resource)]
 pub struct FrameView {
@@ -11,8 +11,10 @@ pub(crate) struct SimulationTime(pub f32);
 
 use crate::ecs::{EcsWorld, IntoScheduleConfigs, Res, Schedule, schedule::SingleThreadedExecutor};
 use crate::scene::{
-    animation, hierarchy,
-    streaming::{self, demand, lod_cut},
+    animation,
+    components::UiDocument,
+    hierarchy,
+    streaming::{self, StreamingActivity, StreamingActivitySystem, demand, lod_cut},
 };
 use crate::ui;
 use std::{mem, sync::Arc};
@@ -172,6 +174,24 @@ fn reconcile_ui(ecs: &mut EcsWorld) {
     });
 }
 
+// Input uses the pre-Play mounts. Only revisit them before layout if a page
+// or its published gate changed, including files committed since hit testing.
+fn pages_changed(
+    game: Option<Res<GameFrame>>,
+    pages: Query<
+        (),
+        (
+            With<UiDocument>,
+            Or<(Changed<UiDocument>, Changed<StreamingActivity>)>,
+        ),
+    >,
+    mut removed: RemovedComponents<UiDocument>,
+) -> bool {
+    let changed = !removed.is_empty() || !pages.is_empty();
+    removed.clear();
+    game.is_some() && changed
+}
+
 fn pre_layout(ecs: &mut EcsWorld) {
     update_ui_layout(ecs);
 }
@@ -202,6 +222,7 @@ fn play_schedule() -> Schedule {
     play.add_systems(
         (
             begin_input,
+            StreamingActivitySystem,
             reconcile_ui,
             pre_layout,
             process_ui_interaction.run_if(running),
@@ -224,7 +245,8 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
     schedule.set_executor(SingleThreadedExecutor::new());
     schedule.add_systems(
         (
-            animation::bind_clips,
+            StreamingActivitySystem,
+            animation::bind_clips::<false>,
             animation::step_animations,
             scene_extensions,
             crate::animation::bind_characters,
@@ -233,18 +255,22 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
             hierarchy::propagate_dirty_transforms,
             validate_world,
             (
-                (
-                    update_ui_layout,
-                    extract_ui_draw_list.run_if(|out: Res<Output>| out.extract),
-                )
-                    .chain()
-                    .run_if(ui_enabled),
                 begin_streaming_frame,
                 step_domains,
                 evaluate_levels,
                 commit_levels,
                 evaluate_cells,
                 commit_cells,
+                StreamingActivitySystem,
+                (
+                    reconcile_ui.run_if(pages_changed),
+                    update_ui_layout,
+                    extract_ui_draw_list.run_if(|out: Res<Output>| out.extract),
+                )
+                    .chain()
+                    .run_if(ui_enabled),
+                animation::bind_clips::<true>,
+                animation::step_streamed,
                 lod_cut::systems(),
                 crate::animation::commit_palettes,
                 demand::systems(),
@@ -288,15 +314,18 @@ struct Run<'a> {
     world: &'a mut World,
     lifecycle: &'a mut AssetLifecycleManager,
     schedule: Option<Box<WorldSchedules>>,
-    play: Option<(&'a mut Option<PlaySession>, &'a mut Vec<InputEvent>)>,
+    play: Option<&'a mut Option<PlaySession>>,
+    input: Option<&'a mut Vec<InputEvent>>,
 }
 
 impl Drop for Run<'_> {
     fn drop(&mut self) {
         let ecs = &mut self.world.ecs;
-        if let Some((session, input)) = self.play.take() {
+        if let Some(session) = self.play.take() {
             let game = ecs.remove_resource::<GameFrame>().unwrap();
-            *input = game.input;
+            if let Some(input) = self.input.take() {
+                *input = game.input;
+            }
             *session = Some(game.session);
         }
         *self.lifecycle = ecs.remove_resource().unwrap();
@@ -358,7 +387,22 @@ impl<'a> Run<'a> {
             lifecycle,
             schedule: Some(schedule),
             play: None,
+            input: None,
         }
+    }
+
+    fn attach_play(
+        &mut self,
+        session: &'a mut Option<PlaySession>,
+        mut input: Option<&'a mut Vec<InputEvent>>,
+    ) {
+        self.world.ecs.insert_resource(GameFrame {
+            session: session.take().expect("active play"),
+            input: input.as_deref_mut().map(mem::take).unwrap_or_default(),
+            events: Vec::new(),
+        });
+        self.play = Some(session);
+        self.input = input;
     }
 }
 
@@ -372,14 +416,9 @@ pub(super) fn play(
     viewport: ([f32; 2], f32),
 ) {
     let mut run = Run::enter(world, assets, lifecycle, dt, Some(viewport));
+    run.attach_play(session, Some(input));
     let ecs = &mut run.world.ecs;
     ecs.init_resource::<InputState>();
-    ecs.insert_resource(GameFrame {
-        session: session.take().expect("active play"),
-        input: mem::take(input),
-        events: Vec::new(),
-    });
-    run.play = Some((session, input));
     run.schedule.as_mut().unwrap().play.run(ecs);
 }
 
@@ -387,16 +426,20 @@ pub(super) fn run(
     world: &mut World,
     assets: &AssetStore,
     lifecycle: &mut AssetLifecycleManager,
+    session: &mut Option<PlaySession>,
     dt: f32,
     viewport: Option<([f32; 2], f32)>,
     extract: bool,
-    playing: bool,
 ) -> Output {
+    let current = session.as_ref().filter(|s| s.config.world_id == world.id);
     world.ecs.insert_resource(crate::animation::CharacterFrame {
         instance: world.instance_id,
-        playing,
+        playing: current.is_some_and(|s| s.is_running()),
     });
     let mut run = Run::enter(world, assets, lifecycle, dt, viewport);
+    if current.is_some() {
+        run.attach_play(session, None);
+    }
     let ecs = &mut run.world.ecs;
     ecs.insert_resource(Output {
         extract,

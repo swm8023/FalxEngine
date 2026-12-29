@@ -2,6 +2,9 @@
 //! `Cell` mount/unmount scheduler, unified `falx.lod` & multi-level HLOD atomic cut,
 //! and shared operations for the application frame schedule.
 
+mod activity;
+pub(crate) use activity::Activity;
+pub use activity::{ActivityStats, StreamingActivity, StreamingActivitySystem, active};
 mod cell_install;
 mod cell_models;
 pub use cell_install::{DeliverMap, MapDelivery};
@@ -25,10 +28,14 @@ mod spatial_tests;
 /// A preloaded Level may be mounted before its contents participate in playback.
 /// Entities without this gate are active.
 #[derive(crate::ecs::Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[component(summary_tick)]
+#[require(StreamingActivity)]
 pub struct LevelActivity(pub bool);
 
 /// Authoring-domain activity is independent of the owning file's lifetime.
 #[derive(crate::ecs::Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[component(summary_tick)]
+#[require(StreamingActivity)]
 pub struct SourceActivity(pub bool);
 
 pub use cell_box::{

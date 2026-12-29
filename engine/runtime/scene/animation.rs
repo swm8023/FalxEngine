@@ -1,17 +1,29 @@
-use super::streaming::demand::Activity;
-use super::{AssetStore, Children, Name, Pose, TransformAnimator};
+use super::streaming::{Activity, StreamingActivity};
+use super::{AssetStore, CellMembership, Children, Name, Pose, TransformAnimator, hierarchy};
 use crate::application::SimulationTime;
-use crate::ecs::{Commands, Entity, Or, Query, Res, With, system::Local};
-use crate::fileloader::cooked::TrackProperty;
+use crate::ecs::{
+    Commands, DetectChanges, Entity, Or, Query, Res, Tick, With, entity::EntityHashSet,
+    system::Local,
+};
+use crate::fileloader::{
+    cooked::{AnimationClipAsset, TrackProperty},
+    uid::AssetUid,
+};
 use glam::{EulerRot, Quat};
+use std::sync::Arc;
 
 /// Only the binding system touches AssetStore. Preserve the last playable clip during a swap.
 #[derive(crate::ecs::Component, Clone)]
-pub(crate) struct BoundClip(
-    pub crate::fileloader::uid::AssetUid,
-    u64,
-    std::sync::Arc<crate::fileloader::cooked::AnimationClipAsset>,
-);
+pub(crate) struct BoundClip {
+    clip: Option<(AssetUid, u64, Arc<AnimationClipAsset>)>,
+    sampled: Option<Tick>,
+}
+
+impl BoundClip {
+    pub(crate) fn uid(&self) -> Option<AssetUid> {
+        self.clip.as_ref().map(|c| c.0)
+    }
+}
 
 type ClipQuery<'w, 's> = Query<
     'w,
@@ -19,53 +31,133 @@ type ClipQuery<'w, 's> = Query<
     (
         Entity,
         Option<&'static TransformAnimator>,
-        Option<&'static BoundClip>,
+        Option<&'static mut BoundClip>,
+        Option<&'static CellMembership>,
+        Option<&'static StreamingActivity>,
     ),
     Or<(With<TransformAnimator>, With<BoundClip>)>,
 >;
 
-pub(crate) fn bind_clips(
-    animators: ClipQuery,
-    activity: Activity,
+// The first deactivation of an initially active file can add its Level gate.
+// Wait for that decision even when the row has no other conditions yet.
+fn streamed(cell: Option<&CellMembership>, activity: Option<&StreamingActivity>) -> bool {
+    activity.is_some() || cell.is_some_and(|cell| !cell.0.is_persistent())
+}
+
+pub(crate) fn bind_clips<const STREAMED: bool>(
+    mut animators: ClipQuery,
     store: Res<AssetStore>,
     mut commands: Commands,
 ) {
-    for (entity, animator, bound) in &animators {
-        let Some(a) =
-            animator.filter(|a| a.playing && !a.clip.uid.is_nil() && activity.active(entity))
-        else {
+    for (entity, animator, bound, cell, activity) in &mut animators {
+        if streamed(cell, activity) != STREAMED {
+            continue;
+        }
+        let Some(a) = animator.filter(|a| a.playing && !a.clip.uid.is_nil()) else {
             if bound.is_some() {
                 commands.entity(entity).remove::<BoundClip>();
             }
             continue;
         };
-        if let Some((version, data)) = store.get_animation(a.clip)
-            && bound.is_none_or(|b| (b.0, b.1) != (a.clip.uid, version))
-        {
-            commands
-                .entity(entity)
-                .insert(BoundClip(a.clip.uid, version, data));
+        if activity.is_some_and(|a| !a.is_active()) {
+            // Drop the strong asset reference while keeping the slot for reactivation.
+            if let Some(mut bound) = bound
+                && bound.clip.is_some()
+            {
+                bound.clip = None;
+            }
+            continue;
+        }
+        if let Some((version, data)) = store.get_animation(a.clip) {
+            if let Some(mut bound) = bound {
+                if bound
+                    .clip
+                    .as_ref()
+                    .is_none_or(|c| (c.0, c.1) != (a.clip.uid, version))
+                {
+                    bound.clip = Some((a.clip.uid, version, data));
+                }
+            } else {
+                commands.entity(entity).insert(BoundClip {
+                    clip: Some((a.clip.uid, version, data)),
+                    sampled: None,
+                });
+            }
         }
     }
 }
 
-/// Sampling never queries the asset store or resolves an unbound handle.
-pub(crate) fn step_animations(
-    time: Res<SimulationTime>,
-    mut animators: Query<
-        (Entity, &mut TransformAnimator, &BoundClip),
+#[derive(crate::ecs::system::SystemParam)]
+pub(crate) struct Playback<'w, 's> {
+    time: Res<'w, SimulationTime>,
+    animators: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static mut TransformAnimator,
+            &'static mut BoundClip,
+            Option<&'static CellMembership>,
+            Option<&'static StreamingActivity>,
+        ),
         crate::ecs::Without<crate::animation::CharacterAnimator>,
     >,
-    hierarchy: Query<(Option<&Name>, Option<&Children>)>,
-    mut transforms: Query<&mut Pose>,
-    mut stack: Local<Vec<Entity>>,
-) {
+    hierarchy: Query<'w, 's, (Option<&'static Name>, Option<&'static Children>)>,
+    transforms: Query<'w, 's, &'static mut Pose>,
+    activity: Activity<'w, 's>,
+    stack: Local<'s, Vec<Entity>>,
+}
+
+pub(crate) fn step_animations(playback: Playback) {
+    sample(playback, None);
+}
+
+/// File decisions and new rows are final. Propagate only poses changed by
+/// these samples before LOD and rendering, without another whole Pose query.
+pub(crate) fn step_streamed(playback: Playback, mut commands: Commands) {
+    let mut dirty = EntityHashSet::default();
+    sample(playback, Some(&mut dirty));
+    if !dirty.is_empty() {
+        commands.queue(move |ecs: &mut crate::ecs::EcsWorld| {
+            'roots: for &entity in &dirty {
+                let parent = hierarchy::parent(ecs, entity);
+                let mut cursor = parent;
+                while let Some(p) = cursor {
+                    if dirty.contains(&p) {
+                        continue 'roots;
+                    }
+                    cursor = hierarchy::parent(ecs, p);
+                }
+                hierarchy::propagate_branch(ecs, entity, parent);
+            }
+        });
+    }
+}
+
+/// Sampling never queries the asset store or resolves an unbound handle.
+fn sample(playback: Playback, mut late: Option<&mut EntityHashSet>) {
+    let Playback {
+        time,
+        mut animators,
+        hierarchy,
+        mut transforms,
+        activity,
+        mut stack,
+    } = playback;
     let dt = time.0;
-    for (root, mut anim, bound) in &mut animators {
-        if !anim.playing {
+    // Scene extensions can add the first gate between the two phases. Both
+    // phases see the same SimulationTime insertion, even for a zero-dt frame.
+    let frame = time.last_changed();
+    for (root, mut anim, mut bound, cell, gate) in &mut animators {
+        if !anim.playing
+            || streamed(cell, gate) != late.is_some()
+            || bound.sampled == Some(frame)
+            || bound.clip.is_none()
+        {
             continue;
         }
-        let clip = &bound.2;
+        bound.sampled = Some(frame);
+        let clip = &bound.clip.as_ref().unwrap().2;
         if clip.duration > 0.0 && dt != 0.0 {
             anim.time += dt * anim.speed;
             if anim.looping {
@@ -82,6 +174,9 @@ pub(crate) fn step_animations(
         for track in &clip.tracks {
             let target = find_target_entity(&hierarchy, &mut stack, root, &track.target_node)
                 .unwrap_or(root);
+            if target != root && !activity.active(target) {
+                continue;
+            }
             let Ok(mut local) = transforms.get_mut(target) else {
                 continue;
             };
@@ -107,6 +202,9 @@ pub(crate) fn step_animations(
             }
             if *local != next {
                 *local = next;
+                if let Some(dirty) = late.as_mut() {
+                    dirty.insert(target);
+                }
             }
         }
     }

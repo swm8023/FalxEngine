@@ -46,6 +46,8 @@ impl Default for StreamingSource {
 
 /// Resolved runtime data layer IDs attached to a mounted entity.
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
+#[component(summary_tick)]
+#[require(super::StreamingActivity)]
 pub struct DataLayerMembership {
     pub layer_ids: Vec<u16>,
 }
@@ -412,6 +414,7 @@ pub fn begin_streaming_frame(world: &mut World) {
     if let Some(mut state) = world.streaming_state_mut() {
         state.mount_stats = CellMountStats::default();
     }
+    super::StreamingActivitySystem(&mut world.ecs);
     let sources = query_streaming_sources(world);
     world.ecs.insert_resource(StreamingSources(sources));
 }
@@ -436,8 +439,7 @@ fn query_streaming_sources(world: &mut World) -> SourceList {
     let mut query = super::Scratch::<SourceQuery>::take(&mut world.ecs)
         .unwrap_or_else(|| Box::new(SourceQuery(world.ecs.query())));
     for (entity, src, wt, lt, cam) in query.0.iter(&world.ecs) {
-        if !src.enabled || (!camera && cam.is_some()) || !super::demand::active(&world.ecs, entity)
-        {
+        if !src.enabled || (!camera && cam.is_some()) || !super::active(&world.ecs, entity) {
             continue;
         }
         let pos = if let Some(c) = cam {
@@ -459,7 +461,7 @@ fn query_streaming_sources(world: &mut World) -> SourceList {
             .ecs
             .get::<StreamingSource>(view.main_camera)
             .is_none_or(|s| s.enabled)
-        && super::demand::active(&world.ecs, view.main_camera)
+        && super::active(&world.ecs, view.main_camera)
         && let Some(cam) = world.ecs.get::<Camera>(view.main_camera)
     {
         sources.push((cam.pose.eye, 1.0));
@@ -965,8 +967,11 @@ pub fn step_cells(
     store: &AssetStore,
     lifecycle: &mut AssetLifecycleManager,
 ) -> StreamingStepOutput {
+    super::StreamingActivitySystem(&mut world.ecs);
     evaluate_cells(world);
-    commit_cells(world, store, lifecycle)
+    let result = commit_cells(world, store, lifecycle);
+    super::StreamingActivitySystem(&mut world.ecs);
+    result
 }
 
 pub(crate) fn commit_cells(

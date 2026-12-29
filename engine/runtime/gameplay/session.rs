@@ -12,7 +12,7 @@ use crate::residency::AssetLifecycleManager;
 use crate::scene::{
     AssetStore, World,
     components::{Behaviors, Binding, UiDocument, registry},
-    streaming::demand::{PlayDemands, active},
+    streaming::{active, demand::PlayDemands},
 };
 use crate::ui::{UiDrawList, UiEvent, mount_ui_layout, unmount_ui_layout};
 use std::collections::BTreeMap;
@@ -514,7 +514,7 @@ impl PlaySession {
         let mut entities = PlayQueries::for_world(&mut self.queries, w)
             .bindings
             .iter(&w.ecs)
-            .filter(|(e, _, ui)| ui.is_some() || active(&w.ecs, *e))
+            .filter(|(e, _, _)| active(&w.ecs, *e))
             .collect::<Vec<_>>();
         entities.sort_by_key(|(e, _, ui)| (ui.map(|i| (i.1, i.2)), *e));
         let desired = || {

@@ -11,9 +11,7 @@ pub(crate) struct Inputs {
     renderer: Option<&'static MeshRenderer>,
     visibility: Option<&'static Visibility>,
     mode: Option<&'static AssetLoadMode>,
-    level: Option<&'static LevelActivity>,
-    source: Option<&'static SourceActivity>,
-    layers: Option<&'static DataLayerMembership>,
+    activity: Option<&'static StreamingActivity>,
 }
 
 #[derive(crate::ecs::system::SystemParam)]
@@ -21,9 +19,7 @@ pub(crate) struct Removals<'w, 's> {
     renderer: RemovedComponents<'w, 's, MeshRenderer>,
     visibility: RemovedComponents<'w, 's, Visibility>,
     mode: RemovedComponents<'w, 's, AssetLoadMode>,
-    level: RemovedComponents<'w, 's, LevelActivity>,
-    source: RemovedComponents<'w, 's, SourceActivity>,
-    layers: RemovedComponents<'w, 's, DataLayerMembership>,
+    activity: RemovedComponents<'w, 's, StreamingActivity>,
     gameplay: RemovedComponents<'w, 's, InstanceMaterialOverrides>,
     skin: RemovedComponents<'w, 's, SkinPose>,
     lod: RemovedComponents<'w, 's, Lod>,
@@ -40,9 +36,7 @@ type InputTicks = (
     Option<Ref<'static, MeshRenderer>>,
     Option<Ref<'static, Visibility>>,
     Option<Ref<'static, AssetLoadMode>>,
-    Option<Ref<'static, LevelActivity>>,
-    Option<Ref<'static, SourceActivity>>,
-    Option<Ref<'static, DataLayerMembership>>,
+    Option<Ref<'static, StreamingActivity>>,
     Option<Ref<'static, InstanceMaterialOverrides>>,
     Option<Ref<'static, SkinPose>>,
 );
@@ -80,9 +74,7 @@ impl Changes<'_, '_> {
                 renderer,
                 visibility,
                 mode,
-                level,
-                source,
-                layers,
+                activity,
                 gameplay,
                 skin,
             ) in tables
@@ -95,9 +87,10 @@ impl Changes<'_, '_> {
                     renderer.map(|c| c.changed_ticks_slice()),
                     visibility.map(|c| c.changed_ticks_slice()),
                     mode.map(|c| c.changed_ticks_slice()),
-                    level.map(|c| c.changed_ticks_slice()),
-                    source.map(|c| c.changed_ticks_slice()),
-                    layers.map(|c| c.changed_ticks_slice()),
+                    activity.and_then(|c| {
+                        let (_, ticks) = crate::ecs::prelude::ContiguousRef::split(c);
+                        (ticks.summary_tick_is_changed() != Some(false)).then(|| ticks.changed())
+                    }),
                     gameplay.map(|c| c.changed_ticks_slice()),
                     skin.map(|c| c.changed_ticks_slice()),
                 ];
@@ -120,9 +113,7 @@ impl Changes<'_, '_> {
                 renderer,
                 visibility,
                 mode,
-                level,
-                source,
-                layers,
+                activity,
                 gameplay,
                 skin,
             ) in &self.inputs
@@ -133,9 +124,7 @@ impl Changes<'_, '_> {
                     || renderer.is_some_and(|c| c.is_changed())
                     || visibility.is_some_and(|c| c.is_changed())
                     || mode.is_some_and(|c| c.is_changed())
-                    || level.is_some_and(|c| c.is_changed())
-                    || source.is_some_and(|c| c.is_changed())
-                    || layers.is_some_and(|c| c.is_changed())
+                    || activity.is_some_and(|c| c.is_changed())
                     || gameplay.is_some_and(|c| c.is_changed())
                     || skin.is_some_and(|c| c.is_changed())
                 {
@@ -265,17 +254,8 @@ fn exact_invalidation(
     reason
 }
 
-fn gates(
-    input: &InputsItem<'_, '_>,
-    views: RenderViewLayers,
-    state: Option<&WorldStreamingState>,
-) -> (bool, bool, AssetLoadMode) {
-    let active = input.level.as_ref().is_none_or(|a| a.0)
-        && input.source.as_ref().is_none_or(|a| a.0)
-        && input
-            .layers
-            .as_ref()
-            .is_none_or(|m| state.is_none_or(|s| s.layers_match_active(&m.layer_ids)));
+fn gates(input: &InputsItem<'_, '_>, views: RenderViewLayers) -> (bool, bool, AssetLoadMode) {
+    let active = input.activity.is_none_or(StreamingActivity::is_active);
     let display = active
         && input.visibility.as_ref().is_none_or(|v| v.0)
         && input.renderer.map_or_else(
@@ -384,9 +364,7 @@ pub(crate) fn prepare_lod(
     removed.renderer.read().for_each(&mut record_removal);
     removed.visibility.read().for_each(&mut record_removal);
     removed.mode.read().for_each(&mut record_removal);
-    removed.level.read().for_each(&mut record_removal);
-    removed.source.read().for_each(&mut record_removal);
-    removed.layers.read().for_each(&mut record_removal);
+    removed.activity.read().for_each(&mut record_removal);
     removed.gameplay.read().for_each(&mut record_removal);
     removed.skin.read().for_each(&mut record_removal);
     for entity in removed
@@ -445,11 +423,6 @@ pub(crate) fn prepare_lod(
         } else {
             work.refresh = true;
         }
-    }
-    let active_layers = state.map(|s| &s.active_data_layers);
-    if work.layers.as_ref() != active_layers {
-        work.refresh = true;
-        work.layers = active_layers.cloned();
     }
     work.views = views;
     work.only_mesh_changes = work
@@ -524,7 +497,7 @@ pub(crate) fn prepare_lod(
         let Ok(input) = inputs.get(entity) else {
             continue;
         };
-        let (active, visible, mode) = gates(&input, views, state);
+        let (active, visible, mode) = gates(&input, views);
         state_row.gates(
             visible,
             (active && (visible || mode == AssetLoadMode::AlwaysResident)).then_some(mode),
@@ -780,7 +753,6 @@ pub(crate) fn queue_lod_demand(
 pub(crate) fn mesh_demand(
     mut work: ResMut<BindingWork>,
     mut stats: ResMut<BindingStats>,
-    state: Option<Res<WorldStreamingState>>,
     descriptors: Option<Res<MeshDescriptors>>,
     nodes: Query<&MeshRenderer, With<Lod>>,
     inputs: Query<Inputs>,
@@ -841,7 +813,7 @@ pub(crate) fn mesh_demand(
         let Ok(input) = inputs.get(entity) else {
             continue;
         };
-        let (active, visible, mode) = gates(&input, work.views, state.as_deref());
+        let (active, visible, mode) = gates(&input, work.views);
         let mut desired = SmallVec::<[(u8, u8); 4]>::new();
         let mut meshes = SmallVec::new();
         if active && (visible || mode == AssetLoadMode::AlwaysResident) {

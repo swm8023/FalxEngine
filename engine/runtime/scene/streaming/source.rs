@@ -91,6 +91,7 @@ fn local_parent(ecs: &EcsWorld, entity: Entity) -> Option<Entity> {
 }
 
 fn propagate_domains(world: &mut World, stack: &mut Vec<Entity>) {
+    let mut sources = None;
     while let Some(entity) = stack.pop() {
         let parent = local_parent(&world.ecs, entity);
         let mut ids = Vec::new();
@@ -128,10 +129,33 @@ fn propagate_domains(world: &mut World, stack: &mut Vec<Entity>) {
         }
         if world.ecs.get::<SourceDomain>(entity).copied() != domain {
             if let Some(domain) = domain {
+                // A new domain may arrive *after* the scheduled domain pass.
+                // Resolve its root against the frozen sources now. Descendants
+                // are installed parent-first and inherit that decision.
+                let on = if domain.0 == entity {
+                    let sources = sources.get_or_insert_with(|| collect_streaming_sources(world));
+                    world
+                        .ecs
+                        .get::<WorldTransform>(entity)
+                        .is_some_and(|transform| {
+                            domain_active(
+                                world.ecs.get::<CellBox>(entity).unwrap(),
+                                transform,
+                                false,
+                                sources,
+                                world.ecs.resource::<super::WorldStreamingState>(),
+                            )
+                        })
+                } else {
+                    world
+                        .ecs
+                        .get::<SourceActivity>(domain.0)
+                        .is_some_and(|v| v.0)
+                };
                 world
                     .ecs
                     .entity_mut(entity)
-                    .insert((domain, SourceActivity(false)));
+                    .insert((domain, SourceActivity(on)));
             } else {
                 world
                     .ecs
@@ -160,7 +184,7 @@ type DomainChanges = Or<(Changed<Parent>, Changed<CellBox>, Changed<DataLayersSp
 type DomainRoots = (
     Entity,
     &'static CellBox,
-    &'static WorldTransform,
+    Option<&'static WorldTransform>,
     &'static SourceActivity,
 );
 
@@ -234,6 +258,36 @@ fn distance(
     delta.length()
 }
 
+fn domain_active(
+    spec: &CellBox,
+    transform: &WorldTransform,
+    previous: bool,
+    sources: &[([f32; 3], f32)],
+    state: &super::WorldStreamingState,
+) -> bool {
+    let Some(load) = spec.load_range else {
+        return false;
+    };
+    let threshold = if previous {
+        spec.unload_range.unwrap_or(load)
+    } else {
+        load
+    };
+    state.load_all_override || {
+        let bounds = spec.bounds_override.map(|(min, max)| {
+            (
+                transform.model.inverse(),
+                Vec3::from_array(min),
+                Vec3::from_array(max),
+            )
+        });
+        sources.iter().any(|&(eye, k)| {
+            distance(bounds, transform.model, eye, state.manifest.spatial_axes)
+                <= threshold * k * state.global_radius_scale
+        })
+    }
+}
+
 pub(super) fn step_domains(world: &mut World) {
     if world.streaming_state().is_none() {
         return;
@@ -247,37 +301,18 @@ pub(super) fn step_domains(world: &mut World) {
     }
     let sources = collect_streaming_sources(world);
     let state = world.ecs.resource::<super::WorldStreamingState>();
-    let axes = state.manifest.spatial_axes;
-    let scale = state.global_radius_scale;
-    let all = state.load_all_override;
     work.active.clear();
     for (entity, spec, transform, previous) in work.roots.iter(&world.ecs) {
-        let Some(load) = spec.load_range else {
-            continue;
-        };
-        let threshold = if previous.0 {
-            spec.unload_range.unwrap_or(load)
-        } else {
-            load
-        };
-        let on = all || {
-            let bounds = spec.bounds_override.map(|(min, max)| {
-                (
-                    transform.model.inverse(),
-                    Vec3::from_array(min),
-                    Vec3::from_array(max),
-                )
-            });
-            sources.iter().any(|&(eye, k)| {
-                distance(bounds, transform.model, eye, axes) <= threshold * k * scale
-            })
-        };
-        work.active.insert(entity, on);
+        let on = transform.is_some_and(|t| domain_active(spec, t, previous.0, &sources, state));
+        if previous.0 != on {
+            work.active.insert(entity, on);
+        }
     }
-    for (owner, mut activity) in work.members.iter_mut(&mut world.ecs) {
-        let on = *work.active.get(&owner.0).unwrap_or(&false);
-        if activity.0 != on {
-            activity.0 = on;
+    if !work.active.is_empty() {
+        for (owner, mut activity) in work.members.iter_mut(&mut world.ecs) {
+            if let Some(&on) = work.active.get(&owner.0) {
+                activity.0 = on;
+            }
         }
     }
     super::Scratch::put(&mut world.ecs, work);
