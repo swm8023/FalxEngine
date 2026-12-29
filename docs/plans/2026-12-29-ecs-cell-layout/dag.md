@@ -24,9 +24,9 @@
 
 ```mermaid
 flowchart TD
-  T01["T01 · Cell v8 列目录与注册"]
-  T02["T02 · ECS 批量创建与生命周期"]
-  T03["T03 · Pose 直接持久化和读写"]
+  T01["T01 · Cell v8 列目录与注册 [running]"]
+  T02["T02 · ECS 批量创建与生命周期 [running]"]
+  T03["T03 · Pose 直接持久化和读写 [running]"]
   T04["T04 · 层级实测与单份关系"]
   T05["T05 · 非渲染组件端到端验证"]
   T06["T06 · 一次性迁移与生成器"]
