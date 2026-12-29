@@ -420,7 +420,7 @@
       "mode": "afk",
       "status": "running",
       "sessionId": "01a2c354-b878-76e0-8d21-4ba2a63a37af",
-      "lastMessageId": 1,
+      "lastMessageId": 2,
       "branch": "ecs-cell-layout-t12",
       "worktree": ".worktree/ecs-cell-layout-t12",
       "baseCommit": "7500e2c57389f31db07cb6595fab3b89bf6014b1",
