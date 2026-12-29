@@ -1,5 +1,6 @@
 //! Character animation. Shared immutable plans, one mutable Player per actor.
 mod character;
+mod constraints;
 mod controller;
 mod graph;
 mod motion;
@@ -32,5 +33,7 @@ impl Program {
     }
 }
 
+#[cfg(test)]
+mod stress;
 #[cfg(test)]
 mod tests;

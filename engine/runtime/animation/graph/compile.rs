@@ -132,12 +132,147 @@ fn predicate(c: &Condition, source: &GraphSource, parameters: &Names) -> Result<
     })
 }
 
-fn check_paths(source: &GraphSource, states: &[StatePlan], initial: usize) -> Result<()> {
+// A group member has at most one parent and an alias has one referent.
+// Resolve either forest iteratively, including unused definitions and links
+// outside the entry chain. Each new chain is reversed into dependency order.
+fn dependency_order(ids: &Names, links: &[Option<usize>], kind: &str) -> Result<Vec<usize>> {
+    let mut seen = vec![false; links.len()];
+    let mut order = Vec::with_capacity(links.len());
+    for start in 0..links.len() {
+        let base = order.len();
+        let mut next = Some(start);
+        while let Some(i) = next {
+            if seen[i] {
+                if order[base..].contains(&i) {
+                    let name = ids.iter().find(|(_, id)| **id == i).unwrap().0;
+                    return Err(Error(format!("{kind} cycle at '{name}'")));
+                }
+                break;
+            }
+            seen[i] = true;
+            order.push(i);
+            next = links[i];
+        }
+        order[base..].reverse();
+    }
+    Ok(order)
+}
+
+// Node indices [0, state_count) refer to leaf states, followed by groups.
+struct Hierarchy {
+    ids: Names,
+    parents: Vec<Option<usize>>,
+    entries: Vec<usize>,
+    state_count: usize,
+}
+
+impl Hierarchy {
+    fn new(source: &GraphSource) -> Result<Self> {
+        let ids = names(
+            "state or group",
+            source
+                .states
+                .iter()
+                .map(|s| &s.name)
+                .chain(source.groups.iter().map(|g| &g.name)),
+        )?;
+        ensure(
+            !ids.contains_key("*"),
+            "'*' is reserved for global transitions",
+        )?;
+        let state_count = source.states.len();
+        let mut parents = vec![None; ids.len()];
+        let mut entries: Vec<_> = (0..ids.len()).collect();
+        for (i, group) in source.groups.iter().enumerate() {
+            let owner = state_count + i;
+            for member in &group.members {
+                let id = resolve(&ids, "group member", member)?;
+                if parents[id].replace(owner).is_some() {
+                    return Err(Error(format!(
+                        "member '{member}' appears more than once in groups"
+                    )));
+                }
+            }
+            let initial = resolve(&ids, "group entry", &group.initial)?;
+            if parents[initial] != Some(owner) {
+                return Err(Error(format!(
+                    "group '{}' entry '{}' must be a direct member",
+                    group.name, group.initial
+                )));
+            }
+            entries[owner] = initial;
+        }
+        for id in dependency_order(&ids, &parents, "group membership")?
+            .into_iter()
+            .rev()
+        {
+            entries[id] = entries[entries[id]];
+        }
+        Ok(Self {
+            ids,
+            parents,
+            entries,
+            state_count,
+        })
+    }
+
+    fn entry(&self, name: &str) -> Result<usize> {
+        Ok(self.entries[resolve(&self.ids, "state or group", name)?])
+    }
+
+    fn groups(&self, mut node: usize) -> Vec<usize> {
+        let mut path = Vec::new();
+        while let Some(owner) = self.parents[node] {
+            path.push(owner - self.state_count);
+            node = owner;
+        }
+        path.reverse();
+        path
+    }
+}
+
+fn compile_poses(
+    source: &GraphSource,
+    clips: &Names,
+    parameters: &Names,
+    origins: &[usize],
+) -> Result<(Names, Vec<Pose>)> {
+    let ids = names("pose", source.poses.iter().map(|s| &s.name))?;
+    let links = source
+        .poses
+        .iter()
+        .map(|s| match &s.pose {
+            SourcePose::Reference { name } => resolve(&ids, "pose", name).map(Some),
+            _ => Ok(None),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut shared = Names::new();
+    let mut poses = Vec::new();
+    for i in dependency_order(&ids, &links, "pose reference")? {
+        let def = &source.poses[i];
+        let compiled = Pose::compile(&def.pose, source, clips, parameters, origins, &shared)
+            .map_err(|e| Error(format!("pose '{}': {e}", def.name)))?;
+        let index = match compiled {
+            Pose::Shared(existing) => existing,
+            pose => {
+                poses.push(pose);
+                poses.len() - 1
+            }
+        };
+        shared.insert(def.name.clone(), index);
+    }
+    Ok((shared, poses))
+}
+
+fn check_paths(program: &Program) -> Result<()> {
+    let states = &program.states;
+    let source = &program.source;
+    let initial = program.initial;
     let mut seen = vec![false; states.len()];
     let mut pending = vec![initial];
     seen[initial] = true;
     while let Some(i) = pending.pop() {
-        for edge in &states[i].exits {
+        for edge in program.exits(i) {
             if !seen[edge.target] {
                 seen[edge.target] = true;
                 pending.push(edge.target);
@@ -157,14 +292,14 @@ fn check_paths(source: &GraphSource, states: &[StatePlan], initial: usize) -> Re
     let immediate =
         |edge: &&Exit| edge.duration == 0. && edge.phase == 0. && edge.conditions.is_empty();
     let mut incoming = vec![0usize; states.len()];
-    for state in states {
-        for edge in state.exits.iter().filter(immediate) {
+    for i in 0..states.len() {
+        for edge in program.exits(i).filter(immediate) {
             incoming[edge.target] += 1;
         }
     }
     pending.extend((0..states.len()).filter(|&i| incoming[i] == 0));
     while let Some(i) = pending.pop() {
-        for edge in states[i].exits.iter().filter(immediate) {
+        for edge in program.exits(i).filter(immediate) {
             incoming[edge.target] -= 1;
             if incoming[edge.target] == 0 {
                 pending.push(edge.target);
@@ -190,8 +325,12 @@ impl Program {
             validate_value(parameter, parameter.default)?;
         }
         let clips = names("clip", source.clips.iter().map(|c| &c.name))?;
-        let ids = names("state", source.states.iter().map(|s| &s.name))?;
-        let initial = resolve(&ids, "initial state", &source.initial)?;
+        let hierarchy = Hierarchy::new(&source)?;
+        let initial = hierarchy.entry(&source.initial)?;
+        ensure(
+            source.layout.values().flatten().all(|v| v.is_finite()),
+            "invalid graph layout coordinates",
+        )?;
         validate_bindings(&source)?;
         // This also checks clip ranges/speeds, slot names, notify sockets and
         // marker bounds before building the synchronization maps.
@@ -201,18 +340,38 @@ impl Program {
             validate_tracks(clip)?;
             marker_origins.push(sync::origin(clip)?);
         }
-        let mut states = Vec::with_capacity(ids.len());
-        for state in &source.states {
-            let pose = Pose::compile(&state.pose, &source, &clips, &parameters, &marker_origins)
-                .map_err(|e| Error(format!("state '{}': {e}", state.name)))?;
+        let (shared, poses) = compile_poses(&source, &clips, &parameters, &marker_origins)?;
+        let mut states = Vec::with_capacity(source.states.len());
+        for (i, state) in source.states.iter().enumerate() {
+            let pose = Pose::compile(
+                &state.pose,
+                &source,
+                &clips,
+                &parameters,
+                &marker_origins,
+                &shared,
+            )
+            .map_err(|e| Error(format!("state '{}': {e}", state.name)))?;
             states.push(StatePlan {
                 pose,
                 exits: Vec::new(),
+                groups: hierarchy.groups(i),
             });
         }
+        let mut group_exits = vec![Vec::new(); source.groups.len()];
+        let mut global_exits = Vec::new();
         for edge in &source.transitions {
-            let from = resolve(&ids, "state", &edge.from)?;
-            let target = resolve(&ids, "state", &edge.to)?;
+            let target = hierarchy.entry(&edge.to)?;
+            let exits = if edge.from == "*" {
+                &mut global_exits
+            } else {
+                let from = resolve(&hierarchy.ids, "state or group", &edge.from)?;
+                if from < states.len() {
+                    &mut states[from].exits
+                } else {
+                    &mut group_exits[from - states.len()]
+                }
+            };
             let phase = edge.exit_phase.unwrap_or(0.);
             let error = |msg: &str| {
                 Error(format!(
@@ -229,21 +388,26 @@ impl Program {
                 .map(|c| predicate(c, &source, &parameters))
                 .collect::<Result<_>>()
                 .map_err(|e| error(&e.0))?;
-            states[from].exits.push(Exit {
+            exits.push(Exit {
                 target,
                 duration: edge.duration,
                 phase,
                 conditions,
+                interrupt: edge.interrupt,
             });
         }
-        check_paths(&source, &states, initial)?;
-        Ok(Self {
+        let program = Self {
             source,
             actions,
             parameters,
             initial,
             states,
             marker_origins,
-        })
+            poses,
+            group_exits,
+            global_exits,
+        };
+        check_paths(&program)?;
+        Ok(program)
     }
 }

@@ -24,6 +24,14 @@ pub struct GraphSource {
     pub parameters: Vec<Parameter>,
     pub clips: Vec<Clip>,
     pub states: Vec<State>,
+    #[serde(default)]
+    pub groups: Vec<StateGroup>,
+    #[serde(default)]
+    pub poses: Vec<State>,
+    #[serde(default)]
+    pub layout: std::collections::BTreeMap<String, [f32; 2]>,
+    #[serde(default)]
+    pub ik: Vec<IkConstraint>,
     pub initial: String,
     #[serde(default)]
     pub transitions: Vec<Transition>,
@@ -113,8 +121,44 @@ pub struct State {
     pub pose: SourcePose,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateGroup {
+    pub name: String,
+    pub initial: String,
+    pub members: Vec<String>,
+}
+
+/// Character model space, after blending and before socket evaluation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IkConstraint {
+    Aim {
+        name: String,
+        bone: String,
+        axis: [f32; 3],
+        direction: [f32; 3],
+        #[serde(default = "one")]
+        weight: f32,
+    },
+    Limb {
+        name: String,
+        root: String,
+        mid: String,
+        tip: String,
+        target: [f32; 3],
+        pole: [f32; 3],
+        #[serde(default)]
+        normal: Option<[f32; 3]>,
+        #[serde(default = "one")]
+        weight: f32,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SourcePose {
+    Reference {
+        name: String,
+    },
     Clip {
         clip: String,
     },
@@ -144,6 +188,8 @@ pub struct BlendPoint {
 pub struct Transition {
     pub from: String,
     pub to: String,
+    #[serde(default)]
+    pub interrupt: bool,
     #[serde(default)]
     pub duration: f32,
     #[serde(default)]
@@ -192,6 +238,9 @@ pub struct Action {
     pub name: String,
     pub slot: String,
     pub clip: String,
+    /// Additional one-shot segments following the original clip.
+    #[serde(default)]
+    pub segments: Vec<ActionSegment>,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
@@ -205,6 +254,16 @@ pub struct Action {
     /// While active, block these other slots except during cancel windows.
     #[serde(default)]
     pub blocks: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionSegment {
+    pub name: String,
+    pub clip: String,
+    #[serde(default)]
+    pub blend: f32,
+    #[serde(default)]
+    pub cancel: Vec<[f32; 2]>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Socket {

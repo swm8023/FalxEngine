@@ -3,6 +3,8 @@ use super::*;
 use crate::fileloader::uid::AssetUid;
 use serde_json::json;
 
+mod segments;
+
 fn source() -> GraphSource {
     serde_json::from_value(json!({
         "uid": AssetUid([1; 16]),
@@ -252,6 +254,7 @@ fn loops_emit_entry_and_both_edges_in_order_without_replaying_boundaries() {
     let mut t = Timeline::new(&p);
     let token = t.play(&p, "dodge").unwrap();
     let (samples, events, motion) = advance(&mut t, &p, 2., None);
+    assert_eq!(t.motion_spans(), motion.as_slice());
     assert_eq!(
         motion,
         Some(Travel {
@@ -278,6 +281,7 @@ fn loops_emit_entry_and_both_edges_in_order_without_replaying_boundaries() {
     );
     assert_eq!(t.snapshot(&p)["markers"].as_array().unwrap().len(), 4);
     assert!(advance(&mut t, &p, 0., None).1.is_empty());
+    assert!(t.motion_spans().is_empty());
     assert_eq!(t.snapshot(&p)["markers"], json!([]));
     assert_eq!(
         edges(&advance(&mut t, &p, 0.25, None).1),

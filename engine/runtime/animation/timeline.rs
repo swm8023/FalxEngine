@@ -3,6 +3,7 @@
 
 mod compile;
 mod events;
+mod playback;
 #[cfg(test)]
 mod tests;
 
@@ -10,8 +11,10 @@ use super::graph::Program;
 use super::schema::{Action, Clip, Edge, Event, GraphSource, Sample};
 use crate::foundation::{Error, Result, ensure};
 pub use compile::{ActionPlan, compile_actions};
-use events::Signals;
+use events::{Signals, Sweep};
+use playback::{Playing, SlotState};
 use serde_json::json;
+use smallvec::SmallVec;
 
 /// Source seconds relative to clip.start, unwrapped across loops. An entry may
 /// include the origin. All subsequent steps exclude their origin.
@@ -29,8 +32,8 @@ fn duration(clip: &Clip) -> f64 {
 
 /// Own an exact wrap on the side about to play. In reverse, a new cycle
 /// begins at its end, including when playing from rest at clip.end.
-fn split(clip: &Clip, time: f64, reverse: bool) -> (i64, f64) {
-    if !clip.looping {
+fn split(clip: &Clip, time: f64, looping: bool, reverse: bool) -> (i64, f64) {
+    if !looping {
         return (0, time);
     }
     let length = duration(clip);
@@ -43,116 +46,15 @@ fn split(clip: &Clip, time: f64, reverse: bool) -> (i64, f64) {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Playing {
-    action: usize,
-    token: u64,
-    time: f64,
-    age: f64,
-    entered: bool,
-}
-
-impl Playing {
-    fn travel(self, program: &Program, dt: f32) -> Travel {
-        let clip = program.actions.bindings[self.action].clip;
-        let def = &program.source.clips[clip];
-        let to = self.time + f64::from(dt) * f64::from(def.speed);
-        Travel {
-            clip,
-            from: self.time,
-            to: if def.looping {
-                to
-            } else {
-                to.clamp(0., duration(def))
-            },
-            entered: self.entered,
-        }
-    }
-
-    fn in_window(self, program: &Program) -> bool {
-        let clip = &program.source.clips[program.actions.bindings[self.action].clip];
-        let (_, time) = split(clip, self.time, clip.speed < 0.);
-        program.source.actions[self.action]
-            .cancel
-            .iter()
-            .any(|&[start, end]| events::contains(time, start, end, clip.speed < 0.))
-    }
-
-    fn sample(self, program: &Program) -> Sample {
-        let action = &program.source.actions[self.action];
-        let binding = &program.actions.bindings[self.action];
-        let clip = &program.source.clips[binding.clip];
-        let (_, time) = split(clip, self.time, clip.speed < 0.);
-        let mut weight = 1.0_f64;
-        if action.fade_in > 0. {
-            weight = weight.min(self.age / f64::from(action.fade_in));
-        }
-        if !clip.looping && action.fade_out > 0. && clip.speed != 0. {
-            let left = if clip.speed < 0. {
-                time
-            } else {
-                duration(clip) - time
-            };
-            weight = weight.min(left / f64::from(clip.speed.abs()) / f64::from(action.fade_out));
-        }
-        Sample {
-            clip: binding.clip,
-            slot: Some(binding.slot),
-            time: (clip.start + time as f32).min(clip.end),
-            weight: weight as f32,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Fade {
-    pose: Sample,
-    elapsed: f64,
-    duration: f64,
-}
-
-#[derive(Clone, Debug, Default)]
-struct SlotState {
-    playing: Option<Playing>,
-    fade: Option<Fade>,
-}
-
-impl SlotState {
-    fn interrupt(&mut self, program: &Program, signals: &mut Signals) {
-        let Some(old) = self.playing.take() else {
-            return;
-        };
-        signals.close(old.token);
-        let duration = f64::from(program.source.actions[old.action].fade_out);
-        let pose = old.sample(program);
-        if duration > 0. && pose.weight > 0. {
-            self.fade = Some(Fade {
-                pose,
-                elapsed: 0.,
-                duration,
-            });
-        }
-    }
-
-    fn fade(&mut self, dt: f32, samples: &mut Vec<Sample>) {
-        let Some(fade) = &mut self.fade else { return };
-        fade.elapsed += f64::from(dt);
-        if fade.elapsed >= fade.duration {
-            self.fade = None;
-        } else {
-            let mut sample = fade.pose;
-            sample.weight *= (1. - fade.elapsed / fade.duration) as f32;
-            samples.push(sample);
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Timeline {
     slots: Vec<SlotState>,
     pub(super) last_token: u64,
     base: Option<usize>,
     signals: Signals,
+    // Event-time sampling clones the timeline. Keep ordinary strides and
+    // two-part handoffs inline while allowing any number of segments.
+    motion: SmallVec<[Travel; 2]>,
 }
 
 impl Timeline {
@@ -162,6 +64,7 @@ impl Timeline {
             last_token: 0,
             base: None,
             signals: Signals::default(),
+            motion: SmallVec::new(),
         }
     }
 
@@ -194,7 +97,7 @@ impl Timeline {
                 .blocks
                 .contains(&next.slot);
             let outranks = priority > active.priority
-                || (priority == active.priority && active.cancel.is_empty());
+                || (priority == active.priority && old.windows(program).is_empty());
             if (blocked || !outranks) && !old.in_window(program) {
                 return Err(Error(format!(
                     "action '{name}' blocked by '{}'",
@@ -212,14 +115,7 @@ impl Timeline {
                 slot.interrupt(program, &mut self.signals);
             }
         }
-        let clip = &program.source.clips[next.clip];
-        self.slots[next.slot].playing = Some(Playing {
-            action: index,
-            token,
-            time: if clip.speed < 0. { duration(clip) } else { 0. },
-            age: 0.,
-            entered: true,
-        });
+        self.slots[next.slot].playing = Some(Playing::new(program, index, token));
         self.last_token = token;
         Ok(token)
     }
@@ -238,7 +134,7 @@ impl Timeline {
         true
     }
 
-    /// Seek within the current cycle. The skipped interval contributes neither
+    /// Seek to a named segment or first-clip section. The skipped interval contributes neither
     /// motion nor points. A point exactly at the new entrance is eligible once.
     pub fn jump(&mut self, program: &Program, token: u64, section: &str) -> Result<()> {
         let playing = self
@@ -247,25 +143,18 @@ impl Timeline {
             .filter_map(|s| s.playing.as_mut())
             .find(|p| p.token == token)
             .ok_or_else(|| Error(format!("inactive animation token {token}")))?;
-        let action = &program.source.actions[playing.action];
-        let target = action
-            .sections
-            .iter()
-            .find(|s| s.name == section)
-            .ok_or_else(|| Error(format!("unknown section '{section}' of '{}'", action.name)))?;
-        let clip = &program.source.clips[program.actions.bindings[playing.action].clip];
-        let (cycle, _) = split(clip, playing.time, clip.speed < 0.);
-        let time = cycle as f64 * duration(clip) + f64::from(target.time);
-        if playing.time != time {
-            self.signals.seek(token, clip, time);
-            playing.time = time;
-            playing.entered = true;
-        }
-        Ok(())
+        playing.jump(program, section, &mut self.signals)
+    }
+
+    /// All winning motion intervals in playback order for the last step.
+    pub fn motion_spans(&self) -> &[Travel] {
+        &self.motion
     }
 
     /// Append to the machine's samples and to this step's events. A paused
     /// evaluation reads poses without consuming entries or pending exits.
+    /// The return value is the first winning interval for single-clip callers.
+    /// Use motion_spans to compose all intervals when the step crosses a cut.
     pub fn step(
         &mut self,
         program: &Program,
@@ -275,20 +164,20 @@ impl Timeline {
         events: &mut Vec<Event>,
     ) -> Result<Option<Travel>> {
         ensure(dt.is_finite() && dt >= 0., "invalid animation step")?;
+        let dt = f64::from(dt);
         let start = events.len();
-        let mut motion = None;
-        let mut priority = i32::MIN;
         if dt > 0. {
             // Catch invalid intervals before modifying any timeline state.
             for travel in base.into_iter().chain(
                 self.slots
                     .iter()
-                    .filter_map(|s| s.playing.map(|p| p.travel(program, dt))),
+                    .filter_map(|s| s.playing.as_ref().map(|p| p.travel(program, dt))),
             ) {
                 travel.validate(program)?;
             }
         }
         self.signals.markers.clear();
+        self.motion.clear();
         if dt > 0. {
             let leader = base.map(|b| b.clip);
             let changed = self.base != leader;
@@ -297,52 +186,116 @@ impl Timeline {
             }
             self.base = leader;
             events.append(&mut self.signals.pending);
-            if let Some(travel) = base {
+            let base_motion = base.and_then(|travel| {
                 let clip = &program.source.clips[travel.clip];
-                self.signals.scan(program, travel, 0, changed, dt, events);
-                if has_motion(clip) && travel.from != travel.to {
-                    motion = Some(travel);
-                }
-            }
+                // The base cursor can reach its clamped endpoint before dt.
+                let seconds = if !clip.looping
+                    && clip.speed != 0.
+                    && (travel.to == duration(clip) || travel.to == 0.)
+                {
+                    dt.min((travel.to - travel.from).abs() / f64::from(clip.speed.abs()))
+                } else {
+                    dt
+                };
+                self.signals.scan(
+                    program,
+                    travel,
+                    0,
+                    changed,
+                    Sweep {
+                        offset: 0.,
+                        seconds,
+                        looping: clip.looping,
+                    },
+                    events,
+                );
+                (has_motion(clip) && travel.from != travel.to).then_some((travel, seconds))
+            });
+            self.advance_slots(program, dt, base_motion, events);
         }
-
         for slot in &mut self.slots {
-            slot.fade(dt, samples);
-            let Some(playing) = &mut slot.playing else {
-                continue;
-            };
-            let travel = playing.travel(program, dt);
-            let clip = &program.source.clips[travel.clip];
-            if dt > 0. && clip.speed != 0. {
-                self.signals
-                    .scan(program, travel, playing.token, false, dt, events);
-                playing.time = travel.to;
-                playing.age += f64::from(dt);
-                playing.entered = false;
-
-                // Higher priority owns motion. Equal priorities resolve in
-                // favour of the upper slot. A pose-only layer cannot steal it.
-                let rank = program.source.actions[playing.action].priority;
-                if has_motion(clip) && travel.from != travel.to && rank >= priority {
-                    motion = Some(travel);
-                    priority = rank;
-                }
-                let terminal = if clip.speed < 0. { 0. } else { duration(clip) };
-                if !clip.looping && playing.time == terminal {
-                    // The terminal interval, including its last event and root
-                    // displacement, has already been consumed.
-                    slot.playing = None;
-                    continue;
-                }
-            }
-            samples.push(playing.sample(program));
+            slot.sample(program, dt, samples);
         }
         // Stable ties preserve cancellation before entry, then base and slot order.
         events[start..].sort_by(|a, b| a.offset.total_cmp(&b.offset));
         self.signals
             .markers
             .sort_by(|a, b| a.offset.total_cmp(&b.offset));
-        Ok(motion)
+        Ok(self.motion.first().copied())
+    }
+
+    fn advance_slots(
+        &mut self,
+        program: &Program,
+        dt: f64,
+        base: Option<(Travel, f64)>,
+        events: &mut Vec<Event>,
+    ) {
+        let mut offset = 0.;
+        let mut owner = None;
+        loop {
+            // A motion owner can change only at a segment boundary. Advance
+            // all slots to the nearest one, then re-evaluate ownership.
+            let seconds = self
+                .slots
+                .iter()
+                .filter_map(|s| s.playing.as_ref())
+                .map(|p| p.remaining(program))
+                .fold(dt - offset, f64::min);
+            let end = if seconds == dt - offset {
+                dt
+            } else {
+                (offset + seconds).min(dt)
+            };
+            let mut winner = base
+                .and_then(|(travel, total)| travel.slice(total, offset, end))
+                .map(|t| (0, t));
+            let mut priority = i32::MIN;
+            let mut entered_next = false;
+            for slot in &mut self.slots {
+                let Some(playing) = &mut slot.playing else {
+                    continue;
+                };
+                let (travel, finished) =
+                    playing.advance(program, offset, seconds, &mut self.signals, events);
+                let clip = &program.source.clips[travel.clip];
+                // Equal priorities resolve in favour of the upper slot.
+                let rank = program.source.actions[playing.action].priority;
+                if has_motion(clip) && travel.from != travel.to && rank >= priority {
+                    winner = Some((playing.token, travel));
+                    priority = rank;
+                }
+                if finished {
+                    if playing.next(program) {
+                        entered_next = true;
+                    } else {
+                        slot.playing = None;
+                    }
+                }
+            }
+            if let Some((token, travel)) = winner {
+                // Other slots' cuts must not fragment a continuous stride.
+                if owner == Some(token)
+                    && !travel.entered
+                    && let Some(last) = self.motion.last_mut()
+                    && last.clip == travel.clip
+                    && last.to == travel.from
+                {
+                    last.to = travel.to;
+                } else {
+                    self.motion.push(travel);
+                }
+                owner = Some(token);
+            } else {
+                owner = None;
+            }
+            // If a cut falls exactly on dt, sweep the new origin at zero
+            // width now. Its entry events belong to this tick only.
+            offset = end;
+            if offset >= dt && !entered_next {
+                break;
+            }
+        }
     }
 
     pub fn snapshot(&self, program: &Program) -> serde_json::Value {
@@ -353,18 +306,24 @@ impl Timeline {
             .map(|playing| {
                 let binding = &program.actions.bindings[playing.action];
                 let action = &program.source.actions[playing.action];
-                let clip = &program.source.clips[binding.clip];
-                let (cycle, time) = split(clip, playing.time, clip.speed < 0.);
+                let (cycle, time) = playing.position(program);
                 let sample = playing.sample(program);
+                let segment = if playing.segment == 0 {
+                    &action.clip
+                } else {
+                    &action.segments[playing.segment - 1].name
+                };
                 let section = binding
                     .sections
                     .iter()
                     .rev()
                     .map(|&i| &action.sections[i])
-                    .find(|s| f64::from(s.time) <= time);
+                    .find(|s| playing.segment == 0 && f64::from(s.time) <= time);
                 json!({
                     "name": action.name, "token": playing.token, "priority": action.priority,
-                    "slot": action.slot, "clip": action.clip, "cycle": cycle, "time": time,
+                    "slot": action.slot, "clip": program.source.clips[sample.clip].name,
+                    "segment": segment, "segment_index": playing.segment, "segment_time": time,
+                    "cycle": cycle, "time": time,
                     "source_time": sample.time, "weight": sample.weight,
                     "section": section.map(|s| &s.name), "cancel_window": playing.in_window(program)
                 })
@@ -383,6 +342,28 @@ impl Timeline {
             })
             .collect();
         json!({ "active": active, "windows": self.signals.open, "markers": markers })
+    }
+}
+
+impl Travel {
+    /// Restrict base motion to the wall-clock interval the action slots left free.
+    fn slice(self, total: f64, start: f64, end: f64) -> Option<Self> {
+        if start >= total || start >= end {
+            return None;
+        }
+        let at = |s: f64| {
+            if s >= total {
+                self.to
+            } else {
+                self.from + (self.to - self.from) * (s / total)
+            }
+        };
+        Some(Self {
+            clip: self.clip,
+            from: at(start),
+            to: at(end),
+            entered: self.entered && start == 0.,
+        })
     }
 }
 

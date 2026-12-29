@@ -26,6 +26,9 @@ pub const MESH_MAGIC: &[u8; 8] = b"FLXMSH01";
 pub const TEXTURE_MAGIC: &[u8; 8] = b"FLXTEX01";
 pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
 pub const ANIMATION_GRAPH_MAGIC: &[u8; 8] = b"FLXAGR01";
+/// The JSON envelope and its source stay readable across compiler revisions.
+/// The first (unversioned) plan used the original sweep triangulation.
+pub const ANIMATION_GRAPH_PLAN_VERSION: u32 = 2;
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
 const ECS_SCENE_VERSION: u32 = 8;
@@ -1847,6 +1850,85 @@ pub fn decompress_fcook_if_zstd(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8
     Ok(std::borrow::Cow::Owned(out))
 }
 
+#[derive(Serialize)]
+struct VersionedGraph<'a> {
+    plan_version: u32,
+    #[serde(flatten)]
+    program: &'a crate::animation::Program,
+}
+
+fn decode_animation_graph(bytes: &[u8]) -> Result<crate::animation::Program> {
+    use crate::animation::Program;
+
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(default)]
+        plan_version: u32,
+    }
+
+    let bytes = bytes
+        .strip_prefix(ANIMATION_GRAPH_MAGIC)
+        .ok_or_else(|| Error("invalid animation graph signature or version".into()))?;
+    let invalid = |e| Error(format!("invalid animation graph: {e}"));
+    let header: Header = serde_json::from_slice(bytes).map_err(invalid)?;
+    match header.plan_version {
+        ANIMATION_GRAPH_PLAN_VERSION => {
+            let stored: Program = serde_json::from_slice(bytes).map_err(invalid)?;
+            let compiled = Program::compile(stored.source.clone())?;
+            ensure(
+                stored == compiled,
+                "animation graph execution plan does not match its source",
+            )?;
+            Ok(compiled)
+        }
+        0 => upgrade_legacy_graph(bytes),
+        version => Err(Error(format!(
+            "unsupported animation graph plan version {version}"
+        ))),
+    }
+}
+
+fn upgrade_legacy_graph(bytes: &[u8]) -> Result<crate::animation::Program> {
+    use serde::de::IgnoredAny;
+
+    // Only the original untagged shape qualifies. This rejects an explicit
+    // version zero and current plans with the version field stripped.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyGraph {
+        source: crate::animation::GraphSource,
+        actions: LegacyActions,
+        parameters: std::collections::BTreeMap<String, usize>,
+        initial: usize,
+        states: Vec<IgnoredAny>,
+        marker_origins: Vec<usize>,
+    }
+
+    #[derive(Deserialize)]
+    struct LegacyActions {
+        bindings: Vec<IgnoredAny>,
+        tracks: Vec<IgnoredAny>,
+    }
+
+    let old: LegacyGraph = serde_json::from_slice(bytes)
+        .map_err(|e| Error(format!("invalid legacy animation graph: {e}")))?;
+    let source = old.source;
+    ensure(
+        old.states.len() == source.states.len()
+            && old.marker_origins.len() == source.clips.len()
+            && old.actions.tracks.len() == source.clips.len()
+            && old.actions.bindings.len() == source.actions.len()
+            && old.parameters.len() == source.parameters.len()
+            && source
+                .states
+                .get(old.initial)
+                .is_some_and(|s| s.name == source.initial),
+        "invalid legacy animation graph envelope",
+    )?;
+    // Rebuild every index from validated source, including the 2D triangulation.
+    crate::animation::Program::compile(source)
+}
+
 #[derive(Clone, Debug)]
 pub enum CookedAsset {
     Scene(SceneAsset),
@@ -1939,7 +2021,11 @@ impl CookedAsset {
             Self::AnimationClip(a) => a.encode(),
             Self::AnimationGraph(p) => {
                 let mut data = ANIMATION_GRAPH_MAGIC.to_vec();
-                serde_json::to_writer(&mut data, p).map_err(|e| Error(e.to_string()))?;
+                let graph = VersionedGraph {
+                    plan_version: ANIMATION_GRAPH_PLAN_VERSION,
+                    program: p,
+                };
+                serde_json::to_writer(&mut data, &graph).map_err(|e| Error(e.to_string()))?;
                 Ok(data)
             }
             Self::UiLayout(u) => u.encode(),
@@ -1965,19 +2051,7 @@ impl CookedAsset {
             ResourceKind::Material => Self::Material(ResolvedMaterialV2::decode(bytes)?),
             ResourceKind::ShaderLibrary => Self::ShaderLibrary(ShaderLibraryV2::decode(bytes)?),
             ResourceKind::AnimationClip => Self::AnimationClip(AnimationClipAsset::decode(bytes)?),
-            ResourceKind::AnimationGraph => {
-                let bytes = bytes
-                    .strip_prefix(ANIMATION_GRAPH_MAGIC)
-                    .ok_or_else(|| Error("invalid animation graph signature or version".into()))?;
-                let plan: crate::animation::Program = serde_json::from_slice(bytes)
-                    .map_err(|e| Error(format!("invalid animation graph: {e}")))?;
-                // Untrusted cooked data must never supply unchecked runtime indices.
-                ensure(
-                    plan == crate::animation::Program::compile(plan.source.clone())?,
-                    "animation graph execution plan does not match its source",
-                )?;
-                Self::AnimationGraph(plan)
-            }
+            ResourceKind::AnimationGraph => Self::AnimationGraph(decode_animation_graph(bytes)?),
             ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
             ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
             ResourceKind::Font => Self::Font(FontAsset::decode(bytes)?),

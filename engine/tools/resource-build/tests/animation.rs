@@ -1,5 +1,8 @@
 use falx_build::{
-    cook::{DiskCooker, LazyCooker, cook_record_uncached, record_rule_hash},
+    cook::{
+        CacheIndex, DiskCooker, LazyCooker, cache_index_rel_path, cook_record_uncached,
+        cooked_cache_rel_path, record_rule_hash,
+    },
     import_gltf::{build_sample_glb, builtin_cube_mesh},
     meta::{AssetMeta, CookPlatform},
     pak::{build_paks_v3, build_paks_v3_from_store},
@@ -8,9 +11,12 @@ use falx_build::{
     store::{MemoryWorkspaceStore, WorkspaceStore},
 };
 use falx_runtime::{
+    animation::{GraphSource, Program},
     fileloader::{
         WEB_PACKAGE_TARGET,
-        cooked::{AnimationClipAsset, CookedAsset},
+        cooked::{
+            ANIMATION_GRAPH_MAGIC, ANIMATION_GRAPH_PLAN_VERSION, AnimationClipAsset, CookedAsset,
+        },
         mount::{CookedAssetSource, PakMount},
         uid::{AssetUid, ResourceKind},
     },
@@ -293,6 +299,70 @@ fn duplicate_names_follow_distinct_tracks_across_clip_and_node_reorders() {
     assert_eq!(store.read_file(META).unwrap(), previous);
 }
 
+#[test]
+fn batch_reorder_preserves_duplicate_names_even_when_groups_share_tracks() {
+    // Neither name nor content is unique across the file. Each (name, track) is.
+    let names: Vec<_> = (0..32).map(|i| format!("Take {i}")).collect();
+    let mut clips: Vec<_> = names
+        .iter()
+        .flat_map(|name| [(name.as_str(), "LINEAR"), (name.as_str(), "STEP")])
+        .collect();
+    let mut files = BTreeMap::from([
+        (
+            SOURCE.to_owned(),
+            serde_json::to_vec(&motion(&clips, 2)).unwrap(),
+        ),
+        (BIN.to_owned(), motion_data(1.)),
+    ]);
+    let (first, _) = scan_workspace(&mut files).unwrap();
+    let primary = first.resolve_path("/assets/motion").unwrap();
+    let mut meta = AssetMeta::parse(META, &files[META]).unwrap();
+    let mut expected = BTreeMap::new();
+    for sub in &mut meta.model.as_mut().unwrap().sub_assets {
+        let i = sub.source_index as usize;
+        sub.extracted_to = Some(AssetUid::deterministic("extracted", &i.to_string()));
+        expected.insert(clips[i], (sub.uid, sub.extracted_to));
+    }
+    assert_eq!(expected.len(), clips.len());
+    files.insert(META.into(), meta.to_toml_bytes().unwrap());
+
+    clips.reverse();
+    clips.rotate_left(13);
+    files.insert(
+        SOURCE.into(),
+        serde_json::to_vec(&motion(&clips, 2)).unwrap(),
+    );
+    let (reordered, _) = scan_workspace(&mut files).unwrap();
+    assert_eq!(reordered.resolve_path("/assets/motion"), Some(primary));
+    let meta = AssetMeta::parse(META, &files[META]).unwrap();
+    let subs = meta.model.unwrap().sub_assets;
+    assert_eq!(subs.len(), clips.len());
+    for sub in subs {
+        let identity = expected[&clips[sub.source_index as usize]];
+        assert_eq!((sub.uid, sub.extracted_to), identity);
+        assert_eq!(
+            reordered.get(sub.uid).unwrap().sub_index,
+            Some(sub.source_index)
+        );
+    }
+    let mut cooker = LazyCooker::new(&mut files, &reordered);
+    for &(name, mode) in &[clips[0], clips[1], ("Take 0", "LINEAR")] {
+        let CookedAsset::AnimationClip(clip) =
+            cooker.cook_uid(expected[&(name, mode)].0, WEB).unwrap()
+        else {
+            panic!("expected animation clip")
+        };
+        assert_eq!(
+            clip.tracks[0].interpolation,
+            if mode == "STEP" {
+                Interpolation::Step
+            } else {
+                Interpolation::Linear
+            }
+        );
+    }
+}
+
 fn graph_fixture() -> (BTreeMap<String, Vec<u8>>, AssetUid, AssetUid, AssetUid) {
     let mesh = build_sample_glb(&[("Root", &builtin_cube_mesh(), None)], &[], None);
     let mut files = BTreeMap::from([
@@ -314,6 +384,201 @@ fn graph_fixture() -> (BTreeMap<String, Vec<u8>>, AssetUid, AssetUid, AssetUid) 
     });
     files.insert(GRAPH.into(), serde_json::to_vec(&doc).unwrap());
     (files, graph, rig, clip)
+}
+
+fn graph_bytes(plan: &Value) -> Vec<u8> {
+    let mut bytes = ANIMATION_GRAPH_MAGIC.to_vec();
+    serde_json::to_writer(&mut bytes, plan).unwrap();
+    bytes
+}
+
+#[test]
+fn published_sweep_plan_is_recompiled_and_current_plan_is_verified() {
+    // Frozen FLXAGR01 layout. The old sweep used diagonal 1-2 for this quad.
+    // Do not generate it with the current compiler or its serde defaults.
+    let legacy = br#"FLXAGR01{
+        "source":{
+            "uid":"00000000-0000-0000-0000-000000000001",
+            "skeleton":"00000000-0000-0000-0000-000000000002",
+            "parameters":[{"name":"x","default":{"float":0.0}},{"name":"y","default":{"float":0.0}}],
+            "clips":[{"name":"A","asset":"00000000-0000-0000-0000-000000000003",
+                "start":0.0,"end":1.0,"speed":1.0,"looping":true,"markers":[],"events":[],
+                "curves":[],"motion":[],"motion_bone":null}],
+            "states":[{"name":"Move","pose":{"kind":"blend2d","x":"x","y":"y","samples":[
+                {"x":0.0,"y":0.0,"clip":"A"},{"x":0.0,"y":2.0,"clip":"A"},
+                {"x":2.0,"y":0.0,"clip":"A"},{"x":2.0,"y":1.0,"clip":"A"}]}}],
+            "initial":"Move","transitions":[],"masks":[],"slots":[],"actions":[],"sockets":[]
+        },
+        "actions":{"names":{},"bindings":[],"tracks":[[]]},
+        "parameters":{"x":0,"y":1},"initial":0,
+        "states":[{"pose":{"Plane":{"x":0,"y":1,"points":[
+            {"clip":0,"position":[0.0,0.0]},{"clip":0,"position":[0.0,2.0]},
+            {"clip":0,"position":[2.0,0.0]},{"clip":0,"position":[2.0,1.0]}],
+            "triangles":[[0,1,2],[1,2,3]],"hull":[[0,2],[2,3],[0,1],[1,3]]}},"exits":[]}],
+        "marker_origins":[0]
+    }"#;
+    let mut old: Value = serde_json::from_slice(&legacy[8..]).unwrap();
+    let fresh = Program::compile(serde_json::from_value(old["source"].clone()).unwrap()).unwrap();
+    let upgraded = CookedAsset::decode_auto(legacy).unwrap();
+    assert_eq!(
+        upgraded.dependencies(),
+        [fresh.source.skeleton, fresh.source.clips[0].asset]
+    );
+    let encoded = upgraded.encode().unwrap();
+    assert_eq!(
+        encoded,
+        CookedAsset::AnimationGraph(fresh).encode().unwrap()
+    );
+    assert_eq!(&encoded[..8], b"FLXAGR01");
+    let mut current: Value = serde_json::from_slice(&encoded[8..]).unwrap();
+    assert_eq!(current["plan_version"], ANIMATION_GRAPH_PLAN_VERSION);
+    let triangles = "/states/0/pose/Plane/triangles";
+    assert_ne!(current.pointer(triangles), old.pointer(triangles));
+    assert_eq!(
+        CookedAsset::decode_auto(&encoded)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        encoded
+    );
+
+    // The old indices are obsolete. Only the validated source may reach playback.
+    *old.pointer_mut(triangles).unwrap() = json!([[999, 0, 1]]);
+    assert_eq!(
+        CookedAsset::decode_auto(&graph_bytes(&old))
+            .unwrap()
+            .encode()
+            .unwrap(),
+        encoded
+    );
+    old["plan_version"] = json!(0);
+    assert!(CookedAsset::decode_auto(&graph_bytes(&old)).is_err());
+    old.as_object_mut().unwrap().remove("plan_version");
+    old["source"]["states"][0]["pose"]["samples"][0]["clip"] = json!("missing");
+    assert!(CookedAsset::decode_auto(&graph_bytes(&old)).is_err());
+
+    *current.pointer_mut(triangles).unwrap() = json!([[999, 0, 1]]);
+    assert!(CookedAsset::decode_auto(&graph_bytes(&current)).is_err());
+    current.as_object_mut().unwrap().remove("plan_version");
+    assert!(CookedAsset::decode_auto(&graph_bytes(&current)).is_err());
+}
+
+#[test]
+fn graph_cook_binds_nested_poses_segments_and_ik_and_follows_segment_dependencies() {
+    let (mut files, graph, rig, clip) = graph_fixture();
+    files.insert(
+        SOURCE.into(),
+        serde_json::to_vec(&motion(&[("Wave", "LINEAR"), ("End", "STEP")], 2)).unwrap(),
+    );
+    let (registry, _) = scan_workspace(&mut files).unwrap();
+    let end = registry.resolve_path("/assets/motion.end").unwrap();
+    let doc = json!({
+        "uid":graph, "skeleton":rig, "initial":"RootMachine",
+        "clips":[{"name":"Wave","asset":clip,"end":1.0},
+                 {"name":"Finish","asset":end,"end":1.0,"looping":false}],
+        "groups":[{"name":"RootMachine","initial":"Ground","members":["Ground"]},
+                  {"name":"Ground","initial":"Idle","members":["Idle"]}],
+        "poses":[{"name":"Base","pose":{"kind":"clip","clip":"Wave"}}],
+        "states":[{"name":"Idle","pose":{"kind":"reference","name":"Base"}}],
+        "layout":{"Idle":[8.0,-2.0]},
+        "slots":[{"name":"Upper"}],
+        "actions":[{"name":"Combo","slot":"Upper","clip":"Wave","segments":[
+            {"name":"Stop","clip":"Finish","blend":0.1,"cancel":[[0.2,0.4]]}]}],
+        "ik":[{"kind":"aim","name":"Look","bone":"Root","axis":[0,1,0],"direction":[1,0,0],"weight":0.75}]
+    });
+    files.insert(GRAPH.into(), serde_json::to_vec(&doc).unwrap());
+    let (registry, _) = scan_workspace(&mut files).unwrap();
+    let store = MemoryWorkspaceStore::from_files(files.clone());
+    let disk = DiskCooker::new(&store, &registry)
+        .cook_uid(graph, WEB)
+        .unwrap();
+    let cooked = LazyCooker::new(&mut files, &registry)
+        .cook_uid(graph, WEB)
+        .unwrap();
+    let mut dependencies = [rig, clip, end];
+    dependencies.sort();
+    assert_eq!(cooked.dependencies(), dependencies);
+    assert!(find_referencers(&files, end).iter().any(|p| p == GRAPH));
+    let encoded = cooked.encode().unwrap();
+    assert_eq!(disk.encode().unwrap(), encoded);
+    let current: Value = serde_json::from_slice(&encoded[8..]).unwrap();
+    let CookedAsset::AnimationGraph(program) = CookedAsset::decode_auto(&encoded).unwrap() else {
+        panic!("expected an animation graph")
+    };
+    assert_eq!(
+        program.source,
+        serde_json::from_value::<GraphSource>(doc.clone()).unwrap()
+    );
+    for (path, invalid) in [
+        ("/actions/bindings/0/segments/0/clip", json!(0)),
+        ("/states/0/groups/0", json!(999)),
+        ("/initial", json!(999)),
+        ("/plan_version", json!(0)),
+        ("/plan_version", json!(1)),
+        ("/plan_version", json!(ANIMATION_GRAPH_PLAN_VERSION + 1)),
+        ("/plan_version", Value::Null),
+    ] {
+        let mut forged = current.clone();
+        *forged.pointer_mut(path).unwrap() = invalid;
+        assert!(
+            CookedAsset::decode_auto(&graph_bytes(&forged)).is_err(),
+            "{path}"
+        );
+    }
+    for (path, invalid) in [
+        ("/groups/1/initial", json!("Missing")),
+        ("/poses/0/pose/clip", json!("Missing")),
+        ("/actions/0/segments/0/clip", json!("Missing")),
+        ("/actions/0/segments/0/cancel", json!([[0.1, 1.1]])),
+        ("/ik/0/bone", json!("Missing")),
+    ] {
+        let mut bad = doc.clone();
+        *bad.pointer_mut(path).unwrap() = invalid;
+        files.insert(GRAPH.into(), serde_json::to_vec(&bad).unwrap());
+        let (registry, _) = scan_workspace(&mut files).unwrap();
+        let err = LazyCooker::new(&mut files, &registry)
+            .cook_uid(graph, WEB)
+            .unwrap_err();
+        assert!(err.to_string().contains(GRAPH), "{path}: {err}");
+    }
+}
+
+#[test]
+fn graph_cache_rebuilds_obsolete_rules_and_same_length_corruption() {
+    let (mut files, graph, _, _) = graph_fixture();
+    let (registry, _) = scan_workspace(&mut files).unwrap();
+    let fresh = LazyCooker::new(&mut files, &registry)
+        .cook_uid(graph, WEB)
+        .unwrap();
+    let cache = cooked_cache_rel_path(WEB, graph);
+    let index = cache_index_rel_path(WEB);
+    let bytes = files[&cache].clone();
+    let mut previous = CacheIndex::parse(&files[&index]).unwrap();
+    let entry = previous.entries.get_mut(&graph).unwrap();
+    let (revision, hash) = entry.rule_hash.split_once(':').unwrap();
+    assert_eq!(revision, format!("animgraph{ANIMATION_GRAPH_PLAN_VERSION}"));
+    entry.rule_hash = format!("animgraph1:{hash}");
+    files.insert(index, previous.to_json_bytes().unwrap());
+    let mut lazy = LazyCooker::new(&mut files, &registry);
+    assert_eq!(
+        lazy.cook_uid(graph, WEB).unwrap().encode().unwrap(),
+        fresh.encode().unwrap()
+    );
+    assert_eq!(lazy.stats.cache_misses, 1);
+
+    files.get_mut(&cache).unwrap()[0] ^= 1;
+    let store = MemoryWorkspaceStore::from_files(files.clone());
+    let mut disk = DiskCooker::new(&store, &registry);
+    assert_eq!(disk.cook_uid_bytes(graph, WEB).unwrap().1, bytes);
+    assert_eq!(disk.stats.cache_misses, 1);
+    assert_eq!(store.read_file(&cache).unwrap(), bytes);
+    let mut lazy = LazyCooker::new(&mut files, &registry);
+    assert_eq!(
+        lazy.cook_uid(graph, WEB).unwrap().encode().unwrap(),
+        fresh.encode().unwrap()
+    );
+    assert_eq!(lazy.stats.cache_misses, 1);
+    assert_eq!(files[&cache], bytes);
 }
 
 #[test]

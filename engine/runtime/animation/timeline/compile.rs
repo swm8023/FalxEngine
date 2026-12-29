@@ -16,8 +16,27 @@ pub struct ActionPlan {
 pub(super) struct Binding {
     pub slot: usize,
     pub clip: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<Segment>,
     pub blocks: Vec<usize>,
     pub sections: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Segment {
+    pub clip: usize,
+    /// Playback seconds from the start of this segment to the end of the action.
+    pub remaining: f64,
+}
+
+impl Binding {
+    pub fn clip_at(&self, index: usize) -> usize {
+        if index == 0 {
+            self.clip
+        } else {
+            self.segments[index - 1].clip
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,6 +118,18 @@ fn track(source: &GraphSource, clip: &Clip) -> Result<Vec<Key>> {
     Ok(keys)
 }
 
+fn validate_windows(windows: &[[f32; 2]], clip: &Clip) -> Result<()> {
+    for &[start, end] in windows {
+        if !(0. <= start && start < end && end <= clip.end - clip.start) {
+            return Err(Error(format!(
+                "invalid cancel window [{start}, {end}) for clip '{}'",
+                clip.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn bind(
     source: &GraphSource,
     action: &Action,
@@ -124,11 +155,7 @@ fn bind(
     {
         return Err(error("fade times must be finite and non-negative"));
     }
-    for &[start, end] in &action.cancel {
-        if !(0. <= start && start < end && end <= duration) {
-            return Err(error(&format!("invalid cancel window [{start}, {end})")));
-        }
-    }
+    validate_windows(&action.cancel, def).map_err(|e| error(&e.0))?;
     let mut blocks = Vec::with_capacity(action.blocks.len());
     for name in &action.blocks {
         let blocked = slot_index(name)?;
@@ -137,7 +164,46 @@ fn bind(
         }
         blocks.push(blocked);
     }
-    names("section", action.sections.iter().map(|s| s.name.as_str())).map_err(|e| error(&e.0))?;
+    // A jump addresses first-clip sections and named segments in the same
+    // namespace. Old single-clip actions reserve no extra names.
+    let targets = action
+        .sections
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain((!action.segments.is_empty()).then_some(action.clip.as_str()))
+        .chain(action.segments.iter().map(|s| s.name.as_str()));
+    names("section or segment", targets).map_err(|e| error(&e.0))?;
+    let mut segments = Vec::with_capacity(action.segments.len());
+    if !action.segments.is_empty() && def.speed == 0. {
+        return Err(error("first segment has zero speed"));
+    }
+    let mut remaining = 0.;
+    for segment in action.segments.iter().rev() {
+        let &index = clips.get(&segment.clip).ok_or_else(|| {
+            error(&format!(
+                "segment '{}' references unknown clip '{}'",
+                segment.name, segment.clip
+            ))
+        })?;
+        let clip = &source.clips[index];
+        if !segment.blend.is_finite() || segment.blend < 0. {
+            return Err(error(&format!(
+                "invalid blend in segment '{}'",
+                segment.name
+            )));
+        }
+        if clip.speed == 0. {
+            return Err(error(&format!("segment '{}' has zero speed", segment.name)));
+        }
+        validate_windows(&segment.cancel, clip)
+            .map_err(|e| error(&format!("segment '{}': {e}", segment.name)))?;
+        remaining += super::duration(clip) / f64::from(clip.speed.abs());
+        segments.push(Segment {
+            clip: index,
+            remaining,
+        });
+    }
+    segments.reverse();
     let mut sections: Vec<_> = (0..action.sections.len()).collect();
     let time = |i: usize| action.sections[i].time;
     sections.sort_unstable_by(|&a, &b| time(a).total_cmp(&time(b)));
@@ -154,6 +220,7 @@ fn bind(
     Ok(Binding {
         slot,
         clip,
+        segments,
         blocks,
         sections,
     })

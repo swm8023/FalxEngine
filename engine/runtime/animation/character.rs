@@ -127,6 +127,7 @@ pub struct AnimationBudget {
     pub hidden_stride: u32,
     pub active: usize,
     pub solved: usize,
+    pub event_solves: usize,
     pub tracks: usize,
     pub bones: usize,
     cursor: usize,
@@ -139,10 +140,20 @@ impl Default for AnimationBudget {
             hidden_stride: 6,
             active: 0,
             solved: 0,
+            event_solves: 0,
             tracks: 0,
             bones: 0,
             cursor: 0,
         }
+    }
+}
+
+impl AnimationBudget {
+    /// Ordinary visual evaluations per display frame. Event poses and explicitly
+    /// critical actors always advance, including frames with a zero quota.
+    pub fn configure(&mut self, quota: Option<usize>, hidden_stride: u32) {
+        self.max_visual_solves = quota.unwrap_or(usize::MAX);
+        self.hidden_stride = hidden_stride.max(1);
     }
 }
 
@@ -175,6 +186,10 @@ pub struct RuntimeAnimator {
     pub error: Option<String>,
     version: u64,
     dependencies: Vec<(AssetUid, ResourceKind, u64)>,
+    // A short, renewable recording lease for the selected Play inspector.
+    // Empty during normal gameplay, discarded on rebind and on timeout.
+    trace_until: u64,
+    trace: Vec<serde_json::Value>,
 }
 
 impl RuntimeAnimator {
@@ -203,8 +218,9 @@ impl RuntimeAnimator {
         Ok(())
     }
 
-    fn snapshot(&self) -> serde_json::Value {
+    fn snapshot(&self, tick: u64, only_tick: bool) -> serde_json::Value {
         let mut v = self.player.snapshot();
+        v["tick"] = tick.into();
         v["version"] = self.version.into();
         v["solved"] = self.solved.into();
         v["error"] = serde_json::json!(self.error);
@@ -214,6 +230,7 @@ impl RuntimeAnimator {
         v["events"] = serde_json::Value::Array(
             self.events
                 .iter()
+                .filter(|e| !only_tick || e.tick == tick)
                 .map(|e| {
                     let mut ev = serde_json::json!(e.event);
                     ev["tick"] = e.tick.into();
@@ -308,6 +325,8 @@ pub(crate) fn bind_characters(
                 error: None,
                 version,
                 dependencies: key.2,
+                trace_until: 0,
+                trace: Vec::new(),
             })
         };
         match make() {
@@ -349,6 +368,7 @@ pub(crate) fn step_characters(
     let count = actors.iter().len();
     budget.active = count;
     budget.solved = 0;
+    budget.event_solves = 0;
     budget.tracks = 0;
     budget.bones = 0;
     let mut remaining = budget.max_visual_solves;
@@ -361,6 +381,11 @@ pub(crate) fn step_characters(
         {
             let actor = &mut *actor;
             actor.error = None;
+            if tick > actor.trace_until && !actor.trace.is_empty() {
+                actor.trace.clear();
+            }
+            let origin = actor.player.event_origin();
+            let before = root.as_ref().map(|root| root.0);
             let intent = match actor.player.advance(AnimationClock::STEP) {
                 Ok(v) => v,
                 Err(e) => {
@@ -427,13 +452,53 @@ pub(crate) fn step_characters(
                 budget.bones += actor.player.globals().len();
                 budget.tracks += actor.player.sampled_tracks();
             }
+            let mut sampled = None;
             for ev in &actor.player.events {
                 let notify = &actor.player.program().source.clips[ev.clip].events[ev.notify];
-                let socket = notify
-                    .socket
-                    .as_deref()
-                    .and_then(|s| actor.player.socket(s))
-                    .map(|m| model * m);
+                let socket = if let (Some(name), Some(origin)) = (&notify.socket, &origin) {
+                    let time = ev.offset.clamp(0., AnimationClock::STEP);
+                    // Several notifies can share one timestamp and one solve. A
+                    // probe never changes live clocks, actions or pending events.
+                    if sampled.as_ref().is_none_or(|(at, _, _)| *at != time) {
+                        let result = actor.player.sample_event(origin, time).and_then(
+                            |(mut pose, delta)| {
+                                let at = match (before, root.as_ref()) {
+                                    (Some(start), Some(end))
+                                        if cfg.root_motion && actor.error.is_none() =>
+                                    {
+                                        physics.0.root_at(
+                                            entity,
+                                            start,
+                                            end.0,
+                                            delta,
+                                            time / AnimationClock::STEP,
+                                        )
+                                    }
+                                    _ => model,
+                                };
+                                if let Some(feet) = feet {
+                                    pose.place_feet(entity, at, physics.0.as_ref(), feet)?;
+                                }
+                                Ok((time, at, pose))
+                            },
+                        );
+                        match result {
+                            Ok(sample) => {
+                                budget.event_solves += 1;
+                                sampled = Some(sample);
+                            }
+                            Err(e) => {
+                                actor.error = Some(e.0);
+                                sampled = None;
+                            }
+                        }
+                    }
+                    sampled
+                        .as_ref()
+                        .and_then(|(_, at, pose)| pose.socket(name).map(|m| *at * m))
+                } else {
+                    None
+                };
                 actor.events.push(AnimationEvent {
                     world: frame.instance,
                     actor: entity,
@@ -442,6 +507,9 @@ pub(crate) fn step_characters(
                     event: ev.clone(),
                     socket,
                 });
+            }
+            if tick <= actor.trace_until {
+                actor.trace.push(actor.snapshot(tick, true));
             }
         }
     }
@@ -479,17 +547,48 @@ pub(crate) fn attach_sockets(
 }
 
 pub fn inspect_world(ecs: &mut EcsWorld) -> serde_json::Value {
+    inspect_actor(ecs, None)
+}
+
+pub fn inspect_actor(ecs: &mut EcsWorld, focus: Option<&str>) -> serde_json::Value {
+    let budget = ecs.get_resource::<AnimationBudget>().map(|b| {
+        serde_json::json!({
+            "max_visual_solves": (b.max_visual_solves != usize::MAX).then_some(b.max_visual_solves),
+            "hidden_stride": b.hidden_stride, "active": b.active, "solved": b.solved,
+            "event_solves": b.event_solves, "bones": b.bones, "tracks": b.tracks,
+        })
+    });
+    let tick = ecs
+        .get_resource::<AnimationClock>()
+        .map_or(0, |clock| clock.tick);
     let mut q = ecs.query::<(
         Entity,
         Option<&Name>,
         &CharacterAnimator,
-        Option<&RuntimeAnimator>,
+        Option<&mut RuntimeAnimator>,
         Option<&AnimationDiagnostic>,
     )>();
-    serde_json::Value::Array(q.iter(ecs).map(|(e,name,cfg,a,error)| serde_json::json!({
-        "entity": e.to_bits().to_string(), "name": name.map_or("", |n| n.0.as_str()),
-        "graph":cfg.graph, "error":error.map(|d|&d.0), "snapshot":a.map(RuntimeAnimator::snapshot)
-    })).collect())
+    let mut result = Vec::new();
+    for (e, name, cfg, actor, error) in q.iter_mut(ecs) {
+        let id = e.to_bits().to_string();
+        let selected = focus.map_or(result.is_empty(), |focus| focus == id);
+        let mut item = serde_json::json!({
+            "entity": id, "name": name.map_or("", |n| n.0.as_str()),
+            "graph":cfg.graph, "error":error.map(|d|&d.0), "snapshot": null
+        });
+        if selected {
+            item["budget"] = budget.clone().unwrap_or_default();
+        }
+        if let Some(mut actor) = actor {
+            actor.trace_until = if selected { tick + 24 } else { 0 };
+            item["history"] = serde_json::Value::Array(std::mem::take(&mut actor.trace));
+            if selected || focus.is_none() {
+                item["snapshot"] = actor.snapshot(tick, false);
+            }
+        }
+        result.push(item);
+    }
+    serde_json::Value::Array(result)
 }
 
 /// Cache the *displayed* mesh's joint mapping, not the requested LOD's mapping.

@@ -40,10 +40,14 @@ fn authored_name(info: &AnimationInfo) -> Option<&str> {
     (!info.unnamed).then_some(info.name.as_str())
 }
 
+fn named_track(info: &AnimationInfo) -> Option<(Option<&str>, &str)> {
+    Some((authored_name(info), info.track_hash.as_deref()?))
+}
+
 /// Match unique keys on both sides, excluding all identities already paired in an earlier pass.
-fn pair_unique<'a>(
-    old_keys: impl Iterator<Item = Option<&'a str>>,
-    new_keys: impl Iterator<Item = Option<&'a str>>,
+fn pair_unique<K: Ord>(
+    old_keys: impl Iterator<Item = Option<K>>,
+    new_keys: impl Iterator<Item = Option<K>>,
     pairs: &mut [Option<usize>],
 ) {
     let used: BTreeSet<_> = pairs.iter().flatten().copied().collect();
@@ -64,7 +68,7 @@ fn pair_unique<'a>(
         }
     }
     for (key, i) in new {
-        if let (Some(i), Some(&Some(j))) = (i, old.get(key)) {
+        if let (Some(i), Some(&Some(j))) = (i, old.get(&key)) {
             pairs[i] = Some(j);
         }
     }
@@ -118,11 +122,16 @@ pub(super) fn reconcile(
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        // Authored names survive edits to the keys. Only a unique content match can
-        // carry an identity across a rename, duplicate names or unnamed clips.
+        // Unique names survive key edits. Resolve collisions within each name
+        // before considering renames: other takes may reuse the same tracks.
         pair_unique(
             old.iter().map(|a| authored_name(a)),
             clips.iter().map(authored_name),
+            &mut pairs,
+        );
+        pair_unique(
+            old.iter().map(|a| named_track(a)),
+            clips.iter().map(named_track),
             &mut pairs,
         );
         pair_unique(

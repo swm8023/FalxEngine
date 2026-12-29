@@ -12,6 +12,8 @@ pub(super) struct Point {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) enum Pose {
+    /// Direct index of the concrete pose. All alias links are folded at Cook.
+    Shared(usize),
     Clip(usize),
     Select {
         parameter: usize,
@@ -78,6 +80,7 @@ impl Pose {
         clips: &Names,
         parameters: &Names,
         origins: &[usize],
+        shared: &Names,
     ) -> Result<Self> {
         let clip = |name: &str| resolve(clips, "clip", name);
         let axis = |name: &str| {
@@ -109,6 +112,7 @@ impl Pose {
             Ok::<_, Error>(points)
         };
         Ok(match pose {
+            SourcePose::Reference { name } => Self::Shared(resolve(shared, "pose", name)?),
             SourcePose::Clip { clip: name } => Self::Clip(clip(name)?),
             SourcePose::Select { parameter, off, on } => {
                 let id = resolve(parameters, "parameter", parameter)?;
@@ -151,12 +155,26 @@ impl Pose {
         })
     }
 
+    pub(super) fn triangles(&self) -> Vec<[Position; 3]> {
+        let Self::Plane {
+            points, triangles, ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        triangles
+            .iter()
+            .map(|face| face.map(|i| points[i].position))
+            .collect()
+    }
+
     pub(super) fn weights(&self, values: &[Value]) -> Weights {
         let axis = |id: usize| match values[id] {
             Value::Float(v) => f64::from(v),
             _ => unreachable!("compiled blend axis"),
         };
         match self {
+            Self::Shared(_) => unreachable!("Program::pose resolves shared poses"),
             Self::Clip(clip) => Weights::single(*clip),
             Self::Select { parameter, off, on } => {
                 Weights::single(if values[*parameter] == Value::Bool(true) {
@@ -211,6 +229,74 @@ fn triangulate(points: &[Point], triangles: &mut Vec<[usize; 3]>, hull: &mut Vec
             chain.push(i);
         }
         hull.extend(chain.windows(2).map(|p| [p[0], p[1]]));
+    }
+    if triangles.len() > 1 {
+        legalize_edges(points, triangles);
+    }
+}
+
+// For counterclockwise abc, a positive determinant puts d inside its
+// circumcircle. Translate by d to avoid subtracting large world coordinates
+// after squaring. Keep the sorted sweep's diagonal on (near-)circular ties.
+fn in_circle(a: Position, b: Position, c: Position, d: Position) -> bool {
+    let [a, b, c] = [a, b, c].map(|[x, y]| [x - d[0], y - d[1]]);
+    let mut det = 0.;
+    let mut scale = 0.;
+    for [[x, y], [u, v], [s, t]] in [[a, b, c], [b, c, a], [c, a, b]] {
+        let length_sq = x * x + y * y;
+        det += length_sq * (u * t - v * s);
+        scale += length_sq * ((u * t).abs() + (v * s).abs());
+    }
+    det > 32. * f64::EPSILON * scale
+}
+
+// The sweep covers the hull but can connect a forward sample to a backward
+// one across the entire domain. Flip interior edges to the local Delaunay
+// triangulation once at compile time. Directed edges locate adjacent faces
+// and their opposite vertices. Hull edges never have an opposite face.
+fn legalize_edges(points: &[Point], triangles: &mut [[usize; 3]]) {
+    type Adjacency = BTreeMap<[usize; 2], (usize, usize)>;
+    fn register(
+        adjacent: &mut Adjacency,
+        pending: &mut Vec<[usize; 2]>,
+        face: usize,
+        [a, b, c]: [usize; 3],
+    ) {
+        for [i, j, opposite] in [[a, b, c], [b, c, a], [c, a, b]] {
+            adjacent.insert([i, j], (opposite, face));
+            if adjacent.contains_key(&[j, i]) {
+                pending.push([i, j]);
+            }
+        }
+    }
+
+    let p = |i: usize| points[i].position;
+    let mut adjacent = Adjacency::new();
+    let mut pending = Vec::new();
+    for (face, &[a, b, c]) in triangles.iter().enumerate() {
+        let ccw = if orient(p(a), p(b), p(c)) > 0. {
+            [a, b, c]
+        } else {
+            [b, a, c]
+        };
+        register(&mut adjacent, &mut pending, face, ccw);
+    }
+    while let Some([a, b]) = pending.pop() {
+        let (Some(&(c, i)), Some(&(d, j))) = (adjacent.get(&[a, b]), adjacent.get(&[b, a])) else {
+            continue; // This pair was already flipped.
+        };
+        if !in_circle(p(a), p(b), p(c), p(d))
+            || orient(p(c), p(d), p(b)) <= 0.
+            || orient(p(d), p(c), p(a)) <= 0.
+        {
+            continue;
+        }
+        adjacent.remove(&[a, b]);
+        adjacent.remove(&[b, a]);
+        triangles[i] = [c, d, b];
+        triangles[j] = [d, c, a];
+        register(&mut adjacent, &mut pending, i, triangles[i]);
+        register(&mut adjacent, &mut pending, j, triangles[j]);
     }
 }
 

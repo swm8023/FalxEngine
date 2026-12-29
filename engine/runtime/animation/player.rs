@@ -19,6 +19,8 @@ pub(crate) struct Bindings {
     tracks: Vec<BoundClip>,
     masks: Vec<Option<Vec<f32>>>,
     sockets: Vec<(usize, Mat4)>,
+    ik: IkTargets,
+    has_socket_events: bool,
 }
 
 struct BoundClip {
@@ -92,7 +94,15 @@ impl Bindings {
                 ))
             })
             .collect::<Result<_>>()?;
+        let ik = super::constraints::bind_ik(&skeleton, &source.ik)?;
+        let has_socket_events = source
+            .clips
+            .iter()
+            .flat_map(|c| &c.events)
+            .any(|e| e.socket.is_some());
         Ok(Self {
+            ik,
+            has_socket_events,
             program,
             skeleton,
             tracks,
@@ -165,7 +175,7 @@ impl Player {
             global: vec![Mat4::IDENTITY; rest.len()],
             scratch: rest.clone(),
             scratch_global: vec![Mat4::IDENTITY; rest.len()],
-            ik: IkTargets::default(),
+            ik: bindings.ik.clone(),
             foot_targets: IkTargets::default(),
             events: Vec::new(),
             motion: Motion::default(),
@@ -222,6 +232,27 @@ impl Player {
         self.timeline.jump(&self.bindings.program, token, section)
     }
 
+    /// Keep clocks only. A second pose is evaluated on demand for a socket event.
+    pub(super) fn event_origin(&self) -> Option<(Machine, Timeline)> {
+        self.bindings
+            .has_socket_events
+            .then(|| (self.machine.clone(), self.timeline.clone()))
+    }
+
+    pub(super) fn sample_event(
+        &self,
+        origin: &(Machine, Timeline),
+        time: f32,
+    ) -> Result<(Self, Motion)> {
+        let mut probe = Self::bound(self.bindings.clone())?;
+        probe.machine.clone_from(&origin.0);
+        probe.timeline.clone_from(&origin.1);
+        probe.ik.clone_from(&self.ik);
+        let motion = probe.advance(time)?;
+        probe.solve()?;
+        Ok((probe, motion))
+    }
+
     /// Return local motion intent. Only the controller may write a scene transform.
     pub fn advance(&mut self, dt: f32) -> Result<Motion> {
         ensure(dt.is_finite() && dt >= 0., "invalid animation step")?;
@@ -229,13 +260,13 @@ impl Player {
         self.samples.clear();
         let p = &self.bindings.program;
         let base = self.machine.step(p, dt, &mut self.samples)?;
-        let travel = self
-            .timeline
+        self.timeline
             .step(p, dt, base, &mut self.samples, &mut self.events)?;
-        self.motion = match travel {
-            Some(t) => self.extract_motion(t)?,
-            None => Motion::default(),
-        };
+        self.motion = Motion::default();
+        for i in 0..self.timeline.motion_spans().len() {
+            let span = self.timeline.motion_spans()[i];
+            self.motion = self.motion.compose(self.extract_motion(span)?);
+        }
         Ok(self.motion)
     }
 
@@ -425,6 +456,25 @@ impl Player {
 
     pub fn snapshot(&self) -> serde_json::Value {
         let p = self.program();
+        // Use the final FK basis, including inherited non-uniform scale and
+        // any subsequent constraints applied to the same limb.
+        let aim_errors: Vec<_> = self
+            .ik
+            .aim
+            .iter()
+            .map(|aim| {
+                let axis = self
+                    .global
+                    .get(aim.bone)?
+                    .transform_vector3(aim.axis)
+                    .try_normalize()?;
+                let target = aim.direction.try_normalize()?;
+                Some(axis.dot(target).clamp(-1., 1.).acos().to_degrees())
+            })
+            .collect();
+        let joints: Vec<_> = self.skeleton().rig.nodes.iter().zip(&self.global).map(|(node, transform)| {
+            json!({ "name": node.name, "parent": node.parent, "position": transform.w_axis.truncate().to_array() })
+        }).collect();
         let sockets = p
             .source
             .sockets
@@ -434,7 +484,8 @@ impl Player {
         json!({
             "uid":p.source.uid, "graph":self.machine.snapshot(p), "actions":self.timeline.snapshot(p),
             "samples":self.samples, "events":self.events, "motion":self.motion, "sockets":sockets,
-            "ik": { "aim": self.ik.aim.len(), "limbs": self.ik.limbs.len() },
+            "joints":joints,
+            "ik": { "aim": self.ik.aim.len(), "limbs": self.ik.limbs.len(), "aim_errors": aim_errors },
         })
     }
 }

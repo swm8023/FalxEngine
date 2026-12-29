@@ -34,6 +34,15 @@ impl Travel {
     }
 }
 
+/// The wall-clock interval within this step. A sequence plays each clip
+/// once even if that asset normally wraps in the base state machine.
+#[derive(Clone, Copy)]
+pub(super) struct Sweep {
+    pub offset: f64,
+    pub seconds: f64,
+    pub looping: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct MarkerHit {
     pub clip: usize,
@@ -78,9 +87,9 @@ impl Signals {
         self.retire(|e| e.token == token);
     }
 
-    pub fn seek(&mut self, token: u64, clip: &Clip, time: f64) {
+    pub fn seek(&mut self, token: u64, clip: &Clip, time: f64, looping: bool) {
         let reverse = clip.speed < 0.;
-        let (cycle, local) = split(clip, time, reverse);
+        let (cycle, local) = split(clip, time, looping, reverse);
         self.retire(|e| {
             if e.token != token {
                 return false;
@@ -118,7 +127,7 @@ impl Signals {
         travel: Travel,
         token: u64,
         changed: bool,
-        dt: f32,
+        sweep: Sweep,
         out: &mut Vec<Event>,
     ) {
         let Travel {
@@ -134,8 +143,8 @@ impl Signals {
         }
         let reverse = to < from || (to == from && def.speed < 0.);
         let length = duration(def);
-        let (first, origin) = split(def, from, reverse);
-        let (last, dest) = split(def, to, reverse);
+        let (first, origin) = split(def, from, sweep.looping, reverse);
+        let (last, dest) = split(def, to, sweep.looping, reverse);
         if changed || entered {
             // Joining midway through a window must produce a matching Begin.
             // A synchronized leader change excludes points at the origin.
@@ -150,7 +159,7 @@ impl Signals {
                             notify,
                             token,
                             cycle: first,
-                            offset: 0.,
+                            offset: sweep.offset as f32,
                             edge: Edge::Begin,
                         },
                         out,
@@ -162,13 +171,6 @@ impl Signals {
         if span == 0. && !entered {
             return;
         }
-        // A non-looping clip can end part way through a fixed step. Its last
-        // key must be timestamped at that instant, not at the end of the step.
-        let seconds = if !def.looping && (to == length || to == 0.) {
-            f64::from(dt).min(span / f64::from(def.speed.abs()))
-        } else {
-            f64::from(dt)
-        };
         let mut cycle = first;
         loop {
             let (mut low, mut high) = (0., length);
@@ -196,11 +198,12 @@ impl Signals {
                     continue;
                 }
                 let distance = ((cycle - first) as f64 * length + time - origin).abs();
-                let offset = if span == 0. {
+                let elapsed = if span == 0. {
                     0.
                 } else {
-                    (distance / span).min(1.) * seconds
-                } as f32;
+                    (distance / span).min(1.) * sweep.seconds
+                };
+                let offset = (sweep.offset + elapsed) as f32;
                 let (notify, edge) = match key.kind {
                     Kind::Marker(marker) => {
                         self.markers.push(MarkerHit {

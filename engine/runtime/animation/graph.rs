@@ -26,12 +26,21 @@ pub struct Program {
     initial: usize,
     states: Vec<StatePlan>,
     marker_origins: Vec<usize>,
+    #[serde(default)]
+    poses: Vec<Pose>,
+    #[serde(default)]
+    group_exits: Vec<Vec<Exit>>,
+    #[serde(default)]
+    global_exits: Vec<Exit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct StatePlan {
     pose: Pose,
     exits: Vec<Exit>,
+    /// Indices into source.groups in root-to-leaf order.
+    #[serde(default)]
+    groups: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,6 +49,31 @@ struct Exit {
     duration: f32,
     phase: f32,
     conditions: Vec<Predicate>,
+    #[serde(default)]
+    interrupt: bool,
+}
+
+impl Program {
+    fn pose(&self, state: usize) -> &Pose {
+        match &self.states[state].pose {
+            Pose::Shared(index) => &self.poses[*index],
+            pose => pose,
+        }
+    }
+
+    // Keep one copy of the predicates for each inherited transition. A held
+    // group or wildcard condition must not keep restarting its destination.
+    fn exits(&self, index: usize) -> impl Iterator<Item = &Exit> {
+        let state = &self.states[index];
+        let inherited = state
+            .groups
+            .iter()
+            .rev()
+            .flat_map(move |&group| &self.group_exits[group])
+            .chain(&self.global_exits)
+            .filter(move |edge| edge.target != index);
+        state.exits.iter().chain(inherited)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,6 +109,8 @@ pub struct Machine {
     values: Vec<Value>,
     current: Cursor,
     fade: Option<Fade>,
+    // Retained only for transitions that may be interrupted.
+    last_blend: Vec<Sample>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +118,8 @@ struct Fade {
     outgoing: Cursor,
     elapsed: f64,
     duration: f64,
+    can_interrupt: bool,
+    frozen: Vec<Sample>,
 }
 
 #[derive(Clone, Debug)]
@@ -97,7 +135,7 @@ struct Cursor {
 
 impl Cursor {
     fn new(program: &Program, values: &[Value], state: usize) -> Self {
-        let leader = program.states[state].pose.weights(values).leader(None);
+        let leader = program.pose(state).weights(values).leader(None);
         let clip = &program.source.clips[leader];
         Self {
             state,
@@ -116,7 +154,7 @@ impl Cursor {
         opacity: f32,
         samples: &mut Vec<Sample>,
     ) -> Travel {
-        let pose = &program.states[self.state].pose;
+        let pose = program.pose(self.state);
         let weights = pose.weights(values);
         let leader = weights.leader(Some(self.leader));
         let clip = &program.source.clips[leader];
@@ -186,6 +224,7 @@ impl Machine {
             current: Cursor::new(program, &values, program.initial),
             values,
             fade: None,
+            last_blend: Vec::new(),
         }
     }
 
@@ -196,12 +235,12 @@ impl Machine {
         Ok(())
     }
 
-    // Declaration order is priority. A fixed tick takes at most one exit,
-    // and an in-flight crossfade finishes before the next exit is considered.
+    // One exit per fixed tick. During a fade only the incoming edge's
+    // interrupt flag can authorize a replacement.
     fn transition(&mut self, program: &Program) {
-        let state = &program.states[self.current.state];
-        let Some(exit) = state.exits.iter().find(|edge| {
-            self.current.progress >= f64::from(edge.phase)
+        let Some(exit) = program.exits(self.current.state).find(|edge| {
+            (self.fade.is_none() || edge.interrupt)
+                && self.current.progress >= f64::from(edge.phase)
                 && edge.conditions.iter().all(|c| c.matches(&self.values))
         }) else {
             return;
@@ -213,12 +252,45 @@ impl Machine {
         }
         let next = Cursor::new(program, &self.values, exit.target);
         let outgoing = std::mem::replace(&mut self.current, next);
-        if exit.duration > 0. {
-            self.fade = Some(Fade {
+        // A cut retires the old fade immediately. An interrupted blend starts
+        // at the previous mixture and sample times, even after input changes.
+        let previous = self.fade.take();
+        self.fade = (exit.duration > 0.).then(|| {
+            let frozen = previous.map_or_else(Vec::new, |old| {
+                std::mem::replace(&mut self.last_blend, old.frozen)
+            });
+            Fade {
                 outgoing,
                 elapsed: 0.,
                 duration: exit.duration.into(),
-            });
+                can_interrupt: program.exits(exit.target).any(|edge| edge.interrupt),
+                frozen,
+            }
+        });
+    }
+
+    fn remember_blend(&mut self, base: &[Sample]) {
+        self.last_blend.clear();
+        let Some(fade) = &self.fade else { return };
+        if !fade.can_interrupt {
+            return;
+        }
+        // A repeated fixed-step interruption often adds the same clip at the
+        // same time. The old prefix is already coalesced, so only the live
+        // contributions need a lookup. Retire negligible old weights.
+        let (old, live) = base.split_at(fade.frozen.len());
+        self.last_blend
+            .extend(old.iter().copied().filter(|s| s.weight > f32::EPSILON));
+        for sample in live {
+            if let Some(existing) = self
+                .last_blend
+                .iter_mut()
+                .find(|s| s.clip == sample.clip && s.time == sample.time)
+            {
+                existing.weight += sample.weight;
+            } else {
+                self.last_blend.push(*sample);
+            }
         }
     }
 
@@ -232,7 +304,7 @@ impl Machine {
     ) -> Result<Option<Travel>> {
         ensure(dt.is_finite() && dt >= 0., "invalid animation step")?;
         let dt = f64::from(dt);
-        if dt > 0. && self.fade.is_none() {
+        if dt > 0. && self.fade.as_ref().is_none_or(|fade| fade.can_interrupt) {
             self.transition(program);
         }
         let start = samples.len();
@@ -243,8 +315,15 @@ impl Machine {
                 self.fade = None;
             } else {
                 alpha = (fade.elapsed / fade.duration) as f32;
-                fade.outgoing
-                    .advance(program, &self.values, dt, 1. - alpha, samples);
+                if fade.frozen.is_empty() {
+                    fade.outgoing
+                        .advance(program, &self.values, dt, 1. - alpha, samples);
+                } else {
+                    samples.extend(fade.frozen.iter().map(|s| Sample {
+                        weight: s.weight * (1. - alpha),
+                        ..*s
+                    }));
+                }
             }
         }
         let travel = self
@@ -252,9 +331,10 @@ impl Machine {
             .advance(program, &self.values, dt, alpha, samples);
         let base = &mut samples[start..];
         let total: f32 = base.iter().map(|s| s.weight).sum();
-        for sample in base {
+        for sample in base.iter_mut() {
             sample.weight /= total;
         }
+        self.remember_blend(base);
         Ok((dt > 0.).then_some(travel))
     }
 
@@ -263,6 +343,12 @@ impl Machine {
         let current = &self.current;
         let clip = &src.clips[current.leader];
         let time = local_time(clip, current.time);
+        let path: Vec<_> = program.states[current.state]
+            .groups
+            .iter()
+            .map(|&index| &src.groups[index].name)
+            .chain(std::iter::once(&src.states[current.state].name))
+            .collect();
         let transition = self.fade.as_ref().map(|fade| {
             json!({
                 "from": src.states[fade.outgoing.state].name,
@@ -291,6 +377,8 @@ impl Machine {
             });
         json!({
             "state": src.states[current.state].name,
+            "path": path,
+            "triangles": program.pose(current.state).triangles(),
             "parameters": parameters,
             "transition": transition,
             "leader": clip.name,

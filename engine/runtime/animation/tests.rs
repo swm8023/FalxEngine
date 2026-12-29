@@ -13,12 +13,12 @@ use glam::{Mat4, Vec3};
 use serde_json::json;
 use std::sync::Arc;
 
-const GRAPH: AssetUid = AssetUid([1; 16]);
-const MESH: AssetUid = AssetUid([2; 16]);
+pub(super) const GRAPH: AssetUid = AssetUid([1; 16]);
+pub(super) const MESH: AssetUid = AssetUid([2; 16]);
 const MOVE: AssetUid = AssetUid([3; 16]);
 const FIRE: AssetUid = AssetUid([4; 16]);
 
-fn source() -> GraphSource {
+pub(super) fn source() -> GraphSource {
     serde_json::from_value(json!({
         "uid": GRAPH, "skeleton": MESH,
         "clips":[
@@ -37,7 +37,7 @@ fn source() -> GraphSource {
     .unwrap()
 }
 
-fn assets() -> AssetStore {
+pub(super) fn assets() -> AssetStore {
     let node = |name: &str, parent| Node {
         name: name.into(),
         parent,
@@ -142,6 +142,139 @@ fn masked_weapon_does_not_override_stride_or_add_root_twice() {
     assert_eq!(b.events.len(), 1);
     a.sample_clip("fire", 0.2).unwrap();
     assert!(a.events.is_empty());
+}
+
+#[test]
+fn socket_events_use_individual_substeps_and_inspector_keeps_each_tick() {
+    let mut ecs = EcsWorld::new();
+    init(&mut ecs);
+    let store = assets();
+    let mut graph = source();
+    let second = &mut graph.clips[1].events[0];
+    second.time = 0.012;
+    let mut first = second.clone();
+    first.time = 0.004;
+    graph.clips[1].events.insert(0, first);
+    store.upsert_cooked_owned(
+        GRAPH,
+        CookedAsset::AnimationGraph(Program::compile(graph).unwrap()),
+    );
+    ecs.insert_resource(store);
+    ecs.insert_resource(CharacterFrame {
+        instance: WorldInstanceId::next(),
+        playing: true,
+    });
+    ecs.insert_resource(SimulationTime(0.));
+    ecs.insert_resource(CharacterPhysics(Arc::new(MovementBounds {
+        min: Vec3::splat(-1.),
+        max: Vec3::splat(0.008),
+    })));
+    let mut cfg = CharacterAnimator::new(GRAPH);
+    cfg.root_motion = true;
+    cfg.critical = true;
+    let entity = ecs.spawn((cfg, LocalTransform(Default::default()))).id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems((bind_characters, step_characters).chain());
+    schedule.run(&mut ecs);
+    let id = entity.to_bits().to_string();
+    let opening = inspect_actor(&mut ecs, Some(&id));
+    assert_eq!(opening[0]["snapshot"]["joints"][1]["parent"], 0);
+    ecs.get_mut::<RuntimeAnimator>(entity)
+        .unwrap()
+        .player
+        .play("fire")
+        .unwrap();
+    ecs.resource_mut::<SimulationTime>().0 = 0.05;
+    schedule.run(&mut ecs);
+    let live = ecs.get::<RuntimeAnimator>(entity).unwrap();
+    // The arm advances at 5 m/s. The actor hits the wall at 8 ms.
+    for (event, x) in live.events.iter().take(2).zip([1.024, 1.068]) {
+        assert!((event.socket.unwrap().w_axis.x - x).abs() < 1e-5);
+    }
+    assert_eq!(live.events.len(), 3);
+    assert!((live.player.socket("muzzle").unwrap().w_axis.x - 1.25).abs() < 1e-5);
+    let result = inspect_actor(&mut ecs, Some(&id));
+    assert_eq!(result[0]["budget"]["event_solves"], 2);
+    assert_eq!(result[0]["budget"]["solved"], 3);
+    assert!(result[0]["budget"]["max_visual_solves"].is_null());
+    let history = result[0]["history"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0]["events"].as_array().unwrap().len(), 2);
+    assert_eq!(history[1]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(history[2]["tick"], 3);
+    assert_ne!(history[0]["joints"][1], history[2]["joints"][1]);
+    assert_eq!(inspect_actor(&mut ecs, Some(&id))[0]["history"], json!([]));
+    for _ in 0..10 {
+        schedule.run(&mut ecs);
+    }
+    assert_eq!(inspect_actor(&mut ecs, Some(&id))[0]["history"], json!([]));
+}
+
+#[test]
+fn authored_aim_is_bound_per_actor_and_reports_final_axis_error() {
+    let store = assets();
+    let mut graph = source();
+    graph.ik.push(IkConstraint::Aim {
+        name: "look".into(),
+        bone: "arm".into(),
+        axis: [0., 0., 1.],
+        direction: [1., 0., 0.],
+        weight: 1.,
+    });
+    let mut a = Player::from_store(Arc::new(Program::compile(graph).unwrap()), &store).unwrap();
+    let mut b = Player::bound(a.bindings.clone()).unwrap();
+    b.ik.aim[0].weight = 0.;
+    a.solve().unwrap();
+    b.solve().unwrap();
+    let error = |p: &Player| p.snapshot()["ik"]["aim_errors"][0].as_f64().unwrap();
+    assert!(error(&a) < 0.05);
+    assert!((error(&b) - 90.).abs() < 0.05);
+}
+
+#[test]
+fn multi_segment_motion_composes_turn_before_next_stride() {
+    let store = assets();
+    let mut graph = source();
+    let mut second = graph.clips[1].clone();
+    second.name = "stride".into();
+    second.motion = vec![
+        MotionKey {
+            time: 0.,
+            translation: [0.; 3],
+            yaw: 0.,
+        },
+        MotionKey {
+            time: 1.,
+            translation: [1., 0., 0.],
+            yaw: 0.,
+        },
+    ];
+    graph.clips[1].motion = vec![
+        MotionKey {
+            time: 0.,
+            translation: [0.; 3],
+            yaw: 0.,
+        },
+        MotionKey {
+            time: 1.,
+            translation: [0.; 3],
+            yaw: std::f32::consts::FRAC_PI_2,
+        },
+    ];
+    graph.clips.push(second);
+    graph.actions[0].segments.push(ActionSegment {
+        name: "step".into(),
+        clip: "stride".into(),
+        blend: 0.1,
+        cancel: vec![],
+    });
+    let mut player =
+        Player::from_store(Arc::new(Program::compile(graph).unwrap()), &store).unwrap();
+    player.play("fire").unwrap();
+    let delta = player.advance(1.5).unwrap();
+    assert!(Vec3::from(delta.translation).distance(Vec3::NEG_Z * 0.5) < 1e-5);
+    assert!((delta.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+    assert_eq!(player.snapshot()["actions"]["active"][0]["segment"], "step");
 }
 
 #[test]

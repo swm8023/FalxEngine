@@ -21,6 +21,23 @@ pub struct CharacterPhysics(pub Arc<dyn CharacterController>);
 
 pub trait CharacterController: Send + Sync + 'static {
     fn move_root(&self, actor: Entity, root: &mut Transform, intent: Motion, dt: f32);
+    /// Pure query for an attachment between committed poses. Override when a
+    /// sweep has intermediate contacts. Never advance controller state here.
+    fn root_at(
+        &self,
+        _actor: Entity,
+        start: Transform,
+        end: Transform,
+        _intent: Motion,
+        fraction: f32,
+    ) -> Mat4 {
+        let rotation = |[x, y, z]: [f32; 3]| Quat::from_euler(EulerRot::XYZEx, x, y, z);
+        Mat4::from_scale_rotation_translation(
+            Vec3::from(start.scale).lerp(end.scale.into(), fraction),
+            rotation(start.rotation).slerp(rotation(end.rotation), fraction),
+            Vec3::from(start.translation).lerp(end.translation.into(), fraction),
+        )
+    }
     fn ground(&self, _actor: Entity, _position: Vec3) -> Option<GroundHit> {
         None
     }
@@ -44,6 +61,20 @@ impl Default for MovementBounds {
 }
 
 impl CharacterController for MovementBounds {
+    fn root_at(
+        &self,
+        actor: Entity,
+        mut start: Transform,
+        _: Transform,
+        intent: Motion,
+        _: f32,
+    ) -> Mat4 {
+        if intent != Motion::default() {
+            self.move_root(actor, &mut start, intent, 0.);
+        }
+        start.matrices().0
+    }
+
     fn move_root(&self, _: Entity, root: &mut Transform, intent: Motion, _: f32) {
         let p = Vec3::from(root.translation) + Vec3::from(root.rotate(intent.translation));
         root.translation = p.max(self.min).min(self.max).to_array();

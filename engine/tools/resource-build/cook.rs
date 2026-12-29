@@ -89,6 +89,16 @@ pub struct CacheIndexEntry {
     pub byte_len: u64,
 }
 
+impl CacheIndexEntry {
+    fn matches_payload(&self, bytes: &[u8]) -> bool {
+        // The byte-serving path can forward a graph directly into a package.
+        // Catch same-size damage there, before any runtime plan verification.
+        bytes.len() as u64 == self.byte_len
+            && (self.kind != ResourceKind::AnimationGraph
+                || hex_encode(&sha256(bytes)) == self.content_hash)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CacheIndex {
     #[serde(default = "default_cache_index_version")]
@@ -522,7 +532,7 @@ impl<'a> DiskCooker<'a> {
         if let Some(entry) = hit_entry
             && self.store.file_len(&cache_path).ok() == Some(entry.byte_len)
             && let Ok(bytes) = self.store.read_file(&cache_path)
-            && bytes.len() as u64 == entry.byte_len
+            && entry.matches_payload(&bytes)
         {
             self.stats.cache_hits += 1;
             return Ok((record.kind, bytes, entry.content_hash));
@@ -786,7 +796,7 @@ impl<'a> LazyCooker<'a> {
             && entry.rule_hash == rule_hash
             && entry.cooker_version == COOKER_VERSION
             && let Some(cached_bytes) = self.files.get(&cache_key)
-            && cached_bytes.len() as u64 == entry.byte_len
+            && entry.matches_payload(cached_bytes)
         {
             self.stats.cache_hits += 1;
             return CookedAsset::decode(record.kind, cached_bytes);

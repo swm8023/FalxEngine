@@ -6,7 +6,7 @@ use crate::{
 use falx_runtime::{
     animation::{GraphSource, Player, Program},
     fileloader::{
-        cooked::CookedAsset,
+        cooked::{ANIMATION_GRAPH_PLAN_VERSION, CookedAsset},
         uid::{AssetUid, ResourceKind},
     },
     foundation::{
@@ -129,7 +129,10 @@ pub(crate) fn rule_hash(
             hash.update(meta_hash(path)?.as_bytes());
         }
     }
-    Ok(format!("animgraph1:{}", hex_encode(&hash.finalize()[..16])))
+    Ok(format!(
+        "animgraph{ANIMATION_GRAPH_PLAN_VERSION}:{}",
+        hex_encode(&hash.finalize()[..16])
+    ))
 }
 
 pub(crate) fn cook(
@@ -168,8 +171,8 @@ pub(crate) fn cook(
         }
         clips.push(Arc::clone(&loaded[&uid]));
     }
-    // Validate ranges, tracks, masks, motion bones and sockets with the runtime's
-    // exact binding rules before publishing a cache entry or packaging the plan.
+    // Use playback's own clip, mask, socket and IK binding checks before
+    // publishing a cache entry or packaging the plan.
     let player = Player::new(Arc::clone(&program), &binding.rig, clips)
         .map_err(|e| Error(format!("{path}: {e}")))?;
     // The player binds only the masks selected by slots. Also validate unassigned

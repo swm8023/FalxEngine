@@ -2,6 +2,9 @@ use super::*;
 use crate::fileloader::uid::AssetUid;
 use serde_json::json;
 
+mod directions;
+mod hierarchy;
+
 fn locomotion() -> GraphSource {
     let asset = AssetUid([2; 16]);
     serde_json::from_value(json!({
@@ -115,6 +118,8 @@ fn cooked_plan_roundtrips_and_instances_keep_independent_typed_parameters() {
     assert_eq!(samples.len(), 3);
     assert_eq!(samples[2].weight, 1.);
     assert_eq!(b.snapshot(&p)["state"], "Idle");
+    assert_eq!(b.snapshot(&p)["path"], json!(["Idle"]));
+    assert_eq!(b.snapshot(&p)["triangles"], json!([]));
     assert_eq!(b.snapshot(&p)["parameters"]["speed"]["float"], 0.);
 }
 

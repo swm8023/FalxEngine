@@ -48,10 +48,7 @@ impl Skeleton {
             )?;
         }
         for limb in &ik.limbs {
-            ensure(
-                self.descends(limb.mid, limb.root) && self.descends(limb.tip, limb.mid),
-                "invalid IK chain",
-            )?;
+            ensure(self.valid_limb_chain(limb), "invalid IK chain")?;
             ensure(
                 limb.weight.is_finite()
                     && limb.target.is_finite()
@@ -86,6 +83,11 @@ impl Skeleton {
             }
         }
         Ok(())
+    }
+
+    // Allow twist and other helper nodes between the three controlled joints.
+    pub(in crate::animation) fn valid_limb_chain(&self, limb: &Limb) -> bool {
+        self.descends(limb.mid, limb.root) && self.descends(limb.tip, limb.mid)
     }
 
     fn descends(&self, child: usize, ancestor: usize) -> bool {
