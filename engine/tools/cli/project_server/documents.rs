@@ -448,6 +448,14 @@ impl ProjectServer {
                     ResourceKind::UiLayout => {
                         refs.extend(UiLayoutToml::parse(path, &bytes)?.referenced_uids())
                     }
+                    ResourceKind::AnimationGraph => {
+                        let graph = animation_graph::parse_source(path, &bytes)?;
+                        if graph.uid != rec.uid {
+                            return Err(format!("{path}: animation graph UID mismatch").into());
+                        }
+                        refs.insert(graph.skeleton);
+                        refs.extend(graph.clips.iter().map(|clip| clip.asset));
+                    }
                     ResourceKind::Material => {
                         let mut material = material_refs(path, &bytes, &mut refs)?;
                         while let Some(parent) = material.and_then(|id| state.registry.get(id)) {

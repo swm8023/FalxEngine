@@ -224,14 +224,26 @@ impl EditorStream {
             self.cancel(None);
         }
         for &uid in changed {
+            let kind = resource_kind(uid);
             let used = !matches!(self.stream.state(uid), AssetLoadState::Missing)
-                || self.previews.keys().any(|(id, _)| *id == uid);
+                || self.previews.keys().any(|(id, _)| *id == uid)
+                || kind.is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        ResourceKind::AnimationGraph | ResourceKind::AnimationClip
+                    ) && rt::with(|s| s.app.assets.is_resident(kind, uid))
+                });
             self.cancel(Some(uid));
             if !used {
                 continue;
             }
-            if let Some(kind @ (ResourceKind::Texture | ResourceKind::Mesh | ResourceKind::Ibl)) =
-                resource_kind(uid)
+            if let Some(
+                kind @ (ResourceKind::Texture
+                | ResourceKind::Mesh
+                | ResourceKind::Ibl
+                | ResourceKind::AnimationClip
+                | ResourceKind::AnimationGraph),
+            ) = kind
             {
                 self.stream.enqueue(uid, Some(kind));
             }

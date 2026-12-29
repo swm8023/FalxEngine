@@ -1,29 +1,14 @@
 //! Playback is a preview-world operation. No scene or authoring state is mutated.
 use super::*;
+use crate::service::animation_graph::{self, RigPreview as Preview};
 use falx_runtime::{
     application::{Application, WorldCommand},
-    ecs::{EcsWorld, EcsWorldExt, Entity, Resource},
+    ecs::{EcsWorld, Entity},
     fileloader::cooked::AnimationClipAsset,
-    foundation::math::Mat4,
-    render::skinning::SkinPose,
-    rig::Rig,
-    scene::{LocalTransform, Visibility},
 };
 use serde_json::json;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
-
-#[derive(Resource)]
-struct Preview {
-    rig: Rig,
-    parts: Vec<usize>,
-    root: Option<usize>,
-    follow: Vec3,
-    clip: Option<AssetUid>,
-    origin: Vec3,
-    path: Vec<Vec3>,
-    scale: f32,
-}
 
 struct ResetRigPreview;
 
@@ -45,6 +30,14 @@ fn send(data: Result<serde_json::Value>) -> i32 {
     runtime::result(data.and_then(|v| {
         runtime::output(serde_json::to_vec(&v).map_err(|e| Error(e.to_string()))?);
         Ok(())
+    }))
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn editor_animation_graph() -> i32 {
+    let input = runtime::take_input();
+    send(EDITOR.with(|editor| {
+        runtime::with(|s| animation_graph::execute(&editor.borrow().project, &mut s.app, &input))
     }))
 }
 
@@ -207,6 +200,7 @@ impl WorldCommand for PrepareRigPreview {
             center: (min + max) * 0.5 - Vec3::Y * radius * 0.13,
             response: result,
             preview: Preview {
+                skeleton: first,
                 rig,
                 parts,
                 root,
@@ -388,48 +382,9 @@ impl Preview {
             ensure(camera.valid(), "invalid camera")?;
             self.follow = follow;
         }
-        for &i in &self.parts {
-            let e = *entities
-                .get(&(PREVIEW_SUBJECT + i as u32))
-                .ok_or_else(|| Error("缺少子网格".into()))?;
-            let visible = !req.hidden.contains(&i);
-            if ecs.get::<Visibility>(e).is_none_or(|v| v.0 != visible) {
-                ecs.try_insert_component(e, Visibility(visible))?;
-            }
-            if !visible {
-                continue;
-            }
-            let mut model = Mat4::from_translation(shift);
-            if let Some(skin) = self.rig.nodes[i].skin {
-                let palette = SkinPose(pose.palette(&self.rig.skins[skin]).into());
-                if ecs.get::<SkinPose>(e) != Some(&palette) {
-                    ecs.try_insert_component(e, palette)?;
-                }
-            } else {
-                model *= pose.global[i];
-            }
-            if ecs.get::<LocalTransform>(e).is_some() {
-                ecs.try_remove_component::<LocalTransform>(e);
-            }
-            if ecs
-                .get::<WorldTransform>(e)
-                .is_some_and(|t| t.model == model)
-            {
-                continue;
-            }
-            let normal_to_world = if model.determinant().abs() > 1e-15 {
-                model.inverse().transpose()
-            } else {
-                Mat4::IDENTITY
-            };
-            ecs.try_insert_component(
-                e,
-                WorldTransform {
-                    model,
-                    normal_to_world,
-                },
-            )?;
-        }
+        self.present(ecs, entities, &req.hidden, shift, &pose.global, |skin| {
+            Ok(pose.palette(&self.rig.skins[skin]))
+        })?;
         let proj = camera.projection(aspect);
         let point = |p: Vec3| {
             let p = proj.project(p);
@@ -481,9 +436,59 @@ impl Preview {
 mod tests {
     use super::*;
     use falx_runtime::{
-        rig::{Binding, Node},
-        scene::assets::fallback_cube_mesh,
+        rig::{Binding, Node, Rig},
+        scene::{Visibility, assets::fallback_cube_mesh},
     };
+
+    #[test]
+    fn graph_and_clip_refresh_replace_only_the_in_flight_revision() {
+        use crate::asset_stream::EditorStream;
+        use falx_build::registry::{AssetRecord, source_to_package_path};
+
+        let mut stream = EditorStream::new("pc", 4);
+        let mut registry = AssetRegistry::default();
+        for (kind, suffix, name) in [
+            (ResourceKind::AnimationGraph, ".animgraph.json", "actor"),
+            (ResourceKind::AnimationClip, ".anim.toml", "walk"),
+        ] {
+            let uid = AssetUid::deterministic("revision", name);
+            let path = format!("assets/{name}{suffix}");
+            registry
+                .insert(AssetRecord {
+                    uid,
+                    kind,
+                    package_path: source_to_package_path(&path, suffix).unwrap(),
+                    source_file: path,
+                    is_builtin: false,
+                    sub_name: None,
+                    sub_index: None,
+                    meta_file: None,
+                    source_hash: "updated".into(),
+                })
+                .unwrap();
+            assert!(stream.enqueue_uid(uid, Some(kind)));
+        }
+        let ids: Vec<_> = registry.records.keys().copied().collect();
+        let previous = stream.take_reads();
+        assert_eq!(previous.len(), 2);
+        let input = serde_json::to_vec(&json!({
+            "partial": true, "registry": registry, "invalidated_uids": ids
+        }))
+        .unwrap();
+        runtime::with(|s| {
+            s.input_len = input.len();
+            s.input = input;
+        });
+        assert_eq!(editor_sync_backend(), 0);
+        stream.sync(false, &ids).unwrap();
+        let next = stream.take_reads();
+        assert_eq!(next.len(), 2);
+        for (ticket, key) in previous {
+            assert!(next.iter().any(|(t, k)| *t != ticket && *k == key));
+            stream.finish(key, ticket, Err("stale".into()));
+        }
+        assert!(stream.warning.is_none());
+    }
 
     #[test]
     fn rig_commands_own_only_the_current_preview_world() {

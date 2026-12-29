@@ -245,6 +245,7 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
         ))?),
         "editor_rig_open" => json!(status(e::animation_preview::editor_rig_open())?),
         "editor_rig_sample" => json!(status(e::animation_preview::editor_rig_sample())?),
+        "editor_animation_graph" => json!(status(e::animation_preview::editor_animation_graph())?),
         "engine_orbit" => json!(status(rt::result(rt::orbit(
             arg(a, 0)?,
             arg(a, 1)?,
@@ -283,6 +284,24 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
 fn rejects_unknown_commands_and_bad_arguments() {
     assert!(dispatch("exec", &[], vec![]).is_err());
     assert!(dispatch("editor_pick", &[json!("invalid")], vec![]).is_err());
+}
+
+#[test]
+fn animation_graph_uses_the_shared_input_output_and_error_protocol() {
+    let input = br#"{"op":"inspect"}"#.to_vec();
+    assert_eq!(
+        dispatch("editor_animation_graph", &[], input).unwrap(),
+        json!(0)
+    );
+    let output = rt::with(|s| serde_json::from_slice::<Value>(&s.output).unwrap());
+    assert_eq!(output, json!([]));
+    let error = dispatch(
+        "editor_animation_graph",
+        &[],
+        br#"{"op":"unknown"}"#.to_vec(),
+    )
+    .unwrap_err();
+    assert!(!error.is_empty() && !error.contains("unknown editor command"));
 }
 
 #[test]

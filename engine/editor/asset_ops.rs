@@ -259,6 +259,11 @@ pub fn move_or_rename_asset(
     )?;
     validate_path(new_rel_path)?;
     ensure(
+        (rec.kind == ResourceKind::AnimationGraph)
+            == crate::service::animation_graph::is_graph_path(new_rel_path),
+        "动画图必须保留 .animgraph.json 扩展名",
+    )?;
+    ensure(
         !project.files.contains_key(new_rel_path),
         "destination file already exists",
     )?;
@@ -1324,6 +1329,11 @@ fn can_cook_locally(project: &DirectoryProject, rec: &AssetRecord) -> bool {
     if rec.is_builtin {
         return true;
     }
+    // A graph document includes the dependency IDs, but the authoritative
+    // geometry and motion sources needed to verify bindings stay on the server.
+    if rec.kind == ResourceKind::AnimationGraph && project.is_partial() {
+        return false;
+    }
     if !project.files.contains_key(&rec.source_file) {
         return false;
     }
@@ -1373,6 +1383,11 @@ fn cook_streaming_queue(
                     ResourceKind::Material => {
                         if let Some((_, mat)) = store.get_material_by_uid(uid) {
                             queue.extend(mat.dependencies());
+                        }
+                    }
+                    ResourceKind::AnimationGraph => {
+                        if let Some((_, program)) = store.get_animation_graph_by_uid(uid) {
+                            queue.extend(program.assets().map(|(id, _)| id));
                         }
                     }
                     _ => {}
@@ -1533,6 +1548,7 @@ pub fn cook_requested_document(
             ResourceKind::Scene
                 | ResourceKind::UiLayout
                 | ResourceKind::Material
+                | ResourceKind::AnimationGraph
                 | ResourceKind::Behavior
         ) || !can_cook_locally(project, rec)
         {

@@ -1,3 +1,4 @@
+pub mod animation_graph;
 pub mod editor_changes;
 pub mod map_session;
 mod scene_change;

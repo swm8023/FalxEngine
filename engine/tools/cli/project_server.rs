@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod animation_graph_tests;
 mod compression;
 mod documents;
 mod map_cache;
@@ -20,7 +22,7 @@ use falx_build::{
     },
     store::{DiskWorkspaceStore, WorkspaceStore},
 };
-use falx_editor::asset_ops::model_inspection;
+use falx_editor::{asset_ops::model_inspection, service::animation_graph};
 use falx_runtime::{
     fileloader::{
         cooked::CookedAsset,
@@ -1128,11 +1130,29 @@ impl ProjectServer {
             }
         }
         // Validate authoring formats before replacing any source file.
+        let mut graph_writes = Vec::new();
         for (path, text) in &req.writes {
             let result = if path.ends_with(".mesh.toml") {
                 falx_build::mesh_source::parse_model(path, text.as_bytes()).map(|_| ())
             } else if path.ends_with(".scene.toml") {
                 falx_build::project::SceneToml::parse(path, text.as_bytes()).map(|_| ())
+            } else if animation_graph::is_graph_path(path) {
+                let state = self.state.read().unwrap();
+                let graph = animation_graph::parse_source(path, text.as_bytes())
+                    .and_then(|source| animation_graph::prepare(&state.registry, source, false));
+                let (target, program) = match graph {
+                    Ok(graph) => graph,
+                    Err(e) => return HttpResponse::text(400, e.0),
+                };
+                let uid = program.source.uid;
+                if target != *path
+                    || req.deletes.contains(path)
+                    || (self.store.exists(path) && state.registry.get(uid).is_none())
+                {
+                    return HttpResponse::text(400, "动画图路径与 UID 不匹配");
+                }
+                graph_writes.push((uid, path));
+                continue;
             } else {
                 continue;
             };
@@ -1208,13 +1228,22 @@ impl ProjectServer {
         let update = (|| -> Result<_> {
             // A failed import, model validation, or rescan must leave the
             // authoring sources on the same revision as the live registry.
-            for path in req.writes.keys().chain(&req.deletes) {
+            // The uncached graph cooker uses the disk index written by
+            // load_state. Roll that index back with the sources on bind errors.
+            let graph_index = (!graph_writes.is_empty()).then_some(".falx/registry.json");
+            for path in req
+                .writes
+                .keys()
+                .chain(&req.deletes)
+                .map(String::as_str)
+                .chain(graph_index)
+            {
                 let previous = self
                     .store
                     .exists(path)
                     .then(|| self.store.read_file(path))
                     .transpose()?;
-                restore.insert(path.clone(), previous);
+                restore.insert(path.to_owned(), previous);
             }
             for (path, text) in &req.writes {
                 self.store.write_file_atomic(path, text.as_bytes())?;
@@ -1225,6 +1254,19 @@ impl ProjectServer {
                 }
             }
             let mut next = Self::load_state(&self.store, true)?;
+            for &(uid, path) in &graph_writes {
+                let record = next
+                    .registry
+                    .get(uid)
+                    .filter(|r| r.kind == ResourceKind::AnimationGraph && r.source_file == *path)
+                    .ok_or_else(|| format!("动画图未注册 · {path}"))?;
+                // Validate the new revision before publishing it. In particular,
+                // a graph and a dependency can be edited in the same batch.
+                cook_record_uncached(&self.store, record, CookPlatform::Pc)?;
+                if !invalidated_uids.contains(&uid) {
+                    invalidated_uids.push(uid);
+                }
+            }
             for source in model_sources {
                 let previous = restore
                     .get(&format!("{source}.meta"))
@@ -1277,6 +1319,7 @@ impl ProjectServer {
             }
             if restore
                 .keys()
+                .filter(|path| !path.starts_with(".falx/"))
                 .any(|p| !req.writes.contains_key(p) && !req.deletes.contains(p))
             {
                 next.revision = Self::revision(
@@ -1544,6 +1587,11 @@ impl ProjectServer {
                 _ => return HttpResponse::text(404, "movable asset not found"),
             }
         };
+        if (record.kind == ResourceKind::AnimationGraph)
+            != animation_graph::is_graph_path(&req.new_path)
+        {
+            return HttpResponse::text(400, "动画图必须保留 .animgraph.json 扩展名");
+        }
         let mut rescanned = None;
         if record.source_file != req.new_path && record.kind == ResourceKind::Ibl {
             match self.edit_environment(&record, Some(&req.new_path)) {
@@ -2637,6 +2685,7 @@ fn is_lightweight_authoring_file(rel: &str) -> bool {
     lower.ends_with(".toml")
         || lower.ends_with(".meta")
         || lower.ends_with(".wesl")
+        || animation_graph::is_graph_path(rel)
         || (lower.starts_with("gameplay/") && lower.ends_with(".rs"))
 }
 

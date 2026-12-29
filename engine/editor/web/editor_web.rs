@@ -1,4 +1,8 @@
-use crate::{Editor, asset_ops, project::DirectoryProject};
+use crate::{
+    Editor, asset_ops,
+    project::DirectoryProject,
+    service::animation_graph::{PREVIEW_SUBJECT, WORLD_MODEL_PREVIEW},
+};
 use falx_build::{
     material_v2::MaterialTomlV2,
     meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta},
@@ -43,9 +47,7 @@ type TextureError = Box<dyn std::error::Error>;
 
 const WORLD_UI_PREVIEW: WorldId = WorldId(5);
 const WORLD_MAIN: WorldId = WorldId(1);
-const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
 const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
-const PREVIEW_SUBJECT: u32 = 5;
 
 thread_local! {
     static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
@@ -1667,6 +1669,28 @@ fn prepare_model_write(
     }
 }
 
+fn preview_model(
+    project: &DirectoryProject,
+    uid: AssetUid,
+) -> Result<Option<falx_runtime::scene::components::MeshDefinition>> {
+    if let Some(model) = project.model(uid)? {
+        return Ok(Some(model));
+    }
+    // A graph can use a geometry subasset without a model document.
+    // Only use the already loaded rig mesh in this preview.
+    if !project
+        .registry
+        .get(uid)
+        .is_some_and(|r| r.kind == ResourceKind::Mesh && r.sub_name.is_some())
+    {
+        return Ok(None);
+    }
+    let mesh = runtime::with(|s| s.app.assets.get_mesh_by_uid(uid));
+    mesh.filter(|(_, mesh)| mesh.binding.is_some())
+        .map(|(_, mesh)| falx_build::mesh_source::geometry_model(uid, &mesh.geometry_info()))
+        .transpose()
+}
+
 /// Switches the shared WebGPU viewport to Main Scene (`kind = "scene"`), Model Preview (`"model"`),
 /// or Material Preview (`"material"`), queueing any un-resident external cooked assets for streaming.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -1765,7 +1789,7 @@ pub fn editor_activate_preview(
                 EDITOR.with(|e| {
                     let editor = e.borrow();
                     falx_build::mesh_source::project_scene(&mut preview, |uid| {
-                        editor.project.model(uid)
+                        preview_model(&editor.project, uid)
                     })
                 })?;
                 runtime::preview_scene(WORLD_MODEL_PREVIEW, &preview, &batch)?;
