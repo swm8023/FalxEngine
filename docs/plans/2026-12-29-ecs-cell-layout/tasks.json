@@ -180,7 +180,9 @@
         "T03"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "61afe97f49fe78ba6a4e97383b42216cec763942",
+      "verification": "78 项 Python 用例和 13 项无界面 Play 用例通过。父会话在 8 工程 14 份真实场景副本上复核 4355 个实体，迁移 640 个光照贴图配置、5 个平面反射。第二次写入 0 份，原工程字节不变。",
       "sessionId": "01a2c28d-087b-7043-a51c-4de898ed4f02",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t06",
