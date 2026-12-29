@@ -1,0 +1,254 @@
+use super::compile::{Names, resolve};
+use super::*;
+use arrayvec::ArrayVec;
+
+type Position = [f64; 2];
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Point {
+    clip: usize,
+    position: Position,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) enum Pose {
+    Clip(usize),
+    Select {
+        parameter: usize,
+        off: usize,
+        on: usize,
+    },
+    Line {
+        x: usize,
+        points: Vec<Point>,
+    },
+    Plane {
+        x: usize,
+        y: usize,
+        points: Vec<Point>,
+        triangles: Vec<[usize; 3]>,
+        hull: Vec<[usize; 2]>,
+    },
+}
+
+// A triangle needs at most three source samples. Merge repeated clips before
+// selecting the event owner, even when two vertices refer to the same clip.
+#[derive(Default)]
+pub(super) struct Weights(pub(super) ArrayVec<(usize, f64), 3>);
+
+impl Weights {
+    fn add(&mut self, clip: usize, weight: f64) {
+        if weight > 0. {
+            if let Some((_, w)) = self.0.iter_mut().find(|(i, _)| *i == clip) {
+                *w += weight;
+            } else {
+                self.0.push((clip, weight));
+            }
+        }
+    }
+
+    fn single(clip: usize) -> Self {
+        let mut weights = Self::default();
+        weights.add(clip, 1.);
+        weights
+    }
+
+    fn between(a: Point, b: Point, t: f64) -> Self {
+        let mut weights = Self::default();
+        weights.add(a.clip, 1. - t);
+        weights.add(b.clip, t);
+        weights
+    }
+
+    pub(super) fn leader(&self, previous: Option<usize>) -> usize {
+        let mut best = self.0[0];
+        for &(clip, weight) in &self.0[1..] {
+            if weight > best.1 || (weight == best.1 && Some(clip) == previous) {
+                best = (clip, weight);
+            }
+        }
+        best.0
+    }
+}
+
+impl Pose {
+    pub(super) fn compile(
+        pose: &SourcePose,
+        source: &GraphSource,
+        clips: &Names,
+        parameters: &Names,
+        origins: &[usize],
+    ) -> Result<Self> {
+        let clip = |name: &str| resolve(clips, "clip", name);
+        let axis = |name: &str| {
+            let id = resolve(parameters, "parameter", name)?;
+            if !matches!(source.parameters[id].default, Value::Float(_)) {
+                return Err(Error(format!("blend axis '{name}' must be a float")));
+            }
+            Ok(id)
+        };
+        let points = |samples: &[BlendPoint], plane: bool| {
+            let mut points = Vec::with_capacity(samples.len());
+            for sample in samples {
+                ensure(
+                    sample.x.is_finite() && sample.y.is_finite(),
+                    "invalid blend position",
+                )?;
+                points.push(Point {
+                    clip: clip(&sample.clip)?,
+                    position: [sample.x.into(), if plane { sample.y.into() } else { 0. }],
+                });
+            }
+            // Inputs are finite. Ordinary comparison makes -0 and +0 equal.
+            points.sort_unstable_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+            ensure(
+                !points.windows(2).any(|p| p[0].position == p[1].position),
+                "duplicate blend position",
+            )?;
+            sync::check_group(&source.clips, origins, points.iter().map(|p| p.clip))?;
+            Ok::<_, Error>(points)
+        };
+        Ok(match pose {
+            SourcePose::Clip { clip: name } => Self::Clip(clip(name)?),
+            SourcePose::Select { parameter, off, on } => {
+                let id = resolve(parameters, "parameter", parameter)?;
+                if !matches!(source.parameters[id].default, Value::Bool(_)) {
+                    return Err(Error(format!(
+                        "select parameter '{parameter}' must be a bool"
+                    )));
+                }
+                Self::Select {
+                    parameter: id,
+                    off: clip(off)?,
+                    on: clip(on)?,
+                }
+            }
+            SourcePose::Blend1d { x, samples } => {
+                ensure(samples.len() >= 2, "1D blend needs at least two points")?;
+                Self::Line {
+                    x: axis(x)?,
+                    points: points(samples, false)?,
+                }
+            }
+            SourcePose::Blend2d { x, y, samples } => {
+                ensure(x != y, "2D blend needs two different parameters")?;
+                let points = points(samples, true)?;
+                let mut triangles = vec![];
+                let mut hull = vec![];
+                triangulate(&points, &mut triangles, &mut hull);
+                ensure(
+                    !triangles.is_empty(),
+                    "2D blend needs three non-collinear points",
+                )?;
+                Self::Plane {
+                    x: axis(x)?,
+                    y: axis(y)?,
+                    points,
+                    triangles,
+                    hull,
+                }
+            }
+        })
+    }
+
+    pub(super) fn weights(&self, values: &[Value]) -> Weights {
+        let axis = |id: usize| match values[id] {
+            Value::Float(v) => f64::from(v),
+            _ => unreachable!("compiled blend axis"),
+        };
+        match self {
+            Self::Clip(clip) => Weights::single(*clip),
+            Self::Select { parameter, off, on } => {
+                Weights::single(if values[*parameter] == Value::Bool(true) {
+                    *on
+                } else {
+                    *off
+                })
+            }
+            Self::Line { x, points } => {
+                let x = axis(*x);
+                let next = points.partition_point(|p| p.position[0] <= x);
+                if next == 0 {
+                    return Weights::single(points[0].clip);
+                }
+                let a = points[next - 1];
+                let Some(&b) = points.get(next) else {
+                    return Weights::single(a.clip);
+                };
+                Weights::between(a, b, (x - a.position[0]) / (b.position[0] - a.position[0]))
+            }
+            Self::Plane {
+                x,
+                y,
+                points,
+                triangles,
+                hull,
+            } => plane_weights([axis(*x), axis(*y)], points, triangles, hull),
+        }
+    }
+}
+
+fn orient(a: Position, b: Position, c: Position) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+// Sweep points in lexicographic order. Every edge removed from the upper
+// or lower convex chain bounds one new triangle. Keep collinear vertices on
+// the chains so they remain distinct samples when interpolating at the edge.
+fn triangulate(points: &[Point], triangles: &mut Vec<[usize; 3]>, hull: &mut Vec<[usize; 2]>) {
+    for winding in [1., -1.] {
+        let mut chain: Vec<usize> = Vec::new();
+        for (i, point) in points.iter().enumerate() {
+            while chain.len() >= 2 {
+                let a = chain[chain.len() - 2];
+                let b = chain[chain.len() - 1];
+                if winding * orient(points[a].position, points[b].position, point.position) >= 0. {
+                    break;
+                }
+                triangles.push([a, b, i]);
+                chain.pop();
+            }
+            chain.push(i);
+        }
+        hull.extend(chain.windows(2).map(|p| [p[0], p[1]]));
+    }
+}
+
+fn plane_weights(
+    p: Position,
+    points: &[Point],
+    triangles: &[[usize; 3]],
+    hull: &[[usize; 2]],
+) -> Weights {
+    for &[i, j, k] in triangles {
+        let [a, b, c] = [points[i].position, points[j].position, points[k].position];
+        let area = orient(a, b, c);
+        let u = orient(b, c, p) / area;
+        let v = orient(c, a, p) / area;
+        let w = orient(a, b, p) / area;
+        if u >= 0. && v >= 0. && w >= 0. {
+            let mut weights = Weights::default();
+            weights.add(points[i].clip, u);
+            weights.add(points[j].clip, v);
+            weights.add(points[k].clip, w);
+            return weights;
+        }
+    }
+
+    // Outside the convex hull, project onto the nearest boundary segment.
+    let mut nearest = f64::INFINITY;
+    let mut weights = Weights::default();
+    for &[i, j] in hull {
+        let a = points[i].position;
+        let b = points[j].position;
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let (x, y) = (p[0] - a[0], p[1] - a[1]);
+        let t = ((x * dx + y * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+        let distance = (x - t * dx).powi(2) + (y - t * dy).powi(2);
+        if distance < nearest {
+            nearest = distance;
+            weights = Weights::between(points[i], points[j], t);
+        }
+    }
+    weights
+}
