@@ -62,14 +62,6 @@ export interface MeshRendererData {
   cast_shadow: boolean;
   receive_shadow: boolean;
   render_layer_mask?: number;
-  reflection_plane?: [number, number, number, number];
-  lightmap?: {
-    texture: string;
-    uv_transform: [number, number, number, number];
-    scale: number;
-    dual_state?: boolean;
-    baked_model?: number[];
-  };
 }
 
 export interface LightData {

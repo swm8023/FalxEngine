@@ -271,8 +271,6 @@ mod tests {
             material_overrides: vec![],
             cast_shadow: true,
             receive_shadow: true,
-            lightmap: None,
-            reflection_plane: None,
             render_layer_mask: 1,
         }
     }

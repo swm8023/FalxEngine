@@ -374,8 +374,6 @@ mod tests {
                         mesh: hero_body_uid,
                         cast_shadow: true,
                         receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
                         render_layer_mask: 1,
                     }),
                     light: None,

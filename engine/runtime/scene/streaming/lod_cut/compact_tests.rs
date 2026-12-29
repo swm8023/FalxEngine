@@ -12,7 +12,7 @@ use crate::{
     render::sync::{RenderStateDelta, extract_world_delta},
     residency::GpuResidencyEvent,
     scene::{
-        LodSpec, MeshDescriptors, MeshRenderer,
+        LodSpec, MeshDescriptors, MeshRenderer, PlanarReflection,
         assets::fallback_plane_mesh,
         components::{
             MeshLodDefaults,
@@ -135,7 +135,6 @@ fn decoded_fixture(fixed: bool, scale: f32) -> DecodedCell {
     let mut spec: MeshRendererSpec =
         serde_json::from_value(serde_json::json!({"mesh":definition.uid})).unwrap();
     spec.material_overrides.push(slot("paint", None));
-    spec.reflection_plane = Some([0., 1., 0., 0.]);
     let input = ResolvedInput::from_model(
         ModelTableEntry {
             definition,
@@ -161,6 +160,9 @@ fn decoded_fixture(fixed: bool, scale: f32) -> DecodedCell {
         order: 0,
     });
     row.put(spec);
+    row.put(PlanarReflection {
+        plane: [0., 1., 0., 0.],
+    });
     let cell = DecodedCell::build(
         uid("world"),
         uid(&format!("cell-{scale}")),
@@ -197,7 +199,11 @@ fn decoded_fixture(fixed: bool, scale: f32) -> DecodedCell {
 
 fn install(world: &mut World, fixed: bool, scale: f32) -> Entity {
     let cell = decoded_fixture(fixed, scale);
-    let entity = world.ecs.spawn_empty().id();
+    // The registry installs independent components before model remapping.
+    let entity = world
+        .ecs
+        .spawn(cell.cell.entities[0].require::<PlanarReflection>().unwrap())
+        .id();
     install_cell_models(&mut world.ecs, "win", &cell, &[Some(entity)]).unwrap();
     entity
 }
@@ -533,6 +539,24 @@ fn two_cells_switch_after_gpu_and_revert_gameplay_while_stationary() {
     frame(&mut w, &s, &mut m, 10.);
     assert_bound(&w, a, "G2", &["paint"]);
     assert_eq!(m.entry(uid("G0"), ResourceKind::Mesh).unwrap().ref_count, 2);
+    let near = uid("G0");
+    let kind = ResourceKind::Mesh;
+    m.on_cpu_ready(near, kind, 1, 100);
+    m.on_gpu_event(GpuResidencyEvent::Failed {
+        uid: near,
+        kind,
+        version: 1,
+        message: "tier upload failed".into(),
+    });
+    for _ in 0..3 {
+        frame(&mut w, &s, &mut m, 10.);
+        let state = w.ecs.get::<LodState>(a).unwrap();
+        assert_eq!((state.target_lod(), state.active_lod()), (Some(0), Some(2)));
+        assert_bound(&w, a, "G2", &["paint"]);
+        assert_bound(&w, b, "G1", &["frost", "paint"]);
+    }
+    m.retry_failed(near, kind);
+    assert!(m.pending_gpu_uploads(|_, _| true).contains(&(near, kind)));
     upload(&s, &mut m, "G0", 3);
     for _ in 0..4 {
         frame(&mut w, &s, &mut m, 10.);
@@ -557,6 +581,97 @@ fn two_cells_switch_after_gpu_and_revert_gameplay_while_stationary() {
     frame(&mut w, &s, &mut m, 10.);
     assert_eq!(m.stats().active_leases, 0);
     assert!(w.ecs.resource::<MeshDescriptors>().is_empty());
+}
+
+#[test]
+fn attachment_replacement_and_motion_do_not_rebind_or_duplicate_tier_leases() {
+    use crate::{
+        fileloader::cooked::{CookedPixelFormat, CookedTextureDimension, TextureAsset, TextureMip},
+        foundation::math::Mat4,
+        residency::AssetResidencyState,
+        scene::streaming::demand,
+    };
+    let mut w = World::new(WorldId(29));
+    let mut mgr = AssetLifecycleManager::default();
+    let store = AssetStore::default();
+    let e = install(&mut w, false, 1.);
+    materials(&store);
+    upload(&store, &mut mgr, "G1", 2);
+    let map = Lightmap {
+        texture: uid("chart"),
+        uv_transform: [1., 1., 0., 0.],
+        scale: 2.,
+        dual_state: true,
+        baked_model: Some(Mat4::IDENTITY.to_cols_array()),
+    };
+    let kind = ResourceKind::Texture;
+    let refs = |mgr: &AssetLifecycleManager, texture| mgr.entry(texture, kind).unwrap().gpu_refs;
+    w.ecs.entity_mut(e).insert((map, WorldTransform::default()));
+    frame(&mut w, &store, &mut mgr, 35.);
+    assert_eq!(w.ecs.get::<LodState>(e).unwrap().prefetch(), Some(0));
+    assert_eq!(refs(&mgr, map.texture), 1);
+    demand::test_reconcile(&mut w, &store, &mut mgr);
+    assert!(demand::in_operation(&w.ecs, map.texture, kind));
+    assert_bound(&w, e, "G1", &["frost", "paint"]);
+    let graph = w.ecs.get::<MeshBinding>(e).unwrap().0.clone().unwrap();
+    // Late delivery and replacement under the same UID must both advance the
+    // upload, even if no mesh input or component value changes.
+    for fill in [100, 200] {
+        store.upsert_texture(
+            map.texture,
+            Arc::new(TextureAsset {
+                width: 2,
+                height: 1,
+                layers: 1,
+                dimension: CookedTextureDimension::D2,
+                format: CookedPixelFormat::Rgba8Unorm,
+                sampler: Default::default(),
+                mips: vec![TextureMip {
+                    width: 2,
+                    height: 1,
+                    data: vec![fill; 8],
+                }],
+            }),
+        );
+        frame(&mut w, &store, &mut mgr, 35.);
+        let version = store.texture_version(map.texture).unwrap();
+        assert!(matches!(
+            mgr.entry(map.texture, kind).unwrap().state,
+            AssetResidencyState::CpuReady { version: v } if v == version
+        ));
+        assert_eq!(refs(&mgr, map.texture), 1);
+        assert_eq!(w.ecs.resource::<BindingStats>().leases_acquired, 0);
+    }
+    let next = uid("replacement");
+    w.ecs.get_mut::<Lightmap>(e).unwrap().texture = next;
+    w.ecs.entity_mut(e).remove::<PlanarReflection>();
+    frame(&mut w, &store, &mut mgr, 35.);
+    assert_eq!((refs(&mgr, map.texture), refs(&mgr, next)), (0, 1));
+    let stats = w.ecs.resource::<BindingStats>();
+    assert_eq!((stats.materials_rebuilt, stats.bindings_committed), (0, 0));
+    assert!(Arc::ptr_eq(
+        &graph,
+        w.ecs.get::<MeshBinding>(e).unwrap().0.as_ref().unwrap()
+    ));
+    for (x, count) in [(0.25, 0), (0., 1)] {
+        w.ecs
+            .get_mut::<WorldTransform>(e)
+            .unwrap()
+            .model
+            .translation
+            .x = x;
+        frame(&mut w, &store, &mut mgr, 35.);
+        assert_eq!(refs(&mgr, next), count);
+    }
+    w.ecs.entity_mut(e).remove::<Lightmap>();
+    frame(&mut w, &store, &mut mgr, 35.);
+    assert_eq!(refs(&mgr, next), 0);
+    assert!(w.ecs.get::<LightmapLease>(e).is_none());
+    w.ecs.entity_mut(e).insert(map);
+    frame(&mut w, &store, &mut mgr, 35.);
+    w.ecs.despawn(e);
+    frame(&mut w, &store, &mut mgr, 35.);
+    assert_eq!(mgr.stats().active_leases, 0);
 }
 
 #[test]

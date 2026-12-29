@@ -25,8 +25,8 @@ use crate::foundation::math::{Affine3, Mat3, Vec3};
 use crate::render::skinning::SkinPose;
 use crate::residency::{AssetLease, AssetLifecycleManager, AssetLoadMode};
 use crate::scene::{
-    AssetStore, Camera, FrameView, MeshDescriptors, MeshExtras, MeshProjection, MeshRenderer,
-    Visibility, World, WorldTransform, assets::BindingCursor, components::MeshRendererSpec,
+    AssetStore, Camera, FrameView, MeshDescriptors, MeshProjection, MeshRenderer, Visibility,
+    World, WorldTransform, assets::BindingCursor, components::MeshRendererSpec,
 };
 use smallvec::SmallVec;
 use std::collections::HashSet;
@@ -98,13 +98,17 @@ pub struct EntityAssetLeases {
     pub leases: Vec<AssetLease>,
 }
 
+/// A chart is shared across all tiers of one receiver. Keep its receipt out of
+/// the shared mesh graphs, including while a replacement tier is loading.
+#[derive(Component)]
+#[component(on_remove = removal::lightmap_removed)]
+pub(in crate::scene) struct LightmapLease(pub Option<AssetLease>);
+
 /// Rendering defaults for procedural proxy tiers without an authored mesh.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshRenderFlags {
     pub cast_shadow: bool,
     pub receive_shadow: bool,
-    pub lightmap: Option<Lightmap>,
-    pub reflection_plane: Option<[f32; 4]>,
     pub render_layer_mask: u32,
 }
 
@@ -113,8 +117,6 @@ impl Default for MeshRenderFlags {
         Self {
             cast_shadow: true,
             receive_shadow: true,
-            lightmap: None,
-            reflection_plane: None,
             render_layer_mask: DEFAULT_RENDER_LAYER_MASK,
         }
     }
@@ -126,8 +128,6 @@ impl MeshRenderFlags {
             Some(mr) => Self {
                 cast_shadow: mr.cast_shadow,
                 receive_shadow: mr.receive_shadow,
-                lightmap: mr.lightmap,
-                reflection_plane: mr.reflection_plane,
                 render_layer_mask: mr.render_layer_mask,
             },
             None => Self::default(),
@@ -442,10 +442,6 @@ impl MeshBinding {
         self.0.as_ref().map_or(&[], |b| &b.materials)
     }
 
-    pub(crate) fn lightmap(&self) -> Option<Lightmap> {
-        self.0.as_ref().and_then(|b| b.lightmap.as_deref().copied())
-    }
-
     pub fn is_visible(&self) -> bool {
         self.0.is_some()
     }
@@ -462,7 +458,6 @@ impl MeshBinding {
                 .iter()
                 .map(|m| m.map(|id| store.material_handle(id))),
         );
-        renderer.lightmap = binding.lightmap.as_deref().copied();
         true
     }
 }
@@ -475,7 +470,6 @@ struct PreparedMesh {
     gameplay: Box<[MaterialOverride]>,
     lod: u8,
     materials: Vec<Option<AssetUid>>,
-    lightmap: Option<Box<Lightmap>>,
     assets: Vec<AssetKey>,
     // One version per mesh/material dependency in declaration order. Version
     // zero denotes an absent payload, including an outstanding first load.
@@ -490,7 +484,6 @@ impl PartialEq for PreparedMesh {
         std::ptr::eq(self, other)
             || (self.mesh == other.mesh
                 && self.materials == other.materials
-                && self.lightmap == other.lightmap
                 && self.assets == other.assets)
     }
 }
@@ -603,6 +596,7 @@ pub(crate) fn systems() -> crate::ecs::schedule::ScheduleConfigs<crate::ecs::sys
         mesh_demand,
         material_demand,
         commit_bindings,
+        binding::lightmap_demand,
     )
         .chain()
 }
@@ -1211,7 +1205,7 @@ mod mesh_bindings {
         let mut renderer = MeshRendererSpec::new(mesh);
         renderer.cast_shadow = false;
         renderer.render_layer_mask = 4;
-        renderer.lightmap = Some(Lightmap {
+        world.ecs.entity_mut(entity).insert(Lightmap {
             texture: lightmap,
             uv_transform: [1., 1., 0., 0.],
             scale: 1.,

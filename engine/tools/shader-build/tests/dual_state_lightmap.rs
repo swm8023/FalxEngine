@@ -22,8 +22,8 @@ use falx_runtime::{
     },
     rhi::gpu::Device,
     scene::{
-        AssetHandle, AssetStore, BakedLightOccluder, MeshRenderer, Parent, Pose, World,
-        WorldTransform, assets::fallback_cube_mesh, components::MeshRendererSpec,
+        AssetHandle, AssetStore, BakedLightOccluder, MeshRenderer, Parent, PlanarReflection, Pose,
+        World, WorldTransform, assets::fallback_cube_mesh, components::MeshRendererSpec,
         hierarchy::propagate_transforms,
     },
     wgpu_backend::WgpuDevice,
@@ -407,44 +407,95 @@ fn affine_readback(
     let cube = world.ecs.spawn((Parent(parent), local)).id();
     let wall = world.ecs.spawn(mirror).id();
     MeshRenderer::install_geometry(&mut world.ecs, cube, MeshRendererSpec::new(mesh)).unwrap();
-    let mut receiver = MeshRendererSpec::new(mesh);
-    receiver.reflection_plane = Some([0., 0., 1., -0.5]);
-    receiver.lightmap = Some(Lightmap {
+    MeshRenderer::install_geometry(&mut world.ecs, wall, MeshRendererSpec::new(mesh)).unwrap();
+    let reflection = PlanarReflection {
+        plane: [0., 0., 1., -0.5],
+    };
+    let map = Lightmap {
         texture,
         uv_transform: [1., 1., 0., 0.],
         scale: 0.5,
         dual_state: true,
-        baked_model: None,
-    });
-    MeshRenderer::install_geometry(&mut world.ecs, wall, receiver).unwrap();
-    propagate_transforms(&mut world.ecs, Tick::new(0));
-    scene
-        .apply_delta(extract_world_delta(&mut world, &pass.assets))
-        .unwrap();
-    let actual = scene.draw_items_snapshot();
-    assert_eq!(actual.len(), 2);
-    pass.objects = actual.clone();
+        baked_model: Some(mirror.matrices().0.to_cols_array()),
+    };
     let vp = pass
         .camera
         .viewport_projection(1.25, pass.orthographic_height)
         .view_projection();
-    assert_eq!(
-        prepare_captures(pass, vp, [80, 64], &[], None).views.len(),
-        1
-    );
-    let mut reference = actual.clone();
-    for obj in Arc::make_mut(&mut reference) {
-        let model = if obj.object_key == cube.to_bits() {
-            assert!(obj.cast_shadow);
-            base.matrices().0 * local.matrices().0
-        } else {
-            assert!(obj.lightmap.is_some() && obj.receive_shadow);
-            mirror.matrices().0
-        };
-        assert!(obj.model.abs_diff_eq(model, 1e-5));
-        obj.model = model;
-        obj.normal_to_world = Mat4::from_mat3(Mat3::from_mat4(model.inverse().transpose()));
+    let translated = Pose {
+        translation: [0.1, 0., -0.6],
+        ..mirror
+    };
+    let rotated = Pose {
+        rotation: [0.08, 0.14, 0.],
+        ..translated
+    };
+    let mut frames = Vec::new();
+    for (label, pose, baked, reflect) in [
+        ("both", mirror, true, true),
+        ("lightmap", mirror, true, false),
+        ("neither", mirror, false, false),
+        ("mirror", mirror, false, true),
+        ("translated", translated, true, true),
+        ("rotated", rotated, true, true),
+    ] {
+        let mut receiver = world.ecs.entity_mut(wall);
+        // Change only the inputs under test. Rewriting Pose or an unchanged
+        // component here would mask a missing attachment removal notification.
+        if baked != receiver.contains::<Lightmap>() {
+            if baked {
+                receiver.insert(map);
+            } else {
+                receiver.remove::<Lightmap>();
+            }
+        }
+        if reflect != receiver.contains::<PlanarReflection>() {
+            if reflect {
+                receiver.insert(reflection);
+            } else {
+                receiver.remove::<PlanarReflection>();
+            }
+        }
+        if receiver.get::<Pose>() != Some(&pose) {
+            receiver.insert(pose);
+        }
+        propagate_transforms(&mut world.ecs, Tick::new(0));
+        scene
+            .apply_delta(extract_world_delta(&mut world, &pass.assets))
+            .unwrap();
+        let actual = scene.draw_items_snapshot();
+        assert_eq!(actual.len(), 2);
+        pass.objects = actual.clone();
+        assert_eq!(
+            prepare_captures(pass, vp, [80, 64], &[], None).views.len(),
+            usize::from(reflect),
+            "{label}"
+        );
+        let mut reference = actual.clone();
+        for obj in Arc::make_mut(&mut reference) {
+            let model = if obj.object_key == cube.to_bits() {
+                assert!(obj.cast_shadow);
+                base.matrices().0 * local.matrices().0
+            } else {
+                assert!(obj.receive_shadow);
+                assert_eq!(obj.lightmap, baked.then_some(map));
+                assert_eq!(obj.reflection_plane, reflect.then_some(reflection.plane));
+                // At the baked pose use the legacy draw inputs. After moving,
+                // compare with a reference that has no baked lighting at all.
+                obj.lightmap = (baked && pose == mirror).then_some(Lightmap {
+                    baked_model: None,
+                    ..map
+                });
+                obj.reflection_plane = reflect.then_some(reflection.plane);
+                pose.matrices().0
+            };
+            assert!(obj.model.abs_diff_eq(model, 1e-5));
+            obj.model = model;
+            obj.normal_to_world = Mat4::from_mat3(Mat3::from_mat4(model.inverse().transpose()));
+        }
+        frames.push((label, reference, actual));
     }
+    let reference = &frames[0].1;
     let mut inverted = reference.clone();
     let front = Arc::make_mut(&mut inverted)
         .iter_mut()
@@ -467,22 +518,23 @@ fn affine_readback(
         let expected = draw(reference.clone());
         let sensitivity = max_delta(&expected, &draw(inverted.clone()));
         let mut no_shadow = reference.clone();
-        let mut no_mirror = reference.clone();
         for obj in Arc::make_mut(&mut no_shadow) {
             obj.cast_shadow = false;
         }
-        for obj in Arc::make_mut(&mut no_mirror) {
-            obj.reflection_plane = None;
-        }
         let shadow = max_delta(&expected, &draw(no_shadow));
-        let reflection = max_delta(&expected, &draw(no_mirror));
-        let delta = max_delta(&expected, &draw(actual.clone()));
+        let reflection = max_delta(&expected, &draw(frames[1].1.clone()));
+        let lighting = max_delta(&expected, &draw(frames[3].1.clone()));
         eprintln!(
-            "affine {target:?} {path:?} 80x64 RGBA max delta {delta}, inverted normals {sensitivity}, no shadow {shadow}, no mirror {reflection}"
+            "{target:?} {path:?} 80x64 RGBA sensitivity: inverted normals {sensitivity}, no shadow {shadow}, no mirror {reflection}, no lightmap {lighting}"
         );
         assert!(sensitivity > 12, "normal input had no effect");
         assert!(shadow > 0, "shadow had no effect");
         assert!(reflection > 0, "reflection had no effect");
-        assert!(delta <= 2, "{target:?} {path:?} affine max delta {delta}");
+        assert!(lighting > 0, "lightmap had no effect");
+        for (label, reference, actual) in &frames {
+            let delta = max_delta(&draw(reference.clone()), &draw(actual.clone()));
+            eprintln!("affine {target:?} {path:?} {label} max delta {delta}");
+            assert!(delta <= 2, "{target:?} {path:?} {label} max delta {delta}");
+        }
     }
 }

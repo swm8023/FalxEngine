@@ -1394,23 +1394,6 @@ pub enum LightKind {
     Rect = 3,
 }
 
-/// Baked, diffuse irradiance divided by pi. Atlas RGB stores sqrt(E/scale),
-/// independent of the surface albedo. UV1 selects the per-instance chart.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Lightmap {
-    pub texture: AssetUid,
-    pub uv_transform: [f32; 4],
-    pub scale: f32,
-    /// Two equal, side-by-side LDR pages (A on the left, B on the right).
-    /// Both use this page-relative UV transform, decode scale and the same AO alpha.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub dual_state: bool,
-    /// Column-major world transform at bake time, for moved-object fallback.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baked_model: Option<[f32; 16]>,
-}
-
 impl Lightmap {
     /// Each half must start on its own block, even if the GPU decodes a
     /// compressed source to RGBA8 during upload. RGB stores linear sqrt(E/scale).
@@ -1429,30 +1412,11 @@ impl Lightmap {
                     | Astc4x4Unorm | Astc6x6Unorm
             )
     }
-
-    pub fn validate(&self) -> Result<()> {
-        let [x, y, u, v] = self.uv_transform;
-        ensure(
-            !self.texture.is_nil()
-                && x > 0.
-                && y > 0.
-                && u >= 0.
-                && v >= 0.
-                && u + x <= 1.00001
-                && v + y <= 1.00001
-                && (0.0..=65504.).contains(&self.scale)
-                && (!self.dual_state || self.scale > 0.)
-                && self
-                    .baked_model
-                    .is_none_or(|m| m.into_iter().all(f32::is_finite)),
-            "invalid lightmap",
-        )
-    }
 }
 use super::ecs_asset::{FalxComponent, Record};
 pub use crate::scene::components::{
     AnimatorSpec as AnimatorData, EnvironmentSpec as EnvironmentData, LightSpec as LightData,
-    MeshRendererSpec as MeshRendererData,
+    Lightmap, MeshRendererSpec as MeshRendererData, PlanarReflection,
 };
 use crate::scene::{
     Name, Pose, Visibility,
@@ -1731,12 +1695,6 @@ pub(super) fn validate_scene_entities(
         }
         if let Some(probe) = e.environment.and_then(|e| e.probe) {
             probe.validate()?;
-        }
-        if let Some([x, y, z, d]) = e.mesh_renderer.as_ref().and_then(|m| m.reflection_plane) {
-            ensure(
-                d.is_finite() && (x * x + y * y + z * z - 1.0).abs() < 0.001,
-                "reflection plane needs a unit normal and a finite offset",
-            )?;
         }
         if let Some(light) = &e.light {
             ensure(
@@ -2329,22 +2287,15 @@ mod tests {
     #[test]
     fn interior_lighting_roundtrip_and_invalid_placements() {
         let tex = AssetUid::deterministic("test", "GI");
-        let renderer = MeshRendererData {
-            material_overrides: vec![],
-            mesh: AssetUid::deterministic("test", "desk"),
-            cast_shadow: true,
-            receive_shadow: true,
-            reflection_plane: None,
-            render_layer_mask: DEFAULT_RENDER_LAYER_MASK,
-            lightmap: Some(Lightmap {
-                texture: tex,
-                uv_transform: [0.25, 0.25, 0.5, 0.5],
-                scale: 13.6,
-                dual_state: false,
-                baked_model: Some([
-                    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-                ]),
-            }),
+        let renderer = MeshRendererData::new(AssetUid::deterministic("test", "desk"));
+        let map = Lightmap {
+            texture: tex,
+            uv_transform: [0.25, 0.25, 0.5, 0.5],
+            scale: 13.6,
+            dual_state: false,
+            baked_model: Some([
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ]),
         };
         let mut scene = SceneAsset {
             models: Default::default(),
@@ -2381,6 +2332,7 @@ mod tests {
                 .record(1),
             ],
         };
+        scene.entities[0].put(map);
         let verify = |scene: &SceneAsset, version: u32| {
             let payload = scene.encode().unwrap();
             assert_eq!(&payload[8..12], &version.to_le_bytes());
@@ -2389,8 +2341,9 @@ mod tests {
         };
         verify(&scene, ECS_SCENE_VERSION);
         let row = &mut scene.entities[0];
-        row.components.get_mut("falx.mesh_renderer").unwrap()["reflection_plane"] =
-            serde_json::json!([0., 1., 0., -0.78]);
+        row.put(PlanarReflection {
+            plane: [0., 1., 0., -0.78],
+        });
         row.put(LightData {
             kind: LightKind::Rect,
             rect_size: [1.8, 2.9],
@@ -2405,16 +2358,17 @@ mod tests {
         for plane in [[0., 2., 0., 0.], [0.; 4], [0., 1., 0., f32::NAN]] {
             scene.entities[0]
                 .components
-                .get_mut("falx.mesh_renderer")
-                .unwrap()["reflection_plane"] = serde_json::json!(plane);
+                .get_mut("falx.planar_reflection")
+                .unwrap()["plane"] = serde_json::json!(plane);
             assert!(scene.encode().is_err());
         }
-        let mr = scene.entities[0]
+        scene.entities[0]
             .components
-            .get_mut("falx.mesh_renderer")
-            .unwrap();
-        mr.as_object_mut().unwrap().remove("reflection_plane");
-        mr["lightmap"]["uv_transform"][2] = serde_json::json!(0.9);
+            .remove("falx.planar_reflection");
+        scene.entities[0]
+            .components
+            .get_mut("falx.lightmap")
+            .unwrap()["uv_transform"][2] = serde_json::json!(0.9);
         assert!(scene.encode().is_err());
     }
 
@@ -2745,8 +2699,6 @@ mod tests {
                         mesh: mesh_uid,
                         cast_shadow: true,
                         receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
                         render_layer_mask: DEFAULT_RENDER_LAYER_MASK,
                     }),
                     light: None,

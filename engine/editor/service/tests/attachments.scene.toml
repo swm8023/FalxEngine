@@ -1,0 +1,42 @@
+format = "falx.ecs"
+version = 2
+kind = "scene"
+uid = "66f6a102-569a-5a83-a8ec-7a50aeb9fc45"
+name = "Four receivers"
+next_id = 10
+
+[[entities]]
+id = 3
+[entities.components]
+"falx.name" = { value = "Receiver #3" }
+"falx.hierarchy" = { order = 0 }
+"falx.transform" = { version = 1, translation = [2.0, 3.0, 4.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.mesh_renderer" = { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", cast_shadow = true, receive_shadow = false, render_layer_mask = 1, material_overrides = [{ slot = "main", lod = 0, material = "69cc0ffa-e38b-5db4-86fd-a51067c1dcfa" }] } # keep the LOD 0 override
+
+[[entities]]
+id = 5
+[entities.components]
+"falx.name" = { value = "Receiver #5" }
+"falx.hierarchy" = { order = 1 }
+"falx.transform" = { version = 1, translation = [2.0, 3.0, 4.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.mesh_renderer" = { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", cast_shadow = true, receive_shadow = false, render_layer_mask = 1, material_overrides = [{ slot = "main", lod = 0, material = "69cc0ffa-e38b-5db4-86fd-a51067c1dcfa" }] } # keep the LOD 0 override
+"falx.lightmap" = { version = 1, texture = "02e190e2-6e96-54b2-84a4-dbee6f324553", uv_transform = [0.5, 0.25, 0.125, 0.0], scale = 3.125e+0, dual_state = false }
+
+[[entities]]
+id = 7
+[entities.components]
+"falx.name" = { value = "Receiver #7" }
+"falx.hierarchy" = { order = 2 }
+"falx.transform" = { version = 1, translation = [2.0, 3.0, 4.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.mesh_renderer" = { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", cast_shadow = true, receive_shadow = false, render_layer_mask = 1, material_overrides = [{ slot = "main", lod = 0, material = "69cc0ffa-e38b-5db4-86fd-a51067c1dcfa" }] } # keep the LOD 0 override
+"falx.planar_reflection" = { version = 1, plane = [0.0, 1.0, 0.0, -0.375] }
+
+[[entities]]
+id = 9
+[entities.components]
+"falx.name" = { value = "Receiver #9" }
+"falx.hierarchy" = { order = 3 }
+"falx.transform" = { version = 1, translation = [2.0, 3.0, 4.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.mesh_renderer" = { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", cast_shadow = true, receive_shadow = false, render_layer_mask = 1, material_overrides = [{ slot = "main", lod = 0, material = "69cc0ffa-e38b-5db4-86fd-a51067c1dcfa" }] } # keep the LOD 0 override
+"falx.lightmap" = { version = 1, texture = "02e190e2-6e96-54b2-84a4-dbee6f324553", uv_transform = [0.5, 0.25, 0.125, 0.0], scale = 3.125e+0, dual_state = true, baked_model = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 2.0,3.0,4.0,1.0] }
+"falx.planar_reflection" = { version = 1, plane = [0.0, 1.0, 0.0, -0.375] }

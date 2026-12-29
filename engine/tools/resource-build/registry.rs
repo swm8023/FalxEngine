@@ -268,12 +268,10 @@ pub fn scan_workspace(
 
         if lower.ends_with(".scene.toml") {
             let scene = SceneToml::parse(&rel_path, source_bytes)?;
-            for lightmap in scene.entities.iter().filter_map(|e| {
-                e.read::<falx_runtime::scene::components::MeshRendererSpec>()
-                    .ok()??
-                    .lightmap
-            }) {
-                usages.insert(lightmap.texture, TextureType::Lightmap);
+            for row in &scene.entities {
+                if let Some(map) = row.read::<falx_runtime::scene::Lightmap>()? {
+                    usages.insert(map.texture, TextureType::Lightmap);
+                }
             }
             let pkg = source_to_package_path(&rel_path, ".scene.toml")?;
             registry.insert(AssetRecord {
@@ -554,12 +552,10 @@ pub fn scan_store_with_options(
         if lower.ends_with(".scene.toml") {
             let source_bytes = store.read_file(&rel_path)?;
             let scene = SceneToml::parse(&rel_path, &source_bytes)?;
-            for lightmap in scene.entities.iter().filter_map(|e| {
-                e.read::<falx_runtime::scene::components::MeshRendererSpec>()
-                    .ok()??
-                    .lightmap
-            }) {
-                usages.insert(lightmap.texture, TextureType::Lightmap);
+            for row in &scene.entities {
+                if let Some(map) = row.read::<falx_runtime::scene::Lightmap>()? {
+                    usages.insert(map.texture, TextureType::Lightmap);
+                }
             }
             let pkg = source_to_package_path(&rel_path, ".scene.toml")?;
             registry.insert(AssetRecord {

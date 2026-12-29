@@ -10,7 +10,7 @@ use falx_runtime::{
     },
     fileloader::ecs_asset::PersistentId,
     foundation::WorldId,
-    scene::{Cell, CellMembership, Children, Parent, World, hierarchy},
+    scene::{Cell, CellMembership, Children, Lightmap, Parent, PlanarReflection, World, hierarchy},
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -105,6 +105,8 @@ type Structural = (
     CellMembership,
     Visibility,
     falx_runtime::scene::Level,
+    Lightmap,
+    PlanarReflection,
 );
 fn created(ev: On<Add<Pose>>, mut feed: ResMut<Feed>) {
     feed.changed.insert(ev.entity);
@@ -119,7 +121,16 @@ fn removed(ev: On<Remove<(Structural, Pose)>>, mut feed: ResMut<Feed>) {
 // Structural observers cannot see an in-place write through Mut<T>. Use an
 // independent change cursor, only while the tree is subscribed.
 fn collect_edits(
-    changed: Query<Entity, Or<(Changed<Name>, Changed<Hierarchy>, Changed<Visibility>)>>,
+    changed: Query<
+        Entity,
+        Or<(
+            Changed<Name>,
+            Changed<Hierarchy>,
+            Changed<Visibility>,
+            Changed<Lightmap>,
+            Changed<PlanarReflection>,
+        )>,
+    >,
     reordered: Query<&Children, Changed<Children>>,
     authored: Query<(), With<Hierarchy>>,
     mut feed: ResMut<Feed>,
@@ -223,7 +234,7 @@ impl WorldCommand for PollHierarchy {
 
 fn renderer_view(w: &World, e: Entity) -> Result<Option<Value>> {
     use falx_runtime::scene::{
-        MeshDescriptors, MeshExtras, MeshRenderer,
+        MeshDescriptors, MeshRenderer,
         streaming::lod_cut::{
             InstanceMaterialOverrides, Lod, LodState, MeshBinding, rules::LodRuleTable,
         },
@@ -235,7 +246,7 @@ fn renderer_view(w: &World, e: Entity) -> Result<Option<Value>> {
     let model = table
         .get(mr.handle())
         .ok_or_else(|| Error("retired Mesh descriptor".into()))?;
-    let config = mr.project(table, w.ecs.get::<MeshExtras>(e))?;
+    let config = mr.project(table)?;
     let node = w.ecs.get::<LodState>(e);
     let binding = w.ecs.get::<MeshBinding>(e);
     let game = w
@@ -372,6 +383,59 @@ mod tests {
             assert_eq!(row.order, slot);
             assert_eq!(row.parent, Some(key(root)));
         }
+    }
+
+    #[test]
+    fn attachment_edits_notify_only_the_receiver() {
+        use falx_runtime::fileloader::uid::AssetUid;
+        let mut app = Application::default();
+        let world = falx_runtime::gameplay::WORLD_PLAY;
+        let mut w = World::new(world);
+        w.ecs.spawn(Name("other".into()));
+        let receiver = w.ecs.spawn(Name("wall".into())).id();
+        app.worlds.insert(world, w);
+        let poll = |app: &mut Application, since| {
+            app.dispatch(PollHierarchy {
+                world,
+                since,
+                version: "map".into(),
+                subscribe: true,
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let mut cursor = poll(&mut app, None).cursor;
+        let mut check = |edit: fn(&mut falx_runtime::ecs::world::EntityWorldMut<'_>)| {
+            edit(&mut app.worlds.get_mut(&world).unwrap().ecs.entity_mut(receiver));
+            let page = poll(&mut app, Some(cursor.clone()));
+            assert!(!page.snapshot);
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.rows[0].entity, key(receiver));
+            cursor = page.cursor;
+        };
+        check(|e| {
+            e.insert(Lightmap {
+                texture: AssetUid::deterministic("test", "chart"),
+                uv_transform: [1., 1., 0., 0.],
+                scale: 1.,
+                dual_state: false,
+                baked_model: None,
+            });
+        });
+        check(|e| {
+            e.insert(PlanarReflection {
+                plane: [0., 1., 0., 0.],
+            });
+        });
+        check(|e| e.get_mut::<Lightmap>().unwrap().scale = 2.);
+        check(|e| e.get_mut::<PlanarReflection>().unwrap().plane[3] = -0.5);
+        check(|e| {
+            e.remove::<Lightmap>();
+        });
+        check(|e| {
+            e.remove::<PlanarReflection>();
+        });
+        assert!(poll(&mut app, Some(cursor)).rows.is_empty());
     }
 
     #[test]

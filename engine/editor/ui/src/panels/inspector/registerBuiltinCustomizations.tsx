@@ -225,13 +225,13 @@ const MaterialSlotsDrawer: React.FC<{
 
 const PlanarReflectionDrawer: React.FC<{
   entityId: number;
-  plane: [number, number, number, number] | null | undefined;
+  plane: [number, number, number, number];
   disabled?: boolean;
 }> = ({ entityId, plane, disabled }) => {
   const { bridge, syncFromBridge } = useEditorStore();
   const pushLog = useConsoleStore((s) => s.push);
 
-  const commit = (next: [number, number, number, number] | null) => {
+  const commit = (next: [number, number, number, number]) => {
     if (!bridge) return;
     try {
       bridge.setReflectionPlane(entityId, next);
@@ -242,52 +242,36 @@ const PlanarReflectionDrawer: React.FC<{
   };
 
   const axisIdx = PLANE_AXES.findIndex(
-    (a) => plane && a.normal.every((v, i) => Math.abs(v - plane[i]) < 1e-6)
+    (a) => a.normal.every((v, i) => Math.abs(v - plane[i]) < 1e-6)
   );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-      <PropertyRow
-        label="启用平面反射"
-        description="在此网格的指定局部平面上绘制实时镜面倒影，表面越粗糙倒影越模糊。"
-      >
-        <ToggleSwitch
-          id="ins-planar"
-          label="启用平面反射"
-          checked={Boolean(plane)}
+      <PropertyRow label="局部法线">
+        <SegmentedControl
+          id="ins-planar-axis"
+          label="局部法线"
+          value={axisIdx >= 0 ? String(axisIdx) : "-1"}
+          choices={PLANE_AXES.map((a) => ({ value: a.value, label: a.label }))}
           disabled={disabled}
-          onChange={(on) => commit(on ? [0, 1, 0, 0] : null)}
+          onChange={(val) => {
+            const chosen = PLANE_AXES[Number(val)];
+            if (chosen) commit([...chosen.normal, plane[3]]);
+          }}
         />
       </PropertyRow>
-      {plane && (
-        <>
-          <PropertyRow label="局部法线">
-            <SegmentedControl
-              id="ins-planar-axis"
-              label="局部法线"
-              value={axisIdx >= 0 ? String(axisIdx) : "-1"}
-              choices={PLANE_AXES.map((a) => ({ value: a.value, label: a.label }))}
-              disabled={disabled}
-              onChange={(val) => {
-                const chosen = PLANE_AXES[Number(val)];
-                if (chosen) commit([...chosen.normal, plane[3]]);
-              }}
-            />
-          </PropertyRow>
-          <PropertyRow label="平面距离" unit="m" description="沿局部法线方向、从网格原点量起的有符号距离。">
-            <DragNumberInput
-              id="ins-planar-distance"
-              label="平面距离"
-              value={-plane[3]}
-              step={0.005}
-              speed={0.01}
-              unit="m"
-              disabled={disabled}
-              onCommit={(d) => commit([plane[0], plane[1], plane[2], -d])}
-            />
-          </PropertyRow>
-        </>
-      )}
+      <PropertyRow label="平面距离" unit="m" description="沿局部法线方向、从网格原点量起的有符号距离。">
+        <DragNumberInput
+          id="ins-planar-distance"
+          label="平面距离"
+          value={-plane[3]}
+          step={0.005}
+          speed={0.01}
+          unit="m"
+          disabled={disabled}
+          onCommit={(d) => commit([plane[0], plane[1], plane[2], -d])}
+        />
+      </PropertyRow>
     </div>
   );
 };
@@ -451,10 +435,10 @@ export function registerBuiltinCustomizations(): void {
     },
   });
 
-  // 1. MeshRenderer: multi-material slots + inline Material 2.0 + lightmap badge + planar reflection
+  // 1. MeshRenderer and independent rendering components
   customizationRegistry.registerCustomization("component", "falx.mesh_renderer", {
-    headerBadge: (ctx) => (ctx.data.lightmap ? "PBR + GI" : "PBR"),
-    fullWidthFields: ["material_overrides", "reflection_plane"],
+    headerBadge: () => "PBR",
+    fullWidthFields: ["material_overrides"],
     fieldDrawers: {
       material_overrides: ({ customizationCtx, disabled, showDescriptions }) => {
         const entityId = customizationCtx.entityId ?? 0;
@@ -469,42 +453,37 @@ export function registerBuiltinCustomizations(): void {
           />
         );
       },
-      lightmap: ({ value, disabled, onCommit }) => {
-        const lm = value as MeshRendererData["lightmap"] | null;
-        if (!lm?.texture) {
-          return (
-            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>未烘焙（使用实时环境光）</span>
-          );
-        }
-        return (
-          <span
-            title={`${lm.texture} · UV1 · 双态灯图的左半页为开灯，右半页为关灯。两页共用 UV、亮度比例和 AO。`}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 6,
-              fontFamily: "var(--font-mono)",
-              fontSize: 11,
-              color: "var(--ok)",
-            }}
-          >
-            <span>{lm.texture.slice(0, 10)}…</span>
-            <span className="prop-meta-badge">UV1 · 双态</span>
-            <ToggleSwitch
-              id="ins-lightmap-dual-state"
-              label="双态静态光照图"
-              checked={lm.dual_state === true}
-              disabled={disabled}
-              onChange={(on) => onCommit({ ...lm, dual_state: on || undefined })}
-            />
-          </span>
-        );
-      },
-      reflection_plane: ({ value, customizationCtx, disabled }) => (
+    },
+  });
+
+  customizationRegistry.registerCustomization("component", "falx.lightmap", {
+    headerBadge: (ctx) => ctx.data.dual_state ? "UV1 · 双态" : "UV1",
+    fullWidthFields: ["uv_transform"],
+    fieldDrawers: {
+      dual_state: ({ value, disabled, onCommit }) => (
+        <ToggleSwitch
+          id="ins-lightmap-dual-state"
+          label="双态静态光照图"
+          checked={value === true}
+          disabled={disabled}
+          onChange={onCommit}
+        />
+      ),
+      baked_model: ({ value }) => (
+        <span title={Array.isArray(value) ? value.join(", ") : undefined}>
+          {Array.isArray(value) ? "移动后回退到环境光" : "未记录"}
+        </span>
+      ),
+    },
+  });
+
+  customizationRegistry.registerCustomization("component", "falx.planar_reflection", {
+    fullWidthFields: ["plane"],
+    fieldDrawers: {
+      plane: ({ value, customizationCtx, disabled }) => (
         <PlanarReflectionDrawer
           entityId={customizationCtx.entityId ?? 0}
-          plane={value as [number, number, number, number] | null | undefined}
+          plane={value as [number, number, number, number]}
           disabled={disabled}
         />
       ),

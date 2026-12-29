@@ -1,6 +1,8 @@
 //! File mounting and resource use have different lifetimes. Diff each consumer's
 //! declarations, acquiring replacements before releasing old references.
-use super::{DataLayerMembership, LevelActivity, PRIORITY_HIGH, WorldStreamingState};
+use super::{
+    DataLayerMembership, LevelActivity, PRIORITY_HIGH, WorldStreamingState, lod_cut::LightmapLease,
+};
 use crate::{
     ecs::{
         Changed, Component, DetectChanges, EcsWorld, Entity, IntoScheduleConfigs, Query, Ref,
@@ -334,6 +336,7 @@ struct Requests<'w> {
 
 fn reconcile(
     requests: Requests,
+    lightmaps: Query<&LightmapLease>,
     store: Res<AssetStore>,
     mut mgr: ResMut<AssetLifecycleManager>,
     mut state: ResMut<Demands>,
@@ -345,6 +348,9 @@ fn reconcile(
         ..
     } = &mut *state;
     operation.clear();
+    for lease in lightmaps.iter().filter_map(|holder| holder.0) {
+        operation.insert((lease.uid, lease.kind), true);
+    }
     wanted.clear();
     for &key @ (_, usage, uid, kind) in [
         &requests.hard.0,
@@ -587,6 +593,13 @@ pub fn describe(world: &World) -> HashMap<AssetUid, Vec<String>> {
     };
     for &(e, role, uid, _) in d.leases.keys() {
         add(uid, e, format!("{role:?}"));
+    }
+    if let Some(mut query) = world.ecs.try_query::<(Entity, &LightmapLease)>() {
+        for (entity, holder) in query.iter(&world.ecs) {
+            if let Some(lease) = holder.0 {
+                add(lease.uid, entity, "Lightmap".into());
+            }
+        }
     }
     if let Some(mut query) = world.ecs.try_query::<(Entity, &EntityAssetLeases)>() {
         for (entity, mesh) in query.iter(&world.ecs) {

@@ -4,7 +4,7 @@ use crate::ecs::Component;
 pub use crate::fileloader::cooked::{MaterialOverride, SlotId};
 use crate::fileloader::{
     cooked::{
-        LightKind, Lightmap, ReflectionProbe, UiBorderDef, UiHitTestMode, UiImageDef, UiOutlineDef,
+        LightKind, ReflectionProbe, UiBorderDef, UiHitTestMode, UiImageDef, UiOutlineDef,
         UiStyleDef, UiTextDef, UiWidgetDef,
     },
     ecs_asset::FalxComponent,
@@ -237,7 +237,7 @@ pub struct HitTest {
     pub mode: UiHitTestMode,
 }
 
-/// 绑定 3D 网格与多材质槽位，控制阴影、光照贴图、平面反射与渲染分层
+/// 绑定 3D 网格与多材质槽位，控制阴影与渲染分层
 #[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[falx(component = crate::scene::MeshRenderer,
@@ -276,26 +276,6 @@ pub struct MeshRendererSpec {
     #[serde(default = "default_true")]
     #[falx(label = "接收阴影", group = "阴影与光照", group_order = 20, order = 20)]
     pub receive_shadow: bool,
-    /// 静态烘焙光照图使用 UV1，离开烘焙姿态时回退实时环境光。双态模式要求左右两页共用 UV、亮度比例和 AO。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[falx(
-        kind = "asset:Texture",
-        label = "静态光照图",
-        group = "阴影与光照",
-        group_order = 20,
-        order = 30
-    )]
-    pub lightmap: Option<Lightmap>,
-    /// 在指定局部平面上绘制实时镜面反射，表面越粗糙倒影越模糊
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[falx(
-        label = "平面反射",
-        group = "反射与分层",
-        group_order = 30,
-        order = 10,
-        nullable
-    )]
-    pub reflection_plane: Option<[f32; 4]>,
     /// 控制该网格参与哪些渲染层掩码过滤（默认启用第 0 层）
     #[serde(
         default = "default_render_layer_mask",
@@ -303,7 +283,7 @@ pub struct MeshRendererSpec {
     )]
     #[falx(
         label = "渲染层掩码",
-        group = "反射与分层",
+        group = "渲染分层",
         group_order = 30,
         order = 20,
         widget = "bitflags",
@@ -319,8 +299,6 @@ impl MeshRendererSpec {
             material_overrides: Vec::new(),
             cast_shadow: true,
             receive_shadow: true,
-            lightmap: None,
-            reflection_plane: None,
             render_layer_mask: default_render_layer_mask(),
         }
     }
@@ -353,9 +331,6 @@ impl MeshRendererSpec {
 
     pub fn validate(&self) -> crate::foundation::Result<()> {
         use crate::foundation::ensure;
-        if let Some(lightmap) = &self.lightmap {
-            lightmap.validate()?;
-        }
         let mut seen = std::collections::BTreeSet::new();
         for assignment in &self.material_overrides {
             ensure(
@@ -376,6 +351,92 @@ fn default_render_layer_mask() -> u32 {
 
 fn is_default_render_layer_mask(mask: &u32) -> bool {
     *mask == crate::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK
+}
+
+/// 使用 UV1 采样静态光照图。物体离开烘焙姿态时回退到实时环境光。
+#[derive(Component, FalxComponent, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[falx(
+    key = "falx.lightmap",
+    addable,
+    label = "静态光照图",
+    category = "渲染",
+    icon = "light",
+    order = 11
+)]
+#[serde(deny_unknown_fields)]
+pub struct Lightmap {
+    /// 线性纹理的 RGB 保存烘焙辐照度除以倍率后的平方根
+    #[falx(kind = "asset:Texture", label = "光照图纹理", order = 10)]
+    pub texture: AssetUid,
+    /// UV1 的缩放和偏移，双态时相对于单页
+    #[falx(label = "UV 变换", order = 20, speed = 0.005)]
+    pub uv_transform: [f32; 4],
+    #[falx(label = "解码倍率", order = 30, min = 0.0, max = 65504.0, speed = 0.05)]
+    pub scale: f32,
+    /// 左右两页等宽，共用 UV、解码倍率和 AO
+    #[falx(label = "双态静态光照图", order = 40)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dual_state: bool,
+    /// 烘焙时的列主序世界矩阵
+    #[falx(label = "烘焙姿态", order = 50, read_only)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baked_model: Option<[f32; 16]>,
+}
+
+impl Lightmap {
+    pub fn validate(&self) -> crate::foundation::Result<()> {
+        let [x, y, u, v] = self.uv_transform;
+        crate::foundation::ensure(
+            !self.texture.is_nil()
+                && x > 0.
+                && y > 0.
+                && u >= 0.
+                && v >= 0.
+                && u + x <= 1.00001
+                && v + y <= 1.00001
+                && (0.0..=65504.).contains(&self.scale)
+                && (!self.dual_state || self.scale > 0.)
+                && self
+                    .baked_model
+                    .is_none_or(|m| m.into_iter().all(f32::is_finite)),
+            "invalid lightmap",
+        )
+    }
+
+    /// Both streaming and drawing must fall back at the same displacement.
+    pub(crate) fn applies_to(&self, model: crate::foundation::math::Mat4) -> bool {
+        self.scale > 0.
+            && self.baked_model.is_none_or(|m| {
+                model.abs_diff_eq(crate::foundation::math::Mat4::from_cols_array(&m), 0.0001)
+            })
+    }
+}
+
+/// 在网格的局部平面上绘制实时镜面倒影
+#[derive(Component, FalxComponent, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[falx(
+    key = "falx.planar_reflection",
+    addable,
+    label = "平面反射",
+    category = "渲染",
+    icon = "globe",
+    order = 12
+)]
+pub struct PlanarReflection {
+    /// 局部平面方程 n · p + d = 0，前三项是单位法线
+    #[falx(label = "局部平面")]
+    pub plane: [f32; 4],
+}
+
+impl PlanarReflection {
+    pub fn validate(&self) -> crate::foundation::Result<()> {
+        let [x, y, z, d] = self.plane;
+        crate::foundation::ensure(
+            d.is_finite() && (x * x + y * y + z * z - 1.0).abs() < 0.001,
+            "reflection plane needs a unit normal and a finite offset",
+        )
+    }
 }
 
 /// 场景实时光源（支持方向光、点光源、聚光灯与矩形面光源）

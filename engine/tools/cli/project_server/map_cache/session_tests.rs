@@ -332,7 +332,13 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         assert!(
             level_world
                 .ecs
-                .get::<falx_runtime::scene::MeshExtras>(mounted.unwrap())
+                .get::<falx_runtime::scene::Lightmap>(mounted.unwrap())
+                .is_none()
+        );
+        assert!(
+            level_world
+                .ecs
+                .get::<falx_runtime::scene::PlanarReflection>(mounted.unwrap())
                 .is_none()
         );
         let changes = app

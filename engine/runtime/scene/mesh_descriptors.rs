@@ -4,7 +4,7 @@
 use super::components::{MaterialOverride, MeshDefinition, MeshDraw, MeshRendererSpec};
 use crate::{
     ecs::{Component, EcsWorld, Entity, Resource, lifecycle::HookContext, world::DeferredWorld},
-    fileloader::{cooked::Lightmap, uid::AssetUid},
+    fileloader::uid::AssetUid,
     foundation::{Error, Result, collections::HashMap},
 };
 use std::sync::{
@@ -301,12 +301,6 @@ pub struct MeshRenderer {
     pub render_layer_mask: u32,
 }
 
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
-pub struct MeshExtras {
-    pub lightmap: Option<Lightmap>,
-    pub reflection_plane: Option<[f32; 4]>,
-}
-
 fn discard_renderer(mut world: DeferredWorld, context: HookContext) {
     let renderer = world.get::<MeshRenderer>(context.entity).unwrap();
     let (h, id) = (renderer.model, renderer.list());
@@ -369,16 +363,7 @@ impl MeshRenderer {
         if spec.receive_shadow {
             flags_and_list |= RECEIVE;
         }
-        let mut e = world.entity_mut(entity);
-        if spec.lightmap.is_some() || spec.reflection_plane.is_some() {
-            e.insert(MeshExtras {
-                lightmap: spec.lightmap,
-                reflection_plane: spec.reflection_plane,
-            });
-        } else {
-            e.remove::<MeshExtras>();
-        }
-        e.insert(Self {
+        world.entity_mut(entity).insert(Self {
             model,
             flags_and_list,
             render_layer_mask: spec.render_layer_mask,
@@ -434,7 +419,6 @@ impl MeshRenderer {
     pub fn projection(world: &EcsWorld, entity: Entity) -> Option<super::MeshProjection> {
         use super::{AssetHandle, streaming::lod_cut::MeshBinding};
         let r = world.get::<Self>(entity)?;
-        let extras = world.get::<MeshExtras>(entity);
         let binding = world.get::<MeshBinding>(entity);
         let (mesh, materials) = if let Some(b) = binding {
             (
@@ -461,22 +445,15 @@ impl MeshRenderer {
             materials,
             cast_shadow: r.cast_shadow(),
             receive_shadow: r.receive_shadow(),
-            lightmap: binding
-                .map_or_else(|| extras.and_then(|v| v.lightmap), MeshBinding::lightmap),
-            reflection_plane: extras.and_then(|v| v.reflection_plane),
             render_layer_mask: r.render_layer_mask,
         })
     }
 
     pub fn remove(world: &mut EcsWorld, entity: Entity) {
-        world.entity_mut(entity).remove::<(Self, MeshExtras)>();
+        world.entity_mut(entity).remove::<Self>();
     }
 
-    pub fn project(
-        &self,
-        table: &MeshDescriptors,
-        extras: Option<&MeshExtras>,
-    ) -> Result<MeshRendererSpec> {
+    pub fn project(&self, table: &MeshDescriptors) -> Result<MeshRendererSpec> {
         let mesh = table.key(self.model).ok_or_else(stale)?.uid;
         let list = table.list(self);
         Ok(MeshRendererSpec {
@@ -485,8 +462,6 @@ impl MeshRenderer {
             render_layer_mask: self.render_layer_mask,
             cast_shadow: self.cast_shadow(),
             receive_shadow: self.receive_shadow(),
-            lightmap: extras.and_then(|v| v.lightmap),
-            reflection_plane: extras.and_then(|v| v.reflection_plane),
         })
     }
 }
@@ -560,7 +535,7 @@ mod tests {
         },
         residency::AssetLifecycleManager,
         scene::{
-            AssetStore, CellMembership,
+            AssetStore, CellMembership, Lightmap, PlanarReflection,
             components::mesh_definition::tests::{tower, uid},
             streaming::lod_cut::MeshBinding,
         },
@@ -614,16 +589,19 @@ mod tests {
         let detached = entities[0];
         let mut edited = spec.clone();
         edited.set_material("10", None, Some(uid("copper")));
-        edited.reflection_plane = Some([0., 1., 0., 0.]);
+        let mirror = PlanarReflection {
+            plane: [0., 1., 0., 0.],
+        };
         edited.render_layer_mask = 32;
         edited.receive_shadow = false;
-        edited.lightmap = Some(Lightmap {
+        let map = Lightmap {
             texture: uid("bake"),
             uv_transform: [1., 1., 0., 0.],
             scale: 1.,
             dual_state: false,
             baked_model: None,
-        });
+        };
+        world.entity_mut(detached).insert((map, mirror));
         MeshRenderer::install(&mut world, detached, handle, edited.clone()).unwrap();
         assert_eq!(capture(&world, detached), edited);
         assert!(world.get::<MeshBinding>(detached).is_none());
@@ -639,10 +617,10 @@ mod tests {
         assert_eq!(table.overrides.len(), 1);
         assert_eq!(size_of::<MeshRenderer>(), 16);
         println!(
-            "10000 towers: inline compact={} extras={} compat={} binding={} table={} heap={:?}",
+            "10000 towers: inline renderer={} lightmap={} planar={} binding={} table={} heap={:?}",
             size_of::<MeshRenderer>(),
-            size_of::<MeshExtras>(),
-            size_of::<MeshRenderer>(),
+            size_of::<Lightmap>(),
+            size_of::<PlanarReflection>(),
             size_of::<MeshBinding>(),
             size_of::<MeshDescriptors>(),
             table.memory()
@@ -678,7 +656,8 @@ mod tests {
         assert_eq!(world.resource::<MeshDescriptors>().references(handle), 1);
         MeshRenderer::install(&mut world, detached, handle, spec.clone()).unwrap();
         assert_eq!(capture(&world, detached), spec);
-        assert!(world.get::<MeshExtras>(detached).is_none());
+        assert_eq!(world.get::<Lightmap>(detached), Some(&map));
+        assert_eq!(world.get::<PlanarReflection>(detached), Some(&mirror));
         assert_eq!(draw(&world, detached, 2).ranges[0].material, Some(stone));
         assert_eq!(store.mesh_slot_count(), before);
         let mut lifecycle = world.resource_mut::<AssetLifecycleManager>();

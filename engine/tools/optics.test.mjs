@@ -222,7 +222,7 @@ shader = "${standardLit}"
 metallic = { type = "f32", value = 1.0 }
 roughness = { type = "f32", value = 0.04 }
 `;
-    receiver = instance(3, "Mirror", plane, reflector.names, [metal]) + "reflection_plane = [0,0,1,0]\n";
+    receiver = instance(3, "Mirror", plane, reflector.names, [metal]) + '[entities.components."falx.planar_reflection"]\nversion = 1\nplane = [0,0,1,0]\n';
   }
   return {
     ...files,

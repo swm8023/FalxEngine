@@ -1041,8 +1041,6 @@ mod tests {
                 }],
                 cast_shadow,
                 receive_shadow,
-                lightmap: None,
-                reflection_plane: None,
                 render_layer_mask: 1,
             }
         }

@@ -14,8 +14,8 @@ use crate::scene::streaming::{
     lod_cut::{InstanceMaterialOverrides, MeshBinding},
 };
 use crate::scene::{
-    AssetHandle, AssetStore, Environment, GlobalRenderParams, Light, MeshDescriptors, MeshExtras,
-    MeshRenderer, RenderCustomData, Visibility, World, WorldTransform,
+    AssetHandle, AssetStore, Environment, GlobalRenderParams, Light, MeshDescriptors, MeshRenderer,
+    PlanarReflection, RenderCustomData, Visibility, World, WorldTransform,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -107,7 +107,8 @@ type MeshChanges = (
     Renderers,
     Or<(
         Changed<MeshRenderer>,
-        Changed<MeshExtras>,
+        Changed<Lightmap>,
+        Changed<PlanarReflection>,
         Changed<Visibility>,
         Changed<MeshBinding>,
         Changed<super::skinning::SkinPose>,
@@ -228,7 +229,8 @@ impl ExtractionQueries {
         let meshes = &mut self.dirty_meshes;
         meshes.extend(self.mesh_changes.iter(ecs));
         meshes.extend(ecs.removed::<super::skinning::SkinPose>().filter(live));
-        meshes.extend(ecs.removed::<MeshExtras>().filter(live));
+        meshes.extend(ecs.removed::<Lightmap>().filter(live));
+        meshes.extend(ecs.removed::<PlanarReflection>().filter(live));
         meshes.extend(ecs.removed::<Visibility>().filter(live));
         meshes.extend(ecs.removed::<MeshBinding>().filter(live));
         meshes.extend(ecs.removed::<Lod>().filter(live));
@@ -312,54 +314,50 @@ fn mesh_proxy(
     renderer: &MeshRenderer,
     store: &AssetStore,
 ) -> Option<MeshProxyDesc> {
-    let extras = ecs.get::<MeshExtras>(entity);
     let enabled = active(ecs, entity) && ecs.get::<Visibility>(entity).is_none_or(|v| v.0);
-    let (mesh, materials, skin, lightmap, visible) =
-        if let Some(binding) = ecs.get::<MeshBinding>(entity) {
-            (
-                binding.mesh_uid()?,
-                binding
-                    .materials()
-                    .iter()
-                    .map(|id| id.map(|id| store.material_handle(id)))
-                    .collect(),
-                binding.1.clone(),
-                binding.lightmap(),
-                enabled,
-            )
+    let (mesh, materials, skin, visible) = if let Some(binding) = ecs.get::<MeshBinding>(entity) {
+        (
+            binding.mesh_uid()?,
+            binding
+                .materials()
+                .iter()
+                .map(|id| id.map(|id| store.material_handle(id)))
+                .collect(),
+            binding.1.clone(),
+            enabled,
+        )
+    } else {
+        // Only direct procedural geometry can render before the first demand pass.
+        // A logical model must wait for the selected tier's committed binding.
+        let table = ecs.get_resource::<MeshDescriptors>()?;
+        if !table.geometry_only(renderer.handle()) {
+            return None;
+        }
+        let mesh = table.key(renderer.handle())?.uid;
+        let authored = table.list(renderer).map_or(&[][..], |a| a.as_ref());
+        let gameplay = ecs
+            .get::<InstanceMaterialOverrides>(entity)
+            .map_or(&[][..], |g| g.0.as_slice());
+        let materials = if authored.is_empty() && gameplay.is_empty() {
+            Vec::new()
         } else {
-            // Only direct procedural geometry can render before the first demand pass.
-            // A logical model must wait for the selected tier's committed binding.
-            let table = ecs.get_resource::<MeshDescriptors>()?;
-            if !table.geometry_only(renderer.handle()) {
-                return None;
-            }
-            let mesh = table.key(renderer.handle())?.uid;
-            let authored = table.list(renderer).map_or(&[][..], |a| a.as_ref());
-            let gameplay = ecs
-                .get::<InstanceMaterialOverrides>(entity)
-                .map_or(&[][..], |g| g.0.as_slice());
-            let materials = if authored.is_empty() && gameplay.is_empty() {
-                Vec::new()
-            } else {
-                store
-                    .get_mesh_by_uid(mesh)
-                    .map_or_else(Vec::new, |(_, geometry)| {
-                        geometry
-                            .resolved_materials(authored, gameplay, 0)
-                            .into_iter()
-                            .map(|id| id.map(|id| store.material_handle(id)))
-                            .collect()
-                    })
-            };
-            (
-                mesh,
-                materials,
-                ecs.get::<super::skinning::SkinPose>(entity).cloned(),
-                extras.and_then(|v| v.lightmap),
-                enabled && ecs.get::<Lod>(entity).is_none(),
-            )
+            store
+                .get_mesh_by_uid(mesh)
+                .map_or_else(Vec::new, |(_, geometry)| {
+                    geometry
+                        .resolved_materials(authored, gameplay, 0)
+                        .into_iter()
+                        .map(|id| id.map(|id| store.material_handle(id)))
+                        .collect()
+                })
         };
+        (
+            mesh,
+            materials,
+            ecs.get::<super::skinning::SkinPose>(entity).cloned(),
+            enabled && ecs.get::<Lod>(entity).is_none(),
+        )
+    };
     Some(MeshProxyDesc {
         skin,
         mesh: store.mesh_handle(mesh),
@@ -367,8 +365,8 @@ fn mesh_proxy(
         visible,
         cast_shadow: renderer.cast_shadow(),
         receive_shadow: renderer.receive_shadow(),
-        lightmap,
-        reflection_plane: extras.and_then(|v| v.reflection_plane),
+        lightmap: ecs.get::<Lightmap>(entity).copied(),
+        reflection_plane: ecs.get::<PlanarReflection>(entity).map(|r| r.plane),
         render_layer_mask: renderer.render_layer_mask,
         custom_data: ecs
             .get::<RenderCustomData>(entity)
@@ -976,7 +974,20 @@ mod tests {
             scale: [3., 1., 2.],
             ..Default::default()
         };
-        let e = world.ecs.spawn((crate::scene::Parent(parent), local)).id();
+        let map = Lightmap {
+            texture: AssetUid::deterministic("test.sync", "chart"),
+            uv_transform: [1., 1., 0., 0.],
+            scale: 1.,
+            dual_state: true,
+            baked_model: Some((base.matrices().0 * local.matrices().0).to_cols_array()),
+        };
+        let mirror = PlanarReflection {
+            plane: [0., 1., 0., 0.],
+        };
+        let e = world
+            .ecs
+            .spawn((crate::scene::Parent(parent), local, map, mirror))
+            .id();
         propagate_transforms(&mut world.ecs, Tick::new(0));
         let delta = extract_world_delta(&mut world, &assets);
         assert_eq!(delta.transforms.len(), 2);
@@ -1002,6 +1013,9 @@ mod tests {
             .apply_delta(extract_world_delta(&mut world, &assets))
             .unwrap();
         let initial = scene.draw_items_snapshot();
+        assert_eq!(initial[0].lightmap, Some(map));
+        assert_eq!(initial[0].reflection_plane, Some(mirror.plane));
+        assert!(map.applies_to(initial[0].model));
         assert_eq!(NORMAL_EVALUATIONS.get(), 1);
         let reference = base.matrices().0 * local.matrices().0;
         assert!(initial[0].model.abs_diff_eq(reference, 1e-5));
@@ -1023,6 +1037,8 @@ mod tests {
         assert_eq!(delta.transforms.len(), 1);
         scene.apply_delta(delta).unwrap();
         let moved = scene.draw_items_snapshot();
+        assert!(!map.applies_to(moved[0].model));
+        assert_eq!(moved[0].reflection_plane, Some(mirror.plane));
         assert_ne!(moved[0].world_center, initial[0].world_center);
         assert_eq!(moved[0].normal_to_world, initial[0].normal_to_world);
         assert_eq!(NORMAL_EVALUATIONS.get(), 1);

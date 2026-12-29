@@ -47,6 +47,8 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<Stacking>()?;
     r.register::<HitTest>()?;
     r.register::<MeshRenderer>()?;
+    r.register::<Lightmap>()?;
+    r.register::<PlanarReflection>()?;
     r.register::<Light>()?;
     r.register::<Environment>()?;
     r.register::<BakedLightOccluder>()?;
@@ -179,6 +181,19 @@ impl Record {
                     "entity {} {}: {err}",
                     self.id,
                     MeshRendererSpec::KEY
+                ))
+            })?;
+        }
+        if let Some(map) = self.read::<Lightmap>()? {
+            map.validate()
+                .map_err(|err| Error(format!("entity {} {}: {err}", self.id, Lightmap::KEY)))?;
+        }
+        if let Some(mirror) = self.read::<PlanarReflection>()? {
+            mirror.validate().map_err(|err| {
+                Error(format!(
+                    "entity {} {}: {err}",
+                    self.id,
+                    PlanarReflection::KEY
                 ))
             })?;
         }
@@ -352,6 +367,64 @@ mod tests {
     }
 
     #[test]
+    fn independent_render_attachments_roundtrip_and_collect_only_used_textures() {
+        use crate::fileloader::uid::ResourceKind;
+        let texture = AssetUid::deterministic("tex", "chart");
+        let mesh = AssetUid::deterministic("mesh", "receiver");
+        for mask in 0..4 {
+            let mut doc = fixture();
+            let row = &mut doc.entities[0];
+            row.put(MeshRendererSpec::new(mesh));
+            if mask & 1 != 0 {
+                row.components.insert(
+                    "falx.lightmap".into(),
+                    json!({
+                        "version":1, "texture":texture, "uv_transform":[0.5,0.25,0.125,0.0],
+                        "scale":3.125, "dual_state": mask == 3
+                    }),
+                );
+            }
+            if mask & 2 != 0 {
+                row.components.insert(
+                    "falx.planar_reflection".into(),
+                    json!({
+                        "version":1, "plane":[0.0,1.0,0.0,-0.375]
+                    }),
+                );
+            }
+            doc.normalize().unwrap();
+            let mut reopened: Document =
+                serde_json::from_value(doc.to_compact_value().unwrap()).unwrap();
+            reopened.normalize().unwrap();
+            assert_eq!(reopened, doc);
+            let row = &mut reopened.entities[1];
+            assert_eq!(row.dependencies().contains(&texture), mask & 1 != 0);
+            assert_eq!(
+                row.initial_stream_dependencies()
+                    .contains(&(texture, ResourceKind::Texture)),
+                mask & 1 != 0
+            );
+            let mut ecs = EcsWorld::new();
+            let e = ecs.spawn_empty().id();
+            row.install(&mut ecs, e).unwrap();
+            (registry().get(MeshRendererSpec::KEY).unwrap().remove)(&mut ecs, e);
+            row.components.remove(MeshRendererSpec::KEY);
+            assert!(row.initial_stream_dependencies().is_empty());
+            assert_eq!(row.dependencies().contains(&texture), mask & 1 != 0);
+            for key in ["falx.lightmap", "falx.planar_reflection"] {
+                let desc = registry().get(key).unwrap();
+                assert_eq!(desc.version, 1);
+                assert_eq!(
+                    (desc.read)(&ecs, e).unwrap().as_ref(),
+                    row.components.get(key)
+                );
+                (desc.remove)(&mut ecs, e);
+                assert!((desc.read)(&ecs, e).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn pose_source_roundtrip_preserves_defaults_and_fixed_axis_radians() {
         use crate::ecs::Tick;
         use crate::scene::{WorldTransform, hierarchy::propagate_transforms};
@@ -486,7 +559,7 @@ mod tests {
         doc.version = 1;
         assert!(doc.normalize().is_err());
         doc.version = 2;
-        for field in ["materials", "lod_meshes"] {
+        for field in ["materials", "lod_meshes", "lightmap", "reflection_plane"] {
             let mut data = json!({"mesh": doc.uid});
             data[field] = json!([]);
             doc.entities[0]
@@ -548,6 +621,8 @@ mod tests {
         check::<Environment>();
         check::<Camera>();
         check::<MeshRenderer>();
+        check::<Lightmap>();
+        check::<PlanarReflection>();
         check::<Level>();
         check::<LodSpec>();
         check::<CellBox>();
@@ -826,8 +901,6 @@ mod tests {
             mesh,
             cast_shadow: true,
             receive_shadow: true,
-            lightmap: None,
-            reflection_plane: None,
             render_layer_mask: 1,
         });
         e1.put(LightSpec {

@@ -323,15 +323,11 @@ impl FrameRendererLists {
                 });
             }
 
-            let map = obj.lightmap.filter(|m| {
-                m.baked_model
-                    .is_none_or(|a| obj.model.abs_diff_eq(Mat4::from_cols_array(&a), 0.0001))
-            });
+            let map = obj.lightmap.filter(|m| m.applies_to(obj.model));
             let mut lightmap_view = default_white.clone();
             let mut scale = 0.0_f32;
             let mut lightmap_flags = 0;
             if let Some(m) = map
-                && m.scale > 0.
                 && (!m.dual_state || m.validate().is_ok())
                 && let Some(texture) = cache.texture_by_uid(device, &pass.assets, m.texture)?
                 && texture.dimension == CookedTextureDimension::D2

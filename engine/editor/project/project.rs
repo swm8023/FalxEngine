@@ -38,8 +38,6 @@ pub(crate) fn new_renderer(
         material_overrides: vec![],
         cast_shadow,
         receive_shadow: true,
-        lightmap: None,
-        reflection_plane: None,
         render_layer_mask: 1,
     };
     renderer.set_material("main", None, main_material);

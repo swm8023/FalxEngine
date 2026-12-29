@@ -294,8 +294,6 @@ fn block(index: u32) -> CellAsset {
                 material_overrides,
                 cast_shadow: true,
                 receive_shadow: true,
-                lightmap: None,
-                reflection_plane: None,
                 render_layer_mask: 1,
             });
             model

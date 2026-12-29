@@ -18,7 +18,6 @@ pub(crate) struct Inputs {
 
 #[derive(crate::ecs::system::SystemParam)]
 pub(crate) struct Removals<'w, 's> {
-    extras: RemovedComponents<'w, 's, MeshExtras>,
     renderer: RemovedComponents<'w, 's, MeshRenderer>,
     visibility: RemovedComponents<'w, 's, Visibility>,
     mode: RemovedComponents<'w, 's, AssetLoadMode>,
@@ -39,7 +38,6 @@ type InputTicks = (
     Option<Ref<'static, HlodMember>>,
     Option<Ref<'static, HlodProxy>>,
     Option<Ref<'static, MeshRenderer>>,
-    Option<Ref<'static, MeshExtras>>,
     Option<Ref<'static, Visibility>>,
     Option<Ref<'static, AssetLoadMode>>,
     Option<Ref<'static, LevelActivity>>,
@@ -80,7 +78,6 @@ impl Changes<'_, '_> {
                 member,
                 proxy,
                 renderer,
-                extras,
                 visibility,
                 mode,
                 level,
@@ -95,7 +92,6 @@ impl Changes<'_, '_> {
                     lod.map(|c| c.changed_ticks_slice()),
                     member.map(|c| c.changed_ticks_slice()),
                     proxy.map(|c| c.changed_ticks_slice()),
-                    extras.map(|c| c.changed_ticks_slice()),
                     renderer.map(|c| c.changed_ticks_slice()),
                     visibility.map(|c| c.changed_ticks_slice()),
                     mode.map(|c| c.changed_ticks_slice()),
@@ -122,7 +118,6 @@ impl Changes<'_, '_> {
                 member,
                 proxy,
                 renderer,
-                extras,
                 visibility,
                 mode,
                 level,
@@ -135,7 +130,6 @@ impl Changes<'_, '_> {
                 if lod.as_ref().is_some_and(DetectChanges::is_changed)
                     || member.is_some_and(|m| m.is_changed())
                     || proxy.is_some_and(|p| p.is_changed())
-                    || extras.is_some_and(|c| c.is_changed())
                     || renderer.is_some_and(|c| c.is_changed())
                     || visibility.is_some_and(|c| c.is_changed())
                     || mode.is_some_and(|c| c.is_changed())
@@ -387,7 +381,6 @@ pub(crate) fn prepare_lod(
             work.changed_inputs.insert(e, lod);
         }
     };
-    removed.extras.read().for_each(&mut record_removal);
     removed.renderer.read().for_each(&mut record_removal);
     removed.visibility.read().for_each(&mut record_removal);
     removed.mode.read().for_each(&mut record_removal);

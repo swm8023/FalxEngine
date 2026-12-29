@@ -26,6 +26,8 @@ const FALLBACK_LABELS: Record<string, string> = {
   "falx.light": "Light",
   "falx.environment": "Environment & IBL",
   "falx.mesh_renderer": "MeshRenderer",
+  "falx.lightmap": "静态光照图",
+  "falx.planar_reflection": "平面反射",
   "falx.animator": "Animator",
   "falx.ui_document": "UiDocument",
   "falx.editor_only": "仅编辑器",
@@ -34,6 +36,8 @@ const FALLBACK_LABELS: Record<string, string> = {
 
 const COMPONENT_COLORS: Record<string, string> = {
   "falx.mesh_renderer": "var(--kind-mesh)",
+  "falx.lightmap": "var(--kind-light)",
+  "falx.planar_reflection": "var(--kind-ibl)",
   "falx.light": "var(--kind-light)",
   "falx.camera": "var(--kind-camera)",
   "falx.environment": "var(--kind-ibl)",
@@ -138,6 +142,14 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
         const uid = first("Mesh");
         return uid ? { value: { mesh: uid } } : { missingKind: "Mesh", missingReason: "工程中暂无网格资产" };
       }
+      case "falx.lightmap": {
+        const texture = first("Texture");
+        return texture
+          ? { value: { texture, uv_transform: [1, 1, 0, 0], scale: 1, dual_state: false } }
+          : { missingKind: "Texture", missingReason: "工程中暂无纹理资产，请先导入光照图纹理" };
+      }
+      case "falx.planar_reflection":
+        return { value: { plane: [0, 1, 0, 0] } };
       case "falx.animator": {
         const uid = first("AnimationClip");
         return uid ? { value: { clip: uid } } : { missingKind: "AnimationClip", missingReason: "工程中暂无动画片段资产" };

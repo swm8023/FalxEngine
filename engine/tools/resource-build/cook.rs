@@ -641,7 +641,7 @@ fn cook_project(
 /// Validate the final platform texture, including cache hits and partitioned scenes.
 /// A page may be shared by many renderers, so scan its AO channel only once.
 fn validate_dual_state_lightmaps(assets: &BTreeMap<AssetUid, CookedAsset>) -> Result<()> {
-    use falx_runtime::fileloader::cooked::{CookedPixelFormat, Lightmap, MeshRendererData};
+    use falx_runtime::fileloader::cooked::{CookedPixelFormat, Lightmap};
 
     let mut checked = BTreeSet::new();
     for asset in assets.values() {
@@ -652,7 +652,7 @@ fn validate_dual_state_lightmaps(assets: &BTreeMap<AssetUid, CookedAsset>) -> Re
             _ => continue,
         };
         for row in rows {
-            let Some(map) = row.read::<MeshRendererData>()?.and_then(|mr| mr.lightmap) else {
+            let Some(map) = row.read::<Lightmap>()? else {
                 continue;
             };
             if !map.dual_state || !checked.insert(map.texture) {
@@ -1161,7 +1161,7 @@ mod tests {
     fn dual_state_lightmap_roundtrips_both_cookers_and_checks_texture() {
         use crate::registry::scan_workspace;
         use crate::store::MemoryWorkspaceStore;
-        use falx_runtime::fileloader::cooked::{MeshRendererData, SceneAsset};
+        use falx_runtime::fileloader::cooked::{Lightmap, PlanarReflection, SceneAsset};
 
         let scene_uid = AssetUid::deterministic("test", "dual-state-scene");
         let tex_uid = AssetUid::deterministic("test", "dual-state-page");
@@ -1183,8 +1183,11 @@ id=1
 "falx.name"={{version=1,value="Wall"}}
 "falx.hierarchy"={{version=1,order=0}}
 "falx.transform"={{version=1}}
-"falx.mesh_renderer"={{version=1,mesh="{mesh}",lightmap={{texture="{tex_uid}",scale=4.0,uv_transform=[0.5,1.0,0.25,0.0]{flag}}}}}
-"#);
+"falx.mesh_renderer"={{version=1,mesh="{mesh}"}}
+"falx.lightmap"={{version=1,texture="{tex_uid}",scale=4.0,uv_transform=[0.5,1.0,0.25,0.0]{flag}}}
+"falx.planar_reflection"={{version=1,plane=[0.0,1.0,0.0,-0.375]}}
+"#
+            );
             let source = SceneToml::parse(path, src.as_bytes()).unwrap();
             let saved = source.to_toml_bytes().unwrap();
             assert_eq!(String::from_utf8_lossy(&saved).contains("dual_state"), dual);
@@ -1220,7 +1223,14 @@ id=1
                     let bytes = scene.encode().unwrap();
                     assert_eq!(&bytes[8..12], &8u32.to_le_bytes());
                     let decoded = SceneAsset::decode(&bytes).unwrap();
-                    let map = decoded.entities[0].require::<MeshRendererData>().unwrap().lightmap.unwrap();
+                    let map = decoded.entities[0].require::<Lightmap>().unwrap();
+                    assert_eq!(
+                        decoded.entities[0]
+                            .require::<PlanarReflection>()
+                            .unwrap()
+                            .plane,
+                        [0., 1., 0., -0.375]
+                    );
                     assert_eq!(map.dual_state, dual);
                     assert_eq!(map.texture, tex_uid);
                     assert_eq!(map.uv_transform, [0.5, 1., 0.25, 0.]);

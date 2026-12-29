@@ -863,8 +863,6 @@ mod tests {
                         mesh: builtin_uids::cube_mesh(),
                         cast_shadow: true,
                         receive_shadow: true,
-                        lightmap: None,
-                        reflection_plane: None,
                         render_layer_mask: crate::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK,
                     }),
                     light: None,
@@ -943,7 +941,7 @@ mod tests {
         let mesh = ecs
             .get::<crate::scene::MeshRenderer>(cube_entity)
             .unwrap()
-            .project(ecs.resource::<crate::scene::MeshDescriptors>(), None)
+            .project(ecs.resource::<crate::scene::MeshDescriptors>())
             .unwrap();
         let next_slot = ecs.despawn_no_free(cube_entity).unwrap();
         let replacement = ecs.spawn_at(next_slot, moved).unwrap().id();

@@ -4,8 +4,8 @@ use crate::ecs::{
 };
 use crate::fileloader::{
     cooked::{
-        CellAsset, CellId, IblAsset, LightData, Lightmap, MeshAsset, PreparedRecord,
-        ReflectionProbe, ResolvedMaterialV2, SceneAsset, WorldManifest,
+        CellAsset, CellId, IblAsset, LightData, MeshAsset, PreparedRecord, ReflectionProbe,
+        ResolvedMaterialV2, SceneAsset, WorldManifest,
     },
     ecs_asset::{PersistentId, Record},
 };
@@ -16,7 +16,7 @@ use crate::foundation::{
 use crate::residency::AssetLifecycleManager;
 use std::collections::HashMap;
 use streaming::lod_cut::{
-    FixedBounds, FixedPlacement,
+    FixedBounds, FixedPlacement, LightmapLease,
     rules::{LodRule, LodRuleTable, RuleEdit},
 };
 
@@ -32,10 +32,11 @@ pub mod streaming;
 pub use crate::application::FrameView;
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
-pub use components::{BakedLightOccluder, CellBox, Level, LodSpec, Pose, TransformAnimator};
-pub use mesh_descriptors::{
-    MeshDescriptors, MeshExtras, MeshHandle, MeshKey, MeshRemap, MeshRenderer,
+pub use components::{
+    BakedLightOccluder, CellBox, Level, Lightmap, LodSpec, PlanarReflection, Pose,
+    TransformAnimator,
 };
+pub use mesh_descriptors::{MeshDescriptors, MeshHandle, MeshKey, MeshRemap, MeshRenderer};
 pub use streaming::{
     ActiveCell, Cell, CellMembership, CellRuntime, CellStatus, DataLayerMembership,
     EntityAssetLeases, GroupResidencyState, GroupResidencyTable, HlodMember, HlodProxy,
@@ -150,9 +151,6 @@ pub struct MeshProjection {
     pub materials: Vec<Option<AssetHandle<ResolvedMaterialV2>>>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
-    pub lightmap: Option<Lightmap>,
-    /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
-    pub reflection_plane: Option<[f32; 4]>,
     pub render_layer_mask: u32,
 }
 
@@ -795,7 +793,7 @@ impl World {
         // Adjacent siblings usually have the same component layout. Only
         // probe absent receipt types and Level once per archetype run.
         let mut previous = None;
-        let (mut level, mut lod, mut fixed) = (false, false, false);
+        let (mut level, mut lod, mut fixed, mut lightmap) = (false, false, false, false);
         let mut children = DepartingChildren::default();
         for &entity in entities {
             let Ok(owner) = self.ecs.get_entity_mut(entity) else {
@@ -807,6 +805,7 @@ impl World {
                 level = close_levels && owner.get::<components::LevelSpec>().is_some();
                 lod = owner.get::<LodLeases>().is_some();
                 fixed = owner.get::<EntityAssetLeases>().is_some();
+                lightmap = owner.get::<LightmapLease>().is_some();
             }
             let (parent, proxy) = if level {
                 children.apply(&mut self.ecs, None);
@@ -815,9 +814,16 @@ impl World {
                 let Ok(owner) = self.ecs.get_entity_mut(entity) else {
                     continue;
                 };
-                Self::release_receipts(owner, lifecycle, departed.as_deref_mut(), true, true)
-            } else if lod || fixed {
-                Self::release_receipts(owner, lifecycle, departed.as_deref_mut(), lod, fixed)
+                Self::release_receipts(owner, lifecycle, departed.as_deref_mut(), true, true, true)
+            } else if lod || fixed || lightmap {
+                Self::release_receipts(
+                    owner,
+                    lifecycle,
+                    departed.as_deref_mut(),
+                    lod,
+                    fixed,
+                    lightmap,
+                )
             } else {
                 continue;
             };
@@ -841,7 +847,16 @@ impl World {
         mut departed: Option<&mut streaming::demand::Departed>,
         lod: bool,
         fixed: bool,
+        lightmap: bool,
     ) -> (Option<u32>, Option<u32>) {
+        if lightmap
+            && let Some(lease) = owner
+                .get_mut::<LightmapLease>()
+                .and_then(|mut v| v.0.take())
+            && let Some(mgr) = lifecycle.as_deref_mut()
+        {
+            mgr.release_lease(lease);
+        }
         let mut child_dec = None;
         let mut proxy_clear = None;
         let target = lod

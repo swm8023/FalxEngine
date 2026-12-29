@@ -741,13 +741,11 @@ pub fn editor_set_entity_shadows(id: u32, cast: bool, receive: bool) -> i32 {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_reflection_plane(id: u32) -> i32 {
     match serde_json::from_slice::<Option<[f32; 4]>>(&runtime::input()) {
-        Ok(plane) => map_edit(|tx, app| {
-            tx.component(app, vec![id], "falx.mesh_renderer", true, |v| {
-                let renderer = v.as_mut().ok_or_else(|| Error("missing renderer".into()))?;
-                renderer["reflection_plane"] = json!(plane);
-                Ok(())
-            })
-        }),
+        Ok(plane) => map_component(
+            id,
+            "falx.planar_reflection",
+            plane.map(|plane| json!({ "plane":plane })),
+        ),
         Err(e) => runtime::result(Err(Error(format!("invalid plane JSON: {e}")))),
     }
 }

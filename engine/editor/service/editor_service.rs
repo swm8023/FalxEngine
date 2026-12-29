@@ -1537,7 +1537,11 @@ impl Editor {
         })
     }
     pub fn set_reflection_plane(&mut self, id: u32, plane: Option<[f32; 4]>) -> Result<()> {
-        self.edit_mesh(id, |m| m.reflection_plane = plane)
+        self.change_component(
+            id,
+            "falx.planar_reflection",
+            plane.map(|plane| json!({ "plane":plane })),
+        )
     }
     pub fn set_entity_light(&mut self, id: u32, light: LightToml) -> Result<()> {
         self.transaction_active_scene(|_, s| {
@@ -2134,6 +2138,118 @@ mod tests {
         assert_eq!(redo.added.len(), 3);
         editor.redo().unwrap();
         assert_eq!(editor.project.active_scene_toml().unwrap(), deleted);
+    }
+
+    #[test]
+    fn migrated_receivers_edit_undo_save_reopen_and_preview_independently() {
+        use falx_runtime::scene::{Lightmap, PlanarReflection};
+
+        // Output of migrate_cell_components.py on test_migrate_cell_components.LEGACY_SCENE.
+        const PATH: &str = "assets/scenes/receivers.scene.toml";
+        let bytes = include_bytes!("tests/attachments.scene.toml");
+        let input = SceneToml::parse(PATH, bytes).unwrap();
+        let mut files = DirectoryProject::new("Receivers").files;
+        files.insert(PATH.into(), bytes.to_vec());
+        let mut project = DirectoryProject::from_files(files).unwrap();
+        project.switch_scene(input.uid).unwrap();
+        let mut ed = Editor::new(project);
+        let texture = AssetUid::parse("02e190e2-6e96-54b2-84a4-dbee6f324553").unwrap();
+        let preview = ed.project.preview_scene().unwrap();
+        assert_eq!(preview.entities, input.entities);
+        assert_eq!(
+            preview
+                .dependencies()
+                .iter()
+                .filter(|&&id| id == texture)
+                .count(),
+            1
+        );
+        for (i, r) in preview.entities.iter().enumerate() {
+            assert_eq!(r.id, [3, 5, 7, 9][i]);
+            let renderer = r.require::<MeshRendererToml>().unwrap();
+            assert_eq!(renderer.mesh, builtin_uids::cube_mesh());
+            assert!(renderer.cast_shadow && !renderer.receive_shadow);
+            assert_eq!(renderer.render_layer_mask, 1);
+            let slot = &renderer.material_overrides[0];
+            assert_eq!(
+                (&*slot.slot, slot.lod, slot.material),
+                ("main", Some(0), builtin_uids::default_material())
+            );
+            let map = r.read::<Lightmap>().unwrap();
+            assert_eq!(map.is_some(), i & 1 != 0);
+            if let Some(map) = map {
+                assert_eq!(map.texture, texture);
+                assert_eq!(map.uv_transform, [0.5, 0.25, 0.125, 0.]);
+                assert_eq!(map.scale, 3.125);
+                assert_eq!(map.dual_state, i == 3);
+                assert_eq!(
+                    map.baked_model,
+                    (i == 3).then(|| r.require::<Pose>().unwrap().matrices().0.to_cols_array())
+                );
+            }
+            assert_eq!(
+                r.read::<PlanarReflection>().unwrap().map(|v| v.plane),
+                (i & 2 != 0).then_some([0., 1., 0., -0.375])
+            );
+        }
+
+        let row = |ed: &Editor| ed.project.active_scene_toml().unwrap().entities[0].clone();
+        let full = &input.entities[3].components;
+        ed.change_component(3, Lightmap::KEY, Some(full[Lightmap::KEY].clone()))
+            .unwrap();
+        ed.set_reflection_plane(3, Some([0., 1., 0., -0.375]))
+            .unwrap();
+        let both = row(&ed);
+        for key in [Lightmap::KEY, PlanarReflection::KEY] {
+            assert_eq!(both.components[key], full[key]);
+            ed.change_component(3, key, None).unwrap();
+            let mut without = both.clone();
+            without.components.remove(key);
+            assert_eq!(row(&ed), without);
+            ed.undo().unwrap();
+            assert_eq!(row(&ed), both);
+            ed.redo().unwrap();
+            assert_eq!(row(&ed), without);
+            ed.undo().unwrap();
+        }
+        assert!(ed.set_reflection_plane(3, Some([0.; 4])).is_err());
+        assert!(
+            ed.edit_component_field(
+                3,
+                Lightmap::KEY,
+                None,
+                &["uv_transform".into()],
+                Some(json!([1, 1, 1, 0]))
+            )
+            .is_err()
+        );
+        assert_eq!(row(&ed), both);
+        let replacement = AssetUid::deterministic("test", "new-bake");
+        ed.edit_component_field(
+            3,
+            Lightmap::KEY,
+            None,
+            &["texture".into()],
+            Some(json!(replacement)),
+        )
+        .unwrap();
+        ed.set_reflection_plane(3, Some([0., 0., 1., -0.5]))
+            .unwrap();
+        let saved = ed.project.to_zip_bytes().unwrap();
+        let mut reopened = DirectoryProject::from_zip_bytes(&saved).unwrap();
+        reopened.switch_scene(input.uid).unwrap();
+        let play = reopened.active_scene_toml().unwrap().to_cooked().unwrap();
+        assert_eq!(play.entities, ed.project.preview_scene().unwrap().entities);
+        let r = &play.entities[0];
+        assert_eq!(r.require::<Lightmap>().unwrap().texture, replacement);
+        assert_eq!(
+            r.require::<PlanarReflection>().unwrap().plane,
+            [0., 0., 1., -0.5]
+        );
+        assert_eq!(
+            r.components[MeshRendererToml::KEY],
+            input.entities[0].components[MeshRendererToml::KEY]
+        );
     }
 
     #[test]

@@ -723,10 +723,7 @@ export class MockEngineBridge implements EngineBridge {
   }
 
   setReflectionPlane(id: number, plane: [number, number, number, number] | null): void {
-    const mesh = this.entities.find(e => e.id === id)?.mesh_renderer;
-    if (!mesh) return;
-    this.pushUndo();
-    mesh.reflection_plane = plane ?? undefined;
+    this.changeComponent(id, "falx.planar_reflection", plane ? { version: 1, plane } : null);
   }
 
   setEntityLight(id: number, light: unknown): void {

@@ -2,7 +2,7 @@
 //! row) are retained. A path is relative to the World, even for a child document.
 use super::*;
 use falx_runtime::scene::{
-    MeshDescriptors, MeshExtras, MeshRenderer,
+    MeshDescriptors, MeshRenderer,
     components::{LodSpec, MeshDefinition},
 };
 use falx_runtime::{
@@ -824,7 +824,9 @@ impl WorldCommand for ApplyPatch {
     fn apply(self, app: &mut Application) -> Result<()> {
         use falx_runtime::{
             fileloader::ecs_asset::{PersistentId, decode},
-            scene::{Level, WorldTransform, components::MeshRendererSpec},
+            scene::{
+                Level, Lightmap, PlanarReflection, WorldTransform, components::MeshRendererSpec,
+            },
         };
         let Self {
             edit,
@@ -875,6 +877,12 @@ impl WorldCommand for ApplyPatch {
                         definition.validate_renderer("edit", id, &spec)?;
                         mesh = Some(spec);
                     }
+                    if key == Lightmap::KEY {
+                        decode::<Lightmap>(v)?.validate()?;
+                    }
+                    if key == PlanarReflection::KEY {
+                        decode::<PlanarReflection>(v)?.validate()?;
+                    }
                     if key == Pose::KEY {
                         ensure(decode::<Pose>(v)?.valid(), "invalid transform")?;
                     }
@@ -911,10 +919,7 @@ impl WorldCommand for ApplyPatch {
             && let Some(e) = target
             && let Some(renderer) = w.ecs.get::<MeshRenderer>(e)
         {
-            let spec = renderer.project(
-                w.ecs.resource::<MeshDescriptors>(),
-                w.ecs.get::<MeshExtras>(e),
-            )?;
+            let spec = renderer.project(w.ecs.resource::<MeshDescriptors>())?;
             definition.validate_renderer("edit", id, &spec)?;
             mesh = Some(spec);
         }
@@ -1228,6 +1233,90 @@ mod tests {
                 .material,
             material
         );
+    }
+
+    #[test]
+    fn attachment_patches_preserve_renderer_and_each_other_in_play_and_undo() {
+        use falx_runtime::{
+            fileloader::ecs_asset::PersistentId,
+            scene::{Lightmap, PlanarReflection},
+        };
+        let id = WorldId(1);
+        let map = AssetUid::generate(52, 9);
+        let mut app = Application::default();
+        let mut w = World::new(id);
+        w.set_root_scene_uid(map);
+        let e = w.ecs.spawn((PersistentId(1), Pose::default())).id();
+        w.source_id_to_entity.insert(1, e);
+        MeshRenderer::install_geometry(
+            &mut w.ecs,
+            e,
+            MeshRendererToml::new(builtin_uids::cube_mesh()),
+        )
+        .unwrap();
+        let handle = w.ecs.get::<MeshRenderer>(e).unwrap().handle();
+        app.worlds.insert(id, w);
+        let mut tx = EditorChanges::attach(
+            &app,
+            id,
+            MapRequest {
+                project_id: "p".into(),
+                revision: "v".into(),
+                map,
+                platform: CookPlatform::Pc,
+                purpose: Purpose::Edit,
+                patches: vec![],
+            },
+            false,
+        )
+        .unwrap();
+        let set = |tx: &mut EditorChanges, app: &mut Application, key: &str, value| {
+            tx.component(app, vec![1], key, true, |v| {
+                *v = value;
+                Ok(())
+            })
+        };
+        let texture = AssetUid::generate(52, 42);
+        let chart = json!({"texture":texture,"uv_transform":[1,1,0,0],"scale":1,"dual_state":true});
+        assert!(
+            set(
+                &mut tx,
+                &mut app,
+                PlanarReflection::KEY,
+                Some(json!({"plane":[0,0,0,0]}))
+            )
+            .is_err()
+        );
+        assert!(!tx.dirty());
+        set(&mut tx, &mut app, Lightmap::KEY, Some(chart)).unwrap();
+        set(
+            &mut tx,
+            &mut app,
+            PlanarReflection::KEY,
+            Some(json!({"plane":[0,1,0,0]})),
+        )
+        .unwrap();
+        for key in [Lightmap::KEY, PlanarReflection::KEY] {
+            set(&mut tx, &mut app, key, None).unwrap();
+            assert!(
+                (registry().get(key).unwrap().read)(&app.worlds[&id].ecs, e)
+                    .unwrap()
+                    .is_none()
+            );
+            tx.undo(&mut app).unwrap();
+            let snapshot = tx.play_request().unwrap();
+            let patch = snapshot.patches[0].after.as_ref().unwrap();
+            assert_eq!(patch.len(), 2);
+            assert_eq!(
+                patch[Lightmap::KEY].as_ref().unwrap()["texture"],
+                json!(texture)
+            );
+            assert!(patch[PlanarReflection::KEY].is_some());
+            assert_eq!(
+                app.worlds[&id].ecs.get::<MeshRenderer>(e).unwrap().handle(),
+                handle
+            );
+        }
     }
 
     #[test]

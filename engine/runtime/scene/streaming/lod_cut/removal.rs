@@ -12,6 +12,16 @@ pub(super) struct Detached {
     proxies: Vec<u32>,
 }
 
+pub(super) fn lightmap_removed(mut ecs: DeferredWorld, event: HookContext) {
+    if let Some(lease) = ecs
+        .get_mut::<LightmapLease>(event.entity)
+        .and_then(|mut v| v.0.take())
+        && let Some(mut work) = ecs.get_resource_mut::<BindingWork>()
+    {
+        work.detached.leases.push(lease);
+    }
+}
+
 pub(super) fn fixed_removed(mut ecs: DeferredWorld, event: HookContext) {
     let Some(mut owner) = ecs.get_mut::<EntityAssetLeases>(event.entity) else {
         return;

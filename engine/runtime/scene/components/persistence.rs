@@ -9,7 +9,7 @@ use crate::{
     },
     foundation::{CameraPose, PipelineId, TargetId},
     residency::AssetLoadMode,
-    scene::{AssetHandle, MeshDescriptors, MeshExtras},
+    scene::{AssetHandle, MeshDescriptors},
 };
 
 pub(super) mod clip_uid {
@@ -152,6 +152,6 @@ impl ComponentFields for MeshRendererSpec {
         let table = world
             .get_resource::<MeshDescriptors>()
             .ok_or_else(|| Error("missing MeshDescriptors during capture".into()))?;
-        encode(&renderer.project(table, world.get::<MeshExtras>(entity))?).map(Some)
+        encode(&renderer.project(table)?).map(Some)
     }
 }

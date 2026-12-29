@@ -23,7 +23,6 @@ impl BindingInputs<'_> {
         mesh: AssetUid,
         palette: &[Option<AssetUid>],
         lod: u8,
-        lightmap: Option<Lightmap>,
     ) -> PreparedMesh {
         let geometry = store.get_mesh_by_uid(mesh);
         let materials = if self.resolved {
@@ -58,12 +57,6 @@ impl BindingInputs<'_> {
                 }
             }
         }
-        if let Some(lm) = lightmap
-            && !lm.texture.is_nil()
-            && !assets.contains(&(lm.texture, ResourceKind::Texture))
-        {
-            assets.push((lm.texture, ResourceKind::Texture));
-        }
         PreparedMesh {
             mesh,
             resolved: self.resolved,
@@ -71,7 +64,6 @@ impl BindingInputs<'_> {
             gameplay: self.gameplay.into(),
             lod,
             materials,
-            lightmap: lightmap.map(Box::new),
             assets,
             versions,
         }
@@ -84,10 +76,8 @@ impl PreparedMesh {
         input: &BindingInputs<'_>,
         mesh: AssetUid,
         palette: &[Option<AssetUid>],
-        lightmap: Option<Lightmap>,
     ) -> bool {
         self.mesh == mesh
-            && self.lightmap.as_deref() == lightmap.as_ref()
             && self.resolved == input.resolved
             && (!self.resolved || self.materials == palette)
             && self.authored.as_ref() == input.authored
@@ -216,19 +206,12 @@ impl MaterialPool<'_> {
         mesh: AssetUid,
         palette: &[Option<AssetUid>],
         lod: u8,
-        lightmap: Option<Lightmap>,
         stats: &mut BindingStats,
     ) -> Arc<PreparedMesh> {
         let mut key = FixedHasher.build_hasher();
         mesh.hash(&mut key);
         input.resolved.hash(&mut key);
         palette.hash(&mut key);
-        if let Some(lm) = lightmap {
-            lm.texture.hash(&mut key);
-            lm.uv_transform.map(f32::to_bits).hash(&mut key);
-            lm.scale.to_bits().hash(&mut key);
-            lm.baked_model.map(|m| m.map(f32::to_bits)).hash(&mut key);
-        }
         input.authored.map(Arc::as_ptr).hash(&mut key);
         hash_slots(input.gameplay, &mut key);
         let by_lod = input
@@ -250,7 +233,7 @@ impl MaterialPool<'_> {
         let (cached, meshes, materials) = &mut *slot;
         if let Some(graph) = cached.upgrade()
             && graph.lod == lod
-            && graph.matches_inputs(input, mesh, palette, lightmap)
+            && graph.matches_inputs(input, mesh, palette)
             && ((*meshes == mesh_generation && *materials == material_generation)
                 || graph.versions_match(
                     self.store,
@@ -263,7 +246,7 @@ impl MaterialPool<'_> {
             return graph;
         }
         stats.materials_rebuilt += 1;
-        let graph = Arc::new(input.resolve(self.store, mesh, palette, lod, lightmap));
+        let graph = Arc::new(input.resolve(self.store, mesh, palette, lod));
         *slot = (Arc::downgrade(&graph), mesh_generation, material_generation);
         graph
     }
@@ -529,7 +512,6 @@ pub(crate) fn material_demand(
     mut commands: Commands,
     mut renderers: Query<(
         Option<&MeshRenderer>,
-        Option<&MeshExtras>,
         Option<(
             &mut LodLeases,
             &LodState,
@@ -561,7 +543,7 @@ pub(crate) fn material_demand(
     // A renderer may be removed without despawning its owner. Release only
     // this consumer. Cell teardown has already drained despawned entities.
     for &entity in &work.removed {
-        if let Ok((None, _, None, _, binding, cache, holder)) = renderers.get_mut(entity)
+        if let Ok((None, None, _, binding, cache, holder)) = renderers.get_mut(entity)
             && (holder.is_some() || cache.is_some() || binding.is_some())
         {
             if let Some(mut holder) = holder {
@@ -573,7 +555,7 @@ pub(crate) fn material_demand(
         }
     }
     for job in &mut work.jobs {
-        let Ok((renderer, extras, mut node, gameplay, previous, cache, holder)) =
+        let Ok((renderer, mut node, gameplay, previous, cache, holder)) =
             renderers.get_mut(job.entity)
         else {
             continue;
@@ -588,11 +570,6 @@ pub(crate) fn material_demand(
                 authored: renderer.and_then(|r| table?.list(r)),
                 gameplay: gameplay.map(|a| a.0.as_slice()).unwrap_or_default(),
             };
-            let lightmap = renderer.and_then(|r| {
-                extras
-                    .and_then(|e| e.lightmap)
-                    .filter(|_| work.views.color(r.render_layer_mask))
-            });
             for (&(idx, _), &mesh) in job.desired.iter().zip(&job.meshes) {
                 // Only a complete mesh-only journal with unchanged renderer
                 // inputs can reuse siblings of a newly delivered tier.
@@ -637,11 +614,11 @@ pub(crate) fn material_demand(
                         resolved: true,
                         ..Default::default()
                     };
-                    let graph = pool.resolve(&resolved, geometry, &palette, idx, lightmap, stats);
+                    let graph = pool.resolve(&resolved, geometry, &palette, idx, stats);
                     job.tiers.push((idx, graph));
                     continue;
                 }
-                let graph = pool.resolve(&input, mesh, &[], idx, lightmap, stats);
+                let graph = pool.resolve(&input, mesh, &[], idx, stats);
                 job.tiers.push((idx, graph));
             }
             if let Some(mut cache) = cache {
@@ -748,6 +725,70 @@ pub(crate) fn material_demand(
     stats.leases_released += work.detached.release(lifecycle);
 }
 
+/// Cached tiers already encode activity, visibility, range and HLOD demand.
+/// A shadow-only pass doesn't sample lightmaps. A missing chart falls back to
+/// ambient lighting without blocking geometry or invalidating its materials.
+#[allow(clippy::type_complexity)]
+pub(super) fn lightmap_demand(
+    work: Res<BindingWork>,
+    store: Res<AssetStore>,
+    mut lifecycle: ResMut<AssetLifecycleManager>,
+    mut stats: ResMut<BindingStats>,
+    mut commands: Commands,
+    mut receivers: Query<
+        (
+            Entity,
+            Option<(&Lightmap, &MeshRenderer, &CachedBindings)>,
+            Option<&WorldTransform>,
+            Option<&AssetLoadMode>,
+            Option<&mut LightmapLease>,
+        ),
+        crate::ecs::Or<(With<Lightmap>, With<LightmapLease>)>,
+    >,
+) {
+    let kind = ResourceKind::Texture;
+    for (entity, receiver, transform, mode, holder) in &mut receivers {
+        let wanted = receiver.and_then(|(map, renderer, cache)| {
+            (!cache.tiers.is_empty()
+                && mode != Some(&AssetLoadMode::OnDemand)
+                && work.views.color(renderer.render_layer_mask)
+                && !map.texture.is_nil()
+                && map.applies_to(transform.copied().unwrap_or_default().matrix()))
+            .then_some(map.texture)
+        });
+        let current = holder.as_ref().and_then(|v| v.0.map(|l| l.uid));
+        // Upload late or reimported textures without replacing the receipt.
+        // on_cpu_ready discards stale versions and preserves matching GPU data.
+        if let Some(uid) = wanted
+            && (current != wanted || work.refresh || work.changed_assets.contains_key(&(uid, kind)))
+        {
+            if let Some(version) = store.resident_version(kind, uid) {
+                lifecycle.on_cpu_ready(uid, kind, version, store.cpu_bytes_of(kind, uid));
+            } else if current == wanted {
+                lifecycle.request_reload(uid, kind, PRIORITY_HIGH);
+            }
+        }
+        if current == wanted {
+            continue;
+        }
+        let next = wanted.map(|uid| {
+            stats.leases_acquired += 1;
+            lifecycle.acquire_lease(uid, kind, PRIORITY_HIGH, false)
+        });
+        if let Some(mut holder) = holder {
+            if let Some(old) = std::mem::replace(&mut holder.0, next) {
+                lifecycle.release_lease(old);
+                stats.leases_released += 1;
+            }
+            if next.is_none() {
+                commands.entity(entity).remove::<LightmapLease>();
+            }
+        } else if next.is_some() {
+            commands.entity(entity).insert(LightmapLease(next));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,9 +813,7 @@ mod tests {
         });
         let inputs = BindingInputs::default();
         assert!(
-            !inputs
-                .resolve(&store, model, &[], 0, None)
-                .ready(&lifecycle),
+            !inputs.resolve(&store, model, &[], 0).ready(&lifecycle),
             "geometry alone cannot replace a working binding"
         );
         let missing_slot = [MaterialOverride {
@@ -786,7 +825,7 @@ mod tests {
             gameplay: &missing_slot,
             ..Default::default()
         };
-        let assets = inputs.resolve(&store, model, &[], 0, None).assets;
+        let assets = inputs.resolve(&store, model, &[], 0).assets;
         assert!(assets.contains(&(wall, ResourceKind::Material)));
         assert!(!assets.contains(&(missing, ResourceKind::Material)));
     }

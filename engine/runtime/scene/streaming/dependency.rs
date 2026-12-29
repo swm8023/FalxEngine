@@ -9,8 +9,8 @@ use crate::fileloader::{
 };
 use crate::residency::AssetLoadMode;
 use crate::scene::components::{
-    AnimatorSpec, Behaviors, CellBox, CellBoxMode, EnvironmentSpec, Hierarchy, LoadModeSpec,
-    LodSpec, MeshDefinition, MeshRendererSpec, UiDocument, Visible, registry,
+    AnimatorSpec, Behaviors, CellBox, CellBoxMode, EnvironmentSpec, Hierarchy, Lightmap,
+    LoadModeSpec, LodSpec, MeshDefinition, MeshRendererSpec, UiDocument, Visible, registry,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -239,7 +239,8 @@ impl Record {
                     }
                 }
             }
-            if let Some(lm) = renderer.lightmap
+            if !renderer.mesh.is_nil()
+                && let Ok(Some(lm)) = self.read::<Lightmap>()
                 && !lm.texture.is_nil()
             {
                 out.push((lm.texture, ResourceKind::Texture));
@@ -486,8 +487,6 @@ mod tests {
             mesh: manual_mesh,
             cast_shadow: true,
             receive_shadow: true,
-            lightmap: None,
-            reflection_plane: None,
             render_layer_mask: 1,
         });
 
@@ -617,8 +616,6 @@ mod tests {
             mesh: hidden_mesh,
             cast_shadow: true,
             receive_shadow: true,
-            lightmap: None,
-            reflection_plane: None,
             render_layer_mask: 1,
         });
 
@@ -632,8 +629,6 @@ mod tests {
             mesh: resident_mesh,
             cast_shadow: true,
             receive_shadow: true,
-            lightmap: None,
-            reflection_plane: None,
             render_layer_mask: 1,
         });
 
@@ -646,8 +641,6 @@ mod tests {
             mesh: on_demand_mesh,
             cast_shadow: true,
             receive_shadow: true,
-            lightmap: None,
-            reflection_plane: None,
             render_layer_mask: 1,
         });
 
