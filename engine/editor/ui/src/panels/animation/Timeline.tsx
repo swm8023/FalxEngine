@@ -13,7 +13,7 @@ type Drag = Selection & {
   scale: [number, number]; startY: number; moved: boolean;
 };
 type Props = EditorProps & {
-  clipIndex: number; actionIndex: number; time: number; seek: (seconds: number) => void;
+  clipIndex: number; actionIndex: number; segmentIndex?: number; time: number; seek: (seconds: number) => void;
 };
 const lanes = { markers: "同步标记", events: "事件", motion: "根运动", sections: "分段", cancel: "取消窗" };
 
@@ -67,7 +67,7 @@ function Payload({ value, change }: { value: unknown; change: (v: unknown) => vo
   </label>;
 }
 
-export function Timeline({ source, edit, clipIndex, actionIndex, time, seek }: Props) {
+export function Timeline({ source, edit, clipIndex, actionIndex, segmentIndex = 0, time, seek }: Props) {
   const [selection, select] = useState<Selection>();
   const [snap, setSnap] = useState(false);
   const [zoom, setZoom] = useState(1);
@@ -85,18 +85,25 @@ export function Timeline({ source, edit, clipIndex, actionIndex, time, seek }: P
   }, [selection, zoom]);
   const clip = source.clips[clipIndex];
   const length = duration(clip);
-  const action = source.actions[actionIndex];
+  function track(graph: GraphSource) {
+    const action = graph.actions[actionIndex];
+    const part = action?.segments?.[segmentIndex - 1];
+    // Keep the original window array so drag/reorder operates on this segment.
+    return part ? { ...action, name: part.name, cancel: part.cancel, sections: [] } : action;
+  }
+  const action = track(source);
   if (!clip || length <= 0)
     return <section className="ag-timeline ag-empty">添加片段并设置有效的起止时间，即可编辑时间轴。</section>;
   const position = (t: number) => clamp(t / length, 0, 1) * 100 + "%";
   const cursor = clamp(time, 0, length);
   const quantize = (t: number) => clamp(snap ? Math.round(t * 60) / 60 : +t.toFixed(6), 0, length);
   const tracks: Lane[] = ["markers", "events", ...clip.curves.map((_, i) => i), "motion"];
-  if (action) tracks.push("sections", "cancel");
+  if (action && !segmentIndex) tracks.push("sections");
+  if (action) tracks.push("cancel");
   const point = selection && points(clip, action, selection.lane)[selection.index];
   const update = (sel: Selection, range: Coordinates, group?: object, value?: number) => {
     let next = sel.index;
-    edit(g => { next = place(g.clips[clipIndex], g.actions[actionIndex], sel, range, value); }, group);
+    edit(g => { next = place(g.clips[clipIndex], track(g), sel, range, value); }, group);
     select({ lane: sel.lane, index: next });
     return next;
   };
@@ -105,7 +112,7 @@ export function Timeline({ source, edit, clipIndex, actionIndex, time, seek }: P
     const width = Math.min(0.25, length / 4);
     const start = interval ? Math.min(time, length - width) : time;
     edit(g => {
-      const c = g.clips[clipIndex], a = g.actions[actionIndex];
+      const c = g.clips[clipIndex], a = track(g);
       if (lane === "events") {
         index = c.events.length;
         c.events.push({
@@ -132,7 +139,8 @@ export function Timeline({ source, edit, clipIndex, actionIndex, time, seek }: P
         if (lane === "motion") c.motion.push({ time, translation: [0, 0, 0], yaw: 0 });
         else {
           const markers = lane === "sections" ? a.sections : c.markers;
-          markers.push({ time, name: unique(markers, lane === "sections" ? "Section" : "Marker") });
+          const reserved = lane === "sections" ? [...markers, ...a.segments ?? [], { name: a.clip }] : markers;
+          markers.push({ time, name: unique(reserved, lane === "sections" ? "Section" : "Marker") });
         }
         index = sortTrack<{ time: number }>(track, track.at(-1)!);
       }
@@ -146,7 +154,7 @@ export function Timeline({ source, edit, clipIndex, actionIndex, time, seek }: P
       if (typeof lane === "number") {
         c.curves[lane].keys.splice(index, 1);
         if (!c.curves[lane].keys.length) c.curves.splice(lane, 1);
-      } else if (lane === "sections" || lane === "cancel") g.actions[actionIndex][lane].splice(index, 1);
+      } else if (lane === "sections" || lane === "cancel") track(g)[lane].splice(index, 1);
       else c[lane].splice(index, 1);
     });
     select(undefined);
@@ -275,7 +283,7 @@ export function Timeline({ source, edit, clipIndex, actionIndex, time, seek }: P
       <button onClick={() => add("motion")}>＋ 位移</button>
       {action && <>
         <strong>{action.name}</strong>
-        <button onClick={() => add("sections")}>＋ 分段</button>
+        {!segmentIndex && <button onClick={() => add("sections")}>＋ 分段</button>}
         <button onClick={() => add("cancel", cursor, true)}>＋ 取消窗</button>
       </>}
       <label className="ag-check"><input type="checkbox" checked={snap} onChange={e => setSnap(e.target.checked)} />吸附 60 帧</label>

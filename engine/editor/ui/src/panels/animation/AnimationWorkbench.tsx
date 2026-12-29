@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { EngineBridge } from "@/core/engineBridge";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
@@ -9,6 +9,9 @@ import {
 } from "@/core/animationGraph";
 import { ClipEditor } from "./ClipEditor";
 import { Parameters, StateEditor } from "./StateEditor";
+import { GraphCanvas } from "./GraphCanvas";
+import { IKEditor } from "./IKEditor";
+import { playbackTime } from "@/core/animationMontage";
 import { Actions, Layers, Sockets } from "./LayerEditor";
 import { Timeline } from "./Timeline";
 import { Diagnostics } from "./Diagnostics";
@@ -17,7 +20,7 @@ import "@/styles/animation.css";
 
 type Binding = Awaited<ReturnType<typeof prepareRig>>;
 type Props = { uid: string; bridge: EngineBridge };
-const tabs = ["片段", "状态", "参数", "分层", "动作", "挂点"] as const;
+const tabs = ["片段", "节点", "状态", "参数", "分层", "动作", "挂点", "IK"] as const;
 type Tab = (typeof tabs)[number];
 const errorText = (err: unknown) => err instanceof Error ? err.message : String(err);
 const step = 1 / 60;
@@ -74,6 +77,9 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
   const [selectedClip, setClip] = useState(0);
   const [selectedAction, setAction] = useState(0);
   const [previewAction, playAction] = useState(-1);
+  const [section, jump] = useState<string>();
+  const [segment, setSegment] = useState(0);
+  const retries = useRef(0);
   const [solo, setSolo] = useState(false);
   const [playing, play] = useState(false);
   const [time, setTime] = useState(0);
@@ -91,39 +97,66 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
   const clip = source.clips[clipIndex];
   const actionIndex = clamp(selectedAction, 0, source.actions.length - 1);
   const action = source.actions[actionIndex];
-  const actionTrack = action && action.clip === clip?.name ? actionIndex
-    : source.actions.findIndex(a => a.clip === clip?.name);
   const preview = useMemo(() => solo && clip ? soloClip(source, clipIndex) : source, [source, solo, clipIndex]);
   const inputs = useMemo(() => previewInputs(source, overrides), [source, overrides]);
-  const actionName = solo ? undefined : source.actions[previewAction]?.name;
+  const overlay = solo ? undefined : source.actions[previewAction];
+  const actionName = overlay?.name;
+  const entry = overlay && (overlay.sections.some(s => s.name === section) ||
+    overlay.segments?.some(s => s.name === section)) ? section : undefined;
   const dependencies = [...new Set(source.clips.map(c => c.asset))].sort().join(",");
   const { binding, error } = useBinding({ bridge, uid }, source.skeleton, dependencies, reload);
   const bones = useMemo(() => binding?.rig.joints.map(j => j.name) ?? [], [binding]);
-  const total = solo ? duration(clip) : span ?? Math.max(1, ...source.clips.map(c =>
+  const actionTime = overlay && playbackTime(source, overlay, entry);
+  const total = solo ? duration(clip) : span ?? (actionTime || Math.max(1, ...source.clips.map(c =>
     duration(c) / (Math.abs(c.speed) || 1)
-  ));
+  )));
   const liveTime = clamp(time, 0, total);
-  const sample = frame?.samples.find(s => s.clip === clipIndex && s.slot != null)
-    ?? frame?.samples.find(s => s.clip === clipIndex);
-  const cursor = solo ? liveTime : sample && clip ? sample.time - clip.start : liveTime;
+  const active = tab === "动作" && action && action === overlay
+    ? frame?.actions.active.find(a => a.name === action.name) : undefined;
+  const part = tab === "动作" && action?.segments?.[(active?.segment_index ?? segment) - 1]
+    ? (active?.segment_index ?? segment) : 0;
+  const trackName = part ? action.segments![part - 1].clip : tab === "动作" && action ? action.clip : clip?.name;
+  const trackIndex = source.clips.findIndex(c => c.name === trackName);
+  const trackClip = source.clips[trackIndex];
+  const actionTrack = action && (part || action.clip === trackName) ? actionIndex
+    : source.actions.findIndex(a => a.clip === trackName);
+  const sample = frame?.samples.slice().reverse().find(s => s.clip === trackIndex && s.slot != null)
+    ?? frame?.samples.find(s => s.clip === trackIndex);
+  const cursor = solo ? liveTime : sample && trackClip ? sample.time - trackClip.start : liveTime;
   const edit = useCallback<Edit>((fn, group) => {
     if (!readOnly) editGraph(uid, fn, group);
   }, [uid, readOnly]);
   const selectClip = useCallback((i: number) => {
     setClip(i);
+    setSegment(0);
+    playAction(-1);
+    jump(undefined);
     setSolo(true);
     setTime(0);
     play(false);
   }, []);
   const seek = (v: number) => { play(false); setTime(clamp(v, 0, total)); };
-  const scrub = (v: number) => { setSolo(true); play(false); setTime(v); };
-  const selectAction = (i: number, name: string) => {
+  const scrub = (v: number) => {
+    setClip(Math.max(0, trackIndex));
+    setSegment(part);
+    setSolo(true);
+    play(false);
+    setTime(v);
+  };
+  const selectAction = (i: number, name: string, part = 0) => {
     setAction(i);
     selectClip(Math.max(0, source.clips.findIndex(c => c.name === name)));
+    setSegment(part);
     setSolo(false);
   };
-  const startAction = (i: number) => {
-    if (source.actions[i]) selectAction(i, source.actions[i].clip);
+  const startAction = (i: number, section?: string) => {
+    const action = source.actions[i];
+    if (action) {
+      const part = action.segments?.findIndex(s => s.name === section) ?? -1;
+      selectAction(i, action.segments?.[part]?.clip ?? action.clip, part + 1);
+    }
+    setSpan(undefined);
+    jump(section);
     setSolo(false);
     playAction(i);
     setTime(0);
@@ -143,16 +176,22 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
     try {
       const snapshot = bridge.animationGraph({
         op: "preview", source: preview, time: liveTime,
-        parameters: solo ? {} : inputs, action: actionName,
+        parameters: solo ? {} : inputs, action: actionName, section: entry,
       });
+      retries.current = 0;
       setFrame(snapshot);
       setPreviewError("");
     } catch (e) {
+      if (/waiting for (clip|skeleton)/i.test(errorText(e)) && retries.current < 2) {
+        retries.current++;
+        refresh(n => n + 1);
+        return;
+      }
       setPreviewError(errorText(e));
       setFrame(undefined);
       play(false);
     }
-  }, [bridge, binding, preview, clip, liveTime, solo, inputs, actionName]);
+  }, [bridge, binding, preview, clip, liveTime, solo, inputs, actionName, entry]);
 
   useEffect(() => {
     if (!playing || !binding || !total) return;
@@ -171,7 +210,7 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
     }
     id = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(id);
-  }, [playing, rate, total, loop, binding, actionName, solo]);
+  }, [playing, rate, total, loop, binding, actionName, solo, entry]);
 
   const validate = () => {
     setMessage("");
@@ -208,7 +247,7 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
       <button className="ag-primary" id="animation-save" onClick={save} disabled={readOnly || !!doc.saving || !dirty}>
         {doc.saving ? "写入中…" : "保存动画图"}
       </button>
-      <button onClick={() => refresh(n => n + 1)} title="重新载入骨架和片段依赖">刷新预览</button>
+      <button onClick={() => { retries.current = 0; refresh(n => n + 1); }} title="重新载入骨架和片段依赖">刷新预览</button>
       <span className="ag-fill">{message}</span>
       <button className="ag-show-monitor" onClick={() => setMonitor(!monitor)} aria-pressed={monitor}>诊断</button>
       <button onClick={() => {
@@ -224,17 +263,24 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
         {tabs.map(t => <button aria-pressed={tab === t} key={t} onClick={() => {
           setTab(t);
           if (t === "动作" && action) selectAction(actionIndex, action.clip);
-          if (t === "状态" || t === "动作" || t === "参数") setSolo(false);
+          if (t === "状态" || t === "节点" || t === "动作" || t === "参数" || t === "IK") setSolo(false);
         }}>{t}</button>)}
       </nav>
       <div className="ag-scroll" key={tab}>
         <datalist id="ag-bones">{bones.map((b, i) => <option key={i} value={b} />)}</datalist>
         {tab === "片段" && <ClipEditor source={source} edit={edit} index={clipIndex} select={selectClip} assets={assets} model={binding?.model} />}
-        {tab === "状态" && <StateEditor {...common} inputs={inputs} override={override} active={frame?.graph.state} />}
+        {tab === "节点" && <GraphCanvas {...common} inputs={inputs} override={override} active={frame?.graph.state} frame={frame} />}
+        {tab === "状态" && <StateEditor {...common} inputs={inputs} override={override} active={frame?.graph.state} frame={frame} />}
+        {tab === "IK" && <IKEditor {...common} frame={frame} />}
         {tab === "参数" && <Parameters {...common} />}
         {tab === "分层" && <Layers {...common} />}
         {tab === "动作" && <Actions {...common} index={actionIndex} currentClip={clip?.name || ""}
-          select={selectAction} preview={startAction} />}
+          select={selectAction} preview={startAction} segment={part} readOnly={readOnly}
+          playhead={action && overlay === action ? liveTime + playbackTime(source, action) - (actionTime || 0) : undefined}
+          validate={source => {
+            if (!bridge.animationGraph) throw Error("当前后端不支持动画图");
+            bridge.animationGraph({ op: "validate", source });
+          }} />}
         {tab === "挂点" && <Sockets {...common} />}
       </div>
     </aside>
@@ -282,7 +328,7 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
         {[0.25, 0.5, 1, 1.5, 2].map(n => <option key={n} value={n}>{n}×</option>)}
       </select>
     </div>
-    <Timeline key={clipIndex + "/" + actionTrack} source={source} edit={edit}
-      clipIndex={clipIndex} actionIndex={actionTrack} time={cursor} seek={scrub} />
+    <Timeline key={trackIndex + "/" + actionTrack + "/" + part} source={source} edit={edit}
+      clipIndex={trackIndex} actionIndex={actionTrack} segmentIndex={part} time={cursor} seek={scrub} />
   </>;
 }

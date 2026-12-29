@@ -1,6 +1,7 @@
-import React from "react";
-import { unique } from "@/core/animationGraph";
-import { Bone, NameField, NumberField, Order, Pick, Remove, Section, Vector, type BoneProps } from "./Fields";
+import React, { useRef, useState } from "react";
+import { unique, type GraphSource } from "@/core/animationGraph";
+import { exportMontage, importMontage, segmentsOf } from "@/core/animationMontage";
+import { Bone, NameField, NumberField, Order, Pick, Remove, Section, TextField, Vector, type BoneProps } from "./Fields";
 
 export function Layers({ source, edit, bones }: BoneProps) {
   const { masks, slots } = source;
@@ -61,12 +62,116 @@ export function Layers({ source, edit, bones }: BoneProps) {
   </>;
 }
 
-export function Actions({ source, edit, index, currentClip, select, preview }: BoneProps & {
-  index: number; currentClip: string; select: (i: number, clip: string) => void; preview: (i: number) => void;
-}) {
+type ActionProps = BoneProps & {
+  index: number; currentClip: string; segment: number; playhead?: number;
+  select: (i: number, clip: string, part?: number) => void; preview: (i: number, section?: string) => void;
+  validate: (graph: GraphSource) => void; readOnly: boolean;
+};
+
+function MontageFile({ source, edit, index, select, validate, readOnly }: ActionProps) {
+  const input = useRef<HTMLInputElement>(null);
+  const [error, report] = useState("");
+  const download = () => {
+    try {
+      validate(source);
+      const data = exportMontage(source, index);
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = data.action.name.replace(/[\\/:*?"<>|]/g, "_") + ".montage.json";
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      report("");
+    } catch (e) { report(String(e)); }
+  };
+  async function load(file: File) {
+    try {
+      const text = await file.text();
+      if (!input.current) return;
+      let added: { index: number; clip: string } | undefined;
+      edit(g => {
+        const merged = importMontage(g, text, validate);
+        added = { index: g.actions.length, clip: merged.actions.at(-1)!.clip };
+        Object.assign(g, merged);
+      });
+      if (added) select(added.index, added.clip);
+      report("");
+    } catch (e) { report(String(e)); }
+  }
+  return <div className="ag-row">
+    <input hidden ref={input} type="file" accept=".json" aria-label="蒙太奇文件" onChange={e => {
+      const file = e.currentTarget.files?.[0];
+      e.currentTarget.value = "";
+      if (file) void load(file);
+    }} />
+    <button disabled={readOnly || !source.skeleton} onClick={() => input.current?.click()}>导入蒙太奇</button>
+    <button disabled={!source.actions[index]} onClick={download}>导出蒙太奇</button>
+    <p>同骨架复用。文件包含所用片段定义、槽、遮罩和挂点，保留原资产引用。</p>
+    {error && <p role="alert">{error}</p>}
+  </div>;
+}
+
+function Sequence({ source, edit, index, segment, playhead, select, preview }: ActionProps) {
+  const action = source.actions[index];
+  const parts = action.segments ?? [];
+  const rows = segmentsOf(source, action);
+  const total = rows.at(-1)!.start + rows.at(-1)!.seconds;
+  const reserved = [{ name: action.clip }, ...action.sections];
+  const choose = (part: number) => select(index, rows[part].clip, part);
+  return <Section title="蒙太奇片段" add={() => {
+    const name = unique([...reserved, ...parts], "Segment");
+    const clip = source.clips.find(c => c.name !== rows.at(-1)!.clip)?.name ?? action.clip;
+    edit(g => { (g.actions[index].segments ??= []).push({ name, clip, blend: 0.1, cancel: [] }); });
+    select(index, clip, parts.length + 1);
+  }}>
+    <p>共 {rows.length} 段 · {total.toFixed(3)} 秒。多片段动作按顺序各播一次。选中片段后，可在下方时间轴编辑该段的取消窗。</p>
+    <div className="ag-sequence">
+      {rows.map((row, i) => <button key={i} style={{ flex: row.seconds || 1 }}
+        title={row.name + " · " + row.clip + " · " + row.seconds.toFixed(3) + " s"}
+        aria-pressed={segment === i} onClick={() => choose(i)}>{i + 1} · {row.name}</button>)}
+      {total > 0 && playhead != null && <i style={{ left: Math.min(100, playhead / total * 100) + "%" }} />}
+    </div>
+    <div className="ag-row">
+      <button onClick={() => choose(0)}>首段 · {action.clip}</button>
+      {action.sections.map(s => <button key={s.name} onClick={() => preview(index, s.name)}>从 {s.name} 播放</button>)}
+    </div>
+    {parts.map((part, i) => <div className="ag-item" key={i} data-current={i + 1 === segment}>
+      <div className="ag-row">
+        <strong>{i + 2}</strong>
+        <TextField label="段名" value={part.name}
+          invalid={v => !v || reserved.some(s => s.name === v) || parts.some((s, j) => i !== j && s.name === v)}
+          change={v => edit(g => { g.actions[index].segments![i].name = v; })} />
+        <Order index={i} length={parts.length} move={to => {
+          edit(g => {
+            const list = g.actions[index].segments!;
+            list.splice(to, 0, list.splice(i, 1)[0]);
+          });
+          select(index, part.clip, to + 1);
+        }} />
+        <Remove label="蒙太奇片段" onClick={() => {
+          edit(g => { g.actions[index].segments!.splice(i, 1); });
+          choose(0);
+        }} />
+      </div>
+      <Pick label="动作片段" options={source.clips} value={part.clip} change={clip => {
+        edit(g => { g.actions[index].segments![i].clip = clip; });
+        select(index, clip, i + 1);
+      }} />
+      <div className="ag-row">
+        <NumberField label="混合秒" min={0} value={part.blend}
+          change={(v, k) => edit(g => { g.actions[index].segments![i].blend = v; }, k)} />
+        <button onClick={() => choose(i + 1)}>取消窗 · {part.cancel.length}</button>
+        <button onClick={() => preview(index, part.name)}>从本段播放</button>
+      </div>
+    </div>)}
+  </Section>;
+}
+
+export function Actions(props: ActionProps) {
+  const { source, edit, index, currentClip, select, preview } = props;
   const a = source.actions[index];
   const { slots, actions, clips } = source;
-  return <Section title="动作" disabled={!clips.length} add={() => {
+  return <><Section title="动作" disabled={!clips.length} add={() => {
     const clip = currentClip || clips[0].name;
     edit(g => {
       if (!g.slots.length) g.slots.push({ name: "Body", mask: null, additive: false });
@@ -115,10 +220,13 @@ export function Actions({ source, edit, index, currentClip, select, preview }: B
           })} />{s.name}
         </label>)}
       </div>}
-      <p>{a.sections.length} 段 · {a.cancel.length} 个取消窗口。点击下方时间轴的「分段」或「取消窗」添加并拖动编辑。</p>
+      <p>首段有 {a.sections.length} 个跳转点和 {a.cancel.length} 个取消窗。在时间轴添加或拖动编辑。</p>
       {currentClip !== a.clip && <button onClick={() => select(index, a.clip)}>定位到动作片段</button>}
     </>}
-  </Section>;
+  </Section>
+    {a && <Sequence {...props} />}
+    <Section title="动作文件"><MontageFile {...props} /></Section>
+  </>;
 }
 
 export function Sockets({ source, edit, bones }: BoneProps) {

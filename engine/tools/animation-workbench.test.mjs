@@ -6,8 +6,9 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { build } from "esbuild";
 import {
-  appendClip, duration, geometryUid, newGraph, prepareRig, previewInputs, rename, retime, sortTrack,
+  appendClip, duration, geometryUid, newGraph, prepareRig, previewInputs, rename, retime, soloClip, sortTrack,
 } from "../editor/ui/src/core/animationGraph.ts";
+import { exportMontage, importMontage, playbackTime, segmentsOf } from "../editor/ui/src/core/animationMontage.ts";
 import {
   closeGraph, editGraph, graphHistory, openGraph, saveGraph, useGraphDocuments,
 } from "../editor/ui/src/core/animationDocuments.ts";
@@ -54,6 +55,62 @@ test("new source uses stable asset IDs, distinct reusable ranges and a playable 
   assert.equal(graph.slots[0].mask, "Upper");
   assert.equal(graph.clips[0].events[0].socket, "Sole");
   assert.equal(graph.clips[0].events[0].payload.kind, "Foot");
+});
+
+test("renaming graph nodes preserves group entries, references, segment dependencies and layout", () => {
+  const g = fixture();
+  g.groups = [{ name: "Move", initial: "Idle", members: ["Idle"] }];
+  g.initial = "Move";
+  g.layout = { Idle: [32, 45], Move: [0, 12] };
+  g.poses = [{ name: "Locomotion", pose: g.states[0].pose }];
+  g.states[0].pose = { kind: "reference", name: "Locomotion" };
+  g.actions = [{ name: "Wake", clip: "Idle_2", segments: [{ name: "End", clip: "Idle" }] }];
+  g.transitions = [{ from: "*", to: "Move", interrupt: true, conditions: [] }];
+  rename(g, "groups", 0, "Base");
+  rename(g, "states", 0, "Standing");
+  rename(g, "poses", 0, "Shared");
+  rename(g, "clips", 0, "Rest");
+  assert.equal(g.transitions[0].to, "Base");
+  assert.equal(g.initial, "Base");
+  assert.deepEqual(g.groups[0], { name: "Base", initial: "Standing", members: ["Standing"] });
+  assert.deepEqual(g.layout, { Standing: [32, 45], Base: [0, 12] });
+  assert.equal(g.states[0].pose.name, "Shared");
+  assert.equal(g.poses[0].pose.clip, "Rest");
+  assert.equal(g.actions[0].segments[0].clip, "Rest");
+  const solo = soloClip(g, 0);
+  assert.deepEqual([solo.groups, solo.poses, solo.layout], [[], [], {}]);
+});
+
+test("montage transfer preserves used references, respects speed and rejects partial edits", () => {
+  const g = fixture();
+  g.clips[0].speed = -1.5;
+  g.clips[1].speed = 3;
+  g.clips[1].events.push({ name: "shot", socket: "Muzzle", time: 0.1, end: null, payload: {} });
+  appendClip(g, crypto.randomUUID(), "Unused", 1);
+  g.masks = [{ name:"Upper", branches:[{bone:"Spine",weight:1}] }];
+  g.slots = [{ name:"Body", mask:null, additive:false },{ name:"Arms", mask:"Upper", additive:false }];
+  g.sockets = ["Muzzle","Unused"].map(name => ({ name, bone:"Hand", translation:[0,0,0], rotation:[0,0,0,1] }));
+  g.actions = [{ name:"Fire", slot:"Arms", blocks:["Body"], clip:"Idle", priority:1, fade_in:0, fade_out:0,
+    cancel:[], sections:[{name:"late",time:1.5}], segments:[{name:"follow",clip:"Idle_2",blend:0.2,cancel:[[0,0.5]]}] }];
+  assert.deepEqual(segmentsOf(g, g.actions[0]).map(p => p.start), [0, 2.5]);
+  assert.equal(playbackTime(g, g.actions[0]), 3.75);
+  assert.equal(playbackTime(g, g.actions[0], "follow"), 1.25);
+  assert.equal(playbackTime(g, g.actions[0], "late"), 2.25);
+  const text = JSON.stringify(exportMontage(g, 0));
+  const dest = newGraph(g.skeleton);
+  const imported = importMontage(dest, text, graph => assert.equal(graph.initial, "Idle"));
+  assert.deepEqual(imported.actions, g.actions);
+  assert.deepEqual(imported.slots, g.slots);
+  assert.equal(imported.sockets.length, 1);
+  assert.equal(imported.clips.length, 2);
+  const again = importMontage(imported, text, () => {});
+  assert.equal(again.actions[1].name, "Fire_2");
+  assert.equal(again.clips.length, 2);
+  imported.clips[1].speed = 1;
+  assert.throws(() => importMontage(imported, text, () => {}), /同名/);
+  assert.throws(() => importMontage(fixture(), text, () => {}), /骨架/);
+  assert.throws(() => importMontage(dest, text, () => { throw Error("bad graph"); }), /bad graph/);
+  assert.equal(dest.actions.length + dest.clips.length, 0);
 });
 
 test("timeline edits operate in range-relative seconds, preserve interval length and sort keys", () => {
@@ -123,6 +180,30 @@ test("multi-mesh preview loads all indexed parts, deduplicates clip assets and r
   assert.equal(parts, undefined);
 });
 
+test("a 31-clip preview leaves IPC capacity free and stops queuing work on a tab switch", async () => {
+  const skeleton = crypto.randomUUID(), clips = Array.from({ length: 31 }, () => crypto.randomUUID());
+  let inflight = 0, peak = 0, loads = 0, opens = 0;
+  const bridge = {
+    inspectModel: async () => ({ sub_assets: [] }),
+    async loadPreviewAsset() {
+      loads++;
+      peak = Math.max(peak, ++inflight);
+      await Promise.resolve();
+      inflight--;
+    },
+    activatePreview() { opens++; },
+    openRig() { return {}; },
+  };
+  await prepareRig(bridge, skeleton, clips, () => true);
+  assert.ok(peak > 1 && peak <= 8);
+  assert.equal(loads, 32);
+  assert.equal(opens, 1);
+  loads = 0;
+  await prepareRig(bridge, skeleton, clips, () => loads === 0);
+  assert.equal(loads, peak);
+  assert.equal(opens, 1);
+});
+
 test("one drag undoes as one edit, concurrent edits survive save, and failed writes preserve the draft", async () => {
   const graph = fixture();
   const uid = graph.uid;
@@ -155,7 +236,7 @@ test("one drag undoes as one edit, concurrent edits survive save, and failed wri
 test("animation tab authors, persists and reopens a graph and inspects Play without opening a preview", async t => {
   const repo = fileURLToPath(new URL("../../", import.meta.url));
   const ui = resolve(repo, "engine/editor/ui");
-  const dir = resolve(repo, "build/verification/animation-p1/T06");
+  const dir = resolve(repo, "build/verification/animation-p15/workbench");
   await mkdir(dir, { recursive: true });
   const profile = await mkdtemp(resolve(dir, "edge-"));
   t.after(async () => {
@@ -163,7 +244,7 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
   });
   const context = await chromium.launchPersistentContext(profile, {
     channel: process.env.FALX_BROWSER_CHANNEL || "msedge",
-    headless: true, viewport: {width: 1366, height: 800},
+    headless: true, chromiumSandbox: true, viewport: {width: 1366, height: 800},
   });
   try {
     const page = context.pages()[0] || await context.newPage();
@@ -252,6 +333,8 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
                 lastFrame = result = {
                   uid:source.uid,graph:{state:source.initial,leader:source.clips[0].name,parameters,phase:time/2,time,transition:null,marker:null},
                   samples:[{clip:0,time,slot:null,weight:1}],events:[],actions:{active:[],windows:[],markers:[]},
+                  joints:[{name:"Hip",parent:null,position:[0,0,0]},{name:"Knee",parent:0,position:[0,-0.5,0.1]},
+                    {name:"Foot",parent:1,position:[0,-1,0]}],
                   sockets:{},motion:{translation:[0,0,0],yaw:0}
                 };
               }
@@ -323,6 +406,35 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
       await click("播放预览");
       await page.waitForFunction(() => +document.querySelector('[aria-label="预览时间"]').value > 0.08);
       await click("暂停预览");
+      await click("节点");
+      const canvas = page.locator(".agn-canvas:visible");
+      const cards = canvas.locator('.agn-node[data-kind="state"]');
+      assert.equal(await cards.count(), 2);
+      const drag = async (handle, target) => {
+        await canvas.scrollIntoViewIfNeeded();
+        const box = await handle.boundingBox();
+        const x = box.x + box.width / 2, y = box.y + box.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(target ? target.x + target.width / 2 : x + 6,
+          target ? target.y + target.height / 2 : y + 14, {steps: 5});
+        await page.mouse.up();
+      };
+      const first = cards.first();
+      const initial = await first.getAttribute("transform");
+      await drag(first.locator("rect"));
+      assert.notEqual(await first.getAttribute("transform"), initial);
+      await drag(first.locator("[data-port=out]"), await cards.last().locator("rect").boundingBox());
+      assert.equal(await canvas.locator(".agn-edge").count(), 2);
+      await click("删除连线");
+      assert.equal(await canvas.locator(".agn-edge").count(), 1);
+      await click("放大画布");
+      await page.getByRole("dialog", {name:"放大动画状态图"}).waitFor();
+      await click("收起画布");
+      await click("IK");
+      await click("添加两骨 IK");
+      await page.locator('.ag-ik-plot [data-handle="target"]').waitFor();
+      await page.locator('.ag-ik-plot').click({ position: { x: 172, y: 101 } });
       await click("分层");
       await click("添加骨骼遮罩");
       await click("添加动作槽");
@@ -337,6 +449,14 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
         el.getBoundingClientRect().bottom <= el.closest(".ag-tracks").getBoundingClientRect().bottom
       );
       assert.equal(visible, true);
+      await click("添加蒙太奇片段");
+      await label("段名").fill("Recover");
+      await label("段名").blur();
+      await label("混合秒").fill("0.15");
+      await click("＋ 取消窗");
+      assert.equal(await page.locator('[data-lane="cancel"] .ag-window').count(), 1);
+      await click("从本段播放");
+      await click("暂停预览");
       await page.setViewportSize({width:970,height:660});
       await click("诊断");
       await page.locator(".ag-monitor").waitFor();
@@ -359,6 +479,13 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
       assert.equal(saved.sockets[0].bone,"Hip");
       assert.equal(saved.actions[0].sections.length,1);
       assert.equal(saved.actions[0].cancel.length,1);
+      assert.equal(saved.actions[0].segments[0].name, "Recover");
+      assert.equal(saved.actions[0].segments[0].blend, 0.15);
+      assert.equal(saved.actions[0].segments[0].cancel.length, 1);
+      assert.equal(saved.layout[saved.initial].length, 2);
+      assert.equal(saved.ik[0].kind, "limb");
+      assert.equal(saved.ik[0].tip, "Foot");
+      assert.notDeepEqual(saved.ik[0].target, [0,-1,0]);
       assert.deepEqual(saved.parameters[0].default, {float:0});
       assert.equal(saved.states[0].pose.kind,"blend1d");
       assert.equal(saved.states[1].name,saved.initial);

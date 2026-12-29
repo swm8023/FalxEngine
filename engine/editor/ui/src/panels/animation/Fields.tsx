@@ -63,9 +63,13 @@ export function TextField({ label, value, change, list, placeholder, invalid }: 
 }
 
 export function NameField({ source, edit, list, index }: EditorProps & { list: NamedList; index: number }) {
-  const item = source[list][index];
+  const items = source[list] ?? [];
+  const item = items[index];
+  if (!item) return null;
+  const others = list === "groups" ? source.states : list === "states" ? (source.groups ?? []) : [];
   return <TextField label="名称" value={item.name}
-    invalid={v => !v || source[list].some((other, i) => i !== index && other.name === v)}
+    invalid={v => !v || items.some((other, i) => i !== index && other.name === v) ||
+      others.some(other => other.name === v) || ((list === "states" || list === "groups") && v === "*")}
     change={v => edit(g => rename(g, list, index, v))} />;
 }
 

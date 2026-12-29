@@ -72,8 +72,12 @@
 .ag-timeline .ag-tools > span:not(.ag-fill) { max-width: none; }
 .ag-tools > span:not(.ag-fill) { min-width: 70px; max-width: 19vw; font: 11px var(--font-mono); color: var(--text-secondary); }
 .ag-tools output { min-width: 7ch; }
-.ag-editor nav { gap: 2px; padding: 6px; }
-.ag-editor nav button:not(.btn) { background: transparent; border-color: transparent; flex: 1; }
+.ag-editor nav { gap: 2px; padding: 5px; }
+.ag-editor nav button:not(.btn) { background: transparent; border-color: transparent; flex: 1; padding-inline: 4px; }
+.ag-sequence { display: flex; position: relative; gap: 2px; padding-block: 3px; }
+.ag-sequence button { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ag-sequence i { position: absolute; inset-block: 0; width: 2px; background: #ffcf74; pointer-events: none; }
+.ag-item[data-current="true"] { border-color: #438981; }
 .ag-section, .ag-item, .ag-diagnostics { display: flex; flex-direction: column; gap: 8px; }
 .ag-section, .ag-diagnostics { padding: 10px 11px 13px; border-bottom: var(--panel-line); }
 .ag-item { background: var(--surface-2); padding: 8px; border-radius: var(--radius-md); border: var(--panel-line); }
@@ -137,6 +141,13 @@
 }
 .ag-play aside > :is(input, select) { width: 100%; margin: 6px 0; }
 .ag-play .ag-diagnostics { padding-inline: 0; }
+.ag-quota { margin-top: 6px; }
+.ag-quota input { width: 60px; }
+.ag-pose { margin-top: 6px; display: grid; gap: 5px; }
+.ag-pose svg { width: 100%; border-radius: 5px; background: #151c24; }
+.ag-pose circle { cursor: pointer; }
+.ag-pose circle:hover { fill: #fff; stroke: #ffbc71; stroke-width: 2px; }
+.ag-pose select { flex: 1; }
 .ag-play [aria-expanded="true"] { color: var(--mint); }
 
 /* A single scroll surface keeps the ruler, cursor and variable-height rows aligned. */

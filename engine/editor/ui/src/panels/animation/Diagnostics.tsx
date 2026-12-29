@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { EngineBridge } from "@/core/engineBridge";
-import type { GraphSource, Instance, Snapshot } from "@/core/animationGraph";
+import type { Budget, BudgetSettings, GraphSource, Instance, Snapshot } from "@/core/animationGraph";
 import { useGraphDocuments } from "@/core/animationDocuments";
+import { PoseHistory } from "./PoseHistory";
 
 const percent = (n: number) => (n * 100).toFixed(1) + "%";
 const coords = (values: number[]) => values.map(n => n.toFixed(3)).join("  ");
@@ -12,7 +13,7 @@ export function Diagnostics({ frame, source }: { frame: Snapshot; source?: Graph
   const sockets = Object.entries(frame.sockets);
   return <div className="ag-diagnostics">
     <div className="ag-summary">
-      <div><span>状态</span><strong>{graph.state}</strong><code>{percent(graph.phase)}</code></div>
+      <div><span>状态</span><strong>{graph.path?.join(" / ") || graph.state}</strong><code>{percent(graph.phase)}</code></div>
       <div><span>主片段</span><strong>{graph.leader}</strong><code>{graph.time.toFixed(3)} s</code></div>
       {graph.marker && <div><span>同步标记</span><strong>{graph.marker}</strong></div>}
       {transition && <div><span>转移</span><strong>{transition.from} → {transition.to}</strong><code>{percent(transition.progress)}</code></div>}
@@ -28,16 +29,19 @@ export function Diagnostics({ frame, source }: { frame: Snapshot; source?: Graph
     </div>)}
     {actions.active.map(a => <div className="ag-item" key={a.token}>
       <div className="ag-row"><strong>{a.slot} · {a.name}</strong><code>#{a.token}</code></div>
-      <span>{a.clip}　{a.section}　{a.cancel_window && "可取消"}</span>
+      <span>{a.clip}　{a.segment}　{a.section}　{a.cancel_window && "可取消"}</span>
+      {a.segment_time != null && <code>第 {(a.segment_index ?? 0) + 1} 段 · {a.segment_time.toFixed(3)} s</code>}
     </div>)}
     <div className="ag-row"><h4>事件</h4><span>{events.length} 条 · {actions.windows.length} 个活动区间</span></div>
     {events.map((e, i) => <div className="ag-row" key={i}>
       <strong>{source?.clips[e.clip]?.events[e.notify]?.name ?? "#" + e.clip + "." + e.notify}</strong>
       <span>{e.edge} · 循环 {e.cycle}</span><code>+{e.offset.toFixed(4)} s</code>
+      {e.socket && <code>事件挂点　{coords(e.socket.slice(12, 15))}</code>}
     </div>)}
     {actions.markers.map((m, i) => <div key={i}>◆ {m.name} · +{m.offset.toFixed(3)} s</div>)}
     <h4>根运动</h4>
-    <code>{coords(motion.translation)}　{motion.yaw.toFixed(3)} rad</code>
+    <code>意图　{coords(motion.translation)}　{motion.yaw.toFixed(3)} rad</code>
+    {frame.actual && <code>实际　{coords(frame.actual.translation)}　{frame.actual.yaw.toFixed(3)} rad</code>}
     {!!sockets.length && <details open>
       <summary>挂点 · 模型空间 ({sockets.length})</summary>
       {sockets.map(([name, matrix]) => <div className="ag-row" key={name}>
@@ -45,8 +49,35 @@ export function Diagnostics({ frame, source }: { frame: Snapshot; source?: Graph
       </div>)}
     </details>}
     {frame.ik && <p>瞄准 {frame.ik.aim} · 肢体 IK {frame.ik.limbs}</p>}
-    <details><summary>完整快照</summary><pre>{JSON.stringify(frame, null, 2)}</pre></details>
+    <RawFrame frame={frame} />
   </div>;
+}
+
+function RawFrame({ frame }: { frame: Snapshot }) {
+  const [open, show] = useState(false);
+  return <details onToggle={e => show(e.currentTarget.open)}><summary>完整快照</summary>
+    {open && <pre>{JSON.stringify(frame, null, 2)}</pre>}
+  </details>;
+}
+
+function BudgetControls({ budget, apply }: { budget: Budget; apply: (value: BudgetSettings) => void }) {
+  return <details className="ag-quota">
+    <summary>本帧求解 {budget.solved} · 活动 {budget.active} · 事件补采 {budget.event_solves}</summary>
+    <p>{budget.bones} 根骨骼 · {budget.tracks} 条轨道。配额仅限当前 Play 的普通视觉求解，留空为不限。</p>
+    <form className="ag-row" onSubmit={e => {
+      e.preventDefault();
+      const data = new FormData(e.currentTarget);
+      const quota = data.get("quota");
+      apply({ max_visual_solves: quota ? Number(quota) : null, hidden_stride: Number(data.get("stride")) });
+    }}>
+      <label>每帧配额 <input name="quota" type="number" min={0} max={4294967295} placeholder="不限"
+        defaultValue={budget.max_visual_solves ?? ""} /></label>
+      <label>隐藏间隔 <input required name="stride" type="number" min={1} max={4294967295}
+        defaultValue={budget.hidden_stride} /></label>
+      <button type="submit">应用配额</button>
+    </form>
+    <p>当前配额 {budget.max_visual_solves ?? "不限"} · 隐藏间隔 {budget.hidden_stride} 步</p>
+  </details>;
 }
 
 // A read-only overlay on the running scene. Activating an asset tab would
@@ -54,19 +85,40 @@ export function Diagnostics({ frame, source }: { frame: Snapshot; source?: Graph
 export function PlayDiagnostics({ bridge }: { bridge: EngineBridge }) {
   const [open, setOpen] = useState(false);
   const [frozen, freeze] = useState(false);
-  const [frames, setFrames] = useState<Instance[][]>([]);
+  const [instances, setInstances] = useState<Instance[]>([]);
+  const [frames, setFrames] = useState<Snapshot[]>([]);
   const [index, setIndex] = useState(0);
   const [entity, choose] = useState("");
   const [error, setError] = useState("");
-  const instances = frames[frozen ? index : frames.length - 1] ?? [];
+  const pending = useRef<BudgetSettings | undefined>(undefined);
   const current = instances.find(item => item.entity === entity) ?? instances[0];
+  const frame = frozen ? frames[index] : current?.snapshot;
   const source = useGraphDocuments(docs => current && docs[current.graph]?.saved);
   useEffect(() => {
     if (!open || frozen || !bridge.animationGraph) return;
     const sample = () => {
       try {
-        const items = bridge.animationGraph!({ op: "inspect" });
-        setFrames(old => [...old.slice(-79), items]);
+        const items = bridge.animationGraph!({ op: "inspect", entity: entity || undefined, budget: pending.current });
+        pending.current = undefined;
+        setInstances(items);
+        const active = items.find(item => item.entity === entity) ?? items[0];
+        if (active?.entity !== entity) {
+          choose(active?.entity ?? "");
+          setFrames([]);
+        }
+        const latest = active?.snapshot;
+        if (latest) setFrames(old => {
+          const last = old.at(-1);
+          const reset = last?.version !== latest.version || last?.uid !== latest.uid ||
+            (last?.tick != null && latest.tick != null && last.tick > latest.tick);
+          const next = reset ? [] : [...old];
+          // Extra ticks arrive as a batch. The last inspection snapshot can
+          // contain all events in the batch, so prefer the per-tick copy.
+          for (const s of [...active.history ?? [], latest]) {
+            if (s.tick == null || s.tick !== next.at(-1)?.tick) next.push(s);
+          }
+          return next.slice(-180);
+        });
         setError("");
       } catch (err) {
         setError(String(err));
@@ -75,25 +127,42 @@ export function PlayDiagnostics({ bridge }: { bridge: EngineBridge }) {
     sample();
     const timer = window.setInterval(sample, 125);
     return () => clearInterval(timer);
-  }, [open, frozen, bridge]);
+  }, [open, frozen, bridge, entity]);
   return <div className="ag-play">
-    <button id="animation-inspect" aria-expanded={open} onClick={() => setOpen(!open)}>动画实例 {open ? "▴" : "▾"}</button>
+    <button id="animation-inspect" aria-expanded={open} onClick={() => {
+      setOpen(!open); freeze(false); setFrames([]); setInstances([]);
+    }}>动画实例 {open ? "▴" : "▾"}</button>
     {open && <aside aria-label="Play 动画实例">
       <div className="ag-row">
         <strong>Play · {instances.length} 个角色</strong>
-        <button onClick={() => { setIndex(frames.length - 1); freeze(!frozen); }} disabled={!frames.length}>
+        <button onClick={() => { setIndex(Math.max(0, frames.length - 1)); freeze(!frozen); }} disabled={!instances.length}>
           {frozen ? "实时" : "暂停回看"}
         </button>
       </div>
-      {frozen && <input type="range" aria-label="诊断历史" min={0} max={frames.length - 1} value={index}
-        onChange={e => setIndex(+e.target.value)} />}
+      {frozen && <>
+        <input type="range" aria-label="诊断历史" min={0} max={Math.max(0, frames.length - 1)} value={index}
+          onChange={e => setIndex(+e.target.value)} />
+        <div className="ag-row">
+          <button disabled={index <= 0} onClick={() => setIndex(index - 1)}>上一帧</button>
+          <output>{frames.length ? index + 1 : 0} / {frames.length}</output>
+          <button disabled={index + 1 >= frames.length} onClick={() => setIndex(index + 1)}>下一帧</button>
+          {frame?.tick != null && <code>步 {frame.tick}</code>}
+        </div>
+      </>}
       {error ? <p role="alert">{error}</p> : !current ? <p>当前 Play 世界没有角色动画实例</p> : <>
-        <select aria-label="选择动画实例" value={current.entity} onChange={e => choose(e.target.value)}>
+        <select aria-label="选择动画实例" value={current.entity} onChange={e => {
+          choose(e.target.value); freeze(false); setFrames([]);
+        }}>
           {instances.map(item => <option key={item.entity} value={item.entity}>{item.name || "角色"} · {item.entity}</option>)}
         </select>
         <p>动画图　{current.graph}</p>
+        {current.budget && !frozen && <BudgetControls budget={current.budget} apply={value => { pending.current = value; }} />}
         {current.error && <p role="alert">{current.error}</p>}
-        {current.snapshot ? <Diagnostics frame={current.snapshot} source={source} /> : !current.error && <p>正在绑定骨架和片段…</p>}
+        {frame?.error && <p role="alert">{frame.error}</p>}
+        {frame ? <>
+          <PoseHistory frame={frame} history={frozen ? frames.slice(0, index + 1) : frames} />
+          <Diagnostics frame={frame} source={source} />
+        </> : !current.error && <p>正在绑定骨架和片段…</p>}
       </>}
     </aside>}
   </div>;

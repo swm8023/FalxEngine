@@ -18,21 +18,31 @@ export type Clip = {
 };
 export type BlendPoint = { x: number; y: number; clip: string };
 export type Pose =
+  | { kind: "reference"; name: string }
   | { kind: "clip"; clip: string }
   | { kind: "blend1d"; x: string; samples: BlendPoint[] }
   | { kind: "blend2d"; x: string; y: string; samples: BlendPoint[] }
   | { kind: "select"; parameter: string; off: string; on: string };
+export type State = { name: string; pose: Pose };
+export type StateGroup = { name: string; initial: string; members: string[] };
+export type IkConstraint =
+  | { kind: "aim"; name: string; bone: string; axis: Vec3; direction: Vec3; weight: number }
+  | { kind: "limb"; name: string; root: string; mid: string; tip: string; target: Vec3; pole: Vec3; normal: Vec3 | null; weight: number };
 export type Condition = { parameter: string; op: "eq" | "ne" | "lt" | "le" | "gt" | "ge"; value: Value };
 export type Transition = {
   from: string; to: string; duration: number; exit_phase: number | null; conditions: Condition[];
+  interrupt?: boolean;
 };
+export type ActionSegment = { name: string; clip: string; blend: number; cancel: Pair[] };
 export type Action = {
   name: string; slot: string; clip: string; priority: number; fade_in: number; fade_out: number;
   sections: Marker[]; cancel: Pair[]; blocks: string[];
+  segments?: ActionSegment[];
 };
 export type GraphSource = {
   uid: string; skeleton: string; parameters: Parameter[]; clips: Clip[];
-  states: { name: string; pose: Pose }[]; initial: string; transitions: Transition[];
+  states: State[]; initial: string; transitions: Transition[];
+  groups?: StateGroup[]; poses?: State[]; layout?: Record<string, Pair>; ik?: IkConstraint[];
   masks: { name: string; branches: { bone: string; weight: number }[] }[];
   slots: { name: string; mask: string | null; additive: boolean }[];
   actions: Action[];
@@ -40,27 +50,37 @@ export type GraphSource = {
 };
 export type Snapshot = {
   uid: string;
+  tick?: number; version?: number; last_solved_tick?: number; error?: string | null;
+  actual?: { translation: Vec3; yaw: number };
+  joints?: { name: string; parent: number | null; position: Vec3 }[];
   graph: {
+    path?: string[]; triangles?: number[][][];
     state: string; parameters: Inputs; leader: string; phase: number; time: number; marker: string | null;
     transition: { from: string; to: string; progress: number } | null;
   };
   samples: { clip: number; time: number; weight: number; slot: number | null }[];
-  events: { clip: number; notify: number; token: number; cycle: number; edge: string; offset: number }[];
+  events: { clip: number; notify: number; token: number; cycle: number; edge: string; offset: number; socket?: number[] | null }[];
   actions: {
-    active: { name: string; token: number; slot: string; clip: string; section: string | null; cancel_window: boolean; weight: number }[];
+    active: { name: string; token: number; slot: string; clip: string; section: string | null; cancel_window: boolean; weight: number;
+      segment?: string; segment_index?: number; segment_time?: number }[];
     windows: unknown[]; markers: { name: string; offset: number }[];
   };
   motion: { translation: Vec3; yaw: number };
   sockets: Record<string, number[]>;
-  ik?: { aim: number; limbs: number };
+  ik?: { aim: number; limbs: number; aim_errors?: (number | null)[] };
 };
-export type Instance = { entity: string; name: string; graph: string; error: string | null; snapshot: Snapshot | null };
+export type BudgetSettings = { max_visual_solves: number | null; hidden_stride: number };
+export type Budget = BudgetSettings & { active: number; solved: number; event_solves: number; tracks: number; bones: number };
+export type Instance = {
+  entity: string; name: string; graph: string; error: string | null; snapshot: Snapshot | null;
+  history?: Snapshot[]; budget?: Budget;
+};
 export type Inputs = Record<string, Value>;
 export type GraphRequest =
   | { op: "read"; uid: string }
   | { op: "write" | "validate"; source: GraphSource }
-  | { op: "preview"; source: GraphSource; time: number; parameters: Inputs; action?: string }
-  | { op: "inspect" };
+  | { op: "preview"; source: GraphSource; time: number; parameters: Inputs; action?: string; section?: string }
+  | { op: "inspect"; entity?: string; budget?: BudgetSettings };
 export type GraphReply = {
   read: GraphSource;
   validate: { ok: true };
@@ -96,34 +116,50 @@ export function appendClip(graph: GraphSource, asset: string, label: string, dur
   }
 }
 
-export type NamedList = Exclude<keyof GraphSource, "uid" | "skeleton" | "initial" | "transitions">;
+export type NamedList = Exclude<keyof GraphSource, "uid" | "skeleton" | "initial" | "transitions" | "layout">;
 
 // Rename only the appropriate reference domain. For example, an event name
 // or an arbitrary payload string is never a reference to a clip.
 export function rename(graph: GraphSource, list: NamedList, index: number, next: string) {
-  const item = graph[list][index];
+  const item = graph[list]?.[index];
+  if (!item || item.name === next) return;
   const old = item.name;
   item.name = next;
-  if (list === "states") {
+  const poses = [...graph.states, ...graph.poses ?? []];
+  if (list === "states" || list === "groups") {
     if (graph.initial === old) graph.initial = next;
+    for (const group of graph.groups ?? []) {
+      if (group.initial === old) group.initial = next;
+      group.members = group.members.map(name => name === old ? next : name);
+    }
+    if (graph.layout && Object.hasOwn(graph.layout, old)) {
+      graph.layout = { ...graph.layout, [next]: graph.layout[old] };
+      delete graph.layout[old];
+    }
     for (const t of graph.transitions) {
       if (t.from === old) t.from = next;
       if (t.to === old) t.to = next;
     }
+  } else if (list === "poses") {
+    for (const { pose } of poses)
+      if (pose.kind === "reference" && pose.name === old) pose.name = next;
   } else if (list === "clips") {
-    for (const { pose } of graph.states) {
+    for (const { pose } of poses) {
       if (pose.kind === "clip") {
         if (pose.clip === old) pose.clip = next;
       } else if (pose.kind === "select") {
         if (pose.on === old) pose.on = next;
         if (pose.off === old) pose.off = next;
-      } else {
+      } else if ("samples" in pose) {
         for (const s of pose.samples) if (s.clip === old) s.clip = next;
       }
     }
-    for (const action of graph.actions) if (action.clip === old) action.clip = next;
+    for (const action of graph.actions) {
+      if (action.clip === old) action.clip = next;
+      for (const segment of action.segments ?? []) if (segment.clip === old) segment.clip = next;
+    }
   } else if (list === "parameters") {
-    for (const { pose } of graph.states) {
+    for (const { pose } of poses) {
       if ("x" in pose && pose.x === old) pose.x = next;
       if ("y" in pose && pose.y === old) pose.y = next;
       if ("parameter" in pose && pose.parameter === old) pose.parameter = next;
@@ -197,6 +233,7 @@ export function soloClip(source: GraphSource, index: number): GraphSource {
     ...source, clips: [{ ...clip, speed: 1, looping: false }],
     states: [{ name: clip.name, pose: { kind: "clip", clip: clip.name } }], initial: clip.name,
     transitions: [], actions: [], slots: [], masks: [], parameters: [],
+    groups: [], poses: [], layout: {},
   };
 }
 
@@ -219,9 +256,14 @@ export async function prepareRig(
     if (part.source_index !== index) meshes.push([part.source_index, part.uid]);
   }
   // The first mesh owns the rig, but each visible node resolves by glTF index.
-  const assets = new Set([...meshes.map(([, uid]) => uid), ...clips.filter(Boolean)]);
-  await Promise.all(Array.from(assets, uid => bridge.loadPreviewAsset!(uid)));
-  if (!active()) return;
+  const assets = [...new Set([...meshes.map(([, uid]) => uid), ...clips.filter(Boolean)])];
+  // WebView2 allows 32 outstanding calls shared with thumbnails, input and rendering.
+  // Stop scheduling the next batch as soon as the owner changes.
+  const batch = 6;
+  for (let i = 0; i < assets.length; i += batch) {
+    await Promise.all(assets.slice(i, i + batch).map(uid => bridge.loadPreviewAsset!(uid)));
+    if (!active()) return;
+  }
   bridge.activatePreview("model", skeleton);
   return { model, rig: bridge.openRig(meshes) };
 }
