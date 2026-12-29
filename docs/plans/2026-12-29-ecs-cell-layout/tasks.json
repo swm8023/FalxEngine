@@ -532,7 +532,8 @@
         "T14"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "blocked",
+      "review": "第 1 轮 8a60a29。父会话读回八工程 126 个版本、522 个对象，复现 GLB 子网格预览缺失模型定义和私有玩法 Web 编译 422。保留原工作树，接入 main 的动画接口并修复预览后回原会话复验。",
       "sessionId": "01a2c3c4-de8b-7461-8a41-2a4bf52e3eea",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t15",
