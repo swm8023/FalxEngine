@@ -1,0 +1,167 @@
+{
+  "version": 1,
+  "slug": "character-animation-p15",
+  "goal": "收尾角色动画 P1，落地 P1.5 制作、逻辑与可视化调试。",
+  "source": "docs/plans/2026-12-30-character-animation-p15/brief.md",
+  "isolation": "shared-workspace",
+  "integrationBranch": "main",
+  "tasks": [
+    {
+      "id": "T01",
+      "title": "资产与编译产物兼容",
+      "file": "T01.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/resource-build",
+        "engine/runtime/fileloader/cooked.rs"
+      ],
+      "acceptance": [
+        "新图可 Cook、校验篡改、正确失效缓存，旧图升级。补批量重排与同名动作导入回归。"
+      ],
+      "verify": "cargo test --release --locked -p falx-build"
+    },
+    {
+      "id": "T02",
+      "title": "IK 约束制作与可视化",
+      "file": "T02.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/constraints.rs",
+        "engine/runtime/animation/pose",
+        "engine/runtime/animation/pose.rs",
+        "engine/editor/ui/src/panels/animation/IKEditor.tsx",
+        "engine/editor/ui/src/styles/animation-ik.css"
+      ],
+      "acceptance": [
+        "编辑器能选择骨骼、编辑模型空间目标和极向量、看到链条与误差，运行时能校验并求解。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation"
+    },
+    {
+      "id": "T03",
+      "title": "二维方向混合与层级状态机",
+      "file": "T03.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/graph.rs",
+        "engine/runtime/animation/graph"
+      ],
+      "acceptance": [
+        "十方向权重回归、镜像、边界连续、嵌套入口和组共享转移、可打断过渡与复用姿态。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::graph"
+    },
+    {
+      "id": "T04",
+      "title": "多片段动作播放与时间线",
+      "file": "T04.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/timeline.rs",
+        "engine/runtime/animation/timeline"
+      ],
+      "acceptance": [
+        "多段自动衔接、跳段、播放令牌、取消和事件与位移跨段正确，单片段兼容。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::timeline"
+    },
+    {
+      "id": "T05",
+      "title": "渲染性能与长期稳定性",
+      "file": "T05.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/render/skinning.rs",
+        "engine/runtime/render/skinning",
+        "engine/runtime/animation/stress.rs",
+        "engine/tools/character-animation/performance.mjs"
+      ],
+      "acceptance": [
+        "多角色、不同预算、重入至少 100 轮，量化 ECS 和蒙皮提交开销，检验多视图重置。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::stress"
+    },
+    {
+      "id": "T06",
+      "title": "可视化状态图与子图复用",
+      "file": "T06.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/editor/ui/src/panels/animation/StateEditor.tsx",
+        "engine/editor/ui/src/panels/animation/GraphCanvas.tsx",
+        "engine/editor/ui/src/styles/animation-nodes.css"
+      ],
+      "acceptance": [
+        "状态节点可拖放连线、编辑和复用姿态、嵌套分组、共享与打断转移，能查看实际三角形权重。"
+      ],
+      "verify": "npm run editor:typecheck"
+    },
+    {
+      "id": "T07",
+      "title": "长预览稳定性与依赖生命周期",
+      "file": "T07.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/editor/service/animation_graph.rs",
+        "engine/editor/service/animation_graph",
+        "engine/editor/web/animation_preview.rs",
+        "engine/editor/web/asset_stream.rs",
+        "engine/editor/ui/src/core/projectStorage.ts",
+        "engine/editor/ui/src/core/motion.ts"
+      ],
+      "acceptance": [
+        "长时间拖动且跨资源宽限期，即使切图、热更或卸载仍正确恢复，退出释放。"
+      ],
+      "verify": "cargo test --release --locked -p falx-editor --lib"
+    },
+    {
+      "id": "T08",
+      "title": "Starfall 实战握持和足部接地",
+      "file": "T08.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "examples/starfall-front/gameplay",
+        "examples/starfall-front/tests"
+      ],
+      "acceptance": [
+        "本地换装、开火、换弹打断、两手与斜坡接地、翻滚受阻无位移追补，有实际回归证据。"
+      ],
+      "verify": "node --check examples/starfall-front/tests/editor.mjs"
+    },
+    {
+      "id": "T09",
+      "title": "公共双角色验收场景",
+      "file": "T09.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/character-animation/project.mjs",
+        "engine/tools/character-animation/courier.mjs",
+        "engine/tools/character-animation/graph.mjs",
+        "engine/tools/character-animation.test.mjs",
+        "engine/tools/character-animation/scenario.mjs"
+      ],
+      "acceptance": [
+        "公共工程包含可操作的两角色、墙、移动受阻和换弹中断，多段动作与层级图均可打开并回归。"
+      ],
+      "verify": "node --test engine/tools/character-animation.test.mjs"
+    }
+  ]
+}
