@@ -1,0 +1,94 @@
+# Volume 系统与 ECS 参数绑定实施图
+
+[已批准规格](../../scope/2026-12-30-volume-system.md) · [任务状态](tasks.json) · `volume-system`
+
+每项使用独立工作树，从派发时的整合提交建立分支。下图按最早可启动的波次排列，实际由各项前置条件决定。同一波内无相互依赖，先达到条件的任务可先行。运行状态由父会话维护。
+
+```mermaid
+flowchart TD
+  T01["T01: 参数定义、TOD 与天气求值"]
+  T02["T02: 场景形状、Anchor 与实例软引用"]
+  T03["T03: 原生字段访问器与 Light 绑定"]
+  T04["T04: Profile 资产、预取和版本切换"]
+  T05["T05: 后处理与世界参数基线"]
+  T06["T06: ECS 帧调度、流送重绑与派生姿态"]
+  T07["T07: 场景 Cook、分区和发布校验"]
+  T08["T08: Gameplay 注册、查询与覆盖"]
+  T09["T09: 多视口后处理与灯光提取"]
+  T10["T10: 双编辑器服务和共享命令"]
+  T11["T11: Profile 编辑、时间轴与调试器"]
+  T12["T12: 拖放绑定、Inspector 与空间预览"]
+  T13["T13: 场景、双编辑器与多平台回归"]
+  T01 --> T03
+  T02 --> T03
+  T01 --> T04
+  T02 --> T04
+  T01 --> T05
+  T03 --> T06
+  T04 --> T06
+  T05 --> T06
+  T03 --> T07
+  T04 --> T07
+  T05 --> T07
+  T06 --> T08
+  T07 --> T08
+  T06 --> T09
+  T08 --> T10
+  T09 --> T10
+  T10 --> T11
+  T10 --> T12
+  T11 --> T13
+  T12 --> T13
+```
+
+## 波次
+
+| 波次 | 分工 | 合入时核对 |
+| --- | --- | --- |
+| 1 | [T01 参数与插值](T01.md) · [T02 形状与地址](T02.md) | 两个独立接口能表达稀疏值和稳定的采样点 |
+| 2 | [T03 类型化绑定](T03.md) · [T04 资产](T04.md) · [T05 渲染参数](T05.md) | 统一类型、资产世代和 72 项后处理字段 |
+| 3 | [T06 世界帧](T06.md) · [T07 Cook 与分区](T07.md) | 挂卸、采样、派生和打包使用相同的地址、作用范围与字段规则 |
+| 4 | [T08 Gameplay](T08.md) · [T09 渲染消费](T09.md) | 玩法读上一次发布，视图取本帧结果，临时覆盖可释放 |
+| 5 | [T10 编辑器桥接](T10.md) | Web 与桌面共享命令、事务、预览和追踪 |
+| 6 | [T11 资产与时间](T11.md) · [T12 场景与拖放](T12.md) | 统一用户工作流，编辑状态和 Play 隔离 |
+| 7 | [T13 端到端回归](T13.md) | 双编辑器、旧场景、Windows、Web、Android 的真实验收记录 |
+
+## 接口交接
+
+- T01 拥有稳定类型、字段、轨道、分支合成和时间状态。T02 拥有独立的实体软地址、形状及世界距离，使用现有 AssetUid。T03 负责目标访问器、绑定声明及执行，集中和对象侧都使用 T02 地址。T04 只认类型数据和 UID，按版本交付就绪的编译表。T05 提供基线和最终约束。
+- T06 在 commit_cells 之后接入所有权与失效，先姿态再其余消费者。T07 只在构建链和资源格式工作，检查源图和分区。T08 和 T09 使用相同的 World 快照与覆盖规则。
+- T10 统一服务及前端公共接口。T11 管工作台接入、资产和时间面板。T12 管两类层级、检查器及视口工具。T13 仅新增或扩展可重复验证，不修改正式样例和产品实现。公共接口变化由父会话协调原票处理。
+
+## 规格验收对照
+
+| 规格验收 | 实现与取证 |
+| --- | --- |
+| 三种参数定义 | T01、T03、T04、T08、T10、T11、T13 |
+| 字段身份与稀疏性 | T01、T04、T07、T11、T13 |
+| TOD 和天气 | T01、T04、T06、T11 |
+| 分支继承 | T01、T06、T11、T13 |
+| 空间形状和顺序 | T02、T06、T07、T12 |
+| Anchor 和隔离 | T02、T06、T09、T10、T12、T13 |
+| 类型化绑定 | T03、T07、T08、T12 |
+| 灯光与姿态 | T03、T06、T08、T09、T13 |
+| 独立挂卸 | T02、T04、T06、T07 |
+| 流送边界与缓存 | T02、T04、T06、T07、T11 |
+| 后处理与旧项目 | T05、T06、T08、T09、T13 |
+| 编辑与发布 | T04、T07、T08、T10、T11、T12、T13 |
+
+## 总体验证
+
+父会话逐项核对提交、改动边界和实测结果后合入。全部任务验收且子工作树已清理，再在整合工作树无并发写入时复跑下列检查，核对实机记录和未执行项。只在当前工作树使用 Release 缓存。临时验证仅限 `build/verification/volume-system/`。
+
+```powershell
+cargo test --release --locked --workspace
+cargo test --release --locked -p falx-runtime --no-default-features --lib volume
+cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-editor
+npm run editor:typecheck
+npm run editor:build
+node --test engine/editor/ui/src/core/volumeAuthoring.test.mjs engine/editor/ui/src/core/volumeScene.test.mjs
+node --test engine/tools/volume-system.test.mjs engine/tools/post-processing.test.mjs
+git diff --check
+```
+
+最终由父会话新建 `docs/wiki/engine/volume-and-binding.md`，同步 ECS 和架构页并按项目 Git 偏好收尾。

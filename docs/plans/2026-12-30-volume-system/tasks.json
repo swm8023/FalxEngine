@@ -1,0 +1,403 @@
+{
+  "version": 1,
+  "slug": "volume-system",
+  "goal": "在 Falx ECS 中实现按 World、视图和实体采样的通用 Volume、TOD、天气、双入口类型化绑定、流送与编辑发布流程。",
+  "source": "docs/scope/2026-12-30-volume-system.md",
+  "isolation": "worktree",
+  "integrationBranch": "volume-system",
+  "tasks": [
+    {
+      "id": "T01",
+      "title": "参数定义、TOD 与天气求值",
+      "file": "T01.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t01",
+      "worktree": ".worktree/volume-system-t01",
+      "ownedFiles": [
+        "engine/runtime/lib.rs",
+        "engine/runtime/volume",
+        "engine/runtime/environment"
+      ],
+      "acceptance": [
+        "五处雾密度依次为 0.006、0.0075、0.009、0.0055、0.002，误差不超过 1e-6。禁用、显式 0、false 和默认值可区分，异型同组和无效轨道有定位信息。",
+        "23 时值 2 与 1 时值 6 在午夜得到 4。跨日、暂停、倒放、跳时、零时长、中断转场、全零天气及非有限权重均有断言。两 World 相互独立。",
+        "覆盖整数最终取整、短弧角度与四元数、HDR、离散同权、未就绪资源以及释放临时覆盖。相同轨道同一时刻可复用。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib environment"
+    },
+    {
+      "id": "T02",
+      "title": "场景形状、Anchor 与实例软引用",
+      "file": "T02.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t02",
+      "worktree": ".worktree/volume-system-t02",
+      "ownedFiles": [
+        "engine/runtime/scene/components",
+        "engine/runtime/scene/scene.rs",
+        "engine/runtime/scene/streaming/level.rs",
+        "engine/runtime/scene/streaming/level_tests.rs",
+        "engine/runtime/scene/streaming/volume.rs",
+        "engine/runtime/scene/streaming/streaming.rs",
+        "engine/runtime/fileloader/world_format/cell_codec.rs"
+      ],
+      "acceptance": [
+        "场景保存重开保留软地址，同一子关卡重复放置与游离实体均能找到正确对象。未挂载的软地址可保留，错误的普通 Cell 硬引用仍被拒绝。复制对内重映射，对外保持地址。",
+        "World、Self、Anchor 眼位和缺失回退有断言。相机使用 pose.eye，Anchor 不递归跟随 Listener。失效后重现可重新解析。",
+        "旋转缩放、负缩放、表面、零过渡、中点和外沿结果正确，退化和剪切可诊断。Cook 和 Gizmo 可调用同一边界计算。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib cell_codec"
+    },
+    {
+      "id": "T03",
+      "title": "原生字段访问器与 Light 绑定",
+      "file": "T03.md",
+      "blockedBy": [
+        "T01",
+        "T02"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t03",
+      "worktree": ".worktree/volume-system-t03",
+      "ownedFiles": [
+        "engine/macros/component",
+        "engine/runtime/lib.rs",
+        "engine/runtime/binding",
+        "engine/runtime/fileloader/ecs_asset.rs",
+        "engine/runtime/scene/components"
+      ],
+      "acceptance": [
+        "原生与动态来源对同一 Light 产生一致结果。拒绝 float 写颜色、角度单位混用、未授权字段和无效运算。跨组件手动映射、显式禁用及新增候选需接受均有测试。",
+        "验证 Override、Multiply、Add、Lerp 的基线、边缘和零贡献行为。两灯 100、200 乘 0.6，第一灯再乘 0.5，重复帧维持 30、120，基础值与保存结果不变。",
+        "相同声明执行一次，移除其一保持有效。冲突出现和消失可恢复，静止帧无派生重复写入，删除目标组件可撤销结果。"
+      ],
+      "verify": "cargo test --release --locked -p falx-component-macros && cargo test --release --locked -p falx-runtime --lib binding"
+    },
+    {
+      "id": "T04",
+      "title": "Profile 资产、预取和版本切换",
+      "file": "T04.md",
+      "blockedBy": [
+        "T01",
+        "T02"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t04",
+      "worktree": ".worktree/volume-system-t04",
+      "ownedFiles": [
+        "engine/runtime/fileloader/uid.rs",
+        "engine/runtime/fileloader/fileloader.rs",
+        "engine/runtime/fileloader/assets.rs",
+        "engine/runtime/fileloader/volume.rs",
+        "engine/runtime/fileloader/volume",
+        "engine/runtime/fileloader/cloud.rs",
+        "engine/runtime/fileloader/cooked.rs",
+        "engine/runtime/fileloader/mount.rs",
+        "engine/runtime/fileloader/release.rs",
+        "engine/runtime/fileloader/native_stream.rs",
+        "engine/runtime/fileloader/streamer.rs",
+        "engine/runtime/fileloader/world_format.rs",
+        "engine/runtime/residency",
+        "engine/runtime/scene/assets.rs",
+        "engine/runtime/scene/streaming",
+        "engine/runtime/application/application.rs",
+        "engine/runtime/application/browser.rs",
+        "engine/runtime/render/pipeline/pipeline.rs",
+        "engine/runtime/render/resource/resource.rs",
+        "engine/runtime/gameplay/api.rs",
+        "engine/runtime/gameplay/gameplay.rs",
+        "engine/tools/resource-build",
+        "engine/tools/cli",
+        "engine/editor/asset_ops.rs",
+        "engine/editor/project",
+        "engine/editor/service",
+        "engine/editor/web",
+        "engine/launchers"
+      ],
+      "acceptance": [
+        "两个源文件类型可索引、Cook、入包和回读。改显示名及重排保留稳定键，覆盖值与关闭项不被默认值裁剪，丢失定义和重复键可定位。",
+        "全部天气变体和间接资源进入依赖。未就绪的局部可继承下层，根必需数据未就绪可阻止过渡。预取失败可重试，释放后无遗留租约。",
+        "坏版本及迟到回执不会覆盖可用编译表。账本区分不同 UID 和世代。现有资源种类数值及旧包兼容，工作区可编译。"
+      ],
+      "verify": "cargo test --release --locked -p falx-build -p falx-runtime --lib volume && cargo check --release --locked --workspace"
+    },
+    {
+      "id": "T05",
+      "title": "后处理与世界参数基线",
+      "file": "T05.md",
+      "blockedBy": [
+        "T01"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t05",
+      "worktree": ".worktree/volume-system-t05",
+      "ownedFiles": [
+        "engine/runtime/environment",
+        "engine/runtime/render/post_process.rs",
+        "engine/runtime/render/post_process"
+      ],
+      "acceptance": [
+        "72 个字段逐项与真实序列化键集合、类型、默认值和往返结果对照。自定义旧配置和完全无 Volume 的项目均保持原值。",
+        "错误的百分位、EV 上下界和景深组合仅影响对应参数组。正常雾、风与烘焙混合保留，旁路与正交裁剪在最终值上生效。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib post_process && cargo test --release --locked -p falx-runtime --lib environment"
+    },
+    {
+      "id": "T06",
+      "title": "ECS 帧调度、流送重绑与派生姿态",
+      "file": "T06.md",
+      "blockedBy": [
+        "T03",
+        "T04",
+        "T05"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t06",
+      "worktree": ".worktree/volume-system-t06",
+      "ownedFiles": [
+        "engine/runtime/volume",
+        "engine/runtime/environment",
+        "engine/runtime/binding",
+        "engine/runtime/application",
+        "engine/runtime/scene",
+        "engine/runtime/residency"
+      ],
+      "acceptance": [
+        "移动 Anchor 可重现五处雾值，室内玩家和室外相机可并存，切换视图、暂停、无绘制和 World 添加移除时均无重复推进，查询无副作用。",
+        "两份子关卡、两端反向到达、预热与激活、跨 Cell 卸载重载、组件移除和软地址暂失均有回归。静态一万盏灯共享一个同布局倍率程序，后续帧重绑数和派生写入数为 0，回报实测耗时和计数。",
+        "变换不回写基础组件，子节点和最终世界矩阵同帧可见，移除后恢复。位置或作用层变更可失效，单线程和多线程的权重、结果和提交顺序一致。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib volume -- --nocapture && cargo test --release --locked -p falx-runtime --no-default-features --lib volume && cargo test --release --locked -p falx-runtime --lib streaming"
+    },
+    {
+      "id": "T07",
+      "title": "场景 Cook、分区和发布校验",
+      "file": "T07.md",
+      "blockedBy": [
+        "T03",
+        "T04",
+        "T05"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t07",
+      "worktree": ".worktree/volume-system-t07",
+      "ownedFiles": [
+        "engine/tools/resource-build",
+        "engine/tools/cli/export.rs",
+        "engine/tools/cli/release.rs",
+        "engine/tools/cli/project_assets.rs",
+        "engine/tools/cli/analyze.rs",
+        "engine/runtime/fileloader/world_format",
+        "engine/runtime/fileloader/world_format.rs",
+        "engine/runtime/fileloader/release.rs",
+        "engine/launchers/native",
+        "engine/launchers/android",
+        "engine/launchers/web-server"
+      ],
+      "acceptance": [
+        "宽过渡带 OBB 跨 Cell 和缩放球体的边界含完整作用范围。Global 常驻且保留放置实例归属，根与局部依赖按需驻留。",
+        "错误类型、删除字段、冲突声明、失效放置和硬引用有具体诊断。合法的异 Cell 软引用可通过保存、Cook 及重开。",
+        "发布清单含动态定义、全部变体及其引用。包与云清单同一组参数和项目后处理基线一致，旧项目未配置新资产仍可导出。"
+      ],
+      "verify": "cargo test --release --locked -p falx-build --lib volume && cargo test --release --locked -p falx-build --lib partition && cargo test --release --locked -p falx-cli volume"
+    },
+    {
+      "id": "T08",
+      "title": "Gameplay 注册、查询与覆盖",
+      "file": "T08.md",
+      "blockedBy": [
+        "T06",
+        "T07"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t08",
+      "worktree": ".worktree/volume-system-t08",
+      "ownedFiles": [
+        "engine/gameplay",
+        "engine/runtime/gameplay",
+        "engine/runtime/volume",
+        "engine/runtime/binding",
+        "engine/tools/cli/gameplay.rs",
+        "engine/tools/cli/gameplay",
+        "engine/tools/cli/project_assets.rs",
+        "engine/tools/cli/export.rs",
+        "engine/tools/cli/release.rs",
+        "engine/tools/resource-build",
+        "engine/launchers/web/host/gameplay.js",
+        "engine/launchers/web/web_launcher.rs",
+        "engine/launchers/native",
+        "engine/launchers/android"
+      ],
+      "acceptance": [
+        "一个等价的原生、Gameplay 与动态字段共用校验和求值。描述表导出、版本不匹配、模块切换和句柄失效均有测试，旧模块不会继续被调用。",
+        "Gameplay 在 Update 可读上次结果并提交命令，指定点查询不推进世界。运镜期间天气可继续推进，释放景深或销毁持有者立即回到当前环境。",
+        "既有脚本写基础值的行为保留。原生和 wasm32 构建均验证，回报给编辑器的描述读取入口。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime -p falx-gameplay --lib volume && cargo test --release --locked -p falx-cli gameplay && cargo check --release --locked -p falx-gameplay --features module && cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-gameplay"
+    },
+    {
+      "id": "T09",
+      "title": "多视口后处理与灯光提取",
+      "file": "T09.md",
+      "blockedBy": [
+        "T06"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t09",
+      "worktree": ".worktree/volume-system-t09",
+      "ownedFiles": [
+        "engine/runtime/application",
+        "engine/runtime/render",
+        "engine/runtime/scene/scene.rs",
+        "engine/runtime/scene/hierarchy.rs",
+        "engine/runtime/environment"
+      ],
+      "acceptance": [
+        "同一玩家 Anchor 只改变对应相机结果，视点和历史不串。覆盖释放时取当下天气。无新资产的旧项目、正交视图、Android 和总旁路行为可回归。",
+        "离散配置切换与连续参数调节有针对性的历史和计划测试。两个视图同帧导出不会重复改灯或推进时间。",
+        "两灯、方向光和子节点同帧提取正确，撤销时发回基础值，静止帧无重复增量，无绘制恢复正常。风与双烘焙状态沿 GlobalRenderParams 到达消费端。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib render::sync && cargo test --release --locked -p falx-runtime --lib post"
+    },
+    {
+      "id": "T10",
+      "title": "双编辑器服务和共享命令",
+      "file": "T10.md",
+      "blockedBy": [
+        "T08",
+        "T09"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t10",
+      "worktree": ".worktree/volume-system-t10",
+      "ownedFiles": [
+        "engine/editor/service",
+        "engine/editor/web",
+        "engine/editor/project",
+        "engine/editor/asset_ops.rs",
+        "engine/editor/lib.rs",
+        "engine/editor/viewport.rs",
+        "engine/tools/cli/project_server.rs",
+        "engine/tools/cli/project_server",
+        "engine/launchers/editor-win",
+        "engine/launchers/web/host/engine.js",
+        "engine/editor/ui/src/core",
+        "engine/editor/ui/src/App.tsx",
+        "engine/editor/ui/src/panels/registerDefaultPanels.ts",
+        "engine/editor/ui/src/shell"
+      ],
+      "acceptance": [
+        "相同命令在项目服务、桌面与 Web 有一致的结果和字段级错误。三种定义可列举，改名重排保留绑定，删除或改型列出受影响引用并要求明确修复。",
+        "独立预览、未保存 Play、停止恢复、撤销重做、重开和热更失败恢复有测试。调试值来自真实运行时，可追踪两条天气分支及被裁剪原因。",
+        "前端桥接通过类型检查，桌面和 Web 均可编译。记录 T11、T12 使用的 API 和注册位置。"
+      ],
+      "verify": "cargo test --release --locked -p falx-editor --lib volume && cargo test --release --locked -p falx-cli volume && cargo check --release --locked -p falx-editor-win && cargo check --release --locked --target wasm32-unknown-unknown -p falx-editor && npm run editor:typecheck"
+    },
+    {
+      "id": "T11",
+      "title": "Profile 编辑、时间轴与调试器",
+      "file": "T11.md",
+      "blockedBy": [
+        "T10"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t11",
+      "worktree": ".worktree/volume-system-t11",
+      "ownedFiles": [
+        "engine/editor/ui/src/App.tsx",
+        "engine/editor/ui/src/shell",
+        "engine/editor/ui/src/dialogs",
+        "engine/editor/ui/src/panels/ContentBrowserPanel.tsx",
+        "engine/editor/ui/src/panels/RenderSettingsPanel.tsx",
+        "engine/editor/ui/src/panels/registerDefaultPanels.ts",
+        "engine/editor/ui/src/panels/volume",
+        "engine/editor/ui/src/core/volumeAuthoring.ts",
+        "engine/editor/ui/src/core/volumeAuthoring.test.mjs",
+        "engine/editor/ui/src/styles/volume.css"
+      ],
+      "acceptance": [
+        "无需重新编译 Rust 即可新增纯数据定义，重排改名、显式零值及 false、关闭覆盖和重新打开可保留数据。无效输入阻止保存且展示来源。",
+        "时间预览不改初始配置，未保存 Play 与停止恢复可操作。调试器能区分森林晴雨两分支、洞穴覆盖和平台限制，关闭后停止额外追踪。",
+        "提交可重复的前端状态测试并执行 UI 构建。记录完整联调可用的面板入口和可访问名称。"
+      ],
+      "verify": "npm run editor:typecheck && node --test engine/editor/ui/src/core/volumeAuthoring.test.mjs && npm run editor:build-ui"
+    },
+    {
+      "id": "T12",
+      "title": "拖放绑定、Inspector 与空间预览",
+      "file": "T12.md",
+      "blockedBy": [
+        "T10"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t12",
+      "worktree": ".worktree/volume-system-t12",
+      "ownedFiles": [
+        "engine/editor/ui/src/panels/HierarchyPanel.tsx",
+        "engine/editor/ui/src/panels/MapHierarchy.tsx",
+        "engine/editor/ui/src/panels/ComponentInspector.tsx",
+        "engine/editor/ui/src/panels/InspectorPanel.tsx",
+        "engine/editor/ui/src/panels/inspector",
+        "engine/editor/ui/src/components/properties",
+        "engine/editor/ui/src/panels/ViewportOverlay.tsx",
+        "engine/editor/ui/src/panels/ViewportHud.tsx",
+        "engine/editor/ui/src/panels/ViewportStage.tsx",
+        "engine/editor/ui/src/core/entityReferences.ts",
+        "engine/editor/ui/src/core/sceneTools.ts",
+        "engine/editor/ui/src/core/sceneTools",
+        "engine/editor/ui/src/core/viewportDraw.ts",
+        "engine/editor/ui/src/core/viewportMath.ts",
+        "engine/editor/ui/src/core/viewportTools.ts",
+        "engine/editor/ui/src/core/volumeScene.ts",
+        "engine/editor/ui/src/core/volumeScene.test.mjs",
+        "engine/editor/ui/src/styles/properties.css"
+      ],
+      "acceptance": [
+        "从两套层级拖 Player 到相机可生成正确地址，同源重复实例不混淆，临时卸载有回退提示，重新挂载后恢复。",
+        "两种绑定入口均能配置 LightProfile 到 Light 及太阳旋转，倍率替代自动映射，冲突与类型错误可定位，禁用与显式配置持久化。",
+        "Box 和 Sphere 的几何、过渡宽度与采样点与运行时一致。单次拖动产生一个撤销项。提供拖放、映射与事务测试。"
+      ],
+      "verify": "npm run editor:typecheck && node --test engine/editor/ui/src/core/volumeScene.test.mjs && npm run editor:build-ui"
+    },
+    {
+      "id": "T13",
+      "title": "场景、双编辑器与多平台回归",
+      "file": "T13.md",
+      "blockedBy": [
+        "T11",
+        "T12"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "branch": "volume-system-t13",
+      "worktree": ".worktree/volume-system-t13",
+      "ownedFiles": [
+        "engine/tools/volume-system.test.mjs",
+        "engine/tools/volume-system",
+        "engine/tools/post-processing.test.mjs",
+        "engine/tools/native-editor.test.mjs",
+        "engine/tools/android.test.mjs",
+        "engine/tools/cloud-player.test.mjs"
+      ],
+      "acceptance": [
+        "脚本能重建测试夹具，真实双编辑器连续完成场景工作流，两个天气分支与五处数值符合规格。旧镜位对拍、两个视图历史、切换和撤销均有证据。",
+        "三个发布端均有可追溯的启动与消费值记录，包与云端依赖一致。必须区分未运行和通过。测试结束无临时产物、孤立进程或被修改的原示例。"
+      ],
+      "verify": "npm run editor:build && node --test engine/tools/volume-system.test.mjs"
+    }
+  ]
+}
