@@ -12,7 +12,7 @@
       "file": "T01.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/tools/resource-build",
         "engine/runtime/fileloader/cooked.rs"
@@ -20,7 +20,9 @@
       "acceptance": [
         "新图可 Cook、校验篡改、正确失效缓存，旧图升级。补批量重排与同名动作导入回归。"
       ],
-      "verify": "cargo test --release --locked -p falx-build"
+      "verify": "cargo test --release --locked -p falx-build",
+      "sessionId": "01a2c2b6-caa4-73f0-966d-388b99bacc1b",
+      "lastMessageId": 2
     },
     {
       "id": "T02",
@@ -28,7 +30,7 @@
       "file": "T02.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/runtime/animation/constraints.rs",
         "engine/runtime/animation/pose",
@@ -39,7 +41,9 @@
       "acceptance": [
         "编辑器能选择骨骼、编辑模型空间目标和极向量、看到链条与误差，运行时能校验并求解。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib animation"
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation",
+      "sessionId": "01a2c2b6-e30e-7322-9aa9-cb44ee3256dc",
+      "lastMessageId": 2
     },
     {
       "id": "T03",
@@ -47,7 +51,7 @@
       "file": "T03.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/runtime/animation/graph.rs",
         "engine/runtime/animation/graph"
@@ -55,7 +59,9 @@
       "acceptance": [
         "十方向权重回归、镜像、边界连续、嵌套入口和组共享转移、可打断过渡与复用姿态。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib animation::graph"
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::graph",
+      "sessionId": "01a2c2b6-f9e6-7b50-be28-aa0a1e463578",
+      "lastMessageId": 2
     },
     {
       "id": "T04",
@@ -63,7 +69,7 @@
       "file": "T04.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/runtime/animation/timeline.rs",
         "engine/runtime/animation/timeline"
@@ -71,7 +77,9 @@
       "acceptance": [
         "多段自动衔接、跳段、播放令牌、取消和事件与位移跨段正确，单片段兼容。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib animation::timeline"
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::timeline",
+      "sessionId": "01a2c2b6-ee68-7e61-b0fe-7fb9e126fd72",
+      "lastMessageId": 2
     },
     {
       "id": "T05",
@@ -79,7 +87,7 @@
       "file": "T05.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/runtime/render/skinning.rs",
         "engine/runtime/render/skinning",
@@ -89,7 +97,9 @@
       "acceptance": [
         "多角色、不同预算、重入至少 100 轮，量化 ECS 和蒙皮提交开销，检验多视图重置。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib animation::stress"
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::stress",
+      "sessionId": "01a2c2b7-2e20-7702-9ff9-779507f5efbe",
+      "lastMessageId": 2
     },
     {
       "id": "T06",
@@ -97,7 +107,7 @@
       "file": "T06.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/editor/ui/src/panels/animation/StateEditor.tsx",
         "engine/editor/ui/src/panels/animation/GraphCanvas.tsx",
@@ -106,7 +116,9 @@
       "acceptance": [
         "状态节点可拖放连线、编辑和复用姿态、嵌套分组、共享与打断转移，能查看实际三角形权重。"
       ],
-      "verify": "npm run editor:typecheck"
+      "verify": "npm run editor:typecheck",
+      "sessionId": "01a2c2b6-d742-7d50-ba61-b36e62d80643",
+      "lastMessageId": 2
     },
     {
       "id": "T07",
@@ -114,7 +126,7 @@
       "file": "T07.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/editor/service/animation_graph.rs",
         "engine/editor/service/animation_graph",
@@ -126,7 +138,9 @@
       "acceptance": [
         "长时间拖动且跨资源宽限期，即使切图、热更或卸载仍正确恢复，退出释放。"
       ],
-      "verify": "cargo test --release --locked -p falx-editor --lib"
+      "verify": "cargo test --release --locked -p falx-editor --lib",
+      "sessionId": "01a2c2b7-1363-7be3-8bcf-8ed740114f5c",
+      "lastMessageId": 2
     },
     {
       "id": "T08",
@@ -134,7 +148,7 @@
       "file": "T08.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "examples/starfall-front/gameplay",
         "examples/starfall-front/tests"
@@ -142,7 +156,9 @@
       "acceptance": [
         "本地换装、开火、换弹打断、两手与斜坡接地、翻滚受阻无位移追补，有实际回归证据。"
       ],
-      "verify": "node --check examples/starfall-front/tests/editor.mjs"
+      "verify": "node --check examples/starfall-front/tests/editor.mjs",
+      "sessionId": "01a2c2b7-222d-7892-b881-1088f6e85fa0",
+      "lastMessageId": 2
     },
     {
       "id": "T09",
@@ -150,7 +166,7 @@
       "file": "T09.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "ownedFiles": [
         "engine/tools/character-animation/project.mjs",
         "engine/tools/character-animation/courier.mjs",
@@ -161,7 +177,9 @@
       "acceptance": [
         "公共工程包含可操作的两角色、墙、移动受阻和换弹中断，多段动作与层级图均可打开并回归。"
       ],
-      "verify": "node --test engine/tools/character-animation.test.mjs"
+      "verify": "node --test engine/tools/character-animation.test.mjs",
+      "sessionId": "01a2c2b7-0739-7a53-bb90-2a0eb524021e",
+      "lastMessageId": 2
     }
   ]
 }
