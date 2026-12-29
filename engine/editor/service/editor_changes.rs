@@ -11,7 +11,7 @@ use falx_runtime::{
     fileloader::world_format::cell_codec::Purpose,
     foundation::WorldId,
     scene::{
-        Parent,
+        hierarchy,
         streaming::edit_residency::{EditAddress, ResidenceAction, ResidenceEdit},
     },
 };
@@ -24,17 +24,7 @@ fn live_parent_model(
     w: &falx_runtime::scene::World,
     entity: falx_runtime::ecs::Entity,
 ) -> Result<Mat4> {
-    let mut model = Mat4::IDENTITY;
-    let mut current = entity;
-    while let Some(parent) = w.ecs.get::<Parent>(current) {
-        current = parent.parent();
-        let pose = w
-            .ecs
-            .get::<Pose>(current)
-            .ok_or_else(|| Error("missing parent transform".into()))?;
-        model = pose.matrices().0 * model;
-    }
-    Ok(model)
+    hierarchy::live_model(&w.ecs, hierarchy::parent(&w.ecs, entity))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -532,26 +522,20 @@ impl EditorChanges {
     /// Snapshot the mounted descendants of this placement only. A child Level
     /// owns a separate document even when its root is parented to this entity.
     pub fn subtree(&mut self, app: &Application, id: u32) -> Result<Vec<Record>> {
-        use falx_runtime::{fileloader::ecs_asset::PersistentId, scene::Children};
+        use falx_runtime::fileloader::ecs_asset::PersistentId;
         self.live(app)?;
         let w = &app.worlds[&self.world];
         let root = w
             .resolve_instance_path(&[id])
             .ok_or_else(|| Error("missing edit target".into()))?;
-        let mut stack = vec![root];
         let mut rows = Vec::new();
-        while let Some(entity) = stack.pop() {
-            let Some(source) = w.ecs.get::<PersistentId>(entity) else {
-                continue;
-            };
-            if w.resolve_instance_path(&[source.0]) != Some(entity) {
-                continue;
-            }
-            self.remember_entity_model(app, source.0)?;
+        for entity in hierarchy::subtree_if(&w.ecs, root, |e| {
+            w.ecs
+                .get::<PersistentId>(e)
+                .is_some_and(|source| w.resolve_instance_path(&[source.0]) == Some(e))
+        }) {
+            self.remember_entity_model(app, w.ecs.get::<PersistentId>(entity).unwrap().0)?;
             rows.push(Record::capture(&w.ecs, entity)?);
-            if let Some(children) = w.ecs.get::<Children>(entity) {
-                stack.extend(children.iter().rev().copied());
-            }
         }
         Ok(rows)
     }
@@ -907,10 +891,8 @@ impl WorldCommand for ApplyPatch {
                             }
                             None => placement,
                         };
-                        let mut current = dest;
-                        while let Some(p) = current {
-                            ensure(Some(p) != target, "hierarchy cycle")?;
-                            current = w.ecs.get::<Parent>(p).map(|p| p.parent());
+                        if let Some(child) = target {
+                            hierarchy::validate_parent(&w.ecs, child, dest)?;
                         }
                         parent = Some(dest);
                     }
@@ -994,11 +976,7 @@ impl WorldCommand for ApplyPatch {
             }
             world_events::invalidate(&mut w.ecs, entity);
             if let Some(parent) = parent {
-                if let Some(p) = parent {
-                    w.set_parent(entity, p)?;
-                } else {
-                    w.ecs.entity_mut(entity).remove::<Parent>();
-                }
+                hierarchy::apply_source_order(&mut w.ecs, entity, parent)?;
             }
         } else if discard_new
             && w.streaming_state().is_none()
@@ -1127,33 +1105,7 @@ impl EditorChanges {
         } else {
             Some(w.resolve_instance_path(&dest).ok_or_else(missing)?)
         };
-        let model = |mut cursor| -> Result<Mat4> {
-            let mut m = Mat4::IDENTITY;
-            while let Some(a) = cursor {
-                let pose = w.ecs.get::<Pose>(a).ok_or_else(missing)?;
-                m = pose.matrices().0 * m;
-                cursor = w.ecs.get::<Parent>(a).map(|p| p.parent());
-            }
-            Ok(m)
-        };
-        let m = model(new_parent)?.inverse() * model(Some(e))?;
-        let (scale, rotation, t) = m.to_scale_rotation_translation();
-        let r = falx_runtime::foundation::math::Mat3::from_quat(rotation);
-        let y = (-r.x_axis.z).clamp(-1., 1.).asin();
-        let (x, z) = if y.cos().abs() > 1e-5 {
-            (r.y_axis.z.atan2(r.z_axis.z), r.x_axis.y.atan2(r.x_axis.x))
-        } else {
-            (0., (-r.y_axis.x).atan2(r.y_axis.y))
-        };
-        let pose = Pose {
-            translation: t.to_array(),
-            rotation: [x, y, z],
-            scale: scale.to_array(),
-        };
-        ensure(
-            pose.valid() && pose.matrices().0.abs_diff_eq(m, 0.0005),
-            "cannot preserve world pose",
-        )?;
+        let pose = hierarchy::reparent_pose(&w.ecs, e, new_parent)?;
         let fields = |h: &Hierarchy, local: &Pose| -> Result<_> {
             use falx_runtime::fileloader::ecs_asset::encode;
             Ok(Some(BTreeMap::from([
@@ -1179,7 +1131,7 @@ impl EditorChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use falx_runtime::scene::World;
+    use falx_runtime::scene::{Parent, World};
     #[test]
     fn save_ticket_survives_browser_numbers_without_rounding_other_values() {
         use serde_json::json;
@@ -1276,6 +1228,54 @@ mod tests {
                 .material,
             material
         );
+    }
+
+    #[test]
+    fn hierarchy_subtree_follows_sparse_sibling_moves_and_undo() {
+        let id = WorldId(1);
+        let map = AssetUid::generate(52, 9);
+        let mut app = Application::default();
+        let mut w = World::new(id);
+        w.set_root_scene_uid(map);
+        app.worlds.insert(id, w);
+        let base = MapRequest {
+            project_id: "p".into(),
+            revision: "v".into(),
+            map,
+            platform: CookPlatform::Pc,
+            purpose: Purpose::Edit,
+            patches: vec![],
+        };
+        let mut tx = EditorChanges::attach(&app, id, base, false).unwrap();
+        for (key, parent, order) in [
+            (1, None, 0),
+            (2, Some(1), 10),
+            (3, Some(1), 40),
+            (4, Some(2), 6),
+        ] {
+            let mut row = Record::new(key);
+            row.put(Name(key.to_string()));
+            row.put(Hierarchy { parent, order });
+            row.put(Pose::default());
+            tx.row(&mut app, vec![key], row, true).unwrap();
+        }
+        let order = |tx: &mut EditorChanges, app: &Application| {
+            tx.subtree(app, 1)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&mut tx, &app), [1, 2, 4, 3]);
+        tx.move_to(&mut app, 3, Some(1), 10, 50).unwrap();
+        assert_eq!(order(&mut tx, &app), [1, 3, 2, 4]);
+        tx.undo(&mut app).unwrap();
+        assert_eq!(order(&mut tx, &app), [1, 2, 4, 3]);
+        tx.redo(&mut app).unwrap();
+        let before = tx.play_request().unwrap().ticket().unwrap();
+        assert!(tx.reparent(&mut app, vec![1], Some(4), 0).is_err());
+        assert_eq!(tx.play_request().unwrap().ticket().unwrap(), before);
+        assert_eq!(order(&mut tx, &app), [1, 3, 2, 4]);
     }
 
     #[test]

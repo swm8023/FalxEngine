@@ -10,7 +10,7 @@ use falx_runtime::{
     },
     fileloader::ecs_asset::PersistentId,
     foundation::WorldId,
-    scene::{Cell, CellMembership, Parent, World},
+    scene::{Cell, CellMembership, Children, Parent, World, hierarchy},
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -29,7 +29,11 @@ pub struct HierarchyRow {
 fn key(e: Entity) -> String {
     e.to_bits().to_string()
 }
-fn project(w: &World, e: Entity) -> Option<HierarchyRow> {
+fn project(
+    w: &World,
+    e: Entity,
+    slots: &mut std::collections::HashMap<Entity, u32>,
+) -> Option<HierarchyRow> {
     if w.ecs.get::<Cell>(e).is_some() {
         return None;
     }
@@ -38,15 +42,34 @@ fn project(w: &World, e: Entity) -> Option<HierarchyRow> {
     if name.is_none() && id.is_none() && w.ecs.get::<Pose>(e).is_none() {
         return None;
     }
+    let parent = hierarchy::parent(&w.ecs, e);
+    let source = w.ecs.get::<Hierarchy>(e);
+    let order = if let Some(h) = source {
+        h.order
+    } else if let Some(p) = parent {
+        // Materialize ranks at most once per affected sibling group per page.
+        // A Play World has no source order column.
+        if !slots.contains_key(&e) {
+            slots.extend(
+                hierarchy::children(&w.ecs, p)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &child)| (child, i as u32)),
+            );
+        }
+        slots.get(&e).copied().unwrap_or_default()
+    } else {
+        e.index_u32()
+    };
     Some(HierarchyRow {
         entity: key(e),
         path: w.instance_path(e).or_else(|| id.map(|i| vec![i.0])),
-        parent: w.ecs.get::<Parent>(e).map(|p| key(p.parent())),
-        source_parent: w.ecs.get::<Hierarchy>(e).and_then(|h| h.parent),
+        parent: parent.map(key),
+        source_parent: source.and_then(|h| h.parent),
         name: name.map(|n| n.0.clone()).unwrap_or_default(),
         visible: w.ecs.get::<Visibility>(e).is_none_or(|v| v.0),
         level: w.ecs.get::<falx_runtime::scene::Level>(e).is_some(),
-        order: w.ecs.get::<Hierarchy>(e).map_or(0, |h| h.order),
+        order,
     })
 }
 
@@ -97,9 +120,15 @@ fn removed(ev: On<Remove<(Structural, Pose)>>, mut feed: ResMut<Feed>) {
 // independent change cursor, only while the tree is subscribed.
 fn collect_edits(
     changed: Query<Entity, Or<(Changed<Name>, Changed<Hierarchy>, Changed<Visibility>)>>,
+    reordered: Query<&Children, Changed<Children>>,
+    authored: Query<(), With<Hierarchy>>,
     mut feed: ResMut<Feed>,
 ) {
     feed.changed.extend(changed.iter());
+    for siblings in &reordered {
+        feed.changed
+            .extend(siblings.iter().copied().filter(|&e| !authored.contains(e)));
+    }
 }
 
 /// Explicit notification after a synchronous editor command.
@@ -180,8 +209,9 @@ impl WorldCommand for PollHierarchy {
             removed: vec![],
             deleted: vec![],
         };
+        let mut slots = std::collections::HashMap::new();
         for e in changed {
-            if let Some(row) = project(w, e) {
+            if let Some(row) = project(w, e, &mut slots) {
                 page.rows.push(row);
             } else if !snapshot {
                 page.removed.push(key(e));
@@ -269,7 +299,8 @@ pub fn selected(w: &World, cursor: &Cursor, entity: &str) -> Result<Value> {
         .ok()
         .and_then(Entity::try_from_bits)
         .ok_or_else(|| Error("invalid entity".into()))?;
-    let row = project(w, e).ok_or_else(|| Error("entity left World".into()))?;
+    let row =
+        project(w, e, &mut Default::default()).ok_or_else(|| Error("entity left World".into()))?;
     let owner = row
         .path
         .as_ref()
@@ -302,6 +333,47 @@ pub fn selected(w: &World, cursor: &Cursor, entity: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hierarchy_play_projects_sibling_order_without_source_components() {
+        let mut app = Application::default();
+        let world = falx_runtime::gameplay::WORLD_PLAY;
+        let mut w = World::new(world);
+        let root = w.ecs.spawn(Name("root".into())).id();
+        let a = w.ecs.spawn((Name("a".into()), Parent(root))).id();
+        let b = w.ecs.spawn((Name("b".into()), Parent(root))).id();
+        app.worlds.insert(world, w);
+        let poll = |app: &mut Application, since| {
+            app.dispatch(PollHierarchy {
+                world,
+                since,
+                version: "play".into(),
+                subscribe: true,
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let first = poll(&mut app, None);
+        assert_eq!(
+            first
+                .rows
+                .iter()
+                .find(|r| r.entity == key(b))
+                .unwrap()
+                .order,
+            1
+        );
+        let w = app.worlds.get_mut(&world).unwrap();
+        w.ecs.entity_mut(root).insert_child(0, b);
+        let delta = poll(&mut app, Some(first.cursor));
+        assert_eq!(delta.rows.len(), 2);
+        for (child, slot) in [(a, 1), (b, 0)] {
+            let row = delta.rows.iter().find(|r| r.entity == key(child)).unwrap();
+            assert_eq!(row.order, slot);
+            assert_eq!(row.parent, Some(key(root)));
+        }
+    }
+
     #[test]
     fn subscribe_delta_gap_and_unsubscribe() {
         let mut app = Application::default();

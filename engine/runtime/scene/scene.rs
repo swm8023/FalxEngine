@@ -358,32 +358,7 @@ impl World {
     }
 
     pub fn set_parent(&mut self, child: Entity, parent: Entity) -> Result<()> {
-        ensure(
-            child != parent && self.ecs.contains_entity(child) && self.ecs.contains_entity(parent),
-            "invalid hierarchy parent link",
-        )?;
-        // Prevent cycles when reparenting.
-        let mut cursor = Some(parent);
-        while let Some(ancestor) = cursor {
-            ensure(ancestor != child, "hierarchy parent cycle")?;
-            cursor = self.ecs.get::<ChildOf>(ancestor).map(|c| c.parent());
-        }
-        if self
-            .ecs
-            .get::<ChildOf>(child)
-            .is_some_and(|p| p.parent() == parent)
-        {
-            return Ok(());
-        }
-        self.ecs.try_insert_component(child, ChildOf(parent))?;
-        // Reparenting changes the world pose even if both transforms are clean.
-        if self.ecs.get::<WorldTransform>(child).is_some()
-            && let Some(mut local) = self.ecs.get_mut::<Pose>(child)
-        {
-            use crate::ecs::DetectChangesMut;
-            local.set_changed();
-        }
-        Ok(())
+        hierarchy::reparent(&mut self.ecs, child, Some(parent), None)
     }
 
     fn compose_cell_offset(offset: Transform, local: Pose) -> Pose {
@@ -515,6 +490,21 @@ impl World {
                 }
             }
         }
+        let edit = decoded.map_or_else(
+            || self.source_editing(),
+            |file| {
+                file.file.entry.purpose
+                    == crate::fileloader::world_format::cell_codec::Purpose::Edit
+            },
+        );
+        // Flat Level files normally arrive in order and can spawn directly with
+        // their placement parent. Queue shuffled roots with the other links.
+        let defer_roots = owner.is_some()
+            && !prepared
+                .iter()
+                .filter(|r| r.hierarchy.parent.is_none())
+                .map(|r| r.hierarchy.order)
+                .is_sorted();
         let mut source_revisions = HashMap::new();
         let mut prepared = prepared.into_iter();
         let mut parents = Vec::new();
@@ -548,13 +538,17 @@ impl World {
                     CellMembership(cell_id),
                     FileEntity,
                     PersistentId(e.id),
-                    hierarchy,
                 );
-                let root_parent = owner.filter(|_| e.parent.is_none());
+                let order = hierarchy.order;
+                let root_parent = owner.filter(|_| e.parent.is_none() && !defer_roots);
                 let refs = decoded.map(|file| &file.data.instances[index]);
                 let model = e.mesh_renderer.as_ref().and_then(|m| models.get(&m.mesh));
                 let uses_model = model.is_some() || refs.is_some_and(|r| r.model.is_some());
-                let entity = self.spawn_at(base, root_parent);
+                let entity = if edit {
+                    self.spawn_at((base, hierarchy), root_parent)
+                } else {
+                    self.spawn_at(base, root_parent)
+                };
                 spawned.push(entity);
                 if let Some(spec) = &lod {
                     if !uses_model {
@@ -608,11 +602,8 @@ impl World {
                         MeshRenderer::install_geometry(&mut self.ecs, entity, spec)?;
                     }
                 }
-                if let Some(parent) = e.parent {
-                    parents.push((entity, parent));
-                }
-                if cell_id.is_persistent() {
-                    self.source_id_to_entity.insert(e.id, entity);
+                if e.parent.is_some() || defer_roots {
+                    parents.push((entity, e.parent, order));
                 }
                 for (key, value) in &row.components {
                     if !PreparedRecord::projected(key) {
@@ -661,28 +652,34 @@ impl World {
                 }
             }
 
-            if cell_id.is_persistent() {
-                for (child, parent_id) in parents {
-                    self.set_parent(child, self.source_id_to_entity[&parent_id])?;
-                }
-            } else if !parents.is_empty() {
-                // Child references are file-local. Flat Cells need no temporary lookup.
+            if !parents.is_empty() {
+                // Only resolve within this placement. During an edit restore,
+                // a sibling or parent can already be resident in the same file.
                 let local: HashMap<_, _> = records
                     .iter()
                     .filter(|row| include(row))
                     .zip(&spawned)
                     .map(|(record, &entity)| (record.id, entity))
                     .collect();
-                for (child, parent_id) in parents {
-                    let parent = local
-                        .get(&parent_id)
-                        .copied()
-                        .or_else(|| self.entity_for_source_id(cell_id, parent_id))
-                        .ok_or_else(|| {
-                            crate::foundation::Error("missing parent after filtering".into())
-                        })?;
-                    self.set_parent(child, parent)?;
+                let mut links = Vec::with_capacity(parents.len());
+                for (child, parent_id, order) in parents {
+                    let missing =
+                        || crate::foundation::Error("missing parent after filtering".into());
+                    let p = match parent_id {
+                        None => owner.ok_or_else(missing)?,
+                        Some(id) => match local.get(&id) {
+                            Some(&p) => p,
+                            None => {
+                                let p =
+                                    self.entity_for_source_id(cell_id, id).ok_or_else(missing)?;
+                                hierarchy::apply_source_order(&mut self.ecs, child, Some(p))?;
+                                continue;
+                            }
+                        },
+                    };
+                    links.push((child, p, order));
                 }
+                hierarchy::attach_ordered(&mut self.ecs, &mut links)?;
             }
 
             if let Some(file) = decoded {
@@ -726,17 +723,21 @@ impl World {
             Ok(())
         })();
         if let Err(error) = result {
-            // Never query the whole World or touch independently enrolled members
-            // on rollback. These are the only destinations created by this batch.
+            // A reverse-order cascade may have already consumed a child.
+            // Publish no source IDs until every row and relation has succeeded.
             for entity in spawned.into_iter().rev() {
-                if cell_id.is_persistent()
-                    && let Some(id) = self.ecs.get::<PersistentId>(entity)
-                {
-                    self.source_id_to_entity.remove(&id.0);
-                }
                 let _ = self.ecs.try_despawn(entity);
             }
             return Err(error);
+        }
+        if cell_id.is_persistent() {
+            self.source_id_to_entity.extend(
+                records
+                    .iter()
+                    .filter(|r| include(r))
+                    .zip(&spawned)
+                    .map(|(r, &e)| (r.id, e)),
+            );
         }
         streaming::source::install_domains(self, &spawned);
         Ok((spawned, cameras, main_camera))
@@ -932,7 +933,11 @@ impl World {
             flat = true;
             0
         };
-        self.protect_detached_children(entities);
+        self.protect_survivors(entities, |w, child| {
+            w.ecs
+                .get::<CellMembership>(child)
+                .is_some_and(|m| ids.binary_search(&m.0).is_ok())
+        });
         let persistent = ids.iter().any(|id| id.is_persistent());
         let reorder = placement.filter(|&owner| {
             flat && entities.len() > 1
@@ -993,8 +998,9 @@ impl World {
         }
     }
 
-    /// Deterministically despawns `root` and its entire descendant hierarchy, releasing leases
-    /// and cleaning all source maps and camera tables.
+    /// Despawn the owned subtree, releasing leases and source maps. Ordinary
+    /// linked children follow the parent. Other Cells and independently edited
+    /// branches retain their own lifetime. Returns the removed rows in preorder.
     pub fn despawn_entity_tree(
         &mut self,
         root: Entity,
@@ -1003,18 +1009,19 @@ impl World {
         if !self.ecs.contains_entity(root) {
             return Vec::new();
         }
-        let mut stack = vec![root];
-        let mut collected = Vec::new();
-        while let Some(e) = stack.pop() {
-            collected.push(e);
-            if let Some(children) = self.ecs.get::<BevyChildren>(e) {
-                for &child in children.iter() {
-                    stack.push(child);
-                }
-            }
-        }
-        self.release_entities_residency(&collected, &mut lifecycle, true, None);
+        let cell = self.ecs.get::<CellMembership>(root);
+        let collected: Vec<_> = hierarchy::subtree_if(&self.ecs, root, |e| {
+            e == root
+                || (self.detached_path(e).is_none()
+                    && self
+                        .ecs
+                        .get::<CellMembership>(e)
+                        .is_none_or(|id| Some(id) == cell))
+        })
+        .collect();
         let set: std::collections::HashSet<Entity> = collected.iter().copied().collect();
+        self.protect_survivors(&collected, |_, e| set.contains(&e));
+        self.release_entities_residency(&collected, &mut lifecycle, true, None);
         self.source_id_to_entity.retain(|_, e| !set.contains(e));
         self.forget_mounted_entities(&set);
         for view in &mut self.views {

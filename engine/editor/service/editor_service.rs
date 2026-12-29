@@ -553,11 +553,9 @@ impl Editor {
                 let Some(name) = world.ecs.get::<Name>(entity) else {
                     continue;
                 };
-                let parent = world
-                    .ecs
-                    .get::<Hierarchy>(entity)
-                    .and_then(|h| h.parent)
-                    .map_or_else(|| root.clone(), |p| format!("{root}/{p}"));
+                let parent = falx_runtime::scene::hierarchy::parent(&world.ecs, entity)
+                    .and_then(path)
+                    .unwrap_or_else(|| root.clone());
                 mounted_entities.push(MountedEntitySnapshot {
                     path: format!("{root}/{id}"),
                     parent,

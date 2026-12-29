@@ -51,6 +51,15 @@ impl WorldCommand for MountEditWorld {
                     .collect::<Vec<_>>(),
             )
         });
+        // A direct source preview enters through the same loader as gameplay.
+        // Retain authored keys only for this editor command. Later Level mounts
+        // can already see the per-World editing flag.
+        let hierarchy = self
+            .source
+            .entities
+            .iter()
+            .map(|row| Ok((row.id, row.require::<super::Hierarchy>()?)))
+            .collect::<Result<Vec<_>>>()?;
         app.load_owned_world_in_slot(self.world_id, self.source, self.width, self.height)?;
         let world = app
             .worlds
@@ -58,6 +67,12 @@ impl WorldCommand for MountEditWorld {
             .expect("loaded edit World");
         world.set_root_scene_uid(self.uid);
         world.set_source_editing(true);
+        for (id, link) in hierarchy {
+            world
+                .ecs
+                .entity_mut(world.source_id_to_entity[&id])
+                .insert(link);
+        }
         if let Some(view) = world.views.first() {
             world
                 .ecs

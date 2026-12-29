@@ -1,7 +1,7 @@
 //! Structural editor ownership. The index stores identities and origins only.
 //! A live detached branch keeps its ECS components, descriptor and leases.
 use super::*;
-use crate::ecs::BevyChildren;
+use crate::scene::components::Hierarchy;
 use crate::scene::streaming::{
     HlodMember, LodLeases,
     edit_residency::{EditAddress, ResidenceAction, ResidenceEdit},
@@ -76,25 +76,44 @@ impl World {
     pub(super) fn has_detached(&self) -> bool {
         !self.ecs.resource::<MountedFiles>().edits.live.is_empty()
     }
-    pub(in crate::scene) fn protect_detached_children(&mut self, leaving: &[Entity]) {
-        if !self.has_detached() {
-            return;
-        }
-        let mut reparented = Vec::new();
+    /// A linked gameplay child normally follows its parent. A separately owned
+    /// file or pending edit below that child must survive the cascade, too.
+    /// Every departing row is scanned once, descending only through unowned nodes.
+    pub(in crate::scene) fn protect_survivors(
+        &mut self,
+        leaving: &[Entity],
+        owns: impl Fn(&Self, Entity) -> bool,
+    ) {
+        let mut stack = Vec::new();
+        let mut keep = Vec::new();
         for &e in leaving {
-            if let Some(children) = self.ecs.get::<BevyChildren>(e) {
-                reparented.extend(
-                    children
-                        .iter()
-                        .copied()
-                        .filter(|&child| self.detached_path(child).is_some()),
-                );
+            stack.extend_from_slice(hierarchy::children(&self.ecs, e));
+            while let Some(child) = stack.pop() {
+                if owns(self, child) {
+                    continue;
+                }
+                if self.ecs.get::<CellMembership>(child).is_some()
+                    || self.detached_path(child).is_some()
+                    || self.ecs.get::<Hierarchy>(child).is_some()
+                {
+                    keep.push(child);
+                } else {
+                    stack.extend_from_slice(hierarchy::children(&self.ecs, child));
+                }
             }
         }
-        for e in reparented {
-            if hierarchy::rebase(self, e, None).is_err() {
-                self.ecs.entity_mut(e).remove::<Parent>();
+        for child in keep {
+            if self.ecs.get::<Pose>(child).is_some() {
+                match hierarchy::rebase(self, child, None) {
+                    Ok(()) => continue,
+                    Err(error) => {
+                        log::warn!("unloading parent of {child:?}, retaining local Pose: {error}")
+                    }
+                }
             }
+            // The owner is going away even when no world-preserving Pose exists.
+            // Keep the live branch and its untouched local edits in that case.
+            hierarchy::reparent(&mut self.ecs, child, None, None).expect("surviving child is live");
         }
     }
     /// Drain results after the frame. Success with no resident Cell can mean
@@ -110,7 +129,7 @@ impl World {
             .get(address)
             .map(|b| b.change)
     }
-    pub(super) fn detached_path(&self, e: Entity) -> Option<&[u32]> {
+    pub(in crate::scene) fn detached_path(&self, e: Entity) -> Option<&[u32]> {
         Some(&self.ecs.get::<DetachedRow>(e)?.0.path)
     }
     pub(super) fn detached_at(&self, path: &[u32]) -> Option<Entity> {
@@ -259,26 +278,16 @@ impl World {
             "edit placement mismatch",
         )?;
         let origin = self.file_uid(id, owner);
-        let parent = self
-            .ecs
-            .get::<Parent>(root)
-            .and_then(|p| self.instance_path(p.parent()));
-        let mut stack = vec![root];
-        let mut rows = vec![];
-        while let Some(e) = stack.pop() {
-            if self.ecs.get::<CellMembership>(e) != Some(&CellMembership(id)) {
-                continue;
-            }
-            let Some(source) = self.ecs.get::<PersistentId>(e).map(|v| v.0) else {
-                continue;
-            };
-            rows.push((source, e));
-            if let Some(children) = self.ecs.get::<BevyChildren>(e) {
-                stack.extend(children.iter().copied());
-            }
-        }
+        let parent = hierarchy::parent(&self.ecs, root).and_then(|p| self.instance_path(p));
+        let rows: Vec<_> = hierarchy::subtree_if(&self.ecs, root, |e| {
+            self.ecs.get::<CellMembership>(e) == Some(&CellMembership(id))
+                && self.ecs.get::<PersistentId>(e).is_some()
+        })
+        .map(|e| (self.ecs.get::<PersistentId>(e).unwrap().0, e))
+        .collect();
         ensure(!rows.is_empty(), "missing persistent edit identity")?;
-        hierarchy::rebase(self, root, None)?;
+        // Detaching is a change of ownership. Keep the live parent, local pose
+        // and sibling slot until that parent actually leaves the World.
         let mut groups = vec![];
         for &(source, e) in &rows {
             let mut address = key.clone();
@@ -360,6 +369,8 @@ impl World {
             return;
         }
         let entities = b.rows.iter().map(|&(_, e)| e).collect::<Vec<_>>();
+        let owned: crate::ecs::entity::EntityHashSet = entities.iter().copied().collect();
+        self.protect_survivors(&entities, |_, child| owned.contains(&child));
         for view in &mut self.views {
             view.cameras
                 .retain(|c| *c == view.main_camera || !entities.contains(c));
@@ -479,19 +490,34 @@ impl World {
                 "detached branch no longer exists",
             )?;
             let root = b.rows[0].1;
-            let parent = if action == ResidenceAction::Restore {
+            let authored = self.ecs.get::<Hierarchy>(root);
+            let parent = if let Some(h) = authored {
+                // Undo has already applied the source patch to the live row.
+                // Resolve it against this placement, even after an eviction.
+                if let Some(source) = h.parent {
+                    let mut path = key.path.clone();
+                    path.push(source);
+                    Some(self.resolve_instance_path(&path).ok_or_else(|| {
+                        crate::foundation::Error("edit parent is not resident".into())
+                    })?)
+                } else {
+                    owner
+                }
+            } else if action == ResidenceAction::Restore {
                 b.parent
                     .as_ref()
                     .and_then(|path| self.resolve_instance_path(path))
                     .or(owner)
             } else {
-                self.ecs
-                    .get::<Parent>(root)
-                    .map(Parent::parent)
+                hierarchy::parent(&self.ecs, root)
                     .filter(|&p| self.ecs.get::<CellMembership>(p) == Some(&CellMembership(id)))
                     .or(owner)
             };
+            let ordered = authored.is_some();
             hierarchy::rebase(self, root, parent)?;
+            if ordered {
+                hierarchy::apply_source_order(&mut self.ecs, root, parent)?;
+            }
             for &(source, e) in &b.rows {
                 let group = self
                     .ecs
@@ -592,6 +618,9 @@ impl World {
                 } else {
                     let result = self.return_branch(&key, &mut branch, edit.action, life);
                     retain = result.is_err();
+                    if retain {
+                        self.retry_residence_change(edit, branch.deleted);
+                    }
                     result
                 }
             }

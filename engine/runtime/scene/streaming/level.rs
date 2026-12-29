@@ -188,6 +188,10 @@ impl World {
         self.ecs.resource_mut::<MountedFiles>().editing = editing;
     }
 
+    pub(in crate::scene) fn source_editing(&self) -> bool {
+        self.ecs.resource::<MountedFiles>().editing
+    }
+
     /// Only sources requested by live Levels can trigger a Play cook.
     pub fn pending_level_sources(&self) -> impl Iterator<Item = AssetUid> + '_ {
         self.ecs

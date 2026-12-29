@@ -97,6 +97,16 @@ impl WorldCommand for ResidenceEdit {
 }
 
 impl World {
+    /// A return command consumes the pending token when queued. If structural
+    /// validation rejects the return, the same change must remain retryable.
+    pub(super) fn retry_residence_change(&mut self, edit: &ResidenceEdit, deleted: bool) {
+        self.ecs
+            .resource_mut::<EditInbox>()
+            .dirty
+            .entry(edit.address.clone())
+            .or_insert((edit.change, deleted));
+    }
+
     /// Drain exactly once per structural commit, before any Level or Cell evictions.
     /// Re-editing after a receipt but before the commit supersedes the queued return.
     pub fn take_residence_edits(&mut self) -> Vec<ResidenceEdit> {

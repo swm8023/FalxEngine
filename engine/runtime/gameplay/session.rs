@@ -674,7 +674,7 @@ impl PlaySession {
             let mut cursor = Some(ev.entity());
             while let Some(e) = cursor {
                 chain.push(e);
-                cursor = w.ecs.get::<crate::ecs::ChildOf>(e).map(|p| p.parent());
+                cursor = crate::scene::hierarchy::parent(&w.ecs, e);
             }
 
             let mut order = Vec::with_capacity(active.len());

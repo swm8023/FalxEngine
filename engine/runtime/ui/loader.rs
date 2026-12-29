@@ -1,9 +1,10 @@
 //! Mounts and unmounts cooked `.ui.toml` (`UiLayoutAsset`) hierarchies inside `EcsWorld`.
 
-use crate::ecs::{BevyChildren as Children, ChildOf, EcsWorld, Entity};
+use crate::ecs::{EcsWorld, Entity};
 use crate::fileloader::cooked::{UiLayoutAsset, UiOverflowAxis, UiWidgetDef};
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::{Error, Result};
+use crate::scene::hierarchy;
 use crate::ui::components::{
     UiBackgroundColor, UiBorder, UiBorderRadius, UiButton, UiCheckbox, UiComputedNode, UiDropdown,
     UiGlobalZIndex, UiHitTest, UiId, UiIdIndex, UiImage, UiInteraction, UiModal, UiNode, UiOutline,
@@ -307,7 +308,8 @@ pub fn mount_ui_layout(
         }
     }
 
-    // Wire hierarchy in exact definition order so Children maintains authored order.
+    // Definition rows can arrive in a different order than their authored keys.
+    let mut links = Vec::new();
     for def in &nodes {
         if let Some(parent_id) = &def.parent {
             let child = id_to_entity[def.id.as_str()];
@@ -317,9 +319,15 @@ pub fn mount_ui_layout(
                     def.id, parent_id
                 ))
             })?;
-            world.entity_mut(child).insert(ChildOf(parent));
+            let order = world
+                .get::<crate::scene::components::Hierarchy>(child)
+                .unwrap()
+                .order;
+            links.push((child, parent, order));
         }
     }
+
+    hierarchy::attach_ordered(world, &mut links)?;
 
     if !world.contains_resource::<UiIdIndex>() {
         world.insert_resource(UiIdIndex::default());
@@ -337,16 +345,6 @@ pub fn mount_ui_layout(
     Ok(root_entities)
 }
 
-fn collect_subtree(world: &EcsWorld, entity: Entity, out: &mut Vec<Entity>) {
-    out.push(entity);
-    if let Some(children) = world.get::<Children>(entity) {
-        let list: Vec<Entity> = children.iter().copied().collect();
-        for child in list {
-            collect_subtree(world, child, out);
-        }
-    }
-}
-
 /// Despawns all entities belonging to `page_uid` and removes their IDs from `UiIdIndex`.
 pub fn unmount_ui_layout(world: &mut EcsWorld, page_uid: AssetUid) -> usize {
     let roots = if let Some(mut index) = world.get_resource_mut::<UiIdIndex>() {
@@ -358,14 +356,26 @@ pub fn unmount_ui_layout(world: &mut EcsWorld, page_uid: AssetUid) -> usize {
         return 0;
     }
 
-    let mut all_entities = Vec::new();
-    for root in &roots {
-        if world.entities().contains(*root) {
-            collect_subtree(world, *root, &mut all_entities);
-        }
+    // A page can be temporarily parented to a widget on another page. Its
+    // own index, focus and queued events must survive unloading the host.
+    let mut survivors = Vec::new();
+    let mut removed = std::collections::HashSet::new();
+    for &root in &roots {
+        removed.extend(hierarchy::subtree_if(world, root, |e| {
+            if world
+                .get::<super::UiInstance>(e)
+                .is_some_and(|i| i.0 != page_uid)
+            {
+                survivors.push(e);
+                false
+            } else {
+                true
+            }
+        }));
     }
-
-    let removed: std::collections::HashSet<_> = all_entities.iter().copied().collect();
+    for e in survivors {
+        hierarchy::reparent(world, e, None, None).expect("live UI page");
+    }
     let mut index = world.resource_mut::<UiIdIndex>();
     index.by_page.remove(&page_uid);
     index.by_persistent.retain(|(p, _), _| *p != page_uid);
@@ -375,7 +385,7 @@ pub fn unmount_ui_layout(world: &mut EcsWorld, page_uid: AssetUid) -> usize {
     if let Some(mut focus) = world.get_resource_mut::<super::UiFocus>() {
         focus.purge_entities(&removed);
     }
-    let removed_count = all_entities.len();
+    let removed_count = removed.len();
     for root in roots {
         if world.entities().contains(root) {
             world.despawn(root);
@@ -396,5 +406,60 @@ pub fn clear_all_ui(world: &mut EcsWorld) {
     if let Some(mut index) = world.get_resource_mut::<UiIdIndex>() {
         index.by_page.clear();
         index.pages.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fileloader::cooked::UiNodeDef, scene::components::Hierarchy};
+
+    #[test]
+    fn hierarchy_ui_honors_sibling_keys_and_keeps_an_independent_page() {
+        let mut ecs = EcsWorld::new();
+        let page = AssetUid::deterministic("ui", "page");
+        let other = AssetUid::deterministic("ui", "other");
+        let mut layout = UiLayoutAsset {
+            name: "page".into(),
+            default_font: None,
+            nodes: UiLayoutAsset::records(vec![
+                UiNodeDef {
+                    id: "root".into(),
+                    ..Default::default()
+                },
+                UiNodeDef {
+                    id: "a".into(),
+                    parent: Some("root".into()),
+                    ..Default::default()
+                },
+                UiNodeDef {
+                    id: "b".into(),
+                    parent: Some("root".into()),
+                    ..Default::default()
+                },
+                UiNodeDef {
+                    id: "leaf".into(),
+                    parent: Some("a".into()),
+                    ..Default::default()
+                },
+            ]),
+        };
+        layout.nodes[1].put(Hierarchy {
+            parent: Some(1),
+            order: 30,
+        });
+        let root = mount_ui_layout(&mut ecs, page, &layout).unwrap()[0];
+        let index = ecs.resource::<UiIdIndex>();
+        let [a, b, leaf] = ["a", "b", "leaf"].map(|name| index.get(name).unwrap());
+        assert_eq!(
+            hierarchy::subtree(&ecs, root).collect::<Vec<_>>(),
+            [root, b, a, leaf]
+        );
+        let separate = mount_ui_layout(&mut ecs, other, &layout).unwrap()[0];
+        hierarchy::reparent(&mut ecs, separate, Some(a), None).unwrap();
+        assert_eq!(unmount_ui_layout(&mut ecs, page), 4);
+        assert_eq!(hierarchy::subtree(&ecs, separate).count(), 4);
+        assert_eq!(hierarchy::parent(&ecs, separate), None);
+        assert_eq!(unmount_ui_layout(&mut ecs, other), 4);
     }
 }

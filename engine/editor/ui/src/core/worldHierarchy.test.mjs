@@ -112,6 +112,21 @@ const row = (entity, path, parent = null) => ({ entity, path, parent, name: enti
 const page = (world, sequence, rows, snapshot = false, removed = [], version = "a", instance = world) =>
   ({ cursor: { world, instance, version, sequence }, rows, snapshot, removed });
 
+test("Play sibling ranks survive reorder, reparent and old owner removal", () => {
+  const h = new WorldHierarchy();
+  h.subscribe(4);
+  const a = row("a", [9], "p");
+  const b = row("b", [2], "p");
+  const keys = () => h.window(0, 10).map(r => r.node.key);
+  h.apply(page(4, 1, [row("p", [1]), row("q", [7]), {...b, order:1}, a], true));
+  assert.deepEqual(keys(), ["1", "9", "2", "7"]);
+  h.apply(page(4, 2, [{...a, order:1}, b]));
+  assert.deepEqual(keys(), ["1", "2", "9", "7"]);
+  h.apply(page(4, 3, [{...a, parent:"q"}], false, ["p", "b"]));
+  assert.deepEqual(keys(), ["7", "9"]);
+  assert.equal(h.get("9").parent, "7");
+});
+
 test("paused Play, dynamic parents, repeated placements, gaps and late worlds", () => {
   const h = new WorldHierarchy();
   h.subscribe(4);

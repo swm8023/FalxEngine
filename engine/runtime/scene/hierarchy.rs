@@ -1,6 +1,7 @@
-use super::{Children, Parent, Pose, WorldTransform};
+use super::{Children, Parent, Pose, WorldTransform, components::Hierarchy};
 use crate::ecs::{DetectChanges, EcsWorld, EcsWorldExt, Entity, Tick, With, Without};
 use crate::foundation::math::Mat4;
+use crate::foundation::{Error, Result, ensure};
 
 use crate::ecs::{
     Changed, Commands, Mut, Or, Query, RemovedComponents,
@@ -15,24 +16,151 @@ pub(crate) struct DirtySubtrees {
     stack: Vec<(Entity, Mat4)>,
 }
 
-/// Preserve world pose when a file parent is about to leave or is replaced by
-/// a new placement instance. Refuse non-representable shears before unlinking.
-pub(super) fn rebase(
-    world: &mut super::World,
-    e: Entity,
-    parent: Option<Entity>,
-) -> crate::foundation::Result<()> {
-    if world.ecs.get::<Parent>(e).map(Parent::parent) == parent {
-        return Ok(());
+#[inline]
+pub fn parent(ecs: &EcsWorld, child: Entity) -> Option<Entity> {
+    ecs.get::<Parent>(child).map(Parent::parent)
+}
+
+/// The authoritative sibling order. Leaves have no Children component.
+#[inline]
+pub fn children(ecs: &EcsWorld, entity: Entity) -> &[Entity] {
+    ecs.get::<Children>(entity).map_or(&[], |v| v)
+}
+
+/// Preorder including the root, with siblings visited in authored/live order.
+pub fn subtree(ecs: &EcsWorld, root: Entity) -> impl Iterator<Item = Entity> + '_ {
+    subtree_if(ecs, root, |_| true)
+}
+
+/// A rejected node prunes the whole branch, e.g. a separately owned Level.
+pub fn subtree_if<'a>(
+    ecs: &'a EcsWorld,
+    root: Entity,
+    mut include: impl FnMut(Entity) -> bool + 'a,
+) -> impl Iterator<Item = Entity> + 'a {
+    let mut stack = Vec::new();
+    if ecs.contains_entity(root) {
+        stack.push(root);
     }
-    let pose = world
-        .ecs
-        .get::<WorldTransform>(e)
-        .ok_or_else(|| crate::foundation::Error("missing world pose".into()))?
-        .model;
-    let local = parent
-        .and_then(|p| world.ecs.get::<WorldTransform>(p))
-        .map_or(pose, |p| p.model.inverse() * pose);
+    std::iter::from_fn(move || {
+        while let Some(e) = stack.pop() {
+            if include(e) {
+                stack.extend(children(ecs, e).iter().rev().copied());
+                return Some(e);
+            }
+        }
+        None
+    })
+}
+
+/// Check before dispatching an edit or changing either end of the relation.
+pub fn validate_parent(ecs: &EcsWorld, child: Entity, dest: Option<Entity>) -> Result<()> {
+    ensure(ecs.contains_entity(child), "missing hierarchy child")?;
+    let mut remaining = ecs.entity_count();
+    let mut cursor = dest;
+    while let Some(p) = cursor {
+        ensure(ecs.contains_entity(p), "missing hierarchy parent")?;
+        ensure(p != child && remaining > 0, "hierarchy parent cycle")?;
+        remaining -= 1;
+        cursor = parent(ecs, p);
+    }
+    Ok(())
+}
+
+/// Keep the local Pose. A missing destination unlinks the child. An explicit
+/// index is the final, clamped sibling slot. Without it, leave an existing
+/// link in place or append a new one. ChildOf hooks own the reverse index.
+pub fn reparent(
+    ecs: &mut EcsWorld,
+    child: Entity,
+    dest: Option<Entity>,
+    index: Option<usize>,
+) -> Result<()> {
+    validate_parent(ecs, child, dest)?;
+    let changed = parent(ecs, child) != dest;
+    match (dest, index) {
+        (Some(p), Some(i)) => {
+            ecs.entity_mut(p).insert_child(i, child);
+        }
+        (Some(p), None) if changed => ecs.try_insert_component(child, Parent(p))?,
+        (None, _) if changed => {
+            ecs.entity_mut(child).remove::<Parent>();
+        }
+        _ => return Ok(()),
+    }
+    if changed
+        && ecs.get::<WorldTransform>(child).is_some()
+        && let Some(mut pose) = ecs.get_mut::<Pose>(child)
+    {
+        use crate::ecs::DetectChangesMut;
+        pose.set_changed();
+    }
+    Ok(())
+}
+
+/// Attach a validated file's freshly spawned rows after resolving all local
+/// IDs. Each tuple is (child, parent, authored order). Validation of the whole
+/// source forest already excluded cycles and duplicate keys. No ancestor
+/// walk per row is needed, even for a deep chain.
+pub(crate) fn attach_ordered(
+    ecs: &mut EcsWorld,
+    links: &mut [(Entity, Entity, u32)],
+) -> Result<()> {
+    links.sort_unstable_by_key(|&(_, p, order)| (p, order));
+    for &(child, p, _) in links.iter() {
+        ensure(
+            ecs.contains_entity(p) && parent(ecs, child).is_none(),
+            "invalid file link",
+        )?;
+        ecs.try_insert_component(child, Parent(p))?;
+    }
+    Ok(())
+}
+
+/// Source order keys can be sparse and can include unloaded rows. Only rank
+/// the mounted siblings, excluding the row being moved.
+pub fn apply_source_order(ecs: &mut EcsWorld, child: Entity, dest: Option<Entity>) -> Result<()> {
+    let slot = dest.and_then(|p| {
+        let h = ecs.get::<Hierarchy>(child)?;
+        Some(
+            children(ecs, p)
+                .iter()
+                .filter(|&&e| {
+                    e != child
+                        && ecs
+                            .get::<Hierarchy>(e)
+                            .is_some_and(|other| other.order < h.order)
+                })
+                .count(),
+        )
+    });
+    reparent(ecs, child, dest, slot)
+}
+
+/// Resolve live local edits even when the propagation schedule has not run yet.
+pub fn live_model(ecs: &EcsWorld, mut cursor: Option<Entity>) -> Result<Mat4> {
+    let mut model = Mat4::IDENTITY;
+    let mut remaining = ecs.entity_count();
+    while let Some(e) = cursor {
+        ensure(remaining > 0, "hierarchy parent cycle")?;
+        remaining -= 1;
+        let local = ecs
+            .get::<Pose>(e)
+            .ok_or_else(|| Error("missing hierarchy pose".into()))?;
+        model = local.matrices().0 * model;
+        cursor = parent(ecs, e);
+    }
+    Ok(model)
+}
+
+/// Calculate the local Pose for a world-preserving move before recording an
+/// undo patch or touching the relation. Pose cannot represent a general shear.
+pub fn reparent_pose(ecs: &EcsWorld, child: Entity, dest: Option<Entity>) -> Result<Pose> {
+    validate_parent(ecs, child, dest)?;
+    let target = live_model(ecs, dest)?;
+    ensure(target.determinant() != 0., "singular parent transform")?;
+    let local = target.inverse() * live_model(ecs, Some(child))?;
+    ensure(local.is_finite(), "singular parent transform")?;
     let (scale, rot, pos) = local.to_scale_rotation_translation();
     let (x, y, z) = rot.to_euler(glam::EulerRot::XYZEx);
     let value = Pose {
@@ -40,15 +168,19 @@ pub(super) fn rebase(
         rotation: [x, y, z],
         scale: scale.to_array(),
     };
-    crate::foundation::ensure(
-        value.valid() && value.matrices().0.abs_diff_eq(local, 0.001),
-        "cannot preserve detached transform",
+    ensure(
+        value.valid() && value.matrices().0.abs_diff_eq(local, 0.0005),
+        "cannot preserve world pose",
     )?;
-    if let Some(p) = parent {
-        world.set_parent(e, p)?
-    } else {
-        world.ecs.entity_mut(e).remove::<Parent>();
+    Ok(value)
+}
+
+pub(super) fn rebase(world: &mut super::World, e: Entity, dest: Option<Entity>) -> Result<()> {
+    if parent(&world.ecs, e) == dest {
+        return Ok(());
     }
+    let value = reparent_pose(&world.ecs, e, dest)?;
+    reparent(&mut world.ecs, e, dest, None)?;
     world.ecs.entity_mut(e).insert(value);
     Ok(())
 }
@@ -140,7 +272,7 @@ pub(crate) fn propagate_dirty_transforms(
             };
             let model = update_matrix(entity, local, current, parent, &mut commands);
             if let Ok(descendants) = children.get(entity) {
-                stack.extend(descendants.iter().map(|&e| (e, model)));
+                stack.extend(descendants.iter().rev().map(|&e| (e, model)));
             }
         }
     }
@@ -245,39 +377,42 @@ fn visit(
     since_tick: Tick,
     this_run: Tick,
 ) {
-    let Ok(entity_ref) = ecs.get_entity(entity) else {
-        return;
-    };
-    let Some(local_ref) = entity_ref.get_ref::<Pose>() else {
-        return;
-    };
-    let local = *local_ref;
-    let local_changed = local_ref.last_changed().is_newer_than(since_tick, this_run);
-    let existing_world = entity_ref.get::<WorldTransform>().map(|w| w.model);
-    let dirty = parent_dirty || local_changed || existing_world.is_none();
+    // An authored chain can be much deeper than the native thread stack.
+    let mut stack = smallvec::SmallVec::<[_; 4]>::new();
+    stack.push((entity, parent_model, parent_dirty));
+    while let Some((entity, parent_model, parent_dirty)) = stack.pop() {
+        let Ok(entity_ref) = ecs.get_entity(entity) else {
+            continue;
+        };
+        let Some(local_ref) = entity_ref.get_ref::<Pose>() else {
+            continue;
+        };
+        let local = *local_ref;
+        let local_changed = local_ref.last_changed().is_newer_than(since_tick, this_run);
+        let existing_world = entity_ref.get::<WorldTransform>().map(|w| w.model);
+        let dirty = parent_dirty || local_changed || existing_world.is_none();
 
-    let world_model = if dirty {
-        let (local_mat, _) = local.matrices();
-        let model = parent_model * local_mat;
-        let normal_to_world = normal_matrix_from_model(model);
-        let _ = ecs.try_insert_component(
-            entity,
-            WorldTransform {
-                model,
-                normal_to_world,
-            },
+        let world_model = if dirty {
+            let (local_mat, _) = local.matrices();
+            let model = parent_model * local_mat;
+            let normal_to_world = normal_matrix_from_model(model);
+            let _ = ecs.try_insert_component(
+                entity,
+                WorldTransform {
+                    model,
+                    normal_to_world,
+                },
+            );
+            model
+        } else {
+            existing_world.unwrap_or(Mat4::IDENTITY)
+        };
+        stack.extend(
+            children(ecs, entity)
+                .iter()
+                .rev()
+                .map(|&child| (child, world_model, dirty)),
         );
-        model
-    } else {
-        existing_world.unwrap_or(Mat4::IDENTITY)
-    };
-
-    let children: smallvec::SmallVec<[Entity; 4]> = ecs
-        .get::<Children>(entity)
-        .map(|c| c.iter().copied().collect())
-        .unwrap_or_default();
-    for child in children {
-        visit(ecs, child, world_model, dirty, since_tick, this_run);
     }
 }
 
@@ -300,6 +435,276 @@ fn normal_matrix_from_model(model: Mat4) -> Mat4 {
 mod tests {
     use super::*;
     use crate::ecs::Schedule;
+    use crate::{
+        fileloader::{
+            cooked::{CellAsset, CellId, StreamingBucketConfig, WorldManifest},
+            ecs_asset::{PersistentId, Record},
+            mount::MapFile,
+            uid::AssetUid,
+            world_format::cell_codec::{DecodedCell, MapEntry, Purpose, digest},
+        },
+        foundation::{TargetId, ViewId, WorldId},
+        scene::{AssetStore, CellMembership, Name, World, components::Hierarchy},
+    };
+
+    fn row(id: u32, parent: Option<u32>, order: u32) -> Record {
+        let mut row = Record::new(id);
+        row.put(Name(id.to_string()));
+        row.put(Pose::default());
+        row.put(Hierarchy { parent, order });
+        row
+    }
+
+    #[test]
+    fn map_keeps_source_hierarchy_only_for_edit() {
+        let uid = |name| AssetUid::deterministic("hierarchy", name);
+        let cell = CellAsset {
+            name: "root".into(),
+            entities: vec![row(1, None, 10), row(7, Some(1), 42)],
+            ..Default::default()
+        };
+        let bytes = DecodedCell::build(uid("map"), uid("root"), cell, &Default::default())
+            .unwrap()
+            .encode()
+            .unwrap();
+        for purpose in [Purpose::Edit, Purpose::Play, Purpose::Release] {
+            let entry = MapEntry {
+                manifest: WorldManifest {
+                    world_uid: uid("map"),
+                    name: "map".into(),
+                    lighting_path: Default::default(),
+                    post_process: Default::default(),
+                    spatial_axes: Default::default(),
+                    buckets: StreamingBucketConfig::default_buckets(),
+                    data_layers: vec![],
+                    persistent_cell: uid("root"),
+                    cells: vec![],
+                    groups: vec![],
+                },
+                revision: "r1".into(),
+                platform: "pc".into(),
+                purpose,
+                hierarchy_uid: uid("tree"),
+                hashes: [
+                    (uid("tree"), digest(b"tree")),
+                    (uid("root"), digest(&bytes)),
+                ]
+                .into(),
+            };
+            let file = MapFile::decode(uid("entry"), &entry.encode().unwrap()).unwrap();
+            let root = file.decode_cell(uid("root"), &bytes).unwrap();
+            let w = World::from_map(
+                WorldId(1),
+                root,
+                &AssetStore::default(),
+                1,
+                1,
+                TargetId(1),
+                ViewId(1),
+            )
+            .unwrap();
+            let (p, c) = (w.source_id_to_entity[&1], w.source_id_to_entity[&7]);
+            assert!(w.ecs.get::<Parent>(p).is_none());
+            assert!(w.ecs.get::<Children>(c).is_none());
+            assert_eq!(w.ecs.get::<Parent>(c).unwrap().parent(), p);
+            assert_eq!(w.ecs.get::<PersistentId>(c).unwrap().0, 7);
+            assert_eq!(
+                w.ecs.get::<Hierarchy>(p).is_some(),
+                purpose == Purpose::Edit,
+                "{purpose:?}"
+            );
+            assert_eq!(
+                w.ecs.get::<Hierarchy>(c).map(|h| (h.parent, h.order)),
+                (purpose == Purpose::Edit).then_some((Some(1), 42))
+            );
+        }
+    }
+
+    #[test]
+    fn file_order_is_independent_of_row_order_and_ids() {
+        let mut w = World::new(crate::gameplay::WORLD_PLAY);
+        let cell = CellAsset {
+            name: "shuffled".into(),
+            cell_id: CellId(3),
+            entities: vec![row(2, Some(1), 90), row(1, None, 0), row(8, Some(1), 12)],
+            ..Default::default()
+        };
+        let ids = w
+            .mount_cell(&cell, &AssetStore::default(), TargetId(1))
+            .unwrap();
+        assert_eq!(
+            w.ecs.get::<Children>(ids[1]).unwrap().as_ref(),
+            [ids[2], ids[0]]
+        );
+        assert!(ids.iter().all(|&e| w.ecs.get::<Hierarchy>(e).is_none()));
+        assert_eq!(
+            w.despawn_entity_tree(ids[1], None),
+            [ids[1], ids[2], ids[0]]
+        );
+    }
+
+    #[test]
+    fn cell_unload_keeps_other_members_below_linked_gameplay_children() {
+        let mut w = World::new(WorldId(1));
+        let a = w.ecs.spawn(CellMembership(CellId(1))).id();
+        let bridge = w.ecs.spawn(Parent(a)).id();
+        let b = w
+            .ecs
+            .spawn((Parent(bridge), CellMembership(CellId(2))))
+            .id();
+        let leaf = w.ecs.spawn(Parent(b)).id();
+        w.unmount_cell(CellId(1), None);
+        assert!(!w.ecs.contains_entity(bridge));
+        assert!(w.ecs.contains_entity(b));
+        assert!(w.ecs.get::<Parent>(b).is_none());
+        assert_eq!(w.ecs.get::<Parent>(leaf).unwrap().parent(), b);
+        w.unmount_cell(CellId(2), None);
+        assert!(!w.ecs.contains_entity(leaf));
+    }
+
+    #[test]
+    fn hierarchy_deep_batch_and_dynamic_parent_checks() {
+        let mut world = World::new(WorldId(1));
+        let pose = Pose {
+            translation: [1., 0., 0.],
+            ..Default::default()
+        };
+        let ids: Vec<_> = world.ecs.spawn_batch(vec![pose; 4096]).collect();
+        let mut links: Vec<_> = ids
+            .windows(2)
+            .rev()
+            .map(|pair| (pair[1], pair[0], 0))
+            .collect();
+        attach_ordered(&mut world.ecs, &mut links).unwrap();
+        propagate_mounted(&mut world.ecs, &ids, None);
+        let last = *ids.last().unwrap();
+        assert_eq!(
+            world
+                .ecs
+                .get::<WorldTransform>(last)
+                .unwrap()
+                .model
+                .w_axis
+                .x,
+            4096.
+        );
+        assert!(world.set_parent(ids[0], last).is_err());
+        assert!(world.set_parent(last, Entity::PLACEHOLDER).is_err());
+        assert_eq!(subtree(&world.ecs, ids[0]).collect::<Vec<_>>(), ids);
+        let independent = world
+            .ecs
+            .spawn((CellMembership(CellId(42)), Parent(last)))
+            .id();
+        assert_eq!(world.despawn_entity_tree(ids[0], None), ids);
+        assert!(world.ecs.contains_entity(independent));
+        assert!(parent(&world.ecs, independent).is_none());
+    }
+
+    #[test]
+    fn hierarchy_detached_subtree_survives_parent_exit_and_retries_failed_restore() {
+        use crate::{
+            application::Application,
+            scene::streaming::edit_residency::{EditAddress, ResidenceAction, ResidenceEdit},
+        };
+        let id = WorldId(1);
+        let mut world = World::new(id);
+        let map = AssetUid::deterministic("hierarchy", "edits");
+        world.set_root_scene_uid(map);
+        world.set_source_editing(true);
+        let mut cell = CellAsset {
+            name: "source".into(),
+            entities: vec![
+                row(1, None, 0),
+                row(2, Some(1), 10),
+                row(3, Some(1), 40),
+                row(4, Some(2), 0),
+            ],
+            ..Default::default()
+        };
+        cell.entities[0].put(Pose {
+            translation: [3., 0., 0.],
+            ..Default::default()
+        });
+        let store = AssetStore::default();
+        let mounted = world.mount_cell(&cell, &store, TargetId(1)).unwrap();
+        let (p, c, d) = (mounted[0], mounted[1], mounted[3]);
+        world.ecs.get_mut::<Pose>(c).unwrap().translation[0] = 8.;
+        let edit = ResidenceEdit {
+            world: id,
+            instance: world.instance_id,
+            address: EditAddress { map, path: vec![2] },
+            change: 1,
+            action: ResidenceAction::Detach,
+        };
+        let mut app = Application::default();
+        app.worlds.insert(id, world);
+        let run = |app: &mut Application, action| {
+            assert!(app.dispatch(ResidenceEdit {
+                action,
+                ..edit.clone()
+            }));
+            let w = app.worlds.get_mut(&id).unwrap();
+            w.commit_residence();
+            w.take_residence_receipts().pop().unwrap()
+        };
+        assert!(run(&mut app, ResidenceAction::Detach).error.is_none());
+        let w = app.worlds.get_mut(&id).unwrap();
+        assert_eq!(children(&w.ecs, p), [c, mounted[2]]);
+        w.unmount_cell(CellId::PERSISTENT, None);
+        assert_eq!(parent(&w.ecs, c), None);
+        assert_eq!(parent(&w.ecs, d), Some(c));
+        assert_eq!(w.ecs.get::<Pose>(c).unwrap().translation[0], 11.);
+        let restored = w.mount_cell(&cell, &store, TargetId(1)).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(w.resolve_instance_path(&[2]), Some(c));
+        assert_eq!(w.resolve_instance_path(&[4]), Some(d));
+        let new_parent = restored[0];
+        w.set_parent(new_parent, d).unwrap();
+        let failed = run(&mut app, ResidenceAction::Restore);
+        assert!(failed.error.is_some());
+        assert_eq!(failed.pending_change, Some(1));
+        let w = app.worlds.get_mut(&id).unwrap();
+        assert!(w.ecs.get::<CellMembership>(c).is_none());
+        assert_eq!(parent(&w.ecs, c), None);
+        reparent(&mut w.ecs, new_parent, None, None).unwrap();
+        assert!(run(&mut app, ResidenceAction::Restore).error.is_none());
+        let w = &app.worlds[&id];
+        assert_eq!(children(&w.ecs, new_parent), [c, restored[1]]);
+        assert_eq!(w.ecs.get::<Pose>(c).unwrap().translation[0], 8.);
+        assert_eq!(w.ecs.get::<Hierarchy>(c).unwrap().order, 10);
+        assert_eq!(w.source_id_to_entity[&4], d);
+        assert_eq!(w.iter_edit_instances().count(), 4);
+    }
+
+    #[test]
+    fn hierarchy_rollback_discards_only_new_links_and_source_ids() {
+        use crate::scene::FilePlacement;
+        let mut w = World::new(WorldId(1));
+        let saved = w.ecs.spawn(Pose::default()).id();
+        let old = w.ecs.spawn(Parent(saved)).id();
+        w.source_id_to_entity.insert(1, saved);
+        let records = [row(2, Some(3), 0), row(3, Some(1), 1), row(4, Some(9), 0)];
+        let before = w.ecs.entity_count();
+        let result = w.spawn_cell_records(
+            FilePlacement {
+                id: CellId::PERSISTENT,
+                owner: None,
+                local_offset: Default::default(),
+                groups: None,
+                decoded: None,
+                models: &Default::default(),
+                skip: None,
+            },
+            &records,
+            Vec::new(),
+            &AssetStore::default(),
+            TargetId(1),
+        );
+        assert!(result.is_err());
+        assert_eq!(w.ecs.entity_count(), before);
+        assert_eq!(children(&w.ecs, saved), [old]);
+        assert_eq!(w.source_id_to_entity, [(1, saved)].into());
+    }
 
     #[test]
     fn pose_rebase_preserves_world_matrix_or_rejects_shear_before_relinking() {
