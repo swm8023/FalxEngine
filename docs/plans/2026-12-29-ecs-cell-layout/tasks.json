@@ -381,7 +381,9 @@
         "T09"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "e0a5000e99372bd80058565c2f1a91888dfd63eb",
+      "verification": "原会话第 1 轮 6a99223，20 个授权文件，变基前后逐文件相同。父会话复跑 cell_batches 5、cell_columns 7、cell_cook 15、运行时库 446 和构建库 64 项通过。变基后与 T10 联合测试 610 项全部通过，含 compare_rules。主机工作区全目标检查和 git diff --check 通过。",
       "sessionId": "01a2c31e-cabe-7ef2-9367-ab8e2f368e8b",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t11",
