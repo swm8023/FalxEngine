@@ -349,7 +349,9 @@
         "T09"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "817c7e8a1443d68c062a88802667e620638da1c2",
+      "verification": "原会话第 1 轮 0d7efcd，19 个授权文件，变基前后补丁相同。父会话复跑 streaming_activity 9 项，运行时库默认配置 446 项、ecs-monitor 配置 463 项均通过，分别含默认忽略的 compare_rules。主机工作区全目标检查及变基后的运行时库、专项测试编译检查通过。",
       "sessionId": "01a2c31e-b5d7-7811-8ebd-b448ed69161c",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t10",
