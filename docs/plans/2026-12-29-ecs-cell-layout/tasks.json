@@ -109,7 +109,12 @@
         "T03"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c28c-e0fc-73c1-8b4f-0a4d08948144",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t04",
+      "worktree": ".worktree/ecs-cell-layout-t04",
+      "baseCommit": "3acca1915d9149150cd891d167c69ace288781db",
       "ownedFiles": [
         "engine/runtime/scene/hierarchy.rs",
         "engine/runtime/scene/scene.rs",
@@ -143,7 +148,12 @@
         "T03"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c28c-f32e-7212-a406-58c0dc562cce",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t05",
+      "worktree": ".worktree/ecs-cell-layout-t05",
+      "baseCommit": "3acca1915d9149150cd891d167c69ace288781db",
       "ownedFiles": [
         "engine/runtime/fileloader/ecs_asset.rs",
         "engine/runtime/fileloader/world_format/columns",
@@ -170,7 +180,12 @@
         "T03"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c28d-087b-7043-a51c-4de898ed4f02",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t06",
+      "worktree": ".worktree/ecs-cell-layout-t06",
+      "baseCommit": "3acca1915d9149150cd891d167c69ace288781db",
       "ownedFiles": [
         "engine/tools/ecs_scene.py",
         "engine/tools/test_ecs_scene.py",
