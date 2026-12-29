@@ -12,7 +12,7 @@
       "file": "T01.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t01",
       "worktree": ".worktree/volume-system-t01",
       "ownedFiles": [
@@ -25,7 +25,10 @@
         "23 时值 2 与 1 时值 6 在午夜得到 4。跨日、暂停、倒放、跳时、零时长、中断转场、全零天气及非有限权重均有断言。两 World 相互独立。",
         "覆盖整数最终取整、短弧角度与四元数、HDR、离散同权、未就绪资源以及释放临时覆盖。相同轨道同一时刻可复用。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib environment"
+      "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib environment",
+      "sessionId": "01a2c424-d828-7232-b8cb-ad1e83a83c5a",
+      "lastMessageId": 1,
+      "baseCommit": "2a7e7f1b74e60ffd32019accb2d1afb63e541afc"
     },
     {
       "id": "T02",
@@ -33,7 +36,7 @@
       "file": "T02.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t02",
       "worktree": ".worktree/volume-system-t02",
       "ownedFiles": [
@@ -50,7 +53,10 @@
         "World、Self、Anchor 眼位和缺失回退有断言。相机使用 pose.eye，Anchor 不递归跟随 Listener。失效后重现可重新解析。",
         "旋转缩放、负缩放、表面、零过渡、中点和外沿结果正确，退化和剪切可诊断。Cook 和 Gizmo 可调用同一边界计算。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib cell_codec"
+      "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib cell_codec",
+      "sessionId": "01a2c424-ef67-7053-a2c6-092c2363d20f",
+      "lastMessageId": 1,
+      "baseCommit": "2a7e7f1b74e60ffd32019accb2d1afb63e541afc"
     },
     {
       "id": "T03",
