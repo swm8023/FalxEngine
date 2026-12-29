@@ -10,14 +10,20 @@ use falx_runtime::fileloader::world_format::cell_codec::*;
 use falx_runtime::{
     fileloader::{
         cooked::SceneAsset,
-        ecs_asset::{Document, FalxComponent},
+        ecs_asset::{Document, FalxComponent, Record, Registry},
         uid::AssetUid,
-        world_format::{CellAsset, WorldManifest, WorldPartitionSettings},
+        world_format::{
+            CellAsset, WorldManifest, WorldPartitionSettings,
+            columns::{
+                self, Batch, CellColumns, Column, ColumnSchema, Dependency, Encoding, SharedBlock,
+                pack_fixed, pack_variable,
+            },
+        },
     },
-    foundation::Result,
-    scene::components::CellBox,
+    foundation::{Error, Result, binary::sha256, ensure},
+    scene::components::{self, CellBox, EditorOnly, Hierarchy, Visibility, Visible},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Included in map build keys so cached owners and freshly partitioned Cells share one UID scheme.
 pub const CELL_UID_NAMESPACE: &str = "falx.cell";
@@ -84,6 +90,7 @@ fn partition_scene(doc: &Document, registry: &AssetRegistry) -> Result<Option<Pa
         &doc.for_play()?,
         registry,
         &BTreeMap::new(),
+        false,
     )?))
 }
 
@@ -91,6 +98,7 @@ fn partition_normalized(
     doc: &Document,
     registry: &AssetRegistry,
     inputs: &BTreeMap<u32, ResolvedInput>,
+    has_extensions: bool,
 ) -> Result<PartitionedWorld> {
     let settings = doc
         .world_partition
@@ -101,7 +109,7 @@ fn partition_normalized(
         });
     settings.validate()?;
 
-    let units = if needs_world_partition(doc) {
+    let mut units = if needs_world_partition(doc) {
         collect::collect_normalized(doc)?
     } else {
         vec![collect::CollectedUnit {
@@ -110,8 +118,28 @@ fn partition_normalized(
             inherited_layers: Default::default(),
         }]
     };
-    let bucketed =
+    // Collection must see module payloads on domain markers. The v7 CellAsset
+    // validator used by bucketing knows just the built-in scene registry.
+    let mut extensions = if has_extensions {
+        take_extensions(units.iter_mut().flat_map(|u| &mut u.records))
+    } else {
+        BTreeMap::new()
+    };
+    let mut bucketed =
         bucketing::bucket_resolved(doc.uid, &doc.name, &settings, units, registry, inputs)?;
+    if !extensions.is_empty() {
+        for cell in bucketed
+            .cells
+            .values_mut()
+            .chain([&mut bucketed.persistent_cell])
+        {
+            restore_extensions(&mut cell.entities, &mut extensions);
+        }
+        ensure(
+            extensions.is_empty(),
+            "lost module components during partition",
+        )?;
+    }
     let group_descs = groups::build_and_validate_groups(
         &bucketed.persistent_cell.entities,
         &bucketed.cell_descs,
@@ -141,6 +169,74 @@ fn partition_normalized(
         persistent_cell: bucketed.persistent_cell,
         cells: bucketed.cells,
     })
+}
+
+// Preserve extension records by persistent ID across the built-in normalizer
+// (which sorts rows) and bucket validation (which splits them into files).
+fn take_extensions<'a>(rows: impl Iterator<Item = &'a mut Record>) -> BTreeMap<u32, Record> {
+    let builtins = components::registry();
+    let mut extensions = BTreeMap::new();
+    for row in rows {
+        let extra = row
+            .components
+            .extract_if(.., |key, _| !builtins.0.contains_key(key.as_str()));
+        for (key, value) in extra {
+            extensions
+                .entry(row.id)
+                .or_insert_with(|| Record::new(row.id))
+                .components
+                .insert(key, value);
+        }
+    }
+    extensions
+}
+
+fn restore_extensions(rows: &mut [Record], extensions: &mut BTreeMap<u32, Record>) {
+    for row in rows {
+        if let Some(extra) = extensions.remove(&row.id) {
+            row.components.extend(extra.components);
+        }
+    }
+}
+
+pub(crate) fn column_source(
+    source: &Document,
+    purpose: Purpose,
+    registry: &Registry,
+) -> Result<Document> {
+    let mut doc = source.clone();
+    ensure(doc.kind == "scene", "expected scene document")?;
+    let mut extensions = take_extensions(doc.entities.iter_mut());
+    doc.normalize()?;
+    if purpose != Purpose::Edit {
+        // Normalization gives us parent-first traversal. Keep the original
+        // sparse sibling keys even when some siblings have been stripped.
+        let mut omitted = BTreeSet::new();
+        for row in &doc.entities {
+            if row.components.contains_key(EditorOnly::KEY)
+                || row
+                    .require::<Hierarchy>()?
+                    .parent
+                    .is_some_and(|p| omitted.contains(&p))
+            {
+                omitted.insert(row.id);
+            }
+        }
+        doc.entities.retain(|r| !omitted.contains(&r.id));
+    }
+    for row in &doc.entities {
+        if let Some(extra) = extensions.get(&row.id) {
+            for (key, value) in &extra.components {
+                registry
+                    .get(key)
+                    .and_then(|desc| (desc.validate)(value))
+                    .map_err(|e| Error(format!("{} entity {} {key}: {e}", doc.name, row.id)))?;
+            }
+        }
+    }
+    restore_extensions(&mut doc.entities, &mut extensions);
+    doc.check_refs()?;
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -570,6 +666,307 @@ pub struct CellBuild {
     pub resources: Vec<AssetUid>,
 }
 
+/// Bump when a change to layout selection or packing is not already reflected
+/// in the wire or component versions.
+pub const COLUMN_COOK_VERSION: u32 = 1;
+
+/// A module writes one final column at a time. The input rows remain in
+/// authored order within the batch, including rows inheriting this component.
+pub type ColumnEncoder = fn(&[&Record], &mut ColumnWriter<'_>) -> Result<Vec<u8>>;
+pub type ColumnCondition = fn(&Record, Option<&ResolvedInput>) -> bool;
+
+/// Per-build registry. Ordinary components need only registry.register::<T>().
+/// Context-dependent columns use register_output and the same schema on read.
+pub struct ColumnCook {
+    pub registry: Registry,
+    /// The service can supply effective platform versions in place of source hashes.
+    pub dependency_versions: BTreeMap<AssetUid, String>,
+    encoders: BTreeMap<&'static str, ColumnEncoder>,
+    derived: BTreeMap<&'static str, (u32, ColumnCondition)>,
+}
+
+impl ColumnCook {
+    pub fn new() -> Result<Self> {
+        let mut cook = Self {
+            registry: columns::scene_registry()?,
+            dependency_versions: BTreeMap::new(),
+            encoders: BTreeMap::new(),
+            derived: BTreeMap::new(),
+        };
+        cook.encoders.insert(Hierarchy::KEY, |rows, _| {
+            let mut links = Vec::with_capacity(rows.len());
+            for row in rows {
+                let h = row.require::<Hierarchy>()?;
+                links.push([h.parent.unwrap_or_default(), h.order]);
+            }
+            pack_fixed(&links)
+        });
+        cook.encoders.insert(Visibility::KEY, |rows, _| {
+            rows.iter()
+                .map(|r| Ok(r.require::<Visible>()?.value as u8))
+                .collect()
+        });
+        cook.encoders.insert(EditorOnly::KEY, |_, _| Ok(Vec::new()));
+        crate::cook::map::register_model_layout(&mut cook);
+        Ok(cook)
+    }
+
+    pub fn register_output<T: FalxComponent>(
+        &mut self,
+        schema: ColumnSchema,
+        encode: ColumnEncoder,
+    ) -> Result<()> {
+        self.registry.register_schema::<T>(schema)?;
+        self.encoders.insert(T::KEY, encode);
+        Ok(())
+    }
+
+    /// Add an implicit column when a module's resolved defaults require it.
+    /// Explicit source values always win. Bump the rule version on changes
+    /// so the service can invalidate before loading the document.
+    pub fn include_when<T: FalxComponent>(&mut self, version: u32, condition: ColumnCondition) {
+        self.derived.insert(T::KEY, (version, condition));
+    }
+
+    /// Service-level fingerprint before opening a scene. Individual Cell keys
+    /// below use only schemas actually present in that file.
+    pub fn version(&self) -> Result<String> {
+        let schemas: Vec<_> = self
+            .registry
+            .0
+            .values()
+            .map(|d| (d.key, d.version, d.column))
+            .collect();
+        let rules: Vec<_> = self
+            .derived
+            .iter()
+            .map(|(key, (version, _))| (key, version))
+            .collect();
+        column_digest(&(schemas, rules))
+    }
+}
+
+fn column_digest(value: &impl serde::Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(&(
+        columns::VERSION,
+        COLUMN_COOK_VERSION,
+        crate::cook::COOKER_VERSION,
+        CELL_UID_NAMESPACE,
+        value,
+    ))
+    .map_err(|e| Error(e.to_string()))?;
+    Ok(digest(&bytes))
+}
+
+type SharedRows = BTreeMap<(&'static str, &'static str), BTreeMap<Vec<u8>, u32>>;
+
+pub struct ColumnWriter<'a> {
+    pub inputs: &'a BTreeMap<u32, ResolvedInput>,
+    pub purpose: Purpose,
+    pub platform: CookPlatform,
+    component: &'static str,
+    dependencies: &'a [Dependency],
+    shared: &'a mut SharedRows,
+}
+
+impl ColumnWriter<'_> {
+    pub fn dependency(&self, uid: AssetUid) -> Result<u32> {
+        self.dependencies
+            .binary_search_by_key(&uid, |d| d.uid)
+            .map(|i| i as u32)
+            .map_err(|_| Error(format!("{}: missing dependency {uid}", self.component)))
+    }
+
+    /// Intern a single packed row across every batch in this file. Table keys
+    /// are scoped to the current component. Variable offsets are added once.
+    pub fn intern(&mut self, key: &'static str, row: Vec<u8>) -> Result<u32> {
+        let table = self.shared.entry((self.component, key)).or_default();
+        let next = u32::try_from(table.len()).map_err(|_| Error("oversize shared table".into()))?;
+        Ok(*table.entry(row).or_insert(next))
+    }
+}
+
+fn shared_blocks(registry: &Registry, shared: SharedRows) -> Result<Vec<SharedBlock<'static>>> {
+    let mut blocks = Vec::with_capacity(shared.len());
+    for ((component, key), table) in shared {
+        let schema = registry
+            .get(component)?
+            .column
+            .and_then(|c| c.shared.iter().find(|s| s.key == key))
+            .ok_or_else(|| Error(format!("unregistered shared block {component}.{key}")))?;
+        let mut rows = vec![Vec::new(); table.len()];
+        for (row, index) in table {
+            rows[index as usize] = row;
+        }
+        let count = rows.len() as u32;
+        let data = match schema.encoding {
+            Encoding::Variable(_) => {
+                pack_variable(&rows.iter().map(Vec::as_slice).collect::<Vec<_>>())?
+            }
+            encoding => {
+                let width = match encoding {
+                    Encoding::Fixed { width, .. } => width,
+                    Encoding::LocalRef | Encoding::DependencyIndex => 4,
+                    _ => return Err(Error(format!("invalid shared encoding {component}.{key}"))),
+                };
+                ensure(
+                    rows.iter().all(|r| r.len() == width),
+                    "invalid shared row width",
+                )?;
+                rows.concat()
+            }
+        };
+        blocks.push(SharedBlock {
+            component,
+            key,
+            rows: count,
+            data: data.into(),
+        });
+    }
+    Ok(blocks)
+}
+
+struct ColumnFile<'a> {
+    cook: &'a ColumnCook,
+    inputs: &'a BTreeMap<u32, ResolvedInput>,
+    platform: CookPlatform,
+    purpose: Purpose,
+    owner: AssetUid,
+    assets: &'a AssetRegistry,
+}
+
+impl ColumnFile<'_> {
+    fn build(
+        &self,
+        uid: AssetUid,
+        cell: CellAsset,
+        previous: Option<&CellBuild>,
+    ) -> Result<(CellBuild, Option<Vec<u8>>)> {
+        use crate::cook::map::column_dependencies;
+        let cook = self.cook;
+        let registry = &cook.registry;
+        Document::check_entity_refs(&cell.name, &cell.entities)?;
+        let mut batches = BTreeMap::<Vec<&'static str>, Vec<&Record>>::new();
+        let mut schemas = BTreeMap::new();
+        for row in &cell.entities {
+            let input = self.inputs.get(&row.id);
+            let derived = cook.derived.iter().filter_map(|(&key, (_, condition))| {
+                (!row.components.contains_key(key) && condition(row, input)).then_some(key)
+            });
+            let mut keys = Vec::with_capacity(row.components.len() + cook.derived.len());
+            for key in row.components.keys().map(String::as_str).chain(derived) {
+                let desc = registry
+                    .get(key)
+                    .map_err(|e| Error(format!("entity {}: missing column {key}: {e}", row.id)))?;
+                let schema = desc.column.ok_or_else(|| {
+                    Error(format!("entity {}: missing column schema {key}", row.id))
+                })?;
+                if desc.column_adapter.is_none() && !cook.encoders.contains_key(key) {
+                    return Err(Error(format!(
+                        "entity {}: missing column encoder {key}",
+                        row.id
+                    )));
+                }
+                let rule = cook.derived.get(desc.key).map(|v| v.0);
+                schemas.insert(desc.key, (desc.version, schema, rule));
+                keys.push(desc.key);
+            }
+            if keys.len() != row.components.len() {
+                keys.sort_unstable();
+            }
+            batches.entry(keys).or_default().push(row);
+        }
+
+        let (resources, models) = column_dependencies(&cell.entities, self.inputs, registry)?;
+        let mut dependencies = Vec::with_capacity(resources.len());
+        for &resource in &resources {
+            let record = self
+                .assets
+                .get(resource)
+                .ok_or_else(|| Error(format!("missing dependency {resource}")))?;
+            let version = cook
+                .dependency_versions
+                .get(&resource)
+                .unwrap_or(&record.source_hash);
+            ensure(
+                !version.is_empty(),
+                &format!("missing dependency version {resource}"),
+            )?;
+            dependencies.push(Dependency {
+                uid: resource,
+                kind: record.kind,
+                digest: sha256(version.as_bytes()),
+                estimated_bytes: bucketing::estimated_bytes(record.kind),
+            });
+        }
+        // Model versions cover the definition and every projected geometry.
+        // Do not serialize the same definition once per instance into the key.
+        let input = column_digest(&(
+            self.owner,
+            uid,
+            self.platform,
+            self.purpose,
+            cell.cell_id,
+            cell.local_offset,
+            &cell.name,
+            batches.iter().collect::<Vec<_>>(),
+            &schemas,
+            &models,
+            &dependencies,
+        ))?;
+        if let Some(old) =
+            previous.filter(|old| old.input == input && old.resources.iter().eq(&resources))
+        {
+            return Ok((old.clone(), None));
+        }
+
+        let mut file = CellColumns {
+            owner: self.owner,
+            uid,
+            cell_id: cell.cell_id,
+            name: cell.name,
+            local_offset: cell.local_offset,
+            dependencies,
+            shared: vec![],
+            batches: Vec::with_capacity(batches.len()),
+        };
+        let mut shared = SharedRows::new();
+        for (keys, rows) in batches {
+            let mut batch = Batch {
+                ids: rows.iter().map(|r| r.id).collect(),
+                columns: Vec::with_capacity(keys.len()),
+            };
+            for key in keys {
+                let column = if let Some(encode) = cook.encoders.get(key) {
+                    let mut writer = ColumnWriter {
+                        inputs: self.inputs,
+                        purpose: self.purpose,
+                        platform: self.platform,
+                        component: key,
+                        dependencies: &file.dependencies,
+                        shared: &mut shared,
+                    };
+                    let data = encode(&rows, &mut writer)
+                        .map_err(|e| Error(format!("column {key}: {e}")))?;
+                    Column::new(key, data)
+                } else {
+                    registry.get(key)?.encode_column(&rows)?
+                };
+                batch.columns.push(column);
+            }
+            file.batches.push(batch);
+        }
+        file.shared = shared_blocks(registry, shared)?;
+        let bytes = file.encode(registry)?;
+        let build = CellBuild {
+            input,
+            hash: digest(&bytes),
+            resources: resources.into_iter().collect(),
+        };
+        Ok((build, Some(bytes)))
+    }
+}
+
 /// Provide effective inputs by persistent id, after resolving inheritance.
 /// Placement targets are references only. No external files are opened here.
 pub fn build_map(
@@ -602,7 +999,6 @@ pub fn build_map_incremental(
     inputs: &BTreeMap<u32, ResolvedInput>,
     previous: &BTreeMap<AssetUid, CellBuild>,
 ) -> Result<BuiltMap> {
-    use falx_runtime::scene::components::{DisplayName, Hierarchy};
     let doc = if purpose == Purpose::Edit {
         let mut d = source.clone();
         d.normalize()?;
@@ -611,16 +1007,79 @@ pub fn build_map_incremental(
     } else {
         source.for_play()?
     };
-    let mut part = partition_normalized(&doc, registry, inputs)?;
+    build_normalized(
+        &doc,
+        registry,
+        platform,
+        purpose,
+        MapFormat::Legacy(revision),
+        inputs,
+        previous,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MapFormat<'a> {
+    Legacy(&'a str),
+    Columns(&'a ColumnCook),
+}
+
+// A domain marker may disappear, promoting children from different sibling
+// lists to roots in different files. Give those roots a single source order
+// across files. The hierarchy sidecar always retains the exact authored keys.
+fn restore_root_order(doc: &Document, cells: &mut BTreeMap<AssetUid, CellAsset>) -> Result<()> {
+    let mut roots = BTreeMap::new();
+    for row in cells.values_mut().flat_map(|cell| &mut cell.entities) {
+        if row.require::<Hierarchy>()?.parent.is_none() {
+            roots.insert(row.id, row);
+        }
+    }
+    let mut ordered = Vec::with_capacity(roots.len());
+    let mut parents = BTreeSet::new();
+    for row in &doc.entities {
+        if let Some(root) = roots.remove(&row.id) {
+            let h = row.require::<Hierarchy>()?;
+            parents.insert(h.parent);
+            ordered.push((root, h.order));
+        }
+    }
+    for (rank, (root, order)) in ordered.into_iter().enumerate() {
+        root.put(Hierarchy {
+            parent: None,
+            order: if parents.len() > 1 {
+                rank as u32
+            } else {
+                order
+            },
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn build_normalized(
+    doc: &Document,
+    registry: &AssetRegistry,
+    platform: CookPlatform,
+    purpose: Purpose,
+    format: MapFormat<'_>,
+    inputs: &BTreeMap<u32, ResolvedInput>,
+    previous: &BTreeMap<AssetUid, CellBuild>,
+) -> Result<BuiltMap> {
+    use components::DisplayName;
+    let has_extensions = matches!(format, MapFormat::Columns(cook)
+        if cook.registry.0.keys().any(|key| !components::registry().0.contains_key(key)));
+    let mut part = partition_normalized(doc, registry, inputs, has_extensions)?;
     part.cells
         .insert(part.manifest.persistent_cell, part.persistent_cell);
     // Avoid changing existing siblings' source order for ordinary resident maps.
-    if !needs_world_partition(&doc) {
+    if !needs_world_partition(doc) {
         part.cells
             .get_mut(&part.manifest.persistent_cell)
             .unwrap()
             .entities
             .clone_from(&doc.entities);
+    } else if matches!(format, MapFormat::Columns(_)) {
+        restore_root_order(doc, &mut part.cells)?;
     }
     let mut cells = BTreeMap::new();
     let mut owners = BTreeMap::new();
@@ -630,6 +1089,26 @@ pub fn build_map_incremental(
     for (uid, cell) in part.cells {
         for row in &cell.entities {
             owners.insert(row.id, uid);
+        }
+        if let MapFormat::Columns(cook) = format {
+            let file = ColumnFile {
+                cook,
+                inputs,
+                platform,
+                purpose,
+                owner: doc.uid,
+                assets: registry,
+            };
+            let (build, bytes) = file
+                .build(uid, cell, previous.get(&uid))
+                .map_err(|e| Error(format!("Cell {uid}: {e}")))?;
+            if let Some(bytes) = bytes {
+                cells.insert(uid, bytes);
+            }
+            dependencies.extend(build.resources.iter().copied());
+            hashes.insert(uid, build.hash.clone());
+            reuse.insert(uid, build);
+            continue;
         }
         let resolved: Vec<_> = cell.entities.iter().map(|r| inputs.get(&r.id)).collect();
         let input = digest(
@@ -687,18 +1166,31 @@ pub fn build_map_incremental(
             cell: owners.get(&row.id).copied(),
         });
     }
-    let hierarchy = encode_hierarchy(&part.manifest, &tree)?;
+    let hierarchy = match format {
+        MapFormat::Legacy(_) => encode_hierarchy(&part.manifest, &tree)?,
+        MapFormat::Columns(_) => encode_hierarchy_v8(&part.manifest, &tree)?,
+    };
     let hierarchy_uid = AssetUid::deterministic("falx.hierarchy", &doc.uid.to_canonical());
     hashes.insert(hierarchy_uid, digest(&hierarchy));
-    let entry = MapEntry {
+    let mut entry = MapEntry {
         manifest: part.manifest,
-        revision: revision.to_owned(),
+        revision: String::new(),
         platform: platform.as_str().into(),
         purpose,
         hierarchy_uid,
         hashes,
     };
-    entry.encode()?;
+    match format {
+        MapFormat::Legacy(revision) => {
+            entry.revision = revision.to_owned();
+            entry.encode()?;
+        }
+        MapFormat::Columns(_) => {
+            entry.revision =
+                column_digest(&(&entry.manifest, platform, purpose, &entry.hashes, &reuse))?;
+            entry.encode_v8()?;
+        }
+    }
     Ok(BuiltMap {
         next_order,
         entry,
@@ -711,3 +1203,6 @@ pub fn build_map_incremental(
 
 #[cfg(test)]
 mod map_tests;
+
+#[cfg(test)]
+mod column_tests;

@@ -104,8 +104,9 @@ fn cell() -> CellColumns<'static> {
 
 fn mixed() -> CellColumns<'static> {
     let mut cell = cell();
-    cell.dependencies.push(CellAssetSummary {
+    cell.dependencies.push(Dependency {
         uid: AssetUid::deterministic("test", "resource"),
+        digest: sha256(b"resource-v1"),
         kind: ResourceKind::Behavior,
         estimated_bytes: 4096,
     });

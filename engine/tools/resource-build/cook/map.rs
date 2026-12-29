@@ -2,7 +2,11 @@
 //! for source import, map Cook, and the editor's effective-material view.
 use super::*;
 use falx_runtime::{
-    fileloader::{cooked::GeometryInfo, ecs_asset::Document, world_format::cell_codec::*},
+    fileloader::{
+        cooked::GeometryInfo,
+        ecs_asset::{Document, Record, Registry, collect_uids},
+        world_format::cell_codec::*,
+    },
     foundation::ensure,
     scene::components::{LodSpec, MeshDefinition, MeshRendererSpec},
 };
@@ -12,6 +16,94 @@ pub struct GeometryProjection {
     pub uid: AssetUid,
     pub version: String,
     info: GeometryInfo,
+}
+
+impl crate::partition::ColumnCook {
+    /// Build a v8 directory and only the changed files. The caller retains
+    /// validated prior objects and supplies geometry projections, never child
+    /// scene contents. Resolve models only after filtering the frozen snapshot.
+    pub fn build_map_incremental(
+        &self,
+        source: &Document,
+        assets: &AssetRegistry,
+        platform: CookPlatform,
+        purpose: Purpose,
+        previous: &BTreeMap<AssetUid, crate::partition::CellBuild>,
+        load: impl FnMut(AssetUid) -> Result<GeometryProjection>,
+    ) -> Result<crate::partition::BuiltMap> {
+        let doc = crate::partition::column_source(source, purpose, &self.registry)?;
+        let inputs = resolve_inputs(&doc, &assets.models, load)?;
+        crate::partition::build_normalized(
+            &doc,
+            assets,
+            platform,
+            purpose,
+            crate::partition::MapFormat::Columns(self),
+            &inputs,
+            previous,
+        )
+    }
+}
+
+/// A fixed single-tier model without a range needs no selection column.
+/// Keep an authored LodSpec even if all its values match the model defaults.
+pub(crate) fn register_model_layout(cook: &mut crate::partition::ColumnCook) {
+    cook.include_when::<LodSpec>(1, |_, input| {
+        input.is_some_and(|v| {
+            v.model
+                .as_ref()
+                .is_some_and(|m| m.definition.levels.len() > 1 || v.range.is_some())
+        })
+    });
+}
+
+/// Logical models live in module shared data. Only their geometry, material
+/// and other referenced assets belong to the downloadable dependency set.
+pub(crate) fn column_dependencies<'a>(
+    rows: &[Record],
+    inputs: &'a BTreeMap<u32, ResolvedInput>,
+    registry: &Registry,
+) -> Result<(BTreeSet<AssetUid>, BTreeMap<AssetUid, &'a str>)> {
+    let mut deps = BTreeSet::new();
+    let mut models = BTreeMap::new();
+    for row in rows {
+        deps.extend(row.all_package_dependencies());
+        // Extension fields may use names outside the scene's built-in list.
+        for (key, value) in &row.components {
+            for (field, kind) in registry.get(key)?.fields {
+                if kind.contains("AssetUid")
+                    || kind.starts_with("asset:")
+                    || kind.contains("SoftAssetRef")
+                {
+                    collect_uids(&value[*field], &mut deps);
+                }
+            }
+        }
+        let Some(input) = inputs.get(&row.id) else {
+            continue;
+        };
+        if let Some(rule) = &input.rule {
+            rule.compile()?;
+        }
+        if let Some(model) = &input.model {
+            ensure(
+                input.rule.as_ref().map_or(1, |rule| rule.thresholds.len())
+                    == model.definition.levels.len(),
+                &format!("entity {}: LOD count mismatch", row.id),
+            )?;
+            models.insert(model.definition.uid, model.as_ref());
+        }
+        deps.extend(input.overrides.iter().map(|item| item.material));
+    }
+    for uid in models.keys() {
+        deps.remove(uid);
+    }
+    let mut versions = BTreeMap::new();
+    for (uid, model) in models {
+        versions.insert(uid, model.version.as_str());
+        deps.extend(crate::mesh_source::references(&model.definition));
+    }
+    Ok((deps, versions))
 }
 
 pub fn project_geometry(

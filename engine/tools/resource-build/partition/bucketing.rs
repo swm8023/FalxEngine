@@ -143,6 +143,16 @@ fn units_into_records(units: &[CollectedUnit]) -> Result<Vec<Record>> {
     Ok(out)
 }
 
+pub(super) fn estimated_bytes(kind: ResourceKind) -> u64 {
+    match kind {
+        ResourceKind::Mesh => 64 * 1024,
+        ResourceKind::Texture => 256 * 1024,
+        ResourceKind::Ibl => 512 * 1024,
+        ResourceKind::Material => 1024,
+        _ => 4096,
+    }
+}
+
 fn build_cell_asset_summary(
     records: &[Record],
     registry: &AssetRegistry,
@@ -154,18 +164,8 @@ fn build_cell_asset_summary(
     let mut summary = Vec::with_capacity(uids.len());
     let mut est_gpu = 0u64;
     for uid in uids {
-        let (kind, est) = if let Some(rec) = registry.get(uid) {
-            let bytes = match rec.kind {
-                ResourceKind::Mesh => 64 * 1024,
-                ResourceKind::Texture => 256 * 1024,
-                ResourceKind::Ibl => 512 * 1024,
-                ResourceKind::Material => 1024,
-                _ => 4096,
-            };
-            (rec.kind, bytes)
-        } else {
-            (ResourceKind::Mesh, 64 * 1024)
-        };
+        let kind = registry.get(uid).map_or(ResourceKind::Mesh, |rec| rec.kind);
+        let est = estimated_bytes(kind);
         if matches!(
             kind,
             ResourceKind::Mesh | ResourceKind::Texture | ResourceKind::Ibl | ResourceKind::Material

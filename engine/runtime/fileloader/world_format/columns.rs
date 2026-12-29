@@ -2,13 +2,14 @@
 //! and version identify the component's entire schema, including shared blocks.
 //! Entity references are nonzero persistent IDs scoped to this file. Table and
 //! dependency indices are zero-based. Neither encoding nor decoding needs a World.
-use super::{CELL_ASSET_MAGIC, CellAssetSummary, CellId, Transform};
+use super::{CELL_ASSET_MAGIC, CellId, Transform};
 use crate::fileloader::{
     cooked::{MAX_COOKED_ENTRY, MAX_SCENE_ENTITIES},
-    ecs_asset::{Descriptor, Registry},
+    ecs_asset::{Descriptor, FalxComponent, Registry},
     uid::{AssetUid, ResourceKind},
 };
 use crate::foundation::{Error, Result, ensure};
+use crate::scene::components::{EditorOnly, Hierarchy, HierarchyOrder, Name, Pose, Visibility};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -24,24 +25,28 @@ const MAX_KEY: usize = 1024;
 /// Called once per bounded row, after the column's shape has been checked.
 pub type ValidateRow = fn(&[u8], &mut References<'_>) -> Result<()>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize)]
 pub enum Encoding {
-    Fixed { width: usize, validate: ValidateRow },
+    Fixed {
+        width: usize,
+        #[serde(skip)]
+        validate: ValidateRow,
+    },
     Marker,
-    Variable(ValidateRow),
+    Variable(#[serde(skip)] ValidateRow),
     LocalRef,
     SharedIndex(&'static str),
     DependencyIndex,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize)]
 pub struct SharedSchema {
     /// Stable name scoped to the owning component.
     pub key: &'static str,
     pub encoding: Encoding,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize)]
 pub struct ColumnSchema {
     pub encoding: Encoding,
     pub shared: &'static [SharedSchema],
@@ -94,6 +99,33 @@ impl ColumnSchema {
     }
 }
 
+impl Registry {
+    /// File-local encoders need a schema for the reader even when they
+    /// cannot use the context-free ColumnAdapter (shared indices, links).
+    pub fn register_schema<T: FalxComponent>(&mut self, schema: ColumnSchema) -> Result<()> {
+        ensure(T::COLUMN.is_none(), "component already declares a column")?;
+        schema.validate(T::KEY, T::VERSION)?;
+        self.register::<T>()?;
+        self.0
+            .get_mut(T::KEY)
+            .ok_or_else(|| Error(format!("transient component {}", T::KEY)))?
+            .column = Some(schema);
+        Ok(())
+    }
+}
+
+/// Shared starting point for a scene writer and its independent file reader.
+/// Modules add their own registrations to the returned registry.
+pub fn scene_registry() -> Result<Registry> {
+    let mut registry = Registry::default();
+    registry.register::<Name>()?;
+    registry.register::<Pose>()?;
+    registry.register_schema::<Hierarchy>(ColumnSchema::new(Encoding::fixed::<[u32; 2]>()))?;
+    registry.register_schema::<Visibility>(ColumnSchema::new(Encoding::fixed::<bool>()))?;
+    registry.register_schema::<EditorOnly>(ColumnSchema::new(Encoding::Marker))?;
+    Ok(registry)
+}
+
 fn resolve<'r>(registry: &'r Registry, key: &str) -> Result<(&'r Descriptor, ColumnSchema)> {
     let descriptor = registry.get(key)?;
     let schema = descriptor
@@ -127,6 +159,15 @@ pub struct SharedBlock<'a> {
     pub data: Cow<'a, [u8]>,
 }
 
+/// Digest of the dependency's build version, independent of the local index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Dependency {
+    pub uid: AssetUid,
+    pub digest: [u8; 32],
+    pub kind: ResourceKind,
+    pub estimated_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch<'a> {
     pub ids: Vec<u32>,
@@ -147,7 +188,7 @@ pub struct CellColumns<'a> {
     pub cell_id: CellId,
     pub local_offset: Transform,
     pub name: String,
-    pub dependencies: Vec<CellAssetSummary>,
+    pub dependencies: Vec<Dependency>,
     pub shared: Vec<SharedBlock<'a>>,
     pub batches: Vec<Batch<'a>>,
 }
@@ -163,7 +204,7 @@ type Tables = HashMap<(&'static str, &'static str), Table>;
 /// references, each of which must be checked against its own index space.
 pub struct References<'a> {
     ids: &'a HashSet<u32>,
-    dependencies: &'a [CellAssetSummary],
+    dependencies: &'a [Dependency],
     component: &'static str,
     tables: Option<&'a mut Tables>,
 }
@@ -176,7 +217,7 @@ impl References<'_> {
         Ok(())
     }
 
-    pub fn dependency(&self, index: u32) -> Result<&CellAssetSummary> {
+    pub fn dependency(&self, index: u32) -> Result<&Dependency> {
         self.dependencies
             .get(index as usize)
             .ok_or_else(|| Error(format!("invalid dependency index {index}")))
@@ -235,6 +276,37 @@ impl Encoding {
 }
 
 impl CellColumns<'_> {
+    /// Scene files carry (parent persistent ID or zero, sibling order).
+    /// Resolve the forest across *all* batches, including forward references,
+    /// before substituting any placement's Entity IDs.
+    pub fn hierarchy(&self) -> Result<Vec<(u32, Hierarchy)>> {
+        let mut order = HierarchyOrder::default();
+        let mut rows = HashMap::new();
+        for (i, batch) in self.batches.iter().enumerate() {
+            let column = batch
+                .columns
+                .iter()
+                .find(|c| c.key == Hierarchy::KEY)
+                .ok_or_else(|| Error(format!("Cell {} batch {i}: missing hierarchy", self.uid)))?;
+            let mut links = crate::foundation::binary::Reader::new(&column.data);
+            for &id in &batch.ids {
+                let [parent, sibling] = <[u32; 2]>::read(&mut links)?;
+                let h = Hierarchy {
+                    parent: (parent != 0).then_some(parent),
+                    order: sibling,
+                };
+                order.add(id, u32::MAX, &h)?;
+                rows.insert(id, h);
+            }
+            links.done()?;
+        }
+        Ok(order
+            .finish()?
+            .into_iter()
+            .map(|id| (id, rows.remove(&id).unwrap()))
+            .collect())
+    }
+
     fn check(&self, registry: &Registry) -> Result<()> {
         ensure(
             !self.owner.is_nil() && !self.uid.is_nil(),

@@ -256,6 +256,12 @@ impl MapEntry {
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_version(MAP_VERSION)
+    }
+    pub fn encode_v8(&self) -> Result<Vec<u8>> {
+        self.encode_version(columns::VERSION)
+    }
+    fn encode_version(&self, version: u32) -> Result<Vec<u8>> {
         self.validate()?;
         let mut w = Writer::default();
         w.string(&self.platform);
@@ -275,11 +281,17 @@ impl MapEntry {
         }
         let manifest = serde_json::to_value(&self.manifest).map_err(|e| Error(e.to_string()))?;
         write_value(&mut w, &manifest, &ids, 0)?;
-        framed(WORLD_MANIFEST_MAGIC, w)
+        framed_version(WORLD_MANIFEST_MAGIC, version, w)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_version(bytes, MAP_VERSION)
+    }
+    pub fn decode_v8(bytes: &[u8]) -> Result<Self> {
+        Self::decode_version(bytes, columns::VERSION)
+    }
+    fn decode_version(bytes: &[u8], version: u32) -> Result<Self> {
         let raw = decompress_fcook_if_zstd(bytes)?;
-        let mut r = payload(WORLD_MANIFEST_MAGIC, &raw)?;
+        let mut r = Reader::new(payload_version(WORLD_MANIFEST_MAGIC, version, &raw)?);
         let platform = r.string(16)?;
         let revision = r.string(1024)?;
         let purpose = match r.u8()? {
@@ -325,23 +337,48 @@ impl MapEntry {
         self.validate_cell(uid, &out)?;
         Ok(out)
     }
-    pub(crate) fn validate_cell(&self, uid: AssetUid, out: &DecodedCell) -> Result<()> {
+    /// Like CellColumns::decode, borrows the uncompressed file. Check the
+    /// immutable object and its directory identity before handing it to a World.
+    pub fn decode_cell_v8<'a>(
+        &self,
+        uid: AssetUid,
+        raw: &'a [u8],
+        registry: &crate::fileloader::ecs_asset::Registry,
+    ) -> Result<columns::CellColumns<'a>> {
         ensure(
-            out.uid == uid && out.owner == self.manifest.world_uid,
-            "wrong Cell owner",
+            self.hashes.get(&uid) == Some(&digest(raw)),
+            "wrong Cell version",
         )?;
-        if uid == self.manifest.persistent_cell {
-            ensure(out.cell.cell_id.is_persistent(), "wrong persistent Cell")?;
-        } else {
+        let cell = columns::CellColumns::decode(&uid.to_string(), raw, registry)?;
+        self.validate_cell_identity(
+            uid,
+            cell.uid,
+            cell.owner,
+            cell.cell_id,
+            cell.batches.iter().map(|b| b.ids.len()).sum(),
+        )?;
+        if self.purpose != Purpose::Edit {
             ensure(
-                self.manifest.cells.iter().any(|s| {
-                    s.cell_uid == uid
-                        && s.cell_id == out.cell.cell_id
-                        && s.entity_count as usize == out.cell.entities.len()
-                }),
-                "Cell directory mismatch",
+                !cell
+                    .batches
+                    .iter()
+                    .flat_map(|b| &b.columns)
+                    .any(|c| c.key == EditorOnly::KEY),
+                "unexpected editor row",
             )?;
         }
+        cell.hierarchy()
+            .map_err(|e| Error(format!("Cell {uid}: {e}")))?;
+        Ok(cell)
+    }
+    pub(crate) fn validate_cell(&self, uid: AssetUid, out: &DecodedCell) -> Result<()> {
+        self.validate_cell_identity(
+            uid,
+            out.uid,
+            out.owner,
+            out.cell.cell_id,
+            out.cell.entities.len(),
+        )?;
         if self.purpose != Purpose::Edit {
             ensure(
                 !out.cell
@@ -353,13 +390,43 @@ impl MapEntry {
         }
         Ok(())
     }
+    fn validate_cell_identity(
+        &self,
+        uid: AssetUid,
+        actual: AssetUid,
+        owner: AssetUid,
+        id: CellId,
+        rows: usize,
+    ) -> Result<()> {
+        ensure(
+            actual == uid && owner == self.manifest.world_uid,
+            "wrong Cell owner",
+        )?;
+        if uid == self.manifest.persistent_cell {
+            ensure(id.is_persistent(), "wrong persistent Cell")?;
+        } else {
+            ensure(
+                self.manifest.cells.iter().any(|s| {
+                    s.cell_uid == uid && s.cell_id == id && s.entity_count as usize == rows
+                }),
+                "Cell directory mismatch",
+            )?;
+        }
+        Ok(())
+    }
     pub fn decode_hierarchy(&self, bytes: &[u8]) -> Result<Vec<HierarchyItem>> {
+        self.decode_hierarchy_version(bytes, MAP_VERSION)
+    }
+    pub fn decode_hierarchy_v8(&self, bytes: &[u8]) -> Result<Vec<HierarchyItem>> {
+        self.decode_hierarchy_version(bytes, columns::VERSION)
+    }
+    fn decode_hierarchy_version(&self, bytes: &[u8], version: u32) -> Result<Vec<HierarchyItem>> {
         let raw = decompress_fcook_if_zstd(bytes)?;
         ensure(
             self.hashes.get(&self.hierarchy_uid) == Some(&digest(&raw)),
             "wrong hierarchy version",
         )?;
-        let mut r = payload(TREE, &raw)?;
+        let mut r = Reader::new(payload_version(TREE, version, &raw)?);
         ensure(
             AssetUid(r.fixed()?) == self.manifest.world_uid,
             "wrong hierarchy owner",
@@ -387,11 +454,11 @@ impl MapEntry {
             });
         }
         r.done()?;
-        check_tree(&rows, &self.manifest)?;
+        check_tree(&rows, &self.manifest, version)?;
         Ok(rows)
     }
 }
-fn check_tree(rows: &[HierarchyItem], manifest: &WorldManifest) -> Result<()> {
+fn check_tree(rows: &[HierarchyItem], manifest: &WorldManifest, version: u32) -> Result<()> {
     let owners = manifest.dependencies().into_iter().collect::<HashSet<_>>();
     let mut ids = HashSet::new();
     let mut orders = HashSet::new();
@@ -410,10 +477,33 @@ fn check_tree(rows: &[HierarchyItem], manifest: &WorldManifest) -> Result<()> {
             "invalid hierarchy item",
         )?;
     }
+    if version == columns::VERSION {
+        let mut counts = BTreeMap::<_, usize>::new();
+        for uid in rows.iter().filter_map(|r| r.cell) {
+            *counts.entry(uid).or_default() += 1;
+        }
+        for desc in &manifest.cells {
+            ensure(
+                counts.get(&desc.cell_uid).copied().unwrap_or_default()
+                    == desc.entity_count as usize,
+                "hierarchy Cell count mismatch",
+            )?;
+        }
+    }
     Ok(())
 }
 pub fn encode_hierarchy(manifest: &WorldManifest, rows: &[HierarchyItem]) -> Result<Vec<u8>> {
-    check_tree(rows, manifest)?;
+    encode_hierarchy_version(manifest, rows, MAP_VERSION)
+}
+pub fn encode_hierarchy_v8(manifest: &WorldManifest, rows: &[HierarchyItem]) -> Result<Vec<u8>> {
+    encode_hierarchy_version(manifest, rows, columns::VERSION)
+}
+fn encode_hierarchy_version(
+    manifest: &WorldManifest,
+    rows: &[HierarchyItem],
+    version: u32,
+) -> Result<Vec<u8>> {
+    check_tree(rows, manifest, version)?;
     let mut w = Writer::default();
     w.bytes(manifest.world_uid.as_bytes());
     w.u32(rows.len() as u32);
@@ -427,7 +517,7 @@ pub fn encode_hierarchy(manifest: &WorldManifest, rows: &[HierarchyItem]) -> Res
         }
         w.string(&item.name);
     }
-    framed(TREE, w)
+    framed_version(TREE, version, w)
 }
 
 fn intern<T: Clone + Serialize>(

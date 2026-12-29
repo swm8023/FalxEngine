@@ -91,6 +91,7 @@ impl<'a> CellColumns<'a> {
         w.u32(count(self.dependencies.len())?);
         for dep in &self.dependencies {
             w.bytes(dep.uid.as_bytes());
+            w.bytes(&dep.digest);
             w.u32(dep.kind as u32);
             w.u64(dep.estimated_bytes);
         }
@@ -167,9 +168,10 @@ impl<'a> CellColumns<'a> {
         };
         let name = r.string(r.remaining())?;
         let mut dependencies = Vec::new();
-        for i in 0..read_count(&mut r, 28, "dependency")? {
-            dependencies.push(CellAssetSummary {
+        for i in 0..read_count(&mut r, 60, "dependency")? {
+            dependencies.push(Dependency {
                 uid: AssetUid(r.fixed()?),
+                digest: r.fixed()?,
                 kind: ResourceKind::from_u32(r.u32()?)
                     .map_err(|e| Error(format!("dependency {i}: {e}")))?,
                 estimated_bytes: r.u64()?,
