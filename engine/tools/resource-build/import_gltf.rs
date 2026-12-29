@@ -1,16 +1,11 @@
-use crate::legacy_v1_toml::{
-    LEGACY_IDENTITY_UV, LegacyMapSlot as MapSlot, LegacyMaterialV1Data,
-};
-use crate::meta::{AnimationInfo, ModelInfo, SkinInfo, TextureType};
+use crate::legacy_v1_toml::{LEGACY_IDENTITY_UV, LegacyMapSlot as MapSlot, LegacyMaterialV1Data};
+use crate::meta::{ModelInfo, SkinInfo, TextureType};
 use base64::Engine as _;
 #[path = "gltf_material.rs"]
 mod gltf_material;
 use falx_runtime::{
     fileloader::{
-        cooked::{
-            AlphaMode, AnimationClipAsset, MeshAsset, MeshVertex, SubMesh, TrackProperty,
-            TransformTrack,
-        },
+        cooked::{AlphaMode, AnimationClipAsset, MeshAsset, MeshVertex, SubMesh},
         uid::{AssetUid, builtin_uids},
     },
     foundation::{Error, Result, Transform, ensure},
@@ -399,36 +394,10 @@ pub fn import_gltf(
         }
     }
 
-    // Load nodes & parent links
-    let mut nodes = Vec::new();
-    let mut node_parents: BTreeMap<usize, usize> = BTreeMap::new();
-    if let Some(node_arr) = json["nodes"].as_array() {
-        for (i, n) in node_arr.iter().enumerate() {
-            if let Some(children) = n["children"].as_array() {
-                for ch in children {
-                    if let Some(ci) = ch.as_u64() {
-                        node_parents.insert(ci as usize, i);
-                    }
-                }
-            }
-        }
-        for (i, n) in node_arr.iter().enumerate() {
-            let name = n["name"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Node_{i}"));
-            let transform = read_node_transform(n, scale);
-            let mesh_index = n["mesh"].as_u64().map(|v| v as usize);
-            nodes.push(ImportedGltfNode {
-                name,
-                parent: node_parents.get(&i).copied(),
-                transform,
-                mesh_index,
-            });
-        }
-    }
-
-    let (animation_names, clip_info) = catalog(&json, &buffers, &views, &accessors);
+    let nodes = read_nodes(&json, scale).map_err(|e| Error(format!("{source_path}: {e}")))?;
+    let (animation_names, clip_info) =
+        gltf_animation::catalog(&json, &nodes, &buffers, &views, &accessors)
+            .map_err(|e| Error(format!("{source_path}: {e}")))?;
     if !nodes.is_empty() {
         let built = bindings(&json, &nodes, &meshes, &buffers, &views, &accessors, scale);
         match built {
@@ -491,79 +460,45 @@ pub fn import_gltf(
     })
 }
 
-use falx_runtime::rig::{Binding, Interpolation, Node, Rig, Skin, Weights};
-fn motions(json: &Value) -> impl Iterator<Item = (usize, &Value)> {
-    json["animations"]
-        .as_array()
-        .into_iter()
-        .flatten()
+use falx_runtime::rig::{Binding, Node, Rig, Skin, Weights};
+#[path = "gltf_animation.rs"]
+mod gltf_animation;
+
+fn read_nodes(json: &Value, scale: f32) -> Result<Vec<ImportedGltfNode>> {
+    let Some(raw) = json["nodes"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut nodes: Vec<_> = raw
+        .iter()
         .enumerate()
-        .filter(|(_, a)| {
-            a["channels"].as_array().into_iter().flatten().any(|c| {
-                matches!(
-                    c["target"]["path"].as_str(),
-                    Some("translation" | "rotation" | "scale")
-                )
-            })
+        .map(|(i, n)| ImportedGltfNode {
+            name: n["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Node_{i}")),
+            transform: read_node_transform(n, scale),
+            mesh_index: n["mesh"].as_u64().map(|v| v as usize),
+            parent: None,
         })
-}
-fn clip_name(i: usize, a: &Value) -> String {
-    let fallback = format!("anim_{i}");
-    sanitize_sub_name(a["name"].as_str().unwrap_or(&fallback), &fallback)
-}
-// Read only the accessor metadata (and a single timestamp when max is absent).
-fn catalog(
-    json: &Value,
-    buffers: &[Vec<u8>],
-    views: &[Value],
-    accessors: &[Value],
-) -> (Vec<String>, Vec<AnimationInfo>) {
-    motions(json)
-        .map(|(i, a)| {
-            let name = clip_name(i, a);
-            let mut info = AnimationInfo {
-                name: a["name"].as_str().unwrap_or(&name).into(),
-                duration: 0.,
-                tracks: 0,
-                keyframes: 0,
-            };
-            for c in a["channels"].as_array().into_iter().flatten() {
-                if !matches!(
-                    c["target"]["path"].as_str(),
-                    Some("translation" | "rotation" | "scale")
-                ) {
-                    continue;
-                }
-                let Some(s) = c["sampler"]
-                    .as_u64()
-                    .and_then(|i| a["samplers"].get(i as usize))
-                else {
-                    continue;
-                };
-                let Some(idx) = s["input"].as_u64().map(|i| i as usize) else {
-                    continue;
-                };
-                let Some(acc) = accessors.get(idx) else {
-                    continue;
-                };
-                info.tracks += 1;
-                info.keyframes += acc["count"].as_u64().unwrap_or(0) as usize;
-                let last = acc["max"][0].as_f64().map(|x| x as f32).or_else(|| {
-                    let (data, n, stride, _) =
-                        accessor_slice(buffers, views, accessors, idx).ok()?;
-                    let offset = n.checked_sub(1)?.checked_mul(stride.max(4))?;
-                    Some(f32::from_le_bytes(
-                        data.get(offset..)?.get(..4)?.try_into().ok()?,
-                    ))
-                });
-                if let Some(x) = last.filter(|x| x.is_finite()) {
-                    info.duration = info.duration.max(x);
-                }
+        .collect();
+    for (i, n) in raw.iter().enumerate() {
+        for child in n["children"].as_array().into_iter().flatten() {
+            let node = child
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| nodes.get_mut(n))
+                .ok_or_else(|| Error(format!("node {i}: invalid child {child}")))?;
+            if let Some(previous) = node.parent.replace(i) {
+                return Err(Error(format!(
+                    "ambiguous parents {previous} and {i} for node {child}"
+                )));
             }
-            (name, info)
-        })
-        .unzip()
+        }
+    }
+    Ok(nodes)
 }
+
 #[cfg(test)]
 thread_local! {static CURVES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
 pub(crate) fn import_clip(
@@ -587,101 +522,9 @@ pub(crate) fn import_clip(
     let views = json["bufferViews"].as_array().cloned().unwrap_or_default();
     let accessors = json["accessors"].as_array().cloned().unwrap_or_default();
 
-    let (ai, anim) = motions(&json)
-        .nth(index)
-        .ok_or_else(|| Error("missing animation".into()))?;
-    let name = clip_name(ai, anim);
-    let nodes = json["nodes"]
-        .as_array()
-        .ok_or_else(|| Error("missing animation nodes".into()))?;
-    let samplers = anim["samplers"].as_array().cloned().unwrap_or_default();
-    let channels = anim["channels"].as_array().cloned().unwrap_or_default();
-    let mut tracks = Vec::new();
-    let mut duration = 0.0_f32;
-    for ch in &channels {
-        let Some(path) = ch["target"]["path"].as_str() else {
-            return Err(Error("missing target path".into()));
-        };
-        if !matches!(path, "translation" | "rotation" | "scale") {
-            continue;
-        }
-        let index = |v: &Value| {
-            v.as_u64()
-                .map(|i| i as usize)
-                .ok_or_else(|| Error(format!("{name}: missing track index")))
-        };
-        let target_node_idx = index(&ch["target"]["node"])?;
-        let sampler = samplers
-            .get(index(&ch["sampler"])?)
-            .ok_or_else(|| Error(format!("{name}: invalid sampler")))?;
-        let in_acc = index(&sampler["input"])?;
-        let out_acc = index(&sampler["output"])?;
-        ensure(
-            accessors.get(in_acc).is_some_and(|v| v["type"] == "SCALAR")
-                && accessors
-                    .get(out_acc)
-                    .is_some_and(|v| v["type"] == if path == "rotation" { "VEC4" } else { "VEC3" }),
-            "invalid track accessor",
-        )?;
-        #[cfg(test)]
-        CURVES.with(|v| v.set(v.get() + 1));
-        let times = read_f32_accessor(&buffers, &views, &accessors, in_acc)?;
-        if let Some(&max_t) = times.last() {
-            duration = duration.max(max_t);
-        }
-        let node_name = nodes
-            .get(target_node_idx)
-            .and_then(|n| n["name"].as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("Node_{target_node_idx}"));
-        let (property, values) = match path {
-            "translation" => {
-                let v3 = read_vec3_accessor(&buffers, &views, &accessors, out_acc)?;
-                (
-                    TrackProperty::Translation,
-                    v3.into_iter()
-                        .map(|v| [v[0] * scale, v[1] * scale, v[2] * scale, 0.0])
-                        .collect(),
-                )
-            }
-            "rotation" => {
-                let v4 = read_vec4_accessor(&buffers, &views, &accessors, out_acc)?;
-                (TrackProperty::RotationQuat, v4)
-            }
-            "scale" => {
-                let v3 = read_vec3_accessor(&buffers, &views, &accessors, out_acc)?;
-                (
-                    TrackProperty::Scale,
-                    v3.into_iter().map(|v| [v[0], v[1], v[2], 0.0]).collect(),
-                )
-            }
-            _ => continue,
-        };
-        let interpolation = match sampler["interpolation"].as_str().unwrap_or("LINEAR") {
-            "LINEAR" => Interpolation::Linear,
-            "STEP" => Interpolation::Step,
-            "CUBICSPLINE" => Interpolation::Cubic,
-            _ => return Err(Error("invalid interpolation".into())),
-        };
-        ensure(target_node_idx < nodes.len(), "invalid animation node")?;
-        tracks.push(TransformTrack {
-            node_index: Some(target_node_idx as u32),
-            interpolation,
-            target_node: node_name,
-            property,
-            times,
-            values,
-        });
-    }
-    ensure(!tracks.is_empty(), "no valid TRS tracks")?;
-    let clip = AnimationClipAsset {
-        name,
-        duration,
-        looping: true,
-        tracks,
-    };
-    clip.validate()?;
-    Ok(clip)
+    let nodes = read_nodes(&json, scale)?;
+    gltf_animation::clip(&json, &nodes, &buffers, &views, &accessors, index, scale)
+        .map_err(|e| Error(format!("{source_path}: animation {index}: {e}")))
 }
 
 fn skin_info(json: &Value, nodes: &[ImportedGltfNode]) -> Result<Vec<SkinInfo>> {

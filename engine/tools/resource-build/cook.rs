@@ -1,3 +1,4 @@
+use crate::animation_graph;
 use crate::ibl::{MAX_REFLECTION_BYTES, companion_paths, cook_hdri_to_ibl, cook_local_reflections};
 use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
 use crate::import_texture::cook_texture_with_settings;
@@ -130,13 +131,20 @@ pub fn cache_index_rel_path(platform: CookPlatform) -> String {
     format!(".falx/cache/{}/index.json", platform.as_str())
 }
 
-// A change in slot inference affects imported geometry only. Leave cached
-// textures, animation clips and materials from the same GLB untouched.
+// Version geometry and animation changes separately from the textures and
+// materials in the same source. Older clip payloads contain only the leaf name.
 fn imported_rule_hash(kind: ResourceKind, rule: String) -> String {
-    if kind == ResourceKind::Mesh {
-        format!("mesh-slots2:{rule}")
-    } else {
-        rule
+    match kind {
+        ResourceKind::Mesh => format!("mesh-slots2:{rule}"),
+        ResourceKind::AnimationClip => format!("clip-paths1:{rule}"),
+        _ => rule,
+    }
+}
+
+fn native_rule_hash(kind: ResourceKind) -> String {
+    match kind {
+        ResourceKind::AnimationClip => "clip-tracks2".into(),
+        _ => "native".into(),
     }
 }
 
@@ -153,11 +161,18 @@ pub fn record_rule_hash(
             record.kind,
             meta.rule_hash_with_settings(platform, &TextureSettings::load(store)?),
         ))
+    } else if record.kind == ResourceKind::AnimationGraph {
+        animation_graph::rule_hash(
+            &animation_graph::store_registry(store)?,
+            record,
+            &store.read_file(&record.source_file)?,
+            |path| store.file_hash_prefix(path),
+        )
     } else if record.kind == ResourceKind::Material && !record.is_builtin {
         let graph = MaterialInheritanceGraph::from_store(store)?;
         Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
     } else {
-        Ok("native".to_owned())
+        Ok(native_rule_hash(record.kind))
     }
 }
 
@@ -169,6 +184,13 @@ pub fn cook_record_uncached(
 ) -> Result<CookedAsset> {
     if record.is_builtin {
         return cook_builtin(record.uid);
+    }
+    if record.kind == ResourceKind::AnimationGraph {
+        let registry = animation_graph::store_registry(store)?;
+        let bytes = store.read_file(&record.source_file)?;
+        return animation_graph::cook(&registry, record, &bytes, |uid| {
+            cook_record_uncached(store, &registry.records[&uid], platform)
+        });
     }
     if record.meta_file.is_none() && record.kind == ResourceKind::Material {
         let graph = MaterialInheritanceGraph::from_store(store)?;
@@ -473,7 +495,16 @@ impl<'a> DiskCooker<'a> {
             return Ok((record.kind, encoded, content_hash));
         }
 
-        let rule_hash = record_rule_hash(self.store, &record, platform)?;
+        let graph = (record.kind == ResourceKind::AnimationGraph)
+            .then(|| self.store.read_file(&record.source_file))
+            .transpose()?;
+        let rule_hash = if let Some(bytes) = &graph {
+            animation_graph::rule_hash(self.registry, &record, bytes, |p| {
+                self.store.file_hash_prefix(p)
+            })?
+        } else {
+            record_rule_hash(self.store, &record, platform)?
+        };
         let cache_path = cooked_cache_rel_path(platform, uid);
 
         let hit_entry = self
@@ -497,7 +528,14 @@ impl<'a> DiskCooker<'a> {
             return Ok((record.kind, bytes, entry.content_hash));
         }
 
-        let cooked = cook_record_uncached(self.store, &record, platform)?;
+        let cooked = if let Some(bytes) = graph {
+            let registry = self.registry;
+            animation_graph::cook(registry, &record, &bytes, |dep| {
+                self.cook_uid(dep, platform)
+            })?
+        } else {
+            cook_record_uncached(self.store, &record, platform)?
+        };
         let encoded = encode_fcook_storage(&cooked)?;
         let content_hash = hex_encode(&sha256(&encoded));
         let byte_len = encoded.len() as u64;
@@ -676,11 +714,20 @@ impl<'a> LazyCooker<'a> {
                 AssetMeta::parse(meta_path, meta_bytes)?
                     .rule_hash_with_settings(platform, &self.texture_settings()?),
             ))
+        } else if record.kind == ResourceKind::AnimationGraph {
+            let read = |path: &str| {
+                self.files
+                    .get(path)
+                    .ok_or_else(|| Error(format!("missing workspace file {path}")))
+            };
+            animation_graph::rule_hash(self.registry, record, read(&record.source_file)?, |p| {
+                Ok(hex_encode(&sha256(read(p)?)[..16]))
+            })
         } else if record.kind == ResourceKind::Material && !record.is_builtin {
             let graph = MaterialInheritanceGraph::from_files(self.files)?;
             Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
         } else {
-            Ok("native".to_owned())
+            Ok(native_rule_hash(record.kind))
         }
     }
 
@@ -725,11 +772,13 @@ impl<'a> LazyCooker<'a> {
         let rule_hash = self.rule_hash(&record, platform)?;
         let cache_key = cooked_cache_rel_path(platform, uid);
         let index_key = cache_index_rel_path(platform);
-        let mut index = self
-            .files
-            .get(&index_key)
-            .and_then(|b| CacheIndex::parse(b))
-            .unwrap_or_default();
+        let load_index = |files: &BTreeMap<String, Vec<u8>>| {
+            files
+                .get(&index_key)
+                .and_then(|b| CacheIndex::parse(b))
+                .unwrap_or_default()
+        };
+        let mut index = load_index(self.files);
 
         if let Some(entry) = index.entries.get(&uid)
             && entry.kind == record.kind
@@ -743,7 +792,18 @@ impl<'a> LazyCooker<'a> {
             return CookedAsset::decode(record.kind, cached_bytes);
         }
 
-        let cooked = self.cook_uncached(&record, platform)?;
+        let cooked = if record.kind == ResourceKind::AnimationGraph {
+            let bytes = self.files[&record.source_file].clone();
+            let registry = self.registry;
+            let graph = animation_graph::cook(registry, &record, &bytes, |dep| {
+                self.cook_uid(dep, platform)
+            })?;
+            // Recursive Cook may have published new dependency entries.
+            index = load_index(self.files);
+            graph
+        } else {
+            self.cook_uncached(&record, platform)?
+        };
         let encoded = encode_fcook_storage(&cooked)?;
         let content_hash = hex_encode(&sha256(&encoded));
         let byte_len = encoded.len() as u64;

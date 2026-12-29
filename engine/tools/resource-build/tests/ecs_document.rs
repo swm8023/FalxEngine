@@ -341,16 +341,28 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
         looping: true,
         tracks: vec![AnimationTrackToml {
             target_node: "Cube".into(),
+            node_index: None,
+            interpolation: Default::default(),
             property: TrackProperty::RotationQuat,
             times: vec![0.0, 0.5, 1.0],
-            values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            values: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
         }],
     };
     let anim_bytes = anim.to_toml_bytes().unwrap();
     let anim_text = String::from_utf8(anim_bytes.clone()).unwrap();
     assert!(!anim_text.contains("looping"), "{anim_text}");
-    assert!(anim_text.contains("times = [0.0, 0.5, 1.0]\n"), "{anim_text}");
-    assert_eq!(AnimationToml::parse("spin.anim.toml", &anim_bytes).unwrap(), anim);
+    assert!(
+        anim_text.contains("times = [0.0, 0.5, 1.0]\n"),
+        "{anim_text}"
+    );
+    assert_eq!(
+        AnimationToml::parse("spin.anim.toml", &anim_bytes).unwrap(),
+        anim
+    );
 }
 
 #[test]

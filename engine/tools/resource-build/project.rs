@@ -1,6 +1,7 @@
 pub use crate::legacy_v1_toml::MaterialToml;
 use falx_runtime::render::{LightingPath, PostProcessSettings};
 use falx_runtime::residency::AssetBudgetConfig;
+use falx_runtime::rig::Interpolation;
 use falx_runtime::window::{WINDOW_SETTINGS_PATH, WindowConfig};
 use falx_runtime::{
     fileloader::{
@@ -285,15 +286,19 @@ pub struct AnimationToml {
     pub uid: AssetUid,
     pub name: String,
     pub duration: f32,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub looping: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracks: Vec<AnimationTrackToml>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AnimationTrackToml {
     pub target_node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_linear")]
+    pub interpolation: Interpolation,
     pub property: TrackProperty,
     pub times: Vec<f32>,
     pub values: Vec<[f32; 4]>,
@@ -301,6 +306,14 @@ pub struct AnimationTrackToml {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn is_linear(value: &Interpolation) -> bool {
+    *value == Interpolation::Linear
 }
 
 impl AnimationToml {
@@ -312,11 +325,24 @@ impl AnimationToml {
     }
 
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
-        crate::compact_toml::to_compact_toml_bytes(self, &["uid", "name", "duration"])
+        // The explicit defaults above avoid re-deserializing all keyframes for
+        // every field considered by the generic TOML default-pruning pass.
+        crate::compact_toml::to_compact_toml_bytes_raw(self)
             .map_err(|e| Error(format!("serialize anim.toml: {e}")))
     }
 
     pub fn to_cooked(&self) -> Result<AnimationClipAsset> {
+        ensure(self.name.len() <= 256, "animation name exceeds 256 bytes")?;
+        for track in &self.tracks {
+            ensure(
+                track.node_index != Some(u32::MAX),
+                "animation node_index u32::MAX is reserved",
+            )?;
+            ensure(
+                track.target_node.len() <= 512 && track.times.len() <= 100_000,
+                "animation path or key count exceeds cooked format limits",
+            )?;
+        }
         let clip = AnimationClipAsset {
             name: self.name.clone(),
             duration: self.duration,
@@ -325,8 +351,8 @@ impl AnimationToml {
                 .tracks
                 .iter()
                 .map(|t| TransformTrack {
-                    node_index: None,
-                    interpolation: Default::default(),
+                    node_index: t.node_index,
+                    interpolation: t.interpolation,
                     target_node: t.target_node.clone(),
                     property: t.property,
                     times: t.times.clone(),
@@ -349,6 +375,8 @@ impl AnimationToml {
                 .iter()
                 .map(|t| AnimationTrackToml {
                     target_node: t.target_node.clone(),
+                    node_index: t.node_index,
+                    interpolation: t.interpolation,
                     property: t.property,
                     times: t.times.clone(),
                     values: t.values.clone(),

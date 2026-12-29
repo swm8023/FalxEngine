@@ -1,3 +1,4 @@
+mod animation_graph;
 pub mod compact_toml;
 pub mod compress;
 pub mod cook;

@@ -1,3 +1,4 @@
+use crate::animation_graph;
 use crate::ibl::companion_paths;
 use crate::import_gltf::import_gltf;
 use crate::material_v2::{
@@ -17,6 +18,8 @@ use falx_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod animation;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AssetRecord {
@@ -223,7 +226,7 @@ fn hdri_source_hash(
 
 /// Scans a directory workspace (`files` map keyed by forward-slash relative path from `<ProjectRoot>`).
 /// - Scans assets/ and gameplay/**/*.rs (ignoring `.falx/`, `settings/`, `project.toml`, dotfiles).
-/// - Native TOML assets (`.scene.toml`, `.material.toml`, `.shader.toml`, `.anim.toml`) never create `.meta`.
+/// - Native TOML assets and `.animgraph.json` never create `.meta`.
 /// - External raw sources (`.png`, `.jpg`, `.jpeg`, `.hdr`, `.glb`, `.gltf`) auto-generate `.meta` if absent.
 /// - Returns `(AssetRegistry, newly_generated_meta_paths)`.
 pub fn scan_workspace(
@@ -329,6 +332,8 @@ pub fn scan_workspace(
                 source_hash,
                 is_builtin: false,
             })?;
+        } else if lower.ends_with(animation_graph::EXT) {
+            animation_graph::register(&mut registry, &rel_path, source_bytes, source_hash)?;
         } else if lower.ends_with(".anim.toml") {
             let anim = AnimationToml::parse(&rel_path, source_bytes)?;
             let pkg = source_to_package_path(&rel_path, ".anim.toml")?;
@@ -366,6 +371,16 @@ pub fn scan_workspace(
         } else if let Some((ext, meta_kind)) = classify_external_source(&lower) {
             let pkg = source_to_package_path(&rel_path, ext)?;
             let meta_path = format!("{rel_path}.meta");
+            let source_hash = if ext == ".gltf" {
+                animation::source_hash(&rel_path, source_hash, source_bytes, |path| {
+                    files
+                        .get(path)
+                        .map(|bytes| hex_encode(&sha256(bytes)[..16]))
+                        .ok_or_else(|| Error(format!("missing external glTF resource {path}")))
+                })?
+            } else {
+                source_hash
+            };
             if meta_kind == MetaKind::Behavior
                 && !files.contains_key(&meta_path)
                 && !std::str::from_utf8(source_bytes)
@@ -376,11 +391,11 @@ pub fn scan_workspace(
             }
             let meta = if let Some(meta_bytes) = files.get(&meta_path) {
                 let mut meta = AssetMeta::parse(&meta_path, meta_bytes)?;
-                if model_needs_refresh(&meta, &source_hash) {
-                    let imported = import_gltf(&rel_path, source_bytes, 1.0, true, &|path| {
+                if refresh_model(&mut meta, &meta_path, &source_hash, || {
+                    import_gltf(&rel_path, source_bytes, 1.0, true, &|path| {
                         files.get(path).cloned()
-                    })?;
-                    update_model_meta(&mut meta, imported, &source_hash)?;
+                    })
+                })? {
                     files.insert(meta_path.clone(), meta.to_toml_bytes()?);
                 }
                 meta
@@ -469,36 +484,14 @@ pub fn scan_workspace(
                         is_builtin: false,
                     })?;
                 }
-                MetaKind::Model => {
-                    // Register main model UID as Mesh (primary mesh / model root) and every sub-asset as `/assets/.../model.sub`.
-                    registry.insert(AssetRecord {
-                        uid: meta.uid,
-                        package_path: pkg.clone(),
-                        kind: ResourceKind::Mesh,
-                        source_file: rel_path.clone(),
-                        meta_file: Some(meta_path.clone()),
-                        sub_name: None,
-                        sub_index: Some(0),
-                        source_hash: source_hash.clone(),
-                        is_builtin: false,
-                    })?;
-                    if let Some(model_meta) = &meta.model {
-                        for sub in &model_meta.sub_assets {
-                            let sub_pkg = pkg.with_sub(&sub.sub_name)?;
-                            registry.insert(AssetRecord {
-                                uid: sub.uid,
-                                package_path: sub_pkg,
-                                kind: sub.kind,
-                                source_file: rel_path.clone(),
-                                meta_file: Some(meta_path.clone()),
-                                sub_name: Some(sub.sub_name.clone()),
-                                sub_index: Some(sub.source_index),
-                                source_hash: source_hash.clone(),
-                                is_builtin: false,
-                            })?;
-                        }
-                    }
-                }
+                MetaKind::Model => animation::register_model(
+                    &mut registry,
+                    &meta,
+                    pkg,
+                    rel_path,
+                    meta_path,
+                    source_hash,
+                )?,
             }
         }
     }
@@ -627,6 +620,13 @@ pub fn scan_store_with_options(
                 source_hash,
                 is_builtin: false,
             })?;
+        } else if lower.ends_with(animation_graph::EXT) {
+            animation_graph::register(
+                &mut registry,
+                &rel_path,
+                &store.read_file(&rel_path)?,
+                source_hash,
+            )?;
         } else if lower.ends_with(".anim.toml") {
             let source_bytes = store.read_file(&rel_path)?;
             let anim = AnimationToml::parse(&rel_path, &source_bytes)?;
@@ -666,6 +666,16 @@ pub fn scan_store_with_options(
         } else if let Some((ext, meta_kind)) = classify_external_source(&lower) {
             let pkg = source_to_package_path(&rel_path, ext)?;
             let meta_path = format!("{rel_path}.meta");
+            let source_hash = if ext == ".gltf" {
+                animation::source_hash(
+                    &rel_path,
+                    source_hash,
+                    &store.read_file(&rel_path)?,
+                    |path| store.file_hash_prefix(path),
+                )?
+            } else {
+                source_hash
+            };
             if meta_kind == MetaKind::Behavior && !store.exists(&meta_path) {
                 let source_bytes = store.read_file(&rel_path)?;
                 if !std::str::from_utf8(&source_bytes)
@@ -678,15 +688,14 @@ pub fn scan_store_with_options(
             let meta = if store.exists(&meta_path) {
                 let meta_bytes = store.read_file(&meta_path)?;
                 let mut meta = AssetMeta::parse(&meta_path, &meta_bytes)?;
-                if model_needs_refresh(&meta, &source_hash) {
+                if refresh_model(&mut meta, &meta_path, &source_hash, || {
                     let bytes = store.read_file(&rel_path)?;
-                    let imported = import_gltf(&rel_path, &bytes, 1.0, true, &|path| {
+                    import_gltf(&rel_path, &bytes, 1.0, true, &|path| {
                         store.read_file(path).ok()
-                    })?;
-                    update_model_meta(&mut meta, imported, &source_hash)?;
-                    if write_missing_meta {
-                        store.write_file_atomic(&meta_path, &meta.to_toml_bytes()?)?;
-                    }
+                    })
+                })? && write_missing_meta
+                {
+                    store.write_file_atomic(&meta_path, &meta.to_toml_bytes()?)?;
                 }
                 meta
             } else {
@@ -777,35 +786,14 @@ pub fn scan_store_with_options(
                         is_builtin: false,
                     })?;
                 }
-                MetaKind::Model => {
-                    registry.insert(AssetRecord {
-                        uid: meta.uid,
-                        package_path: pkg.clone(),
-                        kind: ResourceKind::Mesh,
-                        source_file: rel_path.clone(),
-                        meta_file: Some(meta_path.clone()),
-                        sub_name: None,
-                        sub_index: Some(0),
-                        source_hash: source_hash.clone(),
-                        is_builtin: false,
-                    })?;
-                    if let Some(model_meta) = &meta.model {
-                        for sub in &model_meta.sub_assets {
-                            let sub_pkg = pkg.with_sub(&sub.sub_name)?;
-                            registry.insert(AssetRecord {
-                                uid: sub.uid,
-                                package_path: sub_pkg,
-                                kind: sub.kind,
-                                source_file: rel_path.clone(),
-                                meta_file: Some(meta_path.clone()),
-                                sub_name: Some(sub.sub_name.clone()),
-                                sub_index: Some(sub.source_index),
-                                source_hash: source_hash.clone(),
-                                is_builtin: false,
-                            })?;
-                        }
-                    }
-                }
+                MetaKind::Model => animation::register_model(
+                    &mut registry,
+                    &meta,
+                    pkg,
+                    rel_path,
+                    meta_path,
+                    source_hash,
+                )?,
             }
         }
     }
@@ -841,6 +829,10 @@ pub fn find_referencers_in_store(
                 .ok()
                 .and_then(|b| crate::project::ProjectManifest::parse(&b).ok())
                 .is_some_and(|m| m.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(animation_graph::EXT) {
+            store
+                .read_file(&path)
+                .is_ok_and(|data| animation_graph::references(&path, &data, target_uid))
         } else if lower.ends_with(".mesh.toml") {
             store.read_file(&path).is_ok_and(|data| {
                 crate::mesh_source::parse_model(&path, &data).is_ok_and(|model| {
@@ -896,6 +888,8 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
         let matched = if path == "project.toml" {
             crate::project::ProjectManifest::parse(bytes)
                 .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(animation_graph::EXT) {
+            animation_graph::references(path, bytes, target_uid)
         } else if lower.ends_with(".mesh.toml") {
             crate::mesh_source::parse_model(path, bytes).is_ok_and(|model| {
                 crate::mesh_source::references(&model).any(|id| id == target_uid)
@@ -926,12 +920,39 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
     out
 }
 
-// Legacy sidecars are inspected on demand, without rewriting an entire existing project.
-fn model_needs_refresh(meta: &AssetMeta, hash: &str) -> bool {
-    meta.model
-        .as_ref()
-        .and_then(|m| m.info_source_hash.as_deref())
-        .is_some_and(|old| old != hash)
+// Legacy animated sidecars have no revision, so verify their clip mapping even
+// on the first scan. Avoid rewriting tracked sidecars for an unchanged layout.
+fn refresh_model(
+    meta: &mut AssetMeta,
+    path: &str,
+    hash: &str,
+    load: impl FnOnce() -> Result<crate::import_gltf::ImportedGltf>,
+) -> Result<bool> {
+    let Some(model) = &meta.model else {
+        return Ok(false);
+    };
+    let legacy = model.info_source_hash.is_none();
+    if model.info_source_hash.as_deref() == Some(hash)
+        || legacy
+            && !model
+                .sub_assets
+                .iter()
+                .any(|s| s.kind == ResourceKind::AnimationClip)
+    {
+        return Ok(false);
+    }
+    let mut updated = meta.clone();
+    update_model_meta(&mut updated, load()?, hash).map_err(|e| Error(format!("{path}: {e}")))?;
+    if legacy
+        && updated
+            .model
+            .as_ref()
+            .is_some_and(|m| m.sub_assets == model.sub_assets)
+    {
+        return Ok(false);
+    }
+    *meta = updated;
+    Ok(true)
 }
 
 pub fn update_model_meta(
@@ -939,7 +960,10 @@ pub fn update_model_meta(
     imported: crate::import_gltf::ImportedGltf,
     hash: &str,
 ) -> Result<()> {
-    ensure(!imported.meshes.is_empty(), "model has no meshes")?;
+    ensure(
+        !imported.meshes.is_empty() || !imported.animation_names.is_empty(),
+        "model has no meshes or TRS animations",
+    )?;
     let model = meta
         .model
         .as_mut()
@@ -950,7 +974,10 @@ pub fn update_model_meta(
         .iter()
         .map(|s| (s.sub_name.as_str(), s))
         .collect();
-    for sub in &mut subs {
+    for sub in subs
+        .iter_mut()
+        .filter(|s| s.kind != ResourceKind::AnimationClip)
+    {
         if let Some(prev) = old
             .get(sub.sub_name.as_str())
             .filter(|p| p.kind == sub.kind)
@@ -959,6 +986,7 @@ pub fn update_model_meta(
             sub.extracted_to = prev.extracted_to;
         }
     }
+    animation::reconcile(meta.uid, model, &imported, &mut subs)?;
     model.sub_assets = subs;
     model.info = Some(imported.info);
     model.info_source_hash = Some(hash.to_owned());

@@ -535,6 +535,12 @@ pub struct SkinInfo {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AnimationInfo {
     pub name: String,
+    /// A generated display name such as anim_0 cannot identify the clip after a reorder.
+    #[serde(default)]
+    pub unnamed: bool,
+    /// Hash of the track paths and raw key data, independent of storage and source indices.
+    #[serde(default)]
+    pub track_hash: Option<String>,
     pub duration: f32,
     pub tracks: usize,
     pub keyframes: usize,
