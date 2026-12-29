@@ -7,6 +7,7 @@
 1. 将 T12 的真实安装事务与 T13 的发布交付合到同一生产版本切换。统一入口、树、数据文件、对象散列、平台缓存、编辑投影与动态替换。
 2. 删除已替代的索引与投影。逐处核查 LocalIndices、DecodedCell.instances、PreparedRecord、LocalTransform、MeshExtras 及写死旧版本的断言。源文档、迁移器和拒绝旧版本的测试保留各自职责。
 3. 从真实源文件完成打开、编辑、游离、保存、重开、Play、停止和发布读取。运行 T05、T11、T12 的用例并确认走正式路径。核对旧缓存无源错误、版本替换故障和预算事件。
+4. 核对 CLI 发布与包分析中直接消费旧解码结果的调用点，保持模型、依赖和启动流量统计可验证。核查编辑器资产操作中的分区、预览和 Play 辅助入口，移除已被正式路径取代的旧投影。源场景的编辑、保存和撤销继续可用。
 
 ## 写入边界
 
@@ -20,7 +21,10 @@
 - `engine/tools/resource-build`
 - `engine/tools/cli/project_server`
 - `engine/tools/cli/project_server.rs`
+- `engine/tools/cli/release.rs`
+- `engine/tools/cli/analyze.rs`
 - `engine/tools/map-examples.test.mjs`
+- `engine/editor/asset_ops.rs`
 - `engine/editor/service`
 - `engine/editor/project`
 - `engine/editor/web`
