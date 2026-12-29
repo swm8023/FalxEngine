@@ -88,6 +88,7 @@
         "engine/editor/viewport.rs",
         "engine/editor/web",
         "engine/tools/cli/project_server/map_cache",
+        "engine/tools/gameplay-ui.test.mjs",
         "examples/after-the-rain/gameplay",
         "examples/gameplay-ui-demo/gameplay"
       ],
@@ -95,7 +96,7 @@
         "B1 编辑、动画、换父、玩法与程序化创建都读写同一 Pose，保存、撤销、重开和 Play 隔离正确。",
         "C1 Pose 为 36 B，源键 falx.transform、旋转单位、默认缩放和真实变换保持一致。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib pose && cargo test --release --locked -p falx-editor --lib && cargo check --workspace --all-targets --release --locked"
+      "verify": "cargo test --release --locked -p falx-runtime --lib pose && cargo test --release --locked -p falx-editor --lib && cargo check --workspace --all-targets --release --locked && node --check engine/tools/gameplay-ui.test.mjs"
     },
     {
       "id": "T04",
@@ -458,7 +459,7 @@
         "H2 Edit、Play、Release、Web、Windows、Android 产物给出构建与实际读取证据，未执行的平台明确列出。",
         "B1、D2、E1、E2、F1 检查编辑保存、撤销、远处聚焦、分层切换、附件、选档和资源释放。"
       ],
-      "verify": "npm run editor:typecheck && cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-editor && cargo check --release --locked --target aarch64-linux-android -p falx-android && node --test engine/tools/map-examples.test.mjs && npm run test:browser && npm run test:android"
+      "verify": "npm run editor:typecheck && cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-editor && cargo check --release --locked --target aarch64-linux-android -p falx-android && node --test engine/tools/map-examples.test.mjs && npm run test:browser && node --test --test-name-pattern=\"ECS Monitor\" engine/tools/gameplay-ui.test.mjs && npm run test:android"
     },
     {
       "id": "T16",

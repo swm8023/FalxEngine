@@ -7,6 +7,7 @@
 1. 通过现有源文档和层级行为测试固定默认值、旋转顺序与换父表现。补充 pose 序列化往返、变更检测、动画采样和隔离测试。
 2. 把 scene/components/core.rs 的 Pose 注册为直接可写的持久组件，移除 scene.rs 的 LocalTransform 包装及安装投影。数学值转换不得引入第二份 World 状态。
 3. 逐项更新编辑、玩法、服务测试、已跟踪样例和城市构造代码，搜索残留。保留世界矩阵布局和层级存储供后续独立变更。
+4. 将 ECS Monitor 的搜索、弹出窗口、表和组件断言同步到 Pose。匹配具体组件名，防止其他同名后缀通过测试。
 
 ## 写入边界
 
@@ -24,6 +25,7 @@
 - `engine/editor/viewport.rs`
 - `engine/editor/web`
 - `engine/tools/cli/project_server/map_cache`
+- `engine/tools/gameplay-ui.test.mjs`
 - `examples/after-the-rain/gameplay`
 - `examples/gameplay-ui-demo/gameplay`
 
@@ -40,6 +42,7 @@
 cargo test --release --locked -p falx-runtime --lib pose
 cargo test --release --locked -p falx-editor --lib
 cargo check --workspace --all-targets --release --locked
+node --check engine/tools/gameplay-ui.test.mjs
 ```
 
 ## 交付

@@ -41,6 +41,7 @@ cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p fa
 cargo check --release --locked --target aarch64-linux-android -p falx-android
 node --test engine/tools/map-examples.test.mjs
 npm run test:browser
+node --test --test-name-pattern="ECS Monitor" engine/tools/gameplay-ui.test.mjs
 npm run test:android
 ```
 
