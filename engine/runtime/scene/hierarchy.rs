@@ -1,4 +1,4 @@
-use super::{Children, LocalTransform, Parent, WorldTransform};
+use super::{Children, Parent, Pose, WorldTransform};
 use crate::ecs::{DetectChanges, EcsWorld, EcsWorldExt, Entity, Tick, With, Without};
 use crate::foundation::math::Mat4;
 
@@ -35,7 +35,7 @@ pub(super) fn rebase(
         .map_or(pose, |p| p.model.inverse() * pose);
     let (scale, rot, pos) = local.to_scale_rotation_translation();
     let (x, y, z) = rot.to_euler(glam::EulerRot::XYZEx);
-    let value = crate::foundation::Transform {
+    let value = Pose {
         translation: pos.to_array(),
         rotation: [x, y, z],
         scale: scale.to_array(),
@@ -49,29 +49,24 @@ pub(super) fn rebase(
     } else {
         world.ecs.entity_mut(e).remove::<Parent>();
     }
-    world.ecs.entity_mut(e).insert(LocalTransform(value));
+    world.ecs.entity_mut(e).insert(value);
     Ok(())
 }
 
-type NeedsTransform = Or<(
-    Changed<LocalTransform>,
-    Changed<Parent>,
-    Without<WorldTransform>,
-)>;
+type NeedsTransform = Or<(Changed<Pose>, Changed<Parent>, Without<WorldTransform>)>;
 
 type ChangedLeaves<'w, 's> = Query<
     'w,
     's,
     (
         Entity,
-        &'static LocalTransform,
+        &'static Pose,
         Option<&'static Parent>,
         Option<&'static mut WorldTransform>,
     ),
     (Without<Children>, NeedsTransform),
 >;
-type ParentMatrices<'w, 's> =
-    Query<'w, 's, &'static WorldTransform, (With<Children>, With<LocalTransform>)>;
+type ParentMatrices<'w, 's> = Query<'w, 's, &'static WorldTransform, (With<Children>, With<Pose>)>;
 type Poses<'w, 's> = ParamSet<
     'w,
     's,
@@ -80,15 +75,15 @@ type Poses<'w, 's> = ParamSet<
             ChangedLeaves<'static, 'static>,
             ParentMatrices<'static, 'static>,
         ),
-        Query<'static, 'static, (&'static LocalTransform, Option<&'static mut WorldTransform>)>,
+        Query<'static, 'static, (&'static Pose, Option<&'static mut WorldTransform>)>,
     ),
 >;
 
 /// Collect dirty roots once and propagate each affected subtree exactly once.
 /// Missing matrices are inserted at the schedule barrier before streaming.
 pub(crate) fn propagate_dirty_transforms(
-    changes: Query<Entity, (With<LocalTransform>, NeedsTransform)>,
-    changed_branches: Query<Entity, (With<Children>, With<LocalTransform>, NeedsTransform)>,
+    changes: Query<Entity, (With<Pose>, NeedsTransform)>,
+    changed_branches: Query<Entity, (With<Children>, With<Pose>, NeedsTransform)>,
     mut detached: RemovedComponents<Parent>,
     (parents, children): (Query<&Parent>, Query<&Children>),
     mut poses: Poses,
@@ -173,13 +168,13 @@ fn parent_matrix(
 #[inline]
 fn update_matrix(
     entity: Entity,
-    local: &LocalTransform,
+    local: &Pose,
     current: Option<Mut<WorldTransform>>,
     parent: Mat4,
     commands: &mut Commands,
 ) -> Mat4 {
-    let model = if local.0.rotation == [0.; 3] && local.0.scale == [1.; 3] {
-        let translation = glam::Vec3::from_array(local.0.translation).extend(1.);
+    let model = if local.rotation == [0.; 3] && local.scale == [1.; 3] {
+        let translation = glam::Vec3::from_array(local.translation).extend(1.);
         Mat4::from_cols(
             parent.x_axis,
             parent.y_axis,
@@ -187,7 +182,7 @@ fn update_matrix(
             parent * translation,
         )
     } else {
-        parent * local.0.matrices().0
+        parent * local.matrices().0
     };
     // A translation leaves the normal matrix intact. Avoid dirtying the
     // component at all if a write to the local pose didn't change the result.
@@ -214,13 +209,13 @@ fn update_matrix(
     model
 }
 
-/// Propagates `LocalTransform` through `Parent`/`Children` hierarchies into `WorldTransform`.
-/// Only writes `WorldTransform` for entities whose own `LocalTransform` or an ancestor changed
+/// Propagates `Pose` through `Parent`/`Children` hierarchies into `WorldTransform`.
+/// Only writes `WorldTransform` for entities whose own `Pose` or an ancestor changed
 /// since `since_tick` (or that do not yet have a `WorldTransform`), preserving clean ECS change ticks.
 pub fn propagate_transforms(ecs: &mut EcsWorld, since_tick: Tick) {
     let this_run = ecs.read_change_tick();
     let roots: Vec<Entity> = ecs
-        .query_filtered::<Entity, (With<LocalTransform>, Without<Parent>)>()
+        .query_filtered::<Entity, (With<Pose>, Without<Parent>)>()
         .iter(ecs)
         .collect();
     for root in roots {
@@ -253,7 +248,7 @@ fn visit(
     let Ok(entity_ref) = ecs.get_entity(entity) else {
         return;
     };
-    let Some(local_ref) = entity_ref.get_ref::<LocalTransform>() else {
+    let Some(local_ref) = entity_ref.get_ref::<Pose>() else {
         return;
     };
     let local = *local_ref;
@@ -262,7 +257,7 @@ fn visit(
     let dirty = parent_dirty || local_changed || existing_world.is_none();
 
     let world_model = if dirty {
-        let (local_mat, _) = local.0.matrices();
+        let (local_mat, _) = local.matrices();
         let model = parent_model * local_mat;
         let normal_to_world = normal_matrix_from_model(model);
         let _ = ecs.try_insert_component(
@@ -304,30 +299,80 @@ fn normal_matrix_from_model(model: Mat4) -> Mat4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ecs::Schedule, foundation::math::Transform};
+    use crate::ecs::Schedule;
+
+    #[test]
+    fn pose_rebase_preserves_world_matrix_or_rejects_shear_before_relinking() {
+        use crate::{foundation::WorldId, scene::World};
+
+        let mut world = World::new(WorldId(1));
+        let parent = world
+            .ecs
+            .spawn(Pose {
+                translation: [3., 4., 5.],
+                rotation: [0.2, 0.3, -0.4],
+                scale: [2.; 3],
+            })
+            .id();
+        let other = world
+            .ecs
+            .spawn(Pose {
+                scale: [1., 2., 3.],
+                ..Default::default()
+            })
+            .id();
+        let original = Pose {
+            translation: [-5., 1., 9.],
+            rotation: [0., 0., 0.7],
+            scale: [1., 3., 2.],
+        };
+        let child = world.ecs.spawn(original).id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(propagate_dirty_transforms);
+        schedule.run(&mut world.ecs);
+        rebase(&mut world, child, Some(parent)).unwrap();
+        schedule.run(&mut world.ecs);
+        let local = *world.ecs.get::<Pose>(child).unwrap();
+        assert_ne!(local, original);
+        let model = world.ecs.get::<WorldTransform>(child).unwrap().model;
+        assert!(model.abs_diff_eq(original.matrices().0, 1e-5));
+
+        assert!(rebase(&mut world, child, Some(other)).is_err());
+        assert_eq!(world.ecs.get::<Parent>(child).unwrap().parent(), parent);
+        assert_eq!(world.ecs.get::<Pose>(child), Some(&local));
+        rebase(&mut world, child, None).unwrap();
+        assert!(world.ecs.get::<Parent>(child).is_none());
+        assert!(
+            world
+                .ecs
+                .get::<Pose>(child)
+                .unwrap()
+                .matrices()
+                .0
+                .abs_diff_eq(model, 1e-5)
+        );
+    }
 
     #[test]
     fn moving_leaves_use_current_parent_and_keep_unchanged_ticks() {
         let mut ecs = EcsWorld::new();
         let mut schedule = Schedule::default();
         schedule.add_systems(propagate_dirty_transforms);
-        let base = Transform {
+        let base = Pose {
             rotation: [0.5, 0.3, 0.1],
             scale: [3., 2., 1.],
             ..Default::default()
         };
-        let root = ecs.spawn(LocalTransform(base)).id();
-        let leaf = ecs
-            .spawn((Parent(root), LocalTransform(Transform::default())))
-            .id();
+        let root = ecs.spawn(base).id();
+        let leaf = ecs.spawn((Parent(root), Pose::default())).id();
         schedule.run(&mut ecs);
 
-        let offset = Transform {
+        let offset = Pose {
             translation: [5., 6., 7.],
             ..Default::default()
         };
-        ecs.get_mut::<LocalTransform>(leaf).unwrap().0 = offset;
-        let sibling = ecs.spawn((Parent(root), LocalTransform(offset))).id();
+        *ecs.get_mut::<Pose>(leaf).unwrap() = offset;
+        let sibling = ecs.spawn((Parent(root), offset)).id();
         schedule.run(&mut ecs);
         let expected = base.matrices().0 * offset.matrices().0;
         for e in [leaf, sibling] {
@@ -343,13 +388,13 @@ mod tests {
                 .last_changed()
         };
         let previous = tick(&ecs);
-        ecs.get_mut::<LocalTransform>(leaf).unwrap().0 = offset;
+        *ecs.get_mut::<Pose>(leaf).unwrap() = offset;
         schedule.run(&mut ecs);
         assert_eq!(tick(&ecs), previous);
 
         // An unchanged local pose must be recomposed when its parent disappears.
         ecs.entity_mut(leaf).remove::<Parent>();
-        ecs.get_mut::<LocalTransform>(root).unwrap().0 = Transform::default();
+        *ecs.get_mut::<Pose>(root).unwrap() = Pose::default();
         schedule.run(&mut ecs);
         for e in [leaf, sibling] {
             let wt = ecs.get::<WorldTransform>(e).unwrap();

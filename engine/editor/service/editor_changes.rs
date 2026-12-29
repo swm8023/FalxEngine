@@ -30,9 +30,9 @@ fn live_parent_model(
         current = parent.parent();
         let pose = w
             .ecs
-            .get::<LocalTransform>(current)
+            .get::<Pose>(current)
             .ok_or_else(|| Error("missing parent transform".into()))?;
-        model = pose.0.matrices().0 * model;
+        model = pose.matrices().0 * model;
     }
     Ok(model)
 }
@@ -507,15 +507,15 @@ impl EditorChanges {
             validate_camera(&camera)?;
             let pose = w
                 .ecs
-                .get::<LocalTransform>(entity)
+                .get::<Pose>(entity)
                 .ok_or_else(|| Error("missing camera transform".into()))?;
             let mut local = *pose;
-            local.0.translation = live_parent_model(w, entity)?
+            local.translation = live_parent_model(w, entity)?
                 .inverse()
                 .transform_point3(Vec3::from_array(camera.eye))
                 .to_array();
-            previous.insert(LocalTransform::KEY.into(), Some(encode(pose)?));
-            next.insert(LocalTransform::KEY.into(), Some(encode(&local)?));
+            previous.insert(Pose::KEY.into(), Some(encode(pose)?));
+            next.insert(Pose::KEY.into(), Some(encode(&local)?));
         }
         self.edit(
             app,
@@ -569,7 +569,7 @@ impl EditorChanges {
         &mut self,
         app: &mut Application,
         path: Vec<u32>,
-        value: Transform,
+        value: Pose,
         commit: bool,
     ) -> Result<()> {
         self.live(app)?;
@@ -580,25 +580,22 @@ impl EditorChanges {
             .ok_or_else(|| Error("missing transform target".into()))?;
         let old = w
             .ecs
-            .get::<LocalTransform>(e)
+            .get::<Pose>(e)
             .ok_or_else(|| Error("missing transform".into()))?;
-        if old.0 == value {
+        if *old == value {
             if commit {
                 self.commit_gesture();
             }
             return Ok(());
         }
         use falx_runtime::fileloader::ecs_asset::{decode, encode};
-        let mut before = BTreeMap::from([(LocalTransform::KEY.into(), Some(encode(old)?))]);
-        let mut after = BTreeMap::from([(
-            LocalTransform::KEY.into(),
-            Some(encode(&LocalTransform(value))?),
-        )]);
+        let mut before = BTreeMap::from([(Pose::KEY.into(), Some(encode(old)?))]);
+        let mut after = BTreeMap::from([(Pose::KEY.into(), Some(encode(&value)?))]);
         if w.ecs.get::<falx_runtime::scene::Camera>(e).is_some()
             && let Some(data) = (registry().get(CameraToml::KEY)?.read)(&w.ecs, e)?
         {
             let mut camera = decode::<CameraToml>(&data)?;
-            move_camera(&mut camera, live_parent_model(w, e)?, old.0, value)?;
+            move_camera(&mut camera, live_parent_model(w, e)?, *old, value)?;
             before.insert(CameraToml::KEY.into(), Some(data));
             after.insert(CameraToml::KEY.into(), Some(encode(&camera)?));
         }
@@ -894,8 +891,8 @@ impl WorldCommand for ApplyPatch {
                         definition.validate_renderer("edit", id, &spec)?;
                         mesh = Some(spec);
                     }
-                    if key == LocalTransform::KEY {
-                        ensure(decode::<LocalTransform>(v)?.0.valid(), "invalid transform")?;
+                    if key == Pose::KEY {
+                        ensure(decode::<Pose>(v)?.valid(), "invalid transform")?;
                     }
                     if key == Hierarchy::KEY {
                         let h = decode::<Hierarchy>(v)?;
@@ -919,7 +916,7 @@ impl WorldCommand for ApplyPatch {
                     }
                 } else {
                     ensure(
-                        ![Hierarchy::KEY, LocalTransform::KEY, Name::KEY].contains(&key.as_str()),
+                        ![Hierarchy::KEY, Pose::KEY, Name::KEY].contains(&key.as_str()),
                         "required component",
                     )?;
                 }
@@ -1122,7 +1119,7 @@ impl EditorChanges {
                 Ok(())
             });
         }
-        let local = w.ecs.get::<LocalTransform>(e).ok_or_else(missing)?;
+        let local = w.ecs.get::<Pose>(e).ok_or_else(missing)?;
         let mut dest = path[..path.len() - 1].to_vec();
         dest.extend(parent);
         let new_parent = if dest.is_empty() {
@@ -1133,8 +1130,8 @@ impl EditorChanges {
         let model = |mut cursor| -> Result<Mat4> {
             let mut m = Mat4::IDENTITY;
             while let Some(a) = cursor {
-                let pose = w.ecs.get::<LocalTransform>(a).ok_or_else(missing)?;
-                m = pose.0.matrices().0 * m;
+                let pose = w.ecs.get::<Pose>(a).ok_or_else(missing)?;
+                m = pose.matrices().0 * m;
                 cursor = w.ecs.get::<Parent>(a).map(|p| p.parent());
             }
             Ok(m)
@@ -1148,7 +1145,7 @@ impl EditorChanges {
         } else {
             (0., (-r.y_axis.x).atan2(r.y_axis.y))
         };
-        let pose = Transform {
+        let pose = Pose {
             translation: t.to_array(),
             rotation: [x, y, z],
             scale: scale.to_array(),
@@ -1157,15 +1154,15 @@ impl EditorChanges {
             pose.valid() && pose.matrices().0.abs_diff_eq(m, 0.0005),
             "cannot preserve world pose",
         )?;
-        let fields = |h: &Hierarchy, local: &LocalTransform| -> Result<_> {
+        let fields = |h: &Hierarchy, local: &Pose| -> Result<_> {
             use falx_runtime::fileloader::ecs_asset::encode;
             Ok(Some(BTreeMap::from([
                 (Hierarchy::KEY.into(), Some(encode(h)?)),
-                (LocalTransform::KEY.into(), Some(encode(local)?)),
+                (Pose::KEY.into(), Some(encode(local)?)),
             ])))
         };
         let before = fields(h, local)?;
-        let after = fields(&Hierarchy { parent, order }, &LocalTransform(pose))?;
+        let after = fields(&Hierarchy { parent, order }, &pose)?;
         self.edit(
             app,
             Patch {
@@ -1295,10 +1292,10 @@ mod tests {
                     parent: None,
                     order: 1,
                 },
-                LocalTransform(Transform {
+                Pose {
                     translation: [10., 0., 0.],
                     ..Default::default()
-                }),
+                },
             ))
             .id();
         w.source_id_to_entity.insert(1, e);
@@ -1317,7 +1314,7 @@ mod tests {
             tx.transform(
                 &mut app,
                 vec![1],
-                Transform {
+                Pose {
                     translation: [10. + n as f32, 0., 0.],
                     ..Default::default()
                 },
@@ -1334,7 +1331,12 @@ mod tests {
             parent: None,
             order: 2,
         });
-        row.put(LocalTransform(Transform::default()));
+        let original = Pose {
+            rotation: [0.3, -0.4, 0.6],
+            scale: [1., 3., 2.],
+            ..Default::default()
+        };
+        row.put(original);
         row.put(Visibility(true));
         tx.row(&mut app, vec![2], row.clone(), true).unwrap();
         tx.reparent(&mut app, vec![2], Some(1), 1).unwrap();
@@ -1343,18 +1345,18 @@ mod tests {
             app.worlds[&id].ecs.get::<Parent>(child).unwrap().parent(),
             e
         );
-        assert_eq!(
-            app.worlds[&id]
-                .ecs
-                .get::<LocalTransform>(child)
-                .unwrap()
-                .0
-                .translation,
-            [-10., 0., 0.]
-        );
+        let ecs = &app.worlds[&id].ecs;
+        let local = *ecs.get::<Pose>(child).unwrap();
+        assert_eq!(local.translation, [-10., 0., 0.]);
+        let world_pose = ecs.get::<Pose>(e).unwrap().matrices().0 * local.matrices().0;
+        assert!(world_pose.abs_diff_eq(original.matrices().0, 1e-5));
         assert!(tx.reparent(&mut app, vec![1], Some(2), 0).is_err());
         tx.undo(&mut app).unwrap();
         assert!(app.worlds[&id].ecs.get::<Parent>(child).is_none());
+        assert_eq!(app.worlds[&id].ecs.get::<Pose>(child), Some(&original));
+        tx.redo(&mut app).unwrap();
+        assert_eq!(app.worlds[&id].ecs.get::<Pose>(child), Some(&local));
+        tx.undo(&mut app).unwrap();
         tx.row(&mut app, vec![2], row, false).unwrap();
         assert!(!tx.dirty());
         assert!(!app.worlds[&id].source_id_to_entity.contains_key(&2));

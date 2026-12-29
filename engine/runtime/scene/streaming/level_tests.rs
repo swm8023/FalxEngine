@@ -349,7 +349,7 @@ fn v7_level_from_mount_keeps_local_tables_and_placement() {
 #[test]
 fn residence_moves_before_parent_exit_and_tracks_real_commits() {
     use super::edit_residency::*;
-    use crate::scene::{LocalTransform, Parent};
+    use crate::scene::Parent;
     use ResidenceAction::*;
     let (mut world, store, _) = fixture(AssetLoadMode::Auto);
     let manifest = WorldManifest {
@@ -404,12 +404,7 @@ fn residence_moves_before_parent_exit_and_tracks_real_commits() {
     let e = world.resolve_instance_path(&[1, 10]).unwrap();
     let child = world.resolve_file_entity(e, 11).unwrap();
     let selected = world.entity_handle(e).unwrap();
-    world
-        .ecs
-        .get_mut::<LocalTransform>(e)
-        .unwrap()
-        .0
-        .translation[0] = 503.;
+    world.ecs.get_mut::<Pose>(e).unwrap().translation[0] = 503.;
     camera(world, 5000.);
     assert!(app.dispatch(cmd(1, Detach)));
     run(&mut app);
@@ -887,10 +882,7 @@ fn play_waits_for_temporary_partition_even_if_source_is_in_store() {
 #[test]
 fn authored_domain_inherits_layers_and_independent_sources_work_without_camera() {
     use crate::fileloader::world_format::{DataLayerDef, WorldPartitionSettings};
-    use crate::scene::{
-        LocalTransform,
-        components::{CellBox, CellBoxMode},
-    };
+    use crate::scene::components::{CellBox, CellBoxMode};
     let store = AssetStore::default();
     let mut lifecycle = AssetLifecycleManager::default();
     let mut root = entity(1, 0, 0.);
@@ -963,17 +955,14 @@ fn authored_domain_inherits_layers_and_independent_sources_work_without_camera()
     assert_eq!(lifecycle.stats().active_leases, 0);
     world.ecs.spawn((
         StreamingSource::default(),
-        LocalTransform(crate::foundation::Transform {
+        Pose {
             translation: [1_000., 0., 0.],
             ..Default::default()
-        }),
+        },
     ));
     let player = world
         .ecs
-        .spawn((
-            StreamingSource::default(),
-            LocalTransform(Default::default()),
-        ))
+        .spawn((StreamingSource::default(), Pose::default()))
         .id();
     step_world_streaming(&mut world, &store, &mut lifecycle);
     assert!(demand::active(&world.ecs, anchor));
@@ -990,12 +979,7 @@ fn authored_domain_inherits_layers_and_independent_sources_work_without_camera()
         Some("network")
     );
     assert!(world.retry_level(anchor, &mut lifecycle));
-    world
-        .ecs
-        .get_mut::<LocalTransform>(player)
-        .unwrap()
-        .0
-        .translation = [121., 0., 0.];
+    world.ecs.get_mut::<Pose>(player).unwrap().translation = [121., 0., 0.];
     step_world_streaming(&mut world, &store, &mut lifecycle);
     assert_eq!(world.source_id_to_entity.len(), 2);
     assert_eq!(lifecycle.stats().active_leases, 0);
@@ -1618,21 +1602,13 @@ fn prepared_cells_preserve_reflected_components_and_reject_partial_installs() {
         order: 0,
     });
     let spawned = world.mount_cell(&file, &store, TargetId(1)).unwrap();
-    use crate::scene::{
-        Camera, Environment, Light, LocalTransform, Name, TransformAnimator, Visibility,
-    };
+    use crate::scene::{Camera, Environment, Light, Name, TransformAnimator, Visibility};
     let ecs = &world.ecs;
     let [root, child] = spawned[..] else {
         panic!("missing Cell entities")
     };
-    assert_eq!(
-        ecs.get::<LocalTransform>(root).unwrap().0.translation[0],
-        19.
-    );
-    assert_eq!(
-        ecs.get::<LocalTransform>(child).unwrap().0.translation[0],
-        2.
-    );
+    assert_eq!(ecs.get::<Pose>(root).unwrap().translation[0], 19.);
+    assert_eq!(ecs.get::<Pose>(child).unwrap().translation[0], 2.);
     assert_eq!(ecs.get::<Name>(child).unwrap().0, "object3");
     assert!(ecs.get::<Visibility>(child).unwrap().0);
     for (entity, is_main) in [(root, false), (child, true)] {

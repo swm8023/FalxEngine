@@ -350,9 +350,9 @@ mod tests {
     use falx_runtime::{
         ecs::{EcsWorldExt, Tick},
         fileloader::uid::AssetUid,
-        foundation::{CameraPose, Transform, WorldId},
+        foundation::{CameraPose, WorldId},
         scene::{
-            LocalTransform, assets::fallback_cube_mesh, hierarchy::propagate_transforms,
+            Pose, assets::fallback_cube_mesh, hierarchy::propagate_transforms,
             streaming::lod_cut::MeshBinding,
         },
     };
@@ -361,11 +361,11 @@ mod tests {
         let key = AssetUid::deterministic("test", &id.to_string());
         let entity = world
             .ecs
-            .spawn((LocalTransform(Transform {
+            .spawn(Pose {
                 translation: [0., 0., z],
                 scale: [2., 1., 1.],
                 ..Default::default()
-            }),))
+            })
             .id();
         assets.upsert_mesh(key, mesh.into());
         MeshRenderer::install_geometry(
@@ -446,10 +446,10 @@ mod tests {
         object(&mut world, &assets, 1, 1., fallback_cube_mesh());
         let parent = world
             .ecs
-            .spawn(LocalTransform(Transform {
+            .spawn(Pose {
                 translation: [2., 0., 0.],
                 ..Default::default()
-            }))
+            })
             .id();
         world
             .set_parent(world.source_id_to_entity[&1], parent)
@@ -496,10 +496,7 @@ mod tests {
         let mut world = World::new(WorldId(1));
         let assets = AssetStore::default();
         let pending_uid = AssetUid::deterministic("test", "pending_mesh");
-        let entity = world
-            .ecs
-            .spawn((LocalTransform(Transform::default()),))
-            .id();
+        let entity = world.ecs.spawn(Pose::default()).id();
         MeshRenderer::install_geometry(
             &mut world.ecs,
             entity,

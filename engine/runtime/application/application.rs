@@ -13,7 +13,7 @@ use crate::render::{
 use crate::residency::{
     AssetBudgetConfig, AssetLifecycleManager, GpuResidencyEvent, LifecycleAction,
 };
-use crate::scene::{AssetStore, Camera, LocalTransform, StreamingStepOutput, World};
+use crate::scene::{AssetStore, Camera, Pose, StreamingStepOutput, World};
 use crate::ui::{UiPass, ensure_ui_resources};
 use crate::window::{WindowCommand, WindowState};
 mod commands;
@@ -277,21 +277,11 @@ impl Application {
     }
 
     /// Keep ECS identity and animation state during interactive transforms.
-    pub fn update_transform(
-        &mut self,
-        id: WorldId,
-        source: u32,
-        transform: Transform,
-    ) -> Result<()> {
+    pub fn update_transform(&mut self, id: WorldId, source: u32, transform: Pose) -> Result<()> {
         self.dispatch(ViewCommand::Transform(id, source, transform))
     }
 
-    fn apply_update_transform(
-        &mut self,
-        id: WorldId,
-        source: u32,
-        transform: Transform,
-    ) -> Result<()> {
+    fn apply_update_transform(&mut self, id: WorldId, source: u32, transform: Pose) -> Result<()> {
         ensure(transform.valid(), "invalid transform")?;
         let world = self
             .worlds
@@ -301,9 +291,7 @@ impl Application {
             .source_id_to_entity
             .get(&source)
             .ok_or_else(|| Error(format!("entity {source} not found")))?;
-        world
-            .ecs
-            .try_insert_component(entity, LocalTransform(transform))
+        world.ecs.try_insert_component(entity, transform)
     }
 
     /// Convert host monotonic seconds to a simulation step. Treat suspended
@@ -726,8 +714,7 @@ mod tests {
         cooked::{MeshRendererData, RenderBundle, ResolvedMaterialV2},
         uid::{AssetUid, builtin_uids},
     };
-    use crate::foundation::Transform;
-    use crate::scene::{LocalTransform, Visibility};
+    use crate::scene::Visibility;
     use std::sync::Arc;
 
     #[test]
@@ -741,7 +728,7 @@ mod tests {
                 .get_mut(&id)
                 .unwrap()
                 .ecs
-                .spawn(LocalTransform(Transform::default()))
+                .spawn(Pose::default())
                 .id()
         };
         let old = spawn(&mut app);
@@ -865,7 +852,7 @@ mod tests {
                     id: 1,
                     parent: None,
                     name: "Cube".into(),
-                    transform: Transform::default(),
+                    transform: Pose::default(),
                     visible: true,
                     mesh_renderer: Some(MeshRendererData {
                         material_overrides: vec![crate::fileloader::cooked::MaterialOverride {
@@ -922,9 +909,9 @@ mod tests {
         );
         app.render(d2).unwrap();
 
-        // Frame 3: mutate ONLY LocalTransform -> ONLY Transform bucket fires, RenderState empty!
+        // Frame 3: mutate ONLY Pose -> ONLY Transform bucket fires, RenderState empty!
         let cube_entity = app.worlds[&WorldId(1)].source_id_to_entity[&1];
-        let moved = Transform {
+        let moved = Pose {
             translation: [3.0, 0., 0.],
             ..Default::default()
         };
@@ -959,7 +946,7 @@ mod tests {
             .project(ecs.resource::<crate::scene::MeshDescriptors>(), None)
             .unwrap();
         let next_slot = ecs.despawn_no_free(cube_entity).unwrap();
-        let replacement = ecs.spawn_at(next_slot, LocalTransform(moved)).unwrap().id();
+        let replacement = ecs.spawn_at(next_slot, moved).unwrap().id();
         crate::scene::MeshRenderer::install_geometry(ecs, replacement, mesh).unwrap();
         assert_eq!(replacement.index(), cube_entity.index());
         assert_ne!(replacement, cube_entity);

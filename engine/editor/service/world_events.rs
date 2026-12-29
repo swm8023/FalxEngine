@@ -35,7 +35,7 @@ fn project(w: &World, e: Entity) -> Option<HierarchyRow> {
     }
     let name = w.ecs.get::<Name>(e);
     let id = w.ecs.get::<PersistentId>(e);
-    if name.is_none() && id.is_none() && w.ecs.get::<LocalTransform>(e).is_none() {
+    if name.is_none() && id.is_none() && w.ecs.get::<Pose>(e).is_none() {
         return None;
     }
     Some(HierarchyRow {
@@ -83,13 +83,13 @@ type Structural = (
     Visibility,
     falx_runtime::scene::Level,
 );
-fn created(ev: On<Add<LocalTransform>>, mut feed: ResMut<Feed>) {
+fn created(ev: On<Add<Pose>>, mut feed: ResMut<Feed>) {
     feed.changed.insert(ev.entity);
 }
 fn inserted(ev: On<Insert<Structural>>, mut feed: ResMut<Feed>) {
     feed.changed.insert(ev.entity);
 }
-fn removed(ev: On<Remove<(Structural, LocalTransform)>>, mut feed: ResMut<Feed>) {
+fn removed(ev: On<Remove<(Structural, Pose)>>, mut feed: ResMut<Feed>) {
     feed.changed.insert(ev.entity);
 }
 
@@ -168,7 +168,9 @@ impl WorldCommand for PollHierarchy {
         feed.cursor = Some(cursor.clone());
         if snapshot {
             changed.clear();
-            let mut q=w.ecs.query_filtered::<Entity,Or<(With<Name>,With<PersistentId>,With<LocalTransform>)>>();
+            let mut q = w
+                .ecs
+                .query_filtered::<Entity, Or<(With<Name>, With<PersistentId>, With<Pose>)>>();
             changed.extend(q.iter(&w.ecs));
         }
         let mut page = HierarchyPage {
@@ -291,7 +293,7 @@ pub fn selected(w: &World, cursor: &Cursor, entity: &str) -> Result<Value> {
         "row":row,
         "source_map":owner,
         "components":components,
-        "transform":w.ecs.get::<LocalTransform>(e).map(|v|v.0),
+        "transform":w.ecs.get::<Pose>(e),
         "visible":w.ecs.get::<Visibility>(e).map(|v|v.0),
         "mesh_renderer":renderer_view(w,e)?
     }))

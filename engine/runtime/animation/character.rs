@@ -10,10 +10,10 @@ use crate::{
         ecs_asset::FalxComponent,
         uid::{AssetUid, ResourceKind},
     },
-    foundation::{Error, Result, Transform},
+    foundation::{Error, Result},
     render::skinning::SkinPose,
     scene::{
-        AssetStore, LocalTransform, Name, Parent, Visibility,
+        AssetStore, Name, Parent, Pose, Visibility,
         streaming::{demand::Activity, lod_cut::MeshBinding},
     },
 };
@@ -358,7 +358,7 @@ pub(crate) fn step_characters(
         Entity,
         &CharacterAnimator,
         &mut RuntimeAnimator,
-        Option<&mut LocalTransform>,
+        Option<&mut Pose>,
         Option<&Visibility>,
         Option<&FootPlacement>,
     )>,
@@ -402,7 +402,7 @@ pub(crate) fn step_characters(
                 && let Some(root) = root.as_mut()
                 && intent != Motion::default()
             {
-                let start = root.0;
+                let start = **root;
                 let mut next = start;
                 physics
                     .0
@@ -412,7 +412,7 @@ pub(crate) fn step_characters(
                     next = start;
                 }
                 if start != next {
-                    root.0 = next;
+                    **root = next;
                 }
                 let [x, y, z] = start.rotation;
                 let orientation = glam::Quat::from_euler(EulerRot::XYZEx, x, y, z);
@@ -425,7 +425,7 @@ pub(crate) fn step_characters(
                     yaw: rotated.to_euler(EulerRot::YXZ).0,
                 };
             }
-            let model = root.as_ref().map_or(Mat4::IDENTITY, |r| r.0.matrices().0);
+            let model = root.as_ref().map_or(Mat4::IDENTITY, |r| r.matrices().0);
             let needs_socket = actor.player.events.iter().any(|ev| {
                 actor.player.program().source.clips[ev.clip].events[ev.notify]
                     .socket
@@ -530,7 +530,7 @@ pub(crate) fn step_characters(
 pub(crate) fn attach_sockets(
     frame: Res<CharacterFrame>,
     actors: Query<&RuntimeAnimator>,
-    mut parts: Query<(&Parent, &SocketBinding, &mut LocalTransform)>,
+    mut parts: Query<(&Parent, &SocketBinding, &mut Pose)>,
 ) {
     if !frame.playing {
         return;
@@ -544,13 +544,13 @@ pub(crate) fn attach_sockets(
         };
         let (scale, q, translation) = m.to_scale_rotation_translation();
         let (x, y, z) = q.to_euler(EulerRot::XYZEx);
-        let next = Transform {
+        let next = Pose {
             translation: translation.into(),
             rotation: [x, y, z],
             scale: scale.into(),
         };
-        if next.valid() && root.0 != next {
-            root.0 = next;
+        if next.valid() && *root != next {
+            *root = next;
         }
     }
 }

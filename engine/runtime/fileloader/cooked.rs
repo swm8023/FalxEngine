@@ -14,7 +14,7 @@ pub use super::world_format::{
     WorldPartitionSettings, world_manifest_uid_for_scene,
 };
 use crate::foundation::{
-    CameraPose, Error, Result, Transform,
+    CameraPose, Error, Result,
     binary::{Reader, Writer},
     ensure,
 };
@@ -1455,7 +1455,7 @@ pub use crate::scene::components::{
     MeshRendererSpec as MeshRendererData,
 };
 use crate::scene::{
-    LocalTransform, Name, Visibility,
+    Name, Pose, Visibility,
     components::{CameraSpec, Hierarchy, HierarchyOrder, LodSpec, registry},
 };
 impl Default for LightData {
@@ -1551,7 +1551,7 @@ pub struct RenderBundle {
     pub id: u32,
     pub parent: Option<u32>,
     pub name: String,
-    pub transform: Transform,
+    pub transform: Pose,
     pub visible: bool,
     pub mesh_renderer: Option<MeshRendererData>,
     pub light: Option<LightData>,
@@ -1570,7 +1570,7 @@ impl RenderBundle {
             id: e.id,
             name: e.require::<Name>()?.0,
             parent,
-            transform: e.require::<LocalTransform>()?.0,
+            transform: e.require::<Pose>()?,
             visible: e.read::<Visibility>()?.is_none_or(|v| v.0),
             mesh_renderer: e.read()?,
             light: e.read()?,
@@ -1596,7 +1596,7 @@ impl RenderBundle {
             parent: self.parent,
             order,
         });
-        r.put(LocalTransform(self.transform));
+        r.put(self.transform);
         r.put(Visibility(self.visible));
         if let Some(v) = self.light {
             r.put(v);
@@ -1684,7 +1684,7 @@ impl PreparedRecord {
             key,
             Name::KEY
                 | Hierarchy::KEY
-                | LocalTransform::KEY
+                | Pose::KEY
                 | Visibility::KEY
                 | MeshRendererData::KEY
                 | LodSpec::KEY
@@ -2242,7 +2242,7 @@ mod tests {
                     id: 1,
                     parent: None,
                     name: "Rig".into(),
-                    transform: Transform::default(),
+                    transform: Pose::default(),
                     visible: true,
                     mesh_renderer: None,
                     light: Some(LightData::default()),
@@ -2710,7 +2710,7 @@ mod tests {
                     id: 1,
                     parent: None,
                     name: "Root".into(),
-                    transform: Transform::default(),
+                    transform: Pose::default(),
                     visible: true,
                     mesh_renderer: None,
                     light: Some(LightData::default()),
@@ -2731,7 +2731,7 @@ mod tests {
                     id: 2,
                     parent: Some(1),
                     name: "Hero".into(),
-                    transform: Transform {
+                    transform: Pose {
                         translation: [0.0, 1.0, 0.0],
                         ..Default::default()
                     },

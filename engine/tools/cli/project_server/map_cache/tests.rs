@@ -382,8 +382,8 @@ fn network_pair(server: &Arc<ProjectServer>, receipt: &serde_json::Value, manife
 use falx_editor::service::editor_changes::EditorChanges;
 use falx_runtime::{
     application::Application,
-    foundation::{Transform, WorldId},
-    scene::{LocalTransform, World, streaming::edit_residency::ResidenceAction},
+    foundation::WorldId,
+    scene::{World, streaming::edit_residency::ResidenceAction},
 };
 
 #[test]
@@ -422,7 +422,7 @@ fn editor_drag_reopen_conflict_and_publish_retry() {
     // The edit World has only one transform, no copy of the Mesh or distant row.
     let e = world
         .ecs
-        .spawn(original.entities[0].require::<LocalTransform>().unwrap())
+        .spawn(original.entities[0].require::<Pose>().unwrap())
         .id();
     world.source_id_to_entity.insert(1, e);
     app.worlds.insert(id, world);
@@ -435,7 +435,7 @@ fn editor_drag_reopen_conflict_and_publish_retry() {
         patches: vec![],
     };
     let mut tx = EditorChanges::attach(&app, id, base, false).unwrap();
-    let pos = |x| Transform {
+    let pos = |x| Pose {
         translation: [x, 0., 0.],
         ..Default::default()
     };
@@ -488,10 +488,7 @@ fn editor_drag_reopen_conflict_and_publish_retry() {
     assert!(failed.build_error.is_some());
     assert!(tx.acknowledge(&mut app, &failed).is_err());
     assert!(tx.dirty() && drain(&mut app).is_empty());
-    assert_eq!(
-        read().entities[0].require::<LocalTransform>().unwrap().0,
-        pos(301.)
-    );
+    assert_eq!(read().entities[0].require::<Pose>().unwrap(), pos(301.));
     let head = head_path(map, CookPlatform::Pc, Purpose::Edit);
     assert_eq!(
         server.store.read_file(&head).unwrap(),
@@ -523,13 +520,10 @@ fn editor_drag_reopen_conflict_and_publish_retry() {
         reply.published.unwrap().version
     );
     let mut expected = original.entities.clone();
-    expected[0].put(LocalTransform(pos(401.)));
+    expected[0].put(pos(401.));
     assert_eq!(read().entities, expected);
     tx.undo(&mut app).unwrap();
-    assert_eq!(
-        app.worlds[&id].ecs.get::<LocalTransform>(e).unwrap().0,
-        pos(301.)
-    );
+    assert_eq!(*app.worlds[&id].ecs.get::<Pose>(e).unwrap(), pos(301.));
     tx.redo(&mut app).unwrap();
     assert!(!tx.dirty());
     fs::remove_dir_all(dir).unwrap();

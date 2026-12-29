@@ -10,7 +10,7 @@ use crate::foundation::TargetId;
 use crate::foundation::math::{Mat4, Vec3};
 use crate::platform::time::Instant;
 use crate::residency::{AssetLease, AssetLifecycleManager};
-use crate::scene::{AssetStore, Camera, LocalTransform, World, WorldTransform};
+use crate::scene::{AssetStore, Camera, Pose, World, WorldTransform};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
@@ -396,7 +396,7 @@ type SourceInputs = (
     Entity,
     &'static StreamingSource,
     Option<&'static WorldTransform>,
-    Option<&'static LocalTransform>,
+    Option<&'static Pose>,
     Option<&'static Camera>,
 );
 
@@ -445,7 +445,7 @@ fn query_streaming_sources(world: &mut World) -> SourceList {
         } else if let Some(w) = wt {
             w.model.w_axis.truncate().to_array()
         } else if let Some(l) = lt {
-            l.0.translation
+            l.translation
         } else {
             [0.0; 3]
         };

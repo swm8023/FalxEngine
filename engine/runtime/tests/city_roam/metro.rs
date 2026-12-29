@@ -8,7 +8,7 @@ use falx_runtime::{
     application::WorldCommand,
     ecs::{Added, Commands, Component, Entity, IntoScheduleConfigs, Query, Without},
     fileloader::{cooked::GroupDesc, ecs_asset::PersistentId},
-    scene::{LocalTransform, Lod, MeshRenderer},
+    scene::{Lod, MeshRenderer, Pose},
 };
 
 pub(crate) const MAP: u8 = 10;
@@ -94,9 +94,9 @@ fn add_lane(commands: &mut Commands, entity: Entity, id: &PersistentId) {
         .insert(TrafficLane { origin: x, step });
 }
 
-fn drive(mut cars: Query<(&TrafficLane, &mut LocalTransform)>) {
+fn drive(mut cars: Query<(&TrafficLane, &mut Pose)>) {
     for (lane, mut local) in &mut cars {
-        let pos = &mut local.0.translation[0];
+        let pos = &mut local.translation[0];
         *pos = lane.origin + (*pos - lane.origin + lane.step).rem_euclid(BLOCK_M);
     }
 }

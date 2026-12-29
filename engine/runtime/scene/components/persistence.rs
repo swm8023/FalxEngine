@@ -7,7 +7,7 @@ use crate::{
         cooked::CameraData,
         ecs_asset::{ComponentFields, encode},
     },
-    foundation::{CameraPose, PipelineId, TargetId, Transform},
+    foundation::{CameraPose, PipelineId, TargetId},
     residency::AssetLoadMode,
     scene::{AssetHandle, MeshDescriptors, MeshExtras},
 };
@@ -63,9 +63,6 @@ macro_rules! fields {
 
 fields!(DisplayName => Name, |v| Name(v.value), |c| Self{ value: c.0 });
 fields!(Visible => Visibility, |v| Visibility(v.value), |c| Self{ value: c.0 });
-fields!(Pose => LocalTransform, |v| LocalTransform(Transform {
-    translation: v.translation, rotation: v.rotation, scale: v.scale,
-}), |c| Self { translation:c.0.translation, rotation:c.0.rotation, scale:c.0.scale });
 fields!(LightSpec => Light, |v| Light(v), |c| c.0);
 fields!(LoadModeSpec => AssetLoadMode, |v| v.mode, |c| Self { mode:c });
 fields!(AnimatorSpec => TransformAnimator, |v| TransformAnimator {

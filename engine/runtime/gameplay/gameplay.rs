@@ -24,10 +24,9 @@ mod tests {
         UiTextDef, UiVal, UiWidgetDef,
     };
     use crate::fileloader::uid::AssetUid;
-    use crate::foundation::Result;
-    use crate::foundation::{Transform, WorldId};
+    use crate::foundation::{Result, WorldId};
     use crate::input::{InputEvent, KeyCode, MouseButton};
-    use crate::scene::{Camera, Light, LocalTransform, TransformAnimator, Visibility};
+    use crate::scene::{Camera, Light, Pose, TransformAnimator, Visibility};
     use crate::ui::UiEvent;
     use crate::ui::{
         UiCheckbox, UiDropdown, UiIdIndex, UiModal, UiProgressBar, UiRadioGroup, UiScrollPosition,
@@ -50,7 +49,7 @@ mod tests {
                     id: 1,
                     parent: None,
                     name: "Hero".into(),
-                    transform: Transform::default(),
+                    transform: Pose::default(),
                     visible: true,
                     mesh_renderer: None,
                     light: None,
@@ -63,7 +62,7 @@ mod tests {
                     id: 2,
                     parent: None,
                     name: "Sun".into(),
-                    transform: Transform::default(),
+                    transform: Pose::default(),
                     visible: true,
                     mesh_renderer: None,
                     light: Some(LightData {
@@ -434,10 +433,10 @@ mod tests {
                     .entity_mut(hero)
                     .insert((tags, props, Visibility(false)));
                 {
-                    let mut t = ctx.world.ecs.get_mut::<LocalTransform>(hero).unwrap();
-                    t.0.translation = [1.5, 2.5, 3.5];
-                    t.0.rotation = [0., 1., 0.];
-                    t.0.scale = [2.; 3];
+                    let mut t = ctx.world.ecs.get_mut::<Pose>(hero).unwrap();
+                    t.translation = [1.5, 2.5, 3.5];
+                    t.rotation = [0., 1., 0.];
+                    t.scale = [2.; 3];
                 }
                 ctx.world
                     .ecs
@@ -485,12 +484,7 @@ mod tests {
             fn on_update(&mut self, ctx: &mut GameplayContext<'_>, dt: f32) -> Result<()> {
                 let hero = ctx.find_entity("Hero").unwrap();
                 if ctx.input().is_key_down(KeyCode::D) && !ctx.input().keyboard_captured_by_ui {
-                    ctx.world
-                        .ecs
-                        .get_mut::<LocalTransform>(hero)
-                        .unwrap()
-                        .0
-                        .translation[0] += dt * 10.;
+                    ctx.world.ecs.get_mut::<Pose>(hero).unwrap().translation[0] += dt * 10.;
                 }
                 let count = ctx
                     .world
@@ -552,7 +546,7 @@ mod tests {
         let world = &app.worlds[&WorldId(1)];
         let hero = world.source_id_to_entity[&1];
         let sun = world.source_id_to_entity[&2];
-        let hero_tf = world.ecs.get::<LocalTransform>(hero).unwrap().0;
+        let hero_tf = world.ecs.get::<Pose>(hero).unwrap();
         assert!(
             (hero_tf.translation[0] - 2.5).abs() < 1e-4,
             "tf={hero_tf:?}"
@@ -687,17 +681,15 @@ mod tests {
         app.push_input_event(InputEvent::KeyDown { key: KeyCode::D });
         let before_x = app.worlds[&WorldId(1)]
             .ecs
-            .get::<LocalTransform>(hero)
+            .get::<Pose>(hero)
             .unwrap()
-            .0
             .translation[0];
         let paused_frame = app.frame(0.5).unwrap();
         assert_eq!(paused_frame.ui_passes.len(), 1);
         let after_x = app.worlds[&WorldId(1)]
             .ecs
-            .get::<LocalTransform>(hero)
+            .get::<Pose>(hero)
             .unwrap()
-            .0
             .translation[0];
         assert!((after_x - before_x).abs() < 1e-6);
 

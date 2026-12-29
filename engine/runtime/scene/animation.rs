@@ -1,5 +1,5 @@
 use super::streaming::demand::Activity;
-use super::{AssetStore, Children, LocalTransform, Name, TransformAnimator};
+use super::{AssetStore, Children, Name, Pose, TransformAnimator};
 use crate::application::SimulationTime;
 use crate::ecs::{Commands, Entity, Or, Query, Res, With, system::Local};
 use crate::fileloader::cooked::TrackProperty;
@@ -57,7 +57,7 @@ pub(crate) fn step_animations(
         crate::ecs::Without<crate::animation::CharacterAnimator>,
     >,
     hierarchy: Query<(Option<&Name>, Option<&Children>)>,
-    mut transforms: Query<&mut LocalTransform>,
+    mut transforms: Query<&mut Pose>,
     mut stack: Local<Vec<Entity>>,
 ) {
     let dt = time.0;
@@ -89,20 +89,20 @@ pub(crate) fn step_animations(
             match track.property {
                 TrackProperty::Translation => {
                     let v = glam::Vec4::from_array(track.sample(t)).truncate();
-                    next.0.translation = v.to_array();
+                    next.translation = v.to_array();
                 }
                 TrackProperty::RotationEuler => {
                     let v = glam::Vec4::from_array(track.sample(t)).truncate();
-                    next.0.rotation = v.to_array();
+                    next.rotation = v.to_array();
                 }
                 TrackProperty::RotationQuat => {
                     let q = Quat::from_array(track.sample(t));
                     let (rz, ry, rx) = q.to_euler(EulerRot::ZYX);
-                    next.0.rotation = [rx, ry, rz];
+                    next.rotation = [rx, ry, rz];
                 }
                 TrackProperty::Scale => {
                     let v = glam::Vec4::from_array(track.sample(t)).truncate();
-                    next.0.scale = v.to_array();
+                    next.scale = v.to_array();
                 }
             }
             if *local != next {

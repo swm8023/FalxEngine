@@ -7,7 +7,7 @@ use crate::{
         uid::{AssetUid, ResourceKind},
     },
     rig::{Binding, Node, Rig, Skin},
-    scene::{AssetStore, LocalTransform, Parent, Visibility},
+    scene::{AssetStore, Parent, Pose, Visibility},
 };
 use glam::{Mat4, Vec3};
 use serde_json::json;
@@ -294,16 +294,12 @@ fn blocked_motion_has_no_debt_and_events_survive_visual_budget() {
     let mut cfg = CharacterAnimator::new(GRAPH);
     cfg.root_motion = true;
     let actor = ecs
-        .spawn((
-            cfg.clone(),
-            LocalTransform(Default::default()),
-            Visibility(false),
-        ))
+        .spawn((cfg.clone(), Pose::default(), Visibility(false)))
         .id();
     let child = ecs
         .spawn((
             Parent(actor),
-            LocalTransform(Default::default()),
+            Pose::default(),
             SocketBinding {
                 socket: "muzzle".into(),
             },
@@ -321,10 +317,7 @@ fn blocked_motion_has_no_debt_and_events_survive_visual_budget() {
     );
     schedule.run(&mut ecs);
     assert_eq!(ecs.resource::<AnimationClock>().tick, 0);
-    assert_eq!(
-        ecs.get::<LocalTransform>(child).unwrap().0,
-        Default::default()
-    );
+    assert_eq!(*ecs.get::<Pose>(child).unwrap(), Default::default());
     let mut live = ecs.get_mut::<RuntimeAnimator>(actor).unwrap();
     assert!(live.events.is_empty());
     live.player.play("fire").unwrap();
@@ -336,18 +329,15 @@ fn blocked_motion_has_no_debt_and_events_survive_visual_budget() {
     })));
     schedule.run(&mut ecs);
     assert_eq!(ecs.resource::<AnimationClock>().tick, 3);
-    assert_eq!(
-        ecs.get::<LocalTransform>(actor).unwrap().0.translation[0],
-        0.025
-    );
+    assert_eq!(ecs.get::<Pose>(actor).unwrap().translation[0], 0.025);
     let a = ecs.get::<RuntimeAnimator>(actor).unwrap();
     assert_eq!(a.events.len(), 2);
     assert!(a.events[1].socket.is_some());
     assert_eq!(a.actual.translation[0], 0.);
-    assert!(ecs.get::<LocalTransform>(child).unwrap().0.translation[0] > 1.);
+    assert!(ecs.get::<Pose>(child).unwrap().translation[0] > 1.);
     ecs.insert_resource(CharacterPhysics::default());
     schedule.run(&mut ecs);
-    assert!((ecs.get::<LocalTransform>(actor).unwrap().0.translation[0] - 0.075).abs() < 1e-5);
+    assert!((ecs.get::<Pose>(actor).unwrap().translation[0] - 0.075).abs() < 1e-5);
     assert!(ecs.get::<RuntimeAnimator>(actor).unwrap().events.is_empty());
     // An incomplete replacement keeps the old graph and its clock alive.
     let mut replacement = source();
@@ -368,7 +358,7 @@ fn blocked_motion_has_no_debt_and_events_survive_visual_budget() {
         MOVE
     );
     ecs.despawn(actor);
-    let new_actor = ecs.spawn((cfg, LocalTransform(Default::default()))).id();
+    let new_actor = ecs.spawn((cfg, Pose::default())).id();
     schedule.run(&mut ecs);
     assert!(ecs.get::<RuntimeAnimator>(new_actor).is_none());
     let (_, clip) = store.get_animation_by_uid(MOVE).unwrap();

@@ -18,7 +18,7 @@ use falx_runtime::{
     gameplay::WORLD_PLAY,
     render::skinning::SkinPose,
     rig::Rig,
-    scene::{LocalTransform, Visibility, WorldTransform},
+    scene::{Pose, Visibility, WorldTransform},
 };
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -389,8 +389,8 @@ impl RigPreview {
             } else {
                 model *= global[i];
             }
-            if ecs.get::<LocalTransform>(e).is_some() {
-                ecs.try_remove_component::<LocalTransform>(e);
+            if ecs.get::<Pose>(e).is_some() {
+                ecs.try_remove_component::<Pose>(e);
             }
             if ecs
                 .get::<WorldTransform>(e)

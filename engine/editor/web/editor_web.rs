@@ -19,11 +19,11 @@ use falx_runtime::{
         },
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
-    foundation::{CameraPose, Error, Result, Transform, WorldId, ensure, math::Vec3},
+    foundation::{CameraPose, Error, Result, WorldId, ensure, math::Vec3},
     gameplay::{PlayConfig, PlayStatus, WORLD_PLAY},
     input::InputState,
     render::{LightingPath, PostProcessSettings},
-    scene::{MeshRenderer, WorldTransform},
+    scene::{MeshRenderer, Pose, WorldTransform},
 };
 use serde::Deserialize;
 use std::{
@@ -618,8 +618,8 @@ pub fn editor_duplicate_entity(id: u32) -> i32 {
                     let mut name = row.require::<falx_runtime::scene::Name>()?;
                     name.0.push_str(" (Copy)");
                     row.put(name);
-                    let mut pose = row.require::<falx_runtime::scene::LocalTransform>()?;
-                    pose.0.translation[0] += 0.5;
+                    let mut pose = row.require::<Pose>()?;
+                    pose.translation[0] += 0.5;
                     row.put(pose);
                 }
                 if let Some(mut camera) = row.read::<falx_build::project::CameraToml>()? {
@@ -664,7 +664,7 @@ pub fn editor_transform(
     sy: f32,
     sz: f32,
 ) -> i32 {
-    let transform = Transform {
+    let transform = Pose {
         translation: [x, y, z],
         rotation: [rx, ry, rz],
         scale: [sx, sy, sz],
@@ -687,7 +687,7 @@ pub fn editor_preview_transform(
     sy: f32,
     sz: f32,
 ) -> i32 {
-    let transform = Transform {
+    let transform = Pose {
         translation: [x, y, z],
         rotation: [rx, ry, rz],
         scale: [sx, sy, sz],
@@ -902,10 +902,10 @@ pub fn editor_commit_camera() -> i32 {
                 parent: None,
                 order,
             });
-            row.put(falx_runtime::scene::LocalTransform(Transform {
+            row.put(Pose {
                 translation: pose.eye,
                 ..Default::default()
-            }));
+            });
             row.put(CameraToml {
                 eye: pose.eye,
                 look_at: pose.look_at,
@@ -1894,7 +1894,7 @@ fn build_asset_preview_scene(
                 id: 1,
                 parent: None,
                 name: "KeyLight".into(),
-                transform: Transform {
+                transform: Pose {
                     translation: [0.0, 4.0, 0.0],
                     rotation: [-0.7, 0.6, 0.0],
                     scale: [1.0; 3],
@@ -1924,7 +1924,7 @@ fn build_asset_preview_scene(
                 id: 2,
                 parent: None,
                 name: "FillLight".into(),
-                transform: Transform {
+                transform: Pose {
                     translation: [-3.0, 1.5, -2.0],
                     rotation: [0.0; 3],
                     scale: [1.0; 3],
@@ -1954,7 +1954,7 @@ fn build_asset_preview_scene(
                 id: 3,
                 parent: None,
                 name: "PreviewEnv".into(),
-                transform: Transform::default(),
+                transform: Pose::default(),
                 visible: true,
                 mesh_renderer: None,
                 light: None,
@@ -1967,7 +1967,7 @@ fn build_asset_preview_scene(
                 id: 4,
                 parent: None,
                 name: "PreviewCamera".into(),
-                transform: Transform::default(),
+                transform: Pose::default(),
                 visible: true,
                 mesh_renderer: None,
                 light: None,
@@ -1990,7 +1990,7 @@ fn build_asset_preview_scene(
                 id: PREVIEW_SUBJECT,
                 parent: None,
                 name: "PreviewSubject".into(),
-                transform: Transform::default(),
+                transform: Pose::default(),
                 visible: true,
                 mesh_renderer: Some(MeshRendererData {
                     receive_shadow: false,
@@ -2210,8 +2210,8 @@ impl Maps {
         })?;
         row.put(falx_runtime::scene::components::Hierarchy { parent, order });
         if let Some(translation) = position {
-            let mut pose = row.require::<falx_runtime::scene::LocalTransform>()?;
-            pose.0.translation = translation;
+            let mut pose = row.require::<Pose>()?;
+            pose.translation = translation;
             row.put(pose);
         }
         tx.row(app, vec![id], row, true)?;
@@ -2399,7 +2399,7 @@ enum MapOperation {
     },
     Transform {
         path: Vec<u32>,
-        value: Transform,
+        value: Pose,
         commit: bool,
     },
     Row {

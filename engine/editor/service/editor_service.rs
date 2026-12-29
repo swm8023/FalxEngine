@@ -23,14 +23,14 @@ use falx_runtime::{
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
-        CameraPose, Error, Result, Transform,
+        CameraPose, Error, Result,
         binary::{hex_encode, sha256},
         ensure,
         math::{Mat4, Vec3},
     },
     render::{LightingPath, PostProcessSettings},
     scene::{
-        LocalTransform, Name, TransformAnimator, Visibility,
+        Name, Pose, TransformAnimator, Visibility,
         components::{Behaviors, CellBox, CellBoxMode, Hierarchy, registry},
     },
 };
@@ -126,7 +126,7 @@ fn inspector_snapshot(project: &DirectoryProject, scene: &SceneToml) -> Result<V
             entry.insert(model);
         }
         let h = r.require::<Hierarchy>()?;
-        let pose = r.require::<LocalTransform>()?.0;
+        let pose = r.require::<Pose>()?;
         let mut v = json!({"id":r.id,"parent":h.parent,"order":h.order,"name":r.require::<Name>()?.0,
             "position":pose.translation,"rotation":pose.rotation,"scale":pose.scale,"visible":r.read::<Visibility>()?.is_none_or(|v|v.0),"components":r.components});
         for (key, data) in &r.components {
@@ -167,26 +167,21 @@ fn parent_model(entities: &[Record], mut parent: Option<u32>) -> Result<Mat4> {
             .iter()
             .find(|e| e.id == id)
             .ok_or_else(|| Error("missing camera parent".into()))?;
-        let local = e.require::<LocalTransform>()?.0;
+        let local = e.require::<Pose>()?;
         model = local.matrices().0 * model;
         parent = parent_id(e);
     }
     Ok(model)
 }
 
-fn move_camera(
-    camera: &mut CameraToml,
-    parent: Mat4,
-    pose: Transform,
-    transform: Transform,
-) -> Result<()> {
+fn move_camera(camera: &mut CameraToml, parent: Mat4, pose: Pose, transform: Pose) -> Result<()> {
     let delta = Vec3::from_array(transform.translation) - Vec3::from_array(pose.translation);
     let eye = Vec3::from_array(camera.eye);
     let mut direction = Vec3::from_array(camera.look_at) - eye;
     if pose.rotation != transform.rotation {
         let basis = |rotation| {
             parent
-                * Transform {
+                * Pose {
                     rotation,
                     ..Default::default()
                 }
@@ -1386,8 +1381,8 @@ impl Editor {
                     let mut name = cloned.require::<Name>()?;
                     name.0.push_str(" (Copy)");
                     cloned.put(name);
-                    let mut pose = cloned.require::<LocalTransform>()?;
-                    pose.0.translation[0] += 0.5;
+                    let mut pose = cloned.require::<Pose>()?;
+                    pose.translation[0] += 0.5;
                     cloned.put(pose);
                 }
                 if let Some(mut camera) = cloned.read::<CameraToml>()? {
@@ -1478,7 +1473,7 @@ impl Editor {
         })
     }
 
-    pub fn set_transform(&mut self, id: u32, transform: Transform) -> Result<()> {
+    pub fn set_transform(&mut self, id: u32, transform: Pose) -> Result<()> {
         self.transaction_active_scene(|_, scene| {
             ensure(transform.valid(), "invalid transform")?;
             let index = scene
@@ -1487,13 +1482,13 @@ impl Editor {
                 .position(|e| e.id == id)
                 .ok_or_else(|| Error("entity not found".into()))?;
             let current = &scene.entities[index];
-            let pose = current.require::<LocalTransform>()?.0;
+            let pose = current.require::<Pose>()?;
             if let Some(mut camera) = current.read::<CameraToml>()? {
                 let parent = parent_model(&scene.entities, parent_id(current))?;
                 move_camera(&mut camera, parent, pose, transform)?;
                 scene.entities[index].put(camera);
             }
-            scene.entities[index].put(LocalTransform(transform));
+            scene.entities[index].put(transform);
             Ok(())
         })
     }
@@ -1580,8 +1575,8 @@ impl Editor {
             let parent = parent_model(&scene.entities, parent_id(&scene.entities[index]))?;
             let e = &mut scene.entities[index];
             camera.is_main = e.require::<CameraToml>()?.is_main;
-            let mut pose = e.require::<LocalTransform>()?;
-            pose.0.translation = parent
+            let mut pose = e.require::<Pose>()?;
+            pose.translation = parent
                 .inverse()
                 .transform_point3(Vec3::from_array(camera.eye))
                 .to_array();
@@ -1611,8 +1606,8 @@ impl Editor {
                 });
             if let Some(idx) = cam_idx {
                 let parent = parent_model(&scene.entities, parent_id(&scene.entities[idx]))?;
-                let mut local = scene.entities[idx].require::<LocalTransform>()?;
-                local.0.translation = parent
+                let mut local = scene.entities[idx].require::<Pose>()?;
+                local.translation = parent
                     .inverse()
                     .transform_point3(Vec3::from_array(pose.eye))
                     .to_array();
@@ -2103,7 +2098,7 @@ mod tests {
     use super::*;
     use falx_build::import_gltf::{build_sample_glb, builtin_cube_mesh};
     use falx_runtime::fileloader::cooked::CookedPixelFormat;
-    use falx_runtime::scene::components::{DisplayName, Pose, Visible};
+    use falx_runtime::scene::components::{DisplayName, Visible};
 
     #[test]
     fn scene_undo_retains_only_changed_components_and_deleted_subtrees() {
@@ -2284,7 +2279,6 @@ mod tests {
             application::Application,
             foundation::WorldId,
             gameplay::{PlayConfig, PlayStatus, WORLD_PLAY},
-            scene::LocalTransform,
         };
         use std::sync::Arc;
 
@@ -2350,18 +2344,23 @@ mod tests {
                 .iter()
                 .find(|r| r.id == 4)
                 .unwrap()
-                .require::<LocalTransform>()
+                .require::<Pose>()
                 .unwrap()
-                .0
         };
-        let mut transform = cube(&editor.project);
-        transform.translation[0] = 5.;
-        editor.set_transform(4, transform).unwrap();
+        let saved_pose = Pose {
+            translation: [5., 1., 2.],
+            ..cube(&editor.project)
+        };
+        editor.set_transform(4, saved_pose).unwrap();
         editor.acknowledge_save();
         let path = editor.project.active_scene_path().unwrap();
         let saved = editor.project.files[&path].clone();
-        transform.translation[0] = 8.;
-        editor.set_transform(4, transform).unwrap();
+        let edited = Pose {
+            translation: [8., 1., 2.],
+            rotation: [0.25, -0.75, 1.5],
+            scale: [2., 0.5, 3.],
+        };
+        editor.set_transform(4, edited).unwrap();
         assert!(editor.dirty());
         let undo_len_before_play = editor.undo.len();
 
@@ -2381,13 +2380,10 @@ mod tests {
         app.set_active_world(WorldId(1)).unwrap();
 
         let main_cube = app.worlds[&WorldId(1)].source_id_to_entity[&4];
-        let main_pos_before = app.worlds[&WorldId(1)]
-            .ecs
-            .get::<LocalTransform>(main_cube)
-            .unwrap()
-            .0
-            .translation;
-        assert_eq!(main_pos_before[0], 8.);
+        assert_eq!(
+            app.worlds[&WorldId(1)].ecs.get::<Pose>(main_cube),
+            Some(&edited)
+        );
 
         struct Move;
         impl falx_runtime::gameplay::GameplayHost for Move {
@@ -2398,9 +2394,8 @@ mod tests {
             ) -> falx_runtime::foundation::Result<()> {
                 ctx.world
                     .ecs
-                    .get_mut::<LocalTransform>(ctx.owner.unwrap())
+                    .get_mut::<Pose>(ctx.owner.unwrap())
                     .unwrap()
-                    .0
                     .translation[0] = 30.;
                 Ok(())
             }
@@ -2420,13 +2415,8 @@ mod tests {
             .unwrap();
         let play_cube = app.worlds[&WORLD_PLAY].source_id_to_entity[&4];
         assert_eq!(
-            app.worlds[&WORLD_PLAY]
-                .ecs
-                .get::<LocalTransform>(play_cube)
-                .unwrap()
-                .0
-                .translation[0],
-            8.
+            app.worlds[&WORLD_PLAY].ecs.get::<Pose>(play_cube),
+            Some(&edited)
         );
         // The host receives the behavior request only when its owner is live in Play.
         assert!(app.assets.get_behavior_by_uid(behavior_uid).is_none());
@@ -2442,57 +2432,45 @@ mod tests {
         app.frame(0.2).unwrap();
 
         // Gameplay changed its own component. No file or undo transaction was created.
-        let play_pos = app.worlds[&WORLD_PLAY]
-            .ecs
-            .get::<LocalTransform>(play_cube)
-            .unwrap()
-            .0
-            .translation;
-        assert!((play_pos[0] - 30.).abs() < 1e-4);
+        let moved = Pose {
+            translation: [30., 1., 2.],
+            ..edited
+        };
         assert_eq!(
-            app.worlds[&WorldId(1)]
-                .ecs
-                .get::<LocalTransform>(main_cube)
-                .unwrap()
-                .0
-                .translation,
-            main_pos_before
+            app.worlds[&WORLD_PLAY].ecs.get::<Pose>(play_cube),
+            Some(&moved)
+        );
+        assert_eq!(
+            app.worlds[&WorldId(1)].ecs.get::<Pose>(main_cube),
+            Some(&edited)
         );
 
         // Pause freezes WORLD_PLAY.
         app.set_play_paused(true);
         assert_eq!(app.play_session().unwrap().status, PlayStatus::Paused);
         app.frame(0.5).unwrap();
-        let paused_pos = app.worlds[&WORLD_PLAY]
-            .ecs
-            .get::<LocalTransform>(play_cube)
-            .unwrap()
-            .0
-            .translation;
-        assert_eq!(paused_pos, play_pos);
+        assert_eq!(
+            app.worlds[&WORLD_PLAY].ecs.get::<Pose>(play_cube),
+            Some(&moved)
+        );
 
         // Stop destroys WORLD_PLAY and restores WORLD_MAIN losslessly.
         app.stop_play_session(Some(WorldId(1)));
         assert!(!app.worlds.contains_key(&WORLD_PLAY));
         assert_eq!(app.active_world, Some(WorldId(1)));
         assert_eq!(editor.undo.len(), undo_len_before_play);
-        assert_eq!(cube(&editor.project).translation[0], 8.);
+        assert_eq!(cube(&editor.project), edited);
         editor.undo().unwrap();
-        assert_eq!(cube(&editor.project).translation[0], 5.);
+        assert_eq!(cube(&editor.project), saved_pose);
         editor.redo().unwrap();
-        assert_eq!(cube(&editor.project).translation[0], 8.);
+        assert_eq!(cube(&editor.project), edited);
         editor.acknowledge_save();
         let mut restored = DirectoryProject::from_files(editor.project.files.clone()).unwrap();
         restored.switch_scene(entry_uid).unwrap();
-        assert_eq!(cube(&restored).translation[0], 8.);
+        assert_eq!(cube(&restored), edited);
         assert_eq!(
-            app.worlds[&WorldId(1)]
-                .ecs
-                .get::<LocalTransform>(main_cube)
-                .unwrap()
-                .0
-                .translation,
-            main_pos_before
+            app.worlds[&WorldId(1)].ecs.get::<Pose>(main_cube),
+            Some(&edited)
         );
     }
 
@@ -2527,7 +2505,7 @@ mod tests {
         editor
             .set_transform(
                 id,
-                Transform {
+                Pose {
                     translation: [2., 2., 3.],
                     rotation: [0., std::f32::consts::FRAC_PI_2, 0.],
                     ..Default::default()
@@ -2960,7 +2938,7 @@ mod tests {
         editor
             .set_transform(
                 ent,
-                Transform {
+                Pose {
                     translation: [3.0, 1.0, -2.0],
                     rotation: [0.0; 3],
                     scale: [1.0; 3],

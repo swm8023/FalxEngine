@@ -711,8 +711,7 @@ mod tests {
     use crate::ecs::{EcsWorldExt, Tick};
     use crate::fileloader::cooked::{MeshAsset, MeshVertex, SubMesh};
     use crate::fileloader::uid::AssetUid;
-    use crate::foundation::Transform;
-    use crate::scene::{LocalTransform, hierarchy::propagate_transforms};
+    use crate::scene::{Pose, hierarchy::propagate_transforms};
     use std::sync::Arc;
 
     fn test_mesh(min: [f32; 3], max: [f32; 3]) -> MeshAsset {
@@ -848,11 +847,11 @@ mod tests {
                 .ecs
                 .try_insert_component(
                     e,
-                    LocalTransform(Transform {
+                    Pose {
                         translation: [tx, 0.0, 0.0],
                         scale: [2.0, 1.0, 1.0],
                         ..Default::default()
-                    }),
+                    },
                 )
                 .unwrap();
             let mut spec = crate::scene::components::MeshRendererSpec::new(mesh_h.uid);
@@ -888,11 +887,11 @@ mod tests {
             .ecs
             .try_insert_component(
                 e3,
-                LocalTransform(Transform {
+                Pose {
                     translation: [20.0, 2.0, -3.0],
                     scale: [4.0, 2.0, 2.0],
                     ..Default::default()
-                }),
+                },
             )
             .unwrap();
         propagate_transforms(&mut world.ecs, Tick::new(0));
@@ -923,10 +922,7 @@ mod tests {
         let mesh_h = assets.upsert_mesh(mesh_uid, Arc::new(test_mesh([-0.5; 3], [0.5; 3])));
 
         let e1 = world.ecs.spawn_empty().id();
-        world
-            .ecs
-            .try_insert_component(e1, LocalTransform(Transform::default()))
-            .unwrap();
+        world.ecs.try_insert_component(e1, Pose::default()).unwrap();
         let mut spec = crate::scene::components::MeshRendererSpec::new(mesh_h.uid);
         spec.render_layer_mask = 1;
         MeshRenderer::install_geometry(&mut world.ecs, e1, spec).unwrap();
@@ -951,10 +947,10 @@ mod tests {
             .ecs
             .try_insert_component(
                 e1,
-                LocalTransform(Transform {
+                Pose {
                     translation: [3.0, 0.0, 0.0],
                     ..Default::default()
-                }),
+                },
             )
             .unwrap();
         propagate_transforms(&mut world.ecs, Tick::new(0));
@@ -967,12 +963,7 @@ mod tests {
         assert_eq!(snap2[0].world_center, [0.0, 0.0, 0.0]);
         let storage = snap3.as_ptr();
         drop(snap3);
-        world
-            .ecs
-            .get_mut::<LocalTransform>(e1)
-            .unwrap()
-            .0
-            .translation[0] = 5.0;
+        world.ecs.get_mut::<Pose>(e1).unwrap().translation[0] = 5.0;
         propagate_transforms(&mut world.ecs, Tick::new(0));
         scene
             .apply_delta(extract_world_delta(&mut world, &assets))
@@ -993,7 +984,7 @@ mod tests {
         let old = world
             .ecs
             .spawn((
-                LocalTransform(Transform::default()),
+                Pose::default(),
                 Visibility(true),
                 Light(LightData::default()),
                 Environment::default(),
@@ -1031,13 +1022,13 @@ mod tests {
         let assets = AssetStore::default();
         let mesh_h = assets.mesh_handle(crate::fileloader::uid::builtin_uids::cube_mesh());
 
-        let parent = world.ecs.spawn(LocalTransform(Transform::default())).id();
+        let parent = world.ecs.spawn(Pose::default()).id();
         let child = world
             .ecs
-            .spawn((LocalTransform(Transform {
+            .spawn(Pose {
                 translation: [1.0, 0.0, 0.0],
                 ..Default::default()
-            }),))
+            })
             .id();
         MeshRenderer::install_geometry(
             &mut world.ecs,

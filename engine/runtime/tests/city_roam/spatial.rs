@@ -10,7 +10,7 @@ use falx_runtime::{
     fileloader::{cooked::CookedAsset, ecs_asset::PersistentId},
     foundation::math::Vec3,
     scene::{
-        HlodMember, HlodProxy, LocalTransform, Lod, World, WorldTransform,
+        HlodMember, HlodProxy, Lod, Pose, World, WorldTransform,
         streaming::{CellMountBudget, demand, step_cells},
     },
 };
@@ -233,7 +233,7 @@ type Cars<'a> = (
     &'a WorldTransform,
     &'a PersistentId,
     &'a TrafficLane,
-    &'a mut LocalTransform,
+    &'a mut Pose,
 );
 fn tick(
     mut state: ResMut<Probe>,
@@ -299,9 +299,9 @@ fn tick(
     }
     let motion = Instant::now();
     let mut advance =
-        |i: usize, b: usize, id: &PersistentId, lane: &TrafficLane, local: &mut LocalTransform| {
+        |i: usize, b: usize, id: &PersistentId, lane: &TrafficLane, local: &mut Pose| {
             let j = ((id.0 - RECORD_BASE) % PER_BLOCK - BUILDINGS) as usize;
-            let x = &mut local.0.translation[0];
+            let x = &mut local.translation[0];
             if s.age[b] == 1 {
                 *x = lane.origin + ((j % 8) * 4 + j / 8 % 4) as f32 + 0.5;
             }
@@ -545,7 +545,7 @@ fn resident(steps: &[Step], trace: &[Files], indexed: bool, small: bool) {
                 let mut count = 0;
                 for (k, bin_rows) in g.cars[b].iter().enumerate() {
                     for &e in bin_rows {
-                        let x = w.ecs.get::<LocalTransform>(e).unwrap().0.translation[0];
+                        let x = w.ecs.get::<Pose>(e).unwrap().translation[0];
                         assert_eq!(bin(x - w.ecs.get::<TrafficLane>(e).unwrap().origin), k);
                         count += 1;
                     }

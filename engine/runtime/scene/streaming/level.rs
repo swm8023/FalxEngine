@@ -17,13 +17,13 @@ use crate::{
         world_format::{DataLayerDef, SpatialAxes},
     },
     foundation::{
-        Result, TargetId, Transform, ensure,
+        Result, TargetId, ensure,
         math::{Mat4, Vec3},
     },
     platform::time::Instant,
     residency::{AssetLease, AssetLifecycleManager, AssetLoadMode, AssetResidencyState},
     scene::{
-        AssetStore, FilePlacement, LocalTransform, Name, Parent, World, WorldTransform,
+        AssetStore, FilePlacement, Name, Parent, Pose, World, WorldTransform,
         components::{CellBox, DataLayersSpec, LevelSpec, LodSpec},
         hierarchy,
     },
@@ -730,10 +730,10 @@ impl World {
                 Some((
                     i,
                     Name(desc.label.clone()),
-                    LocalTransform(Transform {
+                    Pose {
                         translation: center.to_array(),
                         ..Default::default()
-                    }),
+                    },
                     Cell {
                         id: desc.cell_id,
                         local_id: b.local_id,

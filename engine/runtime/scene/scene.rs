@@ -32,7 +32,7 @@ pub mod streaming;
 pub use crate::application::FrameView;
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
-pub use components::{BakedLightOccluder, CellBox, Level, LodSpec, TransformAnimator};
+pub use components::{BakedLightOccluder, CellBox, Level, LodSpec, Pose, TransformAnimator};
 pub use mesh_descriptors::{
     MeshDescriptors, MeshExtras, MeshHandle, MeshKey, MeshRemap, MeshRenderer,
 };
@@ -47,10 +47,6 @@ pub use streaming::{
 #[derive(Component, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(from = "components::DisplayName", into = "components::DisplayName")]
 pub struct Name(pub String);
-
-#[derive(Component, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "components::Pose", into = "components::Pose")]
-pub struct LocalTransform(pub Transform);
 
 /// File-created entities are indexed by ActiveCell. Gameplay may also attach
 /// CellMembership to its own entities, which have no source record.
@@ -382,7 +378,7 @@ impl World {
         self.ecs.try_insert_component(child, ChildOf(parent))?;
         // Reparenting changes the world pose even if both transforms are clean.
         if self.ecs.get::<WorldTransform>(child).is_some()
-            && let Some(mut local) = self.ecs.get_mut::<LocalTransform>(child)
+            && let Some(mut local) = self.ecs.get_mut::<Pose>(child)
         {
             use crate::ecs::DetectChangesMut;
             local.set_changed();
@@ -390,11 +386,11 @@ impl World {
         Ok(())
     }
 
-    fn compose_cell_offset(offset: Transform, local: Transform) -> Transform {
+    fn compose_cell_offset(offset: Transform, local: Pose) -> Pose {
         if offset == Transform::default() {
             return local;
         }
-        Transform {
+        Pose {
             translation: offset.point(local.translation),
             rotation: [
                 offset.rotation[0] + local.rotation[0],
@@ -539,14 +535,14 @@ impl World {
                 if !include(row) {
                     continue;
                 }
-                let local_transform = if e.parent.is_none() {
+                let local_pose = if e.parent.is_none() {
                     Self::compose_cell_offset(local_offset, e.transform)
                 } else {
                     e.transform
                 };
                 let base = (
                     Name(e.name),
-                    LocalTransform(local_transform),
+                    local_pose,
                     WorldTransform::default(),
                     Visibility(e.visible),
                     CellMembership(cell_id),
@@ -565,7 +561,7 @@ impl World {
                         self.install_procedural_lod(
                             entity,
                             spec,
-                            local_transform.translation,
+                            local_pose.translation,
                             local_offset,
                             e.mesh_renderer.is_some(),
                         )?;
@@ -1101,7 +1097,7 @@ impl World {
                     .ecs
                     .spawn((
                         Name("MainCamera".into()),
-                        LocalTransform(Transform::default()),
+                        Pose::default(),
                         CellMembership(CellId::PERSISTENT),
                         Camera {
                             pose: CameraPose::default(),
@@ -1174,7 +1170,7 @@ impl World {
                     .ecs
                     .spawn((
                         Name("MainCamera".into()),
-                        LocalTransform(Transform::default()),
+                        Pose::default(),
                         CellMembership(CellId::PERSISTENT),
                         Camera {
                             pose: CameraPose::default(),
@@ -1252,10 +1248,10 @@ mod tests {
             .unwrap();
         let ecs = &mut app.worlds.get_mut(&WorldId(1)).unwrap().ecs;
         let mut spawn = |x| {
-            ecs.spawn(LocalTransform(Transform {
+            ecs.spawn(Pose {
                 translation: [x, 0., 0.],
                 ..Default::default()
-            }))
+            })
             .id()
         };
         let (west, east, child, leaf) = (spawn(10.), spawn(50.), spawn(2.), spawn(3.));
@@ -1275,6 +1271,105 @@ mod tests {
         app.dispatch(Reparent(child, east)).unwrap();
         app.frame(0.).unwrap();
         assert_eq!(x(&app), 55.);
+    }
+
+    #[test]
+    fn pose_animation_changes_only_play_and_skips_identical_samples() {
+        use crate::ecs::DetectChanges;
+        use crate::gameplay::{PlayConfig, WORLD_PLAY};
+
+        let mut app = crate::application::Application::default();
+        let clip = AssetUid::deterministic("test", "pose");
+        let track = |property, start, end| TransformTrack {
+            node_index: None,
+            interpolation: Default::default(),
+            target_node: String::new(),
+            property,
+            times: vec![0., 1.],
+            values: vec![start, end],
+        };
+        let rotation = glam::Quat::from_euler(glam::EulerRot::XYZEx, 0.4, -0.2, 0.6);
+        app.assets.upsert_animation(
+            clip,
+            Arc::new(AnimationClipAsset {
+                name: "pose".into(),
+                duration: 1.,
+                looping: true,
+                tracks: vec![
+                    track(TrackProperty::Scale, [1.; 4], [3., 5., 7., 1.]),
+                    track(
+                        TrackProperty::RotationQuat,
+                        glam::Quat::IDENTITY.to_array(),
+                        rotation.to_array(),
+                    ),
+                ],
+            }),
+        );
+        let authored = Pose {
+            translation: [1., 2., 3.],
+            ..Default::default()
+        };
+        let mut row = Record::new(1);
+        row.put(Name("Actor".into()));
+        row.put(components::Hierarchy {
+            parent: None,
+            order: 0,
+        });
+        row.put(authored);
+        row.put(AnimatorData {
+            clip,
+            speed: 1.,
+            playing: true,
+            looping: true,
+        });
+        let scene = SceneAsset {
+            entities: vec![row],
+            ..Default::default()
+        };
+        app.load_scene_asset(&scene, 640, 480).unwrap();
+        let config = PlayConfig {
+            world_id: WORLD_PLAY,
+            ..Default::default()
+        };
+        app.start_play_session(config, None, &scene, 640, 480)
+            .unwrap();
+        let edit = WorldId(1);
+        let original = app.worlds[&edit].source_id_to_entity[&1];
+        let actor = app.worlds[&WORLD_PLAY].source_id_to_entity[&1];
+        let tick = |w: &World| {
+            w.ecs
+                .entity(actor)
+                .get_ref::<Pose>()
+                .unwrap()
+                .last_changed()
+        };
+        let initial = tick(&app.worlds[&WORLD_PLAY]);
+        app.simulate(0.5).unwrap();
+        let play = &app.worlds[&WORLD_PLAY];
+        let sampled = *play.ecs.get::<Pose>(actor).unwrap();
+        assert_eq!(sampled.translation, authored.translation);
+        assert_eq!(sampled.scale, [2., 3., 4.]);
+        let expected = Mat4::from_scale_rotation_translation(
+            Vec3::new(2., 3., 4.),
+            glam::Quat::IDENTITY.slerp(rotation, 0.5),
+            Vec3::from_array(authored.translation),
+        );
+        assert!(
+            play.ecs
+                .get::<WorldTransform>(actor)
+                .unwrap()
+                .model
+                .abs_diff_eq(expected, 1e-5)
+        );
+        let saved = Record::capture(&play.ecs, actor).unwrap();
+        assert_eq!(saved.require::<Pose>().unwrap(), sampled);
+        let changed = tick(play);
+        assert_ne!(changed, initial);
+        app.simulate(0.).unwrap();
+        assert_eq!(tick(&app.worlds[&WORLD_PLAY]), changed);
+        app.stop_play_session(Some(edit));
+        assert_eq!(app.worlds[&edit].ecs.get::<Pose>(original), Some(&authored));
+        assert_eq!(scene.entities[0].require::<Pose>().unwrap(), authored);
     }
 
     #[test]
@@ -1308,7 +1403,7 @@ mod tests {
                     id: 1,
                     parent: None,
                     name: "Parent".into(),
-                    transform: Transform::default(),
+                    transform: Pose::default(),
                     visible: true,
                     mesh_renderer: None,
                     light: None,
@@ -1326,7 +1421,7 @@ mod tests {
                     id: 2,
                     parent: Some(1),
                     name: "Child".into(),
-                    transform: Transform {
+                    transform: Pose {
                         translation: [0.0, 2.0, 0.0],
                         ..Default::default()
                     },

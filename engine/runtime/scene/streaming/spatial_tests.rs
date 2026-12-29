@@ -144,12 +144,12 @@ fn move_eye(world: &mut World, x: f32) {
 #[test]
 fn pinned_live_cell_keeps_entities_across_layer_activation_changes() {
     use crate::fileloader::ecs_asset::Record;
-    use crate::scene::{LocalTransform, Name, components::Hierarchy};
+    use crate::scene::{Name, Pose, components::Hierarchy};
     let (mut w, store, mut lifecycle) = fixture();
     let mut asset = file(1);
     let mut row = Record::new(1);
     row.put(Name("shop".into()));
-    row.put(LocalTransform(Default::default()));
+    row.put(Pose::default());
     row.put(Hierarchy {
         parent: None,
         order: 0,

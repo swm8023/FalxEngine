@@ -7,9 +7,9 @@ use falx_editor::service::{
 use falx_runtime::{
     application::Application,
     fileloader::{ecs_asset::Document, world_format::cell_codec::MapEntry},
-    foundation::{Transform, WorldId},
+    foundation::WorldId,
     gameplay::{PlayConfig, WORLD_PLAY},
-    scene::LocalTransform,
+    scene::Pose,
 };
 use std::fs;
 
@@ -145,7 +145,7 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
         serde_json::json!(builtin_uids::cube_mesh())
     );
     assert!(session.next_fetch().is_none() && !tx.dirty());
-    let moved = Transform {
+    let moved = Pose {
         translation: [6400., 0., 0.],
         ..Default::default()
     };
@@ -201,7 +201,7 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
     app.simulate(0.016).unwrap();
     let w = &app.worlds[&id];
     let restored = w.resolve_instance_path(&[1]).unwrap();
-    assert_eq!(w.ecs.get::<LocalTransform>(restored).unwrap().0, moved);
+    assert_eq!(w.ecs.get::<Pose>(restored), Some(&moved));
     assert_eq!(w.ecs.get::<MeshRenderer>(restored).unwrap().handle(), old);
     assert_eq!(w.ecs.resource::<MeshDescriptors>().references(old), 2);
     fs::remove_dir_all(dir).unwrap();
@@ -266,10 +266,7 @@ fn map_session_two_plays_cancel_switch_and_stop() {
     let before = server.store.read_file(&path).unwrap();
     let transform = |app: &Application, id| {
         let w = &app.worlds[&id];
-        w.ecs
-            .get::<LocalTransform>(w.source_id_to_entity[&1])
-            .unwrap()
-            .0
+        *w.ecs.get::<Pose>(w.source_id_to_entity[&1]).unwrap()
     };
     let config = PlayConfig {
         world_id: WORLD_PLAY,
@@ -286,7 +283,7 @@ fn map_session_two_plays_cancel_switch_and_stop() {
     );
     let mut last = None;
     for x in [11., 22.] {
-        let value = Transform {
+        let value = Pose {
             translation: [x, 0., 0.],
             ..Default::default()
         };
@@ -301,7 +298,7 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         let version = play.version(map).unwrap().to_owned();
         assert_ne!(last.as_ref(), Some(&version));
         last = Some(version.clone());
-        app.update_transform(WORLD_PLAY, 1, Transform::default())
+        app.update_transform(WORLD_PLAY, 1, Pose::default())
             .unwrap();
         app.set_play_paused(true);
         let page = app
@@ -461,7 +458,7 @@ fn map_session_two_plays_cancel_switch_and_stop() {
         parent: None,
         order: 7,
     });
-    added.put(LocalTransform(Transform::default()));
+    added.put(Pose::default());
     added.put(falx_runtime::scene::Visibility(true));
     tx.row(&mut app, vec![7], added, true).unwrap();
     tx.reparent(&mut app, vec![7], Some(1), 0).unwrap();

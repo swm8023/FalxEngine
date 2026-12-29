@@ -5,9 +5,7 @@ pub mod mesh_definition;
 mod persistence;
 pub mod streaming;
 
-pub use crate::scene::{
-    Camera, Environment, Light, LocalTransform, MeshRenderer, Name, Visibility,
-};
+pub use crate::scene::{Camera, Environment, Light, MeshRenderer, Name, Visibility};
 pub use core::*;
 pub use mesh_definition::*;
 pub use streaming::*;
@@ -34,7 +32,7 @@ pub fn registry() -> &'static Registry {
 fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<Name>()?;
     r.register::<Hierarchy>()?;
-    r.register::<LocalTransform>()?;
+    r.register::<Pose>()?;
     r.register::<Visibility>()?;
     r.register::<EditorOnly>()?;
     r.register::<UiDocument>()?;
@@ -151,7 +149,7 @@ impl Record {
         lod: Option<&LodSpec>,
     ) -> Result<()> {
         ensure(
-            self.components.contains_key(LocalTransform::KEY) != ui
+            self.components.contains_key(Pose::KEY) != ui
                 && self.components.contains_key(Layout::KEY) == ui,
             &format!("invalid transform for entity {}", self.id),
         )?;
@@ -354,6 +352,70 @@ mod tests {
     }
 
     #[test]
+    fn pose_source_roundtrip_preserves_defaults_and_fixed_axis_radians() {
+        use crate::ecs::Tick;
+        use crate::scene::{WorldTransform, hierarchy::propagate_transforms};
+        use glam::{Mat4, Vec3};
+
+        let mut doc = fixture();
+        let pose = Pose {
+            translation: [7., -2., 4.],
+            rotation: [0.25, -0.75, 1.5],
+            scale: [-2., 3., 0.5],
+        };
+        doc.entities[0].put(pose);
+        let compact = doc.to_compact_value().unwrap();
+        assert_eq!(
+            compact["entities"][0]["components"]["falx.transform"],
+            json!({})
+        );
+        assert_eq!(
+            compact["entities"][1]["components"]["falx.transform"],
+            json!(pose)
+        );
+        let mut reopened: Document = serde_json::from_value(compact).unwrap();
+        reopened.normalize().unwrap();
+        let identity = reopened.entities[0].require::<Pose>().unwrap();
+        assert_eq!(identity, Pose::default());
+        assert_eq!(identity.translation, [0.; 3]);
+        assert_eq!(identity.rotation, [0.; 3]);
+        assert_eq!(identity.scale, [1.; 3]);
+
+        let mut ecs = EcsWorld::new();
+        let entity = ecs.spawn_empty().id();
+        reopened.entities[1].install(&mut ecs, entity).unwrap();
+        propagate_transforms(&mut ecs, Tick::new(0));
+        let expected = Mat4::from_translation(Vec3::from_array(pose.translation))
+            * Mat4::from_rotation_z(1.5)
+            * Mat4::from_rotation_y(-0.75)
+            * Mat4::from_rotation_x(0.25)
+            * Mat4::from_scale(Vec3::from_array(pose.scale));
+        let actual = ecs.get::<WorldTransform>(entity).unwrap().model;
+        assert!(actual.abs_diff_eq(expected, 1e-5));
+        let captured = Record::capture(&ecs, entity).unwrap();
+        assert_eq!(captured.require::<Pose>().unwrap(), pose);
+    }
+
+    #[test]
+    fn pose_is_the_registered_36_byte_component() {
+        let descriptor = registry().get("falx.transform").unwrap();
+        assert_eq!(descriptor.version, 1);
+        assert_eq!(std::mem::size_of::<Pose>(), 36);
+        assert_eq!(descriptor.component_type, std::any::TypeId::of::<Pose>());
+        let mut ecs = EcsWorld::new();
+        let entity = ecs.spawn(Pose::default()).id();
+        assert_eq!(
+            ecs.component_id::<Pose>(),
+            ecs.component_id::<crate::foundation::Transform>()
+        );
+        ecs.get_mut::<Pose>(entity).unwrap().translation[0] = 5.;
+        let value = (descriptor.read)(&ecs, entity).unwrap().unwrap();
+        assert_eq!(value["translation"], json!([5., 0., 0.]));
+        (descriptor.remove)(&mut ecs, entity);
+        assert!(ecs.get::<Pose>(entity).is_none());
+    }
+
+    #[test]
     fn baked_light_occluder_survives_compaction_cook_and_play() {
         use crate::fileloader::cooked::{CellId, SceneAsset};
         use crate::foundation::{TargetId, ViewId, WorldId};
@@ -473,13 +535,13 @@ mod tests {
 
     #[test]
     fn authoring_and_runtime_use_the_same_component_values() {
-        use crate::scene::{LocalTransform, Name, TransformAnimator, Visibility};
+        use crate::scene::{Name, TransformAnimator, Visibility};
         fn check<C: FalxComponent>() {
             let descriptor = registry().get(C::KEY).unwrap();
             assert_eq!(descriptor.component_type, std::any::TypeId::of::<C>());
         }
         check::<Name>();
-        check::<LocalTransform>();
+        check::<Pose>();
         check::<Visibility>();
         check::<TransformAnimator>();
         check::<Light>();
@@ -510,7 +572,7 @@ mod tests {
         let e = ecs.spawn_empty().id();
         row.install(&mut ecs, e).unwrap();
         assert_eq!(ecs.get::<Name>(e).map(|v| v.0.as_str()), Some("Pilot"));
-        ecs.get_mut::<LocalTransform>(e).unwrap().0.translation[0] = 8.;
+        ecs.get_mut::<Pose>(e).unwrap().translation[0] = 8.;
         ecs.get_mut::<Visibility>(e).unwrap().0 = false;
         ecs.get_mut::<TransformAnimator>(e).unwrap().speed = 1.5;
         ecs.get_mut::<TransformAnimator>(e).unwrap().time = 2.3;

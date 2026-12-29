@@ -50,8 +50,9 @@ pub struct Hierarchy {
 }
 
 /// 控制实体的局部空间位置、欧拉旋转与缩放
-#[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(component = crate::scene::LocalTransform,
+#[repr(C)]
+#[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(
     key = "falx.transform",
     label = "Transform",
     category = "核心",
@@ -63,7 +64,7 @@ pub struct Pose {
     #[serde(default)]
     #[falx(label = "位置", order = 10, speed = 0.1, unit = "m")]
     pub translation: [f32; 3],
-    /// 局部空间欧拉角旋转（界面以角度 ° 显示）
+    /// 绕固定 X、Y、Z 轴依次旋转，存储弧度，界面以角度 ° 显示
     #[serde(default)]
     #[falx(label = "旋转", order = 20, widget = "angle", speed = 1.0, unit = "°")]
     pub rotation: [f32; 3],
@@ -71,6 +72,18 @@ pub struct Pose {
     #[serde(default = "default_scale")]
     #[falx(label = "缩放", order = 30, speed = 0.05)]
     pub scale: [f32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<Pose>() == 36);
+
+impl Default for Pose {
+    fn default() -> Self {
+        Self {
+            translation: [0.; 3],
+            rotation: [0.; 3],
+            scale: default_scale(),
+        }
+    }
 }
 
 /// 控制实体在场景中的渲染可见性

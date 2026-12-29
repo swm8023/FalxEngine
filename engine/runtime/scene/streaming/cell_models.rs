@@ -8,7 +8,7 @@ use crate::{
     },
     foundation::{Error, Result, binary::sha256, ensure, math::Vec3},
     scene::{
-        HlodMember, HlodProxy, LocalTransform, Lod, MeshDescriptors, MeshRenderer, WorldBounds,
+        HlodMember, HlodProxy, Lod, MeshDescriptors, MeshRenderer, Pose, WorldBounds,
         WorldTransform,
         components::{LodSpec, MeshDefinition, MeshRendererSpec},
         streaming::lod_cut::rules::{LodRuleTable, RuleEdit},
@@ -69,8 +69,8 @@ fn selection(
                 .get::<WorldTransform>(entity)
                 .map(|wt| wt.model.w_axis.truncate())
                 .or_else(|| {
-                    ecs.get::<LocalTransform>(entity)
-                        .map(|lt| Vec3::from_array(lt.0.translation))
+                    ecs.get::<Pose>(entity)
+                        .map(|lt| Vec3::from_array(lt.translation))
                 })
                 .unwrap_or_default(),
             radius: (Vec3::from_array(definition.aabb_max) - Vec3::from_array(definition.aabb_min))
