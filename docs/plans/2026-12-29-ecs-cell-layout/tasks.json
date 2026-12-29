@@ -257,7 +257,9 @@
         "T05"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "620cf534db778d3b445ef2096cebd927225f851d",
+      "verification": "原会话第 2 轮 cd21886，累计 10 个文件均在授权范围。父会话复跑 49 项及 falx-build 的库和测试目标检查通过。变基后两项补丁等价，复跑 falx-build 库 64、cell_cook 11、world_format 17、cell_columns 7，共 99 项通过，0 忽略。",
       "sessionId": "01a2c2b2-b78a-7563-ab70-966dc974ed2e",
       "lastMessageId": 2,
       "branch": "ecs-cell-layout-t08",
