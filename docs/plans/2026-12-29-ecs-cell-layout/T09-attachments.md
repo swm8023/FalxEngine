@@ -25,7 +25,10 @@
 - `engine/editor/ui/src/core`
 - `engine/launchers/editor-win/commands.rs`
 - `engine/tools/cli`
-- `b`
+- `engine/tools/resource-build/registry.rs`
+- `engine/tools/resource-build/cook.rs`
+- `engine/tools/resource-build/pak.rs`
+- `engine/tools/resource-build/partition/partition.rs`
 - `engine/tools/shader-build/tests/dual_state_lightmap.rs`
 - `engine/tools/optics.test.mjs`
 - `engine/tools/post-processing.test.mjs`

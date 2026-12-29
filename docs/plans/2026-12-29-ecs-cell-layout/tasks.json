@@ -278,6 +278,7 @@
       "acceptance": [
         "A1 根据最终列集合成批，混合空节点、数值、灯光和模型时无关批次不付出模型索引开销。",
         "A3 列重排、跨批父子、嵌套 Level 和多次放置均能按文件局部身份恢复原顺序与引用。",
+        "C2 用完整父子仿射矩阵变换局部 AABB 八角点，确认层级索引和分区边界都能覆盖它们。",
         "H2 影响格式的组件、平台、用途和依赖变化能够失效，未变 Cell 字节可以复用。"
       ],
       "verify": "cargo test --release --locked -p falx-build --test cell_cook && cargo test --release --locked -p falx-build --lib partition"
@@ -307,7 +308,10 @@
         "engine/editor/ui/src/core",
         "engine/launchers/editor-win/commands.rs",
         "engine/tools/cli",
-        "b",
+        "engine/tools/resource-build/registry.rs",
+        "engine/tools/resource-build/cook.rs",
+        "engine/tools/resource-build/pak.rs",
+        "engine/tools/resource-build/partition/partition.rs",
         "engine/tools/shader-build/tests/dual_state_lightmap.rs",
         "engine/tools/optics.test.mjs",
         "engine/tools/post-processing.test.mjs",
@@ -453,7 +457,7 @@
         "engine/runtime/application",
         "engine/runtime/gameplay/session.rs",
         "engine/runtime/tests",
-        "b",
+        "engine/tools/resource-build",
         "engine/tools/cli/project_server",
         "engine/tools/cli/project_server.rs",
         "engine/tools/map-examples.test.mjs",

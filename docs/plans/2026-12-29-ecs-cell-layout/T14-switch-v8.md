@@ -17,7 +17,7 @@
 - `engine/runtime/application`
 - `engine/runtime/gameplay/session.rs`
 - `engine/runtime/tests`
-- `b`
+- `engine/tools/resource-build`
 - `engine/tools/cli/project_server`
 - `engine/tools/cli/project_server.rs`
 - `engine/tools/map-examples.test.mjs`
