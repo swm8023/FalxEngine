@@ -52,7 +52,10 @@ pub(crate) fn bind_clips(
 /// Sampling never queries the asset store or resolves an unbound handle.
 pub(crate) fn step_animations(
     time: Res<SimulationTime>,
-    mut animators: Query<(Entity, &mut TransformAnimator, &BoundClip)>,
+    mut animators: Query<
+        (Entity, &mut TransformAnimator, &BoundClip),
+        crate::ecs::Without<crate::animation::CharacterAnimator>,
+    >,
     hierarchy: Query<(Option<&Name>, Option<&Children>)>,
     mut transforms: Query<&mut LocalTransform>,
     mut stack: Local<Vec<Entity>>,

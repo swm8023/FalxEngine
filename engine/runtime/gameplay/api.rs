@@ -20,6 +20,29 @@ use crate::{
 };
 
 impl GameplayContext<'_> {
+    /// Ready after the graph and all referenced tracks have bound successfully.
+    pub fn animator(
+        &mut self,
+        entity: Entity,
+    ) -> Option<crate::ecs::Mut<'_, crate::animation::RuntimeAnimator>> {
+        self.world
+            .ecs
+            .get_mut::<crate::animation::RuntimeAnimator>(entity)
+    }
+
+    pub fn animation_socket(
+        &self,
+        entity: Entity,
+        name: &str,
+    ) -> Option<crate::foundation::math::Mat4> {
+        let actor = self
+            .world
+            .ecs
+            .get::<crate::animation::RuntimeAnimator>(entity)?;
+        let transform = self.world.ecs.get::<crate::scene::WorldTransform>(entity)?;
+        Some(transform.model * actor.player.socket(name)?)
+    }
+
     pub fn bound_entity(&self, property: &str) -> Option<Entity> {
         let id = u32::try_from(self.properties.get(property)?.get("entity")?.as_u64()?).ok()?;
         super::session::local_entity(self.world, self.owner, id)

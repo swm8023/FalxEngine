@@ -348,6 +348,9 @@ fn world_systems(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
         t.simulation_dt,
         t.ui.map(|(_, size, dpi)| (size, dpi)),
         t.extract,
+        app.play_session
+            .as_ref()
+            .is_some_and(|s| s.config.world_id == t.id && s.is_running()),
     );
     if !t.extract {
         // Removal events expire while extraction is suspended. Rebuild the

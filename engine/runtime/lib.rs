@@ -25,6 +25,7 @@ pub mod render;
 pub mod residency;
 #[path = "rhi/api/rhi.rs"]
 pub mod rhi;
+pub mod animation;
 pub mod rig;
 #[path = "scene/scene.rs"]
 pub mod scene;

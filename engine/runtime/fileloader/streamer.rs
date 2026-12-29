@@ -85,7 +85,9 @@ impl LoadPolicy for LoadAllAsyncPolicy {
                 | ResourceKind::Behavior
                 | ResourceKind::UiLayout,
             ) => Some(LoadPriority::Critical),
-            Some(ResourceKind::Material | ResourceKind::Font) => Some(LoadPriority::High),
+            Some(ResourceKind::Material | ResourceKind::Font | ResourceKind::AnimationGraph) => {
+                Some(LoadPriority::High)
+            }
             Some(ResourceKind::Ibl | ResourceKind::Mesh | ResourceKind::AnimationClip) => {
                 Some(LoadPriority::Normal)
             }
@@ -374,6 +376,11 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
             CookedAsset::Material(mat) => {
                 for tex in mat.dependencies() {
                     push(tex, ResourceKind::Texture);
+                }
+            }
+            CookedAsset::AnimationGraph(p) => {
+                for (uid, kind) in p.assets() {
+                    push(uid, kind);
                 }
             }
             CookedAsset::UiLayout(ui) => {

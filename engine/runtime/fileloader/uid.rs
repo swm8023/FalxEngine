@@ -283,6 +283,7 @@ pub enum ResourceKind {
     Font = 10,
     WorldManifest = 11,
     Cell = 12,
+    AnimationGraph = 13,
 }
 
 impl ResourceKind {
@@ -300,6 +301,7 @@ impl ResourceKind {
             10 => Ok(Self::Font),
             11 => Ok(Self::WorldManifest),
             12 => Ok(Self::Cell),
+            13 => Ok(Self::AnimationGraph),
             _ => Err(Error(format!("unknown resource kind {v}"))),
         }
     }
@@ -448,4 +450,11 @@ mod tests {
             "test", "custom"
         )));
     }
+}
+
+#[test]
+fn animation_graph_has_a_distinct_wire_kind() {
+    let kind = ResourceKind::from_u32(13).expect("animation graph wire tag");
+    assert_eq!(serde_json::json!(kind), "AnimationGraph");
+    assert!(ResourceKind::from_u32(14).is_err());
 }

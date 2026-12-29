@@ -1,0 +1,440 @@
+use super::{
+    Event, IkTargets, Machine, Motion, Program, Sample, Skeleton, Timeline, Travel, Value, blend,
+    motion::{integrate, motion_delta},
+};
+use crate::{
+    fileloader::cooked::AnimationClipAsset,
+    foundation::{Error, Result, ensure},
+    rig::{Local, Rig},
+    scene::AssetStore,
+};
+use glam::{Mat4, Quat};
+use serde_json::json;
+use std::sync::Arc;
+
+/// Immutable and shared by actors bound to the same set of asset revisions.
+pub(crate) struct Bindings {
+    pub program: Arc<Program>,
+    skeleton: Skeleton,
+    tracks: Vec<BoundClip>,
+    masks: Vec<Option<Vec<f32>>>,
+    sockets: Vec<(usize, Mat4)>,
+}
+
+struct BoundClip {
+    data: Arc<AnimationClipAsset>,
+    targets: Vec<usize>,
+    root: Option<(usize, Motion)>,
+}
+
+impl Bindings {
+    fn bind(program: Arc<Program>, rig: &Rig, clips: Vec<Arc<AnimationClipAsset>>) -> Result<Self> {
+        let skeleton = Skeleton::new(rig)?;
+        let source = &program.source;
+        ensure(
+            source.clips.len() == clips.len(),
+            "wrong number of animation clips",
+        )?;
+        let mut tracks = Vec::with_capacity(clips.len());
+        let mut local = skeleton.rest.clone();
+        let mut global = vec![Mat4::IDENTITY; local.len()];
+        for (def, data) in source.clips.iter().zip(clips) {
+            if def.end > data.duration + 1e-4 {
+                return Err(Error(format!(
+                    "{} exceeds source duration {}",
+                    def.name, data.duration
+                )));
+            }
+            let targets = skeleton.bind(&data)?;
+            let root = if let Some(name) = &def.motion_bone {
+                let i = skeleton.resolve(name)?;
+                skeleton.sample(&data, &targets, def.start, &mut local)?;
+                skeleton.fk(&local, &mut global)?;
+                Some((i, Motion::planar(global[i])))
+            } else {
+                None
+            };
+            tracks.push(BoundClip {
+                data,
+                targets,
+                root,
+            });
+        }
+        let masks = source
+            .slots
+            .iter()
+            .map(|slot| {
+                slot.mask
+                    .as_ref()
+                    .map(|name| {
+                        let m = source
+                            .masks
+                            .iter()
+                            .find(|m| m.name == *name)
+                            .ok_or_else(|| Error(format!("unknown mask {name}")))?;
+                        skeleton.mask(m)
+                    })
+                    .transpose()
+            })
+            .collect::<Result<_>>()?;
+        let sockets = source
+            .sockets
+            .iter()
+            .map(|s| {
+                let q = Quat::from_array(s.rotation);
+                ensure(
+                    q.is_finite() && q.length_squared() > 1e-10,
+                    "invalid socket rotation",
+                )?;
+                Ok((
+                    skeleton.resolve(&s.bone)?,
+                    Mat4::from_rotation_translation(q.normalize(), s.translation.into()),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            program,
+            skeleton,
+            tracks,
+            masks,
+            sockets,
+        })
+    }
+
+    pub(crate) fn from_store(program: Arc<Program>, store: &AssetStore) -> Result<Self> {
+        let uid = program.source.skeleton;
+        let (_, mesh) = store
+            .get_mesh_by_uid(uid)
+            .ok_or_else(|| Error(format!("waiting for skeleton {uid}")))?;
+        let binding = mesh
+            .binding
+            .as_ref()
+            .ok_or_else(|| Error(format!("missing rig on mesh {uid}")))?;
+        let clips = program
+            .source
+            .clips
+            .iter()
+            .map(|c| {
+                store
+                    .get_animation_by_uid(c.asset)
+                    .map(|(_, asset)| asset)
+                    .ok_or_else(|| Error(format!("waiting for clip {} ({})", c.name, c.asset)))
+            })
+            .collect::<Result<_>>()?;
+        Self::bind(program, &binding.rig, clips)
+    }
+}
+
+/// Instance-local clocks and reusable pose storage. Advancing gameplay never depends on visibility.
+pub struct Player {
+    pub(crate) bindings: Arc<Bindings>,
+    machine: Machine,
+    timeline: Timeline,
+    samples: Vec<Sample>,
+    local: Vec<Local>,
+    global: Vec<Mat4>,
+    scratch: Vec<Local>,
+    scratch_global: Vec<Mat4>,
+    pub ik: IkTargets,
+    foot_targets: IkTargets,
+    pub events: Vec<Event>,
+    motion: Motion,
+}
+
+impl Player {
+    pub fn new(
+        program: Arc<Program>,
+        rig: &Rig,
+        clips: Vec<Arc<AnimationClipAsset>>,
+    ) -> Result<Self> {
+        Self::bound(Arc::new(Bindings::bind(program, rig, clips)?))
+    }
+
+    pub fn from_store(program: Arc<Program>, store: &AssetStore) -> Result<Self> {
+        Self::bound(Arc::new(Bindings::from_store(program, store)?))
+    }
+
+    pub(crate) fn bound(bindings: Arc<Bindings>) -> Result<Self> {
+        let p = &bindings.program;
+        let rest = &bindings.skeleton.rest;
+        let mut player = Self {
+            machine: Machine::new(p),
+            timeline: Timeline::new(p),
+            samples: Vec::with_capacity(8 + p.source.slots.len()),
+            local: rest.clone(),
+            global: vec![Mat4::IDENTITY; rest.len()],
+            scratch: rest.clone(),
+            scratch_global: vec![Mat4::IDENTITY; rest.len()],
+            ik: IkTargets::default(),
+            foot_targets: IkTargets::default(),
+            events: Vec::new(),
+            motion: Motion::default(),
+            bindings,
+        };
+        player
+            .bindings
+            .skeleton
+            .fk(&player.local, &mut player.global)?;
+        Ok(player)
+    }
+
+    /// A graph swap on a live actor invalidates all old action handles.
+    /// Do not reuse their numbers, even after every slot has stopped.
+    pub(super) fn continue_tokens(&mut self, previous: &Self) {
+        self.timeline.last_token = previous.timeline.last_token;
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.bindings.program
+    }
+    pub fn skeleton(&self) -> &Skeleton {
+        &self.bindings.skeleton
+    }
+    pub fn globals(&self) -> &[Mat4] {
+        &self.global
+    }
+    pub fn locals(&self) -> &[Local] {
+        &self.local
+    }
+    pub(super) fn sampled_tracks(&self) -> usize {
+        self.samples
+            .iter()
+            .map(|s| self.bindings.tracks[s.clip].targets.len())
+            .sum()
+    }
+    pub fn samples(&self) -> &[Sample] {
+        &self.samples
+    }
+
+    pub fn set(&mut self, name: &str, value: Value) -> Result<()> {
+        self.machine.set(&self.bindings.program, name, value)
+    }
+
+    pub fn play(&mut self, name: &str) -> Result<u64> {
+        self.timeline.play(&self.bindings.program, name)
+    }
+
+    pub fn cancel(&mut self, token: u64) -> bool {
+        self.timeline.cancel(&self.bindings.program, token)
+    }
+
+    pub fn jump(&mut self, token: u64, section: &str) -> Result<()> {
+        self.timeline.jump(&self.bindings.program, token, section)
+    }
+
+    /// Return local motion intent. Only the controller may write a scene transform.
+    pub fn advance(&mut self, dt: f32) -> Result<Motion> {
+        ensure(dt.is_finite() && dt >= 0., "invalid animation step")?;
+        self.events.clear();
+        self.samples.clear();
+        let p = &self.bindings.program;
+        let base = self.machine.step(p, dt, &mut self.samples)?;
+        let travel = self
+            .timeline
+            .step(p, dt, base, &mut self.samples, &mut self.events)?;
+        self.motion = match travel {
+            Some(t) => self.extract_motion(t)?,
+            None => Motion::default(),
+        };
+        Ok(self.motion)
+    }
+
+    fn extract_motion(&mut self, travel: Travel) -> Result<Motion> {
+        let def = &self.bindings.program.source.clips[travel.clip];
+        let track = &self.bindings.tracks[travel.clip];
+        if !def.motion.is_empty() || track.root.is_none() {
+            return Ok(motion_delta(def, travel.from, travel.to));
+        }
+        let (bone, _) = track.root.unwrap();
+        let skeleton = &self.bindings.skeleton;
+        let mut error = None;
+        let mut result = integrate(def, travel.from, travel.to, |t| {
+            if let Err(e) = skeleton
+                .sample(
+                    &track.data,
+                    &track.targets,
+                    def.start + t,
+                    &mut self.scratch,
+                )
+                .and_then(|()| skeleton.fk(&self.scratch, &mut self.scratch_global))
+            {
+                error = Some(e);
+                return Motion::default();
+            }
+            Motion::planar(self.scratch_global[bone])
+        });
+        if let Some(e) = error {
+            return Err(e);
+        }
+        // A bone's projected forward angle is wrapped to [-pi, pi].
+        result.yaw = result.yaw.sin().atan2(result.yaw.cos());
+        Ok(result)
+    }
+
+    /// A seek for asset inspection or a gameplay-controlled clip. Never emits events.
+    pub fn sample_clip(&mut self, name: &str, phase: f32) -> Result<()> {
+        ensure(phase.is_finite(), "invalid phase")?;
+        let (clip, def) = self
+            .bindings
+            .program
+            .source
+            .clips
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name == name)
+            .ok_or_else(|| Error(format!("unknown clip {name}")))?;
+        let time = def.start + phase.clamp(0., 1.) * (def.end - def.start);
+        self.events.clear();
+        self.samples.clear();
+        self.samples.push(Sample {
+            clip,
+            time,
+            weight: 1.,
+            slot: None,
+        });
+        self.motion = Motion::default();
+        self.solve()
+    }
+
+    /// Blend in local space, remove extracted movement, then apply IK before attachments.
+    pub fn solve(&mut self) -> Result<()> {
+        let b = &self.bindings;
+        let skel = &b.skeleton;
+        self.local.copy_from_slice(&skel.rest);
+        let mut total = 0.;
+        for sample in &self.samples {
+            if sample.weight <= 0. {
+                continue;
+            }
+            let track = &b.tracks[sample.clip];
+            skel.sample(&track.data, &track.targets, sample.time, &mut self.scratch)?;
+            if let Some((i, origin)) = track.root {
+                skel.fk(&self.scratch, &mut self.scratch_global)?;
+                let pose = self.scratch_global[i];
+                let delta = origin.compose(Motion::planar(pose).inverse());
+                let fix = Mat4::from_rotation_translation(
+                    Quat::from_rotation_y(delta.yaw),
+                    delta.translation.into(),
+                );
+                let parent = skel.rig.nodes[i]
+                    .parent
+                    .map_or(Mat4::IDENTITY, |p| self.scratch_global[p]);
+                ensure(parent.determinant().abs() > 1e-10, "singular motion parent")?;
+                let (_, rotation, translation) =
+                    (parent.inverse() * fix * pose).to_scale_rotation_translation();
+                self.scratch[i].rotation = rotation.normalize();
+                self.scratch[i].translation = translation;
+            }
+            let (alpha, mask, additive) = match sample.slot {
+                Some(slot) => (
+                    sample.weight,
+                    b.masks[slot].as_deref(),
+                    b.program.source.slots[slot].additive,
+                ),
+                None => {
+                    total += sample.weight;
+                    (sample.weight / total, None, false)
+                }
+            };
+            blend(
+                &mut self.local,
+                &self.scratch,
+                &skel.rest,
+                alpha,
+                mask,
+                additive,
+            );
+        }
+        skel.fk(&self.local, &mut self.global)?;
+        skel.solve_ik(&mut self.local, &mut self.global, &self.ik)
+    }
+
+    pub(super) fn solve_foot(&mut self, limb: super::Limb) -> Result<()> {
+        let mut targets = std::mem::take(&mut self.foot_targets);
+        targets.limbs.clear();
+        targets.limbs.push(limb);
+        let result = self
+            .bindings
+            .skeleton
+            .solve_ik(&mut self.local, &mut self.global, &targets);
+        self.foot_targets = targets;
+        result
+    }
+
+    pub fn socket(&self, name: &str) -> Option<Mat4> {
+        let i = self
+            .program()
+            .source
+            .sockets
+            .iter()
+            .position(|s| s.name == name)?;
+        let (bone, offset) = self.bindings.sockets[i];
+        Some(self.global[bone] * offset)
+    }
+
+    pub fn palette(&self, skin: usize) -> Result<Vec<Mat4>> {
+        let skin = self
+            .skeleton()
+            .rig
+            .skins
+            .get(skin)
+            .ok_or_else(|| Error("invalid skin index".into()))?;
+        Ok(skin
+            .joints
+            .iter()
+            .zip(&skin.inverse)
+            .map(|(&j, m)| self.global[j] * Mat4::from_cols_array(m))
+            .collect())
+    }
+
+    /// Blended float curves, with slot weights applied over the base.
+    pub fn curve(&self, name: &str) -> Option<f32> {
+        let mut value = 0.;
+        let mut found = false;
+        for sample in &self.samples {
+            let clip = &self.program().source.clips[sample.clip];
+            let Some(keys) = clip
+                .curves
+                .iter()
+                .find(|c| c.name == name && !c.keys.is_empty())
+                .map(|c| &c.keys)
+            else {
+                continue;
+            };
+            let t = sample.time - clip.start;
+            let i = keys.partition_point(|k| k[0] <= t).saturating_sub(1);
+            let a = keys[i];
+            let b = keys[(i + 1).min(keys.len() - 1)];
+            let u = if b[0] > a[0] {
+                ((t - a[0]) / (b[0] - a[0])).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let y = a[1] + u * (b[1] - a[1]);
+            if sample
+                .slot
+                .is_some_and(|slot| !self.program().source.slots[slot].additive)
+            {
+                value *= 1. - sample.weight;
+            }
+            value += sample.weight * y;
+            found = true;
+        }
+        found.then_some(value)
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let p = self.program();
+        let sockets = p
+            .source
+            .sockets
+            .iter()
+            .filter_map(|s| self.socket(&s.name).map(|m| (&s.name, m.to_cols_array())))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        json!({
+            "uid":p.source.uid, "graph":self.machine.snapshot(p), "actions":self.timeline.snapshot(p),
+            "samples":self.samples, "events":self.events, "motion":self.motion, "sockets":sockets,
+            "ik": { "aim": self.ik.aim.len(), "limbs": self.ik.limbs.len() },
+        })
+    }
+}

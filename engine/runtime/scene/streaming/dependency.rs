@@ -252,6 +252,11 @@ impl Record {
         {
             out.push((ibl, ResourceKind::Ibl));
         }
+        if let Ok(Some(actor)) = self.read::<crate::animation::CharacterAnimator>()
+            && !actor.graph.is_nil()
+        {
+            out.push((actor.graph, ResourceKind::AnimationGraph));
+        }
         if let Ok(Some(anim)) = self.read::<AnimatorSpec>()
             && !anim.clip.is_nil()
         {

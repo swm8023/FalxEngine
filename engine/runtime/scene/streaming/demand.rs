@@ -165,10 +165,51 @@ fn environment_demand(
 
 fn animation_demand(
     animators: Query<(Entity, &TransformAnimator, Option<&BoundClip>)>,
+    characters: Query<(
+        Entity,
+        &crate::animation::CharacterAnimator,
+        Option<&crate::animation::RuntimeAnimator>,
+    )>,
+    store: Res<AssetStore>,
     activity: Activity,
     mut out: ResMut<AnimationRequests>,
 ) {
     out.0.clear();
+    for (e, actor, current) in &characters {
+        if !activity.active(e) || actor.graph.is_nil() {
+            continue;
+        }
+        out.0
+            .push((e, Usage::Animation, actor.graph, Kind::AnimationGraph));
+        let requested = store.get_animation_graph_by_uid(actor.graph);
+        if let Some((_, program)) = &requested {
+            out.0.extend(
+                program
+                    .assets()
+                    .map(|(uid, kind)| (e, Usage::Animation, uid, kind)),
+            );
+        }
+        if let Some(bound) = current {
+            let program = bound.player.program();
+            if requested
+                .as_ref()
+                .is_some_and(|(_, p)| std::ptr::eq(&**p, program))
+            {
+                continue;
+            }
+            out.0.push((
+                e,
+                Usage::Animation,
+                program.source.uid,
+                Kind::AnimationGraph,
+            ));
+            out.0.extend(
+                program
+                    .assets()
+                    .map(|(uid, kind)| (e, Usage::Animation, uid, kind)),
+            );
+        }
+    }
     for (e, animator, current) in &animators {
         if animator.playing && activity.active(e) {
             out.0

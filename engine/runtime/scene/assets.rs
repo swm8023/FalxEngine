@@ -446,6 +446,7 @@ struct AssetStoreInner {
     ibls: SlotTable<IblAsset>,
     materials: SlotTable<ResolvedMaterialV2, true>,
     animations: SlotTable<AnimationClipAsset>,
+    graphs: SlotTable<crate::animation::Program>,
     scenes: SlotTable<SceneAsset>,
     ui_layouts: SlotTable<UiLayoutAsset>,
     behaviors: SlotTable<BehaviorAsset>,
@@ -713,6 +714,7 @@ impl AssetStore {
             ResourceKind::Ibl => guard.ibls.evict(uid),
             ResourceKind::Material => guard.materials.evict(uid),
             ResourceKind::AnimationClip => guard.animations.evict(uid),
+            ResourceKind::AnimationGraph => guard.graphs.evict(uid),
             ResourceKind::Scene => guard.scenes.evict(uid),
             ResourceKind::UiLayout => guard.ui_layouts.evict(uid),
             ResourceKind::Behavior => guard.behaviors.evict(uid),
@@ -748,6 +750,7 @@ impl AssetStore {
             ResourceKind::Ibl => guard.ibls.is_resident(uid),
             ResourceKind::Material => guard.materials.is_resident(uid),
             ResourceKind::AnimationClip => guard.animations.is_resident(uid),
+            ResourceKind::AnimationGraph => guard.graphs.is_resident(uid),
             ResourceKind::Scene => guard.scenes.is_resident(uid),
             ResourceKind::UiLayout => guard.ui_layouts.is_resident(uid),
             ResourceKind::Behavior => guard.behaviors.is_resident(uid),
@@ -766,6 +769,7 @@ impl AssetStore {
             ResourceKind::Ibl => guard.ibls.version_by_uid(uid),
             ResourceKind::Material => guard.materials.version_by_uid(uid),
             ResourceKind::AnimationClip => guard.animations.version_by_uid(uid),
+            ResourceKind::AnimationGraph => guard.graphs.version_by_uid(uid),
             ResourceKind::Scene => guard.scenes.version_by_uid(uid),
             ResourceKind::UiLayout => guard.ui_layouts.version_by_uid(uid),
             ResourceKind::Behavior => guard.behaviors.version_by_uid(uid),
@@ -784,6 +788,7 @@ impl AssetStore {
             ResourceKind::Ibl => guard.ibls.cpu_bytes_of(uid),
             ResourceKind::Material => guard.materials.cpu_bytes_of(uid),
             ResourceKind::AnimationClip => guard.animations.cpu_bytes_of(uid),
+            ResourceKind::AnimationGraph => guard.graphs.cpu_bytes_of(uid),
             ResourceKind::Scene => guard.scenes.cpu_bytes_of(uid),
             ResourceKind::UiLayout => guard.ui_layouts.cpu_bytes_of(uid),
             ResourceKind::Behavior => guard.behaviors.cpu_bytes_of(uid),
@@ -801,6 +806,7 @@ impl AssetStore {
             + guard.ibls.total_cpu_bytes
             + guard.materials.total_cpu_bytes
             + guard.animations.total_cpu_bytes
+            + guard.graphs.total_cpu_bytes
             + guard.scenes.total_cpu_bytes
             + guard.ui_layouts.total_cpu_bytes
             + guard.behaviors.total_cpu_bytes
@@ -828,6 +834,14 @@ impl AssetStore {
             }
             CookedAsset::Material(m) => {
                 self.upsert_material(uid, Arc::new(m));
+            }
+            CookedAsset::AnimationGraph(p) => {
+                let bytes = serde_json::to_vec(&p).map_or(0, |v| v.len() as u64);
+                self.inner
+                    .write()
+                    .unwrap()
+                    .graphs
+                    .upsert(uid, Arc::new(p), bytes);
             }
             CookedAsset::AnimationClip(a) => {
                 self.upsert_animation(uid, Arc::new(a));
@@ -1037,6 +1051,15 @@ impl AssetStore {
     }
     pub fn get_material_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<ResolvedMaterialV2>)> {
         self.inner.read().unwrap().materials.get_by_uid(uid)
+    }
+    pub fn get_animation_graph_by_uid(
+        &self,
+        uid: AssetUid,
+    ) -> Option<(u64, Arc<crate::animation::Program>)> {
+        self.inner.read().unwrap().graphs.get_by_uid(uid)
+    }
+    pub fn get_animation_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<AnimationClipAsset>)> {
+        self.inner.read().unwrap().animations.get_by_uid(uid)
     }
     pub fn get_animation(
         &self,

@@ -40,7 +40,8 @@ pub struct Weights {
     pub weights: [f32; 4],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Interpolation {
     #[default]
     Linear,

@@ -150,7 +150,7 @@ impl SlotState {
 #[derive(Clone, Debug)]
 pub struct Timeline {
     slots: Vec<SlotState>,
-    last_token: u64,
+    pub(super) last_token: u64,
     base: Option<usize>,
     signals: Signals,
 }

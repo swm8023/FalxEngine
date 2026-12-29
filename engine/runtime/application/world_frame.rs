@@ -217,6 +217,7 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
     ecs.init_resource::<lod_cut::BindingWork>();
     ecs.init_resource::<lod_cut::BindingStats>();
     demand::init(ecs);
+    crate::animation::init(ecs);
     let mut schedule = Schedule::default();
     // Small passes and ordered structural commits favor a single worker by
     // default. The demand producers have independent access and may run in parallel.
@@ -226,6 +227,9 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
             animation::bind_clips,
             animation::step_animations,
             scene_extensions,
+            crate::animation::bind_characters,
+            crate::animation::step_characters,
+            crate::animation::attach_sockets,
             hierarchy::propagate_dirty_transforms,
             validate_world,
             (
@@ -242,6 +246,7 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
                 evaluate_cells,
                 commit_cells,
                 lod_cut::systems(),
+                crate::animation::commit_palettes,
                 demand::systems(),
                 end_streaming_frame,
             )
@@ -385,7 +390,12 @@ pub(super) fn run(
     dt: f32,
     viewport: Option<([f32; 2], f32)>,
     extract: bool,
+    playing: bool,
 ) -> Output {
+    world.ecs.insert_resource(crate::animation::CharacterFrame {
+        instance: world.instance_id,
+        playing,
+    });
     let mut run = Run::enter(world, assets, lifecycle, dt, viewport);
     let ecs = &mut run.world.ecs;
     ecs.insert_resource(Output {

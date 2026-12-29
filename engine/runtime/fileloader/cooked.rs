@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 pub const MESH_MAGIC: &[u8; 8] = b"FLXMSH01";
 pub const TEXTURE_MAGIC: &[u8; 8] = b"FLXTEX01";
 pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
+pub const ANIMATION_GRAPH_MAGIC: &[u8; 8] = b"FLXAGR01";
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
 const ECS_SCENE_VERSION: u32 = 8;
@@ -1855,6 +1856,7 @@ pub enum CookedAsset {
     Material(ResolvedMaterialV2),
     ShaderLibrary(ShaderLibraryV2),
     AnimationClip(AnimationClipAsset),
+    AnimationGraph(crate::animation::Program),
     UiLayout(UiLayoutAsset),
     Behavior(BehaviorAsset),
     Font(FontAsset),
@@ -1892,6 +1894,7 @@ impl CookedAsset {
             Self::Material(_) => ResourceKind::Material,
             Self::ShaderLibrary(_) => ResourceKind::ShaderLibrary,
             Self::AnimationClip(_) => ResourceKind::AnimationClip,
+            Self::AnimationGraph(_) => ResourceKind::AnimationGraph,
             Self::UiLayout(_) => ResourceKind::UiLayout,
             Self::Behavior(_) => ResourceKind::Behavior,
             Self::Font(_) => ResourceKind::Font,
@@ -1910,6 +1913,12 @@ impl CookedAsset {
             Self::Cell(s) => s.dependencies(),
             Self::Map(m) => m.manifest.dependencies(),
             Self::MapCell(c, _) => c.resources.clone(),
+            Self::AnimationGraph(p) => p
+                .assets()
+                .map(|(uid, _)| uid)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             Self::Texture(_)
             | Self::Ibl(_)
             | Self::ShaderLibrary(_)
@@ -1928,6 +1937,11 @@ impl CookedAsset {
             Self::Material(m) => m.encode(),
             Self::ShaderLibrary(s) => s.encode(),
             Self::AnimationClip(a) => a.encode(),
+            Self::AnimationGraph(p) => {
+                let mut data = ANIMATION_GRAPH_MAGIC.to_vec();
+                serde_json::to_writer(&mut data, p).map_err(|e| Error(e.to_string()))?;
+                Ok(data)
+            }
             Self::UiLayout(u) => u.encode(),
             Self::Behavior(s) => s.encode(),
             Self::Font(f) => f.encode(),
@@ -1951,6 +1965,19 @@ impl CookedAsset {
             ResourceKind::Material => Self::Material(ResolvedMaterialV2::decode(bytes)?),
             ResourceKind::ShaderLibrary => Self::ShaderLibrary(ShaderLibraryV2::decode(bytes)?),
             ResourceKind::AnimationClip => Self::AnimationClip(AnimationClipAsset::decode(bytes)?),
+            ResourceKind::AnimationGraph => {
+                let bytes = bytes
+                    .strip_prefix(ANIMATION_GRAPH_MAGIC)
+                    .ok_or_else(|| Error("invalid animation graph signature or version".into()))?;
+                let plan: crate::animation::Program = serde_json::from_slice(bytes)
+                    .map_err(|e| Error(format!("invalid animation graph: {e}")))?;
+                // Untrusted cooked data must never supply unchecked runtime indices.
+                ensure(
+                    plan == crate::animation::Program::compile(plan.source.clone())?,
+                    "animation graph execution plan does not match its source",
+                )?;
+                Self::AnimationGraph(plan)
+            }
             ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
             ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
             ResourceKind::Font => Self::Font(FontAsset::decode(bytes)?),
@@ -1978,6 +2005,7 @@ impl CookedAsset {
                 b if b == MATERIAL_V2_MAGIC => return Ok(ResourceKind::Material),
                 b if b == SHADER_LIB_V2_MAGIC => return Ok(ResourceKind::ShaderLibrary),
                 b if b == ANIMATION_MAGIC => return Ok(ResourceKind::AnimationClip),
+                b if b == ANIMATION_GRAPH_MAGIC => return Ok(ResourceKind::AnimationGraph),
                 b if b == UI_LAYOUT_MAGIC => return Ok(ResourceKind::UiLayout),
                 b if b == BEHAVIOR_MAGIC => return Ok(ResourceKind::Behavior),
                 b if b == FONT_MAGIC => return Ok(ResourceKind::Font),

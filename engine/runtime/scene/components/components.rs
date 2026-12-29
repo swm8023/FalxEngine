@@ -53,6 +53,9 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<Environment>()?;
     r.register::<BakedLightOccluder>()?;
     r.register::<TransformAnimator>()?;
+    r.register::<crate::animation::CharacterAnimator>()?;
+    r.register::<crate::animation::SkinPart>()?;
+    r.register::<crate::animation::SocketBinding>()?;
     r.register::<Camera>()?;
     r.register::<LodSpec>()?;
     r.register::<CellBox>()?;
@@ -152,6 +155,17 @@ impl Record {
                 && self.components.contains_key(Layout::KEY) == ui,
             &format!("invalid transform for entity {}", self.id),
         )?;
+        if let Some(actor) = self.read::<crate::animation::CharacterAnimator>()? {
+            ensure(
+                !ui && !actor.graph.is_nil()
+                    && actor.stride > 0
+                    && self.read::<AnimatorSpec>()?.is_none(),
+                &format!(
+                    "entity {} needs a valid character graph, positive stride and a single animator",
+                    self.id
+                ),
+            )?;
+        }
         if let Some(behaviors) = self.read::<Behaviors>()? {
             let mut keys = BTreeSet::new();
             for b in behaviors.bindings {

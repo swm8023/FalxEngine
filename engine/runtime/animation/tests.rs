@@ -1,0 +1,494 @@
+use super::*;
+use crate::{
+    application::SimulationTime,
+    ecs::{EcsWorld, IntoScheduleConfigs, Schedule, WorldInstanceId},
+    fileloader::{
+        cooked::{AnimationClipAsset, CookedAsset, MeshAsset, TrackProperty, TransformTrack},
+        uid::{AssetUid, ResourceKind},
+    },
+    rig::{Binding, Node, Rig, Skin},
+    scene::{AssetStore, LocalTransform, Parent, Visibility},
+};
+use glam::{Mat4, Vec3};
+use serde_json::json;
+use std::sync::Arc;
+
+const GRAPH: AssetUid = AssetUid([1; 16]);
+const MESH: AssetUid = AssetUid([2; 16]);
+const MOVE: AssetUid = AssetUid([3; 16]);
+const FIRE: AssetUid = AssetUid([4; 16]);
+
+fn source() -> GraphSource {
+    serde_json::from_value(json!({
+        "uid": GRAPH, "skeleton": MESH,
+        "clips":[
+            {"name":"move","asset":MOVE,"end":1,"motion_bone":"hip",
+             "events":[{"time":0.02,"name":"step"}],
+             "curves":[{"name":"heel","keys":[[0,0],[1,1]]}]},
+            {"name":"fire","asset":FIRE,"end":1,"looping":false,
+             "events":[{"time":0.03,"name":"shot","socket":"muzzle"}]}],
+        "states":[{"name":"moving","pose":{"kind":"clip","clip":"move"}}],
+        "initial":"moving",
+        "masks":[{"name":"upper","branches":[{"bone":"arm"}]}],
+        "slots":[{"name":"weapon","mask":"upper"}],
+        "actions":[{"name":"fire","clip":"fire","slot":"weapon"}],
+        "sockets":[{"name":"muzzle","bone":"arm","translation":[1,0,0]}]
+    }))
+    .unwrap()
+}
+
+fn assets() -> AssetStore {
+    let node = |name: &str, parent| Node {
+        name: name.into(),
+        parent,
+        mesh: None,
+        skin: None,
+        rotation: [0., 0., 0., 1.],
+        translation: [0.; 3],
+        scale: [1.; 3],
+    };
+    let rig = Rig {
+        nodes: vec![
+            node("hip", None),
+            node("arm", Some(0)),
+            node("leg", Some(0)),
+        ],
+        roots: vec![0],
+        skins: vec![Skin {
+            joints: vec![0, 1, 2],
+            skeleton: Some(0),
+            inverse: vec![Mat4::IDENTITY.to_cols_array(); 3],
+        }],
+        diagnostic: None,
+    };
+    let store = AssetStore::default();
+    store.upsert_mesh(
+        MESH,
+        Arc::new(MeshAsset {
+            binding: Some(Box::new(Binding {
+                rig,
+                weights: vec![],
+            })),
+            vertices: vec![],
+            indices: vec![],
+            submeshes: vec![],
+            aabb_min: [0.; 3],
+            aabb_max: [1.; 3],
+        }),
+    );
+    for (uid, name, distance) in [(MOVE, "move", 1.), (FIRE, "fire", 5.)] {
+        let tracks = ["hip", "arm", "leg"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| TransformTrack {
+                target_node: n.to_string(),
+                node_index: Some(i as u32),
+                property: TrackProperty::Translation,
+                interpolation: Default::default(),
+                times: vec![0., 1.],
+                values: vec![[0.; 4], [distance, 0., 0., 0.]],
+            })
+            .collect();
+        store.upsert_animation(
+            uid,
+            Arc::new(AnimationClipAsset {
+                name: name.into(),
+                duration: 1.,
+                looping: true,
+                tracks,
+            }),
+        );
+    }
+    store.upsert_cooked_owned(
+        GRAPH,
+        CookedAsset::AnimationGraph(Program::compile(source()).unwrap()),
+    );
+    store
+}
+
+#[test]
+fn graph_wire_format_is_verified_and_preserves_dependencies() {
+    let asset = CookedAsset::AnimationGraph(Program::compile(source()).unwrap());
+    let mut bytes = asset.encode().unwrap();
+    let decoded = CookedAsset::decode_auto(&bytes).unwrap();
+    assert_eq!(decoded.kind(), ResourceKind::AnimationGraph);
+    assert_eq!(decoded.dependencies(), vec![MESH, MOVE, FIRE]);
+    assert_eq!(decoded.encode().unwrap(), bytes);
+    let mut forged: serde_json::Value = serde_json::from_slice(&bytes[8..]).unwrap();
+    forged["initial"] = json!(999);
+    bytes.truncate(8);
+    serde_json::to_writer(&mut bytes, &forged).unwrap();
+    assert!(CookedAsset::decode_auto(&bytes).is_err());
+}
+
+#[test]
+fn masked_weapon_does_not_override_stride_or_add_root_twice() {
+    let store = assets();
+    let (_, p) = store.get_animation_graph_by_uid(GRAPH).unwrap();
+    let mut a = Player::from_store(p, &store).unwrap();
+    let mut b = Player::bound(a.bindings.clone()).unwrap();
+    a.play("fire").unwrap();
+    let delta = a.advance(0.25).unwrap();
+    a.solve().unwrap();
+    b.advance(0.125).unwrap();
+    b.solve().unwrap();
+    assert!((delta.translation[0] - 0.25).abs() < 1e-5);
+    assert_eq!(a.globals()[0], Mat4::IDENTITY);
+    assert_eq!(a.curve("heel"), Some(0.25));
+    assert_eq!(a.globals()[2].w_axis.x, 0.25);
+    assert_eq!(a.socket("muzzle").unwrap().w_axis.x, 2.25);
+    assert_eq!(b.globals()[2].w_axis.x, 0.125);
+    assert_eq!(a.events.len(), 2);
+    assert_eq!(b.events.len(), 1);
+    a.sample_clip("fire", 0.2).unwrap();
+    assert!(a.events.is_empty());
+}
+
+#[test]
+fn blocked_motion_has_no_debt_and_events_survive_visual_budget() {
+    let mut ecs = EcsWorld::new();
+    init(&mut ecs);
+    let store = assets();
+    ecs.insert_resource(store.clone());
+    ecs.insert_resource(CharacterFrame {
+        instance: WorldInstanceId::next(),
+        playing: false,
+    });
+    ecs.insert_resource(SimulationTime(0.05));
+    let mut cfg = CharacterAnimator::new(GRAPH);
+    cfg.root_motion = true;
+    let actor = ecs
+        .spawn((
+            cfg.clone(),
+            LocalTransform(Default::default()),
+            Visibility(false),
+        ))
+        .id();
+    let child = ecs
+        .spawn((
+            Parent(actor),
+            LocalTransform(Default::default()),
+            SocketBinding {
+                socket: "muzzle".into(),
+            },
+        ))
+        .id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(
+        (
+            bind_characters,
+            step_characters,
+            attach_sockets,
+            commit_palettes,
+        )
+            .chain(),
+    );
+    schedule.run(&mut ecs);
+    assert_eq!(ecs.resource::<AnimationClock>().tick, 0);
+    assert_eq!(
+        ecs.get::<LocalTransform>(child).unwrap().0,
+        Default::default()
+    );
+    let mut live = ecs.get_mut::<RuntimeAnimator>(actor).unwrap();
+    assert!(live.events.is_empty());
+    live.player.play("fire").unwrap();
+    ecs.resource_mut::<CharacterFrame>().playing = true;
+    ecs.resource_mut::<AnimationBudget>().max_visual_solves = 0;
+    ecs.insert_resource(CharacterPhysics(Arc::new(MovementBounds {
+        min: Vec3::splat(-1.),
+        max: Vec3::splat(0.025),
+    })));
+    schedule.run(&mut ecs);
+    assert_eq!(ecs.resource::<AnimationClock>().tick, 3);
+    assert_eq!(
+        ecs.get::<LocalTransform>(actor).unwrap().0.translation[0],
+        0.025
+    );
+    let a = ecs.get::<RuntimeAnimator>(actor).unwrap();
+    assert_eq!(a.events.len(), 2);
+    assert!(a.events[1].socket.is_some());
+    assert_eq!(a.actual.translation[0], 0.);
+    assert!(ecs.get::<LocalTransform>(child).unwrap().0.translation[0] > 1.);
+    ecs.insert_resource(CharacterPhysics::default());
+    schedule.run(&mut ecs);
+    assert!((ecs.get::<LocalTransform>(actor).unwrap().0.translation[0] - 0.075).abs() < 1e-5);
+    assert!(ecs.get::<RuntimeAnimator>(actor).unwrap().events.is_empty());
+    // An incomplete replacement keeps the old graph and its clock alive.
+    let mut replacement = source();
+    replacement.clips[0].asset = AssetUid([5; 16]);
+    store.upsert_cooked_owned(
+        GRAPH,
+        CookedAsset::AnimationGraph(Program::compile(replacement).unwrap()),
+    );
+    schedule.run(&mut ecs);
+    assert_eq!(
+        ecs.get::<RuntimeAnimator>(actor)
+            .unwrap()
+            .player
+            .program()
+            .source
+            .clips[0]
+            .asset,
+        MOVE
+    );
+    ecs.despawn(actor);
+    let new_actor = ecs.spawn((cfg, LocalTransform(Default::default()))).id();
+    schedule.run(&mut ecs);
+    assert!(ecs.get::<RuntimeAnimator>(new_actor).is_none());
+    let (_, clip) = store.get_animation_by_uid(MOVE).unwrap();
+    store.upsert_animation(AssetUid([5; 16]), clip);
+    ecs.resource_mut::<SimulationTime>().0 = 0.;
+    schedule.run(&mut ecs);
+    let fresh = ecs.get::<RuntimeAnimator>(new_actor).unwrap();
+    assert!(fresh.events.is_empty());
+    assert_eq!(
+        fresh.player.program().source.clips[0].asset,
+        AssetUid([5; 16])
+    );
+}
+
+#[test]
+fn graph_replacement_never_recycles_an_action_handle() {
+    let mut ecs = EcsWorld::new();
+    init(&mut ecs);
+    let store = assets();
+    ecs.insert_resource(store.clone());
+    let actor = ecs.spawn(CharacterAnimator::new(GRAPH)).id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(bind_characters);
+    schedule.run(&mut ecs);
+    let stale = ecs
+        .get_mut::<RuntimeAnimator>(actor)
+        .unwrap()
+        .player
+        .play("fire")
+        .unwrap();
+    let mut edited = source();
+    edited.clips[1].end = 0.8;
+    store.upsert_cooked_owned(
+        GRAPH,
+        CookedAsset::AnimationGraph(Program::compile(edited).unwrap()),
+    );
+    schedule.run(&mut ecs);
+    let mut current = ecs.get_mut::<RuntimeAnimator>(actor).unwrap();
+    assert_eq!(current.player.program().source.clips[1].end, 0.8);
+    let active = current.player.play("fire").unwrap();
+    assert!(!current.player.cancel(stale));
+    assert!(current.player.cancel(active));
+}
+
+#[test]
+fn ground_query_uses_actor_space_and_a_miss_releases_the_foot() {
+    let store = assets();
+    let (_, mesh) = store.get_mesh_by_uid(MESH).unwrap();
+    let mut rig = mesh.binding.as_ref().unwrap().rig.clone();
+    rig.nodes[1].translation = [0., -1., 0.];
+    rig.nodes[2].translation = [0., -1., 0.];
+    rig.nodes[2].parent = Some(1);
+    let (_, program) = store.get_animation_graph_by_uid(GRAPH).unwrap();
+    let clips = [MOVE, FIRE].map(|uid| store.get_animation_by_uid(uid).unwrap().1);
+    let mut p = Player::new(program, &rig, clips.to_vec()).unwrap();
+    let feet = FootPlacement(vec![Foot {
+        thigh: "hip".into(),
+        shin: "arm".into(),
+        ankle: "leg".into(),
+        pole: Vec3::Z,
+        weight: 1.,
+        max_distance: 0.75,
+        sole_height: 0.1,
+    }]);
+    let actor = EcsWorld::new().spawn_empty().id();
+    let model = Mat4::from_translation(Vec3::Y * 3.);
+    let floor = MovementBounds {
+        min: Vec3::Y * 1.2,
+        ..Default::default()
+    };
+    p.solve().unwrap();
+    p.place_feet(actor, model, &floor, &feet).unwrap();
+    assert!((p.globals()[2].w_axis.y + 1.7).abs() < 1e-4);
+    p.solve().unwrap();
+    p.place_feet(actor, model, &MovementBounds::default(), &feet)
+        .unwrap();
+    assert_eq!(p.globals()[2].w_axis.y, -2.);
+}
+
+#[test]
+fn rotating_budget_does_not_starve_even_stride_or_drop_events() {
+    let mut ecs = EcsWorld::new();
+    init(&mut ecs);
+    ecs.insert_resource(assets());
+    ecs.insert_resource(CharacterFrame {
+        instance: WorldInstanceId::next(),
+        playing: true,
+    });
+    ecs.insert_resource(SimulationTime(AnimationClock::STEP));
+    ecs.resource_mut::<AnimationBudget>().max_visual_solves = 1;
+    let mut cfg = CharacterAnimator::new(GRAPH);
+    cfg.stride = 2;
+    let actors = [ecs.spawn(cfg.clone()).id(), ecs.spawn(cfg).id()];
+    let mut schedule = Schedule::default();
+    schedule.add_systems((bind_characters, step_characters).chain());
+    for tick in 1..=9 {
+        schedule.run(&mut ecs);
+        assert!(ecs.resource::<AnimationBudget>().solved <= 1);
+        if tick == 2 {
+            for id in actors {
+                assert_eq!(ecs.get::<RuntimeAnimator>(id).unwrap().events.len(), 1);
+            }
+        }
+    }
+    for id in actors {
+        assert_eq!(ecs.get::<RuntimeAnimator>(id).unwrap().solved, 5);
+    }
+}
+
+#[test]
+fn shared_binding_distinct_palettes_and_no_leases_after_unmount() {
+    use crate::{
+        foundation::WorldId,
+        residency::{AssetLifecycleManager, GpuResidencyEvent},
+        scene::{
+            MeshRenderer, World,
+            components::MeshRendererSpec,
+            streaming::{
+                demand,
+                lod_cut::{MeshBinding, step_lod_residency_and_cut},
+            },
+        },
+    };
+    let store = assets();
+    let mut world = World::new(WorldId(1));
+    let mut lifecycle = AssetLifecycleManager::default();
+    let ecs = &mut world.ecs;
+    init(ecs);
+    ecs.insert_resource(CharacterFrame {
+        instance: world.instance_id,
+        playing: true,
+    });
+    ecs.insert_resource(SimulationTime(1. / 60.));
+    ecs.insert_resource(store.clone());
+    let spawn = |ecs: &mut EcsWorld| {
+        let actor = ecs
+            .spawn((CharacterAnimator::new(GRAPH), Visibility(true)))
+            .id();
+        MeshRenderer::install_geometry(ecs, actor, MeshRendererSpec::new(MESH)).unwrap();
+        actor
+    };
+    let a = spawn(ecs);
+    let b = spawn(ecs);
+    let child = ecs
+        .spawn((Parent(a), SkinPart::default(), Visibility(true)))
+        .id();
+    MeshRenderer::install_geometry(ecs, child, MeshRendererSpec::new(MESH)).unwrap();
+    let mut simulation = Schedule::default();
+    simulation.add_systems((bind_characters, step_characters).chain());
+    simulation.run(ecs);
+    assert!(Arc::ptr_eq(
+        &ecs.get::<RuntimeAnimator>(a).unwrap().player.bindings,
+        &ecs.get::<RuntimeAnimator>(b).unwrap().player.bindings
+    ));
+    ecs.get_mut::<RuntimeAnimator>(a)
+        .unwrap()
+        .player
+        .play("fire")
+        .unwrap();
+    simulation.run(ecs);
+    lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
+        uid: MESH,
+        kind: ResourceKind::Mesh,
+        version: 1,
+        vram_bytes: 1024,
+    });
+    step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+    let mut display = Schedule::default();
+    display.add_systems(commit_palettes);
+    display.run(&mut world.ecs);
+    let palette = |e| {
+        world
+            .ecs
+            .get::<MeshBinding>(e)
+            .unwrap()
+            .1
+            .clone()
+            .unwrap()
+            .0
+    };
+    assert_ne!(palette(a)[1], palette(b)[1]);
+    assert_eq!(palette(a)[2], palette(b)[2]);
+    assert_eq!(palette(a), palette(child));
+    demand::test_reconcile(&mut world, &store, &mut lifecycle);
+    assert_eq!(
+        lifecycle
+            .entry(GRAPH, ResourceKind::AnimationGraph)
+            .unwrap()
+            .ref_count,
+        2
+    );
+    world.ecs.despawn(a);
+    world.ecs.despawn(b);
+    demand::test_reconcile(&mut world, &store, &mut lifecycle);
+    for (uid, kind) in [
+        (GRAPH, ResourceKind::AnimationGraph),
+        (FIRE, ResourceKind::AnimationClip),
+        (MOVE, ResourceKind::AnimationClip),
+    ] {
+        assert_eq!(lifecycle.entry(uid, kind).unwrap().ref_count, 0);
+    }
+    assert!(world.ecs.get::<RuntimeAnimator>(a).is_none());
+}
+
+/// Opt in to a repeatable CPU sample. This is not a GPU or a frame-rate target.
+#[test]
+#[ignore = "wall clock microbenchmark"]
+fn animation_cpu_matrix() {
+    use std::time::Instant;
+    let store = assets();
+    let (_, mesh) = store.get_mesh_by_uid(MESH).unwrap();
+    let (_, program) = store.get_animation_graph_by_uid(GRAPH).unwrap();
+    let (_, clip) = store.get_animation_by_uid(MOVE).unwrap();
+    let (_, shot) = store.get_animation_by_uid(FIRE).unwrap();
+    for bones in [50, 100, 200] {
+        let mut rig = mesh.binding.as_ref().unwrap().rig.clone();
+        let mut walk = (*clip).clone();
+        for i in 3..bones {
+            let name = format!("joint{i}");
+            let mut node = rig.nodes[2].clone();
+            node.name = name.clone();
+            rig.nodes.push(node);
+            let mut track = clip.tracks[2].clone();
+            track.node_index = Some(i as u32);
+            track.target_node = name;
+            walk.tracks.push(track);
+        }
+        let mut input = program.source.clone();
+        input.clips[0].motion_bone = None;
+        let proto = Player::new(
+            Arc::new(Program::compile(input).unwrap()),
+            &rig,
+            vec![Arc::new(walk), shot.clone()],
+        )
+        .unwrap();
+        for count in [1, 10, 50, 100, 500, 1000] {
+            let mut players = (0..count)
+                .map(|_| Player::bound(proto.bindings.clone()).unwrap())
+                .collect::<Vec<_>>();
+            let mut elapsed = Vec::new();
+            for step in 0..105 {
+                let start = Instant::now();
+                for p in &mut players {
+                    p.advance(AnimationClock::STEP).unwrap();
+                    p.solve().unwrap();
+                    std::hint::black_box(p.globals());
+                }
+                if step >= 5 {
+                    elapsed.push(start.elapsed().as_micros());
+                }
+            }
+            elapsed.sort_unstable();
+            println!(
+                "actors={count} bones={bones} cpu_us p50={} p95={} p99={}",
+                elapsed[49], elapsed[94], elapsed[98]
+            );
+        }
+    }
+}
