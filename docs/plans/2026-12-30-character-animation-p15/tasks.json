@@ -12,7 +12,7 @@
       "file": "T01.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/tools/resource-build",
         "engine/runtime/fileloader/cooked.rs"
@@ -30,7 +30,7 @@
       "file": "T02.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/constraints.rs",
         "engine/runtime/animation/pose",
@@ -51,7 +51,7 @@
       "file": "T03.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/graph.rs",
         "engine/runtime/animation/graph"
@@ -69,7 +69,7 @@
       "file": "T04.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/timeline.rs",
         "engine/runtime/animation/timeline"
@@ -87,7 +87,7 @@
       "file": "T05.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/render/skinning.rs",
         "engine/runtime/render/skinning",
@@ -107,7 +107,7 @@
       "file": "T06.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/editor/ui/src/panels/animation/StateEditor.tsx",
         "engine/editor/ui/src/panels/animation/GraphCanvas.tsx",
