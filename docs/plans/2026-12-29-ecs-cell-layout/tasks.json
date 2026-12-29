@@ -297,7 +297,9 @@
         "T08"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "df8f7ccafbc3e46fb663b8c8054ab6173fcd39c6",
+      "verification": "原会话第 1 轮 de81579，40 文件在授权范围。父会话复跑运行时 446（含单跑的基准）、编辑器 36、构建 64、Map 会话 2、城市 4、GPU 2、前端 44、迁移 7 项通过。变基前后补丁一致，变基后主机工作区全目标、Wasm Web 和编辑器、TypeScript 及检查器 3 项通过。真实 Map 前端和 13 项城市重型测试未在本批运行。",
       "sessionId": "01a2c2f3-1e73-7693-b017-0303b8c2dafc",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t09",
