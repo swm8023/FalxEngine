@@ -335,19 +335,17 @@ impl BundleInfo {
         }
     }
 
-    /// Internal method to initialize a required component from an [`OwningPtr`]. This should ultimately be called
-    /// in the context of [`BundleInfo::write_components`], via [`RequiredComponentConstructor::initialize`].
+    pub(crate) fn required_constructors(&self) -> &[RequiredComponentConstructor] {
+        &self.required_component_constructors
+    }
+
+    /// Initialize a new component from a required constructor or a typed column.
     ///
     /// # Safety
     ///
-    /// `component_ptr` must point to a required component value that matches the given `component_id`. The `storage_type` must match
-    /// the type associated with `component_id`. The `entity` and `table_row` must correspond to an entity with an uninitialized
-    /// component matching `component_id`.
-    ///
-    /// This method _should not_ be called outside of [`BundleInfo::write_components`].
-    /// For more information, read the [`BundleInfo::write_components`] safety docs.
-    /// This function inherits the safety requirements defined there.
-    pub(crate) unsafe fn initialize_required_component(
+    /// The value, ID and storage type must agree. The matching table column or sparse set
+    /// must exist in this world and the slot for this reserved entity must be uninitialized.
+    pub(crate) unsafe fn initialize_component(
         table: &mut Table,
         sparse_sets: &mut SparseSets,
         change_tick: Tick,
@@ -359,7 +357,7 @@ impl BundleInfo {
         caller: MaybeLocation,
     ) {
         // SAFETY:
-        // - if component_id is in required_components, `BundleInfo::new` ensured that the storage exists
+        // - for contributed components, `BundleInfo::new` ensured that the storage exists
         // - caller ensures row and component_ptr are valid
         unsafe {
             match storage_type {

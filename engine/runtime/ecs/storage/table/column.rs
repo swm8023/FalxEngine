@@ -189,19 +189,64 @@ impl Column {
         caller: MaybeLocation,
     ) {
         self.data.initialize_unchecked(row.index(), data);
+        self.initialize_ticks(row.index(), tick, caller);
+        if let Some(summary_tick) = &self.summary_tick {
+            Self::update_summary_tick(summary_tick, tick);
+        }
+    }
+
+    /// Move one typed, drop-free column into reserved table capacity. A marker has ticks
+    /// but no payload. No pointer escapes this operation.
+    ///
+    /// # Safety
+    /// This must be the column registered for `T`. The range starting at `start` must
+    /// be uninitialized, exclusively borrowed and within the column's capacity.
+    /// The table may expose each row only after all its other columns are initialized.
+    pub(crate) unsafe fn initialize_range<T>(
+        &mut self,
+        start: usize,
+        mut values: alloc::vec::IntoIter<T>,
+        tick: Tick,
+        caller: MaybeLocation,
+    ) {
+        debug_assert_eq!(self.data.layout(), core::alloc::Layout::new::<T>());
+        debug_assert!(!needs_drop::<T>());
+        let len = values.len();
+        if len == 0 {
+            return;
+        }
+        if !self.data.is_zst() {
+            // SAFETY: the iterator uniquely owns len initialized Ts in a separate allocation.
+            // The destination is aligned for T and reserved through start + len. Consume
+            // the iterator here so the moved values are never accessed or dropped again.
+            unsafe {
+                let dst = self.data.get_ptr_mut().as_ptr().cast::<T>().add(start);
+                core::ptr::copy_nonoverlapping(values.as_mut_slice().as_mut_ptr(), dst, len);
+            }
+        }
+        for index in start..start + len {
+            // SAFETY: tick and caller columns share the reserved payload capacity.
+            unsafe { self.initialize_ticks(index, tick, caller) };
+        }
+        if let Some(summary_tick) = &self.summary_tick {
+            Self::update_summary_tick(summary_tick, tick);
+        }
+    }
+
+    /// # Safety
+    /// `index` is an uninitialized slot within the reserved capacity of this column.
+    #[inline]
+    unsafe fn initialize_ticks(&mut self, index: usize, tick: Tick, caller: MaybeLocation) {
         self.added_ticks
-            .initialize_unchecked(row.index(), UnsafeCell::new(tick));
+            .initialize_unchecked(index, UnsafeCell::new(tick));
         self.changed_ticks
-            .initialize_unchecked(row.index(), UnsafeCell::new(tick));
+            .initialize_unchecked(index, UnsafeCell::new(tick));
         self.changed_by
             .as_mut()
             .zip(caller)
             .map(|(changed_by, caller)| {
-                changed_by.initialize_unchecked(row.index(), UnsafeCell::new(caller));
+                changed_by.initialize_unchecked(index, UnsafeCell::new(caller));
             });
-        if let Some(summary_tick) = &self.summary_tick {
-            Self::update_summary_tick(summary_tick, tick);
-        }
     }
 
     /// Overwrites component data to the column at given row. The previous value is dropped.

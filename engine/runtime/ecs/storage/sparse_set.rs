@@ -199,6 +199,32 @@ impl ComponentSparseSet {
         self.entities.is_empty()
     }
 
+    /// Reserve the dense payload, ticks, and reverse index for newly allocated IDs.
+    pub(crate) fn reserve(&mut self, additional: usize, max_index: EntityIndex) {
+        let needed = max_index.index() as usize + 1;
+        let indices = &mut self.sparse.values;
+        indices.reserve(needed.saturating_sub(indices.len()));
+        let capacity = self.entities.capacity();
+        self.entities.reserve(additional);
+        if capacity != self.entities.capacity() {
+            let guard = AbortOnPanic;
+            self.grow_dense(capacity);
+            core::mem::forget(guard);
+        }
+    }
+
+    // The entities vector drives the dense column capacity. Call under AbortOnPanic
+    // directly after its capacity grows, before exposing the set again.
+    fn grow_dense(&mut self, capacity: usize) {
+        let new_capacity = NonZero::new(self.entities.capacity()).unwrap();
+        if let Some(capacity) = NonZero::new(capacity) {
+            // SAFETY: the previous capacity is still the dense column's capacity.
+            unsafe { self.dense.realloc(capacity, new_capacity) };
+        } else {
+            self.dense.alloc(new_capacity);
+        }
+    }
+
     /// Inserts the `entity` key and component `value` pair into this sparse
     /// set.
     ///
@@ -234,14 +260,7 @@ impl ComponentSparseSet {
             // We create an AbortOnPanic guard to force panics to terminate the process if this occurs.
             let _guard = AbortOnPanic;
             if capacity != self.entities.capacity() {
-                // SAFETY: An entity was just pushed onto `entities`, its capacity cannot be zero.
-                let new_capacity = unsafe { NonZero::new_unchecked(self.entities.capacity()) };
-                if let Some(capacity) = NonZero::new(capacity) {
-                    // SAFETY: This is using the capacity of the previous allocation.
-                    unsafe { self.dense.realloc(capacity, new_capacity) };
-                } else {
-                    self.dense.alloc(new_capacity);
-                }
+                self.grow_dense(capacity);
             }
 
             // SAFETY: This entity index does not exist here yet, so there are no duplicates,

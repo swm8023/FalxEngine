@@ -495,6 +495,17 @@ impl Table {
         row
     }
 
+    /// Publish the next reserved row without reallocating the remaining column spans.
+    ///
+    /// # Safety
+    /// All columns must already be initialized at the end of the table and the
+    /// entity must be allocated but not spawned. No other table borrow may be live.
+    #[inline]
+    pub(crate) unsafe fn publish_reserved(&mut self, entity: Entity) {
+        debug_assert!(self.entities.len() < self.capacity());
+        self.entities.push(entity);
+    }
+
     /// Gets the number of entities currently being stored in the table.
     #[inline]
     pub fn entity_count(&self) -> u32 {

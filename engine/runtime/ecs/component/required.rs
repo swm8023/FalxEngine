@@ -67,12 +67,11 @@ impl RequiredComponentConstructor {
             let boxed: Intermediate<Constructor> = Intermediate::new(
                 move |table, sparse_sets, change_tick, table_row, entity, caller| {
                     OwningPtr::make(constructor(), |ptr| {
-                        // SAFETY: This will only be called in the context of `BundleInfo::write_components`, which will
-                        // pass in a valid table_row and entity requiring a C constructor
+                        // SAFETY: initialize requires a reserved row and an entity requiring C.
                         // C::STORAGE_TYPE is the storage type associated with `component_id` / `C`
                         // `ptr` points to valid `C` data, which matches the type associated with `component_id`
                         unsafe {
-                            BundleInfo::initialize_required_component(
+                            BundleInfo::initialize_component(
                                 table,
                                 sparse_sets,
                                 change_tick,
@@ -93,14 +92,9 @@ impl RequiredComponentConstructor {
     }
 
     /// # Safety
-    /// This is intended to only be called in the context of [`BundleInfo::write_components`] to initialized required components.
-    /// Calling it _anywhere else_ should be considered unsafe.
-    ///
-    /// `table_row` and `entity` must correspond to a valid entity that currently needs a component initialized via the constructor stored
-    /// on this [`RequiredComponentConstructor`]. The stored constructor must correspond to a component on `entity` that needs initialization.
-    /// `table` and `sparse_sets` must correspond to storages on a world where `entity` needs this required component initialized.
-    ///
-    /// Again, don't call this anywhere but [`BundleInfo::write_components`].
+    /// Bundle insertion and column spawning must supply the matching world's storages and
+    /// a reserved row for `entity` with this required component still uninitialized.
+    /// The caller must not expose the row until all component writes succeed.
     pub(crate) unsafe fn initialize(
         &self,
         table: &mut Table,

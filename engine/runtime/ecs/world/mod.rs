@@ -1,5 +1,8 @@
 //! Defines the [`World`] and APIs for accessing it directly.
 
+mod column_batch;
+#[cfg(test)]
+mod column_batch_tests;
 pub(crate) mod command_queue;
 mod deferred_world;
 mod entity_access;
@@ -18,6 +21,7 @@ pub use crate::ecs::{
     world::command_queue::CommandQueue,
 };
 pub use bevy_ecs_macros::FromWorld;
+pub use column_batch::*;
 pub use deferred_world::DeferredWorld;
 pub use entity_access::{
     ComponentEntry, DynamicComponentFetch, EntityMut, EntityMutExcept, EntityRef, EntityRefExcept,
@@ -105,6 +109,7 @@ pub struct World {
     pub(crate) archetypes: Archetypes,
     pub(crate) storages: Storages,
     pub(crate) bundles: Bundles,
+    column_layouts: column_batch::ColumnLayouts,
     pub(crate) observers: Observers,
     pub(crate) removed_components: RemovedComponentMessages,
     pub(crate) change_tick: AtomicU32,
@@ -126,6 +131,27 @@ pub struct World {
     command_queue: SyncUnsafeCell<CommandQueue>,
 }
 
+// While flushing a queue or undoing a cancelled spawn, nested flushes may
+// process only commands appended in that scope. Restore the cursor on unwind.
+struct CommandScope<'w> {
+    world: &'w mut World,
+    start: usize,
+}
+
+impl<'w> CommandScope<'w> {
+    fn new(world: &'w mut World) -> Self {
+        let start = world.command_queue_start;
+        world.command_queue_start = world.command_queue.get_mut().len();
+        Self { world, start }
+    }
+}
+
+impl Drop for CommandScope<'_> {
+    fn drop(&mut self) {
+        self.world.command_queue_start = self.start;
+    }
+}
+
 impl Default for World {
     fn default() -> Self {
         let mut world = Self {
@@ -137,6 +163,7 @@ impl Default for World {
             archetypes: Archetypes::new(),
             storages: Default::default(),
             bundles: Default::default(),
+            column_layouts: Default::default(),
             observers: Observers::default(),
             removed_components: Default::default(),
             // Default value is `1`, and `last_change_tick`s default to `0`, such that changes
@@ -3155,33 +3182,13 @@ impl World {
             return;
         }
 
-        // Prevent nested calls to `flush_commands()` from accessing the commands being run now.
-        // Set `command_queue_start` to the end of the buffer,
-        // and use a RAII type to set it back when done.
-        struct Guard<'a> {
-            world: &'a mut World,
-            start: usize,
-        }
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                // Return `command_queue_start` to its original value.
-                // `CommandQueueRunner` will have set `len()` to `start`,
-                // so this will result in a zero-length queue.
-                debug_assert_eq!(self.world.command_queue.get_mut().len(), self.start);
-                self.world.command_queue_start = self.start;
-            }
-        }
-
-        let start = self.command_queue_start;
-        let end = self.command_queue.get_mut().len();
-        let guard = Guard { world: self, start };
-        guard.world.command_queue_start = end;
+        let guard = CommandScope::new(self);
+        let start = guard.start;
 
         // SAFETY:
         // * The world's command queue is always returned
-        // * `start` was set by a call to `flush_commands` to equal `end`,
-        //   so any new commands started there
-        // * `command_queue_start = end` prevents nested calls from accessing commands between `start` and `command_queue.len`
+        // * `start` is a command boundary and the scope hides all commands
+        //   already queued from nested flushes until the runner is dropped.
         let mut runner = unsafe {
             CommandQueueRunner::new(
                 &mut *guard.world,
@@ -3190,6 +3197,8 @@ impl World {
             )
         };
         runner.run(|world| Some(world));
+        drop(runner);
+        debug_assert_eq!(guard.world.command_queue.get_mut().len(), start);
     }
 
     /// Returns false if there are any commands in the queue.

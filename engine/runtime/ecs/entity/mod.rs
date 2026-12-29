@@ -966,7 +966,7 @@ impl Entities {
 
     /// Ensures the index is within the bounds of [`Self::meta`], expanding it if necessary.
     #[inline]
-    fn ensure_index_index_is_valid(&mut self, index: EntityIndex) {
+    pub(crate) fn ensure_index_index_is_valid(&mut self, index: EntityIndex) {
         #[cold] // to help with branch prediction
         fn expand(meta: &mut Vec<EntityMeta>, len: usize) {
             meta.resize(len, EntityMeta::FRESH);

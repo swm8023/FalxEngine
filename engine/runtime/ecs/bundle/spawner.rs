@@ -11,7 +11,7 @@ use crate::ecs::{
     lifecycle::{AddEvent, InsertEvent, ADD, INSERT},
     relationship::RelationshipHookMode,
     storage::Table,
-    world::{unsafe_world_cell::UnsafeWorldCell, World},
+    world::{unsafe_world_cell::UnsafeWorldCell, DeferredWorld, World},
 };
 
 // SAFETY: We have exclusive world access so our pointers can't be invalidated externally
@@ -43,6 +43,26 @@ impl<'w> BundleSpawner<'w> {
         bundle_id: BundleId,
         change_tick: Tick,
     ) -> Self {
+        // SAFETY: the bundle is registered in this world by the caller.
+        let archetype_id = unsafe { Self::prepare(world, bundle_id) };
+        let archetype = &mut world.archetypes[archetype_id];
+        let table = &mut world.storages.tables[archetype.table_id()];
+        Self {
+            // SAFETY: prepare cannot invalidate a bundle.
+            bundle_info: unsafe { world.bundles.get_unchecked(bundle_id) }.into(),
+            table: table.into(),
+            archetype: archetype.into(),
+            change_tick,
+            world: world.as_unsafe_world_cell(),
+        }
+    }
+
+    /// Resolve the cached spawn edge and emit the archetype event once, for either input layout.
+    ///
+    /// # Safety
+    /// `bundle_id` must be registered in `world`.
+    #[inline]
+    pub(crate) unsafe fn prepare(world: &mut World, bundle_id: BundleId) -> ArchetypeId {
         // SAFETY: bundle exists per precondition
         let bundle_info = unsafe { world.bundles.get_unchecked(bundle_id) };
         // SAFETY: retrieved from same world in previous line
@@ -56,23 +76,8 @@ impl<'w> BundleSpawner<'w> {
             )
         };
 
-        let archetype = &mut world.archetypes[new_archetype_id];
-        let table = &mut world.storages.tables[archetype.table_id()];
-        let spawner = Self {
-            bundle_info: bundle_info.into(),
-            table: table.into(),
-            archetype: archetype.into(),
-            change_tick,
-            world: world.as_unsafe_world_cell(),
-        };
         if is_new_created {
-            // SAFETY:
-            // - we have exclusive ownership of the world and hold no references to command queue or component data
-            // - as this goes through `DeferredWorld`, our pointers will not be invalidated
-            // SAFETY:
-            // - we have exclusive ownership of the world and hold no references to command queue or component data
-            // - as this goes through `DeferredWorld`, our pointers will not be invalidated
-            let mut world = unsafe { spawner.world.into_deferred() };
+            let mut world = DeferredWorld::from(world);
             // SAFETY: the ARCHETYPE_CREATED event_key corresponds to the ArchetypeCreated event's type
             unsafe {
                 world.trigger_raw(
@@ -83,7 +88,7 @@ impl<'w> BundleSpawner<'w> {
                 );
             }
         }
-        spawner
+        new_archetype_id
     }
 
     #[inline]
@@ -155,10 +160,24 @@ impl<'w> BundleSpawner<'w> {
             location
         };
 
-        // SAFETY: We have no outstanding mutable references to world as they were dropped
-        let mut deferred_world = unsafe { self.world.into_deferred() };
-        // SAFETY: `DeferredWorld` cannot provide mutable access to `Archetypes`.
-        let archetype = unsafe { self.archetype.as_ref() };
+        // SAFETY: the row and location are complete and all storage borrows have ended.
+        unsafe { Self::notify(self.world, self.archetype.as_ref(), bundle_info, entity, caller) };
+        location
+    }
+
+    /// # Safety
+    /// `entity` must be fully spawned with this bundle and archetype in `world`.
+    /// Only immutable metadata borrows may be live across hooks and observers.
+    #[inline]
+    pub(crate) unsafe fn notify(
+        world: UnsafeWorldCell<'_>,
+        archetype: &Archetype,
+        bundle_info: &BundleInfo,
+        entity: Entity,
+        caller: MaybeLocation,
+    ) {
+        // SAFETY: only metadata borrows remain and DeferredWorld cannot change that metadata.
+        let mut deferred_world = unsafe { world.into_deferred() };
         // SAFETY: All components in the bundle are guaranteed to exist in the World
         // as they must be initialized before creating the BundleInfo.
         unsafe {
@@ -201,9 +220,7 @@ impl<'w> BundleSpawner<'w> {
                     caller,
                 );
             }
-        };
-
-        location
+        }
     }
 
     /// # Safety

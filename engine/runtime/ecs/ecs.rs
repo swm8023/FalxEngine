@@ -130,7 +130,10 @@ pub use self::prelude::{
     Added, Bundle, Changed, Commands, IntoScheduleConfigs, Or, Query, Res, ResMut, Resource,
     Schedule, With, Without,
 };
-pub use self::world::World as EcsWorld;
+pub use self::world::{
+    ColumnBatch, ColumnBatchError, ColumnBatchStats, ColumnReservation, ColumnStats, ColumnWrite,
+    SpawnedColumnBatch, World as EcsWorld,
+};
 
 use crate::foundation::{Error, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
