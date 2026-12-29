@@ -13,6 +13,7 @@
 限父会话分配的独立工作树。以下范围只改与本任务直接相关的调用点和测试。需要扩大范围时先反馈文件与原因。
 
 - `engine/runtime/foundation/math.rs`
+- `engine/runtime/scene/components/components.rs` 仅允许更新 `pose_source_roundtrip_preserves_defaults_and_fixed_axis_radians` 测试中读取紧凑世界矩阵的方式，保留原参考矩阵和精度断言。
 - `engine/runtime/scene/hierarchy.rs`
 - `engine/runtime/scene/scene.rs`
 - `engine/runtime/scene/streaming`

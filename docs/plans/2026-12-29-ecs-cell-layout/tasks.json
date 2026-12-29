@@ -109,7 +109,9 @@
         "T03"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "4c0df02eafbe72e9f25e12ea0af962b8668484eb",
+      "verification": "第 1 轮，13 个授权文件，变基补丁等价。父会话复验 hierarchy_layout 3、运行时 hierarchy 12、worldHierarchy 9 项通过。第二批联合 Release 的 falx-build、falx-editor、falx-runtime 库及 ecs_document、cell_columns、hierarchy_layout 共 558 项通过，单线程独占补跑 compare_rules 和 hierarchy_layout 2 项均通过。前端层级 9 项、迁移与生成器 78 项和工作区全目标编译检查通过。",
       "sessionId": "01a2c28c-e0fc-73c1-8b4f-0a4d08948144",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t04",
@@ -220,6 +222,7 @@
       "status": "pending",
       "ownedFiles": [
         "engine/runtime/foundation/math.rs",
+        "engine/runtime/scene/components/components.rs",
         "engine/runtime/scene/hierarchy.rs",
         "engine/runtime/scene/scene.rs",
         "engine/runtime/scene/streaming",
