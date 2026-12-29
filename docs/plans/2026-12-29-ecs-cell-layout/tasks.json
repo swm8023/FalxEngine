@@ -349,7 +349,12 @@
         "T09"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c31e-b5d7-7811-8ebd-b448ed69161c",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t10",
+      "worktree": ".worktree/ecs-cell-layout-t10",
+      "baseCommit": "faa20783f904cd065b179afa14a6aebae36252fd",
       "ownedFiles": [
         "engine/runtime/application",
         "engine/runtime/scene/streaming",
@@ -374,7 +379,12 @@
         "T09"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c31e-cabe-7ef2-9367-ab8e2f368e8b",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t11",
+      "worktree": ".worktree/ecs-cell-layout-t11",
+      "baseCommit": "faa20783f904cd065b179afa14a6aebae36252fd",
       "ownedFiles": [
         "engine/runtime/scene/components",
         "engine/runtime/fileloader/ecs_asset.rs",
