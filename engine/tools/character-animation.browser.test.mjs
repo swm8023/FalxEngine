@@ -47,6 +47,7 @@ test("edit, sample and save a graph, then inspect two live actors and stop Play"
     await seek.fill("0.25");
     await weights.filter({ hasText: "Fire" }).waitFor();
     await weights.filter({ hasText: "Walk" }).waitFor();
+    await page.locator('#viewport[data-assets-settled="true"][data-pso-warm="true"]').waitFor();
     await page.getByLabel("叠加动作").selectOption({ label: "仅状态机" });
     await page.getByRole("button", { name: "暂停预览" }).click();
     await page.locator(".ag-clip-list button").filter({ hasText: "Walk" }).click();
@@ -66,7 +67,14 @@ test("edit, sample and save a graph, then inspect two live actors and stop Play"
     assert.equal(await actors.locator("option").count(), 2);
     await actors.selectOption({ index: 1 });
     await live.waitFor();
-    await page.getByRole("button", { name: "暂停回看", exact: true }).click();
+    const panel = page.locator(".ag-play");
+    // The tab bar must never clip the controls of a short native viewport.
+    if (!port) await page.setViewportSize({ width: 1280, height: 740 });
+    await page.waitForFunction(() => {
+      const p = document.querySelector(".ag-play");
+      return p && p.getBoundingClientRect().top >= p.parentElement.getBoundingClientRect().top;
+    });
+    await panel.getByRole("button", { name: "暂停回看", exact: true }).click();
     await page.getByLabel("诊断历史").waitFor();
     await page.locator("#vt-stop").click();
     await page.locator("#animation-inspect").waitFor({ state: "detached" });

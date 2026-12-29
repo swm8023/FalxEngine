@@ -125,9 +125,14 @@
 .ag-weight progress::-webkit-progress-bar { background: #303846; border-radius: 3px; }
 .ag-weight progress::-webkit-progress-value { background: var(--mint); border-radius: 3px; }
 .ag-weight[data-slot="true"] progress::-webkit-progress-value { background: #cfabff; }
-.ag-play { position: absolute; left: 8px; bottom: 8px; z-index: 8; max-width: calc(100% - 16px); }
+.ag-play {
+  position: absolute; left: 8px; bottom: 8px; z-index: 8;
+  display: flex; flex-direction: column; align-items: flex-start;
+  max-width: calc(100% - 16px); max-height: calc(100% - 16px);
+}
+.ag-play > button { flex: none; }
 .ag-play aside {
-  width: min(320px, 85cqw); max-height: min(460px, 60vh, 75cqh); overflow: auto; padding: 10px; margin-top: 4px;
+  width: min(320px, 85cqw); min-height: 0; max-height: 460px; overflow: auto; padding: 10px; margin-top: 4px;
   border-radius: 6px; border: var(--panel-line); box-shadow: var(--shadow-pop);
 }
 .ag-play aside > :is(input, select) { width: 100%; margin: 6px 0; }
