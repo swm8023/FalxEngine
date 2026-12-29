@@ -450,7 +450,9 @@
         "T11"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "0cac1dc02184992cb2738fe67a52ece849577546",
+      "verification": "原会话第 1 轮 1720cca，12 个授权文件，变基前后内容相同。父会话复跑 map_cache 15、map_delivery 3、编辑器库 38 项。扩大验证去重后 CLI 53 项（含单独运行的 DX12，未运行会改写样例的生成测试）、构建库 64、map_delivery 3、编辑器库 38，合计 158 项通过。Web 常规 4 项和隔离副本四地图 1 项通过。主机工作区全目标检查和 git diff --check 通过。",
       "sessionId": "01a2c354-cb7c-7923-9097-cbe6a39f8aaa",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t13",
