@@ -1,4 +1,5 @@
 import { WindowControls } from "./WindowControls";
+import { graphHistory, graphTabUid, hasDrafts, useGraphDocuments } from "@/core/animationDocuments";
 import React, { useState } from "react";
 import { Icon } from "@/components/Icon";
 import { Dropdown } from "@/components/Dropdown";
@@ -48,6 +49,10 @@ export const HeaderBar: React.FC = () => {
     resetLayout,
   } = useWorkbenchStore();
   const pushLog = useConsoleStore((s) => s.push);
+  const graphUid = useEditorStore(s => graphTabUid(s.activeTabId));
+  const graph = useGraphDocuments(docs => docs[graphUid]);
+  const drafts = useGraphDocuments(hasDrafts);
+  const dirty = drafts || snapshot.dirty;
   const [exportProfiler, setExportProfiler] = useState(false);
   const [exportProfilerPort, setExportProfilerPort] = useState(9100);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
@@ -71,6 +76,10 @@ export const HeaderBar: React.FC = () => {
 
   const runRescan = async () => {
     if (!bridge) return;
+    if (drafts) {
+      pushLog("请先保存动画图或关闭草稿，再重新扫描工程", "warn");
+      return;
+    }
     try {
       await bridge.rescanProject();
       thumbnailPipeline.resetForProject();
@@ -96,6 +105,7 @@ export const HeaderBar: React.FC = () => {
   };
 
   const runUndo = () => {
+    if (graphUid) return graphHistory(graphUid, "undo");
     if (!bridge) return;
     try {
       bridge.undo();
@@ -106,6 +116,7 @@ export const HeaderBar: React.FC = () => {
   };
 
   const runRedo = () => {
+    if (graphUid) return graphHistory(graphUid, "redo");
     if (!bridge) return;
     try {
       bridge.redo();
@@ -279,10 +290,10 @@ export const HeaderBar: React.FC = () => {
       <div className="header-spacer" />
 
       <div className="project-pill" title="当前后端托管的单项目工程状态">
-        <span className={`save-dot${snapshot.dirty ? " dirty" : ""}`} />
+        <span className={`save-dot${dirty ? " dirty" : ""}`} />
         <strong id="project-name">{snapshot.name}</strong>
         <span id="saved-state" className="pill-meta">
-          {isReadOnly ? "只读" : snapshot.dirty ? "未保存" : "已保存"}
+          {isReadOnly ? "只读" : dirty ? "未保存" : "已保存"}
         </span>
         <span className="pill-sep" />
         <span id="storage-name" className="pill-meta">
@@ -345,7 +356,7 @@ export const HeaderBar: React.FC = () => {
           type="button"
           className="btn ghost icon-only"
           title="撤销 (Ctrl+Z)"
-          disabled={!snapshot.undo}
+          disabled={graph ? !graph.undo.length : !snapshot.undo}
           onClick={runUndo}
         >
           <Icon name="undo" />
@@ -355,7 +366,7 @@ export const HeaderBar: React.FC = () => {
           type="button"
           className="btn ghost icon-only"
           title="重做 (Ctrl+Y)"
-          disabled={!snapshot.redo}
+          disabled={graph ? !graph.redo.length : !snapshot.redo}
           onClick={runRedo}
         >
           <Icon name="redo" />

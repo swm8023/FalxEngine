@@ -1,4 +1,7 @@
 import { MotionViewport } from "./MotionPreview";
+import { AnimationWorkbench } from "./animation/AnimationWorkbench";
+import { PlayDiagnostics } from "./animation/Diagnostics";
+import { useGraphDocuments } from "@/core/animationDocuments";
 import { sendHost } from "@/core/nativeEngine";
 import React, { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -93,6 +96,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
   const shader = useStreamProgressStore((s) => s.shader);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  const animation = activeTab.kind === "animation";
+  const graphDocs = useGraphDocuments();
   const [modelInfo, setModelInfo] = useState<ModelInspection | null>(null);
   const activeButton = useRef<HTMLButtonElement>(null);
 
@@ -220,6 +225,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       if (ev.data) send({ type: "text_input", text: ev.data });
     };
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.target instanceof Element && ev.target.closest(".ag-play")) return;
       if (composing || ev.isComposing || ev.key === "Process") return;
       if (ev.code === "Escape") {
         if (ev.shiftKey) {
@@ -255,6 +261,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       }
     };
     const onKeyUp = (ev: KeyboardEvent) => {
+      if (ev.target instanceof Element && ev.target.closest(".ag-play")) return;
       if (composing || ev.isComposing || ev.key === "Process") return;
       const key = mapPlayKeyCode(ev.code);
       if (key) send({ type: "key_up", key });
@@ -331,7 +338,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
               className={`editor-tab tab${tab.id === activeTabId ? " active" : ""}`}
               onClick={() => activateTab(tab.id)}
             >
-              <span>{tab.label}</span>
+              <span>{tab.label}{tab.kind === "animation" && graphDocs[tab.uid]?.source !== graphDocs[tab.uid]?.saved ? " *" : ""}</span>
               {tab.id !== "scene" && (
                 <span
                   className="tab-close"
@@ -360,7 +367,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
             scene={snapshot.activeScene} canvasRef={canvasRef} />
         </SceneToolbar>
       )}
-      <div className="viewport-stage">
+      <div className={animation ? "viewport-stage ag-stage" : "viewport-stage"}>
         <div
           id="viewport-3d-wrap"
           className="viewport-wrap"
@@ -368,7 +375,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
         >
           <canvas id="viewport" tabIndex={0} ref={canvasRef} className="viewport-canvas"
             data-flying={!!navigating} data-scene={sceneNavigation} data-play-status={playStatus}
-            data-render-scale={renderScale} aria-label={activeTab.kind === "ui" ? "UI 只读预览" : "场景视口"} style={activeTab.kind === "ui" ? { pointerEvents: "none" } : undefined} />
+            data-render-scale={renderScale} aria-label={animation ? "角色动画预览" : activeTab.kind === "ui" ? "UI 只读预览" : "场景视口"} style={activeTab.kind === "ui" ? { pointerEvents: "none" } : undefined} />
           {sceneNavigation && !isPlaying && bridge && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
           <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError}>
             {bootError ? `初始化失败: ${bootError}` : bridge?.mode === "native" ? "正在加载原生视口…" : startup}
@@ -472,7 +479,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           {activeTab.kind==="model" && modelInfo?.uid===activeTab.uid && bridge && !isMock &&
             !!(modelInfo.binding_error || modelInfo.info?.skins.length || modelInfo.animations.length || modelInfo.sub_assets.filter(s=>s.kind==="Mesh").length>1) &&
             <MotionViewport key={activeTab.uid} model={modelInfo} bridge={bridge} />}
-          {!isPlaying && activeTab.kind !== "ui" && (
+          {isPlaying && bridge?.animationGraph && <PlayDiagnostics bridge={bridge} />}
+          {!isPlaying && !animation && activeTab.kind !== "ui" && (
             <div className="vp-hud-bl">
               <span>{sceneNavigation
                 ? navigating ? `WASD 移动 · Q/E 升降 · 滚轮调速 · ${navigating === "held" ? "松开右键退出" : "Esc 退出"}`
@@ -491,6 +499,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
         </div>
 
         {activeTab.kind === "texture" && <TextureEditorView key={projectEpoch + ":" + activeTab.uid} uid={activeTab.uid} />}
+        {animation && bridge && <AnimationWorkbench key={projectEpoch + ":" + activeTab.uid} uid={activeTab.uid} bridge={bridge} />}
       </div>
     </>
   );

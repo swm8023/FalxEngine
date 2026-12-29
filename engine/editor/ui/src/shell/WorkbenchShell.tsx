@@ -90,6 +90,10 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   const clearUnreadErrors = useConsoleStore((s) => s.clearUnreadErrors);
   const mode = useEditorStore((s) => s.bridge?.mode || "wasm");
   const isReadOnly = useEditorStore((s) => s.isReadOnly);
+  // The animation tab can borrow the full workspace without rewriting the
+  // user's persisted dock sizes or focus mode.
+  const studio = useEditorStore(s => s.activeTabId.startsWith("animation:"));
+  const hideBottom = useEditorStore(s => s.animationWide && s.activeTabId.startsWith("animation:"));
 
   const leftPanels = panelRegistry.byRegion("left");
   const rightPanels = panelRegistry.byRegion("right");
@@ -99,9 +103,9 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   const activeRight = rightPanels.find((p) => p.id === wb.rightPanel) || rightPanels[0];
   const activeBottom = bottomPanels.find((p) => p.id === wb.bottomPanel) || bottomPanels[0];
 
-  const showLeft = !wb.focusMode && wb.leftOpen && Boolean(activeLeft);
-  const showRight = !wb.focusMode && wb.rightOpen && Boolean(activeRight);
-  const showBottom = !wb.focusMode && wb.bottomOpen && Boolean(activeBottom);
+  const showLeft = !studio && !wb.focusMode && wb.leftOpen && Boolean(activeLeft);
+  const showRight = !studio && !wb.focusMode && wb.rightOpen && Boolean(activeRight);
+  const showBottom = !hideBottom && !wb.focusMode && wb.bottomOpen && Boolean(activeBottom);
 
   const LeftComp = activeLeft?.render;
   const RightComp = activeRight?.render;
@@ -113,7 +117,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 
       <div className="workbench" id="workbench">
         {/* Left Activity Rail */}
-        <nav className="rail rail-left" id="left-rail" aria-label="左侧工具栏">
+        <nav className="rail rail-left" id="left-rail" aria-label="左侧工具栏" hidden={studio}>
           {leftPanels.map((p) => (
             <button
               key={p.id}
@@ -182,7 +186,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
             />
           )}
 
-          {!wb.focusMode && (
+          {!hideBottom && !wb.focusMode && (
             <section
               id="bottom-dock"
               className={`bottom-dock${!wb.bottomOpen ? " collapsed" : ""}${
@@ -272,7 +276,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         </aside>
 
         {/* Right Tool Rail */}
-        <nav className="rail rail-right" id="right-rail" aria-label="右侧工具栏">
+        <nav className="rail rail-right" id="right-rail" aria-label="右侧工具栏" hidden={studio}>
           {rightPanels.map((p) => (
             <button
               key={p.id}

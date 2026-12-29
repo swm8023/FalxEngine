@@ -1,6 +1,7 @@
 import type { RuntimeHandle } from "./projectStorage";
 import { useConsoleStore } from "./consoleStore";
 import { useEditorStore } from "./editorStore";
+import { hasDrafts, useGraphDocuments } from "./animationDocuments";
 
 type WebView = EventTarget & { postMessage(message: unknown): void };
 const host = (window as Window & { chrome?: { webview?: WebView } }).chrome?.webview;
@@ -151,7 +152,7 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
     output = result.bytes;
     if (name === "editor_geometry" || name === "editor_outline") return new Float32Array(result.value);
     if (name === "editor_texture_mip") return result.value ? new Uint8Array(result.value) : undefined;
-    if (!/^(engine_|editor_(pick|post_warning|ortho_height|rg_|read_file|state|pending_scene_deps|play_state|push_input|get_shader_schemas|inspect_material|get_debug_view_mode))/.test(name)) snapshot = undefined;
+    if (!/^(engine_|editor_(pick|post_warning|ortho_height|rg_|read_file|state|pending_scene_deps|play_state|push_input|get_shader_schemas|inspect_material|get_debug_view_mode|animation_graph))/.test(name)) snapshot = undefined;
     return result.value;
   }
   const state = () => {
@@ -276,12 +277,12 @@ export async function prepareToLeave(action: string) {
   const finish = stopRecording;
   if (finish && !window.confirm("正在录制 Profiler。停止采集并写入录制尾块后" + action + "？")) return false;
   const editor = useEditorStore.getState();
-  if (editor.snapshot.dirty) {
+  if (editor.snapshot.dirty || hasDrafts(useGraphDocuments.getState())) {
     if (!window.confirm("有未保存的更改。保存并" + action + "？")) return false;
     try {
       await editor.bridge!.saveProject();
       editor.syncFromBridge();
-      if (useEditorStore.getState().snapshot.dirty) return false;
+      if (useEditorStore.getState().snapshot.dirty || hasDrafts(useGraphDocuments.getState())) return false;
     } catch (err) {
       useConsoleStore.getState().push("保存失败 · " + String(err), "error");
       return false;

@@ -1,0 +1,227 @@
+import type { EngineBridge } from "./engineBridge";
+import type { ModelInspection } from "./types";
+
+// Keep the wire format identical to runtime/animation/schema.rs. Editor selection,
+// playback overrides and undo history never travel in the source document.
+export type Value = { float: number } | { bool: boolean } | { int: number } | { trigger: boolean };
+export type ValueKind = "float" | "int" | "bool" | "trigger";
+export type Parameter = { name: string; default: Value };
+export type Marker = { name: string; time: number };
+export type Notify = Marker & { end: number | null; socket: string | null; payload: unknown };
+export type Pair = [number, number];
+export type Vec3 = [number, number, number];
+export type Curve = { name: string; keys: Pair[] };
+export type MotionKey = { time: number; translation: Vec3; yaw: number };
+export type Clip = {
+  name: string; asset: string; start: number; end: number; speed: number; looping: boolean;
+  markers: Marker[]; events: Notify[]; curves: Curve[]; motion: MotionKey[]; motion_bone: string | null;
+};
+export type BlendPoint = { x: number; y: number; clip: string };
+export type Pose =
+  | { kind: "clip"; clip: string }
+  | { kind: "blend1d"; x: string; samples: BlendPoint[] }
+  | { kind: "blend2d"; x: string; y: string; samples: BlendPoint[] }
+  | { kind: "select"; parameter: string; off: string; on: string };
+export type Condition = { parameter: string; op: "eq" | "ne" | "lt" | "le" | "gt" | "ge"; value: Value };
+export type Transition = {
+  from: string; to: string; duration: number; exit_phase: number | null; conditions: Condition[];
+};
+export type Action = {
+  name: string; slot: string; clip: string; priority: number; fade_in: number; fade_out: number;
+  sections: Marker[]; cancel: Pair[]; blocks: string[];
+};
+export type GraphSource = {
+  uid: string; skeleton: string; parameters: Parameter[]; clips: Clip[];
+  states: { name: string; pose: Pose }[]; initial: string; transitions: Transition[];
+  masks: { name: string; branches: { bone: string; weight: number }[] }[];
+  slots: { name: string; mask: string | null; additive: boolean }[];
+  actions: Action[];
+  sockets: { name: string; bone: string; translation: Vec3; rotation: [number, number, number, number] }[];
+};
+export type Snapshot = {
+  uid: string;
+  graph: {
+    state: string; parameters: Inputs; leader: string; phase: number; time: number; marker: string | null;
+    transition: { from: string; to: string; progress: number } | null;
+  };
+  samples: { clip: number; time: number; weight: number; slot: number | null }[];
+  events: { clip: number; notify: number; token: number; cycle: number; edge: string; offset: number }[];
+  actions: {
+    active: { name: string; token: number; slot: string; clip: string; section: string | null; cancel_window: boolean; weight: number }[];
+    windows: unknown[]; markers: { name: string; offset: number }[];
+  };
+  motion: { translation: Vec3; yaw: number };
+  sockets: Record<string, number[]>;
+  ik?: { aim: number; limbs: number };
+};
+export type Instance = { entity: string; name: string; graph: string; error: string | null; snapshot: Snapshot | null };
+export type Inputs = Record<string, Value>;
+export type GraphRequest =
+  | { op: "read"; uid: string }
+  | { op: "write" | "validate"; source: GraphSource }
+  | { op: "preview"; source: GraphSource; time: number; parameters: Inputs; action?: string }
+  | { op: "inspect" };
+export type GraphReply = {
+  read: GraphSource;
+  validate: { ok: true };
+  write: { path: string; content: string };
+  preview: Snapshot;
+  inspect: Instance[];
+};
+
+export function newGraph(skeleton = ""): GraphSource {
+  return {
+    uid: crypto.randomUUID(), skeleton, parameters: [], clips: [], states: [], initial: "",
+    transitions: [], masks: [], slots: [], actions: [], sockets: [],
+  };
+}
+
+export function unique(items: { name: string }[], name: string) {
+  const names = new Set(items.map(item => item.name));
+  let suffix = 1;
+  let candidate = name;
+  while (names.has(candidate)) candidate = name + "_" + ++suffix;
+  return candidate;
+}
+
+export function appendClip(graph: GraphSource, asset: string, label: string, duration: number) {
+  const name = unique(graph.clips, label || "Clip");
+  graph.clips.push({
+    name, asset, start: 0, end: duration, speed: 1, looping: true,
+    markers: [], events: [], curves: [], motion: [], motion_bone: null,
+  });
+  if (!graph.states.length) {
+    graph.states.push({ name, pose: { kind: "clip", clip: name } });
+    graph.initial = name;
+  }
+}
+
+export type NamedList = Exclude<keyof GraphSource, "uid" | "skeleton" | "initial" | "transitions">;
+
+// Rename only the appropriate reference domain. For example, an event name
+// or an arbitrary payload string is never a reference to a clip.
+export function rename(graph: GraphSource, list: NamedList, index: number, next: string) {
+  const item = graph[list][index];
+  const old = item.name;
+  item.name = next;
+  if (list === "states") {
+    if (graph.initial === old) graph.initial = next;
+    for (const t of graph.transitions) {
+      if (t.from === old) t.from = next;
+      if (t.to === old) t.to = next;
+    }
+  } else if (list === "clips") {
+    for (const { pose } of graph.states) {
+      if (pose.kind === "clip") {
+        if (pose.clip === old) pose.clip = next;
+      } else if (pose.kind === "select") {
+        if (pose.on === old) pose.on = next;
+        if (pose.off === old) pose.off = next;
+      } else {
+        for (const s of pose.samples) if (s.clip === old) s.clip = next;
+      }
+    }
+    for (const action of graph.actions) if (action.clip === old) action.clip = next;
+  } else if (list === "parameters") {
+    for (const { pose } of graph.states) {
+      if ("x" in pose && pose.x === old) pose.x = next;
+      if ("y" in pose && pose.y === old) pose.y = next;
+      if ("parameter" in pose && pose.parameter === old) pose.parameter = next;
+    }
+    for (const t of graph.transitions)
+      for (const c of t.conditions) if (c.parameter === old) c.parameter = next;
+  } else if (list === "slots") {
+    for (const a of graph.actions) {
+      if (a.slot === old) a.slot = next;
+      a.blocks = a.blocks.map(s => s === old ? next : s);
+    }
+  } else if (list === "masks") {
+    for (const s of graph.slots) if (s.mask === old) s.mask = next;
+  } else if (list === "sockets") {
+    for (const clip of graph.clips)
+      for (const event of clip.events) if (event.socket === old) event.socket = next;
+  }
+}
+
+export const valueKind = (v: Value) => Object.keys(v)[0] as ValueKind;
+export const scalar = (v: Value) => Number(Object.values(v)[0]);
+export function asValue(kind: ValueKind, number = 0): Value {
+  switch (kind) {
+    case "bool": return { bool: !!number };
+    case "trigger": return { trigger: !!number };
+    case "int": return { int: Math.trunc(number) };
+    case "float": return { float: number };
+  }
+}
+
+export function previewInputs(graph: GraphSource, overrides: Inputs): Inputs {
+  return Object.fromEntries(graph.parameters.map(p => {
+    const v = Object.hasOwn(overrides, p.name) && overrides[p.name];
+    return [p.name, v && valueKind(v) === valueKind(p.default) ? v : p.default];
+  }));
+}
+
+export const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(n, hi));
+export function duration(clip?: Clip) {
+  // Rust subtracts two f32 source times. Matching it prevents an end key
+  // on a trimmed range from rounding past the accepted interval on save.
+  return clip ? Math.max(0, Math.fround(Math.fround(clip.end) - Math.fround(clip.start))) : 0;
+}
+
+export type Handle = "move" | "start" | "end";
+export function retime(
+  range: { time: number; end?: number | null }, target: number, length: number, handle: Handle
+) {
+  if (range.end == null) return { time: clamp(target, 0, length), end: null };
+  const gap = Math.min(length, 0.001);
+  const start = clamp(range.time, 0, length - gap);
+  const end = clamp(range.end, start + gap, length);
+  if (handle === "end") return { time: start, end: clamp(target, start + gap, length) };
+  if (handle === "start") return { time: clamp(target, 0, end - gap), end };
+  const width = end - start;
+  const time = clamp(target, 0, length - width);
+  return { time, end: Math.min(length, time + width) };
+}
+
+export function sortTrack<T extends Pair | { time: number }>(track: T[], item: T) {
+  const time = (key: T) => Array.isArray(key) ? key[0] : key.time;
+  track.sort((a, b) => time(a) - time(b));
+  return track.indexOf(item);
+}
+
+// For a single-clip scrub the UI clock is clip-relative, regardless of machine
+// transitions, speed or looping. Use the same isolated player and binding path.
+export function soloClip(source: GraphSource, index: number): GraphSource {
+  const clip = source.clips[index];
+  return {
+    ...source, clips: [{ ...clip, speed: 1, looping: false }],
+    states: [{ name: clip.name, pose: { kind: "clip", clip: clip.name } }], initial: clip.name,
+    transitions: [], actions: [], slots: [], masks: [], parameters: [],
+  };
+}
+
+export function geometryUid(parts: ModelInspection["sub_assets"], requested: string) {
+  const meshes = parts.filter(a => a.kind === "Mesh" && a.sub_name);
+  return (meshes.find(a => a.uid === requested) ?? meshes.find(a => a.source_index === 0) ?? meshes[0])?.uid ?? "";
+}
+
+export async function prepareRig(
+  bridge: EngineBridge, skeleton: string, clips: string[], active: () => boolean
+) {
+  if (!bridge.openRig || !bridge.loadPreviewAsset) throw Error("当前后端不支持骨架预览");
+  const model: ModelInspection = await bridge.inspectModel(skeleton);
+  if (!active()) return;
+  if (model.binding_error) throw Error(model.binding_error);
+  const parts = model.sub_assets.filter(a => a.kind === "Mesh");
+  const index = parts.find(a => a.uid === skeleton)?.source_index ?? 0;
+  const meshes: [number, string][] = [[index, skeleton]];
+  for (const part of parts) {
+    if (part.source_index !== index) meshes.push([part.source_index, part.uid]);
+  }
+  // The first mesh owns the rig, but each visible node resolves by glTF index.
+  const assets = new Set([...meshes.map(([, uid]) => uid), ...clips.filter(Boolean)]);
+  await Promise.all(Array.from(assets, uid => bridge.loadPreviewAsset!(uid)));
+  if (!active()) return;
+  bridge.activatePreview("model", skeleton);
+  return { model, rig: bridge.openRig(meshes) };
+}

@@ -26,6 +26,7 @@ function iconForKind(kind?: string): IconName {
     case "Material": return "circle";
     case "Texture": return "grid";
     case "Ibl": return "globe";
+    case "AnimationGraph":
     case "AnimationClip": return "film";
     case "UiLayout": return "layout";
     case "Behavior": return "code";
@@ -190,7 +191,7 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
 
   const canOpenEditor =
     Boolean(currentAsset) &&
-    ["Material", "Mesh", "Texture", "UiLayout", "Scene", "ShaderLibrary"].includes(
+    ["Material", "Mesh", "Texture", "UiLayout", "Scene", "ShaderLibrary", "AnimationGraph"].includes(
       currentAsset!.kind
     );
   const kindStyle = KIND_STYLE[currentAsset?.kind || assetKind] || { color: "#94a3b8", label: assetKind || "Asset" };

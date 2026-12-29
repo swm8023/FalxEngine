@@ -1,4 +1,6 @@
 import { openEmbedded, resetMotion } from "./motion";
+import { appendClip, geometryUid, newGraph, type GraphSource } from "./animationGraph";
+import { closeGraph, openGraph, useGraphDocuments } from "./animationDocuments";
 import { create } from "zustand";
 import type { EngineBridge } from "./engineBridge";
 import {
@@ -29,6 +31,7 @@ interface EditorStoreState {
   selectedAssetUid: string | null;
   tabs: EditorTab[];
   activeTabId: string;
+  animationWide: boolean;
   materialPreviewShape: "sphere" | "cube";
 
   currentFolder: string;
@@ -64,6 +67,8 @@ interface EditorStoreState {
   selectEntity: (id: number | null) => void;
   selectAsset: (uid: string | null) => void;
   openAssetTab: (asset: AssetRecord) => void;
+  newAnimationGraph: (asset?: AssetRecord) => void;
+  showAnimationGraph: (source: GraphSource, asset?: AssetRecord) => void;
   activateTab: (id: string) => void;
   closeTab: (id: string) => void;
   setMaterialPreviewShape: (shape: "sphere" | "cube") => void;
@@ -114,6 +119,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   selectedAssetUid: null,
   tabs: [MAIN_SCENE_TAB],
   activeTabId: "scene",
+  animationWide: true,
   materialPreviewShape: "sphere",
 
   currentFolder: "/assets",
@@ -332,6 +338,52 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
   selectAsset: (uid) => set({ selectedAssetUid: uid, selectedEntityId: null }),
 
+  newAnimationGraph: async (asset) => {
+    const { bridge, isReadOnly, playStatus } = get();
+    if (!bridge?.animationGraph || isReadOnly || playStatus !== "editing") {
+      useConsoleStore.getState().push("请在可写工程的编辑模式下新建动画图", "warn");
+      return;
+    }
+    const request = ++openRequest;
+    try {
+      const source = newGraph();
+      if (asset) {
+        await bridge.readAssetDocument?.(asset.uid);
+        if (request !== openRequest || bridge !== get().bridge) return;
+        get().syncFromBridge();
+        const owner = asset.kind === "Mesh" ? asset : get().snapshot.assets.find(
+          a => a.sourceFile === asset.sourceFile && a.kind === "Mesh" && !a.subName
+        );
+        if (owner) {
+          const model = await bridge.inspectModel(owner.uid);
+          if (request !== openRequest || bridge !== get().bridge) return;
+          source.skeleton = geometryUid(model.sub_assets, asset.uid);
+          const clip = asset.kind === "Mesh" ? model.animations[0] : model.animations.find(c => c[1] === asset.uid);
+          if (clip) appendClip(source, clip[1], clip[0], clip[2]);
+        }
+        if (asset.kind === "AnimationClip" && !source.clips.length)
+          appendClip(source, asset.uid, asset.subName || asset.packagePath.split("/").at(-1)!, 1);
+      }
+      get().showAnimationGraph(source);
+    } catch (err) {
+      useConsoleStore.getState().push("无法新建动画图 · " + String(err), "error");
+    }
+  },
+
+  showAnimationGraph: (source, asset) => {
+    const { uid } = source;
+    const id = "animation:" + uid;
+    if (!useGraphDocuments.getState()[uid]) openGraph(source, !!asset, asset?.sourceFile);
+    const shortName = asset?.packagePath.split("/").at(-1) || uid.slice(0, 8);
+    const tab: EditorTab = { id, uid, kind: "animation", label: "动画图 · " + shortName, packagePath: asset?.packagePath };
+    set(s => ({
+      tabs: s.tabs.some(t => t.id === id) ? s.tabs : [...s.tabs, tab],
+      selectedEntityId: null, selectedAssetUid: asset?.uid ?? null,
+    }));
+    if (useWorkbenchStore.getState().bottomMaximized) useWorkbenchStore.setState({ bottomMaximized: false });
+    get().activateTab(id);
+  },
+
   openAssetTab: async (asset) => {
     const bridge = get().bridge;
     if (!bridge) return;
@@ -349,6 +401,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         useConsoleStore.getState().push((err as Error).message, "error");
         return;
       }
+    }
+    if (asset.kind === "AnimationGraph") {
+      try {
+        if (!bridge.animationGraph) throw Error("当前后端不支持动画图");
+        const source = useGraphDocuments.getState()[asset.uid]?.source ??
+          bridge.animationGraph({ op: "read", uid: asset.uid });
+        if (source.uid !== asset.uid) throw Error("动画图与资产 UID 不匹配");
+        get().showAnimationGraph(source, asset);
+      } catch (err) {
+        useConsoleStore.getState().push("打开动画图失败 · " + String(err), "error");
+      }
+      return;
     }
     const embedded = asset.subName && (asset.kind === "AnimationClip" || asset.kind === "Mesh");
     const owner = embedded && get().snapshot.assets.find(
@@ -417,13 +481,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       get().stopPlay();
     }
     const tab = s.tabs.find((t) => t.id === id) || MAIN_SCENE_TAB;
-    if (tab.kind === "model" && s.activeTabId === id) return;
+    if ((tab.kind === "model" || tab.kind === "animation") && s.activeTabId === id) return;
     resetMotion(tab.kind === "model" ? tab.uid : "");
     set({ activeTabId: tab.id });
     const bridge = s.bridge;
     if (!bridge) return;
     try {
-      if (tab.kind === "scene") {
+      if (tab.kind === "scene" || tab.kind === "animation") {
         bridge.activatePreview("scene");
       } else if (tab.kind === "ui") {
         bridge.activatePreview("ui", tab.uid);
@@ -443,6 +507,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   closeTab: (id) => {
     if (id === "scene") return;
+    const tab = get().tabs.find(t => t.id === id);
+    if (tab?.kind === "animation") {
+      const doc = useGraphDocuments.getState()[tab.uid];
+      if (doc?.saving) return;
+      if (doc && doc.source !== doc.saved && !window.confirm("放弃这张动画图的未保存修改并关闭？")) return;
+      closeGraph(tab.uid);
+    }
     const wasActive = get().activeTabId === id;
     set((s) => ({ tabs: s.tabs.filter((t) => t.id !== id) }));
     if (wasActive) get().activateTab("scene");
@@ -488,6 +559,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   setInspectorShowDescriptions: (show) => set({ inspectorShowDescriptions: show }),
 
   resetForRescan: () => {
+    useGraphDocuments.setState({}, true);
     if (get().playStatus !== "editing") {
       get().stopPlay();
     }

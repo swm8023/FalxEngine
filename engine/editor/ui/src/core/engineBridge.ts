@@ -1,5 +1,6 @@
 import type { RgCaptureMode, RgSnapshot } from "./renderGraphBinary";
 import type { EcsSnapshot } from "./ecsMonitor";
+import type { GraphReply, GraphRequest, GraphSource } from "./animationGraph";
 import type { ProjectAnalysisSummary, StreamingSnapshot } from "./streamingStore";
 import type { HudFrameStats } from "@/panels/profiler/profilerBinary";
 import type {
@@ -150,6 +151,8 @@ export interface EngineBridge {
   loadPreviewAsset?(uid: string): Promise<void>;
   openRig?(meshes: [number, string][]): import("./motion").RigInfo;
   sampleRig?(request: import("./motion").SampleRequest): import("./motion").PoseFrame;
+  animationGraph?<R extends GraphRequest>(request: R): GraphReply[R["op"]];
+  saveAnimationGraph?(source: GraphSource): Promise<string>;
   activatePreview(
     kind: "scene" | "model" | "material" | "ui",
     uid?: string,

@@ -142,6 +142,10 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
         const uid = first("AnimationClip");
         return uid ? { value: { clip: uid } } : { missingKind: "AnimationClip", missingReason: "工程中暂无动画片段资产" };
       }
+      case "falx.character_animator": {
+        const uid = first("AnimationGraph");
+        return uid ? { value: { graph: uid } } : { missingKind: "AnimationGraph", missingReason: "请先在资源浏览器中新建并保存动画图" };
+      }
       case "falx.ui_document": {
         const uid = first("UiLayout");
         return uid ? { value: { asset: uid } } : { missingKind: "UiLayout", missingReason: "工程中暂无 UI 布局资产" };

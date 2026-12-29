@@ -13,6 +13,7 @@ import { commandRegistry } from "@/core/commandRegistry";
 import { MockEngineBridge } from "@/core/mockBridge";
 import { isNative } from "@/core/nativeEngine";
 import { EditorEngineBridge } from "@/core/wasmBridge";
+import { graphHistory, graphTabUid, hasDrafts, useGraphDocuments } from "@/core/animationDocuments";
 
 registerDefaultPanels();
 
@@ -65,6 +66,8 @@ export const App: React.FC = () => {
       shortcut: "Ctrl+Z",
       run: () => {
         const st = useEditorStore.getState();
+        const uid = graphTabUid(st.activeTabId);
+        if (uid) return graphHistory(uid, "undo");
         if (!st.bridge || !st.snapshot.undo) return;
         st.bridge.undo();
         st.syncFromBridge();
@@ -76,6 +79,8 @@ export const App: React.FC = () => {
       shortcut: "Ctrl+Y",
       run: () => {
         const st = useEditorStore.getState();
+        const uid = graphTabUid(st.activeTabId);
+        if (uid) return graphHistory(uid, "redo");
         if (!st.bridge || !st.snapshot.redo) return;
         st.bridge.redo();
         st.syncFromBridge();
@@ -132,7 +137,7 @@ export const App: React.FC = () => {
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
-        if (!target.closest("#render-settings-panel") || !(ev.ctrlKey || ev.metaKey)) return;
+        if (!target.closest("#render-settings-panel, .ag-stage") || !(ev.ctrlKey || ev.metaKey)) return;
         if (ev.key.toLowerCase() === "s") target.blur();
         else if (target instanceof HTMLInputElement && target.type === "number") return;
         else if (!["z", "y"].includes(ev.key.toLowerCase())) return;
@@ -162,8 +167,15 @@ export const App: React.FC = () => {
         }
       }
     };
+    const protectDraft = (e: BeforeUnloadEvent) => {
+      if (hasDrafts(useGraphDocuments.getState())) e.preventDefault();
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("beforeunload", protectDraft);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("beforeunload", protectDraft);
+    };
   }, []);
 
   return (

@@ -5,6 +5,7 @@ export type ResourceKind =
   | "Texture"
   | "Ibl"
   | "AnimationClip"
+  | "AnimationGraph"
   | "ShaderLibrary"
   | "UiLayout"
   | "Behavior"
@@ -739,7 +740,7 @@ export interface ModelInspection {
   animations: Array<[string, string, number]>;
 }
 
-export type EditorTabKind = "scene" | "texture" | "model" | "material" | "ui";
+export type EditorTabKind = "scene" | "texture" | "model" | "material" | "ui" | "animation";
 
 export interface EditorTab {
   id: string;
@@ -758,6 +759,7 @@ export const KIND_STYLE: Record<string, { color: string; label: string }> = {
   Texture: { color: "#34d399", label: "Texture" },
   Ibl: { color: "#fbbf24", label: "HDRI" },
   AnimationClip: { color: "#f472b6", label: "Anim" },
+  AnimationGraph: { color: "#5eead4", label: "动画图" },
   ShaderLibrary: { color: "#fb923c", label: "Shader" },
   UiLayout: { color: "#2dd4bf", label: "UI" },
   Behavior: { color: "#facc15", label: "Behavior" },

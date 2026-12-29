@@ -1,5 +1,7 @@
 import { MapClient } from "./mapClient";
 import { createNativeEngine, isNative } from "./nativeEngine";
+import type { GraphReply, GraphRequest, GraphSource } from "./animationGraph";
+import { savePendingGraphs } from "./animationDocuments";
 import { textureSettingsPath } from "./textureSettings";
 import type { EngineBridge, ExportBuildOptions, SingleShaderCompileResult } from "./engineBridge";
 import type { EcsSnapshot } from "./ecsMonitor";
@@ -305,6 +307,7 @@ export class EditorEngineBridge implements EngineBridge {
 
   async saveProject(): Promise<void> {
     const client = this.reqClient();
+    await savePendingGraphs(this);
     // New materials and imported definitions must exist before the Map cook.
     await client.saveFiles();
     if (this.maps) {
@@ -899,6 +902,19 @@ export class EditorEngineBridge implements EngineBridge {
   }
   loadPreviewAsset(uid: string) {
     return this.reqClient().loadPreviewAsset(uid);
+  }
+  animationGraph<R extends GraphRequest>(request: R): GraphReply[R["op"]] {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify(request));
+    engine.call("editor_animation_graph");
+    return JSON.parse(engine.decoder.decode(engine.output()));
+  }
+  async saveAnimationGraph(source: GraphSource): Promise<string> {
+    const client = this.reqClient();
+    const { path, content } = this.animationGraph({ op: "write", source });
+    await client.persistMetaAndHotSwap(source.uid, path, content);
+    this.maps?.rebase(client.projectRevision);
+    return path;
   }
   openRig(meshes: [number, string][]) {
     const engine = this.reqEngine();

@@ -228,6 +228,8 @@ export const ContentBrowserPanel: React.FC = () => {
   const [kindFilter, setKindFilter] = useState("all");
   const [folderCounts, setFolderCounts] = useState<Record<string, number>>({});
   const ready = useEditorStore(s => s.ready);
+  const newAnimationGraph = useEditorStore(s => s.newAnimationGraph);
+  const canCreateGraph = useEditorStore(s => !!s.bridge?.animationGraph && !s.isReadOnly && s.playStatus === "editing");
   useEffect(() => {
     if (!ready || !bridge?.queryAssets) return;
     let live = true;
@@ -477,6 +479,8 @@ export const ContentBrowserPanel: React.FC = () => {
     selectAsset(asset.uid);
     const items = [
       { label: "打开编辑器", onClick: () => openAssetTab(asset) },
+      ...(canCreateGraph && (asset.kind === "Mesh" || asset.kind === "AnimationClip")
+        ? [{ label: "基于此资产新建动画图", onClick: () => newAnimationGraph(asset) }] : []),
       ...(asset.kind === "Mesh"
         ? [
             {
@@ -694,6 +698,7 @@ export const ContentBrowserPanel: React.FC = () => {
           <option value="Ibl">IBL/HDRI</option>
           <option value="ShaderLibrary">Shader</option>
           <option value="AnimationClip">动画</option>
+          <option value="AnimationGraph">动画图</option>
         </select>
 
         <div
@@ -756,6 +761,7 @@ export const ContentBrowserPanel: React.FC = () => {
           items={[
             { id: "cb-new-material", label: "新建材质 (.material.toml)", onClick: createMaterial },
             { id: "cb-new-scene", label: "新建场景 (.scene.toml)", onClick: createScene },
+            { id: "cb-new-animation", label: "新建动画图 (.animgraph.json)", disabled: !canCreateGraph, onClick: () => newAnimationGraph() },
             { divider: true },
             { id: "cb-new-folder", label: "新建文件夹", onClick: createFolder },
           ]}
@@ -884,7 +890,7 @@ export const ContentBrowserPanel: React.FC = () => {
                         {a.packagePath}
                       </td>
                       <td className="cb-source" title={a.sourceFile}>
-                        {a.subName ? sourceName(a) : a.hasMeta ? ".meta" : "TOML"}
+                        {a.subName ? sourceName(a) : a.kind === "AnimationGraph" ? "JSON" : a.hasMeta ? ".meta" : "TOML"}
                       </td>
                     </tr>
                   );

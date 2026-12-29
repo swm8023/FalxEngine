@@ -34,6 +34,16 @@ function vectorSvgDataUrl(kind: ResourceKind): string {
       <path d="M16 86 L46 44 L66 70 L80 54 L104 86 Z" fill="rgba(96,165,250,0.22)" stroke="#60a5fa" stroke-width="1.8" stroke-linejoin="round"/>
       <circle cx="84" cy="34" r="9" fill="rgba(250,204,21,0.28)" stroke="#facc15" stroke-width="1.6"/>
     </svg>`;
+  } else if (kind === "AnimationGraph") {
+    svg = `<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg">
+      <rect width="120" height="120" fill="#101e25"/>
+      <g fill="#184044" stroke="#5eead4" stroke-width="2">
+        <path fill="none" d="M38 34H60Q67 34 67 41V78Q67 86 74 86H92M67 49V41Q67 34 74 34H92"/>
+        <rect x="14" y="24" width="34" height="20" rx="5"/>
+        <rect x="80" y="24" width="26" height="20" rx="5"/>
+        <rect x="80" y="76" width="26" height="20" rx="5"/>
+      </g><path d="M28 29l8 5-8 5z" fill="#5eead4"/>
+    </svg>`;
   } else if (kind === "AnimationClip") {
     svg = `<svg viewBox="0 0 120 120" width="120" height="120" xmlns="http://www.w3.org/2000/svg">
       <rect width="120" height="120" fill="#171622"/>

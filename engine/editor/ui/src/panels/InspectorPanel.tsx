@@ -958,7 +958,7 @@ export const InspectorPanel: React.FC = () => {
                   <div className="field-grid">
                     <span className="field-label">伴生 .meta</span>
                     <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-                      {asset.subName ? "与所属模型共用" : asset.hasMeta ? "有" : "无 (原生 TOML)"}
+                      {asset.subName ? "与所属模型共用" : asset.hasMeta ? "有" : asset.kind === "AnimationGraph" ? "无 (原生 JSON)" : "无 (原生 TOML)"}
                     </span>
                   </div>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
