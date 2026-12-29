@@ -5,6 +5,7 @@ import { buildCli, start, startTestEditor, checkStaticEditor } from "./test-cli.
 import { mkdir, readFile, writeFile, cp, mkdtemp, rm } from "node:fs/promises";
 import { chromium } from "playwright";
 import { resolve } from "node:path";
+import { zstdDecompressSync } from "node:zlib";
 import { buildExtraMs, extractExport, validateExport } from "./zip-test-utils.mjs";
 
 function cliExport(executable, target, project, output) {
@@ -1616,29 +1617,125 @@ test(
   }
 );
 
-for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"]) {
-  const local = example === "rain" || example === "starfall";
+test("Map attachments survive independent removal, undo, redo and save/reopen", async t => {
+  await mkdir("build/verification", { recursive: true });
+  const root = await mkdtemp("build/verification/map-attachments-");
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  await copyFreshProject(resolve("examples/small-scene"), resolve(root, "project"));
+  const server = await startTestEditor(resolve(root, "project"), false);
+  t.after(() => server.process.kill());
+  const browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  const light = "falx.lightmap", mirror = "falx.planar_reflection";
+  const component = key => page.locator(`[data-component-key="${key}"]`);
+  const select = () => page.locator('.tree-row[data-id="7"][data-loaded="true"]').click();
+  const add = async key => {
+    await page.click("#ins-add-component");
+    await page.click(`[data-component-add="${key}"]`);
+    await component(key).waitFor();
+  };
+  const remove = async key => {
+    await component(key).locator('button[aria-label^="移除"]').click();
+    await component(key).waitFor({ state: "detached" });
+  };
+  await page.goto(server.base);
+  await select();
+  const mesh = await page.locator("[data-mesh]").getAttribute("data-mesh");
+  await add(mirror);
+  await add(light);
+  await remove(mirror);
+  assert.ok(await component(light).isVisible());
+  await page.click("#undo");
+  await component(mirror).waitFor();
+  await page.click("#redo");
+  await component(mirror).waitFor({ state: "detached" });
+  await page.click("#undo");
+  await remove(light);
+  assert.ok(await component(mirror).isVisible());
+  await page.click("#undo");
+  await component(light).waitFor();
+  const [saved] = await Promise.all([
+    page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/project/map")),
+    page.click("#save-project"),
+  ]);
+  assert.ok(saved.ok(), await saved.text());
+  const [patch] = saved.request().postDataJSON().patches;
+  assert.deepEqual(patch.path, [7]);
+  assert.deepEqual(Object.keys(patch.after).sort(), [light, mirror]);
+  assert.deepEqual(patch.after[mirror].plane, [0, 1, 0, 0]);
+  assert.ok(patch.after[light].texture);
+  await page.waitForFunction(() => document.querySelector("#saved-state")?.textContent === "已保存");
+  await page.reload();
+  await select();
+  await component(light).waitFor();
+  await component(mirror).waitFor();
+  assert.equal(await page.locator("[data-mesh]").getAttribute("data-mesh"), mesh);
+  assert.deepEqual(errors, []);
+});
+
+const allExamples = process.env.FALX_LOCAL_EXAMPLES === "1";
+const playExamples = ["small-scene", "world-streaming-demo", "rain", "starfall"];
+if (allExamples) playExamples.push("college-office", "pbr", "gameplay-ui-demo", "shader-material-v2-demo");
+for (const example of playExamples) {
+  const local = { rain: "after-the-rain", starfall: "starfall-front", "college-office": "college-office" }[example];
   test("Play and return to the editor in " + example, {
-    timeout: 480000, skip: local && !process.env["FALX_CITY_" + example.toUpperCase()],
+    timeout: 480000, skip: !!local && !allExamples && !process.env["FALX_CITY_" + example.toUpperCase()],
   }, async t => {
     const dir = "build/verification/ecs-v2-h-validation";
     await mkdir(dir, { recursive: true });
     const root = await mkdtemp(dir + "/play-");
     t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
     const project = resolve(root, "project");
-    const source = { rain: "after-the-rain", starfall: "starfall-front" }[example] ?? example;
-    await copyFreshProject(resolve("examples", source), project);
+    const source = local && allExamples
+      ? process.env.FALX_LOCAL_EXAMPLES_DIR || "build/verification/ecs-cell-layout/local-examples"
+      : "examples";
+    await copyFreshProject(resolve(source, local ?? example), project);
     const server = await start(buildCli(), ["serve", "--project", project, "--host", "127.0.0.1", "--port", "0"]);
     let browser;
     try {
       browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-      const errors = [], counts = new Map();
+      const errors = [], counts = new Map(), mapReads = new Map();
+      let captureBodies = true;
+      const objectType = async response => {
+        const bytes = await response.body();
+        const raw = bytes.toString("ascii", 0, 8) === "FLXZ0001" ? zstdDecompressSync(bytes.subarray(16)) : bytes;
+        assert.equal(raw.readUInt32LE(8), 8);
+        const magic = raw.toString("ascii", 0, 8);
+        if (magic !== "FLXWLD01") return magic;
+        // A second Edit map (e.g. a streamed sublevel) cannot prove a Play read.
+        const revision = 52 + raw.readUInt32LE(48);
+        assert.equal(raw.toString("utf8", 52, revision), "web");
+        const purpose = raw.readUInt8(revision + 4 + raw.readUInt32LE(revision));
+        return magic + "/" + ["edit", "play", "release"][purpose];
+      };
+      const checkReads = async (phase, previous = new Set()) => {
+        // Only Edit requests the cold hierarchy. Play builds its tree from the live World.
+        const required = ["FLXWLD01/" + phase, "FLXCEL01"];
+        if (phase === "edit") required.push("FLXTRE01");
+        for (const [version, responses] of mapReads) {
+          if (previous.has(version)) continue;
+          const types = new Set(await Promise.all(responses));
+          if (required.every(type => types.has(type))) return;
+        }
+        assert.fail(phase + " did not read an independent v8 map with " + required.join(", "));
+      };
       page.on("pageerror", err => errors.push(err.message));
       page.on("response", res => {
         const path = new URL(res.url()).pathname;
         if (path.startsWith("/api/gameplay/") || path.startsWith("/api/project/") || path.endsWith(".fcook")) {
-          const key = (path.endsWith(".fcook") ? "fcook" : path) + "/" + res.status();
+          const object = path.match(/^\/api\/project\/map\/([a-f0-9]{64})\//);
+          if (object && res.ok()) {
+            const [, version] = object;
+            if (!mapReads.has(version)) mapReads.set(version, []);
+            // Read immediately to avoid eviction by large textures. Track versions
+            // during save/reload too, but navigation can discard those response bodies.
+            if (captureBodies) mapReads.get(version).push(objectType(res).catch(e => { errors.push(e.message); }));
+          }
+          const key = (object ? "map objects" : path.endsWith(".fcook") ? "fcook" : path) + "/" + res.status();
           counts.set(key, (counts.get(key) || 0) + 1);
         }
       });
@@ -1660,7 +1757,7 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
         phase, ms: Math.round(performance.now() - startTime), requests: Object.fromEntries(counts),
       }));
       // The empty bootstrap World can report settled before the Map has opened.
-      // These four fixtures all require external assets in the startup scene.
+      // These fixtures all require external assets in the startup scene.
       const settle = () => page.waitForSelector(
         '#viewport[data-pso-warm="true"][data-assets-settled="true"][data-pending-assets="0"][data-shader-state="ready"]',
         { timeout: 120000 },
@@ -1676,6 +1773,8 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
       try {
         await openScene(() => page.goto(server.base));
         report("edit");
+        await checkReads("edit");
+        captureBodies = false;
         assert.equal(counts.get("/api/gameplay/build/200"), undefined);
         if (example === "small-scene") {
           const select = () => page.locator('.tree-row[data-id="7"]').click();
@@ -1694,7 +1793,9 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
           assert.equal(+await x.inputValue(), 2);
           assert.equal(counts.get("/api/gameplay/build/200"), undefined);
         }
+        const editVersions = new Set(mapReads.keys());
         await page.locator('[data-dock="console"]').click();
+        captureBodies = true;
         const [build] = await Promise.all([
           page.waitForResponse(r => new URL(r.url()).pathname === "/api/gameplay/build", { timeout: 180000 }),
           page.locator("#vt-play").click(),
@@ -1704,6 +1805,8 @@ for (const example of ["small-scene", "world-streaming-demo", "rain", "starfall"
         await settle();
         report("play");
         assert.ok(counts.get("/api/gameplay/build/200"));
+        await checkReads("play", editVersions);
+        captureBodies = false;
         if (example === "starfall") {
           assert.ok(attempts >= 2, "interrupted Cook request was not retried");
           await page.waitForFunction(() => document.querySelector("#logs")?.textContent.includes("STARFALL ready"), undefined, { timeout: 75000 });

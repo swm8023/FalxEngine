@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { buildCli } from "./test-cli.mjs";
 import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -9,7 +10,7 @@ import { zstdDecompressSync } from "node:zlib";
 import { chromium } from "playwright";
 import { buildExtraMs } from "./zip-test-utils.mjs";
 
-function pakV3Payloads(pak) {
+function pakV3Entries(pak) {
   const pathCount = pak.readUInt32LE(16);
   const entryCount = pak.readUInt32LE(20);
   let cursor = 28;
@@ -17,20 +18,55 @@ function pakV3Payloads(pak) {
     const len = pak.readUInt32LE(cursor);
     cursor += 4 + len + 16;
   }
-  const payloads = [];
+  const entries = [];
   for (let i = 0; i < entryCount; i++) {
+    const uid = pak.toString("hex", cursor, cursor + 16);
     const offset = Number(pak.readBigUInt64LE(cursor + 20));
     const length = Number(pak.readBigUInt64LE(cursor + 28));
     const depCount = pak.readUInt32LE(cursor + 68);
+    const dependencies = Array.from({ length: depCount }, (_, n) =>
+      pak.toString("hex", cursor + 72 + n * 16, cursor + 88 + n * 16));
     cursor += 72 + depCount * 16;
     const raw = pak.subarray(offset, offset + length);
-    if (raw.length >= 16 && raw.subarray(0, 8).toString() === "FLXZ0001") {
-      payloads.push(zstdDecompressSync(raw.subarray(16)));
-    } else {
-      payloads.push(raw);
-    }
+    const data = raw.toString("ascii", 0, 8) === "FLXZ0001" ? zstdDecompressSync(raw.subarray(16)) : raw;
+    entries.push([uid, { data, dependencies }]);
   }
-  return payloads;
+  return entries;
+}
+
+// Follow the boot scene's dependencies. A v8 scene alone cannot start a player
+// if its Release map or resident Cell is missing or belongs to another target.
+function checkSmallSceneMap(paks, scene) {
+  const entries = new Map([...paks.values()].flatMap(pakV3Entries));
+  const sceneId = scene.replaceAll("-", "");
+  const { data, dependencies } = entries.get(sceneId);
+  assert.equal(data.toString("ascii", 0, 8), "FLXSCN03");
+  assert.equal(data.readUInt32LE(8), 8);
+  assert.equal(dependencies.length, 1);
+  const { data: entry, dependencies: cells } = entries.get(dependencies[0]);
+  assert.equal(entry.toString("ascii", 0, 8), "FLXWLD01");
+  assert.equal(entry.readUInt32LE(8), 8);
+  assert.equal(entry.toString("utf8", 52, 52 + entry.readUInt32LE(48)), "android");
+  let pos = 52 + entry.readUInt32LE(48);
+  pos += 4 + entry.readUInt32LE(pos); // revision
+  assert.equal(entry[pos++], 2, "Release map");
+  const hierarchy = entry.toString("hex", pos, pos + 16);
+  pos += 16;
+  assert.equal(entry.readUInt32LE(pos), 2, "hierarchy and one resident Cell");
+  pos += 4;
+  const hashes = new Map();
+  for (let i = 0; i < 2; i++, pos += 80) {
+    hashes.set(entry.toString("hex", pos, pos + 16), entry.toString("ascii", pos + 16, pos + 80));
+  }
+  assert.ok(hashes.delete(hierarchy));
+  assert.deepEqual(cells, [...hashes.keys()]);
+  const { data: cell } = entries.get(cells[0]);
+  assert.equal(cell.toString("ascii", 0, 8), "FLXCEL01");
+  assert.equal(cell.readUInt32LE(8), 8);
+  assert.equal(cell.toString("hex", 52, 68), sceneId);
+  assert.equal(cell.toString("hex", 68, 84), cells[0]);
+  assert.equal(createHash("sha256").update(cell).digest("hex"), hashes.get(cells[0]));
+  return data;
 }
 
 function run(executable, args, options = {}) {
@@ -76,7 +112,7 @@ function apkEntries(apk) {
   return entries;
 }
 
-function checkApk(apk) {
+function checkApk(apk, expectTaa = false) {
   const entries = apkEntries(apk);
   assert.ok(entries.has("AndroidManifest.xml"));
   const notices = entries.get("assets/THIRD-PARTY-NOTICES.txt");
@@ -128,6 +164,8 @@ function checkApk(apk) {
   const spirvMagic = Buffer.from([0x03, 0x02, 0x23, 0x07]);
   const firstStage = elf.indexOf(spirvMagic);
   assert.ok(firstStage >= 0 && elf.indexOf(spirvMagic, firstStage + spirvMagic.length) >= 0, "embedded SPIR-V stages");
+  const scene = checkSmallSceneMap(pakBytes, bootJson.entry_scene);
+  if (expectTaa) assert.ok(scene.includes(Buffer.from('"taa":true')), "the exported scene must preserve TAA");
   return pakBytes;
 }
 
@@ -175,8 +213,11 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
     await page.goto(server.url);
     await page.waitForFunction(() => document.querySelector("#loading").hidden || document.querySelector(".log-err"));
     assert.equal(await page.locator("#loading").isHidden(), true, await page.locator("#loading").textContent());
-    await page.locator("#hier-add-btn").click();
-    await page.locator("#add-cube").click();
+    const rows = page.locator('.tree-row[data-loaded="true"]');
+    await rows.first().waitFor();
+    const initial = await rows.count();
+    await page.getByLabel("新增实体", { exact: true }).selectOption("cube");
+    await rows.nth(initial).waitFor();
     await page.locator("#menu-settings-btn").click();
     await page.locator("#render-settings").click();
     await page.locator("#pp-taa").check();
@@ -205,13 +246,8 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
     const args = ["export", "--platform", "android", "--project", snapshot, "--output", cliPath];
     run(executable, args, { stdio: "inherit", timeout: 180000 + buildExtraMs });
     const cliBytes = await readFile(cliPath);
-    const cliPaks = checkApk(cliBytes);
-    assert.deepEqual(cliPaks, checkApk(await readFile(browserPath)));
-    // Android uses the legacy render path but must preserve the authored settings.
-    assert.ok([...cliPaks.values()].some(pak =>
-      pakV3Payloads(pak).some(payload =>
-        payload.includes(Buffer.from("FLXSCN03\x08\x00\x00\x00")) && payload.includes(Buffer.from('"taa":true')))),
-      "expected ECS scene v8 with TAA enabled in the Android package");
+    const cliPaks = checkApk(cliBytes, true);
+    assert.deepEqual(cliPaks, checkApk(await readFile(browserPath), true));
 
     // Also export examples/small-scene directly as a multi-.fpak ASTC Android APK
     const smallApkPath = join(root, "small-scene.apk");

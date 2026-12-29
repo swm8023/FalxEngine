@@ -253,11 +253,72 @@ for (const [example, scene, id, translation, scale] of [
   });
 }
 
+test("a local Pose edit rebuilds just its Cell across platforms and purposes", async t => {
+  await mkdir(verification, { recursive: true });
+  const root = await mkdtemp(join(verification, "map-reuse-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const project = join(root, "project"), web = join(root, "web");
+  await mkdir(web);
+  await cp("examples/world-streaming-demo", project, { recursive: true, filter: p => basename(p) !== ".falx" });
+  const snapshots = new Map();
+  // Restart for each pass to exercise the on-disk cache, including Play's snapshot key.
+  async function check(pass) {
+    const server = await start(buildCli(), ["serve", "--directory", web, "--project", project, "--host", "127.0.0.1", "--port", "0"]);
+    try {
+      const api = server.base + "/api/project/";
+      const { project_id, revision, entry_scene: map } = await (await fetch(api + "bootstrap")).json();
+      for (const platform of ["web", "pc", "android"]) for (const purpose of ["edit", "play", "release"]) {
+        const key = platform + "/" + purpose;
+        const res = await fetch(api + "map", {
+          method: "POST", headers: { Origin: server.base, "Content-Type": "application/json" },
+          body: JSON.stringify({ project_id, revision, map, platform, purpose }),
+        });
+        assert.equal(res.status, 200, key);
+        const { version, encoded, hit, entry, entry_hash } = await res.json();
+        const index = JSON.parse(await readFile(join(project, ".falx/cache/maps-v8/versions", version + ".json")));
+        assert.equal(index.hashes[entry], entry_hash);
+        const cells = Object.keys(index.cells);
+        assert.ok(cells.length > 1);
+        const old = snapshots.get(key);
+        assert.equal(hit, pass === "reopen", key);
+        if (pass === "cold") {
+          assert.equal(encoded, cells.length, key);
+          snapshots.set(key, { version, index });
+        } else if (pass === "reopen") {
+          assert.equal(version, old.version, key);
+          assert.equal(encoded, 0, key);
+        } else {
+          assert.notEqual(version, old.version, key);
+          assert.notEqual(entry_hash, old.index.hashes[entry], key);
+          assert.deepEqual(cells, Object.keys(old.index.cells), key);
+          assert.equal(encoded, 1, key);
+          const changes = cells.filter(id => index.hashes[id] !== old.index.hashes[id]);
+          assert.equal(changes.length, 1, key);
+          t.diagnostic(key + " cold=" + cells.length + " reopen=0 changed=" + changes[0]);
+        }
+      }
+    } finally {
+      server.process.kill();
+    }
+  }
+  await check("cold");
+  await check("reopen");
+  const source = join(project, "assets/scenes/world.scene.toml");
+  const text = await readFile(source, "utf8");
+  const edited = text.replace("translation = [18.0, 4.0, -18.0]", "translation = [19.0, 4.0, -18.0]");
+  assert.notEqual(edited, text);
+  await writeFile(source, edited);
+  await check("edited");
+});
+
 // A read-only server keeps its Map cache in memory, isolated from the local project's .falx.
+const allExamples = process.env.FALX_LOCAL_EXAMPLES === "1";
 test("local four-map project publishes independent Play versions on each target", {
-  skip: process.env.FALX_CITY_STARFALL !== "1",
+  skip: !allExamples && process.env.FALX_CITY_STARFALL !== "1",
 }, async t => {
-  const project = join("examples", "starfall-front");
+  const project = join(allExamples
+    ? process.env.FALX_LOCAL_EXAMPLES_DIR || "build/verification/ecs-cell-layout/local-examples"
+    : "examples", "starfall-front");
   const web = join(verification, "web");
   await mkdir(web, { recursive: true });
   const server = await start(buildCli(), [
