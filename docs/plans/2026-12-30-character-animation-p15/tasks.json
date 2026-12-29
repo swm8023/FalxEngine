@@ -126,7 +126,7 @@
       "file": "T07.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/editor/service/animation_graph.rs",
         "engine/editor/service/animation_graph",
@@ -148,7 +148,7 @@
       "file": "T08.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "examples/starfall-front/gameplay",
         "examples/starfall-front/tests"
@@ -166,7 +166,7 @@
       "file": "T09.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/tools/character-animation/project.mjs",
         "engine/tools/character-animation/courier.mjs",
