@@ -8,6 +8,8 @@ FalxEngine 是使用 Rust 实现的跨平台 3D 引擎框架，浏览器承载�
 
 当前框架已完整支持目录式工程与双标识（UID + Package Path）资产管线、基于磁盘 `WorkspaceStore`/`DiskCooker` 的按平台 BC/ASTC 懒 Cook 缓存（零 `.falx/manifest.json`、零 HTTP 原图暴露、`.meta` 平台默认与显式覆写分离）、统一 `VfsRouter` 与三端异步流式加载（纯 Web 单工程编辑器服务端、独立 `falx-web-server` Web 发布包、以及 Native/Android 后台 `AssetIO` 线程加载多 `.fpak` v3）、确定性资源生命周期与三阶段数值距离分桶世界流送（`AssetLease` 引用计数、Grace TTL / CPU-VRAM LRU 预算淘汰、帧安全 `GpuRetireQueue`、`WorldManifest`/`CellAsset`、`Lod`、`LodState` 和 `GroupResidencyTable` 协调的分档与整组切换、Web `4 MiB` 分片解除 `16 MiB` 上限、`falx-cli analyze` 与双编辑器 `Streaming` 面板）、内联最小化 `bevy_ecs 0.20.1` 与双桶增量同步、间接句柄热更新、Bevy 风格游戏内 ECS-UI 与可挂载的 Rust 行为组件、双编辑器原地 Play Mode（PIE）、Shader 与材质 2.0（单文件 Surface WESL、自动多 Pass 合成与 Keyword 作用域推算、8 种延迟 ShadingModel、母材质多层继承、`DynamicMaterial` 与全反射 Auto-UI）、项目级后处理，以及 WebGPU、Windows DX12、Windows PC Vulkan 和 Android ARM64 Vulkan APK 四端一致导出与验证（统一 `boot.json` 入口场景启动与多地图切换）。
 
+[角色动画图与骨骼运行时](character-animation.md)从可生成的双角色样例开始，说明动画编译、ECS 装配、动作事件、根运动、IK 和双端工作台。
+
 [Windows 编辑器](native-editor.md)可连接同一工程服务器，使用本机 DX12 或 Vulkan 渲染，并通过 RenderDoc 抓帧。
 
 [混合光照与辐照度探针](irradiance-volumes.md)介绍如何给移动物体和缺少 Lightmap 的表面烘焙分布于空间中的反弹光，以及如何验证天光、实时直射和静态光照的叠加。
