@@ -1,0 +1,334 @@
+//! Read-only placement resolution for listeners, binding targets and sources.
+use super::demand;
+use crate::{
+    ecs::{Component, Entity},
+    foundation::math::Vec3,
+    scene::{
+        Camera, EntityHandle, SoftEntityRef, Volume, VolumeListener, VolumeSampleMode, VolumeShape,
+        VolumeShapeKind, World, WorldTransform,
+    },
+};
+
+/// Runtime spawners supply a stable, unique key. It never enters a Record.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeVolumeKey(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VolumeSourceKey {
+    Scene { placement: Vec<u32>, source_id: u32 },
+    Runtime(u64),
+}
+
+/// Ascending order applies all globals first, then locals. Compare the
+/// placement separately so a root source sorts before any child placement.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VolumeSortKey {
+    pub local: bool,
+    pub priority: i32,
+    pub source: VolumeSourceKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeFallback {
+    AnchorUnavailable,
+    MissingPosition,
+}
+
+/// `None` position means World sampling. The source is the entity actually
+/// used, even when a requested Anchor temporarily fell back to Self.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeSamplePoint {
+    pub position: Option<Vec3>,
+    pub source: Option<EntityHandle>,
+    pub layer_mask: u32,
+    pub fallback: Option<VolumeFallback>,
+}
+
+impl World {
+    /// Recheck cached handles against world, entity generation and all three
+    /// streaming gates. Unmounted and preloaded entities cannot participate.
+    pub fn active_volume_entity(&self, handle: EntityHandle) -> Option<Entity> {
+        self.resolve_entity(handle)
+            .filter(|&e| demand::active(&self.ecs, e))
+    }
+
+    /// Author an address from two live selections without requiring activation.
+    pub fn soft_entity_ref(
+        &self,
+        owner: EntityHandle,
+        target: EntityHandle,
+    ) -> Option<SoftEntityRef> {
+        let owner = self.resolve_entity(owner)?;
+        let target = self.resolve_entity(target)?;
+        if target == owner {
+            return Some(SoftEntityRef::SelfEntity);
+        }
+        let path = self.instance_path(target)?;
+        let (&source_id, placement) = path.split_last()?;
+        if self.instance_path(owner).is_some_and(|p| {
+            p.split_last()
+                .is_some_and(|(_, parent)| parent == placement)
+        }) {
+            return Some(SoftEntityRef::Local { source_id });
+        }
+        let root = self.root_scene_uid();
+        (!root.is_nil()).then_some(SoftEntityRef::InstancePath { root, path })
+    }
+
+    /// Resolve relative to the declaration's own file instance. This never
+    /// requests, pins or otherwise changes residency.
+    pub fn resolve_soft_entity(
+        &self,
+        owner: EntityHandle,
+        address: &SoftEntityRef,
+    ) -> Option<EntityHandle> {
+        let declaration = self.active_volume_entity(owner)?;
+        address.validate().ok()?;
+        let entity = match address {
+            SoftEntityRef::SelfEntity => return Some(owner),
+            SoftEntityRef::Local { source_id } => {
+                self.resolve_file_entity(declaration, *source_id)?
+            }
+            SoftEntityRef::InstancePath { root, path } => {
+                if *root != self.root_scene_uid() {
+                    return None;
+                }
+                self.resolve_instance_path(path)?
+            }
+        };
+        self.entity_handle(entity)
+            .filter(|_| demand::active(&self.ecs, entity))
+    }
+
+    /// Compute once on installation or when placement, priority or scope
+    /// changes. Never substitute an allocation index for a missing source key.
+    pub fn volume_sort_key(&self, handle: EntityHandle) -> Option<VolumeSortKey> {
+        let entity = self.resolve_entity(handle)?;
+        let volume = self.ecs.get::<Volume>(entity)?;
+        let shape = self.ecs.get::<VolumeShape>(entity)?;
+        let source = if let Some(mut placement) = self.instance_path(entity) {
+            let source_id = placement.pop()?;
+            VolumeSourceKey::Scene {
+                placement,
+                source_id,
+            }
+        } else {
+            VolumeSourceKey::Runtime(self.ecs.get::<RuntimeVolumeKey>(entity)?.0)
+        };
+        Some(VolumeSortKey {
+            local: shape.kind != VolumeShapeKind::Global,
+            priority: volume.priority,
+            source,
+        })
+    }
+
+    fn volume_position(&self, entity: Entity) -> Option<Vec3> {
+        let point = if let Some(camera) = self.ecs.get::<Camera>(entity) {
+            Vec3::from_array(camera.pose.eye)
+        } else {
+            self.ecs
+                .get::<WorldTransform>(entity)?
+                .model
+                .w_axis
+                .truncate()
+        };
+        point.is_finite().then_some(point)
+    }
+
+    pub fn volume_sample_point(
+        &self,
+        target: EntityHandle,
+        listener: &VolumeListener,
+    ) -> Option<VolumeSamplePoint> {
+        self.volume_sample_point_for(target, target, listener)
+    }
+
+    /// For a sampling override declared on another entity, Local is relative
+    /// to that declaration, while Self and fallback still refer to the target.
+    pub fn volume_sample_point_for(
+        &self,
+        declaration: EntityHandle,
+        target: EntityHandle,
+        listener: &VolumeListener,
+    ) -> Option<VolumeSamplePoint> {
+        let entity = self.active_volume_entity(target)?;
+        if declaration != target {
+            self.active_volume_entity(declaration)?;
+        }
+        let mut sample = VolumeSamplePoint {
+            position: None,
+            source: None,
+            layer_mask: listener.layer_mask,
+            fallback: None,
+        };
+        if listener.mode == VolumeSampleMode::World {
+            return Some(sample);
+        }
+        if listener.mode == VolumeSampleMode::Anchor
+            && let Some(address) = &listener.anchor
+            && *address != SoftEntityRef::SelfEntity
+        {
+            if let Some(anchor) = self.resolve_soft_entity(declaration, address)
+                && let Some(position) = self.volume_position(anchor.entity)
+            {
+                sample.position = Some(position);
+                sample.source = Some(anchor);
+                return Some(sample);
+            }
+            sample.fallback = Some(VolumeFallback::AnchorUnavailable);
+        }
+        if let Some(position) = self.volume_position(entity) {
+            sample.position = Some(position);
+            sample.source = Some(target);
+        } else {
+            sample.fallback = Some(VolumeFallback::MissingPosition);
+        }
+        Some(sample)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        fileloader::{
+            cooked::{CameraData, SceneAsset},
+            ecs_asset::Record,
+            uid::AssetUid,
+        },
+        foundation::{TargetId, ViewId, WorldId, math::Mat4},
+        scene::{
+            AssetStore, LocalTransform, Name,
+            components::{CameraSpec, Hierarchy},
+            streaming::SourceActivity,
+        },
+    };
+
+    #[test]
+    fn world_self_and_anchor_use_camera_eye_without_following_a_second_listener() {
+        let mut row = Record::new(4);
+        row.put(Name("Viewer".into()));
+        row.put(Hierarchy {
+            parent: None,
+            order: 0,
+        });
+        row.put(LocalTransform(Default::default()));
+        row.put(CameraSpec::from(CameraData::default()));
+        let mut world = World::from_scene_asset(
+            WorldId(1),
+            &SceneAsset {
+                entities: vec![row],
+                ..Default::default()
+            },
+            &AssetStore::default(),
+            640,
+            480,
+            TargetId(1),
+            ViewId(1),
+        )
+        .unwrap();
+        let camera = world.views[0].main_camera;
+        let eye = Vec3::new(12., 4., -6.);
+        world.ecs.get_mut::<Camera>(camera).unwrap().pose.eye = eye.to_array();
+        let camera_handle = world.entity_handle(camera).unwrap();
+        let mut listener = VolumeListener {
+            layer_mask: 7,
+            ..Default::default()
+        };
+        let point = world.volume_sample_point(camera_handle, &listener).unwrap();
+        assert_eq!(point.position, Some(eye));
+        assert_eq!(point.source, Some(camera_handle));
+        assert_eq!(point.layer_mask, 7);
+        assert_eq!(point.fallback, None);
+        listener.mode = VolumeSampleMode::World;
+        let point = world.volume_sample_point(camera_handle, &listener).unwrap();
+        assert_eq!(point.position, None);
+        assert_eq!(point.source, None);
+        assert_eq!(point.fallback, None);
+        world.ecs.entity_mut(camera).insert(listener.clone());
+
+        let root = AssetUid::deterministic("world", "game");
+        world.set_root_scene_uid(root);
+        let player = world
+            .ecs
+            .spawn(WorldTransform {
+                model: Mat4::from_translation(Vec3::Y),
+                ..Default::default()
+            })
+            .id();
+        let player_handle = world.entity_handle(player).unwrap();
+        listener.mode = VolumeSampleMode::Anchor;
+        let point = world.volume_sample_point(player_handle, &listener).unwrap();
+        assert_eq!(point.position, Some(Vec3::Y)); // Empty Anchor uses Self.
+        listener.anchor = Some(SoftEntityRef::InstancePath {
+            root,
+            path: vec![4],
+        });
+        let point = world.volume_sample_point(player_handle, &listener).unwrap();
+        assert_eq!(point.position, Some(eye));
+        assert_eq!(point.source, Some(camera_handle));
+        assert_eq!(point.fallback, None);
+
+        world.ecs.entity_mut(camera).insert(SourceActivity(false));
+        assert!(
+            world
+                .volume_sample_point(camera_handle, &listener)
+                .is_none()
+        );
+        let point = world.volume_sample_point(player_handle, &listener).unwrap();
+        assert_eq!(point.position, Some(Vec3::Y));
+        assert_eq!(point.fallback, Some(VolumeFallback::AnchorUnavailable));
+        world.ecs.entity_mut(player).remove::<WorldTransform>();
+        let point = world.volume_sample_point(player_handle, &listener).unwrap();
+        assert_eq!(point.position, None);
+        assert_eq!(point.fallback, Some(VolumeFallback::MissingPosition));
+        world.ecs.entity_mut(camera).remove::<SourceActivity>();
+        assert_eq!(
+            world
+                .volume_sample_point(player_handle, &listener)
+                .unwrap()
+                .position,
+            Some(eye)
+        );
+        assert_eq!(
+            world.ecs.get::<Camera>(camera).unwrap().pose.eye,
+            eye.to_array()
+        );
+    }
+
+    #[test]
+    fn runtime_sources_sort_by_scope_priority_and_explicit_key_only() {
+        let mut world = World::new(WorldId(1));
+        let rows = [
+            (VolumeShapeKind::Sphere, -5, 70),
+            (VolumeShapeKind::Global, 1, 10),
+            (VolumeShapeKind::Box, -5, 20),
+            (VolumeShapeKind::Global, 0, 90),
+        ];
+        let mut keys = Vec::new();
+        for (kind, priority, key) in rows {
+            let e = world
+                .ecs
+                .spawn((
+                    Volume {
+                        priority,
+                        ..Default::default()
+                    },
+                    VolumeShape {
+                        kind,
+                        ..Default::default()
+                    },
+                ))
+                .id();
+            let handle = world.entity_handle(e).unwrap();
+            assert!(world.volume_sort_key(handle).is_none());
+            world.ecs.entity_mut(e).insert(RuntimeVolumeKey(key));
+            keys.push((world.volume_sort_key(handle).unwrap(), key));
+        }
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            keys.iter().map(|e| e.1).collect::<Vec<_>>(),
+            [90, 10, 20, 70]
+        );
+    }
+}

@@ -33,10 +33,14 @@ pub use crate::application::FrameView;
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
 pub use components::{
-    BakedLightOccluder, CellBox, Level, Lightmap, LodSpec, PlanarReflection, Pose,
-    TransformAnimator,
+    BakedLightOccluder, CellBox, Level, Lightmap, LodSpec, PlanarReflection, Pose, SoftEntityRef,
+    TransformAnimator, Volume, VolumeFalloff, VolumeListener, VolumeProfileBinding, VolumeSampleMode,
+    VolumeShape, VolumeShapeKind, WorldVolumeShape,
 };
 pub use mesh_descriptors::{MeshDescriptors, MeshHandle, MeshKey, MeshRemap, MeshRenderer};
+pub use streaming::volume::{
+    RuntimeVolumeKey, VolumeFallback, VolumeSamplePoint, VolumeSortKey, VolumeSourceKey,
+};
 pub use streaming::{
     ActiveCell, Cell, CellMembership, CellRuntime, CellStatus, DataLayerMembership,
     EntityAssetLeases, GroupResidencyState, GroupResidencyTable, HlodMember, HlodProxy,

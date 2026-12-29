@@ -23,6 +23,7 @@ pub(crate) mod source;
 mod spatial;
 #[cfg(test)]
 mod spatial_tests;
+pub mod volume;
 
 /// A preloaded Level may be mounted before its contents participate in playback.
 /// Entities without this gate are active.

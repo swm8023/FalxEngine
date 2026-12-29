@@ -5,11 +5,13 @@ pub mod core;
 pub mod mesh_definition;
 mod persistence;
 pub mod streaming;
+pub mod volume;
 
 pub use crate::scene::{Camera, Environment, Light, MeshRenderer, Name, Visibility};
 pub use core::*;
 pub use mesh_definition::*;
 pub use streaming::*;
+pub use volume::*;
 
 use crate::ecs::{EcsWorld, Entity};
 use crate::fileloader::ecs_asset::{
@@ -53,6 +55,10 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<Light>()?;
     r.register::<Environment>()?;
     r.register::<BakedLightOccluder>()?;
+    r.register::<Volume>()?;
+    r.register::<VolumeShape>()?;
+    r.register::<VolumeProfileBinding>()?;
+    r.register::<VolumeListener>()?;
     r.register::<TransformAnimator>()?;
     r.register::<crate::animation::CharacterAnimator>()?;
     r.register::<crate::animation::SkinPart>()?;
@@ -207,6 +213,7 @@ impl Record {
                 ),
             )?;
         }
+        self.validate_volume_components(ui)?;
         if let Some(lod) = lod {
             lod.validate()
                 .map_err(|err| Error(format!("entity {} {}: {err}", self.id, LodSpec::KEY)))?;
@@ -426,6 +433,72 @@ mod tests {
     }
 
     #[test]
+    fn volume_components_survive_compaction_play_and_ecs_capture() {
+        use crate::fileloader::cooked::SceneAsset;
+        use crate::foundation::{TargetId, ViewId, WorldId};
+        use crate::scene::{AssetStore, World};
+
+        let mut doc = fixture();
+        let base = AssetUid::deterministic("profile", "forest");
+        let rain = AssetUid::deterministic("profile", "rain");
+        let components = [
+            (
+                "falx.volume",
+                json!({"enabled":false, "layer_mask":5, "priority":-4,
+                "weight":0.25, "blend_distance":2.5, "falloff":"quadratic"}),
+            ),
+            (
+                "falx.volume_shape",
+                json!({"kind":"box", "half_extents":[1.,2.,3.]}),
+            ),
+            (
+                "falx.volume_profile_binding",
+                json!({"default_profile":base, "weather":{"rain":rain}}),
+            ),
+            (
+                "falx.volume_listener",
+                json!({"mode":"anchor", "layer_mask":3,
+                "anchor":{"kind":"instance_path", "root":doc.uid, "path":[9,17,7]}}),
+            ),
+        ];
+        for (key, value) in &components {
+            doc.entities[0]
+                .components
+                .insert((*key).into(), value.clone());
+        }
+        let reopened: Document = serde_json::from_value(doc.to_compact_value().unwrap()).unwrap();
+        assert_eq!(
+            reopened.all_package_dependencies(),
+            BTreeSet::from([base, rain]).into_iter().collect::<Vec<_>>()
+        );
+        let scene = SceneAsset {
+            name: doc.name,
+            entities: reopened.for_play().unwrap().entities,
+            ..Default::default()
+        };
+        let loaded = SceneAsset::decode(&scene.encode().unwrap()).unwrap();
+        let world = World::from_scene_asset(
+            WorldId(1),
+            &loaded,
+            &AssetStore::default(),
+            640,
+            480,
+            TargetId(1),
+            ViewId(1),
+        )
+        .unwrap();
+        let row = Record::capture(&world.ecs, world.source_id_to_entity[&7]).unwrap();
+        let legacy = Record::capture(&world.ecs, world.source_id_to_entity[&3]).unwrap();
+        for (key, value) in components {
+            assert_eq!(
+                row.components[key],
+                (registry().get(key).unwrap().canonicalize)(&value).unwrap()
+            );
+            assert!(!legacy.components.contains_key(key));
+        }
+    }
+
+    #[test]
     fn pose_source_roundtrip_preserves_defaults_and_fixed_axis_radians() {
         use crate::ecs::Tick;
         use crate::scene::{WorldTransform, hierarchy::propagate_transforms};
@@ -487,6 +560,52 @@ mod tests {
         assert_eq!(value["translation"], json!([5., 0., 0.]));
         (descriptor.remove)(&mut ecs, entity);
         assert!(ecs.get::<Pose>(entity).is_none());
+    }
+
+    #[test]
+    fn volume_rejects_invalid_declarations_without_requiring_mounted_targets() {
+        let root = fixture().uid;
+        for (key, bad) in [
+            ("falx.volume", json!({"blend_distance":-0.25})),
+            (
+                "falx.volume_shape",
+                json!({"kind":"box", "half_extents":[1.,0.,2.]}),
+            ),
+            ("falx.volume_shape", json!({"kind":"sphere", "radius":-1.})),
+            ("falx.volume_profile_binding", json!({"weather":{" ":root}})),
+            (
+                "falx.volume_profile_binding",
+                json!({"default_profile":AssetUid::NIL}),
+            ),
+            (
+                "falx.volume_profile_binding",
+                json!({"weather":{"rain":AssetUid::NIL}}),
+            ),
+            (
+                "falx.volume_listener",
+                json!({"anchor":{"kind":"local","source_id":0}}),
+            ),
+            (
+                "falx.volume_listener",
+                json!({"anchor":{"kind":"instance_path","root":root,"path":[]}}),
+            ),
+            (
+                "falx.volume_listener",
+                json!({"anchor":{"kind":"instance_path","root":root,"path":[3,0]}}),
+            ),
+            (
+                "falx.volume_listener",
+                json!({"anchor":{"kind":"instance_path","root":AssetUid::NIL,"path":[1]}}),
+            ),
+        ] {
+            let mut doc = fixture();
+            doc.entities[0].components.insert(key.into(), bad);
+            let error = doc.normalize().unwrap_err();
+            assert!(
+                error.0.contains("entity 7") && error.0.contains(key),
+                "{error}"
+            );
+        }
     }
 
     #[test]

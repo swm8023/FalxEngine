@@ -858,6 +858,173 @@ fn affine_fixed_model_tracks_sheared_placement_without_accumulating_offsets() {
 }
 
 #[test]
+fn volume_repeated_placements_resolve_locally_and_sort_across_reload() {
+    use crate::scene::components::{
+        SoftEntityRef, Volume, VolumeListener, VolumeSampleMode, VolumeShape,
+    };
+
+    let (mut world, store, mut life) = fixture(AssetLoadMode::Auto);
+    let mut source = entity(17, 0, 6.);
+    source.put(Volume::default());
+    source.put(VolumeShape::default());
+    let mut listener = entity(18, 1, 10.);
+    listener.put(VolumeListener {
+        mode: VolumeSampleMode::Anchor,
+        anchor: Some(SoftEntityRef::Local { source_id: 17 }),
+        ..Default::default()
+    });
+    store.upsert_scene(
+        uid("outpost"),
+        Arc::new(SceneAsset {
+            name: "outpost".into(),
+            entities: vec![source, listener],
+            ..Default::default()
+        }),
+    );
+    let east = world.entity_handle(world.source_id_to_entity[&1]).unwrap();
+    let west = world.source_id_to_entity[&2];
+    let path = |root| SoftEntityRef::InstancePath {
+        root,
+        path: vec![1, 17],
+    };
+    let anchor = path(uid("main"));
+    assert_eq!(
+        world.resolve_soft_entity(east, &SoftEntityRef::SelfEntity),
+        Some(east)
+    );
+    assert_eq!(world.resolve_soft_entity(east, &anchor), None);
+    camera(&mut world, 269.);
+    step_world_streaming(&mut world, &store, &mut life);
+    let a = world.resolve_instance_path(&[1, 17]).unwrap();
+    assert_eq!(world.resolve_soft_entity(east, &anchor), None); // preloaded only
+
+    assert!(world.load_level(west));
+    camera(&mut world, 300.);
+    step_world_streaming(&mut world, &store, &mut life);
+    let first = world.entity_handle(a).unwrap();
+    assert_eq!(world.resolve_soft_entity(east, &anchor), Some(first));
+    assert_eq!(world.resolve_soft_entity(east, &path(uid("other"))), None);
+    let (other, _, _) = fixture(AssetLoadMode::Auto);
+    assert_eq!(
+        other.resolve_soft_entity(east, &SoftEntityRef::SelfEntity),
+        None
+    );
+    for (placement, x) in [(1, 506.), (2, -494.)] {
+        let owner = world.resolve_instance_path(&[placement, 18]).unwrap();
+        let listener = world.ecs.get::<VolumeListener>(owner).unwrap();
+        let handle = world.entity_handle(owner).unwrap();
+        let sample = world.volume_sample_point(handle, listener).unwrap();
+        assert_eq!(sample.position.unwrap().x, x);
+        assert_eq!(
+            sample.source,
+            world.entity_handle(world.resolve_instance_path(&[placement, 17]).unwrap())
+        );
+        assert_eq!(
+            world.soft_entity_ref(handle, sample.source.unwrap()),
+            listener.anchor
+        );
+    }
+    let second = world
+        .entity_handle(world.resolve_instance_path(&[2, 17]).unwrap())
+        .unwrap();
+    assert_eq!(world.soft_entity_ref(second, first), Some(anchor.clone()));
+    // A central declaration can sample a local anchor or the remote target itself.
+    let mut override_sample = VolumeListener {
+        mode: VolumeSampleMode::Anchor,
+        anchor: Some(SoftEntityRef::Local { source_id: 18 }),
+        ..Default::default()
+    };
+    let point = world
+        .volume_sample_point_for(first, second, &override_sample)
+        .unwrap();
+    assert_eq!(point.position.unwrap().x, 510.);
+    override_sample.anchor = Some(SoftEntityRef::SelfEntity);
+    let point = world
+        .volume_sample_point_for(first, second, &override_sample)
+        .unwrap();
+    assert_eq!(point.source, Some(second));
+    let key = world.volume_sort_key(first).unwrap();
+    assert!(key < world.volume_sort_key(second).unwrap());
+    camera(&mut world, 0.);
+    step_world_streaming(&mut world, &store, &mut life);
+    assert_eq!(world.resolve_soft_entity(east, &anchor), None);
+    assert!(world.resolve_entity(first).is_none());
+    assert!(world.resolve_entity(second).is_some());
+    assert!(
+        world
+            .volume_sample_point_for(first, second, &override_sample)
+            .is_none()
+    );
+    camera(&mut world, 500.);
+    step_world_streaming(&mut world, &store, &mut life);
+    let remounted = world.resolve_soft_entity(east, &anchor).unwrap();
+    assert_ne!(first, remounted);
+    assert!(world.resolve_soft_entity(first, &anchor).is_none());
+    assert_eq!(world.volume_sort_key(remounted).unwrap(), key);
+    assert_eq!(
+        world.stream_request_count(None, StreamRequest::PinEntity(a)),
+        0
+    );
+    camera(&mut world, 0.);
+    assert!(world.unload_level(west));
+    step_world_streaming(&mut world, &store, &mut life);
+    assert_eq!(life.stats().active_leases, 0);
+}
+
+#[test]
+fn volume_cross_cell_anchor_tracks_detached_rows_and_layer_gates() {
+    use super::edit_residency::{EditAddress, ResidenceAction, ResidenceEdit};
+    use crate::scene::components::SoftEntityRef;
+
+    let (mut world, store, _) = budget_fixture();
+    let owner = world.entity_handle(world.source_id_to_entity[&1]).unwrap();
+    let addr = SoftEntityRef::Local { source_id: 4 };
+    assert_eq!(world.resolve_soft_entity(owner, &addr), None);
+    let file = cell(2, 10., 1, 4);
+    let target = world.mount_cell(&file, &store, TargetId(1)).unwrap()[0];
+    world.activate_cell(CellId(2), true);
+    let handle = world.entity_handle(target).unwrap();
+    assert_eq!(world.resolve_soft_entity(owner, &addr), Some(handle));
+    world.ecs.entity_mut(target).insert(DataLayerMembership {
+        layer_ids: vec![17],
+    });
+    assert_eq!(world.resolve_soft_entity(owner, &addr), None);
+    world
+        .streaming_state_mut()
+        .unwrap()
+        .active_data_layers
+        .insert(17);
+    assert_eq!(world.resolve_soft_entity(owner, &addr), Some(handle));
+    let edit = ResidenceEdit {
+        world: world.id,
+        instance: world.instance_id,
+        address: EditAddress {
+            map: uid("city"),
+            path: vec![4],
+        },
+        change: 1,
+        action: ResidenceAction::Detach,
+    };
+    let mut app = crate::application::Application::default();
+    app.worlds.insert(world.id, world);
+    assert!(app.dispatch(edit));
+    let world = app.worlds.get_mut(&WorldId(1)).unwrap();
+    world.commit_residence();
+    world.unmount_cell(CellId(2), None);
+    assert!(world.ecs.get::<CellMembership>(target).is_none());
+    assert_eq!(world.resolve_soft_entity(owner, &addr), Some(handle));
+    assert_eq!(
+        world.resolve_soft_entity(handle, &SoftEntityRef::Local { source_id: 1 }),
+        Some(owner)
+    );
+    let path = SoftEntityRef::InstancePath {
+        root: uid("city"),
+        path: vec![4],
+    };
+    assert_eq!(world.resolve_soft_entity(owner, &path), Some(handle));
+}
+
+#[test]
 fn source_placements_share_reads_not_transforms_and_only_reject_ancestor_cycles() {
     let (mut world, store, mut lifecycle) = fixture(AssetLoadMode::Auto);
     world.set_source_editing(true);
