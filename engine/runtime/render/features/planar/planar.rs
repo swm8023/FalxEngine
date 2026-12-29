@@ -68,8 +68,13 @@ pub struct Captures {
     pub lenses: HashMap<(u64, usize), usize>,
 }
 
-fn to_world(model: Mat4, local: Vec4) -> Option<Vec4> {
-    let p = model.inverse().transpose() * local;
+fn to_world(model: Mat4, normal_to_world: Mat4, local: Vec4) -> Option<Vec4> {
+    if !crate::render::sync::invertible(glam::Mat3::from_mat4(model)) {
+        return None;
+    }
+    // For x' = Mx + t, the plane is (M^-T n, d - (M^-T n)·t).
+    let normal = normal_to_world.transform_vector3(local.truncate());
+    let p = normal.extend(local.w - normal.dot(model.w_axis.truncate()));
     let p = p / p.truncate().length();
     p.is_finite().then_some(p)
 }
@@ -282,7 +287,7 @@ pub fn prepare_captures(
         let Some(local) = obj.reflection_plane.map(Vec4::from_array) else {
             return;
         };
-        let Some(plane) = to_world(obj.model, local) else {
+        let Some(plane) = to_world(obj.model, obj.normal_to_world, local) else {
             return;
         };
         if plane.dot(eye) <= 0.001 {
@@ -881,13 +886,14 @@ mod tests {
     }
 
     #[test]
-    fn local_plane_follows_translated_rotated_scaled_receiver() {
+    fn affine_local_plane_follows_translated_rotated_scaled_receiver() {
         let model = Mat4::from_scale_rotation_translation(
             Vec3::new(2., 0.25, 3.),
             Quat::from_rotation_z(0.7),
             Vec3::new(-8., 1., 5.),
         );
-        let p = to_world(model, Vec4::new(0., 1., 0., -2.)).unwrap();
+        let normal = Mat4::from_mat3(glam::Mat3::from_mat4(model).inverse().transpose());
+        let p = to_world(model, normal, Vec4::new(0., 1., 0., -2.)).unwrap();
         let point = model * Vec4::new(2.5, 2., -1., 1.);
         assert!(p.dot(point).abs() < 1e-5);
         let mirror = reflection(p);

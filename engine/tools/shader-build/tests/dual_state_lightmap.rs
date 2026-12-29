@@ -2,7 +2,7 @@
 #![cfg(all(windows, feature = "city-gpu"))]
 
 use falx_runtime::{
-    ecs::EcsWorld,
+    ecs::{EcsWorld, Tick},
     fileloader::{
         cooked::{
             CookedPixelFormat, CookedTextureDimension, IblAsset, IrradianceVolume, LightData,
@@ -10,14 +10,21 @@ use falx_runtime::{
         },
         uid::{AssetUid, builtin_uids},
     },
-    foundation::{CameraPose, TargetId, math::Mat4, tasks::block_on},
+    foundation::{
+        CameraPose, TargetId, WorldId,
+        math::{Mat3, Mat4, Vec3},
+        tasks::block_on,
+    },
     render::{
-        BakedLightOcclusion, Frame, RenderTarget, TargetKind,
+        BakedLightOcclusion, Frame, RenderScene, RenderTarget, TargetKind, extract_world_delta,
+        features::planar::prepare_captures,
         pbr::{LightingPath, PbrDrawItem, PbrLight, PbrPass, PbrRenderer, PbrShaders},
     },
     rhi::gpu::Device,
     scene::{
-        AssetHandle, AssetStore, BakedLightOccluder, WorldTransform, assets::fallback_cube_mesh,
+        AssetHandle, AssetStore, BakedLightOccluder, MeshRenderer, Parent, Pose, World,
+        WorldTransform, assets::fallback_cube_mesh, components::MeshRendererSpec,
+        hierarchy::propagate_transforms,
     },
     wgpu_backend::WgpuDevice,
 };
@@ -351,5 +358,131 @@ fn run(target: ShaderTarget) {
             close("feather", &gradient[i..i + 4], &expected[i..i + 4]);
         }
         close("removed", &render(page, grid, &[], 0.), &reference);
+    }
+
+    affine_readback(target, &mut device, shaders, &mut renderer, frame, packed);
+}
+
+/// Compare the actual scene extraction with full 4x4 reference draws from
+/// the same camera. The front cube casts onto a lightmapped mirror.
+fn affine_readback(
+    target: ShaderTarget,
+    device: &mut WgpuDevice,
+    shaders: PbrShaders<'_>,
+    renderer: &mut PbrRenderer,
+    mut frame: Frame,
+    texture: AssetUid,
+) {
+    let pass = &mut frame.pbr_passes[0];
+    pass.view_key = 73;
+    // Keep the mirror image visible beside its caster and freeze sampling
+    // time across the reference, negative controls and extracted frame.
+    pass.camera.eye = [0.85, 0.15, 2.];
+    pass.orthographic_height = None;
+    pass.dt = 0.;
+    pass.environment = Default::default();
+    pass.lights[0].model = Mat4::from_rotation_x(-0.5);
+    pass.lights[0].data.intensity = 2.5;
+    pass.lights[0].data.cast_shadow = true;
+    let mut world = World::new(WorldId(73));
+    let mut scene = RenderScene::new(world.id);
+    let mesh = AssetUid::deterministic("dual-lightmap", "affine");
+    pass.assets
+        .upsert_mesh(mesh, Arc::new(fallback_cube_mesh()));
+    let base = Pose {
+        translation: [0.04, 0.1, 0.2],
+        scale: [0.74, 0.55, 0.45],
+        ..Default::default()
+    };
+    let local = Pose {
+        rotation: [0.5, -0.27, 0.15],
+        ..Default::default()
+    };
+    let mirror = Pose {
+        translation: [0., 0., -0.5],
+        scale: [1.7, 1.3, 0.08],
+        ..Default::default()
+    };
+    let parent = world.ecs.spawn(base).id();
+    let cube = world.ecs.spawn((Parent(parent), local)).id();
+    let wall = world.ecs.spawn(mirror).id();
+    MeshRenderer::install_geometry(&mut world.ecs, cube, MeshRendererSpec::new(mesh)).unwrap();
+    let mut receiver = MeshRendererSpec::new(mesh);
+    receiver.reflection_plane = Some([0., 0., 1., -0.5]);
+    receiver.lightmap = Some(Lightmap {
+        texture,
+        uv_transform: [1., 1., 0., 0.],
+        scale: 0.5,
+        dual_state: true,
+        baked_model: None,
+    });
+    MeshRenderer::install_geometry(&mut world.ecs, wall, receiver).unwrap();
+    propagate_transforms(&mut world.ecs, Tick::new(0));
+    scene
+        .apply_delta(extract_world_delta(&mut world, &pass.assets))
+        .unwrap();
+    let actual = scene.draw_items_snapshot();
+    assert_eq!(actual.len(), 2);
+    pass.objects = actual.clone();
+    let vp = pass
+        .camera
+        .viewport_projection(1.25, pass.orthographic_height)
+        .view_projection();
+    assert_eq!(
+        prepare_captures(pass, vp, [80, 64], &[], None).views.len(),
+        1
+    );
+    let mut reference = actual.clone();
+    for obj in Arc::make_mut(&mut reference) {
+        let model = if obj.object_key == cube.to_bits() {
+            assert!(obj.cast_shadow);
+            base.matrices().0 * local.matrices().0
+        } else {
+            assert!(obj.lightmap.is_some() && obj.receive_shadow);
+            mirror.matrices().0
+        };
+        assert!(obj.model.abs_diff_eq(model, 1e-5));
+        obj.model = model;
+        obj.normal_to_world = Mat4::from_mat3(Mat3::from_mat4(model.inverse().transpose()));
+    }
+    let mut inverted = reference.clone();
+    let front = Arc::make_mut(&mut inverted)
+        .iter_mut()
+        .find(|o| o.object_key == cube.to_bits())
+        .unwrap();
+    front.normal_to_world *= Mat4::from_scale(-Vec3::ONE);
+    for path in [
+        LightingPath::Forward,
+        LightingPath::TiledForward,
+        LightingPath::DeferredPrimary,
+        LightingPath::Deferred,
+    ] {
+        renderer.set_lighting_path(path);
+        let mut draw = |objects| {
+            frame.pbr_passes[0].objects = objects;
+            frame.number += 1;
+            assert!(renderer.draw(device, shaders, &frame).unwrap());
+            block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap()
+        };
+        let expected = draw(reference.clone());
+        let sensitivity = max_delta(&expected, &draw(inverted.clone()));
+        let mut no_shadow = reference.clone();
+        let mut no_mirror = reference.clone();
+        for obj in Arc::make_mut(&mut no_shadow) {
+            obj.cast_shadow = false;
+        }
+        for obj in Arc::make_mut(&mut no_mirror) {
+            obj.reflection_plane = None;
+        }
+        let shadow = max_delta(&expected, &draw(no_shadow));
+        let reflection = max_delta(&expected, &draw(no_mirror));
+        let delta = max_delta(&expected, &draw(actual.clone()));
+        eprintln!(
+            "affine {target:?} {path:?} 80x64 RGBA max delta {delta}, inverted normals {sensitivity}, no shadow {shadow}, no mirror {reflection}"
+        );
+        assert!(sensitivity > 12, "normal input had no effect");
+        assert!(shadow > 0, "shadow had no effect");
+        assert!(reflection > 0, "reflection had no effect");
+        assert!(delta <= 2, "{target:?} {path:?} affine max delta {delta}");
     }
 }

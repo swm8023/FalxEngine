@@ -6,7 +6,7 @@ use crate::{
         ecs_asset::PersistentId,
         world_format::cell_codec::{DecodedCell, RuleTableEntry},
     },
-    foundation::{Error, Result, binary::sha256, ensure, math::Vec3},
+    foundation::{Error, Result, binary::sha256, ensure, math::Affine3},
     scene::{
         HlodMember, HlodProxy, Lod, MeshDescriptors, MeshRenderer, Pose, WorldBounds,
         WorldTransform,
@@ -48,7 +48,7 @@ fn selection(
     lod: &LodSpec,
     range: Option<f32>,
     scale: f32,
-    offset: crate::foundation::Transform,
+    placement: Affine3,
 ) -> Option<Selection> {
     // A lone threshold does not limit visibility. With no range or group
     // gate the only possible target is always tier zero.
@@ -60,23 +60,15 @@ fn selection(
         return None;
     }
     let bounds = match lod.bounds_override {
-        Some((center, radius)) => WorldBounds {
-            center: Vec3::from_array(offset.point(center)),
-            radius,
-        },
-        None => WorldBounds {
-            center: ecs
+        Some((center, radius)) => WorldBounds::placed(placement, center, radius),
+        None => {
+            let model = ecs
                 .get::<WorldTransform>(entity)
-                .map(|wt| wt.model.w_axis.truncate())
-                .or_else(|| {
-                    ecs.get::<Pose>(entity)
-                        .map(|lt| Vec3::from_array(lt.translation))
-                })
-                .unwrap_or_default(),
-            radius: (Vec3::from_array(definition.aabb_max) - Vec3::from_array(definition.aabb_min))
-                .length()
-                * 0.5,
-        },
+                .map(|wt| wt.model)
+                .or_else(|| ecs.get::<Pose>(entity).map(Pose::affine))
+                .unwrap_or_default();
+            WorldBounds::from_model(model, definition)
+        }
     };
     Some(Selection {
         input: Lod::single(range.unwrap_or(f32::MAX), scale),
@@ -115,7 +107,7 @@ pub(crate) fn install_source_revision(
     spec: MeshRendererSpec,
     instance: Option<&LodSpec>,
     version: u64,
-    offset: crate::foundation::Transform,
+    placement: Affine3,
 ) -> Result<()> {
     definition.validate_renderer("source", entity.index().index(), &spec)?;
     if let Some(lod) = instance {
@@ -144,7 +136,7 @@ pub(crate) fn install_source_revision(
         lod,
         range,
         lod.distance_scale,
-        offset,
+        placement,
     );
     let shared = default_rule
         .as_ref()
@@ -199,6 +191,22 @@ pub fn install_cell_models(
     platform: &str,
     cell: &DecodedCell,
     entities: &[Option<Entity>],
+) -> Result<()> {
+    install_placed_cell_models(
+        ecs,
+        platform,
+        cell,
+        entities,
+        cell.cell.local_offset.affine(),
+    )
+}
+
+pub(crate) fn install_placed_cell_models(
+    ecs: &mut EcsWorld,
+    platform: &str,
+    cell: &DecodedCell,
+    entities: &[Option<Entity>],
+    placement: Affine3,
 ) -> Result<()> {
     ensure(
         entities.len() == cell.instances.len() && entities.len() == cell.cell.entities.len(),
@@ -256,7 +264,7 @@ pub fn install_cell_models(
             &lod,
             local.range,
             local.multiplier,
-            cell.cell.local_offset,
+            placement,
         );
         pending.push((
             entity,

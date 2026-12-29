@@ -392,24 +392,10 @@ impl RigPreview {
             if ecs.get::<Pose>(e).is_some() {
                 ecs.try_remove_component::<Pose>(e);
             }
-            if ecs
-                .get::<WorldTransform>(e)
-                .is_some_and(|t| t.model == model)
-            {
-                continue;
+            let transform = WorldTransform::from(model);
+            if ecs.get::<WorldTransform>(e) != Some(&transform) {
+                ecs.try_insert_component(e, transform)?;
             }
-            let normal_to_world = if model.determinant().abs() > 1e-15 {
-                model.inverse().transpose()
-            } else {
-                Mat4::IDENTITY
-            };
-            ecs.try_insert_component(
-                e,
-                WorldTransform {
-                    model,
-                    normal_to_world,
-                },
-            )?;
         }
         Ok(())
     }

@@ -100,7 +100,7 @@ impl Grid {
             if proxy.is_some() {
                 g.proxies.push(e);
             } else {
-                g.houses[block(t.model.w_axis.truncate())].push(e);
+                g.houses[block(t.model.translation)].push(e);
             }
         }
         for (e, t) in w
@@ -108,7 +108,7 @@ impl Grid {
             .query_filtered::<(Entity, &WorldTransform), falx_runtime::ecs::With<TrafficLane>>()
             .iter(&w.ecs)
         {
-            let p = t.model.w_axis.truncate();
+            let p = t.model.translation;
             g.cars[block(p)][bin(p.x % 32.)].push(e);
         }
         g
@@ -264,7 +264,7 @@ fn tick(
             Option<&HlodMember>,
             Option<&HlodProxy>,
         ) = row;
-        let p = t.model.w_axis.truncate();
+        let p = t.model.translation;
         let b = block(p);
         if proxy.is_some() {
             if member.is_none() {
@@ -335,7 +335,7 @@ fn tick(
         relocation = t.elapsed();
     } else {
         for (t, id, lane, mut local) in &mut cars {
-            let b = block(t.model.w_axis.truncate());
+            let b = block(t.model.translation);
             if let Some(i) = s.row[b] {
                 advance(i, b, id, lane, &mut local);
             }
@@ -664,7 +664,7 @@ fn nearby(w: &World, steps: &[Step]) {
     {
         let eye = Vec3::new(s.point[0], 20., s.point[1]);
         let mut search = |t: &WorldTransform, proxy: Option<&HlodProxy>| {
-            let p = t.model.w_axis.truncate();
+            let p = t.model.translation;
             if proxy.is_none() && p.distance_squared(eye) <= 160. * 160. {
                 hits.push((p.x as u32, p.z as u32));
             }
@@ -720,7 +720,7 @@ fn nearby(w: &World, steps: &[Step]) {
                 }
                 for &e in c.source_id_to_entity.values() {
                     if let Ok((t, _, None)) = q.get(&w.ecs, e) {
-                        let p = t.model.w_axis.truncate();
+                        let p = t.model.translation;
                         if p.distance_squared(eye) <= 25600. {
                             hits.push((p.x as u32, p.z as u32));
                         }

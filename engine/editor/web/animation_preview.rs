@@ -633,7 +633,13 @@ mod tests {
         let world = &app.worlds[&WORLD_MODEL_PREVIEW];
         let e = world.source_id_to_entity[&PREVIEW_SUBJECT];
         assert_eq!(
-            world.ecs.get::<WorldTransform>(e).unwrap().model.w_axis.x,
+            world
+                .ecs
+                .get::<WorldTransform>(e)
+                .unwrap()
+                .model
+                .translation
+                .x,
             1.
         );
         app.dispatch(sample(vec![0])).unwrap();

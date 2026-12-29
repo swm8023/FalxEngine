@@ -9,7 +9,7 @@ use crate::fileloader::{
     },
     ecs_asset::{PersistentId, Record},
 };
-use crate::foundation::math::{Mat4, Vec3};
+use crate::foundation::math::{Affine3, Mat4, Vec3};
 use crate::foundation::{
     CameraPose, PipelineId, Result, TargetId, Transform, ViewId, WorldId, ensure,
 };
@@ -110,20 +110,32 @@ struct FilePlacement<'a> {
     skip: Option<&'a std::collections::HashSet<u32>>,
 }
 
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+/// World-space affine map. In particular, Affine3A would round this up to 64 bytes.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
+#[repr(transparent)]
 pub struct WorldTransform {
-    pub model: Mat4,
-    pub normal_to_world: Mat4,
+    pub model: Affine3,
 }
 
-impl Default for WorldTransform {
-    fn default() -> Self {
+impl WorldTransform {
+    pub fn matrix(&self) -> Mat4 {
+        self.model.into()
+    }
+}
+
+impl From<Mat4> for WorldTransform {
+    fn from(model: Mat4) -> Self {
         Self {
-            model: Mat4::IDENTITY,
-            normal_to_world: Mat4::IDENTITY,
+            model: Affine3::from_mat4(model),
         }
     }
 }
+
+const _: () = {
+    assert!(size_of::<Pose>() == 36);
+    assert!(size_of::<WorldTransform>() == 48);
+    assert!(size_of::<WorldBounds>() == 16);
+};
 
 pub use crate::ecs::{BevyChildren as Children, ChildOf as Parent};
 
@@ -361,25 +373,6 @@ impl World {
         hierarchy::reparent(&mut self.ecs, child, Some(parent), None)
     }
 
-    fn compose_cell_offset(offset: Transform, local: Pose) -> Pose {
-        if offset == Transform::default() {
-            return local;
-        }
-        Pose {
-            translation: offset.point(local.translation),
-            rotation: [
-                offset.rotation[0] + local.rotation[0],
-                offset.rotation[1] + local.rotation[1],
-                offset.rotation[2] + local.rotation[2],
-            ],
-            scale: [
-                offset.scale[0] * local.scale[0],
-                offset.scale[1] * local.scale[1],
-                offset.scale[2] * local.scale[2],
-            ],
-        }
-    }
-
     fn remap_groups(&mut self, entity: Entity, ids: &HashMap<u32, u32>) {
         if let Some(mut member) = self.ecs.get_mut::<HlodMember>(entity) {
             member.0 = ids[&member.0];
@@ -395,7 +388,7 @@ impl World {
         entity: Entity,
         spec: &LodSpec,
         position: [f32; 3],
-        local_offset: Transform,
+        placement: Affine3,
         renderer: bool,
     ) -> Result<()> {
         if spec.levels.is_empty()
@@ -406,10 +399,7 @@ impl World {
             return Ok(());
         }
         let bounds = match spec.bounds_override {
-            Some((center, radius)) => WorldBounds {
-                center: Vec3::from_array(local_offset.point(center)),
-                radius,
-            },
+            Some((center, radius)) => WorldBounds::placed(placement, center, radius),
             None => WorldBounds {
                 center: Vec3::from_array(position),
                 radius: 1.,
@@ -444,10 +434,20 @@ impl World {
         Ok(())
     }
 
-    fn spawn_at(&mut self, bundle: impl Bundle, owner: Option<Entity>) -> Entity {
-        match owner {
-            None => self.ecs.spawn(bundle).id(),
-            Some(parent) => self.ecs.spawn((bundle, ChildOf(parent))).id(),
+    fn spawn_at(
+        &mut self,
+        bundle: impl Bundle,
+        owner: Option<Entity>,
+        space: Option<&hierarchy::CellSpace>,
+    ) -> Entity {
+        match (owner, space) {
+            (None, None) => self.ecs.spawn(bundle).id(),
+            (Some(parent), None) => self.ecs.spawn((bundle, ChildOf(parent))).id(),
+            (None, Some(space)) => self.ecs.spawn((bundle, space.clone())).id(),
+            (Some(parent), Some(space)) => self
+                .ecs
+                .spawn((bundle, ChildOf(parent), space.clone()))
+                .id(),
         }
     }
 
@@ -505,13 +505,22 @@ impl World {
                 .filter(|r| r.hierarchy.parent.is_none())
                 .map(|r| r.hierarchy.order)
                 .is_sorted();
-        let mut source_revisions = HashMap::new();
+        let mut source_models = Vec::new();
         let mut prepared = prepared.into_iter();
         let mut parents = Vec::new();
         let mut spawned = Vec::with_capacity(records.len());
         let mut cameras = Vec::new();
         let mut main_camera = None;
 
+        let offset = local_offset.affine();
+        let placement = owner
+            .and_then(|e| self.ecs.get::<WorldTransform>(e))
+            .map_or(offset, |wt| wt.model * offset);
+        // Pure translations can be folded into the existing writable root Pose.
+        // More general offsets can introduce shear. Share the immutable space
+        // across this instance and apply it only at its hierarchy boundary.
+        let space = (local_offset.rotation != [0.; 3] || local_offset.scale != [1.; 3])
+            .then(|| hierarchy::CellSpace::new(cell_id, offset));
         let result = (|| -> Result<()> {
             for (index, row) in records.iter().enumerate() {
                 let PreparedRecord {
@@ -525,11 +534,11 @@ impl World {
                 if !include(row) {
                     continue;
                 }
-                let local_pose = if e.parent.is_none() {
-                    Self::compose_cell_offset(local_offset, e.transform)
-                } else {
-                    e.transform
-                };
+                let mut local_pose = e.transform;
+                if space.is_none() && e.parent.is_none() && offset.translation != Vec3::ZERO {
+                    local_pose.translation =
+                        (Vec3::from_array(local_pose.translation) + offset.translation).to_array();
+                }
                 let base = (
                     Name(e.name),
                     local_pose,
@@ -545,9 +554,9 @@ impl World {
                 let model = e.mesh_renderer.as_ref().and_then(|m| models.get(&m.mesh));
                 let uses_model = model.is_some() || refs.is_some_and(|r| r.model.is_some());
                 let entity = if edit {
-                    self.spawn_at((base, hierarchy), root_parent)
+                    self.spawn_at((base, hierarchy), root_parent, space.as_ref())
                 } else {
-                    self.spawn_at(base, root_parent)
+                    self.spawn_at(base, root_parent, space.as_ref())
                 };
                 spawned.push(entity);
                 if let Some(spec) = &lod {
@@ -556,7 +565,7 @@ impl World {
                             entity,
                             spec,
                             local_pose.translation,
-                            local_offset,
+                            placement,
                             e.mesh_renderer.is_some(),
                         )?;
                         if let Some(ids) = groups {
@@ -577,27 +586,7 @@ impl World {
                     && let Some(spec) = e.mesh_renderer
                 {
                     if let Some(definition) = model {
-                        let version = match source_revisions.entry(definition.uid) {
-                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                let bytes = serde_json::to_vec(definition)
-                                    .map_err(|e| crate::foundation::Error(e.to_string()))?;
-                                let digest = crate::foundation::binary::sha256(&bytes);
-                                *e.insert(u64::from_le_bytes(digest[..8].try_into().unwrap()))
-                            }
-                        };
-                        streaming::install_source_revision(
-                            &mut self.ecs,
-                            entity,
-                            definition,
-                            spec,
-                            lod.as_ref(),
-                            version,
-                            local_offset,
-                        )?;
-                        if let Some(ids) = groups {
-                            self.remap_groups(entity, ids);
-                        }
+                        source_models.push((entity, definition, spec, lod));
                     } else {
                         MeshRenderer::install_geometry(&mut self.ecs, entity, spec)?;
                     }
@@ -662,6 +651,7 @@ impl World {
                     .map(|(record, &entity)| (record.id, entity))
                     .collect();
                 let mut links = Vec::with_capacity(parents.len());
+                let mut restored = Vec::new();
                 for (child, parent_id, order) in parents {
                     let missing =
                         || crate::foundation::Error("missing parent after filtering".into());
@@ -673,6 +663,7 @@ impl World {
                                 let p =
                                     self.entity_for_source_id(cell_id, id).ok_or_else(missing)?;
                                 hierarchy::apply_source_order(&mut self.ecs, child, Some(p))?;
+                                restored.push((child, p));
                                 continue;
                             }
                         },
@@ -680,43 +671,60 @@ impl World {
                     links.push((child, p, order));
                 }
                 hierarchy::attach_ordered(&mut self.ecs, &mut links)?;
+                // A restored branch may start at an existing row inside the
+                // file, outside the newly spawned roots below the Level.
+                for (child, p) in restored {
+                    hierarchy::propagate_branch(&mut self.ecs, child, Some(p));
+                }
             }
 
+            hierarchy::propagate_mounted(&mut self.ecs, &spawned, owner);
+            // Both installation paths need the final world affine for the
+            // first sampling sphere, including nested, non-origin models.
+            let mut source_revisions = HashMap::new();
+            for (entity, definition, spec, lod) in source_models {
+                let version = match source_revisions.entry(definition.uid) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let bytes = serde_json::to_vec(definition)
+                            .map_err(|e| crate::foundation::Error(e.to_string()))?;
+                        let digest = crate::foundation::binary::sha256(&bytes);
+                        *e.insert(u64::from_le_bytes(digest[..8].try_into().unwrap()))
+                    }
+                };
+                streaming::install_source_revision(
+                    &mut self.ecs,
+                    entity,
+                    definition,
+                    spec,
+                    lod.as_ref(),
+                    version,
+                    placement,
+                )?;
+                if let Some(ids) = groups {
+                    self.remap_groups(entity, ids);
+                }
+            }
             if let Some(file) = decoded {
-                hierarchy::propagate_mounted(&mut self.ecs, &spawned, owner);
                 let mut entities = spawned.iter().copied();
                 let destinations: Vec<_> = records
                     .iter()
                     .map(|row| if include(row) { entities.next() } else { None })
                     .collect();
-                streaming::install_cell_models(
+                streaming::install_placed_cell_models(
                     &mut self.ecs,
                     &file.file.entry.platform,
                     &file.data,
                     &destinations,
+                    placement,
                 )?;
-                let transform = owner
-                    .and_then(|e| self.ecs.get::<WorldTransform>(e))
-                    .map_or(Mat4::IDENTITY, |p| p.model);
-                let offset = transform * local_offset.matrices().0;
-                let scale = offset
-                    .x_axis
-                    .truncate()
-                    .length()
-                    .max(offset.y_axis.truncate().length())
-                    .max(offset.z_axis.truncate().length());
-                for (&entity, refs) in destinations.iter().zip(&file.data.instances) {
-                    let Some(entity) = entity else { continue };
-                    if refs.model.is_some()
-                        && let Some(ids) = groups
-                    {
-                        self.remap_groups(entity, ids);
-                    }
-                    if self.ecs.get::<FixedBounds>(entity).is_some()
-                        && let Some(mut bounds) = self.ecs.get_mut::<WorldBounds>(entity)
-                    {
-                        bounds.center = transform.transform_point3(bounds.center);
-                        bounds.radius *= scale;
+                if let Some(ids) = groups {
+                    for (&entity, refs) in destinations.iter().zip(&file.data.instances) {
+                        if let Some(e) = entity
+                            && refs.model.is_some()
+                        {
+                            self.remap_groups(e, ids);
+                        }
                     }
                 }
             }
@@ -1130,7 +1138,10 @@ impl World {
             main_camera: main_cam,
             orthographic_height: None,
         });
-        hierarchy::propagate_transforms(&mut world.ecs, Tick::new(0));
+        // The file rows already have world transforms. Only synthesize missing
+        // matrices for Cell controls and any automatic camera.
+        let now = world.ecs.read_change_tick();
+        hierarchy::propagate_transforms(&mut world.ecs, now);
         world.validate()?;
         Ok(self)
     }
@@ -1204,7 +1215,8 @@ impl World {
             main_camera: main_cam,
             orthographic_height: None,
         });
-        hierarchy::propagate_transforms(&mut world.ecs, Tick::new(0));
+        let now = world.ecs.read_change_tick();
+        hierarchy::propagate_transforms(&mut world.ecs, now);
         world.validate()?;
         Ok(world)
     }
@@ -1271,7 +1283,7 @@ mod tests {
                 .get::<WorldTransform>(leaf)
                 .unwrap()
                 .model
-                .w_axis
+                .translation
                 .x
         };
         assert_eq!(x(&app), 15.);
@@ -1365,7 +1377,7 @@ mod tests {
             play.ecs
                 .get::<WorldTransform>(actor)
                 .unwrap()
-                .model
+                .matrix()
                 .abs_diff_eq(expected, 1e-5)
         );
         let saved = Record::capture(&play.ecs, actor).unwrap();

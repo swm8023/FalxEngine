@@ -1,6 +1,6 @@
 use super::{Children, Parent, Pose, WorldTransform, components::Hierarchy};
-use crate::ecs::{DetectChanges, EcsWorld, EcsWorldExt, Entity, Tick, With, Without};
-use crate::foundation::math::Mat4;
+use crate::ecs::{EcsWorld, EcsWorldExt, Entity, Tick, With, Without};
+use crate::foundation::math::{Affine3, Mat4};
 use crate::foundation::{Error, Result, ensure};
 
 use crate::ecs::{
@@ -13,7 +13,7 @@ use crate::foundation::collections::HashSet;
 pub(crate) struct DirtySubtrees {
     roots: Vec<Entity>,
     branches: HashSet<Entity>,
-    stack: Vec<(Entity, Mat4)>,
+    stack: Vec<(Entity, Affine3)>,
 }
 
 #[inline]
@@ -137,9 +137,45 @@ pub fn apply_source_order(ecs: &mut EcsWorld, child: Entity, dest: Option<Entity
     reparent(ecs, child, dest, slot)
 }
 
+/// Rotated or scaled Cells share this immutable placement. The runtime
+/// CellId also identifies the space when only part of a file is restored.
+#[derive(crate::ecs::Component, Clone)]
+pub(crate) struct CellSpace(std::sync::Arc<Space>);
+struct Space {
+    id: super::CellId,
+    offset: Affine3,
+}
+
+impl CellSpace {
+    pub(super) fn new(id: super::CellId, offset: Affine3) -> Self {
+        Self(std::sync::Arc::new(Space { id, offset }))
+    }
+}
+
+#[inline]
+fn placed_parent<'a>(
+    model: Affine3,
+    entity: Entity,
+    dest: Option<Entity>,
+    lookup: impl Fn(Entity) -> Option<&'a CellSpace>,
+) -> Affine3 {
+    if let Some(space) = lookup(entity)
+        && dest
+            .and_then(lookup)
+            .is_none_or(|other| other.0.id != space.0.id)
+    {
+        return model * space.0.offset;
+    }
+    model
+}
+
 /// Resolve live local edits even when the propagation schedule has not run yet.
-pub fn live_model(ecs: &EcsWorld, mut cursor: Option<Entity>) -> Result<Mat4> {
-    let mut model = Mat4::IDENTITY;
+pub fn live_model(ecs: &EcsWorld, entity: Option<Entity>) -> Result<Mat4> {
+    live_affine(ecs, entity).map(Into::into)
+}
+
+fn live_affine(ecs: &EcsWorld, mut cursor: Option<Entity>) -> Result<Affine3> {
+    let mut model = Affine3::IDENTITY;
     let mut remaining = ecs.entity_count();
     while let Some(e) = cursor {
         ensure(remaining > 0, "hierarchy parent cycle")?;
@@ -147,17 +183,24 @@ pub fn live_model(ecs: &EcsWorld, mut cursor: Option<Entity>) -> Result<Mat4> {
         let local = ecs
             .get::<Pose>(e)
             .ok_or_else(|| Error("missing hierarchy pose".into()))?;
-        model = local.matrices().0 * model;
         cursor = parent(ecs, e);
+        let base = placed_parent(Affine3::IDENTITY, e, cursor, |id| ecs.get(id));
+        model = base * local.affine() * model;
     }
     Ok(model)
+}
+
+/// World basis in which a local Pose is edited, including any Cell offset.
+pub fn pose_basis(ecs: &EcsWorld, child: Entity, dest: Option<Entity>) -> Result<Mat4> {
+    let model = live_affine(ecs, dest)?;
+    Ok(placed_parent(model, child, dest, |id| ecs.get(id)).into())
 }
 
 /// Calculate the local Pose for a world-preserving move before recording an
 /// undo patch or touching the relation. Pose cannot represent a general shear.
 pub fn reparent_pose(ecs: &EcsWorld, child: Entity, dest: Option<Entity>) -> Result<Pose> {
     validate_parent(ecs, child, dest)?;
-    let target = live_model(ecs, dest)?;
+    let target = pose_basis(ecs, child, dest)?;
     ensure(target.determinant() != 0., "singular parent transform")?;
     let local = target.inverse() * live_model(ecs, Some(child))?;
     ensure(local.is_finite(), "singular parent transform")?;
@@ -169,7 +212,7 @@ pub fn reparent_pose(ecs: &EcsWorld, child: Entity, dest: Option<Entity>) -> Res
         scale: scale.to_array(),
     };
     ensure(
-        value.valid() && value.matrices().0.abs_diff_eq(local, 0.0005),
+        value.valid() && Mat4::from(value.affine()).abs_diff_eq(local, 0.0005),
         "cannot preserve world pose",
     )?;
     Ok(value)
@@ -218,6 +261,7 @@ pub(crate) fn propagate_dirty_transforms(
     changed_branches: Query<Entity, (With<Children>, With<Pose>, NeedsTransform)>,
     mut detached: RemovedComponents<Parent>,
     (parents, children): (Query<&Parent>, Query<&Children>),
+    spaces: Query<&CellSpace>,
     mut poses: Poses,
     mut work: Local<DirtySubtrees>,
     mut commands: Commands,
@@ -239,6 +283,15 @@ pub(crate) fn propagate_dirty_transforms(
         }
     }
     let mut last_parent = None;
+    let has_spaces = !spaces.is_empty();
+    let base = |entity, matrix| {
+        if has_spaces {
+            let dest = parents.get(entity).ok().map(Parent::parent);
+            placed_parent(matrix, entity, dest, |id| spaces.get(id).ok())
+        } else {
+            matrix
+        }
+    };
     if branches.is_empty() {
         // No changed ancestor can affect a second entity. Walk the changed
         // leaves in storage order and reuse a stationary parent's matrix.
@@ -247,7 +300,7 @@ pub(crate) fn propagate_dirty_transforms(
             let matrix = parent_matrix(parent.map(Parent::parent), &mut last_parent, |e| {
                 matrices.get(e).ok().map(|wt| wt.model)
             });
-            update_matrix(entity, local, current, matrix, &mut commands);
+            update_matrix(entity, local, current, base(entity, matrix), &mut commands);
         }
         return;
     }
@@ -270,7 +323,7 @@ pub(crate) fn propagate_dirty_transforms(
             let Ok((local, current)) = poses.get_mut(entity) else {
                 continue;
             };
-            let model = update_matrix(entity, local, current, parent, &mut commands);
+            let model = update_matrix(entity, local, current, base(entity, parent), &mut commands);
             if let Ok(descendants) = children.get(entity) {
                 stack.extend(descendants.iter().rev().map(|&e| (e, model)));
             }
@@ -281,20 +334,39 @@ pub(crate) fn propagate_dirty_transforms(
 #[inline]
 fn parent_matrix(
     parent: Option<Entity>,
-    last: &mut Option<(Entity, Mat4)>,
-    lookup: impl FnOnce(Entity) -> Option<Mat4>,
-) -> Mat4 {
+    last: &mut Option<(Entity, Affine3)>,
+    lookup: impl FnOnce(Entity) -> Option<Affine3>,
+) -> Affine3 {
     let Some(entity) = parent else {
-        return Mat4::IDENTITY;
+        return Affine3::IDENTITY;
     };
     if let Some((id, matrix)) = *last
         && id == entity
     {
         return matrix;
     }
-    let matrix = lookup(entity).unwrap_or(Mat4::IDENTITY);
+    let matrix = lookup(entity).unwrap_or(Affine3::IDENTITY);
     *last = Some((entity, matrix));
     matrix
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPOSITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn compose(parent: Affine3, local: &Pose) -> Affine3 {
+    #[cfg(test)]
+    COMPOSITIONS.set(COMPOSITIONS.get() + 1);
+    if local.rotation == [0.; 3] && local.scale == [1.; 3] {
+        Affine3 {
+            translation: parent.transform_point3(local.translation.into()),
+            ..parent
+        }
+    } else {
+        parent * local.affine()
+    }
 }
 
 #[inline]
@@ -302,139 +374,94 @@ fn update_matrix(
     entity: Entity,
     local: &Pose,
     current: Option<Mut<WorldTransform>>,
-    parent: Mat4,
+    parent: Affine3,
     commands: &mut Commands,
-) -> Mat4 {
-    let model = if local.rotation == [0.; 3] && local.scale == [1.; 3] {
-        let translation = glam::Vec3::from_array(local.translation).extend(1.);
-        Mat4::from_cols(
-            parent.x_axis,
-            parent.y_axis,
-            parent.z_axis,
-            parent * translation,
-        )
-    } else {
-        parent * local.matrices().0
-    };
-    // A translation leaves the normal matrix intact. Avoid dirtying the
-    // component at all if a write to the local pose didn't change the result.
+) -> Affine3 {
+    let model = compose(parent, local);
     if let Some(mut wt) = current {
-        if wt.model.x_axis == model.x_axis
-            && wt.model.y_axis == model.y_axis
-            && wt.model.z_axis == model.z_axis
-        {
-            if wt.model.w_axis != model.w_axis {
-                wt.model.w_axis = model.w_axis;
-            }
-        } else {
-            *wt = WorldTransform {
-                model,
-                normal_to_world: normal_matrix_from_model(model),
-            };
+        if wt.model != model {
+            wt.model = model;
         }
     } else {
-        commands.entity(entity).insert(WorldTransform {
-            model,
-            normal_to_world: normal_matrix_from_model(model),
-        });
+        commands.entity(entity).insert(WorldTransform { model });
     }
     model
 }
 
-/// Propagates `Pose` through `Parent`/`Children` hierarchies into `WorldTransform`.
-/// Only writes `WorldTransform` for entities whose own `Pose` or an ancestor changed
-/// since `since_tick` (or that do not yet have a `WorldTransform`), preserving clean ECS change ticks.
+/// Standalone propagation uses the caller's change tick. Only visit a dirty
+/// subtree at its highest dirty node, just as in the scheduled path.
 pub fn propagate_transforms(ecs: &mut EcsWorld, since_tick: Tick) {
-    let this_run = ecs.read_change_tick();
-    let roots: Vec<Entity> = ecs
-        .query_filtered::<Entity, (With<Pose>, Without<Parent>)>()
-        .iter(ecs)
-        .collect();
-    for root in roots {
-        visit(ecs, root, Mat4::IDENTITY, false, since_tick, this_run);
+    let dirty = ecs.last_change_tick_scope(since_tick, |ecs| {
+        ecs.query_filtered::<Entity, (With<Pose>, NeedsTransform)>()
+            .iter(ecs)
+            .chain(
+                ecs.removed::<Parent>()
+                    .filter(|&e| ecs.get::<Pose>(e).is_some()),
+            )
+            .collect::<HashSet<_>>()
+    });
+    'roots: for &root in &dirty {
+        let dest = parent(ecs, root);
+        let mut cursor = dest;
+        while let Some(e) = cursor {
+            if dirty.contains(&e) {
+                continue 'roots;
+            }
+            cursor = parent(ecs, e);
+        }
+        propagate_branch(ecs, root, dest);
     }
 }
 
 /// Newly mounted descendants need world-space bounds for this tick's LOD pass.
-/// Only roots of this file need walking; touching old roots dirties render deltas.
 pub(super) fn propagate_mounted(ecs: &mut EcsWorld, spawned: &[Entity], owner: Option<Entity>) {
-    let this_run = ecs.read_change_tick();
     let parent_model = owner
         .and_then(|e| ecs.get::<WorldTransform>(e))
-        .map_or(Mat4::IDENTITY, |wt| wt.model);
+        .map_or(Affine3::IDENTITY, |wt| wt.model);
     for &entity in spawned {
-        if ecs.get::<Parent>(entity).map(|p| p.parent()) == owner {
-            visit(ecs, entity, parent_model, true, this_run, this_run);
+        if parent(ecs, entity) == owner {
+            visit(ecs, entity, parent_model);
         }
     }
 }
 
-fn visit(
-    ecs: &mut EcsWorld,
-    entity: Entity,
-    parent_model: Mat4,
-    parent_dirty: bool,
-    since_tick: Tick,
-    this_run: Tick,
-) {
+pub(super) fn propagate_branch(ecs: &mut EcsWorld, entity: Entity, dest: Option<Entity>) {
+    let parent_model = dest
+        .and_then(|e| ecs.get::<WorldTransform>(e))
+        .map_or(Affine3::IDENTITY, |wt| wt.model);
+    visit(ecs, entity, parent_model);
+}
+
+fn visit(ecs: &mut EcsWorld, entity: Entity, parent_model: Affine3) {
     // An authored chain can be much deeper than the native thread stack.
     let mut stack = smallvec::SmallVec::<[_; 4]>::new();
-    stack.push((entity, parent_model, parent_dirty));
-    while let Some((entity, parent_model, parent_dirty)) = stack.pop() {
-        let Ok(entity_ref) = ecs.get_entity(entity) else {
+    stack.push((entity, parent_model));
+    while let Some((entity, parent_model)) = stack.pop() {
+        let Some(local) = ecs.get::<Pose>(entity) else {
             continue;
         };
-        let Some(local_ref) = entity_ref.get_ref::<Pose>() else {
-            continue;
-        };
-        let local = *local_ref;
-        let local_changed = local_ref.last_changed().is_newer_than(since_tick, this_run);
-        let existing_world = entity_ref.get::<WorldTransform>().map(|w| w.model);
-        let dirty = parent_dirty || local_changed || existing_world.is_none();
-
-        let world_model = if dirty {
-            let (local_mat, _) = local.matrices();
-            let model = parent_model * local_mat;
-            let normal_to_world = normal_matrix_from_model(model);
-            let _ = ecs.try_insert_component(
-                entity,
-                WorldTransform {
-                    model,
-                    normal_to_world,
-                },
-            );
-            model
+        let base = placed_parent(parent_model, entity, parent(ecs, entity), |id| ecs.get(id));
+        let model = compose(base, local);
+        if let Some(mut wt) = ecs.get_mut::<WorldTransform>(entity) {
+            if wt.model != model {
+                wt.model = model;
+            }
         } else {
-            existing_world.unwrap_or(Mat4::IDENTITY)
-        };
+            ecs.entity_mut(entity).insert(WorldTransform { model });
+        }
         stack.extend(
             children(ecs, entity)
                 .iter()
                 .rev()
-                .map(|&child| (child, world_model, dirty)),
+                .map(|&child| (child, model)),
         );
-    }
-}
-
-fn normal_matrix_from_model(model: Mat4) -> Mat4 {
-    let det = model.determinant();
-    if det.is_finite() && det.abs() > 1e-10 {
-        let inv_t = model.inverse().transpose();
-        Mat4::from_cols(
-            inv_t.x_axis.truncate().extend(0.0),
-            inv_t.y_axis.truncate().extend(0.0),
-            inv_t.z_axis.truncate().extend(0.0),
-            glam::Vec4::W,
-        )
-    } else {
-        Mat4::IDENTITY
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ecs::Schedule;
+    use crate::ecs::{DetectChanges, Schedule};
     use crate::{
         fileloader::{
             cooked::{CellAsset, CellId, StreamingBucketConfig, WorldManifest},
@@ -584,7 +611,7 @@ mod tests {
                 .get::<WorldTransform>(last)
                 .unwrap()
                 .model
-                .w_axis
+                .translation
                 .x,
             4096.
         );
@@ -707,7 +734,201 @@ mod tests {
     }
 
     #[test]
-    fn pose_rebase_preserves_world_matrix_or_rejects_shear_before_relinking() {
+    fn affine_dense_column_layout() {
+        use crate::scene::WorldBounds;
+
+        let mut ecs = EcsWorld::new();
+        let ids: Vec<_> = ecs
+            .spawn_batch(
+                [(
+                    Pose::default(),
+                    WorldTransform::default(),
+                    WorldBounds::default(),
+                ); 64],
+            )
+            .collect();
+        fn check<T: crate::ecs::Component>(ecs: &EcsWorld, ids: &[Entity], size: usize) {
+            let info = ecs
+                .components()
+                .get_info(ecs.component_id::<T>().unwrap())
+                .unwrap();
+            let address = |e| std::ptr::from_ref(ecs.get::<T>(e).unwrap()).addr();
+            let stride = address(ids[1]) - address(ids[0]);
+            let bytes = ids.len() * info.layout().size();
+            eprintln!(
+                "{} rows={} stride={stride} inline={bytes}",
+                std::any::type_name::<T>(),
+                ids.len()
+            );
+            assert_eq!(info.layout().size(), size);
+            for pair in ids.windows(2) {
+                assert_eq!(address(pair[1]) - address(pair[0]), size);
+            }
+        }
+        check::<Pose>(&ecs, &ids, 36);
+        check::<WorldTransform>(&ecs, &ids, 48);
+        check::<WorldBounds>(&ecs, &ids, 16);
+    }
+
+    #[test]
+    fn affine_level_cell_and_nested_pose_keep_shear_and_fixed_sphere() {
+        use crate::scene::{FilePlacement, LodSpec, WorldBounds};
+
+        let mut w = World::new(WorldId(1));
+        let level = Pose {
+            translation: [11., -9., 3.],
+            rotation: [0.1, -0.4, 0.5],
+            scale: [-3., 1., 2.],
+        };
+        let offset = Pose {
+            translation: [0., 5., 1.],
+            rotation: [0., 0., std::f32::consts::FRAC_PI_4],
+            scale: [2.; 3],
+        };
+        let root = Pose {
+            translation: [2., 0., -7.],
+            rotation: [0.6, -0.2, 0.],
+            scale: [1., 2., -0.5],
+        };
+        let child = Pose {
+            rotation: [0.1, 0.3, 0.7],
+            ..root
+        };
+        let anchor = w.ecs.spawn(level).id();
+        propagate_transforms(&mut w.ecs, Tick::new(0));
+        let mut rows = [row(1, None, 0), row(2, Some(1), 0)];
+        rows[0].put(root);
+        rows[1].put(child);
+        let center = [3., 4., -1.];
+        rows[1].put(LodSpec {
+            bounds_override: Some((center, 2.)),
+            parent_group: Some(1),
+            ..Default::default()
+        });
+        let (ids, _, _) = w
+            .spawn_cell_records(
+                FilePlacement {
+                    id: CellId(4),
+                    owner: Some(anchor),
+                    local_offset: offset,
+                    groups: None,
+                    decoded: None,
+                    models: &Default::default(),
+                    skip: None,
+                },
+                &rows,
+                Vec::new(),
+                &AssetStore::default(),
+                TargetId(1),
+            )
+            .unwrap();
+        let placement = level.matrices().0 * offset.matrices().0;
+        assert!(
+            w.ecs
+                .get::<WorldTransform>(ids[1])
+                .unwrap()
+                .matrix()
+                .abs_diff_eq(placement * root.matrices().0 * child.matrices().0, 2e-5)
+        );
+        let mut schedule = Schedule::default();
+        schedule.add_systems(propagate_dirty_transforms);
+        for dx in [0., 1.] {
+            w.ecs.get_mut::<Pose>(ids[0]).unwrap().translation[0] = root.translation[0] + dx;
+            schedule.run(&mut w.ecs);
+            let parent = placement * Mat4::from_translation(glam::Vec3::X * dx) * root.matrices().0;
+            for (e, expected) in [(ids[0], parent), (ids[1], parent * child.matrices().0)] {
+                let model = w.ecs.get::<WorldTransform>(e).unwrap().matrix();
+                assert!(
+                    model.abs_diff_eq(expected, 2e-5),
+                    "{model:?} vs {expected:?}"
+                );
+                assert!(
+                    live_model(&w.ecs, Some(e))
+                        .unwrap()
+                        .abs_diff_eq(expected, 2e-5)
+                );
+            }
+            let bounds = w.ecs.get::<WorldBounds>(ids[1]).unwrap();
+            assert!(
+                bounds
+                    .center
+                    .abs_diff_eq(placement.transform_point3(center.into()), 1e-5)
+            );
+            // The longest column is shorter than the true stretch (6) after this shear.
+            assert!((bounds.radius - 12.).abs() < 1e-4, "{bounds:?}");
+        }
+    }
+
+    #[test]
+    fn affine_restored_child_uses_live_parent_and_samples_its_model_at_mount() {
+        use crate::scene::{FilePlacement, WorldBounds, components::mesh_definition::tests::tower};
+        let mut world = World::new(WorldId(1));
+        let store = AssetStore::default();
+        let offset = Pose {
+            translation: [-7., 1., 2.],
+            rotation: [0.5, 0., -0.6],
+            scale: [1., 3., -2.],
+        };
+        let parent_pose = Pose {
+            rotation: [0., 0.3, 0.5],
+            ..Default::default()
+        };
+        let child_pose = Pose {
+            translation: [3., 2., 1.],
+            ..Default::default()
+        };
+        let mut cell = CellAsset {
+            name: "restore".into(),
+            local_offset: offset,
+            entities: vec![row(1, None, 0)],
+            ..Default::default()
+        };
+        cell.entities[0].put(parent_pose);
+        let p = world.mount_cell(&cell, &store, TargetId(1)).unwrap()[0];
+        let (mut model, spec) = tower();
+        model.aabb_min = [0.; 3];
+        model.aabb_max = [2.; 3];
+        cell.models.insert(model.uid, model);
+        let mut child = row(2, Some(1), 0);
+        child.put(child_pose);
+        child.put(spec);
+        cell.entities.push(child);
+        COMPOSITIONS.set(0);
+        let (ids, _, _) = world
+            .spawn_cell_records(
+                FilePlacement {
+                    id: cell.cell_id,
+                    owner: None,
+                    local_offset: offset,
+                    groups: None,
+                    decoded: None,
+                    models: &cell.models,
+                    skip: Some(&[1].into()),
+                },
+                &cell.entities,
+                Vec::new(),
+                &store,
+                TargetId(1),
+            )
+            .unwrap();
+        assert_eq!(COMPOSITIONS.get(), 1);
+        let e = ids[0];
+        assert_eq!(parent(&world.ecs, e), Some(p));
+        let expected = offset.matrices().0 * parent_pose.matrices().0 * child_pose.matrices().0;
+        assert!(
+            world
+                .ecs
+                .get::<WorldTransform>(e)
+                .unwrap()
+                .matrix()
+                .abs_diff_eq(expected, 1e-5)
+        );
+        let center = world.ecs.get::<WorldBounds>(e).unwrap().center;
+        assert!(center.abs_diff_eq(expected.transform_point3(glam::Vec3::ONE), 1e-5));
+    }
+
+    #[test]
+    fn affine_pose_rebase_preserves_world_matrix_or_rejects_shear_before_relinking() {
         use crate::{foundation::WorldId, scene::World};
 
         let mut world = World::new(WorldId(1));
@@ -739,12 +960,18 @@ mod tests {
         schedule.run(&mut world.ecs);
         let local = *world.ecs.get::<Pose>(child).unwrap();
         assert_ne!(local, original);
-        let model = world.ecs.get::<WorldTransform>(child).unwrap().model;
+        let model = world.ecs.get::<WorldTransform>(child).unwrap().matrix();
         assert!(model.abs_diff_eq(original.matrices().0, 1e-5));
 
         assert!(rebase(&mut world, child, Some(other)).is_err());
         assert_eq!(world.ecs.get::<Parent>(child).unwrap().parent(), parent);
         assert_eq!(world.ecs.get::<Pose>(child), Some(&local));
+        assert_eq!(children(&world.ecs, parent), [child]);
+        assert!(children(&world.ecs, other).is_empty());
+        assert_eq!(
+            world.ecs.get::<WorldTransform>(child).unwrap().matrix(),
+            model
+        );
         rebase(&mut world, child, None).unwrap();
         assert!(world.ecs.get::<Parent>(child).is_none());
         assert!(
@@ -755,6 +982,58 @@ mod tests {
                 .matrices()
                 .0
                 .abs_diff_eq(model, 1e-5)
+        );
+    }
+
+    #[test]
+    fn affine_dirty_roots_visit_overlapping_subtrees_once() {
+        let mut ecs = EcsWorld::new();
+        let root = ecs.spawn(Pose::default()).id();
+        let middle = ecs.spawn((Parent(root), Pose::default())).id();
+        let leaf = ecs.spawn((Parent(middle), Pose::default())).id();
+        let sibling = ecs.spawn((Parent(root), Pose::default())).id();
+        let independent = ecs.spawn(Pose::default()).id();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(crate::ecs::schedule::SingleThreadedExecutor::new());
+        schedule.add_systems(propagate_dirty_transforms);
+        let mut run = |ecs: &mut EcsWorld, expected| {
+            COMPOSITIONS.set(0);
+            schedule.run(ecs);
+            assert_eq!(COMPOSITIONS.get(), expected);
+        };
+        run(&mut ecs, 5);
+        let tick = |ecs: &EcsWorld, e: Entity| {
+            ecs.entity(e)
+                .get_ref::<WorldTransform>()
+                .unwrap()
+                .last_changed()
+        };
+        let untouched = tick(&ecs, independent);
+        let same = tick(&ecs, sibling);
+        run(&mut ecs, 0);
+        for e in [middle, leaf] {
+            ecs.get_mut::<Pose>(e).unwrap().translation[1] = 2.;
+        }
+        run(&mut ecs, 2);
+        assert_eq!(tick(&ecs, sibling), same);
+        assert_eq!(
+            ecs.get::<WorldTransform>(leaf).unwrap().model.translation.y,
+            4.
+        );
+        for e in [root, middle, leaf, sibling] {
+            ecs.get_mut::<Pose>(e).unwrap().translation[0] = 1.;
+        }
+        run(&mut ecs, 4);
+        assert_eq!(tick(&ecs, independent), untouched);
+        assert_eq!(
+            ecs.get::<WorldTransform>(leaf).unwrap().model.translation.x,
+            3.
+        );
+        ecs.get_mut::<Pose>(leaf).unwrap().translation[0] = 2.;
+        run(&mut ecs, 1);
+        run(&mut ecs, 0);
+        eprintln!(
+            "compositions: initial 5, idle 0, branch + leaf 2, overlapping root 4, leaf 1, idle 0"
         );
     }
 
@@ -782,8 +1061,7 @@ mod tests {
         let expected = base.matrices().0 * offset.matrices().0;
         for e in [leaf, sibling] {
             let wt = ecs.get::<WorldTransform>(e).unwrap();
-            assert_eq!(wt.model, expected);
-            assert_eq!(wt.normal_to_world, normal_matrix_from_model(expected));
+            assert_eq!(wt.matrix(), expected);
         }
 
         let tick = |ecs: &EcsWorld| {
@@ -803,8 +1081,7 @@ mod tests {
         schedule.run(&mut ecs);
         for e in [leaf, sibling] {
             let wt = ecs.get::<WorldTransform>(e).unwrap();
-            assert_eq!(wt.model, offset.matrices().0);
-            assert_eq!(wt.normal_to_world, Mat4::IDENTITY);
+            assert_eq!(wt.matrix(), offset.matrices().0);
         }
     }
 }

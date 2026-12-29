@@ -49,6 +49,7 @@ pub struct Lens {
     pub object_index: u32,
     pub slot: (u64, usize),
     pub model: Mat4,
+    pub axis: Vec3,
     pub min: [f32; 3],
     pub max: [f32; 3],
     pub glass: Transmission,
@@ -71,12 +72,10 @@ impl Lens {
     }
 
     pub fn projection(&self, vp: Mat4, viewer: Vec3, far: f32) -> Option<Conjugate> {
-        let axis = self
-            .model
-            .inverse()
-            .transpose()
-            .transform_vector3(Vec3::Z)
-            .try_normalize()?;
+        if !crate::render::sync::invertible(glam::Mat3::from_mat4(self.model)) {
+            return None;
+        }
+        let axis = self.axis.try_normalize()?;
         let center = self
             .model
             .transform_point3((Vec3::from_array(self.min) + Vec3::from_array(self.max)) * 0.5);
@@ -144,6 +143,7 @@ mod tests {
             object_index: 0,
             slot: (1, 0),
             model: Mat4::from_translation(Vec3::new(0.1, 0., -2.)),
+            axis: Vec3::Z,
             min: [-0.07, -0.07, -0.008],
             max: [0.07, 0.07, 0.008],
             glass: Transmission {

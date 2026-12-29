@@ -5,8 +5,8 @@
 mod cell_install;
 mod cell_models;
 pub use cell_install::{DeliverMap, MapDelivery};
-pub(crate) use cell_models::install_source_revision;
 pub use cell_models::{install_cell_models, install_source_model};
+pub(crate) use cell_models::{install_placed_cell_models, install_source_revision};
 pub mod cell_box;
 pub mod demand;
 pub mod dependency;

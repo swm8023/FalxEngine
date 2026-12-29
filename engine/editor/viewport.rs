@@ -43,7 +43,7 @@ impl Viewport<'_> {
         let Some(transform) = ecs.get::<WorldTransform>(entity) else {
             return Vec::new();
         };
-        data[16..32].copy_from_slice(&transform.model.to_cols_array());
+        data[16..32].copy_from_slice(&transform.matrix().to_cols_array());
         let renderer = self.committed_renderer(entity);
         if let Some(renderer) = &renderer
             && let Some((_, mesh)) = self.assets.get_mesh_by_uid(renderer.mesh.uid)
@@ -100,7 +100,14 @@ impl Viewport<'_> {
                 delta: local.transform_vector3(direction),
             };
             if let Some(entry) = ray.enter(mesh.aabb_min, mesh.aabb_max, distance) {
-                candidates.push((entry, id, ray, mesh, renderer, model.determinant().signum()));
+                candidates.push((
+                    entry,
+                    id,
+                    ray,
+                    mesh,
+                    renderer,
+                    model.matrix3.determinant().signum(),
+                ));
             }
         }
         candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));

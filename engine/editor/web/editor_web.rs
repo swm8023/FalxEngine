@@ -22,8 +22,8 @@ use falx_runtime::{
     foundation::{CameraPose, Error, Result, WorldId, ensure, math::Vec3},
     gameplay::{PlayConfig, PlayStatus, WORLD_PLAY},
     input::InputState,
-    render::{LightingPath, PostProcessSettings},
-    scene::{MeshRenderer, Pose, WorldTransform},
+    render::{LightingPath, PostProcessSettings, compute_world_aabb},
+    scene::{MeshRenderer, Pose, WorldBounds, WorldTransform},
 };
 use serde::Deserialize;
 use std::{
@@ -948,17 +948,16 @@ pub fn editor_focus_entity(id: u32, aspect: f32) -> i32 {
     let bounds = runtime::with(|s| {
         let world = s.app.worlds.get(&WORLD_MAIN)?;
         let entity = world.resolve_instance_path(&[id])?;
-        let model = world.ecs.get::<WorldTransform>(entity)?.model;
+        let transform = world.ecs.get::<WorldTransform>(entity)?;
         let mesh = MeshRenderer::projection(&world.ecs, entity)
             .and_then(|r| s.app.assets.get_mesh_by_uid(r.mesh.uid));
-        let (center, radius) = if let Some((_, mesh)) = mesh {
-            let min = Vec3::from_array(mesh.aabb_min);
-            let max = Vec3::from_array(mesh.aabb_max);
-            let half = (max - min) * 0.5;
-            let extent = model.x_axis.truncate().abs() * half.x
-                + model.y_axis.truncate().abs() * half.y
-                + model.z_axis.truncate().abs() * half.z;
-            (model.transform_point3((min + max) * 0.5), extent.length())
+        let aabb = mesh.and_then(|(_, mesh)| {
+            compute_world_aabb(transform.matrix(), mesh.aabb_min, mesh.aabb_max)
+        });
+        let (center, radius) = if let Some((center, extent)) = aabb {
+            (Vec3::from_array(center), Vec3::from_array(extent).length())
+        } else if let Some(bounds) = world.ecs.get::<WorldBounds>(entity) {
+            (bounds.center, bounds.radius.max(0.01))
         } else if let Some((center, radius)) = world
             .ecs
             .get::<falx_runtime::scene::components::LodSpec>(entity)
@@ -966,7 +965,7 @@ pub fn editor_focus_entity(id: u32, aspect: f32) -> i32 {
         {
             (Vec3::from_array(center), radius.max(0.01))
         } else {
-            (model.w_axis.truncate(), 0.75)
+            (transform.model.translation, 0.75)
         };
         let pose = s.app.camera_pose()?;
         let back = (Vec3::from_array(pose.eye) - Vec3::from_array(pose.look_at)).normalize();

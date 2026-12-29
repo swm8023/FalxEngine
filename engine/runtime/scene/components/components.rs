@@ -390,7 +390,7 @@ mod tests {
             * Mat4::from_rotation_y(-0.75)
             * Mat4::from_rotation_x(0.25)
             * Mat4::from_scale(Vec3::from_array(pose.scale));
-        let actual = ecs.get::<WorldTransform>(entity).unwrap().model;
+        let actual = ecs.get::<WorldTransform>(entity).unwrap().matrix();
         assert!(actual.abs_diff_eq(expected, 1e-5));
         let captured = Record::capture(&ecs, entity).unwrap();
         assert_eq!(captured.require::<Pose>().unwrap(), pose);

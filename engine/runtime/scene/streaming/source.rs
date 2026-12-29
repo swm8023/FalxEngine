@@ -10,7 +10,7 @@ use crate::{
         uid::AssetUid,
         world_format::{GroupDesc, SpatialAxes},
     },
-    foundation::math::{Mat4, Vec3},
+    foundation::math::{Affine3, Vec3},
     scene::{
         Children, Parent, World, WorldTransform,
         components::{CellBox, CellBoxMode, DataLayersSpec, MeshDefinition, MeshRendererSpec},
@@ -216,8 +216,8 @@ impl DomainWork {
 }
 
 fn distance(
-    bounds: Option<(Mat4, Vec3, Vec3)>,
-    model: Mat4,
+    bounds: Option<(Affine3, Vec3, Vec3)>,
+    model: Affine3,
     eye: [f32; 3],
     axes: SpatialAxes,
 ) -> f32 {
@@ -226,7 +226,7 @@ fn distance(
         let local = inverse.transform_point3(eye);
         model.transform_vector3(local - local.clamp(min, max))
     } else {
-        eye - model.w_axis.truncate()
+        eye - model.translation
     };
     if axes == SpatialAxes::Xz {
         delta.y = 0.;

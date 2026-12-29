@@ -457,7 +457,6 @@ impl World {
         for (source, e) in &mut b.rows {
             *e = entities[source];
         }
-        hierarchy::propagate_mounted(&mut self.ecs, &rows, owner);
         b.deleted = false;
         Ok(())
     }

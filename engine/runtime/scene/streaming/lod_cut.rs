@@ -21,7 +21,7 @@ use crate::fileloader::{
 };
 use crate::foundation::collections::HashMap;
 use crate::foundation::hash::{DefaultHasher, FixedHasher};
-use crate::foundation::math::Vec3;
+use crate::foundation::math::{Affine3, Mat3, Vec3};
 use crate::render::skinning::SkinPose;
 use crate::residency::{AssetLease, AssetLifecycleManager, AssetLoadMode};
 use crate::scene::{
@@ -136,10 +136,53 @@ impl MeshRenderFlags {
 }
 
 /// Current world-space sampling sphere. Static overrides opt out of transform propagation.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct WorldBounds {
     pub center: Vec3,
     pub radius: f32,
+}
+
+impl WorldBounds {
+    /// The transformed box is centrally symmetric. Its farthest corner is
+    /// one of four opposite pairs, even for a sheared or mirrored basis.
+    pub(crate) fn from_model(
+        model: Affine3,
+        definition: &crate::scene::components::MeshDefinition,
+    ) -> Self {
+        let lo = Vec3::from_array(definition.aabb_min);
+        let hi = Vec3::from_array(definition.aabb_max);
+        let half = (hi - lo) * 0.5;
+        let x = model.matrix3.x_axis * half.x;
+        let y = model.matrix3.y_axis * half.y;
+        let z = model.matrix3.z_axis * half.z;
+        let (a, b) = (x + y, x - y);
+        let radius_squared = (a + z)
+            .length_squared()
+            .max((a - z).length_squared())
+            .max((b + z).length_squared())
+            .max((b - z).length_squared());
+        Self {
+            center: model.transform_point3((lo + hi) * 0.5),
+            radius: radius_squared.sqrt(),
+        }
+    }
+
+    /// The largest absolute row sum of MᵀM bounds its largest eigenvalue.
+    /// This is the maximum axis scale for orthogonal columns. Using only
+    /// column lengths would underestimate the stretch under shear.
+    pub(crate) fn sphere_scale(linear: Mat3) -> f32 {
+        let gram = linear.transpose() * linear;
+        (gram.x_axis.abs() + gram.y_axis.abs() + gram.z_axis.abs())
+            .max_element()
+            .sqrt()
+    }
+
+    pub(crate) fn placed(placement: Affine3, center: [f32; 3], radius: f32) -> Self {
+        Self {
+            center: placement.transform_point3(center.into()),
+            radius: radius * Self::sphere_scale(placement.matrix3),
+        }
+    }
 }
 
 #[derive(Component, Default)]
@@ -711,7 +754,7 @@ mod mesh_bindings {
             .get_mut::<WorldTransform>(moving)
             .unwrap()
             .model
-            .w_axis
+            .translation
             .x = 14.;
         world.ecs.get_mut::<Visibility>(fixed[65]).unwrap().0 = false;
         renderer.cast_shadow = false;
@@ -726,7 +769,7 @@ mod mesh_bindings {
             .get_mut::<WorldTransform>(moving)
             .unwrap()
             .model
-            .w_axis
+            .translation
             .x = 10.;
         step(&mut world);
         assert!(visible(&world, moving) && visible(&world, fixed[65]));

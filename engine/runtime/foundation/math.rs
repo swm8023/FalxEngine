@@ -1,5 +1,7 @@
+pub use glam::{
+    Affine3, IVec2, IVec3, IVec4, Mat3, Mat4, Quat, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4,
+};
 use glam::{EulerRot, camera::rh::proj::directx};
-pub use glam::{IVec2, IVec3, IVec4, Mat3, Mat4, Quat, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
 
 /// Normalizes a direction, treating vectors shorter than 1e-6 as zero.
 pub fn normalize(v: Vec3) -> Vec3 {
@@ -36,6 +38,19 @@ impl Transform {
     pub fn point(&self, p: [f32; 3]) -> [f32; 3] {
         let scaled = Vec3::from_array(p) * Vec3::from_array(self.scale);
         (self.rotation_basis() * scaled + Vec3::from_array(self.translation)).to_array()
+    }
+
+    /// Column-major, unpadded linear map and translation. No normal matrix is
+    /// needed to compose a hierarchy, including singular or mirrored poses.
+    pub fn affine(&self) -> Affine3 {
+        let rotation = self.rotation_basis();
+        let [x, y, z] = self.scale;
+        Affine3::from_cols(
+            rotation.x_axis * x,
+            rotation.y_axis * y,
+            rotation.z_axis * z,
+            Vec3::from_array(self.translation),
+        )
     }
 
     /// Returns the model and inverse-transpose normal transforms for a valid TRS.

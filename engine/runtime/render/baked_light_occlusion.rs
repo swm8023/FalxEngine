@@ -96,7 +96,7 @@ impl BakedLightOcclusion {
                 ecs.get::<PersistentId>(entity).map_or(u32::MAX, |id| id.0),
                 entity.to_bits(),
             );
-            let Some(data) = pack_region(transform.model, region) else {
+            let Some(data) = pack_region(transform.matrix(), region) else {
                 continue;
             };
             let box_to_world =
@@ -162,10 +162,7 @@ mod tests {
     use crate::scene::{AssetStore, LevelActivity, World, streaming::SourceActivity};
 
     fn at(x: f32) -> WorldTransform {
-        WorldTransform {
-            model: Mat4::from_translation(Vec3::new(x, 0., 0.5)),
-            ..Default::default()
-        }
+        WorldTransform::from(Mat4::from_translation(Vec3::new(x, 0., 0.5)))
     }
 
     fn tail(occlusion: &BakedLightOcclusion, vp: Mat4, plane: Option<Vec4>) -> Vec<u8> {

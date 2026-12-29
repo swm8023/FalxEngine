@@ -425,7 +425,9 @@ pub(crate) fn step_characters(
                     yaw: rotated.to_euler(EulerRot::YXZ).0,
                 };
             }
-            let model = root.as_ref().map_or(Mat4::IDENTITY, |r| r.matrices().0);
+            let model = root
+                .as_ref()
+                .map_or(Mat4::IDENTITY, |r| Mat4::from(r.affine()));
             let needs_socket = actor.player.events.iter().any(|ev| {
                 actor.player.program().source.clips[ev.clip].events[ev.notify]
                     .socket

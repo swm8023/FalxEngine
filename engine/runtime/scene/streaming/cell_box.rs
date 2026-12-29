@@ -443,7 +443,7 @@ fn query_streaming_sources(world: &mut World) -> SourceList {
         let pos = if let Some(c) = cam {
             c.pose.eye
         } else if let Some(w) = wt {
-            w.model.w_axis.truncate().to_array()
+            w.model.translation.to_array()
         } else if let Some(l) = lt {
             l.translation
         } else {

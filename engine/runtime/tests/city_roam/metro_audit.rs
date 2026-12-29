@@ -136,7 +136,7 @@ impl Audit {
                         }
                     }
                 }
-                let pos = transform.model.w_axis;
+                let pos = transform.model.translation;
                 Some((e, uid, pos.x, pos.z))
             },
         );

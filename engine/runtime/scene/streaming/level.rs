@@ -106,14 +106,11 @@ impl Placement {
             return;
         }
         let pose = world.ecs.entity(anchor).get_ref::<WorldTransform>();
-        let transform = pose.as_ref().map_or(Mat4::IDENTITY, |pose| pose.model);
+        let transform = pose
+            .as_ref()
+            .map_or(glam::Affine3::IDENTITY, |pose| pose.model);
         self.bounds_tick = pose.map(|pose| pose.last_changed());
-        let scale = transform
-            .x_axis
-            .truncate()
-            .length()
-            .max(transform.y_axis.truncate().length())
-            .max(transform.z_axis.truncate().length());
+        let scale = super::WorldBounds::sphere_scale(transform.matrix3);
         if let Some(mut table) = world.group_residency_mut() {
             for &(id, center, radius) in &self.group_bounds {
                 let center = transform.transform_point3(center);
@@ -907,9 +904,6 @@ impl World {
                 active,
             },
         );
-        if decoded.is_none() {
-            hierarchy::propagate_mounted(&mut self.ecs, &spawned, owner);
-        }
         if let Some(mut state) = self.streaming_state_mut() {
             state.mount_stats.structure_us += start.elapsed().as_micros() as u64;
         }
@@ -1057,7 +1051,7 @@ fn world_matrix(world: &World, entity: Entity) -> Mat4 {
     world
         .ecs
         .get::<WorldTransform>(entity)
-        .map(|w| w.model)
+        .map(WorldTransform::matrix)
         .unwrap_or(Mat4::IDENTITY)
 }
 

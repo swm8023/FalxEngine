@@ -6,7 +6,7 @@ use crate::fileloader::cooked::{
     DEFAULT_RENDER_LAYER_MASK, IblAsset, LightData, Lightmap, MeshAsset, ReflectionProbe,
     ResolvedMaterialV2,
 };
-use crate::foundation::math::{Mat4, Vec3};
+use crate::foundation::math::{Affine3, Mat3, Mat4, Vec3};
 use crate::foundation::{CameraPose, PipelineId, Result, TargetId, WorldId, ensure};
 use crate::scene::streaming::{
     DataLayerMembership, LevelActivity, Lod, SourceActivity, WorldStreamingState,
@@ -23,8 +23,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Copy, Debug)]
 pub struct TransformDelta {
     pub entity: Entity,
-    pub model: Mat4,
-    pub normal_to_world: Mat4,
+    pub model: Affine3,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,7 +256,6 @@ impl ExtractionQueries {
                 transforms.push(TransformDelta {
                     entity,
                     model: transform.model,
-                    normal_to_world: transform.normal_to_world,
                 });
             }
         }
@@ -435,8 +433,10 @@ pub fn compute_world_aabb(
 pub struct ScenePrimitive {
     pub entity: Entity,
     pub object_key: u64,
-    pub model: Mat4,
-    pub normal_to_world: Mat4,
+    pub model: Affine3,
+    // Populated only when a visible draw is built. Hiding, translation,
+    // material edits and mesh switches leave an existing result reusable.
+    normal_to_world: Option<Mat3>,
     pub world_center: [f32; 3],
     pub world_extent: [f32; 3],
     pub bounds_valid: bool,
@@ -444,17 +444,43 @@ pub struct ScenePrimitive {
     pub desc: MeshProxyDesc,
 }
 
+#[cfg(test)]
+thread_local! {
+    static NORMAL_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn invertible(linear: Mat3) -> bool {
+    let det = linear.determinant();
+    det.is_finite() && det.abs() > 1e-10
+}
+
+fn normal_matrix(linear: Mat3) -> Mat3 {
+    #[cfg(test)]
+    NORMAL_EVALUATIONS.set(NORMAL_EVALUATIONS.get() + 1);
+    if invertible(linear) {
+        let normal = linear.inverse().transpose();
+        if normal.is_finite() {
+            return normal;
+        }
+    }
+    Mat3::IDENTITY
+}
+
 impl ScenePrimitive {
     fn draw_item(
-        &self,
+        &mut self,
         mut materials: Vec<Option<AssetHandle<ResolvedMaterialV2>>>,
     ) -> crate::render::pbr::PbrDrawItem {
         materials.clone_from(&self.desc.materials);
         crate::render::pbr::PbrDrawItem {
             skin: self.desc.skin.clone(),
             object_key: self.object_key,
-            model: self.model,
-            normal_to_world: self.normal_to_world,
+            model: self.model.into(),
+            normal_to_world: Mat4::from_mat3(
+                *self
+                    .normal_to_world
+                    .get_or_insert_with(|| normal_matrix(self.model.matrix3)),
+            ),
             mesh: self.desc.mesh,
             materials,
             cast_shadow: self.desc.cast_shadow,
@@ -471,7 +497,7 @@ impl ScenePrimitive {
 
     fn refresh_bounds(&mut self, assets: &AssetStore) {
         if let Some((ver, min, max)) = assets.mesh_bounds(self.desc.mesh) {
-            if let Some((center, extent)) = compute_world_aabb(self.model, min, max) {
+            if let Some((center, extent)) = compute_world_aabb(self.model.into(), min, max) {
                 self.world_center = center;
                 self.world_extent = extent;
                 self.bounds_valid = true;
@@ -495,7 +521,7 @@ pub struct LightProxy {
 /// Persistent render-side scene storing dense primitives synchronized via two-bucket `SceneDelta`s.
 pub struct RenderScene {
     pub world: WorldId,
-    pub transforms: HashMap<Entity, (Mat4, Mat4)>,
+    pub transforms: HashMap<Entity, Affine3>,
     pub primitives: Vec<ScenePrimitive>,
     // Keys are engine-issued entity handles. No user-controlled string keys enter this index.
     pub entity_to_slot: crate::foundation::collections::HashMap<Entity, u32>,
@@ -544,7 +570,7 @@ impl RenderScene {
         let mut visible = Vec::with_capacity(count);
         visible.extend(
             self.primitives
-                .iter()
+                .iter_mut()
                 .filter(|p| p.desc.visible)
                 .map(|p| p.draw_item(Vec::new())),
         );
@@ -574,44 +600,44 @@ impl RenderScene {
             primitives_changed = true;
         }
         for t in delta.transforms {
-            self.transforms
-                .insert(t.entity, (t.model, t.normal_to_world));
+            self.transforms.insert(t.entity, t.model);
             if let Some(&slot) = self.entity_to_slot.get(&t.entity)
                 && let Some(prim) = self.primitives.get_mut(slot as usize)
             {
+                if prim.model.matrix3 != t.model.matrix3 {
+                    prim.normal_to_world = None;
+                }
                 prim.model = t.model;
-                prim.normal_to_world = t.normal_to_world;
                 prim.refresh_bounds(&self.assets);
                 primitives_changed = true;
             }
             if let Some(proxy) = self.lights.get_mut(&t.entity) {
-                proxy.model = t.model;
+                proxy.model = t.model.into();
             }
         }
         for state in delta.render_states {
             match state {
                 RenderStateDelta::UpsertMesh(e, desc) => {
-                    let (model, normal_to_world) = self
-                        .transforms
-                        .get(&e)
-                        .copied()
-                        .unwrap_or((Mat4::IDENTITY, Mat4::IDENTITY));
-                    let object_key = e.to_bits();
-                    let mut prim = ScenePrimitive {
-                        entity: e,
-                        object_key,
-                        model,
-                        normal_to_world,
-                        world_center: [0.0; 3],
-                        world_extent: [0.0; 3],
-                        bounds_valid: false,
-                        bounds_mesh_version: 0,
-                        desc,
-                    };
-                    prim.refresh_bounds(&self.assets);
                     if let Some(&slot) = self.entity_to_slot.get(&e) {
-                        self.primitives[slot as usize] = prim;
+                        let prim = &mut self.primitives[slot as usize];
+                        let mesh_changed = prim.desc.mesh != desc.mesh;
+                        prim.desc = desc;
+                        if mesh_changed {
+                            prim.refresh_bounds(&self.assets);
+                        }
                     } else {
+                        let mut prim = ScenePrimitive {
+                            entity: e,
+                            object_key: e.to_bits(),
+                            model: self.transforms.get(&e).copied().unwrap_or_default(),
+                            normal_to_world: None,
+                            world_center: [0.0; 3],
+                            world_extent: [0.0; 3],
+                            bounds_valid: false,
+                            bounds_mesh_version: 0,
+                            desc,
+                        };
+                        prim.refresh_bounds(&self.assets);
                         let slot = self.primitives.len() as u32;
                         self.primitives.push(prim);
                         self.entity_to_slot.insert(e, slot);
@@ -629,11 +655,7 @@ impl RenderScene {
                     }
                 }
                 RenderStateDelta::UpsertLight(e, data) => {
-                    let (model, _) = self
-                        .transforms
-                        .get(&e)
-                        .copied()
-                        .unwrap_or((Mat4::IDENTITY, Mat4::IDENTITY));
+                    let model = self.transforms.get(&e).copied().unwrap_or_default().into();
                     self.lights.insert(e, LightProxy { model, data });
                 }
                 RenderStateDelta::RemoveLight(e) => {
@@ -679,8 +701,8 @@ impl RenderScene {
             // An in-flight frame owns its immutable snapshot until the renderer
             // drops it. Reuse only exclusive storage of the right visible size.
             if let Some(items) = std::sync::Arc::get_mut(&mut previous) {
-                let visible = self.primitives.iter().filter(|p| p.desc.visible);
-                if items.len() == visible.clone().count() {
+                if items.len() == self.primitives.iter().filter(|p| p.desc.visible).count() {
+                    let visible = self.primitives.iter_mut().filter(|p| p.desc.visible);
                     for (item, prim) in items.iter_mut().zip(visible) {
                         *item = prim.draw_item(std::mem::take(&mut item.materials));
                     }
@@ -912,6 +934,111 @@ mod tests {
         assert_eq!(scene.primitive(e2).unwrap().desc.render_layer_mask, 2);
         assert_eq!(scene.primitive(e3).unwrap().desc.render_layer_mask, 4);
         assert_eq!(scene.primitive(e3).unwrap().world_center, [20.0, 2.0, -3.0]);
+    }
+
+    #[test]
+    fn affine_late_draw_keeps_normals_off_transform_deltas_and_reuses_translation() {
+        NORMAL_EVALUATIONS.set(0);
+        let mut world = World::new(WorldId(2));
+        let assets = AssetStore::default();
+        let mesh = AssetUid::deterministic("test.sync", "affine");
+        assets.upsert_mesh(mesh, Arc::new(test_mesh([1., -2., 0.], [3., 4., 1.])));
+        let mut scene = RenderScene::new(world.id);
+        let base = Pose {
+            rotation: [0.3, -0.1, 0.7],
+            scale: [-1., 2., 4.],
+            ..Default::default()
+        };
+        let parent = world.ecs.spawn(base).id();
+        let local = Pose {
+            rotation: [0.2, 0.8, -0.5],
+            scale: [3., 1., 2.],
+            ..Default::default()
+        };
+        let e = world.ecs.spawn((crate::scene::Parent(parent), local)).id();
+        propagate_transforms(&mut world.ecs, Tick::new(0));
+        let delta = extract_world_delta(&mut world, &assets);
+        assert_eq!(delta.transforms.len(), 2);
+        assert_eq!(size_of::<TransformDelta>(), size_of::<Entity>() + 48);
+        scene.apply_delta(delta).unwrap();
+        assert!(scene.primitives.is_empty());
+        assert_eq!(size_of_val(&scene.transforms[&e]), 48);
+        assert_eq!(NORMAL_EVALUATIONS.get(), 0);
+        world.ecs.entity_mut(e).insert(Visibility(false));
+        MeshRenderer::install_geometry(
+            &mut world.ecs,
+            e,
+            crate::scene::components::MeshRendererSpec::new(mesh),
+        )
+        .unwrap();
+        let delta = extract_world_delta(&mut world, &assets);
+        assert!(delta.transforms.is_empty());
+        scene.apply_delta(delta).unwrap();
+        assert!(scene.draw_items_snapshot().is_empty());
+        assert_eq!(NORMAL_EVALUATIONS.get(), 0);
+        world.ecs.get_mut::<Visibility>(e).unwrap().0 = true;
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        let initial = scene.draw_items_snapshot();
+        assert_eq!(NORMAL_EVALUATIONS.get(), 1);
+        let reference = base.matrices().0 * local.matrices().0;
+        assert!(initial[0].model.abs_diff_eq(reference, 1e-5));
+        let normal = reference.inverse().transpose();
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!(
+                initial[0]
+                    .normal_to_world
+                    .transform_vector3(axis)
+                    .abs_diff_eq((normal * axis.extend(0.)).truncate(), 1e-5)
+            );
+        }
+        assert!(initial[0].cast_shadow);
+        assert_eq!(initial[0].normal_to_world.w_axis, glam::Vec4::W);
+        assert!(Arc::ptr_eq(&initial, &scene.draw_items_snapshot()));
+        world.ecs.get_mut::<Pose>(e).unwrap().translation[0] = 3.;
+        propagate_transforms(&mut world.ecs, Tick::new(0));
+        let delta = extract_world_delta(&mut world, &assets);
+        assert_eq!(delta.transforms.len(), 1);
+        scene.apply_delta(delta).unwrap();
+        let moved = scene.draw_items_snapshot();
+        assert_ne!(moved[0].world_center, initial[0].world_center);
+        assert_eq!(moved[0].normal_to_world, initial[0].normal_to_world);
+        assert_eq!(NORMAL_EVALUATIONS.get(), 1);
+        drop(moved);
+
+        // An upsert and a transform can arrive in one frame. Reuse the
+        // snapshot buffer and recompute exactly once per linear change.
+        for (scale, count) in [(2., 2), (2., 2), (0., 3), (0., 3), (-3., 4)] {
+            world.ecs.get_mut::<Pose>(e).unwrap().scale[1] = scale;
+            world.ecs.get_mut::<Visibility>(e).unwrap().0 = true;
+            propagate_transforms(&mut world.ecs, Tick::new(0));
+            scene
+                .apply_delta(extract_world_delta(&mut world, &assets))
+                .unwrap();
+            let draws = scene.draw_items_snapshot();
+            let draw = &draws[0];
+            let expected = if scale == 0. {
+                Mat4::IDENTITY
+            } else {
+                Mat4::from_mat3(Mat3::from_mat4(draw.model.inverse().transpose()))
+            };
+            assert!(draw.normal_to_world.abs_diff_eq(expected, 1e-5));
+            assert_eq!(NORMAL_EVALUATIONS.get(), count);
+        }
+        eprintln!(
+            "normal evaluations: no draw 0, first 1, translation +0, linear +1, unchanged +0, singular +1, unchanged +0, recovered +1"
+        );
+    }
+
+    #[test]
+    fn affine_invalid_linear_map_uses_finite_normal_fallback() {
+        for x in [0., 1e-12, f32::INFINITY, f32::NAN] {
+            assert_eq!(
+                normal_matrix(Mat3::from_diagonal(Vec3::new(x, 1., 1.))),
+                Mat3::IDENTITY
+            );
+        }
     }
 
     #[test]

@@ -171,20 +171,31 @@ pub(super) struct Decision {
 
 #[allow(clippy::type_complexity)]
 pub(crate) fn update_world_bounds(
+    descriptors: Option<Res<MeshDescriptors>>,
     mut moving: Query<
-        (&WorldTransform, &mut WorldBounds),
+        (&WorldTransform, Option<&MeshRenderer>, &mut WorldBounds),
         (
             With<Lod>,
             Without<FixedBounds>,
-            Or<(crate::ecs::Changed<WorldTransform>, crate::ecs::Added<Lod>)>,
+            Or<(
+                crate::ecs::Changed<WorldTransform>,
+                crate::ecs::Changed<MeshRenderer>,
+                crate::ecs::Added<Lod>,
+            )>,
         ),
     >,
 ) {
-    for (transform, mut bounds) in &mut moving {
-        let center = transform.model.w_axis.truncate();
-        if center != bounds.center {
-            bounds.center = center;
-        }
+    for (transform, renderer, mut bounds) in &mut moving {
+        let definition = renderer.and_then(|r| descriptors.as_ref()?.get(r.handle()));
+        let next = match definition {
+            Some(definition) => WorldBounds::from_model(transform.model, definition),
+            // Procedural HLOD nodes without a model supply their own radius.
+            None => WorldBounds {
+                center: transform.model.translation,
+                ..*bounds
+            },
+        };
+        bounds.set_if_neq(next);
     }
 }
 

@@ -105,7 +105,7 @@ fn indexed_window_motion_and_gates() {
         .get_mut::<WorldTransform>(e)
         .unwrap()
         .model
-        .w_axis
+        .translation
         .x = 1.;
     assert_eq!(frame(&mut world, 121.), Some(1));
     assert_eq!(world.ecs.resource::<BindingStats>().lod_reused, 1);
@@ -114,7 +114,7 @@ fn indexed_window_motion_and_gates() {
         .get_mut::<WorldTransform>(e)
         .unwrap()
         .model
-        .w_axis
+        .translation
         .x = 0.;
     assert_eq!(frame(&mut world, 60.), Some(0));
     assert_eq!(frame(&mut world, 60.0_f32.next_up()), Some(1));

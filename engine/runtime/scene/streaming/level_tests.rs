@@ -318,7 +318,7 @@ fn v7_level_from_mount_keeps_local_tables_and_placement() {
                 .get::<WorldTransform>(child)
                 .unwrap()
                 .model
-                .w_axis
+                .translation
                 .x,
             x + 3.
         );
@@ -424,7 +424,7 @@ fn residence_moves_before_parent_exit_and_tracks_real_commits() {
             .get::<WorldTransform>(child)
             .unwrap()
             .model
-            .w_axis
+            .translation
             .x,
         1006.
     );
@@ -470,7 +470,7 @@ fn residence_moves_before_parent_exit_and_tracks_real_commits() {
             .get::<WorldTransform>(child)
             .unwrap()
             .model
-            .w_axis
+            .translation
             .x,
         1006.
     );
@@ -741,7 +741,7 @@ fn source_placements_share_reads_not_transforms_and_only_reject_ancestor_cycles(
             .get::<WorldTransform>(tower_a)
             .unwrap()
             .model
-            .w_axis
+            .translation
             .x,
         506.
     );
@@ -756,7 +756,7 @@ fn source_placements_share_reads_not_transforms_and_only_reject_ancestor_cycles(
             .get::<WorldTransform>(tower_b)
             .unwrap()
             .model
-            .w_axis
+            .translation
             .x,
         -494.
     );
@@ -864,9 +864,9 @@ fn play_waits_for_temporary_partition_even_if_source_is_in_store() {
     step_world_streaming(&mut world, &store, &mut lifecycle);
     assert_eq!(bounds(&world), (500., 1.));
     for x in [70., -40.] {
-        use crate::foundation::math::{Mat4, Vec3};
+        use crate::foundation::math::{Affine3, Vec3};
         world.ecs.get_mut::<WorldTransform>(anchor).unwrap().model =
-            Mat4::from_translation(Vec3::X * x) * Mat4::from_scale(Vec3::new(1., 2., 3.));
+            Affine3::from_translation(Vec3::X * x) * Affine3::from_scale(Vec3::new(1., 2., 3.));
         step_world_streaming(&mut world, &store, &mut lifecycle);
         assert_eq!(bounds(&world), (x, 3.));
     }
@@ -1530,7 +1530,7 @@ fn mounting_a_cell_updates_its_hierarchy_without_dirtying_unrelated_roots() {
     });
     let spawned = world.mount_cell(&nested, &store, TargetId(1)).unwrap();
     let transform = world.ecs.get::<WorldTransform>(spawned[1]).unwrap();
-    assert_eq!(transform.model.w_axis.x, 4.);
+    assert_eq!(transform.model.translation.x, 4.);
     assert_eq!(changed(&world), before);
 }
 
@@ -1633,7 +1633,7 @@ fn prepared_cells_preserve_reflected_components_and_reject_partial_installs() {
             .get::<WorldTransform>(spawned[1])
             .unwrap()
             .model
-            .w_axis
+            .translation
             .x,
         21.
     );

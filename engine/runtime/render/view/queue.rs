@@ -267,6 +267,7 @@ impl FrameQueue {
                                 object_index: obj_idx as u32,
                                 slot: (obj.object_key, i),
                                 model: obj.model,
+                                axis: obj.normal_to_world.z_axis.truncate(),
                                 min: sub.aabb_min,
                                 max: sub.aabb_max,
                                 glass,

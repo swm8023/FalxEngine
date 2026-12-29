@@ -539,6 +539,7 @@ fn mirror_capture_tracks_camera_but_not_taa_jitter() {
         object_index: 1,
         slot: (pass.objects[1].object_key, 0),
         model: pass.objects[1].model,
+        axis: pass.objects[1].normal_to_world.z_axis.truncate(),
         min: [-0.07, -0.07, -0.008],
         max: [0.07, 0.07, 0.008],
         glass: Transmission {

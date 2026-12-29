@@ -24,7 +24,7 @@ fn live_parent_model(
     w: &falx_runtime::scene::World,
     entity: falx_runtime::ecs::Entity,
 ) -> Result<Mat4> {
-    hierarchy::live_model(&w.ecs, hierarchy::parent(&w.ecs, entity))
+    hierarchy::pose_basis(&w.ecs, entity, hierarchy::parent(&w.ecs, entity))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

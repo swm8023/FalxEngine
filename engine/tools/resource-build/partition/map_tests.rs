@@ -161,7 +161,7 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
             .iter()
             .map(|r| {
                 let mut wt = WorldTransform::default();
-                wt.model.w_axis.x = r.require::<Pose>().unwrap().translation[0];
+                wt.model.translation.x = r.require::<Pose>().unwrap().translation[0];
                 Some(world.ecs.spawn((PersistentId(r.id), wt)).id())
             })
             .collect();
@@ -238,7 +238,7 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
         .get_mut::<WorldTransform>(source)
         .unwrap()
         .model
-        .w_axis
+        .translation
         .x = -181.;
     step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
     assert!(

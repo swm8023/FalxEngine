@@ -22,6 +22,91 @@ use crate::{
     },
 };
 
+#[test]
+fn affine_world_sphere_covers_transformed_box_and_drives_screen_lod() {
+    use crate::ecs::Tick;
+    use crate::scene::{Pose, hierarchy::propagate_transforms};
+
+    let (mut model, spec) = tower();
+    model.aabb_min = [1., -3., 0.5];
+    model.aabb_max = [5., -1., 1.5];
+    model.lod.metric = LodMetric::ScreenSize;
+    model.lod.thresholds = vec![0.5, 0.25, 0.1, 0.];
+    let mut world = World::new(WorldId(91));
+    let base = Pose {
+        rotation: [-0.4, 0.7, 0.1],
+        scale: [-4., 2., 1.],
+        translation: [1., -4., 8.],
+    };
+    let local = Pose {
+        rotation: [0.3, -0.6, 0.8],
+        scale: [1., 2., 0.5],
+        translation: [6., 1., -3.],
+    };
+    let parent = world.ecs.spawn(base).id();
+    let e = world.ecs.spawn((crate::scene::Parent(parent), local)).id();
+    install_source_model(&mut world.ecs, e, &model, spec, None).unwrap();
+    let store = AssetStore::default();
+    let mut life = AssetLifecycleManager::default();
+    for pose in [base, Pose::default()] {
+        *world.ecs.get_mut::<Pose>(parent).unwrap() = pose;
+        propagate_transforms(&mut world.ecs, Tick::new(0));
+        let reference = pose.matrices().0 * local.matrices().0;
+        let center = reference.transform_point3(Vec3::new(3., -2., 1.));
+        let corners: [Vec3; 8] = std::array::from_fn(|i| {
+            let point = std::array::from_fn(|d| {
+                if i & (1 << d) == 0 {
+                    model.aabb_min[d]
+                } else {
+                    model.aabb_max[d]
+                }
+            });
+            reference.transform_point3(Vec3::from_array(point))
+        });
+        let radius = corners
+            .iter()
+            .map(|p| p.distance(center))
+            .fold(0., f32::max);
+        let (box_center, extent) = crate::render::compute_world_aabb(
+            world.ecs.get::<WorldTransform>(e).unwrap().matrix(),
+            model.aabb_min,
+            model.aabb_max,
+        )
+        .unwrap();
+        let lo = corners.into_iter().fold(Vec3::INFINITY, Vec3::min);
+        let hi = corners.into_iter().fold(Vec3::NEG_INFINITY, Vec3::max);
+        assert!((Vec3::from(box_center) - Vec3::from(extent)).abs_diff_eq(lo, 1e-5));
+        assert!((Vec3::from(box_center) + Vec3::from(extent)).abs_diff_eq(hi, 1e-5));
+        for (fraction, tier) in [(0.55, 0), (0.45, 1), (0.2, 2), (0.08, 3)] {
+            let distance = radius / (fraction * (std::f32::consts::FRAC_PI_4 * 0.5).tan());
+            let eye = (center + Vec3::Z * distance).to_array();
+            world
+                .ecs
+                .insert_resource(StreamingSources(smallvec::smallvec![(eye, 1.)]));
+            step_lod_residency_and_cut(&mut world, &store, &mut life);
+            let b = world.ecs.get::<WorldBounds>(e).unwrap();
+            assert!(b.center.abs_diff_eq(center, 1e-5), "{b:?} vs {center:?}");
+            assert!(
+                corners
+                    .iter()
+                    .all(|p| p.distance(b.center) <= b.radius + 1e-5)
+            );
+            assert!((radius - b.radius).abs() < 1e-5, "{b:?} vs {radius}");
+            if tier == 0 {
+                eprintln!(
+                    "corner reference: center error {}, radius error {}",
+                    b.center.distance(center),
+                    (radius - b.radius).abs()
+                );
+            }
+            assert_eq!(
+                world.ecs.get::<LodState>(e).unwrap().target_lod(),
+                Some(tier)
+            );
+        }
+    }
+}
+
 fn slot(name: &str, lod: Option<u8>) -> MaterialOverride {
     MaterialOverride {
         slot: "10".into(),
