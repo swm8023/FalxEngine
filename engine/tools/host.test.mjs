@@ -120,7 +120,19 @@ test("Gameplay web input bridges IME composition, PointerLock delta, wheel norma
   // PointerLock emits relative pointer_delta instead of absolute pointer_move
   globalThis.document.pointerLockElement = canvas;
   canvas.dispatchEvent(Object.assign(new Event("pointermove"), { pointerType: "mouse", movementX: 12, movementY: -7 }));
+  const mouse = (type, button, buttons) => canvas.dispatchEvent(Object.assign(new Event(type), {
+    pointerType: "mouse", button, buttons, clientX: 40, clientY: 42,
+  }));
+  mouse("pointerdown", 2, 2);
+  mouse("pointermove", 0, 3);
+  mouse("pointermove", -1, 3);
+  mouse("pointermove", 0, 2);
+  mouse("pointerup", 2, 0);
   globalThis.document.pointerLockElement = null;
+  mouse("pointerdown", 0, 1);
+  mouse("pointermove", 1, 5);
+  mouse("pointermove", 0, 4);
+  mouse("pointerup", 1, 0);
   // IME suppresses intermediate keydown and commits CJK text on compositionend
   canvas.dispatchEvent(new Event("compositionstart"));
   globalThis.window.dispatchEvent(Object.assign(new Event("keydown"), { code: "KeyA", key: "a", preventDefault() {} }));
@@ -135,6 +147,16 @@ test("Gameplay web input bridges IME composition, PointerLock delta, wheel norma
     { type: "wheel", dx: -0, dy: 3 },
     { type: "pointer_leave" },
     { type: "pointer_delta", dx: 12, dy: -7 },
+    { type: "pointer_down", button: "right", x: 40, y: 42 },
+    { type: "pointer_down", button: "left", x: 40, y: 42 },
+    { type: "pointer_up", button: "left", x: 40, y: 42 },
+    { type: "pointer_up", button: "right", x: 40, y: 42 },
+    { type: "pointer_down", button: "left", x: 40, y: 42 },
+    { type: "pointer_down", button: "middle", x: 40, y: 42 },
+    { type: "pointer_move", x: 40, y: 42 },
+    { type: "pointer_up", button: "left", x: 40, y: 42 },
+    { type: "pointer_move", x: 40, y: 42 },
+    { type: "pointer_up", button: "middle", x: 40, y: 42 },
     { type: "text_input", text: "你好" },
   ]);
 });

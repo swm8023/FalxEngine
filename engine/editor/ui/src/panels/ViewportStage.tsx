@@ -178,6 +178,15 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     const cmdTimer = window.setInterval(applyPieWindowCommands, 33);
 
     const onMove = (ev: PointerEvent) => {
+      // With another button held, Pointer Events reports presses/releases as pointermove.
+      if (ev.pointerType === "mouse" && ev.buttons && ev.button >= 0) {
+        const button = mapPlayButton(ev.button);
+        if (button) {
+          const [x, y] = toLocal(ev);
+          const bit = button === "left" ? 1 : button === "right" ? 2 : 4;
+          send({ type: ev.buttons & bit ? "pointer_down" : "pointer_up", button, x, y });
+        }
+      }
       if (document.pointerLockElement === canvas) {
         if (ev.movementX || ev.movementY) {
           send({ type: "pointer_delta", dx: ev.movementX, dy: ev.movementY });

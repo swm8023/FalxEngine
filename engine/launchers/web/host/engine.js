@@ -483,6 +483,15 @@ export function bindGameplayInput(canvas, engine) {
   syncSafeArea();
 
   canvas.addEventListener("pointermove", event => {
+    // With another button held, Pointer Events reports presses/releases as pointermove.
+    if (event.pointerType === "mouse" && event.buttons && event.button >= 0) {
+      const button = mapDomMouseButton(event.button);
+      if (button) {
+        const [x, y] = pos(event);
+        const bit = button === "left" ? 1 : button === "right" ? 2 : 4;
+        send({ type: event.buttons & bit ? "pointer_down" : "pointer_up", button, x, y });
+      }
+    }
     if (isPointerLocked()) {
       if (event.movementX || event.movementY) {
         send({ type: "pointer_delta", dx: event.movementX, dy: event.movementY });
