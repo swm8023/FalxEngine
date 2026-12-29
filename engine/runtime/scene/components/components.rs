@@ -1,5 +1,6 @@
 //! Built-in scene & UI component registry and `Document` / `Record` normalization & compaction.
 
+pub mod columns;
 pub mod core;
 pub mod mesh_definition;
 mod persistence;

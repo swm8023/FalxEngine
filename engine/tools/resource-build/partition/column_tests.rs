@@ -1,4 +1,5 @@
 use super::*;
+use columns::pack_fixed;
 use components::{CellBoxMode, Level, LodSpec, Name, Pose};
 
 fn row(id: u32, parent: Option<u32>, order: u32) -> Record {
@@ -185,16 +186,13 @@ fn missing_output_schema_encoder_and_dependency_each_block_cook() -> Result<()> 
         assert!(err.contains("Cell ") && err.contains(reason), "{err}");
     };
     let mut cook = ColumnCook::new()?;
-    reject(&cook, "entity 7: missing column falx.level");
-    cook.registry.register::<Level>()?;
-    reject(&cook, "missing column schema falx.level");
-    let mut cook = ColumnCook::new()?;
-    let schema = ColumnSchema::new(Encoding::DependencyIndex);
-    cook.registry.register_schema::<Level>(schema)?;
-    reject(&cook, "missing column encoder falx.level");
-    let mut cook = ColumnCook::new()?;
-    cook.register_output::<Level>(schema, |_, _| unreachable!())?;
     reject(&cook, "missing dependency");
+    cook.encoders.remove(Level::KEY);
+    reject(&cook, "missing column encoder falx.level");
+    cook.registry.0.get_mut(Level::KEY).unwrap().column = None;
+    reject(&cook, "missing column schema falx.level");
+    cook.registry.0.remove(Level::KEY);
+    reject(&cook, "entity 7: missing column falx.level");
     Ok(())
 }
 
@@ -247,21 +245,7 @@ fn directory_tree_and_cell_have_independent_identity_and_integrity_checks() -> R
 
 #[test]
 fn manual_and_auto_cells_keep_hlod_and_source_domain_order() -> Result<()> {
-    let mut cook = ColumnCook::new()?;
-    cook.register_output::<LodSpec>(
-        ColumnSchema::new(Encoding::fixed::<[u32; 2]>()),
-        |rows, _| {
-            let mut links = vec![];
-            for row in rows {
-                let lod = row.require::<LodSpec>()?;
-                links.push([
-                    lod.represents_group.unwrap_or_default(),
-                    lod.parent_group.unwrap_or_default(),
-                ]);
-            }
-            pack_fixed(&links)
-        },
-    )?;
+    let cook = ColumnCook::new()?;
     let mut manual = row(77, None, 3);
     manual.put(CellBox {
         mode: CellBoxMode::Manual,
@@ -305,6 +289,36 @@ fn manual_and_auto_cells_keep_hlod_and_source_domain_order() -> Result<()> {
     let mut roots = vec![];
     for uid in [manual.cell_uid, auto.cell_uid] {
         let cell = entry.decode_cell_v8(uid, &map.cells[&uid], &cook.registry)?;
+        assert_eq!(cell.shared.len(), 1);
+        assert_eq!(cell.shared[0].key, "groups");
+        assert_eq!(&cell.shared[0].data[..], &44u32.to_le_bytes());
+        let mut world = falx_runtime::ecs::EcsWorld::new();
+        let prepared = entry.prepare_cell_v8(uid, &map.cells[&uid], &cook.registry)?;
+        let store = falx_runtime::scene::AssetStore::default();
+        let groups = [(44, 81)].into();
+        let mut options = components::columns::ScenePlacement::new(cell.cell_id, &store);
+        options.groups = Some(&groups);
+        let mut result = prepared.stage(&mut world, options)?;
+        let entity = result.columns.entities()[0];
+        assert_eq!(result.remaps.groups, 1);
+        if uid == manual.cell_uid {
+            assert_eq!(
+                world
+                    .get::<falx_runtime::scene::HlodProxy>(entity)
+                    .unwrap()
+                    .0,
+                81
+            );
+        } else {
+            assert_eq!(
+                world
+                    .get::<falx_runtime::scene::HlodMember>(entity)
+                    .unwrap()
+                    .0,
+                81
+            );
+        }
+        result.unload(&mut world)?;
         roots.extend(cell.hierarchy()?);
     }
     assert!(roots.iter().all(|(_, h)| h.parent.is_none()));

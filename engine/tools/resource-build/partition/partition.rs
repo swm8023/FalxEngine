@@ -16,12 +16,12 @@ use falx_runtime::{
             CellAsset, WorldManifest, WorldPartitionSettings,
             columns::{
                 self, Batch, CellColumns, Column, ColumnSchema, Dependency, Encoding, SharedBlock,
-                pack_fixed, pack_variable,
+                pack_variable,
             },
         },
     },
     foundation::{Error, Result, binary::sha256, ensure},
-    scene::components::{self, CellBox, EditorOnly, Hierarchy, Visibility, Visible},
+    scene::components::{self, CellBox, EditorOnly, Hierarchy, columns as scene_columns},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -667,7 +667,7 @@ pub struct CellBuild {
 
 /// Bump when a change to layout selection or packing is not already reflected
 /// in the wire or component versions.
-pub const COLUMN_COOK_VERSION: u32 = 2;
+pub const COLUMN_COOK_VERSION: u32 = 3;
 
 /// A module writes one final column at a time. The input rows remain in
 /// authored order within the batch, including rows inheriting this component.
@@ -684,28 +684,36 @@ pub struct ColumnCook {
     derived: BTreeMap<&'static str, (u32, ColumnCondition)>,
 }
 
+impl scene_columns::FileRegistry for ColumnCook {
+    fn output<T: scene_columns::FileColumn>(&mut self) -> Result<()> {
+        self.register_output::<T>(T::SCHEMA, |rows, writer| T::encode(rows, writer))
+    }
+}
+
+impl scene_columns::FileWriter for ColumnWriter<'_> {
+    fn dependency(&self, uid: AssetUid) -> Result<u32> {
+        self.dependency(uid)
+    }
+    fn intern(&mut self, key: &'static str, row: Vec<u8>) -> Result<u32> {
+        self.intern(key, row)
+    }
+    fn input(&self, id: u32) -> Option<&ResolvedInput> {
+        self.inputs.get(&id)
+    }
+    fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+}
+
 impl ColumnCook {
     pub fn new() -> Result<Self> {
         let mut cook = Self {
-            registry: columns::scene_registry()?,
+            registry: scene_columns::direct_registry()?,
             dependency_versions: BTreeMap::new(),
             encoders: BTreeMap::new(),
             derived: BTreeMap::new(),
         };
-        cook.encoders.insert(Hierarchy::KEY, |rows, _| {
-            let mut links = Vec::with_capacity(rows.len());
-            for row in rows {
-                let h = row.require::<Hierarchy>()?;
-                links.push([h.parent.unwrap_or_default(), h.order]);
-            }
-            pack_fixed(&links)
-        });
-        cook.encoders.insert(Visibility::KEY, |rows, _| {
-            rows.iter()
-                .map(|r| Ok(r.require::<Visible>()?.value as u8))
-                .collect()
-        });
-        cook.encoders.insert(EditorOnly::KEY, |_, _| Ok(Vec::new()));
+        scene_columns::register_file_columns(&mut cook)?;
         crate::cook::map::register_model_layout(&mut cook);
         Ok(cook)
     }
@@ -845,15 +853,20 @@ impl ColumnFile<'_> {
         let cook = self.cook;
         let registry = &cook.registry;
         Document::check_entity_refs(&cell.name, &cell.entities)?;
-        let mut batches = BTreeMap::<Vec<&'static str>, Vec<&Record>>::new();
+        let mut batches =
+            BTreeMap::<(Vec<&'static str>, scene_columns::SceneLayout), Vec<&Record>>::new();
         let mut schemas = BTreeMap::new();
         for row in &cell.entities {
             let input = self.inputs.get(&row.id);
+            let layout = scene_columns::layout(row, input, self.purpose)?;
             let derived = cook.derived.iter().filter_map(|(&key, (_, condition))| {
                 (!row.components.contains_key(key) && condition(row, input)).then_some(key)
             });
             let mut keys = Vec::with_capacity(row.components.len() + cook.derived.len());
             for key in row.components.keys().map(String::as_str).chain(derived) {
+                if !layout.emits(key) {
+                    continue;
+                }
                 let desc = registry
                     .get(key)
                     .map_err(|e| Error(format!("entity {}: missing column {key}: {e}", row.id)))?;
@@ -870,10 +883,8 @@ impl ColumnFile<'_> {
                 schemas.insert(desc.key, (desc.version, schema, rule));
                 keys.push(desc.key);
             }
-            if keys.len() != row.components.len() {
-                keys.sort_unstable();
-            }
-            batches.entry(keys).or_default().push(row);
+            keys.sort_unstable();
+            batches.entry((keys, layout)).or_default().push(row);
         }
 
         let (resources, models) = column_dependencies(&cell.entities, self.inputs, registry)?;
@@ -930,7 +941,7 @@ impl ColumnFile<'_> {
             batches: Vec::with_capacity(batches.len()),
         };
         let mut shared = SharedRows::new();
-        for (keys, rows) in batches {
+        for ((keys, _), rows) in batches {
             let mut batch = Batch {
                 ids: rows.iter().map(|r| r.id).collect(),
                 columns: Vec::with_capacity(keys.len()),

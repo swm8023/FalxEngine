@@ -9,7 +9,7 @@ use crate::fileloader::{
     uid::{AssetUid, ResourceKind},
 };
 use crate::foundation::{Error, Result, ensure};
-use crate::scene::components::{EditorOnly, Hierarchy, HierarchyOrder, Name, Pose, Visibility};
+use crate::scene::components::{Hierarchy, HierarchyOrder, columns as scene_columns};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -117,12 +117,8 @@ impl Registry {
 /// Shared starting point for a scene writer and its independent file reader.
 /// Modules add their own registrations to the returned registry.
 pub fn scene_registry() -> Result<Registry> {
-    let mut registry = Registry::default();
-    registry.register::<Name>()?;
-    registry.register::<Pose>()?;
-    registry.register_schema::<Hierarchy>(ColumnSchema::new(Encoding::fixed::<[u32; 2]>()))?;
-    registry.register_schema::<Visibility>(ColumnSchema::new(Encoding::fixed::<bool>()))?;
-    registry.register_schema::<EditorOnly>(ColumnSchema::new(Encoding::Marker))?;
+    let mut registry = scene_columns::direct_registry()?;
+    scene_columns::register_file_columns(&mut registry)?;
     Ok(registry)
 }
 
@@ -207,6 +203,7 @@ pub struct References<'a> {
     dependencies: &'a [Dependency],
     component: &'static str,
     tables: Option<&'a mut Tables>,
+    shared_output: Option<&'a mut dyn std::any::Any>,
 }
 
 impl References<'_> {
@@ -215,6 +212,16 @@ impl References<'_> {
             return Err(Error(format!("unknown local entity {id}")));
         }
         Ok(())
+    }
+
+    pub(crate) fn dependencies(&self) -> &[Dependency] {
+        self.dependencies
+    }
+
+    /// A shared block validator can move its typed result into the loader's
+    /// output. Encoding and directory inspection use no such output.
+    pub(crate) fn shared_output<T: 'static>(&mut self) -> Option<&mut T> {
+        self.shared_output.as_deref_mut()?.downcast_mut()
     }
 
     pub fn dependency(&self, index: u32) -> Result<&Dependency> {
@@ -275,13 +282,30 @@ impl Encoding {
     }
 }
 
+/// Source traversal and the same links in destination-batch order. Cameras
+/// use the former, relationship installation uses the latter.
+pub(crate) struct HierarchyBatches {
+    pub order: Vec<u32>,
+    pub links: Vec<Vec<Hierarchy>>,
+}
+
 impl CellColumns<'_> {
     /// Scene files carry (parent persistent ID or zero, sibling order).
     /// Resolve the forest across *all* batches, including forward references,
     /// before substituting any placement's Entity IDs.
     pub fn hierarchy(&self) -> Result<Vec<(u32, Hierarchy)>> {
+        let HierarchyBatches { order, links } = self.hierarchy_batches()?;
+        let ids = self.batches.iter().flat_map(|b| b.ids.iter().copied());
+        let mut rows: HashMap<_, _> = ids.zip(links.into_iter().flatten()).collect();
+        Ok(order
+            .into_iter()
+            .map(|id| (id, rows.remove(&id).unwrap()))
+            .collect())
+    }
+
+    pub(crate) fn hierarchy_batches(&self) -> Result<HierarchyBatches> {
         let mut order = HierarchyOrder::default();
-        let mut rows = HashMap::new();
+        let mut batches = Vec::with_capacity(self.batches.len());
         for (i, batch) in self.batches.iter().enumerate() {
             let column = batch
                 .columns
@@ -289,6 +313,7 @@ impl CellColumns<'_> {
                 .find(|c| c.key == Hierarchy::KEY)
                 .ok_or_else(|| Error(format!("Cell {} batch {i}: missing hierarchy", self.uid)))?;
             let mut links = crate::foundation::binary::Reader::new(&column.data);
+            let mut rows = Vec::with_capacity(batch.ids.len());
             for &id in &batch.ids {
                 let [parent, sibling] = <[u32; 2]>::read(&mut links)?;
                 let h = Hierarchy {
@@ -296,18 +321,18 @@ impl CellColumns<'_> {
                     order: sibling,
                 };
                 order.add(id, u32::MAX, &h)?;
-                rows.insert(id, h);
+                rows.push(h);
             }
             links.done()?;
+            batches.push(rows);
         }
-        Ok(order
-            .finish()?
-            .into_iter()
-            .map(|id| (id, rows.remove(&id).unwrap()))
-            .collect())
+        Ok(HierarchyBatches {
+            order: order.finish()?,
+            links: batches,
+        })
     }
 
-    fn check(&self, registry: &Registry) -> Result<()> {
+    fn check(&self, registry: &Registry, output: &mut dyn std::any::Any) -> Result<()> {
         ensure(
             !self.owner.is_nil() && !self.uid.is_nil(),
             "invalid Cell owner or UID",
@@ -344,6 +369,7 @@ impl CellColumns<'_> {
                 dependencies: &self.dependencies,
                 component,
                 tables: None,
+                shared_output: Some(output),
             };
             let context = |e: Error| Error(format!("shared {component}.{key}: {e}"));
             let (_, schema) = resolve(registry, component).map_err(context)?;
@@ -372,6 +398,7 @@ impl CellColumns<'_> {
                     dependencies: &self.dependencies,
                     component: key,
                     tables: Some(&mut tables),
+                    shared_output: None,
                 };
                 schema
                     .encoding

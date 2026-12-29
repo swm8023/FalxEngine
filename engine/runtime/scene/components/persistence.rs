@@ -80,10 +80,31 @@ fields!(EnvironmentSpec => Environment, |v| Environment {
 });
 
 /// The editor stores camera selection separately from the session's output target.
-#[derive(Component)]
-struct MainCamera;
+#[derive(Component, Clone, Copy, Default)]
+pub(super) struct MainCamera;
+
+impl From<CameraSpec> for Camera {
+    fn from(spec: CameraSpec) -> Self {
+        Self {
+            pose: spec.camera_pose(),
+            exposure: spec.exposure,
+            pipeline: PipelineId(2),
+            target: TargetId(0),
+        }
+    }
+}
 
 impl CameraSpec {
+    pub(super) fn camera_pose(&self) -> CameraPose {
+        CameraPose {
+            eye: self.eye,
+            look_at: self.look_at,
+            fov_y: self.fov_y,
+            near: self.near,
+            far: self.far,
+        }
+    }
+
     pub(in crate::scene) fn install_for_target(
         self,
         world: &mut EcsWorld,
@@ -91,19 +112,12 @@ impl CameraSpec {
         target: TargetId,
     ) {
         let mut e = world.entity_mut(entity);
+        let main = self.is_main;
         e.insert(Camera {
-            pose: CameraPose {
-                eye: self.eye,
-                look_at: self.look_at,
-                fov_y: self.fov_y,
-                near: self.near,
-                far: self.far,
-            },
-            exposure: self.exposure,
-            pipeline: PipelineId(2),
             target,
+            ..self.into()
         });
-        if self.is_main {
+        if main {
             e.insert(MainCamera);
         } else {
             e.remove::<MainCamera>();

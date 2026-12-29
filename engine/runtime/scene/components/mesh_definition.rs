@@ -284,11 +284,16 @@ impl MeshDefinition {
         if spec.mesh != self.uid {
             return Err(invalid(file, entity, 0, "logical mesh UID mismatch"));
         }
-        self.validate_overrides(file, entity, spec)
+        self.validate_overrides(file, entity, &spec.material_overrides)
     }
 
-    fn validate_overrides(&self, file: &str, entity: u32, spec: &MeshRendererSpec) -> Result<()> {
-        for (j, item) in spec.material_overrides.iter().enumerate() {
+    pub(super) fn validate_overrides(
+        &self,
+        file: &str,
+        entity: u32,
+        items: &[MaterialOverride],
+    ) -> Result<()> {
+        for (j, item) in items.iter().enumerate() {
             let valid = match item.lod {
                 Some(i) => self
                     .levels

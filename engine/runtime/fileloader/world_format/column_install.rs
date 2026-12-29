@@ -187,6 +187,16 @@ impl PreparedCell {
                 "Cell {file} requires shared data or dependency resolution"
             )));
         }
+        Self::from_columns(file, cell, registry)
+    }
+
+    /// A module can consume its file-local columns first, then let the
+    /// ordinary adapters prepare the remaining columns without another decode.
+    pub(crate) fn from_columns(
+        file: &str,
+        cell: CellColumns<'_>,
+        registry: &Registry,
+    ) -> Result<Self> {
         let mut batches = Vec::with_capacity(cell.batches.len());
         for (i, mut batch) in cell.batches.into_iter().enumerate() {
             // ECS caches ordered bundles. Directory permutations of the same
@@ -216,29 +226,51 @@ impl PreparedCell {
         })
     }
 
+    pub fn source_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.batches
+            .iter()
+            .flat_map(|b| b.ids.iter().map(|id| id.0))
+    }
+
     /// One reservation covers the complete file. Dropping it on any error
     /// despawns completed rows and invalidates the unused suffix.
     pub fn install(self, world: &mut EcsWorld) -> Result<InstalledColumns> {
+        self.install_with(world, |_, _, ids| Ok(ColumnBatch::new(ids.len())))
+    }
+
+    /// Late-bound columns contribute to the same final bundle and reservation.
+    pub(crate) fn install_with(
+        self,
+        world: &mut EcsWorld,
+        mut start: impl FnMut(&[PersistentId], &mut LocalEntities, &[Entity]) -> Result<ColumnBatch>,
+    ) -> Result<InstalledColumns> {
         let uid = self.uid;
         let context = |e: ColumnBatchError| Error(format!("Cell {uid}: {e}"));
         let world_id = world.id();
         let rows = self.batches.iter().map(|b| b.ids.len()).sum();
         let mut reservation = world.reserve_column_entities(rows).map_err(context)?;
         let mut ids = HashMap::with_capacity(rows);
-        let source = self
-            .batches
-            .iter()
-            .flat_map(|b| b.ids.iter().map(|id| id.0));
-        ids.extend(source.zip(reservation.entities().iter().copied()));
+        ids.extend(
+            self.source_ids()
+                .zip(reservation.entities().iter().copied()),
+        );
         let mut entities = LocalEntities { ids, lookups: 0 };
         let mut stats = Vec::with_capacity(self.batches.len());
+        let mut cursor = 0;
         for (i, batch) in self.batches.into_iter().enumerate() {
-            let mut values = ColumnBatch::new(batch.ids.len());
+            let end = cursor + batch.ids.len();
+            let mut values = start(
+                &batch.ids,
+                &mut entities,
+                &reservation.entities()[cursor..end],
+            )
+            .map_err(|e| Error(format!("Cell {uid} batch {i}: {e}")))?;
             values.push(batch.ids);
             for (key, column) in batch.columns {
                 column.0(&mut values, &mut entities)
                     .map_err(|e| Error(format!("Cell {uid} batch {i} column {key}: {e}")))?;
             }
+            cursor = end;
             stats.push(
                 reservation
                     .spawn_next(values)
@@ -271,15 +303,24 @@ impl InstalledColumns {
         self.by_id.get(&id).copied()
     }
 
+    /// Transfer ownership to the active file without rebuilding its local map.
+    pub fn into_parts(self) -> (Vec<Entity>, HashMap<u32, Entity>) {
+        (self.entities, self.by_id)
+    }
+
+    pub(crate) fn check_world(&self, world: &EcsWorld) -> Result<()> {
+        ensure(
+            world.id() == self.world_id,
+            "different column placement World",
+        )
+    }
+
     pub fn entities(&self) -> &[Entity] {
         &self.entities
     }
 
     pub fn unload(&mut self, world: &mut EcsWorld) -> Result<()> {
-        ensure(
-            world.id() == self.world_id,
-            "different column placement World",
-        )?;
+        self.check_world(world)?;
         for entity in std::mem::take(&mut self.entities).into_iter().rev() {
             let _ = world.try_despawn(entity);
         }

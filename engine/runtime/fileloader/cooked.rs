@@ -1697,20 +1697,7 @@ pub(super) fn validate_scene_entities(
             probe.validate()?;
         }
         if let Some(light) = &e.light {
-            ensure(
-                light.intensity.is_finite()
-                    && light.intensity >= 0.0
-                    && light.range.is_finite()
-                    && light.range > 0.0
-                    && (0.0..=10000.).contains(&light.source_radius)
-                    && light
-                        .rect_size
-                        .into_iter()
-                        .all(|v| (0.001..=10000.).contains(&v))
-                    && (0.0..=1.0).contains(&light.baked_diffuse)
-                    && (0.0..=1.0).contains(&light.flicker),
-                "invalid light parameters",
-            )?;
+            ensure(light.valid_column(), "invalid light parameters")?;
         }
         prepared(projection);
     }

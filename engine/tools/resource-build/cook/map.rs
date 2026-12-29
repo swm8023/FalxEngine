@@ -32,7 +32,19 @@ impl crate::partition::ColumnCook {
         load: impl FnMut(AssetUid) -> Result<GeometryProjection>,
     ) -> Result<crate::partition::BuiltMap> {
         let doc = crate::partition::column_source(source, purpose, &self.registry)?;
-        let inputs = resolve_inputs(&doc, &assets.models, load)?;
+        let mut inputs = resolve_inputs(&doc, &assets.models, load)?;
+        // A distance multiplier or an authored rule alone is not a range
+        // gate. Do not turn the partition fallback of 128 m into a v8 cut.
+        for row in &doc.entities {
+            if let Some(input) = inputs.get_mut(&row.id)
+                && let Some(model) = &input.model
+            {
+                input.range = row
+                    .read::<LodSpec>()?
+                    .and_then(|l| l.lod_range)
+                    .or(model.definition.lod.lod_range);
+            }
+        }
         crate::partition::build_normalized(
             &doc,
             assets,
@@ -48,7 +60,7 @@ impl crate::partition::ColumnCook {
 /// A fixed single-tier model without a range needs no selection column.
 /// Keep an authored LodSpec even if all its values match the model defaults.
 pub(crate) fn register_model_layout(cook: &mut crate::partition::ColumnCook) {
-    cook.include_when::<LodSpec>(1, |_, input| {
+    cook.include_when::<LodSpec>(2, |_, input| {
         input.is_some_and(|v| {
             v.model
                 .as_ref()

@@ -242,6 +242,7 @@ pub enum CellBoxMode {
 #[derive(Component, FalxComponent, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[falx(
     key = "falx.cell_box",
+    column_with = super::columns::owned::<Self>(),
     addable,
     label = "CellBox",
     category = "流送与 LOD",
@@ -371,6 +372,7 @@ impl Level {
 )]
 #[falx(
     key = "falx.data_layers",
+    column_with = super::columns::owned::<Self>(),
     addable,
     label = "Data Layers",
     category = "流送与 LOD",
@@ -387,6 +389,7 @@ pub struct DataLayers {
 #[falx(
     component = AssetLoadMode,
     key = "falx.load_mode",
+    column,
     addable,
     label = "Load Mode",
     category = "流送与 LOD",

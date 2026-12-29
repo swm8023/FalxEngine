@@ -41,6 +41,49 @@ impl MeshRemap {
     }
 }
 
+/// One temporary reference per file table row. Insertion hooks acquire the
+/// actual users, including when only a subset of a file is restored.
+#[must_use = "release the temporary references on both success and rollback"]
+pub(crate) struct MeshColumnRemap {
+    models: MeshRemap,
+    lists: Vec<u32>,
+}
+
+impl MeshColumnRemap {
+    pub(crate) fn renderer(
+        &self,
+        model: u32,
+        list: Option<u32>,
+        cast: bool,
+        receive: bool,
+        layer: u32,
+    ) -> Result<MeshRenderer> {
+        let model = self.models.handle(model as usize).ok_or_else(stale)?;
+        let mut flags_and_list = match list {
+            Some(i) => *self.lists.get(i as usize).ok_or_else(stale)?,
+            None => 0,
+        };
+        if cast {
+            flags_and_list |= CAST;
+        }
+        if receive {
+            flags_and_list |= RECEIVE;
+        }
+        Ok(MeshRenderer {
+            model,
+            flags_and_list,
+            render_layer_mask: layer,
+        })
+    }
+
+    pub(crate) fn release(self, table: &mut MeshDescriptors) -> Result<()> {
+        for id in self.lists {
+            table.drop_list(id);
+        }
+        table.release(self.models)
+    }
+}
+
 struct Descriptor {
     key: MeshKey,
     generation: u32,
@@ -123,6 +166,29 @@ impl MeshDescriptors {
             }
         }
         Ok(handles)
+    }
+
+    pub(crate) fn remap_columns(
+        &mut self,
+        file: &str,
+        platform: &str,
+        models: Vec<(u64, MeshDefinition)>,
+        lists: Vec<Vec<MaterialOverride>>,
+    ) -> Result<MeshColumnRemap> {
+        let mut remap = MeshColumnRemap {
+            models: self.remap(file, platform, models)?,
+            lists: Vec::with_capacity(lists.len()),
+        };
+        for list in lists {
+            match self.acquire_list(list) {
+                Ok(id) => remap.lists.push(id),
+                Err(e) => {
+                    remap.release(self)?;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(remap)
     }
 
     /// Repeated source instances share the descriptor without copying its levels or strings.
@@ -294,11 +360,25 @@ const LIST_MASK: u32 = RECEIVE - 1;
 /// Logical renderer for the compact installation path. Retain before replacing,
 /// and release on discard, including despawn. No persistent runtime indices.
 #[derive(Component, Debug, PartialEq, Eq)]
-#[component(immutable, on_discard = discard_renderer)]
+#[component(immutable, on_insert = retain_renderer, on_discard = discard_renderer)]
 pub struct MeshRenderer {
     model: MeshHandle,
     flags_and_list: u32,
     pub render_layer_mask: u32,
+}
+
+// Transfer ownership only after a complete row is visible. Dropping an
+// uninstalled batch therefore never needs access to a World.
+fn retain_renderer(mut world: DeferredWorld, context: HookContext) {
+    let renderer = world.get::<MeshRenderer>(context.entity).unwrap();
+    let (h, id) = (renderer.model, renderer.list());
+    let mut table = world.resource_mut::<MeshDescriptors>();
+    let model = table.models[h.slot as usize].as_mut().unwrap();
+    debug_assert_eq!(model.generation, h.generation);
+    model.references += 1;
+    if id != 0 {
+        table.lists[id as usize - 1].as_mut().unwrap().1 += 1;
+    }
 }
 
 fn discard_renderer(mut world: DeferredWorld, context: HookContext) {
@@ -352,7 +432,9 @@ impl MeshRenderer {
                 .ok_or_else(stale)?
                 .validate_renderer("install", source_id, &spec)?;
         }
-        let mut flags_and_list = table.acquire_list(spec.material_overrides)?;
+        // Keep both values alive across discard when replacing the last user.
+        let list = table.acquire_list(spec.material_overrides)?;
+        let mut flags_and_list = list;
         table.models[model.slot as usize]
             .as_mut()
             .unwrap()
@@ -368,6 +450,9 @@ impl MeshRenderer {
             flags_and_list,
             render_layer_mask: spec.render_layer_mask,
         });
+        let mut table = world.resource_mut::<MeshDescriptors>();
+        table.drop_list(list);
+        table.drop_model(model);
         Ok(())
     }
 

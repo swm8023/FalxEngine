@@ -345,11 +345,23 @@ impl MapEntry {
         raw: &'a [u8],
         registry: &crate::fileloader::ecs_asset::Registry,
     ) -> Result<columns::CellColumns<'a>> {
+        self.decode_cell_v8_with_tables(uid, raw, registry, &mut ())
+            .map(|(cell, _)| cell)
+    }
+
+    pub(crate) fn decode_cell_v8_with_tables<'a>(
+        &self,
+        uid: AssetUid,
+        raw: &'a [u8],
+        registry: &crate::fileloader::ecs_asset::Registry,
+        output: &mut dyn std::any::Any,
+    ) -> Result<(columns::CellColumns<'a>, columns::HierarchyBatches)> {
         ensure(
             self.hashes.get(&uid) == Some(&digest(raw)),
             "wrong Cell version",
         )?;
-        let cell = columns::CellColumns::decode(&uid.to_string(), raw, registry)?;
+        let cell =
+            columns::CellColumns::decode_with_tables(&uid.to_string(), raw, registry, output)?;
         self.validate_cell_identity(
             uid,
             cell.uid,
@@ -367,9 +379,10 @@ impl MapEntry {
                 "unexpected editor row",
             )?;
         }
-        cell.hierarchy()
+        let tree = cell
+            .hierarchy_batches()
             .map_err(|e| Error(format!("Cell {uid}: {e}")))?;
-        Ok(cell)
+        Ok((cell, tree))
     }
     pub(crate) fn validate_cell(&self, uid: AssetUid, out: &DecodedCell) -> Result<()> {
         self.validate_cell_identity(

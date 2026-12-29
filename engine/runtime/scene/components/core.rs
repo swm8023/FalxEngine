@@ -115,6 +115,7 @@ impl Default for Pose {
 #[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(component = crate::scene::Visibility,
     key = "falx.visibility",
+    column,
     label = "可见性",
     category = "核心",
     icon = "eye",
@@ -128,9 +129,12 @@ pub struct Visible {
 }
 
 /// 标记仅在编辑器中保留的辅助实体，Play 与导出构建时自动剔除及其子树
-#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(
+    Component, FalxComponent, Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq,
+)]
 #[falx(
     key = "falx.editor_only",
+    column_with = ColumnAdapter::marker::<Self>(),
     addable,
     label = "仅编辑器",
     category = "工具",
@@ -176,14 +180,14 @@ pub struct Behaviors {
 }
 
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(key = "falx.layout")]
+#[falx(key = "falx.layout", column_with = super::columns::owned::<Self>())]
 pub struct Layout {
     #[serde(default)]
     pub value: UiStyleDef,
 }
 
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(key = "falx.widget")]
+#[falx(key = "falx.widget", column_with = super::columns::owned::<Self>())]
 pub struct Widget {
     pub value: UiWidgetDef,
 }
@@ -195,21 +199,21 @@ pub struct Text {
 }
 
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(key = "falx.border")]
+#[falx(key = "falx.border", column)]
 pub struct Border {
     #[serde(default)]
     pub value: UiBorderDef,
 }
 
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(key = "falx.outline")]
+#[falx(key = "falx.outline", column)]
 pub struct Outline {
     #[serde(default)]
     pub value: UiOutlineDef,
 }
 
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(key = "falx.background")]
+#[falx(key = "falx.background", column)]
 pub struct Background {
     pub value: [f32; 4],
 }
@@ -221,7 +225,7 @@ pub struct Image {
 }
 
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(key = "falx.stacking")]
+#[falx(key = "falx.stacking", column)]
 pub struct Stacking {
     #[serde(default)]
     pub z_index: i32,
@@ -230,8 +234,10 @@ pub struct Stacking {
 }
 
 /// Controls whether a UI node blocks, passes through, or ignores pointer hit-testing.
-#[derive(Component, FalxComponent, Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[falx(key = "falx.hit_test")]
+#[derive(
+    Component, FalxComponent, Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
+#[falx(key = "falx.hit_test", column)]
 pub struct HitTest {
     #[serde(default)]
     pub mode: UiHitTestMode,
@@ -417,6 +423,7 @@ impl Lightmap {
 #[serde(deny_unknown_fields)]
 #[falx(
     key = "falx.planar_reflection",
+    column(check = PlanarReflection::valid_column),
     addable,
     label = "平面反射",
     category = "渲染",
@@ -443,6 +450,7 @@ impl PlanarReflection {
 #[derive(FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(component = crate::scene::Light,
     key = "falx.light",
+    column(check = LightSpec::valid_column),
     addable,
     label = "Light",
     category = "灯光与环境",
@@ -627,6 +635,7 @@ fn default_shadow_bias() -> f32 {
 #[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(component = crate::scene::Camera,
     key = "falx.camera",
+    column(check = CameraSpec::valid_column),
     addable,
     label = "Camera",
     category = "相机",
@@ -813,6 +822,7 @@ fn default_ambient_intensity() -> f32 {
 #[serde(default)]
 #[falx(
     key = "falx.baked_light_occluder",
+    column(check = BakedLightOccluder::valid_column),
     addable,
     label = "烘焙光遮挡",
     category = "灯光与环境",

@@ -73,7 +73,7 @@ impl<'a> CellColumns<'a> {
     }
 
     fn write(&self, registry: &Registry) -> Result<Vec<u8>> {
-        self.check(registry)?;
+        self.check(registry, &mut ())?;
         let mut w = Writer::default();
         let mut payload = Writer::default();
         w.u32(0);
@@ -143,10 +143,19 @@ impl<'a> CellColumns<'a> {
     /// Decode an uncompressed file. The caller supplies a source label so that
     /// even an invalid envelope can be diagnosed before the UID is available.
     pub fn decode(file: &str, bytes: &'a [u8], registry: &Registry) -> Result<Self> {
-        Self::read(bytes, registry).map_err(|e| Error(format!("Cell {file}: {e}")))
+        Self::decode_with_tables(file, bytes, registry, &mut ())
     }
 
-    fn read(bytes: &'a [u8], registry: &Registry) -> Result<Self> {
+    pub(crate) fn decode_with_tables(
+        file: &str,
+        bytes: &'a [u8],
+        registry: &Registry,
+        output: &mut dyn std::any::Any,
+    ) -> Result<Self> {
+        Self::read(bytes, registry, output).map_err(|e| Error(format!("Cell {file}: {e}")))
+    }
+
+    fn read(bytes: &'a [u8], registry: &Registry, output: &mut dyn std::any::Any) -> Result<Self> {
         let body = payload_version(CELL_ASSET_MAGIC, VERSION, bytes)?;
         let start = Reader::new(body).u32()? as usize;
         ensure(
@@ -210,7 +219,7 @@ impl<'a> CellColumns<'a> {
             shared,
             batches,
         };
-        cell.check(registry)?;
+        cell.check(registry, output)?;
         payload.check_padding()?;
         Ok(cell)
     }
