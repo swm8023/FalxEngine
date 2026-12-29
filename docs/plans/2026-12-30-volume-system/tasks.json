@@ -36,7 +36,7 @@
       "file": "T02.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t02",
       "worktree": ".worktree/volume-system-t02",
       "ownedFiles": [
@@ -56,7 +56,10 @@
       "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib cell_codec",
       "sessionId": "01a2c424-ef67-7053-a2c6-092c2363d20f",
       "lastMessageId": 1,
-      "baseCommit": "2a7e7f1b74e60ffd32019accb2d1afb63e541afc"
+      "baseCommit": "2a7e7f1b74e60ffd32019accb2d1afb63e541afc",
+      "commit": "17d8cc5519ba1ce2037e9207b181db4e7848b877",
+      "workerCommit": "b7ce133a5186547d28017d672387faa1d98db7a3",
+      "verification": "Release volume 12 项、cell_codec 1 项通过，合并过滤复跑 12 项通过。无默认特性 12 项、场景与流送回归 44 项通过。重复放置为 506 和 -494，旧句柄重挂后失效。额外 V7 文件打包测试留待整体验证。"
     },
     {
       "id": "T03",
