@@ -491,7 +491,12 @@
         "T13"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c393-80dd-77c0-9b86-3c7144466bf4",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t14",
+      "worktree": ".worktree/ecs-cell-layout-t14",
+      "baseCommit": "ac61c58f9c40da15ae84725f8879798d6f2d2f0e",
       "ownedFiles": [
         "engine/runtime/fileloader",
         "engine/runtime/scene",
