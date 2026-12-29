@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashSet};
 pub const WORLD_MANIFEST_MAGIC: &[u8; 8] = b"FLXWLD01";
 pub const CELL_ASSET_MAGIC: &[u8; 8] = b"FLXCEL01";
 pub mod cell_codec;
+pub mod columns;
 
 pub const MAX_WORLD_CELLS: usize = 65_536;
 pub const MAX_WORLD_GROUPS: usize = 65_536;
@@ -731,9 +732,12 @@ mod tests {
         assert!(CellAsset::decode(&raw_cell[..raw_cell.len() - 1]).is_err());
         assert!(cell.startup_dependencies().is_empty());
         for raw in [&raw_cell, &raw_manifest] {
-            let mut previous = raw.clone();
-            previous[8..12].copy_from_slice(&4_u32.to_le_bytes());
-            assert!(CookedAsset::decode_auto(&previous).is_err());
+            assert_eq!(&raw[8..12], &7_u32.to_le_bytes());
+            for version in [4_u32, 8] {
+                let mut incompatible = raw.clone();
+                incompatible[8..12].copy_from_slice(&version.to_le_bytes());
+                assert!(CookedAsset::decode_auto(&incompatible).is_err());
+            }
         }
         let mut foreign = raw_cell.clone();
         foreign[..8].copy_from_slice(b"OBSOLETE");

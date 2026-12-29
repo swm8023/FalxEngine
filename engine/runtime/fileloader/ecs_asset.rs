@@ -5,7 +5,10 @@
 //! streaming dependency classification lives in `crate::scene::streaming::dependency`.
 
 use crate::ecs::{Component, EcsWorld, Entity};
-use crate::fileloader::{uid::AssetUid, world_format::WorldPartitionSettings};
+use crate::fileloader::{
+    uid::AssetUid,
+    world_format::{WorldPartitionSettings, columns::ColumnSchema},
+};
 pub use crate::foundation::property_meta::{ComponentMeta, FieldHint, PropertyUiMeta};
 use crate::foundation::{Error, Result, ensure};
 pub use falx_component_macros::FalxComponent;
@@ -22,6 +25,9 @@ pub trait FalxComponent: Component {
     const VERSION: u32;
     const ADDABLE: bool;
     const PERSISTENT: bool;
+    /// Opt in with `#[falx(column)]` for packed numbers or `column = SCHEMA`
+    /// for a component-specific wire layout. The key and version cover its tables too.
+    const COLUMN: Option<ColumnSchema> = None;
     const META: ComponentMeta = ComponentMeta::EMPTY;
     const HINTS: &'static [FieldHint] = &[];
     const FIELDS: &'static [(&'static str, &'static str)];
@@ -233,6 +239,8 @@ pub fn compact_component<T: ComponentFields>(data: &Value) -> Result<Value> {
 pub struct Descriptor {
     #[serde(skip)]
     pub component_type: std::any::TypeId,
+    #[serde(skip)]
+    pub column: Option<ColumnSchema>,
     pub key: &'static str,
     pub version: u32,
     pub addable: bool,
@@ -275,10 +283,14 @@ impl Registry {
         if !T::PERSISTENT {
             return Ok(());
         }
+        if let Some(schema) = T::COLUMN {
+            schema.validate(T::KEY, T::VERSION)?;
+        }
         self.0.insert(
             T::KEY,
             Descriptor {
                 component_type: std::any::TypeId::of::<T>(),
+                column: T::COLUMN,
                 key: T::KEY,
                 version: T::VERSION,
                 addable: T::ADDABLE,

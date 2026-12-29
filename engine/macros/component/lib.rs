@@ -54,6 +54,9 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut version = 1u32;
     let mut addable = false;
     let mut persistent = true;
+    let mut column = None;
+    let mut fixed_column = false;
+    let columns = quote!(falx_runtime::fileloader::world_format::columns);
     let mut comp_label: Option<LitStr> = None;
     let mut comp_category: Option<LitStr> = None;
     let mut comp_icon: Option<LitStr> = None;
@@ -72,6 +75,17 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 addable = true
             } else if m.path.is_ident("transient") {
                 persistent = false
+            } else if m.path.is_ident("column") {
+                if column.is_some() {
+                    return Err(m.error("duplicate column declaration"));
+                }
+                column = Some(if m.input.peek(syn::Token![=]) {
+                    let schema = m.value()?.parse::<Expr>()?;
+                    quote!(#schema)
+                } else {
+                    fixed_column = true;
+                    quote!(#columns::ColumnSchema::new(#columns::Encoding::fixed::<#name>()))
+                });
             } else if m.path.is_ident("label") {
                 comp_label = Some(m.value()?.parse::<LitStr>()?);
             } else if m.path.is_ident("category") {
@@ -84,7 +98,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 comp_order = m.value()?.parse::<LitInt>()?.base10_parse()?;
             } else {
                 return Err(m.error(
-                    "expected key, component, version, transient, addable, label, category, icon, description or order",
+                    "expected key, component, version, transient, column, addable, label, category, icon, description or order",
                 ));
             }
             Ok(())
@@ -94,6 +108,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let key = key.ok_or_else(|| syn::Error::new_spanned(name, "missing stable falx key"))?;
     if key.value().is_empty() || version == 0 {
         return Err(syn::Error::new_spanned(name, "invalid key or version"));
+    }
+    if column.is_some() && !persistent {
+        return Err(syn::Error::new_spanned(
+            name,
+            "transient component cannot have a column",
+        ));
     }
 
     let struct_doc = extract_doc_comment(&input.attrs);
@@ -115,6 +135,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut descriptions = Vec::new();
     let mut hints = Vec::new();
     let mut transient = Vec::new();
+    let mut stored = Vec::new();
+    let mut defaults = Vec::new();
 
     for f in &fields.named {
         let field = f.ident.as_ref().unwrap();
@@ -276,6 +298,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
 
         if skip {
+            defaults.push(field);
             transient.push(quote! {
                 values.insert(
                     stringify!(#field).into(),
@@ -284,9 +307,41 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 );
             });
         } else {
+            stored.push((field, ty));
             descriptions.push(quote! { (stringify!(#field), #kind) });
         }
     }
+
+    let schema = column.map(|expr| {
+        quote! {
+            const COLUMN: Option<#columns::ColumnSchema> = Some(#expr);
+        }
+    });
+    // Only declared portable fields contribute bytes. The Rust struct may have
+    // different padding, field order and transient members on different targets.
+    let fixed = fixed_column.then(|| {
+        let fields: Vec<_> = stored.iter().map(|(field, _)| field).collect();
+        let types: Vec<_> = stored.iter().map(|(_, ty)| ty).collect();
+        let row = quote!(#columns::FixedRow);
+        quote! {
+            impl #row for #name {
+                const WIDTH: usize = 0 #(+ <#types as #row>::WIDTH)*;
+                fn write(&self, out: &mut falx_runtime::foundation::binary::Writer) {
+                    #(<#types as #row>::write(&self.#fields, out);)*
+                }
+                fn read(input: &mut falx_runtime::foundation::binary::Reader<'_>) -> falx_runtime::foundation::Result<Self> {
+                    Ok(Self {
+                        #(#fields: <#types as #row>::read(input)?,)*
+                        #(#defaults: Default::default(),)*
+                    })
+                }
+                fn validate_fields(input: &mut falx_runtime::foundation::binary::Reader<'_>) -> falx_runtime::foundation::Result<()> {
+                    #(<#types as #row>::validate_fields(input)?;)*
+                    Ok(())
+                }
+            }
+        }
+    });
 
     // A flat file representation may describe a tuple or a handle-bearing
     // component. Only the actual ECS type implements FalxComponent.
@@ -303,12 +358,14 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     };
     Ok(quote! {
         #file_key
+        #fixed
         impl falx_runtime::fileloader::ecs_asset::FalxComponent for #target {
             type Fields = #name;
             const KEY: &'static str = #key;
             const VERSION: u32 = #version;
             const ADDABLE: bool = #addable;
             const PERSISTENT: bool = #persistent;
+            #schema
             const META: falx_runtime::fileloader::ecs_asset::ComponentMeta = falx_runtime::fileloader::ecs_asset::ComponentMeta {
                 label: #meta_label,
                 category: #meta_category,

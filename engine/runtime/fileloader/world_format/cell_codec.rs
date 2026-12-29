@@ -176,23 +176,35 @@ fn valid_bounds((min, max): ([f32; 3], [f32; 3])) -> bool {
 }
 
 fn framed(magic: &[u8; 8], body: Writer) -> Result<Vec<u8>> {
+    framed_version(magic, MAP_VERSION, body)
+}
+
+pub(super) fn framed_version(magic: &[u8; 8], version: u32, body: Writer) -> Result<Vec<u8>> {
     ensure(
         body.0.len() as u64 + 48 <= MAX_COOKED_ENTRY,
         "map file too large",
     )?;
     let mut w = Writer::default();
     w.bytes(magic);
-    w.u32(MAP_VERSION);
+    w.u32(version);
     w.u32(body.0.len() as u32);
     w.bytes(&sha256(&body.0));
     w.bytes(&body.0);
     Ok(w.0)
 }
 fn payload<'a>(magic: &[u8; 8], bytes: &'a [u8]) -> Result<Reader<'a>> {
+    Ok(Reader::new(payload_version(magic, MAP_VERSION, bytes)?))
+}
+
+pub(super) fn payload_version<'a>(
+    magic: &[u8; 8],
+    version: u32,
+    bytes: &'a [u8],
+) -> Result<&'a [u8]> {
     ensure(bytes.len() as u64 <= MAX_COOKED_ENTRY, "map file too large")?;
     let mut r = Reader::new(bytes);
     ensure(
-        r.bytes(8)? == magic && r.u32()? == MAP_VERSION,
+        r.bytes(8)? == magic && r.u32()? == version,
         "unsupported map file",
     )?;
     let n = r.u32()? as usize;
@@ -200,7 +212,7 @@ fn payload<'a>(magic: &[u8; 8], bytes: &'a [u8]) -> Result<Reader<'a>> {
     let body = r.bytes(n)?;
     r.done()?;
     ensure(sha256(body) == hash, "damaged map file")?;
-    Ok(Reader::new(body))
+    Ok(body)
 }
 
 // Length-delimited schema blocks permit independent evolution of descriptors.
