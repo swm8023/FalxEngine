@@ -1,0 +1,467 @@
+{
+  "version": 1,
+  "slug": "ecs-cell-layout",
+  "goal": "以可注册的组件列和完整 Cell 事务统一 Edit、Play 与 Release，验证数据正确性、内存和真实文件性能。",
+  "source": "docs/scope/2026-12-29-ecs-cell-layout.md",
+  "isolation": "worktree",
+  "integrationBranch": "ecs-cell-layout",
+  "tasks": [
+    {
+      "id": "T01",
+      "title": "Cell v8 列目录与注册",
+      "file": "T01-column-format.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/fileloader/world_format.rs",
+        "engine/runtime/fileloader/world_format/cell_codec.rs",
+        "engine/runtime/fileloader/world_format/columns",
+        "engine/runtime/fileloader/world_format/columns.rs",
+        "engine/runtime/fileloader/ecs_asset.rs",
+        "engine/macros/component/lib.rs"
+      ],
+      "acceptance": [
+        "A1 数值、标记、变长和局部引用列可独立往返。没有模型的批次不预留模型字段。",
+        "G3 头部、计数、偏移、列版本、必需类型和表索引损坏时，解码给出可定位错误且不访问 World。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib cell_columns && cargo test --release --locked -p falx-runtime --lib world_format"
+    },
+    {
+      "id": "T02",
+      "title": "ECS 批量创建与生命周期",
+      "file": "T02-ecs-batch.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/ecs/world",
+        "engine/runtime/ecs/bundle",
+        "engine/runtime/ecs/storage",
+        "engine/runtime/ecs/archetype.rs",
+        "engine/runtime/ecs/entity",
+        "engine/runtime/ecs/component",
+        "engine/runtime/ecs/ecs.rs"
+      ],
+      "acceptance": [
+        "G2 与标准创建对照，必需组件、稀疏存储、关系、Hook、观察者、变更检测和析构行为一致。",
+        "G1 普通定长列成段初始化。实体位置和所有权可核验，失败时无双重析构或泄漏。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib column_batch && cargo test --release --locked -p falx-runtime --lib ecs::"
+    },
+    {
+      "id": "T03",
+      "title": "Pose 直接持久化和读写",
+      "file": "T03-pose.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/foundation/math.rs",
+        "engine/runtime/scene",
+        "engine/runtime/fileloader/cooked.rs",
+        "engine/runtime/application/application.rs",
+        "engine/runtime/gameplay",
+        "engine/runtime/render/sync.rs",
+        "engine/runtime/tests/city_roam",
+        "engine/gameplay",
+        "engine/editor/service",
+        "engine/editor/viewport.rs",
+        "engine/editor/web",
+        "engine/tools/cli/project_server/map_cache",
+        "examples/after-the-rain/gameplay",
+        "examples/gameplay-ui-demo/gameplay"
+      ],
+      "acceptance": [
+        "B1 编辑、动画、换父、玩法与程序化创建都读写同一 Pose，保存、撤销、重开和 Play 隔离正确。",
+        "C1 Pose 为 36 B，源键 falx.transform、旋转单位、默认缩放和真实变换保持一致。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib pose && cargo test --release --locked -p falx-editor --lib && cargo check --workspace --all-targets --release --locked"
+    },
+    {
+      "id": "T04",
+      "title": "层级实测与单份关系",
+      "file": "T04-hierarchy.md",
+      "blockedBy": [
+        "T02",
+        "T03"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/scene/hierarchy.rs",
+        "engine/runtime/scene/scene.rs",
+        "engine/runtime/scene/components",
+        "engine/runtime/scene/streaming/level.rs",
+        "engine/runtime/scene/streaming/detached.rs",
+        "engine/runtime/scene/streaming/edit_residency.rs",
+        "engine/runtime/ecs/hierarchy.rs",
+        "engine/runtime/ecs/relationship",
+        "engine/runtime/tests/hierarchy_layout.rs",
+        "engine/runtime/gameplay",
+        "engine/runtime/ui",
+        "engine/editor/service",
+        "engine/editor/ui/src/core/worldHierarchy.test.mjs"
+      ],
+      "acceptance": [
+        "D1 三种候选在相同树和操作序列下返回相同顺序与关系。记录容量、堆、结构改动、遍历和尾延迟，说明取舍。",
+        "D2 Play 与 Release 没有重复源 Hierarchy。换父、跨 Cell 游离、重挂、回滚、UI 子树和父级销毁无悬挂或误删。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --test hierarchy_layout -- --include-ignored --nocapture --test-threads=1 && cargo test --release --locked -p falx-runtime --lib hierarchy && node --test engine/editor/ui/src/core/worldHierarchy.test.mjs"
+    },
+    {
+      "id": "T05",
+      "title": "非渲染组件端到端验证",
+      "file": "T05-typed-columns.md",
+      "blockedBy": [
+        "T01",
+        "T02",
+        "T03"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/fileloader/ecs_asset.rs",
+        "engine/runtime/fileloader/world_format/columns",
+        "engine/runtime/fileloader/world_format/columns.rs",
+        "engine/runtime/fileloader/world_format.rs",
+        "engine/runtime/fileloader/world_format/column_install.rs",
+        "engine/runtime/tests/cell_columns.rs",
+        "engine/tools/resource-build/tests/ecs_document.rs"
+      ],
+      "acceptance": [
+        "A2 在所属测试模块中声明并注册非渲染数值组件，完成编辑、编码、解码、挂载、查询和卸载，核心不添加业务分支。",
+        "G2 从列适配器调用批量接口时，核对必需组件、Hook、变更标志和拥有值的析构次数。",
+        "G1 定长列、变长列、引用列和标记混用。记录批量写入次数、逐项例外、组合准备次数与安装后的结构迁移。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --test cell_columns && cargo test --release --locked -p falx-build --test ecs_document && cargo test --release --locked -p falx-runtime --lib column_batch"
+    },
+    {
+      "id": "T06",
+      "title": "一次性迁移与生成器",
+      "file": "T06-migrate-sources.md",
+      "blockedBy": [
+        "T03"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/ecs_scene.py",
+        "engine/tools/test_ecs_scene.py",
+        "engine/tools/migrate_cell_components.py",
+        "engine/tools/test_migrate_cell_components.py",
+        "engine/tools/after_rain",
+        "engine/tools/ue_office_binding.py",
+        "engine/tools/ue_office_mesh.py",
+        "engine/tools/ue_office_cinematic.py",
+        "engine/tools/ue_office_mobile.py",
+        "engine/tools/test_ue_office_cinematic.py",
+        "engine/tools/test_ue_office_mobile.py"
+      ],
+      "acceptance": [
+        "H1 对无附件、仅光照、仅反射和两者均有的旧文档，迁移后仅出现实际所需的组件。重复迁移无变化，冲突不覆盖源文件。",
+        "E1 生成器重跑保持源 ID、逻辑模型、槽、光照和局部反射平面。输出与 T03 的 falx.transform 约定一致。"
+      ],
+      "verify": "python -B engine/tools/test_migrate_cell_components.py && python -B engine/tools/test_ecs_scene.py && python -B engine/tools/test_ue_office_mobile.py && python -B engine/tools/after_rain/lightmap_test.py"
+    },
+    {
+      "id": "T07",
+      "title": "紧凑变换、世界球与法线",
+      "file": "T07-affine.md",
+      "blockedBy": [
+        "T04"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/foundation/math.rs",
+        "engine/runtime/scene/hierarchy.rs",
+        "engine/runtime/scene/scene.rs",
+        "engine/runtime/scene/streaming",
+        "engine/runtime/scene/mesh_descriptors.rs",
+        "engine/runtime/render",
+        "engine/runtime/tests/city_roam",
+        "engine/editor/service/editor_changes.rs",
+        "engine/editor/viewport.rs",
+        "engine/editor/web",
+        "engine/tools/resource-build/partition/map_tests.rs",
+        "engine/tools/shader-build/assets.rs",
+        "engine/tools/shader-build/tests/dual_state_lightmap.rs"
+      ],
+      "acceptance": [
+        "C1 Pose、WorldTransform、WorldBounds 的内联大小分别为 36、48、16 B，ECS 不再保存逐实体法线矩阵。",
+        "C2 非原点、镜像、非均匀缩放、剪切、放置偏移和固定球都满足几何覆盖与选档约定。",
+        "C3 仅平移不重算法线，首次绘制和线性变化正确更新，奇异矩阵有稳定回退。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib affine && cargo test --release --locked -p falx-runtime --lib lod_cut && cargo test --release --locked -p falx-shader-build --features city-gpu --test dual_state_lightmap -- --ignored --nocapture --test-threads=1"
+    },
+    {
+      "id": "T08",
+      "title": "按最终组合 Cook 与重映射",
+      "file": "T08-cook.md",
+      "blockedBy": [
+        "T04",
+        "T05"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/resource-build/partition/partition.rs",
+        "engine/tools/resource-build/partition/bucketing.rs",
+        "engine/tools/resource-build/partition/collect.rs",
+        "engine/tools/resource-build/partition/column_tests.rs",
+        "engine/tools/resource-build/cook/map.rs",
+        "engine/tools/resource-build/registry.rs",
+        "engine/tools/resource-build/tests/cell_cook.rs",
+        "engine/runtime/fileloader/world_format/columns",
+        "engine/runtime/fileloader/world_format/columns.rs",
+        "engine/runtime/fileloader/world_format/cell_codec.rs"
+      ],
+      "acceptance": [
+        "A1 根据最终列集合成批，混合空节点、数值、灯光和模型时无关批次不付出模型索引开销。",
+        "A3 列重排、跨批父子、嵌套 Level 和多次放置均能按文件局部身份恢复原顺序与引用。",
+        "H2 影响格式的组件、平台、用途和依赖变化能够失效，未变 Cell 字节可以复用。"
+      ],
+      "verify": "cargo test --release --locked -p falx-build --test cell_cook && cargo test --release --locked -p falx-build --lib partition"
+    },
+    {
+      "id": "T09",
+      "title": "拆分光照贴图与平面反射",
+      "file": "T09-attachments.md",
+      "blockedBy": [
+        "T06",
+        "T07",
+        "T08"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/scene",
+        "engine/runtime/application/application.rs",
+        "engine/runtime/fileloader/cooked.rs",
+        "engine/runtime/fileloader/streamer.rs",
+        "engine/runtime/render",
+        "engine/runtime/tests/city_roam",
+        "engine/editor/service",
+        "engine/editor/project",
+        "engine/editor/web",
+        "engine/editor/ui/src/panels/inspector",
+        "engine/editor/ui/src/core",
+        "engine/launchers/editor-win/commands.rs",
+        "engine/tools/cli",
+        "b",
+        "engine/tools/shader-build/tests/dual_state_lightmap.rs",
+        "engine/tools/optics.test.mjs",
+        "engine/tools/post-processing.test.mjs",
+        "examples/small-scene/assets/scenes",
+        "examples/pbr/assets/scenes",
+        "examples/gameplay-ui-demo/assets/scenes",
+        "examples/shader-material-v2-demo/assets/scenes",
+        "examples/world-streaming-demo/assets/scenes"
+      ],
+      "acceptance": [
+        "E1 分别增删、保存、撤销、重开和热替换两种组件。移动回退、双状态光照和反射正确，空附件不分配。",
+        "C3 在平面反射和光照贴图同时启用的场景，复核纯平移与线性变化的法线重算次数和视觉结果。",
+        "E2 MeshRenderer 仍为 16 B，普通多档模型的选档参数、状态和球共 44 B。稳定槽、显式覆盖、规则继承、换档重试及 HLOD 连续性通过。",
+        "H1 使用 T06 迁移已跟踪场景，重跑无新增差异，旧内嵌字段退出正常读写。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib && cargo test --release --locked -p falx-editor --lib && npm run editor:typecheck && cargo test --release --locked -p falx-shader-build --features city-gpu --test dual_state_lightmap -- --ignored --nocapture --test-threads=1"
+    },
+    {
+      "id": "T10",
+      "title": "统一流送活动判断",
+      "file": "T10-activity.md",
+      "blockedBy": [
+        "T09"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/application",
+        "engine/runtime/scene/streaming",
+        "engine/runtime/scene/animation.rs",
+        "engine/runtime/scene/scene.rs",
+        "engine/runtime/render/sync.rs",
+        "engine/runtime/render/baked_light_occlusion.rs",
+        "engine/runtime/gameplay",
+        "engine/runtime/tests/streaming_activity.rs"
+      ],
+      "acceptance": [
+        "F1 Level、源域、数据层按任意次序阻止和解除时，消费者读到相同结果。新挂载行在本帧首次消费前更新。",
+        "F1 隐藏、Hard 持有、Soft 延迟、手动加载、固定和取消固定互相独立。无条件实体默认活动，停用不残留请求或输出。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --test streaming_activity && cargo test --release --locked -p falx-runtime --lib streaming"
+    },
+    {
+      "id": "T11",
+      "title": "实际组件列与共享资源表",
+      "file": "T11-component-columns.md",
+      "blockedBy": [
+        "T09"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/scene/components",
+        "engine/runtime/fileloader/ecs_asset.rs",
+        "engine/runtime/fileloader/cooked.rs",
+        "engine/runtime/fileloader/world_format",
+        "engine/runtime/fileloader/world_format.rs",
+        "engine/runtime/scene/mesh_descriptors.rs",
+        "engine/tools/resource-build/cook/map.rs",
+        "engine/tools/resource-build/partition",
+        "engine/tools/resource-build/tests/cell_cook.rs",
+        "engine/runtime/tests/cell_columns.rs",
+        "engine/runtime/tests/cell_batches.rs"
+      ],
+      "acceptance": [
+        "A1 192 个单档灯杆、48 个光源、16 个逻辑实体生成三批。灯杆共用一份模型，无多余 LOD 和附件列。",
+        "A2 逻辑组件从注册到最终安装均不依赖 Cell 核心专用分支。A3 跨批引用及显式覆盖正确。",
+        "G1 业务列均有明确安装和所有权策略，模型、规则和材质按共享表解析。E2 单档跳过选档，继承者与显式覆盖可区分。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --test cell_batches && cargo test --release --locked -p falx-runtime --test cell_columns && cargo test --release --locked -p falx-build --test cell_cook"
+    },
+    {
+      "id": "T12",
+      "title": "整 Cell 提交、卸载与失败回滚",
+      "file": "T12-cell-commit.md",
+      "blockedBy": [
+        "T10",
+        "T11"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/scene/scene.rs",
+        "engine/runtime/scene/assets.rs",
+        "engine/runtime/scene/streaming",
+        "engine/runtime/application",
+        "engine/runtime/fileloader/mount.rs",
+        "engine/runtime/fileloader/cooked.rs",
+        "engine/runtime/tests/cell_commit.rs",
+        "engine/runtime/tests/cell_batches.rs"
+      ],
+      "acceptance": [
+        "G1 正常挂载使用类型化批次，固定列成段安装，常规路径不生成逐行 Record、Value 或 PreparedRecord。",
+        "G3 取消、乱序、重复、错误版本和提交中途失败均不污染旧版本，引用和进度可恢复，允许重试。",
+        "G4 预算按完整 Cell 执行，单个超预算文件有慢帧记录。A3、D2 跨批、双放置及游离子树保持唯一。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --test cell_commit && cargo test --release --locked -p falx-runtime --test cell_batches && cargo test --release --locked -p falx-runtime --lib streaming"
+    },
+    {
+      "id": "T13",
+      "title": "缓存、独立 Play 与发布交付",
+      "file": "T13-delivery.md",
+      "blockedBy": [
+        "T11"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/cli/project_server",
+        "engine/tools/cli/project_server.rs",
+        "engine/tools/resource-build/cook.rs",
+        "engine/tools/resource-build/pak.rs",
+        "engine/tools/resource-build/store.rs",
+        "engine/tools/resource-build/tests/map_delivery.rs",
+        "engine/editor/service/map_session.rs",
+        "engine/editor/service/streaming_commands.rs",
+        "engine/editor/project",
+        "engine/runtime/fileloader/release.rs",
+        "engine/runtime/fileloader/streamer.rs",
+        "engine/tools/web-compression.test.mjs",
+        "engine/tools/cli.test.mjs"
+      ],
+      "acceptance": [
+        "H2 服务区分平台、用途、版本和组件依赖。冷建、热复用、局部失效、旧版本拒绝及无源错误均可复现。",
+        "B1 Edit 保存期间新增的修改不丢失，未保存快照在 Play 和切图中可用，停止后编辑数据不变。",
+        "H2 外部 no-store、预压缩、散列校验、失败重试及按需获取 Level 行为保留。"
+      ],
+      "verify": "cargo test --release --locked -p falx-cli --bin falx-cli map_cache && cargo test --release --locked -p falx-build --test map_delivery && cargo test --release --locked -p falx-editor --lib && node --test engine/tools/web-compression.test.mjs"
+    },
+    {
+      "id": "T14",
+      "title": "统一启用 v8 并移除旧路径",
+      "file": "T14-switch-v8.md",
+      "blockedBy": [
+        "T12",
+        "T13"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/fileloader",
+        "engine/runtime/scene",
+        "engine/runtime/application",
+        "engine/runtime/gameplay/session.rs",
+        "engine/runtime/tests",
+        "b",
+        "engine/tools/cli/project_server",
+        "engine/tools/cli/project_server.rs",
+        "engine/tools/map-examples.test.mjs",
+        "engine/editor/service",
+        "engine/editor/project",
+        "engine/editor/web",
+        "engine/launchers"
+      ],
+      "acceptance": [
+        "A1、G1 正常发布与 Play 读写路径均为 v8。全实体模型索引、逐行通用重建和 v7 双读分支已删除。",
+        "H2 入口、层级、Cell、工程服务、编辑器、Play、发布包和城市夹具一致识别 v8。旧数据重建或给出明确错误。",
+        "G3、G4 失败替换仍可重试，单个超预算 Cell 完整提交。"
+      ],
+      "verify": "cargo test --workspace --release --locked && cargo check --workspace --all-targets --release --locked && node --test engine/tools/map-examples.test.mjs"
+    },
+    {
+      "id": "T15",
+      "title": "八工程与跨平台工作流验收",
+      "file": "T15-projects.md",
+      "blockedBy": [
+        "T14"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/map-examples.test.mjs",
+        "engine/tools/browser.test.mjs",
+        "engine/tools/native-editor.test.mjs",
+        "engine/tools/android.test.mjs",
+        "engine/tools/web-compression.test.mjs",
+        "engine/tools/host.test.mjs",
+        "engine/tools/pc-vulkan.test.mjs",
+        "engine/tools/projection.test.mjs",
+        "engine/editor/ui/src/core/worldHierarchy.test.mjs",
+        "examples/after-the-rain/gameplay",
+        "examples/college-office/gameplay",
+        "examples/gameplay-ui-demo/gameplay"
+      ],
+      "acceptance": [
+        "H1 八工程逐一给出迁移、重生成、身份和字段对照结果。未纳入 Git 的内容始终留在隔离副本中。",
+        "H2 Edit、Play、Release、Web、Windows、Android 产物给出构建与实际读取证据，未执行的平台明确列出。",
+        "B1、D2、E1、E2、F1 检查编辑保存、撤销、远处聚焦、分层切换、附件、选档和资源释放。"
+      ],
+      "verify": "npm run editor:typecheck && cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-editor && cargo check --release --locked --target aarch64-linux-android -p falx-android && node --test engine/tools/map-examples.test.mjs && npm run test:browser && npm run test:android"
+    },
+    {
+      "id": "T16",
+      "title": "百万城市真实文件与性能对照",
+      "file": "T16-city.md",
+      "blockedBy": [
+        "T15"
+      ],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/tests/city_roam.rs",
+        "engine/runtime/tests/city_roam",
+        "engine/tools/resource-build/tests/city_cook.rs",
+        "engine/tools/shader-build/tests/city_gpu.rs",
+        "engine/tools/cell-layout-benchmark.ps1"
+      ],
+      "acceptance": [
+        "H3 2,048 m 城区、64 个 Level、4,096 个街区、1,048,576 个静态实例、524,288 个随 Cell 活动的动态实例、四档 LOD、两层 HLOD。真实文件逐帧检查覆盖、切档、活动和释放。",
+        "H4 主线 183aaf8 与候选多轮交替，分开普通计时、堆、插桩和 GPU。报告各阶段成本、内存、帧中位数、P95、P99、最大值与退化。"
+      ],
+      "verify": "cargo test --release --locked -p falx-build --test city_cook -- --ignored --exact city_cook --nocapture --test-threads=1 && cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_files --nocapture --test-threads=1 && cargo test --release --locked -p falx-build --test city_cook -- --ignored --exact city_verify --nocapture --test-threads=1 && cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_heap --nocapture --test-threads=1 && cargo test --release --locked -p falx-shader-build --features city-gpu --test city_gpu -- --ignored --exact city_hlod_files_gpu --nocapture --test-threads=1"
+    }
+  ]
+}
