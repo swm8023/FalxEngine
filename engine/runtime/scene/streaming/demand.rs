@@ -532,7 +532,9 @@ pub(crate) fn systems() -> crate::ecs::schedule::ScheduleConfigs<crate::ecs::sys
 }
 
 #[cfg(test)]
-pub(crate) fn test_reconcile(
+pub(crate) use reconcile_standalone as test_reconcile;
+
+pub(crate) fn reconcile_standalone(
     world: &mut World,
     store: &AssetStore,
     mgr: &mut AssetLifecycleManager,
@@ -540,13 +542,25 @@ pub(crate) fn test_reconcile(
     let ecs = &mut world.ecs;
     init(ecs);
     super::StreamingActivitySystem(ecs);
+    let previous_store = ecs.remove_resource::<AssetStore>();
+    let previous_life = ecs.remove_resource::<AssetLifecycleManager>();
     ecs.insert_resource(store.clone());
     ecs.insert_resource(std::mem::take(mgr));
-    let mut schedule = crate::ecs::Schedule::default();
-    schedule.add_systems(systems());
+    let mut schedule = super::Scratch::<crate::ecs::Schedule>::take(ecs).unwrap_or_else(|| {
+        let mut schedule = Box::new(crate::ecs::Schedule::default());
+        schedule.add_systems(systems());
+        schedule
+    });
     schedule.run(ecs);
+    super::Scratch::put(ecs, schedule);
     *mgr = ecs.remove_resource().unwrap();
     ecs.remove_resource::<AssetStore>();
+    if let Some(store) = previous_store {
+        ecs.insert_resource(store);
+    }
+    if let Some(life) = previous_life {
+        ecs.insert_resource(life);
+    }
 }
 
 /// Create human-readable ownership paths only for an explicit inspection.

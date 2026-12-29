@@ -1,6 +1,11 @@
 //! File instances live in the ECS World. A Level is one placement in a mounted
 //! file. Its entry can be an ordinary scene or a manifest plus Cells. Asset
 //! reads are shared by UID, but each placement gets its own hierarchy and holds.
+#[path = "column_commit.rs"]
+mod column_commit;
+#[path = "column_delivery.rs"]
+mod column_delivery;
+pub use column_delivery::{ColumnRequest, DeliverColumns};
 #[path = "detached.rs"]
 mod detached;
 use super::cell_box::{CellRuntime, collect_streaming_sources};
@@ -465,22 +470,27 @@ impl World {
         let Some(state) = self.streaming_state() else {
             return;
         };
+        if self.ecs.resource::<MountedFiles>().root_leases.is_some() {
+            return;
+        }
         let cell = state.manifest.persistent_cell;
-        let Some(entry) = store.map_key(cell) else {
+        let entry = if let Some(dir) = self.column_directory(state.manifest.world_uid) {
+            dir.ready(lifecycle);
+            dir.file.uid
+        } else if let Some(entry) = store.map_key(cell) {
+            entry
+        } else {
             return;
         };
-        let mut files = self.ecs.resource_mut::<MountedFiles>();
-        if files.root_leases.is_none() {
-            files.root_leases = Some([
-                lifecycle.acquire_cpu_lease(
-                    entry,
-                    ResourceKind::WorldManifest,
-                    PRIORITY_CRITICAL,
-                    false,
-                ),
-                lifecycle.acquire_cpu_lease(cell, ResourceKind::Cell, PRIORITY_CRITICAL, false),
-            ]);
-        }
+        self.ecs.resource_mut::<MountedFiles>().root_leases = Some([
+            lifecycle.acquire_cpu_lease(
+                entry,
+                ResourceKind::WorldManifest,
+                PRIORITY_CRITICAL,
+                false,
+            ),
+            lifecycle.acquire_cpu_lease(cell, ResourceKind::Cell, PRIORITY_CRITICAL, false),
+        ]);
     }
 
     pub(crate) fn release_file_leases(&mut self, lifecycle: &mut AssetLifecycleManager) {
@@ -774,16 +784,24 @@ impl World {
         cell: &CellFile,
         store: &AssetStore,
         target: TargetId,
-    ) -> Result<Vec<Entity>> {
+        bypass_range: bool,
+    ) -> Result<()> {
         let cell = match cell {
-            CellFile::Map(file) => return self.mount_cell_as(id, cell, Some(file), store, target),
+            CellFile::Columns(file) => {
+                return self.mount_column_cell(id, file, store, target, bypass_range);
+            }
+            CellFile::Map(file) => {
+                return self
+                    .mount_cell_as(id, &file.data.cell, Some(file), store, target)
+                    .map(drop);
+            }
             CellFile::Legacy(cell) => cell,
         };
-        let entities = self.mount_cell_as(id, cell, None, store, target)?;
+        self.mount_cell_as(id, cell, None, store, target)?;
         let mut state = self.ecs.resource_mut::<WorldStreamingState>();
         let index = state.cell_index[&id];
         state.cells[index].validated = Arc::downgrade(cell);
-        Ok(entities)
+        Ok(())
     }
 
     fn mount_cell_as(
@@ -947,8 +965,20 @@ impl World {
             manifest.world_uid == p.scene,
             "Level manifest belongs to a different scene",
         )?;
+        self.install_manifest(anchor, p, manifest);
+        Ok(())
+    }
+
+    fn install_manifest(
+        &mut self,
+        anchor: Entity,
+        p: &mut Placement,
+        manifest: &Arc<WorldManifest>,
+    ) {
         for desc in &manifest.cells {
-            p.cells.insert(desc.cell_id, self.take_cell_id());
+            p.cells
+                .entry(desc.cell_id)
+                .or_insert_with(|| self.take_cell_id());
         }
         let (layers, active, start) = {
             let mut state = self.ecs.resource_mut::<WorldStreamingState>();
@@ -970,7 +1000,6 @@ impl World {
         };
         self.add_groups(anchor, p, &manifest.groups, &active, Some(&layers));
         self.create_cell_controls_from(start);
-        Ok(())
     }
 
     fn add_groups(
@@ -987,7 +1016,8 @@ impl World {
         let ids = Arc::make_mut(p.groups.get_or_insert_with(Default::default));
         ids.reserve(groups.len());
         for g in groups {
-            ids.insert(g.group_id, self.take_group_id());
+            ids.entry(g.group_id)
+                .or_insert_with(|| self.take_group_id());
         }
         let mut table = self
             .group_residency_mut()
@@ -1317,7 +1347,8 @@ fn mount_placement(
             return Ok(());
         };
         ensure(
-            cell.cell_id.is_persistent(),
+            cell.records()
+                .is_none_or(|(r, _)| r.cell_id.is_persistent()),
             "Level entry must reference Cell 0",
         )?;
         (rev, cell, Some(manifest))
@@ -1352,7 +1383,7 @@ fn mount_placement(
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
         let budget = state.mount_budget;
         if placement.waiting_frames < state.oldest_cell_wait
-            || !budget.admits(state.mount_stats, cell.entities.len())
+            || !budget.admits(state.mount_stats, cell.count())
         {
             placement.waiting_frames = placement.waiting_frames.saturating_add(1);
             state.mount_stats.deferred_cells += 1;
@@ -1363,6 +1394,17 @@ fn mount_placement(
     } else {
         None
     };
+    if let CellFile::Columns(file) = &cell {
+        return world.mount_cached_columns(
+            anchor,
+            placement,
+            file,
+            revision,
+            manifest.unwrap(),
+            store,
+        );
+    }
+    let (cell, decoded) = cell.records().unwrap();
     let root = world.take_cell_id();
     placement.cells.insert(CellId::PERSISTENT, root);
     if let Some(manifest) = manifest {
@@ -1380,11 +1422,8 @@ fn mount_placement(
         root,
         Some(anchor),
         placement.active,
-        &cell,
-        match &cell {
-            CellFile::Map(c) => Some(c),
-            _ => None,
-        },
+        cell,
+        decoded,
         placement.groups.as_deref(),
         store,
         target,
@@ -1562,6 +1601,7 @@ pub(crate) fn commit_levels(
         world.forget_placement(e, Some(lifecycle));
         world.ecs.try_remove_component::<LevelStatus>(e);
     }
+    let replacements = world.commit_column_levels(&work.decisions, store, lifecycle);
     let editing = world.ecs.resource::<MountedFiles>().editing;
     for LevelDecision {
         anchor,
@@ -1591,6 +1631,15 @@ pub(crate) fn commit_levels(
             .unwrap_or_else(|| store.level_entry(scene, editing));
         let files = world.ecs.resource::<MountedFiles>();
         let existing = files.placements.get(&anchor);
+        if let Some(failure) = replacements.get(&anchor) {
+            status.failure.clone_from(failure);
+            status.mounted = existing.is_some_and(|p| p.root.is_some());
+            status.active = existing.is_some_and(|p| p.root.is_some() && p.active);
+            if world.ecs.get::<LevelStatus>(anchor) != Some(&status) {
+                world.ecs.entity_mut(anchor).insert(status);
+            }
+            continue;
+        }
         let changed = existing.is_some_and(|p| {
             p.scene != scene
                 || p.entry.is_some_and(|e| (e.uid, e.kind) != (uid, kind))

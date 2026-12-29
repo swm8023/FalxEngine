@@ -39,12 +39,14 @@ pub struct LevelActivity(pub bool);
 pub struct SourceActivity(pub bool);
 
 pub use cell_box::{
-    CellMembership, CellMountBudget, CellMountStats, CellRuntime, CellStatus, DataLayerMembership,
-    PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, StreamingSource,
-    StreamingStepOutput, WorldStreamingState, begin_streaming_frame, end_streaming_frame,
-    step_cells,
+    CellMembership, CellMountBudget, CellMountStats, CellRuntime, CellStatus, ColumnMountStats,
+    DataLayerMembership, PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL,
+    StreamingSource, StreamingStepOutput, WorldStreamingState, begin_streaming_frame,
+    end_streaming_frame, step_cells,
 };
-pub use level::{ActiveCell, Cell, LevelStatus, ResidenceReceipt, StreamRequest};
+pub use level::{
+    ActiveCell, Cell, ColumnRequest, DeliverColumns, LevelStatus, ResidenceReceipt, StreamRequest,
+};
 pub use lod_cut::{
     EntityAssetLeases, GroupResidencyState, GroupResidencyTable, HlodMember, HlodProxy, Lod,
     LodLeases, LodState, MeshRenderFlags, WorldBounds, step_lod_residency_and_cut,
@@ -52,7 +54,6 @@ pub use lod_cut::{
 pub use partition_math::{cell_coord_for_position, select_bucket_index, tightened_ranges};
 
 use crate::scene::World;
-#[cfg(test)]
 use crate::{residency::AssetLifecycleManager, scene::AssetStore};
 
 /// The exclusive file systems need to borrow their own query state together
@@ -78,21 +79,35 @@ pub(crate) fn step_domains(world: &mut World) {
 pub(crate) use cell_box::{commit_cells, evaluate_cells};
 pub(crate) use level::{commit_levels, evaluate_levels};
 
-/// Standalone streaming step for fixtures without an Application.
-#[cfg(test)]
-pub(crate) fn step_world_streaming(
+/// Standalone counterpart to the application streaming schedule.
+pub fn step_world_streaming(
     world: &mut World,
     store: &AssetStore,
     lifecycle: &mut AssetLifecycleManager,
 ) -> StreamingStepOutput {
+    if world.column_directory(world.root_scene_uid()).is_some() {
+        world.retain_root_files(store, lifecycle);
+    }
+    let previous_store = world.ecs.remove_resource::<AssetStore>();
+    let previous_life = world.ecs.remove_resource::<AssetLifecycleManager>();
+    world.ecs.insert_resource(store.clone());
+    world.ecs.insert_resource(std::mem::take(lifecycle));
     begin_streaming_frame(world);
+    *lifecycle = world.ecs.remove_resource().unwrap();
+    world.ecs.remove_resource::<AssetStore>();
+    if let Some(store) = previous_store {
+        world.ecs.insert_resource(store);
+    }
+    if let Some(life) = previous_life {
+        world.ecs.insert_resource(life);
+    }
     step_domains(world);
     evaluate_levels(world);
     commit_levels(world, store, lifecycle);
     evaluate_cells(world);
     let out = commit_cells(world, store, lifecycle);
     step_lod_residency_and_cut(world, store, lifecycle);
-    demand::test_reconcile(world, store, lifecycle);
+    demand::reconcile_standalone(world, store, lifecycle);
     end_streaming_frame(world);
     out
 }

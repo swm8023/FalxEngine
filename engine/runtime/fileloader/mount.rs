@@ -8,9 +8,10 @@ use crate::foundation::{
     binary::{Reader, Writer, sha256},
     ensure,
 };
+use crate::scene::components::columns::PreparedScene;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub const PAK_V3_VERSION: u32 = 3;
@@ -182,6 +183,79 @@ impl MapFile {
             file: self.clone(),
             data: Arc::new(self.entry.decode_cell(uid, bytes)?),
         })
+    }
+}
+
+/// Opt-in v8 reader. Keep the production MapFile codec on its configured
+/// version until producers and consumers switch together.
+#[derive(Clone)]
+pub struct ColumnMap {
+    pub(crate) file: MapFile,
+    registry: Arc<super::ecs_asset::Registry>,
+}
+
+impl ColumnMap {
+    pub fn decode(uid: AssetUid, bytes: &[u8]) -> Result<Self> {
+        ensure(!uid.is_nil(), "missing map entry UID")?;
+        Ok(Self {
+            file: MapFile {
+                uid,
+                entry: Arc::new(MapEntry::decode_v8(bytes)?),
+                wire_bytes: bytes.len() as u64,
+            },
+            registry: Arc::new(super::world_format::columns::scene_registry()?),
+        })
+    }
+
+    pub fn entry(&self) -> &MapEntry {
+        self.file.entry()
+    }
+
+    /// May run on an IO worker. No World handles or asset requests are created.
+    pub fn prepare_cell(&self, uid: AssetUid, bytes: &[u8]) -> Result<ColumnCell> {
+        let raw = super::cooked::decompress_fcook_if_zstd(bytes)?;
+        let scene = self.entry().prepare_cell_v8(uid, &raw, &self.registry)?;
+        Ok(ColumnCell {
+            map: self.clone(),
+            uid,
+            id: scene.file().cell_id,
+            rows: scene.file().source_ids().count(),
+            data: Arc::new(ColumnData {
+                raw: raw.into_owned().into_boxed_slice(),
+                first: Mutex::new(Some(scene)),
+            }),
+        })
+    }
+}
+
+struct ColumnData {
+    raw: Box<[u8]>,
+    first: Mutex<Option<PreparedScene>>,
+}
+
+/// A validated directory-bound file. The typed columns own their values and
+/// are consumed once. A second placement, undo or retry needs its own values.
+#[derive(Clone)]
+pub struct ColumnCell {
+    pub(crate) map: ColumnMap,
+    pub(crate) uid: AssetUid,
+    pub(crate) id: super::world_format::CellId,
+    pub(crate) rows: usize,
+    data: Arc<ColumnData>,
+}
+
+impl ColumnCell {
+    pub(crate) fn prepare(&self) -> Result<PreparedScene> {
+        if let Some(scene) = self.data.first.lock().unwrap().take() {
+            return Ok(scene);
+        }
+        self.map
+            .entry()
+            .prepare_cell_v8(self.uid, &self.data.raw, &self.map.registry)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.data.raw.len() as u64
     }
 }
 

@@ -315,6 +315,7 @@ pub struct LodRuleTable {
     users: crate::ecs::entity::EntityHashMap<User>,
     holds: HashMap<RuleReceipt, usize>,
     pending: Vec<RuleEdit>,
+    pending_defaults: HashMap<u64, usize>,
     errors: Vec<(usize, &'static str)>,
 }
 
@@ -330,6 +331,7 @@ impl crate::ecs::world::FromWorld for LodRuleTable {
             users: Default::default(),
             holds: HashMap::default(),
             pending: Vec::new(),
+            pending_defaults: HashMap::default(),
             errors: Vec::new(),
         }
     }
@@ -338,7 +340,47 @@ impl crate::ecs::world::FromWorld for LodRuleTable {
 impl LodRuleTable {
     pub fn queue(&mut self, edit: RuleEdit) {
         self.pending.push(edit);
+        self.index_default(self.pending.len() - 1);
     }
+
+    // A Mount establishes the first default. Only an explicit edit can
+    // supersede it. Keep indices so preflight doesn't copy rules or rescan
+    // the queue for every file delivered in the same frame.
+    fn index_default(&mut self, i: usize) {
+        match &self.pending[i] {
+            RuleEdit::Mount { source, .. } => {
+                self.pending_defaults.entry(*source).or_insert(i);
+            }
+            RuleEdit::SetDefault { source, .. } => {
+                self.pending_defaults.insert(*source, i);
+            }
+            _ => {}
+        }
+    }
+
+    fn reindex_defaults(&mut self) {
+        self.pending_defaults.clear();
+        for i in 0..self.pending.len() {
+            self.index_default(i);
+        }
+    }
+
+    fn check_defaults(&self, start: usize) -> bool {
+        self.pending[start..].iter().all(|edit| {
+            let RuleEdit::Mount { source, rule, .. } = edit else {
+                return true;
+            };
+            let expected = match &self.pending[self.pending_defaults[source]] {
+                RuleEdit::SetDefault { rule, .. } => rule,
+                RuleEdit::Mount { rule, .. } => {
+                    self.sources.get(source).map_or(rule, |s| &s.default)
+                }
+                _ => unreachable!(),
+            };
+            rule == expected
+        })
+    }
+
     /// Failed command ordinal and reason from the last safety point.
     pub fn errors(&self) -> &[(usize, &'static str)] {
         &self.errors
@@ -594,6 +636,52 @@ impl LodRuleTable {
     }
 }
 
+/// Keep the new commands private until the complete file (or directory swap)
+/// can be applied. An edited-out row must never leave a rule command behind.
+pub(in crate::scene::streaming) fn publish_staged<'a>(
+    world: &mut crate::ecs::EcsWorld,
+    filtered: bool,
+    scenes: impl IntoIterator<Item = &'a mut crate::scene::components::columns::StagedScene>,
+) -> crate::foundation::Result<()> {
+    let start = world
+        .get_resource::<LodRuleTable>()
+        .map_or(0, |t| t.pending.len());
+    let result = scenes
+        .into_iter()
+        .try_for_each(|scene| scene.publish_rules(world));
+    let Some(table) = world.get_resource::<LodRuleTable>() else {
+        return result;
+    };
+    if table.pending.len() == start {
+        return result;
+    }
+    if filtered {
+        world.resource_scope::<LodRuleTable, _>(|world, mut table| {
+            let mut i = 0;
+            table.pending.retain(|edit| {
+                i += 1;
+                i <= start
+                    || match edit {
+                        RuleEdit::Mount { entity, .. } | RuleEdit::Override { entity, .. } => {
+                            world.get::<Lod>(*entity).is_some()
+                        }
+                        _ => true,
+                    }
+            });
+            table.reindex_defaults();
+        });
+    }
+    let mut table = world.resource_mut::<LodRuleTable>();
+    let result = result.and_then(|_| {
+        crate::foundation::ensure(table.check_defaults(start), "conflicting default LOD rule")
+    });
+    if result.is_err() {
+        table.pending.truncate(start);
+        table.reindex_defaults();
+    }
+    result
+}
+
 /// Chain after mount/unmount and before select_lod. No scan of other models.
 pub fn apply_lod_rules(
     mut table: ResMut<LodRuleTable>,
@@ -620,6 +708,7 @@ pub fn apply_lod_rules(
         }
     }
     table.errors.clear();
+    table.pending_defaults.clear();
     let mut pending = std::mem::take(&mut table.pending);
     for (i, edit) in pending.drain(..).enumerate() {
         if let Err(error) = table.apply(&mut nodes, edit) {

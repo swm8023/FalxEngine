@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub(super) enum Source {
     Scene(SceneAsset),
     Partition(Arc<WorldManifest>, Arc<CellAsset>),
+    Columns(crate::fileloader::mount::ColumnCell),
 }
 
 pub(super) enum Destination {
@@ -29,7 +30,12 @@ impl WorldCommand for Mount {
         let target = TargetId(1);
         let view = ViewId(id.0);
         // Construct first. A broken file must not tear down a working scene.
-        let (mut world, records) = match &source {
+        let (mut world, records): (_, &[_]) = match &source {
+            Source::Columns(root) => (
+                World::from_column_map(id, root.clone(), &app.assets, width, height, target, view)?,
+                // The gameplay reconciliation pass reads Behaviors from ECS.
+                &[],
+            ),
             Source::Scene(scene) => (
                 World::from_scene_asset(id, scene, &app.assets, width, height, target, view)?,
                 &scene.entities,

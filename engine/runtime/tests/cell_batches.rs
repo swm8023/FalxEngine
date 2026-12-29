@@ -294,3 +294,72 @@ fn camera_order_and_main_follow_the_source_tree_after_regrouping() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn placement_inputs_contribute_one_required_activity_column_and_rollback_bad_batches() -> Result<()>
+{
+    use falx_runtime::scene::streaming::{
+        DataLayerMembership, LevelActivity, SourceActivity, StreamingActivity,
+        StreamingActivitySystem, active,
+    };
+    let registry = scene_registry()?;
+    let mut light = row(2);
+    light.put(LightSpec::default());
+    let mut other = row(3);
+    other.put(LightSpec::default());
+    let raw = file(vec![
+        batch(&registry, &[&row(1)], &[[0, 0]])?,
+        batch(&registry, &[&light, &other], &[[1, 0], [1, 1]])?,
+    ])
+    .encode(&registry)?;
+    let store = AssetStore::default();
+    let mut world = EcsWorld::new();
+    let base = world.entity_count();
+    for fault in [Some("length"), Some("duplicate"), None] {
+        let prepared = PreparedScene::decode("activity", &raw, &registry, Purpose::Play, "pc")?;
+        let result = prepared.stage_with(
+            &mut world,
+            ScenePlacement::new(CellId(1), &store),
+            |source, _, batch| {
+                if source[0].0 == 2 {
+                    batch.push(vec![LevelActivity(false); 2]);
+                    batch.push(vec![SourceActivity(true); 2]);
+                    batch.push(vec![DataLayerMembership { layer_ids: vec![1] }; 2]);
+                    match fault {
+                        Some("length") => batch.push(vec![EditorOnly {}]),
+                        Some("duplicate") => batch.push(vec![LevelActivity(true); 2]),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            },
+        );
+        if fault.is_some() {
+            let err = result.err().unwrap().0;
+            assert!(err.contains("batch 1"), "{err}");
+            assert_eq!(world.entity_count(), base);
+            continue;
+        }
+        let mut staged = result?;
+        let id = world.component_id::<StreamingActivity>().unwrap();
+        let required: Vec<_> = staged.columns.stats[1]
+            .columns
+            .iter()
+            .filter(|c| c.component_id == id)
+            .collect();
+        assert_eq!(required.len(), 1);
+        assert_eq!(
+            (required[0].mode, required[0].writes),
+            (ColumnWrite::Required, 2)
+        );
+        StreamingActivitySystem(&mut world);
+        assert!(
+            world
+                .get::<StreamingActivity>(staged.columns.entity(1).unwrap())
+                .is_none()
+        );
+        assert!(!active(&world, staged.columns.entity(2).unwrap()));
+        staged.unload(&mut world)?;
+    }
+    Ok(())
+}

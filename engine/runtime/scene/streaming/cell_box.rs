@@ -144,6 +144,31 @@ impl CellRuntime {
         }
     }
 
+    pub(super) fn set_activation_range(&mut self, explicit: f32, bypass: bool) {
+        // Never clip an explicit range with the auto bucket's preload band.
+        let margin = self
+            .desc
+            .manifest
+            .buckets
+            .iter()
+            .find(|bucket| bucket.max_range == self.desc.bucket_range)
+            .map_or(0., |bucket| bucket.preload_margin);
+        let inferred = if self.desc.is_manual {
+            0.
+        } else {
+            self.desc.load_range - margin
+        };
+        let range = explicit.max(inferred);
+        if range > 0. {
+            self.activation_range = Some(range);
+            self.active &= bypass || self.desc.always_loaded || self.last_distance <= range;
+        }
+    }
+
+    pub(super) fn manifest(&self) -> &Arc<WorldManifest> {
+        &self.desc.manifest
+    }
+
     fn layers(&self) -> &[u16] {
         self.remapped_layers
             .as_deref()
@@ -185,6 +210,29 @@ pub struct CellMountStats {
     pub prepare_us: u64,
     #[serde(default)]
     pub structure_us: u64,
+    #[serde(default)]
+    pub columns: ColumnMountStats,
+}
+
+/// Counts from successful typed reservations in this frame, including the
+/// required constructors that the ECS supplied implicitly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnMountStats {
+    pub batches: usize,
+    pub reserved_rows: usize,
+    pub layouts: usize,
+    pub table_growth: usize,
+    pub bulk_writes: usize,
+    pub owned_writes: usize,
+    pub required_writes: usize,
+    pub sparse_writes: usize,
+    pub markers: usize,
+    pub references: usize,
+    pub models: usize,
+    pub overrides: usize,
+    pub rules: usize,
+    pub rule_users: usize,
+    pub groups: usize,
 }
 
 impl CellMountBudget {
@@ -519,6 +567,24 @@ impl WorldStreamingState {
             },
         );
         self.index.dirty = true;
+    }
+
+    pub(super) fn adopt_resident(
+        &mut self,
+        id: CellId,
+        active: bool,
+        pins: u16,
+        lease: AssetLease,
+    ) {
+        let b = &mut self.cells[self.cell_index[&id]];
+        b.cell_lease = Some(lease);
+        b.active = active;
+        b.manual_pin_count = pins;
+        if pins != 0 {
+            self.manual_pins.insert(id);
+        }
+        b.status = CellStatus::Mounted;
+        self.index.resident.insert(id);
     }
 
     pub(super) fn remove_control(&mut self, id: CellId) -> Option<CellRuntime> {
@@ -1054,11 +1120,15 @@ pub(crate) fn commit_cells(
         }
     }
 
+    world.discard_stale_columns();
     for (index, intent, first) in work.loading.drain(..) {
         let cell = &world.streaming_state().unwrap().cells[index];
         let uid = cell.desc.cell_uid;
         let id = intent.id;
-        if let Some(asset) = world.read_cell(&cell.desc.manifest, uid, store) {
+        if let Some(asset) = world
+            .read_cell(&cell.desc.manifest, uid, store)
+            .or_else(|| world.pending_column_cell(id))
+        {
             work.ready.push(ReadyCell {
                 index,
                 id,
@@ -1092,7 +1162,7 @@ pub(crate) fn commit_cells(
     let mut full = false;
     let mut oldest_wait = 0;
     for ready in work.ready.drain(..) {
-        let count = ready.cell.entities.len();
+        let count = ready.cell.count();
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
         let b = &mut state.cells[ready.index];
         if full || !budget.admits(stats, count) {
@@ -1104,37 +1174,22 @@ pub(crate) fn commit_cells(
         }
         b.waiting_frames = 0;
         let start = Instant::now();
-        // Auto buckets are cooked at effective range + preload margin.
-        // Manual cells may author their own load distance. Never clip an
-        // explicit effective instance range or gate explicit holds.
+        let bypass_range = ready.pinned || work.load_all;
         if let super::cell_install::CellFile::Map(file) = &ready.cell {
-            let margin = b
-                .desc
-                .manifest
-                .buckets
-                .iter()
-                .find(|bucket| bucket.max_range == b.desc.bucket_range)
-                .map_or(0., |bucket| bucket.preload_margin);
-            let inferred = if b.desc.is_manual {
-                0.
-            } else {
-                (b.desc.load_range - margin).max(0.)
-            };
             let range = file
                 .data
                 .instances
                 .iter()
                 .filter_map(|row| row.range)
-                .fold(inferred, f32::max);
-            if range > 0. {
-                b.activation_range = Some(range);
-                b.active &= ready.pinned
-                    || work.load_all
-                    || b.desc.always_loaded
-                    || b.last_distance <= range;
-            }
+                .fold(0., f32::max);
+            b.set_activation_range(range, bypass_range);
         }
-        let result = world.mount_ready_cell(ready.id, &ready.cell, store, target);
+        let result = world.mount_ready_cell(ready.id, &ready.cell, store, target, bypass_range);
+        if result.is_ok()
+            && let super::cell_install::CellFile::Columns(file) = &ready.cell
+        {
+            world.accept_column_cell(ready.id, file, lifecycle);
+        }
         let elapsed_us = start.elapsed().as_micros() as u64;
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
         let b = &mut state.cells[ready.index];
@@ -1156,6 +1211,7 @@ pub(crate) fn commit_cells(
         let mut state = world.ecs.resource_mut::<WorldStreamingState>();
         stats.prepare_us = state.mount_stats.prepare_us;
         stats.structure_us = state.mount_stats.structure_us;
+        stats.columns = state.mount_stats.columns;
         state.mount_stats = stats;
         state.oldest_cell_wait = oldest_wait;
     }

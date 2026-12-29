@@ -159,18 +159,22 @@ impl World {
         uid: AssetUid,
         records: &[crate::fileloader::ecs_asset::Record],
     ) -> Option<HashSet<u32>> {
+        self.skip_ids(owner, uid, records.iter().map(|row| row.id))
+    }
+
+    pub(super) fn skip_ids(
+        &self,
+        owner: Option<Entity>,
+        uid: AssetUid,
+        ids: impl Iterator<Item = u32>,
+    ) -> Option<HashSet<u32>> {
         let edits = &self.ecs.resource::<MountedFiles>().edits;
         if edits.suppressed.is_empty() {
             return None;
         }
         let rows = edits.suppressed.get(&self.edit_scope(owner)?)?;
-        let excluded: HashSet<u32> = records
-            .iter()
-            .filter_map(|row| {
-                rows.get(&row.id)
-                    .is_some_and(|&allowed| allowed != Some(uid))
-                    .then_some(row.id)
-            })
+        let excluded: HashSet<u32> = ids
+            .filter(|id| rows.get(id).is_some_and(|&allowed| allowed != Some(uid)))
             .collect();
         (!excluded.is_empty()).then_some(excluded)
     }
@@ -425,6 +429,28 @@ impl World {
         }
         .ok_or_else(|| crate::foundation::Error("original Cell unavailable".into()))?;
         let ids: HashSet<_> = b.rows.iter().map(|r| r.0).collect();
+        let groups = owner
+            .and_then(|e| self.ecs.resource::<MountedFiles>().placements.get(&e))
+            .and_then(|p| p.groups.clone());
+        if let CellFile::Columns(cell) = &file {
+            let placement = crate::scene::components::columns::ScenePlacement {
+                cell_id: id,
+                owner,
+                groups: groups.as_deref(),
+                target: self
+                    .views
+                    .first()
+                    .map_or(TargetId(1), |v| v.viewport.target),
+                store: &store,
+            };
+            let restored = self.restore_columns(cell, placement, &ids)?;
+            for (source, e) in &mut b.rows {
+                *e = restored[source];
+            }
+            b.deleted = false;
+            return Ok(());
+        }
+        let (file, decoded) = file.records().unwrap();
         let skip = file
             .entities
             .iter()
@@ -435,9 +461,6 @@ impl World {
             file.entities.len() - skip.len() == ids.len(),
             "original rows no longer present",
         )?;
-        let groups = owner
-            .and_then(|e| self.ecs.resource::<MountedFiles>().placements.get(&e))
-            .and_then(|p| p.groups.clone());
         let (rows, _, _) = self.spawn_cell_records(
             FilePlacement {
                 id,
@@ -445,10 +468,7 @@ impl World {
                 local_offset: file.local_offset,
                 models: &file.models,
                 groups: groups.as_deref(),
-                decoded: match &file {
-                    CellFile::Map(c) => Some(c),
-                    _ => None,
-                },
+                decoded,
                 skip: Some(&skip),
             },
             &file.entities,

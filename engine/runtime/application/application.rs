@@ -137,6 +137,11 @@ impl Application {
 
     fn apply_evicted_assets(&mut self, evicted: Vec<(AssetUid, ResourceKind)>) {
         for (uid, kind) in evicted {
+            if matches!(kind, ResourceKind::WorldManifest | ResourceKind::Cell) {
+                for world in self.worlds.values_mut() {
+                    world.evict_column_file(uid, kind);
+                }
+            }
             self.assets.evict_uid(kind, uid);
             self.pending_gpu_evictions.push((uid, kind));
         }
@@ -153,6 +158,22 @@ impl Application {
             width,
             height,
         ))
+    }
+
+    /// Explicit column-directory entry point. Build the complete replacement
+    /// before retiring any views, requests or leases in the previous World.
+    pub fn mount_column_map(
+        &mut self,
+        root: crate::fileloader::mount::ColumnCell,
+        play: Option<PlayConfig>,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let dest = match play {
+            Some(cfg) => Destination::Play(cfg, Some(root.map.entry().manifest.world_uid)),
+            None => Destination::Slot(WorldId(1)),
+        };
+        self.dispatch(Mount(Source::Columns(root), dest, width, height))
     }
 
     /// Edit, isolated Play and package boot all use the same cached pair.
