@@ -1,5 +1,6 @@
 //! Core scene and UI persistent components registered into the `FalxComponent` authoring registry.
 
+use super::columns::StringField;
 use crate::ecs::Component;
 pub use crate::fileloader::cooked::{MaterialOverride, SlotId};
 use crate::fileloader::{
@@ -9,10 +10,7 @@ use crate::fileloader::{
     },
     ecs_asset::FalxComponent,
     uid::AssetUid,
-    world_format::{
-        column_install::{ColumnAdapter, PreparedColumn, source_values},
-        columns::{ColumnSchema, Encoding, pack_variable, variable_rows},
-    },
+    world_format::column_install::ColumnAdapter,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -39,30 +37,19 @@ pub struct Binding {
 }
 
 #[derive(FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(component = crate::scene::Name, key = "falx.name", column_with = NAME_COLUMN)]
+#[falx(component = crate::scene::Name, key = "falx.name", column_with = DisplayName::UTF8_COLUMN)]
 pub struct DisplayName {
     pub value: String,
 }
 
-fn name_text(row: &[u8]) -> crate::foundation::Result<&str> {
-    std::str::from_utf8(row).map_err(|_| crate::foundation::Error("invalid UTF-8 name".into()))
+impl StringField for DisplayName {
+    fn text(&self) -> &str {
+        &self.value
+    }
+    fn from_text(value: String) -> Self::Component {
+        crate::scene::Name(value)
+    }
 }
-
-const NAME_COLUMN: ColumnAdapter = ColumnAdapter {
-    schema: ColumnSchema::new(Encoding::Variable(|row, _| name_text(row).map(|_| ()))),
-    encode: |rows| {
-        let names = source_values::<DisplayName>(rows)?;
-        let text: Vec<_> = names.iter().map(|name| name.value.as_bytes()).collect();
-        pack_variable(&text)
-    },
-    prepare: |column, count| {
-        let mut names = Vec::with_capacity(count);
-        for row in variable_rows(&column.data, count)? {
-            names.push(crate::scene::Name(name_text(row)?.to_owned()));
-        }
-        Ok(PreparedColumn::values(names))
-    },
-};
 
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(key = "falx.hierarchy")]

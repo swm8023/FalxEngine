@@ -1,20 +1,21 @@
 //! Scene registrations shared by the v8 writer and the independent reader.
 //!
-//! Name, Pose, visibility, lights, camera, markers, load mode, occluders,
-//! reflection and plain UI fields use their declared adapters. CellBox,
-//! DataLayers, layout and widget own variable data. The file-local columns
+//! Name, SocketBinding, SkinPart, Pose, visibility, lights, camera, markers,
+//! load mode, occluders, reflection and plain UI fields use their declared
+//! adapters. CellBox, DataLayers, layout and widget own variable data. The file-local columns
 //! below additionally need dependencies, shared tables or placement state.
 //! Only Edit keeps source Hierarchy and authored LOD (also used by Levels).
 
 use super::*;
 use crate::{
+    animation::CharacterAnimator,
     fileloader::{
         cooked::{LightKind, UiBorderDef, UiHitTestMode, UiOutlineDef},
         ecs_asset::ComponentFields,
         uid::{AssetUid, ResourceKind},
         world_format::{
             cell_codec::{Purpose, ResolvedInput},
-            column_install::{ColumnAdapter, PreparedColumn},
+            column_install::{ColumnAdapter, PreparedColumn, source_values},
             columns::{
                 ColumnSchema, Dependency, Encoding, FixedRow, pack_fixed, pack_variable,
                 variable_rows,
@@ -70,6 +71,7 @@ pub fn register_file_columns(r: &mut impl FileRegistry) -> Result<()> {
     r.output::<Lightmap>()?;
     r.output::<Environment>()?;
     r.output::<TransformAnimator>()?;
+    r.output::<CharacterAnimator>()?;
     r.output::<Level>()?;
     r.output::<UiDocument>()?;
     r.output::<Behaviors>()?;
@@ -103,6 +105,33 @@ fn variable(
 ) -> Result<Vec<u8>> {
     let values = rows.iter().map(|r| write(r)).collect::<Result<Vec<_>>>()?;
     pack_variable(&values.iter().map(Vec::as_slice).collect::<Vec<_>>())
+}
+
+/// A single string per row. Offsets delimit the UTF-8 bytes, and each
+/// installed component owns its string independently of the source file.
+pub(crate) trait StringField: ComponentFields {
+    fn text(&self) -> &str;
+    fn from_text(value: String) -> Self::Component;
+
+    const UTF8_COLUMN: ColumnAdapter = ColumnAdapter {
+        schema: ColumnSchema::new(Encoding::Variable(|row, _| utf8(row).map(drop))),
+        encode: |rows| {
+            let values = source_values::<Self>(rows)?;
+            let text: Vec<_> = values.iter().map(|v| v.text().as_bytes()).collect();
+            pack_variable(&text)
+        },
+        prepare: |column, count| {
+            let mut values = Vec::with_capacity(count);
+            for row in variable_rows(&column.data, count)? {
+                values.push(Self::from_text(utf8(row)?.to_owned()));
+            }
+            Ok(PreparedColumn::values(values))
+        },
+    };
+}
+
+fn utf8(row: &[u8]) -> Result<&str> {
+    std::str::from_utf8(row).map_err(|_| Error("invalid UTF-8".into()))
 }
 
 pub(super) trait OwnedRow: ComponentFields<Component = Self> + FalxComponent {

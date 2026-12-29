@@ -14,6 +14,7 @@ use crate::{
     render::skinning::SkinPose,
     scene::{
         AssetStore, Name, Parent, Pose, Visibility,
+        components::columns::StringField,
         streaming::{Activity, lod_cut::MeshBinding},
     },
 };
@@ -67,6 +68,7 @@ impl CharacterAnimator {
 #[derive(Component, FalxComponent, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[falx(
     key = "falx.skin_part",
+    column,
     addable,
     label = "蒙皮部件",
     category = "动画",
@@ -82,6 +84,7 @@ pub struct SkinPart {
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(
     key = "falx.socket_binding",
+    column_with = Self::UTF8_COLUMN,
     addable,
     label = "挂点跟随",
     category = "动画",
@@ -91,6 +94,15 @@ pub struct SkinPart {
 pub struct SocketBinding {
     #[falx(label = "父角色挂点", order = 10)]
     pub socket: String,
+}
+
+impl StringField for SocketBinding {
+    fn text(&self) -> &str {
+        &self.socket
+    }
+    fn from_text(socket: String) -> Self {
+        Self { socket }
+    }
 }
 
 #[derive(Resource)]

@@ -985,3 +985,283 @@ fn invalid_graph_references_never_publish_a_program() {
         assert!(err.contains(GRAPH), "{err}");
     }
 }
+
+mod character_columns {
+    use super::*;
+    use falx_build::{
+        partition::{BuiltMap, ColumnCook},
+        project::SceneToml,
+        registry::AssetRegistry,
+    };
+    use falx_runtime::{
+        animation::{CharacterAnimator, RuntimeAnimator, SkinPart, SocketBinding},
+        ecs::{ColumnWrite, EcsWorld},
+        fileloader::{
+            ecs_asset::{Document, FalxComponent, Record},
+            world_format::{
+                cell_codec::Purpose,
+                columns::{scene_registry, variable_rows},
+            },
+        },
+        foundation::Result,
+        scene::{
+            AssetStore, Name, Pose,
+            components::{AnimatorSpec, Hierarchy, TransformAnimator, columns::ScenePlacement},
+            hierarchy,
+        },
+    };
+
+    fn source(graph: AssetUid) -> SceneToml {
+        let mut doc = SceneToml::new(
+            AssetUid::deterministic("test", "cast"),
+            "Cast".into(),
+            vec![],
+        );
+        doc.next_id = 7;
+        for (id, parent, order) in [
+            (1, None, 0),
+            (2, None, 1),
+            (3, Some(1), 3),
+            (4, Some(1), 2),
+            (5, Some(1), 7),
+            (6, None, 2),
+        ] {
+            let mut row = Record::new(id);
+            row.put(Name(format!("item{id}")));
+            row.put(Hierarchy { parent, order });
+            row.put(Pose::default());
+            match id {
+                1 => row.put(CharacterAnimator {
+                    graph,
+                    root_motion: true,
+                    stride: 513,
+                    critical: false,
+                }),
+                2 => row.put(CharacterAnimator {
+                    critical: true,
+                    ..CharacterAnimator::new(graph)
+                }),
+                3 => row.put(SkinPart { skin: 7 }),
+                4 | 5 => row.put(SocketBinding {
+                    socket: if id == 4 { "右手" } else { "hat" }.into(),
+                }),
+                _ => {}
+            }
+            doc.entities.push(row);
+        }
+        doc
+    }
+
+    fn cook(doc: &Document, assets: &AssetRegistry, purpose: Purpose) -> Result<BuiltMap> {
+        ColumnCook::new()?.build_map_incremental(
+            doc,
+            assets,
+            WEB,
+            purpose,
+            &BTreeMap::new(),
+            |_| panic!("a graph reference must not open geometry during Cell Cook"),
+        )
+    }
+
+    #[test]
+    fn actor_parts_and_sockets_roundtrip_all_cell_purposes() -> Result<()> {
+        let (mut files, graph, _, _) = graph_fixture();
+        let (assets, _) = scan_workspace(&mut files)?;
+        let doc = SceneToml::parse("cast.scene.toml", &source(graph).to_toml_bytes()?)?;
+        let reader = scene_registry()?;
+        let store = AssetStore::default();
+        let mut world = EcsWorld::new();
+        let baseline = world.entity_count();
+        for purpose in [Purpose::Edit, Purpose::Play, Purpose::Release] {
+            let map = cook(&doc, &assets, purpose)?;
+            let root = map.entry.manifest.persistent_cell;
+            let raw = &map.cells[&root];
+            let cell = map.entry.decode_cell_v8(root, raw, &reader)?;
+            assert_eq!(map.dependencies, [graph].into());
+            assert_eq!(map.reuse[&root].resources, [graph]);
+            assert_eq!(cell.dependencies.len(), 1);
+            let dep = cell.dependencies[0];
+            assert_eq!((dep.uid, dep.kind), (graph, ResourceKind::AnimationGraph));
+            assert_eq!(cell.batches.len(), 4);
+            let batch = |id| cell.batches.iter().find(|b| b.ids.contains(&id)).unwrap();
+            let data = |id, key| {
+                &batch(id)
+                    .columns
+                    .iter()
+                    .find(|c| c.key == key)
+                    .unwrap()
+                    .data[..]
+            };
+            assert_eq!(data(1, CharacterAnimator::KEY).len(), 2 * 10);
+            assert_eq!(data(3, SkinPart::KEY), 7_u32.to_le_bytes());
+            let sockets = variable_rows(data(4, SocketBinding::KEY), 2)?.collect::<Vec<_>>();
+            assert_eq!(sockets, ["右手".as_bytes(), b"hat"]);
+            assert_eq!(batch(6).columns.len(), 4);
+            let mut placed = map
+                .entry
+                .prepare_cell_v8(root, raw, &reader)?
+                .stage(&mut world, ScenePlacement::new(cell.cell_id, &store))?;
+            for (component, mode, writes) in [
+                (
+                    world.component_id::<CharacterAnimator>(),
+                    ColumnWrite::Bulk,
+                    1,
+                ),
+                (world.component_id::<SkinPart>(), ColumnWrite::Bulk, 1),
+                (world.component_id::<SocketBinding>(), ColumnWrite::Owned, 2),
+            ] {
+                let stats = placed
+                    .columns
+                    .stats
+                    .iter()
+                    .flat_map(|b| &b.columns)
+                    .find(|c| Some(c.component_id) == component)
+                    .unwrap();
+                assert_eq!((stats.mode, stats.writes), (mode, writes));
+            }
+            let entity = |id| placed.columns.entity(id).unwrap();
+            assert_eq!(
+                hierarchy::children(&world, entity(1)),
+                &[entity(4), entity(3), entity(5)]
+            );
+            for row in &doc.entities {
+                let e = entity(row.id);
+                assert_eq!(
+                    world.get::<CharacterAnimator>(e),
+                    row.read::<CharacterAnimator>()?.as_ref()
+                );
+                assert_eq!(
+                    world.get::<SocketBinding>(e),
+                    row.read::<SocketBinding>()?.as_ref()
+                );
+                assert_eq!(world.get::<SkinPart>(e), row.read::<SkinPart>()?.as_ref());
+                assert_eq!(
+                    hierarchy::parent(&world, e),
+                    row.require::<Hierarchy>()?.parent.map(entity)
+                );
+                assert!(world.get::<RuntimeAnimator>(e).is_none());
+                assert!(world.get::<TransformAnimator>(e).is_none());
+                if purpose == Purpose::Edit {
+                    assert_eq!(Record::capture(&world, e)?, *row);
+                }
+            }
+            placed.unload(&mut world)?;
+            assert_eq!(world.entity_count(), baseline);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_character_columns_are_rejected_before_placement() -> Result<()> {
+        use falx_runtime::{
+            fileloader::world_format::columns::Column, foundation::binary::sha256,
+            scene::components::columns::PreparedScene,
+        };
+        let (mut files, graph, _, clip) = graph_fixture();
+        let (assets, _) = scan_workspace(&mut files)?;
+        let mut doc = source(graph);
+        doc.entities[5].put(AnimatorSpec {
+            clip,
+            speed: 1.,
+            playing: true,
+            looping: false,
+        });
+        let map = cook(&doc, &assets, Purpose::Play)?;
+        let root = map.entry.manifest.persistent_cell;
+        let raw = &map.cells[&root];
+        let reader = scene_registry()?;
+        let mut cell = map.entry.decode_cell_v8(root, raw, &reader)?;
+        let store = AssetStore::default();
+        let mut world = EcsWorld::new();
+        let base = world.entity_count();
+        let mut reject = |bytes: &[u8], expected: &str| {
+            let error = PreparedScene::decode("cast", bytes, &reader, Purpose::Play, "web")
+                .and_then(|p| p.stage(&mut world, ScenePlacement::new(cell.cell_id, &store)))
+                .err()
+                .expect("invalid animation columns were installed");
+            assert!(error.0.contains(expected), "{error}");
+            assert_eq!(world.entity_count(), base);
+        };
+        let column = |key| {
+            cell.batches
+                .iter()
+                .flat_map(|b| &b.columns)
+                .find(|c| c.key == key)
+                .unwrap()
+        };
+        let clip_index = cell
+            .dependencies
+            .iter()
+            .position(|dep| dep.uid == clip)
+            .unwrap() as u32;
+        let actor = &column(CharacterAnimator::KEY).data;
+        let start = raw
+            .windows(actor.len())
+            .position(|b| b == actor.as_ref())
+            .unwrap();
+        let socket = raw
+            .windows("右手".len())
+            .position(|b| b == "右手".as_bytes())
+            .unwrap();
+        // Reframe malformed rows so the column validators see them.
+        for (offset, value, expected) in [
+            (start, u32::MAX.to_le_bytes().to_vec(), "missing dependency"),
+            (
+                start,
+                clip_index.to_le_bytes().to_vec(),
+                "expected AnimationGraph",
+            ),
+            (start + 4, vec![2], "invalid boolean"),
+            (start + 5, vec![0; 4], "stride"),
+            (start + 9, vec![2], "invalid boolean"),
+            (socket, vec![0xff], "UTF-8"),
+        ] {
+            let mut bad = raw.clone();
+            bad[offset..offset + value.len()].copy_from_slice(&value);
+            let hash = sha256(&bad[48..]);
+            bad[16..48].copy_from_slice(&hash);
+            reject(&bad, expected);
+        }
+        // Both columns are valid on their own but cannot drive the same Pose.
+        let transform = column(TransformAnimator::KEY).data.repeat(2);
+        cell.batches
+            .iter_mut()
+            .find(|b| b.ids.contains(&1))
+            .unwrap()
+            .columns
+            .push(Column::new(TransformAnimator::KEY, transform));
+        reject(&cell.encode(&reader)?, "single animator");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_character_sources_cannot_produce_a_cell() -> Result<()> {
+        let (mut files, graph, _, clip) = graph_fixture();
+        let (assets, _) = scan_workspace(&mut files)?;
+        let absent = AssetUid::deterministic("test", "absent");
+        for (id, stride, transform, expected) in [
+            (AssetUid::NIL, 1, false, "valid character graph"),
+            (absent, 1, false, "missing dependency"),
+            (clip, 1, false, "expected AnimationGraph"),
+            (graph, 0, false, "positive stride"),
+            (graph, 1, true, "single animator"),
+        ] {
+            let mut doc = source(id);
+            doc.entities[0].put(CharacterAnimator {
+                stride,
+                ..CharacterAnimator::new(id)
+            });
+            if transform {
+                doc.entities[0].put(AnimatorSpec {
+                    clip,
+                    speed: 1.,
+                    playing: true,
+                    looping: true,
+                });
+            }
+            let err = cook(&doc, &assets, Purpose::Play).err().unwrap();
+            assert!(err.0.contains(expected), "{err}");
+        }
+        Ok(())
+    }
+}

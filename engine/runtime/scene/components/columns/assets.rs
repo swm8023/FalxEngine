@@ -110,6 +110,32 @@ impl AssetRow for Level {
     }
 }
 
+impl AssetRow for CharacterAnimator {
+    const WIDTH: Option<usize> = Some(10);
+
+    fn write(&self, out: &mut Writer, file: &impl FileWriter) -> Result<()> {
+        out.u32(file.dependency(self.graph)?);
+        out.bool(self.root_motion);
+        out.u32(self.stride);
+        out.bool(self.critical);
+        Ok(())
+    }
+
+    fn read(input: &mut Reader<'_>, deps: &[Dependency]) -> Result<Self> {
+        let actor = Self {
+            graph: asset(deps, input.u32()?, ResourceKind::AnimationGraph)?,
+            root_motion: input.bool()?,
+            stride: input.u32()?,
+            critical: input.bool()?,
+        };
+        ensure(
+            actor.stride > 0,
+            "character animation requires positive stride",
+        )?;
+        Ok(actor)
+    }
+}
+
 impl AssetRow for TransformAnimator {
     const WIDTH: Option<usize> = Some(10);
     fn write(&self, out: &mut Writer, file: &impl FileWriter) -> Result<()> {

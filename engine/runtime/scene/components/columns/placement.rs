@@ -228,6 +228,15 @@ impl SceneBatch {
             )+ };
         }
         install!(Lightmap, Level, UiDocument, Image, Text);
+        let animators = asset_values::<TransformAnimator>(batch, deps)?;
+        let characters = asset_values::<CharacterAnimator>(batch, deps)?;
+        if !characters.is_empty() {
+            ensure(
+                animators.is_empty(),
+                "only a single animator may drive a Pose",
+            )?;
+            extra.push(characters);
+        }
         Ok(Self {
             poses,
             hierarchy,
@@ -238,7 +247,7 @@ impl SceneBatch {
             level,
             extra,
             environment: asset_values(batch, deps)?,
-            animators: asset_values(batch, deps)?,
+            animators,
             behaviors: asset_values(batch, deps)?,
         })
     }
