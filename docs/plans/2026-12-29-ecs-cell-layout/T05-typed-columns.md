@@ -17,6 +17,8 @@
 - `engine/runtime/fileloader/world_format/columns.rs`
 - `engine/runtime/fileloader/world_format.rs`
 - `engine/runtime/fileloader/world_format/column_install.rs`
+- `engine/runtime/scene/components/core.rs`
+- `engine/macros/component/lib.rs`
 - `engine/runtime/tests/cell_columns.rs`
 - `engine/tools/resource-build/tests/ecs_document.rs`
 

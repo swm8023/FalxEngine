@@ -14,7 +14,9 @@
 
 - `engine/runtime/scene/hierarchy.rs`
 - `engine/runtime/scene/scene.rs`
-- `engine/runtime/scene/components`
+- `engine/runtime/scene/components/components.rs`
+- `engine/runtime/scene/components/persistence.rs`
+- `engine/runtime/scene/components/streaming.rs`
 - `engine/runtime/scene/streaming/level.rs`
 - `engine/runtime/scene/streaming/detached.rs`
 - `engine/runtime/scene/streaming/edit_residency.rs`
