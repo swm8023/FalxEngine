@@ -85,13 +85,13 @@ def prepare(source, output):
     document = tomllib.loads(text)
     if (document.get("format"), document.get("kind"), document.get("version")) != ("falx.ecs", "scene", 2):
         raise ValueError("Expected a falx.ecs v2 scene")
-    if not any("lightmap" in row["components"].get("falx.mesh_renderer", {}) for row in document["entities"]):
+    if not any({"falx.mesh_renderer", "falx.lightmap"} <= row["components"].keys() for row in document["entities"]):
         raise ValueError("This mobile material requires the lightmapped College Office scene")
     for row in document["entities"]:
         components = row["components"]
+        components.pop("falx.planar_reflection", None)
         renderer = components.get("falx.mesh_renderer")
         if renderer:
-            renderer.pop("reflection_plane", None)
             if not (source / f"assets/meshes/{renderer['mesh']}.mesh.toml").is_file():
                 raise ValueError(f"Missing model definition for {renderer['mesh']}")
         light = components.get("falx.light")

@@ -107,7 +107,7 @@ def invalidate(fingerprint, *, dual_state=None):
 
 
 def load_lightmaps(meshes, *, folder=OUTPUT, models=MODELS, fingerprint=None, dual_state=None):
-    """Return name -> falx.mesh_renderer.lightmap. Never reuse stale UV1."""
+    """Return name -> falx.lightmap payload. Never reuse stale UV1."""
     from common_bake import fingerprint as current_fingerprint
     from lightmap_atlas import PAGES
     manifest = read_index(folder / INDEX)

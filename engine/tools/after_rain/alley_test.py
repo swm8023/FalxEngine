@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -18,6 +19,8 @@ import common_bake
 import source_cache
 from alley_ground import LEVEL, puddle_mesh
 from common import WORK, cache_output, cache_valid, meta, uid, write
+from lightmap import IDENTITY
+from ue_office_mesh import write_mesh
 
 
 class AlleyBuild(unittest.TestCase):
@@ -335,6 +338,49 @@ class AlleyBuild(unittest.TestCase):
         bindings.pop("wall")
         with self.assertRaisesRegex(ValueError, "Missing or unexpected workshop receivers"):
             alley_check.check_receivers(bindings, pages, dual)
+
+    def test_rebuild_scene_with_dual_chart_and_near_pool_only_reflection(self):
+        scene = alley_check.ASSETS / "scenes/main.scene.toml"
+        write(self.root / "project.toml", f'entry_scene = "{uid("main")}"\n')
+        alley_check.MODELS.mkdir(parents=True)
+
+        def model(name):
+            path = alley_check.MODELS / (name + ".glb")
+            uv = [[0., 0.], [0., 1.], [1., 0.]]
+            write_mesh(path, [([[0., 0., 0.], [0., 0., 1.], [1., 0., 0.]], [[0., 1., 0.]] * 3,
+                               uv, [[0, 1, 2]], uv)])
+            return meta(path, "mesh/" + name, "model", scale=1.)
+
+        street = model("street")
+        pools = [("puddles", .2, model("puddles")), ("puddles_far_0", .3, model("puddles_far_0"))]
+        materials = {k: uid("material/" + k) for k in ("road", "water")}
+        for key, asset in materials.items():
+            write(self.materials / f"{key}.material.toml", f'uid = "{asset}"\n')
+        texture = self.texture("chart", "lightmap/street")
+        maps = dict(street=dict(texture=texture, uv_transform=[.5, 1., .25, 0.], scale=3.1,
+                                dual_state=True, baked_model=IDENTITY))
+        data = dict(camera=dict(eye=[0., 1., 2.]), shop=False, lights=[],
+                    meshes=[dict(mesh=street, name="street", dynamic=None, materials=["road"])])
+        args = SimpleNamespace(ripples="still", alley_only=True)
+        with (patch.multiple(assemble, WORK=self.root, PROJECT=self.root, SCENE=scene),
+              patch.object(assemble, "water", return_value=pools),
+              patch.object(assemble.wet, "generate", return_value=materials["water"]),
+              patch.object(assemble, "load_lightmaps", return_value=maps)):
+            assemble.build_scene(data, materials, None, args, "bake", True)
+            first = scene.read_bytes()
+            assemble.build_scene(data, materials, None, args, "bake", True)
+            self.assertEqual(scene.read_bytes(), first)
+        rows = {row["id"]: row["components"] for row in alley_check.load(scene)["entities"]}
+        self.assertEqual(rows[5]["falx.lightmap"], dict(version=1, **maps["street"]))
+        self.assertEqual(rows[5]["falx.mesh_renderer"], dict(version=1, mesh=street, cast_shadow=True,
+                         receive_shadow=True, material_overrides=[dict(slot="main", material=materials["road"])]))
+        self.assertEqual(rows[6]["falx.transform"]["translation"], [0., .2, 0.])
+        self.assertEqual(rows[6]["falx.planar_reflection"], dict(version=1, plane=[0., 1., 0., 0.]))
+        self.assertNotIn("falx.planar_reflection", rows[7])
+        self.assertNotIn("falx.lightmap", rows[6])
+        with (patch.object(alley_check, "SCENE", scene), patch.object(alley_check, "check_bakes") as bakes):
+            alley_check.check(deep=False, require_baked=True)
+            self.assertEqual(bakes.call_args.args[1], maps)
 
     def test_water_clip_matches_road_and_depth(self):
         p = np.array([[1., 0., LEVEL - .02], [2., 0., LEVEL + .02], [1., 1., LEVEL + .02]])

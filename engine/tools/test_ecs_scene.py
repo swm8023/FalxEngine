@@ -6,7 +6,7 @@ import tempfile
 import tomllib
 import unittest
 
-from ecs_scene import DEFAULT_MATERIAL, SceneMeshes, encode, office_scene
+from ecs_scene import CUBE, DEFAULT_MATERIAL, SceneMeshes, encode, office_scene
 from ue_import_office import uid
 
 
@@ -84,3 +84,39 @@ sub_assets = [
             doc["entities"] = [dict(id=1, components={"falx.lod": dict(levels=[level])})]
             with self.assertRaisesRegex(ValueError, "thresholds only"):
                 encode(doc)
+
+    def test_reject_embedded_attachments_before_writing_generated_files(self):
+        for key, value in (("lightmap", dict(scale=1.)), ("reflection_plane", [0., 1., 0., 0.])):
+            with self.subTest(key=key):
+                renderer = dict(mesh=CUBE, draw_materials=[None], **{key: value})
+                with self.assertRaisesRegex(ValueError, "Entity 17.*" + key):
+                    office_scene(self.project, uid("scene"), "Test", [
+                        dict(id=17, name="Desk", mesh_renderer=renderer)])
+                self.assertFalse((self.project / "assets/meshes").exists())
+
+    def test_generate_twice_with_sibling_attachments_and_radian_pose(self):
+        chart = dict(texture=uid("gi"), uv_transform=[.5, .25, .125, 0.], scale=3.125, dual_state=False)
+        plane = [0., 1., 0., -.375]
+        objects = [dict(id=17, name="Desk", position=[2., 3., 4.], rotation=[.4, -.8, .9],
+                        mesh_renderer=dict(mesh=CUBE, draw_materials=[uid("paint")]),
+                        lightmap=chart, planar_reflection=dict(plane=plane))]
+        first = office_scene(self.project, uid("scene"), "Test", objects)
+        definition = self.project / f"assets/meshes/{CUBE}.mesh.toml"
+        initial = definition.read_bytes(), definition.stat().st_mtime_ns
+        self.assertEqual(office_scene(self.project, uid("scene"), "Test", objects), first)
+        self.assertEqual((definition.read_bytes(), definition.stat().st_mtime_ns), initial)
+        doc = tomllib.loads(first)
+        self.assertEqual((doc["uid"], doc["next_id"]), (uid("scene"), 18))
+        row, = doc["entities"]
+        self.assertEqual(row["id"], 17)
+        components = row["components"]
+        self.assertEqual(components["falx.transform"], dict(version=1, translation=[2., 3., 4.],
+                                                            rotation=[.4, -.8, .9], scale=[1.] * 3))
+        self.assertEqual(components["falx.mesh_renderer"], dict(
+            version=1, mesh=CUBE, material_overrides=[dict(slot="main", material=uid("paint"))]))
+        self.assertEqual(components["falx.lightmap"], dict(version=1, **chart))
+        self.assertEqual(components["falx.planar_reflection"], dict(version=1, plane=plane))
+
+
+if __name__ == "__main__":
+    unittest.main()

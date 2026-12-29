@@ -173,6 +173,9 @@ def encode(document):
         lines.append("entities = []")
     for row in document["entities"]:
         renderer = row["components"].get("falx.mesh_renderer", {})
+        for key in ("lightmap", "reflection_plane"):
+            if key in renderer:
+                raise ValueError(f"Entity {row['id']}: embedded {key} requires migrate_cell_components.py")
         if {"materials", "lod_meshes", "draw_materials"}.intersection(renderer):
             raise ValueError(f"Entity {row['id']}: expected stable material_overrides")
         levels = row["components"].get("falx.lod", {}).get("levels", [])

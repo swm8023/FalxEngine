@@ -50,7 +50,7 @@ def install(objects, ids):
     # The director needs the source floor ID. The isolated Play fixture uses only built-in geometry.
     for node in objects:
         renderer = node.get("mesh_renderer")
-        if renderer and "lightmap" in renderer:
+        if renderer and "lightmap" in node:
             renderer.update(mesh=CUBE, draw_materials=[None])
     WORK.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=WORK) as temporary:
@@ -62,8 +62,9 @@ class Installation(unittest.TestCase):
     def test_door_occluder_is_a_separate_unscaled_floor_region(self):
         objects, ids = sample()
         # Static receivers have no gameplay ID. The assembly may rename them.
-        objects.append(dict(id=188, name="Renamed floor", mesh_renderer=dict(
-            mesh=uid("mesh/shop_floor"), lightmap=dict(dual_state=True))))
+        objects.append(dict(id=188, name="Renamed floor", mesh_renderer=dict(mesh=uid("mesh/shop_floor")),
+                            lightmap=dict(texture=uid("lightmap/workshop"), uv_transform=[1., 1., 0., 0.],
+                                          scale=2., dual_state=True)))
         rows = {r["id"]: r["components"] for r in install(objects, ids)}
         self.assertEqual(ids["director"], 191)
         self.assertEqual(ids["door_occluder"], 192)
@@ -90,8 +91,9 @@ class Installation(unittest.TestCase):
                 objects, ids = sample()
                 if not hinge:
                     ids.pop("shop_door")
-                objects.append(dict(id=68, name="shop_floor", mesh_renderer=dict(
-                    mesh=uid("mesh/" + mesh), lightmap=lightmap)))
+                objects.append(dict(id=68, name="shop_floor", mesh_renderer=dict(mesh=uid("mesh/" + mesh)),
+                                    lightmap=dict(texture=uid("lightmap/workshop"), uv_transform=[1., 1., 0., 0.],
+                                                  scale=2., **lightmap)))
                 rows = install(objects, ids)
                 self.assertNotIn("door_occluder", ids)
                 self.assertFalse(any("falx.baked_light_occluder" in row["components"] for row in rows))

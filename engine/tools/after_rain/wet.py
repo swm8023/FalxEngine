@@ -5,7 +5,7 @@
 
 Coordinates are Falx world XZ in metres. Use horizontal, upward-facing
 meshes, cast_shadow=False and receive_shadow=True. Give only the main water
-level a mesh_renderer.reflection_plane of [0, 1, 0, -local_water_y]. All
+level a falx.planar_reflection plane of [0, 1, 0, -local_water_y]. All
 other levels use the renderer's SSR / environment fallback. Water meshes
 carry clamped depth in UV1 (depth / 15 mm, depth / 40 mm), not a lightmap.
 Set shore_response to 0 on preview meshes with no depth channel.

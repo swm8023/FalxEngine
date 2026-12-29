@@ -288,17 +288,21 @@ def check(*, deep=True, retire=False, require_baked=False):
         asset = mesh["mesh"]
         model = assets[asset][1]
         used.add(asset)
-        if "lightmap" in mesh and mesh["lightmap"]["texture"] not in files:
-            raise ValueError(f"Missing lightmap for {model}")
+        if "falx.lightmap" in components:
+            chart = components["falx.lightmap"].copy()
+            # The bake index stores the payload without ECS version metadata.
+            if chart.pop("version", 1) != 1 or chart["texture"] not in files:
+                raise ValueError(f"Missing or invalid lightmap for {model}")
+            assignments[model.stem] = chart
         if model.stem.startswith("puddles"):
             expected = [0., 1., 0., 0.] if model.stem == "puddles" else None
-            if mesh.get("reflection_plane") != expected or mesh["cast_shadow"]:
+            reflection = components.get("falx.planar_reflection")
+            plane = reflection["plane"] if reflection is not None else None
+            if plane != expected or mesh["cast_shadow"]:
                 raise ValueError(f"Unexpected water plane or shadow state: {model}")
         moving = asset in dynamic if dynamic else model.stem.startswith("bike_") or model.stem in {
             "shop_door", "shop_pendant_glow", "shop_task_glow", "shop_fill_glow", "shop_sill_glow"}
         meshes.append(dict(name=model.stem, dynamic=moving))
-        if "lightmap" in mesh:
-            assignments[model.stem] = mesh["lightmap"]
         materials = draw_materials(mesh)
         if deep:
             total += geometry(model, len(materials), moving)

@@ -11,7 +11,9 @@ from ecs_scene import CUBE, DEFAULT_MATERIAL, office_scene
 
 class OfficeMobileTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        work = Path(__file__).resolve().parents[2] / "build/verification/ecs-cell-layout"
+        work.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=work)
         self.addCleanup(tmp.cleanup)
         self.src = Path(tmp.name) / "source"
         self.out = Path(tmp.name) / "target"
@@ -22,20 +24,27 @@ class OfficeMobileTest(unittest.TestCase):
         self.scene = Path("assets/scenes/main.scene.toml")
         shutil.copytree(mobile.PROJECT / "gameplay", self.src / "gameplay", dirs_exist_ok=True)
         shutil.copytree(mobile.PROJECT / "assets/ui", self.src / "assets/ui")
-        mesh = dict(mesh=CUBE, draw_materials=[DEFAULT_MATERIAL], cast_shadow=True,
-                    reflection_plane=[0., 1., 0., 0.], lightmap=dict(scale=2.0))
+        mesh = dict(mesh=CUBE, draw_materials=[DEFAULT_MATERIAL], cast_shadow=True)
+        chart = dict(texture="08920ca5-384a-5a5a-ad0a-d575360706d1", uv_transform=[.5, 1., .25, 0.],
+                     scale=2., dual_state=False)
         nodes = [
             dict(id=1, name="Office", camera=dict(is_main=True)),
             dict(id=2, name="Sunlight", light=dict(kind="directional", cast_shadow=True)),
             dict(id=3, name="Lamp", light=dict(kind="point", cast_shadow=True)),
-            dict(id=4, name="Caster", mesh_renderer=mesh),
+            dict(id=4, name="Caster", mesh_renderer=mesh, lightmap=chart,
+                 planar_reflection=dict(plane=[0., 1., 0., -.375])),
             dict(id=5, name="Desk", mesh_renderer=dict(mesh=CUBE, draw_materials=[None], cast_shadow=False)),
         ]
         document = office_scene(self.src, "e8784d57-17c9-5250-b7a8-fceb614b8e20", "Office", nodes)
         (self.src / self.scene).write_text(document, encoding="utf8")
 
     def test_sun_casters_and_gameplay_survive_without_point_shadow_cubes(self):
+        original = (self.src / self.scene).read_bytes()
         mobile.prepare(self.src, self.out)
+        second = self.out.with_name("second")
+        mobile.prepare(self.src, second)
+        self.assertEqual((self.out / self.scene).read_bytes(), (second / self.scene).read_bytes())
+        self.assertEqual((self.src / self.scene).read_bytes(), original)
         scene = tomllib.loads((self.out / self.scene).read_text(encoding="utf8"))
         self.assertEqual(scene["version"], 2)
         self.assertTrue((self.out / f"assets/meshes/{CUBE}.mesh.toml").is_file())
@@ -55,8 +64,10 @@ class OfficeMobileTest(unittest.TestCase):
         self.assertFalse(point["falx.light"]["cast_shadow"])
         self.assertTrue(caster["falx.mesh_renderer"]["cast_shadow"])
         self.assertFalse(other["falx.mesh_renderer"]["cast_shadow"])
-        self.assertNotIn("reflection_plane", caster["falx.mesh_renderer"])
-        self.assertEqual(caster["falx.mesh_renderer"]["lightmap"]["scale"], 2.0)
+        source = tomllib.loads(original.decode())["entities"][3]["components"]
+        self.assertNotIn("falx.planar_reflection", caster)
+        self.assertEqual(caster["falx.lightmap"], source["falx.lightmap"])
+        self.assertNotIn("falx.lightmap", other)
 
     def test_old_scene_rejected_before_copy(self):
         scene = self.src / self.scene
@@ -185,3 +196,7 @@ web = { format = "rgba8_unorm" }
         self.assertEqual(inline_platforms["pc"], {"format": "bc7_rgba_unorm"})
         self.assertEqual(inline_platforms["web"], {"format": "rgba8_unorm"})
         self.assertEqual(inline_platforms["android"], {"format": "rgba8_unorm", "max_size": 512})
+
+
+if __name__ == "__main__":
+    unittest.main()

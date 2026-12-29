@@ -54,8 +54,8 @@ def install(scene, ids):
     # fixed in world space and only install it with the floor's shop-off bake.
     floor = uid("mesh/shop_floor")
     if "shop_door" in ids and any(
-            mesh.get("mesh") == floor and mesh.get("lightmap", {}).get("dual_state")
-            for node in scene if (mesh := node.get("mesh_renderer"))):
+            node.get("mesh_renderer", {}).get("mesh") == floor and node.get("lightmap", {}).get("dual_state")
+            for node in scene):
         region = add("door_occluder", "Doorway • sky occlusion", position=[2.375, 0., .95],
                      baked_light_occluder=dict(half_extents=[.375, .12, .77],
                                               feather_min=[0., .055, .14], feather_max=[.45, .055, .14],

@@ -1023,11 +1023,9 @@ def assemble(args, data, orders, used, items, cams):
         assignments = {}
     count = 0
     for item in items[len(scene.rows) :]:
-        renderer = item.get("mesh_renderer")
+        renderer = item.get("mesh_renderer", {}).copy()
         if renderer and item["id"] in assignments:
             renderer["draw_materials"] = assignments[item["id"]]
-        if renderer and (plane := polished_plane(item)):
-            renderer["reflection_plane"] = plane
         if "cell" in item:
             cell = item["cell"]
             bound = args.detail and uses_binding(item)
@@ -1044,6 +1042,8 @@ def assemble(args, data, orders, used, items, cams):
             if bound:
                 renderer.update(mesh=cover_mesh, draw_materials=[variants[key], spines[volume]])
         components = {"mesh_renderer": renderer} if renderer else {}
+        if renderer and (plane := polished_plane(item)):
+            components["planar_reflection"] = dict(plane=plane)
         idx = scene.add(
             item["name"],
             item["position"],
@@ -1065,7 +1065,7 @@ def assemble(args, data, orders, used, items, cams):
             if "mesh_renderer" not in item:
                 raise ValueError(f"Bake no longer matches object {idx}")
             lightmap = dict(chart, baked_model=baked_matrix(item))
-            scene.rows[idx - 1] += "\n[entities.mesh_renderer.lightmap]\n" + office.fields(lightmap)
+            scene.rows[idx - 1] += "\n[entities.lightmap]\n" + office.fields(lightmap)
             count += 1
     if glass:
         for item in items:

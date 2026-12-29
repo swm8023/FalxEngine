@@ -6,6 +6,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import ue_office_binding as binding
@@ -18,11 +19,57 @@ import ue_office_pantry as pantry
 import ue_office_porcelain as china
 from PIL import Image
 from ue_office_atlas import atlas_layout, select_receivers
-from ue_office_mesh import combine, write_mesh
+from ue_office_mesh import combine, glb, write_mesh
 from ue_office_occlusion import geometry
 
 
 class CinematicTests(unittest.TestCase):
+    def test_assemble_preserves_baked_pose_and_local_polished_plane(self):
+        work = scene.office.ROOT / "build/verification/ecs-cell-layout"
+        work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as temp:
+            root = Path(temp)
+            args = SimpleNamespace(output=root, scene_only=True, detail=None, heat=None, probe=None,
+                                   bake=root, close_bake=[], camera="beauty")
+            cameras = scene.cameras()
+            lights = scene.office.Scene()
+            scene.lighting(lights, cameras[args.camera], args.probe)
+            items = tomllib.loads("\n".join(lights.rows))["entities"]
+            idx = len(items) + 1
+            positions = [[0., .375, 0.], [0., .375, 2.], [2., .375, 0.]]
+            uv = [[0., 0.], [0., 1.], [1., 0.]]
+            mesh = glb(root / "assets", "desk", positions, [[0., 1., 0.]] * 3, uv, [[0, 1, 2]], uv)
+            paint = scene.office.uid("paint")
+            desk = dict(id=idx, name="Desk", visible=True, file=root / "assets/models/desk.glb",
+                        position=[2., 3., 4.], rotation=[0., .5, 0.], scale=[1., 2., 1.],
+                        surfaces=[scene.FLOOR], mesh_renderer=dict(mesh=mesh, draw_materials=[paint]))
+            items.append(desk)
+            chart = [.25, .25, .125, .125]
+            (root / "layout.json").write_text(json.dumps({idx: chart}), encoding="utf8")
+            for layer in ("bounce", "skylight"):
+                np.save(root / layer, np.ones((32, 32, 3), np.float16))
+
+            def assemble():
+                scene.assemble(args, dict(source="test"), {}, {}, items, cameras)
+                return (root / "assets/scenes/main.scene.toml").read_bytes()
+
+            first = assemble()
+            self.assertEqual(assemble(), first)
+            doc = tomllib.loads(first.decode())
+            self.assertEqual(doc["uid"], scene.office.uid("test"))
+            c = next(row["components"] for row in doc["entities"] if row["id"] == idx)
+            self.assertEqual(c["falx.mesh_renderer"], dict(version=1, mesh=mesh,
+                             material_overrides=[dict(slot="main", material=paint)]))
+            self.assertEqual(c["falx.transform"]["rotation"], [0., .5, 0.])
+            self.assertEqual(c["falx.planar_reflection"], dict(version=1, plane=[0., 1., 0., -.375]))
+            lightmap = c["falx.lightmap"]
+            self.assertEqual(lightmap["version"], 1)
+            self.assertEqual(lightmap["texture"], scene.BAKELIGHT)
+            self.assertEqual(lightmap["uv_transform"], chart)
+            self.assertAlmostEqual(lightmap["scale"], 2., places=3)
+            self.assertEqual(lightmap["baked_model"], scene.baked_matrix(desk))
+            self.assertNotIn("dual_state", lightmap)
+
     def test_foreground_volumes_have_unique_titles_and_cover_cells(self):
         selected = [binding.edition({"id": i}, binding.COVERS) for i in binding.DESK]
         self.assertEqual(len(selected), 18)

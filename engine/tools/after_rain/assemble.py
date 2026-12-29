@@ -195,18 +195,19 @@ def build_scene(data, materials, ibl, args, lighting_key, dual):
         key = record["name"] if record["dynamic"] else None
         glass = all(m.endswith(("_glass", "_bulb", "_RainGlass", "LanternGlass", "LanternCore", "SillDiffuser")) for m in record["materials"])
         renderer = dict(mesh=record["mesh"], draw_materials=mat, cast_shadow=not glass, receive_shadow=True)
+        components = dict(record["dynamic"] or {})
         if not key and record["name"] in maps:
-            renderer["lightmap"] = maps[record["name"]]
-        add(record["name"], key, parent=interactive if key else static,
-            mesh_renderer=renderer, **(record["dynamic"] or {}))
+            components["lightmap"] = maps[record["name"]]
+        add(record["name"], key, parent=interactive if key else static, mesh_renderer=renderer, **components)
     surface = wet.generate(quality=args.ripples)
     for key, level, mesh in water():
         renderer = dict(mesh=mesh, draw_materials=[surface], cast_shadow=False, receive_shadow=True)
+        components = dict(mesh_renderer=renderer)
         # Only the near pool receives a mirrored view. Small pools use SSR.
         if key == "puddles":
-            renderer["reflection_plane"] = [0., 1., 0., 0.]
+            components["planar_reflection"] = dict(plane=[0., 1., 0., 0.])
         add("Rain pools" if key == "puddles" else key, key, position=[0., level, 0.],
-            parent=static, mesh_renderer=renderer)
+            parent=static, **components)
     if not args.alley_only:
         import director
         director.install(scene, ids)
