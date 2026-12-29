@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn v7_level_from_mount_keeps_local_tables_and_placement() {
+fn v8_level_from_mount_keeps_local_tables_and_placement() {
     use crate::{
         fileloader::{
             cooked::MaterialSlot,
@@ -76,6 +76,7 @@ fn v7_level_from_mount_keeps_local_tables_and_placement() {
         1.,
     )
     .unwrap();
+    let mut conflict = input.model.as_ref().unwrap().definition.clone();
     let mut entries = Vec::new();
     let mut entry = MapEntry {
         manifest: WorldManifest {
@@ -106,10 +107,14 @@ fn v7_level_from_mount_keeps_local_tables_and_placement() {
         (child, [(10, input)].into()),
     ] {
         let id = uid(&file.name);
-        let bytes = DecodedCell::build(map, id, file, &inputs)
-            .unwrap()
-            .encode()
-            .unwrap();
+        let bytes = crate::fileloader::world_format::columns::fixture::encode(
+            map,
+            id,
+            &file,
+            &inputs,
+            entry.purpose,
+        )
+        .unwrap();
         entry.hashes.insert(id, digest(&bytes));
         entries.push(PakV3Input {
             uid: id,
@@ -143,60 +148,47 @@ fn v7_level_from_mount_keeps_local_tables_and_placement() {
     let root = ready(loader.load_map_cell(&file, uid("cell-0"))).unwrap();
     let detail = ready(loader.load_map_cell(&file, uid("cell-1"))).unwrap();
     let old = ready(loader.load_map(key)).unwrap();
-    assert!(file.decode_cell(uid("cell-0"), &[0; 4]).is_err());
-    let mut app = crate::application::Application::default();
+    assert!(file.prepare_cell(uid("cell-0"), &[0; 4]).is_err());
     let id = world.id;
-    let instance = world.instance_id;
-    app.worlds.insert(id, world);
-    assert!(app.dispatch(DeliverMap(id, instance, MapDelivery::Entry(root.clone()))));
-    assert!(!app.dispatch(DeliverMap(
-        id,
-        instance,
-        MapDelivery::Cell(ready(loader.load_map_cell(&old, uid("cell-1"))).unwrap())
-    )));
-    assert!(app.dispatch(DeliverMap(id, instance, MapDelivery::Cell(detail.clone()))));
-    // The generic asynchronous pipeline must preserve the local model table
-    // too. It is used for ordinary reads outside the typed mount API.
+    let stale = ready(loader.load_map_cell(&old, uid("cell-1"))).unwrap();
+    // Both the general asset loader and the typed reader feed the same transaction.
     let generic = crate::scene::AssetStore::default();
     for file_uid in [key, uid("cell-0"), uid("cell-1")] {
         generic.upsert_cooked_owned(file_uid, ready(loader.load_cooked(file_uid)).unwrap());
     }
     let (_, manifest) = generic.world_manifest_by_uid(key).unwrap();
-    let (_, base) = generic.cell_by_uid(manifest.persistent_cell).unwrap();
-    let mut ordinary = World::from_world_manifest(
-        id,
-        manifest,
-        &base,
-        &generic,
-        640,
-        480,
-        TargetId(1),
-        ViewId(1),
-    )
-    .unwrap();
+    let base = generic
+        .map_cell(&manifest, manifest.persistent_cell)
+        .unwrap()
+        .unwrap();
+    let mut ordinary =
+        World::from_column_map(id, base, &generic, 640, 480, TargetId(1), ViewId(1)).unwrap();
     camera(&mut ordinary, 0.);
     step_world_streaming(&mut ordinary, &generic, &mut Default::default());
     let tower = ordinary.resolve_instance_path(&[10]).unwrap();
     assert_eq!(ordinary.ecs.get::<LodSpec>(tower), Some(&lod));
     assert!(
         ordinary.ecs.get::<MeshRenderer>(tower).is_some(),
-        "generic Cell load discarded v7 model table"
+        "generic Cell load discarded the shared model table"
     );
-    drop(loader);
-    std::fs::remove_file(dir.join(path)).unwrap();
-    let _ = std::fs::remove_dir(dir);
-    world = app.worlds.remove(&id).unwrap();
+    store.register_world_manifest(map, key);
+    for file_uid in [key, uid("cell-0"), uid("cell-1")] {
+        store.upsert_cooked_owned(file_uid, ready(loader.load_cooked(file_uid)).unwrap());
+    }
     world
         .streaming_state_mut()
         .unwrap()
         .mount_budget
         .max_mount_us = 0;
-    let mut boot = World::from_map(id, root, &store, 640, 480, TargetId(1), ViewId(1)).unwrap();
+    drop(loader);
+    std::fs::remove_file(dir.join(path)).unwrap();
+    let _ = std::fs::remove_dir(dir);
+    let mut boot =
+        World::from_column_map(id, root, &store, 640, 480, TargetId(1), ViewId(1)).unwrap();
     boot.streaming_state_mut()
         .unwrap()
         .mount_budget
         .max_mount_us = 0;
-    let mut conflict = detail.data.models[0].definition.clone();
     conflict.aabb_max = [2.; 3];
     let version = u64::from_le_bytes(
         crate::foundation::binary::sha256(b"v1")[..8]
@@ -208,8 +200,11 @@ fn v7_level_from_mount_keeps_local_tables_and_placement() {
         .get_resource_or_init::<MeshDescriptors>()
         .remap("old", "pc", [(version, conflict)])
         .unwrap();
-    assert!(boot.receive_map(MapDelivery::Cell(detail)));
     camera(&mut boot, 0.);
+    step_world_streaming(&mut boot, &AssetStore::default(), &mut life);
+    let request = boot.cell_column_request(CellId(1)).unwrap();
+    assert!(!boot.queue_columns(DeliverColumns(request.clone(), stale, vec![])));
+    assert!(boot.queue_columns(DeliverColumns(request, detail, vec![])));
     let dynamic = boot.ecs.spawn(CellMembership(CellId(1))).id();
     let rows = |world: &mut World| {
         world
@@ -1164,12 +1159,105 @@ fn desc(id: u32, x: f32, n: u32) -> CellDesc {
 }
 
 #[test]
+fn cached_level_retries_a_partial_replacement_for_all_placements() {
+    use crate::fileloader::{
+        cooked::CookedAsset,
+        world_format::{
+            cell_codec::{MapEntry, Purpose, digest},
+            columns::fixture::encode,
+        },
+    };
+    let (mut world, store, mut life) = fixture(AssetLoadMode::OnDemand);
+    let map = uid("outpost");
+    let key = uid("entry");
+    store.register_world_manifest(map, key);
+    let publish = |rev: u32| {
+        let root = uid("cell-0");
+        let detail = uid("cell-1");
+        let file = |id, n| {
+            encode(
+                map,
+                id,
+                &cell(n, rev as f32, 1, 10 * rev + n),
+                &Default::default(),
+                Purpose::Play,
+            )
+            .unwrap()
+        };
+        let persistent = file(root, 0);
+        let child = file(detail, 1);
+        let entry = MapEntry {
+            manifest: WorldManifest {
+                world_uid: map,
+                name: "outpost".into(),
+                lighting_path: Default::default(),
+                post_process: Default::default(),
+                spatial_axes: SpatialAxes::Xz,
+                buckets: StreamingBucketConfig::default_buckets(),
+                data_layers: vec![],
+                persistent_cell: root,
+                cells: vec![CellDesc {
+                    always_loaded: true,
+                    ..desc(1, 0., 1)
+                }],
+                groups: vec![],
+            },
+            revision: format!("r{rev}"),
+            platform: "pc".into(),
+            purpose: Purpose::Play,
+            hierarchy_uid: uid("tree"),
+            hashes: [
+                (root, digest(&persistent)),
+                (detail, digest(&child)),
+                (uid("tree"), digest(b"tree")),
+            ]
+            .into(),
+        };
+        store.upsert_cooked_owned(
+            key,
+            CookedAsset::decode_auto(&entry.encode().unwrap()).unwrap(),
+        );
+        store.upsert_cooked_owned(root, CookedAsset::decode_auto(&persistent).unwrap());
+        CookedAsset::decode_auto(&child).unwrap()
+    };
+    store.upsert_cooked_owned(uid("cell-1"), publish(1));
+    for id in [1, 2] {
+        assert!(world.pin_level(world.source_id_to_entity[&id]));
+    }
+    world
+        .streaming_state_mut()
+        .unwrap()
+        .mount_budget
+        .max_mount_us = 0;
+    step_world_streaming(&mut world, &store, &mut life);
+    let placed = |world: &World, rev: u32| {
+        [
+            [1, 10 * rev],
+            [1, 10 * rev + 1],
+            [2, 10 * rev],
+            [2, 10 * rev + 1],
+        ]
+        .map(|p| world.resolve_instance_path(&p))
+    };
+    let old = placed(&world, 1);
+    assert!(old.iter().all(Option::is_some));
+    let pending = publish(2);
+    step_world_streaming(&mut world, &store, &mut life);
+    assert_eq!(placed(&world, 1), old);
+    assert_eq!(placed(&world, 2), [None; 4]);
+    store.upsert_cooked_owned(uid("cell-1"), pending);
+    step_world_streaming(&mut world, &store, &mut life);
+    assert!(placed(&world, 2).iter().all(Option::is_some));
+    assert_eq!(placed(&world, 1), [None; 4]);
+}
+
+#[test]
 fn reopening_same_map_requests_removed_cell_again_and_mounts_it() {
     use crate::{
         application::{Application, AssetCommand},
         fileloader::{
             cooked::CookedAsset,
-            world_format::cell_codec::{DecodedCell, MapEntry, Purpose, digest},
+            world_format::cell_codec::{MapEntry, Purpose, digest},
         },
         residency::LifecycleAction,
     };
@@ -1180,9 +1268,15 @@ fn reopening_same_map_requests_removed_cell_again_and_mounts_it() {
     let detail = uid("cell-1");
     let file = |id, n| {
         let row = cell(n, 0., 1, 1 + 10 * n);
-        let data = DecodedCell::build(map, id, row, &Default::default()).unwrap();
-        let hash = digest(&data.encode().unwrap());
-        (CookedAsset::MapCell(Arc::new(data), hash.clone()), hash)
+        let raw = crate::fileloader::world_format::columns::fixture::encode(
+            map,
+            id,
+            &row,
+            &Default::default(),
+            Purpose::Edit,
+        )
+        .unwrap();
+        (CookedAsset::decode_auto(&raw).unwrap(), digest(&raw))
     };
     let (persistent, a) = file(root, 0);
     let (nearby, b) = file(detail, 1);

@@ -37,7 +37,7 @@ fn partition_empty_v8_scene_roundtrips_cell_zero() -> Result<()> {
         .entry
         .decode_cell_v8(uid, &map.cells[&uid], &cook.registry)?;
     assert!(cell.batches.is_empty());
-    assert!(map.entry.decode_hierarchy_v8(&map.hierarchy)?.is_empty());
+    assert!(map.entry.decode_hierarchy(&map.hierarchy)?.is_empty());
     Ok(())
 }
 
@@ -203,13 +203,13 @@ fn directory_tree_and_cell_have_independent_identity_and_integrity_checks() -> R
     let mut entry = map.entry;
     let uid = entry.manifest.persistent_cell;
     let mut raw = map.cells[&uid].clone();
-    let mut directory = entry.encode_v8()?;
+    let mut directory = entry.encode()?;
     directory[16] ^= 1;
-    assert!(MapEntry::decode_v8(&directory).is_err());
+    assert!(MapEntry::decode(&directory).is_err());
     let mut tree = map.hierarchy.clone();
     tree[16] ^= 1;
-    assert!(entry.decode_hierarchy_v8(&tree).is_err());
-    assert!(entry.decode_hierarchy(&map.hierarchy).is_err());
+    assert!(entry.decode_hierarchy(&tree).is_err());
+    assert_eq!(entry.decode_hierarchy(&map.hierarchy)?.len(), 2);
     raw[16] ^= 1;
     assert!(entry.decode_cell_v8(uid, &raw, &cook.registry).is_err());
     let mut cell = entry.decode_cell_v8(uid, &map.cells[&uid], &cook.registry)?;
@@ -265,7 +265,7 @@ fn manual_and_auto_cells_keep_hlod_and_source_domain_order() -> Result<()> {
         ..Default::default()
     });
     let map = build(&scene(vec![member, proxy, manual]), &cook)?;
-    let entry = MapEntry::decode_v8(&map.entry.encode_v8()?)?;
+    let entry = MapEntry::decode(&map.entry.encode()?)?;
     assert_eq!(entry.manifest.cells.len(), 2);
     let manual = entry.manifest.cells.iter().find(|s| s.is_manual).unwrap();
     assert!(manual.always_loaded);
@@ -275,7 +275,7 @@ fn manual_and_auto_cells_keep_hlod_and_source_domain_order() -> Result<()> {
         (group.group_id, group.total_children, group.proxy_cell),
         (44, 1, Some(manual.cell_id))
     );
-    let tree = entry.decode_hierarchy_v8(&map.hierarchy)?;
+    let tree = entry.decode_hierarchy(&map.hierarchy)?;
     assert_eq!(
         tree.iter()
             .map(|i| (i.id, i.parent, i.order, i.cell))

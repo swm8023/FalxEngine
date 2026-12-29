@@ -217,10 +217,6 @@ pub struct DirectoryProject {
 }
 
 impl DirectoryProject {
-    pub(crate) fn is_partial(&self) -> bool {
-        self.partial
-    }
-
     pub fn new(name: &str) -> Self {
         let name = if name.trim().is_empty() {
             "MyGame"

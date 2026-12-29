@@ -4,18 +4,15 @@
 mod city;
 use city::{LEVELS, metro};
 use falx_build::{
-    cook::{
-        compress_fcook_bytes,
-        map::{project_geometry, resolve_inputs},
-    },
+    cook::{compress_fcook_bytes, map::project_geometry},
     meta::CookPlatform,
-    partition::build_map,
-    registry::AssetRegistry,
+    partition::{BuiltMap, ColumnCook},
+    registry::{AssetRecord, AssetRegistry},
 };
 use falx_runtime::{
     fileloader::{
         ecs_asset::{Document, Record},
-        uid::AssetUid,
+        uid::{AssetUid, PackagePath, ResourceKind},
         world_format::cell_codec::{MAP_VERSION, Purpose, digest},
     },
     scene::components::{CellBox, CellBoxMode, DisplayName, Hierarchy, Pose},
@@ -74,6 +71,89 @@ fn source(level: u32) -> Document {
     doc
 }
 
+fn build_district(
+    doc: &Document,
+    models: std::collections::BTreeMap<AssetUid, falx_runtime::scene::components::MeshDefinition>,
+    load: impl FnMut(
+        AssetUid,
+    ) -> falx_runtime::foundation::Result<falx_build::cook::map::GeometryProjection>,
+) -> falx_runtime::foundation::Result<BuiltMap> {
+    let mut registry = AssetRegistry {
+        models,
+        ..Default::default()
+    };
+    let mut resources = BTreeSet::new();
+    for model in registry.models.values() {
+        resources.extend(falx_build::mesh_source::references(model));
+    }
+    for row in &doc.entities {
+        resources.extend(
+            row.all_package_dependencies()
+                .into_iter()
+                .filter(|id| !registry.models.contains_key(id)),
+        );
+    }
+    for id in resources {
+        let asset = city::read(id);
+        let kind = asset.kind();
+        assert!(matches!(kind, ResourceKind::Mesh | ResourceKind::Material));
+        registry.insert(AssetRecord {
+            uid: id,
+            kind,
+            package_path: PackagePath::parse(&format!("/assets/{id}"))?,
+            source_hash: digest(&asset.encode()?),
+            source_file: format!("assets/{id}"),
+            meta_file: None,
+            sub_index: None,
+            sub_name: None,
+            is_builtin: false,
+        })?;
+    }
+    ColumnCook::new()?.build_map_incremental(
+        doc,
+        &registry,
+        CookPlatform::Pc,
+        Purpose::Play,
+        &Default::default(),
+        load,
+    )
+}
+
+#[test]
+fn city_district_uses_production_columns() {
+    let mut doc = source(0);
+    let models = metro::cook_source(&mut doc);
+    let map = build_district(&doc, models, |id| {
+        let mesh = city::read(id);
+        project_geometry(id, digest(&mesh.encode()?), mesh)
+    })
+    .unwrap();
+    assert_eq!(map.entry.manifest.groups.len(), 65);
+    let dir = map.entry.encode().unwrap();
+    assert_eq!(dir[8..12], 8u32.to_le_bytes());
+    let reader =
+        falx_runtime::fileloader::mount::ColumnMap::decode(AssetUid::generate(71, 1), &dir)
+            .unwrap();
+    assert_eq!(
+        reader
+            .entry()
+            .decode_hierarchy(&map.hierarchy)
+            .unwrap()
+            .iter()
+            .filter(|r| r.cell.is_some())
+            .count(),
+        1 + 64 + 64 * 384
+    );
+    let mut count = 0;
+    for (uid, bytes) in map.cells {
+        let file = reader.prepare_cell(uid, &bytes).unwrap();
+        if file.rows() == metro::PER_BLOCK as usize {
+            count += 1;
+        }
+    }
+    assert_eq!(count, 64);
+}
+
 #[derive(Default)]
 struct Output {
     files: BTreeSet<AssetUid>,
@@ -97,7 +177,7 @@ impl Output {
 #[test]
 #[ignore = "64 real Play maps and their geometry, requires isolated verification directory"]
 fn city_cook() {
-    assert_eq!(MAP_VERSION, 7);
+    assert_eq!(MAP_VERSION, 8);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../build/verification/ecs-v2-h-validation/maps");
     fs::create_dir_all(&dir).unwrap();
@@ -111,7 +191,7 @@ fn city_cook() {
         let mut doc = source(level);
         let models = metro::cook_source(&mut doc);
         generated += t.elapsed();
-        let inputs = resolve_inputs(&doc, &models, |id| {
+        let map = build_district(&doc, models, |id| {
             let mesh = city::read(id);
             let raw = mesh.encode()?;
             let version = digest(&raw);
@@ -121,19 +201,17 @@ fn city_cook() {
             project_geometry(id, version, mesh)
         })
         .unwrap();
-        let map = build_map(
-            &doc,
-            &AssetRegistry::default(),
-            CookPlatform::Pc,
-            Purpose::Play,
-            "metro-v7",
-            &inputs,
-        )
-        .unwrap();
         assert_eq!(map.entry.manifest.groups.len(), 65);
         assert_eq!(map.cells.len(), 66);
-        assert_eq!(inputs.len(), 1 + 64 + 64 * 384);
-        rows += inputs.len();
+        let count = 1 + map
+            .entry
+            .manifest
+            .cells
+            .iter()
+            .map(|d| d.entity_count as usize)
+            .sum::<usize>();
+        assert_eq!(count, 1 + 64 + 64 * 384);
+        rows += count;
         if level == 0 {
             for s in &map.entry.manifest.cells {
                 if s.entity_count == 64 || s.label == "block-0" {
@@ -200,13 +278,18 @@ fn city_verify() {
             .chain([root])
         {
             let bytes = read(uid);
-            let cell = entry.decode_cell(uid, &bytes).unwrap();
+            let raw = falx_runtime::fileloader::cooked::decompress_fcook_if_zstd(&bytes).unwrap();
+            let registry =
+                falx_runtime::fileloader::world_format::columns::scene_registry().unwrap();
+            let cell = entry.decode_cell_v8(uid, &raw, &registry).unwrap();
             if uid != root {
-                assert!(entry.decode_cell(uid, &skyline).is_err());
+                let wrong =
+                    falx_runtime::fileloader::cooked::decompress_fcook_if_zstd(&skyline).unwrap();
+                assert!(entry.decode_cell_v8(uid, &wrong, &registry).is_err());
             }
-            rows += cell.instances.len();
+            rows += cell.batches.iter().map(|b| b.ids.len()).sum::<usize>();
             count += 1;
-            objects.extend(cell.resources);
+            objects.extend(cell.dependencies.iter().map(|d| d.uid));
         }
         assert_eq!(rows, 1 + 64 + 64 * 384);
         assert_eq!(

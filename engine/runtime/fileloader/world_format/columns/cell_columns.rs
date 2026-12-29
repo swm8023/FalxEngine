@@ -134,15 +134,22 @@ fn mixed() -> CellColumns<'static> {
 const FILE: &str = "demo/cell0";
 
 #[test]
-fn numeric_only_is_packed_little_endian_and_independent_of_v7() {
+fn numeric_only_uses_production_little_endian_format() {
     let mut registry = Registry::default();
     registry.register::<Numeric>().unwrap();
     let source = cell();
     let raw = source.encode(&registry).unwrap();
     assert_eq!(&raw[..8], CELL_ASSET_MAGIC);
     assert_eq!(&raw[8..12], &8_u32.to_le_bytes());
-    assert_eq!(MAP_VERSION, 7);
-    assert!(super::super::CellAsset::decode(&raw).is_err());
+    assert_eq!(MAP_VERSION, 8);
+    let mut old = raw.clone();
+    old[8..12].copy_from_slice(&7u32.to_le_bytes());
+    assert!(
+        CellColumns::decode(FILE, &old, &registry)
+            .unwrap_err()
+            .to_string()
+            .contains("rebuild")
+    );
     let decoded = CellColumns::decode(FILE, &raw, &registry).unwrap();
     assert_eq!(decoded, source);
     assert!(decoded.shared.is_empty());

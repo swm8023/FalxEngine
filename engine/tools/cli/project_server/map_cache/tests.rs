@@ -1,6 +1,7 @@
 use super::*;
 use falx_build::project::Source;
 use falx_runtime::fileloader::world_format::cell_codec::MapEntry;
+use falx_runtime::fileloader::world_format::columns;
 use falx_runtime::{
     fileloader::{ecs_asset::Document, uid::builtin_uids, world_format::WorldPartitionSettings},
     scene::components::{DisplayName, Hierarchy, MeshRendererSpec, Pose},
@@ -107,21 +108,9 @@ fn editor_sparse_save_route_requires_a_valid_base() {
 
 #[test]
 fn model_edit_rebuilds_only_its_cells_and_invalidates_play() {
-    model_edit(false);
-}
-
-#[test]
-fn v8_model_edit_rebuilds_only_its_cells_and_invalidates_play() {
-    model_edit(true);
-}
-
-fn model_edit(columns: bool) {
     use falx_build::mesh_source::{encode_model, model_path};
     let dir = super::super::tests::create_temp_project("model-cache");
-    let mut server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
-    if columns {
-        server.maps.columns = Some(ColumnCook::new);
-    }
+    let server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
     let (map, path, mut model) = {
         let state = server.state.read().unwrap();
         let id = state.startup_scene();
@@ -250,7 +239,10 @@ fn map_versions_isolate_play_incremental_and_repair() {
         .default_entity_range = 200.;
     save(&source);
     let global = open(&server, Purpose::Edit, vec![]);
-    assert_eq!(global["encoded"], 3);
+    // The range change rebuckets both spatial Cells. Cell 0 is unchanged.
+    assert_eq!(global["encoded"], 2);
+    let root = moved_entry.manifest.persistent_cell;
+    assert_eq!(read(&global).hashes[&root], moved_entry.hashes[&root]);
     let before = server.store.read_file(&path).unwrap();
     let (a, b) = std::thread::scope(|s| {
         let a = s.spawn(|| open(&server, Purpose::Play, vec![row(1, 11.)]));
@@ -267,10 +259,28 @@ fn map_versions_isolate_play_incremental_and_repair() {
             .find(|s| s.cell_coord[0] == 0)
             .unwrap()
             .cell_uid;
-        let decoded = entry.decode_cell(uid, &fetch(&server, play, uid)).unwrap();
-        assert_eq!(decoded.models.len(), 1);
-        let record = decoded.cell.entities.iter().find(|r| r.id == 1).unwrap();
-        assert_eq!(record.require::<Pose>().unwrap().translation[0], x);
+        let bytes = fetch(&server, play, uid);
+        let raw = decompress_fcook_if_zstd(&bytes).unwrap();
+        let decoded = entry
+            .decode_cell_v8(uid, &raw, &columns::scene_registry().unwrap())
+            .unwrap();
+        assert_eq!(
+            decoded
+                .shared
+                .iter()
+                .find(|b| b.key == "models")
+                .unwrap()
+                .rows,
+            1
+        );
+        let batch = decoded.batches.iter().find(|b| b.ids.contains(&1)).unwrap();
+        let row = batch.ids.iter().position(|&id| id == 1).unwrap();
+        let pose = batch
+            .columns
+            .iter()
+            .find(|c| c.key == "falx.transform")
+            .unwrap();
+        assert_eq!(pose.read_fixed::<Pose>().unwrap()[row].translation[0], x);
     }
     assert_eq!(server.store.read_file(&path).unwrap(), before);
     assert_eq!(
@@ -285,7 +295,13 @@ fn map_versions_isolate_play_incremental_and_repair() {
     assert_eq!(fetch(&server, &global, uid), original);
     let release = open(&server, Purpose::Release, vec![]);
     let cooked = server.get_or_cook_fcook(CookPlatform::Pc, uid).unwrap();
-    assert!(read(&release).decode_cell(uid, &cooked.bytes).is_ok());
+    read(&release)
+        .prepare_cell_v8(
+            uid,
+            &decompress_fcook_if_zstd(&cooked.bytes).unwrap(),
+            &columns::scene_registry().unwrap(),
+        )
+        .unwrap();
     assert!(
         server
             .get_or_cook_fcook(CookPlatform::Pc, AssetUid::generate(42, 8))
@@ -390,11 +406,7 @@ pub(super) fn network_pair(
         data
     };
     let directory = get(manifest);
-    let entry = if server.maps.columns.is_some() {
-        MapEntry::decode_v8(&directory).unwrap()
-    } else {
-        MapEntry::decode(&directory).unwrap()
-    };
+    let entry = MapEntry::decode(&directory).unwrap();
     let uid = entry
         .manifest
         .cells
@@ -403,7 +415,7 @@ pub(super) fn network_pair(
     let bytes = get(uid);
     shutdown.stop();
     worker.join().unwrap().unwrap();
-    if server.maps.columns.is_some() {
+    {
         let raw = decompress_fcook_if_zstd(&bytes).unwrap();
         let registry = columns::scene_registry().unwrap();
         entry.prepare_cell_v8(uid, &raw, &registry).unwrap();
@@ -414,12 +426,6 @@ pub(super) fn network_pair(
                 .dependencies
                 .iter()
                 .any(|d| d.uid == builtin_uids::cube_mesh())
-        );
-    } else {
-        let decoded = entry.decode_cell(uid, &bytes).unwrap();
-        assert_eq!(
-            decoded.models[0].definition.levels[0].geometry,
-            builtin_uids::cube_mesh()
         );
     }
     let trace = requests.lock().unwrap();
@@ -436,23 +442,8 @@ use falx_runtime::{
 
 #[test]
 fn editor_drag_reopen_conflict_and_publish_retry() {
-    drag_reopen(false);
-}
-
-#[test]
-fn v8_editor_drag_reopen_conflict_and_publish_retry() {
-    drag_reopen(true);
-}
-
-fn drag_reopen(columns: bool) {
     let dir = super::super::tests::create_temp_project("editor-transactions");
-    let connect = || {
-        let mut server = ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
-        if columns {
-            server.maps.columns = Some(ColumnCook::new);
-        }
-        server
-    };
+    let connect = || ProjectServer::open(dir.clone(), dir.clone(), false).unwrap();
     let server = connect();
     let map = server.state.read().unwrap().startup_scene();
     let path = server

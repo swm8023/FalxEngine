@@ -168,7 +168,10 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
     let settings: serde_json::Value = serde_json::from_slice(&settings.body).unwrap();
     let files = settings["files"].as_object().unwrap();
     assert!(files.contains_key("project.toml") && !files.contains_key(&path));
-    assert_eq!(server.api_document(Some("root=1&revision=stale")).status, 409);
+    assert_eq!(
+        server.api_document(Some("root=1&revision=stale")).status,
+        409
+    );
     assert_eq!(server.api_document(Some("root=1&uid=invalid")).status, 400);
     assert_eq!(server.api_document(None).status, 400);
     doc.next_id = 4;
@@ -208,14 +211,15 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
     w.streaming_state_mut().unwrap().camera_streaming_enabled = false;
     assert!(w.pin_cell(first.cell_id));
     app.simulate(0.016).unwrap();
-    assert!(
-        session
-            .demand(first.cell_uid, ResourceKind::Cell)
-            .unwrap()
-    );
+    assert!(session.demand(first.cell_uid, ResourceKind::Cell).unwrap());
     assert_eq!(serve(&server, &mut app, &mut session).len(), 1);
     app.simulate(0.016).unwrap();
     let w = &app.worlds[&id];
+    let stats = w.streaming_state().unwrap().mount_stats.columns;
+    assert_eq!(
+        (stats.batches, stats.reserved_rows, stats.models),
+        (1, 2, 1)
+    );
     let e = w.resolve_instance_path(&[1]).unwrap();
     let old = w.ecs.get::<MeshRenderer>(e).unwrap().handle();
     assert!(w.ecs.get::<MeshRenderer>(e).is_some());
@@ -290,7 +294,8 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
         .cells
         .iter()
         .find(|s| s.cell_uid == dst)
-        .unwrap();
+        .unwrap()
+        .clone();
     assert!(w.pin_cell(next.cell_id));
     app.simulate(0.016).unwrap();
     assert!(session.demand(dst, ResourceKind::Cell).unwrap());
@@ -301,6 +306,22 @@ fn map_session_saves_to_a_cold_cell_then_mounts_the_new_revision() {
     assert_eq!(w.ecs.get::<Pose>(restored), Some(&moved));
     assert_eq!(w.ecs.get::<MeshRenderer>(restored).unwrap().handle(), old);
     assert_eq!(w.ecs.resource::<MeshDescriptors>().references(old), 2);
+    session.stop(&mut app);
+    let mut reopened = MapSession::new(tx.base().clone(), None).unwrap();
+    let mut fresh = Application::default();
+    serve(&server, &mut fresh, &mut reopened);
+    let w = fresh.worlds.get_mut(&id).unwrap();
+    w.streaming_state_mut().unwrap().camera_streaming_enabled = false;
+    assert!(w.pin_cell(next.cell_id));
+    fresh.simulate(0.016).unwrap();
+    assert!(reopened.demand(dst, ResourceKind::Cell).unwrap());
+    serve(&server, &mut fresh, &mut reopened);
+    fresh.simulate(0.016).unwrap();
+    let w = &fresh.worlds[&id];
+    assert_eq!(
+        w.ecs.get::<Pose>(w.resolve_instance_path(&[1]).unwrap()),
+        Some(&moved)
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -534,18 +555,16 @@ fn map_session_two_plays_cancel_switch_and_stop() {
     let observe = |directory: &MapEntry, receipt: &serde_json::Value| {
         let mut runtime = Application::default();
         let uid = directory.manifest.persistent_cell;
-        let file = directory
-            .decode_cell(uid, &fetch(&server, receipt, uid))
+        let reader = falx_runtime::fileloader::mount::ColumnMap::decode(
+            world_manifest_uid_for_scene(map),
+            &directory.encode().unwrap(),
+        )
+        .unwrap();
+        let root = reader
+            .prepare_cell(uid, &fetch(&server, receipt, uid))
             .unwrap();
         runtime
-            .start_play_session_world_manifest(
-                config.clone(),
-                Some(map),
-                directory.manifest.clone(),
-                &file.cell,
-                640,
-                480,
-            )
+            .mount_column_map(root, Some(config.clone()), 640, 480)
             .unwrap();
         runtime
             .play_session_mut()

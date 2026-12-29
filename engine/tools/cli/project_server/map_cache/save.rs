@@ -176,21 +176,13 @@ impl ProjectServer {
             let receipt = self.cook_map(&state, &req, None)?;
             let index = self.version_index(&receipt.version)?;
             let bytes = self.object(&index.hashes[&receipt.entry])?;
-            let entry = if index.column_version.is_some() {
-                MapEntry::decode_v8(&bytes)?
-            } else {
-                MapEntry::decode(&bytes)?
-            };
+            let entry = MapEntry::decode(&bytes)?;
             let mut cells = BTreeMap::new();
             for p in &edit.patches {
                 cells.insert(p.id()?, None);
             }
             let hierarchy = self.object(&index.hashes[&entry.hierarchy_uid])?;
-            let rows = if index.column_version.is_some() {
-                entry.decode_hierarchy_v8(&hierarchy)?
-            } else {
-                entry.decode_hierarchy(&hierarchy)?
-            };
+            let rows = entry.decode_hierarchy(&hierarchy)?;
             for row in rows {
                 if let Some(cell) = cells.get_mut(&row.id) {
                     *cell = row.cell;

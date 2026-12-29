@@ -466,9 +466,9 @@ mod tests {
         fileloader::{
             cooked::{CellAsset, CellId, StreamingBucketConfig, WorldManifest},
             ecs_asset::{PersistentId, Record},
-            mount::MapFile,
+            mount::ColumnMap,
             uid::AssetUid,
-            world_format::cell_codec::{DecodedCell, MapEntry, Purpose, digest},
+            world_format::cell_codec::{MapEntry, Purpose, digest},
         },
         foundation::{TargetId, ViewId, WorldId},
         scene::{AssetStore, CellMembership, Name, World, components::Hierarchy},
@@ -490,11 +490,15 @@ mod tests {
             entities: vec![row(1, None, 10), row(7, Some(1), 42)],
             ..Default::default()
         };
-        let bytes = DecodedCell::build(uid("map"), uid("root"), cell, &Default::default())
-            .unwrap()
-            .encode()
-            .unwrap();
         for purpose in [Purpose::Edit, Purpose::Play, Purpose::Release] {
+            let bytes = crate::fileloader::world_format::columns::fixture::encode(
+                uid("map"),
+                uid("root"),
+                &cell,
+                &Default::default(),
+                purpose,
+            )
+            .unwrap();
             let entry = MapEntry {
                 manifest: WorldManifest {
                     world_uid: uid("map"),
@@ -518,9 +522,9 @@ mod tests {
                 ]
                 .into(),
             };
-            let file = MapFile::decode(uid("entry"), &entry.encode().unwrap()).unwrap();
-            let root = file.decode_cell(uid("root"), &bytes).unwrap();
-            let w = World::from_map(
+            let file = ColumnMap::decode(uid("entry"), &entry.encode().unwrap()).unwrap();
+            let root = file.prepare_cell(uid("root"), &bytes).unwrap();
+            let w = World::from_column_map(
                 WorldId(1),
                 root,
                 &AssetStore::default(),
@@ -712,18 +716,16 @@ mod tests {
         w.source_id_to_entity.insert(1, saved);
         let records = [row(2, Some(3), 0), row(3, Some(1), 1), row(4, Some(9), 0)];
         let before = w.ecs.entity_count();
-        let result = w.spawn_cell_records(
+        let result = w.spawn_source_records(
             FilePlacement {
                 id: CellId::PERSISTENT,
                 owner: None,
                 local_offset: Default::default(),
                 groups: None,
-                decoded: None,
                 models: &Default::default(),
                 skip: None,
             },
             &records,
-            Vec::new(),
             &AssetStore::default(),
             TargetId(1),
         );
@@ -806,18 +808,16 @@ mod tests {
             ..Default::default()
         });
         let (ids, _, _) = w
-            .spawn_cell_records(
+            .spawn_source_records(
                 FilePlacement {
                     id: CellId(4),
                     owner: Some(anchor),
                     local_offset: offset,
                     groups: None,
-                    decoded: None,
                     models: &Default::default(),
                     skip: None,
                 },
                 &rows,
-                Vec::new(),
                 &AssetStore::default(),
                 TargetId(1),
             )
@@ -895,18 +895,16 @@ mod tests {
         cell.entities.push(child);
         COMPOSITIONS.set(0);
         let (ids, _, _) = world
-            .spawn_cell_records(
+            .spawn_source_records(
                 FilePlacement {
                     id: cell.cell_id,
                     owner: None,
                     local_offset: offset,
                     groups: None,
-                    decoded: None,
                     models: &cell.models,
                     skip: Some(&[1].into()),
                 },
                 &cell.entities,
-                Vec::new(),
                 &store,
                 TargetId(1),
             )

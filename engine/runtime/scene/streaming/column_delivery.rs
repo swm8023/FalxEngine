@@ -144,7 +144,7 @@ impl World {
                 if !siblings.is_empty()
                     || file.id.is_persistent()
                     || request.lease.uid != file.uid
-                    || !dir.is_some_and(|d| Arc::ptr_eq(&d.file.entry, &file.map.file.entry))
+                    || !dir.is_some_and(|d| Arc::ptr_eq(&d.file.entry, &file.map.entry))
                 {
                     return false;
                 }
@@ -163,7 +163,7 @@ impl World {
                                 || d.file.entry.purpose != entry.purpose
                         })
                     || (request.lease.kind == ResourceKind::WorldManifest
-                        && request.lease.uid != file.map.file.uid)
+                        && request.lease.uid != file.map.uid)
                     || dir.is_some_and(|d| {
                         d.file.entry.revision == entry.revision
                             || d.file.entry.platform != entry.platform
@@ -177,11 +177,8 @@ impl World {
                 let mut next = Directory::columns(file, dir.map_or(1, |d| d.revision + 1));
                 for child in siblings {
                     if child.id.is_persistent()
-                        || !Arc::ptr_eq(&next.file.entry, &child.map.file.entry)
-                        || next
-                            .cells
-                            .insert(child.uid, CellFile::Columns(child))
-                            .is_some()
+                        || !Arc::ptr_eq(&next.file.entry, &child.map.entry)
+                        || next.cells.insert(child.uid, child).is_some()
                     {
                         return false;
                     }
@@ -314,12 +311,68 @@ impl World {
         Ok(())
     }
 
+    // A store revision can arrive before its Cells and is not itself a
+    // publication. Submit a fresh request for all live placements together.
+    fn queue_cached_replacements(&mut self, decisions: &[LevelDecision], store: &AssetStore) {
+        let mut seen = std::collections::HashSet::new();
+        for d in decisions.iter().filter(|d| d.requested) {
+            let Some(dir) = self.column_directory(d.scene) else {
+                continue;
+            };
+            let Some(previous) = dir.store_version else {
+                continue;
+            };
+            let Some((version, manifest)) = store.world_manifest_by_uid(dir.file.uid) else {
+                continue;
+            };
+            if version == previous
+                || seen.contains(&d.scene)
+                || store.manifest_for_scene(d.scene) != Some(dir.file.uid)
+            {
+                continue;
+            }
+            let Some(request) = self.level_column_request(d.anchor) else {
+                continue;
+            };
+            seen.insert(d.scene);
+            let Ok(Some(root)) = store.map_cell(&manifest, manifest.persistent_cell) else {
+                continue;
+            };
+            if root.map.revision == dir.file.entry.revision {
+                continue;
+            }
+            let files = self.ecs.resource::<MountedFiles>();
+            let mut children = Vec::new();
+            for desc in &manifest.cells {
+                if decisions
+                    .iter()
+                    .filter(|target| target.requested && target.scene == d.scene)
+                    .any(|target| {
+                        files
+                            .placements
+                            .get(&target.anchor)
+                            .and_then(|p| p.cells.get(&desc.cell_id))
+                            .is_some_and(|id| files.mounted.contains_key(id))
+                    })
+                    && let Ok(Some(file)) = store.map_cell(&manifest, desc.cell_uid)
+                {
+                    children.push(file);
+                }
+            }
+            if self.queue_columns(DeliverColumns(request, root, children)) {
+                let mut inbox = self.ecs.resource_mut::<Inbox>();
+                inbox.levels.get_mut(&d.scene).unwrap().1.store_version = Some(version);
+            }
+        }
+    }
+
     pub(super) fn commit_column_levels(
         &mut self,
         decisions: &[LevelDecision],
         store: &AssetStore,
         life: &mut AssetLifecycleManager,
     ) -> HashMap<Entity, Option<String>> {
+        self.queue_cached_replacements(decisions, store);
         let mut blocked = HashMap::new();
         let Some(mut inbox) = self.ecs.get_resource_mut::<Inbox>() else {
             return blocked;
@@ -353,10 +406,14 @@ impl World {
             match self.swap_columns(&targets, &directory, store, life) {
                 Ok(true) => self.put_directory(directory),
                 Ok(false) => {
-                    self.ecs
-                        .resource_mut::<Inbox>()
-                        .levels
-                        .insert(map, (request, directory));
+                    // Re-read a deferred store replacement next tick. A newer
+                    // slot or a change to the resident set supersedes it.
+                    if directory.store_version.is_none() {
+                        self.ecs
+                            .resource_mut::<Inbox>()
+                            .levels
+                            .insert(map, (request, directory));
+                    }
                     blocked.insert(origin, None);
                 }
                 Err(error) => {
@@ -402,7 +459,7 @@ impl World {
                 if let Some(&id) = old.cells.get(&desc.cell_id)
                     && files.mounted.contains_key(&id)
                 {
-                    let Some(CellFile::Columns(child)) = dir.cells.get(&desc.cell_uid) else {
+                    let Some(child) = dir.cells.get(&desc.cell_uid) else {
                         return Err(Error(format!(
                             "missing resident replacement Cell {}",
                             desc.cell_uid
@@ -416,9 +473,7 @@ impl World {
                     children.push((id, child, active && desc.always_loaded, pins));
                 }
             }
-            let CellFile::Columns(root) = &dir.cells[&manifest.persistent_cell] else {
-                unreachable!()
-            };
+            let root = &dir.cells[&manifest.persistent_cell];
             rows += root.rows;
             plans.push((anchor, active, root, children));
         }

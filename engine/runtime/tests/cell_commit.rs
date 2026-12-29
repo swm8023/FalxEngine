@@ -112,8 +112,8 @@ fn v8_directory_reaches_world_with_complete_root_and_camera() -> Result<()> {
         0,
         vec![batch(&[&camera], &[[1, 0]])?, batch(&[&row(1)], &[[0, 0]])?],
     )?;
-    let bytes = directory(map, &root).encode_v8()?;
-    let entry = MapEntry::decode_v8(&bytes)?;
+    let bytes = directory(map, &root).encode()?;
+    let entry = MapEntry::decode(&bytes)?;
     entry.prepare_cell_v8(root.0, &root.1, &scene_registry()?)?;
     let file = ColumnMap::decode(uid("entry"), &bytes)?;
     let cell = file.prepare_cell(root.0, &root.1)?;
@@ -168,7 +168,7 @@ fn describe(entry: &mut MapEntry, detail: &Wire, local: u32, count: u32) {
 fn open(entry: &MapEntry) -> Result<ColumnMap> {
     ColumnMap::decode(
         uid(&format!("entry-{}", entry.manifest.world_uid)),
-        &entry.encode_v8()?,
+        &entry.encode()?,
     )
 }
 

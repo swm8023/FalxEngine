@@ -4,7 +4,7 @@ use crate::ecs::{
 };
 use crate::fileloader::{
     cooked::{
-        CellAsset, CellId, IblAsset, LightData, MeshAsset, PreparedRecord, ReflectionProbe,
+        CellAsset, CellId, IblAsset, LightData, MeshAsset, ReflectionProbe, RenderBundle,
         ResolvedMaterialV2, SceneAsset, WorldManifest,
     },
     ecs_asset::{PersistentId, Record},
@@ -103,7 +103,6 @@ struct FilePlacement<'a> {
     owner: Option<Entity>,
     local_offset: Transform,
     groups: Option<&'a HashMap<u32, u32>>,
-    decoded: Option<&'a crate::fileloader::mount::MapCell>,
     models: &'a std::collections::BTreeMap<
         crate::fileloader::uid::AssetUid,
         components::MeshDefinition,
@@ -449,11 +448,10 @@ impl World {
         }
     }
 
-    fn spawn_cell_records(
+    fn spawn_source_records(
         &mut self,
         placement: FilePlacement<'_>,
         records: &[Record],
-        prepared: Vec<PreparedRecord>,
         store: &AssetStore,
         target: TargetId,
     ) -> Result<(Vec<Entity>, Vec<Entity>, Option<Entity>)> {
@@ -462,50 +460,20 @@ impl World {
             owner,
             local_offset,
             groups,
-            decoded,
             models,
             skip,
         } = placement;
         let include = |row: &Record| skip.is_none_or(|ids| !ids.contains(&row.id));
-        if decoded.is_some() {
-            for row in &prepared {
-                if let Some(lod) = &row.lod {
-                    for g in [lod.parent_group, lod.represents_group]
-                        .into_iter()
-                        .flatten()
-                    {
-                        ensure(
-                            groups.map_or_else(
-                                || {
-                                    self.group_residency()
-                                        .is_some_and(|table| table.get(g).is_some())
-                                },
-                                |ids| ids.contains_key(&g),
-                            ),
-                            "Cell references unknown HLOD group",
-                        )?;
-                    }
-                }
-            }
-        }
-        let edit = decoded.map_or_else(
-            || self.source_editing(),
-            |file| {
-                file.file.entry.purpose
-                    == crate::fileloader::world_format::cell_codec::Purpose::Edit
-            },
-        );
-        // Flat Level files normally arrive in order and can spawn directly with
-        // their placement parent. Queue shuffled roots with the other links.
+        let edit = self.source_editing();
         let defer_roots = owner.is_some()
-            && !prepared
+            && !records
                 .iter()
-                .filter(|r| r.hierarchy.parent.is_none())
-                .map(|r| r.hierarchy.order)
+                .filter_map(|r| r.read::<components::Hierarchy>().ok().flatten())
+                .filter(|h| h.parent.is_none())
+                .map(|h| h.order)
                 .is_sorted();
         let mut source_models = Vec::new();
         let mut fixed_spheres = Vec::new();
-        let mut prepared = prepared.into_iter();
         let mut parents = Vec::new();
         let mut spawned = Vec::with_capacity(records.len());
         let mut cameras = Vec::new();
@@ -521,15 +489,10 @@ impl World {
         let space = (local_offset.rotation != [0.; 3] || local_offset.scale != [1.; 3])
             .then(|| hierarchy::CellSpace::new(cell_id, offset));
         let result = (|| -> Result<()> {
-            for (index, row) in records.iter().enumerate() {
-                let PreparedRecord {
-                    render: e,
-                    hierarchy,
-                    lod,
-                } = match prepared.next() {
-                    Some(record) => record,
-                    None => PreparedRecord::project(row)?,
-                };
+            for row in records {
+                let hierarchy = row.require::<components::Hierarchy>()?;
+                let e = RenderBundle::project_with_parent(row, hierarchy.parent)?;
+                let lod = row.read::<LodSpec>()?;
                 if !include(row) {
                     continue;
                 }
@@ -549,9 +512,8 @@ impl World {
                 );
                 let order = hierarchy.order;
                 let root_parent = owner.filter(|_| e.parent.is_none() && !defer_roots);
-                let refs = decoded.map(|file| &file.data.instances[index]);
                 let model = e.mesh_renderer.as_ref().and_then(|m| models.get(&m.mesh));
-                let uses_model = model.is_some() || refs.is_some_and(|r| r.model.is_some());
+                let uses_model = model.is_some();
                 let entity = if edit {
                     self.spawn_at((base, hierarchy), root_parent, space.as_ref())
                 } else {
@@ -590,17 +552,11 @@ impl World {
                     }
                     // Only the edit World needs exact inheritance/override provenance.
                     // Level anchors still use their authored streaming distances.
-                    if decoded.is_some_and(|f| {
-                        f.file.entry.purpose
-                            == crate::fileloader::world_format::cell_codec::Purpose::Edit
-                    }) || row.components.contains_key("falx.level")
-                    {
+                    if edit || row.components.contains_key("falx.level") {
                         self.ecs.entity_mut(entity).insert(spec.clone());
                     }
                 }
-                if decoded.is_none()
-                    && let Some(spec) = e.mesh_renderer
-                {
+                if let Some(spec) = e.mesh_renderer {
                     if let Some(definition) = model {
                         source_models.push((entity, definition, spec, lod));
                     } else {
@@ -611,7 +567,7 @@ impl World {
                     parents.push((entity, e.parent, order));
                 }
                 for (key, value) in &row.components {
-                    if !PreparedRecord::projected(key) {
+                    if !crate::fileloader::cooked::render_field(key) {
                         (components::registry().get(key)?.insert)(&mut self.ecs, entity, value)?;
                     }
                 }
@@ -721,31 +677,6 @@ impl World {
                     self.remap_groups(entity, ids);
                 }
             }
-            if let Some(file) = decoded {
-                let mut entities = spawned.iter().copied();
-                let destinations: Vec<_> = records
-                    .iter()
-                    .map(|row| if include(row) { entities.next() } else { None })
-                    .collect();
-                streaming::install_placed_cell_models(
-                    &mut self.ecs,
-                    &file.file.entry.platform,
-                    &file.data,
-                    &destinations,
-                    placement,
-                )?;
-                if let Some(ids) = groups {
-                    for (&entity, refs) in destinations.iter().zip(&file.data.instances) {
-                        if let Some(e) = entity
-                            && refs.model.is_some()
-                        {
-                            self.remap_groups(e, ids);
-                        }
-                    }
-                }
-            }
-            // Both source and decoded model selection are now known. A single
-            // unbounded tier, or a pure Level anchor, has no LOD sphere to track.
             if let Some(owner) = owner
                 && !fixed_spheres.is_empty()
             {
@@ -1111,13 +1042,7 @@ impl World {
     ) -> Result<Self> {
         let manifest = manifest.into();
         manifest.validate()?;
-        let root = store.map_cell(&manifest, manifest.persistent_cell)?;
-        let persistent_cell = root
-            .as_ref()
-            .map_or(persistent_cell, |r| r.data.cell.as_ref());
-        if root.is_none() {
-            persistent_cell.validate()?;
-        }
+        persistent_cell.validate()?;
         ensure(
             persistent_cell.cell_id.is_persistent(),
             "world entry must reference Cell 0",
@@ -1125,22 +1050,16 @@ impl World {
         let mut world = Self::new(id);
         world.post_process = manifest.post_process;
         world.init_world_streaming(manifest);
-        let (_, cameras, main_camera) = world.spawn_cell_records(
+        let (_, cameras, main_camera) = world.spawn_source_records(
             FilePlacement {
                 id: CellId::PERSISTENT,
                 owner: None,
                 local_offset: persistent_cell.local_offset,
                 groups: None,
-                decoded: root.as_ref(),
                 models: &persistent_cell.models,
                 skip: None,
             },
             &persistent_cell.entities,
-            if root.is_some() {
-                persistent_cell.prepare_mount(true)?
-            } else {
-                Vec::new()
-            },
             store,
             target,
         )?;
@@ -1229,18 +1148,16 @@ impl World {
                 "Post-processing bypassed on Android Vulkan: compatibility mode. Project settings retained."
             );
         }
-        let (_, mut cameras, main_camera) = world.spawn_cell_records(
+        let (_, mut cameras, main_camera) = world.spawn_source_records(
             FilePlacement {
                 id: CellId::PERSISTENT,
                 owner: None,
                 local_offset: Transform::default(),
                 groups: None,
-                decoded: None,
                 models: &scene.models,
                 skip: None,
             },
             &scene.entities,
-            Vec::new(),
             store,
             target,
         )?;

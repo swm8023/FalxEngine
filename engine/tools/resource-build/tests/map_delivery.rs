@@ -70,7 +70,7 @@ fn build(id: u64, platform: CookPlatform, purpose: Purpose) -> Result<BuiltMap> 
     let path = &registry.get(uid(id)).unwrap().source_file;
     let mut scene = falx_build::project::SceneToml::parse(path, &files[path])?;
     let cook = ColumnCook::new()?;
-    resolve_map_source(&mut scene, purpose, Some(&cook), &registry, &|p| {
+    resolve_map_source(&mut scene, purpose, &cook, &registry, &|p| {
         Ok(files[p].clone())
     })?;
     cook.build_map_incremental(
@@ -108,10 +108,10 @@ fn release_index_reads_columns_on_demand_and_retries_a_damaged_cell() -> Result<
         let manifest = world_manifest_uid_for_scene(uid(1));
         let directory = ready(pak.read_entry_bytes(manifest))?;
         assert!(is_zstd_fcook(&directory));
-        let entry = MapEntry::decode_v8(&directory)?;
+        let entry = MapEntry::decode(&directory)?;
         assert_eq!(entry.platform, platform.as_str());
         assert_eq!(entry.purpose, Purpose::Release);
-        assert_eq!(entry.decode_hierarchy_v8(&map.hierarchy)?.len(), 1);
+        assert_eq!(entry.decode_hierarchy(&map.hierarchy)?.len(), 1);
         let cell = entry.manifest.persistent_cell;
         assert_eq!(pak.entries()[&manifest].dependencies, [cell]);
         assert_eq!(pak.entries()[&cell].dependencies, [uid(2)]);
@@ -149,7 +149,7 @@ fn release_index_reads_columns_on_demand_and_retries_a_damaged_cell() -> Result<
         assert_eq!(requests.len(), 1);
         let (generation, ticket, uid) = requests[0];
         assert_eq!(uid, external);
-        let entry = MapEntry::decode_v8(&ready(pak.read_entry_bytes(uid))?)?;
+        let entry = MapEntry::decode(&ready(pak.read_entry_bytes(uid))?)?;
         let persistent = entry.manifest.persistent_cell;
         assert_ne!(persistent, cell);
         assert!(stream.complete_ticket(

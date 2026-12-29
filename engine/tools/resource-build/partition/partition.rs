@@ -9,7 +9,6 @@ use crate::{meta::CookPlatform, registry::AssetRegistry};
 use falx_runtime::fileloader::world_format::cell_codec::*;
 use falx_runtime::{
     fileloader::{
-        cooked::SceneAsset,
         ecs_asset::{Document, FalxComponent, Record, Registry},
         uid::AssetUid,
         world_format::{
@@ -54,33 +53,7 @@ pub fn needs_world_partition(doc: &Document) -> bool {
         .any(|r| r.components.contains_key(CellBox::KEY))
 }
 
-/// Partition a loaded Play snapshot without opening external Levels or model payloads.
-/// Already-cooked scene settings override manifest defaults just as in the release cook.
-pub fn partition_scene_asset(
-    uid: AssetUid,
-    scene: &SceneAsset,
-    registry: &AssetRegistry,
-) -> Result<Option<PartitionedWorld>> {
-    let doc = crate::project::SceneToml::from_cooked(uid, scene);
-    let mut partition = partition_scene(&doc.0, registry)?;
-    if let Some(part) = &mut partition {
-        part.manifest.lighting_path = scene.lighting_path;
-        part.manifest.post_process = scene.post_process;
-    }
-    Ok(partition)
-}
-
-/// Partitions `doc` into `WorldManifest` (`FLXWLD01`) + persistent `Cell 0` + streamable
-/// `CellAsset` files.
-/// Returns `Ok(None)` when `doc` is a standard unpartitioned single scene (zero-migration path).
-pub fn partition_scene_document(
-    doc: &Document,
-    registry: &AssetRegistry,
-    _read_file: &dyn Fn(&str) -> Result<Vec<u8>>,
-) -> Result<Option<PartitionedWorld>> {
-    partition_scene(doc, registry)
-}
-
+#[cfg(test)]
 fn partition_scene(doc: &Document, registry: &AssetRegistry) -> Result<Option<PartitionedWorld>> {
     if !needs_world_partition(doc) {
         return Ok(None);
@@ -115,7 +88,7 @@ fn partition_normalized(
             inherited_layers: Default::default(),
         }]
     };
-    // Collection must see module payloads on domain markers. The v7 CellAsset
+    // Collection must see module payloads on domain markers. The source
     // validator used by bucketing knows just the built-in scene registry.
     let mut extensions = if has_extensions {
         take_extensions(units.iter_mut().flat_map(|u| &mut u.records))
@@ -243,7 +216,6 @@ pub(crate) fn column_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::Source;
     use falx_runtime::{
         fileloader::{cooked::LightKind, ecs_asset::Record, world_format::LodMetric},
         scene::components::{
@@ -362,11 +334,7 @@ mod tests {
         doc.normalize().unwrap();
 
         let reg = AssetRegistry::default();
-        let part = partition_scene_document(&doc, &reg, &|_| {
-            Err(falx_runtime::foundation::Error("unexpected read".into()))
-        })
-        .unwrap()
-        .unwrap();
+        let part = partition_scene(&doc, &reg).unwrap().unwrap();
 
         // Cell 0 contains ONLY SunLight & MainCamera (zero local lights, scripts, or UIs!).
         let cell0_names: Vec<String> = part
@@ -451,11 +419,9 @@ mod tests {
             mode: CellBoxMode::Persistent,
             ..Default::default()
         });
-        let part = partition_scene_document(&doc, &AssetRegistry::default(), &|_| {
-            panic!("partitioning the parent must never read a child scene")
-        })
-        .unwrap()
-        .unwrap();
+        let part = partition_scene(&doc, &AssetRegistry::default())
+            .unwrap()
+            .unwrap();
         let cells = &part.persistent_cell.entities;
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].require::<LevelRefSpec>().unwrap().scene, child);
@@ -470,9 +436,11 @@ mod tests {
             enabled: true,
             ..Default::default()
         });
+        use falx_runtime::fileloader::uid::{PackagePath, ResourceKind};
+        let child = AssetUid::deterministic("part.ref", "child");
         let mut anchor = make_entity(42, "Outpost", None, 0, [180., 0., -40.]);
         anchor.put(LevelRefSpec {
-            scene: AssetUid::deterministic("part.ref", "child"),
+            scene: child,
             data_layers: vec!["outpost".into()],
         });
         anchor.put(LodSpec {
@@ -481,21 +449,46 @@ mod tests {
         });
         doc.entities = vec![anchor];
         doc.normalize().unwrap();
-        let reg = AssetRegistry::default();
-        let offline = partition_scene_document(&doc, &reg, &|_| panic!("unexpected read"))
+        let mut reg = AssetRegistry::default();
+        reg.insert(crate::registry::AssetRecord {
+            uid: child,
+            kind: ResourceKind::Scene,
+            package_path: PackagePath::parse("/assets/scenes/outpost").unwrap(),
+            source_hash: "outpost-v1".into(),
+            source_file: "assets/scenes/outpost.scene.toml".into(),
+            meta_file: None,
+            sub_index: None,
+            sub_name: None,
+            is_builtin: false,
+        })
+        .unwrap();
+        let play = ColumnCook::new()
             .unwrap()
+            .build_map_incremental(
+                &doc,
+                &reg,
+                CookPlatform::Pc,
+                Purpose::Play,
+                &Default::default(),
+                |_| panic!("unexpected read"),
+            )
             .unwrap();
-        let scene = Source::<false>(doc).to_cooked().unwrap();
-        let loaded = SceneAsset::decode(&scene.encode().unwrap()).unwrap();
-        let play = partition_scene_asset(world_uid, &loaded, &reg)
-            .unwrap()
-            .unwrap();
-        assert_eq!(play.manifest, offline.manifest);
-        assert_eq!(play.cells, offline.cells);
-        let desc = &play.manifest.cells[0];
+        assert!(play.dependencies.contains(&child));
+        let offline = partition_scene(&doc, &reg).unwrap().unwrap();
+        assert_eq!(play.entry.manifest, offline.manifest);
+        let desc = &play.entry.manifest.cells[0];
         assert_eq!(desc.bucket_range, 256.);
         assert_eq!(desc.data_layers.len(), 1);
-        let placement = &play.cells[&desc.cell_uid].entities[0];
+        let columns = play
+            .entry
+            .prepare_cell_v8(
+                desc.cell_uid,
+                &play.cells[&desc.cell_uid],
+                &columns::scene_registry().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(columns.file().source_ids().collect::<Vec<_>>(), [42]);
+        let placement = &offline.cells[&desc.cell_uid].entities[0];
         assert_eq!(placement.id, 42);
         assert_eq!(
             placement.require::<Pose>().unwrap().translation,
@@ -556,9 +549,7 @@ mod tests {
         doc.normalize().unwrap();
 
         let reg = AssetRegistry::default();
-        let part = partition_scene_document(&doc, &reg, &|_| unreachable!())
-            .unwrap()
-            .unwrap();
+        let part = partition_scene(&doc, &reg).unwrap().unwrap();
         assert_eq!(part.manifest.groups.len(), 2);
         // Parent group 100 comes before child group 10!
         assert_eq!(part.manifest.groups[0].group_id, 100);
@@ -577,7 +568,7 @@ mod tests {
             ..LodSpec::default()
         });
         orphan.entities.push(bad_child);
-        assert!(partition_scene_document(&orphan, &reg, &|_| unreachable!()).is_err());
+        assert!(partition_scene(&orphan, &reg).is_err());
 
         // Negative 2: Cyclic HLOD chain (group 10 -> 100 -> 10)
         let mut cyclic = doc.clone();
@@ -588,7 +579,7 @@ mod tests {
             split_threshold: Some(320.0),
             ..LodSpec::default()
         });
-        assert!(partition_scene_document(&cyclic, &reg, &|_| unreachable!()).is_err());
+        assert!(partition_scene(&cyclic, &reg).is_err());
 
         // Negative 3: Duplicate representative for group 10
         let mut dup = doc.clone();
@@ -600,18 +591,14 @@ mod tests {
             ..LodSpec::default()
         });
         dup.entities.push(dup_rep);
-        assert!(partition_scene_document(&dup, &reg, &|_| unreachable!()).is_err());
+        assert!(partition_scene(&dup, &reg).is_err());
 
         // Negative 4: Unpartitioned single scene returns Ok(None) (zero-migration legacy path)
         let mut legacy = Document::new("scene", world_uid, "Legacy".into());
         legacy.next_id = 3;
         legacy.entities = vec![make_entity(1, "Cube", None, 0, [0.0; 3])];
         legacy.normalize().unwrap();
-        assert!(
-            partition_scene_document(&legacy, &reg, &|_| unreachable!())
-                .unwrap()
-                .is_none()
-        );
+        assert!(partition_scene(&legacy, &reg).unwrap().is_none());
     }
 }
 
@@ -977,63 +964,6 @@ impl ColumnFile<'_> {
     }
 }
 
-/// Provide effective inputs by persistent id, after resolving inheritance.
-/// Placement targets are references only. No external files are opened here.
-pub fn build_map(
-    source: &Document,
-    registry: &AssetRegistry,
-    platform: CookPlatform,
-    purpose: Purpose,
-    revision: &str,
-    inputs: &BTreeMap<u32, ResolvedInput>,
-) -> Result<BuiltMap> {
-    build_map_incremental(
-        source,
-        registry,
-        platform,
-        purpose,
-        revision,
-        inputs,
-        &BTreeMap::new(),
-    )
-}
-
-/// A prior Cell may only be reused if its complete validated object is available.
-/// The returned cells map contains just the newly encoded files.
-pub fn build_map_incremental(
-    source: &Document,
-    registry: &AssetRegistry,
-    platform: CookPlatform,
-    purpose: Purpose,
-    revision: &str,
-    inputs: &BTreeMap<u32, ResolvedInput>,
-    previous: &BTreeMap<AssetUid, CellBuild>,
-) -> Result<BuiltMap> {
-    let doc = if purpose == Purpose::Edit {
-        let mut d = source.clone();
-        d.normalize()?;
-        d.check_refs()?;
-        d
-    } else {
-        source.for_play()?
-    };
-    build_normalized(
-        &doc,
-        registry,
-        platform,
-        purpose,
-        MapFormat::Legacy(revision),
-        inputs,
-        previous,
-    )
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum MapFormat<'a> {
-    Legacy(&'a str),
-    Columns(&'a ColumnCook),
-}
-
 // A domain marker may disappear, promoting children from different sibling
 // lists to roots in different files. Give those roots a single source order
 // across files. The hierarchy sidecar always retains the exact authored keys.
@@ -1071,13 +1001,16 @@ pub(crate) fn build_normalized(
     registry: &AssetRegistry,
     platform: CookPlatform,
     purpose: Purpose,
-    format: MapFormat<'_>,
+    cook: &ColumnCook,
     inputs: &BTreeMap<u32, ResolvedInput>,
     previous: &BTreeMap<AssetUid, CellBuild>,
 ) -> Result<BuiltMap> {
     use components::DisplayName;
-    let has_extensions = matches!(format, MapFormat::Columns(cook)
-        if cook.registry.0.keys().any(|key| !components::registry().0.contains_key(key)));
+    let has_extensions = cook
+        .registry
+        .0
+        .keys()
+        .any(|key| !components::registry().0.contains_key(key));
     let (mut part, bounds) = partition_normalized(doc, registry, inputs, has_extensions)?;
     part.cells
         .insert(part.manifest.persistent_cell, part.persistent_cell);
@@ -1088,7 +1021,7 @@ pub(crate) fn build_normalized(
             .unwrap()
             .entities
             .clone_from(&doc.entities);
-    } else if matches!(format, MapFormat::Columns(_)) {
+    } else {
         restore_root_order(doc, &mut part.cells)?;
     }
     let mut cells = BTreeMap::new();
@@ -1100,60 +1033,23 @@ pub(crate) fn build_normalized(
         for row in &cell.entities {
             owners.insert(row.id, uid);
         }
-        if let MapFormat::Columns(cook) = format {
-            let file = ColumnFile {
-                cook,
-                inputs,
-                platform,
-                purpose,
-                owner: doc.uid,
-                assets: registry,
-            };
-            let (build, bytes) = file
-                .build(uid, cell, previous.get(&uid))
-                .map_err(|e| Error(format!("Cell {uid}: {e}")))?;
-            if let Some(bytes) = bytes {
-                cells.insert(uid, bytes);
-            }
-            dependencies.extend(build.resources.iter().copied());
-            hashes.insert(uid, build.hash.clone());
-            reuse.insert(uid, build);
-            continue;
+        let file = ColumnFile {
+            cook,
+            inputs,
+            platform,
+            purpose,
+            owner: doc.uid,
+            assets: registry,
+        };
+        let (build, bytes) = file
+            .build(uid, cell, previous.get(&uid))
+            .map_err(|e| Error(format!("Cell {uid}: {e}")))?;
+        if let Some(bytes) = bytes {
+            cells.insert(uid, bytes);
         }
-        let resolved: Vec<_> = cell.entities.iter().map(|r| inputs.get(&r.id)).collect();
-        let input = digest(
-            &serde_json::to_vec(&(
-                MAP_VERSION,
-                CELL_UID_NAMESPACE,
-                crate::cook::COOKER_VERSION,
-                platform,
-                doc.uid,
-                &doc.world_partition,
-                &cell,
-                resolved,
-            ))
-            .map_err(|e| falx_runtime::foundation::Error(e.to_string()))?,
-        );
-        if let Some(old) = previous.get(&uid).filter(|old| old.input == input) {
-            dependencies.extend(old.resources.iter().copied());
-            hashes.insert(uid, old.hash.clone());
-            reuse.insert(uid, old.clone());
-            continue;
-        }
-        let packed = DecodedCell::build(doc.uid, uid, cell, inputs)?;
-        dependencies.extend(packed.resources.iter().copied());
-        let bytes = packed.encode()?;
-        let hash = digest(&bytes);
-        hashes.insert(uid, hash.clone());
-        reuse.insert(
-            uid,
-            CellBuild {
-                input,
-                hash,
-                resources: packed.resources,
-            },
-        );
-        cells.insert(uid, bytes);
+        dependencies.extend(build.resources.iter().copied());
+        hashes.insert(uid, build.hash.clone());
+        reuse.insert(uid, build);
     }
     let mut next_order = 0;
     let mut tree = Vec::with_capacity(doc.entities.len());
@@ -1169,10 +1065,7 @@ pub(crate) fn build_normalized(
             cell: owners.get(&row.id).copied(),
         });
     }
-    let hierarchy = match format {
-        MapFormat::Legacy(_) => encode_hierarchy(&part.manifest, &tree)?,
-        MapFormat::Columns(_) => encode_hierarchy_v8(&part.manifest, &tree)?,
-    };
+    let hierarchy = encode_hierarchy(&part.manifest, &tree)?;
     let hierarchy_uid = AssetUid::deterministic("falx.hierarchy", &doc.uid.to_canonical());
     hashes.insert(hierarchy_uid, digest(&hierarchy));
     let mut entry = MapEntry {
@@ -1183,17 +1076,8 @@ pub(crate) fn build_normalized(
         hierarchy_uid,
         hashes,
     };
-    match format {
-        MapFormat::Legacy(revision) => {
-            entry.revision = revision.to_owned();
-            entry.encode()?;
-        }
-        MapFormat::Columns(_) => {
-            entry.revision =
-                column_digest(&(&entry.manifest, platform, purpose, &entry.hashes, &reuse))?;
-            entry.encode_v8()?;
-        }
-    }
+    entry.revision = column_digest(&(&entry.manifest, platform, purpose, &entry.hashes, &reuse))?;
+    entry.encode()?;
     Ok(BuiltMap {
         next_order,
         entry,

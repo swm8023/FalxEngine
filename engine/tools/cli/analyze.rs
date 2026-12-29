@@ -277,10 +277,17 @@ pub fn analyze_project_store(
                 format!("{}:world_manifest", rec.package_path.as_str()),
                 &CookedAsset::Map(map.entry.clone().into()),
             )?;
+            // Join final batch IDs back to the frozen source for startup policy.
+            // The package closure itself comes only from the encoded dependency table.
+            let records: BTreeMap<_, _> = scene.entities.iter().map(|r| (r.id, r)).collect();
+            let columns = falx_runtime::fileloader::world_format::columns::scene_registry()?;
             for (cell_uid, bytes) in &map.cells {
-                let cell = part.decode_cell(*cell_uid, bytes)?;
+                let cell = part.decode_cell_v8(*cell_uid, bytes, &columns)?;
                 if uid == manifest.entry_scene && entry_root_containers.contains(cell_uid) {
-                    for row in &cell.cell.entities {
+                    for id in cell.batches.iter().flat_map(|batch| &batch.ids) {
+                        let row = records.get(id).ok_or_else(|| {
+                            format!("missing source row {id} for Cell {cell_uid}")
+                        })?;
                         let mut required = row.startup_dependencies();
                         let mut initial: BTreeSet<_> = row
                             .initial_stream_dependencies()
@@ -313,12 +320,12 @@ pub fn analyze_project_store(
                 let suffix = if *cell_uid == persistent_uid {
                     "cell_0".to_string()
                 } else {
-                    format!("cell/{}", cell.cell.name)
+                    format!("cell/{}", cell.name)
                 };
                 record_virtual(
                     *cell_uid,
                     format!("{}:{suffix}", rec.package_path.as_str()),
-                    &CookedAsset::MapCell(cell.into(), part.hashes[cell_uid].clone()),
+                    &CookedAsset::decode(ResourceKind::Cell, bytes)?,
                 )?;
             }
         }

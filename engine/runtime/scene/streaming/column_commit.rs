@@ -298,7 +298,7 @@ impl World {
                     .column_directory(b.manifest().world_uid)
                     .is_some_and(|dir| {
                         Arc::ptr_eq(&dir.manifest, b.manifest())
-                            && Arc::ptr_eq(&dir.file.entry, &file.map.file.entry)
+                            && Arc::ptr_eq(&dir.file.entry, &file.map.entry)
                     })
                 && b.status == super::super::CellStatus::Loading
                 && b.cell_lease.is_some_and(|l| l.uid == file.uid)

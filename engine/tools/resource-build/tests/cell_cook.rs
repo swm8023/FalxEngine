@@ -200,14 +200,31 @@ fn unpartitioned_scene_has_three_independent_v8_files() -> Result<()> {
     )?;
     let resident = built.entry.manifest.persistent_cell;
     assert_eq!(built.cells.len(), 1);
-    let directory = built.entry.encode_v8()?;
+    let directory = built.entry.encode()?;
     for raw in [&built.cells[&resident], &built.hierarchy, &directory] {
         assert_eq!(raw[8..12], VERSION.to_le_bytes());
     }
-    let entry = MapEntry::decode_v8(&directory)?;
-    assert!(MapEntry::decode(&directory).is_err());
-    assert!(MapEntry::decode_v8(&entry.encode()?).is_err());
-    assert_eq!(entry.decode_hierarchy_v8(&built.hierarchy)?[0].order, 7);
+    let entry = MapEntry::decode(&directory)?;
+    let mut old = entry.encode()?;
+    old[8..12].copy_from_slice(&7u32.to_le_bytes());
+    assert!(
+        MapEntry::decode(&old)
+            .unwrap_err()
+            .to_string()
+            .contains("rebuild")
+    );
+    let mut old_tree = built.hierarchy.clone();
+    old_tree[8..12].copy_from_slice(&7u32.to_le_bytes());
+    let mut wrong = entry.clone();
+    wrong.hashes.insert(entry.hierarchy_uid, digest(&old_tree));
+    assert!(
+        wrong
+            .decode_hierarchy(&old_tree)
+            .unwrap_err()
+            .to_string()
+            .contains("rebuild")
+    );
+    assert_eq!(entry.decode_hierarchy(&built.hierarchy)?[0].order, 7);
     let cell = entry.decode_cell_v8(
         resident,
         &built.cells[&resident],
@@ -287,7 +304,7 @@ fn check_affine_bounds(poses: &[Pose], manual: bool, min: [f32; 3], max: [f32; 3
         &BTreeMap::new(),
         |id| project_geometry(id, "cube".into(), CookedAsset::Mesh(fallback_cube_mesh())),
     )?;
-    let tree = map.entry.decode_hierarchy_v8(&map.hierarchy)?;
+    let tree = map.entry.decode_hierarchy(&map.hierarchy)?;
     let leaf = tree.last().unwrap();
     assert_eq!(tree.len(), poses.len());
     assert_eq!(leaf.id, poses.len() as u32);
@@ -539,7 +556,7 @@ fn final_layout_uses_inherited_lod_and_preserves_explicit_defaults() -> Result<(
     let reordered = build(&doc, &assets, &BTreeMap::new(), "geo1")?;
     assert_eq!(reordered.cells, map.cells);
     assert_eq!(reordered.hierarchy, map.hierarchy);
-    assert_eq!(reordered.entry.encode_v8()?, map.entry.encode_v8()?);
+    assert_eq!(reordered.entry.encode()?, map.entry.encode()?);
     assert!(build(&doc, &assets, &map.reuse, "geo1")?.cells.is_empty());
     let changed = build(&doc, &assets, &map.reuse, "geo2")?;
     assert_ne!(changed.entry.revision, map.entry.revision);
@@ -720,7 +737,7 @@ fn filters_editor_subtrees_before_model_resolution_and_rejects_surviving_refs() 
     doc.entities[3].put(MeshRendererSpec::new(uid(60)));
     for purpose in [Purpose::Play, Purpose::Release] {
         let map = build(&doc, purpose)?;
-        let tree = map.entry.decode_hierarchy_v8(&map.hierarchy)?;
+        let tree = map.entry.decode_hierarchy(&map.hierarchy)?;
         assert_eq!(tree.len(), 1);
         assert_eq!((tree[0].id, tree[0].order), (10, 33));
         assert_eq!(map.next_order, 34);
@@ -770,8 +787,8 @@ fn schema_dependencies_and_platform_only_invalidate_affected_files() -> Result<(
             )
         };
     let initial = build(&modules, &assets, CookPlatform::Pc, &BTreeMap::new())?;
-    let dir = MapEntry::decode_v8(&initial.entry.encode_v8()?)?;
-    let tree = dir.decode_hierarchy_v8(&initial.hierarchy)?;
+    let dir = MapEntry::decode(&initial.entry.encode()?)?;
+    let tree = dir.decode_hierarchy(&initial.hierarchy)?;
     let scene_uid = tree[0].cell.unwrap();
     let score_uid = tree[1].cell.unwrap();
     assert_ne!(scene_uid, score_uid);
@@ -780,7 +797,7 @@ fn schema_dependencies_and_platform_only_invalidate_affected_files() -> Result<(
     let prior = &initial.reuse;
     let warm = build(&modules, &assets, CookPlatform::Pc, prior)?;
     assert!(warm.cells.is_empty());
-    assert_eq!(warm.entry.encode_v8()?, initial.entry.encode_v8()?);
+    assert_eq!(warm.entry.encode()?, initial.entry.encode()?);
     assert_eq!(warm.dependencies, initial.dependencies);
     let android = build(&modules, &assets, CookPlatform::Android, prior)?;
     assert_eq!(android.cells.len(), 3);

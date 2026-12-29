@@ -253,8 +253,21 @@ impl MapEntry {
         raw: &[u8],
         registry: &Registry,
     ) -> Result<PreparedScene> {
+        self.prepare_bound_cell(uid, uid, raw, registry)
+    }
+
+    // Isolated Play owns private cache keys. Check the wire UID against the
+    // original address, and the digest and local Cell ID against this directory.
+    pub(crate) fn prepare_bound_cell(
+        &self,
+        uid: AssetUid,
+        wire_uid: AssetUid,
+        raw: &[u8],
+        registry: &Registry,
+    ) -> Result<PreparedScene> {
         let mut tables = Tables::default();
-        let (cell, tree) = self.decode_cell_v8_with_tables(uid, raw, registry, &mut tables)?;
+        let (cell, tree) =
+            self.decode_cell_v8_with_tables(uid, wire_uid, raw, registry, &mut tables)?;
         let prepared = PreparedScene::prepare(
             cell,
             tree,

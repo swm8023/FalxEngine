@@ -4,7 +4,7 @@
 //! Spatial bucketing math lives in `crate::scene::streaming::partition_math`;
 //! dependency classification lives in `crate::scene::streaming::dependency`.
 
-use super::cooked::{MAX_SCENE_ENTITIES, PreparedRecord, validate_scene_entities};
+use super::cooked::{MAX_SCENE_ENTITIES, validate_scene_entities};
 use super::ecs_asset::Record;
 use super::uid::{AssetUid, ResourceKind};
 use crate::foundation::{Result, Transform, ensure};
@@ -545,33 +545,12 @@ impl CellAsset {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.validate_and_prepare(false, |_| {})
-    }
-
-    pub(crate) fn prepare_mount(&self, validated: bool) -> Result<Vec<PreparedRecord>> {
-        ensure(
-            self.entities.len() <= MAX_SCENE_ENTITIES,
-            "too many Cell entities",
-        )?;
-        if validated {
-            return PreparedRecord::project_rows(&self.entities, true).collect();
-        }
-        let mut prepared = Vec::with_capacity(self.entities.len());
-        self.validate_and_prepare(true, |row| prepared.push(row))?;
-        Ok(prepared)
-    }
-
-    fn validate_and_prepare(
-        &self,
-        parallel: bool,
-        prepared: impl FnMut(PreparedRecord),
-    ) -> Result<()> {
         ensure(
             self.entities.len() <= MAX_SCENE_ENTITIES,
             "too many Cell entities",
         )?;
         ensure(self.local_offset.valid(), "invalid Cell local_offset")?;
-        validate_scene_entities(&self.entities, parallel, prepared)?;
+        validate_scene_entities(&self.entities)?;
         for entry in &self.asset_summary {
             ensure(
                 !entry.uid.is_nil(),
@@ -579,12 +558,6 @@ impl CellAsset {
             )?;
         }
         Ok(())
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Ok(std::sync::Arc::unwrap_or_clone(
-            cell_codec::DecodedCell::decode(bytes)?.cell,
-        ))
     }
 }
 
@@ -723,18 +696,26 @@ mod tests {
             name: "bucket_256m_(0,0,0)".into(),
             ..Default::default()
         };
-        let raw_cell =
-            cell_codec::DecodedCell::build(world_uid, cell_uid, cell.clone(), &Default::default())
-                .unwrap()
-                .encode()
-                .unwrap();
+        let raw_cell = columns::fixture::encode(
+            world_uid,
+            cell_uid,
+            &cell,
+            &Default::default(),
+            cell_codec::Purpose::Play,
+        )
+        .unwrap();
         assert_eq!(&raw_cell[..8], CELL_ASSET_MAGIC);
-        assert_eq!(CellAsset::decode(&raw_cell).unwrap(), cell);
-        assert!(CellAsset::decode(&raw_cell[..raw_cell.len() - 1]).is_err());
+        let registry = columns::scene_registry().unwrap();
+        let decoded = columns::CellColumns::decode("test", &raw_cell, &registry).unwrap();
+        assert_eq!(
+            (decoded.cell_id, decoded.name),
+            (cell.cell_id, cell.name.clone())
+        );
+        assert!(CookedAsset::decode_auto(&raw_cell[..raw_cell.len() - 1]).is_err());
         assert!(cell.startup_dependencies().is_empty());
         for raw in [&raw_cell, &raw_manifest] {
-            assert_eq!(&raw[8..12], &7_u32.to_le_bytes());
-            for version in [4_u32, 8] {
+            assert_eq!(&raw[8..12], &8_u32.to_le_bytes());
+            for version in [4_u32, 7] {
                 let mut incompatible = raw.clone();
                 incompatible[8..12].copy_from_slice(&version.to_le_bytes());
                 assert!(CookedAsset::decode_auto(&incompatible).is_err());

@@ -45,15 +45,7 @@ impl crate::partition::ColumnCook {
                     .or(model.definition.lod.lod_range);
             }
         }
-        crate::partition::build_normalized(
-            &doc,
-            assets,
-            platform,
-            purpose,
-            crate::partition::MapFormat::Columns(self),
-            &inputs,
-            previous,
-        )
+        crate::partition::build_normalized(&doc, assets, platform, purpose, self, &inputs, previous)
     }
 }
 
@@ -228,70 +220,19 @@ pub fn release_map(
     mut geometry: impl FnMut(AssetUid) -> Result<CookedAsset>,
 ) -> Result<crate::partition::BuiltMap> {
     let doc = SceneToml::from_cooked(uid, scene);
-    let inputs = resolve_inputs(&doc, &registry.models, |id| {
-        let asset = geometry(id)?;
-        let version = digest(&asset.encode()?);
-        project_geometry(id, version, asset)
-    })?;
-    let version = digest(
-        &serde_json::to_vec(&(
-            MAP_VERSION,
-            crate::partition::CELL_UID_NAMESPACE,
-            COOKER_VERSION,
-            platform,
-            scene.lighting_path,
-            &scene.post_process,
-            &doc.0,
-            &inputs,
-        ))
-        .map_err(|e| Error(e.to_string()))?,
-    );
-    let mut map = crate::partition::build_map(
+    let cook = crate::partition::ColumnCook::new()?;
+    let mut map = cook.build_map_incremental(
         &doc,
         registry,
         platform,
         Purpose::Release,
-        &version,
-        &inputs,
+        &BTreeMap::new(),
+        |id| {
+            let asset = geometry(id)?;
+            project_geometry(id, digest(&asset.encode()?), asset)
+        },
     )?;
     map.entry.manifest.lighting_path = scene.lighting_path;
     map.entry.manifest.post_process = scene.post_process;
     Ok(map)
-}
-
-/// Encode typed map objects for a package writer. The optional hierarchy is an
-/// independent sidecar (not a CookedAsset). The caller must also package the
-/// resource closure from BuiltMap::dependencies and publish the boot index last.
-pub fn package_inputs(
-    map: &mut crate::partition::BuiltMap,
-) -> Result<Vec<falx_runtime::fileloader::mount::PakV3Input>> {
-    use falx_runtime::fileloader::mount::PakV3Input;
-    let mut files = Vec::with_capacity(map.cells.len() + 1);
-    for (uid, raw) in std::mem::take(&mut map.cells) {
-        let build = map
-            .reuse
-            .get(&uid)
-            .ok_or_else(|| Error(format!("unknown package Cell {uid}")))?;
-        ensure(
-            map.entry.hashes.get(&uid) == Some(&digest(&raw)),
-            "package Cell hash mismatch",
-        )?;
-        files.push(PakV3Input {
-            uid,
-            kind: ResourceKind::Cell,
-            payload: compress_fcook_bytes(raw)?,
-            dependencies: build.resources.clone(),
-        });
-    }
-    ensure(
-        files.len() == map.entry.manifest.cells.len() + 1,
-        "export requires a full map",
-    )?;
-    files.push(PakV3Input {
-        uid: crate::partition::world_manifest_uid_for_scene(map.entry.manifest.world_uid),
-        kind: ResourceKind::WorldManifest,
-        payload: compress_fcook_bytes(map.entry.encode()?)?,
-        dependencies: map.entry.manifest.dependencies(),
-    });
-    Ok(files)
 }

@@ -6,7 +6,10 @@ use super::{
 };
 use falx_runtime::{
     application::{Application, AssetCommand, WorldCommand},
-    fileloader::world_format::cell_codec::{DecodedCell, MapEntry, Purpose},
+    fileloader::{
+        mount::{ColumnCell, ColumnMap},
+        world_format::cell_codec::{MapEntry, Purpose},
+    },
     foundation::WorldId,
     gameplay::{PlayConfig, WORLD_PLAY},
     scene::StreamingSource,
@@ -14,10 +17,7 @@ use falx_runtime::{
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 const MAIN: WorldId = WorldId(1);
@@ -39,15 +39,16 @@ struct Receipt {
     entry: AssetUid,
 }
 struct Directory {
+    runtime: ColumnMap,
     entry_hash: String,
     version: String,
-    entry: Arc<MapEntry>,
+    entry: ColumnMap,
 }
 struct PublishedFiles {
     reply: SaveReply,
-    entry: Arc<MapEntry>,
+    entry: ColumnMap,
     required: Vec<AssetUid>,
-    received: BTreeMap<AssetUid, DecodedCell>,
+    received: BTreeMap<AssetUid, ColumnCell>,
 }
 enum Read {
     Replacement(Box<PublishedFiles>, AssetUid),
@@ -80,13 +81,13 @@ pub struct MapSession {
     previous_pie: Option<bool>,
     instance: Option<falx_runtime::ecs::WorldInstanceId>,
 }
-fn verified_entry(bytes: &[u8], hash: &str) -> Result<Arc<MapEntry>> {
+fn verified_entry(uid: AssetUid, bytes: &[u8], hash: &str) -> Result<ColumnMap> {
     use falx_runtime::fileloader::{
         cooked::decompress_fcook_if_zstd, world_format::cell_codec::digest,
     };
     let raw = decompress_fcook_if_zstd(bytes)?;
     ensure(digest(&raw) == hash, "wrong Map entry version")?;
-    Ok(Arc::new(MapEntry::decode(&raw)?))
+    ColumnMap::decode(uid, &raw)
 }
 fn error(e: impl ToString) -> Error {
     Error(e.to_string())
@@ -131,7 +132,7 @@ impl MapSession {
         self.directories.get(&map).map(|d| d.version.as_str())
     }
     pub fn entry(&self, map: AssetUid) -> Option<&MapEntry> {
-        self.directories.get(&map).map(|d| d.entry.as_ref())
+        self.directories.get(&map).map(|d| d.entry.entry())
     }
     // A switch to an already resident map may finish inside the game frame
     // without a transport callback. Only adopt a World using this run's alias.
@@ -260,14 +261,20 @@ impl MapSession {
         } = *stage;
         let p = reply.published.as_ref().unwrap();
         let dir = Directory {
+            runtime: entry.clone(),
             entry_hash: p.entry_hash.clone(),
             version: p.version.clone(),
             entry: entry.clone(),
         };
-        app.dispatch(ReplaceDirectory(entry.clone()))?;
-        app.install_streamed_asset(p.entry, CookedAsset::Map(entry.clone()));
+        let root = received.get(&entry.manifest.persistent_cell).cloned();
+        app.dispatch(ReplaceDirectory(
+            self.directories[&map].entry.clone(),
+            entry.clone(),
+            root,
+        ))?;
+        app.install_streamed_asset(p.entry, CookedAsset::Map(entry.shared_entry()));
         for cell in received.into_values() {
-            self.install(app, cell.uid, cell, &entry);
+            self.install(app, cell);
         }
         self.pending.retain(|_, r| {
             r.map != map
@@ -443,7 +450,7 @@ impl MapSession {
                     .published
                     .as_ref()
                     .ok_or_else(|| error("missing publication"))?;
-                let entry = verified_entry(bytes, &p.entry_hash)?;
+                let entry = verified_entry(p.entry, bytes, &p.entry_hash)?;
                 ensure(
                     entry.manifest.world_uid == map
                         && entry.purpose == Purpose::Edit
@@ -464,7 +471,7 @@ impl MapSession {
                 )?;
             }
             Read::Replacement(mut stage, uid) => {
-                let file = stage.entry.decode_cell(uid, bytes)?;
+                let file = stage.entry.prepare_cell(uid, bytes)?;
                 stage.received.insert(uid, file);
                 self.advance_publication(app, stage)?;
             }
@@ -487,9 +494,9 @@ impl MapSession {
                 entry_hash,
                 next_id,
                 next_order,
-                ..
+                entry,
             }) => {
-                let entry = verified_entry(bytes, &entry_hash)?;
+                let entry = verified_entry(entry, bytes, &entry_hash)?;
                 ensure(
                     entry.purpose == self.base.purpose
                         && entry.platform == self.base.platform.as_str()
@@ -504,6 +511,11 @@ impl MapSession {
                     map,
                     Read::Persistent(
                         Directory {
+                            runtime: if self.config.is_some() {
+                                entry.isolated_play(|id| self.alias(id))?
+                            } else {
+                                entry.clone()
+                            },
                             version,
                             entry,
                             entry_hash,
@@ -516,36 +528,37 @@ impl MapSession {
                 );
             }
             Read::Persistent(dir, next_id, next_order) => {
-                let cell = dir
-                    .entry
-                    .decode_cell(dir.entry.manifest.persistent_cell, bytes)?;
                 let entry = self.alias(falx_build::partition::world_manifest_uid_for_scene(map));
-                let runtime = self.runtime_entry(&dir.entry);
-                let persistent = runtime.manifest.persistent_cell;
-                app.install_streamed_asset(entry, CookedAsset::Map(runtime));
-                self.install(app, persistent, cell, &dir.entry);
-                if map == self.base.map && self.directories.is_empty() {
+                let cell = dir.runtime.prepare_cell_as(
+                    dir.runtime.manifest.persistent_cell,
+                    dir.entry.manifest.persistent_cell,
+                    bytes,
+                )?;
+                let boot = map == self.base.map && self.directories.is_empty();
+                // A failed root transaction leaves the previous World's cache intact.
+                if boot {
                     if self.config.is_some() {
                         self.previous_pie = Some(app.window_state().is_pie_embedded);
                     }
                     app.dispatch(MountRoot {
-                        entry,
+                        root: cell.clone(),
                         config: self.config.clone(),
                         width,
                         height,
                     })?;
-                    self.register(app, map);
+                }
+                app.install_streamed_asset(entry, CookedAsset::Map(dir.runtime.shared_entry()));
+                self.install(app, cell);
+                self.register(app, map);
+                if boot {
                     if let Some(config) = &self.config {
                         for uid in config.scenes.values().copied().collect::<BTreeSet<_>>() {
                             self.register(app, uid);
                         }
                     }
-                } else {
-                    self.register(app, map);
-                    if self.config.is_some() && app.complete_pending_scene_switch()? {
-                        self.pending.clear();
-                        self.queue.clear();
-                    }
+                } else if self.config.is_some() && app.complete_pending_scene_switch()? {
+                    self.pending.clear();
+                    self.queue.clear();
                 }
                 let persistent = dir.entry.manifest.persistent_cell;
                 self.cells.insert(self.alias(persistent), (map, persistent));
@@ -564,41 +577,17 @@ impl MapSession {
             }
             Read::Cell(uid) => {
                 let (_, wire) = self.cells[&uid];
-                let decoded = self.directories[&map].entry.decode_cell(wire, bytes)?;
-                let entry = self.directories[&map].entry.clone();
-                self.install(app, uid, decoded, &entry);
+                let decoded = self.directories[&map]
+                    .runtime
+                    .prepare_cell_as(uid, wire, bytes)?;
+                self.install(app, decoded);
             }
         }
         Ok(())
     }
-    // Hash validation is always on the original wire identity. Only the
-    // process-local directory and decoded slot use private Play keys.
-    fn runtime_entry(&self, source: &Arc<MapEntry>) -> Arc<MapEntry> {
-        if self.config.is_none() {
-            return source.clone();
-        }
-        let mut entry = (**source).clone();
-        let mut rekey = |id: &mut AssetUid| {
-            let hash = entry.hashes.remove(id).unwrap();
-            *id = self.alias(*id);
-            entry.hashes.insert(*id, hash);
-        };
-        rekey(&mut entry.manifest.persistent_cell);
-        for d in &mut entry.manifest.cells {
-            rekey(&mut d.cell_uid)
-        }
-        Arc::new(entry)
-    }
-    fn install(
-        &mut self,
-        app: &mut Application,
-        uid: AssetUid,
-        mut file: DecodedCell,
-        entry: &MapEntry,
-    ) {
-        let hash = entry.hashes[&file.uid].clone();
-        file.uid = uid;
-        app.install_streamed_asset(uid, CookedAsset::MapCell(file.into(), hash));
+    fn install(&mut self, app: &mut Application, file: ColumnCell) {
+        let (uid, asset) = file.into_cached();
+        app.install_streamed_asset(uid, asset);
         self.installed.insert(uid);
     }
     pub fn stop(&mut self, app: &mut Application) {
@@ -638,18 +627,18 @@ impl MapSession {
     }
 }
 
-struct ReplaceDirectory(Arc<MapEntry>);
+struct ReplaceDirectory(ColumnMap, ColumnMap, Option<ColumnCell>);
 impl WorldCommand for ReplaceDirectory {
     type Reply = Result<()>;
     fn apply(self, app: &mut Application) -> Result<()> {
         app.worlds
             .get_mut(&MAIN)
             .ok_or_else(|| error("edit World left"))?
-            .publish_edit_directory(Arc::new(self.0.manifest.clone()))
+            .publish_edit_map(&self.0, &self.1, self.2)
     }
 }
 struct MountRoot {
-    entry: AssetUid,
+    root: ColumnCell,
     config: Option<PlayConfig>,
     width: u32,
     height: u32,
@@ -662,7 +651,7 @@ impl WorldCommand for MountRoot {
         if playing {
             app.set_pie_embedded(true);
         }
-        if let Err(err) = app.mount_cached_map(self.entry, self.config, self.width, self.height) {
+        if let Err(err) = app.mount_column_map(self.root, self.config, self.width, self.height) {
             if playing {
                 app.set_pie_embedded(previous);
             }

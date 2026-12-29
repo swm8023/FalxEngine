@@ -134,7 +134,7 @@ impl ProjectServer {
         let project_root = store.root().to_owned();
         let state = Self::load_state(&store, !read_only)?;
         let mut server = Self {
-            maps: map_cache::Cache::current(),
+            maps: map_cache::Cache::default(),
             workspace_root,
             project_root,
             store,

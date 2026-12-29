@@ -2,10 +2,11 @@ use super::*;
 use crate::{
     fileloader::{
         cooked::ResolvedMaterialV2,
-        ecs_asset::Record,
+        ecs_asset::{FalxComponent, Record},
         world_format::{
             CellAsset,
-            cell_codec::{DecodedCell, ModelTableEntry, ResolvedInput, RuleTableEntry},
+            cell_codec::{ModelTableEntry, Purpose, ResolvedInput, RuleTableEntry},
+            columns::{CellColumns, fixture, scene_registry},
         },
     },
     foundation::WorldId,
@@ -18,7 +19,7 @@ use crate::{
             MeshLodDefaults,
             mesh_definition::tests::{tower, uid},
         },
-        streaming::{install_cell_models, install_source_model},
+        streaming::install_source_model,
     },
 };
 
@@ -115,7 +116,7 @@ fn slot(name: &str, lod: Option<u8>) -> MaterialOverride {
     }
 }
 
-fn decoded_fixture(fixed: bool, scale: f32) -> DecodedCell {
+fn fixture_rows(fixed: bool, scale: f32) -> (CellAsset, ResolvedInput) {
     let (mut definition, _) = tower();
     definition.uid = uid(if fixed { "fixed" } else { "tower" });
     if fixed {
@@ -163,56 +164,48 @@ fn decoded_fixture(fixed: bool, scale: f32) -> DecodedCell {
     row.put(PlanarReflection {
         plane: [0., 1., 0., 0.],
     });
-    let cell = DecodedCell::build(
-        uid("world"),
-        uid(&format!("cell-{scale}")),
+    (
         CellAsset {
             entities: vec![row],
             ..Default::default()
         },
-        &[(42, input)].into(),
+        input,
     )
-    .unwrap();
-    use crate::fileloader::world_format::cell_codec::{MapEntry, Purpose, digest};
-    let bytes = cell.encode().unwrap();
-    let map = MapEntry {
-        manifest: WorldManifest {
-            world_uid: cell.owner,
-            name: "city".into(),
-            lighting_path: Default::default(),
-            post_process: Default::default(),
-            spatial_axes: Default::default(),
-            buckets: vec![],
-            data_layers: vec![],
-            persistent_cell: cell.uid,
-            cells: vec![],
-            groups: vec![],
-        },
-        revision: "1".into(),
-        platform: "win".into(),
-        purpose: Purpose::Play,
-        hierarchy_uid: uid("hierarchy"),
-        hashes: [(cell.uid, digest(&bytes))].into(),
-    };
-    map.decode_cell(cell.uid, &bytes).unwrap()
+}
+
+fn wire(cell: &CellAsset, input: ResolvedInput) -> Vec<u8> {
+    let inputs = cell
+        .entities
+        .iter()
+        .map(|r| (r.id, input.clone()))
+        .collect();
+    fixture::encode(uid("world"), uid("cell"), cell, &inputs, Purpose::Play).unwrap()
+}
+
+fn mount(world: &mut World, raw: &[u8]) -> crate::foundation::Result<Vec<Entity>> {
+    use crate::scene::components::columns::{PreparedScene, ScenePlacement};
+    let scene = PreparedScene::decode("fixture", raw, &scene_registry()?, Purpose::Play, "pc")?;
+    let mut staged = scene.stage(
+        &mut world.ecs,
+        ScenePlacement::new(
+            crate::fileloader::world_format::CellId(1),
+            &AssetStore::default(),
+        ),
+    )?;
+    staged.publish_rules(&mut world.ecs)?;
+    Ok(staged.columns.entities().to_vec())
 }
 
 fn install(world: &mut World, fixed: bool, scale: f32) -> Entity {
-    let cell = decoded_fixture(fixed, scale);
-    // The registry installs independent components before model remapping.
-    let entity = world
-        .ecs
-        .spawn(cell.cell.entities[0].require::<PlanarReflection>().unwrap())
-        .id();
-    install_cell_models(&mut world.ecs, "win", &cell, &[Some(entity)]).unwrap();
-    entity
+    let (rows, input) = fixture_rows(fixed, scale);
+    mount(world, &wire(&rows, input)).unwrap()[0]
 }
 
 #[test]
 fn explicit_equal_rule_survives_cook_and_model_default_change() {
     use rules::{LodRule, LodRuleTable, RuleEdit};
-    let mut cell = decoded_fixture(false, 1.);
-    let r = &cell.rules[0];
+    let (mut cell, input) = fixture_rows(false, 1.);
+    let r = input.rule.as_ref().unwrap();
     let spec = LodSpec {
         levels: r
             .thresholds
@@ -227,7 +220,7 @@ fn explicit_equal_rule_survives_cook_and_model_default_change() {
     };
     // The multiplier includes a platform adjustment. Keep the original field
     // for editing and use the cooked value for the selector.
-    let rows = &mut Arc::make_mut(&mut cell.cell).entities;
+    let rows = &mut cell.entities;
     let mut custom = rows[0].clone();
     custom.id = 43;
     custom.put(crate::scene::components::Hierarchy {
@@ -240,12 +233,10 @@ fn explicit_equal_rule_survives_cook_and_model_default_change() {
         ..Default::default()
     });
     rows.push(custom);
-    cell.instances.push(cell.instances[0].clone());
-    cell.batches[0].push(1);
-    let wire = cell.encode().unwrap();
-    let decoded = DecodedCell::decode(&wire).unwrap();
-    assert_eq!(decoded.cell.entities, cell.cell.entities);
-    assert_eq!(decoded.encode().unwrap(), wire);
+    let wire = wire(&cell, input);
+    let registry = scene_registry().unwrap();
+    let decoded = CellColumns::decode("tower", &wire, &registry).unwrap();
+    assert_eq!(decoded.encode(&registry).unwrap(), wire);
     for key in ["material_overrides", "distance_scale", "entry_lod"] {
         assert!(
             wire.windows(key.len())
@@ -254,12 +245,11 @@ fn explicit_equal_rule_survives_cook_and_model_default_change() {
                 <= 1
         );
     }
-    let mut stale = wire;
-    stale[8..12].copy_from_slice(&6u32.to_le_bytes());
-    assert!(DecodedCell::decode(&stale).is_err());
+    let mut stale = wire.clone();
+    stale[8..12].copy_from_slice(&7u32.to_le_bytes());
     let mut w = World::new(WorldId(95));
-    let [a, b] = std::array::from_fn(|_| w.ecs.spawn_empty().id());
-    install_cell_models(&mut w.ecs, "win", &decoded, &[Some(a), Some(b)]).unwrap();
+    assert!(mount(&mut w, &stale).is_err());
+    let [a, b]: [Entity; 2] = mount(&mut w, &wire).unwrap().try_into().unwrap();
     let mut life = AssetLifecycleManager::default();
     let store = AssetStore::default();
     frame(&mut w, &store, &mut life, 60.);
@@ -312,12 +302,33 @@ fn packed_state_preserves_all_256_ordinals_and_gate_flags() {
 
 #[test]
 fn malformed_cell_rejected_before_installing_descriptors() {
-    fn reject(cell: DecodedCell) {
-        assert!(cell.encode().is_err());
+    let (cell, input) = fixture_rows(false, 1.);
+    let raw = wire(&cell, input);
+    let registry = scene_registry().unwrap();
+    let decoded = CellColumns::decode("tower", &raw, &registry).unwrap();
+    assert!(!decoded.dependencies.iter().any(|d| d.uid == uid("tower")));
+    for name in ["G0", "G1", "G2", "G3", "paint"] {
+        assert!(decoded.dependencies.iter().any(|d| d.uid == uid(name)));
+    }
+    for key in ["models", "overrides", "rules"] {
+        let mut invalid = decoded.clone();
+        invalid.shared.retain(|b| b.key != key);
+        assert!(invalid.encode(&registry).is_err());
+    }
+    for offset in [0, 4] {
+        let bytes = &decoded.batches[0]
+            .columns
+            .iter()
+            .find(|c| c.key == MeshRenderer::KEY)
+            .unwrap()
+            .data;
+        let start = bytes.as_ptr() as usize - raw.as_ptr() as usize + offset;
+        let mut invalid = raw.clone();
+        invalid[start..start + 4].copy_from_slice(&42u32.to_le_bytes());
+        let hash = crate::foundation::binary::sha256(&invalid[48..]);
+        invalid[16..48].copy_from_slice(&hash);
         let mut world = World::new(WorldId(99));
-        let entity = world.ecs.spawn_empty().id();
-        assert!(install_cell_models(&mut world.ecs, "win", &cell, &[Some(entity)]).is_err());
-        assert!(world.ecs.get::<MeshRenderer>(entity).is_none());
+        assert!(mount(&mut world, &invalid).is_err());
         assert!(
             world
                 .ecs
@@ -325,33 +336,18 @@ fn malformed_cell_rejected_before_installing_descriptors() {
                 .is_none_or(|table| table.is_empty())
         );
     }
-    let mut cell = decoded_fixture(false, 1.);
-    assert!(!cell.resources.contains(&uid("tower")));
-    for name in ["G0", "G1", "G2", "G3", "paint"] {
-        assert!(cell.resources.contains(&uid(name)));
-    }
-    cell.instances[0].overrides = None;
-    reject(cell);
-    let mut cell = decoded_fixture(false, 1.);
-    cell.rules[0].thresholds[0] = 10.;
-    reject(cell);
-    let mut cell = decoded_fixture(false, 1.);
-    cell.models[0].definition.uid = uid("G0");
-    reject(cell);
     for key in ["materials", "lod_meshes"] {
-        let mut cell = decoded_fixture(false, 1.);
-        Arc::make_mut(&mut cell.cell).entities[0]
-            .components
-            .get_mut(MeshRendererSpec::KEY)
-            .unwrap()[key] = serde_json::json!([uid("G0")]);
-        reject(cell);
+        let mut row = cell.entities[0].clone();
+        row.components.get_mut(MeshRendererSpec::KEY).unwrap()[key] =
+            serde_json::json!([uid("G0")]);
+        assert!(row.require::<MeshRendererSpec>().is_err());
     }
-    let mut cell = decoded_fixture(false, 1.);
-    Arc::make_mut(&mut cell.cell).entities[0].components.insert(
+    let mut row = cell.entities[0].clone();
+    row.components.insert(
         "falx.lod".into(),
         serde_json::json!({"levels":[{"threshold":30., "mesh":uid("G0")}]}),
     );
-    reject(cell);
+    assert!(row.require::<LodSpec>().is_err());
 }
 
 fn frame(world: &mut World, store: &AssetStore, mgr: &mut AssetLifecycleManager, d: f32) {
@@ -431,19 +427,17 @@ fn source_model_inherits_default_range_and_releases_old_rules_on_edit() {
 
 #[test]
 fn single_threshold_without_range_or_group_stays_fixed_in_source_and_cell() {
-    let mut cell = decoded_fixture(true, 1.);
-    let model = &mut cell.models[0].definition;
+    let (cell, mut input) = fixture_rows(true, 1.);
+    let model = &mut Arc::make_mut(input.model.as_mut().unwrap()).definition;
     model.lod.thresholds = vec![40.];
-    cell.rules.push(RuleTableEntry::from_defaults(&model.lod));
-    cell.instances[0].rule = Some(0);
+    input.rule = Some(RuleTableEntry::from_defaults(&model.lod));
     let spec: MeshRendererSpec =
         serde_json::from_value(serde_json::json!({"mesh":model.uid})).unwrap();
 
     let mut w = World::new(WorldId(23));
     let source = w.ecs.spawn_empty().id();
-    let cooked = w.ecs.spawn_empty().id();
     install_source_model(&mut w.ecs, source, model, spec, None).unwrap();
-    install_cell_models(&mut w.ecs, "win", &cell, &[Some(cooked)]).unwrap();
+    let cooked = mount(&mut w, &wire(&cell, input)).unwrap()[0];
     for entity in [source, cooked] {
         assert!(w.ecs.get::<MeshRenderer>(entity).is_some());
         assert!(w.ecs.get::<Lod>(entity).is_none());

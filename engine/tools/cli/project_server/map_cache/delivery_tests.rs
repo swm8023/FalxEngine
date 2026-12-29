@@ -1,6 +1,7 @@
 use super::tests::{fetch, network_pair, open, open_on, request, row};
 use super::*;
 use falx_build::project::Source;
+use falx_runtime::fileloader::world_format::columns;
 use falx_runtime::{
     fileloader::{
         ecs_asset::{Document, FalxComponent},
@@ -24,9 +25,7 @@ impl Project {
         Self(super::super::tests::create_temp_project(name))
     }
     fn server(&self) -> ProjectServer {
-        let mut server = ProjectServer::open(self.0.clone(), self.0.clone(), false).unwrap();
-        server.maps.columns = Some(ColumnCook::new);
-        server
+        ProjectServer::open(self.0.clone(), self.0.clone(), false).unwrap()
     }
 }
 
@@ -138,23 +137,38 @@ fn map_cache_v8_reopens_cell_zero_and_refuses_an_old_unsourced_cache() {
     let old = ProjectServer::open(project.0.clone(), project.0.clone(), false).unwrap();
     let (doc, path) = scene(&old);
     write(&old, &doc, &path);
-    let prior = open(&old, Purpose::Edit, vec![]);
     let server = Arc::new(project.server());
     let manifest = world_manifest_uid_for_scene(doc.uid);
-    let old_url = format!(
-        "/api/project/map/{}/{manifest}",
-        prior["version"].as_str().unwrap()
-    );
-    assert_eq!(request(&server, "GET", &old_url, json!(null)).status, 404);
-    // Copying an old index under a new directory cannot turn it into a valid hit.
-    let relative = format!("versions/{}.json", prior["version"].as_str().unwrap());
+    // A v7 index has no column schema fingerprint. Even moving its object
+    // into the current namespace and repointing a head must force a rebuild.
+    let seed = open(&old, Purpose::Play, vec![]);
     let index = old
-        .store
-        .read_file(&format!("{}/{relative}", old.maps.root()))
+        .version_index(seed["version"].as_str().unwrap())
         .unwrap();
+    let mut prior = serde_json::to_value(index.as_ref()).unwrap();
+    prior.as_object_mut().unwrap().remove("column_version");
+    prior["request"]["purpose"] = json!("edit");
+    let index = serde_json::to_vec(&prior).unwrap();
+    let version = digest(&index);
+    let old_url = format!("/api/project/map/{version}/{manifest}");
+    let relative = format!("versions/{version}.json");
+    server
+        .store
+        .write_file_atomic(&format!(".falx/cache/maps-v7/{relative}"), &index)
+        .unwrap();
+    assert_eq!(request(&server, "GET", &old_url, json!(null)).status, 404);
     server
         .store
         .write_file_atomic(&format!("{}/{relative}", server.maps.root()), &index)
+        .unwrap();
+    server
+        .store
+        .write_file_atomic(
+            &server
+                .maps
+                .head_path(doc.uid, CookPlatform::Pc, Purpose::Edit),
+            version.as_bytes(),
+        )
         .unwrap();
     let rejected = request(&server, "GET", &old_url, json!(null));
     assert_eq!(rejected.status, 404);
@@ -176,11 +190,11 @@ fn map_cache_v8_reopens_cell_zero_and_refuses_an_old_unsourced_cache() {
     assert_eq!(cold["hit"], false);
     assert_eq!(cold["encoded"], 1);
     network_pair(&server, &cold, manifest);
-    let entry = MapEntry::decode_v8(&fetch(&server, &cold, manifest)).unwrap();
+    let entry = MapEntry::decode(&fetch(&server, &cold, manifest)).unwrap();
     assert!(entry.manifest.cells.is_empty());
     assert_eq!(
         entry
-            .decode_hierarchy_v8(&fetch(&server, &cold, entry.hierarchy_uid))
+            .decode_hierarchy(&fetch(&server, &cold, entry.hierarchy_uid))
             .unwrap()
             .len(),
         1
@@ -213,13 +227,13 @@ fn v8_service_isolates_platform_purpose_and_play_patches_and_filters_references(
             let cold = open_on(&server, platform, purpose, vec![]);
             assert_eq!(cold["hit"], false);
             assert!(versions.insert(cold["version"].as_str().unwrap().to_owned()));
-            let dir = MapEntry::decode_v8(&fetch(&server, &cold, manifest)).unwrap();
+            let dir = MapEntry::decode(&fetch(&server, &cold, manifest)).unwrap();
             assert_eq!(
                 (dir.platform.as_str(), dir.purpose),
                 (platform.as_str(), purpose)
             );
             let tree = dir
-                .decode_hierarchy_v8(&fetch(&server, &cold, dir.hierarchy_uid))
+                .decode_hierarchy(&fetch(&server, &cold, dir.hierarchy_uid))
                 .unwrap();
             let ids = if purpose == Purpose::Edit {
                 vec![1, 2, 3]
@@ -275,7 +289,7 @@ fn v8_service_isolates_platform_purpose_and_play_patches_and_filters_references(
     assert_ne!(first["version"], second["version"]);
     assert_eq!(play(11.)["version"], first["version"]);
     for (receipt, x) in [(&first, 11.), (&second, 22.)] {
-        let dir = MapEntry::decode_v8(&fetch(&server, receipt, manifest)).unwrap();
+        let dir = MapEntry::decode(&fetch(&server, receipt, manifest)).unwrap();
         let uid = dir.manifest.persistent_cell;
         let bytes = fetch(&server, receipt, uid);
         let raw = decompress_fcook_if_zstd(&bytes).unwrap();
@@ -349,14 +363,14 @@ fn v8_only_reencodes_the_cell_using_a_changed_platform_rule_or_component() {
     write(&server, &doc, &path);
     let manifest = world_manifest_uid_for_scene(doc.uid);
     let read = |server: &ProjectServer, receipt: &serde_json::Value| {
-        MapEntry::decode_v8(&fetch(server, receipt, manifest)).unwrap()
+        MapEntry::decode(&fetch(server, receipt, manifest)).unwrap()
     };
     let pc = open(&server, Purpose::Edit, vec![]);
     let web = open_on(&server, CookPlatform::Web, Purpose::Edit, vec![]);
     assert_eq!(web["encoded"], 3);
     let first = read(&server, &web);
     let tree = first
-        .decode_hierarchy_v8(&fetch(&server, &web, first.hierarchy_uid))
+        .decode_hierarchy(&fetch(&server, &web, first.hierarchy_uid))
         .unwrap();
     let (affected, other) = (tree[0].cell.unwrap(), tree[1].cell.unwrap());
     assert_ne!(affected, other);

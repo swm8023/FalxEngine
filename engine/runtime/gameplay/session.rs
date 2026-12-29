@@ -1,11 +1,7 @@
 //! UE-style centralized `GameInstance`, `GameplayHost` trait, deferred gameplay commands,
 //! and `PlaySession` managing active Play simulation and cross-map transitions.
 
-use crate::fileloader::{
-    cooked::SceneAsset,
-    ecs_asset::{PersistentId, Record},
-    uid::AssetUid,
-};
+use crate::fileloader::{ecs_asset::PersistentId, uid::AssetUid};
 use crate::foundation::{Result, WorldId};
 use crate::gameplay::components::GameplayValue;
 use crate::residency::AssetLifecycleManager;
@@ -308,11 +304,6 @@ impl PlaySession {
         self.stop_requested = true;
     }
 
-    /// Transition after stopping old instances. GameInstance survives a change of map.
-    pub fn bind_scene(&mut self, scene_uid: Option<AssetUid>, scene: &SceneAsset) {
-        self.bind_entities(scene_uid, &scene.entities);
-    }
-
     /// Input can ask about scripts before the first tick. Only inspect the
     /// mounted components here. Host creation and callbacks stay in the schedule.
     pub(crate) fn bind_world(&mut self, scene_uid: Option<AssetUid>, world: &mut World) {
@@ -320,16 +311,6 @@ impl PlaySession {
             .bindings
             .iter(&world.ecs)
             .any(|(_, behaviors, _)| behaviors.bindings.iter().any(|b| b.enabled));
-        self.reset_bindings(scene_uid, enabled);
-    }
-
-    pub fn bind_entities(&mut self, scene_uid: Option<AssetUid>, entities: &[Record]) {
-        let enabled = entities.iter().any(|r| {
-            r.read::<Behaviors>()
-                .ok()
-                .flatten()
-                .is_some_and(|b| b.bindings.iter().any(|b| b.enabled))
-        });
         self.reset_bindings(scene_uid, enabled);
     }
 

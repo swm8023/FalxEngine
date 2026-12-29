@@ -6,20 +6,17 @@ mod save;
 use falx_build::{
     cook::{
         compress_fcook_bytes,
-        map::{GeometryProjection, project_geometry, resolve_inputs},
+        map::{GeometryProjection, project_geometry},
         resolve_map_source,
     },
-    partition::{CellBuild, ColumnCook, build_map_incremental, world_manifest_uid_for_scene},
+    partition::{CellBuild, ColumnCook, world_manifest_uid_for_scene},
     project::SceneToml,
     store::MemoryWorkspaceStore,
 };
 use falx_runtime::fileloader::{
     cooked::decompress_fcook_if_zstd,
     ecs_asset::Record,
-    world_format::{
-        cell_codec::{MAP_VERSION, Purpose, digest},
-        columns,
-    },
+    world_format::cell_codec::{MAP_VERSION, Purpose, digest},
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -33,7 +30,7 @@ fn key(value: &impl Serialize) -> Result<String> {
 
 #[derive(Default)]
 pub(super) struct Cache {
-    // One encoder per server. A request cannot select a different wire format.
+    #[cfg(test)]
     columns: Option<fn() -> falx_runtime::foundation::Result<ColumnCook>>,
     #[cfg(test)]
     calls: std::sync::atomic::AtomicUsize,
@@ -42,19 +39,8 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub(super) fn current() -> Self {
-        Self {
-            columns: (MAP_VERSION == columns::VERSION).then_some(ColumnCook::new),
-            ..Default::default()
-        }
-    }
-
     fn root(&self) -> &'static str {
-        if self.columns.is_some() {
-            ".falx/cache/maps-v8"
-        } else {
-            ".falx/cache/maps-v7"
-        }
+        ".falx/cache/maps-v8"
     }
 
     fn object_path(&self, hash: &str) -> String {
@@ -116,8 +102,8 @@ impl Request {
 
 #[derive(Serialize, Deserialize)]
 struct Index {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    column_version: Option<String>,
+    #[serde(default)]
+    column_version: String,
     next_id: u32,
     next_order: u32,
     request: Request,
@@ -163,7 +149,7 @@ impl ProjectServer {
             return Err("damaged map index".into());
         }
         let index: Arc<Index> = Arc::new(serde_json::from_slice(&data)?);
-        if index.column_version.is_some() != self.maps.columns.is_some() {
+        if !valid_hash(&index.column_version) {
             return Err("incompatible map version; rebuild from source".into());
         }
         if index.request.project_id != crate::native_project::project_id(&self.project_root)
@@ -257,15 +243,15 @@ impl ProjectServer {
             .filter(|r| r.kind == ResourceKind::Scene)
             .ok_or("unknown scene; incompatible map cache requires source to rebuild")?;
         let root = self.maps.root();
-        let mut columns = self.maps.columns.map(|make| make()).transpose()?;
-        let column_version = columns.as_ref().map(ColumnCook::version).transpose()?;
+        #[cfg(test)]
+        let mut columns = self.maps.columns.unwrap_or(ColumnCook::new)()?;
+        #[cfg(not(test))]
+        let mut columns = ColumnCook::new()?;
+        let column_version = columns.version()?;
         let entry = world_manifest_uid_for_scene(map);
-        let source_key = key(&(
-            if columns.is_some() {
-                columns::VERSION
-            } else {
-                MAP_VERSION
-            },
+        let input = key(&(
+            MAP_VERSION,
+            &column_version,
             falx_build::partition::CELL_UID_NAMESPACE,
             COOKER_VERSION,
             &request.project_id,
@@ -278,10 +264,6 @@ impl ProjectServer {
             &request.delete,
             &request.patches,
         ))?;
-        let input = match &column_version {
-            Some(version) => key(&(&source_key, version))?,
-            None => source_key,
-        };
         let head = if purpose == Purpose::Play {
             let snapshot = key(&(
                 &request.project_id,
@@ -347,13 +329,9 @@ impl ProjectServer {
         if purpose == Purpose::Play {
             request.apply(&mut scene)?;
         }
-        resolve_map_source(
-            &mut scene,
-            purpose,
-            columns.as_ref(),
-            &state.registry,
-            &|path| self.store.read_file(path),
-        )?;
+        resolve_map_source(&mut scene, purpose, &columns, &state.registry, &|path| {
+            self.store.read_file(path)
+        })?;
         // Logical model UIDs are not necessarily downloadable resources.
         // Keep only the definitions referenced by the filtered snapshot.
         let mut models = BTreeMap::new();
@@ -377,12 +355,7 @@ impl ProjectServer {
                 );
             }
         }
-        let previous = prior.or_else(|| {
-            (purpose == Purpose::Play && columns.is_none())
-                .then(|| self.head(&self.maps.head_path(map, platform, Purpose::Edit)))
-                .flatten()
-        });
-        let mut reusable = previous
+        let mut reusable = prior
             .as_ref()
             .map(|(_, v)| v.cells.clone())
             .unwrap_or_default();
@@ -392,31 +365,18 @@ impl ProjectServer {
                 && self.object(&c.hash).is_ok()
         });
         let geometry = |uid| self.geometry(state, platform, uid);
-        let mut built = if let Some(cook) = &mut columns {
-            cook.dependency_versions.clone_from(&state.versions);
-            if let Some(textures) = textures {
-                cook.dependency_versions.extend(textures.clone());
-            }
-            cook.build_map_incremental(
-                &scene,
-                &state.registry,
-                platform,
-                purpose,
-                &reusable,
-                geometry,
-            )?
-        } else {
-            let inputs = resolve_inputs(&scene, &state.registry.models, geometry)?;
-            build_map_incremental(
-                &scene,
-                &state.registry,
-                platform,
-                purpose,
-                &input,
-                &inputs,
-                &reusable,
-            )?
-        };
+        columns.dependency_versions.clone_from(&state.versions);
+        if let Some(textures) = textures {
+            columns.dependency_versions.extend(textures.clone());
+        }
+        let mut built = columns.build_map_incremental(
+            &scene,
+            &state.registry,
+            platform,
+            purpose,
+            &reusable,
+            geometry,
+        )?;
         let dependencies = built
             .dependencies
             .iter()
@@ -436,11 +396,7 @@ impl ProjectServer {
         built
             .cells
             .insert(built.entry.hierarchy_uid, built.hierarchy);
-        let directory = if columns.is_some() {
-            built.entry.encode_v8()?
-        } else {
-            built.entry.encode()?
-        };
+        let directory = built.entry.encode()?;
         hashes.insert(entry, digest(&directory));
         let index = Index {
             column_version,

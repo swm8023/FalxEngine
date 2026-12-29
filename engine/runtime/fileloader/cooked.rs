@@ -1529,7 +1529,7 @@ impl RenderBundle {
         Self::project_with_parent(e, e.require::<Hierarchy>()?.parent)
     }
 
-    fn project_with_parent(e: &Record, parent: Option<u32>) -> Result<Self> {
+    pub(crate) fn project_with_parent(e: &Record, parent: Option<u32>) -> Result<Self> {
         Ok(Self {
             id: e.id,
             name: e.require::<Name>()?.0,
@@ -1598,93 +1598,42 @@ pub struct SceneAsset {
     pub entities: Vec<Record>,
 }
 
-/// A short-lived projection from schema validation to the current file's ECS
-/// commit. It never lives on an unloaded Cell or in a cache.
-pub(crate) struct PreparedRecord {
-    pub render: RenderBundle,
-    pub hierarchy: Hierarchy,
-    pub lod: Option<LodSpec>,
+/// Source documents and procedural previews project these fields directly.
+pub(crate) fn render_field(key: &str) -> bool {
+    matches!(
+        key,
+        Name::KEY
+            | Hierarchy::KEY
+            | Pose::KEY
+            | Visibility::KEY
+            | MeshRendererData::KEY
+            | LodSpec::KEY
+            | CameraSpec::KEY
+            | crate::scene::TransformAnimator::KEY
+            | EnvironmentData::KEY
+            | LightData::KEY
+    )
 }
 
-impl PreparedRecord {
-    /// Decode independent rows in storage order, without touching the World.
-    /// Validation, hierarchy linking and the atomic commit remain ordered.
-    pub(super) fn project_rows(
-        rows: &[Record],
-        parallel: bool,
-    ) -> impl Iterator<Item = Result<Self>> + '_ {
-        use crate::foundation::tasks::{ComputeTaskPool, ParallelSlice};
-        let chunks = if parallel
-            && cfg!(all(feature = "multi_threaded", not(target_arch = "wasm32")))
-            && rows.len() >= 192
-            && ComputeTaskPool::get().thread_num() > 1
-        {
-            let pool = ComputeTaskPool::get();
-            let size = rows.len().div_ceil(pool.thread_num()).max(64);
-            rows.par_chunk_map(pool, size, |_, chunk| {
-                chunk.iter().map(Self::project).collect::<Vec<_>>()
-            })
-        } else {
-            Vec::new()
-        };
-        let mut chunks = chunks.into_iter().flatten();
-        rows.iter()
-            .map(move |row| chunks.next().unwrap_or_else(|| Self::project(row)))
-    }
-
-    pub(crate) fn project(row: &Record) -> Result<Self> {
-        let hierarchy = row.require::<Hierarchy>()?;
-        Ok(Self {
-            render: RenderBundle::project_with_parent(row, hierarchy.parent)?,
-            hierarchy,
-            lod: row.read()?,
-        })
-    }
-
-    /// These registered components have already been decoded through
-    /// Record::read. Every other key still goes through its registry descriptor.
-    pub(crate) fn projected(key: &str) -> bool {
-        matches!(
-            key,
-            Name::KEY
-                | Hierarchy::KEY
-                | Pose::KEY
-                | Visibility::KEY
-                | MeshRendererData::KEY
-                | LodSpec::KEY
-                | CameraSpec::KEY
-                | crate::scene::TransformAnimator::KEY
-                | EnvironmentData::KEY
-                | LightData::KEY
-        )
-    }
-}
-
-pub(super) fn validate_scene_entities(
-    entities: &[Record],
-    parallel: bool,
-    mut prepared: impl FnMut(PreparedRecord),
-) -> Result<()> {
+pub(super) fn validate_scene_entities(entities: &[Record]) -> Result<()> {
     ensure(
         entities.len() <= MAX_SCENE_ENTITIES,
         "too many scene entities",
     )?;
     let mut order = HierarchyOrder::default();
     let reg = registry();
-    for (row, projection) in entities
-        .iter()
-        .zip(PreparedRecord::project_rows(entities, parallel))
-    {
-        let projection = projection?;
-        let e = &projection.render;
-        order.add(row.id, u32::MAX, &projection.hierarchy)?;
+    for row in entities {
+        let hierarchy = row.require::<Hierarchy>()?;
+        let e = RenderBundle::project_with_parent(row, hierarchy.parent)?;
+        let lod = row.read::<LodSpec>()?;
+        order.add(row.id, u32::MAX, &hierarchy)?;
         for (key, value) in &row.components {
-            if !PreparedRecord::projected(key) {
+            if !render_field(key) {
                 (reg.get(key)?.validate)(value)
                     .map_err(|err| Error(format!("entity {} {key}: {err}", row.id)))?;
             }
         }
-        row.validate_values(false, e.mesh_renderer.as_ref(), projection.lod.as_ref())?;
+        row.validate_values(false, e.mesh_renderer.as_ref(), lod.as_ref())?;
         ensure(e.transform.valid(), "invalid entity transform")?;
         if let Some(cam) = &e.camera {
             ensure(cam.pose.valid(), "invalid camera pose")?;
@@ -1699,7 +1648,6 @@ pub(super) fn validate_scene_entities(
         if let Some(light) = &e.light {
             ensure(light.valid_column(), "invalid light parameters")?;
         }
-        prepared(projection);
     }
     order.finish()?;
     Ok(())
@@ -1718,7 +1666,7 @@ impl SceneAsset {
         if let Some(settings) = &self.world_partition {
             settings.validate()?;
         }
-        validate_scene_entities(&self.entities, false, |_| {})
+        validate_scene_entities(&self.entities)
     }
     pub fn dependencies(&self) -> Vec<AssetUid> {
         self.entities
@@ -1932,12 +1880,9 @@ pub enum CookedAsset {
     Font(FontAsset),
     WorldManifest(WorldManifest),
     Cell(CellAsset),
-    /// Versioned files retain the side tables required for structural commit.
+    /// Serialized maps retain immutable columns until their directory is available.
     Map(std::sync::Arc<super::world_format::cell_codec::MapEntry>),
-    MapCell(
-        std::sync::Arc<super::world_format::cell_codec::DecodedCell>,
-        String,
-    ),
+    MapCell(super::mount::ColumnObject),
 }
 
 impl CookedAsset {
@@ -1982,7 +1927,7 @@ impl CookedAsset {
             Self::WorldManifest(w) => w.dependencies(),
             Self::Cell(s) => s.dependencies(),
             Self::Map(m) => m.manifest.dependencies(),
-            Self::MapCell(c, _) => c.resources.clone(),
+            Self::MapCell(c) => c.resources().to_vec(),
             Self::AnimationGraph(p) => p
                 .assets()
                 .map(|(uid, _)| uid)
@@ -2023,7 +1968,7 @@ impl CookedAsset {
                 "a map must be built with its directory and Cell tables before encoding".into(),
             )),
             Self::Map(m) => m.encode(),
-            Self::MapCell(c, _) => c.encode(),
+            Self::MapCell(c) => Ok(c.raw().to_vec()),
         }
     }
 
@@ -2044,10 +1989,9 @@ impl CookedAsset {
             ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
             ResourceKind::Font => Self::Font(FontAsset::decode(bytes)?),
             ResourceKind::WorldManifest => Self::Map(maps::MapEntry::decode(bytes)?.into()),
-            ResourceKind::Cell => Self::MapCell(
-                maps::DecodedCell::decode(bytes)?.into(),
-                maps::digest(bytes),
-            ),
+            ResourceKind::Cell => {
+                Self::MapCell(super::mount::ColumnObject::decode(raw.into_owned())?)
+            }
         })
     }
 

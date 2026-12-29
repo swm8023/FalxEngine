@@ -770,7 +770,7 @@ impl World {
         store: &AssetStore,
         target: TargetId,
     ) -> Result<Vec<Entity>> {
-        let rows = self.mount_cell_as(cell.cell_id, cell, None, store, target)?;
+        let rows = self.mount_cell_as(cell.cell_id, cell, store, target)?;
         super::StreamingActivitySystem(&mut self.ecs);
         Ok(rows)
     }
@@ -790,14 +790,9 @@ impl World {
             CellFile::Columns(file) => {
                 return self.mount_column_cell(id, file, store, target, bypass_range);
             }
-            CellFile::Map(file) => {
-                return self
-                    .mount_cell_as(id, &file.data.cell, Some(file), store, target)
-                    .map(drop);
-            }
-            CellFile::Legacy(cell) => cell,
+            CellFile::Source(cell) => cell,
         };
-        self.mount_cell_as(id, cell, None, store, target)?;
+        self.mount_cell_as(id, cell, store, target)?;
         let mut state = self.ecs.resource_mut::<WorldStreamingState>();
         let index = state.cell_index[&id];
         state.cells[index].validated = Arc::downgrade(cell);
@@ -808,7 +803,6 @@ impl World {
         &mut self,
         id: CellId,
         cell: &CellAsset,
-        decoded: Option<&crate::fileloader::mount::MapCell>,
         store: &AssetStore,
         target: TargetId,
     ) -> Result<Vec<Entity>> {
@@ -827,16 +821,7 @@ impl World {
         let groups = owner
             .and_then(|e| self.ecs.resource::<MountedFiles>().placements.get(&e))
             .and_then(|p| p.groups.clone());
-        self.mount_file(
-            id,
-            owner,
-            active,
-            cell,
-            decoded,
-            groups.as_deref(),
-            store,
-            target,
-        )
+        self.mount_file(id, owner, active, cell, groups.as_deref(), store, target)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -846,7 +831,6 @@ impl World {
         owner: Option<Entity>,
         active: bool,
         cell: &CellAsset,
-        decoded: Option<&crate::fileloader::mount::MapCell>,
         groups: Option<&HashMap<u32, u32>>,
         store: &AssetStore,
         target: TargetId,
@@ -870,31 +854,27 @@ impl World {
             "Level placement missing before Cell mount",
         )?;
         let start = Instant::now();
-        let prepared = cell.prepare_mount(validated || decoded.is_some())?;
+        if !validated {
+            cell.validate()?;
+        }
         if let Some(mut state) = self.streaming_state_mut() {
             state.mount_stats.prepare_us += start.elapsed().as_micros() as u64;
         }
         let start = Instant::now();
-        let skip = self.skip_records(
-            owner,
-            decoded.map_or_else(|| self.file_uid(id, owner), |file| file.data.uid),
-            &cell.entities,
-        );
+        let skip = self.skip_records(owner, self.file_uid(id, owner), &cell.entities);
         let include = |row: &&crate::fileloader::ecs_asset::Record| {
             skip.as_ref().is_none_or(|ids| !ids.contains(&row.id))
         };
-        let (spawned, _, _) = self.spawn_cell_records(
+        let (spawned, _, _) = self.spawn_source_records(
             FilePlacement {
                 id,
                 owner,
                 local_offset: cell.local_offset,
                 models: &cell.models,
                 groups,
-                decoded,
                 skip: skip.as_ref(),
             },
             &cell.entities,
-            prepared,
             store,
             target,
         )?;
@@ -1347,8 +1327,7 @@ fn mount_placement(
             return Ok(());
         };
         ensure(
-            cell.records()
-                .is_none_or(|(r, _)| r.cell_id.is_persistent()),
+            cell.id().is_persistent(),
             "Level entry must reference Cell 0",
         )?;
         (rev, cell, Some(manifest))
@@ -1367,7 +1346,7 @@ fn mount_placement(
         world.register_source_layers(&source);
         (
             rev,
-            CellFile::Legacy(Arc::new(CellAsset {
+            CellFile::Source(Arc::new(CellAsset {
                 cell_id: CellId::PERSISTENT,
                 name: source.name.clone(),
                 entities: source.entities.clone(),
@@ -1395,16 +1374,20 @@ fn mount_placement(
         None
     };
     if let CellFile::Columns(file) = &cell {
-        return world.mount_cached_columns(
-            anchor,
-            placement,
-            file,
-            revision,
-            manifest.unwrap(),
-            store,
-        );
+        let manifest = manifest.unwrap();
+        let install = world.column_directory(manifest.world_uid).is_none();
+        world.mount_cached_columns(anchor, placement, file, revision, manifest.clone(), store)?;
+        if install {
+            let mut dir = super::cell_install::Directory::columns(file.clone(), revision);
+            dir.manifest = manifest;
+            dir.store_version = Some(revision);
+            world.put_directory(dir);
+        }
+        return Ok(());
     }
-    let (cell, decoded) = cell.records().unwrap();
+    let CellFile::Source(cell) = &cell else {
+        unreachable!()
+    };
     let root = world.take_cell_id();
     placement.cells.insert(CellId::PERSISTENT, root);
     if let Some(manifest) = manifest {
@@ -1423,7 +1406,6 @@ fn mount_placement(
         Some(anchor),
         placement.active,
         cell,
-        decoded,
         placement.groups.as_deref(),
         store,
         target,

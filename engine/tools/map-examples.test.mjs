@@ -45,18 +45,36 @@ for (const name of projects) test("Map and Cell sources in " + name, async t => 
       assert.equal(warm.hit, true);
       assert.equal(warm.version, receipt.version);
       assert.equal(warm.encoded, 0);
-      const response = await request("map/" + receipt.version + "/" + receipt.entry);
-      assert.equal(response.headers.get("cache-control"), "no-store");
-      const body = Buffer.from(await response.arrayBuffer());
-      const compressed = body.toString("ascii", 0, 8) === "FLXZ0001";
-      if (!compressed || zlib.zstdDecompressSync) {
+      const object = async (id, hash, magic) => {
+        const response = await request("map/" + receipt.version + "/" + id);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        const body = Buffer.from(await response.arrayBuffer());
+        const compressed = body.toString("ascii", 0, 8) === "FLXZ0001";
         const raw = compressed ? zlib.zstdDecompressSync(body.subarray(16)) : body;
-        assert.equal(sha(raw), receipt.entry_hash);
-        assert.equal(raw.toString("ascii", 0, 8), "FLXWLD01");
-        assert.equal(raw.readUInt32LE(8), 7);
+        assert.equal(sha(raw), hash);
+        assert.equal(raw.toString("ascii", 0, 8), magic);
+        assert.equal(raw.readUInt32LE(8), 8, file + " " + purpose + " " + magic);
         assert.equal(raw.readUInt32LE(12), raw.length - 48);
         assert.equal(sha(raw.subarray(48)), raw.toString("hex", 16, 48));
+        return raw;
+      };
+      const entry = await object(receipt.entry, receipt.entry_hash, "FLXWLD01");
+      let pos = 48;
+      for (let i = 0; i < 2; i++) pos += 4 + entry.readUInt32LE(pos);
+      assert.equal(entry[pos++], ["edit", "play", "release"].indexOf(purpose));
+      const uidAt = offset => entry.toString("hex", offset, offset + 16)
+        .replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5");
+      const hierarchy = uidAt(pos);
+      pos += 16;
+      const count = entry.readUInt32LE(pos);
+      pos += 4;
+      const ids = new Set();
+      for (let i = 0; i < count; i++, pos += 80) {
+        const id = uidAt(pos);
+        ids.add(id);
+        await object(id, entry.toString("ascii", pos + 16, pos + 80), id === hierarchy ? "FLXTRE01" : "FLXCEL01");
       }
+      assert.ok(ids.has(hierarchy) && ids.size === count && count >= 2);
       t.diagnostic(file + " " + purpose + " encoded=" + receipt.encoded);
     }
     assert.equal(versions.size, 3);

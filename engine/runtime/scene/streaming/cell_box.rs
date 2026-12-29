@@ -104,7 +104,7 @@ pub struct CellRuntime {
     pub last_distance: f32,
     pub cell_lease: Option<AssetLease>,
     pub failure: Option<String>,
-    // Legacy fixtures have no explicit activation band. v7 derives it once on arrival.
+    // Column installation derives the activation band from the actual selectors.
     activation_range: Option<f32>,
     pub(super) waiting_frames: u32,
     pub(super) validated: Weak<CellAsset>,
@@ -456,7 +456,10 @@ struct SourceQuery(QueryState<SourceInputs>);
 /// Sources installed by a mount participate on the next tick.
 pub fn begin_streaming_frame(world: &mut World) {
     world.commit_residence();
-    if let Some(PendingDirectory(next)) = world.ecs.remove_resource::<PendingDirectory>() {
+    if let Some(PendingDirectory(next, files)) = world.ecs.remove_resource::<PendingDirectory>() {
+        if let Some(files) = files {
+            world.put_directory(files);
+        }
         world.commit_edit_directory(next);
     }
     if let Some(mut state) = world.streaming_state_mut() {
@@ -605,12 +608,57 @@ impl WorldStreamingState {
 /// The editor delivers a complete, verified revision. Apply its directory
 /// after the detached rows have returned, before any new range decisions.
 #[derive(Resource)]
-struct PendingDirectory(Arc<WorldManifest>);
+struct PendingDirectory(Arc<WorldManifest>, Option<super::cell_install::Directory>);
 
 impl World {
+    /// The edit has already been applied to live entities. Publish the
+    /// verified backing files and their controls together after residence
+    /// returns, including saves which changed no spatial descriptor.
+    pub fn publish_edit_map(
+        &mut self,
+        previous: &crate::fileloader::mount::ColumnMap,
+        next: &crate::fileloader::mount::ColumnMap,
+        root: Option<crate::fileloader::mount::ColumnCell>,
+    ) -> crate::foundation::Result<()> {
+        use crate::{
+            fileloader::world_format::cell_codec::Purpose,
+            foundation::{Error, ensure},
+        };
+        let old = self
+            .column_directory(previous.manifest.world_uid)
+            .ok_or_else(|| Error("missing edit directory".into()))?;
+        ensure(
+            Arc::ptr_eq(&old.file.entry, &previous.entry)
+                && old.file.uid == next.uid
+                && previous.purpose == Purpose::Edit
+                && next.purpose == Purpose::Edit
+                && previous.platform == next.platform,
+            "stale edit directory",
+        )?;
+        let root = match root {
+            Some(cell) => cell,
+            None => old.cells[&old.manifest.persistent_cell].rebind(next)?,
+        };
+        ensure(
+            root.id.is_persistent() && Arc::ptr_eq(&root.map.entry, &next.entry),
+            "wrong edit root",
+        )?;
+        let directory = super::cell_install::Directory::columns(root, old.revision + 1);
+        self.queue_edit_directory(directory.manifest.clone(), Some(directory))
+    }
+
+    #[cfg(test)]
     pub fn publish_edit_directory(
         &mut self,
         next: Arc<WorldManifest>,
+    ) -> crate::foundation::Result<()> {
+        self.queue_edit_directory(next, None)
+    }
+
+    fn queue_edit_directory(
+        &mut self,
+        next: Arc<WorldManifest>,
+        files: Option<super::cell_install::Directory>,
     ) -> crate::foundation::Result<()> {
         use crate::foundation::{Error, ensure};
         let state = self
@@ -650,8 +698,8 @@ impl World {
                 )?;
             }
         }
-        if **old != *next {
-            self.ecs.insert_resource(PendingDirectory(next));
+        if files.is_some() || **old != *next {
+            self.ecs.insert_resource(PendingDirectory(next, files));
         }
         Ok(())
     }
@@ -1175,15 +1223,6 @@ pub(crate) fn commit_cells(
         b.waiting_frames = 0;
         let start = Instant::now();
         let bypass_range = ready.pinned || work.load_all;
-        if let super::cell_install::CellFile::Map(file) = &ready.cell {
-            let range = file
-                .data
-                .instances
-                .iter()
-                .filter_map(|row| row.range)
-                .fold(0., f32::max);
-            b.set_activation_range(range, bypass_range);
-        }
         let result = world.mount_ready_cell(ready.id, &ready.cell, store, target, bypass_range);
         if result.is_ok()
             && let super::cell_install::CellFile::Columns(file) = &ready.cell

@@ -1,11 +1,7 @@
-//! Projection used by the structural Cell commit system. File-local numbers
-//! never escape the call. On success each installed renderer owns one retain.
+//! Source previews and live model editing. Cooked models use registered columns.
 use crate::{
     ecs::{EcsWorld, Entity},
-    fileloader::{
-        ecs_asset::PersistentId,
-        world_format::cell_codec::{DecodedCell, RuleTableEntry},
-    },
+    fileloader::world_format::cell_codec::RuleTableEntry,
     foundation::{Error, Result, binary::sha256, ensure, math::Affine3},
     scene::{
         HlodMember, HlodProxy, Lod, MeshDescriptors, MeshRenderer, Pose, WorldBounds,
@@ -15,7 +11,6 @@ use crate::{
         streaming::lod_cut::{FixedBounds, LodComponents},
     },
 };
-use std::collections::HashSet;
 
 struct Selection {
     input: Lod,
@@ -180,157 +175,4 @@ pub(crate) fn install_source_revision(
 
 fn missing() -> Error {
     Error("invalid Cell model, rule or assignment index".into())
-}
-
-/// Call within the World Schedule after creating a file's base entities, before
-/// publishing their activation. The row order is DecodedCell::cell.entities.
-/// Pass None for a deleted or detached row. This only accepts fresh destinations.
-/// The caller owns rollback of the base entities if any part of the commit fails.
-pub fn install_cell_models(
-    ecs: &mut EcsWorld,
-    platform: &str,
-    cell: &DecodedCell,
-    entities: &[Option<Entity>],
-) -> Result<()> {
-    install_placed_cell_models(
-        ecs,
-        platform,
-        cell,
-        entities,
-        cell.cell.local_offset.affine(),
-    )
-}
-
-pub(crate) fn install_placed_cell_models(
-    ecs: &mut EcsWorld,
-    platform: &str,
-    cell: &DecodedCell,
-    entities: &[Option<Entity>],
-    placement: Affine3,
-) -> Result<()> {
-    ensure(
-        entities.len() == cell.instances.len() && entities.len() == cell.cell.entities.len(),
-        "Cell destination count mismatch",
-    )?;
-    let rules = cell
-        .rules
-        .iter()
-        .map(RuleTableEntry::compile)
-        .collect::<Result<Vec<_>>>()?;
-    let defaults = cell
-        .models
-        .iter()
-        .map(|m| {
-            let lod = &m.definition.lod;
-            (!lod.thresholds.is_empty())
-                .then(|| RuleTableEntry::from_defaults(lod).compile())
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    // Resolve every fallible row before touching any existing World ownership.
-    let mut seen = HashSet::new();
-    let mut pending = Vec::new();
-    for ((dest, local), row) in entities
-        .iter()
-        .zip(&cell.instances)
-        .zip(&cell.cell.entities)
-    {
-        let (renderer, lod) = cell.validate_instance(row, local)?;
-        let (Some(entity), Some(index)) = (*dest, local.model) else {
-            continue;
-        };
-        ensure(
-            ecs.get_entity(entity).is_ok()
-                && seen.insert(entity)
-                && ecs
-                    .get::<PersistentId>(entity)
-                    .is_none_or(|id| id.0 == row.id)
-                && ecs.get::<MeshRenderer>(entity).is_none()
-                && ecs.get::<Lod>(entity).is_none(),
-            "invalid or occupied Cell model destination",
-        )?;
-        let definition = &cell
-            .models
-            .get(index as usize)
-            .ok_or_else(missing)?
-            .definition;
-        let spec = renderer.ok_or_else(missing)?;
-        let lod = lod.unwrap_or_default();
-        let node = selection(
-            ecs,
-            entity,
-            definition,
-            &lod,
-            local.range,
-            local.multiplier,
-            placement,
-        );
-        pending.push((
-            entity,
-            index as usize,
-            spec,
-            node,
-            local,
-            !lod.levels.is_empty(),
-        ));
-    }
-    if pending.is_empty() {
-        return Ok(());
-    }
-
-    ecs.init_resource::<MeshDescriptors>();
-    ecs.init_resource::<LodRuleTable>();
-    let remap = ecs.resource_mut::<MeshDescriptors>().remap(
-        &cell.cell.name,
-        platform,
-        cell.models.iter().map(|m| {
-            let version = u64::from_le_bytes(sha256(m.version.as_bytes())[..8].try_into().unwrap());
-            (version, m.definition.clone())
-        }),
-    )?;
-    let mut installed = Vec::with_capacity(pending.len());
-    let mut edits = Vec::with_capacity(pending.len());
-    let result = (|| -> Result<()> {
-        for (entity, index, spec, node, local, custom) in pending {
-            let handle = remap.handle(index).ok_or_else(missing)?;
-            MeshRenderer::install(ecs, entity, handle, spec)?;
-            installed.push(entity);
-            if let Some(node) = node {
-                let max_range = node.input.max_range();
-                node.install(ecs, entity);
-                if let Some(i) = local.rule {
-                    let rule = &rules[i as usize];
-                    let default = defaults[index].as_ref().unwrap_or(rule);
-                    edits.push(RuleEdit::Mount {
-                        entity,
-                        source: handle.rule_source(),
-                        rule: default.clone(),
-                        max_range,
-                        scale: local.multiplier,
-                    });
-                    if custom {
-                        edits.push(RuleEdit::Override {
-                            entity,
-                            rule: Some(rule.clone()),
-                        });
-                    }
-                }
-            }
-        }
-        Ok(())
-    })();
-    ecs.resource_mut::<MeshDescriptors>().release(remap)?;
-    if let Err(error) = result {
-        for e in installed {
-            ecs.entity_mut(e).remove::<LodComponents>();
-            MeshRenderer::remove(ecs, e);
-        }
-        return Err(error);
-    }
-    let mut table = ecs.resource_mut::<LodRuleTable>();
-    for edit in edits {
-        table.queue(edit);
-    }
-    Ok(())
 }

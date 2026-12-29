@@ -180,7 +180,7 @@ pub fn build(
                 settings,
             )?;
             let entry = falx_build::partition::world_manifest_uid_for_scene(uid);
-            let typed = falx_build::cook::map::package_inputs(&mut map)?;
+            let typed = falx_build::pak::package_column_map(&mut map)?;
             roots.extend(map.dependencies);
             let hierarchy = falx_build::cook::compress_fcook_bytes(map.hierarchy)?;
             for (id, storage) in std::iter::once((map.entry.hierarchy_uid, hierarchy))
@@ -304,22 +304,13 @@ fn release_map_includes_delayed_geometry_without_description_objects() {
         assert!(map.dependencies.contains(&near) && map.dependencies.contains(&far));
         assert_eq!(map.cells.len(), 1);
         let cell = entry.manifest.persistent_cell;
-        let decoded = entry.decode_cell(cell, &map.cells[&cell]).unwrap();
-        assert_eq!(decoded.models[0].definition.levels[1].geometry, far);
-        assert_eq!(decoded.rules[0].thresholds, [30., 300.]);
-        assert_eq!(
-            decoded.cell.entities[0]
-                .require::<MeshRendererSpec>()
-                .unwrap()
-                .mesh,
-            logical
-        );
+        assert_eq!(map.cells[&cell][8..12], 8u32.to_le_bytes());
 
         use falx_runtime::{
             fileloader::mount::{CookedMount, PakMount, PakV3Input, PakV3Writer},
             filesystem::{MemoryFileSystem, ready},
         };
-        let mut files = falx_build::cook::map::package_inputs(&mut map).unwrap();
+        let mut files = falx_build::pak::package_column_map(&mut map).unwrap();
         for dep in &map.dependencies {
             let (kind, payload, _) = cooker.cook_uid_bytes(*dep, platform).unwrap();
             files.push(PakV3Input {
@@ -344,12 +335,44 @@ fn release_map_includes_delayed_geometry_without_description_objects() {
         let directory =
             ready(pak.read_entry_bytes(falx_build::partition::world_manifest_uid_for_scene(uid)))
                 .unwrap();
-        let roundtrip = MapEntry::decode(&directory).unwrap();
-        assert!(
-            roundtrip
-                .decode_cell(cell, &ready(pak.read_entry_bytes(cell)).unwrap())
-                .is_ok()
+        use falx_runtime::{
+            application::Application,
+            fileloader::{cooked::CookedAsset, uid::ResourceKind},
+            foundation::WorldId,
+            scene::{MeshDescriptors, MeshRenderer},
+        };
+        assert_eq!(
+            MapEntry::decode(&directory).unwrap().revision,
+            entry.revision
         );
+        let mut app = Application::default();
+        let key = falx_build::partition::world_manifest_uid_for_scene(uid);
+        app.install_streamed_asset(
+            key,
+            CookedAsset::decode(ResourceKind::WorldManifest, &directory).unwrap(),
+        );
+        let bytes = ready(pak.read_entry_bytes(cell)).unwrap();
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(CookedAsset::decode(ResourceKind::Cell, &bad).is_err());
+        app.install_streamed_asset(
+            cell,
+            CookedAsset::decode(ResourceKind::Cell, &bytes).unwrap(),
+        );
+        app.mount_cached_map(key, None, 640, 480).unwrap();
+        let w = &app.worlds[&WorldId(1)];
+        let renderer = w
+            .ecs
+            .get::<MeshRenderer>(w.source_id_to_entity[&1])
+            .unwrap();
+        let m = w
+            .ecs
+            .resource::<MeshDescriptors>()
+            .get(renderer.handle())
+            .unwrap();
+        assert_eq!(m.uid, logical);
+        assert_eq!(m.levels[1].geometry, far);
+        assert_eq!(m.lod.thresholds, [30., 300.]);
         assert!(!ready(pak.read_entry_bytes(far)).unwrap().is_empty());
     }
 }

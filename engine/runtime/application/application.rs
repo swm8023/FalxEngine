@@ -188,15 +188,11 @@ impl Application {
             .assets
             .world_manifest_by_uid(entry)
             .ok_or_else(|| crate::foundation::Error("missing Map entry".into()))?;
-        let (_, c) = self
+        let root = self
             .assets
-            .cell_by_uid(m.persistent_cell)
-            .ok_or_else(|| crate::foundation::Error("missing persistent Cell".into()))?;
-        let dest = match play {
-            Some(cfg) => Destination::Play(cfg, Some(m.world_uid)),
-            None => Destination::Slot(WorldId(1)),
-        };
-        self.dispatch(Mount(Source::Partition(m, c), dest, width, height))
+            .map_cell(&m, m.persistent_cell)?
+            .ok_or_else(|| crate::foundation::Error("missing Map directory".into()))?;
+        self.mount_column_map(root, play, width, height)
     }
 
     pub fn load_world_manifest(
@@ -610,7 +606,7 @@ impl Application {
             .get(&target)
             .map(|t| (t.width, t.height))
             .unwrap_or((1280, 720));
-        let (mut world, entities) = if let Some(uid) = self.assets.manifest_for_scene(next_uid) {
+        let mut world = if let Some(uid) = self.assets.manifest_for_scene(next_uid) {
             if !self.require_transition_file(uid, ResourceKind::WorldManifest) {
                 return Ok(false);
             }
@@ -620,10 +616,20 @@ impl Application {
             if !self.require_transition_file(manifest.persistent_cell, ResourceKind::Cell) {
                 return Ok(false);
             }
-            let Some((_, cell)) = self.assets.cell_by_uid(manifest.persistent_cell) else {
-                return Ok(false);
-            };
-            (
+            if let Some(root) = self.assets.map_cell(&manifest, manifest.persistent_cell)? {
+                World::from_column_map(
+                    world_id,
+                    root,
+                    &self.assets,
+                    width,
+                    height,
+                    target,
+                    ViewId(world_id.0),
+                )?
+            } else {
+                let Some((_, cell)) = self.assets.cell_by_uid(manifest.persistent_cell) else {
+                    return Ok(false);
+                };
                 World::from_world_manifest(
                     world_id,
                     manifest,
@@ -633,9 +639,8 @@ impl Application {
                     height,
                     target,
                     ViewId(world_id.0),
-                )?,
-                cell.entities.clone(),
-            )
+                )?
+            }
         } else {
             if !self.require_transition_file(next_uid, ResourceKind::Scene) {
                 return Ok(false);
@@ -646,18 +651,15 @@ impl Application {
             if world_id == WORLD_PLAY && scene.needs_play_partition() {
                 return Ok(false);
             }
-            (
-                World::from_scene_asset(
-                    world_id,
-                    &scene,
-                    &self.assets,
-                    width,
-                    height,
-                    target,
-                    ViewId(world_id.0),
-                )?,
-                scene.entities.clone(),
-            )
+            World::from_scene_asset(
+                world_id,
+                &scene,
+                &self.assets,
+                width,
+                height,
+                target,
+                ViewId(world_id.0),
+            )?
         };
         world.set_root_scene_uid(next_uid);
         let dpi = self.viewport_dpi_scale.clamp(0.5, 4.);
@@ -675,7 +677,7 @@ impl Application {
                 session.stop_host(old, &self.assets, &mut self.lifecycle);
                 old.release_all_leases(&mut self.lifecycle);
             }
-            session.bind_entities(Some(next_uid), &entities);
+            session.bind_world(Some(next_uid), &mut world);
             session.reconcile_ui(&mut world, &self.assets, &mut self.lifecycle);
         }
         world.retain_root_files(&self.assets, &mut self.lifecycle);

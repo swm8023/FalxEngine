@@ -15,6 +15,8 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+#[cfg(test)]
+pub(crate) mod fixture;
 mod rows;
 mod wire;
 pub use rows::{FixedRow, pack_fixed, pack_variable, variable_rows};

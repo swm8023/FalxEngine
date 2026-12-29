@@ -2,12 +2,11 @@
 //! exclusive streaming systems below consume the immutable local tables.
 use super::*;
 use crate::{
-    application::{Application, WorldCommand},
-    ecs::{Resource, WorldInstanceId},
+    ecs::Resource,
     fileloader::{
-        mount::{ColumnCell, MapCell, MapFile},
+        mount::{ColumnCell, ColumnMap},
         uid::{AssetUid, ResourceKind},
-        world_format::{CellAsset, WorldManifest},
+        world_format::{CellAsset, CellId, WorldManifest},
     },
     foundation::{Result, TargetId, ViewId, WorldId, ensure},
     scene::AssetStore,
@@ -18,81 +17,30 @@ use std::{collections::HashMap, sync::Arc};
 pub(super) struct MapFiles(HashMap<AssetUid, Directory>);
 
 pub(super) struct Directory {
-    pub file: MapFile,
+    pub file: ColumnMap,
     pub manifest: Arc<WorldManifest>,
-    pub cells: HashMap<AssetUid, CellFile>,
+    pub cells: HashMap<AssetUid, ColumnCell>,
     pub revision: u64,
-}
-
-/// Submit Entry with Cell 0 together so a broken replacement cannot invalidate
-/// the last directory. Evict follows the corresponding CPU lifecycle event.
-pub enum MapDelivery {
-    Entry(MapCell),
-    /// A nested Level replacement must name the directory it supersedes.
-    Replace(MapFile, MapCell),
-    Cell(MapCell),
-    Evict(MapFile, AssetUid),
-}
-pub struct DeliverMap(pub WorldId, pub WorldInstanceId, pub MapDelivery);
-impl WorldCommand for DeliverMap {
-    type Reply = bool;
-    fn apply(self, app: &mut Application) -> bool {
-        let Some(world) = app.worlds.get_mut(&self.0) else {
-            return false;
-        };
-        if world.instance_id != self.1 {
-            return false;
-        }
-        let read = match &self.2 {
-            MapDelivery::Entry(root) | MapDelivery::Replace(_, root) => Some((root.clone(), true)),
-            MapDelivery::Cell(cell) => Some((cell.clone(), false)),
-            MapDelivery::Evict(..) => None,
-        };
-        if !world.receive_map(self.2) {
-            return false;
-        }
-        if let Some((cell, entry)) = read {
-            let (_, version, _) = world.map_directory(cell.data.owner).unwrap();
-            if entry {
-                app.lifecycle.on_cpu_ready(
-                    cell.file.uid,
-                    ResourceKind::WorldManifest,
-                    version,
-                    cell.file.wire_bytes,
-                );
-            }
-            app.lifecycle.on_cpu_ready(
-                cell.data.uid,
-                ResourceKind::Cell,
-                version,
-                crate::scene::assets::decoded_bytes(&cell.data),
-            );
-        }
-        true
-    }
+    /// Only Levels opened from the shared store track subsequent slot updates.
+    pub store_version: Option<u64>,
 }
 
 #[derive(Clone)]
 pub(super) enum CellFile {
-    Legacy(Arc<CellAsset>),
-    Map(MapCell),
+    Source(Arc<CellAsset>),
     Columns(ColumnCell),
 }
-
 impl CellFile {
-    pub fn records(&self) -> Option<(&CellAsset, Option<&MapCell>)> {
-        match self {
-            Self::Legacy(c) => Some((c, None)),
-            Self::Map(c) => Some((&c.data.cell, Some(c))),
-            Self::Columns(_) => None,
-        }
-    }
-
     pub fn count(&self) -> usize {
         match self {
             Self::Columns(c) => c.rows,
-            Self::Map(c) => c.data.cell.entities.len(),
-            Self::Legacy(c) => c.entities.len(),
+            Self::Source(c) => c.entities.len(),
+        }
+    }
+    pub fn id(&self) -> CellId {
+        match self {
+            Self::Columns(c) => c.id,
+            Self::Source(c) => c.cell_id,
         }
     }
 }
@@ -100,10 +48,11 @@ impl CellFile {
 impl Directory {
     pub fn columns(root: ColumnCell, revision: u64) -> Self {
         Self {
-            file: root.map.file.clone(),
+            file: root.map.clone(),
             manifest: Arc::new(root.map.entry().manifest.clone()),
-            cells: HashMap::from([(root.uid, CellFile::Columns(root))]),
+            cells: HashMap::from([(root.uid, root)]),
             revision,
+            store_version: None,
         }
     }
 
@@ -130,21 +79,14 @@ impl Directory {
             self.file.wire_bytes,
         );
         for cell in self.cells.values() {
-            if let CellFile::Columns(cell) = cell {
-                self.mark_ready(life, cell.uid, ResourceKind::Cell, cell.bytes());
-            }
+            self.mark_ready(life, cell.uid, ResourceKind::Cell, cell.bytes());
         }
     }
 }
 
 impl World {
     pub(super) fn column_directory(&self, map: AssetUid) -> Option<&Directory> {
-        let dir = self.ecs.get_resource::<MapFiles>()?.0.get(&map)?;
-        matches!(
-            dir.cells.get(&dir.manifest.persistent_cell),
-            Some(CellFile::Columns(_))
-        )
-        .then_some(dir)
+        self.ecs.get_resource::<MapFiles>()?.0.get(&map)
     }
 
     pub(super) fn put_directory(&mut self, dir: Directory) {
@@ -161,7 +103,7 @@ impl World {
             .get_mut(&cell.map.entry().manifest.world_uid)
             .unwrap();
         dir.mark_ready(life, cell.uid, ResourceKind::Cell, cell.bytes());
-        dir.cells.insert(cell.uid, CellFile::Columns(cell));
+        dir.cells.insert(cell.uid, cell);
     }
 
     /// Mirror CPU eviction in the directory that owns the immutable bytes.
@@ -175,12 +117,6 @@ impl World {
             return;
         };
         files.0.retain(|&map, dir| {
-            if !matches!(
-                dir.cells.get(&dir.manifest.persistent_cell),
-                Some(CellFile::Columns(_))
-            ) {
-                return true;
-            }
             if (kind == ResourceKind::WorldManifest && uid == dir.file.uid)
                 || (kind == ResourceKind::Cell && uid == dir.manifest.persistent_cell)
             {
@@ -214,72 +150,6 @@ impl World {
         world.finish_manifest(cameras, main, width, height, target, view)
     }
 
-    pub(super) fn receive_map(&mut self, delivery: MapDelivery) -> bool {
-        let root_map = self.root_scene_uid();
-        let mut files = self.ecs.get_resource_or_init::<MapFiles>();
-        let delivery = match delivery {
-            MapDelivery::Replace(previous, root) => {
-                if root_map == root.data.owner
-                    || files
-                        .0
-                        .get(&root.data.owner)
-                        .is_none_or(|d| !Arc::ptr_eq(&d.file.entry, &previous.entry))
-                {
-                    return false;
-                }
-                MapDelivery::Entry(root)
-            }
-            MapDelivery::Entry(ref root) if files.0.contains_key(&root.data.owner) => return false,
-            other => other,
-        };
-        match delivery {
-            MapDelivery::Replace(..) => unreachable!(),
-            MapDelivery::Entry(root) => {
-                let file = root.file.clone();
-                let map = file.entry.manifest.world_uid;
-                if root.data.uid != file.entry.manifest.persistent_cell {
-                    return false;
-                }
-                let revision = files.0.get(&map).map_or(1, |old| old.revision + 1);
-                let manifest = Arc::new(file.entry.manifest.clone());
-                files.0.insert(
-                    map,
-                    Directory {
-                        file,
-                        manifest,
-                        cells: HashMap::from([(root.data.uid, CellFile::Map(root))]),
-                        revision,
-                    },
-                );
-            }
-            MapDelivery::Cell(cell) => {
-                let Some(dir) = files.0.get_mut(&cell.data.owner) else {
-                    return false;
-                };
-                if !Arc::ptr_eq(&dir.file.entry, &cell.file.entry) {
-                    return false;
-                }
-                dir.cells.insert(cell.data.uid, CellFile::Map(cell));
-            }
-            MapDelivery::Evict(file, id) => {
-                let Some(dir) = files.0.get_mut(&file.entry.manifest.world_uid) else {
-                    return false;
-                };
-                if !Arc::ptr_eq(&dir.file.entry, &file.entry) {
-                    return false;
-                }
-                if id == file.uid {
-                    if root_map == file.entry.manifest.world_uid {
-                        return false;
-                    }
-                    files.0.remove(&file.entry.manifest.world_uid);
-                } else {
-                    return dir.cells.remove(&id).is_some();
-                }
-            }
-        }
-        true
-    }
     pub(super) fn map_directory(
         &self,
         map: AssetUid,
@@ -293,57 +163,27 @@ impl World {
         uid: AssetUid,
         store: &AssetStore,
     ) -> Option<CellFile> {
-        if let Some(dir) = self
-            .ecs
-            .get_resource::<MapFiles>()
-            .and_then(|files| files.0.get(&manifest.world_uid))
-        {
-            return Arc::ptr_eq(manifest, &dir.manifest)
-                .then(|| dir.cells.get(&uid).cloned())
-                .flatten();
+        if let Some(dir) = self.column_directory(manifest.world_uid) {
+            if !Arc::ptr_eq(manifest, &dir.manifest) {
+                return None;
+            }
+            if let Some(c) = dir.cells.get(&uid) {
+                return Some(CellFile::Columns(c.clone()));
+            }
+            let cell = store.map_cell(manifest, uid).ok()??;
+            if Arc::ptr_eq(&dir.file.entry, &cell.map.entry) {
+                return Some(CellFile::Columns(cell));
+            }
+            // A re-fetch of the same immutable directory has a new Arc.
+            if dir.file.entry.revision != cell.map.revision || dir.file.uid != cell.map.uid {
+                return None;
+            }
+            return cell.rebind(&dir.file).ok().map(CellFile::Columns);
         }
         match store.map_cell(manifest, uid) {
-            Ok(Some(cell)) => Some(CellFile::Map(cell)),
-            Ok(None) => store.cell_by_uid(uid).map(|(_, c)| CellFile::Legacy(c)),
+            Ok(Some(cell)) => Some(CellFile::Columns(cell)),
+            Ok(None) => store.cell_by_uid(uid).map(|(_, c)| CellFile::Source(c)),
             Err(_) => None,
         }
-    }
-
-    /// Bootstrap before publishing this World. Child files still enter exclusively
-    /// through commit_levels / commit_cells, including in a paused editor.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_map(
-        id: WorldId,
-        root: MapCell,
-        store: &AssetStore,
-        width: u32,
-        height: u32,
-        target: TargetId,
-        view: ViewId,
-    ) -> Result<Self> {
-        let mut world = Self::new(id);
-        ensure(
-            world.receive_map(MapDelivery::Entry(root.clone())),
-            "expected persistent map Cell",
-        )?;
-        let manifest = world.map_directory(root.data.owner).unwrap().2.clone();
-        world.post_process = manifest.post_process;
-        world.init_world_streaming(manifest);
-        let (_, cameras, main) = world.spawn_cell_records(
-            crate::scene::FilePlacement {
-                id: root.data.cell.cell_id,
-                owner: None,
-                local_offset: root.data.cell.local_offset,
-                models: &root.data.cell.models,
-                groups: None,
-                decoded: Some(&root),
-                skip: None,
-            },
-            &root.data.cell.entities,
-            root.data.cell.prepare_mount(true)?,
-            store,
-            target,
-        )?;
-        world.finish_manifest(cameras, main, width, height, target, view)
     }
 }

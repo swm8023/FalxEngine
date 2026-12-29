@@ -1,7 +1,7 @@
 //! CPU-only Play benchmark. Run with cargo test --release --locked -p falx-runtime
 //! --test city_roam -- --ignored --nocapture --test-threads=1.
 //! All routes include asset installation, game schedules and residency queues.
-//! ECS-only runs skip RenderScene extraction. File runs use the v7 Cook output.
+//! ECS-only runs skip RenderScene extraction. File runs use the v8 Cook output.
 //! GPU acknowledgements here are simulated, see city_gpu for pixel verification.
 #[path = "city_roam/city.rs"]
 mod city;
@@ -9,19 +9,19 @@ mod city;
 mod files;
 
 #[test]
-#[ignore = "run falx-build city_cook before reading the v7 files"]
+#[ignore = "run falx-build city_cook before reading the v8 files"]
 fn city_hlod_files() {
     run_route(true, true);
 }
 
 #[test]
-#[ignore = "v7 CPU extraction, simulated GPU acknowledgements"]
+#[ignore = "v8 CPU extraction, simulated GPU acknowledgements"]
 fn city_hlod_extract() {
     run_route(false, true);
 }
 
 #[test]
-#[ignore = "isolated allocator measurement with actual v7 files"]
+#[ignore = "isolated allocator measurement with actual v8 files"]
 fn city_hlod_heap() {
     memory::measure(|| run_route(true, true));
 }
@@ -131,6 +131,9 @@ impl Host {
                     traffic
                         .geometry
                         .insert((m.aabb_max.map(f32::to_bits), m.indices.len()));
+                }
+                CookedAsset::MapCell(c) if !c.cell_id().is_persistent() => {
+                    traffic.distinct_cells.insert(uid);
                 }
                 CookedAsset::Cell(s) if !s.cell_id.is_persistent() => {
                     traffic.distinct_cells.insert(uid);

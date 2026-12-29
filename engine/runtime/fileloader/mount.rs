@@ -1,6 +1,10 @@
 use super::cooked::{CookedAsset, MAX_COOKED_ENTRY};
 use super::uid::{AssetUid, MAX_PACKAGE_PATH, PackagePath, ResourceKind};
-use super::world_format::cell_codec::{DecodedCell, MapEntry};
+use super::world_format::{
+    CellId,
+    cell_codec::{MapEntry, Purpose, digest},
+    columns::{CellColumns, scene_registry},
+};
 use super::{PACKAGE_MAGIC, PC_VULKAN_PACKAGE_TARGET};
 use crate::filesystem::{FileSystem, Metadata};
 use crate::foundation::{
@@ -132,15 +136,15 @@ pub trait CookedMount: Send + Sync {
 /// (Web Editor & Web Release) and local `.fpak` mounts (Native / Android).
 pub trait CookedAssetSource {
     /// Keep the validated directory alive through every dependent read.
-    fn load_map<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, MapFile> {
-        Box::pin(async move { MapFile::decode(uid, &self.read_cooked_bytes(uid).await?) })
+    fn load_map<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, ColumnMap> {
+        Box::pin(async move { ColumnMap::decode(uid, &self.read_cooked_bytes(uid).await?) })
     }
     fn load_map_cell<'a>(
         &'a self,
-        map: &'a MapFile,
+        map: &'a ColumnMap,
         uid: AssetUid,
-    ) -> crate::filesystem::IoFuture<'a, MapCell> {
-        Box::pin(async move { map.decode_cell(uid, &self.read_cooked_bytes(uid).await?) })
+    ) -> crate::filesystem::IoFuture<'a, ColumnCell> {
+        Box::pin(async move { map.prepare_cell(uid, &self.read_cooked_bytes(uid).await?) })
     }
     fn resolve_path(&self, path: &str) -> Option<AssetUid>;
     fn read_cooked_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>>;
@@ -155,18 +159,34 @@ pub trait CookedAssetSource {
 /// Immutable read results. A completion from a replaced directory cannot be
 /// applied to another generation, even when the Cell UID has not changed.
 #[derive(Clone, Debug)]
-pub struct MapFile {
+pub struct ColumnMap {
     pub(crate) uid: AssetUid,
     pub(crate) entry: Arc<MapEntry>,
     pub(crate) wire_bytes: u64,
 }
 
-#[derive(Clone, Debug)]
-pub struct MapCell {
-    pub(crate) file: MapFile,
-    pub(crate) data: Arc<DecodedCell>,
+// The built-in wire schema is immutable across maps, platforms and Worlds.
+fn registered_columns() -> Result<&'static super::ecs_asset::Registry> {
+    use std::sync::OnceLock;
+    static REGISTRY: OnceLock<Result<super::ecs_asset::Registry>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(scene_registry)
+        .as_ref()
+        .map_err(|e| Error(e.to_string()))
 }
-impl MapFile {
+
+impl std::ops::Deref for ColumnMap {
+    type Target = MapEntry;
+    fn deref(&self) -> &MapEntry {
+        self.entry()
+    }
+}
+
+impl ColumnMap {
+    pub fn shared_entry(&self) -> Arc<MapEntry> {
+        self.entry.clone()
+    }
+
     pub fn decode(uid: AssetUid, bytes: &[u8]) -> Result<Self> {
         ensure(!uid.is_nil(), "missing map entry UID")?;
         Ok(Self {
@@ -175,62 +195,160 @@ impl MapFile {
             wire_bytes: bytes.len() as u64,
         })
     }
+
     pub fn entry(&self) -> &MapEntry {
         &self.entry
     }
-    pub fn decode_cell(&self, uid: AssetUid, bytes: &[u8]) -> Result<MapCell> {
-        Ok(MapCell {
-            file: self.clone(),
-            data: Arc::new(self.entry.decode_cell(uid, bytes)?),
-        })
-    }
-}
 
-/// Opt-in v8 reader. Keep the production MapFile codec on its configured
-/// version until producers and consumers switch together.
-#[derive(Clone)]
-pub struct ColumnMap {
-    pub(crate) file: MapFile,
-    registry: Arc<super::ecs_asset::Registry>,
-}
-
-impl ColumnMap {
-    pub fn decode(uid: AssetUid, bytes: &[u8]) -> Result<Self> {
-        ensure(!uid.is_nil(), "missing map entry UID")?;
+    /// Isolate Play from Edit even when they address the same source file.
+    /// Only cache keys change. Each object still authenticates its original UID.
+    pub fn isolated_play(&self, alias: impl Fn(AssetUid) -> AssetUid) -> Result<Self> {
+        ensure(
+            self.purpose == Purpose::Play,
+            "only Play can use private cache keys",
+        )?;
+        let mut entry = self.entry().clone();
+        let mut rekey = |id: &mut AssetUid| -> Result<()> {
+            let hash = entry
+                .hashes
+                .remove(id)
+                .ok_or_else(|| Error("missing Play Cell".into()))?;
+            *id = alias(*id);
+            ensure(
+                !id.is_nil() && entry.hashes.insert(*id, hash).is_none(),
+                "Play Cell key collision",
+            )
+        };
+        rekey(&mut entry.manifest.persistent_cell)?;
+        for d in &mut entry.manifest.cells {
+            rekey(&mut d.cell_uid)?;
+        }
+        let uid = alias(self.uid);
+        ensure(!uid.is_nil(), "missing Play map UID")?;
         Ok(Self {
-            file: MapFile {
-                uid,
-                entry: Arc::new(MapEntry::decode_v8(bytes)?),
-                wire_bytes: bytes.len() as u64,
-            },
-            registry: Arc::new(super::world_format::columns::scene_registry()?),
+            uid,
+            entry: Arc::new(entry),
+            wire_bytes: self.wire_bytes,
         })
-    }
-
-    pub fn entry(&self) -> &MapEntry {
-        self.file.entry()
     }
 
     /// May run on an IO worker. No World handles or asset requests are created.
     pub fn prepare_cell(&self, uid: AssetUid, bytes: &[u8]) -> Result<ColumnCell> {
+        self.prepare_cell_as(uid, uid, bytes)
+    }
+    pub fn prepare_cell_as(
+        &self,
+        uid: AssetUid,
+        wire_uid: AssetUid,
+        bytes: &[u8],
+    ) -> Result<ColumnCell> {
+        ensure(
+            uid == wire_uid || self.purpose == Purpose::Play,
+            "unexpected Cell alias",
+        )?;
         let raw = super::cooked::decompress_fcook_if_zstd(bytes)?;
-        let scene = self.entry().prepare_cell_v8(uid, &raw, &self.registry)?;
+        let scene = self
+            .entry()
+            .prepare_bound_cell(uid, wire_uid, &raw, registered_columns()?)?;
+        let data = ColumnData {
+            wire_uid,
+            owner: scene.file().owner,
+            id: scene.file().cell_id,
+            rows: scene.file().source_ids().count(),
+            resources: scene.dependencies.iter().map(|d| d.uid).collect(),
+            hash: self.entry().hashes[&uid].clone(),
+            raw: raw.into_owned().into_boxed_slice(),
+            first: Mutex::new(Some((Arc::downgrade(&self.entry), scene))),
+        };
         Ok(ColumnCell {
             map: self.clone(),
             uid,
-            id: scene.file().cell_id,
-            rows: scene.file().source_ids().count(),
-            data: Arc::new(ColumnData {
-                raw: raw.into_owned().into_boxed_slice(),
-                first: Mutex::new(Some(scene)),
-            }),
+            id: data.id,
+            rows: data.rows,
+            data: Arc::new(data),
+        })
+    }
+
+    pub(crate) fn bind(&self, uid: AssetUid, object: &ColumnObject) -> Result<ColumnCell> {
+        let data = &object.data;
+        ensure(
+            !self.uid.is_nil()
+                && object.uid == uid
+                && (data.wire_uid == uid || self.entry().purpose == Purpose::Play)
+                && self.entry().hashes.get(&uid) == Some(&data.hash),
+            "wrong cached Cell version",
+        )?;
+        self.entry()
+            .validate_cell_identity(uid, data.owner, data.id, data.rows)?;
+        Ok(ColumnCell {
+            map: self.clone(),
+            uid,
+            id: data.id,
+            rows: data.rows,
+            data: data.clone(),
         })
     }
 }
 
 struct ColumnData {
+    wire_uid: AssetUid,
+    owner: AssetUid,
+    id: CellId,
+    rows: usize,
+    resources: Vec<AssetUid>,
+    hash: String,
     raw: Box<[u8]>,
-    first: Mutex<Option<PreparedScene>>,
+    first: Mutex<Option<(std::sync::Weak<MapEntry>, PreparedScene)>>,
+}
+
+/// UID-addressed package payload. A Cell can finish downloading before its
+/// directory. Only a verified directory binding can enter a World.
+#[derive(Clone)]
+pub struct ColumnObject {
+    uid: AssetUid,
+    data: Arc<ColumnData>,
+}
+
+impl std::fmt::Debug for ColumnObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColumnObject")
+            .field("uid", &self.uid)
+            .field("rows", &self.data.rows)
+            .finish()
+    }
+}
+
+impl ColumnObject {
+    pub(crate) fn decode(raw: Vec<u8>) -> Result<Self> {
+        let cell = CellColumns::decode("package", &raw, registered_columns()?)?;
+        let uid = cell.uid;
+        let data = ColumnData {
+            wire_uid: uid,
+            owner: cell.owner,
+            id: cell.cell_id,
+            rows: cell.batches.iter().map(|b| b.ids.len()).sum(),
+            resources: cell.dependencies.iter().map(|d| d.uid).collect(),
+            hash: digest(&raw),
+            raw: raw.into_boxed_slice(),
+            first: Mutex::new(None),
+        };
+        Ok(Self {
+            uid,
+            data: Arc::new(data),
+        })
+    }
+    pub fn uid(&self) -> AssetUid {
+        self.uid
+    }
+    pub fn cell_id(&self) -> CellId {
+        self.data.id
+    }
+    pub fn raw(&self) -> &[u8] {
+        &self.data.raw
+    }
+    pub fn resources(&self) -> &[AssetUid] {
+        &self.data.resources
+    }
 }
 
 /// A validated directory-bound file. The typed columns own their values and
@@ -239,21 +357,48 @@ struct ColumnData {
 pub struct ColumnCell {
     pub(crate) map: ColumnMap,
     pub(crate) uid: AssetUid,
-    pub(crate) id: super::world_format::CellId,
+    pub(crate) id: CellId,
     pub(crate) rows: usize,
     data: Arc<ColumnData>,
 }
 
 impl ColumnCell {
-    pub(crate) fn prepare(&self) -> Result<PreparedScene> {
-        if let Some(scene) = self.data.first.lock().unwrap().take() {
-            return Ok(scene);
-        }
-        self.map
-            .entry()
-            .prepare_cell_v8(self.uid, &self.data.raw, &self.map.registry)
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+    pub(crate) fn rebind(&self, map: &ColumnMap) -> Result<Self> {
+        map.bind(
+            self.uid,
+            &ColumnObject {
+                uid: self.uid,
+                data: self.data.clone(),
+            },
+        )
     }
 
+    pub fn into_cached(self) -> (AssetUid, CookedAsset) {
+        (
+            self.uid,
+            CookedAsset::MapCell(ColumnObject {
+                uid: self.uid,
+                data: self.data,
+            }),
+        )
+    }
+
+    pub(crate) fn prepare(&self) -> Result<PreparedScene> {
+        if let Some((dir, scene)) = self.data.first.lock().unwrap().take()
+            && dir.ptr_eq(&Arc::downgrade(&self.map.entry))
+        {
+            return Ok(scene);
+        }
+        self.map.entry().prepare_bound_cell(
+            self.uid,
+            self.data.wire_uid,
+            &self.data.raw,
+            registered_columns()?,
+        )
+    }
     pub(crate) fn bytes(&self) -> u64 {
         self.data.raw.len() as u64
     }

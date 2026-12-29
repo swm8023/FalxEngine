@@ -1,7 +1,7 @@
 use crate::fileloader::{
     cooked::{
-        AnimationClipAsset, BehaviorAsset, CookedAsset, FontAsset, IblAsset, MeshAsset, MeshVertex,
-        ResolvedMaterialV2, SceneAsset, CellAsset, SubMesh, TextureAsset, UiLayoutAsset,
+        AnimationClipAsset, BehaviorAsset, CellAsset, CookedAsset, FontAsset, IblAsset, MeshAsset,
+        MeshVertex, ResolvedMaterialV2, SceneAsset, SubMesh, TextureAsset, UiLayoutAsset,
         WorldManifest,
     },
     uid::{AssetUid, ResourceKind, builtin_uids},
@@ -269,8 +269,12 @@ fn estimate_ibl_bytes(i: &IblAsset) -> u64 {
         + estimate_texture_bytes(&i.irradiance)
         + estimate_texture_bytes(&i.prefilter)
         + estimate_texture_bytes(&i.brdf_lut)
-        + i.irradiance_volume.as_ref().map_or(0, |v| v.gpu_bytes().len() as u64)
-        + i.local_reflections.as_ref().map_or(0, |v| v.gpu_bytes().len() as u64)
+        + i.irradiance_volume
+            .as_ref()
+            .map_or(0, |v| v.gpu_bytes().len() as u64)
+        + i.local_reflections
+            .as_ref()
+            .map_or(0, |v| v.gpu_bytes().len() as u64)
 }
 
 fn estimate_material_bytes(m: &ResolvedMaterialV2) -> u64 {
@@ -349,7 +353,7 @@ fn cell_capacity(s: &CellAsset, parallel: bool) -> u64 {
         v.capacity() * size_of::<T>()
     }
     // Walk each decoded allocation exactly once, before taking the Store lock.
-    // Use the same pool and minimum chunk size as PreparedRecord projection.
+    // Keep the small source preview path serial.
     let charge = |rows: &[Record]| {
         rows.iter()
             .map(|row| fields(row.components.iter()))
@@ -373,56 +377,12 @@ fn cell_capacity(s: &CellAsset, parallel: bool) -> u64 {
         + components) as u64
 }
 
-use crate::fileloader::{
-    mount::{MapCell, MapFile},
-    world_format::cell_codec::DecodedCell,
-};
+use crate::fileloader::mount::{ColumnCell, ColumnMap, ColumnObject};
+use crate::foundation::{Error, Result, ensure};
 
-/// A Cell slot and its side tables share the same Record allocation. The
-/// directory may arrive later than the Cell. Pair them only at consumption.
-struct LocalTables {
-    data: Arc<DecodedCell>,
-    digest: String,
-}
-
-pub(crate) fn decoded_bytes(data: &DecodedCell) -> u64 {
-    fn vec_bytes<T>(v: &Vec<T>) -> usize {
-        v.capacity() * size_of::<T>()
-    }
-    let slots = |slots: &Vec<crate::fileloader::cooked::MaterialSlot>| {
-        vec_bytes(slots)
-            + slots
-                .iter()
-                .map(|s| s.id.capacity() + s.display_name.capacity())
-                .sum::<usize>()
-    };
-    let mut bytes = size_of::<DecodedCell>()
-        + vec_bytes(&data.instances)
-        + vec_bytes(&data.models)
-        + vec_bytes(&data.rules)
-        + vec_bytes(&data.overrides)
-        + vec_bytes(&data.resources)
-        + vec_bytes(&data.batches)
-        + data.batches.iter().map(vec_bytes).sum::<usize>();
-    for row in &data.models {
-        let m = &row.definition;
-        bytes += row.version.capacity()
-            + slots(&m.slots)
-            + vec_bytes(&m.levels)
-            + vec_bytes(&m.lod.thresholds);
-        for l in &m.levels {
-            bytes += slots(&l.exceptions)
-                + vec_bytes(&l.ranges)
-                + l.ranges.iter().map(String::capacity).sum::<usize>();
-        }
-    }
-    for r in &data.rules {
-        bytes += vec_bytes(&r.thresholds);
-    }
-    for list in &data.overrides {
-        bytes += vec_bytes(list) + list.iter().map(|o| o.slot.capacity()).sum::<usize>();
-    }
-    bytes as u64 + estimate_cell_bytes(&data.cell)
+enum CellPayload {
+    Source(Arc<CellAsset>),
+    Columns(ColumnObject),
 }
 
 impl AssetStoreInner {
@@ -453,9 +413,8 @@ struct AssetStoreInner {
     fonts: SlotTable<FontAsset>,
     world_manifests: SlotTable<WorldManifest>,
     scene_manifests: HashMap<AssetUid, AssetUid>,
-    cells: SlotTable<CellAsset>,
-    maps: HashMap<AssetUid, MapFile>,
-    locals: HashMap<AssetUid, LocalTables>,
+    cells: SlotTable<CellPayload>,
+    maps: HashMap<AssetUid, ColumnMap>,
 }
 
 /// Thread-safe runtime store of cooked CPU assets shared across `World`, `RenderScene`, and `GpuResourceCache`.
@@ -655,15 +614,17 @@ impl AssetStore {
         a.remove_map(uid);
         a.world_manifests.upsert(uid, asset, bytes)
     }
-    pub fn upsert_cell(
-        &self,
-        uid: AssetUid,
-        asset: Arc<CellAsset>,
-    ) -> AssetHandle<CellAsset> {
+    pub fn upsert_cell(&self, uid: AssetUid, asset: Arc<CellAsset>) -> AssetHandle<CellAsset> {
         let bytes = estimate_cell_bytes(&asset);
         let mut a = self.inner.write().unwrap();
-        a.locals.remove(&uid);
-        a.cells.upsert(uid, asset, bytes)
+        let handle = a
+            .cells
+            .upsert(uid, Arc::new(CellPayload::Source(asset)), bytes);
+        AssetHandle {
+            slot: handle.slot,
+            uid,
+            _marker: PhantomData,
+        }
     }
     pub fn world_manifest_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<WorldManifest>)> {
         self.inner.read().unwrap().world_manifests.get_by_uid(uid)
@@ -671,34 +632,32 @@ impl AssetStore {
     pub(crate) fn map_key(&self, root: AssetUid) -> Option<AssetUid> {
         self.inner.read().unwrap().maps.get(&root).map(|m| m.uid)
     }
-    /// None means an ordinary legacy file. A rejected pair must never fall
-    /// through to the legacy projection and silently lose the model table.
-    pub(crate) fn map_cell(
-        &self,
-        m: &WorldManifest,
-        uid: AssetUid,
-    ) -> crate::foundation::Result<Option<MapCell>> {
+
+    pub(crate) fn map_cell(&self, m: &WorldManifest, uid: AssetUid) -> Result<Option<ColumnCell>> {
         let a = self.inner.read().unwrap();
-        let local = a.locals.get(&uid);
-        let Some(file) = a.maps.get(&m.persistent_cell) else {
-            crate::foundation::ensure(local.is_none(), "missing Map directory")?;
+        let Some(map) = a.maps.get(&m.persistent_cell) else {
             return Ok(None);
         };
-        let item =
-            local.ok_or_else(|| crate::foundation::Error("missing versioned Cell".into()))?;
-        crate::foundation::ensure(
-            m.world_uid == file.entry.manifest.world_uid
-                && file.entry.hashes.get(&uid) == Some(&item.digest),
-            "wrong cached Cell version",
+        ensure(
+            map.entry().manifest.world_uid == m.world_uid,
+            "wrong cached Map",
         )?;
-        file.entry.validate_cell(uid, &item.data)?;
-        Ok(Some(MapCell {
-            file: file.clone(),
-            data: item.data.clone(),
-        }))
+        let (_, data) = a
+            .cells
+            .get_by_uid(uid)
+            .ok_or_else(|| Error(format!("missing versioned Cell {uid}")))?;
+        let CellPayload::Columns(object) = data.as_ref() else {
+            return Err(Error("expected column data".into()));
+        };
+        map.bind(uid, object).map(Some)
     }
+
     pub fn cell_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<CellAsset>)> {
-        self.inner.read().unwrap().cells.get_by_uid(uid)
+        let (version, data) = self.inner.read().unwrap().cells.get_by_uid(uid)?;
+        match data.as_ref() {
+            CellPayload::Source(cell) => Some((version, cell.clone())),
+            CellPayload::Columns(_) => None,
+        }
     }
 
     /// Evicts a single non-builtin asset's CPU payload and residency flag while keeping its
@@ -723,10 +682,7 @@ impl AssetStore {
                 guard.remove_map(uid);
                 guard.world_manifests.evict(uid)
             }
-            ResourceKind::Cell => {
-                guard.locals.remove(&uid);
-                guard.cells.evict(uid)
-            }
+            ResourceKind::Cell => guard.cells.evict(uid),
             ResourceKind::ShaderLibrary => false,
         }
     }
@@ -868,20 +824,21 @@ impl AssetStore {
                     + 128 * entry.hashes.len() as u64;
                 a.world_manifests
                     .upsert(uid, Arc::new(entry.manifest.clone()), size);
-                a.maps.insert(
-                    entry.manifest.persistent_cell,
-                    MapFile {
-                        uid,
-                        entry,
-                        wire_bytes: 0,
-                    },
-                );
+                let root = entry.manifest.persistent_cell;
+                let map = ColumnMap {
+                    uid,
+                    entry,
+                    wire_bytes: size,
+                };
+                a.maps.insert(root, map);
             }
-            CookedAsset::MapCell(data, digest) => {
-                let bytes = decoded_bytes(&data) + digest.capacity() as u64;
-                let mut a = self.inner.write().unwrap();
-                a.cells.upsert(uid, data.cell.clone(), bytes);
-                a.locals.insert(uid, LocalTables { data, digest });
+            CookedAsset::MapCell(object) => {
+                let bytes = (object.raw().len() + std::mem::size_of_val(object.resources())) as u64;
+                self.inner.write().unwrap().cells.upsert(
+                    uid,
+                    Arc::new(CellPayload::Columns(object)),
+                    bytes,
+                );
             }
             CookedAsset::Cell(s) => {
                 self.upsert_cell(uid, Arc::new(s));
@@ -1314,10 +1271,7 @@ mod tests {
                 );
                 cell.entities.push(row);
             }
-            assert_eq!(
-                cell_capacity(&cell, true),
-                cell_capacity(&cell, false)
-            );
+            assert_eq!(cell_capacity(&cell, true), cell_capacity(&cell, false));
         }
         let bytes = estimate_cell_bytes(&cell);
         cell.entities.last_mut().unwrap().components.clear();

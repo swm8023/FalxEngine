@@ -603,17 +603,11 @@ fn cook_project(
         let asset = load(uid)?;
         if let CookedAsset::Scene(scene) = &asset {
             let map = map::release_map(uid, scene, registry, platform, &mut load)?;
+            crate::pak::validate_column_map(&map)?;
             queue.extend(map.dependencies);
             for (id, bytes) in map.cells {
-                let cell = map.entry.decode_cell(id, &bytes)?;
-                if registry.get(id).is_some()
-                    || output
-                        .insert(
-                            id,
-                            CookedAsset::MapCell(cell.into(), map.entry.hashes[&id].clone()),
-                        )
-                        .is_some()
-                {
+                let cell = CookedAsset::decode(ResourceKind::Cell, &bytes)?;
+                if registry.get(id).is_some() || output.insert(id, cell).is_some() {
                     return Err(Error(format!("Cell UID collision {id}")));
                 }
             }
@@ -644,7 +638,7 @@ fn validate_dual_state_lightmaps(assets: &BTreeMap<AssetUid, CookedAsset>) -> Re
         let rows = match asset {
             CookedAsset::Scene(scene) => &scene.entities,
             CookedAsset::Cell(cell) => &cell.entities,
-            CookedAsset::MapCell(cell, _) => &cell.cell.entities,
+            // The source Scene above already covers each emitted Cell.
             _ => continue,
         };
         for row in rows {
@@ -896,15 +890,11 @@ pub fn resolve_bindings(
 pub fn resolve_map_source(
     scene: &mut SceneToml,
     purpose: falx_runtime::fileloader::world_format::cell_codec::Purpose,
-    columns: Option<&crate::partition::ColumnCook>,
+    columns: &crate::partition::ColumnCook,
     registry: &AssetRegistry,
     read_behavior: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
-    if let Some(cook) = columns {
-        scene.0 = crate::partition::column_source(scene, purpose, &cook.registry)?;
-    } else if purpose != falx_runtime::fileloader::world_format::cell_codec::Purpose::Edit {
-        scene.0 = scene.for_play()?;
-    }
+    scene.0 = crate::partition::column_source(scene, purpose, &columns.registry)?;
     resolve_rows(&mut scene.entities, registry, read_behavior)
 }
 

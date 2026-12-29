@@ -424,7 +424,7 @@ impl World {
             } else {
                 store
                     .cell_by_uid(b.origin)
-                    .map(|(_, c)| CellFile::Legacy(c))
+                    .map(|(_, c)| CellFile::Source(c))
             }
         }
         .ok_or_else(|| crate::foundation::Error("original Cell unavailable".into()))?;
@@ -450,7 +450,10 @@ impl World {
             b.deleted = false;
             return Ok(());
         }
-        let (file, decoded) = file.records().unwrap();
+        let CellFile::Source(file) = file else {
+            unreachable!()
+        };
+        file.validate()?;
         let skip = file
             .entities
             .iter()
@@ -461,18 +464,16 @@ impl World {
             file.entities.len() - skip.len() == ids.len(),
             "original rows no longer present",
         )?;
-        let (rows, _, _) = self.spawn_cell_records(
+        let (rows, _, _) = self.spawn_source_records(
             FilePlacement {
                 id,
                 owner,
                 local_offset: file.local_offset,
                 models: &file.models,
                 groups: groups.as_deref(),
-                decoded,
                 skip: Some(&skip),
             },
             &file.entities,
-            file.prepare_mount(false)?,
             &store,
             TargetId(1),
         )?;

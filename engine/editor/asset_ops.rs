@@ -1478,102 +1478,6 @@ pub fn cook_play_assets(
     cook_streaming_queue(project, roots, Some(store), platform, loaded_keys)
 }
 
-/// Partitions the active scene into `WorldManifest` (`FLXWLD01`) + per-bucket `CellAsset`s
-/// when `[world_partition]`, explicit `falx.cell_box`, or `falx.level`
-/// components are present. Returns `Ok(None)` for standard single-file scenes (Cell 0 zero-migration path).
-pub fn partition_active_scene(
-    project: &DirectoryProject,
-) -> Result<Option<falx_build::partition::PartitionedWorld>> {
-    let scene = project.active_scene_toml()?;
-    falx_build::partition::partition_scene_document(&scene.0, &project.registry, &|p| {
-        project
-            .files
-            .get(p)
-            .cloned()
-            .ok_or_else(|| Error(format!("missing project file {p}")))
-    })
-}
-
-/// The edit world consumes one complete document. The ECS requests payloads after mounting.
-pub fn cook_active_scene_streaming(
-    project: &mut DirectoryProject,
-    _platform: CookPlatform,
-    _loaded_keys: &mut BTreeMap<AssetUid, String>,
-) -> Result<(
-    falx_runtime::fileloader::cooked::SceneAsset,
-    BTreeMap<AssetUid, CookedAsset>,
-    Vec<AssetUid>,
-)> {
-    Ok((project.preview_scene()?, BTreeMap::new(), Vec::new()))
-}
-
-/// Prepare live scripts and documents for one Play map. Return its binary roots separately.
-pub fn cook_play_map(
-    project: &mut DirectoryProject,
-    target: AssetUid,
-    platform: CookPlatform,
-) -> Result<(
-    falx_runtime::fileloader::cooked::SceneAsset,
-    BTreeMap<AssetUid, CookedAsset>,
-    Vec<AssetUid>,
-)> {
-    let Some(CookedAsset::Scene(scene)) = cook_requested_document(project, target, platform)?
-    else {
-        return Err(Error(format!("missing Play scene {target}")));
-    };
-    Ok((
-        scene.clone(),
-        BTreeMap::from([(target, CookedAsset::Scene(scene))]),
-        Vec::new(),
-    ))
-}
-
-/// Use unsaved local documents in preference to a server cook. Other UIDs are opaque
-/// and can be read directly without a project-wide registry or recursive dependency walk.
-pub fn cook_requested_document(
-    project: &mut DirectoryProject,
-    uid: AssetUid,
-    platform: CookPlatform,
-) -> Result<Option<CookedAsset>> {
-    let mut asset = if uid == project.active_scene {
-        let mut scene = project.active_scene_toml()?.to_cooked()?;
-        falx_build::mesh_source::project_scene(&mut scene, |uid| project.model(uid))?;
-        CookedAsset::Scene(scene)
-    } else {
-        let Some(rec) = project.registry.get(uid) else {
-            return Ok(None);
-        };
-        if !matches!(
-            rec.kind,
-            ResourceKind::Scene
-                | ResourceKind::UiLayout
-                | ResourceKind::Material
-                | ResourceKind::AnimationGraph
-                | ResourceKind::Behavior
-        ) || !can_cook_locally(project, rec)
-        {
-            return Ok(None);
-        }
-        LazyCooker::new(&mut project.files, &project.registry).cook_uid(uid, platform)?
-    };
-    // Full registries validate all field types during cook. A partial editor snapshot
-    // already has typed behavior schemas. Play resolves their defaults on binding.
-    if !project.is_partial() {
-        falx_build::cook::resolve_bindings(&mut asset, &project.registry, &|path| {
-            project
-                .files
-                .get(path)
-                .cloned()
-                .ok_or_else(|| Error(format!("missing behavior {path}")))
-        })?;
-    }
-    if let CookedAsset::Scene(scene) = &mut asset {
-        scene.lighting_path = project.settings.lighting_path;
-        scene.post_process = project.settings.post_process;
-    }
-    Ok(Some(asset))
-}
-
 /// Decoding one requested file does not grant ownership of any referenced file.
 pub fn decode_cooked_asset_for_project(
     project: &DirectoryProject,
@@ -1590,6 +1494,7 @@ pub fn decode_cooked_asset_for_project(
 
 /// Cooks the active `SceneAsset` directly from its TOML and incrementally cooks ONLY missing or
 /// changed transitive dependencies relative to `loaded_keys`.
+#[cfg(test)]
 pub fn cook_active_scene_delta(
     project: &mut DirectoryProject,
     platform: CookPlatform,
@@ -1602,24 +1507,6 @@ pub fn cook_active_scene_delta(
     let roots = preview_scene_dependencies(project, &scene);
     let delta = cook_closure_delta(project, &roots, platform, loaded_keys)?;
     Ok((scene, delta))
-}
-
-/// Cooks the entire active scene dependency closure for `platform` (for preview or export).
-pub fn cook_active_scene_closure(
-    project: &mut DirectoryProject,
-    platform: CookPlatform,
-) -> Result<(
-    falx_runtime::fileloader::cooked::SceneAsset,
-    BTreeMap<AssetUid, CookedAsset>,
-)> {
-    project.flush_scene()?;
-    let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
-    let mut closure = cooker.cook_closure(&[project.active_scene], platform)?;
-    let scene = match closure.remove(&project.active_scene) {
-        Some(CookedAsset::Scene(s)) => s,
-        _ => return Err(Error("active scene failed to cook".into())),
-    };
-    Ok((scene, closure))
 }
 
 fn asset_rel_path(folder: &str, file: &str) -> Result<String> {

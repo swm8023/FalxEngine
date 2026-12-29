@@ -19,8 +19,7 @@ pub type EncodedCookedEntry = (AssetUid, ResourceKind, Vec<u8>, Vec<AssetUid>);
 
 /// Validate the complete v8 release before draining any Cell. The hierarchy
 /// remains a separate sidecar and the caller publishes the boot index last.
-pub fn package_column_map(map: &mut crate::partition::BuiltMap) -> Result<Vec<PakV3Input>> {
-    use crate::cook::compress_fcook_bytes;
+pub(crate) fn validate_column_map(map: &crate::partition::BuiltMap) -> Result<()> {
     use falx_runtime::{
         fileloader::world_format::{cell_codec::Purpose, columns::scene_registry},
         foundation::{Error, ensure},
@@ -32,8 +31,7 @@ pub fn package_column_map(map: &mut crate::partition::BuiltMap) -> Result<Vec<Pa
         map.cells.len() == cells.len() && map.reuse.len() == cells.len(),
         "export requires a full map",
     )?;
-    let directory = compress_fcook_bytes(entry.encode_v8()?)?;
-    entry.decode_hierarchy_v8(&map.hierarchy)?;
+    entry.decode_hierarchy(&map.hierarchy)?;
     let registry = scene_registry()?;
     let mut dependencies = std::collections::BTreeSet::new();
     for &uid in &cells {
@@ -58,6 +56,14 @@ pub fn package_column_map(map: &mut crate::partition::BuiltMap) -> Result<Vec<Pa
         dependencies == map.dependencies,
         "incomplete map dependency closure",
     )?;
+    Ok(())
+}
+pub fn package_column_map(map: &mut crate::partition::BuiltMap) -> Result<Vec<PakV3Input>> {
+    use crate::cook::compress_fcook_bytes;
+    validate_column_map(map)?;
+    let entry = &map.entry;
+    let directory = compress_fcook_bytes(entry.encode()?)?;
+    let cells = entry.manifest.dependencies();
     let mut files = Vec::with_capacity(cells.len() + 1);
     for (uid, raw) in std::mem::take(&mut map.cells) {
         files.push(PakV3Input {

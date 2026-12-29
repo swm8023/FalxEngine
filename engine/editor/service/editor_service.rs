@@ -2389,12 +2389,16 @@ mod tests {
 
     #[test]
     fn editor_startup_scene_gameplay_edit_and_world_play_isolation() {
+        use falx_build::{
+            cook::{LazyCooker, map::project_geometry},
+            partition::ColumnCook,
+        };
+        use falx_runtime::fileloader::{mount::ColumnMap, world_format::cell_codec::Purpose};
         use falx_runtime::{
             application::Application,
             foundation::WorldId,
             gameplay::{PlayConfig, PlayStatus, WORLD_PLAY},
         };
-        use std::sync::Arc;
 
         let mut editor = Editor::new(DirectoryProject::new("PieTest"));
         let entry_uid = editor.project.manifest.entry_scene;
@@ -2478,19 +2482,41 @@ mod tests {
         assert!(editor.dirty());
         let undo_len_before_play = editor.undo.len();
 
-        // Hot-cook into Application WORLD_MAIN + isolated WORLD_PLAY.
-        let target = editor.project.active_scene;
-        let (scene, cooked, _) =
-            asset_ops::cook_play_map(&mut editor.project, target, CookPlatform::Pc).unwrap();
+        // Freeze the live document once. Both Worlds consume the production layout.
+        let snapshot = editor.project.active_scene_toml().unwrap();
+        let assets = &editor.project.registry;
+        let mut cooker = LazyCooker::new(&mut editor.project.files, assets);
+        let mut root = |purpose| {
+            let built = ColumnCook::new()
+                .unwrap()
+                .build_map_incremental(
+                    &snapshot.0,
+                    assets,
+                    CookPlatform::Pc,
+                    purpose,
+                    &Default::default(),
+                    |uid| {
+                        project_geometry(
+                            uid,
+                            uid.to_string(),
+                            cooker.cook_uid(uid, CookPlatform::Pc)?,
+                        )
+                    },
+                )
+                .unwrap();
+            let key = falx_build::partition::world_manifest_uid_for_scene(entry_uid);
+            let map = ColumnMap::decode(key, &built.entry.encode().unwrap()).unwrap();
+            let uid = map.manifest.persistent_cell;
+            map.prepare_cell(uid, &built.cells[&uid]).unwrap()
+        };
+        let edit = root(Purpose::Edit);
+        let play = root(Purpose::Play);
         assert_eq!(
             editor.project.files[&path], saved,
             "Play must not save edits"
         );
-        let batch: Vec<_> = cooked.into_iter().map(|(u, a)| (u, Arc::new(a))).collect();
         let mut app = Application::default();
-        app.assets.load_cooked_batch(&batch);
-        app.load_world_in_slot(WorldId(1), &scene, 640, 480)
-            .unwrap();
+        app.mount_column_map(edit, None, 640, 480).unwrap();
         app.set_active_world(WorldId(1)).unwrap();
 
         let main_cube = app.worlds[&WorldId(1)].source_id_to_entity[&4];
@@ -2525,7 +2551,7 @@ mod tests {
             world_id: WORLD_PLAY,
             ..Default::default()
         };
-        app.start_play_session(play_cfg, Some(entry_uid), &scene, 640, 480)
+        app.mount_column_map(play, Some(play_cfg), 640, 480)
             .unwrap();
         let play_cube = app.worlds[&WORLD_PLAY].source_id_to_entity[&4];
         assert_eq!(
@@ -2538,10 +2564,9 @@ mod tests {
         let requests = app.drain_lifecycle_actions();
         assert!(requests.iter().any(|action| matches!(action,
             falx_runtime::residency::LifecycleAction::RequestLoad{uid,kind:falx_runtime::fileloader::uid::ResourceKind::Behavior,..} if *uid==behavior_uid)));
-        let behavior =
-            asset_ops::cook_requested_document(&mut editor.project, behavior_uid, CookPlatform::Pc)
-                .unwrap()
-                .unwrap();
+        let behavior = LazyCooker::new(&mut editor.project.files, &editor.project.registry)
+            .cook_uid(behavior_uid, CookPlatform::Pc)
+            .unwrap();
         app.install_streamed_asset(behavior_uid, behavior);
         app.frame(0.2).unwrap();
 
@@ -3195,15 +3220,10 @@ mod tests {
         assert_eq!(boot_proj.manifest.name, "BootstrapDemo");
 
         let mut loaded_keys = BTreeMap::new();
-        let (_scene, native_delta, pending_remote) = asset_ops::cook_active_scene_streaming(
-            &mut boot_proj,
-            CookPlatform::Web,
-            &mut loaded_keys,
-        )
-        .unwrap();
-        // Opening the document must not traverse references. An explicit preview still can.
-        assert!(native_delta.is_empty());
-        assert!(pending_remote.is_empty());
+        // Opening the document must not fetch missing binary payloads.
+        let files_before = boot_proj.files.len();
+        boot_proj.preview_scene().unwrap();
+        assert_eq!(boot_proj.files.len(), files_before);
         let (native_delta, pending_remote) = asset_ops::cook_closure_streaming(
             &mut boot_proj,
             &[mat_uid, model_uid],

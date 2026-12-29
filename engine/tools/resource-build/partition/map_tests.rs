@@ -132,17 +132,17 @@ fn tower() -> ResolvedInput {
     )
     .unwrap()
 }
-/// Input comes solely from MapEntry::decode_cell; neither model nor LOD is injected at mount.
-fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &str) {
+/// Check the descriptors, leases and draw ranges of both mounted files.
+fn check_runtime_models(map: &BuiltMap, first: AssetUid, second: AssetUid) {
     use falx_runtime::{
-        fileloader::ecs_asset::PersistentId,
+        fileloader::world_format::columns::scene_registry,
         foundation::WorldId,
         residency::AssetLifecycleManager,
         scene::{
             AssetStore, LodLeases, LodState, MeshDescriptors, MeshRenderer, World, WorldTransform,
             components::MaterialSource,
             streaming::{
-                StreamingSource, install_cell_models,
+                StreamingSource,
                 lod_cut::rules::{Lod, LodRuleTable},
                 step_lod_residency_and_cut,
             },
@@ -153,32 +153,32 @@ fn check_runtime_models(first: &DecodedCell, second: &DecodedCell, platform: &st
         .ecs
         .spawn((StreamingSource::default(), WorldTransform::default()))
         .id();
-    let mut ids = Vec::new();
-    for cell in [first, second] {
-        let destinations: Vec<_> = cell
-            .cell
-            .entities
-            .iter()
-            .map(|r| {
-                let mut wt = WorldTransform::default();
-                wt.model.translation.x = r.require::<Pose>().unwrap().translation[0];
-                Some(world.ecs.spawn((PersistentId(r.id), wt)).id())
-            })
-            .collect();
-        let mut invalid = destinations.clone();
-        invalid[1] = invalid[0];
-        assert!(install_cell_models(&mut world.ecs, platform, cell, &invalid).is_err());
-        assert!(
-            world
-                .ecs
-                .get::<MeshRenderer>(destinations[0].unwrap())
-                .is_none()
-        );
-        install_cell_models(&mut world.ecs, platform, cell, &destinations).unwrap();
-        ids.extend(destinations.into_iter().flatten());
-    }
-    assert_eq!(ids.len(), 4);
     let store = AssetStore::default();
+    let mut ids = Vec::new();
+    let registry = scene_registry().unwrap();
+    for uid in [first, second] {
+        let file = map
+            .entry
+            .prepare_cell_v8(uid, &map.cells[&uid], &registry)
+            .unwrap();
+        let slot = file.file().cell_id;
+        let mut stage = file
+            .stage(
+                &mut world.ecs,
+                falx_runtime::scene::components::columns::ScenePlacement::new(slot, &store),
+            )
+            .unwrap();
+        stage.publish_rules(&mut world.ecs).unwrap();
+        ids.extend_from_slice(stage.columns.entities());
+    }
+    ids.sort_by_key(|&e| {
+        world
+            .ecs
+            .get::<falx_runtime::fileloader::ecs_asset::PersistentId>(e)
+            .unwrap()
+            .0
+    });
+    assert_eq!(ids.len(), 4);
     let mut lifecycle = AssetLifecycleManager::default();
     step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
     let rules = world.ecs.resource::<LodRuleTable>();
@@ -306,46 +306,64 @@ fn map_roundtrip_tower_and_domains() {
         });
         doc.entities.push(placed);
     }
-    for purpose in [Purpose::Edit, Purpose::Play, Purpose::Release] {
-        let cook = |doc: &Document| {
-            build_map(
-                doc,
-                &AssetRegistry::default(),
-                CookPlatform::Pc,
-                purpose,
-                "v1",
-                &inputs,
-            )
+    use falx_runtime::fileloader::uid::{PackagePath, ResourceKind};
+    let mut registry = AssetRegistry::default();
+    for i in [2, 3, 4, 5, 10, 11, 12, 13, 28] {
+        let kind = match i {
+            28 => ResourceKind::Scene,
+            10..=13 => ResourceKind::Mesh,
+            _ => ResourceKind::Material,
         };
+        registry
+            .insert(crate::registry::AssetRecord {
+                uid: uid(i),
+                kind,
+                package_path: PackagePath::parse(&format!("/assets/{i}")).unwrap(),
+                source_hash: format!("rev{i}"),
+                source_file: format!("assets/{i}"),
+                meta_file: None,
+                sub_index: None,
+                sub_name: None,
+                is_builtin: false,
+            })
+            .unwrap();
+    }
+    let columns = ColumnCook::new().unwrap();
+    let build = |doc: &Document, purpose, inputs: &BTreeMap<_, _>| {
+        let source = column_source(doc, purpose, &columns.registry)?;
+        build_normalized(
+            &source,
+            &registry,
+            CookPlatform::Pc,
+            purpose,
+            &columns,
+            inputs,
+            &BTreeMap::new(),
+        )
+    };
+    for purpose in [Purpose::Edit, Purpose::Play, Purpose::Release] {
+        let cook = |doc: &Document| build(doc, purpose, &inputs);
         let full = cook(&doc).unwrap();
         assert!(full.entry.manifest.cells.is_empty());
+        let id = full.entry.manifest.persistent_cell;
         let decoded = full
             .entry
-            .decode_cell(
-                full.entry.manifest.persistent_cell,
-                &full.cells[&full.entry.manifest.persistent_cell],
-            )
+            .decode_cell_v8(id, &full.cells[&id], &columns.registry)
             .unwrap();
+        let rows = |key: &str| {
+            decoded
+                .batches
+                .iter()
+                .filter(|b| b.columns.iter().any(|c| c.key == key))
+                .map(|b| b.ids.len())
+                .sum::<usize>()
+        };
         assert_eq!(
-            decoded.cell.entities.len(),
+            rows(Pose::KEY),
             if purpose == Purpose::Edit { 8 } else { 6 }
         );
-        assert_eq!(
-            decoded
-                .cell
-                .entities
-                .iter()
-                .filter(|r| r.read::<LevelRefSpec>().unwrap().is_some())
-                .count(),
-            2
-        );
-        assert!(
-            decoded
-                .cell
-                .entities
-                .iter()
-                .all(|r| !r.components.contains_key("falx.lod"))
-        );
+        assert_eq!(rows("falx.level"), 2);
+        assert_eq!(rows("falx.lod"), 4);
         let mut spatial = doc.clone();
         spatial.world_partition = Some(WorldPartitionSettings {
             enabled: true,
@@ -377,41 +395,42 @@ fn map_roundtrip_tower_and_domains() {
                 .find(|s| s.cell_uid == owner)
                 .unwrap();
             assert!(desc.load_range >= 300.);
-            entry.decode_cell(owner, &map.cells[&owner]).unwrap()
+            entry
+                .decode_cell_v8(owner, &map.cells[&owner], &columns.registry)
+                .unwrap()
         };
         let first = read(1);
-        assert_eq!(first.models.len(), 1);
+        let table = |cell: &CellColumns<'_>, key: &str| {
+            cell.shared.iter().find(|b| b.key == key).unwrap().rows
+        };
+        assert_eq!(table(&first, "models"), 1);
         assert!(!map.dependencies.contains(&uid(1)));
         assert!((10..14).all(|id| map.dependencies.contains(&uid(id))));
         assert_eq!(WorldManifest::decode(&bytes).unwrap(), entry.manifest);
-        assert_eq!(
-            CellAsset::decode(&map.cells[&first.uid]).unwrap(),
-            *first.cell
-        );
         let mut wrong = entry.clone();
         wrong
             .hashes
             .insert(first.uid, digest(&map.cells[&first.uid][..50]));
         assert!(
             wrong
-                .decode_cell(first.uid, &map.cells[&first.uid][..50])
+                .decode_cell_v8(first.uid, &map.cells[&first.uid][..50], &columns.registry)
                 .is_err()
         );
-        assert_eq!(first.rules.len(), 1);
-        assert_eq!(first.instances[0].model, Some(0));
-        assert_eq!(first.instances[1].multiplier, 2.);
-        assert_eq!(&first.models[0], tower().model.as_deref().unwrap());
-        assert_eq!(first.rules[0], tower().rule.unwrap());
-        assert_eq!(first.overrides[0], tower().overrides);
-        assert_eq!(first.instances[0].range, Some(300.));
+        assert_eq!(table(&first, "rules"), 1);
+        assert_eq!(table(&first, "overrides"), 1);
         let second = read(4);
-        assert_eq!(second.instances[1].model, Some(1));
-        check_runtime_models(&first, &second, &entry.platform);
-        drop(first);
-        assert_eq!(&second.models[1], tower().model.as_deref().unwrap());
+        assert_eq!(table(&second, "models"), 2);
+        check_runtime_models(&map, first.uid, second.uid);
         let mut bad = second;
-        bad.instances[0].model = Some(10);
-        assert!(bad.encode().is_err());
+        bad.batches[0]
+            .columns
+            .iter_mut()
+            .find(|c| c.key == "falx.mesh_renderer")
+            .unwrap()
+            .data
+            .to_mut()[..4]
+            .copy_from_slice(&10u32.to_le_bytes());
+        assert!(bad.encode(&columns.registry).is_err());
         let mut broken = bytes.clone();
         broken[8] = 0;
         assert!(MapEntry::decode(&broken).is_err());
@@ -420,23 +439,14 @@ fn map_roundtrip_tower_and_domains() {
         bad[20] ^= 1;
         assert!(
             entry
-                .decode_cell(entry.manifest.persistent_cell, &bad)
+                .decode_cell_v8(entry.manifest.persistent_cell, &bad, &columns.registry)
                 .is_err()
         );
         let mut missing = entry;
         missing.hashes.clear();
         assert!(missing.encode().is_err());
     }
-    let cook = |d: &Document, i: &BTreeMap<u32, ResolvedInput>| {
-        build_map(
-            d,
-            &AssetRegistry::default(),
-            CookPlatform::Web,
-            Purpose::Play,
-            "v",
-            i,
-        )
-    };
+    let cook = |d: &Document, i: &BTreeMap<u32, ResolvedInput>| build(d, Purpose::Play, i);
     assert!(cook(&doc, &BTreeMap::new()).is_err());
     let mut invalid = inputs.clone();
     std::sync::Arc::make_mut(invalid.get_mut(&1).unwrap().model.as_mut().unwrap())
