@@ -3,9 +3,9 @@
 ```mermaid
 flowchart TD
   T01["T01: 导入、重导入与图 Cook [running]"]
-  T02["T02: 骨架绑定、混合与基础 IK [running]"]
-  T03["T03: 图编译器与移动状态机 [running]"]
-  T04["T04: 动作、区间和时间事件 [running]"]
+  T02["T02: 骨架绑定、混合与基础 IK [done]"]
+  T03["T03: 图编译器与移动状态机 [done]"]
+  T04["T04: 动作、区间和时间事件 [done]"]
   T05["T05: 蒙皮历史与动态包围盒 [running]"]
   T06["T06: 动画工作台前端 [running]"]
   T07["T07: 双编辑器编译预览与服务 [running]"]

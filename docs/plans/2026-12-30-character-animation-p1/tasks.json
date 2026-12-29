@@ -29,7 +29,7 @@
       "file": "T02.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/pose.rs",
         "engine/runtime/animation/pose"
@@ -47,7 +47,7 @@
       "file": "T03.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/graph.rs",
         "engine/runtime/animation/graph"
@@ -65,7 +65,7 @@
       "file": "T04.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/timeline.rs",
         "engine/runtime/animation/timeline"
