@@ -71,7 +71,7 @@
       "mode": "afk",
       "status": "running",
       "sessionId": "01a2c265-d0ce-7c71-aebf-b9f39cb9d5ba",
-      "lastMessageId": 1,
+      "lastMessageId": 2,
       "branch": "ecs-cell-layout-t03",
       "worktree": ".worktree/ecs-cell-layout-t03",
       "baseCommit": "814ae71fbae9d5a050e7dce25c1367ae78ac5c9d",
