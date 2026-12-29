@@ -491,7 +491,9 @@
         "T13"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "e9989b3c3f742dff3c4462c0fe2df11eb327235c",
+      "verification": "原会话第 1 轮 6b21277。父会话复核 48 个文件，工作区 Release 测试 767 项通过、0 失败、27 默认忽略，另跑其中 DX12/DXC 与 LOD 规则对照 6 项全通过。全部目标检查、地图 5 项、Web 交付 4 项及隔离的四图专项 1 项通过。变基后补丁与源码相同，复跑全部目标检查与地图测试通过。",
       "sessionId": "01a2c393-80dd-77c0-9b86-3c7144466bf4",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t14",
