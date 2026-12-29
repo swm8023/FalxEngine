@@ -14,11 +14,9 @@ use crate::render::draw_resources::DrawResources;
 #[cfg(test)]
 use crate::render::features::SCENE_COLOR;
 use crate::render::features::{
-    DEPTH, FrameGlobals, OFFSCREEN, PipelineExecEnv, SHADOW_DEPTH, SceneTextures,
-    ViewBuildContext, ViewPreparedData, builtin_system_shader_contracts, collect_lights,
-    pack_user_globals, post, primary_scene_color_format, shadow,
-    tiles::LightingPath,
-    ui,
+    DEPTH, FrameGlobals, OFFSCREEN, PipelineExecEnv, SHADOW_DEPTH, SceneTextures, ViewBuildContext,
+    ViewPreparedData, builtin_system_shader_contracts, collect_lights, pack_user_globals, post,
+    primary_scene_color_format, shadow, tiles::LightingPath, ui,
 };
 use crate::render::graph::{RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc};
 use crate::render::resource::GpuResourceCache;
@@ -264,11 +262,16 @@ impl PbrRenderer {
     }
 
     #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
-    pub(crate) fn warm_skinning(&mut self, device: &dyn gpu::Device, shaders: PbrShaders<'_>) -> Result<()> {
+    pub(crate) fn warm_skinning(
+        &mut self,
+        device: &dyn gpu::Device,
+        shaders: PbrShaders<'_>,
+    ) -> Result<()> {
         self.cache.ensure_device(device)?;
         self.ensure_shader_library(shaders)?;
         let key = self.shader_index.compute_key("skinning", &[])?;
-        self.pipeline_cache.warm_compute_keys(device, shaders, [key])
+        self.pipeline_cache
+            .warm_compute_keys(device, shaders, [key])
     }
 
     #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
@@ -297,6 +300,11 @@ impl PbrRenderer {
     /// Number of surviving non-empty `RendererList`s actually built and sorted after RG culling.
     pub fn last_compiled_renderer_list_count(&self) -> usize {
         self.last_compiled_renderer_list_count
+    }
+
+    /// Skin work and history resets for the latest successful queue submission.
+    pub fn last_skinning_stats(&self) -> crate::render::skinning::SkinningStats {
+        self.cache.skinning.stats
     }
 
     /// Physical bytes resident in RenderGraph v2's transient resource pool (excluding Memoryless).
@@ -420,6 +428,10 @@ impl PbrRenderer {
             // Required system passes must be ready before surface acquisition.
             return Ok(false);
         };
+        let FrameQueue {
+            views,
+            mut skinning,
+        } = features;
 
         let acquired = if let Some(target) = present_target {
             match device.surface().acquire(target.width, target.height)? {
@@ -475,15 +487,21 @@ impl PbrRenderer {
         let run_result: Result<(gpu::SubmissionId, usize, usize, usize)> = (|| {
             let mut graph = self.rg_cache.begin_frame::<PipelineExecEnv<'_>>();
             graph.blackboard_mut().insert(frame_globals.clone());
+            // One job per shared pose. Each view imports dependencies on
+            // exactly its own skin outputs through its scoped blackboard.
+            let skin_outputs = crate::render::skinning::schedule(
+                &mut graph,
+                &self.shader_index,
+                device,
+                &mut skinning,
+            )?;
             let present_count = frame
                 .pbr_passes
                 .iter()
                 .filter(|p| p.target.kind == TargetKind::Present)
                 .count();
 
-            for (view_idx, (pass, queued)) in
-                frame.pbr_passes.iter().zip(features.views).enumerate()
-            {
+            for (view_idx, (pass, queued)) in frame.pbr_passes.iter().zip(views).enumerate() {
                 let output_format = match pass.target.kind {
                     TargetKind::Present => acquired
                         .as_ref()
@@ -531,7 +549,7 @@ impl PbrRenderer {
                     TargetKind::Texture => format!("OffscreenView_{view_idx}"),
                 };
                 graph.with_scope(scope_name, |g| -> Result<()> {
-                    crate::render::skinning::schedule(g, &self.shader_index, queued.skinning)?;
+                    skin_outputs.bind_view(g, &queued.skinning);
                     let shadow_atlas = atlas.import(g);
                     let output_handle = g.import_texture(
                         "Output",
@@ -620,7 +638,10 @@ impl PbrRenderer {
                     // 2. Early two-stage coarse culling (Stage 1: Primary + dirty Shadows; Stage 2: visible Planar)
                     //    plus Pass-level Group 0 resources (View / Sky / Planar captures).
                     let (captures, view_pass_data) = {
-                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::CullAndPassData");
+                        crate::profile_scope!(
+                            crate::profiler::MODULE_CPU,
+                            "ViewPrepare::CullAndPassData"
+                        );
                         view_ctx.frame_lists.prepare_view(
                             view_idx,
                             g,
@@ -649,6 +670,18 @@ impl PbrRenderer {
                             &mut scene,
                         )?
                     };
+                    if !queued.skinning.is_empty()
+                        && let Some(primary) = view_ctx
+                            .frame_lists
+                            .view_cull(view_idx)
+                            .and_then(|v| v.primary())
+                    {
+                        skinning.mark_visible(
+                            pass.view_key,
+                            &pass.objects,
+                            &primary.visible_objects,
+                        );
+                    }
                     view_ctx.prepared.shadow_update = shadow_update;
                     view_ctx.prepared.planar_captures = captures;
                     view_ctx.prepared.view_pass_data = Some(view_pass_data);
@@ -669,7 +702,10 @@ impl PbrRenderer {
 
                     // 3. Setup phase: features register RendererListFilters & RenderGraph passes.
                     {
-                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::BuildGraph");
+                        crate::profile_scope!(
+                            crate::profiler::MODULE_CPU,
+                            "ViewPrepare::BuildGraph"
+                        );
                         recipe.build_view(g, &mut view_ctx, scene, &self.extensions)?;
                     }
                     if shadow_was_dirty {
@@ -748,8 +784,7 @@ impl PbrRenderer {
         // succeeds, preserving every active camera (built-in and extension histories alike).
         let active_views: HashSet<u64> = atlases.keys().copied().collect();
         self.rg_cache.retire_missing_view_histories(&active_views);
-        self.object_storages
-            .retain(|k, _| active_views.contains(k));
+        self.object_storages.retain(|k, _| active_views.contains(k));
         self.object_storage_groups
             .retain(|k, _| active_views.contains(k));
         for storage in self.object_storages.values_mut() {
@@ -758,6 +793,7 @@ impl PbrRenderer {
         for groups in self.object_storage_groups.values_mut() {
             groups.end_frame_gc();
         }
+        self.cache.skinning.commit(skinning);
         self.rg_cache.commit_frame_submission(4);
         self.frame_counter = self.frame_counter.wrapping_add(1);
         self.cache.advance_frame(self.frame_counter);
@@ -844,7 +880,11 @@ impl PbrRenderer {
     ) -> Result<Option<FrameQueue>> {
         let mut keys = HashSet::new();
         let features = {
-            crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::CollectDraws", frame.number);
+            crate::profile_scope!(
+                crate::profiler::MODULE_CPU,
+                "RHI::CollectDraws",
+                frame.number
+            );
             FrameQueue::collect(
                 device,
                 shaders,
@@ -870,7 +910,11 @@ impl PbrRenderer {
             compute_keys.push(self.shader_index.compute_key("skinning", &[])?);
         }
         if !compute_keys.is_empty() {
-            crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::WarmCompute", frame.number);
+            crate::profile_scope!(
+                crate::profiler::MODULE_CPU,
+                "RHI::WarmCompute",
+                frame.number
+            );
             self.pipeline_cache
                 .warm_compute_keys(device, shaders, compute_keys)?;
         }
@@ -878,7 +922,11 @@ impl PbrRenderer {
             if ui_pass.draw_list.is_empty() {
                 continue;
             }
-            if let Some(pbr) = frame.pbr_passes.iter().find(|p| p.target.id == ui_pass.target) {
+            if let Some(pbr) = frame
+                .pbr_passes
+                .iter()
+                .find(|p| p.target.id == ui_pass.target)
+            {
                 let fmt = match pbr.target.kind {
                     TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
                     TargetKind::Texture => OFFSCREEN,
@@ -890,7 +938,11 @@ impl PbrRenderer {
         }
         let empty_layout = self.cache.fallbacks().empty_layout.clone();
         let ready = {
-            crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::WarmGraphics", frame.number);
+            crate::profile_scope!(
+                crate::profiler::MODULE_CPU,
+                "RHI::WarmGraphics",
+                frame.number
+            );
             // Poll the optional depth-only clear separately. While it compiles,
             // Atlas::prepare can still render the entire atlas with WriteClear.
             if let Some(clear) = features.views.iter().find_map(|v| v.shadow_clear)
@@ -904,8 +956,13 @@ impl PbrRenderer {
                     present_format.is_some(),
                 )?;
             }
-            self.pipeline_cache
-                .warm_keys(device, shaders, keys, &empty_layout, present_format.is_some())?
+            self.pipeline_cache.warm_keys(
+                device,
+                shaders,
+                keys,
+                &empty_layout,
+                present_format.is_some(),
+            )?
         };
         Ok(ready.then_some(features))
     }

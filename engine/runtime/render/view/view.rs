@@ -18,7 +18,8 @@ use crate::render::resource::SharedGpuMesh;
 /// may displace even fully transparent meshes beyond their imported bounds.
 pub(crate) struct PreparedMesh {
     pub mesh: SharedGpuMesh,
-    pub static_vertices: bool,
+    /// A conservative local and world bound exists for this exact vertex stream.
+    pub cullable: bool,
     pub standard_vertices: bool,
     pub world_center: Vec3,
     pub world_extent: Vec3,
@@ -40,14 +41,14 @@ impl PreparedMesh {
         mesh: SharedGpuMesh,
         model: Mat4,
         cached_bounds: Option<(Vec3, Vec3)>,
-        static_vertices: bool,
+        cullable: bool,
         standard_vertices: bool,
     ) -> Self {
         let (world_center, world_extent) =
             cached_bounds.unwrap_or_else(|| world_bounds(model, mesh.aabb_min, mesh.aabb_max));
         Self {
             mesh,
-            static_vertices,
+            cullable,
             standard_vertices,
             world_center,
             world_extent,

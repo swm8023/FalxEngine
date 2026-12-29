@@ -22,15 +22,12 @@ use crate::render::scene_draw::shadow_blocks::{IndexRanges, ShadowBlocks};
 use crate::render::scene_draw::{
     CompiledRendererList, CullFrustum, CullObjectMeta, CullViewId, CullViewKind, DrawBindingMode,
     DrawGeometry, DrawInstance, DrawItem, DrawPayload, FilterObjectMeta, FilterSubmeshMeta,
-    MatchedDrawList, OBJECT_FLAG_DUAL_STATE_LIGHTMAP, ObjectStorageBindGroupCache, ObjectUniformData,
-    ParallelRunner, PassTag,
-    PersistentObjectStorage, RegisteredRendererList, RendererListFilter, RendererListSystem,
-    SortContext, SortKey, SortKeyInput, SortMode, ViewCull, filter_visible_draws,
-    pack_object_flags,
+    MatchedDrawList, OBJECT_FLAG_DUAL_STATE_LIGHTMAP, ObjectStorageBindGroupCache,
+    ObjectUniformData, ParallelRunner, PassTag, PersistentObjectStorage, RegisteredRendererList,
+    RendererListFilter, RendererListSystem, SortContext, SortKey, SortKeyInput, SortMode, ViewCull,
+    filter_visible_draws, pack_object_flags,
 };
-use crate::render::shader::{
-    ObjectGroupKind, PbrShaders, PipelineCache, PipelineKey, ShaderIndex,
-};
+use crate::render::shader::{ObjectGroupKind, PbrShaders, PipelineCache, PipelineKey, ShaderIndex};
 use crate::rhi::{gfx, gpu};
 use crate::scene::AssetStore;
 use std::collections::{HashMap, HashSet};
@@ -187,21 +184,14 @@ impl FrameRendererLists {
             let Some(prepared) = meshes[obj_idx].as_ref() else {
                 continue;
             };
-            let cullable = prepared.static_vertices;
-            let (world_center, world_extent) = if obj.bounds_valid {
-                (obj.world_center, obj.world_extent)
-            } else {
-                (
-                    prepared.world_center.to_array(),
-                    prepared.world_extent.to_array(),
-                )
-            };
+            // The scene snapshot can still carry the bind-pose box. The
+            // prepared bounds correspond to the actual vertex stream.
             cull_objects.push(CullObjectMeta {
                 object_index: obj_idx as u32,
                 object_key: obj.object_key,
-                world_center,
-                world_extent,
-                cullable,
+                world_center: prepared.world_center.to_array(),
+                world_extent: prepared.world_extent.to_array(),
+                cullable: prepared.cullable,
                 cast_shadow: obj.cast_shadow,
                 render_layer_mask: obj.render_layer_mask,
                 model: obj.model,
@@ -353,12 +343,24 @@ impl FrameRendererLists {
                     lightmap_flags = OBJECT_FLAG_DUAL_STATE_LIGHTMAP;
                 }
             }
-            let excluded = if prepared.static_vertices {
-                excluded_lights(prepared.world_center, prepared.world_extent, &lights.punctual)
+            let excluded = if prepared.cullable {
+                excluded_lights(
+                    prepared.world_center,
+                    prepared.world_extent,
+                    &lights.punctual,
+                )
             } else {
                 0
             };
-            let prev_model = post::previous_model(prev_post, pass, size, obj);
+            // A history reset seeds slot 2 with the current vertices. Reset
+            // the model transform too, including same-UID mesh revisions.
+            let reset_skin = prepared
+                .mesh
+                .prev_vertex_buffer
+                .as_ref()
+                .is_some_and(|prev| prev.same_resource(&prepared.mesh.vertex_buffer));
+            let prev_model =
+                post::previous_model(prev_post, pass, size, obj).filter(|_| !reset_skin);
             let vb_key = prepared.mesh.vertex_buffer.resource_key();
             let mesh_sort_id = *mesh_id_map.entry(vb_key).or_insert_with(|| {
                 let id = next_mesh_id;
@@ -371,17 +373,19 @@ impl FrameRendererLists {
                 model: obj.model,
                 render_layer_mask: obj.render_layer_mask,
                 cast_shadow: obj.cast_shadow,
-                cullable: prepared.static_vertices,
+                cullable: prepared.cullable,
                 submeshes,
             });
-            // Match the mesh-wide culling decision. Any WPO submesh or active skin
-            // invalidates the source positions, including for masked shadow draws.
-            let shadow_blocks =
-                if dirty_local_shadows && obj.cast_shadow && prepared.static_vertices {
-                    cache.shadow_blocks(obj.mesh.uid, &prepared.mesh)
-                } else {
-                    None
-                };
+            // Fine index blocks are built from bind-pose triangles only.
+            let shadow_blocks = if dirty_local_shadows
+                && obj.cast_shadow
+                && prepared.cullable
+                && prepared.mesh.prev_vertex_buffer.is_none()
+            {
+                cache.shadow_blocks(obj.mesh.uid, &prepared.mesh)
+            } else {
+                None
+            };
             object_records[obj_idx] = Some(ViewObjectRecord {
                 mesh: prepared.mesh.clone(),
                 shadow_blocks,
@@ -624,7 +628,8 @@ impl FrameRendererLists {
                 rec.standard_vertices,
                 rec.receive_shadow,
                 None,
-            ) | rec.lightmap_flags | surface_flags,
+            ) | rec.lightmap_flags
+                | surface_flags,
             excluded_lights: rec.excluded_lights,
             custom_data: rec.custom_data,
         };
@@ -734,7 +739,8 @@ impl FrameRendererLists {
                 };
 
                 if pipe.has_material_group
-                    && let Some(shader_entry) = shaders.library.shaders.get(pipe.shader_idx as usize)
+                    && let Some(shader_entry) =
+                        shaders.library.shaders.get(pipe.shader_idx as usize)
                     && !shader_entry.layout.params.is_empty()
                 {
                     let _ = cache.sync_material_v2(
@@ -1012,21 +1018,23 @@ impl FrameRendererLists {
                         idx
                     });
 
-                    let (material_group_idx, material_sort_id) =
-                        if let Some((bg, sort_id)) = rd.mat_group.as_ref() {
-                            let idx = *local_mat_map.entry(bg.resource_key()).or_insert_with(|| {
-                                let idx = out_mat_groups.len() as u16;
-                                out_mat_groups.push(bg.clone());
-                                idx
-                            });
-                            (Some(idx), *sort_id)
-                        } else {
-                            (None, 0)
-                        };
+                    let (material_group_idx, material_sort_id) = if let Some((bg, sort_id)) =
+                        rd.mat_group.as_ref()
+                    {
+                        let idx = *local_mat_map.entry(bg.resource_key()).or_insert_with(|| {
+                            let idx = out_mat_groups.len() as u16;
+                            out_mat_groups.push(bg.clone());
+                            idx
+                        });
+                        (Some(idx), *sort_id)
+                    } else {
+                        (None, 0)
+                    };
 
                     let (obj_bg, obj_sort_id) = &rd.obj_group;
-                    let object_group_idx =
-                        *local_obj_map.entry(obj_bg.resource_key()).or_insert_with(|| {
+                    let object_group_idx = *local_obj_map
+                        .entry(obj_bg.resource_key())
+                        .or_insert_with(|| {
                             let idx = out_obj_groups.len() as u16;
                             out_obj_groups.push(obj_bg.clone());
                             idx

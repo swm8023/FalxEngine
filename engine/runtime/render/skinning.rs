@@ -1,9 +1,13 @@
+mod bounds;
+pub(crate) use bounds::SkinBounds;
+
 use super::{
     features::{PipelineExecEnv, common},
     graph::{
         BufferTag, PassBuilder, RenderGraph, ResourceStateFlags as State, RgHandle, RgPassParams,
         SystemShaderContract,
     },
+    pbr::PbrDrawItem,
     resource::{GpuMesh, SharedGpuMesh},
     shader::ShaderIndex,
 };
@@ -16,8 +20,11 @@ use crate::{
         gpu::{self, BufferUsage as Usage},
     },
 };
-use glam::Mat4;
-use std::{collections::HashMap, sync::Arc};
+use glam::{Mat4, Vec3};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// Component on a skinned mesh instance. The source vertices are immutable.
 #[derive(Component, Clone, Debug, PartialEq)]
@@ -43,124 +50,282 @@ pub const fn contract() -> SystemShaderContract {
     }
 }
 
-/// Double-buffered ping-pong skinning state so `velocity_skinned_opaque` can read both
-/// `curr_vertex_buffer` (Slot 0) and `prev_vertex_buffer` (Slot 2) with zero extra dispatches.
-struct Instance {
+/// Counters for the most recently submitted frame on this device. Instances
+/// count (view, object) pairs. Work and bytes count distinct GPU jobs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SkinningStats {
+    pub instances: usize,
+    pub primary_visible: usize,
+    pub history_resets: usize,
+    pub dispatches: usize,
+    pub vertices: u64,
+    pub palette_bytes: u64,
+    /// Live palette and double-buffered vertex allocations, excluding the source mesh.
+    pub gpu_bytes: u64,
+    /// Jobs with a valid posed box. WPO can still disable rejection in a particular view.
+    pub dynamic_bounds: usize,
+}
+
+type WorldBounds = (Vec3, Vec3);
+
+/// A buffer pair can serve multiple cameras. Only the spare may be
+/// overwritten while the current buffer is still a velocity input.
+struct Deformation {
     source: AssetUid,
     version: u64,
-    palette: gfx::Buffer,
+    vertex_bytes: u64,
     count: usize,
-    outputs: [gfx::Buffer; 2],
-    write_idx: usize,
-    has_prev: bool,
-    used: bool,
+    palette: gfx::Buffer,
+    current: gfx::Buffer,
+    spare: gfx::Buffer,
+    bounds: Option<([f32; 3], [f32; 3])>,
+}
+
+struct History {
+    slot: usize,
+    visible: bool,
+    world: Option<WorldBounds>,
+}
+
+impl History {
+    fn continuous(&self, world: Option<WorldBounds>) -> bool {
+        if !self.visible {
+            return false;
+        }
+        // Treat a jump between disjoint enclosing spheres as a teleport.
+        // Use actual posed dimensions so tiny and world-scale rigs agree.
+        if let (Some((a, ha)), Some((b, hb))) = (self.world, world) {
+            return a.distance(b) <= ha.length() + hb.length();
+        }
+        true
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct SkinCache {
-    instances: HashMap<(u64, u64), Instance>,
+    history: HashMap<(u64, u64), History>,
+    outputs: Vec<Deformation>,
+    pub(crate) stats: SkinningStats,
 }
 
-pub(crate) struct Dispatch {
+struct Dispatch {
+    pose: SkinPose,
     buffers: [(gfx::Buffer, u64); 4],
 }
 
-impl SkinCache {
-    pub fn begin(&mut self) {
-        self.instances.retain(|_, v| std::mem::take(&mut v.used));
-    }
+/// Owned by FrameQueue. Dropping a prewarm, failed acquire, graph or submit
+/// leaves every committed history entry (including missing views) intact.
+#[derive(Default)]
+pub(crate) struct SkinFrame {
+    next: SkinCache,
+    jobs: Vec<Dispatch>,
+    shared: HashMap<(usize, usize), usize>,
+    claimed: HashSet<usize>,
+}
 
-    pub fn prepare(
+pub(crate) struct PreparedSkin {
+    pub mesh: SharedGpuMesh,
+    pub slot: usize,
+    pub world: Option<WorldBounds>,
+}
+
+impl SkinCache {
+    pub(crate) fn commit(&mut self, frame: SkinFrame) {
+        *self = frame.next;
+        #[cfg(feature = "profiler")]
+        if crate::profiler::is_capturing() {
+            let s = self.stats;
+            for (name, unit, value) in [
+                ("View instances", "", s.instances as u64),
+                ("Primary visible", "", s.primary_visible as u64),
+                ("History resets", "", s.history_resets as u64),
+                ("Dispatches", "", s.dispatches as u64),
+                ("Vertices", "", s.vertices),
+                ("Palette uploads", "bytes", s.palette_bytes),
+                ("GPU buffers", "bytes", s.gpu_bytes),
+                ("Posed bounds", "", s.dynamic_bounds as u64),
+            ] {
+                crate::profile_counter!(
+                    crate::profiler::MODULE_RENDERING,
+                    "Skinning",
+                    name,
+                    unit,
+                    value
+                );
+            }
+        }
+    }
+}
+
+impl SkinFrame {
+    pub(crate) fn prepare(
         &mut self,
         device: &dyn gpu::Device,
-        key: (u64, u64),
-        uid: AssetUid,
+        committed: &SkinCache,
+        view_key: u64,
+        obj: &PbrDrawItem,
         mesh: &GpuMesh,
         pose: &SkinPose,
-    ) -> Result<(SharedGpuMesh, Dispatch)> {
+    ) -> Result<PreparedSkin> {
+        let key = (view_key, obj.object_key);
+        let old = committed.history.get(&key).filter(|h| {
+            let output = &committed.outputs[h.slot];
+            output.source == obj.mesh.uid
+                && output.version == mesh.version
+                && output.vertex_bytes == mesh.vertex_bytes
+                && output.count == pose.0.len()
+        });
+        // The jobs hold both allocations alive until all views are collected.
+        // World-space model transforms are applied later, outside the compute pass.
+        let identity = (mesh.vertex_buffer.resource_key(), pose.0.as_ptr() as usize);
+        let slot = if let Some(&slot) = self.shared.get(&identity) {
+            slot
+        } else {
+            // If the cameras diverge after sharing a pose, only the first new
+            // job may reuse its spare. Both still read the same old current.
+            let reuse = old
+                .filter(|h| self.claimed.insert(h.slot))
+                .map(|h| &committed.outputs[h.slot]);
+            let slot = self.add_job(device, obj.mesh.uid, mesh, pose, reuse)?;
+            self.shared.insert(identity, slot);
+            slot
+        };
+        let output = &self.next.outputs[slot];
+        let mut result = mesh.clone();
+        let world = output.bounds.and_then(|(min, max)| {
+            result.aabb_min = min;
+            result.aabb_max = max;
+            // A mesh-wide union is conservative for every material range,
+            // including fine culling, sort centers and refractive lenses.
+            for sub in &mut result.submeshes {
+                sub.aabb_min = min;
+                sub.aabb_max = max;
+            }
+            super::compute_world_aabb(obj.model, min, max)
+                .map(|(c, h)| (Vec3::from_array(c), Vec3::from_array(h)))
+        });
+        let previous = old.filter(|h| h.continuous(world));
+        result.vertex_buffer = output.current.clone();
+        result.prev_vertex_buffer = Some(
+            previous
+                .map(|h| &committed.outputs[h.slot].current)
+                .unwrap_or(&output.current)
+                .clone(),
+        );
+        let history = History {
+            slot,
+            visible: false,
+            world,
+        };
+        ensure(
+            self.next.history.insert(key, history).is_none(),
+            "duplicate skinned object key within a view",
+        )?;
+        self.next.stats.instances += 1;
+        self.next.stats.history_resets += usize::from(previous.is_none());
+        Ok(PreparedSkin {
+            mesh: SharedGpuMesh::new(result),
+            slot,
+            world,
+        })
+    }
+
+    fn add_job(
+        &mut self,
+        device: &dyn gpu::Device,
+        source: AssetUid,
+        mesh: &GpuMesh,
+        pose: &SkinPose,
+        reuse: Option<&Deformation>,
+    ) -> Result<usize> {
         let (weights, limit, weight_bytes) = mesh
             .weights
             .as_ref()
             .ok_or_else(|| Error("missing skin weights".into()))?;
+        let count = pose.0.len();
         ensure(
-            pose.0.len() > *limit && pose.0.iter().all(|m| m.is_finite()),
+            count > *limit && pose.0.iter().all(|m| m.is_finite()),
             "invalid skin palette",
         )?;
-        let count = pose.0.len();
-        if self
-            .instances
-            .get(&key)
-            .is_none_or(|v| v.source != uid || v.version != mesh.version || v.count != count)
-        {
-            let palette = device.buffer(count as u64 * 64, Usage::STORAGE | Usage::COPY_DST)?;
-            let out0 = device.buffer(
-                mesh.vertex_bytes,
-                Usage::STORAGE | Usage::VERTEX | Usage::COPY_SRC,
-            )?;
-            let out1 = device.buffer(
-                mesh.vertex_bytes,
-                Usage::STORAGE | Usage::VERTEX | Usage::COPY_SRC,
-            )?;
-            self.instances.insert(
-                key,
-                Instance {
-                    source: uid,
-                    version: mesh.version,
-                    palette,
-                    count,
-                    outputs: [out0, out1],
-                    write_idx: 0,
-                    has_prev: false,
-                    used: true,
-                },
-            );
-        }
-        let instance = self.instances.get_mut(&key).unwrap();
-        instance.used = true;
-        let bytes: Vec<_> = pose
-            .0
-            .iter()
-            .flat_map(|m| m.to_cols_array())
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        device.upload_buffer(&instance.palette, 0, &bytes)?;
-
-        let curr_idx = instance.write_idx;
-        let prev_idx = if instance.has_prev { 1 - curr_idx } else { curr_idx };
-        let curr_out = instance.outputs[curr_idx].clone();
-        let prev_out = instance.outputs[prev_idx].clone();
-        instance.has_prev = true;
-        instance.write_idx = 1 - curr_idx;
-
-        let dispatch = Dispatch {
+        let palette_bytes = count as u64 * 64;
+        let (palette, current, spare) = if let Some(prev) = reuse {
+            (
+                prev.palette.clone(),
+                prev.spare.clone(),
+                prev.current.clone(),
+            )
+        } else {
+            let usage = Usage::STORAGE | Usage::VERTEX | Usage::COPY_SRC;
+            (
+                device.buffer(palette_bytes, Usage::STORAGE | Usage::COPY_DST)?,
+                device.buffer(mesh.vertex_bytes, usage)?,
+                device.buffer(mesh.vertex_bytes, usage)?,
+            )
+        };
+        let bounds = mesh.skin_bounds.as_ref().and_then(|b| b.posed(pose));
+        let slot = self.jobs.len();
+        self.jobs.push(Dispatch {
+            pose: pose.clone(),
             buffers: [
                 (mesh.vertex_buffer.clone(), mesh.vertex_bytes),
                 (weights.clone(), *weight_bytes),
-                (instance.palette.clone(), count as u64 * 64),
-                (curr_out.clone(), mesh.vertex_bytes),
+                (palette.clone(), palette_bytes),
+                (current.clone(), mesh.vertex_bytes),
             ],
-        };
-        let mut result = mesh.clone();
-        result.vertex_buffer = curr_out;
-        result.prev_vertex_buffer = Some(prev_out);
-        Ok((SharedGpuMesh::new(result), dispatch))
+        });
+        self.next.outputs.push(Deformation {
+            source,
+            version: mesh.version,
+            vertex_bytes: mesh.vertex_bytes,
+            count,
+            palette,
+            current,
+            spare,
+            bounds,
+        });
+        self.next.stats.dispatches += 1;
+        self.next.stats.vertices += mesh.vertex_bytes / MeshVertex::STRIDE as u64;
+        self.next.stats.palette_bytes += palette_bytes;
+        self.next.stats.gpu_bytes += palette_bytes + 2 * mesh.vertex_bytes;
+        self.next.stats.dynamic_bounds += usize::from(bounds.is_some());
+        Ok(slot)
+    }
+
+    pub(crate) fn mark_visible(&mut self, view_key: u64, objects: &[PbrDrawItem], visible: &[u32]) {
+        for &index in visible {
+            let obj = &objects[index as usize];
+            if obj.skin.is_some()
+                && let Some(h) = self.next.history.get_mut(&(view_key, obj.object_key))
+            {
+                h.visible = true;
+                self.next.stats.primary_visible += 1;
+            }
+        }
     }
 }
 
-struct Outputs(Vec<RgHandle<BufferTag>>);
+pub(crate) struct Outputs(Vec<RgHandle<BufferTag>>);
 
 pub(crate) fn schedule<'g, 'e>(
     graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
     shader_index: &ShaderIndex,
-    jobs: Vec<Dispatch>,
-) -> Result<()> {
-    if jobs.is_empty() {
-        return Ok(());
+    device: &dyn gpu::Device,
+    frame: &mut SkinFrame,
+) -> Result<Outputs> {
+    if frame.jobs.is_empty() {
+        return Ok(Outputs(Vec::new()));
     }
+    crate::profile_scope!(crate::profiler::MODULE_CPU, "Skinning::UploadAndSchedule");
     let skin_key = shader_index.compute_key("skinning", &[])?;
     let mut scope = graph.scope("Skinning");
-    let mut outputs = Vec::new();
-    for (i, job) in jobs.into_iter().enumerate() {
+    let mut outputs = Vec::with_capacity(frame.jobs.len());
+    let mut bytes = Vec::new();
+    for (i, job) in frame.jobs.drain(..).enumerate() {
+        bytes.clear();
+        for &matrix in job.pose.0.iter() {
+            bytes.extend_from_slice(&super::pbr::matrix_bytes(matrix));
+        }
+        device.upload_buffer(&job.buffers[2].0, 0, &bytes)?;
         let groups = (job.buffers[0].1 / MeshVertex::STRIDE as u64).div_ceil(64) as u32;
         let mut handles = Vec::with_capacity(4);
         for (n, (buffer, size)) in job.buffers.into_iter().enumerate() {
@@ -185,8 +350,17 @@ pub(crate) fn schedule<'g, 'e>(
         )?;
         outputs.push(handles[3]);
     }
-    scope.blackboard_mut().insert(Outputs(outputs));
-    Ok(())
+    Ok(Outputs(outputs))
+}
+
+impl Outputs {
+    pub(crate) fn bind_view<E>(&self, graph: &mut RenderGraph<'_, E>, slots: &[usize]) {
+        if !slots.is_empty() {
+            graph
+                .blackboard_mut()
+                .insert(Outputs(slots.iter().map(|&slot| self.0[slot]).collect()));
+        }
+    }
 }
 
 pub(crate) fn read_vertices<E>(pass: &mut PassBuilder<'_, '_, E>) {
@@ -194,66 +368,5 @@ pub(crate) fn read_vertices<E>(pass: &mut PassBuilder<'_, '_, E>) {
         for handle in outputs.0.clone() {
             pass.read_buffer(handle, State::VERTEX_BUFFER);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fileloader::uid::AssetUid;
-    use crate::render::graph::tests::FakeDevice;
-    use crate::rhi::gpu::Device as _;
-
-    #[test]
-    fn dual_buffer_skin_cache_ping_pongs_curr_and_prev_vertex_buffers() {
-        let device = FakeDevice::default_wgpu_like();
-
-        let vb = device
-            .buffer(
-                MeshVertex::STRIDE as u64 * 4,
-                Usage::VERTEX | Usage::STORAGE,
-            )
-            .unwrap();
-        let ib = device.buffer(16, Usage::INDEX).unwrap();
-        let wb = device.buffer(128, Usage::STORAGE).unwrap();
-        let mesh = GpuMesh {
-            weights: Some((wb, 0, 128)),
-            version: 1,
-            vertex_buffer: vb,
-            prev_vertex_buffer: None,
-            vertex_bytes: MeshVertex::STRIDE as u64 * 4,
-            index_buffer: ib,
-            index_bytes: 16,
-            submeshes: vec![],
-            aabb_min: [-1.0; 3],
-            aabb_max: [1.0; 3],
-            vram_bytes: MeshVertex::STRIDE as u64 * 4 + 16 + 128,
-        };
-        let pose = SkinPose(Arc::from([Mat4::IDENTITY]));
-        let mesh_uid = AssetUid::deterministic("test", "hero");
-        let mut cache = SkinCache::default();
-
-        // Frame 0: prev == curr (no motion smear on first frame).
-        cache.begin();
-        let (f0, _) = cache
-            .prepare(&device, (1, 42), mesh_uid, &mesh, &pose)
-            .unwrap();
-        assert!(f0.vertex_buffer.same_resource(f0.prev_vertex_buffer.as_ref().unwrap()));
-
-        // Frame 1: curr swaps to output[1], prev points to frame 0's output[0].
-        cache.begin();
-        let (f1, _) = cache
-            .prepare(&device, (1, 42), mesh_uid, &mesh, &pose)
-            .unwrap();
-        assert!(!f1.vertex_buffer.same_resource(&f0.vertex_buffer));
-        assert!(f1.prev_vertex_buffer.as_ref().unwrap().same_resource(&f0.vertex_buffer));
-
-        // Frame 2: curr returns to output[0], prev points to frame 1's output[1].
-        cache.begin();
-        let (f2, _) = cache
-            .prepare(&device, (1, 42), mesh_uid, &mesh, &pose)
-            .unwrap();
-        assert!(f2.vertex_buffer.same_resource(&f0.vertex_buffer));
-        assert!(f2.prev_vertex_buffer.as_ref().unwrap().same_resource(&f1.vertex_buffer));
     }
 }

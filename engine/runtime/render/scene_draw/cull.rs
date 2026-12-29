@@ -126,7 +126,7 @@ pub struct CullObjectMeta {
     pub object_key: u64,
     pub world_center: [f32; 3],
     pub world_extent: [f32; 3],
-    /// False for skinned meshes, custom-vertex shaders, or invalid/unresident bounds.
+    /// False for unbounded skinning, custom vertex displacement or unavailable bounds.
     /// Non-cullable objects bypass frustum rejection conservatively.
     pub cullable: bool,
     pub cast_shadow: bool,

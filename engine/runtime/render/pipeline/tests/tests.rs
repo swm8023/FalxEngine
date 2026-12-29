@@ -3,6 +3,7 @@ mod offscreen_output;
 mod optics;
 mod post_stack;
 mod shader_library;
+mod skinning;
 
 use super::*;
 use crate::fileloader::cooked::{ResolvedMaterialV2, Transmission};
@@ -161,7 +162,12 @@ pub(super) fn test_shader_library() -> ShaderLibraryV2 {
         let mask_vals = BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(use_mask))]);
         lit_variants.push(CompiledVariant {
             pass: "shadow".into(),
-            role: if use_mask { "shadow_mask" } else { "shadow_depth" }.into(),
+            role: if use_mask {
+                "shadow_mask"
+            } else {
+                "shadow_depth"
+            }
+            .into(),
             variant_key_hash: compute_variant_key_hash("shadow", &mask_vals, Some(&mask_scope)),
             values: mask_vals.clone(),
             bindings: vec![
@@ -175,14 +181,39 @@ pub(super) fn test_shader_library() -> ShaderLibraryV2 {
             default_render_state: MaterialRenderState::default(),
         });
         for (pass_name, role) in [
-            ("pre_depth", if use_mask { "pre_depth_mask" } else { "pre_depth_opaque" }),
-            ("velocity", if use_mask { "velocity_mask" } else { "velocity_opaque" }),
-            ("planar", if use_mask { "pre_depth_planar_mask" } else { "pre_depth_planar_opaque" }),
+            (
+                "pre_depth",
+                if use_mask {
+                    "pre_depth_mask"
+                } else {
+                    "pre_depth_opaque"
+                },
+            ),
+            (
+                "velocity",
+                if use_mask {
+                    "velocity_mask"
+                } else {
+                    "velocity_opaque"
+                },
+            ),
+            (
+                "planar",
+                if use_mask {
+                    "pre_depth_planar_mask"
+                } else {
+                    "pre_depth_planar_opaque"
+                },
+            ),
         ] {
             lit_variants.push(CompiledVariant {
                 pass: pass_name.into(),
                 role: role.into(),
-                variant_key_hash: compute_variant_key_hash(pass_name, &mask_vals, Some(&mask_scope)),
+                variant_key_hash: compute_variant_key_hash(
+                    pass_name,
+                    &mask_vals,
+                    Some(&mask_scope),
+                ),
                 values: mask_vals.clone(),
                 bindings: vec![
                     mk_b(0, 0, "geometry", BindingKind::Uniform),
@@ -346,7 +377,13 @@ pub(super) fn storage_shader_library() -> ShaderLibraryV2 {
         ..Default::default()
     });
     let mut post_variants = Vec::new();
-    for role in ["post_ao", "post_denoise", "post_taa", "post_color", "post_final"] {
+    for role in [
+        "post_ao",
+        "post_denoise",
+        "post_taa",
+        "post_color",
+        "post_final",
+    ] {
         post_variants.push(CompiledVariant {
             pass: role.into(),
             role: role.into(),
@@ -411,7 +448,8 @@ pub(super) fn make_test_pass(
         if with_transmissive {
             mat.keywords
                 .insert("USE_TRANSMISSION".into(), VariantValue::Bool(true));
-            mat.params.insert("transmission".into(), ParamValue::F32(0.9));
+            mat.params
+                .insert("transmission".into(), ParamValue::F32(0.9));
             mat.params.insert("ior".into(), ParamValue::F32(1.5));
             mat.params.insert("thickness".into(), ParamValue::F32(0.1));
             mat.params
@@ -559,12 +597,24 @@ fn main_pbr_merges_forward_skybox_transparent_and_splits_on_glass_snapshot() {
             .unwrap()
     );
     let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
-    let fwd = snap.passes.iter().find(|p| p.name == "ForwardOpaque").unwrap();
+    let fwd = snap
+        .passes
+        .iter()
+        .find(|p| p.name == "ForwardOpaque")
+        .unwrap();
     let sky = snap.passes.iter().find(|p| p.name == "Skybox").unwrap();
-    let trn = snap.passes.iter().find(|p| p.name == "Transparent").unwrap();
+    let trn = snap
+        .passes
+        .iter()
+        .find(|p| p.name == "Transparent")
+        .unwrap();
     assert_eq!(fwd.rp_group_id, sky.rp_group_id);
     assert_eq!(fwd.rp_group_id, trn.rp_group_id);
-    let depth_res = snap.resources.iter().find(|r| r.name == "SceneDepth").unwrap();
+    let depth_res = snap
+        .resources
+        .iter()
+        .find(|r| r.name == "SceneDepth")
+        .unwrap();
     assert!(depth_res.memoryless_eligible);
     assert!(depth_res.is_memoryless);
 
@@ -579,14 +629,30 @@ fn main_pbr_merges_forward_skybox_transparent_and_splits_on_glass_snapshot() {
             .unwrap()
     );
     let snap2 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
-    let fwd2 = snap2.passes.iter().find(|p| p.name == "ForwardOpaque").unwrap();
+    let fwd2 = snap2
+        .passes
+        .iter()
+        .find(|p| p.name == "ForwardOpaque")
+        .unwrap();
     let sky2 = snap2.passes.iter().find(|p| p.name == "Skybox").unwrap();
-    let os2 = snap2.passes.iter().find(|p| p.name == "OpaqueSnapshot").unwrap();
-    let trn2 = snap2.passes.iter().find(|p| p.name == "Transparent").unwrap();
+    let os2 = snap2
+        .passes
+        .iter()
+        .find(|p| p.name == "OpaqueSnapshot")
+        .unwrap();
+    let trn2 = snap2
+        .passes
+        .iter()
+        .find(|p| p.name == "Transparent")
+        .unwrap();
     assert_eq!(fwd2.rp_group_id, sky2.rp_group_id);
     assert_ne!(fwd2.rp_group_id, os2.rp_group_id);
     assert_ne!(os2.rp_group_id, trn2.rp_group_id);
-    let depth2 = snap2.resources.iter().find(|r| r.name == "SceneDepth").unwrap();
+    let depth2 = snap2
+        .resources
+        .iter()
+        .find(|r| r.name == "SceneDepth")
+        .unwrap();
     assert!(!depth2.is_memoryless);
 }
 
@@ -605,11 +671,19 @@ fn preview_pipeline_skips_post_and_keeps_scene_depth_memoryless() {
         pbr_passes: vec![pass],
         ui_passes: Vec::new(),
     };
-    assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
+    assert!(
+        renderer
+            .draw(&mut dev, PbrShaders::web(&lib), &frame)
+            .unwrap()
+    );
     let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
     assert!(!snap.passes.iter().any(|p| p.name == "OpaqueSnapshot"));
     assert!(!snap.passes.iter().any(|p| p.name.starts_with("post_")));
-    let depth = snap.resources.iter().find(|r| r.name == "SceneDepth").unwrap();
+    let depth = snap
+        .resources
+        .iter()
+        .find(|r| r.name == "SceneDepth")
+        .unwrap();
     assert!(depth.is_memoryless);
     assert_eq!(renderer.rg_capture_mode(), RgCaptureMode::Off);
 }
@@ -657,7 +731,11 @@ fn history_camera_cuts_retire_only_the_departing_view() {
             .map(|st| (st.taa_slot, st.adapt_slot));
         frame.number = i;
         frame.pbr_passes[1].view_key = 100 + i;
-        assert!(renderer.draw(&mut device, PbrShaders::web(&lib), &frame).unwrap());
+        assert!(
+            renderer
+                .draw(&mut device, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
         let history = renderer.rg_cache.history();
         assert_eq!(history.keyed_slot_count(), 4);
         assert_eq!(renderer.post_states[&10].number, i as u32);
@@ -693,7 +771,11 @@ fn multi_view_single_frame_graph_isolates_scopes_and_supports_immediate_mode() {
             ],
             ui_passes: Vec::new(),
         };
-        assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
     }
     let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
     assert!(snap.scopes.iter().any(|s| s.name == "OffscreenView_0"));
@@ -710,73 +792,12 @@ fn multi_view_single_frame_graph_isolates_scopes_and_supports_immediate_mode() {
         ],
         ui_passes: Vec::new(),
     };
-    assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame_imm).unwrap());
+    assert!(
+        renderer
+            .draw(&mut dev, PbrShaders::web(&lib), &frame_imm)
+            .unwrap()
+    );
     assert_eq!(renderer.last_render_pass_group_count(), 6);
-}
-
-#[test]
-fn skinning_compute_precedes_forward_draw_and_binds_prev_slot2_in_velocity() {
-    let mut lib = storage_shader_library();
-    lib.shaders.push(ShaderEntry {
-        uid: AssetUid::deterministic("falx.engine", "/shaders/skinning"),
-        path: "engine/skinning.shader.toml".into(),
-        name: "Skinning".into(),
-        variants: vec![CompiledVariant {
-            pass: "skinning".into(),
-            role: "skinning".into(),
-            variant_key_hash: compute_variant_key_hash("skinning", &BTreeMap::new(), None),
-            values: BTreeMap::new(),
-            bindings: Vec::new(),
-            stages: vec![mk_stage_v2(Stage::Compute)],
-            capabilities: ShaderCapabilities::default(),
-            default_render_state: MaterialRenderState::default(),
-        }],
-        ..Default::default()
-    });
-    let mut dev = FakeDevice::default_wgpu_like();
-    let mut renderer = PbrRenderer::default();
-    renderer.set_rg_capture_mode(RgCaptureMode::Live);
-    let mut pass = make_test_pass(1, 300, false, false);
-    pass.post_process.taa = true;
-    let mut mesh = crate::scene::assets::fallback_cube_mesh();
-    mesh.binding = Some(Box::new(crate::rig::Binding {
-        weights: vec![
-            crate::rig::Weights {
-                joints: [0; 4],
-                weights: [1., 0., 0., 0.],
-            };
-            mesh.vertices.len()
-        ],
-        ..Default::default()
-    }));
-    let uid = AssetUid::deterministic("test", "/skin");
-    let skin_mesh = pass.assets.upsert_mesh(uid, Arc::new(mesh));
-    mutate_objects(&mut pass, |objs| {
-        objs[0].mesh = skin_mesh;
-        objs[0].skin = Some(crate::render::skinning::SkinPose(Arc::from([Mat4::IDENTITY])));
-    });
-    let frame = Frame {
-        number: 1,
-        pbr_passes: vec![pass],
-        ui_passes: Vec::new(),
-    };
-    assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
-    let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
-    let id = |name: &str| snap.passes.iter().find(|p| p.name.contains(name)).unwrap().id;
-    assert!(
-        snap.edges
-            .iter()
-            .any(|e| e.from_pass == id("Skinning") && e.to_pass == id("PrePassVelocity"))
-    );
-    // Skinned mesh in PrePassVelocity binds Vertex Buffer Slot 2 (previous deformed buffer)!
-    let cmds = dev.last_submission_commands();
-    let vel_cmds = find_pass_commands(&cmds, "PrePassVelocity");
-    assert!(
-        vel_cmds
-            .iter()
-            .any(|c| matches!(c, gpu::RenderCommand::VertexBuffer(2, _, _))),
-        "skinned mesh in PrePassVelocity must bind Slot 2 previous vertex buffer"
-    );
 }
 
 #[test]
@@ -796,10 +817,22 @@ fn empty_transparent_culls_transparent_and_cascades_opaque_snapshot() {
         pbr_passes: vec![pass],
         ui_passes: Vec::new(),
     };
-    assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
+    assert!(
+        renderer
+            .draw(&mut dev, PbrShaders::web(&lib), &frame)
+            .unwrap()
+    );
     let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
-    let trn = snap.passes.iter().find(|p| p.name == "Transparent").unwrap();
-    let os = snap.passes.iter().find(|p| p.name == "OpaqueSnapshot").unwrap();
+    let trn = snap
+        .passes
+        .iter()
+        .find(|p| p.name == "Transparent")
+        .unwrap();
+    let os = snap
+        .passes
+        .iter()
+        .find(|p| p.name == "OpaqueSnapshot")
+        .unwrap();
     assert!(trn.is_culled);
     assert!(os.is_culled);
     assert_eq!(renderer.last_compiled_renderer_list_count(), 1);
@@ -1797,7 +1830,9 @@ fn three_distinct_untextured_pbr_materials_batch_into_single_pso_and_single_bind
     assert_eq!(
         fwd_cmds
             .iter()
-            .filter(|c| matches!(c, gpu::RenderCommand::Binding(2, _, offsets) if offsets.is_empty()))
+            .filter(
+                |c| matches!(c, gpu::RenderCommand::Binding(2, _, offsets) if offsets.is_empty())
+            )
             .count(),
         1
     );
@@ -1960,7 +1995,10 @@ fn extra_pass_schedules_and_draws_only_materials_declaring_extra_pass() {
         .iter()
         .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
         .count();
-    assert_eq!(extra_draws, 1, "only the toon object should draw in ForwardExtraPass_0");
+    assert_eq!(
+        extra_draws, 1,
+        "only the toon object should draw in ForwardExtraPass_0"
+    );
 }
 
 #[test]
@@ -1983,11 +2021,7 @@ fn ui_overlay_runs_after_tonemap_when_present_and_adds_zero_passes_when_empty() 
         ui_variants.push(CompiledVariant {
             pass: "ui".into(),
             role: "ui_2d".into(),
-            variant_key_hash: compute_variant_key_hash(
-                "ui",
-                &vals,
-                Some(&["OUTPUT_SRGB".into()]),
-            ),
+            variant_key_hash: compute_variant_key_hash("ui", &vals, Some(&["OUTPUT_SRGB".into()])),
             values: vals,
             bindings: vec![
                 mk_b(0, 0, "ui_batch", BindingKind::Uniform),

@@ -15,6 +15,7 @@ use crate::fileloader::{
 use crate::foundation::{Error, Result};
 use crate::render::material::{MaterialBindGroupCache, MaterialHeap};
 use crate::render::scene_draw::shadow_blocks::ShadowBlocks;
+use crate::render::skinning::SkinBounds;
 use crate::residency::GpuResidencyEvent;
 use crate::rhi::{gfx, gpu};
 use crate::scene::{AssetHandle, AssetStore};
@@ -35,6 +36,7 @@ struct CachedMesh {
 #[derive(Clone)]
 pub struct GpuMesh {
     pub(crate) weights: Option<(gfx::Buffer, usize, u64)>,
+    pub(crate) skin_bounds: Option<Arc<SkinBounds>>,
     pub version: u64,
     pub vertex_buffer: gfx::Buffer,
     /// Optional previous-frame skinned vertex buffer bound to Slot 2 in `velocity_skinned_opaque`.
@@ -155,7 +157,9 @@ impl GpuResourceCache {
     fn retire_object(&mut self, vram_bytes: u64, object: RetiredGpuObject) {
         self.retired_vram_bytes = self.retired_vram_bytes.saturating_add(vram_bytes);
         self.retire_queue.push(RetiredEntry {
-            retire_after_frame: self.current_frame.saturating_add(GPU_RETIRE_IN_FLIGHT_FRAMES),
+            retire_after_frame: self
+                .current_frame
+                .saturating_add(GPU_RETIRE_IN_FLIGHT_FRAMES),
             vram_bytes,
             _object: object,
         });
@@ -839,6 +843,7 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
         .saturating_add(weight_bytes);
     Ok(GpuMesh {
         weights,
+        skin_bounds: SkinBounds::build(asset).map(Arc::new),
         version,
         vertex_buffer,
         prev_vertex_buffer: None,
@@ -988,13 +993,16 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
     let (irradiance_volume, volume_bytes) = if asset.irradiance_volume.is_some()
         || asset.local_reflections.is_some()
     {
-        let grid = asset.irradiance_volume.as_ref().map_or(&[0u8; 16][..], |v| v.gpu_bytes());
-        let atlas = asset.local_reflections.as_ref().map_or(&[][..], |v| v.gpu_bytes());
+        let grid = asset
+            .irradiance_volume
+            .as_ref()
+            .map_or(&[0u8; 16][..], |v| v.gpu_bytes());
+        let atlas = asset
+            .local_reflections
+            .as_ref()
+            .map_or(&[][..], |v| v.gpu_bytes());
         let size = (grid.len() + atlas.len()) as u64;
-        let buffer = device.buffer(
-            size,
-            gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
-        )?;
+        let buffer = device.buffer(size, gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST)?;
         device.upload_buffer(&buffer, 0, grid)?;
         if !atlas.is_empty() {
             local_reflections_offset = (grid.len() / 16) as u32;
@@ -1154,8 +1162,18 @@ mod tests {
         };
         store.upsert_texture(tex_uid, Arc::new(tex));
 
-        assert!(cache.try_shared_mesh(&device, &store, m_handle).unwrap().is_some());
-        assert!(cache.texture_by_uid(&device, &store, tex_uid).unwrap().is_some());
+        assert!(
+            cache
+                .try_shared_mesh(&device, &store, m_handle)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cache
+                .texture_by_uid(&device, &store, tex_uid)
+                .unwrap()
+                .is_some()
+        );
         let active_before = cache.active_vram_bytes();
         assert!(active_before > 0);
         let ready_events = cache.drain_residency_events();

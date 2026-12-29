@@ -42,7 +42,8 @@ impl MaterialSummary {
 pub(crate) struct ViewQueue {
     pub lighting: LightingPath,
     pub forward_only: HashSet<AssetUid>,
-    pub skinning: Vec<crate::render::skinning::Dispatch>,
+    /// Slots of the frame's shared deformation jobs consumed by this view.
+    pub skinning: Vec<usize>,
     pub post: Option<post::Plan>,
     pub transmitting: bool,
     pub max_extra_passes: u16,
@@ -56,6 +57,7 @@ pub(crate) struct ViewQueue {
 #[derive(Default)]
 pub(crate) struct FrameQueue {
     pub views: Vec<ViewQueue>,
+    pub skinning: crate::render::skinning::SkinFrame,
 }
 
 impl FrameQueue {
@@ -74,7 +76,6 @@ impl FrameQueue {
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<Self> {
         let mut features = Self::default();
-        cache.skinning.begin();
         let caps = device.capabilities();
         let primary_scene_fmt = primary_scene_color_format(&caps);
         if let Some(k) = shader_index.skybox(primary_scene_fmt) {
@@ -164,23 +165,30 @@ impl FrameQueue {
                 // Gameplay can select a rigid mesh or a different rig before
                 // sampling its first pose. Draw the bind pose for that interval.
                 let skin = obj.skin.as_ref().filter(|p| {
-                    mesh.weights.as_ref().is_some_and(|(_, limit, _)| p.0.len() > *limit)
+                    mesh.weights
+                        .as_ref()
+                        .is_some_and(|(_, limit, _)| p.0.len() > *limit)
                 });
-                let is_skinned = skin.is_some();
-                let mut static_vertices = !is_skinned;
+                let mut cullable = true;
                 let mut standard_vertices = true;
-                let mesh = if let Some(pose) = skin {
-                    let (geometry, job) = cache.skinning.prepare(
+                let (mesh, cached_bounds) = if let Some(pose) = skin {
+                    let prepared = features.skinning.prepare(
                         device,
-                        (pass.view_key, obj.object_key),
-                        obj.mesh.uid,
+                        &cache.skinning,
+                        pass.view_key,
+                        obj,
                         &mesh,
                         pose,
                     )?;
-                    view.skinning.push(job);
-                    geometry
+                    view.skinning.push(prepared.slot);
+                    cullable = prepared.world.is_some();
+                    (prepared.mesh, prepared.world)
                 } else {
-                    mesh
+                    let cached = obj.bounds_valid.then_some((
+                        Vec3::from_array(obj.world_center),
+                        Vec3::from_array(obj.world_extent),
+                    ));
+                    (mesh, cached)
                 };
                 let first_caster = view.casters.len();
                 for (i, sub) in mesh.submeshes.iter().enumerate() {
@@ -225,7 +233,7 @@ impl FrameQueue {
                     };
 
                     if summary.variants.capabilities.has_wpo {
-                        static_vertices = false;
+                        cullable = false;
                         standard_vertices = false;
                     }
 
@@ -270,22 +278,18 @@ impl FrameQueue {
                         }
                     }
                 }
-                // Any WPO submesh disables bounds culling for the whole mesh,
-                // including earlier submeshes and those with other materials.
-                if !static_vertices {
+                // A missing conservative skin bound or any WPO submesh
+                // invalidates all ranges, including earlier opaque casters.
+                if !cullable {
                     for caster in &mut view.casters[first_caster..] {
                         caster.rigid_bounds = None;
                     }
                 }
-                let cached_bounds = obj.bounds_valid.then_some((
-                    Vec3::from_array(obj.world_center),
-                    Vec3::from_array(obj.world_extent),
-                ));
                 meshes.push(Some(PreparedMesh::new(
                     mesh,
                     obj.model,
                     cached_bounds,
-                    static_vertices,
+                    cullable,
                     standard_vertices,
                 )));
             }
@@ -324,6 +328,10 @@ impl FrameQueue {
                 }
             }
 
+            // Multiple instances may share the same mesh and immutable pose.
+            // Declare the corresponding vertex dependency only once per pass.
+            view.skinning.sort_unstable();
+            view.skinning.dedup();
             view.meshes = meshes;
             features.views.push(view);
         }

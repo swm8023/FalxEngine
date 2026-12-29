@@ -26,8 +26,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 #[derive(PartialEq)]
 pub struct Caster {
     pub object_key: u64,
-    /// Same mesh-local bounds used by the coarse culler. Absent for meshes
-    /// with skinned or shader-deformed vertices, even on their opaque parts.
+    /// Mesh-local bounds used by the coarse culler, including the current
+    /// posed box for a skin. Absent for unbounded deformation or WPO.
     pub rigid_bounds: Option<([f32; 3], [f32; 3])>,
     pub skin: Option<crate::render::skinning::SkinPose>,
     pub model: Mat4,
@@ -79,23 +79,26 @@ pub(crate) fn material_stamp(
 }
 
 impl Caster {
-    fn rigid_motion_from(&self, old: &Self) -> bool {
+    fn bounded_motion_from(&self, old: &Self) -> bool {
+        let valid = |caster: &Self| {
+            caster.rigid_bounds.is_some_and(|(min, max)| {
+                let (lo, hi) = (Vec3::from_array(min), Vec3::from_array(max));
+                lo.is_finite() && hi.is_finite() && lo.cmple(hi).all()
+            })
+        };
         self.object_key == old.object_key
             && self.mesh == old.mesh
             && self.version == old.version
             && self.submesh == old.submesh
             && self.cull == old.cull
-            && self.skin.is_none()
-            && old.skin.is_none()
+            && self.skin.is_some() == old.skin.is_some()
             && self.dynamic_stamp.is_none()
             && old.dynamic_stamp.is_none()
             && self.model.is_finite()
             && old.model.is_finite()
-            && self.rigid_bounds == old.rigid_bounds
-            && self.rigid_bounds.is_some_and(|(min, max)| {
-                let (lo, hi) = (Vec3::from_array(min), Vec3::from_array(max));
-                lo.is_finite() && hi.is_finite() && lo.cmple(hi).all()
-            })
+            && (self.skin.is_some() || self.rigid_bounds == old.rigid_bounds)
+            && valid(self)
+            && valid(old)
     }
 }
 
@@ -310,12 +313,21 @@ impl Layout {
                 if new == old {
                     continue;
                 }
-                if !new.rigid_motion_from(old) {
+                if !new.bounded_motion_from(old) {
                     return PageUpdate::Full;
                 }
+                let (old_min, old_max) = old.rigid_bounds.unwrap();
                 let (min, max) = new.rigid_bounds.unwrap();
                 // Consecutive submeshes share the enclosing mesh bounds.
-                let motion = (new.object_key, old.model, new.model, min, max);
+                let motion = (
+                    new.object_key,
+                    old.model,
+                    new.model,
+                    old_min,
+                    old_max,
+                    min,
+                    max,
+                );
                 if last_motion == Some(motion) {
                     continue;
                 }
@@ -330,7 +342,8 @@ impl Layout {
                     tests_left -= 1;
                     // The identical projection must erase the old silhouette
                     // even when no part of the object remains in the new view.
-                    *changed = ObjectClip::new(page.matrix, old.model, None).visible(min, max)
+                    *changed = ObjectClip::new(page.matrix, old.model, None)
+                        .visible(old_min, old_max)
                         || ObjectClip::new(page.matrix, new.model, None).visible(min, max);
                 }
             }
@@ -993,6 +1006,37 @@ mod tests {
         assert_eq!(update(&empty, &sun_only), PageUpdate::Full);
         assert_eq!(update(&empty, &empty), PageUpdate::Reuse);
         assert_eq!(update(&sun_only, &empty), PageUpdate::Full);
+    }
+
+    #[test]
+    fn skinning_invalidates_shadow_faces_of_both_old_and_new_poses() {
+        let mut point = shadow_light(LightKind::Point, Vec3::Y, 0.5);
+        point.pos_kind[..3].fill(0.);
+        let mut lights = with_sun(vec![point]);
+        lights.shadow_enabled = false;
+        let layout = Layout::new(256, &mut lights);
+        let caster = |pos: Vec3| Caster {
+            object_key: 42,
+            rigid_bounds: Some((
+                (pos - Vec3::splat(0.25)).to_array(),
+                (pos + Vec3::splat(0.25)).to_array(),
+            )),
+            model: Mat4::IDENTITY,
+            mesh: AssetUid::deterministic("falx.test", "posed_shadow"),
+            version: 1,
+            skin: Some(crate::render::skinning::SkinPose(
+                vec![Mat4::from_translation(pos)].into(),
+            )),
+            submesh: 0,
+            cull: gfx::CullMode::Back,
+            dynamic_stamp: None,
+        };
+        let old = caster(Vec3::X * 3.);
+        let new = caster(Vec3::NEG_Z * 3.);
+        assert_eq!(
+            layout.update_from(&layout, &[new], &[old], true),
+            PageUpdate::Partial(vec![true, false, false, false, false, true])
+        );
     }
 
     #[test]
