@@ -14,6 +14,13 @@ use std::collections::HashMap;
 
 type Key = (AssetUid, String);
 
+fn rig_dependency(kind: ResourceKind) -> bool {
+    matches!(
+        kind,
+        ResourceKind::Mesh | ResourceKind::AnimationClip | ResourceKind::AnimationGraph
+    )
+}
+
 #[derive(Default)]
 struct Preview {
     replies: Vec<u64>,
@@ -115,8 +122,15 @@ impl EditorStream {
                         self.cancel_uid(uid);
                     }
                 }
-                LifecycleAction::EvictAsset { uid, .. } => {
-                    self.stream.forget(uid);
+                LifecycleAction::EvictAsset { uid, kind } => {
+                    // A preview can already have queued (or completed) a newer
+                    // read between the host eviction and this frame's pump.
+                    if !rig_dependency(kind)
+                        || (self.stream.state(uid).is_cpu_ready()
+                            && !rt::with(|s| s.app.assets.is_resident(kind, uid)))
+                    {
+                        self.stream.forget(uid);
+                    }
                 }
             }
         }
@@ -225,14 +239,21 @@ impl EditorStream {
         }
         for &uid in changed {
             let kind = resource_kind(uid);
+            if kind.is_none() {
+                super::session::animation_preview::removed(uid);
+            }
             let used = !matches!(self.stream.state(uid), AssetLoadState::Missing)
                 || self.previews.keys().any(|(id, _)| *id == uid)
                 || kind.is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        ResourceKind::AnimationGraph | ResourceKind::AnimationClip
-                    ) && rt::with(|s| s.app.assets.is_resident(kind, uid))
+                    rig_dependency(kind) && rt::with(|s| s.app.assets.is_resident(kind, uid))
                 });
+            // Join the replacement ticket without rejecting the caller's
+            // whole rig load. Deleted UIDs and resets still cancel waiters.
+            let pending = if kind.is_some_and(rig_dependency) {
+                self.previews.remove_entry(&(uid, self.platform.into()))
+            } else {
+                None
+            };
             self.cancel(Some(uid));
             if !used {
                 continue;
@@ -246,6 +267,10 @@ impl EditorStream {
             ) = kind
             {
                 self.stream.enqueue(uid, Some(kind));
+                if let Some((key, wait)) = pending {
+                    self.previews.insert(key, wait);
+                    self.stream.promote(uid);
+                }
             }
         }
         self.enqueue_output()
@@ -275,10 +300,13 @@ impl EditorStream {
             return Err("预览资源类型或平台错误".into());
         }
         let key = (uid, platform);
-        let resident = matches!(
-            self.stream.state(uid),
-            AssetLoadState::Loaded | AssetLoadState::GpuReady
-        );
+        if rig_dependency(kind)
+            && self.stream.state(uid).is_cpu_ready()
+            && !rt::with(|s| s.app.assets.is_resident(kind, uid))
+        {
+            self.stream.forget(uid);
+        }
+        let resident = self.stream.state(uid).is_cpu_ready();
         if key.1 == self.platform && !resident {
             self.stream.enqueue(uid, Some(kind));
             self.stream.promote(uid);

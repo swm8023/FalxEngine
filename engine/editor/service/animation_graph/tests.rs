@@ -2,7 +2,9 @@ use super::*;
 use falx_build::import_gltf::{build_sample_glb, builtin_cube_mesh};
 use falx_runtime::{
     animation::{AnimationDiagnostic, CharacterAnimator},
-    fileloader::cooked::{AnimationClipAsset, TrackProperty, TransformTrack},
+    application::AssetCommand,
+    fileloader::cooked::{AnimationClipAsset, CookedAsset, TrackProperty, TransformTrack},
+    residency::LifecycleAction,
     rig::{Binding, Node, Skin},
     scene::{Name, World, assets::fallback_cube_mesh},
 };
@@ -119,8 +121,7 @@ fn invalid_graphs_and_untrusted_save_paths_are_rejected() {
     }
 }
 
-#[test]
-fn preview_seeks_from_start_updates_skin_and_rigid_parts_and_leaves_play_alone() {
+fn preview_fixture() -> (DirectoryProject, Json, Application) {
     let (project, source) = fixture();
     let mut app = Application::default();
     let mut rig = Rig {
@@ -153,9 +154,9 @@ fn preview_seeks_from_start_updates_skin_and_rigid_parts_and_leaves_play_alone()
         rig: rig.clone(),
         weights: vec![],
     }));
-    app.assets.upsert_mesh(
+    app.install_streamed_asset(
         serde_json::from_value(source["skeleton"].clone()).unwrap(),
-        Arc::new(mesh),
+        CookedAsset::Mesh(mesh),
     );
     let clip = AnimationClipAsset {
         name: "move".into(),
@@ -170,22 +171,33 @@ fn preview_seeks_from_start_updates_skin_and_rigid_parts_and_leaves_play_alone()
             values: vec![[0.; 4], [4., 0., 0., 0.]],
         }],
     };
-    app.assets.upsert_animation(
+    app.install_streamed_asset(
         serde_json::from_value(source["clips"][0]["asset"].clone()).unwrap(),
-        Arc::new(clip),
+        CookedAsset::AnimationClip(clip),
     );
     let mut world = World::new(WORLD_MODEL_PREVIEW);
     let part = world.ecs.spawn(Visibility(false)).id();
     let skin = world.ecs.spawn(Visibility(true)).id();
     world.source_id_to_entity.insert(PREVIEW_SUBJECT, part);
     world.source_id_to_entity.insert(PREVIEW_SUBJECT + 1, skin);
-    world.ecs.insert_resource(RigPreview {
+    RigPreview {
         skeleton: serde_json::from_value(source["skeleton"].clone()).unwrap(),
         rig,
         parts: vec![0, 1],
         ..Default::default()
-    });
+    }
+    .install(&mut world.ecs, &app.assets, &mut app.lifecycle);
     app.worlds.insert(WORLD_MODEL_PREVIEW, world);
+    app.set_active_world(WORLD_MODEL_PREVIEW).unwrap();
+    (project, source, app)
+}
+
+#[test]
+fn preview_seeks_from_start_updates_skin_and_rigid_parts_and_leaves_play_alone() {
+    let (project, source, mut app) = preview_fixture();
+    let entities = &app.worlds[&WORLD_MODEL_PREVIEW].source_id_to_entity;
+    let part = entities[&PREVIEW_SUBJECT];
+    let skin = entities[&(PREVIEW_SUBJECT + 1)];
     let inspect = json!({"op":"inspect"});
     assert_eq!(
         call(&project, &mut app, inspect.clone()).unwrap(),
@@ -250,6 +262,20 @@ fn preview_seeks_from_start_updates_skin_and_rigid_parts_and_leaves_play_alone()
         "run"
     );
     assert_eq!(call(&project, &mut app, inspect).unwrap(), diagnostics);
+    let request = json!({
+        "op": "inspect", "entity": other.to_bits().to_string(),
+        "budget": { "max_visual_solves": 0, "hidden_stride": 3 }
+    });
+    let focused = call(&project, &mut app, request).unwrap();
+    assert_eq!(focused[0]["budget"]["max_visual_solves"], 0);
+    assert_eq!(focused[0]["budget"]["hidden_stride"], 3);
+    let restore = json!({
+        "op": "inspect",
+        "budget": { "max_visual_solves": null, "hidden_stride": 0 }
+    });
+    let restored = call(&project, &mut app, restore).unwrap();
+    assert!(restored[0]["budget"]["max_visual_solves"].is_null());
+    assert_eq!(restored[0]["budget"]["hidden_stride"], 1);
     assert_eq!(
         *app.worlds[&WORLD_PLAY]
             .ecs
@@ -258,4 +284,212 @@ fn preview_seeks_from_start_updates_skin_and_rigid_parts_and_leaves_play_alone()
         WorldTransform::default()
     );
     assert_eq!(app.active_world, Some(WORLD_MODEL_PREVIEW));
+}
+
+fn expire_idle(app: &mut Application) -> Vec<(AssetUid, ResourceKind)> {
+    let frame = app.lifecycle.current_frame() + app.lifecycle.budget.grace_ttl_frames + 1;
+    app.set_frame_number(frame);
+    let expired = app.lifecycle.pump_evictions(frame);
+    for &(uid, kind) in &expired {
+        app.assets.evict_uid(kind, uid);
+    }
+    expired
+}
+
+#[test]
+fn scrubbing_keeps_only_active_dependencies_across_grace_and_releases_on_world_replacement() {
+    let (mut project, mut source, mut app) = preview_fixture();
+    let kind = ResourceKind::AnimationClip;
+    let first: AssetUid = serde_json::from_value(source["clips"][0]["asset"].clone()).unwrap();
+    let (_, clip) = app.assets.get_animation_by_uid(first).unwrap();
+    let mut ids = vec![first];
+    for index in 1..31 {
+        let name = format!("run_{index}");
+        let uid = AssetUid::deterministic("preview", &name);
+        let mut record = project.registry.get(first).unwrap().clone();
+        record.uid = uid;
+        record.source_file = format!("assets/{name}.anim.toml");
+        record.package_path = source_to_package_path(&record.source_file, ".anim.toml").unwrap();
+        record.sub_name = None;
+        record.sub_index = None;
+        project.registry.insert(record).unwrap();
+        app.install_streamed_asset(uid, CookedAsset::AnimationClip((*clip).clone()));
+        source["clips"].as_array_mut().unwrap().push(json!({
+            "name":name, "asset":uid, "end":1.
+        }));
+        ids.push(uid);
+    }
+    // A second range on the same source must not create another owner.
+    source["clips"].as_array_mut().unwrap().push(json!({
+        "name":"intro", "asset":first, "end":0.5
+    }));
+    let seek = |app: &mut Application, source: &Json, time: f32| {
+        call(
+            &project,
+            app,
+            json!({"op":"preview", "source":source, "time":time}),
+        )
+        .unwrap()
+    };
+    seek(&mut app, &source, 0.);
+    let program = |app: &Application| {
+        app.worlds[&WORLD_MODEL_PREVIEW]
+            .ecs
+            .resource::<RigPreview>()
+            .program
+            .clone()
+            .unwrap()
+    };
+    let initial = program(&app);
+    for time in [0.75, 0.125, 0.5] {
+        assert!(expire_idle(&mut app).is_empty());
+        assert!(app.reclaim_unused_now().is_empty());
+        assert_eq!(seek(&mut app, &source, time)["graph"]["state"], "walk");
+        assert!(Arc::ptr_eq(&initial, &program(&app)));
+        assert_eq!(app.lifecycle.stats().active_leases, ids.len() + 1);
+        for &uid in &ids {
+            let entry = app.lifecycle.entry(uid, kind).unwrap();
+            assert_eq!(
+                (entry.ref_count, entry.gpu_refs, entry.pin_count),
+                (1, 0, 0)
+            );
+        }
+    }
+    source["uid"] = json!(AssetUid::deterministic("preview", "next"));
+    source["clips"].as_array_mut().unwrap().truncate(2);
+    seek(&mut app, &source, 0.25);
+    assert!(!Arc::ptr_eq(&initial, &program(&app)));
+    assert_eq!(app.lifecycle.stats().active_leases, 3);
+    assert_eq!(app.reclaim_unused_now().len(), 29);
+    assert!(expire_idle(&mut app).is_empty());
+    seek(&mut app, &source, 0.5);
+    // Replacing a world bypasses the tab-close command.
+    app.load_world_in_slot(WORLD_MODEL_PREVIEW, &Default::default(), 640, 480)
+        .unwrap();
+    assert_eq!(app.lifecycle.stats().active_leases, 0);
+    assert_eq!(expire_idle(&mut app).len(), 3);
+    assert!(
+        ids.into_iter()
+            .all(|uid| !app.assets.is_resident(kind, uid))
+    );
+}
+
+#[test]
+fn same_uid_reload_and_explicit_unload_do_not_sample_an_old_binding() {
+    let (mut project, source, mut app) = preview_fixture();
+    let uid = serde_json::from_value(source["clips"][0]["asset"].clone()).unwrap();
+    let kind = ResourceKind::AnimationClip;
+    let request = json!({"op":"preview","source":source,"time":0.5});
+    let seek = |project: &DirectoryProject, app: &mut Application| {
+        call(project, app, request.clone()).map(|snapshot| snapshot["sockets"]["hand"][12].clone())
+    };
+    assert_eq!(seek(&project, &mut app).unwrap(), 2.);
+    let (_, clip) = app.assets.get_animation_by_uid(uid).unwrap();
+    let mut replacement = (*clip).clone();
+    replacement.tracks[0].values[1][0] = 8.;
+    app.install_streamed_asset(uid, CookedAsset::AnimationClip(replacement));
+    assert_eq!(seek(&project, &mut app).unwrap(), 4.);
+    app.dispatch(AssetCommand::Remove(uid, kind));
+    assert!(
+        seek(&project, &mut app)
+            .unwrap_err()
+            .0
+            .contains("waiting for clip")
+    );
+    assert!(seek(&project, &mut app).is_err());
+    assert_eq!(
+        app.drain_lifecycle_actions()
+            .iter()
+            .filter(|a| matches!(a, LifecycleAction::RequestLoad { uid: id, .. } if *id == uid))
+            .count(),
+        1
+    );
+    app.install_streamed_asset(uid, CookedAsset::AnimationClip((*clip).clone()));
+    assert_eq!(seek(&project, &mut app).unwrap(), 2.);
+    let mesh_uid: AssetUid = serde_json::from_value(source["skeleton"].clone()).unwrap();
+    let (_, original) = app.assets.get_mesh_by_uid(mesh_uid).unwrap();
+    let mut changed = (*original).clone();
+    changed.binding.as_mut().unwrap().rig.nodes[0].name = "new root".into();
+    app.install_streamed_asset(mesh_uid, CookedAsset::Mesh(changed));
+    assert!(
+        seek(&project, &mut app)
+            .unwrap_err()
+            .0
+            .contains("waiting for skeleton")
+    );
+    app.install_streamed_asset(mesh_uid, CookedAsset::Mesh((*original).clone()));
+    assert_eq!(seek(&project, &mut app).unwrap(), 2.);
+    assert_eq!(app.lifecycle.stats().active_leases, 2);
+    project.registry.records.remove(&uid);
+    assert!(seek(&project, &mut app).is_err());
+}
+
+#[test]
+fn model_selection_cancels_an_abandoned_read_and_reset_respects_other_owners() {
+    let (project, source, mut app) = preview_fixture();
+    let uid = serde_json::from_value(source["clips"][0]["asset"].clone()).unwrap();
+    let skeleton: AssetUid = serde_json::from_value(source["skeleton"].clone()).unwrap();
+    let kind = ResourceKind::AnimationClip;
+    let other = app.lifecycle.acquire_cpu_lease(uid, kind, 0, false);
+    let select = |app: &mut Application, selected| {
+        let world = app.worlds.get_mut(&WORLD_MODEL_PREVIEW).unwrap();
+        world
+            .ecs
+            .try_resource_scope::<RigPreview, _>(|ecs, mut rig| {
+                rig.bind_clip(ecs, &app.assets, &mut app.lifecycle, selected)
+                    .map(|clip| clip.map(|(version, _)| version))
+            })
+            .unwrap()
+    };
+    call(
+        &project,
+        &mut app,
+        json!({"op":"preview","source":source,"time":0.25}),
+    )
+    .unwrap();
+    let version = select(&mut app, Some(uid)).unwrap().unwrap();
+    assert_eq!(app.lifecycle.entry(uid, kind).unwrap().ref_count, 2);
+    assert!(expire_idle(&mut app).is_empty());
+    let pending = AssetUid::deterministic("preview", "pending");
+    assert!(select(&mut app, Some(pending)).is_err());
+    assert_eq!(app.lifecycle.entry(uid, kind).unwrap().ref_count, 1);
+    assert_eq!(select(&mut app, Some(uid)).unwrap(), Some(version));
+    assert!(app.drain_lifecycle_actions().iter().any(|action| {
+        matches!(action, LifecycleAction::CancelLoad {uid, ..} if *uid == pending)
+    }));
+    let (_, clip) = app.assets.get_animation_by_uid(uid).unwrap();
+    app.install_streamed_asset(uid, CookedAsset::AnimationClip((*clip).clone()));
+    assert!(select(&mut app, Some(uid)).unwrap().unwrap() > version);
+    let world = app.worlds.get_mut(&WORLD_MODEL_PREVIEW).unwrap();
+    RigPreview::reset(&mut world.ecs, &mut app.lifecycle);
+    assert!(world.ecs.get_resource::<RigPreview>().is_none());
+    assert_eq!(app.lifecycle.stats().active_leases, 1);
+    assert_eq!(expire_idle(&mut app), [(skeleton, ResourceKind::Mesh)]);
+    assert!(app.assets.is_resident(kind, uid));
+    app.lifecycle.release_lease(other);
+    assert_eq!(expire_idle(&mut app), [(uid, kind)]);
+}
+
+#[test]
+fn preview_jumps_before_seeking_and_does_not_inherit_a_previous_jump() {
+    let (project, mut source, mut app) = preview_fixture();
+    source["actions"][0]["sections"] = json!([{"name":"middle","time":0.5}]);
+    source["actions"][0]["segments"] = json!([{"name":"finish","clip":"move"}]);
+    let mut request = json!({"op":"preview","source":source,"time":0.125,"action":"wave"});
+    request["section"] = json!("middle");
+    let jumped = call(&project, &mut app, request.clone()).unwrap();
+    assert_eq!(jumped["actions"]["active"][0]["source_time"], 0.625);
+    request["section"] = json!("finish");
+    let jumped = call(&project, &mut app, request.clone()).unwrap();
+    let action = &jumped["actions"]["active"][0];
+    assert_eq!(action["segment"], "finish");
+    assert_eq!(action["segment_time"], 0.125);
+    request["section"] = json!("unknown");
+    assert!(call(&project, &mut app, request.clone()).is_err());
+    request.as_object_mut().unwrap().remove("section");
+    let original = call(&project, &mut app, request.clone()).unwrap();
+    assert_eq!(original["actions"]["active"][0]["source_time"], 0.125);
+    request.as_object_mut().unwrap().remove("action");
+    request["section"] = json!("middle");
+    assert!(call(&project, &mut app, request).is_err());
 }

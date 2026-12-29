@@ -3,7 +3,9 @@
 use crate::DirectoryProject;
 use falx_build::registry::{AssetRegistry, source_to_package_path};
 use falx_runtime::{
-    animation::{AnimationClock, GraphSource, Player, Program, Value, inspect_world},
+    animation::{
+        AnimationBudget, AnimationClock, GraphSource, Player, Program, Value, inspect_actor,
+    },
     application::{Application, WorldCommand},
     ecs::{EcsWorld, EcsWorldExt, Entity, Resource},
     fileloader::uid::{AssetUid, ResourceKind, builtin_uids},
@@ -23,6 +25,8 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
 };
+
+mod dependencies;
 
 pub(crate) const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
 pub(crate) const PREVIEW_SUBJECT: u32 = 5;
@@ -75,6 +79,11 @@ pub fn prepare(
     let path = source_path(registry, source.uid)?;
     ensure(!source.skeleton.is_nil(), "动画图必须指定骨架网格")?;
     let program = Program::compile(source)?;
+    validate_dependencies(registry, &program, partial)?;
+    Ok((path, program))
+}
+
+fn validate_dependencies(registry: &AssetRegistry, program: &Program, partial: bool) -> Result<()> {
     for (id, kind) in program.assets() {
         // A browser catalog only contains the current query. The project
         // service validates every dependency against the authoritative index.
@@ -85,7 +94,7 @@ pub fn prepare(
             return Err(Error(format!("动画图引用的 {kind:?} 无效 · {id}")));
         }
     }
-    Ok((path, program))
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -106,8 +115,12 @@ enum Request {
         #[serde(default)]
         parameters: BTreeMap<String, Value>,
         action: Option<String>,
+        section: Option<String>,
     },
-    Inspect,
+    Inspect {
+        entity: Option<String>,
+        budget: Option<BudgetSettings>,
+    },
 }
 
 pub fn execute(project: &DirectoryProject, app: &mut Application, input: &[u8]) -> Result<Json> {
@@ -150,27 +163,61 @@ pub fn execute(project: &DirectoryProject, app: &mut Application, input: &[u8]) 
             time,
             parameters,
             action,
+            section,
         } => {
-            let (_, program) = prepare_graph(source)?;
+            // The document can have unsaved edits under the same UID. Only
+            // reuse its immutable plan, and still check the current catalog.
+            let cached = app
+                .worlds
+                .get(&WORLD_MODEL_PREVIEW)
+                .and_then(|world| world.ecs.get_resource::<RigPreview>())
+                .and_then(|preview| preview.program.as_ref())
+                .filter(|program| program.source == source);
+            let program = if let Some(program) = cached {
+                source_path(registry, source.uid)?;
+                validate_dependencies(registry, program, project.is_partial())?;
+                Arc::clone(program)
+            } else {
+                Arc::new(prepare_graph(source)?.1)
+            };
             app.dispatch(PreviewGraph {
-                program: Arc::new(program),
+                program,
                 time,
                 parameters,
                 action,
+                section,
             })
         }
-        Request::Inspect => Ok(app.dispatch(InspectPlay)),
+        Request::Inspect { entity, budget } => Ok(app.dispatch(InspectPlay { entity, budget })),
     }
 }
 
-struct InspectPlay;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetSettings {
+    max_visual_solves: Option<u32>,
+    hidden_stride: u32,
+}
+
+struct InspectPlay {
+    entity: Option<String>,
+    budget: Option<BudgetSettings>,
+}
 
 impl WorldCommand for InspectPlay {
     type Reply = Json;
     fn apply(self, app: &mut Application) -> Json {
-        app.worlds
-            .get_mut(&WORLD_PLAY)
-            .map_or_else(|| json!([]), |world| inspect_world(&mut world.ecs))
+        let Some(world) = app.worlds.get_mut(&WORLD_PLAY) else {
+            return json!([]);
+        };
+        if let Some(settings) = self.budget {
+            world.ecs.init_resource::<AnimationBudget>();
+            world.ecs.resource_mut::<AnimationBudget>().configure(
+                settings.max_visual_solves.map(|n| n as usize),
+                settings.hidden_stride,
+            );
+        }
+        inspect_actor(&mut world.ecs, self.entity.as_deref())
     }
 }
 
@@ -179,6 +226,7 @@ struct PreviewGraph {
     time: f32,
     parameters: BTreeMap<String, Value>,
     action: Option<String>,
+    section: Option<String>,
 }
 
 impl WorldCommand for PreviewGraph {
@@ -190,18 +238,46 @@ impl WorldCommand for PreviewGraph {
             "预览窗口已关闭",
         )?;
         ensure(self.time.is_finite() && self.time >= 0., "无效的预览时间")?;
+        ensure(
+            self.section.is_none() || self.action.is_some(),
+            "跳段必须指定动作",
+        )?;
         let world = app
             .worlds
             .get_mut(&WORLD_MODEL_PREVIEW)
             .ok_or_else(|| Error("无预览世界".into()))?;
+        world
+            .ecs
+            .try_resource_scope::<RigPreview, _>(|ecs, mut preview| {
+                let mut player =
+                    preview.bind_graph(ecs, &app.assets, &mut app.lifecycle, &self.program)?;
+                self.seek(&mut player)?;
+                preview.present(
+                    ecs,
+                    &world.source_id_to_entity,
+                    &[],
+                    Vec3::ZERO,
+                    player.globals(),
+                    |index| player.palette(index),
+                )?;
+                Ok(player.snapshot())
+            })
+            .ok_or_else(|| Error("请先打开模型骨架预览".into()))?
+    }
+}
+
+impl PreviewGraph {
+    fn seek(self, player: &mut Player) -> Result<()> {
         // The input is an absolute seek. A new instance ensures that backward
         // seeks and parameter edits cannot inherit triggers or send game events.
-        let mut player = Player::from_store(self.program, &app.assets)?;
         for (name, value) in self.parameters {
             player.set(&name, value)?;
         }
         if let Some(name) = self.action {
-            player.play(&name)?;
+            let token = player.play(&name)?;
+            if let Some(section) = self.section {
+                player.jump(token, &section)?;
+            }
         }
         // An exit-phase gate may open between the origin and the cursor.
         // Replay the same fixed ticks as Play, plus a fractional final tick.
@@ -217,26 +293,7 @@ impl WorldCommand for PreviewGraph {
                 player.advance(steps.fract() * AnimationClock::STEP)?;
             }
         }
-        player.solve()?;
-        world
-            .ecs
-            .try_resource_scope::<RigPreview, _>(|ecs, preview| {
-                ensure(
-                    preview.skeleton == player.program().source.skeleton
-                        && preview.rig == player.skeleton().rig,
-                    "请打开与动画图匹配的模型骨架",
-                )?;
-                preview.present(
-                    ecs,
-                    &world.source_id_to_entity,
-                    &[],
-                    Vec3::ZERO,
-                    player.globals(),
-                    |index| player.palette(index),
-                )
-            })
-            .ok_or_else(|| Error("请先打开模型骨架预览".into()))??;
-        Ok(player.snapshot())
+        player.solve()
     }
 }
 
@@ -249,7 +306,11 @@ pub struct RigPreview {
     pub parts: Vec<usize>,
     pub root: Option<usize>,
     pub follow: Vec3,
-    pub clip: Option<AssetUid>,
+    pub clip: Option<(AssetUid, u64)>,
+    pub(crate) requested_clip: Option<AssetUid>,
+    pub(crate) program: Option<Arc<Program>>,
+    pub(crate) lease_owner: Option<Entity>,
+    pub(crate) rig_version: Option<u64>,
     pub origin: Vec3,
     pub path: Vec<Vec3>,
     pub scale: f32,

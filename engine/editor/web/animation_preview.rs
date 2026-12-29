@@ -17,13 +17,32 @@ impl WorldCommand for ResetRigPreview {
 
     fn apply(self, app: &mut Application) {
         if let Some(world) = app.worlds.get_mut(&WORLD_MODEL_PREVIEW) {
-            world.ecs.remove_resource::<Preview>();
+            Preview::reset(&mut world.ecs, &mut app.lifecycle);
         }
     }
 }
 
 pub(super) fn reset() {
     runtime::with(|s| s.app.dispatch(ResetRigPreview));
+}
+
+pub(crate) fn removed(uid: AssetUid) {
+    runtime::with(|s| {
+        let preview = s
+            .app
+            .worlds
+            .get(&WORLD_MODEL_PREVIEW)
+            .and_then(|world| world.ecs.get_resource::<Preview>());
+        if preview.is_some_and(|p| {
+            p.skeleton == uid
+                || p.requested_clip == Some(uid)
+                || p.program.as_ref().is_some_and(|program| {
+                    program.source.uid == uid || program.assets().any(|(id, _)| id == uid)
+                })
+        }) {
+            s.app.dispatch(ResetRigPreview);
+        }
+    });
 }
 
 fn send(data: Result<serde_json::Value>) -> i32 {
@@ -204,11 +223,8 @@ impl WorldCommand for PrepareRigPreview {
                 rig,
                 parts,
                 root,
-                follow: Vec3::ZERO,
-                clip: None,
-                origin: Vec3::ZERO,
-                path: vec![],
                 scale: radius,
+                ..Default::default()
             },
         })
     }
@@ -244,11 +260,11 @@ impl WorldCommand for InstallRigPreview {
         camera.far = (distance * 20.).max(320.);
         app.set_camera(camera)?;
         app.camera_cut();
-        app.worlds
+        let world = app
+            .worlds
             .get_mut(&WORLD_MODEL_PREVIEW)
-            .unwrap()
-            .ecs
-            .insert_resource(preview);
+            .ok_or_else(|| Error("无预览世界".into()))?;
+        preview.install(&mut world.ecs, &app.assets, &mut app.lifecycle);
         Ok(())
     }
 }
@@ -290,29 +306,24 @@ impl WorldCommand for SampleRigPreview {
             app.active_world == Some(WORLD_MODEL_PREVIEW),
             "预览窗口已关闭",
         )?;
-        let assets = &app.assets;
-        let clip = self
-            .req
-            .clip
-            .map(|uid| {
-                assets
-                    .get_animation(assets.animation_handle(uid))
-                    .map(|(_, c)| c)
-                    .ok_or_else(|| Error("片段尚未加载".into()))
-            })
-            .transpose()?;
         let before = app.camera_pose().ok_or_else(|| Error("无相机".into()))?;
         let mut camera = before;
-        let world = app.worlds.get_mut(&WORLD_MODEL_PREVIEW).unwrap();
+        let world = app
+            .worlds
+            .get_mut(&WORLD_MODEL_PREVIEW)
+            .ok_or_else(|| Error("无预览世界".into()))?;
         let entities = &world.source_id_to_entity;
         let result = world
             .ecs
             .try_resource_scope::<Preview, _>(|ecs, mut preview| {
+                let clip =
+                    preview.bind_clip(ecs, &app.assets, &mut app.lifecycle, self.req.clip)?;
                 preview.update(
                     ecs,
                     entities,
                     self.req,
-                    clip.as_deref(),
+                    clip.as_ref()
+                        .map(|(version, data)| (*version, data.as_ref())),
                     &mut camera,
                     self.aspect,
                 )
@@ -353,13 +364,16 @@ impl Preview {
         ecs: &mut EcsWorld,
         entities: &std::collections::HashMap<u32, Entity>,
         req: Request,
-        clip: Option<&AnimationClipAsset>,
+        clip: Option<(u64, &AnimationClipAsset)>,
         camera: &mut CameraPose,
         aspect: f32,
     ) -> Result<serde_json::Value> {
-        let keys = if self.clip != req.clip {
+        let revision = req.clip.zip(clip.map(|(version, _)| version));
+        let clip = clip.map(|(_, data)| data);
+        let keys = if self.clip != revision {
+            self.clip = None;
             let keys = self.switch(clip)?;
-            self.clip = req.clip;
+            self.clip = revision;
             Some(keys)
         } else {
             None
@@ -427,7 +441,8 @@ impl Preview {
             trail.push(point(pose.global[root].w_axis.truncate()));
         }
         Ok(
-            json!({"joints":joints,"trs":trs,"grid":grid,"trail":trail,"keys":keys,"offset":(offset+shift).to_array()}),
+            json!({"joints":joints,"trs":trs,"grid":grid,"trail":trail,"keys":keys,
+                "duration":clip.map(|c| c.duration),"offset":(offset+shift).to_array()}),
         )
     }
 }
@@ -436,9 +451,87 @@ impl Preview {
 mod tests {
     use super::*;
     use falx_runtime::{
+        fileloader::cooked::{TrackProperty, TransformTrack},
         rig::{Binding, Node, Rig},
         scene::{Visibility, assets::fallback_cube_mesh},
     };
+
+    fn clip(end: f32) -> AnimationClipAsset {
+        AnimationClipAsset {
+            name: "walk".into(),
+            duration: end,
+            looping: false,
+            tracks: vec![TransformTrack {
+                target_node: "part".into(),
+                node_index: Some(0),
+                interpolation: Default::default(),
+                property: TrackProperty::Translation,
+                times: vec![0., end],
+                values: vec![[0.; 4], [4., 0., 0., 0.]],
+            }],
+        }
+    }
+
+    #[test]
+    fn preview_reopens_evicted_clip_and_follows_the_current_read_across_reimport() {
+        use crate::asset_stream::EditorStream;
+        use falx_build::registry::{AssetRecord, source_to_package_path};
+        for platform in ["pc", "web"] {
+            let mut stream = EditorStream::new(platform, 1);
+            let uid = AssetUid::deterministic("preview", platform);
+            let mut registry = AssetRegistry::default();
+            let path = format!("assets/{platform}.anim.toml");
+            registry
+                .insert(AssetRecord {
+                    uid,
+                    kind: ResourceKind::AnimationClip,
+                    package_path: source_to_package_path(&path, ".anim.toml").unwrap(),
+                    source_file: path,
+                    is_builtin: false,
+                    sub_name: None,
+                    sub_index: None,
+                    meta_file: None,
+                    source_hash: "walk".into(),
+                })
+                .unwrap();
+            let input = serde_json::to_vec(&json!({"partial":true, "registry":registry})).unwrap();
+            runtime::with(|s| {
+                s.input_len = input.len();
+                s.input = input;
+            });
+            assert_eq!(editor_sync_backend(), 0);
+            stream.preview(1, uid, platform.into(), false).unwrap();
+            let (ticket, key) = stream.take_reads().pop().unwrap();
+            stream.finish(key.clone(), ticket, Ok(clip(1.).encode().unwrap()));
+            assert_eq!(stream.take_replies(), [(1, None)]);
+            runtime::with(|s| {
+                assert!(
+                    s.app
+                        .reclaim_unused_now()
+                        .contains(&(uid, ResourceKind::AnimationClip))
+                );
+            });
+            // Request a new read before the next frame drains EvictAsset.
+            stream.preview(2, uid, platform.into(), false).unwrap();
+            assert!(stream.take_replies().is_empty());
+            stream.pump_play_scene();
+            let (old, _) = stream.take_reads().pop().unwrap();
+            runtime::output(b"[]".to_vec());
+            stream.sync(false, &[uid]).unwrap();
+            let (next, _) = stream.take_reads().pop().unwrap();
+            assert_ne!(old, next);
+            stream.finish(key.clone(), old, Ok(clip(1.).encode().unwrap()));
+            assert!(stream.take_replies().is_empty());
+            stream.finish(key, next, Ok(clip(2.).encode().unwrap()));
+            assert_eq!(stream.take_replies(), [(2, None)]);
+            runtime::with(|s| {
+                assert_eq!(
+                    s.app.assets.get_animation_by_uid(uid).unwrap().1.duration,
+                    2.
+                );
+            });
+        }
+    }
 
     #[test]
     fn graph_and_clip_refresh_replace_only_the_in_flight_revision() {
@@ -551,7 +644,35 @@ mod tests {
                 .unwrap()
                 .0
         );
+        let walk = AssetUid::deterministic("test", "walk");
+        let sample_clip = || {
+            let mut command = sample(vec![]);
+            command.req.clip = Some(walk);
+            command.req.time = 0.5;
+            command.req.motion = true;
+            command
+        };
+        app.install_streamed_asset(walk, CookedAsset::AnimationClip(clip(1.)));
+        let first = app.dispatch(sample_clip()).unwrap();
+        assert_eq!(first["keys"], json!([0., 1.]));
+        assert_eq!(first["trs"][0][0], 2.);
+        assert!(app.reclaim_unused_now().is_empty());
+        assert!(app.dispatch(sample_clip()).unwrap()["keys"].is_null());
+        app.install_streamed_asset(walk, CookedAsset::AnimationClip(clip(2.)));
+        let updated = app.dispatch(sample_clip()).unwrap();
+        assert_eq!(updated["keys"], json!([0., 2.]));
+        assert_eq!(updated["trs"][0][0], 1.);
+        app.dispatch(sample(vec![])).unwrap();
+        assert!(
+            app.reclaim_unused_now()
+                .contains(&(walk, ResourceKind::AnimationClip))
+        );
         app.dispatch(ResetRigPreview);
+        assert_eq!(app.lifecycle.stats().active_leases, 0);
+        assert!(
+            app.reclaim_unused_now()
+                .contains(&(uid, ResourceKind::Mesh))
+        );
         assert!(app.dispatch(sample(vec![])).is_err());
     }
 }

@@ -14,6 +14,7 @@ export type PoseFrame = {
   grid: [Point, Point][];
   trail: Point[];
   keys: number[] | null;
+  duration?: number | null;
   offset: number[];
 };
 export type SampleRequest = {
@@ -88,12 +89,14 @@ const get = useMotion.getState;
 export const change = useMotion.setState;
 let generation = 0;
 let request = 0;
+let recoveryAttempted = false;
 let bridge: EngineBridge | null = null;
 let meshIds = new Map<string, number>();
 
 export function resetMotion(owner = "") {
   generation++;
   request++;
+  recoveryAttempted = false;
   bridge = null;
   meshIds.clear();
   change({ ...initial(), owner });
@@ -115,13 +118,15 @@ function fail(e: unknown) {
     error: [label, (e as Error).message || String(e)].filter(Boolean).join(" · "),
   });
 }
-export async function attachMotion(engine: EngineBridge, model: ModelInspection) {
+export async function attachMotion(engine: EngineBridge, model: ModelInspection, resume = false) {
   if (!engine.openRig || !engine.loadPreviewAsset || model.uid !== get().owner) return;
+  const token = ++generation;
+  request++;
+  if (!resume) recoveryAttempted = false;
   if (model.binding_error) {
     fail(new Error("静态预览 · " + model.binding_error));
     return;
   }
-  const token = ++generation;
   bridge = engine;
   const meshes = model.sub_assets
     .filter((s) => s.kind === "Mesh")
@@ -141,13 +146,14 @@ export async function attachMotion(engine: EngineBridge, model: ModelInspection)
         keyframes: meta?.keyframes ?? 0,
       };
     });
-  change({ clips, list: clips, ready: false, pending: true });
+  change({ clips, list: clips, ready: false, pending: true, error: "" });
   try {
     await Promise.all(meshes.map(([, uid]) => engine.loadPreviewAsset!(uid)));
     if (token !== generation) return;
     const info = engine.openRig(meshes);
     change({ info, ready: true, pending: false, selected: info.root ?? info.joints[0]?.id ?? null });
-    if (get().clip) choose(get().clip, get().playing);
+    const state = get();
+    if (state.clip) loadClip(state.clip, state.playing, resume ? state.time : 0);
   } catch (e) {
     if (token === generation) fail(e);
   }
@@ -167,9 +173,13 @@ export function prefetch() {
     });
 }
 export function choose(uid: string, play = true) {
+  recoveryAttempted = false;
+  loadClip(uid, play, 0);
+}
+function loadClip(uid: string, play: boolean, time: number) {
   const id = ++request;
   const keys = uid === get().clip ? get().keys : [];
-  change({ clip: uid, playing: !!uid && play, time: 0, error: "", keys, loaded: "", pending: !!uid });
+  change({ clip: uid, playing: !!uid && play, time, error: "", keys, loaded: "", pending: !!uid });
   if (!uid || !get().ready || !bridge?.loadPreviewAsset) return;
   void bridge
     .loadPreviewAsset(uid)
@@ -181,6 +191,34 @@ export function choose(uid: string, play = true) {
     .catch((e) => {
       if (id === request) fail(e);
     });
+}
+
+// A forced unload or skeleton reimport can race a sample. Keep the last
+// frame visible and allow one recovery until a new pose has been presented.
+async function recoverSample(engine: EngineBridge, s: State, error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  const clipMissing = s.loaded && message.includes("片段尚未加载");
+  const reopen = /模型尚未加载|模型骨架已更新|无预览模型/.test(message);
+  if (recoveryAttempted || (!clipMissing && !reopen) || !engine.loadPreviewAsset) {
+    fail(error);
+    return;
+  }
+  recoveryAttempted = true;
+  const id = ++request;
+  change({ pending: true });
+  try {
+    if (clipMissing) {
+      await engine.loadPreviewAsset(s.loaded);
+      if (id === request) change({ pending: false });
+    } else {
+      const model = await engine.inspectModel(s.owner);
+      if (id !== request) return;
+      if (model.uid !== s.owner) throw new Error("模型已切换");
+      await attachMotion(engine, model, true);
+    }
+  } catch (e) {
+    if (id === request) fail(e);
+  }
 }
 export function search(query: string) {
   const s = get();
@@ -241,8 +279,14 @@ export function tickMotion(dt: number) {
       bones: s.display !== "mesh",
       selected: s.selected,
     });
+    recoveryAttempted = false;
+    if (clip && frame.duration != null && frame.duration !== clip.duration) {
+      const updated = { ...clip, duration: frame.duration };
+      const refresh = (item: Clip) => item.uid === clip.uid ? updated : item;
+      change({ clips: s.clips.map(refresh), list: s.list.map(refresh) });
+    }
     change({ time, frame, keys: frame.keys ?? s.keys });
   } catch (e) {
-    fail(e);
+    void recoverSample(bridge, s, e);
   }
 }

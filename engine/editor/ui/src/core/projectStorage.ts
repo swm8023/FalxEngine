@@ -45,10 +45,14 @@ export interface RuntimeHandle {
 
 export type BootstrapResponse = ProjectInfo & DocumentSlice;
 
+type RegistryDelta = { records: Record<string, { kind: string }> };
+
 interface Mutation {
   project_id: string;
   revision: string;
   versions: Record<string, string>;
+  registry?: RegistryDelta;
+  invalidated_uids?: string[];
   removed_uids?: string[];
   removed_files?: string[];
 }
@@ -57,7 +61,7 @@ interface SaveFilesResponse extends Mutation {
   file_hashes?: Record<string, string>;
   ok: boolean;
   invalidated_uids: string[];
-  registry: unknown;
+  registry: RegistryDelta;
 }
 
 interface ImportAssetResponse extends Mutation {
@@ -65,14 +69,14 @@ interface ImportAssetResponse extends Mutation {
   record: { meta_file?: string | null };
   meta_hash?: string;
   meta_text?: string | null;
-  registry: unknown;
+  registry: RegistryDelta;
 }
 
 interface MoveAssetResponse extends Mutation {
   file_hashes?: Record<string, string>;
   uid: string;
   package_path: string;
-  registry: unknown;
+  registry: RegistryDelta;
   files: Record<string, string>;
 }
 
@@ -80,14 +84,13 @@ interface DeleteAssetResponse extends Mutation {
   file_hashes?: Record<string, string>;
   deleted: boolean;
   referencers: string[];
-  registry?: unknown;
   files?: Record<string, string>;
 }
 
 interface ExtractSubResponse extends Mutation {
   file_hashes?: Record<string, string>;
   uid: string;
-  registry: unknown;
+  registry: RegistryDelta;
   files: Record<string, string>;
 }
 
@@ -146,6 +149,23 @@ export class ProjectClient {
       delete this.versions[uid];
     }
     this.rememberVersions();
+  }
+  private syncMutation(data: Mutation, changes: Record<string, unknown>, uid?: string | null) {
+    // Mutation receipts contain only changed versions. A model reimport
+    // lists its geometry and individual clips here, even without an explicit
+    // invalidation list. Native reads the payload, Web reads sync().
+    const changed = new Set([...(uid ? [uid] : []), ...(data.invalidated_uids ?? []), ...(data.removed_uids ?? [])]);
+    for (const id of Object.keys(data.versions ?? {})) {
+      const kind = data.registry?.records?.[id]?.kind;
+      if (kind === "Mesh" || kind === "AnimationClip" || kind === "AnimationGraph") changed.add(id);
+    }
+    const invalidated = [...changed];
+    this.engine.input(JSON.stringify({
+      partial: true, registry: data.registry, removed_uids: data.removed_uids,
+      invalidated_uids: invalidated, ...changes,
+    }));
+    this.engine.call("editor_sync_backend");
+    this.engine.assetStream.sync?.(false, invalidated);
   }
   private acknowledge(saved: Pick<SaveFilesResponse, "file_hashes">, deleted: string[] = []) {
     if (!this.hashes) return;
@@ -227,10 +247,11 @@ export class ProjectClient {
     const doc = "files" in data ? data : undefined;
     const state = doc && this.engine.state();
     const dirty = new Set([...(state?.pendingWrites ?? []), ...(state?.pendingDeletes ?? [])]);
+    const invalidated = refresh ? [...new Set([...(data.invalidated_uids ?? []), ...(data.removed_uids ?? [])])] : [];
     this.engine.input(JSON.stringify({
       partial: true, query_only: !refresh, registry: data.registry,
       files: doc?.files, behavior_schemas: doc?.behavior_schemas,
-      removed_uids: data.removed_uids, invalidated_uids: data.invalidated_uids,
+      removed_uids: data.removed_uids, invalidated_uids: invalidated,
     }));
     this.engine.call("editor_sync_backend");
     Object.assign(this.versions, data.versions);
@@ -240,7 +261,7 @@ export class ProjectClient {
       const file_hashes = Object.fromEntries(Object.entries(doc.file_hashes).filter(([path]) => !dirty.has(path)));
       this.acknowledge({ file_hashes });
     }
-    if (refresh) this.engine.assetStream.sync?.(false, data.invalidated_uids ?? []);
+    if (refresh) this.engine.assetStream.sync?.(false, invalidated);
   }
 
   async catalog(folder: string, search = "", kind = "all"): Promise<Record<string, number>> {
@@ -311,18 +332,11 @@ export class ProjectClient {
     const saved = (await resp.json()) as SaveFilesResponse;
     this.recordChange(saved);
     this.acknowledge(saved, [...pendingDeletes, ...(saved.removed_files ?? [])]);
-    this.engine.input(
-      JSON.stringify({
-        partial: true, removed_uids: saved.removed_uids,
-        registry: saved.registry,
-        acknowledge_save: !saved.file_hashes,
-        committed_hashes: saved.file_hashes,
-        committed_deletes: pendingDeletes,
-        invalidated_uids: saved.invalidated_uids || [],
-      })
-    );
-    this.engine.call("editor_sync_backend");
-    this.engine.assetStream.sync?.(false, saved.invalidated_uids || []);
+    this.syncMutation(saved, {
+      acknowledge_save: !saved.file_hashes,
+      committed_hashes: saved.file_hashes,
+      committed_deletes: pendingDeletes,
+    });
   }
 
   async persistMetaAndHotSwap(uid: string | null, path: string, content: string, originalHash?: string): Promise<void> {
@@ -341,18 +355,7 @@ export class ProjectClient {
     const saved = (await resp.json()) as SaveFilesResponse;
     this.recordChange(saved);
     this.acknowledge(saved);
-    const invalidated = [...new Set([...(uid ? [uid] : []), ...(saved.invalidated_uids || [])])];
-    this.engine.input(
-      JSON.stringify({
-        partial: true, removed_uids: saved.removed_uids,
-        registry: saved.registry,
-        updated_files: { [path]: content },
-        acknowledge_files: [path],
-        invalidated_uids: invalidated,
-      })
-    );
-    this.engine.call("editor_sync_backend");
-    this.engine.assetStream.sync?.(false, invalidated);
+    this.syncMutation(saved, { updated_files: { [path]: content }, acknowledge_files: [path] }, uid);
     const kind = uid && this.engine.state().assets?.find(a => a.uid === uid)?.kind;
     if (uid && kind === "Mesh") {
       await this.readDocument(uid, true);
@@ -386,16 +389,7 @@ export class ProjectClient {
       ackFiles.push(data.record.meta_file);
       if (data.meta_hash) this.acknowledge({ file_hashes: { [data.record.meta_file]: data.meta_hash } });
     }
-    this.engine.input(
-      JSON.stringify({
-        partial: true, removed_uids: data.removed_uids,
-        registry: data.registry,
-        updated_files: updatedFiles,
-        acknowledge_files: ackFiles,
-      })
-    );
-    this.engine.call("editor_sync_backend");
-    this.engine.assetStream.sync?.(false, []);
+    this.syncMutation(data, { updated_files: updatedFiles, acknowledge_files: ackFiles });
     return data.uid;
   }
 
@@ -425,15 +419,7 @@ export class ProjectClient {
     const data = (await resp.json()) as MoveAssetResponse;
     this.recordChange(data);
     this.acknowledge(data, data.removed_files);
-    this.engine.input(
-      JSON.stringify({
-        partial: true, removed_uids: data.removed_uids,
-        registry: data.registry,
-        files: data.files,
-      })
-    );
-    this.engine.call("editor_sync_backend");
-    this.engine.assetStream.sync?.(false, []);
+    this.syncMutation(data, { files: data.files });
     return data.package_path;
   }
 
@@ -455,16 +441,7 @@ export class ProjectClient {
     if (data.deleted && data.registry) {
       this.recordChange(data);
       this.acknowledge(data, data.removed_files);
-      this.engine.input(
-        JSON.stringify({
-          invalidated_uids: [uid],
-          partial: true, removed_uids: data.removed_uids,
-          registry: data.registry,
-          files: data.files,
-        })
-      );
-      this.engine.call("editor_sync_backend");
-      this.engine.assetStream.sync?.(false, [uid]);
+      this.syncMutation(data, { files: data.files }, uid);
     }
     return data.referencers || [];
   }
@@ -510,15 +487,7 @@ export class ProjectClient {
     const data = (await resp.json()) as ExtractSubResponse;
     this.recordChange(data);
     this.acknowledge(data, data.removed_files);
-    this.engine.input(
-      JSON.stringify({
-        partial: true, removed_uids: data.removed_uids,
-        registry: data.registry,
-        files: data.files,
-      })
-    );
-    this.engine.call("editor_sync_backend");
-    this.engine.assetStream.sync?.(false, []);
+    this.syncMutation(data, { files: data.files });
     return data.uid;
   }
 
