@@ -7,11 +7,13 @@ import { join, resolve } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { start } from "./test-cli.mjs";
 import { createCharacterProject, graphPath, modelPath } from "./character-animation/project.mjs";
+import { drill } from "./character-animation/scenario.mjs";
+import { createCrowdProject } from "./character-animation/crowd.mjs";
 
 const scenePath = "assets/scenes/main.scene.toml";
 
-async function fixture(t) {
-  const project = await createCharacterProject();
+async function fixture(t, options) {
+  const project = await createCharacterProject(options);
   t.after(() => rm(project, { recursive: true, force: true, maxRetries: 5 }));
   const read = path => readFile(join(project, path), "utf8");
   return { project, read, scene: await read(scenePath), graph: JSON.parse(await read(graphPath)) };
@@ -43,6 +45,11 @@ test("character fixture adds two independently addressable skinned actors to a c
 test("character fixture has a weighted rig and usable keyed poses for all five clips", async t => {
   const { graph, read } = await fixture(t);
   const model = JSON.parse(await read(modelPath));
+  assert.deepEqual(graph.clips.map(c => c.name), ["Idle", "Walk", "Run", "Roll", "Fire"]);
+  checkRig(model, graph);
+});
+
+function checkRig(model, graph) {
   const skin = model.skins[model.nodes.find(node => node.mesh === 0).skin];
   const bytes = Buffer.from(model.buffers[0].uri.split(",")[1], "base64");
   assert.equal(bytes.length, model.buffers[0].byteLength);
@@ -80,11 +87,12 @@ test("character fixture has a weighted rig and usable keyed poses for all five c
   }
   assert.deepEqual(weighted, new Set(jointNames));
   for (const socket of graph.sockets) assert.ok(weighted.has(socket.bone));
-  assert.deepEqual(graph.clips.map(c => c.name), ["Idle", "Walk", "Run", "Roll", "Fire"]);
+  const tracks = new Map();
   for (const clip of graph.clips) {
     const animation = model.animations.find(a => a.name === clip.name);
     assert.ok(animation.channels.length > 0);
     const keys = new Map();
+    tracks.set(clip.name, keys);
     for (const { sampler, target } of animation.channels) {
       const { input, output } = animation.samplers[sampler];
       const times = data(input), values = data(output);
@@ -131,7 +139,8 @@ test("character fixture has a weighted rig and usable keyed poses for all five c
     }
     if (clip.name === "Roll") assert.ok(Math.abs(pitch("Hips", 0.5) - Math.PI) < 1e-6);
   }
-});
+  return tracks;
+}
 
 test("character fixture synchronizes footsteps, masks Fire and blocks it until Roll recovery", async t => {
   const { graph } = await fixture(t);
@@ -161,6 +170,110 @@ test("character fixture synchronizes footsteps, masks Fire and blocks it until R
   assert.deepEqual(roll.cancel, [[recovery, action.end]]);
   assert.ok(action.events[0].time < action.events[0].end && action.events[0].end < recovery);
   assert.deepEqual(action.motion.at(-1).translation, [0, 0, 2]);
+});
+
+test("courier scenario binds two independently controlled actors, the wall, muzzle lights and HUD", async t => {
+  const { scene, graph, read } = await fixture(t, { scenario: true });
+  const rows = scene.split("[[entities]]").slice(1);
+  const ids = rows.map(row => Number(row.match(/^id = (\d+)/m)[1]));
+  assert.equal(new Set(ids).size, rows.length);
+  assert.equal(Number(scene.match(/^next_id = (\d+)/m)[1]), Math.max(...ids) + 1);
+  assert.match(scene, /"Range wall"/);
+  const controller = rows.find(row => row.includes('"falx.behaviors"'));
+  const behavior = await read("gameplay/courier_drill.rs");
+  const meta = await read("gameplay/courier_drill.rs.meta");
+  const hud = await read("assets/ui/courier.ui.toml");
+  assert.ok(controller.includes(`behavior = ${meta.match(/^uid = (".+")/m)[1]}`));
+  assert.ok(controller.includes(`asset = ${hud.match(/^uid = (".+")/m)[1]}`));
+  const actors = rows.filter(row => row.includes('"falx.character_animator"'));
+  assert.equal(actors.length, 2);
+  for (const [i, key] of ["teal", "amber"].entries()) {
+    const id = actors[i].match(/^id = (\d+)/m)[1];
+    assert.ok(controller.includes(`${key} = { entity = ${id} }`));
+    assert.ok(actors[i].includes(`graph = "${graph.uid}"`));
+    assert.ok(actors[i].includes("root_motion = true"));
+    const socket = rows.find(row => row.includes(`parent = ${id} }`) && row.includes('socket = "Muzzle"'));
+    const socketId = socket.match(/^id = (\d+)/m)[1];
+    const lamp = rows.find(row => row.includes(`parent = ${socketId} }`));
+    assert.ok(controller.includes(`${key}_lamp = { entity = ${lamp.match(/^id = (\d+)/m)[1]} }`));
+    assert.ok(hud.includes(`value = "${key}"`));
+  }
+  assert.match(behavior, /impl GameplayHost for Behavior/);
+  assert.match(behavior, /impl CharacterController for Range/);
+  assert.match(behavior, /actor\.player\.play/);
+  assert.match(await read("README.md"), /--scenario/);
+});
+
+test("courier scenario exposes nested locomotion, a shared gait and an interruptible three-part reload", async t => {
+  const { graph, read } = await fixture(t, { scenario: true });
+  const model = JSON.parse(await read(modelPath));
+  const tracks = checkRig(model, graph);
+  assert.equal(graph.initial, "Grounded");
+  const group = name => graph.groups.find(g => g.name === name);
+  assert.ok(group("Grounded").members.includes("Travel"));
+  const travel = group("Travel");
+  assert.ok(travel.members.includes(travel.initial));
+  const gait = graph.poses.find(p => p.name === "Gait");
+  assert.equal(gait.pose.kind, "blend1d");
+  assert.equal(graph.states.filter(s => travel.members.includes(s.name) &&
+    s.pose.kind === "reference" && s.pose.name === gait.name).length, 2);
+  assert.ok(graph.transitions.some(edge => edge.from === "Travel" && edge.to === "Idle" && edge.interrupt));
+  const action = name => graph.actions.find(a => a.name === name);
+  const reload = action("Reload"), roll = action("Roll");
+  assert.equal(reload.slot, action("Fire").slot);
+  assert.ok(roll.blocks.includes(reload.slot) && roll.priority > reload.priority);
+  const names = [reload.clip, ...reload.segments.map(s => s.clip)];
+  assert.deepEqual(names, ["ReloadOpen", "ReloadInsert", "ReloadClose"]);
+  const clips = names.map(name => graph.clips.find(c => c.name === name));
+  assert.equal(new Set(clips.map(c => c.asset)).size, 3);
+  for (const [i, clip] of clips.entries()) {
+    assert.equal(clip.looping, false);
+    const keys = tracks.get(clip.name);
+    assert.ok(keys.has("LeftArm.rotation") && keys.has("RightArm.rotation"));
+    const next = tracks.get(names[(i + 1) % names.length]);
+    for (const [bone, { values }] of keys) {
+      assert.deepEqual(values.slice(-4), next.get(bone).values.slice(0, 4), clip.name + " " + bone);
+    }
+    assert.ok(clip.events.every(e => e.socket === "Magazine" && e.time < clip.end));
+  }
+  assert.ok(reload.segments.every(s => s.blend > 0));
+  assert.deepEqual(clips.flatMap(c => c.events.filter(e => e.name === "Reloaded").map(() => c.name)),
+    ["ReloadClose"]);
+});
+
+test("courier scenario schedules both sides of the Roll window and an uninterrupted second actor", async t => {
+  const { graph, read } = await fixture(t, { scenario: true });
+  const script = await read("gameplay/courier_drill.rs");
+  const clip = name => graph.clips.find(c => c.name === name);
+  const reload = graph.actions.find(a => a.name === "Reload");
+  const roll = graph.actions.find(a => a.name === "Roll");
+  const [open, insert, close] = [reload.clip, ...reload.segments.map(s => s.clip)].map(clip);
+  const [[recover, end]] = roll.cancel;
+  for (const track of [drill.teal, drill.amber]) {
+    assert.equal(track[0][0], 0);
+    for (const [i, [tick, x, z, action = ""]] of track.entries()) {
+      // AnimationClock caps a batch at eight fixed steps. No cue may be skipped.
+      assert.ok(tick + 8 <= (track[i + 1]?.[0] ?? drill.ticks));
+      assert.ok(script.includes(`Cue(${tick}, [${x}.0, ${z}.0], "${action}"),`));
+    }
+  }
+  const actions = track => track.filter(c => c[3]);
+  const [shot, start, dodge, early, late] = actions(drill.teal);
+  assert.deepEqual([shot, start, dodge, early, late].map(c => c[3]), ["Fire", "Reload", "Roll", "Fire", "Fire"]);
+  assert.ok(shot[2] < 0 && shot[0] + 60 * clip("Fire").events[0].time < start[0]);
+  // Each command may first be observed up to seven ticks after its authored time.
+  const inside = (from, to, min, max) => {
+    const ticks = to[0] - from[0];
+    assert.ok(ticks - 7 >= 60 * min && ticks + 7 < 60 * max, from[3] + " to " + to[3]);
+  };
+  inside(start, dodge, open.end, open.end + insert.end);
+  inside(dodge, early, 0, recover);
+  inside(dodge, late, recover, end);
+  assert.ok(drill.teal.some(([tick, x, z]) => tick > late[0] && x !== 0 && !z));
+  const [full, next] = actions(drill.amber);
+  assert.equal(full[3], "Reload");
+  assert.ok(full[0] < dodge[0] && dodge[0] < full[0] + 60 * (open.end + insert.end + close.end));
+  assert.ok(next[0] - full[0] - 7 > 60 * (open.end + insert.end + close.end));
 });
 
 // Use an existing Release CLI. The headless project service needs no UI bundle.
@@ -197,8 +310,25 @@ function packageEntries(bytes) {
   return entries;
 }
 
-test("Falx imports and packages the Cell → graph → geometry and clip dependencies", async t => {
-  const { project, graph, read } = await fixture(t);
+test("benchmark populations have precisely the specified number of independent actors", async t => {
+  await assert.rejects(() => createCrowdProject(0));
+  for (const n of [1, 10, 50, 100]) {
+    const project = await createCrowdProject(n);
+    t.after(() => rm(project, { recursive: true, force: true, maxRetries: 5 }));
+    const scene = await readFile(join(project, scenePath), "utf8");
+    const rows = scene.split("[[entities]]").slice(1);
+    const actors = rows.filter(row => row.includes('"falx.character_animator"'));
+    assert.equal(actors.length, n);
+    assert.equal(new Set(rows.map(row => row.match(/^id = (\d+)/m)[1])).size, rows.length);
+    assert.equal(new Set(actors.map(row => row.match(/translation = \[([^\]]+)\]/)[1])).size, n);
+  }
+});
+
+test("Falx imports and packages the Cell → graph → geometry and clip dependencies", t => packGraph(t, false));
+test("the multi-clip drill has the same compiled graph and dependencies on all four targets", t => packGraph(t, true));
+
+async function packGraph(t, scenario) {
+  const { project, graph, read } = await fixture(t, { scenario });
   const out = join(project, ".falx/paks");
   // pack runs the disk cooker on a cold cache, traversing the entry scene.
   runCli(project, "pack", "web", "--output", out);
@@ -222,7 +352,9 @@ test("Falx imports and packages the Cell → graph → geometry and clip depende
   assert.deepEqual(entry.deps.toSorted(), [graph.skeleton, ...graph.clips.map(c => c.asset)].map(hex).sort());
   const payload = decode(entry.payload);
   assert.equal(payload.toString("ascii", 0, 8), "FLXAGR01");
-  const { source } = JSON.parse(payload.toString("utf8", 8));
+  const { source, plan_version } = JSON.parse(payload.toString("utf8", 8));
+  assert.equal(plan_version, 2);
+  if (scenario) assert.equal(source.actions.find(a => a.name === "Reload").segments.length, 2);
   assert.equal(source.uid, graph.uid);
   assert.equal(source.skeleton, graph.skeleton);
   assert.deepEqual(source.clips.map(c => c.asset), graph.clips.map(c => c.asset));
@@ -240,12 +372,26 @@ test("Falx imports and packages the Cell → graph → geometry and clip depende
         platform + ": different animation data for " + id);
     }
   }
-});
+}
 
-test("editor project service assembles the two actors and serves one graph on Web and PC", async t => {
-  const { project, graph, scene } = await fixture(t);
+test("editor project service assembles the two actors and serves one graph on Web and PC", t =>
+  checkEditorProject(t, false));
+
+test("editor project service opens the playable range, nested graph and action segments on Web and PC", t =>
+  checkEditorProject(t, true));
+
+async function checkEditorProject(t, scenario) {
+  const { project, graph, scene, read } = await fixture(t, { scenario });
   // The read-only server cannot create a glTF import sidecar.
   runCli(project, "cook");
+  if (scenario) {
+    const { records } = JSON.parse(await read(".falx/registry.json"));
+    for (const [path, kind] of [["gameplay/courier_drill.rs", "Behavior"], ["assets/ui/courier.ui.toml", "UiLayout"]]) {
+      const record = Object.values(records).find(r => r.source_file === path);
+      assert.equal(record?.kind, kind);
+      assert.ok(scene.includes(record.uid));
+    }
+  }
   const web = join(project, ".falx/static");
   await mkdir(web, { recursive: true });
   const app = await start(cli, ["serve", "--directory", web, "--project", project,
@@ -280,6 +426,14 @@ test("editor project service assembles the two actors and serves one graph on We
       const cooked = await request(`/.falx/cache/${platform}/${graph.uid}.fcook`);
       const program = decode(Buffer.from(await cooked.arrayBuffer()));
       assert.equal(program.toString("ascii", 0, 8), "FLXAGR01");
+      if (scenario) {
+        const { source } = JSON.parse(program.toString("utf8", 8));
+        assert.deepEqual(source.groups, graph.groups);
+        assert.deepEqual(source.poses.map(p => p.name), ["Gait"]);
+        const reload = source.actions.find(a => a.name === "Reload");
+        assert.deepEqual(reload.segments.map(s => s.clip), ["ReloadInsert", "ReloadClose"]);
+        assert.deepEqual(source.clips.map(c => c.asset), graph.clips.map(c => c.asset));
+      }
       programs.push(program);
     }
     assert.deepEqual(programs[0], programs[1]);
@@ -290,4 +444,4 @@ test("editor project service assembles the two actors and serves one graph on We
       await exited;
     }
   }
-});
+}

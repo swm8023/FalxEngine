@@ -1,5 +1,5 @@
 // Bind the geometry and named clip subassets of the courier glTF.
-export function courierGraph(skeleton, clipUid) {
+export function courierGraph(skeleton, clipUid, { scenario = false } = {}) {
   const motion = (time, distance) => ({ time, translation: [0, 0, distance] });
   function gait(name, end, distance) {
     const markers = [{ name: "Left", time: end / 8 }, { name: "Right", time: 5 * end / 8 }];
@@ -14,7 +14,7 @@ export function courierGraph(skeleton, clipUid) {
   const transition = (from, to, op) => ({
     from, to, duration: 0.12, conditions: [{ parameter: "speed", op, value: { float: 0.05 } }],
   });
-  return {
+  const graph = {
     uid: "1b1db482-5dfe-47b9-90c6-142bed72ac33",
     skeleton,
     parameters: [{ name: "speed", default: { float: 1 } }],
@@ -58,4 +58,49 @@ export function courierGraph(skeleton, clipUid) {
       { name: "RightSole", bone: "RightFoot", translation: [0, -0.11, 0.05] },
     ],
   };
+  if (scenario) addDrill(graph, clipUid);
+  return graph;
+}
+
+function addDrill(graph, clipUid) {
+  graph.uid = "dbff7a9d-5f9f-400a-9f68-afba6154f1f4";
+  graph.parameters[0].default.float = 0;
+  graph.initial = "Grounded";
+  graph.groups = [
+    { name: "Grounded", initial: "Idle", members: ["Idle", "Travel"] },
+    { name: "Travel", initial: "Move", members: ["Move", "Sprint"] },
+  ];
+  const move = graph.states.find(state => state.name === "Move");
+  graph.poses = [{ name: "Gait", pose: move.pose }];
+  move.pose = { kind: "reference", name: "Gait" };
+  graph.states.push({ name: "Sprint", pose: { kind: "reference", name: "Gait" } });
+  graph.layout = {
+    Grounded: [36, 36], Idle: [36, 178], Travel: [295, 178],
+    Move: [295, 328], Sprint: [545, 328],
+  };
+  const speed = (op, value) => ({ parameter: "speed", op, value: { float: value } });
+  const edge = (from, to, ...conditions) => ({ from, to, duration: 0.12, interrupt: true, conditions });
+  graph.transitions = [
+    edge("Idle", "Travel", speed("gt", 0.05)),
+    edge("Travel", "Idle", speed("le", 0.05)),
+    edge("Move", "Sprint", speed("ge", 2.5)),
+    edge("Sprint", "Move", speed("lt", 2.5), speed("gt", 0.05)),
+  ];
+
+  const stage = (name, end, event, time) => ({
+    name, asset: clipUid(name), end, looping: false, events: [{ name: event, time, socket: "Magazine" }],
+  });
+  graph.sockets.push({ name: "Magazine", bone: "LeftHand", translation: [0, -0.04, 0] });
+  graph.clips.push(
+    stage("ReloadOpen", 0.5, "Release", 0.25),
+    stage("ReloadInsert", 0.625, "Seat", 0.5),
+    stage("ReloadClose", 0.375, "Reloaded", 0.125),
+  );
+  graph.actions.push({
+    name: "Reload", slot: "Upper", clip: "ReloadOpen", priority: 5, fade_in: 0.08, fade_out: 0.1,
+    segments: [
+      { name: "Insert", clip: "ReloadInsert", blend: 0.08, cancel: [] },
+      { name: "Close", clip: "ReloadClose", blend: 0.06, cancel: [[0.125, 0.375]] },
+    ],
+  });
 }

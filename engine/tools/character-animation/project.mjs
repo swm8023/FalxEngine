@@ -1,15 +1,17 @@
 // node engine/tools/character-animation/project.mjs prints a fresh project path for either editor.
 // Preview the locomotion graph with speed 0 (idle), 1 (walk) or 3 (run).
 // Fire animates the upper body. Roll releases its block on Fire at 0.75 s.
+// Add --scenario for the playable range. Its README.md lists controls and checks.
 import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { courier } from "./courier.mjs";
 import { courierGraph } from "./graph.mjs";
+import { installScenario, rangeBase } from "./scenario.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
-const scratch = join(root, "build/verification/animation-p1/T09");
+const scratch = join(root, "build/verification/animation-p15/T09");
 export const modelPath = "assets/animations/courier.gltf";
 export const graphPath = "assets/animations/locomotion.animgraph.json";
 
@@ -47,19 +49,19 @@ default_material = "${material}"
 `).join("")}`;
 }
 
-function addCharacters(scene, graph, accent) {
+function addCharacters(scene, graph, accent, scenario) {
   const next = /^next_id = (\d+)/m;
   const first = Number(scene.match(next)?.[1]);
   if (!Number.isSafeInteger(first)) throw new Error("small-scene has no next_id");
-  const actor = (id, name, x, override) => `
+  const actor = (id, name, x, z, override) => `
 [[entities]]
 id = ${id}
 [entities.components]
 "falx.name" = { value = "Courier ${name}" }
 "falx.hierarchy" = { order = ${id - 1} }
-"falx.transform" = { translation = [${x}, 0.0, 1.5] }
+"falx.transform" = { translation = [${x}, 0.0, ${z}] }
 "falx.mesh_renderer" = { mesh = "${graph.skeleton}"${override} }
-"falx.character_animator" = { graph = "${graph.uid}" }
+"falx.character_animator" = { graph = "${graph.uid}"${scenario ? ", root_motion = true, critical = true" : ""} }
 `;
   // SocketBinding owns the complete local transform. Scale the small-scene
   // emissive sphere on a child so its size survives each socket update.
@@ -80,12 +82,13 @@ id = ${id + 1}
 "falx.transform" = { scale = [0.075, 0.075, 0.075] }
 "falx.mesh_renderer" = { mesh = "0f49af50-face-53e6-9701-4e87a9a05912", material_overrides = [{ slot = "main", material = "de7e4123-8ab4-5f7a-90bb-d7352d6271fb" }] }
 `;
-  return scene.replace(next, "next_id = " + (first + 6)) + actor(first, "A", -1.35, "") +
-    actor(first + 1, "B", 1.35, `, material_overrides = [{ slot = "shell", material = "${accent}" }]`) +
+  const level = scene.replace(next, "next_id = " + (first + 6)) + actor(first, "A", -1.35, 1.5, "") +
+    actor(first + 1, "B", 1.35, scenario ? -1.5 : 1.5, `, material_overrides = [{ slot = "shell", material = "${accent}" }]`) +
     marker(first + 2, first) + marker(first + 4, first + 1);
+  return { level, actors: [first, first + 1], lamps: [first + 3, first + 5] };
 }
 
-export async function createCharacterProject() {
+export async function createCharacterProject({ scenario = false } = {}) {
   await mkdir(scratch, { recursive: true });
   const project = await mkdtemp(join(scratch, "project-"));
   try {
@@ -93,7 +96,7 @@ export async function createCharacterProject() {
       recursive: true,
       filter: path => basename(path) !== ".falx",
     });
-    const model = courier();
+    const model = courier({ scenario });
     await mkdir(join(project, "assets/animations"), { recursive: true });
     const source = JSON.stringify(model);
     await writeFile(join(project, modelPath), source);
@@ -107,11 +110,13 @@ export async function createCharacterProject() {
       const index = model.animations.findIndex(a => a.name === name);
       if (index < 0) throw new Error(`Missing animation ${name}`);
       return subasset("anim", index, name);
-    });
+    }, { scenario });
     await writeFile(join(project, "assets/meshes", mesh + ".mesh.toml"), meshDefinition(mesh, slots));
     await writeFile(join(project, graphPath), JSON.stringify(graph, null, 2) + "\n");
     const scene = join(project, "assets/scenes/main.scene.toml");
-    await writeFile(scene, addCharacters(await readFile(scene, "utf8"), graph, slots.signal));
+    const base = await readFile(scene, "utf8");
+    const cast = addCharacters(scenario ? rangeBase(base) : base, graph, slots.signal, scenario);
+    await writeFile(scene, scenario ? await installScenario(project, cast, slots) : cast.level);
     return project;
   } catch (error) {
     await rm(project, { recursive: true, force: true, maxRetries: 5 });
@@ -120,5 +125,5 @@ export async function createCharacterProject() {
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  console.log(await createCharacterProject());
+  console.log(await createCharacterProject({ scenario: process.argv.includes("--scenario") }));
 }

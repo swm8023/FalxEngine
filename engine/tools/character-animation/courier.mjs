@@ -1,6 +1,6 @@
 // Original, metre-scale mechanical courier. Bind axes are +Y up, +Z forward.
 // Each rigid panel has its own joint influence, including the barrel on the right hand.
-export function courier() {
+export function courier({ scenario = false } = {}) {
   const nodes = [], origins = [], joints = [], bones = new Map();
   const parts = { shell: [], trim: [], signal: [] };
   function bone(name, parent, translation) {
@@ -50,6 +50,10 @@ export function courier() {
   }
   panel("trim", "RightHand", [0, -0.21, 0.035], [0.105, 0.26, 0.11]);
   panel("signal", "RightHand", [0, -0.35, 0.035], [0.12, 0.04, 0.125]);
+  if (scenario) {
+    panel("trim", "RightHand", [0, -0.138, -0.053], [0.09, 0.108, 0.077]);
+    panel("signal", "RightHand", [0, -0.138, -0.097], [0.096, 0.116, 0.018]);
+  }
 
   // Tightly packed, four-byte aligned views. Positions and inverse binds share the same origins.
   const accessors = [], bufferViews = [], chunks = [];
@@ -115,6 +119,12 @@ export function courier() {
     return {
       pitch: (name, angles) => track(name, "rotation", "VEC4",
         angles.map(a => [Math.sin(a / 2), 0, 0, Math.cos(a / 2)])),
+      shoulder: (name, angles) => track(name, "rotation", "VEC4", angles.map(([pitch, cant]) => {
+        // Rotate the arm in towards the receiver, then raise it in front of the body.
+        const x = Math.sin(pitch / 2), w = Math.cos(pitch / 2);
+        const z = Math.sin(cant / 2), c = Math.cos(cant / 2);
+        return [x * c, -x * z, w * z, w * c];
+      })),
       hips: heights => track("Hips", "translation", "VEC3", heights.map(y => [0, y, 0])),
     };
   }
@@ -169,6 +179,31 @@ export function courier() {
   fire.pitch("RightArm", [0, -Math.PI / 2, -1.78, -1.57, 0]);
   fire.pitch("RightElbow", [0, 0, -0.15, 0, 0]);
   fire.pitch("Spine", [0, 0, -0.1, 0, 0]);
+
+  if (scenario) {
+    // Each stage starts at the previous stage's final pose, including the off hand.
+    const rest = [[0, 0], 0, [0, 0], 0, 0];
+    const ready = [[-0.8, 0.5], -0.9, [-0.32, -0.22], -0.46, 0.27];
+    const seat = [[-0.78, 0.58], -0.92, [-0.84, -0.53], -0.72, 0.24];
+    const stage = (name, times, frames) => {
+      const clip = animation(name, times);
+      clip.shoulder("RightArm", frames.map(f => f[0]));
+      clip.pitch("RightElbow", frames.map(f => f[1]));
+      clip.shoulder("LeftArm", frames.map(f => f[2]));
+      clip.pitch("LeftElbow", frames.map(f => f[3]));
+      clip.pitch("Head", frames.map(f => f[4]));
+    };
+    stage("ReloadOpen", [0, 0.25, 0.5], [
+      rest, [[-0.51, 0.21], -0.55, [0.26, -0.15], -0.72, 0.14], ready,
+    ]);
+    stage("ReloadInsert", [0, 0.25, 0.5, 0.625], [
+      ready, [[-0.8, 0.5], -0.9, [-0.69, -0.46], -0.51, 0.3],
+      [[-0.84, 0.57], -0.96, [-0.9, -0.55], -0.74, 0.24], seat,
+    ]);
+    stage("ReloadClose", [0, 0.125, 0.375], [
+      seat, [[-0.66, 0.28], -0.8, [-0.18, -0.3], -0.8, 0.12], rest,
+    ]);
+  }
 
   const material = (name, rgb) => ({
     name, pbrMetallicRoughness: { baseColorFactor: [...rgb, 1], metallicFactor: 0.25, roughnessFactor: 0.55 },
