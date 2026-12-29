@@ -1,0 +1,1653 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>角色是怎么动起来的？ · FalxEngine 角色动画交互教程</title>
+<style>
+:root{--ink:#112e36;--p:#334d52;--teal:#006d65;--muted:#566f73;--line:#cbd7d2;--light:#e7efea;--bg:#f8f8f3;--red:#b6421a;--mono:Consolas,"Cascadia Mono",monospace;--rail:264px}
+*{box-sizing:border-box}
+html{scroll-padding-top:72px;accent-color:var(--teal)}
+body{margin:0;background:var(--bg);color:var(--p);font:17px/1.95 "Microsoft YaHei","PingFang SC",system-ui,sans-serif;overflow-wrap:anywhere}
+a{color:var(--teal);text-underline-offset:4px;text-decoration-thickness:1px}
+a:hover{color:var(--red)}
+button,input,select{color:inherit;font:inherit}button,select,.btn{cursor:pointer;font-size:14px;line-height:1.45;font-weight:600;color:var(--ink);background:white;border:1px solid var(--line);border-radius:7px;padding:8px 13px;text-decoration:none}
+button:hover,.btn:hover,select:hover{background:var(--light);color:var(--teal);border-color:var(--teal)}
+button[aria-pressed=true],.primary,.primary:hover{background:var(--teal);color:white;border-color:var(--teal)}
+:focus-visible{outline:3px solid #ec8734;outline-offset:3px}
+header{position:sticky;top:0;z-index:5;height:60px;display:flex;align-items:center;gap:15px;background:var(--bg);border-bottom:1px solid var(--line);padding:0 25px}
+#meter{position:absolute;left:0;bottom:-1px;height:3px;background:#ec693c}
+.brand{display:flex;gap:10px;align-items:center;text-decoration:none;color:var(--ink);font:700 20px var(--mono);letter-spacing:-1px}
+header .sub{font-size:14px;border-left:1px solid var(--line);padding-left:16px}
+header .space{flex:1}
+#score{font-size:13px;color:var(--teal);font-weight:bold}
+#menu,.scrim{display:none}
+nav{width:var(--rail);position:fixed;top:60px;bottom:0;overflow-y:auto;z-index:4;padding:22px 14px 55px;background:#f0f2ec;border-right:1px solid var(--line);scrollbar-width:thin}
+nav a{display:flex;align-items:baseline;gap:10px;text-decoration:none;color:var(--p);padding:5px 10px;line-height:1.7;font-size:14px;border-radius:5px}
+nav a i{font:13px var(--mono);color:var(--muted)}
+nav a.pass::after{content:"✓";color:var(--teal);margin-left:auto}
+nav a.active{background:#d3e7df;color:#064e48;font-weight:bold}
+nav a:hover{background:white}
+nav h4{margin:19px 10px 5px;color:var(--muted);font-size:12px;letter-spacing:2px}
+nav input,#term{border:1px solid var(--line);padding:9px 12px;color:var(--ink);border-radius:6px;line-height:1.4;background:white;width:100%;font-size:15px}
+#found{font-size:14px;margin:10px}
+main{margin-left:var(--rail);padding:34px clamp(25px,5vw,90px) 90px}
+article{max-width:960px;margin:auto}
+section{padding:48px 0 52px;border-bottom:1px solid var(--line)}
+section:first-child{padding-top:0}
+h1,h2,h3,h4,strong,b,summary{color:var(--ink)}
+h1,h2,h3{line-height:1.4;text-wrap:balance}
+h1{font-size:clamp(40px,4.5vw,67px);margin:18px 0;letter-spacing:-.05em;line-height:1.16}
+h2{font-size:clamp(28px,3vw,40px);margin:10px auto 16px;letter-spacing:-.025em}
+h3{font-size:23px;margin:34px 0 12px}
+p,ul,ol{margin:13px 0}ul,ol{padding-left:1.4em}li{margin:6px 0}li::marker{color:var(--teal);font-weight:bold}
+section>p,section>ul,section>ol,section>h2,section>h3,section>.kicker,section>details,section>.refs,section>.next,section>.tip{max-width:790px;margin-left:auto;margin-right:auto}
+.kicker{font:700 13px/1.8 var(--mono);letter-spacing:1.6px;color:var(--teal)}
+.intro{font-size:19px;color:var(--ink);margin-bottom:23px}
+.hero{background:#102f37;color:#dceae6;padding:40px 40px 24px;border-radius:18px;overflow:hidden}
+.hero h1{color:#fffdf1}.hero h1 span{color:#ffc29b}
+.hero .kicker{color:#8ee0cb}
+.hero p{line-height:1.75;font-size:16px;margin:18px 0}
+.hero>div:first-child{display:grid;grid-template-columns:45% 55%;align-items:center}
+.hero figure{margin:0 -35px 0 -15px}
+.hero .btn{display:inline-block;background:#b6f2da;border:0;color:var(--ink);margin:5px 6px 0 0;padding:11px 17px}
+.hero a:not(.btn){color:#fff;font-size:14px;display:inline-block}
+.hero .ctrl{border-top:1px solid #385660;padding:19px 0 0}.hero input{accent-color:#ffa36e}
+.hero .ctrl button,.hero select{background:transparent;color:white;border-color:#67817d}
+.hero option{color:var(--ink)}.hero .pct{color:#b6f2da}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px;margin:20px 0}
+.grid a{display:block;text-decoration:none;padding:18px 22px;background:white;border:1px solid var(--line);border-radius:9px;font-size:15px;line-height:1.75;color:var(--muted)}
+.grid b{display:block;font-size:18px;color:var(--teal);margin-bottom:3px}.grid a:hover{border-color:var(--teal)}
+.tip,details{background:#e6f0eb;border-left:4px solid var(--teal);padding:13px 21px;margin:22px 0;font-size:16px}
+.tip.warn{background:#faecdf;border-left-color:#d95527}
+.tip b{display:block;margin-bottom:1px}
+details{background:#eff2ed;border-left-color:#9eafad}
+summary{cursor:pointer;font-weight:700}
+code{font: .92em/1.55 var(--mono);color:#195851;padding:.08em .25em;background:#e2ece6;border-radius:3px}
+pre{background:var(--ink);color:#d1f3e6;font:15px/1.8 var(--mono);padding:22px;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere}
+.tbl{margin:24px 0;overflow:auto;border:1px solid var(--line);border-radius:9px;background:white}
+table{width:100%;font-size:15px;line-height:1.7;text-align:left;border-collapse:collapse}
+td,th{padding:11px 14px;border-bottom:1px solid #dae3de;vertical-align:top}
+th{color:var(--ink);background:#e6ebe6}
+tr:last-child td{border-bottom:0}td:first-child{width:21%;color:var(--ink);font-weight:bold}
+.flow{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:9px;margin:25px auto;font-size:15px;color:#678683;font-weight:bold}
+.flow span{background:#e2eee8;border:1px solid #cadcd4;padding:6px 12px;border-radius:6px;color:#0c524a}
+.flow span:last-child{background:var(--ink);color:white}
+.lab{margin:27px 0 24px;border:1px solid #bbcfc9;background:#fff;border-radius:13px;overflow:hidden;box-shadow:0 5px 11px #102d3207}
+.lt{background:white;color:var(--ink);font-size:17px;font-weight:bold;padding:13px 19px;display:flex;align-items:center;gap:16px;line-height:1.55}
+.lt button+button{margin-left:0}
+.stills{display:grid;grid-template-columns:repeat(5,1fr);background:#102f37;border-bottom:1px solid #4f6a6e}
+.stills button{border:none;border-radius:0;border-top:1px solid #4f6a6e;padding:0 3px 9px;background:transparent;color:#b9e6dd;font-size:14px}
+.stills button:hover,.stills button:focus-visible{box-shadow:inset 0 0 0 2px #97dbc8}
+.stills small{display:block;color:#ffb890;font-family:var(--mono);margin-top:4px}
+.lt i{font:700 13px var(--mono);color:var(--red);white-space:nowrap}
+.view{overflow-x:auto;overscroll-behavior-inline:contain}
+.view.big canvas{width:max(720px,140%)}
+.pan{display:flex;align-items:center;gap:10px;color:var(--teal);background:#e0f3e9;padding:6px 12px;font-size:14px}
+.pan input{flex:1;min-width:40px}
+.lt button{margin-left:auto;white-space:nowrap;font-size:13px;padding:5px 9px}
+canvas{display:block;width:100%;height:auto}
+.lab canvas{background:#102f37}
+.ctrl,.adjust,.extras{display:flex;align-items:center;flex-wrap:wrap;gap:9px;padding:12px 20px;line-height:1.5;font-size:14px}
+.ctrl{border-bottom:1px solid #e1e7e4}.ctrl input{min-width:60px;flex:1;width:100px}
+.ctrl .toggle{min-width:78px}.pct,output{color:var(--teal);font:700 14px var(--mono)}
+.pct{width:4ch;text-align:right}
+.adjust{gap:15px 25px}.adjust label{display:flex;align-items:center;gap:10px;flex:1;min-width:min(270px,100%);font-weight:600;flex-wrap:wrap}
+.adjust input{flex:1;min-width:60px;width:80px}.adjust:empty,.extras:empty,.read:empty{display:none}
+input[type=range]{cursor:pointer;margin:0;height:30px}
+.extras{padding-top:6px}
+.read{font-size:15px;background:#e7f3ed;color:#064f48;padding:10px 20px;line-height:1.8;font-variant-numeric:tabular-nums}
+figcaption{color:var(--muted);font-size:15px;padding:12px 20px;line-height:1.75;border-top:1px solid #e1e7e4}
+.refs{font-size:14px;line-height:1.9;color:var(--muted);margin:28px 0 0}.refs a{display:inline-block;margin:0 12px 2px 0}
+.quiz{margin:26px auto 16px;border-top:2px solid var(--ink);background:#fff;padding:18px 23px;line-height:1.8;max-width:790px}
+.quiz strong{display:block;font-size:16px;margin:5px 0 10px}
+.quiz button{margin:0 6px 6px 0;text-align:left;font-size:15px}
+.answer{font-size:15px;font-weight:600;color:var(--red)}.quiz.ok .answer{color:var(--teal)}
+.next{display:flex;justify-content:space-between;gap:15px;font-size:14px;margin-top:18px}
+#sources li{font-size:15px;margin:10px 0}
+#terms{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 26px}
+#terms div{padding:13px 0;font-size:15px;line-height:1.7;border-bottom:1px solid var(--line)}
+#terms a{display:block;font-weight:bold}
+#term{position:sticky;top:61px;z-index:1}
+[hidden]{display:none!important}
+@media(max-width:1180px){:root{--rail:228px}main{padding:26px 30px 70px}.hero{padding:30px 25px 20px}}
+@media(max-width:950px){
+#menu{display:block}nav{display:none;width:280px}body.open nav{display:block}.open .scrim{display:block;position:fixed;inset:0;z-index:3;background:#0a242746}main{margin:0}
+}
+@media(max-width:680px){
+body{font-size:16px}header{padding:0 12px;gap:10px;height:55px}.brand{font-size:17px}header .sub,.brand svg{display:none}header button,header .btn{padding:7px 9px}nav{top:55px}
+main{padding:14px 15px 65px}.hero{padding:24px 18px 16px;border-radius:12px}.hero>div:first-child{display:block}.hero figure{margin:-12px 0 -5px}h1{font-size:40px}
+h2{font-size:27px}h3{font-size:21px}.intro{font-size:17px}.grid,#terms{grid-template-columns:1fr}.grid{gap:9px}
+section{padding:36px 0}.lab{margin:20px 0}.stills button{font-size:12px;padding-inline:0}.ctrl,.adjust,.extras,.lt,figcaption,.read{padding:10px 12px;gap:8px}
+.ctrl{gap:6px}.ctrl button,.ctrl select{padding:7px}.ctrl .toggle{min-width:64px}.lt{font-size:15px}.lt button{padding:6px}.lt i{font-size:11px}
+.quiz,.tip,details{padding:13px 15px}
+td,th{padding:9px 8px;font-size:14px}td:first-child{width:24%}
+.flow{font-size:13px;gap:7px}.flow span{padding:4px 7px}pre{font-size:13px;padding:14px}
+}
+@media(max-width:400px){.brand{font-size:15px}#score{font-size:12px}header{gap:6px}.hero .ctrl{gap:4px}}
+@media print{header,nav,.ctrl,.extras,.adjust,.lt button,.next,.hero a,#term{display:none}main{margin:0;padding:0}body{font-size:11pt;print-color-adjust:exact}h2,h3{break-after:avoid}section{break-before:page;padding:0}.lab,.quiz,table{break-inside:avoid}.hero{background:#102f37!important}.quiz .answer{display:block}}
+</style>
+</head>
+<body>
+<header>
+<button id="menu" aria-controls="nav" aria-expanded="false">目录</button>
+<a href="#start" class="brand"><svg viewBox="0 0 36 32" width="34" height="31" aria-hidden="true"><path fill="#046d63" d="M2 30 12 2h22l-3 8H17l-1.5 4H27l-3 8H13l-3 8Z"/><circle cx="28" cy="26" r="4" fill="#f16a39"/></svg>FalxEngine</a><span class="sub">角色动画 · 交互教程</span>
+<span class="space"></span><span id="score"></span><a class="btn" href="#glossary">查术语</a><button id="stop">全部暂停</button>
+<div id="meter"></div>
+</header>
+<div class="scrim"></div>
+<nav id="nav" aria-label="章节导航"><input id="search" type="search" aria-label="搜索章节或术语" placeholder="搜索章节或术语"><div id="found" hidden></div><div id="toc"></div></nav>
+<main><article>
+<section id="start" data-name="从这里开始">
+<div class="hero">
+<div><div>
+<div class="kicker">FALX &nbsp; / &nbsp; CHARACTER ANIMATION</div>
+<h1>角色是怎么<br><span>动起来的？</span></h1>
+<p>从抬起一只手，到边跑边瞄准。亲手改动角色的姿势、时间和目标，看清每一帧是怎么做出来的。</p>
+<a class="btn" href="#c1">开始第一课　→</a> <a href="#c20">查看开发顺序</a>
+</div>
+<figure><canvas width="530" height="424" id="cover" role="img" aria-label="跑步角色、较早时刻的骨架残影和踝部运动轨迹"></canvas></figure>
+</div>
+<div class="ctrl"></div>
+</div>
+<noscript>请在浏览器中启用 JavaScript 来查看动作、术语索引与练习。正文和来源可以直接阅读。</noscript>
+<h3>先做一个不需要懂术语的实验</h3>
+<p>按暂停，拖上面的时间条。盯住近处的膝盖，再看同一侧的手。膝盖往前送的时候，手往后摆。现在想象你得端稳一件东西，手不能再摆了。<strong>腿还能接着跑吗？</strong>做到第 7 课，你就能亲手调出这两种效果。</p>
+<div class="grid">
+<a href="#c1"><b>01—04　看懂一个动作</b>时间、骨架、蒙皮和走路。先学会指出画面哪里出了问题。</a>
+<a href="#c5"><b>05—09　让动作听指挥</b>从待机切到跑步，分开手脚，给翻滚加打断，给开火加时间点。</a>
+<a href="#c10"><b>10—14　让角色适应环境</b>伸手够目标、双脚踩台阶、撞墙停下，再从动作库挑下一步。</a>
+<a href="#c15"><b>15—20　读懂 Falx 方案</b>做完整情境推演，拆解每一帧、性能、技术选型与首期验收。</a>
+</div>
+<p>这本教程对应《FalxEngine-KS 动画系统专项技术调研报告》（2026-12-29，仓库基线 <code>183aaf8</code>）。第一次读，按顺序操作每张动图。复习时，直接跳到<a href="#index">原报告对照表</a>、<a href="#glossary">中英术语表</a>或<a href="#sources">资料索引</a>。公式和实现细节可以留到第二遍。</p>
+<div class="tip"><b>怎样读图</b>橙色通常标出正在改变的东西，薄荷绿标出目标或正确结果。点“放大”可细看局部。按暂停后可以用方向键微调已选中的滑条。百分数表示本图进度，倍速只改观看速度。所有角色、动作和数值实验都由本页程序绘制，采用简化关节和教学参数。它们用来解释原理，不能代替引擎实机验收。</div>
+</section>
+<section id="c1" data-name="姿势、时间与关键帧" data-group="Ⅰ　动作基础">
+<div class="kicker">第 01 课　/　Ⅰ　动作基础</div>
+<h2>按下暂停，动画还剩什么？</h2>
+<p class="intro">请想象一张人刚跳起来的照片。你能看出膝盖弯了、脚离开了地面，却不一定知道他正在上升还是下降。再给你前后两张照片，方向、速度和重量感就出来了。</p>
+<h3>先学会看动作</h3>
+<p>动画里某一刻身体各部分的位置和朝向，合在一起叫<strong>姿势（Pose，也译姿态）</strong>。一段随时间变化、可以取出姿势的数据，叫<strong>动作片段（Clip）</strong>。让程序算出片段第 0.3 秒的姿势叫<strong>采样（Sample）</strong>。把采样时刻不断往后推，再把结果画出来，你就看到了运动。</p>
+<figure class="lab"><div class="lt"><i>实验 01</i>同样跳这么高，下蹲有什么用？<button class="reset">重置</button></div>
+<canvas id="jump" role="img" aria-label="同样跳这么高，下蹲有什么用？" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先把预备下蹲拉到 0，再拉到 45%。按“定格在最高点”，向前、向后拖一点。观察头顶、脚底和曲线斜率。图中抛物线表示起跳后的整体上移量，脚的局部动作另算。</figcaption></figure>
+<p>暂停后用手遮住曲线，单看角色。起跳前重心先降低，腿弯曲，这是<strong>预备动作</strong>。离地时腿伸展，身体获得向上的速度。到最高点时竖向速度暂时为零，身体仍受重力。接触地面后膝盖继续弯曲，把减速摊在一段时间里，这是<strong>缓冲</strong>。缺少这两头，起跳和落地都像身体突然被搬走了。</p>
+<div class="tbl"><table><thead><tr><th>你在调什么</th><th>用跳跃理解</th><th>看哪里</th></tr></thead><tbody>
+<tr><td>造型 Pose</td><td>蓄力时胸口靠近膝盖，起跳时拉开</td><td>缩成剪影还能看清在做什么吗</td></tr>
+<tr><td>时间 Timing</td><td>同样从蹲到站，用 0.1 秒或 0.6 秒</td><td>短促的爆发和吃力的起身</td></tr>
+<tr><td>间距 Spacing</td><td>每隔相同时间标一次位置</td><td>点越密越慢，最高点附近最密</td></tr>
+<tr><td>弧线 Arc</td><td>肘绕肩旋转，手腕绕肘旋转</td><td>手走出的路径是否突然折角</td></tr>
+<tr><td>跟随与重叠</td><td>脚先停，背包带随后摆两次</td><td>各部分同时停住容易显得僵硬</td></tr></tbody></table></div>
+<div class="tip"><b>动手画五格</b>先画站立、预蹲、离地、最高点、落地缓冲。再补一格恢复。把每格下面的时刻写成 0、0.19、0.36、0.66、1.04、1.20 秒。这组数字是约 45 cm 跳高时的教学近似。试着提前缓冲姿势，看看角色是不是还没接地就像踩中了空气。</div>
+<h3>不用把每一格都画出来</h3>
+<p><strong>关键帧（Keyframe）</strong>记录“在某个时刻，一个值是多少”。把同一属性的一串记录按时间排好，叫<strong>轨道（Track）</strong>。连接这些点的规则叫<strong>插值（Interpolation）</strong>。例如让手臂从竖直下垂抬到稍高于水平，再放回原位，只要先决定三个关键时刻。</p>
+<figure class="lab"><div class="lt"><i>实验 02</i>三个关键帧，三种抬手方式<button class="reset">重置</button></div>
+<canvas id="key" role="img" aria-label="三个关键帧，三种抬手方式" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先按 0.125 秒，再切换插值。阶梯停在 0°，线性到 25°，缓入缓出约 15.6°。回到 0.5 秒，三种方式都到 100°。留意动作开始时谁最突然。再把“到顶时刻”从 0.5 秒提前到 0.2 秒，比较快速抬起、缓慢放下的效果。按重置可恢复原始设置。</figcaption></figure>
+<ul><li><strong>阶梯 STEP</strong>　一直保持上一个值，到下一个关键时刻才换。适合刻意停格或开关量。曲线陡边表示瞬间跳变。</li>
+<li><strong>线性 LINEAR</strong>　同一段内，每过相同时长就走相同的量。抬手用时 0.5 秒，0.125 秒走了四分之一，角度就是 100 × 0.25。</li>
+<li><strong>缓入缓出</strong>　本图用一条端点速度为零的三次曲线。刚启动慢，中间快，停下前再减速。文件里的 CUBICSPLINE（三次样条）还可以给每个关键帧指定进出切线，描述进出该点的变化速度。</li></ul>
+<h3>亲手做出第一段片段</h3>
+<p>打开 Blender 或你熟悉的动画工具，甚至可以只在纸上演算。先用细长方块代表手臂，转轴放在顶端，调到每秒 24 格。记下第 1 格下垂、第 13 格抬高 100°、第 25 格回到下垂。每次改完角度，都给同一旋转属性插入关键帧。播放 1 至 24 格循环，第 25 格与下一轮第 1 格重合。若顶端画圈，先检查旋转中心。</p>
+<p>每秒显示几张画面叫<strong>帧率（FPS）</strong>。在 24 FPS 下，每个时间间隔是 1/24 秒。从第 1 格到第 25 格有 24 个间隔，刚好 1 秒。显示器一秒画 60 次时也能播放同样的片段，只需按秒采样。改变观看倍速则会改变现实中看完它需要的时间。</p>
+<details><summary>工程读法 · 曲线怎么求值</summary><p>段内比例 u = (当前时间 − 前键时间) ÷ (后键时间 − 前键时间)。线性结果为 A × (1 − u) + B × u。图中平滑比例为 3u² − 2u³。glTF 的三次样条要把每秒的切线乘以该段秒数。</p><p>三维旋转还有轴和方向。四元数是存放三维朝向的四个数，不能把四个分量当成四个角度。Falx 对 LINEAR 旋转采用球面插值 SLERP，在两个朝向之间沿短弧转动。三次旋转样条算完还要归一化。第一遍先记住“角度从 350° 到 10° 通常只需再转 20°”。</p></details>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://docs.blender.org/manual/en/4.5/animation/keyframes/introduction.html">Blender 4.5 · 关键帧 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://github.khronos.org/glTF-Tutorials/gltfTutorial/gltfTutorial_007_Animations.html">Khronos · 动画采样 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html">glTF 2.0 · 规范 ↗</a></div>
+<div class="quiz" data-answer="1" data-why="采样次数增加，片段以秒计的时长没变。"><div class="kicker">随堂练习 / 01</div><strong>把显示帧率从 30 改到 60，一秒片段以原速播完要多久？</strong>
+<button>A　半秒</button><button>B　一秒</button><button>C　两秒</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c2" data-name="骨架、坐标与 FK" data-group="Ⅰ　动作基础">
+<div class="kicker">第 02 课　/　Ⅰ　动作基础</div>
+<h2>转动肩膀，手怎么也跟着走？</h2>
+<p class="intro">把一手的手肘锁住，用肩膀带动整条胳膊。肘部弯曲角度没改，手掌却画了一段圆弧。这个实验几乎讲完了正向运动学。</p>
+<h3>身体是一棵会动的树</h3>
+<p>角色的<strong>骨架（Skeleton）</strong>记录关节和父子关系。关节（Joint）可以看作一个带方向的小坐标系，骨骼（Bone）常被画成关节之间的一段连杆。父节点移动会影响它的全部后代，手指活动一般不会反过来推着肩膀走。Rig 在制作软件里还常包含控制器和约束，Falx 的 <code>Rig</code> 侧重节点、皮肤绑定和姿势求解。</p>
+<pre>角色根 Root　决定整个人在哪里
+└─ 骨盆 Pelvis　左右腿和脊柱的共同上游
+   ├─ 大腿 → 小腿 → 脚 → 脚趾
+   └─ 脊柱 → 胸
+             ├─ 颈 → 头
+             └─ 锁骨 → 上臂 → 前臂 → 手 → 手指
+（左右成对的分支只画了一侧，实际文件可有辅助节点。）</pre>
+<figure class="lab"><div class="lt"><i>实验 03</i>固定肘角，只转肩部<button class="reset">重置</button></div>
+<canvas id="fk" role="img" aria-label="固定肘角，只转肩部" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先把肘设为 90°，再拖肩。最后只改角色平移。看手腕相对地面的位置，也看两节骨头之间的夹角。侧视图将这条手臂投影到同一平面。</figcaption></figure>
+<p><strong>正向运动学（Forward Kinematics，FK）</strong>就是从父往子算。已知肩的位置、上臂长度和角度，先算肘。再用肘的位置、前臂长度和朝向算手腕。比如上臂从向下转 30°，前臂再相对它转 60°，前臂就朝水平前方。直接设置这些角度适合摆臂、甩尾和拍翅。想让手按住门把手时，倒着求角度更省事，见<a href="#c10">第 10 课</a>。</p>
+<h3>同一只手，为什么能有三种位置？</h3>
+<div class="tbl"><table><thead><tr><th>问法</th><th>空间</th><th>例子</th></tr></thead><tbody>
+<tr><td>手相对前臂怎么摆</td><td>局部空间 Local</td><td>手腕弯了 15°，角色走到别处仍可保持</td></tr>
+<tr><td>手相对角色根在哪里</td><td>模型空间 Model</td><td>手在根前 0.4 米、高 1.3 米</td></tr>
+<tr><td>手在整个关卡的哪里</td><td>世界空间 World</td><td>角色站在世界前向第 10 米且朝向一致，手就在第 10.4 米</td></tr></tbody></table></div>
+<p>把角色转过 180°，手相对他的“前方”指向世界后方。此时是 9.6 米。总把前方写成世界坐标的加号，就会出现向右能握住门、转身手就偏了的问题。画面左右也会随相机变化，所以后面的方向输入一律说明参照物。</p>
+<p>每个节点常用 <strong>TRS</strong> 描述。T 是位置偏移（Translation），R 是转向（Rotation），S 是缩放（Scale）。把三者组织成能同时变换点和方向的表格，叫变换矩阵。读到“层级传播”时，想想肩膀转完，必须把新的朝向一路传给手指。</p>
+<details><summary>工程读法 · 乘法从哪边读</summary><p>全书采用列向量约定。子关节模型矩阵 = 父关节模型矩阵 × 子关节局部矩阵。把点代入时右边先作用。用世界矩阵再乘一次模型里的结果，才能跟关卡中的门把手比较。</p><p>例子里人为取上臂、前臂各 30 cm，肩在 (0, 0)，向右为正 x，向上为正 y。上臂向下、前臂向右时肘在 (0, −30)，腕在 (30, −30)。肩再逆时针转 90°，腕到 (30, 30)。骨长不变。</p></details>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html">glTF 2.0 · 规范 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/control-rig-in-unreal-engine">Epic · Control Rig ↗</a></div>
+<div class="quiz" data-answer="2" data-why="父节点移动后手在世界中的位置跟着变。手相对前臂的角度可以保持。"><div class="kicker">随堂练习 / 02</div><strong>角色整体平移到门口，手腕保持原来的弯曲，必然改变什么？</strong>
+<button>A　上臂长度</button><button>B　肘关节角度</button><button>C　手的世界位置</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c3" data-name="网格、绑定与蒙皮" data-group="Ⅰ　动作基础">
+<div class="kicker">第 03 课　/　Ⅰ　动作基础</div>
+<h2>骨头弯了，袖子为什么会弯？</h2>
+<p class="intro">想象一块布上画满三角形。只要知道每个角跟谁走、跟多少，整块布就能随骨架变形。这就是角色蒙皮最核心的想法。</p>
+<h3>先把可见的形状和控制它的东西分开</h3>
+<p><strong>网格（Mesh）</strong>由顶点和三角形组成，决定身体、靴子、衣服的外形。<strong>绑定（Binding）</strong>给网格和骨架建立联系。每个顶点存若干关节编号和对应的<strong>权重（Weight）</strong>，例如肩膀附近主要跟上臂，肘部的点可能同时跟上臂和前臂。<strong>蒙皮（Skinning）</strong>是在每个新姿势下，根据这些关系算出顶点的新位置。</p>
+<figure class="lab"><div class="lt"><i>实验 04</i>把一粒橙色缝线绑到两根骨头上<button class="reset">重置</button></div>
+<canvas id="skin" role="img" aria-label="把一粒橙色缝线绑到两根骨头上" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>暂停在弯曲明显的时刻，把权重从 0 拖到 100%。再切换“硬分界”，观察肘部网格。蓝点是全跟上臂的位置，绿点是全跟前臂的位置。橙点是独立取出的一个示例顶点。</figcaption></figure>
+<p>假设同一个点只跟上臂会到 (10, 0)，只跟前臂会到 (4, 8)。给前臂 75%，给上臂 25%，结果是 (10 × 0.25 + 4 × 0.75, 0 × 0.25 + 8 × 0.75) = <strong>(5.5, 6)</strong>。这种把各个结果按比例相加的做法叫线性混合蒙皮（LBS）。弯曲很大时肘内侧可能挤瘪。先检查权重过渡，再考虑补骨、纠正形状等办法。</p>
+<h3>为什么还要保存最开始的姿势？</h3>
+<p>把袖子缝到手臂那一刻的姿势叫<strong>绑定姿势（Bind Pose）</strong>。制作时供动作比较的标准姿势叫<strong>参考姿势（Reference Pose）</strong>。它们常常一致，也可能不同。T Pose 手臂水平伸展，A Pose 手臂斜向下。动画第一帧完全可以是蹲着，按“停止”和“恢复绑定姿势”看到不同画面很正常。</p>
+<p>手在绑定时就离身体 1 米，袖口顶点也已经画在那儿。若再把这 1 米加一次，袖口就被甩出去了。<strong>逆绑定矩阵</strong>先把顶点换算为相对绑定时那根骨的位置，再由当前骨骼带回新位置。每个关节的这一对操作可以提前乘在一起。把它们按网格需要的顺序排成数组，叫<strong>关节矩阵调色板（Palette）</strong>。这个名字里的调色板存的是变换。</p>
+<div class="flow"><span>片段采样</span> → <span>局部姿势</span> → <span>FK 求模型姿势</span> → <span>每件衣服各自的调色板</span> → <span>顶点变形</span></div>
+<h3>换装时最容易混淆的三个编号</h3>
+<div class="tbl"><table><thead><tr><th>层次</th><th>例子</th><th>为什么要区分</th></tr></thead><tbody>
+<tr><td>语义骨骼</td><td>右手 Hand.R</td><td>动作、挂点和检索需要稳定识别“哪根骨”</td></tr>
+<tr><td>当前骨架节点</td><td>本次导入排在 27</td><td>重新导出文件后序号可能变</td></tr>
+<tr><td>某件衣服的关节表</td><td>手套的第 2 项指向节点 27</td><td>另一件手套的第 2 项可能指向拇指</td></tr></tbody></table></div>
+<p>身体和手套可以共用一个角色姿势，各自有自己的关节表和逆绑定。手中的硬质物件通常只需跟随一个挂点，没必要像袖子一样让顶点跟着多根手指变形。后面讲到的分层权重决定“谁控制骨骼”，此处的权重决定“骨骼控制哪些顶点”。</p>
+<details><summary>工程读法 · 哪些结果适合复用</summary><p>在统一模型坐标系下，调色板第 j 项 Pⱼ = 当前关节模型变换 Gⱼ × 逆绑定矩阵 Bⱼ⁻¹。点的位置按各项 Pⱼ 变换后的结果加权。顶点权重通常非负且总和为 1。不同网格的绑定空间若有差异，先统一空间，避免重复乘网格或角色根。</p><p>CPU（中央处理器）适合算少量关节的层级，GPU（图形处理器）能并行处理大量顶点。Falx 使用计算着色器生成变形结果，也要处理法线和切线，供光照、深度与阴影使用。</p></details>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://github.khronos.org/glTF-Tutorials/gltfTutorial/gltfTutorial_020_Skins.html">Khronos · 蒙皮图解 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html">glTF 2.0 · 规范 ↗</a></div>
+<div class="quiz" data-answer="0" data-why="每个网格有自己的关节表和逆绑定。相同的关节数不能保证顺序相同。"><div class="kicker">随堂练习 / 03</div><strong>同一个人换了手套，骨架没变，最应该先核对什么？</strong>
+<button>A　手套的绑定映射</button><button>B　显示帧率</button><button>C　跑步时长</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c4" data-name="走路、相位与片段制作" data-group="Ⅰ　动作基础">
+<div class="kicker">第 04 课　/　Ⅰ　动作基础</div>
+<h2>看懂一步，才能看懂一整套动作</h2>
+<p class="intro">把画面中的近侧脚当作你的观察对象。从它第一次着地数到下一次同脚着地，这才是一个完整步态周期。只数到另一只脚落地，通常只走了半个周期。</p>
+<figure class="lab"><div class="lt"><i>实验 05</i>从一只脚的两次落地之间找规律<button class="reset">重置</button></div>
+<canvas id="walk" role="img" aria-label="从一只脚的两次落地之间找规律" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先点画面下方五个定格姿势中的任意一个，观察半个步态周期。再选择“只看骨架”，依次按 0%、25%、50%、75%。换成跑步，慢放观察两脚都离地的区间。再把观察角度转到接近正面，观察膝盖和脚的左右关系。</figcaption></figure>
+<p><strong>支撑期</strong>是脚承担身体重量的部分。<strong>摆动期</strong>是脚离开地面往下一个落点移动的部分。常见步行有短暂的双脚支撑，典型跑步有腾空。本图步行中每脚支撑约 59% 周期，跑步约 36%，两脚相隔半周期。这些是便于观察的示范值。</p>
+<h3>制作一段走路循环</h3>
+<ol><li><strong>先拍参考。</strong> 用固定侧面机位拍自己走过几条地砖。标记近脚脚跟接触、承重下沉、另一条腿经过、重心升高、远脚接触。不要先盯手指。</li>
+<li><strong>摆关键姿势。</strong> 在 24 FPS 的一秒练习里，第 1 格近脚前伸，第 4 格吸收重量，第 7 格双腿经过，第 10 格推起，第 13 格左右交换。后半段按相反侧完成，第 25 格接回第 1 格。</li>
+<li><strong>定脚，再修上身。</strong> 先确保承重脚不会在地砖上漂。再让骨盆在两脚之间转移重量，胸和骨盆略有反向扭转，手臂与同侧腿前后相反。视角转到正面检查左右平衡。</li>
+<li><strong>检查接缝。</strong> 循环播放十次。首尾姿势相同仍可能顿一下，继续看首尾速度和方向。若保留根位移，首尾比较要先扣除整个周期前进的距离。</li>
+<li><strong>做动作标记。</strong> 例如左脚着地标 L、右脚着地标 R。记录一个周期的时长、前进距离和朝向。后面混合要让同名标记对齐。</li></ol>
+<h3>原地走，还是带着人向前走？</h3>
+<p>在跑步机上走，躯干基本留在原地，脚底在支撑期往后扫，这叫<strong>原地动作（In-place）</strong>。游戏中角色控制器把整个人向前推。如果脚底每秒相对身体向后 1.5 米，角色每秒前进 1.5 米，支撑脚相对世界速度接近 0。如果控制器只推 1 米，脚底每秒就会向后滑约 0.5 米。先测这个差，再决定要不要加 IK。</p>
+<p>另一种片段把向前的位移也录在运动根上。后面可以从中提取<strong>根运动（Root Motion）</strong>。运动根用于描述整个人怎么走，骨盆还负责上下起伏，二者不能随意互换。详见<a href="#c12">第 12 课</a>。</p>
+<h3>交付给游戏的文件里有什么？</h3>
+<p>制作工具例如 Blender、Maya 常统称 DCC（数字内容制作工具）。动作可以逐个摆关键帧，也可以从真人表演录制的<strong>动作捕捉（MoCap）</strong>清理得到。制作控制器、约束和自定义脚本未必能在游戏中运行。导出前常将求解结果按时间采样并记成骨骼轨道，这叫<strong>烘焙（Bake）</strong>。</p>
+<p>glTF 是交换三维场景、网格、蒙皮和动画的格式。GLB 是它的二进制容器。一个模型能装许多片段，每个片段包含若干通道，分别指向某节点的位移、旋转或缩放等属性。没写到的通道需要有明确默认值。单独采样时从默认姿势开始，能避免上一个动作抬过的手残留在下一个动作里。</p>
+<div class="tip"><b>交付前让另一个人验一遍</b>把文件重新导入干净场景。核对人物身高、正前方、左右手、骨架层级、片段名与时长。先看静态绑定，再点开走、跑、翻滚。分别记录脚底漂移、循环接缝和每段根位移。只看制作软件里的画面无法检验导出结果。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://github.khronos.org/glTF-Tutorials/gltfTutorial/gltfTutorial_007_Animations.html">Khronos · 动画采样 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html">glTF 2.0 · 规范 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/root-motion-in-unreal-engine">Epic · 根运动 ↗</a></div>
+<div class="quiz" data-answer="0" data-why="相位是周期中的相对进度。0.2 除以 0.8 等于 0.25。"><div class="kicker">随堂练习 / 04</div><strong>一段走路循环长 0.8 秒，播放到 0.2 秒时走完了多少？</strong>
+<button>A　25%</button><button>B　20%</button><button>C　40%</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c5" data-name="状态机与动画图" data-group="Ⅱ　动作控制">
+<div class="kicker">第 05 课　/　Ⅱ　动作控制</div>
+<h2>按下跳跃，谁决定下一段播什么？</h2>
+<p class="intro">你已经有了待机、跑、跳、落地四段动作。把它们按顺序播放只能做演示。玩家可能一直站着、突然跳起，也可能从平台直接跌落。程序需要记住角色现在正在做什么，以及接下来允许做什么。</p>
+<h3>从两个状态开始</h3>
+<p><strong>状态（State）</strong>表示一段时间内持续成立的行为，例如待机 Idle 或移动 Move。<strong>过渡（Transition）</strong>连接状态，规定何时可以离开、要去哪里、用多长时间切换。把这些规则和当前状态放在一起，就是<strong>有限状态机（FSM）</strong>。每次更新检查当前状态的出口，不必把全部动作逐一试播。</p>
+<figure class="lab"><div class="lt"><i>实验 06</i>同样的速度，为什么结果不同？<button class="reset">重置</button></div>
+<canvas id="fsm" role="img" aria-label="同样的速度，为什么结果不同？" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>按“试试临界速度”，切换“进入前”的状态。再点“从起跳开始”，观察上升、下落、落地依次亮起。演示用预排的跳跃进度模拟物理反馈，速度输入控制地面分支。图中省略了意外跌落这条旁路，下表补全。</figcaption></figure>
+<p>速度略微抖动时，用同一条界线会在站和走之间来回切。这里从待机到移动要超过 0.35 m/s，从移动回待机要低于 0.15 m/s，中间维持原来状态。这种进出门槛不同的设计叫<strong>滞回</strong>。所以速度 0.2 m/s 并不能单独决定状态。</p>
+<div class="tbl"><table><thead><tr><th>当前</th><th>允许出去的条件</th><th>下一个状态</th></tr></thead><tbody>
+<tr><td>待机 / 移动</td><td>角色确实起跳，竖直速度为正</td><td>上升 Jump</td></tr>
+<tr><td>任一地面状态</td><td>失去地面支撑且未起跳</td><td>下落 Fall，允许从平台直接掉下</td></tr>
+<tr><td>上升</td><td>竖直速度变为非正且仍离地</td><td>下落</td></tr>
+<tr><td>下落</td><td>控制器确认重新接触地面</td><td>落地 Land</td></tr>
+<tr><td>落地</td><td>缓冲达到允许退出的时刻</td><td>按实际速度回待机或移动</td></tr></tbody></table></div>
+<h3>把状态切换和姿势切换分开</h3>
+<p>逻辑上这一刻已决定进入移动，视觉上仍然可以在 0.18 秒内让待机权重从 1 降到 0，让走路从 0 升到 1。这叫<strong>交叉淡化（Crossfade）</strong>。中点各占一半。时间太短会跳变，太长会觉得按键迟钝或两脚同时滑。可以从 0.1 至 0.2 秒开始试，逐帧看脚。实际数值要用你的素材调整。</p>
+<p>同一时刻如果既能落地又被击倒，要给出口排优先级。举例来说，死亡最高，击倒优先于普通落地。还要写清新请求能否打断正在过渡的状态，是否允许重新进入自己。没有时间消耗的 A → B → A 立即循环要在编辑时提示。</p>
+<h3>状态机放在哪里？</h3>
+<p><strong>动画图（Animation Graph）</strong>是一张“怎样计算最终姿势”的接线图。节点接收参数或姿势，输出新的姿势。状态机可以是图上的一个节点。某个状态的内部也可以放一个小图，例如移动状态里按速度混合走和跑。</p>
+<div class="flow"><span>速度、方向、是否着地</span> → <span>移动状态机</span> → <span>基础姿势</span> → <span>上身动作与瞄准</span> → <span>全身动作</span> → <span>手脚修正</span> → <span>最终姿势</span></div>
+<p>UE（虚幻引擎）的 Animation Blueprint 是组织这类逻辑和姿势图的工具。可以把更新参数理解为“准备今天要用的信息”，把 AnimGraph 理解为“按连接关系算出身体”。报告建议在 Falx 用 Rust 玩法代码提供输入，编辑器让制作者连图。</p>
+<ul><li><strong>连续数值 Float</strong>　速度、瞄准角度。<strong>布尔量 Bool</strong>　是否着地。<strong>枚举 Enum</strong>　站立、蹲伏等有限选项。<strong>触发 Trigger</strong>　只消费一次的起跳或换弹请求。</li>
+<li><strong>缓存姿势 Cached Pose</strong>　同一角色本次求值中，腿部和上身都需要基础跑步时先算一次再共用。下一次更新要看参数与时间是否改变。</li>
+<li><strong>子图 Subgraph</strong>　把反复使用的过程封装起来。姿势计算的连线不能让结果直接依赖自身。状态机随时间从 A 回到 B 再回 A 却是正常行为。</li></ul>
+<div class="tip"><b>排错时先问两个问题</b>状态完全没变，先看参数和过渡条件。状态已经变成“移动”，画面还站着，检查这个状态里面的片段、输出权重，以及后面是否有全身动作把它盖住。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprints-in-unreal-engine">Epic · 动画蓝图 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/state-machines-in-unreal-engine">Epic · 状态机 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprint-blend-nodes-in-unreal-engine">Epic · 分层与混合节点 ↗</a></div>
+<div class="quiz" data-answer="1" data-why="失去地面且没有上升速度，可以直接进入下落。"><div class="kicker">随堂练习 / 05</div><strong>角色从台边走出去，没有按跳跃。哪条规则更自然？</strong>
+<button>A　必须先播起跳</button><button>B　直接转入下落</button><button>C　继续在空中行走</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c6" data-name="混合空间与同步" data-group="Ⅱ　动作控制">
+<div class="kicker">第 06 课　/　Ⅱ　动作控制</div>
+<h2>从走到跑，怎么不让两脚打架？</h2>
+<p class="intro">玩家把摇杆从一半推到最远。若只有“走”和“跑”两个按钮，中间会突变。让两段动作按比例共同摆出一个姿势，就可以连续调节步幅和身体前倾。</p>
+<h3>一维混合空间 Blend Space 1D</h3>
+<p>把慢走放在速度轴 1.5 m/s 的位置，把快跑放在 4.5 m/s。目标速度是 3 m/s，正好在中间，两段各占 50%。速度是 2.25 m/s 时，只从走向跑走了四分之一，走占 75%，跑占 25%。每一帧都向参与的片段要一个姿势，再混合对应骨骼。</p>
+<figure class="lab"><div class="lt"><i>实验 07</i>同时看两份原料和混合结果<button class="reset">重置</button></div>
+<canvas id="blend" role="img" aria-label="同时看两份原料和混合结果" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>按“各占一半”，暂停在接近 0% 的位置。切换相位，观察中间角色两脚的间距。再把速度拖到最小或最大，说明中间结果为什么越来越像其中一侧。下方绿条是走，橙条是跑。演示固定周期时长，专看姿势和相位，速度只用来计算权重。</figcaption></figure>
+<p>运行时通常在骨骼局部空间混合平移、旋转和缩放，随后做 FK。图中使用平面链段的方向插值，保留骨长。直接把两张角色截图叠在一起会看到四条腿。直接平均两个手腕的位置，又可能让手臂缩短。</p>
+<h3>同步要对齐的是动作含义</h3>
+<p>同样播放了 0.3 秒，时长 1 秒的走已到 30%，时长 0.6 秒的跑已到 50%。用各自的秒表播放，支撑脚会不断错开。最简单的做法是共享<strong>相位（Phase）</strong>，即从上个周期起点走到下一个起点的比例。要同时到 30%，走采样在 0.30 秒，跑采样在 0.18 秒。</p>
+<p>相位相同还不够。假如走在 0% 是左脚落地，跑在 0% 却是右脚落地，混合就会抵消步幅。给动作标上同名的<strong>同步标记（Sync Marker）</strong>。把需要一起走的片段放入<strong>同步组（Sync Group）</strong>，由主片段 Leader 提供节奏，跟随片段 Follower 找到相同的标记区间，映射到相同比例。</p>
+<div class="tip"><b>亲手算一次</b>走的左脚和右脚标记在 0.10、0.60 秒，跑的标记在 0.04、0.34 秒。走到 0.35 秒，刚好在两标记中间，跑应采样到 0.19 秒。若其中一个片段缺标记，要补齐标记或明确定义退回普通相位同步的规则。</div>
+<h3>再加一个维度，方向也能混</h3>
+<figure class="lab"><div class="lt"><i>实验 08</i>拖动三角形里的目标速度<button class="reset">重置</button></div>
+<canvas id="plane" role="img" aria-label="拖动三角形里的目标速度" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>点三个角，再点前进和右移的连线中点。让准星靠近待机，另外两项权重会一起变小。右侧人物朝一个固定方向，脚步方向随输入变化。</figcaption></figure>
+<p>图里的三个样本是待机、前进和右移。水平和竖直轴分别代表向右与向前的速度分量。点在三角形内部时，用它相对三个角的位置分配权重，三项加起来是 1。落在边上时，对面那个角的权重为 0。更多方向可以组成多个三角形，每次只用覆盖目标点的那一个。完整做法还要约定超出范围时如何限制或外推。</p>
+<p>练习图把“剩余比例中的多少分给右移”作为第二个滑条，以保证落点不出三角形。前进 60%，余量给右移 50%，最终就是前进 60%、右移 20%、待机 20%。</p>
+<div class="tip warn"><b>看到脚滑时的检查顺序</b>先看身体实际速度和素材步幅，再看左右脚标记、相位、播放速率，最后查足底接触。只加长过渡时间，常把一次跳变变成一段持续的滑步。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/blend-spaces-in-unreal-engine">Epic · 混合空间 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-sync-groups-in-unreal-engine">Epic · 同步组 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprint-blend-nodes-in-unreal-engine">Epic · 分层与混合节点 ↗</a></div>
+<div class="quiz" data-answer="2" data-why="同名的接触标记能让两个来源在相近的足相上混合。"><div class="kicker">随堂练习 / 06</div><strong>走在左脚落地，跑在右脚落地，各占一半却像原地挪步。先修什么？</strong>
+<button>A　换更高精度网格</button><button>B　增大武器重量</button><button>C　对齐左右脚标记</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c7" data-name="上下半身融合与加法" data-group="Ⅱ　动作控制">
+<div class="kicker">第 07 课　/　Ⅱ　动作控制</div>
+<h2>跑着开火，腿为什么能继续跑？</h2>
+<p class="intro">设想你有两段素材。A 是完整的跑步，B 是站着端起武器开火。若把 B 直接播到全身，B 里站住的腿也会一起接管。解决办法是给每根骨骼一张不同的配比表。</p>
+<figure class="lab"><div class="lt"><i>实验 09</i>把站立开火接到跑步上<button class="reset">重置</button></div>
+<canvas id="mask" role="img" aria-label="把站立开火接到跑步上" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先按“看开火瞬间”。把覆盖范围从脊柱以上切成全身，盯着右图两脚。再按“边跑边开火”，把后坐力拉到 0 和 100% 对照。图中角色手臂由目标引导，权重较低时收起道具，方便比较姿势。</figcaption></figure>
+<h3>第一步，决定谁能影响哪根骨</h3>
+<p>这张表叫<strong>骨骼遮罩（Bone Mask）</strong>。一个上身层可以从脊柱开始，让权重逐节增加。建议先让根和两腿完全跟随 A，肩、臂和手跟随 B，腰部逐渐过渡。若突然从完全不动跳到完全覆盖，腰像被拧断。若把骨盆也给 B，腿即使局部角度没变，仍会被父节点带着走。</p>
+<div class="tbl"><table><thead><tr><th>骨骼</th><th>本例遮罩值</th><th>开火层总权重 80% 时，B 的有效权重</th></tr></thead><tbody>
+<tr><td>运动根、骨盆、两腿</td><td>0</td><td>0%，脚步继续按 A</td></tr>
+<tr><td>下段脊柱</td><td>0.25</td><td>20%，给腰部留缓冲</td></tr>
+<tr><td>上段脊柱</td><td>0.75</td><td>60%，开始带动胸口</td></tr>
+<tr><td>锁骨、手臂、手</td><td>1</td><td>80%，主要跟随开火</td></tr>
+<tr><td>头部</td><td>0.5</td><td>40%，剩下可交给观察方向修正</td></tr></tbody></table></div>
+<p>上表展示简化的局部覆盖规则，<strong>有效权重 = 动作层总权重 × 该骨骼的遮罩值</strong>。很多引擎还允许按整棵子树选骨、按深度渐变，或在模型空间混旋转。制作时务必试一遍极端情况，比如下蹲跑、侧移、陡角度瞄准。</p>
+<h3>第二步，区分覆盖和加法</h3>
+<p><strong>覆盖（Override）</strong>在两个目标姿势之间选比例。想从空手跑换到持物跑，手臂有明确的新姿势，适合覆盖。<strong>加法（Additive）</strong>取某段动作相对参考姿势的变化量，把变化叠到已经算好的姿势上。呼吸、受击抖动、后坐力常这样做。</p>
+<p>例如瞄准角度现在是向上 20°，开火素材中的参考角 5°、弹起时 13°，差值为 8°。以 50% 加到瞄准上是 <strong>24°</strong>。若把 13° 当绝对角度覆盖一半，结果是 <strong>16.5°</strong>，枪口反而下压。这个一维角度算例说明为什么要指定参考姿势。三维里需要按约定空间组合旋转差。</p>
+<h3>第三步，按顺序把图接起来</h3>
+<pre>基础移动姿势 A ──────────────┐
+      └→ 上身插槽提供动作 B ────┴→ 按遮罩混合
+                                    ↓
+                            瞄准偏移 ＋ 后坐力
+                                    ↓
+                       全身插槽（翻滚、击倒）
+                                    ↓
+                          手脚 IK → 最终姿势</pre>
+<p>一份基础跑步只采样一次。开火层淡出时，下面一直在继续走。全身翻滚放在后面，可以暂时接管前面的结果。翻滚时若还强制把左手锁在枪上，可能把胳膊拉穿身体。因此手脚 IK 也需要可调权重，随动作阶段关闭和恢复。</p>
+<div class="tip"><b>给自己的检查题</b>把开火层拉到 0，应该只剩跑步。拉到 100%，应只有遮罩内的部分采用开火姿势。再暂停看同一个时刻，比较根、膝盖、脚踝和枪口。这样能定位错误发生在哪一层。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-slots-in-unreal-engine">Epic · 插槽与分组 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprint-blend-nodes-in-unreal-engine">Epic · 分层与混合节点 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-curves-in-unreal-engine">Epic · 动画曲线 ↗</a></div>
+<div class="quiz" data-answer="1" data-why="该简化模型把两个系数相乘，0.75 × 0.4 = 0.3。"><div class="kicker">随堂练习 / 07</div><strong>胸部的遮罩值 0.75，上身层只淡入到 40%，有效覆盖是多少？</strong>
+<button>A　75%</button><button>B　30%</button><button>C　40%</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c8" data-name="蒙太奇、插槽与打断" data-group="Ⅱ　动作控制">
+<div class="kicker">第 08 课　/　Ⅱ　动作控制</div>
+<h2>翻滚播到一半，还能开火吗？</h2>
+<p class="intro">普通跑步能循环很久。翻滚、换弹、连击却有明确的开始和结束，某些时刻能打断，某些时刻只能等。为这些动作单独编排一条有分段、有规则的时间轴，就容易管理了。</p>
+<h3>这里的“蒙太奇”指什么？</h3>
+<p>电影里的蒙太奇常指镜头的组接。UE 里的<strong>动画蒙太奇（Animation Montage）</strong>是一种动作编排资产。制作者把一个或多个动画片段排在时间轴上，标出可以跳转或重复的段，声明通过哪个插槽播放，添加时间通知。Falx 报告用 <strong>Action</strong> 表示计划提供的简化动作能力。</p>
+<div class="tbl"><table><thead><tr><th>名字</th><th>用翻滚解释</th><th>容易误解的地方</th></tr></thead><tbody>
+<tr><td>Clip 片段</td><td>动作师做好的前滚素材</td><td>同一素材可以被多个动作编排引用</td></tr>
+<tr><td>Section 段</td><td>准备、位移、恢复</td><td>段是时间范围，不一定对应独立文件</td></tr>
+<tr><td>Slot 插槽</td><td>FullBody，全身动作在图中进入的位置</td><td>插槽提供姿势，影响哪些骨骼还取决于图和遮罩</td></tr>
+<tr><td>Group 动作组</td><td>同组全身动作竞争播放权</td><td>跨组也可能有互斥规则，不能只看名字</td></tr>
+<tr><td>Window 时间窗</td><td>恢复期允许开火取消</td><td>窗口只说明时间资格，玩法仍要查弹药等条件</td></tr>
+<tr><td>Token 播放令牌</td><td>本次翻滚的独立编号</td><td>连续翻滚两次，旧结束消息不能停掉新翻滚</td></tr></tbody></table></div>
+<figure class="lab"><div class="lt"><i>实验 10</i>把打断请求放到不同位置<button class="reset">重置</button></div>
+<canvas id="montage" role="img" aria-label="把打断请求放到不同位置" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>橙线是请求时刻，白线是播放头。点击定格分解图，先看完整翻滚。依次试“过早开火”“恢复期开火”“强制受击”。重播观察分支。人物位置用于展示时间进程，本图直接切换姿势以突出打断时刻。</figcaption></figure>
+<p>本例把进度 0–18% 作为准备，18–68% 作为位移，68% 起允许普通开火取消。42% 的开火请求会被拒绝，74% 会被接受，受击始终可强制打断。这是本课选择的一套玩法规则。格斗游戏也可允许提前输入，缓存到窗口打开再触发，此时还要规定多久过期。</p>
+<h3>再编一个能分支的换弹动作</h3>
+<ol><li><strong>做三段。</strong> Start 抬起武器，Insert 装入一发，End 放回。声明 Start 结束去 Insert。把组合放到上身插槽。</li>
+<li><strong>放两个不同的时间点。</strong> Insert 播到 60% 发出装入请求，到段末检查是否继续。玩法确认还有备用弹且弹匣未满，才实际转移一发。</li>
+<li><strong>定义分支。</strong> 还有空间、还有备用弹且玩家继续换弹，就跳回 Insert。否则去 End。设置最大循环次数或退出条件，避免永远卡住。</li>
+<li><strong>试着打断。</strong> 40% 被击倒，这一发尚未提交。80% 被击倒，已提交的一发保留。清除本次播放的持续窗口与待执行请求，下一次从规定入口重新开始。</li></ol>
+<h3>为什么不把所有情况都做成状态？</h3>
+<p>只考虑站、走、跑三种移动和空手、开火、换弹三种上身行为，就有九种组合。再加蹲伏会继续翻倍。让移动状态机负责持续行为，让分段动作负责请求、打断和收尾，再通过插槽和遮罩组合，可以分别调试两条逻辑。</p>
+<div class="tip warn"><b>打断时要收拾什么</b>令旧播放令牌失效，关闭仍开启的持续区间，归还根运动控制权，取消未提交的请求，按规则淡出姿势，通知跟随特效停止。若两条路径都能调用结束处理，确保它只生效一次。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-montage-in-unreal-engine">Epic · 动画蒙太奇 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-slots-in-unreal-engine">Epic · 插槽与分组 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-notifies-in-unreal-engine">Epic · 动画通知 ↗</a></div>
+<div class="quiz" data-answer="1" data-why="插槽名只是标识。图上还需要分层混合、遮罩和正确的接线顺序。"><div class="kicker">随堂练习 / 08</div><strong>把开火蒙太奇送进叫 UpperBody 的插槽，为什么腿还是停了？</strong>
+<button>A　动作文件必须拆成两半</button><button>B　插槽后没有正确应用骨骼遮罩</button><button>C　蒙太奇只能全身播放</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c9" data-name="通知、曲线与事件" data-group="Ⅱ　动作控制">
+<div class="kicker">第 09 课　/　Ⅱ　动作控制</div>
+<h2>跳过了开火那一帧，少打一发吗？</h2>
+<p class="intro">一句“播到这里时做点事”其实藏着三个问题。时间有没有经过这个点？这个动作还有没有资格？做过一次的事情会不会再做一遍？</p>
+<div class="tbl"><table><thead><tr><th>时间轴上的东西</th><th>表达的问题</th><th>例子</th></tr></thead><tbody>
+<tr><td>Notify 点通知</td><td>刚才有没有跨过这一刻</td><td>脚步声、抛壳、申请发射</td></tr>
+<tr><td>Notify State 持续通知</td><td>何时进入、何时退出，期间做什么</td><td>拖尾、可取消窗口、近战检测期</td></tr>
+<tr><td>Curve 连续曲线</td><td>现在取多大的数值</td><td>脚掌锁定 0.8、后坐力 0.3</td></tr>
+<tr><td>Sync Marker 同步标记</td><td>两个动作进行到哪里了</td><td>左脚落地、右脚落地</td></tr>
+<tr><td>Section 分段</td><td>从哪一段跳到哪一段</td><td>换弹循环跳到结束</td></tr></tbody></table></div>
+<figure class="lab"><div class="lt"><i>实验 11</i>跳帧、循环与倒放<button class="reset">重置</button></div>
+<canvas id="notify" role="img" aria-label="跳帧、循环与倒放" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>演示片段每 200 毫秒循环一次，每轮第 100 毫秒有请求。先试 80 → 125，再试 100 → 125、80 → 535 和倒放。把推进方式改成“只拖预览”，观察同样的区间会不会正式开火。</figcaption></figure>
+<h3>从一条小规则开始</h3>
+<p>如果程序只写“当前时间等于 100 毫秒时开火”，从 80 跳到 125 就永远错过了。正放时改问 <strong>上次时间 &lt; 事件时间 ≤ 这次时间</strong>。数学里写作 (上次, 这次]，小括号排除左端，方括号包含右端。从 80 到 100 会处理一次，紧接着从 100 到 125 不会再算它。倒放时用 [这次, 上次)，按时间倒序扫描。是否允许倒放改变游戏状态要另外规定。</p>
+<p>跨循环时保留轮次。把 80 → 535 展开来，依次经过 100、300、500 毫秒。每一轮都是同一个标记，轮次分别为 0、1、2。只把 535 对 200 取余得到 135，就会错误地以为只经过了一次。</p>
+<ol><li><strong>首次进入。</strong> 时间为零的事件单独处理一次。若末端和下一轮零点表示同一脚步，制作时只留一个归属。</li>
+<li><strong>整段跨过窗口。</strong> 例如从 110 到 190，跨过 120–180。按顺序产生进入与退出，不能只问终点是否仍在区间。若在 140 被打断，立即取消该窗口，之后的自然结束不得重复。</li>
+<li><strong>跳段和拖动。</strong> 正常播放只扫描真正经过的部分。跳过一段换弹时间时，要明确是否补发。预览时允许看姿势和标记，但隔离正式扣弹、伤害和存档。</li>
+<li><strong>混合和冲突。</strong> 走跑混合可以指定同步组主片段负责脚步。动作打断与开火落在同一时刻，应规定优先级及稳定顺序，不能让线程完成顺序决定结果。</li></ol>
+<h3>“刚好到点”和“允许开火”是两件事</h3>
+<p><strong>Gameplay</strong> 指管理游戏规则的逻辑。它知道角色是否存活、枪里是否还有弹药。动画只知道时间点被跨过。即时射击可在输入获准时就确认射击，动画跟着这次射击播放。动作驱动射击则等到指定标记，再由玩法复核弹药、状态和令牌。一个动作要约定一种扣弹路径。</p>
+<div class="flow"><span>动画提出请求</span> → <span>玩法校验资格</span> → <span>确认射击 ShotId</span> → <span>弹道或射线检测</span> → <span>结算伤害</span> → <span>播放相应特效</span></div>
+<details><summary>工程读法 · 如果一次更新横跨多个事件</summary><p>把“属于哪个世界、哪一代实体、哪一次动作、哪个片段版本、哪一轮、哪个事件”组合成可去重的身份。另记模拟步号、步内发生时刻、挂点及载荷。两个不同片段若都在表达同一次射击，还要共享同一个玩法射击请求标识。</p><p>80 → 125 跨越 100 时，事件在区间内的比例是 (100 − 80) ÷ (125 − 80) ≈ 44.4%。若枪口在快速移动，可在这一刻单独采样所需骨链，或评估用两端模拟姿势插值的误差。不能只用晚到的屏幕画面来定命中。</p></details>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-notifies-in-unreal-engine">Epic · 动画通知 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-curves-in-unreal-engine">Epic · 动画曲线 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://docs.rs/bevy_animation/latest/bevy_animation/">Bevy · 动画模块 ↗</a></div>
+<div class="quiz" data-answer="2" data-why="起点和终点都在窗口外，但中间完整经历了开始和结束。"><div class="kicker">随堂练习 / 09</div><strong>从 110 ms 一次更新到 190 ms，窗口是 120–180 ms，要记录什么？</strong>
+<button>A　什么也不做</button><button>B　只记录进入</button><button>C　依次记录进入与退出</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c10" data-name="反向运动学 IK 与脚底" data-group="Ⅲ　环境与目标">
+<div class="kicker">第 10 课　/　Ⅲ　环境与目标</div>
+<h2>只告诉角色手要放哪儿，手肘怎么弯？</h2>
+<p class="intro">伸手按住桌面上的一点，手指别动，把身体往后挪。为了让手指留在原地，肩和肘会自动调整。动画师想把这种“保持接触”的任务交给程序，就会用到 IK。</p>
+<p><strong>反向运动学（Inverse Kinematics，IK）</strong>从末端目标反推关节。正向运动学 FK 给肩、肘的角度，算手腕到哪里。IK 给手腕应该去的位置，算出肩、肘该怎么弯。通常先用片段和 FK 得到一个自然的起始姿势，再按需要修正。二者会在一帧里一起出现。</p>
+<figure class="lab"><div class="lt"><i>实验 12</i>直接拖准星，试着让腕关节接住它<button class="reset">重置</button></div>
+<canvas id="reach" role="img" aria-label="直接拖准星，试着让腕关节接住它" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先切到 FK，拖动橙色目标，手不追它。换回 IK，慢慢绕肩画圈。再试“镜像解”“过近”和“过远”。两根骨的长度始终固定。手机也可以用下面的水平、垂直滑条。</figcaption></figure>
+<h3>不用三角函数也能理解的两段骨 IK</h3>
+<ol><li>画一个点 S 当肩，另一个点 T 当手腕目标。上臂长 30 cm，前臂长 25 cm。肘离肩只能是 30 cm，所以可能的肘位置全在以 S 为圆心的圆上。</li>
+<li>肘离手腕又必须是 25 cm。以 T 为圆心再画一个半径 25 cm 的圆。<strong>两个圆的交点就是肘的位置</strong>。挑一个弯曲方向合适的交点，再让上臂和前臂各自指向下一关节。</li>
+<li>若 ST 大于 55 cm，手伸直也不够。若 ST 小于 5 cm，完全折回来也够不到。没有交点时，可停在最近的可达位置、移动肩或让人迈步。是否允许骨骼拉伸要事先决定。</li>
+<li>两个交点都合法时怎么办？给肘一个偏好的方向。三维里常用一个额外的 <strong>Pole / Joint Target（弯曲方向参考点）</strong>，规定肘或膝盖应该往哪侧弯。快伸直时解容易翻面，可保留上一帧弯曲平面，并避免长期完全伸直。</li></ol>
+<p>这里说“两段骨”，其实涉及肩、肘、腕三个关节。腿对应髋、膝、踝。若还要求手掌贴平桌面，位置以外还要指定手的朝向，加上腕部关节限制。能到达不代表姿势看起来舒服。</p>
+<details><summary>工程读法 · 本页拖动实验如何计算</summary><p>设两节长度为 a、b，肩到目标的距离 d 限制在 </p><p>a − b</p><p> 和 a + b 之间。沿目标方向取单位向量 u，再取与它垂直的单位向量 v。肘沿 u 方向的距离 h = (a² − b² + d²) ÷ (2d)，偏离中线的距离 k = √(a² − h²)。肘位置就是肩 + h × u ± k × v。正负号给出两种解。</p><p>实际还要处理零距离、浮点舍入和关节极限。本例用两节约 39.3、33 厘米的平面骨，目标原点在肩部。上面的 30、25 是方便画圆的纸笔例题。</p></details>
+<h3>脚底 IK，先找地面，再修腿</h3>
+<figure class="lab"><div class="lt"><i>实验 13</i>给原来的站姿加一级台阶<button class="reset">重置</button></div>
+<canvas id="foot" role="img" aria-label="给原来的站姿加一级台阶" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>左图保持原动作，右图根据台阶抬脚。把台阶调到 30 cm，先关掉 IK，再慢慢开到 100%。留意髋部位置没有被台阶一起抬高，膝盖却弯了。</figcaption></figure>
+<p>游戏里的地面通常没有给你一个现成的高度数值。常见做法是在预计落脚点上方发出向下的查询，得到接触点和地面法线（垂直于表面的方向）。脚踝目标要加上鞋底厚度。脚掌按坡度旋转，并限制最大角度。两腿都够不着时，先有限度地调整骨盆再解两膝。</p>
+<div class="tbl"><table><thead><tr><th>现象</th><th>可能原因</th><th>可以试的修正</th></tr></thead><tbody>
+<tr><td>摆动腿贴着台阶拖行</td><td>全周期锁脚</td><td>只在承重附近把接触曲线升到 1，抬腿前淡出</td></tr>
+<tr><td>踩上地面仍然滑</td><td>每帧重新选落点</td><td>接触开始时保存目标，在支撑期维持锁定</td></tr>
+<tr><td>站在升降台上脚落后</td><td>始终固定在世界空间</td><td>把接触点存成相对平台的位置，再随平台更新</td></tr>
+<tr><td>跨过台阶膝盖猛翻</td><td>接近伸直，方向不稳定</td><td>检查弯曲参考、髋高、长度和最大伸展限制</td></tr>
+<tr><td>脚底在碎石上抖</td><td>法线和高度噪声太大</td><td>限制每步修正量、平滑目标，丢失地面时渐退</td></tr></tbody></table></div>
+<p><strong>足底 IK</strong>擅长调节接触位置和朝向。<strong>锁脚（Foot Lock）</strong>强调接触期间固定落点。若移动速度和步幅长期不一致，先处理根本的速度差。否则腿会被拉到极限，最终只能突然滑回来。</p>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprint-two-bone-ik-in-unreal-engine">Epic · 两段骨骼 IK ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/control-rig-in-unreal-engine">Epic · Control Rig ↗</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/guillaumeblanc/ozz-animation">ozz-animation · 运行库 ↗</a></div>
+<div class="quiz" data-answer="2" data-why="最远只有 55 cm。可以移动身体、换动作，或接受剩余误差。"><div class="kicker">随堂练习 / 10</div><strong>上臂 30 cm、前臂 25 cm，肩不动、不拉伸。目标离肩 60 cm 怎么办？</strong>
+<button>A　改变肘朝向就够了</button><button>B　增大动画帧率</button><button>C　承认差 5 cm 再调整身体</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c11" data-name="双手握持、挂点与特效" data-group="Ⅲ　环境与目标">
+<div class="kicker">第 11 课　/　Ⅲ　环境与目标</div>
+<h2>枪口闪光为什么落后了一帧？</h2>
+<p class="intro">角色已经端起武器，画面却有三种错位。武器脱离手掌，辅助手抓空，开火闪光跟不上枪口。它们看起来都像“手没对上”，实际要查三个不同的环节。</p>
+<p><strong>挂点（Socket）</strong>是骨骼或物体上的一个命名坐标系，带位置和朝向。例如右手有握持挂点，武器上有前握把和枪口挂点。换武器时更换武器自己的局部偏移，角色仍然只需要知道“找到前握把”和“找到枪口”。</p>
+<figure class="lab"><div class="lt"><i>实验 14</i>让枪口与闪光暂时错一拍<button class="reset">重置</button></div>
+<canvas id="socket" role="img" aria-label="让枪口与闪光暂时错一拍" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先选“故意落后”，再调仰角。橙点读取较早的挂点，青圈读取当前枪口。改回本帧，两个点重合。松开辅助手查看黄点。本图刻意放大延迟，握持位置用两段骨求解，未模拟手指抓握。准星在快速转向时最容易分开。</figcaption></figure>
+<h3>一只手先做主，另一只手去配合</h3>
+<ol><li><strong>先算身体。</strong> 使用基础移动、上身持物、瞄准和后坐力，得到胸口、主手和手腕的朝向。</li>
+<li><strong>让主手带武器。</strong> 把武器握把对齐主手的握持挂点。得到武器在模型或世界中的位置，就能找到随武器移动的前握把。</li>
+<li><strong>辅助手再追上。</strong> 把前握把换算到 IK 所需的坐标空间，以上臂、前臂解出手腕。处理手掌朝向，给手肘一个合理的弯曲方向。</li>
+<li><strong>刷新受影响的子树。</strong> 重新计算被修正关节的后代。必要时更新武器变换，再读最终枪口。在这一帧使用同一套姿势画角色和特效。</li>
+<li><strong>把“在哪里”和“何时出现”拆开。</strong> 挂点提供位置。玩法确认的射击记录决定闪光是否出现。击中目标后，火花取实际碰撞点、法线和材质。</li></ol>
+<p>若左右手都要求武器先跟自己走，同时又要求自己去追武器，就产生循环依赖。指定主手能让第一版稳定工作。更复杂的长武器可以让身体、武器和双手同时参与约束求解。</p>
+<h3>自己算一次世界挂点</h3>
+<p>角色站在世界 x = 10 米，手相对角色向前 0.4 米，枪口相对手再向前 0.5 米。都朝世界正 x 时，枪口在 10.9 米。若角色原地转身，枪口就在 9.1 米。若武器还相对手转了一次，就得沿着武器自己的前方再走那 0.5 米。</p>
+<pre>挂点世界变换 = 角色世界变换 × 当前骨骼模型变换 × 挂点局部偏移
+蒙皮调色板项 = 当前骨骼模型变换 × 逆绑定矩阵</pre>
+<p>把这两行并排读一遍。绑定姿势时，调色板项可能接近单位矩阵，也就是对顶点几乎不做改变。此时手离身体仍然很远。直接从调色板取平移当作握把位置，常常会得到完全错误的答案。</p>
+<div class="tip"><b>让烟雾留下来</b>闪光可以短暂跟随枪口。已经喷出的烟通常应从出生点留在世界里，也可以先跟随再脱离。若每一团旧烟都随手转，整条烟会像硬杆一样被拎走。若烟雾要跨区域存活，还要为它指定新的所有者。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/skeletal-mesh-sockets-in-unreal-engine">Epic · 骨骼挂点 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprint-two-bone-ik-in-unreal-engine">Epic · 两段骨骼 IK ↗</a></div>
+<div class="quiz" data-answer="0" data-why="枪口提供发射起点，碰撞记录提供实际撞击点及表面方向。"><div class="kicker">随堂练习 / 11</div><strong>命中金属墙面的火花应从哪里生成？</strong>
+<button>A　实际碰撞点</button><button>B　枪口挂点</button><button>C　手腕蒙皮矩阵</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c12" data-name="根运动、碰撞与 Warping" data-group="Ⅲ　环境与目标">
+<div class="kicker">第 12 课　/　Ⅲ　环境与目标</div>
+<h2>翻滚想走三米，墙只让走一米六</h2>
+<p class="intro">动画师做了一段向前翻滚。镜头里角色过去了，控制碰撞的身体却留在原地。更糟的情况是身体和动画都走了一次，人物一下窜出去两倍远。</p>
+<h3>先选谁负责把人移走</h3>
+<p><strong>根运动</strong>指从动作的运动根中提取位移和转向。角色控制器是负责把移动请求变成真实移动的逻辑，通常用简化的胶囊形碰撞体代表身体。向前移动前，要检查这段路径会不会撞墙或被地面挡住。报告推荐让动画提供期望值，让控制器结合物理结果统一写回角色根位姿。</p>
+<figure class="lab"><div class="lt"><i>实验 15</i>把墙拖近，再故意重复加一遍<button class="reset">重置</button></div>
+<canvas id="root" role="img" aria-label="把墙拖近，再故意重复加一遍" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>按“对照终点”。允许走到 1.6 m 时，橙线 3 m、绿线 1.6 m。选择“错误地再加一次”，比较人物和绿点。墙的位置给身体留了余量。这里只沿一条直线限制位移，不模拟真实碰撞。</figcaption></figure>
+<div class="tbl"><table><thead><tr><th>模式</th><th>适合先做的事情</th><th>谁负责移动</th></tr></thead><tbody>
+<tr><td>InPlace 原地</td><td>摇杆走跑，随时转向</td><td>玩法给速度，控制器移动</td></tr>
+<tr><td>ExtractOnly 只提取</td><td>核对素材距离和朝向</td><td>仅记录动画建议，不自动驱动角色</td></tr>
+<tr><td>ApplyPlanar 平面</td><td>翻滚、闪避、突进</td><td>提取水平位移和可选偏航，高度交给物理</td></tr>
+<tr><td>ApplyFull 完整</td><td>有专门控制规则的攀爬</td><td>允许使用完整根变换，仍做碰撞检查</td></tr>
+<tr><td>保留源姿势</td><td>预览运动根本来的轨迹</td><td>画出原始动画，不能据此认定已移动碰撞体</td></tr></tbody></table></div>
+<h3>一次更新到底取多少？</h3>
+<p>第 0.2 秒根已向前 0.4 m，第 0.3 秒到 0.55 m，这一小步只申请 <strong>0.15 m</strong>。碰到墙，只走成 0.03 m，就记录被阻挡 0.12 m。角色留在物理允许的位置。之后可以提前恢复或接一个撞墙动作，若把差额累积成“以后必须补跑的距离”，一离开墙就可能突然前冲。</p>
+<p>提取水平移动后，姿势里要把已交给控制器的这部分去掉，否则画面中模型会再走一次。保留没有提取的骨盆起伏。Falx 预览按 XZ 水平面和 Y 高度观察。跨引擎抄公式之前，先核对轴向、单位和朝向。</p>
+<details><summary>工程读法 · 旋转和循环怎么办</summary><p>根随时间的变换记作 Q(t)。从 t₀ 到 t₁ 的局部增量是 Q(t₀)⁻¹ × Q(t₁)，再按角色朝向转到世界。仅在没有旋转且空间相同时，位置相减才足够。</p><p>循环长 1 秒，向前匀速走 2 米，从 0.9 秒跨到下一轮 0.1 秒，正确增量是本轮剩下 0.2 米加新一轮 0.2 米，即前进 0.4 米。直接用 0.2 − 1.8 会得到后退 1.6 米。带转向时按先后组合每段的变换。</p></details>
+<h3>运动扭曲 Motion Warping</h3>
+<p>已有一段跨越动作，录制时向前 2 米，这次平台边缘在 2.5 米。选定一段允许调整的时间，在其中渐渐多走 0.5 米，就能保留主要动作并对准环境。做法同样适用于靠近椅子坐下、走到门前或朝扶手转身。</p>
+<figure class="lab"><div class="lt"><i>实验 16</i>同一个跨步，换不同的落点<button class="reset">重置</button></div>
+<canvas id="warp" role="img" aria-label="同一个跨步，换不同的落点" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>暂停在末尾，对比关闭和开启。目标设到 3.2 m，超过示例允许的偏差，程序拒绝修正。绿线是目标，橙点是原轨迹。此图不执行碰撞判定。</figcaption></figure>
+<p>示例在进度 20% 至 75% 内，把差额从 0 平滑增加到目标偏移，之后保持差额。调整太大会拉长支撑期并造成脚滑。实际制作需定义目标在哪、可调哪些轴、最大改多少、窗口期间目标移动怎么办、受阻怎么办。先改运动提案，再交给碰撞处理，不能在物理算完后把角色拉穿墙。</p>
+<div class="tip"><b>区分三个相似的词</b>Root Motion 从现有动作读出该走多远。Motion Warping 把已选动作的路径稍作调整。Motion Matching 从候选动作中寻找接下来最合适的一段。三者解决的问题不同，可以在同一个系统里配合。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/root-motion-in-unreal-engine">Epic · 根运动 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-warping-in-unreal-engine">Epic · 运动扭曲 ↗</a></div>
+<div class="quiz" data-answer="0" data-why="物理确认 3 cm，另外 12 cm 是阻挡误差，不能自动叠回角色。"><div class="kicker">随堂练习 / 12</div><strong>翻滚一步想走 15 cm，物理只允许 3 cm。角色根最终前进多少？</strong>
+<button>A　3 cm</button><button>B　15 cm</button><button>C　18 cm</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c13" data-name="重定向与 Control Rig" data-group="Ⅲ　环境与目标">
+<div class="kicker">第 13 课　/　Ⅲ　环境与目标</div>
+<h2>同一套动作，能给长腿和短腿的人用吗？</h2>
+<p class="intro">把一个高个子的动作交给矮个子角色。关节都找对了，两只脚却在地面上滑。拿杯子的手离杯子还差一点。问题出在“骨骼转同样的角度”和“手脚到同样的位置”并不等价。</p>
+<figure class="lab"><div class="lt"><i>实验 17</i>两种腿长，同一个走路周期<button class="reset">重置</button></div>
+<canvas id="retarget" role="img" aria-label="两种腿长，同一个走路周期" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>把目标腿长设成 75%，比较选择“照搬原距离”和“按腿长同比缩放”时右侧的前进距离。恢复到 100% 看两者何时一致。下方线段代表一整个周期的根位移。</figcaption></figure>
+<p>在图里，源步幅按一周期 1.4 米估算。腿长变成 75%，保持相似角度，预期前进约 1.05 米。如果仍把根推 1.4 米，便多了 0.35 米。按比例缩放能解决这个简化例子。真实人形的腿、臂、躯干比例都可能不同，楼梯高度和门把手位置也不会跟着缩小。</p>
+<h3>先判断是重映射还是重定向</h3>
+<div class="tbl"><table><thead><tr><th>两份角色数据的关系</th><th>处理方法</th><th>验收重点</th></tr></thead><tbody>
+<tr><td>同一骨架，换外套</td><td>共用姿势，各自生成蒙皮调色板</td><td>衣服权重与关节映射</td></tr>
+<tr><td>骨架一致，节点序号重排</td><td>按稳定身份重建索引映射</td><td>左右、父子、手指和挂点</td></tr>
+<tr><td>骨架比例或参考姿势不同</td><td>做重定向 Retargeting</td><td>手脚接触、肩膀方向、根距离</td></tr>
+<tr><td>额外扭转骨、缺少脊柱段</td><td>按语义骨链传递动作并分配旋转</td><td>肩肘扭曲、膝盖朝向、缺骨降级</td></tr></tbody></table></div>
+<h3>怎样做一遍离线重定向</h3>
+<ol><li><strong>对齐静态参考。</strong> 标出源与目标的骨盆和运动根。统一尺度、前方、左右、局部轴。先把 T Pose 和 A Pose 对齐，避免每一帧肩膀都抬高。</li>
+<li><strong>建立语义链。</strong> 例如左肩到左手、右髋到右踝、骨盆到胸。两条脊柱链可以有不同节数。多出的扭转骨要规定如何分摊旋转。</li>
+<li><strong>转移动作变化。</strong> 从源参考姿势取旋转变化，换到目标参考轴。保留目标骨长，独立决定如何缩放根运动和骨盆平移。</li>
+<li><strong>再保接触。</strong> 给支撑脚设置地面目标，手对齐道具，必要时用 IK 和骨盆补偿。对超出可达范围的姿势挑选替代动作或人工修正。</li>
+<li><strong>烘焙并回放。</strong> 输出到目标骨架，逐段检查急停、转身、蹲伏、拿物和接地。观察参考姿势、根轨迹与最终动作三者，避免把误差带进整个动作库。</li></ol>
+<p><strong>离线</strong>表示发布游戏前已算好并保存结果，能逐段修正，运行时负担小。<strong>实时</strong>表示游戏中每次根据当前角色求解，更灵活，也更耗计算资源。报告把同骨架复用放在首期，再逐步做跨比例的离线重定向。</p>
+<h3>Control Rig 能做什么？</h3>
+<p>这是 UE 中组织控制器、约束和求解逻辑的制作与运行工具。可以暴露一个“左手目标”让动画师拖，内部再驱动整条骨链。让眼睛看向目标是 Look At，让一根骨复制另一根骨的姿势是 Copy Bone。Two Bone IK 是其中可用的一类解法。复杂绑定还可能提供前后向求解、烘焙和姿势编辑。</p>
+<details><summary>更长的骨链与物理姿势</summary><p>CCD 可以从靠近末端的关节开始，逐个转向目标并重复迭代。FABRIK 在末端和根之间往返调整关节位置，同时保持段长。全身 IK 需要协调多个目标和优先级，例如双脚贴地时身体前倾去够东西。</p><p>布娃娃 Ragdoll 把部分或全部身体交给带关节约束的物理刚体。恢复时需要把物理姿势与起身动画对齐并渐变，还要规定每根骨此刻归谁控制。面部形变 Morph Target 则可用权重改变顶点形状，和骨骼旋转是不同的数据通道。</p></details>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/ik-rig-animation-retargeting-in-unreal-engine">Epic · IK 重定向 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/control-rig-in-unreal-engine">Epic · Control Rig ↗</a><a target="_blank" rel="noopener noreferrer" href="https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html">glTF 2.0 · 规范 ↗</a></div>
+<div class="quiz" data-answer="1" data-why="先按稳定身份重建对应表。骨长与参考姿势相同，通常无需跨比例重定向。"><div class="kicker">随堂练习 / 13</div><strong>只把同一骨架的关节重新排序，参考姿势和拓扑没变。先做哪一步？</strong>
+<button>A　重录动作</button><button>B　重映射关节索引</button><button>C　放大角色根运动</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c14" data-name="Motion Matching 动作匹配" data-group="Ⅲ　环境与目标">
+<div class="kicker">第 14 课　/　Ⅲ　环境与目标</div>
+<h2>想急转弯，应该接哪一帧？</h2>
+<p class="intro">你正在向前跑，左脚刚踩实，玩家突然把摇杆推向右边。动作库里有两个右转动作，一个从左脚起，一个从右脚起。只看“右转”这个名字，可能刚切过去就换了支撑脚。只看现在的姿势，又可能继续直跑，迟迟不转。</p>
+<p><strong>动作匹配（Motion Matching，也译运动匹配）</strong>把两个问题放在一起考虑。哪个候选起点与我此刻的身体最接近？从那里继续播放，接下来走出的路径和我想走的有多像？程序从已准备的动作数据里选出代价低的时刻，从那里往后播，再平滑衔接。最朴素的实现只需要比较数字，能在没有神经网络的情况下工作。</p>
+<figure class="lab"><div class="lt"><i>实验 18</i>亲手改变一次数据库检索<button class="reset">重置</button></div>
+<canvas id="match" role="img" aria-label="亲手改变一次数据库检索" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先按“继续直行”，再按“急右转”。把支撑脚从左换到右，观察 C 和 F 交换名次。恢复左脚，移除急右转样本。再把轨迹权重拖到 0。左边俯视图上方为起始前方，橙色虚线是期望，绿色实线是入选路径。中间是对应步态示意。</figcaption></figure>
+<h3>这次演示到底搜了什么？</h3>
+<p>这里把几千个候选时刻缩成六条方便核算的记录。A 表示接着播当前动作。B 至 F 表示跳到其他片段的指定时刻。每条记录都有一个未来方向、速度、支撑脚和相对当前姿势的简化差异。实际系统通常会让一个片段的许多采样时刻都成为候选。</p>
+<div class="tbl"><table><thead><tr><th>候选</th><th>未来转角</th><th>速度 m/s</th><th>支撑脚</th><th>姿势差</th></tr></thead><tbody>
+<tr><td>A 直行</td><td>0°</td><td>3</td><td>左</td><td>0.25</td></tr>
+<tr><td>B 左转</td><td>−70°</td><td>3</td><td>左</td><td>0.64</td></tr>
+<tr><td>C 右转</td><td>70°</td><td>3</td><td>右</td><td>0.15</td></tr>
+<tr><td>D 缓右</td><td>34°</td><td>2</td><td>左</td><td>0.31</td></tr>
+<tr><td>E 刹停</td><td>0°</td><td>0</td><td>左</td><td>0.47</td></tr>
+<tr><td>F 右转</td><td>70°</td><td>3</td><td>左</td><td>0.70</td></tr></tbody></table></div>
+<p><strong>代价（Cost）越小越好。</strong> 差异先按各自尺度换算，再平方，避免正负相消。权重表示你愿意为哪一项误差付出更高代价。下面是本页实际采用的教学公式，数值用于让你能手算，正式项目需根据数据分布重新设计。</p>
+<pre>姿势项 = 姿势差²
+接触项 = 支撑脚相同取 0，否则取 0.56
+轨迹项 = 轨迹权重 × [(转角差 ÷ 90°)² + (速度差 ÷ 3)²]
+切换项 = 继续当前 A 取 0，跳到其他候选取 0.12
+总代价 = 姿势项 + 接触项 + 轨迹项 + 切换项</pre>
+<h3>手算一次，验证你看到的第一名</h3>
+<p>选择“急右转”，要求右转 70°、3 m/s、左脚支撑，轨迹权重 2。C 和 F 的轨迹都合适，分数差在哪儿？</p>
+<ul><li><strong>C</strong> 的身体姿势很像，但踩错脚。0.15² + 0.56 + 0 + 0.12 = <strong>0.7025</strong>。</li>
+<li><strong>F</strong> 的姿势差大一点，脚却对了。0.70² + 0 + 0 + 0.12 = <strong>0.6100</strong>，胜过 C。</li>
+<li><strong>A</strong> 不需要切换，可还是直走。0.25² + 0 + 2 × (70 ÷ 90)² ≈ <strong>1.2724</strong>。</li>
+<li>去掉 C、F，<strong>D</strong> 的代价约 0.7583，成为折中的缓右转。检索只能使用库里已有的动作。</li></ul>
+<p>再把支撑脚改成右脚，C 的代价降到 0.1425。如果只在意姿势、把轨迹权重设成 0，可能继续跑得很顺，却不再听方向输入。反过来只顾轨迹，也可能突然换脚或失去平衡。这是做动作匹配时最值得反复观察的取舍。</p>
+<h3>把六行表换成正式动作库</h3>
+<ol><li><strong>准备离线素材。</strong> 统一骨架、帧时间、坐标、单位和根运动。录进从静止起步、不同速度的循环、斜跑、左右转、急停、倒退和过渡。要覆盖不同支撑脚。记录缺口，别只数片段。</li>
+<li><strong>定义特征格式 Schema。</strong> 特征就是用来比较的数字。比如两脚相对根的位置与速度、髋速度、脚接触、过去轨迹、未来 0.2、0.4、0.6 秒的位置和朝向。库里的未来由录好的动作给出，运行时的未来由输入和运动模型预测。</li>
+<li><strong>构建 Pose Search 数据库。</strong> 逐个候选时刻提取特征，统一到角色局部坐标。按数据尺度标准化，避免厘米数值压倒米数值。保留原片段、时间、可用标签和剩余时长。片尾缺少未来数据的候选要排除或明确定义延伸规则。</li>
+<li><strong>运行时形成查询。</strong> 从最近几次实际姿势组成的历史估计当前速度。依据摇杆、加速度、障碍物预测未来路径。先按姿态类别、是否着地等硬条件过滤，再对可选集合打分。</li>
+<li><strong>比较继续和切换。</strong> 当前动作继续播也是候选。只有新结果好到值得跳转时才换，配合最短停留、查询间隔或切换惩罚，减少两段之间反复横跳。数据库大时可以考虑搜索索引，先用穷举做正确性对照。</li>
+<li><strong>平滑、观察、再查。</strong> 可交叉淡化，也可以用惯性过渡，把切换瞬间的姿势差和速度差在短时间内逐渐消掉。再检查脚底锁定、实际轨迹。调试器要能回放当时的查询、前几名成本、拒绝原因和最终切入时刻。</li></ol>
+<div class="tbl"><table><thead><tr><th>遇到的需求</th><th>先想到什么</th><th>还需要什么</th></tr></thead><tbody>
+<tr><td>只有走、跑两段，要连续调速</td><td>Blend Space</td><td>相位、标记和合适的步幅</td></tr>
+<tr><td>需要确定什么时候能取消翻滚</td><td>状态规则与 Action</td><td>时间窗与玩法权限</td></tr>
+<tr><td>已有大量连续转身和急停，手写过渡过多</td><td>Motion Matching</td><td>覆盖充分的库、查询历史和切换平滑</td></tr>
+<tr><td>对准不同距离的椅子</td><td>Motion Warping</td><td>移动权限、碰撞和接触 IK</td></tr></tbody></table></div>
+<div class="tip warn"><b>读报告时抓住这一点</b>Pose Search 是按特征检索候选姿势的能力。Motion Matching 把检索放进持续的决策与衔接过程。它可以接管“移动”状态内的选择，上层仍可保留受击、跳跃、死亡和开火规则。Pioneer 有 187 段动作只能说明数量，不能说明每种急转和支撑脚都有覆盖。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-matching-in-unreal-engine">Epic · 运动匹配 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/game-animation-sample-project-in-unreal-engine">Epic · 游戏动画示例 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-4-release-notes?application_version=5.4">Epic · 5.4 发行说明 ↗</a></div>
+<div class="quiz" data-answer="1" data-why="把当前脚相、候选脚相和接触代价放在一起看。若所需脚相缺失，单纯调权重也选不到。"><div class="kicker">随堂练习 / 14</div><strong>角色急转时左右脚老是突然换边，调试器里方向很准。先检查什么？</strong>
+<button>A　提高顶点数</button><button>B　检查支撑脚特征和素材覆盖</button><button>C　去掉全部姿势项</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c15" data-name="综合推演与玩法反馈" data-group="Ⅳ　读懂引擎方案">
+<div class="kicker">第 15 课　/　Ⅳ　读懂引擎方案</div>
+<h2>把一次奔跑、翻滚和开火连起来</h2>
+<p class="intro">先别看下面的表。想象你是负责排查问题的人。跑步没有问题，翻滚时碰到墙，恢复后枪口一闪，靶上却没有火花。你应该从哪条记录开始查？</p>
+<figure class="lab"><div class="lt"><i>实验 19</i>五秒演练，三种会改变结果的条件<button class="reset">重置</button></div>
+<canvas id="story" role="img" aria-label="五秒演练，三种会改变结果的条件" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先完整播放，再按“受阻点”“枪口”“命中点”。切成空弹匣，或改成翻滚中申请。对照射击与命中两个计数。图中假设有效射击必定击中固定靶，矮墙只阻挡翻滚。拖动会重算整条演练历史，方便重复观察。</figcaption></figure>
+<p>这个演练用五秒时间压缩一次完整流程，和第 8 课的独立动作采用不同的时间尺度。记住几个词。<strong>模拟</strong>负责规则认可的结果，<strong>表现</strong>负责玩家看到或听到的东西。<strong>权威</strong>表示遇到冲突时，哪套数据说了算。比如角色能否扣弹由玩法确认，枪口再亮也不能多扣一发。</p>
+<div class="tbl"><table><thead><tr><th>演练时刻</th><th>屏幕上看到什么</th><th>哪一方做决定</th></tr></thead><tbody>
+<tr><td>0–1.2 s</td><td>向前奔跑</td><td>控制器报告速度，移动图选择姿势，脚步标记可以触发扬尘</td></tr>
+<tr><td>1.2 s</td><td>进入翻滚</td><td>玩法检查体力与状态，动作层取得全身控制并创建播放令牌</td></tr>
+<tr><td>约 2.0 s</td><td>遇到矮墙</td><td>动画提出位移，控制器限制距离并报告阻挡。演示让翻滚完成剩余姿势</td></tr>
+<tr><td>2.8 s</td><td>进入举枪阶段</td><td>本例在允许的恢复期受理开火，提前提出的请求被拒绝且不排队</td></tr>
+<tr><td>3.0 s</td><td>枪口闪光</td><td>动作标记到点，玩法复核令牌与弹药，确认一发，给它唯一的 ShotId</td></tr>
+<tr><td>3.3 s</td><td>靶上火花</td><td>演练模拟弹道命中，游戏里应由真实检测提供撞击点。伤害结算和特效分别消费结果</td></tr>
+<tr><td>4.1 s</td><td>区域角色消失</td><td>停止接受请求，关闭窗口，销毁或转交跟随效果，释放资源持有关系</td></tr>
+<tr><td>4.55 s</td><td>重新进入</td><td>新实例从允许的状态开始，旧消息与旧画面历史全部失效</td></tr></tbody></table></div>
+<h3>从枪口到命中的三次检查</h3>
+<ol><li><strong>有射击确认记录吗？</strong> 没有就查取消窗口、动作令牌、弹药和事件区间。若记录缺失却看到闪光，说明表现可能错误地直接监听了请求。</li>
+<li><strong>同一次射击有命中记录吗？</strong> 有射击不一定命中。查模拟时刻的枪口和方向，射线或弹道经过了哪里，有没有打到近处遮挡。不要只看显示帧里最后停下的枪。</li>
+<li><strong>命中记录被特效读取了吗？</strong> 若记录的点和表面方向正确，再查资源是否就绪、材质有没有对应效果、世界是否已经卸载。伤害应独立结算，火花没画出来不该让同一枪重新结算一次。</li></ol>
+<h3>为什么角色重生后不能收到之前的通知？</h3>
+<p>关卡常分成可加载、卸载的区域，Falx 报告里称为 <strong>Cell</strong>。角色离开后可能释放旧对象。稍后同一个数字编号可能被分给新对象。给编号加一代，就像让“17 号、第四代”和“17 号、第五代”成为两个不同的收件人。</p>
+<pre>旧消息　世界 3 / 实体 17 第四代 / 翻滚 #8 / 片段版本 2
+新角色　世界 3 / 实体 17 第五代 / 待机   / 片段版本 3
+处理　　拒绝旧回执，不能用它关闭新角色的动作</pre>
+<p>卸载时应先停止输入，再让活动窗口收到一次取消，解除物理、装备和跟随绑定，拒绝旧异步回执，最后释放片段、图、姿势缓存和显示历史。GPU 仍在使用的内存要等安全时机再回收。跨分区持续存在的玩家归持久世界管理，不必每经过一条 Cell 边界就销毁重建。</p>
+<div class="tip"><b>学完先练一遍口述</b>从“按下开火键”开始，依次说出谁查资格、谁控制手臂、谁报告开火时刻、谁提供枪口、谁扣弹、谁判断命中、谁发火花。再说一次，这次假设角色在通知到点前被击倒。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-notifies-in-unreal-engine">Epic · 动画通知 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/skeletal-mesh-sockets-in-unreal-engine">Epic · 骨骼挂点 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-rewind-debugger-in-unreal-engine">Epic · 回溯调试 ↗</a></div>
+<div class="quiz" data-answer="0" data-why="先核对世界和实体代次，再核对播放令牌和资源版本。只有对应实例能消费这条消息。"><div class="kicker">随堂练习 / 15</div><strong>旧动作结束消息比新动作晚到，怎样避免它取消新动作？</strong>
+<button>A　核对实例身份与动作令牌</button><button>B　只比较动作名</button><button>C　按收到顺序无条件处理</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c16" data-name="Falx 现状与资产制作" data-group="Ⅳ　读懂引擎方案">
+<div class="kicker">第 16 课　/　Ⅳ　读懂引擎方案</div>
+<h2>会播放 GLB，距离角色系统还差什么？</h2>
+<p class="intro">现在回到报告。你已经能区分“给定片段和时间，把角色画出来”与“几十个角色各自决定下一步，且能被玩家打断”。前者是后者很重要的一部分。下面按仓库基线 183aaf8 说明证据边界。</p>
+<h3>已经存在的三条路径</h3>
+<div class="tbl"><table><thead><tr><th>路径与证据</th><th>确实能做</th><th>还不能据此推出</th></tr></thead><tbody>
+<tr><td><a href="../../engine/runtime/scene/animation.rs">场景节点动画</a> · 源码</td><td>TransformAnimator 推进片段，按名称寻找实体，写 LocalTransform，适合门和转台</td><td>已经输出角色 SkinPose 或有完整骨架图。重名和失败时回到根节点值得单独检查</td></tr>
+<tr><td><a href="../../engine/editor/web/animation_preview.rs">模型资产预览</a> · 源码与历史验收</td><td>独立预览世界中按节点索引采样、看骨架、部件和运动根</td><td>已经用游戏碰撞控制器消耗根运动，或已经能在场景里制作状态机</td></tr>
+<tr><td>《星陨前线》· 本机示例</td><td>玩法自行切片、驱动姿势、计算翻滚和枪口。可查<a href="../plans/2026-12-28-ecs-world-streaming-v2/source-acceptance.md">既有验收记录</a></td><td>每个新游戏都已有通用动画工具。该示例未随 Git 分发，Android 导出也不能证明真机画面</td></tr></tbody></table></div>
+<p>本机示例的翻滚表在 0.92 秒累计到 5.62 米，恢复期继续走动作时间。枪口计算直接选取矩阵下标 51，脚部使用 45 和 49。这些约定对固定角色可以管用，换一套骨架编号就有风险。报告希望把它们替换为有明确身份的动作、运动轨迹、接触事件与挂点。</p>
+<h3>如果手边有一个带动画的 GLB，今天就能做什么？</h3>
+<ol><li>在 Falx 编辑器的资产浏览器中打开已有模型，先看默认姿势。切换网格、骨骼、叠加显示，找出运动根、骨盆和右手。点骨骼树和视口中的同一个关节，看局部 TRS。</li>
+<li>在动作列表搜索 Walk，选择前进片段。暂停、步进、拖到中间，观察左右脚什么时候着地。停止回到片段起点，再恢复绑定姿势，比较两种操作。</li>
+<li>若素材带有位移版本，切换 Root Motion 显示并以地面网格为参照。检查原地补偿是否保留上下起伏。不要让跟随相机掩盖了角色实际的位移。</li>
+<li>对照<a href="../scope/2026-12-15-gpu-skinning-animation-preview.md">预览规格</a>和<a href="../../engine/tools/resource-build/import_gltf.rs">导入测试</a>。指定的外部 Pioneer 样本有 4 个网格、50 个关节、187 段动作，搜索 Walk 为 64 段。Walk_F 与 RM_Walk_F 的根局部 Z 首尾变化分别为 0 和约 1.399。换成自己的文件不要求得到这些数字。</li></ol>
+<div class="tip warn"><b>演示与实机的界线</b>Pioneer 测试依赖外部 FALX_PIONEER 样本。未设置时相应用例可能跳过。这里引用既有规格、源码和验收，没在此处重新运行引擎。以下的角色工作台、公共 API、固定步和分层动作属于报告建议。你可以在这页练习，无须去现有菜单里找这些功能。</div>
+<h3>如果明天开始制作公共系统，哪些东西要分开保存？</h3>
+<figure class="lab"><div class="lt"><i>实验 20</i>共用一份动作，为什么能各走各的？<button class="reset">重置</button></div>
+<canvas id="instance" role="img" aria-label="共用一份动作，为什么能各走各的？" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>让乙停住，继续播放。把两人相位差调到 0，再让乙恢复。相同的静态资源可以供两人读取，当前时间、动作请求、姿势和蒙皮结果必须按实例区分。</figcaption></figure>
+<div class="tbl"><table><thead><tr><th>拟议资产</th><th>里面有什么</th><th>由谁使用</th></tr></thead><tbody>
+<tr><td>Skeleton / 骨架</td><td>稳定骨骼 ID、父子关系、参考姿势和版本</td><td>所有兼容角色和片段</td></tr>
+<tr><td>SkinBinding / 蒙皮绑定</td><td>每件网格自己的关节表、权重与逆绑定</td><td>身体、衣服、手套各自变形</td></tr>
+<tr><td>Clip / 片段</td><td>骨骼轨道、时长、曲线、同步标记</td><td>采样器和动作编排</td></tr>
+<tr><td>Graph / 动画图</td><td>参数类型、状态机、节点连接和输出</td><td>角色实例按自己的参数执行</td></tr>
+<tr><td>Action / 动作</td><td>段、插槽、组、窗口、打断与事件</td><td>玩法发请求，动作系统推进</td></tr>
+<tr><td>Mask / Blend Space</td><td>各骨骼权重、动作样本坐标</td><td>分层与移动图</td></tr>
+<tr><td>Socket / 挂点</td><td>骨骼身份、局部偏移和朝向</td><td>装备、检测与特效</td></tr>
+<tr><td>RetargetProfile / 检索库</td><td>骨链映射或带时间定位的特征索引</td><td>后续重定向与动作匹配</td></tr></tbody></table></div>
+<p>这些是逻辑上的分工，简单挂点或遮罩可内嵌保存。<strong>源资产</strong>方便人改，<strong>Cook（构建转换）</strong>把它们检查并整理成游戏加载较快的格式。把图引用的所有动作放进发布包，与一次只加载当前需要的几段并不冲突。</p>
+<div class="flow"><span>源 GLB 与人工标注</span> → <span>验证身份和骨架</span> → <span>生成轨道及根轨迹</span> → <span>检查图并编排执行次序</span> → <span>版本化 Cook</span> → <span>按需加载</span></div>
+<h3>重导入，最值得先防的错误</h3>
+<p>用资产 UID 跟踪同一份资产，用 BoneId、ClipId 跟踪人和动作里的稳定目标。运行时为快可以用数组下标。这些下标只对当前导入版本有效。新导出后先比稳定身份，再比完整路径、父子拓扑、轴、单位和参考姿势。无法消除歧义时列出差异，保留旧的可用版本。</p>
+<ul><li>同名动作重排或改名，检查 UID 和依赖是否延续。关键骨缺失时阻止静默错绑。动作时长变短时复核落脚、开火和取消窗口。</li>
+<li>把人工标记和动作编排跟源文件分开存。导入纯骨架动作时需要独立的骨架关联入口，不能假定每份素材都带可见网格。</li>
+<li>报告从<a href="../../engine/editor/asset_ops.rs">提取代码</a>、<a href="../../engine/tools/resource-build/project.rs">轨道转换</a>与<a href="../../engine/runtime/rig.rs">采样实现</a>发现风险。独立 .anim.toml 转回运行时可能丢失节点索引和原插值类型。建议用重名骨、阶梯与三次样条做“提取 → 保存 → Cook → 重载 → 逐时刻比较”。这是待复现风险。</li></ul>
+<h3>未来的编辑器应该让你怎样工作？</h3>
+<p>左侧找片段与骨骼，中间看三维角色，右侧调参数和挂点，下方切换姿势图与时间轴。播放时能看见当前状态、各层权重、主同步标记和事件被接受或拒绝的原因。编辑世界负责存配置，预览世界负责试动作，Play 世界负责真的运行游戏。三个世界能读相同资源，不能共用会变化的播放器或事件队列。</p>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html">glTF 2.0 · 规范 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprints-in-unreal-engine">Epic · 动画蓝图 ↗</a></div>
+<div class="quiz" data-answer="1" data-why="图可以共享，播放时间、暂停开关与运行时状态由各个角色独立保存。"><div class="kicker">随堂练习 / 16</div><strong>两个人物共用一张动画图，其中一个暂停，另一个也停了。最像什么问题？</strong>
+<button>A　需要重做网格</button><button>B　共享了本应独立的播放状态</button><button>C　没有使用动作匹配</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c17" data-name="ECS、一帧顺序与历史" data-group="Ⅳ　读懂引擎方案">
+<div class="kicker">第 17 课　/　Ⅳ　读懂引擎方案</div>
+<h2>一帧里，谁先算，谁最后写？</h2>
+<p class="intro">你可以把角色想成一张登记卡。角色编号负责认人，不同栏位分别记着动作时间、身体位置和穿的衣服。每次更新，各个系统处理自己负责的栏位。有依赖的先后执行，互不冲突的可以同时进行。这就是理解 ECS 最实用的入口。</p>
+<p><strong>ECS</strong> 由实体 Entity、组件 Component、系统 System 组成。实体给对象身份，组件存放某类数据，系统批量处理带有相应组件的对象。世界 World 管理这一组对象与共享资源。报告建议一个角色一个主动画实例，内部连续数组存放几十根骨骼，需要单独参与交互的武器、挂点和物理部件才额外挂实体。</p>
+<div class="tbl"><table><thead><tr><th>类别</th><th>报告里的建议名字</th><th>通俗理解</th></tr></thead><tbody>
+<tr><td>保存到场景</td><td>Animator、SkinnedMeshBinding、SocketBinding</td><td>用哪套骨架和图，哪个部件跟着谁</td></tr>
+<tr><td>仅运行时存在</td><td>AnimationInstance、AnimationParameters、PoseBuffer</td><td>现在播到哪、这一刻的输入和骨骼姿势</td></tr>
+<tr><td>动画交给物理</td><td>RootMotionIntent</td><td>这一步希望走多少</td></tr>
+<tr><td>物理交还动画</td><td>MotionResult</td><td>实际走了多少、是否着地或被挡住</td></tr>
+<tr><td>姿势输出</td><td>SocketPose、SkinPose</td><td>给装备和特效的挂点，给网格的关节矩阵</td></tr>
+<tr><td>按世界管理</td><td>AnimationClock、命令与事件队列、预算、调试记录</td><td>哪些请求要处理，按哪个时间算，哪里慢了</td></tr></tbody></table></div>
+<h3>屏幕刷新一次，模拟可能走了好几次</h3>
+<p><strong>固定步（Fixed Step）</strong>让逻辑每次推进相同的模拟时长。<strong>显示帧</strong>则是这次准备给屏幕画的画面。电脑偶尔卡一下，下一次显示前可能要补做几次模拟。显示足够快时，这次也可能没有新的模拟步。共同的时钟能让碰撞、事件和动作使用相同的时间表。</p>
+<figure class="lab"><div class="lt"><i>实验 21</i>把一次显示间隔拆成固定步<button class="reset">重置</button></div>
+<canvas id="clock" role="img" aria-label="把一次显示间隔拆成固定步" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>这里为方便心算选 16 ms 一步。默认 42 + 6 = 48 ms，刚好三步。把 42 改到 45 ms，再让 GPU 提交失败。观察模拟已经推进，显示历史却要保留。</figcaption></figure>
+<p>每帧先把新经过的时间加到上次余量里，够一个完整步就做一步，直到不够为止。剩 3 ms 时，3 ÷ 16 = 0.1875，可以在上一和最新模拟姿势之间取 18.75% 的位置，让显示平滑。一种常用做法因此带来约一个模拟步的显示延迟。实际工程还需设最大补算与过载策略。报告提到的候选 60 Hz 约为 16.67 ms，和本图的 16 ms 有区别，尚待共同决定。</p>
+<h3>照着走一遍推荐的执行顺序</h3>
+<p><strong>每次显示开始</strong>，先接收输入和已加载资源，处理世界或区域切换，确认绑定版本有效。按键按下一次只能创建一次请求，不能因为补算三步把同一次按下消费三次。</p>
+<div class="tbl"><table><thead><tr><th>固定步内次序</th><th>动作与数据</th><th>如果放错位置</th></tr></thead><tbody>
+<tr><td>01　玩法输入</td><td>读取上一模拟步的实际速度、是否着地，快照瞄准方向和动作请求</td><td>顶着墙不动，腿却一直按期望速度狂奔</td></tr>
+<tr><td>02　动作选择</td><td>过渡、同步、插槽、令牌、打断与窗口，推进时钟并收集时间事实</td><td>旧动作已取消却仍能申请开火</td></tr>
+<tr><td>03　提取运动</td><td>读根增量，按允许窗口修正，交给移动控制器</td><td>在碰撞以后强行对齐目标，可能穿墙</td></tr>
+<tr><td>04　碰撞回写</td><td>控制器和物理写实际根位姿，返回阻挡、速度和接触</td><td>角色被动画和物理各移动一次</td></tr>
+<tr><td>05　必要姿势</td><td>按需采样与混合，补偿已提取的根，做 FK、必要 IK，刷新子树，求模拟挂点</td><td>枪口读到上帧或修正前的位置</td></tr>
+<tr><td>06　玩法确认</td><td>按事件时间校验射击、检测命中、结算伤害，发布表现记录</td><td>一次动画混合重复扣弹</td></tr>
+<tr><td>07　保存历史</td><td>保留当前模拟姿势供下一步和显示使用</td><td>无法插值或回看事件来源</td></tr></tbody></table></div>
+<p><strong>所有固定步结束后</strong>，按显示时间插值，计算完整视觉姿势与非关键 IK，更新显示挂点、装备和跟随特效。完成层级传播、可见性与细节档位绑定，生成每件网格的调色板。向渲染提交发生变化的数据，再由 GPU 蒙皮，绘制阴影、深度、颜色和速度。</p>
+<p>射击游戏中的命中点需要模拟时刻的可靠姿势。远处角色的脚底轻微修正可以只参与显示。两者可以有不同更新频率，查询挂点时必须明确你要哪一种。真实工程中还需要处理事件发生在步内某个时刻时的姿势，见<a href="#c9">第 9 课</a>。</p>
+<h3>三个“上一帧”要分开</h3>
+<ul><li><strong>模拟历史</strong>　最近两个模拟步的数据，用于显示插值或时刻查询。</li>
+<li><strong>显示历史</strong>　上一次成功提交的显示姿势。把同一顶点前后位置比较，能估计它在屏幕上移动多少，用于运动模糊和时间抗锯齿（TAA，多帧合成来减少锯齿）。</li>
+<li><strong>调试历史</strong>　只记录选中角色最近几秒的输入、过渡、权重、事件、根误差和资源版本，方便倒回问题发生前一刻。</li></ul>
+<p>双缓冲表示两份结果轮换，一份写本帧，一份供读上次。报告从 <a href="../../engine/runtime/render/skinning.rs">SkinCache 准备逻辑</a> 与 <a href="../../engine/runtime/render/pipeline/pipeline.rs">渲染管线</a> 指出待验证风险。预热阶段可能已交换缓冲，之后绘制却提前退出。建议成功提交才推进显示历史，失败保留上次有效结果。首次出现、瞬移、换网格拓扑、区域重入、设备恢复时要重置历史，避免拉出巨大拖影。</p>
+<div class="tip warn"><b>这是目标时序</b>当前 <a href="../../engine/runtime/application/world_frame.rs">world_frame.rs</a> 和<a href="../wiki/engine/ecs.md">项目 ECS 指南</a>可用来对照既有调度。现有按帧玩法更新还需与固定步、回调和事件消费共同设计。上面的次序没有在这次教程工作中接入引擎。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://gafferongames.com/post/fix_your_timestep/">Gaffer on Games · 固定时间步 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://docs.rs/bevy_animation/latest/bevy_animation/">Bevy · 动画模块 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-rewind-debugger-in-unreal-engine">Epic · 回溯调试 ↗</a></div>
+<div class="quiz" data-answer="2" data-why="51 = 3 × 16 + 3。剩余部分留到下次累积，当前可计算显示插值。"><div class="kicker">随堂练习 / 17</div><strong>余量 6 ms，新经过 45 ms，按 16 ms 一步，应如何推进？</strong>
+<button>A　一步，余 35 ms</button><button>B　四步，不留余量</button><button>C　三步，余 3 ms</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c18" data-name="LOD、性能与压缩" data-group="Ⅳ　读懂引擎方案">
+<div class="kicker">第 18 课　/　Ⅳ　读懂引擎方案</div>
+<h2>一百个人一起跑，时间花在哪儿？</h2>
+<p class="intro">一个角色正常，一百个角色卡顿。把所有动画文件压小一半，会让画面变流畅吗？先分清下载、常驻内存、每帧计算和绘制这四笔账。</p>
+<div class="tbl"><table><thead><tr><th>成本</th><th>例子</th><th>该量什么</th></tr></thead><tbody>
+<tr><td>下载与磁盘</td><td>动作文件、网格、贴图</td><td>实际响应字节、包体、首次可用时间</td></tr>
+<tr><td>运行时内存</td><td>解码轨道、搜索索引、两份顶点</td><td>常驻量、峰值、往返卸载后是否回落</td></tr>
+<tr><td>CPU</td><td>图决策、采样、混合、FK、IK、事件</td><td>每阶段耗时、临时分配、更新了多少实例</td></tr>
+<tr><td>GPU</td><td>蒙皮、上传、多个视图和阴影</td><td>计算与绘制耗时、任务批次、读写字节、显存</td></tr></tbody></table></div>
+<figure class="lab"><div class="lt"><i>实验 22</i>算一笔容易忽略的显存账<button class="reset">重置</button></div>
+<canvas id="cost" role="img" aria-label="算一笔容易忽略的显存账" width="760" height="350"></canvas>
+<div class="ctrl"></div><div class="adjust"></div><div class="extras"></div><div class="read"></div>
+<figcaption>先保留默认值，再把独立缓存份数从 1 调到 2。接着只调低关节调色板更新频率。两条量尺使用不同单位，不能直接比长短。这是按数据布局估算的上界情境之一，未测量真实设备。 </figcaption></figure>
+<p>报告基线中 <a href="../../engine/runtime/fileloader/cooked.rs">MeshVertex 步长</a> 为 88 字节。假设每个实例每个独立缓存都保留前后两份完整变形顶点，100 人、每人 2 万顶点，得到 2 × 88 × 20,000 × 100 = 352,000,000 字节。除以 1,048,576 约为 <strong>335.69 MiB</strong>。两个视图是否真的各留一份必须实测。</p>
+<p>一根骨用一个 4 × 4 矩阵，每个数 4 字节，就是 64 字节。50 根骨每次上传 3,200 字节。100 人每秒更新 60 次，原始上传量约 <strong>19.2 MB/s</strong>。MB 按一百万字节，MiB 按 1,048,576 字节。一个值是每秒流量，另一个值是占用空间。</p>
+<h3>细节层级 LOD 也能用于动画</h3>
+<p>几何 LOD 决定画多少三角形。动画 LOD 决定哪些身体细节多频繁地算。一个显示在远处的小人，可以省去手指细微摆动，却可能仍需要精确发出射击。先把控制与事件、视觉姿势、必要骨骼和挂点、GPU 蒙皮分开制定频率。</p>
+<div class="tbl"><table><thead><tr><th>示例等级</th><th>视觉策略（候选值）</th><th>需要保留</th></tr></thead><tbody>
+<tr><td>A0 玩家</td><td>每模拟步并按需插值，完整 IK</td><td>互动、碰撞及挂点</td></tr>
+<tr><td>A1 近景</td><td>30–60 Hz，关键手脚链</td><td>完整玩法事件</td></tr>
+<tr><td>A2 中景</td><td>15–30 Hz，简化约束</td><td>权威判定和必要挂点</td></tr>
+<tr><td>A3 远景</td><td>5–15 Hz，酌情关闭视觉 IK</td><td>与玩家有关的事件</td></tr>
+<tr><td>A4 人群</td><td>用相似姿势分组共享，减少独立求解</td><td>按模拟等级保留关键逻辑</td></tr>
+<tr><td>A5 不可见</td><td>无交互时可暂停视觉求值</td><td>仍在战斗时继续时间与判定</td></tr></tbody></table></div>
+<p>切换网格精度时，关节映射与姿势要一起切换。删减骨骼时保留所有有效权重依赖、重要挂点和它们的上游。新资源未准备好时，可以继续使用上一个有效版本。只跳过绘制也应正确处理再次出现时的运动历史。</p>
+<h3>排查性能的顺序</h3>
+<ol><li><strong>先定位。</strong> 分别记录控制、采样、混合、FK、IK、挂点、上传、GPU、阴影。CPU 和 GPU 可能重叠执行，不能把各项时间简单相加就当成总帧时间。</li>
+<li><strong>再消除重复。</strong> 预计算父子顺序与索引，复用数组和关键帧游标，跳过零权重分支，同一角色多个部件共享姿势。按角色并行，各自写本实例，事件最后按稳定次序合并。</li>
+<li><strong>若在 GPU。</strong> 先检查同一姿势是否在多个视图重复蒙皮，阴影是否频繁重绘。动画超出静态包围盒时会被误裁，需保守或动态范围。评估批量上传、共享变形结果和远景降频。</li>
+<li><strong>若在下载或驻留。</strong> 再评估动作压缩。通用 Zstd 可以缩小可无损还原的字节流。专门的姿势压缩可利用相邻样本、恒定轨道和容许误差。比较时同时量解码耗时、指尖与脚底位置误差、关节朝向、根轨迹。精确事件与玩法曲线应独立保留。</li></ol>
+<div class="tip"><b>读懂性能表</b>P50 是一半样本不超过的耗时，P95 和 P99 更能显示偶发的慢帧。先以同一场景逐次改变人数、骨数、混合路数、部件和视图，再看数字。原报告列的 1 到 1000 人是建议的压测点，不能据此承诺项目已达到对应人数。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-budget-allocator-in-unreal-engine">Epic · 动画预算 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-compression-library-in-unreal-engine">Epic · ACL 插件 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/nfrechette/acl">ACL · 压缩库 ↗</a></div>
+<div class="quiz" data-answer="1" data-why="顶点占用由布局、顶点数、实例和独立缓存份数决定。动作文件压缩主要改变另一笔账。"><div class="kicker">随堂练习 / 18</div><strong>只把片段下载体积减半，以上双份顶点占用必然减半吗？</strong>
+<button>A　一定会</button><button>B　不会必然改变</button><button>C　只要帧率够高就会</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c19" data-name="UE、Bevy、ozz 与 ACL" data-group="Ⅳ　读懂引擎方案">
+<div class="kicker">第 19 课　/　Ⅳ　读懂引擎方案</div>
+<h2>现成的动画库，分别能替我们做哪一步？</h2>
+<p class="intro">做选型之前，先把“动画系统”这个大词拆开。否则一个工具说“支持动画”，我们很容易误以为它能把从播放到编辑的整套工作包下来。</p>
+<div class="tbl"><table><thead><tr><th>工作层</th><th>它必须回答什么</th><th>替换这一层会改变什么</th></tr></thead><tbody>
+<tr><td>素材与导入</td><td>哪些骨、哪些片段、如何保持身份</td><td>重导入、绑定和 Cook 结果</td></tr>
+<tr><td>采样与混合</td><td>给一个时刻和权重，骨骼摆成什么样</td><td>运行代价、精度、插值和缓存</td></tr>
+<tr><td>控制与玩法</td><td>走还是跳，能不能打断，谁能开火</td><td>状态与事件语义</td></tr>
+<tr><td>制作与调试</td><td>动作师在哪里看输出、改时间点、追踪失败</td><td>迭代成本和可诊断性</td></tr>
+<tr><td>显示与平台</td><td>每个部件怎样变形，各平台代价多少</td><td>内存、画面一致性和帧率</td></tr></tbody></table></div>
+<h3>报告的四条路线，按同一标准比较</h3>
+<div class="tbl"><table><thead><tr><th>路线</th><th>拿来用的部分</th><th>Falx 仍需做什么</th><th>什么证据值得改变选择</th></tr></thead><tbody>
+<tr><td>A　现有 Rust 扩展</td><td>已有导入、Rig、片段、资产管理、GPU 蒙皮</td><td>图、混合、事件、工具与测试</td><td>优先打通端到端。若优化后仍明显超预算，量出热点</td></tr>
+<tr><td>B　ozz-animation C++</td><td>采样、普通与加法混合、局部转模型、常用 IK、离线优化</td><td>桥接类型、格式、生命周期、控制规则和编辑器</td><td>同一批角色与图上明显节省 CPU，误差与四端成本可接受</td></tr>
+<tr><td>C　选择性借用 Bevy</td><td>图执行、播放器、目标绑定、事件和过渡的设计</td><td>适配 Falx 的资产、时间、反射、变换和内联 ECS</td><td>依赖边界清晰，移植后维护成本确实下降</td></tr>
+<tr><td>D　Rust 版 ozz</td><td>降低运行时跨语言调用负担</td><td>匹配离线格式、工具链和数学类型，复核许可</td><td>发行、工具链与原版格式兼容性都有可重复验证</td></tr></tbody></table></div>
+<p><strong>UE</strong> 在报告里用来考察成熟制作流程。看动画蓝图如何组织状态，蒙太奇如何接入插槽，时间通知、同步和调试怎么协作。上游提供某种能力，只能说明有可研究的工作方式。阅读发行说明时要区分具体插件和版本。经典 Motion Matching、Motion Warping 与新动画框架是三条独立的功能线。报告所说的 Production Ready 表示上游认为该项可用于正式制作，Beta 表示仍在完善，Experimental 表示实验中。它们不能替代 Falx 自己的验收。</p>
+<p><strong>Bevy</strong> 是 Rust 游戏引擎。它的 AnimationGraph 描述混合结构，AnimationPlayer 管播放实例，AnimationTargetId 负责绑定目标。Falx 内联了 Bevy ECS 0.20.1 及相关模块，已有自己的资源、世界和渲染。把上游动画插件整体引入还会带来应用调度、时间、资产等依赖。社区的 bevy_animation_graph 也有自己的一套编辑器与资产边界，查资料时要区分两者。</p>
+<p><strong>ozz-animation</strong> 提供比较靠近骨骼数学的能力。用它来采样和混合后，依然要由项目定义翻滚能否打断、装备怎么挂、区域卸载怎么清理。底层采样器可能重采样样条或选择不同旋转插值。比较两条路线时先用同一份原始轨道作参考，测手脚末端、枪口、根轨迹与变形误差，不能只比较文件大小。</p>
+<p><strong>ACL（Animation Compression Library）</strong> 专注动作数据压缩与解压。它可以作为单独选项与控制图共存。若各轨道原来关键帧时刻不同，转换到统一采样率前，要决定如何处理阶梯、快速运动和三次曲线。脚步时刻、取消窗口、精确根轨迹等重要信息要单独校验。</p>
+<h3>跨四个运行目标为什么难？</h3>
+<p>报告所说四端是 WebGPU/Wasm、Windows DX12、Windows Vulkan 和 Android ARM64 Vulkan。两个 Windows 图形后端各算一个验证目标。浏览器端要量下载、主线程时间和内存增长，桌面端要验证多视图、资源同步和共享运行时，Android 要看真机持续运行后的功耗、发热和峰值显存。</p>
+<details><summary>工程读法 · FFI、ABI、SIMD 与 SoA</summary><p>FFI 表示一种语言调用另一种语言。ABI 约定函数参数与返回值怎样在二进制边界传递。Rust 调 C++ 时，通常用清晰的 C 接口批量传一批姿势，明确谁分配、谁释放。库在 Emscripten 下能跑，不足以证明能直接接入 Falx 的 wasm32-unknown-unknown 宿主和玩法侧模块。</p><p>SIMD 指一条指令处理多份数值。SoA 是把同类分量放在连续数组里的布局，例如许多骨的 x 放在一起，便于批量处理。两者都要在真实动作图和目标平台上量收益，不能靠名字判断。</p></details>
+<div class="tip"><b>一句话复述技术选择</b>报告建议先保留 Rust 主路径，在已有采样与 GPU 蒙皮之上补齐稳定绑定、动作控制和调试工具。若瓶颈在采样，再拿 ozz 做对照。若瓶颈在动作存储或解码，再评估 ACL。若瓶颈在 GPU 和阴影，就从渲染链排查。各库版本、平台支持和许可还应按采用时的实际发行包复核。</div>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://docs.rs/bevy_animation/latest/bevy_animation/">Bevy · 动画模块 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://docs.rs/bevy_animation_graph/latest/bevy_animation_graph/">Bevy 社区 · 图编辑与运行 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/guillaumeblanc/ozz-animation">ozz-animation · 运行库 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/SlimeYummy/ozz-animation-rs">ozz-animation-rs · Rust 移植 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://github.com/nfrechette/acl">ACL · 压缩库 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html">Rust · Wasm 目标 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-compression-library-in-unreal-engine">Epic · ACL 插件 ↗</a></div>
+<div class="quiz" data-answer="1" data-why="解码只能提供数据。动作编排规定窗口，玩法和动作控制校验请求。"><div class="kicker">随堂练习 / 19</div><strong>已经接入动作解压库，翻滚可以在哪个时间点打断由谁决定？</strong>
+<button>A　解压器</button><button>B　动作规则与玩法</button><button>C　显卡驱动</button><div class="answer" role="status"></div></div>
+</section>
+<section id="c20" data-name="开发顺序、验收与排错" data-group="Ⅳ　读懂引擎方案">
+<div class="kicker">第 20 课　/　Ⅳ　读懂引擎方案</div>
+<h2>明天开始做，先交付什么？</h2>
+<p class="intro">先用两个角色、一面墙、五类动作，把一件小事做完整。让其中一个角色边跑边开火，再翻滚撞墙，另一个继续自己的动作。这样一次演练就能发现共享时钟、错绑骨骼、重复位移、漏事件和挂点延迟。</p>
+<h3>三种顺序，请分别记住</h3>
+<div class="tbl"><table><thead><tr><th>你在做什么</th><th>推荐顺序</th></tr></thead><tbody>
+<tr><td>第一次学习</td><td>时间与姿势 → 骨架和蒙皮 → 走跑 → 控制和分层 → IK、根运动与匹配 → 整体方案</td></tr>
+<tr><td>一帧正在执行</td><td>玩法输入 → 决策与时间 → 运动意图 → 物理回写 → 必要姿势与挂点 → 确认事件 → 显示与蒙皮</td></tr>
+<tr><td>安排开发</td><td>先对齐跨模块规则 → 小原型验证 → 稳定资产和角色实例 → 做控制与工具 → 提升质量 → 数据足够再做匹配</td></tr></tbody></table></div>
+<h3>动工之前，先把七个约定说清楚</h3>
+<ol><li>谁维护固定步和最大补算次数，暂停时谁还推进时间？</li>
+<li>谁唯一写角色的世界位姿，撞墙后的差额怎么办？</li>
+<li>玩法的输入、固定步、物理回执和动作事件分别何时调用，旧代码怎么兼容？</li>
+<li>同一时刻开火与受击谁优先，谁确认扣弹和伤害？</li>
+<li>挂点查询要模拟姿势还是显示姿势，失效时通知谁？</li>
+<li>区域离开时跟随特效销毁、脱离还是交给持久对象？</li>
+<li>用哪套可随工程分发的测试角色，哪几台设备，先量哪些性能指标？</li></ol>
+<p>这些是调研报告提出的待协调事项。可先给原型明确临时规则，保留验证记录。它们尚不构成已批准的跨模块接口。</p>
+<h3>V0　用最少的内容贯通整个流程</h3>
+<p>准备一个允许随工程分发的测试角色，同骨架两个独立实例。身体、武器各一个部件。动作只取 Idle 待机、Walk 走、Run 跑、Roll 翻滚、Fire 开火。再加一个移动混合空间、一个上身遮罩、一个枪口挂点、脚步与开火各一个事件、一面墙和可卸载重入的区域。</p>
+<div class="tbl"><table><thead><tr><th>顺序</th><th>操作</th><th>通过的可见证据</th></tr></thead><tbody>
+<tr><td>1　实例隔离</td><td>甲在走，乙停在绑定姿势。再交换</td><td>时间、姿势、变形互不串用</td></tr>
+<tr><td>2　移动混合</td><td>推速度，慢走渐变到跑</td><td>脚相对应，落脚不重复</td></tr>
+<tr><td>3　上身层</td><td>持续前进时开火，再把权重归零</td><td>腿不停，停火后手臂自然回摆</td></tr>
+<tr><td>4　动作打断</td><td>分别在移动期和恢复期请求开火</td><td>按规则拒绝或接受，持续窗口只关闭一次</td></tr>
+<tr><td>5　物理受阻</td><td>同一翻滚在空地和墙边各做一次</td><td>实际位移由控制器给出，离墙后不补冲</td></tr>
+<tr><td>6　事件与挂点</td><td>一次推进跨过两个标记，暂停、拖动，再回放</td><td>正式事件次数准确，预览不扣弹，闪光与枪口同姿势</td></tr>
+<tr><td>7　区域重入</td><td>烟雾还在时卸载再返回，模拟旧请求晚到</td><td>无旧回调、悬挂绑定、残留资源持有或速度拖影</td></tr></tbody></table></div>
+<p>原型允许先用能重复给出固定结果的移动替身验证接口，例如只放行 0.03 米。接入真实角色控制器后再验斜坡、台阶和连续阻挡。页面第 15 课只演示事件关系，不能替代 V0。</p>
+<h3>P1　做成可重复使用的公共系统</h3>
+<div class="tbl"><table><thead><tr><th>工作包</th><th>交付物</th><th>应当先具备</th></tr></thead><tbody>
+<tr><td>A1　骨架和片段</td><td>稳定 ID、独立导入、无损往返和差异诊断</td><td>已有导入和构建管线</td></tr>
+<tr><td>A2　姿势运行时</td><td>拓扑预计算、可复用数组、正确的混合</td><td>A1，与旧采样器逐时刻对照</td></tr>
+<tr><td>A3　角色 ECS</td><td>实例、部件、挂点、资源释放</td><td>A1、A2</td></tr>
+<tr><td>A4　动画图</td><td>类型化参数、状态机、混合空间、遮罩和插槽</td><td>A2，图编译和错误提示</td></tr>
+<tr><td>A5　动作与事件</td><td>分段、打断、同步、点事件和持续区间</td><td>A4</td></tr>
+<tr><td>A6　根运动</td><td>固定步、意图和实际回写</td><td>A5、控制器和物理接口</td></tr>
+<tr><td>A7　制作工具</td><td>图编辑、时间轴、实时权重、暂停回看</td><td>A1–A5 的执行语义，界面可提前试做</td></tr>
+<tr><td>A8　基础 IK</td><td>手握持和脚接地</td><td>A2、A6 与地面查询</td></tr>
+<tr><td>A9　性能与历史</td><td>预算、降频、包围盒与多视图历史</td><td>A2、A3，可与控制图并行</td></tr>
+<tr><td>A10　联合验收</td><td>Web 与 Windows 编辑器、四端运行、卸载重入</td><td>以上能力和真实测试内容</td></tr></tbody></table></div>
+<p>按依赖读表。A1 先建立可信数据，A2 把姿势算对。之后角色装配和图可以分别推进。A4、A5、A6 依次建立控制、事件和移动协议。A7 边做边显示内部结果。A9 尽早留测量点，不必等到所有界面完工才发现问题。</p>
+<h3>P2 和 P3　什么情况下值得继续升级？</h3>
+<p><strong>P2 内容复用和质量。</strong> 同一套动作要给不同比例的人形用时，先做离线重定向。交互物体位置变化频繁时做 Warping。接触问题明显时完善惯性过渡、脚锁和约束。用实测决定是否引入专门压缩、采样后端和自适应预算。</p>
+<p><strong>P3 高质量和规模。</strong> 等方向、速度、支撑脚与起停素材都有覆盖，具备轨迹预测、姿势历史、候选调试和内存预算后，再做 Motion Matching。复杂 Control Rig、全身约束、群体共享姿势、网络同步与面部动画也各自需要独立目标。</p>
+<h3>拿这张表排查真正的故障</h3>
+<div class="tbl"><table><thead><tr><th>观察到的现象</th><th>先收集什么证据</th><th>回到哪课</th></tr></thead><tbody>
+<tr><td>换装后一只手扭曲</td><td>对比骨骼身份、关节序号、参考姿势和逆绑定</td><td><a href="#c3">03 蒙皮</a>、<a href="#c13">13 重定向</a></td></tr>
+<tr><td>待机和走路不停闪</td><td>看实际速度曲线与两个方向的阈值</td><td><a href="#c5">05 状态机</a></td></tr>
+<tr><td>走跑过渡中脚步声响两次</td><td>查看主片段、同步标记与同一次脚步的事件来源</td><td><a href="#c6">06 同步</a>、<a href="#c9">09 事件</a></td></tr>
+<tr><td>跑动开火时两腿停住</td><td>暂时关闭全身插槽，显示骨盆遮罩</td><td><a href="#c7">07 分层</a></td></tr>
+<tr><td>受击后仍然无敌</td><td>核对打断时窗口退出和令牌作废记录</td><td><a href="#c8">08 动作</a></td></tr>
+<tr><td>一上坡脚就陷入地面</td><td>画出地面查询点、鞋底厚度与脚踝目标</td><td><a href="#c10">10 IK</a></td></tr>
+<tr><td>闪光慢一拍</td><td>核对模拟与显示时间、子树刷新和挂点读取</td><td><a href="#c11">11 挂点</a></td></tr>
+<tr><td>撞墙后突然前冲</td><td>并排画出期望与实际位移，检查是否再次消费</td><td><a href="#c12">12 根运动</a></td></tr>
+<tr><td>转弯反复切换</td><td>看前几名的代价、继续播放项与库覆盖</td><td><a href="#c14">14 匹配</a></td></tr>
+<tr><td>重入后闪一次旧特效</td><td>检查实体代次、队列和显示历史</td><td><a href="#c15">15 生命周期</a>、<a href="#c17">17 调度</a></td></tr></tbody></table></div>
+<h3>毕业练习，给同伴讲五分钟</h3>
+<p>把上面的表盖住，画一张图解释“角色慢跑时准备换弹，突然翻滚撞墙，恢复期开火，随后区域卸载”。图中必须能指出哪个状态一直在走、哪个槽接管身体、哪个事件能扣弹、墙前谁写位置、枪口何时取值、旧消息怎么失效。再解释为什么今天可以先不做动作匹配。</p>
+<details><summary>展开对照答案</summary><p>移动状态机根据上一次实际速度选择跑步，换弹放上身槽。翻滚合法后用全身动作取代当前表现，按规则取消换弹并关闭窗口。若装弹提交点未经过，就不能凭姿势凭空增加弹药。</p><p>提取翻滚根运动交给控制器，碰撞回写后按受阻结果恢复。允许开火时再查弹药和令牌。确认射击后才让同一时刻的枪口发光，真正命中再在碰撞点出火花。区域卸载要撤销绑定、拒绝旧代次、释放资源并重置显示历史。</p><p>五类片段足以检验动作控制、事件、碰撞与生命周期。没有连续起停和多方向素材时，匹配只能从稀疏的候选里选。先让第一批内容可做、可调、可验，才有办法判断换检索方案能带来什么。</p></details>
+<div class="refs">延伸阅读　<a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-rewind-debugger-in-unreal-engine">Epic · 回溯调试 ↗</a><a target="_blank" rel="noopener noreferrer" href="https://dev.epicgames.com/documentation/en-us/unreal-engine/game-animation-sample-project-in-unreal-engine">Epic · 游戏动画示例 ↗</a></div>
+<div class="quiz" data-answer="2" data-why="完整的两角色演练同时检验实例、分层、事件、阻挡、挂点和生命周期。"><div class="kicker">随堂练习 / 20</div><strong>现在只有五类基础片段。哪一种交付最能证明首期方向可行？</strong>
+<button>A　只展示所有动作名</button><button>B　先实现大规模近邻索引</button><button>C　两人独立运行并通过墙边演练</button><div class="answer" role="status"></div></div>
+</section>
+<section id="index" data-group="Ⅴ　复习与查找" data-name="原报告 18 节对照"><div class="kicker">附录 A</div><h2>拿着原报告，去哪里复习？</h2><p>按《FalxEngine-KS 动画系统专项技术调研报告》的顺序索引。版本对标以报告调研时点为背景，后续采用技术时应复核相应发行说明。</p><div class="tbl"><table><thead><tr><th>原文章节</th><th>读这一节时先想什么</th><th>对应课程</th></tr></thead><tbody>
+<tr><td>01 决策摘要</td><td>先弄清首期要做出的演示</td><td><a href="#c15">15 综合推演与玩法反馈</a><br><a href="#c20">20 开发顺序、验收与排错</a></td></tr>
+<tr><td>02 当前仓库能力</td><td>区分场景节点、资产预览和本地示例</td><td><a href="#c16">16 Falx 现状与资产制作</a></td></tr>
+<tr><td>03 上游对标</td><td>沿输入、选姿势、分层、修正读 UE 工作流</td><td><a href="#c5">05 状态机与动画图</a><br><a href="#c8">08 蒙太奇、插槽与打断</a><br><a href="#c14">14 Motion Matching 动作匹配</a></td></tr>
+<tr><td>04 Bevy 动画系统</td><td>区分共享图、独立播放器和内联 ECS</td><td><a href="#c17">17 ECS、一帧顺序与历史</a><br><a href="#c19">19 UE、Bevy、ozz 与 ACL</a></td></tr>
+<tr><td>05 候选库与压缩</td><td>采样、控制、编解码分别算账</td><td><a href="#c18">18 LOD、性能与压缩</a><br><a href="#c19">19 UE、Bevy、ozz 与 ACL</a></td></tr>
+<tr><td>06 技术路线</td><td>用瓶颈和适配代价比较四条路线</td><td><a href="#c19">19 UE、Bevy、ozz 与 ACL</a></td></tr>
+<tr><td>07 资产与制作</td><td>从参考姿势读到 Cook 和重导入</td><td><a href="#c3">03 网格、绑定与蒙皮</a><br><a href="#c4">04 走路、相位与片段制作</a><br><a href="#c16">16 Falx 现状与资产制作</a></td></tr>
+<tr><td>08 编辑器</td><td>时间轴、姿势图、实例诊断各回答什么</td><td><a href="#c5">05 状态机与动画图</a><br><a href="#c9">09 通知、曲线与事件</a><br><a href="#c16">16 Falx 现状与资产制作</a></td></tr>
+<tr><td>09 ECS 架构</td><td>区分资产、每角色组件与世界资源</td><td><a href="#c16">16 Falx 现状与资产制作</a><br><a href="#c17">17 ECS、一帧顺序与历史</a></td></tr>
+<tr><td>10 Gameplay 驱动</td><td>把持续输入、请求、令牌与射击确认分开</td><td><a href="#c7">07 上下半身融合与加法</a><br><a href="#c8">08 蒙太奇、插槽与打断</a><br><a href="#c9">09 通知、曲线与事件</a></td></tr>
+<tr><td>11 一帧数据流</td><td>顺着运动、碰撞、IK、挂点、提交历史看</td><td><a href="#c11">11 双手握持、挂点与特效</a><br><a href="#c12">12 根运动、碰撞与 Warping</a><br><a href="#c17">17 ECS、一帧顺序与历史</a></td></tr>
+<tr><td>12 联合推演</td><td>先完整重放，再改变一个条件</td><td><a href="#c15">15 综合推演与玩法反馈</a></td></tr>
+<tr><td>13 规模和性能</td><td>区分画面、模拟、内存和带宽</td><td><a href="#c18">18 LOD、性能与压缩</a></td></tr>
+<tr><td>14 进阶能力</td><td>手脚目标、跨骨架、改路径与选动作</td><td><a href="#c10">10 反向运动学 IK 与脚底</a><br><a href="#c12">12 根运动、碰撞与 Warping</a><br><a href="#c13">13 重定向与 Control Rig</a><br><a href="#c14">14 Motion Matching 动作匹配</a></td></tr>
+<tr><td>15 四端风险</td><td>先看工具链，再看实机验证</td><td><a href="#c18">18 LOD、性能与压缩</a><br><a href="#c19">19 UE、Bevy、ozz 与 ACL</a></td></tr>
+<tr><td>16 实施建议</td><td>V0 到 P3，以及 P1 的工作包依赖</td><td><a href="#c20">20 开发顺序、验收与排错</a></td></tr>
+<tr><td>17 验收体系</td><td>正确性先逐项验证，性能再做组合</td><td><a href="#c18">18 LOD、性能与压缩</a><br><a href="#c20">20 开发顺序、验收与排错</a></td></tr>
+<tr><td>18 风险与协调</td><td>七项待定约定和排错入口</td><td><a href="#c17">17 ECS、一帧顺序与历史</a><br><a href="#c20">20 开发顺序、验收与排错</a></td></tr></tbody></table></div></section>
+<section id="glossary" data-name="中英术语速查"><div class="kicker">附录 B</div><h2>中英术语速查</h2><p>输入中文、英文或缩写，点术语可回到相应章节。查完用浏览器后退返回。</p><input type="search" id="term" aria-label="筛选术语" placeholder="试试 IK、蒙太奇或骨骼"><div id="terms">
+<div><a href="#c1">Pose 姿势 / 姿态 ↗</a>同一时刻整副骨架的变换集合。</div>
+<div><a href="#c1">Animation Clip 动作片段 ↗</a>一段能随时间采样的动作数据。</div>
+<div><a href="#c1">Keyframe 关键帧 ↗</a>某属性在一个具体时刻的值。</div>
+<div><a href="#c1">Track 轨道 / Channel 通道 ↗</a>描述哪个对象的哪个属性如何随时间变化。</div>
+<div><a href="#c1">Sample 采样 ↗</a>询问片段在某时刻的值并求出结果。</div>
+<div><a href="#c1">Interpolation 插值 ↗</a>用已知关键帧计算中间值的规则。</div>
+<div><a href="#c1">Quaternion / SLERP 四元数与球面插值 ↗</a>一种朝向表示法和在朝向之间平滑旋转的方法。</div>
+<div><a href="#c2">Skeleton 骨架 / Joint 关节 ↗</a>描述关节身份、默认姿势和父子关系的结构。</div>
+<div><a href="#c2">Rig 绑定系统 ↗</a>把节点、控制和变形关系组织起来，具体含义取决于工具。</div>
+<div><a href="#c2">TRS 平移、旋转、缩放 ↗</a>一起描述物体相对某个参照系的变换。</div>
+<div><a href="#c2">FK 正向运动学 ↗</a>给关节角度，沿骨架从父到子算出末端位置。</div>
+<div><a href="#c2">Local / Model / World Space ↗</a>相对父节点、相对模型根、相对整个世界。</div>
+<div><a href="#c3">Mesh 网格 ↗</a>由顶点和三角形组成的可见形状。</div>
+<div><a href="#c3">Skin / Skinning 蒙皮 ↗</a>按关节绑定和顶点权重让网格随骨架变形。</div>
+<div><a href="#c3">Bind Pose 绑定姿势 ↗</a>建立网格与骨骼关联时采用的姿势。</div>
+<div><a href="#c3">Inverse Bind Matrix 逆绑定矩阵 ↗</a>让绑定时的顶点回到相应关节的局部空间。</div>
+<div><a href="#c3">Palette / SkinPose 关节矩阵调色板 ↗</a>按某件网格的关节表排列的变形矩阵。</div>
+<div><a href="#c4">GLB / glTF ↗</a>可交换网格、节点、皮肤和动画的容器与格式。</div>
+<div><a href="#c4">DCC / Bake 制作与烘焙 ↗</a>在制作工具中求值，再把结果保存成可供运行时采样的数据。</div>
+<div><a href="#c4">MoCap 动作捕捉 ↗</a>从实际表演记录人体运动，再清理并映射给角色。</div>
+<div><a href="#c4">In-place 原地动作 ↗</a>保留步态而不让运动根持续向前走。</div>
+<div><a href="#c5">FSM / State Machine 状态机 ↗</a>记住所处行为，按条件和优先级选择下一状态。</div>
+<div><a href="#c5">Transition / Crossfade 过渡与淡化 ↗</a>状态之间的切换规则，以及让旧新姿势逐渐交接的办法。</div>
+<div><a href="#c5">Animation Blueprint 动画蓝图 ↗</a>UE 中组织动画参数、更新逻辑与姿势计算的工具。</div>
+<div><a href="#c5">AnimGraph 动画图 / Cached Pose 缓存姿势 ↗</a>连接计算节点得到姿势，可重用本次已算过的结果。</div>
+<div><a href="#c6">Blend Tree 混合树 ↗</a>由多个采样和混合节点逐层组合姿势的一种结构。</div>
+<div><a href="#c6">Blend Space 混合空间 ↗</a>把动作样本放到速度或方向坐标中，按输入计算权重。</div>
+<div><a href="#c6">Locomotion 移动 ↗</a>角色行走、跑动、转向及起停等连续移动行为。</div>
+<div><a href="#c6">Phase 相位 ↗</a>当前处在一个动作周期的哪个比例位置。</div>
+<div><a href="#c6">Sync Group / Marker 同步组与标记 ↗</a>让主从片段在相同的接触或节奏区间内同步。</div>
+<div><a href="#c7">Mask / Layered Blend 遮罩与分层混合 ↗</a>每根骨分别决定从各动作层接收多少影响。</div>
+<div><a href="#c7">Additive 加法 / Aim Offset 瞄准偏移 ↗</a>相对于参考姿势，把额外的变化叠到当前姿势上。</div>
+<div><a href="#c8">Action / Montage 动作与动画蒙太奇 ↗</a>组织一次可请求、可分段、可结束或打断的动作。</div>
+<div><a href="#c8">Slot / Group 插槽与动作组 ↗</a>在图里接入姿势的位置，以及管理竞争与互斥的分组。</div>
+<div><a href="#c8">Section 段 / Cancel Window 取消窗口 ↗</a>段组织播放顺序，窗口限定何时能接受打断。</div>
+<div><a href="#c8">ActionToken 播放令牌 ↗</a>识别同一角色某一次播放，阻止旧回执影响新动作。</div>
+<div><a href="#c9">Notify / Notify State 通知与持续通知 ↗</a>记录单个时刻或一段有开始、有结束的时间区间。</div>
+<div><a href="#c9">Curve 动画曲线 ↗</a>随时间变化的参数，例如锁脚权重。</div>
+<div><a href="#c9">Gameplay 玩法 / ShotId 射击编号 ↗</a>游戏规则决定何时确认射击，编号将后续反馈关联到同一次射击。</div>
+<div><a href="#c10">IK 逆向 / 反向运动学 ↗</a>给手脚目标，反过来求合适的关节角度。</div>
+<div><a href="#c10">Effector / Pole 末端与极向参考 ↗</a>一个规定手脚去哪里，一个帮助确定肘或膝向哪弯。</div>
+<div><a href="#c10">Foot Lock 锁脚 ↗</a>维持接触期间的落脚位置，防止支撑脚在表面滑动。</div>
+<div><a href="#c11">Socket 挂点 / Attachment 挂件 ↗</a>带方向的局部坐标系，以及随它移动的物体。</div>
+<div><a href="#c11">VFX 视觉特效 ↗</a>闪光、火花、烟雾等表现，消费确认过的事件。</div>
+<div><a href="#c12">Root Motion 根运动 ↗</a>从动作根提取位移与旋转，交给控制器处理。</div>
+<div><a href="#c12">Motion Warping 运动扭曲 ↗</a>在允许的时间段修正已有根轨迹，以便和目标对齐。</div>
+<div><a href="#c13">Retargeting 重定向 ↗</a>把动作转给参考姿势、骨长或结构不同的角色。</div>
+<div><a href="#c13">Control Rig 控制绑定 ↗</a>用控制器、约束和求解过程制作或调整骨架姿势。</div>
+<div><a href="#c13">CCD / FABRIK ↗</a>两种常见的迭代式关节链求解方法。</div>
+<div><a href="#c13">Ragdoll 布娃娃 / Morph Target 形变目标 ↗</a>前者让物理刚体影响骨架，后者控制顶点形状变化。</div>
+<div><a href="#c14">Motion Matching 运动匹配 / 动作匹配 ↗</a>结合身体姿势与预期轨迹，从动作库选下一段。</div>
+<div><a href="#c14">Pose Search 姿势检索 ↗</a>为某个查询寻找相近的候选动作时刻。</div>
+<div><a href="#c14">Feature / Schema 特征与格式 ↗</a>用什么数字描述姿势与轨迹，按什么规则采集。</div>
+<div><a href="#c14">Pose History / Trajectory 姿势历史与轨迹 ↗</a>刚刚怎么动、接下来希望走哪条路径。</div>
+<div><a href="#c14">Cost / Inertialization 代价与惯性过渡 ↗</a>前者衡量候选差异，后者缓和切换瞬间的突变。</div>
+<div><a href="#c15">Cell 区域 / Generation 代次 ↗</a>区域可按需装卸，代次用于识别编号相同的新旧实例。</div>
+<div><a href="#c16">Asset / Instance 资产与实例 ↗</a>可复用的定义，与每个角色自己持有的运行状态。</div>
+<div><a href="#c16">UID / RuntimeIndex ↗</a>跨重导入需要稳定身份，运行时索引只在当前映射有效。</div>
+<div><a href="#c16">Cook / Lease 构建转换与租约 ↗</a>前者把资源转成运行格式，后者表示该资源仍被使用。</div>
+<div><a href="#c17">ECS 实体、组件、系统 ↗</a>用身份认对象，用组件存数据，用系统处理数据。</div>
+<div><a href="#c17">Fixed Step / Tick 固定步与更新 ↗</a>以约定步长推进规则，显示一次可以包含多个模拟步。</div>
+<div><a href="#c17">Intent / Result 意图与结果 ↗</a>动画想移动多少，碰撞后实际移动多少。</div>
+<div><a href="#c17">TAA / Motion Vector 时间抗锯齿与运动矢量 ↗</a>用有效的前后画面位置描述运动，帮助组合多帧。</div>
+<div><a href="#c18">LOD 细节层级 ↗</a>依重要程度调节几何细节或更新频率。</div>
+<div><a href="#c18">Profiler 性能分析器 ↗</a>分阶段测量耗时与资源使用的工具。</div>
+<div><a href="#c19">AnimationPlayer 播放器 ↗</a>每个实例中管理时间、速度、循环和权重的部分。</div>
+<div><a href="#c19">ozz-animation / ACL ↗</a>前者提供底层动画计算，后者聚焦压缩和解码。</div>
+<div><a href="#c19">WebAssembly / Wasm ↗</a>Falx 在浏览器中运行编译后代码采用的格式。</div>
+<div><a href="#c19">FFI / ABI ↗</a>跨语言调用的接口，以及二进制层面交互时遵守的约定。</div>
+<div><a href="#c19">SIMD / SoA ↗</a>批量计算数字的指令方式，以及便于批量读取的分量布局。</div>
+<div><a href="#c20">V0 / P1 / P2 / P3 ↗</a>原报告提议的四个阶段，分别验证流程、建立公共能力、复用提质、扩大规模。</div></div><p id="none" hidden>没查到这个词。可以换成短一点的关键词，或用浏览器的页面查找。</p></section>
+<section id="sources" data-name="参考资料与阅读指引"><div class="kicker">附录 C</div><h2>想继续深入，先看哪份资料？</h2><p>本页的动画、示意角色、讲解和练习为独立制作。下方是用于查阅定义、工作流和工程边界的原始文档与项目。外链需要联网，正文与演示可离线阅读。仓库内的相对链接须保持本文件在 docs/design 下。</p>
+<h3>动作和文件格式</h3><p>先看关键帧曲线和蒙皮图，再查规范中的 Animations 与 Skins。</p><ul><li><a href="https://docs.blender.org/manual/en/4.5/animation/keyframes/introduction.html" target="_blank" rel="noopener noreferrer">Blender 4.5 · 关键帧 ↗</a></li>
+<li><a href="https://github.khronos.org/glTF-Tutorials/gltfTutorial/gltfTutorial_007_Animations.html" target="_blank" rel="noopener noreferrer">Khronos · 动画采样 ↗</a></li>
+<li><a href="https://github.khronos.org/glTF-Tutorials/gltfTutorial/gltfTutorial_020_Skins.html" target="_blank" rel="noopener noreferrer">Khronos · 蒙皮图解 ↗</a></li>
+<li><a href="https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html" target="_blank" rel="noopener noreferrer">glTF 2.0 · 规范 ↗</a></li></ul>
+<h3>UE 动画控制</h3><p>对照状态机、混合空间、蒙太奇和插槽的编辑界面，找出样本、标记和时间轴。</p><ul><li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprints-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 动画蓝图 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/state-machines-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 状态机 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/blend-spaces-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 混合空间 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-montage-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 动画蒙太奇 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-slots-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 插槽与分组 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-notifies-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 动画通知 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprint-blend-nodes-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 分层与混合节点 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-sync-groups-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 同步组 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-curves-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 动画曲线 ↗</a></li></ul>
+<h3>让身体适应世界</h3><p>依次看末端目标、挂点、根运动、重定向和路径修正。</p><ul><li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-blueprint-two-bone-ik-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 两段骨骼 IK ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/skeletal-mesh-sockets-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 骨骼挂点 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/root-motion-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 根运动 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/ik-rig-animation-retargeting-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · IK 重定向 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/control-rig-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · Control Rig ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-warping-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 运动扭曲 ↗</a></li></ul>
+<h3>检索与调试</h3><p>重点看 Schema、数据库和 Game Animation Sample 的轨迹调试，也可查经典动作匹配的发行背景。</p><ul><li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-matching-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 运动匹配 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/game-animation-sample-project-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 游戏动画示例 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-4-release-notes?application_version=5.4" target="_blank" rel="noopener noreferrer">Epic · 5.4 发行说明 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-rewind-debugger-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 回溯调试 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-budget-allocator-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · 动画预算 ↗</a></li></ul>
+<h3>实现、采样和压缩</h3><p>从固定步与播放器开始，区分引擎框架、第三方插件、底层动画库和编解码器。</p><ul><li><a href="https://gafferongames.com/post/fix_your_timestep/" target="_blank" rel="noopener noreferrer">Gaffer on Games · 固定时间步 ↗</a></li>
+<li><a href="https://docs.rs/bevy_animation/latest/bevy_animation/" target="_blank" rel="noopener noreferrer">Bevy · 动画模块 ↗</a></li>
+<li><a href="https://docs.rs/bevy_animation_graph/latest/bevy_animation_graph/" target="_blank" rel="noopener noreferrer">Bevy 社区 · 图编辑与运行 ↗</a></li>
+<li><a href="https://github.com/guillaumeblanc/ozz-animation" target="_blank" rel="noopener noreferrer">ozz-animation · 运行库 ↗</a></li>
+<li><a href="https://github.com/SlimeYummy/ozz-animation-rs" target="_blank" rel="noopener noreferrer">ozz-animation-rs · Rust 移植 ↗</a></li>
+<li><a href="https://github.com/nfrechette/acl" target="_blank" rel="noopener noreferrer">ACL · 压缩库 ↗</a></li>
+<li><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-compression-library-in-unreal-engine" target="_blank" rel="noopener noreferrer">Epic · ACL 插件 ↗</a></li>
+<li><a href="https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html" target="_blank" rel="noopener noreferrer">Rust · Wasm 目标 ↗</a></li></ul><h3>Falx 仓库内的证据</h3><p><a href="../wiki/engine/roadmap.md">能力路线图</a>　<a href="../scope/2026-12-15-gpu-skinning-animation-preview.md">GLB 预览规格</a>　<a href="../../engine/runtime/rig.rs">姿势采样和调色板</a>　<a href="../../engine/assets/shaders/system/skinning.wesl">GPU 蒙皮着色器</a>　<a href="../wiki/engine/ecs.md">ECS 入门</a>　<a href="../wiki/engine/profiler.md">性能分析器</a>　<a href="../wiki/engine/world-streaming-and-lifecycle.md">区域与生命周期</a></p><p>章节勾选表示该课练习已答对。支持本地存储的浏览器会记住答对记录，页面没有后台服务。</p><p><a href="#start">回到开头 ↑</a></p></section>
+</article></main>
+<script>
+'use strict';
+const $=(s,el=document)=>el.querySelector(s), all=(s,el=document)=>Array.from(el.querySelectorAll(s));
+const pi=Math.PI, D=pi/180, tau=pi*2, {sin,cos,abs,min,max,hypot,atan2,sqrt}=Math;
+const clamp=(x,a=0,b=1)=>max(a,min(b,x)),mix=(a,b,t)=>a+(b-a)*t,sm=x=>(x=clamp(x),x*x*(3-2*x)),phase=x=>x-Math.floor(x);
+const P=(x,y,z=0)=>[x,y,z],plus=(a,b)=>a.map((v,i)=>v+b[i]),mul=(a,n)=>a.map(v=>v*n),lerp=(a,b,n)=>a.map((v,i)=>mix(v,b[i],n));
+const polar=(a,r)=>P(r*cos(a),r*sin(a)),mint='#89f1cd',hot='#ff9864',white='#fbf8ec',grey='#aec8ca',ocean='#102f37',blue='#7bcbff',gold='#f7dc83';
+let g,W,H;
+function stroke(points,c,w=2,dash=[]){
+ g.beginPath();points.forEach(([x,y],i)=>i?g.lineTo(x,y):g.moveTo(x,y));g.lineWidth=w;g.strokeStyle=c;g.setLineDash(dash);g.stroke();g.setLineDash([]);
+}
+function line(x,y,u,v,c,w,dash){stroke([[x,y],[u,v]],c,w,dash)}
+function oval(x,y,rx,ry,c,outline='',w=2,angle=0){
+ g.beginPath();g.ellipse(x,y,rx,ry,angle,0,tau);g.fillStyle=c;g.fill();if(outline){g.strokeStyle=outline;g.lineWidth=w;g.stroke()}
+}
+function dot(p,r,c,outline='',w=2){oval(p[0],p[1],r,r,c,outline,w)}
+function box(x,y,w,h,c,r=4){g.beginPath();g.roundRect(x,y,w,h,r);g.fillStyle=c;g.fill()}
+function txt(t,x,y,c=white,s=19,align='center'){
+ g.font='600 '+s+'px "Microsoft YaHei",system-ui,sans-serif';g.textAlign=align;g.textBaseline='middle';g.fillStyle=c;g.fillText(t,x,y)
+}
+function aim(p,c=mint,r=11){
+ dot(p,r,'transparent',c,2);line(p[0]-r-5,p[1],p[0]+r+5,p[1],c,2);line(p[0],p[1]-r-5,p[0],p[1]+r+5,c,2)
+}
+function stage(y=H-45,drift=0){
+ let bg=g.createLinearGradient(0,0,0,H);bg.addColorStop(0,'#102f37');bg.addColorStop(1,'#20454c');box(0,0,W,H,bg,0);
+ for(let i=0;i<W;i+=36)for(let j=21;j<y-48;j+=36)dot([i,j],1,'#34616a');
+ const base=y-35;
+ for(let i=-12;i<13;i++){let x=(i-phase(drift))*66;line(W/2+x*.7,base,W/2+x*1.5,H,'#32545a',1)}
+ for(let i of [0,12,28,49,77,116])line(0,base+i,W,base+i,'#32545a',1);
+ line(0,y,W,y,'#719093',1);
+}
+function chart(x,y,w,h,fn,c=mint,width=3,n=80){
+ let pts=[];for(let i=0;i<=n;i++)pts.push([x+i*w/n,y-h*fn(i/n)]);stroke(pts,c,width)
+}
+function bars(x,y,w,pieces,t){
+ let prev=0;for(const [end,name,color] of pieces){
+  box(x+w*prev+1,y,w*(end-prev)-2,34,color);txt(name,x+w*(end+prev)*.5,y+16,ocean,17);prev=end
+ }
+ line(x+w*t,y-6,x+w*t,y+40,white,3);dot([x+w*t,y-5],4,white)
+}
+// Planar two-link solver. The endpoint is clamped to the reachable annulus.
+function two(a,b,l,m,side=1){
+ const x=b[0]-a[0],y=b[1]-a[1],d=hypot(x,y),r=clamp(d,max(.00001,abs(l-m)),l+m);
+ const u=d===0?1:x/d,v=d===0?0:y/d,h=(l*l-m*m+r*r)/(2*r),k=side*sqrt(max(0,l*l-h*h));
+ return [plus(a,P(h*u-k*v,h*v+k*u)),plus(a,P(u*r,v*r)),abs(r-d)]
+}
+// Coordinates in metres. +x forward, +y up, paired limb chains separated along z.
+function pose(p,opt={}){
+ const {speed=1,upper=0,recoil=0,bend=0,air=0,lift=0,leg=1,tilt=0,aimAngle=0}=opt;
+ const stride=clamp(speed),run=clamp(speed-1),breathe=.011*sin(tau*p);
+ const lean=.045+.19*run+bend*.56+tilt;
+ const load=phase(p*2)*.5;
+ const runHip=load<.36?.838-.05*sin(pi*load/.36):.838+.077*sin(pi*(load-.36)/.14);
+ let height=(mix(.831+.063*(1-stride)-.023*cos(2*tau*(p-.095))*stride,runHip,run)-bend*.34)*leg+.093+lift+air;
+ const hip=P(0,height),chest=plus(hip,polar(pi/2-lean,.485+breathe)),neck=plus(chest,polar(pi/2-lean,.102)),head=plus(neck,polar(pi/2-lean*.55,.135));
+ const body={hip,chest,neck,head},legs=[],arms=[],contacts=[];
+ let weapon;
+ for(let i=0;i<2;i++){
+  const side=i*2-1, u=phase(p+(1-i)*.5), v=phase(u+(opt.offset||0)),z=side*.112;
+  const support=mix(.59,.36,run),s=clamp((v-support)/(1-support)),step=mix(.305,.347,run)*stride;
+  const dx=step*(v<support?1-2*v/support:2*sm(s)-1-.38*sin(tau*s));
+  const dy=(.128+.241*run)*stride*sin(s*pi)**1.4*(1+.48*cos(pi*s));
+  let offset=(i?opt.step:opt.farStep)||0;
+  const a=plus(hip,P(0,0,z)),f=P(dx*leg+(i?1:-1)*(.055*(1-stride)+bend*.08+air*.34),.083+dy*leg+air*(i?1.55:1.2)+offset,z);
+  const [knee,foot]=two(a,f,.465*leg,.457*leg);
+  legs.push([a,knee,foot,plus(foot,polar(-.1-.83*run*sin(pi*s),.16))]);
+  contacts.push(v<support&&air<.005);
+  const shoulder=plus(chest,P(-side*.04*cos(tau*p)*stride*(1-upper),0,side*.206));
+  const swing=-cos(tau*u)*(.5+.34*run)*stride;
+  let angle=opt.shoulder!=null&&i?opt.shoulder*D: -pi/2+swing-.24-.27*run-bend*.14;
+  let elbow=angle+(opt.elbow!=null&&i?opt.elbow*D:.38+.44*stride+.65*run+air*.8);
+  let target=plus(plus(shoulder,polar(angle,.319)),polar(elbow,.293));
+  const grip=plus(chest,P(.295-recoil*.07,.015+recoil*.048,.045));
+  const dir=(aimAngle+recoil*12)*D;
+  const second=plus(grip,polar(dir,.217));
+  if(i&&upper>0)weapon={a:grip,b:plus(grip,polar(dir,.455)),dir,second};
+  let held=i?grip:second;
+  if(!i&&opt.loose)held=plus(held,P(-.1,-.18));
+  target=lerp(target,held,upper);
+  // Share the wrist's depth change between the two links, then solve their projection.
+  const dz=target[2]-shoulder[2],projected=sqrt(max(0,1-(dz/.612)**2));
+  const [joint,end]=two(shoulder,target,.319*projected,.293*projected,-1);
+  joint[2]+=dz*.319/.612;end[2]=target[2];
+  arms.push([shoulder,joint,end]);
+ }
+ if(weapon&&upper<1){
+   const end=arms[1][2];weapon.b=plus(end,polar(weapon.dir-(1-upper)*1.23,.455));weapon.a=end;
+ }
+ return {body,legs,arms,weapon,contacts};
+}
+// The roll folds the limbs before the body rotates, then plants the feet for recovery.
+function roll(p){
+ const fold=sm(p/.24)*(1-sm((p-.68)/.32)),rot=-tau*sm((p-.13)/.66);
+ const r=pose(.25,{speed:0,bend:fold*1.12});
+ const {hip,chest,head}=r.body;
+ for(const [i,L] of r.legs.entries()){
+  let f=lerp(L[2],plus(hip,P(-.05,-.285,L[0][2])),fold);
+  [L[1],L[2]]=two(L[0],f,.465,.457);
+  L[3]=plus(L[2],polar(-.1-fold*.72,.16));
+  const A=r.arms[i],hand=lerp(A[2],plus(hip,P(.44,-.13,A[0][2])),fold);
+  [A[1],A[2]]=two(A[0],hand,.319,.293,-1)
+ }
+ head[1]-=fold*.104;head[0]+=fold*.045;
+ const pts=[...Object.values(r.body),...r.arms.flat(),...r.legs.flat()];
+ const ox=hip[0]+.19*fold,oy=hip[1],minY=[];
+ for(const a of pts){const x=a[0]-ox,y=a[1]-oy;a[0]=x*cos(rot)-y*sin(rot);a[1]=y*cos(rot)+x*sin(rot);minY.push(a[1]-(a===head ? .139 : (a===hip||a===chest ? .128 : .069)))}
+ const delta=-min(...minY);
+ pts.forEach(a=>a[1]+=delta);
+ return r
+}
+function limb(a,b,r1,r2,colors){
+ const x=b[0]-a[0],y=b[1]-a[1],ang=atan2(y,x),len=hypot(x,y);
+ g.save();g.translate(a[0],a[1]);g.rotate(ang);
+ let grad=g.createLinearGradient(0,-r1,0,r1);
+ colors.forEach((c,i)=>grad.addColorStop(i/(colors.length-1),c));
+ g.beginPath();g.moveTo(0,-r1);g.lineTo(len,-r2);g.arc(len,0,r2,-pi/2,pi/2);g.lineTo(0,r1);g.arc(0,0,r1,pi/2,1.5*pi);g.fillStyle=grad;g.fill();
+ g.strokeStyle='#09232d';g.lineWidth=.85;g.stroke();g.restore()
+}
+const red=['#ffc09b','#ff8752','#f66835','#c53d1c'],shell=['#fffef6','#e7ebe3','#aabdc1','#6e8b95'],dark=['#698998','#385564','#233842','#101e2a'],aqua=['#c3f7e1','#86e4ca','#4ca99d','#216a6a'];
+function draw(r,x,y,scale=130,opt={}){
+ const angle=(opt.yaw??26)*D;
+ const project=([a,b,z=0])=>[x+scale*(a*cos(angle)-z*sin(angle)),y-scale*(b-(z*cos(angle)+a*sin(angle))*.075)];
+ const {hip,chest,neck,head}=r.body;
+ const L=(a,b,ra,rb,c)=>limb(project(a),project(b),scale*ra,scale*rb,c);
+ const J=(a,size,c)=>dot(project(a),size*scale,c);
+ g.save();g.globalAlpha=opt.alpha??1;
+ if(!opt.ghost)oval(x,y+2,scale*.54,scale*.063,'#071d2399');
+ const legColor=opt.lower||shell,bodyColor=opt.upper||red;
+ function leg(i){
+  const [a,b,c,d]=r.legs[i];
+  L(a,b,.099,.068,dark);L(lerp(a,b,.09),lerp(a,b,.72),.095,.075,legColor);
+  J(b,.071,'#0c282f');J(b,.048,'#577481');J(b,.031,'#213441');
+  L(lerp(b,c,.2),c,.069,.045,dark);L(lerp(b,c,.22),lerp(b,c,.75),.072,.051,legColor);
+  L(lerp(b,c,.82),lerp(b,c,.855),.05,.048,red);
+  L(c,d,.073,.057,dark);L(c,lerp(c,d,.88),.055,.041,legColor)
+ }
+ function arm(i){
+  const [a,b,c]=r.arms[i];
+  L(a,b,.069,.048,dark);L(a,lerp(a,b,.65),.079,.059,bodyColor);
+  J(b,.052,'#122b37');J(b,.03,'#60808c');L(lerp(b,c,.14),c,.06,.041,shell);
+  L(lerp(b,c,.75),lerp(b,c,.83),.046,.042,bodyColor);
+  L(lerp(b,c,.96),lerp(b,c,1.14),.049,.052,dark)
+ }
+ if(!opt.only){
+  leg(0);arm(0);
+  L(hip,chest,.122,.115,dark);L(hip,lerp(hip,chest,.14),.132,.119,legColor);leg(1);
+  L(chest,neck,.083,.069,dark);
+  L(lerp(hip,chest,.4),lerp(hip,chest,.91),.115,.164,bodyColor);
+  L(lerp(hip,chest,.68),lerp(hip,chest,.77),.139,.152,bodyColor);
+  L(neck,head,.084,.125,shell);
+  let f=plus(head,polar(atan2(head[1]-neck[1],head[0]-neck[0])-pi/2,.069));
+  L(lerp(head,f,.63),lerp(head,f,1.28),.093,.067,dark);
+  L(lerp(head,f,1.05),lerp(head,f,1.9),.014,.013,aqua);
+  J(plus(head,P(0,0,.101)),.052,'#2e4854');J(plus(head,P(0,0,.102)),.035,'#ff955f');
+  arm(1);
+  if(r.weapon&&opt.weapon!==false){
+   const {a,b}=r.weapon;
+   L(lerp(a,b,-.55),b,.037,.019,dark);L(lerp(a,b,-.16),lerp(a,b,.67),.052,.039,shell);
+   L(lerp(a,b,.01),lerp(a,b,.23),.055,.05,red);L(lerp(a,b,.9),b,.029,.026,dark);
+   if(opt.flash){const m=project(b);dot(m,.06*scale,gold);for(let j=-1;j<=1;j++)line(...m,m[0]+scale*(.15-.04*abs(j)),m[1]+j*.073*scale,gold,3)}
+  }
+ }
+ if(opt.only||opt.bones){
+  const c=opt.tint||mint;
+  for(let chain of [[hip,chest,neck,head],...r.legs.map(a=>[hip,...a]),...r.arms.map(a=>[chest,...a])]){
+   stroke(chain.map(project),ocean,4);stroke(chain.map(project),c,2);
+   for(let a of chain)dot(project(a),max(2.9,.023*scale),white,c,1)
+  }
+ }
+ g.restore();return project
+}
+
+// Each figure owns its time and parameters. Only visible figures need animation frames.
+const labs=[],reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+let globalPause=reduce;
+function zoomControl(canvas,parent){
+ const view=document.createElement('div'),pan=document.createElement('label');
+ const btn=document.createElement('button');
+ btn.textContent='放大';btn.setAttribute('aria-pressed','false');
+ $('.reset',parent).before(btn);
+ view.className='view';canvas.before(view);view.append(canvas);
+ pan.className='pan';pan.innerHTML='左右查看 <input type="range" min="0" max="1000" value="500" aria-label="放大图水平位置">';
+ pan.hidden=true;view.after(pan);
+ const field=$('input',pan),apply=()=>view.scrollLeft=(view.scrollWidth-view.clientWidth)*field.value/1000;
+ field.oninput=apply;
+ view.onscroll=()=>{if(!pan.hidden)field.value=1000*view.scrollLeft/max(1,view.scrollWidth-view.clientWidth)};
+ btn.onclick=()=>{
+  const big=view.classList.toggle('big');
+  btn.textContent=big?'缩小':'放大';btn.setAttribute('aria-pressed',big);
+  pan.hidden=!big;field.value=500;apply()
+ }
+}
+function poseStrip(api){
+ const walking=api.id==='walk',times=walking?[0,.125,.25,.375,.5]:[0,.19,.45,.72,1];
+ const labels=walking?['接触','承重','经过','推起','换脚']:['准备','收身','滚动','支撑','恢复'];
+ const strip=document.createElement('div');strip.className='stills';$('.ctrl',api.parent).before(strip);
+ times.forEach((p,i)=>{
+  const btn=document.createElement('button'),c=document.createElement('canvas');
+  c.width=260;c.height=264;c.setAttribute('aria-hidden','true');btn.append(c);
+  const sub=document.createElement('small');sub.textContent=(100*p)+'%';
+  btn.append(labels[i],sub);
+  btn.onclick=()=>api.update(walking?{cycle:0}:{act:0},p);strip.append(btn);
+  g=c.getContext('2d');W=260;H=264;
+  line(16,233,244,233,'#678b8c',1);
+  const r=walking?pose(p):roll(p),q=draw(r,124,233,107,{yaw:walking?16:24});
+  if(walking)dot(q(r.legs[1][2]),6,hot,ocean)
+ })
+}
+function lab(id,seconds,spec,paint,init,at=.16){
+ const canvas=$('#'+id),parent=id==='cover'?$('.hero'):canvas.closest('figure'),ctrl=$('.ctrl',parent),panel=$('.adjust',parent),live=$('.read',parent);
+ const width=canvas.width,height=canvas.height,dpr=clamp(devicePixelRatio,1.7,2);
+ canvas.width=width*dpr;canvas.height=height*dpr;
+ const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);ctx.lineJoin='round';ctx.lineCap='round';
+ const v={},fields={},defaults=()=>Object.entries(spec).forEach(([k,[,value]])=>v[k]=value);
+ defaults();
+ let t=at,playing=!!seconds&&!globalPause,rate=1,play,range,pct,select,prior='';
+ function sync(){
+  if(play){play.textContent=playing?'Ⅱ 暂停':'▶ 播放';range.value=Math.round(t*1000);pct.textContent=Math.round(t*100)+'%';select.value=rate}
+ }
+ function run(on){playing=!!seconds&&on;sync()}
+ function render(){
+  g=ctx;W=width;H=height;g.clearRect(0,0,W,H);g.save();
+  const str=paint(t,v,api);g.restore();
+  if(live&&str!==prior){live.textContent=str||'';prior=str}
+  sync()
+ }
+ function update(patch={},go){
+  Object.assign(v,patch);
+  for(let k in fields){
+   const [input,out]=fields[k];input.value=v[k];if(out)out.textContent=Number(v[k].toFixed(3))+(spec[k][5]||'')
+  }
+  if(go!=null){t=clamp(go);run(false)}
+  render()
+ }
+ const api={id,run,update,v,canvas,parent,get t(){return t},get playing(){return playing},
+  button(label,fn){let b=document.createElement('button');b.textContent=label;b.onclick=()=>fn(api);$('.extras',parent).append(b);return b},
+  move(fn){
+   canvas.style.touchAction='none';canvas.style.cursor='crosshair';
+   function pointer(e){const b=canvas.getBoundingClientRect();fn((e.clientX-b.left)*width/b.width,(e.clientY-b.top)*height/b.height,api)}
+   canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);pointer(e)};
+   canvas.onpointermove=e=>{if(canvas.hasPointerCapture(e.pointerId))pointer(e)}
+  },
+  advance(dt){if(playing){t=phase(t+dt*rate/seconds);render()}}
+ };
+ if(seconds){
+  ctrl.innerHTML='<button class="toggle"></button><input aria-label="演示进度" type="range" min="0" max="1000"><span class="pct"></span><select aria-label="观看倍速"><option value=".25">¼ 倍</option><option value="0.5">½ 倍</option><option value="1">1 倍</option><option value="2">2 倍</option></select>';
+  play=$('button',ctrl);range=$('input',ctrl);pct=$('.pct',ctrl);select=$('select',ctrl);select.options[0].value='0.25';
+  play.onclick=()=>run(!playing);range.oninput=()=>update({},range.value/1000);select.onchange=()=>rate=+select.value
+ }else if(ctrl)ctrl.hidden=true;
+ for(let [k,[label,,low,high,step]] of Object.entries(spec)){
+  const a=Array.isArray(low),row=document.createElement('label');row.textContent=label;
+  const inp=document.createElement(a?'select':'input');let out;
+  inp.setAttribute('aria-label',label);inp.name=k;
+  if(a)low.forEach((name,i)=>inp.add(new Option(name,i)));
+  else{inp.type='range';inp.min=low;inp.max=high;inp.step=step||1;out=document.createElement('output')}
+  row.append(inp);if(out)row.append(out);panel.append(row);fields[k]=[inp,out];
+  inp.oninput=()=>update({[k]:+inp.value})
+ }
+ if(id!=='cover')zoomControl(canvas,parent);
+ if(id==='walk'||id==='montage')poseStrip(api);
+ if(init)init(api);
+ const reset=$('.reset',parent);
+ if(reset)reset.onclick=()=>{
+  const big=$('.lt button[aria-pressed="true"]',parent);if(big)big.click();
+  defaults();rate=1;t=at;run(!globalPause);update()};
+ labs.push(api);update();watch.observe(canvas)
+}
+const visible=new Set(),watch=new IntersectionObserver(entries=>{
+ for(let e of entries){const l=labs.find(v=>v.canvas===e.target);if(e.isIntersecting)visible.add(l);else visible.delete(l)}
+});
+let last=0;
+function loop(ms){
+ const dt=clamp((ms-last)*.001,0,.06);last=ms;
+ if(!document.hidden)visible.forEach(x=>x.advance(dt));
+ requestAnimationFrame(loop)
+}
+function pauseLabel(){$('#stop').textContent=globalPause?'全部播放':'全部暂停'}
+pauseLabel();$('#stop').onclick=()=>{globalPause=!globalPause;labs.forEach(x=>x.run(!globalPause));pauseLabel()};
+lab('cover',1.38,{},t=>{
+ const y=372;
+ for(let i=0;i<13;i++)line(18+i*40,40,18+i*40,y,'#21424a',1);
+ for(let i=0;i<10;i++)line(18,40+i*37,500,40+i*37,'#21424a',1);
+ oval(280,218,156,156,'#16464a','#296567',1.5);
+ for(let j=2;j>=1;j--)draw(pose(t-j*.14,{speed:2}),285-j*82,y,162,{only:true,alpha:.73-j*.18,ghost:true});
+ let curve=[];
+ for(let i=0;i<=90;i++){
+  let [x,h,z]=pose(i/90,{speed:2}).legs[1][2];
+  curve.push([285+162*(x*cos(26*D)-z*sin(26*D)),y-162*(h-(z*cos(26*D)+x*sin(26*D))*.075)])
+ }
+ stroke(curve,hot,2,[5,5]);const r=pose(t,{speed:2}),q=draw(r,285,y,162);
+ aim(q(r.legs[1][2]),hot,11);let k=q(r.legs[1][1]);stroke([k,[430,225],[498,225]],mint,1.6);dot(k,4,mint);txt('膝关节',465,207,mint,18);
+ line(20,y+4,505,y+4,'#82a29c',1);txt('较早的姿势',24,54,grey,17,'left');txt('踝部路径',484,398,hot,17,'right')
+});
+lab('jump',2.5,{prep:['预备下蹲',32,0,45,1,'%'],height:['起跳高度',45,12,55,1,' cm']},(p,v)=>{
+ const t=p*1.2,h=v.height/100,flight=sqrt(8*h/9.8),u=clamp((t-.36)/flight);
+ const down=(sm(t/.19)-sm((t-.19)/.17))*v.prep/45+ .75*(sm((t-.36-flight+.05)/.13)-sm((t-.44-flight)/.26));
+ const height=x=>{let f=clamp((1.2*x-.36)/flight);return 4*h*f*(1-f)};
+ const up=height(p);stage(310);let r=pose(.22,{speed:0,air:up,bend:down,shoulder:-85+sin(u*pi)*125-down*57,elbow:30});
+ draw(r,182,310,111,{yaw:37});
+ txt(t<.36?'蓄力':u<.5?'上升':u<1?'下降':'落地缓冲',76,34,hot,21);
+ txt('腾空高度  /  米',410,66,grey,19,'left');
+ line(410,245,712,245,grey);line(410,245,410,92,grey);
+ chart(410,245,302,248,height);line(410+302*p,92,410+302*p,245,hot,1);
+ dot([410+p*302,245-248*up],6,hot);txt('0',410,266);txt('1.2 秒',690,266);
+ return '动作时间 '+t.toFixed(2)+' 秒　·　离地 '+Math.round(up*100)+' cm　·　预计腾空 '+flight.toFixed(2)+' 秒。改变下蹲幅度，比较起跳前的重量感。'
+},a=>a.button('定格在最高点',()=>a.update({},(.36+sqrt(2*a.v.height/100/9.8))/1.2)));
+lab('key',3,{kind:['插值',2,['阶梯 STEP','线性 LINEAR','缓入缓出']],peak:['到顶时刻',.5,.2,.8,.05,' 秒']},(p,v)=>{
+ stage(312);const high=v.peak;
+ const f=x=>{
+  if(v.kind===0)return +(x>=high&&x<1);
+  const k=x<high?x/high:(1-x)/(1-high);
+  return v.kind===1?k:sm(k)
+ };
+ const a=f(p)*100;draw(pose(.4,{speed:0,shoulder:a-90,elbow:0}),170,310,133,{yaw:17});
+ txt('抬臂角度',392,60,grey,19,'left');
+ line(394,252,710,252,grey);line(394,99,394,252,grey);
+ chart(394,252,316,146,f,hot,3,200);for(let x of [0,high,1]){
+ dot([394+316*x,252-146*f(x)],6,white);txt(x+' s',394+316*x,276)
+ }
+ dot([394+316*p,252-146*f(p)],7,mint,ocean);txt('100°',394+316*high,75,mint,20);
+ return '片段时间 '+p.toFixed(3)+' 秒　·　抬臂 '+a.toFixed(1)+'°　·　相当于每秒 24 格时的第 '+(p*24).toFixed(1)+' 格（从 0 起算）。'
+},a=>[.125,.25,.5,.75,1].forEach(x=>a.button(x+' 秒',()=>a.update({},x))));
+lab('fk',0,{a:['肩部转角',32,-50,125,1,'°'],b:['肘部相对转角',65,0,140,1,'°'],root:['角色平移',0,-45,55,1,' cm']},(_,v)=>{
+ const x=344+v.root*1.75,y=312;stage(y);
+ let r=pose(0,{speed:0,shoulder:v.a-90,elbow:v.b}),q=draw(r,x,y,144,{yaw:0});
+ const [s,j,h]=r.arms[1].map(q);
+ stroke([s,j,h],gold,4);[s,j,h].forEach(a=>dot(a,5,white));
+ aim(h,mint,12);line(x,y,x,40,'#a9e0ce66',1,[4,5]);txt('肩',s[0]-30,s[1],gold);txt('肘',j[0]+10,j[1]+26,gold);txt('手腕',h[0]+48,h[1],mint);
+ txt('世界原点',86,292,grey);line(86,304,86,323,white);txt('根',x,334,mint);
+ return '以手臂下垂为 0°，上臂转 '+v.a+'°，前臂相对上臂转 '+v.b+'°，所以前臂相对竖直方向转 '+(v.a+v.b)+'°。'
+});
+lab('skin',3.6,{w:['橙点受前臂影响',65,0,100,1,'%'],mode:['其他顶点',0,['渐变权重','硬分界']]},(p,v)=>{
+ const a=(1-cos(tau*p))*.92,base=353,y=235,wt=v.w/100;
+ stage(307);
+ function skin(x,h,w){
+  let dx=x*cos(a)+h*sin(a),dy=-x*sin(a)+h*cos(a);
+  return [base+mix(x,dx,w),y+mix(h,dy,w)]
+ }
+ const pts=[];
+ for(let i=-9;i<=9;i++){
+  const x=i*23,w=v.mode?+(i>0):sm((x+69)/138),col=[];
+  for(let j=-2;j<=2;j++)col.push(skin(x,j*15,w));
+  if(pts.length)col.forEach((pt,j)=>line(...pts.at(-1)[j],...pt,'#82bdc7',1.5));
+  stroke(col,'#82bdc7',1.5);pts.push(col)
+ }
+ stroke([[146,y],[base,y],skin(204,0,1)],white,7);dot([base,y],9,mint);
+ let s=skin(35,31,0),b=skin(35,31,1),f=skin(35,31,wt);
+ line(...s,...b,hot,2,[4,4]);dot(s,6,blue);dot(b,6,mint);dot(f,8,hot,ocean);
+ txt('上臂',173,174,blue,20);txt('前臂',600,97,mint,20);txt('肘轴',314,286,white);
+ txt('独立测试点',593,270,hot);line(...f,526,269,hot,1);
+ return '橙点 = '+(100-v.w)+'% × 蓝色位置 + '+v.w+'% × 绿色位置。白线是骨，细线是简化网格。滑条只控制独立测试点。'
+},null,.32);
+lab('walk',2.1,{show:['显示',1,['外壳','叠加骨架','只看骨架']],yaw:['观察角度',27,-10,83,1,'°'],cycle:['步态',0,['步行','跑步']]},(p,v)=>{
+ stage(305,p*(v.cycle?4:2));
+ let r=pose(p,{speed:1+v.cycle}),proj=draw(r,353,305,140,{yaw:v.yaw,bones:v.show===1,only:v.show===2});
+ r.legs.forEach((l,i)=>{let [x,y]=proj(l[2]);if(r.contacts[i])oval(x,314,29,5,i?hot:mint);txt(i?'近侧脚':'远侧脚',i?640:114,160,i?hot:mint);txt(r.contacts[i]?'支撑':'摆动',i?640:114,199,white,24)});
+ return '周期 '+Math.round(p*100)+'%　·　'+(r.contacts.every(Boolean)?'双脚同时支撑。':!r.contacts.some(Boolean)?'两脚都离地，出现腾空。':'单脚支撑，另一脚向前摆。')+' 地面刻度只提示方向。'
+},a=>[0,.25,.5,.75].forEach(x=>a.button('周期 '+x*100+'%',()=>a.update({},x))));
+
+lab('fsm',6.8,{speed:['地面速度',3,0,5,.1,' m/s'],mode:['演练',0,['含一次跳跃','只在地面']],prior:['进入前',1,['待机','移动']]},(p,v)=>{
+ const moving=v.speed>.35||(v.speed>=.15&&v.prior),base=moving?'移动':'待机';
+ const f=clamp((p-.25)/.44),air=v.mode?0:4*f*(1-f);
+ const land=v.mode?0:sm((p-.69)/.047)*(1-sm((p-.737)/.085));
+ const state=v.mode||p<.25||p>=.822?base:p<.47?'上升':p<.69?'下落':'落地';
+ stage(305,p*8);draw(pose(p*5,{speed:moving?clamp(v.speed/2,0,2):0,air:air*.48,bend:land*.84}),157,305,110);
+ const nodes=[['待机',360,72],['移动',613,72],['上升',350,237],['下落',495,237],['落地',640,237]];
+ stroke([[360,72],[613,72]],grey);stroke([[360,72],[360,237],[640,237],[640,72]],grey);stroke([[613,96],[613,146],[360,146]],grey);
+ txt('⇄',484,66,white,30);txt('跳跃 ↓',409,175,grey);txt('↑ 恢复',681,150,grey);
+ for(let x of [423,568])txt('›',x,228,mint,34);
+ for(let [name,x,y] of nodes){box(x-54,y-22,108,44,state===name?hot:'#34585f',7);txt(name,x,y,state===name?ocean:white,20)}
+ return '当前状态为「'+state+'」。地面分支为「'+base+'」。速度大于 0.35 才起步，低于 0.15 才停下。跳跃期间优先跟随空中阶段。'
+},a=>{a.button('从起跳开始',()=>{a.update({mode:0},.25);a.run(true)});a.button('试试临界速度',()=>a.update({speed:.2,mode:1}))});
+lab('blend',1.9,{speed:['目标速度',3,1.5,4.5,.1,' m/s'],sync:['相位',0,['落脚对齐','错开半拍（半周期）']]},(p,v)=>{
+ const w=(v.speed-1.5)/3,q=phase(p+v.sync*.5);
+ stage(295,p*3);
+ const walk=pose(p),run=pose(q,{speed:2});
+ // Interpolate chain directions on the shortest arc, keeping segment lengths.
+ function blend(a,b){
+  const out=[lerp(a[0],b[0],w)];
+  for(let i=1;i<a.length;i++){
+   let delta=x=>plus(x[i],mul(x[i-1],-1)),u=delta(a),v=delta(b);
+   const t=atan2(u[1],u[0]),r=atan2(v[1],v[0])-t;
+   let step=polar(t+w*atan2(sin(r),cos(r)),mix(hypot(...u.slice(0,2)),hypot(...v.slice(0,2)),w));
+   step[2]=mix(u[2],v[2],w);out.push(plus(out.at(-1),step))
+  }
+  return out
+ }
+ const body=Object.fromEntries(Object.keys(walk.body).map(k=>[k,lerp(walk.body[k],run.body[k],w)]));
+ let middle={body};for(let k of ['arms','legs'])middle[k]=walk[k].map((v,i)=>blend(v,run[k][i]));
+ [walk,middle,run].forEach((r,i)=>{let x=137+242*i;
+  draw(r,x,295,i===1?131:106,{alpha:i===1?1:.78});txt(['走 · 1.5','混合结果','跑 · 4.5'][i],x,36,i===1?hot:white,21)
+ });
+ box(105,321,550,10,hot);if(w<1)box(105,321,550*(1-w),10,mint);
+ return '走 '+Math.round(100*(1-w))+'%　+　跑 '+Math.round(w*100)+'%　·　'+(v.sync?'左右脚相反。把速度放在中间，观察步幅缩短。':'两个样本都从近侧脚落地开始。')
+},a=>a.button('各占一半',()=>a.update({speed:3})));
+lab('mask',1.85,{amount:['开火层权重',100,0,100,1,'%'],mask:['覆盖范围',0,['脊柱以上','全身']],kick:['后坐力',80,0,100,1,'%']},(p,v)=>{
+ const weight=v.amount/100,rise=sm((p-.32)/.06)*(1-sm((p-.38)/.3)),kick=v.kick*.01*rise;
+ stage(304,p*4);
+ for(let i=0;i<3;i++){
+  let w=[0,1,weight][i],lower=[2,0,2*(1-w*v.mask)][i],r=pose(p,{speed:lower,upper:w,recoil:kick*w,tilt:-w*.07});
+  draw(r,[111,352,601][i],304,i===2?130:108,{weapon:w>.65,upper:i===0?shell:red,lower:i===1?shell:aqua,flash:p>.32&&p<.395});
+  txt(['A  跑步','B  站立开火','输出姿势'][i],[119,354,606][i],36,i===2?hot:white,21)
+ }
+ txt('+',240,172,grey,30);txt('→',470,172,grey,30);
+ return '输出中，手臂受 B 影响 '+v.amount+'%，腿部受 B 影响 '+(v.mask?v.amount:0)+'%。'+(v.mask?'全身覆盖使跑步减弱。':'脚步沿用 A 的时钟。')+' 演示以握把目标近似上肢混合。'
+},a=>{a.button('看开火瞬间',()=>a.update({},.37));a.button('只看跑步',()=>a.update({amount:0}));a.button('边跑边开火',()=>a.update({amount:100,mask:0}))});
+lab('montage',4.8,{when:['请求时刻',74,5,95,1,'%'],act:['请求',1,['不打断','开火','受击']]},(p,v)=>{
+ const a=v.when/100,allowed=v.act===2||v.act===1&&a>=.68,cut=allowed&&p>=a;
+ const phaseName=p<.18?'准备':p<.68?'移动':'恢复',elapsed=p-a;
+ stage(258);let r=cut?pose(elapsed,{speed:0,bend:v.act===2 ? .44 : 0,upper:v.act===1?1:0,recoil:sm(elapsed/.04)*(1-sm((elapsed-.04)/.1))}):roll(p);
+ draw(r,174+365*min(p,cut?a:1),258,112,{flash:cut&&v.act===1&&elapsed<.06});
+ txt(cut?v.act===2?'转入受击':'转入开火':'翻滚 · '+phaseName,32,35,cut?hot:mint,21,'left');
+ bars(46,287,668,[[.18,'准备',grey],[.68,'移动',blue],[1,'可取消的恢复',mint]],p);
+ if(v.act){let x=46+668*a;line(x,267,x,333,hot,4);dot([x,267],6,hot)}
+ return '动作进度 '+Math.round(p*100)+'%　·　'+(!v.act?'完整播放。':p<a?'尚未收到请求。':cut?'打断成功，收尾一次，旧令牌失效。':'拒绝开火，继续翻滚。这次输入不排队。')
+},a=>{a.button('过早开火',()=>a.update({when:42,act:1},.46));a.button('恢复期开火',()=>a.update({when:74,act:1},.78));a.button('强制受击',()=>a.update({when:40,act:2},.5))},.46);
+lab('notify',0,{prev:['上次时间',80,0,600,5,' ms'],next:['这次时间',125,0,600,5,' ms'],mode:['推进方式',0,['正式推进','只拖预览']],ammo:['武器',0,['有弹药','空弹匣']]},(_,v)=>{
+ let last=v.prev,now=v.next,forward=now>=last,count=0,pts=[];
+ stage(305);
+ const x=a=>56+648*a/600;
+ box(x(min(now,last)),71,abs(x(now)-x(last)),155,'#7eeccd30');
+ for(const [y,title] of [[108,'请求'],[199,'窗口']]){
+  line(56,y,704,y,grey,2);txt(title,32,y,grey,16)
+ }
+ for(let n=0;n<3;n++){
+  const a=n*200+100,f=forward?last<a&&a<=now:now<=a&&a<last;
+  box(x(a+20),186,x(60)-x(0),26,mint,3);
+  dot([x(a),108],10,f&&!v.mode?hot:white);
+  txt(a+' ms',x(a),138,white,17);
+  if(f)pts.push(a)
+ }
+ if(!forward)pts.reverse();count=v.mode?0:pts.length;
+ line(x(last),67,x(last),236,blue,3);line(x(now),67,x(now),236,hot,3);
+ txt('起点 '+last,clamp(x(last),65,695),45,blue);
+ txt('终点 '+now,clamp(x(now),65,695),259,hot);
+ txt('跨过 '+pts.length+' 个标记    /    产生 '+(forward&&!v.ammo?count:0)+' 次射击',380,307,white,21);
+ return '按运动方向穿过 '+(pts.length?pts.join('、')+' ms':'零个标记')+'。'+(v.mode?'预览拖动不发事件。':!forward?'反向只记录穿越，不执行射击。':v.ammo?'Gameplay 拒绝，弹药不足。':'每个正向请求均通过校验。')+' 绿色区间每轮 120–180 ms 可取消。'
+},a=>[[80,125],[100,125],[80,535],[530,95]].forEach(([prev,next])=>a.button(prev+' → '+next,()=>a.update({prev,next}))));
+lab('reach',0,{x:['水平目标',54,-30,115,1,' cm'],y:['垂直目标',14,-52,53,1,' cm'],side:['弯曲方向',0,['肘向下','镜像解']],ik:['模式',1,['固定关节角 FK','跟随目标 IK']]},(_,v)=>{
+ const a=P(309,173),goal=P(309+v.x*3,173-v.y*3),[elbow,wrist]=two(a,v.ik?goal:P(471,131),118,99, v.side?-1:1);
+ const error=hypot(goal[0]-wrist[0],goal[1]-wrist[1])/3;
+ for(let r of [217,19])dot(a,r,'#ffffff05','#5a7e82',1);
+ const head=P(291,96);limb(P(269,299),P(271,180),43,52,red);limb(P(274,158),head,18,38,shell);limb(P(292,89),P(321,92),22,16,dark);
+ limb(a,elbow,22,16,shell);limb(elbow,wrist,16,10,red);
+ stroke([a,elbow,wrist],white,2);[a,elbow,wrist].forEach(p=>dot(p,5,mint,ocean));line(...wrist.slice(0,2),...goal.slice(0,2),hot,3,[4,5]);aim(goal,hot,15);
+ txt('肩',a[0]-34,a[1],white);txt('肘',elbow[0]+26,elbow[1]+12,white);txt('腕',wrist[0]+19,wrist[1]-23,mint);
+ txt('拖动橙色准星',27,34,hot,18,'left');txt('误差 '+error.toFixed(1)+' cm',726,317,error>.05?hot:mint,22,'right');
+ return (v.ik?(error<.05?'够到了。':'够不着，手腕停在最近可达处。'):'关节角保持不变，目标可以移走。')+' 大圆与小圆之间可达。上臂约 39.3 cm，前臂 33 cm。本图仅解二维位置。'
+},a=>{
+ a.move((x,y)=>a.update({x:Math.round(clamp((x-309)/3,-30,115)),y:Math.round(clamp((173-y)/3,-52,53))}));
+ a.button('试试过远',()=>a.update({x:101,y:22,ik:1}));a.button('试试过近',()=>a.update({x:1,y:0,ik:1}));a.button('回到可达区',()=>a.update({x:50,y:10,ik:1}))
+});
+lab('foot',3.5,{h:['台阶高度',21,0,36,1,' cm'],weight:['近侧脚 IK',100,0,100,1,'%']},(p,v)=>{
+ stage(304);for(let i of [0,1]){
+  let x=190+i*378,h=v.h*.01,w=i?v.weight*.01:0;
+  const r=pose(p,{speed:0,step:h*w,farStep:0,bend:.055+.035*sin(tau*p)}),scale=137;
+  box(x-111,304-h*scale,116,53+h*scale,i?'#387d74':'#794d38');
+  line(x-111,304-h*scale,x+5,304-h*scale,i?mint:hot,3);
+  let q=draw(r,x,304,scale,{yaw:72});stroke(r.legs[1].slice(0,3).map(q),gold,2.5);
+  aim(q(r.legs[1][2]),i?mint:hot);txt(i?'根据台阶修正':'原动作',x,34,i?mint:hot,21)
+ }
+ return '右图抬高脚踝 '+(v.h*v.weight/100).toFixed(1)+' cm，理论落差还剩 '+(v.h*(1-v.weight/100)).toFixed(1)+' cm。这里用已知高度替代地面查询。'
+});
+lab('socket',2.8,{pitch:['瞄准仰角',5,-18,18,1,'°'],lock:['辅助手',1,['松开','锁定前握把']],time:['读挂点',0,['本帧修正后','故意落后 12% 周期']]},(p,v)=>{
+ const make=t=>pose(t,{speed:1.85,upper:1,loose:!v.lock,aimAngle:v.pitch+sin(tau*t)*12,recoil:sm((t-.3)/.09)*(1-sm((t-.39)/.18))});
+ const r=make(p),b=r.weapon.b,probe=v.time?make(phase(p-.12)).weapon.b:b;
+ const q=draw(r,268,451,198,{yaw:12}),s=q(probe),e=q(b);
+ line(...s,...e,hot,3,[3,3]);aim(e,mint,13);dot(s,6,hot);dot(q(r.arms[0][2]),7,gold);dot(q(r.weapon.second),4,mint);
+ txt('肩部瞄准',40,40,white,20,'left');txt('青圈 · 枪口',718,260,mint,19,'right');txt('橙点 · 特效原点',718,294,hot,19,'right');txt('黄点 · 辅助手腕',718,326,gold,19,'right');
+ return '枪口与特效的模型空间距离 '+(100*hypot(...plus(probe,mul(b,-1)))).toFixed(1)+' cm。'+(v.lock?'辅助手腕跟随前握把。':'辅助手沿用松开的姿势。')+' 观察转动最快的时刻。'
+});
+
+lab('root',4.3,{wall:['允许走到',1.6,.4,3.6,.1,' m'],mode:['位移模式',0,['物理回写','只在原地演示','错误地再加一次']]},(p,v)=>{
+ const request=3*sm((p-.06)/.72),actual=v.mode===1?0:min(v.wall,request),mesh=actual+(v.mode===2?request:0);
+ stage(280);
+ let x=m=>89+94*m;
+ const barrier=x(v.wall)+65;
+ box(barrier,58,24,225,'#9d583d');for(let j=0;j<8;j++)line(barrier+3,63+j*28,barrier+20,77+j*28,hot,3);
+ txt('墙',barrier+13,35,hot,19);
+ const blocked=request>actual&&v.mode!==1;
+ draw(roll(p),x(mesh),280,92);
+ line(x(actual),247,x(actual),285,mint,3,[4,3]);dot([x(actual),280],6,mint);
+ line(x(0),300,x(request),300,hot,6);line(x(0),319,x(actual),319,mint,6);
+ txt('期望 '+request.toFixed(2)+' m',725,298,hot,18,'right');txt('实际 '+actual.toFixed(2)+' m',725,324,mint,18,'right');
+ return '控制器前进 '+actual.toFixed(2)+' m，模型显示在 '+mesh.toFixed(2)+' m。'+(v.mode===2?'重复叠加使模型脱离碰撞体。':v.mode===1?'仅查看姿势。':blocked?'发生阻挡，本例原地完成剩余姿势，未偿还位移。':'当前未受阻。')+' 墙前预留角色体积。'
+},a=>a.button('对照终点',()=>a.update({},1)),.62);
+lab('warp',4,{target:['落点距离',2.5,1.2,3.2,.1,' m'],enable:['轨迹修正',1,['关闭','开启']]},(p,v)=>{
+ stage(275);let src=2*sm(p),change=v.target-2,ok=abs(change)<=.60001,actual=src+(ok&&v.enable?change:0)*sm((p-.2)/.55);
+ let x=m=>99+167*m;
+ line(x(v.target),55,x(v.target),283,mint,2,[4,4]);txt('目标',x(v.target),34,mint,20);
+ draw(pose(p*1.6,{speed:1.65,air:sin(pi*p)*.24}),x(actual),275,104);
+ dot([x(src),276],7,hot);dot([x(actual),276],5,mint);
+ bars(45,298,670,[[.2,'原轨迹',grey],[.75,'允许修正',mint],[1,'保留偏移',grey]],p);
+ return '原始根 '+src.toFixed(2)+' m　·　调整后 '+actual.toFixed(2)+' m　·　'+(!v.enable?'未修正。':ok?'落点在允许范围内。':'偏差超过 0.6 m，拒绝修正，改选动作。')+' 这里只展示碰撞前的提案。'
+},a=>a.button('看终点',()=>a.update({},1)));
+lab('retarget',2.45,{ratio:['目标腿长',75,65,115,1,'%'],comp:['根位移',1,['照搬原距离','按腿长同比缩放']]},(p,v)=>{
+ stage(291);
+ const k=v.ratio/100;
+ for(let i of [0,1]){
+  let ratio=i?k:1,dist=i&&v.comp?k:1,x=86+365*i+176*p*dist;
+  draw(pose(p,{leg:ratio}),x,291,122,{yaw:15});
+  txt(i?'目标角色':'源角色',185+i*376,33,i?mint:white,20);
+  line(85+365*i,316,85+365*i+176*dist,316,i?mint:white,3)
+ }
+ return '源动作一周期 1.40 m。目标根前进 '+(1.4*(v.comp?k:1)).toFixed(2)+' m，按等比例步幅估算，相差 '+(1.4*abs((v.comp?k:1)-k)).toFixed(2)+' m。这里只看比例效果。'
+});
+const database=[
+ ['A 直行',0,3,0,.25],['B 左转',-70,3,0,.64],['C 右转',70,3,1,.15],
+ ['D 缓右',34,2,0,.31],['E 刹停',0,0,0,.47],['F 右转',70,3,0,.7]
+];
+function search(v){
+ return database.map(([name,turn,speed,foot,poseDiff],i)=>{
+  const track=v.w*(((v.turn-turn)/90)**2+((v.speed-speed)/3)**2);
+  const body=poseDiff**2,contact=v.foot===foot?0:.56,cut=i ? .12 : 0;
+  return {i,name,turn,speed,foot,track,body,contact,cut,total:track+body+contact+cut}
+ }).filter(row=>!(v.gap&&(row.i===2||row.i===5))).sort((a,b)=>a.total-b.total||a.i-b.i)
+}
+lab('match',3.2,{turn:['想转多少',70,-90,90,5,'°'],speed:['目标速度',3,0,4,.5,' m/s'],foot:['支撑脚',0,['左脚','右脚']],w:['轨迹权重',2,0,5,.1],gap:['动作库',0,['完整 6 条','移除两个急右转']]},(p,v)=>{
+ const rows=search(v),best=rows[0],m=best.speed;
+ function path(turn,speed,u){let a=turn*D*u,r=speed*58*u;return abs(a)<1e-6?[152,266-r]:[152+r*(1-cos(a))/a,266-r*sin(a)/a]}
+ for(let i=0;i<9;i++)line(24,265-30*i,280,265-30*i,'#2c4b51',1);
+ for(let row of rows)stroke(Array.from({length:41},(_,i)=>path(row.turn,row.speed,i/40)),'#66898e',1.5);
+ stroke(Array.from({length:41},(_,i)=>path(best.turn,m,i/40)),mint,5);
+ stroke(Array.from({length:41},(_,i)=>path(v.turn,v.speed,i/40)),hot,3,[5,6]);
+ dot([152,266],9,white);dot(path(best.turn,m,p),7,mint,ocean);
+ txt('期望',74,306,hot,19);txt('选中',222,306,mint,19);
+ draw(pose(phase(p*2+best.foot*.5),{speed:m?m/1.55:2*(1-sm(p))}),381,269,105,{yaw:35+best.turn*p});
+ txt(best.name,382,306,mint,20);
+ txt('候选',551,35,grey);txt('代价 ↓',685,35,grey);
+ rows.forEach(({name,total},i)=>{
+  const y=73+i*42;
+  if(!i)box(495,y-19,236,37,'#24635e');
+  txt(name,512,y,i?white:mint,18,'left');txt(total.toFixed(3),716,y,i?white:mint,18,'right')
+ });
+ let fmt=x=>x.toFixed(4);
+ return best.name+' 代价最低。姿势 '+fmt(best.body)+' ＋ 脚 '+fmt(best.contact)+' ＋ 轨迹 '+fmt(best.track)+' ＋ 切换 '+fmt(best.cut)+' ≈ '+fmt(best.total)+'。第二名是 '+rows[1].name+'。'
+},a=>{for(let [name,val] of [['继续直行',{turn:0,speed:3,foot:0}],['急右转',{turn:70,speed:3,foot:0}],['想停下',{turn:0,speed:0,foot:0}]])a.button(name,()=>a.update({...val,w:2,gap:0}))});
+lab('story',10,{wall:['有墙阻挡',1,['无墙','有矮墙']],ammo:['弹药',0,['一发','空弹匣']],press:['请求时机',0,['恢复期','翻滚中']]},(p,v)=>{
+ stage(272);
+ const x0=85+149*sm(p/.24),r=clamp((p-.24)/.32),x=x0+min(v.wall?108:212,212*sm(r)),fire=!v.press&&!v.ammo&&p>=.60;
+ const hit=fire&&p>=.66,unload=p>=.82&&p<.91,reborn=p>=.91;
+ if(v.wall){box(403,222,31,50,'#bb6745');line(403,222,434,222,hot,3)}
+ box(678,93,13,179,'#55747a');oval(684,140,30,34,'#e3d5ba');dot([684,140],19,'#de6235');dot([684,140],9,white);
+ let label;
+ if(!unload){
+  const f=reborn?pose(.2,{speed:0}):p<.24?pose(p*8,{speed:2}):p<.56?roll(r):
+   pose(p*6,{speed:.9,upper:v.press?0:1,recoil:fire?1-sm((p-.6)/.08):0});
+  const q=draw(f,reborn?126:x,272,95,{flash:fire&&!reborn&&p<.635});
+  if(fire&&!reborn&&f.weapon){
+   const a=q(f.weapon.b);
+   if(!hit)line(...a,...lerp(a,[684,140],(p-.60)/.06),gold,3);
+   if(hit&&p<.74)for(let j=0;j<9;j++){let b=polar(tau*j/9,17+460*(p-.66));line(684+b[0]*.65,140+b[1]*.65,684+b[0],140+b[1],gold,3)}
+   for(let j=0;j<5;j++)dot([a[0]+13*j*(p-.6)*4,a[1]-(p-.6)*183-3*j],4+j,'#d5edec40')
+  }
+ }
+ label=reborn?'重入 · 新实例':unload?'卸载 · 旧事件作废':p<.24?'奔跑':p<.435?'翻滚':p<.56?(v.wall?'阻挡 → 恢复':'翻滚恢复'):v.press?'过早请求已拒绝':p<.60?'开火申请':v.ammo?'空弹匣 · 拒绝':!hit?'射击已确认':'命中 · 产生火花';
+ txt(label,27,36,mint,22,'left');txt('累计射击 '+Number(fire)+'   /   命中 '+Number(hit),731,36,white,18,'right');
+ bars(27,291,706,[[.24,'跑',grey],[.56,'翻滚',blue],[.82,'射击与反馈',hot],[.91,'卸载',grey],[1,'重入',mint]],p);
+ return '第 '+(p*5).toFixed(2)+' 秒　·　'+label+'。'+(reborn?'旧实例的射击计入历史，新的角色不补发。':'试着改变一项条件并重新播放。')+' 时间条回放只计算示意结果。'
+},a=>{for(let [title,t] of [['起跑',0],['受阻点',.445],['枪口',.62],['命中点',.705],['卸载',.87],['重入',.95]])a.button(title,()=>a.update({},t))});
+lab('instance',2.8,{shift:['乙的起始相位',50,0,100,1,'%'],freeze:['乙的时钟',0,['运行','暂停']]},(p,v)=>{
+ stage(299);
+ const b=phase((v.freeze?0:p)+v.shift/100);
+ draw(pose(p,{speed:1.6}),194,299,134);draw(pose(b,{speed:1.6}),560,299,134,{upper:aqua});
+ txt('甲 · '+Math.round(p*100)+'%',187,36,hot,22);txt('乙 · '+Math.round(b*100)+'%',557,36,mint,22);
+ line(380,32,380,300,'#5f8385',1,[5,5]);
+ return '二人使用同一套骨架定义和跑步数据，各有自己的时间与姿态。暂停乙，再播放演示，甲仍会继续。'
+});
+lab('clock',0,{frame:['距离上次显示',42,0,95,1,' ms'],left:['原来剩余',6,0,15,1,' ms'],commit:['本次 GPU 提交',0,['成功','失败']]},(_,v)=>{
+ const total=v.frame+v.left,n=Math.floor(total/16),r=total-16*n,alpha=r/16;
+ txt('模拟步长固定为 16 ms',32,38,white,20,'left');
+ for(let j=0;j<7;j++){
+  let x=37+j*98;box(x,86,93,48,'#335259');if(j<n)box(x,86,93,48,mint);if(j===n&&r)box(x,86,93*alpha,48,hot);
+  txt(j+1,x+46,111,j<n?ocean:white,20);txt(16*(j+1),x+90,155,grey,16)
+ }
+ txt('上一模拟姿势',128,220,grey,18);txt('最新模拟姿势',622,220,grey,18);
+ line(128,268,622,268,grey,4);dot([128,268],7,white);dot([622,268],7,white);
+ const x=128+494*alpha;dot([x,268],11,hot);txt('显示插值 '+Math.round(alpha*100)+'%',x,309,hot,18);
+ return total+' ms 可执行 '+n+' 步，剩余 '+r+' ms。插值比例 '+alpha.toFixed(4)+'。'+(v.commit?'提交失败，保留上次有效显示历史。':'成功提交，本次结果可用作下一次的历史。')
+});
+lab('cost',0,{count:['角色数',100,10,500,10],verts:['每人顶点',20000,5000,50000,5000],views:['独立缓存份数',1,1,3],hz:['调色板更新',60,5,60,5,' Hz']},(_,v)=>{
+ const size=v.count*v.verts*2*88*v.views/1048576,bw=v.count*50*64*v.hz/1e6;
+ for(let [i,name,n,s,c] of [[0,'双份变形顶点',size,' MiB',mint],[1,'调色板上传',bw,' MB/s',hot]]){
+  const y=72+i*140;txt(name,46,y,white,21,'left');txt(n.toFixed(2)+s,706,y,c,24,'right');
+  box(46,y+29,661,15,'#38565d');box(46,y+29,661*min(1,n/(i?96:12600)),15,c);
+  txt(i?'0 — 96 MB/s':'0 — 12,600 MiB',46,y+74,grey,17,'left')
+ }
+ return '理论估算，未计网格源数据、对齐、材质和驱动开销。假设每人每次只传一份 50 关节的调色板。'
+});
+lab('plane',2.25,{f:['向前',45,0,100,1,'%'],s:['余量中向右',45,0,100,1,'%']},(p,v)=>{
+ let f=v.f/100,s=(1-f)*v.s/100,a=1-f-s;
+ const origin=[87,273],front=[87,57],right=[348,273],pos=[87+261*s,273-216*f];
+ stroke([origin,front,right,origin],grey,2);
+ for(let [u,c,label,x,y] of [[origin,white,'待机',85,309],[front,mint,'前进',87,28],[right,hot,'右移',346,309]]){
+  line(...u,...pos,c,2,[4,6]);dot(u,7,c);txt(label,x,y,c)
+ }
+ aim(pos,gold,12);
+ const r=pose(p,{speed:1.45*(f+s)});
+ // Rotate the stepping direction relative to the chest for a strafe.
+ const theta=atan2(s,f);
+ r.legs.forEach(l=>{for(let j of [1,2,3]){let p=l[j],dx=p[0];p[0]=dx*cos(theta);p[2]+=dx*sin(theta)}});
+ draw(r,561,297,128,{yaw:72});txt('面向前方',569,35,mint);
+ return '待机 '+(a*100).toFixed(1)+'%　·　前进 '+(f*100).toFixed(1)+'%　·　右移 '+(s*100).toFixed(1)+'%。拖动三角形内的准星。人物用步向示意，权重按三角形坐标计算。'
+},a=>a.move((x,y)=>{const f=clamp((273-y)/216);a.update({f:Math.round(f*100),s:Math.round(100*clamp((x-87)/261/max(.001,1-f)))})}));
+requestAnimationFrame(loop);
+
+const sections=all('article > section'),toc=$('#toc'),seq=n=>String(n).padStart(2,'0');
+const contents=new Map(),navItem=new Map(),entries=all('#terms > div');
+let lastGroup='',current;
+sections.forEach((sec,i)=>{
+ const group=sec.dataset.group,name=sec.dataset.name,number=i&&i<=20?seq(i):i?'＋':'00';
+ if(group&&group!==lastGroup){
+  const h=document.createElement('h4');h.textContent=lastGroup=group;toc.append(h)
+ }
+ const link=document.createElement('a');
+ link.href='#'+sec.id;link.innerHTML='<i>'+number+'</i>'+name;toc.append(link);navItem.set(sec.id,link);
+ contents.set(sec,(sec.textContent+name+' '+number+' '+entries.filter(d=>$('a',d).hash==='#'+sec.id).map(e=>e.innerText).join(' ')).toLowerCase());
+ if(i>0&&i<=20){
+  const row=document.createElement('div');row.className='next';
+  row.innerHTML='<a href="#start">回到开头</a><a href="#'+sections[i+1].id+'">下一节　'+sections[i+1].dataset.name+' →</a>';
+  sec.append(row)
+ }
+});
+const nav=$('#nav'),searchInput=$('#search');
+function close(){document.body.classList.remove('open');$('#menu').setAttribute('aria-expanded','false')}
+$('#menu').onclick=()=>{
+ if(document.body.classList.contains('open'))close();
+ else{document.body.classList.add('open');$('#menu').setAttribute('aria-expanded','true');searchInput.focus()}
+};
+$('.scrim').onclick=close;
+document.addEventListener('keydown',e=>{if(e.key==='Escape')close()});
+function searchToc(){
+ const term=searchInput.value.toLowerCase().trim();let count=0;
+ for(let [sec,content] of contents){const a=navItem.get(sec.id);a.hidden=!!term&&!content.replaceAll(/\s/g,'').includes(term.replaceAll(/\s/g,''));count+=!a.hidden}
+ all('h4',nav).forEach(h=>h.hidden=!!term);
+ $('#found').hidden=!term;$('#found').textContent=count?'找到 '+count+' 节':'未匹配到章节，试试中文简称。'
+}
+searchInput.oninput=searchToc;
+document.addEventListener('click',e=>{if(e.target.closest('a[href^="#"]')){close();searchInput.value='';searchToc()}});
+$('#term').oninput=e=>{
+ let n=0;const q=e.target.value.toLowerCase().trim();entries.forEach(d=>{d.hidden=!d.textContent.toLowerCase().replaceAll(/\s/g,'').includes(q.replaceAll(/\s/g,''));n+=!d.hidden});$('#none').hidden=!!n
+};
+const key='falx.animation.guide.passed.1',quizzes=all('.quiz');
+let solved=new Set();
+try{solved=new Set(JSON.parse(localStorage.getItem(key)||'[]').filter(id=>quizzes.some(q=>q.parentElement.id===id)))}catch{}
+function score(){
+ $('#score').textContent='答对 '+solved.size+' / '+quizzes.length;
+ try{localStorage.setItem(key,JSON.stringify([...solved]))}catch{}
+}
+for(let q of quizzes){
+ const buttons=all('button',q),id=q.parentElement.id;
+ function reply(n){
+  const correct=n===Number(q.dataset.answer);
+  q.classList.toggle('ok',correct);
+  buttons.forEach((b,j)=>b.setAttribute('aria-pressed',n===j));
+  $('.answer',q).textContent=(correct?'答对了。':'再想一想。')+q.dataset.why;
+  if(correct){solved.add(id);navItem.get(id).classList.add('pass');score()}
+ }
+ buttons.forEach((btn,i)=>btn.onclick=()=>reply(i));
+ if(solved.has(id))reply(+q.dataset.answer)
+}
+score();
+function updateNav(){
+ let y=window.scrollY,maxY=document.documentElement.scrollHeight-innerHeight;
+ $('#meter').style.width=100*clamp(y/max(1,maxY))+'%';
+ let item=sections[0];for(let s of sections)if(s.getBoundingClientRect().top<min(190,innerHeight*.35))item=s;
+ if(y>=maxY-3)item=sections.at(-1);
+ if(current===item)return;current=item;
+ navItem.forEach((a,id)=>{a.classList.toggle('active',id===item.id);if(id===item.id)a.setAttribute('aria-current','location');else a.removeAttribute('aria-current')});
+ const selected=navItem.get(item.id);
+ if(!nav.matches(':hover')&&!searchInput.value&&nav.clientHeight){
+  const dy=selected.offsetTop-nav.scrollTop;
+  if(dy<38||dy>nav.clientHeight-42)nav.scrollTop=selected.offsetTop-nav.clientHeight*.42
+ }
+}
+addEventListener('scroll',updateNav,{passive:true});addEventListener('resize',updateNav);updateNav();
+let printing=[];
+addEventListener('beforeprint',()=>{printing=all('details:not([open])');printing.forEach(el=>el.open=true);quizzes.forEach(q=>{const a=$('.answer',q);a.dataset.before=a.textContent;a.textContent='答案 '+String.fromCharCode(65+Number(q.dataset.answer))+'　'+q.dataset.why})});
+addEventListener('afterprint',()=>{printing.forEach(el=>el.open=false);quizzes.forEach(q=>{const a=$('.answer',q);a.textContent=a.dataset.before})});
+</script>
+</body>
+</html>
