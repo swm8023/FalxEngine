@@ -3,13 +3,14 @@
 
 use falx_runtime::{
     fileloader::ecs_asset::{Document, FalxComponent, Record},
-    foundation::{Error, Result, Transform},
+    foundation::{Error, Result, ensure},
     residency::AssetLoadMode,
     scene::components::{
         CellBox, CellBoxMode, DataLayersSpec, DisplayName, Hierarchy, LevelRefSpec, LoadModeSpec,
         LodSpec, Pose, Visible,
     },
 };
+use glam::{EulerRot, Mat3, Mat4, Vec3};
 use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Debug)]
@@ -36,60 +37,76 @@ pub struct CollectedUnit {
     pub inherited_layers: BTreeSet<String>,
 }
 
-pub(super) fn compose_transform(parent: Transform, local: Transform) -> Transform {
-    if parent == Transform::default() {
-        return local;
+/// Only a promoted file root needs to express the full parent chain as one
+/// Pose. Check each normalized basis axis so a short axis cannot hide shear.
+fn promote_root(rec: &mut Record, parent: Mat4, world: Mat4) -> Result<()> {
+    let mut hierarchy = rec.require::<Hierarchy>()?;
+    if hierarchy.parent.is_none() {
+        return Ok(());
     }
-    Transform {
-        translation: parent.point(local.translation),
-        rotation: [
-            parent.rotation[0] + local.rotation[0],
-            parent.rotation[1] + local.rotation[1],
-            parent.rotation[2] + local.rotation[2],
-        ],
-        scale: [
-            parent.scale[0] * local.scale[0],
-            parent.scale[1] * local.scale[1],
-            parent.scale[2] * local.scale[2],
-        ],
+    hierarchy.parent = None;
+    if parent == Mat4::IDENTITY {
+        rec.put(hierarchy);
+        return Ok(());
     }
-}
-
-pub(super) fn pose_to_transform(pose: &Pose) -> Transform {
-    Transform {
-        translation: pose.translation,
-        rotation: pose.rotation,
-        scale: pose.scale,
+    let linear = Mat3::from_mat4(world);
+    let scale = Vec3::new(
+        linear.x_axis.length() * linear.determinant().signum(),
+        linear.y_axis.length(),
+        linear.z_axis.length(),
+    );
+    let mut pose = Pose {
+        translation: world.w_axis.truncate().to_array(),
+        scale: scale.to_array(),
+        ..Default::default()
+    };
+    if !pose.valid() {
+        return Err(Error(format!(
+            "entity {}: invalid partition root Pose",
+            rec.id
+        )));
     }
+    let basis = Mat3::from_cols(
+        linear.x_axis / scale.x,
+        linear.y_axis / scale.y,
+        linear.z_axis / scale.z,
+    );
+    // Euler extraction is defined only for a rotation. Also check that the
+    // stored angles recover it, including near a pitch singularity.
+    if !(basis.transpose() * basis).abs_diff_eq(Mat3::IDENTITY, 1e-5) {
+        return Err(Error(format!(
+            "entity {}: partition root Pose cannot represent shear",
+            rec.id
+        )));
+    }
+    let (x, y, z) = basis.to_euler(EulerRot::XYZEx);
+    pose.rotation = [x, y, z];
+    if !pose.valid() || !basis.abs_diff_eq(Mat3::from_euler(EulerRot::XYZEx, x, y, z), 1e-5) {
+        return Err(Error(format!(
+            "entity {}: partition root Pose failed to round-trip",
+            rec.id
+        )));
+    }
+    rec.put(hierarchy);
+    rec.put(pose);
+    Ok(())
 }
 
 pub(super) fn transform_aabb(
-    offset: Transform,
+    offset: Mat4,
     min: [f32; 3],
     max: [f32; 3],
-) -> ([f32; 3], [f32; 3]) {
-    if offset == Transform::default() {
-        return (min, max);
+) -> Result<([f32; 3], [f32; 3])> {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for bits in 0..8 {
+        let corner = std::array::from_fn(|i| if bits & (1 << i) == 0 { min[i] } else { max[i] });
+        let point = offset.transform_point3(Vec3::from_array(corner));
+        ensure(point.is_finite(), "non-finite transformed AABB")?;
+        lo = lo.min(point);
+        hi = hi.max(point);
     }
-    let mut out_min = [f32::INFINITY; 3];
-    let mut out_max = [f32::NEG_INFINITY; 3];
-    for ix in 0..2 {
-        for iy in 0..2 {
-            for iz in 0..2 {
-                let corner = [
-                    if ix == 0 { min[0] } else { max[0] },
-                    if iy == 0 { min[1] } else { max[1] },
-                    if iz == 0 { min[2] } else { max[2] },
-                ];
-                let p = offset.point(corner);
-                for axis in 0..3 {
-                    out_min[axis] = out_min[axis].min(p[axis]);
-                    out_max[axis] = out_max[axis].max(p[axis]);
-                }
-            }
-        }
-    }
-    (out_min, out_max)
+    Ok((lo.to_array(), hi.to_array()))
 }
 
 fn has_payload_components(rec: &Record) -> bool {
@@ -129,8 +146,8 @@ fn subtree_has_boundary_marker(
 
 fn collect_intact_subtree(
     root_id: u32,
-    root_world_transform: Transform,
-    world_offset: Transform,
+    root_world_transform: Mat4,
+    world_offset: Mat4,
     by_id: &HashMap<u32, Record>,
     children: &HashMap<Option<u32>, Vec<u32>>,
 ) -> Result<Vec<Record>> {
@@ -142,26 +159,23 @@ fn collect_intact_subtree(
             .ok_or_else(|| Error(format!("missing entity {id} during partition collection")))?
             .clone();
         if id == root_id {
-            let mut h = rec.require::<Hierarchy>()?;
-            h.parent = None;
-            rec.put(h);
-            rec.put(Pose {
-                translation: root_world_transform.translation,
-                rotation: root_world_transform.rotation,
-                scale: root_world_transform.scale,
-            });
+            promote_root(&mut rec, world_offset, root_world_transform)?;
         }
-        // Transform authored `falx.lod.bounds_override` by the parent/level world offset.
-        if world_offset != Transform::default()
+        // Fixed spheres are in domain space, independent of the member's Pose.
+        if world_offset != Mat4::IDENTITY
             && let Some(mut lod) = rec.read::<LodSpec>()?
             && let Some((center, radius)) = lod.bounds_override
         {
-            let max_scale = world_offset.scale[0]
-                .abs()
-                .max(world_offset.scale[1].abs())
-                .max(world_offset.scale[2].abs())
+            // The largest absolute row sum of AᵀA bounds squared stretch,
+            // including shear. Orthogonal axes give the usual max scale.
+            let a = Mat3::from_mat4(world_offset);
+            let gram = a.transpose() * a;
+            let stretch = (gram.x_axis.abs() + gram.y_axis.abs() + gram.z_axis.abs())
+                .max_element()
+                .sqrt()
                 .max(1e-4);
-            lod.bounds_override = Some((world_offset.point(center), radius * max_scale));
+            let center = world_offset.transform_point3(center.into()).to_array();
+            lod.bounds_override = Some((center, radius * stretch));
             rec.put(lod);
         }
         if let Some(kids) = children.get(&Some(id)) {
@@ -184,7 +198,7 @@ impl CollectContext {
         doc: &Document,
         incoming_domain: PartitionDomain,
         incoming_layers: &BTreeSet<String>,
-        world_offset: Transform,
+        world_offset: Mat4,
     ) -> Result<()> {
         let mut by_id: HashMap<u32, Record> = HashMap::with_capacity(doc.entities.len());
         let mut children: HashMap<Option<u32>, Vec<u32>> = HashMap::new();
@@ -215,16 +229,12 @@ impl CollectContext {
         children: &HashMap<Option<u32>, Vec<u32>>,
         parent_domain: PartitionDomain,
         parent_layers: &BTreeSet<String>,
-        parent_world: Transform,
+        parent_world: Mat4,
     ) -> Result<()> {
         let rec = by_id
             .get(&node_id)
             .ok_or_else(|| Error(format!("missing entity {node_id}")))?;
-        let local = rec
-            .read::<Pose>()?
-            .map(|p| pose_to_transform(&p))
-            .unwrap_or_default();
-        let node_world = compose_transform(parent_world, local);
+        let node_world = parent_world * rec.require::<Pose>()?.matrices().0;
 
         let mut layers = parent_layers.clone();
         if let Some(dl) = rec.read::<DataLayersSpec>()? {
@@ -267,7 +277,8 @@ impl CollectContext {
                         .unwrap_or_else(|| format!("ManualBox_{box_id}"));
                     let bounds_override = sb
                         .bounds_override
-                        .map(|(min, max)| transform_aabb(node_world, min, max));
+                        .map(|(min, max)| transform_aabb(node_world, min, max))
+                        .transpose()?;
                     PartitionDomain::ManualBox(ManualBoxConfig {
                         box_id,
                         label,
@@ -282,14 +293,7 @@ impl CollectContext {
             if has_payload_components(rec) {
                 let mut single = rec.clone();
                 single.components.remove(CellBox::KEY);
-                let mut h = single.require::<Hierarchy>()?;
-                h.parent = None;
-                single.put(h);
-                single.put(Pose {
-                    translation: node_world.translation,
-                    rotation: node_world.rotation,
-                    scale: node_world.scale,
-                });
+                promote_root(&mut single, parent_world, node_world)?;
                 self.out.push(CollectedUnit {
                     records: vec![single],
                     domain: child_domain.clone(),
@@ -316,14 +320,7 @@ impl CollectContext {
         if subtree_has_boundary_marker(node_id, by_id, children) {
             if has_payload_components(rec) {
                 let mut single = rec.clone();
-                let mut h = single.require::<Hierarchy>()?;
-                h.parent = None;
-                single.put(h);
-                single.put(Pose {
-                    translation: node_world.translation,
-                    rotation: node_world.rotation,
-                    scale: node_world.scale,
-                });
+                promote_root(&mut single, parent_world, node_world)?;
                 let effective_domain = if single
                     .read::<LoadModeSpec>()?
                     .is_some_and(|m| m.mode == AssetLoadMode::AlwaysResident)
@@ -389,7 +386,7 @@ pub(super) fn collect_normalized(doc: &Document) -> Result<Vec<CollectedUnit>> {
             always_loaded: false,
         },
         &empty_layers,
-        Transform::default(),
+        Mat4::IDENTITY,
     )?;
     Ok(ctx.out)
 }

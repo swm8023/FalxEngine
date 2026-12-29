@@ -1,9 +1,6 @@
 //! Spatial bucketing and manual Cell packing into persistent Cell 0 and streamable Cells.
 
-use super::collect::{
-    CollectedUnit, ManualBoxConfig, PartitionDomain, compose_transform, pose_to_transform,
-    transform_aabb,
-};
+use super::collect::{CollectedUnit, ManualBoxConfig, PartitionDomain, transform_aabb};
 use crate::registry::AssetRegistry;
 use falx_runtime::fileloader::world_format::cell_codec::ResolvedInput;
 use falx_runtime::{
@@ -15,13 +12,14 @@ use falx_runtime::{
             CellAsset, CellAssetSummary, CellDesc, CellId, DataLayerDef, WorldPartitionSettings,
         },
     },
-    foundation::{Result, Transform},
+    foundation::{Error, Result, Transform},
     scene::{
         components::{DataLayersSpec, Hierarchy, LightSpec, LodSpec, Pose},
         streaming::partition_math::{cell_coord_for_position, select_bucket_index},
     },
 };
-use std::collections::{BTreeMap, BTreeSet};
+use glam::Mat4;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub struct BucketedCells {
     pub data_layers: Vec<DataLayerDef>,
@@ -32,39 +30,53 @@ pub struct BucketedCells {
     pub cells: BTreeMap<AssetUid, CellAsset>,
 }
 
-pub(super) fn world_bounds(
-    rec: &Record,
-    parent: Transform,
-    input: Option<&ResolvedInput>,
-) -> Result<(Transform, [f32; 3], [f32; 3])> {
-    let world = compose_transform(parent, pose_to_transform(&rec.require::<Pose>()?));
-    let (min, max) = input
-        .and_then(|v| v.model.as_ref())
-        .map(|m| (m.definition.aabb_min, m.definition.aabb_max))
-        .unwrap_or(([-1.; 3], [1.; 3]));
-    let (min, max) = transform_aabb(world, min, max);
-    Ok((world, min, max))
+pub(super) type WorldBoxes = HashMap<u32, ([f32; 3], [f32; 3])>;
+
+/// Compute once in source order, before domain markers are removed. The
+/// hierarchy and the partition then use the same corners even at a file root.
+pub(super) fn world_bounds<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+    inputs: &BTreeMap<u32, ResolvedInput>,
+) -> Result<WorldBoxes> {
+    let mut worlds = HashMap::new();
+    let mut bounds = WorldBoxes::new();
+    for rec in records {
+        let parent = match rec.require::<Hierarchy>()?.parent {
+            None => Mat4::IDENTITY,
+            Some(id) => *worlds.get(&id).ok_or_else(|| {
+                Error(format!(
+                    "entity {}: missing parent {id} during Cook",
+                    rec.id
+                ))
+            })?,
+        };
+        let world = parent * rec.require::<Pose>()?.matrices().0;
+        worlds.insert(rec.id, world);
+        let (min, max) = inputs
+            .get(&rec.id)
+            .and_then(|v| v.model.as_ref())
+            .map(|m| (m.definition.aabb_min, m.definition.aabb_max))
+            .unwrap_or(([-1.; 3], [1.; 3]));
+        let aabb = transform_aabb(world, min, max)
+            .map_err(|e| Error(format!("entity {}: {e}", rec.id)))?;
+        bounds.insert(rec.id, aabb);
+    }
+    Ok(bounds)
 }
 
 fn compute_unit_aabb_and_range(
     unit: &CollectedUnit,
     default_range: f32,
     inputs: &BTreeMap<u32, ResolvedInput>,
+    bounds: &WorldBoxes,
 ) -> Result<([f32; 3], [f32; 3], f32)> {
     let mut aabb_min = [f32::INFINITY; 3];
     let mut aabb_max = [f32::NEG_INFINITY; 3];
     let mut lod_range = 0.0_f32;
     let mut local_light_range = 0.0_f32;
-    let mut worlds = BTreeMap::new();
     for rec in &unit.records {
-        let parent = rec
-            .require::<Hierarchy>()?
-            .parent
-            .and_then(|p| worlds.get(&p).copied())
-            .unwrap_or_default();
         let input = inputs.get(&rec.id);
-        let (world, min, max) = world_bounds(rec, parent, input)?;
-        worlds.insert(rec.id, world);
+        let (min, max) = bounds[&rec.id];
         for i in 0..3 {
             aabb_min[i] = aabb_min[i].min(min[i]);
             aabb_max[i] = aabb_max[i].max(max[i]);
@@ -190,13 +202,10 @@ pub fn bucket_units_into_cells(
     units: Vec<CollectedUnit>,
     registry: &AssetRegistry,
 ) -> Result<BucketedCells> {
+    let inputs = BTreeMap::new();
+    let bounds = world_bounds(units.iter().flat_map(|unit| &unit.records), &inputs)?;
     bucket_resolved(
-        world_uid,
-        world_name,
-        settings,
-        units,
-        registry,
-        &BTreeMap::new(),
+        world_uid, world_name, settings, units, registry, &inputs, &bounds,
     )
 }
 
@@ -207,6 +216,7 @@ pub(super) fn bucket_resolved(
     units: Vec<CollectedUnit>,
     registry: &AssetRegistry,
     inputs: &BTreeMap<u32, ResolvedInput>,
+    bounds: &WorldBoxes,
 ) -> Result<BucketedCells> {
     let mut data_layers: Vec<DataLayerDef> = settings.data_layers.clone();
     let mut layer_name_to_id: BTreeMap<String, u16> = BTreeMap::new();
@@ -258,8 +268,12 @@ pub(super) fn bucket_resolved(
                 persistent_units.push(unit);
             }
             PartitionDomain::ManualBox(cfg) => {
-                let (umin, umax, range) =
-                    compute_unit_aabb_and_range(&unit, settings.default_entity_range, inputs)?;
+                let (umin, umax, range) = compute_unit_aabb_and_range(
+                    &unit,
+                    settings.default_entity_range,
+                    inputs,
+                    bounds,
+                )?;
                 let layer_names = collect_unit_layers(&unit)?;
                 let entry = manual_boxes.entry(cfg.box_id).or_insert_with(|| ManualAcc {
                     config: cfg.clone(),
@@ -281,8 +295,12 @@ pub(super) fn bucket_resolved(
             }
             PartitionDomain::AutoPartition { always_loaded } => {
                 let always_loaded = *always_loaded;
-                let (umin, umax, range) =
-                    compute_unit_aabb_and_range(&unit, settings.default_entity_range, inputs)?;
+                let (umin, umax, range) = compute_unit_aabb_and_range(
+                    &unit,
+                    settings.default_entity_range,
+                    inputs,
+                    bounds,
+                )?;
                 let bucket_idx = select_bucket_index(&settings.buckets, range);
                 let bucket = settings.buckets[bucket_idx];
                 let center = [

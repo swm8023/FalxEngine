@@ -26,8 +26,8 @@ use falx_runtime::{
         Name, Pose,
         assets::fallback_cube_mesh,
         components::{
-            EditorOnly, Hierarchy, Level, Light, LightSpec, LodSpec, MeshRenderer,
-            MeshRendererSpec, Visibility,
+            CellBox, CellBoxMode, EditorOnly, Hierarchy, Level, Light, LightSpec, LodSpec,
+            MeshRenderer, MeshRendererSpec, Visibility,
         },
     },
 };
@@ -305,6 +305,170 @@ fn render_modules() -> Result<ColumnCook> {
         },
     )?;
     Ok(cook)
+}
+
+fn check_affine_bounds(poses: &[Pose], manual: bool, min: [f32; 3], max: [f32; 3]) -> Result<()> {
+    use glam::{Mat4, Vec3};
+    let mut assets = AssetRegistry::default();
+    assets.register_builtins()?;
+    let mesh = builtin_uids::cube_mesh();
+    let mut model = geometry_model(mesh, &fallback_cube_mesh().geometry_info())?;
+    model.aabb_min = min;
+    model.aabb_max = max;
+    assets.models.insert(mesh, model);
+    let mut rows = Vec::new();
+    let mut reference = Mat4::IDENTITY;
+    for (i, &pose) in poses.iter().enumerate() {
+        let id = i as u32 + 1;
+        let mut r = row(id, (i > 0).then_some(id - 1), 0);
+        r.put(pose);
+        if manual && i == 0 {
+            r.put(CellBox {
+                mode: CellBoxMode::Manual,
+                ..Default::default()
+            });
+        }
+        if i + 1 == poses.len() {
+            r.put(MeshRendererSpec::new(mesh));
+        }
+        rows.push(r);
+        let [x, y, z] = pose.rotation;
+        reference *= Mat4::from_translation(pose.translation.into())
+            * Mat4::from_rotation_z(z)
+            * Mat4::from_rotation_y(y)
+            * Mat4::from_rotation_x(x)
+            * Mat4::from_scale(pose.scale.into());
+    }
+    let mut doc = scene(rows);
+    doc.world_partition = Some(WorldPartitionSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    let cook = render_modules()?;
+    let map = cook.build_map_incremental(
+        &doc,
+        &assets,
+        CookPlatform::Pc,
+        Purpose::Play,
+        &BTreeMap::new(),
+        |id| project_geometry(id, "cube".into(), CookedAsset::Mesh(fallback_cube_mesh())),
+    )?;
+    let tree = map.entry.decode_hierarchy_v8(&map.hierarchy)?;
+    let leaf = tree.last().unwrap();
+    assert_eq!(tree.len(), poses.len());
+    assert_eq!(leaf.id, poses.len() as u32);
+    assert_eq!(leaf.parent, Some(leaf.id - 1));
+    assert_eq!(map.entry.manifest.cells.len(), 1);
+    let desc = &map.entry.manifest.cells[0];
+    assert_eq!(desc.is_manual, manual);
+    assert_eq!(leaf.cell, Some(desc.cell_uid));
+    let cell =
+        map.entry
+            .decode_cell_v8(desc.cell_uid, &map.cells[&desc.cell_uid], &cook.registry)?;
+    let mut mounted = Mat4::IDENTITY;
+    let links = cell.hierarchy()?;
+    let first_id = if manual { 2 } else { 1 };
+    assert_eq!(links.len(), poses.len() - usize::from(manual));
+    for (index, (id, h)) in links.into_iter().enumerate() {
+        assert_eq!(id, first_id + index as u32);
+        assert_eq!(h.parent, (index > 0).then_some(id - 1));
+        let b = batch(&cell, id);
+        let i = b.ids.iter().position(|&v| v == id).unwrap();
+        let pose = b
+            .columns
+            .iter()
+            .find(|c| c.key == Pose::KEY)
+            .unwrap()
+            .read_fixed::<Pose>()?[i];
+        if !manual || id != 2 {
+            assert_eq!(pose, poses[id as usize - 1]);
+        }
+        mounted *= pose.matrices().0;
+    }
+    let corners = (0..8).map(|bits| {
+        let corner = std::array::from_fn(|i| if bits & (1 << i) == 0 { min[i] } else { max[i] });
+        reference.transform_point3(Vec3::from_array(corner))
+    });
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for p in corners {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let (tree_min, tree_max) = leaf.bounds;
+    println!(
+        "manual={manual}: reference X max {}, hierarchy {}, partition {}",
+        hi.x, tree_max[0], desc.aabb_max[0]
+    );
+    assert!(
+        lo.abs_diff_eq(tree_min.into(), 0.0001) && hi.abs_diff_eq(tree_max.into(), 0.0001),
+        "hierarchy {:?}, reference {lo:?}..{hi:?}",
+        leaf.bounds
+    );
+    assert!(
+        (lo + Vec3::splat(0.0001)).cmpge(desc.aabb_min.into()).all()
+            && (hi - Vec3::splat(0.0001)).cmple(desc.aabb_max.into()).all(),
+        "partition {:?}..{:?}, reference {lo:?}..{hi:?}",
+        desc.aabb_min,
+        desc.aabb_max
+    );
+    if poses == QUARTER_TURN {
+        assert!((hi.x - 40.).abs() < 0.0001);
+        assert!((desc.aabb_max[0] - 40.).abs() < 0.0001);
+    }
+    assert!(
+        mounted.abs_diff_eq(reference, 0.0001),
+        "{mounted:?} vs {reference:?}"
+    );
+    Ok(())
+}
+
+const QUARTER_TURN: [Pose; 2] = [
+    Pose {
+        translation: [0.; 3],
+        rotation: [0.; 3],
+        scale: [10., 1., 1.],
+    },
+    Pose {
+        translation: [3., 0., 0.],
+        rotation: [0., 0., std::f32::consts::FRAC_PI_2],
+        scale: [1.; 3],
+    },
+];
+
+#[test]
+fn affine_intact_hierarchy_reaches_x40() -> Result<()> {
+    check_affine_bounds(&QUARTER_TURN, false, [-1.; 3], [1.; 3])
+}
+
+#[test]
+fn affine_manual_boundary_reaches_x40_and_keeps_world_pose() -> Result<()> {
+    check_affine_bounds(&QUARTER_TURN, true, [-1.; 3], [1.; 3])
+}
+
+#[test]
+fn affine_mirrored_nonuniform_chain_keeps_shear_below_the_file_root() -> Result<()> {
+    let poses = [
+        Pose {
+            translation: [7., -1., 4.],
+            rotation: [0.4, 0.9, -0.2],
+            scale: [-2., 2., 2.],
+        },
+        Pose {
+            translation: [6., 1., -5.],
+            rotation: [-0.7, 0.2, 0.9],
+            scale: [3., 0.5, 1.7],
+        },
+        Pose {
+            translation: [2., 0., -8.],
+            rotation: [0.9, -0.3, 0.6],
+            scale: [1., 2., 1.],
+        },
+    ];
+    for manual in [false, true] {
+        check_affine_bounds(&poses, manual, [-3., 0.2, 1.], [1., 4., 2.])?;
+    }
+    Ok(())
 }
 
 #[test]

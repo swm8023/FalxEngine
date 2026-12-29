@@ -41,6 +41,138 @@ fn partition_empty_v8_scene_roundtrips_cell_zero() -> Result<()> {
 }
 
 #[test]
+fn affine_boundary_rejects_shear_only_when_a_single_root_pose_is_required() -> Result<()> {
+    let mut parent = row(1, None, 0);
+    parent.put(Pose {
+        scale: [10., 1., 1.],
+        ..Default::default()
+    });
+    let mut child = row(2, Some(1), 0);
+    let local = Pose {
+        rotation: [0., 0., std::f32::consts::FRAC_PI_4],
+        ..Default::default()
+    };
+    child.put(local);
+    let doc = scene(vec![parent.clone(), child.clone()]);
+    let cook = ColumnCook::new()?;
+    let map = build(&doc, &cook)?;
+    let uid = map.entry.manifest.persistent_cell;
+    let cell = map
+        .entry
+        .decode_cell_v8(uid, &map.cells[&uid], &cook.registry)?;
+    let poses = cell.batches[0]
+        .columns
+        .iter()
+        .find(|c| c.key == Pose::KEY)
+        .unwrap()
+        .read_fixed::<Pose>()?;
+    assert_eq!(poses[1], local);
+
+    let boundary = CellBox {
+        mode: CellBoxMode::Manual,
+        ..Default::default()
+    };
+    parent.put(boundary.clone());
+    let mut doc = scene(vec![parent, child]);
+    // Intact subtree promoted to root, payload preceding a nested boundary,
+    // and payload on the boundary itself all need an encodable root.
+    for case in 0..3 {
+        if case == 1 {
+            let mut nested = row(3, Some(2), 0);
+            nested.put(boundary.clone());
+            doc.entities.push(nested);
+            doc.entities[1].put(LodSpec::default());
+        } else if case == 2 {
+            doc.entities[1].put(boundary.clone());
+        }
+        let err = build(&doc, &cook)
+            .err()
+            .expect("a sheared file root must prevent Cook")
+            .to_string();
+        assert!(
+            err.contains("entity 2") && err.contains("Pose") && err.contains("shear"),
+            "{err}"
+        );
+        assert_eq!(doc.entities[1].require::<Pose>()?, local);
+    }
+    Ok(())
+}
+
+#[test]
+fn affine_manual_override_uses_the_full_marker_matrix() -> Result<()> {
+    let mut ancestor = row(1, None, 0);
+    ancestor.put(Pose {
+        scale: [10., 1., 1.],
+        ..Default::default()
+    });
+    let mut marker = row(2, Some(1), 0);
+    marker.put(Pose {
+        translation: [3., 0., 0.],
+        rotation: [0., 0., std::f32::consts::FRAC_PI_2],
+        ..Default::default()
+    });
+    marker.put(CellBox {
+        mode: CellBoxMode::Manual,
+        bounds_override: Some(([-1.; 3], [1.; 3])),
+        ..Default::default()
+    });
+    let mut member = row(3, Some(2), 0);
+    member.put(Pose {
+        scale: [0.01; 3],
+        ..Default::default()
+    });
+    let map = build(&scene(vec![ancestor, marker, member]), &ColumnCook::new()?)?;
+    let desc = &map.entry.manifest.cells[0];
+    assert!(desc.is_manual);
+    assert!(
+        (desc.aabb_min[0] - 20.).abs() < 0.0001 && (desc.aabb_max[0] - 40.).abs() < 0.0001,
+        "{:?}..{:?}",
+        desc.aabb_min,
+        desc.aabb_max
+    );
+    Ok(())
+}
+
+#[test]
+fn affine_fixed_sphere_uses_only_the_collapsed_domain_offset_once() -> Result<()> {
+    let mut marker = row(1, None, 0);
+    let offset = Pose {
+        translation: [7., 1., -2.],
+        rotation: [0., 0., std::f32::consts::FRAC_PI_2],
+        scale: [-2., 3., 1.],
+    };
+    marker.put(offset);
+    marker.put(CellBox {
+        mode: CellBoxMode::Manual,
+        ..Default::default()
+    });
+    let mut root = row(2, Some(1), 0);
+    root.put(Pose {
+        translation: [9., 0., 1.],
+        scale: [4.; 3],
+        ..Default::default()
+    });
+    let mut child = row(3, Some(2), 0);
+    child.put(Pose {
+        translation: [17.; 3],
+        ..Default::default()
+    });
+    let center = [1., 3., 5.];
+    child.put(LodSpec {
+        bounds_override: Some((center, 2.)),
+        ..Default::default()
+    });
+    let units = collect::collect_partition_units(&scene(vec![marker, root, child]))?;
+    let (out, radius) = units[0].records[1]
+        .require::<LodSpec>()?
+        .bounds_override
+        .unwrap();
+    assert!(glam::Vec3::from_array(out).abs_diff_eq(offset.point(center).into(), 0.0001));
+    assert!((radius - 6.).abs() < 0.0001);
+    Ok(())
+}
+
+#[test]
 fn missing_output_schema_encoder_and_dependency_each_block_cook() -> Result<()> {
     let mut host = row(7, None, 5);
     host.put(Level {

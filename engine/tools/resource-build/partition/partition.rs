@@ -86,12 +86,8 @@ fn partition_scene(doc: &Document, registry: &AssetRegistry) -> Result<Option<Pa
         return Ok(None);
     }
 
-    Ok(Some(partition_normalized(
-        &doc.for_play()?,
-        registry,
-        &BTreeMap::new(),
-        false,
-    )?))
+    let (part, _) = partition_normalized(&doc.for_play()?, registry, &BTreeMap::new(), false)?;
+    Ok(Some(part))
 }
 
 fn partition_normalized(
@@ -99,7 +95,7 @@ fn partition_normalized(
     registry: &AssetRegistry,
     inputs: &BTreeMap<u32, ResolvedInput>,
     has_extensions: bool,
-) -> Result<PartitionedWorld> {
+) -> Result<(PartitionedWorld, bucketing::WorldBoxes)> {
     let settings = doc
         .world_partition
         .clone()
@@ -109,6 +105,7 @@ fn partition_normalized(
         });
     settings.validate()?;
 
+    let bounds = bucketing::world_bounds(&doc.entities, inputs)?;
     let mut units = if needs_world_partition(doc) {
         collect::collect_normalized(doc)?
     } else {
@@ -125,8 +122,9 @@ fn partition_normalized(
     } else {
         BTreeMap::new()
     };
-    let mut bucketed =
-        bucketing::bucket_resolved(doc.uid, &doc.name, &settings, units, registry, inputs)?;
+    let mut bucketed = bucketing::bucket_resolved(
+        doc.uid, &doc.name, &settings, units, registry, inputs, &bounds,
+    )?;
     if !extensions.is_empty() {
         for cell in bucketed
             .cells
@@ -163,12 +161,15 @@ fn partition_normalized(
     };
     manifest.validate()?;
 
-    Ok(PartitionedWorld {
-        manifest_uid,
-        manifest,
-        persistent_cell: bucketed.persistent_cell,
-        cells: bucketed.cells,
-    })
+    Ok((
+        PartitionedWorld {
+            manifest_uid,
+            manifest,
+            persistent_cell: bucketed.persistent_cell,
+            cells: bucketed.cells,
+        },
+        bounds,
+    ))
 }
 
 // Preserve extension records by persistent ID across the built-in normalizer
@@ -668,7 +669,7 @@ pub struct CellBuild {
 
 /// Bump when a change to layout selection or packing is not already reflected
 /// in the wire or component versions.
-pub const COLUMN_COOK_VERSION: u32 = 1;
+pub const COLUMN_COOK_VERSION: u32 = 2;
 
 /// A module writes one final column at a time. The input rows remain in
 /// authored order within the batch, including rows inheriting this component.
@@ -1068,7 +1069,7 @@ pub(crate) fn build_normalized(
     use components::DisplayName;
     let has_extensions = matches!(format, MapFormat::Columns(cook)
         if cook.registry.0.keys().any(|key| !components::registry().0.contains_key(key)));
-    let mut part = partition_normalized(doc, registry, inputs, has_extensions)?;
+    let (mut part, bounds) = partition_normalized(doc, registry, inputs, has_extensions)?;
     part.cells
         .insert(part.manifest.persistent_cell, part.persistent_cell);
     // Avoid changing existing siblings' source order for ordinary resident maps.
@@ -1147,22 +1148,15 @@ pub(crate) fn build_normalized(
     }
     let mut next_order = 0;
     let mut tree = Vec::with_capacity(doc.entities.len());
-    let mut worlds = BTreeMap::new();
     for row in &doc.entities {
         let h = row.require::<Hierarchy>()?;
         next_order = next_order.max(h.order.saturating_add(1));
-        let parent = h
-            .parent
-            .and_then(|id| worlds.get(&id).copied())
-            .unwrap_or_default();
-        let (world, min, max) = bucketing::world_bounds(row, parent, inputs.get(&row.id))?;
-        worlds.insert(row.id, world);
         tree.push(HierarchyItem {
             id: row.id,
             parent: h.parent,
             order: h.order,
             name: row.require::<DisplayName>()?.value,
-            bounds: (min, max),
+            bounds: bounds[&row.id],
             cell: owners.get(&row.id).copied(),
         });
     }
