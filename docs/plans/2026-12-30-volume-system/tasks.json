@@ -220,7 +220,7 @@
         "T05"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t07",
       "worktree": ".worktree/volume-system-t07",
       "ownedFiles": [
@@ -244,7 +244,10 @@
       "verify": "cargo test --release --locked -p falx-build --lib volume && cargo test --release --locked -p falx-build --lib partition && cargo test --release --locked -p falx-cli volume",
       "sessionId": "01a2c471-c525-7783-be48-817a93441faf",
       "lastMessageId": 1,
-      "baseCommit": "c6f2ab8016bdf5902975f1482fe13ba2aafdf8fa"
+      "baseCommit": "c6f2ab8016bdf5902975f1482fe13ba2aafdf8fa",
+      "commit": "78f73b1a21429721a0ab8cdda493c70b59ac25f3",
+      "workerCommit": "316962f40cfe53a42a2600741d1b21e2e985993f",
+      "verification": "复跑 falx-build 全部 72 项及 CLI volume 2 项通过。分区包含过渡带，Global 与初始环境按所属源常驻。三端包和云端清单的 Bloom 阈值均为 2.5，原 Cook 缓存仍为 1.0。Cook 版本升为 15，实机运行由 T13 验证。"
     },
     {
       "id": "T08",
