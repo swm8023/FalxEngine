@@ -40,6 +40,16 @@ async function authorPoseGraph(page) {
   await page.locator("#animation-play:enabled").waitFor();
   assert.equal(await page.locator(".ag-error").count(), 0);
   await editor.locator('[data-pose-edge="blend"][data-input="b"]').waitFor({ state: "attached" });
+  await editor.getByLabel("选中节点").selectOption("output");
+  for (const stage of ["inertial", "gait", "ground"]) {
+    await editor.locator('[data-insert="' + stage + '"]').click();
+    await editor.locator('[data-pose-node="' + stage + '"][data-active="true"]').waitFor();
+    if (stage === "gait") {
+      await editor.getByLabel("步幅倍率", { exact: true }).fill("0.95");
+      await editor.getByLabel("步幅倍率", { exact: true }).blur();
+    }
+  }
+  await page.locator('.ag-diagnostics [aria-label="运动质量"]').waitFor({ state: "attached" });
 }
 
 async function authorSequence(page) {
@@ -114,12 +124,48 @@ async function inspectBranch(page) {
   assert.equal(await page.locator("#animation-save").isDisabled(), true, "preview inputs must not dirty the graph");
 }
 
+async function inspectFootwork(page) {
+  await page.locator('[data-folder="/assets/animations"]').click();
+  await page.locator('[data-package-path="/assets/animations/locomotion"]').dblclick();
+  await page.locator("#animation-play:enabled").waitFor();
+  await page.getByRole("button", { name: "姿态图", exact: true }).click();
+  await page.locator('[data-pose-node="ground"][data-active="true"]').waitFor();
+  const field = name => page.getByLabel(name, { exact: true });
+  const raw = page.locator(".ag-diagnostics details").filter({ hasText: "完整快照" });
+  await raw.locator("summary").click();
+  await field("stride").fill("0.92");
+  await field("yaw").fill("0.35");
+  const sample = async time => {
+    await field("预览时间").fill(String(time));
+    await page.waitForFunction(t => {
+      const text = document.querySelector(".ag-diagnostics details pre")?.textContent;
+      if (!text) return false;
+      const { graph, quality } = JSON.parse(text);
+      return quality && Math.abs(graph.phase - t) < 1e-5 && Math.abs(quality.stride - 0.92) < 1e-5
+        && Math.abs(quality.yaw - 0.35) < 1e-5;
+    }, time);
+    return raw.locator("pre").evaluate(el => JSON.parse(el.textContent));
+  };
+  const first = await sample(0.125);
+  assert.ok(first.quality.locked > 0);
+  const other = await sample(0.625);
+  assert.notDeepEqual(other.sockets.LeftSole, first.sockets.LeftSole);
+  assert.deepEqual(await sample(0.125), first, "a backward seek must reconstruct the same contacts and pose");
+  assert.equal(await page.locator("#animation-save").isDisabled(), true);
+}
+
 // The scripted drill logs its first pass to the Web gameplay console. Its cue
 // numbers can vary by up to seven ticks when the fixed clock catches up.
 test("the live range interrupts Reload, blocks early fire at the wall and lets B finish independently", {
   skip: !!process.env.FALX_TEST_CDP_PORT, timeout: 240000 + buildExtraMs,
-}, async t => {
-  const project = await createCharacterProject({ scenario: true });
+}, t => runDrill(t, false));
+
+test("scrubbing footwork rebuilds contact history and the live actors execute targeted rolls", {
+  skip: !!process.env.FALX_TEST_CDP_PORT, timeout: 240000 + buildExtraMs,
+}, t => runDrill(t, true));
+
+async function runDrill(t, locomotion) {
+  const project = await createCharacterProject({ scenario: true, locomotion });
   t.after(() => rm(project, { recursive: true, force: true, maxRetries: 5 }));
   const server = await startTestEditor(project, false);
   t.after(async () => {
@@ -140,22 +186,35 @@ test("the live range interrupts Reload, blocks early fire at the wall and lets B
   });
   await page.goto(server.base, { waitUntil: "commit" });
   await page.locator('#viewport[data-assets-settled="true"]').waitFor({ timeout: 90000 });
-  await inspectBranch(page);
+  if (locomotion) await inspectFootwork(page);
+  else await inspectBranch(page);
   await page.getByRole("button", { name: "运行场景", exact: true }).click();
-  await page.locator("#vt-stop:enabled").waitFor({ timeout: 120000 + buildExtraMs });
-  await page.waitForEvent("console", {
-    predicate: m => /Courier A tick 3\d\d.*Reload OK/.test(m.text()), timeout: 30000,
-  });
+  // Stop is already enabled while the gameplay module compiles. Start the
+  // simulation deadline only after the editor has actually entered Play.
+  const finished = /Courier A tick 3\d\d.*Reload OK/;
+  try {
+    await page.locator("#vt-pause:enabled").waitFor({ timeout: 120000 + buildExtraMs });
+    if (!events.some(m => finished.test(m))) {
+      await page.waitForEvent("console", { predicate: m => finished.test(m.text()), timeout: 30000 });
+    }
+  } catch (error) {
+    console.error(events, errors, server.errors().slice(-1200), (await page.locator("body").innerText()).slice(-1200));
+    throw error;
+  }
   const trace = events.join("\n");
   assert.match(trace, /Courier A tick \d+ Run .*shots 1 reloads 0 Reload OK/);
   assert.match(trace, /Courier A tick \d+ ReloadInsert .*shots 1 reloads 0 Roll OK/);
-  assert.match(trace, /Courier A tick \d+ Roll [1-9]\d* \/ 0 mm STOP shots 1 reloads 0 Fire denied/);
+  const contact = trace.match(/Courier A tick \d+ Roll (\d+) \/ (\d+) mm STOP shots 1 reloads 0 Fire denied/);
+  assert.ok(contact && Number(contact[1]) > Number(contact[2]), trace);
+  // The targeted roll turns into the wall. Tangential motion stays legal.
+  if (locomotion) assert.match(trace, /Courier B tick \d+ .*shots 1 reloads 1 Roll OK/);
+  else assert.equal(Number(contact[2]), 0);
   assert.match(trace, /Courier A tick \d+ Roll .*shots 1 reloads 0 Fire OK/);
   assert.match(trace, /Courier B tick \d+ Run .*shots 0 reloads 1 Fire OK/);
   assert.match(trace, /Courier A tick \d+ .*shots 3 reloads 0 Reload OK/);
   await page.locator("#vt-stop").click();
   assert.deepEqual(errors, []);
-});
+}
 
 test("edit, sample and save a graph, then inspect two live actors and stop Play", {
   timeout: 240000 + buildExtraMs,
@@ -221,6 +280,11 @@ test("edit, sample and save a graph, then inspect two live actors and stop Play"
     assert.equal(graph.layout.Move.length, 2);
     const blend = graph.pose_graph.nodes.find(n => n.kind === "blend");
     assert.deepEqual([blend.a, blend.b, blend.alpha], ["ik", "rest", 0.25]);
+    const nodes = Object.fromEntries(graph.pose_graph.nodes.map(n => [n.kind, n]));
+    assert.deepEqual([nodes.inertial.input, nodes.gait.input, nodes.ground.input, nodes.output.input],
+      ["blend", "inertial", "gait", "ground"]);
+    assert.equal(nodes.gait.stride, 0.95);
+    assert.equal(nodes.ground.legs.length, 2);
     assert.equal(graph.ik[0].kind, "limb");
     assert.equal(graph.actions[0].segments[0].name, "Recover");
     assert.equal(graph.actions[0].segments[0].cancel.length, 1);
@@ -234,6 +298,7 @@ test("edit, sample and save a graph, then inspect two live actors and stop Play"
     await actors.selectOption({ index: 1 });
     await live.waitFor();
     const panel = page.locator(".ag-play");
+    await panel.getByLabel("运动质量", { exact: true }).waitFor();
     await panel.getByLabel("骨架姿态回看").waitFor();
     await page.waitForTimeout(450);
     // The tab bar must never clip the controls of a short native viewport.

@@ -326,9 +326,10 @@ test("benchmark populations have precisely the specified number of independent a
 
 test("Falx imports and packages the Cell → graph → geometry and clip dependencies", t => packGraph(t, false));
 test("the multi-clip drill has the same compiled graph and dependencies on all four targets", t => packGraph(t, true));
+test("the planted gait compiles its motion chain and bindings identically on all four targets", t => packGraph(t, true, true));
 
-async function packGraph(t, scenario) {
-  const { project, graph, read } = await fixture(t, { scenario });
+async function packGraph(t, scenario, locomotion = false) {
+  const { project, graph, read } = await fixture(t, { scenario, locomotion });
   const out = join(project, ".falx/paks");
   // pack runs the disk cooker on a cold cache, traversing the entry scene.
   runCli(project, "pack", "web", "--output", out);
@@ -353,11 +354,17 @@ async function packGraph(t, scenario) {
   const payload = decode(entry.payload);
   assert.equal(payload.toString("ascii", 0, 8), "FLXAGR01");
   const { source, plan_version, pose_plan } = JSON.parse(payload.toString("utf8", 8));
-  assert.equal(plan_version, 3);
+  assert.equal(plan_version, 4);
   if (scenario) {
     assert.equal(source.actions.find(a => a.name === "Reload").segments.length, 2);
     assert.deepEqual(pose_plan.map(step => source.pose_graph.nodes[step.node].id),
-      ["base", "upper", "ik", "upperBlend", "full", "output"]);
+      ["base", "upper", "ik", "upperBlend", "full", ...(locomotion ? ["inertial", "gait", "ground"] : []), "output"]);
+    if (locomotion) {
+      const gait = pose_plan[6].op.Gait;
+      assert.deepEqual([pose_plan[5].op.Inertial.input, gait.input, pose_plan[7].op.Ground.input,
+        pose_plan[8].op.Output.input], [4, 5, 6, 7]);
+      assert.deepEqual([gait.stride_parameter, gait.yaw_parameter].map(i => source.parameters[i].name), ["stride", "yaw"]);
+    }
     assert.equal(pose_plan[1].op.Slot.input, 0);
     assert.equal(pose_plan[2].op.Ik.input, 1);
     const mix = pose_plan[3].op.Blend;
