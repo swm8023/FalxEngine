@@ -195,8 +195,8 @@ pub struct EditorChanges {
     // return. Cell instance numbers never escape the World.
     origins: BTreeMap<Vec<u32>, AssetUid>,
     gesture: Option<Patch>,
-    undo: Vec<Vec<Patch>>,
-    redo: Vec<Vec<Patch>>,
+    undo: Vec<Batch>,
+    redo: Vec<Batch>,
     // Retain only descriptors actually referenced by edits. Undo must not
     // depend on an old Cell (and its descriptor remap) still being resident.
     models: BTreeMap<AssetUid, Arc<MeshDefinition>>,
@@ -204,6 +204,12 @@ pub struct EditorChanges {
     // Structural completion belongs to the World. In particular an accepted
     // Saved command does not clear this set.
     awaiting: BTreeMap<Vec<u32>, (u64, ResidenceAction)>,
+}
+
+#[derive(Default)]
+struct Batch {
+    rows: Vec<Patch>,
+    volumes: Vec<volume::Change>,
 }
 
 impl EditorChanges {
@@ -614,7 +620,10 @@ impl EditorChanges {
     }
     pub fn commit_gesture(&mut self) {
         if let Some(g) = self.gesture.take() {
-            self.undo.push(vec![g]);
+            self.undo.push(Batch {
+                rows: vec![g],
+                ..Default::default()
+            });
             self.redo.clear();
         }
     }
@@ -636,7 +645,7 @@ impl EditorChanges {
         let start = self.undo.len();
         let redo = std::mem::take(&mut self.redo);
         let result = f(self, app);
-        let batch: Vec<_> = self.undo.drain(start..).flatten().collect();
+        let batch: Vec<_> = self.undo.drain(start..).flat_map(|b| b.rows).collect();
         if result.is_err() {
             for p in batch.iter().rev() {
                 self.apply(app, p.inverse())?;
@@ -645,7 +654,10 @@ impl EditorChanges {
         } else if batch.is_empty() {
             self.redo = redo;
         } else {
-            self.undo.push(batch);
+            self.undo.push(Batch {
+                rows: batch,
+                ..Default::default()
+            });
         }
         result
     }
@@ -663,17 +675,126 @@ impl EditorChanges {
     }
 
     pub fn undo(&mut self, app: &mut Application) -> Result<()> {
+        self.history(app, None, false)
+    }
+    pub fn redo(&mut self, app: &mut Application) -> Result<()> {
+        self.history(app, None, true)
+    }
+
+    pub fn history(
+        &mut self,
+        app: &mut Application,
+        mut editor: Option<&mut Editor>,
+        redo: bool,
+    ) -> Result<()> {
         self.commit_gesture();
-        if let Some(p) = self.undo.last() {
-            self.replay(app, p.iter().rev().map(Patch::inverse).collect())?;
-            self.redo.push(self.undo.pop().unwrap());
+        let Some(batch) = (if redo {
+            self.redo.last()
+        } else {
+            self.undo.last()
+        }) else {
+            return Ok(());
+        };
+        let prepared = if batch.volumes.is_empty() {
+            None
+        } else {
+            self.live(app)?;
+            let ed = editor
+                .as_deref_mut()
+                .ok_or_else(|| Error("missing project history".into()))?;
+            Some(ed.prepare_volumes(&batch.volumes, redo)?)
+        };
+        let rows = if redo {
+            batch.rows.clone()
+        } else {
+            batch.rows.iter().rev().map(Patch::inverse).collect()
+        };
+        self.replay(app, rows)?;
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        let batch = from.pop().unwrap();
+        if let (Some(ed), Some(index)) = (editor, prepared) {
+            ed.install_volumes(app, index, &batch.volumes, redo);
+        }
+        to.push(batch);
+        Ok(())
+    }
+
+    /// A repair can change several assets and a declaration in one undo step.
+    pub fn volume_edit(
+        &mut self,
+        app: &mut Application,
+        editor: &mut Editor,
+        changes: Vec<volume::Change>,
+        scene: Option<volume::SceneEdit>,
+        commit: bool,
+    ) -> Result<()> {
+        self.live(app)?;
+        ensure(changes.is_empty() || commit, "asset edits require commit")?;
+        let index = if changes.is_empty() {
+            None
+        } else {
+            ensure(self.gesture.is_none(), "finish active gesture first")?;
+            Some(editor.prepare_volumes(&changes, true)?)
+        };
+        let start = self.undo.len();
+        if let Some(mut scene) = scene {
+            scene.canonicalize()?;
+            let w = &app.worlds[&self.world];
+            let entity = w
+                .resolve_instance_path(&scene.path)
+                .ok_or_else(|| Error("edit target is not mounted".into()))?;
+            let before = scene
+                .components
+                .keys()
+                .map(|k| Ok((k.clone(), (registry().get(k)?.read)(&w.ecs, entity)?)))
+                .collect::<Result<Fields>>()?;
+            self.edit(
+                app,
+                Patch {
+                    path: scene.path,
+                    change: 0,
+                    before: Some(before),
+                    after: Some(scene.components),
+                },
+                commit,
+            )?;
+        }
+        if let Some(index) = index {
+            editor.install_volumes(app, index, &changes, true);
+            if self.undo.len() == start {
+                self.undo.push(Batch::default());
+            }
+            self.undo.last_mut().unwrap().volumes = changes;
+            self.redo.clear();
         }
         Ok(())
     }
-    pub fn redo(&mut self, app: &mut Application) -> Result<()> {
-        if let Some(p) = self.redo.last() {
-            self.replay(app, p.clone())?;
-            self.undo.push(self.redo.pop().unwrap());
+
+    pub fn volume_context(&self, editor: &Editor) -> Result<Value> {
+        let patches = self.dirty.values().collect::<Vec<_>>();
+        let pending = editor.pending_volumes()?;
+        let token = hex_encode(&sha256(
+            &serde_json::to_vec(&(&self.base, self.instance.0, self.serial, &pending))
+                .map_err(|e| Error(e.to_string()))?,
+        ));
+        Ok(
+            json!({"project_id":self.base.project_id,"revision":self.base.revision,"map":self.base.map,
+            "patches":patches,"files":pending.files,"deleted":pending.deleted,"token":token}),
+        )
+    }
+
+    pub fn cancel_volume(&mut self, app: &mut Application, path: &[u32]) -> Result<()> {
+        if self.gesture.as_ref().is_some_and(|p| {
+            p.path == path
+                && p.after
+                    .as_ref()
+                    .is_some_and(|f| f.keys().all(|key| volume::is_component(key)))
+        }) {
+            self.cancel(app)?;
         }
         Ok(())
     }

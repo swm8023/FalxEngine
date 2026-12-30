@@ -97,6 +97,7 @@ impl ProjectServer {
     pub(super) fn publish(&self, next: ProjectState) -> ProjectChange {
         let mut state = self.state.write().unwrap();
         let mut changed = AssetRegistry::default();
+        changed.volume = next.registry.volume.clone();
         for rec in next.registry.records.values() {
             if state.versions.get(&rec.uid) != next.versions.get(&rec.uid) {
                 changed
@@ -401,6 +402,7 @@ impl ProjectServer {
         let mut registry = AssetRegistry::default();
         if root {
             registry.register_builtins()?;
+            registry.volume = state.registry.volume.clone();
             refs.extend(state.manifest.referenced_uids());
             for path in [
                 "project.toml",

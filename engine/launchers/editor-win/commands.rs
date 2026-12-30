@@ -34,6 +34,7 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
     };
     Ok(match name {
         "editor_map_open" => json!(status(e::editor_map_open())?),
+        "editor_volume" => json!(status(e::editor_volume())?),
         "editor_map_command" => json!(status(e::editor_map_command())?),
         "editor_map_reply" => json!(status(e::editor_map_reply(arg(a, 0)?, arg(a, 1)?))?),
         "editor_map_index" => json!(status(e::editor_map_index(arg(a, 0)?, arg(a, 1)?))?),
@@ -284,6 +285,25 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
 fn rejects_unknown_commands_and_bad_arguments() {
     assert!(dispatch("exec", &[], vec![]).is_err());
     assert!(dispatch("editor_pick", &[json!("invalid")], vec![]).is_err());
+}
+
+#[test]
+fn volume_commands_use_the_shared_world_and_errors() {
+    rt::with(|s| {
+        s.app
+            .load_scene_asset(&Default::default(), 640, 480)
+            .unwrap()
+    });
+    dispatch("editor_volume", &[], br#"{"op":"worlds"}"#.to_vec()).unwrap();
+    let worlds = rt::with(|s| serde_json::from_slice::<Value>(&s.output).unwrap());
+    assert_eq!(worlds[0]["world"], 1);
+    let error = dispatch(
+        "editor_volume",
+        &[],
+        br#"{"op":"state","world":12345}"#.to_vec(),
+    )
+    .unwrap_err();
+    assert!(error.contains("Volume World replaced"));
 }
 
 #[test]

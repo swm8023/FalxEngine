@@ -36,6 +36,8 @@ use std::{
 };
 
 pub mod animation_preview;
+mod volume;
+pub use volume::editor_volume;
 #[path = "projection.rs"]
 pub mod projection;
 
@@ -521,6 +523,9 @@ pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
             return Ok(b"[]".to_vec());
         }
         let bytes = runtime::take_input();
+        if EDITOR.with(|e| e.borrow().dirty_volume(uid).is_some()) {
+            return Ok(b"[]".to_vec());
+        }
         let (cooked, _) = EDITOR.with(|e| {
             LOADED_ASSET_KEYS.with(|keys| {
                 asset_ops::decode_cooked_asset_for_project(
@@ -593,12 +598,12 @@ pub fn editor_ack_save() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_undo() -> i32 {
-    map_edit(|tx, app| tx.undo(app))
+    map_edit(|tx, app| EDITOR.with(|e| tx.history(app, Some(&mut e.borrow_mut()), false)))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_redo() -> i32 {
-    map_edit(|tx, app| tx.redo(app))
+    map_edit(|tx, app| EDITOR.with(|e| tx.history(app, Some(&mut e.borrow_mut()), true)))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -640,7 +645,7 @@ pub fn editor_duplicate_entity(id: u32) -> i32 {
         let order = maps.edit.allocate_order()?;
         maps.tx()?.group(&mut s.app, |tx, app| {
             for mut row in rows {
-                row.remap(&ids);
+                row.remap_scene_copy(tx.base().map, &[], &ids)?;
                 if row.id == root {
                     let mut hierarchy =
                         row.require::<falx_runtime::scene::components::Hierarchy>()?;
@@ -1167,6 +1172,15 @@ pub(crate) fn sync_play_world() {
 }
 
 pub(crate) fn read_local_demand(uid: AssetUid, kind: ResourceKind) -> Result<bool> {
+    if kind.is_volume()
+        && let Some(asset) = EDITOR.with(|e| e.borrow().dirty_volume(uid).cloned())
+    {
+        runtime::with(|s| {
+            s.app
+                .install_streamed_asset(uid, CookedAsset::Volume(asset))
+        });
+        return Ok(true);
+    }
     MAPS.with(|m| {
         let mut m = m.borrow_mut();
         let Some(run) = m.as_mut() else {
@@ -1175,6 +1189,7 @@ pub(crate) fn read_local_demand(uid: AssetUid, kind: ResourceKind) -> Result<boo
         run.play.as_mut().unwrap_or(&mut run.edit).demand(uid, kind)
     })
 }
+
 
 /// Start the edited map in the isolated Play world. Other maps stay addressable
 /// by name and UID without streaming their dependencies until load_scene.
@@ -1201,7 +1216,8 @@ pub fn editor_play_start() -> i32 {
             default_font: maps.default_font,
             ..Default::default()
         };
-        maps.play = Some(MapSession::new(req, Some(config))?);
+        let volumes = EDITOR.with(|e| e.borrow().pending_volumes())?;
+        maps.play = Some(MapSession::with_volumes(req, Some(config), volumes)?);
         Ok(json!([]))
     })
 }
@@ -2416,6 +2432,19 @@ pub fn editor_map_open() -> i32 {
             let mut editor = Editor::new(project);
             editor.acknowledge_save();
             runtime::with(|s| {
+                // The root document is intentionally sparse. After a successful
+                // rescan, even a profile used only by a cold child may have
+                // changed under its UID. Reacquire it on first demand.
+                let volumes: Vec<_> = s
+                    .app
+                    .lifecycle
+                    .entries()
+                    .filter(|e| e.kind.is_volume())
+                    .map(|e| (e.uid, e.kind))
+                    .collect();
+                for (uid, kind) in volumes {
+                    s.app.dispatch(AssetCommand::Remove(uid, kind));
+                }
                 for pipeline in s.app.pipelines.values_mut() {
                     pipeline.shadow_map_size = editor.project.settings.shadow_map_size;
                 }
@@ -2719,6 +2748,14 @@ pub fn editor_map_reply(ticket: u32, status: u16) -> i32 {
         }
         let ready = run.version(root);
         if starting && ready.is_some() {
+            let id = if playing { WORLD_PLAY } else { WORLD_MAIN };
+            let registry = EDITOR.with(|e| e.borrow().project.registry.volume.clone());
+            s.app
+                .worlds
+                .get_mut(&id)
+                .ok_or_else(|| Error("missing Volume World".into()))?
+                .volume_commands()
+                .set_registry(registry)?;
             if !playing {
                 projection::restore(&mut s.app, root)?;
                 if let Some(pose) = m.restore_pose.take() {

@@ -4,7 +4,7 @@ use super::*;
 use falx_editor::service::editor_changes::component_matches;
 use falx_runtime::fileloader::{ecs_asset::collect_uids, world_format::cell_codec::MapEntry};
 
-pub(super) fn merge(
+pub(in crate::project_server) fn merge(
     rows: &mut BTreeMap<u32, Record>,
     next_id: &mut u32,
     patches: &[Patch],
@@ -90,6 +90,8 @@ impl ProjectServer {
             return conflict();
         }
         let mut req = Request {
+            volumes: Default::default(),
+            volume_root: None,
             project_id: edit.project_id.clone(),
             revision: state.revision.clone(),
             map,
@@ -106,6 +108,7 @@ impl ProjectServer {
                 return conflict();
             }
         } else {
+            let mut index = state.registry.clone();
             let mut prepare = || -> Result<Vec<u8>> {
                 let bytes = self.store.read_file(path)?;
                 if digest(&bytes)[..32] != source.source_hash {
@@ -130,7 +133,8 @@ impl ProjectServer {
                 req.apply(&mut scene)?;
                 scene.check_refs()?;
                 req.patches.clear();
-                Ok(scene.to_toml_bytes()?)
+                index.index_volume_scene(&scene)?;
+                Ok(scene.to_toml_bytes_with_registry(&index, |p| self.store.read_file(p))?)
             };
             let bytes = match prepare() {
                 Ok(bytes) => bytes,
@@ -163,6 +167,7 @@ impl ProjectServer {
                 return HttpResponse::text(500, format!("write {path}: {e}"));
             }
             state.registry.records.insert(map, record);
+            state.registry.volume_scenes = index.volume_scenes;
             state.versions = versions;
             state.revision = revision.clone();
             req.revision = revision;

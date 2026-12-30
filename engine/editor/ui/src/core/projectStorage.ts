@@ -1,4 +1,5 @@
 import { download } from "../../../../launchers/web/host/download.js";
+import { volumeCommand, volumeJSON, type VolumeRequest, type VolumeReplies } from "./volume";
 import { baseHashes, type ProjectInfo, type DocumentSlice, type CatalogSlice } from "./projectRequests";
 import { EMPTY_STREAM_PROGRESS, useStreamProgressStore } from "./streamProgressStore";
 import type {
@@ -304,6 +305,30 @@ export class ProjectClient {
     return (await resp.json()) as T;
   }
 
+  async volume<T extends VolumeRequest>(command: T): Promise<VolumeReplies[T["op"]]> {
+    const context = volumeCommand<{ token: string; revision: string; files: Record<string, string> }>(
+      this.engine, { op: "context" });
+    const generation = this.generation;
+    const response = await fetch("/api/project/volume", {
+      method: "POST", credentials: "same-origin", cache: "no-store", signal: this.lifetime.signal,
+      headers: { "Content-Type": "application/json" },
+      body: volumeJSON({ ...context, revision: this.revision, command }),
+    });
+    if (!response.ok) throw Error(await response.text());
+    const { result, file_hashes } = await response.json();
+    if (generation !== this.generation || this.disposed) throw Error("工程刚刚更新，请重试");
+    if (command.op === "write" && !command.validate_only && !result.needs_repair) {
+      volumeCommand(this.engine, { op: "apply", token: context.token, changes: result.changes,
+        scene: result.scene });
+      // Files can be opened by UID through the Volume editor independently
+      // of the content browser. Keep the first dirty version for CAS on save.
+      this.acknowledge({ file_hashes: Object.fromEntries(
+        Object.entries(file_hashes as Record<string, string>).filter(([path]) => !Object.hasOwn(context.files, path))
+      ) });
+    }
+    return result;
+  }
+
   async saveFiles(): Promise<void> {
     if (this.readOnly) {
       throw new Error("当前工程后端处于只读模式 (--read-only)，无法保存修改");
@@ -320,11 +345,15 @@ export class ProjectClient {
       this.engine.exports.editor_ack_save();
       return;
     }
+    const volume = [...pendingWrites,...pendingDeletes].some(path => /\.volume(-type)?\.toml$/i.test(path))
+      ? volumeCommand<{map: string; patches: unknown[]}>(this.engine, { op: "context" }) : null;
     const resp = await fetch("/api/project/files", {
       method: "PUT",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ writes, deletes: pendingDeletes, project_id: this.engine.projectId, base_hashes: baseHashes(this.hashes, pendingWrites, pendingDeletes) }),
+      body: JSON.stringify({ writes, deletes: pendingDeletes, project_id: this.engine.projectId,
+        volume_map: volume && { map: volume.map, patches: volume.patches },
+        base_hashes: baseHashes(this.hashes, pendingWrites, pendingDeletes) }),
     });
     if (!resp.ok) {
       throw new Error((await resp.text()) || `保存失败 (HTTP ${resp.status})`);

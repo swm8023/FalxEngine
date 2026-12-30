@@ -67,6 +67,7 @@ pub struct MapSession {
     next_order: u32,
     base: MapRequest,
     config: Option<PlayConfig>,
+    volumes: volume::Pending,
     closed: bool,
     queue: VecDeque<Fetch>,
     pending: BTreeMap<u32, Pending>,
@@ -94,6 +95,17 @@ fn error(e: impl ToString) -> Error {
 }
 impl MapSession {
     pub fn new(base: MapRequest, config: Option<PlayConfig>) -> Result<Self> {
+        Self::with_volumes(base, config, volume::Pending::default())
+    }
+    pub fn with_volumes(
+        base: MapRequest,
+        config: Option<PlayConfig>,
+        volumes: volume::Pending,
+    ) -> Result<Self> {
+        ensure(
+            config.is_some() || volumes.is_empty(),
+            "Volume overlays require Play",
+        )?;
         ensure(
             match &config {
                 Some(c) => base.purpose == Purpose::Play && c.world_id == WORLD_PLAY,
@@ -107,6 +119,7 @@ impl MapSession {
             next_order: 0,
             base,
             config,
+            volumes,
             closed: false,
             queue: VecDeque::new(),
             pending: BTreeMap::new(),
@@ -324,11 +337,19 @@ impl MapSession {
         {
             return Ok(());
         }
-        let body = if map == self.base.map {
+        let mut body = if map == self.base.map {
             serde_json::to_value(&self.base).map_err(error)?
         } else {
             json!({"map":map,"project_id":self.base.project_id,"revision":self.base.revision,"platform":self.base.platform,"purpose":self.base.purpose})
         };
+        if !self.volumes.is_empty() {
+            body["volumes"] = json!(self.volumes);
+        }
+        if map != self.base.map && self.config.is_some() && !self.base.patches.is_empty() {
+            // A nested binding can depend on a group declared only by the
+            // edited root. Keep the same parent snapshot for lazy Level cooks.
+            body["volume_root"] = json!({"map":self.base.map,"patches":self.base.patches});
+        }
         self.enqueue(map, Read::Cook, "/api/project/map".into(), body);
         Ok(())
     }

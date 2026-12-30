@@ -149,6 +149,12 @@ export class MapClient {
         settings: initial || settingsChanged ? { files, registry, behavior_schemas } : undefined,
       }));
       this.engine.call("editor_map_open");
+      if (settingsChanged && !initial) {
+        // A full project refresh retires resident Volume payloads. Drop
+        // in-flight requests from the preceding revision before mounting.
+        this.engine.call("editor_pending_scene_deps", true);
+        this.engine.assetStream.sync?.(true, []);
+      }
       this.map = uid;
       this.pins.clear();
       this.tree.select("", 1);

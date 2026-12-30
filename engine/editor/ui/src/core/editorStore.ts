@@ -1,4 +1,5 @@
 import { openEmbedded, resetMotion } from "./motion";
+import { isVolumeAsset } from "./volume";
 import { appendClip, geometryUid, newGraph, type GraphSource } from "./animationGraph";
 import { closeGraph, openGraph, useGraphDocuments } from "./animationDocuments";
 import { create } from "zustand";
@@ -37,6 +38,8 @@ interface EditorStoreState {
   currentFolder: string;
   emptyFolders: string[];
   revealAssetRequest: { uid: string; seq: number } | null;
+  volumeOpenRequest: { uid: string; seq: number } | null;
+  openVolumeAsset: (uid: string) => void;
   inspectorShowDescriptions: boolean;
   stateVersion: number;
   projectEpoch: number;
@@ -125,6 +128,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   currentFolder: "/assets",
   emptyFolders: [],
   revealAssetRequest: null,
+  volumeOpenRequest: null,
+  openVolumeAsset: uid => set(s => ({
+    selectedEntityId: null, selectedAssetUid: uid,
+    volumeOpenRequest: { uid, seq: (s.volumeOpenRequest?.seq ?? 0) + 1 },
+  })),
   inspectorShowDescriptions: false,
   stateVersion: 0,
   projectEpoch: 1,
@@ -388,6 +396,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const bridge = get().bridge;
     if (!bridge) return;
     const request = ++openRequest;
+    if (isVolumeAsset(asset)) {
+      get().openVolumeAsset(asset.uid);
+      return;
+    }
     if (useStreamProgressStore.getState().phases.switch?.status === "active") markPhase("switch", "stopped");
     if (asset.kind === "Scene") markPhase("switch", "active", asset.packagePath);
     if (bridge.readAssetDocument && !asset.builtin && !(bridge.maps && asset.kind === "Scene")) {
@@ -571,6 +583,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       currentFolder: "/assets",
       emptyFolders: [],
       projectEpoch: s.projectEpoch + 1,
+      volumeOpenRequest: null,
     }));
     get().activateTab("scene");
     get().syncFromBridge();

@@ -38,6 +38,7 @@ export interface ExportBuildOptions {
 }
 
 export interface EngineBridge {
+  readonly volume?: import("./volume").VolumeBridge;
   readonly maps?: import("./mapClient").MapClient;
   readonly mode: "wasm" | "mock" | "native";
   readonly backendLabel: string;

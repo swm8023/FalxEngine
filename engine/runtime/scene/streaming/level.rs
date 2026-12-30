@@ -194,6 +194,15 @@ impl World {
         self.ecs.resource::<MountedFiles>().editing
     }
 
+    /// Editing a column map uses its own preview clock while retaining normal
+    /// streamed Level lookup. Source editing additionally changes that lookup.
+    pub(crate) fn volume_editing(&self) -> bool {
+        self.source_editing()
+            || self.column_directory(self.root_scene_uid()).is_some_and(|dir| {
+                dir.file.entry().purpose == crate::fileloader::world_format::cell_codec::Purpose::Edit
+            })
+    }
+
     /// Only sources requested by live Levels can trigger a Play cook.
     pub fn pending_level_sources(&self) -> impl Iterator<Item = AssetUid> + '_ {
         self.ecs

@@ -6,6 +6,8 @@ export type ResourceKind =
   | "Ibl"
   | "AnimationClip"
   | "AnimationGraph"
+  | "VolumeType"
+  | "VolumeProfile"
   | "ShaderLibrary"
   | "UiLayout"
   | "Behavior"

@@ -125,8 +125,12 @@ impl Streaming {
                 } else {
                     Vec::new()
                 };
+                // The desktop host owns the stream across WebView reloads.
+                // Only an explicit project refresh cancels the old tickets.
+                let reset =
+                    name == "editor_pending_scene_deps" && args.first() == Some(&Value::Bool(true));
                 let value = commands::dispatch(&name, &args, input)?;
-                self.assets.sync(false, &changed)?;
+                self.assets.sync(reset, &changed)?;
                 return Ok(Some(packet(value, b"[]")));
             }
             _ => return Err("未知加载命令".into()),

@@ -554,12 +554,17 @@ impl DirectoryProject {
     /// Return only paths whose baseline the editor should acknowledge.
     pub fn merge_backend(
         &mut self,
-        delta: AssetRegistry,
+        mut delta: AssetRegistry,
         removed: &[AssetUid],
         incoming: BTreeMap<String, Vec<u8>>,
         pending: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>> {
         let mut next = self.registry.clone();
+        // A late catalog page can contain an older source hash or a record
+        // whose creation was undone after the last save.
+        delta
+            .records
+            .retain(|_, r| !r.kind.is_volume() || !pending.contains(&r.source_file));
         let mut old_paths = BTreeSet::new();
         for &uid in removed {
             if next.models.remove(&uid).is_some() {
@@ -657,8 +662,13 @@ impl DirectoryProject {
             self.refresh_file_hashes();
             return Ok(vec![]);
         }
-        let (mut registry, created) = scan_workspace(&mut self.files)?;
-        registry.volume = std::mem::take(&mut self.registry.volume);
+        let (registry, created) = scan_workspace(&mut self.files)?;
+        crate::service::volume::validate_project(&registry, |path| {
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| Error(format!("missing {path}")))
+        })?;
         self.registry = registry;
         self.collect_scan_hashes();
         self.refresh_registry_file()?;
@@ -858,7 +868,20 @@ impl DirectoryProject {
         let path = self.active_scene_path()?;
         #[cfg(test)]
         count_scene_work(2);
-        let bytes = self.active_scene_toml()?.to_toml_bytes()?;
+        let scene = self.active_scene_toml()?;
+        let mut index = self.registry.clone();
+        index.index_volume_scene(&scene)?;
+        let bytes = if !self.partial && !index.volume_scenes.is_empty() {
+            scene.to_toml_bytes_with_registry(&index, |p| {
+                self.files
+                    .get(p)
+                    .cloned()
+                    .ok_or_else(|| Error(format!("missing {p}")))
+            })?
+        } else {
+            scene.to_toml_bytes()?
+        };
+        self.registry.volume_scenes = index.volume_scenes;
         self.update_native_asset_file(self.active_scene, path, bytes)?;
         self.authoring.get_mut().as_mut().unwrap().pending = false;
         Ok(())
@@ -1001,6 +1024,32 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod partial_tests {
     use super::*;
+
+    #[test]
+    fn volume_rescan_replaces_gameplay_descriptions_even_when_last_type_disappears() {
+        let mut project = DirectoryProject::new("volume");
+        let path = "gameplay/forest.rs";
+        for version in [1, 2] {
+            let source = format!(
+                r#"// @volume Forest {{"key":{{"native":"game.forest"}},"version":{version},"fields":[]}}
+#[falx(profile, key = "game.forest", version = {version})]
+pub struct Forest {{}}
+"#
+            );
+            project.set_file(path.into(), source.into_bytes());
+            project.rescan().unwrap();
+            assert_eq!(project.registry.volume.definitions.len(), 1);
+            assert_eq!(project.registry.volume.definitions[0].version, version);
+        }
+        let mut partial =
+            DirectoryProject::from_bootstrap(project.registry.clone(), project.files.clone())
+                .unwrap();
+        partial.rescan().unwrap();
+        assert_eq!(partial.registry.volume.definitions.len(), 1);
+        project.remove_file(path);
+        project.rescan().unwrap();
+        assert!(project.registry.volume.is_empty());
+    }
 
     #[test]
     fn snapshot_reads_live_camera_and_omits_preview_output() {

@@ -2,7 +2,7 @@
 //! Mutable heads are replaced last. Play has no formal head.
 use super::*;
 use falx_editor::service::editor_changes::{MapRequest, Patch, Publication, SaveReply};
-mod save;
+pub(super) mod save;
 use falx_build::{
     cook::{
         compress_fcook_bytes,
@@ -59,6 +59,13 @@ impl Cache {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(
+        default,
+        skip_serializing_if = "falx_editor::service::volume::Pending::is_empty"
+    )]
+    volumes: falx_editor::service::volume::Pending,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_root: Option<super::volume::MapSnapshot>,
     project_id: String,
     revision: String,
     map: AssetUid,
@@ -249,6 +256,7 @@ impl ProjectServer {
         let mut columns = ColumnCook::new()?;
         let column_version = columns.version()?;
         let entry = world_manifest_uid_for_scene(map);
+        let mut registry = request.volumes.overlay(&state.registry)?;
         let input = key(&(
             MAP_VERSION,
             &column_version,
@@ -263,6 +271,12 @@ impl ProjectServer {
             &request.upsert,
             &request.delete,
             &request.patches,
+            (&request.volumes, &request.volume_root),
+            registry
+                .volume_scenes
+                .contains_key(&map)
+                .then_some(&state.revision),
+            &registry.volume,
         ))?;
         let head = if purpose == Purpose::Play {
             let snapshot = key(&(
@@ -279,9 +293,20 @@ impl ProjectServer {
         };
         let prior = self.head(&head);
         let textures = state.texture_versions.get(&platform);
+        let local: BTreeMap<_, _> = if request.volumes.files.is_empty() {
+            BTreeMap::new()
+        } else {
+            registry
+                .records
+                .values()
+                .filter(|r| request.volumes.files.contains_key(&r.source_file))
+                .map(|r| (r.uid, r.source_hash.clone()))
+                .collect()
+        };
         let dep_version = |uid: &AssetUid| {
-            textures
-                .and_then(|versions| versions.get(uid))
+            local
+                .get(uid)
+                .or_else(|| textures.and_then(|versions| versions.get(uid)))
                 .or_else(|| state.versions.get(uid))
                 .or_else(|| state.registry.get(*uid).map(|r| &r.source_hash))
         };
@@ -329,7 +354,36 @@ impl ProjectServer {
         if purpose == Purpose::Play {
             request.apply(&mut scene)?;
         }
-        resolve_map_source(&mut scene, purpose, &columns, &state.registry, &|path| {
+        if purpose == Purpose::Play
+            && (!request.patches.is_empty()
+                || !request.upsert.is_empty()
+                || !request.delete.is_empty())
+        {
+            registry.to_mut().index_volume_scene(&scene)?;
+        }
+        if registry.volume_scenes.contains_key(&map) {
+            let parent = if let Some(root) = &request.volume_root {
+                let (path, doc) = self.volume_scene(&registry, root)?;
+                if doc.uid == map {
+                    return Err("duplicate Play root snapshot".into());
+                }
+                registry.to_mut().index_volume_scene(&doc)?;
+                Some((path, doc.to_toml_bytes()?))
+            } else {
+                None
+            };
+            falx_build::volume::validate_scene(&scene, &registry, purpose, |p| {
+                if let Some((path, bytes)) = &parent
+                    && p == path
+                {
+                    return Ok(bytes.clone());
+                }
+                falx_editor::service::volume::read_file(p, &request.volumes.files, |p| {
+                    self.store.read_file(p)
+                })
+            })?;
+        }
+        resolve_map_source(&mut scene, purpose, &columns, &registry, &|path| {
             self.store.read_file(path)
         })?;
         // Logical model UIDs are not necessarily downloadable resources.
@@ -369,9 +423,10 @@ impl ProjectServer {
         if let Some(textures) = textures {
             columns.dependency_versions.extend(textures.clone());
         }
+        columns.dependency_versions.extend(local.clone());
         let mut built = columns.build_map_incremental(
             &scene,
-            &state.registry,
+            &registry,
             platform,
             purpose,
             &reusable,
@@ -481,7 +536,11 @@ impl ProjectServer {
         {
             return HttpResponse::text(409, "map base revision changed");
         }
-        if (!req.upsert.is_empty() || !req.delete.is_empty() || !req.patches.is_empty())
+        if (!req.upsert.is_empty()
+            || !req.delete.is_empty()
+            || !req.patches.is_empty()
+            || req.volume_root.is_some()
+            || !req.volumes.is_empty())
             && (self.read_only || req.purpose != Purpose::Play)
         {
             return HttpResponse::text(403, "map changes require writable Play");
@@ -531,6 +590,8 @@ impl ProjectServer {
             return Ok(None);
         };
         let request = Request {
+            volumes: Default::default(),
+            volume_root: None,
             project_id: crate::native_project::project_id(&self.project_root),
             revision: state.revision.clone(),
             map,

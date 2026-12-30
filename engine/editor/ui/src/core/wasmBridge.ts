@@ -1,4 +1,5 @@
 import { MapClient } from "./mapClient";
+import { volumeCommand, type VolumeBridge, type VolumeRequest, type VolumeReplies } from "./volume";
 import { createNativeEngine, isNative } from "./nativeEngine";
 import type { GraphReply, GraphRequest, GraphSource } from "./animationGraph";
 import { savePendingGraphs } from "./animationDocuments";
@@ -68,6 +69,60 @@ export class EditorEngineBridge implements EngineBridge {
   private engine: RuntimeHandle | null = null;
   private client: ProjectClient | null = null;
   maps?: MapClient;
+  private volumePending: Promise<void> = Promise.resolve();
+  private volumeChanged() {
+    this.maps?.refresh();
+    if (useEditorStore.getState().bridge === this) useEditorStore.getState().syncFromBridge();
+  }
+
+  private volumeRequest<T extends VolumeRequest>(request: T): Promise<VolumeReplies[T["op"]]> {
+    const client = this.reqClient();
+    const map = this.maps?.map;
+    const task = this.volumePending.then(async () => {
+      if (!map || map !== this.maps?.map || client !== this.client) throw Error("地图已切换");
+      const result = await client.volume(request);
+      if (request.op === "write" && !request.validate_only && "needs_repair" in result && !result.needs_repair)
+        this.volumeChanged();
+      return result;
+    });
+    if (request.op === "write") this.volumePending = task.then(() => {}, () => {});
+    return task;
+  }
+
+  readonly volume: VolumeBridge = {
+    request: request => this.volumeRequest(request),
+    write: change => this.volumeRequest({ op: "write", ...change }),
+    scene: async (scene, options) => {
+      const engine = this.reqEngine();
+      if (options?.cancelPreview) {
+        volumeCommand(engine, { op: "cancel", path: scene.path });
+      } else if (options?.commit === false) {
+        // Drag feedback is local. The last value goes through full source
+        // validation on commit, with a single history entry for the gesture.
+        volumeCommand(engine, { op: "gesture", scene });
+      } else {
+        const { token } = volumeCommand<{ token: string }>(engine, { op: "context" });
+        try {
+          await this.volume.write({ scene });
+          return;
+        } catch (error) {
+          if (this.engine === engine && this.maps && !this.maps.status().play)
+            volumeCommand(engine, { op: "cancel", path: scene.path, token });
+          this.volumeChanged();
+          throw error;
+        }
+      }
+      this.volumeChanged();
+    },
+    worlds: () => volumeCommand(this.reqEngine(), { op: "worlds" }),
+    state: ({ world, instance } = { world: 1 }) => volumeCommand(this.reqEngine(), { op: "state", world, instance }),
+    preview: (input, instance) => volumeCommand(this.reqEngine(), { ...input, op: "preview", world: 1, instance }),
+    trace: query => volumeCommand(this.reqEngine(), { ...query, op: "trace" }),
+    geometry: (paths, { world, instance } = { world: 1 }) =>
+      volumeCommand(this.reqEngine(), { op: "geometry", paths, world, instance }),
+    undo: () => { this.undo(); this.volumeChanged(); },
+    redo: () => { this.redo(); this.volumeChanged(); },
+  };
   private detachNavigation?: () => void;
   private watchTimer?: number;
   private lastWatchFingerprint = "";
@@ -306,6 +361,7 @@ export class EditorEngineBridge implements EngineBridge {
   }
 
   async saveProject(): Promise<void> {
+    await this.volumePending;
     const client = this.reqClient();
     await savePendingGraphs(this);
     // New materials and imported definitions must exist before the Map cook.
@@ -352,6 +408,8 @@ export class EditorEngineBridge implements EngineBridge {
   async rescanProject(): Promise<void> {
     const client = this.reqClient();
     if (this.maps) {
+      await this.volumePending;
+      if (this.getState().dirty) throw new Error("存在本地修改，请先保存或撤销");
       const response = await fetch("/api/project/rescan", { method:"POST", cache:"no-store" });
       if (!response.ok) throw new Error(await response.text());
       const data = await fetchRootDocument(this.lifetime.signal);
@@ -990,6 +1048,7 @@ export class EditorEngineBridge implements EngineBridge {
   }
 
   async playStart(signal: AbortSignal): Promise<void> {
+    await this.volumePending;
     const active = AbortSignal.any([signal, this.lifetime.signal]);
     if (!this.maps) throw new Error("请先载入地图");
     this.maps.rebase(this.reqClient().projectRevision);

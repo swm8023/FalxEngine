@@ -3,6 +3,9 @@ mod animation_graph_tests;
 mod compression;
 mod documents;
 mod map_cache;
+mod volume;
+#[cfg(test)]
+mod volume_tests;
 
 use crate::{Result, export, mesh_thumbnail, project_assets};
 use falx_build::{
@@ -92,6 +95,8 @@ pub struct ProjectServer {
 #[derive(Deserialize)]
 struct SaveFilesRequest {
     #[serde(default)]
+    volume_map: Option<volume::MapSnapshot>,
+    #[serde(default)]
     base_hashes: Option<BTreeMap<String, String>>,
     #[serde(default)]
     project_id: Option<String>,
@@ -157,13 +162,21 @@ impl ProjectServer {
     }
 
     fn load_state(store: &DiskWorkspaceStore, write_missing_meta: bool) -> Result<ProjectState> {
+        Self::scan_state(store, write_missing_meta, true)
+    }
+
+    fn scan_state(
+        store: &DiskWorkspaceStore,
+        write_missing_meta: bool,
+        publish_index: bool,
+    ) -> Result<ProjectState> {
         let manifest = ProjectManifest::parse(&store.read_file("project.toml")?)?;
         let settings = if store.exists("settings/render.toml") {
             RenderSettings::parse(&store.read_file("settings/render.toml")?)?
         } else {
             RenderSettings::default()
         };
-        let (registry, _) = scan_store_with_options(store, write_missing_meta, true)?;
+        let (registry, _) = scan_store_with_options(store, write_missing_meta, publish_index)?;
         if registry
             .get(manifest.entry_scene)
             .is_none_or(|r| r.kind != ResourceKind::Scene)
@@ -866,6 +879,7 @@ impl ProjectServer {
             ("GET", "/api/project/document") => self.api_document(req.query.as_deref()),
             ("GET", "/api/project/catalog") => self.api_catalog(req.query.as_deref()),
             ("GET", "/api/project/gameplay") => self.api_play_index(),
+            ("POST", "/api/project/volume") => self.api_volume(&req.body),
             ("POST", "/api/project/rescan") if !req.body.is_empty() => self.api_refresh(&req.body),
             ("POST", "/api/project/rescan") => self.api_rescan(),
             ("PUT", "/api/project/files") => self.api_save_files(&req.body),
@@ -1061,8 +1075,13 @@ impl ProjectServer {
     /// An explicit rescan can discover a changed GLB outside the import API.
     /// Reproject just those sources, preserving independently authored models.
     fn rescanned_state(&self) -> Result<ProjectState> {
-        let mut next = Self::load_state(&self.store, !self.read_only)?;
+        // Uncached cooks use the on-disk registry, so leave both copies on
+        // the last known-good revision until the whole graph is valid.
+        let mut next = Self::scan_state(&self.store, !self.read_only, false)?;
+        self.check_volume_revision(&next.registry, None)?;
         if self.read_only {
+            self.store
+                .write_file_atomic(".falx/registry.json", &next.registry.to_json_bytes()?)?;
             return Ok(next);
         }
         let changed = {
@@ -1102,6 +1121,8 @@ impl ProjectServer {
                 self.store.write_file_atomic(&path, &bytes)?;
             }
         }
+        self.store
+            .write_file_atomic(".falx/registry.json", &next.registry.to_json_bytes()?)?;
         Ok(next)
     }
 
@@ -1167,9 +1188,19 @@ impl ProjectServer {
             }
         }
         // Validate authoring formats before replacing any source file.
+        let volume_changed = req
+            .writes
+            .keys()
+            .chain(&req.deletes)
+            .any(|p| falx_editor::service::volume::is_volume(p) || p.ends_with(".scene.toml"));
         let mut graph_writes = Vec::new();
         for (path, text) in &req.writes {
-            let result = if path.ends_with(".mesh.toml") {
+            let result = if falx_editor::service::volume::is_volume(path) {
+                if !path.starts_with("assets/") || req.deletes.contains(path) {
+                    return HttpResponse::text(400, "invalid Volume asset path");
+                }
+                falx_editor::service::volume::record(path, text.as_bytes()).map(|_| ())
+            } else if path.ends_with(".mesh.toml") {
                 falx_build::mesh_source::parse_model(path, text.as_bytes()).map(|_| ())
             } else if path.ends_with(".scene.toml") {
                 falx_build::project::SceneToml::parse(path, text.as_bytes()).map(|_| ())
@@ -1267,7 +1298,8 @@ impl ProjectServer {
             // authoring sources on the same revision as the live registry.
             // The uncached graph cooker uses the disk index written by
             // load_state. Roll that index back with the sources on bind errors.
-            let graph_index = (!graph_writes.is_empty()).then_some(".falx/registry.json");
+            let graph_index =
+                (!graph_writes.is_empty() || volume_changed).then_some(".falx/registry.json");
             for path in req
                 .writes
                 .keys()
@@ -1291,6 +1323,20 @@ impl ProjectServer {
                 }
             }
             let mut next = Self::load_state(&self.store, true)?;
+            if volume_changed {
+                self.check_volume_revision(&next.registry, req.volume_map.as_ref())?;
+                for r in next
+                    .registry
+                    .records
+                    .values()
+                    .filter(|r| r.kind.is_volume())
+                {
+                    if req.writes.contains_key(&r.source_file) && !invalidated_uids.contains(&r.uid)
+                    {
+                        invalidated_uids.push(r.uid);
+                    }
+                }
+            }
             for &(uid, path) in &graph_writes {
                 let record = next
                     .registry

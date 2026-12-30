@@ -3,6 +3,7 @@ pub mod editor_changes;
 pub mod map_session;
 mod scene_change;
 mod streaming_commands;
+pub mod volume;
 pub mod world_events;
 
 use crate::asset_ops;
@@ -342,6 +343,8 @@ struct UndoDelta {
 
 pub struct Editor {
     pub project: DirectoryProject,
+    // A dirty source can be demanded again after its last Cell was evicted.
+    volume_assets: BTreeMap<AssetUid, falx_build::volume::VolumeAsset>,
     /// Preview-only comparison state. Never written to a project, package or undo delta.
     pub post_process_bypass: bool,
     undo: VecDeque<UndoDelta>,
@@ -355,6 +358,7 @@ impl Editor {
     pub fn new(project: DirectoryProject) -> Self {
         Self {
             project,
+            volume_assets: BTreeMap::new(),
             post_process_bypass: false,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -395,7 +399,12 @@ impl Editor {
             source,
             width,
             height,
-        })
+        })?;
+        app.worlds
+            .get_mut(&world_id)
+            .ok_or_else(|| Error("missing edit World".into()))?
+            .volume_commands()
+            .set_registry(self.project.registry.volume.clone())
     }
 
     pub fn streaming_snapshot(
@@ -1374,7 +1383,7 @@ impl Editor {
                     .find(|e| e.id == old_id)
                     .cloned()
                     .ok_or_else(|| Error("entity not found".into()))?;
-                cloned.remap(&id_map);
+                cloned.remap_scene_copy(scene.uid, &[], &id_map)?;
                 if old_id == id {
                     let mut name = cloned.require::<Name>()?;
                     name.0.push_str(" (Copy)");

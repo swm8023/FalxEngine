@@ -310,7 +310,7 @@ impl Volumes {
 }
 
 pub(crate) fn begin(world: &mut World, dt: f32) {
-    let editing = world.source_editing();
+    let editing = world.volume_editing();
     let ecs = &mut world.ecs;
     let dt = ecs.resource_scope::<VolumeCommands, _>(|ecs, mut commands| {
         ecs.resource_scope::<WorldClock, _>(|ecs, mut clock| {
