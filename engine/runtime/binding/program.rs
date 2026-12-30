@@ -318,12 +318,13 @@ pub struct Execution {
 }
 
 /// Run one typed batch, then publish changes. A failed group drops its previous
-/// result, while other entities and component types continue. Gameplay modulation
-/// sees the fresh derived copy exactly once for a contributing group.
+/// result, while other entities and component types continue. For each live
+/// binding, modulate the fresh copy once and report whether gameplay contributed,
+/// independently of the sampled environment.
 pub fn execute<C: BindingTarget>(
     world: &mut EcsWorld,
     mut sample: impl FnMut(SampleRequest<'_>) -> Result<Arc<Snapshot>>,
-    mut modulate: impl FnMut(Entity, &mut C) -> Result<()>,
+    mut modulate: impl FnMut(Entity, &mut C) -> Result<bool>,
 ) -> Execution {
     let mut execution = Execution::default();
     let mut changes = Vec::new();
@@ -341,10 +342,10 @@ pub fn execute<C: BindingTarget>(
             for (instruction, route) in bound.program.iter().zip(&bound.routes) {
                 contributed |= (instruction.0)(entity, route, base, &mut out, &mut sample)?;
             }
+            contributed |= modulate(entity, &mut out)?;
             if !contributed {
                 return Ok(None);
             }
-            modulate(entity, &mut out)?;
             out.validate_result()?;
             Ok(Some(out))
         };

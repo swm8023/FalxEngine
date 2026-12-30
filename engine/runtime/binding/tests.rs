@@ -75,7 +75,7 @@ fn execute_frame<C: BindingTarget>(
     ecs: &mut EcsWorld,
     table: &CompiledTable,
     weight: f32,
-    modulate: impl FnMut(Entity, &mut C) -> Result<()>,
+    modulate: impl FnMut(Entity, &mut C) -> Result<bool>,
 ) -> Execution {
     let mut cache = TrackCache::default();
     let weather = WeatherWeights::new("sun", [("sun", 1.)]).unwrap();
@@ -137,7 +137,7 @@ fn street_lamps_share_one_program_never_accumulate_and_save_only_the_base() {
         if entity == a {
             light.0.intensity *= 0.5;
         }
-        Ok(())
+        Ok(entity == a)
     };
     let frame = execute_frame(&mut ecs, &table, 1., switch);
     assert!(frame.errors.is_empty(), "{:?}", frame.errors);
@@ -160,6 +160,11 @@ fn street_lamps_share_one_program_never_accumulate_and_save_only_the_base() {
     ecs.get_mut::<Light>(a).unwrap().0.intensity = 50.;
     assert_eq!(execute_frame(&mut ecs, &table, 1., switch).writes, 1);
     close(intensity(&ecs, a), 15.);
+    let frame = execute_frame(&mut ecs, &table, 0., switch);
+    assert_eq!((frame.writes, frame.removed), (1, 1));
+    close(intensity(&ecs, a), 25.);
+    assert!(ecs.get::<Resolved<Light>>(b).is_none());
+    assert_eq!(ecs.get::<Light>(a), Some(&lamp(50.)));
 }
 
 #[test]
@@ -180,11 +185,11 @@ fn all_operations_use_their_own_weather_baseline_and_only_one_spatial_weight() {
     ] {
         install(&mut cache, &mut ecs, e, &table, &[(e, &declaration(op))]).unwrap();
         for (weight, expected) in [(0.5, middle), (1., full)] {
-            let frame = execute_frame::<Light>(&mut ecs, &table, weight, |_, _| Ok(()));
+            let frame = execute_frame::<Light>(&mut ecs, &table, weight, |_, _| Ok(false));
             assert!(frame.errors.is_empty(), "{:?}", frame.errors);
             close(intensity(&ecs, e), expected);
         }
-        let frame = execute_frame::<Light>(&mut ecs, &table, 0., |_, _| Ok(()));
+        let frame = execute_frame::<Light>(&mut ecs, &table, 0., |_, _| Ok(false));
         assert_eq!((frame.writes, frame.removed), (0, 1));
         assert!(ecs.get::<Resolved<Light>>(e).is_none());
         assert_eq!(ecs.get::<Light>(e), Some(&lamp(100.)));
@@ -193,14 +198,14 @@ fn all_operations_use_their_own_weather_baseline_and_only_one_spatial_weight() {
     lerp.rules[0].weight = 2.;
     install(&mut cache, &mut ecs, e, &table, &[(e, &lerp)]).unwrap();
     assert_eq!(
-        execute_frame::<Light>(&mut ecs, &table, 0.5, |_, _| Ok(())).writes,
+        execute_frame::<Light>(&mut ecs, &table, 0.5, |_, _| Ok(false)).writes,
         1
     );
     close(intensity(&ecs, e), 70.);
     lerp.rules[0].weight = -1.;
     install(&mut cache, &mut ecs, e, &table, &[(e, &lerp)]).unwrap();
     assert_eq!(
-        execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(())).removed,
+        execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(false)).removed,
         1
     );
     lerp.rules[0].weight = f32::NAN;
@@ -270,13 +275,13 @@ fn native_and_dynamic_sources_use_identical_slots_and_authorized_members() {
     for (i, layout) in [&table, &dynamic].into_iter().enumerate() {
         assert!(install(&mut cache, &mut ecs, e, layout, &[(e, &decl)]).unwrap());
         assert_eq!(cache.len(), 1);
-        let stats = execute_frame::<Light>(&mut ecs, layout, 1., |_, _| Ok(()));
+        let stats = execute_frame::<Light>(&mut ecs, layout, 1., |_, _| Ok(false));
         assert_eq!(stats.writes, usize::from(i == 0));
         let out = ecs.get::<Resolved<Light>>(e).unwrap();
         assert_eq!(out.0.0.intensity, 11.);
         assert_eq!(out.0.0.color, profile.color.0);
     }
-    let stale = execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(()));
+    let stale = execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(false));
     assert_eq!(stale.errors.len(), 1);
     assert!(ecs.get::<Resolved<Light>>(e).is_none());
 }
@@ -482,7 +487,7 @@ fn equal_owners_share_a_write_and_ambiguity_recovers_per_field() {
         ecs.get::<Bound<Light>>(e).unwrap().routes()[0].owners.len(),
         2
     );
-    let run = |ecs: &mut EcsWorld| execute_frame::<Light>(ecs, &table, 1., |_, _| Ok(()));
+    let run = |ecs: &mut EcsWorld| execute_frame::<Light>(ecs, &table, 1., |_, _| Ok(false));
     assert_eq!(run(&mut ecs).writes, 1);
     close(intensity(&ecs, e), 60.);
     install(&mut cache, &mut ecs, e, &table, &[(other, &a)]).unwrap();
@@ -575,7 +580,7 @@ fn cross_component_rules_use_independent_bases_and_fixed_axis_rotation() {
     )
     .unwrap();
     assert_eq!(
-        execute_frame::<Environment>(&mut ecs, &table, 0.5, |_, _| Ok(())).writes,
+        execute_frame::<Environment>(&mut ecs, &table, 0.5, |_, _| Ok(false)).writes,
         1
     );
     let output = &ecs.get::<Resolved<Environment>>(e).unwrap().0;
@@ -583,7 +588,7 @@ fn cross_component_rules_use_independent_bases_and_fixed_axis_rotation() {
     close(output.ambient_intensity, 9.);
     assert_eq!(ecs.get::<Environment>(e), Some(&env));
     assert_eq!(
-        execute_frame::<LocalTransform>(&mut ecs, &table, 0.5, |_, _| Ok(())).writes,
+        execute_frame::<LocalTransform>(&mut ecs, &table, 0.5, |_, _| Ok(false)).writes,
         1
     );
     let output = &ecs.get::<Resolved<LocalTransform>>(e).unwrap().0;
@@ -610,14 +615,14 @@ fn invalid_result_revokes_whole_component_and_preserves_other_entities() {
         install(&mut cache, &mut ecs, e, &table, &[(e, &decl)]).unwrap();
     }
     assert_eq!(
-        execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(())).writes,
+        execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(false)).writes,
         2
     );
     let stats = execute_frame::<Light>(&mut ecs, &table, 1., |e, light| {
         if e == a {
             light.0.intensity = -1.;
         }
-        Ok(())
+        Ok(e == a)
     });
     assert_eq!(stats.errors.len(), 1);
     assert_eq!(stats.errors[0].0, a);
@@ -627,7 +632,7 @@ fn invalid_result_revokes_whole_component_and_preserves_other_entities() {
     assert_eq!(ecs.get::<Light>(a), Some(&lamp(100.)));
     close(intensity(&ecs, b), 120.);
     ecs.get_mut::<Light>(a).unwrap().0.inner_cone = 1.2;
-    let stats = execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(()));
+    let stats = execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(false));
     assert_eq!(stats.errors.len(), 1);
     assert_eq!(stats.writes, 0);
 }
@@ -702,7 +707,7 @@ fn sparse_weather_uses_each_control_baseline_before_the_final_operation() {
                 assert_eq!(trace.branches["sun"].value, trace.baseline);
                 Ok(Arc::new(result))
             },
-            |_, _| Ok(()),
+            |_, _| Ok(false),
         );
         assert!(stats.errors.is_empty(), "{:?}", stats.errors);
         close(intensity(&ecs, e), expected);
@@ -745,7 +750,7 @@ fn built_in_group_hints_validate_and_linear_color_multiply_is_component_wise() {
         &[(entity, &decl)],
     )
     .unwrap();
-    let stats = execute_frame::<Light>(&mut ecs, &table, 0.5, |_, _| Ok(()));
+    let stats = execute_frame::<Light>(&mut ecs, &table, 0.5, |_, _| Ok(false));
     assert_eq!(stats.writes, 1);
     assert_eq!(
         ecs.get::<Resolved<Light>>(entity).unwrap().0.0.color,

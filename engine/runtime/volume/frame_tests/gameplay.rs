@@ -41,6 +41,115 @@ fn play(
     .unwrap();
 }
 
+fn two_lamps(factory: crate::gameplay::GameplayFactory) -> Application {
+    let mut app = Application::default();
+    profile(&mut app, 1, 1, vec![scale(0.6)]);
+    let light = |id, power| {
+        let mut r = row(id);
+        r.put(lamp(power));
+        r.put(scale_binding(SoftEntityRef::SelfEntity));
+        r
+    };
+    play(
+        &mut app,
+        vec![source(1, 0., Some(1), None), light(2, 100.), light(3, 200.)],
+        factory,
+    );
+    app
+}
+
+// The first update holds the switch across paused publications. The next
+// running update releases it through the same Gameplay API.
+fn paused_lamps() -> Application {
+    struct Switch(Option<VolumeHandle>);
+    impl GameplayHost for Switch {
+        fn on_update(&mut self, ctx: &mut GameplayContext<'_>, _: f32) -> Result<()> {
+            if let Some(h) = self.0.take() {
+                return ctx.volume_release(h);
+            }
+            let first = ctx.world.source_id_to_entity[&2];
+            let target = VolumeTarget::Entity(ctx.world.entity_handle(first).unwrap());
+            let h = ctx.volume_acquire(target, "switch", 5, 1.)?;
+            ctx.volume_light_scale(h, 0.5)?;
+            self.0 = Some(h);
+            Ok(())
+        }
+    }
+    let mut app = two_lamps(|_| Some(Box::new(Switch(None))));
+    app.simulate(0.).unwrap();
+    assert!(app.play_session().unwrap().is_running());
+    app.play_session_mut().unwrap().set_paused(true);
+    app
+}
+
+#[test]
+fn volume_gameplay_light_switch_survives_environment_release() {
+    let mut app = paused_lamps();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let [source, first, second] = [1, 2, 3].map(|id| w.source_id_to_entity[&id]);
+    let check = |w: &World, expected: [f32; 2]| {
+        for ((e, base), value) in [(first, 100.), (second, 200.)].into_iter().zip(expected) {
+            assert_eq!(w.ecs.get::<Light>(e).unwrap().0.intensity, base);
+            assert!(w.ecs.get::<crate::binding::Bound<Light>>(e).is_some());
+            let actual = resolved(w, e).unwrap_or(base);
+            assert!((actual - value).abs() < 2e-5, "{e:?}: {actual} != {value}");
+        }
+    };
+    check(w, [30., 120.]);
+    w.ecs.get_mut::<Volume>(source).unwrap().weight = 0.;
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    check(w, [50., 200.]);
+    assert_eq!(resolved(w, second), None);
+    assert_eq!(
+        (w.volumes().stats.writes, w.volumes().stats.removals),
+        (1, 1)
+    );
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    check(w, [50., 200.]);
+    assert_eq!(
+        (w.volumes().stats.writes, w.volumes().stats.removals),
+        (0, 0)
+    );
+
+    app.play_session_mut().unwrap().set_paused(false);
+    app.simulate(0.).unwrap();
+    assert!(app.play_session().unwrap().is_running());
+    let w = &app.worlds[&MAIN];
+    check(w, [100., 200.]);
+    assert_eq!([resolved(w, first), resolved(w, second)], [None, None]);
+    assert_eq!(
+        (w.volumes().stats.writes, w.volumes().stats.removals),
+        (0, 1)
+    );
+    app.play_session_mut().unwrap().set_paused(true);
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    check(w, [100., 200.]);
+    assert!(w.volumes().committed.is_empty());
+}
+
+#[test]
+fn volume_gameplay_light_switch_requires_a_live_binding_and_component() {
+    for remove_binding in [true, false] {
+        let mut app = paused_lamps();
+        let w = app.worlds.get_mut(&MAIN).unwrap();
+        let first = w.source_id_to_entity[&2];
+        assert!(resolved(w, first).is_some());
+        if remove_binding {
+            w.ecs.entity_mut(first).remove::<VolumeBinding>();
+        } else {
+            w.ecs.entity_mut(first).remove::<Light>();
+        }
+        app.simulate(0.).unwrap();
+        let w = &app.worlds[&MAIN];
+        assert!(w.ecs.get::<crate::binding::Bound<Light>>(first).is_none());
+        assert_eq!(resolved(w, first), None);
+        assert_eq!(w.volumes().stats.removals, 1);
+    }
+}
+
 #[test]
 fn volume_gameplay_light_modulation_runs_once_then_releases_and_respects_legacy_base_writes() {
     #[derive(Default)]
@@ -73,19 +182,7 @@ fn volume_gameplay_light_modulation_runs_once_then_releases_and_respects_legacy_
             Ok(())
         }
     }
-    let mut app = Application::default();
-    profile(&mut app, 1, 1, vec![scale(0.6)]);
-    let light = |id, power| {
-        let mut r = row(id);
-        r.put(lamp(power));
-        r.put(scale_binding(SoftEntityRef::SelfEntity));
-        r
-    };
-    play(
-        &mut app,
-        vec![source(1, 0., Some(1), None), light(2, 100.), light(3, 200.)],
-        |_| Some(Box::new(Switch::default())),
-    );
+    let mut app = two_lamps(|_| Some(Box::new(Switch::default())));
     for (frame, expected) in [30., 30., 45., 60., 30., 15., 30.].into_iter().enumerate() {
         if frame == 6 {
             let w = app.worlds.get_mut(&MAIN).unwrap();

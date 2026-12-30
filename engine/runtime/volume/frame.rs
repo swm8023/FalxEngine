@@ -429,7 +429,7 @@ impl Volumes {
                 &mut self.stats,
                 &mut self.diagnostics,
                 &mut self.committed,
-                |_, _| Ok(()),
+                |_, _| Ok(false),
             );
             hierarchy::publish_poses(&mut world.ecs, roots);
             let pose_samples = self.pose_cache.track_samples();
@@ -522,10 +522,11 @@ impl Volumes {
             &mut self.diagnostics,
             &mut self.committed,
             |entity, light| {
-                if let Some(factor) = inputs.layers.light_scales.get(&entity) {
-                    light.0.intensity *= factor;
-                }
-                Ok(())
+                let Some(factor) = inputs.layers.light_scales.get(&entity) else {
+                    return Ok(false);
+                };
+                light.0.intensity *= factor;
+                Ok(true)
             },
         );
         run_batch::<Environment>(
@@ -536,7 +537,7 @@ impl Volumes {
             &mut self.stats,
             &mut self.diagnostics,
             &mut self.committed,
-            |_, _| Ok(()),
+            |_, _| Ok(false),
         );
         self.stats.track_samples = self.cache.track_samples() + pose_samples;
         Ok(())
@@ -551,7 +552,7 @@ fn run_batch<C: BindingTarget>(
     stats: &mut VolumeStats,
     errors: &mut Vec<String>,
     committed: &mut Vec<(&'static str, Entity)>,
-    modulate: impl FnMut(Entity, &mut C) -> Result<()>,
+    modulate: impl FnMut(Entity, &mut C) -> Result<bool>,
 ) {
     let instance = world.instance_id;
     let execution = binding::execute::<C>(
