@@ -73,7 +73,7 @@
         "T02"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t03",
       "worktree": ".worktree/volume-system-t03",
       "ownedFiles": [
@@ -91,7 +91,10 @@
       "verify": "cargo test --release --locked -p falx-component-macros && cargo test --release --locked -p falx-runtime --lib binding",
       "sessionId": "01a2c442-139f-7892-8d0c-a7c632739243",
       "lastMessageId": 1,
-      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b"
+      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b",
+      "commit": "2a5a9723dd71e19902e56ab625ee8c48bb6d6d71",
+      "workerCommit": "51cce69b756ace125c4c8d508949107697d174f9",
+      "verification": "Release 复跑宏 3 项、binding 32 项通过，组件与场景等回归 53 项通过。两灯共享一个程序，连续帧为 30、120，静止帧无派生写入。实际挂卸、万灯和渲染由 T06、T09 验证。"
     },
     {
       "id": "T04",

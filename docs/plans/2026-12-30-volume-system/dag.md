@@ -8,7 +8,7 @@
 flowchart TD
   T01["T01: 参数定义、TOD 与天气求值 [done]"]
   T02["T02: 场景形状、Anchor 与实例软引用 [done]"]
-  T03["T03: 原生字段访问器与 Light 绑定 [running]"]
+  T03["T03: 原生字段访问器与 Light 绑定 [done]"]
   T04["T04: Profile 资产、预取和版本切换 [done]"]
   T05["T05: 后处理与世界参数基线 [done]"]
   T06["T06: ECS 帧调度、流送重绑与派生姿态"]
