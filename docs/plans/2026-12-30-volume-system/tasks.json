@@ -456,7 +456,7 @@
         "T12"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t13",
       "worktree": ".worktree/volume-system-t13",
       "ownedFiles": [
@@ -474,7 +474,10 @@
       "verify": "npm run editor:build && node --test engine/tools/volume-system.test.mjs",
       "sessionId": "01a2c5da-aacc-7bf2-a73a-46dfd7c904b2",
       "lastMessageId": 4,
-      "baseCommit": "ad4d8d96b33140905f9d6df4309a40bae0ce39ea"
+      "baseCommit": "ad4d8d96b33140905f9d6df4309a40bae0ce39ea",
+      "commit": "e8af528d8f423f68f7043395a7a6c8581e759ff1",
+      "workerCommit": "b17134c82e2c46e3e5f9472eb8eefcef9de5da34",
+      "verification": "原轮状态 unknown，原会话第 4 条补齐验收回执。双端 WebGPU、DX12 录得五处雾密度 0.006、0.0075、0.009、0.0055、0.002，双视口 0.002 和 0.006。四镜位 72 项一致，最大 RGB MAE 0.1511/255。旧光照格式和 Pose 仅适配测试副本。Windows 和 Web 本地及回环云包实测灯光 60/120 → 30/120 → 60/120，焦距恢复 12。三端 5 个资源哈希一致。21 项中 19 通过，按用户调整跳过两项 Android 实机，仅验证 APK 导出和模拟降级。父会话核对 9 个改动文件及 27 项前端测试。"
     }
   ]
 }
