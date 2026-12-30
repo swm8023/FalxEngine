@@ -1,25 +1,83 @@
 //! Evaluate the compiled DAG in local space. The current pose flows through
 //! consecutive instructions in place. Shared values survive until their last read.
 use super::super::graph::PoseOp;
-use super::{Local, Player, Program, Result, Skeleton, blend, json};
+use super::{
+    Local, Mat4, Player, Program, Result, Skeleton, Vec3, blend, gait::GaitRig,
+    grounding::GroundRig, json,
+};
+use crate::animation::{GroundHit, PoseNodeKind};
 
 #[derive(Default)]
 pub(super) struct Pipeline {
     cache: Vec<Option<usize>>,
     buffers: usize,
     masks: Vec<Option<Vec<f32>>>,
+    gait: Option<GaitRig>,
+    ground: Option<GroundRig>,
+    duration: Option<f32>,
+    pub(super) inertial_machine: bool,
+    pub(super) inertial_slots: Vec<bool>,
 }
 
 impl Pipeline {
+    pub(super) fn temporal(&self) -> bool {
+        self.duration.is_some() || self.ground.is_some()
+    }
+
     pub(super) fn bind(p: &Program, skeleton: &Skeleton) -> Result<Self> {
         let Some(plan) = &p.pose_plan else {
             return Ok(Self::default());
         };
         let mut masks = vec![None; p.source.masks.len()];
         let mut last = vec![0; plan.len()];
+        let source = &p.source.pose_graph.as_ref().unwrap().nodes;
+        let mut binding = Self::default();
         for (i, step) in plan.iter().enumerate() {
             let primary = match step.op {
                 PoseOp::Machine | PoseOp::Rest | PoseOp::Clip { .. } => continue,
+                PoseOp::Gait { input, .. } => {
+                    binding.gait = Some(GaitRig::bind(skeleton, &source[step.node].kind)?);
+                    input
+                }
+                PoseOp::Ground { input } => {
+                    binding.ground = Some(GroundRig::bind(skeleton, &source[step.node].kind)?);
+                    input
+                }
+                PoseOp::Inertial { input } => {
+                    let PoseNodeKind::Inertial { duration, .. } = &source[step.node].kind else {
+                        unreachable!()
+                    };
+                    binding.duration = Some(*duration);
+                    // Starting a shot downstream of an inertial locomotion node
+                    // should not restart the decay of the legs.
+                    let mut upstream = vec![false; i];
+                    upstream[input] = true;
+                    binding.inertial_slots.resize(p.source.slots.len(), false);
+                    for n in (0..i).rev() {
+                        if !upstream[n] {
+                            continue;
+                        }
+                        match plan[n].op {
+                            PoseOp::Slot { slot, input } => {
+                                binding.inertial_slots[slot] = true;
+                                upstream[input] = true;
+                            }
+                            PoseOp::Blend { a, b, .. } => {
+                                upstream[a] = true;
+                                upstream[b] = true;
+                            }
+                            PoseOp::Gait { input, .. }
+                            | PoseOp::Ground { input }
+                            | PoseOp::Ik { input } => upstream[input] = true,
+                            PoseOp::Machine | PoseOp::Clip { .. } => {
+                                binding.inertial_machine = true
+                            }
+                            PoseOp::Rest => {}
+                            PoseOp::Output { .. } | PoseOp::Inertial { .. } => unreachable!(),
+                        }
+                    }
+                    input
+                }
                 PoseOp::Slot { input, .. } | PoseOp::Ik { input } | PoseOp::Output { input } => {
                     input
                 }
@@ -57,6 +115,7 @@ impl Pipeline {
             cache,
             buffers: expires.len(),
             masks,
+            ..binding
         })
     }
 }
@@ -97,7 +156,12 @@ impl Player {
             nodes[i].weight = 1.;
             match step.op {
                 PoseOp::Machine | PoseOp::Rest | PoseOp::Clip { .. } => {}
-                PoseOp::Output { input } | PoseOp::Slot { input, .. } | PoseOp::Ik { input } => {
+                PoseOp::Gait { input, .. }
+                | PoseOp::Ground { input }
+                | PoseOp::Inertial { input }
+                | PoseOp::Output { input }
+                | PoseOp::Slot { input, .. }
+                | PoseOp::Ik { input } => {
                     nodes[input].active = true;
                 }
                 PoseOp::Blend {
@@ -126,10 +190,21 @@ impl Player {
         }
     }
 
-    pub(super) fn solve_pipeline(&mut self) -> Result<()> {
+    pub(in crate::animation) fn has_ground_node(&self) -> bool {
+        self.bindings.pipeline.ground.is_some()
+    }
+
+    pub(super) fn solve_pipeline(
+        &mut self,
+        model: Mat4,
+        ground: &dyn Fn(Vec3) -> Option<GroundHit>,
+    ) -> Result<()> {
         self.pipeline.solved = false;
         self.tracks_sampled = 0;
         self.mark_active();
+        let mut gait = None;
+        let mut grounded = false;
+        let mut smoothed = false;
         for i in 0..self.pipeline.nodes.len() {
             let Node { active, weight } = self.pipeline.nodes[i];
             if !active {
@@ -179,6 +254,52 @@ impl Player {
                         }
                     }
                 }
+                PoseOp::Inertial { input } => {
+                    self.restore_input(i, input);
+                    let duration = self.bindings.pipeline.duration.unwrap();
+                    self.pipeline.nodes[i].weight = self.smooth_transition(duration);
+                    smoothed = true;
+                }
+                PoseOp::Gait {
+                    input,
+                    stride_parameter,
+                    yaw_parameter,
+                } => {
+                    self.restore_input(i, input);
+                    let b = &self.bindings;
+                    let rig = b.pipeline.gait.as_ref().unwrap();
+                    let stride = stride_parameter
+                        .map_or(rig.stride, |p| self.machine.pose_float(p))
+                        .clamp(0.25, 2.);
+                    let yaw = yaw_parameter
+                        .map_or(rig.yaw, |p| self.machine.pose_float(p))
+                        .clamp(-std::f32::consts::PI, std::f32::consts::PI);
+                    rig.apply(
+                        &b.skeleton,
+                        &mut self.local,
+                        &mut self.global,
+                        &mut self.foot_targets,
+                        (stride, yaw),
+                    )?;
+                    gait = Some((stride, yaw));
+                }
+                PoseOp::Ground { input } => {
+                    self.restore_input(i, input);
+                    let b = &self.bindings;
+                    let rig = b.pipeline.ground.as_ref().unwrap();
+                    b.skeleton.fk(&self.local, &mut self.global)?;
+                    let dt = self.history.elapsed;
+                    self.history.current().ground.solve(
+                        rig,
+                        &b.skeleton,
+                        &mut self.local,
+                        &mut self.global,
+                        model,
+                        ground,
+                        dt,
+                    )?;
+                    grounded = true;
+                }
                 PoseOp::Ik { input } => {
                     self.restore_input(i, input);
                     self.solve_ik()?;
@@ -190,6 +311,10 @@ impl Player {
             }
         }
         self.bindings.skeleton.fk(&self.local, &mut self.global)?;
+        if self.requires_history() || self.bindings.pipeline.gait.is_some() {
+            self.record_quality(grounded, smoothed, gait);
+        }
+        self.history.elapsed = 0.;
         self.pipeline.solved = true;
         Ok(())
     }

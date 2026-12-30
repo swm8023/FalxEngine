@@ -6,15 +6,17 @@ mod events;
 mod playback;
 #[cfg(test)]
 mod tests;
+mod warp;
 
 use super::graph::Program;
-use super::schema::{Action, Clip, Edge, Event, GraphSource, Sample};
+use super::schema::{Action, Clip, Edge, Event, GraphSource, Motion, Sample};
 use crate::foundation::{Error, Result, ensure};
 pub use compile::{ActionPlan, compile_actions};
 use events::{Signals, Sweep};
 use playback::{Playing, SlotState};
 use serde_json::json;
 use smallvec::SmallVec;
+use warp::{WarpState, Window};
 
 /// Source seconds relative to clip.start, unwrapped across loops. An entry may
 /// include the origin. All subsequent steps exclude their origin.
@@ -55,6 +57,7 @@ pub struct Timeline {
     // Event-time sampling clones the timeline. Keep ordinary strides and
     // two-part handoffs inline while allowing any number of segments.
     motion: SmallVec<[Travel; 2]>,
+    warps: WarpState,
 }
 
 impl Timeline {
@@ -65,6 +68,7 @@ impl Timeline {
             base: None,
             signals: Signals::default(),
             motion: SmallVec::new(),
+            warps: WarpState::default(),
         }
     }
 
@@ -72,12 +76,32 @@ impl Timeline {
     /// admits lower priorities and lifts explicit blocks on other slots.
     /// Without windows, equal-priority peers may restart their own slot.
     pub fn play(&mut self, program: &Program, name: &str) -> Result<u64> {
+        self.play_with_target(program, name, None)
+    }
+
+    pub(super) fn play_with_target(
+        &mut self,
+        program: &Program,
+        name: &str,
+        target: Option<(Motion, f32, f32)>,
+    ) -> Result<u64> {
         let &index = program
             .actions
             .names
             .get(name)
             .ok_or_else(|| Error(format!("unknown action '{name}'")))?;
         let next = &program.actions.bindings[index];
+        // An invalid targeting request must not consume a token, interrupt a
+        // slot, or queue exits from its active windows.
+        let window = target
+            .map(|(goal, start, end)| {
+                ensure(
+                    next.segments.is_empty(),
+                    "warping requires a single-clip action",
+                )?;
+                Window::new(&program.source.clips[next.clip], goal, start, end)
+            })
+            .transpose()?;
         let priority = program.source.actions[index].priority;
         let conflicts = |old: Playing| {
             let binding = &program.actions.bindings[old.action];
@@ -111,11 +135,17 @@ impl Timeline {
             .checked_add(1)
             .ok_or_else(|| Error("animation token space exhausted".into()))?;
         for slot in &mut self.slots {
-            if slot.playing.is_some_and(conflicts) {
+            if let Some(old) = slot.playing
+                && conflicts(old)
+            {
+                self.warps.release(old.token);
                 slot.interrupt(program, &mut self.signals);
             }
         }
         self.slots[next.slot].playing = Some(Playing::new(program, index, token));
+        if let Some(window) = window {
+            self.warps.start(token, window);
+        }
         self.last_token = token;
         Ok(token)
     }
@@ -130,6 +160,7 @@ impl Timeline {
         else {
             return false;
         };
+        self.warps.release(token);
         slot.interrupt(program, &mut self.signals);
         true
     }
@@ -143,12 +174,27 @@ impl Timeline {
             .filter_map(|s| s.playing.as_mut())
             .find(|p| p.token == token)
             .ok_or_else(|| Error(format!("inactive animation token {token}")))?;
-        playing.jump(program, section, &mut self.signals)
+        playing.jump(program, section, &mut self.signals)?;
+        playing.jumps = playing.jumps.wrapping_add(1);
+        self.warps.release(token);
+        Ok(())
+    }
+
+    /// A restart, segment boundary or explicit seek only affects the visual
+    /// transitions that consume this slot. Natural looping stays continuous.
+    pub(super) fn pose_identity(&self, slot: usize) -> Option<(u64, usize, u32)> {
+        self.slots[slot]
+            .playing
+            .map(|p| (p.token, p.segment, p.jumps))
     }
 
     /// All winning motion intervals in playback order for the last step.
     pub fn motion_spans(&self) -> &[Travel] {
         &self.motion
+    }
+
+    pub(super) fn warped_span(&self, program: &Program) -> Option<(usize, Motion)> {
+        self.warps.delta(program, &self.motion)
     }
 
     /// Append to the machine's samples and to this step's events. A paused
@@ -178,6 +224,7 @@ impl Timeline {
         }
         self.signals.markers.clear();
         self.motion.clear();
+        self.warps.begin_step();
         if dt > 0. {
             let leader = base.map(|b| b.clip);
             let changed = self.base != leader;
@@ -285,6 +332,7 @@ impl Timeline {
                 } else {
                     self.motion.push(travel);
                 }
+                self.warps.record(token, travel, self.motion.len() - 1);
                 owner = Some(token);
             } else {
                 owner = None;

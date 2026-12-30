@@ -33,7 +33,7 @@ pub(super) fn validate_value(parameter: &Parameter, value: Value) -> Result<()> 
     Ok(())
 }
 
-fn valid_bone(path: &str) -> bool {
+pub(super) fn valid_bone(path: &str) -> bool {
     path.split('/')
         .all(|component| !component.trim().is_empty())
 }

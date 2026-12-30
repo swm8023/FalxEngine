@@ -1,7 +1,8 @@
 //! Compile an explicit pose graph to a single postorder evaluation pass.
-use super::compile::{Names, names, resolve};
+use super::compile::{Names, names, resolve, valid_bone};
 use super::*;
 use std::collections::BTreeSet;
+use std::f32::consts::PI;
 
 const MAX_NODES: usize = 128;
 
@@ -34,8 +35,7 @@ pub(super) fn compile(
     ensure(nodes.len() <= MAX_NODES, "pose graph exceeds 128 nodes")?;
     let ids = names("pose node", nodes.iter().map(|n| &n.id))?;
     let mut output = None;
-    let mut has_machine = false;
-    let mut has_ik = false;
+    let mut singletons = BTreeSet::new();
     let mut used_slots = BTreeSet::new();
     for (index, node) in nodes.iter().enumerate() {
         if !node.position.iter().all(|v| v.is_finite()) {
@@ -44,29 +44,38 @@ pub(super) fn compile(
                 node.id
             )));
         }
-        match &node.kind {
-            PoseNodeKind::Machine => {
-                ensure(!has_machine, "pose graph has multiple machine nodes")?;
-                has_machine = true;
-            }
+        let kind = match &node.kind {
+            PoseNodeKind::Machine => "machine",
             PoseNodeKind::Output { .. } => {
-                ensure(output.is_none(), "pose graph has multiple output nodes")?;
                 output = Some(index);
+                "output"
             }
-            PoseNodeKind::Ik { .. } => {
-                ensure(!has_ik, "pose graph has multiple IK nodes")?;
-                has_ik = true;
+            PoseNodeKind::Ik { .. } => "IK",
+            PoseNodeKind::Inertial { .. } => "inertial",
+            PoseNodeKind::Gait { .. } => "gait",
+            PoseNodeKind::Ground { .. } => "ground",
+            PoseNodeKind::Slot { slot, .. } => {
+                if !used_slots.insert(slot) {
+                    return Err(Error(format!(
+                        "pose node '{}': duplicate slot '{slot}'",
+                        node.id
+                    )));
+                }
+                continue;
             }
-            PoseNodeKind::Slot { slot, .. } if !used_slots.insert(slot) => {
-                return Err(Error(format!(
-                    "pose node '{}': duplicate slot '{slot}'",
-                    node.id
-                )));
-            }
-            _ => {}
+            PoseNodeKind::Rest | PoseNodeKind::Clip { .. } | PoseNodeKind::Blend { .. } => continue,
+        };
+        if !singletons.insert(kind) {
+            return Err(Error(format!(
+                "pose graph has multiple {kind} nodes at '{}'",
+                node.id
+            )));
         }
     }
-    ensure(has_machine, "pose graph requires a machine node")?;
+    ensure(
+        singletons.contains("machine"),
+        "pose graph requires a machine node",
+    )?;
     let output = output.ok_or_else(|| Error("pose graph requires an output node".into()))?;
     let inputs = Inputs {
         nodes,
@@ -89,6 +98,33 @@ pub(super) fn compile(
     Ok(Some(plan))
 }
 
+// Validate authoring paths within one stage. A gait and a ground stage can
+// share the same skeleton. Joint identity and ancestry require rig binding.
+fn validate_legs(pelvis: &str, spine: Option<&str>, legs: &[LegChain]) -> Result<()> {
+    ensure(
+        (1..=2).contains(&legs.len()),
+        "expected one or two leg chains",
+    )?;
+    let mut used = BTreeSet::new();
+    let bones = legs
+        .iter()
+        .flat_map(|leg| [leg.thigh.as_str(), leg.shin.as_str(), leg.ankle.as_str()]);
+    for bone in std::iter::once(pelvis).chain(spine).chain(bones) {
+        if !valid_bone(bone) || !used.insert(bone) {
+            return Err(Error(format!("invalid or duplicate bone '{bone}'")));
+        }
+    }
+    for leg in legs {
+        if !leg.pole.iter().all(|v| v.is_finite()) {
+            return Err(Error(format!("leg '{}': non-finite pole", leg.thigh)));
+        }
+        if !leg.sole_height.is_finite() || leg.sole_height < 0. {
+            return Err(Error(format!("leg '{}': invalid sole_height", leg.thigh)));
+        }
+    }
+    Ok(())
+}
+
 impl Inputs<'_> {
     // Depth is bounded by MAX_NODES. Visit blend inputs in authored port order
     // so source array order and canvas coordinates never affect evaluation.
@@ -108,6 +144,18 @@ impl Inputs<'_> {
         let error = |message: &str| Error(format!("pose node '{}': {message}", def.id));
         let lookup =
             |map: &Names, kind: &str, name: &str| resolve(map, kind, name).map_err(|e| error(&e.0));
+        let float_parameter = |role: &str, parameter: &Option<String>| {
+            parameter
+                .as_ref()
+                .map(|name| {
+                    let i = lookup(self.parameters, "parameter", name)?;
+                    if !matches!(self.definitions[i].default, Value::Float(_)) {
+                        return Err(error(&format!("{role} parameter '{name}' must be a float")));
+                    }
+                    Ok(i)
+                })
+                .transpose()
+        };
         let mut dependency = |port: &str, id: &str| {
             let source = lookup(&self.ids, port, id)?;
             self.emit(source, visits, plan)
@@ -133,18 +181,7 @@ impl Inputs<'_> {
                 if !(0.0..=1.0).contains(alpha) {
                     return Err(error("blend alpha must be finite and within 0..1"));
                 }
-                let parameter = parameter
-                    .as_ref()
-                    .map(|name| {
-                        let i = lookup(self.parameters, "parameter", name)?;
-                        if !matches!(self.definitions[i].default, Value::Float(_)) {
-                            return Err(error(&format!(
-                                "blend parameter '{name}' must be a float"
-                            )));
-                        }
-                        Ok(i)
-                    })
-                    .transpose()?;
+                let parameter = float_parameter("blend", parameter)?;
                 let mask = mask
                     .as_ref()
                     .map(|name| lookup(&self.masks, "mask", name))
@@ -161,6 +198,63 @@ impl Inputs<'_> {
             PoseNodeKind::Ik { input } => PoseOp::Ik {
                 input: dependency("input", input)?,
             },
+            PoseNodeKind::Inertial { input, duration } => {
+                if !(0.01..=1.0).contains(duration) {
+                    return Err(error("inertial duration must be within 0.01..1 seconds"));
+                }
+                PoseOp::Inertial {
+                    input: dependency("input", input)?,
+                }
+            }
+            PoseNodeKind::Gait {
+                input,
+                pelvis,
+                spine,
+                legs,
+                stride,
+                yaw,
+                stride_parameter,
+                yaw_parameter,
+            } => {
+                if !(0.25..=2.0).contains(stride) {
+                    return Err(error("gait stride must be within 0.25..2"));
+                }
+                if !(-PI..=PI).contains(yaw) {
+                    return Err(error("gait yaw must be within -pi..pi radians"));
+                }
+                validate_legs(pelvis, Some(spine), legs).map_err(|e| error(&e.0))?;
+                PoseOp::Gait {
+                    input: dependency("input", input)?,
+                    stride_parameter: float_parameter("stride", stride_parameter)?,
+                    yaw_parameter: float_parameter("yaw", yaw_parameter)?,
+                }
+            }
+            PoseNodeKind::Ground {
+                input,
+                pelvis,
+                legs,
+                plant,
+                release,
+                max_distance,
+                max_pelvis,
+            } => {
+                if !(max_distance.is_finite()
+                    && *plant >= 0.
+                    && plant < release
+                    && release <= max_distance)
+                {
+                    return Err(error(
+                        "ground requires 0 <= plant < release <= max_distance",
+                    ));
+                }
+                if !(0.0..=*max_distance).contains(max_pelvis) {
+                    return Err(error("max_pelvis must be within 0..max_distance"));
+                }
+                validate_legs(pelvis, None, legs).map_err(|e| error(&e.0))?;
+                PoseOp::Ground {
+                    input: dependency("input", input)?,
+                }
+            }
             PoseNodeKind::Output { input } => PoseOp::Output {
                 input: dependency("input", input)?,
             },

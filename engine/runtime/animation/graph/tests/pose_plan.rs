@@ -1,5 +1,7 @@
 use super::*;
 
+mod motion;
+
 fn with_nodes(nodes: serde_json::Value) -> GraphSource {
     let mut s = locomotion();
     s.pose_graph = Some(serde_json::from_value(json!({ "nodes": nodes })).unwrap());
@@ -92,6 +94,20 @@ fn output_walk_orders_inputs_once_and_preserves_both_index_spaces() {
         assert_eq!(a.op, b.op);
         assert_eq!(a.node + b.node, plan.len() - 1);
     }
+}
+
+#[test]
+fn original_pose_instructions_keep_the_v3_json_encoding() {
+    let p = Program::compile(with_nodes(nodes())).unwrap();
+    let expected = concat!(
+        r#"[{"node":4,"op":"Machine"},{"node":6,"op":{"Slot":{"input":0,"slot":0}}},"#,
+        r#"{"node":2,"op":"Rest"},{"node":3,"op":{"Clip":{"clip":2}}},"#,
+        r#"{"node":8,"op":{"Blend":{"a":2,"b":3,"alpha":0.5,"parameter":null,"mask":null,"additive":false}}},"#,
+        r#"{"node":5,"op":{"Blend":{"a":1,"b":4,"alpha":0.5,"parameter":null,"mask":null,"additive":true}}},"#,
+        r#"{"node":1,"op":{"Blend":{"a":1,"b":5,"alpha":0.25,"parameter":1,"mask":0,"additive":false}}},"#,
+        r#"{"node":7,"op":{"Ik":{"input":6}}},{"node":0,"op":{"Output":{"input":7}}}]"#
+    );
+    assert_eq!(serde_json::to_string(&p.pose_plan).unwrap(), expected);
 }
 
 #[test]

@@ -13,7 +13,7 @@ pub use character::*;
 pub use controller::*;
 pub use graph::{Machine, Program};
 pub use motion::motion_delta;
-pub use player::Player;
+pub use player::{MotionQuality, Player};
 pub use pose::{Aim, IkTargets, Limb, Skeleton, blend};
 pub use schema::*;
 pub use timeline::{Timeline, Travel};

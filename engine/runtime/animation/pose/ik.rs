@@ -90,7 +90,7 @@ impl Skeleton {
         self.descends(limb.mid, limb.root) && self.descends(limb.tip, limb.mid)
     }
 
-    fn descends(&self, child: usize, ancestor: usize) -> bool {
+    pub(in crate::animation) fn descends(&self, child: usize, ancestor: usize) -> bool {
         child != ancestor
             && child < self.order.len()
             && ancestor < self.order.len()

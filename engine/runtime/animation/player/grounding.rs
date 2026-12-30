@@ -1,0 +1,345 @@
+//! Foot contacts live in the character root's parent space. The animated pose,
+//! contact thresholds, sole offsets and leg reach all use model units.
+use crate::{
+    animation::{GroundHit, IkTargets, Limb, PoseNodeKind, Skeleton},
+    foundation::{Error, Result, ensure},
+    rig::Local,
+};
+use glam::{Mat3, Mat4, Vec3, Vec4};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy)]
+struct Leg {
+    limb: Limb,
+    sole: f32,
+}
+
+pub(crate) struct GroundRig {
+    pelvis: usize,
+    legs: Vec<Leg>,
+    plant: f32,
+    release: f32,
+    max_distance: f32,
+    max_pelvis: f32,
+}
+
+impl GroundRig {
+    pub(crate) fn bind(skel: &Skeleton, node: &PoseNodeKind) -> Result<Self> {
+        let PoseNodeKind::Ground {
+            input,
+            pelvis,
+            legs,
+            plant,
+            release,
+            max_distance,
+            max_pelvis,
+        } = node
+        else {
+            return Err(Error("expected a ground node".into()));
+        };
+        ensure(
+            !input.trim().is_empty() && (1..=2).contains(&legs.len()),
+            "ground requires an input and one or two legs",
+        )?;
+        ensure(
+            max_distance.is_finite()
+                && *plant >= 0.
+                && plant < release
+                && release <= max_distance
+                && (0.0..=*max_distance).contains(max_pelvis),
+            "invalid ground thresholds or pelvis limit",
+        )?;
+        let pelvis = skel.resolve(pelvis)?;
+        let mut bound: Vec<Leg> = Vec::with_capacity(legs.len());
+        for leg in legs {
+            let limb = Limb {
+                root: skel.resolve(&leg.thigh)?,
+                mid: skel.resolve(&leg.shin)?,
+                tip: skel.resolve(&leg.ankle)?,
+                pole: leg.pole.into(),
+                target: Vec3::ZERO,
+                normal: None,
+                weight: 1.,
+            };
+            ensure(
+                limb.pole.is_finite() && leg.sole_height.is_finite() && leg.sole_height >= 0.,
+                "invalid ground knee pole or sole height",
+            )?;
+            // Compare resolved subtrees, so a short name and a path cannot claim the same leg.
+            let independent = bound.iter().all(|other| {
+                let root = other.limb.root;
+                root != limb.root
+                    && !skel.descends(root, limb.root)
+                    && !skel.descends(limb.root, root)
+            });
+            if !independent || !skel.descends(limb.root, pelvis) || !skel.valid_limb_chain(&limb) {
+                return Err(Error(format!(
+                    "ground requires independent leg chains under the pelvis: {} -> {} -> {}",
+                    leg.thigh, leg.shin, leg.ankle
+                )));
+            }
+            bound.push(Leg {
+                limb,
+                sole: leg.sole_height,
+            });
+        }
+        Ok(Self {
+            pelvis,
+            legs: bound,
+            plant: *plant,
+            release: *release,
+            max_distance: *max_distance,
+            max_pelvis: *max_pelvis,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Support {
+    anchor: Vec3,
+    solved: Vec3,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Frame {
+    origin: Option<Vec3>,
+    feet: [Option<Support>; 2],
+}
+
+// Preallocate both slots even when cloning an instance with no current contacts.
+struct FootTargets(IkTargets);
+
+impl Default for FootTargets {
+    fn default() -> Self {
+        Self(IkTargets {
+            aim: Vec::new(),
+            limbs: Vec::with_capacity(2),
+        })
+    }
+}
+
+impl Clone for FootTargets {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Grounding {
+    pub(crate) slip: f32,
+    pub(crate) pelvis: f32,
+    pub(crate) locked: usize,
+    before: Frame,
+    current: Frame,
+    targets: FootTargets,
+}
+
+struct Terrain<'a> {
+    model: Mat4,
+    inverse: Mat4,
+    query: &'a dyn Fn(Vec3) -> Option<GroundHit>,
+    rig: &'a GroundRig,
+}
+
+impl Terrain<'_> {
+    fn contact(&self, leg: Leg, ankle: Vec3, last: Option<Support>) -> Option<(Vec3, Limb)> {
+        // Only the uncorrected animation decides when a leg swings. A stair
+        // or last frame's hip offset must not turn a planted foot into a swing.
+        let height = ankle.y - leg.sole;
+        let raised = if last.is_some() {
+            height >= self.rig.release
+        } else {
+            height > self.rig.plant
+        };
+        if !ankle.is_finite() || raised {
+            return None;
+        }
+        let probe = self.model.transform_point3(ankle);
+        if !probe.is_finite() {
+            return None;
+        }
+        let origin = last.map_or(probe, |foot| foot.anchor.with_y(probe.y));
+        let hit = (self.query)(origin)?;
+        let normal = hit.normal.try_normalize()?;
+        // Reject walls, ceilings and slopes steeper than 60 degrees.
+        if !hit.position.is_finite() || normal.y < 0.5 {
+            return None;
+        }
+        let normal = (Mat3::from_mat4(self.model).transpose() * normal).try_normalize()?;
+        // Re-query at the anchored XZ, allowing the supporting surface to change height.
+        let anchor = last.map_or(hit.position, |foot| foot.anchor.with_y(hit.position.y));
+        let ankle_at = |point| {
+            let target = self.inverse.transform_point3(point) + normal * leg.sole;
+            (target.distance(ankle) <= self.rig.max_distance).then_some(target)
+        };
+        let target = ankle_at(anchor)?;
+        if anchor != hit.position {
+            // A nearest-surface query may return a remote point beyond a ledge.
+            ankle_at(hit.position)?;
+        }
+        Some((
+            anchor,
+            Limb {
+                target,
+                normal: Some(normal),
+                ..leg.limb
+            },
+        ))
+    }
+}
+
+/// Intersect the vertical hip travel allowed by both two-bone reach spheres.
+/// Prefer the average foot correction, subject to the more extended leg.
+struct PelvisRange {
+    low: f32,
+    high: f32,
+    preferred: f32,
+}
+
+impl PelvisRange {
+    fn include(&mut self, limb: &Limb, global: &[Mat4]) -> bool {
+        let hip = global[limb.root].w_axis.truncate();
+        let knee = global[limb.mid].w_axis.truncate();
+        let ankle = global[limb.tip].w_axis.truncate();
+        let a = hip.distance(knee);
+        let b = knee.distance(ankle);
+        let offset = limb.target - hip;
+        let horizontal = offset.with_y(0.).length();
+        let reach = a + b;
+        if !reach.is_finite() || a <= f32::EPSILON || b <= f32::EPSILON || horizontal > reach {
+            return false;
+        }
+        let vertical = |radius: f32| ((radius - horizontal) * (radius + horizontal)).sqrt();
+        let span = vertical(reach);
+        let folded = (a - b).abs();
+        let low = if horizontal < folded {
+            offset.y + vertical(folded)
+        } else {
+            offset.y - span
+        };
+        self.low = self.low.max(low);
+        self.high = self.high.min(offset.y + span);
+        self.preferred += limb.target.y - ankle.y;
+        true
+    }
+
+    fn correction(&self, count: usize, limit: f32) -> f32 {
+        // With incompatible bounds (e.g. a tall step), prioritize avoiding
+        // overextension. The IK solver clamps the remaining unreachable distance.
+        (self.preferred / count as f32)
+            .max(self.low)
+            .min(self.high)
+            .clamp(-limit, limit)
+    }
+}
+
+impl Grounding {
+    /// A bypassed branch drops all contact history while retaining its scratch buffer.
+    pub(super) fn reset(&mut self) {
+        self.before = Frame::default();
+        self.current = Frame::default();
+        self.targets.0.limbs.clear();
+        self.slip = 0.;
+        self.pelvis = 0.;
+        self.locked = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve(
+        &mut self,
+        rig: &GroundRig,
+        skel: &Skeleton,
+        local: &mut [Local],
+        global: &mut [Mat4],
+        model: Mat4,
+        ground: &dyn Fn(Vec3) -> Option<GroundHit>,
+        dt: f32,
+    ) -> Result<()> {
+        ensure(dt.is_finite() && dt >= 0., "invalid grounding step")?;
+        ensure(
+            local.len() == skel.rest.len() && global.len() == local.len(),
+            "ground pose buffer size mismatch",
+        )?;
+        // Re-evaluating a tick starts from the same previous frame. In particular,
+        // a miss or teleport cannot replant on a second solve of the same pose.
+        let previous = if dt > 0. { self.current } else { self.before };
+        let mut next = Frame::default();
+        let mut pelvis = 0.;
+        let targets = &mut self.targets.0;
+        targets.limbs.clear();
+        let mut range = PelvisRange {
+            low: -rig.max_pelvis,
+            high: rig.max_pelvis,
+            preferred: 0.,
+        };
+        let origin = model.w_axis.truncate();
+        let parent = skel.rig.nodes[rig.pelvis]
+            .parent
+            .map_or(Mat3::IDENTITY, |p| Mat3::from_mat4(global[p]));
+        if model.is_finite()
+            && model.row(3).abs_diff_eq(Vec4::W, 1e-6)
+            && let Some(inverse) = model.try_inverse()
+            && let Some(to_local) = parent.try_inverse()
+        {
+            next.origin = Some(origin);
+            let teleported = previous
+                .origin
+                .is_some_and(|p| inverse.transform_vector3(p - origin).length() > rig.max_distance);
+            if !teleported {
+                let terrain = Terrain {
+                    model,
+                    inverse,
+                    query: ground,
+                    rig,
+                };
+                for (i, &leg) in rig.legs.iter().enumerate() {
+                    let ankle = global[leg.limb.tip].w_axis.truncate();
+                    if let Some((anchor, limb)) = terrain.contact(leg, ankle, previous.feet[i])
+                        && range.include(&limb, global)
+                    {
+                        next.feet[i] = Some(Support {
+                            anchor,
+                            solved: anchor,
+                        });
+                        targets.limbs.push(limb);
+                    }
+                }
+            }
+            if !targets.limbs.is_empty() {
+                pelvis = range.correction(targets.limbs.len(), rig.max_pelvis);
+                if pelvis != 0. {
+                    let delta = to_local * (Vec3::Y * pelvis);
+                    ensure(delta.is_finite(), "invalid pelvis correction")?;
+                    local[rig.pelvis].translation += delta;
+                    skel.fk(local, global)?;
+                }
+                skel.solve_ik(local, global, targets)?;
+            }
+        }
+
+        let mut slip = 0_f32;
+        for (i, leg) in rig.legs.iter().enumerate() {
+            let Some(foot) = &mut next.feet[i] else {
+                continue;
+            };
+            // Measure the resulting sole, not the requested contact. Pelvis
+            // limits and a fully extended knee can leave a real residual.
+            let ankle = global[leg.limb.tip];
+            let up = ankle.y_axis.truncate().normalize_or(Vec3::Y);
+            foot.solved = model.transform_point3(ankle.w_axis.truncate() - up * leg.sole);
+            ensure(foot.solved.is_finite(), "non-finite ground contact")?;
+            if let Some(last) = previous.feet[i] {
+                slip = slip.max((foot.solved - last.solved).with_y(0.).length());
+            }
+        }
+        ensure(slip.is_finite(), "non-finite ground slip")?;
+        self.before = previous;
+        self.current = next;
+        self.slip = slip;
+        self.locked = targets.limbs.len();
+        self.pelvis = pelvis;
+        Ok(())
+    }
+}

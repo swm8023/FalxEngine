@@ -63,6 +63,17 @@ pub struct PoseNode {
     pub kind: PoseNodeKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegChain {
+    pub thigh: String,
+    pub shin: String,
+    pub ankle: String,
+    /// Knee hint in model space.
+    pub pole: [f32; 3],
+    pub sole_height: f32,
+}
+
 fn half() -> f32 {
     0.5
 }
@@ -95,6 +106,31 @@ pub enum PoseNodeKind {
     },
     Ik {
         input: String,
+    },
+    Inertial {
+        input: String,
+        duration: f32,
+    },
+    Gait {
+        input: String,
+        pelvis: String,
+        spine: String,
+        legs: Vec<LegChain>,
+        stride: f32,
+        yaw: f32,
+        #[serde(default)]
+        stride_parameter: Option<String>,
+        #[serde(default)]
+        yaw_parameter: Option<String>,
+    },
+    Ground {
+        input: String,
+        pelvis: String,
+        legs: Vec<LegChain>,
+        plant: f32,
+        release: f32,
+        max_distance: f32,
+        max_pelvis: f32,
     },
     Output {
         input: String,

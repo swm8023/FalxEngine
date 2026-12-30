@@ -80,7 +80,8 @@ fn ordered_explicit_pipeline_matches_legacy_and_event_substeps() {
     probe.play("fire").unwrap();
     let origin = probe.event_origin().unwrap();
     probe.advance(0.2).unwrap();
-    let (event, motion) = probe.sample_event(&origin, 0.03).unwrap();
+    let (mut event, motion) = probe.event_probe(&origin, 0.03).unwrap();
+    event.solve().unwrap();
     assert!((event.socket("muzzle").unwrap().w_axis.x - 1.075).abs() < 0.0001);
     assert!((motion.translation[0] - 0.03).abs() < 0.0001);
     assert_eq!(probe.events.len(), 2);

@@ -209,8 +209,11 @@ impl RuntimeAnimator {
         physics: &CharacterPhysics,
         feet: Option<&FootPlacement>,
     ) -> Result<()> {
-        self.player.solve()?;
-        if let Some(feet) = feet {
+        self.player
+            .solve_on(model, &|p| physics.0.ground(entity, p))?;
+        if let Some(feet) = feet
+            && !self.player.has_ground_node()
+        {
             self.player
                 .place_feet(entity, model, physics.0.as_ref(), feet)?;
         }
@@ -429,6 +432,8 @@ pub(crate) fn step_characters(
                     .is_some()
             });
             let hidden = visible.is_some_and(|v| !v.0);
+            // Drop the shared pre-step history on ordinary frames, before solving.
+            let origin = origin.filter(|_| needs_socket);
             let stride = cfg
                 .stride
                 .max(if hidden { budget.hidden_stride } else { 1 })
@@ -455,50 +460,54 @@ pub(crate) fn step_characters(
             let mut sampled = None;
             for ev in &actor.player.events {
                 let notify = &actor.player.program().source.clips[ev.clip].events[ev.notify];
-                let socket = if let (Some(name), Some(origin)) = (&notify.socket, &origin) {
-                    let time = ev.offset.clamp(0., AnimationClock::STEP);
-                    // Several notifies can share one timestamp and one solve. A
-                    // probe never changes live clocks, actions or pending events.
-                    if sampled.as_ref().is_none_or(|(at, _, _)| *at != time) {
-                        let result = actor.player.sample_event(origin, time).and_then(
-                            |(mut pose, delta)| {
-                                let at = match (before, root.as_ref()) {
-                                    (Some(start), Some(end))
-                                        if cfg.root_motion && actor.error.is_none() =>
+                let socket =
+                    if let (Some(name), Some(origin)) = (&notify.socket, &origin) {
+                        let time = ev.offset.clamp(0., AnimationClock::STEP);
+                        // Several notifies can share one timestamp and one solve. A
+                        // probe never changes live clocks, actions or pending events.
+                        if sampled.as_ref().is_none_or(|(at, _, _)| *at != time) {
+                            let result = actor.player.event_probe(origin, time).and_then(
+                                |(mut pose, delta)| {
+                                    let at = match (before, root.as_ref()) {
+                                        (Some(start), Some(end))
+                                            if cfg.root_motion && actor.error.is_none() =>
+                                        {
+                                            physics.0.root_at(
+                                                entity,
+                                                start,
+                                                end.0,
+                                                delta,
+                                                time / AnimationClock::STEP,
+                                            )
+                                        }
+                                        _ => model,
+                                    };
+                                    pose.solve_on(at, &|p| physics.0.ground(entity, p))?;
+                                    if let Some(feet) = feet
+                                        && !pose.has_ground_node()
                                     {
-                                        physics.0.root_at(
-                                            entity,
-                                            start,
-                                            end.0,
-                                            delta,
-                                            time / AnimationClock::STEP,
-                                        )
+                                        pose.place_feet(entity, at, physics.0.as_ref(), feet)?;
                                     }
-                                    _ => model,
-                                };
-                                if let Some(feet) = feet {
-                                    pose.place_feet(entity, at, physics.0.as_ref(), feet)?;
+                                    Ok((time, at, pose))
+                                },
+                            );
+                            match result {
+                                Ok(sample) => {
+                                    budget.event_solves += 1;
+                                    sampled = Some(sample);
                                 }
-                                Ok((time, at, pose))
-                            },
-                        );
-                        match result {
-                            Ok(sample) => {
-                                budget.event_solves += 1;
-                                sampled = Some(sample);
-                            }
-                            Err(e) => {
-                                actor.error = Some(e.0);
-                                sampled = None;
+                                Err(e) => {
+                                    actor.error = Some(e.0);
+                                    sampled = None;
+                                }
                             }
                         }
-                    }
-                    sampled
-                        .as_ref()
-                        .and_then(|(_, at, pose)| pose.socket(name).map(|m| *at * m))
-                } else {
-                    None
-                };
+                        sampled
+                            .as_ref()
+                            .and_then(|(_, at, pose)| pose.socket(name).map(|m| *at * m))
+                    } else {
+                        None
+                    };
                 actor.events.push(AnimationEvent {
                     world: frame.instance,
                     actor: entity,

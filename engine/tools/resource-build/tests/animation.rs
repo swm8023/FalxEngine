@@ -470,6 +470,18 @@ fn published_sweep_plan_is_recompiled_and_current_plan_is_verified() {
     assert!(CookedAsset::decode_auto(&graph_bytes(&current)).is_err());
 }
 
+fn verify_published_graph(bytes: &[u8]) -> Value {
+    let original: Value = serde_json::from_slice(&bytes[8..]).unwrap();
+    let upgraded = CookedAsset::decode_auto(bytes).unwrap().encode().unwrap();
+    let mut expected = original.clone();
+    expected["plan_version"] = json!(ANIMATION_GRAPH_PLAN_VERSION);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&upgraded[8..]).unwrap(),
+        expected
+    );
+    original
+}
+
 #[test]
 fn published_v2_plan_is_verified_before_upgrading_without_a_pose_graph() {
     // Freeze the original V2 wire shape, independently of today's compiler.
@@ -493,14 +505,7 @@ fn published_v2_plan_is_verified_before_upgrading_without_a_pose_graph() {
         "states":[{"pose":{"Shared":0},"exits":[],"groups":[0]}],
         "marker_origins":[0],"poses":[{"Clip":0}],"group_exits":[[]],"global_exits":[]
     }"#;
-    let original: Value = serde_json::from_slice(&v2[8..]).unwrap();
-    let upgraded = CookedAsset::decode_auto(v2).unwrap().encode().unwrap();
-    let mut expected = original.clone();
-    expected["plan_version"] = json!(3);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&upgraded[8..]).unwrap(),
-        expected
-    );
+    let original = verify_published_graph(v2);
 
     for path in ["/initial", "/states/0/groups/0", "/poses/0/Clip"] {
         let mut forged = original.clone();
@@ -517,6 +522,56 @@ fn published_v2_plan_is_verified_before_upgrading_without_a_pose_graph() {
         assert!(
             CookedAsset::decode_auto(&graph_bytes(&forged)).is_err(),
             "{field}"
+        );
+    }
+}
+
+#[test]
+fn published_v3_pose_dag_is_verified_before_upgrading() {
+    // Frozen FLXAGR01 validated by the V3 Web editor. Source order differs
+    // from execution order, including a blend with two distinct predecessors.
+    let v3 = br#"FLXAGR01{
+        "plan_version":3,
+        "source":{
+            "uid":"00000000-0000-0000-0000-000000000011",
+            "skeleton":"00000000-0000-0000-0000-000000000012",
+            "parameters":[],
+            "clips":[{"name":"A","asset":"00000000-0000-0000-0000-000000000013",
+                "start":0.0,"end":1.0,"speed":1.0,"looping":true,"markers":[],"events":[],
+                "curves":[],"motion":[],"motion_bone":null}],
+            "states":[{"name":"Idle","pose":{"kind":"clip","clip":"A"}}],
+            "groups":[],"poses":[],"layout":{},"ik":[],
+            "pose_graph":{"nodes":[
+                {"id":"out","position":[3.0,0.0],"kind":"output","input":"mix"},
+                {"id":"base","position":[0.0,0.0],"kind":"machine"},
+                {"id":"rest","position":[0.0,1.0],"kind":"rest"},
+                {"id":"mix","position":[2.0,0.0],"kind":"blend","a":"base","b":"rest",
+                    "alpha":0.25,"parameter":null,"mask":null,"additive":false}
+            ]},
+            "initial":"Idle","transitions":[],"masks":[],"slots":[],"actions":[],"sockets":[]
+        },
+        "actions":{"names":{},"bindings":[],"tracks":[[]]},
+        "pose_plan":[{"node":1,"op":"Machine"},{"node":2,"op":"Rest"},
+            {"node":3,"op":{"Blend":{"a":0,"b":1,"alpha":0.25,"parameter":null,"mask":null,"additive":false}}},
+            {"node":0,"op":{"Output":{"input":2}}}],
+        "parameters":{},"initial":0,
+        "states":[{"pose":{"Clip":0},"exits":[],"groups":[]}],
+        "marker_origins":[0],"poses":[],"group_exits":[],"global_exits":[]
+    }"#;
+    let original = verify_published_graph(v3);
+    for (path, value) in [
+        ("/pose_plan/2/op/Blend/b", json!(0)),
+        ("/pose_plan/2/op", json!({"Inertial":{"input":0}})),
+        ("/pose_plan/3/op/Output/input", json!(1)),
+        ("/pose_plan", Value::Null),
+        ("/source/pose_graph/nodes/3/alpha", json!(0.75)),
+        ("/plan_version", json!(2)),
+    ] {
+        let mut forged = original.clone();
+        *forged.pointer_mut(path).unwrap() = value;
+        assert!(
+            CookedAsset::decode_auto(&graph_bytes(&forged)).is_err(),
+            "{path}"
         );
     }
 }
@@ -606,7 +661,42 @@ fn graph_cook_binds_nested_poses_segments_and_ik_and_follows_segment_dependencie
 }
 
 #[test]
-fn pose_dag_round_trips_through_pak_and_rejects_tampering_and_downgrades() {
+fn v3_rejects_each_v4_node_even_with_matching_instructions() {
+    let (files, _, _, _) = graph_fixture();
+    let mut source: Value = serde_json::from_slice(&files[GRAPH]).unwrap();
+    let legs = json!([{
+        "thigh":"Thigh","shin":"Shin","ankle":"Ankle","pole":[0,0,1],"sole_height":0.05
+    }]);
+    for mut node in [
+        json!({"kind":"inertial","duration":0.2}),
+        json!({"kind":"gait","pelvis":"Pelvis","spine":"Spine","legs":legs,
+               "stride":1.2,"yaw":0.3}),
+        json!({"kind":"ground","pelvis":"Pelvis","legs":legs,"plant":0.04,
+               "release":0.1,"max_distance":0.5,"max_pelvis":0.2}),
+    ] {
+        node["id"] = json!("stage");
+        node["position"] = json!([1, 0]);
+        node["input"] = json!("base");
+        source["pose_graph"] = json!({"nodes":[
+            {"id":"base","position":[0,0],"kind":"machine"},
+            node,
+            {"id":"out","position":[2,0],"kind":"output","input":"stage"}
+        ]});
+        let program = Program::compile(serde_json::from_value(source.clone()).unwrap()).unwrap();
+        let bytes = CookedAsset::AnimationGraph(program).encode().unwrap();
+        let decoded = CookedAsset::decode_auto(&bytes).unwrap();
+        assert_eq!(decoded.encode().unwrap(), bytes);
+        let mut downgraded: Value = serde_json::from_slice(&bytes[8..]).unwrap();
+        downgraded["plan_version"] = json!(3);
+        assert!(
+            CookedAsset::decode_auto(&graph_bytes(&downgraded)).is_err(),
+            "{node}"
+        );
+    }
+}
+
+#[test]
+fn v4_inertial_dag_round_trips_through_pak_and_rejects_tampering_and_downgrades() {
     let (mut files, graph, rig, clip) = graph_fixture();
     let extra = add_end_clip(&mut files);
     // Deliberately put the output first. Only the DAG references the second clip.
@@ -623,9 +713,10 @@ fn pose_dag_round_trips_through_pak_and_rejects_tampering_and_downgrades() {
         {"id":"layer","position":[1,0],"kind":"slot","slot":"Upper","input":"base"},
         {"id":"extra","position":[1,1],"kind":"clip","clip":"End"},
         {"id":"base","position":[0,0],"kind":"machine"},
-        {"id":"ik","position":[4,0],"kind":"ik","input":"mix"},
+        {"id":"ik","position":[4,0],"kind":"ik","input":"smooth"},
         {"id":"mix","position":[2,0],"kind":"blend","a":"layer","b":"extra",
-            "alpha":0.5,"parameter":"Weight","mask":"Body"}
+            "alpha":0.5,"parameter":"Weight","mask":"Body"},
+        {"id":"smooth","position":[3,0],"kind":"inertial","input":"mix","duration":0.15}
     ]});
     files.insert(GRAPH.into(), serde_json::to_vec(&source).unwrap());
     let (registry, _) = scan_workspace(&mut files).unwrap();
@@ -663,9 +754,13 @@ fn pose_dag_round_trips_through_pak_and_rejects_tampering_and_downgrades() {
     let loaded = ready(pak.load_cooked(graph)).unwrap();
     assert_eq!(loaded.encode().unwrap().as_slice(), raw.as_ref());
     let plan: Value = serde_json::from_slice(&raw[8..]).unwrap();
-    assert_eq!(plan["plan_version"], 3);
+    assert_eq!(plan["plan_version"], 4);
     let instructions = plan["pose_plan"].as_array().unwrap();
-    assert_eq!(instructions.len(), 6);
+    assert_eq!(instructions.len(), 7);
+    assert_eq!(
+        instructions[4],
+        json!({"node":6,"op":{"Inertial":{"input":3}}})
+    );
     assert_eq!(instructions.last().unwrap()["node"], 0);
     let CookedAsset::AnimationGraph(program) = loaded else {
         panic!("expected an animation graph")
@@ -684,20 +779,29 @@ fn pose_dag_round_trips_through_pak_and_rejects_tampering_and_downgrades() {
         .last_mut()
         .unwrap();
     let input = output.pointer_mut("/op/Output/input").unwrap();
-    assert_eq!(*input, 4);
-    *input = json!(3);
+    assert_eq!(*input, 5);
+    *input = json!(4);
     assert!(CookedAsset::decode_auto(&graph_bytes(&rerouted)).is_err());
 
-    // A consistent V3 pose plan is still not valid V2.
-    let mut downgraded = plan.clone();
-    downgraded["plan_version"] = json!(2);
-    assert!(CookedAsset::decode_auto(&graph_bytes(&downgraded)).is_err());
-    for mut forged in [plan, downgraded] {
-        forged["pose_plan"][0]["node"] = json!(999);
+    let mut invalid_duration = plan.clone();
+    invalid_duration["source"]["pose_graph"]["nodes"][6]["duration"] = json!(0.0);
+    assert!(CookedAsset::decode_auto(&graph_bytes(&invalid_duration)).is_err());
+
+    // Changing only the version of a self-consistent V4 plan must fail too.
+    for version in [2, 3, 4] {
+        let mut forged = plan.clone();
+        forged["plan_version"] = json!(version);
+        if version < 4 {
+            assert!(CookedAsset::decode_auto(&graph_bytes(&forged)).is_err());
+        }
+        forged["pose_plan"][4]["op"]["Inertial"]["input"] = json!(0);
         assert!(CookedAsset::decode_auto(&graph_bytes(&forged)).is_err());
         forged.as_object_mut().unwrap().remove("pose_plan");
         assert!(CookedAsset::decode_auto(&graph_bytes(&forged)).is_err());
     }
+    let mut stripped = plan;
+    stripped.as_object_mut().unwrap().remove("plan_version");
+    assert!(CookedAsset::decode_auto(&graph_bytes(&stripped)).is_err());
 
     source["pose_graph"]["nodes"][0]["input"] = json!("out");
     files.insert(GRAPH.into(), serde_json::to_vec(&source).unwrap());
@@ -718,10 +822,10 @@ fn graph_cache_rebuilds_obsolete_rules_and_same_length_corruption() {
     let cache = cooked_cache_rel_path(WEB, graph);
     let index = cache_index_rel_path(WEB);
     let bytes = files[&cache].clone();
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let mut previous = CacheIndex::parse(&files[&index]).unwrap();
         let entry = previous.entries.get_mut(&graph).unwrap();
-        let hash = entry.rule_hash.strip_prefix("animgraph3:").unwrap();
+        let hash = entry.rule_hash.strip_prefix("animgraph4:").unwrap();
         entry.rule_hash = format!("animgraph{version}:{hash}");
         files.insert(index.clone(), previous.to_json_bytes().unwrap());
         let mut lazy = LazyCooker::new(&mut files, &registry);

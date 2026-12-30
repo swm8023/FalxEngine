@@ -71,6 +71,18 @@ pub(crate) enum PoseOp {
     Output {
         input: usize,
     },
+    // The player reads the authored settings from PoseInstruction::node.
+    Inertial {
+        input: usize,
+    },
+    Gait {
+        input: usize,
+        stride_parameter: Option<usize>,
+        yaw_parameter: Option<usize>,
+    },
+    Ground {
+        input: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -274,10 +286,15 @@ impl Machine {
         Ok(())
     }
 
+    /// Active leaf in GraphSource::states, including during a crossfade.
+    pub(crate) fn state_index(&self) -> usize {
+        self.current.state
+    }
+
     pub(crate) fn pose_float(&self, index: usize) -> f32 {
         match self.values[index] {
             Value::Float(value) => value,
-            _ => unreachable!("compiled pose blend parameter must be a float"),
+            _ => unreachable!("compiled pose parameter must be a float"),
         }
     }
 

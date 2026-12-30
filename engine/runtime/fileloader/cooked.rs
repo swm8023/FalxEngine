@@ -26,9 +26,9 @@ pub const MESH_MAGIC: &[u8; 8] = b"FLXMSH01";
 pub const TEXTURE_MAGIC: &[u8; 8] = b"FLXTEX01";
 pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
 pub const ANIMATION_GRAPH_MAGIC: &[u8; 8] = b"FLXAGR01";
-/// Shared with the graph Cook cache key. V3 adds optional pose DAG instructions
-/// to the V2 plan, retaining the FLXAGR01 envelope and embedded source.
-pub const ANIMATION_GRAPH_PLAN_VERSION: u32 = 3;
+/// Shared with the graph Cook cache key. V4 adds inertial, gait and ground
+/// nodes to the V3 pose DAG, retaining the FLXAGR01 envelope and source.
+pub const ANIMATION_GRAPH_PLAN_VERSION: u32 = 4;
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
 const ECS_SCENE_VERSION: u32 = 8;
@@ -1858,7 +1858,22 @@ struct VersionedGraph<'a> {
 }
 
 fn decode_animation_graph(bytes: &[u8]) -> Result<crate::animation::Program> {
-    use crate::animation::Program;
+    use crate::animation::{PoseNode, PoseNodeKind, Program};
+
+    // A retagged V4 graph can reproduce every stored instruction. Check the
+    // original V3 node vocabulary independently of the current compiler.
+    fn supported_in_v3(node: &PoseNode) -> bool {
+        matches!(
+            &node.kind,
+            PoseNodeKind::Machine
+                | PoseNodeKind::Rest
+                | PoseNodeKind::Clip { .. }
+                | PoseNodeKind::Slot { .. }
+                | PoseNodeKind::Blend { .. }
+                | PoseNodeKind::Ik { .. }
+                | PoseNodeKind::Output { .. }
+        )
+    }
 
     // Distinguish missing fields from explicit null without materializing a
     // second copy of the source or the execution tables during dispatch.
@@ -1888,12 +1903,20 @@ fn decode_animation_graph(bytes: &[u8]) -> Result<crate::animation::Program> {
     let header: Header = serde_json::from_slice(bytes).map_err(invalid)?;
     match header.plan_version {
         0 | 2 if header.source.pose_graph || header.pose_plan => Err(Error(
-            "pose graph fields require animation graph plan version 3".into(),
+            "pose graph fields require animation graph plan version 3 or later".into(),
         )),
-        // V2 omitted both optional fields. Recompile and compare its complete
-        // plan just like V3, with no fallback to the unversioned migration.
-        2 | ANIMATION_GRAPH_PLAN_VERSION => {
+        // Every versioned plan must match a fresh compilation, including all
+        // pose operands. Never fall back to unversioned migration on mismatch.
+        2 | 3 | ANIMATION_GRAPH_PLAN_VERSION => {
             let stored: Program = serde_json::from_slice(bytes).map_err(invalid)?;
+            if header.plan_version == 3
+                && let Some(graph) = &stored.source.pose_graph
+            {
+                ensure(
+                    graph.nodes.iter().all(supported_in_v3),
+                    "unsupported pose node in animation graph plan version 3",
+                )?;
+            }
             let compiled = Program::compile(stored.source.clone())?;
             ensure(
                 stored == compiled,

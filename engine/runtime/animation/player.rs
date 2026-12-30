@@ -8,11 +8,23 @@ use crate::{
     rig::{Local, Rig},
     scene::AssetStore,
 };
-use glam::{Mat4, Quat};
+use glam::{Mat4, Quat, Vec3};
 use serde_json::json;
 use std::sync::Arc;
 
+mod gait;
+mod grounding;
+mod inertia;
+mod locomotion;
 mod pipeline;
+mod warp;
+pub use locomotion::MotionQuality;
+
+pub(super) struct EventOrigin {
+    machine: Machine,
+    timeline: Timeline,
+    history: locomotion::History,
+}
 
 /// Immutable and shared by actors bound to the same set of asset revisions.
 pub(crate) struct Bindings {
@@ -181,6 +193,7 @@ pub struct Player {
     scratch: Vec<Local>,
     scratch_global: Vec<Mat4>,
     pipeline: pipeline::Instance,
+    history: locomotion::History,
     tracks_sampled: usize,
     pub ik: IkTargets,
     foot_targets: IkTargets,
@@ -213,6 +226,7 @@ impl Player {
             scratch: rest.clone(),
             scratch_global: vec![Mat4::IDENTITY; rest.len()],
             pipeline: pipeline::Instance::new(&bindings.pipeline, rest),
+            history: locomotion::History::default(),
             tracks_sampled: 0,
             ik: bindings.ik.clone(),
             foot_targets: IkTargets::default(),
@@ -268,24 +282,23 @@ impl Player {
         self.timeline.jump(&self.bindings.program, token, section)
     }
 
-    /// Keep clocks only. A second pose is evaluated on demand for a socket event.
-    pub(super) fn event_origin(&self) -> Option<(Machine, Timeline)> {
-        self.bindings
-            .has_socket_events
-            .then(|| (self.machine.clone(), self.timeline.clone()))
+    /// Keep clocks and a shared handle to pre-step visual state. Only a socket
+    /// event needs a second pose or a copy of the inertial and contact histories.
+    pub(super) fn event_origin(&self) -> Option<EventOrigin> {
+        self.bindings.has_socket_events.then(|| EventOrigin {
+            machine: self.machine.clone(),
+            timeline: self.timeline.clone(),
+            history: self.history.clone(),
+        })
     }
 
-    pub(super) fn sample_event(
-        &self,
-        origin: &(Machine, Timeline),
-        time: f32,
-    ) -> Result<(Self, Motion)> {
+    pub(super) fn event_probe(&self, origin: &EventOrigin, time: f32) -> Result<(Self, Motion)> {
         let mut probe = Self::bound(self.bindings.clone())?;
-        probe.machine.clone_from(&origin.0);
-        probe.timeline.clone_from(&origin.1);
+        probe.machine.clone_from(&origin.machine);
+        probe.timeline.clone_from(&origin.timeline);
+        probe.history.clone_from(&origin.history);
         probe.ik.clone_from(&self.ik);
         let motion = probe.advance(time)?;
-        probe.solve()?;
         Ok((probe, motion))
     }
 
@@ -298,11 +311,8 @@ impl Player {
         let base = self.machine.step(p, dt, &mut self.samples)?;
         self.timeline
             .step(p, dt, base, &mut self.samples, &mut self.events)?;
-        self.motion = Motion::default();
-        for i in 0..self.timeline.motion_spans().len() {
-            let span = self.timeline.motion_spans()[i];
-            self.motion = self.motion.compose(self.extract_motion(span)?);
-        }
+        self.motion = self.root_motion()?;
+        self.history.elapsed += dt;
         Ok(self.motion)
     }
 
@@ -360,16 +370,36 @@ impl Player {
             slot: None,
         });
         self.motion = Motion::default();
+        self.reset_pose_history();
         self.solve_linear()
     }
 
     /// Execute only the visual graph. All clocks, events and travel belong to advance().
     pub fn solve(&mut self) -> Result<()> {
+        self.solve_on(Mat4::IDENTITY, &|_| None)
+    }
+
+    /// Evaluate with the character root and terrain query in the same parent space.
+    pub fn solve_on(
+        &mut self,
+        model: Mat4,
+        ground: &dyn Fn(Vec3) -> Option<super::GroundHit>,
+    ) -> Result<()> {
         if self.bindings.program.pose_plan.is_some() {
-            self.solve_pipeline()
+            self.solve_pipeline(model, ground)
         } else {
             self.solve_linear()
         }
+    }
+
+    /// A seek for a temporal graph must solve the intervening fixed ticks.
+    pub fn requires_history(&self) -> bool {
+        self.bindings.pipeline.temporal()
+    }
+
+    /// Use after a teleport, respawn, or explicit timeline discontinuity.
+    pub fn reset_pose_history(&mut self) {
+        self.history = locomotion::History::default();
     }
 
     fn solve_linear(&mut self) -> Result<()> {
@@ -526,7 +556,7 @@ impl Player {
         json!({
             "uid":p.source.uid, "graph":self.machine.snapshot(p), "actions":self.timeline.snapshot(p),
             "samples":self.samples, "events":self.events, "motion":self.motion, "sockets":sockets,
-            "joints":joints, "pose_graph": self.pipeline_snapshot(),
+            "joints":joints, "pose_graph": self.pipeline_snapshot(), "quality": self.quality(),
             "ik": { "aim": self.ik.aim.len(), "limbs": self.ik.limbs.len(), "aim_errors": aim_errors },
         })
     }
