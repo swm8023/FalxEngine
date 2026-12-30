@@ -375,7 +375,7 @@
         "T10"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t11",
       "worktree": ".worktree/volume-system-t11",
       "ownedFiles": [
@@ -395,7 +395,10 @@
         "时间预览不改初始配置，未保存 Play 与停止恢复可操作。调试器能区分森林晴雨两分支、洞穴覆盖和平台限制，关闭后停止额外追踪。",
         "提交可重复的前端状态测试并执行 UI 构建。记录完整联调可用的面板入口和可访问名称。"
       ],
-      "verify": "npm run editor:typecheck && node --test engine/editor/ui/src/core/volumeAuthoring.test.mjs && npm run editor:build-ui"
+      "verify": "npm run editor:typecheck && node --test engine/editor/ui/src/core/volumeAuthoring.test.mjs && npm run editor:build-ui",
+      "sessionId": "01a2c5ba-d904-7372-a227-94fc8694a1dd",
+      "lastMessageId": 1,
+      "baseCommit": "d743b50d112bd59dc7c52dde8be7061d20782ecf"
     },
     {
       "id": "T12",
@@ -405,7 +408,7 @@
         "T10"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t12",
       "worktree": ".worktree/volume-system-t12",
       "ownedFiles": [
@@ -433,7 +436,10 @@
         "两种绑定入口均能配置 LightProfile 到 Light 及太阳旋转，倍率替代自动映射，冲突与类型错误可定位，禁用与显式配置持久化。",
         "Box 和 Sphere 的几何、过渡宽度与采样点与运行时一致。单次拖动产生一个撤销项。提供拖放、映射与事务测试。"
       ],
-      "verify": "npm run editor:typecheck && node --test engine/editor/ui/src/core/volumeScene.test.mjs && npm run editor:build-ui"
+      "verify": "npm run editor:typecheck && node --test engine/editor/ui/src/core/volumeScene.test.mjs && npm run editor:build-ui",
+      "sessionId": "01a2c5ba-e35b-77f3-9b52-ef7dd4b376c1",
+      "lastMessageId": 1,
+      "baseCommit": "d743b50d112bd59dc7c52dde8be7061d20782ecf"
     },
     {
       "id": "T13",
