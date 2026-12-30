@@ -17,7 +17,7 @@ flowchart TD
   T09["T09: 多视口后处理与灯光提取 [done]"]
   T10["T10: 双编辑器服务和共享命令 [done]"]
   T11["T11: Profile 编辑、时间轴与调试器 [done]"]
-  T12["T12: 拖放绑定、Inspector 与空间预览 [running]"]
+  T12["T12: 拖放绑定、Inspector 与空间预览 [done]"]
   T13["T13: 场景、双编辑器与多平台回归"]
   T01 --> T03
   T02 --> T03

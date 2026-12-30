@@ -411,7 +411,7 @@
         "T10"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t12",
       "worktree": ".worktree/volume-system-t12",
       "ownedFiles": [
@@ -442,7 +442,10 @@
       "verify": "npm run editor:typecheck && node --test engine/editor/ui/src/core/volumeScene.test.mjs && npm run editor:build-ui",
       "sessionId": "01a2c5ba-e35b-77f3-9b52-ef7dd4b376c1",
       "lastMessageId": 1,
-      "baseCommit": "d743b50d112bd59dc7c52dde8be7061d20782ecf"
+      "baseCommit": "d743b50d112bd59dc7c52dde8be7061d20782ecf",
+      "commit": "cd4d1d5601fbff71b52d3f09dd4b926c6d52ad2e",
+      "workerCommit": "a5933e59c5b6bbce4ed8db56457eea46d03954f5",
+      "verification": "复跑 Volume 场景专项 12 项、Release 编辑器 8 项及运行时 volume 与 binding 99 项通过。变基到 T11 后再跑类型检查、Vite 构建、两票专项 24 项与含两票的前端核心 67 项全部通过。覆盖实例软地址、两种绑定、手动替代、过渡带与单次提交和取消。子会话用无头 Edge 及模拟桥验证实际组件交互，真实双端操作由 T13 验证。"
     },
     {
       "id": "T13",
