@@ -105,7 +105,7 @@ impl Assets {
         let mut rows = world.ecs.query::<(
             Entity,
             &Volume,
-            &VolumeShape,
+            Option<&VolumeShape>,
             &VolumeProfileBinding,
             Option<&CellMembership>,
         )>();
@@ -115,7 +115,9 @@ impl Assets {
             }
             let cell = membership.map_or(CellId::PERSISTENT, |c| c.0);
             let instance = mounts.get(&cell).copied().unwrap_or(world.instance_id.0);
-            let required = cell.is_persistent() && shape.kind == VolumeShapeKind::Global;
+            // Match Record::volume_baseline when the author omitted the shape.
+            let required = cell.is_persistent()
+                && shape.copied().unwrap_or_default().kind == VolumeShapeKind::Global;
             let mut add = |key: Option<&str>, uid: AssetUid| {
                 let address = (e, key.map(str::to_owned));
                 let owner = match (required, key) {

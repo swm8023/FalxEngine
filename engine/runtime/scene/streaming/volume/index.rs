@@ -8,7 +8,7 @@ use crate::{
     ecs::Entity,
     fileloader::world_format::SpatialAxes,
     foundation::{Error, Result, math::Mat4},
-    scene::{Volume, VolumeProfileBinding, VolumeShape, World, WorldTransform, WorldVolumeShape},
+    scene::{Volume, VolumeProfileBinding, World, WorldTransform, WorldVolumeShape},
     volume::WeightedSource,
 };
 use glam::Vec3;
@@ -34,11 +34,9 @@ struct Source {
 
 impl Source {
     fn read(world: &World, entity: Entity, poses: &HashMap<Entity, Mat4>) -> Result<Self> {
-        let key = world
-            .entity_handle(entity)
-            .and_then(|h| world.volume_sort_key(h))
-            .ok_or_else(|| Error("missing stable Volume key or shape".into()))?;
-        let volume = *world.ecs.get::<Volume>(entity).unwrap();
+        let (key, volume, shape) = world
+            .volume_source(entity)
+            .ok_or_else(|| Error("missing stable Volume key".into()))?;
         let model = if key.local {
             poses
                 .get(&entity)
@@ -48,7 +46,7 @@ impl Source {
         } else {
             Mat4::IDENTITY
         };
-        let shape = world.ecs.get::<VolumeShape>(entity).unwrap().world(model)?;
+        let shape = shape.world(model)?;
         shape.bounds(volume.blend_distance)?;
         Ok(Self {
             entity,

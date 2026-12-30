@@ -196,6 +196,125 @@ fn view(w: &World, view: u32, camera: Entity) -> VolumeTarget {
 }
 
 #[test]
+fn volume_default_shape_prefetches_root_and_waits_for_weather_like_explicit_global() {
+    let world_fog = |w: &World| w.volumes().read(VolumeTarget::World, fog_slot(w)).unwrap();
+    for explicit in [true, false] {
+        let mut root = source(1, 0., Some(1), Some(2));
+        if !explicit {
+            root.components.remove(VolumeShape::KEY);
+        }
+        root.validate_values(false, None, None).unwrap();
+        assert_eq!(root.volume_baseline(), Some(uid(1)));
+        let mut app = scene(vec![root]);
+        app.simulate(0.).unwrap();
+        assert!(
+            !app.worlds[&MAIN].volumes().required_ready(),
+            "explicit={explicit}"
+        );
+        assert!(
+            app.lifecycle
+                .entry(uid(1), ResourceKind::VolumeProfile)
+                .unwrap()
+                .required_refs
+                > 0
+        );
+        profile(&mut app, 1, 1, vec![fog(0.01)]);
+        app.simulate(0.).unwrap();
+        let w = app.worlds.get_mut(&MAIN).unwrap();
+        assert!(w.volumes().required_ready());
+        close(world_fog(w), 0.01);
+        w.volume_commands()
+            .transition([("rain".into(), 1.)].into(), 0.)
+            .unwrap();
+        app.simulate(1.).unwrap();
+        let w = &app.worlds[&MAIN];
+        assert!(!w.volumes().required_ready());
+        close(world_fog(w), 0.01);
+        profile(&mut app, 2, 1, vec![fog(0.03)]);
+        app.simulate(0.).unwrap();
+        let w = &app.worlds[&MAIN];
+        assert!(w.volumes().required_ready());
+        close(world_fog(w), 0.03);
+    }
+}
+
+#[test]
+fn volume_default_shape_sorts_before_locals_and_preserves_explicit_geometry_errors() {
+    for explicit in [true, false] {
+        let mut global = source(2, 0., Some(2), None);
+        global.put(Volume {
+            priority: 10,
+            ..Default::default()
+        });
+        if !explicit {
+            global.components.remove(VolumeShape::KEY);
+        }
+        let mut app = scene(vec![
+            source(1, 1., Some(1), None),
+            global,
+            source(3, 0., Some(3), None),
+        ]);
+        for (n, value) in [(1, 0.01), (2, 0.02), (3, 0.03)] {
+            profile(&mut app, n, 1, vec![fog(value)]);
+        }
+        app.simulate(0.).unwrap();
+        let w = app.worlds.get_mut(&MAIN).unwrap();
+        let sphere = w.source_id_to_entity[&1];
+        let root = w.source_id_to_entity[&2];
+        let slot = fog_slot(w);
+        let v = w.volumes();
+        let trace = v.trace_at(slot.group(), Vec3::ZERO, 1).unwrap();
+        assert_eq!(
+            trace
+                .candidates
+                .iter()
+                .map(|c| (c.entity, c.key.local))
+                .collect::<Vec<_>>(),
+            [
+                (w.source_id_to_entity[&3], false),
+                (root, false),
+                (sphere, true)
+            ],
+            "explicit={explicit}, diagnostics={:?}",
+            v.diagnostics
+        );
+        assert_eq!(w.ecs.get::<VolumeShape>(root).is_some(), explicit);
+        assert_eq!(
+            w.volume_sort_key(w.entity_handle(root).unwrap()).as_ref(),
+            Some(&trace.candidates[1].key)
+        );
+        assert!(v.diagnostics.is_empty());
+        close(v.read(VolumeTarget::World, slot).unwrap(), 0.02);
+        for (x, expected) in [(0., 0.01), (2., 0.015), (4., 0.02)] {
+            close(
+                v.query(slot.group(), Vec3::X * x, 1)
+                    .unwrap()
+                    .read(slot)
+                    .unwrap(),
+                expected,
+            );
+        }
+
+        // A malformed explicit shape must be skipped, never promoted to Global.
+        w.ecs.get_mut::<VolumeShape>(sphere).unwrap().radius = 0.;
+        app.simulate(0.).unwrap();
+        let v = app.worlds[&MAIN].volumes();
+        assert!(
+            v.diagnostics
+                .iter()
+                .any(|s| s.contains("positive finite radius"))
+        );
+        close(
+            v.query(slot.group(), Vec3::ZERO, 1)
+                .unwrap()
+                .read(slot)
+                .unwrap(),
+            0.02,
+        );
+    }
+}
+
+#[test]
 fn volume_forest_and_cave_follow_anchor_and_keep_camera_and_queries_independent() {
     let mut app = fog_scene();
     let w = app.worlds.get_mut(&MAIN).unwrap();

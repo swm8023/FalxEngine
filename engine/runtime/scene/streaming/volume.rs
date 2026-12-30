@@ -106,9 +106,18 @@ impl World {
     /// Compute once on installation or when placement, priority or scope
     /// changes. Never substitute an allocation index for a missing source key.
     pub fn volume_sort_key(&self, handle: EntityHandle) -> Option<VolumeSortKey> {
-        let entity = self.resolve_entity(handle)?;
+        self.volume_source(self.resolve_entity(handle)?)
+            .map(|(key, ..)| key)
+    }
+
+    // Classify and sample the same shape. Only an absent component defaults to Global.
+    fn volume_source(&self, entity: Entity) -> Option<(VolumeSortKey, Volume, VolumeShape)> {
         let volume = self.ecs.get::<Volume>(entity)?;
-        let shape = self.ecs.get::<VolumeShape>(entity)?;
+        let shape = self
+            .ecs
+            .get::<VolumeShape>(entity)
+            .copied()
+            .unwrap_or_default();
         let source = if let Some(mut placement) = self.instance_path(entity) {
             let source_id = placement.pop()?;
             VolumeSourceKey::Scene {
@@ -118,11 +127,12 @@ impl World {
         } else {
             VolumeSourceKey::Runtime(self.ecs.get::<RuntimeVolumeKey>(entity)?.0)
         };
-        Some(VolumeSortKey {
+        let key = VolumeSortKey {
             local: shape.kind != VolumeShapeKind::Global,
             priority: volume.priority,
             source,
-        })
+        };
+        Some((key, *volume, shape))
     }
 
     fn volume_position(&self, entity: Entity) -> Option<Vec3> {
