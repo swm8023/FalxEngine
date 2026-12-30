@@ -102,7 +102,7 @@
         "T02"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t04",
       "worktree": ".worktree/volume-system-t04",
       "ownedFiles": [
@@ -143,7 +143,10 @@
       "verify": "cargo test --release --locked -p falx-build -p falx-runtime --lib volume && cargo check --release --locked --workspace",
       "sessionId": "01a2c442-2574-76e0-b12b-398c503e0789",
       "lastMessageId": 1,
-      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b"
+      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b",
+      "commit": "5efed99a3524801ab2c3ce691c73040dd773e5d7",
+      "workerCommit": "69d07f1626beb15a84af0713dd0c324f654ecb5c",
+      "verification": "Release 复跑 falx-build 4 项和 falx-runtime 33 项通过。子票另验旧包、索引、流送、驻留 37 项和动画图 7 项，工作区及 wasm 检查通过。内存与磁盘包字节一致，过期回执无效，卸载后租约归零。云端读取使用回环 HTTP，发布端由 T13 验证。"
     },
     {
       "id": "T05",
