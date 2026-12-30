@@ -148,6 +148,80 @@ fn masked_weapon_does_not_override_stride_or_add_root_twice() {
 }
 
 #[test]
+fn gameplay_clock_publishes_one_pose_and_event_without_a_second_advance() {
+    let mut ecs = EcsWorld::new();
+    init(&mut ecs);
+    ecs.insert_resource(assets());
+    ecs.insert_resource(CharacterFrame {
+        instance: WorldInstanceId::next(),
+        playing: true,
+    });
+    ecs.insert_resource(SimulationTime(0.));
+    let e = ecs
+        .spawn((CharacterAnimator::new(GRAPH), Pose::default()))
+        .id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems((bind_characters, step_characters).chain());
+    schedule.run(&mut ecs);
+    let id = e.to_bits().to_string();
+    inspect_actor(&mut ecs, Some(&id));
+    let mut actor = ecs.get_mut::<RuntimeAnimator>(e).unwrap();
+    actor
+        .drive(|player| {
+            player.play("fire")?;
+            player.advance(0.04)?;
+            player.solve()
+        })
+        .unwrap();
+    let pose = actor.player.globals().to_vec();
+    let samples = actor.player.snapshot()["samples"].clone();
+    ecs.resource_mut::<SimulationTime>().0 = 0.05;
+    schedule.run(&mut ecs);
+    let actor = ecs.get::<RuntimeAnimator>(e).unwrap();
+    assert_eq!(actor.solved, 2);
+    assert_eq!(actor.player.globals(), pose);
+    assert_eq!(actor.player.snapshot()["samples"], samples);
+    assert_eq!(actor.events.len(), 2);
+    assert!(actor.events[1].socket.is_some());
+    let trace = inspect_actor(&mut ecs, Some(&id));
+    assert_eq!(trace[0]["history"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        trace[0]["history"][0]["events"].as_array().unwrap().len(),
+        2
+    );
+    schedule.run(&mut ecs);
+    assert!(ecs.get::<RuntimeAnimator>(e).unwrap().events.is_empty());
+    assert_eq!(ecs.get::<RuntimeAnimator>(e).unwrap().solved, 2);
+    let mut actor = ecs.get_mut::<RuntimeAnimator>(e).unwrap();
+    actor
+        .drive(|player| player.sample_clip("move", 0.7))
+        .unwrap();
+    ecs.resource_mut::<SimulationTime>().0 = 0.;
+    schedule.run(&mut ecs);
+    let actor = ecs.get::<RuntimeAnimator>(e).unwrap();
+    assert_eq!(actor.solved, 3);
+    assert!(actor.events.is_empty());
+    // Sub-frame updates and a paused fixed clock must not grow inspection
+    // history indefinitely. The most recent submission wins for that tick.
+    for phase in [0.4, 0.8] {
+        ecs.get_mut::<RuntimeAnimator>(e)
+            .unwrap()
+            .drive(|player| player.sample_clip("move", phase))
+            .unwrap();
+        schedule.run(&mut ecs);
+    }
+    let trace = inspect_actor(&mut ecs, Some(&id));
+    assert_eq!(trace[0]["history"].as_array().unwrap().len(), 1);
+    assert_eq!(trace[0]["history"][0]["solved"], 5);
+    ecs.get_mut::<RuntimeAnimator>(e)
+        .unwrap()
+        .resume_fixed_clock();
+    ecs.resource_mut::<SimulationTime>().0 = AnimationClock::STEP;
+    schedule.run(&mut ecs);
+    assert_eq!(ecs.get::<RuntimeAnimator>(e).unwrap().solved, 6);
+}
+
+#[test]
 fn socket_events_use_individual_substeps_and_inspector_keeps_each_tick() {
     let mut ecs = EcsWorld::new();
     init(&mut ecs);

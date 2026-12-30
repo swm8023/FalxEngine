@@ -196,8 +196,16 @@ pub struct RuntimeAnimator {
     pub solved: u64,
     pub last_solved_tick: u64,
     pub error: Option<String>,
+    playback: Playback,
     version: u64,
     dependencies: Vec<(AssetUid, ResourceKind, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Playback {
+    Fixed,
+    Pending,
+    Held,
 }
 
 // The inspector follows one binding in this World. No per-character trace
@@ -216,9 +224,51 @@ impl Recording {
     fn matches(&self, actor: &RuntimeAnimator) -> bool {
         std::ptr::eq(self.binding.as_ptr(), Arc::as_ptr(&actor.player.bindings))
     }
+
+    // Gameplay may submit several poses before the next fixed step. Keep one
+    // sample per tick even while the clock is paused or the inspector closes.
+    fn capture(&mut self, actor: &RuntimeAnimator, tick: u64) {
+        if self.frames.last().is_some_and(|f| f["tick"] == tick) {
+            self.frames.pop();
+        }
+        self.frames.push(actor.snapshot(tick, true));
+    }
 }
 
 impl RuntimeAnimator {
+    /// Give a gameplay clock ownership of this binding. Evaluate the pose once
+    /// before the character systems run, including any procedural IK. The
+    /// scheduler publishes the final sample, sockets and events without a
+    /// second advance or root move. With no new sample the pose stays frozen.
+    /// A new binding (including hot reload) starts on the fixed clock.
+    pub fn drive<T>(&mut self, evaluate: impl FnOnce(&mut Player) -> Result<T>) -> Result<T> {
+        self.playback = Playback::Held;
+        self.player.events.clear();
+        self.player.motion = Motion::default();
+        self.intent = Motion::default();
+        self.actual = Motion::default();
+        match evaluate(&mut self.player) {
+            Ok(value) => {
+                self.error = None;
+                self.intent = self.player.motion;
+                self.playback = Playback::Pending;
+                Ok(value)
+            }
+            Err(error) => {
+                self.error = Some(error.0.clone());
+                Err(error)
+            }
+        }
+    }
+
+    pub fn is_driven(&self) -> bool {
+        self.playback != Playback::Fixed
+    }
+
+    pub fn resume_fixed_clock(&mut self) {
+        self.playback = Playback::Fixed;
+    }
+
     fn current(&self, store: &AssetStore, graph: AssetUid, version: u64) -> bool {
         self.version == version
             && self.player.program().source.uid == graph
@@ -346,6 +396,7 @@ pub(crate) fn bind_characters(
             player.solve()?;
             Ok(RuntimeAnimator {
                 player,
+                playback: Playback::Fixed,
                 events: Vec::new(),
                 intent: Motion::default(),
                 actual: Motion::default(),
@@ -393,7 +444,7 @@ pub(crate) fn step_characters(
     } else {
         0
     };
-    let count = actors.iter().len();
+    let mut count = actors.iter().len();
     let mut recording = inspection.as_deref_mut().and_then(|inspection| {
         if inspection.0.as_ref().is_some_and(|r| {
             clock.tick > r.until
@@ -411,12 +462,49 @@ pub(crate) fn step_characters(
     budget.tracks = 0;
     budget.bones = 0;
     let mut remaining = budget.max_visual_solves;
-    for (_, _, mut actor, ..) in &mut actors {
+    // A game-owned clock may produce a pose even on a frame with zero fixed
+    // steps. Its notifies refer to the submitted pose, including dynamic IK.
+    for (entity, _, mut actor, root, ..) in &mut actors {
+        let actor = &mut *actor;
         actor.events.clear();
+        if !actor.is_driven() {
+            continue;
+        }
+        count -= 1;
+        if actor.playback != Playback::Pending {
+            continue;
+        }
+        actor.playback = Playback::Held;
+        actor.solved += 1;
+        actor.last_solved_tick = clock.tick;
+        budget.solved += 1;
+        budget.bones += actor.player.globals().len();
+        budget.tracks += actor.player.sampled_tracks();
+        for ev in &actor.player.events {
+            let notify = &actor.player.program().source.clips[ev.clip].events[ev.notify];
+            let socket = notify
+                .socket
+                .as_deref()
+                .and_then(|name| actor.player.socket(name))
+                .map(|m| root.as_ref().map_or(m, |r| Mat4::from(r.affine()) * m));
+            actor.events.push(AnimationEvent {
+                world: frame.instance,
+                actor: entity,
+                graph_version: actor.version,
+                tick: clock.tick,
+                event: ev.clone(),
+                socket,
+            });
+        }
+        if let Some(r) = recording.as_deref_mut().filter(|r| r.entity == entity) {
+            r.capture(actor, clock.tick);
+        }
     }
     for tick in (clock.tick - steps + 1)..=clock.tick {
-        for (index, (entity, cfg, mut actor, mut root, visible, feet)) in
-            actors.iter_mut().enumerate()
+        for (index, (entity, cfg, mut actor, mut root, visible, feet)) in actors
+            .iter_mut()
+            .filter(|(_, _, actor, ..)| !actor.is_driven())
+            .enumerate()
         {
             let actor = &mut *actor;
             actor.error = None;
@@ -555,9 +643,10 @@ pub(crate) fn step_characters(
         }
         if let Some(r) = recording.as_deref_mut()
             && let Ok((_, _, actor, ..)) = actors.get(r.entity)
+            && !actor.is_driven()
             && actor.error.is_none()
         {
-            r.frames.push(actor.snapshot(tick, true));
+            r.capture(actor, tick);
         }
     }
     if steps > 0 && count > 0 {

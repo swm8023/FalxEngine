@@ -198,7 +198,7 @@ pub struct Player {
     pub ik: IkTargets,
     foot_targets: IkTargets,
     pub events: Vec<Event>,
-    motion: Motion,
+    pub(super) motion: Motion,
 }
 
 impl Player {
@@ -249,6 +249,12 @@ impl Player {
 
     pub fn program(&self) -> &Program {
         &self.bindings.program
+    }
+
+    /// Restore the graph's authored targets before supplying frame-local IK.
+    pub fn reset_ik(&mut self) {
+        self.ik.aim.clone_from(&self.bindings.ik.aim);
+        self.ik.limbs.clone_from(&self.bindings.ik.limbs);
     }
     pub fn skeleton(&self) -> &Skeleton {
         &self.bindings.skeleton
