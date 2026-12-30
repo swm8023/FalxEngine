@@ -120,6 +120,15 @@ fn commit_cells(ecs: &mut EcsWorld) {
     ecs.resource_mut::<Output>().streaming = output;
 }
 
+fn advance_environment(ecs: &mut EcsWorld) {
+    let dt = ecs.resource::<SimulationTime>().0;
+    with_world(ecs, |world| crate::volume::begin(world, dt));
+}
+
+fn publish_volumes(ecs: &mut EcsWorld) {
+    commit(ecs, crate::volume::publish);
+}
+
 pub(crate) struct WorldSchedules {
     pub(crate) play: Schedule,
     pub(crate) frame: Schedule,
@@ -246,6 +255,7 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
     schedule.add_systems(
         (
             StreamingActivitySystem,
+            advance_environment,
             animation::bind_clips::<false>,
             animation::step_animations,
             scene_extensions,
@@ -271,6 +281,8 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
                     .run_if(ui_enabled),
                 animation::bind_clips::<true>,
                 animation::step_streamed,
+                crate::binding::collect_changes,
+                publish_volumes,
                 lod_cut::systems(),
                 crate::animation::commit_palettes,
                 demand::systems(),

@@ -150,7 +150,11 @@ impl BindingDeclaration {
         Ok(())
     }
 
-    fn mappings(&self, table: &CompiledTable, registry: &Registry) -> Result<Vec<Mapping>> {
+    pub(super) fn mappings(
+        &self,
+        table: &CompiledTable,
+        registry: &Registry,
+    ) -> Result<Vec<Mapping>> {
         self.validate()?;
         table.group_id(&self.group)?;
         for key in &self.disabled {

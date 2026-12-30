@@ -400,6 +400,7 @@ impl AssetStoreInner {
 
 #[derive(Default)]
 struct AssetStoreInner {
+    volume_cache: std::sync::Weak<crate::fileloader::volume::VolumeCache>,
     meshes: SlotTable<MeshAsset, true>,
     textures: SlotTable<TextureAsset, true>,
     texture_dims: HashMap<AssetUid, [u32; 2]>,
@@ -436,6 +437,18 @@ impl Default for AssetStore {
 }
 
 impl AssetStore {
+    /// The cache owns an AssetStore clone. A weak link here avoids retaining the store.
+    pub(crate) fn volume_cache(&self) -> Arc<crate::fileloader::volume::VolumeCache> {
+        use crate::fileloader::volume::{VolumeCache, VolumeRegistry};
+        let mut store = self.inner.write().unwrap();
+        if let Some(cache) = store.volume_cache.upgrade() {
+            return cache;
+        }
+        let cache = VolumeCache::new(self.clone(), VolumeRegistry::builtins());
+        store.volume_cache = Arc::downgrade(&cache);
+        cache
+    }
+
     fn install_builtins(&self) {
         self.upsert_mesh(builtin_uids::cube_mesh(), Arc::new(fallback_cube_mesh()));
         self.upsert_mesh(builtin_uids::plane_mesh(), Arc::new(fallback_plane_mesh()));

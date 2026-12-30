@@ -10,22 +10,32 @@
 //! [Overrides]. Publish the resulting [Snapshot] for read-only use. A table
 //! replacement invalidates all runtime addresses for new requests. An older
 //! snapshot remains readable with its own slots until its owner drops it.
+mod assets;
+mod commands;
 mod evaluate;
+mod frame;
 mod overrides;
+mod sampling;
 mod schema;
 mod table;
 mod track;
 mod value;
 
+pub use commands::{VolumeCommands, VolumeHandle, VolumeHolder, VolumeTarget};
 pub use evaluate::{
     BranchTrace, Evaluator, FieldTrace, GlobalPrefix, Origin, Outcome, Snapshot, TraceStep,
     WeightedSource,
 };
+pub use frame::{BindingTrace, Volumes};
+pub(crate) use frame::{begin, init, init_root, publish, release};
 pub use overrides::Overrides;
+pub use sampling::{VolumeStats, VolumeTrace};
 pub use schema::*;
 pub use table::{Baseline, CompiledTable, GroupId, Slot};
 pub use track::{CompiledTrack, TrackCache};
 pub use value::{Angle, LinearColor, SlotValue, Value, ValueKind};
 
+#[cfg(test)]
+mod frame_tests;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,1073 @@
+use crate::{
+    application::Application,
+    environment::{EnvironmentSettings, WorldClock},
+    fileloader::{cooked::SceneAsset, ecs_asset::Record},
+    foundation::{Transform, ViewId, WorldId},
+    scene::{LocalTransform, Name, components::Hierarchy},
+};
+
+fn row(id: u32) -> Record {
+    let mut r = Record::new(id);
+    r.put(Name(format!("entity {id}")));
+    r.put(Hierarchy {
+        parent: None,
+        order: id,
+    });
+    r.put(LocalTransform(Transform::default()));
+    r
+}
+
+#[test]
+fn volume_simulate_advances_root_clock_once_for_two_views() {
+    let mut root = row(1);
+    root.put(EnvironmentSettings {
+        hour: 23.,
+        speed: 3600.,
+        ..Default::default()
+    });
+    let mut app = Application::default();
+    app.load_scene_asset(
+        &SceneAsset {
+            entities: vec![root],
+            ..Default::default()
+        },
+        320,
+        200,
+    )
+    .unwrap();
+    let id = WorldId(1);
+    let world = app.worlds.get_mut(&id).unwrap();
+    assert_eq!(world.volumes().hour(), 23.);
+    assert_eq!(
+        world.volumes().read(VolumeTarget::World, fog_slot(world)),
+        Some(world.post_process.fog_density)
+    );
+    let mut second = world.views[0].clone();
+    second.id = ViewId(2);
+    world.views.push(second);
+    app.simulate(1.5).unwrap();
+    assert_eq!(
+        app.worlds[&id]
+            .ecs
+            .get_resource::<WorldClock>()
+            .map(WorldClock::hour),
+        Some(0.5)
+    );
+    app.simulate(0.).unwrap();
+    assert_eq!(app.worlds[&id].ecs.resource::<WorldClock>().hour(), 0.5);
+}
+
+use super::*;
+use crate::{
+    binding::{
+        BindingDeclaration, BindingRule, LightProfile, NativeProfile, Resolved, TargetKey,
+        VolumeBinding,
+    },
+    ecs::{DetectChanges, Entity},
+    environment::{
+        WeatherState,
+        render_params::{self, POST_PROCESS, ViewLimits},
+    },
+    fileloader::{
+        cooked::{CellAsset, CellId, CookedAsset, LightData, LightKind},
+        ecs_asset::FalxComponent,
+        uid::{AssetUid, ResourceKind},
+        volume::{VolumeAsset, VolumeRegistry, VolumeSource},
+    },
+    foundation::TargetId,
+    scene::{
+        Camera, Environment, Light, SoftEntityRef, Volume, VolumeFallback, VolumeListener,
+        VolumeProfileBinding, VolumeSampleMode, VolumeShape, VolumeShapeKind, World,
+        WorldTransform,
+    },
+};
+use glam::{Quat, Vec3};
+use std::collections::BTreeMap;
+
+const MAIN: WorldId = WorldId(1);
+
+fn uid(n: u8) -> AssetUid {
+    AssetUid([n; 16])
+}
+
+fn profile(app: &mut Application, n: u8, version: u32, groups: Vec<ProfileGroup>) {
+    app.install_streamed_asset(
+        uid(n),
+        CookedAsset::Volume(VolumeAsset {
+            source: VolumeSource::Profile(Profile {
+                uid: uid(n),
+                version,
+                groups,
+            }),
+            dependencies: BTreeMap::new(),
+        }),
+    );
+}
+
+fn fog(value: f32) -> ProfileGroup {
+    ProfileGroup {
+        id: POST_PROCESS.into(),
+        type_key: render_params::definitions()[0].key.clone(),
+        version: 1,
+        fields: vec![ProfileField {
+            key: "fog_density".into(),
+            enabled: true,
+            source: FieldSource::Constant(Value::Float(value)),
+        }],
+    }
+}
+
+fn source(id: u32, radius: f32, default: Option<u8>, rain: Option<u8>) -> Record {
+    let mut r = row(id);
+    r.put(Volume {
+        blend_distance: 2.,
+        ..Default::default()
+    });
+    r.put(VolumeShape {
+        kind: if radius > 0. {
+            VolumeShapeKind::Sphere
+        } else {
+            VolumeShapeKind::Global
+        },
+        radius: radius.max(1.),
+        ..Default::default()
+    });
+    r.put(VolumeProfileBinding {
+        default_profile: default.map(uid),
+        weather: rain.into_iter().map(|n| ("rain".into(), uid(n))).collect(),
+    });
+    r
+}
+
+fn scene(entities: Vec<Record>) -> Application {
+    let mut app = Application::default();
+    app.load_scene_asset(
+        &SceneAsset {
+            entities,
+            ..Default::default()
+        },
+        320,
+        200,
+    )
+    .unwrap();
+    app
+}
+
+fn anchor(id: u32) -> VolumeListener {
+    VolumeListener {
+        mode: VolumeSampleMode::Anchor,
+        anchor: Some(SoftEntityRef::Local { source_id: id }),
+        layer_mask: 1,
+    }
+}
+
+fn fog_scene() -> Application {
+    let mut global = source(1, 0., Some(1), Some(2));
+    global.put(EnvironmentSettings {
+        weights: [("sun".into(), 3.), ("rain".into(), 1.)].into(),
+        ..Default::default()
+    });
+    let mut app = scene(vec![
+        global,
+        source(2, 5., None, Some(3)),
+        source(3, 1., Some(4), None),
+        row(4),
+    ]);
+    for (n, value) in [(1, 0.004), (2, 0.012), (3, 0.024), (4, 0.002)] {
+        profile(&mut app, n, 1, vec![fog(value)]);
+    }
+    app
+}
+
+fn close(a: f32, b: f32) {
+    assert!((a - b).abs() < 1e-6, "{a} != {b}");
+}
+
+fn fog_slot(w: &World) -> Slot<f32> {
+    w.volumes()
+        .table()
+        .unwrap()
+        .slot(POST_PROCESS, "fog_density")
+        .unwrap()
+}
+
+fn view(w: &World, view: u32, camera: Entity) -> VolumeTarget {
+    VolumeTarget::View(ViewId(view), w.entity_handle(camera).unwrap())
+}
+
+#[test]
+fn volume_forest_and_cave_follow_anchor_and_keep_camera_and_queries_independent() {
+    let mut app = fog_scene();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let player = w.source_id_to_entity[&4];
+    let camera = w.views[0].main_camera;
+    let mut outside = *w.ecs.get::<Camera>(camera).unwrap();
+    outside.pose.eye = [9., 0., 0.];
+    w.ecs.entity_mut(camera).insert((outside, anchor(4)));
+    let other = w.ecs.spawn(outside).id();
+    w.views[0].cameras.push(other);
+    let target = view(w, 1, camera);
+    let exterior = view(w, 1, other);
+    let entity = VolumeTarget::Entity(w.entity_handle(player).unwrap());
+    let request = w
+        .volume_commands()
+        .acquire(Default::default(), entity, "player", 0, 1.)
+        .unwrap();
+    w.volume_commands().request(request, POST_PROCESS).unwrap();
+    let mut values = Vec::new();
+    for (x, expected) in [
+        (9., 0.006),
+        (6., 0.0075),
+        (4., 0.009),
+        (2., 0.0055),
+        (0., 0.002),
+    ] {
+        let w = app.worlds.get_mut(&MAIN).unwrap();
+        w.ecs
+            .get_mut::<LocalTransform>(player)
+            .unwrap()
+            .0
+            .translation[0] = x;
+        app.simulate(0.25).unwrap();
+        let w = &app.worlds[&MAIN];
+        let v = w.volumes();
+        assert!(v.diagnostics.is_empty(), "{:?}", v.diagnostics);
+        let slot = fog_slot(w);
+        let value = v.read(target, slot).unwrap();
+        values.push(value);
+        close(value, expected);
+        close(v.read(exterior, slot).unwrap(), 0.006);
+        close(v.read(entity, slot).unwrap(), expected);
+        close(v.read(VolumeTarget::World, slot).unwrap(), 0.006);
+        let before = (v.stats, v.hour(), app.lifecycle.stats().active_leases);
+        let trace = v.trace(target, slot.group()).unwrap();
+        assert_eq!(trace.point.source, w.entity_handle(player));
+        let branches = &trace.sample.trace(slot).unwrap().branches;
+        assert_eq!(branches.len(), 2);
+        if x == 6. {
+            assert_eq!(branches["sun"].value, Value::Float(0.004));
+            assert_eq!(branches["rain"].value, Value::Float(0.018));
+        }
+        close(
+            v.query(slot.group(), Vec3::new(x, 0., 0.), 1)
+                .unwrap()
+                .read(slot)
+                .unwrap(),
+            expected,
+        );
+        assert_eq!(
+            before,
+            (v.stats, v.hour(), app.lifecycle.stats().active_leases)
+        );
+        assert_eq!(
+            w.ecs.get::<Camera>(camera).unwrap().pose.eye,
+            outside.pose.eye
+        );
+        close(
+            w.volume_post_process(
+                ViewId(1),
+                camera,
+                ViewLimits {
+                    android: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .settings
+            .fog_density,
+            expected,
+        );
+    }
+    println!("anchor fog = {values:?}");
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    w.ecs
+        .entity_mut(player)
+        .insert(crate::scene::streaming::SourceActivity(false));
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    assert_eq!(
+        w.volumes().point(target).unwrap().fallback,
+        Some(VolumeFallback::AnchorUnavailable)
+    );
+    close(w.volumes().read(target, fog_slot(w)).unwrap(), 0.006);
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    w.ecs
+        .entity_mut(player)
+        .remove::<crate::scene::streaming::SourceActivity>();
+    let cave = w.source_id_to_entity[&3];
+    w.ecs.get_mut::<Volume>(cave).unwrap().layer_mask = 2;
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    close(w.volumes().read(target, fog_slot(w)).unwrap(), 0.009);
+    assert_eq!(w.volumes().point(target).unwrap().fallback, None);
+}
+
+#[test]
+fn volume_weather_wait_retry_view_override_release_and_generation_revoke() {
+    let mut app = scene(vec![source(1, 0., Some(1), Some(2)), row(2)]);
+    profile(&mut app, 1, 1, vec![fog(0.01)]);
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let mut second = w.views[0].clone();
+    second.id = ViewId(2);
+    let camera = second.main_camera;
+    w.views.push(second);
+    let a = view(w, 1, camera);
+    let b = view(w, 2, camera);
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let slot = fog_slot(w);
+    let holder = VolumeHolder {
+        generation: Some(9),
+        behavior: Some(3),
+        entity: w.entity_handle(w.source_id_to_entity[&2]),
+    };
+    let handle = w
+        .volume_commands()
+        .acquire(holder, a, "director", 20, 1.)
+        .unwrap();
+    w.volume_commands().set(handle, slot, 0.05).unwrap();
+    w.volume_commands()
+        .transition([("rain".into(), 1.)].into(), 2.)
+        .unwrap();
+    close(w.volumes().read(a, slot).unwrap(), 0.01); // commands not yet committed
+    app.simulate(1.).unwrap();
+    assert!(!app.worlds[&MAIN].volumes().required_ready());
+    app.lifecycle
+        .on_failed(uid(2), ResourceKind::VolumeProfile, "offline".into(), false);
+    app.simulate(1.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    assert!(
+        w.volumes()
+            .diagnostics
+            .iter()
+            .any(|s| s.contains("offline"))
+    );
+    assert_eq!(w.volumes().weather().unwrap().get("rain"), 0.);
+    close(w.volumes().read(a, slot).unwrap(), 0.05);
+    close(w.volumes().read(b, slot).unwrap(), 0.01);
+    w.volume_commands().retry_failed();
+    app.simulate(0.).unwrap();
+    profile(&mut app, 2, 1, vec![fog(0.03)]);
+    app.simulate(1.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    assert_eq!(w.ecs.resource::<WeatherState>().progress(), 0.5);
+    assert!(w.volumes().read(a, slot).is_none());
+    let slot = fog_slot(w);
+    close(w.volumes().read(a, slot).unwrap(), 0.05);
+    close(w.volumes().read(b, slot).unwrap(), 0.02);
+    assert_eq!(
+        w.volumes()
+            .trace(a, slot.group())
+            .unwrap()
+            .sample
+            .trace(slot)
+            .unwrap()
+            .overrides[0]
+            .source,
+        "director"
+    );
+    w.volume_commands().set_weight(handle, 0.5).unwrap();
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    close(w.volumes().read(a, slot).unwrap(), 0.035);
+    assert!(w.volume_commands().release(handle));
+    app.simulate(1.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    close(w.volumes().read(a, slot).unwrap(), 0.03);
+    let handle = w
+        .volume_commands()
+        .acquire(holder, b, "director", 10, 1.)
+        .unwrap();
+    w.volume_commands().set(handle, slot, 0.2).unwrap();
+    w.volume_commands().revoke_generation(9);
+    assert!(w.volume_commands().set(handle, slot, 0.).is_err());
+    assert!(
+        w.volume_commands()
+            .acquire(holder, b, "late", 10, 1.)
+            .is_err()
+    );
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    close(w.volumes().read(b, fog_slot(w)).unwrap(), 0.03);
+}
+
+fn scale_binding(target: SoftEntityRef) -> VolumeBinding {
+    VolumeBinding {
+        declarations: vec![BindingDeclaration {
+            group: "Light".into(),
+            target,
+            rules: vec![BindingRule {
+                source: "intensity_scale".into(),
+                target: TargetKey::new(Light::KEY, "intensity"),
+                operation: Operation::Multiply,
+                weight: 1.,
+            }],
+            ..Default::default()
+        }],
+    }
+}
+
+fn lamp(intensity: f32) -> Light {
+    Light(LightData {
+        kind: LightKind::Point,
+        intensity,
+        ..Default::default()
+    })
+}
+
+fn resolved(w: &World, e: Entity) -> Option<f32> {
+    w.ecs.get::<Resolved<Light>>(e).map(|l| l.0.0.intensity)
+}
+
+fn scale(value: f32) -> ProfileGroup {
+    LightProfile {
+        intensity_scale: value,
+        ..Default::default()
+    }
+    .group("Light")
+}
+
+#[test]
+fn volume_ten_thousand_real_ecs_lights_one_program() {
+    use crate::platform::time::Instant;
+    let mut app = scene(vec![source(1, 0., Some(1), None)]);
+    profile(&mut app, 1, 1, vec![scale(0.6)]);
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let listener = VolumeListener {
+        mode: VolumeSampleMode::World,
+        ..Default::default()
+    };
+    let binding = scale_binding(SoftEntityRef::SelfEntity);
+    let lights = (0..10_000)
+        .map(|i| {
+            w.ecs
+                .spawn((
+                    lamp(100. + (i % 2) as f32 * 100.),
+                    listener.clone(),
+                    binding.clone(),
+                ))
+                .id()
+        })
+        .collect::<Vec<_>>();
+    for i in 0..4 {
+        let start = Instant::now();
+        app.simulate(1. / 60.).unwrap();
+        let elapsed = start.elapsed();
+        let w = &app.worlds[&MAIN];
+        let stats = w.volumes().stats;
+        println!("volume 10000 lights frame {i}: {elapsed:?}, {stats:?}");
+        assert_eq!(stats.programs, 1);
+        assert_eq!(stats.rebinds, if i == 0 { 10_000 } else { 0 });
+        assert_eq!(stats.writes, if i == 0 { 10_000 } else { 0 });
+        assert_eq!(stats.waiting + stats.conflicts, 0);
+        assert!(stats.cache_hits >= 9999);
+        for (j, &lamp) in lights.iter().enumerate() {
+            assert!(
+                (resolved(w, lamp).unwrap() - if j % 2 == 0 { 60. } else { 120. }).abs() < 0.00002
+            );
+        }
+    }
+}
+
+#[test]
+fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers() {
+    let mut sun = row(2);
+    sun.put(VolumeBinding {
+        declarations: vec![BindingDeclaration {
+            group: "Light".into(),
+            sampling: Some(anchor(3)),
+            accepted: vec![TargetKey::new(LocalTransform::KEY, "rotation")],
+            ..Default::default()
+        }],
+    });
+    let mut moving = source(3, 1., Some(2), None);
+    moving.put(Hierarchy {
+        parent: Some(2),
+        order: 0,
+    });
+    moving.put(LocalTransform(Transform {
+        translation: [5., 0., 0.],
+        ..Default::default()
+    }));
+    let mut region = source(1, 1., Some(1), None);
+    region.put(LocalTransform(Transform {
+        translation: [5., 0., 0.],
+        ..Default::default()
+    }));
+    let mut app = scene(vec![region, sun, moving]);
+    let rotation = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+    profile(
+        &mut app,
+        1,
+        1,
+        vec![
+            LightProfile {
+                rotation,
+                ..Default::default()
+            }
+            .group("Light"),
+        ],
+    );
+    profile(&mut app, 2, 1, vec![fog(0.006)]);
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let camera = w.views[0].main_camera;
+    w.ecs.get_mut::<Camera>(camera).unwrap().pose.eye = [0., -5., 0.];
+    let target = view(w, 1, camera);
+    let sun = w.source_id_to_entity[&2];
+    let child = w.source_id_to_entity[&3];
+    let base = *w.ecs.get::<LocalTransform>(sun).unwrap();
+    let mut previous = None;
+    for _ in 0..3 {
+        app.simulate(0.).unwrap();
+        let w = &app.worlds[&MAIN];
+        let wt = w.ecs.get::<WorldTransform>(child).unwrap();
+        assert!(
+            wt.model
+                .w_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(0., -5., 0.), 0.00001),
+            "{wt:?}"
+        );
+        assert_eq!(*w.ecs.get::<LocalTransform>(sun).unwrap(), base);
+        let tick = w
+            .ecs
+            .entity(child)
+            .get_ref::<WorldTransform>()
+            .unwrap()
+            .last_changed();
+        if let Some(prev) = previous {
+            assert_eq!(tick, prev);
+            assert_eq!(w.volumes().stats.writes, 0);
+        }
+        previous = Some(tick);
+        close(w.volumes().read(target, fog_slot(w)).unwrap(), 0.006);
+    }
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    w.ecs.entity_mut(sun).remove::<VolumeBinding>();
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    assert!(w.ecs.get::<Resolved<LocalTransform>>(sun).is_none());
+    assert_eq!(
+        w.ecs.get::<WorldTransform>(child).unwrap().model.w_axis.x,
+        5.
+    );
+    close(
+        w.volumes().read(target, fog_slot(w)).unwrap(),
+        w.post_process.fog_density,
+    );
+}
+
+#[test]
+fn volume_local_central_declaration_tracks_target_once_and_restores_components() {
+    let mut region = source(1, 1., Some(1), None);
+    let mut central = scale_binding(SoftEntityRef::Local { source_id: 2 });
+    central.declarations[0].sampling = Some(VolumeListener::default());
+    region.put(central.clone());
+    let mut light = row(2);
+    light.put(lamp(100.));
+    light.put(LocalTransform(Transform {
+        translation: [2., 0., 0.],
+        ..Default::default()
+    }));
+    let mut app = scene(vec![region, light]);
+    profile(&mut app, 1, 1, vec![scale(0.6)]);
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let e = w.source_id_to_entity[&2];
+    let owner = w.source_id_to_entity[&1];
+    close(resolved(w, e).unwrap(), 80.);
+    let trace = w.trace_volume_binding::<Light>(e).unwrap();
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0].operation, Operation::Multiply);
+    close(trace[0].trace.candidates[0].weight, 0.5);
+    assert_eq!(trace[0].trace.point.source, w.entity_handle(e));
+    w.ecs.entity_mut(e).remove::<Light>();
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    assert!(resolved(w, e).is_none());
+    assert_eq!(w.volumes().stats.waiting, 1);
+    w.ecs.entity_mut(e).insert(lamp(200.));
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    close(resolved(w, e).unwrap(), 160.);
+    w.ecs.get_mut::<LocalTransform>(e).unwrap().0.translation[0] = 4.;
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    assert!(resolved(w, e).is_none());
+    w.ecs.get_mut::<Volume>(owner).unwrap().blend_distance = 6.;
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    close(resolved(w, e).unwrap(), 160.);
+    w.ecs.get_mut::<Volume>(owner).unwrap().enabled = false;
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    assert!(resolved(w, e).is_none());
+    assert_eq!(w.ecs.get::<Light>(e).unwrap().0.intensity, 200.);
+}
+
+#[test]
+fn volume_cross_cell_arrival_unload_reload_removes_waiters_and_late_assets() {
+    for target_first in [true, false] {
+        let mut app = scene(vec![row(1)]);
+        let mut declaration = source(2, 0., Some(1), None);
+        declaration.put(scale_binding(SoftEntityRef::Local { source_id: 3 }));
+        let mut light = row(3);
+        light.put(lamp(100.));
+        let cell = |id, row| CellAsset {
+            name: format!("cell-{id}"),
+            cell_id: CellId(id),
+            entities: vec![row],
+            ..Default::default()
+        };
+        let a = cell(10, declaration);
+        let b = cell(11, light);
+        let mount = |app: &mut Application, file: &CellAsset| {
+            app.worlds
+                .get_mut(&MAIN)
+                .unwrap()
+                .mount_cell(file, &app.assets, TargetId(1))
+                .unwrap()[0]
+        };
+        let unmount = |app: &mut Application, id| {
+            app.worlds
+                .get_mut(&MAIN)
+                .unwrap()
+                .unmount_cell(CellId(id), Some(&mut app.lifecycle));
+        };
+        let (first, second) = if target_first { (&b, &a) } else { (&a, &b) };
+        mount(&mut app, first);
+        app.simulate(0.).unwrap();
+        assert_eq!(
+            app.worlds[&MAIN].volumes().stats.waiting,
+            usize::from(!target_first)
+        );
+        mount(&mut app, second);
+        app.simulate(0.).unwrap();
+        let w = &app.worlds[&MAIN];
+        let old = w.resolve_instance_path(&[3]).unwrap();
+        let handle = w.entity_handle(old).unwrap();
+        assert!(resolved(w, old).is_none());
+        unmount(&mut app, 10);
+        app.simulate(0.).unwrap();
+        assert_eq!(
+            app.lifecycle
+                .entry(uid(1), ResourceKind::VolumeProfile)
+                .map_or(0, |e| e.ref_count),
+            0
+        );
+        profile(&mut app, 1, 1, vec![scale(0.5)]);
+        app.simulate(0.).unwrap();
+        assert!(resolved(&app.worlds[&MAIN], old).is_none());
+        mount(&mut app, &a);
+        app.simulate(0.).unwrap();
+        close(resolved(&app.worlds[&MAIN], old).unwrap(), 50.);
+        unmount(&mut app, 11);
+        app.simulate(0.).unwrap();
+        assert_eq!(app.worlds[&MAIN].volumes().stats.waiting, 1);
+        let new = mount(&mut app, &b);
+        app.simulate(0.).unwrap();
+        let w = &app.worlds[&MAIN];
+        assert_ne!(new, old);
+        assert!(w.resolve_entity(handle).is_none());
+        close(resolved(w, new).unwrap(), 50.);
+        unmount(&mut app, 10);
+        app.simulate(0.).unwrap();
+        let w = &app.worlds[&MAIN];
+        assert_eq!(w.volumes().stats.waiting, 0);
+        assert!(resolved(w, new).is_none());
+        assert_eq!(app.lifecycle.stats().active_leases, 0);
+    }
+}
+
+#[test]
+fn volume_preview_world_rebuild_and_play_keep_inputs_isolated() {
+    use crate::gameplay::{PlayConfig, WORLD_PLAY};
+    let mut root = row(1);
+    root.put(EnvironmentSettings {
+        hour: 5.,
+        speed: 3600.,
+        ..Default::default()
+    });
+    let asset = SceneAsset {
+        entities: vec![root],
+        ..Default::default()
+    };
+    let mut app = Application::default();
+    app.load_scene_asset(&asset, 320, 200).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    w.set_source_editing(true);
+    w.volume_commands().seek(10.).unwrap();
+    app.simulate(0.5).unwrap();
+    assert_eq!(app.worlds[&MAIN].volumes().hour(), 10.);
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    w.volume_commands().preview_step(0.5).unwrap();
+    let stale = w
+        .volume_commands()
+        .acquire(Default::default(), VolumeTarget::World, "old", 0, 1.)
+        .unwrap();
+    app.simulate(1.).unwrap();
+    assert_eq!(app.worlds[&MAIN].volumes().hour(), 10.5);
+    app.start_play_session(
+        PlayConfig {
+            world_id: WORLD_PLAY,
+            ..Default::default()
+        },
+        None,
+        &asset,
+        320,
+        200,
+    )
+    .unwrap();
+    app.simulate(0.25).unwrap();
+    assert_eq!(app.worlds[&WORLD_PLAY].volumes().hour(), 5.25);
+    app.play_session_mut().unwrap().set_paused(true);
+    app.simulate(2.).unwrap();
+    assert_eq!(app.worlds[&WORLD_PLAY].volumes().hour(), 5.25);
+    assert_eq!(app.worlds[&MAIN].volumes().hour(), 10.5);
+    app.stop_play_session(Some(MAIN));
+    app.simulate(1.).unwrap();
+    assert_eq!(app.worlds[&MAIN].volumes().hour(), 10.5);
+    assert!(!app.worlds.contains_key(&WORLD_PLAY));
+    app.load_world_in_slot(MAIN, &asset, 320, 200).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    assert!(!w.volume_commands().release(stale));
+    assert_eq!(w.ecs.resource::<WorldClock>().hour(), 5.);
+}
+
+#[test]
+fn volume_native_and_dynamic_requests_share_tracks_and_keep_last_good_reload() {
+    let mut app = scene(vec![source(1, 0., Some(1), None)]);
+    let g = TypeKey::Native("game.forest".into());
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    w.volume_commands()
+        .set_registry(VolumeRegistry {
+            definitions: vec![Definition::new(
+                g.clone(),
+                1,
+                vec![FieldDefinition::new("density", Value::Float(0.))],
+            )],
+            groups: vec![("Forest".into(), g.clone(), 1)],
+        })
+        .unwrap();
+    w.volume_commands().set_paused(true);
+    let dynamic = ProfileGroup {
+        id: "Forest".into(),
+        type_key: g,
+        version: 1,
+        fields: vec![ProfileField {
+            key: "density".into(),
+            enabled: true,
+            source: FieldSource::Track(Track {
+                interpolation: Interpolation::Linear,
+                keys: vec![
+                    Keyframe {
+                        hour: 23.,
+                        value: Value::Float(2.),
+                    },
+                    Keyframe {
+                        hour: 1.,
+                        value: Value::Float(6.),
+                    },
+                ],
+            }),
+        }],
+    };
+    let live = vec![dynamic.clone(), scale(0.5)];
+    profile(&mut app, 1, 1, live.clone());
+    app.simulate(1.).unwrap();
+    let w = &app.worlds[&MAIN];
+    let v = w.volumes();
+    let table = v.table().unwrap();
+    let slot = table.slot::<Value>("Forest", "density").unwrap();
+    let typed = LightProfile::INTENSITY_SCALE.slot(table, "Light").unwrap();
+    assert_eq!(v.read(VolumeTarget::World, slot), Some(Value::Float(4.)));
+    assert_eq!(v.read(VolumeTarget::World, typed), Some(0.5));
+    assert_eq!(v.stats.track_samples, 1);
+    app.simulate(2.).unwrap();
+    assert_eq!(app.worlds[&MAIN].volumes().stats.track_samples, 0);
+    let mut bad = dynamic;
+    bad.fields[0].key = "missing".into();
+    profile(&mut app, 1, 2, vec![bad]);
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    assert!(
+        w.volumes()
+            .diagnostics
+            .iter()
+            .any(|e| e.contains("missing"))
+    );
+    assert_eq!(
+        w.volumes().read(VolumeTarget::World, slot),
+        Some(Value::Float(4.))
+    );
+    w.volume_commands().seek(1.).unwrap();
+    profile(&mut app, 1, 3, live);
+    app.simulate(0.).unwrap();
+    let v = app.worlds[&MAIN].volumes();
+    assert!(v.read(VolumeTarget::World, slot).is_none());
+    let current = v.table().unwrap().slot::<f32>("Forest", "density").unwrap();
+    assert_eq!(v.read(VolumeTarget::World, current), Some(6.));
+}
+
+#[test]
+fn volume_binding_uses_per_target_base_and_environment_in_the_same_frame() {
+    let mut region = source(1, 0., Some(1), None);
+    region.put(Volume {
+        weight: 0.5,
+        ..Default::default()
+    });
+    let mut app = scene(vec![region]);
+    profile(
+        &mut app,
+        1,
+        1,
+        vec![
+            LightProfile {
+                intensity: 10.,
+                ambient_intensity: 2.,
+                ..Default::default()
+            }
+            .group("Light"),
+        ],
+    );
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let binding = VolumeBinding {
+        declarations: vec![BindingDeclaration {
+            group: "Light".into(),
+            accepted: vec![
+                TargetKey::new(Light::KEY, "intensity"),
+                TargetKey::new(Environment::KEY, "ambient_intensity"),
+            ],
+            ..Default::default()
+        }],
+    };
+    let entities = [100., 200.].map(|base| {
+        w.ecs
+            .spawn((lamp(base), Environment::default(), binding.clone()))
+            .id()
+    });
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    for (entity, expected) in entities.into_iter().zip([55., 105.]) {
+        close(resolved(w, entity).unwrap(), expected);
+        close(
+            w.ecs
+                .get::<Resolved<Environment>>(entity)
+                .unwrap()
+                .0
+                .ambient_intensity,
+            1.125,
+        );
+    }
+}
+
+#[test]
+#[cfg(all(feature = "multi_threaded", not(target_arch = "wasm32")))]
+fn volume_parallel_and_serial_replay_have_identical_weights_values_and_commits() {
+    type Frame = (Vec<u32>, Vec<u32>, Vec<(&'static str, Entity)>);
+    fn replay(parallel: bool) -> Vec<Frame> {
+        let mut app = fog_scene();
+        let w = app.worlds.get_mut(&MAIN).unwrap();
+        w.set_parallel_frame_systems(parallel);
+        let lamps = (0..32)
+            .map(|i| {
+                w.ecs
+                    .spawn((
+                        lamp((i + 1) as f32),
+                        LocalTransform(Default::default()),
+                        scale_binding(SoftEntityRef::SelfEntity),
+                    ))
+                    .id()
+            })
+            .collect::<Vec<_>>();
+        profile(&mut app, 3, 1, vec![fog(0.024), scale(0.25)]);
+        let mut replay = Vec::new();
+        for x in [9., 6., 4., 2., 0., 6., 9.] {
+            let w = app.worlds.get_mut(&MAIN).unwrap();
+            for &e in &lamps {
+                w.ecs.get_mut::<LocalTransform>(e).unwrap().0.translation[0] = x;
+            }
+            app.simulate(0.02).unwrap();
+            let w = &app.worlds[&MAIN];
+            let v = w.volumes();
+            let slot = fog_slot(w);
+            let trace = v.trace_at(slot.group(), Vec3::new(x, 0., 0.), 1).unwrap();
+            let weights = trace
+                .candidates
+                .iter()
+                .map(|c| c.weight.to_bits())
+                .collect();
+            let mut values = vec![trace.sample.read(slot).unwrap().to_bits()];
+            values.extend(
+                lamps
+                    .iter()
+                    .map(|&e| resolved(w, e).unwrap_or(0.).to_bits()),
+            );
+            replay.push((weights, values, v.committed.clone()));
+        }
+        replay
+    }
+    let serial = replay(false);
+    assert_eq!(serial[1].2.len(), 32);
+    assert_eq!(serial, replay(true));
+}
+
+#[test]
+fn volume_holder_destruction_view_close_and_behavior_end_restore_the_current_base() {
+    let mut app = scene(vec![row(1)]);
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let slot = fog_slot(w);
+    let mut second = w.views[0].clone();
+    second.id = ViewId(2);
+    w.views.push(second);
+    let view = view(w, 2, w.views[0].main_camera);
+    let e = w.ecs.spawn_empty().id();
+    let owner = VolumeHolder {
+        entity: w.entity_handle(e),
+        ..Default::default()
+    };
+    let behavior = VolumeHolder {
+        behavior: Some(5),
+        ..Default::default()
+    };
+    let world = w
+        .volume_commands()
+        .acquire(owner, VolumeTarget::World, "owner", 1, 1.)
+        .unwrap();
+    let local = w
+        .volume_commands()
+        .acquire(Default::default(), view, "preview", 2, 1.)
+        .unwrap();
+    let effect = w
+        .volume_commands()
+        .acquire(behavior, VolumeTarget::World, "script", 3, 1.)
+        .unwrap();
+    for (handle, value) in [(world, 0.1), (local, 0.2), (effect, 0.3)] {
+        w.volume_commands().set(handle, slot, value).unwrap();
+    }
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    close(w.volumes().read(view, slot).unwrap(), 0.3);
+    w.volume_commands().release_behavior(behavior);
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    close(w.volumes().read(view, slot).unwrap(), 0.2);
+    close(w.volumes().read(VolumeTarget::World, slot).unwrap(), 0.1);
+    w.ecs.despawn(e);
+    w.views.pop();
+    w.post_process.fog_density = 0.04;
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    assert!(w.volumes().read(view, slot).is_none());
+    close(w.volumes().read(VolumeTarget::World, slot).unwrap(), 0.04);
+    for handle in [effect, local, world] {
+        assert!(!w.volume_commands().release(handle));
+    }
+}
+
+#[test]
+fn volume_registry_swap_validates_live_routes_before_replacing_slots() {
+    let mut app = scene(vec![source(1, 0., Some(1), None)]);
+    let key = TypeKey::Native("game.street".into());
+    let mut definition = crate::binding::definitions().remove(0);
+    definition.key = key.clone();
+    let mut project = VolumeRegistry {
+        definitions: vec![definition],
+        groups: vec![("Street".into(), key.clone(), 1)],
+    };
+    let mut group = scale(0.5);
+    group.id = "Street".into();
+    group.type_key = key;
+    let mut b = scale_binding(SoftEntityRef::SelfEntity);
+    b.declarations[0].group = "Street".into();
+    profile(&mut app, 1, 1, vec![group]);
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    w.volume_commands().set_registry(project.clone()).unwrap();
+    let e = w.ecs.spawn((lamp(100.), b)).id();
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let generation = w.volumes().table().unwrap().generation();
+    close(resolved(w, e).unwrap(), 50.);
+    project.definitions[0]
+        .fields
+        .iter_mut()
+        .find(|f| f.key == "intensity_scale")
+        .unwrap()
+        .semantic = "intensity".into();
+    w.volume_commands().set_registry(project).unwrap();
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    assert!(
+        w.volumes()
+            .diagnostics
+            .iter()
+            .any(|e| e.contains("intensity_scale")),
+        "{:?}",
+        w.volumes().diagnostics
+    );
+    assert_eq!(w.volumes().table().unwrap().generation(), generation);
+    close(resolved(w, e).unwrap(), 50.);
+    assert_eq!(w.volumes().stats.rebinds, 0);
+}
+
+#[test]
+fn volume_conflict_appears_and_clears_without_losing_the_other_owner() {
+    let mut central = source(1, 0., Some(1), None);
+    central.put(scale_binding(SoftEntityRef::Local { source_id: 2 }));
+    let mut target = row(2);
+    target.put(lamp(100.));
+    target.put(scale_binding(SoftEntityRef::SelfEntity));
+    let mut app = scene(vec![central, target]);
+    profile(&mut app, 1, 1, vec![scale(0.5)]);
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let e = w.source_id_to_entity[&2];
+    close(resolved(w, e).unwrap(), 50.);
+    assert_eq!(
+        w.trace_volume_binding::<Light>(e).unwrap()[0].owners.len(),
+        2
+    );
+    let mut conflict = scale_binding(SoftEntityRef::SelfEntity);
+    conflict.declarations[0].sampling = Some(VolumeListener {
+        layer_mask: 2,
+        ..Default::default()
+    });
+    w.ecs.entity_mut(e).insert(conflict);
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    assert_eq!(w.volumes().stats.conflicts, 1);
+    assert!(resolved(w, e).is_none());
+    w.ecs.entity_mut(e).remove::<VolumeBinding>();
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    close(resolved(w, e).unwrap(), 50.);
+    assert_eq!(w.volumes().stats.conflicts, 0);
+}
+
+#[test]
+fn volume_runtime_owner_without_a_persistent_id_resolves_in_its_file() {
+    let mut target = row(2);
+    target.put(lamp(100.));
+    let mut app = scene(vec![source(1, 0., Some(1), None), target]);
+    profile(&mut app, 1, 1, vec![scale(0.5)]);
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let owner = w
+        .ecs
+        .spawn((
+            crate::scene::CellMembership(CellId::PERSISTENT),
+            crate::scene::RuntimeVolumeKey(42),
+            Volume::default(),
+            VolumeShape::default(),
+            scale_binding(SoftEntityRef::Local { source_id: 2 }),
+        ))
+        .id();
+    let e = w.source_id_to_entity[&2];
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    close(resolved(w, e).unwrap(), 50.);
+    w.ecs.despawn(owner);
+    app.simulate(0.).unwrap();
+    assert_eq!(resolved(&app.worlds[&MAIN], e), None);
+}

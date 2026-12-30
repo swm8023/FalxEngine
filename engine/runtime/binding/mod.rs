@@ -7,6 +7,8 @@
 mod builtins;
 mod declaration;
 mod fields;
+mod graph;
+pub(crate) use graph::{Changes, Graph, collect_changes};
 mod program;
 
 pub use builtins::*;

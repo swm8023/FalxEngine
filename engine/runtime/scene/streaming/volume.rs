@@ -1,5 +1,6 @@
 //! Read-only placement resolution for listeners, binding targets and sources.
 use super::demand;
+mod index;
 use crate::{
     ecs::{Component, Entity},
     foundation::math::Vec3,
@@ -8,6 +9,8 @@ use crate::{
         VolumeShapeKind, World, WorldTransform,
     },
 };
+pub(crate) use index::Index;
+pub use index::VolumeCandidate;
 
 /// Runtime spawners supply a stable, unique key. It never enters a Record.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]

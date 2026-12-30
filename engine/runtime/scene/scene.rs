@@ -255,8 +255,8 @@ pub struct GameView {
 /// Use this for references that can survive a world switch or a slot reload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EntityHandle {
-    instance: WorldInstanceId,
-    entity: Entity,
+    pub(crate) instance: WorldInstanceId,
+    pub(crate) entity: Entity,
 }
 
 pub struct World {
@@ -280,12 +280,14 @@ impl World {
     pub fn new(id: WorldId) -> Self {
         let mut ecs = EcsWorld::new();
         ecs.insert_resource(streaming::level::MountedFiles::default());
+        let instance_id = WorldInstanceId::next();
+        crate::volume::init(&mut ecs, instance_id);
         Self {
             post_process: Default::default(),
             bypass_post_process: false,
             global_params: GlobalRenderParams::default(),
             id,
-            instance_id: WorldInstanceId::next(),
+            instance_id,
             ecs,
             systems: Schedule::default(),
             frame_systems: None,
@@ -841,6 +843,7 @@ impl World {
     /// Releases every active `AssetLease` held by entities or streaming cells in this `World`
     /// (called prior to dropping/replacing the world on `load_scene` or PIE stop).
     pub fn release_all_leases(&mut self, lifecycle: &mut AssetLifecycleManager) {
+        crate::volume::release(&mut self.ecs, lifecycle);
         self.release_file_leases(lifecycle);
         streaming::demand::release(&mut self.ecs, lifecycle);
         streaming::lod_cut::release_pending(&mut self.ecs, lifecycle);
@@ -1081,6 +1084,7 @@ impl World {
     ) -> Result<Self> {
         let id = self.id;
         let world = &mut self;
+        crate::volume::init_root(world)?;
         let main_cam = match main_camera {
             Some(c) => c,
             None => {
@@ -1165,6 +1169,7 @@ impl World {
             store,
             target,
         )?;
+        crate::volume::init_root(&mut world)?;
 
         let main_cam = match main_camera {
             Some(c) => c,

@@ -130,8 +130,12 @@ fn v8_level_from_mount_keeps_local_tables_and_placement() {
         payload: entry.encode().unwrap(),
         dependencies: vec![],
     });
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../build/verification/ecs-v2-d-world");
+    let dir = std::env::var_os("FALX_TEST_VERIFICATION_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/verification")
+        })
+        .join("ecs-v2-d-world");
     std::fs::create_dir_all(&dir).unwrap();
     let path = format!("map-{}.fpak", std::process::id());
     let package = PakV3Writer::write(1, &[], &entries).unwrap();
@@ -2175,4 +2179,135 @@ fn partitioned_level_load_pin_and_nested_entity_holds_are_per_placement() {
             .entry(uid("outpost"), ResourceKind::Scene)
             .is_none()
     );
+}
+
+#[test]
+fn volume_declarations_follow_repeated_level_activity_and_detached_target() {
+    use super::edit_residency::{EditAddress, ResidenceAction, ResidenceEdit};
+    use crate::{
+        binding::{BindingDeclaration, Resolved, TargetKey, VolumeBinding},
+        environment::{EnvironmentSettings, WorldClock},
+        fileloader::ecs_asset::FalxComponent,
+        scene::{Light, SoftEntityRef, Volume, VolumeShape},
+        volume::VolumeTarget,
+    };
+    let (mut world, store, _) = fixture(AssetLoadMode::Auto);
+    let mut owner = entity(17, 0, 6.);
+    owner.put(Volume::default());
+    owner.put(VolumeShape::default());
+    owner.put(EnvironmentSettings {
+        hour: 17.,
+        speed: 0.,
+        ..Default::default()
+    });
+    owner.put(crate::scene::components::DataLayersSpec {
+        layers: vec!["night".into()],
+    });
+    owner.put(VolumeBinding {
+        declarations: vec![BindingDeclaration {
+            target: SoftEntityRef::Local { source_id: 18 },
+            group: "Light".into(),
+            accepted: vec![TargetKey::new(Light::KEY, "intensity")],
+            ..Default::default()
+        }],
+    });
+    let mut target = entity(18, 1, 10.);
+    target.put(Light(Default::default()));
+    store.upsert_scene(
+        uid("outpost"),
+        Arc::new(SceneAsset {
+            name: "outpost".into(),
+            entities: vec![owner, target],
+            ..Default::default()
+        }),
+    );
+    let id = world.id;
+    let west = world.source_id_to_entity[&2];
+    world.volume_commands().set_speed(3600.).unwrap();
+    camera(&mut world, 269.);
+    let mut app = crate::application::Application::default();
+    app.assets = store;
+    app.worlds.insert(id, world);
+    app.simulate(1.).unwrap();
+    let w = app.worlds.get_mut(&id).unwrap();
+    let east_lamp = w.resolve_instance_path(&[1, 18]).unwrap();
+    assert!(!demand::active(&w.ecs, east_lamp));
+    let slot = w
+        .volumes()
+        .table()
+        .unwrap()
+        .slot::<f32>("Light", "intensity")
+        .unwrap();
+    let handle = w
+        .volume_commands()
+        .acquire(Default::default(), VolumeTarget::World, "sun", 0, 1.)
+        .unwrap();
+    w.volume_commands().set(handle, slot, 42.).unwrap();
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&id).unwrap();
+    assert!(w.ecs.get::<Resolved<Light>>(east_lamp).is_none());
+    assert!(w.load_level(west));
+    camera(w, 300.);
+    app.simulate(1.).unwrap();
+    let w = app.worlds.get_mut(&id).unwrap();
+    assert_eq!(w.ecs.resource::<WorldClock>().hour(), 2.);
+    let west_lamp = w.resolve_instance_path(&[2, 18]).unwrap();
+    for lamp in [east_lamp, west_lamp] {
+        assert_eq!(
+            w.ecs.get::<Resolved<Light>>(lamp).unwrap().0.0.intensity,
+            42.
+        );
+    }
+    let east_owner = w.resolve_instance_path(&[1, 17]).unwrap();
+    w.ecs
+        .entity_mut(east_owner)
+        .remove::<crate::scene::components::DataLayersSpec>();
+    assert!(
+        w.streaming_state_mut()
+            .unwrap()
+            .set_data_layer("night", false)
+    );
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&id).unwrap();
+    assert!(w.ecs.get::<Resolved<Light>>(west_lamp).is_none());
+    assert!(w.ecs.get::<Resolved<Light>>(east_lamp).is_some());
+    assert!(
+        w.streaming_state_mut()
+            .unwrap()
+            .set_data_layer("night", true)
+    );
+    app.simulate(0.).unwrap();
+    let w = app.worlds.get_mut(&id).unwrap();
+    assert!(w.ecs.get::<Resolved<Light>>(west_lamp).is_some());
+    let instance = w.instance_id;
+    camera(w, 0.);
+    assert!(app.dispatch(ResidenceEdit {
+        world: id,
+        instance,
+        address: EditAddress {
+            map: uid("outpost"),
+            path: vec![1, 18]
+        },
+        change: 1,
+        action: ResidenceAction::Detach,
+    }));
+    app.simulate(1.).unwrap();
+    let w = app.worlds.get_mut(&id).unwrap();
+    assert!(w.ecs.get::<CellMembership>(east_lamp).is_none());
+    assert!(w.ecs.get::<Resolved<Light>>(east_lamp).is_none());
+    assert!(w.ecs.get::<Resolved<Light>>(west_lamp).is_some());
+    camera(w, 300.);
+    app.simulate(1.).unwrap();
+    let w = &app.worlds[&id];
+    assert_eq!(w.resolve_instance_path(&[1, 18]), Some(east_lamp));
+    assert_eq!(
+        w.ecs
+            .get::<Resolved<Light>>(east_lamp)
+            .unwrap()
+            .0
+            .0
+            .intensity,
+        42.
+    );
+    assert_eq!(w.ecs.resource::<WorldClock>().hour(), 4.);
 }

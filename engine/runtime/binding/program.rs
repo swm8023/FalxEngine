@@ -181,6 +181,21 @@ impl<C: BindingTarget> Bound<C> {
     pub fn routes(&self) -> &[Route] {
         &self.routes
     }
+
+    /// Replay one selected target on demand, using the exact same operand
+    /// baselines as execution. The scratch copy is never written to the ECS.
+    pub(crate) fn inspect(
+        &self,
+        entity: Entity,
+        base: &C,
+        mut sample: impl FnMut(SampleRequest<'_>) -> Result<Arc<Snapshot>>,
+    ) -> Result<()> {
+        let mut out = base.clone();
+        for (step, route) in self.program.iter().zip(&self.routes) {
+            (step.0)(entity, route, base, &mut out, &mut sample)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Component, Clone, Debug, PartialEq)]
@@ -299,6 +314,7 @@ pub struct Execution {
     pub writes: usize,
     pub removed: usize,
     pub errors: Vec<(Entity, Error)>,
+    pub committed: Vec<Entity>,
 }
 
 /// Run one typed batch, then publish changes. A failed group drops its previous
@@ -343,7 +359,9 @@ pub fn execute<C: BindingTarget>(
             changes.push((entity, next, missing, old.is_some()));
         }
     }
+    changes.sort_unstable_by_key(|(entity, ..)| *entity);
     for (entity, next, missing, published) in changes {
+        execution.committed.push(entity);
         let mut entity = world.entity_mut(entity);
         if missing {
             entity.remove::<Bound<C>>();

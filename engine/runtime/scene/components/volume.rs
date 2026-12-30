@@ -428,6 +428,10 @@ impl VolumeFalloff {
 }
 
 impl Volume {
+    pub(crate) fn weight_at_distance(&self, distance: f32) -> f32 {
+        self.weight.clamp(0., 1.) * self.falloff.factor(distance, self.blend_distance)
+    }
+
     /// Pass `None` for a World sample. Streaming activity is checked by the
     /// owning World, independently of this geometric and layer test.
     pub fn effective_weight(
@@ -446,10 +450,7 @@ impl Volume {
         let Some(point) = position.filter(|p| p.is_finite()) else {
             return 0.;
         };
-        weight
-            * self
-                .falloff
-                .factor(shape.distance(point), self.blend_distance)
+        self.weight_at_distance(shape.distance(point))
     }
 }
 

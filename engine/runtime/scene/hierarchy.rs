@@ -458,6 +458,72 @@ fn visit(ecs: &mut EcsWorld, entity: Entity, parent_model: Affine3) {
     }
 }
 
+type DerivedPose = crate::binding::Resolved<Pose>;
+
+/// Previous derived matrices are still available to streaming. Recompose only
+/// their subtrees from local bases for the simultaneous pose sampling pass.
+pub(crate) fn pose_roots(ecs: &mut EcsWorld) -> Vec<Entity> {
+    ecs.query_filtered::<Entity, With<DerivedPose>>()
+        .iter(ecs)
+        .collect()
+}
+
+pub(crate) fn pose_matrices(
+    ecs: &EcsWorld,
+    roots: &[Entity],
+    derived: bool,
+) -> std::collections::HashMap<Entity, Affine3> {
+    let roots = roots.iter().copied().collect::<HashSet<_>>();
+    let mut matrices = std::collections::HashMap::new();
+    let mut stack = Vec::new();
+    'roots: for &root in &roots {
+        let parent = ecs.get::<Parent>(root).map(Parent::parent);
+        let mut cursor = parent;
+        while let Some(p) = cursor {
+            if roots.contains(&p) {
+                continue 'roots;
+            }
+            cursor = ecs.get::<Parent>(p).map(Parent::parent);
+        }
+        let model = parent
+            .and_then(|p| ecs.get::<WorldTransform>(p))
+            .map_or(Affine3::IDENTITY, |t| t.model);
+        stack.push((root, model));
+        while let Some((e, parent_model)) = stack.pop() {
+            let Some(base) = ecs.get::<Pose>(e) else {
+                continue;
+            };
+            let local = if derived {
+                ecs.get::<DerivedPose>(e).map_or(base, |p| &p.0)
+            } else {
+                base
+            };
+            let basis = placed_parent(parent_model, e, self::parent(ecs, e), |id| ecs.get(id));
+            let model = compose(basis, local);
+            matrices.insert(e, model);
+            stack.extend(children(ecs, e).iter().map(|&child| (child, model)));
+        }
+    }
+    matrices
+}
+
+/// Include former roots so that removing the last writer restores this frame's base.
+pub(crate) fn publish_poses(ecs: &mut EcsWorld, mut roots: Vec<Entity>) {
+    roots.extend(pose_roots(ecs));
+    if roots.is_empty() {
+        return;
+    }
+    let matrices = pose_matrices(ecs, &roots, true);
+    let mut changed = matrices
+        .into_iter()
+        .filter(|(e, m)| ecs.get::<WorldTransform>(*e).is_none_or(|w| w.model != *m))
+        .collect::<Vec<_>>();
+    changed.sort_unstable_by_key(|&(e, _)| e);
+    for (e, model) in changed {
+        ecs.entity_mut(e).insert(WorldTransform { model });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

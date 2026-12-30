@@ -190,7 +190,7 @@ impl World {
         self.ecs.resource_mut::<MountedFiles>().editing = editing;
     }
 
-    pub(in crate::scene) fn source_editing(&self) -> bool {
+    pub(crate) fn source_editing(&self) -> bool {
         self.ecs.resource::<MountedFiles>().editing
     }
 
@@ -467,6 +467,9 @@ impl World {
         store: &AssetStore,
         lifecycle: &mut AssetLifecycleManager,
     ) {
+        // Publish the initial baseline for the first Gameplay update. There
+        // is no simulation delta or active binding set until the first frame.
+        crate::volume::publish(self, store, lifecycle);
         let Some(state) = self.streaming_state() else {
             return;
         };
