@@ -333,7 +333,7 @@
         "T09"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t10",
       "worktree": ".worktree/volume-system-t10",
       "ownedFiles": [
@@ -362,7 +362,10 @@
       "verify": "cargo test --release --locked -p falx-editor --lib volume && cargo test --release --locked -p falx-cli volume && cargo check --release --locked -p falx-editor-win && cargo check --release --locked --target wasm32-unknown-unknown -p falx-editor && npm run editor:typecheck",
       "sessionId": "01a2c4e6-29d3-7602-bff0-5bf1c2dd90a1",
       "lastMessageId": 2,
-      "baseCommit": "acac3d174cc7226fdfad12d06e89328d6a697fac"
+      "baseCommit": "acac3d174cc7226fdfad12d06e89328d6a697fac",
+      "commit": "e4c51340eddb8d01f7baa212f7fdc8d151c79351",
+      "workerCommit": "08514b9aae27a3a1f592687a4f9f0604e1b0c682",
+      "verification": "返工后复跑编辑器 Volume 8 项、全库 42 项，CLI 7 项通过，默认忽略 1 项 Wasm 生命周期。运行时 volume 与 binding 合并筛选在默认和无默认特性下分别通过 99 和 98 项。Windows、Wasm 编译检查、前端类型检查与 3 项共享命令测试通过。未订阅实体使用 World 掩码 1 得到 0.25，实体覆盖为 1.25，位置查询仍为 0.25。方向光与点光强度分别为 50 和 25，姿态和亮度按各自实际采样点追踪。双端 GUI 留待 T13。"
     },
     {
       "id": "T11",
