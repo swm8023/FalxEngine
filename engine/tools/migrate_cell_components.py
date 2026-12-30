@@ -220,6 +220,28 @@ def migrate(source):
     return result.replace("\n", newline).encode("utf8")
 
 
+def _copy_windows_permissions(path, draft):
+    # A rename preserves the temporary folder's private access rules. Copy
+    # the source DACL, including inherited entries, before committing any file.
+    import ctypes
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    dacl = 0x04  # DACL_SECURITY_INFORMATION
+    args = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID]
+    api.GetFileSecurityW.argtypes = args + [wintypes.DWORD, wintypes.LPDWORD]
+    api.SetFileSecurityW.argtypes = args
+    needed = wintypes.DWORD()
+    api.GetFileSecurityW(str(path), dacl, None, 0, ctypes.byref(needed))
+    if not needed.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    descriptor = ctypes.create_string_buffer(needed.value)
+    if not api.GetFileSecurityW(str(path), dacl, descriptor, len(descriptor), ctypes.byref(needed)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not api.SetFileSecurityW(str(draft), dacl, descriptor):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def _write(changes):
     # Stage every result before replacing any source. Keep temporary files
     # out of assets, where watchers can otherwise import them as new files.
@@ -229,6 +251,8 @@ def _write(changes):
         for index, path in enumerate(changes):
             draft = Path(folder) / str(index)
             draft.write_bytes(changes[path][1])
+            if sys.platform == "win32":
+                _copy_windows_permissions(path, draft)
             shutil.copymode(path, draft)
             staged[path] = draft
         for path, (source, _) in changes.items():

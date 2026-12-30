@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 from pathlib import Path
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -96,6 +97,22 @@ class MigrationTests(unittest.TestCase):
         self.run_tool("--check", self.project)
         self.assertEqual((self.scene.read_bytes(), self.scene.stat().st_mtime_ns), (result, stamp))
         self.assertEqual(ui.read_bytes(), b"# unrelated UI")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows file permissions")
+    def test_write_preserves_source_permissions(self):
+        import subprocess
+        from migrate_cell_components import WORK, _write
+
+        # The project inherits its directory permissions. On Python 3.13+
+        # TemporaryDirectory uses a private ACL for the staging directory.
+        with tempfile.NamedTemporaryFile(dir=WORK, delete=False) as file:
+            file.write(LEGACY_SCENE.encode())
+        path = Path(file.name)
+        self.addCleanup(path.unlink, missing_ok=True)
+        before = subprocess.check_output(["icacls.exe", str(path)])
+        _write({path: (path.read_bytes(), MIGRATED_SCENE.encode())})
+        self.assertEqual(path.read_bytes(), MIGRATED_SCENE.encode())
+        self.assertEqual(subprocess.check_output(["icacls.exe", str(path)]), before)
 
     def test_expanded_tables_comments_and_omitted_defaults(self):
         self.scene.write_bytes((HEADER + f'''
