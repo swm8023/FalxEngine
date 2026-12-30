@@ -94,4 +94,21 @@ node --test engine/tools/volume-system.test.mjs engine/tools/post-processing.tes
 git diff --check
 ```
 
-最终由父会话新建 `docs/wiki/engine/volume-and-binding.md`，同步 ECS 和架构页并按项目 Git 偏好收尾。
+## 最终验收 · 2026-12-30
+
+T01 至 T13 已逐项核验并合入 `volume-system`，子工作树均已注销。`tasks.json` 的 `baseCommit` 与 `commit` 对应最终变基后的历史，`workerCommit` 留作子会话交付记录。整合基线为 `7202523`，整合修复为 `6e3bac4`，使用与架构说明见 [Volume 与 ECS 参数绑定](../../wiki/engine/volume-and-binding.md)。
+
+- 新版场景通过 v8 列安装 Volume、形状、Profile 引用、Listener、绑定和环境设置。旋转目标使用 `Pose`，沿用 `falx.transform` 的持久化键。保存和 Cook 分别校验文件内硬引用，软引用可以跨 Cell。
+- 后处理基线与 Profile 编辑共用地图撤销顺序。滑杆拖动、撤销重做、旁路时保存和项目文件还原均通过。无效热更新保留上一版可用资产。
+- 私有样例仅用本地副本验证。已移除早期测试用的姿态和光照格式转换，四份样例的 Web Cook 通过。按用户决定跳过 Android 的两项真机启动，保留本地与云端 APK 导出和能力模拟。
+
+| 检查 | 整合工作树结果 |
+| --- | --- |
+| 全工作区 Release | 1,056 通过，0 失败，32 项按测试标记忽略 |
+| 运行时关闭默认功能 | 67 个 Volume 测试通过 |
+| Wasm、编辑器 | Web 与编辑器 Wasm 检查、类型检查、Release 构建及 27 个前端单测通过 |
+| 双编辑器、发布和后处理 | 65 项中 63 通过，0 失败，2 项按约定跳过 |
+| 旧项目画面 | 四个镜位各 72 个字段保持一致，RGB 平均绝对误差最大为 0.1408/255，运镜焦距 4 → 2.1602 → 4 |
+| 天气、空间与视口 | 五处雾密度依次为 0.006、0.0075、0.009、0.0055、0.002，绝对误差小于 1e-6。双视口分别为 0.002 和 0.006，Anchor 路径 18/1 → 19/1 → 18/1 |
+| 运行时读值 | Web 和 Windows DX12 的本地及回环云包共四次启动，三种来源倍率均为 0.6。两灯 60/120 → 30/120 → 60/120，临时镜头释放后焦距恢复到雨天值 12 |
+| 跨端资源 | Web、Windows 和 Android 的五个 Volume 资源哈希与依赖记录一致。Android 两种 ARM64 APK 的独立包名通过校验，模拟降级关闭雾并保留密度 0.01 |
