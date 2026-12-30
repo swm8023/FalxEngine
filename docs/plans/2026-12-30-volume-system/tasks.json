@@ -12,7 +12,7 @@
       "file": "T01.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t01",
       "worktree": ".worktree/volume-system-t01",
       "ownedFiles": [
@@ -28,7 +28,10 @@
       "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib environment",
       "sessionId": "01a2c424-d828-7232-b8cb-ad1e83a83c5a",
       "lastMessageId": 1,
-      "baseCommit": "2a7e7f1b74e60ffd32019accb2d1afb63e541afc"
+      "baseCommit": "2a7e7f1b74e60ffd32019accb2d1afb63e541afc",
+      "commit": "39d5bbc19a80969dcdb0f66413427d5536b4a1bb",
+      "workerCommit": "52ec80a270a79d352f216b8fca49fceb8b503e2c",
+      "verification": "Release 精确筛选复跑 18 项通过，volume 15 项和 environment 5 项分别通过。五个森林洞穴样本误差不超过 1e-6，午夜值 4。缓存复用、角度基线、世代回收与覆盖释放已覆盖。"
     },
     {
       "id": "T02",
