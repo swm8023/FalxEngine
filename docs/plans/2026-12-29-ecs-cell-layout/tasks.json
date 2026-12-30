@@ -583,7 +583,12 @@
         "T15"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
+      "sessionId": "01a2c471-7d21-7391-b6e1-04e678f39925",
+      "lastMessageId": 1,
+      "branch": "ecs-cell-layout-t16",
+      "worktree": ".worktree/ecs-cell-layout-t16",
+      "baseCommit": "acb17faa4bb8977ae007f9fc7aa9e04a68b450c4",
       "ownedFiles": [
         "engine/runtime/tests/city_roam.rs",
         "engine/runtime/tests/city_roam",
