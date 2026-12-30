@@ -583,7 +583,9 @@
         "T15"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "0cc9ee5accce776d78dda46e456408a97e23388c",
+      "verification": "原会话第 1 轮 5c61eb6，6 个文件均在范围内。父会话在 183aaf8 和候选树完成三轮交替，共 39 项通过。每轮逐帧复核 1,168 帧、847 次挂载、280,256 行、9 个 Vulkan 检查点。核对各树 24,941 个文件并对照摘要的压缩成本。检查变基补丁、源码、报告和格式一致，变基后真实路线复跑通过。",
       "sessionId": "01a2c471-7d21-7391-b6e1-04e678f39925",
       "lastMessageId": 1,
       "branch": "ecs-cell-layout-t16",
