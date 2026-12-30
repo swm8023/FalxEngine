@@ -207,7 +207,7 @@
       ],
       "verify": "cargo test --release --locked -p falx-runtime --lib volume -- --nocapture && cargo test --release --locked -p falx-runtime --no-default-features --lib volume && cargo test --release --locked -p falx-runtime --lib streaming",
       "sessionId": "01a2c471-b1dc-7ee2-94ee-e858dfb252df",
-      "lastMessageId": 1,
+      "lastMessageId": 2,
       "baseCommit": "c6f2ab8016bdf5902975f1482fe13ba2aafdf8fa"
     },
     {
