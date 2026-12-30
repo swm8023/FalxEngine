@@ -361,7 +361,7 @@
       ],
       "verify": "cargo test --release --locked -p falx-editor --lib volume && cargo test --release --locked -p falx-cli volume && cargo check --release --locked -p falx-editor-win && cargo check --release --locked --target wasm32-unknown-unknown -p falx-editor && npm run editor:typecheck",
       "sessionId": "01a2c4e6-29d3-7602-bff0-5bf1c2dd90a1",
-      "lastMessageId": 1,
+      "lastMessageId": 2,
       "baseCommit": "acac3d174cc7226fdfad12d06e89328d6a697fac"
     },
     {
