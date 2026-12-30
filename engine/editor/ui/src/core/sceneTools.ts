@@ -32,6 +32,9 @@ import {
   type Handle,
 } from "./viewportDraw";
 import type { SceneEntity } from "./types";
+import { volumeGesture } from "./volumeScene";
+import { resizeVolume, type VolumeHandle } from "./sceneTools/volumeGuide";
+import { readVolumeOverlay, drawVolumeOverlay, type VolumeOverlay } from "./sceneTools/volumeOverlay";
 
 const tools = useViewportTools.getState;
 const editor = useEditorStore.getState;
@@ -153,6 +156,15 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     lastPick = 0,
     pointer: Point | null = null;
   let start: Point | null = null;
+  let overlay: VolumeOverlay | undefined, volumeDue = 0;
+  let sizes: VolumeHandle[] = [];
+  let resizing: {
+    pointer: number; start: Point; handle: VolumeHandle;
+    initial: VolumeOverlay; gesture: ReturnType<typeof volumeGesture>;
+  } | null = null;
+  let committing = false;
+  const sizeAt = (p: Point) => !committing && !tools().clean && !tools().tool &&
+    !editor().isReadOnly && sizes.find(h => distance(h.point, p) <= 8);
   const markers = new Map<number, Point>();
   const aspect = () => canvas.clientWidth / Math.max(1, canvas.clientHeight);
   const point = (e: PointerEvent): Point => {
@@ -262,7 +274,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       changed = true;
     }
     const fly = useViewState.getState().flying;
-    if (!fly && pointer && !drag && now - lastPick >= 55) {
+    if (!fly && pointer && !drag && !resizing && now - lastPick >= 55) {
       const next = query(pointer);
       const version = ++hoverVersion;
       if (typeof next === "number") {
@@ -270,7 +282,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       } else {
         void next.then((id) => {
           if (signal.aborted || version !== hoverVersion || w !== canvas.clientWidth ||
-              h !== canvas.clientHeight || !active() || drag) return;
+              h !== canvas.clientHeight || !active() || drag || resizing) return;
           if (hover !== id) { hover = id; refresh(); }
         }).catch(report);
       }
@@ -287,12 +299,14 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       if (key !== id && key !== hover) outlines.delete(key);
       else if (!value.lines && value.due <= now && !drag) changed = true;
     }
-    if (!changed && same(lastView, view) && same(lastSelected, data)) return;
+    const resample = !t.clean && !!overlay && now >= volumeDue;
+    if (!changed && !resample && same(lastView, view) && same(lastSelected, data)) return;
     lastView = view;
     lastSelected = data;
     redraw = false;
     ctx.clearRect(0, 0, w, h);
     markers.clear();
+    sizes = [];
     gizmo = null;
     if (!view.length) return;
     // Keep the configured guides visible while the camera owns input.
@@ -317,6 +331,23 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       const occluder = selected?.components?.["falx.baked_light_occluder"];
       if (state.playStatus === "editing" && t.lights && data[41] && occluder)
         drawBakedLightGuide(ctx, screen, data, occluder);
+      if (bridge.volume && state.playStatus === "editing") {
+        const row = bridge.maps?.selected;
+        const path = row ? row.row.path : selected && [selected.id];
+        const components = row ? row.components : selected?.components;
+        if (!components || !path) overlay = undefined;
+        else if (!overlay || resample || resizing || drag || !volumeDue) {
+          volumeDue = now + 250;
+          try {
+            overlay = readVolumeOverlay(bridge.volume, path, components);
+          } catch (e) {
+            overlay = undefined;
+            report(e);
+          }
+        }
+        if (overlay) sizes = drawVolumeOverlay(ctx, screen, overlay,
+          !!selected && !t.tool && !state.isReadOnly && selected.id === overlay.geometry?.path[0] && path?.length === 1);
+      }
       for (const entity of entities) {
         if (!((entity.light && t.lights) || (entity.camera && t.cameras))) continue;
         const m = entity.id === id ? data : getGeometry(entity.id, w / h);
@@ -353,6 +384,21 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
   }
   function finish(commit: boolean, restore = true) {
     start = null;
+    if (resizing) {
+      const d = resizing;
+      resizing = null;
+      if (canvas.hasPointerCapture(d.pointer)) canvas.releasePointerCapture(d.pointer);
+      canvas.style.cursor = "";
+      if (restore) {
+        committing = true;
+        void d.gesture.finish(commit).catch(report).finally(() => {
+          committing = false;
+          volumeDue = 0;
+          refresh();
+        });
+      }
+      return;
+    }
     const d = drag;
     if (!d) return;
     drag = null;
@@ -386,6 +432,15 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       const p = point(e);
       ++clickVersion;
       start = p;
+      const size = sizeAt(p);
+      if (size && overlay?.geometry && bridge.volume && editor().selectedEntityId === overlay.geometry.path[0]) {
+        resizing = { pointer: e.pointerId, start: p, handle: size, initial: overlay, gesture: volumeGesture(bridge.volume) };
+        canvas.setPointerCapture(e.pointerId);
+        canvas.style.cursor = "grabbing";
+        pointer = null;
+        e.preventDefault();
+        return;
+      }
       const h = hit(gizmo, p, tools().tool);
       if (!h || !gizmo || !selected || tools().clean) return;
       const basis = basisOf(matrix);
@@ -412,6 +467,19 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     (e) => {
       if (!active()) return;
       const p = point(e);
+      if (resizing) {
+        const d = resizing;
+        if (d.pointer !== e.pointerId) return;
+        const [dx, dy] = d.handle.delta;
+        const metres = ((p[0] - d.start[0]) * dx + (p[1] - d.start[1]) * dy) * (e.shiftKey ? .1 : 1);
+        const edit = resizeVolume(d.initial.geometry!, d.initial.local, d.handle, metres);
+        void d.gesture.preview(edit).catch(err => {
+          report(err);
+          if (resizing === d) finish(false);
+        });
+        refresh();
+        return;
+      }
       if (drag) {
         if (drag.pointer !== e.pointerId) return;
         try {
@@ -432,15 +500,16 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
         hover = 0;
         refresh();
       }
-      canvas.style.cursor = handle !== null ? "grab" : "";
-      pointer = handle !== null || tools().clean ? null : p;
+      const grab = handle !== null || sizeAt(p);
+      canvas.style.cursor = grab ? "grab" : "";
+      pointer = grab || tools().clean ? null : p;
     },
     { signal }
   );
   canvas.addEventListener(
     "pointerup",
     (e) => {
-      if (drag?.pointer === e.pointerId) {
+      if (drag?.pointer === e.pointerId || resizing?.pointer === e.pointerId) {
         finish(true);
         return;
       }
@@ -479,7 +548,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
   window.addEventListener(
     "keydown",
     (e) => {
-      if (!drag) return;
+      if (!drag && !resizing) return;
       if (e.key === "Escape") finish(false);
       if (e.key !== "Shift") {
         e.preventDefault();
@@ -488,13 +557,14 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     },
     { capture: true, signal }
   );
-  const offMap = bridge.maps?.listen(refresh);
+  const offMap = bridge.maps?.listen(() => { volumeDue = 0; refresh(); });
   const offSelection = bridge.maps?.watch("tools");
   const offTools = useViewportTools.subscribe(refresh);
   const offView = useViewState.subscribe((state) => {
     pointer = null;
     hover = 0;
     if (state.flying) {
+      if (resizing) finish(false);
       start = null;
       handle = null;
       canvas.style.cursor = "";
@@ -506,6 +576,10 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
       next.projectEpoch !== prev.projectEpoch || next.snapshot.activeScene !== prev.snapshot.activeScene;
     if (drag && (replaced || next.activeTabId !== prev.activeTabId || next.selectedEntityId !== drag.item.id))
       finish(false, !replaced);
+    if (resizing && (replaced || next.activeTabId !== prev.activeTabId || next.playStatus !== "editing" ||
+      next.selectedEntityId !== resizing.initial.geometry?.path[0]))
+      finish(false, !replaced);
+    if (next.snapshot !== prev.snapshot || next.selectedEntityId !== prev.selectedEntityId) volumeDue = 0;
     if (next.snapshot !== prev.snapshot) outlines.clear();
     refresh();
   });

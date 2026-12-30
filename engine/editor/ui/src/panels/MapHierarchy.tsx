@@ -5,6 +5,7 @@ import { useConsoleStore } from "@/core/consoleStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import type { MapClient } from "@/core/mapClient";
 import type { TreeNode } from "@/core/worldHierarchy";
+import { hasSourcePath, startEntityDrag } from "@/core/volumeScene";
 
 const height = 25;
 
@@ -159,8 +160,8 @@ export function MapHierarchy({ maps }: { maps: MapClient }) {
           return <div key={key} data-id={key} data-loaded={!!live}
             className={"tree-row" + (current === node ? " selected" : "") + (cold ? " dimmed" : "")}
             style={{position:"absolute", top:(start+i)*height, left:0, right:0, paddingLeft:depth*14}}
-            draggable={!readOnly && live?.path?.length === 1}
-            onDragStart={e => e.dataTransfer.setData("application/x-falx-entity", key)}
+            draggable={!readOnly && hasSourcePath(node)}
+            onDragStart={e => startEntityDrag(e.dataTransfer, maps.map, node)}
             onDragOver={e => e.preventDefault()}
             onDrop={e => void drop(e, node)}
             onClick={() => select(node)}

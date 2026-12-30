@@ -1,4 +1,5 @@
 import { confirmRemoval } from "@/core/entityReferences";
+import { startEntityDrag } from "@/core/volumeScene";
 import React, { useMemo, useState } from "react";
 import { Icon } from "@/components/Icon";
 import { Dropdown } from "@/components/Dropdown";
@@ -159,6 +160,8 @@ const DocumentHierarchy: React.FC = () => {
         <div role="treeitem" aria-selected={mountedSelection === child.path}
           className={`tree-row${mountedSelection === child.path ? " selected" : ""}${level && !level.active ? " dimmed" : ""}`}
           style={{ paddingLeft: 22 + 15 * depth }} title={level?.failure || `外部文件 · ${child.path}`}
+          draggable={!playLocked}
+          onDragStart={ev => startEntityDrag(ev.dataTransfer, snapshot.activeScene, { key: child.path })}
           onClick={() => { selectEntity(null); selectMounted(child.path); }}
           onContextMenu={(event) => {
             event.preventDefault();
@@ -305,7 +308,7 @@ const DocumentHierarchy: React.FC = () => {
             ]);
           }}
           onDragStart={(ev) => {
-            ev.dataTransfer.setData("application/x-falx-entity", String(e.id));
+            startEntityDrag(ev.dataTransfer, snapshot.activeScene, e.id);
           }}
           onDragOver={(ev) => {
             ev.preventDefault();

@@ -69,7 +69,13 @@ export class Screen {
   readonly right: Vec;
   readonly up: Vec;
   readonly forward: Vec;
-  constructor(readonly vp: Float32Array, readonly width: number, readonly height: number) {
+  readonly vp: Float32Array;
+  readonly width: number;
+  readonly height: number;
+  constructor(vp: Float32Array, width: number, height: number) {
+    this.vp = vp;
+    this.width = width;
+    this.height = height;
     this.right = unit([vp[0], vp[4], vp[8]]);
     this.up = unit([vp[1], vp[5], vp[9]]);
     this.forward = cross(this.up, this.right);

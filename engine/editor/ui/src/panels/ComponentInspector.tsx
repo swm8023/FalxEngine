@@ -16,6 +16,8 @@ import {
 } from "@/core/propertySchema";
 import { customizationRegistry } from "@/core/propertyRegistry";
 import { AddComponentPopover, type AddableComponentOption } from "./inspector/AddComponentPopover";
+import { isVolumeComponent, volumeComponent } from "@/core/volumeScene";
+import { VolumeInspector, useVolumeEdit } from "./inspector/VolumeInspector";
 import type { ComponentType, ComponentValue, SceneEntity } from "@/core/types";
 
 type Binding = { key: number; behavior: string; enabled: boolean; overrides?: ComponentValue };
@@ -81,6 +83,7 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
   disabled = false,
 }) => {
   const { snapshot, bridge, syncFromBridge } = useEditorStore();
+  const volume = useVolumeEdit(entity, disabled);
   const pushLog = useConsoleStore((s) => s.push);
   const allTypes = (snapshot.componentTypes ?? [])
     .filter((t) => t.addable)
@@ -118,6 +121,7 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
   const saveBindings = (items: Binding[]) => change(BEHAVIORS, items.length ? { bindings: items } : null);
 
   function computeDefaults(type: ComponentType, assets = snapshot.assets): { value?: ComponentValue; missingKind?: string; missingReason?: string } {
+    if (isVolumeComponent(type.key)) return { value: { ...volumeComponent(type.key) } };
     const [x, y, z] = entity.position;
     const first = (kind: string) => assets.find(a => !kind || a.kind === kind)?.uid;
     switch (type.key) {
@@ -220,6 +224,12 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
   // selected component, and only after the user actually asks to attach it.
   const addComponent = async (type: ComponentType) => {
     if (!bridge || disabled) return;
+    if (bridge.volume && isVolumeComponent(type.key)) {
+      const initial = type.key === "falx.volume_listener" && entity.light?.kind === "directional"
+        ? { mode: "world" } : volumeComponent(type.key);
+      await volume.edit({ [type.key]: initial });
+      return;
+    }
     try {
       let def = computeDefaults(type);
       const queried = new Set<string>();
@@ -255,7 +265,8 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
     }
   };
 
-  const attachedTypes = allTypes.filter((t) => t.key !== BEHAVIORS && Boolean(attached[t.key]));
+  const attachedTypes = allTypes.filter((t) => t.key !== BEHAVIORS && Boolean(attached[t.key]) &&
+    !(bridge?.volume && isVolumeComponent(t.key)));
   const query = searchQuery.trim();
 
   return (
@@ -361,6 +372,11 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
           </ComponentCard>
         );
       })}
+
+      {volume.error && <div role="alert" className="prop-diagnostic error">{volume.error}</div>}
+      {bridge?.volume && (entity.camera || entity.light || entity.environment || Object.keys(attached).some(isVolumeComponent)) &&
+        <VolumeInspector key={snapshot.activeScene + "/" + entity.id} api={bridge.volume} entity={entity}
+          searchQuery={query} disabled={volume.disabled} edit={volume.edit}/>}
 
       {bindings.map((binding, i) => {
         const schema = snapshot.behaviors?.[binding.behavior];
@@ -508,7 +524,7 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
 
       <AddComponentPopover
         options={addableOptions}
-        disabled={disabled}
+        disabled={volume.disabled}
         onSelect={addComponent}
       />
     </>
