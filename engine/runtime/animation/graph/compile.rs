@@ -4,7 +4,7 @@ use std::mem::discriminant;
 
 pub(super) type Names = BTreeMap<String, usize>;
 
-fn names<'a>(kind: &str, items: impl Iterator<Item = &'a String>) -> Result<Names> {
+pub(super) fn names<'a>(kind: &str, items: impl Iterator<Item = &'a String>) -> Result<Names> {
     let mut ids = Names::new();
     for (index, name) in items.enumerate() {
         if name.trim().is_empty() || ids.insert(name.clone(), index).is_some() {
@@ -335,6 +335,7 @@ impl Program {
         // This also checks clip ranges/speeds, slot names, notify sockets and
         // marker bounds before building the synchronization maps.
         let actions = compile_actions(&source)?;
+        let pose_plan = pose_plan::compile(&source, &clips, &parameters)?;
         let mut marker_origins = Vec::with_capacity(source.clips.len());
         for clip in &source.clips {
             validate_tracks(clip)?;
@@ -399,6 +400,7 @@ impl Program {
         let program = Self {
             source,
             actions,
+            pose_plan,
             parameters,
             initial,
             states,

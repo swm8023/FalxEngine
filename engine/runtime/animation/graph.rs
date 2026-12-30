@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 mod blend;
 mod compile;
+mod pose_plan;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,8 @@ use sync::{duration, local_time};
 pub struct Program {
     pub source: GraphSource,
     pub actions: ActionPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pose_plan: Option<Vec<PoseInstruction>>,
     parameters: BTreeMap<String, usize>,
     initial: usize,
     states: Vec<StatePlan>,
@@ -32,6 +35,42 @@ pub struct Program {
     group_exits: Vec<Vec<Exit>>,
     #[serde(default)]
     global_exits: Vec<Exit>,
+}
+
+/// The source index preserves node identity for the editor and diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PoseInstruction {
+    pub node: usize,
+    pub op: PoseOp,
+}
+
+/// Pose operands (input, a, b) index earlier instructions. Clip, slot,
+/// parameter and mask indices address the original GraphSource arrays.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum PoseOp {
+    Machine,
+    Rest,
+    Clip {
+        clip: usize,
+    },
+    Slot {
+        input: usize,
+        slot: usize,
+    },
+    Blend {
+        a: usize,
+        b: usize,
+        alpha: f32,
+        parameter: Option<usize>,
+        mask: Option<usize>,
+        additive: bool,
+    },
+    Ik {
+        input: usize,
+    },
+    Output {
+        input: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -233,6 +272,20 @@ impl Machine {
         compile::validate_value(&program.source.parameters[index], value)?;
         self.values[index] = value;
         Ok(())
+    }
+
+    pub(crate) fn pose_float(&self, index: usize) -> f32 {
+        match self.values[index] {
+            Value::Float(value) => value,
+            _ => unreachable!("compiled pose blend parameter must be a float"),
+        }
+    }
+
+    /// Additional pose clips share the leader's current position, including
+    /// marker handoffs, reverse playback and the exact loop boundary.
+    pub(crate) fn leader_phase(&self, program: &Program) -> f32 {
+        let clip = &program.source.clips[self.current.leader];
+        (local_time(clip, self.current.time) / duration(clip)) as f32
     }
 
     // One exit per fixed tick. During a fade only the incoming edge's

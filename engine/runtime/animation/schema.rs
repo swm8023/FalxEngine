@@ -32,18 +32,73 @@ pub struct GraphSource {
     pub layout: std::collections::BTreeMap<String, [f32; 2]>,
     #[serde(default)]
     pub ik: Vec<IkConstraint>,
+    /// Omission preserves the original machine, ordered slots and IK pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose_graph: Option<PoseGraph>,
     pub initial: String,
     #[serde(default)]
     pub transitions: Vec<Transition>,
     #[serde(default)]
     pub masks: Vec<Mask>,
-    /// Bottom to top, applied after the state machine.
+    /// Default layer order when no explicit pose graph is authored.
     #[serde(default)]
     pub slots: Vec<Slot>,
     #[serde(default)]
     pub actions: Vec<Action>,
     #[serde(default)]
     pub sockets: Vec<Socket>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoseGraph {
+    pub nodes: Vec<PoseNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoseNode {
+    pub id: String,
+    pub position: [f32; 2],
+    #[serde(flatten)]
+    pub kind: PoseNodeKind,
+}
+
+fn half() -> f32 {
+    0.5
+}
+
+/// Pose connections use stable node IDs. References to authored assets use
+/// their names, independent of layout and node identity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PoseNodeKind {
+    Machine,
+    Rest,
+    Clip {
+        clip: String,
+    },
+    Slot {
+        input: String,
+        slot: String,
+    },
+    Blend {
+        a: String,
+        b: String,
+        #[serde(default = "half")]
+        alpha: f32,
+        #[serde(default)]
+        parameter: Option<String>,
+        #[serde(default)]
+        mask: Option<String>,
+        #[serde(default)]
+        additive: bool,
+    },
+    Ik {
+        input: String,
+    },
+    Output {
+        input: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

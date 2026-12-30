@@ -4,6 +4,7 @@ use serde_json::json;
 
 mod directions;
 mod hierarchy;
+mod pose_plan;
 
 fn locomotion() -> GraphSource {
     let asset = AssetUid([2; 16]);
@@ -170,6 +171,7 @@ fn marker_interpolation_keeps_unwrapped_time_when_leadership_changes() {
     close(run.from, 1.39);
     close(run.to, 1.44);
     close(samples[0].time.into(), 4.24);
+    close(m.leader_phase(&p).into(), 0.4);
     assert_eq!(samples.len(), 1);
 }
 
