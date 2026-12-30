@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "slug": "animation-pose-graph",
+  "goal": "P1.5 统一姿态图制作、编译与运行时执行。",
+  "source": "docs/plans/2026-12-30-animation-pose-graph/brief.md",
+  "isolation": "shared-workspace",
+  "integrationBranch": "main",
+  "tasks": [
+    {
+      "id": "T01",
+      "title": "Cook 与旧包校验",
+      "file": "T01.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/resource-build",
+        "engine/runtime/fileloader/cooked.rs"
+      ],
+      "acceptance": [
+        "负责 V3 Cook 执行计划缓存标识、校验和测试。兼容无版本和严格校验原版 V2（旧 source 没有 pose_graph，旧 Program 没有 pose_plan，均为 Option 默认 None 且 None 不序列化）。不能把 V3 更改版本号绕过校验。覆盖有效 DAG 入包、回读、篡改计划和旧 V2。编译器由 T03 实现。只改本票文件。"
+      ],
+      "verify": "cargo test --release --locked -p falx-build"
+    },
+    {
+      "id": "T03",
+      "title": "姿态图编译与依赖检查",
+      "file": "T03.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/graph.rs",
+        "engine/runtime/animation/graph"
+      ],
+      "acceptance": [
+        "新建 graph/pose_plan.rs 并在 graph.rs 与 graph/compile.rs 接入 Program::compile。Program 增加 #[serde(default, skip_serializing_if=\"Option::is_none\")] pub(crate) pose_plan: Option<Vec<PoseInstruction>>。graph.rs 导出 pub(crate) 的 PoseInstruction { pub node: usize, pub op: PoseOp } 与枚举 PoseOp（Clone Copy Debug PartialEq Serialize Deserialize），成员 Machine, Rest, Clip {clip:usize}, Slot {input:usize,slot:usize}, Blend {a:usize,b:usize,alpha:f32,parameter:Option<usize>,mask:Option<usize>,additive:bool}, Ik {input:usize}, Output {input:usize}。node 是源节点索引，所有 input/a/b 是计划内前序指令索引，参数等为源数组下标。无图返回 None。Machine 实现 pub(crate) fn pose_float(&self,index:usize)->f32 取已校验浮点参数，pub(crate) fn leader_phase(&self,p:&Program)->f32 取当前 leader 片段的实际归一化相位，供 Clip 节点同步。编译按 output 反查，确定性排序、扇出共用、拒绝环、重复与缺失 id、断线、无效引用及类型、非有限与越界、未连接到成品节点。每图必须恰好 1 个 Machine 和 Output，至多 1 个 IK，每个槽最多出现一次，允许不用已有槽与 IK。最多 128 节点。补行为测试。执行与缓存由父负责。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::graph"
+    },
+    {
+      "id": "T06",
+      "title": "可视化姿态图工作区",
+      "file": "T06.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/editor/ui/src/panels/animation/PoseGraph.tsx",
+        "engine/editor/ui/src/styles/animation-pose-graph.css",
+        "engine/editor/ui/src/core/poseGraph.ts",
+        "engine/tools/animation-pose-graph.test.mjs"
+      ],
+      "acceptance": [
+        "制作统一姿态图可视化工作区和数据编辑 helper。导出 PoseGraph 命名组件 props {source: GraphSource; frame?:Snapshot; edit:Edit; readOnly:boolean; open:(tab:\"节点\"|\"动作\"|\"IK\"|\"分层\"|\"片段\")=>void}。父挂载在新「姿态图」页签，组件独占整个画布横向约 1400 高约 700，不要额外盖屏。参照现有深色工作台，精美专业节点卡、贝塞尔连线、插口拖接与替换、节点拖移、平移缩放、适配、节点选中属性、双输入混合、跳入节点对应页签、旁路或插入和删线、布局保存、配合撤销，方便在无图时生成默认图。提供少量快捷操作使真实双输入分支易做。可用常量或 Float 参数控制 blend，遮罩、叠加，显示快照活跃路径权重。旧图未编辑不应自动变更图源。helper 测试覆盖。仅写本票 4 文件。告知自动化选择器。父负责顶层、图源 TS 定义、重命名、保存校验。"
+      ],
+      "verify": "node --test engine/tools/animation-pose-graph.test.mjs"
+    }
+  ]
+}
