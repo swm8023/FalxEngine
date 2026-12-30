@@ -1,7 +1,7 @@
 //! Queued inputs. Gameplay can change these while reading the previous publication.
 use super::{CompiledTable, Overrides, Slot, SlotValue, Value};
 use crate::{
-    ecs::{Resource, WorldInstanceId},
+    ecs::{Entity, Resource, WorldInstanceId},
     environment::{WeatherState, WeatherWeights, WorldClock, normalize_hour},
     fileloader::volume::VolumeRegistry,
     foundation::{Error, Result, ViewId, ensure},
@@ -20,7 +20,7 @@ pub enum VolumeTarget {
 }
 
 impl VolumeTarget {
-    pub(super) fn valid(self, world: &World) -> bool {
+    pub(crate) fn valid(self, world: &World) -> bool {
         match self {
             Self::World => true,
             Self::Entity(h) => world.resolve_entity(h).is_some(),
@@ -52,6 +52,7 @@ struct Request {
     priority: i32,
     weight: f32,
     groups: Vec<String>,
+    light_scale: Option<f32>,
     // Stable names survive an unrelated Cell changing the table generation.
     fields: BTreeMap<(String, String), Value>,
 }
@@ -184,11 +185,31 @@ impl VolumeCommands {
                 priority,
                 weight: weight.clamp(0., 1.),
                 groups: Vec::new(),
+                light_scale: None,
                 fields: BTreeMap::new(),
             },
         );
         self.dirty = true;
         Ok(VolumeHandle(self.instance, self.next))
+    }
+
+    pub(crate) fn check_owner(
+        &self,
+        handle: VolumeHandle,
+        owner: VolumeHolder,
+        world: &World,
+    ) -> Result<()> {
+        ensure(
+            handle.0 == self.instance
+                && self.requests.get(&handle.1).is_some_and(|r| {
+                    r.owner == owner
+                        && r.target.valid(world)
+                        && owner
+                            .entity
+                            .is_none_or(|h| world.resolve_entity(h).is_some())
+                }),
+            "foreign or expired volume handle",
+        )
     }
 
     fn edit(&mut self, handle: VolumeHandle) -> Result<&mut Request> {
@@ -230,6 +251,18 @@ impl VolumeCommands {
         Ok(())
     }
 
+    /// A target-side factor, separate from the Volume source slot and the base Light.
+    pub fn set_light_scale(&mut self, handle: VolumeHandle, scale: f32) -> Result<()> {
+        ensure(scale.is_finite() && scale >= 0., "invalid light modulation")?;
+        let request = self.edit(handle)?;
+        ensure(
+            matches!(request.target, VolumeTarget::Entity(_)),
+            "light modulation requires an entity",
+        )?;
+        request.light_scale = Some(scale);
+        Ok(())
+    }
+
     pub fn set_weight(&mut self, handle: VolumeHandle, weight: f32) -> Result<()> {
         ensure(weight.is_finite(), "invalid override weight")?;
         self.edit(handle)?.weight = weight.clamp(0., 1.);
@@ -255,6 +288,15 @@ impl VolumeCommands {
     pub fn revoke_generation(&mut self, generation: u64) {
         self.revoked.insert(generation);
         self.retain(|r| r.owner.generation != Some(generation));
+    }
+
+    pub(super) fn retire(&mut self, generation: u64, custom: bool) -> bool {
+        self.revoke_generation(generation);
+        if custom {
+            self.table = None;
+            self.registry = None;
+        }
+        self.dirty || custom
     }
 
     pub(super) fn begin(
@@ -303,7 +345,13 @@ impl VolumeCommands {
         self.dirty = false;
         self.table = Some(table.clone());
         *layers = Layers::default();
+        let mut factors = Vec::new();
         for r in self.requests.values() {
+            if let (VolumeTarget::Entity(h), Some(scale)) = (r.target, r.light_scale)
+                && r.weight > 0.
+            {
+                factors.push((r.priority, &r.key, h.entity, 1. + (scale - 1.) * r.weight));
+            }
             for group in &r.groups {
                 match table.group_id(group) {
                     Ok(group) => layers.requests.push((r.target, group)),
@@ -323,6 +371,10 @@ impl VolumeCommands {
                     }
                 }
             }
+        }
+        factors.sort_unstable_by_key(|&(priority, key, ..)| (priority, key));
+        for (_, _, entity, factor) in factors {
+            *layers.light_scales.entry(entity).or_insert(1.) *= factor;
         }
         // Apply world, entity and view layers together in priority/key order.
         let own = layers.values.clone();
@@ -356,6 +408,7 @@ impl VolumeCommands {
 
 #[derive(Default)]
 pub(super) struct Layers {
+    pub light_scales: HashMap<Entity, f32>,
     pub values: HashMap<VolumeTarget, Overrides>,
     pub requests: Vec<(VolumeTarget, super::GroupId)>,
 }

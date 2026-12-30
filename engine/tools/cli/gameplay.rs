@@ -1,16 +1,14 @@
 //! The same project snapshot drives editor side modules and statically linked players.
 use crate::{Result, web_build::cargo_target_dir};
 use falx_build::{registry::AssetRegistry, store::WorkspaceStore};
-use falx_runtime::{
-    fileloader::uid::ResourceKind,
-    foundation::binary::hex_encode,
-};
+use falx_runtime::{fileloader::uid::ResourceKind, foundation::binary::hex_encode};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
 };
+mod volumes;
 mod web_symbols;
 
 pub(crate) const WASM: &str = "wasm32-unknown-unknown";
@@ -188,9 +186,6 @@ pub fn source(
         falx_runtime::filesystem::validate_path(&asset.source_file)?;
         modules.push((name, asset.source_file.as_str()));
     }
-    if modules.is_empty() {
-        return Ok(None);
-    }
     modules.sort();
 
     let mut gameplay_paths: Vec<String> = store
@@ -208,7 +203,8 @@ pub fn source(
 
     let mut mirrored_files = Vec::with_capacity(gameplay_paths.len());
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    digest.update(b"falx-gameplay-snapshot-v2\0");
+    digest.update(b"falx-gameplay-snapshot-v3\0");
+    let mut profiles = falx_build::volume::GameplayProfiles::default();
     for (name, file) in &modules {
         digest.update(b"B");
         digest.update(&(name.len() as u64).to_le_bytes());
@@ -219,6 +215,9 @@ pub fn source(
     for rel in gameplay_paths {
         falx_runtime::filesystem::validate_path(&rel)?;
         let bytes = store.read_file(&rel)?;
+        if rel.to_ascii_lowercase().ends_with(".rs") {
+            profiles.scan(&rel, &bytes)?;
+        }
         digest.update(b"F");
         digest.update(&(rel.len() as u64).to_le_bytes());
         digest.update(rel.as_bytes());
@@ -227,6 +226,28 @@ pub fn source(
         mirrored_files.push((rel, bytes));
     }
 
+    let manifest = profiles.manifest()?;
+    if manifest.registry != registry.volume {
+        return Err(
+            "gameplay volume descriptors changed since project scan, rescan before building".into(),
+        );
+    }
+    if modules.is_empty() && profiles.profiles.is_empty() {
+        return Ok(None);
+    }
+    if !profiles.profiles.is_empty() {
+        let roots = registry
+            .records
+            .values()
+            .filter(|r| r.kind.is_volume())
+            .map(|r| r.uid)
+            .collect::<Vec<_>>();
+        falx_build::volume::compile_sources(registry, &roots, |path| store.read_file(path))?;
+    }
+    let descriptors = serde_json::to_vec(&manifest)?;
+    digest.update(&descriptors);
+    let mut code = volumes::generate(&profiles, &modules)?;
+    digest.update(code.as_bytes());
     let hash = hex_encode(digest.finish().as_ref());
     let dir = cargo_target_dir(root).join("gameplay").join(hash);
     fs::create_dir_all(&dir)?;
@@ -234,7 +255,7 @@ pub fn source(
         write_changed(&dir.join(rel), bytes)?;
     }
 
-    let mut code = String::new();
+    write_changed(&dir.join("volumes.json"), &descriptors)?;
     let mut cases = String::new();
     // Keep project-relative paths in rustc diagnostics, including nested folders,
     // and only mount registered behavior entrypoints into the factory table.
@@ -368,7 +389,7 @@ fn web_id(wasm: &[u8], symbols: &[String]) -> String {
     // A symbol can change without changing its ordinal or the compact bytes.
     // Include the private mapping so an old side module cannot bind by accident.
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    digest.update(b"falx-play-v5\0");
+    digest.update(b"falx-play-v6\0");
     digest.update(wasm);
     for symbol in symbols {
         digest.update(&[0]);
@@ -380,10 +401,10 @@ fn hash_bytes(bytes: &[u8]) -> String {
     hex_encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 fn sdk_path(root: &Path, package: &str) -> PathBuf {
-    // Older SDKs predate compact Play symbols and symmetric forced builtin exports.
+    // v6 expects the paired factory and Volume export.
     cargo_target_dir(root)
         .join("gameplay")
-        .join(format!("{package}.v5.json"))
+        .join(format!("{package}.v6.json"))
 }
 fn compiler() -> Result<String> {
     Ok(String::from_utf8(run(Command::new("rustc").arg("-vV"))?)?)
@@ -476,7 +497,9 @@ pub fn web_host(
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
         .filter(|msg| msg["target"]["name"] == "falx_runtime")
         .find_map(|msg| {
-            msg["filenames"].as_array()?.iter()
+            msg["filenames"]
+                .as_array()?
+                .iter()
                 .filter_map(|name| name.as_str())
                 .find(|name| name.ends_with(".rlib"))
                 .map(PathBuf::from)
@@ -574,6 +597,8 @@ pub fn web_module(root: &Path, source: &Path, package: &str) -> Result<Vec<u8>> 
         r#"include!("../project.rs");
 #[unsafe(no_mangle)]
 pub fn falx_gameplay_factory(name:&str)->Option<Box<dyn falx_runtime::gameplay::GameplayHost>>{create(name)}
+#[unsafe(no_mangle)]
+pub fn falx_gameplay_volumes() -> falx_runtime::gameplay::volume::VolumeExport { volume_export() }
 "#,
     )?;
     let obj = dir.join("gameplay.o");
@@ -620,6 +645,7 @@ pub fn falx_gameplay_factory(name:&str)->Option<Box<dyn falx_runtime::gameplay::
             "--unresolved-symbols=import-dynamic",
             "--no-entry",
             "--export=falx_gameplay_factory",
+            "--export=falx_gameplay_volumes",
             "--strip-debug",
             "--fatal-warnings",
             "-o",
@@ -640,6 +666,131 @@ mod tests {
     use super::*;
     use falx_build::{registry::scan_store, store::DiskWorkspaceStore};
     use std::collections::BTreeSet;
+
+    const FOREST: &str = r#"// @volume Forest {"key":{"native":"game.forest"},"version":2,
+// "fields":[{"key":"density","default":{"float":0.0}}]}
+#[derive(Default, falx_runtime::fileloader::ecs_asset::FalxComponent)]
+#[falx(profile, key = "game.forest", version = 2)]
+pub struct Forest {
+    #[falx(source)]
+    pub density: f32,
+}
+"#;
+
+    #[test]
+    fn gameplay_volume_only_module_exports_the_same_descriptions_as_the_editor_and_cook() {
+        use falx_build::{registry::scan_workspace, store::MemoryWorkspaceStore, volume};
+        use falx_runtime::{fileloader::uid::AssetUid, volume::*};
+        let uid = AssetUid([43; 16]);
+        let mut profile = Profile {
+            uid,
+            version: 1,
+            groups: vec![ProfileGroup {
+                id: "Forest".into(),
+                type_key: TypeKey::Native("game.forest".into()),
+                version: 2,
+                fields: vec![ProfileField {
+                    key: "density".into(),
+                    enabled: true,
+                    source: FieldSource::Constant(Value::Float(0.25)),
+                }],
+            }],
+        };
+        let encode =
+            |p: &Profile| volume::to_toml_bytes(&volume::VolumeSource::Profile(p.clone())).unwrap();
+        let mut files = std::collections::BTreeMap::from([
+            ("gameplay/forest.rs".to_owned(), FOREST.as_bytes().to_vec()),
+            ("assets/mist.volume.toml".to_owned(), encode(&profile)),
+        ]);
+        let (memory, _) = scan_workspace(&mut files).unwrap();
+        assert_eq!(memory.volume.definitions.len(), 1);
+        let store = MemoryWorkspaceStore::from_files(files);
+        let (index, _) = scan_store(&store).unwrap();
+        assert_eq!(index.volume, memory.volume);
+        let compiled = volume::compile_sources(&index, &[uid], |p| store.read_file(p)).unwrap();
+        let table = &compiled.table;
+        assert!(table.slot::<f32>("Forest", "density").is_ok());
+        assert!(table.slot::<bool>("Forest", "density").is_err());
+        let cook = |p: &Profile| volume::cook(&index, index.get(uid).unwrap(), |_| Ok(encode(p)));
+        cook(&profile).unwrap();
+        profile.groups[0].version = 1;
+        assert!(cook(&profile).err().unwrap().0.contains("version"));
+        profile.groups[0].version = 2;
+        profile.groups[0].fields[0].source = FieldSource::Constant(Value::Bool(false));
+        assert!(cook(&profile).err().unwrap().0.contains("density"));
+        let path = source(&crate::workspace_root(), &store, &index)
+            .unwrap()
+            .unwrap();
+        let generated = fs::read_to_string(&path).unwrap();
+        assert!(generated.contains("gameplay/forest.rs"));
+        assert!(!generated.contains("::Behavior::default()"));
+        let exported = fs::read(path.with_file_name("volumes.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&exported).unwrap();
+        assert_eq!(json["format"], 1);
+        assert_eq!(
+            json["registry"],
+            serde_json::to_value(&index.volume).unwrap()
+        );
+        let mut stale = index;
+        stale.volume.definitions[0].version += 1;
+        assert!(source(&crate::workspace_root(), &store, &stale).is_err());
+    }
+
+    #[test]
+    fn gameplay_volume_descriptions_reject_bad_input_and_duplicate_or_reserved_keys() {
+        use falx_build::volume::GameplayProfiles;
+        for invalid in [
+            FOREST.replace(" Forest {", " Invalid::Name {"),
+            FOREST.replace("game.forest", "unqualified"),
+            FOREST.replace("game.forest", "falx.light_profile"),
+            FOREST.replace("\"version\":2", "\"version\":0"),
+            FOREST.replace("density", "bad.field"),
+            format!("{FOREST}\n{FOREST}"),
+        ] {
+            let mut profiles = GameplayProfiles::default();
+            assert!(
+                profiles
+                    .scan("gameplay/bad.rs", invalid.as_bytes())
+                    .and_then(|_| profiles.manifest())
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    // Builds a real PIC module and bindgen host. Run explicitly on machines
+    // with the wasm target and Node installed.
+    #[test]
+    #[ignore = "requires wasm32-unknown-unknown and Node"]
+    fn gameplay_volume_web_module_lifecycle() -> Result<()> {
+        use falx_build::store::MemoryWorkspaceStore;
+        let root = crate::workspace_root();
+        let temp = root.join("build/verification/volume-system/T08");
+        fs::create_dir_all(&temp)?;
+        let stage = temp.join(format!("web-{}", std::process::id()));
+        fs::create_dir(&stage)?;
+        web_host(&root, &stage, "falx-web", "runtime", &["remote-gameplay"])?;
+        for (file, code) in [
+            ("valid.wasm", FOREST.to_owned()),
+            (
+                "invalid.wasm",
+                FOREST.replace("falx(source)", "falx(source, semantic = \"different\")"),
+            ),
+        ] {
+            let store = MemoryWorkspaceStore::from_files(
+                [("gameplay/forest.rs".to_owned(), code.into_bytes())].into(),
+            );
+            let (index, _) = scan_store(&store)?;
+            let src = source(&root, &store, &index)?.unwrap();
+            fs::write(stage.join(file), web_module(&root, &src, "falx-web")?)?;
+        }
+        run(Command::new("node")
+            .current_dir(&root)
+            .arg("engine/tools/cli/gameplay/volume-web.mjs")
+            .arg(&stage))?;
+        fs::remove_dir_all(stage)?;
+        Ok(())
+    }
 
     #[test]
     fn source_mirrors_all_gameplay_files_hashes_changes_and_only_registers_behaviors() {

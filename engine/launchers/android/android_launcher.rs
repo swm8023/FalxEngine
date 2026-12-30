@@ -78,7 +78,7 @@ fn mount_package(
 
 fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
     #[cfg(feature = "project-gameplay")]
-    falx_runtime::gameplay::bridge::set_factory(Some(falx_gameplay::create));
+    falx_gameplay::install()?;
     let raw = if let Some(mut boot_file) = app.asset_manager().open(c"boot.json") {
         let mut bytes = Vec::new();
         boot_file.read_to_end(&mut bytes)?;

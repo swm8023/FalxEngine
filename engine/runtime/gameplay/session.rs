@@ -11,6 +11,7 @@ use crate::scene::{
     streaming::{active, demand::PlayDemands},
 };
 use crate::ui::{UiDrawList, UiEvent, mount_ui_layout, unmount_ui_layout};
+use crate::volume::VolumeHolder;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -78,6 +79,8 @@ pub struct GameplayContext<'a> {
     pub logs: &'a mut Vec<String>,
     pub scenes: &'a BTreeMap<String, AssetUid>,
     pub ui_layouts: &'a BTreeMap<String, AssetUid>,
+    pub(super) volume_holder: VolumeHolder,
+    pub(super) module: Option<&'a super::bridge::Module>,
     propagation_stopped: &'a mut bool,
 }
 
@@ -126,6 +129,8 @@ pub struct PlayConfig {
     pub scenes: BTreeMap<String, AssetUid>,
     pub ui_layouts: BTreeMap<String, AssetUid>,
     pub factory: Option<GameplayFactory>,
+    /// Captured alongside the factory so a delayed mount cannot revive a retired module.
+    pub module: Option<super::bridge::Module>,
 }
 
 impl Default for PlayConfig {
@@ -136,6 +141,7 @@ impl Default for PlayConfig {
             scenes: BTreeMap::new(),
             ui_layouts: BTreeMap::new(),
             factory: super::bridge::factory(),
+            module: super::bridge::selection(),
         }
     }
 }
@@ -204,6 +210,7 @@ pub(super) fn local_entity(w: &World, owner: Option<Entity>, id: u32) -> Option<
     w.source_id_to_entity.get(&id).copied()
 }
 struct Instance {
+    volume_id: u64,
     owner: Option<Entity>,
     binding: Option<Binding>,
     properties: Values,
@@ -211,6 +218,12 @@ struct Instance {
     started: bool,
     label: String,
     host: Box<dyn GameplayHost>,
+}
+
+fn next_volume_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 #[derive(Clone, Copy)]
 enum Hook<'a> {
@@ -256,6 +269,8 @@ impl PlayQueries {
 /// Active Play simulation session managing behavior instances,
 /// asynchronous behavior/UI readiness, error containment, and deferred multi-map transitions.
 pub struct PlaySession {
+    volume_generation: u64,
+    volume_world: Option<WorldInstanceId>,
     pub config: PlayConfig,
     pub status: PlayStatus,
     pub instance: GameInstance,
@@ -275,8 +290,18 @@ pub struct PlaySession {
 }
 
 impl PlaySession {
-    pub fn new(config: PlayConfig) -> Self {
+    pub fn new(mut config: PlayConfig) -> Self {
+        // An explicitly supplied, independent host factory takes precedence.
+        if config.module.as_ref().is_some_and(|m| {
+            config
+                .factory
+                .is_none_or(|f| !std::ptr::fn_addr_eq(f, m.factory))
+        }) {
+            config.module = None;
+        }
         Self {
+            volume_generation: next_volume_id(),
+            volume_world: None,
             config,
             status: PlayStatus::Running,
             instance: GameInstance::default(),
@@ -325,6 +350,7 @@ impl PlaySession {
 
     pub fn set_rust_host(&mut self, host: Box<dyn GameplayHost>) {
         self.instances.push(Instance {
+            volume_id: next_volume_id(),
             host,
             label: "native".into(),
             properties: Values::new(),
@@ -388,6 +414,25 @@ impl PlaySession {
         assets: &AssetStore,
         lifecycle: &mut AssetLifecycleManager,
     ) {
+        // Called before any callbacks, including on paused frames and map switches.
+        if self.config.module.as_ref().is_some_and(|m| !m.is_live()) {
+            self.stop_host(world, assets, lifecycle);
+            self.config.factory = None;
+            self.config.module = None;
+            self.fault("module", "gameplay module retired".into());
+            return;
+        }
+        if self.volume_world != Some(world.instance_id) {
+            if let Some(module) = &self.config.module
+                && !module.registry.is_empty()
+                && let Err(e) =
+                    crate::volume::install_gameplay(world, assets, lifecycle, &module.registry)
+            {
+                self.fault("volume", e.0);
+                return;
+            }
+            self.volume_world = Some(world.instance_id);
+        }
         if !self.is_running() {
             return;
         }
@@ -452,8 +497,18 @@ impl PlaySession {
         lifecycle: &mut AssetLifecycleManager,
         propagation_stopped: &mut bool,
     ) {
+        let volume_holder = VolumeHolder {
+            generation: Some(self.volume_generation),
+            behavior: Some(item.volume_id),
+            entity: item.owner.map(|entity| crate::scene::EntityHandle {
+                instance: world.instance_id,
+                entity,
+            }),
+        };
         let mut deferred = Vec::new();
         let mut ctx = GameplayContext {
+            volume_holder,
+            module: self.config.module.as_ref(),
             world,
             assets,
             lifecycle,
@@ -473,6 +528,9 @@ impl PlaySession {
             Hook::Update(dt) => ("on_update", item.host.on_update(&mut ctx, dt)),
             Hook::Stop => ("on_stop", item.host.on_stop(&mut ctx)),
         };
+        if matches!(hook, Hook::Stop) || result.is_err() {
+            world.volume_commands().release_behavior(volume_holder);
+        }
         if let Err(err) = result {
             self.fault(name, format!("{}: {err}", item.label));
             return;
@@ -574,6 +632,7 @@ impl PlaySession {
             })?;
         let id = w.ecs.get::<PersistentId>(e).map(|p| p.0).unwrap_or(0);
         Ok(Instance {
+            volume_id: next_volume_id(),
             label: format!("{} entity {id} binding {}", asset.name, binding.key),
             owner: Some(e),
             binding: Some(binding),
@@ -739,10 +798,23 @@ impl PlaySession {
         a: &AssetStore,
         lifecycle: &mut AssetLifecycleManager,
     ) {
+        let live = self.config.module.as_ref().is_none_or(|m| m.is_live());
         for mut item in std::mem::take(&mut self.instances) {
-            if item.started {
+            if live && item.started {
                 let mut stopped = false;
                 self.invoke(&mut item, Hook::Stop, w, a, lifecycle, &mut stopped);
+            }
+        }
+        if self.volume_world.take() == Some(w.instance_id) {
+            let custom = self
+                .config
+                .module
+                .as_ref()
+                .is_some_and(|m| !m.registry.is_empty());
+            crate::volume::retire_gameplay(w, a, lifecycle, self.volume_generation, custom);
+            if self.config.module.is_some() {
+                // Extension schedules may own systems compiled in the retired module.
+                w.systems = Default::default();
             }
         }
     }

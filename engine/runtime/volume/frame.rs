@@ -83,6 +83,47 @@ pub(crate) fn release(ecs: &mut EcsWorld, life: &mut AssetLifecycleManager) {
     }
 }
 
+/// Initial mounts publish a zero-delta baseline before the first Play tick.
+/// Map transitions attach the same registry just before retain_root_files.
+pub(crate) fn install_gameplay(
+    world: &mut World,
+    store: &AssetStore,
+    life: &mut AssetLifecycleManager,
+    registry: &crate::fileloader::volume::VolumeRegistry,
+) -> Result<()> {
+    world.volume_commands().set_registry(registry.clone())?;
+    if world.volumes().assets.is_some() {
+        world.ecs.resource_mut::<Volumes>().dt = 0.;
+        publish(world, store, life);
+    }
+    Ok(())
+}
+
+pub(crate) fn retire_gameplay(
+    world: &mut World,
+    store: &AssetStore,
+    life: &mut AssetLifecycleManager,
+    generation: u64,
+    custom: bool,
+) {
+    if !world.volume_commands().retire(generation, custom) {
+        return;
+    }
+    if custom {
+        // Unlike a failed hot reload, module retirement must not fall back to
+        // a table still containing the outgoing project's types or programs.
+        release(&mut world.ecs, life);
+        let mut graph = std::mem::take(&mut world.ecs.resource_mut::<Volumes>().graph);
+        graph.retire(world);
+        world.ecs.insert_resource(Volumes {
+            graph,
+            ..Default::default()
+        });
+    }
+    world.ecs.resource_mut::<Volumes>().dt = 0.;
+    publish(world, store, life);
+}
+
 impl World {
     pub fn volumes(&self) -> &Volumes {
         self.ecs.resource::<Volumes>()
@@ -388,6 +429,7 @@ impl Volumes {
                 &mut self.stats,
                 &mut self.diagnostics,
                 &mut self.committed,
+                |_, _| Ok(()),
             );
             hierarchy::publish_poses(&mut world.ecs, roots);
             let pose_samples = self.pose_cache.track_samples();
@@ -479,6 +521,12 @@ impl Volumes {
             &mut self.stats,
             &mut self.diagnostics,
             &mut self.committed,
+            |entity, light| {
+                if let Some(factor) = inputs.layers.light_scales.get(&entity) {
+                    light.0.intensity *= factor;
+                }
+                Ok(())
+            },
         );
         run_batch::<Environment>(
             world,
@@ -488,6 +536,7 @@ impl Volumes {
             &mut self.stats,
             &mut self.diagnostics,
             &mut self.committed,
+            |_, _| Ok(()),
         );
         self.stats.track_samples = self.cache.track_samples() + pose_samples;
         Ok(())
@@ -502,6 +551,7 @@ fn run_batch<C: BindingTarget>(
     stats: &mut VolumeStats,
     errors: &mut Vec<String>,
     committed: &mut Vec<(&'static str, Entity)>,
+    modulate: impl FnMut(Entity, &mut C) -> Result<()>,
 ) {
     let instance = world.instance_id;
     let execution = binding::execute::<C>(
@@ -527,7 +577,7 @@ fn run_batch<C: BindingTarget>(
                 request.baseline,
             )
         },
-        |_, _| Ok(()),
+        modulate,
     );
     stats.writes += execution.writes;
     stats.removals += execution.removed;

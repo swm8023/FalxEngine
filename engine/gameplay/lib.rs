@@ -3,6 +3,22 @@
 include!(env!("FALX_GAMEPLAY_GENERATED"));
 const _: falx_runtime::gameplay::GameplayFactory = create;
 
+#[cfg(not(falx_project_volumes))]
+pub fn volume_export() -> falx_runtime::gameplay::volume::VolumeExport {
+    Default::default()
+}
+
+/// Statically linked players validate exactly the same export as loadable modules.
+pub fn install() -> falx_runtime::foundation::Result<()> {
+    falx_runtime::gameplay::bridge::install_project(create, volume_export())
+}
+
+#[cfg(feature = "module")]
+#[unsafe(no_mangle)]
+pub extern "C" fn falx_gameplay_volumes() -> *const () {
+    volume_export as falx_runtime::gameplay::volume::VolumeEntry as *const ()
+}
+
 #[cfg(feature = "module")]
 #[unsafe(no_mangle)]
 pub extern "C" fn falx_gameplay_abi() -> u32 {
@@ -23,6 +39,9 @@ pub extern "C" fn falx_gameplay_build() -> u64 {
 
 #[cfg(all(windows, feature = "shared-runtime"))]
 extern crate falx_engine;
+
+#[cfg(test)]
+mod volume_tests;
 
 #[cfg(test)]
 mod tests {

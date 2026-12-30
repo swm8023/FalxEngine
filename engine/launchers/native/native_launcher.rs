@@ -188,7 +188,7 @@ mod windows_player {
 
     fn open_mounted_scene(path: &Path) -> Result<MountedScene> {
         #[cfg(feature = "project-gameplay")]
-        falx_runtime::gameplay::bridge::set_factory(Some(falx_gameplay::create));
+        falx_gameplay::install()?;
         let canonical = path.canonicalize()?;
         let directory = if canonical.is_dir() {
             canonical.as_path()

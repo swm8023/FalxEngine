@@ -104,6 +104,29 @@ pub(crate) struct Graph {
 }
 
 impl Graph {
+    /// Remove all executable routes when a project layout is withdrawn. Keep
+    /// address watches so the next valid layout can rebind existing declarations.
+    pub(crate) fn retire(&mut self, world: &mut World) {
+        let roots = crate::scene::hierarchy::pose_roots(&mut world.ecs);
+        for &entity in self.targets.keys() {
+            if let Ok(mut row) = world.ecs.get_entity_mut(entity) {
+                row.remove::<(
+                    super::Bound<Light>,
+                    super::Resolved<Light>,
+                    super::Bound<Environment>,
+                    super::Resolved<Environment>,
+                    super::Bound<LocalTransform>,
+                    super::Resolved<LocalTransform>,
+                )>();
+            }
+        }
+        crate::scene::hierarchy::publish_poses(&mut world.ecs, roots);
+        self.generation = 0;
+        self.light = Default::default();
+        self.environment = Default::default();
+        self.pose = Default::default();
+    }
+
     pub fn has_pose_targets(&self) -> bool {
         self.targets.values().any(|t| t.components & POSE != 0)
     }

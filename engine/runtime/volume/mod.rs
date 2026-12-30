@@ -27,7 +27,7 @@ pub use evaluate::{
     WeightedSource,
 };
 pub use frame::{BindingTrace, Volumes};
-pub(crate) use frame::{begin, init, init_root, publish, release};
+pub(crate) use frame::{begin, init, init_root, install_gameplay, publish, release, retire_gameplay};
 pub use overrides::Overrides;
 pub use sampling::{VolumeStats, VolumeTrace};
 pub use schema::*;

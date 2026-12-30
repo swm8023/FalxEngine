@@ -1,15 +1,77 @@
-//! A project is installed before Play. Existing sessions retain their factory.
-use super::GameplayFactory;
-use std::cell::Cell;
+//! Validate a candidate before retiring the old selection. Libraries and table
+//! slots can stay resident for ECS interners without remaining callable by Play.
+use super::{GameplayFactory, volume::VolumeExport};
+use crate::{fileloader::volume::VolumeRegistry, foundation::Result};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// Captured with PlayConfig, including configurations awaiting an async mount.
+#[derive(Clone, Debug)]
+pub struct Module {
+    pub(super) factory: GameplayFactory,
+    pub(super) registry: Arc<VolumeRegistry>,
+    live: Arc<AtomicBool>,
+}
+
+impl Module {
+    pub(super) fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+}
+
+// Native stream bootstrap passes a factory between threads. Keep only owned
+// data alongside each immutable, resident module, never source accessor pointers.
+static DESCRIPTIONS: Mutex<BTreeMap<usize, Arc<VolumeRegistry>>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
-    static PROJECT: Cell<Option<GameplayFactory>> = const { Cell::new(None) };
+    static PROJECT: RefCell<Option<Module>> = const { RefCell::new(None) };
 }
+
+fn register(factory: GameplayFactory, export: VolumeExport) -> Result<()> {
+    let registry = export.validate()?;
+    DESCRIPTIONS
+        .lock()
+        .unwrap()
+        .insert(factory as usize, Arc::new(registry));
+    Ok(())
+}
+
+pub fn install_project(factory: GameplayFactory, export: VolumeExport) -> Result<()> {
+    register(factory, export)?;
+    set_factory(Some(factory));
+    Ok(())
+}
+
 pub fn set_factory(factory: Option<GameplayFactory>) {
-    PROJECT.set(factory);
+    let next = factory.map(|factory| Module {
+        factory,
+        registry: DESCRIPTIONS
+            .lock()
+            .unwrap()
+            .get(&(factory as usize))
+            .cloned()
+            .unwrap_or_default(),
+        live: Arc::new(AtomicBool::new(true)),
+    });
+    PROJECT.with_borrow_mut(|selection| {
+        if let Some(old) = selection.take() {
+            old.live.store(false, Ordering::Release);
+        }
+        *selection = next;
+    });
+}
+
+pub(super) fn selection() -> Option<Module> {
+    PROJECT.with_borrow(Clone::clone)
 }
 pub fn factory() -> Option<GameplayFactory> {
-    PROJECT.get()
+    PROJECT.with_borrow(|m| m.as_ref().map(|m| m.factory))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -19,16 +81,24 @@ pub fn falx_gameplay_abi() -> u32 {
 }
 
 /// # Safety
-/// The loader must verify that the table slot is a matching, live Rust factory.
+/// The loader must verify both table slots belong to one matching, live module.
 /// Its module and static data must remain reachable for the lifetime of the instance.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub unsafe fn falx_gameplay_select(slot: usize) {
-    set_factory(if slot == 0 {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<usize, GameplayFactory>(slot) })
-    });
+pub unsafe fn falx_gameplay_select(
+    slot: usize,
+    volumes: usize,
+) -> std::result::Result<(), wasm_bindgen::JsValue> {
+    if slot == 0 && volumes == 0 {
+        set_factory(None);
+        return Ok(());
+    }
+    if slot == 0 || volumes == 0 {
+        return Err(wasm_bindgen::JsValue::from_str("missing gameplay entry"));
+    }
+    let create = unsafe { std::mem::transmute::<usize, GameplayFactory>(slot) };
+    let describe = unsafe { std::mem::transmute::<usize, super::volume::VolumeEntry>(volumes) };
+    install_project(create, describe()).map_err(|e| wasm_bindgen::JsValue::from_str(&e.0))
 }
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -83,10 +153,15 @@ mod native {
                 .map_err(err)?;
             let entry = get();
             ensure(!entry.is_null(), "missing gameplay factory")?;
-            (
-                library,
-                std::mem::transmute::<*const (), GameplayFactory>(entry),
-            )
+            let create = std::mem::transmute::<*const (), GameplayFactory>(entry);
+            let volumes = library
+                .get::<unsafe extern "C" fn() -> *const ()>(b"falx_gameplay_volumes\0")
+                .map_err(err)?();
+            ensure(!volumes.is_null(), "missing gameplay volume export")?;
+            let describe =
+                std::mem::transmute::<*const (), super::super::volume::VolumeEntry>(volumes);
+            register(create, describe())?;
+            (library, create)
         };
         modules.insert(hash.into(), (library, create));
         Ok(create)
@@ -140,6 +215,7 @@ pub fn build_id() -> u64 {
         };
     }
     include_type!(super::GameplayContext<'static>);
+    include_type!(super::volume::VolumeExport);
     include_type!(crate::scene::World);
     include_type!(crate::ecs::Entity);
     include_type!(crate::scene::AssetStore);

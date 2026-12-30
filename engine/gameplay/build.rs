@@ -8,5 +8,10 @@ fn main() {
         path
     });
     println!("cargo:rerun-if-changed={}", path.display());
+    // Standalone script harnesses can still supply a factory-only project.rs.
+    println!("cargo:rustc-check-cfg=cfg(falx_project_volumes)");
+    if path.with_file_name("volumes.json").is_file() {
+        println!("cargo:rustc-cfg=falx_project_volumes");
+    }
     println!("cargo:rustc-env=FALX_GAMEPLAY_GENERATED={}", path.display());
 }

@@ -260,6 +260,7 @@ pub fn scan_workspace(
     files: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<(AssetRegistry, Vec<String>)> {
     let mut registry = AssetRegistry::default();
+    let mut gameplay = volume::GameplayProfiles::default();
     registry.register_builtins()?;
     let mut created_metas = Vec::new();
 
@@ -409,13 +410,13 @@ pub fn scan_workspace(
             } else {
                 source_hash
             };
-            if meta_kind == MetaKind::Behavior
-                && !files.contains_key(&meta_path)
-                && !std::str::from_utf8(source_bytes)
-                    .ok()
-                    .is_some_and(is_behavior_entrypoint)
-            {
-                continue;
+            if meta_kind == MetaKind::Behavior {
+                gameplay.scan(&rel_path, source_bytes)?;
+                if !files.contains_key(&meta_path)
+                    && !std::str::from_utf8(source_bytes).ok().is_some_and(is_behavior_entrypoint)
+                {
+                    continue;
+                }
             }
             let meta = if let Some(meta_bytes) = files.get(&meta_path) {
                 let mut meta = AssetMeta::parse(&meta_path, meta_bytes)?;
@@ -532,6 +533,7 @@ pub fn scan_workspace(
         }
     }
 
+    registry.volume = gameplay.manifest()?.registry;
     Ok((registry, created_metas))
 }
 
@@ -549,6 +551,7 @@ pub fn scan_store_with_options(
     write_registry: bool,
 ) -> Result<(AssetRegistry, Vec<String>)> {
     let mut registry = AssetRegistry::default();
+    let mut gameplay = volume::GameplayProfiles::default();
     registry.register_builtins()?;
     let mut created_metas = Vec::new();
 
@@ -710,11 +713,11 @@ pub fn scan_store_with_options(
             } else {
                 source_hash
             };
-            if meta_kind == MetaKind::Behavior && !store.exists(&meta_path) {
+            if meta_kind == MetaKind::Behavior {
                 let source_bytes = store.read_file(&rel_path)?;
-                if !std::str::from_utf8(&source_bytes)
-                    .ok()
-                    .is_some_and(is_behavior_entrypoint)
+                gameplay.scan(&rel_path, &source_bytes)?;
+                if !store.exists(&meta_path)
+                    && !std::str::from_utf8(&source_bytes).ok().is_some_and(is_behavior_entrypoint)
                 {
                     continue;
                 }
@@ -840,6 +843,7 @@ pub fn scan_store_with_options(
         }
     }
 
+    registry.volume = gameplay.manifest()?.registry;
     if write_registry {
         store.write_file_atomic(".falx/registry.json", &registry.to_json_bytes()?)?;
     }

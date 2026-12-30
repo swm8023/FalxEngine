@@ -4,9 +4,12 @@ pub mod bridge;
 pub mod components;
 pub mod properties;
 pub mod session;
+pub mod volume;
+mod volume_api;
+pub use volume_api::VolumeField;
 
-/// ABI 3 replaces the byte-oriented callback interface with a Rust factory.
-pub const ABI: u32 = 3;
+/// ABI 4 pairs the Rust factory with a checked Volume export.
+pub const ABI: u32 = 4;
 pub const EMPTY_MODULE: &[u8] = b"FALX-NO-GAMEPLAY";
 pub use components::{GameplayProps, GameplayTags, GameplayValue};
 pub use session::{
@@ -891,6 +894,39 @@ mod tests {
             app.stop_play_session(Some(WorldId(1)));
             assert!(!app.worlds.contains_key(&WORLD_PLAY));
         }
+    }
+
+    #[test]
+    fn volume_gameplay_module_switch_revokes_callbacks_even_for_a_captured_config() {
+        struct Writer;
+        impl GameplayHost for Writer {
+            fn on_update(&mut self, ctx: &mut GameplayContext<'_>, _: f32) -> Result<()> {
+                ctx.world.post_process.focus_distance += 1.;
+                Ok(())
+            }
+            fn on_stop(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
+                ctx.world.post_process.focus_distance += 10.;
+                Ok(())
+            }
+        }
+        let mut app = Application::default();
+        let uid = AssetUid::deterministic("volume", "module");
+        let scene = make_basic_scene("module", Some(uid), None);
+        app.assets.upsert_behavior(uid, Arc::new(BehaviorAsset::from_rust("writer", "").unwrap()));
+        bridge::set_factory(Some(|_| Some(Box::new(Writer))));
+        let old = PlayConfig::default();
+        app.start_play_session(old.clone(), None, &scene, 320, 200).unwrap();
+        let focus = |app: &Application| app.worlds[&WorldId(1)].post_process.focus_distance;
+        let initial = focus(&app);
+        app.simulate(0.).unwrap();
+        assert_eq!(focus(&app), initial + 1.);
+        bridge::set_factory(None);
+        app.simulate(0.).unwrap();
+        app.stop_play_session(None);
+        assert_eq!(focus(&app), initial + 1.);
+        app.start_play_session(old, None, &scene, 320, 200).unwrap();
+        app.simulate(0.).unwrap();
+        assert_eq!(focus(&app), initial);
     }
 
     #[test]

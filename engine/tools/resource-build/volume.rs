@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 
 mod scene;
 pub use scene::*;
+mod gameplay;
+pub use gameplay::GameplayProfiles;
 mod references;
 pub use references::*;
 
