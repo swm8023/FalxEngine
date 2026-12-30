@@ -8,8 +8,43 @@ import { createCharacterProject, graphPath } from "./character-animation/project
 import { startTestEditor } from "./test-cli.mjs";
 import { buildExtraMs } from "./zip-test-utils.mjs";
 
+async function authorPoseGraph(page) {
+  await page.getByRole("button", { name: "姿态图", exact: true }).click();
+  const editor = page.getByTestId("pose-graph");
+  await editor.locator('[data-action="default"]').click();
+  await editor.locator('[data-pose-node="machine"][data-active="true"]').waitFor();
+  await editor.locator('[data-insert="rest"]').click();
+  const blend = editor.locator('[data-pose-node="blend"]');
+  await blend.waitFor();
+  const alpha = editor.getByLabel("调整混合权重");
+  await alpha.fill("0.25");
+  await page.locator('.ag-monitor [data-step="blend"]').filter({ hasText: "25.0%" }).waitFor({ state: "attached" });
+  await editor.getByLabel("断开输入 B").click();
+  await page.locator(".ag-error").waitFor();
+  await page.locator("#animation-play:disabled").waitFor();
+  await page.locator(".ag-bar").getByRole("button", { name: "撤销", exact: true }).click();
+  await page.locator("#animation-play:enabled").waitFor();
+  await editor.getByLabel("断开输入 B").click();
+  await page.locator(".ag-error").waitFor();
+  await editor.locator('[data-action="fit"]').click();
+  const drag = async (from, to) => {
+    await from.scrollIntoViewIfNeeded();
+    const a = await from.boundingBox(), b = await to.boundingBox();
+    assert.ok(a && b);
+    await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 10 });
+    await page.mouse.up();
+  };
+  await drag(editor.locator('[data-pose-node="rest"] [data-port="out"]'), blend.locator('[data-port="b"]'));
+  await page.locator("#animation-play:enabled").waitFor();
+  assert.equal(await page.locator(".ag-error").count(), 0);
+  await editor.locator('[data-pose-edge="blend"][data-input="b"]').waitFor({ state: "attached" });
+}
+
 async function authorSequence(page) {
   const button = name => page.getByRole("button", { name, exact: true });
+  await authorPoseGraph(page);
   await button("节点").click();
   const node = page.locator('.agn-canvas:visible [data-node="Move"] rect');
   await node.scrollIntoViewIfNeeded();
@@ -44,6 +79,41 @@ async function authorSequence(page) {
   await button("片段").click();
 }
 
+async function inspectBranch(page) {
+  await page.locator('[data-folder="/assets/animations"]').click();
+  await page.locator('[data-package-path="/assets/animations/locomotion"]').dblclick();
+  await page.locator("#animation-play:enabled").waitFor();
+  await page.getByRole("button", { name: "姿态图", exact: true }).click();
+  const field = name => page.getByLabel(name, { exact: true });
+  await field("speed").fill("1");
+  await field("叠加动作").selectOption({ label: "Fire" });
+  await page.getByRole("button", { name: "暂停预览", exact: true }).click();
+  await field("预览时间").fill("0.25");
+  const frames = [];
+  const raw = page.locator(".ag-diagnostics details").filter({ hasText: "完整快照" });
+  for (const weight of [1, 0.5, 0]) {
+    await field("upperWeight").fill(String(weight));
+    for (const node of ["upper", "ik"]) {
+      await page.locator(`[data-pose-node="${node}"][data-active="${weight > 0}"]`).waitFor();
+    }
+    await raw.locator("summary").click();
+    const frame = JSON.parse(await raw.locator("pre").innerText());
+    await raw.locator("summary").click();
+    assert.equal(frame.graph.state, "Move");
+    assert.equal(frame.pose_graph.nodes.find(n => n.id === "upperBlend").weight, weight);
+    frames.push(frame);
+  }
+  const [full, half, off] = frames;
+  for (const frame of [half, off]) {
+    assert.deepEqual(full.samples, frame.samples);
+    assert.deepEqual(full.motion, frame.motion);
+    assert.equal(full.graph.phase, frame.graph.phase);
+  }
+  const y = frame => frame.sockets.Muzzle[13];
+  assert.ok(y(full) > y(half) && y(half) > y(off), "only the visual branch should lower the gun");
+  assert.equal(await page.locator("#animation-save").isDisabled(), true, "preview inputs must not dirty the graph");
+}
+
 // The scripted drill logs its first pass to the Web gameplay console. Its cue
 // numbers can vary by up to seven ticks when the fixed clock catches up.
 test("the live range interrupts Reload, blocks early fire at the wall and lets B finish independently", {
@@ -70,7 +140,8 @@ test("the live range interrupts Reload, blocks early fire at the wall and lets B
   });
   await page.goto(server.base, { waitUntil: "commit" });
   await page.locator('#viewport[data-assets-settled="true"]').waitFor({ timeout: 90000 });
-  await page.locator("#vt-play").click();
+  await inspectBranch(page);
+  await page.getByRole("button", { name: "运行场景", exact: true }).click();
   await page.locator("#vt-stop:enabled").waitFor({ timeout: 120000 + buildExtraMs });
   await page.waitForEvent("console", {
     predicate: m => /Courier A tick 3\d\d.*Reload OK/.test(m.text()), timeout: 30000,
@@ -148,11 +219,14 @@ test("edit, sample and save a graph, then inspect two live actors and stop Play"
     const graph = JSON.parse(await readFile(join(project, graphPath), "utf8"));
     assert.equal(graph.clips.find(c => c.name === "Walk").speed, 1.2);
     assert.equal(graph.layout.Move.length, 2);
+    const blend = graph.pose_graph.nodes.find(n => n.kind === "blend");
+    assert.deepEqual([blend.a, blend.b, blend.alpha], ["ik", "rest", 0.25]);
     assert.equal(graph.ik[0].kind, "limb");
     assert.equal(graph.actions[0].segments[0].name, "Recover");
     assert.equal(graph.actions[0].segments[0].cancel.length, 1);
     await page.locator("#animation-inspect").click({ timeout: 120000 + buildExtraMs });
     await page.getByText("Play · 2 个角色").waitFor();
+    await page.locator('.ag-play [data-step="blend"]').filter({ hasText: "25.0%" }).waitFor({ state: "attached" });
     const live = page.locator(".ag-play .ag-weight").filter({ hasText: "Walk" });
     await live.waitFor();
     const actors = page.getByLabel("选择动画实例");

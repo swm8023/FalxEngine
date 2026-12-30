@@ -352,9 +352,20 @@ async function packGraph(t, scenario) {
   assert.deepEqual(entry.deps.toSorted(), [graph.skeleton, ...graph.clips.map(c => c.asset)].map(hex).sort());
   const payload = decode(entry.payload);
   assert.equal(payload.toString("ascii", 0, 8), "FLXAGR01");
-  const { source, plan_version } = JSON.parse(payload.toString("utf8", 8));
-  assert.equal(plan_version, 2);
-  if (scenario) assert.equal(source.actions.find(a => a.name === "Reload").segments.length, 2);
+  const { source, plan_version, pose_plan } = JSON.parse(payload.toString("utf8", 8));
+  assert.equal(plan_version, 3);
+  if (scenario) {
+    assert.equal(source.actions.find(a => a.name === "Reload").segments.length, 2);
+    assert.deepEqual(pose_plan.map(step => source.pose_graph.nodes[step.node].id),
+      ["base", "upper", "ik", "upperBlend", "full", "output"]);
+    assert.equal(pose_plan[1].op.Slot.input, 0);
+    assert.equal(pose_plan[2].op.Ik.input, 1);
+    const mix = pose_plan[3].op.Blend;
+    assert.deepEqual([mix.a, mix.b, source.parameters[mix.parameter].name], [0, 2, "upperWeight"]);
+  } else {
+    assert.equal(pose_plan, undefined);
+    assert.equal(source.pose_graph, undefined);
+  }
   assert.equal(source.uid, graph.uid);
   assert.equal(source.skeleton, graph.skeleton);
   assert.deepEqual(source.clips.map(c => c.asset), graph.clips.map(c => c.asset));

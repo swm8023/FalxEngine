@@ -106,6 +106,8 @@ const guide = `# 双信使演练
 从仓库根目录运行 \`node engine/tools/character-animation/project.mjs --scenario\`。
 输出的路径可以直接传给 \`restart_editor.ps1 -Project\`，追加 \`-Web\` 可切换到 Web 编辑器。
 打开 assets/animations/locomotion.animgraph.json 查看状态组、Gait 复用姿态和 Reload 三段动作。
+在「姿态图」页选择叠加动作 Fire，暂停并拖到 0.25 秒。将 upperWeight 从 1 调到 0，观察举枪分支和手臂变化。
+speed 控制移动，upperWeight 只调上半身动作的视觉权重。开火事件和翻滚位移仍由时间线推进。
 
 运行场景后，每 7 秒自动演练一轮。面板显示当前采样片段、每步期望和实际毫米数、已发射次数和已完成换弹次数。
 青色 A 边跑边开火，在换弹中段翻滚撞墙。过早开火会被拒绝，进入恢复窗口后可开火。

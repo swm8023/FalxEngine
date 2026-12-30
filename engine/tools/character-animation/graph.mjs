@@ -65,6 +65,17 @@ export function courierGraph(skeleton, clipUid, { scenario = false } = {}) {
 function addDrill(graph, clipUid) {
   graph.uid = "dbff7a9d-5f9f-400a-9f68-afba6154f1f4";
   graph.parameters[0].default.float = 0;
+  graph.parameters.push({ name: "upperWeight", default: { float: 1 } });
+  // Aim within the upper branch. A full-body roll must be able to override it.
+  graph.ik = [{ kind: "aim", name: "Look", bone: "Head", axis: [0, 0, 1], direction: [-0.3, 0.05, 1], weight: 0.65 }];
+  graph.pose_graph = { nodes: [
+    { id: "base", kind: "machine", position: [0, 0] },
+    { id: "upper", kind: "slot", slot: "Upper", input: "base", position: [248, 212] },
+    { id: "ik", kind: "ik", input: "upper", position: [496, 212] },
+    { id: "upperBlend", kind: "blend", a: "base", b: "ik", parameter: "upperWeight", alpha: 1, position: [744, 0] },
+    { id: "full", kind: "slot", slot: "Full", input: "upperBlend", position: [992, 0] },
+    { id: "output", kind: "output", input: "full", position: [1240, 0] },
+  ] };
   graph.initial = "Grounded";
   graph.groups = [
     { name: "Grounded", initial: "Idle", members: ["Idle", "Travel"] },
