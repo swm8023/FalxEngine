@@ -12,7 +12,7 @@
       "file": "T01.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/tools/resource-build",
         "engine/runtime/fileloader/cooked.rs"
@@ -30,7 +30,7 @@
       "file": "T03.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/graph.rs",
         "engine/runtime/animation/graph"
@@ -48,7 +48,7 @@
       "file": "T06.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/editor/ui/src/panels/animation/PoseGraph.tsx",
         "engine/editor/ui/src/styles/animation-pose-graph.css",

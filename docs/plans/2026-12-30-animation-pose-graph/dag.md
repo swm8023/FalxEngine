@@ -2,9 +2,9 @@
 
 ```mermaid
 flowchart TD
-  T01["T01 Cook 与旧包校验 [running]"] --> P
-  T03["T03 姿态图编译与依赖检查 [running]"] --> P
-  T06["T06 可视化姿态图工作区 [running]"] --> P
+  T01["T01 Cook 与旧包校验 [done]"] --> P
+  T03["T03 姿态图编译与依赖检查 [done]"] --> P
+  T06["T06 可视化姿态图工作区 [done]"] --> P
   P["播放器、制作与示例整合"] --> Q["编译、预览与 Play 验收"]
 ```
 
