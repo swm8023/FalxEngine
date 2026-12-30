@@ -189,7 +189,7 @@
         "T05"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t06",
       "worktree": ".worktree/volume-system-t06",
       "ownedFiles": [
@@ -205,7 +205,10 @@
         "两份子关卡、两端反向到达、预热与激活、跨 Cell 卸载重载、组件移除和软地址暂失均有回归。静态一万盏灯共享一个同布局倍率程序，后续帧重绑数和派生写入数为 0，回报实测耗时和计数。",
         "变换不回写基础组件，子节点和最终世界矩阵同帧可见，移除后恢复。位置或作用层变更可失效，单线程和多线程的权重、结果和提交顺序一致。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib volume -- --nocapture && cargo test --release --locked -p falx-runtime --no-default-features --lib volume && cargo test --release --locked -p falx-runtime --lib streaming"
+      "verify": "cargo test --release --locked -p falx-runtime --lib volume -- --nocapture && cargo test --release --locked -p falx-runtime --no-default-features --lib volume && cargo test --release --locked -p falx-runtime --lib streaming",
+      "sessionId": "01a2c471-b1dc-7ee2-94ee-e858dfb252df",
+      "lastMessageId": 1,
+      "baseCommit": "c6f2ab8016bdf5902975f1482fe13ba2aafdf8fa"
     },
     {
       "id": "T07",
@@ -217,7 +220,7 @@
         "T05"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t07",
       "worktree": ".worktree/volume-system-t07",
       "ownedFiles": [
@@ -238,7 +241,10 @@
         "错误类型、删除字段、冲突声明、失效放置和硬引用有具体诊断。合法的异 Cell 软引用可通过保存、Cook 及重开。",
         "发布清单含动态定义、全部变体及其引用。包与云清单同一组参数和项目后处理基线一致，旧项目未配置新资产仍可导出。"
       ],
-      "verify": "cargo test --release --locked -p falx-build --lib volume && cargo test --release --locked -p falx-build --lib partition && cargo test --release --locked -p falx-cli volume"
+      "verify": "cargo test --release --locked -p falx-build --lib volume && cargo test --release --locked -p falx-build --lib partition && cargo test --release --locked -p falx-cli volume",
+      "sessionId": "01a2c471-c525-7783-be48-817a93441faf",
+      "lastMessageId": 1,
+      "baseCommit": "c6f2ab8016bdf5902975f1482fe13ba2aafdf8fa"
     },
     {
       "id": "T08",
