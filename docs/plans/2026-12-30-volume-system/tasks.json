@@ -261,7 +261,7 @@
         "T07"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t08",
       "worktree": ".worktree/volume-system-t08",
       "ownedFiles": [
@@ -285,7 +285,10 @@
         "Gameplay 在 Update 可读上次结果并提交命令，指定点查询不推进世界。运镜期间天气可继续推进，释放景深或销毁持有者立即回到当前环境。",
         "既有脚本写基础值的行为保留。原生和 wasm32 构建均验证，回报给编辑器的描述读取入口。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime -p falx-gameplay --lib volume && cargo test --release --locked -p falx-cli gameplay && cargo check --release --locked -p falx-gameplay --features module && cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-gameplay"
+      "verify": "cargo test --release --locked -p falx-runtime -p falx-gameplay --lib volume && cargo test --release --locked -p falx-cli gameplay && cargo check --release --locked -p falx-gameplay --features module && cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-gameplay",
+      "sessionId": "01a2c4a7-ae49-7a10-9ab2-bd0414a2d643",
+      "lastMessageId": 1,
+      "baseCommit": "c720965870303d9d31bcd8ab7624a82a9a8ea3dd"
     },
     {
       "id": "T09",
@@ -295,7 +298,7 @@
         "T06"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t09",
       "worktree": ".worktree/volume-system-t09",
       "ownedFiles": [
@@ -310,7 +313,10 @@
         "离散配置切换与连续参数调节有针对性的历史和计划测试。两个视图同帧导出不会重复改灯或推进时间。",
         "两灯、方向光和子节点同帧提取正确，撤销时发回基础值，静止帧无重复增量，无绘制恢复正常。风与双烘焙状态沿 GlobalRenderParams 到达消费端。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib render::sync && cargo test --release --locked -p falx-runtime --lib post"
+      "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib render::sync && cargo test --release --locked -p falx-runtime --lib post",
+      "sessionId": "01a2c4a7-bfa7-7283-af26-76eb2c0c9c16",
+      "lastMessageId": 1,
+      "baseCommit": "c720965870303d9d31bcd8ab7624a82a9a8ea3dd"
     },
     {
       "id": "T10",
