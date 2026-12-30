@@ -79,6 +79,17 @@ impl PostProcessSlots {
 }
 
 impl ViewPostProcess {
+    /// A view without a published sample and a device applying a late
+    /// restriction both start from an existing settings value.
+    pub(crate) fn limited(settings: PostProcessSettings, limits: ViewLimits) -> Self {
+        let mut view = Self {
+            settings,
+            adjustments: SmallVec::new(),
+        };
+        view.apply_limits(limits);
+        view
+    }
+
     pub fn apply_limits(&mut self, limits: ViewLimits) {
         let s = &mut self.settings;
         if limits.android || limits.bypass {

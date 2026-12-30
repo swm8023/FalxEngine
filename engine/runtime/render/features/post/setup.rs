@@ -1,6 +1,7 @@
 //! Explicit per-view post-processing preparation (jittered projection, geometry targets,
 //! and keyed cross-frame histories) invoked during `ViewPrepare` before `Recipe::build_view`.
 use super::*;
+use crate::environment::render_params::HistoryCompatibility;
 use crate::foundation::Error;
 
 pub(crate) fn prepare_view(
@@ -52,6 +53,15 @@ fn prepare_view_post(
 
     let continuous_prev =
         prev_post_state.filter(|last| last.size == size && continuous(last.camera, pass.camera));
+    // An effect change can invalidate a texture without cutting camera motion,
+    // restarting jitter or disturbing the other history.
+    let (reuse_taa, reuse_adapt) = continuous_prev.map_or((false, false), |last| {
+        let compatible = HistoryCompatibility::between(&last.settings, s);
+        (
+            last.wrote_taa && compatible.temporal,
+            last.wrote_adapt && compatible.adaptation,
+        )
+    });
     let number = continuous_prev.map_or(0, |h| h.number.wrapping_add(1));
     let j = if s.taa { jitter(number, size) } else { [0.0; 2] };
     let base = view.view_proj;
@@ -60,6 +70,7 @@ fn prepare_view_post(
     let mut next = ViewPostState {
         taa_slot,
         adapt_slot,
+        settings: *s,
         wrote_taa: plan.temporal,
         wrote_adapt: plan.exposure,
         camera: pass.camera,
@@ -71,49 +82,34 @@ fn prepare_view_post(
     };
 
     // Import cross-frame history textures through RenderGraph's managed HistoryRegistry.
-    let (old_taa, valid_taa) =
-        if next.wrote_taa && continuous_prev.is_some_and(|last| last.wrote_taa) {
-            let imp = graph.import_history(
-                device,
-                "OldTaaHistory",
-                taa_slot,
-                RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
-                HistoryFallback::Black,
-            )?;
-            if imp.is_valid {
-                (Some(imp.handle), true)
-            } else {
-                (None, false)
-            }
-        } else {
-            (None, false)
-        };
-    let (old_adapt, valid_adapt) =
-        if next.wrote_adapt && continuous_prev.is_some_and(|last| last.wrote_adapt) {
-            let imp = graph.import_history(
-                device,
-                "OldAdaptHistory",
-                adapt_slot,
-                RgTextureDesc::d2(1, 1, SCENE_COLOR),
-                HistoryFallback::White,
-            )?;
-            if imp.is_valid {
-                (Some(imp.handle), true)
-            } else {
-                (None, false)
-            }
-        } else {
-            (None, false)
-        };
+    let old_taa = if next.wrote_taa && reuse_taa {
+        let imp = graph.import_history(
+            device,
+            "OldTaaHistory",
+            taa_slot,
+            RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
+            HistoryFallback::Black,
+        )?;
+        imp.is_valid.then_some(imp.handle)
+    } else {
+        None
+    };
+    let old_adapt = if next.wrote_adapt && reuse_adapt {
+        let imp = graph.import_history(
+            device,
+            "OldAdaptHistory",
+            adapt_slot,
+            RgTextureDesc::d2(1, 1, SCENE_COLOR),
+            HistoryFallback::White,
+        )?;
+        imp.is_valid.then_some(imp.handle)
+    } else {
+        None
+    };
 
     let (prev_vp, prev_jitter) = continuous_prev.map_or((vp, j), |p| (p.vp, p.jitter));
     let jitter_vec = [j[0], j[1], prev_jitter[0], prev_jitter[1]];
-    let ev_bias = if s.exposure_mode != ExposureMode::Camera {
-        s.exposure_ev
-    } else {
-        0.0
-    };
-    let base_gain = pass.exposure.max(0.0) * ev_bias.exp2();
+    let base_gain = s.exposure_gain(pass.exposure);
     let use_auto_exposure = f32::from(u8::from(s.exposure_mode == ExposureMode::Auto));
 
     let frame = PostFrameParams {
@@ -127,8 +123,8 @@ fn prepare_view_post(
         jitter: jitter_vec,
         dt: pass.dt,
         frame_number: number,
-        valid_taa,
-        valid_adapt,
+        valid_taa: old_taa.is_some(),
+        valid_adapt: old_adapt.is_some(),
         base_gain,
         use_auto_exposure,
         sun_vp: view.lights.shadow_vp,

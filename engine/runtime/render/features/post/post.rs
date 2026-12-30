@@ -261,6 +261,8 @@ impl Plan {
 pub struct ViewPostState {
     pub taa_slot: RgHistorySlot,
     pub adapt_slot: RgHistorySlot,
+    // The shared color slot can change between TAA, SSR and their combination.
+    settings: Settings,
     // Slots outlive individual effects. Only sample a slot written on the preceding view.
     wrote_taa: bool,
     wrote_adapt: bool,

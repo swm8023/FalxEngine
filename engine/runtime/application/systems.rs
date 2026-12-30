@@ -3,6 +3,7 @@ use crate::ecs::{
     EcsWorld, IntoScheduleConfigs, Res, ResMut, Resource, Schedule,
     schedule::SingleThreadedExecutor,
 };
+use crate::environment::render_params::{ViewLimits, ViewPostProcess};
 use crate::ui;
 use std::any::TypeId;
 
@@ -24,35 +25,35 @@ impl Application {
                 } else {
                     c.target
                 };
-                // `w.instance_id` uniquely identifies each World instance across reloads
-                // even when `WorldId` is reused.
-                let mut hash = DefaultHasher::new();
-                (wid, w.instance_id, self.activation, v.id, e, target).hash(&mut hash);
                 let orthographic_height = if *e == v.main_camera {
                     v.orthographic_height
                 } else {
                     None
                 };
-                let mut post_process = if cfg!(target_os = "android") || w.bypass_post_process {
-                    PostProcessSettings::default()
-                } else {
-                    w.post_process
+                // Projection changes cut only this camera. The sampling point
+                // and the sampled values never participate in view identity.
+                let mut hash = DefaultHasher::new();
+                (wid, w.instance_id, self.activation, v.id, e, target).hash(&mut hash);
+                orthographic_height.is_some().hash(&mut hash);
+                let limits = ViewLimits {
+                    bypass: w.bypass_post_process,
+                    orthographic: orthographic_height.is_some(),
+                    ..Default::default()
                 };
-                if orthographic_height.is_some() {
-                    // A parallel projection has no finite lens or camera ray origin.
-                    // Skip perspective-only effects without altering the scene settings.
-                    post_process.dof = false;
-                    // Reprojection packs previous view depth as clip.w, constant in ortho.
-                    post_process.taa = false;
-                    post_process.ssr = false;
-                    post_process.fog = false;
-                    post_process.dust_intensity = 0.;
-                    post_process.exterior_density = 0.;
-                    post_process.motion_blur = false;
+                let post = w
+                    .volume_post_process(v.id, *e, limits)?
+                    .unwrap_or_else(|| ViewPostProcess::limited(w.post_process, limits));
+                for adjustment in &post.adjustments {
+                    log::trace!(
+                        "Post-process {wid:?} {:?} {e:?} {:?}: {}",
+                        v.id,
+                        adjustment.fields,
+                        adjustment.reason
+                    );
                 }
                 cameras.push(RenderCamera {
                     orthographic_height,
-                    post_process,
+                    post_process: post.settings,
                     view_key: hash.finish(),
                     dt: cam_dt,
                     pose: c.pose,

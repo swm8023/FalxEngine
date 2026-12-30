@@ -8,6 +8,7 @@ pub mod preview;
 pub use main_pbr::MainPbrPipeline;
 pub use preview::PreviewPipeline;
 
+use crate::environment::render_params::{ViewLimits, ViewPostProcess};
 use crate::foundation::{Error, Result, TargetId};
 use crate::render::DebugViewMode;
 use crate::render::draw_resources::DrawResources;
@@ -369,14 +370,14 @@ impl PbrRenderer {
         self.prev_animation_seconds = self.animation_seconds;
         self.animation_seconds += f64::from(frame.pbr_passes[0].dt);
 
-        // Keep authored settings untouched when the device cannot sample depth.
+        // Gate both scene and shadow depth before selecting and warming the plan.
+        let depth_usage = gpu::TextureUsage::SAMPLED | gpu::TextureUsage::RENDER_ATTACHMENT;
         let fallback;
         let frame = if self.pipeline_kind == PipelineKind::MainPbr
             && frame.pbr_passes.iter().any(|p| p.post_process.enabled())
-            && !device.supports_texture(
-                SHADOW_DEPTH,
-                gpu::TextureUsage::SAMPLED | gpu::TextureUsage::RENDER_ATTACHMENT,
-            ) {
+            && (!device.supports_texture(DEPTH, depth_usage)
+                || !device.supports_texture(SHADOW_DEPTH, depth_usage))
+        {
             if self.warning.is_none() {
                 let reason =
                     "Sampled depth unavailable: disabling TAA, AO, SSR, fog, motion blur and DOF";
@@ -384,14 +385,14 @@ impl PbrRenderer {
                 log::warn!("{reason}");
             }
             let mut compatible = frame.clone();
+            // Platform, projection and user bypass were applied at extraction.
+            let limits = ViewLimits {
+                android: false,
+                sampled_depth: false,
+                ..Default::default()
+            };
             for p in &mut compatible.pbr_passes {
-                let s = &mut p.post_process;
-                s.taa = false;
-                s.ao = false;
-                s.ssr = false;
-                s.fog = false;
-                s.motion_blur = false;
-                s.dof = false;
+                p.post_process = ViewPostProcess::limited(p.post_process, limits).settings;
             }
             fallback = compatible;
             &fallback

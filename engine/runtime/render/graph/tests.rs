@@ -160,6 +160,8 @@ struct FakeGraphicsPipeline {
 }
 
 pub(crate) struct FakeDevice {
+    pub(crate) no_sampled_format: Option<gfx::Format>,
+    pub(crate) capture_uploads: Option<RefCell<Vec<Vec<u8>>>>,
     pub(crate) hold_next_pipeline: std::cell::Cell<bool>,
     pub(crate) hold_pipeline: std::cell::Cell<Option<&'static str>>,
     id: gfx::DeviceId,
@@ -181,6 +183,8 @@ impl FakeDevice {
         Self {
             id,
             caps,
+            no_sampled_format: None,
+            capture_uploads: None,
             queue: FakeQueue {
                 device: id,
                 submitted: RefCell::new(Vec::new()),
@@ -359,6 +363,9 @@ impl gpu::Device for FakeDevice {
     }
 
     fn supports_texture(&self, format: gfx::Format, usage: gpu::TextureUsage) -> bool {
+        if self.no_sampled_format == Some(format) && usage.contains(gpu::TextureUsage::SAMPLED) {
+            return false;
+        }
         if usage.contains(gpu::TextureUsage::TRANSIENT) {
             return self.caps.transient_attachments
                 && usage == (gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::TRANSIENT);
@@ -388,6 +395,9 @@ impl gpu::Device for FakeDevice {
     }
 
     fn upload_buffer(&self, buffer: &gfx::Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        if let Some(uploads) = &self.capture_uploads {
+            uploads.borrow_mut().push(bytes.to_vec());
+        }
         let label = buffer
             .get::<(String, u64)>(self.id)
             .map(|(l, _)| l.clone())

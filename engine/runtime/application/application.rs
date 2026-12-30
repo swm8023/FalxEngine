@@ -378,11 +378,7 @@ impl Application {
             .and_then(|id| self.worlds.get_mut(&id))
             .and_then(|world| world.views.first_mut())
             .ok_or_else(|| Error("active viewport missing".into()))?;
-        let cut = view.orthographic_height.is_some() != height.is_some();
         view.orthographic_height = height;
-        if cut {
-            self.camera_cut();
-        }
         Ok(())
     }
 

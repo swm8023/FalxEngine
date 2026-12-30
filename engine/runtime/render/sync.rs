@@ -1,3 +1,4 @@
+use crate::binding::{BindingTarget, Resolved};
 use crate::ecs::{
     Added, Changed, Component, DetectChanges, EcsWorld, EcsWorldExt, Entity, Or, Ref, Resource,
     With, query::QueryState,
@@ -116,6 +117,34 @@ type MeshChanges = (
     )>,
 );
 
+type EffectiveQuery<C> = QueryState<(Entity, Ref<'static, C>, Option<Ref<'static, Resolved<C>>>)>;
+
+/// The base determines membership. While a derived value exists its own
+/// change tick determines the delta. Removal exposes the current base even
+/// when its last write predates the previous extraction.
+fn effective_changes<'w, C: BindingTarget>(
+    ecs: &'w EcsWorld,
+    query: &mut EffectiveQuery<C>,
+    reset: bool,
+    gates: &[Entity],
+    removed: &mut Vec<Entity>,
+) -> impl Iterator<Item = (Entity, &'w C)> {
+    removed.clear();
+    if !reset {
+        removed.extend(ecs.removed::<Resolved<C>>());
+        removed.sort_unstable();
+    }
+    query.iter(ecs).filter_map(move |(entity, base, resolved)| {
+        let value = resolved.map_or(base, |r| r.map(|r| &r.0));
+        (reset
+            || value.is_changed()
+            || base.is_added()
+            || gates.binary_search(&entity).is_ok()
+            || removed.binary_search(&entity).is_ok())
+        .then(|| (entity, value.into_inner()))
+    })
+}
+
 /// Keep the query state and entity scratch space with this ECS World. The
 /// outgoing delta owns only the changes consumed by the renderer this frame.
 #[derive(Resource, Default)]
@@ -126,8 +155,8 @@ struct ExtractionQueries {
     meshes: QueryState<Entity, Renderers>,
     mesh_changes: QueryState<Entity, MeshChanges>,
     gates: QueryState<(Entity, Ref<'static, StreamingActivity>)>,
-    lights: QueryState<(Entity, Ref<'static, Light>)>,
-    environments: QueryState<(Entity, Ref<'static, Environment>)>,
+    lights: EffectiveQuery<Light>,
+    environments: EffectiveQuery<Environment>,
     dirty_gates: Vec<Entity>,
     dirty_meshes: Vec<Entity>,
     removed: Vec<Entity>,
@@ -253,32 +282,40 @@ impl ExtractionQueries {
                 }
             }
         }
-        for (entity, light) in self.lights.iter(ecs) {
-            if reset || light.is_changed() || self.dirty_gates.binary_search(&entity).is_ok() {
-                if active(ecs, entity) {
-                    states.push(RenderStateDelta::UpsertLight(entity, light.0));
-                } else if !reset {
-                    states.push(RenderStateDelta::RemoveLight(entity));
-                }
+        for (entity, light) in effective_changes(
+            ecs,
+            &mut self.lights,
+            reset,
+            &self.dirty_gates,
+            &mut self.removed,
+        ) {
+            if active(ecs, entity) {
+                states.push(RenderStateDelta::UpsertLight(entity, light.0));
+            } else if !reset {
+                states.push(RenderStateDelta::RemoveLight(entity));
             }
         }
-        for (entity, env) in self.environments.iter(ecs) {
-            if reset || env.is_changed() || self.dirty_gates.binary_search(&entity).is_ok() {
-                if active(ecs, entity) {
-                    states.push(RenderStateDelta::UpsertEnvironment(
-                        entity,
-                        EnvironmentProxyDesc {
-                            ibl: env.ibl,
-                            skybox_intensity: env.skybox_intensity,
-                            ibl_intensity: env.ibl_intensity,
-                            ambient_color: env.ambient_color,
-                            ambient_intensity: env.ambient_intensity,
-                            probe: env.probe,
-                        },
-                    ));
-                } else if !reset {
-                    states.push(RenderStateDelta::RemoveEnvironment(entity));
-                }
+        for (entity, env) in effective_changes(
+            ecs,
+            &mut self.environments,
+            reset,
+            &self.dirty_gates,
+            &mut self.removed,
+        ) {
+            if active(ecs, entity) {
+                states.push(RenderStateDelta::UpsertEnvironment(
+                    entity,
+                    EnvironmentProxyDesc {
+                        ibl: env.ibl,
+                        skybox_intensity: env.skybox_intensity,
+                        ibl_intensity: env.ibl_intensity,
+                        ambient_color: env.ambient_color,
+                        ambient_intensity: env.ambient_intensity,
+                        probe: env.probe,
+                    },
+                ));
+            } else if !reset {
+                states.push(RenderStateDelta::RemoveEnvironment(entity));
             }
         }
         (transforms, states)
@@ -375,7 +412,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
         view_layers: crate::scene::streaming::lod_cut::RenderViewLayers::for_world(world),
         reset,
         assets: store.clone(),
-        global_params: world.global_params,
+        global_params: world.effective_global_params(),
         baked_light_occlusion: super::BakedLightOcclusion::extract(&world.ecs),
         transforms,
         render_states,
@@ -724,6 +761,9 @@ impl RenderScene {
 fn _assert_default_layer_mask() {
     let _ = DEFAULT_RENDER_LAYER_MASK;
 }
+
+#[cfg(test)]
+mod volume_tests;
 
 #[cfg(test)]
 mod tests {

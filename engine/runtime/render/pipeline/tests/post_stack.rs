@@ -502,6 +502,8 @@ fn pausing_a_feature_invalidates_only_its_own_history() {
     assert!(samples(&resumed, "ExposureAdapt", "OldAdaptHistory"));
 }
 
+mod volume;
+
 // Minimal reflected subset. Real shader layouts are verified by falx-shader-build.
 pub(super) fn deferred_library() -> ShaderLibraryV2 {
     let mut lib = storage_shader_library();
