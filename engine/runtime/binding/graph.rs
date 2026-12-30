@@ -11,8 +11,8 @@ use crate::{
         uid::AssetUid,
     },
     scene::{
-        Camera, CellMembership, Environment, Light, LocalTransform, SoftEntityRef, Volume,
-        VolumeListener, VolumeSampleMode, VolumeSamplePoint, World,
+        Camera, CellMembership, EntityHandle, Environment, Light, LocalTransform, SoftEntityRef,
+        Volume, VolumeListener, VolumeSampleMode, VolumeSamplePoint, World,
         components::registry,
         streaming::{demand, volume::Index},
     },
@@ -101,6 +101,25 @@ pub(crate) struct Graph {
     light: ProgramCache<Light>,
     environment: ProgramCache<Environment>,
     pose: ProgramCache<LocalTransform>,
+}
+
+impl World {
+    /// An explicit listener wins even on the sun. Only an unconfigured
+    /// directional light ignores local volumes by default.
+    pub(crate) fn volume_listener_point(&self, target: EntityHandle) -> Option<VolumeSamplePoint> {
+        if let Some(listener) = self.ecs.get::<VolumeListener>(target.entity) {
+            return self.volume_sample_point(target, listener);
+        }
+        let mut listener = VolumeListener::default();
+        if self
+            .ecs
+            .get::<Light>(target.entity)
+            .is_some_and(|l| l.0.kind == LightKind::Directional)
+        {
+            listener.mode = VolumeSampleMode::World;
+        }
+        self.volume_sample_point(target, &listener)
+    }
 }
 
 impl Graph {
@@ -310,6 +329,25 @@ impl Graph {
         selection.points.get(sample.0 as usize).copied()
     }
 
+    /// A pose-only route consumed the pre-rotation point. Mixed declarations
+    /// display the post-pose point and retain both points in their field traces.
+    pub fn declaration_point(
+        &self,
+        target: Entity,
+        owner: BindingOwner,
+    ) -> Option<VolumeSamplePoint> {
+        let t = self.targets.get(&target)?;
+        [&t.other, &t.pose].into_iter().find_map(|selection| {
+            // prepare visits owners in BTreeSet order.
+            let i = selection
+                .active
+                .binary_search_by_key(&owner, |&(o, _)| o)
+                .ok()?;
+            let (_, sample) = selection.active[i];
+            selection.points.get(sample.0 as usize).copied()
+        })
+    }
+
     pub fn prepare(
         &mut self,
         world: &mut World,
@@ -341,14 +379,7 @@ impl Graph {
             };
             state.points.clear();
             active.clear();
-            let fallback = VolumeListener {
-                mode: if light.is_some_and(|v| v.0.kind == LightKind::Directional) {
-                    VolumeSampleMode::World
-                } else {
-                    VolumeSampleMode::SelfEntity
-                },
-                ..Default::default()
-            };
+            let mut inherited = None;
             for &owner in &t.owners {
                 let link = &self.declarations[&owner.entity][owner.index];
                 if link.components & mask == 0 {
@@ -371,15 +402,11 @@ impl Graph {
                 if holder != handle && !demand::active(&world.ecs, owner.entity) {
                     continue;
                 }
-                let (at, listener) = if let Some(listener) = &declaration.sampling {
-                    (holder, listener)
-                } else {
-                    (
-                        handle,
-                        world.ecs.get::<VolumeListener>(target).unwrap_or(&fallback),
-                    )
+                let point = match &declaration.sampling {
+                    Some(listener) => world.volume_sample_point_for(holder, handle, listener),
+                    None => *inherited.get_or_insert_with(|| world.volume_listener_point(handle)),
                 };
-                let Some(mut point) = world.volume_sample_point_for(at, handle, listener) else {
+                let Some(mut point) = point else {
                     continue;
                 };
                 if let Some(poses) = before

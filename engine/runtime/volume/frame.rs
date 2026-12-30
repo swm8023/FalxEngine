@@ -19,8 +19,8 @@ use crate::{
     render::PostProcessSettings,
     residency::AssetLifecycleManager,
     scene::{
-        AssetStore, Environment, GlobalRenderParams, Light, LocalTransform, VolumeListener,
-        VolumeSamplePoint, World, hierarchy, streaming::volume::Index,
+        AssetStore, EntityHandle, Environment, GlobalRenderParams, Light, LocalTransform,
+        VolumeListener, VolumeSamplePoint, World, hierarchy, streaming::volume::Index,
     },
 };
 use glam::Vec3;
@@ -159,6 +159,48 @@ impl World {
             .unwrap_or(self.global_params)
     }
 
+    /// Prefer the published consumer point. An unrequested entity can still
+    /// be inspected without scheduling a group or changing residency.
+    pub fn volume_entity_point(&self, target: EntityHandle) -> Option<VolumeSamplePoint> {
+        self.volumes()
+            .point(VolumeTarget::Entity(target))
+            .or_else(|| self.volume_listener_point(target))
+    }
+
+    /// World sampling is a location choice, not a change of override scope.
+    pub fn trace_volume_entity(&self, target: EntityHandle, group: GroupId) -> Result<VolumeTrace> {
+        let point = self
+            .volume_entity_point(target)
+            .ok_or_else(|| Error("inactive listener".into()))?;
+        self.volumes()
+            .trace_point(VolumeTarget::Entity(target), point, group)
+    }
+
+    /// Use the graph's actual sample when installed. For waiting or disabled
+    /// declarations only resolve already active entities, relative to the owner.
+    pub fn volume_declaration_sample(
+        &self,
+        owner: EntityHandle,
+        index: usize,
+    ) -> Option<(Entity, VolumeSamplePoint)> {
+        let entity = self.resolve_entity(owner)?;
+        let declaration = self
+            .ecs
+            .get::<binding::VolumeBinding>(entity)?
+            .declarations
+            .get(index)?;
+        let target = self.resolve_soft_entity(owner, &declaration.target)?;
+        let point = self
+            .volumes()
+            .graph
+            .declaration_point(target.entity, binding::BindingOwner { entity, index })
+            .or_else(|| match &declaration.sampling {
+                Some(listener) => self.volume_sample_point_for(owner, target, listener),
+                None => self.volume_entity_point(target),
+            })?;
+        Some((target.entity, point))
+    }
+
     /// Inspect the selected component and its installed bindings. Reuse the
     /// published spatial inputs, including the pre-rotation snapshot for poses.
     pub fn trace_volume_binding<C: BindingTarget>(
@@ -290,14 +332,14 @@ impl Volumes {
 
     pub fn trace_at(&self, group: GroupId, position: Vec3, mask: u32) -> Result<VolumeTrace> {
         ensure(position.is_finite(), "non-finite query position")?;
-        self.inputs()?.trace(
+        self.trace_point(
             VolumeTarget::World,
             VolumeSamplePoint {
                 position: Some(position),
                 layer_mask: mask,
                 ..world_point()
             },
-            self.base(group)?,
+            group,
         )
     }
 
@@ -305,6 +347,15 @@ impl Volumes {
         let point = self
             .point(target)
             .ok_or_else(|| Error("missing Volume target".into()))?;
+        self.trace_point(target, point, group)
+    }
+
+    fn trace_point(
+        &self,
+        target: VolumeTarget,
+        point: VolumeSamplePoint,
+        group: GroupId,
+    ) -> Result<VolumeTrace> {
         self.inputs()?.trace(target, point, self.base(group)?)
     }
 }
@@ -480,19 +531,19 @@ impl Volumes {
                 continue;
             }
             let point = match target {
-                VolumeTarget::World => world_point(),
-                VolumeTarget::Entity(h) | VolumeTarget::View(_, h) => {
-                    let listener = world
+                VolumeTarget::World => Some(world_point()),
+                VolumeTarget::Entity(h) => world.volume_listener_point(h),
+                // A view defaults to its eye, independently of any other
+                // components attached to the camera.
+                VolumeTarget::View(_, h) => world.volume_sample_point(
+                    h,
+                    world
                         .ecs
                         .get::<VolumeListener>(h.entity)
-                        .cloned()
-                        .unwrap_or_default();
-                    let Some(p) = world.volume_sample_point(h, &listener) else {
-                        continue;
-                    };
-                    p
-                }
+                        .unwrap_or(&VolumeListener::default()),
+                ),
             };
+            let Some(point) = point else { continue };
             self.points.insert(target, point);
             match inputs.sample(
                 &mut self.cache,

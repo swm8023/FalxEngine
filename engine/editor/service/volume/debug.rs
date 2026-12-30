@@ -11,8 +11,8 @@ use falx_runtime::{
     },
     foundation::{ViewId, WorldId},
     scene::{
-        Environment, Light, Volume, VolumeListener, VolumeSamplePoint, VolumeShape,
-        VolumeShapeKind, World, WorldTransform, WorldVolumeShape,
+        Environment, Light, Volume, VolumeSamplePoint, VolumeShape, VolumeShapeKind, World,
+        WorldTransform, WorldVolumeShape,
     },
     volume::{Slot, TraceStep, Value as Parameter, VolumeTarget, VolumeTrace},
 };
@@ -178,23 +178,12 @@ fn inspect_bindings(w: &World, e: Entity) -> Result<(Vec<Value>, Vec<Value>)> {
             .entity_handle(e)
             .ok_or_else(|| Error("binding owner left World".into()))?;
         for (index, d) in binding.declarations.iter().enumerate() {
-            let target = w.resolve_soft_entity(owner, &d.target);
-            let entity = target.and_then(|h| w.resolve_entity(h));
-            let sample = if let (Some(h), Some(t)) = (target, entity) {
-                targets.insert(t);
-                match &d.sampling {
-                    Some(s) => w.volume_sample_point_for(owner, h, s),
-                    None => w.volume_sample_point(
-                        h,
-                        &w.ecs.get::<VolumeListener>(t).cloned().unwrap_or_default(),
-                    ),
-                }
-            } else {
-                None
-            };
+            let sample = w.volume_declaration_sample(owner, index);
+            let entity = sample.map(|(t, _)| t);
+            targets.extend(entity);
             declarations.push(json!({"index":index,"group":d.group,"target":d.target,
                 "entity":entity.map(key),"path":entity.and_then(|t|w.instance_path(t)),
-                "point":sample.map(|p|point(w,p))}));
+                "point":sample.map(|(_, p)|point(w,p))}));
         }
     }
     let mut bound = vec![];
@@ -211,9 +200,8 @@ fn geometry(w: &World, path: &[u32]) -> Result<Value> {
     let h = w
         .entity_handle(e)
         .ok_or_else(|| Error("entity left World".into()))?;
-    let listener = w.ecs.get::<VolumeListener>(e).cloned().unwrap_or_default();
     let mut result = json!({"path":path,"entity":key(e),"active":w.active_volume_entity(h).is_some(),
-        "point":w.volume_sample_point(h,&listener).map(|p|point(w,p))});
+        "point":w.volume_entity_point(h).map(|p|point(w,p))});
     if let Some(v) = w.ecs.get::<Volume>(e) {
         let shape = w.ecs.get::<VolumeShape>(e).copied().unwrap_or_default();
         let model = if shape.kind == VolumeShapeKind::Global {
@@ -358,23 +346,7 @@ pub fn execute(
                     let h = w
                         .entity_handle(e)
                         .ok_or_else(|| Error("entity left World".into()))?;
-                    let target = VolumeTarget::Entity(h);
-                    if v.point(target).is_some() {
-                        v.trace(target, id)?
-                    } else {
-                        // An arbitrary selection may have no subscribed group. Resolve
-                        // its real listener without acquiring an override or demand.
-                        let listener = w.ecs.get::<VolumeListener>(e).cloned().unwrap_or_default();
-                        let p = w
-                            .volume_sample_point(h, &listener)
-                            .ok_or_else(|| Error("inactive listener".into()))?;
-                        let mut t = match p.position {
-                            Some(pos) => v.trace_at(id, pos, p.layer_mask)?,
-                            None => v.trace(VolumeTarget::World, id)?,
-                        };
-                        t.point = p;
-                        t
-                    }
+                    w.trace_volume_entity(h, id)?
                 }
             };
             let mut fields = BTreeMap::new();
