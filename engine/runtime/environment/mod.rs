@@ -1,7 +1,8 @@
 //! Scene settings are persistent. Build independent clock and weather resources
 //! once per World, advance each with its simulation delta, and sample read-only.
 use crate::{
-    ecs::Resource,
+    ecs::{Component, Resource},
+    fileloader::ecs_asset::FalxComponent,
     foundation::{Result, ensure},
 };
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,14 @@ use std::collections::BTreeMap;
 
 pub mod render_params;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Initial values authored on the root map. A placement of another map
+/// keeps its own record but cannot replace the playing World's resources.
+#[derive(Component, FalxComponent, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[falx(
+    key = "falx.environment_settings",
+    label = "初始时间与天气",
+    category = "环境"
+)]
 #[serde(default, deny_unknown_fields)]
 pub struct EnvironmentSettings {
     pub hour: f64,

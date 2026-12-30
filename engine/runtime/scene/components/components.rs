@@ -15,6 +15,7 @@ pub use streaming::*;
 pub use volume::*;
 
 use crate::ecs::{EcsWorld, Entity};
+use crate::environment::EnvironmentSettings;
 use crate::fileloader::ecs_asset::{
     Document, FalxComponent, Record, Registry, decode, prune_serde_defaults,
 };
@@ -61,6 +62,7 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<VolumeProfileBinding>()?;
     r.register::<VolumeListener>()?;
     r.register::<VolumeBinding>()?;
+    r.register::<EnvironmentSettings>()?;
     r.register::<TransformAnimator>()?;
     r.register::<crate::animation::CharacterAnimator>()?;
     r.register::<crate::animation::SkinPart>()?;
@@ -253,6 +255,7 @@ impl Document {
         }
         let reg = registry();
         let mut order = HierarchyOrder::default();
+        let mut initial_environment = None;
         ensure(self.next_id > 0, "invalid next_id")?;
         for e in &mut self.entities {
             if self.kind == "scene" {
@@ -274,6 +277,16 @@ impl Document {
                 e.read::<MeshRendererSpec>()?.as_ref(),
                 e.read::<LodSpec>()?.as_ref(),
             )?;
+            if e.components.contains_key(EnvironmentSettings::KEY)
+                && let Some(previous) = initial_environment.replace(e.id)
+            {
+                return Err(Error(format!(
+                    "{} has duplicate {} on entities {previous} and {}",
+                    self.name,
+                    EnvironmentSettings::KEY,
+                    e.id
+                )));
+            }
         }
         let ordered = order.finish()?;
         let mut records: BTreeMap<_, _> =
@@ -435,6 +448,32 @@ mod tests {
     }
 
     #[test]
+    fn volume_initial_environment_survives_play_and_has_one_source_per_scene() {
+        let mut doc = fixture();
+        let key = "falx.environment_settings";
+        let settings = json!({
+            "hour": 23.5, "speed": -360., "paused": true,
+            "default_weather": "sun", "weights": {"sun": 3., "rain": 1.}
+        });
+        doc.entities[2]
+            .components
+            .insert(key.into(), settings.clone());
+        let reopened: Document = serde_json::from_value(doc.to_compact_value().unwrap()).unwrap();
+        let play = reopened.for_play().unwrap();
+        let row = play.entities.iter().find(|row| row.id == 9).unwrap();
+        let saved = row.require::<EnvironmentSettings>().unwrap();
+        let (mut clock, weather) = saved.build().unwrap();
+        assert_eq!(clock.hour(), 23.5);
+        assert_eq!(clock.speed(), -360.);
+        assert!(clock.paused());
+        assert_eq!(weather.weights().get("rain"), 0.25);
+        clock.seek(4.).unwrap();
+        assert_eq!(row.components[key]["hour"], 23.5);
+        doc.entities[1].components.insert(key.into(), settings);
+        assert!(doc.normalize().unwrap_err().0.contains(key));
+    }
+
+    #[test]
     fn volume_components_survive_compaction_play_and_ecs_capture() {
         use crate::fileloader::cooked::SceneAsset;
         use crate::foundation::{TargetId, ViewId, WorldId};
@@ -568,6 +607,7 @@ mod tests {
     fn volume_rejects_invalid_declarations_without_requiring_mounted_targets() {
         let root = fixture().uid;
         for (key, bad) in [
+            ("falx.environment_settings", json!({"weights":{"rain":-1.}})),
             ("falx.volume", json!({"blend_distance":-0.25})),
             (
                 "falx.volume_shape",

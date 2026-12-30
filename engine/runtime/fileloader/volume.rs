@@ -36,6 +36,24 @@ pub struct VolumeRegistry {
 }
 
 impl VolumeRegistry {
+    /// The common native definitions for authoring, Cook and playback.
+    /// Append project-specific descriptors before compiling the asset set.
+    pub fn builtins() -> Self {
+        use crate::{binding, environment::render_params};
+
+        let mut definitions = binding::definitions();
+        definitions.extend_from_slice(render_params::definitions());
+        let groups = binding::groups()
+            .into_iter()
+            .chain(render_params::required_groups())
+            .map(|(name, key, version)| (name.to_owned(), key.clone(), version))
+            .collect();
+        Self {
+            definitions,
+            groups,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.definitions.is_empty() && self.groups.is_empty()
     }

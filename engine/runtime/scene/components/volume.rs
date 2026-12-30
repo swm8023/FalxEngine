@@ -2,6 +2,7 @@
 use crate::{
     binding::VolumeBinding,
     ecs::Component,
+    environment::EnvironmentSettings,
     fileloader::{
         ecs_asset::{FalxComponent, Record},
         uid::AssetUid,
@@ -272,6 +273,9 @@ impl Record {
         }
         if let Some(binding) = self.read::<VolumeBinding>()? {
             check(VolumeBinding::KEY, binding.validate())?;
+        }
+        if let Some(settings) = self.read::<EnvironmentSettings>()? {
+            check(EnvironmentSettings::KEY, settings.build().map(|_| ()))?;
         }
         Ok(())
     }

@@ -121,14 +121,14 @@ post_fields! {
     ssr_distance: f32, "distance", "m";
     fog: bool, "toggle", "";
     fog_density: f32, "density", "/m";
-    fog_color: LinearColor => LinearColor, "linear_color", "";
+    fog_color: LinearColor => LinearColor, "linear_rgb", "";
     fog_anisotropy: f32, "anisotropy", "";
     fog_sun: f32, "strength", "";
     fog_local: f32, "strength", "";
     fog_distance: f32, "distance", "m";
     dust_intensity: f32, "strength", "";
     exterior_density: f32, "density", "/m";
-    exterior_color: LinearColor => LinearColor, "linear_color", "";
+    exterior_color: LinearColor => LinearColor, "linear_rgb", "";
     filmic: bool, "toggle", "";
     local_exposure: bool, "toggle", "";
     highlight_contrast: f32, "contrast", "";
@@ -160,7 +160,7 @@ post_fields! {
     flare_threshold: f32, "threshold", "";
     flare_intensity: f32, "strength", "";
     flare_size: f32, "scale", "";
-    flare_tint: LinearColor => LinearColor, "linear_color", "";
+    flare_tint: LinearColor => LinearColor, "linear_rgb", "";
     vignette: bool, "toggle", "";
     vignette_strength: f32, "strength", "";
     chromatic: bool, "toggle", "";

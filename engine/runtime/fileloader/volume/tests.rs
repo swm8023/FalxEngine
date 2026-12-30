@@ -9,6 +9,51 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[test]
+fn volume_builtin_groups_resolve_with_or_without_authored_profiles() {
+    use crate::{
+        binding::{LightProfile, NativeProfile},
+        environment::render_params::{GlobalRenderSlots, PostProcessSlots},
+    };
+    let registry = VolumeRegistry::builtins();
+    let street = VolumeSource::Profile(Profile {
+        uid: id(2),
+        version: 1,
+        groups: vec![LightProfile::default().group("Street")],
+    });
+    let archive = serde_json::to_vec(&registry).unwrap();
+    let reopened: VolumeRegistry = serde_json::from_slice(&archive).unwrap();
+    for profiles in [&[][..], &[street][..]] {
+        let table = reopened.compile(profiles).unwrap();
+        PostProcessSlots::new(&table).unwrap();
+        GlobalRenderSlots::new(&table).unwrap();
+        let light = table.slot::<f32>("Light", "intensity").unwrap();
+        if !profiles.is_empty() {
+            let other = table.slot::<f32>("Street", "intensity").unwrap();
+            assert_ne!(light, other);
+        }
+    }
+}
+
+#[test]
+fn volume_post_colors_bind_to_light_without_relaxing_semantic_checks() {
+    use crate::{environment::render_params::PostProcessSlots, volume::Operation};
+
+    let table = VolumeRegistry::builtins().compile([]).unwrap();
+    let post = PostProcessSlots::new(&table).unwrap();
+    let target = crate::scene::components::registry()
+        .target("falx.light", "color")
+        .unwrap();
+    for slot in [post.fog_color, post.exterior_color, post.flare_tint] {
+        target
+            .check(table.field(slot).unwrap(), Operation::Override)
+            .unwrap();
+    }
+    let mut unrelated = table.field(post.fog_color).unwrap().clone();
+    unrelated.semantic = "direction".into();
+    assert!(target.check(&unrelated, Operation::Override).is_err());
+}
+
 fn id(n: u64) -> AssetUid {
     AssetUid::generate(81, n)
 }
