@@ -1,0 +1,160 @@
+{
+  "version": 1,
+  "slug": "2026-12-30-animation-p2",
+  "goal": "P2.0 角色运动连续性与接触质量、目标适配、可视化和双端验证",
+  "source": "docs/plans/2026-12-30-animation-p2/brief.md",
+  "isolation": "shared-workspace",
+  "integrationBranch": "main",
+  "tasks": [
+    {
+      "id": "T01",
+      "title": "Cook V4 和旧包兼容",
+      "file": "T01.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/fileloader/cooked.rs",
+        "engine/tools/resource-build/tests/animation.rs"
+      ],
+      "acceptance": [
+        "计划版本 4，缓存自动失效。保留旧无版本和 V2、V3 的严格计划校验。拒绝把新节点藏进旧版，补真正 V3 发布图与 V4 inertia、篡改、降级测试。不要改其他文件。"
+      ],
+      "verify": "cargo test --release --locked -p falx-build --test animation"
+    },
+    {
+      "id": "T02",
+      "title": "支撑脚锁定和骨盆适配",
+      "file": "T02.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/player/grounding.rs",
+        "engine/runtime/animation/player/grounding"
+      ],
+      "acceptance": [
+        "独立子模块，父声明 mod grounding。提供 pub(crate) GroundRig::bind(skel:&Skeleton,node:&PoseNodeKind)->Result<Self>，负责 Ground 名称链绑定、层级验证与参数缓存。提供 #[derive(Default,Clone)] pub(crate) Grounding，pub(crate) 字段 slip:f32,pelvis:f32,locked:usize。Grounding::solve(&mut self, rig:&GroundRig, skel:&Skeleton, local:&mut [Local], global:&mut [Mat4], model:Mat4, ground:&dyn Fn(Vec3)->Option<GroundHit>, dt:f32)->Result<()>。入口 global 已 FK。锁定父空间支撑点，防止沿地滑移。综合两腿作有界骨盆修正和 IK，处理悬空、台阶、陡坡、丢地、瞬移、抬腿解锁等，重复同帧 dt=0 不积分。绑定后求解避免分配。补实测脚锁开关对照、释放与有限性单测，独立造真实短骨架。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::player::grounding"
+    },
+    {
+      "id": "T03",
+      "title": "姿态节点编译与类型约束",
+      "file": "T03.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/graph.rs",
+        "engine/runtime/animation/graph"
+      ],
+      "acceptance": [
+        "图编译支持 3 种新节点，按 brief 验证参数范围、空名、非有限、重复、槽位、引用类型、腿部基本字段等，具体骨架拓扑绑定由父和 T02 负责。PoseOp 增加 Inertial{input:usize}, Gait{input:usize,stride_parameter:Option<usize>,yaw_parameter:Option<usize>}, Ground{input:usize}，配置父按源节点索引取。Machine 增 pub(crate) fn state_index(&self)->usize。补单测，确认原计划序列化不变。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::graph"
+    },
+    {
+      "id": "T04",
+      "title": "动作窗口内目标根运动适配",
+      "file": "T04.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/timeline.rs",
+        "engine/runtime/animation/timeline",
+        "engine/runtime/animation/player/warp.rs"
+      ],
+      "acceptance": [
+        "做第一版 Motion Warping。父在 player.rs 声明 mod warp; 在 Player::advance 中 extract_motion 循环结束后调用 self.warp_motion()?; 其他逻辑你在新文件中 impl Player 实现 pub fn play_warped(&mut self,name:&str,target:Motion,start:f32,end:f32)->Result<u64> 和 pub(super) fn warp_motion(&mut self)->Result<()>。target 是相对动作起点的平面位移与偏航，期望窗口末到达；start/end 为动作起点起的播放秒。可限定单段正速非循环有显式 MotionKey 曲线。所有变形状态和本步信息存在可 clone 的 Timeline，兼容事件补采，按区间组合，跨界步与分步一致。仅对拥有根运动的对应令牌生效，抢占取消跳段释放，碰撞后不补债，验证非法请求不能打断在播动作。写完整自动化。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::"
+    },
+    {
+      "id": "T05",
+      "title": "姿态惯性衰减和速度连续性",
+      "file": "T05.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/runtime/animation/player/inertia.rs"
+      ],
+      "acceptance": [
+        "父声明 mod inertia。在独立模块实现 #[derive(Default,Clone)] pub(crate) struct Inertia。方法 pub(crate) fn apply(&mut self, pose:&mut [Local],dt:f32,changed:bool,duration:f32)->f32 返回残留强度。父在切换时传 changed=true，dt 为距上次求解累计秒；同一步重复 solve 传 dt=0,changed=false，不能推进。用前两帧位移角速度做有界平滑收敛，四元数最短弧，处理快速抢占、退化、超长间隔，复用内存。提供关节跳变数值对照、收敛、重复调用、重置单测。"
+      ],
+      "verify": "cargo test --release --locked -p falx-runtime --lib animation::player::inertia"
+    },
+    {
+      "id": "T06",
+      "title": "姿态图节点制作工作台",
+      "file": "T06.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/editor/ui/src/core/poseGraph.ts",
+        "engine/editor/ui/src/panels/animation/PoseGraph.tsx",
+        "engine/editor/ui/src/panels/animation/LocomotionFields.tsx",
+        "engine/editor/ui/src/styles/animation-pose-graph.css",
+        "engine/tools/animation-pose-graph.test.mjs"
+      ],
+      "acceptance": [
+        "给三种新节点完整的插入、删除、旁路、属性、参数、取骨、预览反馈和校验。PoseGraph 组件加 bones:string[] 由父传入。注意工具栏空间和小屏。支持信使自动填充 Hips Spine LeftThigh 等实际骨名（先读 courier.mjs）。提供选择器、helper 行为测试。不改 animationGraph.ts 和其他文件，父负责。"
+      ],
+      "verify": "node --test engine/tools/animation-pose-graph.test.mjs"
+    },
+    {
+      "id": "T07",
+      "title": "历史重建预览与质量诊断",
+      "file": "T07.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/editor/service/animation_graph.rs",
+        "engine/editor/service/animation_graph",
+        "engine/editor/ui/src/panels/animation/Diagnostics.tsx"
+      ],
+      "acceptance": [
+        "预览 seek 在 requires_history() 时正确按固定步 advance+solve_on 重建状态，含初始时刻、末尾分数、无 transition。以累积根位移驱动 model，水平 y=0 地面。避免超长拖动每帧无界开销，明确显示限制。快照 quality 字段见 brief，在诊断面板展示接地、跳变、误差、步幅等，并兼顾可用性。写 Rust 单测。"
+      ],
+      "verify": "cargo test --release --locked -p falx-editor --lib"
+    },
+    {
+      "id": "T08",
+      "title": "Starfall 主角接入与验收",
+      "file": "T08.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "examples/starfall-front/gameplay/animation"
+      ],
+      "acceptance": [
+        "本机 Starfall 主角接入惯性节点并使用质量测量。结合实际角色骨骼/地面实现可复现切换、手部和脚部滑移量化对照。尽可能接入 Ground 节点或共用锁脚，避免与原手脚 IK 重复修正；现有行为正确性第一。保留旧功能与原有用例，不修改工程其他文件，不提交。必要时可在本目录加测试。"
+      ],
+      "verify": "独立 Release 运行 Starfall tests/game.rs"
+    },
+    {
+      "id": "T09",
+      "title": "可复现运动质量样例",
+      "file": "T09.md",
+      "blockedBy": [],
+      "mode": "afk",
+      "status": "pending",
+      "ownedFiles": [
+        "engine/tools/character-animation/graph.mjs",
+        "engine/tools/character-animation/project.mjs",
+        "engine/tools/character-animation/scenario.mjs",
+        "engine/tools/character-animation/locomotion.mjs",
+        "engine/tools/animation-locomotion.test.mjs"
+      ],
+      "acceptance": [
+        "给公共双角色生成器添加独立 --locomotion 开关，createCharacterProject({locomotion:true}) 含 scenario，保留原默认和 --scenario 完全不变。示范 inertial、gait、ground 三节点、可调参数、实际平地/小台阶、脚锁，以及 play_warped 翻滚应用。验收样例使用真实动画曲线；新模式独立 UID；原行为用例保持。增纯 Node 测试，说明参数和预览步骤。父负责浏览器与四端验证。"
+      ],
+      "verify": "node --test engine/tools/animation-locomotion.test.mjs"
+    }
+  ]
+}
