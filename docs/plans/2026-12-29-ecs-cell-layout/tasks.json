@@ -499,14 +499,15 @@
         "T13"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
+      "commit": "53717af0635e9a99e12db30b282e8a2b8b52122e",
+      "verification": "第 2 轮 132c2d6 变基为 53717af，5 个文件补丁一致。父会话复测 Release 工作区 838 项通过，28 项默认忽略中另跑 DX12 与 LOD 6 项均通过。地图 5、GLB layered 1、角色动画 5、浏览器双角色 Play 1、动画工作台 7 均通过。合计 863 项通过、0 失败、22 项未跑。编辑器类型、格式与全目标检查通过。变基后复查全目标、GLB 和双角色 Play。",
       "previousRound": {
         "messageId": 1,
         "baseCommit": "34459c70de4604e8bb983de6d240c12e0ccfdfcb",
         "commit": "de211ea3ea5f78892150498105c73b5d7eb26442",
         "verification": "原会话第 1 轮 6b21277。父会话复核 48 个文件，工作区 Release 测试 767 项通过、0 失败、27 默认忽略，另跑其中 DX12/DXC 与 LOD 规则对照 6 项全通过。全部目标检查、地图 5 项、Web 交付 4 项及隔离的四图专项 1 项通过。变基后补丁与源码相同，复跑全部目标检查与地图测试通过。"
       },
-      "review": "待 T11 适配主线动画列后，回原会话复核编辑器局部工程、子网格预览和 v8 交付。",
       "sessionId": "01a2c393-80dd-77c0-9b86-3c7144466bf4",
       "lastMessageId": 2,
       "branch": "ecs-cell-layout-t14",
@@ -545,7 +546,7 @@
         "T14"
       ],
       "mode": "afk",
-      "status": "blocked",
+      "status": "pending",
       "review": "第 1 轮 8a60a29。父会话读回八工程 126 个版本、522 个对象，复现 GLB 子网格预览缺失模型定义和私有玩法 Web 编译 422。保留原工作树，接入 main 的动画接口并修复预览后回原会话复验。",
       "sessionId": "01a2c3c4-de8b-7461-8a41-2a4bf52e3eea",
       "lastMessageId": 1,
