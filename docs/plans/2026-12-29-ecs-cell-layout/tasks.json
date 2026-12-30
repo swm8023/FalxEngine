@@ -546,8 +546,9 @@
         "T14"
       ],
       "mode": "afk",
-      "status": "running",
-      "review": "第 1 轮 8a60a29。父会话读回八工程 126 个版本、522 个对象，复现 GLB 子网格预览缺失模型定义和私有玩法 Web 编译 422。保留原工作树，接入 main 的动画接口并修复预览后回原会话复验。",
+      "status": "done",
+      "commit": "17fcf4f431062aac94a5a84560b6b93c7b413afa",
+      "verification": "第 2 轮复验后将 8993f48 变基为 17fcf4f，四份测试补丁不变。父会话复跑八工程地图 8 项、浏览器 4 项、HTTP 与层级 26 项和星陨玩法 6 项均通过，变基后复验九种组合的单 Cell 失效。复核八组 DX12 记录及三份 APK。子会话各入口末次 166 次通过，含重复项。Android 只做离线验证。原始素材缺失和未覆盖项详见 dag.md。",
       "sessionId": "01a2c3c4-de8b-7461-8a41-2a4bf52e3eea",
       "lastMessageId": 2,
       "branch": "ecs-cell-layout-t15",
