@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { EngineBridge } from "@/core/engineBridge";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { editGraph, graphHistory, saveGraph, useGraphDocuments, type Edit } from "@/core/animationDocuments";
 import {
-  clamp, duration, prepareRig, previewInputs, soloClip, type Inputs, type Snapshot,
+  clamp, duration, handoffTime, prepareRig, previewCycle, previewInputs, soloClip, wrapPreview,
+  type Inputs, type PreviewCycle, type PreviewSample, type Snapshot,
 } from "@/core/animationGraph";
 import { ClipEditor } from "./ClipEditor";
 import { Parameters, StateEditor } from "./StateEditor";
@@ -90,6 +91,9 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
   const [overrides, setOverrides] = useState<Inputs>({});
   const [reload, refresh] = useState(0);
   const [frame, setFrame] = useState<Snapshot>();
+  const cycle = useRef<PreviewCycle | undefined>(undefined);
+  const handoff = useRef<PreviewSample | undefined>(undefined);
+  const clock = useRef(0);
   const [previewError, setPreviewError] = useState("");
   const [message, setMessage] = useState("");
   const [problem, setProblem] = useState("");
@@ -164,11 +168,19 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
     play(true);
   };
   const override = (values: Inputs) => {
+    handoff.current = frame && cycle.current && !solo && !actionName && Object.values(values).every(v => "float" in v)
+      ? { frame, time: liveTime } : undefined;
     setSolo(false);
     setOverrides(prev => ({ ...prev, ...values }));
   };
   useEffect(() => { setProblem(""); setMessage(""); }, [source]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    cycle.current = undefined;
+    handoff.current = undefined;
+  }, [binding, preview, actionName, entry]);
+  useLayoutEffect(() => {
+    const previous = handoff.current;
+    handoff.current = undefined;
     if (!binding || !clip || !bridge.animationGraph) {
       setFrame(undefined);
       setPreviewError("");
@@ -180,6 +192,16 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
         parameters: solo ? {} : inputs, action: actionName, section: entry,
       });
       retries.current = 0;
+      if (previous) {
+        const target = handoffTime(preview, previous, snapshot, liveTime, total);
+        if (target !== liveTime) {
+          // Re-seek before paint, without exposing the intermediate pose.
+          clock.current = target;
+          setTime(target);
+          return;
+        }
+      }
+      cycle.current = previewCycle(preview, snapshot, liveTime, cycle.current);
       setFrame(snapshot);
       setPreviewError("");
     } catch (e) {
@@ -192,26 +214,27 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
       setFrame(undefined);
       play(false);
     }
-  }, [bridge, binding, preview, clip, liveTime, solo, inputs, actionName, entry]);
+  }, [bridge, binding, preview, clip, liveTime, solo, inputs, actionName, entry, total]);
 
   useEffect(() => {
     if (!playing || !binding || !total) return;
-    let id = 0, previous = performance.now(), clock = liveTime === total ? 0 : liveTime;
+    let id = 0, previous = performance.now();
+    clock.current = liveTime === total ? 0 : liveTime;
     function tick(now: number) {
       // Native commands share the WebView thread. Avoid repeated seeks within
       // the same display frame, and bound catch-up after a background tab.
       if (now - previous >= 1000 / 30 - 1) {
-        clock += Math.min((now - previous) / 1000, 0.15) * rate;
+        const next = clock.current + Math.min((now - previous) / 1000, 0.15) * rate;
         previous = now;
-        if (clock >= total && !loop) { play(false); setTime(total); return; }
-        clock %= total;
-        setTime(clock);
+        if (next >= total && !loop) { play(false); setTime(total); return; }
+        clock.current = wrapPreview(next, total, !solo && !actionName && span == null ? cycle.current : undefined);
+        setTime(clock.current);
       }
       id = requestAnimationFrame(tick);
     }
     id = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(id);
-  }, [playing, rate, total, loop, binding, actionName, solo, entry]);
+  }, [playing, rate, total, loop, binding, actionName, solo, entry, span]);
 
   const validate = () => {
     setMessage("");

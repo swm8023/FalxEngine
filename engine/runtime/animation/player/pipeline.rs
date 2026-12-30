@@ -2,10 +2,12 @@
 //! consecutive instructions in place. Shared values survive until their last read.
 use super::super::graph::PoseOp;
 use super::{
-    Local, Mat4, Player, Program, Result, Skeleton, Vec3, blend, gait::GaitRig,
-    grounding::GroundRig, json,
+    Local, Player, Program, Result, Skeleton, blend,
+    gait::GaitRig,
+    grounding::{GroundRig, Surface},
+    json,
 };
-use crate::animation::{GroundHit, PoseNodeKind};
+use crate::animation::PoseNodeKind;
 
 #[derive(Default)]
 pub(super) struct Pipeline {
@@ -194,11 +196,7 @@ impl Player {
         self.bindings.pipeline.ground.is_some()
     }
 
-    pub(super) fn solve_pipeline(
-        &mut self,
-        model: Mat4,
-        ground: &dyn Fn(Vec3) -> Option<GroundHit>,
-    ) -> Result<()> {
+    pub(super) fn solve_pipeline(&mut self, surface: Surface<'_>) -> Result<()> {
         self.pipeline.solved = false;
         self.tracks_sampled = 0;
         self.mark_active();
@@ -294,8 +292,7 @@ impl Player {
                         &b.skeleton,
                         &mut self.local,
                         &mut self.global,
-                        model,
-                        ground,
+                        surface,
                         dt,
                     )?;
                     grounded = true;

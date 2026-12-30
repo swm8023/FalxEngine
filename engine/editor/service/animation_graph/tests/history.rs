@@ -101,8 +101,7 @@ fn history_limit_is_explicit_and_does_not_restrict_single_clip_seeks() {
     assert_eq!(frame["samples"][0]["time"], 0.25);
 }
 
-#[test]
-fn planted_foot_stays_on_the_plane_as_the_preview_root_moves_and_turns() {
+fn grounded() -> (DirectoryProject, Json, Application) {
     let (project, mut source, mut app) = preview_fixture();
     let skeleton = serde_json::from_value(source["skeleton"].clone()).unwrap();
     let mut mesh = (*app.assets.get_mesh_by_uid(skeleton).unwrap().1).clone();
@@ -141,6 +140,69 @@ fn planted_foot_stays_on_the_plane_as_the_preview_root_moves_and_turns() {
          "plant":0.02,"release":0.08,"max_distance":0.4,"max_pelvis":0.1},
         {"id":"out","position":[2,0],"kind":"output","input":"feet"}
     ]});
+    (project, source, app)
+}
+
+#[test]
+fn in_place_blend_keeps_stride_and_softens_lift_off_during_preview() {
+    let (project, mut source, mut app) = grounded();
+    source["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"right","default":{"float":0.25}}));
+    source["states"][0]["pose"] = json!({"kind":"blend2d","x":"speed","y":"right","samples":[
+        {"x":0,"y":0,"clip":"move"},{"x":1,"y":0,"clip":"move"},{"x":0,"y":1,"clip":"move"}]});
+    source["clips"][0]["looping"] = json!(true);
+    source["clips"][0]["motion"] = json!([]);
+    let uid = serde_json::from_value(source["clips"][0]["asset"].clone()).unwrap();
+    let mut clip = (*app.assets.get_animation_by_uid(uid).unwrap().1).clone();
+    let track = &mut clip.tracks[0];
+    track.target_node = "ankle".into();
+    track.node_index = Some(5);
+    track.times = vec![0., 0.5, 1.];
+    track.values = vec![
+        [0., -0.44, 0.1, 0.],
+        [0., -0.44, -0.5, 0.],
+        [0., -0.30, -0.5, 0.],
+    ];
+    app.install_streamed_asset(uid, CookedAsset::AnimationClip(clip));
+    let mut previous = None;
+    for tick in 0..=60 {
+        let t = tick as f32 * AnimationClock::STEP;
+        let frame = call(
+            &project,
+            &mut app,
+            json!({"op":"preview","source":source,"time":t}),
+        )
+        .unwrap();
+        let ankle: [f32; 3] =
+            serde_json::from_value(frame["joints"][5]["position"].clone()).unwrap();
+        if tick < 30 {
+            assert!(
+                (ankle[2] - (0.3 - t * 1.2)).abs() < 0.002,
+                "stride snapped at {tick}: {ankle:?}"
+            );
+            assert!(
+                (ankle[1] - 0.05).abs() < 0.002,
+                "sole missed plane at {tick}: {ankle:?}"
+            );
+        }
+        if (31..55).contains(&tick) {
+            assert!(
+                (ankle[1] - previous.unwrap_or(0_f32)).abs() < 0.014,
+                "lift popped at {tick}: {ankle:?}"
+            );
+        }
+        if tick == 55 {
+            assert!(ankle[1] > 0.16);
+        }
+        previous = Some(ankle[1]);
+    }
+}
+
+#[test]
+fn planted_foot_stays_on_the_plane_as_the_preview_root_moves_and_turns() {
+    let (project, source, mut app) = grounded();
     let mut planted = None;
     for time in [AnimationClock::STEP, 0.225, 0.125, 0.225] {
         let frame = call(

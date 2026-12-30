@@ -4,8 +4,7 @@ use crate::DirectoryProject;
 use falx_build::registry::{AssetRegistry, source_to_package_path};
 use falx_runtime::{
     animation::{
-        AnimationBudget, AnimationClock, GraphSource, GroundHit, Player, Program, Value,
-        inspect_actor,
+        AnimationBudget, AnimationClock, GraphSource, Player, Program, Value, inspect_actor,
     },
     application::{Application, WorldCommand},
     ecs::{EcsWorld, EcsWorldExt, Entity, Resource},
@@ -313,12 +312,7 @@ impl PreviewGraph {
                     motion.translation.into(),
                 );
                 ensure(model.is_finite(), "预览根运动超出范围")?;
-                player.solve_on(model, &|point| {
-                    Some(GroundHit {
-                        position: point.with_y(0.),
-                        normal: Vec3::Y,
-                    })
-                })?;
+                player.solve_preview_plane(model)?;
             }
             Ok(())
         };

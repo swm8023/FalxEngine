@@ -291,6 +291,10 @@ impl Machine {
         self.current.state
     }
 
+    pub(crate) fn directional(&self, program: &Program) -> bool {
+        matches!(program.pose(self.current.state), Pose::Plane { .. })
+    }
+
     pub(crate) fn pose_float(&self, index: usize) -> f32 {
         match self.values[index] {
             Value::Float(value) => value,

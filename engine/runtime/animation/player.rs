@@ -392,10 +392,32 @@ impl Player {
         ground: &dyn Fn(Vec3) -> Option<super::GroundHit>,
     ) -> Result<()> {
         if self.bindings.program.pose_plan.is_some() {
-            self.solve_pipeline(model, ground)
+            self.solve_pipeline(grounding::Surface::World { model, ground })
         } else {
             self.solve_linear()
         }
+    }
+
+    /// The editor has no movement controller to carry an in-place stride across
+    /// the floor. Project these feet vertically. An authored root, even during
+    /// a stationary part of its track, still uses normal world-space contacts.
+    pub fn solve_preview_plane(&mut self, model: Mat4) -> Result<()> {
+        let program = self.program();
+        if self.has_ground_node()
+            && self.machine.directional(program)
+            && self.samples.iter().all(|sample| {
+                let clip = &program.source.clips[sample.clip];
+                clip.motion.is_empty() && clip.motion_bone.is_none()
+            })
+        {
+            return self.solve_pipeline(grounding::Surface::InPlace);
+        }
+        self.solve_on(model, &|p| {
+            Some(super::GroundHit {
+                position: p.with_y(0.),
+                normal: Vec3::Y,
+            })
+        })
     }
 
     /// A seek for a temporal graph must solve the intervening fixed ticks.

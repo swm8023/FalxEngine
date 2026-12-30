@@ -235,6 +235,56 @@ export function duration(clip?: Clip) {
   return clip ? Math.max(0, Math.fround(Math.fround(clip.end) - Math.fround(clip.start))) : 0;
 }
 
+export type PreviewCycle = { state: string; leader: string; period: number; since: number };
+
+// Only loop a settled directional blend. Its followers share the leader's
+// phase, including marker remapping and reverse playback.
+export function previewCycle(source: GraphSource, frame: Snapshot, time: number, last?: PreviewCycle): PreviewCycle | undefined {
+  const { state, leader, triangles, transition } = frame.graph;
+  if (!triangles?.length || transition || frame.quality?.inertia || !frame.samples.length) return;
+  for (const sample of frame.samples) {
+    const clip = source.clips[sample.clip];
+    if (sample.slot != null || !clip?.looping || clip.motion.length || clip.motion_bone) return;
+  }
+  const clip = source.clips.find(c => c.name === leader);
+  if (!clip || !clip.speed) return;
+  const period = duration(clip) / Math.abs(clip.speed);
+  if (!(period > 0 && Number.isFinite(period))) return;
+  const since = last?.state === state ? Math.min(last.since, time) : time;
+  return { state, leader, period, since };
+}
+
+export type PreviewSample = { frame: Snapshot; time: number };
+
+// Changing the blend leader changes the period of an absolute seek. Keep the
+// pose that the new leader was already contributing, including marker sync.
+export function handoffTime(source: GraphSource, previous: PreviewSample, frame: Snapshot, time: number, total: number) {
+  const before = previous.frame;
+  const next = previewCycle(source, frame, time);
+  if (!next || before.graph.state !== next.state || before.graph.leader === next.leader) return time;
+  const index = source.clips.findIndex(c => c.name === next.leader);
+  const clip = source.clips[index];
+  const sample = before.samples.find(s => s.slot == null && s.clip === index);
+  const phase = sample ? (sample.time - clip.start) / duration(clip) : before.graph.phase;
+  const elapsed = Math.max(0, time - previous.time);
+  const shift = (phase - frame.graph.phase) * Math.sign(clip.speed) + elapsed / next.period;
+  let target = time + (shift - Math.round(shift)) * next.period;
+  if (target < 0) target += next.period;
+  if (target > total) target -= next.period;
+  return target >= 0 && target <= total && Math.abs(target - time) > 1e-5 ? target : time;
+}
+
+export function wrapPreview(time: number, total: number, cycle?: PreviewCycle): number {
+  if (time < total) return time;
+  if (cycle) {
+    // Absolute seeks are bounded by the history limit. Rewind by an integral
+    // number of strides inside the steady interval, retaining frame overshoot.
+    const length = Math.floor((total - cycle.since) / cycle.period) * cycle.period;
+    if (length > 0) return total - length + (time - total) % length;
+  }
+  return time % total;
+}
+
 export type Handle = "move" | "start" | "end";
 export function retime(
   range: { time: number; end?: number | null }, target: number, length: number, handle: Handle

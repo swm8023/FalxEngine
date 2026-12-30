@@ -16,6 +16,15 @@ struct Leg {
     sole: f32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Surface<'a> {
+    World {
+        model: Mat4,
+        ground: &'a dyn Fn(Vec3) -> Option<GroundHit>,
+    },
+    InPlace,
+}
+
 pub(crate) struct GroundRig {
     pelvis: usize,
     legs: Vec<Leg>,
@@ -26,6 +35,24 @@ pub(crate) struct GroundRig {
 }
 
 impl GroundRig {
+    // In a stationary preview the stance foot travels backwards relative to
+    // the body. Keep that path and fade the vertical constraint continuously
+    // between the authored plant and release heights, in either direction.
+    fn project(&self, leg: Leg, ankle: Vec3) -> Option<Limb> {
+        let height = ankle.y - leg.sole;
+        if !ankle.is_finite() || height >= self.release || height < -self.max_distance {
+            return None;
+        }
+        let t = ((self.release - height) / (self.release - self.plant)).clamp(0., 1.);
+        let weight = t * t * (3. - 2. * t);
+        Some(Limb {
+            target: ankle.with_y(ankle.y - height * weight),
+            normal: Some(Vec3::Y),
+            weight,
+            ..leg.limb
+        })
+    }
+
     pub(crate) fn bind(skel: &Skeleton, node: &PoseNodeKind) -> Result<Self> {
         let PoseNodeKind::Ground {
             input,
@@ -246,15 +273,13 @@ impl Grounding {
         self.locked = 0;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn solve(
+    pub(super) fn solve(
         &mut self,
         rig: &GroundRig,
         skel: &Skeleton,
         local: &mut [Local],
         global: &mut [Mat4],
-        model: Mat4,
-        ground: &dyn Fn(Vec3) -> Option<GroundHit>,
+        surface: Surface<'_>,
         dt: f32,
     ) -> Result<()> {
         ensure(dt.is_finite() && dt >= 0., "invalid grounding step")?;
@@ -274,6 +299,10 @@ impl Grounding {
             high: rig.max_pelvis,
             preferred: 0.,
         };
+        let model = match surface {
+            Surface::World { model, .. } => model,
+            Surface::InPlace => Mat4::IDENTITY,
+        };
         let origin = model.w_axis.truncate();
         let parent = skel.rig.nodes[rig.pelvis]
             .parent
@@ -283,28 +312,46 @@ impl Grounding {
             && let Some(inverse) = model.try_inverse()
             && let Some(to_local) = parent.try_inverse()
         {
-            next.origin = Some(origin);
-            let teleported = previous
-                .origin
-                .is_some_and(|p| inverse.transform_vector3(p - origin).length() > rig.max_distance);
-            if !teleported {
-                let terrain = Terrain {
-                    model,
-                    inverse,
-                    query: ground,
-                    rig,
-                };
-                for (i, &leg) in rig.legs.iter().enumerate() {
-                    let ankle = global[leg.limb.tip].w_axis.truncate();
-                    if let Some((anchor, limb)) = terrain.contact(leg, ankle, previous.feet[i])
-                        && range.include(&limb, global)
-                    {
-                        next.feet[i] = Some(Support {
-                            anchor,
-                            solved: anchor,
-                        });
-                        targets.limbs.push(limb);
+            match surface {
+                Surface::World { ground, .. } => {
+                    next.origin = Some(origin);
+                    let teleported = previous.origin.is_some_and(|p| {
+                        inverse.transform_vector3(p - origin).length() > rig.max_distance
+                    });
+                    let terrain = Terrain {
+                        model,
+                        inverse,
+                        query: ground,
+                        rig,
+                    };
+                    if !teleported {
+                        for (i, &leg) in rig.legs.iter().enumerate() {
+                            let ankle = global[leg.limb.tip].w_axis.truncate();
+                            if let Some((anchor, limb)) =
+                                terrain.contact(leg, ankle, previous.feet[i])
+                                && range.include(&limb, global)
+                            {
+                                next.feet[i] = Some(Support {
+                                    anchor,
+                                    solved: anchor,
+                                });
+                                targets.limbs.push(limb);
+                            }
+                        }
                     }
+                }
+                Surface::InPlace => {
+                    for &leg in &rig.legs {
+                        let ankle = global[leg.limb.tip].w_axis.truncate();
+                        if let Some(limb) = rig.project(leg, ankle)
+                            && range.include(&limb, global)
+                        {
+                            targets.limbs.push(limb);
+                        }
+                    }
+                    // Keep the animated hip trajectory except where reach
+                    // requires adjustment. A projected foot has no XZ lock.
+                    range.preferred = 0.;
                 }
             }
             if !targets.limbs.is_empty() {
@@ -338,7 +385,7 @@ impl Grounding {
         self.before = previous;
         self.current = next;
         self.slip = slip;
-        self.locked = targets.limbs.len();
+        self.locked = next.feet.iter().flatten().count();
         self.pelvis = pelvis;
         Ok(())
     }

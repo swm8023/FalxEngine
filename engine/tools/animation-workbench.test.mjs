@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { build } from "esbuild";
 import {
-  appendClip, duration, geometryUid, newGraph, prepareRig, previewInputs, rename, retime, soloClip, sortTrack,
+  appendClip, duration, geometryUid, handoffTime, newGraph, prepareRig, previewInputs, previewCycle, rename, retime, soloClip, sortTrack, wrapPreview,
 } from "../editor/ui/src/core/animationGraph.ts";
 import { exportMontage, importMontage, playbackTime, segmentsOf } from "../editor/ui/src/core/animationMontage.ts";
 import {
@@ -20,6 +20,45 @@ function fixture() {
   appendClip(graph, uid, "Idle", 3.75);
   return graph;
 }
+
+test("automatic directional preview loops by whole strides after entry, preserving overshoot", () => {
+  const graph = fixture();
+  Object.assign(graph.clips[0], { start: 3, end: 3.9375, speed: .9375 / .74 });
+  const frame = { graph: { state: "move", leader: "Idle", triangles: [[[0,0],[1,0],[0,1]]] },
+    samples: [{clip:0,slot:null}], quality: { inertia: 0 } };
+  const cycle = previewCycle(graph, frame, .12);
+  assert.ok(cycle);
+  const t = wrapPreview(3.013, 3, cycle);
+  assert.ok(t >= .12 && t < 3);
+  assert.ok(Math.abs((3.013 - t) / .74 - Math.round((3.013 - t) / .74)) < 1e-6);
+  assert.equal(wrapPreview(2.9, 3, cycle), 2.9);
+  assert.equal(previewCycle(graph, {...frame, graph:{...frame.graph, transition:{from:"ready"}}}, 2), undefined);
+  assert.equal(previewCycle(graph, {...frame, quality:{inertia:.4}}, 2), undefined);
+  assert.equal(previewCycle(graph, {...frame, graph:{...frame.graph, triangles:[]}}, 2), undefined);
+  assert.equal(previewCycle(graph, {...frame, samples:[{clip:0,slot:0}]}, 2), undefined);
+  assert.ok(Math.abs(wrapPreview(3.013, 3) - .013) < 1e-6);
+  graph.clips[0].looping = false;
+  assert.equal(previewCycle(graph, frame, 2), undefined);
+});
+
+test("changing stride speed follows the incoming clip's marker-mapped phase, including a simultaneous tick", () => {
+  const graph = fixture();
+  Object.assign(graph.clips[1], { start: 2, end: 3, speed: 2 });
+  const before = {
+    graph: { state: "move", leader: graph.clips[0].name, phase: .6, triangles: [[[0,0],[1,0],[0,1]]] },
+    samples: [{ clip: 0, slot: null }, { clip: 1, slot: null, time: 2.75 }],
+  };
+  const after = { ...before, graph: { ...before.graph, leader: graph.clips[1].name, phase: .5 } };
+  const previous = { frame: before, time: 1.25 };
+  assert.equal(handoffTime(graph, previous, after, 1.25, 3), 1.375);
+  assert.equal(handoffTime(graph, previous, { ...after, graph: { ...after.graph, phase: .625 } }, 1.3125, 3), 1.4375);
+  assert.equal(handoffTime(graph, previous, after, 1.25, 1.3), .875);
+  assert.equal(handoffTime(graph, previous, before, 1.25, 3), 1.25);
+  graph.clips[1].speed = -2;
+  assert.equal(handoffTime(graph, previous, after, 1.25, 3), 1.125);
+  graph.clips[1].motion_bone = "Hips";
+  assert.equal(handoffTime(graph, previous, after, 1.25, 3), 1.25);
+});
 
 test("new source uses stable asset IDs, distinct reusable ranges and a playable initial state", () => {
   const graph = fixture();

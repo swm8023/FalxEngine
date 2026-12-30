@@ -97,8 +97,10 @@ impl Walker {
                 &self.skel,
                 &mut self.output,
                 &mut self.global,
-                model,
-                &ground,
+                Surface::World {
+                    model,
+                    ground: &ground,
+                },
                 dt,
             )
             .unwrap();
