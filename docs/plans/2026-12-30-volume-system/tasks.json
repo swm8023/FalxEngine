@@ -28,8 +28,8 @@
       "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib environment",
       "sessionId": "01a2c424-d828-7232-b8cb-ad1e83a83c5a",
       "lastMessageId": 1,
-      "baseCommit": "2a7e7f1b74e60ffd32019accb2d1afb63e541afc",
-      "commit": "39d5bbc19a80969dcdb0f66413427d5536b4a1bb",
+      "baseCommit": "380d3d6b5395dbe77d6104ca7e289e11b0003b6c",
+      "commit": "e6d4447419c272838b579670da4018425cae8ff4",
       "workerCommit": "52ec80a270a79d352f216b8fca49fceb8b503e2c",
       "verification": "Release 精确筛选复跑 18 项通过，volume 15 项和 environment 5 项分别通过。五个森林洞穴样本误差不超过 1e-6，午夜值 4。缓存复用、角度基线、世代回收与覆盖释放已覆盖。"
     },
@@ -59,8 +59,8 @@
       "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib cell_codec",
       "sessionId": "01a2c424-ef67-7053-a2c6-092c2363d20f",
       "lastMessageId": 1,
-      "baseCommit": "2a7e7f1b74e60ffd32019accb2d1afb63e541afc",
-      "commit": "17d8cc5519ba1ce2037e9207b181db4e7848b877",
+      "baseCommit": "380d3d6b5395dbe77d6104ca7e289e11b0003b6c",
+      "commit": "06dd05dd9c5820fcf642a8194952789247b8fdbb",
       "workerCommit": "b7ce133a5186547d28017d672387faa1d98db7a3",
       "verification": "Release volume 12 项、cell_codec 1 项通过，合并过滤复跑 12 项通过。无默认特性 12 项、场景与流送回归 44 项通过。重复放置为 506 和 -494，旧句柄重挂后失效。额外 V7 文件打包测试留待整体验证。"
     },
@@ -91,8 +91,8 @@
       "verify": "cargo test --release --locked -p falx-component-macros && cargo test --release --locked -p falx-runtime --lib binding",
       "sessionId": "01a2c442-139f-7892-8d0c-a7c632739243",
       "lastMessageId": 1,
-      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b",
-      "commit": "2a5a9723dd71e19902e56ab625ee8c48bb6d6d71",
+      "baseCommit": "34910ac5c01b99d444daf6197ff53abcf4f83fc0",
+      "commit": "6942dfdbbec9ed75b10c42024b28e0945f5f1a43",
       "workerCommit": "51cce69b756ace125c4c8d508949107697d174f9",
       "verification": "Release 复跑宏 3 项、binding 32 项通过，组件与场景等回归 53 项通过。两灯共享一个程序，连续帧为 30、120，静止帧无派生写入。实际挂卸、万灯和渲染由 T06、T09 验证。"
     },
@@ -146,8 +146,8 @@
       "verify": "cargo test --release --locked -p falx-build -p falx-runtime --lib volume && cargo check --release --locked --workspace",
       "sessionId": "01a2c442-2574-76e0-b12b-398c503e0789",
       "lastMessageId": 1,
-      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b",
-      "commit": "5efed99a3524801ab2c3ce691c73040dd773e5d7",
+      "baseCommit": "34910ac5c01b99d444daf6197ff53abcf4f83fc0",
+      "commit": "b43ef64763271f421b99b48eb67047a3a814af14",
       "workerCommit": "69d07f1626beb15a84af0713dd0c324f654ecb5c",
       "verification": "Release 复跑 falx-build 4 项和 falx-runtime 33 项通过。子票另验旧包、索引、流送、驻留 37 项和动画图 7 项，工作区及 wasm 检查通过。内存与磁盘包字节一致，过期回执无效，卸载后租约归零。云端读取使用回环 HTTP，发布端由 T13 验证。"
     },
@@ -174,8 +174,8 @@
       "verify": "cargo test --release --locked -p falx-runtime --lib post_process && cargo test --release --locked -p falx-runtime --lib environment",
       "sessionId": "01a2c442-365e-7663-bcaf-f88c9aa32c58",
       "lastMessageId": 1,
-      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b",
-      "commit": "1de08125375b1b211dd4e0c3c934cf9e4a287630",
+      "baseCommit": "34910ac5c01b99d444daf6197ff53abcf4f83fc0",
+      "commit": "e401994cdabadad43f3361b5ebe9a0903acde199",
       "workerCommit": "1d0ce033cae36e2090de9f3a2b91521515caae40",
       "verification": "Release 渲染参数专项复跑 8 项通过。独立与旧源码对照 72 个字段、54 组范围和默认值无差异。environment 13 项、联合回归 37 项通过。实际视图提取和实机验证分别由 T09、T13 执行。"
     },
@@ -208,10 +208,10 @@
       "verify": "cargo test --release --locked -p falx-runtime --lib volume -- --nocapture && cargo test --release --locked -p falx-runtime --no-default-features --lib volume && cargo test --release --locked -p falx-runtime --lib streaming",
       "sessionId": "01a2c471-b1dc-7ee2-94ee-e858dfb252df",
       "lastMessageId": 2,
-      "baseCommit": "c6f2ab8016bdf5902975f1482fe13ba2aafdf8fa",
-      "commit": "0d5cab3f94dddf199d8aa6ce20f665e56ea1ab5b",
+      "baseCommit": "986ca44fef1401bebcb75f5ec7bd8767ab7856c9",
+      "commit": "de96950ccb147d0991ec3a0f74d23546e4e5efc3",
       "workerCommit": "227ba8830bfb2ff76fa34079446702e6ba61bef7",
-      "verification": "整合 e59048e、0d5cab3。复跑 Release volume 56 项、无默认特性 55 项通过，含两条缺省 Global 真实帧回归。Streaming 82 项通过，完整运行时含忽略项 525 项通过。五处雾值符合规格，单线程和多线程回放一致。ECS 万灯共享 1 个程序，复测首帧 29.58 ms，静止帧 4.20 至 5.65 ms，重绑和派生写入均为 0。GPU 提取与玩法另由 T09、T08 接入。"
+      "verification": "复跑 Release volume 56 项、无默认特性 55 项通过，含两条缺省 Global 真实帧回归。Streaming 82 项通过，完整运行时含忽略项 525 项通过。五处雾值符合规格，单线程和多线程回放一致。ECS 万灯共享 1 个程序，复测首帧 29.58 ms，静止帧 4.20 至 5.65 ms，重绑和派生写入均为 0。GPU 提取与玩法另由 T09、T08 接入。"
     },
     {
       "id": "T07",
@@ -247,8 +247,8 @@
       "verify": "cargo test --release --locked -p falx-build --lib volume && cargo test --release --locked -p falx-build --lib partition && cargo test --release --locked -p falx-cli volume",
       "sessionId": "01a2c471-c525-7783-be48-817a93441faf",
       "lastMessageId": 1,
-      "baseCommit": "c6f2ab8016bdf5902975f1482fe13ba2aafdf8fa",
-      "commit": "78f73b1a21429721a0ab8cdda493c70b59ac25f3",
+      "baseCommit": "986ca44fef1401bebcb75f5ec7bd8767ab7856c9",
+      "commit": "6804cc2b9b4c093b97e5cddde2f43ab13aa7cab6",
       "workerCommit": "316962f40cfe53a42a2600741d1b21e2e985993f",
       "verification": "复跑 falx-build 全部 72 项及 CLI volume 2 项通过。分区包含过渡带，Global 与初始环境按所属源常驻。三端包和云端清单的 Bloom 阈值均为 2.5，原 Cook 缓存仍为 1.0。Cook 版本升为 15，实机运行由 T13 验证。"
     },
@@ -288,10 +288,10 @@
       "verify": "cargo test --release --locked -p falx-runtime -p falx-gameplay --lib volume && cargo test --release --locked -p falx-cli gameplay && cargo check --release --locked -p falx-gameplay --features module && cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-gameplay",
       "sessionId": "01a2c4a7-ae49-7a10-9ab2-bd0414a2d643",
       "lastMessageId": 2,
-      "baseCommit": "c720965870303d9d31bcd8ab7624a82a9a8ea3dd",
-      "commit": "f5a3ec2ef45252e6547e70bf8447544c3c3ae648",
+      "baseCommit": "78c5a2413e0670f36d0806a3e2f7c7eaeacda117",
+      "commit": "4bf0049fde3767469b4aed47ed80dc347ba1fc3f",
       "workerCommit": "4f0ccc2da4f89affbc5cf8c52b464788069bf098",
-      "verification": "整合 17ab43f、f5a3ec2。复跑 Release Volume 64、Binding 35、组件宏 3 项通过。两灯先撤环境再释放玩法为 30/120 → 50/200 → 100/200，反向释放、静止帧、组件移除及旧脚本均通过。CLI 5 项、真实 Web 侧模块与带 Forest 的 Windows DLL 各 1 项通过。描述表格式 1，Gameplay ABI 4，旧模块需重建。Android 真机验证由 T13 执行。"
+      "verification": "复跑 Release Volume 64、Binding 35、组件宏 3 项通过。两灯先撤环境再释放玩法为 30/120 → 50/200 → 100/200，反向释放、静止帧、组件移除及旧脚本均通过。CLI 5 项、真实 Web 侧模块与带 Forest 的 Windows DLL 各 1 项通过。描述表格式 1，Gameplay ABI 4，旧模块需重建。Android 真机验证由 T13 执行。"
     },
     {
       "id": "T09",
@@ -319,8 +319,8 @@
       "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib render::sync && cargo test --release --locked -p falx-runtime --lib post",
       "sessionId": "01a2c4a7-bfa7-7283-af26-76eb2c0c9c16",
       "lastMessageId": 1,
-      "baseCommit": "c720965870303d9d31bcd8ab7624a82a9a8ea3dd",
-      "commit": "0d7e4520af187f80d1b710f8e5d6a50ccfbf93a6",
+      "baseCommit": "78c5a2413e0670f36d0806a3e2f7c7eaeacda117",
+      "commit": "847316e8cbf468a2bb8226fb9ae7350c8b2edf4b",
       "workerCommit": "9dbf85c91561c0ee6340857bb16e4c810ac24b5a",
       "verification": "复跑 Release volume 63、render::sync 9、post 36 项通过。完整运行时库 530 项通过，默认忽略的两项基准单跑通过。双视图环境倍率得到 60 和 120，撤销恢复 100 和 200，临时景深释放回到当前雨天 12 米。FakeDevice 下验证渲染图、历史、阴影和上传数据。独立的玩法开关因子由 T08 接入，实机对拍由 T13 验证。"
     },
@@ -350,7 +350,9 @@
         "engine/editor/ui/src/core",
         "engine/editor/ui/src/App.tsx",
         "engine/editor/ui/src/panels/registerDefaultPanels.ts",
-        "engine/editor/ui/src/shell"
+        "engine/editor/ui/src/shell",
+        "engine/runtime/volume/frame.rs",
+        "engine/runtime/binding/graph.rs"
       ],
       "acceptance": [
         "相同命令在项目服务、桌面与 Web 有一致的结果和字段级错误。三种定义可列举，改名重排保留绑定，删除或改型列出受影响引用并要求明确修复。",
@@ -360,7 +362,7 @@
       "verify": "cargo test --release --locked -p falx-editor --lib volume && cargo test --release --locked -p falx-cli volume && cargo check --release --locked -p falx-editor-win && cargo check --release --locked --target wasm32-unknown-unknown -p falx-editor && npm run editor:typecheck",
       "sessionId": "01a2c4e6-29d3-7602-bff0-5bf1c2dd90a1",
       "lastMessageId": 1,
-      "baseCommit": "c40c3d59bbbdcaeea6d0f8f3e028ca07cc5bec6f"
+      "baseCommit": "acac3d174cc7226fdfad12d06e89328d6a697fac"
     },
     {
       "id": "T11",
