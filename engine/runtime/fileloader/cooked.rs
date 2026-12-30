@@ -26,9 +26,9 @@ pub const MESH_MAGIC: &[u8; 8] = b"FLXMSH01";
 pub const TEXTURE_MAGIC: &[u8; 8] = b"FLXTEX01";
 pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
 pub const ANIMATION_GRAPH_MAGIC: &[u8; 8] = b"FLXAGR01";
-/// The JSON envelope and its source stay readable across compiler revisions.
-/// The first (unversioned) plan used the original sweep triangulation.
-pub const ANIMATION_GRAPH_PLAN_VERSION: u32 = 2;
+/// Shared with the graph Cook cache key. V3 adds optional pose DAG instructions
+/// to the V2 plan, retaining the FLXAGR01 envelope and embedded source.
+pub const ANIMATION_GRAPH_PLAN_VERSION: u32 = 3;
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
 const ECS_SCENE_VERSION: u32 = 8;
@@ -1860,10 +1860,25 @@ struct VersionedGraph<'a> {
 fn decode_animation_graph(bytes: &[u8]) -> Result<crate::animation::Program> {
     use crate::animation::Program;
 
+    // Distinguish missing fields from explicit null without materializing a
+    // second copy of the source or the execution tables during dispatch.
+    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| true)
+    }
+
+    #[derive(Deserialize)]
+    struct SourceHeader {
+        #[serde(default, deserialize_with = "present")]
+        pose_graph: bool,
+    }
+
     #[derive(Deserialize)]
     struct Header {
         #[serde(default)]
         plan_version: u32,
+        source: SourceHeader,
+        #[serde(default, deserialize_with = "present")]
+        pose_plan: bool,
     }
 
     let bytes = bytes
@@ -1872,7 +1887,12 @@ fn decode_animation_graph(bytes: &[u8]) -> Result<crate::animation::Program> {
     let invalid = |e| Error(format!("invalid animation graph: {e}"));
     let header: Header = serde_json::from_slice(bytes).map_err(invalid)?;
     match header.plan_version {
-        ANIMATION_GRAPH_PLAN_VERSION => {
+        0 | 2 if header.source.pose_graph || header.pose_plan => Err(Error(
+            "pose graph fields require animation graph plan version 3".into(),
+        )),
+        // V2 omitted both optional fields. Recompile and compare its complete
+        // plan just like V3, with no fallback to the unversioned migration.
+        2 | ANIMATION_GRAPH_PLAN_VERSION => {
             let stored: Program = serde_json::from_slice(bytes).map_err(invalid)?;
             let compiled = Program::compile(stored.source.clone())?;
             ensure(
