@@ -183,6 +183,21 @@ impl Default for RenderSettings {
 }
 
 impl RenderSettings {
+    /// Apply the project baseline only to the copy being published. The
+    /// source cache remains reusable after a settings-only change.
+    pub fn apply_to_scene(&self, scene: &mut SceneAsset) {
+        scene.lighting_path = self.lighting_path;
+        scene.post_process = self.post_process;
+    }
+
+    pub fn apply_to_map(
+        &self,
+        manifest: &mut falx_runtime::fileloader::world_format::WorldManifest,
+    ) {
+        manifest.lighting_path = self.lighting_path;
+        manifest.post_process = self.post_process;
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let text =
             std::str::from_utf8(bytes).map_err(|e| Error(format!("settings/render.toml: {e}")))?;
@@ -473,6 +488,9 @@ impl<const UI: bool> Source<UI> {
     }
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
         let compact = self.0.to_compact_value()?;
+        if !UI {
+            crate::volume::check_local(self)?;
+        }
         let table = crate::compact_toml::json_to_toml_table(&compact)?;
         Ok(crate::compact_toml::to_compact_toml_bytes_table(&table))
     }
@@ -481,6 +499,18 @@ impl<const UI: bool> Source<UI> {
     }
 }
 impl Source<false> {
+    /// Project-aware save. Validate the proposed document before replacing
+    /// the old source, including declarations from maps placing this scene.
+    pub fn to_toml_bytes_with_registry(
+        &self,
+        registry: &crate::registry::AssetRegistry,
+        read: impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        use falx_runtime::fileloader::world_format::cell_codec::Purpose;
+        crate::volume::validate_scene(self, registry, Purpose::Edit, read)?;
+        self.to_toml_bytes()
+    }
+
     pub fn new(uid: AssetUid, name: String, nodes: Vec<SceneTemplate>) -> Self {
         let mut d = Document::new("scene", uid, name);
         d.next_id = nodes

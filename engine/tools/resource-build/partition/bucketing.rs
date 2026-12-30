@@ -4,9 +4,10 @@ use super::collect::{CollectedUnit, ManualBoxConfig, PartitionDomain, transform_
 use crate::registry::AssetRegistry;
 use falx_runtime::fileloader::world_format::cell_codec::ResolvedInput;
 use falx_runtime::{
+    environment::EnvironmentSettings,
     fileloader::{
         cooked::LightKind,
-        ecs_asset::Record,
+        ecs_asset::{FalxComponent, Record},
         uid::{AssetUid, ResourceKind},
         world_format::{
             CellAsset, CellAssetSummary, CellDesc, CellId, DataLayerDef, WorldPartitionSettings,
@@ -14,7 +15,10 @@ use falx_runtime::{
     },
     foundation::{Error, Result, Transform},
     scene::{
-        components::{DataLayersSpec, Hierarchy, LightSpec, LodSpec, Pose},
+        components::{
+            DataLayersSpec, Hierarchy, LightSpec, LodSpec, Pose, Volume, VolumeShape,
+            VolumeShapeKind,
+        },
         streaming::partition_math::{cell_coord_for_position, select_bucket_index},
     },
 };
@@ -52,13 +56,31 @@ pub(super) fn world_bounds<'a>(
         };
         let world = parent * rec.require::<Pose>()?.matrices().0;
         worlds.insert(rec.id, world);
-        let (min, max) = inputs
-            .get(&rec.id)
-            .and_then(|v| v.model.as_ref())
-            .map(|m| (m.definition.aabb_min, m.definition.aabb_max))
-            .unwrap_or(([-1.; 3], [1.; 3]));
-        let aabb = transform_aabb(world, min, max)
+        let model = inputs.get(&rec.id).and_then(|v| v.model.as_ref());
+        let mut aabb = model
+            .map(|m| transform_aabb(world, m.definition.aabb_min, m.definition.aabb_max))
+            .transpose()
             .map_err(|e| Error(format!("entity {}: {e}", rec.id)))?;
+        if let Some(volume) = rec.read::<Volume>()?
+            && let Some((min, max)) = rec
+                .read::<VolumeShape>()?
+                .unwrap_or_default()
+                .world(world)
+                .and_then(|shape| shape.bounds(volume.blend_distance))
+                .map_err(|e| Error(format!("entity {} {}: {e}", rec.id, VolumeShape::KEY)))?
+        {
+            // The same entity can also render a model. Keep both extents.
+            let (lo, hi) = aabb.get_or_insert((min, max));
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(min[axis]);
+                hi[axis] = hi[axis].max(max[axis]);
+            }
+        }
+        let aabb = match aabb {
+            Some(b) => b,
+            None => transform_aabb(world, [-1.; 3], [1.; 3])
+                .map_err(|e| Error(format!("entity {}: {e}", rec.id)))?,
+        };
         bounds.insert(rec.id, aabb);
     }
     Ok(bounds)
@@ -262,7 +284,19 @@ pub(super) fn bucket_resolved(
     }
     let mut auto_cells: BTreeMap<AutoCellKey, AutoAcc> = BTreeMap::new();
 
-    for unit in units {
+    for mut unit in units {
+        // Keep the hierarchy unit intact, just like AlwaysResident. This is
+        // the persistent Cell of this source, never the parent's root Cell.
+        for row in &unit.records {
+            if row.components.contains_key(EnvironmentSettings::KEY)
+                || (row.components.contains_key(Volume::KEY)
+                    && row.read::<VolumeShape>()?.unwrap_or_default().kind
+                        == VolumeShapeKind::Global)
+            {
+                unit.domain = PartitionDomain::Persistent;
+                break;
+            }
+        }
         match &unit.domain {
             PartitionDomain::Persistent => {
                 persistent_units.push(unit);

@@ -7,11 +7,14 @@ use falx_build::{
     store::WorkspaceStore,
 };
 use falx_runtime::fileloader::{
+    cooked::{BootManifest, CookedAsset},
     release::{self, Manifest, Ticket},
     ui_asset::CloudManifest,
+    uid::{AssetUid, ResourceKind},
 };
 use ring::signature::KeyPair;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -86,21 +89,6 @@ pub fn build(
 ) -> Result<PathBuf> {
     let dir = directory(source);
     let ticket = ticket(native_project::project_id(source), target)?;
-    let window = project_assets::load_window_config(store)?;
-    let mut boot = project_assets::build_boot_manifest_with_window(
-        target,
-        project,
-        settings,
-        window.as_ref(),
-        registry,
-        &Default::default(),
-    )?;
-    boot.cloud = Some(CloudManifest {
-        project: ticket.project.clone(),
-        cooker: ticket.cooker,
-        namespace: String::new(),
-        post_process: settings.post_process,
-    });
     let mut library = project_assets::project_shader_library_v2_from_store(
         root,
         store,
@@ -130,74 +118,7 @@ pub fn build(
         &dir,
         &gameplay(root, stage, target, code.as_deref(), profiler)?,
     )?;
-    let mut assets = std::collections::BTreeMap::new();
-    // Share the editor's exact cooked bytes. Large projects need not retain every decoded
-    // mesh and texture until the last map has been visited.
-    let mut cooker = DiskCooker::new(store, registry);
-    let mut roots = collect_project_export_roots(project, registry);
-    while let Some(uid) = roots.pop() {
-        if assets.contains_key(&uid)
-            || registry.get(uid).is_some_and(|r| {
-                r.kind == falx_runtime::fileloader::uid::ResourceKind::ShaderLibrary
-            })
-        {
-            continue;
-        }
-        let (kind, bytes, hash) = cooker.cook_uid_bytes(uid, target.cook_platform())?;
-        if release::digest(&bytes) != hash {
-            return Err(format!("damaged build cache for {uid}").into());
-        }
-        let mut asset = falx_runtime::fileloader::cooked::CookedAsset::decode(kind, &bytes)?;
-        // Keep the raw cooker cache reusable. Resolve instance defaults in the
-        // published copy before collecting UI, behavior and font dependencies.
-        let bytes = if matches!(
-            kind,
-            falx_runtime::fileloader::uid::ResourceKind::Scene
-                | falx_runtime::fileloader::uid::ResourceKind::UiLayout
-        ) {
-            falx_build::cook::resolve_bindings(&mut asset, registry, &|path| {
-                store.read_file(path)
-            })?;
-            falx_build::cook::encode_fcook_storage(&asset)?
-        } else {
-            bytes
-        };
-        if !matches!(
-            asset,
-            falx_runtime::fileloader::cooked::CookedAsset::Scene(_)
-        ) {
-            roots.extend(asset.dependencies());
-        }
-        assets.insert(uid, release::publish_object(&dir, &bytes)?);
-
-        if let falx_runtime::fileloader::cooked::CookedAsset::Scene(scene) = &asset {
-            let mut map = release_map(
-                uid,
-                scene,
-                registry,
-                &mut cooker,
-                target.cook_platform(),
-                settings,
-            )?;
-            let entry = falx_build::partition::world_manifest_uid_for_scene(uid);
-            let typed = falx_build::pak::package_column_map(&mut map)?;
-            roots.extend(map.dependencies);
-            let hierarchy = falx_build::cook::compress_fcook_bytes(map.hierarchy)?;
-            for (id, storage) in std::iter::once((map.entry.hierarchy_uid, hierarchy))
-                .chain(typed.into_iter().map(|item| (item.uid, item.payload)))
-            {
-                if registry.get(id).is_some()
-                    || assets
-                        .insert(id, release::publish_object(&dir, &storage)?)
-                        .is_some()
-                {
-                    return Err(format!("map product UID collision {id}").into());
-                }
-            }
-            boot.world_manifests.insert(uid, entry);
-        }
-    }
-    boot.ui_layouts.retain(|_, uid| assets.contains_key(uid));
+    let (boot, assets) = publish_assets(&dir, target, store, project, settings, registry, &ticket)?;
     let manifest = Manifest {
         protocol: release::PROTOCOL,
         abi: release::GAMEPLAY_ABI,
@@ -216,6 +137,101 @@ pub fn build(
     Ok(dir)
 }
 
+/// Assemble the cloud boot directory and its immutable asset closure before
+/// the release manifest is signed and published.
+fn publish_assets(
+    dir: &Path,
+    target: Target,
+    store: &dyn WorkspaceStore,
+    project: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
+    ticket: &Ticket,
+) -> Result<(BootManifest, BTreeMap<AssetUid, release::Object>)> {
+    settings.post_process.validate()?;
+    let window = project_assets::load_window_config(store)?;
+    let mut boot = project_assets::build_boot_manifest_with_window(
+        target,
+        project,
+        settings,
+        window.as_ref(),
+        registry,
+        &Default::default(),
+    )?;
+    boot.cloud = Some(CloudManifest {
+        project: ticket.project.clone(),
+        cooker: ticket.cooker,
+        namespace: String::new(),
+        post_process: settings.post_process,
+    });
+    let mut assets = BTreeMap::new();
+    // Share the editor's exact cooked bytes. Large projects need not retain every decoded
+    // mesh and texture until the last map has been visited.
+    let mut cooker = DiskCooker::new(store, registry);
+    let mut roots = collect_project_export_roots(project, registry);
+    while let Some(uid) = roots.pop() {
+        if assets.contains_key(&uid)
+            || registry
+                .get(uid)
+                .is_some_and(|r| r.kind == ResourceKind::ShaderLibrary)
+        {
+            continue;
+        }
+        let (kind, bytes, hash) = cooker.cook_uid_bytes(uid, target.cook_platform())?;
+        if release::digest(&bytes) != hash {
+            return Err(format!("damaged build cache for {uid}").into());
+        }
+        let mut asset = CookedAsset::decode(kind, &bytes)?;
+        // Keep the raw cooker cache reusable. Resolve instance defaults in the
+        // published copy before collecting UI, behavior and font dependencies.
+        let resolve = matches!(kind, ResourceKind::Scene | ResourceKind::UiLayout);
+        if resolve {
+            falx_build::cook::resolve_bindings(&mut asset, registry, &|path| {
+                store.read_file(path)
+            })?;
+        }
+        if let CookedAsset::Scene(scene) = &mut asset {
+            let mut map = release_map(
+                uid,
+                scene,
+                registry,
+                &mut cooker,
+                target.cook_platform(),
+                settings,
+            )?;
+            let entry = falx_build::partition::world_manifest_uid_for_scene(uid);
+            let typed = falx_build::pak::package_column_map(&mut map)?;
+            roots.extend(map.dependencies);
+            let hierarchy = falx_build::cook::compress_fcook_bytes(map.hierarchy)?;
+            for (id, storage) in std::iter::once((map.entry.hierarchy_uid, hierarchy))
+                .chain(typed.into_iter().map(|item| (item.uid, item.payload)))
+            {
+                if registry.get(id).is_some()
+                    || assets
+                        .insert(id, release::publish_object(dir, &storage)?)
+                        .is_some()
+                {
+                    return Err(format!("map product UID collision {id}").into());
+                }
+            }
+            boot.world_manifests.insert(uid, entry);
+            // Match the package writer: compute the revision from the raw
+            // scene, then overlay settings on both published representations.
+            settings.apply_to_scene(scene);
+        } else {
+            roots.extend(asset.dependencies());
+        }
+        let bytes = if resolve {
+            falx_build::cook::encode_fcook_storage(&asset)?
+        } else {
+            bytes
+        };
+        assets.insert(uid, release::publish_object(dir, &bytes)?);
+    }
+    boot.ui_layouts.retain(|_, uid| assets.contains_key(uid));
+    Ok((boot, assets))
+}
+
 /// Resolve the exact, behavior-expanded scene used in the export closure. The
 /// boot index remains unpublished until all deferred geometry/materials exist.
 fn release_map(
@@ -229,9 +245,294 @@ fn release_map(
     let mut map = falx_build::cook::map::release_map(uid, scene, registry, platform, |id| {
         cooker.cook_uid(id, platform)
     })?;
-    map.entry.manifest.lighting_path = settings.lighting_path;
-    map.entry.manifest.post_process = settings.post_process;
+    settings.apply_to_map(&mut map.entry.manifest);
     Ok(map)
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+    use falx_build::{
+        pak::build_paks_v3_from_store,
+        project::{SceneTemplate, SceneToml},
+        registry::scan_store,
+        store::MemoryWorkspaceStore,
+        volume::{VolumeSource, to_toml_bytes},
+    };
+    use falx_runtime::{
+        fileloader::{
+            cooked::CookedAsset,
+            mount::{CookedMount, PakMount},
+            uid::builtin_uids,
+            world_format::WorldPartitionSettings,
+        },
+        filesystem::{MemoryFileSystem, ready},
+        scene::{Volume, VolumeProfileBinding, VolumeShape, VolumeShapeKind},
+        volume::{
+            Definition, FieldDefinition, FieldSource, Profile, ProfileField, ProfileGroup, TypeKey,
+            Value,
+        },
+    };
+
+    fn uid(n: u64) -> AssetUid {
+        AssetUid::generate(71, n)
+    }
+
+    fn project(volumes: bool) -> (MemoryWorkspaceStore, ProjectManifest) {
+        let mut files = BTreeMap::new();
+        let manifest =
+            ProjectManifest::parse(format!("name='Weather'\nentry_scene='{}'", uid(1)).as_bytes())
+                .unwrap();
+        let mut scene = SceneToml::new(uid(1), "Day".into(), vec![]);
+        if volumes {
+            scene.world_partition = Some(WorldPartitionSettings {
+                enabled: true,
+                ..Default::default()
+            });
+            scene.next_id = 3;
+            let def = Definition::new(
+                TypeKey::Dynamic(uid(2)),
+                1,
+                vec![FieldDefinition::new(
+                    "mesh",
+                    Value::Resource(builtin_uids::plane_mesh()),
+                )],
+            );
+            files.insert(
+                "assets/sky.volume-type.toml".into(),
+                to_toml_bytes(&VolumeSource::Definition(def.clone())).unwrap(),
+            );
+            for (n, mesh) in [
+                (3, None),
+                (4, Some(builtin_uids::cube_mesh())),
+                (5, Some(builtin_uids::sphere_mesh())),
+            ] {
+                let profile = Profile {
+                    uid: uid(n),
+                    version: 1,
+                    groups: vec![ProfileGroup {
+                        id: "Sky".into(),
+                        type_key: def.key.clone(),
+                        version: 1,
+                        fields: mesh
+                            .into_iter()
+                            .map(|mesh| ProfileField {
+                                key: "mesh".into(),
+                                enabled: true,
+                                source: FieldSource::Constant(Value::Resource(mesh)),
+                            })
+                            .collect(),
+                    }],
+                };
+                files.insert(
+                    format!("assets/sky{n}.volume.toml"),
+                    to_toml_bytes(&VolumeSource::Profile(profile)).unwrap(),
+                );
+            }
+            for id in [1, 2] {
+                let mut row = SceneTemplate {
+                    id,
+                    parent: None,
+                    name: format!("region{id}"),
+                    position: [0.; 3],
+                    rotation: [0.; 3],
+                    scale: [1.; 3],
+                    visible: true,
+                    mesh_renderer: None,
+                    light: None,
+                    camera: None,
+                    environment: None,
+                    animator: None,
+                }
+                .create(id);
+                row.put(Volume::default());
+                row.put(VolumeShape {
+                    kind: if id == 1 {
+                        VolumeShapeKind::Global
+                    } else {
+                        VolumeShapeKind::Sphere
+                    },
+                    ..Default::default()
+                });
+                row.put(if id == 1 {
+                    VolumeProfileBinding {
+                        default_profile: Some(uid(3)),
+                        weather: BTreeMap::from([("rain".into(), uid(4))]),
+                    }
+                } else {
+                    VolumeProfileBinding {
+                        default_profile: Some(uid(5)),
+                        ..Default::default()
+                    }
+                });
+                scene.entities.push(row);
+            }
+        }
+        files.insert(
+            "assets/day.scene.toml".into(),
+            scene.to_toml_bytes().unwrap(),
+        );
+        files.insert(
+            "settings/render.toml".into(),
+            b"[post_process]\nbloom=true\nbloom_threshold=2.5\n".to_vec(),
+        );
+        (MemoryWorkspaceStore::from_files(files), manifest)
+    }
+
+    #[test]
+    fn volume_analyzer_separates_root_defaults_from_weather_and_local_dependencies() {
+        let (store, project) = project(true);
+        let (registry, _) = scan_store(&store).unwrap();
+        let settings =
+            RenderSettings::parse(&store.read_file("settings/render.toml").unwrap()).unwrap();
+        let report = crate::analyze::analyze_project_store(
+            &store,
+            &project,
+            &settings,
+            &registry,
+            Target::Web,
+            u64::MAX,
+        )
+        .unwrap();
+        for uid in [uid(2), uid(3), builtin_uids::plane_mesh()] {
+            assert!(
+                report.startup_required.iter().any(|a| a.uid == uid),
+                "{uid}"
+            );
+        }
+        for uid in [
+            uid(4),
+            uid(5),
+            builtin_uids::cube_mesh(),
+            builtin_uids::sphere_mesh(),
+        ] {
+            assert!(
+                !report.startup_required.iter().any(|a| a.uid == uid),
+                "{uid}"
+            );
+            assert!(
+                report.hidden_deferred_assets.iter().any(|a| a.uid == uid),
+                "{uid}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_package_and_cloud_publish_identical_baselines_and_profile_closures() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("build/verification/volume-system/T07");
+        fs::create_dir_all(&base).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = base.join(format!("release-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let scratch = Scratch(path);
+        let dir = &scratch.0;
+        for volumes in [false, true] {
+            let (store, project) = project(volumes);
+            let (registry, _) = scan_store(&store).unwrap();
+            let settings =
+                RenderSettings::parse(&store.read_file("settings/render.toml").unwrap()).unwrap();
+            for target in [Target::Web, Target::Dx12, Target::Android] {
+                let mut paks = build_paks_v3_from_store(
+                    &store,
+                    &registry,
+                    &[uid(1)],
+                    target.package_id(),
+                    &settings,
+                    None,
+                )
+                .unwrap();
+                let local = project_assets::build_boot_manifest(
+                    target, &project, &settings, &registry, &paks,
+                )
+                .unwrap();
+                let pak = ready(PakMount::open(
+                    MemoryFileSystem::from_file("game.fpak", paks.remove("game.fpak").unwrap()),
+                    "game.fpak",
+                    target.package_id(),
+                ))
+                .unwrap();
+                let ticket = Ticket {
+                    protocol: release::PROTOCOL,
+                    project: "Weather".into(),
+                    target: target.name().into(),
+                    cooker: COOKER_VERSION,
+                    key: vec![],
+                };
+                let (cloud, objects) =
+                    publish_assets(dir, target, &store, &project, &settings, &registry, &ticket)
+                        .unwrap();
+                let cloud: BootManifest =
+                    serde_json::from_slice(&serde_json::to_vec(&cloud).unwrap()).unwrap();
+                assert_eq!(cloud.world_manifests, local.world_manifests);
+                assert_eq!(cloud.cloud.unwrap().post_process, settings.post_process);
+                let entry = local.world_manifests[&uid(1)];
+                let report = crate::analyze::analyze_project_store(
+                    &store,
+                    &project,
+                    &settings,
+                    &registry,
+                    target,
+                    u64::MAX,
+                )
+                .unwrap();
+                for id in [uid(1), entry] {
+                    assert_eq!(
+                        report
+                            .startup_required
+                            .iter()
+                            .find(|a| a.uid == id)
+                            .unwrap()
+                            .content_hash,
+                        objects[&id].hash
+                    );
+                }
+                let mut ids = vec![uid(1), entry];
+                if volumes {
+                    ids.extend([
+                        uid(2),
+                        uid(3),
+                        uid(4),
+                        uid(5),
+                        builtin_uids::plane_mesh(),
+                        builtin_uids::cube_mesh(),
+                        builtin_uids::sphere_mesh(),
+                    ]);
+                }
+                for id in ids {
+                    let bytes = fs::read(dir.join("objects").join(&objects[&id].hash)).unwrap();
+                    let local = ready(pak.read_entry_bytes(id)).unwrap();
+                    let cloud = CookedAsset::decode_auto(&bytes).unwrap();
+                    if let CookedAsset::Scene(scene) = &cloud {
+                        assert_eq!(scene.post_process.bloom_threshold, 2.5);
+                    }
+                    if let CookedAsset::Map(map) = &cloud {
+                        assert_eq!(map.manifest.post_process, settings.post_process);
+                    }
+                    assert_eq!(
+                        cloud.encode().unwrap(),
+                        CookedAsset::decode_auto(&local).unwrap().encode().unwrap(),
+                        "{id}"
+                    );
+                }
+                let raw = DiskCooker::new(&store, &registry)
+                    .cook_uid(uid(1), target.cook_platform())
+                    .unwrap();
+                let CookedAsset::Scene(scene) = raw else {
+                    panic!()
+                };
+                assert_eq!(scene.post_process, Default::default());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

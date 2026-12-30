@@ -15,6 +15,11 @@ use falx_runtime::{
 };
 use std::collections::BTreeMap;
 
+mod scene;
+pub use scene::*;
+mod references;
+pub use references::*;
+
 pub const TYPE_EXT: &str = ".volume-type.toml";
 pub const PROFILE_EXT: &str = ".volume.toml";
 
@@ -89,6 +94,25 @@ pub struct CompiledVolumes {
     pub assets: BTreeMap<AssetUid, VolumeAsset>,
 }
 
+/// Hosts may supply just their Gameplay descriptions, or a complete set
+/// including the engine definitions. A divergent duplicate must still fail
+/// the same layout checks as it would when mounted.
+pub fn native_registry(registry: &AssetRegistry) -> VolumeRegistry {
+    let mut native = VolumeRegistry::builtins();
+    let builtins = native.definitions.len();
+    for definition in &registry.volume.definitions {
+        if !native.definitions[..builtins].contains(definition) {
+            native.definitions.push(definition.clone());
+        }
+    }
+    for group in &registry.volume.groups {
+        if !native.groups.contains(group) {
+            native.groups.push(group.clone());
+        }
+    }
+    native
+}
+
 /// Load only requested sources and their Volume dependencies. Non-Volume
 /// resources are checked by index and traversed by the existing package walker.
 pub fn compile_sources(
@@ -96,15 +120,15 @@ pub fn compile_sources(
     roots: &[AssetUid],
     read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<CompiledVolumes> {
-    let assets = collect_sources(registry, roots, read)?;
-    let table = registry
-        .volume
-        .compile(assets.values().map(|a| &a.source))?;
+    let native = native_registry(registry);
+    let assets = collect_sources(registry, &native, roots, read)?;
+    let table = native.compile(assets.values().map(|a| &a.source))?;
     Ok(CompiledVolumes { table, assets })
 }
 
 fn collect_sources(
     registry: &AssetRegistry,
+    native: &VolumeRegistry,
     roots: &[AssetUid],
     mut read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<BTreeMap<AssetUid, VolumeAsset>> {
@@ -130,7 +154,7 @@ fn collect_sources(
             ),
         )?;
         let dependencies = source
-            .resolve_dependencies(&registry.volume, |id| registry.get(id).map(|r| r.kind))
+            .resolve_dependencies(native, |id| registry.get(id).map(|r| r.kind))
             .map_err(|e| Error(format!("{path}: {e}")))?;
         queue.extend(
             dependencies
@@ -154,9 +178,9 @@ pub fn rule_hash(
     record: &AssetRecord,
     read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<String> {
-    let assets = collect_sources(registry, &[record.uid], read)?;
-    let bytes =
-        serde_json::to_vec(&(&registry.volume, assets)).map_err(|e| Error(e.to_string()))?;
+    let native = native_registry(registry);
+    let assets = collect_sources(registry, &native, &[record.uid], read)?;
+    let bytes = serde_json::to_vec(&(&native, assets)).map_err(|e| Error(e.to_string()))?;
     Ok(format!("volume1:{}", hex_encode(&sha256(&bytes)[..16])))
 }
 

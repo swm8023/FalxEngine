@@ -25,6 +25,198 @@ fn row(id: u32, x: f32) -> Record {
     });
     r
 }
+
+#[test]
+fn volume_partition_bounds_include_world_blend_before_preload() {
+    use falx_runtime::scene::{Volume, VolumeShape, VolumeShapeKind};
+    let mut doc = Document::new("scene", uid(90), "regions".into());
+    doc.world_partition = Some(WorldPartitionSettings {
+        enabled: true,
+        default_entity_range: 64.,
+        ..Default::default()
+    });
+    let mut forest = row(1, 64.);
+    forest.put(Pose {
+        translation: [64., 0., 0.],
+        rotation: [0., std::f32::consts::FRAC_PI_4, 0.],
+        scale: [-2., 1., 3.],
+    });
+    forest.put(Volume {
+        blend_distance: 130.,
+        ..Default::default()
+    });
+    forest.put(VolumeShape {
+        kind: VolumeShapeKind::Box,
+        half_extents: [4., 2., 2.],
+        ..Default::default()
+    });
+    let mut bubble = row(2, -500.);
+    bubble.put(Pose {
+        translation: [-500., 0., 0.],
+        rotation: [0.; 3],
+        scale: [1., -4., 2.],
+    });
+    bubble.put(Volume {
+        blend_distance: 5.,
+        ..Default::default()
+    });
+    bubble.put(VolumeShape {
+        kind: VolumeShapeKind::Sphere,
+        radius: 3.,
+        ..Default::default()
+    });
+    doc.entities = vec![forest, bubble];
+    doc.next_id = 3;
+    let built = build_map(
+        &doc,
+        &AssetRegistry::default(),
+        CookPlatform::Web,
+        Purpose::Release,
+        "regions",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let index = built.entry.decode_hierarchy(&built.hierarchy).unwrap();
+    let cells = &built.entry.manifest.cells;
+    assert_eq!(cells.len(), 2);
+    for item in index {
+        let cell = cells
+            .iter()
+            .find(|d| Some(d.cell_uid) == item.cell)
+            .unwrap();
+        assert_eq!(item.bounds, (cell.aabb_min, cell.aabb_max));
+        assert_eq!((cell.load_range, cell.unload_range), (80., 96.));
+        if item.id == 1 {
+            let reach = 130. + 14. * std::f32::consts::FRAC_1_SQRT_2;
+            assert!((cell.aabb_min[0] - (64. - reach)).abs() < 1e-4, "{cell:?}");
+            assert!((cell.aabb_max[2] - reach).abs() < 1e-4);
+            assert_eq!(cell.aabb_max[1], 132.);
+        } else {
+            assert_eq!(item.bounds, ([-517., -17., -17.], [-483., 17., 17.]));
+        }
+    }
+}
+
+#[test]
+fn volume_partition_preserves_box_axes_when_a_rotated_domain_is_removed() {
+    use falx_runtime::scene::{Volume, VolumeShape, VolumeShapeKind};
+    use std::f32::consts::FRAC_PI_2;
+    let mut doc = Document::new("scene", uid(91), "boundary".into());
+    let mut domain = row(1, 0.);
+    domain.put(CellBox {
+        mode: CellBoxMode::AutoPartition,
+        ..Default::default()
+    });
+    domain.put(Pose {
+        translation: [0.; 3],
+        rotation: [FRAC_PI_2, 0., 0.],
+        scale: [2.; 3],
+    });
+    let mut region = row(2, 0.);
+    region.put(Hierarchy {
+        parent: Some(1),
+        order: 0,
+    });
+    region.put(Pose {
+        translation: [0.; 3],
+        rotation: [0., 0., FRAC_PI_2],
+        scale: [1.; 3],
+    });
+    region.put(Volume {
+        blend_distance: 10.,
+        ..Default::default()
+    });
+    region.put(VolumeShape {
+        kind: VolumeShapeKind::Box,
+        half_extents: [1., 2., 4.],
+        ..Default::default()
+    });
+    doc.entities = vec![domain, region];
+    doc.next_id = 3;
+    let built = build_map(
+        &doc,
+        &AssetRegistry::default(),
+        CookPlatform::Web,
+        Purpose::Release,
+        "axes",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let tree = built.entry.decode_hierarchy(&built.hierarchy).unwrap();
+    let cell = &built.entry.manifest.cells[0];
+    for (axis, expected) in [14., 18., 12.].into_iter().enumerate() {
+        assert!((tree[1].bounds.1[axis] - expected).abs() < 1e-4, "{tree:?}");
+        assert!((cell.aabb_max[axis] - expected).abs() < 1e-4, "{cell:?}");
+    }
+    doc.entities[0].put(Pose {
+        translation: [0.; 3],
+        rotation: [0.; 3],
+        scale: [2., 1., 1.],
+    });
+    doc.entities[1].put(Pose {
+        translation: [0.; 3],
+        rotation: [0., 0., FRAC_PI_2 * 0.5],
+        scale: [1.; 3],
+    });
+    let err = partition_scene(&doc, &AssetRegistry::default()).unwrap_err();
+    assert!(
+        err.0.contains("entity 2") && err.0.contains("shear"),
+        "{err}"
+    );
+}
+
+#[test]
+fn volume_partition_globals_and_clock_stay_in_their_own_persistent_cell() {
+    use falx_runtime::{
+        environment::EnvironmentSettings,
+        scene::{Volume, VolumeShape},
+    };
+    let mut doc = Document::new("scene", uid(93), "child".into());
+    let mut domain = row(1, 200.);
+    domain.put(CellBox {
+        mode: CellBoxMode::Manual,
+        ..Default::default()
+    });
+    let mut global = row(2, 0.);
+    global.put(Hierarchy {
+        parent: Some(1),
+        order: 0,
+    });
+    global.put(Volume::default());
+    global.put(VolumeShape::default());
+    let initial = EnvironmentSettings {
+        hour: 23.5,
+        speed: -2.,
+        paused: true,
+        default_weather: "sun".into(),
+        weights: BTreeMap::from([("rain".into(), 0.25), ("sun".into(), 0.75)]),
+    };
+    let mut clock = row(3, 450.);
+    clock.put(initial.clone());
+    doc.entities = vec![domain, global, clock, row(4, 60.)];
+    doc.next_id = 5;
+    let built = build_map(
+        &doc,
+        &AssetRegistry::default(),
+        CookPlatform::Web,
+        Purpose::Release,
+        "child",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let entry = MapEntry::decode(&built.entry.encode().unwrap()).unwrap();
+    let resident = entry.manifest.persistent_cell;
+    let loaded = entry
+        .decode_cell(resident, &built.cells[&resident])
+        .unwrap();
+    let records = &loaded.cell.entities;
+    assert_eq!(records.iter().map(|r| r.id).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(
+        records[1].require::<EnvironmentSettings>().unwrap(),
+        initial
+    );
+    assert_eq!(entry.manifest.cells.len(), 1);
+}
 #[test]
 fn cook_reuses_descriptors_across_instance_assignments() {
     use crate::cook::map::{project_geometry, resolve_inputs};

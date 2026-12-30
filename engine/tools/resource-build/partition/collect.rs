@@ -377,7 +377,7 @@ pub fn collect_partition_units(doc: &Document) -> Result<Vec<CollectedUnit>> {
     collect_normalized(&doc.for_play()?)
 }
 
-pub(super) fn collect_normalized(doc: &Document) -> Result<Vec<CollectedUnit>> {
+pub(crate) fn collect_normalized(doc: &Document) -> Result<Vec<CollectedUnit>> {
     let mut ctx = CollectContext { out: Vec::new() };
     let empty_layers = BTreeSet::new();
     ctx.walk_document(

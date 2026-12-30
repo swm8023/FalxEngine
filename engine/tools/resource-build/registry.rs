@@ -54,6 +54,10 @@ pub struct AssetRegistry {
     /// Engine and Gameplay descriptors injected by the host. No executable data.
     #[serde(default, skip_serializing_if = "volume::VolumeRegistry::is_empty")]
     pub volume: volume::VolumeRegistry,
+    /// Lightweight reverse lookup for validating edits in a placed source.
+    /// These are authoring links, never runtime package dependencies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volume_scenes: BTreeMap<AssetUid, volume::SceneLinks>,
     /// Authoring-only data, separate from the downloadable geometry namespace.
     #[serde(skip)]
     pub models: BTreeMap<AssetUid, falx_runtime::scene::components::MeshDefinition>,
@@ -291,6 +295,7 @@ pub fn scan_workspace(
 
         if lower.ends_with(".scene.toml") {
             let scene = SceneToml::parse(&rel_path, source_bytes)?;
+            registry.index_volume_scene(&scene)?;
             for row in &scene.entities {
                 if let Some(map) = row.read::<falx_runtime::scene::Lightmap>()? {
                     usages.insert(map.texture, TextureType::Lightmap);
@@ -577,6 +582,7 @@ pub fn scan_store_with_options(
         if lower.ends_with(".scene.toml") {
             let source_bytes = store.read_file(&rel_path)?;
             let scene = SceneToml::parse(&rel_path, &source_bytes)?;
+            registry.index_volume_scene(&scene)?;
             for row in &scene.entities {
                 if let Some(map) = row.read::<falx_runtime::scene::Lightmap>()? {
                     usages.insert(map.texture, TextureType::Lightmap);

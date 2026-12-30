@@ -129,7 +129,7 @@ fn expand_transitive(
 pub fn analyze_project_store(
     store: &dyn WorkspaceStore,
     manifest: &ProjectManifest,
-    _settings: &RenderSettings,
+    settings: &RenderSettings,
     registry: &AssetRegistry,
     target: Target,
     large_warn_bytes: u64,
@@ -165,19 +165,18 @@ pub fn analyze_project_store(
         }
         let (kind, raw_bytes, _) = cooker.cook_uid_bytes(uid, platform)?;
         let mut cooked = CookedAsset::decode(kind, &raw_bytes)?;
-        let final_bytes = if matches!(kind, ResourceKind::Scene | ResourceKind::UiLayout) {
+        let resolve = matches!(kind, ResourceKind::Scene | ResourceKind::UiLayout);
+        if resolve {
             resolve_bindings(&mut cooked, registry, &|p| store.read_file(p))?;
-            encode_fcook_storage(&cooked)?
-        } else {
-            raw_bytes
-        };
-        let uncompressed_len = decompress_fcook_if_zstd(&final_bytes)?.len() as u64;
-        let content_hash = hex_encode(&sha256(&final_bytes));
+        }
         let mut deps = cooked.dependencies();
-        if let CookedAsset::Scene(scene) = &cooked {
-            let map = falx_build::cook::map::release_map(uid, scene, registry, platform, |id| {
-                cooker.cook_uid(id, platform)
-            })?;
+        if let CookedAsset::Scene(scene) = &mut cooked {
+            let mut map =
+                falx_build::cook::map::release_map(uid, scene, registry, platform, |id| {
+                    cooker.cook_uid(id, platform)
+                })?;
+            settings.apply_to_scene(scene);
+            settings.apply_to_map(&mut map.entry.manifest);
             let manifest_uid = world_manifest_uid_for_scene(uid);
             let part = &map.entry;
             deps = vec![manifest_uid];
@@ -330,6 +329,13 @@ pub fn analyze_project_store(
             }
         }
 
+        let final_bytes = if resolve {
+            encode_fcook_storage(&cooked)?
+        } else {
+            raw_bytes
+        };
+        let uncompressed_len = decompress_fcook_if_zstd(&final_bytes)?.len() as u64;
+        let content_hash = hex_encode(&sha256(&final_bytes));
         for &dep in &deps {
             if !visited.contains(&dep) {
                 queue.push(dep);

@@ -134,14 +134,9 @@ fn pack_cooked_closure(
     // copies being packaged so changing settings never requires a re-cook.
     for asset in cooked.values_mut() {
         match asset {
-            CookedAsset::Scene(scene) => {
-                scene.lighting_path = settings.lighting_path;
-                scene.post_process = settings.post_process;
-            }
+            CookedAsset::Scene(scene) => settings.apply_to_scene(scene),
             CookedAsset::Map(entry) => {
-                let wm = &mut std::sync::Arc::make_mut(entry).manifest;
-                wm.lighting_path = settings.lighting_path;
-                wm.post_process = settings.post_process;
+                settings.apply_to_map(&mut std::sync::Arc::make_mut(entry).manifest);
             }
             _ => {}
         }

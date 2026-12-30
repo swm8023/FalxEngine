@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // v12: mesh material-slot tables and per-LOD assignments.
 // v13: versioned map directory, hierarchy, and local Cell tables.
 // v14: strict logical model sources, unified versioned Map + Cell output.
-pub const COOKER_VERSION: u32 = 14;
+// v15: Volume source graph checks, spatial bounds and persistent ownership.
+pub const COOKER_VERSION: u32 = 15;
 pub mod map;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
@@ -168,6 +169,8 @@ pub fn record_rule_hash(
             record.kind,
             meta.rule_hash_with_settings(platform, &TextureSettings::load(store)?),
         ))
+    } else if record.kind == ResourceKind::Scene {
+        volume::scene_rule_hash(&store_registry(store)?, record.uid, |p| store.read_file(p))
     } else if record.kind.is_volume() {
         volume::rule_hash(&store_registry(store)?, record, |p| store.read_file(p))
     } else if record.kind == ResourceKind::AnimationGraph {
@@ -193,6 +196,9 @@ pub fn cook_record_uncached(
 ) -> Result<CookedAsset> {
     if record.is_builtin {
         return cook_builtin(record.uid);
+    }
+    if record.kind == ResourceKind::Scene {
+        return volume::cook_scene(&store_registry(store)?, record, |p| store.read_file(p));
     }
     if record.kind.is_volume() {
         return volume::cook(&store_registry(store)?, record, |p| store.read_file(p));
@@ -302,9 +308,6 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
 ) -> Result<CookedAsset> {
     if record.meta_file.is_none() {
         return match record.kind {
-            ResourceKind::Scene => Ok(CookedAsset::Scene(
-                SceneToml::parse(&record.source_file, src_bytes)?.to_cooked()?,
-            )),
             ResourceKind::Material => Err(Error(
                 "native materials must be cooked through MaterialInheritanceGraph".into(),
             )),
@@ -510,7 +513,9 @@ impl<'a> DiskCooker<'a> {
         let graph = (record.kind == ResourceKind::AnimationGraph)
             .then(|| self.store.read_file(&record.source_file))
             .transpose()?;
-        let rule_hash = if record.kind.is_volume() {
+        let rule_hash = if record.kind == ResourceKind::Scene {
+            volume::scene_rule_hash(self.registry, uid, |p| self.store.read_file(p))?
+        } else if record.kind.is_volume() {
             volume::rule_hash(self.registry, &record, |p| self.store.read_file(p))?
         } else if let Some(bytes) = &graph {
             animation_graph::rule_hash(self.registry, &record, bytes, |p| {
@@ -542,7 +547,9 @@ impl<'a> DiskCooker<'a> {
             return Ok((record.kind, bytes, entry.content_hash));
         }
 
-        let cooked = if record.kind.is_volume() {
+        let cooked = if record.kind == ResourceKind::Scene {
+            volume::cook_scene(self.registry, &record, |p| self.store.read_file(p))?
+        } else if record.kind.is_volume() {
             volume::cook(self.registry, &record, |p| self.store.read_file(p))?
         } else if let Some(bytes) = graph {
             let registry = self.registry;
@@ -731,6 +738,8 @@ impl<'a> LazyCooker<'a> {
                 AssetMeta::parse(meta_path, meta_bytes)?
                     .rule_hash_with_settings(platform, &self.texture_settings()?),
             ))
+        } else if record.kind == ResourceKind::Scene {
+            volume::scene_rule_hash(self.registry, record.uid, |p| self.read_file(p))
         } else if record.kind.is_volume() {
             volume::rule_hash(self.registry, record, |p| self.read_file(p))
         } else if record.kind == ResourceKind::AnimationGraph {
@@ -863,6 +872,9 @@ impl<'a> LazyCooker<'a> {
     }
 
     fn cook_uncached(&self, record: &AssetRecord, platform: CookPlatform) -> Result<CookedAsset> {
+        if record.kind == ResourceKind::Scene {
+            return volume::cook_scene(self.registry, record, |p| self.read_file(p));
+        }
         if record.kind.is_volume() {
             return volume::cook(self.registry, record, |p| self.read_file(p));
         }

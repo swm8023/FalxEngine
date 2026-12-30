@@ -1,4 +1,5 @@
 use super::*;
+mod maps;
 use crate::{
     cook::{DiskCooker, LazyCooker, cook_record_uncached, record_rule_hash},
     meta::CookPlatform,
@@ -86,6 +87,109 @@ fn files() -> BTreeMap<String, Vec<u8>> {
             to_toml_bytes(&VolumeSource::Profile(profile(2))).unwrap(),
         ),
     ])
+}
+
+fn entity(id: u32, x: f32) -> falx_runtime::fileloader::ecs_asset::Record {
+    SceneTemplate {
+        id,
+        parent: None,
+        name: format!("entity{id}"),
+        position: [x, 0., 0.],
+        rotation: [0.; 3],
+        scale: [1.; 3],
+        visible: true,
+        mesh_renderer: None,
+        light: None,
+        camera: None,
+        environment: None,
+        animator: None,
+    }
+    .create(id)
+}
+
+#[test]
+fn volume_cook_rejects_binding_with_invalid_semantics() {
+    use falx_runtime::{
+        binding::{BindingDeclaration, BindingRule, TargetKey, VolumeBinding},
+        scene::components::LightSpec,
+        volume::Operation,
+    };
+    let mut files = files();
+    let mut light = entity(1, 0.);
+    light.put(LightSpec::default());
+    light.put(VolumeBinding {
+        declarations: vec![BindingDeclaration {
+            group: "fog".into(),
+            rules: vec![BindingRule {
+                source: "density".into(),
+                target: TargetKey::new("falx.light", "intensity"),
+                weight: 1.,
+                operation: Operation::Override,
+            }],
+            ..Default::default()
+        }],
+    });
+    let mut region = entity(2, 500.);
+    region.put(Volume::default());
+    region.put(VolumeShape::default());
+    region.put(VolumeProfileBinding {
+        default_profile: Some(uid(2)),
+        ..Default::default()
+    });
+    let mut scene = SceneToml::new(uid(5), "fog".into(), vec![]);
+    scene.entities = vec![light, region];
+    scene.next_id = 3;
+    files.insert(
+        "assets/fog-test.scene.toml".into(),
+        scene.to_toml_bytes().unwrap(),
+    );
+    let (registry, _) = scan_workspace(&mut files).unwrap();
+    let result = LazyCooker::new(&mut files, &registry).cook_closure(&[uid(5)], CookPlatform::Web);
+    let error = result
+        .err()
+        .expect("Cook accepted density as light intensity")
+        .0;
+    for key in [
+        "fog.density",
+        "falx.light.intensity",
+        "incompatible semantics",
+    ] {
+        assert!(error.contains(key), "{error}");
+    }
+}
+
+#[test]
+fn volume_builtin_profiles_compile_with_gameplay_groups() {
+    let mut files = files();
+    let mut p = profile(2);
+    p.groups.push(ProfileGroup {
+        id: "Light".into(),
+        type_key: TypeKey::Native("falx.light_profile".into()),
+        version: 1,
+        fields: vec![],
+    });
+    files.insert(
+        PROFILE.into(),
+        to_toml_bytes(&VolumeSource::Profile(p)).unwrap(),
+    );
+    let (mut registry, _) = scan_workspace(&mut files).unwrap();
+    let mut def = definition();
+    def.key = TypeKey::Native("game.weather".into());
+    registry
+        .volume
+        .groups
+        .push(("Weather".into(), def.key.clone(), def.version));
+    registry.volume.definitions.push(def);
+    let built = compile_sources(&registry, &[uid(2)], |p| Ok(files[p].clone())).unwrap();
+    for group in [
+        "Weather",
+        "fog",
+        "Light",
+        "post_process",
+        "global_render_params",
+    ] {
+        built.table.group_id(group).unwrap();
+    }
 }
 
 #[test]

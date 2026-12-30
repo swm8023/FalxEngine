@@ -63,12 +63,51 @@ fn partition_scene(doc: &Document, registry: &AssetRegistry) -> Result<Option<Pa
     Ok(Some(part))
 }
 
+/// Check a normalized edit snapshot against the same Cell boundaries used by
+/// Cook. Model bounds and LOD ranges are available without reading geometry.
+pub(crate) fn check_save_cells(doc: &Document, registry: &AssetRegistry) -> Result<()> {
+    use falx_runtime::scene::components::{LodSpec, MeshRendererSpec};
+    if !needs_world_partition(doc) {
+        return Ok(());
+    }
+    let mut inputs = BTreeMap::new();
+    let mut models = BTreeMap::new();
+    for row in &doc.entities {
+        if let Some(renderer) = row.read::<MeshRendererSpec>()?
+            && let Some(model) = registry.model(renderer.mesh)
+        {
+            let entry = models.entry(model.uid).or_insert_with(|| {
+                std::sync::Arc::new(ModelTableEntry {
+                    definition: model.clone(),
+                    version: registry
+                        .model_hashes
+                        .get(&model.uid)
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+            });
+            inputs.insert(
+                row.id,
+                ResolvedInput::from_model(
+                    entry.clone(),
+                    &renderer,
+                    row.read::<LodSpec>()?.as_ref(),
+                    1.,
+                )?,
+            );
+        }
+    }
+    partition_normalized(doc, registry, &inputs, false)?;
+    Ok(())
+}
+
 fn partition_normalized(
     doc: &Document,
     registry: &AssetRegistry,
     inputs: &BTreeMap<u32, ResolvedInput>,
     has_extensions: bool,
 ) -> Result<(PartitionedWorld, bucketing::WorldBoxes)> {
+    crate::volume::check_local(doc)?;
     let settings = doc
         .world_partition
         .clone()
@@ -110,6 +149,9 @@ fn partition_normalized(
             extensions.is_empty(),
             "lost module components during partition",
         )?;
+    }
+    for cell in std::iter::once(&bucketed.persistent_cell).chain(bucketed.cells.values()) {
+        Document::check_entity_refs(&cell.name, &cell.entities)?;
     }
     let group_descs = groups::build_and_validate_groups(
         &bucketed.persistent_cell.entities,
