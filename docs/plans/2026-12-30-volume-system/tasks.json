@@ -375,7 +375,7 @@
         "T10"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t11",
       "worktree": ".worktree/volume-system-t11",
       "ownedFiles": [
@@ -398,7 +398,10 @@
       "verify": "npm run editor:typecheck && node --test engine/editor/ui/src/core/volumeAuthoring.test.mjs && npm run editor:build-ui",
       "sessionId": "01a2c5ba-d904-7372-a227-94fc8694a1dd",
       "lastMessageId": 1,
-      "baseCommit": "d743b50d112bd59dc7c52dde8be7061d20782ecf"
+      "baseCommit": "d743b50d112bd59dc7c52dde8be7061d20782ecf",
+      "commit": "281cfc93b67f236afd8451d1be19fdb271f190ea",
+      "workerCommit": "e51be2c7d9e45dfdaa065158d488371d49053494",
+      "verification": "复跑前端类型检查、12 项 Volume 编辑测试、含本票的 55 项非 GUI 核心测试及 Vite 构建均通过。子会话使用 Edge 测试桥核对跨资产修复、撤销重做、预览与停止恢复，天气分支显示 0.003 和 0.013，合成值 0.0055，关闭面板后追踪停止。真实双端与 Rust 服务联调由 T13 验证。Vite 提示主包 916 kB。"
     },
     {
       "id": "T12",
