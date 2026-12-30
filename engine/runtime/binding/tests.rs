@@ -7,8 +7,8 @@ use crate::{
         ecs_asset::{FalxComponent, PersistentId, Record},
         uid::AssetUid,
     },
-    foundation::{Result, Transform},
-    scene::{Environment, Light, LocalTransform, components::registry},
+    foundation::Result,
+    scene::{Environment, Light, Pose, components::registry},
     volume::*,
 };
 use glam::{EulerRot, Quat};
@@ -390,7 +390,7 @@ fn validation_rejects_wrong_type_semantics_units_authority_and_operations() {
         ),
         (
             "rotation",
-            TargetKey::new(LocalTransform::KEY, "rotation"),
+            TargetKey::new(Pose::KEY, "rotation"),
             Operation::Add,
             "operation",
         ),
@@ -418,7 +418,7 @@ fn validation_rejects_wrong_type_semantics_units_authority_and_operations() {
     let mut field = LightProfile::ROTATION.definition(&LightProfile::default());
     field.unit = "deg".into();
     assert!(
-        LocalTransform::ROTATION
+        Pose::ROTATION
             .meta
             .check(&field, Operation::Override)
             .is_err()
@@ -535,10 +535,10 @@ fn cross_component_rules_use_independent_bases_and_fixed_axis_rotation() {
         ..Default::default()
     });
     let mut ecs = EcsWorld::new();
-    let base = LocalTransform(Transform {
+    let base = Pose {
         rotation: [-0.2, 0.3, 0.4],
         ..Default::default()
-    });
+    };
     let env = Environment {
         skybox_intensity: 2.,
         ambient_intensity: 6.,
@@ -560,11 +560,11 @@ fn cross_component_rules_use_independent_bases_and_fixed_axis_rotation() {
     decl.accept(
         table.group_definition("Sun").unwrap(),
         registry(),
-        TargetKey::new(LocalTransform::KEY, "rotation"),
+        TargetKey::new(Pose::KEY, "rotation"),
     )
     .unwrap();
     install(
-        &mut ProgramCache::<LocalTransform>::default(),
+        &mut ProgramCache::<Pose>::default(),
         &mut ecs,
         e,
         &table,
@@ -588,14 +588,14 @@ fn cross_component_rules_use_independent_bases_and_fixed_axis_rotation() {
     close(output.ambient_intensity, 9.);
     assert_eq!(ecs.get::<Environment>(e), Some(&env));
     assert_eq!(
-        execute_frame::<LocalTransform>(&mut ecs, &table, 0.5, |_, _| Ok(false)).writes,
+        execute_frame::<Pose>(&mut ecs, &table, 0.5, |_, _| Ok(false)).writes,
         1
     );
-    let output = &ecs.get::<Resolved<LocalTransform>>(e).unwrap().0;
+    let output = &ecs.get::<Resolved<Pose>>(e).unwrap().0;
     let expected = Quat::from_euler(EulerRot::XYZEx, -0.2, 0.3, 0.4).slerp(rotation, 0.5);
     let point = glam::Vec3::new(0.1, 2., -1.);
-    assert!((expected * point).abs_diff_eq(output.0.rotate(point.to_array()).into(), 1e-5));
-    assert_eq!(ecs.get::<LocalTransform>(e), Some(&base));
+    assert!((expected * point).abs_diff_eq(output.rotate(point.to_array()).into(), 1e-5));
+    assert_eq!(ecs.get::<Pose>(e), Some(&base));
 }
 
 #[test]

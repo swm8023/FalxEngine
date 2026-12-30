@@ -7,7 +7,7 @@ use super::{VolumeSamplePoint, VolumeSortKey};
 use crate::{
     ecs::Entity,
     fileloader::world_format::SpatialAxes,
-    foundation::{Error, Result, math::Mat4},
+    foundation::{Error, Result, math::Affine3},
     scene::{Volume, VolumeProfileBinding, World, WorldTransform, WorldVolumeShape},
     volume::WeightedSource,
 };
@@ -33,7 +33,7 @@ struct Source {
 }
 
 impl Source {
-    fn read(world: &World, entity: Entity, poses: &HashMap<Entity, Mat4>) -> Result<Self> {
+    fn read(world: &World, entity: Entity, poses: &HashMap<Entity, Affine3>) -> Result<Self> {
         let (key, volume, shape) = world
             .volume_source(entity)
             .ok_or_else(|| Error("missing stable Volume key".into()))?;
@@ -44,9 +44,9 @@ impl Source {
                 .or_else(|| world.ecs.get::<WorldTransform>(entity).map(|t| t.model))
                 .ok_or_else(|| Error("missing local Volume pose".into()))?
         } else {
-            Mat4::IDENTITY
+            Affine3::IDENTITY
         };
-        let shape = shape.world(model)?;
+        let shape = shape.world(model.into())?;
         shape.bounds(volume.blend_distance)?;
         Ok(Self {
             entity,
@@ -76,7 +76,7 @@ impl Index {
     pub fn refresh(
         &mut self,
         world: &mut World,
-        poses: &HashMap<Entity, Mat4>,
+        poses: &HashMap<Entity, Affine3>,
         errors: &mut Vec<String>,
     ) -> (u32, u32) {
         let mut entries = Vec::new();

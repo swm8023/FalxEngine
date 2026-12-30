@@ -2,48 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { cli, command, editor, waitFor } from "./host.mjs";
-import { ids, mainFile, near, profiles } from "./project.mjs";
-
-// Some private snapshots predate MeshRendererSpec.lightmap/reflection_plane.
-// Preserve the payloads verbatim in the disposable fixture. Refuse unknown
-// versions or ambiguous records instead of dropping the baked lighting.
-async function legacyRenderer(t, project) {
-  const path = mainFile(project);
-  const text = await readFile(path, "utf8");
-  if (!/^"falx\.(lightmap|planar_reflection)"/m.test(text)) return;
-  let maps = 0, planes = 0;
-  const normalized = text.split("[[entities]]").map(entity => {
-    const fields = [];
-    const rest = entity.replace(/^"falx\.lightmap" = \{ version = 1, (.+) \}\r?\n/gm, (_, payload) => {
-      fields.push("lightmap = { " + payload + " }");
-      maps++;
-      return "";
-    }).replace(/^"falx\.planar_reflection" = \{ version = 1, plane = (\[.+\]) \}\r?\n/gm, (_, plane) => {
-      fields.push("reflection_plane = " + plane);
-      planes++;
-      return "";
-    });
-    if (!fields.length) return rest;
-    assert.match(rest, /^"falx\.mesh_renderer" = \{ /m);
-    assert.doesNotMatch(rest, / (lightmap|reflection_plane) = /);
-    return rest.replace('"falx.mesh_renderer" = { ', '"falx.mesh_renderer" = { ' + fields.join(", ") + ", ");
-  }).join("[[entities]]");
-  assert.doesNotMatch(normalized, /^"falx\.(lightmap|planar_reflection)"/m);
-  await writeFile(path, normalized);
-  t.diagnostic("legacy fixture adapted to MeshRendererSpec · lightmaps=" + maps + " reflection planes=" + planes);
-}
-
-async function legacyTransforms(t, project) {
-  for (const script of ["director.rs", "practical.rs"]) {
-    const path = join(project, "gameplay", script);
-    const src = await readFile(path, "utf8");
-    if (!src.includes(", Pose},")) continue;
-    const adapted = src.replace(", Pose},", ", LocalTransform},").replaceAll("::<Pose>", "::<LocalTransform>")
-      .replace(/\btr\.(rotation|translation)\b/g, "tr.0.$1");
-    await writeFile(path, adapted);
-    t.diagnostic(script + " · legacy Pose access adapted to LocalTransform.0 on copy");
-  }
-}
+import { ids, near, profiles } from "./project.mjs";
 
 async function frame(page, pose) {
   await page.evaluate(async pose => {
@@ -114,8 +73,6 @@ async function director(page, t, homeEye) {
 }
 
 export async function legacy(t, paths, name) {
-  await legacyRenderer(t, paths.project);
-  if (name === "after-the-rain") await legacyTransforms(t, paths.project);
   const poses = {
     "small-scene": { studio: {eye: [4.2,3.3,6.4], look_at: [0,1.1,0], fov_y: .72, near: .1, far: 150} },
     "after-the-rain": { home: {eye: [-.88,1.28,4.62], look_at: [2.34,.7,-10.4], fov_y: .818, near: .035, far: 240} },

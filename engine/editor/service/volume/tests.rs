@@ -90,9 +90,32 @@ pub struct Forest {}
         VolumeRegistry::builtins().definitions.len() + 2
     );
     assert!(!catalog["targets"]["falx.light"].is_null());
+    // A baseline edit must precede the Profile creation on undo, and must
+    // restore the authored bytes while keeping comparison mode local.
+    let original = ed.project.files["settings/render.toml"].clone();
+    let baseline = ed.project.settings.post_process;
+    let mut post = baseline;
+    post.taa = true;
+    post.history_weight = 0.38;
+    ed.post_process_bypass = true;
+    tx.set_post_process(&mut app, &mut ed, post).unwrap();
+    tx.set_post_process(&mut app, &mut ed, post).unwrap();
+    assert_eq!(tx.undo_len(), 2);
+    assert_eq!(app.worlds[&id].post_process, post);
+    assert!(app.worlds[&id].bypass_post_process);
+    post.low_percent = post.high_percent;
+    assert!(tx.set_post_process(&mut app, &mut ed, post).is_err());
+    assert_eq!(tx.undo_len(), 2);
+    tx.history(&mut app, Some(&mut ed), false).unwrap();
+    assert_eq!(ed.project.files["settings/render.toml"], original);
+    assert_eq!(app.worlds[&id].post_process, baseline);
+    assert!(ed.dirty());
     tx.history(&mut app, Some(&mut ed), false).unwrap();
     assert!(!ed.dirty());
     tx.history(&mut app, Some(&mut ed), true).unwrap();
+    tx.history(&mut app, Some(&mut ed), true).unwrap();
+    assert_eq!(ed.project.settings.post_process.history_weight, 0.38);
+    tx.history(&mut app, Some(&mut ed), false).unwrap();
     definition["create"] = json!(false);
     source["create"] = json!(false);
     let fields = &mut definition["source"]["definition"]["fields"];
@@ -148,10 +171,10 @@ fn row(id: u32, x: f32) -> Record {
         order: id,
     });
     row.put(Name(format!("row{id}")));
-    row.put(LocalTransform(Transform {
+    row.put(Pose {
         translation: [x, 0., 0.],
         ..Default::default()
-    }));
+    });
     row
 }
 
@@ -279,6 +302,8 @@ fn volume_unsubscribed_world_listener_keeps_mask_sources_and_entity_override() {
     app.simulate(0.).unwrap();
     let w = app.worlds.get_mut(&main).unwrap();
     w.ecs.entity_mut(entity).remove::<SourceActivity>();
+    // Publish the streaming gate before the next Volume update creates a point.
+    falx_runtime::scene::streaming::StreamingActivitySystem(&mut w.ecs);
     assert!(w.volumes().point(target).is_none());
     assert!(w.volumes().snapshot(target, slot.group()).is_none());
     let scoped = light_trace(&mut app, 3);
@@ -450,16 +475,16 @@ fn volume_directional_and_point_lights_agree_across_debug_and_binding() {
 #[test]
 fn volume_pose_declaration_keeps_the_pre_rotation_sample() {
     let mut sphere = region(1, 1, VolumeShapeKind::Sphere);
-    sphere.put(LocalTransform(Transform {
+    sphere.put(Pose {
         translation: [5., 0., 0.],
         ..Default::default()
-    }));
+    });
     let mut parent = lamp(2, LightKind::Directional);
     parent.put(VolumeBinding {
         declarations: vec![BindingDeclaration {
             group: "Light".into(),
             sampling: Some(anchor(3)),
-            accepted: vec![TargetKey::new(LocalTransform::KEY, "rotation")],
+            accepted: vec![TargetKey::new(Pose::KEY, "rotation")],
             ..Default::default()
         }],
     });
@@ -576,7 +601,7 @@ fn volume_published_weather_branches_limits_and_read_only_debugger() {
         order: 1,
     });
     root.put(Name("rain".into()));
-    root.put(LocalTransform(Transform::default()));
+    root.put(Pose::default());
     root.put(Volume::default());
     root.put(VolumeShape {
         kind: VolumeShapeKind::Global,

@@ -9,7 +9,7 @@ import type {
 import { EntitySlot, SampleStatus, Sampling } from "./VolumeSampling";
 
 const componentNames: Record<string, string> = {
-  "falx.light": "Light", "falx.transform": "LocalTransform", "falx.environment": "Environment",
+  "falx.light": "Light", "falx.transform": "Pose", "falx.environment": "Environment",
 };
 const componentName = (key: string) => componentNames[key] ?? key;
 const operations = { override: "Override", multiply: "Multiply", add: "Add", lerp: "Lerp" };

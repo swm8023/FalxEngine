@@ -2,7 +2,7 @@ use super::NativeProfile;
 use crate::{
     fileloader::{cooked::LightData, ecs_asset::FalxComponent},
     foundation::{Result, ensure},
-    scene::{Environment, Light, LocalTransform},
+    scene::{Environment, Light, Pose},
     volume::{Definition, LinearColor, Operation, TargetHint, TypeKey},
 };
 use glam::Quat;
@@ -65,7 +65,7 @@ pub fn definitions() -> Vec<Definition> {
         let (component, target, op) = match field.key.as_str() {
             "intensity_scale" => (Light::KEY, "intensity", Operation::Multiply),
             "intensity" | "color" => (Light::KEY, field.key.as_str(), Operation::Override),
-            "rotation" => (LocalTransform::KEY, "rotation", Operation::Override),
+            "rotation" => (Pose::KEY, "rotation", Operation::Override),
             _ => (Environment::KEY, field.key.as_str(), Operation::Override),
         };
         field.targets.push(TargetHint {
@@ -84,8 +84,8 @@ pub fn groups() -> [(&'static str, &'static TypeKey, u32); 1] {
     [("Light", &KEY, LightProfile::VERSION)]
 }
 
-pub(crate) fn validate_transform(transform: &LocalTransform) -> Result<()> {
-    ensure(transform.0.valid(), "invalid local transform")
+pub(crate) fn validate_transform(transform: &Pose) -> Result<()> {
+    ensure(transform.valid(), "invalid local transform")
 }
 
 pub(crate) fn validate_light(light: &Light) -> Result<()> {

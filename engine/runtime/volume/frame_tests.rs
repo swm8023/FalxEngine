@@ -4,8 +4,8 @@ use crate::{
     application::Application,
     environment::{EnvironmentSettings, WorldClock},
     fileloader::{cooked::SceneAsset, ecs_asset::Record},
-    foundation::{Transform, ViewId, WorldId},
-    scene::{LocalTransform, Name, components::Hierarchy},
+    foundation::{ViewId, WorldId},
+    scene::{Name, Pose, components::Hierarchy},
 };
 
 fn row(id: u32) -> Record {
@@ -15,7 +15,7 @@ fn row(id: u32) -> Record {
         parent: None,
         order: id,
     });
-    r.put(LocalTransform(Transform::default()));
+    r.put(Pose::default());
     r
 }
 
@@ -344,11 +344,7 @@ fn volume_forest_and_cave_follow_anchor_and_keep_camera_and_queries_independent(
         (0., 0.002),
     ] {
         let w = app.worlds.get_mut(&MAIN).unwrap();
-        w.ecs
-            .get_mut::<LocalTransform>(player)
-            .unwrap()
-            .0
-            .translation[0] = x;
+        w.ecs.get_mut::<Pose>(player).unwrap().translation[0] = x;
         app.simulate(0.25).unwrap();
         let w = &app.worlds[&MAIN];
         let v = w.volumes();
@@ -598,7 +594,7 @@ fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers()
         declarations: vec![BindingDeclaration {
             group: "Light".into(),
             sampling: Some(anchor(3)),
-            accepted: vec![TargetKey::new(LocalTransform::KEY, "rotation")],
+            accepted: vec![TargetKey::new(Pose::KEY, "rotation")],
             ..Default::default()
         }],
     });
@@ -607,15 +603,15 @@ fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers()
         parent: Some(2),
         order: 0,
     });
-    moving.put(LocalTransform(Transform {
+    moving.put(Pose {
         translation: [5., 0., 0.],
         ..Default::default()
-    }));
+    });
     let mut region = source(1, 1., Some(1), None);
-    region.put(LocalTransform(Transform {
+    region.put(Pose {
         translation: [5., 0., 0.],
         ..Default::default()
-    }));
+    });
     let mut app = scene(vec![region, sun, moving]);
     let rotation = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
     profile(
@@ -637,7 +633,7 @@ fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers()
     let target = view(w, 1, camera);
     let sun = w.source_id_to_entity[&2];
     let child = w.source_id_to_entity[&3];
-    let base = *w.ecs.get::<LocalTransform>(sun).unwrap();
+    let base = *w.ecs.get::<Pose>(sun).unwrap();
     let mut previous = None;
     for _ in 0..3 {
         app.simulate(0.).unwrap();
@@ -645,12 +641,11 @@ fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers()
         let wt = w.ecs.get::<WorldTransform>(child).unwrap();
         assert!(
             wt.model
-                .w_axis
-                .truncate()
+                .translation
                 .abs_diff_eq(Vec3::new(0., -5., 0.), 0.00001),
             "{wt:?}"
         );
-        assert_eq!(*w.ecs.get::<LocalTransform>(sun).unwrap(), base);
+        assert_eq!(*w.ecs.get::<Pose>(sun).unwrap(), base);
         let tick = w
             .ecs
             .entity(child)
@@ -668,9 +663,14 @@ fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers()
     w.ecs.entity_mut(sun).remove::<VolumeBinding>();
     app.simulate(0.).unwrap();
     let w = &app.worlds[&MAIN];
-    assert!(w.ecs.get::<Resolved<LocalTransform>>(sun).is_none());
+    assert!(w.ecs.get::<Resolved<Pose>>(sun).is_none());
     assert_eq!(
-        w.ecs.get::<WorldTransform>(child).unwrap().model.w_axis.x,
+        w.ecs
+            .get::<WorldTransform>(child)
+            .unwrap()
+            .model
+            .translation
+            .x,
         5.
     );
     close(
@@ -687,10 +687,10 @@ fn volume_local_central_declaration_tracks_target_once_and_restores_components()
     region.put(central.clone());
     let mut light = row(2);
     light.put(lamp(100.));
-    light.put(LocalTransform(Transform {
+    light.put(Pose {
         translation: [2., 0., 0.],
         ..Default::default()
-    }));
+    });
     let mut app = scene(vec![region, light]);
     profile(&mut app, 1, 1, vec![scale(0.6)]);
     app.simulate(0.).unwrap();
@@ -712,7 +712,7 @@ fn volume_local_central_declaration_tracks_target_once_and_restores_components()
     app.simulate(0.).unwrap();
     let w = app.worlds.get_mut(&MAIN).unwrap();
     close(resolved(w, e).unwrap(), 160.);
-    w.ecs.get_mut::<LocalTransform>(e).unwrap().0.translation[0] = 4.;
+    w.ecs.get_mut::<Pose>(e).unwrap().translation[0] = 4.;
     app.simulate(0.).unwrap();
     let w = app.worlds.get_mut(&MAIN).unwrap();
     assert!(resolved(w, e).is_none());
@@ -996,7 +996,7 @@ fn volume_parallel_and_serial_replay_have_identical_weights_values_and_commits()
                 w.ecs
                     .spawn((
                         lamp((i + 1) as f32),
-                        LocalTransform(Default::default()),
+                        Pose::default(),
                         scale_binding(SoftEntityRef::SelfEntity),
                     ))
                     .id()
@@ -1007,7 +1007,7 @@ fn volume_parallel_and_serial_replay_have_identical_weights_values_and_commits()
         for x in [9., 6., 4., 2., 0., 6., 9.] {
             let w = app.worlds.get_mut(&MAIN).unwrap();
             for &e in &lamps {
-                w.ecs.get_mut::<LocalTransform>(e).unwrap().0.translation[0] = x;
+                w.ecs.get_mut::<Pose>(e).unwrap().translation[0] = x;
             }
             app.simulate(0.02).unwrap();
             let w = &app.worlds[&MAIN];

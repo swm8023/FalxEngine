@@ -190,7 +190,7 @@ fn inspect_bindings(w: &World, e: Entity) -> Result<(Vec<Value>, Vec<Value>)> {
     for t in targets {
         bindings::<Light>(w, t, &mut bound)?;
         bindings::<Environment>(w, t, &mut bound)?;
-        bindings::<LocalTransform>(w, t, &mut bound)?;
+        bindings::<Pose>(w, t, &mut bound)?;
     }
     Ok((declarations, bound))
 }
@@ -211,6 +211,7 @@ fn geometry(w: &World, path: &[u32]) -> Result<Value> {
                 .get::<WorldTransform>(e)
                 .ok_or_else(|| Error("missing Volume world pose".into()))?
                 .model
+                .into()
         };
         let shape = shape.world(model)?;
         result["bounds"] = json!(shape.bounds(v.blend_distance)?);

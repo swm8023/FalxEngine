@@ -15,6 +15,7 @@ pub mod render_params;
 #[derive(Component, FalxComponent, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[falx(
     key = "falx.environment_settings",
+    column_with = crate::scene::components::columns::owned::<Self>(),
     label = "初始时间与天气",
     category = "环境"
 )]

@@ -1,4 +1,5 @@
 //! Persistent volume declarations and shared world-space shape math.
+use super::columns::OwnedRow;
 use crate::{
     binding::VolumeBinding,
     ecs::Component,
@@ -26,7 +27,7 @@ pub enum VolumeFalloff {
 
 /// An influence's blend distance is in world metres, independent of its transform.
 #[derive(Component, FalxComponent, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[falx(key = "falx.volume", addable, label = "Volume", category = "环境")]
+#[falx(key = "falx.volume", column(check = Volume::valid), addable, label = "Volume", category = "环境")]
 #[serde(default)]
 pub struct Volume {
     #[falx(label = "启用")]
@@ -69,6 +70,7 @@ pub enum VolumeShapeKind {
 #[derive(Component, FalxComponent, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[falx(
     key = "falx.volume_shape",
+    column(check = VolumeShape::valid_column),
     addable,
     label = "Volume 形状",
     category = "环境"
@@ -98,6 +100,7 @@ impl Default for VolumeShape {
 )]
 #[falx(
     key = "falx.volume_profile_binding",
+    column_with = crate::scene::components::columns::owned::<Self>(),
     addable,
     label = "Volume Profile",
     category = "环境"
@@ -173,6 +176,7 @@ pub enum VolumeSampleMode {
 #[derive(Component, FalxComponent, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[falx(
     key = "falx.volume_listener",
+    column_with = crate::scene::components::columns::owned::<Self>(),
     addable,
     label = "Volume Listener",
     category = "环境"
@@ -194,6 +198,49 @@ impl Default for VolumeListener {
             anchor: None,
             layer_mask: u32::MAX,
         }
+    }
+}
+
+impl Volume {
+    fn valid(&self) -> bool {
+        self.weight.is_finite() && self.blend_distance.is_finite() && self.blend_distance >= 0.
+    }
+}
+
+impl VolumeShape {
+    fn valid_column(&self) -> bool {
+        self.validate().is_ok()
+    }
+}
+
+impl OwnedRow for VolumeProfileBinding {
+    fn check(&self) -> Result<()> {
+        ensure(
+            self.default_profile.is_none_or(|uid| !uid.is_nil())
+                && self
+                    .weather
+                    .iter()
+                    .all(|(key, uid)| !key.trim().is_empty() && !uid.is_nil()),
+            "expected nonempty weather keys and non-nil profile UIDs",
+        )
+    }
+}
+
+impl OwnedRow for VolumeListener {
+    fn check(&self) -> Result<()> {
+        self.anchor.as_ref().map_or(Ok(()), SoftEntityRef::validate)
+    }
+}
+
+impl OwnedRow for VolumeBinding {
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
+impl OwnedRow for EnvironmentSettings {
+    fn check(&self) -> Result<()> {
+        self.build().map(drop)
     }
 }
 
@@ -241,7 +288,7 @@ impl Record {
             check(
                 Volume::KEY,
                 ensure(
-                    v.weight.is_finite() && v.blend_distance.is_finite() && v.blend_distance >= 0.,
+                    v.valid(),
                     "expected finite weight and nonnegative blend_distance",
                 ),
             )?;
@@ -250,32 +297,16 @@ impl Record {
             check(VolumeShape::KEY, shape.validate())?;
         }
         if let Some(binding) = self.read::<VolumeProfileBinding>()? {
-            check(
-                VolumeProfileBinding::KEY,
-                ensure(
-                    binding.default_profile.is_none_or(|uid| !uid.is_nil())
-                        && binding
-                            .weather
-                            .iter()
-                            .all(|(key, uid)| !key.trim().is_empty() && !uid.is_nil()),
-                    "expected nonempty weather keys and non-nil profile UIDs",
-                ),
-            )?;
+            check(VolumeProfileBinding::KEY, binding.check())?;
         }
         if let Some(listener) = self.read::<VolumeListener>()? {
-            check(
-                VolumeListener::KEY,
-                listener
-                    .anchor
-                    .as_ref()
-                    .map_or(Ok(()), SoftEntityRef::validate),
-            )?;
+            check(VolumeListener::KEY, listener.check())?;
         }
         if let Some(binding) = self.read::<VolumeBinding>()? {
             check(VolumeBinding::KEY, binding.validate())?;
         }
         if let Some(settings) = self.read::<EnvironmentSettings>()? {
-            check(EnvironmentSettings::KEY, settings.build().map(|_| ()))?;
+            check(EnvironmentSettings::KEY, settings.check())?;
         }
         Ok(())
     }

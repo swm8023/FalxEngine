@@ -248,10 +248,19 @@ pub fn editor_set_lighting_path() -> i32 {
 /// update the live scene in place and leave asset preview worlds alone.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_post_process(commit: bool) -> i32 {
+    let value: PostProcessSettings = match serde_json::from_slice(&runtime::input()) {
+        Ok(value) => value,
+        Err(err) => {
+            return runtime::result(Err(Error(format!("invalid post_process JSON: {err}"))));
+        }
+    };
+    if commit && maps_active() {
+        return map_edit(|tx, app| {
+            EDITOR.with(|e| tx.set_post_process(app, &mut e.borrow_mut(), value))
+        });
+    }
     runtime::result(EDITOR.with(|e| {
         let mut editor = e.borrow_mut();
-        let value: PostProcessSettings = serde_json::from_slice(&runtime::input())
-            .map_err(|err| Error(format!("invalid post_process JSON: {err}")))?;
         if commit {
             editor.set_post_process(value)?;
         } else {
@@ -1189,7 +1198,6 @@ pub(crate) fn read_local_demand(uid: AssetUid, kind: ResourceKind) -> Result<boo
         run.play.as_mut().unwrap_or(&mut run.edit).demand(uid, kind)
     })
 }
-
 
 /// Start the edited map in the isolated Play world. Other maps stay addressable
 /// by name and UID without streaming their dependencies until load_scene.

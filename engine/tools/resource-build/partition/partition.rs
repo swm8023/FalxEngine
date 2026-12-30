@@ -97,7 +97,11 @@ pub(crate) fn check_save_cells(doc: &Document, registry: &AssetRegistry) -> Resu
             );
         }
     }
-    partition_normalized(doc, registry, &inputs, false)?;
+    let (part, _) = partition_normalized(doc, registry, &inputs, false)?;
+    // Save has no ColumnFile::build pass. Check the same file-local invariant here.
+    for cell in std::iter::once(&part.persistent_cell).chain(part.cells.values()) {
+        Document::check_entity_refs(&cell.name, &cell.entities)?;
+    }
     Ok(())
 }
 
@@ -149,9 +153,6 @@ fn partition_normalized(
             extensions.is_empty(),
             "lost module components during partition",
         )?;
-    }
-    for cell in std::iter::once(&bucketed.persistent_cell).chain(bucketed.cells.values()) {
-        Document::check_entity_refs(&cell.name, &cell.entities)?;
     }
     let group_descs = groups::build_and_validate_groups(
         &bucketed.persistent_cell.entities,

@@ -11,14 +11,14 @@ use crate::{
         uid::AssetUid,
     },
     scene::{
-        Camera, CellMembership, EntityHandle, Environment, Light, LocalTransform, SoftEntityRef,
-        Volume, VolumeListener, VolumeSampleMode, VolumeSamplePoint, World,
+        Camera, CellMembership, EntityHandle, Environment, Light, Pose, SoftEntityRef, Volume,
+        VolumeListener, VolumeSampleMode, VolumeSamplePoint, World,
         components::registry,
         streaming::{demand, volume::Index},
     },
     volume::{CompiledTable, VolumeStats},
 };
-use glam::Mat4;
+use glam::Affine3;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Default, Resource)]
@@ -100,7 +100,7 @@ pub(crate) struct Graph {
     generation: u64,
     light: ProgramCache<Light>,
     environment: ProgramCache<Environment>,
-    pose: ProgramCache<LocalTransform>,
+    pose: ProgramCache<Pose>,
 }
 
 impl World {
@@ -134,8 +134,8 @@ impl Graph {
                     super::Resolved<Light>,
                     super::Bound<Environment>,
                     super::Resolved<Environment>,
-                    super::Bound<LocalTransform>,
-                    super::Resolved<LocalTransform>,
+                    super::Bound<Pose>,
+                    super::Resolved<Pose>,
                 )>();
             }
         }
@@ -238,7 +238,7 @@ impl Graph {
                     continue;
                 }
                 components |= match key.component.as_str() {
-                    LocalTransform::KEY => POSE,
+                    Pose::KEY => POSE,
                     Light::KEY => LIGHT,
                     Environment::KEY => ENV,
                     _ => 0,
@@ -353,7 +353,7 @@ impl Graph {
         world: &mut World,
         table: &CompiledTable,
         index: &Index,
-        before: Option<&HashMap<Entity, Mat4>>,
+        before: Option<&HashMap<Entity, Affine3>>,
         stats: &mut VolumeStats,
         errors: &mut Vec<String>,
     ) {
@@ -365,7 +365,7 @@ impl Graph {
             }
             let handle = world.entity_handle(target).unwrap();
             let light = world.ecs.get::<Light>(target);
-            let available = (u8::from(world.ecs.get::<LocalTransform>(target).is_some()) * POSE)
+            let available = (u8::from(world.ecs.get::<Pose>(target).is_some()) * POSE)
                 | (u8::from(light.is_some()) * LIGHT)
                 | (u8::from(world.ecs.get::<Environment>(target).is_some()) * ENV);
             if t.available != available {
@@ -414,7 +414,7 @@ impl Graph {
                     && let Some(model) = poses.get(&h.entity)
                     && world.ecs.get::<Camera>(h.entity).is_none()
                 {
-                    point.position = Some(model.w_axis.truncate());
+                    point.position = Some(model.translation);
                 }
                 if world.ecs.get::<Volume>(owner.entity).is_some()
                     && !index.includes(owner.entity, point, stats)

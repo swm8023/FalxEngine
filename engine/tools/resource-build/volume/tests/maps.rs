@@ -147,55 +147,48 @@ fn repeated_placement_soft_targets_survive_save_reopen_and_cook_without_a_pin() 
         _ => panic!(),
     };
     let cell = |id| match &assets[&id] {
-        CookedAsset::MapCell(decoded, _) => &decoded.cell,
+        CookedAsset::MapCell(object) => object,
         _ => panic!(),
     };
     let main = &map(5).manifest;
     let child = &map(6).manifest;
     let base = cell(main.persistent_cell);
     let global = cell(child.persistent_cell);
-    assert_eq!(base.startup_dependencies(), [uid(2)]);
-    assert!(global.startup_dependencies().is_empty());
+    assert_eq!(base.resources(), [uid(2)]);
+    assert!(global.resources().is_empty());
+    let schema = falx_runtime::fileloader::world_format::columns::scene_registry().unwrap();
+    let store = falx_runtime::scene::AssetStore::default();
+    let stage = |n, id| {
+        let object = cell(id);
+        let scene = map(n).prepare_cell_v8(id, object.raw(), &schema).unwrap();
+        let mut ecs = falx_runtime::ecs::EcsWorld::new();
+        let place =
+            falx_runtime::scene::components::columns::ScenePlacement::new(object.cell_id(), &store);
+        let mounted = scene.stage(&mut ecs, place).unwrap();
+        let entity = mounted.columns.entities()[0];
+        (ecs, entity)
+    };
+    let (root, r) = stage(5, main.persistent_cell);
+    let (block, g) = stage(6, child.persistent_cell);
+    assert_eq!(root.get::<EnvironmentSettings>(r).unwrap().hour, 23.);
+    assert_eq!(block.get::<EnvironmentSettings>(g).unwrap().hour, 5.);
     assert_eq!(
-        base.entities[0]
-            .require::<EnvironmentSettings>()
-            .unwrap()
-            .hour,
-        23.
-    );
-    assert_eq!(
-        global.entities[0]
-            .require::<EnvironmentSettings>()
-            .unwrap()
-            .hour,
-        5.
-    );
-    assert_eq!(
-        base.entities[0]
-            .require::<VolumeBinding>()
-            .unwrap()
-            .declarations[0]
-            .target,
+        root.get::<VolumeBinding>(r).unwrap().declarations[0].target,
         path(10, 2)
     );
     assert_eq!(main.cells.len(), 2);
     for desc in &main.cells {
-        assert_eq!(
-            cell(desc.cell_uid).entities[0]
-                .require::<LevelRefSpec>()
-                .unwrap()
-                .scene,
-            uid(6)
-        );
+        let (ecs, e) = stage(5, desc.cell_uid);
+        assert_eq!(ecs.get::<LevelRefSpec>(e).unwrap().scene, uid(6));
     }
     assert_eq!(child.cells.len(), 3);
     assert!(
         child
             .cells
             .iter()
-            .any(|d| cell(d.cell_uid).dependencies() == [uid(3)])
+            .any(|d| cell(d.cell_uid).resources() == [uid(3)])
     );
-    assert!(!global.dependencies().contains(&uid(5)));
+    assert!(!global.resources().contains(&uid(5)));
     assert!(assets.contains_key(&uid(3)));
     let mut broken = SceneToml::parse(CHILD, &files[CHILD]).unwrap();
     broken.entities[0].put(Behaviors {

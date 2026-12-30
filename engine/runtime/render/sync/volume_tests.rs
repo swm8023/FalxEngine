@@ -12,13 +12,13 @@ use crate::{
         uid::AssetUid,
         volume::{VolumeAsset, VolumeSource},
     },
-    foundation::{Transform, ViewId},
+    foundation::ViewId,
     render::{
         ExposureMode, PostProcessSettings,
         features::{collect_lights, pack_user_globals},
     },
     scene::{
-        Camera, LocalTransform, Name, SoftEntityRef, Volume, VolumeListener, VolumeProfileBinding,
+        Camera, Name, Pose, SoftEntityRef, Volume, VolumeListener, VolumeProfileBinding,
         VolumeSampleMode, VolumeShape, VolumeShapeKind, components::Hierarchy,
     },
     volume::{
@@ -27,6 +27,7 @@ use crate::{
     },
 };
 use glam::Quat;
+use std::collections::HashSet;
 
 const MAIN: WorldId = WorldId(1);
 
@@ -37,7 +38,7 @@ fn row(id: u32) -> Record {
         parent: None,
         order: id,
     });
-    row.put(LocalTransform(Transform::default()));
+    row.put(Pose::default());
     row
 }
 
@@ -333,12 +334,12 @@ fn volume_world_deltas_feed_both_views_and_resume_from_current_values() {
     let sun = w
         .ecs
         .spawn((
-            LocalTransform(Transform::default()),
+            Pose::default(),
             Light(LightData::default()),
             Environment::default(),
             binding(
                 vec![
-                    TargetKey::new(LocalTransform::KEY, "rotation"),
+                    TargetKey::new(Pose::KEY, "rotation"),
                     TargetKey::new(Light::KEY, "color"),
                     TargetKey::new(Environment::KEY, "ambient_intensity"),
                     TargetKey::new(Environment::KEY, "skybox_intensity"),
@@ -347,10 +348,10 @@ fn volume_world_deltas_feed_both_views_and_resume_from_current_values() {
             ),
         ))
         .id();
-    w.ecs.entity_mut(a).insert(LocalTransform(Transform {
+    w.ecs.entity_mut(a).insert(Pose {
         translation: [0., 0., 1.],
         ..Default::default()
-    }));
+    });
     w.set_parent(a, sun).unwrap();
     let first = app.frame(0.).unwrap();
     let initial_shadow = collect_lights(&first.pbr_passes[0], 0.).shadow_vp;

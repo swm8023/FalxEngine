@@ -992,12 +992,14 @@ fn volume_cross_cell_anchor_tracks_detached_rows_and_layer_gates() {
     world.ecs.entity_mut(target).insert(DataLayerMembership {
         layer_ids: vec![17],
     });
+    crate::scene::streaming::StreamingActivitySystem(&mut world.ecs);
     assert_eq!(world.resolve_soft_entity(owner, &addr), None);
     world
         .streaming_state_mut()
         .unwrap()
         .active_data_layers
         .insert(17);
+    crate::scene::streaming::StreamingActivitySystem(&mut world.ecs);
     assert_eq!(world.resolve_soft_entity(owner, &addr), Some(handle));
     let edit = ResidenceEdit {
         world: world.id,

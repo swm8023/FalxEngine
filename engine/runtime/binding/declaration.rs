@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, fmt::Debug};
 #[derive(Component, FalxComponent, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[falx(
     key = "falx.volume_binding",
+    column_with = crate::scene::components::columns::owned::<Self>(),
     addable,
     label = "Volume Binding",
     category = "环境"

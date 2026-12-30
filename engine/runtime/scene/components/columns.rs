@@ -134,7 +134,7 @@ fn utf8(row: &[u8]) -> Result<&str> {
     std::str::from_utf8(row).map_err(|_| Error("invalid UTF-8".into()))
 }
 
-pub(super) trait OwnedRow: ComponentFields<Component = Self> + FalxComponent {
+pub(crate) trait OwnedRow: ComponentFields<Component = Self> + FalxComponent {
     fn check(&self) -> Result<()> {
         Ok(())
     }
@@ -150,7 +150,7 @@ impl OwnedRow for CellBox {
 
 /// Offset-delimited typed data for the nested UI definitions and lists.
 /// Deserialize straight to the final component, without a reflection map.
-pub(super) const fn owned<T: OwnedRow>() -> ColumnAdapter {
+pub(crate) const fn owned<T: OwnedRow>() -> ColumnAdapter {
     ColumnAdapter {
         schema: ColumnSchema::new(Encoding::Variable(|row, _| read_json::<T>(row)?.check())),
         encode: |rows| variable(rows, |r| json_bytes(&r.require::<T>()?)),
@@ -179,6 +179,8 @@ macro_rules! byte_enum {
         }
     };
 }
+byte_enum!(VolumeFalloff, 0 => Smoothstep, 1 => Linear, 2 => Quadratic);
+byte_enum!(VolumeShapeKind, 0 => Global, 1 => Box, 2 => Sphere);
 byte_enum!(LightKind, 0 => Directional, 1 => Point, 2 => Spot, 3 => Rect);
 byte_enum!(UiHitTestMode, 0 => Auto, 1 => Block, 2 => PassThrough, 3 => Ignore);
 byte_enum!(AssetLoadMode, 0 => Auto, 1 => AlwaysResident, 2 => OnDemand);

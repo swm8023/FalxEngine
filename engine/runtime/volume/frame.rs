@@ -19,8 +19,8 @@ use crate::{
     render::PostProcessSettings,
     residency::AssetLifecycleManager,
     scene::{
-        AssetStore, EntityHandle, Environment, GlobalRenderParams, Light, LocalTransform,
-        VolumeListener, VolumeSamplePoint, World, hierarchy, streaming::volume::Index,
+        AssetStore, EntityHandle, Environment, GlobalRenderParams, Light, Pose, VolumeListener,
+        VolumeSamplePoint, World, hierarchy, streaming::volume::Index,
     },
 };
 use glam::Vec3;
@@ -209,7 +209,7 @@ impl World {
     ) -> Result<Vec<BindingTrace>> {
         let state = self.volumes();
         let mut inputs = state.inputs()?;
-        let pose = C::KEY == LocalTransform::KEY;
+        let pose = C::KEY == Pose::KEY;
         if pose {
             inputs.index = &state.pose_index;
         }
@@ -472,7 +472,7 @@ impl Volumes {
                 weather,
                 layers: &self.layers,
             };
-            run_batch::<LocalTransform>(
+            run_batch::<Pose>(
                 world,
                 &self.graph,
                 &inputs,
@@ -610,11 +610,7 @@ fn run_batch<C: BindingTarget>(
         &mut world.ecs,
         |request| {
             let point = graph
-                .point(
-                    request.target,
-                    request.sample,
-                    C::KEY == LocalTransform::KEY,
-                )
+                .point(request.target, request.sample, C::KEY == Pose::KEY)
                 .ok_or_else(|| Error("expired binding route".into()))?;
             let target = VolumeTarget::Entity(crate::scene::EntityHandle {
                 instance,

@@ -26,6 +26,94 @@ fn row(id: u32, x: f32) -> Record {
     r
 }
 
+fn build_volume_map(doc: &Document) -> BuiltMap {
+    let cook = ColumnCook::new().unwrap();
+    let purpose = Purpose::Release;
+    let source = column_source(doc, purpose, &cook.registry).unwrap();
+    build_normalized(
+        &source,
+        &AssetRegistry::default(),
+        CookPlatform::Web,
+        purpose,
+        &cook,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap()
+}
+
+fn mount_volume_root(built: &BuiltMap) -> falx_runtime::scene::World {
+    use falx_runtime::{
+        fileloader::mount::ColumnMap,
+        foundation::{TargetId, ViewId, WorldId},
+        scene::{AssetStore, World},
+    };
+    let entry = &built.entry;
+    let map = ColumnMap::decode(
+        world_manifest_uid_for_scene(entry.manifest.world_uid),
+        &entry.encode().unwrap(),
+    )
+    .unwrap();
+    let id = entry.manifest.persistent_cell;
+    let cell = map.prepare_cell(id, &built.cells[&id]).unwrap();
+    World::from_column_map(
+        WorldId(1),
+        cell,
+        &AssetStore::default(),
+        640,
+        480,
+        TargetId(1),
+        ViewId(1),
+    )
+    .unwrap()
+}
+
+#[test]
+fn volume_soft_addresses_cross_cells_but_hard_references_stay_file_local() {
+    use falx_runtime::scene::{SoftEntityRef, Volume, VolumeListener, VolumeSampleMode};
+    use serde_json::json;
+    for anchor in [
+        SoftEntityRef::Local { source_id: 42 },
+        SoftEntityRef::InstancePath {
+            root: uid(50),
+            path: vec![42],
+        },
+    ] {
+        let mut doc = Document::new("scene", uid(50), "listener".into());
+        let listener = VolumeListener {
+            mode: VolumeSampleMode::Anchor,
+            anchor: Some(anchor),
+            ..Default::default()
+        };
+        let mut record = row(1, 0.);
+        record.put(Volume::default());
+        record.put(listener.clone());
+        doc.world_partition = Some(WorldPartitionSettings {
+            enabled: true,
+            ..Default::default()
+        });
+        doc.entities = vec![record, row(42, 500.)];
+        doc.next_id = 43;
+        let built = build_volume_map(&doc);
+        assert!(built.dependencies.is_empty());
+        assert_eq!(built.entry.manifest.cells.len(), 1);
+        let world = mount_volume_root(&built);
+        assert!(!world.source_id_to_entity.contains_key(&42));
+        assert_eq!(
+            world
+                .ecs
+                .get::<VolumeListener>(world.source_id_to_entity[&1]),
+            Some(&listener)
+        );
+        doc.entities[0].components.insert(
+            "falx.behaviors".into(),
+            json!({"bindings":[{"key":1,"behavior":uid(100),"overrides":{"target":{"entity":42}}}]}),
+        );
+        let err = check_save_cells(&doc, &AssetRegistry::default()).unwrap_err();
+        assert!(err.0.contains("missing entity 42"), "{err}");
+    }
+}
+
 #[test]
 fn volume_partition_bounds_include_world_blend_before_preload() {
     use falx_runtime::scene::{Volume, VolumeShape, VolumeShapeKind};
@@ -67,15 +155,7 @@ fn volume_partition_bounds_include_world_blend_before_preload() {
     });
     doc.entities = vec![forest, bubble];
     doc.next_id = 3;
-    let built = build_map(
-        &doc,
-        &AssetRegistry::default(),
-        CookPlatform::Web,
-        Purpose::Release,
-        "regions",
-        &BTreeMap::new(),
-    )
-    .unwrap();
+    let built = build_volume_map(&doc);
     let index = built.entry.decode_hierarchy(&built.hierarchy).unwrap();
     let cells = &built.entry.manifest.cells;
     assert_eq!(cells.len(), 2);
@@ -133,15 +213,7 @@ fn volume_partition_preserves_box_axes_when_a_rotated_domain_is_removed() {
     });
     doc.entities = vec![domain, region];
     doc.next_id = 3;
-    let built = build_map(
-        &doc,
-        &AssetRegistry::default(),
-        CookPlatform::Web,
-        Purpose::Release,
-        "axes",
-        &BTreeMap::new(),
-    )
-    .unwrap();
+    let built = build_volume_map(&doc);
     let tree = built.entry.decode_hierarchy(&built.hierarchy).unwrap();
     let cell = &built.entry.manifest.cells[0];
     for (axis, expected) in [14., 18., 12.].into_iter().enumerate() {
@@ -195,28 +267,24 @@ fn volume_partition_globals_and_clock_stay_in_their_own_persistent_cell() {
     clock.put(initial.clone());
     doc.entities = vec![domain, global, clock, row(4, 60.)];
     doc.next_id = 5;
-    let built = build_map(
-        &doc,
-        &AssetRegistry::default(),
-        CookPlatform::Web,
-        Purpose::Release,
-        "child",
-        &BTreeMap::new(),
-    )
-    .unwrap();
-    let entry = MapEntry::decode(&built.entry.encode().unwrap()).unwrap();
-    let resident = entry.manifest.persistent_cell;
-    let loaded = entry
-        .decode_cell(resident, &built.cells[&resident])
-        .unwrap();
-    let records = &loaded.cell.entities;
-    assert_eq!(records.iter().map(|r| r.id).collect::<Vec<_>>(), [2, 3]);
-    assert_eq!(
-        records[1].require::<EnvironmentSettings>().unwrap(),
-        initial
+    let built = build_volume_map(&doc);
+    let world = mount_volume_root(&built);
+    assert_eq!(world.source_id_to_entity.len(), 2);
+    assert!(
+        world
+            .ecs
+            .get::<Volume>(world.source_id_to_entity[&2])
+            .is_some()
     );
-    assert_eq!(entry.manifest.cells.len(), 1);
+    assert_eq!(
+        world
+            .ecs
+            .get::<EnvironmentSettings>(world.source_id_to_entity[&3]),
+        Some(&initial)
+    );
+    assert_eq!(built.entry.manifest.cells.len(), 1);
 }
+
 #[test]
 fn cook_reuses_descriptors_across_instance_assignments() {
     use crate::cook::map::{project_geometry, resolve_inputs};

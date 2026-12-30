@@ -139,11 +139,7 @@ impl World {
         let point = if let Some(camera) = self.ecs.get::<Camera>(entity) {
             Vec3::from_array(camera.pose.eye)
         } else {
-            self.ecs
-                .get::<WorldTransform>(entity)?
-                .model
-                .w_axis
-                .truncate()
+            self.ecs.get::<WorldTransform>(entity)?.model.translation
         };
         point.is_finite().then_some(point)
     }
@@ -209,9 +205,9 @@ mod tests {
             ecs_asset::Record,
             uid::AssetUid,
         },
-        foundation::{TargetId, ViewId, WorldId, math::Mat4},
+        foundation::{TargetId, ViewId, WorldId, math::Affine3},
         scene::{
-            AssetStore, LocalTransform, Name,
+            AssetStore, Name, Pose,
             components::{CameraSpec, Hierarchy},
             streaming::SourceActivity,
         },
@@ -225,7 +221,7 @@ mod tests {
             parent: None,
             order: 0,
         });
-        row.put(LocalTransform(Default::default()));
+        row.put(Pose::default());
         row.put(CameraSpec::from(CameraData::default()));
         let mut world = World::from_scene_asset(
             WorldId(1),
@@ -265,8 +261,7 @@ mod tests {
         let player = world
             .ecs
             .spawn(WorldTransform {
-                model: Mat4::from_translation(Vec3::Y),
-                ..Default::default()
+                model: Affine3::from_translation(Vec3::Y),
             })
             .id();
         let player_handle = world.entity_handle(player).unwrap();
@@ -283,6 +278,7 @@ mod tests {
         assert_eq!(point.fallback, None);
 
         world.ecs.entity_mut(camera).insert(SourceActivity(false));
+        crate::scene::streaming::StreamingActivitySystem(&mut world.ecs);
         assert!(
             world
                 .volume_sample_point(camera_handle, &listener)
@@ -296,6 +292,7 @@ mod tests {
         assert_eq!(point.position, None);
         assert_eq!(point.fallback, Some(VolumeFallback::MissingPosition));
         world.ecs.entity_mut(camera).remove::<SourceActivity>();
+        crate::scene::streaming::StreamingActivitySystem(&mut world.ecs);
         assert_eq!(
             world
                 .volume_sample_point(player_handle, &listener)

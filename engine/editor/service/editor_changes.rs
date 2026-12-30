@@ -210,6 +210,50 @@ pub struct EditorChanges {
 struct Batch {
     rows: Vec<Patch>,
     volumes: Vec<volume::Change>,
+    post: Option<Box<PostEdit>>,
+}
+
+/// A project baseline is edited alongside scene and Profile commands. Preserve
+/// the exact original text (or absence), including any tool-specific settings.
+struct PostEdit {
+    before: (PostProcessSettings, Option<Vec<u8>>),
+    after: (PostProcessSettings, Option<Vec<u8>>),
+}
+
+impl PostEdit {
+    const PATH: &'static str = "settings/render.toml";
+
+    fn apply(
+        &self,
+        app: &mut Application,
+        world: WorldId,
+        editor: &mut Editor,
+        forward: bool,
+    ) -> Result<()> {
+        let (from, to) = if forward {
+            (&self.before, &self.after)
+        } else {
+            (&self.after, &self.before)
+        };
+        let project = &mut editor.project;
+        let current = project.files.get(Self::PATH);
+        let mut settings = project.settings.clone();
+        settings.post_process = to.0;
+        let bytes = if from.1.as_ref() == current {
+            to.1.clone()
+        } else {
+            // A lighting-path edit may have changed this file independently.
+            Some(settings.with_post_process_bytes(current.map(Vec::as_slice))?)
+        };
+        app.set_post_process(world, to.0, editor.post_process_bypass)?;
+        project.settings = settings;
+        if let Some(bytes) = bytes {
+            project.set_file(Self::PATH.into(), bytes);
+        } else {
+            project.remove_file(Self::PATH);
+        }
+        Ok(())
+    }
 }
 
 impl EditorChanges {
@@ -681,6 +725,36 @@ impl EditorChanges {
         self.history(app, None, true)
     }
 
+    pub fn set_post_process(
+        &mut self,
+        app: &mut Application,
+        editor: &mut Editor,
+        value: PostProcessSettings,
+    ) -> Result<()> {
+        self.live(app)?;
+        let project = &editor.project;
+        let old = project.settings.post_process;
+        if old == value {
+            return app.set_post_process(self.world, value, editor.post_process_bypass);
+        }
+        let mut settings = project.settings.clone();
+        settings.post_process = value;
+        let original = project.files.get(PostEdit::PATH);
+        let bytes = settings.with_post_process_bytes(original.map(Vec::as_slice))?;
+        let edit = Box::new(PostEdit {
+            before: (old, original.cloned()),
+            after: (value, Some(bytes)),
+        });
+        edit.apply(app, self.world, editor, true)?;
+        self.commit_gesture();
+        self.undo.push(Batch {
+            post: Some(edit),
+            ..Default::default()
+        });
+        self.redo.clear();
+        Ok(())
+    }
+
     pub fn history(
         &mut self,
         app: &mut Application,
@@ -695,6 +769,13 @@ impl EditorChanges {
         }) else {
             return Ok(());
         };
+        if let Some(post) = &batch.post {
+            self.live(app)?;
+            let ed = editor
+                .as_deref_mut()
+                .ok_or_else(|| Error("missing project history".into()))?;
+            post.apply(app, self.world, ed, redo)?;
+        }
         let prepared = if batch.volumes.is_empty() {
             None
         } else {
