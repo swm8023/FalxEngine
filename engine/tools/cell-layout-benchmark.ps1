@@ -1,6 +1,6 @@
 # Run with pwsh from the candidate. Without -Baseline only this tree is used.
 #   ./engine/tools/cell-layout-benchmark.ps1 -Run smoke -Rounds 1
-#   ./engine/tools/cell-layout-benchmark.ps1 -Run paired -Baseline <183aaf8 tree> -Rounds 3
+#   ./engine/tools/cell-layout-benchmark.ps1 -Run paired -Baseline <8868cc49 tree> -Rounds 3
 # Use -ReportOnly with the same arguments to re-read the original logs.
 # rounds.csv contains individual observations. summary.csv compares medians
 # and ranges. ChangePct is (v8/v7 - 1) * 100. Missing stages stay blank.
@@ -24,7 +24,7 @@ function Get-CityTree([string]$Path, [int]$Version) {
     $root = (Resolve-Path -LiteralPath $Path).Path
     $head = git -C $root rev-parse HEAD
     if ($LASTEXITCODE -or (git -C $root rev-parse --show-prefix) -or
-        ($Version -eq 7 -and ($root -eq $candidate -or $head -ne (git -C $root rev-parse '183aaf8^{commit}')))) {
+        ($Version -eq 7 -and ($root -eq $candidate -or $head -ne '8868cc495bec56876764a530097ffc99ba712d47'))) {
         throw "Unexpected v$Version revision at $root"
     }
     [pscustomobject]@{

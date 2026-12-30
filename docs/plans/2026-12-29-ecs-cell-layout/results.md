@@ -206,7 +206,7 @@ Vulkan 实际绘制以像素验证为主。下表为独立运行的 GPU 时间�
 
 ## 复测
 
-准备一个干净的 `183aaf8` 独立工作树作为基线。在含有[双树脚本](../../../engine/tools/cell-layout-benchmark.ps1)的候选树执行下列命令，`$v7` 指向基线树。双方各自使用工作树根目录的 `target/`。使用新的运行名称。比较其他引擎提交时应重新测量。
+准备一个干净的 `8868cc49` 独立工作树作为基线。样例移出 Git 后，这个提交对应实测时的 `183aaf8`。已逐项核对 `engine/`、`.cargo/`、`Cargo.toml` 和 `Cargo.lock` 的内容一致。在含有[双树脚本](../../../engine/tools/cell-layout-benchmark.ps1)的候选树执行下列命令，`$v7` 指向基线树。双方各自使用工作树根目录的 `target/`。使用新的运行名称。比较其他引擎提交时应重新测量。
 
 ```powershell
 ./engine/tools/cell-layout-benchmark.ps1 -Run paired -Baseline $v7 -Rounds 3
