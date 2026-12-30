@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、确定性资源生命周期与三阶段数值距离分桶世界流送、基于内联 `bevy_ecs` 的组件化场景与双桶同步、间接句柄热更新、窗口/显示与帧控架构、ECS-UI、独立 Gameplay 模块与云启动器、`render/` 子模块拆分与 RendererList 场景绘制调度、Shader 与材质 2.0（全局 `MaterialHeap` / 192 B `Object` / RHI `ShaderModule` / `ShaderDomain`）、延迟与前向 PBR 管线、透射快照、平面反射裁剪与阴影图集缓存、项目级后处理与局部灯雾散射、RHI、实时 Profiler 与四端宿主架构。
+> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、确定性资源生命周期与三阶段数值距离分桶世界流送、基于内联 `bevy_ecs` 的组件化场景与双桶同步、间接句柄热更新、窗口/显示与帧控架构、ECS-UI、独立 Gameplay 模块与云启动器、`render/` 子模块拆分与 RendererList 场景绘制调度、Shader 与材质 2.0（全局 `MaterialHeap` / 192 B `Object` / RHI `ShaderModule` / `ShaderDomain`）、延迟与前向 PBR 管线、透射快照、平面反射裁剪与阴影图集缓存、Volume 参数绑定、逐视口后处理与局部灯雾散射、RHI、实时 Profiler 与四端宿主架构。
 
 # 公共架构与数据流
 
@@ -276,7 +276,11 @@ RHI（`gpu::Device` / `WgpuDevice`）支持一等 `gpu::ShaderModule` 句柄（`
 
 对需要绘制的点光和聚光阴影页，[绘制列表编译](../../../engine/runtime/render/view/setup.rs)还会裁掉大网格首尾不可见的索引段。[上传时](../../../engine/runtime/render/resource/resource.rs)为至少 16,384 个三角形的刚体子网格按原索引顺序每 1,024 个三角形建立一份 [CPU 包围盒](../../../engine/runtime/render/scene_draw/shadow_blocks.rs)，随网格版本共享。每个实例用自己的模型矩阵和阴影视锥测试。所有块都在视锥外时跳过绘制。两个可见块之间若有超过 32,768 个连续不可见的三角形，再跳过最长的一段。每个子网格最多形成两条 `DrawItem`，沿用原索引和基准顶点，排序后共享同一实例槽。RHI 逐条统计 `DrawIndexed`。蒙皮、顶点位移、无效索引和异常变换退回原范围。方向光、主视图与镜面不走这一步。[分块测试](../../../engine/runtime/render/scene_draw/shadow_blocks_tests.rs)覆盖跨近面三角形、正负基准顶点、远坐标误差、内部间隔阈值和末尾不足一块的情形。
 
-### 项目级后处理
+### Volume 与逐视口后处理
+
+[Volume 与 ECS 参数绑定](volume-and-binding.md)使用项目配置作为最低层全局值。World 持有时钟、天气、绑定图和采样结果。`volume/` 按天气分支逐字段计算 TOD 与空间混合，`binding/` 把已校验的槽位映射到灯光、局部姿态和环境的派生组件。场景 v8 列保存声明，Profile 是独立的可复用资产。Cell 或 Level 的挂卸会改变可解析的来源和目标。
+
+[视图提取](../../../engine/runtime/application/systems.rs)按视图和相机取得后处理结果，最后应用平台限制与旁路。Anchor 决定采样点。切换 Anchor 时，相机投影和历史仍由原视图管理。
 
 在编辑器的「项目设置 → 渲染」中调整主场景的后处理效果。拖动滑杆时可实时预览，松开后只记录一次撤销操作。临时旁路不改变工程设置。材质、模型和纹理预览不继承主视图的镜头效果。
 
