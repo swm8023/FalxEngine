@@ -1,0 +1,31 @@
+//! Portable volume authoring, compilation and per-group sampling.
+//!
+//! Compile definitions and profiles together with [CompiledTable::compile].
+//! A group name selects an independent instance of one versioned definition.
+//! Resolve its stable field keys once to [Slot]s. Keep the compiled table
+//! shared and the [TrackCache] local to the World or sampling worker.
+//!
+//! Start each request with a consumer [Baseline] or an unmerged [GlobalPrefix].
+//! [Evaluator] consumes sources in caller order, merges weather, then applies
+//! [Overrides]. Publish the resulting [Snapshot] for read-only use. A table
+//! replacement invalidates all runtime addresses for new requests. An older
+//! snapshot remains readable with its own slots until its owner drops it.
+mod evaluate;
+mod overrides;
+mod schema;
+mod table;
+mod track;
+mod value;
+
+pub use evaluate::{
+    BranchTrace, Evaluator, FieldTrace, GlobalPrefix, Origin, Outcome, Snapshot, TraceStep,
+    WeightedSource,
+};
+pub use overrides::Overrides;
+pub use schema::*;
+pub use table::{Baseline, CompiledTable, GroupId, Slot};
+pub use track::{CompiledTrack, TrackCache};
+pub use value::{Angle, LinearColor, SlotValue, Value, ValueKind};
+
+#[cfg(test)]
+mod tests;

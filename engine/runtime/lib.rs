@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod application;
 #[path = "ecs/ecs.rs"]
 pub mod ecs;
+pub mod environment;
 #[path = "fileloader/fileloader.rs"]
 pub mod fileloader;
 #[path = "filesystem/filesystem.rs"]
@@ -31,6 +32,7 @@ pub mod rig;
 pub mod scene;
 #[path = "ui/ui.rs"]
 pub mod ui;
+pub mod volume;
 #[path = "window/window.rs"]
 pub mod window;
 #[cfg(all(
