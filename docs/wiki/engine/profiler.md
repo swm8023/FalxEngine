@@ -140,16 +140,16 @@ cargo test --release --locked -p falx-shader-build --features city-gpu --test ci
 
 单测 ECS 时用 `city_hlod_ecs` 记录各阶段耗时，用 `city_hlod_ecs_timings` 单独定位系统开销。两者都调用 [Application::simulate](../../../engine/runtime/application/application.rs)。计时包含相机命令、成品安装、模拟驻留回执、玩法和世界系统、资源请求与回收队列。文件生成、回执模拟器和逐帧检查在计时区间外。测试跳过 UI 绘制列表、渲染场景提取与同步、CPU 绘制帧构造和实际 GPU 工作。完整 CPU 路径保留在 `city_hlod_roam`，Vulkan 绘制单独运行。
 
-磁盘对照依次运行 [city_cook 与 city_verify](../../../engine/tools/resource-build/tests/city_cook.rs) 和 [city_hlod_files](../../../engine/runtime/tests/city_roam.rs)。三项测试都需显式启用。真实文件逐条核验版本、哈希和局部表，其预取范围和活动车辆数量可能与虚拟数据不同。记录读取字节、解压、解码、活动量和帧时间后再比较。CPU 覆盖检查与实际 GPU 呈现应分开报告。
+跑真实文件时先 [Cook](../../../engine/tools/resource-build/tests/city_cook.rs)，接着在新进程执行 [city_hlod_files](../../../engine/runtime/tests/city_roam.rs)，最后再运行 `city_verify` 全量核对版本、哈希、局部表和依赖。这样可以测到应用首次打开时的工作量。操作系统仍可能缓存刚写入的文件。逐帧对齐时设置 `FALX_CITY_TRACE=1`，同时记录读取量、解压、解码、挂卸载行数、切档和活动车辆数。
 
 ```powershell
-cargo test --release --locked --workspace --test city_cook -- --ignored --exact city_cook --nocapture --test-threads=1
-cargo test --release --locked --workspace --test city_cook -- --ignored --exact city_verify --nocapture --test-threads=1
-cargo test --release --locked --workspace --test city_roam -- --ignored --exact city_hlod_files --nocapture --test-threads=1
-cargo test --release --locked --workspace --test city_roam -- --ignored --exact city_hlod_install --nocapture --test-threads=1
+cargo test --release --locked -p falx-build --test city_cook -- --ignored --exact city_cook --nocapture --test-threads=1
+cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_files --nocapture --test-threads=1
+cargo test --release --locked -p falx-build --test city_cook -- --ignored --exact city_verify --nocapture --test-threads=1
+cargo test --release --locked -p falx-runtime --test city_roam -- --ignored --exact city_hlod_install --nocapture --test-threads=1
 ```
 
-[场景版本 2 验收](../../plans/2026-12-28-ecs-world-streaming-v2/source-acceptance.md)把文件体积、安装时间、漫游路线和堆分配分开统计。`city_hlod_heap` 在独立进程内运行真实地图，通过分配器记录活跃堆、总分配和峰值。内联组件、容量预留、共享定义和外部资源分别报告，各列可能重叠。可用同一路线的 `city_hlod_files_gpu` 核对 Vulkan 像素和绘制覆盖。
+[双版本对照脚本](../../../engine/tools/cell-layout-benchmark.ps1)将普通帧、堆分配、Vulkan、阶段计时分进程测量。`city_hlod_file_progress` 单独核对每帧的资源目标和释放。预编译结束后按轮交替执行，每轮重新生成地图，遇到并行编译就丢弃受影响的结果。详见 [Cell v8 百万城市实测](../../plans/2026-12-29-ecs-cell-layout/results.md) 和[早期流送对照](../../plans/2026-12-28-ecs-world-streaming-v2/source-acceptance.md)。
 
 `city_hlod_install` 取瞬移产生的同一批文件装入空 AssetStore，计时只覆盖安装和计数。它可以定位整帧慢在文件安装还是 ECS 挂载。用 `FALX_CITY_TRACE=1` 按帧对齐安装、准备、结构提交、释放和绑定，保留单文件超预算次数。对同一配置重复计时，分别取各次运行的指标，复测时避开其他编译任务。
 

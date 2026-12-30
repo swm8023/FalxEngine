@@ -1,4 +1,4 @@
-> 摘要：场景如何构建成 v7 地图、按 Level 和 Cell 挂载，编辑保存如何更新数据层与 HLOD，以及模型选档、资源租约与回收。
+> 摘要：场景如何构建成 v8 地图、按 Level 和 Cell 挂载，编辑保存如何更新数据层与 HLOD，以及模型选档、资源租约与回收。
 
 # 世界流送与资源生命周期
 
@@ -12,9 +12,9 @@
 | 编辑器 Play | 将当前未保存的改动送入单独的 Play 构建，剔除仅编辑器子树，挂入 `WORLD_PLAY` | 使用同一套入口、Cell 和资源流送规则，运行期间的移动不写回编辑世界 |
 | 发布播放器 | 从启动清单的场景 UID 查找 Release 入口，再读取它指向的常驻 Cell | 通过平台读取器取得命中的文件。切换场景和放置子 Level 复用同一份入口映射 |
 
-[地图构建](../../../engine/tools/resource-build/partition/partition.rs)对普通工程场景也生成 v7 入口。未开启 `world_partition` 且没有 `falx.cell_box` 时，全部实体放入常驻 Cell 0。配置分区后，其他 Cell 随来源和手动请求挂卸。两者使用同一套文件、组件和选档规则。层级索引只保存导航所需的信息，未挂载的实体不会出现在玩法查询里。
+[地图构建](../../../engine/tools/resource-build/partition/partition.rs)对普通工程场景也生成 v8 入口。未开启 `world_partition` 且没有 `falx.cell_box` 时，全部实体放入常驻 Cell 0。配置分区后，其他 Cell 随来源和手动请求挂卸。两者使用同一套文件、组件和选档规则。层级索引只保存导航所需的信息，未挂载的实体不会出现在玩法查询里。
 
-[工程服务](../../../engine/tools/cli/project_server/map_cache.rs)在 `.falx/cache/maps-v7` 下按平台、用途和地图管理版本。每个版本指向确定的文件哈希，客户端按该版本读取。Edit 和 Play 分开构建，发布时由[打包器](../../../engine/tools/resource-build/cook/map.rs)把入口、Cell 和可达资源写入包。运行时的 `SceneAsset`、`CellAsset` 仍可用于程序化场景和预览。
+[工程服务](../../../engine/tools/cli/project_server/map_cache.rs)在 `.falx/cache/maps-v8` 下按平台、用途和地图管理版本。每个版本指向确定的文件哈希，客户端按该版本读取。Edit 和 Play 分开构建，发布时由[打包器](../../../engine/tools/resource-build/cook/map.rs)把入口、Cell 和可达资源写入包。运行时的 `SceneAsset`、`CellAsset` 仍可用于程序化场景和预览。
 
 [编辑事务](../../../engine/editor/service/editor_changes.rs)通过[游离与归回](../../../engine/runtime/scene/streaming/detached.rs)保留正在编辑的分支。拖动期间原 Cell 退出不会销毁该分支，也无需逐帧 Cook。保存时服务端将改动合并到源文件，重新计算归属。客户端校验新入口、更新变化的驻留文件并确认归回。目标 Cell 未挂载时，确认后释放临时实体，下次挂入目标文件时从已保存的值恢复。
 
@@ -57,9 +57,15 @@
 
 [帧调度](../../../engine/runtime/application/world_frame.rs)每帧采集一次 Streaming Source。[源场景范围和层](../../../engine/runtime/scene/streaming/source.rs)、[Level](../../../engine/runtime/scene/streaming/level.rs) 与 [Cell](../../../engine/runtime/scene/streaming/cell_box.rs) 共用这份快照。只有挂载的文件才向 World 提供内部实体。
 
+[StreamingActivitySystem](../../../engine/runtime/scene/streaming/activity.rs) 在 Play 输入后、场景模拟前和 Cell 提交后发布统一判定。`StreamingActivity` 用三个位记录 Level、源域和数据层是否阻止活动，任一位有效就暂停相关消费。层开关通过成员索引找到受影响的实体。未受限制的实体默认活动。移除最后一个条件时已有结果清零，可以避免为此迁移实体。
+
+例如，固定一座仓库所在的 Cell 后再关闭夜景层，灯光实体仍然存在。重新打开夜景层时，若所属 Level 仍未激活，灯光继续休眠。查询者应使用 `streaming::active` 判断是否参与活动。是否挂载、能否看见和仍持有哪些资源，分别查实体成员关系、可见性和租约。
+
 每个分区的只读清单由实例共享。[空间索引](../../../engine/runtime/scene/streaming/spatial.rs)按分区的局部坐标选出候选。范围、来源、所属 Level 变换、数据层、固定请求和代理组变化都会使判定失效。重新判定时还要合入常驻、已挂载、等待和需要退出的 Cell。静止时仍处理文件完成事件与等待队列，避免全量距离计算。
 
 `evaluate_levels` 和 `evaluate_cells` 计算意图。`commit_levels` 和 `commit_cells` 在独占访问期间修改结构，按文件原子提交。新挂载的子树在选档前补算变换。新来源从下帧参与，玩法的下一次查询能看到完整文件。
+
+[文件交付](../../../engine/runtime/scene/streaming/column_delivery.rs)先核对 World 实例、放置路径、地图、目录和租约。迟到的响应无法覆盖新请求。替换目录时同时准备已经驻留的子 Cell。任一文件失败，[提交事务](../../../engine/runtime/scene/streaming/column_commit.rs)回滚本次准备的实体和持有，原有版本继续服务。成功后再发布新目录和激活范围。
 
 同一 Level 实例的各个 Cell 共享文件组号到世界组号的映射，创建 LOD 节点时直接填入目标组号。另一个实例有独立的映射。锚点的世界变换没有变化时可复用 HLOD 组的世界边界。移动或缩放锚点需要从文件局部边界重新投影。同一 ECS tick 内的连续改动不能仅凭相同的变化标记跳过。文件换版、活动状态、失败回执和手动请求独立检查。
 
@@ -67,7 +73,7 @@
 
 文件可提前请求。等待提交期间来源移走或请求撤回，已失效的候选不会继续挂载。就绪队列先看等待帧数，再看代理和固定优先级。单个来源移动时，已延后的普通 Cell 用两帧后的位置打破同优先级的平局。预测位移达到加载半径、存在多个来源或缩放变化时使用当前位置。申请、取消和卸载始终按当前来源判断。
 
-原生多线程环境可以用计算线程池并行[解码组件](../../../engine/runtime/fileloader/cooked.rs)。校验、父子关系和 ECS 提交保持文件顺序。挂载后补算新子树的世界矩阵。`mount_stats` 记录本帧提交的 Cell 和实体数、延后数、单个超限数以及累计与最长提交时间，统计范围不含网络 IO。
+[列解码](../../../engine/runtime/fileloader/world_format/column_install.rs)根据文件里的稳定组件键和版本准备类型化数据。[批量创建](../../../engine/runtime/ecs/world/column_batch.rs)按最终组合预留行，解析本次放置的实体引用，处理组件钩子和持有值。挂载后只补算新子树的世界变换。`mount_stats` 分别记录准备、结构写入、整批提交、延后和单文件超限。整批耗时包含前面的工作，不能把这些列相加。
 
 [卸载](../../../engine/runtime/scene/scene.rs)时，同一放置点的连续 Cell 共用一次兄弟列表整理和动态成员查询。系统跨批次复用查询和临时缓冲区，按当前成员关系核对实体，同一原型下的相邻实体共用组件存在性判断。嵌套 Level 单独处理，仍通过 ECS 的销毁路径触发移除钩子和代际回收。退出与租约释放在当帧完成。
 
@@ -77,9 +83,9 @@
 
 每个模型的 `[lod]` 是默认规则的来源。单档模型可以用空阈值。单档模型没有距离上限且不参与 HLOD 时直接绑定第 0 档，即便源文件写了一个阈值也跳过选档。多档模型在 [World 规则表](../../../engine/runtime/scene/streaming/lod_cut/rules.rs)共享编译后的数值边界。默认值修改只传播到继承实例。即使显式覆盖的数值恰好与默认值相同，实例也会保留覆盖身份。清除覆盖后重新继承。实例和延迟回执都释放后，规则槽才能回收，槽重用时递增代际。
 
-以 [world-streaming-demo 中央塔](../../../examples/world-streaming-demo/assets/scenes/world.scene.toml)为例，`CentralTower_Detail` 只设置模型 UID 和 HLOD 父组 10。[塔的模型文件](../../../examples/world-streaming-demo/assets/meshes/c4ab358f-efeb-541f-b963-91865d21f273.mesh.toml)定义 40、100、200 米三个阈值，入口档为 LOD2。LOD1 和 LOD2 复用几何，分别覆盖 `main` 槽的材质。多座塔可以共享规则和模型，实例各自记录目标档与显示档。
+以 本机 `world-streaming-demo` 的中央塔为例，`CentralTower_Detail` 只设置模型 UID 和 HLOD 父组 10。塔的 `assets/meshes/c4ab358f-efeb-541f-b963-91865d21f273.mesh.toml` 定义 40、100、200 米三个阈值，入口档为 LOD2。LOD1 和 LOD2 复用几何，分别覆盖 `main` 槽的材质。多座塔可以共享规则和模型，实例各自记录目标档与显示档。
 
-[构建器](../../../engine/tools/resource-build/cook/map.rs)把实体引用的模型、规则和覆盖列表分别去重，写入各 Cell 的本地表。挂载时[安装系统](../../../engine/runtime/scene/streaming/cell_models.rs)检查模型 UID、档数、规则和覆盖，校验通过后把文件内的序号映射为当前 World 的句柄。两个文件可以共享同一模型描述符。下载请求使用目标档的几何 UID、实际材质和贴图，逻辑模型本身无需单独下载。
+[构建器](../../../engine/tools/resource-build/partition/partition.rs)先解析逻辑模型和实例例外，按最终组件组合生成批次。举例来说，192 个相同组合的模型、48 盏灯、16 个纯逻辑实体会形成三批。灯光和逻辑批次不需要逐行的模型索引。只有使用某项共享数据的列才引用对应表。[模型列](../../../engine/runtime/scene/components/columns/models.rs)把文件内的模型、覆盖和规则映射到 World，在多个文件之间共享相同定义。下载请求使用目标档的几何 UID、实际材质和贴图，逻辑模型无需单独下载。
 
 [实例 LOD](../../../engine/runtime/scene/components/streaming.rs)的 `levels` 留空时继承模型默认阈值，给出阈值时档数必须和模型一致。`lod_range` 优先取实例值，其次取模型值。两者都未填写时，带 `falx.lod` 的实体使用 128 米，未挂该组件且模型也没有范围的实体不另外设置距离上限。
 
@@ -108,6 +114,6 @@
 
 排查等待时，展开文件查看 UID、版本、当前阶段、目标阶段、持有者和最近活动帧。操作进度只统计当前世界的必要项，持有者覆盖共享该资源的其他世界。已取得网格仍可能需要等待当前槽位的材质和纹理。单项重试只恢复对应的失败项。模型替换过程中保留上一组网格、材质与骨骼姿势。没有可用的 UI 图片时跳过该图的绘制，其他控件仍能显示。
 
-[地图入口和 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)统一使用 v7。入口包含文件哈希和常驻 Cell 身份。Cell 包含实体、文件内模型表、覆盖、规则和批次。读取时核对版本、所属地图、文件 UID 和内容哈希。旧版本地图和混用版本的文件均会被拒绝，需要从新格式的源场景重新构建。`falx-cli analyze` 估计静态可达范围，实际下载量由相机、操作与缓存决定。可在 [world-streaming-demo](../../../examples/world-streaming-demo/) 检查主文件和子关卡。
+[地图入口和 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)统一使用 v8。入口包含文件哈希和常驻 Cell 身份。Cell 包含实体、文件内模型表、覆盖、规则和批次。读取时核对版本、所属地图、文件 UID 和内容哈希。旧版本地图和混用版本的文件均会被拒绝，需要从新格式的源场景重新构建。`falx-cli analyze` 估计静态可达范围，实际下载量由相机、操作与缓存决定。可在 本机的 `examples/world-streaming-demo/` 检查主文件和子关卡。
 
 相关资料包括[资源加载](asset-loading.md)、[玩法与 UI](gameplay-and-ui.md)、[ECS 世界流送 2.0 规格](../../scope/2026-12-28-ecs-world-streaming-v2.md)和[挂载回归测试](../../../engine/runtime/scene/streaming/level_tests.rs)。

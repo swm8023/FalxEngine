@@ -2,7 +2,7 @@
 
 # Shader 与材质 2.0
 
-Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel + 编译器静态反射与双向契约驱动全链路」为核心，彻底移除 1.0 固定 816 B 材质缓冲、`layer_texels`、`FLXMAT01`、遗留 `[passes.*]`/`[variants.*]` 多 Pass 清单与 720 B 单体后处理缓冲。设计依据见 [Shader 与材质 2.0 Spec](../../scope/2026-12-25-shader-material-v2.md)、[Shader/材质与渲染运行时架构重构 Spec](../../scope/2026-12-25-shader-runtime-refactor.md)、[Shader 2.0 枚举关键字与 3-Bit Stencil 延迟着色 Spec](../../scope/2026-12-25-shader-enum-keywords-and-stencil-deferred.md) 与 [引擎层系统与后处理 Shader 统一封装 Spec](../../scope/2026-12-26-unified-system-and-post-shaders.md)，完整演练工程位于 [shader-material-v2-demo](../../../examples/shader-material-v2-demo/project.toml)。
+Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel + 编译器静态反射与双向契约驱动全链路」为核心，彻底移除 1.0 固定 816 B 材质缓冲、`layer_texels`、`FLXMAT01`、遗留 `[passes.*]`/`[variants.*]` 多 Pass 清单与 720 B 单体后处理缓冲。设计依据见 [Shader 与材质 2.0 Spec](../../scope/2026-12-25-shader-material-v2.md)、[Shader/材质与渲染运行时架构重构 Spec](../../scope/2026-12-25-shader-runtime-refactor.md)、[Shader 2.0 枚举关键字与 3-Bit Stencil 延迟着色 Spec](../../scope/2026-12-25-shader-enum-keywords-and-stencil-deferred.md) 与 [引擎层系统与后处理 Shader 统一封装 Spec](../../scope/2026-12-26-unified-system-and-post-shaders.md)，完整演练工程位于 本机的 `examples/shader-material-v2-demo/`。
 
 ## 内置 Shader 目录四分区与 `ShaderDomain`
 
@@ -129,7 +129,7 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 
 在编辑器的层级树中选中带有“烘焙光遮挡”组件的可见实体，在场景工具栏的“视口显示”中开启“灯光辅助”。橙色实线框表示作用范围，青色虚线框表示达到设定遮挡强度的区域。全硬边或任意一对羽化带相接、重叠时，只显示外框。按 G 可隐藏辅助线，进入 Play 后自动隐藏。
 
-给带变换的实体添加 [`BakedLightOccluder`](../../../engine/runtime/scene/components/core.rs)（`falx.baked_light_occluder`）。盒子随实体和父级变换，按受光点的位置衰减盒内所有相关表面的烘焙漫反射。要让门内一块固定区域随关门变暗，可像[雨后巷口](../../../examples/after-the-rain/README.md#门内地面的局部遮挡)一样，给独立实体添加组件，由玩法改变 `weight`。同一区域内的地面和门框都会受影响，无法单独扣除某个光源。
+给带变换的实体添加 [`BakedLightOccluder`](../../../engine/runtime/scene/components/core.rs)（`falx.baked_light_occluder`）。盒子随实体和父级变换，按受光点的位置衰减盒内所有相关表面的烘焙漫反射。要让门内一块固定区域随关门变暗，可像本机样例《雨后巷口》一样，给独立实体添加组件，由玩法改变 `weight`。同一区域内的地面和门框都会受影响，无法单独扣除某个光源。
 
 `half_extents` 是沿实体局部轴的半长，默认各 1 米。`feather_min` 和 `feather_max` 分别控制从负轴面与正轴面向内的羽化距离，默认各 0.1 米。距离为零时包含边界，盒外保持原亮度。默认 `weight` 与 `lightmap_strength` 均为 1。若还要影响动态物体收到的烘焙光，将 `irradiance_strength` 从默认值 0 调高。
 
@@ -182,13 +182,21 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 
 每份逻辑模型在 `[lod]` 中保存一组默认参数，`[[levels]]` 逐档保存几何 UID 和绘制段对应的槽位。实例可以复用同一份数值规则并单独覆盖材质。不同几何或材质的模型也能共享相同的选档规则。[检查器](../../../engine/editor/service/world_events.rs)通过模型描述符解析每档的槽位与来源，读取运行时规则的阈值、实例倍率、目标档、当前档与预取档。选中实体不会为浏览其他档位申请常驻资源。
 
-在[中央塔的模型源文件](../../../examples/world-streaming-demo/assets/meshes/c4ab358f-efeb-541f-b963-91865d21f273.mesh.toml)中，`[lod]` 的距离阈值为 40、100、200 米，`[[slots]]` 定义共享槽 `main`。`[[levels]]` 的出现顺序依次对应 LOD0、LOD1、LOD2。三档的 `ranges` 都是 `["main"]`。近档引用球体并继承默认材质，后两档引用同一份立方体，各自用 `exceptions` 指定不同材质。[场景](../../../examples/world-streaming-demo/assets/scenes/world.scene.toml)中 `CentralTower_Detail` 的渲染组件只存模型 UID。只改一座塔的某一档可参考[西侧哨站](../../../examples/world-streaming-demo/assets/scenes/sublevels/outpost_west.scene.toml)对 `main` 的实例覆盖。
+在本机 `world-streaming-demo` 的中央塔模型源文件中，`[lod]` 的距离阈值为 40、100、200 米，`[[slots]]` 定义共享槽 `main`。`[[levels]]` 的出现顺序依次对应 LOD0、LOD1、LOD2。三档的 `ranges` 都是 `["main"]`。近档引用球体并继承默认材质，后两档引用同一份立方体，各自用 `exceptions` 指定不同材质。`world.scene.toml` 中 `CentralTower_Detail` 的渲染组件只存模型 UID。只改一座塔的某一档可参考 `sublevels/outpost_west.scene.toml` 对 `main` 的实例覆盖。
 
 [槽位解析](../../../engine/runtime/scene/components/mesh_definition.rs)逐绘制段查找玩法覆盖、实例覆盖、模型单档例外和共享默认值。玩法与实例各自优先匹配具体档位。没有材质时走回退。缺少稳定槽的导入绘制段通过几何 UID 和段号区分。模型描述随地图文件中的局部表到达，目标档不使用的槽无需申请贴图。
 
 [地图检查器](../../../engine/editor/ui/src/panels/inspector/MeshRendererInspector.tsx)在共享区按稳定槽列出材质。下方选择全部或单档查看阈值、几何、绘制段、有效材质和来源。目标、预取、当前档和已绑定几何分别展示。切换查看范围只改变界面。显式预览才打开资产，编辑实例覆盖、恢复继承与撤销通过地图事务提交。编辑模型默认值时单独读取源文件，保存时按文件哈希检查冲突。先保存地图上的待提交修改，刷新后所有引用该模型的实例使用新默认值。
 
 [渲染准备](../../../engine/runtime/scene/streaming/lod_cut.rs)先读所选几何，再解析实际命中的材质。需要的贴图来自已解析材质的纹理绑定。材质继承关系用于构建，父材质 UID 不会作为贴图下载。切档时保留上一份可用的绑定，目标几何、材质和纹理满足各自阶段后再提交。只做 CPU 骨骼采样不触发这条绘制链。
+
+### 烘焙光照和反射
+
+[场景组件](../../../engine/runtime/scene/components/core.rs)把模型、光照贴图和平面反射分开保存。`MeshRenderer` 处理槽位、阴影与渲染层，`Lightmap` 对应 `falx.lightmap`，记录贴图 UID、UV 变换、强度、双状态标记和可选的烘焙矩阵。`PlanarReflection` 对应 `falx.planar_reflection`，记录平面方程。没有附件的实体不占用这两列。检查器可分别增删和撤销。脚本复制整套外观时需分别同步这两个组件，模板缺少的附件也要在目标上清除。
+
+[渲染同步](../../../engine/runtime/render/sync.rs)保留世界仿射变换，提交绘制时才需要法线矩阵。只改平移时复用法线，线性部分改变后重新求逆转置，退化时回退单位矩阵。[绘制准备](../../../engine/runtime/render/view/setup.rs)检查光照贴图维度和双状态支持，缺少可用贴图时将烘焙权重设为零。
+
+旧场景可用[组件迁移工具](../../../engine/tools/migrate_cell_components.py)检查。先在工程副本执行 `python -B engine/tools/migrate_cell_components.py --check --diff <工程目录>`，核对实体和字段。用 `--write` 替换 `--check --diff` 转换，随后复查。若源字段与独立组件冲突，先按报出的文件与实体解决冲突，再重新构建地图。
 
 ## 从材质到绘制管线
 

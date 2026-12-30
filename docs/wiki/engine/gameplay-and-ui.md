@@ -7,7 +7,7 @@
 ## ECS 底座与归档策略
 
 - [Bevy ECS 0.20.1](../../../engine/runtime/ecs/ecs.rs) 已直接扁平化进 `engine/runtime/ecs/` 并与共用基础模块编入同一个 `falx-runtime` 库（不含场景组件、序列化或流送逻辑）。组件派生宏在编译时单独构建，源码独立存放于 `engine/macros/` 下的[过程宏清单](../../../engine/macros/bevy_ecs_macros/Cargo.toml)、[派生逻辑清单](../../../engine/macros/bevy_ecs_macro_logic/Cargo.toml)和[宏工具清单](../../../engine/macros/bevy_macro_utils/Cargo.toml)。原生端默认启用 ECS 并行调度，Web 保持单线程。系统之间有先后要求时要[声明依赖](ecs.md)。
-- [场景 World](../../../engine/runtime/scene/scene.rs) 通过 `falx_runtime::ecs::EcsWorld` 持有全部场景实体、`ChildOf`/`Children` 关系与系统资源，向 `RenderScene` 输出 `Transform` 和 `RenderState` 两类增量。资产热更新使用间接句柄 `AssetHandle<T>`。
+- [场景 World](../../../engine/runtime/scene/scene.rs) 通过 `falx_runtime::ecs::EcsWorld` 持有当前已挂载的场景实体、`ChildOf`/`Children` 关系与系统资源，向 `RenderScene` 输出 `Transform` 和 `RenderState` 两类增量。资产热更新使用间接句柄 `AssetHandle<T>`。
 - [场景 World](../../../engine/runtime/scene/scene.rs) 里的 `Entity` 只在所属世界中使用。Rust 代码若要跨回调或换图保留引用，在来源世界调用 `entity_handle`，使用时通过 `resolve_entity` 核对实例和实体是否仍有效。
 
 ## 跨平台输入与资产管线
@@ -24,7 +24,7 @@
 
 打开场景时，[工程服务](../../../engine/editor/project/project.rs)用组件注册表把资产装入独立的编辑态 World。用户在层级树选择实体，Inspector 按实际组件显示字段。“添加组件”可将网格、灯光、相机和行为组合到同一实体。网格可独立存在。层级树行上、下边缘用于同级排序，行中间用于建立父子关系。复制子树时内部引用随新 ID 重映射，主相机的副本不会抢占主机位。
 
-场景和 UI 共用 [Document](../../../engine/runtime/fileloader/ecs_asset.rs)。文档头含 `format = "falx.ecs"`、版本（场景 2、UI 1）、种类、UID、名称和 `next_id`。每条实体记录以 `id` 保存持久身份，`components` 以类型键索引组件字段（组件内 `version` 解析时缺省按 `1` 处理，仅 `version != 1` 显式落盘）。名称允许重复。层级由 `falx.hierarchy` 的 `parent` 和 `order`（默认 `0`）恢复，根节点省略父 ID；默认可见性 `falx.visibility = true` 落盘省略，仅 `false` 写出。场景实体保留 `falx.transform`，UI 控件保留 `falx.layout`（全默认字段时缩为 `{}`）。示例见[标题场景](../../../examples/gameplay-ui-demo/assets/scenes/title.scene.toml)和[标题界面](../../../examples/gameplay-ui-demo/assets/ui/title.ui.toml)。
+场景和 UI 共用 [Document](../../../engine/runtime/fileloader/ecs_asset.rs)。文档头含 `format = "falx.ecs"`、版本（场景 2、UI 1）、种类、UID、名称和 `next_id`。每条实体记录以 `id` 保存持久身份，`components` 以类型键索引组件字段（组件内 `version` 解析时缺省按 `1` 处理，仅 `version != 1` 显式落盘）。名称允许重复。层级由 `falx.hierarchy` 的 `parent` 和 `order`（默认 `0`）恢复，根节点省略父 ID。默认可见性 `falx.visibility = true` 落盘省略，仅 `false` 写出。场景实体保留 `falx.transform`，UI 控件保留 `falx.layout`（全默认字段时缩为 `{}`）。示例见本机 `examples/gameplay-ui-demo/assets/scenes/title.scene.toml` 和同工程的 `assets/ui/title.ui.toml`。
 
 全引擎所有源资产与工程配置 TOML（`.scene.toml`、`.ui.toml`、`.material.toml`、`*.meta`、`settings/render.toml`、`project.toml`、`.anim.toml`）统一经 [compact_toml.rs](../../../engine/tools/resource-build/compact_toml.rs) 与 `prune_serde_defaults` 落盘：以各类型的 `serde` 反序列化默认值为基准递归裁剪所有默认字段（含 `UiStyleDef`、`UiWidgetDef`、`PostProcessSettings`、`WorldPartitionSettings` 与 `.meta` 默认项），输出标准 TOML 1.0 紧凑格式（标量数组与 `[entities.components]` / `[params]` / `[texture.platforms]` 条目保持单行内联表，顶层文件头键保持显式），并 100% 兼容读取历史显式默认值与多行写法。内存中 `Document::normalize()` 与 `Record::capture()` 仍自动补齐完整规范字段，确保编辑态 World 与 Inspector 始终读取完整属性。
 
@@ -86,7 +86,7 @@ ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中�
 use falx_runtime::{
     foundation::Result,
     gameplay::{GameplayContext, GameplayHost},
-    scene::LocalTransform,
+    scene::Pose,
 };
 
 #[derive(Default)]
@@ -96,9 +96,9 @@ impl GameplayHost for Behavior {
     fn on_update(&mut self, ctx: &mut GameplayContext<'_>, dt: f32) -> Result<()> {
         let speed = ctx.properties["speed"].as_f64().unwrap_or(0.5) as f32;
         if let Some(entity) = ctx.owner
-            && let Some(mut pose) = ctx.world.ecs.get_mut::<LocalTransform>(entity)
+            && let Some(mut pose) = ctx.world.ecs.get_mut::<Pose>(entity)
         {
-            pose.0.rotation[1] += speed * dt;
+            pose.rotation[1] += speed * dt;
         }
         Ok(())
     }
@@ -115,7 +115,13 @@ impl GameplayHost for Behavior {
 
 编辑态和只读预览会跳过行为。暂停或玩法故障时，UI 交互和行为系统跳过，动画步长归零，布局、资源回执、Cell 挂卸与渲染仍可继续。系统有独立的运行条件，扩展系统应自行处理其暂停条件。
 
-所有场景使用[组件事务](../../../engine/editor/service/editor_changes.rs)保存改动前后的字段。启动 Play 时从当前编辑结果生成独立快照。例如，角色局部 X 从 5 编辑到 8，未保存时点 Play，游戏从 8 移动到 30。脚本此时查 `LocalTransform` 得到 30。停止后回到 8，撤销回到 5，重做并保存后重开得到 8。若游戏需要出生点，应在玩法中显式记录。
+所有场景使用[组件事务](../../../engine/editor/service/editor_changes.rs)保存改动前后的字段。启动 Play 时从当前编辑结果生成独立快照。例如，角色局部 X 从 5 编辑到 8，未保存时点 Play，游戏从 8 移动到 30。脚本此时查 `Pose` 得到 30。停止后回到 8，撤销回到 5，重做并保存后重开得到 8。若游戏需要出生点，应在玩法中显式记录。
+
+`falx.transform` 直接序列化为 [Pose](../../../engine/runtime/scene/components/core.rs)。玩法改 `pose.translation`、`pose.rotation` 或 `pose.scale`，层级系统随后派生世界变换。行为和页面由 [PlaySession](../../../engine/runtime/gameplay/session.rs) 根据当前已挂载实体和活动条件协调。远处的层级记录只用于编辑导航。自定义查询若要跳过已挂载但处于休眠的实体，使用 [streaming::active](../../../engine/runtime/scene/streaming/activity.rs)。
+
+[角色动画](character-animation.md)使用三种可持久化的组件。`CharacterAnimator` 指向动画图，`SkinPart` 选取蒙皮，`SocketBinding` 让子实体跟随挂点。Cell 中角色列每行 10 B，含 4 B 依赖序号、根运动开关、4 B 采样步长与关键标记。v8 地图引用的动画图使用独立版本的姿态计划。播放进度、求解历史和事件留在 `RuntimeAnimator` 里。`animation_demand` 按活动角色声明动画图需求。图就绪后，[Program::assets](../../../engine/runtime/animation/mod.rs) 枚举骨架和图中全部非空片段引用。一次激活可能加载尚未播放的动作。新旧图切换时会保留当前播放所依赖的资源，待新图就绪再切换。`bind_characters` 在依赖齐备后绑定共享数据。`step_characters` 推进播放并按控制器结果修改 `Pose`。停用的子实体暂停挂点写入，蒙皮提交同时检查角色与部件的活动状态。
+
+[Play 动画检查器](../../../engine/runtime/animation/character.rs)把录制放在当前 World 的 `PlayInspection` 资源中。选中角色后按固定步采集，读取记录时续期 24 步。角色卸载、绑定更换或录制超时后会丢弃旧记录。检查器通过只读查询获取播放器状态，读取检查器不会把其他角色标为已修改。
 
 1. 点击 Play 后才取路径映射并编译或复用匹配版本的玩法模块。准备期间可以停止。取消后到达的异步回调不得启动会话。
 2. [地图会话](../../../engine/editor/service/map_session.rs)将未保存的改动交给独立的 Play Cook，编辑和运行各自持有地图版本。运行时以独立键安装成品，向服务端请求时仍使用文件 UID 校验。[公共分区器](../../../engine/tools/resource-build/partition/partition.rs)为普通场景生成常驻 Cell，按配置为分区场景生成流送 Cell。游戏实体只进入 `WORLD_PLAY`。远处未挂载 Cell 的实体无法被玩法查询，跳转链接仍只记录 UID。
@@ -136,9 +142,9 @@ impl GameplayHost for Behavior {
 
 [输入接口](../../../engine/runtime/gameplay/api.rs)中的 `ctx.input().touch_enabled` 在 Android、浏览器主指针为粗指针或收到过触摸时返回真。`ctx.input().touches` 按按下顺序返回当前活跃触点，每个 `TouchPoint` 含稳定 `id`、按下位置 `start`、上帧位置 `prev_pos`、当前位置 `pos`、本帧位移 `delta`、生命周期 `phase`（`Started`/`Moved`/`Stationary`/`Ended`/`Cancelled`，结束态保留一帧后清理）与独立 UI 拦截标记 `captured_by_ui`，位置为视口逻辑像素坐标 `[x, y]`。触控与鼠标左键彻底解耦，UI 控件按 `PointerId` 独立命中与捕获各触点，支持一指操作 UI 按钮/滑杆的同时另一指拖动 3D 视角；抬起或取消只影响对应触点，失焦清空所有触点。
 
-[漫游行为](../../../examples/college-office/gameplay/roam.rs)用 `ctx.ui_entity(id)` 在当前 UI 实例中定位摇杆。`UiComputedNode::rect()` 返回预布局后的逻辑像素区域。行为修改 `UiNode` 的 `left` 和 `top` 移动摇杆，缺失或隐藏的节点不处理触摸。
+本机 `examples/college-office/gameplay/roam.rs` 用 `ctx.ui_entity(id)` 在当前 UI 实例中定位摇杆。`UiComputedNode::rect()` 返回预布局后的逻辑像素区域。行为修改 `UiNode` 的 `left` 和 `top` 移动摇杆，缺失或隐藏的节点不处理触摸。
 
-大学书房的[场景生成器](../../../engine/tools/ecs_scene.py)从[行为元数据](../../../examples/college-office/gameplay/roam.rs.meta)和[界面资产](../../../examples/college-office/assets/ui/roam.ui.toml)读取 UID。生成时须将行为及伴生文件、布局和字体放在输出工程的对应目录。`Tour UI` 负责显示界面。`Tour Controller` 挂载[漫游行为](../../../examples/college-office/gameplay/roam.rs)，用 `camera` 指向主相机，用 `tour_ui` 指向前者，速度覆盖值为 1.65。移除行为仍会显示初始布局。
+大学书房的[场景生成器](../../../engine/tools/ecs_scene.py)从 `gameplay/roam.rs.meta` 和 `assets/ui/roam.ui.toml` 读取 UID。生成时须将行为及伴生文件、布局和字体放在输出工程的对应目录。`Tour UI` 负责显示界面。`Tour Controller` 挂载漫游行为，用 `camera` 指向主相机，用 `tour_ui` 指向前者，速度覆盖值为 1.65。移除行为仍会显示初始布局。
 
 进入 Play 后，左摇杆移动，右摇杆环视，两个触点可以独立拖动和松开。PC 用 WASD 平移，按住右键拖动环视，Q 下降、E 上升，Shift 加速，H 切换界面。顶部箭头或数字键 1–6 切换机位，复位按钮或 Home 回到启动时的场景相机。移动会从当前机位开始，行为限制室内活动范围和俯仰角，未检测家具碰撞。[集成测试](../../../engine/tools/resource-build/tests/college_roam.rs)使用示例的实际行为和界面，无需导入场景美术资源。
 
@@ -151,7 +157,7 @@ python engine/tools/ue_office_mobile.py --output build/college-office-mobile
 cargo run --locked --release -p falx-cli -- export --platform android --project build/college-office-mobile --output dist/college-roam-lighting.apk
 ```
 
-[移动版材质](../../../examples/college-office/mobile/office.wesl)在前向渲染中叠加烘焙光、太阳光、点光源、矩形灯和房间反射探针。已有光照贴图的表面只补上局部灯尚未烘焙的漫反射分量。网格保留原有的投影和接收阴影标记，太阳使用 2048 像素阴影图，窗边光束复用同一张阴影图。法线、金属度、粗糙度、环境遮蔽和细节纹理均保留。Android 使用 RGBA8，光照贴图最长边上限为 2048 像素，颜色贴图为 1024 像素，其余为 512 像素。
+移动版材质 `mobile/office.wesl` 在前向渲染中叠加烘焙光、太阳光、点光源、矩形灯和房间反射探针。已有光照贴图的表面只补上局部灯尚未烘焙的漫反射分量。网格保留原有的投影和接收阴影标记，太阳使用 2048 像素阴影图，窗边光束复用同一张阴影图。法线、金属度、粗糙度、环境遮蔽和细节纹理均保留。Android 使用 RGBA8，光照贴图最长边上限为 2048 像素，颜色贴图为 1024 像素，其余为 512 像素。
 
 移动版关闭局部灯的实时阴影、平面反射与玻璃折射，用半透明混合近似玻璃。室内雾、室外雾和高光压缩在材质中近似计算。Android 兼容路径没有运行 PC 的完整后处理，泛光、时域抗锯齿和屏幕空间反射效果仍有差异。可用[生成脚本回归测试](../../../engine/tools/test_ue_office_mobile.py)检查贴图引用、阴影标记和漫游绑定。
 
@@ -170,4 +176,4 @@ cargo run --locked --release -p falx-cli -- export --platform android --project 
 
 只在可信工程上运行项目代码。加载接口版本和构建校验用于发现不兼容情况，Rust 类型的二进制布局仍依赖构建环境。代码运行在宿主内，无指令配额，死循环或 panic 可能影响整个编辑器。Bevy 的全局缓存可能持有旧模块的函数指针，编辑器保留已加载的不同版本，关闭进程或刷新页面后统一释放。
 
-[多地图示例](../../../examples/gameplay-ui-demo)覆盖菜单、游戏界面和跨图状态。[编辑器与导出测试](../../../engine/tools/gameplay-ui.test.mjs)覆盖编译错误恢复、重新 Play、自定义系统和独立播放器。[云包测试](../../../engine/tools/cloud-player.test.mjs)检查懒加载、离线缓存和会话版本固定。
+本机多地图示例 `examples/gameplay-ui-demo/` 覆盖菜单、游戏界面和跨图状态。[编辑器与导出测试](../../../engine/tools/gameplay-ui.test.mjs)覆盖编译错误恢复、重新 Play、自定义系统和独立播放器。[云包测试](../../../engine/tools/cloud-player.test.mjs)检查懒加载、离线缓存和会话版本固定。

@@ -2,7 +2,7 @@
 
 # Falx ECS 入门与实现指南
 
-打开 [Arena 场景](../../../examples/gameplay-ui-demo/assets/scenes/arena.scene.toml)会看到一个叫 `OrbitOrb` 的小球。文件写的是它的初始位置，运行时它会绕圈。**谁保存位置，谁修改位置，谁把结果画出来？** 理解这三个问题，就能读懂 Falx 的主流程。
+打开 本机工程 `examples/gameplay-ui-demo/assets/scenes/arena.scene.toml` 会看到一个叫 `OrbitOrb` 的小球。文件写的是它的初始位置，运行时它会绕圈。**谁保存位置，谁修改位置，谁把结果画出来？** 理解这三个问题，就能读懂 Falx 的主流程。
 
 第一次读可以先看第 1 至 5 节。写玩法看第 6 节，接入 Rust 系统看第 7 节，排查问题看第 9 节。底层实现和阅读路径在第 8、10 节。配套的 [代码规模与简化评估](../../design/2026-12-23-ecs-review.md)记录了 Arena 连续五帧的数据和几个容易复现的问题。
 
@@ -17,13 +17,13 @@ ECS 是 Entity、Component、System 的缩写。把场景想成几张有关联�
 | 加分按钮 | 用 UiId 标识 | 用布局定位 | 无 | 无 | btn_pulse |
 
 - **实体 Entity** 是运行时编号。拿着编号才知道要改哪颗球。单独创建一个编号，屏幕上不会出现东西。
-- **组件 Component** 是挂在编号上的一种数据。`LocalTransform` 存位置、旋转和缩放，`MeshRenderer` 说明画哪个模型、用哪些材质。同一实体每种组件至多一份，行为组件内部可以存放多个独立实例。
+- **组件 Component** 是挂在编号上的一种数据。`Pose` 存位置、旋转和缩放，`MeshRenderer` 说明画哪个模型、用哪些材质。同一实体每种组件至多一份，行为组件内部可以存放多个独立实例。
 - **系统 System** 在 Schedule 中处理实体或资源。应用的帧系统负责执行次序，场景可以注册针对自己实体的查询系统。宿主通过有类型的命令提交编辑和异步结果，玩法回调由 `GameUpdateSystem` 驱动。
 - **查询 Query** 描述“我要哪些数据”。要求同时具备位置和网格，就能选中小球，同时跳过太阳和按钮。
 - **资源 Resource** 放一整个世界共用的数据。同一世界同一资源类型至多一份，比如本帧按下的键保存在 `InputState`，用不着给每个物体复制一份。
 - **世界 World** 划定一组实体、组件和资源的范围。编辑器里播放时修改的小球和正在编辑的小球分属不同世界。
 
-小球的运动来自 [arena_mode.rs 的 on_update](../../../examples/gameplay-ui-demo/gameplay/arena_mode.rs)。行为按名字查找实体，再用 `ctx.world.ecs.get_mut::<LocalTransform>(entity)` 修改局部坐标。层级传播得到世界矩阵后，渲染器才知道该把小球画在哪里。
+小球的运动来自 本机工程 `examples/gameplay-ui-demo/gameplay/arena_mode.rs` 的 `on_update`。行为按名字查找实体，再用 `ctx.world.ecs.get_mut::<Pose>(entity)` 修改局部坐标。层级传播得到世界矩阵后，渲染器才知道该把小球画在哪里。
 
 ## 2. 一张图看懂谁拥有谁
 
@@ -67,18 +67,20 @@ Application                           整个应用
 ## 3. 从场景文件到第一帧
 
 1. [falx.ecs](../../../engine/runtime/fileloader/ecs_asset.rs) 的场景源文件使用版本 2，UI 文件使用版本 1。实体用 `id` 保存身份，`components` 保存独立版本的组件。场景节点有 `falx.transform`，控件用 `falx.layout`。加载时检查 ID、引用、组件版本和父子关系。Play 和发布构建剔除 `falx.editor_only` 子树并检查剩余引用。单份场景资产的实体校验上限是 65,536，单份 [UI 布局资产](../../../engine/runtime/fileloader/ui_asset.rs)的节点上限是 8,192。
-2. 编辑、Play 和发布的工程地图使用 [v7 入口和 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)。[World::from_map](../../../engine/runtime/scene/scene.rs)从常驻 Cell 开始，未分区地图的全部实体都在这个 Cell。分区后，其他 Cell 由流送系统按文件整批创建和销毁。每份文件实例都有独立的源 ID 映射。程序化场景和预览也可通过 `World::from_scene_asset` 创建。文件字段在[读写边界](../../../engine/runtime/scene/components/persistence.rs)转成组件，脚本和编辑器都查 `Name`、`LocalTransform`、`Visibility`。
-3. `falx.hierarchy` 保存父节点的持久 ID 和同级顺序 `order`，根节点也按顺序排列。原始记录可以子在前、父在后。加载时按映射调用 `set_parent`。Bevy 在子节点上保存 `ChildOf`，自动维护父节点的 `Children`。
+2. Edit、Play 和 Release 共用 [v8 地图入口与 Cell](../../../engine/runtime/fileloader/world_format/cell_codec.rs)。[World::from_column_map](../../../engine/runtime/scene/streaming/cell_install.rs) 从常驻 Cell 0 创建世界和视图。未分区地图的实体都在这里。其他 Cell 按需整批挂卸。每次放置都有独立的源 ID 到 Entity 的映射。程序生成的场景和预览还可以用 `World::from_scene_asset`。
+3. `falx.hierarchy` 记录父节点的持久 ID 和同级顺序 `order`。Cook 可以重排批次。挂载时先为各批创建 Entity，再将文件内的父引用解析到本次放置，按父节点和顺序[一次连接](../../../engine/runtime/scene/hierarchy.rs)。文件中子在父前也能正确挂接。运行时沿 `Parent` 和 `Children` 查询，未挂载的兄弟只在源层级中占位置。
 4. 收集相机，优先选择标为主相机的相机，未指定时取第一台，没有相机时补建 `MainCamera`。自动补建的相机不对应源 ID。创建视图，传播一次世界矩阵，校验视口、相机归属和投影。
 5. Play 模式安装输入与 UI 资源。[PlaySession](../../../engine/runtime/gameplay/session.rs) 从 `falx.ui_document` 创建 UI 实例，并按实体和挂载顺序调度 `falx.behaviors` 中启用的行为。一个实体可以多次挂载同一行为。每次挂载有独立的参数、状态和生命周期。
 
 | 组件 | 数据内容与常见用途 |
 | --- | --- |
 | `Name`、`Visibility` | 查询用名字、当前网格可见性。名字不保证唯一 |
-| `LocalTransform`、`WorldTransform` | 相对父节点的平移、旋转、缩放，以及由层级计算出的模型矩阵和法线矩阵 |
+| `Pose`、`WorldTransform` | 前者是可写的局部平移、旋转和缩放，36 B。后者是派生的世界仿射变换，48 B。需要四阶矩阵时调用 `matrix()` |
 | `ChildOf`、`Children` | 从子到父和从父到子。场景模块把 `ChildOf` 也导出为 `Parent` |
-| `MeshRenderer` | 每个模型实体只有一份紧凑组件。持有模型句柄、命名槽覆盖表索引、阴影开关和渲染层掩码。存在光照图或反射平面时另挂 `MeshExtras` |
-| `WorldBounds` | 世界空间中心和半径。带 `FixedBounds` 的实例使用指定包围球 |
+| `MeshRenderer` | 16 B，保存模型句柄、命名槽覆盖索引、阴影开关和渲染层掩码 |
+| `Lightmap`、`PlanarReflection` | 光照贴图与平面反射各自可选。脚本可以单独查询、增删或替换 |
+| `StreamingActivity` | 有流送条件时用 1 B 合并关卡、源域和数据层的阻塞位。普通实体无需额外标记 |
+| `WorldBounds` | 选档使用的世界球，中心和半径共 16 B。`FixedBounds` 指定固定球。分区用的 AABB 独立保留 |
 | `Lod` | 规则槽和代际、范围和距离倍率。单档且没有范围和分组的模型跳过选档 |
 | `LodState` | 当前、目标和预取档位，区间上下界，以及可见性、请求策略和范围判定标志 |
 | `HlodMember`、`HlodProxy` | 各持有一个组号。中间层代理可以同时属于父组并代表子组 |
@@ -93,23 +95,23 @@ Application                           整个应用
 
 `falx.mesh_renderer` 在文件中用 `mesh` 指向逻辑模型，用 `material_overrides` 记录按槽名设置的实例覆盖。模型的[源定义](../../../engine/tools/resource-build/mesh_source.rs)在 `assets/meshes/<uid>.mesh.toml`，集中保存默认规则、包围盒、共享材质槽，以及每档的几何和槽位映射。场景只保存实例设置。场景加载会拒绝旧版组件的按位置材质数组、内联几何和逐档几何数组。
 
-[安装模型](../../../engine/runtime/scene/streaming/cell_models.rs)时把 Cell 内的模型序号映射到当前世界的 `MeshHandle`。`MeshDescriptors` 对相同版本、相同平台的同一模型共享定义，对相同的覆盖列表也只存一份。`MeshRenderer` 占 16 字节，包括 8 字节的模型句柄、4 字节的覆盖列表索引与阴影标记、4 字节的渲染层掩码。这个数字不含可选组件、共享表和资产载荷。`MeshRendererSpec` 是序列化字段，读取它不会在 Entity 上多建一列。
+[解析模型列](../../../engine/runtime/scene/components/columns/models.rs)时把 Cell 内的模型序号映射到当前世界的 `MeshHandle`。`MeshDescriptors` 对相同版本、相同平台的同一模型共享定义，对相同的覆盖列表也只存一份。`MeshRenderer` 占 16 字节，包括 8 字节的模型句柄、4 字节的覆盖列表索引与阴影标记、4 字节的渲染层掩码。这个数字不含可选组件、共享表和资产载荷。`MeshRendererSpec` 是序列化字段，读取它不会在 Entity 上多建一列。
 
-例如同一座塔的 LOD0 使用墙、窗、墙三个绘制范围，LOD1 使用窗、墙两个。给“墙”设置一次金色覆盖，两档的墙面都会更新。再给 LOD1 的“窗”指定磨砂材质，LOD0 的窗保留原值。实例换档时只改变需要的几何和材质，逻辑模型 UID 保持不变。`MeshRenderer::project` 读回持久字段，`MeshRenderer::projection` 提供显示用的只读 UID 投影。访问已加载的几何时使用 `AssetStore::get_mesh_by_uid`，或先在目标 `AssetStore` 中取得本地句柄。
+例如同一座塔的 LOD0 使用墙、窗、墙三个绘制范围，LOD1 使用窗、墙两个。给“墙”设置一次金色覆盖，两档的墙面都会更新。再给 LOD1 的“窗”指定磨砂材质，LOD0 的窗保留原值。实例换档时只改变需要的几何和材质，逻辑模型 UID 保持不变。`MeshRenderer::project(&descriptors)` 读回持久字段，`MeshRenderer::projection` 提供显示用的只读 UID 投影。访问已加载的几何时使用 `AssetStore::get_mesh_by_uid`，或先在目标 `AssetStore` 中取得本地句柄。
 
 ### 位置如何传给孩子
 
 假设父节点在 x=10，孩子在父节点右边 1 个单位，且两者都没有旋转、缩放。世界坐标就是 11。把父节点移动到 20，孩子局部坐标仍为 1，世界坐标变成 21。有旋转或缩放时要用矩阵相乘。
 
-[场景初始化](../../../engine/runtime/scene/hierarchy.rs)时，`propagate_transforms` 从有 `LocalTransform` 且无 `Parent` 的根出发，深度优先向下走。父节点本轮重算、本地变换自上次同步后写过、或自己缺少世界矩阵，三者任一满足就计算 `父世界矩阵 × 本地矩阵`。法线矩阵取逆转置，行列式非有限或过小时回退单位阵。
+[层级传播](../../../engine/runtime/scene/hierarchy.rs)从有 `Pose` 且无 `Parent` 的根出发，沿子树计算 `父世界变换 × 本地变换`。`WorldTransform.model` 的 12 个浮点数保留非均匀缩放和层级组合产生的剪切。[渲染同步](../../../engine/runtime/render/sync.rs)在绘制需要时由线性部分求法线矩阵并缓存。
 
-[Transform](../../../engine/runtime/foundation/math.rs#L15) 的旋转用弧度，绕固定 X、Y、Z 轴按顺序应用。90° 约为 1.5708。变换校验要求分量有限且绝对值不超过 100,000，每轴缩放绝对值大于 0.0001。行为直接写字段时没有自动执行这套完整校验。
+[`Pose`](../../../engine/runtime/scene/components/core.rs) 的旋转用弧度，绕固定 X、Y、Z 轴按顺序应用。90° 约为 1.5708。变换校验要求分量有限且绝对值不超过 100,000，每轴缩放绝对值大于 0.0001。数学接口的 [`Transform`](../../../engine/runtime/foundation/math.rs) 是同一类型的别名。行为直接写字段时没有自动执行这套完整校验。
 
 在玩法回调或世界命令内调用 `world.set_parent(child, new_parent)?` 后，层级传播会重新计算该子树。父子两端原来都静止也会刷新。新挂载 Cell 只补算新文件的根和后代，使同帧 LOD 判断读到正确位置。
 
-帧内的 [`propagate_dirty_transforms`](../../../engine/runtime/scene/hierarchy.rs) 先检查有子节点的实体及解除父子关系的事件。只有叶节点变化时，系统按组件存储顺序直接更新叶节点，相邻兄弟共用刚读取的父矩阵。有变化的父节点时，系统沿祖先链排除已被上级覆盖的变化项，再遍历受影响的子树。平移只改世界矩阵的最后一列，法线矩阵保持不变。重复写入相同局部位置时，若最终矩阵没变，`WorldTransform` 的变更标记也保持不变。
+帧内的 [`propagate_dirty_transforms`](../../../engine/runtime/scene/hierarchy.rs) 先检查有子节点的实体及解除父子关系的事件。只有叶节点变化时，系统按组件存储顺序直接更新叶节点，相邻兄弟共用刚读取的父矩阵。有变化的父节点时，系统沿祖先链排除已被上级覆盖的变化项，再遍历受影响的子树。纯平移只改世界变换的平移列，渲染端可以复用法线。重复写入相同局部位置时，若最终矩阵没变，`WorldTransform` 的变更标记也保持不变。
 
-换挂保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `LocalTransform`，访问到缺失它的节点时递归会停止。编辑时移动的分支进入游离状态，保存确认后更新所属 Cell。
+换挂保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `Pose`，访问到缺失它的节点时递归会停止。编辑时移动的分支进入游离状态，保存确认后更新所属 Cell。
 
 ## 4. 一帧的先后顺序
 
@@ -118,16 +120,16 @@ Application                           整个应用
 | 顺序 | Play 世界执行的工作 | 为什么排在这里 |
 | --- | --- | --- |
 | 1 | 检查此前等候的切图请求，更新 `InputState`，清理上一帧的瞬时按键并应用新输入 | 区分一直按住、本帧按下和本帧松开 |
-| 2 | 资产就绪时挂初始 UI，预布局，计算层叠顺序、命中、焦点和控件事件 | 先知道按钮在哪，才能判断指针是否点中了它 |
+| 2 | 合并流送活动条件，资产就绪时挂初始 UI，预布局，计算层叠顺序、命中、焦点和控件事件 | 先知道按钮在哪，才能判断指针是否点中了它 |
 | 3 | 首次就绪时 `on_start`，逐条 `on_ui_event`，最后 `on_update(ctx, dt)` | 行为能读到刚变化的控件和输入捕获标记 |
 | 4 | 成功的回调返回后处理延迟命令。目标场景已就绪时可在本帧切图 | 切图或停止请求可能提前结束本轮回调。旧世界不会在回调中途被替换 |
-| 5 | `bind_clips`、`step_animations`、`scene_extensions`、`propagate_dirty_transforms`、`validate_world` | 动画与扩展改过的局部变换在本帧传给子树 |
-| 6 | 再布局一次 UI，提取 `UiDrawList`，非空时形成 `UiPass` | 本帧行为改的文字、偏移和显隐可以立即反映在画面上 |
-| 7 | `begin_streaming_frame` 处理游离与归回、发布目录、采集来源，`step_domains` 判定编辑域，`evaluate_levels`、`commit_levels`、`evaluate_cells`、`commit_cells` 依次执行 | 选择和实际挂卸各自计时，使用同一份来源快照和每世界预算 |
-| 8 | `apply_lod_rules` → `select_lod` → `mesh_demand` → `material_demand` → `commit_bindings`，各用途的需求系统与 `reconcile` 更新持有者，`end_streaming_frame` 释放快照 | 需求变化时先持有新资源，满足条件后提交表现 |
+| 5 | 发布活动状态，绑定和采样变换动画，运行扩展、角色动画和挂点系统，传播变换并校验世界 | 动画与扩展写入的局部姿态本帧传给子树 |
+| 6 | 开始流送，更新源域，依次评估、提交 Level 和 Cell，再合并活动条件 | 选择与挂卸共用来源快照和本世界的预算 |
+| 7 | 按需挂载页面，更新 UI 布局，提取 `UiDrawList`，绑定和采样新流入的变换动画 | 页面和新实体能使用刚提交的状态 |
+| 8 | `apply_lod_rules` → `select_lod` → `mesh_demand` → `material_demand` → `commit_bindings` → `lightmap_demand`，提交骨骼调色板，各用途的需求系统与 `reconcile` 更新持有者，`end_streaming_frame` 释放快照 | 需求变化时先持有新资源，满足条件后提交表现 |
 | 9 | `extract_world_delta` 提取增量与相机，最后一个世界之后 `pump_evictions` 统一回收 | 先汇总所有世界的持有者，渲染端按快照绘制 |
 
-只推进模拟时调用 `Application::simulate(dt)`。它复用上述调度并推进帧号，保留 UI 布局和交互、流送、绑定与回收，跳过第 6 步的绘制列表和第 9 步的绘制数据提取。宿主仍需处理资源完成和驻留回执。恢复 `frame` 时首帧全量同步，清除暂停绘制期间消失的对象。参见[纯 ECS 漫游](profiler.md#百万建筑和分层-hlod)。
+只推进模拟时调用 `Application::simulate(dt)`。它复用上述调度并推进帧号，保留 UI 布局和交互、流送、绑定与回收，跳过第 7 步的绘制列表和第 9 步的绘制数据提取。宿主仍需处理资源完成和驻留回执。恢复 `frame` 时首帧全量同步，清除暂停绘制期间消失的对象。参见[纯 ECS 漫游](profiler.md#百万建筑和分层-hlod)。
 
 设置了 `active_world` 时，普通世界循环跳过其他槽位。没有指定活动槽位时会遍历所有世界。场景预览不执行玩法行为。单击 UI 资产会在独立的只读预览 World 中运行布局和绘制，既不运行行为也不处理游戏输入。
 
@@ -144,29 +146,34 @@ Application                           整个应用
 | `begin_frame` | 帧号，第一个世界 | 设置驻留帧号，清空 UI 提交队列 |
 | `resume_scene_switch` | Play 的待切场景和就绪状态 | 继续未完成的切图，随后选择要推进的世界 |
 | `begin_input` | 窗口、输入事件、会话状态 | 更新 `InputState`、视口和窗口，暂停时清理事件 |
+| `StreamingActivitySystem` | 改变的 `LevelActivity`、`SourceActivity`、数据层成员和层开关 | 在 Play 输入之后、场景模拟之前和 Cell 提交后合并阻塞位。结果相同则跳过写入 |
 | `reconcile_ui`、`pre_layout` | Play 的 UI 文档、资源和视口 | 先挂载已就绪界面，再算出交互所需的布局 |
 | `process_ui_interaction`、`GameUpdateSystem` | 运行中的会话，命中结果、输入和行为 | 产生控件事件，驱动玩法，提交命令。暂停时跳过 |
 | `apply_scene_switch` | 回调返回后的切图请求 | 切换或等待，避免回调中途换世界 |
 | `preview_viewport` | 编辑器预览目标 | 提供工作区视口，跳过 Play 输入和玩法回调 |
 | `bind_clips` | `TransformAnimator`、`BoundClip`、活动状态和片段版本 | 只在绑定变化时增删或替换片段 |
-| `step_animations` | 动画器和已绑定片段，通过名称、子节点定位轨道 | 推进播放时间，写目标的 `LocalTransform` |
+| `step_animations` | 动画器和已绑定片段，通过名称、子节点定位轨道 | 推进播放时间，写目标的 `Pose` |
 | `scene_extensions` | 当前世界另行注册的系统 | 在层级传播前执行。城市测试在这里运动车辆 |
+| `bind_characters`、`step_characters`、`attach_sockets` | 活动角色、动画图、姿态与挂点 | 更新角色播放、根运动和子物体的局部变换 |
 | `propagate_dirty_transforms` | 局部变换或父关系变化、缺少世界矩阵、解除父子关系 | 单独处理叶子，父级移动时更新后代的 `WorldTransform`。静止子树仍有变化检测成本 |
 | `validate_world` | 当前世界及其视图 | 失败时中止后续布局和流送 |
-| `update_ui_layout`、`extract_ui_draw_list` | 有视口，行为可能刚修改 UI | 重算最终布局。只推进模拟时跳过绘制列表 |
 | `begin_streaming_frame`、`step_domains` | 相机、独立来源、编辑域及数据层 | 共享本帧来源快照，更新源文件中实体活动状态。没有域成员时提前返回 |
 | `evaluate_levels`、`commit_levels` | Level 引用、距离、加载模式、手动持有、成品版本和锚点变换 | 先求出意图，再挂卸和更新状态。稳定放置复用组边界，仍检查失败和请求变化 |
 | `evaluate_cells`、`commit_cells` | 空间索引、来源、层、固定需求、HLOD 和等待队列 | 选择候选，按预算整批挂载文件，撤回持有和卸载。相机静止时仍可收到文件 |
+| `reconcile_ui`、`update_ui_layout`、`extract_ui_draw_list` | 已提交的页面和视口 | 页面变化时重新协调，按新状态布局。纯模拟跳过绘制列表 |
+| `bind_clips::<true>`、`step_streamed` | 本轮新流入且已绑定的轨道 | 初始化新实体的变换动画 |
 | `apply_lod_rules` | 模型挂载、规则变更、实体移除和规则持有回执 | 按受影响的成员更新 `Lod`，回收无引用的规则槽 |
-| `update_world_bounds` | 已移动或刚挂载的选档实体，排除 `FixedBounds` | 根据世界变换更新包围球中心 |
+| `update_world_bounds` | 已移动或刚挂载的选档实体，排除 `FixedBounds` | 用世界仿射变换更新模型包围球的中心和半径 |
 | `prepare_lod` | 渲染层、可见性、活动状态、资源通知、分组变更与流送来源 | 更新请求条件与组成员索引，记录需要重查的实例 |
 | `select_lod` | `WorldBounds`、`Lod`、`LodState` 和可选组号 | 计算目标档与预取档。命中有效距离区间时跳过读表 |
 | `queue_lod_demand` | 选档结果、组切换需求和已有绑定 | 合并目标档、相邻预取档与组入口档，给出优先级 |
 | `mesh_demand` | 选档结果、`MeshRenderer` 和共享模型描述符 | 按实际目标和预取档取得几何 UID。没有 `Lod` 的固定模型只需解析单档 |
 | `material_demand` | 变化的需求、槽覆盖、成品版本、旧绑定和租约 | 解析实际槽位并协调租约，保留尚在显示的旧资源 |
 | `commit_bindings` | 最终 HLOD 切分、候选档和就绪回执 | 提交完整的 `MeshBinding`，只有显示内容变化才写入 |
+| `lightmap_demand` | 活动模型的 `Lightmap` 与贴图就绪状态 | 协调光照贴图的独立租约 |
+| `commit_palettes` | 当前已绑定的蒙皮模型和骨骼姿态 | 将当前姿态交给匹配的蒙皮部件 |
 | `hard_demand`、`environment_demand` | `RequiredAssets` 与活动的 `Environment` | 分别收集明确要求的资源和环境贴图 |
-| `animation_demand`、`play_demand`、`behavior_demand` | 动画器、玩法显式请求、UI 文档和活动行为 | 分别声明片段、玩法与脚本依赖，采样系统无需发起读取 |
+| `animation_demand`、`play_demand`、`behavior_demand` | 变换与角色动画器、玩法请求、页面和活动行为 | 申请片段或动画图的依赖、玩法资源与脚本，采样系统只消费已绑定数据 |
 | `ui_demand` | 布局结果、图片和文字组件 | 按实际使用更新图片、字体需求 |
 | `geometry_progress`、`reconcile` | 网格租约变化、卸载记录和上述各类请求 | 更新唯一目标集，无法确认增量时重数。统一协调非几何租约 |
 | `end_streaming_frame`、`extract_world_delta` | 帧内来源和已提交的世界状态 | 结束流送快照，启用提取时才生成绘制增量 |
@@ -182,7 +189,7 @@ Application                           整个应用
 
 | 操作 | `transforms` 矩阵清单 | `render_states` 状态清单 | 其他路径 |
 | --- | --- | --- | --- |
-| 移动一颗已有网格的小球 | 小球的模型和法线矩阵 | 空 | 有子节点时可以连带更新后代 |
+| 移动一颗已有网格的小球 | 小球的世界变换 | 空 | 有子节点时可以连带更新后代 |
 | 换材质句柄、切阴影开关、隐藏网格 | 无须改矩阵 | `UpsertMesh` | 同一网格的多项变化会合并 |
 | 改骨骼矩阵或移除 `SkinPose` | 无须改物体矩阵 | 有网格时重新提交网格状态 | 蒙皮数据随描述传递 |
 | 改灯光强度、环境亮度 | 无须改矩阵 | `UpsertLight` 或 `UpsertEnvironment` | 灯光位置由变换清单更新 |
@@ -209,7 +216,7 @@ Application                           整个应用
 
 ## 6. 写玩法和 UI 时能做什么
 
-[Arena 场景](../../../examples/gameplay-ui-demo/assets/scenes/arena.scene.toml)把 [HUD](../../../examples/gameplay-ui-demo/assets/ui/arena_hud.ui.toml) 挂在实体 #7 上，把 [行为](../../../examples/gameplay-ui-demo/gameplay/arena_mode.rs) 挂在 Controller #8 上。实例的 `ui` 参数引用 #7 的 `falx.ui_document`。行为通过 `ctx.owner` 获取所属实体，通过 `ctx.properties` 读取参数。下面的函数可以替换控制器的 `on_ui_event`，演示一次点击如何更新分数和 HUD。
+Arena 场景把 `arena_hud.ui.toml` 挂在实体 #7 上，把 `arena_mode.rs` 挂在 Controller #8 上。实例的 `ui` 参数引用 #7 的 `falx.ui_document`。行为通过 `ctx.owner` 获取所属实体，通过 `ctx.properties` 读取参数。下面的函数可以替换控制器的 `on_ui_event`，演示一次点击如何更新分数和 HUD。
 
 ```rust
 fn on_ui_event(&mut self, ctx: &mut GameplayContext<'_>, event: &UiEvent) -> Result<()> {
@@ -291,10 +298,10 @@ fn basic_ops() -> falx_runtime::foundation::Result<()> {
 ```rust
 use falx_runtime::{
     ecs::{Component, Query, Res, Resource},
-    foundation::{Transform, WorldId},
+    foundation::WorldId,
     application::{Application, WorldCommand},
     fileloader::cooked::SceneAsset,
-    scene::{LocalTransform, WorldTransform},
+    scene::{Pose, WorldTransform},
 };
 
 #[derive(Component)]
@@ -303,11 +310,11 @@ struct SpeedX(f32);
 #[derive(Resource)]
 struct StepSeconds(f32);
 
-fn move_x(dt: Res<StepSeconds>, mut q: Query<(&SpeedX, &mut LocalTransform)>) {
+fn move_x(dt: Res<StepSeconds>, mut q: Query<(&SpeedX, &mut Pose)>) {
     for (speed, mut local) in &mut q {
         let dx = speed.0 * dt.0;
         if dx != 0.0 {
-            local.0.translation[0] += dx;
+            local.translation[0] += dx;
         }
     }
 }
@@ -320,7 +327,7 @@ impl WorldCommand for InstallMovement {
         let world = app.worlds.get_mut(&WorldId(1)).unwrap();
         world.ecs.insert_resource(StepSeconds(0.5));
         world.systems.add_systems(move_x);
-        world.ecs.spawn((LocalTransform(Transform::default()), SpeedX(3.0))).id()
+        world.ecs.spawn((Pose::default(), SpeedX(3.0))).id()
     }
 }
 
@@ -330,7 +337,7 @@ fn run_example() {
     let e = app.dispatch(InstallMovement);
     app.frame(0.5).unwrap();
     let world = &app.worlds[&WorldId(1)];
-    assert_eq!(world.ecs.get::<WorldTransform>(e).unwrap().model.w_axis.x, 1.5);
+    assert_eq!(world.ecs.get::<WorldTransform>(e).unwrap().matrix().w_axis.x, 1.5);
 }
 ```
 
@@ -412,7 +419,7 @@ fn run_example() {
 
 ## 10. 推荐阅读顺序与小练习
 
-1. 从 [Arena 的小球和灯光](../../../examples/gameplay-ui-demo/assets/scenes/arena.scene.toml)到 [控制器行为](../../../examples/gameplay-ui-demo/gameplay/arena_mode.rs)，先找出哪两行代码每帧改了小球和信标。
+1. 从 `arena.scene.toml` 中的小球和灯光到 控制器行为 `arena_mode.rs`，先找出哪两行代码每帧改了小球和信标。
 2. 在 [api.rs](../../../engine/runtime/gameplay/api.rs) 追踪 `find_entity`、`world_set_position`，回到 [scene.rs](../../../engine/runtime/scene/scene.rs) 查看实际数据类型。
 3. 连着读 [帧循环](../../../engine/runtime/application/application.rs)、[动画](../../../engine/runtime/scene/animation.rs)、[层级](../../../engine/runtime/scene/hierarchy.rs)和[同步](../../../engine/runtime/render/sync.rs#L94)。猜一猜静止场景只改灯的强度会发出哪些变化，再看[分桶单测](../../../engine/runtime/application/application.rs)。
 4. 想给一群敌人加血量，先试用 `GameplayProps` 保存单个对象的数值，再考虑写 `Health` 组件和批量查询。要跨图保存的是玩家分数时，用 `GameInstance`。要改血条时，用 `ctx.set_progress` 传入 0 到 1 的比例。

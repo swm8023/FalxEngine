@@ -95,7 +95,7 @@ flowchart LR
 
 [派生宏](../../../engine/macros/component/lib.rs)生成 [FalxComponent](../../../engine/runtime/fileloader/ecs_asset.rs) 的类型键、版本和属性描述。[组件注册表](../../../engine/runtime/scene/components/components.rs)中每个概念只注册一次。`PERSISTENT` 决定组件是否参与持久化，`#[falx(transient)]` 可排除整个组件或单个字段。临时字段重载后取默认值，仍占用运行内存。例如 `TransformAnimator` 保存动作、速度和播放选项，播放时间不写入文件。
 
-[文件转换](../../../engine/runtime/scene/components/persistence.rs)保留已有 `falx.*` 键、资产 UID 和材质槽。旧文件的 `Pose` 字段在安装时生成 `LocalTransform`，只查询和修改后者。`WorldTransform` 是层级传播的计算结果。每个文件实例独立寻址，卸载时连同实体映射一起释放。
+[组件持久化](../../../engine/runtime/scene/components/persistence.rs)使用稳定的 `falx.*` 键、资产 UID 和材质槽。`falx.transform` 直接对应 `Pose`，编辑和玩法都改这一份局部变换。层级系统由它计算 `WorldTransform`。挂载时每个文件实例独立解析实体引用，卸载时释放映射。
 
 [编辑器服务](../../../engine/editor/service/editor_service.rs)从编辑态 World 读组件，在应用事务前检查变换、父链、版本和引用。渲染预览和 Play 使用独立的 World。[组件面板](../../../engine/editor/ui/src/panels/ComponentInspector.tsx)与已有的专用属性控件共享编辑事务。逐实体格式、行为绑定和只读预览见[玩法与 UI](gameplay-and-ui.md)。
 
@@ -169,7 +169,7 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 [ecs 模块](../../../engine/runtime/ecs/ecs.rs)使用随引擎提供的 `bevy_ecs 0.20.1` 处理组件存储、层次关系（`ChildOf` 和 `Children`）、系统资源与变更追踪。需要跨世界保存的实体引用用 [EntityHandle](../../../engine/runtime/scene/scene.rs) 记录来源世界的实例号、实体索引和代数。
 
-`World` 采用纯组件化实体模型（`Name`、`LocalTransform`、`WorldTransform`、`ChildOf`/`Children`、`Visibility`、`MeshRenderer`、`Light`、`Camera`、`Environment`、`TransformAnimator`，以及 Play 模式下同世界共存的 ECS-UI 与 `GameplayTags`/`GameplayProps` 组件），每帧依次运行 TRS 节点动画、已注册的 `Schedule` 系统和层级矩阵传播，再向 `RenderScene` 提取两类增量。详细例子见 [ECS 入门与实现指南](ecs.md)。
+`World` 通过 `Pose`、`WorldTransform` 和 `ChildOf`/`Children` 保存实体的空间关系。模型、灯光、相机和行为按需要添加组件。Play 的 ECS-UI 和玩法组件共用这个 World。[帧调度](../../../engine/runtime/application/world_frame.rs)在角色动画和挂点更新后传播变换，提交 Level 与 Cell，更新选档、资源绑定与蒙皮，再提取 `RenderScene` 需要的增量。详细例子见 [ECS 入门与实现指南](ecs.md)。
 
 1. **`Transform` 桶**：仅同步 `WorldTransform` 发生变化的实体矩阵（高频路径，覆盖动画与层级拖动）。
 2. **`RenderState` 桶**：粗粒度同步渲染组件增删、可见性、材质槽绑定、光源与环境参数变化。
