@@ -13,6 +13,7 @@ import { ProfilerPanel } from "./profiler/ProfilerPanel";
 import { ProfilerSidebarPanel } from "./profiler/ProfilerSidebarPanel";
 import { EcsMonitorPanel } from "./EcsMonitorPanel";
 import { StreamingPanel } from "./StreamingPanel";
+import { VolumePanel } from "./volume/VolumePanel";
 
 let registered = false;
 
@@ -92,6 +93,15 @@ export function registerDefaultPanels(): void {
     icon: "folder",
     order: 10,
     render: ContentBrowserPanel,
+  });
+
+  panelRegistry.register({
+    id: "volume",
+    region: "bottom",
+    title: "Volume",
+    icon: "layers",
+    order: 15,
+    render: VolumePanel,
   });
 
   panelRegistry.register({

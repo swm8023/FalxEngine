@@ -6,6 +6,7 @@ import { ViewportStage } from "@/panels/ViewportStage";
 import { ProjectDialogs } from "@/dialogs/ProjectDialogs";
 import { ContextMenuOverlay } from "@/components/ContextMenu";
 import { registerDefaultPanels } from "@/panels/registerDefaultPanels";
+import { hasVolumeDrafts, refreshVolume, saveWithVolumeDrafts, useVolumeDesk, useVolumeIntegration } from "@/panels/volume/workspace";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
@@ -19,6 +20,7 @@ registerDefaultPanels();
 
 export const App: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  useVolumeIntegration();
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -71,6 +73,7 @@ export const App: React.FC = () => {
         if (!st.bridge || !st.snapshot.undo) return;
         st.bridge.undo();
         st.syncFromBridge();
+        refreshVolume();
       },
     });
     commandRegistry.register({
@@ -84,6 +87,7 @@ export const App: React.FC = () => {
         if (!st.bridge || !st.snapshot.redo) return;
         st.bridge.redo();
         st.syncFromBridge();
+        refreshVolume();
       },
     });
     commandRegistry.register({
@@ -123,7 +127,7 @@ export const App: React.FC = () => {
           return;
         }
         try {
-          await st.bridge.saveProject();
+          await saveWithVolumeDrafts(st.bridge);
           st.syncFromBridge();
           useConsoleStore.getState().push("工程已保存", "info");
         } catch (err) {
@@ -137,8 +141,9 @@ export const App: React.FC = () => {
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
-        if (!target.closest("#render-settings-panel, .ag-stage") || !(ev.ctrlKey || ev.metaKey)) return;
+        if (!target.closest("#render-settings-panel, .ag-stage, #volume-panel") || !(ev.ctrlKey || ev.metaKey)) return;
         if (ev.key.toLowerCase() === "s") target.blur();
+        else if (target.closest("#volume-panel")) return;
         else if (target instanceof HTMLInputElement && target.type === "number") return;
         else if (!["z", "y"].includes(ev.key.toLowerCase())) return;
       }
@@ -168,7 +173,7 @@ export const App: React.FC = () => {
       }
     };
     const protectDraft = (e: BeforeUnloadEvent) => {
-      if (hasDrafts(useGraphDocuments.getState())) e.preventDefault();
+      if (hasDrafts(useGraphDocuments.getState()) || hasVolumeDrafts(useVolumeDesk.getState())) e.preventDefault();
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("beforeunload", protectDraft);

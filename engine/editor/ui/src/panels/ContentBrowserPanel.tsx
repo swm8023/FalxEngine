@@ -9,6 +9,7 @@ import { DEFAULT_WORKBENCH_LAYOUT, useWorkbenchStore } from "@/core/workbenchSto
 import { useConsoleStore } from "@/core/consoleStore";
 import { thumbnailPipeline, type ThumbnailResult } from "@/core/thumbnailPipeline";
 import { KIND_STYLE, type AssetRecord } from "@/core/types";
+import { createVolume } from "./volume/workspace";
 
 type AssetRow = { asset: AssetRecord; clipGroup?: number };
 
@@ -230,6 +231,8 @@ export const ContentBrowserPanel: React.FC = () => {
   const ready = useEditorStore(s => s.ready);
   const newAnimationGraph = useEditorStore(s => s.newAnimationGraph);
   const canCreateGraph = useEditorStore(s => !!s.bridge?.animationGraph && !s.isReadOnly && s.playStatus === "editing");
+  const canCreateVolume = useEditorStore(s => !!s.bridge?.volume && !s.isReadOnly && s.playStatus === "editing")
+    && (currentFolder === "/assets" || currentFolder.startsWith("/assets/"));
   useEffect(() => {
     if (!ready || !bridge?.queryAssets) return;
     let live = true;
@@ -699,6 +702,8 @@ export const ContentBrowserPanel: React.FC = () => {
           <option value="ShaderLibrary">Shader</option>
           <option value="AnimationClip">动画</option>
           <option value="AnimationGraph">动画图</option>
+          <option value="VolumeType">Profile Definition</option>
+          <option value="VolumeProfile">Volume Profile</option>
         </select>
 
         <div
@@ -762,6 +767,10 @@ export const ContentBrowserPanel: React.FC = () => {
             { id: "cb-new-material", label: "新建材质 (.material.toml)", onClick: createMaterial },
             { id: "cb-new-scene", label: "新建场景 (.scene.toml)", onClick: createScene },
             { id: "cb-new-animation", label: "新建动画图 (.animgraph.json)", disabled: !canCreateGraph, onClick: () => newAnimationGraph() },
+            { id: "cb-new-volume-type", label: "新建 Profile Definition", disabled: !canCreateVolume,
+              onClick: () => createVolume("VolumeType", effectiveFolder) },
+            { id: "cb-new-volume-profile", label: "新建 Volume Profile", disabled: !canCreateVolume,
+              onClick: () => createVolume("VolumeProfile", effectiveFolder) },
             { divider: true },
             { id: "cb-new-folder", label: "新建文件夹", onClick: createFolder },
           ]}

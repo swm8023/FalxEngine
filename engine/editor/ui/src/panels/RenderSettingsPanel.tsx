@@ -9,6 +9,7 @@ import {
   type PostProcessSettings as Settings,
 } from "@/core/types";
 import "@/styles/renderSettings.css";
+import { showVolume } from "./volume/workspace";
 
 interface SliderProps {
   field: Parameter;
@@ -238,6 +239,10 @@ export const RenderSettingsPanel: React.FC = () => {
           </select>
         </div>
         <div className="pp-pipeline-hint">{lightingOption.summary}</div>
+        {bridge?.volume && <div className="pp-pipeline-hint">
+          后处理使用项目基线。查看视图的实际结果
+          <button className="btn xs ghost" onClick={() => showVolume("debug")}>Volume Debugger</button>
+        </div>}
       </div>
       <div className="pp-status">
         <div>

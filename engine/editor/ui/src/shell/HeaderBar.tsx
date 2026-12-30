@@ -7,6 +7,7 @@ import { ExportDialog } from "@/components/ExportDialog";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
+import { hasVolumeDrafts, refreshVolume, saveWithVolumeDrafts, showVolume, useVolumeDesk } from "@/panels/volume/workspace";
 import { useConsoleStore } from "@/core/consoleStore";
 import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import type { ExportBuildOptions } from "@/core/engineBridge";
@@ -52,7 +53,8 @@ export const HeaderBar: React.FC = () => {
   const graphUid = useEditorStore(s => graphTabUid(s.activeTabId));
   const graph = useGraphDocuments(docs => docs[graphUid]);
   const drafts = useGraphDocuments(hasDrafts);
-  const dirty = drafts || snapshot.dirty;
+  const volumeDrafts = useVolumeDesk(hasVolumeDrafts);
+  const dirty = drafts || volumeDrafts || snapshot.dirty;
   const [exportProfiler, setExportProfiler] = useState(false);
   const [exportProfilerPort, setExportProfilerPort] = useState(9100);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
@@ -64,7 +66,7 @@ export const HeaderBar: React.FC = () => {
       return;
     }
     try {
-      await bridge.saveProject();
+      await saveWithVolumeDrafts(bridge);
       syncFromBridge();
       pushLog("工程已保存", "info");
     } catch (err) {
@@ -76,6 +78,11 @@ export const HeaderBar: React.FC = () => {
 
   const runRescan = async () => {
     if (!bridge) return;
+    if (volumeDrafts) {
+      showVolume("profile");
+      pushLog("请先保存或丢弃 Volume 草稿，再重新扫描工程", "warn");
+      return;
+    }
     if (drafts) {
       pushLog("请先保存动画图或关闭草稿，再重新扫描工程", "warn");
       return;
@@ -110,6 +117,7 @@ export const HeaderBar: React.FC = () => {
     try {
       bridge.undo();
       syncFromBridge();
+      refreshVolume();
     } catch (err) {
       pushLog((err as Error).message, "error");
     }
@@ -121,6 +129,7 @@ export const HeaderBar: React.FC = () => {
     try {
       bridge.redo();
       syncFromBridge();
+      refreshVolume();
     } catch (err) {
       pushLog((err as Error).message, "error");
     }
@@ -261,6 +270,10 @@ export const HeaderBar: React.FC = () => {
             </>
           }
           items={[
+            { section: "Volume" },
+            { label: "Profile 编辑器", onClick: () => showVolume("profile") },
+            { label: "TOD 时间轴", onClick: () => showVolume("timeline") },
+            { label: "Volume Debugger", onClick: () => showVolume("debug") },
             { section: "工作区布局预设" },
             { id: "preset-default", label: "默认四区工作台", onClick: () => applyPreset("default") },
             { id: "preset-focus", label: "视口专注模式 (隐藏四周)", onClick: () => applyPreset("focus") },
