@@ -14,7 +14,7 @@ flowchart TD
   T06["T06: ECS 帧调度、流送重绑与派生姿态 [done]"]
   T07["T07: 场景 Cook、分区和发布校验 [done]"]
   T08["T08: Gameplay 注册、查询与覆盖 [running]"]
-  T09["T09: 多视口后处理与灯光提取 [running]"]
+  T09["T09: 多视口后处理与灯光提取 [done]"]
   T10["T10: 双编辑器服务和共享命令"]
   T11["T11: Profile 编辑、时间轴与调试器"]
   T12["T12: 拖放绑定、Inspector 与空间预览"]

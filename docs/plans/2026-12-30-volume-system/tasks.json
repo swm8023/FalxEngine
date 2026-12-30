@@ -298,7 +298,7 @@
         "T06"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t09",
       "worktree": ".worktree/volume-system-t09",
       "ownedFiles": [
@@ -316,7 +316,10 @@
       "verify": "cargo test --release --locked -p falx-runtime --lib volume && cargo test --release --locked -p falx-runtime --lib render::sync && cargo test --release --locked -p falx-runtime --lib post",
       "sessionId": "01a2c4a7-bfa7-7283-af26-76eb2c0c9c16",
       "lastMessageId": 1,
-      "baseCommit": "c720965870303d9d31bcd8ab7624a82a9a8ea3dd"
+      "baseCommit": "c720965870303d9d31bcd8ab7624a82a9a8ea3dd",
+      "commit": "0d7e4520af187f80d1b710f8e5d6a50ccfbf93a6",
+      "workerCommit": "9dbf85c91561c0ee6340857bb16e4c810ac24b5a",
+      "verification": "复跑 Release volume 63、render::sync 9、post 36 项通过。完整运行时库 530 项通过，默认忽略的两项基准单跑通过。双视图环境倍率得到 60 和 120，撤销恢复 100 和 200，临时景深释放回到当前雨天 12 米。FakeDevice 下验证渲染图、历史、阴影和上传数据。独立的玩法开关因子由 T08 接入，实机对拍由 T13 验证。"
     },
     {
       "id": "T10",
