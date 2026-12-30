@@ -1,4 +1,6 @@
-//! Exercise the shipped behavior and HUD without requiring the locally imported art.
+//! Exercise the local behavior and HUD without requiring the imported art.
+#![cfg(local_college_roam)]
+
 #[path = "../../../../examples/college-office/gameplay/roam.rs"]
 mod roam;
 use falx_build::{

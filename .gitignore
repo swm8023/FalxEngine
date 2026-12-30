@@ -5,32 +5,8 @@
 /tmp/
 /node_modules/
 /.worktree/
-# Only the authored tour is shared. The imported office and its art stay local.
-/examples/college-office/**
-!/examples/college-office/gameplay/
-!/examples/college-office/gameplay/roam.rs
-!/examples/college-office/gameplay/roam.rs.meta
-!/examples/college-office/mobile/
-!/examples/college-office/mobile/office.shader.toml
-!/examples/college-office/mobile/office.wesl
-!/examples/college-office/assets/
-!/examples/college-office/assets/ui/
-!/examples/college-office/assets/ui/roam.ui.toml
-!/examples/college-office/assets/ui/tour_sc.ttf
-!/examples/college-office/assets/ui/tour_sc.ttf.meta
-!/examples/college-office/assets/ui/tour_sc.LICENSE.txt
-# Local project with private assets and scripts.
-/examples/starfall-front/
-# Rebuild the converted Hidden Alley and workshop with engine/tools/after_rain/assemble.py.
-/examples/after-the-rain/assets/meshes/
-/examples/after-the-rain/assets/models/alley/
-/examples/after-the-rain/assets/materials/alley/
-# The rain material binds the generated asphalt map and selected ripple quality.
-/examples/after-the-rain/assets/materials/rain/puddle.material.toml
-/examples/after-the-rain/assets/materials/rain/puddle.material.toml.meta
-/examples/after-the-rain/assets/textures/alley/
-/examples/after-the-rain/assets/scenes/main.scene.toml
-/examples/after-the-rain/assets/env/street.hdr*
+# Example projects, including their sources and assets, stay on the local machine.
+/examples/
 .falx/
 __pycache__/
 *.pyc

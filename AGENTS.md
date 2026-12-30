@@ -7,13 +7,13 @@
 | 路径 | 性质 | 用途与边界 |
 | --- | --- | --- |
 | `engine/` | 受控源码 | 引擎全部核心实现与工具链（详见下表） |
-| `examples/` | 样例工程 | 目录式样例工程，仅放工程源码与资产；各工程派生缓存一律在 `<example>/.falx/`（已忽略，可重建）；**禁止在示例目录内放编辑器启动脚本** |
+| `examples/` | 忽略 / 本机私有 | 所有样例工程和资产仅保存在本机。各工程的可重建缓存放在 `<example>/.falx/`。**禁止在示例目录内放编辑器启动脚本** |
 | `docs/` | 受控文档 | `wiki/` 长期引擎知识库；`scope/` 架构与功能规格；`plans/` 历史实施计划；`design/` 设计原型与评审；`user/git-preferences.md` Git 工作流偏好 |
 | `.cargo/` | 受控配置 | Cargo 全局构建配置（如 `wasm32-unknown-unknown` SIMD128 参数） |
-| `restart_editor.ps1` | 受控脚本 | **唯一核心编辑器启动/重启脚本**：统一 Release 编译并复用根目录 `target/`；默认启动 Windows 桌面端 + 本地开发服务，传 `-Web` 切换浏览器模式，传 `-NoOpen` 仅启服务 |
+| `restart_editor.ps1` | 受控脚本 | **唯一核心编辑器启动/重启脚本**，使用 Release 编译并复用当前工作树根目录的 `target/`。默认启动 Windows 桌面端 + 本地开发服务，传 `-Web` 切换浏览器模式，传 `-NoOpen` 仅启服务 |
 | `build_editor.ps1` | 受控脚本 | 通过 Release 版 `falx-cli` 构建 Windows 共享运行时桌面端至 `dist/editor-win/` |
 | `editor-<example>.cmd` | 受控脚本 | 仓库根目录各 example 专属可双击入口，仅作薄壳转发 `-Project examples/<name>` 及附加参数给 `restart_editor.ps1` |
-| `target/` | 忽略 / 可重建 | **唯一 Cargo 编译输出根目录**，正常仅保留 4 端 `release/` 子树与工具链按需生成的 `gameplay/`、`falx-export/` |
+| `target/` | 忽略 / 可重建 | **当前 Git 工作树唯一的 Cargo 编译输出根目录**，正常仅保留 4 端 `release/` 子树与工具链按需生成的 `gameplay/`、`falx-export/` |
 | `build/` | 忽略 / 混合 | 构建期暂存与验证目录：`build/android-signing/` 存 Android 调试签名密钥（**禁止随意删除**）；`build/editor-dev/`、`build/editor-ui/` 为可重建缓存；`build/verification/` 为**唯一临时验证目录** |
 | `dist/` | 忽略 / 可重建 | 现行分发输出目录：仅保留 `dist/editor/`（静态 Web 编辑器）与 `dist/editor-win/`（Windows 桌面编辑器），禁止堆积临时导出包、旧版副本或对比截图 |
 | `.falx/`（仓库根） | 忽略 / 本机私有 | **本机私有环境配置**（含 `.falx/.env.local`，如 `FALX_EDITOR_ALLOWED_HOST`）；**清理缓存时禁止删除仓库根目录 `.falx/`** |
@@ -34,13 +34,14 @@
 
 ### `examples/` 目录现状与规则
 
-- **入库基准示例**：`small-scene`、`pbr`、`gameplay-ui-demo`、`shader-material-v2-demo`、`world-streaming-demo`。
-- **含本地资产示例**：`college-office`（仅 `gameplay/`、`mobile/`、`assets/ui/` 入库，其余资产本地忽略）、`starfall-front`（本机独立示例，未纳入 Git）。
+- 仓库根目录的 `examples/` 整体忽略。所有现有和新增样例的工程配置、源码、素材、工具和文档都仅保存在本机，禁止通过 Git 或 Git LFS 提交。
+- 保留本机样例，清理缓存或切换工作树时不得删除、覆盖。运行依赖样例的命令前先确认对应工程存在，新克隆的仓库不包含样例。
 - 新增 example 如需一键启动编辑器，**只能在仓库根目录新增对应的 `editor-<example>.cmd`**（转发调用 `restart_editor.ps1`），不得在示例目录内部编写或拷贝 `open_editor.cmd`、`restart_editor.ps1` 等启动脚本。
 
-## 2. Rust 编译铁律（仅允许 Release + 统一 `target/`）
+## 2. Rust 编译铁律（仅允许 Release）
 
-1. **所有人工与 AI 执行的 Cargo 命令一律使用 `--release` 且复用仓库根目录 `target/`**：
+1. **所有 Cargo 命令一律使用 `--release`。** 每个工作树独立使用自身根目录下的 `target/`，供该工作树内的构建和测试共用。
+
    ```powershell
    cargo run --release --locked -- editor --project examples/small-scene
    cargo run --release --locked -- build
@@ -51,7 +52,7 @@
 2. **禁止生成冗余构建缓存**：
    - **禁止**运行不带 `--release` 的 `cargo build`、`cargo run`、`cargo test`、`cargo check`、`cargo clippy`（杜绝 `target/debug/` 膨胀）。
    - **禁止**使用 `build-editor-win --debug` 或 `editor-debug` profile。
-   - **禁止**通过 `--target-dir` 另建自定义编译目录（如 `target/gfx-cli`、`target/editor-win`、`target/flat-android`、`target/web-simd` 或示例 `.falx/editor-tools` 等）；所有自动化测试的 `FALX_TEST_TARGET_DIR` 默认均为 `target`。
+   - **禁止**通过 `--target-dir`、环境变量或 Cargo 配置另建自定义编译目录（如 `target/gfx-cli`、`target/editor-win`、`target/flat-android`、`target/web-simd` 或示例 `.falx/editor-tools` 等）。自动化测试的 `FALX_TEST_TARGET_DIR` 默认使用当前工作树的 `target`。
    - **禁止**直接在 `target/` 下调用 `rustc` 产出散落的探针 `.exe`、`.pdb`、`.wasm`、`.rmeta`、`.log` 或创建 `*-baseline`、`*-probe` 子目录。
 3. **正常 `target/` 结构**：
    - `target/release/`（主机工具与桌面构建）

@@ -4,6 +4,10 @@ FalxEngine 是浏览器优先的 Rust 跨平台 3D 游戏引擎框架。浏览�
 
 ## 启动编辑器
 
+仓库根目录的 `examples/` 只保存在本机。新克隆的工作树中请用 `.\restart_editor.ps1 -Project <本地工程目录>` 指定已有的 Falx 工程。下文的样例入口、依赖样例的测试和生成工具需要对应工程在本机就位。清理忽略文件时请保护整个 `examples/` 目录。
+
+设计文档中的 WebP 和 WebM 媒体由 Git LFS 管理。初次使用时执行 `git lfs install`，已有克隆可用 `git lfs pull` 拉取当前版本的媒体。
+
 安装 Rust stable、Node.js（含 npm）和支持 WebGPU、Wasm SIMD128 的浏览器。首次使用时，在仓库根目录安装编译目标和前端依赖。
 
 ```powershell

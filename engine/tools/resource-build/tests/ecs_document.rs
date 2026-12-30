@@ -65,7 +65,11 @@ fn reject_obsolete_and_invalid() {
 }
 
 #[test]
-fn shipped_assets_load_and_cook() {
+#[cfg_attr(
+    not(local_scene_examples),
+    ignore = "requires local scene and UI examples"
+)]
+fn local_assets_load_and_cook() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
     for name in [
         "small-scene/assets/scenes/main",
@@ -366,7 +370,11 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
 }
 
 #[test]
-fn tracked_examples_match_compact_toml_and_preserve_cooked_semantics() {
+#[cfg_attr(
+    not(local_document_examples),
+    ignore = "requires local example projects"
+)]
+fn local_examples_match_compact_toml_and_preserve_cooked_semantics() {
     use falx_build::{
         material_v2::MaterialTomlV2,
         mesh_source::{encode_model, model_path, parse_model},
@@ -375,7 +383,7 @@ fn tracked_examples_match_compact_toml_and_preserve_cooked_semantics() {
     };
     use falx_runtime::scene::components::MeshRendererSpec;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../");
-    let tracked = [
+    let documents = [
         "examples/college-office/assets/ui/roam.ui.toml",
         "examples/college-office/assets/ui/tour_sc.ttf.meta",
         "examples/college-office/gameplay/roam.rs.meta",
@@ -454,7 +462,7 @@ fn tracked_examples_match_compact_toml_and_preserve_cooked_semantics() {
     ];
 
     let mut models = std::collections::BTreeMap::new();
-    for rel in tracked {
+    for rel in documents {
         let full = root.join(rel);
         let raw = std::fs::read(&full).unwrap_or_else(|e| panic!("read {rel}: {e}"));
         let raw_lf = String::from_utf8(raw.clone())
@@ -530,7 +538,7 @@ fn tracked_examples_match_compact_toml_and_preserve_cooked_semantics() {
             assert_eq!(reparsed.to_toml_bytes().unwrap(), out, "non-idempotent render settings: {rel}");
             out
         } else {
-            panic!("unexpected tracked file kind: {rel}");
+            panic!("unexpected example file kind: {rel}");
         };
 
         assert_eq!(
