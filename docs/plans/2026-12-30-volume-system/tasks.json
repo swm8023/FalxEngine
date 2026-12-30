@@ -287,7 +287,7 @@
       ],
       "verify": "cargo test --release --locked -p falx-runtime -p falx-gameplay --lib volume && cargo test --release --locked -p falx-cli gameplay && cargo check --release --locked -p falx-gameplay --features module && cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-gameplay",
       "sessionId": "01a2c4a7-ae49-7a10-9ab2-bd0414a2d643",
-      "lastMessageId": 1,
+      "lastMessageId": 2,
       "baseCommit": "c720965870303d9d31bcd8ab7624a82a9a8ea3dd"
     },
     {
