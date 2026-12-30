@@ -1,4 +1,4 @@
-use crate::animation_graph;
+use crate::{animation_graph, volume};
 use crate::ibl::companion_paths;
 use crate::import_gltf::import_gltf;
 use crate::material_v2::{
@@ -21,6 +21,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod animation;
 
+// Single-record callers without an in-memory registry can also cook from
+// an uncached, read-only workspace.
+pub(crate) fn store_registry(store: &dyn WorkspaceStore) -> Result<AssetRegistry> {
+    if let Ok(data) = store.read_file(".falx/registry.json")
+        && let Ok(index) = AssetRegistry::from_json_bytes(&data)
+    {
+        return Ok(index);
+    }
+    Ok(scan_store_with_options(store, false, false)?.0)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AssetRecord {
     pub uid: AssetUid,
@@ -40,6 +51,9 @@ pub struct AssetRecord {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AssetRegistry {
+    /// Engine and Gameplay descriptors injected by the host. No executable data.
+    #[serde(default, skip_serializing_if = "volume::VolumeRegistry::is_empty")]
+    pub volume: volume::VolumeRegistry,
     /// Authoring-only data, separate from the downloadable geometry namespace.
     #[serde(skip)]
     pub models: BTreeMap<AssetUid, falx_runtime::scene::components::MeshDefinition>,
@@ -63,6 +77,15 @@ impl AssetRegistry {
     }
 
     pub fn insert(&mut self, record: AssetRecord) -> Result<()> {
+        if let Some(old) = self.get(record.uid)
+            && (old.kind.is_volume() || record.kind.is_volume())
+            && (old.source_file != record.source_file || old.kind != record.kind)
+        {
+            return Err(Error(format!(
+                "duplicate volume UID {} in {} and {}",
+                record.uid, old.source_file, record.source_file
+            )));
+        }
         if let Some(existing) = self.path_to_uid.get(record.package_path.as_str()) {
             ensure(
                 *existing == record.uid,
@@ -330,6 +353,8 @@ pub fn scan_workspace(
                 source_hash,
                 is_builtin: false,
             })?;
+        } else if volume::kind(&lower).is_some() {
+            volume::register(&mut registry, &rel_path, source_bytes, source_hash)?;
         } else if lower.ends_with(animation_graph::EXT) {
             animation_graph::register(&mut registry, &rel_path, source_bytes, source_hash)?;
         } else if lower.ends_with(".anim.toml") {
@@ -616,6 +641,13 @@ pub fn scan_store_with_options(
                 source_hash,
                 is_builtin: false,
             })?;
+        } else if volume::kind(&lower).is_some() {
+            volume::register(
+                &mut registry,
+                &rel_path,
+                &store.read_file(&rel_path)?,
+                source_hash,
+            )?;
         } else if lower.ends_with(animation_graph::EXT) {
             animation_graph::register(
                 &mut registry,
@@ -825,6 +857,10 @@ pub fn find_referencers_in_store(
                 .ok()
                 .and_then(|b| crate::project::ProjectManifest::parse(&b).ok())
                 .is_some_and(|m| m.referenced_uids().contains(&target_uid))
+        } else if volume::kind(&lower).is_some() {
+            store
+                .read_file(&path)
+                .is_ok_and(|data| volume::references(&path, &data, target_uid))
         } else if lower.ends_with(animation_graph::EXT) {
             store
                 .read_file(&path)
@@ -884,6 +920,8 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
         let matched = if path == "project.toml" {
             crate::project::ProjectManifest::parse(bytes)
                 .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
+        } else if volume::kind(&lower).is_some() {
+            volume::references(path, bytes, target_uid)
         } else if lower.ends_with(animation_graph::EXT) {
             animation_graph::references(path, bytes, target_uid)
         } else if lower.ends_with(".mesh.toml") {

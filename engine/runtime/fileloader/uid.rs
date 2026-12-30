@@ -284,6 +284,8 @@ pub enum ResourceKind {
     WorldManifest = 11,
     Cell = 12,
     AnimationGraph = 13,
+    VolumeType = 14,
+    VolumeProfile = 15,
 }
 
 impl ResourceKind {
@@ -302,8 +304,14 @@ impl ResourceKind {
             11 => Ok(Self::WorldManifest),
             12 => Ok(Self::Cell),
             13 => Ok(Self::AnimationGraph),
+            14 => Ok(Self::VolumeType),
+            15 => Ok(Self::VolumeProfile),
             _ => Err(Error(format!("unknown resource kind {v}"))),
         }
+    }
+
+    pub fn is_volume(self) -> bool {
+        matches!(self, Self::VolumeType | Self::VolumeProfile)
     }
 }
 
@@ -456,5 +464,34 @@ mod tests {
 fn animation_graph_has_a_distinct_wire_kind() {
     let kind = ResourceKind::from_u32(13).expect("animation graph wire tag");
     assert_eq!(serde_json::json!(kind), "AnimationGraph");
-    assert!(ResourceKind::from_u32(14).is_err());
+}
+
+#[test]
+fn volume_wire_kinds_append_to_existing_package_tags() {
+    for (i, name) in [
+        "Scene",
+        "Mesh",
+        "Texture",
+        "Ibl",
+        "Material",
+        "ShaderLibrary",
+        "AnimationClip",
+        "UiLayout",
+        "Behavior",
+        "Font",
+        "WorldManifest",
+        "Cell",
+        "AnimationGraph",
+        "VolumeType",
+        "VolumeProfile",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tag = i as u32 + 1;
+        let kind = ResourceKind::from_u32(tag).unwrap();
+        assert_eq!(kind as u32, tag);
+        assert_eq!(serde_json::json!(kind), *name);
+    }
+    assert!(ResourceKind::from_u32(16).is_err());
 }

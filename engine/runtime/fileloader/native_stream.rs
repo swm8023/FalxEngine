@@ -83,7 +83,7 @@ impl NativeSource {
                     .assets
                     .get(&uid)
                     .ok_or_else(|| Error(format!("asset {uid} absent from release")))?;
-                let mut asset = CookedAsset::decode_auto(&session.object(item)?)?;
+                let mut asset = CookedAsset::decode_auto(&session.object(item)?)?.check_uid(uid)?;
                 if let CookedAsset::Scene(scene) = &mut asset {
                     let boot = &session.manifest.boot;
                     scene.post_process = boot.cloud.as_ref().unwrap().post_process;

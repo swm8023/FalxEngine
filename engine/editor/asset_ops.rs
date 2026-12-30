@@ -259,6 +259,11 @@ pub fn move_or_rename_asset(
     )?;
     validate_path(new_rel_path)?;
     ensure(
+        falx_build::volume::kind(&new_rel_path.to_ascii_lowercase())
+            == rec.kind.is_volume().then_some(rec.kind),
+        "Volume 资产必须保留对应的 .volume-type.toml 或 .volume.toml 扩展名",
+    )?;
+    ensure(
         (rec.kind == ResourceKind::AnimationGraph)
             == crate::service::animation_graph::is_graph_path(new_rel_path),
         "动画图必须保留 .animgraph.json 扩展名",
@@ -1388,6 +1393,11 @@ fn cook_streaming_queue(
                     ResourceKind::AnimationGraph => {
                         if let Some((_, program)) = store.get_animation_graph_by_uid(uid) {
                             queue.extend(program.assets().map(|(id, _)| id));
+                        }
+                    }
+                    ResourceKind::VolumeType | ResourceKind::VolumeProfile => {
+                        if let Some((_, asset)) = store.volume_by_uid(uid, rec.kind) {
+                            queue.extend(asset.dependencies.keys().copied());
                         }
                     }
                     _ => {}

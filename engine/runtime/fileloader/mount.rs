@@ -151,7 +151,7 @@ pub trait CookedAssetSource {
     fn load_cooked<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, CookedAsset> {
         Box::pin(async move {
             let bytes = self.read_cooked_bytes(uid).await?;
-            CookedAsset::decode_auto(&bytes)
+            CookedAsset::decode_auto(&bytes)?.check_uid(uid)
         })
     }
 }
@@ -819,7 +819,7 @@ impl MultiMountLoader {
                         .ok_or_else(|| Error(format!("missing resource {uid}")))?;
                     mount.read_entry_bytes(uid).await?
                 };
-                let cooked = Arc::new(CookedAsset::decode(kind, &bytes)?);
+                let cooked = Arc::new(CookedAsset::decode(kind, &bytes)?.check_uid(uid)?);
                 self.cache.insert(uid, (hash, cooked));
             }
             result.push((uid, self.cache[&uid].1.clone()));
@@ -848,7 +848,7 @@ impl MultiMountLoader {
                 .ok_or_else(|| Error(format!("missing resource {uid}")))?;
             let kind = meta.kind;
             let bytes = mount.read_entry_bytes(uid).await?;
-            CookedAsset::decode(kind, &bytes)
+            CookedAsset::decode(kind, &bytes)?.check_uid(uid)
         })
     }
 

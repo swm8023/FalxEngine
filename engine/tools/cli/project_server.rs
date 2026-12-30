@@ -414,6 +414,13 @@ impl ProjectServer {
         record: &AssetRecord,
         platform: CookPlatform,
     ) -> falx_runtime::foundation::Result<String> {
+        if record.kind.is_volume() {
+            return falx_build::volume::rule_hash(
+                &self.state.read().unwrap().registry,
+                record,
+                |p| self.store.read_file(p),
+            );
+        }
         let mut rule = record_rule_hash(&self.store, record, platform)?;
         if matches!(record.kind, ResourceKind::Scene | ResourceKind::UiLayout) {
             let state = self.state.read().unwrap();
@@ -530,8 +537,14 @@ impl ProjectServer {
             self.cook_counter
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-            let mut cooked =
-                cook_record_uncached(&self.store, &record, platform).map_err(|e| e.0)?;
+            let mut cooked = if record.kind.is_volume() {
+                falx_build::volume::cook(&self.state.read().unwrap().registry, &record, |p| {
+                    self.store.read_file(p)
+                })
+            } else {
+                cook_record_uncached(&self.store, &record, platform)
+            }
+            .map_err(|e| e.0)?;
             if matches!(record.kind, ResourceKind::Scene | ResourceKind::UiLayout) {
                 falx_build::cook::resolve_bindings(
                     &mut cooked,
@@ -1611,6 +1624,14 @@ impl ProjectServer {
                 _ => return HttpResponse::text(404, "movable asset not found"),
             }
         };
+        if falx_build::volume::kind(&req.new_path.to_ascii_lowercase())
+            != record.kind.is_volume().then_some(record.kind)
+        {
+            return HttpResponse::text(
+                400,
+                "Volume 资产必须保留对应的 .volume-type.toml 或 .volume.toml 扩展名",
+            );
+        }
         if (record.kind == ResourceKind::AnimationGraph)
             != animation_graph::is_graph_path(&req.new_path)
         {

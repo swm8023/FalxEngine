@@ -448,6 +448,30 @@ impl ProjectServer {
                     ResourceKind::UiLayout => {
                         refs.extend(UiLayoutToml::parse(path, &bytes)?.referenced_uids())
                     }
+                    ResourceKind::VolumeType | ResourceKind::VolumeProfile => {
+                        let source = falx_build::volume::parse_source(path, &bytes)?;
+                        if source.uid()? != rec.uid || source.kind() != rec.kind {
+                            return Err(format!("{path}: volume UID or kind mismatch").into());
+                        }
+                        refs.extend(source.references(&state.registry.volume));
+                        registry.volume = state.registry.volume.clone();
+                        // Include only the referenced dynamic descriptions for
+                        // local validation of unsaved profile edits.
+                        if rec.kind == ResourceKind::VolumeProfile {
+                            let types = refs
+                                .iter()
+                                .filter_map(|id| state.registry.get(*id))
+                                .filter(|r| r.kind == ResourceKind::VolumeType)
+                                .collect::<Vec<_>>();
+                            for ty in types {
+                                let file = &ty.source_file;
+                                let data = self.store.read_file(file)?;
+                                let description = falx_build::volume::parse_source(file, &data)?;
+                                refs.extend(description.references(&registry.volume));
+                                files.insert(file.clone(), String::from_utf8(data)?);
+                            }
+                        }
+                    }
                     ResourceKind::AnimationGraph => {
                         let graph = animation_graph::parse_source(path, &bytes)?;
                         if graph.uid != rec.uid {

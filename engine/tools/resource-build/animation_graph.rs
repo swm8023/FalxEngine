@@ -1,8 +1,5 @@
 //! Native animation graph source, dependency validation and Cook.
-use crate::{
-    registry::{AssetRecord, AssetRegistry, scan_store_with_options, source_to_package_path},
-    store::WorkspaceStore,
-};
+use crate::registry::{AssetRecord, AssetRegistry, source_to_package_path};
 use falx_runtime::{
     animation::{GraphSource, Player, Program},
     fileloader::{
@@ -55,17 +52,6 @@ pub(crate) fn register(
 
 pub(crate) fn references(path: &str, bytes: &[u8], uid: AssetUid) -> bool {
     parse(path, bytes).is_ok_and(|s| s.skeleton == uid || s.clips.iter().any(|c| c.asset == uid))
-}
-
-// Single-record callers such as the project server have no in-memory registry
-// parameter. Prefer the scan index and allow an uncached read-only workspace.
-pub(crate) fn store_registry(store: &dyn WorkspaceStore) -> Result<AssetRegistry> {
-    if let Ok(data) = store.read_file(".falx/registry.json")
-        && let Ok(index) = AssetRegistry::from_json_bytes(&data)
-    {
-        return Ok(index);
-    }
-    Ok(scan_store_with_options(store, false, false)?.0)
 }
 
 fn checked_source(

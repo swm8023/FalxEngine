@@ -7,7 +7,8 @@ use crate::meta::{
     AssetMeta, CookPlatform, MetaKind, TEXTURE_SETTINGS_PATH, TextureMeta, TextureSettings,
 };
 use crate::project::{AnimationToml, ProjectManifest, SceneToml, UiLayoutToml};
-use crate::registry::{AssetRecord, AssetRegistry};
+use crate::registry::{AssetRecord, AssetRegistry, store_registry};
+use crate::volume;
 use crate::store::WorkspaceStore;
 #[cfg(not(target_arch = "wasm32"))]
 use falx_runtime::fileloader::cooked::{FCOOK_ZSTD_MAGIC, is_zstd_fcook};
@@ -167,9 +168,11 @@ pub fn record_rule_hash(
             record.kind,
             meta.rule_hash_with_settings(platform, &TextureSettings::load(store)?),
         ))
+    } else if record.kind.is_volume() {
+        volume::rule_hash(&store_registry(store)?, record, |p| store.read_file(p))
     } else if record.kind == ResourceKind::AnimationGraph {
         animation_graph::rule_hash(
-            &animation_graph::store_registry(store)?,
+            &store_registry(store)?,
             record,
             &store.read_file(&record.source_file)?,
             |path| store.file_hash_prefix(path),
@@ -191,8 +194,11 @@ pub fn cook_record_uncached(
     if record.is_builtin {
         return cook_builtin(record.uid);
     }
+    if record.kind.is_volume() {
+        return volume::cook(&store_registry(store)?, record, |p| store.read_file(p));
+    }
     if record.kind == ResourceKind::AnimationGraph {
-        let registry = animation_graph::store_registry(store)?;
+        let registry = store_registry(store)?;
         let bytes = store.read_file(&record.source_file)?;
         return animation_graph::cook(&registry, record, &bytes, |uid| {
             cook_record_uncached(store, &registry.records[&uid], platform)
@@ -504,7 +510,9 @@ impl<'a> DiskCooker<'a> {
         let graph = (record.kind == ResourceKind::AnimationGraph)
             .then(|| self.store.read_file(&record.source_file))
             .transpose()?;
-        let rule_hash = if let Some(bytes) = &graph {
+        let rule_hash = if record.kind.is_volume() {
+            volume::rule_hash(self.registry, &record, |p| self.store.read_file(p))?
+        } else if let Some(bytes) = &graph {
             animation_graph::rule_hash(self.registry, &record, bytes, |p| {
                 self.store.file_hash_prefix(p)
             })?
@@ -534,7 +542,9 @@ impl<'a> DiskCooker<'a> {
             return Ok((record.kind, bytes, entry.content_hash));
         }
 
-        let cooked = if let Some(bytes) = graph {
+        let cooked = if record.kind.is_volume() {
+            volume::cook(self.registry, &record, |p| self.store.read_file(p))?
+        } else if let Some(bytes) = graph {
             let registry = self.registry;
             animation_graph::cook(registry, &record, &bytes, |dep| {
                 self.cook_uid(dep, platform)
@@ -703,6 +713,13 @@ impl<'a> LazyCooker<'a> {
             .map(Option::unwrap_or_default)
     }
 
+    fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| Error(format!("missing workspace file {path}")))
+    }
+
     fn rule_hash(&self, record: &AssetRecord, platform: CookPlatform) -> Result<String> {
         if let Some(meta_path) = &record.meta_file {
             let meta_bytes = self
@@ -714,6 +731,8 @@ impl<'a> LazyCooker<'a> {
                 AssetMeta::parse(meta_path, meta_bytes)?
                     .rule_hash_with_settings(platform, &self.texture_settings()?),
             ))
+        } else if record.kind.is_volume() {
+            volume::rule_hash(self.registry, record, |p| self.read_file(p))
         } else if record.kind == ResourceKind::AnimationGraph {
             let read = |path: &str| {
                 self.files
@@ -844,6 +863,9 @@ impl<'a> LazyCooker<'a> {
     }
 
     fn cook_uncached(&self, record: &AssetRecord, platform: CookPlatform) -> Result<CookedAsset> {
+        if record.kind.is_volume() {
+            return volume::cook(self.registry, record, |p| self.read_file(p));
+        }
         if record.meta_file.is_none() && record.kind == ResourceKind::Material {
             let graph = MaterialInheritanceGraph::from_files(self.files)?;
             let resolved = graph.resolve(record.uid, MaterialRenderState::default(), |_| false)?;
@@ -858,12 +880,7 @@ impl<'a> LazyCooker<'a> {
             src_bytes,
             platform,
             &self.texture_settings()?,
-            &|p| {
-                self.files
-                    .get(p)
-                    .cloned()
-                    .ok_or_else(|| Error(format!("missing workspace file {p}")))
-            },
+            &|p| self.read_file(p),
             &|path, _| Ok(self.files.get(path)),
         )
     }

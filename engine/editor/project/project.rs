@@ -569,6 +569,9 @@ impl DirectoryProject {
         }
         next.models.extend(delta.models);
         next.model_hashes.extend(delta.model_hashes);
+        if !delta.volume.is_empty() {
+            next.volume = delta.volume;
+        }
         // Release old names before installing replacements (including path swaps).
         for id in removed.iter().chain(delta.records.keys()) {
             if let Some(old) = next.records.remove(id) {
@@ -654,7 +657,8 @@ impl DirectoryProject {
             self.refresh_file_hashes();
             return Ok(vec![]);
         }
-        let (registry, created) = scan_workspace(&mut self.files)?;
+        let (mut registry, created) = scan_workspace(&mut self.files)?;
+        registry.volume = std::mem::take(&mut self.registry.volume);
         self.registry = registry;
         self.collect_scan_hashes();
         self.refresh_registry_file()?;

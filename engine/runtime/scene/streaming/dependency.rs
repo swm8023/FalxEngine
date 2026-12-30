@@ -3,14 +3,15 @@
 //! `falx.load_mode`, unified `falx.lod` (`entry_lod`), and `SoftAssetRef` exclusion.
 
 use crate::fileloader::{
-    ecs_asset::{Document, Record},
+    ecs_asset::{Document, FalxComponent, Record},
     uid::{AssetUid, ResourceKind},
     world_format::CellAsset,
 };
 use crate::residency::AssetLoadMode;
 use crate::scene::components::{
     AnimatorSpec, Behaviors, CellBox, CellBoxMode, EnvironmentSpec, Hierarchy, Lightmap,
-    LoadModeSpec, LodSpec, MeshDefinition, MeshRendererSpec, UiDocument, Visible, registry,
+    LoadModeSpec, LodSpec, MeshDefinition, MeshRendererSpec, UiDocument, Visible, Volume,
+    VolumeProfileBinding, VolumeShape, VolumeShapeKind, registry,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -98,6 +99,8 @@ impl Document {
                 }
             } else if mode == AssetLoadMode::AlwaysResident {
                 ids.extend(e.startup_dependencies());
+            } else {
+                ids.extend(e.volume_baseline());
             }
         }
         ids.into_iter().collect()
@@ -105,6 +108,18 @@ impl Document {
 }
 
 impl Record {
+    /// Only the default Global profile gates startup. Weather transitions and
+    /// local volumes use their own requests, including when stored in Cell 0.
+    pub fn volume_baseline(&self) -> Option<AssetUid> {
+        let binding = self.read::<VolumeProfileBinding>().ok()??;
+        if !self.read::<Volume>().ok()??.enabled
+            || self.read::<VolumeShape>().ok()?.unwrap_or_default().kind != VolumeShapeKind::Global
+        {
+            return None;
+        }
+        binding.default_profile.filter(|uid| !uid.is_nil())
+    }
+
     pub fn load_mode(&self) -> AssetLoadMode {
         self.read::<LoadModeSpec>()
             .ok()
@@ -142,6 +157,7 @@ impl Record {
         models: &BTreeMap<AssetUid, MeshDefinition>,
     ) -> BTreeSet<AssetUid> {
         let mut ids = BTreeSet::new();
+        ids.extend(self.volume_baseline());
         if let Ok(Some(behaviors)) = self.read::<Behaviors>() {
             for b in behaviors.bindings {
                 if !b.behavior.is_nil() {
@@ -191,6 +207,9 @@ impl Record {
         }
         if let Ok(Some(ui)) = self.read::<UiDocument>() {
             push(ui.asset, ResourceKind::UiLayout);
+        }
+        if let Some(profile) = self.volume_baseline() {
+            push(profile, ResourceKind::VolumeProfile);
         }
         let should_stream_render = match self.load_mode() {
             AssetLoadMode::AlwaysResident => true,
@@ -275,6 +294,12 @@ impl Record {
         let reg = registry();
         for (key, v) in &self.components {
             if !include(key) {
+                continue;
+            }
+            if key == VolumeProfileBinding::KEY {
+                if let Ok(Some(binding)) = self.read::<VolumeProfileBinding>() {
+                    ids.extend(binding.profile_uids().filter(|uid| !uid.is_nil()));
+                }
                 continue;
             }
             if let Ok(desc) = reg.get(key) {

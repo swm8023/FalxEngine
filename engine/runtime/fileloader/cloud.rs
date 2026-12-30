@@ -144,7 +144,7 @@ impl BoundServer {
             tag == format!("\"{}\"", hex_encode(&digest)),
             "cloud asset digest mismatch",
         )?;
-        let asset = CookedAsset::decode_auto(&bytes)?;
+        let asset = CookedAsset::decode_auto(&bytes)?.check_uid(uid)?;
         Ok(Download {
             bytes,
             digest,
@@ -178,7 +178,11 @@ impl CloudSource {
             .directory
             .as_ref()
             .map(|dir| dir.join(format!("{uid}.fcook")));
-        let mut asset = if let Some(asset) = path.as_deref().and_then(read_cached) {
+        let mut asset = if let Some(asset) = path
+            .as_deref()
+            .and_then(read_cached)
+            .and_then(|asset| asset.check_uid(uid).ok())
+        {
             asset
         } else {
             let download = self.server.fetch(uid).or_else(|_| self.server.fetch(uid))?;
@@ -329,6 +333,42 @@ mod tests {
         );
         write!(socket, "HTTP/1.1 {status}\r\nLocation: /forbidden\r\nContent-Length: {}\r\nETag: \"{}\"\r\nConnection: close\r\n\r\n", bytes.len(), hex_encode(&digest)).unwrap();
         socket.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn volume_cloud_fetch_checks_identity_and_decodes_both_kinds() {
+        use crate::fileloader::volume::{VolumeAsset, VolumeSource};
+        use crate::volume::{Definition, Profile, TypeKey};
+        let (listener, mut source, uid, _) = fixture();
+        source.directory = None;
+        let ty = AssetUid::generate(6, 4);
+        for (id, asset) in [
+            (
+                ty,
+                VolumeSource::Definition(Definition::new(TypeKey::Dynamic(ty), 1, vec![])),
+            ),
+            (
+                uid,
+                VolumeSource::Profile(Profile {
+                    uid,
+                    version: 2,
+                    groups: vec![],
+                }),
+            ),
+        ] {
+            let payload = VolumeAsset {
+                source: asset,
+                dependencies: Default::default(),
+            };
+            let bytes = CookedAsset::Volume(payload.clone()).encode().unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| reply(&listener, id, "200 OK", &bytes, sha256(&bytes)));
+                let CookedAsset::Volume(actual) = source.load(id).unwrap() else {
+                    panic!()
+                };
+                assert_eq!(actual, payload);
+            });
+        }
     }
 
     #[test]

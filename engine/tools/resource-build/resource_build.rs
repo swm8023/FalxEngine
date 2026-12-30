@@ -16,6 +16,7 @@ pub mod project;
 pub mod registry;
 pub mod store;
 mod texture_auto_size;
+pub mod volume;
 
 #[cfg(test)]
 mod tests {
@@ -30,6 +31,28 @@ mod tests {
         },
         filesystem::{MemoryFileSystem, ready},
     };
+
+    #[test]
+    fn volume_index_uses_embedded_identity_and_strips_both_extensions() {
+        let ty = AssetUid::generate(23, 1);
+        let profile = AssetUid::generate(23, 2);
+        let mut files = std::collections::BTreeMap::from([
+            (
+                "assets/rain.volume-type.toml".into(),
+                format!("key = {{ dynamic = '{ty}' }}\nversion = 1\nfields = []").into_bytes(),
+            ),
+            (
+                "assets/storm.volume.toml".into(),
+                format!("uid = '{profile}'\nversion = 2\ngroups = []").into_bytes(),
+            ),
+        ]);
+        let (registry, _) = crate::registry::scan_workspace(&mut files).unwrap();
+        let index = registry.to_asset_index().unwrap();
+        assert_eq!(index.resolve_path("/assets/rain"), Some(ty));
+        assert_eq!(index.resolve_path("/assets/storm"), Some(profile));
+        assert_eq!(index.kind(ty).unwrap() as u32, 14);
+        assert_eq!(index.kind(profile).unwrap() as u32, 15);
+    }
 
     #[test]
     fn texture_type_is_persistent_and_defaults_stay_implicit() {

@@ -14,6 +14,7 @@ pub mod shader_v2;
 pub mod streamer;
 pub mod ui_asset;
 pub mod uid;
+pub mod volume;
 pub mod world_format;
 
 pub const PACKAGE_MAGIC: &[u8; 8] = b"FLXPACK1";

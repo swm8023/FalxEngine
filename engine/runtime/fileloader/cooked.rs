@@ -1875,6 +1875,7 @@ pub enum CookedAsset {
     ShaderLibrary(ShaderLibraryV2),
     AnimationClip(AnimationClipAsset),
     AnimationGraph(crate::animation::Program),
+    Volume(super::volume::VolumeAsset),
     UiLayout(UiLayoutAsset),
     Behavior(BehaviorAsset),
     Font(FontAsset),
@@ -1886,6 +1887,19 @@ pub enum CookedAsset {
 }
 
 impl CookedAsset {
+    /// Volume payloads carry their own stable identity. Check it against the
+    /// requested UID before a stale index or cloud response can populate a slot.
+    pub fn check_uid(self, uid: AssetUid) -> Result<Self> {
+        if let Self::Volume(asset) = &self {
+            let actual = asset.source.uid()?;
+            ensure(
+                actual == uid,
+                &format!("expected volume {uid}, received {actual}"),
+            )?;
+        }
+        Ok(self)
+    }
+
     pub fn manifest(&self) -> Option<&WorldManifest> {
         match self {
             Self::WorldManifest(m) => Some(m),
@@ -1910,6 +1924,7 @@ impl CookedAsset {
             Self::ShaderLibrary(_) => ResourceKind::ShaderLibrary,
             Self::AnimationClip(_) => ResourceKind::AnimationClip,
             Self::AnimationGraph(_) => ResourceKind::AnimationGraph,
+            Self::Volume(asset) => asset.source.kind(),
             Self::UiLayout(_) => ResourceKind::UiLayout,
             Self::Behavior(_) => ResourceKind::Behavior,
             Self::Font(_) => ResourceKind::Font,
@@ -1928,6 +1943,7 @@ impl CookedAsset {
             Self::Cell(s) => s.dependencies(),
             Self::Map(m) => m.manifest.dependencies(),
             Self::MapCell(c) => c.resources().to_vec(),
+            Self::Volume(asset) => asset.dependencies.keys().copied().collect(),
             Self::AnimationGraph(p) => p
                 .assets()
                 .map(|(uid, _)| uid)
@@ -1952,6 +1968,7 @@ impl CookedAsset {
             Self::Material(m) => m.encode(),
             Self::ShaderLibrary(s) => s.encode(),
             Self::AnimationClip(a) => a.encode(),
+            Self::Volume(asset) => asset.encode(),
             Self::AnimationGraph(p) => {
                 let mut data = ANIMATION_GRAPH_MAGIC.to_vec();
                 let graph = VersionedGraph {
@@ -1984,6 +2001,9 @@ impl CookedAsset {
             ResourceKind::Material => Self::Material(ResolvedMaterialV2::decode(bytes)?),
             ResourceKind::ShaderLibrary => Self::ShaderLibrary(ShaderLibraryV2::decode(bytes)?),
             ResourceKind::AnimationClip => Self::AnimationClip(AnimationClipAsset::decode(bytes)?),
+            ResourceKind::VolumeType | ResourceKind::VolumeProfile => {
+                Self::Volume(super::volume::VolumeAsset::decode(kind, bytes)?)
+            }
             ResourceKind::AnimationGraph => Self::AnimationGraph(decode_animation_graph(bytes)?),
             ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
             ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
@@ -2012,6 +2032,8 @@ impl CookedAsset {
                 b if b == SHADER_LIB_V2_MAGIC => return Ok(ResourceKind::ShaderLibrary),
                 b if b == ANIMATION_MAGIC => return Ok(ResourceKind::AnimationClip),
                 b if b == ANIMATION_GRAPH_MAGIC => return Ok(ResourceKind::AnimationGraph),
+                b if b == super::volume::TYPE_MAGIC => return Ok(ResourceKind::VolumeType),
+                b if b == super::volume::PROFILE_MAGIC => return Ok(ResourceKind::VolumeProfile),
                 b if b == UI_LAYOUT_MAGIC => return Ok(ResourceKind::UiLayout),
                 b if b == BEHAVIOR_MAGIC => return Ok(ResourceKind::Behavior),
                 b if b == FONT_MAGIC => return Ok(ResourceKind::Font),

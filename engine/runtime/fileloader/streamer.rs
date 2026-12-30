@@ -85,9 +85,13 @@ impl LoadPolicy for LoadAllAsyncPolicy {
                 | ResourceKind::Behavior
                 | ResourceKind::UiLayout,
             ) => Some(LoadPriority::Critical),
-            Some(ResourceKind::Material | ResourceKind::Font | ResourceKind::AnimationGraph) => {
-                Some(LoadPriority::High)
-            }
+            Some(
+                ResourceKind::Material
+                | ResourceKind::Font
+                | ResourceKind::AnimationGraph
+                | ResourceKind::VolumeType
+                | ResourceKind::VolumeProfile,
+            ) => Some(LoadPriority::High),
             Some(ResourceKind::Ibl | ResourceKind::Mesh | ResourceKind::AnimationClip) => {
                 Some(LoadPriority::Normal)
             }
@@ -380,6 +384,11 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
             }
             CookedAsset::AnimationGraph(p) => {
                 for (uid, kind) in p.assets() {
+                    push(uid, kind);
+                }
+            }
+            CookedAsset::Volume(asset) => {
+                for (&uid, &kind) in &asset.dependencies {
                     push(uid, kind);
                 }
             }

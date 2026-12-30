@@ -245,7 +245,8 @@ impl EditorStream {
             let used = !matches!(self.stream.state(uid), AssetLoadState::Missing)
                 || self.previews.keys().any(|(id, _)| *id == uid)
                 || kind.is_some_and(|kind| {
-                    rig_dependency(kind) && rt::with(|s| s.app.assets.is_resident(kind, uid))
+                    (rig_dependency(kind) || kind.is_volume())
+                        && rt::with(|s| s.app.assets.is_resident(kind, uid))
                 });
             // Join the replacement ticket without rejecting the caller's
             // whole rig load. Deleted UIDs and resets still cancel waiters.
@@ -263,7 +264,9 @@ impl EditorStream {
                 | ResourceKind::Mesh
                 | ResourceKind::Ibl
                 | ResourceKind::AnimationClip
-                | ResourceKind::AnimationGraph),
+                | ResourceKind::AnimationGraph
+                | ResourceKind::VolumeType
+                | ResourceKind::VolumeProfile),
             ) = kind
             {
                 self.stream.enqueue(uid, Some(kind));
