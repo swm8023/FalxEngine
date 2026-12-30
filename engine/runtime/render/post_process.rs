@@ -195,96 +195,146 @@ impl PostProcessSettings {
             || self.sharpen
     }
 
+    /// EV compensation is relative to the camera. Automatic adaptation is
+    /// applied separately, after this gain, by the exposure pass.
+    pub fn exposure_gain(&self, camera_exposure: f32) -> f32 {
+        let bias = match self.exposure_mode {
+            ExposureMode::Camera => 0.,
+            ExposureMode::Manual | ExposureMode::Auto => self.exposure_ev,
+        };
+        camera_exposure.max(0.) * bias.exp2()
+    }
+
     pub fn validate(&self) -> Result<()> {
         // Check inactive controls too. Invalid values must never survive a save
         // and surface later when an effect is enabled.
-        macro_rules! check {
-            ($field:ident, $lo:expr, $hi:expr) => {
-                if !($lo..=$hi).contains(&self.$field) {
-                    return Err(Error(format!(
-                        "post_process.{} must be in [{}, {}]",
-                        stringify!($field),
-                        $lo,
-                        $hi
-                    )));
-                }
-            };
-        }
-        check!(history_weight, 0., 0.98);
-        check!(taa_reactivity, 0., 1.);
-        check!(ao_strength, 0., 1.);
-        check!(ao_radius, 0.01, 10.);
-        check!(ssr_strength, 0., 1.);
-        check!(ssr_distance, 0.1, 50.);
-        check!(fog_density, 0., 1.);
-        check!(fog_anisotropy, -0.9, 0.9);
-        check!(fog_sun, 0., 10.);
-        check!(fog_local, 0., 10.);
-        check!(fog_distance, 0.1, 1000.);
-        check!(dust_intensity, 0., 10.);
-        check!(exterior_density, 0., 4.);
-        check!(exposure_ev, -16., 16.);
-        check!(highlight_contrast, 0., 1.5);
-        check!(shadow_contrast, 0., 1.5);
-        check!(local_detail, 0., 2.);
-        check!(local_radius, 0.1, 25.);
-        check!(low_percent, 0., 100.);
-        check!(high_percent, 0., 100.);
-        check!(min_ev, -16., 16.);
-        check!(max_ev, -16., 16.);
-        check!(speed_up, 0., 20.);
-        check!(speed_down, 0., 20.);
-        check!(bloom_intensity, 0., 10.);
-        check!(bloom_threshold, -1., 20.);
-        check!(bloom_knee, 0., 1.);
-        check!(bloom_radius, 0., 5.);
-        check!(focal_length, 1., 500.);
-        check!(focus_distance, 0.01, 1000.);
-        check!(aperture, 0.1, 64.);
-        check!(max_blur, 0., 64.);
-        check!(shutter, 0., 2.);
-        check!(max_trail, 0., 100.);
-        check!(flare_threshold, 0., 20.);
-        check!(flare_intensity, 0., 10.);
-        check!(flare_size, 0.01, 5.);
-        check!(vignette_strength, 0., 1.);
-        check!(chromatic_strength, 0., 10.);
-        check!(chromatic_start, 0., 1.);
-        check!(temperature, 1500., 15000.);
-        check!(tint, -1., 1.);
-        check!(grain_strength, 0., 1.);
-        check!(grain_size, 0.1, 10.);
-        check!(sharpen_strength, 0., 4.);
-        check!(sharpen_limit, 0., 1.);
-        for (field, values, lo, hi) in [
-            ("fog_color", &self.fog_color[..], 0., 16.),
-            ("exterior_color", &self.exterior_color[..], 0., 16.),
-            ("flare_tint", &self.flare_tint[..], 0., 4.),
-            ("saturation", &self.saturation[..], 0., 4.),
-            ("contrast", &self.contrast[..], 0., 4.),
-            ("gamma", &self.gamma[..], 0.01, 4.),
-            ("gain", &self.gain[..], 0., 4.),
-            ("offset", &self.offset[..], -1., 1.),
-        ] {
-            for (index, v) in values.iter().enumerate() {
-                if !(lo..=hi).contains(v) {
-                    return Err(Error(format!(
-                        "post_process.{field}[{index}] must be in [{lo}, {hi}]"
-                    )));
-                }
-            }
-        }
+        self.validate_ranges()?;
+        self.validate_percentiles()?;
+        self.validate_ev_range()?;
+        self.validate_focus()
+    }
+
+    pub(crate) fn validate_percentiles(&self) -> Result<()> {
         ensure(
             self.low_percent < self.high_percent,
             "post_process.low_percent must be less than high_percent",
-        )?;
+        )
+    }
+
+    pub(crate) fn validate_ev_range(&self) -> Result<()> {
         ensure(
             self.min_ev <= self.max_ev,
             "post_process.min_ev must not exceed max_ev",
-        )?;
+        )
+    }
+
+    pub(crate) fn validate_focus(&self) -> Result<()> {
         ensure(
             self.focus_distance > self.focal_length / 1000.,
             "post_process.focus_distance (m) must exceed focal_length (mm) / 1000",
         )
+    }
+}
+
+// Registration and per-frame validation must use the same f32 endpoints.
+// Only registration looks up a stable key. Validation reads native fields.
+macro_rules! numeric_fields {
+    (
+        scalars { $($scalar:ident: ($lo:expr, $hi:expr),)* }
+        vectors { $($vector:ident: ($min:expr, $max:expr),)* }
+    ) => {
+        impl PostProcessSettings {
+            pub(crate) fn field_range(key: &str) -> Option<(f32, f32)> {
+                match key {
+                    $(stringify!($scalar) => Some(($lo, $hi)),)*
+                    $(stringify!($vector) => Some(($min, $max)),)*
+                    _ => None,
+                }
+            }
+
+            fn validate_ranges(&self) -> Result<()> {
+                $(
+                    if !($lo..=$hi).contains(&self.$scalar) {
+                        return Err(Error(format!(
+                            "post_process.{} must be in [{}, {}]",
+                            stringify!($scalar), $lo, $hi
+                        )));
+                    }
+                )*
+                for (field, values, lo, hi) in [
+                    $((stringify!($vector), &self.$vector[..], $min, $max),)*
+                ] {
+                    for (index, v) in values.iter().enumerate() {
+                        if !(lo..=hi).contains(v) {
+                            return Err(Error(format!(
+                                "post_process.{field}[{index}] must be in [{lo}, {hi}]"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+numeric_fields! {
+    scalars {
+        history_weight: (0., 0.98),
+        taa_reactivity: (0., 1.),
+        ao_strength: (0., 1.),
+        ao_radius: (0.01, 10.),
+        ssr_strength: (0., 1.),
+        ssr_distance: (0.1, 50.),
+        fog_density: (0., 1.),
+        fog_anisotropy: (-0.9, 0.9),
+        fog_sun: (0., 10.),
+        fog_local: (0., 10.),
+        fog_distance: (0.1, 1000.),
+        dust_intensity: (0., 10.),
+        exterior_density: (0., 4.),
+        exposure_ev: (-16., 16.),
+        highlight_contrast: (0., 1.5),
+        shadow_contrast: (0., 1.5),
+        local_detail: (0., 2.),
+        local_radius: (0.1, 25.),
+        low_percent: (0., 100.),
+        high_percent: (0., 100.),
+        min_ev: (-16., 16.),
+        max_ev: (-16., 16.),
+        speed_up: (0., 20.),
+        speed_down: (0., 20.),
+        bloom_intensity: (0., 10.),
+        bloom_threshold: (-1., 20.),
+        bloom_knee: (0., 1.),
+        bloom_radius: (0., 5.),
+        focal_length: (1., 500.),
+        focus_distance: (0.01, 1000.),
+        aperture: (0.1, 64.),
+        max_blur: (0., 64.),
+        shutter: (0., 2.),
+        max_trail: (0., 100.),
+        flare_threshold: (0., 20.),
+        flare_intensity: (0., 10.),
+        flare_size: (0.01, 5.),
+        vignette_strength: (0., 1.),
+        chromatic_strength: (0., 10.),
+        chromatic_start: (0., 1.),
+        temperature: (1500., 15000.),
+        tint: (-1., 1.),
+        grain_strength: (0., 1.),
+        grain_size: (0.1, 10.),
+        sharpen_strength: (0., 4.),
+        sharpen_limit: (0., 1.),
+    }
+    vectors {
+        fog_color: (0., 16.),
+        exterior_color: (0., 16.),
+        flare_tint: (0., 4.),
+        saturation: (0., 4.),
+        contrast: (0., 4.),
+        gamma: (0.01, 4.),
+        gain: (0., 4.),
+        offset: (-1., 1.),
     }
 }
