@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     application::SimulationTime,
-    ecs::{Entity, Schedule},
+    ecs::{Entity, IntoScheduleConfigs, Schedule},
     fileloader::uid::ResourceKind,
     foundation::WorldId,
     render::{
@@ -19,12 +19,12 @@ use crate::{
     residency::AssetLifecycleManager,
     rig::Weights,
     scene::{
-        AssetStore, LocalTransform, MeshRenderer, Visibility, World,
+        AssetStore, MeshRenderer, Pose, Visibility, World,
         assets::fallback_sphere_mesh,
         components::MeshRendererSpec,
         hierarchy::propagate_transforms,
         streaming::{
-            LevelActivity, demand,
+            LevelActivity, StreamingActivitySystem, demand,
             lod_cut::{MeshBinding, step_lod_residency_and_cut},
         },
     },
@@ -94,7 +94,7 @@ impl Scene {
         ecs.insert_resource(SimulationTime(0.));
         ecs.insert_resource(store.clone());
         let mut bind = Schedule::default();
-        bind.add_systems(bind_characters);
+        bind.add_systems((StreamingActivitySystem, bind_characters).chain());
         let mut step = Schedule::default();
         step.add_systems(step_characters);
         let mut demand = Schedule::default();
@@ -139,7 +139,7 @@ impl Scene {
             let actor = ecs
                 .spawn((
                     config,
-                    LocalTransform(Default::default()),
+                    Pose::default(),
                     Visibility(true),
                     LevelActivity(true),
                 ))

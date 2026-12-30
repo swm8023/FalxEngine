@@ -198,10 +198,24 @@ pub struct RuntimeAnimator {
     pub error: Option<String>,
     version: u64,
     dependencies: Vec<(AssetUid, ResourceKind, u64)>,
-    // A short, renewable recording lease for the selected Play inspector.
-    // Empty during normal gameplay, discarded on rebind and on timeout.
-    trace_until: u64,
-    trace: Vec<serde_json::Value>,
+}
+
+// The inspector follows one binding in this World. No per-character trace
+// buffer, change ticks on unselected animators, or ownership of unloaded rigs.
+#[derive(Resource, Default)]
+pub(crate) struct PlayInspection(Option<Recording>);
+
+struct Recording {
+    entity: Entity,
+    binding: Weak<Bindings>,
+    until: u64,
+    frames: Vec<serde_json::Value>,
+}
+
+impl Recording {
+    fn matches(&self, actor: &RuntimeAnimator) -> bool {
+        std::ptr::eq(self.binding.as_ptr(), Arc::as_ptr(&actor.player.bindings))
+    }
 }
 
 impl RuntimeAnimator {
@@ -340,8 +354,6 @@ pub(crate) fn bind_characters(
                 error: None,
                 version,
                 dependencies: key.2,
-                trace_until: 0,
-                trace: Vec::new(),
             })
         };
         match make() {
@@ -366,6 +378,7 @@ pub(crate) fn step_characters(
     mut clock: ResMut<AnimationClock>,
     physics: Res<CharacterPhysics>,
     mut budget: ResMut<AnimationBudget>,
+    mut inspection: Option<ResMut<PlayInspection>>,
     mut actors: Query<(
         Entity,
         &CharacterAnimator,
@@ -381,6 +394,17 @@ pub(crate) fn step_characters(
         0
     };
     let count = actors.iter().len();
+    let mut recording = inspection.as_deref_mut().and_then(|inspection| {
+        if inspection.0.as_ref().is_some_and(|r| {
+            clock.tick > r.until
+                || !actors
+                    .get(r.entity)
+                    .is_ok_and(|(_, _, actor, ..)| r.matches(actor))
+        }) {
+            inspection.0 = None;
+        }
+        inspection.0.as_mut()
+    });
     budget.active = count;
     budget.solved = 0;
     budget.event_solves = 0;
@@ -396,11 +420,8 @@ pub(crate) fn step_characters(
         {
             let actor = &mut *actor;
             actor.error = None;
-            if tick > actor.trace_until && !actor.trace.is_empty() {
-                actor.trace.clear();
-            }
             let origin = actor.player.event_origin();
-            let before = root.as_ref().map(|root| root.0);
+            let before = root.as_deref().copied();
             let intent = match actor.player.advance(AnimationClock::STEP) {
                 Ok(v) => v,
                 Err(e) => {
@@ -489,7 +510,7 @@ pub(crate) fn step_characters(
                                             physics.0.root_at(
                                                 entity,
                                                 start,
-                                                end.0,
+                                                **end,
                                                 delta,
                                                 time / AnimationClock::STEP,
                                             )
@@ -531,9 +552,12 @@ pub(crate) fn step_characters(
                     socket,
                 });
             }
-            if tick <= actor.trace_until {
-                actor.trace.push(actor.snapshot(tick, true));
-            }
+        }
+        if let Some(r) = recording.as_deref_mut()
+            && let Ok((_, _, actor, ..)) = actors.get(r.entity)
+            && actor.error.is_none()
+        {
+            r.frames.push(actor.snapshot(tick, true));
         }
     }
     if steps > 0 && count > 0 {
@@ -544,12 +568,16 @@ pub(crate) fn step_characters(
 pub(crate) fn attach_sockets(
     frame: Res<CharacterFrame>,
     actors: Query<&RuntimeAnimator>,
-    mut parts: Query<(&Parent, &SocketBinding, &mut Pose)>,
+    activity: Activity,
+    mut parts: Query<(Entity, &Parent, &SocketBinding, &mut Pose)>,
 ) {
     if !frame.playing {
         return;
     }
-    for (parent, cfg, mut root) in &mut parts {
+    for (entity, parent, cfg, mut root) in &mut parts {
+        if !activity.active(entity) {
+            continue;
+        }
         let Ok(actor) = actors.get(parent.parent()) else {
             continue;
         };
@@ -584,15 +612,19 @@ pub fn inspect_actor(ecs: &mut EcsWorld, focus: Option<&str>) -> serde_json::Val
     let tick = ecs
         .get_resource::<AnimationClock>()
         .map_or(0, |clock| clock.tick);
+    let mut previous = ecs
+        .get_resource_mut::<PlayInspection>()
+        .and_then(|mut state| state.0.take());
+    let mut next = None;
     let mut q = ecs.query::<(
         Entity,
         Option<&Name>,
         &CharacterAnimator,
-        Option<&mut RuntimeAnimator>,
+        Option<&RuntimeAnimator>,
         Option<&AnimationDiagnostic>,
     )>();
     let mut result = Vec::new();
-    for (e, name, cfg, actor, error) in q.iter_mut(ecs) {
+    for (e, name, cfg, actor, error) in q.iter(ecs) {
         let id = e.to_bits().to_string();
         let selected = focus.map_or(result.is_empty(), |focus| focus == id);
         let mut item = serde_json::json!({
@@ -602,14 +634,28 @@ pub fn inspect_actor(ecs: &mut EcsWorld, focus: Option<&str>) -> serde_json::Val
         if selected {
             item["budget"] = budget.clone().unwrap_or_default();
         }
-        if let Some(mut actor) = actor {
-            actor.trace_until = if selected { tick + 24 } else { 0 };
-            item["history"] = serde_json::Value::Array(std::mem::take(&mut actor.trace));
+        if let Some(actor) = actor {
+            let history = previous
+                .take_if(|r| r.entity == e && r.matches(actor))
+                .map(|r| r.frames)
+                .unwrap_or_default();
+            item["history"] = serde_json::Value::Array(history);
+            if selected {
+                next = Some(Recording {
+                    entity: e,
+                    binding: Arc::downgrade(&actor.player.bindings),
+                    until: tick.saturating_add(24),
+                    frames: Vec::new(),
+                });
+            }
             if selected || focus.is_none() {
                 item["snapshot"] = actor.snapshot(tick, false);
             }
         }
         result.push(item);
+    }
+    if next.is_some() {
+        ecs.insert_resource(PlayInspection(next));
     }
     serde_json::Value::Array(result)
 }
@@ -629,6 +675,7 @@ pub(crate) struct BoundSkin {
 pub(crate) fn commit_palettes(
     store: Res<AssetStore>,
     actors: Query<&RuntimeAnimator>,
+    activity: Activity,
     mut draws: Query<
         (
             Entity,
@@ -643,10 +690,17 @@ pub(crate) fn commit_palettes(
     mut commands: Commands,
 ) {
     for (e, parent, part, mut binding, mut cached, pose) in &mut draws {
-        let actor = actors
-            .get(e)
-            .ok()
-            .or_else(|| part.and_then(|_| actors.get(parent?.parent()).ok()));
+        // Streaming can deactivate either side after character simulation.
+        let actor = if activity.active(e) {
+            actors.get(e).ok().or_else(|| {
+                let source = parent?.parent();
+                (part.is_some() && activity.active(source))
+                    .then(|| actors.get(source).ok())
+                    .flatten()
+            })
+        } else {
+            None
+        };
         let Some(actor) = actor else {
             if cached.is_some() {
                 commands.entity(e).remove::<(BoundSkin, SkinPose)>();

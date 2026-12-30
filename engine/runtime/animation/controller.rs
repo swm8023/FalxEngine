@@ -72,7 +72,7 @@ impl CharacterController for MovementBounds {
         if intent != Motion::default() {
             self.move_root(actor, &mut start, intent, 0.);
         }
-        start.matrices().0
+        Mat4::from(start.affine())
     }
 
     fn move_root(&self, _: Entity, root: &mut Transform, intent: Motion, _: f32) {

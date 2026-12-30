@@ -172,7 +172,7 @@ use falx_runtime::{
     },
     gameplay::{GameplayContext, GameplayHost},
     input::{InputState, KeyCode::*},
-    scene::LocalTransform,
+    scene::Pose,
 };
 use std::sync::Arc;
 ${locomotion ? helpers : ""}
@@ -248,7 +248,7 @@ ${locomotion ? groundQuery : ""}
         if intent != Motion::default() {
             self.move_root(actor, &mut start, intent, fraction * AnimationClock::STEP);
         }
-        start.matrices().0
+        Mat4::from(start.affine())
     }
 }
 
@@ -378,9 +378,12 @@ impl GameplayHost for Behavior {
             }
             ctx.set_text(key, format!("{label}    {line}"));
             if let Some(id) = ctx.bound_entity(lamp)
-                && let Some(mut local) = ctx.world.ecs.get_mut::<LocalTransform>(id)
+                && let Some(mut local) = ctx.world.ecs.get_mut::<Pose>(id)
             {
-                local.0.scale = [if tick < stats.flash_until { 0.23 } else { 0.06 }; 3];
+                let scale = [if tick < stats.flash_until { 0.23 } else { 0.06 }; 3];
+                if local.scale != scale {
+                    local.scale = scale;
+                }
             }
         }
 ${locomotion ? `        let [left, right] = actors.map(|id| contact(ctx, id));

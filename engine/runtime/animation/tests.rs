@@ -175,7 +175,7 @@ fn socket_events_use_individual_substeps_and_inspector_keeps_each_tick() {
     let mut cfg = CharacterAnimator::new(GRAPH);
     cfg.root_motion = true;
     cfg.critical = true;
-    let entity = ecs.spawn((cfg, LocalTransform(Default::default()))).id();
+    let entity = ecs.spawn((cfg, Pose::default())).id();
     let mut schedule = Schedule::default();
     schedule.add_systems((bind_characters, step_characters).chain());
     schedule.run(&mut ecs);
@@ -374,6 +374,113 @@ fn blocked_motion_has_no_debt_and_events_survive_visual_budget() {
 }
 
 #[test]
+fn inspection_only_records_the_selected_live_binding_and_leaves_components_clean() {
+    use crate::ecs::DetectChanges;
+    let mut ecs = EcsWorld::new();
+    init(&mut ecs);
+    let store = assets();
+    ecs.insert_resource(store.clone());
+    ecs.insert_resource(CharacterFrame {
+        instance: WorldInstanceId::next(),
+        playing: true,
+    });
+    ecs.insert_resource(SimulationTime(1. / 60.));
+    let a = ecs.spawn(CharacterAnimator::new(GRAPH)).id();
+    let b = ecs.spawn(CharacterAnimator::new(GRAPH)).id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems((bind_characters, step_characters).chain());
+    schedule.run(&mut ecs);
+    assert!(!ecs.contains_resource::<PlayInspection>());
+    let selected = b.to_bits().to_string();
+    ecs.clear_trackers();
+    inspect_actor(&mut ecs, Some(&selected));
+    for id in [a, b] {
+        assert!(
+            !ecs.entity(id)
+                .get_ref::<RuntimeAnimator>()
+                .unwrap()
+                .is_changed()
+        );
+    }
+    schedule.run(&mut ecs);
+    let data = inspect_actor(&mut ecs, Some(&selected));
+    for row in data.as_array().unwrap() {
+        let expected = usize::from(row["entity"] == selected);
+        assert_eq!(row["history"].as_array().unwrap().len(), expected);
+    }
+    schedule.run(&mut ecs);
+    let mut edited = source();
+    edited.clips[1].end = 0.8;
+    store.upsert_cooked_owned(
+        GRAPH,
+        CookedAsset::AnimationGraph(Program::compile(edited).unwrap()),
+    );
+    schedule.run(&mut ecs);
+    let data = inspect_actor(&mut ecs, Some(&selected));
+    assert!(
+        data.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["history"] == json!([]))
+    );
+    schedule.run(&mut ecs);
+    ecs.despawn(b);
+    let c = ecs.spawn(CharacterAnimator::new(GRAPH)).id();
+    schedule.run(&mut ecs);
+    let data = inspect_actor(&mut ecs, Some(&c.to_bits().to_string()));
+    assert!(
+        data.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["history"] == json!([]))
+    );
+}
+
+#[test]
+fn inactive_socket_waits_for_both_gates_while_parent_keeps_playing() {
+    use crate::scene::streaming::{LevelActivity, SourceActivity, StreamingActivitySystem};
+    let mut ecs = EcsWorld::new();
+    init(&mut ecs);
+    ecs.insert_resource(assets());
+    ecs.insert_resource(CharacterFrame {
+        instance: WorldInstanceId::next(),
+        playing: true,
+    });
+    ecs.insert_resource(SimulationTime(1. / 60.));
+    let actor = ecs.spawn(CharacterAnimator::new(GRAPH)).id();
+    let child = ecs
+        .spawn((
+            Parent(actor),
+            Pose::default(),
+            SocketBinding {
+                socket: "muzzle".into(),
+            },
+            LevelActivity(false),
+            SourceActivity(false),
+        ))
+        .id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(
+        (
+            StreamingActivitySystem,
+            bind_characters,
+            step_characters,
+            attach_sockets,
+        )
+            .chain(),
+    );
+    schedule.run(&mut ecs);
+    assert_eq!(*ecs.get::<Pose>(child).unwrap(), Pose::default());
+    ecs.entity_mut(child).insert(LevelActivity(true));
+    schedule.run(&mut ecs);
+    assert_eq!(*ecs.get::<Pose>(child).unwrap(), Pose::default());
+    assert_eq!(ecs.resource::<AnimationBudget>().active, 1);
+    ecs.entity_mut(child).insert(SourceActivity(true));
+    schedule.run(&mut ecs);
+    assert_ne!(*ecs.get::<Pose>(child).unwrap(), Pose::default());
+}
+
+#[test]
 fn graph_replacement_never_recycles_an_action_handle() {
     let mut ecs = EcsWorld::new();
     init(&mut ecs);
@@ -542,6 +649,28 @@ fn shared_binding_distinct_palettes_and_no_leases_after_unmount() {
     assert_ne!(palette(a)[1], palette(b)[1]);
     assert_eq!(palette(a)[2], palette(b)[2]);
     assert_eq!(palette(a), palette(child));
+    // A child can stop independently, or its parent can stop after the
+    // simulation pass but before palette commit in the very same frame.
+    use crate::{
+        render::skinning::SkinPose,
+        scene::streaming::{SourceActivity, StreamingActivitySystem},
+    };
+    for stopped in [child, a] {
+        world.ecs.entity_mut(stopped).insert(SourceActivity(false));
+        StreamingActivitySystem(&mut world.ecs);
+        display.run(&mut world.ecs);
+        assert!(world.ecs.get::<SkinPose>(child).is_none());
+        assert!(world.ecs.get::<MeshBinding>(child).unwrap().1.is_none());
+        assert!(world.ecs.get::<SkinPose>(b).is_some());
+        world.ecs.entity_mut(stopped).insert(SourceActivity(true));
+        StreamingActivitySystem(&mut world.ecs);
+        display.run(&mut world.ecs);
+        assert_eq!(
+            world.ecs.get::<SkinPose>(child),
+            world.ecs.get::<SkinPose>(a)
+        );
+        assert!(world.ecs.get::<SkinPose>(child).is_some());
+    }
     demand::test_reconcile(&mut world, &store, &mut lifecycle);
     assert_eq!(
         lifecycle
