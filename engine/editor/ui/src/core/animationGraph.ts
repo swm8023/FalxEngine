@@ -39,10 +39,22 @@ export type Action = {
   sections: Marker[]; cancel: Pair[]; blocks: string[];
   segments?: ActionSegment[];
 };
+export type PoseNode = { id: string; position: Pair } & (
+  | { kind: "machine" }
+  | { kind: "rest" }
+  | { kind: "clip"; clip: string }
+  | { kind: "slot"; input: string; slot: string }
+  | { kind: "blend"; a: string; b: string; alpha: number; parameter?: string | null;
+      mask?: string | null; additive?: boolean }
+  | { kind: "ik"; input: string }
+  | { kind: "output"; input: string }
+);
+export type PoseGraph = { nodes: PoseNode[] };
 export type GraphSource = {
   uid: string; skeleton: string; parameters: Parameter[]; clips: Clip[];
   states: State[]; initial: string; transitions: Transition[];
   groups?: StateGroup[]; poses?: State[]; layout?: Record<string, Pair>; ik?: IkConstraint[];
+  pose_graph?: PoseGraph | null;
   masks: { name: string; branches: { bone: string; weight: number }[] }[];
   slots: { name: string; mask: string | null; additive: boolean }[];
   actions: Action[];
@@ -50,6 +62,7 @@ export type GraphSource = {
 };
 export type Snapshot = {
   uid: string;
+  pose_graph?: { nodes: { id: string; weight: number; active: boolean }[]; buffers: number } | null;
   tick?: number; version?: number; last_solved_tick?: number; error?: string | null;
   actual?: { translation: Vec3; yaw: number };
   joints?: { name: string; parent: number | null; position: Vec3 }[];
@@ -116,7 +129,7 @@ export function appendClip(graph: GraphSource, asset: string, label: string, dur
   }
 }
 
-export type NamedList = Exclude<keyof GraphSource, "uid" | "skeleton" | "initial" | "transitions" | "layout">;
+export type NamedList = Exclude<keyof GraphSource, "uid" | "skeleton" | "initial" | "transitions" | "layout" | "pose_graph">;
 
 // Rename only the appropriate reference domain. For example, an event name
 // or an arbitrary payload string is never a reference to a clip.
@@ -125,6 +138,12 @@ export function rename(graph: GraphSource, list: NamedList, index: number, next:
   if (!item || item.name === next) return;
   const old = item.name;
   item.name = next;
+  for (const node of graph.pose_graph?.nodes ?? []) {
+    if (list === "clips" && node.kind === "clip" && node.clip === old) node.clip = next;
+    if (list === "slots" && node.kind === "slot" && node.slot === old) node.slot = next;
+    if (list === "parameters" && node.kind === "blend" && node.parameter === old) node.parameter = next;
+    if (list === "masks" && node.kind === "blend" && node.mask === old) node.mask = next;
+  }
   const poses = [...graph.states, ...graph.poses ?? []];
   if (list === "states" || list === "groups") {
     if (graph.initial === old) graph.initial = next;
@@ -233,7 +252,7 @@ export function soloClip(source: GraphSource, index: number): GraphSource {
     ...source, clips: [{ ...clip, speed: 1, looping: false }],
     states: [{ name: clip.name, pose: { kind: "clip", clip: clip.name } }], initial: clip.name,
     transitions: [], actions: [], slots: [], masks: [], parameters: [],
-    groups: [], poses: [], layout: {},
+    groups: [], poses: [], layout: {}, pose_graph: undefined,
   };
 }
 

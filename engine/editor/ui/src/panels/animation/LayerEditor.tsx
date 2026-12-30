@@ -1,6 +1,7 @@
 import React, { useRef, useState } from "react";
 import { unique, type GraphSource } from "@/core/animationGraph";
 import { exportMontage, importMontage, segmentsOf } from "@/core/animationMontage";
+import { bypassPoseNode, deletePoseNode } from "@/core/poseGraph";
 import { Bone, NameField, NumberField, Order, Pick, Remove, Section, TextField, Vector, type BoneProps } from "./Fields";
 
 export function Layers({ source, edit, bones }: BoneProps) {
@@ -15,6 +16,9 @@ export function Layers({ source, edit, bones }: BoneProps) {
           <NameField source={source} edit={edit} list="masks" index={i} />
           <Remove label="遮罩" onClick={() => edit(g => {
             for (const slot of g.slots) if (slot.mask === m.name) slot.mask = null;
+            for (const node of g.pose_graph?.nodes ?? []) {
+              if (node.kind === "blend" && node.mask === m.name) node.mask = null;
+            }
             g.masks.splice(i, 1);
           })} />
         </div>
@@ -33,7 +37,8 @@ export function Layers({ source, edit, bones }: BoneProps) {
     <Section title="动作槽" add={() => edit(g => {
       g.slots.push({ name: unique(g.slots, "Slot"), additive: false, mask: null });
     })}>
-      <p>从第 1 层向上叠加，排在后面的槽最后生效。</p>
+      <p>{source.pose_graph ? "姿态图的连线决定叠加顺序。新增的槽需要在姿态图中接入。"
+        : "从第 1 层向上叠加，排在后面的槽最后生效。"}</p>
       {slots.map((slot, i) => <div className="ag-item" key={i}>
         <div className="ag-row">
           <b>{i + 1}</b>
@@ -42,6 +47,9 @@ export function Layers({ source, edit, bones }: BoneProps) {
             g.slots.splice(to, 0, g.slots.splice(i, 1)[0]);
           })} />
           <Remove label="槽" onClick={() => edit(g => {
+            const graph = g.pose_graph;
+            const node = graph?.nodes.find(n => n.kind === "slot" && n.slot === slot.name);
+            if (graph && node && !bypassPoseNode(graph, node.id, "input")) deletePoseNode(graph, node.id);
             g.slots.splice(i, 1);
             for (const a of g.actions) {
               a.blocks = a.blocks.filter(b => b !== slot.name);
@@ -212,7 +220,9 @@ export function Actions(props: ActionProps) {
         <NumberField label="淡入秒" min={0} value={a.fade_in} change={(v, k) => edit(g => { g.actions[index].fade_in = v; }, k)} />
         <NumberField label="淡出秒" min={0} value={a.fade_out} change={(v, k) => edit(g => { g.actions[index].fade_out = v; }, k)} />
       </div>
-      {slots.length > 1 && <div className="ag-row">
+        {source.pose_graph && a.slot && !source.pose_graph.nodes.some(n => n.kind === "slot" && n.slot === a.slot) &&
+          <p role="status">槽 {a.slot} 未接入姿态图。此动作会推进时间和事件，角色外观保持不变。</p>}
+        {slots.length > 1 && <div className="ag-row">
         <span>阻塞槽</span>
         {slots.filter(s => s.name !== a.slot).map(s => <label key={s.name} className="ag-check">
           <input type="checkbox" checked={a.blocks.includes(s.name)} onChange={e => edit(g => {

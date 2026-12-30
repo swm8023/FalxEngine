@@ -8,7 +8,7 @@ const percent = (n: number) => (n * 100).toFixed(1) + "%";
 const coords = (values: number[]) => values.map(n => n.toFixed(3)).join("  ");
 
 export function Diagnostics({ frame, source }: { frame: Snapshot; source?: GraphSource }) {
-  const { graph, actions, motion, events } = frame;
+  const { graph, actions, motion, events, pose_graph: pose } = frame;
   const transition = graph.transition;
   const sockets = Object.entries(frame.sockets);
   return <div className="ag-diagnostics">
@@ -18,7 +18,13 @@ export function Diagnostics({ frame, source }: { frame: Snapshot; source?: Graph
       {graph.marker && <div><span>同步标记</span><strong>{graph.marker}</strong></div>}
       {transition && <div><span>转移</span><strong>{transition.from} → {transition.to}</strong><code>{percent(transition.progress)}</code></div>}
     </div>
-    <h4>实时权重</h4>
+    {pose && <details className="ag-pose-trace">
+      <summary>姿态图 · 执行 {pose.nodes.filter(n => n.active).length}/{pose.nodes.length} · 缓存 {pose.buffers}</summary>
+      {pose.nodes.map(n => <div className="ag-row" key={n.id} data-step={n.id}>
+        <strong>{n.id}</strong><code>{n.active ? percent(n.weight) : "跳过"}</code>
+      </div>)}
+    </details>}
+    <h4>{pose ? "状态机与动作采样" : "实时权重"}</h4>
     {frame.samples.map((s, i) => <div className="ag-weight" key={i} data-slot={s.slot != null}>
       <div className="ag-row">
         <span>{s.slot == null ? "基础" : source?.slots[s.slot]?.name ?? "槽 " + (s.slot + 1)}</span>

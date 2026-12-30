@@ -73,7 +73,7 @@
 .ag-tools > span:not(.ag-fill) { min-width: 70px; max-width: 19vw; font: 11px var(--font-mono); color: var(--text-secondary); }
 .ag-tools output { min-width: 7ch; }
 .ag-editor nav { gap: 2px; padding: 5px; }
-.ag-editor nav button:not(.btn) { background: transparent; border-color: transparent; flex: 1; padding-inline: 4px; }
+.ag-editor nav button:not(.btn) { background: transparent; border-color: transparent; flex: 1 0 auto; padding-inline: 2px; }
 .ag-sequence { display: flex; position: relative; gap: 2px; padding-block: 3px; }
 .ag-sequence button { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .ag-sequence i { position: absolute; inset-block: 0; width: 2px; background: #ffcf74; pointer-events: none; }
@@ -222,4 +222,32 @@
   .ag-transport { grid-area: 5 / 1; }
   .ag-timeline { grid-area: 6 / 1; }
   .ag-bar { position: sticky; top: 0; z-index: 11; }
+}
+
+/* Keep the real render surface in its own cell, including the native swapchain. */
+.ag-stage:has(> .ag-pose-surface) {
+  grid-template-columns: minmax(0, 1fr) clamp(264px, 23%, 380px);
+  grid-template-rows: 36px auto 36px clamp(155px, 36%, 405px) minmax(0, 1fr) 38px;
+}
+.ag-pose-surface { grid-area: 4 / 1 / 6 / 2; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); overflow: hidden; }
+.ag-stage:has(> .ag-pose-surface) .ag-editor { grid-area: 3 / 1 / 4 / -1; border: 0; }
+.ag-stage:has(> .ag-pose-surface) .ag-editor nav { padding: 4px 9px; }
+.ag-stage:has(> .ag-pose-surface) .ag-editor nav button { flex: 0 0 auto; padding-inline: 14px; }
+.ag-stage:has(> .ag-pose-surface) :is(.viewport-wrap, .ag-placeholder) { grid-area: 4 / 2; }
+.ag-stage:has(> .ag-pose-surface) .ag-monitor {
+  grid-area: 5 / 2 / 7 / 3; display: block; width: auto; justify-self: stretch; box-shadow: none;
+}
+.ag-stage:has(> .ag-pose-surface) .ag-show-monitor { display: none; }
+.ag-stage:has(> .ag-pose-surface) .ag-transport { grid-area: 6 / 1; }
+.ag-pose-trace .ag-row { justify-content: space-between; padding-block: 2px; }
+@container animation-stage (max-width: 820px) or (max-height: 420px) {
+  .ag-stage:has(> .ag-pose-surface) {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 36px auto 36px 240px 465px 38px;
+    overflow-y: auto;
+  }
+  .ag-stage:has(> .ag-pose-surface) :is(.viewport-wrap, .ag-placeholder) { grid-area: 4 / 1; }
+  .ag-stage:has(> .ag-pose-surface) .ag-monitor { grid-area: 4 / 2; }
+  .ag-pose-surface { grid-area: 5 / 1 / 6 / -1; }
+  .ag-stage:has(> .ag-pose-surface) .ag-transport { grid-column: 1 / -1; }
 }

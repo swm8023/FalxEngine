@@ -113,6 +113,28 @@ test("montage transfer preserves used references, respects speed and rejects par
   assert.equal(dest.actions.length + dest.clips.length, 0);
 });
 
+test("pose graph references follow renames without changing link IDs", () => {
+  const graph = fixture();
+  graph.parameters.push({ name: "power", default: { float: 0.5 } });
+  graph.slots.push({ name: "arm", mask: "upper", additive: false });
+  graph.masks.push({ name: "upper", branches: [] });
+  graph.pose_graph = { nodes: [
+    { kind: "machine", id: "Idle", position: [0, 0] },
+    { kind: "slot", id: "arm", slot: "arm", input: "Idle", position: [1, 0] },
+    { kind: "clip", id: "upper", clip: "Idle", position: [1, 1] },
+    { kind: "blend", id: "power", a: "arm", b: "upper", parameter: "power", alpha: 0, mask: "upper", position: [2, 0] },
+    { kind: "output", id: "out", input: "power", position: [3, 0] },
+  ] };
+  rename(graph, "parameters", 0, "amount");
+  rename(graph, "slots", 0, "action");
+  rename(graph, "masks", 0, "torso");
+  rename(graph, "clips", 0, "rest");
+  const [,slot,clip,mix,out] = graph.pose_graph.nodes;
+  assert.deepEqual([slot.slot, clip.clip, mix.mask, mix.parameter], ["action", "rest", "torso", "amount"]);
+  assert.deepEqual([slot.input, mix.a, mix.b, out.input], ["Idle", "arm", "upper", "power"]);
+  assert.equal(soloClip(graph, 0).pose_graph ?? null, null);
+});
+
 test("timeline edits operate in range-relative seconds, preserve interval length and sort keys", () => {
   const clip = fixture().clips[0];
   clip.start = 2;

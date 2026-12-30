@@ -10,6 +10,7 @@ import {
 import { ClipEditor } from "./ClipEditor";
 import { Parameters, StateEditor } from "./StateEditor";
 import { GraphCanvas } from "./GraphCanvas";
+import { PoseGraph } from "./PoseGraph";
 import { IKEditor } from "./IKEditor";
 import { playbackTime } from "@/core/animationMontage";
 import { Actions, Layers, Sockets } from "./LayerEditor";
@@ -20,7 +21,7 @@ import "@/styles/animation.css";
 
 type Binding = Awaited<ReturnType<typeof prepareRig>>;
 type Props = { uid: string; bridge: EngineBridge };
-const tabs = ["片段", "节点", "状态", "参数", "分层", "动作", "挂点", "IK"] as const;
+const tabs = ["片段", "姿态图", "节点", "状态", "参数", "分层", "动作", "挂点", "IK"] as const;
 type Tab = (typeof tabs)[number];
 const errorText = (err: unknown) => err instanceof Error ? err.message : String(err);
 const step = 1 / 60;
@@ -236,6 +237,12 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
   const problemText = problem || doc.error || error || previewError;
   const dirty = doc.source !== doc.saved;
   const common = { source, edit, bones };
+  const poseView = tab === "姿态图";
+  const open = (t: Tab) => {
+    setTab(t);
+    if (t === "动作" && action) selectAction(actionIndex, action.clip);
+    if (t !== "片段" && t !== "分层" && t !== "挂点") setSolo(false);
+  };
   return <>
     <header className="ag-bar ag-tools">
       <b>角色动画</b>
@@ -260,13 +267,9 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
     {problemText && <div className="ag-error" role="alert" title={problemText}>{problemText}</div>}
     <aside className="ag-editor">
       <nav aria-label="动画制作">
-        {tabs.map(t => <button aria-pressed={tab === t} key={t} onClick={() => {
-          setTab(t);
-          if (t === "动作" && action) selectAction(actionIndex, action.clip);
-          if (t === "状态" || t === "节点" || t === "动作" || t === "参数" || t === "IK") setSolo(false);
-        }}>{t}</button>)}
+        {tabs.map(t => <button aria-pressed={tab === t} key={t} onClick={() => open(t)}>{t}</button>)}
       </nav>
-      <div className="ag-scroll" key={tab}>
+      {!poseView && <div className="ag-scroll" key={tab}>
         <datalist id="ag-bones">{bones.map((b, i) => <option key={i} value={b} />)}</datalist>
         {tab === "片段" && <ClipEditor source={source} edit={edit} index={clipIndex} select={selectClip} assets={assets} model={binding?.model} />}
         {tab === "节点" && <GraphCanvas {...common} inputs={inputs} override={override} active={frame?.graph.state} frame={frame} />}
@@ -282,8 +285,11 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
             bridge.animationGraph({ op: "validate", source });
           }} />}
         {tab === "挂点" && <Sockets {...common} />}
-      </div>
+      </div>}
     </aside>
+    {poseView && <div className="ag-pose-surface">
+      <PoseGraph source={source} frame={frame} readOnly={readOnly} edit={edit} open={open} />
+    </div>}
     {!binding && <div className="ag-placeholder">
       <strong>{error ? "预览不可用" : source.skeleton ? "正在载入骨架与动作…" : "选择角色骨架"}</strong>
       <p>{error || (source.skeleton ? "" : "从「片段」选择骨架网格和动作资产，建立入口状态。")}</p>
@@ -311,10 +317,10 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
       {frame && <Diagnostics frame={frame} source={preview} />}
     </aside>
     <div className="ag-transport ag-tools" data-playing={playing}>
-      <select aria-label="预览模式" value={solo ? "clip" : "graph"}
+      {!poseView && <select aria-label="预览模式" value={solo ? "clip" : "graph"}
         onChange={e => { setSolo(e.target.value === "clip"); seek(0); }}>
         <option value="graph">动画图</option><option value="clip">当前片段</option>
-      </select>
+      </select>}
       <button aria-label="回到起点" onClick={() => seek(0)}>⏮</button>
       <button aria-label="上一帧" onClick={() => seek(liveTime - step)}>❘◀</button>
       <button id="animation-play" aria-label={playing ? "暂停预览" : "播放预览"}
@@ -328,7 +334,7 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
         {[0.25, 0.5, 1, 1.5, 2].map(n => <option key={n} value={n}>{n}×</option>)}
       </select>
     </div>
-    <Timeline key={trackIndex + "/" + actionTrack + "/" + part} source={source} edit={edit}
-      clipIndex={trackIndex} actionIndex={actionTrack} segmentIndex={part} time={cursor} seek={scrub} />
+    {!poseView && <Timeline key={trackIndex + "/" + actionTrack + "/" + part} source={source} edit={edit}
+      clipIndex={trackIndex} actionIndex={actionTrack} segmentIndex={part} time={cursor} seek={scrub} />}
   </>;
 }
