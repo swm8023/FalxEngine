@@ -73,7 +73,7 @@
         "T02"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t03",
       "worktree": ".worktree/volume-system-t03",
       "ownedFiles": [
@@ -88,7 +88,10 @@
         "验证 Override、Multiply、Add、Lerp 的基线、边缘和零贡献行为。两灯 100、200 乘 0.6，第一灯再乘 0.5，重复帧维持 30、120，基础值与保存结果不变。",
         "相同声明执行一次，移除其一保持有效。冲突出现和消失可恢复，静止帧无派生重复写入，删除目标组件可撤销结果。"
       ],
-      "verify": "cargo test --release --locked -p falx-component-macros && cargo test --release --locked -p falx-runtime --lib binding"
+      "verify": "cargo test --release --locked -p falx-component-macros && cargo test --release --locked -p falx-runtime --lib binding",
+      "sessionId": "01a2c442-139f-7892-8d0c-a7c632739243",
+      "lastMessageId": 1,
+      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b"
     },
     {
       "id": "T04",
@@ -99,7 +102,7 @@
         "T02"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t04",
       "worktree": ".worktree/volume-system-t04",
       "ownedFiles": [
@@ -137,7 +140,10 @@
         "全部天气变体和间接资源进入依赖。未就绪的局部可继承下层，根必需数据未就绪可阻止过渡。预取失败可重试，释放后无遗留租约。",
         "坏版本及迟到回执不会覆盖可用编译表。账本区分不同 UID 和世代。现有资源种类数值及旧包兼容，工作区可编译。"
       ],
-      "verify": "cargo test --release --locked -p falx-build -p falx-runtime --lib volume && cargo check --release --locked --workspace"
+      "verify": "cargo test --release --locked -p falx-build -p falx-runtime --lib volume && cargo check --release --locked --workspace",
+      "sessionId": "01a2c442-2574-76e0-b12b-398c503e0789",
+      "lastMessageId": 1,
+      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b"
     },
     {
       "id": "T05",
@@ -147,7 +153,7 @@
         "T01"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t05",
       "worktree": ".worktree/volume-system-t05",
       "ownedFiles": [
@@ -159,7 +165,10 @@
         "72 个字段逐项与真实序列化键集合、类型、默认值和往返结果对照。自定义旧配置和完全无 Volume 的项目均保持原值。",
         "错误的百分位、EV 上下界和景深组合仅影响对应参数组。正常雾、风与烘焙混合保留，旁路与正交裁剪在最终值上生效。"
       ],
-      "verify": "cargo test --release --locked -p falx-runtime --lib post_process && cargo test --release --locked -p falx-runtime --lib environment"
+      "verify": "cargo test --release --locked -p falx-runtime --lib post_process && cargo test --release --locked -p falx-runtime --lib environment",
+      "sessionId": "01a2c442-365e-7663-bcaf-f88c9aa32c58",
+      "lastMessageId": 1,
+      "baseCommit": "329d766a4a52779933b4d4d3a28f52ecd41e0a8b"
     },
     {
       "id": "T06",
