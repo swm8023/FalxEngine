@@ -6,6 +6,46 @@ import { PoseHistory } from "./PoseHistory";
 
 const percent = (n: number) => (n * 100).toFixed(1) + "%";
 const coords = (values: number[]) => values.map(n => n.toFixed(3)).join("  ");
+const degrees = (radians: number) => (radians * 180 / Math.PI).toFixed(2) + "°";
+const lengthText = (n: number) => n !== 0 && Math.abs(n) < 0.0001 ? n.toExponential(2) : n.toFixed(4);
+
+function MotionQuality({ frame, source }: { frame: Snapshot; source?: GraphSource }) {
+  const q = frame.quality;
+  if (!q) return null;
+  const history = frame.tick == null && source?.pose_graph?.nodes.some(n => n.kind === "inertial" || n.kind === "ground");
+  const reused = frame.last_solved_tick != null && frame.last_solved_tick !== frame.tick;
+  const metrics = [
+    ["锁脚数量", String(q.locked), "当前锁定在地面的支撑脚数量"],
+    ["支撑脚滑移", lengthText(q.slip), "连续锁定期间，相邻两次求解间最大的水平位移"],
+    ["骨盆修正", lengthText(q.pelvis), "骨盆为适应地面高度所作的垂直修正"],
+    ["手部误差", lengthText(q.hand_error), "动态双骨 IK 末端到目标的最大距离"],
+    ["关节跳变", q.joint_delta_deg.toFixed(2) + "°", "相邻求解间最大的关节局部旋转角"],
+    ["惯性残留", percent(q.inertia), "过渡中尚未衰减的惯性强度"],
+    ["步幅倍率", q.stride.toFixed(3) + "×", "沿行进方向的步幅缩放比例"],
+    ["偏航修正", degrees(q.yaw), q.yaw.toFixed(4) + " rad"],
+  ];
+  return <details className="ag-pose-trace" aria-label="运动质量" open>
+    <summary>运动质量{reused && " · 复用第 " + frame.last_solved_tick + " 步姿态"}</summary>
+    {history && <p>平地 Y = 0 · 60 Hz 重建 · 最长 10 秒</p>}
+    <dl className="ag-summary" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))", margin: "4px 0" }}>
+      {metrics.map(([label, value, hint]) => <div key={label} title={hint} style={{ display: "block" }}>
+        <dt><span>{label}</span></dt>
+        <dd style={{ margin: 0, overflowWrap: "anywhere" }}><code>{value}</code></dd>
+      </div>)}
+    </dl>
+    <p>长度使用模型或场景单位。</p>
+  </details>;
+}
+
+function RootDeviation({ motion, actual }: Pick<Snapshot, "motion" | "actual">) {
+  if (!actual) return null;
+  const [x, , z] = motion.translation;
+  const distance = Math.hypot(actual.translation[0] - x, actual.translation[2] - z);
+  const yaw = actual.yaw - motion.yaw;
+  return <code title="本步实际运动与意图的距离差和最小偏航角差">
+    平面位移差　{lengthText(distance)}　偏航差　{degrees(Math.abs(Math.atan2(Math.sin(yaw), Math.cos(yaw))))}
+  </code>;
+}
 
 export function Diagnostics({ frame, source }: { frame: Snapshot; source?: GraphSource }) {
   const { graph, actions, motion, events, pose_graph: pose } = frame;
@@ -18,6 +58,7 @@ export function Diagnostics({ frame, source }: { frame: Snapshot; source?: Graph
       {graph.marker && <div><span>同步标记</span><strong>{graph.marker}</strong></div>}
       {transition && <div><span>转移</span><strong>{transition.from} → {transition.to}</strong><code>{percent(transition.progress)}</code></div>}
     </div>
+    <MotionQuality frame={frame} source={source} />
     {pose && <details className="ag-pose-trace">
       <summary>姿态图 · 执行 {pose.nodes.filter(n => n.active).length}/{pose.nodes.length} · 缓存 {pose.buffers}</summary>
       {pose.nodes.map(n => <div className="ag-row" key={n.id} data-step={n.id}>
@@ -48,6 +89,7 @@ export function Diagnostics({ frame, source }: { frame: Snapshot; source?: Graph
     <h4>根运动</h4>
     <code>意图　{coords(motion.translation)}　{motion.yaw.toFixed(3)} rad</code>
     {frame.actual && <code>实际　{coords(frame.actual.translation)}　{frame.actual.yaw.toFixed(3)} rad</code>}
+    <RootDeviation motion={motion} actual={frame.actual} />
     {!!sockets.length && <details open>
       <summary>挂点 · 模型空间 ({sockets.length})</summary>
       {sockets.map(([name, matrix]) => <div className="ag-row" key={name}>

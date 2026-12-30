@@ -4,7 +4,8 @@ use crate::DirectoryProject;
 use falx_build::registry::{AssetRegistry, source_to_package_path};
 use falx_runtime::{
     animation::{
-        AnimationBudget, AnimationClock, GraphSource, Player, Program, Value, inspect_actor,
+        AnimationBudget, AnimationClock, GraphSource, GroundHit, Player, Program, Value,
+        inspect_actor,
     },
     application::{Application, WorldCommand},
     ecs::{EcsWorld, EcsWorldExt, Entity, Resource},
@@ -12,7 +13,7 @@ use falx_runtime::{
     filesystem::validate_path,
     foundation::{
         Error, Result, WorldId, ensure,
-        math::{Mat4, Vec3},
+        math::{Mat4, Quat, Vec3},
     },
     gameplay::WORLD_PLAY,
     render::skinning::SkinPose,
@@ -31,6 +32,8 @@ mod dependencies;
 pub(crate) const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
 pub(crate) const PREVIEW_SUBJECT: u32 = 5;
 const SUFFIX: &str = ".animgraph.json";
+// Each history tick solves the entire visual graph synchronously on the host.
+const HISTORY_SECONDS: u32 = 10;
 
 pub fn is_graph_path(path: &str) -> bool {
     path.starts_with("assets/")
@@ -279,21 +282,61 @@ impl PreviewGraph {
                 player.jump(token, &section)?;
             }
         }
-        // An exit-phase gate may open between the origin and the cursor.
-        // Replay the same fixed ticks as Play, plus a fractional final tick.
-        if player.program().source.transitions.is_empty() {
+        let history = player.requires_history();
+        if !history && player.program().source.transitions.is_empty() {
             player.advance(self.time)?;
-        } else {
-            let steps = self.time / AnimationClock::STEP;
-            ensure(steps <= 1_048_576., "预览时间过长")?;
-            for _ in 0..steps as u32 {
-                player.advance(AnimationClock::STEP)?;
-            }
-            if steps.fract() > 0. || self.time == 0. {
-                player.advance(steps.fract() * AnimationClock::STEP)?;
-            }
+            return player.solve();
         }
-        player.solve()
+        if history && self.time > HISTORY_SECONDS as f32 {
+            return Err(Error(format!(
+                "历史预览最长 {HISTORY_SECONDS} 秒。请缩短预览时长，或切换到片段模式查看后续内容。"
+            )));
+        }
+        let steps = self.time / AnimationClock::STEP;
+        ensure(steps <= 1_048_576., "预览时间过长")?;
+        // A cursor exactly on a tick can round just above it in f32. A
+        // spurious tiny step would replace that tick's events and quality.
+        let nearest = steps.round();
+        let steps = if (steps - nearest).abs() <= f32::EPSILON * steps {
+            nearest
+        } else {
+            steps
+        };
+        let mut model = Mat4::IDENTITY;
+        let mut tick = |dt| -> Result<()> {
+            let motion = player.advance(dt)?;
+            if history {
+                // Compose in the moving root's frame. The preview camera stays
+                // centred on the mesh while contacts live in parent space.
+                model *= Mat4::from_rotation_translation(
+                    Quat::from_rotation_y(motion.yaw),
+                    motion.translation.into(),
+                );
+                ensure(model.is_finite(), "预览根运动超出范围")?;
+                player.solve_on(model, &|point| {
+                    Some(GroundHit {
+                        position: point.with_y(0.),
+                        normal: Vec3::Y,
+                    })
+                })?;
+            }
+            Ok(())
+        };
+        // Seed velocity and foot contacts before the first non-zero step.
+        if history || self.time == 0. {
+            tick(0.)?;
+        }
+        // Non-temporal graphs still need every exit-phase gate evaluated.
+        for _ in 0..steps as u32 {
+            tick(AnimationClock::STEP)?;
+        }
+        if steps.fract() > 0. {
+            tick(steps.fract() * AnimationClock::STEP)?;
+        }
+        if !history {
+            player.solve()?;
+        }
+        Ok(())
     }
 }
 

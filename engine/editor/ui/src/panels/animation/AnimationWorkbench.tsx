@@ -288,7 +288,7 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
       </div>}
     </aside>
     {poseView && <div className="ag-pose-surface">
-      <PoseGraph source={source} frame={frame} readOnly={readOnly} edit={edit} open={open} />
+      <PoseGraph source={source} frame={frame} readOnly={readOnly} edit={edit} open={open} bones={bones} />
     </div>}
     {!binding && <div className="ag-placeholder">
       <strong>{error ? "预览不可用" : source.skeleton ? "正在载入骨架与动作…" : "选择角色骨架"}</strong>

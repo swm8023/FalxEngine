@@ -1,8 +1,10 @@
-import type { GraphSource, Pair, PoseGraph, PoseNode } from "./animationGraph";
+import type { GraphSource, LegChain, Pair, PoseGraph, PoseNode, Snapshot } from "./animationGraph";
 
 export type InputPort = "input" | "a" | "b";
 export type Socket = { node: string; port: InputPort };
-export type Stage = "clip" | "rest" | "slot" | "ik";
+export type MotionKind = "inertial" | "gait" | "ground";
+export type MotionNode = Extract<PoseNode, { kind: MotionKind }>;
+export type Stage = "clip" | "rest" | "slot" | "ik" | MotionKind;
 export const POSE_LIMIT = 128;
 const column = 254, row = 178;
 
@@ -110,13 +112,46 @@ export function freeSlots(graph: PoseGraph, source: GraphSource, except?: string
 export function stageAllowed(graph: PoseGraph, source: GraphSource, kind: Stage) {
   if (graph.nodes.length >= POSE_LIMIT) return false;
   if (kind === "slot") return freeSlots(graph, source).length > 0;
-  if (kind === "ik") return !graph.nodes.some(n => n.kind === "ik");
+  if (kind !== "clip" && kind !== "rest") return !graph.nodes.some(n => n.kind === kind);
   return graph.nodes.length + 2 <= POSE_LIMIT && (kind === "rest" || source.clips.length > 0);
+}
+
+export function emptyLeg(): LegChain {
+  return { thigh: "", shin: "", ankle: "", pole: [0, 0, 1], sole_height: 0 };
+}
+
+// Match the courier's actual joint labels, or their unambiguous full paths.
+// Its left leg is at +X, the knee bends toward +Z and the sole is 0.11 below the foot.
+export function courierBones(bones: readonly string[]) {
+  const find = (name: string) => {
+    const matches = bones.filter(b => b === name || b.endsWith("/" + name));
+    return matches.length === 1 ? matches[0] : "";
+  };
+  const legs: LegChain[] = [];
+  for (const side of ["Left", "Right"]) {
+    const thigh = find(side + "Thigh"), shin = find(side + "Knee"), ankle = find(side + "Foot");
+    if (thigh && shin && ankle) legs.push({
+      thigh, shin, ankle, pole: [side === "Left" ? 0.13 : -0.13, 0.47, 0.65], sole_height: 0.11,
+    });
+  }
+  return { pelvis: find("Hips"), spine: find("Spine"), legs };
+}
+
+function motionStage(graph: PoseGraph, kind: MotionKind, input: string, position: Pair, bones: readonly string[]): MotionNode {
+  const base = { id: freshId(graph, kind), input, position };
+  if (kind === "inertial") return { ...base, kind, duration: 0.16 };
+  const preset = courierBones(bones);
+  const other = graph.nodes.find(n => n.kind === "gait" || n.kind === "ground");
+  const pelvis = other?.pelvis || preset.pelvis;
+  const legs = other?.legs.length ? structuredClone(other.legs) : preset.legs.length ? preset.legs : [emptyLeg()];
+  return kind === "gait"
+    ? { ...base, kind, pelvis, legs, spine: preset.spine, stride: 1, yaw: 0, stride_parameter: null, yaw_parameter: null }
+    : { ...base, kind, pelvis, legs, plant: 0.005, release: 0.025, max_distance: 0.24, max_pelvis: 0.1 };
 }
 
 // Split a single wire, keeping the existing branch on A and all other
 // consumers untouched. Move the downstream columns together to make room.
-export function insertStage(graph: PoseGraph, source: GraphSource, to: Socket, kind: Stage) {
+export function insertStage(graph: PoseGraph, source: GraphSource, to: Socket, kind: Stage, bones: readonly string[] = []) {
   const target = graph.nodes.find(n => n.id === to.node);
   const from = target && inputsOf(target).find(p => p.port === to.port)?.from;
   if (!target || !from || !canConnect(graph, from, to) || !stageAllowed(graph, source, kind)) return;
@@ -128,6 +163,8 @@ export function insertStage(graph: PoseGraph, source: GraphSource, to: Socket, k
     node = { id: freshId(graph, kind), kind, input: from, position, slot: freeSlots(graph, source)[0].name };
   } else if (kind === "ik") {
     node = { id: freshId(graph, kind), kind, input: from, position };
+  } else if (kind === "inertial" || kind === "gait" || kind === "ground") {
+    node = motionStage(graph, kind, from, position, bones);
   } else {
     const b = leaf(graph, source, kind, x - column, y + row);
     graph.nodes.push(b);
@@ -194,10 +231,100 @@ export function arrangePoseGraph(graph: PoseGraph) {
   });
 }
 
+// Joint arrays need not be in hierarchy order. Resolve duplicate names by full
+// path when a preview skeleton is available. Failed previews still allow edits
+// against the list of names from the bound model.
+export function motionBones(bones: readonly string[] = [], joints?: Snapshot["joints"]) {
+  const names = joints?.length ? joints.map(j => j.name) : bones;
+  const ids = new Map<string, number>();
+  const track = (name: string, id: number) => {
+    if (name) ids.set(name, ids.has(name) ? -1 : id);
+  };
+  names.forEach(track);
+  const paths = names.map((name, id) => {
+    if (!joints?.length) return name;
+    const parts = [name];
+    let parent = joints[id].parent;
+    while (parent != null && joints[parent] && parts.length < names.length) {
+      parts.push(joints[parent].name);
+      parent = joints[parent].parent;
+    }
+    const path = parts.reverse().join("/");
+    if (path !== name) track(path, id);
+    return path;
+  });
+  const options = names.map((name, id) => ids.get(name) === id ? name : ids.get(paths[id]) === id ? paths[id] : "");
+  const resolve = (name: string) => ids.get(name) ?? (!joints?.length ? ids.get(name.split("/").at(-1)!) : undefined) ?? -1;
+  const fromFoot = (name: string) => {
+    const shin = joints?.[resolve(name)]?.parent;
+    const thigh = shin == null ? null : joints?.[shin]?.parent;
+    if (thigh != null && shin != null && options[thigh] && options[shin])
+      return { thigh: options[thigh], shin: options[shin] };
+  };
+  const ordered = (parent: string, child: string) => {
+    if (!joints?.length) return true;
+    const a = resolve(parent), b = resolve(child);
+    return a >= 0 && b >= 0 && paths[b].startsWith(paths[a] + "/");
+  };
+  return { names: options.filter(Boolean), bound: !!names.length, hierarchy: !!joints?.length, resolve, fromFoot, ordered };
+}
+
+export type MotionBones = ReturnType<typeof motionBones>;
+
+function motionProblem(node: MotionNode, source: GraphSource, rig: MotionBones) {
+  // The compiler and the saved document use f32. Compare in the same
+  // precision, including round-tripped boundary values like PI and 0.01.
+  const between = (n: number, min: number, max = Infinity) => Number.isFinite(n) && Number.isFinite(Math.fround(n)) &&
+    Math.fround(n) >= Math.fround(min) && Math.fround(n) <= Math.fround(max);
+  if (node.kind === "inertial") return between(node.duration, 0.01, 1) ? "" : "惯性时长应为 0.01 至 1 秒";
+  if (node.kind === "gait") {
+    if (!between(node.stride, 0.25, 2)) return "步幅倍率应为 0.25 至 2";
+    if (!between(node.yaw, -Math.PI, Math.PI)) return "朝向应在 −π 至 π 弧度之间";
+    for (const param of [node.stride_parameter, node.yaw_parameter]) {
+      if (param != null && !source.parameters.some(p => p.name === param && "float" in p.default))
+        return "步幅和朝向只能绑定已有浮点参数";
+    }
+  } else {
+    if (!between(node.max_distance, 0) || !between(node.plant, 0) ||
+      !between(node.release, 0, node.max_distance) || Math.fround(node.plant) >= Math.fround(node.release))
+      return "接触高度需非负且低于释放高度，释放高度不能超过最大距离";
+    if (!between(node.max_pelvis, 0, node.max_distance)) return "骨盆修正上限应在 0 和最大距离之间";
+  }
+  if (node.legs.length < 1 || node.legs.length > 2) return "需要一条或两条腿链";
+  const used = new Set<number | string>();
+  const names = [node.pelvis, ...(node.kind === "gait" ? [node.spine] : [])];
+  for (const leg of node.legs) {
+    if (leg.pole.length !== 3 || !leg.pole.every(v => between(v, -Infinity))) return "极点必须包含三个有限坐标";
+    if (!between(leg.sole_height, 0)) return "脚底高度必须非负";
+    names.push(leg.thigh, leg.shin, leg.ankle);
+  }
+  for (const name of names) {
+    if (!name?.trim() || name.split("/").some(s => !s.trim())) return "请补齐骨骼名称或路径";
+    const id = rig.resolve(name);
+    if (rig.bound && id < 0) return "未找到唯一骨骼 · " + name;
+    const key = id < 0 ? name : id;
+    if (used.has(key)) return "骨骼不能重复 · " + name;
+    used.add(key);
+  }
+  if (!rig.hierarchy) return "";
+  if (node.kind === "gait" && !rig.ordered(node.pelvis, node.spine)) return "脊柱应位于骨盆下级";
+  const roots = node.kind === "gait" ? [node.spine] : [];
+  for (const leg of node.legs) {
+    if (!rig.ordered(node.pelvis, leg.thigh) || !rig.ordered(leg.thigh, leg.shin) || !rig.ordered(leg.shin, leg.ankle))
+      return "请按骨盆、大腿、小腿、脚踝的层级取骨";
+    if (roots.some(root => rig.ordered(root, leg.thigh) || rig.ordered(leg.thigh, root)))
+      return "脊柱与各腿链需要独立分支";
+    roots.push(leg.thigh);
+  }
+  return "";
+}
+
 // Immediate, addressable editing hints. The runtime compiler is still the
 // authority on whether the document can be saved.
-export function poseProblems(graph: PoseGraph, source: GraphSource) {
+export function poseProblems(graph: PoseGraph, source: GraphSource, bones: readonly string[] | MotionBones = []) {
   const issues = new Map<string, string>();
+  const rig = "resolve" in bones ? bones : motionBones(bones);
+  const processors = new Set<MotionKind>();
   const unused = unusedPoseNodes(graph);
   const ids = new Set<string>();
   const slots = new Set<string>();
@@ -209,6 +336,12 @@ export function poseProblems(graph: PoseGraph, source: GraphSource) {
     if (n.kind === "machine") machine++;
     if (n.kind === "output") output++;
     if (n.kind === "ik" && ++ik > 1) issues.set(n.id, "只能有一个 IK 节点");
+    if (n.kind === "inertial" || n.kind === "gait" || n.kind === "ground") {
+      const issue = motionProblem(n, source, rig);
+      if (issue) issues.set(n.id, issue);
+      if (processors.has(n.kind)) issues.set(n.id, "每种运动节点只能插入一次");
+      processors.add(n.kind);
+    }
     if (n.kind === "clip" && !source.clips.some(c => c.name === n.clip)) issues.set(n.id, "请选择有效片段");
     if (n.kind === "slot") {
       if (slots.has(n.slot) || !source.slots.some(s => s.name === n.slot)) issues.set(n.id, "动作槽缺失或重复");

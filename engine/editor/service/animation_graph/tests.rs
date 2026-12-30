@@ -9,6 +9,8 @@ use falx_runtime::{
     scene::{Name, World, assets::fallback_cube_mesh},
 };
 
+mod history;
+
 fn fixture() -> (DirectoryProject, Json) {
     let mut project = DirectoryProject::new("animation");
     project.set_file(

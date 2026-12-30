@@ -39,6 +39,7 @@ export type Action = {
   sections: Marker[]; cancel: Pair[]; blocks: string[];
   segments?: ActionSegment[];
 };
+export type LegChain = { thigh: string; shin: string; ankle: string; pole: Vec3; sole_height: number };
 export type PoseNode = { id: string; position: Pair } & (
   | { kind: "machine" }
   | { kind: "rest" }
@@ -47,6 +48,11 @@ export type PoseNode = { id: string; position: Pair } & (
   | { kind: "blend"; a: string; b: string; alpha: number; parameter?: string | null;
       mask?: string | null; additive?: boolean }
   | { kind: "ik"; input: string }
+  | { kind: "inertial"; input: string; duration: number }
+  | { kind: "gait"; input: string; pelvis: string; spine: string; legs: LegChain[];
+      stride: number; yaw: number; stride_parameter?: string | null; yaw_parameter?: string | null }
+  | { kind: "ground"; input: string; pelvis: string; legs: LegChain[];
+      plant: number; release: number; max_distance: number; max_pelvis: number }
   | { kind: "output"; input: string }
 );
 export type PoseGraph = { nodes: PoseNode[] };
@@ -61,6 +67,8 @@ export type GraphSource = {
   sockets: { name: string; bone: string; translation: Vec3; rotation: [number, number, number, number] }[];
 };
 export type Snapshot = {
+  quality?: { joint_delta_deg: number; hand_error: number; slip: number; pelvis: number;
+    locked: number; inertia: number; stride: number; yaw: number } | null;
   uid: string;
   pose_graph?: { nodes: { id: string; weight: number; active: boolean }[]; buffers: number } | null;
   tick?: number; version?: number; last_solved_tick?: number; error?: string | null;
@@ -142,6 +150,10 @@ export function rename(graph: GraphSource, list: NamedList, index: number, next:
     if (list === "clips" && node.kind === "clip" && node.clip === old) node.clip = next;
     if (list === "slots" && node.kind === "slot" && node.slot === old) node.slot = next;
     if (list === "parameters" && node.kind === "blend" && node.parameter === old) node.parameter = next;
+    if (list === "parameters" && node.kind === "gait") {
+      if (node.stride_parameter === old) node.stride_parameter = next;
+      if (node.yaw_parameter === old) node.yaw_parameter = next;
+    }
     if (list === "masks" && node.kind === "blend" && node.mask === old) node.mask = next;
   }
   const poses = [...graph.states, ...graph.poses ?? []];

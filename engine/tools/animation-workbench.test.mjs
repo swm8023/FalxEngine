@@ -135,6 +135,18 @@ test("pose graph references follow renames without changing link IDs", () => {
   assert.equal(soloClip(graph, 0).pose_graph ?? null, null);
 });
 
+test("gait inputs track renamed parameters independently from bones and graph links", () => {
+  const graph = fixture();
+  graph.parameters.push({name:"stride", default:{float:1}}, {name:"yaw", default:{float:0}});
+  const gait = {kind:"gait", id:"yaw", input:"stride", pelvis:"stride", spine:"yaw", legs:[],
+    position:[50,50], stride:1, yaw:0, stride_parameter:"stride", yaw_parameter:"yaw"};
+  graph.pose_graph = {nodes:[gait]};
+  rename(graph, "parameters", 0, "length");
+  rename(graph, "parameters", 1, "turn");
+  assert.deepEqual([gait.stride_parameter, gait.yaw_parameter], ["length", "turn"]);
+  assert.deepEqual([gait.input,gait.id,gait.pelvis,gait.spine], ["stride","yaw","stride","yaw"]);
+});
+
 test("timeline edits operate in range-relative seconds, preserve interval length and sort keys", () => {
   const clip = fixture().clips[0];
   clip.start = 2;

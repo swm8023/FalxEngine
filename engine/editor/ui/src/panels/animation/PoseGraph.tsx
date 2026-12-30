@@ -4,31 +4,40 @@ import { clamp, type GraphSource, type Pair, type PoseGraph as Graph, type PoseN
 import type { Edit } from "@/core/animationDocuments";
 import {
   addPoseSource, arrangePoseGraph, bypassPoseNode, canConnect, connectPose, defaultPoseGraph, deletePoseNode,
-  freeSlots, inputActive, inputsOf, insertStage, poseProblems, POSE_LIMIT, stageAllowed, unusedPoseNodes,
-  type InputPort, type Socket, type Stage,
+  freeSlots, inputActive, inputsOf, insertStage, motionBones, poseProblems, POSE_LIMIT, stageAllowed, unusedPoseNodes,
+  type InputPort, type MotionBones, type Socket, type Stage,
 } from "@/core/poseGraph";
 import { NumberField, Pick } from "./Fields";
+import { LocomotionFields } from "./LocomotionFields";
 import "@/styles/animation-pose-graph.css";
 
 type Tab = "节点" | "动作" | "IK" | "分层" | "片段";
-type Props = { source: GraphSource; frame?: Snapshot; edit: Edit; readOnly: boolean; open: (tab: Tab) => void };
+type Props = { source: GraphSource; frame?: Snapshot; edit: Edit; readOnly: boolean; open: (tab: Tab) => void; bones: string[] };
 type Selection = { node: string; port?: InputPort };
 type Port = { node: string; port: InputPort | "out" };
-const labels = { machine: "状态机", rest: "静息姿态", slot: "动作槽", clip: "片段", ik: "IK", blend: "双输入混合", output: "最终输出" };
+const labels = {
+  machine: "状态机", rest: "静息姿态", slot: "动作槽", clip: "片段", ik: "IK", blend: "双输入混合", output: "最终输出",
+  inertial: "惯性过渡", gait: "步幅朝向", ground: "脚锁接地",
+};
 const icons: Record<PoseNode["kind"], IconName> = {
   machine: "hierarchy", rest: "cube", slot: "layers", clip: "film", ik: "locate", blend: "sliders", output: "activity",
+  inertial: "activity", gait: "move", ground: "lock",
 };
 const tabs: Partial<Record<PoseNode["kind"], Tab>> = { machine: "节点", clip: "片段", slot: "动作", ik: "IK", blend: "分层" };
 const percent = (n: number) => Math.round(n * 100) + "%";
 const portLabel = (p: InputPort) => p === "input" ? "输入" : "输入 " + p.toUpperCase();
 
-function detail(n: PoseNode, { source, frame }: Props) {
+function detail(n: PoseNode, { source, frame }: Props, active = true) {
+  const quality = active ? frame?.quality : null;
   switch (n.kind) {
     case "machine": return frame?.graph.state || source.initial || "未设置入口";
     case "rest": return "骨架默认姿态";
     case "clip": return n.clip;
     case "slot": return n.slot;
     case "ik": return (source.ik?.length ?? 0) + " 个约束";
+    case "inertial": return n.duration.toFixed(2) + " s" + (quality ? " · 残留 " + percent(quality.inertia) : "");
+    case "gait": return (quality?.stride ?? n.stride).toFixed(2) + "× · " + (quality?.yaw ?? n.yaw).toFixed(2) + " rad";
+    case "ground": return quality ? "锁定 " + quality.locked + " / " + n.legs.length + " 脚" : n.legs.length + " 条腿链";
     case "blend": return (n.additive ? "叠加" : "混合") + " · " + (n.parameter || percent(n.alpha ?? 0.5));
     case "output": return "模型姿态";
   }
@@ -37,7 +46,15 @@ function detail(n: PoseNode, { source, frame }: Props) {
 function useEditor(props: Props) {
   const { source, frame, edit, readOnly } = props;
   const graph = useMemo(() => source.pose_graph ?? defaultPoseGraph(source), [source]);
-  const issues = useMemo(() => poseProblems(graph, source), [graph, source]);
+  // A bad bone edit temporarily invalidates the preview. Keep the last
+  // hierarchy for this model so the user can still pick a chain to repair it.
+  const [bound, setBound] = useState<{ bones: string[]; rig: MotionBones }>();
+  const rig = useMemo(() => bound && bound.bones === props.bones ? bound.rig : motionBones(props.bones, frame?.joints),
+    [bound, props.bones, frame?.joints]);
+  useLayoutEffect(() => {
+    if (rig.hierarchy && bound?.rig !== rig) setBound({ bones: props.bones, rig });
+  }, [rig, bound, props.bones]);
+  const issues = useMemo(() => poseProblems(graph, source, rig), [graph, source, rig]);
   const live = new Map(frame?.pose_graph?.nodes.map(n => [n.id, n]));
   const [pick, setPick] = useState<Selection>();
   const [notice, setNotice] = useState("");
@@ -46,15 +63,17 @@ function useEditor(props: Props) {
   const port = selected && pick?.node === selected.id && pick.port;
   const edge = port && inputsOf(selected).find(p => p.port === port && p.from)
     ? { node: selected.id, port } : undefined;
-  // Insertion acts on the exact selected wire, or on a node's first input.
-  // For a source card use its first consumer instead.
+  // A picked wire wins. Continue a motion chain in insertion order so the
+  // last stage (typically foot contact) runs last.
   const insertion = useMemo(() => {
     const first = selected && inputsOf(selected)[0];
-    if (first) return first.from ? { node: selected.id, port: first.port } : undefined;
+    const inputSocket = first?.from ? { node: selected.id, port: first.port } : undefined;
+    if (first && selected.kind !== "inertial" && selected.kind !== "gait" && selected.kind !== "ground") return inputSocket;
     for (const node of graph.nodes) {
       const input = inputsOf(node).find(p => p.from === selected?.id);
       if (input) return { node: node.id, port: input.port };
     }
+    return inputSocket;
   }, [graph, selected]);
   const to = edge ?? insertion;
   const change = (run: (draft: Graph) => void, group?: object) => {
@@ -75,7 +94,7 @@ function useEditor(props: Props) {
   const insert = (kind: Stage) => {
     if (!to || readOnly) return;
     change(g => {
-      const added = insertStage(g, source, to, kind);
+      const added = insertStage(g, source, to, kind, rig.names);
       if (added) select({ node: added.id });
       else setNotice("请选择一条已连接的有效输入。");
     });
@@ -87,7 +106,7 @@ function useEditor(props: Props) {
     change(g => deletePoseNode(g, selected.id));
     select();
   };
-  return { props, graph, selected, select, edge, to, live, issues, notice, setNotice, change, connect, insert, remove };
+  return { props, graph, selected, select, edge, to, live, rig, issues, notice, setNotice, change, connect, insert, remove };
 }
 type Editor = ReturnType<typeof useEditor>;
 
@@ -190,7 +209,7 @@ function Inspector({ editor }: { editor: Editor }) {
         {node.kind === "ik" && <p>在此处求解 {source.ik?.length ?? 0} 个约束。
           {frame?.ik && " 当前瞄准 " + frame.ik.aim + "，肢体 " + frame.ik.limbs + "。"}</p>}
         {node.kind === "output" && <>
-          <p>沿连线从左到右组合姿态。可选中连线，在两端之间插入混合、动作槽或 IK。</p>
+          <p>沿连线从左到右组合姿态。选中连线即可插入混合、动作槽、运动修正或 IK。</p>
           <dl className="apg-facts">
             <dt>当前状态</dt><dd>{frame?.graph.state || source.initial || "—"}</dd>
             <dt>已接入动作槽</dt><dd>{graph.nodes.filter(n => n.kind === "slot" && !unused.has(n.id)).length} / {source.slots.length}</dd>
@@ -198,6 +217,8 @@ function Inspector({ editor }: { editor: Editor }) {
             <dt>姿态缓冲</dt><dd>{frame?.pose_graph?.buffers ?? "—"}</dd>
           </dl>
         </>}
+        {(node.kind === "inertial" || node.kind === "gait" || node.kind === "ground") &&
+          <LocomotionFields node={node} source={source} edit={editor.props.edit} rig={editor.rig} frame={frame} readOnly={readOnly} />}
         {(node.kind === "clip" || node.kind === "slot" || node.kind === "blend") && <fieldset disabled={readOnly}>
           {node.kind === "clip" && <>
             <Pick label="采样片段" options={source.clips} value={node.clip}
@@ -299,7 +320,7 @@ function Card({ node, editor, hover, armed }: { node: PoseNode; editor: Editor; 
   const { props, selected, issues, live } = editor;
   const record = live.get(node.id);
   const problem = issues.get(node.id);
-  const subtitle = detail(node, props);
+  const subtitle = detail(node, props, record?.active);
   const port = (name: Port["port"], filled: boolean) =>
     <span key={name} className="apg-port" data-port={name} data-filled={filled}
       data-hot={(hover?.node === node.id && hover.port === name) || (armed?.node === node.id && armed.port === name)}
@@ -315,7 +336,11 @@ function Card({ node, editor, hover, armed }: { node: PoseNode; editor: Editor; 
       <Icon name={icons[node.kind]} size="lg" /><strong>{labels[node.kind]}</strong>
       {problem ? <Icon name="warning" /> : record && <output>{percent(record.weight)}</output>}
     </div>
-    <div className="apg-card-detail" title={subtitle}>{subtitle}</div>
+    <div className="apg-card-detail" title={subtitle}>
+      {record && (node.kind === "slot" || node.kind === "blend") &&
+        <span className="apg-inline-weight">{percent(record.weight)} · </span>}
+      {subtitle}
+    </div>
     {inputsOf(node).map(p => port(p.port, !!p.from))}
     {node.kind !== "output" && port("out", true)}
     {node.kind === "blend" && <div className="apg-meter"><i style={{
@@ -331,6 +356,9 @@ const stages: { kind: Stage; label: string; hint: string }[] = [
   { kind: "clip", label: "片段混合", hint: "A 保留上游姿态，B 新建片段采样" },
   { kind: "rest", label: "静息混合", hint: "A 保留上游姿态，B 新建静息姿态" },
   { kind: "slot", label: "动作槽", hint: "插入一个未使用的动作槽" },
+  { kind: "inertial", label: labels.inertial, hint: "在切换时平滑衰减姿态偏差" },
+  { kind: "gait", label: labels.gait, hint: "调整步幅、骨盆朝向与上身反向补偿" },
+  { kind: "ground", label: labels.ground, hint: "锁定支撑脚并适配骨盆高度" },
   { kind: "ik", label: "IK", hint: "在此执行 IK，每张图仅限一个" },
 ];
 
@@ -469,11 +497,13 @@ export function PoseGraph(props: Props) {
           <Icon name={authored ? "resetCam" : "hierarchy"} />{authored ? "恢复默认" : "生成默认图"}
         </button>
         <span className="apg-divider" />
-        {stages.map(s => <button key={s.kind} title={s.hint} data-insert={s.kind}
-          disabled={readOnly || !editor.to || !stageAllowed(graph, source, s.kind)}
-          onClick={() => { editor.insert(s.kind); setManual(undefined); }}>
-          <Icon name={icons[s.kind]} />{s.label}
-        </button>)}
+        <div className="apg-inserts" role="group" aria-label="插入姿态节点">
+          {stages.map(s => <button key={s.kind} title={s.hint} data-insert={s.kind}
+            disabled={readOnly || !editor.to || !stageAllowed(graph, source, s.kind)}
+            onClick={() => { editor.insert(s.kind); setManual(undefined); }}>
+            <Icon name={icons[s.kind]} />{s.label}
+          </button>)}
+        </div>
         <span className="apg-spacer" />
         <button data-action="layout" disabled={readOnly} onClick={() => { change(arrangePoseGraph); setManual(undefined); }}>
           <Icon name="layout" />自动排列
@@ -493,7 +523,7 @@ export function PoseGraph(props: Props) {
           {frame?.pose_graph && <span>{frame.pose_graph.buffers} 缓冲</span>}
           {readOnly && <span>只读</span>}
         </div>
-        <div className="apg-world" style={{
+        <div className="apg-world" data-compact={view.scale < 0.55} data-mini={view.scale < 0.36} style={{
           transform: "translate(" + view.x + "px," + view.y + "px) scale(" + view.scale + ")",
           "--apg-text": clamp(1 / view.scale, 1, 1.45),
         } as React.CSSProperties}>
