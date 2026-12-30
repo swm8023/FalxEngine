@@ -1,8 +1,13 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { amberCourse, course, groundQuery, helpers, previewGuide, steer, support } from "./locomotion.mjs";
 
-const behaviorUid = "d104c7c3-97b8-4c65-bc38-92d87fb06f6c";
-const uiUid = "6bf46074-7849-4cfe-ad01-88140017c5fd";
+const range = {
+  name: "Falx Courier Range",
+  banner: "COURIER RANGE    /    {mode}    /    intent / actual per step",
+  behaviorUid: "d104c7c3-97b8-4c65-bc38-92d87fb06f6c",
+  uiUid: "6bf46074-7849-4cfe-ad01-88140017c5fd",
+};
 const wallFace = -3;
 const clearance = 1;
 
@@ -38,7 +43,12 @@ export function rangeBase(scene) {
   return [header.replace(/^name = .+$/m, 'name = "Courier range"'), ...stage].join("[[entities]]");
 }
 
-function rangeScene({ level, actors, lamps }, slots) {
+function rangeScene({ level, actors, lamps }, slots, mode) {
+  const { behaviorUid, uiUid, sceneUid } = mode;
+  if (sceneUid) {
+    level = level.replace(/^uid = .+$/m, `uid = "${sceneUid}"`)
+      .replace(/^name = .+$/m, `name = "${mode.name}"`);
+  }
   let next = Number(level.match(/^next_id = (\d+)/m)[1]);
   function entity(name, components) {
     const id = next++;
@@ -61,6 +71,7 @@ ${components}
     box(label + " stop line", [side * 1.63, 0.004, wallFace + clearance], [3.07, 0.008, 0.05], color);
   }
   box("Lane divider", [0, 0.004, 0], [0.06, 0.008, 5.8], slots.trim);
+  mode.addTerrain?.(box, slots);
   const refs = ["teal", "amber"].map((key, i) =>
     `${key} = { entity = ${actors[i]} }, ${key}_lamp = { entity = ${lamps[i]} }`);
   entity("Range controls", `"falx.transform" = {}
@@ -69,13 +80,14 @@ ${components}
   return level.replace(/^next_id = (\d+)/m, "next_id = " + next);
 }
 
-function hud() {
+function hud({ uiUid }, locomotion) {
   const labels = [
     ["mode", "COURIER RANGE    /    Waiting for both actors", [1, 1, 1, 1]],
     ["teal", "A    Waiting for the teal courier", [0.34, 0.95, 1, 1]],
     ["amber", "B    Waiting for the amber courier", [1, 0.72, 0.34, 1]],
     ["controls", "1/2 Select   WASD Move   Shift Run   F Fire   R Reload   Space Roll   T Auto", [0.84, 0.87, 0.96, 1]],
   ];
+  if (locomotion) labels.push(["contact", "Waiting for foot contacts", [1, 0.85, 0.55, 1]]);
   return `format = "falx.ecs"
 version = 1
 uid = "${uiUid}"
@@ -126,21 +138,22 @@ speed 控制移动，upperWeight 只调上半身动作的视觉权重。开火�
 测试使用预先构建的 Release CLI，支持 FALX_CLI。玩法脚本在编辑器 Play 或导出时编译。
 `;
 
-export async function installScenario(project, cast, slots) {
+export async function installScenario(project, cast, slots, { locomotion = false } = {}) {
+  const mode = locomotion ? course : range;
   const manifest = join(project, "project.toml");
-  const source = await readFile(manifest, "utf8");
-  await writeFile(manifest, source.replace(/^name = .+$/m, 'name = "Falx Courier Range"'));
+  let source = await readFile(manifest, "utf8");
+  if (mode.sceneUid) source = source.replace(/^entry_scene = .+$/m, `entry_scene = "${mode.sceneUid}"`);
+  await writeFile(manifest, source.replace(/^name = .+$/m, `name = "${mode.name}"`));
   await mkdir(join(project, "assets/ui"), { recursive: true });
-  await writeFile(join(project, "assets/ui/courier.ui.toml"), hud());
-  await writeFile(join(project, "gameplay/courier_drill.rs"), gameplay());
+  await writeFile(join(project, "assets/ui/courier.ui.toml"), hud(mode, locomotion));
+  await writeFile(join(project, "gameplay/courier_drill.rs"), gameplay(locomotion));
   await writeFile(join(project, "gameplay/courier_drill.rs.meta"),
-    `uid = "${behaviorUid}"\nimporter_version = 2\nkind = "behavior"\n`);
-  await writeFile(join(project, "README.md"), guide);
-  return rangeScene(cast, slots);
+    `uid = "${mode.behaviorUid}"\nimporter_version = 2\nkind = "behavior"\n`);
+  await writeFile(join(project, "README.md"), locomotion ? previewGuide : guide);
+  return rangeScene(cast, slots, mode);
 }
 
-
-function gameplay() {
+function gameplay(locomotion) {
   const cues = track => track.map(([tick, x, z, action = ""]) =>
     `    Cue(${tick}, [${x}.0, ${z}.0], "${action}"),`).join("\n");
   return `// @property teal entity
@@ -162,7 +175,7 @@ use falx_runtime::{
     scene::LocalTransform,
 };
 use std::sync::Arc;
-
+${locomotion ? helpers : ""}
 #[derive(Clone, Copy, Default)]
 struct Cue(u64, [f32; 2], &'static str);
 
@@ -170,7 +183,7 @@ const TEAL: &[Cue] = &[
 ${cues(drill.teal)}
 ];
 const AMBER: &[Cue] = &[
-${cues(drill.amber)}
+${cues(locomotion ? amberCourse(drill.amber) : drill.amber)}
 ];
 
 // Use the animation clock, even if a display frame covers several fixed steps.
@@ -207,7 +220,7 @@ fn manual(input: &InputState) -> Cue {
 #[derive(Clone, Copy, PartialEq)]
 struct Range {
     actors: [Entity; 2],
-    heading: [f32; 2],
+    heading: [f32; 2],${locomotion ? "\n    gait: [Gait; 2]," : ""}
 }
 
 impl CharacterController for Range {
@@ -215,15 +228,15 @@ impl CharacterController for Range {
         let Some(i) = self.actors.iter().position(|&id| id == actor) else {
             return MovementBounds::default().move_root(actor, root, intent, dt);
         };
-        root.rotation[1] = self.heading[i];
+${locomotion ? steer : "        root.rotation[1] = self.heading[i];"}
         let (lo, hi) = if i == 0 { (-2.6, -0.6) } else { (0.6, 2.6) };
         MovementBounds {
             min: Vec3::new(lo, 0.0, ${(wallFace + clearance).toFixed(1)}),
             max: Vec3::new(hi, 0.0, 2.0),
         }
-        .move_root(actor, root, intent, dt);
+        .move_root(actor, root, intent, dt);${locomotion ? support : ""}
     }
-
+${locomotion ? groundQuery : ""}
     fn root_at(
         &self,
         actor: Entity,
@@ -267,7 +280,7 @@ impl Stats {
         let Cue(_, [x, z], action) = cue;
         actor.player.set("speed", Value::Float(x.hypot(z)))?;
         if !action.is_empty() {
-            self.command = match actor.player.play(action) {
+            self.command = match ${locomotion ? "request(actor, action)" : "actor.player.play(action)"} {
                 Ok(_) => format!("{action} OK"),
                 Err(_) => format!("{action} denied"),
             };
@@ -278,7 +291,7 @@ impl Stats {
             .samples()
             .last()
             .map_or("-", |s| clips[s.clip].name.as_str());
-        let mm = |m: Motion| Vec3::from(m.translation).length() * 1000.0;
+        let mm = |m: Motion| ${locomotion ? "m.translation[0].hypot(m.translation[2])" : "Vec3::from(m.translation).length()"} * 1000.0;
         let (want, got) = (mm(actor.intent), mm(actor.actual));
         let stop = if got + 0.1 < want { " STOP" } else { "" };
         Ok(format!(
@@ -312,7 +325,7 @@ impl GameplayHost for Behavior {
         }
 
         let tick = ctx.world.ecs.resource::<AnimationClock>().tick;
-        let input = ctx.input();
+        let input = ctx.input();${locomotion ? "\n        let neutral = !input.keyboard_captured_by_ui && input.is_key_down(G);" : ""}
         if !input.keyboard_captured_by_ui {
             if input.is_key_just_pressed(Digit1) {
                 self.manual = Some(0);
@@ -337,12 +350,12 @@ impl GameplayHost for Behavior {
         self.last = Some(frame);
         ctx.set_text(
             "mode",
-            format!("COURIER RANGE    /    {mode}    /    intent / actual per step"),
+            format!("${locomotion ? course.banner : range.banner}"),
         );
 
         let mut range = self.range.unwrap_or(Range {
             actors,
-            heading: [0.0; 2],
+            heading: [0.0; 2],${locomotion ? "\n            gait: [Gait::default(); 2]," : ""}
         });
         range.actors = actors;
         for (i, (key, lamp, label)) in [("teal", "teal_lamp", "A"), ("amber", "amber_lamp", "B")]
@@ -355,7 +368,11 @@ impl GameplayHost for Behavior {
                 range.heading[i] = x.atan2(z);
             }
             let stats = &mut self.stats[i];
-            let line = stats.update(&mut ctx.animator(actors[i]).unwrap(), cue)?;
+            ${locomotion ? `let line = {
+                let mut actor = ctx.animator(actors[i]).unwrap();
+                range.gait[i] = Gait::configure(&mut actor, cue, neutral)?;
+                stats.update(&mut actor, cue)?
+            };` : "let line = stats.update(&mut ctx.animator(actors[i]).unwrap(), cue)?;"}
             if !cue.2.is_empty() && self.manual.is_none() && elapsed < ${drill.ticks} {
                 ctx.log(format!("Courier {label} tick {frame} {line}"));
             }
@@ -366,7 +383,9 @@ impl GameplayHost for Behavior {
                 local.0.scale = [if tick < stats.flash_until { 0.23 } else { 0.06 }; 3];
             }
         }
-        if self.range != Some(range) {
+${locomotion ? `        let [left, right] = actors.map(|id| contact(ctx, id));
+        ctx.set_text("contact", format!("A   {left}       B   {right}"));
+` : ""}        if self.range != Some(range) {
             let mut physics = ctx.world.ecs.resource_mut::<CharacterPhysics>();
             let previous = std::mem::replace(&mut *physics, CharacterPhysics(Arc::new(range)));
             self.previous.get_or_insert(previous);

@@ -1,5 +1,5 @@
 // Bind the geometry and named clip subassets of the courier glTF.
-export function courierGraph(skeleton, clipUid, { scenario = false } = {}) {
+export function courierGraph(skeleton, clipUid, { scenario = false, locomotion = false } = {}) {
   const motion = (time, distance) => ({ time, translation: [0, 0, distance] });
   function gait(name, end, distance) {
     const markers = [{ name: "Left", time: end / 8 }, { name: "Right", time: 5 * end / 8 }];
@@ -58,8 +58,36 @@ export function courierGraph(skeleton, clipUid, { scenario = false } = {}) {
       { name: "RightSole", bone: "RightFoot", translation: [0, -0.11, 0.05] },
     ],
   };
-  if (scenario) addDrill(graph, clipUid);
+  if (scenario || locomotion) addDrill(graph, clipUid);
+  if (locomotion) addLocomotion(graph);
   return graph;
+}
+
+function addLocomotion(graph) {
+  graph.uid = "bc879675-4d4b-4c38-b0c1-1ccb7fe5fbbe";
+  graph.parameters.find(p => p.name === "speed").default.float = 1;
+  graph.parameters.push(
+    { name: "stride", default: { float: 1 } },
+    { name: "yaw", default: { float: 0 } },
+  );
+  const legs = () => ["Left", "Right"].map(side => ({
+    thigh: side + "Thigh", shin: side + "Knee", ankle: side + "Foot",
+    pole: [side === "Left" ? 0.13 : -0.13, 0.47, 0.65],
+    sole_height: -graph.sockets.find(s => s.name === side + "Sole").translation[1],
+  }));
+  // Both slots feed inertia. Resolve contacts last so no later blend moves a planted foot.
+  const nodes = graph.pose_graph.nodes;
+  const output = nodes.pop();
+  const x = output.position[0];
+  nodes.push(
+    { id: "inertial", kind: "inertial", input: output.input, duration: 0.16, position: [x, 0] },
+    { id: "gait", kind: "gait", input: "inertial", pelvis: "Hips", spine: "Spine", legs: legs(),
+      stride: 1, yaw: 0, stride_parameter: "stride", yaw_parameter: "yaw", position: [x + 248, 0] },
+    // The authored stance clears the floor by up to 3 mm. Even Walk lifts over 6 cm.
+    { id: "ground", kind: "ground", input: "gait", pelvis: "Hips", legs: legs(),
+      plant: 0.005, release: 0.025, max_distance: 0.24, max_pelvis: 0.1, position: [x + 496, 0] },
+    { ...output, input: "ground", position: [x + 744, 0] },
+  );
 }
 
 function addDrill(graph, clipUid) {

@@ -2,6 +2,7 @@
 // Preview the locomotion graph with speed 0 (idle), 1 (walk) or 3 (run).
 // Fire animates the upper body. Roll releases its block on Fire at 0.75 s.
 // Add --scenario for the playable range. Its README.md lists controls and checks.
+// --locomotion includes the range with P2 foot placement, steps and targeted rolls.
 import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
@@ -11,7 +12,6 @@ import { courierGraph } from "./graph.mjs";
 import { installScenario, rangeBase } from "./scenario.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
-const scratch = join(root, "build/verification/animation-p15/T09");
 export const modelPath = "assets/animations/courier.gltf";
 export const graphPath = "assets/animations/locomotion.animgraph.json";
 
@@ -88,7 +88,9 @@ id = ${id + 1}
   return { level, actors: [first, first + 1], lamps: [first + 3, first + 5] };
 }
 
-export async function createCharacterProject({ scenario = false } = {}) {
+export async function createCharacterProject({ scenario = false, locomotion = false } = {}) {
+  scenario ||= locomotion;
+  const scratch = join(root, "build/verification", locomotion ? "animation-p2" : "animation-p15", "T09");
   await mkdir(scratch, { recursive: true });
   const project = await mkdtemp(join(scratch, "project-"));
   try {
@@ -110,13 +112,13 @@ export async function createCharacterProject({ scenario = false } = {}) {
       const index = model.animations.findIndex(a => a.name === name);
       if (index < 0) throw new Error(`Missing animation ${name}`);
       return subasset("anim", index, name);
-    }, { scenario });
+    }, { scenario, locomotion });
     await writeFile(join(project, "assets/meshes", mesh + ".mesh.toml"), meshDefinition(mesh, slots));
     await writeFile(join(project, graphPath), JSON.stringify(graph, null, 2) + "\n");
     const scene = join(project, "assets/scenes/main.scene.toml");
     const base = await readFile(scene, "utf8");
     const cast = addCharacters(scenario ? rangeBase(base) : base, graph, slots.signal, scenario);
-    await writeFile(scene, scenario ? await installScenario(project, cast, slots) : cast.level);
+    await writeFile(scene, scenario ? await installScenario(project, cast, slots, { locomotion }) : cast.level);
     return project;
   } catch (error) {
     await rm(project, { recursive: true, force: true, maxRetries: 5 });
@@ -125,5 +127,8 @@ export async function createCharacterProject({ scenario = false } = {}) {
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  console.log(await createCharacterProject({ scenario: process.argv.includes("--scenario") }));
+  console.log(await createCharacterProject({
+    scenario: process.argv.includes("--scenario"),
+    locomotion: process.argv.includes("--locomotion"),
+  }));
 }
