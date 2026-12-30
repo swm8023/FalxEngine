@@ -252,22 +252,28 @@ fn city_cook() {
 #[test]
 #[ignore = "read back all published files after measuring the first route"]
 fn city_verify() {
-    use falx_runtime::fileloader::world_format::cell_codec::MapEntry;
+    use falx_runtime::fileloader::world_format::{cell_codec::MapEntry, columns::scene_registry};
+    assert_eq!(MAP_VERSION, 8);
+    let registry = scene_registry().unwrap();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../build/verification/ecs-v2-h-validation/maps");
     let read = |uid: AssetUid| fs::read(dir.join(uid.to_canonical())).unwrap();
     let mut count = 0;
+    let (mut buildings, mut cars, mut proxies) = (0, 0, 0);
     let mut objects = BTreeSet::new();
     for level in 0..LEVELS {
         let expected = metro::district(level);
         let mut id = expected.world_uid;
         id.0[0] = metro::MAP;
         let entry = MapEntry::decode(&read(id)).unwrap();
+        assert_eq!(entry.purpose, Purpose::Play);
+        assert_eq!(entry.platform, "pc");
         assert_eq!(entry.manifest.world_uid, expected.world_uid);
         assert_eq!(entry.manifest.groups.len(), 65);
         assert_eq!(entry.manifest.cells.len(), 65);
         let hierarchy = entry.decode_hierarchy(&read(entry.hierarchy_uid)).unwrap();
-        let mut rows = 0;
+        let mut rows = BTreeSet::new();
+        let mut blocks = BTreeSet::new();
         let root = entry.manifest.persistent_cell;
         let skyline = read(root);
         for uid in entry
@@ -279,21 +285,55 @@ fn city_verify() {
         {
             let bytes = read(uid);
             let raw = falx_runtime::fileloader::cooked::decompress_fcook_if_zstd(&bytes).unwrap();
-            let registry =
-                falx_runtime::fileloader::world_format::columns::scene_registry().unwrap();
             let cell = entry.decode_cell_v8(uid, &raw, &registry).unwrap();
             if uid != root {
                 let wrong =
                     falx_runtime::fileloader::cooked::decompress_fcook_if_zstd(&skyline).unwrap();
                 assert!(entry.decode_cell_v8(uid, &wrong, &registry).is_err());
             }
-            rows += cell.batches.iter().map(|b| b.ids.len()).sum::<usize>();
+            // Check the full corpus here. Decoding the same columns a second
+            // time in the benchmark host would inflate first-read wall time.
+            let n: usize = cell.batches.iter().map(|b| b.ids.len()).sum();
+            let detail = n == metro::PER_BLOCK as usize;
+            if detail {
+                let table = |key: &str| cell.shared.iter().find(|t| t.key == key).unwrap().rows;
+                assert_eq!((table("models"), table("rules")), (264, 1));
+                assert_eq!(cell.batches.len(), 2);
+                let block = (cell.batches[0].ids[0] - metro::RECORD_BASE) / metro::PER_BLOCK;
+                assert!(block < 64 && blocks.insert(block));
+                let first = metro::RECORD_BASE + block * metro::PER_BLOCK;
+                for batch in &cell.batches {
+                    let lod = batch.columns.iter().any(|c| c.key == "falx.lod");
+                    for &id in &batch.ids {
+                        assert!((first..first + metro::PER_BLOCK).contains(&id));
+                        assert_eq!(lod, id - first < metro::BUILDINGS);
+                    }
+                    if lod {
+                        buildings += batch.ids.len();
+                    } else {
+                        cars += batch.ids.len();
+                    }
+                }
+            } else {
+                assert_eq!(n, if uid == root { 1 } else { 64 });
+                proxies += n;
+            }
+            for batch in &cell.batches {
+                assert!(batch.columns.iter().any(|c| c.key == "falx.mesh_renderer"));
+                for &id in &batch.ids {
+                    assert!(rows.insert((id, uid)));
+                }
+            }
             count += 1;
             objects.extend(cell.dependencies.iter().map(|d| d.uid));
         }
-        assert_eq!(rows, 1 + 64 + 64 * 384);
+        assert_eq!(blocks.len(), 64);
+        assert_eq!(rows.len(), 1 + 64 + 64 * 384);
         assert_eq!(
-            hierarchy.iter().filter(|row| row.cell.is_some()).count(),
+            hierarchy
+                .iter()
+                .filter_map(|r| Some((r.id, r.cell?)))
+                .collect::<BTreeSet<_>>(),
             rows
         );
     }
@@ -306,8 +346,10 @@ fn city_verify() {
         }
     }
     assert_eq!(meshes, 64 + 4096 + 4096 * 4 + 8);
+    assert_eq!((buildings, cars, proxies), (1_048_576, 524_288, 4_160));
+    assert_eq!(count, 4_224);
     println!(
-        "verified cells={count} resources={} meshes={meshes}",
+        "verified cells={count} resources={} meshes={meshes} buildings={buildings} cars={cars} proxies={proxies}",
         objects.len()
     );
 }

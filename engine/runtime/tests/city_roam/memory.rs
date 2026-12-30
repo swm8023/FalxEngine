@@ -14,6 +14,7 @@ static ALLOC: Counted = Counted;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
+static FRAME_PEAK: AtomicIsize = AtomicIsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
@@ -22,7 +23,9 @@ fn allocated(new: usize, old: usize) {
         BYTES.fetch_add(new, Relaxed);
         ALLOCS.fetch_add(1, Relaxed);
         let delta = new as isize - old as isize;
-        PEAK.fetch_max(LIVE.fetch_add(delta, Relaxed) + delta, Relaxed);
+        let live = LIVE.fetch_add(delta, Relaxed) + delta;
+        PEAK.fetch_max(live, Relaxed);
+        FRAME_PEAK.fetch_max(live, Relaxed);
     }
 }
 
@@ -59,32 +62,73 @@ unsafe impl GlobalAlloc for Counted {
 }
 
 #[derive(Default)]
-pub(super) struct Samples(BTreeMap<&'static str, (usize, usize, usize)>);
+struct Phase {
+    frames: usize,
+    allocations: usize,
+    bytes: usize,
+    inline: usize,
+    max_inline: usize,
+    live: isize,
+    max_live: isize,
+}
+
+#[derive(Default)]
+pub(super) struct Samples(BTreeMap<&'static str, Phase>);
 
 pub(super) fn begin() -> Option<(usize, usize)> {
-    ENABLED
-        .load(Relaxed)
-        .then(|| (ALLOCS.load(Relaxed), BYTES.load(Relaxed)))
+    ENABLED.load(Relaxed).then(|| {
+        FRAME_PEAK.store(live(), Relaxed);
+        (ALLOCS.load(Relaxed), BYTES.load(Relaxed))
+    })
 }
 
 impl Samples {
-    pub(super) fn frame(&mut self, phase: &'static str, before: Option<(usize, usize)>) {
+    pub(super) fn frame(
+        &mut self,
+        phase: &'static str,
+        before: Option<(usize, usize)>,
+        app: &Application,
+    ) {
         if let Some((n, b)) = before {
             let count = ALLOCS.load(Relaxed) - n;
             let bytes = BYTES.load(Relaxed) - b;
+            let peak = FRAME_PEAK.load(Relaxed);
+            let live = live();
+            let ecs = &app.worlds[&WORLD].ecs;
             let row = self.0.entry(phase).or_default();
-            row.0 += 1;
-            row.1 += count;
-            row.2 += bytes;
+            row.frames += 1;
+            row.allocations += count;
+            row.bytes += bytes;
+            row.inline = ecs
+                .archetypes()
+                .iter()
+                .map(|a| {
+                    let stride: usize = a
+                        .iter_components()
+                        .map(|id| ecs.components().get_info(id).unwrap().layout().size())
+                        .sum();
+                    stride * a.len() as usize
+                })
+                .sum();
+            row.max_inline = row.max_inline.max(row.inline);
+            row.live = live;
+            row.max_live = row.max_live.max(peak);
         }
     }
 
     pub(super) fn report(&self) {
-        for (phase, &(n, count, bytes)) in &self.0 {
+        for (phase, row) in &self.0 {
+            let (n, count, bytes) = (row.frames, row.allocations, row.bytes);
             println!(
                 "alloc/{phase} n={n} allocations={count} bytes={bytes} per_frame={:.2} bytes_per_frame={:.2}",
                 count as f64 / n as f64,
                 bytes as f64 / n as f64
+            );
+            // Inline is a subset of the heap. Live includes retained host state.
+            // Peaks here only sample ECS intervals, unlike the whole-run PEAK.
+            println!(
+                "memory/{phase} end_inline={} peak_inline={} end_live={} peak_live={}",
+                row.inline, row.max_inline, row.live, row.max_live
             );
         }
     }

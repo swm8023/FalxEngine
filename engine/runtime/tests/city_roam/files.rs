@@ -20,6 +20,7 @@ pub(super) struct Files {
     bytes: usize,
     raw: usize,
     maps: usize,
+    detail_ids: std::collections::HashSet<AssetUid>,
     cells: usize,
     details: usize,
 }
@@ -49,35 +50,19 @@ impl Files {
                 assert_eq!(m.purpose, Purpose::Play);
                 assert_eq!(m.platform, "pc");
                 assert_eq!(m.manifest.groups.len(), 65);
+                self.detail_ids.extend(
+                    m.manifest
+                        .cells
+                        .iter()
+                        .filter(|d| d.entity_count == metro::PER_BLOCK)
+                        .map(|d| d.cell_uid),
+                );
                 self.maps += 1;
             }
             CookedAsset::MapCell(c) => {
-                use falx_runtime::fileloader::world_format::columns::{
-                    CellColumns, scene_registry,
-                };
                 assert_eq!(c.uid(), id);
-                let file =
-                    CellColumns::decode("city", c.raw(), &scene_registry().unwrap()).unwrap();
-                assert!(
-                    file.batches
-                        .iter()
-                        .all(|b| b.columns.iter().any(|c| c.key == "falx.mesh_renderer"))
-                );
-                let rows = file.batches.iter().map(|b| b.ids.len()).sum::<usize>();
-                if rows == metro::PER_BLOCK as usize {
-                    let table = |key: &str| file.shared.iter().find(|t| t.key == key).unwrap().rows;
-                    assert_eq!(table("models"), 264);
-                    assert_eq!(table("rules"), 1);
-                    assert_eq!(
-                        file.batches
-                            .iter()
-                            .filter(|b| b.columns.iter().any(|c| c.key == "falx.lod"))
-                            .map(|b| b.ids.len())
-                            .sum::<usize>(),
-                        metro::BUILDINGS as usize
-                    );
-                    self.details += 1;
-                }
+                // Full directory and column checks run after first access in city_verify.
+                self.details += usize::from(self.detail_ids.contains(&id));
                 self.cells += 1;
             }
             CookedAsset::Mesh(_) | CookedAsset::Material(_) => {}
@@ -90,6 +75,7 @@ impl Files {
     }
     pub fn report(&self) {
         assert_eq!(self.maps, city::LEVELS as usize);
+        assert_eq!(self.detail_ids.len(), city::CELLS as usize);
         assert!(self.details > 0);
         println!(
             "files maps={} cells={} details={} bytes={} raw={} read={:?} unpack={:?} decode={:?}",

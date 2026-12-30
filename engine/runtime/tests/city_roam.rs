@@ -222,7 +222,7 @@ impl Roam {
             .map(|(_, o)| o.cells_unmounted.len())
             .sum();
         let elapsed = start.elapsed();
-        self.samples.frame(phase, before);
+        self.samples.frame(phase, before, app);
         self.phases.entry(phase).or_default().push(elapsed);
 
         let t = &mut self.traffic;
@@ -451,6 +451,7 @@ fn run_metro(ecs_only: bool) {
 }
 
 fn run_route(ecs_only: bool, disk: bool) {
+    let boot = Instant::now();
     let mut r = Roam {
         app: metro::start_with_files(disk),
         ..Default::default()
@@ -460,6 +461,7 @@ fn run_route(ecs_only: bool, disk: bool) {
     });
     let mut frames = Vec::new();
     let start = Instant::now();
+    let startup = start.duration_since(boot);
     let mut ready = false;
     r.ecs_only = ecs_only;
     let mut boundary = BindingStats::default();
@@ -537,7 +539,32 @@ fn run_route(ecs_only: bool, disk: bool) {
         r.host.generate
     );
     if let Some(files) = &r.host.files {
+        assert_eq!(frames.len(), 1168);
+        assert!(ready && boundary.lod_switches > 0);
+        println!("startup={startup:?}");
         files.report();
+        let mut rows = 0;
+        let mut batches = 0;
+        let mut bulk = 0;
+        let mut owned = 0;
+        let mut models = 0;
+        let mut groups = 0;
+        let mut rules = 0;
+        for (_, _, stats, ..) in &frames {
+            let c = stats.columns;
+            assert_eq!(stats.mounted_entities, c.reserved_rows);
+            rows += c.reserved_rows;
+            batches += c.batches;
+            bulk += c.bulk_writes;
+            owned += c.owned_writes;
+            models += c.models;
+            groups += c.groups;
+            rules += c.rules;
+        }
+        assert!(rows > 0 && bulk > 0 && models > 0);
+        println!(
+            "columns reserved_rows={rows} batches={batches} bulk={bulk} owned={owned} models={models} groups={groups} rules={rules}"
+        );
     }
     if std::env::var_os("FALX_CITY_TRACE").is_some() {
         println!(
@@ -674,29 +701,61 @@ fn city_hlod_math() {
 #[test]
 #[ignore = "independent full target-set check on every frame of the dense city"]
 fn city_hlod_progress() {
+    verify_progress(false);
+}
+
+#[test]
+#[ignore = "separate full-file lease and target audit after city_cook"]
+fn city_hlod_file_progress() {
+    verify_progress(true);
+}
+
+fn verify_progress(disk: bool) {
     use falx_runtime::scene::{EntityAssetLeases, LodLeases, LodState, streaming::demand};
     let mut r = Roam::metropolis();
     r.ecs_only = true;
+    if disk {
+        r.host.files = Some(files::Files::new(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        ));
+    }
     let mut expected = HashSet::new();
+    let mut previous = HashSet::new();
+    let mut held = std::collections::HashMap::new();
+    let mut peak = 0;
+    let mut released = 0;
+    let mut frames = 0;
     for step in metro::route() {
         r.advance(step.phase, step.point, true);
         let ecs = &r.app.worlds[&WORLD].ecs;
+        frames += 1;
         expected.clear();
+        held.clear();
+        let mut record = |lease: &falx_runtime::residency::AssetLease, target| {
+            let key = (lease.uid, lease.kind);
+            *held.entry(key).or_insert(0u32) += 1;
+            if target {
+                expected.insert(key);
+            }
+        };
         if let Some(mut fixed) = ecs.try_query::<&EntityAssetLeases>() {
             for holder in fixed.iter(ecs) {
-                expected.extend(holder.leases.iter().map(|l| (l.uid, l.kind)));
+                for lease in &holder.leases {
+                    record(lease, true);
+                }
             }
         }
         if let Some(mut lods) = ecs.try_query::<(&LodState, &LodLeases)>() {
             for (state, node) in lods.iter(ecs) {
                 for (tier, leases) in &node.leased_lods {
-                    if Some(*tier) == state.target_lod() {
-                        expected.extend(leases.iter().map(|l| (l.uid, l.kind)));
+                    for lease in leases {
+                        record(lease, Some(*tier) == state.target_lod());
                     }
                 }
             }
         }
         let actual = demand::scene_progress(ecs, &r.app.lifecycle);
+        assert_eq!(actual.failed, 0);
         assert_eq!(actual.total, expected.len(), "{}", step.phase);
         for &(uid, kind) in &expected {
             assert!(
@@ -705,6 +764,39 @@ fn city_hlod_progress() {
                 step.phase
             );
         }
+        // Target progress excludes prefetched and retained tiers. All tiers,
+        // including those tiers, must still have exactly their live receipts.
+        for (&(uid, kind), &count) in &held {
+            assert_eq!(r.app.lifecycle.entry(uid, kind).unwrap().ref_count, count);
+        }
+        for &(uid, kind) in &previous {
+            if !held.contains_key(&(uid, kind)) {
+                assert!(
+                    r.app
+                        .lifecycle
+                        .entry(uid, kind)
+                        .is_none_or(|e| e.ref_count == 0)
+                );
+                released += 1;
+            }
+        }
+        previous.clear();
+        previous.extend(held.keys().copied());
+        peak = peak.max(expected.len());
+        if step.checkpoint {
+            println!(
+                "resources/{} target={} held={} gpu_ready={} released={released}",
+                step.phase,
+                actual.total,
+                held.len(),
+                actual.gpu_ready
+            );
+        }
+    }
+    assert!(released > 0 && peak > 0);
+    println!("resources frames={frames} peak_target={peak} released={released}");
+    if let Some(files) = &r.host.files {
+        files.report();
     }
 }
 
