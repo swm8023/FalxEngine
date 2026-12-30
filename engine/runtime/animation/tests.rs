@@ -13,6 +13,8 @@ use glam::{Mat4, Vec3};
 use serde_json::json;
 use std::sync::Arc;
 
+mod pose_graph;
+
 pub(super) const GRAPH: AssetUid = AssetUid([1; 16]);
 pub(super) const MESH: AssetUid = AssetUid([2; 16]);
 const MOVE: AssetUid = AssetUid([3; 16]);

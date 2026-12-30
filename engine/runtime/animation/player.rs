@@ -12,12 +12,15 @@ use glam::{Mat4, Quat};
 use serde_json::json;
 use std::sync::Arc;
 
+mod pipeline;
+
 /// Immutable and shared by actors bound to the same set of asset revisions.
 pub(crate) struct Bindings {
     pub program: Arc<Program>,
     skeleton: Skeleton,
     tracks: Vec<BoundClip>,
     masks: Vec<Option<Vec<f32>>>,
+    pipeline: pipeline::Pipeline,
     sockets: Vec<(usize, Mat4)>,
     ik: IkTargets,
     has_socket_events: bool,
@@ -101,6 +104,7 @@ impl Bindings {
             .flat_map(|c| &c.events)
             .any(|e| e.socket.is_some());
         Ok(Self {
+            pipeline: pipeline::Pipeline::bind(&program, &skeleton)?,
             ik,
             has_socket_events,
             program,
@@ -109,6 +113,37 @@ impl Bindings {
             masks,
             sockets,
         })
+    }
+
+    /// All pose sources remove extracted movement in the same parent space.
+    fn sample(
+        &self,
+        clip: usize,
+        time: f32,
+        local: &mut [Local],
+        global: &mut [Mat4],
+    ) -> Result<()> {
+        let track = &self.tracks[clip];
+        self.skeleton
+            .sample(&track.data, &track.targets, time, local)?;
+        if let Some((i, origin)) = track.root {
+            self.skeleton.fk(local, global)?;
+            let pose = global[i];
+            let delta = origin.compose(Motion::planar(pose).inverse());
+            let fix = Mat4::from_rotation_translation(
+                Quat::from_rotation_y(delta.yaw),
+                delta.translation.into(),
+            );
+            let parent = self.skeleton.rig.nodes[i]
+                .parent
+                .map_or(Mat4::IDENTITY, |p| global[p]);
+            ensure(parent.determinant().abs() > 1e-10, "singular motion parent")?;
+            let (_, rotation, translation) =
+                (parent.inverse() * fix * pose).to_scale_rotation_translation();
+            local[i].rotation = rotation.normalize();
+            local[i].translation = translation;
+        }
+        Ok(())
     }
 
     pub(crate) fn from_store(program: Arc<Program>, store: &AssetStore) -> Result<Self> {
@@ -145,6 +180,8 @@ pub struct Player {
     global: Vec<Mat4>,
     scratch: Vec<Local>,
     scratch_global: Vec<Mat4>,
+    pipeline: pipeline::Instance,
+    tracks_sampled: usize,
     pub ik: IkTargets,
     foot_targets: IkTargets,
     pub events: Vec<Event>,
@@ -175,6 +212,8 @@ impl Player {
             global: vec![Mat4::IDENTITY; rest.len()],
             scratch: rest.clone(),
             scratch_global: vec![Mat4::IDENTITY; rest.len()],
+            pipeline: pipeline::Instance::new(&bindings.pipeline, rest),
+            tracks_sampled: 0,
             ik: bindings.ik.clone(),
             foot_targets: IkTargets::default(),
             events: Vec::new(),
@@ -207,10 +246,7 @@ impl Player {
         &self.local
     }
     pub(super) fn sampled_tracks(&self) -> usize {
-        self.samples
-            .iter()
-            .map(|s| self.bindings.tracks[s.clip].targets.len())
-            .sum()
+        self.tracks_sampled
     }
     pub fn samples(&self) -> &[Sample] {
         &self.samples
@@ -324,48 +360,49 @@ impl Player {
             slot: None,
         });
         self.motion = Motion::default();
-        self.solve()
+        self.solve_linear()
     }
 
-    /// Blend in local space, remove extracted movement, then apply IK before attachments.
+    /// Execute only the visual graph. All clocks, events and travel belong to advance().
     pub fn solve(&mut self) -> Result<()> {
+        if self.bindings.program.pose_plan.is_some() {
+            self.solve_pipeline()
+        } else {
+            self.solve_linear()
+        }
+    }
+
+    fn solve_linear(&mut self) -> Result<()> {
+        self.pipeline.solved = false;
+        self.tracks_sampled = 0;
+        self.local.copy_from_slice(&self.bindings.skeleton.rest);
+        self.blend_samples(|_| true)?;
+        self.solve_ik()
+    }
+
+    fn blend_samples(&mut self, include: impl Fn(Option<usize>) -> bool) -> Result<f32> {
         let b = &self.bindings;
         let skel = &b.skeleton;
-        self.local.copy_from_slice(&skel.rest);
         let mut total = 0.;
         for sample in &self.samples {
-            if sample.weight <= 0. {
+            if sample.weight <= 0. || !include(sample.slot) {
                 continue;
             }
-            let track = &b.tracks[sample.clip];
-            skel.sample(&track.data, &track.targets, sample.time, &mut self.scratch)?;
-            if let Some((i, origin)) = track.root {
-                skel.fk(&self.scratch, &mut self.scratch_global)?;
-                let pose = self.scratch_global[i];
-                let delta = origin.compose(Motion::planar(pose).inverse());
-                let fix = Mat4::from_rotation_translation(
-                    Quat::from_rotation_y(delta.yaw),
-                    delta.translation.into(),
-                );
-                let parent = skel.rig.nodes[i]
-                    .parent
-                    .map_or(Mat4::IDENTITY, |p| self.scratch_global[p]);
-                ensure(parent.determinant().abs() > 1e-10, "singular motion parent")?;
-                let (_, rotation, translation) =
-                    (parent.inverse() * fix * pose).to_scale_rotation_translation();
-                self.scratch[i].rotation = rotation.normalize();
-                self.scratch[i].translation = translation;
-            }
+            b.sample(
+                sample.clip,
+                sample.time,
+                &mut self.scratch,
+                &mut self.scratch_global,
+            )?;
+            self.tracks_sampled += b.tracks[sample.clip].targets.len();
+            total += sample.weight;
             let (alpha, mask, additive) = match sample.slot {
                 Some(slot) => (
                     sample.weight,
                     b.masks[slot].as_deref(),
                     b.program.source.slots[slot].additive,
                 ),
-                None => {
-                    total += sample.weight;
-                    (sample.weight / total, None, false)
-                }
+                None => (sample.weight / total, None, false),
             };
             blend(
                 &mut self.local,
@@ -376,8 +413,13 @@ impl Player {
                 additive,
             );
         }
-        skel.fk(&self.local, &mut self.global)?;
-        skel.solve_ik(&mut self.local, &mut self.global, &self.ik)
+        Ok(total)
+    }
+
+    fn solve_ik(&mut self) -> Result<()> {
+        let skeleton = &self.bindings.skeleton;
+        skeleton.fk(&self.local, &mut self.global)?;
+        skeleton.solve_ik(&mut self.local, &mut self.global, &self.ik)
     }
 
     pub(super) fn solve_foot(&mut self, limb: super::Limb) -> Result<()> {
@@ -484,7 +526,7 @@ impl Player {
         json!({
             "uid":p.source.uid, "graph":self.machine.snapshot(p), "actions":self.timeline.snapshot(p),
             "samples":self.samples, "events":self.events, "motion":self.motion, "sockets":sockets,
-            "joints":joints,
+            "joints":joints, "pose_graph": self.pipeline_snapshot(),
             "ik": { "aim": self.ik.aim.len(), "limbs": self.ik.limbs.len(), "aim_errors": aim_errors },
         })
     }
