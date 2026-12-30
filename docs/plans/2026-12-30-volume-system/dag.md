@@ -11,7 +11,7 @@ flowchart TD
   T03["T03: 原生字段访问器与 Light 绑定 [done]"]
   T04["T04: Profile 资产、预取和版本切换 [done]"]
   T05["T05: 后处理与世界参数基线 [done]"]
-  T06["T06: ECS 帧调度、流送重绑与派生姿态 [running]"]
+  T06["T06: ECS 帧调度、流送重绑与派生姿态 [done]"]
   T07["T07: 场景 Cook、分区和发布校验 [done]"]
   T08["T08: Gameplay 注册、查询与覆盖"]
   T09["T09: 多视口后处理与灯光提取"]

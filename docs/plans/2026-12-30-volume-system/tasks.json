@@ -189,7 +189,7 @@
         "T05"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t06",
       "worktree": ".worktree/volume-system-t06",
       "ownedFiles": [
@@ -208,7 +208,10 @@
       "verify": "cargo test --release --locked -p falx-runtime --lib volume -- --nocapture && cargo test --release --locked -p falx-runtime --no-default-features --lib volume && cargo test --release --locked -p falx-runtime --lib streaming",
       "sessionId": "01a2c471-b1dc-7ee2-94ee-e858dfb252df",
       "lastMessageId": 2,
-      "baseCommit": "c6f2ab8016bdf5902975f1482fe13ba2aafdf8fa"
+      "baseCommit": "c6f2ab8016bdf5902975f1482fe13ba2aafdf8fa",
+      "commit": "0d5cab3f94dddf199d8aa6ce20f665e56ea1ab5b",
+      "workerCommit": "227ba8830bfb2ff76fa34079446702e6ba61bef7",
+      "verification": "整合 e59048e、0d5cab3。复跑 Release volume 56 项、无默认特性 55 项通过，含两条缺省 Global 真实帧回归。Streaming 82 项通过，完整运行时含忽略项 525 项通过。五处雾值符合规格，单线程和多线程回放一致。ECS 万灯共享 1 个程序，复测首帧 29.58 ms，静止帧 4.20 至 5.65 ms，重绑和派生写入均为 0。GPU 提取与玩法另由 T09、T08 接入。"
     },
     {
       "id": "T07",
