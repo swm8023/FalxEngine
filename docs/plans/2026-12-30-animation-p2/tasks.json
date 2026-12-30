@@ -12,7 +12,7 @@
       "file": "T01.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/fileloader/cooked.rs",
         "engine/tools/resource-build/tests/animation.rs"
@@ -30,7 +30,7 @@
       "file": "T02.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/player/grounding.rs",
         "engine/runtime/animation/player/grounding"
@@ -48,7 +48,7 @@
       "file": "T03.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/graph.rs",
         "engine/runtime/animation/graph"
@@ -66,7 +66,7 @@
       "file": "T04.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/timeline.rs",
         "engine/runtime/animation/timeline",
@@ -85,7 +85,7 @@
       "file": "T05.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/runtime/animation/player/inertia.rs"
       ],
@@ -102,7 +102,7 @@
       "file": "T06.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/editor/ui/src/core/poseGraph.ts",
         "engine/editor/ui/src/panels/animation/PoseGraph.tsx",
@@ -123,7 +123,7 @@
       "file": "T07.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/editor/service/animation_graph.rs",
         "engine/editor/service/animation_graph",
@@ -142,7 +142,7 @@
       "file": "T08.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "examples/starfall-front/gameplay/animation"
       ],
@@ -159,7 +159,7 @@
       "file": "T09.md",
       "blockedBy": [],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "ownedFiles": [
         "engine/tools/character-animation/graph.mjs",
         "engine/tools/character-animation/project.mjs",
