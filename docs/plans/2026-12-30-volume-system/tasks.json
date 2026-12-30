@@ -261,7 +261,7 @@
         "T07"
       ],
       "mode": "afk",
-      "status": "running",
+      "status": "done",
       "branch": "volume-system-t08",
       "worktree": ".worktree/volume-system-t08",
       "ownedFiles": [
@@ -288,7 +288,10 @@
       "verify": "cargo test --release --locked -p falx-runtime -p falx-gameplay --lib volume && cargo test --release --locked -p falx-cli gameplay && cargo check --release --locked -p falx-gameplay --features module && cargo check --release --locked --target wasm32-unknown-unknown -p falx-web -p falx-gameplay",
       "sessionId": "01a2c4a7-ae49-7a10-9ab2-bd0414a2d643",
       "lastMessageId": 2,
-      "baseCommit": "c720965870303d9d31bcd8ab7624a82a9a8ea3dd"
+      "baseCommit": "c720965870303d9d31bcd8ab7624a82a9a8ea3dd",
+      "commit": "f5a3ec2ef45252e6547e70bf8447544c3c3ae648",
+      "workerCommit": "4f0ccc2da4f89affbc5cf8c52b464788069bf098",
+      "verification": "整合 17ab43f、f5a3ec2。复跑 Release Volume 64、Binding 35、组件宏 3 项通过。两灯先撤环境再释放玩法为 30/120 → 50/200 → 100/200，反向释放、静止帧、组件移除及旧脚本均通过。CLI 5 项、真实 Web 侧模块与带 Forest 的 Windows DLL 各 1 项通过。描述表格式 1，Gameplay ABI 4，旧模块需重建。Android 真机验证由 T13 执行。"
     },
     {
       "id": "T09",
