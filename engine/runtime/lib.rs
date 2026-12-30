@@ -3,6 +3,7 @@ extern crate alloc;
 
 #[path = "application/application.rs"]
 pub mod application;
+pub mod binding;
 #[path = "ecs/ecs.rs"]
 pub mod ecs;
 pub mod environment;

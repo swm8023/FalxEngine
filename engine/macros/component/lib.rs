@@ -1,4 +1,8 @@
-//! Generate the stable, type-erased field metadata used by the authoring registry.
+//! Generate the stable field metadata used by the authoring registry.
+//! A `#[falx(profile)]` struct exposes only `#[falx(source)]` fields as native
+//! profile inputs. Components opt into binding per field with `#[falx(target)]`
+//! or `target = T` for a FieldStorage<T> adapter. `wrapped` addresses the inner
+//! data of a tuple component. Display units can differ from `binding_unit`.
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
@@ -50,6 +54,9 @@ fn parse_csv_list(raw: &str, max_items: Option<usize>) -> Result<Vec<String>, &'
 fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let name = &input.ident;
     let mut component = None;
+    let mut wrapped = false;
+    let mut profile = false;
+    let mut validate_binding: Option<syn::Path> = None;
     let mut key = None;
     let mut version = 1u32;
     let mut addable = false;
@@ -71,6 +78,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 key = Some(m.value()?.parse::<LitStr>()?)
             } else if m.path.is_ident("component") {
                 component = Some(m.value()?.parse::<syn::Path>()?)
+            } else if m.path.is_ident("wrapped") {
+                wrapped = true
+            } else if m.path.is_ident("profile") {
+                profile = true
+            } else if m.path.is_ident("validate_binding") {
+                validate_binding = Some(m.value()?.parse()?)
             } else if m.path.is_ident("version") {
                 version = m.value()?.parse::<LitInt>()?.base10_parse()?
             } else if m.path.is_ident("addable") {
@@ -112,7 +125,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 comp_order = m.value()?.parse::<LitInt>()?.base10_parse()?;
             } else {
                 return Err(m.error(
-                    "expected key, component, version, transient, column, column_with, addable, label, category, icon, description or order",
+                    "expected key, component, wrapped, profile, validate_binding, version, transient, column, column_with, addable, label, category, icon, description or order",
                 ));
             }
             Ok(())
@@ -129,6 +142,18 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             "transient component cannot have a column",
         ));
     }
+    if (wrapped && component.is_none())
+        || (profile && (component.is_some() || validate_binding.is_some()))
+    {
+        return Err(syn::Error::new_spanned(
+            name,
+            "wrapped requires a component, profile cannot be a component",
+        ));
+    }
+    let target = component
+        .as_ref()
+        .map_or_else(|| quote!(#name), |path| quote!(#path));
+    let inner = wrapped.then(|| quote!(.0));
 
     let struct_doc = extract_doc_comment(&input.attrs);
     let meta_label = comp_label.map_or_else(|| quote!(""), |s| quote!(#s));
@@ -151,6 +176,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut transient = Vec::new();
     let mut stored = Vec::new();
     let mut defaults = Vec::new();
+    let mut accessors = Vec::new();
+    let mut constants = Vec::new();
 
     for f in &fields.named {
         let field = f.ident.as_ref().unwrap();
@@ -177,11 +204,30 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let mut hidden = false;
         let mut visible_if: Option<LitStr> = None;
         let mut nullable = false;
+        let mut source = false;
+        let mut writable: Option<syn::Type> = None;
+        let mut semantic: Option<LitStr> = None;
+        let mut binding_unit: Option<LitStr> = None;
+        let mut operations: Option<syn::Path> = None;
 
         for attr in f.attrs.iter().filter(|a| a.path().is_ident("falx")) {
             attr.parse_nested_meta(|m| {
                 if m.path.is_ident("transient") {
                     skip = true;
+                } else if m.path.is_ident("source") {
+                    source = true;
+                } else if m.path.is_ident("target") {
+                    writable = Some(if m.input.peek(syn::Token![=]) {
+                        m.value()?.parse()?
+                    } else {
+                        ty.clone()
+                    });
+                } else if m.path.is_ident("semantic") {
+                    semantic = Some(m.value()?.parse()?);
+                } else if m.path.is_ident("binding_unit") {
+                    binding_unit = Some(m.value()?.parse()?);
+                } else if m.path.is_ident("operations") {
+                    operations = Some(m.value()?.parse()?);
                 } else if m.path.is_ident("kind") {
                     let hint = m.value()?.parse::<LitStr>()?;
                     kind = quote!(#hint);
@@ -215,12 +261,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     hdr = true;
                 } else if m.path.is_ident("choices") {
                     let values = m.value()?.parse::<LitStr>()?;
-                    choices = parse_csv_list(&values.value(), None)
-                        .map_err(|msg| m.error(msg))?;
+                    choices = parse_csv_list(&values.value(), None).map_err(|msg| m.error(msg))?;
                 } else if m.path.is_ident("flags") {
                     let values = m.value()?.parse::<LitStr>()?;
-                    flags = parse_csv_list(&values.value(), Some(32))
-                        .map_err(|msg| m.error(msg))?;
+                    flags =
+                        parse_csv_list(&values.value(), Some(32)).map_err(|msg| m.error(msg))?;
                 } else if m.path.is_ident("read_only") {
                     read_only = true;
                 } else if m.path.is_ident("hidden") {
@@ -230,15 +275,69 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 } else if m.path.is_ident("nullable") {
                     nullable = true;
                 } else {
-                    return Err(m.error(
-                        "expected transient, kind, label, group, group_order, order, tooltip, tip, widget, min, max, step, speed, logarithmic, unit, color, hdr, choices, flags, read_only, hidden, visible_if or nullable",
-                    ));
+                    return Err(m.error("unknown falx field attribute"));
                 }
                 Ok(())
             })?;
         }
 
         let field_doc = extract_doc_comment(&f.attrs);
+        if source || writable.is_some() {
+            if source != profile
+                || (source && writable.is_some())
+                || skip
+                || (writable.is_some() && read_only)
+            {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "expected a profile source or a writable component target",
+                ));
+            }
+            let id = quote::format_ident!("{}", field.to_string().to_uppercase());
+            let value_ty = writable.as_ref().unwrap_or(ty);
+            let semantic = semantic.map_or_else(|| quote!(""), |s| quote!(#s));
+            let binding_unit = binding_unit
+                .as_ref()
+                .or(unit.as_ref())
+                .map_or_else(|| quote!(""), |s| quote!(#s));
+            let operations = operations.map_or_else(
+                || quote!(&[falx_runtime::volume::Operation::Override]),
+                |p| quote!(#p),
+            );
+            let bound = |v: &Option<Expr>| {
+                v.as_ref()
+                    .map_or_else(|| quote!(None), |x| quote!(Some((#x) as f64)))
+            };
+            let (lo, hi) = (bound(&min), bound(&max));
+            let meta = quote! {
+                falx_runtime::binding::FieldMeta {
+                    key: stringify!(#field),
+                    kind: <#value_ty as falx_runtime::volume::SlotValue>::KIND.unwrap(),
+                    semantic: #semantic, unit: #binding_unit, min: #lo, max: #hi, operations: #operations,
+                }
+            };
+            constants.push(if source {
+                quote! {
+                    pub const #id: falx_runtime::binding::SourceField<#name, #ty> =
+                        falx_runtime::binding::SourceField { meta: #meta, read: |p| p.#field.clone() };
+                }
+            } else {
+                quote! {
+                    pub const #id: falx_runtime::binding::TargetField<#target, #value_ty> =
+                        falx_runtime::binding::TargetField {
+                            meta: #meta,
+                            read: |c| <#ty as falx_runtime::binding::FieldStorage<#value_ty>>::load(c #inner .#field),
+                            write: |c, v| c #inner .#field = <#ty as falx_runtime::binding::FieldStorage<#value_ty>>::store(v),
+                        };
+                }
+            });
+            accessors.push(id);
+        } else if semantic.is_some() || binding_unit.is_some() || operations.is_some() {
+            return Err(syn::Error::new_spanned(
+                field,
+                "binding metadata requires source or target",
+            ));
+        }
         let has_explicit_ui = label.is_some()
             || group.is_some()
             || group_order.is_some()
@@ -326,6 +425,49 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     }
 
+    if profile {
+        return Ok(quote! {
+            impl #name { #(#constants)* }
+            impl falx_runtime::binding::NativeProfile for #name {
+                const KEY: &'static str = #key;
+                const VERSION: u32 = #version;
+                fn definition() -> falx_runtime::volume::Definition {
+                    let defaults = Self::default();
+                    let mut def = falx_runtime::volume::Definition::new(
+                        Self::type_key(), Self::VERSION, vec![#(Self::#accessors.definition(&defaults)),*]
+                    );
+                    def.display_name = #meta_label.into();
+                    def
+                }
+                fn fields(&self) -> Vec<falx_runtime::volume::ProfileField> {
+                    vec![#(Self::#accessors.constant(self)),*]
+                }
+            }
+        });
+    }
+    let bindings = if accessors.is_empty() {
+        if validate_binding.is_some() {
+            return Err(syn::Error::new_spanned(
+                name,
+                "validate_binding requires a target",
+            ));
+        }
+        quote!()
+    } else {
+        let validate = validate_binding.map_or_else(|| quote!(Ok(())), |p| quote!(#p(self)));
+        quote! {
+            impl #target { #(#constants)* }
+            impl falx_runtime::binding::BindingTarget for #target {
+                const ACCESSORS: &'static [&'static dyn falx_runtime::binding::TargetAccessor<Self>] =
+                    &[#(&Self::#accessors),*];
+                fn validate_result(&self) -> falx_runtime::foundation::Result<()> {
+                    #(Self::#accessors.validate(self)?;)*
+                    #validate
+                }
+            }
+        }
+    };
+
     // Only declared portable fields contribute bytes. The Rust struct may have
     // different padding, field order and transient members on different targets.
     let fixed = fixed_column.then(|| {
@@ -364,20 +506,18 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
     // A flat file representation may describe a tuple or a handle-bearing
     // component. Only the actual ECS type implements FalxComponent.
-    let (target, file_key) = match component {
-        Some(path) => (
-            quote!(#path),
-            quote! {
-                impl #name {
-                    pub const KEY: &'static str = <#path as falx_runtime::fileloader::ecs_asset::FalxComponent>::KEY;
-                }
-            },
-        ),
-        None => (quote!(#name), quote!()),
+    let file_key = match component {
+        Some(path) => quote! {
+            impl #name {
+                pub const KEY: &'static str = <#path as falx_runtime::fileloader::ecs_asset::FalxComponent>::KEY;
+            }
+        },
+        None => quote!(),
     };
     Ok(quote! {
         #file_key
         #fixed
+        #bindings
         impl falx_runtime::fileloader::ecs_asset::FalxComponent for #target {
             type Fields = #name;
             const KEY: &'static str = #key;
@@ -393,6 +533,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 order: #comp_order,
             };
             const FIELDS: &'static [(&'static str, &'static str)] = &[#(#descriptions),*];
+            const TARGETS: &'static [falx_runtime::binding::FieldMeta] = &[#(Self::#accessors.meta),*];
             const HINTS: &'static [falx_runtime::fileloader::ecs_asset::FieldHint] = &[#(#hints),*];
             fn init_transients(_map: &mut serde_json::Map<String, serde_json::Value>) -> falx_runtime::foundation::Result<()> {
                 let _ = &_map;
@@ -403,4 +544,60 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binding_only_exposes_opted_in_fields_on_the_real_component() {
+        let output = expand(syn::parse_quote! {
+            #[falx(key = "test.light", component = Light, wrapped)]
+            struct LightSpec {
+                #[falx(target)]
+                intensity: f32,
+                range: f32,
+            }
+        })
+        .unwrap()
+        .to_string();
+        assert!(output.contains("TargetField < Light , f32 >"));
+        assert!(output.contains(". 0 . intensity"));
+        assert!(!output.contains(". 0 . range"));
+    }
+
+    #[test]
+    fn binding_profile_is_readable_without_being_an_ecs_component() {
+        let output = expand(syn::parse_quote! {
+            #[falx(key = "test.profile", profile)]
+            struct Profile {
+                #[falx(source)]
+                scale: f32,
+            }
+        })
+        .unwrap()
+        .to_string();
+        assert!(output.contains("SourceField < Profile , f32 >"));
+        assert!(!output.contains("FalxComponent for Profile"));
+    }
+
+    #[test]
+    fn binding_rejects_read_only_transient_and_wrong_side_accessors() {
+        for flags in [
+            quote!(target, read_only),
+            quote!(transient, target),
+            quote!(source),
+            quote!(semantic = "scale"),
+        ] {
+            let result = expand(syn::parse_quote! {
+                #[falx(key = "test.light")]
+                struct Light {
+                    #[falx(#flags)]
+                    intensity: f32,
+                }
+            });
+            assert!(result.is_err(), "{flags}");
+        }
+    }
 }

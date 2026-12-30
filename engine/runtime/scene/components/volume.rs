@@ -1,5 +1,6 @@
 //! Persistent volume declarations and shared world-space shape math.
 use crate::{
+    binding::VolumeBinding,
     ecs::Component,
     fileloader::{
         ecs_asset::{FalxComponent, Record},
@@ -205,7 +206,21 @@ impl Record {
         ids: &BTreeMap<u32, u32>,
     ) -> Result<()> {
         let listener = self.read::<VolumeListener>()?;
+        let binding = self.read::<VolumeBinding>()?;
         self.remap(ids);
+        if let Some(mut binding) = binding {
+            for declaration in &mut binding.declarations {
+                declaration.target.remap_copy(root, placement, ids);
+                if let Some(anchor) = declaration
+                    .sampling
+                    .as_mut()
+                    .and_then(|s| s.anchor.as_mut())
+                {
+                    anchor.remap_copy(root, placement, ids);
+                }
+            }
+            self.put(binding);
+        }
         if let Some(mut listener) = listener
             && let Some(anchor) = &mut listener.anchor
         {
@@ -254,6 +269,9 @@ impl Record {
                     .as_ref()
                     .map_or(Ok(()), SoftEntityRef::validate),
             )?;
+        }
+        if let Some(binding) = self.read::<VolumeBinding>()? {
+            check(VolumeBinding::KEY, binding.validate())?;
         }
         Ok(())
     }
@@ -435,6 +453,66 @@ impl Volume {
 mod tests {
     use super::*;
     use crate::foundation::Transform;
+
+    #[test]
+    fn binding_is_scene_only_and_validates_both_soft_addresses() {
+        use crate::binding::BindingDeclaration;
+
+        let mut row = Record::new(3);
+        row.put(VolumeBinding::default());
+        assert!(row.validate_volume_components(false).is_ok());
+        assert!(row.validate_volume_components(true).is_err());
+        let invalid = SoftEntityRef::Local { source_id: 0 };
+        for (target, anchor) in [
+            (invalid.clone(), None),
+            (SoftEntityRef::SelfEntity, Some(invalid)),
+        ] {
+            row.put(VolumeBinding {
+                declarations: vec![BindingDeclaration {
+                    group: "Sun".into(),
+                    target,
+                    sampling: Some(VolumeListener {
+                        mode: VolumeSampleMode::Anchor,
+                        anchor,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            });
+            let error = row.validate_volume_components(false).unwrap_err();
+            assert!(
+                error.0.contains("entity 3 falx.volume_binding") && error.0.contains("source_id")
+            );
+        }
+    }
+
+    #[test]
+    fn binding_registry_and_copy_preserve_relative_and_external_addresses() {
+        let root = AssetUid::deterministic("test", "volume_binding");
+        let key = "falx.volume_binding";
+        let descriptor = crate::scene::components::registry().get(key).unwrap();
+        let mut row = Record::new(1);
+        row.components.insert(key.into(), (descriptor.canonicalize)(&serde_json::json!({
+            "declarations": [{
+                "group": "Sun",
+                "target": {"kind":"local", "source_id": 2},
+                "sampling": {"mode":"anchor", "anchor":{"kind":"instance_path", "root":root, "path":[3, 4, 2]}}
+            }, {
+                "group": "Street",
+                "target": {"kind":"instance_path", "root":root, "path":[8, 2]}
+            }]
+        })).unwrap());
+        row.remap_scene_copy(root, &[3], &BTreeMap::from([(1, 10), (2, 20), (4, 40)]))
+            .unwrap();
+        let entries = &row.components[key]["declarations"];
+        assert_eq!(entries[0]["target"]["source_id"], 20);
+        assert_eq!(
+            entries[0]["sampling"]["anchor"]["path"],
+            serde_json::json!([3, 40, 2])
+        );
+        assert_eq!(entries[1]["target"]["path"], serde_json::json!([8, 2]));
+        assert_eq!(entries[1]["sampling"], serde_json::Value::Null);
+    }
 
     fn close(actual: f32, expected: f32) {
         assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");

@@ -4,6 +4,7 @@
 //! Scene-specific component definitions and normalization rules live in `crate::scene::components`;
 //! streaming dependency classification lives in `crate::scene::streaming::dependency`.
 
+use crate::binding::FieldMeta;
 use crate::ecs::{Component, EcsWorld, Entity};
 use crate::fileloader::{
     uid::AssetUid,
@@ -34,6 +35,8 @@ pub trait FalxComponent: Component {
     };
     const META: ComponentMeta = ComponentMeta::EMPTY;
     const HINTS: &'static [FieldHint] = &[];
+    /// Opt-in targets only. File fields and UI hints do not grant write access.
+    const TARGETS: &'static [FieldMeta] = &[];
     const FIELDS: &'static [(&'static str, &'static str)];
     fn init_transients(values: &mut Map<String, Value>) -> Result<()>;
 }
@@ -252,6 +255,8 @@ pub struct Descriptor {
     pub addable: bool,
     pub meta: ComponentMeta,
     pub hints: &'static [FieldHint],
+    #[serde(skip_serializing_if = "<[FieldMeta]>::is_empty")]
+    pub targets: &'static [FieldMeta],
     pub fields: &'static [(&'static str, &'static str)],
     #[serde(skip)]
     pub insert: fn(&mut EcsWorld, Entity, &Value) -> Result<()>,
@@ -286,6 +291,13 @@ impl Registry {
         for hint in T::HINTS {
             hint.validate_definition()?;
         }
+        let mut targets = BTreeSet::new();
+        for target in T::TARGETS {
+            ensure(
+                fields.contains(&target.key) && targets.insert(target.key),
+                "missing or duplicate binding target",
+            )?;
+        }
         if !T::PERSISTENT {
             return Ok(());
         }
@@ -304,6 +316,7 @@ impl Registry {
                 meta: T::META,
                 fields: T::FIELDS,
                 hints: T::HINTS,
+                targets: T::TARGETS,
                 insert: |w, e, v| decode::<T::Fields>(v)?.install(w, e),
                 remove: T::Fields::remove,
                 read: T::Fields::capture,
@@ -319,6 +332,14 @@ impl Registry {
         self.0
             .get(key)
             .ok_or_else(|| Error(format!("unknown component {key}")))
+    }
+
+    pub fn target(&self, component: &str, field: &str) -> Result<&'static FieldMeta> {
+        self.get(component)?
+            .targets
+            .iter()
+            .find(|f| f.key == field)
+            .ok_or_else(|| Error(format!("unauthorized binding target '{component}.{field}'")))
     }
 }
 

@@ -64,6 +64,7 @@ pub struct Hierarchy {
 #[repr(C)]
 #[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(
+    validate_binding = crate::binding::validate_transform,
     key = "falx.transform",
     column(check = Pose::valid),
     label = "Transform",
@@ -79,6 +80,7 @@ pub struct Pose {
     /// 绕固定 X、Y、Z 轴依次旋转，存储弧度，界面以角度 ° 显示
     #[serde(default)]
     #[falx(label = "旋转", order = 20, widget = "angle", speed = 1.0, unit = "°")]
+    #[falx(target = crate::foundation::math::Quat, semantic = "rotation", binding_unit = "rad", operations = crate::binding::ROTATION)]
     pub rotation: [f32; 3],
     /// 局部空间各轴缩放倍数，支持等比锁定
     #[serde(default = "default_scale")]
@@ -436,6 +438,7 @@ impl PlanarReflection {
 /// 场景实时光源（支持方向光、点光源、聚光灯与矩形面光源）
 #[derive(FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(component = crate::scene::Light,
+    wrapped, validate_binding = crate::binding::validate_light,
     key = "falx.light",
     column(check = LightSpec::valid_column),
     addable,
@@ -464,6 +467,7 @@ pub struct LightSpec {
         color
     )]
     #[serde(default = "default_light_color")]
+    #[falx(target = crate::volume::LinearColor, semantic = "linear_rgb", operations = crate::binding::NUMERIC)]
     pub color: [f32; 3],
     /// 光源辐射强度倍率，支持拖动标签或数值框连续调节
     #[falx(
@@ -476,6 +480,7 @@ pub struct LightSpec {
         speed = 0.1
     )]
     #[serde(default = "default_light_intensity")]
+    #[falx(target, semantic = "intensity", operations = crate::binding::NUMERIC)]
     pub intensity: f32,
     /// 局部光源的最大有效光照距离，超出该半径平滑归零
     #[falx(
@@ -720,6 +725,7 @@ fn default_far() -> f32 {
 /// 控制天空盒 HDRI/IBL 环境照明、基础环境光与局部盒式反射探针
 #[derive(FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(component = crate::scene::Environment,
+    validate_binding = crate::binding::validate_environment,
     key = "falx.environment",
     addable,
     label = "Environment & IBL",
@@ -750,6 +756,7 @@ pub struct EnvironmentSpec {
         min = 0.0,
         speed = 0.05
     )]
+    #[falx(target, semantic = "intensity", operations = crate::binding::NUMERIC)]
     pub skybox_intensity: f32,
     /// IBL 漫反射与镜面环境光照强度倍率
     #[serde(default = "default_one")]
@@ -762,6 +769,7 @@ pub struct EnvironmentSpec {
         min = 0.0,
         speed = 0.05
     )]
+    #[falx(target, semantic = "intensity", operations = crate::binding::NUMERIC)]
     pub ibl_intensity: f32,
     /// 无 IBL 或室外回退时使用的基础环境光颜色
     #[serde(default = "default_ambient_color")]
@@ -772,6 +780,7 @@ pub struct EnvironmentSpec {
         order = 10,
         color
     )]
+    #[falx(target = crate::volume::LinearColor, semantic = "linear_rgb", operations = crate::binding::NUMERIC)]
     pub ambient_color: [f32; 3],
     /// 基础环境光强度系数
     #[serde(default = "default_ambient_intensity")]
@@ -784,6 +793,7 @@ pub struct EnvironmentSpec {
         min = 0.0,
         speed = 0.05
     )]
+    #[falx(target, semantic = "intensity", operations = crate::binding::NUMERIC)]
     pub ambient_intensity: f32,
     /// 使用室内世界坐标包围盒校正 HDR 反射视差，室外背景改用环境色
     #[serde(default, skip_serializing_if = "Option::is_none")]

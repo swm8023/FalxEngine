@@ -7,6 +7,7 @@ mod persistence;
 pub mod streaming;
 pub mod volume;
 
+pub use crate::binding::VolumeBinding;
 pub use crate::scene::{Camera, Environment, Light, MeshRenderer, Name, Visibility};
 pub use core::*;
 pub use mesh_definition::*;
@@ -59,6 +60,7 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<VolumeShape>()?;
     r.register::<VolumeProfileBinding>()?;
     r.register::<VolumeListener>()?;
+    r.register::<VolumeBinding>()?;
     r.register::<TransformAnimator>()?;
     r.register::<crate::animation::CharacterAnimator>()?;
     r.register::<crate::animation::SkinPart>()?;
