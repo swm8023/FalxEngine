@@ -456,7 +456,7 @@
         "T12"
       ],
       "mode": "afk",
-      "status": "pending",
+      "status": "running",
       "branch": "volume-system-t13",
       "worktree": ".worktree/volume-system-t13",
       "ownedFiles": [
@@ -471,7 +471,10 @@
         "脚本能重建测试夹具，真实双编辑器连续完成场景工作流，两个天气分支与五处数值符合规格。旧镜位对拍、两个视图历史、切换和撤销均有证据。",
         "三个发布端均有可追溯的启动与消费值记录，包与云端依赖一致。必须区分未运行和通过。测试结束无临时产物、孤立进程或被修改的原示例。"
       ],
-      "verify": "npm run editor:build && node --test engine/tools/volume-system.test.mjs"
+      "verify": "npm run editor:build && node --test engine/tools/volume-system.test.mjs",
+      "sessionId": "01a2c5da-aacc-7bf2-a73a-46dfd7c904b2",
+      "lastMessageId": 1,
+      "baseCommit": "ad4d8d96b33140905f9d6df4309a40bae0ce39ea"
     }
   ]
 }
