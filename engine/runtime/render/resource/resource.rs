@@ -34,8 +34,19 @@ struct CachedMesh {
 }
 
 #[derive(Clone)]
+pub(crate) struct GpuMorphData {
+    pub offsets: gfx::Buffer,
+    pub offsets_bytes: u64,
+    pub deltas: gfx::Buffer,
+    pub deltas_bytes: u64,
+    pub target_count: u32,
+    pub envelopes: Arc<[[f32; 3]]>,
+}
+
+#[derive(Clone)]
 pub struct GpuMesh {
     pub(crate) weights: Option<(gfx::Buffer, usize, u64)>,
+    pub(crate) morph: Option<GpuMorphData>,
     pub(crate) skin_bounds: Option<Arc<SkinBounds>>,
     pub version: u64,
     pub vertex_buffer: gfx::Buffer,
@@ -830,6 +841,47 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
         device.upload_buffer(&buffer, 0, &bytes)?;
         weights = Some((buffer, limit, bytes.len() as u64));
     }
+    let mut morph = None;
+    let mut morph_vram = 0u64;
+    if let Some(morphs) = asset.morph_targets.as_ref().filter(|m| !m.is_empty()) {
+        usage |= gpu::BufferUsage::STORAGE;
+        let csr = morphs.pack_vertex_csr_gpu(asset.vertices.len())?;
+        let offset_bytes: Vec<u8> = csr
+            .vertex_offsets
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let offsets = device.buffer(
+            offset_bytes.len() as u64,
+            gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
+        )?;
+        device.upload_buffer(&offsets, 0, &offset_bytes)?;
+        let delta_bytes: Vec<u8> = if csr.deltas_packed.is_empty() {
+            vec![0u8; 16]
+        } else {
+            csr.deltas_packed
+                .iter()
+                .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+                .collect()
+        };
+        let deltas = device.buffer(
+            delta_bytes.len() as u64,
+            gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
+        )?;
+        device.upload_buffer(&deltas, 0, &delta_bytes)?;
+        let offsets_bytes = offset_bytes.len() as u64;
+        let deltas_bytes = delta_bytes.len() as u64;
+        morph_vram = offsets_bytes.saturating_add(deltas_bytes);
+        let envelopes: Arc<[[f32; 3]]> = Arc::from(morphs.per_target_max_abs_delta());
+        morph = Some(GpuMorphData {
+            offsets,
+            offsets_bytes,
+            deltas,
+            deltas_bytes,
+            target_count: morphs.target_count() as u32,
+            envelopes,
+        });
+    }
     let vertex_buffer = device.buffer(vbytes.len() as u64, usage)?;
     device.upload_buffer(&vertex_buffer, 0, &vbytes)?;
     let index_buffer = device.buffer(
@@ -840,10 +892,21 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
     let weight_bytes = weights.as_ref().map_or(0, |(_, _, b)| *b);
     let vram_bytes = (vbytes.len() as u64)
         .saturating_add(ibytes.len() as u64)
-        .saturating_add(weight_bytes);
+        .saturating_add(weight_bytes)
+        .saturating_add(morph_vram);
+    let skin_bounds = SkinBounds::build(asset)
+        .map(|b| {
+            if let Some(m) = &morph {
+                b.with_morph_envelopes(&m.envelopes)
+            } else {
+                b
+            }
+        })
+        .map(Arc::new);
     Ok(GpuMesh {
         weights,
-        skin_bounds: SkinBounds::build(asset).map(Arc::new),
+        morph,
+        skin_bounds,
         version,
         vertex_buffer,
         prev_vertex_buffer: None,

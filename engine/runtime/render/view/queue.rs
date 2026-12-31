@@ -170,17 +170,23 @@ impl FrameQueue {
                         .as_ref()
                         .is_some_and(|(_, limit, _)| p.0.len() > *limit)
                 });
+                let morph = obj.morph.as_ref().filter(|w| {
+                    mesh.morph
+                        .as_ref()
+                        .is_some_and(|m| m.target_count > 0 && w.has_nonzero())
+                });
                 let mut cullable = true;
                 let mut standard_vertices = true;
                 let mut skin_history_reset = false;
-                let (mesh, cached_bounds) = if let Some(pose) = skin {
+                let (mesh, cached_bounds) = if skin.is_some() || morph.is_some() {
                     let prepared = features.skinning.prepare(
                         device,
                         &cache.skinning,
                         pass.view_key,
                         obj,
                         &mesh,
-                        pose,
+                        skin,
+                        morph,
                     )?;
                     view.skinning.push(prepared.slot);
                     cullable = prepared.world.is_some();
@@ -258,6 +264,8 @@ impl FrameQueue {
                             mesh: obj.mesh.uid,
                             version: mesh.version,
                             skin: skin.cloned(),
+                            skin_mode: obj.skin_mode,
+                            morph: morph.cloned(),
                             submesh: i,
                             cull: summary.render_state.cull.to_gfx_cull(),
                             dynamic_stamp,

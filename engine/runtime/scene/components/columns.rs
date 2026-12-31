@@ -185,6 +185,7 @@ byte_enum!(LightKind, 0 => Directional, 1 => Point, 2 => Spot, 3 => Rect);
 byte_enum!(UiHitTestMode, 0 => Auto, 1 => Block, 2 => PassThrough, 3 => Ignore);
 byte_enum!(AssetLoadMode, 0 => Auto, 1 => AlwaysResident, 2 => OnDemand);
 byte_enum!(LodMetric, 0 => Distance, 1 => ScreenSize);
+byte_enum!(crate::render::skinning::SkinMode, 0 => Linear, 1 => DualQuaternion);
 
 impl FixedRow for Option<i32> {
     const WIDTH: usize = 5;

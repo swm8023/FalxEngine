@@ -54,7 +54,25 @@ fn skinning_bindings() -> Vec<Binding> {
             BindingKind::Storage { read_only: false },
             None,
         ),
-        mk(4, "params", BindingKind::Uniform, Some(16)),
+        mk(4, "params", BindingKind::Uniform, Some(32)),
+        mk(
+            5,
+            "morph_offsets",
+            BindingKind::Storage { read_only: true },
+            None,
+        ),
+        mk(
+            6,
+            "morph_deltas",
+            BindingKind::Storage { read_only: true },
+            None,
+        ),
+        mk(
+            7,
+            "morph_weights",
+            BindingKind::Storage { read_only: true },
+            None,
+        ),
     ]
 }
 
@@ -811,5 +829,113 @@ fn shadow_and_planar_only_skinned_actors_deform_without_primary_visibility() {
                     .is_some_and(|p| p.name.starts_with("Planar"))
         }),
         "planar-only skinned actor must create a RenderGraph dependency from Skinning to Planar passes"
+    );
+}
+
+#[test]
+fn dqs_uses_half_palette_bandwidth_and_falls_back_to_lbs_on_non_uniform_scale() {
+    use crate::render::skinning::SkinMode;
+    use glam::Vec3;
+    let (lib, mut frame) = fixture();
+    let rigid_pose = SkinPose(Arc::from([
+        Mat4::from_rotation_translation(glam::Quat::from_rotation_y(0.75), Vec3::new(0.1, 0.2, 0.0)),
+        Mat4::from_rotation_translation(glam::Quat::from_rotation_z(-0.5), Vec3::new(-0.2, 0.0, 0.1)),
+    ]));
+    mutate_objects(&mut frame.pbr_passes[0], |objs| {
+        objs[0].skin = Some(rigid_pose.clone());
+        objs[0].skin_mode = SkinMode::DualQuaternion;
+    });
+    let mut dev = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    let shaders = PbrShaders::web(&lib);
+    assert!(renderer.draw(&mut dev, shaders, &frame).unwrap());
+    let stats = renderer.last_skinning_stats();
+    assert_eq!(stats.dispatches, 1);
+    assert_eq!(
+        stats.palette_bytes,
+        2 * 32,
+        "rigid DQS palette must pack 32 B/joint (half of 64 B LBS)"
+    );
+
+    // Non-uniform scale must silently fall back to 64 B/joint LBS without error.
+    let scaled_pose = SkinPose(Arc::from([
+        Mat4::from_scale(Vec3::new(1.5, 0.8, 1.0)),
+        Mat4::IDENTITY,
+    ]));
+    mutate_objects(&mut frame.pbr_passes[0], |objs| {
+        objs[0].skin = Some(scaled_pose.clone());
+        objs[0].skin_mode = SkinMode::DualQuaternion;
+    });
+    frame.number += 1;
+    assert!(renderer.draw(&mut dev, shaders, &frame).unwrap());
+    let stats = renderer.last_skinning_stats();
+    assert_eq!(stats.dispatches, 1);
+    assert_eq!(
+        stats.palette_bytes,
+        2 * 64,
+        "non-uniform scale under SkinMode::DualQuaternion must fall back cleanly to 64 B/joint LBS"
+    );
+}
+
+#[test]
+fn morph_only_mesh_deforms_updates_velocity_vb_and_skips_when_stationary() {
+    use crate::animation::MorphWeights;
+    use crate::fileloader::cooked::{MorphDelta, MorphTargets};
+
+    let (lib, mut frame) = fixture();
+    let pass = &mut frame.pbr_passes[0];
+    let mut mesh = crate::scene::assets::fallback_cube_mesh();
+    let deltas: Vec<MorphDelta> = (0..mesh.vertices.len())
+        .map(|i| MorphDelta {
+            vertex_index: i as u32,
+            dp: [0.0, 0.25, 0.0],
+            dn: [0.0; 3],
+            dt: [0.0; 3],
+        })
+        .collect();
+    mesh.morph_targets = Some(
+        MorphTargets::build_sparse(vec!["Lift".into()], vec![0.0], vec![deltas], 1e-6).unwrap(),
+    );
+    let uid = AssetUid::deterministic("test", "/morph_only_cube");
+    let morph_mesh = pass.assets.upsert_mesh(uid, Arc::new(mesh));
+    mutate_objects(pass, |objs| {
+        objs[0].mesh = morph_mesh;
+        objs[0].skin = None;
+        objs[0].morph = Some(MorphWeights::new(Arc::from([0.5f32])));
+    });
+
+    let mut dev = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    let shaders = PbrShaders::web(&lib);
+
+    // Frame 1: morph-only mesh executes compute deformation and writes velocity VB.
+    assert!(renderer.draw(&mut dev, shaders, &frame).unwrap());
+    let s1 = renderer.last_skinning_stats();
+    assert_eq!(s1.dispatches, 1);
+    assert_eq!(s1.palette_bytes, 0);
+    let v1 = velocity(&dev);
+    assert_eq!(v1.len(), 1);
+    assert_eq!(v1[0].0, v1[0].1, "first frame resets previous VB to current");
+
+    // Frame 2: identical MorphWeights must skip Compute dispatch while preserving velocity history.
+    frame.number += 1;
+    assert!(renderer.draw(&mut dev, shaders, &frame).unwrap());
+    let s2 = renderer.last_skinning_stats();
+    assert_eq!(s2.dispatches, 0, "stationary morph mesh must skip compute pass");
+    assert_eq!(s2.passes, 0);
+
+    // Frame 3: changed MorphWeights re-dispatches and swaps current/prev VBs for motion vectors.
+    mutate_objects(&mut frame.pbr_passes[0], |objs| {
+        objs[0].morph = Some(MorphWeights::new(Arc::from([1.0f32])));
+    });
+    frame.number += 1;
+    assert!(renderer.draw(&mut dev, shaders, &frame).unwrap());
+    let s3 = renderer.last_skinning_stats();
+    assert_eq!(s3.dispatches, 1);
+    let v3 = velocity(&dev);
+    assert_eq!(v3.len(), 1);
+    assert_ne!(
+        v3[0].0, v3[0].1,
+        "morph weight change must bind distinct current and previous deformed VBs for velocity"
     );
 }

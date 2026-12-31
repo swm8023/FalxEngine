@@ -197,6 +197,9 @@ impl Rig {
                 let (target_node, node_index, property, _) = clip
                     .track_meta(track_idx)
                     .ok_or_else(|| Error("invalid animation track index".into()))?;
+                if property == TrackProperty::MorphWeight {
+                    continue;
+                }
                 let target = node_index
                     .and_then(|i| local.get_mut(i as usize))
                     .ok_or_else(|| Error(format!("invalid animation target {target_node}")))?;
@@ -210,6 +213,7 @@ impl Rig {
                     TrackProperty::RotationEuler => {
                         return Err(Error("unexpected Euler track in rig".into()));
                     }
+                    TrackProperty::MorphWeight => unreachable!(),
                 }
             }
         }

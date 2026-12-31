@@ -7,6 +7,7 @@ pub mod release;
 pub mod cooked;
 pub mod ecs_asset;
 pub mod material_v2;
+pub mod morph_codec;
 pub mod mount;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_stream;

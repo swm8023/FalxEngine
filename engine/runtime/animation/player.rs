@@ -1,13 +1,13 @@
 use super::{
     BoneOverride, CurveEvalTable, CurveTarget, Event, FabrikChain, FkCache, IkConstraint,
-    IkTargets, Machine, Motion, Program, RootMotionBlend, Sample, Skeleton, SpringBoneRig,
-    SpringBoneState, Timeline, TransitionCurve, Travel, TwistRig, Value, blend, blend_lod,
-    blend_mesh_space_additive,
+    IkTargets, Machine, MorphState, MorphWeights, Motion, Program, RootMotionBlend, Sample,
+    Skeleton, SpringBoneRig, SpringBoneState, Timeline, TransitionCurve, Travel, TwistRig, Value,
+    blend, blend_lod, blend_mesh_space_additive,
     motion::{integrate, motion_delta},
 };
 use crate::{
     fileloader::{
-        cooked::{AnimationClipAsset, SampleCursor},
+        cooked::{AnimationClipAsset, MorphTargets, SampleCursor, TrackProperty},
         uid::AssetUid,
     },
     foundation::{Error, Result, ensure},
@@ -112,6 +112,7 @@ pub(crate) struct Bindings {
 struct BoundClip {
     data: Option<Arc<AnimationClipAsset>>,
     targets: Vec<usize>,
+    morph_tracks: Vec<(usize, String)>,
     root: Option<(usize, Motion)>,
 }
 
@@ -145,6 +146,14 @@ impl Bindings {
                     )));
                 }
                 let targets = skeleton.bind(&data)?;
+                let mut morph_tracks = Vec::new();
+                for track_idx in 0..data.track_count() {
+                    if let Some((target_name, _, TrackProperty::MorphWeight, _)) =
+                        data.track_meta(track_idx)
+                    {
+                        morph_tracks.push((track_idx, target_name.to_owned()));
+                    }
+                }
                 let root = if let Some(name) = &def.motion_bone {
                     let i = skeleton.resolve(name)?;
                     skeleton.sample(&data, &targets, def.start, &mut local)?;
@@ -156,12 +165,14 @@ impl Bindings {
                 tracks.push(BoundClip {
                     data: Some(data),
                     targets,
+                    morph_tracks,
                     root,
                 });
             } else {
                 tracks.push(BoundClip {
                     data: None,
                     targets: Vec::new(),
+                    morph_tracks: Vec::new(),
                     root: None,
                 });
             }
@@ -325,6 +336,30 @@ impl Bindings {
         Ok(sampled)
     }
 
+    pub(super) fn sample_clip_morphs_into(
+        &self,
+        clip: usize,
+        time: f32,
+        cursor: &mut SampleCursor,
+        out: &mut CurveEvalTable,
+    ) {
+        out.clear();
+        let track = &self.tracks[clip];
+        if track.morph_tracks.is_empty() {
+            return;
+        }
+        let Some(data) = &track.data else {
+            return;
+        };
+        cursor.ensure_len(data.track_count());
+        for (track_idx, name) in &track.morph_tracks {
+            let v = data.sample_track_with_cursor(*track_idx, time, cursor)[0];
+            if v.is_finite() {
+                out.set(name.clone(), v);
+            }
+        }
+    }
+
     pub(crate) fn from_store(program: Arc<Program>, store: &AssetStore) -> Result<Self> {
         let mut stack = vec![program.source.uid];
         Self::from_store_inner(program, store, None, &mut stack)
@@ -417,9 +452,15 @@ pub struct Player {
     curves: CurveEvalTable,
     curve_scratch: CurveEvalTable,
     curves_solved: bool,
+    morphs: MorphState,
+    morph_clips: CurveEvalTable,
+    morph_scratch: CurveEvalTable,
+    morph_scratch2: CurveEvalTable,
+    morph_revision: u64,
     bone_overrides: Vec<BoneOverride>,
     input_pose_override: Option<Vec<Local>>,
     input_curves_override: Option<CurveEvalTable>,
+    input_morph_clips_override: Option<CurveEvalTable>,
     tracks_sampled: usize,
     had_active_socket_slot: bool,
     reset_generation: u64,
@@ -481,9 +522,15 @@ impl Player {
             curves: CurveEvalTable::new(),
             curve_scratch: CurveEvalTable::new(),
             curves_solved: false,
+            morphs: MorphState::default(),
+            morph_clips: CurveEvalTable::new(),
+            morph_scratch: CurveEvalTable::new(),
+            morph_scratch2: CurveEvalTable::new(),
+            morph_revision: 0,
             bone_overrides: Vec::new(),
             input_pose_override: None,
             input_curves_override: None,
+            input_morph_clips_override: None,
             tracks_sampled: 0,
             had_active_socket_slot: false,
             reset_generation: 0,
@@ -510,6 +557,81 @@ impl Player {
 
     pub fn program(&self) -> &Program {
         &self.bindings.program
+    }
+
+    /// Sets a persistent gameplay morph target override (`overrides > AnimCurves > clips > defaults`).
+    pub fn set_morph(&mut self, name: &str, weight: f32) {
+        self.morphs.set_override(name, weight);
+        self.morph_revision = self.morph_revision.wrapping_add(1);
+    }
+
+    /// Removes a single gameplay morph target override.
+    pub fn clear_morph(&mut self, name: &str) -> bool {
+        let removed = self.morphs.clear_override(name);
+        if removed {
+            self.morph_revision = self.morph_revision.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// Removes all persistent gameplay morph target overrides.
+    pub fn clear_morphs(&mut self) {
+        self.morphs.clear_overrides();
+        self.morph_revision = self.morph_revision.wrapping_add(1);
+    }
+
+    /// Returns the active synthesized morph weight for `name` (excluding mesh defaults).
+    pub fn morph_weight(&self, name: &str) -> Option<f32> {
+        self.morphs.get(name)
+    }
+
+    pub fn morph_state(&self) -> &MorphState {
+        &self.morphs
+    }
+
+    /// Remaps synthesized morph weights onto `targets` by target name (LOD-safe).
+    pub fn resolve_morphs(&self, targets: &MorphTargets) -> Option<MorphWeights> {
+        self.morphs
+            .resolve_for_mesh(&targets.names, &targets.default_weights)
+    }
+
+    pub(crate) fn apply_curve_morphs(&mut self, morphs: &BTreeMap<String, f32>) {
+        if morphs.is_empty() {
+            return;
+        }
+        self.morphs.apply_curve_morphs(morphs);
+        self.morph_revision = self.morph_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn morph_revision(&self) -> u64 {
+        self.morph_revision
+    }
+
+    pub(super) fn finalize_morphs(&mut self) {
+        self.morphs.clear_frame();
+        for (name, value) in self.morph_clips.iter() {
+            self.morphs.blend_clip_weight(name, value, 1.0, false);
+        }
+        let bindings = &self.bindings.program.source.curve_bindings;
+        if !bindings.is_empty() {
+            let mut curve_morphs = BTreeMap::new();
+            for binding in bindings {
+                let CurveTarget::Morph { name } = &binding.target else {
+                    continue;
+                };
+                let Some(raw) = self.curves.get(&binding.curve) else {
+                    continue;
+                };
+                let val = raw * binding.scale + binding.bias;
+                if val.is_finite() {
+                    curve_morphs.insert(name.clone(), val);
+                }
+            }
+            if !curve_morphs.is_empty() {
+                self.morphs.apply_curve_morphs(&curve_morphs);
+            }
+        }
+        self.morph_revision = self.morph_revision.wrapping_add(1);
     }
 
     /// Restore the graph's authored targets before supplying frame-local IK.
@@ -1088,6 +1210,7 @@ impl Player {
         self.tracks_sampled = 0;
         self.fk_cache.mark_all_dirty();
         self.curves.clear();
+        self.morph_clips.clear();
         if let Some(override_pose) = &self.input_pose_override {
             self.local.copy_from_slice(override_pose);
         } else {
@@ -1095,6 +1218,9 @@ impl Player {
         }
         if let Some(override_curves) = &self.input_curves_override {
             self.curves.copy_from(override_curves);
+        }
+        if let Some(override_morphs) = &self.input_morph_clips_override {
+            self.morph_clips.copy_from(override_morphs);
         }
         self.blend_base_samples_0()?;
         let _ = self.smooth_machine_inertial(0);
@@ -1112,6 +1238,7 @@ impl Player {
         }
         self.history.elapsed = 0.;
         self.curves_solved = true;
+        self.finalize_morphs();
         Ok(())
     }
 
@@ -1162,6 +1289,16 @@ impl Player {
                 alpha,
                 false,
             );
+            if !b.tracks[sample.clip].morph_tracks.is_empty() || !self.morph_clips.is_empty() {
+                b.sample_clip_morphs_into(
+                    sample.clip,
+                    sample.time,
+                    &mut self.sample_cursors[sample.clip],
+                    &mut self.morph_scratch,
+                );
+                self.morph_clips
+                    .blend_from(&self.morph_scratch, alpha, false);
+            }
         }
         Ok(total)
     }
@@ -1213,6 +1350,16 @@ impl Player {
                 alpha,
                 false,
             );
+            if !b.tracks[sample.clip].morph_tracks.is_empty() || !self.morph_clips.is_empty() {
+                b.sample_clip_morphs_into(
+                    sample.clip,
+                    sample.time,
+                    &mut self.sample_cursors[sample.clip],
+                    &mut self.morph_scratch,
+                );
+                self.morph_clips
+                    .blend_from(&self.morph_scratch, alpha, false);
+            }
         }
         Ok(total)
     }
@@ -1281,6 +1428,30 @@ impl Player {
                     );
                     self.curves
                         .blend_from_masked(&self.curve_scratch, w, mask, false);
+                    if !b.tracks[prev.clip].morph_tracks.is_empty()
+                        || !b.tracks[layer.current.clip].morph_tracks.is_empty()
+                        || !self.morph_clips.is_empty()
+                    {
+                        b.sample_clip_morphs_into(
+                            prev.clip,
+                            prev.time,
+                            &mut self.sample_cursors[prev.clip],
+                            &mut self.morph_scratch,
+                        );
+                        b.sample_clip_morphs_into(
+                            layer.current.clip,
+                            layer.current.time,
+                            &mut self.sample_cursors[layer.current.clip],
+                            &mut self.morph_scratch2,
+                        );
+                        self.morph_scratch.blend_from(
+                            &self.morph_scratch2,
+                            progress.clamp(0., 1.),
+                            false,
+                        );
+                        self.morph_clips
+                            .blend_from_masked(&self.morph_scratch, w, mask, false);
+                    }
                 } else {
                     let prev_w = w * (1.0_f32 - progress).clamp(0., 1.);
                     let curr_w = w * progress.clamp(0., 1.);
@@ -1307,6 +1478,20 @@ impl Player {
                             .sample_clip(&b.program.source.clips[prev.clip], prev.time);
                         self.curves
                             .blend_from_masked(&self.curve_scratch, prev_w, mask, true);
+                        if !b.tracks[prev.clip].morph_tracks.is_empty() {
+                            b.sample_clip_morphs_into(
+                                prev.clip,
+                                prev.time,
+                                &mut self.sample_cursors[prev.clip],
+                                &mut self.morph_scratch,
+                            );
+                            self.morph_clips.blend_from_masked(
+                                &self.morph_scratch,
+                                prev_w,
+                                mask,
+                                true,
+                            );
+                        }
                     }
                     if curr_w > 0. {
                         self.tracks_sampled += b.sample_with_cursor(
@@ -1333,6 +1518,20 @@ impl Player {
                         );
                         self.curves
                             .blend_from_masked(&self.curve_scratch, curr_w, mask, true);
+                        if !b.tracks[layer.current.clip].morph_tracks.is_empty() {
+                            b.sample_clip_morphs_into(
+                                layer.current.clip,
+                                layer.current.time,
+                                &mut self.sample_cursors[layer.current.clip],
+                                &mut self.morph_scratch,
+                            );
+                            self.morph_clips.blend_from_masked(
+                                &self.morph_scratch,
+                                curr_w,
+                                mask,
+                                true,
+                            );
+                        }
                     }
                 }
             } else {
@@ -1360,6 +1559,22 @@ impl Player {
                 );
                 self.curves
                     .blend_from_masked(&self.curve_scratch, w, mask, layer.additive);
+                if !b.tracks[layer.current.clip].morph_tracks.is_empty()
+                    || (!layer.additive && !self.morph_clips.is_empty())
+                {
+                    b.sample_clip_morphs_into(
+                        layer.current.clip,
+                        layer.current.time,
+                        &mut self.sample_cursors[layer.current.clip],
+                        &mut self.morph_scratch,
+                    );
+                    self.morph_clips.blend_from_masked(
+                        &self.morph_scratch,
+                        w,
+                        mask,
+                        layer.additive,
+                    );
+                }
             }
         }
         Ok(total)
@@ -1560,6 +1775,7 @@ impl Player {
             "actions":self.timeline.snapshot(p),
             "samples":self.samples, "events":self.events, "motion":self.motion, "sockets":sockets,
             "curves":self.curves.snapshot(),
+            "morphs":self.morphs.snapshot(),
             "joints":joints, "pose_graph": self.pipeline_snapshot(), "quality": self.quality(),
             "ik": { "aim": self.ik.aim.len(), "limbs": self.ik.limbs.len(), "aim_errors": aim_errors },
         })

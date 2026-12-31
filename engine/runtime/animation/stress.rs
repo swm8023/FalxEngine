@@ -188,7 +188,8 @@ impl Scene {
                         view,
                         item,
                         &self.mesh,
-                        item.skin.as_ref().unwrap(),
+                        item.skin.as_ref(),
+                        item.morph.as_ref(),
                     )
                     .unwrap();
             }
@@ -363,7 +364,15 @@ fn rotating_first_view_reuses_buffers_without_borrowing_velocity() {
             for item in items.iter() {
                 let pose = item.skin.as_ref().unwrap();
                 let mesh = frame
-                    .prepare(&scene.device, &scene.cache, view, item, &scene.mesh, pose)
+                    .prepare(
+                        &scene.device,
+                        &scene.cache,
+                        view,
+                        item,
+                        &scene.mesh,
+                        Some(pose),
+                        item.morph.as_ref(),
+                    )
                     .unwrap()
                     .mesh;
                 let cur = mesh.vertex_buffer.resource_key();

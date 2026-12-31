@@ -336,6 +336,10 @@ impl Skeleton {
             let mut channels = HashSet::with_capacity(compressed.tracks.len());
             let mut targets = Vec::with_capacity(compressed.tracks.len());
             for track in &compressed.tracks {
+                if track.property == TrackProperty::MorphWeight {
+                    targets.push(usize::MAX);
+                    continue;
+                }
                 let i = self
                     .resolve(&track.target_node)
                     .map_err(|e| Error(format!("{}: {e}", clip.name)))?;
@@ -395,6 +399,10 @@ impl Skeleton {
         let mut channels = HashSet::with_capacity(clip.tracks.len());
         let mut targets = Vec::with_capacity(clip.tracks.len());
         for track in &clip.tracks {
+            if track.property == TrackProperty::MorphWeight {
+                targets.push(usize::MAX);
+                continue;
+            }
             let i = self
                 .resolve(&track.target_node)
                 .map_err(|e| Error(format!("{}: {e}", clip.name)))?;
@@ -540,6 +548,9 @@ impl Skeleton {
         let mut sampled = 0usize;
         if let Some(compressed) = &clip.compressed {
             for (track_idx, (track, &i)) in compressed.tracks.iter().zip(targets).enumerate() {
+                if track.property == TrackProperty::MorphWeight {
+                    continue;
+                }
                 let bone = out
                     .get_mut(i)
                     .ok_or_else(|| Error("invalid bound bone index".into()))?;
@@ -555,12 +566,16 @@ impl Skeleton {
                     TrackProperty::RotationEuler => {
                         return Err(Error("unexpected Euler track in rig".into()));
                     }
+                    TrackProperty::MorphWeight => unreachable!(),
                 }
                 sampled += 1;
             }
             return Ok(sampled);
         }
         for (track, &i) in clip.tracks.iter().zip(targets) {
+            if track.property == TrackProperty::MorphWeight {
+                continue;
+            }
             let bone = out
                 .get_mut(i)
                 .ok_or_else(|| Error("invalid bound bone index".into()))?;
@@ -585,6 +600,7 @@ impl Skeleton {
                 TrackProperty::RotationEuler => {
                     return Err(Error("unexpected Euler track in rig".into()));
                 }
+                TrackProperty::MorphWeight => unreachable!(),
             }
             sampled += 1;
         }
@@ -612,6 +628,9 @@ impl Skeleton {
         let mut sampled = 0usize;
         if let Some(compressed) = &clip.compressed {
             for (track_idx, (track, &i)) in compressed.tracks.iter().zip(targets).enumerate() {
+                if track.property == TrackProperty::MorphWeight {
+                    continue;
+                }
                 let bone = out
                     .get_mut(i)
                     .ok_or_else(|| Error("invalid bound bone index".into()))?;
@@ -627,12 +646,16 @@ impl Skeleton {
                     TrackProperty::RotationEuler => {
                         return Err(Error("unexpected Euler track in rig".into()));
                     }
+                    TrackProperty::MorphWeight => unreachable!(),
                 }
                 sampled += 1;
             }
             return Ok(sampled);
         }
         for (track_idx, (track, &i)) in clip.tracks.iter().zip(targets).enumerate() {
+            if track.property == TrackProperty::MorphWeight {
+                continue;
+            }
             let bone = out
                 .get_mut(i)
                 .ok_or_else(|| Error("invalid bound bone index".into()))?;
@@ -657,6 +680,7 @@ impl Skeleton {
                 TrackProperty::RotationEuler => {
                     return Err(Error("unexpected Euler track in rig".into()));
                 }
+                TrackProperty::MorphWeight => unreachable!(),
             }
             sampled += 1;
         }

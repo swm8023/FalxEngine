@@ -29,6 +29,8 @@ pub struct TransformDelta {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshProxyDesc {
     pub skin: Option<super::skinning::SkinPose>,
+    pub skin_mode: super::skinning::SkinMode,
+    pub morph: Option<crate::animation::MorphWeights>,
     pub mesh: AssetHandle<MeshAsset>,
     pub materials: Vec<Option<AssetHandle<ResolvedMaterialV2>>>,
     pub visible: bool,
@@ -112,6 +114,8 @@ type MeshChanges = (
         Changed<Visibility>,
         Changed<MeshBinding>,
         Changed<super::skinning::SkinPose>,
+        Changed<crate::animation::SkinPart>,
+        Changed<crate::animation::MorphWeights>,
         Changed<RenderCustomData>,
         Added<Lod>,
     )>,
@@ -236,6 +240,8 @@ impl ExtractionQueries {
         let meshes = &mut self.dirty_meshes;
         meshes.extend(self.mesh_changes.iter(ecs));
         meshes.extend(ecs.removed::<super::skinning::SkinPose>().filter(live));
+        meshes.extend(ecs.removed::<crate::animation::SkinPart>().filter(live));
+        meshes.extend(ecs.removed::<crate::animation::MorphWeights>().filter(live));
         meshes.extend(ecs.removed::<Lightmap>().filter(live));
         meshes.extend(ecs.removed::<PlanarReflection>().filter(live));
         meshes.extend(ecs.removed::<Visibility>().filter(live));
@@ -374,6 +380,10 @@ fn mesh_proxy(
     };
     Some(MeshProxyDesc {
         skin,
+        skin_mode: ecs
+            .get::<crate::animation::SkinPart>(entity)
+            .map_or_else(Default::default, |part| part.skin_mode),
+        morph: ecs.get::<crate::animation::MorphWeights>(entity).cloned(),
         mesh: store.mesh_handle(mesh),
         materials,
         visible,
@@ -509,6 +519,8 @@ impl ScenePrimitive {
         materials.clone_from(&self.desc.materials);
         crate::render::pbr::PbrDrawItem {
             skin: self.desc.skin.clone(),
+            skin_mode: self.desc.skin_mode,
+            morph: self.desc.morph.clone(),
             object_key: self.object_key,
             model: self.model.into(),
             normal_to_world: Mat4::from_mat3(
@@ -786,6 +798,7 @@ mod tests {
         };
         MeshAsset {
             binding: None,
+            morph_targets: None,
             vertices: vec![v; 3],
             indices: vec![0, 1, 2],
             submeshes: vec![SubMesh {

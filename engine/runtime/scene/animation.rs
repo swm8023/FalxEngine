@@ -203,6 +203,7 @@ fn sample(playback: Playback, mut late: Option<&mut EntityHashSet>) {
                     let v = glam::Vec4::from_array(sample).truncate();
                     next.scale = v.to_array();
                 }
+                TrackProperty::MorphWeight => continue,
             }
             if *local != next {
                 *local = next;

@@ -6,6 +6,7 @@ mod controller;
 mod curve_binding;
 mod graph;
 pub mod lod;
+mod morph;
 mod motion;
 mod player;
 mod pose;
@@ -23,6 +24,7 @@ pub use lod::{
     AnimationCameraView, AnimationLodDecision, AnimationLodPolicy, AnimationLodTier,
     CrowdPoolStats, CrowdPoseKey, CrowdPosePool,
 };
+pub use morph::{MorphState, MorphWeights};
 pub use motion::motion_delta;
 pub use player::{MotionQuality, Player};
 pub use pose::{

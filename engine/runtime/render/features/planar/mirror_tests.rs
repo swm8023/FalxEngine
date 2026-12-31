@@ -149,6 +149,8 @@ fn mirrors() -> PbrPass {
         materials: Vec::new(),
         reflection_plane: Some([0., 0., facing, -0.5]),
         skin: None,
+        skin_mode: Default::default(),
+        morph: None,
         cast_shadow: false,
         receive_shadow: false,
         lightmap: None,

@@ -417,6 +417,8 @@ pub(super) fn make_test_pass(
 
     let mut objects = vec![PbrDrawItem {
         skin: None,
+        skin_mode: Default::default(),
+        morph: None,
         object_key: 1,
         model: Mat4::IDENTITY,
         normal_to_world: Mat4::IDENTITY,
@@ -459,6 +461,8 @@ pub(super) fn make_test_pass(
         let trans_mat_h = assets.upsert_material(trans_mat_uid, Arc::new(mat));
         objects.push(PbrDrawItem {
             skin: None,
+            skin_mode: Default::default(),
+            morph: None,
             object_key: 2,
             model: Mat4::from_translation([0., 0., 1.].into()),
             normal_to_world: Mat4::IDENTITY,

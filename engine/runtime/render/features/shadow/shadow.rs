@@ -30,6 +30,8 @@ pub struct Caster {
     /// posed box for a skin. Absent for unbounded deformation or WPO.
     pub rigid_bounds: Option<([f32; 3], [f32; 3])>,
     pub skin: Option<crate::render::skinning::SkinPose>,
+    pub skin_mode: crate::render::skinning::SkinMode,
+    pub morph: Option<crate::animation::MorphWeights>,
     pub model: Mat4,
     pub mesh: AssetUid,
     pub version: u64,
@@ -1027,6 +1029,8 @@ mod tests {
             skin: Some(crate::render::skinning::SkinPose(
                 vec![Mat4::from_translation(pos)].into(),
             )),
+            skin_mode: crate::render::skinning::SkinMode::Linear,
+            morph: None,
             submesh: 0,
             cull: gfx::CullMode::Back,
             dynamic_stamp: None,
@@ -1053,6 +1057,8 @@ mod tests {
             mesh: AssetUid::deterministic("falx.test", "shadow_caster"),
             version: 1,
             skin: None,
+            skin_mode: crate::render::skinning::SkinMode::Linear,
+            morph: None,
             submesh: 0,
             cull: gfx::CullMode::Back,
             dynamic_stamp: None,

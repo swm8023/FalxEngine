@@ -1132,6 +1132,7 @@ fn fallback_quad_mesh(
     }
     MeshAsset {
         binding: None,
+        morph_targets: None,
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
@@ -1266,6 +1267,7 @@ pub fn fallback_sphere_mesh() -> MeshAsset {
     }
     MeshAsset {
         binding: None,
+        morph_targets: None,
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {

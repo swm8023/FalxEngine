@@ -165,7 +165,7 @@ impl TierTolerance {
         match property {
             TrackProperty::Translation => self.pos,
             TrackProperty::RotationQuat => self.rot_deg,
-            TrackProperty::Scale => self.scale,
+            TrackProperty::Scale | TrackProperty::MorphWeight => self.scale,
             TrackProperty::RotationEuler => self.euler,
         }
     }
@@ -204,6 +204,7 @@ fn track_property_from_u8(v: u8) -> Result<TrackProperty> {
         1 => Ok(TrackProperty::RotationEuler),
         2 => Ok(TrackProperty::RotationQuat),
         3 => Ok(TrackProperty::Scale),
+        4 => Ok(TrackProperty::MorphWeight),
         _ => Err(Error("invalid animation track property".into())),
     }
 }
@@ -264,6 +265,7 @@ fn quat_angle_deg(a: Quat, b: Quat) -> f32 {
 fn value_error(property: TrackProperty, a: [f32; 4], b: [f32; 4]) -> f32 {
     match property {
         TrackProperty::RotationQuat => quat_angle_deg(Quat::from_array(a), Quat::from_array(b)),
+        TrackProperty::MorphWeight => (a[0] - b[0]).abs(),
         TrackProperty::Translation | TrackProperty::Scale | TrackProperty::RotationEuler => {
             let va = Vec3::new(a[0], a[1], a[2]);
             let vb = Vec3::new(b[0], b[1], b[2]);
@@ -567,7 +569,7 @@ fn rest_value_for_property(node: &Node, property: TrackProperty) -> Option<[f32;
         ]),
         TrackProperty::RotationQuat => Some(safe_normalize_quat(node.rotation).to_array()),
         TrackProperty::Scale => Some([node.scale[0], node.scale[1], node.scale[2], 0.0]),
-        TrackProperty::RotationEuler => None,
+        TrackProperty::RotationEuler | TrackProperty::MorphWeight => None,
     }
 }
 
@@ -1085,6 +1087,7 @@ pub fn compress_clip(
                     let err = value_error(TrackProperty::Scale, expected, actual);
                     stats.max_scale_error = stats.max_scale_error.max(err);
                 }
+                TrackProperty::MorphWeight => {}
             }
         };
 

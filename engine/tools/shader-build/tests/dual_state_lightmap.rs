@@ -166,6 +166,8 @@ fn run(target: ShaderTarget) {
     ];
     let object = PbrDrawItem {
         skin: None,
+        skin_mode: Default::default(),
+        morph: None,
         object_key: 1,
         model: Mat4::IDENTITY,
         normal_to_world: Mat4::IDENTITY,

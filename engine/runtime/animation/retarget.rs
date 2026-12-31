@@ -768,6 +768,10 @@ fn bind_source_clip(skeleton: &Skeleton, clip: &AnimationClipAsset) -> Result<Ve
     let mut channels = BTreeSet::new();
     let mut targets = Vec::with_capacity(clip.tracks.len());
     for track in &clip.tracks {
+        if track.property == TrackProperty::MorphWeight {
+            targets.push(usize::MAX);
+            continue;
+        }
         let idx = skeleton
             .resolve(&track.target_node)
             .map_err(|e| Error(format!("{}: {e}", clip.name)))?;
@@ -795,7 +799,7 @@ fn bind_source_clip(skeleton: &Skeleton, clip: &AnimationClipAsset) -> Result<Ve
                     )?;
                 }
             }
-            TrackProperty::Translation | TrackProperty::Scale => {}
+            TrackProperty::Translation | TrackProperty::Scale | TrackProperty::MorphWeight => {}
         }
         targets.push(idx);
     }

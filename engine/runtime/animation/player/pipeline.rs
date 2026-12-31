@@ -398,6 +398,7 @@ pub(super) struct Instance {
     pub(super) solved: bool,
     poses: Vec<Vec<Local>>,
     curves: Vec<CurveEvalTable>,
+    morph_clips: Vec<CurveEvalTable>,
     nodes: Vec<Node>,
     pub(super) sub_graphs: Vec<Player>,
     active_grounds: Vec<bool>,
@@ -415,6 +416,9 @@ impl Instance {
             solved: false,
             poses: (0..pipeline.buffers).map(|_| rest.to_vec()).collect(),
             curves: (0..pipeline.buffers)
+                .map(|_| CurveEvalTable::new())
+                .collect(),
+            morph_clips: (0..pipeline.buffers)
                 .map(|_| CurveEvalTable::new())
                 .collect(),
             nodes: vec![Node::default(); pipeline.cache.len()],
@@ -526,6 +530,7 @@ impl Player {
             let r = self.bindings.pipeline.cache[input].unwrap();
             self.local.copy_from_slice(&self.pipeline.poses[r]);
             self.curves.copy_from(&self.pipeline.curves[r]);
+            self.morph_clips.copy_from(&self.pipeline.morph_clips[r]);
         }
     }
 
@@ -537,6 +542,7 @@ impl Player {
         self.pipeline.solved = false;
         self.tracks_sampled = 0;
         self.curves.clear();
+        self.morph_clips.clear();
         self.mark_active();
         self.pipeline.active_grounds.fill(false);
         self.pipeline.active_inertials.fill(false);
@@ -570,11 +576,17 @@ impl Player {
                     } else {
                         self.curves.clear();
                     }
+                    if let Some(override_morphs) = &self.input_morph_clips_override {
+                        self.morph_clips.copy_from(override_morphs);
+                    } else {
+                        self.morph_clips.clear();
+                    }
                     self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::Machine { machine } => {
                     self.local.copy_from_slice(&self.bindings.skeleton.rest);
                     self.curves.clear();
+                    self.morph_clips.clear();
                     if machine == 0 {
                         self.blend_base_samples_0()?;
                     } else {
@@ -614,6 +626,12 @@ impl Player {
                         &mut self.scratch_global,
                     )?;
                     self.curves.sample_clip(def, time);
+                    self.bindings.sample_clip_morphs_into(
+                        clip,
+                        time,
+                        &mut self.sample_cursors[clip],
+                        &mut self.morph_clips,
+                    );
                     self.tracks_sampled += sampled;
                     self.fk_cache.mark_all_dirty();
                 }
@@ -639,6 +657,7 @@ impl Player {
                             let r = binding.cache[b].unwrap();
                             let rhs_pose = &self.pipeline.poses[r];
                             let rhs_curves = &self.pipeline.curves[r];
+                            let rhs_morphs = &self.pipeline.morph_clips[r];
                             let mask_slice = mask.and_then(|m| binding.masks[m].as_deref());
                             if additive && mesh_space {
                                 blend_mesh_space_additive(
@@ -663,6 +682,12 @@ impl Player {
                             }
                             self.curves
                                 .blend_from_masked(rhs_curves, weight, mask_slice, additive);
+                            self.morph_clips.blend_from_masked(
+                                rhs_morphs,
+                                weight,
+                                mask_slice,
+                                additive,
+                            );
                         }
                     }
                     self.fk_cache.mark_all_dirty();
@@ -716,6 +741,8 @@ impl Player {
                         let from_r = self.bindings.pipeline.cache[inputs[from_idx]].unwrap();
                         self.local.copy_from_slice(&self.pipeline.poses[from_r]);
                         self.curves.copy_from(&self.pipeline.curves[from_r]);
+                        self.morph_clips
+                            .copy_from(&self.pipeline.morph_clips[from_r]);
                         blend_lod(
                             &mut self.local,
                             &self.pipeline.poses[active_r],
@@ -728,10 +755,17 @@ impl Player {
                         );
                         self.curves
                             .blend_from(&self.pipeline.curves[active_r], w, false);
+                        self.morph_clips.blend_from(
+                            &self.pipeline.morph_clips[active_r],
+                            w,
+                            false,
+                        );
                         self.pipeline.nodes[i].weight = w;
                     } else {
                         self.local.copy_from_slice(&self.pipeline.poses[active_r]);
                         self.curves.copy_from(&self.pipeline.curves[active_r]);
+                        self.morph_clips
+                            .copy_from(&self.pipeline.morph_clips[active_r]);
                         self.pipeline.nodes[i].weight = 1.;
                     }
                     self.fk_cache.mark_all_dirty();
@@ -767,9 +801,11 @@ impl Player {
                         }
                         child.input_pose_override = Some(override_pose);
                         child.input_curves_override = Some(self.curves.clone());
+                        child.input_morph_clips_override = Some(self.morph_clips.clone());
                     } else {
                         child.input_pose_override = None;
                         child.input_curves_override = None;
+                        child.input_morph_clips_override = None;
                     }
                     if child.bindings.program.pose_plan.is_some() {
                         child.solve_pipeline(surface)?;
@@ -791,6 +827,7 @@ impl Player {
                         }
                     }
                     self.curves.copy_from(&child.curves);
+                    self.morph_clips.copy_from(&child.morph_clips);
                     self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::AimOffset {
@@ -804,6 +841,7 @@ impl Player {
                         let leader_phase = self.machine.leader_phase(p);
                         self.scratch.copy_from_slice(&b.skeleton.rest);
                         self.curve_scratch.clear();
+                        self.morph_scratch.clear();
                         let mut total = 0.0_f32;
                         for (clip_idx, sample_w) in samples {
                             if sample_w <= 0. {
@@ -837,6 +875,21 @@ impl Player {
                                 max_lod,
                             );
                             self.curve_scratch.blend_clip(def, time, alpha, false);
+                            if !b.tracks[clip_idx].morph_tracks.is_empty()
+                                || !self.morph_scratch.is_empty()
+                            {
+                                b.sample_clip_morphs_into(
+                                    clip_idx,
+                                    time,
+                                    &mut self.sample_cursors[clip_idx],
+                                    &mut self.morph_scratch2,
+                                );
+                                self.morph_scratch.blend_from(
+                                    &self.morph_scratch2,
+                                    alpha,
+                                    false,
+                                );
+                            }
                         }
                         if total > 0. {
                             let mask_slice = mask.and_then(|m| b.pipeline.masks[m].as_deref());
@@ -850,6 +903,12 @@ impl Player {
                             );
                             self.curves.blend_from_masked(
                                 &self.curve_scratch,
+                                weight,
+                                mask_slice,
+                                true,
+                            );
+                            self.morph_clips.blend_from_masked(
+                                &self.morph_scratch,
                                 weight,
                                 mask_slice,
                                 true,
@@ -1030,6 +1089,7 @@ impl Player {
             if let Some(r) = self.bindings.pipeline.cache[i] {
                 self.pipeline.poses[r].copy_from_slice(&self.local);
                 self.pipeline.curves[r].copy_from(&self.curves);
+                self.pipeline.morph_clips[r].copy_from(&self.morph_clips);
             }
         }
         self.fk_cache.ensure_fk(
@@ -1063,6 +1123,7 @@ impl Player {
         self.history.elapsed = 0.;
         self.pipeline.solved = true;
         self.curves_solved = true;
+        self.finalize_morphs();
         Ok(())
     }
 

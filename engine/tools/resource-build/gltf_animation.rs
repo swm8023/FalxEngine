@@ -26,10 +26,44 @@ fn motions(json: &Value) -> impl Iterator<Item = (usize, &Value)> {
             a["channels"].as_array().into_iter().flatten().any(|c| {
                 matches!(
                     c["target"]["path"].as_str(),
-                    Some("translation" | "rotation" | "scale")
+                    Some("translation" | "rotation" | "scale" | "weights")
                 )
             })
         })
+}
+
+fn node_morph_target_names(json: &Value, node_index: usize) -> Vec<String> {
+    let Some(mesh_idx) = json["nodes"]
+        .get(node_index)
+        .and_then(|n| n["mesh"].as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(mesh_json) = json["meshes"].get(mesh_idx) else {
+        return Vec::new();
+    };
+    let target_count = mesh_json["primitives"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["targets"].as_array().map(Vec::len))
+        .max()
+        .unwrap_or(0);
+    if target_count == 0 {
+        return Vec::new();
+    }
+    let raw_names = mesh_json["extras"]["targetNames"].as_array();
+    (0..target_count)
+        .map(|ti| {
+            raw_names
+                .and_then(|arr| arr.get(ti))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("target_{ti}"))
+        })
+        .collect()
 }
 
 fn clip_name(i: usize, a: &Value) -> String {
@@ -113,9 +147,15 @@ struct Channel {
     interpolation: Interpolation,
     input: usize,
     output: usize,
+    morph_names: Vec<String>,
 }
 
-fn channels(anim: &Value, targets: &mut Targets<'_>, accessors: &[Value]) -> Result<Vec<Channel>> {
+fn channels(
+    json: &Value,
+    anim: &Value,
+    targets: &mut Targets<'_>,
+    accessors: &[Value],
+) -> Result<Vec<Channel>> {
     let index = |v: &Value| {
         v.as_u64()
             .and_then(|n| usize::try_from(n).ok())
@@ -128,6 +168,7 @@ fn channels(anim: &Value, targets: &mut Targets<'_>, accessors: &[Value]) -> Res
             Some("translation") => TrackProperty::Translation,
             Some("scale") => TrackProperty::Scale,
             Some("rotation") => TrackProperty::RotationQuat,
+            Some("weights") => TrackProperty::MorphWeight,
             Some(_) => continue,
             None => return Err(Error("missing animation target path".into())),
         };
@@ -145,11 +186,6 @@ fn channels(anim: &Value, targets: &mut Targets<'_>, accessors: &[Value]) -> Res
         };
         let input = index(&sampler["input"])?;
         let output = index(&sampler["output"])?;
-        let kind = if property == TrackProperty::RotationQuat {
-            "VEC4"
-        } else {
-            "VEC3"
-        };
         let count = accessors
             .get(input)
             .and_then(|a| a["count"].as_u64())
@@ -159,14 +195,44 @@ fn channels(anim: &Value, targets: &mut Targets<'_>, accessors: &[Value]) -> Res
         } else {
             1
         };
-        ensure(
-            (1..=100_000).contains(&count)
-                && accessors[input]["type"] == "SCALAR"
-                && accessors.get(output).is_some_and(|a| {
-                    a["type"] == kind && a["count"].as_u64() == Some(count * keys)
-                }),
-            &format!("{path}: invalid animation accessor type or key count"),
-        )?;
+        let morph_names = if property == TrackProperty::MorphWeight {
+            let mut names = node_morph_target_names(json, node);
+            let out_count = accessors
+                .get(output)
+                .and_then(|a| a["count"].as_u64())
+                .unwrap_or(0);
+            let denom = count.saturating_mul(keys);
+            if names.is_empty() && denom > 0 && out_count.is_multiple_of(denom) {
+                let inferred = (out_count / denom) as usize;
+                names = (0..inferred).map(|ti| format!("target_{ti}")).collect();
+            }
+            ensure(
+                !names.is_empty()
+                    && (1..=100_000).contains(&count)
+                    && accessors[input]["type"] == "SCALAR"
+                    && accessors.get(output).is_some_and(|a| {
+                        a["type"] == "SCALAR"
+                            && a["count"].as_u64() == Some(denom * names.len() as u64)
+                    }),
+                &format!("{path}: invalid morph weights animation accessor or target count"),
+            )?;
+            names
+        } else {
+            let kind = if property == TrackProperty::RotationQuat {
+                "VEC4"
+            } else {
+                "VEC3"
+            };
+            ensure(
+                (1..=100_000).contains(&count)
+                    && accessors[input]["type"] == "SCALAR"
+                    && accessors.get(output).is_some_and(|a| {
+                        a["type"] == kind && a["count"].as_u64() == Some(count * keys)
+                    }),
+                &format!("{path}: invalid animation accessor type or key count"),
+            )?;
+            Vec::new()
+        };
         tracks.push(Channel {
             node: node as u32,
             path,
@@ -174,6 +240,7 @@ fn channels(anim: &Value, targets: &mut Targets<'_>, accessors: &[Value]) -> Res
             interpolation,
             input,
             output,
+            morph_names,
         });
     }
     Ok(tracks)
@@ -249,22 +316,29 @@ pub(super) fn catalog(
             continue;
         }
         let mut hashes = Vec::new();
-        for ch in channels(a, &mut targets, accessors)
+        for ch in channels(json, a, &mut targets, accessors)
             .map_err(|e| Error(format!("animation {}: {e}", info.name)))?
         {
             let mut hash = Sha256::new();
             hash.update(ch.path.as_bytes());
             hash.update(&[ch.property as u8, ch.interpolation as u8]);
             let last = hash_accessor(&mut hash, buffers, views, accessors, ch.input, 4)?;
-            let width = if ch.property == TrackProperty::RotationQuat {
-                16
-            } else {
-                12
+            let width = match ch.property {
+                TrackProperty::RotationQuat => 16,
+                TrackProperty::MorphWeight => 4,
+                _ => 12,
             };
             hash_accessor(&mut hash, buffers, views, accessors, ch.output, width)?;
             hashes.push(hash.finalize());
-            info.tracks += 1;
-            info.keyframes += accessors[ch.input]["count"].as_u64().unwrap() as usize;
+            let key_count = accessors[ch.input]["count"].as_u64().unwrap() as usize;
+            if ch.property == TrackProperty::MorphWeight {
+                let n = ch.morph_names.len().max(1);
+                info.tracks += n;
+                info.keyframes += key_count * n;
+            } else {
+                info.tracks += 1;
+                info.keyframes += key_count;
+            }
             info.duration = info.duration.max(last);
         }
         hashes.sort_unstable();
@@ -298,11 +372,43 @@ pub(super) fn clip(
         tracks: Vec::new(),
         compressed: None,
     };
-    for ch in channels(anim, &mut Targets::new(nodes), accessors)? {
+    for ch in channels(json, anim, &mut Targets::new(nodes), accessors)? {
         #[cfg(test)]
         super::CURVES.with(|v| v.set(v.get() + 1));
         let times = read_f32_accessor(buffers, views, accessors, ch.input)?;
         clip.duration = clip.duration.max(*times.last().unwrap());
+        if ch.property == TrackProperty::MorphWeight {
+            let flat = read_f32_accessor(buffers, views, accessors, ch.output)?;
+            let target_count = ch.morph_names.len();
+            let stride = if ch.interpolation == Interpolation::Cubic {
+                3
+            } else {
+                1
+            };
+            let kcount = times.len();
+            ensure(
+                flat.len() == kcount * stride * target_count,
+                "morph weights output length mismatch",
+            )?;
+            for (ti, target_name) in ch.morph_names.into_iter().enumerate() {
+                let mut values = Vec::with_capacity(kcount * stride);
+                for k in 0..kcount {
+                    for s in 0..stride {
+                        let w = flat[(k * stride + s) * target_count + ti];
+                        values.push([w, 0.0, 0.0, 0.0]);
+                    }
+                }
+                clip.tracks.push(TransformTrack {
+                    node_index: None,
+                    interpolation: ch.interpolation,
+                    target_node: target_name,
+                    property: TrackProperty::MorphWeight,
+                    times: times.clone(),
+                    values,
+                });
+            }
+            continue;
+        }
         let values = if ch.property == TrackProperty::RotationQuat {
             read_vec4_accessor(buffers, views, accessors, ch.output)?
         } else {

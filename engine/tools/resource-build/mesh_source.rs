@@ -63,7 +63,7 @@ pub fn refresh_definitions(
         .transpose()?
         .and_then(|m| m.model);
     // Project every root and sub-asset from one decode, without cloning vertices.
-    let imported = crate::import_gltf::import_gltf(
+    let imported = crate::import_model_source(
         source,
         &store.read_file(source)?,
         meta.scale,

@@ -1041,6 +1041,7 @@ mod tests {
         let aabb_max = [radius, half_h, radius];
         MeshAsset {
             binding: None,
+            morph_targets: None,
             vertices,
             indices: indices.clone(),
             submeshes: vec![SubMesh {
@@ -1100,6 +1101,7 @@ mod tests {
         let aabb_max = [radius, radius, radius];
         MeshAsset {
             binding: None,
+            morph_targets: None,
             vertices,
             indices: indices.clone(),
             submeshes: vec![SubMesh {

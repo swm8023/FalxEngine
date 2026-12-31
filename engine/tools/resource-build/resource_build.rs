@@ -4,6 +4,8 @@ pub mod compact_toml;
 pub mod compress;
 pub mod cook;
 pub mod ibl;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod import_fbx;
 pub mod import_gltf;
 pub mod import_texture;
 pub mod legacy_v1_toml;
@@ -18,6 +20,119 @@ pub mod registry;
 pub mod store;
 mod texture_auto_size;
 pub mod volume;
+
+/// Dispatches model import across `.glb`/`.gltf` and host-only `.fbx` while keeping
+/// `wasm32` builds 100% pure Rust with zero `ufbx` dependency.
+pub fn import_model_source(
+    source_path: &str,
+    bytes: &[u8],
+    scale: f32,
+    generate_tangents: bool,
+    resolve_external: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> falx_runtime::foundation::Result<import_gltf::ImportedGltf> {
+    let is_fbx = std::path::Path::new(source_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fbx"));
+    if is_fbx {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut imported = import_fbx::import_fbx(source_path, bytes, scale, generate_tangents)?;
+            for (mesh_entry, morph_set) in imported
+                .model
+                .meshes
+                .iter_mut()
+                .zip(imported.mesh_morphs)
+            {
+                if let Some(raw) = morph_set
+                    && !raw.names.is_empty()
+                {
+                    let per_target = raw
+                        .per_target
+                        .into_iter()
+                        .map(|list| {
+                            list.into_iter()
+                                .map(|d| falx_runtime::fileloader::cooked::MorphDelta {
+                                    vertex_index: d.vertex_index,
+                                    dp: d.dp,
+                                    dn: d.dn,
+                                    dt: d.dt,
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let built = falx_runtime::fileloader::cooked::MorphTargets::build_sparse(
+                        raw.names,
+                        raw.default_weights,
+                        per_target,
+                        1e-6,
+                    )?;
+                    built.validate(mesh_entry.mesh.vertices.len())?;
+                    mesh_entry.mesh.morph_targets = Some(built);
+                }
+            }
+            return Ok(imported.model);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(falx_runtime::foundation::Error(format!(
+                "{source_path}: FBX import is only supported on native host builds"
+            )));
+        }
+    }
+    import_gltf::import_gltf(source_path, bytes, scale, generate_tangents, resolve_external)
+}
+
+/// Dispatches animation clip + rest-rig import across `.glb`/`.gltf` and host-only `.fbx`,
+/// embedding FBX BlendShape tracks as `TrackProperty::MorphWeight`.
+pub fn import_model_clip_with_rest_rig(
+    source_path: &str,
+    bytes: &[u8],
+    scale: f32,
+    index: usize,
+    resolve_external: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> falx_runtime::foundation::Result<(
+    falx_runtime::fileloader::cooked::AnimationClipAsset,
+    falx_runtime::rig::Rig,
+)> {
+    let is_fbx = std::path::Path::new(source_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fbx"));
+    if is_fbx {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (mut clip, morph_tracks, rest_rig) =
+                import_fbx::import_fbx_clip_with_rest_rig(source_path, bytes, scale, index)?;
+            for mt in morph_tracks {
+                if mt.times.is_empty() || mt.times.len() != mt.weights.len() {
+                    continue;
+                }
+                if let Some(&last) = mt.times.last() {
+                    clip.duration = clip.duration.max(last);
+                }
+                clip.tracks
+                    .push(falx_runtime::fileloader::cooked::TransformTrack {
+                        node_index: None,
+                        interpolation: falx_runtime::rig::Interpolation::Linear,
+                        target_node: mt.target_name,
+                        property: falx_runtime::fileloader::cooked::TrackProperty::MorphWeight,
+                        times: mt.times,
+                        values: mt.weights.into_iter().map(|w| [w, 0.0, 0.0, 0.0]).collect(),
+                    });
+            }
+            clip.validate()?;
+            return Ok((clip, rest_rig));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(falx_runtime::foundation::Error(format!(
+                "{source_path}: FBX clip import is only supported on native host builds"
+            )));
+        }
+    }
+    import_gltf::import_clip_with_rest_rig(source_path, bytes, scale, index, resolve_external)
+}
 
 #[cfg(test)]
 mod tests {

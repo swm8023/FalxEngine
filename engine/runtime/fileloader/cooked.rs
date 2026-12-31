@@ -2,6 +2,7 @@ pub use super::clip_codec::{
     ANIMATION_V2_MAGIC, CompressedClip, CompressionStats, CompressionTier, SampleCursor,
 };
 pub use super::material_v2::{MATERIAL_V2_MAGIC, ResolvedMaterialV2};
+pub use super::morph_codec::{GpuMorphVertexCsr, MORPH_BINARY_MAGIC, MorphDelta, MorphTargets};
 pub use super::shader_v2::{SHADER_LIB_V2_MAGIC, ShaderLibraryV2};
 pub use super::ui_asset::{
     BEHAVIOR_MAGIC, BOOT_MANIFEST_VERSION, BehaviorAsset, BootManifest, FONT_MAGIC, FontAsset,
@@ -41,6 +42,7 @@ pub const DEFAULT_RENDER_LAYER_MASK: u32 = 1;
 const MESH_LIGHTMAP_VERSION: u32 = 2;
 const MESH_RIG_VERSION: u32 = 4;
 const MESH_RIG_BINARY_VERSION: u32 = 6;
+const MESH_MORPH_VERSION: u32 = 7;
 const MESH_COLOR_VERSION: u32 = 3;
 const MESH_SLOTS_VERSION: u32 = 5;
 pub const COOKED_FORMAT_VERSION: u32 = 1;
@@ -136,6 +138,7 @@ pub struct SubMesh {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshAsset {
     pub binding: Option<Box<crate::rig::Binding>>,
+    pub morph_targets: Option<MorphTargets>,
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
     pub submeshes: Vec<SubMesh>,
@@ -226,6 +229,9 @@ impl MeshAsset {
                 "submesh index range out of bounds",
             )?;
         }
+        if let Some(morphs) = &self.morph_targets {
+            morphs.validate(self.vertices.len())?;
+        }
         Ok(())
     }
 
@@ -246,13 +252,17 @@ impl MeshAsset {
         let mut w = Writer::default();
         w.bytes(MESH_MAGIC);
         w.u32(MESH_SLOTS_VERSION);
+        let has_morphs = self.morph_targets.as_ref().is_some_and(|m| !m.is_empty());
         let colors = self.binding.is_some()
+            || has_morphs
             || self
                 .vertices
                 .iter()
                 .any(|v| v.color != [1.; 4] || v.extra_uv != [0.; 4]);
         let lightmap = colors || self.vertices.iter().any(|v| v.lightmap_uv != [0.; 2]);
-        w.u32(if self.binding.is_some() {
+        w.u32(if has_morphs {
+            MESH_MORPH_VERSION
+        } else if self.binding.is_some() {
             MESH_RIG_BINARY_VERSION
         } else if colors {
             MESH_COLOR_VERSION
@@ -313,6 +323,9 @@ impl MeshAsset {
                 w.f32(f);
             }
         }
+        if has_morphs {
+            w.bool(self.binding.is_some());
+        }
         if let Some(binding) = &self.binding {
             let rig = super::rig_codec::encode_rig_binary(&binding.rig)?;
             w.u32(rig.len() as u32);
@@ -326,6 +339,13 @@ impl MeshAsset {
                     w.f32(x);
                 }
             }
+        }
+        if has_morphs
+            && let Some(morphs) = &self.morph_targets
+        {
+            let encoded = super::morph_codec::encode_morph_binary(morphs)?;
+            w.u32(encoded.len() as u32);
+            w.bytes(&encoded);
         }
         Ok(w.0)
     }
@@ -353,6 +373,7 @@ impl MeshAsset {
                     | MESH_COLOR_VERSION
                     | MESH_RIG_VERSION
                     | MESH_RIG_BINARY_VERSION
+                    | MESH_MORPH_VERSION
             ),
             "unsupported mesh version",
         )?;
@@ -449,10 +470,15 @@ impl MeshAsset {
                 aabb_max: s_max,
             });
         }
-        let binding = if matches!(version, MESH_RIG_VERSION | MESH_RIG_BINARY_VERSION) {
+        let has_binding = match version {
+            MESH_RIG_VERSION | MESH_RIG_BINARY_VERSION => true,
+            MESH_MORPH_VERSION => r.bool()?,
+            _ => false,
+        };
+        let binding = if has_binding {
             let len = r.u32()? as usize;
             let rig_bytes = r.bytes(len)?;
-            let rig: crate::rig::Rig = if version == MESH_RIG_BINARY_VERSION {
+            let rig: crate::rig::Rig = if version >= MESH_RIG_BINARY_VERSION {
                 super::rig_codec::decode_rig_binary(rig_bytes)?
             } else {
                 let decoded: crate::rig::Rig =
@@ -479,9 +505,20 @@ impl MeshAsset {
         } else {
             None
         };
+        let morph_targets = if version == MESH_MORPH_VERSION {
+            let len = r.u32()? as usize;
+            let morph_bytes = r.bytes(len)?;
+            Some(super::morph_codec::decode_morph_binary(
+                morph_bytes,
+                vertices.len(),
+            )?)
+        } else {
+            None
+        };
         r.done()?;
         let mesh = Self {
             binding,
+            morph_targets,
             vertices,
             indices,
             submeshes,
@@ -1226,6 +1263,7 @@ pub enum TrackProperty {
     RotationEuler = 1,
     RotationQuat = 2,
     Scale = 3,
+    MorphWeight = 4,
 }
 
 impl TrackProperty {
@@ -1235,6 +1273,7 @@ impl TrackProperty {
             1 => Ok(Self::RotationEuler),
             2 => Ok(Self::RotationQuat),
             3 => Ok(Self::Scale),
+            4 => Ok(Self::MorphWeight),
             _ => Err(Error("invalid animation track property".into())),
         }
     }
@@ -2527,6 +2566,7 @@ mod tests {
 
         let mesh = MeshAsset {
             binding: None,
+            morph_targets: None,
             vertices: vec![
                 MeshVertex {
                     color: [1.; 4],

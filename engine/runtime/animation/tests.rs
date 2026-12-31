@@ -72,6 +72,7 @@ pub(super) fn assets() -> AssetStore {
                 rig,
                 weights: vec![],
             })),
+            morph_targets: None,
             vertices: vec![],
             indices: vec![],
             submeshes: vec![],

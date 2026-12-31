@@ -1016,6 +1016,7 @@ mod tests {
                     rig,
                     weights: vec![],
                 })),
+                morph_targets: None,
                 vertices: vec![],
                 indices: vec![],
                 submeshes: vec![],

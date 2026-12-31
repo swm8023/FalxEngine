@@ -1,6 +1,7 @@
 use crate::animation_graph;
 use crate::ibl::{MAX_REFLECTION_BYTES, companion_paths, cook_hdri_to_ibl, cook_local_reflections};
-use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
+use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh};
+use crate::{import_model_clip_with_rest_rig, import_model_source};
 use crate::import_texture::cook_texture_with_settings;
 use crate::material_v2::MaterialInheritanceGraph;
 use crate::meta::{
@@ -143,8 +144,8 @@ pub fn cache_index_rel_path(platform: CookPlatform) -> String {
 // materials in the same source. Older clip payloads contain only the leaf name.
 fn imported_rule_hash(kind: ResourceKind, rule: String) -> String {
     match kind {
-        ResourceKind::Mesh => format!("mesh-slots3:{rule}"),
-        ResourceKind::AnimationClip => format!("clip-anm2:{rule}"),
+        ResourceKind::Mesh => format!("mesh-slots4:{rule}"),
+        ResourceKind::AnimationClip => format!("clip-anm3:{rule}"),
         _ => rule,
     }
 }
@@ -390,7 +391,7 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
         MetaKind::Model => {
             let model_meta = meta.model.as_ref().cloned().unwrap_or_default();
             if record.kind == ResourceKind::AnimationClip {
-                let (raw, rest_rig) = crate::import_gltf::import_clip_with_rest_rig(
+                let (raw, rest_rig) = import_model_clip_with_rest_rig(
                     &record.source_file,
                     src_bytes,
                     model_meta.scale,
@@ -406,7 +407,7 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
                     ),
                 ));
             }
-            let imported = import_gltf(
+            let imported = import_model_source(
                 &record.source_file,
                 src_bytes,
                 model_meta.scale,

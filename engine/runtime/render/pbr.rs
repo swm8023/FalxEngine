@@ -12,6 +12,8 @@ pub use crate::render::pipeline::{MainPbrPipeline, PbrRenderer, PipelineKind, Pr
 #[derive(Clone)]
 pub struct PbrDrawItem {
     pub skin: Option<super::skinning::SkinPose>,
+    pub skin_mode: super::skinning::SkinMode,
+    pub morph: Option<crate::animation::MorphWeights>,
     /// Entity index and generation within the world identified by view_key.
     pub object_key: u64,
     pub model: Mat4,

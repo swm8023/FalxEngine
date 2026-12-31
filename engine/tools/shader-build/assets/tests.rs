@@ -422,10 +422,13 @@ fn skinning_library(target: ShaderTarget) {
         .iter()
         .find(|v| v.role == "skinning")
         .expect("missing skinning variant");
-    assert_eq!(variant.bindings.len(), 5);
+    assert_eq!(variant.bindings.len(), 8);
     assert_eq!(variant.bindings[4].name, "params");
     assert_eq!(variant.bindings[4].kind, BindingKind::Uniform);
-    assert_eq!(variant.bindings[4].minimum_size, Some(16));
+    assert_eq!(variant.bindings[4].minimum_size, Some(32));
+    assert_eq!(variant.bindings[5].name, "morph_offsets");
+    assert_eq!(variant.bindings[6].name, "morph_deltas");
+    assert_eq!(variant.bindings[7].name, "morph_weights");
     assert_eq!(variant.stages.len(), 1);
     let stage = &variant.stages[0];
     assert_eq!(stage.kind, Stage::Compute);

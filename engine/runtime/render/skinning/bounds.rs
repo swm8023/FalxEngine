@@ -15,6 +15,7 @@ struct JointBox {
 pub(crate) struct SkinBounds {
     joints: Vec<JointBox>,
     padding: f32,
+    morph_envelopes: Vec<Vec3>,
 }
 
 impl SkinBounds {
@@ -62,10 +63,45 @@ impl SkinBounds {
                 half: max * 0.5 - min * 0.5,
             })
             .collect();
-        Some(Self { joints, padding })
+        Some(Self {
+            joints,
+            padding,
+            morph_envelopes: Vec::new(),
+        })
     }
 
+    pub(crate) fn with_morph_envelopes(mut self, per_target_max_abs: &[[f32; 3]]) -> Self {
+        self.morph_envelopes = per_target_max_abs
+            .iter()
+            .map(|&v| Vec3::from_array(v).abs())
+            .collect();
+        self
+    }
+
+    #[cfg(test)]
     pub(super) fn posed(&self, pose: &SkinPose) -> Option<([f32; 3], [f32; 3])> {
+        self.posed_with_morphs(pose, None)
+    }
+
+    pub(super) fn posed_with_morphs(
+        &self,
+        pose: &SkinPose,
+        morph_weights: Option<&[f32]>,
+    ) -> Option<([f32; 3], [f32; 3])> {
+        let mut morph_pad = Vec3::ZERO;
+        if let Some(weights) = morph_weights {
+            for (&env, &w) in self.morph_envelopes.iter().zip(weights.iter()) {
+                if !w.is_finite() {
+                    return None;
+                }
+                if w != 0.0 {
+                    morph_pad += env * w.abs();
+                }
+            }
+            if !morph_pad.is_finite() {
+                return None;
+            }
+        }
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         let mut magnitude = Vec3::ONE;
@@ -77,7 +113,7 @@ impl SkinBounds {
                     + m.y_axis.truncate().abs() * v.y
                     + m.z_axis.truncate().abs() * v.z
             };
-            let half = abs_transform(joint.half);
+            let half = abs_transform(joint.half + morph_pad);
             // Account for cancellation (e.g. a large inverse-bind translation).
             let scale = abs_transform(joint.center.abs()) + half + m.w_axis.truncate().abs();
             if !center.is_finite() || !scale.is_finite() {
@@ -159,5 +195,62 @@ mod tests {
         }
         mesh.binding.as_mut().unwrap().weights.pop();
         assert!(SkinBounds::build(&mesh).is_none());
+    }
+
+    #[test]
+    fn morph_envelopes_expand_bounds_conservatively_under_rotated_scaled_joint() {
+        let mut mesh = fallback_cube_mesh();
+        mesh.binding = Some(Box::new(Binding {
+            weights: vec![
+                Weights {
+                    joints: [0; 4],
+                    weights: [1., 0., 0., 0.],
+                };
+                mesh.vertices.len()
+            ],
+            ..Default::default()
+        }));
+        let pose = SkinPose(Arc::from([Mat4::from_scale_rotation_translation(
+            Vec3::new(1.5, 2.0, 0.75),
+            Quat::from_axis_angle(Vec3::new(1.0, 2.0, -0.5).normalize(), 1.1),
+            Vec3::new(3.0, -2.0, 1.5),
+        )]));
+
+        let base_bounds = SkinBounds::build(&mesh).unwrap();
+        let unmorphed = base_bounds.posed(&pose).unwrap();
+        assert_eq!(base_bounds.posed_with_morphs(&pose, None), Some(unmorphed));
+        assert_eq!(
+            base_bounds.posed_with_morphs(&pose, Some(&[1.0])),
+            Some(unmorphed)
+        );
+
+        let dp = Vec3::new(0.0, 0.5, 0.0);
+        let bounds = base_bounds.with_morph_envelopes(&[dp.to_array()]);
+        assert_eq!(bounds.posed_with_morphs(&pose, None), Some(unmorphed));
+        assert_eq!(bounds.posed_with_morphs(&pose, Some(&[0.0])), Some(unmorphed));
+        assert!(bounds.posed_with_morphs(&pose, Some(&[f32::NAN])).is_none());
+
+        let (min_arr, max_arr) = bounds.posed_with_morphs(&pose, Some(&[1.0])).unwrap();
+        let min = Vec3::from_array(min_arr);
+        let max = Vec3::from_array(max_arr);
+        let unmorphed_min = Vec3::from_array(unmorphed.0);
+        let unmorphed_max = Vec3::from_array(unmorphed.1);
+
+        let mut any_escaped_unmorphed = false;
+        for v in &mesh.vertices {
+            let morphed_local = Vec3::from_array(v.position) + dp;
+            let skinned = pose.0[0].transform_point3(morphed_local);
+            assert!(
+                skinned.cmpgt(min).all() && skinned.cmplt(max).all(),
+                "morphed vertex {skinned:?} must stay strictly inside expanded bounds ({min:?}, {max:?})"
+            );
+            if skinned.cmplt(unmorphed_min).any() || skinned.cmpgt(unmorphed_max).any() {
+                any_escaped_unmorphed = true;
+            }
+        }
+        assert!(
+            any_escaped_unmorphed,
+            "test fixture should verify morph displacement actually exceeds unmorphed bounds"
+        );
     }
 }

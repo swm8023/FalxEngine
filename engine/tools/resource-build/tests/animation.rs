@@ -919,7 +919,10 @@ mod character_columns {
                     critical: true,
                     ..CharacterAnimator::new(graph)
                 }),
-                3 => row.put(SkinPart { skin: 7 }),
+                3 => row.put(SkinPart {
+                    skin: 7,
+                    ..Default::default()
+                }),
                 4 | 5 => row.put(SocketBinding {
                     socket: if id == 4 { "右手" } else { "hat" }.into(),
                 }),
@@ -971,7 +974,7 @@ mod character_columns {
                     .data[..]
             };
             assert_eq!(data(1, CharacterAnimator::KEY).len(), 2 * 10);
-            assert_eq!(data(3, SkinPart::KEY), 7_u32.to_le_bytes());
+            assert_eq!(data(3, SkinPart::KEY), [7, 0, 0, 0, 0]);
             let sockets = variable_rows(data(4, SocketBinding::KEY), 2)?.collect::<Vec<_>>();
             assert_eq!(sockets, ["右手".as_bytes(), b"hat"]);
             assert_eq!(batch(6).columns.len(), 4);
@@ -1217,4 +1220,379 @@ mod character_columns {
         }
         Ok(())
     }
+}
+
+#[test]
+fn gltf_morph_targets_and_weights_channel_cook_and_drive_player() {
+    use falx_runtime::{
+        animation::Player,
+        fileloader::cooked::{ANIMATION_V2_MAGIC, MeshAsset, TrackProperty},
+    };
+    use std::sync::Arc;
+
+    // Build a glTF binary buffer:
+    // 0: 3 vertex positions (36 B)
+    // 1: 3 morph target 0 position deltas ("Smile") (36 B)
+    // 2: 3 morph target 1 position deltas ("Blink") (36 B)
+    // 3: 2 animation timestamps [0.0, 1.0] (8 B)
+    // 4: 4 morph weight keyframes [0.0, 1.0,  0.8, 0.2] (16 B)
+    let mut bin = Vec::new();
+    let push_f32s = |bin: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
+        let off = bin.len();
+        for &v in vals {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        (off, bin.len() - off)
+    };
+    let (p_off, p_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let (d0_off, d0_len) = push_f32s(&mut bin, &[0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.0]);
+    let (d1_off, d1_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0, 0.0]);
+    let (t_off, t_len) = push_f32s(&mut bin, &[0.0, 1.0]);
+    let (w_off, w_len) = push_f32s(&mut bin, &[0.0, 1.0, 0.8, 0.2]);
+
+    let doc = json!({
+        "asset": { "version": "2.0" },
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+            { "buffer": 0, "byteOffset": d0_off, "byteLength": d0_len },
+            { "buffer": 0, "byteOffset": d1_off, "byteLength": d1_len },
+            { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+            { "buffer": 0, "byteOffset": w_off, "byteLength": w_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR" },
+            { "bufferView": 4, "componentType": 5126, "count": 4, "type": "SCALAR" }
+        ],
+        "meshes": [{
+            "name": "Face",
+            "weights": [0.1, 0.0],
+            "extras": { "targetNames": ["Smile", "Blink"] },
+            "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "targets": [
+                    { "POSITION": 1 },
+                    { "POSITION": 2 }
+                ]
+            }]
+        }],
+        "nodes": [{ "name": "Head", "mesh": 0 }],
+        "animations": [{
+            "name": "Emote",
+            "samplers": [{ "input": 3, "output": 4, "interpolation": "LINEAR" }],
+            "channels": [{ "sampler": 0, "target": { "node": 0, "path": "weights" } }]
+        }]
+    });
+    let mut files = BTreeMap::from([("assets/face.glb".to_owned(), glb(doc, &bin))]);
+    let (registry, _) = scan_workspace(&mut files).unwrap();
+    let mesh_rec = registry
+        .records
+        .values()
+        .find(|r| r.source_file == "assets/face.glb" && r.kind == ResourceKind::Mesh)
+        .unwrap();
+    let clip_rec = registry
+        .records
+        .values()
+        .find(|r| r.source_file == "assets/face.glb" && r.kind == ResourceKind::AnimationClip)
+        .unwrap();
+
+    let store = MemoryWorkspaceStore::from_files(files.clone());
+    let CookedAsset::Mesh(mesh) = cook_record_uncached(&store, mesh_rec, WEB).unwrap() else {
+        panic!("expected cooked mesh");
+    };
+    let encoded_mesh = mesh.encode().unwrap();
+    let decoded_mesh = MeshAsset::decode(&encoded_mesh).unwrap();
+    let morphs = decoded_mesh
+        .morph_targets
+        .as_ref()
+        .expect("glTF morph targets must round-trip through MeshAsset v7 FLXMRP01");
+    assert_eq!(morphs.names, vec!["Smile", "Blink"]);
+    assert_eq!(morphs.default_weights, vec![0.1, 0.0]);
+    assert_eq!(morphs.deltas.len(), 3, "sparse filtering must strip zero deltas");
+
+    let CookedAsset::AnimationClip(clip) =
+        cook_record_uncached(&store, clip_rec, WEB).unwrap()
+    else {
+        panic!("expected cooked clip");
+    };
+    let encoded_clip = clip.encode().unwrap();
+    assert_eq!(&encoded_clip[..8], ANIMATION_V2_MAGIC);
+    let decoded_clip = AnimationClipAsset::decode(&encoded_clip).unwrap();
+    assert_eq!(decoded_clip.track_count(), 2);
+    assert_eq!(
+        decoded_clip.track_meta(0).unwrap().2,
+        TrackProperty::MorphWeight
+    );
+
+    // Feed cooked clip into Player and verify clip -> AnimCurves -> set_morph priority.
+    let graph: GraphSource = serde_json::from_value(json!({
+        "uid": AssetUid::deterministic("test", "/morph_graph").to_string(),
+        "skeleton": mesh_rec.uid.to_string(),
+        "initial": "emote",
+        "clips": [{
+            "name": "emote",
+            "asset": clip_rec.uid.to_string(),
+            "start": 0.0,
+            "end": 1.0,
+            "looping": true,
+            "speed": 1.0,
+            "curves": [{
+                "name": "blink_ctrl",
+                "keys": [[0.0, 0.75], [1.0, 0.75]]
+            }]
+        }],
+        "states": [{
+            "name": "emote",
+            "pose": { "kind": "clip", "clip": "emote" }
+        }],
+        "curve_bindings": [{
+            "curve": "blink_ctrl",
+            "target": { "kind": "morph", "name": "Blink" },
+            "scale": 1.0,
+            "bias": 0.0
+        }]
+    }))
+    .unwrap();
+    let program = Arc::new(Program::compile(graph).unwrap());
+    let rig = &decoded_mesh.binding.as_ref().unwrap().rig;
+    let mut player = Player::new(program, rig, vec![Arc::new(decoded_clip)]).unwrap();
+    player.advance(0.5).unwrap();
+    player.solve().unwrap();
+
+    // At t = 0.5: clip Smile = 0.4, clip Blink = 0.6 overridden by AnimCurve Blink = 0.75.
+    let w = player.resolve_morphs(morphs).unwrap();
+    assert!((w.as_slice()[0] - 0.4).abs() < 1e-3, "Smile={}", w.as_slice()[0]);
+    assert!((w.as_slice()[1] - 0.75).abs() < 1e-3, "Blink={}", w.as_slice()[1]);
+
+    // Gameplay set_morph overrides both clip and AnimCurves.
+    player.set_morph("Smile", 0.92);
+    let w2 = player.resolve_morphs(morphs).unwrap();
+    assert!((w2.as_slice()[0] - 0.92).abs() < 1e-5);
+    assert!((w2.as_slice()[1] - 0.75).abs() < 1e-3);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fbx_workspace_scan_cook_and_reimport_preserves_sub_asset_uids() {
+    let build_fbx = |first_stack: (&str, f64), second_stack: (&str, f64)| -> Vec<u8> {
+        let (n1, v1) = first_stack;
+        let (n2, v2) = second_stack;
+        format!(
+            r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  {{
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+}}
+GlobalSettings:  {{
+	Version: 1000
+	Properties70:  {{
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",1.0
+		P: "TimeMode", "enum", "", "",6
+	}}
+}}
+Documents:  {{
+	Count: 1
+	Document: 1000, "", "Scene" {{
+		RootNode: 0
+	}}
+}}
+Objects:  {{
+	Geometry: 100, "Geometry::FaceGeo", "Mesh" {{
+		Vertices: *9 {{
+			a: 0,0,0, 100,0,0, 0,100,0
+		}}
+		PolygonVertexIndex: *3 {{
+			a: 0,1,-3
+		}}
+	}}
+	Geometry: 101, "Geometry::SmileShape", "Shape" {{
+		Indexes: *1 {{
+			a: 2
+		}}
+		Vertices: *3 {{
+			a: 0,40,0
+		}}
+		Normals: *3 {{
+			a: 0,0,0
+		}}
+	}}
+	Deformer: 200, "Deformer::Blend", "BlendShape" {{
+		Version: 100
+	}}
+	Deformer: 201, "Deformer::Smile", "BlendShapeChannel" {{
+		Version: 100
+		FullWeights: *1 {{
+			a: 100.0
+		}}
+		Properties70:  {{
+			P: "DeformPercent", "Number", "", "A",0.0
+		}}
+	}}
+	Model: 300, "Model::Head", "Mesh" {{
+		Version: 232
+	}}
+	AnimationStack: 400, "AnimStack::{n1}", "" {{
+		Properties70:  {{
+			P: "LocalStart", "KTime", "Time", "",0
+			P: "LocalStop", "KTime", "Time", "",46186158000
+		}}
+	}}
+	AnimationLayer: 401, "AnimLayer::Base1", "" {{
+	}}
+	AnimationCurveNode: 402, "AnimCurveNode::DeformPercent", "" {{
+		Properties70:  {{
+			P: "d|DeformPercent", "Number", "", "A",0
+		}}
+	}}
+	AnimationCurve: 403, "AnimCurve::", "" {{
+		Default: 0
+		KeyVer: 4008
+		KeyTime: *2 {{
+			a: 0,46186158000
+		}}
+		KeyValueFloat: *2 {{
+			a: 0.0,{v1}
+		}}
+		KeyAttrFlags: *1 {{
+			a: 4
+		}}
+		KeyAttrDataFloat: *4 {{
+			a: 0,0,0,0
+		}}
+		KeyAttrRefCount: *1 {{
+			a: 2
+		}}
+	}}
+	AnimationStack: 500, "AnimStack::{n2}", "" {{
+		Properties70:  {{
+			P: "LocalStart", "KTime", "Time", "",0
+			P: "LocalStop", "KTime", "Time", "",46186158000
+		}}
+	}}
+	AnimationLayer: 501, "AnimLayer::Base2", "" {{
+	}}
+	AnimationCurveNode: 502, "AnimCurveNode::DeformPercent", "" {{
+		Properties70:  {{
+			P: "d|DeformPercent", "Number", "", "A",0
+		}}
+	}}
+	AnimationCurve: 503, "AnimCurve::", "" {{
+		Default: 0
+		KeyVer: 4008
+		KeyTime: *2 {{
+			a: 0,46186158000
+		}}
+		KeyValueFloat: *2 {{
+			a: 0.0,{v2}
+		}}
+		KeyAttrFlags: *1 {{
+			a: 4
+		}}
+		KeyAttrDataFloat: *4 {{
+			a: 0,0,0,0
+		}}
+		KeyAttrRefCount: *1 {{
+			a: 2
+		}}
+	}}
+}}
+Connections:  {{
+	C: "OO", 300, 0
+	C: "OO", 100, 300
+	C: "OO", 200, 100
+	C: "OO", 201, 200
+	C: "OO", 101, 201
+	C: "OO", 401, 400
+	C: "OO", 402, 401
+	C: "OP", 402, 201, "DeformPercent"
+	C: "OP", 403, 402, "d|DeformPercent"
+	C: "OO", 501, 500
+	C: "OO", 502, 501
+	C: "OP", 502, 201, "DeformPercent"
+	C: "OP", 503, 502, "d|DeformPercent"
+}}
+"#
+        )
+        .into_bytes()
+    };
+
+    let mut files = BTreeMap::from([(
+        "assets/hero.fbx".to_owned(),
+        build_fbx(("happy", 80.0), ("sad", 30.0)),
+    )]);
+    let (reg1, _) = scan_workspace(&mut files).unwrap();
+    let mesh_uid_1 = reg1
+        .records
+        .values()
+        .find(|r| r.source_file == "assets/hero.fbx" && r.kind == ResourceKind::Mesh)
+        .unwrap()
+        .uid;
+    let happy_uid_1 = reg1
+        .records
+        .values()
+        .find(|r| r.kind == ResourceKind::AnimationClip && r.sub_name.as_deref() == Some("happy"))
+        .unwrap()
+        .uid;
+    let sad_uid_1 = reg1
+        .records
+        .values()
+        .find(|r| r.kind == ResourceKind::AnimationClip && r.sub_name.as_deref() == Some("sad"))
+        .unwrap()
+        .uid;
+
+    // Cook FBX mesh & clip via standard Cook pipeline.
+    let store1 = MemoryWorkspaceStore::from_files(files.clone());
+    let mesh_rec = &reg1.records[&mesh_uid_1];
+    let CookedAsset::Mesh(mesh) = cook_record_uncached(&store1, mesh_rec, WEB).unwrap() else {
+        panic!("expected cooked FBX mesh");
+    };
+    let morphs = mesh
+        .morph_targets
+        .as_ref()
+        .expect("FBX BlendShape must populate MeshAsset.morph_targets");
+    assert_eq!(morphs.names, vec!["Smile"]);
+    assert_eq!(morphs.deltas.len(), 1);
+
+    let happy_rec = &reg1.records[&happy_uid_1];
+    let CookedAsset::AnimationClip(happy_clip) =
+        cook_record_uncached(&store1, happy_rec, WEB).unwrap()
+    else {
+        panic!("expected cooked FBX clip");
+    };
+    assert_eq!(happy_clip.track_count(), 1);
+    let end_w = happy_clip.sample_track(0, happy_clip.duration)[0];
+    assert!(
+        (end_w - 0.8).abs() < 0.02,
+        "FBX DeformPercent=80 must normalize to 0.8, got {end_w}"
+    );
+
+    // Reorder AnimStacks in the source FBX and re-scan: sub-asset UIDs must remain identical!
+    files.insert(
+        "assets/hero.fbx".to_owned(),
+        build_fbx(("sad", 30.0), ("happy", 80.0)),
+    );
+    let (reg2, _) = scan_workspace(&mut files).unwrap();
+    let happy_uid_2 = reg2
+        .records
+        .values()
+        .find(|r| r.kind == ResourceKind::AnimationClip && r.sub_name.as_deref() == Some("happy"))
+        .unwrap()
+        .uid;
+    let sad_uid_2 = reg2
+        .records
+        .values()
+        .find(|r| r.kind == ResourceKind::AnimationClip && r.sub_name.as_deref() == Some("sad"))
+        .unwrap()
+        .uid;
+    assert_eq!(happy_uid_1, happy_uid_2, "Happy UID must survive AnimStack reorder");
+    assert_eq!(sad_uid_1, sad_uid_2, "Sad UID must survive AnimStack reorder");
 }

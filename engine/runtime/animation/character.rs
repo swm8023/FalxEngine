@@ -1,7 +1,8 @@
 //! Scene ownership, fixed-step simulation and mesh attachment systems.
 use super::{
     AnimationCameraView, AnimationLodDecision, AnimationLodPolicy, CharacterPhysics, CrowdPoseKey,
-    CrowdPosePool, CurveOutputs, Event, FootPlacement, Motion, Player, Program, Value,
+    CrowdPosePool, CurveOutputs, Event, FootPlacement, MorphWeights, Motion, Player, Program,
+    Value,
     player::{Bindings, EventOrigin},
 };
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
         uid::{AssetUid, ResourceKind},
     },
     foundation::{Error, Result},
-    render::skinning::SkinPose,
+    render::skinning::{SkinMode, SkinPose},
     rig::Local as JointLocal,
     scene::{
         AssetStore, Camera, FrameView, Name, Parent, Pose, Visibility,
@@ -87,6 +88,14 @@ pub struct SkinPart {
     #[serde(default)]
     #[falx(label = "Skin 索引", order = 10)]
     pub skin: u32,
+    #[serde(default)]
+    #[falx(
+        label = "蒙皮模式",
+        order = 20,
+        widget = "segmented",
+        choices = "linear,dual_quaternion"
+    )]
+    pub skin_mode: SkinMode,
 }
 
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -635,11 +644,12 @@ impl RuntimeAnimator {
         self.render.invalidate(&self.player, self.render.curr_root);
     }
 
-    fn render_revision(&self) -> (u64, u64, u64) {
+    fn render_revision(&self) -> (u64, u64, u64, u64) {
         (
             self.solved,
             self.render.render_epoch,
             self.player.reset_generation(),
+            self.player.morph_revision(),
         )
     }
 
@@ -789,6 +799,9 @@ fn evaluate_curve_outputs_in_place(
     out.evaluate_into(actor.player.curves(), bindings);
     let params = out.parameters.clone();
     let ik_weights = out.ik_weights.clone();
+    if !out.morphs.is_empty() {
+        actor.player.apply_curve_morphs(&out.morphs);
+    }
     for (name, value) in params {
         let _ = actor.player.set(&name, Value::Float(value));
     }
@@ -926,6 +939,9 @@ pub(crate) fn bind_characters(
                     }
                     for (name, weight) in &outputs.ik_weights {
                         bound.player.set_ik_weight(name, *weight);
+                    }
+                    if !outputs.morphs.is_empty() {
+                        bound.player.apply_curve_morphs(&outputs.morphs);
                     }
                     ec.insert((bound, outputs));
                 } else {
@@ -1592,7 +1608,7 @@ pub(crate) struct BoundSkin {
     version: u64,
     skin: usize,
     joints: Option<Vec<usize>>,
-    revision: (u64, u64, u64),
+    revision: (u64, u64, u64, u64),
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -1611,8 +1627,14 @@ pub(crate) fn commit_palettes(
             Option<&mut MeshBinding>,
             Option<&mut BoundSkin>,
             Option<&mut SkinPose>,
+            Option<&mut MorphWeights>,
         ),
-        Or<(With<RuntimeAnimator>, With<SkinPart>, With<BoundSkin>)>,
+        Or<(
+            With<RuntimeAnimator>,
+            With<SkinPart>,
+            With<BoundSkin>,
+            With<MorphWeights>,
+        )>,
     >,
     mut commands: Commands,
 ) {
@@ -1627,10 +1649,14 @@ pub(crate) fn commit_palettes(
     let use_parallel = parallel_settings.enabled && draw_count >= parallel_settings.min_actors;
 
     // Check if we can run the steady-state parallel palette update when no actor needs
-    // structural changes OR crowd pooling on this frame.
+    // structural changes, morph updates, OR crowd pooling on this frame.
     let mut all_steady_non_crowd = use_parallel;
     if all_steady_non_crowd {
-        for (e, parent, part, binding, cached, pose) in &draws {
+        for (e, parent, part, binding, cached, pose, morph) in &draws {
+            if morph.is_some() {
+                all_steady_non_crowd = false;
+                break;
+            }
             let actor = if activity.active(e) {
                 actors.get(e).ok().or_else(|| {
                     let source = parent?.parent();
@@ -1652,7 +1678,7 @@ pub(crate) fn commit_palettes(
                 all_steady_non_crowd = false;
                 break;
             }
-            let Some((uid, version, _)) = binding
+            let Some((uid, version, mesh)) = binding
                 .and_then(|b| b.mesh_uid())
                 .and_then(|uid| store.get_mesh_by_uid(uid).map(|(v, m)| (uid, v, m)))
                 .filter(|(_, _, m)| m.binding.is_some())
@@ -1663,6 +1689,10 @@ pub(crate) fn commit_palettes(
                 }
                 continue;
             };
+            if mesh.morph_targets.is_some() {
+                all_steady_non_crowd = false;
+                break;
+            }
             let skin = part.map_or(0, |s| s.skin as usize);
             let key = Arc::downgrade(&actor.player.bindings);
             let valid = cached.is_some_and(|m| {
@@ -1679,7 +1709,7 @@ pub(crate) fn commit_palettes(
         let actors_ref = &actors;
         draws
             .par_iter_mut()
-            .for_each(|(e, parent, part, mut binding, mut cached, mut pose)| {
+            .for_each(|(e, parent, part, mut binding, mut cached, mut pose, _)| {
                 if !activity.active(e) {
                     return;
                 }
@@ -1735,7 +1765,7 @@ pub(crate) fn commit_palettes(
         return;
     }
 
-    for (e, parent, part, mut binding, mut cached, pose) in &mut draws {
+    for (e, parent, part, mut binding, mut cached, pose, morph) in &mut draws {
         // Streaming can deactivate either side after character simulation.
         let actor = if activity.active(e) {
             actors.get(e).ok().or_else(|| {
@@ -1748,8 +1778,10 @@ pub(crate) fn commit_palettes(
             None
         };
         let Some(actor) = actor else {
-            if cached.is_some() {
-                commands.entity(e).remove::<(BoundSkin, SkinPose)>();
+            if cached.is_some() || morph.is_some() {
+                commands
+                    .entity(e)
+                    .remove::<(BoundSkin, SkinPose, MorphWeights)>();
                 if let Some(b) = binding.as_mut() {
                     b.1 = None;
                 }
@@ -1760,7 +1792,41 @@ pub(crate) fn commit_palettes(
             .as_ref()
             .and_then(|b| b.mesh_uid())
             .and_then(|uid| store.get_mesh_by_uid(uid).map(|(v, m)| (uid, v, m)));
-        let Some((uid, version, mesh)) = displayed.filter(|(_, _, m)| m.binding.is_some()) else {
+        let Some((uid, version, mesh)) =
+            displayed.filter(|(_, _, m)| m.binding.is_some() || m.morph_targets.is_some())
+        else {
+            if cached.is_some() || morph.is_some() {
+                commands
+                    .entity(e)
+                    .remove::<(BoundSkin, SkinPose, MorphWeights)>();
+                if let Some(b) = binding.as_mut() {
+                    b.1 = None;
+                }
+            }
+            continue;
+        };
+
+        // Always synchronize morph weights by target name for the currently displayed mesh LOD.
+        let next_morph = mesh
+            .morph_targets
+            .as_ref()
+            .and_then(|targets| actor.player.resolve_morphs(targets));
+        match (morph, next_morph) {
+            (Some(mut existing), Some(next)) => {
+                if *existing != next {
+                    *existing = next;
+                }
+            }
+            (None, Some(next)) => {
+                commands.entity(e).insert(next);
+            }
+            (Some(_), None) => {
+                commands.entity(e).remove::<MorphWeights>();
+            }
+            (None, None) => {}
+        }
+
+        let Some(mesh_binding) = mesh.binding.as_ref() else {
             if cached.is_some() {
                 commands.entity(e).remove::<(BoundSkin, SkinPose)>();
                 if let Some(b) = binding.as_mut() {
@@ -1770,7 +1836,7 @@ pub(crate) fn commit_palettes(
             continue;
         };
         let b = binding.as_mut().unwrap();
-        let rig = &mesh.binding.as_ref().unwrap().rig;
+        let rig = &mesh_binding.rig;
         let skin = part.map_or(0, |s| s.skin as usize);
         let player = &actor.player;
         let key = Arc::downgrade(&player.bindings);

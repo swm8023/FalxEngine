@@ -5,7 +5,9 @@ use base64::Engine as _;
 mod gltf_material;
 use falx_runtime::{
     fileloader::{
-        cooked::{AlphaMode, AnimationClipAsset, MeshAsset, MeshVertex, SubMesh},
+        cooked::{
+            AlphaMode, AnimationClipAsset, MeshAsset, MeshVertex, MorphDelta, MorphTargets, SubMesh,
+        },
         uid::{AssetUid, builtin_uids},
     },
     foundation::{Error, Result, Transform, ensure},
@@ -228,6 +230,12 @@ pub fn import_gltf(
             let mut variant_slots = Vec::new();
             let mut mesh_min = [f32::INFINITY; 3];
             let mut mesh_max = [f32::NEG_INFINITY; 3];
+            let morph_target_count = prims
+                .iter()
+                .filter_map(|p| p["targets"].as_array().map(Vec::len))
+                .max()
+                .unwrap_or(0);
+            let mut per_target_deltas: Vec<Vec<MorphDelta>> = vec![Vec::new(); morph_target_count];
 
             for (pi, prim) in prims.iter().enumerate() {
                 let attrs = &prim["attributes"];
@@ -318,6 +326,56 @@ pub fn import_gltf(
                 for idx in &indices {
                     all_indices.push(base_vertex + *idx);
                 }
+                if let Some(targets_arr) = prim["targets"].as_array() {
+                    for (ti, target_obj) in targets_arr.iter().enumerate() {
+                        if ti >= per_target_deltas.len() {
+                            break;
+                        }
+                        let dp_list = if let Some(acc) = target_obj["POSITION"].as_u64() {
+                            let mut vals =
+                                read_vec3_accessor(&buffers, &views, &accessors, acc as usize)?;
+                            ensure(vals.len() == vcount, "morph POSITION count mismatch")?;
+                            if (scale - 1.0).abs() > 1e-6 {
+                                for p in &mut vals {
+                                    *p = [p[0] * scale, p[1] * scale, p[2] * scale];
+                                }
+                            }
+                            Some(vals)
+                        } else {
+                            None
+                        };
+                        let dn_list = if let Some(acc) = target_obj["NORMAL"].as_u64() {
+                            let vals =
+                                read_vec3_accessor(&buffers, &views, &accessors, acc as usize)?;
+                            ensure(vals.len() == vcount, "morph NORMAL count mismatch")?;
+                            Some(vals)
+                        } else {
+                            None
+                        };
+                        let dt_list = if let Some(acc) = target_obj["TANGENT"].as_u64() {
+                            let vals =
+                                read_vec3_accessor(&buffers, &views, &accessors, acc as usize)?;
+                            ensure(vals.len() == vcount, "morph TANGENT count mismatch")?;
+                            Some(vals)
+                        } else {
+                            None
+                        };
+                        let dst = &mut per_target_deltas[ti];
+                        for i in 0..vcount {
+                            let dp = dp_list.as_ref().map_or([0.0; 3], |v| v[i]);
+                            let dn = dn_list.as_ref().map_or([0.0; 3], |v| v[i]);
+                            let dt = dt_list.as_ref().map_or([0.0; 3], |v| v[i]);
+                            if dp != [0.0; 3] || dn != [0.0; 3] || dt != [0.0; 3] {
+                                dst.push(MorphDelta {
+                                    vertex_index: base_vertex + i as u32,
+                                    dp,
+                                    dn,
+                                    dt,
+                                });
+                            }
+                        }
+                    }
+                }
                 let mat_slot = prim.get("material").map(|v| {
                     v.as_u64().and_then(|n| usize::try_from(n).ok())
                         .filter(|&n| n < materials.len())
@@ -376,8 +434,39 @@ pub fn import_gltf(
                 });
             }
 
+            let morph_targets = if morph_target_count > 0 {
+                let raw_names = mesh_json["extras"]["targetNames"].as_array();
+                let raw_weights = mesh_json["weights"].as_array();
+                let mut names = Vec::with_capacity(morph_target_count);
+                let mut default_weights = Vec::with_capacity(morph_target_count);
+                for ti in 0..morph_target_count {
+                    let name = raw_names
+                        .and_then(|arr| arr.get(ti))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("target_{ti}"));
+                    let weight = raw_weights
+                        .and_then(|arr| arr.get(ti))
+                        .and_then(Value::as_f64)
+                        .map(|w| w as f32)
+                        .unwrap_or(0.0);
+                    names.push(name);
+                    default_weights.push(weight);
+                }
+                Some(MorphTargets::build_sparse(
+                    names,
+                    default_weights,
+                    per_target_deltas,
+                    1e-6,
+                )?)
+            } else {
+                None
+            };
+
             let mesh = MeshAsset {
                 binding: None,
+                morph_targets,
                 vertices: all_verts,
                 indices: all_indices,
                 submeshes,
@@ -1219,6 +1308,7 @@ pub fn builtin_sphere_mesh(rings: u32, sectors: u32) -> MeshAsset {
         .collect();
     MeshAsset {
         binding: None,
+        morph_targets: None,
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
@@ -1271,6 +1361,7 @@ fn build_quad_mesh(
         .collect();
     MeshAsset {
         binding: None,
+        morph_targets: None,
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {

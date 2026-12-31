@@ -1,6 +1,6 @@
 use crate::{animation_graph, volume};
 use crate::ibl::companion_paths;
-use crate::import_gltf::import_gltf;
+use crate::import_model_source;
 use crate::material_v2::{
     MaterialInheritanceGraph, MaterialTomlV2, convert_v1_material_toml_to_v2,
     is_v2_material_toml, record_v2_texture_usage,
@@ -421,7 +421,7 @@ pub fn scan_workspace(
             let meta = if let Some(meta_bytes) = files.get(&meta_path) {
                 let mut meta = AssetMeta::parse(&meta_path, meta_bytes)?;
                 if refresh_model(&mut meta, &meta_path, &source_hash, || {
-                    import_gltf(&rel_path, source_bytes, 1.0, true, &|path| {
+                    import_model_source(&rel_path, source_bytes, 1.0, true, &|path| {
                         files.get(path).cloned()
                     })
                 })? {
@@ -444,7 +444,7 @@ pub fn scan_workspace(
                     MetaKind::Font => AssetMeta::new_font(uid),
                     MetaKind::Model => {
                         let imported =
-                            import_gltf(&rel_path, source_bytes, 1.0, true, &|ext_path| {
+                            import_model_source(&rel_path, source_bytes, 1.0, true, &|ext_path| {
                                 files.get(ext_path).cloned()
                             })?;
                         let mut meta = AssetMeta::new_model(uid, vec![]);
@@ -727,7 +727,7 @@ pub fn scan_store_with_options(
                 let mut meta = AssetMeta::parse(&meta_path, &meta_bytes)?;
                 if refresh_model(&mut meta, &meta_path, &source_hash, || {
                     let bytes = store.read_file(&rel_path)?;
-                    import_gltf(&rel_path, &bytes, 1.0, true, &|path| {
+                    import_model_source(&rel_path, &bytes, 1.0, true, &|path| {
                         store.read_file(path).ok()
                     })
                 })? && write_missing_meta
@@ -752,7 +752,7 @@ pub fn scan_store_with_options(
                     MetaKind::Model => {
                         let source_bytes = store.read_file(&rel_path)?;
                         let imported =
-                            import_gltf(&rel_path, &source_bytes, 1.0, true, &|ext_path| {
+                            import_model_source(&rel_path, &source_bytes, 1.0, true, &|ext_path| {
                                 store.read_file(ext_path).ok()
                             })?;
                         let mut meta = AssetMeta::new_model(uid, vec![]);
@@ -1112,6 +1112,15 @@ pub fn classify_external_source(lower_path: &str) -> Option<(&'static str, MetaK
         Some((".glb", MetaKind::Model))
     } else if lower_path.ends_with(".gltf") {
         Some((".gltf", MetaKind::Model))
+    } else if lower_path.ends_with(".fbx") {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some((".fbx", MetaKind::Model))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     } else if lower_path.starts_with("gameplay/") && lower_path.ends_with(".rs") {
         Some((".rs", MetaKind::Behavior))
     } else if lower_path.ends_with(".ttf") {
