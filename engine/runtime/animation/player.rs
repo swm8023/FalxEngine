@@ -1,15 +1,19 @@
 use super::{
-    Event, IkTargets, Machine, Motion, Program, Sample, Skeleton, Timeline, Travel, Value, blend,
+    BoneOverride, CurveEvalTable, CurveTarget, Event, FabrikChain, IkConstraint, IkTargets,
+    Machine, Motion, Program, RootMotionBlend, Sample, Skeleton, SpringBoneRig, SpringBoneState,
+    Timeline, TransitionCurve, Travel, TwistRig, Value, blend, blend_mesh_space_additive,
     motion::{integrate, motion_delta},
 };
 use crate::{
-    fileloader::cooked::AnimationClipAsset,
+    fileloader::{cooked::AnimationClipAsset, uid::AssetUid},
     foundation::{Error, Result, ensure},
     rig::{Local, Rig},
     scene::AssetStore,
 };
 use glam::{Mat4, Quat, Vec3};
 use serde_json::json;
+use smallvec::SmallVec;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 mod gait;
@@ -20,21 +24,68 @@ mod pipeline;
 mod warp;
 pub use locomotion::MotionQuality;
 
+const MAX_SUBGRAPH_DEPTH: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+enum IkSlot {
+    Aim(usize),
+    Limb(usize),
+}
+
 pub(super) struct EventOrigin {
     machine: Machine,
+    extra_machines: Vec<Machine>,
     timeline: Timeline,
     history: locomotion::History,
+    sub_graphs: Vec<EventOrigin>,
 }
 
 impl EventOrigin {
     pub(super) fn capture(&mut self, player: &Player) {
         self.machine.clone_from(&player.machine);
+        if self.extra_machines.len() != player.extra_machines.len() {
+            self.extra_machines = player.extra_machines.clone();
+        } else {
+            for (dst, src) in self.extra_machines.iter_mut().zip(&player.extra_machines) {
+                dst.clone_from(src);
+            }
+        }
         self.timeline.clone_from(&player.timeline);
         self.history.clone_from(&player.history);
+        if self.sub_graphs.len() != player.pipeline.sub_graphs.len() {
+            self.sub_graphs = player
+                .pipeline
+                .sub_graphs
+                .iter()
+                .map(Self::from_player)
+                .collect();
+        } else {
+            for (dst, src) in self.sub_graphs.iter_mut().zip(&player.pipeline.sub_graphs) {
+                dst.capture(src);
+            }
+        }
+    }
+
+    fn from_player(player: &Player) -> Self {
+        Self {
+            machine: player.machine.clone(),
+            extra_machines: player.extra_machines.clone(),
+            timeline: player.timeline.clone(),
+            history: player.history.clone(),
+            sub_graphs: player
+                .pipeline
+                .sub_graphs
+                .iter()
+                .map(Self::from_player)
+                .collect(),
+        }
     }
 
     pub(super) fn clear_history(&mut self) {
         self.history.clear_shared();
+        for sg in &mut self.sub_graphs {
+            sg.clear_history();
+        }
     }
 }
 
@@ -47,6 +98,8 @@ pub(crate) struct Bindings {
     pipeline: pipeline::Pipeline,
     sockets: Vec<(usize, Mat4)>,
     ik: IkTargets,
+    ik_slots: Vec<IkSlot>,
+    ik_names: BTreeMap<String, IkSlot>,
     has_socket_events: bool,
     base_has_socket_events: bool,
     slot_has_socket_events: Vec<bool>,
@@ -60,6 +113,15 @@ struct BoundClip {
 
 impl Bindings {
     fn bind(program: Arc<Program>, rig: &Rig, clips: Vec<Arc<AnimationClipAsset>>) -> Result<Self> {
+        Self::bind_with_subgraphs(program, rig, clips, &BTreeMap::new())
+    }
+
+    fn bind_with_subgraphs(
+        program: Arc<Program>,
+        rig: &Rig,
+        clips: Vec<Arc<AnimationClipAsset>>,
+        sub_graphs: &BTreeMap<AssetUid, Arc<Bindings>>,
+    ) -> Result<Self> {
         let skeleton = Skeleton::new(rig)?;
         let source = &program.source;
         ensure(
@@ -124,6 +186,26 @@ impl Bindings {
             })
             .collect::<Result<_>>()?;
         let ik = super::constraints::bind_ik(&skeleton, &source.ik)?;
+        let mut ik_slots = Vec::with_capacity(source.ik.len());
+        let mut ik_names = BTreeMap::new();
+        let mut aim_idx = 0usize;
+        let mut limb_idx = 0usize;
+        for constraint in &source.ik {
+            let (name, slot) = match constraint {
+                IkConstraint::Aim { name, .. } => {
+                    let s = IkSlot::Aim(aim_idx);
+                    aim_idx += 1;
+                    (name, s)
+                }
+                IkConstraint::Limb { name, .. } => {
+                    let s = IkSlot::Limb(limb_idx);
+                    limb_idx += 1;
+                    (name, s)
+                }
+            };
+            ik_slots.push(slot);
+            ik_names.insert(name.clone(), slot);
+        }
         let clip_has_socket: Vec<bool> = source
             .clips
             .iter()
@@ -153,6 +235,7 @@ impl Bindings {
                 .states
                 .iter()
                 .chain(&source.poses)
+                .chain(source.machines.iter().flat_map(|m| m.states.iter()))
                 .any(|state| pose_has_socket(&state.pose));
         let mut slot_has_socket_events = vec![false; source.slots.len()];
         if has_socket_events {
@@ -168,8 +251,10 @@ impl Bindings {
             }
         }
         Ok(Self {
-            pipeline: pipeline::Pipeline::bind(&program, &skeleton)?,
+            pipeline: pipeline::Pipeline::bind(&program, &skeleton, sub_graphs)?,
             ik,
+            ik_slots,
+            ik_names,
             has_socket_events,
             base_has_socket_events,
             slot_has_socket_events,
@@ -213,14 +298,40 @@ impl Bindings {
     }
 
     pub(crate) fn from_store(program: Arc<Program>, store: &AssetStore) -> Result<Self> {
+        let mut stack = vec![program.source.uid];
+        Self::from_store_inner(program, store, None, &mut stack)
+    }
+
+    fn from_store_inner(
+        program: Arc<Program>,
+        store: &AssetStore,
+        fallback_rig: Option<&Rig>,
+        stack: &mut Vec<AssetUid>,
+    ) -> Result<Self> {
+        ensure(
+            stack.len() <= MAX_SUBGRAPH_DEPTH,
+            "SubGraph nesting depth exceeds limit",
+        )?;
         let uid = program.source.skeleton;
-        let (_, mesh) = store
-            .get_mesh_by_uid(uid)
-            .ok_or_else(|| Error(format!("waiting for skeleton {uid}")))?;
-        let binding = mesh
-            .binding
-            .as_ref()
-            .ok_or_else(|| Error(format!("missing rig on mesh {uid}")))?;
+        let owned_mesh = if uid.is_nil() {
+            None
+        } else {
+            let (_, mesh) = store
+                .get_mesh_by_uid(uid)
+                .ok_or_else(|| Error(format!("waiting for skeleton {uid}")))?;
+            Some(mesh)
+        };
+        let rig: &Rig = if let Some(mesh) = &owned_mesh {
+            &mesh
+                .binding
+                .as_ref()
+                .ok_or_else(|| Error(format!("missing rig on mesh {uid}")))?
+                .rig
+        } else if let Some(fallback) = fallback_rig {
+            fallback
+        } else {
+            return Err(Error(format!("waiting for skeleton {uid}")));
+        };
         let clips = program
             .source
             .clips
@@ -232,7 +343,25 @@ impl Bindings {
                     .ok_or_else(|| Error(format!("waiting for clip {} ({})", c.name, c.asset)))
             })
             .collect::<Result<_>>()?;
-        Self::bind(program, &binding.rig, clips)
+        let mut sub_graphs = BTreeMap::new();
+        for sub_uid in program.sub_graph_uids() {
+            if sub_graphs.contains_key(&sub_uid) {
+                continue;
+            }
+            if stack.contains(&sub_uid) {
+                return Err(Error(format!(
+                    "cyclic SubGraph reference detected at {sub_uid}"
+                )));
+            }
+            let (_, child_program) = store
+                .get_animation_graph_by_uid(sub_uid)
+                .ok_or_else(|| Error(format!("waiting for subgraph {sub_uid}")))?;
+            stack.push(sub_uid);
+            let child_binding = Self::from_store_inner(child_program, store, Some(rig), stack);
+            stack.pop();
+            sub_graphs.insert(sub_uid, Arc::new(child_binding?));
+        }
+        Self::bind_with_subgraphs(program, rig, clips, &sub_graphs)
     }
 }
 
@@ -240,19 +369,29 @@ impl Bindings {
 pub struct Player {
     pub(crate) bindings: Arc<Bindings>,
     machine: Machine,
+    extra_machines: Vec<Machine>,
     timeline: Timeline,
     samples: Vec<Sample>,
+    extra_machine_samples: Vec<Vec<Sample>>,
     local: Vec<Local>,
     global: Vec<Mat4>,
     scratch: Vec<Local>,
+    scratch2: Vec<Local>,
     scratch_global: Vec<Mat4>,
     pipeline: pipeline::Instance,
     history: locomotion::History,
+    curves: CurveEvalTable,
+    curve_scratch: CurveEvalTable,
+    curves_solved: bool,
+    bone_overrides: Vec<BoneOverride>,
+    input_pose_override: Option<Vec<Local>>,
+    input_curves_override: Option<CurveEvalTable>,
     tracks_sampled: usize,
     had_active_socket_slot: bool,
     reset_generation: u64,
     pub ik: IkTargets,
     foot_targets: IkTargets,
+    ik_scratch: IkTargets,
     pub events: Vec<Event>,
     pub(super) motion: Motion,
 }
@@ -273,21 +412,43 @@ impl Player {
     pub(crate) fn bound(bindings: Arc<Bindings>) -> Result<Self> {
         let p = &bindings.program;
         let rest = &bindings.skeleton.rest;
+        let extra_count = p.extra_machines.len();
+        let extra_machines = (0..extra_count)
+            .map(|i| Machine::new_for(p, i + 1))
+            .collect();
+        let extra_machine_samples = (0..extra_count).map(|_| Vec::with_capacity(4)).collect();
+        let mut history = locomotion::History::default();
+        if bindings.pipeline.clip_clock_count > 0 {
+            history
+                .clip_clocks
+                .resize(bindings.pipeline.clip_clock_count, 0.);
+        }
+        let pipeline = pipeline::Instance::new(&bindings.pipeline, rest)?;
         let mut player = Self {
             machine: Machine::new(p),
+            extra_machines,
             timeline: Timeline::new(p),
             samples: Vec::with_capacity(8 + p.source.slots.len()),
+            extra_machine_samples,
             local: rest.clone(),
             global: vec![Mat4::IDENTITY; rest.len()],
             scratch: rest.clone(),
+            scratch2: rest.clone(),
             scratch_global: vec![Mat4::IDENTITY; rest.len()],
-            pipeline: pipeline::Instance::new(&bindings.pipeline, rest),
-            history: locomotion::History::default(),
+            pipeline,
+            history,
+            curves: CurveEvalTable::new(),
+            curve_scratch: CurveEvalTable::new(),
+            curves_solved: false,
+            bone_overrides: Vec::new(),
+            input_pose_override: None,
+            input_curves_override: None,
             tracks_sampled: 0,
             had_active_socket_slot: false,
             reset_generation: 0,
             ik: bindings.ik.clone(),
             foot_targets: IkTargets::default(),
+            ik_scratch: IkTargets::default(),
             events: Vec::new(),
             motion: Motion::default(),
             bindings,
@@ -314,6 +475,73 @@ impl Player {
         self.ik.aim.clone_from(&self.bindings.ik.aim);
         self.ik.limbs.clone_from(&self.bindings.ik.limbs);
     }
+
+    /// Update the weight of a named authored IK constraint (`[0, 1]`).
+    /// Returns `true` if the named constraint exists.
+    pub fn set_ik_weight(&mut self, name: &str, weight: f32) -> bool {
+        if !weight.is_finite() {
+            return false;
+        }
+        let w = weight.clamp(0., 1.);
+        let Some(&slot) = self.bindings.ik_names.get(name) else {
+            return false;
+        };
+        match slot {
+            IkSlot::Aim(i) => {
+                if let Some(aim) = self.ik.aim.get_mut(i) {
+                    aim.weight = w;
+                    return true;
+                }
+            }
+            IkSlot::Limb(i) => {
+                if let Some(limb) = self.ik.limbs.get_mut(i) {
+                    limb.weight = w;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Register or replace a gameplay procedural bone override evaluated on each solve.
+    pub fn set_bone_override(&mut self, override_op: BoneOverride) -> Result<()> {
+        ensure(
+            override_op.bone < self.bindings.skeleton.rest.len(),
+            "invalid bone override index",
+        )?;
+        ensure(
+            (0.0..=1.0).contains(&override_op.weight)
+                && override_op.translation.is_none_or(|t| t.is_finite())
+                && override_op
+                    .rotation
+                    .is_none_or(|q| q.is_finite() && q.length_squared() > 1e-10)
+                && override_op.scale.is_none_or(|s| s.is_finite()),
+            "invalid bone override parameters",
+        )?;
+        if let Some(existing) = self
+            .bone_overrides
+            .iter_mut()
+            .find(|op| op.bone == override_op.bone)
+        {
+            *existing = override_op;
+        } else {
+            self.bone_overrides.push(override_op);
+        }
+        Ok(())
+    }
+
+    pub fn clear_bone_override(&mut self, bone: usize) {
+        self.bone_overrides.retain(|op| op.bone != bone);
+    }
+
+    pub fn clear_bone_overrides(&mut self) {
+        self.bone_overrides.clear();
+    }
+
+    pub fn bone_overrides(&self) -> &[BoneOverride] {
+        &self.bone_overrides
+    }
+
     pub fn skeleton(&self) -> &Skeleton {
         &self.bindings.skeleton
     }
@@ -329,13 +557,34 @@ impl Player {
     pub fn samples(&self) -> &[Sample] {
         &self.samples
     }
+    pub fn curves(&self) -> &CurveEvalTable {
+        &self.curves
+    }
+
+    pub fn machine(&self, name: Option<&str>) -> Option<&Machine> {
+        let idx = self.bindings.program.machine_index(name)?;
+        if idx == 0 {
+            Some(&self.machine)
+        } else {
+            self.extra_machines.get(idx - 1)
+        }
+    }
 
     pub fn set(&mut self, name: &str, value: Value) -> Result<()> {
-        self.machine.set(&self.bindings.program, name, value)
+        self.machine.set(&self.bindings.program, name, value)?;
+        for extra in &mut self.extra_machines {
+            extra.sync_values_from(&self.machine);
+        }
+        Ok(())
     }
 
     pub fn play(&mut self, name: &str) -> Result<u64> {
         self.timeline.play(&self.bindings.program, name)
+    }
+
+    pub fn play_with_rate(&mut self, name: &str, rate: f32) -> Result<u64> {
+        self.timeline
+            .play_with_rate(&self.bindings.program, name, rate)
     }
 
     pub fn cancel(&mut self, token: u64) -> bool {
@@ -344,6 +593,24 @@ impl Player {
 
     pub fn jump(&mut self, token: u64, section: &str) -> Result<()> {
         self.timeline.jump(&self.bindings.program, token, section)
+    }
+
+    pub(super) fn active_token_info(&self, token: u64) -> Option<(usize, usize, bool, f32)> {
+        self.timeline
+            .token_segment_info(&self.bindings.program, token, None)
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn token_segment_info(
+        &self,
+        token: u64,
+        segment_index: usize,
+    ) -> Result<Option<(usize, f32)>> {
+        Ok(self
+            .timeline
+            .token_segment_info(&self.bindings.program, token, Some(segment_index))?
+            .map(|(clip, _, _, rate)| (clip, rate)))
     }
 
     fn any_active_socket_slot(&self) -> bool {
@@ -369,20 +636,32 @@ impl Player {
     /// Keep clocks and a shared handle to pre-step visual state. Only a socket
     /// event needs a second pose or a copy of the inertial and contact histories.
     pub(super) fn event_origin(&self) -> Option<EventOrigin> {
-        self.may_emit_socket_event().then(|| EventOrigin {
-            machine: self.machine.clone(),
-            timeline: self.timeline.clone(),
-            history: self.history.clone(),
-        })
+        self.may_emit_socket_event()
+            .then(|| EventOrigin::from_player(self))
+    }
+
+    fn restore_origin(&mut self, origin: &EventOrigin) {
+        self.machine.clone_from(&origin.machine);
+        if self.extra_machines.len() != origin.extra_machines.len() {
+            self.extra_machines = origin.extra_machines.clone();
+        } else {
+            for (dst, src) in self.extra_machines.iter_mut().zip(&origin.extra_machines) {
+                dst.clone_from(src);
+            }
+        }
+        self.timeline.clone_from(&origin.timeline);
+        self.history.clone_from(&origin.history);
+        for (child, child_origin) in self.pipeline.sub_graphs.iter_mut().zip(&origin.sub_graphs) {
+            child.restore_origin(child_origin);
+        }
     }
 
     #[cfg(test)]
     pub(super) fn event_probe(&self, origin: &EventOrigin, time: f32) -> Result<(Self, Motion)> {
         let mut probe = Self::bound(self.bindings.clone())?;
-        probe.machine.clone_from(&origin.machine);
-        probe.timeline.clone_from(&origin.timeline);
-        probe.history.clone_from(&origin.history);
+        probe.restore_origin(origin);
         probe.ik.clone_from(&self.ik);
+        probe.bone_overrides.clone_from(&self.bone_overrides);
         let motion = probe.advance(time)?;
         Ok((probe, motion))
     }
@@ -398,15 +677,17 @@ impl Player {
             Some(existing) if Arc::ptr_eq(&existing.bindings, &self.bindings) => existing,
             slot => slot.insert(Box::new(Self::bound(self.bindings.clone())?)),
         };
-        slot.machine.clone_from(&origin.machine);
-        slot.timeline.clone_from(&origin.timeline);
-        slot.history.clone_from(&origin.history);
+        slot.restore_origin(origin);
         slot.ik.clone_from(&self.ik);
+        slot.bone_overrides.clone_from(&self.bone_overrides);
         slot.advance(time)
     }
 
     pub(super) fn clear_shared_history(&mut self) {
         self.history.clear_shared();
+        for sg in &mut self.pipeline.sub_graphs {
+            sg.clear_shared_history();
+        }
     }
 
     /// Return local motion intent. Only the controller may write a scene transform.
@@ -414,10 +695,118 @@ impl Player {
         ensure(dt.is_finite() && dt >= 0., "invalid animation step")?;
         self.events.clear();
         self.samples.clear();
+        self.curves_solved = false;
+
         let p = &self.bindings.program;
+
+        // Snapshot machine 0's pre-step SyncGroup phase so secondary machines
+        // belonging to the same SyncGroup align continuously before advancing.
+        let primary_pre_group: Option<(String, usize, f64)> = if !self.extra_machines.is_empty() {
+            let leader = self.machine.leader_clip();
+            p.source.clips[leader]
+                .sync_group
+                .as_ref()
+                .and_then(|group| {
+                    self.machine
+                        .sync_group_phase(p, group)
+                        .map(|(clip, time)| (group.clone(), clip, time))
+                })
+        } else {
+            None
+        };
+
+        // Ensure extra machines observe all pre-step parameter/trigger values before
+        // machine 0 consumes or auto-resets triggers.
+        for extra in &mut self.extra_machines {
+            extra.sync_values_from(&self.machine);
+        }
+
         let base = self.machine.step(p, dt, &mut self.samples)?;
+
+        // Step secondary state machines (machine indices 1..).
+        for (idx, (extra, out_samples)) in self
+            .extra_machines
+            .iter_mut()
+            .zip(&mut self.extra_machine_samples)
+            .enumerate()
+        {
+            out_samples.clear();
+            if let Some((group, from_clip, from_time)) = &primary_pre_group {
+                extra.sync_to_group(p, group, *from_clip, *from_time);
+            }
+            extra.step_for(p, idx + 1, dt, out_samples)?;
+            // If machine 0 transitioned into a shared SyncGroup on this tick, align now.
+            let m0_leader = self.machine.leader_clip();
+            if let Some(group) = p.source.clips[m0_leader].sync_group.as_deref()
+                && let Some((from_clip, from_time)) = self.machine.sync_group_phase(p, group)
+                && extra.sync_to_group(p, group, from_clip, from_time)
+            {
+                out_samples.clear();
+                extra.step_for(p, idx + 1, 0., out_samples)?;
+            }
+        }
+
+        // Propagate any triggers consumed by secondary machines back to primary
+        // so all machines share a unified parameter bank.
+        if dt > 0. && !self.extra_machines.is_empty() {
+            for i in 0..p.source.parameters.len() {
+                if matches!(self.machine.values()[i], Value::Trigger(true))
+                    && self
+                        .extra_machines
+                        .iter()
+                        .any(|m| matches!(m.values()[i], Value::Trigger(false)))
+                {
+                    self.machine.set_param_by_index(i, Value::Trigger(false));
+                }
+            }
+            for extra in &mut self.extra_machines {
+                extra.sync_values_from(&self.machine);
+            }
+        }
+
         self.timeline
             .step(p, dt, base, &mut self.samples, &mut self.events)?;
+
+        // Advance independent PoseOp::Clip clocks.
+        if dt > 0. && !self.bindings.pipeline.clip_clock_clips.is_empty() {
+            if self.history.clip_clocks.len() != self.bindings.pipeline.clip_clock_clips.len() {
+                self.history
+                    .clip_clocks
+                    .resize(self.bindings.pipeline.clip_clock_clips.len(), 0.);
+            }
+            for (clock, &(clip_idx, is_loop)) in self
+                .history
+                .clip_clocks
+                .iter_mut()
+                .zip(&self.bindings.pipeline.clip_clock_clips)
+            {
+                let def = &p.source.clips[clip_idx];
+                let len = f64::from(def.end - def.start);
+                *clock += f64::from(dt) * f64::from(def.speed);
+                if !is_loop {
+                    *clock = clock.clamp(0., len);
+                }
+            }
+        }
+
+        // Propagate mapped parent parameters and advance all bound SubGraph children.
+        for (sg_binding, child) in self
+            .bindings
+            .pipeline
+            .sub_graphs
+            .iter()
+            .zip(&mut self.pipeline.sub_graphs)
+        {
+            for &(parent_idx, child_idx) in &sg_binding.param_map {
+                let value = self.machine.values()[parent_idx];
+                child.machine.set_param_by_index(child_idx, value);
+            }
+            for extra in &mut child.extra_machines {
+                extra.sync_values_from(&child.machine);
+            }
+            child.advance(dt)?;
+        }
+
         self.motion = self.root_motion()?;
         self.history.elapsed += dt;
         if dt > 0. {
@@ -425,6 +814,33 @@ impl Player {
             self.track_inertial_changes(dt);
         }
         Ok(self.motion)
+    }
+
+    pub(super) fn sample_bone_motion(
+        &mut self,
+        clip_index: usize,
+        local_time: f32,
+        spatial: bool,
+    ) -> Result<Motion> {
+        let def = &self.bindings.program.source.clips[clip_index];
+        let track = &self.bindings.tracks[clip_index];
+        let (bone, _) = track
+            .root
+            .ok_or_else(|| Error("clip has no motion_bone binding".into()))?;
+        self.bindings.skeleton.sample(
+            &track.data,
+            &track.targets,
+            def.start + local_time,
+            &mut self.scratch,
+        )?;
+        self.bindings
+            .skeleton
+            .fk(&self.scratch, &mut self.scratch_global)?;
+        Ok(if spatial {
+            Motion::spatial(self.scratch_global[bone])
+        } else {
+            Motion::planar(self.scratch_global[bone])
+        })
     }
 
     fn extract_motion(&mut self, travel: Travel) -> Result<Motion> {
@@ -532,8 +948,15 @@ impl Player {
 
     /// Use after a teleport, respawn, or explicit timeline discontinuity.
     pub fn reset_pose_history(&mut self) {
+        let clip_clocks = self.bindings.pipeline.clip_clock_count;
         self.history = locomotion::History::default();
+        if clip_clocks > 0 {
+            self.history.clip_clocks.resize(clip_clocks, 0.);
+        }
         self.reset_generation = self.reset_generation.wrapping_add(1);
+        for sg in &mut self.pipeline.sub_graphs {
+            sg.reset_pose_history();
+        }
     }
 
     pub(super) fn reset_generation(&self) -> u64 {
@@ -543,17 +966,40 @@ impl Player {
     fn solve_linear(&mut self) -> Result<()> {
         self.pipeline.solved = false;
         self.tracks_sampled = 0;
-        self.local.copy_from_slice(&self.bindings.skeleton.rest);
-        self.blend_samples(|_| true)?;
-        self.solve_ik()
+        self.curves.clear();
+        if let Some(override_pose) = &self.input_pose_override {
+            self.local.copy_from_slice(override_pose);
+        } else {
+            self.local.copy_from_slice(&self.bindings.skeleton.rest);
+        }
+        if let Some(override_curves) = &self.input_curves_override {
+            self.curves.copy_from(override_curves);
+        }
+        self.blend_base_samples_0()?;
+        let _ = self.smooth_machine_inertial(0);
+        for slot in 0..self.bindings.program.source.slots.len() {
+            let _ = self.blend_slot_layers(slot)?;
+        }
+        self.apply_curve_ik_weights();
+        self.solve_ik()?;
+        if !self.bone_overrides.is_empty() {
+            self.bindings.skeleton.apply_bone_overrides(
+                &mut self.local,
+                &mut self.global,
+                &self.bone_overrides,
+            )?;
+        }
+        self.history.elapsed = 0.;
+        self.curves_solved = true;
+        Ok(())
     }
 
-    fn blend_samples(&mut self, include: impl Fn(Option<usize>) -> bool) -> Result<f32> {
+    fn blend_base_samples_0(&mut self) -> Result<f32> {
         let b = &self.bindings;
         let skel = &b.skeleton;
         let mut total = 0.;
         for sample in &self.samples {
-            if sample.weight <= 0. || !include(sample.slot) {
+            if sample.weight <= 0. || sample.slot.is_some() {
                 continue;
             }
             b.sample(
@@ -564,30 +1010,250 @@ impl Player {
             )?;
             self.tracks_sampled += b.tracks[sample.clip].targets.len();
             total += sample.weight;
-            let (alpha, mask, additive) = match sample.slot {
-                Some(slot) => (
-                    sample.weight,
-                    b.masks[slot].as_deref(),
-                    b.program.source.slots[slot].additive,
-                ),
-                None => (sample.weight / total, None, false),
-            };
+            let alpha = sample.weight / total;
             blend(
                 &mut self.local,
                 &self.scratch,
                 &skel.rest,
                 alpha,
-                mask,
-                additive,
+                None,
+                false,
+            );
+            self.curves.blend_clip(
+                &b.program.source.clips[sample.clip],
+                sample.time,
+                alpha,
+                false,
             );
         }
         Ok(total)
+    }
+
+    fn blend_extra_machine_samples(&mut self, extra_idx: usize) -> Result<f32> {
+        let b = &self.bindings;
+        let skel = &b.skeleton;
+        let mut total = 0.;
+        for sample in &self.extra_machine_samples[extra_idx] {
+            if sample.weight <= 0. {
+                continue;
+            }
+            b.sample(
+                sample.clip,
+                sample.time,
+                &mut self.scratch,
+                &mut self.scratch_global,
+            )?;
+            self.tracks_sampled += b.tracks[sample.clip].targets.len();
+            total += sample.weight;
+            let alpha = sample.weight / total;
+            blend(
+                &mut self.local,
+                &self.scratch,
+                &skel.rest,
+                alpha,
+                None,
+                false,
+            );
+            self.curves.blend_clip(
+                &b.program.source.clips[sample.clip],
+                sample.time,
+                alpha,
+                false,
+            );
+        }
+        Ok(total)
+    }
+
+    /// Blend all active layers on `slot` with exact masked intra-segment crossfade
+    /// (`lerp(prev, curr, progress)` unmasked, then masked blend over base).
+    fn blend_slot_layers(&mut self, slot: usize) -> Result<f32> {
+        let b = &self.bindings;
+        let skel = &b.skeleton;
+        let mask = b.masks[slot].as_deref();
+        let layers: SmallVec<[super::timeline::SlotLayer; 4]> =
+            self.timeline.slot_layers(slot).collect();
+        let mut total = 0.;
+        for layer in layers {
+            let w = layer.current.weight;
+            if !w.is_finite() || w <= 0. {
+                continue;
+            }
+            total += w;
+            if let Some((prev, progress)) = layer.previous {
+                if !layer.additive {
+                    b.sample(
+                        prev.clip,
+                        prev.time,
+                        &mut self.scratch,
+                        &mut self.scratch_global,
+                    )?;
+                    self.tracks_sampled += b.tracks[prev.clip].targets.len();
+                    b.sample(
+                        layer.current.clip,
+                        layer.current.time,
+                        &mut self.scratch2,
+                        &mut self.scratch_global,
+                    )?;
+                    self.tracks_sampled += b.tracks[layer.current.clip].targets.len();
+                    blend(
+                        &mut self.scratch,
+                        &self.scratch2,
+                        &skel.rest,
+                        progress.clamp(0., 1.),
+                        None,
+                        false,
+                    );
+                    blend(&mut self.local, &self.scratch, &skel.rest, w, mask, false);
+                    self.curve_scratch
+                        .sample_clip(&b.program.source.clips[prev.clip], prev.time);
+                    self.curve_scratch.blend_clip(
+                        &b.program.source.clips[layer.current.clip],
+                        layer.current.time,
+                        progress.clamp(0., 1.),
+                        false,
+                    );
+                    self.curves
+                        .blend_from_masked(&self.curve_scratch, w, mask, false);
+                } else {
+                    let prev_w = w * (1.0_f32 - progress).clamp(0., 1.);
+                    let curr_w = w * progress.clamp(0., 1.);
+                    if prev_w > 0. {
+                        b.sample(
+                            prev.clip,
+                            prev.time,
+                            &mut self.scratch,
+                            &mut self.scratch_global,
+                        )?;
+                        self.tracks_sampled += b.tracks[prev.clip].targets.len();
+                        blend(
+                            &mut self.local,
+                            &self.scratch,
+                            &skel.rest,
+                            prev_w,
+                            mask,
+                            true,
+                        );
+                        self.curve_scratch
+                            .sample_clip(&b.program.source.clips[prev.clip], prev.time);
+                        self.curves
+                            .blend_from_masked(&self.curve_scratch, prev_w, mask, true);
+                    }
+                    if curr_w > 0. {
+                        b.sample(
+                            layer.current.clip,
+                            layer.current.time,
+                            &mut self.scratch,
+                            &mut self.scratch_global,
+                        )?;
+                        self.tracks_sampled += b.tracks[layer.current.clip].targets.len();
+                        blend(
+                            &mut self.local,
+                            &self.scratch,
+                            &skel.rest,
+                            curr_w,
+                            mask,
+                            true,
+                        );
+                        self.curve_scratch.sample_clip(
+                            &b.program.source.clips[layer.current.clip],
+                            layer.current.time,
+                        );
+                        self.curves
+                            .blend_from_masked(&self.curve_scratch, curr_w, mask, true);
+                    }
+                }
+            } else {
+                b.sample(
+                    layer.current.clip,
+                    layer.current.time,
+                    &mut self.scratch,
+                    &mut self.scratch_global,
+                )?;
+                self.tracks_sampled += b.tracks[layer.current.clip].targets.len();
+                blend(
+                    &mut self.local,
+                    &self.scratch,
+                    &skel.rest,
+                    w,
+                    mask,
+                    layer.additive,
+                );
+                self.curve_scratch.sample_clip(
+                    &b.program.source.clips[layer.current.clip],
+                    layer.current.time,
+                );
+                self.curves
+                    .blend_from_masked(&self.curve_scratch, w, mask, layer.additive);
+            }
+        }
+        Ok(total)
+    }
+
+    fn apply_curve_ik_weights(&mut self) {
+        let bindings = &self.bindings.program.source.curve_bindings;
+        if bindings.is_empty() {
+            return;
+        }
+        for binding in bindings {
+            let CurveTarget::IkWeight { name } = &binding.target else {
+                continue;
+            };
+            let Some(raw) = self.curves.get(&binding.curve) else {
+                continue;
+            };
+            let value = raw * binding.scale + binding.bias;
+            if value.is_finite() {
+                let w = value.clamp(0., 1.);
+                if let Some(&slot) = self.bindings.ik_names.get(name) {
+                    match slot {
+                        IkSlot::Aim(i) => {
+                            if let Some(aim) = self.ik.aim.get_mut(i) {
+                                aim.weight = w;
+                            }
+                        }
+                        IkSlot::Limb(i) => {
+                            if let Some(limb) = self.ik.limbs.get_mut(i) {
+                                limb.weight = w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn solve_ik(&mut self) -> Result<()> {
         let skeleton = &self.bindings.skeleton;
         skeleton.fk(&self.local, &mut self.global)?;
         skeleton.solve_ik(&mut self.local, &mut self.global, &self.ik)
+    }
+
+    fn solve_ik_subset(&mut self, constraints: &[usize]) -> Result<()> {
+        let mut targets = std::mem::take(&mut self.ik_scratch);
+        targets.aim.clear();
+        targets.limbs.clear();
+        for &src_idx in constraints {
+            if let Some(&slot) = self.bindings.ik_slots.get(src_idx) {
+                match slot {
+                    IkSlot::Aim(i) => {
+                        if let Some(&aim) = self.ik.aim.get(i) {
+                            targets.aim.push(aim);
+                        }
+                    }
+                    IkSlot::Limb(i) => {
+                        if let Some(&limb) = self.ik.limbs.get(i) {
+                            targets.limbs.push(limb);
+                        }
+                    }
+                }
+            }
+        }
+        let skeleton = &self.bindings.skeleton;
+        let result = skeleton
+            .fk(&self.local, &mut self.global)
+            .and_then(|()| skeleton.solve_ik(&mut self.local, &mut self.global, &targets));
+        self.ik_scratch = targets;
+        result
     }
 
     pub(super) fn solve_foot(&mut self, limb: super::Limb) -> Result<()> {
@@ -632,8 +1298,12 @@ impl Player {
             .collect())
     }
 
-    /// Blended float curves, with slot weights applied over the base.
+    /// Blended float curves evaluated through the PoseGraph DAG (when solved)
+    /// or directly from active samples before the visual solve runs.
     pub fn curve(&self, name: &str) -> Option<f32> {
+        if self.curves_solved {
+            return self.curves.get(name);
+        }
         let mut value = 0.;
         let mut found = false;
         let source = &self.program().source;
@@ -699,10 +1369,19 @@ impl Player {
             .sockets
             .iter()
             .filter_map(|s| self.socket(&s.name).map(|m| (&s.name, m.to_cols_array())))
-            .collect::<std::collections::BTreeMap<_, _>>();
+            .collect::<BTreeMap<_, _>>();
+        let extra_machines: BTreeMap<_, _> = p
+            .source
+            .machines
+            .iter()
+            .enumerate()
+            .map(|(i, def)| (&def.name, self.extra_machines[i].snapshot_for(p, i + 1)))
+            .collect();
         json!({
-            "uid":p.source.uid, "graph":self.machine.snapshot(p), "actions":self.timeline.snapshot(p),
+            "uid":p.source.uid, "graph":self.machine.snapshot(p), "machines":extra_machines,
+            "actions":self.timeline.snapshot(p),
             "samples":self.samples, "events":self.events, "motion":self.motion, "sockets":sockets,
+            "curves":self.curves.snapshot(),
             "joints":joints, "pose_graph": self.pipeline_snapshot(), "quality": self.quality(),
             "ik": { "aim": self.ik.aim.len(), "limbs": self.ik.limbs.len(), "aim_errors": aim_errors },
         })

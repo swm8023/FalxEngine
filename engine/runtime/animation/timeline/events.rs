@@ -4,7 +4,7 @@ use super::{Clip, Edge, Event, Program, Travel, compile::Kind, duration, split};
 use crate::foundation::{Error, Result, ensure};
 
 impl Travel {
-    pub(super) fn validate(self, program: &Program) -> Result<()> {
+    pub(super) fn validate(self, program: &Program, looping: bool) -> Result<()> {
         let clip = program
             .source
             .clips
@@ -15,7 +15,7 @@ impl Travel {
             self.from.is_finite() && self.to.is_finite(),
             "non-finite animation travel",
         )?;
-        if !clip.looping {
+        if !looping {
             let range = 0.0..=length;
             return ensure(
                 range.contains(&self.from) && range.contains(&self.to),
@@ -57,6 +57,7 @@ pub(super) struct Signals {
     pub open: Vec<Event>,
     pub pending: Vec<Event>,
     pub markers: Vec<MarkerHit>,
+    step_start: usize,
 }
 
 pub(super) fn contains(time: f64, start: f32, end: f32, reverse: bool) -> bool {
@@ -69,6 +70,17 @@ pub(super) fn contains(time: f64, start: f32, end: f32, reverse: bool) -> bool {
 }
 
 impl Signals {
+    pub fn begin_step(&mut self, event_start: usize) {
+        self.step_start = event_start;
+        self.markers.clear();
+    }
+
+    fn is_open(&self, token: u64, clip: usize, notify: usize, cycle: i64) -> bool {
+        self.open
+            .iter()
+            .any(|e| e.token == token && e.clip == clip && e.notify == notify && e.cycle == cycle)
+    }
+
     fn retire(&mut self, matches: impl Fn(&Event) -> bool) {
         self.open.retain(|e| {
             if !matches(e) {
@@ -77,6 +89,8 @@ impl Signals {
             self.pending.push(Event {
                 offset: 0.,
                 edge: Edge::End,
+                progress: 0.,
+                dt: 0.,
                 ..e.clone()
             });
             false
@@ -116,6 +130,24 @@ impl Signals {
                     self.open.remove(i);
                 }
                 _ => return, // A seek can land inside the very same window.
+            }
+        }
+        out.push(event);
+    }
+
+    fn emit_tick(&self, mut event: Event, out: &mut Vec<Event>) {
+        // Coalesce sub-sweeps within one step when an unrelated slot cut split advance_slots.
+        let start = self.step_start.min(out.len());
+        if let Some(pos) = out[start..].iter().rposition(|e| {
+            e.token == event.token
+                && e.clip == event.clip
+                && e.notify == event.notify
+                && e.cycle == event.cycle
+        }) {
+            let idx = start + pos;
+            if out[idx].edge == Edge::Tick {
+                event.dt += out[idx].dt;
+                out.remove(idx);
             }
         }
         out.push(event);
@@ -161,6 +193,8 @@ impl Signals {
                             cycle: first,
                             offset: sweep.offset as f32,
                             edge: Edge::Begin,
+                            progress: 0.,
+                            dt: 0.,
                         },
                         out,
                     );
@@ -219,6 +253,32 @@ impl Signals {
                     Kind::Begin(i) => (i, if reverse { Edge::End } else { Edge::Begin }),
                     Kind::End(i) => (i, if reverse { Edge::Begin } else { Edge::End }),
                 };
+                if edge == Edge::End
+                    && span > 0.
+                    && sweep.seconds > 0.
+                    && self.is_open(token, clip, notify, cycle)
+                    && let Some(end) = def.events[notify].end
+                {
+                    let n = &def.events[notify];
+                    let overlap_start = low.max(f64::from(n.time));
+                    let overlap_end = high.min(f64::from(end));
+                    if overlap_end > overlap_start {
+                        let tick_dt = ((overlap_end - overlap_start) / span * sweep.seconds) as f32;
+                        self.emit_tick(
+                            Event {
+                                clip,
+                                notify,
+                                token,
+                                cycle,
+                                offset,
+                                edge: Edge::Tick,
+                                progress: 1.,
+                                dt: tick_dt,
+                            },
+                            out,
+                        );
+                    }
+                }
                 self.emit(
                     Event {
                         clip,
@@ -227,9 +287,50 @@ impl Signals {
                         cycle,
                         offset,
                         edge,
+                        progress: 0.,
+                        dt: 0.,
                     },
                     out,
                 );
+            }
+            if cycle == last && span > 0. && sweep.seconds > 0. {
+                for (notify, n) in def.events.iter().enumerate() {
+                    let Some(end) = n.end else {
+                        continue;
+                    };
+                    if !self.is_open(token, clip, notify, cycle) {
+                        continue;
+                    }
+                    let overlap_start = low.max(f64::from(n.time));
+                    let overlap_end = high.min(f64::from(end));
+                    if overlap_end <= overlap_start {
+                        continue;
+                    }
+                    let window_len = f64::from(end) - f64::from(n.time);
+                    let active_end = if reverse { overlap_start } else { overlap_end };
+                    let progress = if reverse {
+                        (f64::from(end) - active_end) / window_len
+                    } else {
+                        (active_end - f64::from(n.time)) / window_len
+                    };
+                    let tick_dt = ((overlap_end - overlap_start) / span * sweep.seconds) as f32;
+                    let distance = ((cycle - first) as f64 * length + active_end - origin).abs();
+                    let elapsed = (distance / span).min(1.) * sweep.seconds;
+                    let offset = (sweep.offset + elapsed) as f32;
+                    self.emit_tick(
+                        Event {
+                            clip,
+                            notify,
+                            token,
+                            cycle,
+                            offset,
+                            edge: Edge::Tick,
+                            progress: progress.clamp(0., 1.) as f32,
+                            dt: tick_dt,
+                        },
+                        out,
+                    );
+                }
             }
             if cycle == last {
                 break;

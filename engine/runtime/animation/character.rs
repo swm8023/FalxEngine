@@ -1,6 +1,6 @@
 //! Scene ownership, fixed-step simulation and mesh attachment systems.
 use super::{
-    CharacterPhysics, Event, FootPlacement, Motion, Player,
+    CharacterPhysics, CurveOutputs, Event, FootPlacement, Motion, Player, Program, Value,
     player::{Bindings, EventOrigin},
 };
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Weak},
 };
 
@@ -654,6 +654,58 @@ pub(crate) struct BindingCache {
     entries: HashMap<Revision, Weak<Bindings>>,
 }
 
+fn collect_graph_deps(
+    program: &Program,
+    store: &AssetStore,
+    visited: &mut BTreeSet<AssetUid>,
+    out: &mut Vec<(AssetUid, ResourceKind, u64)>,
+) -> Option<()> {
+    for (uid, kind) in program.assets() {
+        let ver = store.resident_version(kind, uid)?;
+        if !out.iter().any(|&(u, k, _)| u == uid && k == kind) {
+            out.push((uid, kind, ver));
+        }
+        if kind == ResourceKind::AnimationGraph && visited.insert(uid) {
+            let (_, child) = store.get_animation_graph_by_uid(uid)?;
+            collect_graph_deps(&child, store, visited, out)?;
+        }
+    }
+    Some(())
+}
+
+fn apply_solved_curve_outputs(
+    entity: Entity,
+    actor: &mut RuntimeAnimator,
+    existing: Option<&mut CurveOutputs>,
+    commands: &mut Commands,
+) {
+    let bindings = &actor.player.program().source.curve_bindings;
+    if bindings.is_empty() {
+        return;
+    }
+    let mut owned = if existing.is_none() {
+        Some(CurveOutputs::default())
+    } else {
+        None
+    };
+    let out = match existing {
+        Some(comp) => comp,
+        None => owned.as_mut().unwrap(),
+    };
+    out.evaluate_into(actor.player.curves(), bindings);
+    let params = out.parameters.clone();
+    let ik_weights = out.ik_weights.clone();
+    for (name, value) in params {
+        let _ = actor.player.set(&name, Value::Float(value));
+    }
+    for (name, weight) in ik_weights {
+        actor.player.set_ik_weight(&name, weight);
+    }
+    if let Some(comp) = owned {
+        commands.entity(entity).insert(comp);
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn bind_characters(
     actors: Query<
@@ -680,7 +732,7 @@ pub(crate) fn bind_characters(
             if current.is_some() || error.is_some() {
                 commands
                     .entity(entity)
-                    .remove::<(RuntimeAnimator, AnimationDiagnostic)>();
+                    .remove::<(RuntimeAnimator, AnimationDiagnostic, CurveOutputs)>();
             }
             continue;
         };
@@ -693,11 +745,11 @@ pub(crate) fn bind_characters(
             }
             continue;
         }
-        let deps = program
-            .assets()
-            .map(|(uid, kind)| store.resident_version(kind, uid).map(|v| (uid, kind, v)))
-            .collect::<Option<Vec<_>>>();
-        let Some(deps) = deps else { continue };
+        let mut deps = Vec::new();
+        let mut visited = BTreeSet::from([config.graph]);
+        if collect_graph_deps(&program, &store, &mut visited, &mut deps).is_none() {
+            continue;
+        }
         let key = (config.graph, version, deps);
         let make = || -> Result<RuntimeAnimator> {
             if program.source.uid != config.graph {
@@ -735,11 +787,24 @@ pub(crate) fn bind_characters(
             })
         };
         match make() {
-            Ok(bound) => {
-                commands
-                    .entity(entity)
-                    .remove::<AnimationDiagnostic>()
-                    .insert(bound);
+            Ok(mut bound) => {
+                let mut ec = commands.entity(entity);
+                ec.remove::<AnimationDiagnostic>();
+                if !bound.player.program().source.curve_bindings.is_empty() {
+                    let outputs = CurveOutputs::evaluate(
+                        bound.player.curves(),
+                        &bound.player.program().source.curve_bindings,
+                    );
+                    for (name, value) in &outputs.parameters {
+                        let _ = bound.player.set(name, Value::Float(*value));
+                    }
+                    for (name, weight) in &outputs.ik_weights {
+                        bound.player.set_ik_weight(name, *weight);
+                    }
+                    ec.insert((bound, outputs));
+                } else {
+                    ec.remove::<CurveOutputs>().insert(bound);
+                }
             }
             Err(e) if error.is_none_or(|d| d.0 != e.0) => {
                 commands.entity(entity).insert(AnimationDiagnostic(e.0));
@@ -757,6 +822,7 @@ pub(crate) fn step_characters(
     physics: Res<CharacterPhysics>,
     mut budget: ResMut<AnimationBudget>,
     mut inspection: Option<ResMut<PlayInspection>>,
+    mut commands: Commands,
     mut actors: Query<(
         Entity,
         &CharacterAnimator,
@@ -764,6 +830,7 @@ pub(crate) fn step_characters(
         Option<&mut Pose>,
         Option<&Visibility>,
         Option<&FootPlacement>,
+        Option<&mut CurveOutputs>,
     )>,
 ) {
     clock.playing = frame.playing;
@@ -796,7 +863,7 @@ pub(crate) fn step_characters(
     let mut remaining = budget.max_visual_solves;
     // A game-owned clock may produce a pose even on a frame with zero fixed
     // steps. Its notifies refer to the submitted pose, including dynamic IK.
-    for (entity, _, mut actor, root, ..) in &mut actors {
+    for (entity, _, mut actor, root, _, _, mut curve_outputs) in &mut actors {
         let actor = &mut *actor;
         actor.events.clear();
         if !actor.is_driven() {
@@ -812,6 +879,7 @@ pub(crate) fn step_characters(
         actor
             .render
             .invalidate(&actor.player, root.as_deref().copied());
+        apply_solved_curve_outputs(entity, actor, curve_outputs.as_deref_mut(), &mut commands);
         budget.solved += 1;
         budget.bones += actor.player.globals().len();
         budget.tracks += actor.player.sampled_tracks();
@@ -836,7 +904,7 @@ pub(crate) fn step_characters(
         }
     }
     for tick in (clock.tick - steps + 1)..=clock.tick {
-        for (index, (entity, cfg, mut actor, mut root, visible, feet)) in actors
+        for (index, (entity, cfg, mut actor, mut root, visible, feet, mut curve_outputs)) in actors
             .iter_mut()
             .filter(|(_, _, actor, ..)| !actor.is_driven())
             .enumerate()
@@ -926,6 +994,12 @@ pub(crate) fn step_characters(
                     actor.error = Some(e.0);
                     continue;
                 }
+                apply_solved_curve_outputs(
+                    entity,
+                    actor,
+                    curve_outputs.as_deref_mut(),
+                    &mut commands,
+                );
                 if !critical {
                     remaining = remaining.saturating_sub(1);
                 }

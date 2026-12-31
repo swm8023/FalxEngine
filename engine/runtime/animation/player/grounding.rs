@@ -12,6 +12,8 @@ mod tests;
 
 /// Default lock-in / release smoothing window for `Surface::World` contacts.
 pub(crate) const LOCK_BLEND_SECONDS: f32 = 0.045;
+/// Maximum number of independently grounded legs (biped through arachnid).
+pub(crate) const MAX_LEGS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Leg {
@@ -71,8 +73,8 @@ impl GroundRig {
             return Err(Error("expected a ground node".into()));
         };
         ensure(
-            !input.trim().is_empty() && (1..=2).contains(&legs.len()),
-            "ground requires an input and one or two legs",
+            !input.trim().is_empty() && (1..=MAX_LEGS).contains(&legs.len()),
+            "ground requires an input and between 1 and 8 legs",
         )?;
         ensure(
             max_distance.is_finite()
@@ -93,6 +95,8 @@ impl GroundRig {
                 target: Vec3::ZERO,
                 normal: None,
                 weight: 1.,
+                soft_limit: 0.,
+                max_stretch: 1.,
             };
             ensure(
                 limb.pole.is_finite() && leg.sole_height.is_finite() && leg.sole_height >= 0.,
@@ -145,18 +149,18 @@ struct LegBlend {
 #[derive(Default, Clone, Copy)]
 struct Frame {
     origin: Option<Vec3>,
-    feet: [Option<Support>; 2],
-    blends: [LegBlend; 2],
+    feet: [Option<Support>; MAX_LEGS],
+    blends: [LegBlend; MAX_LEGS],
 }
 
-// Preallocate both slots even when cloning an instance with no current contacts.
+// Preallocate all slots even when cloning an instance with no current contacts.
 struct FootTargets(IkTargets);
 
 impl Default for FootTargets {
     fn default() -> Self {
         Self(IkTargets {
             aim: Vec::new(),
-            limbs: Vec::with_capacity(2),
+            limbs: Vec::with_capacity(MAX_LEGS),
         })
     }
 }
@@ -253,7 +257,7 @@ impl Terrain<'_> {
     }
 }
 
-/// Intersect the vertical hip travel allowed by both two-bone reach spheres.
+/// Intersect the vertical hip travel allowed by all two-bone reach spheres.
 /// Prefer the weighted average foot correction, subject to the more extended leg.
 struct PelvisRange {
     low: f32,

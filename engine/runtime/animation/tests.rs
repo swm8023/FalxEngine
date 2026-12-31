@@ -344,6 +344,9 @@ fn multi_segment_motion_composes_turn_before_next_stride() {
         clip: "stride".into(),
         blend: 0.1,
         cancel: vec![],
+        looping: false,
+        next: None,
+        sections: vec![],
     });
     let mut player =
         Player::from_store(Arc::new(Program::compile(graph).unwrap()), &store).unwrap();

@@ -2,16 +2,16 @@ use super::compile::{Names, resolve};
 use super::*;
 use arrayvec::ArrayVec;
 
-pub(in crate::animation) type Position = [f64; 2];
+pub(crate) type Position = [f64; 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub(in crate::animation) struct Point {
-    pub(in crate::animation) clip: usize,
-    pub(in crate::animation) position: Position,
+pub(crate) struct Point {
+    pub(crate) clip: usize,
+    pub(crate) position: Position,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(in crate::animation) enum Pose {
+pub(crate) enum Pose {
     /// Direct index of the concrete pose. All alias links are folded at Cook.
     Shared(usize),
     Clip(usize),
@@ -19,6 +19,8 @@ pub(in crate::animation) enum Pose {
         parameter: usize,
         off: usize,
         on: usize,
+        #[serde(default)]
+        blend: f32,
     },
     Line {
         x: usize,
@@ -114,17 +116,27 @@ impl Pose {
         Ok(match pose {
             SourcePose::Reference { name } => Self::Shared(resolve(shared, "pose", name)?),
             SourcePose::Clip { clip: name } => Self::Clip(clip(name)?),
-            SourcePose::Select { parameter, off, on } => {
+            SourcePose::Select {
+                parameter,
+                off,
+                on,
+                blend,
+            } => {
                 let id = resolve(parameters, "parameter", parameter)?;
                 if !matches!(source.parameters[id].default, Value::Bool(_)) {
                     return Err(Error(format!(
                         "select parameter '{parameter}' must be a bool"
                     )));
                 }
+                ensure(
+                    blend.is_finite() && *blend >= 0.,
+                    "select blend duration must be finite and non-negative",
+                )?;
                 Self::Select {
                     parameter: id,
                     off: clip(off)?,
                     on: clip(on)?,
+                    blend: *blend,
                 }
             }
             SourcePose::Blend1d { x, samples } => {
@@ -176,13 +188,13 @@ impl Pose {
         match self {
             Self::Shared(_) => unreachable!("Program::pose resolves shared poses"),
             Self::Clip(clip) => Weights::single(*clip),
-            Self::Select { parameter, off, on } => {
-                Weights::single(if values[*parameter] == Value::Bool(true) {
-                    *on
-                } else {
-                    *off
-                })
-            }
+            Self::Select {
+                parameter, off, on, ..
+            } => Weights::single(if values[*parameter] == Value::Bool(true) {
+                *on
+            } else {
+                *off
+            }),
             Self::Line { x, points } => {
                 let x = axis(*x);
                 let next = points.partition_point(|p| p.position[0] <= x);
@@ -203,6 +215,20 @@ impl Pose {
                 hull,
             } => plane_weights([axis(*x), axis(*y)], points, triangles, hull),
         }
+    }
+
+    /// Evaluate normalized `(clip_index, weight)` samples for AimOffset or pose queries.
+    #[allow(dead_code)]
+    pub(crate) fn sample_weights(&self, values: &[Value]) -> ArrayVec<(usize, f32), 3> {
+        let weights = self.weights(values);
+        let mut out = ArrayVec::new();
+        for (clip, weight) in weights.0 {
+            let weight = weight as f32;
+            if weight > 0. {
+                out.push((clip, weight));
+            }
+        }
+        out
     }
 }
 

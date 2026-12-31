@@ -159,6 +159,8 @@ impl Player {
                 pole: foot.pole,
                 normal: parent_normal_to_model(model, hit.normal),
                 weight: foot.weight,
+                soft_limit: 0.,
+                max_stretch: 1.,
             };
             self.solve_foot(limb)?;
         }

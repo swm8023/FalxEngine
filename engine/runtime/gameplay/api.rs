@@ -12,8 +12,8 @@ use crate::{
     render::material::DynamicMaterial,
     residency::AssetGroupProgress,
     scene::{
-        AssetHandle, GlobalRenderParams, MeshRenderer, Name, PRIORITY_HIGH, RenderCustomData, StreamRequest,
-        StreamingSource, WorldStreamingState,
+        AssetHandle, GlobalRenderParams, MeshRenderer, Name, PRIORITY_HIGH, RenderCustomData,
+        StreamRequest, StreamingSource, WorldStreamingState,
     },
     ui::{UiIdIndex, UiProgressBar, UiText, UiVisible},
     window::{PresentMode, WindowCommand, WindowMode, WindowState},
@@ -41,6 +41,55 @@ impl GameplayContext<'_> {
             .get::<crate::animation::RuntimeAnimator>(entity)?;
         let transform = self.world.ecs.get::<crate::scene::WorldTransform>(entity)?;
         Some(transform.model * actor.player.socket(name)?)
+    }
+
+    pub fn animation_curve(&self, entity: Entity, name: &str) -> Option<f32> {
+        self.world
+            .ecs
+            .get::<crate::animation::RuntimeAnimator>(entity)?
+            .player
+            .curve(name)
+    }
+
+    pub fn play_animation_with_rate(
+        &mut self,
+        entity: Entity,
+        name: &str,
+        rate: f32,
+    ) -> Result<u64> {
+        let mut actor = self.animator(entity).ok_or_else(|| {
+            crate::foundation::Error("entity has no bound RuntimeAnimator".into())
+        })?;
+        actor.player.play_with_rate(name, rate)
+    }
+
+    pub fn update_warp_target(
+        &mut self,
+        entity: Entity,
+        token: u64,
+        target: crate::animation::Motion,
+    ) -> Result<()> {
+        let mut actor = self.animator(entity).ok_or_else(|| {
+            crate::foundation::Error("entity has no bound RuntimeAnimator".into())
+        })?;
+        actor.player.update_warp_target(token, target)
+    }
+
+    pub fn set_bone_override(
+        &mut self,
+        entity: Entity,
+        override_op: crate::animation::BoneOverride,
+    ) -> Result<()> {
+        let mut actor = self.animator(entity).ok_or_else(|| {
+            crate::foundation::Error("entity has no bound RuntimeAnimator".into())
+        })?;
+        actor.player.set_bone_override(override_op)
+    }
+
+    pub fn clear_bone_overrides(&mut self, entity: Entity) {
+        if let Some(mut actor) = self.animator(entity) {
+            actor.player.clear_bone_overrides();
+        }
     }
 
     pub fn bound_entity(&self, property: &str) -> Option<Entity> {
@@ -139,9 +188,10 @@ impl GameplayContext<'_> {
         ));
     }
     pub fn set_present_mode(&mut self, mode: PresentMode) {
-        self.deferred.push(DeferredGameplayCmd::Window(
-            WindowCommand::SetPresentMode { mode },
-        ));
+        self.deferred
+            .push(DeferredGameplayCmd::Window(WindowCommand::SetPresentMode {
+                mode,
+            }));
     }
     pub fn set_frame_rate_limit(&mut self, max_fps: u32, unfocused_fps: u32) {
         self.deferred.push(DeferredGameplayCmd::Window(

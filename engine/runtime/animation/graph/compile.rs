@@ -4,6 +4,25 @@ use std::mem::discriminant;
 
 pub(super) type Names = BTreeMap<String, usize>;
 
+const MAX_EXPR_DEPTH: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueKind {
+    Float,
+    Int,
+    Bool,
+    Trigger,
+}
+
+fn value_kind(value: Value) -> ValueKind {
+    match value {
+        Value::Float(_) => ValueKind::Float,
+        Value::Int(_) => ValueKind::Int,
+        Value::Bool(_) => ValueKind::Bool,
+        Value::Trigger(_) => ValueKind::Trigger,
+    }
+}
+
 pub(super) fn names<'a>(kind: &str, items: impl Iterator<Item = &'a String>) -> Result<Names> {
     let mut ids = Names::new();
     for (index, name) in items.enumerate() {
@@ -86,6 +105,13 @@ fn validate_tracks(clip: &Clip) -> Result<()> {
     {
         return Err(err("invalid motion bone path"));
     }
+    if clip
+        .sync_group
+        .as_deref()
+        .is_some_and(|group| group.trim().is_empty())
+    {
+        return Err(err("empty sync_group name"));
+    }
     let range = 0.0..=clip.end - clip.start;
     if clip.motion.iter().any(|key| {
         !range.contains(&key.time)
@@ -116,6 +142,20 @@ fn validate_tracks(clip: &Clip) -> Result<()> {
     Ok(())
 }
 
+fn validate_sync_groups(source: &GraphSource, origins: &[usize]) -> Result<()> {
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, clip) in source.clips.iter().enumerate() {
+        if let Some(group) = clip.sync_group.as_deref() {
+            groups.entry(group).or_default().push(index);
+        }
+    }
+    for (group, members) in groups {
+        sync::check_group(&source.clips, origins, members.into_iter())
+            .map_err(|e| Error(format!("sync group '{group}': {e}")))?;
+    }
+    Ok(())
+}
+
 fn predicate(c: &Condition, source: &GraphSource, parameters: &Names) -> Result<Predicate> {
     let input = resolve(parameters, "parameter", &c.parameter)?;
     validate_value(&source.parameters[input], c.value)?;
@@ -130,6 +170,78 @@ fn predicate(c: &Condition, source: &GraphSource, parameters: &Names) -> Result<
         op: c.op,
         value: c.value,
     })
+}
+
+fn compile_operand(
+    operand: &Operand,
+    source: &GraphSource,
+    parameters: &Names,
+) -> Result<(CompiledOperand, ValueKind)> {
+    match operand {
+        Operand::Param { name } => {
+            let index = resolve(parameters, "parameter", name)?;
+            Ok((
+                CompiledOperand::Param(index),
+                value_kind(source.parameters[index].default),
+            ))
+        }
+        Operand::Const { value } => {
+            if matches!(value, Value::Float(v) if !v.is_finite()) {
+                return Err(Error("non-finite constant in transition expression".into()));
+            }
+            Ok((CompiledOperand::Const(*value), value_kind(*value)))
+        }
+        Operand::RemainingTime => Ok((CompiledOperand::RemainingTime, ValueKind::Float)),
+        Operand::RemainingRatio => Ok((CompiledOperand::RemainingRatio, ValueKind::Float)),
+    }
+}
+
+fn compile_expr(
+    expr: &Expr,
+    source: &GraphSource,
+    parameters: &Names,
+    depth: usize,
+) -> Result<CompiledExpr> {
+    ensure(
+        depth < MAX_EXPR_DEPTH,
+        "transition expression exceeds nesting limit",
+    )?;
+    match expr {
+        Expr::All { items } => Ok(CompiledExpr::All(
+            items
+                .iter()
+                .map(|item| compile_expr(item, source, parameters, depth + 1))
+                .collect::<Result<_>>()?,
+        )),
+        Expr::Any { items } => Ok(CompiledExpr::Any(
+            items
+                .iter()
+                .map(|item| compile_expr(item, source, parameters, depth + 1))
+                .collect::<Result<_>>()?,
+        )),
+        Expr::Not { item } => Ok(CompiledExpr::Not(Box::new(compile_expr(
+            item,
+            source,
+            parameters,
+            depth + 1,
+        )?))),
+        Expr::Compare { lhs, op, rhs } => {
+            let (lhs, lhs_kind) = compile_operand(lhs, source, parameters)?;
+            let (rhs, rhs_kind) = compile_operand(rhs, source, parameters)?;
+            ensure(
+                lhs_kind == rhs_kind,
+                "transition expression operands have incompatible types",
+            )?;
+            if matches!(lhs_kind, ValueKind::Bool | ValueKind::Trigger)
+                && !matches!(op, Op::Eq | Op::Ne)
+            {
+                return Err(Error(
+                    "bool or trigger operand only supports eq and ne".into(),
+                ));
+            }
+            Ok(CompiledExpr::Compare { lhs, op: *op, rhs })
+        }
+    }
 }
 
 // A group member has at most one parent and an alias has one referent.
@@ -167,23 +279,22 @@ struct Hierarchy {
 }
 
 impl Hierarchy {
-    fn new(source: &GraphSource) -> Result<Self> {
+    fn from_parts(states: &[State], groups: &[StateGroup]) -> Result<Self> {
         let ids = names(
             "state or group",
-            source
-                .states
+            states
                 .iter()
                 .map(|s| &s.name)
-                .chain(source.groups.iter().map(|g| &g.name)),
+                .chain(groups.iter().map(|g| &g.name)),
         )?;
         ensure(
             !ids.contains_key("*"),
             "'*' is reserved for global transitions",
         )?;
-        let state_count = source.states.len();
+        let state_count = states.len();
         let mut parents = vec![None; ids.len()];
         let mut entries: Vec<_> = (0..ids.len()).collect();
-        for (i, group) in source.groups.iter().enumerate() {
+        for (i, group) in groups.iter().enumerate() {
             let owner = state_count + i;
             for member in &group.members {
                 let id = resolve(&ids, "group member", member)?;
@@ -264,15 +375,14 @@ fn compile_poses(
     Ok((shared, poses))
 }
 
-fn check_paths(program: &Program) -> Result<()> {
-    let states = &program.states;
-    let source = &program.source;
-    let initial = program.initial;
+fn check_machine_paths(states_def: &[State], machine: &CompiledMachine) -> Result<()> {
+    let states = &machine.states;
+    let initial = machine.initial;
     let mut seen = vec![false; states.len()];
     let mut pending = vec![initial];
     seen[initial] = true;
     while let Some(i) = pending.pop() {
-        for edge in program.exits(i) {
+        for edge in machine.exits(i) {
             if !seen[edge.target] {
                 seen[edge.target] = true;
                 pending.push(edge.target);
@@ -280,26 +390,31 @@ fn check_paths(program: &Program) -> Result<()> {
         }
     }
     if let Some(i) = seen.iter().position(|&found| !found) {
-        return Err(Error(format!(
-            "unreachable state '{}'",
-            source.states[i].name
-        )));
+        return Err(Error(format!("unreachable state '{}'", states_def[i].name)));
     }
 
-    // Only unconditional, ungated cuts are guaranteed to spin. Opposing
-    // guarded exits (e.g. speed < 1 and speed >= 1) are normal state changes.
-    // Topological peeling avoids recursion on long authoring graphs.
-    let immediate =
-        |edge: &&Exit| edge.duration == 0. && edge.phase == 0. && edge.conditions.is_empty();
+    // Only unconditional, ungated cuts (including immediate inertialize cuts)
+    // are guaranteed to spin. Opposing guarded exits (e.g. speed < 1 and
+    // speed >= 1) are normal state changes. Topological peeling avoids
+    // recursion on long authoring graphs.
+    let immediate = |edge: &&Exit| {
+        (edge.duration == 0. || edge.curve == TransitionCurve::Inertialize)
+            && edge.phase == 0.
+            && edge.conditions.is_empty()
+            && edge
+                .expr
+                .as_ref()
+                .is_none_or(CompiledExpr::is_vacuously_true)
+    };
     let mut incoming = vec![0usize; states.len()];
     for i in 0..states.len() {
-        for edge in program.exits(i).filter(immediate) {
+        for edge in machine.exits(i).filter(immediate) {
             incoming[edge.target] += 1;
         }
     }
     pending.extend((0..states.len()).filter(|&i| incoming[i] == 0));
     while let Some(i) = pending.pop() {
-        for edge in program.exits(i).filter(immediate) {
+        for edge in machine.exits(i).filter(immediate) {
             incoming[edge.target] -= 1;
             if incoming[edge.target] == 0 {
                 pending.push(edge.target);
@@ -309,10 +424,98 @@ fn check_paths(program: &Program) -> Result<()> {
     if let Some(i) = incoming.iter().position(|&n| n > 0) {
         return Err(Error(format!(
             "zero-time transition cycle at or before state '{}'",
-            source.states[i].name
+            states_def[i].name
         )));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_machine(
+    source: &GraphSource,
+    states_def: &[State],
+    groups_def: &[StateGroup],
+    transitions_def: &[Transition],
+    initial_name: &str,
+    clips: &Names,
+    parameters: &Names,
+    origins: &[usize],
+    shared: &Names,
+) -> Result<CompiledMachine> {
+    let hierarchy = Hierarchy::from_parts(states_def, groups_def)?;
+    let initial = hierarchy.entry(initial_name)?;
+    let mut states = Vec::with_capacity(states_def.len());
+    for (i, state) in states_def.iter().enumerate() {
+        let pose = Pose::compile(&state.pose, source, clips, parameters, origins, shared)
+            .map_err(|e| Error(format!("state '{}': {e}", state.name)))?;
+        states.push(StatePlan {
+            pose,
+            exits: Vec::new(),
+            groups: hierarchy.groups(i),
+        });
+    }
+    let mut group_exits = vec![Vec::new(); groups_def.len()];
+    let mut global_exits = Vec::new();
+    for edge in transitions_def {
+        let target = hierarchy.entry(&edge.to)?;
+        let exits = if edge.from == "*" {
+            &mut global_exits
+        } else {
+            let from = resolve(&hierarchy.ids, "state or group", &edge.from)?;
+            if from < states.len() {
+                &mut states[from].exits
+            } else {
+                &mut group_exits[from - states.len()]
+            }
+        };
+        let phase = edge.exit_phase.unwrap_or(0.);
+        let error = |msg: &str| {
+            Error(format!(
+                "transition '{}' -> '{}': {msg}",
+                edge.from, edge.to
+            ))
+        };
+        if !edge.duration.is_finite() || edge.duration < 0. || !(0.0..=1.0).contains(&phase) {
+            return Err(error("invalid duration or exit phase"));
+        }
+        if edge
+            .sync_group
+            .as_deref()
+            .is_some_and(|group| group.trim().is_empty())
+        {
+            return Err(error("empty sync_group name"));
+        }
+        let conditions = edge
+            .conditions
+            .iter()
+            .map(|c| predicate(c, source, parameters))
+            .collect::<Result<_>>()
+            .map_err(|e| error(&e.0))?;
+        let expr = edge
+            .expr
+            .as_ref()
+            .map(|e| compile_expr(e, source, parameters, 0))
+            .transpose()
+            .map_err(|e| error(&e.0))?;
+        exits.push(Exit {
+            target,
+            duration: edge.duration,
+            phase,
+            conditions,
+            expr,
+            interrupt: edge.interrupt,
+            curve: edge.curve,
+            sync_group: edge.sync_group.clone(),
+        });
+    }
+    let machine = CompiledMachine {
+        initial,
+        states,
+        group_exits,
+        global_exits,
+    };
+    check_machine_paths(states_def, &machine)?;
+    Ok(machine)
 }
 
 impl Program {
@@ -325,8 +528,6 @@ impl Program {
             validate_value(parameter, parameter.default)?;
         }
         let clips = names("clip", source.clips.iter().map(|c| &c.name))?;
-        let hierarchy = Hierarchy::new(&source)?;
-        let initial = hierarchy.entry(&source.initial)?;
         ensure(
             source.layout.values().flatten().all(|v| v.is_finite()),
             "invalid graph layout coordinates",
@@ -335,81 +536,73 @@ impl Program {
         // This also checks clip ranges/speeds, slot names, notify sockets and
         // marker bounds before building the synchronization maps.
         let actions = compile_actions(&source)?;
-        let pose_plan = pose_plan::compile(&source, &clips, &parameters)?;
         let mut marker_origins = Vec::with_capacity(source.clips.len());
         for clip in &source.clips {
             validate_tracks(clip)?;
             marker_origins.push(sync::origin(clip)?);
         }
+        validate_sync_groups(&source, &marker_origins)?;
         let (shared, poses) = compile_poses(&source, &clips, &parameters, &marker_origins)?;
-        let mut states = Vec::with_capacity(source.states.len());
-        for (i, state) in source.states.iter().enumerate() {
-            let pose = Pose::compile(
-                &state.pose,
+
+        let root = compile_machine(
+            &source,
+            &source.states,
+            &source.groups,
+            &source.transitions,
+            &source.initial,
+            &clips,
+            &parameters,
+            &marker_origins,
+            &shared,
+        )?;
+        let mut machine_names = Names::new();
+        let mut extra_machines = Vec::with_capacity(source.machines.len());
+        for (index, def) in source.machines.iter().enumerate() {
+            if def.name.trim().is_empty()
+                || machine_names.insert(def.name.clone(), index + 1).is_some()
+            {
+                return Err(Error(format!(
+                    "empty or duplicate machine name '{}'",
+                    def.name
+                )));
+            }
+            let compiled = compile_machine(
                 &source,
+                &def.states,
+                &def.groups,
+                &def.transitions,
+                &def.initial,
                 &clips,
                 &parameters,
                 &marker_origins,
                 &shared,
             )
-            .map_err(|e| Error(format!("state '{}': {e}", state.name)))?;
-            states.push(StatePlan {
-                pose,
-                exits: Vec::new(),
-                groups: hierarchy.groups(i),
-            });
+            .map_err(|e| Error(format!("machine '{}': {e}", def.name)))?;
+            extra_machines.push(compiled);
         }
-        let mut group_exits = vec![Vec::new(); source.groups.len()];
-        let mut global_exits = Vec::new();
-        for edge in &source.transitions {
-            let target = hierarchy.entry(&edge.to)?;
-            let exits = if edge.from == "*" {
-                &mut global_exits
-            } else {
-                let from = resolve(&hierarchy.ids, "state or group", &edge.from)?;
-                if from < states.len() {
-                    &mut states[from].exits
-                } else {
-                    &mut group_exits[from - states.len()]
-                }
-            };
-            let phase = edge.exit_phase.unwrap_or(0.);
-            let error = |msg: &str| {
-                Error(format!(
-                    "transition '{}' -> '{}': {msg}",
-                    edge.from, edge.to
-                ))
-            };
-            if !edge.duration.is_finite() || edge.duration < 0. || !(0.0..=1.0).contains(&phase) {
-                return Err(error("invalid duration or exit phase"));
-            }
-            let conditions = edge
-                .conditions
-                .iter()
-                .map(|c| predicate(c, &source, &parameters))
-                .collect::<Result<_>>()
-                .map_err(|e| error(&e.0))?;
-            exits.push(Exit {
-                target,
-                duration: edge.duration,
-                phase,
-                conditions,
-                interrupt: edge.interrupt,
-            });
-        }
-        let program = Self {
+
+        let pose_plan = pose_plan::compile(
+            &source,
+            &clips,
+            &parameters,
+            &marker_origins,
+            &shared,
+            &machine_names,
+        )?;
+
+        Ok(Self {
             source,
             actions,
             pose_plan,
             parameters,
-            initial,
-            states,
+            initial: root.initial,
+            states: root.states,
             marker_origins,
             poses,
-            group_exits,
-            global_exits,
-        };
-        check_paths(&program)?;
-        Ok(program)
+            group_exits: root.group_exits,
+            global_exits: root.global_exits,
+            extra_machines,
+            machine_names,
+        })
     }
 }

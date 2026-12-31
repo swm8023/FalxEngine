@@ -174,10 +174,11 @@ pub fn record_rule_hash(
     } else if record.kind.is_volume() {
         volume::rule_hash(&store_registry(store)?, record, |p| store.read_file(p))
     } else if record.kind == ResourceKind::AnimationGraph {
-        animation_graph::rule_hash(
+        animation_graph::rule_hash_recursive(
             &store_registry(store)?,
             record,
             &store.read_file(&record.source_file)?,
+            |path| store.read_file(path),
             |path| store.file_hash_prefix(path),
         )
     } else if record.kind == ResourceKind::Material && !record.is_builtin {
@@ -518,9 +519,13 @@ impl<'a> DiskCooker<'a> {
         } else if record.kind.is_volume() {
             volume::rule_hash(self.registry, &record, |p| self.store.read_file(p))?
         } else if let Some(bytes) = &graph {
-            animation_graph::rule_hash(self.registry, &record, bytes, |p| {
-                self.store.file_hash_prefix(p)
-            })?
+            animation_graph::rule_hash_recursive(
+                self.registry,
+                &record,
+                bytes,
+                |p| self.store.read_file(p),
+                |p| self.store.file_hash_prefix(p),
+            )?
         } else {
             record_rule_hash(self.store, &record, platform)?
         };
@@ -748,9 +753,13 @@ impl<'a> LazyCooker<'a> {
                     .get(path)
                     .ok_or_else(|| Error(format!("missing workspace file {path}")))
             };
-            animation_graph::rule_hash(self.registry, record, read(&record.source_file)?, |p| {
-                Ok(hex_encode(&sha256(read(p)?)[..16]))
-            })
+            animation_graph::rule_hash_recursive(
+                self.registry,
+                record,
+                read(&record.source_file)?,
+                |p| read(p).cloned(),
+                |p| Ok(hex_encode(&sha256(read(p)?)[..16])),
+            )
         } else if record.kind == ResourceKind::Material && !record.is_builtin {
             let graph = MaterialInheritanceGraph::from_files(self.files)?;
             Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))

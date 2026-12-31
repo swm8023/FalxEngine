@@ -1,7 +1,9 @@
 //! One-time idempotent `.animgraph.json` migration tool (`falx-cli migrate-animation`).
 
 use crate::Result;
-use falx_runtime::animation::{GraphSource, PoseGraph, PoseNode, PoseNodeKind, Program};
+use falx_runtime::animation::{
+    GraphSource, PoseGraph, PoseNode, PoseNodeKind, Program, SpineWeight,
+};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -31,14 +33,14 @@ pub struct MigrationReport {
     pub migrated_paths: Vec<String>,
 }
 
-/// Builds the canonical explicit pose graph matching the legacy linear order:
+/// Builds the canonical explicit V2 pose graph matching the legacy linear order:
 /// `machine -> slot_0 -> ... -> slot_n -> ik (if any) -> output`.
 pub fn default_pose_graph(source: &GraphSource) -> PoseGraph {
     let mut nodes = Vec::with_capacity(2 + source.slots.len() + usize::from(!source.ik.is_empty()));
     nodes.push(PoseNode {
         id: "machine".to_owned(),
         position: [0.0, 0.0],
-        kind: PoseNodeKind::Machine,
+        kind: PoseNodeKind::Machine { machine: None },
     });
     let mut prev = "machine".to_owned();
     for (i, slot) in source.slots.iter().enumerate() {
@@ -58,7 +60,10 @@ pub fn default_pose_graph(source: &GraphSource) -> PoseGraph {
         nodes.push(PoseNode {
             id: id.clone(),
             position: [nodes.len() as f32 * COLUMN_STEP, 0.0],
-            kind: PoseNodeKind::Ik { input: prev },
+            kind: PoseNodeKind::Ik {
+                input: prev,
+                constraints: Vec::new(),
+            },
         });
         prev = id;
     }
@@ -68,6 +73,28 @@ pub fn default_pose_graph(source: &GraphSource) -> PoseGraph {
         kind: PoseNodeKind::Output { input: prev },
     });
     PoseGraph { nodes }
+}
+
+/// Normalizes a parsed `GraphSource` into canonical V2 form in place:
+/// - Materializes an explicit `pose_graph` when omitted.
+/// - Promotes legacy single `Gait::spine` into `Gait::spines` (`weight = 1.0`) when `spines` is empty.
+pub fn normalize_v2(source: &mut GraphSource) {
+    if source.pose_graph.is_none() {
+        source.pose_graph = Some(default_pose_graph(source));
+    }
+    if let Some(graph) = &mut source.pose_graph {
+        for node in &mut graph.nodes {
+            if let PoseNodeKind::Gait { spine, spines, .. } = &mut node.kind
+                && spines.is_empty()
+                && !spine.trim().is_empty()
+            {
+                spines.push(SpineWeight {
+                    bone: std::mem::take(spine),
+                    weight: 1.0,
+                });
+            }
+        }
+    }
 }
 
 fn is_animgraph_file(path: &Path) -> bool {
@@ -131,9 +158,7 @@ fn migrate_file(path: &Path, display: &str, dry_run: bool) -> Result<bool> {
     let original = fs::read(path)?;
     let mut source: GraphSource = serde_json::from_slice(&original)
         .map_err(|e| format!("{display}: invalid animation graph JSON: {e}"))?;
-    if source.pose_graph.is_none() {
-        source.pose_graph = Some(default_pose_graph(&source));
-    }
+    normalize_v2(&mut source);
     Program::compile(source.clone())
         .map_err(|e| format!("{display}: animation graph validation failed: {e}"))?;
     let mut formatted = serde_json::to_string_pretty(&source)
@@ -289,6 +314,7 @@ mod tests {
         assert_eq!(graph.nodes[2].position, [COLUMN_STEP * 2.0, 0.0]);
         assert_eq!(graph.nodes[3].position, [COLUMN_STEP * 3.0, 0.0]);
         assert_eq!(graph.nodes[4].position, [COLUMN_STEP * 4.0, 0.0]);
+        assert_eq!(graph.nodes[0].kind, PoseNodeKind::Machine { machine: None });
         assert_eq!(
             graph.nodes[1].kind,
             PoseNodeKind::Slot {
@@ -306,7 +332,8 @@ mod tests {
         assert_eq!(
             graph.nodes[3].kind,
             PoseNodeKind::Ik {
-                input: "slot_1".into()
+                input: "slot_1".into(),
+                constraints: Vec::new(),
             }
         );
         assert_eq!(
@@ -418,5 +445,136 @@ mod tests {
         fs::write(&broken, &broken_bytes).unwrap();
         assert!(migrate_animation_target(&broken, false).is_err());
         assert_eq!(fs::read(&broken).unwrap(), broken_bytes);
+    }
+
+    #[test]
+    fn migrate_normalizes_legacy_gait_spine_to_v2_spines_idempotently() {
+        let temp = TempDir::new("gait_spine");
+        let file = temp.0.join("runner.animgraph.json");
+        let uid = AssetUid::deterministic("test", "runner");
+        let skel = AssetUid::deterministic("test", "runner_skel");
+        let clip = AssetUid::deterministic("test", "runner_clip");
+        let doc = json!({
+            "uid": uid,
+            "skeleton": skel,
+            "clips": [{"name": "Run", "asset": clip, "end": 1.0}],
+            "states": [{"name": "Run", "pose": {"kind": "clip", "clip": "Run"}}],
+            "initial": "Run",
+            "pose_graph": {
+                "nodes": [
+                    {"id": "machine", "position": [0.0, 0.0], "kind": "machine"},
+                    {
+                        "id": "gait",
+                        "position": [254.0, 0.0],
+                        "kind": "gait",
+                        "input": "machine",
+                        "pelvis": "Pelvis",
+                        "spine": "Spine",
+                        "legs": [{
+                            "thigh": "ThighL",
+                            "shin": "ShinL",
+                            "ankle": "AnkleL",
+                            "pole": [0.0, 0.0, 1.0],
+                            "sole_height": 0.05
+                        }],
+                        "stride": 1.0,
+                        "yaw": 0.0
+                    },
+                    {"id": "output", "position": [508.0, 0.0], "kind": "output", "input": "gait"}
+                ]
+            }
+        });
+        fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let first = migrate_animation_target(&file, false).unwrap();
+        assert_eq!(first.scanned, 1);
+        assert_eq!(first.migrated, 1);
+        assert_eq!(first.unchanged, 0);
+
+        let migrated_bytes = fs::read(&file).unwrap();
+        let migrated: GraphSource = serde_json::from_slice(&migrated_bytes).unwrap();
+        let gait = &migrated.pose_graph.as_ref().unwrap().nodes[1].kind;
+        match gait {
+            PoseNodeKind::Gait { spine, spines, .. } => {
+                assert!(spine.is_empty());
+                assert_eq!(
+                    spines,
+                    &[SpineWeight {
+                        bone: "Spine".into(),
+                        weight: 1.0,
+                    }]
+                );
+            }
+            other => panic!("expected Gait node, got {other:?}"),
+        }
+
+        // Second run is a byte-identical no-op.
+        let second = migrate_animation_target(&file, false).unwrap();
+        assert_eq!(second.scanned, 1);
+        assert_eq!(second.migrated, 0);
+        assert_eq!(second.unchanged, 1);
+        assert_eq!(fs::read(&file).unwrap(), migrated_bytes);
+
+        // Multi-spine V2 gait graph is preserved untouched.
+        let multi = temp.0.join("quadruped.animgraph.json");
+        let multi_doc = json!({
+            "uid": AssetUid::deterministic("test", "quadruped"),
+            "skeleton": skel,
+            "clips": [{"name": "Run", "asset": clip, "end": 1.0}],
+            "states": [{"name": "Run", "pose": {"kind": "clip", "clip": "Run"}}],
+            "initial": "Run",
+            "pose_graph": {
+                "nodes": [
+                    {"id": "machine", "position": [0.0, 0.0], "kind": "machine"},
+                    {
+                        "id": "gait",
+                        "position": [254.0, 0.0],
+                        "kind": "gait",
+                        "input": "machine",
+                        "pelvis": "Pelvis",
+                        "spines": [
+                            {"bone": "Spine1", "weight": 0.4},
+                            {"bone": "Spine2", "weight": 0.6}
+                        ],
+                        "legs": [{
+                            "thigh": "ThighL",
+                            "shin": "ShinL",
+                            "ankle": "AnkleL",
+                            "pole": [0.0, 0.0, 1.0],
+                            "sole_height": 0.05
+                        }],
+                        "stride": 1.0,
+                        "yaw": 0.0
+                    },
+                    {"id": "output", "position": [508.0, 0.0], "kind": "output", "input": "gait"}
+                ]
+            }
+        });
+        fs::write(&multi, serde_json::to_vec(&multi_doc).unwrap()).unwrap();
+        let multi_first = migrate_animation_target(&multi, false).unwrap();
+        assert_eq!(multi_first.migrated, 1);
+        let parsed_multi: GraphSource = serde_json::from_slice(&fs::read(&multi).unwrap()).unwrap();
+        match &parsed_multi.pose_graph.as_ref().unwrap().nodes[1].kind {
+            PoseNodeKind::Gait { spine, spines, .. } => {
+                assert!(spine.is_empty());
+                assert_eq!(
+                    spines,
+                    &[
+                        SpineWeight {
+                            bone: "Spine1".into(),
+                            weight: 0.4,
+                        },
+                        SpineWeight {
+                            bone: "Spine2".into(),
+                            weight: 0.6,
+                        },
+                    ]
+                );
+            }
+            other => panic!("expected Gait node, got {other:?}"),
+        }
+        let multi_second = migrate_animation_target(&multi, false).unwrap();
+        assert_eq!(multi_second.migrated, 0);
+        assert_eq!(multi_second.unchanged, 1);
     }
 }

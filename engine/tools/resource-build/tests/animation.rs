@@ -395,7 +395,7 @@ fn assert_flxagr02_header(bytes: &[u8]) {
         u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
         ANIMATION_GRAPH_PLAN_VERSION
     );
-    assert_eq!(ANIMATION_GRAPH_PLAN_VERSION, 5);
+    assert_eq!(ANIMATION_GRAPH_PLAN_VERSION, 6);
     let digest = falx_runtime::foundation::binary::sha256(&bytes[20..]);
     assert_eq!(&bytes[12..20], &digest[..8]);
 }
@@ -407,7 +407,7 @@ fn assert_rejects_header_and_payload_tampering(bytes: &[u8]) {
         assert!(CookedAsset::decode_auto(&bad).is_err());
         assert!(CookedAsset::decode(ResourceKind::AnimationGraph, &bad).is_err());
     }
-    for version in [0_u32, 1, 2, 3, 4, ANIMATION_GRAPH_PLAN_VERSION + 1] {
+    for version in [0_u32, 1, 2, 3, 4, 5, ANIMATION_GRAPH_PLAN_VERSION + 1] {
         let mut bad = bytes.to_vec();
         bad[8..12].copy_from_slice(&version.to_le_bytes());
         assert!(CookedAsset::decode_auto(&bad).is_err(), "version {version}");
@@ -683,10 +683,11 @@ fn graph_cache_rebuilds_obsolete_rules_and_same_length_corruption() {
     let cache = cooked_cache_rel_path(WEB, graph);
     let index = cache_index_rel_path(WEB);
     let bytes = files[&cache].clone();
-    for version in [1, 2, 3, 4] {
+    let prefix = format!("animgraph{ANIMATION_GRAPH_PLAN_VERSION}:");
+    for version in [1, 2, 3, 4, 5] {
         let mut previous = CacheIndex::parse(&files[&index]).unwrap();
         let entry = previous.entries.get_mut(&graph).unwrap();
-        let hash = entry.rule_hash.strip_prefix("animgraph5:").unwrap();
+        let hash = entry.rule_hash.strip_prefix(&prefix).unwrap();
         entry.rule_hash = format!("animgraph{version}:{hash}");
         files.insert(index.clone(), previous.to_json_bytes().unwrap());
         let mut lazy = LazyCooker::new(&mut files, &registry);

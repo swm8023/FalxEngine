@@ -1,3 +1,4 @@
+use super::super::schema::Marker;
 use super::{Action, Clip, GraphSource};
 use crate::animation::binary::{
     MAX_COLLECTION, read_count, read_index, read_str, write_f32_checked, write_f64_checked,
@@ -10,6 +11,23 @@ use crate::foundation::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+mod remaining_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        if value.is_finite() {
+            serializer.serialize_some(value)
+        } else {
+            serializer.serialize_none()
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        let opt = Option::<f64>::deserialize(deserializer)?;
+        Ok(opt.unwrap_or(f64::INFINITY))
+    }
+}
 
 /// All indices into the immutable graph use authoring order. Only the lookup
 /// tables are sorted, so an Event can index the original Notify and its payload.
@@ -33,8 +51,19 @@ pub(super) struct Binding {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Segment {
     pub clip: usize,
-    /// Playback seconds from the start of this segment to the end of the action.
+    /// Playback seconds from the start of this segment to the end of the action
+    /// (`f64::INFINITY` when this segment or a reachable successor loops).
+    #[serde(with = "remaining_serde")]
     pub remaining: f64,
+    #[serde(default)]
+    pub looping: bool,
+    /// Resolved target segment index (`0` = primary clip, `1..=N` = `segments[k - 1]`),
+    /// or `None` when the action terminates after this segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<usize>,
+    /// Indices into `action.segments[k - 1].sections` sorted by ascending time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<usize>,
 }
 
 impl Binding {
@@ -43,6 +72,22 @@ impl Binding {
             self.clip
         } else {
             self.segments[index - 1].clip
+        }
+    }
+
+    pub fn next_of(&self, index: usize) -> Option<usize> {
+        if index == 0 {
+            (!self.segments.is_empty()).then_some(1)
+        } else {
+            self.segments[index - 1].next
+        }
+    }
+
+    pub fn sections_at(&self, index: usize) -> &[usize] {
+        if index == 0 {
+            &self.sections
+        } else {
+            &self.segments[index - 1].sections
         }
     }
 }
@@ -138,6 +183,27 @@ fn validate_windows(windows: &[[f32; 2]], clip: &Clip) -> Result<()> {
     Ok(())
 }
 
+fn compile_sections(
+    markers: &[Marker],
+    duration: f32,
+    error: impl Fn(&str) -> Error,
+) -> Result<Vec<usize>> {
+    let mut sections: Vec<_> = (0..markers.len()).collect();
+    let time = |i: usize| markers[i].time;
+    sections.sort_unstable_by(|&a, &b| time(a).total_cmp(&time(b)));
+    for (i, &index) in sections.iter().enumerate() {
+        if !(0.0..=duration).contains(&time(index))
+            || (i > 0 && time(index) == time(sections[i - 1]))
+        {
+            return Err(error(&format!(
+                "invalid or ambiguous section '{}'",
+                markers[index].name
+            )));
+        }
+    }
+    Ok(sections)
+}
+
 fn bind(
     source: &GraphSource,
     action: &Action,
@@ -172,57 +238,136 @@ fn bind(
         }
         blocks.push(blocked);
     }
-    // A jump addresses first-clip sections and named segments in the same
+    for segment in &action.segments {
+        if segment.name == "__end__" {
+            return Err(error("segment name '__end__' is reserved"));
+        }
+    }
+    // A jump addresses all segment names and per-segment sections in one
     // namespace. Old single-clip actions reserve no extra names.
     let targets = action
         .sections
         .iter()
         .map(|s| s.name.as_str())
         .chain((!action.segments.is_empty()).then_some(action.clip.as_str()))
-        .chain(action.segments.iter().map(|s| s.name.as_str()));
+        .chain(action.segments.iter().map(|s| s.name.as_str()))
+        .chain(
+            action
+                .segments
+                .iter()
+                .flat_map(|seg| seg.sections.iter().map(|s| s.name.as_str())),
+        );
     names("section or segment", targets).map_err(|e| error(&e.0))?;
+
+    let sections = compile_sections(&action.sections, duration, error)?;
     let mut segments = Vec::with_capacity(action.segments.len());
-    if !action.segments.is_empty() && def.speed == 0. {
-        return Err(error("first segment has zero speed"));
-    }
-    let mut remaining = 0.;
-    for segment in action.segments.iter().rev() {
-        let &index = clips.get(&segment.clip).ok_or_else(|| {
-            error(&format!(
-                "segment '{}' references unknown clip '{}'",
-                segment.name, segment.clip
-            ))
-        })?;
-        let clip = &source.clips[index];
-        if !segment.blend.is_finite() || segment.blend < 0. {
-            return Err(error(&format!(
-                "invalid blend in segment '{}'",
-                segment.name
-            )));
+    if !action.segments.is_empty() {
+        if def.speed == 0. {
+            return Err(error("first segment has zero speed"));
         }
-        if clip.speed == 0. {
-            return Err(error(&format!("segment '{}' has zero speed", segment.name)));
+        let seg0_dur = super::duration(def) / f64::from(def.speed.abs());
+        if !(seg0_dur.is_finite() && seg0_dur > 0.) {
+            return Err(error("first segment has invalid duration"));
         }
-        validate_windows(&segment.cancel, clip)
-            .map_err(|e| error(&format!("segment '{}': {e}", segment.name)))?;
-        remaining += super::duration(clip) / f64::from(clip.speed.abs());
-        segments.push(Segment {
-            clip: index,
-            remaining,
-        });
-    }
-    segments.reverse();
-    let mut sections: Vec<_> = (0..action.sections.len()).collect();
-    let time = |i: usize| action.sections[i].time;
-    sections.sort_unstable_by(|&a, &b| time(a).total_cmp(&time(b)));
-    for (i, &index) in sections.iter().enumerate() {
-        if !(0.0..=duration).contains(&time(index))
-            || (i > 0 && time(index) == time(sections[i - 1]))
+
+        let total_segments = 1 + action.segments.len();
+        let mut seg_dur = Vec::with_capacity(total_segments);
+        let mut seg_looping = Vec::with_capacity(total_segments);
+        let mut seg_next = Vec::with_capacity(total_segments);
+        let mut seg_clips = Vec::with_capacity(action.segments.len());
+        let mut seg_sections = Vec::with_capacity(action.segments.len());
+
+        seg_dur.push(seg0_dur);
+        seg_looping.push(false);
+        seg_next.push(Some(1));
+
+        for (i, segment) in action.segments.iter().enumerate() {
+            let &index = clips.get(&segment.clip).ok_or_else(|| {
+                error(&format!(
+                    "segment '{}' references unknown clip '{}'",
+                    segment.name, segment.clip
+                ))
+            })?;
+            let seg_clip = &source.clips[index];
+            if !segment.blend.is_finite() || segment.blend < 0. {
+                return Err(error(&format!(
+                    "invalid blend in segment '{}'",
+                    segment.name
+                )));
+            }
+            if seg_clip.speed == 0. {
+                return Err(error(&format!("segment '{}' has zero speed", segment.name)));
+            }
+            let d = super::duration(seg_clip) / f64::from(seg_clip.speed.abs());
+            if !(d.is_finite() && d > 0.) {
+                return Err(error(&format!(
+                    "segment '{}' has invalid duration",
+                    segment.name
+                )));
+            }
+            validate_windows(&segment.cancel, seg_clip)
+                .map_err(|e| error(&format!("segment '{}': {e}", segment.name)))?;
+            let compiled_sections =
+                compile_sections(&segment.sections, seg_clip.end - seg_clip.start, |msg| {
+                    error(&format!("segment '{}': {msg}", segment.name))
+                })?;
+            let next = match segment.next.as_deref() {
+                None => (i + 1 < action.segments.len()).then_some(i + 2),
+                Some("__end__") => None,
+                Some(target) if target == action.clip => Some(0),
+                Some(target) => {
+                    let pos = action
+                        .segments
+                        .iter()
+                        .position(|s| s.name == target)
+                        .ok_or_else(|| {
+                            error(&format!(
+                                "segment '{}' references unknown next segment '{target}'",
+                                segment.name
+                            ))
+                        })?;
+                    Some(pos + 1)
+                }
+            };
+            seg_dur.push(d);
+            seg_looping.push(segment.looping);
+            seg_next.push(next);
+            seg_clips.push(index);
+            seg_sections.push(compiled_sections);
+        }
+
+        for (i, (seg_clip, compiled_sections)) in
+            seg_clips.into_iter().zip(seg_sections).enumerate()
         {
-            return Err(error(&format!(
-                "invalid or ambiguous section '{}'",
-                action.sections[index].name
-            )));
+            let start_idx = i + 1;
+            let mut cur = start_idx;
+            let mut total = 0.0_f64;
+            let mut visited_at: Vec<Option<f64>> = vec![None; total_segments];
+            let remaining = loop {
+                if seg_looping[cur] {
+                    break f64::INFINITY;
+                }
+                if let Some(prev_total) = visited_at[cur] {
+                    let cycle_dur = total - prev_total;
+                    if !(cycle_dur.is_finite() && cycle_dur > 0.) {
+                        return Err(error("unconditional zero-duration segment loop"));
+                    }
+                    break f64::INFINITY;
+                }
+                visited_at[cur] = Some(total);
+                total += seg_dur[cur];
+                match seg_next[cur] {
+                    Some(nxt) => cur = nxt,
+                    None => break total,
+                }
+            };
+            segments.push(Segment {
+                clip: seg_clip,
+                remaining,
+                looping: seg_looping[start_idx],
+                next: seg_next[start_idx],
+                sections: compiled_sections,
+            });
         }
     }
     Ok(Binding {
@@ -277,9 +422,40 @@ impl ActionPlan {
             write_usize(w, *clip)?;
             write_usize(w, segments.len())?;
             for segment in segments {
-                let Segment { clip, remaining } = segment;
+                let Segment {
+                    clip,
+                    remaining,
+                    looping,
+                    next,
+                    sections,
+                } = segment;
                 write_usize(w, *clip)?;
-                write_f64_checked(w, *remaining)?;
+                ensure(
+                    !remaining.is_nan(),
+                    "non-finite action segment remaining time",
+                )?;
+                if remaining.is_finite() {
+                    w.bool(true);
+                    write_f64_checked(w, *remaining)?;
+                } else {
+                    ensure(
+                        remaining.is_sign_positive(),
+                        "negative infinite action segment remaining time",
+                    )?;
+                    w.bool(false);
+                }
+                w.bool(*looping);
+                match next {
+                    None => w.bool(false),
+                    Some(target) => {
+                        w.bool(true);
+                        write_usize(w, *target)?;
+                    }
+                }
+                write_usize(w, sections.len())?;
+                for &section in sections {
+                    write_usize(w, section)?;
+                }
             }
             write_usize(w, blocks.len())?;
             for &block in blocks {
@@ -355,19 +531,58 @@ impl ActionPlan {
         for action in &source.actions {
             let slot = read_index(r, slot_count, "action slot")?;
             let clip = read_index(r, clip_count, "action clip")?;
-            let segment_count = read_count(r, MAX_COLLECTION, 12, "action segments")?;
+            let segment_count = read_count(r, MAX_COLLECTION, 11, "action segments")?;
             ensure(
                 segment_count == action.segments.len(),
                 "action plan segment count does not match source action",
             )?;
             let mut segments = Vec::with_capacity(segment_count);
-            for _ in 0..segment_count {
+            for action_seg in &action.segments {
                 let seg_clip = read_index(r, clip_count, "action segment clip")?;
-                let remaining = r.f64()?;
-                ensure(remaining >= 0.0, "negative action segment remaining time")?;
+                let remaining = if r.bool()? {
+                    let v = r.f64()?;
+                    ensure(v >= 0.0, "negative action segment remaining time")?;
+                    v
+                } else {
+                    f64::INFINITY
+                };
+                let looping = r.bool()?;
+                ensure(
+                    looping == action_seg.looping,
+                    "action plan segment looping does not match source action",
+                )?;
+                ensure(
+                    !looping || remaining.is_infinite(),
+                    "looping action segment must have infinite remaining time",
+                )?;
+                let next = if r.bool()? {
+                    Some(read_index(r, segment_count + 1, "action segment next")?)
+                } else {
+                    None
+                };
+                let seg_section_count =
+                    read_count(r, MAX_COLLECTION, 4, "action segment sections")?;
+                ensure(
+                    seg_section_count == action_seg.sections.len(),
+                    "action plan segment section count does not match source action",
+                )?;
+                let mut seen_seg_sections = vec![false; seg_section_count];
+                let mut seg_sections = Vec::with_capacity(seg_section_count);
+                for _ in 0..seg_section_count {
+                    let section = read_index(r, seg_section_count, "action segment section")?;
+                    ensure(
+                        !seen_seg_sections[section],
+                        "duplicate segment section index in action plan",
+                    )?;
+                    seen_seg_sections[section] = true;
+                    seg_sections.push(section);
+                }
                 segments.push(Segment {
                     clip: seg_clip,
                     remaining,
+                    looping,
+                    next,
+                    sections: seg_sections,
                 });
             }
             let block_count = read_count(r, MAX_COLLECTION, 4, "action blocks")?;
@@ -467,12 +682,24 @@ mod binary_tests {
             "states": [{"name": "Idle", "pose": {"kind": "clip", "clip": "swing"}}],
             "initial": "Idle",
             "slots": [{"name": "Upper"}, {"name": "Offhand"}],
-            "actions": [{
-                "name": "Slash", "slot": "Upper", "clip": "swing",
-                "sections": [{"name": "windup", "time": 0.0}, {"name": "release", "time": 0.5}],
-                "blocks": ["Offhand"],
-                "segments": [{"name": "end", "clip": "recover", "blend": 0.1}]
-            }]
+            "actions": [
+                {
+                    "name": "Slash", "slot": "Upper", "clip": "swing",
+                    "sections": [{"name": "windup", "time": 0.0}, {"name": "release", "time": 0.5}],
+                    "blocks": ["Offhand"],
+                    "segments": [{
+                        "name": "end", "clip": "recover", "blend": 0.1,
+                        "sections": [{"name": "settle", "time": 0.1}, {"name": "done", "time": 0.4}]
+                    }]
+                },
+                {
+                    "name": "Charge", "slot": "Upper", "clip": "swing",
+                    "segments": [
+                        {"name": "hold", "clip": "swing", "looping": true},
+                        {"name": "outro", "clip": "recover", "next": "__end__"}
+                    ]
+                }
+            ]
         }))
         .unwrap()
     }
@@ -481,6 +708,10 @@ mod binary_tests {
     fn action_plan_binary_round_trips_and_rejects_forged_indices() {
         let source = sample_source();
         let plan = compile_actions(&source).unwrap();
+        assert!(plan.bindings[1].segments[0].looping);
+        assert!(plan.bindings[1].segments[0].remaining.is_infinite());
+        assert_eq!(plan.bindings[1].segments[1].next, None);
+
         let mut w = Writer::default();
         plan.encode_binary(&mut w).unwrap();
         let mut r = Reader::new(&w.0);
@@ -497,6 +728,19 @@ mod binary_tests {
             }),
             ("negative segment remaining", |p| {
                 p.bindings[0].segments[0].remaining = -0.1;
+            }),
+            ("segment next out of bounds", |p| {
+                p.bindings[0].segments[0].next = Some(99);
+            }),
+            ("looping flag mismatch", |p| {
+                p.bindings[0].segments[0].looping = true;
+                p.bindings[0].segments[0].remaining = f64::INFINITY;
+            }),
+            ("looping segment finite remaining", |p| {
+                p.bindings[1].segments[0].remaining = 1.0;
+            }),
+            ("duplicate segment section index", |p| {
+                p.bindings[0].segments[0].sections = vec![0, 0];
             }),
             ("self-blocked slot", |p| p.bindings[0].blocks[0] = 0),
             ("duplicate section index", |p| {

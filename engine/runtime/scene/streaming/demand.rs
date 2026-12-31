@@ -122,6 +122,40 @@ fn environment_demand(
     }
 }
 
+fn collect_program_assets(
+    entity: Entity,
+    root: &crate::animation::Program,
+    store: &AssetStore,
+    visited: &mut HashSet<AssetUid>,
+    out: &mut Vec<Key>,
+) {
+    if !root.source.uid.is_nil() {
+        visited.insert(root.source.uid);
+    }
+    let mut stack = Vec::new();
+    for (uid, kind) in root.assets() {
+        out.push((entity, Usage::Animation, uid, kind));
+    }
+    for sub_uid in root.sub_graph_uids() {
+        if visited.insert(sub_uid) {
+            stack.push(sub_uid);
+        }
+    }
+    while let Some(sub_uid) = stack.pop() {
+        let Some((_, sub_program)) = store.get_animation_graph_by_uid(sub_uid) else {
+            continue;
+        };
+        for (uid, kind) in sub_program.assets() {
+            out.push((entity, Usage::Animation, uid, kind));
+        }
+        for child_uid in sub_program.sub_graph_uids() {
+            if visited.insert(child_uid) {
+                stack.push(child_uid);
+            }
+        }
+    }
+}
+
 fn animation_demand(
     animators: Query<(Entity, &TransformAnimator, Option<&BoundClip>)>,
     characters: Query<(
@@ -134,19 +168,18 @@ fn animation_demand(
     mut out: ResMut<AnimationRequests>,
 ) {
     out.0.clear();
+    let mut visited = HashSet::new();
     for (e, actor, current) in &characters {
         if !activity.active(e) || actor.graph.is_nil() {
             continue;
         }
+        visited.clear();
         out.0
             .push((e, Usage::Animation, actor.graph, Kind::AnimationGraph));
         let requested = store.get_animation_graph_by_uid(actor.graph);
         if let Some((_, program)) = &requested {
-            out.0.extend(
-                program
-                    .assets()
-                    .map(|(uid, kind)| (e, Usage::Animation, uid, kind)),
-            );
+            visited.insert(actor.graph);
+            collect_program_assets(e, program, &store, &mut visited, &mut out.0);
         }
         if let Some(bound) = current {
             let program = bound.player.program();
@@ -162,11 +195,7 @@ fn animation_demand(
                 program.source.uid,
                 Kind::AnimationGraph,
             ));
-            out.0.extend(
-                program
-                    .assets()
-                    .map(|(uid, kind)| (e, Usage::Animation, uid, kind)),
-            );
+            collect_program_assets(e, program, &store, &mut visited, &mut out.0);
         }
     }
     for (e, animator, current) in &animators {
@@ -847,6 +876,328 @@ mod tests {
         assert_eq!(mgr.entry(b, Kind::Texture).unwrap().ref_count, 0);
         assert_eq!(bound_image(&world.ecs, e), None);
         assert_eq!(scene_progress(&world.ecs, &mgr).total, 0);
+        world.release_all_leases(&mut mgr);
+        assert_eq!(mgr.stats().active_leases, 0);
+    }
+
+    fn subgraph_program(
+        uid: AssetUid,
+        skeleton: AssetUid,
+        clip: AssetUid,
+        sub_graph: Option<AssetUid>,
+    ) -> crate::animation::Program {
+        let pose_graph = match sub_graph {
+            Some(child) => serde_json::json!({
+                "nodes": [
+                    {"id": "base", "position": [0.0, 0.0], "kind": "machine"},
+                    {"id": "sub", "position": [200.0, 0.0], "kind": "sub_graph", "graph": child, "input": "base"},
+                    {"id": "out", "position": [400.0, 0.0], "kind": "output", "input": "sub"}
+                ]
+            }),
+            None => serde_json::json!({
+                "nodes": [
+                    {"id": "base", "position": [0.0, 0.0], "kind": "machine"},
+                    {"id": "out", "position": [200.0, 0.0], "kind": "output", "input": "base"}
+                ]
+            }),
+        };
+        let source: crate::animation::GraphSource = serde_json::from_value(serde_json::json!({
+            "uid": uid,
+            "skeleton": skeleton,
+            "clips": [{"name": "idle", "asset": clip, "end": 1.0}],
+            "states": [{"name": "idle", "pose": {"kind": "clip", "clip": "idle"}}],
+            "initial": "idle",
+            "pose_graph": pose_graph,
+        }))
+        .unwrap();
+        crate::animation::Program::compile(source).unwrap()
+    }
+
+    fn upsert_minimal_rig_and_clip(store: &AssetStore, skeleton: AssetUid, clip: AssetUid) {
+        use crate::{
+            fileloader::cooked::{AnimationClipAsset, MeshAsset},
+            rig::{Binding, Node, Rig, Skin},
+        };
+        use std::sync::Arc;
+        let rig = Rig {
+            nodes: vec![Node {
+                name: "Root".into(),
+                parent: None,
+                mesh: None,
+                skin: None,
+                rotation: [0., 0., 0., 1.],
+                translation: [0.; 3],
+                scale: [1.; 3],
+            }],
+            roots: vec![0],
+            skins: vec![Skin {
+                joints: vec![0],
+                skeleton: Some(0),
+                inverse: vec![glam::Mat4::IDENTITY.to_cols_array()],
+            }],
+            diagnostic: None,
+        };
+        store.upsert_mesh(
+            skeleton,
+            Arc::new(MeshAsset {
+                binding: Some(Box::new(Binding {
+                    rig,
+                    weights: vec![],
+                })),
+                vertices: vec![],
+                indices: vec![],
+                submeshes: vec![],
+                aabb_min: [0.; 3],
+                aabb_max: [1.; 3],
+            }),
+        );
+        store.upsert_animation(
+            clip,
+            Arc::new(AnimationClipAsset {
+                name: "idle".into(),
+                duration: 1.0,
+                looping: true,
+                tracks: vec![],
+            }),
+        );
+    }
+
+    #[test]
+    fn character_subgraph_demands_lease_transitively_and_survive_cycles() {
+        use crate::fileloader::cooked::CookedAsset;
+
+        let mut world = World::new(WorldId(10));
+        let store = AssetStore::default();
+        let mut mgr = AssetLifecycleManager::default();
+
+        let main_graph = id("main_graph");
+        let mid_graph = id("mid_graph");
+        let leaf_graph = id("leaf_graph");
+        let skel_main = id("skel_main");
+        let skel_mid = id("skel_mid");
+        let skel_leaf = id("skel_leaf");
+        let clip_main = id("clip_main");
+        let clip_mid = id("clip_mid");
+        let clip_leaf = id("clip_leaf");
+
+        store.upsert_cooked_owned(
+            main_graph,
+            CookedAsset::AnimationGraph(subgraph_program(
+                main_graph,
+                skel_main,
+                clip_main,
+                Some(mid_graph),
+            )),
+        );
+        store.upsert_cooked_owned(
+            mid_graph,
+            CookedAsset::AnimationGraph(subgraph_program(
+                mid_graph,
+                skel_mid,
+                clip_mid,
+                Some(leaf_graph),
+            )),
+        );
+        store.upsert_cooked_owned(
+            leaf_graph,
+            CookedAsset::AnimationGraph(subgraph_program(leaf_graph, skel_leaf, clip_leaf, None)),
+        );
+
+        let actor = world
+            .ecs
+            .spawn(crate::animation::CharacterAnimator::new(main_graph))
+            .id();
+        test_reconcile(&mut world, &store, &mut mgr);
+
+        for (uid, kind) in [
+            (main_graph, Kind::AnimationGraph),
+            (mid_graph, Kind::AnimationGraph),
+            (leaf_graph, Kind::AnimationGraph),
+            (skel_main, Kind::Mesh),
+            (skel_mid, Kind::Mesh),
+            (skel_leaf, Kind::Mesh),
+            (clip_main, Kind::AnimationClip),
+            (clip_mid, Kind::AnimationClip),
+            (clip_leaf, Kind::AnimationClip),
+        ] {
+            assert_eq!(
+                mgr.entry(uid, kind).map(|e| e.ref_count),
+                Some(1),
+                "expected active lease for ({uid}, {kind:?})"
+            );
+            assert!(in_operation(&world.ecs, uid, kind));
+        }
+
+        // Cycle safety: A -> B -> A must terminate cleanly and lease both graphs and their assets.
+        let cyc_a = id("cyc_a");
+        let cyc_b = id("cyc_b");
+        let skel_a = id("skel_a");
+        let skel_b = id("skel_b");
+        let clip_a = id("clip_a");
+        let clip_b = id("clip_b");
+        store.upsert_cooked_owned(
+            cyc_a,
+            CookedAsset::AnimationGraph(subgraph_program(cyc_a, skel_a, clip_a, Some(cyc_b))),
+        );
+        store.upsert_cooked_owned(
+            cyc_b,
+            CookedAsset::AnimationGraph(subgraph_program(cyc_b, skel_b, clip_b, Some(cyc_a))),
+        );
+
+        world
+            .ecs
+            .get_mut::<crate::animation::CharacterAnimator>(actor)
+            .unwrap()
+            .graph = cyc_a;
+        test_reconcile(&mut world, &store, &mut mgr);
+
+        for (uid, kind) in [
+            (cyc_a, Kind::AnimationGraph),
+            (cyc_b, Kind::AnimationGraph),
+            (skel_a, Kind::Mesh),
+            (skel_b, Kind::Mesh),
+            (clip_a, Kind::AnimationClip),
+            (clip_b, Kind::AnimationClip),
+        ] {
+            assert_eq!(mgr.entry(uid, kind).map(|e| e.ref_count), Some(1));
+        }
+        assert_eq!(
+            mgr.entry(leaf_graph, Kind::AnimationGraph)
+                .unwrap()
+                .ref_count,
+            0
+        );
+
+        world.ecs.despawn(actor);
+        test_reconcile(&mut world, &store, &mut mgr);
+        assert_eq!(mgr.stats().active_leases, 0);
+    }
+
+    #[test]
+    fn character_hot_reload_keeps_bound_subgraph_closure_leased() {
+        use crate::fileloader::cooked::CookedAsset;
+
+        let mut world = World::new(WorldId(11));
+        let store = AssetStore::default();
+        let mut mgr = AssetLifecycleManager::default();
+
+        let old_main = id("old_main");
+        let old_sub = id("old_sub");
+        let old_leaf = id("old_leaf");
+        let skel_old = id("skel_old");
+        let skel_old_sub = id("skel_old_sub");
+        let skel_old_leaf = id("skel_old_leaf");
+        let clip_old = id("clip_old");
+        let clip_old_sub = id("clip_old_sub");
+        let clip_old_leaf = id("clip_old_leaf");
+
+        upsert_minimal_rig_and_clip(&store, skel_old, clip_old);
+        upsert_minimal_rig_and_clip(&store, skel_old_sub, clip_old_sub);
+        upsert_minimal_rig_and_clip(&store, skel_old_leaf, clip_old_leaf);
+        store.upsert_cooked_owned(
+            old_main,
+            CookedAsset::AnimationGraph(subgraph_program(
+                old_main,
+                skel_old,
+                clip_old,
+                Some(old_sub),
+            )),
+        );
+        store.upsert_cooked_owned(
+            old_sub,
+            CookedAsset::AnimationGraph(subgraph_program(
+                old_sub,
+                skel_old_sub,
+                clip_old_sub,
+                Some(old_leaf),
+            )),
+        );
+        store.upsert_cooked_owned(
+            old_leaf,
+            CookedAsset::AnimationGraph(subgraph_program(
+                old_leaf,
+                skel_old_leaf,
+                clip_old_leaf,
+                None,
+            )),
+        );
+
+        let actor = world
+            .ecs
+            .spawn(crate::animation::CharacterAnimator::new(old_main))
+            .id();
+
+        // Bind RuntimeAnimator to old_main before switching CharacterAnimator to a new graph.
+        super::super::StreamingActivitySystem(&mut world.ecs);
+        world.ecs.insert_resource(store.clone());
+        let mut bind_schedule = crate::ecs::Schedule::default();
+        bind_schedule.add_systems(crate::animation::bind_characters);
+        bind_schedule.run(&mut world.ecs);
+        world.ecs.remove_resource::<AssetStore>();
+        assert!(
+            world
+                .ecs
+                .get::<crate::animation::RuntimeAnimator>(actor)
+                .is_some()
+        );
+
+        // Switch requested graph to a replacement with a different subgraph while old_main stays bound.
+        let new_main = id("new_main");
+        let new_sub = id("new_sub");
+        let skel_new = id("skel_new");
+        let skel_new_sub = id("skel_new_sub");
+        let clip_new = id("clip_new");
+        let clip_new_sub = id("clip_new_sub");
+        store.upsert_cooked_owned(
+            new_main,
+            CookedAsset::AnimationGraph(subgraph_program(
+                new_main,
+                skel_new,
+                clip_new,
+                Some(new_sub),
+            )),
+        );
+        store.upsert_cooked_owned(
+            new_sub,
+            CookedAsset::AnimationGraph(subgraph_program(
+                new_sub,
+                skel_new_sub,
+                clip_new_sub,
+                None,
+            )),
+        );
+        world
+            .ecs
+            .get_mut::<crate::animation::CharacterAnimator>(actor)
+            .unwrap()
+            .graph = new_main;
+
+        test_reconcile(&mut world, &store, &mut mgr);
+
+        for (uid, kind) in [
+            (new_main, Kind::AnimationGraph),
+            (new_sub, Kind::AnimationGraph),
+            (skel_new, Kind::Mesh),
+            (skel_new_sub, Kind::Mesh),
+            (clip_new, Kind::AnimationClip),
+            (clip_new_sub, Kind::AnimationClip),
+            (old_main, Kind::AnimationGraph),
+            (old_sub, Kind::AnimationGraph),
+            (old_leaf, Kind::AnimationGraph),
+            (skel_old, Kind::Mesh),
+            (skel_old_sub, Kind::Mesh),
+            (skel_old_leaf, Kind::Mesh),
+            (clip_old, Kind::AnimationClip),
+            (clip_old_sub, Kind::AnimationClip),
+            (clip_old_leaf, Kind::AnimationClip),
+        ] {
+            assert_eq!(
+                mgr.entry(uid, kind).map(|e| e.ref_count),
+                Some(1),
+                "expected active hot-reload lease for ({uid}, {kind:?})"
+            );
+        }
+
         world.release_all_leases(&mut mgr);
         assert_eq!(mgr.stats().active_leases, 0);
     }

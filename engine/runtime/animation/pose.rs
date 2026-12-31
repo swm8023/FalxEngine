@@ -1,9 +1,12 @@
 //! Immutable skeleton binding. Hot paths use rig indices and caller-owned pose buffers.
+mod fabrik;
 mod ik;
+mod spring;
 #[cfg(test)]
 mod tests;
+mod twist;
 
-use super::schema::Mask;
+use super::schema::{BoneModifyDef, BoneModifyMode, BoneSpace, Mask};
 use crate::{
     fileloader::cooked::{AnimationClipAsset, TrackProperty},
     foundation::{
@@ -13,9 +16,12 @@ use crate::{
     },
     rig::{Interpolation, Local, Node, Rig},
 };
+pub use fabrik::{FabrikChain, JointLimit};
 use glam::{Mat4, Quat, Vec3, Vec4};
 pub use ik::{Aim, IkTargets, Limb};
+pub use spring::{SpringBoneRig, SpringBoneState};
 use std::ops::Range;
+pub use twist::TwistRig;
 
 #[derive(Clone, Debug)]
 pub struct Skeleton {
@@ -308,6 +314,212 @@ impl Skeleton {
         }
         Ok(())
     }
+
+    pub(super) fn parent_rotation(&self, local: &[Local], bone: usize) -> Quat {
+        let mut rot = Quat::IDENTITY;
+        let mut at = self.rig.nodes[bone].parent;
+        while let Some(i) = at {
+            rot = local[i].rotation * rot;
+            at = self.rig.nodes[i].parent;
+        }
+        rot.normalize()
+    }
+
+    /// Apply procedural local or model-space bone overrides in order, refreshing each
+    /// affected subtree so downstream operations observe the updated FK matrices.
+    pub fn apply_bone_overrides(
+        &self,
+        local: &mut [Local],
+        global: &mut [Mat4],
+        ops: &[BoneOverride],
+    ) -> Result<()> {
+        self.check_buffers(local, global)?;
+        for op in ops {
+            ensure(op.bone < local.len(), "invalid bone override index")?;
+            ensure(
+                (0.0..=1.0).contains(&op.weight)
+                    && op.translation.is_none_or(|t| t.is_finite())
+                    && op
+                        .rotation
+                        .is_none_or(|q| q.is_finite() && q.length_squared() > 1e-10)
+                    && op.scale.is_none_or(|s| s.is_finite()),
+                "invalid bone override parameters",
+            )?;
+        }
+        for op in ops {
+            let w = op.weight;
+            if w <= 0. || (op.translation.is_none() && op.rotation.is_none() && op.scale.is_none())
+            {
+                continue;
+            }
+            match op.space {
+                BoneSpace::Local => {
+                    let bone = &mut local[op.bone];
+                    match op.mode {
+                        BoneModifyMode::Replace => {
+                            if let Some(t) = op.translation {
+                                bone.translation = bone.translation.lerp(t, w);
+                            }
+                            if let Some(r) = op.rotation {
+                                bone.rotation = bone.rotation.slerp(r.normalize(), w).normalize();
+                            }
+                            if let Some(s) = op.scale {
+                                bone.scale = bone.scale.lerp(s, w);
+                            }
+                        }
+                        BoneModifyMode::Add => {
+                            if let Some(t) = op.translation {
+                                bone.translation += t * w;
+                            }
+                            if let Some(r) = op.rotation {
+                                let delta = Quat::IDENTITY.slerp(r.normalize(), w);
+                                bone.rotation = (bone.rotation * delta).normalize();
+                            }
+                            if let Some(s) = op.scale {
+                                bone.scale += s * w;
+                            }
+                        }
+                    }
+                }
+                BoneSpace::Model => {
+                    let parent_mat = self.rig.nodes[op.bone]
+                        .parent
+                        .map_or(Mat4::IDENTITY, |p| global[p]);
+                    if let Some(t) = op.translation
+                        && let Some(parent_inv) = parent_mat.try_inverse()
+                    {
+                        let cur_pos = global[op.bone].w_axis.truncate();
+                        let target_pos = match op.mode {
+                            BoneModifyMode::Replace => cur_pos.lerp(t, w),
+                            BoneModifyMode::Add => cur_pos + t * w,
+                        };
+                        let local_t = parent_inv.transform_point3(target_pos);
+                        if local_t.is_finite() {
+                            local[op.bone].translation = local_t;
+                        }
+                    }
+                    if let Some(r) = op.rotation {
+                        let parent_rot = self.parent_rotation(local, op.bone);
+                        let cur_rot = (parent_rot * local[op.bone].rotation).normalize();
+                        let r = r.normalize();
+                        let target_rot = match op.mode {
+                            BoneModifyMode::Replace => cur_rot.slerp(r, w).normalize(),
+                            BoneModifyMode::Add => {
+                                (Quat::IDENTITY.slerp(r, w) * cur_rot).normalize()
+                            }
+                        };
+                        local[op.bone].rotation = (parent_rot.conjugate() * target_rot).normalize();
+                    }
+                    if let Some(s) = op.scale {
+                        // Refresh this bone's matrix if rotation changed so axis lengths match the new basis.
+                        let current_mat = if op.rotation.is_some() {
+                            let b = local[op.bone];
+                            parent_mat
+                                * Mat4::from_scale_rotation_translation(
+                                    b.scale,
+                                    b.rotation,
+                                    b.translation,
+                                )
+                        } else {
+                            global[op.bone]
+                        };
+                        let cur_scale = Vec3::new(
+                            current_mat.x_axis.truncate().length(),
+                            current_mat.y_axis.truncate().length(),
+                            current_mat.z_axis.truncate().length(),
+                        );
+                        let target_scale = match op.mode {
+                            BoneModifyMode::Replace => cur_scale.lerp(s, w),
+                            BoneModifyMode::Add => cur_scale + s * w,
+                        };
+                        for axis in 0..3 {
+                            if cur_scale[axis] > f32::EPSILON {
+                                local[op.bone].scale[axis] *= target_scale[axis] / cur_scale[axis];
+                            } else {
+                                local[op.bone].scale[axis] = target_scale[axis];
+                            }
+                        }
+                    }
+                }
+            }
+            self.update(local, global, &self.order[self.subtrees[op.bone].clone()])?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoneOverride {
+    pub bone: usize,
+    pub space: BoneSpace,
+    pub mode: BoneModifyMode,
+    pub translation: Option<Vec3>,
+    pub rotation: Option<Quat>,
+    pub scale: Option<Vec3>,
+    pub weight: f32,
+}
+
+impl BoneOverride {
+    pub fn bind(skeleton: &Skeleton, def: &BoneModifyDef) -> Result<Self> {
+        let bone = skeleton.resolve(&def.bone)?;
+        ensure(
+            (0.0..=1.0).contains(&def.weight),
+            "invalid bone override weight",
+        )?;
+        let translation = def
+            .translation
+            .map(|t| -> Result<Vec3> {
+                let v = Vec3::from(t);
+                ensure(v.is_finite(), "non-finite bone override translation")?;
+                Ok(v)
+            })
+            .transpose()?;
+        let rotation = def
+            .rotation
+            .map(|r| -> Result<Quat> {
+                let q = Quat::from_array(r);
+                ensure(
+                    q.is_finite() && q.length_squared() > 1e-10,
+                    "invalid bone override rotation",
+                )?;
+                Ok(q.normalize())
+            })
+            .transpose()?;
+        let scale = def
+            .scale
+            .map(|s| -> Result<Vec3> {
+                let v = Vec3::from(s);
+                ensure(v.is_finite(), "non-finite bone override scale")?;
+                Ok(v)
+            })
+            .transpose()?;
+        Ok(Self {
+            bone,
+            space: def.space,
+            mode: def.mode,
+            translation,
+            rotation,
+            scale,
+            weight: def.weight,
+        })
+    }
+}
+
+/// Clamp unit direction `dir` within a cone of half-angle `max_angle` around unit `axis`.
+pub(super) fn clamp_cone(dir: Vec3, axis: Vec3, max_angle: f32) -> Vec3 {
+    let cos = axis.dot(dir).clamp(-1., 1.);
+    if cos >= max_angle.cos() {
+        return dir;
+    }
+    if max_angle <= 0. {
+        return axis;
+    }
+    let perp = dir
+        .reject_from_normalized(axis)
+        .try_normalize()
+        .unwrap_or_else(|| axis.any_orthonormal_vector());
+    let (sin_a, cos_a) = max_angle.sin_cos();
+    (axis * cos_a + perp * sin_a).normalize()
 }
 
 /// Blend local TRS with a normalized layer weight. For additive layers, apply
@@ -359,5 +571,78 @@ pub fn blend(
             a.scale = a.scale.lerp(b.scale, w);
             a.rotation = a.rotation.slerp(b.rotation, w).normalize();
         }
+    }
+}
+
+/// Apply an additive layer whose rotation delta is composed in character model space
+/// before converting back to local space (UE5 Mesh-Space Additive / AimOffset semantics).
+/// Translation and scale use standard local rest-relative additive blending.
+pub fn blend_mesh_space_additive(
+    skeleton: &Skeleton,
+    base: &mut [Local],
+    layer: &[Local],
+    rest: &[Local],
+    weight: f32,
+    mask: Option<&[f32]>,
+) {
+    let count = skeleton.order.len();
+    if !weight.is_finite()
+        || weight <= 0.
+        || base.len() != count
+        || layer.len() != count
+        || rest.len() != count
+        || mask.is_some_and(|m| m.len() != count)
+    {
+        return;
+    }
+    let weight = weight.min(1.);
+    let mut rest_global_rot = vec![Quat::IDENTITY; count];
+    let mut layer_global_rot = vec![Quat::IDENTITY; count];
+    let mut base_global_rot = vec![Quat::IDENTITY; count];
+    let mut target_global_rot = vec![Quat::IDENTITY; count];
+    let mut dirty = vec![false; count];
+
+    for &i in &skeleton.order {
+        let parent = skeleton.rig.nodes[i].parent;
+        let rest_parent = parent.map_or(Quat::IDENTITY, |p| rest_global_rot[p]);
+        let layer_parent = parent.map_or(Quat::IDENTITY, |p| layer_global_rot[p]);
+        let base_parent = parent.map_or(Quat::IDENTITY, |p| base_global_rot[p]);
+        let target_parent = parent.map_or(Quat::IDENTITY, |p| target_global_rot[p]);
+
+        rest_global_rot[i] = (rest_parent * rest[i].rotation).normalize();
+        layer_global_rot[i] = (layer_parent * layer[i].rotation).normalize();
+        base_global_rot[i] = (base_parent * base[i].rotation).normalize();
+
+        let w = weight * mask.map_or(1., |m| m[i].clamp(0., 1.));
+        let parent_dirty = parent.is_some_and(|p| dirty[p]);
+        if (!w.is_finite() || w <= 0.) && !parent_dirty {
+            target_global_rot[i] = base_global_rot[i];
+            continue;
+        }
+        dirty[i] = true;
+
+        if w.is_finite() && w > 0. {
+            let delta_mesh = (layer_global_rot[i] * rest_global_rot[i].conjugate()).normalize();
+            target_global_rot[i] =
+                (Quat::IDENTITY.slerp(delta_mesh, w) * base_global_rot[i]).normalize();
+
+            let reference = rest[i];
+            let b = layer[i];
+            let a = &mut base[i];
+            a.translation += (b.translation - reference.translation) * w;
+            for axis in 0..3 {
+                let r = reference.scale[axis];
+                let factor = if r.abs() > f32::EPSILON {
+                    a.scale[axis] / r
+                } else {
+                    1.
+                };
+                a.scale[axis] += (b.scale[axis] - r) * factor * w;
+            }
+        } else {
+            target_global_rot[i] = base_global_rot[i];
+        }
+
+        base[i].rotation = (target_parent.conjugate() * target_global_rot[i]).normalize();
     }
 }

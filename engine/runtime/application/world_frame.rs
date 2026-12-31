@@ -261,6 +261,7 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
             scene_extensions,
             crate::animation::bind_characters,
             crate::animation::step_characters,
+            crate::animation::apply_curve_bindings,
             crate::animation::attach_sockets,
             hierarchy::propagate_dirty_transforms,
             validate_world,

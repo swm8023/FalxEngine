@@ -26,9 +26,11 @@ pub const MESH_MAGIC: &[u8; 8] = b"FLXMSH01";
 pub const TEXTURE_MAGIC: &[u8; 8] = b"FLXTEX01";
 pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
 pub const ANIMATION_GRAPH_MAGIC: &[u8; 8] = b"FLXAGR02";
-/// Shared with the graph Cook cache key. V5 replaces FLXAGR01 JSON and
-/// load-time recompilation with the compact FLXAGR02 little-endian binary codec.
-pub const ANIMATION_GRAPH_PLAN_VERSION: u32 = 5;
+/// Shared with the graph Cook cache key. V6 extends FLXAGR02 for V2 PoseGraph
+/// modularity (SubGraph, multi-Machine, CachedPose, BlendList, AimOffset, FABRIK,
+/// Twist, ModifyBone, SpringBone), recursive Expr/curves/SyncGroups, mid-loop
+/// montages, Soft-IK/stretch, weighted root motion, and CurveBindings.
+pub const ANIMATION_GRAPH_PLAN_VERSION: u32 = 6;
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
 const ECS_SCENE_VERSION: u32 = 8;
@@ -1974,6 +1976,7 @@ mod tests {
                         curves: vec![],
                         motion: vec![],
                         motion_bone: None,
+                        sync_group: None,
                     }],
                     states: vec![crate::animation::State {
                         name: "Idle".into(),
@@ -1988,10 +1991,13 @@ mod tests {
                     pose_graph: None,
                     initial: "Idle".into(),
                     transitions: vec![],
+                    machines: vec![],
                     masks: vec![],
                     slots: vec![],
                     actions: vec![],
                     sockets: vec![],
+                    curve_bindings: vec![],
+                    root_motion_blend: Default::default(),
                 })
                 .unwrap(),
             ),

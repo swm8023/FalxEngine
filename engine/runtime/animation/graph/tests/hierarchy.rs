@@ -194,3 +194,63 @@ fn reference_chains_share_one_compiled_pose_and_reject_dangling_or_cyclic_names(
             .contains("cycle")
     );
 }
+
+#[test]
+fn rapid_interrupts_cap_frozen_samples_and_renormalize() {
+    let asset = AssetUid([2; 16]);
+    let count = 24usize;
+    let clips: Vec<_> = (0..count)
+        .map(|i| {
+            json!({
+                "name": format!("c{i}"),
+                "asset": asset,
+                "end": 1.0
+            })
+        })
+        .collect();
+    let states: Vec<_> = (0..count)
+        .map(|i| {
+            json!({
+                "name": format!("S{i}"),
+                "pose": {"kind":"clip","clip":format!("c{i}")}
+            })
+        })
+        .collect();
+    let transitions: Vec<_> = (0..count)
+        .map(|i| {
+            let next = (i + 1) % count;
+            json!({
+                "from": format!("S{i}"),
+                "to": format!("S{next}"),
+                "duration": 1.0,
+                "interrupt": true,
+                "conditions": [{"parameter":"idx","op":"eq","value":{"int":next as i32}}]
+            })
+        })
+        .collect();
+    let src: GraphSource = serde_json::from_value(json!({
+        "uid": AssetUid([7; 16]),
+        "parameters": [{"name":"idx","default":{"int":0}}],
+        "clips": clips,
+        "initial": "S0",
+        "states": states,
+        "transitions": transitions
+    }))
+    .unwrap();
+    let p = Program::compile(src).unwrap();
+    let mut m = Machine::new(&p);
+    for step in 1..=30 {
+        let target = (step % count) as i32;
+        m.set(&p, "idx", Value::Int(target)).unwrap();
+        let mut samples = vec![];
+        m.step(&p, 0.02, &mut samples).unwrap();
+        assert!(m.last_blend.len() <= MAX_FROZEN_SAMPLES);
+        assert!(samples.len() <= MAX_FROZEN_SAMPLES + 1);
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.weight.is_finite() && s.weight > 0.)
+        );
+        close(samples.iter().map(|s| f64::from(s.weight)).sum(), 1.);
+    }
+}

@@ -508,3 +508,324 @@ fn non_uniform_and_mirrored_scale_align_sole_plane_to_slope() {
         }
     }
 }
+
+fn multi_leg_skeleton(leg_offsets: &[(&str, Vec3)], spine_count: usize) -> Skeleton {
+    let make_node = |name: &str, parent, translation: Vec3| Node {
+        name: name.into(),
+        parent,
+        translation: translation.to_array(),
+        rotation: Quat::IDENTITY.to_array(),
+        scale: [1.; 3],
+        mesh: None,
+        skin: None,
+    };
+    let mut nodes = vec![
+        make_node("root", None, Vec3::ZERO),
+        make_node("pelvis", Some(0), Vec3::Y * (1. + SOLE)),
+    ];
+    let mut parent = 1;
+    for i in 0..spine_count {
+        let idx = nodes.len();
+        nodes.push(make_node(
+            &format!("spine_{i}"),
+            Some(parent),
+            Vec3::Y * 0.25,
+        ));
+        parent = idx;
+    }
+    for &(prefix, offset) in leg_offsets {
+        let thigh = nodes.len();
+        nodes.push(make_node(prefix, Some(1), offset));
+        let shin = nodes.len();
+        nodes.push(make_node(
+            &format!("{prefix}_knee"),
+            Some(thigh),
+            -Vec3::Y * 0.5,
+        ));
+        nodes.push(make_node(
+            &format!("{prefix}_foot"),
+            Some(shin),
+            -Vec3::Y * 0.5,
+        ));
+    }
+    Skeleton::new(&Rig {
+        nodes,
+        roots: vec![0],
+        ..Rig::default()
+    })
+    .unwrap()
+}
+
+fn leg_chain(prefix: &str, offset: Vec3) -> LegChain {
+    LegChain {
+        thigh: prefix.into(),
+        shin: format!("{prefix}_knee"),
+        ankle: format!("{prefix}_foot"),
+        pole: (offset + Vec3::new(0., 0.5, 0.6)).to_array(),
+        sole_height: SOLE,
+    }
+}
+
+#[test]
+fn quadruped_four_leg_grounding_adapts_pelvis_and_all_feet_on_slope() {
+    let offsets = [
+        ("fl", Vec3::new(-0.25, 0., 0.5)),
+        ("fr", Vec3::new(0.25, 0., 0.5)),
+        ("bl", Vec3::new(-0.25, 0., -0.5)),
+        ("br", Vec3::new(0.25, 0., -0.5)),
+    ];
+    let skel = multi_leg_skeleton(&offsets, 1);
+    let legs: Vec<LegChain> = offsets
+        .iter()
+        .map(|&(name, off)| leg_chain(name, off))
+        .collect();
+    let ground_node = PoseNodeKind::Ground {
+        input: "motion".into(),
+        pelvis: "pelvis".into(),
+        legs,
+        plant: 0.025,
+        release: 0.08,
+        max_distance: 0.4,
+        max_pelvis: 0.25,
+    };
+    let rig = GroundRig::bind(&skel, &ground_node).unwrap();
+    let mut state = Grounding::default();
+    let mut local = skel.rest.clone();
+    let mut global = vec![Mat4::IDENTITY; local.len()];
+
+    let slope_normal = Vec3::new(0.05, 1., -0.15).normalize();
+    let slope_hit = |p: Vec3| {
+        Some(GroundHit {
+            position: p.with_y(0.15 * p.z - 0.05 * p.x),
+            normal: slope_normal,
+        })
+    };
+
+    skel.fk(&local, &mut global).unwrap();
+    state
+        .solve(
+            &rig,
+            &skel,
+            &mut local,
+            &mut global,
+            Surface::World {
+                model: Mat4::IDENTITY,
+                ground: &slope_hit,
+            },
+            DT,
+        )
+        .unwrap();
+    assert_eq!(state.locked, 4);
+    assert!(
+        state.pelvis < -0.05,
+        "pelvis should drop for lowest back leg: {}",
+        state.pelvis
+    );
+
+    for &(prefix, _) in &offsets {
+        let foot = skel.resolve(&format!("{prefix}_foot")).unwrap();
+        let sole = global[foot].transform_point3(-Vec3::Y * SOLE);
+        let plane_y = 0.15 * sole.z - 0.05 * sole.x;
+        assert!(
+            (sole.y - plane_y).abs() < 1e-4,
+            "{prefix} sole={sole:?} plane_y={plane_y}"
+        );
+        assert!(
+            global[foot]
+                .y_axis
+                .truncate()
+                .normalize()
+                .abs_diff_eq(slope_normal, 1e-4),
+            "{prefix} normal mismatch"
+        );
+    }
+
+    // Small translation along the slope keeps all 4 feet locked with negligible horizontal slip.
+    let shifted = Mat4::from_translation(Vec3::new(0., 0.015, 0.1));
+    local.copy_from_slice(&skel.rest);
+    skel.fk(&local, &mut global).unwrap();
+    state
+        .solve(
+            &rig,
+            &skel,
+            &mut local,
+            &mut global,
+            Surface::World {
+                model: shifted,
+                ground: &slope_hit,
+            },
+            DT,
+        )
+        .unwrap();
+    assert_eq!(state.locked, 4);
+    assert!(state.slip < 1e-4, "quadruped slip={}", state.slip);
+}
+
+#[test]
+fn ground_rig_supports_up_to_eight_legs_and_rejects_nine() {
+    let all_offsets = [
+        ("l0", Vec3::new(-0.3, 0., 0.6)),
+        ("l1", Vec3::new(0.3, 0., 0.6)),
+        ("l2", Vec3::new(-0.3, 0., 0.2)),
+        ("l3", Vec3::new(0.3, 0., 0.2)),
+        ("l4", Vec3::new(-0.3, 0., -0.2)),
+        ("l5", Vec3::new(0.3, 0., -0.2)),
+        ("l6", Vec3::new(-0.3, 0., -0.6)),
+        ("l7", Vec3::new(0.3, 0., -0.6)),
+        ("l8", Vec3::new(0.0, 0., -0.9)),
+    ];
+    let skel = multi_leg_skeleton(&all_offsets, 1);
+    let make_ground = |count: usize| PoseNodeKind::Ground {
+        input: "motion".into(),
+        pelvis: "pelvis".into(),
+        legs: all_offsets[..count]
+            .iter()
+            .map(|&(name, off)| leg_chain(name, off))
+            .collect(),
+        plant: 0.025,
+        release: 0.08,
+        max_distance: 0.35,
+        max_pelvis: 0.15,
+    };
+
+    assert!(GroundRig::bind(&skel, &make_ground(6)).is_ok());
+    let rig_8 = GroundRig::bind(&skel, &make_ground(8)).unwrap();
+    let mut state = Grounding::default();
+    let mut local = skel.rest.clone();
+    let mut global = vec![Mat4::IDENTITY; local.len()];
+    skel.fk(&local, &mut global).unwrap();
+    state
+        .solve(
+            &rig_8,
+            &skel,
+            &mut local,
+            &mut global,
+            Surface::World {
+                model: Mat4::IDENTITY,
+                ground: &floor,
+            },
+            DT,
+        )
+        .unwrap();
+    assert_eq!(state.locked, 8);
+    assert!(GroundRig::bind(&skel, &make_ground(9)).is_err());
+}
+
+#[test]
+fn multi_spine_and_four_leg_gait_distributes_counter_yaw_and_scales_stride() {
+    use super::super::gait::GaitRig;
+    use crate::animation::SpineWeight;
+
+    let offsets = [
+        ("fl", Vec3::new(-0.25, 0., 0.4)),
+        ("fr", Vec3::new(0.25, 0., 0.4)),
+        ("bl", Vec3::new(-0.25, 0., -0.4)),
+        ("br", Vec3::new(0.25, 0., -0.4)),
+    ];
+    let skel = multi_leg_skeleton(&offsets, 3);
+    let legs: Vec<LegChain> = offsets
+        .iter()
+        .map(|&(name, off)| leg_chain(name, off))
+        .collect();
+    let gait_node = PoseNodeKind::Gait {
+        input: "motion".into(),
+        pelvis: "pelvis".into(),
+        spine: String::new(),
+        spines: vec![
+            SpineWeight {
+                bone: "spine_0".into(),
+                weight: 1.,
+            },
+            SpineWeight {
+                bone: "spine_1".into(),
+                weight: 2.,
+            },
+            SpineWeight {
+                bone: "spine_2".into(),
+                weight: 1.,
+            },
+        ],
+        legs: legs.clone(),
+        stride: 1.,
+        yaw: 0.,
+        stride_parameter: None,
+        yaw_parameter: None,
+    };
+    let rig = GaitRig::bind(&skel, &gait_node).unwrap();
+    let mut local = skel.rest.clone();
+    let mut global = vec![Mat4::IDENTITY; local.len()];
+    let mut scratch = IkTargets::default();
+
+    let yaw = 0.8_f32;
+    rig.apply(&skel, &mut local, &mut global, &mut scratch, (1., yaw))
+        .unwrap();
+    skel.fk(&local, &mut global).unwrap();
+
+    let model_yaw = |bone_name: &str, g: &[Mat4]| -> f32 {
+        let idx = skel.resolve(bone_name).unwrap();
+        let fwd = g[idx].z_axis.truncate();
+        fwd.x.atan2(fwd.z)
+    };
+    // Normalized spine weights are [0.25, 0.50, 0.25].
+    assert!((model_yaw("pelvis", &global) - yaw).abs() < 1e-5);
+    assert!((model_yaw("spine_0", &global) - yaw * 0.75).abs() < 1e-5);
+    assert!((model_yaw("spine_1", &global) - yaw * 0.25).abs() < 1e-5);
+    assert!(model_yaw("spine_2", &global).abs() < 1e-5);
+
+    // 4-leg stride scaling adjusts all 4 ankles cleanly without overflow.
+    local.copy_from_slice(&skel.rest);
+    // Give legs a slight bend so stride scaling stays comfortably within reach.
+    let fl_thigh = skel.resolve("fl").unwrap();
+    let bl_thigh = skel.resolve("bl").unwrap();
+    local[fl_thigh].rotation = Quat::from_rotation_x(-0.2);
+    local[bl_thigh].rotation = Quat::from_rotation_x(0.2);
+    rig.apply(&skel, &mut local, &mut global, &mut scratch, (1.25, 0.15))
+        .unwrap();
+    skel.fk(&local, &mut global).unwrap();
+    assert_eq!(scratch.limbs.len(), 4);
+    assert!(global.iter().all(Mat4::is_finite));
+
+    // Legacy single-spine fallback still works when spines is empty.
+    let legacy = PoseNodeKind::Gait {
+        input: "motion".into(),
+        pelvis: "pelvis".into(),
+        spine: "spine_0".into(),
+        spines: vec![],
+        legs: legs.clone(),
+        stride: 1.,
+        yaw: 0.,
+        stride_parameter: None,
+        yaw_parameter: None,
+    };
+    let legacy_rig = GaitRig::bind(&skel, &legacy).unwrap();
+    local.copy_from_slice(&skel.rest);
+    legacy_rig
+        .apply(&skel, &mut local, &mut global, &mut scratch, (1., 0.5))
+        .unwrap();
+    skel.fk(&local, &mut global).unwrap();
+    assert!((model_yaw("pelvis", &global) - 0.5).abs() < 1e-5);
+    assert!(model_yaw("spine_0", &global).abs() < 1e-5);
+
+    // Non-descending spine order is rejected.
+    let bad_spines = PoseNodeKind::Gait {
+        input: "motion".into(),
+        pelvis: "pelvis".into(),
+        spine: String::new(),
+        spines: vec![
+            SpineWeight {
+                bone: "spine_1".into(),
+                weight: 1.,
+            },
+            SpineWeight {
+                bone: "spine_0".into(),
+                weight: 1.,
+            },
+        ],
+        legs,
+        stride: 1.,
+        yaw: 0.,
+        stride_parameter: None,
+        yaw_parameter: None,
+    };
+    assert!(GaitRig::bind(&skel, &bad_spines).is_err());
+}

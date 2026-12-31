@@ -24,7 +24,7 @@ fn motion_instructions_use_plan_inputs_and_source_config_indices() {
     let p = Program::compile(with_nodes(motion_nodes())).unwrap();
     let plan = p.pose_plan.as_deref().unwrap();
     let expected = [
-        (2, PoseOp::Machine),
+        (2, PoseOp::Machine { machine: 0 }),
         (5, PoseOp::Slot { input: 0, slot: 0 }),
         (3, PoseOp::Inertial { input: 1 }),
         (
@@ -39,8 +39,8 @@ fn motion_instructions_use_plan_inputs_and_source_config_indices() {
         (0, PoseOp::Output { input: 4 }),
     ];
     assert_eq!(plan.len(), expected.len());
-    for (&actual, (node, op)) in plan.iter().zip(expected) {
-        assert_eq!(actual, PoseInstruction { node, op });
+    for (actual, (node, op)) in plan.iter().zip(expected) {
+        assert_eq!(*actual, PoseInstruction { node, op });
     }
     let encoded = serde_json::to_vec(&p).unwrap();
     assert_eq!(serde_json::from_slice::<Program>(&encoded).unwrap(), p);
@@ -85,15 +85,22 @@ fn motion_bounds_allow_one_leg_and_unparameterized_gait() {
 }
 
 #[test]
-fn rejects_duplicate_motion_stages_missing_inputs_and_cycles() {
+fn allows_multiple_motion_stages_and_rejects_missing_inputs_and_cycles() {
     for index in [1usize, 3, 4] {
         let mut n = motion_nodes();
         let mut copy = n[index].clone();
         copy["input"] = json!("feet");
-        copy["id"] = json!("duplicate");
-        n[0]["input"] = json!("duplicate");
+        copy["id"] = json!("second_stage");
+        n[0]["input"] = json!("second_stage");
         n.as_array_mut().unwrap().push(copy);
-        assert!(Program::compile(with_nodes(n)).is_err());
+        assert_eq!(
+            Program::compile(with_nodes(n))
+                .unwrap()
+                .pose_plan
+                .unwrap()
+                .len(),
+            7
+        );
 
         for input in ["", "missing", "feet"] {
             let mut n = motion_nodes();
@@ -140,11 +147,16 @@ fn motion_stages_reject_bad_ranges_parameters_and_bones() {
         |v| v["pelvis"] = json!(""),
         |v| v["legs"] = json!([]),
         |v| {
-            let third = json!({
-                "thigh":"ExtraThigh","shin":"ExtraShin","ankle":"ExtraAnkle",
-                "pole":[0,0,1],"sole_height":0
-            });
-            v["legs"].as_array_mut().unwrap().push(third);
+            let legs = v["legs"].as_array_mut().unwrap();
+            for extra in 2..9 {
+                legs.push(json!({
+                    "thigh": format!("Thigh{extra}"),
+                    "shin": format!("Shin{extra}"),
+                    "ankle": format!("Ankle{extra}"),
+                    "pole": [0, 0, 1],
+                    "sole_height": 0.05
+                }));
+            }
         },
         |v| v["legs"][0]["ankle"] = json!(" "),
         |v| v["legs"][0]["shin"] = json!("Root//Shin"),
@@ -162,6 +174,50 @@ fn motion_stages_reject_bad_ranges_parameters_and_bones() {
                 "node {index}, leg case {case}"
             );
         }
+    }
+}
+
+#[test]
+fn multi_leg_quadruped_octopod_and_multi_spine_gait_validate_cleanly() {
+    for leg_count in [4usize, 8] {
+        let mut n = motion_nodes();
+        let legs: Vec<_> = (0..leg_count)
+            .map(|i| {
+                json!({
+                    "thigh": format!("Thigh{i}"),
+                    "shin": format!("Shin{i}"),
+                    "ankle": format!("Ankle{i}"),
+                    "pole": [0, 0, 1],
+                    "sole_height": 0.05
+                })
+            })
+            .collect();
+        n[1]["legs"] = json!(legs);
+        n[4]["legs"] = json!(legs);
+        n[1]["spine"] = json!("");
+        n[1]["spines"] = json!([
+            {"bone": "Spine1", "weight": 0.4},
+            {"bone": "Spine2", "weight": 0.6}
+        ]);
+        assert!(Program::compile(with_nodes(n)).is_ok());
+    }
+
+    // Invalid spines cases.
+    let bad_spines = [
+        json!([]),
+        json!([{"bone": "Spine1", "weight": 0.0}]),
+        json!([{"bone": "Spine1", "weight": -0.5}, {"bone": "Spine2", "weight": 1.0}]),
+        json!([{"bone": "Spine1", "weight": 0.5}, {"bone": "Spine1", "weight": 0.5}]),
+        json!([{"bone": "Root/Hips", "weight": 1.0}]),
+    ];
+    for (case, spines) in bad_spines.into_iter().enumerate() {
+        let mut n = motion_nodes();
+        n[1]["spine"] = json!("");
+        n[1]["spines"] = spines;
+        assert!(
+            Program::compile(with_nodes(n)).is_err(),
+            "bad spines case {case}"
+        );
     }
 }
 

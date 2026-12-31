@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
@@ -20,7 +21,8 @@ async function fixture(t, options) {
 }
 
 test("character fixture adds two independently addressable skinned actors to a copy of small-scene", async t => {
-  const original = await readFile(join("examples/small-scene", scenePath), "utf8");
+  const baseDir = existsSync("examples/small-scene") ? "examples/small-scene" : "../../examples/small-scene";
+  const original = await readFile(join(baseDir, scenePath), "utf8");
   const { scene, graph, read } = await fixture(t);
   const rows = scene.split("[[entities]]").slice(1);
   const actors = rows.filter(row => row.includes('"falx.character_animator"'));
@@ -39,7 +41,7 @@ test("character fixture adds two independently addressable skinned actors to a c
   const descriptor = await read(`assets/meshes/${graph.skeleton}.mesh.toml`);
   assert.ok(descriptor.includes(`geometry = "${graph.skeleton}"`));
   assert.match(scene, /"falx\.animator"/, "legacy node animation stays in the same scene");
-  assert.equal(await readFile(join("examples/small-scene", scenePath), "utf8"), original);
+  assert.equal(await readFile(join(baseDir, scenePath), "utf8"), original);
 });
 
 test("character fixture has a weighted rig and usable keyed poses for all five clips", async t => {
@@ -353,7 +355,7 @@ async function packGraph(t, scenario, locomotion = false) {
   assert.deepEqual(entry.deps.toSorted(), [graph.skeleton, ...graph.clips.map(c => c.asset)].map(hex).sort());
   const payload = decode(entry.payload);
   assert.equal(payload.toString("ascii", 0, 8), "FLXAGR02");
-  assert.equal(payload.readUInt32LE(8), 5);
+  assert.equal(payload.readUInt32LE(8), 6);
   assert.ok(payload.length > 20, "FLXAGR02 payload must include header, checksum and compiled binary body");
   if (scenario) {
     assert.equal(graph.actions.find(a => a.name === "Reload").segments.length, 2);
@@ -426,7 +428,7 @@ async function checkEditorProject(t, scenario) {
       const cooked = await request(`/.falx/cache/${platform}/${graph.uid}.fcook`);
       const program = decode(Buffer.from(await cooked.arrayBuffer()));
       assert.equal(program.toString("ascii", 0, 8), "FLXAGR02");
-      assert.equal(program.readUInt32LE(8), 5);
+      assert.equal(program.readUInt32LE(8), 6);
       assert.ok(program.length > 20);
       programs.push(program);
     }
