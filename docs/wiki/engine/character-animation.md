@@ -1,4 +1,4 @@
-> 摘要：说明角色动画图的创作、导入、Cook、ECS 装配、固定步事件、碰撞与 IK 接口，以及在双编辑器中检查实际姿态的方法。
+> 摘要：说明 FalxEngine 角色动画 V2 架构（`FLXAGR02` v6、`FLXANM02` 量化压缩、`FLXRIG01`、`FLXMRP01` Morph Target、DQS 双四元数蒙皮、宿主机 `ufbx` FBX 导入）、19 种 V2 姿态图节点与多状态机、表达力与 3D 动态 Motion Warping、大规模人群 CPU/GPU 蒙皮优化（URO/BoneLOD/CrowdPosePool/剔除先于蒙皮与单次批处理 Compute Pass）、离线 IK Rig 重定向，以及双端共享的 3D 视口 Gizmo / PIE 实时调试工作台。
 
 # 角色动画图与骨骼运行时
 
@@ -32,17 +32,44 @@ $range = node engine/tools/character-animation/project.mjs --scenario
 
 | 节点 | 执行规则 |
 | --- | --- |
-| 状态机 `machine` | 从当前状态、过渡和 Blend Space 取得基础姿态。多个下游共享一次求解。 |
-| 参考姿态 `rest`、片段 `clip` | 分别取绑定骨架的静止姿态、按状态机主片段当前相位采样的指定片段。附加采样不派发事件，不计算额外位移。 |
-| 动作槽 `slot` | 把当前动作按该槽的遮罩和加法配置叠到输入。未接入的槽仍推进动作逻辑，导入蒙太奇新增的槽需要手动接入。 |
-| 混合 `blend` | A 为基础，B 为目标。使用 0 到 1 的常量或浮点参数，运行时参数值会钳制到该区间。可选择骨骼遮罩，或按参考姿态做加法混合。 |
-| 约束 `ik` | 在连线指定的位置执行模型空间瞄准和双骨约束。后续全身覆盖可能抹去约束。 |
-| 惯性过渡 `inertial` | 上游状态或动作切换时，从已显示姿态和速度衰减到新姿态。时长为 0.01 到 1 秒。 |
-| 步态 `gait` | 沿模型前方调整步幅，转动骨盆时反向补偿脊柱。步幅倍率为 0.25 到 2，偏航角为 −π 到 π 弧度，可绑定浮点参数。 |
-| 接地 `ground` | 固定支撑脚，按腿长可达区间调整骨盆，求解腿部双骨 IK。依赖外部地面查询。 |
-| 输出 `output` | 生成全局骨骼变换，供挂点和蒙皮使用。 |
+| 状态机 `machine` | 从主状态机或 `machines[]` 中指定的次级状态机（如上半身独立状态机）取得基础姿态；多个下游共享一次求解。 |
+| 参考姿态 `rest`、片段 `clip` | 分别取绑定骨架的静止姿态、或采样指定片段（V2 支持独立 `looping` 与 `sync_to_machine` 控制）。 |
+| 动作槽 `slot` | 把当前动作按该槽的遮罩和加法配置叠到输入；支持中段循环蒙太奇（`looping`）与 `NotifyStateTick` 逐帧持续事件。 |
+| 混合 `blend` | A 为基础，B 为目标，支持 0..1 常量/浮点参数、骨骼遮罩、加法混合及 `mesh_space` 模型空间分层混合（消除转身斜歪）。 |
+| 多路切换 `blend_list` | 按整型或布尔参数在多路输入间按指定时长和 `TransitionCurve` 平滑切换（如武器/姿态切换）。 |
+| 缓存姿态 `cached_pose` / `use_cached_pose` | 命名缓存中间姿态并多处复用，避免上游子图重复求值。 |
+| 子动画图 `sub_graph` | 在 Cook 期展开外部 `.animgraph.json` 子图并映射参数，支持模块化动画库复用。 |
+| 瞄准偏移 `aim_offset` | 2D 参数驱动的叠加式上下左右瞄准姿态偏移（支持遮罩与权重参数）。 |
+| 约束 `ik` | 可在姿态图多个位置按 `constraints[]` 子集分阶段求解模型空间 Aim 与双骨 Limb IK（支持 `soft` 软阻尼与 `max_stretch` 拉伸上限）。 |
+| 多骨链表 `fabrik` | 基于 FABRIK 迭代求解多骨链（含 `cone` 锥形与 `hinge` 铰链关节限位）。 |
+| 扭转骨骼 `twist` | 将源骨绕指定轴的扭转分量按权重分发到多节前臂/大腿/颈部扭转骨，消除糖果纸塌陷。 |
+| 程序化修改 `modify_bone` | 在局部或模型空间对指定骨骼执行替换或叠加平移/旋转/缩放。 |
+| 弹簧骨骼 `spring_bone` | 轻量级 Verlet 链式弹簧模拟（头发/披风/挂件），支持重力、风场、最大偏角与球体/胶囊体碰撞。 |
+| 惯性过渡 `inertial` | 上游状态或动作切换时，从已显示姿态和速度衰减到新姿态；支持 `TransitionCurve::Inertialize` 与五次 `Hermite` 等过渡曲线。 |
+| 步态 `gait` | 沿模型前方调整步幅，支持 `spines[]` 多节脊柱权重分摊与 1..=8 条腿链（适配四足/多足生物）。 |
+| 接地 `ground` | 固定支撑脚（1..=8 条腿链），按腿长可达区间调整骨盆，求解腿部双骨 IK，依赖外部地面查询。 |
+| 输出 `output` | 生成全局骨骼变换、曲线绑定结果与 Morph 权重，供挂点、材质与 GPU 蒙皮使用。 |
 
-图中必须恰有一个状态机、一个输出。IK、惯性过渡、步态、接地以及每个动作槽各自最多使用一次，总计不超过 128 个节点。节点 `id` 唯一，输入字段 `input` 或 `a`、`b` 引用上游 ID。`position` 仅用于画布布局。编译从输出端反查依赖，拒绝环路、断线、孤岛、无效名称和错误参数类型。绑定时按最后一次使用分配可复用的姿态缓存。直连链无需额外姿态缓存。
+V2 姿态图取消旧版 128 节点与单例限制，单图最多支持 **512 个节点**、多 `machine`、多阶段 `ik` 及任意多路复用 DAG。节点 `id` 唯一，`position` 仅用于画布布局。编译从输出端反查依赖（含 `use_cached_pose -> cached_pose` 拓扑边），拒绝环路、断线、无效名称和错误参数类型；绑定时按最后一次使用分配可复用的姿态缓存。
+
+状态转移除兼容简单条件列表外，还支持 V2 递归布尔表达式 `expr`（`all` / `any` / `not` / `compare`，支持 `param`、`const`、`remaining_time`、`remaining_ratio`）、5 种过渡曲线 `curve`（`linear`、`ease_in_out`、`cubic`、`hermite`、`inertialize`）、触发器 `auto_reset` 自动复位，以及跨状态 `sync_group` 同步组对齐。
+
+动画曲线通过 `curve_bindings` 在运行时驱动四类目标：`material_param`（零重编驱动 `DynamicMaterial`）、`parameter`（写回动画图参数）、`ik_weight`（动态调节 IK 约束权重）与 `morph`（驱动 BlendShape 表情/变形权重）。
+
+## 压缩、重定向、Morph Target、DQS 与 FBX 资产管线
+
+- **`FLXANM02` 纯 Rust 量化压缩与流式驻留**：Cook 期使用纯 Rust [clip_codec.rs](../../../engine/runtime/fileloader/clip_codec.rs) 和 [anim_compress.rs](../../../engine/tools/resource-build/anim_compress.rs) 按四档精度（`Lossless` / `High` / `Standard` / `Compact`）执行恒定轨剥离、静息轨剔除、Smallest-Three 48-bit 四元数与量化平移/缩放/Morph 压缩，配合 `SampleCursor` 游标加速采样；可在模型 `.meta` 的 `animation_compression` 中按整模型或单片段覆写档位。片段支持 `streaming = true` 按需流式驻留，骨架拓扑采用紧凑二进制 `FLXRIG01` 编码。
+- **离线跨骨架重定向（`IkRig` / `RetargetProfile`）**：通过 `.ikrig.json` 与 `.retarget.json` 定义骨盆、参考姿态偏移与骨骼链映射，使用 `falx-cli retarget` 或编辑器「工具 → 骨架重定向」将动作烘焙为标准 `.anim.toml`，支持骨盆高度比例缩放、旋转增量传递与双骨/FABRIK 末端 IK 精修（见 [retarget.rs](../../../engine/runtime/animation/retarget.rs)）。
+- **稀疏 Morph Target（`FLXMRP01`）与 DQS 双四元数蒙皮**：`MeshAsset` v7 携带可选稀疏 CSR `FLXMRP01` 变形块，`TrackProperty::MorphWeight = 4` 支持动画驱动权重，`MorphState` 按 `overrides > curves > clips > defaults` 优先级合成。统一 8-binding 计算着色器 [skinning.wesl](../../../engine/assets/shaders/system/skinning.wesl) 在单次 Compute Pass 内先后执行顶点 CSR Morph 预变形与骨骼蒙皮（支持传统 64 B/关节 LBS 与 32 B/关节半球对齐 DQS，非均匀/镜像缩放自动回退 LBS），纯 Morph 无骨骼网格（`stride == 0`）同样维护双缓冲速度场顶点缓冲用于 TAA/Motion Blur，且 `SkinBounds` 自动计入 Morph 包络防止错误视锥剔除。
+- **宿主机 `ufbx` FBX 导入**：[import_fbx.rs](../../../engine/tools/resource-build/import_fbx.rs) 仅在非 `wasm32` 宿主机编译并解析 Binary/ASCII `.fbx`（Y-up/米制归一化、`PreRotation`/`PostRotation`、>4 权重裁剪、BlendShape 与多 AnimStack 烘焙），`falx-runtime`、`wasm32` 与 Android 端始终保持 100% 纯 Rust 零 C/C++ 依赖。
+
+## 3D 动画工作台与非破坏性 PIE 实时调试
+
+- **3D 视口 Gizmo 叠层与骨骼树**：WebGPU 与 Windows 桌面端共享 `editor_animation_graph` 协议，[overlay.rs](../../../engine/editor/service/animation_graph/overlay.rs) 随预览快照输出相机矩阵、投影关节、遮罩 `0..1` 权重、挂点、IK 目标/极点/瞄准与 SpringBone 碰撞体；[ViewportGizmoOverlay.tsx](../../../engine/editor/ui/src/panels/animation/ViewportGizmoOverlay.tsx) 在透明 3D 视口上绘制骨骼线框、遮罩热图与可拖拽 RGB 平移/旋转 Gizmo（单次拖拽合并为单个 Undo 步），并与层级搜索型 [BoneTreePicker.tsx](../../../engine/editor/ui/src/panels/animation/BoneTreePicker.tsx) 悬停高亮双向联动。
+- **预览测试地形与 60 秒历史**：[terrain.rs](../../../engine/editor/service/animation_graph/terrain.rs) 提供 `Flat`、`Slope`、`Stairs`、`Wall` 四类程序化测试地形网格与解析高度场，预览历史时长上限由 10 秒放宽至 **60 秒**；「工具」面板统一集成地形预设、实时 Morph 滑块与 Linear/DQS 切换、`FLXANM02` 压缩档位对比与即时重 Cook，以及离线骨架重定向。
+- **非破坏性 PIE 实时调试**：Play 运行期间切换到动画图标签不再终止 `WORLD_PLAY`，工作台自动进入只读 `LIVE PIE` 模式，按 125 ms 轮询选中角色实例并保留 180 帧暂停回看历史，在状态图、姿态图与诊断面板实时高亮活跃状态、过渡进度、活跃/剪枝节点与分支权重。
+- **高效图与曲线编辑**：状态图支持可折叠 `StateGroup` 分组容器与双击下钻；2D 混合空间使用交互式 Delaunay [BlendSpaceCanvas.tsx](../../../engine/editor/ui/src/panels/animation/BlendSpaceCanvas.tsx)（拖拽样点、片段拖放、网格吸附、滚轮缩放）；时间轴支持展开多曲线 Bezier [CurveGraphEditor.tsx](../../../engine/editor/ui/src/panels/animation/CurveGraphEditor.tsx) 及内联 `CurveBinding` 编辑；姿态图支持独立弹出窗口、Shift 框选多节点移动、Ctrl+C/V 子图复制粘贴、右键菜单添加全部 V2 节点及仅本地保存的编辑器注释框。
+- **姿态 PNG 缩略图**：工程服务 [animation_thumbnail.rs](../../../engine/tools/cli/animation_thumbnail.rs) 为 `AnimationClip` 与 `AnimationGraph` 离屏软件蒙皮并渲染 128×128 姿态 PNG，通过 `GET /.falx/thumbnails/<uid>.png` 提供给双端资源浏览器。
 
 预览和 Play 诊断中的「姿态图」按执行顺序列出节点，显示上次求解的局部权重、跳过的节点与额外缓冲数量。状态机与动作的采样权重在进入图之前计算。关闭某条视觉分支不取消动作，也不会吞掉通知或根运动。改变玩法行为应使用取消或阻塞槽。需要回看原始片段时，在「片段」中选择目标即可隔离姿态图。
 
@@ -52,9 +79,9 @@ $range = node engine/tools/character-animation/project.mjs --scenario
 
 腿链按大腿、小腿、脚踝的顺序绑定，可配置一至两条。`pole` 是模型空间膝盖朝向参考点，`sole_height` 是踝关节到脚底的高度。使用 Y 轴向上、Z 轴向前的模型。脚底高度不超过 `plant` 时建立接触，超过 `release` 时释放。丢失地面、坡度超过 60°、目标偏移或根位置突变超过 `max_distance` 也会释放。`max_pelvis` 限制骨盆的垂直修正。锁点存于角色根的父空间，查询会刷新支撑高度。
 
-含惯性或接地的图在编辑器中从零点按 60 Hz 重建，地面是 Y = 0 平面，最多回放 10 秒。查看更长动作可以切成单片段，台阶和真实阻挡请用 Play 检查。把 `speed` 设为 1，分别定位到 0.125 和 0.625 秒。修改 `stride`、`yaw` 或旁路接地，检查运动质量中的锁脚数、持续锁定期间的最大水平滑移、骨盆偏移、相邻求解的最大关节角变化和惯性残量。手部误差取动态肢体 IK 末端到目标的最大距离。Play 同时显示本步意图与实际运动的平面距离差和偏航差。
+含惯性或接地的图在编辑器中从零点按 60 Hz 重建，支持 Flat / Slope / Stairs / Wall 预览测试地形，最多回放 **60 秒**。查看更长动作可以切成单片段，真实场景阻挡可在 Play 与 `LIVE PIE` 模式下直接检查。把 `speed` 设为 1，分别定位到 0.125 和 0.625 秒。修改 `stride`、`yaw` 或旁路接地，检查运动质量中的锁脚数、持续锁定期间的最大水平滑移、骨盆偏移、相邻求解的最大关节角变化和惯性残量。手部误差取动态肢体 IK 末端到目标的最大距离。Play 同时显示本步意图与实际运动的平面距离差和偏航差。
 
-玩法可以调用 `player.play_warped("Roll", Motion { translation: [0., 0., 1.5], yaw: 0.3 }, 0.15, 1.)`。表示从播放第 0.15 秒开始适配，到第 1 秒希望相对动作起始朝向前进 1.5 个单位、转动 0.3 弧度。只支持带至少两个显式运动键的正向非循环单片段动作。目标 Y 传 0，高度沿用原曲线。取消、跳段或失去根运动控制权会停止适配。控制器决定实际位移，遇阻后不补走被拒绝的距离。
+玩法可以调用 `player.play_warped("Roll", Motion { translation: [0., 0., 1.5], yaw: 0.3 }, 0.15, 1.)`（以及支持 3D Y 轴爬墙/跳台目标、动态 `update_warp_target` 与 `motion_bone` 轨迹提取，还支持 `play_with_rate` 变速播放和 `root_motion_blend = weighted` 权重混合根运动）。取消、跳段或失去根运动控制权会停止适配。控制器决定实际位移，遇阻后不补走被拒绝的距离。
 
 自建播放器通过 `solve_on(model, &ground)` 提供同一父空间下的角色变换和地面查询。`solve()` 不提供地面。重生或传送后可调用 `reset_pose_history()`。挂点事件使用步前历史独立补采，避免改变主姿态的惯性和锁脚状态。实现见 [步态](../../../engine/runtime/animation/player/gait.rs)、[接地](../../../engine/runtime/animation/player/grounding.rs)、[惯性](../../../engine/runtime/animation/player/inertia.rs) 和 [根运动窗口](../../../engine/runtime/animation/timeline/warp.rs)。
 
@@ -70,8 +97,8 @@ $range = node engine/tools/character-animation/project.mjs --scenario
 
 - glTF 和 GLB 可同时含网格和动作，也可只含动作。独立 `.anim.toml` 保留目标路径、原节点索引、插值方式和关键帧数据。旧版缺字段时按无索引、线性插值处理。重导入优先匹配唯一原名，再匹配唯一轨道内容。遇到歧义，分开执行改名和改关键帧两次导入。
 - `.animgraph.json` 自带 UID。`skeleton` 引用含 Rig 的几何子资产，`clips[].asset` 引用动作子资产。多个命名片段可以切自同一动作。`start` 与 `end` 使用源文件绝对秒，标记、事件、曲线和动作段使用片段内相对秒。重名骨骼使用从根开始的完整路径，例如 `Root/Hips/Spine`。
-- `Program::compile` 检查参数、条件、状态、采样点、遮罩、槽和时间范围，生成索引、二维三角形与动作计划。Cook 还会用真实骨架与各轨道做绑定检查。图以 `AnimationGraph` 资源写入包，`FLXAGR01` 后保存编译计划与图源。加载时重编译比对，避免执行损坏的索引。图引用的网格与片段也参与依赖分析和驻留管理。
-- 当前计划用 `plan_version = 4` 和独立的 `animgraph4` 缓存标识。显式姿态图同时保存拓扑排序后的 `pose_plan`。原版无版本包读取图源并重新编译。V2、V3 和 V4 包必须与重新编译的完整执行计划一致。V3 起可保存姿态图，V4 起可使用惯性、步态和接地。版本不符、损坏的索引或不合法的引用都会报错。
+- `Program::compile` 检查参数、条件、表达式、多状态机、状态、采样点、遮罩、槽、曲线绑定与时间范围，生成索引、二维三角形、子图展开与动作计划。Cook 还会用真实骨架与各轨道做绑定检查。图以 `AnimationGraph` 资源写入包，采用 **`FLXAGR02`（v6）** 二进制格式保存完整编译计划与 V2 图源；旧版 `.animgraph.json` 可用幂等命令 `falx-cli migrate-animation --directory <project>`（支持 `--dry-run`）一次性迁移至 V2。
+- 渲染侧对蒙皮管线采用 **先视锥剔除后蒙皮 + 单次批处理 Compute Pass + 静止角色跳过派发**，并为 AlphaClip / WPO / PDO 材质补全 `velocity_skinned` 变形速度场；高刷屏（120/144/240 Hz）下基于固定步 `alpha` 执行姿态渲染插值；大规模人群同时启用平铺连续数组 `Skeleton` + `FkCache` 脏子树前向运动学 + 4-wide `nlerp` + ECS `Query::par_iter_mut` 多线程并行、屏幕占比自适应 URO、CPU 骨骼 LOD 与 `CrowdPosePool` 共享池。
 - Web 与 Windows 共用 `editor_animation_graph` 的校验、回读、保存准备、预览和 Play 检视。写盘走工程服务的基线校验及热更新。预览使用模型世界的独立 Player，从起点重放到指定时间，事件只供显示。预览世界为当前图的骨架和片段持有去重的 CPU 资源租约。切换时先申请新依赖，再释放原有依赖，退出预览时由所在世界回收。工作台按每批最多 6 个资源加载，切页后停止提交后续批次，为桌面端的输入和渲染保留请求容量。
 
 ## ECS 装配与执行次序
@@ -86,7 +113,7 @@ $range = node engine/tools/character-animation/project.mjs --scenario
 | 对象 | 组件及约定 |
 | --- | --- |
 | 角色根 | `CharacterAnimator` 保存配置，与 `falx.animator` 互斥。`RuntimeAnimator` 持有独立 Player、事件和实际位移，运行状态不落盘。 |
-| 可换装部件 | 给直属子网格添加 `"falx.skin_part" = { skin = 0 }`。关节按当前显示 LOD 的 Rig 重映射，主骨架和各部件可以有不同的关节排列。 |
+| 可换装部件 | 给直属子网格添加 `"falx.skin_part" = { skin = 0, skin_mode = "linear" }`（支持 `"dual_quaternion"` DQS 双四元数蒙皮）。关节按当前显示 LOD 的 Rig 重映射，主骨架和各部件可以有不同的关节排列；可选挂载 `MorphWeights` 驱动表情/变形。 |
 | 装备挂点 | 给直接子实体添加 `"falx.socket_binding" = { socket = "Muzzle" }`。Play 时该实体局部变换由挂点接管。装备自身的缩放和美术偏移可放在下一层。 |
 
 世界调度先处理场景和玩法输入，再绑定角色，按 60 Hz 推进状态机、槽、事件和运动。单帧最多补算 8 步，超出部分舍弃。基础姿态支持 Clip、布尔选择、1D 和 2D 混合。槽从下到上叠加，可指定子树遮罩或相对参考姿态的加法。运动由显式曲线或运动骨骼提取。`CharacterController::move_root` 负责裁决实际位移，受阻后不追补。默认控制器自由移动，`MovementBounds` 可限定角色中心范围。需要碰撞扫描或地面信息时在世界中替换 `CharacterPhysics` 的实现，传入的根位姿和查询位置均用根的父空间。

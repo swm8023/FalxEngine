@@ -79,8 +79,8 @@ Windows 的[会话时钟](../../../engine/launchers/editor-win/session.rs)在视
 
 工程目录下的资产分为两类：
 
-- **原生 TOML 资产**（`.scene.toml`、`.ui.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`）：文件内直接嵌入 `uid`，不生成 `.meta`。Web 编辑器在引导期即可直接解析并在内存中使用。
-- **外部原始资产**（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`）：后端启动时流式扫描磁盘（不将整个工程读入内存），自动补齐伴生 `.meta` 文件并登记到 `.falx/registry.json`。
+- **原生文本资产**（`.scene.toml`、`.ui.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`、`.animgraph.json`、`.ikrig.json`、`.retarget.json`）：文件内直接嵌入 `uid` 或结构化定义，不生成 `.meta`。Web 编辑器在引导期即可直接解析并在内存中使用。
+- **外部原始资产**（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`，以及宿主机专用的 `.fbx`）：后端启动时流式扫描磁盘（不将整个工程读入内存），自动补齐伴生 `.meta` 文件并登记到 `.falx/registry.json`（`.fbx` 由 `falx-build` 宿主机 `ufbx` 在 Cook 期转码，`falx-runtime`/`wasm32`/Android 保持 100% 纯 Rust）。
 
 构建与服务端通过 [DiskCooker](../../../engine/tools/resource-build/cook.rs) 维护按平台隔离的磁盘缓存 `.falx/cache/<platform>/<uid>.fcook` 与校验索引 `.falx/cache/<platform>/index.json`（`<platform>` 为 `web`、`pc` 或 `android`）：
 
@@ -97,13 +97,13 @@ Windows 的[会话时钟](../../../engine/launchers/editor-win/session.rs)在视
 
 模型检查器的“材质变体”把选择写到 `model.active_variant`，影响整个模型。[构建器](../../../engine/tools/resource-build/cook.rs) 优先应用单独指定的材质槽，其次查找所选变体的映射。未映射的图元沿用原始材质。内嵌材质只读，点击“提取”后，编辑器生成独立的 `.material.toml`，并在模型的 `.meta` 中用 `extracted_to` 记录新 UID。双击提取的材质即可在[材质面板](../../../engine/editor/ui/src/panels/MaterialInspector2.tsx) 编辑。源模型和已有 UID 保持不变。
 
-[资源浏览器](../../../engine/editor/ui/src/panels/ContentBrowserPanel.tsx) 默认折叠模型。点击缩略图右侧的箭头可展开网格、材质、贴图和动作。搜索和类型筛选也能找到折叠的子资产。主资源对应第一个网格。各网格的[缩略图](../../../engine/tools/cli/mesh_thumbnail.rs) 按需生成，缓存在 `.falx/thumbnails/<uid>.png`。
+[资源浏览器](../../../engine/editor/ui/src/panels/ContentBrowserPanel.tsx) 默认折叠模型。点击缩略图右侧的箭头可展开网格、材质、贴图和动作。搜索和类型筛选也能找到折叠的子资产。主资源对应第一个网格。各网格的[缩略图](../../../engine/tools/cli/mesh_thumbnail.rs)与动画片段/动画图的[姿态缩略图](../../../engine/tools/cli/animation_thumbnail.rs) 按需生成，统一缓存在 `.falx/thumbnails/<uid>.png`。
 
 [缩略图管线](../../../engine/editor/ui/src/core/thumbnailPipeline.ts) 独立于场景资源队列。大目录的网格和列表只挂载视区及其附近的行。未命中缓存的卡片在视区停留 80 ms 后才发起请求，最多并发 4 个，按 UID 和内容哈希复用，最多保留 256 个结果。卡片离开视区、检查器切换或工程重置时释放请求，最后一个消费者离开后取消读取。状态栏单独订阅计数。工程服务允许缓存命中直接返回，同一工程同时只生成一张冷缩略图，索引序列化和落盘在工程写锁之外完成。
 
-[模型元数据](../../../engine/tools/resource-build/meta.rs) 中的 `model.info` 记录蒙皮名称、关节列表、绑定网格、带权重的图元数量、是否提供逆绑定矩阵，以及动作名称、时长、轨道数和关键帧总数。模型检查器读取这些摘要，无需逐段构建动作缓存。旧版 `.meta` 缺少摘要时，[编辑器服务](../../../engine/tools/cli/project_server.rs) 在检查模型时解析源文件，重新导入后写入摘要。
+[模型元数据](../../../engine/tools/resource-build/meta.rs) 中的 `model.info` 记录蒙皮名称、关节列表、绑定网格、带权重的图元数量、是否提供逆绑定矩阵，以及动作名称、时长、轨道数和关键帧总数；`model.animation_compression` 记录整模型与逐片段的 `FLXANM02` 压缩档位（`lossless` / `high` / `standard` / `compact`）。模型检查器读取这些摘要，无需逐段构建动作缓存。旧版 `.meta` 缺少摘要时，[编辑器服务](../../../engine/tools/cli/project_server.rs) 在检查模型时解析源文件，重新导入后写入摘要。
 
-[构建器](../../../engine/tools/resource-build/cook.rs) 按原有 UID 分别缓存网格和动作片段。构建版本 6 会重新生成旧版缓存。网格可携带场景根、节点层级、关节表、逆绑定矩阵和顶点权重。动作目录从访问器读取时长与关键帧数，打开模型时无需解码所有动作。选中片段后，[预览控制器](../../../engine/editor/ui/src/core/motion.ts) 请求该片段的构建产物。顺序播放和全部循环会按筛选结果预取下一段。切换模型或片段后，晚到的旧请求不能改变当前姿态。
+[构建器](../../../engine/tools/resource-build/cook.rs) 按原有 UID 分别缓存网格（`MeshAsset` v7，含二进制 `FLXRIG01` 骨架与可选稀疏 `FLXMRP01` Morph Target）、量化动作片段（`FLXANM02`）与编译动画图（`FLXAGR02` v6）。动作目录从访问器读取时长与关键帧数，打开模型时无需解码所有动作。选中片段后，[预览控制器](../../../engine/editor/ui/src/core/motion.ts) 请求该片段的构建产物。顺序播放和全部循环会按筛选结果预取下一段。切换模型或片段后，晚到的旧请求不能改变当前姿态。
 
 在资源浏览器双击模型可查看完整角色。双击内嵌网格可单独查看该部件，双击动作会打开所属模型并播放。动作页的搜索框决定播放范围。停止会回到当前片段起点，恢复绑定姿态会解除动画驱动。骨骼页和视口可以相互定位关节，部件页可单独控制网格显隐。
 
@@ -114,7 +114,7 @@ Root Motion 默认关闭，预览会抵消运动根节点相对片段起点的�
 缓存构建版本从 4 升到 5 后，旧缓存会在下次请求时自动重建。所有经 [cook.rs](../../../engine/tools/resource-build/cook.rs) 落盘或打入 `.fpak` v3 的 `.fcook` 文件遵循统一编码规则：
 
 - 当原始 Cooked 载荷长度不小于 `128` 字节，且经 RFC 8878 zstd（level `3`）压缩后满足 `16 + compressed.len() < raw.len()` 时，写入 Falx 统一的 16 字节封装头及压缩帧：
-  - 字节 `0..8`：魔数 `FLXZ0001`（与 `FLXSCN03`、`FLXMSH01`、`FLXTEX01`、`FLXIBL01`、`FLXMAT01`、`FLXANM01`、`FLXPACK1` 保持一致的 8 字节 `FLX*` 自描述前缀）。
+  - 字节 `0..8`：魔数 `FLXZ0001`（与 `FLXSCN03`、`FLXMSH01`、`FLXTEX01`、`FLXIBL01`、`FLXMAT01`、`FLXANM02`、`FLXAGR02`、`FLXRIG01`、`FLXMRP01`、`FLXPACK1` 保持一致的 8 字节 `FLX*` 自描述前缀）。
   - 字节 `8..16`：`u64` 小端原始未压缩字节长度，供解码端一次性精准预分配输出缓冲。
   - 字节 `16..`：标准 RFC 8878 zstd 压缩帧。
 - 极小或不可压缩载荷保持原始未压缩 `FLX*` 字节，不产生负压缩开销。
