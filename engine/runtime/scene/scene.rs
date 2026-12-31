@@ -286,6 +286,11 @@ impl World {
         ecs.insert_resource(streaming::level::MountedFiles::default());
         let instance_id = WorldInstanceId::next();
         crate::volume::init(&mut ecs, instance_id);
+        {
+            let mut volumes = ecs.resource_mut::<crate::volume::Volumes>();
+            components::volume_bindings::register_builtin_targets(volumes.targets_mut());
+            crate::environment::render_params::register_consumers(&mut volumes);
+        }
         Self {
             post_process: Default::default(),
             bypass_post_process: false,

@@ -4,14 +4,20 @@
 //! the current World settings (including edits made by gameplay), and feed them
 //! to the regular evaluator. Extraction only returns copies for the renderer.
 use crate::{
-    foundation::{Error, Result},
-    scene::GlobalRenderParams,
+    ecs::{Entity, Resource},
+    foundation::{Error, Result, ViewId},
+    render::PostProcessSettings,
+    scene::{GlobalRenderParams, World},
     volume::{
-        Baseline, CompiledTable, Definition, FieldDefinition, Operation, Slot, SlotValue, Snapshot,
-        TypeKey, Value,
+        Baseline, CompiledTable, Definition, FieldDefinition, GroupId, Operation, Slot, SlotValue,
+        Snapshot, TypeKey, Value, VolumeConsumer, VolumeTarget, Volumes,
     },
 };
-use std::sync::LazyLock;
+use smallvec::SmallVec;
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
 
 mod post_process;
 mod view;
@@ -133,6 +139,169 @@ impl GlobalRenderSlots {
             )?),
             ..*params
         })
+    }
+}
+
+#[derive(Resource, Default)]
+struct RenderParamsCache {
+    generation: u64,
+    post_slots: Option<Arc<PostProcessSlots>>,
+    post_baseline: PostProcessSettings,
+    effective_globals: Option<GlobalRenderParams>,
+}
+
+#[derive(Default)]
+struct RenderParamsConsumer {
+    generation: u64,
+    post_slots: Option<Arc<PostProcessSlots>>,
+    global_slots: Option<Arc<GlobalRenderSlots>>,
+    last_post: Option<PostProcessSettings>,
+    last_globals: Option<GlobalRenderParams>,
+}
+
+impl RenderParamsConsumer {
+    fn ensure_slots(&mut self, table: &CompiledTable) -> Result<()> {
+        if self.generation != table.generation()
+            || self.post_slots.is_none()
+            || self.global_slots.is_none()
+        {
+            self.post_slots = Some(Arc::new(PostProcessSlots::new(table)?));
+            self.global_slots = Some(Arc::new(GlobalRenderSlots::new(table)?));
+            self.generation = table.generation();
+            self.last_post = None;
+            self.last_globals = None;
+        }
+        Ok(())
+    }
+}
+
+impl VolumeConsumer for RenderParamsConsumer {
+    fn validate_table(&self, table: &CompiledTable) -> Result<()> {
+        PostProcessSlots::new(table)?;
+        GlobalRenderSlots::new(table)?;
+        Ok(())
+    }
+
+    fn view_groups(&self, table: &CompiledTable, out: &mut SmallVec<[GroupId; 16]>) {
+        if let Ok(group) = table.group_id(POST_PROCESS) {
+            out.push(group);
+        }
+    }
+
+    fn sync_baselines(
+        &mut self,
+        world: &World,
+        table: &CompiledTable,
+        table_changed: bool,
+        bases: &mut [Baseline],
+        diagnostics: &mut Vec<String>,
+    ) -> bool {
+        if let Err(e) = self.ensure_slots(table) {
+            diagnostics.push(e.0);
+            return false;
+        }
+        let mut changed = false;
+        if table_changed || self.last_post != Some(world.post_process) {
+            self.last_post = Some(world.post_process);
+            if let Some(slots) = &self.post_slots {
+                match slots.baseline(&world.post_process) {
+                    Ok(b) => bases[slots.fog.group().index()] = b,
+                    Err(e) => diagnostics.push(e.0),
+                }
+            }
+            changed = true;
+        }
+        if table_changed || self.last_globals != Some(world.global_params) {
+            self.last_globals = Some(world.global_params);
+            if let Some(slots) = &self.global_slots {
+                match slots.baseline(&world.global_params) {
+                    Ok(b) => bases[slots.wind.group().index()] = b,
+                    Err(e) => diagnostics.push(e.0),
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn on_published(
+        &mut self,
+        world: &mut World,
+        table: &CompiledTable,
+        results: &HashMap<(VolumeTarget, GroupId), Arc<Snapshot>>,
+        diagnostics: &mut Vec<String>,
+    ) {
+        let effective_globals = self
+            .global_slots
+            .as_ref()
+            .and_then(|slots| {
+                results
+                    .get(&(VolumeTarget::World, slots.wind.group()))
+                    .map(|sample| slots.extract(&world.global_params, sample))
+            })
+            .transpose()
+            .unwrap_or_else(|e| {
+                diagnostics.push(e.0);
+                None
+            });
+        if world.ecs.get_resource::<RenderParamsCache>().is_none() {
+            world.ecs.init_resource::<RenderParamsCache>();
+        }
+        let mut cache = world.ecs.resource_mut::<RenderParamsCache>();
+        if cache.generation != table.generation() {
+            cache.generation = table.generation();
+            cache.post_slots = self.post_slots.clone();
+        }
+        cache.post_baseline = world.post_process;
+        cache.effective_globals = effective_globals;
+    }
+
+    fn on_reset(&mut self, world: &mut World) {
+        self.generation = 0;
+        self.post_slots = None;
+        self.global_slots = None;
+        self.last_post = None;
+        self.last_globals = None;
+        if let Some(mut cache) = world.ecs.get_resource_mut::<RenderParamsCache>() {
+            *cache = RenderParamsCache::default();
+        }
+    }
+}
+
+pub(crate) fn register_consumers(volumes: &mut Volumes) {
+    volumes.register_consumer(RenderParamsConsumer::default());
+}
+
+impl World {
+    /// Renderer adapter. Supply the actual limits exactly once at extraction.
+    pub fn volume_post_process(
+        &self,
+        view: ViewId,
+        camera: Entity,
+        limits: ViewLimits,
+    ) -> Result<Option<ViewPostProcess>> {
+        let volumes = self.volumes();
+        let Some(cache) = self.ecs.get_resource::<RenderParamsCache>() else {
+            return Ok(None);
+        };
+        let Some(slots) = cache.post_slots.as_ref() else {
+            return Ok(None);
+        };
+        let Some(h) = self.entity_handle(camera) else {
+            return Ok(None);
+        };
+        let target = VolumeTarget::View(view, h);
+        volumes
+            .snapshot(target, slots.fog.group())
+            .map(|sample| slots.extract(&cache.post_baseline, sample, limits))
+            .transpose()
+    }
+
+    pub fn effective_global_params(&self) -> GlobalRenderParams {
+        self.ecs
+            .get_resource::<RenderParamsCache>()
+            .and_then(|c| c.effective_globals)
+            .unwrap_or(self.global_params)
     }
 }
 

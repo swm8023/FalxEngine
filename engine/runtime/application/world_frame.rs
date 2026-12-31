@@ -283,6 +283,7 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
                 animation::step_streamed,
                 crate::binding::collect_changes,
                 publish_volumes,
+                hierarchy::propagate_resolved_poses,
                 lod_cut::systems(),
                 crate::animation::commit_palettes,
                 demand::systems(),

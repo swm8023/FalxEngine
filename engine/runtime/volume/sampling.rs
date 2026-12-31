@@ -108,42 +108,15 @@ struct LocalKey {
 }
 
 /// Summary of what changed on this frame so binding execution can skip clean targets.
-#[derive(Default, Clone, Debug)]
-pub(crate) struct FrameInvalidation {
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct FrameInvalidation<'a> {
     pub full: bool,
     pub weather_changed: bool,
     pub hour_changed: bool,
     pub spatial_globals: u32,
     pub spatial_locals: u32,
-    pub animated: Vec<bool>,
-    pub weather_variants: Vec<bool>,
-}
-
-impl FrameInvalidation {
-    pub fn group_dirty(&self, group_index: usize, layer_mask: u32, local: bool) -> bool {
-        if self.full {
-            return true;
-        }
-        if layer_mask & self.spatial_globals != 0 {
-            return true;
-        }
-        if local && layer_mask & self.spatial_locals != 0 {
-            return true;
-        }
-        if self.hour_changed && self.animated.get(group_index).copied().unwrap_or(true) {
-            return true;
-        }
-        if self.weather_changed
-            && self
-                .weather_variants
-                .get(group_index)
-                .copied()
-                .unwrap_or(true)
-        {
-            return true;
-        }
-        false
-    }
+    pub animated: &'a [bool],
+    pub weather_variants: &'a [bool],
 }
 
 #[derive(Default)]
@@ -231,6 +204,94 @@ impl Cache {
     pub fn track_samples(&self) -> u64 {
         self.tracks.samples() - self.tracks_before
     }
+
+    pub fn get_global_snapshot(
+        &self,
+        base: Base,
+        mask: u32,
+        scope: VolumeTarget,
+    ) -> Option<Arc<Snapshot>> {
+        self.global_samples
+            .get(&GlobalSampleKey {
+                globals: GlobalKey { base, mask },
+                scope,
+            })
+            .map(|(_, s)| s.clone())
+    }
+
+    pub fn get_local_snapshot(
+        &self,
+        base: Base,
+        mask: u32,
+        position: [u32; 3],
+        scope: VolumeTarget,
+    ) -> Option<Arc<Snapshot>> {
+        self.local_samples
+            .get(&LocalKey {
+                globals: GlobalKey { base, mask },
+                position,
+                scope,
+            })
+            .map(|(_, s)| s.clone())
+    }
+
+    pub fn get_global_prefix(&self, base: Base, mask: u32) -> Option<&GlobalPrefix> {
+        self.prefixes
+            .get(&GlobalKey { base, mask })
+            .map(|(_, p)| p)
+    }
+
+    pub fn get_global_slot(
+        &self,
+        slot: Slot<Value>,
+        base: &Value,
+        mask: u32,
+        scope: VolumeTarget,
+    ) -> Option<&SlotSnapshot> {
+        self.global_slots
+            .get(&GlobalSampleKey {
+                globals: GlobalKey {
+                    base: Base::binding(slot, base),
+                    mask,
+                },
+                scope,
+            })
+            .map(|(_, s)| s)
+    }
+
+    pub fn get_local_slot(
+        &self,
+        slot: Slot<Value>,
+        base: &Value,
+        mask: u32,
+        position: [u32; 3],
+        scope: VolumeTarget,
+    ) -> Option<&SlotSnapshot> {
+        self.local_slots
+            .get(&LocalKey {
+                globals: GlobalKey {
+                    base: Base::binding(slot, base),
+                    mask,
+                },
+                position,
+                scope,
+            })
+            .map(|(_, s)| s)
+    }
+
+    pub fn get_slot_prefix(
+        &self,
+        slot: Slot<Value>,
+        base: &Value,
+        mask: u32,
+    ) -> Option<&SlotGlobalPrefix> {
+        self.slot_prefixes
+            .get(&GlobalKey {
+                base: Base::binding(slot, base),
+                mask,
+            })
+            .map(|(_, p)| p)
+    }
 }
 
 pub(super) struct Inputs<'a> {
@@ -242,15 +303,6 @@ pub(super) struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
-    pub fn trace(
-        &self,
-        target: VolumeTarget,
-        point: VolumeSamplePoint,
-        base: &Baseline,
-    ) -> Result<VolumeTrace> {
-        self.trace_slot(target, point, base, None)
-    }
-
     pub fn trace_slot(
         &self,
         target: VolumeTarget,
@@ -679,5 +731,135 @@ impl Inputs<'_> {
             .global_affines
             .insert(global_key, (cache.frame, value));
         Ok(value)
+    }
+
+    /// Read-only full-group query that reuses the published frame cache without
+    /// mutating cache state or frame stats.
+    pub fn query_readonly(
+        &self,
+        cache: &Cache,
+        group: GroupId,
+        position: glam::Vec3,
+        mask: u32,
+        base: &Baseline,
+    ) -> Result<Arc<Snapshot>> {
+        let id = Base::Consumer(group);
+        let scope = self.layers.scope(VolumeTarget::World);
+        let pos_bits = position.to_array().map(f32::to_bits);
+        if let Some(hit) = cache.get_local_snapshot(id, mask, pos_bits, scope) {
+            return Ok(hit);
+        }
+        let point = VolumeSamplePoint {
+            position: Some(position),
+            source: None,
+            layer_mask: mask,
+            fallback: None,
+        };
+        let mut scratch = QueryScratch::default();
+        self.index.query_locals_into(point, &mut scratch);
+        if scratch.hits.is_empty()
+            && let Some(hit) = cache.get_global_snapshot(id, mask, scope)
+        {
+            return Ok(hit);
+        }
+        let g = self.generation;
+        let ready = |uid| g.resource_ready(uid);
+        let hour = self.effective_hour(group.index);
+        let mut tracks = TrackCache::default();
+        let mut evaluator = Evaluator::new(&g.table, &mut tracks, hour, self.weather)?
+            .with_resources(g.revision.get(), &ready);
+        if let Some(layers) = self.layers.values.get(&scope) {
+            evaluator = evaluator.with_overrides(layers);
+        }
+        let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+        if !scratch.hits.is_empty() {
+            self.index
+                .indexed_sources(true, &scratch.hits, &mut local_sources);
+        }
+        let sample = if let Some(prefix) = cache.get_global_prefix(id, mask) {
+            evaluator.evaluate_from_indexed(prefix, &local_sources)?
+        } else {
+            let mut global_hits = Vec::new();
+            self.index.query_globals_into(mask, &mut global_hits);
+            let mut global_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+            self.index
+                .indexed_sources(false, &global_hits, &mut global_sources);
+            let prefix = evaluator.global_prefix_indexed(base, &global_sources)?;
+            evaluator.evaluate_from_indexed(&prefix, &local_sources)?
+        };
+        Ok(Arc::new(sample))
+    }
+
+    /// Read-only single-slot query reusing published snapshots/prefixes when available
+    /// and falling back to single-slot evaluation without allocating a full group snapshot.
+    pub fn query_readonly_slot(
+        &self,
+        cache: &Cache,
+        slot: Slot<Value>,
+        position: glam::Vec3,
+        mask: u32,
+        base: &Baseline,
+    ) -> Result<SlotSnapshot> {
+        let group_id = Base::Consumer(slot.group());
+        let scope = self.layers.scope(VolumeTarget::World);
+        let pos_bits = position.to_array().map(f32::to_bits);
+        if let Some(hit) = cache.get_local_snapshot(group_id, mask, pos_bits, scope)
+            && let Some(value) = hit.read(slot)
+        {
+            return Ok(SlotSnapshot {
+                value,
+                contributed: hit.contributed(slot),
+            });
+        }
+        let point = VolumeSamplePoint {
+            position: Some(position),
+            source: None,
+            layer_mask: mask,
+            fallback: None,
+        };
+        let mut scratch = QueryScratch::default();
+        self.index.query_locals_into(point, &mut scratch);
+        if scratch.hits.is_empty()
+            && let Some(hit) = cache.get_global_snapshot(group_id, mask, scope)
+            && let Some(value) = hit.read(slot)
+        {
+            return Ok(SlotSnapshot {
+                value,
+                contributed: hit.contributed(slot),
+            });
+        }
+        let base_val = base.value(slot)?;
+        if scratch.hits.is_empty() {
+            if let Some(hit) = cache.get_global_slot(slot, &base_val, mask, scope) {
+                return Ok(hit.clone());
+            }
+        } else if let Some(hit) = cache.get_local_slot(slot, &base_val, mask, pos_bits, scope) {
+            return Ok(hit.clone());
+        }
+        let g = self.generation;
+        let ready = |uid| g.resource_ready(uid);
+        let hour = self.effective_hour(slot.group().index);
+        let mut tracks = TrackCache::default();
+        let mut evaluator = Evaluator::new(&g.table, &mut tracks, hour, self.weather)?
+            .with_resources(g.revision.get(), &ready);
+        if let Some(layers) = self.layers.values.get(&scope) {
+            evaluator = evaluator.with_overrides(layers);
+        }
+        let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+        if !scratch.hits.is_empty() {
+            self.index
+                .indexed_sources(true, &scratch.hits, &mut local_sources);
+        }
+        if let Some(prefix) = cache.get_slot_prefix(slot, &base_val, mask) {
+            evaluator.evaluate_slot_from_indexed(prefix, &local_sources)
+        } else {
+            let mut global_hits = Vec::new();
+            self.index.query_globals_into(mask, &mut global_hits);
+            let mut global_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+            self.index
+                .indexed_sources(false, &global_hits, &mut global_sources);
+            let prefix = evaluator.slot_global_prefix_indexed(slot, &base_val, &global_sources)?;
+            evaluator.evaluate_slot_from_indexed(&prefix, &local_sources)
+        }
     }
 }

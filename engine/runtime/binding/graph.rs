@@ -5,9 +5,8 @@ use super::{
 };
 use crate::{
     ecs::{
-        Changed, Component, DetectChanges, EcsWorld, Entity, Or, Query, Ref, RemovedComponents,
-        ResMut, Resource, Tick, With,
-        archetype::ArchetypeGeneration,
+        Component, DetectChanges, EcsWorld, Entity, Query, Ref, RemovedComponents, ResMut,
+        Resource, Tick,
         prelude::ContiguousRef,
         query::QueryState,
     },
@@ -27,21 +26,63 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[derive(Default, Resource)]
 pub(crate) struct Changes(BTreeSet<Entity>);
 
-type ChangedOwner = (
-    With<VolumeBinding>,
-    Or<(
-        Changed<VolumeBinding>,
-        Changed<PersistentId>,
-        Changed<CellMembership>,
-    )>,
-);
-
 pub(crate) fn collect_changes(
-    declarations: Query<Entity, ChangedOwner>,
+    bindings: Query<(
+        Entity,
+        Ref<VolumeBinding>,
+        Option<Ref<PersistentId>>,
+        Option<Ref<CellMembership>>,
+    )>,
     mut removed: RemovedComponents<VolumeBinding>,
     mut changes: ResMut<Changes>,
 ) {
-    changes.0.extend(&declarations);
+    if let Ok(tables) = bindings.contiguous_iter() {
+        for (entities, vb, pid, cell) in tables {
+            let (_, vb_ticks) = ContiguousRef::split(vb);
+            let vb_changed = vb_ticks.summary_tick_is_changed() != Some(false);
+            let pid_ticks = pid.map(|c| ContiguousRef::split(c).1);
+            let pid_changed = pid_ticks
+                .as_ref()
+                .is_some_and(|t| t.summary_tick_is_changed() != Some(false));
+            let cell_ticks = cell.map(|c| ContiguousRef::split(c).1);
+            let cell_changed = cell_ticks
+                .as_ref()
+                .is_some_and(|t| t.summary_tick_is_changed() != Some(false));
+            if !vb_changed && !pid_changed && !cell_changed {
+                continue;
+            }
+            if vb_changed {
+                for (&entity, dirty) in entities.iter().zip(vb_ticks.is_changed_iter()) {
+                    if dirty {
+                        changes.0.insert(entity);
+                    }
+                }
+            }
+            if pid_changed && let Some(ticks) = pid_ticks {
+                for (&entity, dirty) in entities.iter().zip(ticks.is_changed_iter()) {
+                    if dirty {
+                        changes.0.insert(entity);
+                    }
+                }
+            }
+            if cell_changed && let Some(ticks) = cell_ticks {
+                for (&entity, dirty) in entities.iter().zip(ticks.is_changed_iter()) {
+                    if dirty {
+                        changes.0.insert(entity);
+                    }
+                }
+            }
+        }
+    } else {
+        for (entity, vb, pid, cell) in &bindings {
+            if vb.is_changed()
+                || pid.is_some_and(|p| p.is_changed())
+                || cell.is_some_and(|c| c.is_changed())
+            {
+                changes.0.insert(entity);
+            }
+        }
+    }
     changes.0.extend(removed.read());
 }
 
@@ -131,10 +172,12 @@ pub(crate) struct Graph {
     prepare_mount_rev: u64,
     prepare_transitions: usize,
     prepare_index_rev: u64,
-    prepare_arch_gen: Option<ArchetypeGeneration>,
     positions: PositionTracker,
     listener_query: Option<QueryState<Ref<'static, VolumeListener>>>,
     listener_count: usize,
+    cached_conflicts: usize,
+    cached_waiting: usize,
+    cached_errors: Vec<String>,
 }
 
 fn column_changed<T: Component>(
@@ -216,6 +259,9 @@ impl Graph {
         self.layout_generation = 0;
         self.prepare_initialized = false;
         self.points_changed.clear();
+        self.cached_conflicts = 0;
+        self.cached_waiting = 0;
+        self.cached_errors.clear();
         for t in &mut self.targets {
             t.invalidate();
             self.dirty_targets.insert(t.entity);
@@ -633,7 +679,6 @@ impl Graph {
             .get_resource::<ActivityStats>()
             .map_or(0, |s| s.transitions);
         let index_rev = index.revision();
-        let arch_gen = world.ecs.archetypes().generation();
 
         let listener_query = self
             .listener_query
@@ -650,7 +695,6 @@ impl Graph {
             || this_run == self.prepare_tick
             || mount_rev != self.prepare_mount_rev
             || transitions != self.prepare_transitions
-            || self.prepare_arch_gen != Some(arch_gen)
             || listener_changed
             || avail_changed;
         let index_changed = index_rev != self.prepare_index_rev;
@@ -660,7 +704,6 @@ impl Graph {
         self.prepare_mount_rev = mount_rev;
         self.prepare_transitions = transitions;
         self.prepare_index_rev = index_rev;
-        self.prepare_arch_gen = Some(arch_gen);
 
         let has_dirty_targets = !self.dirty_targets.is_empty();
         if structural_dirty || positions_changed || index_changed || has_dirty_targets {
@@ -689,16 +732,22 @@ impl Graph {
             }
             self.dirty_targets.clear();
             self.retain_targets(|t| !t.owners.is_empty());
+            self.cached_conflicts = 0;
+            self.cached_waiting = 0;
+            self.cached_errors.clear();
+            for t in &self.targets {
+                self.cached_conflicts += t.selection.conflicts;
+                self.cached_waiting += t.selection.waiting + t.selection.waiting_components;
+                if !t.selection.errors.is_empty() {
+                    self.cached_errors.extend_from_slice(&t.selection.errors);
+                }
+            }
         }
 
-        // Accumulate per-target cached diagnostics & counters.
-        // Fast path when there are no errors/conflicts/waiters is a tight flat slice scan.
-        for t in &self.targets {
-            stats.conflicts += t.selection.conflicts;
-            stats.waiting += t.selection.waiting + t.selection.waiting_components;
-            if !t.selection.errors.is_empty() {
-                errors.extend_from_slice(&t.selection.errors);
-            }
+        stats.conflicts += self.cached_conflicts;
+        stats.waiting += self.cached_waiting;
+        if !self.cached_errors.is_empty() {
+            errors.extend_from_slice(&self.cached_errors);
         }
         stats.programs = targets.program_count();
     }

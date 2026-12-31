@@ -1,5 +1,5 @@
 //! Per-World integration. The frame schedule owns the only time and publication
-//! boundaries. Consumers and debuggers never touch streaming or the live poses.
+//! boundaries. Consumers and debuggers never touch streaming or concrete targets.
 use super::{
     AffineSample, Baseline, CompiledTable, FrameInvalidation, GroupId, Slot, SlotSnapshot,
     SlotValue, Snapshot, VolumeCommands, VolumeStats, VolumeTarget, VolumeTrace,
@@ -8,29 +8,63 @@ use super::{
     sampling::{Base, Cache, Inputs},
 };
 use crate::{
-    binding::{self, BindingSampler, BindingTarget, ExecutionContext, Graph, SlotSampleRequest, TargetRegistry},
-    ecs::{EcsWorld, Entity, Mut, Resource, WorldInstanceId},
-    environment::{
-        EnvironmentSettings, WeatherState, WeatherWeights, WorldClock,
-        render_params::{ViewLimits, ViewPostProcess},
+    binding::{
+        self, BindingSampler, BindingTarget, ExecutionContext, Graph, SlotSampleRequest,
+        TargetRegistry,
     },
+    ecs::{EcsWorld, Entity, Mut, Resource, WorldInstanceId},
+    environment::{EnvironmentSettings, WeatherState, WeatherWeights, WorldClock},
     fileloader::volume::VolumeGeneration,
-    foundation::{Error, Result, ViewId, ensure},
-    render::PostProcessSettings,
+    foundation::{Error, Result, ensure},
     residency::AssetLifecycleManager,
     scene::{
-        AssetStore, EntityHandle, GlobalRenderParams, VolumeListener, VolumeSamplePoint, World,
-        hierarchy, streaming::volume::Index,
+        AssetStore, EntityHandle, VolumeListener, VolumeSamplePoint, World,
+        streaming::volume::Index,
     },
 };
 use glam::Vec3;
+use smallvec::SmallVec;
 use std::{collections::HashMap, sync::Arc};
+
+/// Generic consumer hook so engine subsystems (such as render parameters) can validate
+/// tables, register view-scoped groups, sync custom baselines, and observe published
+/// snapshots without coupling `engine/runtime/volume/` to concrete subsystems.
+pub trait VolumeConsumer: Send + Sync {
+    fn validate_table(&self, _table: &CompiledTable) -> Result<()> {
+        Ok(())
+    }
+
+    fn view_groups(&self, _table: &CompiledTable, _out: &mut SmallVec<[GroupId; 16]>) {}
+
+    fn sync_baselines(
+        &mut self,
+        _world: &World,
+        _table: &CompiledTable,
+        _table_changed: bool,
+        _bases: &mut [Baseline],
+        _diagnostics: &mut Vec<String>,
+    ) -> bool {
+        false
+    }
+
+    fn on_published(
+        &mut self,
+        _world: &mut World,
+        _table: &CompiledTable,
+        _results: &HashMap<(VolumeTarget, GroupId), Arc<Snapshot>>,
+        _diagnostics: &mut Vec<String>,
+    ) {
+    }
+
+    fn on_reset(&mut self, _world: &mut World) {}
+}
 
 #[derive(Resource, Default)]
 pub struct Volumes {
     assets: Option<Assets>,
     graph: Graph,
     targets: TargetRegistry,
+    consumers: Vec<Box<dyn VolumeConsumer>>,
     index: Index,
     cache: Cache,
     layers: Layers,
@@ -40,12 +74,10 @@ pub struct Volumes {
     weather_variants_key: (u64, u64),
     weather_variants: Vec<bool>,
     dt: f64,
-    post: PostProcessSettings,
-    globals: GlobalRenderParams,
-    effective_globals: Option<GlobalRenderParams>,
     bases: Vec<Baseline>,
     points: HashMap<VolumeTarget, VolumeSamplePoint>,
     results: HashMap<(VolumeTarget, GroupId), Arc<Snapshot>>,
+    requests_scratch: Vec<(VolumeTarget, GroupId)>,
     pub stats: VolumeStats,
     pub diagnostics: Vec<String>,
     pub committed: Vec<(&'static str, Entity)>,
@@ -57,9 +89,7 @@ pub(crate) fn init(ecs: &mut EcsWorld, instance: WorldInstanceId) {
     ecs.insert_resource(weather);
     ecs.insert_resource(VolumeCommands::new(instance));
     ecs.init_resource::<binding::Changes>();
-    let mut volumes = Volumes::default();
-    crate::scene::components::volume_bindings::register_builtin_targets(&mut volumes.targets);
-    ecs.insert_resource(volumes);
+    ecs.insert_resource(Volumes::default());
 }
 
 /// Called once, just after installing the root records, never on a sublevel mount.
@@ -116,16 +146,22 @@ pub(crate) fn retire_gameplay(
         // Unlike a failed hot reload, module retirement must not fall back to
         // a table still containing the outgoing project's types or programs.
         release(&mut world.ecs, life);
-        let (mut graph, mut targets) = {
+        let (mut graph, mut targets, mut consumers) = {
             let mut v = world.ecs.resource_mut::<Volumes>();
-            (std::mem::take(&mut v.graph), std::mem::take(&mut v.targets))
+            (
+                std::mem::take(&mut v.graph),
+                std::mem::take(&mut v.targets),
+                std::mem::take(&mut v.consumers),
+            )
         };
-        let roots = hierarchy::pose_roots(&mut world.ecs);
         graph.retire(world, &mut targets);
-        hierarchy::publish_poses(&mut world.ecs, roots);
+        for consumer in &mut consumers {
+            consumer.on_reset(world);
+        }
         world.ecs.insert_resource(Volumes {
             graph,
             targets,
+            consumers,
             ..Default::default()
         });
     }
@@ -141,38 +177,17 @@ impl World {
         self.ecs.resource_mut::<VolumeCommands>()
     }
 
-    /// Renderer adapter. Supply the actual limits exactly once at extraction.
-    pub fn volume_post_process(
-        &self,
-        view: ViewId,
-        camera: Entity,
-        limits: ViewLimits,
-    ) -> Result<Option<ViewPostProcess>> {
-        let volumes = self.volumes();
-        let Some(g) = volumes.generation() else {
-            return Ok(None);
-        };
-        let Some(h) = self.entity_handle(camera) else {
-            return Ok(None);
-        };
-        let target = VolumeTarget::View(view, h);
-        volumes
-            .snapshot(target, g.programs.post.fog.group())
-            .map(|sample| g.programs.post.extract(&volumes.post, sample, limits))
-            .transpose()
-    }
-
-    pub fn effective_global_params(&self) -> GlobalRenderParams {
-        self.volumes()
-            .effective_globals
-            .unwrap_or(self.global_params)
-    }
-
     pub fn register_volume_target<C: BindingTarget>(&mut self) {
         self.ecs
             .resource_mut::<Volumes>()
             .targets
             .register::<C>();
+    }
+
+    pub fn register_volume_consumer(&mut self, consumer: impl VolumeConsumer + 'static) {
+        self.ecs
+            .resource_mut::<Volumes>()
+            .register_consumer(consumer);
     }
 
     pub fn volume_listener_point(&self, target: EntityHandle) -> Option<VolumeSamplePoint> {
@@ -197,7 +212,7 @@ impl World {
             .volume_entity_point(target)
             .ok_or_else(|| Error("inactive listener".into()))?;
         self.volumes()
-            .trace_point(VolumeTarget::Entity(target), point, group)
+            .trace_point(VolumeTarget::Entity(target), point, group, None)
     }
 
     /// Use the graph's actual sample when installed. For waiting or disabled
@@ -283,6 +298,14 @@ fn world_point() -> VolumeSamplePoint {
 }
 
 impl Volumes {
+    pub(crate) fn targets_mut(&mut self) -> &mut TargetRegistry {
+        &mut self.targets
+    }
+
+    pub fn register_consumer(&mut self, consumer: impl VolumeConsumer + 'static) {
+        self.consumers.push(Box::new(consumer));
+    }
+
     fn generation(&self) -> Option<&VolumeGeneration<Slots>> {
         self.assets.as_ref()?.loader.active()
     }
@@ -333,24 +356,38 @@ impl Volumes {
             .ok_or_else(|| Error("stale Volume group".into()))
     }
 
-    /// Snapshot-only queries use private scratch. They do not even change frame counters.
+    /// Snapshot-only queries reuse published frame caches without changing frame counters.
     pub fn query(&self, group: GroupId, position: Vec3, mask: u32) -> Result<Arc<Snapshot>> {
         ensure(position.is_finite(), "non-finite query position")?;
-        self.inputs()?.sample(
-            &mut Cache::default(),
-            &mut VolumeStats::default(),
-            VolumeTarget::World,
-            VolumeSamplePoint {
-                position: Some(position),
-                layer_mask: mask,
-                ..world_point()
-            },
-            Base::Consumer(group),
-            self.base(group)?,
-        )
+        self.inputs()?
+            .query_readonly(&self.cache, group, position, mask, self.base(group)?)
+    }
+
+    /// Single-slot read-only point query reusing published frame caches when possible.
+    pub fn query_slot<T: SlotValue>(&self, slot: Slot<T>, position: Vec3, mask: u32) -> Result<T> {
+        ensure(position.is_finite(), "non-finite query position")?;
+        let sample = self.inputs()?.query_readonly_slot(
+            &self.cache,
+            slot.untyped(),
+            position,
+            mask,
+            self.base(slot.group())?,
+        )?;
+        T::read(&sample.value)
+            .ok_or_else(|| Error("incompatible queried volume field".into()))
     }
 
     pub fn trace_at(&self, group: GroupId, position: Vec3, mask: u32) -> Result<VolumeTrace> {
+        self.trace_at_slot(group, position, mask, None)
+    }
+
+    pub fn trace_at_slot(
+        &self,
+        group: GroupId,
+        position: Vec3,
+        mask: u32,
+        slot: Option<usize>,
+    ) -> Result<VolumeTrace> {
         ensure(position.is_finite(), "non-finite query position")?;
         self.trace_point(
             VolumeTarget::World,
@@ -360,14 +397,24 @@ impl Volumes {
                 ..world_point()
             },
             group,
+            slot,
         )
     }
 
     pub fn trace(&self, target: VolumeTarget, group: GroupId) -> Result<VolumeTrace> {
+        self.trace_slot(target, group, None)
+    }
+
+    pub fn trace_slot(
+        &self,
+        target: VolumeTarget,
+        group: GroupId,
+        slot: Option<usize>,
+    ) -> Result<VolumeTrace> {
         let point = self
             .point(target)
             .ok_or_else(|| Error("missing Volume target".into()))?;
-        self.trace_point(target, point, group)
+        self.trace_point(target, point, group, slot)
     }
 
     fn trace_point(
@@ -375,8 +422,10 @@ impl Volumes {
         target: VolumeTarget,
         point: VolumeSamplePoint,
         group: GroupId,
+        slot: Option<usize>,
     ) -> Result<VolumeTrace> {
-        self.inputs()?.trace(target, point, self.base(group)?)
+        self.inputs()?
+            .trace_slot(target, point, self.base(group)?, slot)
     }
 }
 
@@ -429,6 +478,7 @@ impl Volumes {
             commands,
             &weather,
             &self.graph,
+            &self.consumers,
             &mut self.diagnostics,
         );
         if assets.loader.required_ready()
@@ -450,29 +500,29 @@ impl Volumes {
         self.weather = Some(weather.weights().clone());
         world.ecs.insert_resource(weather);
         let weather = self.weather.as_ref().unwrap();
-        let bases_changed = self.bases.is_empty()
-            || self.bases[0].group().generation() != g.table.generation()
-            || self.post != world.post_process
-            || self.globals != world.global_params;
-        if bases_changed {
+        let table_bases_changed = self.bases.is_empty()
+            || self.bases[0].group().generation() != g.table.generation();
+        if table_bases_changed {
             self.bases.clone_from(&g.programs.defaults);
-            self.post = world.post_process;
-            self.globals = world.global_params;
-            match g.programs.post.baseline(&self.post) {
-                Ok(b) => self.bases[g.programs.post.fog.group().index] = b,
-                Err(e) => self.diagnostics.push(e.0),
-            }
-            match g.programs.global.baseline(&self.globals) {
-                Ok(b) => self.bases[g.programs.global.wind.group().index] = b,
-                Err(e) => self.diagnostics.push(e.0),
+        }
+        let mut consumer_bases_changed = false;
+        for consumer in &mut self.consumers {
+            if consumer.sync_baselines(
+                world,
+                &g.table,
+                table_bases_changed,
+                &mut self.bases,
+                &mut self.diagnostics,
+            ) {
+                consumer_bases_changed = true;
             }
         }
+        let bases_changed = table_bases_changed || consumer_bases_changed;
+
         self.graph
             .reconcile(world, &g.table, &mut self.targets, &mut self.stats);
 
-        let spatial_changed = self
-            .index
-            .refresh(world, &HashMap::new(), &mut self.diagnostics);
+        let spatial_changed = self.index.refresh(world, &mut self.diagnostics);
         let variant_key = (g.table.data_revision(), self.index.revision());
         if self.weather_variants_key != variant_key {
             self.weather_variants = g
@@ -506,18 +556,27 @@ impl Volumes {
         self.points.clear();
         self.results.clear();
         self.points.insert(VolumeTarget::World, world_point());
-        let mut requests = self.layers.requests.clone();
+        self.requests_scratch.clear();
+        self.requests_scratch
+            .extend_from_slice(&self.layers.requests);
         for base in &self.bases {
-            requests.push((VolumeTarget::World, base.group()));
+            self.requests_scratch
+                .push((VolumeTarget::World, base.group()));
         }
-        for v in &world.views {
-            for &camera in &v.cameras {
-                if let Some(h) = world.entity_handle(camera) {
-                    requests.push((VolumeTarget::View(v.id, h), g.programs.post.fog.group()));
+        let mut view_groups = SmallVec::<[GroupId; 16]>::new();
+        for consumer in &self.consumers {
+            consumer.view_groups(&g.table, &mut view_groups);
+        }
+        if !view_groups.is_empty() {
+            for (view_id, h) in world.volume_view_targets() {
+                for &group in &view_groups {
+                    self.requests_scratch
+                        .push((VolumeTarget::View(view_id, h), group));
                 }
             }
         }
-        for (target, group) in requests {
+        for i in 0..self.requests_scratch.len() {
+            let (target, group) = self.requests_scratch[i];
             if self.results.contains_key(&(target, group)) {
                 continue;
             }
@@ -553,21 +612,18 @@ impl Volumes {
                 Err(e) => self.diagnostics.push(format!("{target:?}: {e}")),
             }
         }
-        self.effective_globals = self
-            .results
-            .get(&(VolumeTarget::World, g.programs.global.wind.group()))
-            .map(|sample| g.programs.global.extract(&self.globals, sample))
-            .transpose()?;
+        for consumer in &mut self.consumers {
+            consumer.on_published(world, &g.table, &self.results, &mut self.diagnostics);
+        }
 
-        let pose_roots = hierarchy::pose_roots(&mut world.ecs);
         let invalidation = FrameInvalidation {
             full: full_invalidate,
             weather_changed,
             hour_changed: animated.is_some(),
             spatial_globals: spatial_changed.0,
             spatial_locals: spatial_changed.1,
-            animated: g.programs.animated.clone(),
-            weather_variants: self.weather_variants.clone(),
+            animated: g.programs.animated.as_slice(),
+            weather_variants: self.weather_variants.as_slice(),
         };
         let ctx = ExecutionContext {
             invalidation: &invalidation,
@@ -598,7 +654,6 @@ impl Volumes {
             });
         self.stats.writes += total_writes;
         self.stats.removals += total_removals;
-        hierarchy::publish_poses(&mut world.ecs, pose_roots);
         self.stats.track_samples = self.cache.track_samples();
         Ok(())
     }
@@ -613,7 +668,11 @@ struct FrameSampler<'a> {
 }
 
 impl BindingSampler for FrameSampler<'_> {
-    fn sample_slot(&mut self, req: SlotSampleRequest<'_>, base: &super::Value) -> Result<SlotSnapshot> {
+    fn sample_slot(
+        &mut self,
+        req: SlotSampleRequest<'_>,
+        base: &super::Value,
+    ) -> Result<SlotSnapshot> {
         let point = self
             .graph
             .point(req.target, req.sample)

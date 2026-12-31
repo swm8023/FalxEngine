@@ -469,8 +469,7 @@ fn volume_weather_wait_retry_view_override_release_and_generation_revoke() {
     app.simulate(1.).unwrap();
     let w = app.worlds.get_mut(&MAIN).unwrap();
     assert_eq!(w.ecs.resource::<WeatherState>().progress(), 0.5);
-    assert!(w.volumes().read(a, slot).is_none());
-    let slot = fog_slot(w);
+    assert_eq!(slot, fog_slot(w));
     close(w.volumes().read(a, slot).unwrap(), 0.05);
     close(w.volumes().read(b, slot).unwrap(), 0.02);
     assert_eq!(
@@ -578,7 +577,12 @@ fn volume_ten_thousand_real_ecs_lights_one_program() {
         assert_eq!(stats.rebinds, if i == 0 { 10_000 } else { 0 });
         assert_eq!(stats.writes, if i == 0 { 10_000 } else { 0 });
         assert_eq!(stats.waiting + stats.conflicts, 0);
-        assert!(stats.cache_hits >= 9999);
+        if i == 0 {
+            assert!(stats.cache_hits >= 9999);
+        } else {
+            assert_eq!(stats.samples, 0);
+            assert!(stats.cache_hits <= 16, "{stats:?}");
+        }
         for (j, &lamp) in lights.iter().enumerate() {
             assert!(
                 (resolved(w, lamp).unwrap() - if j % 2 == 0 { 60. } else { 120. }).abs() < 0.00002
@@ -588,12 +592,15 @@ fn volume_ten_thousand_real_ecs_lights_one_program() {
 }
 
 #[test]
-fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers() {
+fn volume_pose_propagates_to_child_same_frame_and_child_volume_next_frame() {
     let mut sun = row(2);
     sun.put(VolumeBinding {
         declarations: vec![BindingDeclaration {
             group: "Light".into(),
-            sampling: Some(anchor(3)),
+            sampling: Some(VolumeListener {
+                mode: VolumeSampleMode::World,
+                ..Default::default()
+            }),
             accepted: vec![TargetKey::new(Pose::KEY, "rotation")],
             ..Default::default()
         }],
@@ -607,11 +614,7 @@ fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers()
         translation: [5., 0., 0.],
         ..Default::default()
     });
-    let mut region = source(1, 1., Some(1), None);
-    region.put(Pose {
-        translation: [5., 0., 0.],
-        ..Default::default()
-    });
+    let region = source(1, 0., Some(1), None);
     let mut app = scene(vec![region, sun, moving]);
     let rotation = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
     profile(
@@ -635,10 +638,11 @@ fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers()
     let child = w.source_id_to_entity[&3];
     let base = *w.ecs.get::<Pose>(sun).unwrap();
     let mut previous = None;
-    for _ in 0..3 {
+    for frame in 0..4 {
         app.simulate(0.).unwrap();
         let w = &app.worlds[&MAIN];
         let wt = w.ecs.get::<WorldTransform>(child).unwrap();
+        // Sun rotation propagates to its child WorldTransform in the same frame.
         assert!(
             wt.model
                 .translation
@@ -657,13 +661,17 @@ fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers()
             assert_eq!(w.volumes().stats.writes, 0);
         }
         previous = Some(tick);
-        close(w.volumes().read(target, fog_slot(w)).unwrap(), 0.006);
+        // A local Volume attached to a Volume-rotated entity updates on the next frame.
+        if frame >= 1 {
+            close(w.volumes().read(target, fog_slot(w)).unwrap(), 0.006);
+        }
     }
     let w = app.worlds.get_mut(&MAIN).unwrap();
     w.ecs.entity_mut(sun).remove::<VolumeBinding>();
     app.simulate(0.).unwrap();
     let w = &app.worlds[&MAIN];
     assert!(w.ecs.get::<Resolved<Pose>>(sun).is_none());
+    // Removing the binding restores base Pose WorldTransform in the same frame.
     assert_eq!(
         w.ecs
             .get::<WorldTransform>(child)
@@ -673,6 +681,9 @@ fn volume_pose_uses_unbound_anchor_and_refreshes_child_volume_before_consumers()
             .x,
         5.
     );
+    // Child local Volume reflects the restored position on the next frame.
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
     close(
         w.volumes().read(target, fog_slot(w)).unwrap(),
         w.post_process.fog_density,
@@ -926,7 +937,7 @@ fn volume_native_and_dynamic_requests_share_tracks_and_keep_last_good_reload() {
     profile(&mut app, 1, 3, live);
     app.simulate(0.).unwrap();
     let v = app.worlds[&MAIN].volumes();
-    assert!(v.read(VolumeTarget::World, slot).is_none());
+    assert_eq!(v.read(VolumeTarget::World, slot), Some(Value::Float(6.)));
     let current = v.table().unwrap().slot::<f32>("Forest", "density").unwrap();
     assert_eq!(v.read(VolumeTarget::World, current), Some(6.));
 }

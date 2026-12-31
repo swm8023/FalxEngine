@@ -897,10 +897,11 @@ fn custom_binding_target_registers_and_executes_with_dirty_skip_and_in_place_upd
 
     // Frame 2: clean static frame skips entire table (0 sampler calls, 0 writes)!
     ecs.increment_change_tick();
+    let no_flags = vec![false; table.group_count()];
     let inv_clean = FrameInvalidation {
         full: false,
-        animated: vec![false; table.group_count()],
-        weather_variants: vec![false; table.group_count()],
+        animated: &no_flags,
+        weather_variants: &no_flags,
         ..Default::default()
     };
     let mut sampler2 = TestSampler::new(&table, 0.5);

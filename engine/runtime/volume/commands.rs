@@ -1,7 +1,7 @@
 //! Queued inputs. Gameplay can change these while reading the previous publication.
 use super::{CompiledTable, Overrides, Slot, SlotValue, Value};
 use crate::{
-    ecs::{Entity, Resource, WorldInstanceId},
+    ecs::{Resource, WorldInstanceId},
     environment::{WeatherState, WeatherWeights, WorldClock, normalize_hour},
     fileloader::volume::VolumeRegistry,
     foundation::{Error, Result, ViewId, ensure},
@@ -24,12 +24,9 @@ impl VolumeTarget {
         match self {
             Self::World => true,
             Self::Entity(h) => world.resolve_entity(h).is_some(),
-            Self::View(view, h) => world.resolve_entity(h).is_some_and(|e| {
-                world
-                    .views
-                    .iter()
-                    .any(|v| v.id == view && v.cameras.contains(&e))
-            }),
+            Self::View(view, h) => world
+                .resolve_entity(h)
+                .is_some_and(|e| world.has_view_camera(view, e)),
         }
     }
 }
@@ -52,7 +49,6 @@ struct Request {
     priority: i32,
     weight: f32,
     groups: Vec<String>,
-    light_scale: Option<f32>,
     // Stable names survive an unrelated Cell changing the table generation.
     fields: BTreeMap<(String, String), Value>,
 }
@@ -185,7 +181,6 @@ impl VolumeCommands {
                 priority,
                 weight: weight.clamp(0., 1.),
                 groups: Vec::new(),
-                light_scale: None,
                 fields: BTreeMap::new(),
             },
         );
@@ -248,18 +243,6 @@ impl VolumeCommands {
         );
         self.request(handle, &key.0)?;
         self.edit(handle)?.fields.insert(key, value);
-        Ok(())
-    }
-
-    /// A target-side factor, separate from the Volume source slot and the base Light.
-    pub fn set_light_scale(&mut self, handle: VolumeHandle, scale: f32) -> Result<()> {
-        ensure(scale.is_finite() && scale >= 0., "invalid light modulation")?;
-        let request = self.edit(handle)?;
-        ensure(
-            matches!(request.target, VolumeTarget::Entity(_)),
-            "light modulation requires an entity",
-        )?;
-        request.light_scale = Some(scale);
         Ok(())
     }
 
@@ -345,13 +328,7 @@ impl VolumeCommands {
         self.dirty = false;
         self.table = Some(table.clone());
         *layers = Layers::default();
-        let mut factors = Vec::new();
         for r in self.requests.values() {
-            if let (VolumeTarget::Entity(h), Some(scale)) = (r.target, r.light_scale)
-                && r.weight > 0.
-            {
-                factors.push((r.priority, &r.key, h.entity, 1. + (scale - 1.) * r.weight));
-            }
             for group in &r.groups {
                 match table.group_id(group) {
                     Ok(group) => layers.requests.push((r.target, group)),
@@ -371,10 +348,6 @@ impl VolumeCommands {
                     }
                 }
             }
-        }
-        factors.sort_unstable_by_key(|&(priority, key, ..)| (priority, key));
-        for (_, _, entity, factor) in factors {
-            *layers.light_scales.entry(entity).or_insert(1.) *= factor;
         }
         // Apply world, entity and view layers together in priority/key order.
         let own = layers.values.clone();
@@ -408,7 +381,6 @@ impl VolumeCommands {
 
 #[derive(Default)]
 pub(super) struct Layers {
-    pub light_scales: HashMap<Entity, f32>,
     pub values: HashMap<VolumeTarget, Overrides>,
     pub requests: Vec<(VolumeTarget, super::GroupId)>,
 }

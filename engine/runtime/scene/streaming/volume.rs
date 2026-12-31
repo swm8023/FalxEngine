@@ -102,6 +102,22 @@ impl PositionTracker {
 }
 
 impl World {
+    pub(crate) fn has_view_camera(&self, view: crate::foundation::ViewId, entity: Entity) -> bool {
+        self.views
+            .iter()
+            .any(|v| v.id == view && v.cameras.contains(&entity))
+    }
+
+    pub(crate) fn volume_view_targets(
+        &self,
+    ) -> impl Iterator<Item = (crate::foundation::ViewId, EntityHandle)> + '_ {
+        self.views.iter().flat_map(move |v| {
+            v.cameras
+                .iter()
+                .filter_map(move |&camera| self.entity_handle(camera).map(|h| (v.id, h)))
+        })
+    }
+
     /// Resolves a listener sample point using explicit `VolumeListener` if present,
     /// otherwise falling back to `default_mode` supplied by the registered binding targets.
     pub(crate) fn volume_listener_point_with(
@@ -457,12 +473,11 @@ mod tests {
             .id();
 
         let mut index = Index::default();
-        let empty = std::collections::HashMap::new();
         let mut errors = Vec::new();
 
         // Frame 1: initial build captures error and builds BVH.
         world.ecs.increment_change_tick();
-        let masks = index.refresh(&mut world, &empty, &mut errors);
+        let masks = index.refresh(&mut world, &mut errors);
         assert_eq!(index.rebuilds, 1);
         assert_ne!(masks.1, 0);
         assert_eq!(errors.len(), 1);
@@ -476,7 +491,7 @@ mod tests {
             .unwrap()
             .model = Affine3::from_translation(Vec3::new(600., 0., 0.));
         errors.clear();
-        let masks = index.refresh(&mut world, &empty, &mut errors);
+        let masks = index.refresh(&mut world, &mut errors);
         assert_eq!(index.rebuilds, 1);
         assert_eq!(masks, (0, 0));
         assert_eq!(errors.len(), 1);
@@ -510,21 +525,21 @@ mod tests {
             .unwrap()
             .model = Affine3::from_translation(Vec3::new(25., 0., 0.));
         errors.clear();
-        let masks = index.refresh(&mut world, &empty, &mut errors);
+        let masks = index.refresh(&mut world, &mut errors);
         assert_eq!(index.rebuilds, 2);
         assert_ne!(masks.1, 0);
 
         // Frame 4: clean again -> skips.
         world.ecs.increment_change_tick();
         errors.clear();
-        assert_eq!(index.refresh(&mut world, &empty, &mut errors), (0, 0));
+        assert_eq!(index.refresh(&mut world, &mut errors), (0, 0));
         assert_eq!(index.rebuilds, 2);
 
         // Frame 5: removing VolumeShape (changes local -> global) triggers rebuild.
         world.ecs.increment_change_tick();
         world.ecs.entity_mut(volumes[2]).remove::<VolumeShape>();
         errors.clear();
-        let masks = index.refresh(&mut world, &empty, &mut errors);
+        let masks = index.refresh(&mut world, &mut errors);
         assert_eq!(index.rebuilds, 3);
         assert_ne!(masks.0 | masks.1, 0);
 
@@ -532,7 +547,7 @@ mod tests {
         world.ecs.increment_change_tick();
         world.ecs.despawn(invalid);
         errors.clear();
-        index.refresh(&mut world, &empty, &mut errors);
+        index.refresh(&mut world, &mut errors);
         assert_eq!(index.rebuilds, 4);
         assert!(errors.is_empty());
     }

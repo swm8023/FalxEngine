@@ -566,6 +566,7 @@ impl World {
         // Publish the initial baseline for the first Gameplay update. There
         // is no simulation delta or active binding set until the first frame.
         crate::volume::publish(self, store, lifecycle);
+        crate::scene::hierarchy::propagate_resolved_poses_now(&mut self.ecs);
         let Some(state) = self.streaming_state() else {
             return;
         };

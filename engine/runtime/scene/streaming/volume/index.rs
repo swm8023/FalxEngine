@@ -7,7 +7,6 @@ use super::{RuntimeVolumeKey, VolumeSamplePoint, VolumeSortKey};
 use crate::{
     ecs::{
         Component, DetectChanges, EcsWorld, Entity, Ref, Tick, With,
-        archetype::ArchetypeGeneration,
         prelude::ContiguousRef,
         query::QueryState,
     },
@@ -42,15 +41,15 @@ struct Source {
 }
 
 impl Source {
-    fn read(world: &World, entity: Entity, poses: &HashMap<Entity, Affine3>) -> Result<Self> {
+    fn read(world: &World, entity: Entity) -> Result<Self> {
         let (key, volume, shape) = world
             .volume_source(entity)
             .ok_or_else(|| Error("missing stable Volume key".into()))?;
         let model = if key.local {
-            poses
-                .get(&entity)
-                .copied()
-                .or_else(|| world.ecs.get::<WorldTransform>(entity).map(|t| t.model))
+            world
+                .ecs
+                .get::<WorldTransform>(entity)
+                .map(|t| t.model)
                 .ok_or_else(|| Error("missing local Volume pose".into()))?
         } else {
             Affine3::IDENTITY
@@ -169,8 +168,6 @@ pub(crate) struct Index {
     last_tick: Tick,
     mount_revision: u64,
     activity_transitions: usize,
-    archetype_generation: Option<ArchetypeGeneration>,
-    had_pose_overrides: bool,
     cached_errors: Vec<String>,
     revision: u64,
     #[cfg(test)]
@@ -192,20 +189,13 @@ impl Index {
     }
 
     /// Scene order is independent of storage order, including after a remount.
-    pub fn refresh(
-        &mut self,
-        world: &mut World,
-        poses: &HashMap<Entity, Affine3>,
-        errors: &mut Vec<String>,
-    ) -> (u32, u32) {
+    pub fn refresh(&mut self, world: &mut World, errors: &mut Vec<String>) -> (u32, u32) {
         let this_run = world.ecs.read_change_tick();
         let mount_rev = world.mount_revision();
         let transitions = world
             .ecs
             .get_resource::<ActivityStats>()
             .map_or(0, |s| s.transitions);
-        let arch_gen = world.ecs.archetypes().generation();
-        let poses_active = !poses.is_empty() || self.had_pose_overrides;
         let queries = self
             .queries
             .get_or_insert_with(|| DirtyQueries::new(&mut world.ecs));
@@ -216,15 +206,11 @@ impl Index {
             || this_run == self.last_tick
             || mount_rev != self.mount_revision
             || transitions != self.activity_transitions
-            || self.archetype_generation != Some(arch_gen)
-            || poses_active
             || ecs_dirty;
 
         self.last_tick = this_run;
         self.mount_revision = mount_rev;
         self.activity_transitions = transitions;
-        self.archetype_generation = Some(arch_gen);
-        self.had_pose_overrides = !poses.is_empty();
 
         if !dirty {
             errors.extend_from_slice(&self.cached_errors);
@@ -243,7 +229,7 @@ impl Index {
             if !v.weight.is_finite() {
                 rebuild_errors.push(format!("Volume {e:?}: non-finite weight"));
             } else if v.enabled && v.weight > 0. && demand::active(&world.ecs, e) {
-                match Source::read(world, e, poses) {
+                match Source::read(world, e) {
                     Ok(source) => entries.push(source),
                     Err(error) => rebuild_errors.push(format!("Volume {e:?}: {error}")),
                 }

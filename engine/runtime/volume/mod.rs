@@ -27,7 +27,7 @@ pub use evaluate::{
     AffineGlobalPrefix, AffineSample, BranchTrace, Evaluator, FieldTrace, GlobalPrefix, Origin,
     Outcome, SlotGlobalPrefix, SlotSnapshot, Snapshot, TraceStep, WeightedSource,
 };
-pub use frame::{BindingTrace, Volumes};
+pub use frame::{BindingTrace, VolumeConsumer, Volumes};
 pub(crate) use frame::{begin, init, init_root, install_gameplay, publish, release, retire_gameplay};
 pub use overrides::Overrides;
 pub(crate) use sampling::FrameInvalidation;

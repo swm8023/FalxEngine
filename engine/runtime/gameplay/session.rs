@@ -425,11 +425,14 @@ impl PlaySession {
         if self.volume_world != Some(world.instance_id) {
             if let Some(module) = &self.config.module
                 && !module.registry.is_empty()
-                && let Err(e) =
-                    crate::volume::install_gameplay(world, assets, lifecycle, &module.registry)
             {
-                self.fault("volume", e.0);
-                return;
+                if let Err(e) =
+                    crate::volume::install_gameplay(world, assets, lifecycle, &module.registry)
+                {
+                    self.fault("volume", e.0);
+                    return;
+                }
+                crate::scene::hierarchy::propagate_resolved_poses_now(&mut world.ecs);
             }
             self.volume_world = Some(world.instance_id);
         }
@@ -812,6 +815,7 @@ impl PlaySession {
                 .as_ref()
                 .is_some_and(|m| !m.registry.is_empty());
             crate::volume::retire_gameplay(w, a, lifecycle, self.volume_generation, custom);
+            crate::scene::hierarchy::propagate_resolved_poses_now(&mut w.ecs);
             if self.config.module.is_some() {
                 // Extension schedules may own systems compiled in the retired module.
                 w.systems = Default::default();

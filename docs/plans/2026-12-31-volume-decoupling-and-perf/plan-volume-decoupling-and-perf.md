@@ -99,12 +99,12 @@
 
 **Acceptance:** `engine/runtime/volume/` production code contains zero imports of `Light`, `Environment`, `Pose`, `PostProcessSettings`, `GlobalRenderParams`, `Camera`, `hierarchy`, or `light_scale`; `Volumes` runs a single unified pass with one `Index` and one `Cache`; `Assets::sync` uses dirty checks; `hierarchy::propagate_resolved_poses` runs as an independent post-publish system gated on `Changed<Resolved<Pose>>` / `RemovedComponents<Resolved<Pose>>`; `GameplayContext::volume_query` reuses the published frame cache via single-slot sampling and `volume_light_scale` is removed.
 
-- [ ] **Step 1:** Remove `light_scale` / `set_light_scale` / `light_scales` from `engine/runtime/volume/commands.rs` and `volume_light_scale` from `engine/runtime/gameplay/volume_api.rs`; update `volume_query` to call single-slot cached read-only query on `Volumes`.
-- [ ] **Step 2:** Strip `PostProcessSlots` / `GlobalRenderSlots` from `engine/runtime/volume/assets.rs` (keeping only generic `defaults`, `animated`, `weather_variants` on `Slots`) and gate `Assets::sync` with ECS change detection + watched weather keys change check.
-- [ ] **Step 3:** Refactor `engine/runtime/volume/frame.rs` to remove `pose_index`, `pose_cache`, `post`, `globals`, `effective_globals`, and all concrete system imports; expose generic world/view group subscription & sampling hooks and run all registered `TargetRegistry` adapters in one pass.
-- [ ] **Step 4:** Update `engine/runtime/scene/hierarchy.rs` and `engine/runtime/application/world_frame.rs` to replace `pose_roots`/`pose_matrices(..., false)` with a standalone `propagate_resolved_poses` system immediately after `publish_volumes` that updates subtrees only when `Resolved<Pose>` changed or was removed.
-- [ ] **Step 5:** Verify zero concrete-system couplings via `rg` across non-test `engine/runtime/volume/` and `engine/runtime/binding/`, and run `cargo test -p falx-runtime --lib --release --locked volume::` (after aligning affected frame tests in Task 5 if cross-dependent, or keeping temporary shim tests green first).
-- [ ] **Step 6:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash and subject.
+- [x] **Step 1:** Remove `light_scale` / `set_light_scale` / `light_scales` from `engine/runtime/volume/commands.rs` and `volume_light_scale` from `engine/runtime/gameplay/volume_api.rs`; update `volume_query` to call single-slot cached read-only query on `Volumes`.
+- [x] **Step 2:** Strip `PostProcessSlots` / `GlobalRenderSlots` from `engine/runtime/volume/assets.rs` (keeping only generic `defaults`, `animated`, `weather_variants` on `Slots`) and gate `Assets::sync` with ECS change detection + watched weather keys change check.
+- [x] **Step 3:** Refactor `engine/runtime/volume/frame.rs` to remove `pose_index`, `pose_cache`, `post`, `globals`, `effective_globals`, and all concrete system imports; expose generic world/view group subscription & sampling hooks and run all registered `TargetRegistry` adapters in one pass.
+- [x] **Step 4:** Update `engine/runtime/scene/hierarchy.rs` and `engine/runtime/application/world_frame.rs` to replace `pose_roots`/`pose_matrices(..., false)` with a standalone `propagate_resolved_poses` system immediately after `publish_volumes` that updates subtrees only when `Resolved<Pose>` changed or was removed.
+- [x] **Step 5:** Verify zero concrete-system couplings via `rg` across non-test `engine/runtime/volume/` and `engine/runtime/binding/`, and run `cargo test -p falx-runtime --lib --release --locked volume::` (after aligning affected frame tests in Task 5 if cross-dependent, or keeping temporary shim tests green first).
+- [x] **Step 6:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash and subject.
 
 ---
 

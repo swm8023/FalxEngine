@@ -504,4 +504,11 @@ impl Baseline {
         self.samples[slot.index] = Sample::from_validated(field, &value);
         Ok(())
     }
+    pub(super) fn value<T>(&self, slot: Slot<T>) -> Result<Value> {
+        ensure(
+            self.group == slot.group,
+            "stale slot or wrong baseline group",
+        )?;
+        Ok(self.samples[slot.index].finish(&self.definition.fields[slot.index]))
+    }
 }

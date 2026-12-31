@@ -4,7 +4,6 @@ use super::{FieldMeta, Mapping, Resolution, TargetField};
 use crate::{
     ecs::{
         Component, DetectChanges, EcsWorld, Entity, Mut, Or, Ref, Resource, Tick, With, Without,
-        archetype::ArchetypeGeneration,
         prelude::ContiguousRef,
         query::QueryState,
     },
@@ -543,7 +542,7 @@ impl<C: BindingTarget> ProgramCache<C> {
         self.referenced_groups.clear();
     }
 
-    fn any_group_dirty(&self, inv: &FrameInvalidation) -> bool {
+    fn any_group_dirty(&self, inv: &FrameInvalidation<'_>) -> bool {
         if inv.full || inv.spatial_globals != 0 || inv.spatial_locals != 0 {
             return true;
         }
@@ -671,13 +670,13 @@ pub fn execute<C: BindingTarget>(
 }
 
 pub(crate) struct ExecutionContext<'a> {
-    pub invalidation: &'a FrameInvalidation,
+    pub invalidation: &'a FrameInvalidation<'a>,
     pub points_changed: &'a HashSet<Entity>,
 }
 
 struct SkipFilter<'a> {
     points_changed: &'a HashSet<Entity>,
-    invalidation: &'a FrameInvalidation,
+    invalidation: &'a FrameInvalidation<'a>,
 }
 
 type ExecQuery<C> = QueryState<
@@ -830,7 +829,6 @@ struct TypedTargetAdapter<C: BindingTarget> {
     last_tick: Tick,
     initialized: bool,
     had_errors: bool,
-    archetype_generation: Option<ArchetypeGeneration>,
 }
 
 impl<C: BindingTarget> Default for TypedTargetAdapter<C> {
@@ -849,7 +847,6 @@ impl<C: BindingTarget> Default for TypedTargetAdapter<C> {
             last_tick: Tick::new(0),
             initialized: false,
             had_errors: false,
-            archetype_generation: None,
         }
     }
 }
@@ -934,7 +931,6 @@ impl<C: BindingTarget> TargetAdapter for TypedTargetAdapter<C> {
         sampler: &mut dyn BindingSampler,
     ) -> Execution {
         let this_run = ecs.read_change_tick();
-        let arch_gen = ecs.archetypes().generation();
         if self.exec_query.is_none() {
             self.exec_query = Some(ecs.query_filtered());
             self.check_base = Some(ecs.query_filtered());
@@ -965,7 +961,6 @@ impl<C: BindingTarget> TargetAdapter for TypedTargetAdapter<C> {
         if can_try_skip
             && !any_group_dirty
             && ctx.points_changed.is_empty()
-            && self.archetype_generation == Some(arch_gen)
             && !base_dirty
             && !bound_dirty
             && !resolved_dirty
@@ -987,7 +982,6 @@ impl<C: BindingTarget> TargetAdapter for TypedTargetAdapter<C> {
         self.initialized = true;
         self.last_tick = this_run;
         self.had_errors = !execution.errors.is_empty();
-        self.archetype_generation = Some(ecs.archetypes().generation());
         // Refresh cached resolved count after any structural writes/removals.
         if execution.writes > 0 || execution.removed > 0 {
             self.counts[2] = self

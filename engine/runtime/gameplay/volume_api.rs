@@ -90,11 +90,7 @@ impl GameplayContext<'_> {
         field: VolumeField<T>,
     ) -> Result<T> {
         let slot = self.volume_check(field)?;
-        self.world
-            .volumes()
-            .query(slot.group(), position, mask)?
-            .read(slot)
-            .ok_or_else(|| Error("missing queried volume field".into()))
+        self.world.volumes().query_slot(slot, position, mask)
     }
 
     pub fn volume_hour(&self) -> f64 {
@@ -169,13 +165,6 @@ impl GameplayContext<'_> {
         self.volume_owner(handle)?;
         let slot = self.volume_check(field)?;
         self.world.volume_commands().set(handle, slot, value)
-    }
-
-    /// Scale an entity's bound Light after environmental blending. This is
-    /// opt-in. Scripts already writing the switch into the base Light omit it.
-    pub fn volume_light_scale(&mut self, handle: VolumeHandle, scale: f32) -> Result<()> {
-        self.volume_owner(handle)?;
-        self.world.volume_commands().set_light_scale(handle, scale)
     }
 
     pub fn volume_weight(&mut self, handle: VolumeHandle, weight: f32) -> Result<()> {

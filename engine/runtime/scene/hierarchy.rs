@@ -459,68 +459,149 @@ fn visit(ecs: &mut EcsWorld, entity: Entity, parent_model: Affine3) {
 }
 
 type DerivedPose = crate::binding::Resolved<Pose>;
+type NeedsResolvedTransform = Or<(
+    Changed<DerivedPose>,
+    Changed<WorldTransform>,
+    Changed<Parent>,
+    Without<WorldTransform>,
+)>;
+type ResolvedPoses<'w, 's> = ParamSet<
+    'w,
+    's,
+    (
+        Query<'static, 'static, Entity, (With<Pose>, With<DerivedPose>, NeedsResolvedTransform)>,
+        Query<
+            'static,
+            'static,
+            (
+                &'static Pose,
+                Option<&'static DerivedPose>,
+                Option<&'static mut WorldTransform>,
+            ),
+        >,
+    ),
+>;
 
-/// Previous derived matrices are still available to streaming. Recompose only
-/// their subtrees from local bases for the simultaneous pose sampling pass.
-pub(crate) fn pose_roots(ecs: &mut EcsWorld) -> Vec<Entity> {
-    ecs.query_filtered::<Entity, With<DerivedPose>>()
-        .iter(ecs)
-        .collect()
-}
-
-pub(crate) fn pose_matrices(
-    ecs: &EcsWorld,
-    roots: &[Entity],
-    derived: bool,
-) -> std::collections::HashMap<Entity, Affine3> {
-    let roots = roots.iter().copied().collect::<HashSet<_>>();
-    let mut matrices = std::collections::HashMap::new();
-    let mut stack = Vec::new();
-    'roots: for &root in &roots {
-        let parent = ecs.get::<Parent>(root).map(Parent::parent);
-        let mut cursor = parent;
-        while let Some(p) = cursor {
-            if roots.contains(&p) {
-                continue 'roots;
-            }
-            cursor = ecs.get::<Parent>(p).map(Parent::parent);
-        }
-        let model = parent
-            .and_then(|p| ecs.get::<WorldTransform>(p))
-            .map_or(Affine3::IDENTITY, |t| t.model);
-        stack.push((root, model));
-        while let Some((e, parent_model)) = stack.pop() {
-            let Some(base) = ecs.get::<Pose>(e) else {
-                continue;
-            };
-            let local = if derived {
-                ecs.get::<DerivedPose>(e).map_or(base, |p| &p.0)
-            } else {
-                base
-            };
-            let basis = placed_parent(parent_model, e, self::parent(ecs, e), |id| ecs.get(id));
-            let model = compose(basis, local);
-            matrices.insert(e, model);
-            stack.extend(children(ecs, e).iter().map(|&child| (child, model)));
+/// Propagates `Resolved<Pose>` changes (and base restoration on `Resolved<Pose>` removal)
+/// immediately after `publish_volumes`. Skips stationary frames in O(1).
+pub(crate) fn propagate_resolved_poses(
+    mut removed: RemovedComponents<DerivedPose>,
+    (parents, children): (Query<&Parent>, Query<&Children>),
+    spaces: Query<&CellSpace>,
+    mut queries: ResolvedPoses,
+    mut work: Local<DirtySubtrees>,
+    mut commands: Commands,
+) {
+    let DirtySubtrees {
+        roots,
+        branches,
+        stack,
+    } = &mut *work;
+    roots.clear();
+    branches.clear();
+    for e in &queries.p0() {
+        if branches.insert(e) {
+            roots.push(e);
         }
     }
-    matrices
-}
-
-/// Include former roots so that removing the last writer restores this frame's base.
-pub(crate) fn publish_poses(ecs: &mut EcsWorld, mut roots: Vec<Entity>) {
-    roots.extend(pose_roots(ecs));
+    let mut poses = queries.p1();
+    if !removed.is_empty() {
+        for e in removed.read() {
+            if poses.contains(e) && branches.insert(e) {
+                roots.push(e);
+            }
+        }
+    }
     if roots.is_empty() {
         return;
     }
-    let matrices = pose_matrices(ecs, &roots, true);
-    let mut changed = matrices
-        .into_iter()
-        .filter(|(e, m)| ecs.get::<WorldTransform>(*e).is_none_or(|w| w.model != *m))
-        .collect::<Vec<_>>();
-    changed.sort_unstable_by_key(|&(e, _)| e);
-    for (e, model) in changed {
-        ecs.entity_mut(e).insert(WorldTransform { model });
+    let mut last_parent = None;
+    let has_spaces = !spaces.is_empty();
+    let base = |entity, matrix| {
+        if has_spaces {
+            let dest = parents.get(entity).ok().map(Parent::parent);
+            placed_parent(matrix, entity, dest, |id| spaces.get(id).ok())
+        } else {
+            matrix
+        }
+    };
+    'roots: for &root in roots.iter() {
+        let parent = parents.get(root).ok().map(Parent::parent);
+        let mut cursor = parent;
+        while let Some(e) = cursor {
+            if branches.contains(&e) {
+                continue 'roots;
+            }
+            cursor = parents.get(e).ok().map(Parent::parent);
+        }
+        let matrix = parent_matrix(parent, &mut last_parent, |e| {
+            poses.get(e).ok().and_then(|(_, _, wt)| wt).map(|wt| wt.model)
+        });
+        stack.push((root, matrix));
+        while let Some((entity, parent)) = stack.pop() {
+            let Ok((local, derived, current)) = poses.get_mut(entity) else {
+                continue;
+            };
+            let effective = derived.map_or(local, |p| &p.0);
+            let model =
+                update_matrix(entity, effective, current, base(entity, parent), &mut commands);
+            if let Ok(descendants) = children.get(entity) {
+                stack.extend(descendants.iter().rev().map(|&e| (e, model)));
+            }
+        }
+    }
+}
+
+/// Immediate propagation for standalone publish or gameplay retirement outside the frame schedule.
+pub(crate) fn propagate_resolved_poses_now(ecs: &mut EcsWorld) {
+    let mut root_set = HashSet::new();
+    let mut roots = Vec::new();
+    for e in ecs
+        .query_filtered::<Entity, (With<Pose>, With<DerivedPose>)>()
+        .iter(ecs)
+    {
+        if root_set.insert(e) {
+            roots.push(e);
+        }
+    }
+    for e in ecs.removed::<DerivedPose>() {
+        if ecs.get::<Pose>(e).is_some() && root_set.insert(e) {
+            roots.push(e);
+        }
+    }
+    if roots.is_empty() {
+        return;
+    }
+    let mut stack = smallvec::SmallVec::<[_; 8]>::new();
+    'roots: for &root in &roots {
+        let dest = parent(ecs, root);
+        let mut cursor = dest;
+        while let Some(e) = cursor {
+            if root_set.contains(&e) {
+                continue 'roots;
+            }
+            cursor = parent(ecs, e);
+        }
+        let parent_model = dest
+            .and_then(|p| ecs.get::<WorldTransform>(p))
+            .map_or(Affine3::IDENTITY, |wt| wt.model);
+        stack.push((root, parent_model));
+        while let Some((entity, parent_model)) = stack.pop() {
+            let Some(base_pose) = ecs.get::<Pose>(entity).copied() else {
+                continue;
+            };
+            let local = ecs.get::<DerivedPose>(entity).map_or(base_pose, |p| p.0);
+            let basis = placed_parent(parent_model, entity, parent(ecs, entity), |id| ecs.get(id));
+            let model = compose(basis, &local);
+            if let Some(mut wt) = ecs.get_mut::<WorldTransform>(entity) {
+                if wt.model != model {
+                    wt.model = model;
+                }
+            } else {
+                ecs.entity_mut(entity).insert(WorldTransform { model });
+            }
+            stack.extend(children(ecs, entity).iter().rev().map(|&child| (child, model)));
+        }
     }
 }
 
