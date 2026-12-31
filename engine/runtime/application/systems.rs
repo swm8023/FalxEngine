@@ -42,7 +42,9 @@ impl Application {
                 };
                 let post = w
                     .volume_post_process(v.id, *e, limits)?
-                    .unwrap_or_else(|| ViewPostProcess::limited(w.post_process, limits));
+                    .unwrap_or_else(|| {
+                        ViewPostProcess::limited(w.post_process.to_post_process(), limits)
+                    });
                 for adjustment in &post.adjustments {
                     log::trace!(
                         "Post-process {wid:?} {:?} {e:?} {:?}: {}",

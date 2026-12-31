@@ -8,7 +8,7 @@ use super::cooked::{MAX_SCENE_ENTITIES, validate_scene_entities};
 use super::ecs_asset::Record;
 use super::uid::{AssetUid, ResourceKind};
 use crate::foundation::{Result, Transform, ensure};
-use crate::render::{LightingPath, PostProcessSettings};
+use crate::render::{LightingPath, RenderQualitySettings};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 
@@ -379,7 +379,7 @@ pub struct WorldManifest {
     #[serde(default)]
     pub lighting_path: LightingPath,
     #[serde(default)]
-    pub post_process: PostProcessSettings,
+    pub post_process: RenderQualitySettings,
     #[serde(default)]
     pub spatial_axes: SpatialAxes,
     #[serde(default = "StreamingBucketConfig::default_buckets")]
@@ -602,7 +602,7 @@ mod tests {
             world_uid,
             name: "DemoWorld".into(),
             lighting_path: LightingPath::default(),
-            post_process: PostProcessSettings::default(),
+            post_process: RenderQualitySettings::default(),
             spatial_axes: SpatialAxes::Xz,
             buckets: StreamingBucketConfig::default_buckets(),
             data_layers: vec![DataLayerDef {
@@ -779,7 +779,7 @@ mod tests {
             world_uid: AssetUid::deterministic("world", "bad"),
             name: "Bad".into(),
             lighting_path: LightingPath::default(),
-            post_process: PostProcessSettings::default(),
+            post_process: RenderQualitySettings::default(),
             spatial_axes: SpatialAxes::Xz,
             buckets: StreamingBucketConfig::default_buckets(),
             data_layers: vec![],

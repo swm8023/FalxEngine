@@ -1,8 +1,7 @@
-use super::PostProcessSlots;
+use super::{PostProcessSlots, PostProcessSnapshots};
 use crate::{
     foundation::Result,
-    render::{ExposureMode, PostProcessSettings},
-    volume::Snapshot,
+    render::{ExposureMode, PostProcessSettings, RenderQualitySettings},
 };
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -43,21 +42,24 @@ pub struct ViewPostProcess {
 }
 
 impl PostProcessSlots {
-    /// Use the same World settings that seeded this sample. A failure of one
-    /// relationship restores only its two inputs, including inherited values.
+    /// Assemble `PostProcessSettings` from project quality switches and the 8 modular
+    /// Volume snapshots. A cross-field violation rolls back only its failing pair
+    /// to module defaults.
     pub fn extract(
         &self,
-        baseline: &PostProcessSettings,
-        sample: &Snapshot,
+        quality: &RenderQualitySettings,
+        snapshots: PostProcessSnapshots<'_>,
         limits: ViewLimits,
     ) -> Result<ViewPostProcess> {
-        let mut settings = self.unpack(sample)?;
+        quality.validate()?;
+        let mut settings = self.unpack(quality, snapshots)?;
+        let defaults = PostProcessSettings::default();
         let mut adjustments = SmallVec::new();
         macro_rules! restore_pair {
             ($check:ident, $a:ident, $b:ident) => {
                 if let Err(error) = settings.$check() {
-                    settings.$a = baseline.$a;
-                    settings.$b = baseline.$b;
+                    settings.$a = defaults.$a;
+                    settings.$b = defaults.$b;
                     adjustments.push(PostProcessAdjustment {
                         fields: &[stringify!($a), stringify!($b)],
                         reason: error.0.into(),
@@ -95,7 +97,7 @@ impl ViewPostProcess {
         if limits.android || limits.bypass {
             *s = PostProcessSettings::default();
             self.adjustments.push(PostProcessAdjustment {
-                fields: PostProcessSlots::KEYS,
+                fields: PostProcessSlots::ALL_KEYS,
                 reason: if limits.android {
                     "Android compatibility mode"
                 } else {

@@ -901,11 +901,11 @@ mod tests {
         struct Writer;
         impl GameplayHost for Writer {
             fn on_update(&mut self, ctx: &mut GameplayContext<'_>, _: f32) -> Result<()> {
-                ctx.world.post_process.focus_distance += 1.;
+                ctx.world.global_params.wind[3] += 1.;
                 Ok(())
             }
             fn on_stop(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
-                ctx.world.post_process.focus_distance += 10.;
+                ctx.world.global_params.wind[3] += 10.;
                 Ok(())
             }
         }
@@ -916,17 +916,17 @@ mod tests {
         bridge::set_factory(Some(|_| Some(Box::new(Writer))));
         let old = PlayConfig::default();
         app.start_play_session(old.clone(), None, &scene, 320, 200).unwrap();
-        let focus = |app: &Application| app.worlds[&WorldId(1)].post_process.focus_distance;
-        let initial = focus(&app);
+        let wind = |app: &Application| app.worlds[&WorldId(1)].global_params.wind[3];
+        let initial = wind(&app);
         app.simulate(0.).unwrap();
-        assert_eq!(focus(&app), initial + 1.);
+        assert_eq!(wind(&app), initial + 1.);
         bridge::set_factory(None);
         app.simulate(0.).unwrap();
         app.stop_play_session(None);
-        assert_eq!(focus(&app), initial + 1.);
+        assert_eq!(wind(&app), initial + 1.);
         app.start_play_session(old, None, &scene, 320, 200).unwrap();
         app.simulate(0.).unwrap();
-        assert_eq!(focus(&app), initial);
+        assert_eq!(wind(&app), initial);
     }
 
     #[test]

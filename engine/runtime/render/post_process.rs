@@ -11,6 +11,68 @@ pub enum ExposureMode {
     Auto,
 }
 
+/// Project/player rendering quality and pipeline switches (`settings/render.toml`).
+/// Tolerantly ignores legacy atmosphere/lens keys from unmigrated projects.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenderQualitySettings {
+    pub taa: bool,
+    pub history_weight: f32,
+    /// Suppress trails from fading highlights. Zero selects the base TAA shader.
+    pub taa_reactivity: f32,
+    pub ao: bool,
+    pub ao_full_res: bool,
+    pub ssr: bool,
+    pub motion_blur: bool,
+}
+
+impl Default for RenderQualitySettings {
+    fn default() -> Self {
+        let d = PostProcessSettings::default();
+        Self {
+            taa: d.taa,
+            history_weight: d.history_weight,
+            taa_reactivity: d.taa_reactivity,
+            ao: d.ao,
+            ao_full_res: d.ao_full_res,
+            ssr: d.ssr,
+            motion_blur: d.motion_blur,
+        }
+    }
+}
+
+impl RenderQualitySettings {
+    pub fn enabled(&self) -> bool {
+        self.taa || self.ao || self.ssr || self.motion_blur
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !(0.0f32..=0.98).contains(&self.history_weight) {
+            return Err(Error("post_process.history_weight must be in [0, 0.98]".into()));
+        }
+        if !(0.0f32..=1.0).contains(&self.taa_reactivity) {
+            return Err(Error("post_process.taa_reactivity must be in [0, 1]".into()));
+        }
+        Ok(())
+    }
+
+    pub fn apply_to(&self, settings: &mut PostProcessSettings) {
+        settings.taa = self.taa;
+        settings.history_weight = self.history_weight;
+        settings.taa_reactivity = self.taa_reactivity;
+        settings.ao = self.ao;
+        settings.ao_full_res = self.ao_full_res;
+        settings.ssr = self.ssr;
+        settings.motion_blur = self.motion_blur;
+    }
+
+    pub fn to_post_process(&self) -> PostProcessSettings {
+        let mut settings = PostProcessSettings::default();
+        self.apply_to(&mut settings);
+        settings
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PostProcessSettings {

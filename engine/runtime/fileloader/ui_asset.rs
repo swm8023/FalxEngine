@@ -826,7 +826,7 @@ pub struct CloudManifest {
     pub project: String,
     pub cooker: u32,
     pub namespace: String,
-    pub post_process: crate::render::PostProcessSettings,
+    pub post_process: crate::render::RenderQualitySettings,
 }
 
 /// Unified four-platform release boot manifest (`boot.json`).

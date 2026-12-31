@@ -43,7 +43,7 @@ fn profile(n: u64) -> Profile {
         uid: uid(n),
         version: 5,
         groups: vec![ProfileGroup {
-            id: "fog".into(),
+            id: "mist".into(),
             type_key: definition().key,
             version: 3,
             fields: vec![
@@ -119,7 +119,7 @@ fn volume_cook_rejects_binding_with_invalid_semantics() {
     light.put(LightSpec::default());
     light.put(VolumeBinding {
         declarations: vec![BindingDeclaration {
-            group: "fog".into(),
+            group: "mist".into(),
             rules: vec![BindingRule {
                 source: "density".into(),
                 target: TargetKey::new("falx.light", "intensity"),
@@ -150,7 +150,7 @@ fn volume_cook_rejects_binding_with_invalid_semantics() {
         .expect("Cook accepted density as light intensity")
         .0;
     for key in [
-        "fog.density",
+        "mist.density",
         "falx.light.intensity",
         "incompatible semantics",
     ] {
@@ -183,9 +183,16 @@ fn volume_builtin_profiles_compile_with_gameplay_groups() {
     let built = compile_sources(&registry, &[uid(2)], |p| Ok(files[p].clone())).unwrap();
     for group in [
         "Weather",
-        "fog",
+        "mist",
         "Light",
-        "post_process",
+        "fog",
+        "exposure",
+        "color_grading",
+        "bloom",
+        "dof",
+        "lens",
+        "ao",
+        "ssr",
         "global_render_params",
     ] {
         built.table.group_id(group).unwrap();
@@ -303,12 +310,12 @@ fn volume_reorder_preserves_sparse_values_and_definition_changes_invalidate_cach
     );
     let compiled = compile_sources(&registry, &[uid(2)], |path| Ok(files[path].clone())).unwrap();
     let table = compiled.table;
-    let slot = table.slot::<AssetUid>("fog", "sky").unwrap();
+    let slot = table.slot::<AssetUid>("mist", "sky").unwrap();
     assert_eq!(table.field(slot).unwrap().display_name, "天空");
     assert_eq!(table.field_enabled(uid(2), slot).unwrap(), Some(false));
     assert_eq!(
         table
-            .field_enabled(uid(2), table.slot::<f32>("fog", "density").unwrap())
+            .field_enabled(uid(2), table.slot::<f32>("mist", "density").unwrap())
             .unwrap(),
         Some(true)
     );
@@ -339,7 +346,7 @@ fn volume_reorder_preserves_sparse_values_and_definition_changes_invalidate_cach
         lazy.cook_uid(uid(2), platform),
     ] {
         let error = result.unwrap_err().0;
-        for s in [uid(2).to_string().as_str(), "fog", "version 3", "found 4"] {
+        for s in [uid(2).to_string().as_str(), "mist", "version 3", "found 4"] {
             assert!(error.contains(s), "{error}");
         }
     }
@@ -368,7 +375,7 @@ fn volume_invalid_source_diagnostics_and_injected_native_registry() {
             assert!(err.contains(hint), "{err}");
         }
         assert!(
-            err.contains(&uid(2).to_string()) && err.contains("fog"),
+            err.contains(&uid(2).to_string()) && err.contains("mist"),
             "{err}"
         );
     };
@@ -401,7 +408,7 @@ fn volume_invalid_source_diagnostics_and_injected_native_registry() {
     registry
         .volume
         .groups
-        .push(("fog".into(), native.key.clone(), native.version));
+        .push(("mist".into(), native.key.clone(), native.version));
     registry.volume.definitions.push(native);
     let mut cooker = LazyCooker::new(&mut files, &registry);
     let asset = cooker.cook_uid(uid(2), CookPlatform::Pc).unwrap();

@@ -45,12 +45,12 @@ fn volume_post_colors_bind_to_light_without_relaxing_semantic_checks() {
     let target = crate::scene::components::registry()
         .target("falx.light", "color")
         .unwrap();
-    for slot in [post.fog_color, post.exterior_color, post.flare_tint] {
+    for slot in [post.fog.fog_color, post.fog.exterior_color, post.lens.flare_tint] {
         target
             .check(table.field(slot).unwrap(), Operation::Override)
             .unwrap();
     }
-    let mut unrelated = table.field(post.fog_color).unwrap().clone();
+    let mut unrelated = table.field(post.fog.fog_color).unwrap().clone();
     unrelated.semantic = "direction".into();
     assert!(target.check(&unrelated, Operation::Override).is_err());
 }

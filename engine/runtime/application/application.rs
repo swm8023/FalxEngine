@@ -7,7 +7,8 @@ use crate::foundation::{
 use crate::gameplay::{PlayConfig, PlaySession, WORLD_PLAY};
 use crate::input::{InputEvent, InputState};
 use crate::render::{
-    Frame, PostProcessSettings, RenderCamera, RenderPipeline, RenderScene, RenderTarget,
+    Frame, RenderCamera, RenderPipeline, RenderQualitySettings, RenderScene,
+    RenderTarget,
     SceneDelta, TargetKind, render_frame,
 };
 use crate::residency::{
@@ -268,7 +269,7 @@ impl Application {
     pub fn set_post_process(
         &mut self,
         id: WorldId,
-        settings: PostProcessSettings,
+        settings: RenderQualitySettings,
         bypass: bool,
     ) -> Result<()> {
         self.dispatch(ViewCommand::Effects(id, settings, bypass))
@@ -277,7 +278,7 @@ impl Application {
     fn apply_set_post_process(
         &mut self,
         id: WorldId,
-        settings: PostProcessSettings,
+        settings: RenderQualitySettings,
         bypass: bool,
     ) -> Result<()> {
         settings.validate()?;
@@ -775,7 +776,7 @@ mod tests {
         let mut scene = SceneAsset::default();
         scene.post_process.taa = true;
         scene.post_process.ao = true;
-        scene.post_process.dof = true;
+        scene.post_process.motion_blur = true;
         app.load_scene_asset(&scene, 640, 480).unwrap();
         let perspective = app.frame(0.).unwrap().pbr_passes.remove(0);
         assert_eq!(perspective.orthographic_height, None);
@@ -784,7 +785,7 @@ mod tests {
         app.set_orthographic_height(Some(4.)).unwrap();
         let ortho = app.frame(0.).unwrap().pbr_passes.remove(0);
         assert_eq!(ortho.orthographic_height, Some(4.));
-        assert!(!ortho.post_process.dof && !ortho.post_process.taa);
+        assert!(!ortho.post_process.motion_blur && !ortho.post_process.taa);
         assert_eq!(ortho.post_process.ao, perspective.post_process.ao);
         assert_ne!(ortho.view_key, perspective.view_key);
         app.load_world_in_slot(WorldId(2), &scene, 640, 480)
@@ -818,7 +819,7 @@ mod tests {
         let mut values = scene.post_process;
         values.history_weight = 0.8;
         app.set_post_process(main, values, false).unwrap();
-        let invalid = PostProcessSettings {
+        let invalid = RenderQualitySettings {
             history_weight: f32::NAN,
             ..values
         };

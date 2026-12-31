@@ -3,14 +3,15 @@ use crate::{
     environment::WeatherWeights,
     fileloader::uid::AssetUid,
     foundation::WorldId,
-    render::{ExposureMode, PostProcessSettings, features::post::Plan},
+    render::{ExposureMode, PostProcessSettings, RenderQualitySettings, features::post::Plan},
     scene::{GlobalRenderParams, World},
     volume::{
-        CompiledTable, Evaluator, FieldSource, Profile, ProfileField, ProfileGroup, TrackCache,
-        Value, WeightedSource,
+        CompiledTable, Evaluator, FieldSource, Profile, ProfileField, ProfileGroup, Snapshot,
+        TrackCache, Value, WeightedSource,
     },
 };
 use serde_json::{Value as Json, json};
+use std::collections::HashMap;
 
 const PERSPECTIVE: ViewLimits = ViewLimits {
     android: false,
@@ -59,32 +60,99 @@ fn serialized_value(key: &str, json: &Json) -> Value {
     }
 }
 
+fn eval_all_post(
+    eval: &mut Evaluator<'_>,
+    table: &CompiledTable,
+    sources: &[WeightedSource<'_>],
+) -> HashMap<&'static str, Snapshot> {
+    POST_GROUPS
+        .into_iter()
+        .map(|name| {
+            let base = table.baseline(name).unwrap();
+            let snap = eval.evaluate(&base, sources).unwrap();
+            (name, snap)
+        })
+        .collect()
+}
+
+fn snapshots_from<'a>(map: &'a HashMap<&'static str, Snapshot>) -> PostProcessSnapshots<'a> {
+    PostProcessSnapshots {
+        fog: &map[POST_FOG],
+        exposure: &map[POST_EXPOSURE],
+        color_grading: &map[POST_COLOR_GRADING],
+        bloom: &map[POST_BLOOM],
+        dof: &map[POST_DOF],
+        lens: &map[POST_LENS],
+        ao: &map[POST_AO],
+        ssr: &map[POST_SSR],
+    }
+}
+
 #[test]
-fn post_process_definition_matches_every_serialized_default() {
+fn post_process_definitions_cover_all_65_volume_fields_and_7_quality_fields() {
     let table = table(&[]);
-    let post = table.group_definition(POST_PROCESS).unwrap();
-    assert_eq!(post.key, TypeKey::Native("engine.post_process".into()));
     let Json::Object(mut defaults) = json!(PostProcessSettings::default()) else {
         unreachable!()
     };
+    let Json::Object(quality_defaults) = json!(RenderQualitySettings::default()) else {
+        unreachable!()
+    };
     assert_eq!(defaults.len(), 72);
-    assert_eq!(post.fields.len(), defaults.len());
-    for field in &post.fields {
-        let key = &field.key;
-        let expected = serialized_value(key, &defaults.remove(key).unwrap());
-        assert_eq!(field.kind(), expected.kind(), "{key}");
-        assert_eq!(field.default, expected, "{key}");
-        assert!(!field.semantic.is_empty(), "{key}");
+    assert_eq!(quality_defaults.len(), 7);
+    assert_eq!(PostProcessSlots::ALL_KEYS.len(), 72);
+
+    for (key, value) in &quality_defaults {
+        assert_eq!(defaults.remove(key).as_ref(), Some(value), "quality {key}");
     }
-    assert!(defaults.is_empty());
-    let mode = table.slot::<String>(POST_PROCESS, "exposure_mode").unwrap();
+    assert_eq!(defaults.len(), 65);
+
+    let expected_counts = [
+        (POST_FOG, "engine.post_fog", 10usize),
+        (POST_EXPOSURE, "engine.post_exposure", 13),
+        (POST_COLOR_GRADING, "engine.post_color_grading", 10),
+        (POST_BLOOM, "engine.post_bloom", 5),
+        (POST_DOF, "engine.post_dof", 5),
+        (POST_LENS, "engine.post_lens", 18),
+        (POST_AO, "engine.post_ao", 2),
+        (POST_SSR, "engine.post_ssr", 2),
+    ];
+    let mut total_volume_fields = 0usize;
+    for (group_name, type_key, count) in expected_counts {
+        assert!(is_post_process_group(group_name));
+        let def = table.group_definition(group_name).unwrap();
+        assert_eq!(def.key, TypeKey::Native(type_key.into()));
+        assert_eq!(def.fields.len(), count, "{group_name}");
+        total_volume_fields += def.fields.len();
+        for field in &def.fields {
+            let key = &field.key;
+            assert!(
+                !quality_defaults.contains_key(key),
+                "quality field {key} leaked into {group_name}"
+            );
+            let expected = serialized_value(
+                key,
+                &defaults
+                    .remove(key)
+                    .unwrap_or_else(|| panic!("duplicate or unknown field {key} in {group_name}")),
+            );
+            assert_eq!(field.kind(), expected.kind(), "{key}");
+            assert_eq!(field.default, expected, "{key}");
+            assert!(!field.semantic.is_empty(), "{key}");
+        }
+    }
+    assert_eq!(total_volume_fields, 65);
+    assert!(defaults.is_empty(), "unassigned fields: {defaults:?}");
+    assert!(!is_post_process_group(GLOBAL_RENDER_PARAMS));
+    assert!(!is_post_process_group("Light"));
+
+    let mode = table.slot::<String>(POST_EXPOSURE, "exposure_mode").unwrap();
     let choices = [
         ExposureMode::Camera,
         ExposureMode::Manual,
         ExposureMode::Auto,
     ];
     assert_eq!(json!(table.field(mode).unwrap().choices), json!(choices));
-    assert!(table.slot::<[f32; 3]>(POST_PROCESS, "fog_color").is_err());
+    assert!(table.slot::<[f32; 3]>(POST_FOG, "fog_color").is_err());
     assert!(
         table
             .field(mode)
@@ -97,37 +165,55 @@ fn post_process_definition_matches_every_serialized_default() {
 #[test]
 fn post_process_numeric_limits_accept_only_the_native_f32_interval() {
     let table = table(&[]);
-    let post = table.group_definition(POST_PROCESS).unwrap();
-    for field in &post.fields {
-        let key = &field.key;
-        if field.kind().discrete() {
-            assert!(field.min.is_none() && field.max.is_none());
-            continue;
-        }
-        let lo = field.min.unwrap() as f32;
-        let hi = field.max.unwrap() as f32;
-        for (n, valid) in [
-            (lo.next_down(), false),
-            (lo, true),
-            (hi, true),
-            (hi.next_up(), false),
-        ] {
-            let mut json = json!(PostProcessSettings::default());
-            match &mut json[key] {
-                Json::Array(v) => *v.last_mut().unwrap() = json!(n),
-                scalar => *scalar = json!(n),
+    for group_name in POST_GROUPS {
+        let def = table.group_definition(group_name).unwrap();
+        for field in &def.fields {
+            let key = &field.key;
+            if field.kind().discrete() {
+                assert!(field.min.is_none() && field.max.is_none());
+                continue;
             }
-            let value = serialized_value(key, &json[key]);
-            assert_eq!(field.validate_value(&value).is_ok(), valid, "{key} = {n}");
-            let s: PostProcessSettings = serde_json::from_value(json).unwrap();
-            // Percentile, EV and lens endpoints may independently violate
-            // a relationship. The per-field error always takes priority.
-            let range_error = s
-                .validate()
-                .err()
-                .is_some_and(|e| e.0.contains("must be in"));
-            assert_eq!(range_error, !valid, "{key} = {n}");
+            let lo = field.min.unwrap() as f32;
+            let hi = field.max.unwrap() as f32;
+            for (n, valid) in [
+                (lo.next_down(), false),
+                (lo, true),
+                (hi, true),
+                (hi.next_up(), false),
+            ] {
+                let mut json = json!(PostProcessSettings::default());
+                match &mut json[key] {
+                    Json::Array(v) => *v.last_mut().unwrap() = json!(n),
+                    scalar => *scalar = json!(n),
+                }
+                let value = serialized_value(key, &json[key]);
+                assert_eq!(field.validate_value(&value).is_ok(), valid, "{key} = {n}");
+                let s: PostProcessSettings = serde_json::from_value(json).unwrap();
+                let range_error = s
+                    .validate()
+                    .err()
+                    .is_some_and(|e| e.0.contains("must be in"));
+                assert_eq!(range_error, !valid, "{key} = {n}");
+            }
         }
+    }
+    // Quality numeric ranges match PostProcessSettings too.
+    for (hw, tr, ok) in [
+        (0.0, 0.0, true),
+        (0.98, 1.0, true),
+        (-0.01, 0.0, false),
+        (0.99, 0.0, false),
+        (0.9, -0.01, false),
+        (0.9, 1.01, false),
+        (f32::NAN, 0.0, false),
+        (0.9, f32::INFINITY, false),
+    ] {
+        let q = RenderQualitySettings {
+            history_weight: hw,
+            taa_reactivity: tr,
+            ..Default::default()
+        };
+        assert_eq!(q.validate().is_ok(), ok, "hw={hw}, tr={tr}");
     }
 }
 
@@ -148,7 +234,7 @@ fn world_render_fields_match_the_existing_shader_inputs() {
 }
 
 #[test]
-fn post_process_all_fields_round_trip_through_baseline_and_profile() {
+fn post_process_all_fields_round_trip_through_quality_and_modular_profiles() {
     let defaults = PostProcessSettings::default();
     let mut custom = json!(defaults);
     for (key, v) in custom.as_object_mut().unwrap() {
@@ -169,16 +255,29 @@ fn post_process_all_fields_round_trip_through_baseline_and_profile() {
     }
     let settings: PostProcessSettings = serde_json::from_value(custom.clone()).unwrap();
     settings.validate().unwrap();
-    let fields: Vec<_> = custom
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(k, v)| (k.as_str(), serialized_value(k, v)))
-        .collect();
+    // RenderQualitySettings tolerantly ignores the 65 non-quality keys when deserializing!
+    let quality: RenderQualitySettings = serde_json::from_value(custom.clone()).unwrap();
+    quality.validate().unwrap();
+
+    let empty_table = table(&[]);
+    let mut groups = Vec::new();
+    let mut field_group = HashMap::new();
+    for group_name in POST_GROUPS {
+        let def = empty_table.group_definition(group_name).unwrap();
+        let fields: Vec<(&str, Value)> = def
+            .fields
+            .iter()
+            .map(|f| {
+                field_group.insert(f.key.clone(), group_name);
+                (f.key.as_str(), serialized_value(&f.key, &custom[&f.key]))
+            })
+            .collect();
+        groups.push(group(group_name, &fields));
+    }
     let profile = Profile {
         uid: AssetUid([1; 16]),
         version: 1,
-        groups: vec![group(POST_PROCESS, &fields)],
+        groups,
     };
     let source = WeightedSource {
         key: "global",
@@ -186,54 +285,44 @@ fn post_process_all_fields_round_trip_through_baseline_and_profile() {
         default: Some(profile.uid),
         variants: &[],
     };
-    for profiles in [&[][..], &[profile][..]] {
-        let from_profile = !profiles.is_empty();
-        let table = table(profiles);
-        let post = PostProcessSlots::new(&table).unwrap();
-        let input = if from_profile { defaults } else { settings };
-        let baseline = post.baseline(&input).unwrap();
-        let sources = if from_profile {
-            std::slice::from_ref(&source)
-        } else {
-            &[]
-        };
-        let result = Evaluator::new(&table, &mut TrackCache::default(), 0., &weather())
-            .unwrap()
-            .traced()
-            .evaluate(&baseline, sources)
-            .unwrap();
-        let output = post.extract(&input, &result, PERSPECTIVE).unwrap();
-        assert_eq!(output.settings, settings);
-        assert!(output.adjustments.is_empty());
-        for (key, value) in &fields {
-            let slot = table.slot::<Value>(POST_PROCESS, key).unwrap();
-            assert_eq!(result.contributed(slot), from_profile, "{key}");
-            assert_eq!(result.read(slot).as_ref(), Some(value), "{key}");
+    let compiled = table(&[profile]);
+    let post = PostProcessSlots::new(&compiled).unwrap();
+    let mut tracks = TrackCache::default();
+    let w = weather();
+    let mut eval = Evaluator::new(&compiled, &mut tracks, 0., &w)
+        .unwrap()
+        .traced();
+    let snaps = eval_all_post(&mut eval, &compiled, &[source]);
+    let output = post
+        .extract(&quality, snapshots_from(&snaps), PERSPECTIVE)
+        .unwrap();
+    assert_eq!(output.settings, settings);
+    assert!(output.adjustments.is_empty());
+
+    for (key, json_val) in custom.as_object().unwrap() {
+        let expected = serialized_value(key, json_val);
+        assert_eq!(
+            PostProcessSlots::field_value(&output.settings, key).as_ref(),
+            Some(&expected),
+            "{key}"
+        );
+        if let Some(&group_name) = field_group.get(key) {
+            let slot = compiled.slot::<Value>(group_name, key).unwrap();
+            let snap = &snaps[group_name];
+            assert!(snap.contributed(slot), "{key}");
+            assert_eq!(snap.read(slot).as_ref(), Some(&expected), "{key}");
             assert_eq!(
-                PostProcessSlots::field_value(&output.settings, key).as_ref(),
-                Some(value)
-            );
-            assert_eq!(
-                result.trace(slot).unwrap().baseline,
-                serialized_value(key, &json!(input)[key])
-            );
-            assert_ne!(
-                json!(defaults)[key],
-                custom[key],
-                "expected non-default {key}"
+                snap.trace(slot).unwrap().baseline,
+                serialized_value(key, &json!(defaults)[key])
             );
         }
+        assert_ne!(json!(defaults)[key], *json_val, "expected non-default {key}");
     }
 }
 
 #[test]
-fn post_process_invalid_pairs_fall_back_independently_and_retain_traces() {
-    let base: PostProcessSettings = serde_json::from_value(json!({
-        "exposure_mode": "manual", "exposure_ev": 0.86,
-        "low_percent": 18., "high_percent": 83., "min_ev": -6., "max_ev": 7.,
-        "focal_length": 32., "focus_distance": 0.2, "fog_density": 0.0058
-    }))
-    .unwrap();
+fn post_process_invalid_pairs_fall_back_independently_to_module_defaults_and_retain_traces() {
+    let defaults = PostProcessSettings::default();
     let globals = GlobalRenderParams {
         wind: [0., 1., 0., 2.],
         baked_lighting_blend: 0.125,
@@ -243,15 +332,21 @@ fn post_process_invalid_pairs_fall_back_independently_and_retain_traces() {
         uid: AssetUid([2; 16]),
         version: 1,
         groups: vec![
+            group(POST_FOG, &[("fog_density", Value::Float(0.024))]),
             group(
-                POST_PROCESS,
+                POST_EXPOSURE,
                 &[
                     ("low_percent", Value::Float(25.)),
                     ("min_ev", Value::Float(1.)),
+                    ("exposure_mode", Value::Enum("auto".into())),
+                    ("exposure_ev", Value::Float(0.86)),
+                ],
+            ),
+            group(
+                POST_DOF,
+                &[
                     ("focal_length", Value::Float(100.)),
                     ("aperture", Value::Float(1.4)),
-                    ("fog_density", Value::Float(0.024)),
-                    ("exposure_mode", Value::Enum("auto".into())),
                 ],
             ),
             group(
@@ -269,49 +364,65 @@ fn post_process_invalid_pairs_fall_back_independently_and_retain_traces() {
         default: Some(profile.uid),
         variants: &[],
     };
-    let table = table(&[profile]);
-    let post = PostProcessSlots::new(&table).unwrap();
-    let world = GlobalRenderSlots::new(&table).unwrap();
-    let baseline = post.baseline(&base).unwrap();
+    let compiled = table(&[profile]);
+    let post = PostProcessSlots::new(&compiled).unwrap();
+    let world = GlobalRenderSlots::new(&compiled).unwrap();
+    let quality = RenderQualitySettings::default();
     let mut cache = TrackCache::default();
-    let weather = weather();
+    let w = weather();
     for invalid in 0..8_u8 {
-        let mut overrides = table.overrides();
+        let mut overrides = compiled.overrides();
         let bad_percent = invalid & 1 != 0;
         let bad_ev = invalid & 2 != 0;
         let bad_lens = invalid & 4 != 0;
         if bad_percent {
             overrides
-                .set("camera", 1, 1., post.high_percent, 25.)
+                .set("camera", 1, 1., post.exposure.high_percent, 25.)
                 .unwrap();
         }
         if bad_ev {
-            overrides.set("camera", 1, 1., post.max_ev, -1.).unwrap();
+            overrides
+                .set("camera", 1, 1., post.exposure.max_ev, -1.)
+                .unwrap();
         }
         if bad_lens {
             overrides
-                .set("camera", 1, 1., post.focus_distance, 0.1)
+                .set("camera", 1, 1., post.dof.focus_distance, 0.1)
                 .unwrap();
         }
-        let mut eval = Evaluator::new(&table, &mut cache, 0., &weather)
+        let mut eval = Evaluator::new(&compiled, &mut cache, 0., &w)
             .unwrap()
             .with_overrides(&overrides)
             .traced();
-        let sampled = eval.evaluate(&baseline, &[source]).unwrap();
-        let view = post.extract(&base, &sampled, PERSPECTIVE).unwrap();
+        let snaps = eval_all_post(&mut eval, &compiled, &[source]);
+        let view = post
+            .extract(&quality, snapshots_from(&snaps), PERSPECTIVE)
+            .unwrap();
         let s = view.settings;
         s.validate().unwrap();
         assert_eq!(
             (s.low_percent, s.high_percent),
-            if bad_percent { (18., 83.) } else { (25., 83.) }
+            if bad_percent {
+                (defaults.low_percent, defaults.high_percent)
+            } else {
+                (25., defaults.high_percent)
+            }
         );
         assert_eq!(
             (s.min_ev, s.max_ev),
-            if bad_ev { (-6., 7.) } else { (1., 7.) }
+            if bad_ev {
+                (defaults.min_ev, defaults.max_ev)
+            } else {
+                (1., defaults.max_ev)
+            }
         );
         assert_eq!(
             (s.focal_length, s.focus_distance),
-            if bad_lens { (32., 0.2) } else { (100., 0.2) }
+            if bad_lens {
+                (defaults.focal_length, defaults.focus_distance)
+            } else {
+                (100., defaults.focus_distance)
+            }
         );
         assert_eq!(s.aperture, 1.4);
         assert_eq!(s.exposure_mode, ExposureMode::Auto);
@@ -323,8 +434,14 @@ fn post_process_invalid_pairs_fall_back_independently_and_retain_traces() {
                 panic!("expected a pair")
             };
             assert!(adjustment.reason.contains(first) && adjustment.reason.contains(second));
-            let a = table.slot::<Value>(POST_PROCESS, first).unwrap();
-            let b = table.slot::<Value>(POST_PROCESS, second).unwrap();
+            let grp = if *first == "focal_length" {
+                POST_DOF
+            } else {
+                POST_EXPOSURE
+            };
+            let a = compiled.slot::<Value>(grp, first).unwrap();
+            let b = compiled.slot::<Value>(grp, second).unwrap();
+            let sampled = &snaps[grp];
             assert_eq!(
                 sampled.trace(a).unwrap().branches["rain"].steps[0].source,
                 "sky"
@@ -348,37 +465,47 @@ fn post_process_invalid_pairs_fall_back_independently_and_retain_traces() {
 }
 
 #[test]
-fn post_process_limits_apply_to_each_final_view_after_overrides() {
-    let table = table(&[]);
-    let post = PostProcessSlots::new(&table).unwrap();
-    let base = PostProcessSettings {
-        bloom: true,
+fn post_process_limits_and_quality_toggles_gate_final_view_after_overrides() {
+    let compiled = table(&[]);
+    let post = PostProcessSlots::new(&compiled).unwrap();
+    let quality = RenderQualitySettings {
+        taa: true,
+        ao: true,
+        ssr: true,
+        motion_blur: true,
         ..Default::default()
     };
-    let mut overrides = table.overrides();
-    for slot in [
-        post.taa,
-        post.ssr,
-        post.dof,
-        post.ao,
-        post.fog,
-        post.motion_blur,
-    ] {
-        overrides.set("shot", 2, 1., slot, true).unwrap();
-    }
+    let mut overrides = compiled.overrides();
+    overrides.set("shot", 2, 1., post.bloom.bloom, true).unwrap();
+    overrides.set("shot", 2, 1., post.dof.dof, true).unwrap();
+    overrides.set("shot", 2, 1., post.fog.fog, true).unwrap();
     overrides
-        .set("shot", 2, 1., post.dust_intensity, 1.)
+        .set("shot", 2, 1., post.fog.dust_intensity, 1.)
         .unwrap();
     overrides
-        .set("shot", 2, 1., post.exterior_density, 0.4)
+        .set("shot", 2, 1., post.fog.exterior_density, 0.4)
         .unwrap();
-    let snapshot = Evaluator::new(&table, &mut TrackCache::default(), 0., &weather())
+    overrides
+        .set("shot", 2, 1., post.ao.ao_strength, 0.9)
+        .unwrap();
+    overrides
+        .set("shot", 2, 1., post.ssr.ssr_strength, 0.8)
+        .unwrap();
+    overrides
+        .set("shot", 2, 1., post.lens.shutter, 1.2)
+        .unwrap();
+
+    let mut tracks = TrackCache::default();
+    let w = weather();
+    let mut eval = Evaluator::new(&compiled, &mut tracks, 0., &w)
         .unwrap()
-        .with_overrides(&overrides)
-        .evaluate(&post.baseline(&base).unwrap(), &[])
-        .unwrap();
+        .with_overrides(&overrides);
+    let snaps = eval_all_post(&mut eval, &compiled, &[]);
     let normal = PERSPECTIVE;
-    let view = |limits| post.extract(&base, &snapshot, limits).unwrap();
+    let view = |q: &RenderQualitySettings, limits| {
+        post.extract(q, snapshots_from(&snaps), limits).unwrap()
+    };
+
     for limits in [
         ViewLimits {
             android: true,
@@ -389,18 +516,24 @@ fn post_process_limits_apply_to_each_final_view_after_overrides() {
             ..normal
         },
     ] {
-        let out = view(limits);
+        let out = view(&quality, limits);
         assert_eq!(out.settings, PostProcessSettings::default());
         assert!(out.adjustments[0].fields.contains(&"bloom"));
     }
-    let ortho = view(ViewLimits {
-        orthographic: true,
-        ..normal
-    });
-    let no_depth = view(ViewLimits {
-        sampled_depth: false,
-        ..normal
-    });
+    let ortho = view(
+        &quality,
+        ViewLimits {
+            orthographic: true,
+            ..normal
+        },
+    );
+    let no_depth = view(
+        &quality,
+        ViewLimits {
+            sampled_depth: false,
+            ..normal
+        },
+    );
     for s in [ortho.settings, no_depth.settings] {
         assert!(!s.taa && !s.ssr && !s.dof && !s.fog && !s.motion_blur);
         assert!(s.bloom);
@@ -420,47 +553,48 @@ fn post_process_limits_apply_to_each_final_view_after_overrides() {
         ),
         (1., 0.4)
     );
-    let full = view(normal).settings;
+    let full = view(&quality, normal).settings;
     assert!(full.taa && full.ssr && full.dof && full.fog && full.motion_blur && full.ao);
-    assert!(!base.taa);
+    assert_eq!((full.ao_strength, full.ssr_strength, full.shutter), (0.9, 0.8, 1.2));
+
+    // Turning off master quality switches keeps ao/ssr/motion_blur disabled even with Volume overrides.
+    let disabled_quality = RenderQualitySettings::default();
+    let gated = view(&disabled_quality, normal).settings;
+    assert!(!gated.ao && !gated.ssr && !gated.motion_blur && !gated.taa);
+    assert!(gated.bloom && gated.dof && gated.fog);
 }
 
 #[test]
-fn post_process_an_empty_project_tracks_current_world_values_and_rejects_stale_samples() {
+fn post_process_empty_project_uses_module_defaults_and_rejects_stale_samples() {
     let compiled = table(&[]);
     let post = PostProcessSlots::new(&compiled).unwrap();
     let globals = GlobalRenderSlots::new(&compiled).unwrap();
     let mut world = World::new(WorldId(1));
     let mut cache = TrackCache::default();
-    let weather = weather();
-    let mut eval = Evaluator::new(&compiled, &mut cache, 0., &weather).unwrap();
-    let legacy: PostProcessSettings = serde_json::from_value(json!({
-        "taa": true, "exposure_mode": "manual", "exposure_ev": 0.86,
-        "fog": true, "fog_color": [0.052, 0.096, 0.16], "fog_density": 0.0058
-    }))
-    .unwrap();
-    for settings in [
-        world.post_process,
-        legacy,
-        PostProcessSettings {
-            focus_distance: 6.,
-            ..legacy
+    let w = weather();
+    let mut eval = Evaluator::new(&compiled, &mut cache, 0., &w).unwrap();
+    let snaps = eval_all_post(&mut eval, &compiled, &[]);
+    for quality in [
+        RenderQualitySettings::default(),
+        RenderQualitySettings {
+            taa: true,
+            history_weight: 0.75,
+            ao: true,
+            ao_full_res: true,
+            ..Default::default()
         },
     ] {
-        world.post_process = settings;
-        let base = post.baseline(&world.post_process).unwrap();
-        let sample = eval.evaluate(&base, &[]).unwrap();
+        world.post_process = quality;
         let view = post
-            .extract(&world.post_process, &sample, PERSPECTIVE)
+            .extract(&world.post_process, snapshots_from(&snaps), PERSPECTIVE)
             .unwrap();
-        assert_eq!(view.settings, settings);
-        assert_eq!(world.post_process, settings);
-        assert!(sample.trace(post.exposure_mode).is_none());
-        assert!(globals.extract(&world.global_params, &sample).is_err());
+        assert_eq!(view.settings, quality.to_post_process());
+        assert!(snaps[POST_EXPOSURE].trace(post.exposure.exposure_mode).is_none());
+        assert!(globals.extract(&world.global_params, &snaps[POST_FOG]).is_err());
         let replacement = PostProcessSlots::new(&table(&[])).unwrap();
         assert!(
             replacement
-                .extract(&settings, &sample, PERSPECTIVE)
+                .extract(&quality, snapshots_from(&snaps), PERSPECTIVE)
                 .is_err()
         );
     }

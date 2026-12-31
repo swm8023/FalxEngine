@@ -184,9 +184,16 @@ fn volume_gameplay_base_light_edit_recomputes_same_frame_and_clears_on_removal()
 }
 
 fn focus(value: f32) -> ProfileGroup {
-    let mut g = fog(value);
-    g.fields[0].key = "focus_distance".into();
-    g
+    ProfileGroup {
+        id: POST_DOF.into(),
+        type_key: render_params::definitions()[4].key.clone(),
+        version: 1,
+        fields: vec![ProfileField {
+            key: "focus_distance".into(),
+            enabled: true,
+            source: FieldSource::Constant(Value::Float(value)),
+        }],
+    }
 }
 
 #[test]
@@ -197,15 +204,15 @@ fn volume_gameplay_director_reads_previous_publication_and_restores_live_weather
         fn on_update(&mut self, ctx: &mut GameplayContext<'_>, _: f32) -> Result<()> {
             let camera = ctx.world.views[0].main_camera;
             let target = view(ctx.world, 1, camera);
-            let slot = ctx.volume_slot::<f32>(POST_PROCESS, "focus_distance")?;
-            let dynamic = ctx.volume_slot::<Value>(POST_PROCESS, "focus_distance")?;
+            let slot = ctx.volume_slot::<f32>(POST_DOF, "focus_distance")?;
+            let dynamic = ctx.volume_slot::<Value>(POST_DOF, "focus_distance")?;
             let typed = ctx.volume_field("Light", LightProfile::INTENSITY_SCALE)?;
             assert_eq!(ctx.volume_read(VolumeTarget::World, typed)?, Some(1.));
             let before = ctx.volume_hour();
             let stats = ctx.world.volumes().stats;
             assert_eq!(
                 ctx.volume_query(Vec3::ZERO, 0, dynamic)?,
-                Value::Float(ctx.world.post_process.focus_distance)
+                Value::Float(crate::render::PostProcessSettings::default().focus_distance)
             );
             assert_eq!(
                 ctx.volume_query(Vec3::ZERO, 1, dynamic)?,
@@ -249,7 +256,7 @@ fn volume_gameplay_director_reads_previous_publication_and_restores_live_weather
             .volumes()
             .table()
             .unwrap()
-            .slot::<f32>(POST_PROCESS, "focus_distance")
+            .slot::<f32>(POST_DOF, "focus_distance")
             .unwrap();
         assert_eq!(
             w.volumes().read(view(w, 1, w.views[0].main_camera), slot),

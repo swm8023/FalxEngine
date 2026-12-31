@@ -42,7 +42,7 @@ fn volume_simulate_advances_root_clock_once_for_two_views() {
     assert_eq!(world.volumes().hour(), 23.);
     assert_eq!(
         world.volumes().read(VolumeTarget::World, fog_slot(world)),
-        Some(world.post_process.fog_density)
+        Some(crate::render::PostProcessSettings::default().fog_density)
     );
     let mut second = world.views[0].clone();
     second.id = ViewId(2);
@@ -67,7 +67,7 @@ use crate::{
     ecs::{DetectChanges, Entity},
     environment::{
         WeatherState,
-        render_params::{self, POST_PROCESS, ViewLimits},
+        render_params::{self, POST_DOF, POST_FOG, ViewLimits},
     },
     fileloader::{
         cooked::{CellAsset, CellId, CookedAsset, LightData, LightKind},
@@ -108,7 +108,7 @@ fn profile(app: &mut Application, n: u8, version: u32, groups: Vec<ProfileGroup>
 
 fn fog(value: f32) -> ProfileGroup {
     ProfileGroup {
-        id: POST_PROCESS.into(),
+        id: POST_FOG.into(),
         type_key: render_params::definitions()[0].key.clone(),
         version: 1,
         fields: vec![ProfileField {
@@ -189,7 +189,7 @@ fn fog_slot(w: &World) -> Slot<f32> {
     w.volumes()
         .table()
         .unwrap()
-        .slot(POST_PROCESS, "fog_density")
+        .slot(POST_FOG, "fog_density")
         .unwrap()
 }
 
@@ -334,7 +334,7 @@ fn volume_forest_and_cave_follow_anchor_and_keep_camera_and_queries_independent(
         .volume_commands()
         .acquire(Default::default(), entity, "player", 0, 1.)
         .unwrap();
-    w.volume_commands().request(request, POST_PROCESS).unwrap();
+    w.volume_commands().request(request, POST_FOG).unwrap();
     let mut values = Vec::new();
     for (x, expected) in [
         (9., 0.006),
@@ -581,7 +581,7 @@ fn volume_ten_thousand_real_ecs_lights_one_program() {
             assert!(stats.cache_hits >= 9999);
         } else {
             assert_eq!(stats.samples, 0);
-            assert!(stats.cache_hits <= 16, "{stats:?}");
+            assert!(stats.cache_hits <= 24, "{stats:?}");
         }
         for (j, &lamp) in lights.iter().enumerate() {
             assert!(
@@ -686,7 +686,7 @@ fn volume_pose_propagates_to_child_same_frame_and_child_volume_next_frame() {
     let w = &app.worlds[&MAIN];
     close(
         w.volumes().read(target, fog_slot(w)).unwrap(),
-        w.post_process.fog_density,
+        crate::render::PostProcessSettings::default().fog_density,
     );
 }
 
@@ -1089,14 +1089,121 @@ fn volume_holder_destruction_view_close_and_behavior_end_restore_the_current_bas
     close(w.volumes().read(VolumeTarget::World, slot).unwrap(), 0.1);
     w.ecs.despawn(e);
     w.views.pop();
-    w.post_process.fog_density = 0.04;
     app.simulate(0.).unwrap();
     let w = app.worlds.get_mut(&MAIN).unwrap();
     assert!(w.volumes().read(view, slot).is_none());
-    close(w.volumes().read(VolumeTarget::World, slot).unwrap(), 0.04);
+    close(
+        w.volumes().read(VolumeTarget::World, slot).unwrap(),
+        crate::render::PostProcessSettings::default().fog_density,
+    );
     for handle in [effect, local, world] {
         assert!(!w.volume_commands().release(handle));
     }
+}
+
+#[test]
+fn volume_single_group_fog_tod_leaves_other_seven_post_groups_cached() {
+    let mut env = source(1, 0., Some(1), None);
+    env.put(EnvironmentSettings {
+        hour: 0.,
+        speed: 3600.,
+        ..Default::default()
+    });
+    let mut app = scene(vec![env]);
+    let mut fog_track = fog(0.01);
+    fog_track.fields[0].source = FieldSource::Track(Track {
+        interpolation: Interpolation::Linear,
+        keys: vec![
+            Keyframe {
+                hour: 0.,
+                value: Value::Float(0.01),
+            },
+            Keyframe {
+                hour: 12.,
+                value: Value::Float(0.05),
+            },
+        ],
+    });
+    profile(&mut app, 1, 1, vec![fog_track]);
+    // Frame 0 populates all groups.
+    app.simulate(0.).unwrap();
+    // Subsequent clock-advancing frames re-evaluate ONLY the animated fog group;
+    // the other 7 modular post-process groups stay cached!
+    for frame in 1..=3 {
+        app.simulate(1.).unwrap();
+        let w = &app.worlds[&MAIN];
+        let stats = w.volumes().stats;
+        // 1 animated group (fog) sampled once (view camera reuses world snapshot when outside locals),
+        // while all remaining world + 7 static view post-process groups hit cache!
+        assert_eq!(stats.samples, 1, "frame {frame}: {stats:?}");
+        assert!(stats.cache_hits >= 15, "frame {frame}: {stats:?}");
+        let expected = 0.01 + (0.04 / 12.) * frame as f32;
+        close(w.volumes().read(VolumeTarget::World, fog_slot(w)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn volume_cell_mount_local_profile_with_thousand_lights_has_zero_rebinds_and_keeps_handles_valid() {
+    let mut app = scene(vec![source(1, 0., Some(1), None)]);
+    profile(&mut app, 1, 1, vec![scale(0.6), fog(0.01)]);
+    profile(&mut app, 2, 1, vec![fog(0.04)]);
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let listener = VolumeListener {
+        mode: VolumeSampleMode::World,
+        ..Default::default()
+    };
+    let binding = scale_binding(SoftEntityRef::SelfEntity);
+    let lights: Vec<Entity> = (0..1_000)
+        .map(|i| {
+            w.ecs
+                .spawn((lamp(100. + (i % 4) as f32 * 50.), listener.clone(), binding.clone()))
+                .id()
+        })
+        .collect();
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    let gen_before = w.volumes().table().unwrap().layout_generation();
+    let rev_before = w.volumes().table().unwrap().data_revision();
+    let slot_before = fog_slot(w);
+    assert_eq!(w.volumes().stats.rebinds, 1_000);
+    assert!((resolved(w, lights[0]).unwrap() - 60.).abs() < 2e-5);
+
+    // Mount a streamed Cell carrying a local Volume + new local Profile using existing groups.
+    let mut local_vol = source(10, 5., Some(2), None);
+    local_vol.put(Pose {
+        translation: [100., 0., 0.],
+        ..Default::default()
+    });
+    let cell = CellAsset {
+        cell_id: CellId(7),
+        name: "district".into(),
+        entities: vec![local_vol],
+        ..Default::default()
+    };
+    app.worlds
+        .get_mut(&MAIN)
+        .unwrap()
+        .mount_cell(&cell, &app.assets, TargetId(1))
+        .unwrap();
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    assert_eq!(w.volumes().table().unwrap().layout_generation(), gen_before);
+    assert_ne!(w.volumes().table().unwrap().data_revision(), rev_before);
+    assert_eq!(w.volumes().stats.rebinds, 0);
+    // Previously resolved slot stays valid across the Cell mount!
+    close(w.volumes().query_slot(slot_before, Vec3::new(100., 0., 0.), u32::MAX).unwrap(), 0.04);
+    assert!((resolved(w, lights[0]).unwrap() - 60.).abs() < 2e-5);
+
+    // Unmounting the Cell also keeps layout_generation stable with zero rebinds.
+    app.worlds
+        .get_mut(&MAIN)
+        .unwrap()
+        .unmount_cell(CellId(7), Some(&mut app.lifecycle));
+    app.simulate(0.).unwrap();
+    let w = &app.worlds[&MAIN];
+    assert_eq!(w.volumes().table().unwrap().layout_generation(), gen_before);
+    assert_eq!(w.volumes().stats.rebinds, 0);
+    close(w.volumes().query_slot(slot_before, Vec3::new(100., 0., 0.), u32::MAX).unwrap(), 0.01);
 }
 
 #[test]

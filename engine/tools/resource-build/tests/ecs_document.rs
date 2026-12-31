@@ -238,7 +238,7 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
             uid::{AssetUid, ResourceKind},
             world_format::{SpatialAxes, StreamingBucketConfig, WorldPartitionSettings},
         },
-        render::{LightingPath, PostProcessSettings},
+        render::{LightingPath, RenderQualitySettings},
     };
     use std::collections::BTreeMap;
 
@@ -360,13 +360,13 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
     assert!(model_text.contains("sub_assets = ["), "{model_text}");
     assert_eq!(AssetMeta::parse("box.glb.meta", &model_bytes).unwrap(), model_meta);
 
-    // 5. RenderSettings: prunes all defaults (incl. 75 PostProcessSettings fields) and preserves unknown tables
+    // 5. RenderSettings: prunes all defaults and preserves unknown tables
     let mut rs = RenderSettings::default();
     assert_eq!(rs.to_toml_bytes().unwrap(), b"");
-    rs.post_process.bloom = true;
+    rs.post_process.taa = true;
     let rs_bytes = rs.to_toml_bytes().unwrap();
     let rs_text = String::from_utf8(rs_bytes.clone()).unwrap();
-    assert_eq!(rs_text, "[post_process]\nbloom = true\n");
+    assert_eq!(rs_text, "[post_process]\ntaa = true\n");
     assert_eq!(RenderSettings::parse(&rs_bytes).unwrap(), rs);
 
     let with_custom = b"[custom_tool]\nflag = true\n";
@@ -377,10 +377,10 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
     assert!(lp_text.contains("[custom_tool]\nflag = true"), "{lp_text}");
     let pp_bytes = rs.with_post_process_bytes(Some(&lp_bytes)).unwrap();
     let pp_text = String::from_utf8(pp_bytes.clone()).unwrap();
-    assert!(pp_text.contains("[post_process]\nbloom = true\n"), "{pp_text}");
+    assert!(pp_text.contains("[post_process]\ntaa = true\n"), "{pp_text}");
     assert!(pp_text.contains("[custom_tool]\nflag = true"), "{pp_text}");
     // Resetting post_process back to defaults removes [post_process] while preserving [custom_tool]
-    rs.post_process = PostProcessSettings::default();
+    rs.post_process = RenderQualitySettings::default();
     let pp_reset = rs.with_post_process_bytes(Some(&pp_bytes)).unwrap();
     let pp_reset_text = String::from_utf8(pp_reset).unwrap();
     assert!(!pp_reset_text.contains("post_process"), "{pp_reset_text}");

@@ -59,7 +59,7 @@ pub struct BoundServer {
     agent: ureq::Agent,
     base: String,
     namespace: String,
-    post_process: crate::render::PostProcessSettings,
+    post_process: crate::render::RenderQualitySettings,
     lighting_path: crate::render::LightingPath,
 }
 
@@ -256,7 +256,7 @@ mod tests {
     };
 
     fn boot(addr: SocketAddrV4, platform: &str) -> Vec<u8> {
-        let mut post = crate::render::PostProcessSettings::default();
+        let mut post = crate::render::RenderQualitySettings::default();
         post.taa = true;
         serde_json::to_vec(&serde_json::json!({
             "version": crate::fileloader::ui_asset::BOOT_MANIFEST_VERSION,

@@ -32,7 +32,7 @@ fn listener(anchor: SoftEntityRef) -> VolumeListener {
 
 fn rule(target: SoftEntityRef) -> BindingDeclaration {
     BindingDeclaration {
-        group: "fog".into(),
+        group: "mist".into(),
         target,
         rules: vec![BindingRule {
             source: "density".into(),
@@ -242,7 +242,7 @@ fn invalid_placement_target_anchor_mappings_and_conflicting_owners_have_context(
     reject(d, &["anchor", "missing entity 8"]);
     let mut d = rule(path(10, 2));
     d.rules[0].source = "wet".into();
-    reject(d, &["fog.wet", "incompatible value types"]);
+    reject(d, &["mist.wet", "incompatible value types"]);
     let mut d = rule(path(10, 2));
     d.rules[0].operation = Operation::Multiply;
     reject(d, &["Multiply", "operation not permitted"]);
@@ -308,7 +308,7 @@ fn field_impact_and_cache_recheck_cover_all_profiles_and_bindings() {
         lazy.cook_uid(uid(5), CookPlatform::Web),
     ] {
         let err = result.unwrap_err().0;
-        assert!(err.contains("fog") && err.contains("density"), "{err}");
+        assert!(err.contains("mist") && err.contains("density"), "{err}");
     }
     let mut files = maps();
     let (registry, _) = scan_workspace(&mut files).unwrap();
@@ -325,7 +325,7 @@ fn field_impact_and_cache_recheck_cover_all_profiles_and_bindings() {
         .unwrap_err()
         .0;
     assert!(
-        err.contains("group type conflict") && err.contains("fog"),
+        err.contains("group type conflict") && err.contains("mist"),
         "{err}"
     );
 }

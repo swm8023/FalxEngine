@@ -1,5 +1,5 @@
 pub use crate::legacy_v1_toml::MaterialToml;
-use falx_runtime::render::{LightingPath, PostProcessSettings};
+use falx_runtime::render::{LightingPath, RenderQualitySettings};
 use falx_runtime::residency::AssetBudgetConfig;
 use falx_runtime::rig::Interpolation;
 use falx_runtime::window::{WINDOW_SETTINGS_PATH, WindowConfig};
@@ -145,7 +145,7 @@ pub struct RenderSettings {
     #[serde(default)]
     pub lighting_path: LightingPath,
     #[serde(default)]
-    pub post_process: PostProcessSettings,
+    pub post_process: RenderQualitySettings,
     #[serde(default = "default_shadow_map_size")]
     pub shadow_map_size: u32,
     #[serde(default = "default_max_lights")]
@@ -172,7 +172,7 @@ impl Default for RenderSettings {
     fn default() -> Self {
         Self {
             lighting_path: LightingPath::default(),
-            post_process: PostProcessSettings::default(),
+            post_process: RenderQualitySettings::default(),
             shadow_map_size: default_shadow_map_size(),
             max_lights: default_max_lights(),
             default_exposure: default_exposure(),
@@ -636,19 +636,21 @@ mod tests {
         assert!(!settings.post_process.enabled());
         settings.post_process.taa = true;
         settings.post_process.taa_reactivity = 0.75;
-        settings.post_process.saturation = [0.82, 0.85, 1., 1.];
+        settings.post_process.ao = true;
+        settings.post_process.ao_full_res = true;
         let saved = settings.with_post_process_bytes(Some(old)).unwrap();
         let table: toml::Table = toml::from_slice(&saved).unwrap();
         assert_eq!(table["studio"]["grid"].as_bool(), Some(true));
         assert_eq!(RenderSettings::parse(&saved).unwrap(), settings);
-        let partial = RenderSettings::parse(b"[post_process]\nexposure_mode='manual'").unwrap();
-        assert_eq!(
-            partial.post_process.exposure_mode,
-            falx_runtime::render::ExposureMode::Manual
-        );
-        assert_eq!(partial.post_process.history_weight, 0.9);
-        assert_eq!(partial.post_process.taa_reactivity, 0.0);
-        assert!(partial.post_process.enabled());
+        // Legacy render.toml files with old atmosphere/lens keys parse tolerantly without error.
+        let legacy = RenderSettings::parse(
+            b"[post_process]\ntaa = true\nexposure_mode = 'manual'\nfog = true\nfog_density = 0.02\nbloom = true\n",
+        )
+        .unwrap();
+        assert!(legacy.post_process.taa);
+        assert_eq!(legacy.post_process.history_weight, 0.9);
+        assert_eq!(legacy.post_process.taa_reactivity, 0.0);
+        assert!(legacy.post_process.enabled());
     }
 
     #[test]
@@ -675,18 +677,13 @@ mod tests {
     #[test]
     fn reject_bad_post_process_fields_even_when_disabled() {
         for (params, field) in [
-            ("low_percent=80\nhigh_percent=80", "low_percent"),
-            ("min_ev=4\nmax_ev=-1", "min_ev"),
-            ("temperature=nan", "temperature"),
             ("history_weight=0.99", "history_weight"),
+            ("history_weight=-0.01", "history_weight"),
+            ("history_weight=nan", "history_weight"),
             ("taa_reactivity=-0.01", "taa_reactivity"),
             ("taa_reactivity=1.01", "taa_reactivity"),
             ("taa_reactivity=nan", "taa_reactivity"),
-            ("aperture=0", "aperture"),
-            ("focal_length=-10", "focal_length"),
-            ("focus_distance=0.05\nfocal_length=50", "focus_distance"),
-            ("gamma=[1,1,1,0]", "gamma[3]"),
-            ("sharpen_limit=inf", "sharpen_limit"),
+            ("taa_reactivity=inf", "taa_reactivity"),
         ] {
             let source = format!("[post_process]\n{params}");
             let error = RenderSettings::parse(source.as_bytes()).unwrap_err();

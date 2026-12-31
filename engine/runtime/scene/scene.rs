@@ -264,7 +264,7 @@ pub struct EntityHandle {
 }
 
 pub struct World {
-    pub post_process: crate::render::PostProcessSettings,
+    pub post_process: crate::render::RenderQualitySettings,
     pub bypass_post_process: bool,
     pub global_params: GlobalRenderParams,
     pub id: WorldId,

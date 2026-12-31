@@ -1,12 +1,12 @@
-//! Volume consumers for per-view post-processing and World render parameters.
+//! Volume consumers for modular per-view post-processing and World render parameters.
 //!
-//! Resolve the two slot sets once per table generation. Build baselines from
-//! the current World settings (including edits made by gameplay), and feed them
-//! to the regular evaluator. Extraction only returns copies for the renderer.
+//! 7 quality/pipeline settings live on `RenderQualitySettings` (`settings/render.toml`).
+//! The remaining 65 atmosphere and lens controls live in 8 independent Volume groups
+//! (`fog`, `exposure`, `color_grading`, `bloom`, `dof`, `lens`, `ao`, `ssr`) that fall
+//! back to their own `Definition` defaults without legacy `world.post_process` bridging.
 use crate::{
     ecs::{Entity, Resource},
     foundation::{Error, Result, ViewId},
-    render::PostProcessSettings,
     scene::{GlobalRenderParams, World},
     volume::{
         Baseline, CompiledTable, Definition, FieldDefinition, GroupId, Operation, Slot, SlotValue,
@@ -21,26 +21,68 @@ use std::{
 
 mod post_process;
 mod view;
-pub use post_process::PostProcessSlots;
+pub use post_process::{
+    PostAoSlots, PostBloomSlots, PostColorGradingSlots, PostDofSlots, PostExposureSlots,
+    PostFogSlots, PostLensSlots, PostProcessSlots, PostProcessSnapshots, PostSsrSlots,
+};
 pub use view::{HistoryCompatibility, PostProcessAdjustment, ViewLimits, ViewPostProcess};
 
-pub const POST_PROCESS: &str = "post_process";
+pub const POST_FOG: &str = "fog";
+pub const POST_EXPOSURE: &str = "exposure";
+pub const POST_COLOR_GRADING: &str = "color_grading";
+pub const POST_BLOOM: &str = "bloom";
+pub const POST_DOF: &str = "dof";
+pub const POST_LENS: &str = "lens";
+pub const POST_AO: &str = "ao";
+pub const POST_SSR: &str = "ssr";
+pub const POST_GROUPS: [&str; 8] = [
+    POST_FOG,
+    POST_EXPOSURE,
+    POST_COLOR_GRADING,
+    POST_BLOOM,
+    POST_DOF,
+    POST_LENS,
+    POST_AO,
+    POST_SSR,
+];
 pub const GLOBAL_RENDER_PARAMS: &str = "global_render_params";
 
+pub fn is_post_process_group(name: &str) -> bool {
+    POST_GROUPS.contains(&name)
+}
+
 /// Register these definitions alongside the other native types.
-pub fn definitions() -> &'static [Definition; 2] {
-    static DEFINITIONS: LazyLock<[Definition; 2]> =
-        LazyLock::new(|| [post_process::definition(), global_definition()]);
+pub fn definitions() -> &'static [Definition; 9] {
+    static DEFINITIONS: LazyLock<[Definition; 9]> = LazyLock::new(|| {
+        [
+            post_process::fog_definition(),
+            post_process::exposure_definition(),
+            post_process::color_grading_definition(),
+            post_process::bloom_definition(),
+            post_process::dof_definition(),
+            post_process::lens_definition(),
+            post_process::ao_definition(),
+            post_process::ssr_definition(),
+            global_definition(),
+        ]
+    });
     &DEFINITIONS
 }
 
 /// Pass these declarations to `CompiledTable::compile_with_groups` even
 /// when there are no Profiles in the project.
-pub fn required_groups() -> [(&'static str, &'static TypeKey, u32); 2] {
-    let [post, globals] = definitions();
+pub fn required_groups() -> [(&'static str, &'static TypeKey, u32); 9] {
+    let defs = definitions();
     [
-        (POST_PROCESS, &post.key, post.version),
-        (GLOBAL_RENDER_PARAMS, &globals.key, globals.version),
+        (POST_FOG, &defs[0].key, defs[0].version),
+        (POST_EXPOSURE, &defs[1].key, defs[1].version),
+        (POST_COLOR_GRADING, &defs[2].key, defs[2].version),
+        (POST_BLOOM, &defs[3].key, defs[3].version),
+        (POST_DOF, &defs[4].key, defs[4].version),
+        (POST_LENS, &defs[5].key, defs[5].version),
+        (POST_AO, &defs[6].key, defs[6].version),
+        (POST_SSR, &defs[7].key, defs[7].version),
+        (GLOBAL_RENDER_PARAMS, &defs[8].key, defs[8].version),
     ]
 }
 
@@ -109,7 +151,7 @@ pub struct GlobalRenderSlots {
 impl GlobalRenderSlots {
     pub fn new(table: &CompiledTable) -> Result<Self> {
         Ok(Self {
-            defaults: defaults_for(table, GLOBAL_RENDER_PARAMS, &definitions()[1])?,
+            defaults: defaults_for(table, GLOBAL_RENDER_PARAMS, &definitions()[8])?,
             wind: table.slot(GLOBAL_RENDER_PARAMS, "wind")?,
             baked_lighting_blend: table.slot(GLOBAL_RENDER_PARAMS, "baked_lighting_blend")?,
         })
@@ -146,7 +188,6 @@ impl GlobalRenderSlots {
 struct RenderParamsCache {
     generation: u64,
     post_slots: Option<Arc<PostProcessSlots>>,
-    post_baseline: PostProcessSettings,
     effective_globals: Option<GlobalRenderParams>,
 }
 
@@ -155,7 +196,6 @@ struct RenderParamsConsumer {
     generation: u64,
     post_slots: Option<Arc<PostProcessSlots>>,
     global_slots: Option<Arc<GlobalRenderSlots>>,
-    last_post: Option<PostProcessSettings>,
     last_globals: Option<GlobalRenderParams>,
 }
 
@@ -168,7 +208,6 @@ impl RenderParamsConsumer {
             self.post_slots = Some(Arc::new(PostProcessSlots::new(table)?));
             self.global_slots = Some(Arc::new(GlobalRenderSlots::new(table)?));
             self.generation = table.generation();
-            self.last_post = None;
             self.last_globals = None;
         }
         Ok(())
@@ -183,8 +222,16 @@ impl VolumeConsumer for RenderParamsConsumer {
     }
 
     fn view_groups(&self, table: &CompiledTable, out: &mut SmallVec<[GroupId; 16]>) {
-        if let Ok(group) = table.group_id(POST_PROCESS) {
-            out.push(group);
+        if let Some(slots) = &self.post_slots
+            && self.generation == table.generation()
+        {
+            out.extend_from_slice(&slots.group_ids());
+            return;
+        }
+        for name in POST_GROUPS {
+            if let Ok(group) = table.group_id(name) {
+                out.push(group);
+            }
         }
     }
 
@@ -200,17 +247,8 @@ impl VolumeConsumer for RenderParamsConsumer {
             diagnostics.push(e.0);
             return false;
         }
-        let mut changed = false;
-        if table_changed || self.last_post != Some(world.post_process) {
-            self.last_post = Some(world.post_process);
-            if let Some(slots) = &self.post_slots {
-                match slots.baseline(&world.post_process) {
-                    Ok(b) => bases[slots.fog.group().index()] = b,
-                    Err(e) => diagnostics.push(e.0),
-                }
-            }
-            changed = true;
-        }
+        // Only global_render_params bridges world.global_params. The 8 modular
+        // post-process groups always start from their Definition defaults.
         if table_changed || self.last_globals != Some(world.global_params) {
             self.last_globals = Some(world.global_params);
             if let Some(slots) = &self.global_slots {
@@ -219,9 +257,9 @@ impl VolumeConsumer for RenderParamsConsumer {
                     Err(e) => diagnostics.push(e.0),
                 }
             }
-            changed = true;
+            return true;
         }
-        changed
+        false
     }
 
     fn on_published(
@@ -252,7 +290,6 @@ impl VolumeConsumer for RenderParamsConsumer {
             cache.generation = table.generation();
             cache.post_slots = self.post_slots.clone();
         }
-        cache.post_baseline = world.post_process;
         cache.effective_globals = effective_globals;
     }
 
@@ -260,7 +297,6 @@ impl VolumeConsumer for RenderParamsConsumer {
         self.generation = 0;
         self.post_slots = None;
         self.global_slots = None;
-        self.last_post = None;
         self.last_globals = None;
         if let Some(mut cache) = world.ecs.get_resource_mut::<RenderParamsCache>() {
             *cache = RenderParamsCache::default();
@@ -273,7 +309,8 @@ pub(crate) fn register_consumers(volumes: &mut Volumes) {
 }
 
 impl World {
-    /// Renderer adapter. Supply the actual limits exactly once at extraction.
+    /// Renderer adapter. Assembles `RenderQualitySettings` + all 8 modular post-process
+    /// Volume groups and applies `ViewLimits` exactly once at extraction.
     pub fn volume_post_process(
         &self,
         view: ViewId,
@@ -291,10 +328,14 @@ impl World {
             return Ok(None);
         };
         let target = VolumeTarget::View(view, h);
-        volumes
-            .snapshot(target, slots.fog.group())
-            .map(|sample| slots.extract(&cache.post_baseline, sample, limits))
-            .transpose()
+        let Some(snapshots) =
+            PostProcessSnapshots::from_lookup(slots, |group| volumes.snapshot(target, group))
+        else {
+            return Ok(None);
+        };
+        slots
+            .extract(&self.post_process, snapshots, limits)
+            .map(Some)
     }
 
     pub fn effective_global_params(&self) -> GlobalRenderParams {

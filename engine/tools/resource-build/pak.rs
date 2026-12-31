@@ -259,14 +259,14 @@ mod tests {
         });
         let (registry, _) = scan_workspace(&mut files).unwrap();
         let mut settings = RenderSettings::default();
-        for (threshold, lighting_path) in [
-            (1., falx_runtime::render::LightingPath::Deferred),
-            (-1., falx_runtime::render::LightingPath::TiledForward),
-            (2., falx_runtime::render::LightingPath::Forward),
+        for (weight, lighting_path) in [
+            (0.9, falx_runtime::render::LightingPath::Deferred),
+            (0.5, falx_runtime::render::LightingPath::TiledForward),
+            (0.75, falx_runtime::render::LightingPath::Forward),
         ] {
             settings.lighting_path = lighting_path;
-            settings.post_process.bloom_threshold = threshold;
-            settings.post_process.bloom = threshold != 1.;
+            settings.post_process.history_weight = weight;
+            settings.post_process.taa = weight != 0.9;
             let target = PC_VULKAN_PACKAGE_TARGET;
             let mut paks =
                 build_paks_v3(&mut files, &registry, &roots, target, &settings, None).unwrap();

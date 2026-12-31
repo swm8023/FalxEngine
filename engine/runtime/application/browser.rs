@@ -52,7 +52,7 @@ struct StreamSession {
     pending_manifest: Option<crate::fileloader::cooked::WorldManifest>,
     play_config: PlayConfig,
     lighting_path: Option<crate::render::LightingPath>,
-    cloud_post_process: Option<crate::render::PostProcessSettings>,
+    cloud_post_process: Option<crate::render::RenderQualitySettings>,
     required: std::collections::HashSet<AssetUid>,
     shadow_map_size: Option<u32>,
     entry_scene_loaded: bool,
@@ -699,7 +699,7 @@ pub fn shader_schemas_json() -> Vec<u8> {
 
 pub fn set_post_process(
     world_id: WorldId,
-    settings: crate::render::PostProcessSettings,
+    settings: crate::render::RenderQualitySettings,
     bypass: bool,
 ) -> Result<()> {
     with(|s| s.app.set_post_process(world_id, settings, bypass))

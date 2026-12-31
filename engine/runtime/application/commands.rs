@@ -114,7 +114,7 @@ impl WorldCommand for Mount {
 
 pub(super) enum ViewCommand {
     Activate(WorldId),
-    Effects(WorldId, PostProcessSettings, bool),
+    Effects(WorldId, RenderQualitySettings, bool),
     Transform(WorldId, u32, Transform),
     Orthographic(Option<f32>),
     Camera(CameraPose),

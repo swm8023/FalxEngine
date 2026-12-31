@@ -195,12 +195,12 @@ fn volume_post_draw_uses_effective_light_budget_fog_and_world_uniforms() {
         commands.set(h, intensity, 20.).unwrap();
         commands.set(h, globals.wind, [0., 0., 1., 7.]).unwrap();
         commands.set(h, globals.baked_lighting_blend, 0.75).unwrap();
-        commands.set(h, post.fog, true).unwrap();
-        commands.set(h, post.fog_local, 1.).unwrap();
+        commands.set(h, post.fog.fog, true).unwrap();
+        commands.set(h, post.fog.fog_local, 1.).unwrap();
         commands
-            .set(h, post.exposure_mode, ExposureMode::Manual)
+            .set(h, post.exposure.exposure_mode, ExposureMode::Manual)
             .unwrap();
-        commands.set(h, post.exposure_ev, 1.).unwrap();
+        commands.set(h, post.exposure.exposure_ev, 1.).unwrap();
     }
     let frame = app.frame(0.).unwrap();
     let lights = collect_lights(&frame.pbr_passes[0], 0.);

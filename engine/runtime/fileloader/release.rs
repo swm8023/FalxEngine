@@ -388,7 +388,7 @@ mod tests {
                 "entry_scene": uid, "platform": "web",
                 "cloud": {
                     "project": "demo", "namespace": "", "cooker": 7,
-                    "post_process": crate::render::PostProcessSettings::default()
+                    "post_process": crate::render::RenderQualitySettings::default()
                 }
             })).unwrap(),
             gameplay: data.clone(),

@@ -18,7 +18,7 @@ use crate::foundation::{
     binary::{Reader, Writer},
     ensure,
 };
-use crate::render::{LightingPath, PostProcessSettings};
+use crate::render::{LightingPath, RenderQualitySettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -1593,7 +1593,7 @@ pub struct SceneAsset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_partition: Option<crate::fileloader::world_format::WorldPartitionSettings>,
     pub lighting_path: LightingPath,
-    pub post_process: PostProcessSettings,
+    pub post_process: RenderQualitySettings,
     pub name: String,
     pub entities: Vec<Record>,
 }
@@ -2121,7 +2121,7 @@ mod tests {
         let mut scene = SceneAsset::default();
         assert!(!scene.post_process.enabled());
         // Even a disabled effect's parameters must round-trip.
-        scene.post_process.bloom_intensity = 1.35;
+        scene.post_process.history_weight = 0.75;
         let mut payload = scene.encode().unwrap();
         assert_eq!(&payload[8..12], &ECS_SCENE_VERSION.to_le_bytes());
         assert_eq!(SceneAsset::decode(&payload).unwrap(), scene);
@@ -2255,8 +2255,8 @@ mod tests {
             world_partition: None,
             lighting_path: Default::default(),
             name: "Study".into(),
-            post_process: PostProcessSettings {
-                local_exposure: true,
+            post_process: RenderQualitySettings {
+                taa: true,
                 ..Default::default()
             },
             entities: vec![

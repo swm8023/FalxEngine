@@ -29,7 +29,7 @@ pub mod view;
 pub use baked_light_occlusion::BakedLightOcclusion;
 pub use features::tiles::LightingPath;
 pub use frame::{Frame, RenderTarget, TargetKind};
-pub use post_process::{ExposureMode, PostProcessSettings};
+pub use post_process::{ExposureMode, PostProcessSettings, RenderQualitySettings};
 pub use sync::{
     EnvironmentProxyDesc, LightProxy, MeshProxyDesc, RenderCamera, RenderScene, RenderStateDelta,
     SceneDelta, ScenePrimitive, TransformDelta, compute_world_aabb, extract_world_delta,

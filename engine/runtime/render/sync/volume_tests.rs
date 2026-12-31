@@ -4,7 +4,7 @@ use crate::{
     binding::{BindingDeclaration, BindingRule, TargetKey, VolumeBinding},
     environment::{
         EnvironmentSettings,
-        render_params::{self, GLOBAL_RENDER_PARAMS, POST_PROCESS, PostProcessSlots},
+        render_params::{self, GLOBAL_RENDER_PARAMS, POST_DOF, POST_EXPOSURE, POST_FOG, PostProcessSlots},
     },
     fileloader::{
         cooked::{CookedAsset, LightKind, SceneAsset},
@@ -14,7 +14,7 @@ use crate::{
     },
     foundation::ViewId,
     render::{
-        ExposureMode, PostProcessSettings,
+        PostProcessSettings, RenderQualitySettings,
         features::{collect_lights, pack_user_globals},
     },
     scene::{
@@ -42,23 +42,34 @@ fn row(id: u32) -> Record {
     row
 }
 
-fn install_post(app: &mut Application, uid: AssetUid, key: &str, value: f32) {
+fn post_group(name: &str, fields: &[(&str, Value)]) -> ProfileGroup {
+    let (_, key, version) = render_params::required_groups()
+        .into_iter()
+        .find(|g| g.0 == name)
+        .unwrap();
+    ProfileGroup {
+        id: name.into(),
+        type_key: key.clone(),
+        version,
+        fields: fields
+            .iter()
+            .map(|(k, v)| ProfileField {
+                key: (*k).into(),
+                enabled: true,
+                source: FieldSource::Constant(v.clone()),
+            })
+            .collect(),
+    }
+}
+
+fn install_post_groups(app: &mut Application, uid: AssetUid, groups: Vec<ProfileGroup>) {
     app.install_streamed_asset(
         uid,
         CookedAsset::Volume(VolumeAsset {
             source: VolumeSource::Profile(Profile {
                 uid,
                 version: 1,
-                groups: vec![ProfileGroup {
-                    id: POST_PROCESS.into(),
-                    type_key: render_params::definitions()[0].key.clone(),
-                    version: 1,
-                    fields: vec![ProfileField {
-                        key: key.into(),
-                        enabled: true,
-                        source: FieldSource::Constant(Value::Float(value)),
-                    }],
-                }],
+                groups,
             }),
             dependencies: Default::default(),
         }),
@@ -89,19 +100,15 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
         default_profile: Some(indoors),
         ..Default::default()
     });
-    let baseline = PostProcessSettings {
-        dof: true,
+    let quality = RenderQualitySettings {
         taa: true,
-        fog: true,
         ao: true,
-        exposure_mode: ExposureMode::Manual,
-        exposure_ev: 1.,
         ..Default::default()
     };
     let mut app = Application::default();
     app.load_scene_asset(
         &SceneAsset {
-            post_process: baseline,
+            post_process: quality,
             entities: vec![global, local, row(3)],
             ..Default::default()
         },
@@ -109,9 +116,43 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
         200,
     )
     .unwrap();
-    install_post(&mut app, dry, "focus_distance", 6.);
-    install_post(&mut app, rain, "focus_distance", 12.);
-    install_post(&mut app, indoors, "fog_density", 0.002);
+    install_post_groups(
+        &mut app,
+        dry,
+        vec![
+            post_group(POST_FOG, &[("fog", Value::Bool(true))]),
+            post_group(
+                POST_EXPOSURE,
+                &[
+                    ("exposure_mode", Value::Enum("manual".into())),
+                    ("exposure_ev", Value::Float(1.)),
+                ],
+            ),
+            post_group(
+                POST_DOF,
+                &[
+                    ("dof", Value::Bool(true)),
+                    ("focus_distance", Value::Float(6.)),
+                ],
+            ),
+        ],
+    );
+    install_post_groups(
+        &mut app,
+        rain,
+        vec![post_group(
+            POST_DOF,
+            &[("focus_distance", Value::Float(12.))],
+        )],
+    );
+    install_post_groups(
+        &mut app,
+        indoors,
+        vec![post_group(
+            POST_FOG,
+            &[("fog_density", Value::Float(0.002))],
+        )],
+    );
 
     let world = app.worlds.get_mut(&MAIN).unwrap();
     let main = world.views[0].main_camera;
@@ -145,7 +186,7 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
         .unwrap();
     world
         .volume_commands()
-        .set(lens, slots.focus_distance, 2.)
+        .set(lens, slots.dof.focus_distance, 2.)
         .unwrap();
     world
         .volume_commands()
@@ -162,12 +203,16 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
         assert_eq!(p.post_process.focus_distance, if i == 0 { 2. } else { 9. });
         assert_eq!(
             p.post_process.fog_density,
-            if i == 1 { baseline.fog_density } else { 0.002 }
+            if i == 1 {
+                PostProcessSettings::default().fog_density
+            } else {
+                0.002
+            }
         );
     }
     let world = app.worlds.get_mut(&MAIN).unwrap();
     assert_eq!(world.volumes().hour(), 1.);
-    assert_eq!(world.post_process, baseline);
+    assert_eq!(world.post_process, quality);
     assert_eq!(world.ecs.get::<Camera>(main).unwrap().pose, camera.pose);
     assert!(world.volume_commands().release(lens));
     world.views[1].orthographic_height = Some(4.);
@@ -178,7 +223,7 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
     assert_eq!(released[2].orthographic_height, Some(4.));
     let ortho = released[2].post_process;
     assert!(ortho.ao && !ortho.dof && !ortho.taa && !ortho.fog);
-    app.set_post_process(MAIN, baseline, true).unwrap();
+    app.set_post_process(MAIN, quality, true).unwrap();
     assert!(
         app.frame(0.)
             .unwrap()
@@ -186,11 +231,11 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
             .iter()
             .all(|p| p.post_process == PostProcessSettings::default())
     );
-    assert_eq!(app.worlds[&MAIN].post_process, baseline);
+    assert_eq!(app.worlds[&MAIN].post_process, quality);
 }
 
 #[test]
-fn volume_post_projection_cut_is_local_and_legacy_settings_stay_live() {
+fn volume_post_projection_cut_is_local_and_quality_settings_stay_live() {
     let mut app = Application::default();
     app.load_scene_asset(&SceneAsset::default(), 320, 200)
         .unwrap();
@@ -198,17 +243,17 @@ fn volume_post_projection_cut_is_local_and_legacy_settings_stay_live() {
     let mut other = w.views[0].clone();
     other.id = ViewId(2);
     w.views.push(other);
-    let mut settings = PostProcessSettings {
+    let mut quality = RenderQualitySettings {
         taa: true,
-        dof: true,
+        motion_blur: true,
         ao: true,
         ..Default::default()
     };
-    w.post_process = settings;
+    w.post_process = quality;
     let before = app.frame(0.).unwrap().pbr_passes;
-    settings.exposure_ev = 1.;
-    settings.exposure_mode = ExposureMode::Manual;
-    app.worlds.get_mut(&MAIN).unwrap().post_process = settings;
+    quality.history_weight = 0.75;
+    quality.ao_full_res = true;
+    app.worlds.get_mut(&MAIN).unwrap().post_process = quality;
     app.set_orthographic_height(Some(5.)).unwrap();
     let after = app.frame(0.).unwrap().pbr_passes;
     assert_ne!(after[0].view_key, before[0].view_key);
@@ -218,11 +263,11 @@ fn volume_post_projection_cut_is_local_and_legacy_settings_stay_live() {
         if cfg!(target_os = "android") {
             PostProcessSettings::default()
         } else {
-            settings
+            quality.to_post_process()
         }
     );
-    assert!(!after[0].post_process.taa && !after[0].post_process.dof);
-    assert_eq!(app.worlds[&MAIN].post_process, settings);
+    assert!(!after[0].post_process.taa && !after[0].post_process.motion_blur);
+    assert_eq!(app.worlds[&MAIN].post_process, quality);
 }
 
 #[test]
