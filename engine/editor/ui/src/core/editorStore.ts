@@ -20,6 +20,31 @@ import { useConsoleStore } from "./consoleStore";
 import { confirmDialog } from "./dialogStore";
 import { useWorkbenchStore } from "./workbenchStore";
 
+import type {
+  GizmoTarget,
+  ViewportOverlayData,
+} from "../panels/animation/ViewportGizmoOverlay";
+import type { GizmoAxis, GizmoMode, Vec3 as GizmoVec3 } from "./gizmoMath";
+
+export interface AnimationViewportBridge {
+  uid: string;
+  overlay: ViewportOverlayData | null;
+  selectedTarget: GizmoTarget | null;
+  hoveredBone: string | null;
+  gizmoMode: GizmoMode;
+  showBones: boolean;
+  showMaskHeatmap: boolean;
+  readOnly: boolean;
+  livePie: boolean;
+  onSelectTarget: (target: GizmoTarget | null) => void;
+  onHoverBone: (bone: string | null) => void;
+  onModeChange: (mode: GizmoMode) => void;
+  onShowBonesChange: (show: boolean) => void;
+  onShowMaskHeatmapChange: (show: boolean) => void;
+  onTranslateDelta: (target: GizmoTarget, delta: GizmoVec3, gestureId: object) => void;
+  onRotateDelta: (target: GizmoTarget, axis: GizmoAxis, angleRad: number, gestureId: object) => void;
+}
+
 interface EditorStoreState {
   bridge: EngineBridge | null;
   ready: boolean;
@@ -34,6 +59,8 @@ interface EditorStoreState {
   tabs: EditorTab[];
   activeTabId: string;
   animationWide: boolean;
+  animationViewport: AnimationViewportBridge | null;
+  setAnimationViewport: (bridge: AnimationViewportBridge | null) => void;
   materialPreviewShape: "sphere" | "cube";
 
   currentFolder: string;
@@ -124,6 +151,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   tabs: [MAIN_SCENE_TAB],
   activeTabId: "scene",
   animationWide: true,
+  animationViewport: null,
+  setAnimationViewport: (animationViewport) => set({ animationViewport }),
   materialPreviewShape: "sphere",
 
   currentFolder: "/assets",
@@ -490,15 +519,20 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   activateTab: (id) => {
     const s = get();
-    if (s.playStatus !== "editing") {
+    const tab = s.tabs.find((t) => t.id === id) || MAIN_SCENE_TAB;
+    const preservePie =
+      s.playStatus !== "editing" && (tab.kind === "scene" || tab.kind === "animation");
+    if (s.playStatus !== "editing" && !preservePie) {
       get().stopPlay();
     }
-    const tab = s.tabs.find((t) => t.id === id) || MAIN_SCENE_TAB;
     if ((tab.kind === "model" || tab.kind === "animation") && s.activeTabId === id) return;
     resetMotion(tab.kind === "model" ? tab.uid : "");
-    set({ activeTabId: tab.id });
+    set({
+      activeTabId: tab.id,
+      animationViewport: tab.kind === "animation" ? s.animationViewport : null,
+    });
     const bridge = s.bridge;
-    if (!bridge) return;
+    if (!bridge || preservePie) return;
     try {
       if (tab.kind === "scene" || tab.kind === "animation") {
         bridge.activatePreview("scene");

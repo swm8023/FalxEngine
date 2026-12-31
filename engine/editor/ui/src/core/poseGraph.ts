@@ -1,11 +1,12 @@
 import type { GraphSource, LegChain, Pair, PoseGraph, PoseNode, Snapshot } from "./animationGraph";
 
-export type InputPort = "input" | "a" | "b";
+export type InputPort = "input" | "a" | "b" | `in_${number}`;
 export type Socket = { node: string; port: InputPort };
 export type MotionKind = "inertial" | "gait" | "ground";
 export type MotionNode = Extract<PoseNode, { kind: MotionKind }>;
 export type Stage = "clip" | "rest" | "slot" | "ik" | MotionKind;
 export const POSE_LIMIT = 128;
+export const V2_POSE_LIMIT = 512;
 const column = 254, row = 178;
 
 // This is also the read-only view of legacy graphs. Nothing here writes
@@ -23,7 +24,9 @@ export function defaultPoseGraph(source: GraphSource): PoseGraph {
 
 export function inputsOf(node: PoseNode): { port: InputPort; from: string }[] {
   if (node.kind === "blend") return [{ port: "a", from: node.a }, { port: "b", from: node.b }];
-  if ("input" in node) return [{ port: "input", from: node.input }];
+  if (node.kind === "blend_list") return node.inputs.map((from, i) => ({ port: `in_${i}` as InputPort, from }));
+  if (node.kind === "sub_graph") return node.input != null ? [{ port: "input", from: node.input }] : [];
+  if ("input" in node && typeof node.input === "string") return [{ port: "input", from: node.input }];
   return [];
 }
 
@@ -35,12 +38,24 @@ export function inputActive(node: PoseNode, port: InputPort, weight: number) {
 }
 
 function writeInput(node: PoseNode, port: InputPort, from: string) {
-  if (port === "input" && "input" in node) node.input = from;
-  else if (port !== "input" && node.kind === "blend") node[port] = from;
+  if (port === "input" && node.kind === "sub_graph") {
+    node.input = from || null;
+  } else if (port === "input" && "input" in node && typeof node.input === "string") {
+    (node as { input: string }).input = from;
+  } else if ((port === "a" || port === "b") && node.kind === "blend") {
+    node[port] = from;
+  } else if (port.startsWith("in_") && node.kind === "blend_list") {
+    const idx = Number(port.slice(3));
+    if (Number.isInteger(idx) && idx >= 0 && idx < node.inputs.length) node.inputs[idx] = from;
+  }
 }
 
 function upstream(graph: PoseGraph, roots: string[], stop?: string) {
   const byId = new Map(graph.nodes.map(n => [n.id, n]));
+  const cachedByName = new Map<string, string>();
+  for (const n of graph.nodes) {
+    if (n.kind === "cached_pose" && n.name) cachedByName.set(n.name, n.id);
+  }
   const visited = new Set<string>();
   const pending = [...roots];
   while (pending.length) {
@@ -48,6 +63,10 @@ function upstream(graph: PoseGraph, roots: string[], stop?: string) {
     if (!node || node.id === stop || visited.has(node.id)) continue;
     visited.add(node.id);
     for (const { from } of inputsOf(node)) if (from) pending.push(from);
+    if (node.kind === "use_cached_pose") {
+      const producer = cachedByName.get(node.name);
+      if (producer) pending.push(producer);
+    }
   }
   return visited;
 }
@@ -290,7 +309,7 @@ function motionProblem(node: MotionNode, source: GraphSource, rig: MotionBones) 
       return "接触高度需非负且低于释放高度，释放高度不能超过最大距离";
     if (!between(node.max_pelvis, 0, node.max_distance)) return "骨盆修正上限应在 0 和最大距离之间";
   }
-  if (node.legs.length < 1 || node.legs.length > 2) return "需要一条或两条腿链";
+  if (node.legs.length < 1 || node.legs.length > 8) return "需要 1 至 8 条腿链";
   const used = new Set<number | string>();
   const names = [node.pelvis, ...(node.kind === "gait" ? [node.spine] : [])];
   for (const leg of node.legs) {
@@ -328,14 +347,28 @@ export function poseProblems(graph: PoseGraph, source: GraphSource, bones: reado
   const unused = unusedPoseNodes(graph);
   const ids = new Set<string>();
   const slots = new Set<string>();
-  let machine = 0, output = 0, ik = 0;
+  const cachedNames = new Set<string>();
   for (const n of graph.nodes) {
-    if (unused.has(n.id)) issues.set(n.id, "未接入最终输出");
+    if (n.kind === "cached_pose" && n.name) cachedNames.add(n.name);
+  }
+  const hasV2 = graph.nodes.some(n =>
+    n.kind === "blend_list" || n.kind === "cached_pose" || n.kind === "use_cached_pose" ||
+    n.kind === "sub_graph" || n.kind === "aim_offset" || n.kind === "fabrik" ||
+    n.kind === "twist" || n.kind === "modify_bone" || n.kind === "spring_bone" ||
+    (n.kind === "machine" && !!n.machine) || (n.kind === "ik" && !!(n.constraints && n.constraints.length))
+  );
+  const limit = hasV2 ? V2_POSE_LIMIT : POSE_LIMIT;
+  let machine = 0, output = 0, fullIk = 0;
+  for (const n of graph.nodes) {
+    if (unused.has(n.id) && n.kind !== "cached_pose") issues.set(n.id, "未接入最终输出");
     if (!n.id || ids.has(n.id)) issues.set(n.id, "节点 ID 为空或重复");
     ids.add(n.id);
-    if (n.kind === "machine") machine++;
+    if (n.kind === "machine") {
+      if (!n.machine) machine++;
+      else if (!(source.machines ?? []).some(m => m.name === n.machine)) issues.set(n.id, "未找到次级状态机 · " + n.machine);
+    }
     if (n.kind === "output") output++;
-    if (n.kind === "ik" && ++ik > 1) issues.set(n.id, "只能有一个 IK 节点");
+    if (n.kind === "ik" && (!n.constraints || !n.constraints.length) && ++fullIk > 1) issues.set(n.id, "只能有一个全量 IK 节点");
     if (n.kind === "inertial" || n.kind === "gait" || n.kind === "ground") {
       const issue = motionProblem(n, source, rig);
       if (issue) issues.set(n.id, issue);
@@ -354,13 +387,21 @@ export function poseProblems(graph: PoseGraph, source: GraphSource, bones: reado
       const alpha = n.alpha ?? 0.5;
       if (!Number.isFinite(alpha) || alpha < 0 || alpha > 1) issues.set(n.id, "混合权重应在 0 到 1 之间");
     }
+    if (n.kind === "blend_list") {
+      if (!source.parameters.some(p => p.name === n.index && ("int" in p.default || "bool" in p.default)))
+        issues.set(n.id, "切换参数必须是整数或布尔");
+      if (n.inputs.length < 2) issues.set(n.id, "至少需要 2 个分支输入");
+    }
+    if (n.kind === "cached_pose" && !n.name.trim()) issues.set(n.id, "请指定缓存姿态名称");
+    if (n.kind === "use_cached_pose" && !cachedNames.has(n.name)) issues.set(n.id, "找不到对应的缓存姿态 · " + n.name);
+    if (n.kind === "sub_graph" && !n.graph) issues.set(n.id, "请选择引用的子动画图");
     for (const { from, port } of inputsOf(n)) {
-      const label = port === "input" ? "输入" : "输入 " + port.toUpperCase();
+      const label = port === "input" ? "输入" : port.startsWith("in_") ? "分支 " + port.slice(3) : "输入 " + port.toUpperCase();
       if (!from) issues.set(n.id, label + " 尚未接线");
       else if (!canConnect(graph, from, { node: n.id, port })) issues.set(n.id, label + " 失效或形成循环");
     }
   }
-  if (machine !== 1 || output !== 1) issues.set("", "需要一个状态机和一个输出节点");
-  if (graph.nodes.length > POSE_LIMIT) issues.set("", "姿态图最多 128 个节点");
+  if (machine !== 1 || output !== 1) issues.set("", "需要一个主状态机和一个输出节点");
+  if (graph.nodes.length > limit) issues.set("", `姿态图最多 ${limit} 个节点`);
   return issues;
 }

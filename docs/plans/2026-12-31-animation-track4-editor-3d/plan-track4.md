@@ -19,11 +19,11 @@
 
 **Acceptance:** `PreviewTerrainPreset` generates procedural `MeshAsset`s and exact analytic `ground_hit`/`move_root` callbacks for `Flat`, `Slope`, `Stairs`, and `Wall`; `overlay.rs` computes camera `view_proj`/`inv_view_proj`, projected joint coordinates, mask `0..1` weights, Socket/IK/SpringBone collider transforms, and morph target states; `animation_thumbnail.rs` software-renders posed 3D PNG thumbnails for `AnimationClip` and `AnimationGraph` using `mesh_thumbnail::render`.
 
-- [ ] **Step 1:** Implement `engine/editor/service/animation_graph/terrain.rs` (`PreviewTerrainPreset`, `build_terrain_mesh`, `sample_ground`, unit tests).
-- [ ] **Step 2:** Implement `engine/editor/service/animation_graph/overlay.rs` (`ViewportOverlayState`, `build_overlay_json`, mask weight resolution, projection helpers, unit tests).
-- [ ] **Step 3:** Implement `engine/tools/cli/animation_thumbnail.rs` (`render_clip_thumbnail`, `render_graph_thumbnail`, CPU vertex skinning helper feeding `mesh_thumbnail::render`, unit tests).
-- [ ] **Step 4:** Verify via Parent Release test run (`cargo test --release --locked -p falx-editor --lib` and `-p falx-cli`).
-- [ ] **Step 5:** Record `git-workflow checkpoint` once Task 5 integration passes.
+- [x] **Step 1:** Implement `engine/editor/service/animation_graph/terrain.rs` (`PreviewTerrainPreset`, `build_terrain_mesh`, `sample_ground`, unit tests).
+- [x] **Step 2:** Implement `engine/editor/service/animation_graph/overlay.rs` (`ViewportOverlayState`, `build_overlay_json`, mask weight resolution, projection helpers, unit tests).
+- [x] **Step 3:** Implement `engine/tools/cli/animation_thumbnail.rs` (`render_clip_thumbnail`, `render_graph_thumbnail`, CPU vertex skinning helper feeding `mesh_thumbnail::render`, unit tests).
+- [x] **Step 4:** Verify via Parent Release test run (`cargo test --release --locked -p falx-editor --lib` and `-p falx-cli`).
+- [x] **Step 5:** Record `git-workflow checkpoint` once Task 5 integration passes.
 
 ### Task 2: 3D Gizmo Math, `BoneTreePicker`, `ViewportGizmoOverlay` & Design-System CSS (Worker T4-B)
 **Files:**
@@ -36,11 +36,11 @@
 
 **Acceptance:** `gizmoMath.ts` passes ray-axis/ray-plane intersection and Euler/Quaternion round-trip unit tests; `BoneTreePicker` provides hierarchical searchable bone selection synchronized with 3D viewport hover/selection; `ViewportGizmoOverlay` renders 3D skeleton wireframe, 0..1 mask heatmap coloring, and draggable RGB translate/rotate Gizmos for Sockets, IK targets/poles/aims, and SpringBone colliders with single-gesture Undo grouping; `animation-3d.css` passes `uiDesignContract.test.mjs` with zero bare colors, zero `<10px` fonts, and zero undefined tokens.
 
-- [ ] **Step 1:** Implement `engine/editor/ui/src/core/gizmoMath.ts` and unit tests in `gizmoMath.test.mjs`.
-- [ ] **Step 2:** Implement `engine/editor/ui/src/panels/animation/BoneTreePicker.tsx`.
-- [ ] **Step 3:** Implement `engine/editor/ui/src/panels/animation/ViewportGizmoOverlay.tsx` and `engine/editor/ui/src/styles/animation-3d.css`.
-- [ ] **Step 4:** Verify `gizmoMath.test.mjs`, `uiDesignContract.test.mjs`, and `npm run editor:typecheck` via Parent Task 5.
-- [ ] **Step 5:** Record `git-workflow checkpoint` once Task 5 integration passes.
+- [x] **Step 1:** Implement `engine/editor/ui/src/core/gizmoMath.ts` and unit tests in `gizmoMath.test.mjs`.
+- [x] **Step 2:** Implement `engine/editor/ui/src/panels/animation/BoneTreePicker.tsx`.
+- [x] **Step 3:** Implement `engine/editor/ui/src/panels/animation/ViewportGizmoOverlay.tsx` and `engine/editor/ui/src/styles/animation-3d.css`.
+- [x] **Step 4:** Verify `gizmoMath.test.mjs`, `uiDesignContract.test.mjs`, and `npm run editor:typecheck` via Parent Task 5.
+- [x] **Step 5:** Record `git-workflow checkpoint` once Task 5 integration passes.
 
 ### Task 3: Interactive 2D `BlendSpaceCanvas`, Bezier `CurveGraphEditor` & `AnimationToolsPanel` (Worker T4-C)
 **Files:**
@@ -53,12 +53,12 @@
 
 **Acceptance:** `BlendSpaceCanvas` supports drag-repositioning samples, clip drag-drop insertion, wheel zoom, grid snap, and live Delaunay triangulation preview; `CurveGraphEditor` supports multi-curve overlay, Bezier/Linear/Step key & tangent handle dragging, Y-axis zoom, and inline `CurveBinding` editing; `AnimationToolsPanel` provides `FLXANM02` compression tier switching + byte/error comparison, offline `.ikrig.json`/`.retarget.json` retarget trigger UI, live Morph Target weight sliders, and preview terrain preset controls.
 
-- [ ] **Step 1:** Implement `engine/editor/ui/src/core/animationCurveMath.ts` (Delaunay triangulation, Bezier/Linear/Step evaluator & tangent handles) and unit tests in `animationCurveMath.test.mjs`.
-- [ ] **Step 2:** Implement `engine/editor/ui/src/panels/animation/BlendSpaceCanvas.tsx`.
-- [ ] **Step 3:** Implement `engine/editor/ui/src/panels/animation/CurveGraphEditor.tsx`.
-- [ ] **Step 4:** Implement `engine/editor/ui/src/panels/animation/AnimationToolsPanel.tsx`.
-- [ ] **Step 5:** Verify `animationCurveMath.test.mjs`, `npm run editor:typecheck`, and workbench E2E via Parent Task 5.
-- [ ] **Step 6:** Record `git-workflow checkpoint` once Task 5 integration passes.
+- [x] **Step 1:** Implement `engine/editor/ui/src/core/animationCurveMath.ts` (Delaunay triangulation, Bezier/Linear/Step evaluator & tangent handles) and unit tests in `animationCurveMath.test.mjs`.
+- [x] **Step 2:** Implement `engine/editor/ui/src/panels/animation/BlendSpaceCanvas.tsx`.
+- [x] **Step 3:** Implement `engine/editor/ui/src/panels/animation/CurveGraphEditor.tsx`.
+- [x] **Step 4:** Implement `engine/editor/ui/src/panels/animation/AnimationToolsPanel.tsx`.
+- [x] **Step 5:** Verify `animationCurveMath.test.mjs`, `npm run editor:typecheck`, and workbench E2E via Parent Task 5.
+- [x] **Step 6:** Record `git-workflow checkpoint` once Task 5 integration passes.
 
 ### Task 4: V2 Schema Extensions, Recursive `ConditionExprEditor` & `V2PoseNodeEditors` (Worker T4-D)
 **Files:**
@@ -69,11 +69,11 @@
 
 **Acceptance:** `animationGraphV2.ts` faithfully mirrors Track 2/3/5 Rust V2 schema (`Expr`, `TransitionCurve`, multi-`Machine`, `CurveBinding`, `SubGraph`, `CachedPose`, `BlendList`, `AimOffset`, `Fabrik`, `Twist`, `ModifyBone`, `SpringBone`, `PreviewTerrainPreset`, `ViewportOverlayState`, subgraph clipboard copy/paste helpers); `ConditionExprEditor` edits recursive boolean `Expr` trees and transition curves; `V2PoseNodeEditors` edits every new V2 pose node and multi-machine setting cleanly.
 
-- [ ] **Step 1:** Implement `engine/editor/ui/src/core/animationGraphV2.ts` (V2 schema types, default node factories, copy/paste subgraph helpers, V2 rename cascade helper).
-- [ ] **Step 2:** Implement `engine/editor/ui/src/panels/animation/ConditionExprEditor.tsx`.
-- [ ] **Step 3:** Implement `engine/editor/ui/src/panels/animation/V2PoseNodeEditors.tsx`.
-- [ ] **Step 4:** Verify `npm run editor:typecheck` and V2 graph tests via Parent Task 5.
-- [ ] **Step 5:** Record `git-workflow checkpoint` once Task 5 integration passes.
+- [x] **Step 1:** Implement `engine/editor/ui/src/core/animationGraphV2.ts` (V2 schema types, default node factories, copy/paste subgraph helpers, V2 rename cascade helper).
+- [x] **Step 2:** Implement `engine/editor/ui/src/panels/animation/ConditionExprEditor.tsx`.
+- [x] **Step 3:** Implement `engine/editor/ui/src/panels/animation/V2PoseNodeEditors.tsx`.
+- [x] **Step 4:** Verify `npm run editor:typecheck` and V2 graph tests via Parent Task 5.
+- [x] **Step 5:** Record `git-workflow checkpoint` once Task 5 integration passes.
 
 ### Task 5: Parent Integration, PIE Live Debug, Workbench Wiring & Full Verification
 **Files:**
@@ -86,8 +86,8 @@
 
 **Acceptance:** Switching to an animation tab during PIE keeps Play running in read-only Live Debug mode with live state/transition/PoseGraph/branch-pruning highlighting and 180-frame pause scrub; 3D viewport renders `ViewportGizmoOverlay` synchronized with `BoneTreePicker`, mask heatmap, Socket/IK/SpringBone Gizmos, and terrain presets; `PoseGraph` supports popout window, marquee multi-select, copy/paste, right-click node menu, comment boxes, and all V2 nodes; `GraphCanvas` supports collapsible `StateGroup` containers; clip/graph PNG thumbnails serve via `/.falx/thumbnails/<uid>.png`; compression stats, retarget, and morph sliders operate end-to-end; all Rust tests, `wasm32`, `editor:typecheck`, `uiDesignContract.test.mjs`, and Node/Playwright workbench tests pass.
 
-- [ ] **Step 1:** Wire `terrain.rs` and `overlay.rs` into `engine/editor/service/animation_graph.rs` (extending `Request::Preview`, relaxing history limit to 60s, updating `RigPreview::present` for morph weights & terrain mesh), and wire `animation_thumbnail.rs` + `/api/animation/compression-stats` + `/api/animation/retarget` into `engine/tools/cli/{cli.rs, project_server.rs}` and TS bridges (`engineBridge.ts`, `wasmEngine.ts`, `nativeEngine.ts`, `thumbnailPipeline.ts`).
-- [ ] **Step 2:** Update `editorStore.ts` to preserve PIE on animation tabs + hold shared 3D overlay/selection bridge state, mount `ViewportGizmoOverlay` in `ViewportStage.tsx`, and wire Live PIE Debug mode + 3D Gizmo / Terrain / Morph / Compression / Retarget controls into `AnimationWorkbench.tsx` and `Diagnostics.tsx`.
-- [ ] **Step 3:** Upgrade `GraphCanvas.tsx` (collapsible `StateGroup` boxes, drill-down, live PIE highlight), `PoseGraph.tsx` (popout window, marquee multi-select, copy/paste, right-click create menu, comment boxes, all V2 nodes, live PIE weights), `StateEditor.tsx` (`BlendSpaceCanvas` + `ConditionExprEditor` + multi-Machine), `Timeline.tsx` (`CurveGraphEditor` + `CurveBinding`), and `IKEditor.tsx`/`LayerEditor.tsx`/`LocomotionFields.tsx`/`ClipEditor.tsx` (`BoneTreePicker` + V2 fields).
-- [ ] **Step 4:** Run `npm run editor:typecheck`, `node --test engine/editor/ui/src/core/uiDesignContract.test.mjs engine/editor/ui/src/core/gizmoMath.test.mjs engine/editor/ui/src/core/animationCurveMath.test.mjs`, `node --test engine/tools/animation-workbench.test.mjs engine/tools/animation-pose-graph.test.mjs engine/tools/animation-locomotion.test.mjs`, Release Rust tests (`falx-editor`, `falx-cli`), `wasm32` check, and Clippy.
-- [ ] **Step 5:** Update plan checkboxes and run `git-workflow checkpoint` for Track 4.
+- [x] **Step 1:** Wire `terrain.rs` and `overlay.rs` into `engine/editor/service/animation_graph.rs` (extending `Request::Preview`, relaxing history limit to 60s, updating `RigPreview::present` for morph weights & terrain mesh), and wire `animation_thumbnail.rs` + `/api/animation/compression-stats` + `/api/animation/retarget` into `engine/tools/cli/{cli.rs, project_server.rs}` and TS bridges (`engineBridge.ts`, `wasmEngine.ts`, `nativeEngine.ts`, `thumbnailPipeline.ts`).
+- [x] **Step 2:** Update `editorStore.ts` to preserve PIE on animation tabs + hold shared 3D overlay/selection bridge state, mount `ViewportGizmoOverlay` in `ViewportStage.tsx`, and wire Live PIE Debug mode + 3D Gizmo / Terrain / Morph / Compression / Retarget controls into `AnimationWorkbench.tsx` and `Diagnostics.tsx`.
+- [x] **Step 3:** Upgrade `GraphCanvas.tsx` (collapsible `StateGroup` boxes, drill-down, live PIE highlight), `PoseGraph.tsx` (popout window, marquee multi-select, copy/paste, right-click create menu, comment boxes, all V2 nodes, live PIE weights), `StateEditor.tsx` (`BlendSpaceCanvas` + `ConditionExprEditor` + multi-Machine), `Timeline.tsx` (`CurveGraphEditor` + `CurveBinding`), and `IKEditor.tsx`/`LayerEditor.tsx`/`LocomotionFields.tsx`/`ClipEditor.tsx` (`BoneTreePicker` + V2 fields).
+- [x] **Step 4:** Run `npm run editor:typecheck`, `node --test engine/editor/ui/src/core/uiDesignContract.test.mjs engine/editor/ui/src/core/gizmoMath.test.mjs engine/editor/ui/src/core/animationCurveMath.test.mjs`, `node --test engine/tools/animation-workbench.test.mjs engine/tools/animation-pose-graph.test.mjs engine/tools/animation-locomotion.test.mjs`, Release Rust tests (`falx-editor`, `falx-cli`), `wasm32` check, and Clippy.
+- [x] **Step 5:** Update plan checkboxes and run `git-workflow checkpoint` for Track 4.

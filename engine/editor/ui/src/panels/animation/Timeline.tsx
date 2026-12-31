@@ -3,6 +3,7 @@ import {
   clamp, duration, retime, sortTrack, unique, type Action, type Clip, type GraphSource, type Handle, type Pair,
 } from "@/core/animationGraph";
 import { NumberField, Pick, Remove, TextField, Vector, type EditorProps } from "./Fields";
+import { CurveGraphEditor } from "./CurveGraphEditor";
 
 type Lane = "markers" | "events" | "motion" | "sections" | "cancel" | number;
 type Selection = { lane: Lane; index: number };
@@ -14,6 +15,7 @@ type Drag = Selection & {
 };
 type Props = EditorProps & {
   clipIndex: number; actionIndex: number; segmentIndex?: number; time: number; seek: (seconds: number) => void;
+  morphNames?: string[]; readOnly?: boolean;
 };
 const lanes = { markers: "同步标记", events: "事件", motion: "根运动", sections: "分段", cancel: "取消窗" };
 
@@ -67,10 +69,12 @@ function Payload({ value, change }: { value: unknown; change: (v: unknown) => vo
   </label>;
 }
 
-export function Timeline({ source, edit, clipIndex, actionIndex, segmentIndex = 0, time, seek }: Props) {
+export function Timeline({ source, edit, clipIndex, actionIndex, segmentIndex = 0, time, seek, morphNames = [], readOnly = false }: Props) {
   const [selection, select] = useState<Selection>();
   const [snap, setSnap] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [showCurveGraph, setShowCurveGraph] = useState(false);
+  const curveDragGroups = useRef(new Map<string, object>());
   const drag = useRef<Drag | null>(null);
   const tracksRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -280,6 +284,9 @@ export function Timeline({ source, edit, clipIndex, actionIndex, segmentIndex = 
       <button onClick={() => add("events")}>＋ 点事件</button>
       <button onClick={() => add("events", cursor, true)}>＋ 区间</button>
       <button onClick={() => add(clip.curves.length)}>＋ 曲线</button>
+      <button type="button" aria-pressed={showCurveGraph}
+        title="展开多曲线贝塞尔曲线图与 CurveBinding 映射编辑器"
+        onClick={() => setShowCurveGraph(v => !v)}>曲线图</button>
       <button onClick={() => add("motion")}>＋ 位移</button>
       {action && <>
         <strong>{action.name}</strong>
@@ -307,6 +314,44 @@ export function Timeline({ source, edit, clipIndex, actionIndex, segmentIndex = 
         {tracks.map(renderLane)}
       </div>
     </div>
+    {showCurveGraph && (
+      <CurveGraphEditor
+        curves={clip.curves}
+        bindings={source.curve_bindings ?? []}
+        duration={length}
+        cursor={cursor}
+        parameters={source.parameters.map(p => p.name)}
+        ikNames={(source.ik ?? []).map(c => c.name)}
+        morphNames={morphNames}
+        readOnly={readOnly}
+        onUpdateCurve={(curveIdx, nextKeys, token) => {
+          let group: object | undefined;
+          if (token) {
+            group = curveDragGroups.current.get(token);
+            if (!group) {
+              group = {};
+              curveDragGroups.current.set(token, group);
+            }
+          }
+          edit(g => {
+            if (g.clips[clipIndex]?.curves[curveIdx]) {
+              g.clips[clipIndex].curves[curveIdx].keys = nextKeys;
+            }
+          }, group);
+        }}
+        onAddCurve={(name) => edit(g => {
+          const c = g.clips[clipIndex];
+          if (c) c.curves.push({ name: unique(c.curves, name || "Curve"), keys: [[0, 0], [length, 1]] });
+        })}
+        onRemoveCurve={(curveIdx) => edit(g => {
+          g.clips[clipIndex]?.curves.splice(curveIdx, 1);
+        })}
+        onUpdateBindings={(nextBindings) => edit(g => {
+          g.curve_bindings = nextBindings;
+        })}
+        onScrubTime={seek}
+      />
+    )}
     {selection && point ? detail(selection, point) : <p>拖动标尺回看片段 · 双击轨道添加 · 拖动关键点或区间两端调整时间 · 曲线可上下拖动</p>}
   </section>;
 }

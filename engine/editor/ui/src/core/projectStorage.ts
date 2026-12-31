@@ -520,6 +520,57 @@ export class ProjectClient {
     return data.uid;
   }
 
+  async inspectAnimationCompression(
+    clipUid: string,
+    tier?: import("@/panels/animation/AnimationToolsPanel").CompressionTier,
+    apply = false
+  ): Promise<import("@/panels/animation/AnimationToolsPanel").CompressionStats & {
+    tier: import("@/panels/animation/AnimationToolsPanel").CompressionTier;
+    can_override?: boolean;
+  }> {
+    if (apply && this.readOnly) {
+      throw new Error("当前工程后端处于只读模式 (--read-only)，无法修改压缩档位");
+    }
+    const resp = await fetch("/api/animation/compression-stats", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clip_uid: clipUid, tier, apply }),
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `压缩统计查询失败 (HTTP ${resp.status})`);
+    }
+    const data = await resp.json();
+    if (apply) {
+      this.recordChange(data);
+      this.acknowledge(data);
+      this.syncMutation(data, { updated_files: data.updated_files }, clipUid);
+    }
+    return { ...data.stats, tier: data.tier, can_override: data.can_override };
+  }
+
+  async runAnimationRetarget(
+    request: import("@/panels/animation/AnimationToolsPanel").RetargetRequest
+  ): Promise<import("@/panels/animation/AnimationToolsPanel").RetargetResult> {
+    if (this.readOnly) {
+      throw new Error("当前工程后端处于只读模式 (--read-only)，无法生成重定向动画");
+    }
+    const resp = await fetch("/api/animation/retarget", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `骨架重定向失败 (HTTP ${resp.status})`);
+    }
+    const data = await resp.json();
+    this.recordChange(data);
+    this.acknowledge(data);
+    this.syncMutation(data, {});
+    return data;
+  }
+
   downloadZip(): void {
     const state = this.engine.state();
     const safe = (state.name || "project").replace(/[^\w.-]+/g, "_");

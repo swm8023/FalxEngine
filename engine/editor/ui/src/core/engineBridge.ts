@@ -154,6 +154,22 @@ export interface EngineBridge {
   sampleRig?(request: import("./motion").SampleRequest): import("./motion").PoseFrame;
   animationGraph?<R extends GraphRequest>(request: R): GraphReply[R["op"]];
   saveAnimationGraph?(source: GraphSource): Promise<string>;
+  inspectAnimationCompression?(
+    clipUid: string,
+    tier?: import("@/panels/animation/AnimationToolsPanel").CompressionTier
+  ): Promise<import("@/panels/animation/AnimationToolsPanel").CompressionStats & {
+    tier: import("@/panels/animation/AnimationToolsPanel").CompressionTier;
+    can_override?: boolean;
+  }>;
+  setAnimationCompressionTier?(
+    clipUid: string,
+    tier: import("@/panels/animation/AnimationToolsPanel").CompressionTier
+  ): Promise<import("@/panels/animation/AnimationToolsPanel").CompressionStats & {
+    tier: import("@/panels/animation/AnimationToolsPanel").CompressionTier;
+  }>;
+  runAnimationRetarget?(
+    request: import("@/panels/animation/AnimationToolsPanel").RetargetRequest
+  ): Promise<import("@/panels/animation/AnimationToolsPanel").RetargetResult>;
   activatePreview(
     kind: "scene" | "model" | "material" | "ui",
     uid?: string,

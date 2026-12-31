@@ -1,8 +1,10 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
-  asValue, clamp, scalar, unique, valueKind, type BlendPoint, type Condition, type GraphSource,
-  type Inputs, type Pose, type Snapshot, type StateGroup, type ValueKind,
+  asValue, clamp, scalar, unique, valueKind, type BlendPoint, type Condition, type Expr, type GraphSource,
+  type Inputs, type Pose, type Snapshot, type StateGroup, type TransitionCurve, type ValueKind,
 } from "@/core/animationGraph";
+import { BlendSpaceCanvas } from "./BlendSpaceCanvas";
+import { ConditionExprEditor, TransitionCurveSelect } from "./ConditionExprEditor";
 import { NameField, NumberField, Order, Pick, Remove, Section, TypedValue, type EditorProps } from "./Fields";
 import "@/styles/animation-nodes.css";
 
@@ -33,7 +35,15 @@ export function Parameters({ source, edit }: EditorProps) {
         </select>
         <Remove label="参数" onClick={() => edit(g => { g.parameters.splice(i, 1); })} />
       </div>
-      <TypedValue label="默认值" value={p.default} change={(v, group) => edit(g => { g.parameters[i].default = v; }, group)} />
+      <div className="ag-row">
+        <TypedValue label="默认值" value={p.default} change={(v, group) => edit(g => { g.parameters[i].default = v; }, group)} />
+        {valueKind(p.default) === "trigger" && (
+          <label className="ag-check" title="触发器被状态转移消耗后自动复位">
+            <input type="checkbox" checked={p.auto_reset ?? true}
+              onChange={e => edit(g => { g.parameters[i].auto_reset = e.target.checked; })} />自动复位
+          </label>
+        )}
+      </div>
     </div>)}
   </Section>;
 }
@@ -152,6 +162,18 @@ function PoseEditor({ props, list, index, choosePose }: {
   const change = (next: Pose, group?: object) => edit(g => { g[list]![index].pose = next; }, group);
   const floats = source.parameters.filter(p => valueKind(p.default) === "float");
   const bools = source.parameters.filter(p => valueKind(p.default) === "bool");
+  const dragGroups = useRef(new Map<string, object>());
+  const groupFor = (token?: string) => {
+    if (!token) return undefined;
+    let obj = dragGroups.current.get(token);
+    if (!obj) {
+      obj = {};
+      dragGroups.current.set(token, obj);
+    }
+    return obj;
+  };
+  const liveXVal = scalar(props.inputs[("x" in pose ? pose.x : "")] ?? { float: 0 });
+  const liveYVal = pose.kind === "blend2d" ? scalar(props.inputs[pose.y] ?? { float: 0 }) : 0;
   const setSample = (i: number, patch: Partial<BlendPoint>, group?: object) => {
     if ("samples" in pose) change({ ...pose, samples: pose.samples.map((s, j) => j === i ? { ...s, ...patch } : s) }, group);
   };
@@ -204,7 +226,21 @@ function PoseEditor({ props, list, index, choosePose }: {
         {pose.kind === "blend2d" && <Pick label="Y 轴" value={pose.y} options={floats}
           change={y => change({ ...pose, y })} />}
       </div>
-      <BlendPad {...props} frame={live ? frame : undefined} pose={pose} />
+      {pose.kind === "blend2d" ? (
+        <BlendSpaceCanvas
+          samples={pose.samples}
+          clips={source.clips.map(c => c.name)}
+          xParam={pose.x}
+          yParam={pose.y}
+          liveX={liveXVal}
+          liveY={liveYVal}
+          runtimeTriangles={live ? frame?.graph.triangles : undefined}
+          onChangeSamples={(next, token) => change({ ...pose, samples: next }, groupFor(token))}
+          onScrubParams={(x, y) => props.override({ [pose.x]: { float: x }, [pose.y]: { float: y } })}
+        />
+      ) : (
+        <BlendPad {...props} frame={live ? frame : undefined} pose={pose} />
+      )}
       {pose.samples.map((p, i) => <div className="ag-row" key={i}>
         <b>{i + 1}</b>
         <Pick label="采样" value={p.clip} options={source.clips} change={clip => setSample(i, { clip })} />
@@ -244,6 +280,8 @@ function Transitions({ editor, from }: { editor: NodeEditor; from: string }) {
       </div>
       <div className="ag-row">
         <NumberField label="淡化秒" min={0} value={t.duration} change={(v, k) => edit(g => { g.transitions[i].duration = v; }, k)} />
+        <TransitionCurveSelect value={t.curve}
+          onChange={(curve: TransitionCurve) => edit(g => { g.transitions[i].curve = curve; })} />
         <label className="ag-check" title="允许此转移抢占正在进行的过渡"><input type="checkbox"
           checked={!!t.interrupt} onChange={e => edit(g => { g.transitions[i].interrupt = e.target.checked; })} />允许打断</label>
         <label className="ag-check"><input type="checkbox" checked={t.exit_phase != null}
@@ -251,23 +289,46 @@ function Transitions({ editor, from }: { editor: NodeEditor; from: string }) {
         {t.exit_phase != null && <NumberField label="相位" value={t.exit_phase} min={0} max={1}
           change={(v, k) => edit(g => { g.transitions[i].exit_phase = v; }, k)} />}
       </div>
-      {t.conditions.map((c, j) => <div key={j} className="ag-row">
-        <Pick label="参数" options={parameters} value={c.parameter} change={parameter =>
-          condition(i, j, { parameter, op: "eq", value: parameters.find(p => p.name === parameter)!.default })} />
-        <select aria-label="比较" value={c.op} onChange={e => condition(i, j, { op: e.target.value as Condition["op"] })}>
-          {Object.entries(comparisons).slice(0, ["bool","trigger"].includes(valueKind(c.value)) ? 2 : 6)
-            .map(([op, text]) => <option key={op} value={op}>{text}</option>)}
-        </select>
-        <TypedValue label="值" value={c.value} change={(value, k) => condition(i, j, { value }, k)} />
-        <Remove label="条件" onClick={() => edit(g => { g.transitions[i].conditions.splice(j, 1); })} />
-      </div>)}
-      <button disabled={!parameters.length} title={!parameters.length ? "先添加参数" : undefined} onClick={() => edit(g => {
-        const p = parameters[0];
-        const kind = valueKind(p.default);
-        g.transitions[i].conditions.push({
-          parameter: p.name, op: "eq", value: asValue(kind, kind === "bool" || kind === "trigger" ? 1 : 0),
-        });
-      })}>＋ 条件</button>
+      {t.expr ? (
+        <div className="ag-expr-wrap">
+          <div className="ag-row">
+            <strong>V2 条件表达式</strong>
+            <button type="button" onClick={() => edit(g => { g.transitions[i].expr = null; })}>切换为简单条件</button>
+          </div>
+          <ConditionExprEditor
+            expr={t.expr}
+            parameters={parameters}
+            onChange={(nextExpr: Expr | null) => edit(g => { g.transitions[i].expr = nextExpr; })}
+          />
+        </div>
+      ) : <>
+        {t.conditions.map((c, j) => <div key={j} className="ag-row">
+          <Pick label="参数" options={parameters} value={c.parameter} change={parameter =>
+            condition(i, j, { parameter, op: "eq", value: parameters.find(p => p.name === parameter)!.default })} />
+          <select aria-label="比较" value={c.op} onChange={e => condition(i, j, { op: e.target.value as Condition["op"] })}>
+            {Object.entries(comparisons).slice(0, ["bool","trigger"].includes(valueKind(c.value)) ? 2 : 6)
+              .map(([op, text]) => <option key={op} value={op}>{text}</option>)}
+          </select>
+          <TypedValue label="值" value={c.value} change={(value, k) => condition(i, j, { value }, k)} />
+          <Remove label="条件" onClick={() => edit(g => { g.transitions[i].conditions.splice(j, 1); })} />
+        </div>)}
+        <div className="ag-row">
+          <button disabled={!parameters.length} title={!parameters.length ? "先添加参数" : undefined} onClick={() => edit(g => {
+            const p = parameters[0];
+            const kind = valueKind(p.default);
+            g.transitions[i].conditions.push({
+              parameter: p.name, op: "eq", value: asValue(kind, kind === "bool" || kind === "trigger" ? 1 : 0),
+            });
+          })}>＋ 条件</button>
+          <button type="button" title="启用 AND/OR/NOT 组合与 remaining_time 表达式" onClick={() => edit(g => {
+            const first = parameters[0];
+            const seed: Expr = first
+              ? { kind: "compare", lhs: { kind: "param", name: first.name }, op: "eq", rhs: { kind: "const", value: first.default } }
+              : { kind: "compare", lhs: { kind: "remaining_ratio" }, op: "le", rhs: { kind: "const", value: { float: 0.2 } } };
+            g.transitions[i].expr = { kind: "all", items: [seed] };
+          })}>改用 V2 表达式</button>
+        </div>
+      </>}
     </div>)}
   </Section>;
 }
@@ -474,6 +535,39 @@ export function NodeInspector({ editor, children }: { editor: NodeEditor; childr
       {!from && list !== "poses" && <p>添加状态后可设置入口、分组和转移。</p>}
     </Section>
     {from && <Transitions editor={editor} from={from} />}
+    <Section title="次级状态机 (V2)" add={() => edit(g => {
+      const machines = g.machines ??= [];
+      const name = unique(machines, "UpperBody");
+      const firstClip = g.clips[0]?.name ?? "";
+      machines.push({
+        name,
+        initial: firstClip || "Idle",
+        states: [{ name: firstClip || "Idle", pose: { kind: "clip", clip: firstClip } }],
+        groups: [],
+        transitions: [],
+      });
+    })}>
+      <p>可供 V2 姿态图中的次级状态机节点独立驱动（例如上半身瞄准/施法状态机）。</p>
+      {(source.machines ?? []).map((m, mi) => (
+        <div className="ag-item" key={mi}>
+          <div className="ag-row">
+            <NameField source={source} edit={edit} list="machines" index={mi} />
+            <small>{m.states.length} 状态 · {m.transitions.length} 转移</small>
+            <Remove label="次级状态机" onClick={() => edit(g => { g.machines?.splice(mi, 1); })} />
+          </div>
+          <div className="ag-row">
+            <Pick label="入口状态" value={m.initial} options={m.states}
+              change={initial => edit(g => { g.machines![mi].initial = initial; })} />
+            <button type="button" onClick={() => edit(g => {
+              const target = g.machines![mi];
+              const stName = unique(target.states, "State");
+              target.states.push({ name: stName, pose: { kind: "clip", clip: g.clips[0]?.name ?? "" } });
+              if (!target.initial) target.initial = stName;
+            })}>＋ 状态</button>
+          </div>
+        </div>
+      ))}
+    </Section>
   </>;
 }
 

@@ -7,7 +7,7 @@ mod volume;
 #[cfg(test)]
 mod volume_tests;
 
-use crate::{Result, export, mesh_thumbnail, project_assets};
+use crate::{Result, animation_thumbnail, export, mesh_thumbnail, project_assets};
 use falx_build::{
     compress::decompress_to_rgba8,
     cook::{
@@ -666,7 +666,12 @@ impl ProjectServer {
         };
         if !matches!(
             record.kind,
-            ResourceKind::Texture | ResourceKind::Ibl | ResourceKind::Material | ResourceKind::Mesh
+            ResourceKind::Texture
+                | ResourceKind::Ibl
+                | ResourceKind::Material
+                | ResourceKind::Mesh
+                | ResourceKind::AnimationClip
+                | ResourceKind::AnimationGraph
         ) || record.is_builtin
         {
             return HttpResponse::text(404, "thumbnail uses client vector icon");
@@ -677,6 +682,7 @@ impl ProjectServer {
             match record.kind {
                 ResourceKind::Texture => "fit:",
                 ResourceKind::Material | ResourceKind::Mesh => "pbr-v3:",
+                ResourceKind::AnimationClip | ResourceKind::AnimationGraph => "anim-v1:",
                 _ => "",
             },
             record.source_hash,
@@ -805,8 +811,107 @@ impl ProjectServer {
                 });
                 encode_png_rgba8(&rgba, SIZE, SIZE)
             }
+            ResourceKind::AnimationClip => {
+                let cooked = self.get_or_cook_fcook(CookPlatform::Web, record.uid)?;
+                let CookedAsset::AnimationClip(clip) =
+                    CookedAsset::decode(ResourceKind::AnimationClip, &cooked.bytes)
+                        .map_err(|e| e.0)?
+                else {
+                    return Err("invalid cooked animation clip".into());
+                };
+                let mesh = self.find_skeleton_mesh_for_clip(record)?;
+                let rgba = animation_thumbnail::render_clip_thumbnail(&mesh, &clip, SIZE, |uid| {
+                    if uid == falx_runtime::fileloader::uid::builtin_uids::default_material() {
+                        return None;
+                    }
+                    self.thumbnail_surface(uid).ok()
+                });
+                encode_png_rgba8(&rgba, SIZE, SIZE)
+            }
+            ResourceKind::AnimationGraph => {
+                let cooked = self.get_or_cook_fcook(CookPlatform::Web, record.uid)?;
+                let CookedAsset::AnimationGraph(program) =
+                    CookedAsset::decode(ResourceKind::AnimationGraph, &cooked.bytes)
+                        .map_err(|e| e.0)?
+                else {
+                    return Err("invalid cooked animation graph".into());
+                };
+                let mesh_cooked =
+                    self.get_or_cook_fcook(CookPlatform::Web, program.source.skeleton)?;
+                let CookedAsset::Mesh(mesh) =
+                    CookedAsset::decode(ResourceKind::Mesh, &mesh_cooked.bytes)
+                        .map_err(|e| e.0)?
+                else {
+                    return Err("invalid cooked skeleton mesh".into());
+                };
+                let mut clips = Vec::with_capacity(program.source.clips.len());
+                for clip_ref in &program.source.clips {
+                    let clip_cooked = self.get_or_cook_fcook(CookPlatform::Web, clip_ref.asset)?;
+                    let CookedAsset::AnimationClip(clip) =
+                        CookedAsset::decode(ResourceKind::AnimationClip, &clip_cooked.bytes)
+                            .map_err(|e| e.0)?
+                    else {
+                        return Err(format!("invalid cooked clip {}", clip_ref.asset));
+                    };
+                    clips.push(Arc::new(clip));
+                }
+                let rgba = animation_thumbnail::render_graph_thumbnail(
+                    &mesh,
+                    &Arc::new(program),
+                    clips,
+                    SIZE,
+                    |uid| {
+                        if uid == falx_runtime::fileloader::uid::builtin_uids::default_material() {
+                            return None;
+                        }
+                        self.thumbnail_surface(uid).ok()
+                    },
+                );
+                encode_png_rgba8(&rgba, SIZE, SIZE)
+            }
             _ => Err("unsupported thumbnail kind".into()),
         }
+    }
+
+    fn find_skeleton_mesh_for_clip(
+        &self,
+        record: &AssetRecord,
+    ) -> std::result::Result<falx_runtime::fileloader::cooked::MeshAsset, String> {
+        let candidates: Vec<AssetUid> = {
+            let guard = self.state.read().unwrap();
+            let mut same_source = Vec::new();
+            let mut others = Vec::new();
+            for rec in guard.registry.records.values() {
+                if rec.kind != ResourceKind::Mesh || rec.is_builtin {
+                    continue;
+                }
+                if rec.source_file == record.source_file {
+                    same_source.push(rec.uid);
+                } else if rec.sub_name.is_some() {
+                    others.push(rec.uid);
+                }
+            }
+            same_source.extend(others);
+            same_source
+        };
+        for mesh_uid in candidates {
+            let Ok(cooked) = self.get_or_cook_fcook(CookPlatform::Web, mesh_uid) else {
+                continue;
+            };
+            let Ok(CookedAsset::Mesh(mesh)) =
+                CookedAsset::decode(ResourceKind::Mesh, &cooked.bytes)
+            else {
+                continue;
+            };
+            if mesh
+                .binding
+                .as_ref()
+                .is_some_and(|b| !b.rig.nodes.is_empty())
+            {
+                return Ok(mesh);
+            }
+        }
+        Err("no rigged skeleton mesh available for clip thumbnail".into())
     }
 
     fn thumbnail_surface(
@@ -886,6 +991,10 @@ impl ProjectServer {
             ("POST", "/api/assets/import") => self.api_import_asset(req),
             ("POST", "/api/assets/move") => self.api_move_asset(&req.body),
             ("POST", "/api/assets/delete") => self.api_delete_asset(&req.body),
+            ("POST", "/api/animation/compression-stats") => {
+                self.api_animation_compression_stats(&req.body)
+            }
+            ("POST", "/api/animation/retarget") => self.api_animation_retarget(&req.body),
             ("POST", "/api/gameplay/build") => self.api_gameplay_build(req.query.as_deref()),
             ("GET", "/api/shaders/manifest") => self.api_shader_manifest(req.query.as_deref()),
             ("POST", "/api/shaders/compile") => self.api_compile_shaders(req.query.as_deref()),
@@ -2486,6 +2595,429 @@ impl ProjectServer {
         }
     }
 
+    fn api_animation_compression_stats(&self, body: &[u8]) -> HttpResponse {
+        use falx_build::anim_compress::{CompressionTier, compress_for_cook};
+        #[derive(Deserialize)]
+        struct StatsRequest {
+            clip_uid: String,
+            #[serde(default)]
+            tier: Option<CompressionTier>,
+            #[serde(default)]
+            apply: bool,
+        }
+        let req: StatsRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("invalid payload: {e}")),
+        };
+        let Ok(uid) = AssetUid::parse(&req.clip_uid) else {
+            return HttpResponse::text(400, format!("invalid clip uid: {}", req.clip_uid));
+        };
+        if req.apply && self.read_only {
+            return HttpResponse::text(403, "server is running in read-only mode");
+        }
+        let _guard = if req.apply {
+            Some(self.import_lock.lock().unwrap())
+        } else {
+            None
+        };
+        let rec = {
+            let guard = self.state.read().unwrap();
+            match guard.registry.get(uid).cloned() {
+                Some(r) if r.kind == ResourceKind::AnimationClip && !r.is_builtin => r,
+                _ => return HttpResponse::text(404, "animation clip not found"),
+            }
+        };
+        let src_bytes = match self.store.read_file(&rec.source_file) {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        let (raw_clip, rest_rig, current_tier, meta_opt) = if let Some(meta_path) = &rec.meta_file {
+            let meta_bytes = match self.store.read_file(meta_path) {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::text(500, e.0),
+            };
+            let meta = match AssetMeta::parse(meta_path, &meta_bytes) {
+                Ok(m) => m,
+                Err(e) => return HttpResponse::text(400, e.0),
+            };
+            let model_meta = meta.model.as_ref().cloned().unwrap_or_default();
+            let (raw, rig) = match falx_build::import_model_clip_with_rest_rig(
+                &rec.source_file,
+                &src_bytes,
+                model_meta.scale,
+                rec.sub_index.unwrap_or(0) as usize,
+                &|ext| self.store.read_file(ext).ok(),
+            ) {
+                Ok(pair) => pair,
+                Err(e) => return HttpResponse::text(500, e.0),
+            };
+            let tier = model_meta.animation_compression.tier_for(&raw.name);
+            (raw, Some(rig), tier, Some((meta_path.clone(), meta)))
+        } else {
+            let raw = match falx_build::project::AnimationToml::parse(&rec.source_file, &src_bytes)
+                .and_then(|t| t.to_cooked())
+            {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::text(500, e.0),
+            };
+            (raw, None, CompressionTier::Standard, None)
+        };
+
+        let active_tier = req.tier.unwrap_or(current_tier);
+        let mut all_tiers = serde_json::Map::new();
+        let mut active_stats = None;
+        for (key, tier) in [
+            ("lossless", CompressionTier::Lossless),
+            ("high", CompressionTier::High),
+            ("standard", CompressionTier::Standard),
+            ("compact", CompressionTier::Compact),
+        ] {
+            match compress_for_cook(&raw_clip, rest_rig.as_ref(), tier) {
+                Ok((_, stats)) => {
+                    if tier == active_tier {
+                        active_stats = Some(stats.clone());
+                    }
+                    all_tiers.insert(key.into(), serde_json::to_value(stats).unwrap_or_default());
+                }
+                Err(e) => return HttpResponse::text(500, e.0),
+            }
+        }
+        let Some(stats) = active_stats else {
+            return HttpResponse::text(500, "failed to compute compression stats");
+        };
+
+        if req.apply
+            && let Some(target_tier) = req.tier
+        {
+            let Some((meta_path, mut meta)) = meta_opt else {
+                return HttpResponse::text(
+                    400,
+                    "standalone .anim.toml clips use Standard tier and have no model .meta",
+                );
+            };
+            let mut model_meta = meta.model.clone().unwrap_or_default();
+            model_meta
+                .animation_compression
+                .clip_overrides
+                .insert(raw_clip.name.clone(), target_tier);
+            meta.model = Some(model_meta);
+            let new_bytes = match meta.to_toml_bytes() {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::text(500, e.0),
+            };
+            if let Err(e) = self.store.write_file_atomic(&meta_path, &new_bytes) {
+                return HttpResponse::text(500, e.0);
+            }
+            return match Self::load_state(&self.store, true) {
+                Ok(next) => {
+                    let change = self.publish(next);
+                    let text = String::from_utf8(new_bytes).unwrap_or_default();
+                    let mut updated_files = BTreeMap::new();
+                    updated_files.insert(meta_path.clone(), text);
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "clip_uid": uid.to_canonical(),
+                        "clip_name": raw_clip.name,
+                        "tier": target_tier,
+                        "can_override": true,
+                        "stats": stats,
+                        "tiers": all_tiers,
+                        "meta_path": meta_path,
+                        "updated_files": updated_files,
+                        "file_hashes": crate::native_project::file_hashes(&updated_files),
+                        "invalidated_uids": [uid.to_canonical()],
+                    });
+                    change.response(payload)
+                }
+                Err(e) => HttpResponse::text(500, format!("rescan after tier update failed: {e}")),
+            };
+        }
+
+        let payload = serde_json::json!({
+            "ok": true,
+            "clip_uid": uid.to_canonical(),
+            "clip_name": raw_clip.name,
+            "tier": active_tier,
+            "can_override": meta_opt.is_some(),
+            "stats": stats,
+            "tiers": all_tiers,
+        });
+        match serde_json::to_vec(&payload) {
+            Ok(bytes) => HttpResponse::json(200, bytes),
+            Err(e) => HttpResponse::text(500, e.to_string()),
+        }
+    }
+
+    fn api_animation_retarget(&self, body: &[u8]) -> HttpResponse {
+        use falx_runtime::animation::retarget::{
+            ChainMapping, IkRig, RetargetChain, RetargetProfile, RootScaleMode, retarget_clip,
+        };
+        if self.read_only {
+            return HttpResponse::text(403, "server is running in read-only mode");
+        }
+        #[derive(Deserialize)]
+        struct ChainPreviewInput {
+            source_chain: String,
+            target_chain: String,
+            #[serde(default = "default_one")]
+            ik_blend: f32,
+            #[serde(default = "default_one")]
+            rotation_alpha: f32,
+        }
+        fn default_one() -> f32 {
+            1.0
+        }
+        #[derive(Deserialize)]
+        struct RetargetApiRequest {
+            #[serde(default)]
+            source_skeleton: String,
+            #[serde(default)]
+            target_skeleton: String,
+            clip_uid: String,
+            #[serde(default)]
+            source_ikrig_path: String,
+            #[serde(default)]
+            target_ikrig_path: String,
+            #[serde(default)]
+            profile_path: String,
+            output_path: String,
+            #[serde(default)]
+            sample_rate: Option<f32>,
+            #[serde(default)]
+            chain_mappings: Vec<ChainPreviewInput>,
+        }
+        let req: RetargetApiRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("invalid retarget payload: {e}")),
+        };
+        let output_path = req.output_path.trim().replace('\\', "/");
+        if validate_path(&output_path).is_err()
+            || !output_path.starts_with("assets/")
+            || !output_path.to_ascii_lowercase().ends_with(".anim.toml")
+        {
+            return HttpResponse::text(
+                400,
+                "output_path must be under assets/ and end with .anim.toml",
+            );
+        }
+        let Ok(clip_uid) = AssetUid::parse(req.clip_uid.trim()) else {
+            return HttpResponse::text(400, format!("invalid clip_uid: {}", req.clip_uid));
+        };
+        let _guard = self.import_lock.lock().unwrap();
+
+        let load_rig_by_uid = |uid_str: &str| -> std::result::Result<falx_runtime::rig::Rig, String> {
+            let uid = AssetUid::parse(uid_str.trim())
+                .map_err(|_| format!("invalid skeleton uid: {uid_str}"))?;
+            let cooked = self.get_or_cook_fcook(CookPlatform::Web, uid)?;
+            let CookedAsset::Mesh(mesh) =
+                CookedAsset::decode(ResourceKind::Mesh, &cooked.bytes).map_err(|e| e.0)?
+            else {
+                return Err(format!("asset {uid} is not a mesh"));
+            };
+            let binding = mesh
+                .binding
+                .ok_or_else(|| format!("mesh {uid} has no skeleton rig"))?;
+            if binding.rig.nodes.is_empty() {
+                return Err(format!("mesh {uid} has an empty skeleton"));
+            }
+            Ok(binding.rig)
+        };
+
+        let clip_cooked = match self.get_or_cook_fcook(CookPlatform::Web, clip_uid) {
+            Ok(c) => c,
+            Err(e) => return HttpResponse::text(404, format!("failed to load clip: {e}")),
+        };
+        let decoded_clip = match CookedAsset::decode(ResourceKind::AnimationClip, &clip_cooked.bytes) {
+            Ok(c) => c,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        let CookedAsset::AnimationClip(input_clip) = decoded_clip else {
+            return HttpResponse::text(400, "asset is not an animation clip");
+        };
+
+        let read_opt_json = |path: &str| -> Option<String> {
+            let p = path.trim().replace('\\', "/");
+            if p.is_empty() || validate_path(&p).is_err() || !self.store.exists(&p) {
+                return None;
+            }
+            self.store
+                .read_file(&p)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+        };
+
+        let profile_opt = read_opt_json(&req.profile_path)
+            .and_then(|text| RetargetProfile::from_json(&text).ok());
+        let src_ik_opt = read_opt_json(&req.source_ikrig_path)
+            .or_else(|| {
+                profile_opt
+                    .as_ref()
+                    .and_then(|p| read_opt_json(&p.source_rig))
+            })
+            .and_then(|text| IkRig::from_json(&text).ok());
+        let tgt_ik_opt = read_opt_json(&req.target_ikrig_path)
+            .or_else(|| {
+                profile_opt
+                    .as_ref()
+                    .and_then(|p| read_opt_json(&p.target_rig))
+            })
+            .and_then(|text| IkRig::from_json(&text).ok());
+
+        let src_uid_str = if !req.source_skeleton.trim().is_empty() {
+            req.source_skeleton.clone()
+        } else if let Some(ik) = &src_ik_opt
+            && !ik.skeleton.is_nil()
+        {
+            ik.skeleton.to_canonical()
+        } else {
+            return HttpResponse::text(400, "source_skeleton is required");
+        };
+        let tgt_uid_str = if !req.target_skeleton.trim().is_empty() {
+            req.target_skeleton.clone()
+        } else if let Some(ik) = &tgt_ik_opt
+            && !ik.skeleton.is_nil()
+        {
+            ik.skeleton.to_canonical()
+        } else {
+            return HttpResponse::text(400, "target_skeleton is required");
+        };
+
+        let source_rig = match load_rig_by_uid(&src_uid_str) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("source skeleton: {e}")),
+        };
+        let target_rig = match load_rig_by_uid(&tgt_uid_str) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("target skeleton: {e}")),
+        };
+
+        // Fallback IkRig builder when user runs direct skeleton-to-skeleton retarget without sidecar files.
+        let synthesize_ik = |rig: &falx_runtime::rig::Rig, uid_str: &str| -> IkRig {
+            let root_idx = rig.motion_root().unwrap_or(0);
+            let root_bone = rig
+                .nodes
+                .get(root_idx)
+                .map(|n| n.name.clone())
+                .unwrap_or_default();
+            let mut chains = Vec::new();
+            for (idx, node) in rig.nodes.iter().enumerate() {
+                if idx == root_idx || node.name.is_empty() {
+                    continue;
+                }
+                chains.push(RetargetChain {
+                    name: node.name.clone(),
+                    start_bone: node.name.clone(),
+                    end_bone: node.name.clone(),
+                    ik_blend: 0.0,
+                    pole_hint: None,
+                });
+            }
+            IkRig {
+                version: 1,
+                name: format!("auto_{uid_str}"),
+                skeleton: AssetUid::parse(uid_str.trim()).unwrap_or_default(),
+                root_bone: root_bone.clone(),
+                pelvis_bone: root_bone,
+                reference_pose_offsets: BTreeMap::new(),
+                chains,
+            }
+        };
+
+        let src_ik = src_ik_opt.unwrap_or_else(|| synthesize_ik(&source_rig, &src_uid_str));
+        let tgt_ik = tgt_ik_opt.unwrap_or_else(|| synthesize_ik(&target_rig, &tgt_uid_str));
+        let profile = if let Some(mut p) = profile_opt {
+            if let Some(sr) = req.sample_rate
+                && sr.is_finite()
+                && sr > 0.0
+            {
+                p.sample_rate = sr;
+            }
+            p
+        } else {
+            let src_names: std::collections::HashSet<&str> =
+                src_ik.chains.iter().map(|c| c.name.as_str()).collect();
+            let tgt_names: std::collections::HashSet<&str> =
+                tgt_ik.chains.iter().map(|c| c.name.as_str()).collect();
+            let mut mappings: Vec<ChainMapping> = req
+                .chain_mappings
+                .iter()
+                .filter(|m| {
+                    src_names.contains(m.source_chain.as_str())
+                        && tgt_names.contains(m.target_chain.as_str())
+                })
+                .map(|m| ChainMapping {
+                    source_chain: m.source_chain.clone(),
+                    target_chain: m.target_chain.clone(),
+                    ik_blend: Some(m.ik_blend.clamp(0.0, 1.0)),
+                    rotation_alpha: m.rotation_alpha.clamp(0.0, 1.0),
+                })
+                .collect();
+            if mappings.is_empty() {
+                for chain in &src_ik.chains {
+                    if tgt_names.contains(chain.name.as_str()) {
+                        mappings.push(ChainMapping {
+                            source_chain: chain.name.clone(),
+                            target_chain: chain.name.clone(),
+                            ik_blend: Some(0.0),
+                            rotation_alpha: 1.0,
+                        });
+                    }
+                }
+            }
+            RetargetProfile {
+                version: 1,
+                name: "editor_retarget".into(),
+                source_rig: req.source_ikrig_path.clone(),
+                target_rig: req.target_ikrig_path.clone(),
+                root_scale_mode: RootScaleMode::GloballyScaled,
+                sample_rate: req.sample_rate.unwrap_or(30.0).clamp(5.0, 120.0),
+                stride_scale: 1.0,
+                chain_mappings: mappings,
+            }
+        };
+
+        let (retargeted, report) = match retarget_clip(
+            &source_rig,
+            &src_ik,
+            &target_rig,
+            &tgt_ik,
+            &profile,
+            &input_clip,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => return HttpResponse::text(422, format!("retarget failed: {e}")),
+        };
+        let out_uid = AssetUid::deterministic("retarget", &output_path);
+        let toml_bytes =
+            match falx_build::project::AnimationToml::from_cooked(out_uid, &retargeted)
+                .to_toml_bytes()
+            {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::text(500, e.0),
+            };
+        if let Err(e) = self.store.write_file_atomic(&output_path, &toml_bytes) {
+            return HttpResponse::text(500, e.0);
+        }
+        match self.rescanned_state() {
+            Ok(next) => {
+                let change = self.publish(next);
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "output_path": output_path,
+                    "clip_uid": out_uid.to_canonical(),
+                    "frames_sampled": report.frames_sampled,
+                    "pelvis_height_ratio": report.pelvis_height_ratio,
+                    "effective_root_scale": report.effective_root_scale,
+                    "max_end_effector_error": report.max_end_effector_error,
+                    "chain_reports": report.chain_reports,
+                    "message": format!("已生成重定向动画 {} ({} 帧)", output_path, report.frames_sampled),
+                });
+                change.response(payload)
+            }
+            Err(e) => HttpResponse::text(500, format!("rescan after retarget failed: {e}")),
+        }
+    }
+
     // Editors start with the engine paths and project variants of Lit/Unlit.
     // Only include explicitly requested project programs, even when an unused
     // shader would fail to compile. Export still uses the complete inventory.
@@ -2776,6 +3308,8 @@ fn is_lightweight_authoring_file(rel: &str) -> bool {
     lower.ends_with(".toml")
         || lower.ends_with(".meta")
         || lower.ends_with(".wesl")
+        || lower.ends_with(".ikrig.json")
+        || lower.ends_with(".retarget.json")
         || animation_graph::is_graph_path(rel)
         || (lower.starts_with("gameplay/") && lower.ends_with(".rs"))
 }

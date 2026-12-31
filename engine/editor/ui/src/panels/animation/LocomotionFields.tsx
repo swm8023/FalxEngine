@@ -2,34 +2,43 @@ import React, { useState } from "react";
 import { unique, type GraphSource, type LegChain, type Snapshot, type Vec3 } from "@/core/animationGraph";
 import type { Edit } from "@/core/animationDocuments";
 import { courierBones, emptyLeg, type MotionBones, type MotionNode } from "@/core/poseGraph";
-import { NumberField, Pick, TextField, Vector } from "./Fields";
+import { NumberField, Pick, Remove, TextField, Vector } from "./Fields";
+import { BoneTreePicker, type BoneNode } from "./BoneTreePicker";
 
 type Props = {
   node: MotionNode; source: GraphSource; edit: Edit; rig: MotionBones;
   frame?: Snapshot; readOnly: boolean;
+  boneNodes?: BoneNode[]; onHoverBone?: (bone: string | null) => void;
 };
 type Change = (patch: Partial<MotionNode>, group?: object) => void;
 type Legs = Extract<MotionNode, { legs: LegChain[] }>;
 
-function BonePicker({ label, rig, value, change }: {
-  label: string; rig: MotionBones; value: string; change: (name: string) => void;
+function BonePicker({ label, rig, value, boneNodes, onHoverBone, change }: {
+  label: string; rig: MotionBones; value: string; boneNodes?: BoneNode[];
+  onHoverBone?: (bone: string | null) => void; change: (name: string) => void;
 }) {
   const [path, setPath] = useState(false);
   return <div className="apg-bone">
     {path || !rig.names.length
       ? <TextField label={label} value={value} change={change} placeholder="骨名或完整路径" />
-      : <label className="ag-field">{label}
-        <select aria-label={label} value={value} title={value} onChange={e => change(e.target.value)}>
-          {!rig.names.includes(value) && <option disabled value={value}>{value || "请选择"}</option>}
-          {rig.names.map(name => <option key={name} value={name}>{name}</option>)}
-        </select>
-      </label>}
+      : boneNodes?.length
+        ? <label className="ag-field">{label}
+            <BoneTreePicker bones={boneNodes} value={value} compact onHoverBone={onHoverBone} onChange={change} />
+          </label>
+        : <label className="ag-field">{label}
+            <select aria-label={label} value={value} title={value} onChange={e => change(e.target.value)}>
+              {!rig.names.includes(value) && <option disabled value={value}>{value || "请选择"}</option>}
+              {rig.names.map(name => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>}
     {!!rig.names.length && <button aria-label={label + (path ? "选择骨骼" : "输入路径")}
       onClick={() => setPath(!path)}>{path ? "列表" : "路径"}</button>}
   </div>;
 }
 
-function LegFields({ node, rig, change }: { node: Legs; rig: MotionBones; change: Change }) {
+function LegFields({ node, rig, boneNodes, onHoverBone, change }: {
+  node: Legs; rig: MotionBones; boneNodes?: BoneNode[]; onHoverBone?: (bone: string | null) => void; change: Change;
+}) {
   const preset = courierBones(rig.names);
   const canFill = preset.pelvis && preset.legs.length && (node.kind === "ground" || preset.spine);
   const updateLeg = (index: number, patch: Partial<LegChain>, group?: object) => {
@@ -44,16 +53,41 @@ function LegFields({ node, rig, change }: { node: Legs; rig: MotionBones; change
         信使填充
       </button>
     </div>
-    <BonePicker label="骨盆" value={node.pelvis} rig={rig} change={pelvis => change({ pelvis })} />
-    {node.kind === "gait" && <BonePicker label="脊柱" value={node.spine} rig={rig} change={spine => change({ spine })} />}
+    <BonePicker label="骨盆" value={node.pelvis} rig={rig} boneNodes={boneNodes} onHoverBone={onHoverBone} change={pelvis => change({ pelvis })} />
+    {node.kind === "gait" && <>
+      <BonePicker label="主脊柱" value={node.spine} rig={rig} boneNodes={boneNodes} onHoverBone={onHoverBone} change={spine => change({ spine })} />
+      <details className="apg-leg">
+        <summary>多节脊柱分摊 ({node.spines?.length ?? 0})</summary>
+        <div>
+          {(node.spines ?? []).map((sp, idx) => (
+            <div className="ag-row" key={idx}>
+              <BonePicker label={"脊柱 " + (idx + 1)} value={sp.bone} rig={rig} boneNodes={boneNodes} onHoverBone={onHoverBone}
+                change={bone => {
+                  const next = (node.spines ?? []).map((item, j) => j === idx ? { ...item, bone } : item);
+                  change({ spines: next });
+                }} />
+              <NumberField label="权重" value={sp.weight} min={0} max={1} step={0.05}
+                change={(weight, group) => {
+                  const next = (node.spines ?? []).map((item, j) => j === idx ? { ...item, weight } : item);
+                  change({ spines: next }, group);
+                }} />
+              <Remove label="脊柱节" onClick={() => change({ spines: (node.spines ?? []).filter((_, j) => j !== idx) })} />
+            </div>
+          ))}
+          <button type="button" onClick={() => change({ spines: [...(node.spines ?? []), { bone: node.spine || "", weight: 0.5 }] })}>
+            ＋ 添加脊柱节
+          </button>
+        </div>
+      </details>
+    </>}
     {node.legs.map((leg, i) => {
       const derived = rig.fromFoot(leg.ankle);
       return <details className="apg-leg" data-leg={i} key={i}>
         <summary>腿链 {i + 1}　{leg.ankle || "待选取"}</summary>
         <div>
-          <BonePicker label="大腿" value={leg.thigh} rig={rig} change={thigh => updateLeg(i, { thigh })} />
-          <BonePicker label="小腿" value={leg.shin} rig={rig} change={shin => updateLeg(i, { shin })} />
-          <BonePicker label="脚踝" value={leg.ankle} rig={rig} change={ankle => updateLeg(i, { ankle })} />
+          <BonePicker label="大腿" value={leg.thigh} rig={rig} boneNodes={boneNodes} onHoverBone={onHoverBone} change={thigh => updateLeg(i, { thigh })} />
+          <BonePicker label="小腿" value={leg.shin} rig={rig} boneNodes={boneNodes} onHoverBone={onHoverBone} change={shin => updateLeg(i, { shin })} />
+          <BonePicker label="脚踝" value={leg.ankle} rig={rig} boneNodes={boneNodes} onHoverBone={onHoverBone} change={ankle => updateLeg(i, { ankle })} />
           <div className="apg-actions">
             <button disabled={!derived} title="使用预览骨架中脚踝的两级父骨骼" data-action="from-ankle"
               onClick={() => derived && updateLeg(i, derived)}>从脚踝取链</button>
@@ -71,10 +105,10 @@ function LegFields({ node, rig, change }: { node: Legs; rig: MotionBones; change
         </div>
       </details>;
     })}
-    {node.legs.length < 2 && <button data-action="add-leg" onClick={() => {
+    {node.legs.length < 8 && <button data-action="add-leg" onClick={() => {
       const next = preset.legs.find(leg => !node.legs.some(l => l.ankle === leg.ankle));
       change({ legs: [...node.legs, next ?? emptyLeg()] });
-    }}>＋ 添加腿链</button>}
+    }}>＋ 添加腿链 ({node.legs.length}/8)</button>}
   </>;
 }
 
@@ -128,7 +162,7 @@ function Feedback({ node, frame }: Pick<Props, "node" | "frame">) {
   </dl>;
 }
 
-export function LocomotionFields({ node, rig, source, frame, readOnly, edit }: Props) {
+export function LocomotionFields({ node, rig, source, frame, readOnly, edit, boneNodes, onHoverBone }: Props) {
   const change: Change = (patch, group) => {
     if (readOnly) return;
     edit(g => {
@@ -156,7 +190,7 @@ export function LocomotionFields({ node, rig, source, frame, readOnly, edit }: P
           change={(max_pelvis, group) => change({ max_pelvis }, group)} />
         <p>脚底低于接触高度时锁定，抬至释放高度时解锁。长度采用模型单位。</p>
       </>}
-      {node.kind !== "inertial" && <LegFields node={node} rig={rig} change={change} />}
+      {node.kind !== "inertial" && <LegFields node={node} rig={rig} boneNodes={boneNodes} onHoverBone={onHoverBone} change={change} />}
     </fieldset>
   </>;
 }

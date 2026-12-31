@@ -974,6 +974,21 @@ export class EditorEngineBridge implements EngineBridge {
     this.maps?.rebase(client.projectRevision);
     return path;
   }
+  inspectAnimationCompression(
+    clipUid: string,
+    tier?: import("@/panels/animation/AnimationToolsPanel").CompressionTier
+  ) {
+    return this.reqClient().inspectAnimationCompression(clipUid, tier, false);
+  }
+  setAnimationCompressionTier(
+    clipUid: string,
+    tier: import("@/panels/animation/AnimationToolsPanel").CompressionTier
+  ) {
+    return this.reqClient().inspectAnimationCompression(clipUid, tier, true);
+  }
+  runAnimationRetarget(request: import("@/panels/animation/AnimationToolsPanel").RetargetRequest) {
+    return this.reqClient().runAnimationRetarget(request);
+  }
   openRig(meshes: [number, string][]) {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(meshes));

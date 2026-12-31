@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from "react";
 import { appendClip, duration, unique } from "@/core/animationGraph";
 import type { AssetRecord, ModelInspection } from "@/core/types";
-import { Bone, NameField, NumberField, Remove, Section, type EditorProps } from "./Fields";
+import { Bone, NameField, NumberField, Remove, Section, TextField, type EditorProps } from "./Fields";
+import { BoneTreePicker, type BoneNode } from "./BoneTreePicker";
 
 const shortName = (a: AssetRecord) => a.subName || a.packagePath.split("/").at(-1) || a.uid;
 
@@ -31,8 +32,11 @@ function Asset({ label, value, options, change }: {
   </label>;
 }
 
-export const ClipEditor = React.memo(function ClipEditor({ source, edit, index, select, model, assets }: EditorProps & {
+export const ClipEditor = React.memo(function ClipEditor({
+  source, edit, index, select, model, assets, boneNodes, onHoverBone,
+}: EditorProps & {
   index: number; select: (i: number) => void; model?: ModelInspection; assets: AssetRecord[];
+  boneNodes?: BoneNode[]; onHoverBone?: (bone: string | null) => void;
 }) {
   const [query, setQuery] = useState("");
   const [chosen, choose] = useState("");
@@ -96,8 +100,22 @@ export const ClipEditor = React.memo(function ClipEditor({ source, edit, index, 
           <NumberField label="速率" step={0.1} value={clip.speed} change={(n, k) => edit(g => { g.clips[index].speed = n; }, k)} />
           <label className="ag-check"><input type="checkbox" checked={clip.looping}
             onChange={e => edit(g => { g.clips[index].looping = e.target.checked; })} />循环</label>
+          <label className="ag-check" title="启用后该片段按需流式加载并在空载后驱逐">
+            <input type="checkbox" checked={!!clip.streaming}
+              onChange={e => edit(g => { g.clips[index].streaming = e.target.checked || undefined; })} />流式驻留
+          </label>
         </div>
-        <Bone label="运动骨骼" value={clip.motion_bone ?? ""} change={s => edit(g => { g.clips[index].motion_bone = s || null; })} />
+        <TextField label="同步组" value={clip.sync_group ?? ""} placeholder="如 Locomotion（可选）"
+          change={s => edit(g => { g.clips[index].sync_group = s || null; })} />
+        {boneNodes?.length ? (
+          <label className="ag-field">运动骨骼
+            <BoneTreePicker bones={boneNodes} value={clip.motion_bone ?? ""} allowEmpty emptyLabel="无（手动轨迹）"
+              onHoverBone={onHoverBone}
+              onChange={s => edit(g => { g.clips[index].motion_bone = s || null; })} />
+          </label>
+        ) : (
+          <Bone label="运动骨骼" value={clip.motion_bone ?? ""} change={s => edit(g => { g.clips[index].motion_bone = s || null; })} />
+        )}
         <p>可指定提取根运动的骨骼，或在时间轴编辑位移和偏航。</p>
       </>}
     </Section>

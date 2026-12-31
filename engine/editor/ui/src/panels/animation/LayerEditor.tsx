@@ -2,9 +2,19 @@ import React, { useRef, useState } from "react";
 import { unique, type GraphSource } from "@/core/animationGraph";
 import { exportMontage, importMontage, segmentsOf } from "@/core/animationMontage";
 import { bypassPoseNode, deletePoseNode } from "@/core/poseGraph";
+import { eulerDegToQuat, quatToEulerDeg } from "@/core/gizmoMath";
 import { Bone, NameField, NumberField, Order, Pick, Remove, Section, TextField, Vector, type BoneProps } from "./Fields";
+import { BoneTreePicker, type BoneNode } from "./BoneTreePicker";
+import type { GizmoTarget } from "./ViewportGizmoOverlay";
 
-export function Layers({ source, edit, bones }: BoneProps) {
+type LayerExtra = {
+  boneNodes?: BoneNode[];
+  onHoverBone?: (bone: string | null) => void;
+  activeMaskName?: string;
+  onToggleMaskHeatmap?: (maskName: string) => void;
+};
+
+export function Layers({ source, edit, bones, boneNodes, onHoverBone, activeMaskName, onToggleMaskHeatmap }: BoneProps & LayerExtra) {
   const { masks, slots } = source;
   return <>
     <Section title="骨骼遮罩" add={() => edit(g => {
@@ -14,6 +24,13 @@ export function Layers({ source, edit, bones }: BoneProps) {
       {masks.map((m, i) => <div className="ag-item" key={i}>
         <div className="ag-row">
           <NameField source={source} edit={edit} list="masks" index={i} />
+          {onToggleMaskHeatmap && (
+            <button type="button" aria-pressed={activeMaskName === m.name}
+              title="在 3D 视口以骨骼热图可视化当前遮罩权重"
+              onClick={() => onToggleMaskHeatmap(m.name)}>
+              3D 热图
+            </button>
+          )}
           <Remove label="遮罩" onClick={() => edit(g => {
             for (const slot of g.slots) if (slot.mask === m.name) slot.mask = null;
             for (const node of g.pose_graph?.nodes ?? []) {
@@ -23,7 +40,12 @@ export function Layers({ source, edit, bones }: BoneProps) {
           })} />
         </div>
         {m.branches.map((branch, j) => <div className="ag-row" key={j}>
-          <Bone value={branch.bone} change={v => edit(g => { g.masks[i].branches[j].bone = v; })} />
+          {boneNodes?.length ? (
+            <BoneTreePicker bones={boneNodes} value={branch.bone} compact onHoverBone={onHoverBone}
+              onChange={v => edit(g => { g.masks[i].branches[j].bone = v; })} />
+          ) : (
+            <Bone value={branch.bone} change={v => edit(g => { g.masks[i].branches[j].bone = v; })} />
+          )}
           <NumberField label="权重" value={branch.weight} min={0} max={1}
             change={(v, k) => edit(g => { g.masks[i].branches[j].weight = v; }, k)} />
           <Remove label="分支" onClick={() => edit(g => { g.masks[i].branches.splice(j, 1); })} />
@@ -214,8 +236,14 @@ export function Actions(props: ActionProps) {
           g.actions[index].blocks = a.blocks.filter(b => b !== v);
         })} />
       </div>
-      <NumberField label="优先级" value={a.priority} step={1}
-        change={(v, k) => edit(g => { g.actions[index].priority = Math.trunc(v); }, k)} />
+      <div className="ag-row">
+        <NumberField label="优先级" value={a.priority} step={1}
+          change={(v, k) => edit(g => { g.actions[index].priority = Math.trunc(v); }, k)} />
+        <label className="ag-check" title="开启后蒙太奇循环播放直至显式停止或跳出">
+          <input type="checkbox" checked={!!a.looping}
+            onChange={e => edit(g => { g.actions[index].looping = e.target.checked || undefined; })} />循环蒙太奇
+        </label>
+      </div>
       <div className="ag-row">
         <NumberField label="淡入秒" min={0} value={a.fade_in} change={(v, k) => edit(g => { g.actions[index].fade_in = v; }, k)} />
         <NumberField label="淡出秒" min={0} value={a.fade_out} change={(v, k) => edit(g => { g.actions[index].fade_out = v; }, k)} />
@@ -239,24 +267,53 @@ export function Actions(props: ActionProps) {
   </>;
 }
 
-export function Sockets({ source, edit, bones }: BoneProps) {
+export function Sockets({
+  source, edit, bones, boneNodes, onHoverBone, onSelectGizmo,
+}: BoneProps & {
+  boneNodes?: BoneNode[];
+  onHoverBone?: (bone: string | null) => void;
+  onSelectGizmo?: (target: GizmoTarget) => void;
+}) {
   return <Section title="挂点" add={() => edit(g => {
     g.sockets.push({ name: unique(g.sockets, "Socket"), bone: bones[0] || "", translation: [0, 0, 0], rotation: [0, 0, 0, 1] });
   })}>
-    <p>相对骨骼设置局部偏移，在诊断中查看模型空间结果。</p>
-    {source.sockets.map((s, i) => <div key={i} className="ag-item">
-      <div className="ag-row">
-        <NameField source={source} edit={edit} list="sockets" index={i} />
-        <Remove label="挂点" onClick={() => edit(g => {
-          for (const clip of g.clips) for (const e of clip.events) if (e.socket === s.name) e.socket = null;
-          g.sockets.splice(i, 1);
-        })} />
-      </div>
-      <Bone value={s.bone} change={v => edit(g => { g.sockets[i].bone = v; })} />
-      <Vector label="位置" value={s.translation}
-        change={(axis, v, k) => edit(g => { g.sockets[i].translation[axis] = v; }, k)} />
-      <Vector label="旋转 · 四元数" value={s.rotation}
-        change={(axis, v, k) => edit(g => { g.sockets[i].rotation[axis] = v; }, k)} />
-    </div>)}
+    <p>相对骨骼设置局部偏移，支持在 3D 视口直接拖动平移/旋转 Gizmo。</p>
+    {source.sockets.map((s, i) => {
+      const euler = quatToEulerDeg(s.rotation);
+      return <div key={i} className="ag-item">
+        <div className="ag-row">
+          <NameField source={source} edit={edit} list="sockets" index={i} />
+          {onSelectGizmo && (
+            <button type="button" title="在 3D 视口激活此挂点的平移/旋转 Gizmo"
+              onClick={() => onSelectGizmo({ kind: "socket", name: s.name })}>
+              3D 选中
+            </button>
+          )}
+          <Remove label="挂点" onClick={() => edit(g => {
+            for (const clip of g.clips) for (const e of clip.events) if (e.socket === s.name) e.socket = null;
+            g.sockets.splice(i, 1);
+          })} />
+        </div>
+        {boneNodes?.length ? (
+          <label className="ag-field">挂点骨骼
+            <BoneTreePicker bones={boneNodes} value={s.bone} onHoverBone={onHoverBone}
+              onChange={v => edit(g => { g.sockets[i].bone = v; })} />
+          </label>
+        ) : (
+          <Bone value={s.bone} change={v => edit(g => { g.sockets[i].bone = v; })} />
+        )}
+        <Vector label="位置" value={s.translation}
+          change={(axis, v, k) => edit(g => { g.sockets[i].translation[axis] = v; }, k)} />
+        <Vector label="旋转 · 欧拉角 (°)" value={euler}
+          change={(axis, v, k) => {
+            const nextEuler: [number, number, number] = [euler[0], euler[1], euler[2]];
+            nextEuler[axis] = v;
+            const q = eulerDegToQuat(nextEuler);
+            edit(g => { g.sockets[i].rotation = q; }, k);
+          }} />
+        <Vector label="旋转 · 四元数" value={s.rotation}
+          change={(axis, v, k) => edit(g => { g.sockets[i].rotation[axis] = v; }, k)} />
+      </div>;
+    })}
   </Section>;
 }

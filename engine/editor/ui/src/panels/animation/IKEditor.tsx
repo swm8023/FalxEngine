@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from "react";
 import { unique, type IkConstraint, type Snapshot, type Vec3 } from "@/core/animationGraph";
 import { Bone, NumberField, Remove, TextField, Vector, type EditorProps } from "./Fields";
+import { BoneTreePicker, type BoneNode } from "./BoneTreePicker";
+import type { GizmoTarget } from "./ViewportGizmoOverlay";
 import "@/styles/animation-ik.css";
 
 type Joints = NonNullable<Snapshot["joints"]>;
@@ -68,18 +70,25 @@ function defaultLimb(joints: Joints, table: Table, options: string[], existing: 
   };
 }
 
-function BoneChoice({ label, value, options, change }: {
-  label: string; value: string; options: string[]; change: (next: string) => void;
+function BoneChoice({ label, value, options, boneNodes, onHoverBone, change }: {
+  label: string; value: string; options: string[]; boneNodes?: BoneNode[];
+  onHoverBone?: (bone: string | null) => void; change: (next: string) => void;
 }) {
   const [manual, setManual] = useState(false);
   return <div className="ag-ik-bone">
     {!options.length || manual ? <Bone label={label} value={value} change={change} /> :
-      <label className="ag-field">{label}
-        <select aria-label={label} value={value} title={value} onChange={e => change(e.currentTarget.value)}>
-          {!options.includes(value) && <option value={value}>{value || "请选择"}</option>}
-          {options.map(name => <option key={name} value={name}>{name}</option>)}
-        </select>
-      </label>}
+      boneNodes?.length ? (
+        <label className="ag-field">{label}
+          <BoneTreePicker bones={boneNodes} value={value} compact onHoverBone={onHoverBone} onChange={change} />
+        </label>
+      ) : (
+        <label className="ag-field">{label}
+          <select aria-label={label} value={value} title={value} onChange={e => change(e.currentTarget.value)}>
+            {!options.includes(value) && <option value={value}>{value || "请选择"}</option>}
+            {options.map(name => <option key={name} value={name}>{name}</option>)}
+          </select>
+        </label>
+      )}
     {options.length > 0 && <button aria-label={label + (manual ? "选择骨骼" : "输入路径")}
       onClick={() => setManual(!manual)}>{manual ? "列表" : "路径"}</button>}
   </div>;
@@ -97,8 +106,10 @@ function Coordinates({ label, value, change }: {
   </div>;
 }
 
-function LimbFields({ constraint: c, options, table, joints, change }: {
-  constraint: Limb; options: string[]; table: Table; joints: Joints; change: Change;
+function LimbFields({ constraint: c, options, table, joints, boneNodes, onHoverBone, onSelectGizmo, change }: {
+  constraint: Limb; options: string[]; table: Table; joints: Joints;
+  boneNodes?: BoneNode[]; onHoverBone?: (bone: string | null) => void;
+  onSelectGizmo?: (target: GizmoTarget) => void; change: Change;
 }) {
   const tip = table.resolve(c.tip);
   const chain = chainAt(joints, table.names, tip);
@@ -107,7 +118,7 @@ function LimbFields({ constraint: c, options, table, joints, change }: {
   const mids = table.pathBetween(table.resolve(c.root), tip).slice(1, -1).map(i => table.names[i]).filter(Boolean);
   const tips = table.names.filter((name, i) => name && table.lineage[i].length >= 3);
   return <>
-    <BoneChoice label="末端" options={tips.length ? tips : options} value={c.tip} change={tip => {
+    <BoneChoice label="末端" options={tips.length ? tips : options} boneNodes={boneNodes} onHoverBone={onHoverBone} value={c.tip} change={tip => {
       const next = table.resolve(tip);
       // Switching limbs as one edit keeps the new tip from invalidating its own preview.
       const replacement = chainAt(joints, table.names, next);
@@ -117,11 +128,21 @@ function LimbFields({ constraint: c, options, table, joints, change }: {
       <button disabled={!chain} onClick={() => chain && change(chain)}
         title="以末端的两级父骨骼建立链，并从本帧取目标和极点">从末端匹配父链</button>
       <button disabled={!joints[tip]} onClick={() => change({ target: joints[tip].position })}>目标贴到末端</button>
+      {onSelectGizmo && <>
+        <button type="button" onClick={() => onSelectGizmo({ kind: "ik-target", name: c.name })}>3D 目标</button>
+        <button type="button" onClick={() => onSelectGizmo({ kind: "ik-pole", name: c.name })}>3D 极点</button>
+      </>}
     </div>
-    <BoneChoice label="根骨" options={roots?.length ? roots : options} value={c.root} change={root => change({ root })} />
-    <BoneChoice label="中段" options={mids.length ? mids : options} value={c.mid} change={mid => change({ mid })} />
+    <BoneChoice label="根骨" options={roots?.length ? roots : options} boneNodes={boneNodes} onHoverBone={onHoverBone} value={c.root} change={root => change({ root })} />
+    <BoneChoice label="中段" options={mids.length ? mids : options} boneNodes={boneNodes} onHoverBone={onHoverBone} value={c.mid} change={mid => change({ mid })} />
     <Coordinates label="目标位置" value={c.target} change={(target, group) => change({ target }, group)} />
     <Coordinates label="极点位置" value={c.pole} change={(pole, group) => change({ pole }, group)} />
+    <div className="ag-row">
+      <NumberField label="Soft-IK 缓冲" value={c.soft ?? 0} min={0} max={1} step={0.02}
+        change={(soft, group) => change({ soft }, group)} />
+      <NumberField label="最大拉伸" value={c.max_stretch ?? 1} min={1} max={2} step={0.02}
+        change={(max_stretch, group) => change({ max_stretch }, group)} />
+    </div>
     <label className="ag-check">
       <input type="checkbox" checked={!!c.normal}
         onChange={e => change({ normal: e.target.checked ? [0, 1, 0] : null })} />
@@ -132,7 +153,10 @@ function LimbFields({ constraint: c, options, table, joints, change }: {
   </>;
 }
 
-export function IKEditor({ source, edit, bones = [], frame }: EditorProps & { bones?: string[]; frame?: Snapshot }) {
+export function IKEditor({ source, edit, bones = [], frame, boneNodes, onHoverBone, onSelectGizmo }: EditorProps & {
+  bones?: string[]; frame?: Snapshot; boneNodes?: BoneNode[];
+  onHoverBone?: (bone: string | null) => void; onSelectGizmo?: (target: GizmoTarget) => void;
+}) {
   const constraints = source.ik ?? [];
   const [selection, select] = useState(0);
   const index = Math.min(selection, constraints.length - 1);
@@ -188,9 +212,15 @@ export function IKEditor({ source, edit, bones = [], frame }: EditorProps & { bo
           change={(weight, group) => change({ weight }, group)} />
       </div>
       {current.kind === "limb" ?
-        <LimbFields constraint={current} options={options} joints={joints} table={table} change={change} /> :
+        <LimbFields constraint={current} options={options} joints={joints} table={table}
+          boneNodes={boneNodes} onHoverBone={onHoverBone} onSelectGizmo={onSelectGizmo} change={change} /> :
         <>
-          <BoneChoice label="瞄准骨骼" options={options} value={current.bone} change={bone => change({ bone })} />
+          <BoneChoice label="瞄准骨骼" options={options} boneNodes={boneNodes} onHoverBone={onHoverBone} value={current.bone} change={bone => change({ bone })} />
+          {onSelectGizmo && (
+            <button type="button" onClick={() => onSelectGizmo({ kind: "ik-aim", name: current.name })}>
+              在 3D 视口选中瞄准方向
+            </button>
+          )}
           <Coordinates label="骨骼局部轴" value={current.axis} change={(axis, group) => change({ axis }, group)} />
           <Coordinates label="模型空间方向" value={current.direction}
             change={(direction, group) => change({ direction }, group)} />

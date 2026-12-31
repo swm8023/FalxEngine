@@ -26,7 +26,7 @@ function MotionQuality({ frame, source }: { frame: Snapshot; source?: GraphSourc
   ];
   return <details className="ag-pose-trace" aria-label="运动质量" open>
     <summary>运动质量{reused && " · 复用第 " + frame.last_solved_tick + " 步姿态"}</summary>
-    {history && <p>平地 Y = 0 · 60 Hz 重建 · 最长 10 秒</p>}
+    {history && <p>预览地形 · 60 Hz 重建 · 最长 60 秒</p>}
     <dl className="ag-summary" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))", margin: "4px 0" }}>
       {metrics.map(([label, value, hint]) => <div key={label} title={hint} style={{ display: "block" }}>
         <dt><span>{label}</span></dt>

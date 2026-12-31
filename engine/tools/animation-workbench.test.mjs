@@ -371,6 +371,7 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
         });
         import {EditorEngineBridge} from "./src/core/wasmBridge";
         import "./src/styles/tokens.css";
+        import "./src/styles/components.css";
         import "./src/styles/workbench.css";
         import "./src/styles/properties.css";
         const loaded = new Set();
@@ -466,7 +467,7 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
       await click("状态");
       await label("姿态类型").selectOption("blend2d");
       await page.locator(".ag-domain").click();
-      await click("撤销");
+      await page.locator(".ag-bar").getByRole("button", { name: "撤销", exact: true }).click();
       await label("姿态类型").selectOption("blend1d");
       await page.locator(".ag-domain").click();
       await click("添加状态");
@@ -507,7 +508,7 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
       await click("IK");
       await click("添加两骨 IK");
       await page.locator('.ag-ik-plot [data-handle="target"]').waitFor();
-      await page.locator('.ag-ik-plot').click({ position: { x: 172, y: 101 } });
+      await page.locator('.ag-ik-plot').click({ position: { x: 220, y: 101 } });
       await click("分层");
       await click("添加骨骼遮罩");
       await click("添加动作槽");
@@ -572,7 +573,7 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
       await label("终点秒").fill("1.9");
       await page.keyboard.press("Control+s");
       await page.waitForFunction(() => document.querySelector("#saved-state")?.textContent === "已保存");
-      await text("工程已保存").waitFor();
+      await page.locator("#status", { hasText: "工程已保存" }).waitFor();
       assert.deepEqual(writes[1].base_hashes, {[path]:"graph-hash"});
       await click("运行场景");
       await page.locator("#animation-inspect").click();
@@ -580,6 +581,11 @@ test("animation tab authors, persists and reopens a graph and inspects Play with
       await text("缺少绑定").waitFor();
       await click("暂停回看");
       await label("诊断历史").waitFor();
+      // Track 4: switching back to the animation tab during Play preserves PIE in read-only Live Debug mode.
+      await page.locator('[data-tab^="animation:"]').first().click();
+      await page.getByLabel("LIVE PIE 实时调试").waitFor();
+      await click("工具");
+      await page.getByRole("tab", { name: "测试地形" }).waitFor();
       assert.deepEqual(errors, []);
     } catch (error) {
       throw Error([error, ...errors, (await page.locator("body").innerText()).slice(0,1600)].join("\n"));

@@ -189,7 +189,12 @@ export class ThumbnailPipeline {
     const usesBackendPng =
       bridge.mode !== "mock" &&
       !asset.builtin &&
-      (asset.kind === "Texture" || asset.kind === "Ibl" || asset.kind === "Material" || asset.kind === "Mesh");
+      (asset.kind === "Texture" ||
+        asset.kind === "Ibl" ||
+        asset.kind === "Material" ||
+        asset.kind === "Mesh" ||
+        asset.kind === "AnimationClip" ||
+        asset.kind === "AnimationGraph");
 
     if (!usesBackendPng) {
       const res: ThumbnailResult = { url: vectorSvgDataUrl(asset.kind), source: "vector" };

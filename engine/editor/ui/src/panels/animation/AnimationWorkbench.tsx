@@ -7,8 +7,9 @@ import { useWorkbenchStore } from "@/core/workbenchStore";
 import { editGraph, graphHistory, saveGraph, useGraphDocuments, type Edit } from "@/core/animationDocuments";
 import {
   clamp, duration, handoffTime, prepareRig, previewCycle, previewInputs, soloClip, wrapPreview,
-  type Inputs, type PreviewCycle, type PreviewSample, type Snapshot,
+  type Inputs, type Instance, type PreviewCycle, type PreviewSample, type PreviewTerrainPreset, type SkinMode, type Snapshot,
 } from "@/core/animationGraph";
+import { quatFromAxisAngle, quatMul, type GizmoAxis, type GizmoMode, type Vec3 as GizmoVec3 } from "@/core/gizmoMath";
 import { ClipEditor } from "./ClipEditor";
 import { Parameters, StateEditor } from "./StateEditor";
 import { GraphCanvas } from "./GraphCanvas";
@@ -18,12 +19,24 @@ import { playbackTime } from "@/core/animationMontage";
 import { Actions, Layers, Sockets } from "./LayerEditor";
 import { Timeline } from "./Timeline";
 import { Diagnostics } from "./Diagnostics";
+import { PoseHistory } from "./PoseHistory";
 import { NumberField, TypedValue } from "./Fields";
+import {
+  AnimationToolsPanel,
+  type CompressionStats,
+  type CompressionTier,
+  type MorphTargetPreviewItem,
+  type RetargetRequest,
+  type RetargetResult,
+} from "./AnimationToolsPanel";
+import type { BoneNode } from "./BoneTreePicker";
+import type { GizmoTarget } from "./ViewportGizmoOverlay";
 import "@/styles/animation.css";
+import "@/styles/animation-3d.css";
 
 type Binding = Awaited<ReturnType<typeof prepareRig>>;
 type Props = { uid: string; bridge: EngineBridge };
-const tabs = ["片段", "姿态图", "节点", "状态", "参数", "分层", "动作", "挂点", "IK"] as const;
+const tabs = ["片段", "姿态图", "节点", "状态", "参数", "分层", "动作", "挂点", "IK", "工具"] as const;
 type Tab = (typeof tabs)[number];
 const errorText = (err: unknown) => err instanceof Error ? err.message : String(err);
 const step = 1 / 60;
@@ -76,6 +89,9 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
   const assets = useEditorStore(s => s.snapshot.assets);
   const wide = useEditorStore(s => s.animationWide);
   const readOnly = useEditorStore(s => s.isReadOnly);
+  const playStatus = useEditorStore(s => s.playStatus);
+  const livePie = playStatus !== "editing";
+  const effectiveReadOnly = readOnly || livePie;
   const [tab, setTab] = useState<Tab>("片段");
   const [selectedClip, setClip] = useState(0);
   const [selectedAction, setAction] = useState(0);
@@ -92,6 +108,23 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
   const [overrides, setOverrides] = useState<Inputs>({});
   const [reload, refresh] = useState(0);
   const [frame, setFrame] = useState<Snapshot>();
+  const [terrain, setTerrain] = useState<PreviewTerrainPreset>({ kind: "flat" });
+  const [skinMode, setSkinMode] = useState<SkinMode>("linear");
+  const [morphOverrides, setMorphOverrides] = useState<Record<string, number>>({});
+  const [activeMaskName, setActiveMaskName] = useState<string | undefined>();
+  const [selectedGizmo, setSelectedGizmo] = useState<GizmoTarget | null>(null);
+  const [hoveredBone, setHoveredBone] = useState<string | null>(null);
+  const [gizmoMode, setGizmoMode] = useState<GizmoMode>("translate");
+  const [showBones, setShowBones] = useState(true);
+  const [showMaskHeatmap, setShowMaskHeatmap] = useState(false);
+  const [compressionStats, setCompressionStats] = useState<CompressionStats | null>(null);
+  const [compressionTier, setCompressionTier] = useState<CompressionTier>("standard");
+  const [retargetResult, setRetargetResult] = useState<RetargetResult | null>(null);
+  const [liveInstances, setLiveInstances] = useState<Instance[]>([]);
+  const [liveEntity, setLiveEntity] = useState("");
+  const [liveFrozen, setLiveFrozen] = useState(false);
+  const [liveHistory, setLiveHistory] = useState<Snapshot[]>([]);
+  const [liveHistoryIdx, setLiveHistoryIdx] = useState(0);
   const cycle = useRef<PreviewCycle | undefined>(undefined);
   const handoff = useRef<PreviewSample | undefined>(undefined);
   const clock = useRef(0);
@@ -110,15 +143,84 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
   const entry = overlay && (overlay.sections.some(s => s.name === section) ||
     overlay.segments?.some(s => s.name === section)) ? section : undefined;
   const dependencies = [...new Set(source.clips.map(c => c.asset))].sort().join(",");
-  const { binding, error } = useBinding({ bridge, uid }, source.skeleton, dependencies, reload);
-  const bones = useMemo(() => binding?.rig.joints.map(j => j.name) ?? [], [binding]);
+  const { binding, error } = useBinding({ bridge, uid }, livePie ? "" : source.skeleton, dependencies, reload);
+
+  // Live PIE polling (non-destructive read-only inspection of running WORLD_PLAY actors).
+  useEffect(() => {
+    if (!livePie || !bridge.animationGraph) {
+      setLiveInstances([]);
+      setLiveHistory([]);
+      setLiveFrozen(false);
+      return;
+    }
+    if (liveFrozen) return;
+    const poll = () => {
+      try {
+        const items = bridge.animationGraph!({ op: "inspect", entity: liveEntity || undefined });
+        setLiveInstances(items);
+        const preferred =
+          items.find(it => it.entity === liveEntity) ??
+          items.find(it => it.graph === uid) ??
+          items[0];
+        if (preferred && preferred.entity !== liveEntity) {
+          setLiveEntity(preferred.entity);
+          setLiveHistory([]);
+        }
+        const latest = preferred?.snapshot;
+        if (latest) {
+          setLiveHistory(old => {
+            const last = old.at(-1);
+            const reset = last?.version !== latest.version || last?.uid !== latest.uid ||
+              (last?.tick != null && latest.tick != null && last.tick > latest.tick);
+            const next = reset ? [] : [...old];
+            for (const s of [...(preferred?.history ?? []), latest]) {
+              if (s.tick == null || s.tick !== next.at(-1)?.tick) next.push(s);
+            }
+            return next.slice(-180);
+          });
+        }
+      } catch { /* keep last live frame */ }
+    };
+    poll();
+    const timer = window.setInterval(poll, 125);
+    return () => window.clearInterval(timer);
+  }, [livePie, liveFrozen, bridge, liveEntity, uid]);
+
+  const liveCurrent = liveInstances.find(it => it.entity === liveEntity) ??
+    liveInstances.find(it => it.graph === uid) ??
+    liveInstances[0];
+  const liveFrame = liveFrozen ? liveHistory[liveHistoryIdx] : liveCurrent?.snapshot ?? undefined;
+  const displayFrame = livePie ? liveFrame : frame;
+
+  const bones = useMemo(() => binding?.rig.joints.map(j => j.name) ?? displayFrame?.joints?.map(j => j.name) ?? [], [binding, displayFrame?.joints]);
+  const boneNodes = useMemo<BoneNode[]>(() => {
+    if (binding?.rig.joints.length) {
+      return binding.rig.joints.map(j => ({ id: j.id, name: j.name, parent: j.parent }));
+    }
+    return (displayFrame?.joints ?? []).map((j, id) => ({ id, name: j.name, parent: j.parent }));
+  }, [binding, displayFrame?.joints]);
+  const morphTargets = useMemo<MorphTargetPreviewItem[]>(() => {
+    const curveDriven = new Set(
+      (source.curve_bindings ?? [])
+        .filter(b => b.target.kind === "morph")
+        .map(b => (b.target as { kind: "morph"; name: string }).name)
+    );
+    return (displayFrame?.overlay?.morph_targets ?? []).map(m => ({
+      name: m.name,
+      default_weight: m.default_weight,
+      active_weight: m.active_weight,
+      override_weight: Object.hasOwn(morphOverrides, m.name) ? morphOverrides[m.name] : null,
+      curve_driven: curveDriven.has(m.name),
+    }));
+  }, [displayFrame?.overlay?.morph_targets, morphOverrides, source.curve_bindings]);
+  const morphNames = useMemo(() => morphTargets.map(m => m.name), [morphTargets]);
   const actionTime = overlay && playbackTime(source, overlay, entry);
   const total = solo ? duration(clip) : span ?? (actionTime || Math.max(1, ...source.clips.map(c =>
     duration(c) / (Math.abs(c.speed) || 1)
   )));
   const liveTime = clamp(time, 0, total);
   const active = tab === "动作" && action && action === overlay
-    ? frame?.actions.active.find(a => a.name === action.name) : undefined;
+    ? displayFrame?.actions.active.find(a => a.name === action.name) : undefined;
   const part = tab === "动作" && action?.segments?.[(active?.segment_index ?? segment) - 1]
     ? (active?.segment_index ?? segment) : 0;
   const trackName = part ? action.segments![part - 1].clip : tab === "动作" && action ? action.clip : clip?.name;
@@ -126,12 +228,12 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
   const trackClip = source.clips[trackIndex];
   const actionTrack = action && (part || action.clip === trackName) ? actionIndex
     : source.actions.findIndex(a => a.clip === trackName);
-  const sample = frame?.samples.slice().reverse().find(s => s.clip === trackIndex && s.slot != null)
-    ?? frame?.samples.find(s => s.clip === trackIndex);
+  const sample = displayFrame?.samples.slice().reverse().find(s => s.clip === trackIndex && s.slot != null)
+    ?? displayFrame?.samples.find(s => s.clip === trackIndex);
   const cursor = solo ? liveTime : sample && trackClip ? sample.time - trackClip.start : liveTime;
   const edit = useCallback<Edit>((fn, group) => {
-    if (!readOnly) editGraph(uid, fn, group);
-  }, [uid, readOnly]);
+    if (!effectiveReadOnly) editGraph(uid, fn, group);
+  }, [uid, effectiveReadOnly]);
   const selectClip = useCallback((i: number) => {
     setClip(i);
     setSegment(0);
@@ -182,15 +284,24 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
   useLayoutEffect(() => {
     const previous = handoff.current;
     handoff.current = undefined;
-    if (!binding || !clip || !bridge.animationGraph) {
-      setFrame(undefined);
-      setPreviewError("");
+    if (livePie || !binding || !clip || !bridge.animationGraph) {
+      if (!livePie) {
+        setFrame(undefined);
+        setPreviewError("");
+      }
       return;
     }
     try {
+      const vp = document.getElementById("viewport");
+      const aspect = vp && vp.clientHeight > 0 ? vp.clientWidth / vp.clientHeight : 16 / 9;
       const snapshot = bridge.animationGraph({
         op: "preview", source: preview, time: liveTime,
         parameters: solo ? {} : inputs, action: actionName, section: entry,
+        terrain: terrain.kind === "flat" ? undefined : terrain,
+        morph_overrides: Object.keys(morphOverrides).length ? morphOverrides : undefined,
+        skin_mode: skinMode,
+        mask_name: showMaskHeatmap ? activeMaskName : undefined,
+        aspect,
       });
       retries.current = 0;
       if (previous) {
@@ -215,7 +326,78 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
       setFrame(undefined);
       play(false);
     }
-  }, [bridge, binding, preview, clip, liveTime, solo, inputs, actionName, entry, total]);
+  }, [bridge, binding, preview, clip, liveTime, solo, inputs, actionName, entry, total, livePie, terrain, morphOverrides, skinMode, showMaskHeatmap, activeMaskName]);
+
+  const handleGizmoTranslate = useCallback((target: GizmoTarget, delta: GizmoVec3, gestureId: object) => {
+    if (effectiveReadOnly) return;
+    edit(g => {
+      if (target.kind === "socket") {
+        const sock = g.sockets.find(s => s.name === target.name);
+        if (sock) {
+          sock.translation = [sock.translation[0] + delta[0], sock.translation[1] + delta[1], sock.translation[2] + delta[2]];
+        }
+      } else if (target.kind === "ik-target" || target.kind === "ik-pole" || target.kind === "ik-aim") {
+        const c = (g.ik ?? []).find(item => item.name === target.name);
+        if (!c) return;
+        if (c.kind === "limb" && target.kind === "ik-target") {
+          c.target = [c.target[0] + delta[0], c.target[1] + delta[1], c.target[2] + delta[2]];
+        } else if (c.kind === "limb" && target.kind === "ik-pole") {
+          c.pole = [c.pole[0] + delta[0], c.pole[1] + delta[1], c.pole[2] + delta[2]];
+        } else if (c.kind === "aim" && target.kind === "ik-aim") {
+          c.direction = [c.direction[0] + delta[0], c.direction[1] + delta[1], c.direction[2] + delta[2]];
+        }
+      } else if (target.kind === "collider") {
+        const node = g.pose_graph?.nodes.find(n => n.id === target.nodeId);
+        if (node?.kind === "spring_bone") {
+          const col = node.colliders[target.index];
+          if (col) {
+            col.offset = [col.offset[0] + delta[0], col.offset[1] + delta[1], col.offset[2] + delta[2]];
+            if (col.end_offset) {
+              col.end_offset = [col.end_offset[0] + delta[0], col.end_offset[1] + delta[1], col.end_offset[2] + delta[2]];
+            }
+          }
+        }
+      }
+    }, gestureId);
+  }, [edit, effectiveReadOnly]);
+
+  const handleGizmoRotate = useCallback((target: GizmoTarget, axis: GizmoAxis, angleRad: number, gestureId: object) => {
+    if (effectiveReadOnly || target.kind !== "socket") return;
+    const axisVec: GizmoVec3 = axis === "x" ? [1, 0, 0] : axis === "y" ? [0, 1, 0] : [0, 0, 1];
+    const dq = quatFromAxisAngle(axisVec, angleRad);
+    edit(g => {
+      const sock = g.sockets.find(s => s.name === target.name);
+      if (sock) sock.rotation = quatMul(sock.rotation, dq);
+    }, gestureId);
+  }, [edit, effectiveReadOnly]);
+
+  useEffect(() => {
+    useEditorStore.getState().setAnimationViewport({
+      uid,
+      overlay: displayFrame?.overlay ?? null,
+      selectedTarget: selectedGizmo,
+      hoveredBone,
+      gizmoMode,
+      showBones,
+      showMaskHeatmap,
+      readOnly: effectiveReadOnly,
+      livePie,
+      onSelectTarget: setSelectedGizmo,
+      onHoverBone: setHoveredBone,
+      onModeChange: setGizmoMode,
+      onShowBonesChange: setShowBones,
+      onShowMaskHeatmapChange: setShowMaskHeatmap,
+      onTranslateDelta: handleGizmoTranslate,
+      onRotateDelta: handleGizmoRotate,
+    });
+    return () => {
+      const cur = useEditorStore.getState().animationViewport;
+      if (cur?.uid === uid) useEditorStore.getState().setAnimationViewport(null);
+    };
+  }, [
+    uid, displayFrame?.overlay, selectedGizmo, hoveredBone, gizmoMode, showBones,
+    showMaskHeatmap, effectiveReadOnly, livePie, handleGizmoTranslate, handleGizmoRotate,
+  ]);
 
   useEffect(() => {
     if (!playing || !binding || !total) return;
@@ -297,9 +479,39 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
         <Icon name="layout" size="sm" />
         <span>{wide ? "展开工作台面板" : "收起工作台面板"}</span>
       </button>
-      <button disabled={dirty || !!doc.saving} title={dirty ? "请先保存动画图" : "运行当前场景，在动画实例面板查看已挂载的角色"}
-        onClick={() => void useEditorStore.getState().startPlay()}>运行场景</button>
+      <button disabled={livePie ? false : (dirty || !!doc.saving)} title={livePie ? "停止当前 Play 回到编辑态" : dirty ? "请先保存动画图" : "运行当前场景，保持动画工作台实时调试高亮"}
+        onClick={() => {
+          if (livePie) useEditorStore.getState().stopPlay();
+          else void useEditorStore.getState().startPlay();
+        }}>{livePie ? "停止 Play" : "运行场景"}</button>
     </header>
+    {livePie && (
+      <div className="ag-live-banner" role="status" aria-label="LIVE PIE 实时调试">
+        <span className="ag-live-pill">LIVE PIE</span>
+        <strong>实时调试只读模式</strong>
+        <select aria-label="选择调试角色" value={liveCurrent?.entity ?? ""} onChange={e => {
+          setLiveEntity(e.target.value);
+          setLiveFrozen(false);
+          setLiveHistory([]);
+        }}>
+          {liveInstances.length === 0 && <option value="">等待场景中的角色实例…</option>}
+          {liveInstances.map(inst => (
+            <option key={inst.entity} value={inst.entity}>
+              {inst.name || "角色"} ({inst.entity}){inst.graph === uid ? " · 当前图" : ""}
+            </option>
+          ))}
+        </select>
+        <button type="button" disabled={!liveHistory.length} onClick={() => {
+          setLiveHistoryIdx(Math.max(0, liveHistory.length - 1));
+          setLiveFrozen(f => !f);
+        }}>{liveFrozen ? "恢复实时" : "暂停回看 (180帧)"}</button>
+        {liveFrozen && liveHistory.length > 0 && <>
+          <input type="range" aria-label="PIE 历史回看帧" min={0} max={Math.max(0, liveHistory.length - 1)}
+            value={liveHistoryIdx} onChange={e => setLiveHistoryIdx(+e.target.value)} />
+          <output>{liveHistoryIdx + 1} / {liveHistory.length}</output>
+        </>}
+      </div>
+    )}
     {problemText && <div className="ag-error" role="alert" title={problemText}>{problemText}</div>}
     <aside className="ag-editor">
       <nav aria-label="动画制作">
@@ -307,26 +519,90 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
       </nav>
       {!poseView && <div className="ag-scroll" key={tab}>
         <datalist id="ag-bones">{bones.map((b, i) => <option key={i} value={b} />)}</datalist>
-        {tab === "片段" && <ClipEditor source={source} edit={edit} index={clipIndex} select={selectClip} assets={assets} model={binding?.model} />}
-        {tab === "节点" && <GraphCanvas {...common} inputs={inputs} override={override} active={frame?.graph.state} frame={frame} />}
-        {tab === "状态" && <StateEditor {...common} inputs={inputs} override={override} active={frame?.graph.state} frame={frame} />}
-        {tab === "IK" && <IKEditor {...common} frame={frame} />}
+        {tab === "片段" && <ClipEditor source={source} edit={edit} index={clipIndex} select={selectClip} assets={assets} model={binding?.model} boneNodes={boneNodes} onHoverBone={setHoveredBone} />}
+        {tab === "节点" && <GraphCanvas {...common} inputs={inputs} override={override} active={displayFrame?.graph.state} frame={displayFrame} />}
+        {tab === "状态" && <StateEditor {...common} inputs={inputs} override={override} active={displayFrame?.graph.state} frame={displayFrame} />}
+        {tab === "IK" && <IKEditor {...common} frame={displayFrame} boneNodes={boneNodes} onHoverBone={setHoveredBone} onSelectGizmo={setSelectedGizmo} />}
         {tab === "参数" && <Parameters {...common} />}
-        {tab === "分层" && <Layers {...common} />}
+        {tab === "分层" && <Layers {...common} boneNodes={boneNodes} onHoverBone={setHoveredBone} activeMaskName={activeMaskName}
+          onToggleMaskHeatmap={maskName => {
+            if (activeMaskName === maskName && showMaskHeatmap) {
+              setShowMaskHeatmap(false);
+            } else {
+              setActiveMaskName(maskName);
+              setShowMaskHeatmap(true);
+            }
+          }} />}
         {tab === "动作" && <Actions {...common} index={actionIndex} currentClip={clip?.name || ""}
-          select={selectAction} preview={startAction} segment={part} readOnly={readOnly}
+          select={selectAction} preview={startAction} segment={part} readOnly={effectiveReadOnly}
           playhead={action && overlay === action ? liveTime + playbackTime(source, action) - (actionTime || 0) : undefined}
           validate={source => {
             if (!bridge.animationGraph) throw Error("当前后端不支持动画图");
             bridge.animationGraph({ op: "validate", source });
           }} />}
-        {tab === "挂点" && <Sockets {...common} />}
+        {tab === "挂点" && <Sockets {...common} boneNodes={boneNodes} onHoverBone={setHoveredBone} onSelectGizmo={setSelectedGizmo} />}
+        {tab === "工具" && (
+          <AnimationToolsPanel
+            readOnly={effectiveReadOnly}
+            terrain={terrain}
+            onChangeTerrain={setTerrain}
+            morphTargets={morphTargets}
+            skinMode={skinMode}
+            onSetMorphWeight={(name, weight) => {
+              setMorphOverrides(prev => {
+                const next = { ...prev };
+                if (weight == null) delete next[name];
+                else next[name] = weight;
+                return next;
+              });
+            }}
+            onResetAllMorphs={() => setMorphOverrides({})}
+            onChangeSkinMode={setSkinMode}
+            clipAssets={assets
+              .filter(a => a.kind === "AnimationClip" && !a.builtin)
+              .map(a => ({ uid: a.uid, name: a.subName || a.packagePath.split("/").at(-1) || a.uid, path: a.packagePath }))}
+            selectedClipUid={clip?.asset}
+            compressionTier={compressionTier}
+            compressionStats={compressionStats}
+            onInspectCompression={async (clipUid, tier) => {
+              if (!bridge.inspectAnimationCompression) return;
+              const res = await bridge.inspectAnimationCompression(clipUid, tier);
+              setCompressionTier(res.tier);
+              setCompressionStats(res);
+              return res;
+            }}
+            onSetCompressionTier={async (clipUid, tier) => {
+              if (!bridge.setAnimationCompressionTier) return;
+              const res = await bridge.setAnimationCompressionTier(clipUid, tier);
+              setCompressionTier(res.tier);
+              setCompressionStats(res);
+              useEditorStore.getState().syncFromBridge();
+              return res;
+            }}
+            skeletonAssets={assets
+              .filter(a => a.kind === "Mesh" && !!a.subName && !a.builtin)
+              .map(a => ({ uid: a.uid, name: a.subName || a.packagePath.split("/").at(-1) || a.uid, path: a.packagePath }))}
+            defaultSourceSkeleton={source.skeleton}
+            defaultTargetSkeleton={source.skeleton}
+            defaultRetargetClipUid={clip?.asset}
+            retargetResult={retargetResult}
+            onRunRetarget={async (req: RetargetRequest) => {
+              if (!bridge.runAnimationRetarget) return;
+              const res = await bridge.runAnimationRetarget(req);
+              setRetargetResult(res);
+              useEditorStore.getState().syncFromBridge();
+              return res;
+            }}
+          />
+        )}
       </div>}
     </aside>
     {poseView && <div className="ag-pose-surface">
-      <PoseGraph source={source} frame={frame} readOnly={readOnly} edit={edit} open={open} bones={bones} />
+      <PoseGraph source={source} frame={displayFrame} readOnly={effectiveReadOnly} edit={edit} open={open}
+        bones={bones} boneNodes={boneNodes} onHoverBone={setHoveredBone} assets={assets}
+        onSelectCollider={(nodeId, index) => setSelectedGizmo({ kind: "collider", nodeId, index })} />
     </div>}
-    {!binding && <div className="ag-placeholder">
+    {!livePie && !binding && <div className="ag-placeholder">
       <strong>{error ? "预览不可用" : source.skeleton ? "正在载入骨架与动作…" : "选择角色骨架"}</strong>
       <p>{error || (source.skeleton ? "" : "从「片段」选择骨架网格和动作资产，建立入口状态。")}</p>
       {error && <button onClick={() => refresh(n => n + 1)}>重试</button>}
@@ -348,9 +624,10 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
             {source.actions.map((a, i) => <option key={i} value={i}>{a.name}</option>)}
           </select>
         </label>}
-        <p>{solo ? "当前仅回看片段，切回动画图可预览混合与转移。" : "预览与场景隔离，不派发玩法事件。"}</p>
+        <p>{livePie ? "当前处于 LIVE PIE 实时调试状态，显示运行中的角色状态与姿态历史。" : solo ? "当前仅回看片段，切回动画图可预览混合与转移。" : "预览与场景隔离，不派发玩法事件。"}</p>
       </section>
-      {frame && <Diagnostics frame={frame} source={preview} />}
+      {livePie && displayFrame && <PoseHistory frame={displayFrame} history={liveFrozen ? liveHistory.slice(0, liveHistoryIdx + 1) : liveHistory} />}
+      {displayFrame && <Diagnostics frame={displayFrame} source={preview} />}
     </aside>
     <div className="ag-transport ag-tools" data-playing={playing}>
       {!poseView && <select aria-label="预览模式" value={solo ? "clip" : "graph"}
@@ -382,6 +659,7 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
       </select>
     </div>
     {!poseView && <Timeline key={trackIndex + "/" + actionTrack + "/" + part} source={source} edit={edit}
-      clipIndex={trackIndex} actionIndex={actionTrack} segmentIndex={part} time={cursor} seek={scrub} />}
+      clipIndex={trackIndex} actionIndex={actionTrack} segmentIndex={part} time={cursor} seek={scrub}
+      morphNames={morphNames} readOnly={effectiveReadOnly} />}
   </>;
 }

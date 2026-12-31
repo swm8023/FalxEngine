@@ -1,6 +1,7 @@
 import { MotionViewport } from "./MotionPreview";
 import { AnimationWorkbench } from "./animation/AnimationWorkbench";
 import { PlayDiagnostics } from "./animation/Diagnostics";
+import { ViewportGizmoOverlay } from "./animation/ViewportGizmoOverlay";
 import { useGraphDocuments } from "@/core/animationDocuments";
 import { sendHost } from "@/core/nativeEngine";
 import React, { useEffect, useRef, useState } from "react";
@@ -69,6 +70,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     materialPreviewShape,
     playStatus,
     playFault,
+    animationViewport,
     activateTab,
     closeTab,
     setMaterialPreviewShape,
@@ -87,6 +89,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       materialPreviewShape: s.materialPreviewShape,
       playStatus: s.playStatus,
       playFault: s.playFault,
+      animationViewport: s.animationViewport,
       activateTab: s.activateTab,
       closeTab: s.closeTab,
       setMaterialPreviewShape: s.setMaterialPreviewShape,
@@ -255,7 +258,12 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       if (ev.data) send({ type: "text_input", text: ev.data });
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.target instanceof Element && ev.target.closest(".ag-play")) return;
+      if (
+        ev.target instanceof Element &&
+        ev.target.closest(".ag-play, .ag-editor, .ag-pose-surface, .ag-bar, .ag-transport, .ag-timeline, .ag-monitor, .ag-vgo-toolbar")
+      ) {
+        return;
+      }
       if (composing || ev.isComposing || ev.key === "Process") return;
       // Do not steal keystrokes or exit Play Mode while an editor Modal/CommandPalette/Menu is open (except Shift+Esc).
       if (isAnyOverlayOpen(document) && !(ev.code === "Escape" && ev.shiftKey)) return;
@@ -293,7 +301,12 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       }
     };
     const onKeyUp = (ev: KeyboardEvent) => {
-      if (ev.target instanceof Element && ev.target.closest(".ag-play")) return;
+      if (
+        ev.target instanceof Element &&
+        ev.target.closest(".ag-play, .ag-editor, .ag-pose-surface, .ag-bar, .ag-transport, .ag-timeline, .ag-monitor, .ag-vgo-toolbar")
+      ) {
+        return;
+      }
       if (composing || ev.isComposing || ev.key === "Process") return;
       const key = mapPlayKeyCode(ev.code);
       if (key) send({ type: "key_up", key });
@@ -476,6 +489,25 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
             data-flying={!!navigating} data-scene={sceneNavigation} data-play-status={playStatus}
             data-render-scale={renderScale} aria-label={animation ? "角色动画预览" : activeTab.kind === "ui" ? "UI 只读预览" : "场景视口"} style={activeTab.kind === "ui" ? { pointerEvents: "none" } : undefined} />
           {sceneNavigation && !isPlaying && bridge && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
+          {animation && animationViewport && animationViewport.overlay && (
+            <ViewportGizmoOverlay
+              data={animationViewport.overlay}
+              selectedTarget={animationViewport.selectedTarget}
+              hoveredBone={animationViewport.hoveredBone}
+              onSelectTarget={animationViewport.onSelectTarget}
+              onHoverBone={animationViewport.onHoverBone}
+              mode={animationViewport.gizmoMode}
+              onModeChange={animationViewport.onModeChange}
+              showBones={animationViewport.showBones}
+              onShowBonesChange={animationViewport.onShowBonesChange}
+              showMaskHeatmap={animationViewport.showMaskHeatmap}
+              onShowMaskHeatmapChange={animationViewport.onShowMaskHeatmapChange}
+              readOnly={animationViewport.readOnly}
+              livePie={animationViewport.livePie}
+              onTranslateDelta={animationViewport.onTranslateDelta}
+              onRotateDelta={animationViewport.onRotateDelta}
+            />
+          )}
           <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError}>
             {bootError ? `初始化失败: ${bootError}` : bridge?.mode === "native" ? "正在加载原生视口…" : startup}
             {bootError && <>

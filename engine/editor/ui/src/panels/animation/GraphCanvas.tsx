@@ -73,12 +73,58 @@ function Viewport({ editor, children }: { editor: NodeEditor; children: React.Re
   const [view, setView] = useState<Camera>();
   const [moving, setMoving] = useState<Node>();
   const [wire, setWire] = useState<{ from: Node; end: Point }>();
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [focusGroup, setFocusGroup] = useState<string | null>(null);
   const layout = React.useMemo(() => positions(editor), [source.states, source.groups, source.layout]);
-  const nodes = moving ? layout.map(n => n.name === moving.name ? moving : n) : layout;
+  const allNodes = moving ? layout.map(n => n.name === moving.name ? moving : n) : layout;
+  const groups = source.groups ?? [];
+  const hiddenMembers = new Set<string>();
+  const collapseOwner = new Map<string, string>();
+  const collectDescendants = (groupName: string, owner: string) => {
+    const grp = groups.find(g => g.name === groupName);
+    if (!grp) return;
+    for (const m of grp.members) {
+      if (!hiddenMembers.has(m)) {
+        hiddenMembers.add(m);
+        collapseOwner.set(m, owner);
+        collectDescendants(m, owner);
+      }
+    }
+  };
+  for (const name of collapsed) collectDescendants(name, name);
+  const focusedSet = React.useMemo(() => {
+    if (!focusGroup) return null;
+    const grp = groups.find(g => g.name === focusGroup);
+    if (!grp) return null;
+    const set = new Set<string>([grp.name]);
+    const walk = (name: string) => {
+      const g = groups.find(item => item.name === name);
+      if (!g) return;
+      for (const m of g.members) {
+        if (!set.has(m)) {
+          set.add(m);
+          walk(m);
+        }
+      }
+    };
+    walk(grp.name);
+    return set;
+  }, [focusGroup, groups]);
+  const nodes = allNodes.filter(n => !hiddenMembers.has(n.name) && (!focusedSet || focusedSet.has(n.name)));
   const lookup = new Map(nodes.map(n => [n.name, n]));
-  const camera = view ?? fit(layout, size.w, size.h);
+  const resolveVisual = (name: string) => lookup.get(name) ?? lookup.get(collapseOwner.get(name) ?? "");
+  const toggleCollapse = (groupName: string) => {
+    setCollapsed(prev => {
+      const next = new Set(prev);
+      if (next.has(groupName)) next.delete(groupName);
+      else next.add(groupName);
+      return next;
+    });
+  };
+  const camera = view ?? fit(nodes.length ? nodes : layout, size.w, size.h);
   const { x, y, scale } = camera;
   const selected = editor.edge == null ? undefined : source.transitions[editor.edge];
+  const activeTransition = editor.props.frame?.graph.transition ?? null;
   const parallel = new Map<string, number>();
   const hit = (p: Point) => nodes.find(n => n.name !== "*" && p.x >= n.x - 9 && p.x <= n.x + width + 9
     && p.y >= n.y && p.y <= n.y + height);
@@ -186,6 +232,11 @@ function Viewport({ editor, children }: { editor: NodeEditor; children: React.Re
       <output>{Math.round(scale * 100)}%</output>
       <button aria-label="放大节点" onClick={() => changeZoom(1.25)}>＋</button>
       <button onClick={() => setView(undefined)} title="显示全部节点">适应</button>
+      {focusGroup && (
+        <button type="button" onClick={() => { setFocusGroup(null); setView(undefined); }}>
+          ← 返回全部 ({focusGroup})
+        </button>
+      )}
       <div className="ag-fill" />
       {children}
     </div>
@@ -199,9 +250,32 @@ function Viewport({ editor, children }: { editor: NodeEditor; children: React.Re
         </marker>
       </defs>
       <g transform={"translate(" + x + " " + y + ") scale(" + scale + ")"}>
+        {groups.map(g => {
+          if (collapsed.has(g.name)) return null;
+          const memberNodes = [lookup.get(g.name), ...g.members.map(m => lookup.get(m))].filter((n): n is Node => !!n);
+          if (memberNodes.length < 2) return null;
+          const padX = 18, padTop = 28, padBottom = 16;
+          const minX = Math.min(...memberNodes.map(n => n.x)) - padX;
+          const minY = Math.min(...memberNodes.map(n => n.y)) - padTop;
+          const maxX = Math.max(...memberNodes.map(n => n.x + width)) + padX;
+          const maxY = Math.max(...memberNodes.map(n => n.y + height)) + padBottom;
+          const isLiveGroup = editor.live.has(g.name) || g.members.some(m => editor.live.has(m));
+          return (
+            <g key={"box:" + g.name} className="agn-group-box" data-live={isLiveGroup}
+              onDoubleClick={(ev) => { ev.stopPropagation(); setFocusGroup(focusGroup === g.name ? null : g.name); setView(undefined); }}>
+              <rect x={minX} y={minY} width={maxX - minX} height={maxY - minY} rx="10"
+                fill="color-mix(in srgb, var(--surface-elevated) 40%, transparent)"
+                stroke={isLiveGroup ? "var(--accent)" : "var(--border-strong)"}
+                strokeDasharray="6 4" strokeWidth={1.5} />
+              <text x={minX + 10} y={minY + 17} fill="var(--text-secondary)" fontSize="11" fontWeight="600">
+                分组 · {g.name} ({g.members.length}) · 双击下钻
+              </text>
+            </g>
+          );
+        })}
         {source.groups?.map(g => {
           const parent = lookup.get(g.name);
-          return parent && g.members.map(member => {
+          return parent && !collapsed.has(g.name) && g.members.map(member => {
             const child = lookup.get(member);
             return child && <line key={g.name + "/" + member} className="agn-membership" data-entry={g.initial === member}
               x1={parent.x + width / 2} y1={parent.y + height / 2}
@@ -209,18 +283,21 @@ function Viewport({ editor, children }: { editor: NodeEditor; children: React.Re
           });
         })}
         {source.transitions.map((t, i) => {
-          const start = lookup.get(t.from), end = lookup.get(t.to);
-          if (!start || !end) return null;
-          const pair = JSON.stringify([t.from, t.to]);
+          const start = resolveVisual(t.from), end = resolveVisual(t.to);
+          if (!start || !end || start.name === end.name) return null;
+          const pair = JSON.stringify([start.name, end.name]);
           const order = parallel.get(pair) ?? 0;
           parallel.set(pair, order + 1);
           const d = route(start, end, order);
-          const label = t.from + " → " + t.to + " · " + t.duration + "s" + (t.interrupt ? " · 可打断" : "");
+          const isLiveEdge = !!activeTransition && activeTransition.from === t.from && activeTransition.to === t.to;
+          const pct = isLiveEdge ? Math.round(activeTransition.progress * 100) : null;
+          const label = t.from + " → " + t.to + " · " + t.duration + "s" + (t.interrupt ? " · 可打断" : "") + (pct != null ? ` · ${pct}%` : "");
           return <g className="agn-edge" key={i} data-edge={i} tabIndex={0} role="button" aria-label={label}
-            aria-pressed={i === editor.edge} data-interrupt={!!t.interrupt}>
+            aria-pressed={i === editor.edge} data-interrupt={!!t.interrupt} data-live={isLiveEdge}>
             <title>{label}</title>
             <path d={d} className="agn-hit" />
-            <path d={d} className="agn-line" markerEnd={"url(#" + arrow + ")"} />
+            <path d={d} className="agn-line" markerEnd={"url(#" + arrow + ")"}
+              style={isLiveEdge ? { stroke: "var(--accent)", strokeWidth: 3 } : undefined} />
           </g>;
         })}
         {wire && <path className="agn-wire" d={route(wire.from, { x: wire.end.x, y: wire.end.y - height / 2 })}
@@ -228,16 +305,23 @@ function Viewport({ editor, children }: { editor: NodeEditor; children: React.Re
         {nodes.map(n => {
           const entry = n.name === source.initial;
           const global = n.kind === "global";
+          const isGroup = n.kind === "group";
+          const isCollapsed = isGroup && collapsed.has(n.name);
           const title = global ? "任意状态" : n.name;
-          const text = (entry ? "▶ " : "") + title;
+          const text = (entry ? "▶ " : "") + (isCollapsed ? "▸ " : isGroup ? "▾ " : "") + title;
           const limit = /[^\x00-\x7F]/.test(title) ? 8 : 14;
           return <g key={n.name} className="agn-node" data-node={n.name} data-kind={n.kind} role="button" tabIndex={0}
             aria-label={title} aria-pressed={editor.from === n.name} data-live={editor.live.has(n.name)}
-            data-target={target === n && n.name !== wire?.from.name} transform={"translate(" + n.x + " " + n.y + ")"}>
-            <title>{title} · {n.detail}</title>
+            data-target={target === n && n.name !== wire?.from.name} transform={"translate(" + n.x + " " + n.y + ")"}
+            onDoubleClick={(ev) => {
+              if (!isGroup) return;
+              ev.stopPropagation();
+              toggleCollapse(n.name);
+            }}>
+            <title>{title} · {n.detail}{isGroup ? " · 双击折叠/展开" : ""}</title>
             <rect width={width} height={height} rx="7" />
             <text x="13" y="22">{text.length > limit ? text.slice(0, limit) + "…" : text}</text>
-            <text x="13" y="41" className="agn-subtitle">{n.detail}</text>
+            <text x="13" y="41" className="agn-subtitle">{isCollapsed ? n.detail + " · 已折叠" : n.detail}</text>
             {!global && <circle cx="0" cy={height / 2} r="4" className="agn-in" />}
             <circle data-port="out" cx={width} cy={height / 2} r="7">
               <title>拖到目标节点创建转移</title>

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { courier } from "./character-animation/courier.mjs";
-import { newGraph, appendClip } from "../editor/ui/src/core/animationGraph.ts";
+import { newGraph, appendClip, rename } from "../editor/ui/src/core/animationGraph.ts";
+import { copyPoseNodes, createV2PoseNode, pastePoseNodes } from "../editor/ui/src/core/animationGraphV2.ts";
 import { openGraph, closeGraph, editGraph, graphHistory, useGraphDocuments } from "../editor/ui/src/core/animationDocuments.ts";
 import {
   addPoseSource, arrangePoseGraph, bypassPoseNode, connectPose, defaultPoseGraph, deletePoseNode,
@@ -271,4 +272,43 @@ test("the first graph edit can be undone back to implicit mode and redone with s
   assert.equal(doc().source.pose_graph, before);
   graphHistory(source.uid, "redo");
   assert.deepEqual(doc().source.pose_graph, edited);
+});
+
+test("V2 pose nodes validate multi-machine, blend_list, cached_pose, copy/paste, and V2 rename cascade", () => {
+  const source = fixture();
+  source.parameters.push({ name: "stance", default: { int: 0 } });
+  source.machines = [{ name: "Upper", initial: "Aim", states: [{ name: "Aim", pose: { kind: "clip", clip: "Idle" } }], groups: [], transitions: [] }];
+  source.curve_bindings = [{ curve: "glow", target: { kind: "parameter", name: "speed" }, scale: 1, bias: 0 }];
+  source.transitions.push({
+    from: "Idle", to: "Idle", duration: 0.1, exit_phase: null, conditions: [],
+    expr: { kind: "compare", lhs: { kind: "param", name: "speed" }, op: "gt", rhs: { kind: "const", value: { float: 0.5 } } },
+    curve: "hermite",
+  });
+  const graph = {
+    nodes: [
+      createV2PoseNode("machine", "m_main", [0, 0]),
+      createV2PoseNode("machine", "m_upper", [0, 180], { machine: "Upper" }),
+      createV2PoseNode("cached_pose", "cache_base", [200, 0], { input: "m_main", cacheName: "Base" }),
+      createV2PoseNode("use_cached_pose", "use_base", [400, 0], { cacheName: "Base" }),
+      createV2PoseNode("blend_list", "blist", [600, 0], { index: "stance", inputs: ["use_base", "m_upper"] }),
+      createV2PoseNode("output", "output", [800, 0], { input: "blist" }),
+    ],
+  };
+  source.pose_graph = graph;
+  assert.equal(poseProblems(graph, source).size, 0);
+
+  // Copy captures selection; paste skips duplicate output and remaps internal wires & cached pose names
+  const clip = copyPoseNodes(graph.nodes, ["cache_base", "use_base", "output"]);
+  assert.equal(clip.nodes.length, 3);
+  const pasted = pastePoseNodes(graph.nodes, clip, [40, 40]);
+  assert.equal(pasted.pasted.length, 2);
+  assert.notEqual(pasted.pasted[0].name, "Base");
+  assert.equal(pasted.pasted[1].name, pasted.pasted[0].name);
+
+  // Rename parameter cascades into V2 expr, curve_bindings, and blend_list
+  rename(source, "parameters", 0, "velocity");
+  rename(source, "parameters", 2, "weaponIdx");
+  assert.equal(source.curve_bindings[0].target.name, "velocity");
+  assert.equal(source.transitions[0].expr.lhs.name, "velocity");
+  assert.equal(graph.nodes.find(n => n.id === "blist").index, "weaponIdx");
 });

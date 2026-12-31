@@ -1,5 +1,6 @@
 mod analyze;
 mod android_build;
+mod animation_thumbnail;
 mod export;
 mod gameplay;
 mod mesh_thumbnail;

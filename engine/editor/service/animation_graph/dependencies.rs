@@ -59,7 +59,13 @@ impl RigPreview {
     }
 
     pub fn reset(ecs: &mut EcsWorld, lifecycle: &mut AssetLifecycleManager) {
-        let Some(id) = ecs.remove_resource::<Self>().and_then(|p| p.lease_owner) else {
+        let Some(preview) = ecs.remove_resource::<Self>() else {
+            return;
+        };
+        if let Some(terrain_entity) = preview.terrain_entity {
+            ecs.despawn(terrain_entity);
+        }
+        let Some(id) = preview.lease_owner else {
             return;
         };
         if let Some(mut owner) = ecs.get_mut::<EntityAssetLeases>(id) {

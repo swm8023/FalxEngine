@@ -93,11 +93,11 @@ fn seeking_back_across_a_cut_rebuilds_the_same_inertial_pose() {
 fn history_limit_is_explicit_and_does_not_restrict_single_clip_seeks() {
     let (project, mut source, mut app) = inertial();
     let request = |source: &Json, time: f32| json!({"op":"preview","source":source,"time":time});
-    call(&project, &mut app, request(&source, 10.)).unwrap();
-    let error = call(&project, &mut app, request(&source, 10.01)).unwrap_err();
-    assert!(error.0.contains("10 秒"));
+    call(&project, &mut app, request(&source, 60.)).unwrap();
+    let error = call(&project, &mut app, request(&source, 60.01)).unwrap_err();
+    assert!(error.0.contains("60 秒"));
     source.as_object_mut().unwrap().remove("pose_graph");
-    let frame = call(&project, &mut app, request(&source, 10.25)).unwrap();
+    let frame = call(&project, &mut app, request(&source, 60.25)).unwrap();
     assert_eq!(frame["samples"][0]["time"], 0.25);
 }
 
