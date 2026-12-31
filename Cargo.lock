@@ -627,6 +627,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 0.9.8",
+ "ufbx",
  "zstd",
 ]
 
@@ -2345,6 +2346,15 @@ name = "twox-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
+
+[[package]]
+name = "ufbx"
+version = "0.11.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c3d27f38be3c988016adb527b782f326ec92aa528fbc1c730412cf64ea21db"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "unicode-bidi"
