@@ -25,10 +25,10 @@ use std::collections::BTreeSet;
 pub const MESH_MAGIC: &[u8; 8] = b"FLXMSH01";
 pub const TEXTURE_MAGIC: &[u8; 8] = b"FLXTEX01";
 pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
-pub const ANIMATION_GRAPH_MAGIC: &[u8; 8] = b"FLXAGR01";
-/// Shared with the graph Cook cache key. V4 adds inertial, gait and ground
-/// nodes to the V3 pose DAG, retaining the FLXAGR01 envelope and source.
-pub const ANIMATION_GRAPH_PLAN_VERSION: u32 = 4;
+pub const ANIMATION_GRAPH_MAGIC: &[u8; 8] = b"FLXAGR02";
+/// Shared with the graph Cook cache key. V5 replaces FLXAGR01 JSON and
+/// load-time recompilation with the compact FLXAGR02 little-endian binary codec.
+pub const ANIMATION_GRAPH_PLAN_VERSION: u32 = 5;
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
 const ECS_SCENE_VERSION: u32 = 8;
@@ -1743,126 +1743,8 @@ pub fn decompress_fcook_if_zstd(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8
     Ok(std::borrow::Cow::Owned(out))
 }
 
-#[derive(Serialize)]
-struct VersionedGraph<'a> {
-    plan_version: u32,
-    #[serde(flatten)]
-    program: &'a crate::animation::Program,
-}
-
 fn decode_animation_graph(bytes: &[u8]) -> Result<crate::animation::Program> {
-    use crate::animation::{PoseNode, PoseNodeKind, Program};
-
-    // A retagged V4 graph can reproduce every stored instruction. Check the
-    // original V3 node vocabulary independently of the current compiler.
-    fn supported_in_v3(node: &PoseNode) -> bool {
-        matches!(
-            &node.kind,
-            PoseNodeKind::Machine
-                | PoseNodeKind::Rest
-                | PoseNodeKind::Clip { .. }
-                | PoseNodeKind::Slot { .. }
-                | PoseNodeKind::Blend { .. }
-                | PoseNodeKind::Ik { .. }
-                | PoseNodeKind::Output { .. }
-        )
-    }
-
-    // Distinguish missing fields from explicit null without materializing a
-    // second copy of the source or the execution tables during dispatch.
-    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
-        serde::de::IgnoredAny::deserialize(d).map(|_| true)
-    }
-
-    #[derive(Deserialize)]
-    struct SourceHeader {
-        #[serde(default, deserialize_with = "present")]
-        pose_graph: bool,
-    }
-
-    #[derive(Deserialize)]
-    struct Header {
-        #[serde(default)]
-        plan_version: u32,
-        source: SourceHeader,
-        #[serde(default, deserialize_with = "present")]
-        pose_plan: bool,
-    }
-
-    let bytes = bytes
-        .strip_prefix(ANIMATION_GRAPH_MAGIC)
-        .ok_or_else(|| Error("invalid animation graph signature or version".into()))?;
-    let invalid = |e| Error(format!("invalid animation graph: {e}"));
-    let header: Header = serde_json::from_slice(bytes).map_err(invalid)?;
-    match header.plan_version {
-        0 | 2 if header.source.pose_graph || header.pose_plan => Err(Error(
-            "pose graph fields require animation graph plan version 3 or later".into(),
-        )),
-        // Every versioned plan must match a fresh compilation, including all
-        // pose operands. Never fall back to unversioned migration on mismatch.
-        2 | 3 | ANIMATION_GRAPH_PLAN_VERSION => {
-            let stored: Program = serde_json::from_slice(bytes).map_err(invalid)?;
-            if header.plan_version == 3
-                && let Some(graph) = &stored.source.pose_graph
-            {
-                ensure(
-                    graph.nodes.iter().all(supported_in_v3),
-                    "unsupported pose node in animation graph plan version 3",
-                )?;
-            }
-            let compiled = Program::compile(stored.source.clone())?;
-            ensure(
-                stored == compiled,
-                "animation graph execution plan does not match its source",
-            )?;
-            Ok(compiled)
-        }
-        0 => upgrade_legacy_graph(bytes),
-        version => Err(Error(format!(
-            "unsupported animation graph plan version {version}"
-        ))),
-    }
-}
-
-fn upgrade_legacy_graph(bytes: &[u8]) -> Result<crate::animation::Program> {
-    use serde::de::IgnoredAny;
-
-    // Only the original untagged shape qualifies. This rejects an explicit
-    // version zero and current plans with the version field stripped.
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct LegacyGraph {
-        source: crate::animation::GraphSource,
-        actions: LegacyActions,
-        parameters: std::collections::BTreeMap<String, usize>,
-        initial: usize,
-        states: Vec<IgnoredAny>,
-        marker_origins: Vec<usize>,
-    }
-
-    #[derive(Deserialize)]
-    struct LegacyActions {
-        bindings: Vec<IgnoredAny>,
-        tracks: Vec<IgnoredAny>,
-    }
-
-    let old: LegacyGraph = serde_json::from_slice(bytes)
-        .map_err(|e| Error(format!("invalid legacy animation graph: {e}")))?;
-    let source = old.source;
-    ensure(
-        old.states.len() == source.states.len()
-            && old.marker_origins.len() == source.clips.len()
-            && old.actions.tracks.len() == source.clips.len()
-            && old.actions.bindings.len() == source.actions.len()
-            && old.parameters.len() == source.parameters.len()
-            && source
-                .states
-                .get(old.initial)
-                .is_some_and(|s| s.name == source.initial),
-        "invalid legacy animation graph envelope",
-    )?;
-    // Rebuild every index from validated source, including the 2D triangulation.
-    crate::animation::Program::compile(source)
+    crate::animation::Program::decode_binary(bytes)
 }
 
 #[derive(Clone, Debug)]
@@ -1969,15 +1851,7 @@ impl CookedAsset {
             Self::ShaderLibrary(s) => s.encode(),
             Self::AnimationClip(a) => a.encode(),
             Self::Volume(asset) => asset.encode(),
-            Self::AnimationGraph(p) => {
-                let mut data = ANIMATION_GRAPH_MAGIC.to_vec();
-                let graph = VersionedGraph {
-                    plan_version: ANIMATION_GRAPH_PLAN_VERSION,
-                    program: p,
-                };
-                serde_json::to_writer(&mut data, &graph).map_err(|e| Error(e.to_string()))?;
-                Ok(data)
-            }
+            Self::AnimationGraph(p) => p.encode_binary(),
             Self::UiLayout(u) => u.encode(),
             Self::Behavior(s) => s.encode(),
             Self::Font(f) => f.encode(),
@@ -2083,6 +1957,44 @@ mod tests {
                 looping: true,
                 tracks: vec![],
             }),
+            CookedAsset::AnimationGraph(
+                crate::animation::Program::compile(crate::animation::GraphSource {
+                    uid: AssetUid::deterministic("test", "cooked_anim_graph"),
+                    skeleton: AssetUid::NIL,
+                    parameters: vec![],
+                    clips: vec![crate::animation::Clip {
+                        name: "idle".into(),
+                        asset: AssetUid::deterministic("test", "cooked_anim_clip"),
+                        start: 0.0,
+                        end: 1.0,
+                        speed: 1.0,
+                        looping: true,
+                        markers: vec![],
+                        events: vec![],
+                        curves: vec![],
+                        motion: vec![],
+                        motion_bone: None,
+                    }],
+                    states: vec![crate::animation::State {
+                        name: "Idle".into(),
+                        pose: crate::animation::SourcePose::Clip {
+                            clip: "idle".into(),
+                        },
+                    }],
+                    groups: vec![],
+                    poses: vec![],
+                    layout: Default::default(),
+                    ik: vec![],
+                    pose_graph: None,
+                    initial: "Idle".into(),
+                    transitions: vec![],
+                    masks: vec![],
+                    slots: vec![],
+                    actions: vec![],
+                    sockets: vec![],
+                })
+                .unwrap(),
+            ),
             CookedAsset::ShaderLibrary(ShaderLibraryV2::default()),
             CookedAsset::UiLayout(UiLayoutAsset {
                 name: "Hud".into(),
@@ -2108,6 +2020,7 @@ mod tests {
             assert_eq!(decoded.kind(), expected_kind);
         }
         assert!(CookedAsset::decode_auto(b"NOTFALX!").is_err());
+        assert!(CookedAsset::decode_auto(b"FLXAGR01{}").is_err());
         assert!(!is_zstd_frame(b"FLXTEX01"));
         assert!(is_zstd_frame(&ZSTD_MAGIC));
         assert!(decompress_fcook_if_zstd(&ZSTD_MAGIC).is_err());

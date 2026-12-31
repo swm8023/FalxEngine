@@ -349,14 +349,10 @@ impl FrameRendererLists {
                 0
             };
             // A history reset seeds slot 2 with the current vertices. Reset
-            // the model transform too, including same-UID mesh revisions.
-            let reset_skin = prepared
-                .mesh
-                .prev_vertex_buffer
-                .as_ref()
-                .is_some_and(|prev| prev.same_resource(&prepared.mesh.vertex_buffer));
-            let prev_model =
-                post::previous_model(prev_post, pass, size, obj).filter(|_| !reset_skin);
+            // the model transform too, while keeping continuous rigid/camera
+            // motion vectors when a stationary skin legitimately reuses its buffer.
+            let prev_model = post::previous_model(prev_post, pass, size, obj)
+                .filter(|_| !prepared.skin_history_reset);
             let vb_key = prepared.mesh.vertex_buffer.resource_key();
             let mesh_sort_id = *mesh_id_map.entry(vb_key).or_insert_with(|| {
                 let id = next_mesh_id;

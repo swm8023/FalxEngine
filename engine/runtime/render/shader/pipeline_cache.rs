@@ -7,7 +7,7 @@
 
 use super::{PbrShaders, StageProgram};
 use crate::fileloader::{
-    shader::{Binding, BindingKind, DepthRoles, EffectiveBinding, Stage},
+    shader::{Binding, BindingKind, DepthRoles, EffectiveBinding, EntryInput, Stage},
     shader_v2::{CompiledVariant, ShaderEntry, effective_layout_groups_v2},
 };
 use crate::foundation::{Error, Result};
@@ -491,73 +491,16 @@ impl PipelineCache {
             None
         };
 
-        let mesh_attrs_full = [
-            gpu::VertexAttribute {
-                location: 0,
-                offset: 0,
-                format: gpu::VertexFormat::Float32x3,
-            },
-            gpu::VertexAttribute {
-                location: 1,
-                offset: 12,
-                format: gpu::VertexFormat::Float32x3,
-            },
-            gpu::VertexAttribute {
-                location: 2,
-                offset: 24,
-                format: gpu::VertexFormat::Float32x4,
-            },
-            gpu::VertexAttribute {
-                location: 3,
-                offset: 40,
-                format: gpu::VertexFormat::Float32x2,
-            },
-            gpu::VertexAttribute {
-                location: 4,
-                offset: 48,
-                format: gpu::VertexFormat::Float32x2,
-            },
-            gpu::VertexAttribute {
-                location: 5,
-                offset: 56,
-                format: gpu::VertexFormat::Float32x4,
-            },
-            gpu::VertexAttribute {
-                location: 6,
-                offset: 72,
-                format: gpu::VertexFormat::Float32x4,
-            },
-        ];
-        let mesh_attrs_pos = [gpu::VertexAttribute {
-            location: 0,
-            offset: 0,
-            format: gpu::VertexFormat::Float32x3,
-        }];
-
-        let mut vb_layout = Vec::with_capacity(3);
-        if is_geometry {
-            let needs_extra_mesh_attrs = vs_inputs
-                .iter()
-                .any(|i| (1..=6).contains(&i.location));
-            let pos_only = !needs_extra_mesh_attrs
-                && (matches!(DepthRoles::classify(&variant.role), Some((_, false)))
-                    || variant.role == "velocity_skinned_opaque");
-            vb_layout.push(gpu::VertexBufferLayout {
-                stride: VERTEX_STRIDE,
-                step_mode: gpu::VertexStepMode::Vertex,
-                attributes: if pos_only {
-                    &mesh_attrs_pos
-                } else {
-                    &mesh_attrs_full
-                },
-            });
-            if uses_instance_slot1 {
-                vb_layout.push(DRAW_INSTANCE_VERTEX_LAYOUT);
-            }
-            if uses_prev_vertex_slot2 {
-                vb_layout.push(PREV_POSITION_VERTEX_LAYOUT);
-            }
-        }
+        let vb_layout = if is_geometry {
+            geometry_vertex_buffer_layouts(
+                &variant.role,
+                vs_inputs,
+                uses_instance_slot1,
+                uses_prev_vertex_slot2,
+            )
+        } else {
+            Vec::new()
+        };
 
         let colors: Vec<_> = match (variant.role.as_str(), key.color) {
             ("deferred", Some(scene_fmt)) => std::iter::once(scene_fmt)
@@ -687,6 +630,79 @@ impl Index<&PipelineKey> for PipelineCache {
     fn index(&self, key: &PipelineKey) -> &Self::Output {
         &self.pipelines[key]
     }
+}
+
+const MESH_VERTEX_ATTRS_FULL: [gpu::VertexAttribute; 7] = [
+    gpu::VertexAttribute {
+        location: 0,
+        offset: 0,
+        format: gpu::VertexFormat::Float32x3,
+    },
+    gpu::VertexAttribute {
+        location: 1,
+        offset: 12,
+        format: gpu::VertexFormat::Float32x3,
+    },
+    gpu::VertexAttribute {
+        location: 2,
+        offset: 24,
+        format: gpu::VertexFormat::Float32x4,
+    },
+    gpu::VertexAttribute {
+        location: 3,
+        offset: 40,
+        format: gpu::VertexFormat::Float32x2,
+    },
+    gpu::VertexAttribute {
+        location: 4,
+        offset: 48,
+        format: gpu::VertexFormat::Float32x2,
+    },
+    gpu::VertexAttribute {
+        location: 5,
+        offset: 56,
+        format: gpu::VertexFormat::Float32x4,
+    },
+    gpu::VertexAttribute {
+        location: 6,
+        offset: 72,
+        format: gpu::VertexFormat::Float32x4,
+    },
+];
+
+const MESH_VERTEX_ATTRS_POS: [gpu::VertexAttribute; 1] = [gpu::VertexAttribute {
+    location: 0,
+    offset: 0,
+    format: gpu::VertexFormat::Float32x3,
+}];
+
+fn geometry_vertex_buffer_layouts(
+    role: &str,
+    vs_inputs: &[EntryInput],
+    uses_instance_slot1: bool,
+    uses_prev_vertex_slot2: bool,
+) -> Vec<gpu::VertexBufferLayout<'static>> {
+    let needs_extra_mesh_attrs = vs_inputs.iter().any(|i| (1..=6).contains(&i.location));
+    let pos_only = !needs_extra_mesh_attrs
+        && (matches!(DepthRoles::classify(role), Some((_, false)))
+            || role == "velocity_skinned_opaque");
+    let mut vb_layout = Vec::with_capacity(3);
+    vb_layout.push(gpu::VertexBufferLayout {
+        stride: VERTEX_STRIDE,
+        step_mode: gpu::VertexStepMode::Vertex,
+        attributes: if pos_only {
+            &MESH_VERTEX_ATTRS_POS
+        } else {
+            &MESH_VERTEX_ATTRS_FULL
+        },
+    });
+    if uses_instance_slot1 {
+        vb_layout.push(DRAW_INSTANCE_VERTEX_LAYOUT);
+    }
+    if uses_prev_vertex_slot2 {
+        vb_layout.push(PREV_POSITION_VERTEX_LAYOUT);
+    }
+    vb_layout
 }
 
 fn is_geometry_role(role: &str) -> bool {
@@ -943,5 +959,151 @@ mod tests {
         // Clearing PipelineCache invalidates the module cache cleanly (hot-reload).
         cache.clear();
         assert_eq!(cache.cached_shader_module_count(), 0);
+    }
+
+    #[test]
+    fn synthesized_velocity_skinned_binds_slot2_and_full_mesh_layout() {
+        use crate::render::graph::tests::FakeDevice;
+        use crate::rhi::gpu::Device as _;
+
+        let mk_input = |location: u32| EntryInput {
+            location,
+            ty: "vec3<f32>".into(),
+        };
+        let synth_inputs: Vec<EntryInput> = (0..=8).map(mk_input).collect();
+        let synth_layouts =
+            geometry_vertex_buffer_layouts("velocity_skinned_opaque", &synth_inputs, true, true);
+        assert_eq!(synth_layouts.len(), 3);
+        assert_eq!(synth_layouts[0].stride, VERTEX_STRIDE);
+        assert_eq!(synth_layouts[0].step_mode, gpu::VertexStepMode::Vertex);
+        let slot0_locs: Vec<u32> = synth_layouts[0]
+            .attributes
+            .iter()
+            .map(|a| a.location)
+            .collect();
+        assert_eq!(slot0_locs, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(synth_layouts[1].stride, DRAW_INSTANCE_VERTEX_LAYOUT.stride);
+        assert_eq!(synth_layouts[1].step_mode, gpu::VertexStepMode::Instance);
+        assert_eq!(
+            synth_layouts[1].attributes,
+            DRAW_INSTANCE_VERTEX_LAYOUT.attributes
+        );
+        assert_eq!(synth_layouts[2].stride, PREV_POSITION_VERTEX_LAYOUT.stride);
+        assert_eq!(synth_layouts[2].step_mode, gpu::VertexStepMode::Vertex);
+        assert_eq!(
+            synth_layouts[2].attributes,
+            PREV_POSITION_VERTEX_LAYOUT.attributes
+        );
+
+        let sys_inputs = [mk_input(0), mk_input(7), mk_input(8)];
+        let sys_layouts =
+            geometry_vertex_buffer_layouts("velocity_skinned_opaque", &sys_inputs, true, true);
+        assert_eq!(sys_layouts.len(), 3);
+        assert_eq!(sys_layouts[0].attributes, MESH_VERTEX_ATTRS_POS.as_slice());
+        assert_eq!(
+            sys_layouts[2].attributes,
+            PREV_POSITION_VERTEX_LAYOUT.attributes
+        );
+
+        let device = FakeDevice::default_wgpu_like();
+        let empty_layout = device.bind_group_layout(&[]).unwrap();
+        let mut lib = ShaderLibraryV2::default();
+        let vs_blob = lib.intern_blob(StageBlob::from_wgsl("@vertex fn vs() {}".into()));
+        let fs_blob = lib.intern_blob(StageBlob::from_wgsl("@fragment fn fs() {}".into()));
+        let mk_b = |group, binding, name: &str, kind, stages| Binding {
+            group,
+            binding,
+            name: name.into(),
+            kind,
+            stages,
+            minimum_size: None,
+            fields: Vec::new(),
+        };
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.test", "/shaders/skinned_cutout_wpo"),
+            path: "assets/shaders/skinned_cutout_wpo.shader.toml".into(),
+            name: "SkinnedCutoutWpo".into(),
+            variants: vec![CompiledVariant {
+                pass: "velocity_skinned".into(),
+                role: "velocity_skinned_opaque".into(),
+                variant_key_hash: 0,
+                values: BTreeMap::new(),
+                bindings: vec![
+                    mk_b(
+                        0,
+                        0,
+                        "geometry",
+                        BindingKind::Uniform,
+                        vec![Stage::Vertex, Stage::Fragment],
+                    ),
+                    mk_b(
+                        1,
+                        0,
+                        "material_heap",
+                        BindingKind::Storage { read_only: true },
+                        vec![Stage::Vertex, Stage::Fragment],
+                    ),
+                    mk_b(
+                        1,
+                        1,
+                        "albedo_map",
+                        BindingKind::Texture2D,
+                        vec![Stage::Fragment],
+                    ),
+                    mk_b(
+                        2,
+                        0,
+                        "objects",
+                        BindingKind::Storage { read_only: true },
+                        vec![Stage::Vertex, Stage::Fragment],
+                    ),
+                ],
+                stages: vec![
+                    CompiledStageRef {
+                        kind: Stage::Vertex,
+                        entry: "falx_velocity_skinned_vs".into(),
+                        blob_index: vs_blob,
+                        constants: Vec::new(),
+                        inputs: synth_inputs,
+                        workgroup_size: [1, 1, 1],
+                    },
+                    CompiledStageRef {
+                        kind: Stage::Fragment,
+                        entry: "falx_velocity_fs".into(),
+                        blob_index: fs_blob,
+                        constants: Vec::new(),
+                        inputs: Vec::new(),
+                        workgroup_size: [1, 1, 1],
+                    },
+                ],
+                capabilities: Default::default(),
+                default_render_state: MaterialRenderState::default(),
+            }],
+            ..Default::default()
+        });
+
+        let shaders = PbrShaders::web(&lib);
+        let mut cache = PipelineCache::new();
+        let key = PipelineKey {
+            shader_idx: 0,
+            variant_idx: 0,
+            color: Some(gfx::Format::Rgba16Float),
+            depth: Some(gfx::Format::Depth32Float),
+            samples: 1,
+            cull: gfx::CullMode::None,
+            blend: gfx::Blend::Replace,
+            depth_write: true,
+            depth_compare: gfx::DepthCompare::LessEqual,
+            reuse_depth: false,
+            stencil: StencilMode::None,
+        };
+        let pipe = cache
+            .get_or_create(&device, shaders, key, &empty_layout)
+            .unwrap();
+        assert!(pipe.is_geometry);
+        assert!(pipe.has_material_group);
+        assert_eq!(pipe.object_group_kind, ObjectGroupKind::Minimal);
+        assert!(pipe.uses_instance_slot1);
+        assert!(pipe.uses_prev_vertex_slot2);
     }
 }

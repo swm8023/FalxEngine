@@ -1,5 +1,8 @@
 //! Scene ownership, fixed-step simulation and mesh attachment systems.
-use super::{CharacterPhysics, Event, FootPlacement, Motion, Player, player::Bindings};
+use super::{
+    CharacterPhysics, Event, FootPlacement, Motion, Player,
+    player::{Bindings, EventOrigin},
+};
 use crate::{
     application::SimulationTime,
     ecs::{
@@ -12,13 +15,14 @@ use crate::{
     },
     foundation::{Error, Result},
     render::skinning::SkinPose,
+    rig::Local as JointLocal,
     scene::{
         AssetStore, Name, Parent, Pose, Visibility,
         components::columns::StringField,
         streaming::{Activity, lod_cut::MeshBinding},
     },
 };
-use glam::{EulerRot, Mat4, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -115,10 +119,27 @@ pub(crate) struct CharacterFrame {
 pub struct AnimationClock {
     pub tick: u64,
     remainder: f64,
+    playing: bool,
+    interpolated: bool,
 }
 
 impl AnimationClock {
     pub const STEP: f32 = 1. / 60.;
+    const SUB_TICK_SNAP: f64 = 1e-6;
+
+    /// Normalized interpolation factor in `[0, 1]` between adjacent 60 Hz fixed
+    /// ticks. Returns `0.0` when paused / not playing.
+    pub fn render_alpha(&self) -> f32 {
+        if !self.playing {
+            return 0.;
+        }
+        (self.remainder * 60.).clamp(0., 1.) as f32
+    }
+
+    pub(crate) fn is_interpolated(&self) -> bool {
+        self.playing && self.interpolated
+    }
+
     fn consume(&mut self, dt: f32) -> u64 {
         if !dt.is_finite() || dt <= 0. {
             return 0;
@@ -126,6 +147,11 @@ impl AnimationClock {
         self.remainder += f64::from(dt);
         let count = (self.remainder * 60. + 1e-7).floor();
         self.remainder = (self.remainder - count / 60.).max(0.);
+        // Clear sub-microsecond f32->f64 roundoff (e.g. f64::from(1.0_f32 / 60.0))
+        // when crossing an exact fixed-step boundary so 60 Hz callers stay exact.
+        if count > 0. && self.remainder * 60. < Self::SUB_TICK_SNAP {
+            self.remainder = 0.;
+        }
         // Cap catch-up after suspension. Never emit an unlimited burst of events.
         let count = (count as u64).min(8);
         self.tick += count;
@@ -185,6 +211,235 @@ pub struct AnimationEvent {
     pub socket: Option<Mat4>,
 }
 
+/// Translation jump threshold (in parent-space units per 60 Hz step) above
+/// which render interpolation snaps immediately instead of blending across a
+/// teleport or respawn.
+const ROOT_TELEPORT_DISTANCE_SQ: f32 = 4.0;
+
+fn copy_locals(dst: &mut Vec<JointLocal>, src: &[JointLocal]) {
+    dst.clear();
+    dst.extend_from_slice(src);
+}
+
+fn is_root_jump(previous: Pose, next: Pose) -> bool {
+    if !previous.valid() || !next.valid() {
+        return true;
+    }
+    let dp = Vec3::from(next.translation) - Vec3::from(previous.translation);
+    if dp.length_squared() > ROOT_TELEPORT_DISTANCE_SQ {
+        return true;
+    }
+    previous
+        .scale
+        .iter()
+        .zip(next.scale)
+        .any(|(&a, b)| a * b <= 0.)
+}
+
+fn interpolate_root(prev: Pose, curr: Pose, alpha: f32) -> Pose {
+    let q = |[x, y, z]: [f32; 3]| Quat::from_euler(EulerRot::XYZEx, x, y, z);
+    let translation = Vec3::from(prev.translation)
+        .lerp(Vec3::from(curr.translation), alpha)
+        .to_array();
+    let scale = Vec3::from(prev.scale)
+        .lerp(Vec3::from(curr.scale), alpha)
+        .to_array();
+    let (x, y, z) = q(prev.rotation)
+        .slerp(q(curr.rotation), alpha)
+        .normalize()
+        .to_euler(EulerRot::XYZEx);
+    Pose {
+        translation,
+        rotation: [x, y, z],
+        scale,
+    }
+}
+
+/// Matrix delta `curr^-1 * interp` folded into render-only skin matrices so
+/// `WorldTransform * render_global` evaluates at `interp` while the ECS `Pose`
+/// and `WorldTransform` remain exact 60 Hz fixed-step values.
+fn root_render_delta(prev: Pose, curr: Pose, alpha: f32) -> Option<Mat4> {
+    let q = |[x, y, z]: [f32; 3]| Quat::from_euler(EulerRot::XYZEx, x, y, z);
+    let interp_mat = Mat4::from_scale_rotation_translation(
+        Vec3::from(prev.scale).lerp(Vec3::from(curr.scale), alpha),
+        q(prev.rotation).slerp(q(curr.rotation), alpha).normalize(),
+        Vec3::from(prev.translation).lerp(Vec3::from(curr.translation), alpha),
+    );
+    let curr_mat = Mat4::from(curr.affine());
+    let delta = curr_mat.try_inverse()? * interp_mat;
+    delta.is_finite().then_some(delta)
+}
+
+/// Render-only interpolation history kept inside `RuntimeAnimator`. Never
+/// mutates `Player::locals()`, `Player::globals()`, or the logical ECS `Pose`.
+pub(crate) struct RenderPoseHistory {
+    prev_local: Vec<JointLocal>,
+    curr_local: Vec<JointLocal>,
+    blend_local: Vec<JointLocal>,
+    render_global: Vec<Mat4>,
+    prev_root: Option<Pose>,
+    curr_root: Option<Pose>,
+    continuous: bool,
+    history_dirty: bool,
+    last_reset_generation: u64,
+    render_alpha_applied: f32,
+    using_render_global: bool,
+    render_epoch: u64,
+}
+
+impl RenderPoseHistory {
+    fn new(player: &Player) -> Self {
+        let locals = player.locals();
+        Self {
+            prev_local: locals.to_vec(),
+            curr_local: locals.to_vec(),
+            blend_local: Vec::new(),
+            render_global: Vec::new(),
+            prev_root: None,
+            curr_root: None,
+            continuous: false,
+            history_dirty: false,
+            last_reset_generation: player.reset_generation(),
+            render_alpha_applied: 0.,
+            using_render_global: false,
+            render_epoch: 0,
+        }
+    }
+
+    fn invalidate(&mut self, player: &Player, root: Option<Pose>) {
+        let locals = player.locals();
+        copy_locals(&mut self.prev_local, locals);
+        copy_locals(&mut self.curr_local, locals);
+        if root.is_some() || self.curr_root.is_some() {
+            self.prev_root = root;
+            self.curr_root = root;
+        }
+        self.continuous = false;
+        self.history_dirty = false;
+        self.last_reset_generation = player.reset_generation();
+        if self.using_render_global {
+            self.using_render_global = false;
+            self.render_alpha_applied = 0.;
+            self.render_epoch = self.render_epoch.wrapping_add(1);
+        }
+    }
+
+    fn record_fixed_step(
+        &mut self,
+        player: &Player,
+        before_root: Option<Pose>,
+        after_root: Option<Pose>,
+    ) {
+        let reset_happened = player.reset_generation() != self.last_reset_generation;
+        let root_jump = match (self.curr_root, before_root, after_root) {
+            (Some(last), Some(before), Some(after)) => {
+                is_root_jump(last, before) || is_root_jump(before, after)
+            }
+            (None, Some(before), Some(after)) => is_root_jump(before, after),
+            (Some(_), _, None) => true,
+            _ => false,
+        };
+        let locals = player.locals();
+        if reset_happened || root_jump || self.curr_local.len() != locals.len() {
+            copy_locals(&mut self.prev_local, locals);
+            copy_locals(&mut self.curr_local, locals);
+            self.prev_root = after_root;
+            self.curr_root = after_root;
+            self.continuous = false;
+            self.last_reset_generation = player.reset_generation();
+            self.history_dirty = true;
+            return;
+        }
+        std::mem::swap(&mut self.prev_local, &mut self.curr_local);
+        copy_locals(&mut self.curr_local, locals);
+        self.prev_root = self.curr_root.or(before_root);
+        self.curr_root = after_root;
+        self.continuous = true;
+        self.history_dirty = true;
+    }
+
+    fn update_render_pose(
+        &mut self,
+        player: &Player,
+        current_root: Option<Pose>,
+        interpolated: bool,
+        alpha: f32,
+    ) -> Result<()> {
+        // Detect discontinuities on zero-fixed-step display frames.
+        if player.reset_generation() != self.last_reset_generation {
+            self.invalidate(player, current_root);
+        } else if !self.history_dirty {
+            match (self.curr_root, current_root) {
+                (None, Some(root)) => {
+                    self.prev_root = Some(root);
+                    self.curr_root = Some(root);
+                }
+                (Some(last), Some(curr)) if last != curr => {
+                    if is_root_jump(last, curr) {
+                        self.invalidate(player, current_root);
+                    } else {
+                        // Gameplay moved `Pose` directly on a sub-tick frame;
+                        // keep root delta identity so we don't fight it.
+                        self.prev_root = Some(curr);
+                        self.curr_root = Some(curr);
+                        self.history_dirty = true;
+                    }
+                }
+                (Some(_), None) => {
+                    self.invalidate(player, None);
+                }
+                _ => {}
+            }
+        }
+
+        let alpha = alpha.clamp(0., 1.);
+        if !interpolated || !self.continuous {
+            self.history_dirty = false;
+            if self.using_render_global {
+                self.using_render_global = false;
+                self.render_alpha_applied = 0.;
+                self.render_epoch = self.render_epoch.wrapping_add(1);
+            }
+            return Ok(());
+        }
+
+        let needs_recompute = !self.using_render_global
+            || self.history_dirty
+            || (self.render_alpha_applied - alpha).abs() > 1e-6;
+        if !needs_recompute {
+            return Ok(());
+        }
+
+        copy_locals(&mut self.blend_local, &self.prev_local);
+        super::blend(
+            &mut self.blend_local,
+            &self.curr_local,
+            &player.skeleton().rest,
+            alpha,
+            None,
+            false,
+        );
+        self.render_global
+            .resize(self.blend_local.len(), Mat4::IDENTITY);
+        player
+            .skeleton()
+            .fk(&self.blend_local, &mut self.render_global)?;
+        if let (Some(prev), Some(curr)) = (self.prev_root, self.curr_root)
+            && prev != curr
+            && let Some(delta) = root_render_delta(prev, curr, alpha)
+        {
+            for matrix in &mut self.render_global {
+                *matrix = delta * *matrix;
+            }
+        }
+        self.using_render_global = true;
+        self.render_alpha_applied = alpha;
+        self.history_dirty = false;
+        self.render_epoch = self.render_epoch.wrapping_add(1);
+        Ok(())
+    }
+}
+
 /// Event ownership follows the entity generation and its bound asset revisions.
 /// Gameplay consumes these after the fixed-step batch, before the next update.
 #[derive(Component)]
@@ -199,6 +454,9 @@ pub struct RuntimeAnimator {
     playback: Playback,
     version: u64,
     dependencies: Vec<(AssetUid, ResourceKind, u64)>,
+    render: RenderPoseHistory,
+    event_origin: Option<EventOrigin>,
+    event_probe: Option<Box<Player>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,7 +505,7 @@ impl RuntimeAnimator {
         self.player.motion = Motion::default();
         self.intent = Motion::default();
         self.actual = Motion::default();
-        match evaluate(&mut self.player) {
+        let result = match evaluate(&mut self.player) {
             Ok(value) => {
                 self.error = None;
                 self.intent = self.player.motion;
@@ -258,7 +516,9 @@ impl RuntimeAnimator {
                 self.error = Some(error.0.clone());
                 Err(error)
             }
-        }
+        };
+        self.render.invalidate(&self.player, self.render.curr_root);
+        result
     }
 
     pub fn is_driven(&self) -> bool {
@@ -267,6 +527,69 @@ impl RuntimeAnimator {
 
     pub fn resume_fixed_clock(&mut self) {
         self.playback = Playback::Fixed;
+        self.render.invalidate(&self.player, self.render.curr_root);
+    }
+
+    /// Render-only global joint matrices (interpolated between 60 Hz fixed
+    /// steps on high-refresh displays without mutating `player.globals()`).
+    pub fn render_globals(&self) -> &[Mat4] {
+        if self.render.using_render_global
+            && self.render.last_reset_generation == self.player.reset_generation()
+        {
+            &self.render.render_global
+        } else {
+            self.player.globals()
+        }
+    }
+
+    /// Render-only socket matrix aligned with `render_globals()`.
+    pub fn render_socket(&self, name: &str) -> Option<Mat4> {
+        self.player.socket_from(name, self.render_globals())
+    }
+
+    /// Interpolated root pose for rendering, or the latest fixed-step root pose
+    /// when not interpolating. Logical ECS `Pose` is never mutated.
+    pub fn render_root_pose(&self) -> Option<Pose> {
+        if self.render.using_render_global
+            && self.render.last_reset_generation == self.player.reset_generation()
+            && let (Some(prev), Some(curr)) = (self.render.prev_root, self.render.curr_root)
+        {
+            return Some(if prev == curr {
+                curr
+            } else {
+                interpolate_root(prev, curr, self.render.render_alpha_applied)
+            });
+        }
+        self.render.curr_root
+    }
+
+    /// Clear temporal and render interpolation history after a teleport or cut.
+    pub fn reset_pose_history(&mut self) {
+        self.player.reset_pose_history();
+        self.render.invalidate(&self.player, self.render.curr_root);
+    }
+
+    fn render_revision(&self) -> (u64, u64, u64) {
+        (
+            self.solved,
+            self.render.render_epoch,
+            self.player.reset_generation(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_render_continuous(&self) -> bool {
+        self.render.continuous
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_event_origin(&self) -> bool {
+        self.event_origin.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn event_probe_ptr(&self) -> Option<*const Player> {
+        self.event_probe.as_deref().map(std::ptr::from_ref)
     }
 
     fn current(&self, store: &AssetStore, graph: AssetUid, version: u64) -> bool {
@@ -394,6 +717,7 @@ pub(crate) fn bind_characters(
             }
             player.advance(0.)?;
             player.solve()?;
+            let render = RenderPoseHistory::new(&player);
             Ok(RuntimeAnimator {
                 player,
                 playback: Playback::Fixed,
@@ -405,6 +729,9 @@ pub(crate) fn bind_characters(
                 error: None,
                 version,
                 dependencies: key.2,
+                render,
+                event_origin: None,
+                event_probe: None,
             })
         };
         match make() {
@@ -439,11 +766,16 @@ pub(crate) fn step_characters(
         Option<&FootPlacement>,
     )>,
 ) {
+    clock.playing = frame.playing;
     let steps = if frame.playing {
         clock.consume(time.0)
     } else {
+        clock.interpolated = false;
         0
     };
+    if frame.playing && clock.remainder > 0. {
+        clock.interpolated = true;
+    }
     let mut count = actors.iter().len();
     let mut recording = inspection.as_deref_mut().and_then(|inspection| {
         if inspection.0.as_ref().is_some_and(|r| {
@@ -477,6 +809,9 @@ pub(crate) fn step_characters(
         actor.playback = Playback::Held;
         actor.solved += 1;
         actor.last_solved_tick = clock.tick;
+        actor
+            .render
+            .invalidate(&actor.player, root.as_deref().copied());
         budget.solved += 1;
         budget.bones += actor.player.globals().len();
         budget.tracks += actor.player.sampled_tracks();
@@ -508,11 +843,23 @@ pub(crate) fn step_characters(
         {
             let actor = &mut *actor;
             actor.error = None;
-            let origin = actor.player.event_origin();
+            let captured_origin = if actor.player.may_emit_socket_event() {
+                if let Some(origin) = &mut actor.event_origin {
+                    origin.capture(&actor.player);
+                } else {
+                    actor.event_origin = actor.player.event_origin();
+                }
+                actor.event_origin.is_some()
+            } else {
+                false
+            };
             let before = root.as_deref().copied();
             let intent = match actor.player.advance(AnimationClock::STEP) {
                 Ok(v) => v,
                 Err(e) => {
+                    if let Some(origin) = &mut actor.event_origin {
+                        origin.clear_history();
+                    }
                     actor.error = Some(e.0);
                     continue;
                 }
@@ -536,39 +883,46 @@ pub(crate) fn step_characters(
                     **root = next;
                 }
                 let [x, y, z] = start.rotation;
-                let orientation = glam::Quat::from_euler(EulerRot::XYZEx, x, y, z);
+                let orientation = Quat::from_euler(EulerRot::XYZEx, x, y, z);
                 let displacement = Vec3::from(next.translation) - Vec3::from(start.translation);
                 let [x, y, z] = next.rotation;
-                let rotated =
-                    orientation.inverse() * glam::Quat::from_euler(EulerRot::XYZEx, x, y, z);
+                let rotated = orientation.inverse() * Quat::from_euler(EulerRot::XYZEx, x, y, z);
                 actor.actual = Motion {
                     translation: (orientation.inverse() * displacement).to_array(),
                     yaw: rotated.to_euler(EulerRot::YXZ).0,
                 };
             }
-            let model = root
-                .as_ref()
-                .map_or(Mat4::IDENTITY, |r| Mat4::from(r.affine()));
-            let needs_socket = actor.player.events.iter().any(|ev| {
-                actor.player.program().source.clips[ev.clip].events[ev.notify]
-                    .socket
-                    .is_some()
-            });
+            let after = root.as_deref().copied();
+            let model = after.map_or(Mat4::IDENTITY, |r| Mat4::from(r.affine()));
+            let needs_socket = captured_origin
+                && actor.player.events.iter().any(|ev| {
+                    actor.player.program().source.clips[ev.clip].events[ev.notify]
+                        .socket
+                        .is_some()
+                });
             let hidden = visible.is_some_and(|v| !v.0);
-            // Drop the shared pre-step history on ordinary frames, before solving.
-            let origin = origin.filter(|_| needs_socket);
+            // Drop the shared pre-step history on ordinary frames, before solving,
+            // so `Arc::make_mut` inside `Player::solve_on` mutates in place.
+            if !needs_socket && let Some(origin) = &mut actor.event_origin {
+                origin.clear_history();
+            }
             let stride = cfg
                 .stride
                 .max(if hidden { budget.hidden_stride } else { 1 })
                 .max(1) as u64;
+            let pending_inertial = !hidden && actor.player.has_pending_inertial_transition();
             // An actor deferred by the budget stays due. Otherwise a rotating
             // budget window and an even stride can starve the same actors forever.
-            let due = tick == clock.tick && tick.saturating_sub(actor.last_solved_tick) >= stride;
+            let due = tick == clock.tick
+                && (tick.saturating_sub(actor.last_solved_tick) >= stride || pending_inertial);
             let critical = needs_socket || cfg.critical;
             let eligible =
                 (index + count - budget.cursor.min(count)) % count < budget.max_visual_solves;
             if critical || (due && remaining > 0 && eligible) {
                 if let Err(e) = actor.solve(entity, model, &physics, feet) {
+                    if let Some(origin) = &mut actor.event_origin {
+                        origin.clear_history();
+                    }
                     actor.error = Some(e.0);
                     continue;
                 }
@@ -580,57 +934,66 @@ pub(crate) fn step_characters(
                 budget.bones += actor.player.globals().len();
                 budget.tracks += actor.player.sampled_tracks();
             }
-            let mut sampled = None;
+            actor.render.record_fixed_step(&actor.player, before, after);
+            let mut sampled: Option<(f32, Mat4)> = None;
             for ev in &actor.player.events {
                 let notify = &actor.player.program().source.clips[ev.clip].events[ev.notify];
-                let socket =
-                    if let (Some(name), Some(origin)) = (&notify.socket, &origin) {
-                        let time = ev.offset.clamp(0., AnimationClock::STEP);
-                        // Several notifies can share one timestamp and one solve. A
-                        // probe never changes live clocks, actions or pending events.
-                        if sampled.as_ref().is_none_or(|(at, _, _)| *at != time) {
-                            let result = actor.player.event_probe(origin, time).and_then(
-                                |(mut pose, delta)| {
-                                    let at = match (before, root.as_ref()) {
-                                        (Some(start), Some(end))
-                                            if cfg.root_motion && actor.error.is_none() =>
-                                        {
-                                            physics.0.root_at(
-                                                entity,
-                                                start,
-                                                **end,
-                                                delta,
-                                                time / AnimationClock::STEP,
-                                            )
-                                        }
-                                        _ => model,
-                                    };
-                                    pose.solve_on(at, &|p| physics.0.ground(entity, p))?;
-                                    if let Some(feet) = feet
-                                        && !pose.has_ground_node()
+                let socket = if let Some(name) = notify.socket.as_deref()
+                    && needs_socket
+                    && let Some(origin) = actor.event_origin.as_ref()
+                {
+                    let time = ev.offset.clamp(0., AnimationClock::STEP);
+                    // Several notifies can share one timestamp and one solve. A
+                    // probe never changes live clocks, actions or pending events.
+                    if sampled.is_none_or(|(at, _)| at != time) {
+                        let result = actor
+                            .player
+                            .reset_probe(&mut actor.event_probe, origin, time)
+                            .and_then(|delta| {
+                                let at = match (before, after) {
+                                    (Some(start), Some(end))
+                                        if cfg.root_motion && actor.error.is_none() =>
                                     {
-                                        pose.place_feet(entity, at, physics.0.as_ref(), feet)?;
+                                        physics.0.root_at(
+                                            entity,
+                                            start,
+                                            end,
+                                            delta,
+                                            time / AnimationClock::STEP,
+                                        )
                                     }
-                                    Ok((time, at, pose))
-                                },
-                            );
-                            match result {
-                                Ok(sample) => {
-                                    budget.event_solves += 1;
-                                    sampled = Some(sample);
+                                    _ => model,
+                                };
+                                let probe = actor.event_probe.as_deref_mut().unwrap();
+                                probe.solve_on(at, &|p| physics.0.ground(entity, p))?;
+                                if let Some(feet) = feet
+                                    && !probe.has_ground_node()
+                                {
+                                    probe.place_feet(entity, at, physics.0.as_ref(), feet)?;
                                 }
-                                Err(e) => {
-                                    actor.error = Some(e.0);
-                                    sampled = None;
-                                }
+                                Ok((time, at))
+                            });
+                        match result {
+                            Ok(sample) => {
+                                budget.event_solves += 1;
+                                sampled = Some(sample);
+                            }
+                            Err(e) => {
+                                actor.error = Some(e.0);
+                                sampled = None;
                             }
                         }
-                        sampled
-                            .as_ref()
-                            .and_then(|(_, at, pose)| pose.socket(name).map(|m| *at * m))
-                    } else {
-                        None
-                    };
+                    }
+                    sampled.and_then(|(_, at)| {
+                        actor
+                            .event_probe
+                            .as_deref()
+                            .and_then(|probe| probe.socket(name))
+                            .map(|m| at * m)
+                    })
+                } else {
+                    None
+                };
                 actor.events.push(AnimationEvent {
                     world: frame.instance,
                     actor: entity,
@@ -640,6 +1003,14 @@ pub(crate) fn step_characters(
                     socket,
                 });
             }
+            if needs_socket {
+                if let Some(origin) = &mut actor.event_origin {
+                    origin.clear_history();
+                }
+                if let Some(probe) = &mut actor.event_probe {
+                    probe.clear_shared_history();
+                }
+            }
         }
         if let Some(r) = recording.as_deref_mut()
             && let Ok((_, _, actor, ..)) = actors.get(r.entity)
@@ -647,6 +1018,22 @@ pub(crate) fn step_characters(
             && actor.error.is_none()
         {
             r.capture(actor, tick);
+        }
+    }
+    let interpolated = clock.is_interpolated();
+    let alpha = clock.render_alpha();
+    for (_, _, mut actor, root, ..) in &mut actors {
+        let actor = &mut *actor;
+        if actor.is_driven() {
+            continue;
+        }
+        if let Err(e) = actor.render.update_render_pose(
+            &actor.player,
+            root.as_deref().copied(),
+            interpolated,
+            alpha,
+        ) {
+            actor.error = Some(e.0);
         }
     }
     if steps > 0 && count > 0 {
@@ -670,7 +1057,7 @@ pub(crate) fn attach_sockets(
         let Ok(actor) = actors.get(parent.parent()) else {
             continue;
         };
-        let Some(m) = actor.player.socket(&cfg.socket) else {
+        let Some(m) = actor.render_socket(&cfg.socket) else {
             continue;
         };
         let (scale, q, translation) = m.to_scale_rotation_translation();
@@ -757,7 +1144,7 @@ pub(crate) struct BoundSkin {
     version: u64,
     skin: usize,
     joints: Option<Vec<usize>>,
-    solved: u64,
+    revision: (u64, u64, u64),
 }
 
 #[allow(clippy::type_complexity)]
@@ -772,7 +1159,7 @@ pub(crate) fn commit_palettes(
             Option<&SkinPart>,
             Option<&mut MeshBinding>,
             Option<&mut BoundSkin>,
-            Option<&SkinPose>,
+            Option<&mut SkinPose>,
         ),
         Or<(With<RuntimeAnimator>, With<SkinPart>, With<BoundSkin>)>,
     >,
@@ -817,16 +1204,17 @@ pub(crate) fn commit_palettes(
         let skin = part.map_or(0, |s| s.skin as usize);
         let player = &actor.player;
         let key = Arc::downgrade(&player.bindings);
+        let revision = actor.render_revision();
         let valid = cached.as_ref().is_some_and(|m| {
             m.mesh == uid && m.version == version && m.skin == skin && m.source.ptr_eq(&key)
         });
         let mut new_mapping = Vec::new();
         let mapping = if valid {
             let entry = cached.as_deref_mut().unwrap();
-            if actor.solved == entry.solved && pose.is_some() && b.1.is_some() {
+            if revision == entry.revision && pose.is_some() && b.1.is_some() {
                 continue;
             }
-            entry.solved = actor.solved;
+            entry.revision = revision;
             let Some(joints) = entry.joints.as_ref() else {
                 continue;
             };
@@ -848,7 +1236,7 @@ pub(crate) fn commit_palettes(
                         version,
                         skin,
                         joints: None,
-                        solved: actor.solved,
+                        revision,
                     });
                     log::warn!("animation skin mismatch on {e:?}: {err}");
                     continue;
@@ -856,17 +1244,30 @@ pub(crate) fn commit_palettes(
             }
             &new_mapping
         };
+        let globals = actor.render_globals();
         let palette: Arc<[Mat4]> = mapping
             .iter()
             .zip(&rig.skins[skin].inverse)
-            .map(|(&j, inv)| player.globals()[j] * Mat4::from_cols_array(inv))
+            .map(|(&j, inv)| globals[j] * Mat4::from_cols_array(inv))
             .collect();
         let skin_pose = SkinPose(palette);
-        if b.1.as_ref() != Some(&skin_pose) {
-            b.1 = Some(skin_pose.clone());
-        }
-        if pose != Some(&skin_pose) {
-            commands.entity(e).insert(skin_pose);
+        let shared = match pose {
+            Some(mut existing) => {
+                if *existing != skin_pose {
+                    *existing = skin_pose;
+                }
+                SkinPose::clone(&existing)
+            }
+            None => {
+                commands.entity(e).insert(skin_pose.clone());
+                skin_pose
+            }
+        };
+        if b.1
+            .as_ref()
+            .is_none_or(|cur| !Arc::ptr_eq(&cur.0, &shared.0))
+        {
+            b.1 = Some(shared);
         }
         if !valid {
             commands.entity(e).insert(BoundSkin {
@@ -875,7 +1276,7 @@ pub(crate) fn commit_palettes(
                 version,
                 skin,
                 joints: Some(new_mapping),
-                solved: actor.solved,
+                revision,
             });
         }
     }

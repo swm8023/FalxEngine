@@ -89,8 +89,11 @@ fn checked_source(
     Ok(source)
 }
 
+const _: () = assert!(ANIMATION_GRAPH_PLAN_VERSION == 5);
+
 /// A graph's JSON can remain unchanged when a referenced clip shrinks or
-/// the skeleton changes. Include import revisions in both cookers' cache keys.
+/// the skeleton changes. Include import revisions and the `animgraph5:`
+/// (`FLXAGR02` binary) plan prefix in both cookers' cache keys.
 pub(crate) fn rule_hash(
     registry: &AssetRegistry,
     record: &AssetRecord,

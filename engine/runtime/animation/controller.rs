@@ -5,8 +5,21 @@ use crate::{
     ecs::{Component, Entity, Resource},
     foundation::{Result, Transform},
 };
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use std::sync::Arc;
+
+/// Convert a parent-space surface normal into character model space.
+///
+/// Points map from parent space to model space via `inv = model^-1`, so
+/// covariant plane normals transform by `(inv^-1)^T = model_3x3^T`:
+/// for any model-space tangent `t` orthogonal to `n_model = normalize(M^T * n_parent)`,
+/// `(M * t) · n_parent = t · (M^T * n_parent) = 0`, and
+/// `(M * n_model) · n_parent = ||M^T * n_parent|| > 0` for all invertible `M`
+/// (including non-uniform and mirrored scales).
+pub(crate) fn parent_normal_to_model(model: Mat4, normal: Vec3) -> Option<Vec3> {
+    let unit = normal.try_normalize()?;
+    (Mat3::from_mat4(model).transpose() * unit).try_normalize()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct GroundHit {
@@ -133,7 +146,8 @@ impl Player {
             let Some(hit) = controller.ground(actor, p) else {
                 continue;
             };
-            let target = hit.position + hit.normal * foot.sole_height;
+            let sole_normal = hit.normal.try_normalize().unwrap_or(Vec3::ZERO);
+            let target = hit.position + sole_normal * foot.sole_height;
             if !target.is_finite() || target.distance(p) > foot.max_distance {
                 continue;
             }
@@ -143,10 +157,7 @@ impl Player {
                 tip,
                 target: inv.transform_point3(target),
                 pole: foot.pole,
-                normal: model
-                    .transpose()
-                    .transform_vector3(hit.normal)
-                    .try_normalize(),
+                normal: parent_normal_to_model(model, hit.normal),
                 weight: foot.weight,
             };
             self.solve_foot(limb)?;

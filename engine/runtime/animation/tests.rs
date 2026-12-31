@@ -113,14 +113,13 @@ pub(super) fn assets() -> AssetStore {
 fn graph_wire_format_is_verified_and_preserves_dependencies() {
     let asset = CookedAsset::AnimationGraph(Program::compile(source()).unwrap());
     let mut bytes = asset.encode().unwrap();
+    assert_eq!(&bytes[..8], b"FLXAGR02");
     let decoded = CookedAsset::decode_auto(&bytes).unwrap();
     assert_eq!(decoded.kind(), ResourceKind::AnimationGraph);
     assert_eq!(decoded.dependencies(), vec![MESH, MOVE, FIRE]);
     assert_eq!(decoded.encode().unwrap(), bytes);
-    let mut forged: serde_json::Value = serde_json::from_slice(&bytes[8..]).unwrap();
-    forged["initial"] = json!(999);
-    bytes.truncate(8);
-    serde_json::to_writer(&mut bytes, &forged).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
     assert!(CookedAsset::decode_auto(&bytes).is_err());
 }
 
@@ -137,7 +136,8 @@ fn masked_weapon_does_not_override_stride_or_add_root_twice() {
     b.solve().unwrap();
     assert!((delta.translation[0] - 0.25).abs() < 1e-5);
     assert_eq!(a.globals()[0], Mat4::IDENTITY);
-    assert_eq!(a.curve("heel"), Some(0.25));
+    assert_eq!(a.curve("heel"), Some(0.));
+    assert_eq!(b.curve("heel"), Some(0.125));
     assert_eq!(a.globals()[2].w_axis.x, 0.25);
     assert_eq!(a.socket("muzzle").unwrap().w_axis.x, 2.25);
     assert_eq!(b.globals()[2].w_axis.x, 0.125);
@@ -820,4 +820,565 @@ fn animation_cpu_matrix() {
             );
         }
     }
+}
+
+#[test]
+fn override_slot_without_curve_attenuates_base_while_additive_preserves_it() {
+    let store = assets();
+    let mut graph = source();
+    graph
+        .slots
+        .push(serde_json::from_value(json!({"name":"boost","additive":true})).unwrap());
+    graph.actions.push(
+        serde_json::from_value(
+            json!({"name":"fade_fire","clip":"fire","slot":"weapon","fade_in":0.5}),
+        )
+        .unwrap(),
+    );
+    graph.actions.push(
+        serde_json::from_value(json!({"name":"boost","clip":"fire","slot":"boost"})).unwrap(),
+    );
+    let program = Arc::new(Program::compile(graph).unwrap());
+
+    // Base only: heel == 0.5 at t = 0.5.
+    let mut base_only = Player::from_store(program.clone(), &store).unwrap();
+    base_only.advance(0.5).unwrap();
+    assert!((base_only.curve("heel").unwrap() - 0.5).abs() < 1e-5);
+    assert_eq!(base_only.curve("missing"), None);
+
+    // Additive slot without the curve leaves base curve untouched.
+    let mut additive = Player::from_store(program.clone(), &store).unwrap();
+    additive.play("boost").unwrap();
+    additive.advance(0.5).unwrap();
+    assert!((additive.curve("heel").unwrap() - 0.5).abs() < 1e-5);
+
+    // Non-additive override slot without the curve attenuates base by (1 - weight).
+    let mut partial = Player::from_store(program.clone(), &store).unwrap();
+    partial.play("fade_fire").unwrap();
+    partial.advance(0.25).unwrap(); // base heel = 0.25, override slot weight = 0.5
+    assert!((partial.curve("heel").unwrap() - 0.125).abs() < 1e-5);
+
+    // At weight 1.0, non-additive override slot without the curve attenuates base to 0.
+    let mut full = Player::from_store(program, &store).unwrap();
+    full.play("fire").unwrap();
+    full.advance(0.5).unwrap();
+    assert_eq!(full.curve("heel"), Some(0.));
+}
+
+#[test]
+fn high_refresh_render_interpolation_glides_smoothly_without_mutating_logical_pose() {
+    use crate::{
+        foundation::WorldId,
+        render::skinning::SkinPose,
+        residency::{AssetLifecycleManager, GpuResidencyEvent},
+        scene::{
+            MeshRenderer, World, components::MeshRendererSpec, hierarchy::propagate_transforms,
+            streaming::lod_cut::step_lod_residency_and_cut,
+        },
+    };
+
+    let build_scene = || {
+        let store = assets();
+        let mut world = World::new(WorldId(1));
+        let mut lifecycle = AssetLifecycleManager::default();
+        init(&mut world.ecs);
+        world.ecs.insert_resource(CharacterFrame {
+            instance: world.instance_id,
+            playing: true,
+        });
+        world.ecs.insert_resource(SimulationTime(0.));
+        world.ecs.insert_resource(store.clone());
+        let mut cfg = CharacterAnimator::new(GRAPH);
+        cfg.root_motion = true;
+        let actor = world
+            .ecs
+            .spawn((cfg, Pose::default(), Visibility(true)))
+            .id();
+        MeshRenderer::install_geometry(&mut world.ecs, actor, MeshRendererSpec::new(MESH)).unwrap();
+        let child = world
+            .ecs
+            .spawn((
+                Parent(actor),
+                Pose::default(),
+                SocketBinding {
+                    socket: "muzzle".into(),
+                },
+            ))
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                bind_characters,
+                step_characters,
+                attach_sockets,
+                commit_palettes,
+            )
+                .chain(),
+        );
+        lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
+            uid: MESH,
+            kind: ResourceKind::Mesh,
+            version: 1,
+            vram_bytes: 1024,
+        });
+        propagate_transforms(&mut world.ecs, world.last_sync_tick);
+        step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+        schedule.run(&mut world.ecs);
+        (world, actor, child, schedule)
+    };
+
+    // 1. Exact 60 Hz keeps render_alpha == 0 and exact player.globals() equality.
+    {
+        let (mut world, actor, _, mut schedule) = build_scene();
+        world.ecs.resource_mut::<SimulationTime>().0 = AnimationClock::STEP;
+        for _ in 0..3 {
+            schedule.run(&mut world.ecs);
+            assert_eq!(world.ecs.resource::<AnimationClock>().render_alpha(), 0.);
+            let animator = world.ecs.get::<RuntimeAnimator>(actor).unwrap();
+            assert_eq!(animator.render_globals(), animator.player.globals());
+            let skin = world.ecs.get::<SkinPose>(actor).unwrap();
+            assert_eq!(
+                skin.0.as_ref(),
+                animator.player.palette(0).unwrap().as_slice()
+            );
+        }
+    }
+
+    // 2. 120 Hz smoothly interpolates root, skeleton palette, and socket without mutating logical Pose.
+    {
+        let (mut world, actor, child, mut schedule) = build_scene();
+        let mut prev_root_x = None;
+        let mut prev_leg_world_x = None;
+        let mut prev_socket_world_x = None;
+        let mut solved_at_frame_2 = 0;
+        let mut skin_at_frame_2 = None;
+        for frame in 1..=10 {
+            world.ecs.resource_mut::<SimulationTime>().0 = 1. / 120.;
+            schedule.run(&mut world.ecs);
+            let clock = world.ecs.resource::<AnimationClock>();
+            let alpha = clock.render_alpha();
+            let tick = clock.tick;
+            if frame % 2 == 1 {
+                assert!((alpha - 0.5).abs() < 1e-4, "frame={frame} alpha={alpha}");
+            } else {
+                assert_eq!(alpha, 0., "frame={frame} alpha={alpha}");
+            }
+            let logical_pose = *world.ecs.get::<Pose>(actor).unwrap();
+            let animator = world.ecs.get::<RuntimeAnimator>(actor).unwrap();
+            let expected_logical = tick as f32 * AnimationClock::STEP;
+            assert!(
+                (logical_pose.translation[0] - expected_logical).abs() < 1e-5,
+                "logical Pose must stay on 60 Hz grid"
+            );
+            assert!(
+                (animator.player.globals()[2].w_axis.x - expected_logical).abs() < 1e-5,
+                "player.globals() must stay on 60 Hz grid"
+            );
+            let render_root_x = animator.render_root_pose().unwrap().translation[0];
+            let root_mat = Mat4::from(logical_pose.affine());
+            let skin = world.ecs.get::<SkinPose>(actor).unwrap();
+            let leg_world_x = (root_mat * skin.0[2]).w_axis.x;
+            let child_pose = *world.ecs.get::<Pose>(child).unwrap();
+            let socket_world_x = (root_mat * Mat4::from(child_pose.affine())).w_axis.x;
+            if frame == 2 {
+                solved_at_frame_2 = animator.solved;
+                skin_at_frame_2 = Some(skin.0.clone());
+            } else if frame == 3 {
+                // Sub-tick frame: solved count did not advance, yet SkinPose updated smoothly.
+                assert_eq!(animator.solved, solved_at_frame_2);
+                assert_ne!(skin.0.as_ref(), skin_at_frame_2.as_ref().unwrap().as_ref());
+            }
+            if frame >= 2 {
+                if let Some(prev) = prev_root_x {
+                    assert!(
+                        render_root_x > prev + 0.005,
+                        "frame={frame} prev={prev} next={render_root_x}"
+                    );
+                }
+                if let Some(prev) = prev_leg_world_x {
+                    assert!(
+                        leg_world_x > prev + 0.01,
+                        "frame={frame} prev={prev} next={leg_world_x}"
+                    );
+                }
+                if let Some(prev) = prev_socket_world_x {
+                    assert!(
+                        socket_world_x > prev + 0.01,
+                        "frame={frame} prev={prev} next={socket_world_x}"
+                    );
+                }
+                prev_root_x = Some(render_root_x);
+                prev_leg_world_x = Some(leg_world_x);
+                prev_socket_world_x = Some(socket_world_x);
+            }
+        }
+
+        // Teleport snaps immediately without interpolation trail.
+        world.ecs.get_mut::<Pose>(actor).unwrap().translation[0] = 25.;
+        world.ecs.resource_mut::<SimulationTime>().0 = 1. / 120.;
+        schedule.run(&mut world.ecs);
+        let animator = world.ecs.get::<RuntimeAnimator>(actor).unwrap();
+        assert!(!animator.is_render_continuous());
+        assert_eq!(animator.render_globals(), animator.player.globals());
+
+        // Restore continuity, then verify reset_pose_history() snaps immediately.
+        for _ in 0..2 {
+            schedule.run(&mut world.ecs);
+        }
+        assert!(
+            world
+                .ecs
+                .get::<RuntimeAnimator>(actor)
+                .unwrap()
+                .is_render_continuous()
+        );
+        world
+            .ecs
+            .get_mut::<RuntimeAnimator>(actor)
+            .unwrap()
+            .player
+            .reset_pose_history();
+        let animator = world.ecs.get::<RuntimeAnimator>(actor).unwrap();
+        assert_eq!(animator.render_globals(), animator.player.globals());
+        schedule.run(&mut world.ecs);
+        let animator = world.ecs.get::<RuntimeAnimator>(actor).unwrap();
+        assert!(!animator.is_render_continuous());
+        assert_eq!(animator.render_globals(), animator.player.globals());
+
+        // Restore continuity, then verify drive() bypasses interpolation cleanly.
+        for _ in 0..3 {
+            schedule.run(&mut world.ecs);
+        }
+        world
+            .ecs
+            .get_mut::<RuntimeAnimator>(actor)
+            .unwrap()
+            .drive(|p| p.sample_clip("move", 0.5))
+            .unwrap();
+        schedule.run(&mut world.ecs);
+        let animator = world.ecs.get::<RuntimeAnimator>(actor).unwrap();
+        assert_eq!(animator.render_globals(), animator.player.globals());
+        assert_eq!(
+            world.ecs.get::<SkinPose>(actor).unwrap().0.as_ref(),
+            animator.player.palette(0).unwrap().as_slice()
+        );
+
+        // Resume and pause: paused frame reports render_alpha == 0 and exact player.globals().
+        world
+            .ecs
+            .get_mut::<RuntimeAnimator>(actor)
+            .unwrap()
+            .resume_fixed_clock();
+        for _ in 0..3 {
+            schedule.run(&mut world.ecs);
+        }
+        world.ecs.resource_mut::<CharacterFrame>().playing = false;
+        schedule.run(&mut world.ecs);
+        assert_eq!(world.ecs.resource::<AnimationClock>().render_alpha(), 0.);
+        let animator = world.ecs.get::<RuntimeAnimator>(actor).unwrap();
+        assert_eq!(animator.render_globals(), animator.player.globals());
+    }
+
+    // 3. 144 Hz stays strictly monotonic even across frame 12 where remainder wraps to 0.
+    {
+        let (mut world, actor, _, mut schedule) = build_scene();
+        let mut prev_root_x = None;
+        let mut prev_leg_world_x = None;
+        for frame in 1..=16 {
+            world.ecs.resource_mut::<SimulationTime>().0 = 1. / 144.;
+            schedule.run(&mut world.ecs);
+            let animator = world.ecs.get::<RuntimeAnimator>(actor).unwrap();
+            if !animator.is_render_continuous() {
+                continue;
+            }
+            let logical_pose = *world.ecs.get::<Pose>(actor).unwrap();
+            let render_root_x = animator.render_root_pose().unwrap().translation[0];
+            let leg_world_x = (Mat4::from(logical_pose.affine())
+                * world.ecs.get::<SkinPose>(actor).unwrap().0[2])
+                .w_axis
+                .x;
+            if let Some(prev) = prev_root_x {
+                assert!(
+                    render_root_x > prev + 0.005,
+                    "144 Hz frame={frame} prev={prev} next={render_root_x}"
+                );
+            }
+            if let Some(prev) = prev_leg_world_x {
+                assert!(
+                    leg_world_x > prev + 0.01,
+                    "144 Hz frame={frame} prev={prev} next={leg_world_x}"
+                );
+            }
+            prev_root_x = Some(render_root_x);
+            prev_leg_world_x = Some(leg_world_x);
+        }
+        assert!(prev_root_x.is_some());
+    }
+}
+
+#[test]
+fn strided_actor_preserves_inertial_transition_when_stride_exceeds_duration() {
+    let store = assets();
+    let mut graph = source();
+    graph.pose_graph = Some(
+        serde_json::from_value(json!({"nodes":[
+            {"id":"base","kind":"machine","position":[0,0]},
+            {"id":"slot","kind":"slot","slot":"weapon","input":"base","position":[1,0]},
+            {"id":"smooth","kind":"inertial","duration":0.06,"input":"slot","position":[2,0]},
+            {"id":"out","kind":"output","input":"smooth","position":[3,0]}
+        ]}))
+        .unwrap(),
+    );
+    let program = Arc::new(Program::compile(graph).unwrap());
+    store.upsert_cooked_owned(GRAPH, CookedAsset::AnimationGraph((*program).clone()));
+
+    // Part A: ECS strided actor (stride = 4 -> 66.7 ms > 60 ms duration) wakes on transition.
+    let mut ecs = EcsWorld::new();
+    init(&mut ecs);
+    ecs.insert_resource(store.clone());
+    ecs.insert_resource(CharacterFrame {
+        instance: WorldInstanceId::next(),
+        playing: true,
+    });
+    ecs.insert_resource(SimulationTime(0.));
+    let mut cfg = CharacterAnimator::new(GRAPH);
+    cfg.stride = 4;
+    let entity = ecs.spawn((cfg, Visibility(true))).id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems((bind_characters, step_characters).chain());
+    schedule.run(&mut ecs);
+
+    ecs.resource_mut::<SimulationTime>().0 = AnimationClock::STEP;
+    for _ in 0..8 {
+        schedule.run(&mut ecs);
+    }
+    let before = ecs.get::<RuntimeAnimator>(entity).unwrap();
+    assert_eq!(before.solved, 3); // bind + tick 4 + tick 8
+    assert_eq!(before.player.quality().unwrap().inertia, 0.);
+
+    // Start an upstream slot action on a non-stride tick (tick 9).
+    ecs.get_mut::<RuntimeAnimator>(entity)
+        .unwrap()
+        .player
+        .play("fire")
+        .unwrap();
+    schedule.run(&mut ecs);
+    let after = ecs.get::<RuntimeAnimator>(entity).unwrap();
+    assert_eq!(after.solved, 4);
+    let inertia = after.player.quality().unwrap().inertia;
+    assert!(inertia > 0.5 && inertia < 1.0, "inertia={inertia}");
+
+    // Part B: standalone Player skipping 4 ticks (dt = 66.7 ms > 60 ms) where the
+    // transition occurred 2 ticks prior (age = 33.3 ms < 60 ms) still blends smoothly.
+    let mut p = Player::from_store(program, &store).unwrap();
+    p.advance(0.).unwrap();
+    p.solve().unwrap();
+    for _ in 0..4 {
+        p.advance(AnimationClock::STEP).unwrap();
+    }
+    p.solve().unwrap();
+    assert_eq!(p.quality().unwrap().inertia, 0.);
+    for _ in 0..2 {
+        p.advance(AnimationClock::STEP).unwrap();
+    }
+    p.play("fire").unwrap();
+    for _ in 0..2 {
+        p.advance(AnimationClock::STEP).unwrap();
+    }
+    p.solve().unwrap();
+    let late_inertia = p.quality().unwrap().inertia;
+    assert!(
+        late_inertia > 0.25 && late_inertia < 0.6,
+        "late_inertia={late_inertia}"
+    );
+}
+
+#[test]
+fn place_feet_transforms_slope_normal_accurately_under_non_uniform_scale() {
+    use crate::{ecs::Entity, foundation::Transform};
+
+    struct SlopeController(Vec3);
+    impl CharacterController for SlopeController {
+        fn move_root(&self, _: Entity, _: &mut Transform, _: Motion, _: f32) {}
+        fn ground(&self, _: Entity, position: Vec3) -> Option<GroundHit> {
+            Some(GroundHit {
+                position: position.with_y(position.z + 0.05),
+                normal: self.0,
+            })
+        }
+    }
+
+    let store = assets();
+    let (_, mesh) = store.get_mesh_by_uid(MESH).unwrap();
+    let mut rig = mesh.binding.as_ref().unwrap().rig.clone();
+    rig.nodes[1].translation = [0., -1., 0.];
+    rig.nodes[2].translation = [0., -1., 0.];
+    rig.nodes[2].parent = Some(1);
+    let (_, program) = store.get_animation_graph_by_uid(GRAPH).unwrap();
+    let clips = [MOVE, FIRE].map(|uid| store.get_animation_by_uid(uid).unwrap().1);
+    let feet = FootPlacement(vec![Foot {
+        thigh: "hip".into(),
+        shin: "arm".into(),
+        ankle: "leg".into(),
+        pole: Vec3::Z,
+        weight: 1.,
+        max_distance: 0.75,
+        sole_height: 0.05,
+    }]);
+    let slope_normal = Vec3::new(0., 1., -1.).normalize();
+    let controller = SlopeController(slope_normal);
+    let actor = EcsWorld::new().spawn_empty().id();
+
+    for scale in [Vec3::new(1.0, 0.5, 2.0), Vec3::new(-1.0, 0.5, 2.0)] {
+        let mut p = Player::new(program.clone(), &rig, clips.to_vec()).unwrap();
+        let model = Mat4::from_scale_rotation_translation(scale, glam::Quat::IDENTITY, Vec3::Y);
+        p.solve().unwrap();
+        p.place_feet(actor, model, &controller, &feet).unwrap();
+        let ankle = p.globals()[2];
+        let x_world = model.transform_vector3(ankle.x_axis.truncate()).normalize();
+        let y_world = model.transform_vector3(ankle.y_axis.truncate()).normalize();
+        let z_world = model.transform_vector3(ankle.z_axis.truncate()).normalize();
+        assert!(x_world.dot(slope_normal).abs() < 1e-4, "scale={scale:?}");
+        assert!(z_world.dot(slope_normal).abs() < 1e-4, "scale={scale:?}");
+        assert!(y_world.dot(slope_normal) > 0.2, "scale={scale:?}");
+    }
+}
+
+#[test]
+fn hot_path_skips_event_origin_reuses_probe_and_updates_skin_pose_in_place() {
+    use crate::{
+        ecs::DetectChanges,
+        foundation::WorldId,
+        render::skinning::SkinPose,
+        residency::{AssetLifecycleManager, GpuResidencyEvent},
+        scene::{
+            MeshRenderer, World,
+            components::MeshRendererSpec,
+            hierarchy::propagate_transforms,
+            streaming::lod_cut::{MeshBinding, step_lod_residency_and_cut},
+        },
+    };
+
+    let store = assets();
+    let mut graph = source();
+    let second = &mut graph.clips[1].events[0];
+    second.time = 0.012;
+    let mut first = second.clone();
+    first.time = 0.004;
+    graph.clips[1].events.insert(0, first);
+    store.upsert_cooked_owned(
+        GRAPH,
+        CookedAsset::AnimationGraph(Program::compile(graph).unwrap()),
+    );
+
+    let mut world = World::new(WorldId(1));
+    let mut lifecycle = AssetLifecycleManager::default();
+    init(&mut world.ecs);
+    world.ecs.insert_resource(CharacterFrame {
+        instance: world.instance_id,
+        playing: true,
+    });
+    world.ecs.insert_resource(SimulationTime(0.));
+    world.ecs.insert_resource(store.clone());
+    let actor = world
+        .ecs
+        .spawn((
+            CharacterAnimator::new(GRAPH),
+            Pose::default(),
+            Visibility(true),
+        ))
+        .id();
+    MeshRenderer::install_geometry(&mut world.ecs, actor, MeshRendererSpec::new(MESH)).unwrap();
+    lifecycle.on_gpu_event(GpuResidencyEvent::Ready {
+        uid: MESH,
+        kind: ResourceKind::Mesh,
+        version: 1,
+        vram_bytes: 1024,
+    });
+    propagate_transforms(&mut world.ecs, world.last_sync_tick);
+    step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
+
+    let mut schedule = Schedule::default();
+    schedule.add_systems((bind_characters, step_characters, commit_palettes).chain());
+    schedule.run(&mut world.ecs);
+    assert!(
+        world
+            .ecs
+            .entity(actor)
+            .get_ref::<SkinPose>()
+            .unwrap()
+            .is_added()
+    );
+
+    // Ordinary base locomotion ticks neither clone EventOrigin nor allocate a probe,
+    // and commit_palettes mutates SkinPose in place without re-inserting it.
+    world.ecs.resource_mut::<SimulationTime>().0 = AnimationClock::STEP;
+    for _ in 0..8 {
+        world.ecs.clear_trackers();
+        schedule.run(&mut world.ecs);
+        let skin = world.ecs.entity(actor).get_ref::<SkinPose>().unwrap();
+        assert!(skin.is_changed());
+        assert!(!skin.is_added());
+        let displayed = &world
+            .ecs
+            .get::<MeshBinding>(actor)
+            .unwrap()
+            .1
+            .as_ref()
+            .unwrap()
+            .0;
+        assert!(Arc::ptr_eq(&skin.0, displayed));
+        let animator = world.ecs.get::<RuntimeAnimator>(actor).unwrap();
+        assert!(!animator.has_cached_event_origin());
+        assert!(animator.event_probe_ptr().is_none());
+    }
+
+    // Zero-step frame leaves SkinPose clean.
+    world.ecs.clear_trackers();
+    world.ecs.resource_mut::<SimulationTime>().0 = 0.;
+    schedule.run(&mut world.ecs);
+    assert!(
+        !world
+            .ecs
+            .entity(actor)
+            .get_ref::<SkinPose>()
+            .unwrap()
+            .is_changed()
+    );
+
+    // Multiple socket events across frames reuse the single scratch Player probe.
+    world.ecs.resource_mut::<SimulationTime>().0 = AnimationClock::STEP;
+    world
+        .ecs
+        .get_mut::<RuntimeAnimator>(actor)
+        .unwrap()
+        .player
+        .play("fire")
+        .unwrap();
+    schedule.run(&mut world.ecs);
+    assert_eq!(world.ecs.resource::<AnimationBudget>().event_solves, 2);
+    let probe_ptr = world
+        .ecs
+        .get::<RuntimeAnimator>(actor)
+        .unwrap()
+        .event_probe_ptr()
+        .expect("probe allocated on first socket event");
+
+    world
+        .ecs
+        .get_mut::<RuntimeAnimator>(actor)
+        .unwrap()
+        .player
+        .play("fire")
+        .unwrap();
+    schedule.run(&mut world.ecs);
+    assert_eq!(world.ecs.resource::<AnimationBudget>().event_solves, 2);
+    assert_eq!(
+        world
+            .ecs
+            .get::<RuntimeAnimator>(actor)
+            .unwrap()
+            .event_probe_ptr(),
+        Some(probe_ptr)
+    );
 }

@@ -16,7 +16,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-use blend::Pose;
+pub(super) use blend::{Point, Pose};
 use sync::{duration, local_time};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -25,16 +25,16 @@ pub struct Program {
     pub actions: ActionPlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pose_plan: Option<Vec<PoseInstruction>>,
-    parameters: BTreeMap<String, usize>,
-    initial: usize,
-    states: Vec<StatePlan>,
-    marker_origins: Vec<usize>,
+    pub(super) parameters: BTreeMap<String, usize>,
+    pub(super) initial: usize,
+    pub(super) states: Vec<StatePlan>,
+    pub(super) marker_origins: Vec<usize>,
     #[serde(default)]
-    poses: Vec<Pose>,
+    pub(super) poses: Vec<Pose>,
     #[serde(default)]
-    group_exits: Vec<Vec<Exit>>,
+    pub(super) group_exits: Vec<Vec<Exit>>,
     #[serde(default)]
-    global_exits: Vec<Exit>,
+    pub(super) global_exits: Vec<Exit>,
 }
 
 /// The source index preserves node identity for the editor and diagnostics.
@@ -86,22 +86,22 @@ pub(crate) enum PoseOp {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct StatePlan {
-    pose: Pose,
-    exits: Vec<Exit>,
+pub(super) struct StatePlan {
+    pub(super) pose: Pose,
+    pub(super) exits: Vec<Exit>,
     /// Indices into source.groups in root-to-leaf order.
     #[serde(default)]
-    groups: Vec<usize>,
+    pub(super) groups: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Exit {
-    target: usize,
-    duration: f32,
-    phase: f32,
-    conditions: Vec<Predicate>,
+pub(super) struct Exit {
+    pub(super) target: usize,
+    pub(super) duration: f32,
+    pub(super) phase: f32,
+    pub(super) conditions: Vec<Predicate>,
     #[serde(default)]
-    interrupt: bool,
+    pub(super) interrupt: bool,
 }
 
 impl Program {
@@ -128,10 +128,10 @@ impl Program {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Predicate {
-    input: usize,
-    op: Op,
-    value: Value,
+pub(super) struct Predicate {
+    pub(super) input: usize,
+    pub(super) op: Op,
+    pub(super) value: Value,
 }
 
 impl Predicate {

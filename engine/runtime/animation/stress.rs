@@ -490,14 +490,20 @@ fn animation_scene_matrix() {
                     scene.cache.commit(frame);
                 });
                 let stats = scene.cache.stats;
-                assert_eq!((stats.instances, stats.dispatches), (2 * count, count));
-                assert_eq!(stats.palette_bytes as usize, count * BONES * 64);
-                let uploads = scene.device.buffer_uploads.borrow();
-                assert_eq!(uploads.len(), count);
+                let expected_dispatches = if n == 0 { count } else { quota };
                 assert_eq!(
-                    uploads.iter().map(|u| u.2).sum::<usize>(),
-                    stats.palette_bytes as usize
+                    (stats.instances, stats.dispatches),
+                    (2 * count, expected_dispatches)
                 );
+                assert_eq!(
+                    stats.palette_bytes as usize,
+                    expected_dispatches * BONES * 64
+                );
+                let uploads = scene.device.buffer_uploads.borrow();
+                assert_eq!(uploads.len(), if expected_dispatches > 0 { 2 } else { 0 });
+                if expected_dispatches > 0 {
+                    assert_eq!(uploads[0].2, stats.palette_bytes as usize);
+                }
                 let budget = scene.world.ecs.resource::<AnimationBudget>();
                 assert_eq!(
                     (budget.active, budget.solved, budget.bones),

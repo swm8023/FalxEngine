@@ -2,16 +2,16 @@ use super::compile::{Names, resolve};
 use super::*;
 use arrayvec::ArrayVec;
 
-type Position = [f64; 2];
+pub(in crate::animation) type Position = [f64; 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct Point {
-    clip: usize,
-    position: Position,
+pub(in crate::animation) struct Point {
+    pub(in crate::animation) clip: usize,
+    pub(in crate::animation) position: Position,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) enum Pose {
+pub(in crate::animation) enum Pose {
     /// Direct index of the concrete pose. All alias links are folded at Cook.
     Shared(usize),
     Clip(usize),

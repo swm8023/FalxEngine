@@ -51,7 +51,8 @@ impl SystemPipelineState {
 
 #[derive(Default)]
 struct RoleVariantIndex {
-    is_builtin: bool,
+    /// 2 = built-in non-surface/system shader, 1 = built-in surface shader, 0 = project shader.
+    priority: u8,
     shader_idx: u16,
     scope_keywords: Vec<String>,
     declared_keywords: HashSet<String>,
@@ -122,9 +123,19 @@ impl ShaderIndex {
 
         for (s_i, shader) in library.shaders.iter().enumerate() {
             let shader_idx = s_i as u16;
-            let is_builtin = shader.path.starts_with("engine/")
-                || shader.uid == builtin_uids::lit_shader()
-                || shader.uid == builtin_uids::unlit_shader();
+            let is_builtin_surface = shader.uid == builtin_uids::lit_shader()
+                || shader.uid == builtin_uids::unlit_shader()
+                || shader.path.starts_with("engine/surface/")
+                || shader.path == "engine/lit.shader.toml"
+                || shader.path == "engine/unlit.shader.toml";
+            let is_builtin = is_builtin_surface || shader.path.starts_with("engine/");
+            let role_priority = if is_builtin && !is_builtin_surface {
+                2u8
+            } else if is_builtin {
+                1u8
+            } else {
+                0u8
+            };
             let mut rec = ShaderRecord {
                 shading_model: shader.shading_model,
                 inferred_pass_keywords: shader.inferred_pass_keywords.clone(),
@@ -155,39 +166,31 @@ impl ShaderIndex {
                         .or_insert(pair);
                 }
 
-                let entry = idx
-                    .role_variants
-                    .entry(v.role.clone())
-                    .or_insert_with(|| RoleVariantIndex {
-                        is_builtin,
-                        shader_idx,
-                        scope_keywords: shader
-                            .inferred_pass_keywords
-                            .get(&v.pass)
-                            .cloned()
-                            .unwrap_or_default(),
-                        declared_keywords: shader
-                            .default_keywords
-                            .keys()
-                            .cloned()
-                            .collect(),
-                        default_keywords: shader.default_keywords.clone(),
-                        by_values: HashMap::new(),
-                    });
-                if is_builtin && !entry.is_builtin {
+                let entry =
+                    idx.role_variants
+                        .entry(v.role.clone())
+                        .or_insert_with(|| RoleVariantIndex {
+                            priority: role_priority,
+                            shader_idx,
+                            scope_keywords: shader
+                                .inferred_pass_keywords
+                                .get(&v.pass)
+                                .cloned()
+                                .unwrap_or_default(),
+                            declared_keywords: shader.default_keywords.keys().cloned().collect(),
+                            default_keywords: shader.default_keywords.clone(),
+                            by_values: HashMap::new(),
+                        });
+                if role_priority > entry.priority {
                     *entry = RoleVariantIndex {
-                        is_builtin: true,
+                        priority: role_priority,
                         shader_idx,
                         scope_keywords: shader
                             .inferred_pass_keywords
                             .get(&v.pass)
                             .cloned()
                             .unwrap_or_default(),
-                        declared_keywords: shader
-                            .default_keywords
-                            .keys()
-                            .cloned()
-                            .collect(),
+                        declared_keywords: shader.default_keywords.keys().cloned().collect(),
                         default_keywords: shader.default_keywords.clone(),
                         by_values: HashMap::new(),
                     };
@@ -1020,20 +1023,24 @@ impl ShaderIndex {
                         })
                 } else {
                     // STRICT GATING: active WPO / AlphaClip / PDO MUST run its own synthesized pass!
-                    let pass_name = match pass_tag {
-                        PassTag::PreDepth => "pre_depth",
-                        PassTag::PlanarDepth => "planar",
-                        PassTag::Velocity => "velocity",
+                    let overrides = [("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask))];
+                    match pass_tag {
+                        PassTag::PreDepth => {
+                            sid.and_then(|s| lookup(s, "pre_depth", &overrides).map(|v| (s, v)))
+                        }
+                        PassTag::PlanarDepth => {
+                            sid.and_then(|s| lookup(s, "planar", &overrides).map(|v| (s, v)))
+                        }
+                        PassTag::Velocity if is_skinned => sid.and_then(|s| {
+                            lookup(s, "velocity_skinned", &overrides)
+                                .or_else(|| lookup(s, "velocity", &overrides))
+                                .map(|v| (s, v))
+                        }),
+                        PassTag::Velocity => {
+                            sid.and_then(|s| lookup(s, "velocity", &overrides).map(|v| (s, v)))
+                        }
                         _ => unreachable!(),
-                    };
-                    sid.and_then(|s| {
-                        lookup(
-                            s,
-                            pass_name,
-                            &[("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask))],
-                        )
-                        .map(|v| (s, v))
-                    })
+                    }
                 };
                 let color = if pass_tag == PassTag::Velocity {
                     Some(color_format.unwrap_or(SCENE_COLOR))
@@ -1353,6 +1360,10 @@ mod tests {
                     "velocity".into(),
                     vec!["USE_ALPHA_MASK".into(), "USE_WIND".into()],
                 ),
+                (
+                    "velocity_skinned".into(),
+                    vec!["USE_ALPHA_MASK".into(), "USE_WIND".into()],
+                ),
             ]),
             default_keywords: k_off.clone(),
             variants: vec![
@@ -1411,6 +1422,27 @@ mod tests {
                     k_on.clone(),
                     &wind_scope,
                     wpo_caps.clone(),
+                ),
+                mk_variant(
+                    "velocity",
+                    "velocity_mask",
+                    k_mask.clone(),
+                    &wind_scope,
+                    mask_caps.clone(),
+                ),
+                mk_variant(
+                    "velocity_skinned",
+                    "velocity_skinned_opaque",
+                    k_on,
+                    &wind_scope,
+                    wpo_caps,
+                ),
+                mk_variant(
+                    "velocity_skinned",
+                    "velocity_skinned_opaque",
+                    k_mask,
+                    &wind_scope,
+                    mask_caps,
                 ),
             ],
             ..Default::default()
@@ -1520,8 +1552,28 @@ mod tests {
                 "active WPO must run its own synthesized {tag:?} pass"
             );
         }
+        // Active WPO + skinned -> routes to WindFoliage's own synthesized `velocity_skinned` pass!
+        let v_wpo_skinned = index
+            .resolve_pass_v2(
+                wind_uid,
+                PassTag::Velocity,
+                &kw_on,
+                rs_opaque,
+                true,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(lib.shaders[v_wpo_skinned.shader_idx as usize].uid, wind_uid);
+        let v_wpo_skinned_var = &lib.shaders[v_wpo_skinned.shader_idx as usize].variants
+            [v_wpo_skinned.variant_idx as usize];
+        assert_eq!(v_wpo_skinned_var.pass, "velocity_skinned");
+        assert_eq!(v_wpo_skinned_var.role, "velocity_skinned_opaque");
 
-        // 3. AlphaMask -> NEVER falls back to Default Shadow; runs WindFoliage's own shadow_mask pass!
+        // 3. AlphaMask -> NEVER falls back to Default Shadow/Velocity; runs WindFoliage's own passes!
         let s_mask = index
             .resolve_pass_v2(
                 wind_uid,
@@ -1538,6 +1590,33 @@ mod tests {
             .unwrap();
         assert_eq!(lib.shaders[s_mask.shader_idx as usize].uid, wind_uid);
         assert_eq!(s_mask.cull, gfx::CullMode::None);
+
+        let v_mask_skinned = index
+            .resolve_pass_v2(
+                wind_uid,
+                PassTag::Velocity,
+                &kw_off,
+                rs_mask,
+                true,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lib.shaders[v_mask_skinned.shader_idx as usize].uid,
+            wind_uid
+        );
+        let v_mask_skinned_var = &lib.shaders[v_mask_skinned.shader_idx as usize].variants
+            [v_mask_skinned.variant_idx as usize];
+        assert_eq!(v_mask_skinned_var.pass, "velocity_skinned");
+        assert_eq!(v_mask_skinned_var.role, "velocity_skinned_opaque");
+        assert_eq!(
+            v_mask_skinned_var.values.get("USE_ALPHA_MASK"),
+            Some(&VariantValue::Bool(true))
+        );
 
         // 4. CustomForward never supports Deferred
         assert!(
@@ -1646,5 +1725,192 @@ mod tests {
             .fullscreen_key("tone_map", gfx::Format::Rgba8, &[("OUTPUT_SRGB", VariantValue::Int(1))])
             .unwrap_err();
         assert!(err.0.contains("type mismatch") || err.0.contains("OUTPUT_SRGB"), "got: {}", err.0);
+    }
+
+    #[test]
+    fn synthesized_velocity_skinned_material_cache_fallback_and_system_priority() {
+        let mut lib = ShaderLibraryV2::default();
+        lib.intern_blob(StageBlob::from_wgsl(String::new()));
+
+        let mut mask_caps = ShaderCapabilities {
+            shading_model: ShadingModelId::DefaultLit,
+            has_alpha_clip: true,
+            ..Default::default()
+        };
+        mask_caps.recompute_fallback_gates(false);
+
+        let scope = ["USE_ALPHA_MASK"];
+        let k_mask = BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(true))]);
+        let k_off = BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]);
+
+        // Place StandardLit BEFORE engine/system/velocity to verify built-in system role priority.
+        lib.shaders.push(ShaderEntry {
+            uid: builtin_uids::lit_shader(),
+            path: "engine/surface/lit.shader.toml".into(),
+            name: "StandardLit".into(),
+            inferred_pass_keywords: BTreeMap::from([
+                ("forward".into(), vec!["USE_ALPHA_MASK".into()]),
+                ("velocity".into(), vec!["USE_ALPHA_MASK".into()]),
+                ("velocity_skinned".into(), vec!["USE_ALPHA_MASK".into()]),
+            ]),
+            default_keywords: k_off,
+            variants: vec![
+                mk_variant(
+                    "forward",
+                    "forward_opaque",
+                    k_mask.clone(),
+                    &scope,
+                    mask_caps.clone(),
+                ),
+                mk_variant(
+                    "velocity",
+                    "velocity_mask",
+                    k_mask.clone(),
+                    &scope,
+                    mask_caps.clone(),
+                ),
+                mk_variant(
+                    "velocity_skinned",
+                    "velocity_skinned_opaque",
+                    k_mask.clone(),
+                    &scope,
+                    mask_caps.clone(),
+                ),
+            ],
+            ..Default::default()
+        });
+
+        // Legacy/stripped shader without synthesized `velocity_skinned`: must fall back to `velocity`.
+        let legacy_uid = AssetUid::deterministic("falx.test", "/shaders/legacy_masked");
+        lib.shaders.push(ShaderEntry {
+            uid: legacy_uid,
+            path: "assets/shaders/legacy_masked.shader.toml".into(),
+            name: "LegacyMasked".into(),
+            inferred_pass_keywords: BTreeMap::from([
+                ("forward".into(), vec!["USE_ALPHA_MASK".into()]),
+                ("velocity".into(), vec!["USE_ALPHA_MASK".into()]),
+            ]),
+            default_keywords: k_mask.clone(),
+            variants: vec![
+                mk_variant(
+                    "forward",
+                    "forward_opaque",
+                    k_mask.clone(),
+                    &scope,
+                    mask_caps.clone(),
+                ),
+                mk_variant("velocity", "velocity_mask", k_mask, &scope, mask_caps),
+            ],
+            ..Default::default()
+        });
+
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.engine", "/shaders/velocity"),
+            path: "engine/system/velocity.shader.toml".into(),
+            name: "GeometryPrepass".into(),
+            variants: vec![
+                mk_variant(
+                    "velocity-opaque",
+                    "velocity_opaque",
+                    BTreeMap::new(),
+                    &[],
+                    Default::default(),
+                ),
+                mk_variant(
+                    "velocity-skinned-opaque",
+                    "velocity_skinned_opaque",
+                    BTreeMap::new(),
+                    &[],
+                    Default::default(),
+                ),
+            ],
+            ..Default::default()
+        });
+
+        let mut index = ShaderIndex::build(&lib);
+
+        // System role lookup resolves to `engine/system/velocity.shader.toml`, not StandardLit.
+        let (sys_sid, _) = index
+            .resolve_role_strict("velocity_skinned_opaque", &[])
+            .unwrap();
+        assert_eq!(
+            lib.shaders[sys_sid as usize].path,
+            "engine/system/velocity.shader.toml"
+        );
+
+        // One masked MaterialVariants caches `"velocity"` and `"velocity_skinned"` independently.
+        let mut mat = ResolvedMaterialV2::default_standard_lit();
+        mat.render_state.blend = MaterialBlendMode::Mask;
+        let mv = index.material_variants(&mat);
+        assert!(mv.passes.contains_key("velocity"));
+        assert!(mv.passes.contains_key("velocity_skinned"));
+        let rigid_key = index
+            .resolve_material_pass(
+                &mv,
+                PassTag::Velocity,
+                mat.render_state,
+                false,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let skinned_key = index
+            .resolve_material_pass(
+                &mv,
+                PassTag::Velocity,
+                mat.render_state,
+                true,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lib.shaders[rigid_key.shader_idx as usize].variants[rigid_key.variant_idx as usize]
+                .pass,
+            "velocity"
+        );
+        assert_eq!(
+            lib.shaders[skinned_key.shader_idx as usize].variants[skinned_key.variant_idx as usize]
+                .pass,
+            "velocity_skinned"
+        );
+        assert_eq!(
+            lib.shaders[skinned_key.shader_idx as usize].variants[skinned_key.variant_idx as usize]
+                .role,
+            "velocity_skinned_opaque"
+        );
+        assert_ne!(rigid_key.variant_idx, skinned_key.variant_idx);
+
+        // When `"velocity_skinned"` is absent, skinned non-fallback materials fall back to `"velocity"`.
+        let fallback_key = index
+            .resolve_pass_v2(
+                legacy_uid,
+                PassTag::Velocity,
+                &BTreeMap::new(),
+                mat.render_state,
+                true,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lib.shaders[fallback_key.shader_idx as usize].uid,
+            legacy_uid
+        );
+        assert_eq!(
+            lib.shaders[fallback_key.shader_idx as usize].variants
+                [fallback_key.variant_idx as usize]
+                .pass,
+            "velocity"
+        );
     }
 }

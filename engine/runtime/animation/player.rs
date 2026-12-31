@@ -26,6 +26,18 @@ pub(super) struct EventOrigin {
     history: locomotion::History,
 }
 
+impl EventOrigin {
+    pub(super) fn capture(&mut self, player: &Player) {
+        self.machine.clone_from(&player.machine);
+        self.timeline.clone_from(&player.timeline);
+        self.history.clone_from(&player.history);
+    }
+
+    pub(super) fn clear_history(&mut self) {
+        self.history.clear_shared();
+    }
+}
+
 /// Immutable and shared by actors bound to the same set of asset revisions.
 pub(crate) struct Bindings {
     pub program: Arc<Program>,
@@ -36,6 +48,8 @@ pub(crate) struct Bindings {
     sockets: Vec<(usize, Mat4)>,
     ik: IkTargets,
     has_socket_events: bool,
+    base_has_socket_events: bool,
+    slot_has_socket_events: Vec<bool>,
 }
 
 struct BoundClip {
@@ -110,15 +124,55 @@ impl Bindings {
             })
             .collect::<Result<_>>()?;
         let ik = super::constraints::bind_ik(&skeleton, &source.ik)?;
-        let has_socket_events = source
+        let clip_has_socket: Vec<bool> = source
             .clips
             .iter()
-            .flat_map(|c| &c.events)
-            .any(|e| e.socket.is_some());
+            .map(|c| c.events.iter().any(|e| e.socket.is_some()))
+            .collect();
+        let has_socket_events = clip_has_socket.iter().any(|&v| v);
+        let name_has_socket = |name: &str| {
+            source
+                .clips
+                .iter()
+                .position(|c| c.name == name)
+                .is_some_and(|i| clip_has_socket[i])
+        };
+        let pose_has_socket = |pose: &super::SourcePose| match pose {
+            super::SourcePose::Reference { .. } => false,
+            super::SourcePose::Clip { clip } => name_has_socket(clip),
+            super::SourcePose::Blend1d { samples, .. }
+            | super::SourcePose::Blend2d { samples, .. } => {
+                samples.iter().any(|s| name_has_socket(&s.clip))
+            }
+            super::SourcePose::Select { off, on, .. } => {
+                name_has_socket(off) || name_has_socket(on)
+            }
+        };
+        let base_has_socket_events = has_socket_events
+            && source
+                .states
+                .iter()
+                .chain(&source.poses)
+                .any(|state| pose_has_socket(&state.pose));
+        let mut slot_has_socket_events = vec![false; source.slots.len()];
+        if has_socket_events {
+            for action in &source.actions {
+                let has = name_has_socket(&action.clip)
+                    || action.segments.iter().any(|seg| name_has_socket(&seg.clip));
+                if has
+                    && let Some(slot_index) =
+                        source.slots.iter().position(|s| s.name == action.slot)
+                {
+                    slot_has_socket_events[slot_index] = true;
+                }
+            }
+        }
         Ok(Self {
             pipeline: pipeline::Pipeline::bind(&program, &skeleton)?,
             ik,
             has_socket_events,
+            base_has_socket_events,
+            slot_has_socket_events,
             program,
             skeleton,
             tracks,
@@ -195,6 +249,8 @@ pub struct Player {
     pipeline: pipeline::Instance,
     history: locomotion::History,
     tracks_sampled: usize,
+    had_active_socket_slot: bool,
+    reset_generation: u64,
     pub ik: IkTargets,
     foot_targets: IkTargets,
     pub events: Vec<Event>,
@@ -228,6 +284,8 @@ impl Player {
             pipeline: pipeline::Instance::new(&bindings.pipeline, rest),
             history: locomotion::History::default(),
             tracks_sampled: 0,
+            had_active_socket_slot: false,
+            reset_generation: 0,
             ik: bindings.ik.clone(),
             foot_targets: IkTargets::default(),
             events: Vec::new(),
@@ -288,16 +346,37 @@ impl Player {
         self.timeline.jump(&self.bindings.program, token, section)
     }
 
+    fn any_active_socket_slot(&self) -> bool {
+        self.bindings
+            .slot_has_socket_events
+            .iter()
+            .enumerate()
+            .any(|(slot, &has)| has && self.timeline.pose_identity(slot).is_some())
+    }
+
+    /// True if the upcoming `advance()` could possibly emit a socket-bearing notify.
+    /// Avoids cloning `Machine`/`Timeline`/`History` on ticks where only non-socket
+    /// base locomotion runs.
+    pub(super) fn may_emit_socket_event(&self) -> bool {
+        if !self.bindings.has_socket_events {
+            return false;
+        }
+        self.bindings.base_has_socket_events
+            || self.had_active_socket_slot
+            || self.any_active_socket_slot()
+    }
+
     /// Keep clocks and a shared handle to pre-step visual state. Only a socket
     /// event needs a second pose or a copy of the inertial and contact histories.
     pub(super) fn event_origin(&self) -> Option<EventOrigin> {
-        self.bindings.has_socket_events.then(|| EventOrigin {
+        self.may_emit_socket_event().then(|| EventOrigin {
             machine: self.machine.clone(),
             timeline: self.timeline.clone(),
             history: self.history.clone(),
         })
     }
 
+    #[cfg(test)]
     pub(super) fn event_probe(&self, origin: &EventOrigin, time: f32) -> Result<(Self, Motion)> {
         let mut probe = Self::bound(self.bindings.clone())?;
         probe.machine.clone_from(&origin.machine);
@@ -306,6 +385,28 @@ impl Player {
         probe.ik.clone_from(&self.ik);
         let motion = probe.advance(time)?;
         Ok((probe, motion))
+    }
+
+    /// Reuse a scratch `Player` allocation across socket event probes.
+    pub(super) fn reset_probe(
+        &self,
+        probe: &mut Option<Box<Self>>,
+        origin: &EventOrigin,
+        time: f32,
+    ) -> Result<Motion> {
+        let slot = match probe {
+            Some(existing) if Arc::ptr_eq(&existing.bindings, &self.bindings) => existing,
+            slot => slot.insert(Box::new(Self::bound(self.bindings.clone())?)),
+        };
+        slot.machine.clone_from(&origin.machine);
+        slot.timeline.clone_from(&origin.timeline);
+        slot.history.clone_from(&origin.history);
+        slot.ik.clone_from(&self.ik);
+        slot.advance(time)
+    }
+
+    pub(super) fn clear_shared_history(&mut self) {
+        self.history.clear_shared();
     }
 
     /// Return local motion intent. Only the controller may write a scene transform.
@@ -319,6 +420,10 @@ impl Player {
             .step(p, dt, base, &mut self.samples, &mut self.events)?;
         self.motion = self.root_motion()?;
         self.history.elapsed += dt;
+        if dt > 0. {
+            self.had_active_socket_slot = self.any_active_socket_slot();
+            self.track_inertial_changes(dt);
+        }
         Ok(self.motion)
     }
 
@@ -428,6 +533,11 @@ impl Player {
     /// Use after a teleport, respawn, or explicit timeline discontinuity.
     pub fn reset_pose_history(&mut self) {
         self.history = locomotion::History::default();
+        self.reset_generation = self.reset_generation.wrapping_add(1);
+    }
+
+    pub(super) fn reset_generation(&self) -> u64 {
+        self.reset_generation
     }
 
     fn solve_linear(&mut self) -> Result<()> {
@@ -493,6 +603,10 @@ impl Player {
     }
 
     pub fn socket(&self, name: &str) -> Option<Mat4> {
+        self.socket_from(name, &self.global)
+    }
+
+    pub(super) fn socket_from(&self, name: &str, globals: &[Mat4]) -> Option<Mat4> {
         let i = self
             .program()
             .source
@@ -500,7 +614,7 @@ impl Player {
             .iter()
             .position(|s| s.name == name)?;
         let (bone, offset) = self.bindings.sockets[i];
-        Some(self.global[bone] * offset)
+        Some(*globals.get(bone)? * offset)
     }
 
     pub fn palette(&self, skin: usize) -> Result<Vec<Mat4>> {
@@ -522,14 +636,22 @@ impl Player {
     pub fn curve(&self, name: &str) -> Option<f32> {
         let mut value = 0.;
         let mut found = false;
+        let source = &self.program().source;
         for sample in &self.samples {
-            let clip = &self.program().source.clips[sample.clip];
+            if !sample.weight.is_finite() || sample.weight <= 0. {
+                continue;
+            }
+            let override_slot = sample.slot.is_some_and(|slot| !source.slots[slot].additive);
+            let clip = &source.clips[sample.clip];
             let Some(keys) = clip
                 .curves
                 .iter()
                 .find(|c| c.name == name && !c.keys.is_empty())
                 .map(|c| &c.keys)
             else {
+                if override_slot && found {
+                    value *= (1. - sample.weight).clamp(0., 1.);
+                }
                 continue;
             };
             let t = sample.time - clip.start;
@@ -542,11 +664,8 @@ impl Player {
                 0.
             };
             let y = a[1] + u * (b[1] - a[1]);
-            if sample
-                .slot
-                .is_some_and(|slot| !self.program().source.slots[slot].additive)
-            {
-                value *= 1. - sample.weight;
+            if override_slot {
+                value *= (1. - sample.weight).clamp(0., 1.);
             }
             value += sample.weight * y;
             found = true;

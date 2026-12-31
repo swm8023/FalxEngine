@@ -4,6 +4,7 @@
 // Add --scenario for the playable range. Its README.md lists controls and checks.
 // --locomotion includes the range with P2 foot placement, steps and targeted rolls.
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -94,7 +95,9 @@ export async function createCharacterProject({ scenario = false, locomotion = fa
   await mkdir(scratch, { recursive: true });
   const project = await mkdtemp(join(scratch, "project-"));
   try {
-    await cp(join(root, "examples/small-scene"), project, {
+    const smallScene = [join(root, "examples/small-scene"), join(root, "../../examples/small-scene")]
+      .find(p => existsSync(p)) ?? join(root, "examples/small-scene");
+    await cp(smallScene, project, {
       recursive: true,
       filter: path => basename(path) !== ".falx",
     });

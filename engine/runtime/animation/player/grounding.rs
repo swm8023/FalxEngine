@@ -1,7 +1,7 @@
 //! Foot contacts live in the character root's parent space. The animated pose,
 //! contact thresholds, sole offsets and leg reach all use model units.
 use crate::{
-    animation::{GroundHit, IkTargets, Limb, PoseNodeKind, Skeleton},
+    animation::{GroundHit, IkTargets, Limb, PoseNodeKind, Skeleton, parent_normal_to_model},
     foundation::{Error, Result, ensure},
     rig::Local,
 };
@@ -9,6 +9,9 @@ use glam::{Mat3, Mat4, Vec3, Vec4};
 
 #[cfg(test)]
 mod tests;
+
+/// Default lock-in / release smoothing window for `Surface::World` contacts.
+pub(crate) const LOCK_BLEND_SECONDS: f32 = 0.045;
 
 #[derive(Clone, Copy)]
 struct Leg {
@@ -32,6 +35,7 @@ pub(crate) struct GroundRig {
     release: f32,
     max_distance: f32,
     max_pelvis: f32,
+    blend_seconds: f32,
 }
 
 impl GroundRig {
@@ -119,6 +123,7 @@ impl GroundRig {
             release: *release,
             max_distance: *max_distance,
             max_pelvis: *max_pelvis,
+            blend_seconds: LOCK_BLEND_SECONDS,
         })
     }
 }
@@ -129,10 +134,19 @@ struct Support {
     solved: Vec3,
 }
 
+#[derive(Clone, Copy, Default)]
+struct LegBlend {
+    weight: f32,
+    /// Parent-space contact point and unit normal retained while releasing so a
+    /// locked foot decays back to the animated swing without snapping.
+    last_target: Option<(Vec3, Option<Vec3>)>,
+}
+
 #[derive(Default, Clone, Copy)]
 struct Frame {
     origin: Option<Vec3>,
     feet: [Option<Support>; 2],
+    blends: [LegBlend; 2],
 }
 
 // Preallocate both slots even when cloning an instance with no current contacts.
@@ -171,7 +185,7 @@ struct Terrain<'a> {
 }
 
 impl Terrain<'_> {
-    fn contact(&self, leg: Leg, ankle: Vec3, last: Option<Support>) -> Option<(Vec3, Limb)> {
+    fn contact(&self, leg: Leg, ankle: Vec3, last: Option<Support>) -> Option<(Vec3, Vec3, Limb)> {
         // Only the uncorrected animation decides when a leg swings. A stair
         // or last frame's hip offset must not turn a planted foot into a swing.
         let height = ankle.y - leg.sole;
@@ -189,12 +203,12 @@ impl Terrain<'_> {
         }
         let origin = last.map_or(probe, |foot| foot.anchor.with_y(probe.y));
         let hit = (self.query)(origin)?;
-        let normal = hit.normal.try_normalize()?;
+        let parent_normal = hit.normal.try_normalize()?;
         // Reject walls, ceilings and slopes steeper than 60 degrees.
-        if !hit.position.is_finite() || normal.y < 0.5 {
+        if !hit.position.is_finite() || parent_normal.y < 0.5 {
             return None;
         }
-        let normal = (Mat3::from_mat4(self.model).transpose() * normal).try_normalize()?;
+        let normal = parent_normal_to_model(self.model, parent_normal)?;
         // Re-query at the anchored XZ, allowing the supporting surface to change height.
         let anchor = last.map_or(hit.position, |foot| foot.anchor.with_y(hit.position.y));
         let ankle_at = |point| {
@@ -208,6 +222,7 @@ impl Terrain<'_> {
         }
         Some((
             anchor,
+            parent_normal,
             Limb {
                 target,
                 normal: Some(normal),
@@ -215,24 +230,47 @@ impl Terrain<'_> {
             },
         ))
     }
+
+    fn release_limb(
+        &self,
+        leg: Leg,
+        last_target: (Vec3, Option<Vec3>),
+        weight: f32,
+    ) -> Option<Limb> {
+        let (anchor, parent_normal) = last_target;
+        let normal = parent_normal.and_then(|n| parent_normal_to_model(self.model, n));
+        let offset = normal.unwrap_or(Vec3::Y) * leg.sole;
+        let target = self.inverse.transform_point3(anchor) + offset;
+        if !target.is_finite() {
+            return None;
+        }
+        Some(Limb {
+            target,
+            normal,
+            weight,
+            ..leg.limb
+        })
+    }
 }
 
 /// Intersect the vertical hip travel allowed by both two-bone reach spheres.
-/// Prefer the average foot correction, subject to the more extended leg.
+/// Prefer the weighted average foot correction, subject to the more extended leg.
 struct PelvisRange {
     low: f32,
     high: f32,
     preferred: f32,
+    weight_sum: f32,
+    max_weight: f32,
 }
 
 impl PelvisRange {
-    fn include(&mut self, limb: &Limb, global: &[Mat4]) -> bool {
+    fn include(&mut self, limb: &Limb, target: Vec3, global: &[Mat4]) -> bool {
         let hip = global[limb.root].w_axis.truncate();
         let knee = global[limb.mid].w_axis.truncate();
         let ankle = global[limb.tip].w_axis.truncate();
         let a = hip.distance(knee);
         let b = knee.distance(ankle);
-        let offset = limb.target - hip;
+        let offset = target - hip;
         let horizontal = offset.with_y(0.).length();
         let reach = a + b;
         if !reach.is_finite() || a <= f32::EPSILON || b <= f32::EPSILON || horizontal > reach {
@@ -246,20 +284,29 @@ impl PelvisRange {
         } else {
             offset.y - span
         };
+        let w = limb.weight.clamp(0., 1.);
         self.low = self.low.max(low);
         self.high = self.high.min(offset.y + span);
-        self.preferred += limb.target.y - ankle.y;
+        self.preferred += (limb.target.y - ankle.y) * w;
+        self.weight_sum += w;
+        self.max_weight = self.max_weight.max(w);
         true
     }
 
-    fn correction(&self, count: usize, limit: f32) -> f32 {
+    fn correction(&self, limit: f32) -> f32 {
+        if self.weight_sum <= 0. {
+            return 0.;
+        }
         // With incompatible bounds (e.g. a tall step), prioritize avoiding
         // overextension. The IK solver clamps the remaining unreachable distance.
-        (self.preferred / count as f32)
-            .max(self.low)
-            .min(self.high)
-            .clamp(-limit, limit)
+        let average = (self.preferred / self.weight_sum) * self.max_weight;
+        average.max(self.low).min(self.high).clamp(-limit, limit)
     }
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
 }
 
 impl Grounding {
@@ -271,6 +318,11 @@ impl Grounding {
         self.slip = 0.;
         self.pelvis = 0.;
         self.locked = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn blend_weight(&self, leg: usize) -> f32 {
+        self.current.blends[leg].weight
     }
 
     pub(super) fn solve(
@@ -298,6 +350,8 @@ impl Grounding {
             low: -rig.max_pelvis,
             high: rig.max_pelvis,
             preferred: 0.,
+            weight_sum: 0.,
+            max_weight: 0.,
         };
         let model = match surface {
             Surface::World { model, .. } => model,
@@ -324,18 +378,72 @@ impl Grounding {
                         query: ground,
                         rig,
                     };
+                    let blend_step = if dt > 0. {
+                        if rig.blend_seconds > 0. {
+                            (dt / rig.blend_seconds).min(1.)
+                        } else {
+                            1.
+                        }
+                    } else {
+                        0.
+                    };
                     if !teleported {
                         for (i, &leg) in rig.legs.iter().enumerate() {
                             let ankle = global[leg.limb.tip].w_axis.truncate();
-                            if let Some((anchor, limb)) =
+                            let prev_blend = previous.blends[i];
+                            if let Some((anchor, parent_normal, mut limb)) =
                                 terrain.contact(leg, ankle, previous.feet[i])
-                                && range.include(&limb, global)
                             {
-                                next.feet[i] = Some(Support {
-                                    anchor,
-                                    solved: anchor,
-                                });
-                                targets.limbs.push(limb);
+                                let linear = if previous.origin.is_none() {
+                                    // Initial placement (or first solve after reset) locks
+                                    // immediately so a spawned actor does not float on frame 1.
+                                    1.
+                                } else if dt == 0. {
+                                    if previous.feet[i].is_some() {
+                                        prev_blend.weight
+                                    } else {
+                                        1.
+                                    }
+                                } else {
+                                    (prev_blend.weight + blend_step).min(1.)
+                                };
+                                limb.weight = smoothstep(linear);
+                                let effective = ankle.lerp(limb.target, limb.weight);
+                                if range.include(&limb, effective, global) {
+                                    next.feet[i] = Some(Support {
+                                        anchor,
+                                        solved: anchor,
+                                    });
+                                    next.blends[i] = LegBlend {
+                                        weight: linear,
+                                        last_target: Some((anchor, Some(parent_normal))),
+                                    };
+                                    if limb.weight > 0. {
+                                        targets.limbs.push(limb);
+                                    }
+                                    continue;
+                                }
+                            }
+                            let linear = if dt > 0. {
+                                (prev_blend.weight - blend_step).max(0.)
+                            } else {
+                                0.
+                            };
+                            if linear > 0.
+                                && let Some(last_target) = prev_blend.last_target
+                            {
+                                next.blends[i] = LegBlend {
+                                    weight: linear,
+                                    last_target: Some(last_target),
+                                };
+                                if let Some(limb) =
+                                    terrain.release_limb(leg, last_target, smoothstep(linear))
+                                {
+                                    let effective = ankle.lerp(limb.target, limb.weight);
+                                    if range.include(&limb, effective, global) {
+                                        targets.limbs.push(limb);
+                                    }
+                                }
                             }
                         }
                     }
@@ -344,7 +452,7 @@ impl Grounding {
                     for &leg in &rig.legs {
                         let ankle = global[leg.limb.tip].w_axis.truncate();
                         if let Some(limb) = rig.project(leg, ankle)
-                            && range.include(&limb, global)
+                            && range.include(&limb, limb.target, global)
                         {
                             targets.limbs.push(limb);
                         }
@@ -355,7 +463,7 @@ impl Grounding {
                 }
             }
             if !targets.limbs.is_empty() {
-                pelvis = range.correction(targets.limbs.len(), rig.max_pelvis);
+                pelvis = range.correction(rig.max_pelvis);
                 if pelvis != 0. {
                     let delta = to_local * (Vec3::Y * pelvis);
                     ensure(delta.is_finite(), "invalid pelvis correction")?;

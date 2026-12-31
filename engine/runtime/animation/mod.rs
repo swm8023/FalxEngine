@@ -1,4 +1,5 @@
 //! Character animation. Shared immutable plans, one mutable Player per actor.
+mod binary;
 mod character;
 mod constraints;
 mod controller;

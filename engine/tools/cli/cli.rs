@@ -3,6 +3,7 @@ mod android_build;
 mod export;
 mod gameplay;
 mod mesh_thumbnail;
+mod migrate_animation;
 mod migrate_materials;
 mod native_project;
 mod profiler_bridge;
@@ -43,6 +44,7 @@ enum Action {
     Pack,
     Inspect,
     Export,
+    MigrateAnimation,
     MigrateMaterials,
     ShaderAudit,
     Analyze,
@@ -111,6 +113,10 @@ impl Options {
                 args.next();
                 Action::Export
             }
+            Some("migrate-animation") => {
+                args.next();
+                Action::MigrateAnimation
+            }
             Some("migrate-materials") => {
                 args.next();
                 Action::MigrateMaterials
@@ -145,7 +151,11 @@ impl Options {
         while let Some(argument) = args.next() {
             match argument.to_str() {
                 Some("--debug") if action == Action::BuildEditorWin => result.debug_editor = true,
-                Some("--dry-run") if action == Action::MigrateMaterials => result.dry_run = true,
+                Some("--dry-run")
+                    if matches!(action, Action::MigrateAnimation | Action::MigrateMaterials) =>
+                {
+                    result.dry_run = true
+                }
                 Some("--json") if matches!(action, Action::ShaderAudit | Action::Analyze) => {
                     result.json = true
                 }
@@ -179,6 +189,7 @@ impl Options {
                             | Action::Pack
                             | Action::Inspect
                             | Action::Export
+                            | Action::MigrateAnimation
                             | Action::MigrateMaterials
                             | Action::ShaderAudit
                             | Action::Analyze
@@ -216,6 +227,7 @@ impl Options {
                             | Action::Pack
                             | Action::Inspect
                             | Action::Export
+                            | Action::MigrateAnimation
                             | Action::MigrateMaterials
                             | Action::ShaderAudit
                             | Action::Analyze
@@ -254,6 +266,13 @@ impl Options {
                             .parse()
                             .map_err(|_| "--profiler-port must be between 0 and 65535")?,
                     );
+                }
+                _ if action == Action::MigrateAnimation
+                    && !argument.to_string_lossy().starts_with('-')
+                    && result.project.is_none()
+                    && result.directory.is_none() =>
+                {
+                    result.project = Some(PathBuf::from(argument.as_os_str()));
                 }
                 _ => return Err(format!("unknown argument: {}", argument.to_string_lossy()).into()),
             }
@@ -296,6 +315,9 @@ impl Options {
                 "inspect requires --project <dir|zip> [--platform <web|dx12|vulkan|android>]"
                     .into(),
             );
+        }
+        if !result.help && action == Action::MigrateAnimation && project_path().is_none() {
+            return Err("migrate-animation requires <project-or-file> [--dry-run]".into());
         }
         if !result.help && action == Action::MigrateMaterials && project_path().is_none() {
             return Err("migrate-materials requires --project <dir> [--dry-run]".into());
@@ -354,7 +376,7 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run --release --locked -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Build and serve the static editor\n  cargo run --release --locked -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Same as the default command\n  cargo run --release --locked -- build-editor-win [--debug] [--directory DIR]                                     Build Windows x64 Editor (Release by default)\n  cargo run --release --locked -- build                                                           Build production editor files in dist/editor\n  cargo run --release --locked -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Serve an existing build\n  cargo run --release --locked -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run --release --locked -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run --release --locked -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n  cargo run --release --locked -- migrate-materials --project DIR [--dry-run]\n  cargo run --release --locked -- shader-audit --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run --release --locked -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Build and serve the static editor\n  cargo run --release --locked -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Same as the default command\n  cargo run --release --locked -- build-editor-win [--debug] [--directory DIR]                                     Build Windows x64 Editor (Release by default)\n  cargo run --release --locked -- build                                                           Build production editor files in dist/editor\n  cargo run --release --locked -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Serve an existing build\n  cargo run --release --locked -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run --release --locked -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run --release --locked -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n  cargo run --release --locked -- migrate-animation <project-or-file> [--dry-run]\n  cargo run --release --locked -- migrate-materials --project DIR [--dry-run]\n  cargo run --release --locked -- shader-audit --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
@@ -365,6 +387,18 @@ fn run() -> Result<()> {
     };
     let editor_directory = root.join("dist/editor");
     match options.action {
+        Action::MigrateAnimation => {
+            let source = options.project_source();
+            let report = migrate_animation::migrate_animation_target(&source, options.dry_run)?;
+            let mode = if options.dry_run { " [dry-run]" } else { "" };
+            println!(
+                "Animation migration{mode}: scanned={}, migrated={}, unchanged={}",
+                report.scanned, report.migrated, report.unchanged
+            );
+            for p in &report.migrated_paths {
+                println!("  migrated: {p}");
+            }
+        }
         Action::MigrateMaterials => {
             let source = options.project_source();
             let report = migrate_materials::migrate_project_materials(&source, options.dry_run)?;
@@ -768,6 +802,52 @@ mod tests {
             }
         }
         assert!(args(&["editor", "--cloud-server", "localhost"]).is_err());
+    }
+
+    #[test]
+    fn migrate_animation_arguments_validate() {
+        let positional = args(&["migrate-animation", "examples/demo"]).unwrap();
+        assert_eq!(positional.action, Action::MigrateAnimation);
+        assert_eq!(positional.project, Some(PathBuf::from("examples/demo")));
+        assert!(!positional.dry_run);
+
+        let dry = args(&[
+            "migrate-animation",
+            "assets/hero.animgraph.json",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(dry.action, Action::MigrateAnimation);
+        assert_eq!(
+            dry.project,
+            Some(PathBuf::from("assets/hero.animgraph.json"))
+        );
+        assert!(dry.dry_run);
+
+        let dry_first = args(&["migrate-animation", "--dry-run", "examples/demo"]).unwrap();
+        assert_eq!(dry_first.action, Action::MigrateAnimation);
+        assert_eq!(dry_first.project, Some(PathBuf::from("examples/demo")));
+        assert!(dry_first.dry_run);
+
+        let flagged = args(&[
+            "migrate-animation",
+            "--project",
+            "examples/demo",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(flagged.action, Action::MigrateAnimation);
+        assert_eq!(flagged.project, Some(PathBuf::from("examples/demo")));
+        assert!(flagged.dry_run);
+
+        let dir_flagged = args(&["migrate-animation", "--directory", "examples/demo"]).unwrap();
+        assert_eq!(dir_flagged.action, Action::MigrateAnimation);
+        assert_eq!(dir_flagged.directory, Some(PathBuf::from("examples/demo")));
+
+        assert!(args(&["migrate-animation"]).is_err());
+        assert!(args(&["migrate-animation", "a", "b"]).is_err());
+        assert!(args(&["migrate-animation", "a", "--unknown"]).is_err());
+        assert!(args(&["migrate-animation", "--help"]).unwrap().help);
     }
 
     #[test]

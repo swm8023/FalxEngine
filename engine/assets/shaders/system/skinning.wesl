@@ -8,6 +8,8 @@ struct Influence {
 @group(0) @binding(1) var<storage, read> influences: array<Influence>;
 @group(0) @binding(2) var<storage, read> palette: array<mat4x4f>;
 @group(0) @binding(3) var<storage, read_write> deformed: array<f32>;
+// params = (palette_offset_mats, vertex_count, influence_stride, flags [0 = LBS; reserved for DQS])
+@group(0) @binding(4) var<uniform> params: vec4u;
 
 fn read3(i: u32) -> vec3f {
     return vec3f(vertices[i], vertices[i+1u], vertices[i+2u]);
@@ -21,14 +23,17 @@ fn safe_unit(v: vec3f, fallback: vec3f) -> vec3f {
 @compute @workgroup_size(64)
 fn skin_main(@builtin(global_invocation_id) thread: vec3u) {
     let i = thread.x;
-    let count = arrayLength(&vertices) / 22u;
+    let count = params.y;
     if (i >= count) { return; }
-    let stride = arrayLength(&influences) / count;
+    let palette_offset = params.x;
+    let stride = params.z;
     var m: mat4x4f;
     for (var setIndex = 0u; setIndex < stride; setIndex++) {
         let v = influences[i*stride + setIndex];
-        m += palette[v.joints.x]*v.weights.x + palette[v.joints.y]*v.weights.y
-           + palette[v.joints.z]*v.weights.z + palette[v.joints.w]*v.weights.w;
+        m += palette[palette_offset + v.joints.x]*v.weights.x
+           + palette[palette_offset + v.joints.y]*v.weights.y
+           + palette[palette_offset + v.joints.z]*v.weights.z
+           + palette[palette_offset + v.joints.w]*v.weights.w;
     }
     let j = i * 22u;
     let pos = m * vec4f(read3(j), 1.0);

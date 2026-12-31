@@ -488,20 +488,34 @@ impl PbrRenderer {
         let run_result: Result<(gpu::SubmissionId, usize, usize, usize)> = (|| {
             let mut graph = self.rg_cache.begin_frame::<PipelineExecEnv<'_>>();
             graph.blackboard_mut().insert(frame_globals.clone());
-            // One job per shared pose. Each view imports dependencies on
-            // exactly its own skin outputs through its scoped blackboard.
-            let skin_outputs = crate::render::skinning::schedule(
-                &mut graph,
-                &self.shader_index,
-                device,
-                &mut skinning,
-            )?;
             let present_count = frame
                 .pbr_passes
                 .iter()
                 .filter(|p| p.target.kind == TargetKind::Present)
                 .count();
 
+            struct PreparedView<'a> {
+                view_idx: usize,
+                pass: &'a crate::render::pbr::PbrPass,
+                scope_name: String,
+                atlas: shadow::Atlas,
+                shadow_was_dirty: bool,
+                size: [u32; 2],
+                output_format: gfx::Format,
+                shadow_size: u32,
+                lights: crate::render::features::PackedLights,
+                has_transmitting: bool,
+                max_extra_passes: u16,
+                view_proj: glam::Mat4,
+                prepared: ViewPreparedData,
+                scene: SceneTextures,
+                visible_skin_slots: Vec<usize>,
+            }
+
+            // Phase 1: Prepare post/shadow/planar state and run early two-stage coarse culling
+            // across every view BEFORE scheduling GPU skinning, marking every skinning slot
+            // visible in any primary, dirty shadow, or planar capture frustum.
+            let mut prepared_views = Vec::with_capacity(views.len());
             for (view_idx, (pass, queued)) in frame.pbr_passes.iter().zip(views).enumerate() {
                 let output_format = match pass.target.kind {
                     TargetKind::Present => acquired
@@ -533,7 +547,7 @@ impl PbrRenderer {
                 };
 
                 let mut lights = collect_lights(pass, animation_seconds);
-                let (mut atlas, mut shadow_update) = shadow::Atlas::prepare(
+                let (atlas, mut shadow_update) = shadow::Atlas::prepare(
                     device,
                     self.atlases.get(&pass.view_key),
                     shadow_size,
@@ -549,59 +563,207 @@ impl PbrRenderer {
                     TargetKind::Present => format!("MainView_{view_idx}"),
                     TargetKind::Texture => format!("OffscreenView_{view_idx}"),
                 };
-                graph.with_scope(scope_name, |g| -> Result<()> {
-                    skin_outputs.bind_view(g, &queued.skinning);
-                    let shadow_atlas = atlas.import(g);
-                    let output_handle = g.import_texture(
-                        "Output",
-                        out_tex_opt,
-                        out_view,
-                        RgTextureDesc::d2(size[0], size[1], output_format),
-                        ResourceStateFlags::UNDEFINED,
-                        if pass.target.kind == TargetKind::Present {
-                            ResourceStateFlags::PRESENT
-                        } else {
-                            ResourceStateFlags::SHADER_READ_PS
-                        },
-                    );
-                    let scene_color_format = primary_scene_color_format(&device.capabilities());
-                    let scene_color = g.create_texture(
-                        "SceneColor",
-                        RgTextureDesc::d2(size[0], size[1], scene_color_format),
-                    );
-                    let depth =
-                        g.create_texture("SceneDepth", RgTextureDesc::d2(size[0], size[1], DEPTH));
 
-                    let mut scene = SceneTextures {
+                let shadow_atlas = atlas.import(&mut graph);
+                let output_handle = graph.import_texture(
+                    "Output",
+                    out_tex_opt,
+                    out_view,
+                    RgTextureDesc::d2(size[0], size[1], output_format),
+                    ResourceStateFlags::UNDEFINED,
+                    if pass.target.kind == TargetKind::Present {
+                        ResourceStateFlags::PRESENT
+                    } else {
+                        ResourceStateFlags::SHADER_READ_PS
+                    },
+                );
+                let scene_color_format = primary_scene_color_format(&device.capabilities());
+                let scene_color = graph.create_texture(
+                    "SceneColor",
+                    RgTextureDesc::d2(size[0], size[1], scene_color_format),
+                );
+                let depth =
+                    graph.create_texture("SceneDepth", RgTextureDesc::d2(size[0], size[1], DEPTH));
+
+                let mut scene = SceneTextures {
+                    size,
+                    output_format,
+                    scene_color_format,
+                    scene_color,
+                    depth,
+                    output: output_handle,
+                    shadow_atlas,
+                    prepass_depth: None,
+                    velocity: None,
+                    screen_ao: None,
+                    opaque_snapshot: None,
+                    ssr_history: None,
+                    planar_colors: Vec::new(),
+                    reuse_depth: false,
+                };
+                let aspect = size[0] as f32 / size[1].max(1) as f32;
+                // Acquired surfaces can differ from the requested dimensions. Only attachment
+                // sizes change, so all shader keys warmed before acquire remain valid.
+                let post_plan = queued.post.map(|plan| {
+                    if size == [pass.target.width, pass.target.height] {
+                        plan
+                    } else {
+                        let mut resized = post::Plan::new(&pass.post_process, size);
+                        resized.geometry = plan.geometry;
+                        resized
+                    }
+                });
+                let prev_post_state = self.post_states.get(&pass.view_key);
+                let shadow_was_dirty = shadow_update.is_some();
+                let mut view_ctx = ViewBuildContext {
+                    view_idx,
+                    device,
+                    shaders,
+                    shader_index: &self.shader_index,
+                    pipelines: &self.pipeline_cache,
+                    cache: &mut self.cache,
+                    resources: &mut frame_slot.resources,
+                    frame_lists: &mut frame_lists,
+                    pass,
+                    size,
+                    output_format,
+                    shadow_size,
+                    lights,
+                    has_transmitting: queued.transmitting,
+                    max_extra_passes: queued.max_extra_passes,
+                    view_proj: pass
+                        .camera
+                        .viewport_projection(aspect, pass.orthographic_height)
+                        .view_projection(),
+                    prepared: ViewPreparedData {
+                        lighting: queued.lighting,
+                        shadow_update: None,
+                        shadow_had_draws: atlas.had_draws,
+                        ..Default::default()
+                    },
+                };
+
+                // 1. Post plan, TAA jitter, and keyed cross-frame history import (finalizes view_proj).
+                if let Some(plan) = post_plan {
+                    crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::Post");
+                    post::prepare_view(
+                        &mut graph,
+                        &mut view_ctx,
+                        &mut scene,
+                        plan,
+                        prev_post_state,
+                    )?;
+                }
+
+                // 2. Early two-stage coarse culling (Stage 1: Primary + dirty Shadows; Stage 2: visible Planar)
+                //    plus Pass-level Group 0 resources (View / Sky / Planar captures).
+                let (captures, view_pass_data) = {
+                    crate::profile_scope!(
+                        crate::profiler::MODULE_CPU,
+                        "ViewPrepare::CullAndPassData"
+                    );
+                    view_ctx.frame_lists.prepare_view(
+                        view_idx,
+                        &mut graph,
+                        view_ctx.device,
+                        &self.parallel_runner,
+                        view_ctx.shader_index,
+                        view_ctx.pipelines,
+                        view_ctx.cache,
+                        view_ctx.resources,
+                        view_ctx.pass,
+                        &queued.meshes,
+                        queued.materials,
+                        queued.forward_only,
+                        &queued.lenses,
+                        view_ctx.size,
+                        view_ctx.shadow_size,
+                        &view_ctx.lights,
+                        view_ctx.view_proj,
+                        prev_post_state,
+                        view_ctx.prepared.post.as_ref(),
+                        shadow_update.as_mut(),
+                        enable_planar,
+                        animation_seconds,
+                        prev_animation_seconds,
+                        frame.number,
+                        &mut scene,
+                    )?
+                };
+                let visible_skin_slots = if !queued.skinning.is_empty()
+                    && let Some(cull) = view_ctx.frame_lists.view_cull(view_idx)
+                {
+                    skinning.mark_view_visible(pass.view_key, &pass.objects, cull)
+                } else {
+                    Vec::new()
+                };
+                view_ctx.prepared.shadow_update = shadow_update;
+                view_ctx.prepared.planar_captures = captures;
+                view_ctx.prepared.view_pass_data = Some(view_pass_data);
+                view_ctx.set_planar_color_handles(scene.planar_colors.clone());
+                if let Some(ui_pass) = frame.ui_pass_for(pass.target.id) {
+                    view_ctx.prepared.ui = ui::prepare_view_ui(
+                        view_ctx.device,
+                        view_ctx.shader_index,
+                        view_ctx.pipelines,
+                        view_ctx.cache,
+                        &mut self.ui_cache,
+                        view_ctx.resources,
+                        ui_pass,
                         size,
                         output_format,
-                        scene_color_format,
-                        scene_color,
-                        depth,
-                        output: output_handle,
-                        shadow_atlas,
-                        prepass_depth: None,
-                        velocity: None,
-                        screen_ao: None,
-                        opaque_snapshot: None,
-                        ssr_history: None,
-                        planar_colors: Vec::new(),
-                        reuse_depth: false,
-                    };
-                    let aspect = size[0] as f32 / size[1].max(1) as f32;
-                    // Acquired surfaces can differ from the requested dimensions. Only attachment
-                    // sizes change, so all shader keys warmed before acquire remain valid.
-                    let post_plan = queued.post.map(|plan| {
-                        if size == [pass.target.width, pass.target.height] {
-                            plan
-                        } else {
-                            let mut resized = post::Plan::new(&pass.post_process, size);
-                            resized.geometry = plan.geometry;
-                            resized
-                        }
-                    });
-                    let prev_post_state = self.post_states.get(&pass.view_key);
-                    let shadow_was_dirty = shadow_update.is_some();
+                    )?;
+                }
+
+                prepared_views.push(PreparedView {
+                    view_idx,
+                    pass,
+                    scope_name,
+                    atlas,
+                    shadow_was_dirty,
+                    size,
+                    output_format,
+                    shadow_size,
+                    lights: view_ctx.lights,
+                    has_transmitting: view_ctx.has_transmitting,
+                    max_extra_passes: view_ctx.max_extra_passes,
+                    view_proj: view_ctx.view_proj,
+                    prepared: view_ctx.prepared,
+                    scene,
+                    visible_skin_slots,
+                });
+            }
+
+            // Phase 2: Schedule one batched GPU skinning Compute Pass strictly for visible dirty
+            // jobs across all views, using a single shared frame palette upload.
+            let skin_outputs = crate::render::skinning::schedule(
+                &mut graph,
+                &self.shader_index,
+                device,
+                &mut skinning,
+            )?;
+
+            // Phase 3: Build per-view RenderGraph passes referencing only scheduled visible slots.
+            for pv in prepared_views {
+                let PreparedView {
+                    view_idx,
+                    pass,
+                    scope_name,
+                    mut atlas,
+                    shadow_was_dirty,
+                    size,
+                    output_format,
+                    shadow_size,
+                    lights,
+                    has_transmitting,
+                    max_extra_passes,
+                    view_proj,
+                    prepared,
+                    scene,
+                    visible_skin_slots,
+                } = pv;
+                graph.with_scope(scope_name, |g| -> Result<()> {
+                    skin_outputs.bind_view(g, &visible_skin_slots);
                     let mut view_ctx = ViewBuildContext {
                         view_idx,
                         device,
@@ -616,91 +778,11 @@ impl PbrRenderer {
                         output_format,
                         shadow_size,
                         lights,
-                        has_transmitting: queued.transmitting,
-                        max_extra_passes: queued.max_extra_passes,
-                        view_proj: pass
-                            .camera
-                            .viewport_projection(aspect, pass.orthographic_height)
-                            .view_projection(),
-                        prepared: ViewPreparedData {
-                            lighting: queued.lighting,
-                            shadow_update: None,
-                            shadow_had_draws: atlas.had_draws,
-                            ..Default::default()
-                        },
+                        has_transmitting,
+                        max_extra_passes,
+                        view_proj,
+                        prepared,
                     };
-
-                    // 1. Post plan, TAA jitter, and keyed cross-frame history import (finalizes view_proj).
-                    if let Some(plan) = post_plan {
-                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::Post");
-                        post::prepare_view(g, &mut view_ctx, &mut scene, plan, prev_post_state)?;
-                    }
-
-                    // 2. Early two-stage coarse culling (Stage 1: Primary + dirty Shadows; Stage 2: visible Planar)
-                    //    plus Pass-level Group 0 resources (View / Sky / Planar captures).
-                    let (captures, view_pass_data) = {
-                        crate::profile_scope!(
-                            crate::profiler::MODULE_CPU,
-                            "ViewPrepare::CullAndPassData"
-                        );
-                        view_ctx.frame_lists.prepare_view(
-                            view_idx,
-                            g,
-                            view_ctx.device,
-                            &self.parallel_runner,
-                            view_ctx.shader_index,
-                            view_ctx.pipelines,
-                            view_ctx.cache,
-                            view_ctx.resources,
-                            view_ctx.pass,
-                            &queued.meshes,
-                            queued.materials,
-                            queued.forward_only,
-                            &queued.lenses,
-                            view_ctx.size,
-                            view_ctx.shadow_size,
-                            &view_ctx.lights,
-                            view_ctx.view_proj,
-                            prev_post_state,
-                            view_ctx.prepared.post.as_ref(),
-                            shadow_update.as_mut(),
-                            enable_planar,
-                            animation_seconds,
-                            prev_animation_seconds,
-                            frame.number,
-                            &mut scene,
-                        )?
-                    };
-                    if !queued.skinning.is_empty()
-                        && let Some(primary) = view_ctx
-                            .frame_lists
-                            .view_cull(view_idx)
-                            .and_then(|v| v.primary())
-                    {
-                        skinning.mark_visible(
-                            pass.view_key,
-                            &pass.objects,
-                            &primary.visible_objects,
-                        );
-                    }
-                    view_ctx.prepared.shadow_update = shadow_update;
-                    view_ctx.prepared.planar_captures = captures;
-                    view_ctx.prepared.view_pass_data = Some(view_pass_data);
-                    view_ctx.set_planar_color_handles(scene.planar_colors.clone());
-                    if let Some(ui_pass) = frame.ui_pass_for(pass.target.id) {
-                        view_ctx.prepared.ui = ui::prepare_view_ui(
-                            view_ctx.device,
-                            view_ctx.shader_index,
-                            view_ctx.pipelines,
-                            view_ctx.cache,
-                            &mut self.ui_cache,
-                            view_ctx.resources,
-                            ui_pass,
-                            size,
-                            output_format,
-                        )?;
-                    }
-
                     // 3. Setup phase: features register RendererListFilters & RenderGraph passes.
                     {
                         crate::profile_scope!(

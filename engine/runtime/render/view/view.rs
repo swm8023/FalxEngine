@@ -21,6 +21,7 @@ pub(crate) struct PreparedMesh {
     /// A conservative local and world bound exists for this exact vertex stream.
     pub cullable: bool,
     pub standard_vertices: bool,
+    pub skin_history_reset: bool,
     pub world_center: Vec3,
     pub world_extent: Vec3,
 }
@@ -50,6 +51,7 @@ impl PreparedMesh {
             mesh,
             cullable,
             standard_vertices,
+            skin_history_reset: false,
             world_center,
             world_extent,
         }

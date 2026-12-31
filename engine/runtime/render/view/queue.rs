@@ -76,6 +76,7 @@ impl FrameQueue {
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<Self> {
         let mut features = Self::default();
+        features.skinning.begin_frame(&cache.skinning, frame);
         let caps = device.capabilities();
         let primary_scene_fmt = primary_scene_color_format(&caps);
         if let Some(k) = shader_index.skybox(primary_scene_fmt) {
@@ -171,6 +172,7 @@ impl FrameQueue {
                 });
                 let mut cullable = true;
                 let mut standard_vertices = true;
+                let mut skin_history_reset = false;
                 let (mesh, cached_bounds) = if let Some(pose) = skin {
                     let prepared = features.skinning.prepare(
                         device,
@@ -182,6 +184,7 @@ impl FrameQueue {
                     )?;
                     view.skinning.push(prepared.slot);
                     cullable = prepared.world.is_some();
+                    skin_history_reset = prepared.history_reset;
                     (prepared.mesh, prepared.world)
                 } else {
                     let cached = obj.bounds_valid.then_some((
@@ -286,13 +289,15 @@ impl FrameQueue {
                         caster.rigid_bounds = None;
                     }
                 }
-                meshes.push(Some(PreparedMesh::new(
+                let mut prepared = PreparedMesh::new(
                     mesh,
                     obj.model,
                     cached_bounds,
                     cullable,
                     standard_vertices,
-                )));
+                );
+                prepared.skin_history_reset = skin_history_reset;
+                meshes.push(Some(prepared));
             }
 
             let captures = full && (mirrors || !view.lenses.is_empty());

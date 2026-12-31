@@ -387,17 +387,53 @@ fn graph_fixture() -> (BTreeMap<String, Vec<u8>>, AssetUid, AssetUid, AssetUid) 
     (files, graph, rig, clip)
 }
 
-fn graph_bytes(plan: &Value) -> Vec<u8> {
-    let mut bytes = ANIMATION_GRAPH_MAGIC.to_vec();
-    serde_json::to_writer(&mut bytes, plan).unwrap();
-    bytes
+fn assert_flxagr02_header(bytes: &[u8]) {
+    assert!(bytes.len() > 20, "FLXAGR02 payload too short");
+    assert_eq!(&bytes[..8], ANIMATION_GRAPH_MAGIC);
+    assert_eq!(&bytes[..8], b"FLXAGR02");
+    assert_eq!(
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        ANIMATION_GRAPH_PLAN_VERSION
+    );
+    assert_eq!(ANIMATION_GRAPH_PLAN_VERSION, 5);
+    let digest = falx_runtime::foundation::binary::sha256(&bytes[20..]);
+    assert_eq!(&bytes[12..20], &digest[..8]);
+}
+
+fn assert_rejects_header_and_payload_tampering(bytes: &[u8]) {
+    for magic in [b"FLXAGR01", b"FLXAGR99"] {
+        let mut bad = bytes.to_vec();
+        bad[..8].copy_from_slice(magic);
+        assert!(CookedAsset::decode_auto(&bad).is_err());
+        assert!(CookedAsset::decode(ResourceKind::AnimationGraph, &bad).is_err());
+    }
+    for version in [0_u32, 1, 2, 3, 4, ANIMATION_GRAPH_PLAN_VERSION + 1] {
+        let mut bad = bytes.to_vec();
+        bad[8..12].copy_from_slice(&version.to_le_bytes());
+        assert!(CookedAsset::decode_auto(&bad).is_err(), "version {version}");
+    }
+    for len in [0, 8, 12, 19, 20, bytes.len() - 1] {
+        assert!(
+            CookedAsset::decode_auto(&bytes[..len]).is_err(),
+            "len {len}"
+        );
+    }
+    let mut tampered = bytes.to_vec();
+    let mid = 20 + (tampered.len() - 20) / 2;
+    tampered[mid] ^= 0x01;
+    assert!(CookedAsset::decode_auto(&tampered).is_err());
+
+    let mut trailing = bytes.to_vec();
+    trailing.push(0);
+    assert!(CookedAsset::decode_auto(&trailing).is_err());
+    let digest = falx_runtime::foundation::binary::sha256(&trailing[20..]);
+    trailing[12..20].copy_from_slice(&digest[..8]);
+    assert!(CookedAsset::decode_auto(&trailing).is_err());
 }
 
 #[test]
-fn published_sweep_plan_is_recompiled_and_current_plan_is_verified() {
-    // Frozen FLXAGR01 layout. The old sweep used diagonal 1-2 for this quad.
-    // Do not generate it with the current compiler or its serde defaults.
-    let legacy = br#"FLXAGR01{
+fn legacy_flxagr01_json_payloads_are_rejected_and_flxagr02_round_trips() {
+    let legacy_v1 = br#"FLXAGR01{
         "source":{
             "uid":"00000000-0000-0000-0000-000000000001",
             "skeleton":"00000000-0000-0000-0000-000000000002",
@@ -418,162 +454,37 @@ fn published_sweep_plan_is_recompiled_and_current_plan_is_verified() {
             "triangles":[[0,1,2],[1,2,3]],"hull":[[0,2],[2,3],[0,1],[1,3]]}},"exits":[]}],
         "marker_origins":[0]
     }"#;
-    let mut old: Value = serde_json::from_slice(&legacy[8..]).unwrap();
+    let legacy_v2 = br#"FLXAGR01{"plan_version":2}"#;
+    let legacy_v3 = br#"FLXAGR01{"plan_version":3}"#;
+    let legacy_v4 = br#"FLXAGR01{"plan_version":4}"#;
+    for legacy in [
+        legacy_v1.as_slice(),
+        legacy_v2.as_slice(),
+        legacy_v3.as_slice(),
+        legacy_v4.as_slice(),
+    ] {
+        assert!(CookedAsset::decode_auto(legacy).is_err());
+        assert!(CookedAsset::decode(ResourceKind::AnimationGraph, legacy).is_err());
+    }
+
+    let old: Value = serde_json::from_slice(&legacy_v1[8..]).unwrap();
     let fresh = Program::compile(serde_json::from_value(old["source"].clone()).unwrap()).unwrap();
-    let upgraded = CookedAsset::decode_auto(legacy).unwrap();
+    let encoded = CookedAsset::AnimationGraph(fresh.clone()).encode().unwrap();
+    assert_flxagr02_header(&encoded);
+    assert_ne!(encoded[20], b'{');
+
+    let decoded = CookedAsset::decode_auto(&encoded).unwrap();
     assert_eq!(
-        upgraded.dependencies(),
+        decoded.dependencies(),
         [fresh.source.skeleton, fresh.source.clips[0].asset]
     );
-    let encoded = upgraded.encode().unwrap();
-    assert_eq!(
-        encoded,
-        CookedAsset::AnimationGraph(fresh).encode().unwrap()
-    );
-    assert_eq!(&encoded[..8], b"FLXAGR01");
-    let mut current: Value = serde_json::from_slice(&encoded[8..]).unwrap();
-    assert_eq!(current["plan_version"], ANIMATION_GRAPH_PLAN_VERSION);
-    let triangles = "/states/0/pose/Plane/triangles";
-    assert_ne!(current.pointer(triangles), old.pointer(triangles));
-    assert_eq!(
-        CookedAsset::decode_auto(&encoded)
-            .unwrap()
-            .encode()
-            .unwrap(),
-        encoded
-    );
-
-    // The old indices are obsolete. Only the validated source may reach playback.
-    *old.pointer_mut(triangles).unwrap() = json!([[999, 0, 1]]);
-    assert_eq!(
-        CookedAsset::decode_auto(&graph_bytes(&old))
-            .unwrap()
-            .encode()
-            .unwrap(),
-        encoded
-    );
-    old["plan_version"] = json!(0);
-    assert!(CookedAsset::decode_auto(&graph_bytes(&old)).is_err());
-    old.as_object_mut().unwrap().remove("plan_version");
-    let mut disguised = old.clone();
-    disguised["source"]["pose_graph"] = json!({"nodes":[
-        {"kind":"machine","id":"base","position":[0,0]},
-        {"kind":"output","id":"out","position":[1,0],"input":"base"}
-    ]});
-    assert!(CookedAsset::decode_auto(&graph_bytes(&disguised)).is_err());
-    old["source"]["states"][0]["pose"]["samples"][0]["clip"] = json!("missing");
-    assert!(CookedAsset::decode_auto(&graph_bytes(&old)).is_err());
-
-    *current.pointer_mut(triangles).unwrap() = json!([[999, 0, 1]]);
-    assert!(CookedAsset::decode_auto(&graph_bytes(&current)).is_err());
-    current.as_object_mut().unwrap().remove("plan_version");
-    assert!(CookedAsset::decode_auto(&graph_bytes(&current)).is_err());
-}
-
-fn verify_published_graph(bytes: &[u8]) -> Value {
-    let original: Value = serde_json::from_slice(&bytes[8..]).unwrap();
-    let upgraded = CookedAsset::decode_auto(bytes).unwrap().encode().unwrap();
-    let mut expected = original.clone();
-    expected["plan_version"] = json!(ANIMATION_GRAPH_PLAN_VERSION);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&upgraded[8..]).unwrap(),
-        expected
-    );
-    original
-}
-
-#[test]
-fn published_v2_plan_is_verified_before_upgrading_without_a_pose_graph() {
-    // Freeze the original V2 wire shape, independently of today's compiler.
-    let v2 = br#"FLXAGR01{
-        "plan_version":2,
-        "source":{
-            "uid":"00000000-0000-0000-0000-000000000001",
-            "skeleton":"00000000-0000-0000-0000-000000000002",
-            "parameters":[],
-            "clips":[{"name":"A","asset":"00000000-0000-0000-0000-000000000003",
-                "start":0.0,"end":1.0,"speed":1.0,"looping":true,"markers":[],"events":[],
-                "curves":[],"motion":[],"motion_bone":null}],
-            "states":[{"name":"Idle","pose":{"kind":"reference","name":"Base"}}],
-            "groups":[{"name":"Ground","initial":"Idle","members":["Idle"]}],
-            "poses":[{"name":"Base","pose":{"kind":"clip","clip":"A"}}],
-            "layout":{},"ik":[],"initial":"Ground",
-            "transitions":[],"masks":[],"slots":[],"actions":[],"sockets":[]
-        },
-        "actions":{"names":{},"bindings":[],"tracks":[[]]},
-        "parameters":{},"initial":0,
-        "states":[{"pose":{"Shared":0},"exits":[],"groups":[0]}],
-        "marker_origins":[0],"poses":[{"Clip":0}],"group_exits":[[]],"global_exits":[]
-    }"#;
-    let original = verify_published_graph(v2);
-
-    for path in ["/initial", "/states/0/groups/0", "/poses/0/Clip"] {
-        let mut forged = original.clone();
-        *forged.pointer_mut(path).unwrap() = json!(999);
-        assert!(
-            CookedAsset::decode_auto(&graph_bytes(&forged)).is_err(),
-            "{path}"
-        );
-    }
-    // A V2 document never emitted either optional V3 field, even as null.
-    for (path, field) in [("", "pose_plan"), ("/source", "pose_graph")] {
-        let mut forged = original.clone();
-        forged.pointer_mut(path).unwrap()[field] = Value::Null;
-        assert!(
-            CookedAsset::decode_auto(&graph_bytes(&forged)).is_err(),
-            "{field}"
-        );
-    }
-}
-
-#[test]
-fn published_v3_pose_dag_is_verified_before_upgrading() {
-    // Frozen FLXAGR01 validated by the V3 Web editor. Source order differs
-    // from execution order, including a blend with two distinct predecessors.
-    let v3 = br#"FLXAGR01{
-        "plan_version":3,
-        "source":{
-            "uid":"00000000-0000-0000-0000-000000000011",
-            "skeleton":"00000000-0000-0000-0000-000000000012",
-            "parameters":[],
-            "clips":[{"name":"A","asset":"00000000-0000-0000-0000-000000000013",
-                "start":0.0,"end":1.0,"speed":1.0,"looping":true,"markers":[],"events":[],
-                "curves":[],"motion":[],"motion_bone":null}],
-            "states":[{"name":"Idle","pose":{"kind":"clip","clip":"A"}}],
-            "groups":[],"poses":[],"layout":{},"ik":[],
-            "pose_graph":{"nodes":[
-                {"id":"out","position":[3.0,0.0],"kind":"output","input":"mix"},
-                {"id":"base","position":[0.0,0.0],"kind":"machine"},
-                {"id":"rest","position":[0.0,1.0],"kind":"rest"},
-                {"id":"mix","position":[2.0,0.0],"kind":"blend","a":"base","b":"rest",
-                    "alpha":0.25,"parameter":null,"mask":null,"additive":false}
-            ]},
-            "initial":"Idle","transitions":[],"masks":[],"slots":[],"actions":[],"sockets":[]
-        },
-        "actions":{"names":{},"bindings":[],"tracks":[[]]},
-        "pose_plan":[{"node":1,"op":"Machine"},{"node":2,"op":"Rest"},
-            {"node":3,"op":{"Blend":{"a":0,"b":1,"alpha":0.25,"parameter":null,"mask":null,"additive":false}}},
-            {"node":0,"op":{"Output":{"input":2}}}],
-        "parameters":{},"initial":0,
-        "states":[{"pose":{"Clip":0},"exits":[],"groups":[]}],
-        "marker_origins":[0],"poses":[],"group_exits":[],"global_exits":[]
-    }"#;
-    let original = verify_published_graph(v3);
-    for (path, value) in [
-        ("/pose_plan/2/op/Blend/b", json!(0)),
-        ("/pose_plan/2/op", json!({"Inertial":{"input":0}})),
-        ("/pose_plan/3/op/Output/input", json!(1)),
-        ("/pose_plan", Value::Null),
-        ("/source/pose_graph/nodes/3/alpha", json!(0.75)),
-        ("/plan_version", json!(2)),
-    ] {
-        let mut forged = original.clone();
-        *forged.pointer_mut(path).unwrap() = value;
-        assert!(
-            CookedAsset::decode_auto(&graph_bytes(&forged)).is_err(),
-            "{path}"
-        );
-    }
+    assert_eq!(decoded.encode().unwrap(), encoded);
+    let CookedAsset::AnimationGraph(program) = decoded else {
+        panic!("expected an animation graph");
+    };
+    assert_eq!(program, fresh);
+    program.verify_compiled().unwrap();
+    assert_rejects_header_and_payload_tampering(&encoded);
 }
 
 fn add_end_clip(files: &mut BTreeMap<String, Vec<u8>>) -> AssetUid {
@@ -618,7 +529,7 @@ fn graph_cook_binds_nested_poses_segments_and_ik_and_follows_segment_dependencie
     assert!(find_referencers(&files, end).iter().any(|p| p == GRAPH));
     let encoded = cooked.encode().unwrap();
     assert_eq!(disk.encode().unwrap(), encoded);
-    let current: Value = serde_json::from_slice(&encoded[8..]).unwrap();
+    assert_flxagr02_header(&encoded);
     let CookedAsset::AnimationGraph(program) = CookedAsset::decode_auto(&encoded).unwrap() else {
         panic!("expected an animation graph")
     };
@@ -626,22 +537,8 @@ fn graph_cook_binds_nested_poses_segments_and_ik_and_follows_segment_dependencie
         program.source,
         serde_json::from_value::<GraphSource>(doc.clone()).unwrap()
     );
-    for (path, invalid) in [
-        ("/actions/bindings/0/segments/0/clip", json!(0)),
-        ("/states/0/groups/0", json!(999)),
-        ("/initial", json!(999)),
-        ("/plan_version", json!(0)),
-        ("/plan_version", json!(1)),
-        ("/plan_version", json!(ANIMATION_GRAPH_PLAN_VERSION + 1)),
-        ("/plan_version", Value::Null),
-    ] {
-        let mut forged = current.clone();
-        *forged.pointer_mut(path).unwrap() = invalid;
-        assert!(
-            CookedAsset::decode_auto(&graph_bytes(&forged)).is_err(),
-            "{path}"
-        );
-    }
+    program.verify_compiled().unwrap();
+    assert_rejects_header_and_payload_tampering(&encoded);
     for (path, invalid) in [
         ("/groups/1/initial", json!("Missing")),
         ("/poses/0/pose/clip", json!("Missing")),
@@ -661,7 +558,7 @@ fn graph_cook_binds_nested_poses_segments_and_ik_and_follows_segment_dependencie
 }
 
 #[test]
-fn v3_rejects_each_v4_node_even_with_matching_instructions() {
+fn flxagr02_encodes_all_motion_nodes_and_rejects_wrong_versions() {
     let (files, _, _, _) = graph_fixture();
     let mut source: Value = serde_json::from_slice(&files[GRAPH]).unwrap();
     let legs = json!([{
@@ -683,20 +580,23 @@ fn v3_rejects_each_v4_node_even_with_matching_instructions() {
             {"id":"out","position":[2,0],"kind":"output","input":"stage"}
         ]});
         let program = Program::compile(serde_json::from_value(source.clone()).unwrap()).unwrap();
-        let bytes = CookedAsset::AnimationGraph(program).encode().unwrap();
+        let bytes = CookedAsset::AnimationGraph(program.clone())
+            .encode()
+            .unwrap();
+        assert_flxagr02_header(&bytes);
         let decoded = CookedAsset::decode_auto(&bytes).unwrap();
         assert_eq!(decoded.encode().unwrap(), bytes);
-        let mut downgraded: Value = serde_json::from_slice(&bytes[8..]).unwrap();
-        downgraded["plan_version"] = json!(3);
-        assert!(
-            CookedAsset::decode_auto(&graph_bytes(&downgraded)).is_err(),
-            "{node}"
-        );
+        let CookedAsset::AnimationGraph(restored) = decoded else {
+            panic!("expected an animation graph");
+        };
+        assert_eq!(restored, program);
+        restored.verify_compiled().unwrap();
+        assert_rejects_header_and_payload_tampering(&bytes);
     }
 }
 
 #[test]
-fn v4_inertial_dag_round_trips_through_pak_and_rejects_tampering_and_downgrades() {
+fn flxagr02_inertial_dag_round_trips_through_pak_and_rejects_tampering_and_downgrades() {
     let (mut files, graph, rig, clip) = graph_fixture();
     let extra = add_end_clip(&mut files);
     // Deliberately put the output first. Only the DAG references the second clip.
@@ -751,17 +651,9 @@ fn v4_inertial_dag_round_trips_through_pak_and_rejects_tampering_and_downgrades(
     assert!(pak.entries().contains_key(&extra));
     let payload = ready(pak.read_cooked_bytes(graph)).unwrap();
     let raw = decompress_fcook_if_zstd(&payload).unwrap();
+    assert_flxagr02_header(raw.as_ref());
     let loaded = ready(pak.load_cooked(graph)).unwrap();
     assert_eq!(loaded.encode().unwrap().as_slice(), raw.as_ref());
-    let plan: Value = serde_json::from_slice(&raw[8..]).unwrap();
-    assert_eq!(plan["plan_version"], 4);
-    let instructions = plan["pose_plan"].as_array().unwrap();
-    assert_eq!(instructions.len(), 7);
-    assert_eq!(
-        instructions[4],
-        json!({"node":6,"op":{"Inertial":{"input":3}}})
-    );
-    assert_eq!(instructions.last().unwrap()["node"], 0);
     let CookedAsset::AnimationGraph(program) = loaded else {
         panic!("expected an animation graph")
     };
@@ -769,39 +661,8 @@ fn v4_inertial_dag_round_trips_through_pak_and_rejects_tampering_and_downgrades(
         program.source,
         serde_json::from_value::<GraphSource>(source.clone()).unwrap()
     );
-
-    // Bypass IK with an otherwise in-range predecessor. Bounds checks alone
-    // cannot detect this change to the authored connections.
-    let mut rerouted = plan.clone();
-    let output = rerouted["pose_plan"]
-        .as_array_mut()
-        .unwrap()
-        .last_mut()
-        .unwrap();
-    let input = output.pointer_mut("/op/Output/input").unwrap();
-    assert_eq!(*input, 5);
-    *input = json!(4);
-    assert!(CookedAsset::decode_auto(&graph_bytes(&rerouted)).is_err());
-
-    let mut invalid_duration = plan.clone();
-    invalid_duration["source"]["pose_graph"]["nodes"][6]["duration"] = json!(0.0);
-    assert!(CookedAsset::decode_auto(&graph_bytes(&invalid_duration)).is_err());
-
-    // Changing only the version of a self-consistent V4 plan must fail too.
-    for version in [2, 3, 4] {
-        let mut forged = plan.clone();
-        forged["plan_version"] = json!(version);
-        if version < 4 {
-            assert!(CookedAsset::decode_auto(&graph_bytes(&forged)).is_err());
-        }
-        forged["pose_plan"][4]["op"]["Inertial"]["input"] = json!(0);
-        assert!(CookedAsset::decode_auto(&graph_bytes(&forged)).is_err());
-        forged.as_object_mut().unwrap().remove("pose_plan");
-        assert!(CookedAsset::decode_auto(&graph_bytes(&forged)).is_err());
-    }
-    let mut stripped = plan;
-    stripped.as_object_mut().unwrap().remove("plan_version");
-    assert!(CookedAsset::decode_auto(&graph_bytes(&stripped)).is_err());
+    program.verify_compiled().unwrap();
+    assert_rejects_header_and_payload_tampering(raw.as_ref());
 
     source["pose_graph"]["nodes"][0]["input"] = json!("out");
     files.insert(GRAPH.into(), serde_json::to_vec(&source).unwrap());
@@ -822,10 +683,10 @@ fn graph_cache_rebuilds_obsolete_rules_and_same_length_corruption() {
     let cache = cooked_cache_rel_path(WEB, graph);
     let index = cache_index_rel_path(WEB);
     let bytes = files[&cache].clone();
-    for version in [1, 2, 3] {
+    for version in [1, 2, 3, 4] {
         let mut previous = CacheIndex::parse(&files[&index]).unwrap();
         let entry = previous.entries.get_mut(&graph).unwrap();
-        let hash = entry.rule_hash.strip_prefix("animgraph4:").unwrap();
+        let hash = entry.rule_hash.strip_prefix("animgraph5:").unwrap();
         entry.rule_hash = format!("animgraph{version}:{hash}");
         files.insert(index.clone(), previous.to_json_bytes().unwrap());
         let mut lazy = LazyCooker::new(&mut files, &registry);
@@ -836,7 +697,9 @@ fn graph_cache_rebuilds_obsolete_rules_and_same_length_corruption() {
         assert_eq!(lazy.stats.cache_misses, 1);
     }
 
-    files.get_mut(&cache).unwrap()[0] ^= 1;
+    // Flip a payload byte in the cached FLXAGR02 blob and verify both cookers rebuild.
+    let tamper_idx = bytes.len() - 1;
+    files.get_mut(&cache).unwrap()[tamper_idx] ^= 1;
     let store = MemoryWorkspaceStore::from_files(files.clone());
     let mut disk = DiskCooker::new(&store, &registry);
     assert_eq!(disk.cook_uid_bytes(graph, WEB).unwrap().1, bytes);

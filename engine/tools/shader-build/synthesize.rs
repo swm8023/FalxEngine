@@ -1,8 +1,8 @@
-//! Standard 6-Pass + `@extra_pass` virtual WESL wrapper synthesis for Surface 2.0 shaders.
+//! Standard 7-Pass + `@extra_pass` virtual WESL wrapper synthesis for Surface 2.0 shaders.
 //!
 //! Each generated pass imports the cleaned user `.wesl` module and ONLY invokes the hooks
 //! relevant to that pass so WESL stripping + Naga DCE naturally eliminate irrelevant keywords,
-//! textures, and lighting logic from Shadow / PreDepth / Velocity / Planar passes.
+//! textures, and lighting logic from Shadow / PreDepth / Velocity / VelocitySkinned / Planar passes.
 
 use crate::frontend::ParsedSurfaceShader;
 use falx_runtime::fileloader::{
@@ -21,7 +21,7 @@ pub struct SynthesizedPass {
 }
 
 /// Synthesizes all applicable passes (`forward`, `gbuffer`, `shadow`, `pre_depth`, `velocity`,
-/// `planar`, plus any `@extra_pass`) for a parsed 2.0 Surface Shader.
+/// `velocity_skinned`, `planar`, plus any `@extra_pass`) for a parsed 2.0 Surface Shader.
 ///
 /// The `user_module_path` is the WESL import path of the cleaned user `.wesl` module
 /// (e.g. `package::__falx_user_surface`).
@@ -67,6 +67,22 @@ pub fn synthesize_surface_passes(
         )
     } else {
         "    let prev_world_pos = transform_prev_world_position(obj, position).xyz;\n".to_owned()
+    };
+
+    let prev_skinned_vertex_hook_call = if has_wpo {
+        format!(
+            "    let prev_base_world = transform_prev_world_position(obj, prev_position).xyz;\n\
+             var prev_vin = vin;\n\
+             prev_vin.local_pos = prev_position;\n\
+             prev_vin.world_pos = prev_base_world;\n\
+             prev_vin.time = user_globals.time.y;\n\
+             prev_vin.prev_time = user_globals.time.y;\n\
+             let prev_vout = {user_module_path}::eval_vertex(prev_vin, mat);\n\
+             let prev_world_pos = prev_base_world + prev_vout.world_offset;\n"
+        )
+    } else {
+        "    let prev_world_pos = transform_prev_world_position(obj, prev_position).xyz;\n"
+            .to_owned()
     };
 
     let cutout_eval = if has_alpha_clip {
@@ -361,9 +377,10 @@ fn falx_pre_depth_fs(v: FalxDepthVarying, @builtin(front_facing) front_facing: b
             default_render_state: parsed.default_render_state,
         });
 
-        // 5. VELOCITY PASS (curr + prev WPO motion vectors for TAA)
-        let velocity_wesl = format!(
-            r#"import falx::scene_common::{{GeometryView, Object, UserGlobals, user_globals, transform_world_position, transform_prev_world_position, transform_world_normal, transform_world_tangent, object_has_prev_transform}};
+        // 5. VELOCITY & SKINNED VELOCITY PASSES (curr + prev WPO/skinned motion vectors for TAA)
+        let build_velocity_wesl = |vs_entry: &str, extra_vs_input: &str, prev_hook: &str| {
+            format!(
+                r#"import falx::scene_common::{{GeometryView, Object, UserGlobals, user_globals, transform_world_position, transform_prev_world_position, transform_world_normal, transform_world_tangent, object_has_prev_transform}};
 import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
 import {user_module_path};
 
@@ -387,7 +404,7 @@ struct FalxVelocityVarying {{
 }};
 
 @vertex
-fn falx_velocity_vs(
+fn {vs_entry}(
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) tangent: vec4<f32>,
@@ -395,14 +412,14 @@ fn falx_velocity_vs(
     @location(4) uv1: vec2<f32>,
     @location(5) color: vec4<f32>,
     @location(6) extra: vec4<f32>,
-    @location(7) draw_ids: vec2<u32>,
+    @location(7) draw_ids: vec2<u32>,{extra_vs_input}
 ) -> FalxVelocityVarying {{
     let obj = objects[draw_ids.x];
 {vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
-{vertex_hook_call}{prev_vertex_hook_call}    let now_c = geometry.vp * vec4<f32>(world_pos, 1.0);
+{vertex_hook_call}{prev_hook}    let now_c = geometry.vp * vec4<f32>(world_pos, 1.0);
     let old_c = geometry.previous_vp * vec4<f32>(prev_world_pos, 1.0);
     return FalxVelocityVarying(now_c, now_c, old_c, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
@@ -427,13 +444,30 @@ fn falx_velocity_fs(v: FalxVelocityVarying, @builtin(front_facing) front_facing:
     return vec4<f32>(current - previous, min(v.old_clip.w, 65504.0), 1.0);
 }}
 "#
-        );
+            )
+        };
+        let velocity_wesl = build_velocity_wesl("falx_velocity_vs", "", &prev_vertex_hook_call);
         passes.push(SynthesizedPass {
             pass_name: "velocity".into(),
             role: "velocity_opaque".into(),
             vertex_entry: "falx_velocity_vs".into(),
             fragment_entry: Some("falx_velocity_fs".into()),
             wrapper_wesl: velocity_wesl,
+            default_render_state: parsed.default_render_state,
+        });
+
+        // 5b. SKINNED VELOCITY PASS (Slot 2 `@location(8) prev_position` + WPO/AlphaClip)
+        let velocity_skinned_wesl = build_velocity_wesl(
+            "falx_velocity_skinned_vs",
+            "\n    @location(8) prev_position: vec3<f32>,",
+            &prev_skinned_vertex_hook_call,
+        );
+        passes.push(SynthesizedPass {
+            pass_name: "velocity_skinned".into(),
+            role: "velocity_skinned_opaque".into(),
+            vertex_entry: "falx_velocity_skinned_vs".into(),
+            fragment_entry: Some("falx_velocity_fs".into()),
+            wrapper_wesl: velocity_skinned_wesl,
             default_render_state: parsed.default_render_state,
         });
 

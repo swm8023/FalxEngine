@@ -110,6 +110,7 @@ impl Inertia {
     }
 
     /// `dt` is time since the last visual solve, including any skipped ticks.
+    #[cfg(test)]
     pub(crate) fn apply(
         &mut self,
         pose: &mut [Local],
@@ -117,11 +118,26 @@ impl Inertia {
         changed: bool,
         duration: f32,
     ) -> f32 {
+        self.apply_with_age(pose, dt, changed, dt, duration)
+    }
+
+    /// Apply inertial smoothing using `dt` since the previous visual solve and
+    /// `change_age` since the upstream transition occurred (which may be
+    /// smaller than `dt` when ticks were skipped under `stride > 1`).
+    pub(crate) fn apply_with_age(
+        &mut self,
+        pose: &mut [Local],
+        dt: f32,
+        changed: bool,
+        change_age: f32,
+        duration: f32,
+    ) -> f32 {
         if self.joints.len() != pose.len()
             || pose.is_empty()
             || !dt.is_finite()
             || dt < 0.
-            || dt >= duration
+            || !change_age.is_finite()
+            || change_age < 0.
             || !(0.01..=1.).contains(&duration)
         {
             self.reset();
@@ -134,12 +150,13 @@ impl Inertia {
 
         if changed {
             self.window = f64::from(duration);
-            self.elapsed = 0.;
+            self.elapsed = f64::from(change_age);
+        } else if self.window > 0. {
+            // Keep tick accumulation wider than the input. Intervals such as
+            // 60 * (1/60) must expire on the last tick, including f32 rounding.
+            self.elapsed += f64::from(dt);
         }
-        // Keep tick accumulation wider than the input. Intervals such as
-        // 60 * (1/60) must expire on the last tick, including f32 rounding.
-        self.elapsed += f64::from(dt);
-        if self.elapsed >= self.window * (1. - f64::from(f32::EPSILON)) {
+        if self.window > 0. && self.elapsed >= self.window * (1. - f64::from(f32::EPSILON)) {
             self.window = 0.;
             self.elapsed = 0.;
         }
@@ -153,14 +170,14 @@ impl Inertia {
         let tail = (1. - t).powi(3);
         let weight = (tail * (1. + 3. * t + 6. * t * t)) as f32;
         let tangent = (tail * t * (1. + 3. * t)) as f32;
-        let ratio = if changed && self.sample_dt > 1e-6 {
+        let ratio = if changed && self.window > 0. && self.sample_dt > 1e-6 {
             duration / self.sample_dt
         } else {
             0.
         };
         for (joint, input) in self.joints.iter_mut().zip(pose) {
             sanitize(input);
-            if changed {
+            if changed && self.window > 0. {
                 joint.begin(*input, ratio);
             }
             if dt == 0. {
@@ -412,5 +429,30 @@ mod tests {
             assert_eq!(state.apply(&mut raw, DT, true, duration), 0.);
             same(raw[0], target);
         }
+    }
+
+    #[test]
+    fn strided_steady_ticks_preserve_history_for_short_duration_transitions() {
+        let mut state = Inertia::default();
+        let duration = 0.06;
+        let stride_dt = 4. * DT; // 66.7 ms > 60 ms duration
+        let mut p0 = [pose(0., 0.)];
+        assert_eq!(state.apply_with_age(&mut p0, 0., false, 0., duration), 0.);
+        // Steady-state strided solve where dt >= duration must retain joint history.
+        let mut p1 = [pose(0.1, 10.)];
+        assert_eq!(
+            state.apply_with_age(&mut p1, stride_dt, false, stride_dt, duration),
+            0.
+        );
+        // Transition occurred 1 tick ago even though 4 ticks elapsed since last solve.
+        let target = pose(1.0, 100.);
+        let mut shown = [target];
+        let weight = state.apply_with_age(&mut shown, stride_dt, true, DT, duration);
+        assert!(weight > 0.7 && weight < 1.0, "weight={weight}");
+        assert!(shown[0].translation.x > 0.1 && shown[0].translation.x < 0.5);
+        assert!(
+            shown[0].rotation.angle_between(p1[0].rotation).to_degrees()
+                < target.rotation.angle_between(p1[0].rotation).to_degrees() * 0.4
+        );
     }
 }

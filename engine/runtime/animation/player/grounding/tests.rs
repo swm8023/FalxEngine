@@ -237,6 +237,12 @@ fn lift_hysteresis_loss_of_ground_range_and_teleport_release_support() {
     assert_eq!(walker.state.locked, 1);
     walker.step(DT, Mat4::IDENTITY, |_| None);
     assert_eq!(walker.state.locked, 0);
+    // Releasing support blends pelvis back smoothly across the lock blend window.
+    assert!(walker.state.pelvis < 0. && walker.state.pelvis > -0.01);
+    for _ in 0..2 {
+        walker.step(DT, Mat4::IDENTITY, |_| None);
+    }
+    assert_eq!(walker.state.locked, 0);
     assert_eq!(walker.state.pelvis, 0.);
     walker.step(DT, Mat4::IDENTITY, floor);
     walker.input[2].translation.z = 0.4;
@@ -352,4 +358,153 @@ fn slope_alignment_and_invalid_contacts_leave_finite_poses() {
     walker.input[2].translation.y = -0.5;
     walker.step(DT, Mat4::IDENTITY, floor);
     assert_eq!(walker.state.locked, 1);
+}
+
+#[test]
+fn world_foot_locking_blends_smoothly_on_release_and_replant_and_snaps_on_teleport_or_zero_dt() {
+    let mut walker = Walker::new(0.15);
+    let lower_step = |p: Vec3| {
+        Some(GroundHit {
+            position: p.with_y(-0.1),
+            normal: Vec3::Y,
+        })
+    };
+    // Initial spawn locks immediately at full weight.
+    walker.step(DT, Mat4::IDENTITY, lower_step);
+    assert_eq!(walker.state.locked, 2);
+    assert_eq!(walker.state.blend_weight(0), 1.);
+    assert!((walker.state.pelvis + 0.1).abs() < 1e-5);
+    assert!((walker.sole(LEFT, Mat4::IDENTITY).y + 0.1).abs() < 1e-4);
+
+    // Stepping off the ledge decays ankle and pelvis smoothly over LOCK_BLEND_SECONDS (45 ms).
+    walker.step(DT, Mat4::IDENTITY, |_| None);
+    assert_eq!(walker.state.locked, 0);
+    let w1 = walker.state.blend_weight(0);
+    let p1 = walker.state.pelvis;
+    let s1 = walker.sole(LEFT, Mat4::IDENTITY).y;
+    assert!(w1 > 0.55 && w1 < 0.70, "w1={w1}");
+    assert!(p1 > -0.09 && p1 < -0.05, "p1={p1}");
+    assert!(s1 > -0.09 && s1 < -0.05, "s1={s1}");
+
+    walker.step(DT, Mat4::IDENTITY, |_| None);
+    let w2 = walker.state.blend_weight(0);
+    let p2 = walker.state.pelvis;
+    let s2 = walker.sole(LEFT, Mat4::IDENTITY).y;
+    assert!(w2 > 0.20 && w2 < 0.35, "w2={w2}");
+    assert!(p2 > p1 && p2 < -0.005, "p1={p1}, p2={p2}");
+    assert!(s2 > s1 && s2 < -0.005, "s1={s1}, s2={s2}");
+
+    walker.step(DT, Mat4::IDENTITY, |_| None);
+    assert_eq!(walker.state.blend_weight(0), 0.);
+    assert_eq!(walker.state.pelvis, 0.);
+    assert!(walker.sole(LEFT, Mat4::IDENTITY).y.abs() < 1e-4);
+
+    // Re-planting after swing ramps weight, ankle, and pelvis smoothly back to 1.0.
+    walker.step(DT, Mat4::IDENTITY, lower_step);
+    assert_eq!(walker.state.locked, 2);
+    let in_w1 = walker.state.blend_weight(0);
+    let in_p1 = walker.state.pelvis;
+    let in_s1 = walker.sole(LEFT, Mat4::IDENTITY).y;
+    assert!(in_w1 > 0.30 && in_w1 < 0.45, "in_w1={in_w1}");
+    assert!(in_p1 < -0.01 && in_p1 > -0.06, "in_p1={in_p1}");
+    assert!(in_s1 < -0.01 && in_s1 > -0.06, "in_s1={in_s1}");
+
+    walker.step(DT, Mat4::IDENTITY, lower_step);
+    let in_w2 = walker.state.blend_weight(0);
+    let in_p2 = walker.state.pelvis;
+    let in_s2 = walker.sole(LEFT, Mat4::IDENTITY).y;
+    assert!(in_w2 > 0.68 && in_w2 < 0.80, "in_w2={in_w2}");
+    assert!(
+        in_p2 < in_p1 && in_p2 > -0.095,
+        "in_p1={in_p1}, in_p2={in_p2}"
+    );
+    assert!(
+        in_s2 < in_s1 && in_s2 > -0.095,
+        "in_s1={in_s1}, in_s2={in_s2}"
+    );
+
+    walker.step(DT, Mat4::IDENTITY, lower_step);
+    assert_eq!(walker.state.blend_weight(0), 1.);
+    assert!((walker.state.pelvis + 0.1).abs() < 1e-5);
+    assert!((walker.sole(LEFT, Mat4::IDENTITY).y + 0.1).abs() < 1e-4);
+
+    // Zero-dt release snaps cleanly to 0 instead of stalling mid-blend.
+    walker.step(0., Mat4::IDENTITY, |_| None);
+    assert_eq!(walker.state.locked, 0);
+    assert_eq!(walker.state.blend_weight(0), 0.);
+    assert_eq!(walker.state.pelvis, 0.);
+
+    // Teleport release snaps cleanly to 0.
+    walker.state.reset();
+    walker.step(DT, Mat4::IDENTITY, lower_step);
+    assert_eq!(walker.state.blend_weight(0), 1.);
+    walker.step(DT, Mat4::from_translation(Vec3::X * 10.), lower_step);
+    assert_eq!(walker.state.locked, 0);
+    assert_eq!(walker.state.blend_weight(0), 0.);
+    assert_eq!(walker.state.pelvis, 0.);
+}
+
+#[test]
+fn non_uniform_and_mirrored_scale_align_sole_plane_to_slope() {
+    // Case 1: 45-degree slope along Z under non-uniform and mirrored scales.
+    let slope_45 = Vec3::new(0., 1., -1.).normalize();
+    for scale in [Vec3::new(1.0, 0.5, 2.0), Vec3::new(-1.0, 0.5, 2.0)] {
+        let mut walker = Walker::new(0.15);
+        let model = Mat4::from_scale_rotation_translation(scale, Quat::IDENTITY, Vec3::X * 0.5);
+        walker.step(DT, model, |p| {
+            Some(GroundHit {
+                position: p.with_y(p.z),
+                normal: slope_45,
+            })
+        });
+        assert_eq!(walker.state.locked, 2);
+        for foot in [LEFT, RIGHT] {
+            let x_world = model
+                .transform_vector3(walker.global[foot].x_axis.truncate())
+                .normalize();
+            let y_world = model
+                .transform_vector3(walker.global[foot].y_axis.truncate())
+                .normalize();
+            let z_world = model
+                .transform_vector3(walker.global[foot].z_axis.truncate())
+                .normalize();
+            assert!(x_world.dot(slope_45).abs() < 1e-4, "scale={scale:?}");
+            assert!(z_world.dot(slope_45).abs() < 1e-4, "scale={scale:?}");
+            assert!(y_world.dot(slope_45) > 0.2, "scale={scale:?}");
+            let sole = walker.sole(foot, model);
+            assert!((sole.y - sole.z).abs() < 1e-4, "scale={scale:?}");
+        }
+    }
+
+    // Case 2: rotated non-uniform and mirrored scales on a compound XZ slope.
+    let slope_xz = Vec3::new(0.15, 1.0, -0.2).normalize();
+    let rotation = Quat::from_rotation_y(0.4);
+    for scale in [Vec3::new(2.0, 0.5, 1.0), Vec3::new(-2.0, 0.5, 1.0)] {
+        let mut walker = Walker::new(0.15);
+        let model = Mat4::from_scale_rotation_translation(scale, rotation, Vec3::ZERO);
+        walker.step(DT, model, |p| {
+            Some(GroundHit {
+                position: p.with_y(-0.15 * p.x + 0.2 * p.z),
+                normal: slope_xz,
+            })
+        });
+        assert_eq!(walker.state.locked, 2);
+        for foot in [LEFT, RIGHT] {
+            let x_world = model
+                .transform_vector3(walker.global[foot].x_axis.truncate())
+                .normalize();
+            let y_world = model
+                .transform_vector3(walker.global[foot].y_axis.truncate())
+                .normalize();
+            let z_world = model
+                .transform_vector3(walker.global[foot].z_axis.truncate())
+                .normalize();
+            assert!(x_world.dot(slope_xz).abs() < 1e-4, "scale={scale:?}");
+            assert!(z_world.dot(slope_xz).abs() < 1e-4, "scale={scale:?}");
+            assert!(y_world.dot(slope_xz) > 0.2, "scale={scale:?}");
+            let sole = walker.sole(foot, model);
+            let plane_y = -0.15 * sole.x + 0.2 * sole.z;
+            assert!((sole.y - plane_y).abs() < 1e-4, "scale={scale:?}");
+        }
+    }
 }

@@ -26,6 +26,10 @@ impl Pipeline {
         self.duration.is_some() || self.ground.is_some()
     }
 
+    pub(super) fn has_inertial(&self) -> bool {
+        self.duration.is_some()
+    }
+
     pub(super) fn bind(p: &Program, skeleton: &Skeleton) -> Result<Self> {
         let Some(plan) = &p.pose_plan else {
             return Ok(Self::default());
@@ -312,6 +316,7 @@ impl Player {
             self.record_quality(grounded, smoothed, gait);
         }
         self.history.elapsed = 0.;
+        self.history.pending_change_age = None;
         self.pipeline.solved = true;
         Ok(())
     }

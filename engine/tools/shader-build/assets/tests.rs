@@ -422,7 +422,10 @@ fn skinning_library(target: ShaderTarget) {
         .iter()
         .find(|v| v.role == "skinning")
         .expect("missing skinning variant");
-    assert_eq!(variant.bindings.len(), 4);
+    assert_eq!(variant.bindings.len(), 5);
+    assert_eq!(variant.bindings[4].name, "params");
+    assert_eq!(variant.bindings[4].kind, BindingKind::Uniform);
+    assert_eq!(variant.bindings[4].minimum_size, Some(16));
     assert_eq!(variant.stages.len(), 1);
     let stage = &variant.stages[0];
     assert_eq!(stage.kind, Stage::Compute);
@@ -529,4 +532,273 @@ fn ui_2d_shader_compiles_for_dx12() {
     )
     .unwrap();
     assert_eq!(built.entry.variants.len(), 2);
+}
+
+#[test]
+fn synthesized_velocity_skinned_supports_wpo_and_alpha_clip_across_targets() {
+    let mut files = ProjectSources::new();
+    files.insert(
+        "assets/shaders/skinned_foliage.shader.toml".into(),
+        b"name = \"SkinnedFoliage\"\nsource = \"skinned_foliage.wesl\"\n".to_vec(),
+    );
+    files.insert(
+        "assets/shaders/skinned_foliage.wesl".into(),
+        r#"
+import falx::surface::{
+    VertexIn, VertexOutput, FragmentIn, SurfaceData, default_vertex_output, default_surface,
+};
+
+@shader(shading_model(default_lit), blend(opaque), cull(none))
+@material_params
+struct MaterialParams {
+    @default(vec4(1.0, 1.0, 1.0, 1.0))
+    @color
+    base_color: vec4<f32>,
+
+    @default(0.15)
+    @range(0.0, 1.0)
+    wave_amp: f32,
+
+    @default(0.5)
+    @range(0.0, 1.0)
+    alpha_cutoff: f32,
+};
+
+@material_texture
+@srgb
+@default_tex(white)
+@sampler(linear_repeat)
+var albedo_map: texture_2d<f32>;
+
+@keyword
+override USE_WAVE: bool = false;
+
+fn eval_vertex(in_v: VertexIn, mat: MaterialParams) -> VertexOutput {
+    var out = default_vertex_output();
+    if (USE_WAVE) {
+        out.world_offset = vec3<f32>(
+            sin(in_v.time + in_v.local_pos.x + in_v.world_pos.z) * mat.wave_amp,
+            0.0,
+            0.0,
+        );
+    }
+    return out;
+}
+
+fn eval_alpha_clip(in_f: FragmentIn, mat: MaterialParams) -> f32 {
+    let a = textureSample(albedo_map, sampler_linear_repeat, in_f.uv0).a * mat.base_color.a;
+    return a - mat.alpha_cutoff + 0.5;
+}
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    let tex = textureSample(albedo_map, sampler_linear_repeat, in_f.uv0);
+    s.base_color = mat.base_color.rgb * tex.rgb;
+    s.alpha = tex.a * mat.base_color.a;
+    s.alpha_cutoff = mat.alpha_cutoff;
+    return s;
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+
+    let combos = [(false, false), (true, false), (false, true), (true, true)];
+    let variant_sets: Vec<BTreeMap<String, VariantValue>> = combos
+        .iter()
+        .map(|&(wave, mask)| {
+            BTreeMap::from([
+                ("USE_WAVE".into(), VariantValue::Bool(wave)),
+                ("USE_ALPHA_MASK".into(), VariantValue::Bool(mask)),
+            ])
+        })
+        .collect();
+    let req = ShaderCompileRequestV2 {
+        manifest_path: "assets/shaders/skinned_foliage.shader.toml".into(),
+        variant_sets,
+        platform: None,
+        quality: None,
+    };
+
+    let lit_req = ShaderCompileRequestV2 {
+        manifest_path: "engine/surface/lit.shader.toml".into(),
+        variant_sets: vec![
+            BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
+            BTreeMap::from([
+                ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
+                ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true)),
+            ]),
+        ],
+        platform: None,
+        quality: None,
+    };
+
+    let mut targets = vec![ShaderTarget::Web, ShaderTarget::Vulkan];
+    if crate::compiler().is_file() || std::env::var_os("FALX_DXC").is_some() {
+        targets.push(ShaderTarget::Dx12);
+    }
+
+    for target in targets {
+        let built = compile_single_shader_v2(workspace_root(), &files, &req, target)
+            .unwrap_or_else(|e| panic!("SkinnedFoliage ({target:?}) failed: {e}"));
+        let scope = built
+            .entry
+            .inferred_pass_keywords
+            .get("velocity_skinned")
+            .expect("missing velocity_skinned inferred keyword scope");
+        assert!(scope.contains(&"USE_WAVE".to_owned()), "{scope:?}");
+        assert!(scope.contains(&"USE_ALPHA_MASK".to_owned()), "{scope:?}");
+
+        for &(wave, mask) in &combos {
+            let skinned = built
+                .entry
+                .variants
+                .iter()
+                .find(|v| {
+                    v.pass == "velocity_skinned"
+                        && v.values.get("USE_WAVE") == Some(&VariantValue::Bool(wave))
+                        && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(mask))
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing velocity_skinned variant wave={wave} mask={mask} ({target:?})")
+                });
+            let rigid = built
+                .entry
+                .variants
+                .iter()
+                .find(|v| {
+                    v.pass == "velocity"
+                        && v.values.get("USE_WAVE") == Some(&VariantValue::Bool(wave))
+                        && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(mask))
+                })
+                .expect("matching non-skinned velocity variant");
+
+            assert_eq!(skinned.role, "velocity_skinned_opaque");
+            assert_eq!(skinned.stages.len(), 2);
+            let vs = &skinned.stages[0];
+            let fs = &skinned.stages[1];
+            assert_eq!(vs.kind, Stage::Vertex);
+            assert_eq!(vs.entry, "falx_velocity_skinned_vs");
+            assert_eq!(fs.kind, Stage::Fragment);
+            assert_eq!(fs.entry, "falx_velocity_fs");
+
+            let locs: Vec<u32> = vs.inputs.iter().map(|i| i.location).collect();
+            assert_eq!(
+                locs,
+                [0, 1, 2, 3, 4, 5, 6, 7, 8],
+                "velocity_skinned must reflect @location(0..=8) ({target:?})"
+            );
+            assert_ne!(skinned.capabilities.vertex_streams.0 & (1u32 << 8), 0);
+            assert_eq!(skinned.capabilities.has_wpo, wave);
+            assert_eq!(skinned.capabilities.has_alpha_clip, mask);
+            assert_eq!(
+                skinned.capabilities.can_fallback_default_shadow_depth,
+                !wave && !mask
+            );
+
+            // VS differs from non-skinned velocity because it consumes @location(8) prev_position,
+            // while FS is identical and Blake3-deduplicated to the same blob index.
+            assert_ne!(vs.blob_index, rigid.stages[0].blob_index);
+            assert_eq!(fs.blob_index, rigid.stages[1].blob_index);
+
+            let groups = effective_layout_groups_v2(&skinned.role, &skinned.bindings);
+            let rigid_groups = effective_layout_groups_v2(&rigid.role, &rigid.bindings);
+            assert_eq!(groups.len(), 3);
+            assert_eq!(groups[0].len(), 6);
+            assert_eq!(groups[2].len(), 1);
+            assert_eq!(groups[1], rigid_groups[1]);
+            assert_eq!(
+                groups[1].iter().any(|b| b.name == "albedo_map"),
+                mask,
+                "albedo_map must be bound iff USE_ALPHA_MASK=true"
+            );
+
+            match (
+                &built.blobs[vs.blob_index as usize].payload,
+                &built.blobs[fs.blob_index as usize].payload,
+                target,
+            ) {
+                (
+                    StageBlobPayload::Wgsl(vs_wgsl),
+                    StageBlobPayload::Wgsl(fs_wgsl),
+                    ShaderTarget::Web,
+                ) => {
+                    assert!(!fs_wgsl.is_empty());
+                    let module = naga::front::wgsl::parse_str(vs_wgsl)
+                        .expect("synthesized velocity_skinned WGSL must parse");
+                    naga::valid::Validator::new(
+                        naga::valid::ValidationFlags::all(),
+                        naga::valid::Capabilities::empty(),
+                    )
+                    .validate(&module)
+                    .expect("synthesized velocity_skinned WGSL must validate");
+                    let loc8_arg = module.entry_points[0]
+                        .function
+                        .arguments
+                        .iter()
+                        .find(|a| {
+                            matches!(a.binding, Some(naga::Binding::Location { location: 8, .. }))
+                        })
+                        .expect("missing @location(8) prev_position argument in WGSL");
+                    assert!(
+                        matches!(
+                            module.types[loc8_arg.ty].inner,
+                            naga::TypeInner::Vector {
+                                size: naga::VectorSize::Tri,
+                                scalar,
+                            } if scalar.kind == naga::ScalarKind::Float && scalar.width == 4
+                        ),
+                        "@location(8) prev_position must be vec3<f32>"
+                    );
+                }
+                (
+                    StageBlobPayload::Spirv(vs_words),
+                    StageBlobPayload::Spirv(fs_words),
+                    ShaderTarget::Vulkan,
+                ) => {
+                    assert_eq!(vs_words.first().copied(), Some(0x0723_0203));
+                    assert_eq!(fs_words.first().copied(), Some(0x0723_0203));
+                    assert_eq!(spirv_has_discard(fs_words), mask);
+                }
+                (
+                    StageBlobPayload::Dxil(vs_bytes),
+                    StageBlobPayload::Dxil(fs_bytes),
+                    ShaderTarget::Dx12,
+                ) => {
+                    assert!(is_dxil(vs_bytes));
+                    assert!(is_dxil(fs_bytes));
+                }
+                (vs_p, fs_p, _) => {
+                    panic!("unexpected payload for {target:?}: ({vs_p:?}, {fs_p:?})")
+                }
+            }
+        }
+
+        // Built-in StandardLit (no WPO, with AlphaClip) also synthesizes velocity_skinned cleanly.
+        let lit =
+            compile_single_shader_v2(workspace_root(), &ProjectSources::new(), &lit_req, target)
+                .unwrap_or_else(|e| panic!("StandardLit ({target:?}) failed: {e}"));
+        let lit_skinned_mask = lit
+            .entry
+            .variants
+            .iter()
+            .find(|v| {
+                v.pass == "velocity_skinned"
+                    && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(true))
+            })
+            .expect("StandardLit missing masked velocity_skinned variant");
+        assert_eq!(lit_skinned_mask.role, "velocity_skinned_opaque");
+        assert!(lit_skinned_mask.capabilities.has_alpha_clip);
+        assert!(
+            !lit_skinned_mask
+                .capabilities
+                .can_fallback_default_shadow_depth
+        );
+        let lit_locs: Vec<u32> = lit_skinned_mask.stages[0]
+            .inputs
+            .iter()
+            .map(|i| i.location)
+            .collect();
+        assert_eq!(lit_locs, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
 }
