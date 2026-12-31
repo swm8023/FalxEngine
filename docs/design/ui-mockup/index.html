@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FalxEngine UI 统一静态模拟稿 v1.0 — Obsidian Precision Engine UI</title>
+  <!-- Product-grade modular stylesheets (100% offline file:// compatible) -->
+  <link rel="stylesheet" href="styles/tokens.css">
+  <link rel="stylesheet" href="styles/components.css">
+  <link rel="stylesheet" href="styles/properties.css">
+  <link rel="stylesheet" href="styles/workbench.css">
+  <link rel="stylesheet" href="styles/specialized.css">
+  <!-- Isolated review chrome styles (not synced to product) -->
+  <link rel="stylesheet" href="styles/mockup-chrome.css">
+</head>
+<body class="mockup-body">
+  <!-- 32px Mockup Review Bar (Press H to hide for 1:1 editor immersion) -->
+  <div class="mockup-bar" role="region" aria-label="模拟稿评审导航栏">
+    <span class="mockup-badge">FALX UI MOCKUP v1.0</span>
+    <nav class="mockup-nav" aria-label="6 大规范视图">
+      <button type="button" class="mockup-nav-btn active" data-view="workbench">① 主界面全貌</button>
+      <button type="button" class="mockup-nav-btn" data-view="components">② 通用组件库 (18)</button>
+      <button type="button" class="mockup-nav-btn" data-view="type-ui">③ 类型控件矩阵 (19)</button>
+      <button type="button" class="mockup-nav-btn" data-view="specialized">④ 专项视图与副屏</button>
+      <button type="button" class="mockup-nav-btn" data-view="overlays">⑤ 弹窗与边缘状态</button>
+      <button type="button" class="mockup-nav-btn" data-view="tokens">⑥ 活体 Tokens</button>
+    </nav>
+    <div class="mockup-bar-spacer"></div>
+    <div class="mockup-sim-group">
+      <span>宿主</span>
+      <select id="sim-host" class="mockup-sim-pill-select" aria-label="宿主壳切换">
+        <option value="web">Web 浏览器</option>
+        <option value="native">Windows 原生无边框</option>
+      </select>
+      <span>状态</span>
+      <select id="sim-runtime" class="mockup-sim-pill-select" aria-label="运行状态仿真">
+        <option value="editing">正常编辑</option>
+        <option value="playing">Play 运行中</option>
+        <option value="paused">Play 已暂停</option>
+        <option value="readonly">只读模式</option>
+        <option value="offline">离线告警</option>
+        <option value="shader-error">Shader 报错</option>
+      </select>
+      <span>宽度</span>
+      <select id="sim-width" class="mockup-sim-pill-select" aria-label="宽度断点仿真">
+        <option value="auto">全宽自适应</option>
+        <option value="1440">1440px 桌面</option>
+        <option value="1280">1280px 笔记本</option>
+        <option value="860">860px 窄窗</option>
+      </select>
+      <button type="button" class="btn ghost sm" id="btn-mockup-immersive" title="按 H 键隐藏/恢复评审条">沉浸 (H)</button>
+    </div>
+  </div>
+
+  <!-- Floating Restore Pill when Mockup Review Bar is hidden -->
+  <button type="button" class="btn primary sm mockup-restore-fab" id="btn-mockup-restore">恢复评审栏 (H)</button>
+
+  <!-- Viewport Width Simulation Host -->
+  <div class="mockup-stage-host">
+    <div class="mockup-viewport-frame" id="mockup-viewport-frame">
+      <div id="view-workbench"   class="mockup-view-pane" data-view="workbench"></div>
+      <div id="view-components"  class="mockup-view-pane" data-view="components"  hidden></div>
+      <div id="view-type-ui"     class="mockup-view-pane" data-view="type-ui"     hidden></div>
+      <div id="view-specialized" class="mockup-view-pane" data-view="specialized" hidden></div>
+      <div id="view-overlays"    class="mockup-view-pane" data-view="overlays"    hidden></div>
+      <div id="view-tokens"      class="mockup-view-pane" data-view="tokens"      hidden></div>
+    </div>
+  </div>
+
+  <!-- Global Non-Blocking Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- Classic Deferred Scripts (ZERO ES Modules, ZERO fetch(), 100% file:// Offline Compatible) -->
+  <script defer src="scripts/icons.js"></script>
+  <script defer src="scripts/mock-data.js"></script>
+  <script defer src="scripts/shell-controller.js"></script>
+  <script defer src="scripts/view-workbench.js"></script>
+  <script defer src="scripts/view-components.js"></script>
+  <script defer src="scripts/view-type-ui.js"></script>
+  <script defer src="scripts/view-specialized.js"></script>
+  <script defer src="scripts/view-overlays.js"></script>
+  <script defer src="scripts/view-tokens.js"></script>
+  <script>
+    document.addEventListener("DOMContentLoaded", function () {
+      const NS = window.FalxMockup;
+      NS.initGlobalEvents();
+
+      const panes = {
+        workbench:   document.getElementById("view-workbench"),
+        components:  document.getElementById("view-components"),
+        "type-ui":   document.getElementById("view-type-ui"),
+        specialized: document.getElementById("view-specialized"),
+        overlays:    document.getElementById("view-overlays"),
+        tokens:      document.getElementById("view-tokens"),
+      };
+
+      const renderers = {
+        workbench:   NS.renderWorkbench,
+        components:  NS.renderComponents,
+        "type-ui":   NS.renderTypeUi,
+        specialized: NS.renderSpecialized,
+        overlays:    NS.renderOverlays,
+        tokens:      NS.renderTokens,
+      };
+
+      const renderedOnce = {};
+      function syncActiveView(st) {
+        const key = st.view;
+        if (key === "workbench" || key === "tokens" || !renderedOnce[key]) {
+          renderers[key](panes[key]);
+          renderedOnce[key] = true;
+        }
+      }
+
+      NS.subscribe(syncActiveView);
+      NS.applyGlobalChrome();
+      syncActiveView(NS.state);
+
+      const frame = document.getElementById("mockup-viewport-frame");
+      let lastNarrow = null;
+      function handleFrameResize() {
+        if (NS.state.view !== "workbench") return;
+        const w = frame ? frame.clientWidth : window.innerWidth;
+        const isNarrowNow = w <= 920;
+        if (isNarrowNow !== lastNarrow) {
+          lastNarrow = isNarrowNow;
+          renderers.workbench(panes.workbench);
+        } else if (NS.redrawWorkbenchViewport) {
+          NS.redrawWorkbenchViewport(panes.workbench);
+        }
+      }
+      if (window.ResizeObserver && frame) {
+        new ResizeObserver(handleFrameResize).observe(frame);
+      }
+      if (frame) {
+        frame.addEventListener("transitionend", function (e) {
+          if (e.propertyName === "width") handleFrameResize();
+        });
+      }
+      window.addEventListener("resize", handleFrameResize);
+
+      document.querySelectorAll(".mockup-nav-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () { NS.setState({ view: btn.dataset.view }); });
+      });
+      document.getElementById("sim-host").addEventListener("change", function (e) { NS.setState({ host: e.target.value }); });
+      document.getElementById("sim-runtime").addEventListener("change", function (e) { NS.setState({ runtime: e.target.value }); });
+      document.getElementById("sim-width").addEventListener("change", function (e) { NS.setState({ width: e.target.value }); });
+      document.getElementById("btn-mockup-immersive").addEventListener("click", function () { NS.setState({ immersive: true }); });
+      document.getElementById("btn-mockup-restore").addEventListener("click", function () { NS.setState({ immersive: false }); });
+    });
+  </script>
+</body>
+</html>

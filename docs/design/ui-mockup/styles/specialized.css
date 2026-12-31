@@ -1,0 +1,455 @@
+/* ==========================================================================
+   FalxEngine Specialized Views Stylesheet v1.0
+   Node Graph (RenderGraph / PoseGraph) | Timeline (Profiler / Anim)
+   Streaming & ECS | Popout Tool Window | Windows Native Launcher
+   ========================================================================== */
+
+/* --- Unified Node Graph Canvas (RenderGraph DAG + Animation PoseGraph) --- */
+.ng-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 268px;
+  height: 100%;
+  min-height: 0;
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  container: ngshell / inline-size;
+}
+@container ngshell (max-width: 720px) {
+  .ng-shell {
+    grid-template-columns: minmax(0, 1fr) 220px;
+  }
+}
+.ng-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.ng-toolbar {
+  height: var(--h-bar);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-4);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-default);
+  flex: none;
+}
+.ng-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 220px;
+  overflow: auto;
+  background-color: var(--surface-canvas);
+  background-image: radial-gradient(var(--border-subtle) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+.ng-stage {
+  position: relative;
+  width: 880px;
+  height: 256px;
+  min-width: 100%;
+  min-height: 100%;
+}
+.ng-wires {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 880px;
+  height: 256px;
+  pointer-events: none;
+  overflow: visible;
+}
+.ng-wire {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.ng-wire.raw { stroke: var(--info); }
+.ng-wire.war { stroke: var(--warn); stroke-dasharray: 4 3; }
+.ng-wire.anim-live { stroke: var(--kind-anim-graph); stroke-width: 2.4; }
+.ng-wire.selected { stroke: var(--accent-hover); stroke-width: 2.8; }
+
+.ng-node {
+  position: absolute;
+  width: 168px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+.ng-node:hover { border-color: var(--text-secondary); }
+.ng-node.selected {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring), var(--shadow-hud);
+}
+.ng-node.culled {
+  opacity: 0.5;
+  border-style: dashed;
+}
+.ng-node-head {
+  height: 28px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  border-bottom: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--node-tone, var(--accent));
+  background: var(--surface-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ng-node-body {
+  padding: var(--space-3) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: var(--text-2xs);
+  color: var(--text-secondary);
+}
+.ng-node-live-bar {
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-0);
+  overflow: hidden;
+}
+.ng-node-live-fill {
+  height: 100%;
+  background: var(--kind-anim-graph);
+}
+.ng-port {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--surface-0);
+  border: 2px solid var(--node-tone, var(--accent));
+  top: 39px;
+  transform: translateY(-50%);
+  cursor: crosshair;
+}
+.ng-port::before {
+  content: "";
+  position: absolute;
+  inset: -7px;
+}
+.ng-port.in { left: -6px; }
+.ng-port.out { right: -6px; background: var(--node-tone, var(--accent)); }
+
+.ng-side {
+  background: var(--surface-1);
+  border-left: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* --- Animation Workbench (Scheme A inside Main Stage) --- */
+.anim-studio {
+  display: grid;
+  grid-template-columns: 264px minmax(0, 1fr) 216px;
+  grid-template-rows: var(--h-bar) minmax(0, 1fr) 156px;
+  height: 100%;
+  min-height: 0;
+  background: var(--surface-0);
+}
+.anim-studio-bar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-4);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-default);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.anim-studio-left {
+  grid-row: 2 / 4;
+  background: var(--surface-1);
+  border-right: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  container: inspector / inline-size;
+}
+.anim-studio-viewport {
+  position: relative;
+  background: var(--surface-canvas);
+  min-height: 0;
+  overflow: hidden;
+}
+.anim-studio-monitor {
+  background: var(--surface-1);
+  border-left: 1px solid var(--border-default);
+  padding: var(--space-4);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.anim-studio-timeline {
+  grid-column: 2 / 4;
+  background: var(--surface-1);
+  border-top: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+@container stage (max-width: 820px) {
+  .anim-studio {
+    grid-template-columns: 224px minmax(0, 1fr) 176px;
+  }
+  .anim-bar-badge { display: none; }
+}
+@container stage (max-width: 640px) {
+  .anim-studio {
+    grid-template-columns: 204px minmax(0, 1fr);
+  }
+  .anim-studio-monitor { display: none; }
+  .anim-studio-timeline { grid-column: 2 / 3; }
+}
+
+/* --- Unified Timeline (Profiler & Animation Tracks) --- */
+.tl-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--surface-0);
+  --tl-lane-w: 120px;
+}
+.tl-ruler {
+  height: 24px;
+  display: grid;
+  grid-template-columns: var(--tl-lane-w) minmax(0, 1fr);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-default);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  flex: none;
+}
+.tl-ruler-label {
+  display: flex;
+  align-items: center;
+  padding: 0 var(--space-3);
+  border-right: 1px solid var(--border-default);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tl-ruler-ticks {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 var(--space-4);
+}
+.tl-tracks {
+  flex: 1;
+  overflow: auto;
+  position: relative;
+  background: var(--surface-canvas);
+}
+.tl-lane {
+  display: grid;
+  grid-template-columns: var(--tl-lane-w) minmax(0, 1fr);
+  min-height: 26px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.tl-lane-name {
+  padding: 0 var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  background: var(--surface-1);
+  border-right: 1px solid var(--border-default);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tl-lane-body {
+  position: relative;
+  background: repeating-linear-gradient(90deg, var(--border-subtle) 0 1px, transparent 1px 10%);
+}
+.tl-span {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  border-radius: var(--radius-xs);
+  padding: 0 var(--space-2);
+  display: flex;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-primary);
+  border: 1px solid var(--span-tone, var(--accent));
+  background: var(--span-bg, var(--accent-soft));
+  overflow: hidden;
+  white-space: nowrap;
+}
+.tl-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--tl-lane-w) + (100% - var(--tl-lane-w)) * var(--playhead-ratio, 0.5));
+  width: 1px;
+  background: var(--warn);
+  pointer-events: none;
+  z-index: 4;
+}
+.tl-playhead::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -4px;
+  border: 4.5px solid transparent;
+  border-top-color: var(--warn);
+}
+
+/* --- Unified Streaming Panel (Zero Tailwind Slate / Zero Inline Colors) --- */
+.stream-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--surface-0);
+}
+.stream-panel .panel-toolbar {
+  flex-wrap: wrap;
+  row-gap: var(--space-2);
+}
+.stream-budget-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-subtle);
+  flex: none;
+}
+.budget-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.budget-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.budget-track {
+  height: 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.budget-fill {
+  height: 100%;
+  border-radius: var(--radius-xs);
+  transition: width var(--dur-base) var(--ease-out);
+}
+.budget-fill.ok { background: var(--ok); }
+.budget-fill.warn { background: var(--warn); }
+.budget-fill.danger { background: var(--danger); }
+
+/* --- Popout Tool Window Shell --- */
+.tool-window-frame {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+}
+.tool-window-header {
+  height: var(--h-bar);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding-left: var(--space-4);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-default);
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+.tool-window-header :is(button, input, select, a, .window-controls) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.tool-window-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 248px;
+  min-height: 240px;
+  container: toolwin / inline-size;
+}
+@container toolwin (max-width: 680px) {
+  .tool-window-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* --- Unified Windows Native Launcher (start.html alignment) --- */
+.launcher-stage {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-0);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+}
+.launcher-topbar {
+  height: var(--h-header);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: var(--space-5);
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-default);
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+.launcher-topbar :is(button, input, select, a, .window-controls) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.launcher-canvas {
+  display: grid;
+  place-items: center;
+  padding: var(--space-7);
+  background: radial-gradient(ellipse at 50% 0%, var(--accent-soft), transparent 62%), var(--surface-0);
+}
+.launcher-card {
+  width: min(420px, 100%);
+  padding: var(--space-6);
+  background: var(--surface-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-pop), inset 0 1px 0 var(--border-highlight);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+.launcher-title {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
