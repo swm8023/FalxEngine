@@ -26,7 +26,7 @@ type TableKey = Vec<(AssetUid, u32, u64)>;
 pub struct VolumeCache {
     store: AssetStore,
     registry: VolumeRegistry,
-    tables: Mutex<BTreeMap<TableKey, Weak<CompiledTable>>>,
+    tables: Mutex<BTreeMap<TableKey, Vec<Weak<CompiledTable>>>>,
 }
 
 impl VolumeCache {
@@ -38,7 +38,11 @@ impl VolumeCache {
         })
     }
 
-    fn compile(&self, inputs: &Inputs) -> Result<Arc<CompiledTable>> {
+    fn compile(
+        &self,
+        inputs: &Inputs,
+        previous: Option<&CompiledTable>,
+    ) -> Result<Arc<CompiledTable>> {
         let key = inputs
             .assets
             .iter()
@@ -51,12 +55,25 @@ impl VolumeCache {
             })
             .collect::<TableKey>();
         let mut tables = self.tables.lock().unwrap();
-        if let Some(table) = tables.get(&key).and_then(Weak::upgrade) {
-            return Ok(table);
+        if let Some(bucket) = tables.get_mut(&key) {
+            bucket.retain(|w| w.strong_count() != 0);
+            let matched = match previous {
+                None => bucket.iter().find_map(Weak::upgrade),
+                Some(prev) => bucket
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .find(|table| {
+                        table.layout_generation() == prev.layout_generation()
+                            || !table.layout_matches(prev)
+                    }),
+            };
+            if let Some(table) = matched {
+                return Ok(table);
+            }
         }
         let table = Arc::new(
             self.registry
-                .compile(inputs.assets.values().map(|a| &a.source))?,
+                .compile_with_previous(inputs.assets.values().map(|a| &a.source), previous)?,
         );
         for (&uid, asset) in &inputs.assets {
             ensure(
@@ -71,8 +88,11 @@ impl VolumeCache {
                 ),
             )?;
         }
-        tables.retain(|_, v| v.strong_count() != 0);
-        tables.insert(key, Arc::downgrade(&table));
+        tables.retain(|_, bucket| {
+            bucket.retain(|w| w.strong_count() != 0);
+            !bucket.is_empty()
+        });
+        tables.entry(key).or_default().push(Arc::downgrade(&table));
         Ok(table)
     }
 }
@@ -560,9 +580,10 @@ impl<P> VolumeLoader<P> {
         {
             return Ok(None);
         }
+        let previous = self.active.as_ref().map(|a| a.table.as_ref());
         let (table, programs) = self
             .cache
-            .compile(&inputs)
+            .compile(&inputs, previous)
             .and_then(|table| build(&table).map(|programs| (table, programs)))
             .inspect_err(|e| {
                 for id in updates.keys() {

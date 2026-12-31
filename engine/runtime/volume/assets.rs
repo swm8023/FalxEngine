@@ -25,15 +25,7 @@ pub(super) struct Slots {
 
 impl Slots {
     fn new(table: &CompiledTable) -> Result<Self> {
-        let mut animated = vec![false; table.layout.groups.len()];
-        for profile in table.profiles.values() {
-            for (&group, fields) in &profile.groups {
-                animated[group] |= fields
-                    .iter()
-                    .flatten()
-                    .any(|f| matches!(f, super::table::Input::Animated(_)));
-            }
-        }
+        let animated = table.animated_groups().to_vec();
         Ok(Self {
             animated,
             post: PostProcessSlots::new(table)?,

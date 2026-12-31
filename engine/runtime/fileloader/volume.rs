@@ -62,6 +62,14 @@ impl VolumeRegistry {
         &self,
         sources: impl IntoIterator<Item = &'a VolumeSource>,
     ) -> Result<CompiledTable> {
+        self.compile_with_previous(sources, None)
+    }
+
+    pub fn compile_with_previous<'a>(
+        &self,
+        sources: impl IntoIterator<Item = &'a VolumeSource>,
+        previous: Option<&CompiledTable>,
+    ) -> Result<CompiledTable> {
         let mut definitions = self.definitions.clone();
         let mut profiles = Vec::new();
         for source in sources {
@@ -76,7 +84,7 @@ impl VolumeRegistry {
             .iter()
             .map(|(id, key, version)| (id.as_str(), key, *version))
             .collect::<Vec<_>>();
-        CompiledTable::compile_with_groups(&definitions, &profiles, &groups)
+        CompiledTable::compile_with_previous(&definitions, &profiles, &groups, previous)
     }
 }
 

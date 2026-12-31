@@ -215,9 +215,13 @@ fn volume_same_version_distinct_uids_and_reused_cell_have_distinct_receipts() {
     world.prefetch(owner, id(2), &mut mgr).unwrap();
     let batch = world.prepare(&mut mgr, programs).unwrap().unwrap();
     assert!(world.commit(batch, &mut mgr, |_| {}));
+    assert_eq!(
+        world.active().unwrap().table.layout_generation(),
+        table.layout_generation()
+    );
     assert_ne!(
-        world.active().unwrap().table.generation(),
-        table.generation()
+        world.active().unwrap().table.data_revision(),
+        table.data_revision()
     );
     assert_eq!(world.active().unwrap().table.profile_version(id(3)), None);
     world.clear(&mut mgr);

@@ -67,6 +67,7 @@ impl Definition {
                 self.key, self.version
             )));
         }
+        ensure(self.fields.len() <= u16::MAX as usize, "too many volume fields")?;
         let mut keys = BTreeSet::new();
         for field in &self.fields {
             let result =
@@ -157,7 +158,8 @@ impl FieldDefinition {
         }
         let mut unique = BTreeSet::new();
         ensure(
-            (self.kind() == ValueKind::Enum) != self.choices.is_empty()
+            self.choices.len() <= u16::MAX as usize
+                && (self.kind() == ValueKind::Enum) != self.choices.is_empty()
                 && self
                     .choices
                     .iter()

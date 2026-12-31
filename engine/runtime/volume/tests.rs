@@ -669,3 +669,269 @@ fn schema_checks_identity_duplicates_constraints_and_dynamic_writes() {
     assert!(Value::Resource(AssetUid::NIL).validate().is_err());
     assert!(Value::Quaternion([0.; 4]).validate().is_err());
 }
+
+#[test]
+fn sample_is_copy_and_slot_and_affine_evaluation_match_full_evaluator() {
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<super::value::Sample>();
+    assert_copy::<AffineSample>();
+
+    let mut def = fog();
+    let mut density = FieldDefinition::new("density", Value::Float(0.01));
+    density.min = Some(0.);
+    density.max = Some(200.);
+    let mut tint = FieldDefinition::new("tint", Value::Color([1., 1., 1.]));
+    tint.min = Some(0.);
+    let mut count = FieldDefinition::new("count", Value::Int(0));
+    count.min = Some(0.);
+    count.max = Some(100.);
+    let mut mode = FieldDefinition::new("mode", Value::Enum("off".into()));
+    mode.choices = vec!["off".into(), "low".into(), "high".into()];
+    def.fields = vec![density, tint, count, mode];
+
+    let mut p1 = profile(
+        1,
+        track(vec![(0., Value::Float(10.)), (12., Value::Float(30.))]),
+    );
+    p1.groups[0].fields.extend([
+        constant("tint", Value::Color([0.2, 0.4, 0.8])),
+        constant("count", Value::Int(7)),
+        ProfileField {
+            key: "mode".into(),
+            enabled: true,
+            source: track(vec![
+                (0., Value::Enum("low".into())),
+                (12., Value::Enum("high".into())),
+            ]),
+        },
+    ]);
+    let mut p2 = profile(2, FieldSource::Constant(Value::Float(80.)));
+    p2.groups[0].fields.push(constant("count", Value::Int(20)));
+    let mut p3 = profile(3, FieldSource::Constant(Value::Float(50.)));
+    p3.groups[0]
+        .fields
+        .push(constant("tint", Value::Color([1.5, 0.5, 0.25])));
+
+    let table = CompiledTable::compile(&[def], &[p1, p2, p3]).unwrap();
+    let density_slot = table.slot::<f32>("mist", "density").unwrap();
+    let tint_slot = table.slot::<LinearColor>("mist", "tint").unwrap();
+    let count_slot = table.slot::<i32>("mist", "count").unwrap();
+    let mode_slot = table.slot::<String>("mist", "mode").unwrap();
+    assert!(table.group_has_tracks(density_slot.group()));
+
+    let weather = WeatherWeights::new("sun", [("sun", 0.7), ("rain", 0.3)]).unwrap();
+    let globals = [WeightedSource {
+        key: "global",
+        weight: 0.6,
+        default: Some(uid(1)),
+        variants: &[("rain", uid(2))],
+    }];
+    let locals = [WeightedSource {
+        key: "local",
+        weight: 0.35,
+        default: None,
+        variants: &[("rain", uid(3))],
+    }];
+    let mut overrides = table.overrides();
+    overrides.set("fx", 1, 0.25, density_slot, 120.).unwrap();
+    overrides.set("fx", 1, 0.4, count_slot, 33).unwrap();
+
+    let mut cache_full = TrackCache::default();
+    let mut cache_fast = TrackCache::default();
+
+    let affine_density = {
+        let mut eval = Evaluator::new(&table, &mut cache_fast, 6., &weather)
+            .unwrap()
+            .with_overrides(&overrides);
+        let prefix = eval
+            .affine_global_prefix(density_slot.untyped(), &globals)
+            .unwrap();
+        eval.evaluate_slot_affine_from(&prefix, &locals).unwrap()
+    };
+    let affine_tint = Evaluator::new(&table, &mut cache_fast, 6., &weather)
+        .unwrap()
+        .with_overrides(&overrides)
+        .evaluate_slot_affine(tint_slot.untyped(), &[globals[0], locals[0]])
+        .unwrap();
+    let affine_count = Evaluator::new(&table, &mut cache_fast, 6., &weather)
+        .unwrap()
+        .with_overrides(&overrides)
+        .evaluate_slot_affine(count_slot.untyped(), &[globals[0], locals[0]])
+        .unwrap();
+
+    for (base_d, base_t, base_c) in [
+        (0.5_f32, [0.1_f32, 0.2, 0.3], 1_i32),
+        (45.0, [2.0, 1.5, 0.5], 50),
+        (199.0, [0.0, 0.0, 0.0], 99),
+    ] {
+        let mut base = table.baseline("mist").unwrap();
+        base.set(density_slot, base_d).unwrap();
+        base.set(tint_slot, LinearColor(base_t)).unwrap();
+        base.set(count_slot, base_c).unwrap();
+        let expected = Evaluator::new(&table, &mut cache_full, 6., &weather)
+            .unwrap()
+            .with_overrides(&overrides)
+            .evaluate(&base, &[globals[0], locals[0]])
+            .unwrap();
+
+        let d_val = affine_density
+            .apply_to(table.field(density_slot).unwrap(), &Value::Float(base_d))
+            .unwrap()
+            .unwrap();
+        let Value::Float(actual_d) = d_val else {
+            panic!("expected float");
+        };
+        assert!((actual_d - expected.read(density_slot).unwrap()).abs() <= 1e-5);
+
+        let t_val = affine_tint
+            .apply_to(table.field(tint_slot).unwrap(), &Value::Color(base_t))
+            .unwrap()
+            .unwrap();
+        let Value::Color(actual_t) = t_val else {
+            panic!("expected color");
+        };
+        let exp_t = expected.read(tint_slot).unwrap().0;
+        for j in 0..3 {
+            assert!((actual_t[j] - exp_t[j]).abs() <= 1e-5);
+        }
+
+        let c_val = affine_count
+            .apply_to(table.field(count_slot).unwrap(), &Value::Int(base_c))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_val, Value::Int(expected.read(count_slot).unwrap()));
+
+        let slot_mode = {
+            let mut eval = Evaluator::new(&table, &mut cache_fast, 6., &weather)
+                .unwrap()
+                .with_overrides(&overrides);
+            let pfx = eval
+                .slot_global_prefix(mode_slot.untyped(), &Value::Enum("off".into()), &globals)
+                .unwrap();
+            eval.evaluate_slot_from(&pfx, &locals).unwrap()
+        };
+        assert_eq!(
+            slot_mode.read::<String>(),
+            expected.read(mode_slot)
+        );
+        assert_eq!(slot_mode.contributed, expected.contributed(mode_slot));
+    }
+
+    // Out-of-range base value is still rejected by AffineSample::apply_to.
+    assert!(
+        affine_density
+            .apply_to(table.field(density_slot).unwrap(), &Value::Float(-5.))
+            .is_err()
+    );
+    // Non-linear slot rejects affine evaluation.
+    assert!(
+        Evaluator::new(&table, &mut cache_fast, 6., &weather)
+            .unwrap()
+            .evaluate_slot_affine(mode_slot.untyped(), &globals)
+            .is_err()
+    );
+}
+
+#[test]
+fn traced_slot_filters_traces_to_requested_field_while_preserving_all_values() {
+    let mut def = fog();
+    def.fields.push(FieldDefinition::new("far", Value::Float(10.)));
+    let mut p = profile(1, FieldSource::Constant(Value::Float(2.)));
+    p.groups[0].fields.push(constant("far", Value::Float(40.)));
+    let table = CompiledTable::compile(&[def], &[p]).unwrap();
+    let density = table.slot::<f32>("mist", "density").unwrap();
+    let far = table.slot::<f32>("mist", "far").unwrap();
+    let base = table.baseline("mist").unwrap();
+    let weather = clear();
+    let mut overrides = table.overrides();
+    overrides.set("ov", 0, 0.5, far, 60.).unwrap();
+    let mut cache = TrackCache::default();
+    let full = Evaluator::new(&table, &mut cache, 0., &weather)
+        .unwrap()
+        .traced()
+        .with_overrides(&overrides)
+        .evaluate(&base, &[source(1, 0.5)])
+        .unwrap();
+    let filtered = Evaluator::new(&table, &mut cache, 0., &weather)
+        .unwrap()
+        .traced_slot(Some(far.index))
+        .with_overrides(&overrides)
+        .evaluate(&base, &[source(1, 0.5)])
+        .unwrap();
+    assert_eq!(filtered.read(density), full.read(density));
+    assert_eq!(filtered.read(far), full.read(far));
+    assert!(filtered.trace(density).is_none());
+    let trace_far = filtered.trace(far).unwrap();
+    let full_far = full.trace(far).unwrap();
+    assert_eq!(trace_far.baseline, full_far.baseline);
+    assert_eq!(trace_far.branches["sun"].value, full_far.branches["sun"].value);
+    assert_eq!(trace_far.branches["sun"].steps.len(), full_far.branches["sun"].steps.len());
+    assert_eq!(trace_far.overrides.len(), full_far.overrides.len());
+}
+
+#[test]
+fn compile_with_previous_preserves_layout_generation_on_profile_only_reload() {
+    let mut bloom_def = Definition::new(
+        TypeKey::Native("engine.bloom".into()),
+        1,
+        vec![FieldDefinition::new("intensity", Value::Float(0.2))],
+    );
+    let defs = [fog(), bloom_def.clone()];
+    let required = [("mist", &defs[0].key, 1), ("bloom", &defs[1].key, 1)];
+    let p1 = profile(1, FieldSource::Constant(Value::Float(0.5)));
+    let p2 = profile(2, FieldSource::Constant(Value::Float(0.9)));
+
+    let t1 = CompiledTable::compile_with_previous(&defs, &[p1.clone()], &required, None).unwrap();
+    let slot_mist = t1.slot::<f32>("mist", "density").unwrap();
+    let slot_bloom = t1.slot::<f32>("bloom", "intensity").unwrap();
+    let base_mist = t1.baseline("mist").unwrap();
+
+    // Adding/swapping a profile that only touches existing groups keeps layout_generation!
+    let t2 = CompiledTable::compile_with_previous(
+        &defs,
+        &[p1.clone(), p2.clone()],
+        &required,
+        Some(&t1),
+    )
+    .unwrap();
+    assert_eq!(t1.layout_generation(), t2.layout_generation());
+    assert_ne!(t1.data_revision(), t2.data_revision());
+    assert!(t2.field(slot_mist).is_ok());
+
+    let weather = clear();
+    let mut cache = TrackCache::default();
+    // GlobalPrefix built on t1 must be rejected on t2 due to data_revision mismatch.
+    let prefix = Evaluator::new(&t1, &mut cache, 0., &weather)
+        .unwrap()
+        .global_prefix(&base_mist, &[source(1, 1.)])
+        .unwrap();
+    assert!(
+        Evaluator::new(&t2, &mut cache, 0., &weather)
+            .unwrap()
+            .evaluate_from(&prefix, &[])
+            .is_err()
+    );
+    // Existing slot & baseline continue working seamlessly on t2.
+    let snap = Evaluator::new(&t2, &mut cache, 0., &weather)
+        .unwrap()
+        .evaluate(&base_mist, &[source(2, 1.)])
+        .unwrap();
+    close(snap.read(slot_mist).unwrap(), 0.9);
+
+    // group_weather_variants reports true only for groups touched by variant profiles.
+    let variants = t2.group_weather_variants([(Some(uid(1)), [uid(2)])]);
+    assert!(variants[slot_mist.group().index]);
+    assert!(!variants[slot_bloom.group().index]);
+
+    // Modifying a Definition bumps layout_generation.
+    bloom_def.fields[0].default = Value::Float(0.5);
+    let t3 = CompiledTable::compile_with_previous(
+        &[fog(), bloom_def],
+        &[p1, p2],
+        &required,
+        Some(&t2),
+    )
+    .unwrap();
+    assert_ne!(t2.layout_generation(), t3.layout_generation());
+    assert!(t3.field(slot_mist).is_err());
+}

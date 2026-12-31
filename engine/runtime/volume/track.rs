@@ -9,6 +9,7 @@ pub struct CompiledTrack {
     kind: ValueKind,
     interpolation: Interpolation,
     keys: Vec<(f64, Sample)>,
+    choices: Vec<String>,
 }
 
 impl Track {
@@ -18,17 +19,26 @@ impl Track {
         let mut keys = Vec::with_capacity(self.keys.len());
         for key in &self.keys {
             field.validate_value(&key.value)?;
-            keys.push((normalize_hour(key.hour)?, Sample::from(&key.value)));
+            keys.push((
+                normalize_hour(key.hour)?,
+                Sample::from_validated(field, &key.value),
+            ));
         }
         keys.sort_by(|a, b| a.0.total_cmp(&b.0));
         ensure(
             keys.windows(2).all(|w| w[0].0 != w[1].0),
             "duplicate track hour",
         )?;
+        let choices = if field.kind() == ValueKind::Enum {
+            field.choices.clone()
+        } else {
+            Vec::new()
+        };
         Ok(CompiledTrack {
             kind: field.kind(),
             interpolation: self.interpolation,
             keys,
+            choices,
         })
     }
 }
@@ -36,21 +46,23 @@ impl Track {
 impl CompiledTrack {
     /// Standalone sampling for tooling. The evaluator carries unrounded samples through blending.
     pub fn sample(&self, hour: f64) -> Result<Value> {
-        Ok(self.at(normalize_hour(hour)?).finish(self.kind))
+        Ok(self
+            .at(normalize_hour(hour)?)
+            .finish_with(self.kind, &self.choices))
     }
 
-    pub(super) fn constant(&self) -> Option<&Sample> {
-        (self.keys.len() == 1).then(|| &self.keys[0].1)
+    pub(super) fn constant(&self) -> Option<Sample> {
+        (self.keys.len() == 1).then(|| self.keys[0].1)
     }
 
     fn at(&self, hour: f64) -> Sample {
         let n = self.keys.len();
         let i = self.keys.partition_point(|(time, _)| *time <= hour);
-        let (a, x) = &self.keys[(i + n - 1) % n];
-        if n == 1 || self.kind.discrete() || *a == hour {
-            return x.clone();
+        let (a, x) = self.keys[(i + n - 1) % n];
+        if n == 1 || self.kind.discrete() || a == hour {
+            return x;
         }
-        let (b, y) = &self.keys[i % n];
+        let (b, y) = self.keys[i % n];
         let elapsed = if i == 0 { (24. - a) + hour } else { hour - a };
         let span = if i == 0 || i == n {
             (24. - a) + b
@@ -69,10 +81,10 @@ impl CompiledTrack {
 }
 
 /// Per World or worker. Reuses each animated track at its last normalized hour.
-/// Only a new compiled table invalidates every entry. The count is cumulative.
+/// Only a new compiled table data revision invalidates every entry. The count is cumulative.
 #[derive(Default, Debug)]
 pub struct TrackCache {
-    generation: u64,
+    data_revision: u64,
     entries: Vec<Option<(f64, Sample)>>,
     samples: u64,
 }
@@ -84,21 +96,25 @@ impl TrackCache {
 
     pub(super) fn sample(
         &mut self,
-        generation: u64,
+        data_revision: u64,
         tracks: &[CompiledTrack],
         index: usize,
         hour: f64,
-    ) -> &Sample {
-        if generation != self.generation {
+    ) -> Sample {
+        if data_revision != self.data_revision {
             self.entries.clear();
             self.entries.resize_with(tracks.len(), || None);
-            self.generation = generation;
+            self.data_revision = data_revision;
         }
         let entry = &mut self.entries[index];
-        if entry.as_ref().is_none_or(|(time, _)| *time != hour) {
-            *entry = Some((hour, tracks[index].at(hour)));
-            self.samples += 1;
+        if let Some((time, sample)) = *entry
+            && time == hour
+        {
+            return sample;
         }
-        &entry.as_ref().unwrap().1
+        let sample = tracks[index].at(hour);
+        *entry = Some((hour, sample));
+        self.samples += 1;
+        sample
     }
 }

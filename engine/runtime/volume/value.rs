@@ -1,3 +1,4 @@
+use super::FieldDefinition;
 use crate::{
     fileloader::uid::AssetUid,
     foundation::{Result, ensure},
@@ -129,24 +130,41 @@ impl Value {
         ensure(weight.is_finite(), "non-finite blend weight")?;
         self.validate()?;
         other.validate()?;
-        Ok(Sample::from(self)
-            .blend(&Sample::from(other), weight.clamp(0., 1.) as f64)
-            .finish(self.kind()))
+        let alpha = weight.clamp(0., 1.) as f64;
+        if self.kind().discrete() {
+            return Ok(if alpha >= 0.5 {
+                other.clone()
+            } else {
+                self.clone()
+            });
+        }
+        Ok(Sample::from_continuous(self)
+            .blend(Sample::from_continuous(other), alpha)
+            .finish_with(self.kind(), &[]))
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiscreteSample {
+    Bool(bool),
+    Enum(u16),
+    Resource(AssetUid),
+}
+
 /// All intermediate numeric values, including Int, keep their fractional parts.
-/// The compiled field kind selects the packing only at publication.
-#[derive(Clone, Debug)]
+/// Enum values store their choice index so `Sample` is `Copy` with zero heap
+/// allocations during evaluation. The compiled field definition selects packing
+/// only at compilation and publication boundaries.
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Sample {
     Linear([f64; 4]),
     Angle(f64),
     Rotation(Quat),
-    Discrete(Value),
+    Discrete(DiscreteSample),
 }
 
-impl From<&Value> for Sample {
-    fn from(value: &Value) -> Self {
+impl Sample {
+    fn from_continuous(value: &Value) -> Self {
         match *value {
             Value::Float(x) => Self::Linear([x as f64, 0., 0., 0.]),
             Value::Int(x) => Self::Linear([x as f64, 0., 0., 0.]),
@@ -157,13 +175,31 @@ impl From<&Value> for Sample {
             Value::Vec4(v) => Self::Linear(v.map(f64::from)),
             Value::Angle(x) => Self::Angle(x as f64),
             Value::Quaternion(q) => Self::Rotation(Quat::from_array(q).normalize()),
-            _ => Self::Discrete(value.clone()),
+            _ => unreachable!("non-continuous volume value"),
         }
     }
-}
 
-impl Sample {
-    pub fn finish(&self, kind: ValueKind) -> Value {
+    pub fn from_validated(field: &FieldDefinition, value: &Value) -> Self {
+        match value {
+            Value::Bool(b) => Self::Discrete(DiscreteSample::Bool(*b)),
+            Value::Enum(key) => {
+                let index = field
+                    .choices
+                    .iter()
+                    .position(|choice| choice == key)
+                    .expect("validated enum choice");
+                Self::Discrete(DiscreteSample::Enum(index as u16))
+            }
+            Value::Resource(uid) => Self::Discrete(DiscreteSample::Resource(*uid)),
+            _ => Self::from_continuous(value),
+        }
+    }
+
+    pub fn finish(self, field: &FieldDefinition) -> Value {
+        self.finish_with(field.kind(), &field.choices)
+    }
+
+    pub fn finish_with(self, kind: ValueKind, choices: &[String]) -> Value {
         match self {
             Self::Linear(v) => {
                 let [x, y, z, w] = v.map(|x| x as f32);
@@ -178,18 +214,22 @@ impl Sample {
                     _ => unreachable!("compiled numeric field"),
                 }
             }
-            Self::Angle(x) => Value::Angle(*x as f32),
+            Self::Angle(x) => Value::Angle(x as f32),
             Self::Rotation(q) => Value::Quaternion(q.to_array()),
-            Self::Discrete(v) => v.clone(),
+            Self::Discrete(d) => match d {
+                DiscreteSample::Bool(b) => Value::Bool(b),
+                DiscreteSample::Enum(i) => Value::Enum(choices[i as usize].clone()),
+                DiscreteSample::Resource(uid) => Value::Resource(uid),
+            },
         }
     }
 
-    pub fn blend(&self, other: &Self, alpha: f64) -> Self {
+    pub fn blend(self, other: Self, alpha: f64) -> Self {
         if alpha <= 0. {
-            return self.clone();
+            return self;
         }
         if alpha >= 1. {
-            return other.clone();
+            return other;
         }
         match (self, other) {
             (Self::Linear(a), Self::Linear(b)) => {
@@ -205,13 +245,13 @@ impl Sample {
                 Self::Angle(wrap(a + wrap(b - a) * alpha))
             }
             (Self::Rotation(a), Self::Rotation(b)) => {
-                Self::Rotation(a.slerp(*b, alpha as f32).normalize())
+                Self::Rotation(a.slerp(b, alpha as f32).normalize())
             }
             (Self::Discrete(_), Self::Discrete(_)) => {
                 if alpha >= 0.5 {
-                    other.clone()
+                    other
                 } else {
-                    self.clone()
+                    self
                 }
             }
             _ => unreachable!("compiled field kind mismatch"),

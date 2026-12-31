@@ -23,8 +23,8 @@ mod value;
 
 pub use commands::{VolumeCommands, VolumeHandle, VolumeHolder, VolumeTarget};
 pub use evaluate::{
-    BranchTrace, Evaluator, FieldTrace, GlobalPrefix, Origin, Outcome, Snapshot, TraceStep,
-    WeightedSource,
+    AffineGlobalPrefix, AffineSample, BranchTrace, Evaluator, FieldTrace, GlobalPrefix, Origin,
+    Outcome, SlotGlobalPrefix, SlotSnapshot, Snapshot, TraceStep, WeightedSource,
 };
 pub use frame::{BindingTrace, Volumes};
 pub(crate) use frame::{begin, init, init_root, install_gameplay, publish, release, retire_gameplay};

@@ -62,7 +62,7 @@ impl Overrides {
         };
         layer
             .fields
-            .insert((slot.group, slot.index), Sample::from(&value));
+            .insert((slot.group, slot.index), Sample::from_validated(field, &value));
         layer.weight = weight;
         layer.priority = priority;
         self.layers
