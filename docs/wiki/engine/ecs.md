@@ -125,7 +125,7 @@ Application                           整个应用
 | 4 | 成功的回调返回后处理延迟命令。目标场景已就绪时可在本帧切图 | 切图或停止请求可能提前结束本轮回调。旧世界不会在回调中途被替换 |
 | 5 | 发布活动状态，推进世界时钟，绑定和采样变换动画，运行扩展、角色动画和挂点系统，传播变换并校验世界 | 动画与扩展写入的局部姿态本帧传给子树 |
 | 6 | 开始流送，更新源域，依次评估、提交 Level 和 Cell，再合并活动条件 | 选择与挂卸共用来源快照和本世界的预算 |
-| 7 | 按需挂载页面并更新 UI，提取 `UiDrawList`，采样新流入的动画，收集绑定变化并发布 [Volume](volume-and-binding.md) | 先传播派生姿态，再按视口和实体求值，让 LOD 和渲染读取本帧结果 |
+| 7 | 按需挂载页面并更新 UI，提取 `UiDrawList`，采样新流入的动画，收集绑定变化、单次发布 [Volume](volume-and-binding.md) 并增量传播派生姿态 | 按视口和实体单次求值并原地更新 `Resolved<T>`，随后仅对 `Resolved<Pose>` 变更或移除的子树传播世界变换，让 LOD 和渲染读取本帧结果 |
 | 8 | `apply_lod_rules` → `select_lod` → `mesh_demand` → `material_demand` → `commit_bindings` → `lightmap_demand`，提交骨骼调色板，各用途的需求系统与 `reconcile` 更新持有者，`end_streaming_frame` 释放快照 | 需求变化时先持有新资源，满足条件后提交表现 |
 | 9 | `extract_world_delta` 提取增量与相机，最后一个世界之后 `pump_evictions` 统一回收 | 先汇总所有世界的持有者，渲染端按快照绘制 |
 
@@ -161,7 +161,7 @@ Application                           整个应用
 | `begin_streaming_frame`、`step_domains` | 相机、独立来源、编辑域及数据层 | 共享本帧来源快照，更新源文件中实体活动状态。没有域成员时提前返回 |
 | `evaluate_levels`、`commit_levels` | Level 引用、距离、加载模式、手动持有、成品版本和锚点变换 | 先求出意图，再挂卸和更新状态。稳定放置复用组边界，仍检查失败和请求变化 |
 | `evaluate_cells`、`commit_cells` | 空间索引、来源、层、固定需求、HLOD 和等待队列 | 选择候选，按预算整批挂载文件，撤回持有和卸载。相机静止时仍可收到文件 |
-| `collect_changes`、`publish_volumes` | 已挂载的 Volume、Listener、绑定、当前姿态和 Profile 资产 | 重新解析受影响的软引用，按需更新采样结果和 `Resolved<T>`。最后一条贡献消失时移除派生值 |
+| `collect_changes`、`publish_volumes`、`propagate_resolved_poses` | 已挂载的 Volume、Listener、绑定、当前姿态和 Profile 资产 | 脏驱动跳过静止帧，按需更新采样缓存并通过 `TargetRegistry` 原地更新 `Resolved<T>`，最后仅对 `Resolved<Pose>` 变化或移除的子树传播世界变换 |
 | `reconcile_ui`、`update_ui_layout`、`extract_ui_draw_list` | 已提交的页面和视口 | 页面变化时重新协调，按新状态布局。纯模拟跳过绘制列表 |
 | `bind_clips::<true>`、`step_streamed` | 本轮新流入且已绑定的轨道 | 初始化新实体的变换动画 |
 | `apply_lod_rules` | 模型挂载、规则变更、实体移除和规则持有回执 | 按受影响的成员更新 `Lod`，回收无引用的规则槽 |

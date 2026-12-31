@@ -104,7 +104,7 @@ flowchart LR
 项目采用类 Unity 目录布局，彻底移除旧单文件 `project.falx`（v1/v2）：
 
 - `project.toml`：工程元信息、入口场景 `entry_scene` UID、可选默认环境 UID，以及可选编辑器默认打开场景 `editor_startup_scene` 与默认字体 `default_font`。
-- `settings/render.toml`：阴影分辨率、项目级后处理及多 `.fpak` 分包规则 `pak_groups`。
+- `settings/render.toml`：阴影分辨率、项目级渲染画质与管线开关（`RenderQualitySettings` 7 项）及多 `.fpak` 分包规则 `pak_groups`。
 - `settings/window.toml`：窗口标题、窗口/无边框全屏模式、初始/最小逻辑尺寸、缩放开关、`PresentMode`（`vsync`/`mailbox`/`immediate`）、前后台帧率上限及全屏快捷键开关，统一经紧凑 TOML 落盘并在导出时写入 `boot.json` 的 `window` 字段。
 - `gameplay/` 存放 Rust 行为入口、辅助 `.rs` 模块与 `include*!` 数据文件。`AssetRegistry` 自动识别行为入口并仅对其生成 `.rs.meta`；Cook 写入 `FLXBHV01` 属性元数据，构建工具全目录镜像并哈希快照后独立编译项目代码。
 - `assets/`：工程自由目录树。原生 TOML 资产（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`、`.ui.toml`）直接内嵌 `uid`，不生成 `.meta`；外部原始资源（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`、`.ttf`、`.otf`）使用 `source + .meta` 伴生文件。
@@ -278,13 +278,13 @@ RHI（`gpu::Device` / `WgpuDevice`）支持一等 `gpu::ShaderModule` 句柄（`
 
 ### Volume 与逐视口后处理
 
-[Volume 与 ECS 参数绑定](volume-and-binding.md)使用项目配置作为最低层全局值。World 持有时钟、天气、绑定图和采样结果。`volume/` 按天气分支逐字段计算 TOD 与空间混合，`binding/` 把已校验的槽位映射到灯光、局部姿态和环境的派生组件。场景 v8 列保存声明，Profile 是独立的可复用资产。Cell 或 Level 的挂卸会改变可解析的来源和目标。
+[Volume 与 ECS 参数绑定](volume-and-binding.md)采用内核与具体系统解耦设计：`volume/` 通过 `VolumeConsumer` 协议服务上层消费方，仅负责空间、时间与天气参数场求值；`binding/` 通过类型擦除的 `TargetRegistry` 将校验后的槽位原地写入任意已注册组件的 `Resolved<C>`（内建 `LightProfile` 与 `Light`/`Pose`/`Environment` 目标注册归属 `scene/components/volume_bindings.rs`）。World 持有时钟、天气、绑定图和采样缓存，`CompiledTable` 拆分 `layout_generation` 与 `data_revision` 以避免流送加载局部 Profile 时触发绑定图重绑；`publish_volumes` 单次发布后由独立的 `propagate_resolved_poses` 系统增量传播受影响子树的世界变换。场景 v8 列保存声明，Profile 是独立的可复用资产。
 
-[视图提取](../../../engine/runtime/application/systems.rs)按视图和相机取得后处理结果，最后应用平台限制与旁路。Anchor 决定采样点。切换 Anchor 时，相机投影和历史仍由原视图管理。
+[视图提取](../../../engine/runtime/application/systems.rs)与[`render_params`](../../../engine/runtime/environment/render_params/mod.rs)将 `settings/render.toml` 中的 7 项画质/管线开关（[`RenderQualitySettings`](../../../engine/runtime/render/post_process.rs)：`taa`、`history_weight`、`taa_reactivity`、`ao`、`ao_full_res`、`ssr`、`motion_blur`）与 8 个独立原生后处理 Volume 组（`fog`、`exposure`、`color_grading`、`bloom`、`dof`、`lens`、`ao`、`ssr`，共 65 个艺术参数，未覆盖字段直接回退 `Definition` 默认值，无旧版 `world.post_process` 全局基线桥接）按视图和相机装配为 `ViewPostProcess`，再按模块执行跨字段回退并应用平台限制与旁路。Anchor 决定采样点；切换 Anchor 时，相机投影和历史仍由原视图管理。
 
-在编辑器的「项目设置 → 渲染」中调整主场景的后处理效果。拖动滑杆时可实时预览，松开后只记录一次撤销操作。临时旁路不改变工程设置。材质、模型和纹理预览不继承主视图的镜头效果。
+在编辑器的「项目设置 → 渲染」中调整光照路径与 7 项画质/管线开关，在 Volume Profile 中按需编排 8 组后处理视觉参数并用 Volume Debugger 按组/按单字段追踪视图结果。拖动滑杆时可实时预览，松开后只记录一次撤销操作。临时旁路不改变工程设置。材质、模型和纹理预览不继承主视图的镜头效果。
 
-保存工程时，编辑器将设置写入 `settings/render.toml` 的 `[post_process]`。默认沿用相机曝光，关闭所有新增效果。[打包工具](../../../engine/tools/resource-build/pak.rs)从缓存中取出场景后，将当前设置写入待发布的场景副本。`.fpak` 容器仍为 v3，场景签名仍为 `FLXSCN03`。[场景解码器](../../../engine/runtime/fileloader/cooked.rs)只接受 v8 的 ECS 场景载荷，需从新版源资产重新构建旧包。Android Vulkan 保留工程配置，[应用层](../../../engine/runtime/application/systems.rs)为 Android 相机使用默认后处理设置。
+保存工程时，编辑器将光照路径与 7 项 `RenderQualitySettings` 写入 `settings/render.toml` 的 `[post_process]`（加载时宽容忽略旧版大气/调色键）。[打包工具](../../../engine/tools/resource-build/pak.rs)从缓存中取出场景后，将当前渲染设置写入待发布的场景副本。`.fpak` 容器仍为 v3，场景签名仍为 `FLXSCN03`。[场景解码器](../../../engine/runtime/fileloader/cooked.rs)只接受 v8 的 ECS 场景载荷，需从新版源资产重新构建旧包。Android Vulkan 保留工程配置，[应用层](../../../engine/runtime/application/systems.rs)为 Android 相机使用默认后处理设置。
 
 [后处理特性模块](../../../engine/runtime/render/features/post/post.rs)按需创建深度、速度与中间瞬态资源，全部交由 RenderGraph 瞬态资源池自动别名复用，并通过 `HistoryRegistry`（`RgHistorySlot`）托管跨帧 TAA 与自动曝光历史纹理（帧提交成功后原子提交、失败回滚，切换镜头/改变尺寸自动回退 Fallback）。GTAO 在 [post_ao.wesl](../../../engine/assets/shaders/system/post_ao.wesl) 中从深度重建几何信息，并复用切片地平线角同步积分世界空间 Bent Normal。`post_ao` 将 `(ao, view_depth, oct_bent.xy)` 打包写入 `Visibility`（`Rgba16Float`）；`post_denoise` 结合深度梯度执行联合双边滤波，按 `ao_strength` 混合后向 `ScreenAo` 输出 `(ao_final, bent_world.xyz)`，保留 `.r` 通道兼容且不新增 Pass 或纹理。[内置 Lit 着色器](../../../engine/assets/shaders/surface/lit.wesl)读取 `ScreenAo` 后，对环境光与漫反射 IBL 沿用与材质遮蔽取较小值的标量遮蔽，并对 Base IBL、Clearcoat IBL、glTF Sheen 环境高光、无阴影矩形灯以及含烘焙漫反射的无阴影点/聚光的高光计算归一化 Cone-vs-Cone 方向性 Specular Occlusion（与基于材质遮蔽和烘焙地平线的静态标量 Specular Occlusion 取较小值）。纯 SSR 命中仅作保守衰减；已解析的平面反射（`planar_reflection`）在反射命中上沿用原有标量 `visibility`，在解析光源高光上保留原有 `plane_visibility`，均不额外叠加方向性 Specular Occlusion。屏幕空间 AO 关闭（1×1 白色回退）时，回退为仅基于材质遮蔽与烘焙地平线的标量 Specular Occlusion。
 
@@ -306,7 +306,7 @@ TAA 在曝光和调色之前处理场景线性 HDR 颜色。启用后处理时�
 
 #### 局部灯雾散射
 
-在「项目设置 → 渲染」的[局部灯散射](../../../engine/editor/ui/src/core/postProcess.ts)调整 `[post_process].fog_local`。[取值范围](../../../engine/runtime/render/post_process.rs)为 0 至 10，默认 0。旧工程即使已经开启雾，省略该字段也保持原效果。这个值控制点光和聚光的单次散射，独立于控制阳光的 `fog_sun`。仅提高它不会自动打开雾。
+在 Volume Profile 的 `fog` 组（[`engine.post_fog`](../../../engine/runtime/environment/render_params/post_process.rs)）中调整 `fog_local`。[取值范围](../../../engine/runtime/render/post_process.rs)为 0 至 10，默认 0。这个值控制点光和聚光的单次散射，独立于控制阳光的 `fog_sun`。仅提高它不会自动打开雾。
 
 [视图筛选](../../../engine/runtime/render/features/post/post.rs)要求 `fog = true`、`fog_density > 0`、`fog_local > 0`，着色器库同时提供 `post_local_scatter` 和 `post_fog_local`。点光或聚光必须进入主视图的灯光预算，分到阴影页，且闪烁调制后的辐射强度和照射范围均为正。运行时用影响球对视锥内的雾段做保守剔除。矩形灯和关闭投影的局部灯不参与。
 
