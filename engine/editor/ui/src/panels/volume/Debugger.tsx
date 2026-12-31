@@ -6,6 +6,17 @@ import { entityTarget, typeId, watchVolume } from "@/core/volumeAuthoring";
 import { Numeric } from "./ValueEditor";
 import { TraceResults, WorldStats } from "./TraceResults";
 
+const POST_PROCESS_GROUPS = new Set([
+  "fog",
+  "exposure",
+  "color_grading",
+  "bloom",
+  "dof",
+  "lens",
+  "ao",
+  "ssr",
+]);
+
 function selectedAddress(world: VolumeWorld) {
   const { bridge, selectedEntityId } = useEditorStore.getState();
   const tree = bridge?.maps?.tree;
@@ -30,7 +41,7 @@ export function Debugger({ api, world, state, catalog }: {
   const [mask, setMask] = useState(0xffffffff);
   const [android, setAndroid] = useState(false);
   const [depth, setDepth] = useState(true);
-  const [group, setGroup] = useState("post_process");
+  const [group, setGroup] = useState("fog");
   const [selectedField, setField] = useState("fog_density");
   const [trace, setTrace] = useState<VolumeTrace>();
   const [error, setError] = useState("");
@@ -40,7 +51,7 @@ export function Debugger({ api, world, state, catalog }: {
   const fields = key && catalog.definitions.find(d => typeId(d.key) === typeId(key))?.fields;
   const field = selectedField || fields?.[0]?.key;
   const { world: id, instance } = world;
-  const viewLimits = mode === "view" && group === "post_process";
+  const viewLimits = mode === "view" && POST_PROCESS_GROUPS.has(group);
 
   useEffect(() => {
     function sample() {
@@ -113,7 +124,7 @@ export function Debugger({ api, world, state, catalog }: {
     </div>
     <div className="vol-row">
       <label>参数组<select aria-label="追踪参数组" value={group} onChange={e => {
-        setGroup(e.target.value); setField(e.target.value === "post_process" ? "fog_density" : "");
+        setGroup(e.target.value); setField(e.target.value === "fog" ? "fog_density" : "");
       }}>
         {catalog.groups.map(([id]) => <option key={id}>{id}</option>)}
       </select></label>

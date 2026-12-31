@@ -2,7 +2,7 @@ use super::*;
 use crate::service::editor_changes::{EditorChanges, MapRequest};
 use falx_runtime::{
     application::Application,
-    binding::{BindingRule, LightProfile, NativeProfile, Resolved, TargetKey, VolumeBinding},
+    binding::{BindingRule, NativeProfile, Resolved, TargetKey, VolumeBinding},
     environment::EnvironmentSettings,
     fileloader::{
         cooked::{LightData, SceneAsset},
@@ -11,7 +11,8 @@ use falx_runtime::{
     foundation::{WorldId, math::Quat},
     scene::{
         Camera, Light, SoftEntityRef, Volume, VolumeListener, VolumeProfileBinding,
-        VolumeSampleMode, VolumeShape, VolumeShapeKind, streaming::SourceActivity,
+        VolumeSampleMode, VolumeShape, VolumeShapeKind, components::LightProfile,
+        streaming::SourceActivity,
     },
     volume::{Operation, Profile, VolumeTarget},
 };
@@ -103,7 +104,7 @@ pub struct Forest {}
     assert_eq!(tx.undo_len(), 2);
     assert_eq!(app.worlds[&id].post_process, post);
     assert!(app.worlds[&id].bypass_post_process);
-    post.low_percent = post.high_percent;
+    post.history_weight = 1.5;
     assert!(tx.set_post_process(&mut app, &mut ed, post).is_err());
     assert_eq!(tx.undo_len(), 2);
     tx.history(&mut app, Some(&mut ed), false).unwrap();
@@ -473,7 +474,7 @@ fn volume_directional_and_point_lights_agree_across_debug_and_binding() {
 }
 
 #[test]
-fn volume_pose_declaration_keeps_the_pre_rotation_sample() {
+fn volume_pose_declaration_propagates_child_and_shares_single_pass_sample() {
     let mut sphere = region(1, 1, VolumeShapeKind::Sphere);
     sphere.put(Pose {
         translation: [5., 0., 0.],
@@ -483,7 +484,7 @@ fn volume_pose_declaration_keeps_the_pre_rotation_sample() {
     parent.put(VolumeBinding {
         declarations: vec![BindingDeclaration {
             group: "Light".into(),
-            sampling: Some(anchor(3)),
+            sampling: Some(anchor(4)),
             accepted: vec![TargetKey::new(Pose::KEY, "rotation")],
             ..Default::default()
         }],
@@ -493,8 +494,9 @@ fn volume_pose_declaration_keeps_the_pre_rotation_sample() {
         parent: Some(2),
         order: 0,
     });
+    let beacon = row(4, 5.);
     let mut app = light_scene(
-        vec![sphere, parent, child],
+        vec![sphere, parent, child, beacon],
         &[LightProfile {
             intensity: 20.,
             rotation: Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2),
@@ -510,8 +512,7 @@ fn volume_pose_declaration_keeps_the_pre_rotation_sample() {
     assert!((moved["point"]["position"][1].as_f64().unwrap() + 5.).abs() < 1e-5);
     assert_eq!(moved["candidates"], json!([]));
 
-    // With both phases on one declaration the light samples the moved anchor.
-    // Its base intensity survives because only the pose saw the sphere.
+    // With both Pose and Light on one declaration they share the single-pass sample.
     let w = app.worlds.get_mut(&WorldId(1)).unwrap();
     let parent = w.source_id_to_entity[&2];
     w.ecs.get_mut::<VolumeBinding>(parent).unwrap().declarations[0]
@@ -521,9 +522,9 @@ fn volume_pose_declaration_keeps_the_pre_rotation_sample() {
     let mixed = light_trace(&mut app, 2);
     let intensity = &mixed["bindings"][0];
     assert_eq!(intensity["field"], "intensity");
-    assert_eq!(intensity["point"], moved["point"]);
-    assert_eq!(intensity["candidates"], json!([]));
-    assert_eq!(intensity["final"]["intensity"], 100.);
+    assert_eq!(intensity["point"], pose["point"]);
+    assert_eq!(intensity["candidates"], pose["candidates"]);
+    assert_eq!(intensity["final"]["intensity"], 20.);
     assert_eq!(mixed["declarations"][0]["point"], intensity["point"]);
     assert_eq!(mixed["bindings"][1]["point"], pose["point"]);
     assert_eq!(mixed["bindings"][1]["candidates"], pose["candidates"]);
@@ -630,7 +631,7 @@ fn volume_published_weather_branches_limits_and_read_only_debugger() {
     for (n, density) in [(1, 0.004), (2, 0.012)] {
         let uid = AssetUid([n; 16]);
         let source=serde_json::from_value(json!({"profile":{"uid":uid,"version":1,
-            "groups":[{"id":"post_process","type_key":{"native":"engine.post_process"},"version":1,
+            "groups":[{"id":"fog","type_key":{"native":"engine.post_fog"},"version":1,
             "fields":[{"key":"fog_density","enabled":true,"source":{"constant":{"float":density}}}]}]}})).unwrap();
         app.install_streamed_asset(
             uid,
@@ -650,7 +651,7 @@ fn volume_published_weather_branches_limits_and_read_only_debugger() {
     let view = app.worlds[&id].views[0].id.0;
     let trace = debug_cmd(
         &mut app,
-        json!({"op":"trace","group":"post_process","field":"fog_density",
+        json!({"op":"trace","group":"fog","field":"fog_density",
         "target":{"kind":"view","view":view},"android":true}),
     );
     let fog = &trace["fields"]["fog_density"];

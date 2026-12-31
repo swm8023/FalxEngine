@@ -335,8 +335,8 @@ fn volume_map_unsaved_profile_play_isolated_preview_gesture_and_save() {
         &mut editor,
         &mut app,
         json!({"op":"write","edits":[{"create":true,"path":path,
-        "source":{"profile":{"uid":uid,"version":1,"groups":[{"id":"post_process",
-        "type_key":{"native":"engine.post_process"},"version":1,
+        "source":{"profile":{"uid":uid,"version":1,"groups":[{"id":"fog",
+        "type_key":{"native":"engine.post_fog"},"version":1,
         "fields":[{"key":"fog_density","enabled":true,"source":{"constant":{"float":0.019}}}]}]}}}],
         "scene":{"path":[1],"components":{"falx.volume":{},"falx.volume_profile_binding":{"default_profile":uid},
         "falx.environment_settings":{"hour":8.0,"paused":true}}}}),
@@ -380,7 +380,7 @@ fn volume_map_unsaved_profile_play_isolated_preview_gesture_and_save() {
     let fog = v
         .table()
         .unwrap()
-        .slot::<f32>("post_process", "fog_density")
+        .slot::<f32>("fog", "fog_density")
         .unwrap();
     assert_eq!(v.read(VolumeTarget::World, fog), Some(0.019));
     play.stop(&mut app);

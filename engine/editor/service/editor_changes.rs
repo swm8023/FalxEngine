@@ -216,8 +216,8 @@ struct Batch {
 /// A project baseline is edited alongside scene and Profile commands. Preserve
 /// the exact original text (or absence), including any tool-specific settings.
 struct PostEdit {
-    before: (PostProcessSettings, Option<Vec<u8>>),
-    after: (PostProcessSettings, Option<Vec<u8>>),
+    before: (RenderQualitySettings, Option<Vec<u8>>),
+    after: (RenderQualitySettings, Option<Vec<u8>>),
 }
 
 impl PostEdit {
@@ -729,7 +729,7 @@ impl EditorChanges {
         &mut self,
         app: &mut Application,
         editor: &mut Editor,
-        value: PostProcessSettings,
+        value: RenderQualitySettings,
     ) -> Result<()> {
         self.live(app)?;
         let project = &editor.project;

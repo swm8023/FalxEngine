@@ -176,11 +176,11 @@
 
 **Acceptance:** Editor `RenderSettingsPanel` exposes only rendering path and the 7 quality/pipeline settings (undo/redo preserved); Volume Debugger supports all 8 modular post-process groups with `ViewLimits` adjustments and single-field trace filtering; entire Rust workspace and wasm32 targets compile and pass tests and strict clippy with zero warnings; UI Volume unit tests pass.
 
-- [ ] **Step 1:** Update `engine/editor/service/` (`editor_service.rs`, `editor_changes.rs`, `volume/debug.rs`, `volume/tests.rs`), `editor/project/project.rs`, `editor/web/`, and `launchers/editor-win/` to use `RenderQualitySettings`, recognize all 8 post-process groups in Debugger traces, and use single-field filtered tracing when `field` is specified.
-- [ ] **Step 2:** Update `engine/editor/ui/src/` (`core/postProcess.ts`, `core/types.ts`, `core/editorStore.ts`, `core/mockBridge.ts`, `panels/RenderSettingsPanel.tsx`, `panels/volume/Debugger.tsx`, `core/volumeAuthoring.test.mjs`) to reflect the 7 quality settings and 8 modular Volume post-process groups.
-- [ ] **Step 3:** Update `engine/tools/cli/project_server/volume_tests.rs` and `engine/tools/volume-system/` (`project.mjs`, `probe.rs`, `edit.mjs`, `legacy.mjs`) for modular post-process groups (`fog`, `dof`, etc.) and base-intensity light switching.
-- [ ] **Step 4:** Run `cargo test --workspace --release --locked`, `cargo clippy --workspace --all-targets --release --locked -- -D warnings`, `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings`, and `node --test engine/editor/ui/src/core/volume*.test.mjs`; confirm zero failures and zero warnings.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 6 files; record commit hash and subject.
+- [x] **Step 1:** Update `engine/editor/service/` (`editor_service.rs`, `editor_changes.rs`, `volume/debug.rs`, `volume/tests.rs`), `editor/project/project.rs`, `editor/web/`, and `launchers/editor-win/` to use `RenderQualitySettings`, recognize all 8 post-process groups in Debugger traces, and use single-field filtered tracing when `field` is specified.
+- [x] **Step 2:** Update `engine/editor/ui/src/` (`core/postProcess.ts`, `core/types.ts`, `core/editorStore.ts`, `core/mockBridge.ts`, `panels/RenderSettingsPanel.tsx`, `panels/volume/Debugger.tsx`, `core/volumeAuthoring.test.mjs`) to reflect the 7 quality settings and 8 modular Volume post-process groups.
+- [x] **Step 3:** Update `engine/tools/cli/project_server/volume_tests.rs` and `engine/tools/volume-system/` (`project.mjs`, `probe.rs`, `edit.mjs`, `legacy.mjs`) for modular post-process groups (`fog`, `dof`, etc.) and base-intensity light switching.
+- [x] **Step 4:** Run `cargo test --workspace --release --locked`, `cargo clippy --workspace --all-targets --release --locked -- -D warnings`, `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings`, and `node --test engine/editor/ui/src/core/volume*.test.mjs`; confirm zero failures and zero warnings.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 6 files; record commit hash and subject.
 
 ---
 

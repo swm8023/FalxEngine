@@ -2,11 +2,11 @@
 // logs are from the last published world, including actual camera limits.
 // @volume Street {"key":{"native":"game.street"},"version":1,"fields":[{"key":"scale","default":{"float":0.0}}]}
 use falx_runtime::{
-    binding::{LightProfile, Resolved},
+    binding::Resolved,
     environment::render_params::ViewLimits,
     foundation::{Result, math::Vec3},
     gameplay::{GameplayContext, GameplayHost},
-    scene::{Light, WorldTransform},
+    scene::{Light, WorldTransform, components::LightProfile},
     volume::{VolumeHandle, VolumeTarget},
 };
 
@@ -21,7 +21,7 @@ pub struct Street {
 pub struct Behavior {
     step: u8,
     lens: Option<VolumeHandle>,
-    dimmer: Option<VolumeHandle>,
+    saved_intensity: Option<f32>,
 }
 
 impl GameplayHost for Behavior {
@@ -60,7 +60,7 @@ impl GameplayHost for Behavior {
         }) else {
             return Ok(());
         };
-        let fog = ctx.volume_slot::<f32>("post_process", "fog_density")?;
+        let fog = ctx.volume_slot::<f32>("fog", "fog_density")?;
         if self.step == 0 {
             // Local assets can arrive after the global baseline.
             if (ctx.volume_query(Vec3::ZERO, 1, fog)? - 0.002).abs() > 1e-6 {
@@ -90,15 +90,15 @@ impl GameplayHost for Behavior {
                 direction.to_array(),
                 ctx.volume_hour()
             ));
-            let target = VolumeTarget::Entity(ctx.world.entity_handle(a).unwrap());
-            let dimmer = ctx.volume_acquire(target, "dimmer", 1, 1.)?;
-            ctx.volume_light_scale(dimmer, 0.5)?;
-            self.dimmer = Some(dimmer);
+            if let Some(mut light) = ctx.world.ecs.get_mut::<Light>(a) {
+                self.saved_intensity = Some(light.0.intensity);
+                light.0.intensity *= 0.5;
+            }
             let target = VolumeTarget::View(id, ctx.world.entity_handle(camera).unwrap());
             let lens = ctx.volume_acquire(target, "director", 1, 1.)?;
             ctx.volume_set(
                 lens,
-                ctx.volume_slot::<f32>("post_process", "focus_distance")?,
+                ctx.volume_slot::<f32>("dof", "focus_distance")?,
                 2.,
             )?;
             self.lens = Some(lens);
@@ -116,7 +116,11 @@ impl GameplayHost for Behavior {
             ctx.volume_transition([("rain".into(), 1.)].into(), 0.)?;
         } else if self.step == 2 {
             ctx.volume_release(self.lens.take().unwrap())?;
-            ctx.volume_release(self.dimmer.take().unwrap())?;
+            if let (Some(base), Some(mut light)) =
+                (self.saved_intensity.take(), ctx.world.ecs.get_mut::<Light>(a))
+            {
+                light.0.intensity = base;
+            }
         }
         self.step += 1;
         Ok(())

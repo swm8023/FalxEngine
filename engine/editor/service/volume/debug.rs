@@ -7,7 +7,7 @@ use falx_runtime::{
     ecs::Entity,
     environment::{
         WeatherState, WeatherWeights, WorldClock,
-        render_params::{POST_PROCESS, PostProcessSlots, ViewLimits},
+        render_params::{PostProcessSlots, ViewLimits, is_post_process_group},
     },
     foundation::{ViewId, WorldId},
     scene::{
@@ -300,12 +300,23 @@ pub fn execute(
                 .table()
                 .ok_or_else(|| Error("no published Volume frame".into()))?;
             let id = table.group_id(&group)?;
+            let filter_slot = filter
+                .as_ref()
+                .map(|key| {
+                    table
+                        .group_definition(&group)?
+                        .fields
+                        .iter()
+                        .position(|f| f.key == *key)
+                        .ok_or_else(|| Error("unknown Volume trace field".into()))
+                })
+                .transpose()?;
             let mut entity = None;
             let mut post = None;
             let trace = match target {
-                Target::World => v.trace(VolumeTarget::World, id)?,
+                Target::World => v.trace_slot(VolumeTarget::World, id, filter_slot)?,
                 Target::Position { position, mask } => {
-                    v.trace_at(id, Vec3::from_array(position), mask)?
+                    v.trace_at_slot(id, Vec3::from_array(position), mask, filter_slot)?
                 }
                 Target::View { view, camera } => {
                     let view = w
@@ -322,7 +333,7 @@ pub fn execute(
                         .entity_handle(e)
                         .ok_or_else(|| Error("camera left World".into()))?;
                     entity = Some(e);
-                    if group == POST_PROCESS {
+                    if is_post_process_group(&group) {
                         post = w.volume_post_process(
                             view.id,
                             e,
@@ -335,7 +346,7 @@ pub fn execute(
                             },
                         )?;
                     }
-                    v.trace(VolumeTarget::View(view.id, h), id)?
+                    v.trace_slot(VolumeTarget::View(view.id, h), id, filter_slot)?
                 }
                 Target::Entity { .. } | Target::Live { .. } => {
                     let e = match target {
@@ -347,7 +358,7 @@ pub fn execute(
                     let h = w
                         .entity_handle(e)
                         .ok_or_else(|| Error("entity left World".into()))?;
-                    w.trace_volume_entity(h, id)?
+                    w.trace_volume_entity_slot(h, id, filter_slot)?
                 }
             };
             let mut fields = BTreeMap::new();

@@ -67,8 +67,8 @@ impl Base {
             Value::Vec2(v) => bits[..2].copy_from_slice(&v.map(f32::to_bits)),
             Value::Bool(v) => bits[0] = *v as u32,
             Value::Resource(uid) => {
-                for (dst, chunk) in bits.iter_mut().zip(uid.0.chunks_exact(4)) {
-                    *dst = u32::from_le_bytes(chunk.try_into().unwrap());
+                for (dst, &chunk) in bits.iter_mut().zip(uid.0.as_chunks::<4>().0) {
+                    *dst = u32::from_le_bytes(chunk);
                 }
             }
             Value::Enum(s) => {

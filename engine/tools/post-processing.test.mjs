@@ -71,7 +71,7 @@ test("render settings keep one undo per drag and save the authored values during
     await reactivity.blur();
     assert.equal(Number(await reactivity.inputValue()), 0.75);
     await page.check("#pp-ao");
-    await page.selectOption("#pp-exposure_mode", "auto");
+    await page.selectOption("#pp-ao_full_res", "full");
     await page.click("#pp-bypass");
     assert.equal(await page.getAttribute("#pp-bypass", "aria-pressed"), "true");
     await page.click("#save-project");
@@ -81,7 +81,7 @@ test("render settings keep one undo per drag and save the authored values during
     assert.match(toml, /^taa = true$/m);
     assert.equal(Number(toml.match(/^taa_reactivity = (.+)$/m)?.[1]), 0.75);
     assert.match(toml, /^ao = true$/m);
-    assert.match(toml, /^exposure_mode = "auto"$/m);
+    assert.match(toml, /^ao_full_res = true$/m);
     assert.ok(Math.abs(Number(toml.match(/^history_weight = (.+)$/m)?.[1]) - dragged) < 1e-5);
     assert.doesNotMatch(toml, /bypass/);
     assert.deepEqual(errors, []);

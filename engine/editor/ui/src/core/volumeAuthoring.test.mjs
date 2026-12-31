@@ -21,7 +21,7 @@ function forest() {
 }
 
 test("group identity uses the registered key and version, independent of the label", () => {
-  for (const key of [{ native: "engine.post_process" }, { native: "game.rain" }, { dynamic: uid }]) {
+  for (const key of [{ native: "engine.post_fog" }, { native: "game.rain" }, { dynamic: uid }]) {
     const def = { key, display_name: "Rain", version: 3, fields: [] };
     assert.deepEqual(author.newGroup(def, "Storm"), { type_key: key, version: 3, id: "Storm", fields: [] });
   }

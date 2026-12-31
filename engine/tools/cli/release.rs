@@ -374,7 +374,7 @@ mod volume_tests {
         );
         files.insert(
             "settings/render.toml".into(),
-            b"[post_process]\nbloom=true\nbloom_threshold=2.5\n".to_vec(),
+            b"[post_process]\ntaa=true\nhistory_weight=0.75\n".to_vec(),
         );
         (MemoryWorkspaceStore::from_files(files), manifest)
     }
@@ -512,7 +512,7 @@ mod volume_tests {
                     let local = ready(pak.read_entry_bytes(id)).unwrap();
                     let cloud = CookedAsset::decode_auto(&bytes).unwrap();
                     if let CookedAsset::Scene(scene) = &cloud {
-                        assert_eq!(scene.post_process.bloom_threshold, 2.5);
+                        assert_eq!(scene.post_process.history_weight, 0.75);
                     }
                     if let CookedAsset::Map(map) = &cloud {
                         assert_eq!(map.manifest.post_process, settings.post_process);

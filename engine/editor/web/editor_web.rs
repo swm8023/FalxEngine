@@ -22,7 +22,7 @@ use falx_runtime::{
     foundation::{CameraPose, Error, Result, WorldId, ensure, math::Vec3},
     gameplay::{PlayConfig, PlayStatus, WORLD_PLAY},
     input::InputState,
-    render::{LightingPath, PostProcessSettings, compute_world_aabb},
+    render::{LightingPath, RenderQualitySettings, compute_world_aabb},
     scene::{
         MeshDescriptors, MeshRenderer, Pose, WorldBounds, WorldTransform,
         components::MeshDefinition,
@@ -248,7 +248,7 @@ pub fn editor_set_lighting_path() -> i32 {
 /// update the live scene in place and leave asset preview worlds alone.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_post_process(commit: bool) -> i32 {
-    let value: PostProcessSettings = match serde_json::from_slice(&runtime::input()) {
+    let value: RenderQualitySettings = match serde_json::from_slice(&runtime::input()) {
         Ok(value) => value,
         Err(err) => {
             return runtime::result(Err(Error(format!("invalid post_process JSON: {err}"))));
@@ -845,18 +845,29 @@ pub fn editor_preview_camera(cut: bool) -> i32 {
         f: Option<f32>,
     }
 
+    thread_local! {
+        static PREVIEW_DOF: RefCell<Option<falx_runtime::volume::VolumeHandle>> = const { RefCell::new(None) };
+    }
     runtime::result(EDITOR.with(|e| {
         let editor = e.borrow();
         let view: View = serde_json::from_slice(&runtime::input())
             .map_err(|err| Error(format!("invalid preview camera: {err}")))?;
-        let mut post = editor.project.settings.post_process;
-        if let (Some(lens), Some(focus), Some(f)) = (view.lens, view.focus, view.f) {
-            post.dof = true;
-            post.focal_length = lens;
-            post.focus_distance = focus;
-            post.aperture = f;
-        }
+        let post = editor.project.settings.post_process;
         post.validate()?;
+        let dof_override = match (view.lens, view.focus, view.f) {
+            (Some(lens), Some(focus), Some(f)) => {
+                let check = falx_runtime::render::PostProcessSettings {
+                    dof: true,
+                    focal_length: lens,
+                    focus_distance: focus,
+                    aperture: f,
+                    ..Default::default()
+                };
+                check.validate()?;
+                Some((lens, focus, f))
+            }
+            _ => None,
+        };
         let p = view.pose;
         let camera = CameraPose {
             eye: p.eye,
@@ -874,6 +885,33 @@ pub fn editor_preview_camera(cut: bool) -> i32 {
             projection::clear();
             s.app
                 .set_post_process(WORLD_MAIN, post, editor.post_process_bypass)?;
+            if let Some(world) = s.app.worlds.get_mut(&WORLD_MAIN) {
+                PREVIEW_DOF.with(|slot| -> Result<()> {
+                    if let Some(prev) = slot.borrow_mut().take() {
+                        world.volume_commands().release(prev);
+                    }
+                    if let Some((lens, focus, f)) = dof_override
+                        && let Some(table) = world.volumes().table()
+                        && let Ok(dof) =
+                            falx_runtime::environment::render_params::PostDofSlots::new(table)
+                    {
+                        let mut cmds = world.volume_commands();
+                        let h = cmds.acquire(
+                            Default::default(),
+                            falx_runtime::volume::VolumeTarget::World,
+                            "editor.preview_camera.dof",
+                            i32::MAX / 2,
+                            1.,
+                        )?;
+                        cmds.set(h, dof.dof, true)?;
+                        cmds.set(h, dof.focal_length, lens)?;
+                        cmds.set(h, dof.focus_distance, focus)?;
+                        cmds.set(h, dof.aperture, f)?;
+                        *slot.borrow_mut() = Some(h);
+                    }
+                    Ok(())
+                })?;
+            }
             if cut {
                 s.app.camera_cut();
             }

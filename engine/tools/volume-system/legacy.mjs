@@ -26,15 +26,22 @@ async function frame(page, pose) {
   }, png.toString("base64"));
 }
 
+const POST_GROUPS = ["fog", "exposure", "color_grading", "bloom", "dof", "lens", "ao", "ssr"];
+
 async function view(page, play = false) {
-  return page.evaluate(play => {
+  return page.evaluate(({ play, groups }) => {
     const api = window.t13.volume;
     const w = api.worlds().find(w => w.play === play && w.active);
     if (!w || !api.state(w).ready) return;
-    const { fields, point } = api.trace({ world: w.world, group: "post_process",
-      target: { kind: "view", view: w.views[0].view } });
-    return { point, values: Object.fromEntries(Object.entries(fields).map(([k,v]) => [k, v.final])) };
-  }, play);
+    let point = null;
+    const values = {};
+    for (const group of groups) {
+      const traced = api.trace({ world: w.world, group, target: { kind: "view", view: w.views[0].view } });
+      point ??= traced.point;
+      for (const [k, v] of Object.entries(traced.fields)) values[k] = v.final;
+    }
+    return { point, values };
+  }, { play, groups: POST_GROUPS });
 }
 
 async function director(page, t, homeEye) {
@@ -86,7 +93,7 @@ export async function legacy(t, paths, name) {
     for (const [key, pose] of Object.entries(poses[name])) {
       const before = await frame(page, pose);
       const baseline = await view(page);
-      assert.equal(Object.keys(baseline.values).length, 72);
+      assert.equal(Object.keys(baseline.values).length, 65);
       assert.ok(new Set(before).size > 20, "empty viewport");
       const path = await page.evaluate(() => [...document.querySelectorAll("[data-id][data-loaded=true]")]
         .map(e => e.dataset.id).filter(s => /^\d+$/.test(s)).map(Number).slice(0,1));
@@ -98,7 +105,7 @@ export async function legacy(t, paths, name) {
       const current = await view(page);
       assert.deepEqual(current.values, baseline.values);
       const error = after.reduce((n, v, i) => n + Math.abs(v - before[i]), 0) / before.length;
-      t.diagnostic(key + " 72 fields unchanged · RGB MAE " + error.toFixed(4) + "/255 · fog " +
+      t.diagnostic(key + " 65 volume fields unchanged · RGB MAE " + error.toFixed(4) + "/255 · fog " +
         current.values.fog_density.float + " · eye " + pose.eye);
       assert.ok(error < 4, "same shot changed at " + key);
       output[key] = before;
@@ -134,7 +141,7 @@ export async function streaming(t, paths) {
         } });
       }, { x, root, level });
       const result = await waitFor("mounted outpost " + level, async () => {
-        const sample = await page.evaluate(() => window.t13.volume.trace({ world: 1, group: "post_process",
+        const sample = await page.evaluate(() => window.t13.volume.trace({ world: 1, group: "fog",
           field: "fog_density", target: { kind: "entity", path: [4] } }));
         return sample.point.path?.[0] === level && sample;
       });

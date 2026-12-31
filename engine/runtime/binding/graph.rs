@@ -26,13 +26,19 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[derive(Default, Resource)]
 pub(crate) struct Changes(BTreeSet<Entity>);
 
-pub(crate) fn collect_changes(
-    bindings: Query<(
+type BindingChangeQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
         Entity,
-        Ref<VolumeBinding>,
-        Option<Ref<PersistentId>>,
-        Option<Ref<CellMembership>>,
-    )>,
+        Ref<'static, VolumeBinding>,
+        Option<Ref<'static, PersistentId>>,
+        Option<Ref<'static, CellMembership>>,
+    ),
+>;
+
+pub(crate) fn collect_changes(
+    bindings: BindingChangeQuery<'_, '_>,
     mut removed: RemovedComponents<VolumeBinding>,
     mut changes: ResMut<Changes>,
 ) {
@@ -527,6 +533,7 @@ impl Graph {
         t.selection.points.get(sample.0 as usize).copied()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_target(
         declarations: &HashMap<Entity, Vec<Link>>,
         t: &mut TargetEntry,

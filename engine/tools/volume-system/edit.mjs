@@ -6,7 +6,7 @@ import { ids, initial, mainFile, near, samples, scene } from "./project.mjs";
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 const row = (page, id) => page.locator('[draggable=true][data-id="' + id + '"]');
 const state = page => page.evaluate(() => window.t13.volume.state());
-const trace = (page, target, group = "post_process", field = "fog_density", world = 1) =>
+const trace = (page, target, group = "fog", field = "fog_density", world = 1) =>
   page.evaluate(q => window.t13.volume.trace(q), { world, target, group, field });
 const entity = id => ({ kind: "entity", path: [id] });
 
@@ -197,7 +197,7 @@ async function play(page, t) {
   assert.notEqual(running.views[0].view, running.views[1].view);
   for (const [i, { view, main }] of running.views.entries()) {
     const target = { kind: "view", view, camera: main };
-    const camera = await trace(page, target, "post_process", "fog_density", running.world);
+    const camera = await trace(page, target, "fog", "fog_density", running.world);
     assert.deepEqual(camera.point.path, [i ? 17 : 16]);
     assert.deepEqual(camera.point.position, [i ? 8 : 0, 0, 0]);
     assert.equal(camera.state.hour, 12);
@@ -206,7 +206,7 @@ async function play(page, t) {
     near(fog, i ? .006 : .002);
     t.diagnostic("unsaved Play view " + view + " · #" + camera.point.path + " @ " + camera.point.position + " fog " + fog);
     const limited = await page.evaluate(q => window.t13.volume.trace(q), {
-      world: running.world, target, group: "post_process", android: true,
+      world: running.world, target, group: "fog", android: true,
     });
     near(limited.fields.fog_density.value.float, fog);
     near(limited.fields.fog_density.final.float, .01);

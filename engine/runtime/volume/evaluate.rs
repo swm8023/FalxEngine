@@ -206,8 +206,8 @@ impl AffineSample {
         } else {
             let inv = 1. - alpha;
             self.keep *= inv;
-            for i in 0..4 {
-                self.accum[i] = self.accum[i] * inv + value[i] * alpha;
+            for (dst, src) in self.accum.iter_mut().zip(value) {
+                *dst = *dst * inv + src * alpha;
             }
         }
         self.contributed = true;
@@ -1400,8 +1400,8 @@ fn combine_affine(weights: &WeatherWeights, branches: &[AffineSample]) -> Affine
     let mut accum = [0.; 4];
     for ((_, weight), b) in weights.iter().zip(branches) {
         keep += b.keep * weight;
-        for j in 0..4 {
-            accum[j] += b.accum[j] * weight;
+        for (dst, src) in accum.iter_mut().zip(b.accum) {
+            *dst += src * weight;
         }
     }
     AffineSample {

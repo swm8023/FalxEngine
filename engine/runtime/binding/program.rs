@@ -815,6 +815,10 @@ pub(crate) trait TargetAdapter: Send + Sync {
     ) -> Execution;
 }
 
+type OrphanBaseQuery<C> =
+    QueryState<(), (Or<(With<Bound<C>>, With<Resolved<C>>)>, Without<C>)>;
+type OrphanBoundQuery<C> = QueryState<(), (With<Resolved<C>>, Without<Bound<C>>)>;
+
 struct TypedTargetAdapter<C: BindingTarget> {
     cache: ProgramCache<C>,
     exec_query: Option<ExecQuery<C>>,
@@ -823,8 +827,8 @@ struct TypedTargetAdapter<C: BindingTarget> {
     check_base: Option<QueryState<Ref<'static, C>, With<Bound<C>>>>,
     check_bound: Option<QueryState<Ref<'static, Bound<C>>>>,
     check_resolved: Option<QueryState<Ref<'static, Resolved<C>>>>,
-    check_orphan_base: Option<QueryState<(), (Or<(With<Bound<C>>, With<Resolved<C>>)>, Without<C>)>>,
-    check_orphan_bound: Option<QueryState<(), (With<Resolved<C>>, Without<Bound<C>>)>>,
+    check_orphan_base: Option<OrphanBaseQuery<C>>,
+    check_orphan_bound: Option<OrphanBoundQuery<C>>,
     counts: [usize; 3],
     last_tick: Tick,
     initialized: bool,

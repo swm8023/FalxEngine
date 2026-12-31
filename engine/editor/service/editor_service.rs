@@ -29,7 +29,7 @@ use falx_runtime::{
         ensure,
         math::{Mat4, Vec3},
     },
-    render::{LightingPath, PostProcessSettings},
+    render::{LightingPath, RenderQualitySettings},
     scene::{
         Name, Pose, TransformAnimator, Visibility,
         components::{Behaviors, CellBox, CellBoxMode, Hierarchy, registry},
@@ -1464,7 +1464,7 @@ impl Editor {
         })
     }
 
-    pub fn set_post_process(&mut self, value: PostProcessSettings) -> Result<()> {
+    pub fn set_post_process(&mut self, value: RenderQualitySettings) -> Result<()> {
         const PATH: &str = "settings/render.toml";
         if self.project.settings.post_process == value {
             return Ok(());
@@ -2093,7 +2093,7 @@ impl Editor {
             "editorStartupScene": self.project.manifest.effective_editor_startup_scene().to_canonical(),
             "lightingPath": self.project.settings.lighting_path,
             "postProcess": self.project.settings.post_process,
-            "postProcessDefaults": PostProcessSettings::default(),
+            "postProcessDefaults": RenderQualitySettings::default(),
             "postProcessBypass": self.post_process_bypass,
             "scene":scene,"componentTypes":registry().0.values().collect::<Vec<_>>(),"behaviors":behaviors,
             "assets": assets,
@@ -2686,13 +2686,13 @@ mod tests {
         assert!(!editor.dirty());
         assert!(editor.undo.is_empty());
         value.taa = true;
-        value.low_percent = value.high_percent;
+        value.history_weight = 1.5;
         assert!(editor.set_post_process(value).is_err());
         assert!(!editor.dirty());
         assert!(!editor.project.settings.post_process.taa);
-        value.low_percent = 15.0;
-        value.grading = true;
-        value.saturation = [0.82, 0.85, 1.0, 1.0];
+        value.history_weight = 0.85;
+        value.ao = true;
+        value.ao_full_res = true;
         editor.set_post_process(value).unwrap();
         assert_eq!(editor.pending_file_sync().writes, [path]);
         let snapshot: serde_json::Value = serde_json::from_str(&editor.state_json()).unwrap();
@@ -2719,8 +2719,8 @@ mod tests {
         files.remove(path);
         let mut editor = Editor::new(DirectoryProject::from_files(files).unwrap());
         editor.acknowledge_save();
-        let settings = PostProcessSettings {
-            bloom: true,
+        let settings = RenderQualitySettings {
+            taa: true,
             ..Default::default()
         };
         editor.set_post_process(settings).unwrap();

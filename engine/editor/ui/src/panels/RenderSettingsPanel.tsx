@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/Icon";
-import { ColorInput } from "@/components/properties/ColorInput";
 import { ComponentCard } from "@/components/properties/ComponentCard";
 import { PropertyRow } from "@/components/properties/PropertySheet";
 import { ToggleSwitch } from "@/components/properties/SelectAndFlags";
@@ -22,15 +21,6 @@ import {
 } from "@/core/types";
 import "@/styles/renderSettings.css";
 import { showVolume } from "./volume/workspace";
-
-function validate(s: Settings): string | null {
-  if (s.low_percent >= s.high_percent) return "低百分位必须小于高百分位";
-  if (s.min_ev > s.max_ev) return "最低曝光不能高于最高曝光";
-  if (s.focus_distance * 1000 <= s.focal_length) return "对焦距离必须大于焦距，请检查米与毫米的换算";
-  return null;
-}
-
-const RGB_CHANNELS = ["R", "G", "B", "总控"] as const;
 
 export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const { bridge, ready, snapshot, syncFromBridge, activeTabId, activateTab, projectEpoch } =
@@ -72,11 +62,6 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const update = (patch: Partial<Settings>, commit = true): boolean => {
     if (!bridge || !ready) return false;
     const next = { ...current, ...patch };
-    const message = validate(next);
-    if (message) {
-      report(message);
-      return false;
-    }
     try {
       bridge.setPostProcess(next, commit);
       previewing.current = !commit;
@@ -122,103 +107,31 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   function renderParameter(field: Parameter) {
     const [key, label, min, max, step = 0.01, unit, logarithmic] = field;
     const value = current[key];
-
-    if (typeof value === "number") {
-      const baseId = `pp-${key}`;
-      return (
-        <PropertyRow
-          key={key}
-          label={label}
-          fieldKey={key}
-          unit={unit}
-          showLabelUnit={Boolean(unit)}
-          rowClass="stack-narrow"
-        >
-          <SliderInput
-            id={baseId}
-            numberInputId={`${baseId}-number`}
-            label={label}
-            value={value}
-            min={min}
-            max={max}
-            step={step}
-            logarithmic={Boolean(logarithmic)}
-            disabled={!ready}
-            onPreview={(next) => void update({ [key]: next }, false)}
-            onCommit={(next) => void update({ [key]: next }, true)}
-            onCancel={cancelPreview}
-          />
-        </PropertyRow>
-      );
-    }
-
-    // 3-channel RGB color vectors (fog_color, exterior_color, flare_tint) use unified HDR ColorInput.
-    if (value.length === 3) {
-      return (
-        <PropertyRow
-          key={key}
-          label={label}
-          fieldKey={key}
-          typeLabel="color"
-          rowClass="stack-xs"
-        >
-          <ColorInput
-            id={`pp-${key}`}
-            label={label}
-            value={value}
-            hdr={max > 1}
-            maxChannel={max}
-            disabled={!ready}
-            onPreview={(next) => void update({ [key]: next.slice(0, 3) }, false)}
-            onCommit={(next) => void update({ [key]: next.slice(0, 3) }, true)}
-            onCancel={cancelPreview}
-          />
-        </PropertyRow>
-      );
-    }
-
-    // 4-channel RGB + Master grading vectors render inside a compact subbox with unified SliderInputs.
+    const baseId = `pp-${key}`;
     return (
-      <div className="struct-subbox pp-grading-box" key={key}>
-        <div className="subbox-head">
-          <span className="subbox-title">{label}</span>
-          <span className="subbox-sub">RGB + 总控</span>
-        </div>
-        <div className="subbox-body">
-          {value.map((v, index) => {
-            const chLabel = RGB_CHANNELS[index] ?? String(index);
-            const sliderId = `pp-${key}-${index}`;
-            const updateCh = (next: number, commit: boolean) => {
-              const nextVec = [...value];
-              nextVec[index] = next;
-              update({ [key]: nextVec }, commit);
-            };
-            return (
-              <PropertyRow
-                key={index}
-                label={chLabel}
-                compactLabel
-                rowClass="stack-narrow"
-                fieldKey={`${key}.${index}`}
-              >
-                <SliderInput
-                  id={sliderId}
-                  numberInputId={`${sliderId}-number`}
-                  label={`${label} ${chLabel}`}
-                  value={v}
-                  min={min}
-                  max={max}
-                  step={step}
-                  disabled={!ready}
-                  onPreview={(n) => updateCh(n, false)}
-                  onCommit={(n) => updateCh(n, true)}
-                  onCancel={cancelPreview}
-                />
-              </PropertyRow>
-            );
-          })}
-        </div>
-      </div>
+      <PropertyRow
+        key={key}
+        label={label}
+        fieldKey={key}
+        unit={unit}
+        showLabelUnit={Boolean(unit)}
+        rowClass="stack-narrow"
+      >
+        <SliderInput
+          id={baseId}
+          numberInputId={`${baseId}-number`}
+          label={label}
+          value={value}
+          min={min}
+          max={max}
+          step={step}
+          logarithmic={Boolean(logarithmic)}
+          disabled={!ready}
+          onPreview={(next) => void update({ [key]: next }, false)}
+          onCommit={(next) => void update({ [key]: next }, true)}
+          onCancel={cancelPreview}
+        />
+      </PropertyRow>
     );
   }
 
@@ -245,8 +158,10 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
       {embedded && (
         <div className="ps-subhead">
           <div>
-            <div className="ps-subhead-title">渲染管线与后处理</div>
-            <div className="ps-subhead-desc">配置光照路径、抗锯齿、阴影、泛光与色调映射基线。</div>
+            <div className="ps-subhead-title">渲染管线与画质设置</div>
+            <div className="ps-subhead-desc">
+              配置光照路径、时域抗锯齿、环境遮蔽、反射与运动模糊开关；艺术视觉参数在 Volume Profile 中编辑。
+            </div>
           </div>
           <Button variant="ghost" size="sm" id="pp-reset-all" onClick={() => update(defaults)}>
             <Icon name="reset" size="sm" />
@@ -276,7 +191,7 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
         <div className="pp-pipeline-hint">{lightingOption.summary}</div>
         {bridge?.volume && (
           <div className="pp-pipeline-hint">
-            后处理使用项目基线。查看视图的实际结果：
+            画质与管线开关保存在项目渲染设置中；雾效、曝光、调色、泛光、景深与镜头参数请在 Volume Profile 中编辑。查看视图实际结果：
             <Button size="sm" variant="ghost" onClick={() => showVolume("debug")}>
               Volume Debugger
             </Button>
@@ -343,10 +258,6 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
             {effects.map((effect) => {
               const { key, label, fields, hint } = effect;
               const enabled = effectEnabled(current, key);
-              const visibleFields = fields.filter(
-                ([field]) =>
-                  key !== "exposure_mode" || current.exposure_mode === "auto" || field === "exposure_ev"
-              );
 
               return (
                 <ComponentCard
@@ -356,48 +267,27 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                   accentColor={enabled ? "var(--accent-hover)" : "var(--text-muted)"}
                   description={hint}
                   defaultCollapsed={!enabled}
-                  expandWhen={enabled && visibleFields.length > 0}
+                  expandWhen={enabled && (key === "ao" || fields.length > 0)}
                   headerPrefix={
-                    key === "exposure_mode" ? undefined : (
-                      <ToggleSwitch
-                        id={`pp-${key}`}
-                        label={label}
-                        checked={enabled}
-                        disabled={!ready}
-                        onChange={(checked) => void update({ [key]: checked })}
-                      />
-                    )
+                    <ToggleSwitch
+                      id={`pp-${key}`}
+                      label={label}
+                      checked={enabled}
+                      disabled={!ready}
+                      onChange={(checked) => void update({ [key]: checked })}
+                    />
                   }
                   headerActions={
-                    <>
-                      {key === "exposure_mode" && (
-                        <select
-                          id="pp-exposure_mode"
-                          aria-label="曝光模式"
-                          value={current.exposure_mode}
-                          style={{ height: 20, fontSize: 11 }}
-                          onChange={(e) =>
-                            void update({
-                              exposure_mode: e.target.value as Settings["exposure_mode"],
-                            })
-                          }
-                        >
-                          <option value="camera">沿用相机</option>
-                          <option value="manual">手动曝光</option>
-                          <option value="auto">自动曝光</option>
-                        </select>
-                      )}
-                      <Button
-                        variant="ghost"
-                        size="micro"
-                        id={`pp-reset-${key}`}
-                        title={`恢复${label}默认值`}
-                        aria-label={`恢复${label}默认值`}
-                        onClick={() => void update(effectDefaults(effect, defaults))}
-                      >
-                        <Icon name="undo" size="sm" />
-                      </Button>
-                    </>
+                    <Button
+                      variant="ghost"
+                      size="micro"
+                      id={`pp-reset-${key}`}
+                      title={`恢复${label}默认值`}
+                      aria-label={`恢复${label}默认值`}
+                      onClick={() => void update(effectDefaults(effect, defaults))}
+                    >
+                      <Icon name="undo" size="sm" />
+                    </Button>
                   }
                 >
                   {enabled ? (
@@ -417,8 +307,8 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                           </select>
                         </PropertyRow>
                       )}
-                      {visibleFields.length > 0 ? (
-                        visibleFields.map(renderParameter)
+                      {fields.length > 0 ? (
+                        fields.map(renderParameter)
                       ) : (
                         <div className="pp-pipeline-hint">{hint || "该效果已启用，无额外参数。"}</div>
                       )}

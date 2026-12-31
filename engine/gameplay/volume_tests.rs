@@ -1,9 +1,12 @@
 use falx_runtime::{
-    binding::{LightProfile, NativeProfile},
+    binding::NativeProfile,
     environment::WeatherWeights,
     fileloader::{ecs_asset::FalxComponent, uid::AssetUid, volume::VolumeSource},
     gameplay::volume::{VolumeExport, VolumeManifest},
-    scene::Light,
+    scene::{
+        Light,
+        components::{LightProfile, volume_bindings},
+    },
     volume::*,
 };
 
@@ -45,7 +48,7 @@ fn volume_rust_gameplay_native_and_dynamic_share_evaluation_and_type_checks() {
     group.type_key = dynamic.key.clone();
     registry
         .definitions
-        .extend(falx_runtime::binding::definitions());
+        .extend(volume_bindings::definitions());
     let uid = AssetUid([4; 16]);
     let sources = [
         VolumeSource::Definition(dynamic),

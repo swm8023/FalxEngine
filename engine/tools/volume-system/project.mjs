@@ -78,7 +78,7 @@ const constant = (key, value, enabled = true) => ({ key, enabled, source: { cons
 const group = (id, native, fields) => ({ id, type_key: { native }, version: 1, fields });
 function profile(name, density, extra = [], groups = []) {
   return { uid: ids[name], version: 1, groups: [
-    group("post_process", "engine.post_process", [constant("fog_density", { float: density }), ...extra]), ...groups,
+    group("fog", "engine.post_fog", [constant("fog_density", { float: density }), ...extra]), ...groups,
   ] };
 }
 
@@ -99,8 +99,9 @@ export async function profiles(project, scripted = false) {
   const values = {
     "climate.volume-type": def,
     "sun.volume": profile("sun", .004, [
-      constant("fog", { bool: true }), constant("focus_distance", { float: 6 }),
+      constant("fog", { bool: true }),
     ], [
+      group("dof", "engine.post_dof", [constant("focus_distance", { float: 6 })]),
       group("Light", "falx.light_profile", [
         constant("intensity_scale", { float: .6 }),
         constant("rotation", { quaternion: [0, Math.SQRT1_2, 0, Math.SQRT1_2] }),
@@ -111,7 +112,9 @@ export async function profiles(project, scripted = false) {
       ] },
       ...(scripted ? [group("Street", "game.street", [constant("scale", { float: .6 })])] : []),
     ]),
-    "rain.volume": profile("rain", .012, [constant("focus_distance", { float: 12 })]),
+    "rain.volume": profile("rain", .012, [], [
+      group("dof", "engine.post_dof", [constant("focus_distance", { float: 12 })]),
+    ]),
     "forest.volume": profile("forest", .024),
     "cave.volume": profile("cave", .002),
   };

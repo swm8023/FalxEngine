@@ -208,11 +208,20 @@ impl World {
 
     /// World sampling is a location choice, not a change of override scope.
     pub fn trace_volume_entity(&self, target: EntityHandle, group: GroupId) -> Result<VolumeTrace> {
+        self.trace_volume_entity_slot(target, group, None)
+    }
+
+    pub fn trace_volume_entity_slot(
+        &self,
+        target: EntityHandle,
+        group: GroupId,
+        slot: Option<usize>,
+    ) -> Result<VolumeTrace> {
         let point = self
             .volume_entity_point(target)
             .ok_or_else(|| Error("inactive listener".into()))?;
         self.volumes()
-            .trace_point(VolumeTarget::Entity(target), point, group, None)
+            .trace_point(VolumeTarget::Entity(target), point, group, slot)
     }
 
     /// Use the graph's actual sample when installed. For waiting or disabled
