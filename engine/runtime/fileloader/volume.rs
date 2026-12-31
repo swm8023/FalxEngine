@@ -39,11 +39,11 @@ impl VolumeRegistry {
     /// The common native definitions for authoring, Cook and playback.
     /// Append project-specific descriptors before compiling the asset set.
     pub fn builtins() -> Self {
-        use crate::{binding, environment::render_params};
+        use crate::{environment::render_params, scene::components::volume_bindings};
 
-        let mut definitions = binding::definitions();
+        let mut definitions = volume_bindings::definitions();
         definitions.extend_from_slice(render_params::definitions());
-        let groups = binding::groups()
+        let groups = volume_bindings::groups()
             .into_iter()
             .chain(render_params::required_groups())
             .map(|(name, key, version)| (name.to_owned(), key.clone(), version))

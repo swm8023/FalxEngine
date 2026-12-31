@@ -1,18 +1,22 @@
 use super::*;
 use crate::{
-    ecs::{DetectChanges, EcsWorld, Entity},
+    ecs::{Component, DetectChanges, EcsWorld, Entity},
     environment::WeatherWeights,
     fileloader::{
         cooked::LightData,
-        ecs_asset::{FalxComponent, PersistentId, Record},
+        ecs_asset::{FalxComponent, PersistentId, Record, Registry},
         uid::AssetUid,
     },
     foundation::Result,
-    scene::{Environment, Light, Pose, components::registry},
+    scene::{
+        Environment, Light, Pose,
+        components::{LightProfile, registry, volume_bindings::{definitions, groups}},
+    },
     volume::*,
 };
 use glam::{EulerRot, Quat};
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 fn table(profile: LightProfile) -> CompiledTable {
     CompiledTable::compile(
@@ -71,33 +75,74 @@ fn install<C: BindingTarget>(
     cache.install(ecs, entity, table, &resolved)
 }
 
+struct TestSampler<'a> {
+    table: &'a CompiledTable,
+    cache: TrackCache,
+    weather: WeatherWeights,
+    weight: f32,
+    source_default: Option<AssetUid>,
+    variants: &'a [(&'a str, AssetUid)],
+    slot_calls: usize,
+    affine_calls: usize,
+}
+
+impl<'a> TestSampler<'a> {
+    fn new(table: &'a CompiledTable, weight: f32) -> Self {
+        Self {
+            table,
+            cache: TrackCache::default(),
+            weather: WeatherWeights::new("sun", [("sun", 1.)]).unwrap(),
+            weight,
+            source_default: Some(AssetUid([1; 16])),
+            variants: &[],
+            slot_calls: 0,
+            affine_calls: 0,
+        }
+    }
+}
+
+impl BindingSampler for TestSampler<'_> {
+    fn sample_slot(&mut self, req: SlotSampleRequest<'_>, base: &Value) -> Result<SlotSnapshot> {
+        assert_eq!(req.sample, SampleId(7));
+        self.slot_calls += 1;
+        let mut evaluator =
+            Evaluator::new(self.table, &mut self.cache, 12., &self.weather)?;
+        evaluator.evaluate_slot(
+            req.slot,
+            base,
+            &[WeightedSource {
+                key: "global",
+                weight: self.weight,
+                default: self.source_default,
+                variants: self.variants,
+            }],
+        )
+    }
+
+    fn sample_affine(&mut self, req: SlotSampleRequest<'_>) -> Result<AffineSample> {
+        assert_eq!(req.sample, SampleId(7));
+        self.affine_calls += 1;
+        let mut evaluator =
+            Evaluator::new(self.table, &mut self.cache, 12., &self.weather)?;
+        evaluator.evaluate_slot_affine(
+            req.slot,
+            &[WeightedSource {
+                key: "global",
+                weight: self.weight,
+                default: self.source_default,
+                variants: self.variants,
+            }],
+        )
+    }
+}
+
 fn execute_frame<C: BindingTarget>(
     ecs: &mut EcsWorld,
     table: &CompiledTable,
     weight: f32,
-    modulate: impl FnMut(Entity, &mut C) -> Result<bool>,
 ) -> Execution {
-    let mut cache = TrackCache::default();
-    let weather = WeatherWeights::new("sun", [("sun", 1.)]).unwrap();
-    let mut evaluator = Evaluator::new(table, &mut cache, 12., &weather).unwrap();
-    execute(
-        ecs,
-        |req| {
-            assert_eq!(req.sample, SampleId(7));
-            evaluator
-                .evaluate(
-                    req.baseline,
-                    &[WeightedSource {
-                        key: "global",
-                        weight,
-                        default: Some(AssetUid([1; 16])),
-                        variants: &[],
-                    }],
-                )
-                .map(Arc::new)
-        },
-        modulate,
-    )
+    let mut sampler = TestSampler::new(table, weight);
+    execute::<C>(ecs, &mut sampler)
 }
 
 fn lamp(intensity: f32) -> Light {
@@ -133,19 +178,13 @@ fn street_lamps_share_one_program_never_accumulate_and_save_only_the_base() {
         assert!(!install(&mut cache, &mut ecs, entity, &table, &[(entity, &decl)]).unwrap());
     }
     assert_eq!(cache.len(), 1);
-    let switch = |entity, light: &mut Light| {
-        if entity == a {
-            light.0.intensity *= 0.5;
-        }
-        Ok(entity == a)
-    };
-    let frame = execute_frame(&mut ecs, &table, 1., switch);
+    let frame = execute_frame::<Light>(&mut ecs, &table, 1.);
     assert!(frame.errors.is_empty(), "{:?}", frame.errors);
     assert_eq!(frame.writes, 2);
-    close(intensity(&ecs, a), 30.);
+    close(intensity(&ecs, a), 60.);
     close(intensity(&ecs, b), 120.);
     ecs.clear_trackers();
-    let frame = execute_frame(&mut ecs, &table, 1., switch);
+    let frame = execute_frame::<Light>(&mut ecs, &table, 1.);
     assert_eq!((frame.writes, frame.removed), (0, 0));
     assert!(
         !ecs.entity(a)
@@ -153,16 +192,16 @@ fn street_lamps_share_one_program_never_accumulate_and_save_only_the_base() {
             .unwrap()
             .is_changed()
     );
-    close(intensity(&ecs, a), 30.);
+    close(intensity(&ecs, a), 60.);
     close(intensity(&ecs, b), 120.);
     assert_eq!(Record::capture(&ecs, a).unwrap(), before);
     assert_eq!(ecs.get::<Light>(b), Some(&lamp(200.)));
     ecs.get_mut::<Light>(a).unwrap().0.intensity = 50.;
-    assert_eq!(execute_frame(&mut ecs, &table, 1., switch).writes, 1);
-    close(intensity(&ecs, a), 15.);
-    let frame = execute_frame(&mut ecs, &table, 0., switch);
-    assert_eq!((frame.writes, frame.removed), (1, 1));
-    close(intensity(&ecs, a), 25.);
+    assert_eq!(execute_frame::<Light>(&mut ecs, &table, 1.).writes, 1);
+    close(intensity(&ecs, a), 30.);
+    let frame = execute_frame::<Light>(&mut ecs, &table, 0.);
+    assert_eq!((frame.writes, frame.removed), (0, 2));
+    assert!(ecs.get::<Resolved<Light>>(a).is_none());
     assert!(ecs.get::<Resolved<Light>>(b).is_none());
     assert_eq!(ecs.get::<Light>(a), Some(&lamp(50.)));
 }
@@ -185,11 +224,11 @@ fn all_operations_use_their_own_weather_baseline_and_only_one_spatial_weight() {
     ] {
         install(&mut cache, &mut ecs, e, &table, &[(e, &declaration(op))]).unwrap();
         for (weight, expected) in [(0.5, middle), (1., full)] {
-            let frame = execute_frame::<Light>(&mut ecs, &table, weight, |_, _| Ok(false));
+            let frame = execute_frame::<Light>(&mut ecs, &table, weight);
             assert!(frame.errors.is_empty(), "{:?}", frame.errors);
             close(intensity(&ecs, e), expected);
         }
-        let frame = execute_frame::<Light>(&mut ecs, &table, 0., |_, _| Ok(false));
+        let frame = execute_frame::<Light>(&mut ecs, &table, 0.);
         assert_eq!((frame.writes, frame.removed), (0, 1));
         assert!(ecs.get::<Resolved<Light>>(e).is_none());
         assert_eq!(ecs.get::<Light>(e), Some(&lamp(100.)));
@@ -197,17 +236,11 @@ fn all_operations_use_their_own_weather_baseline_and_only_one_spatial_weight() {
     let mut lerp = declaration(Operation::Lerp);
     lerp.rules[0].weight = 2.;
     install(&mut cache, &mut ecs, e, &table, &[(e, &lerp)]).unwrap();
-    assert_eq!(
-        execute_frame::<Light>(&mut ecs, &table, 0.5, |_, _| Ok(false)).writes,
-        1
-    );
+    assert_eq!(execute_frame::<Light>(&mut ecs, &table, 0.5).writes, 1);
     close(intensity(&ecs, e), 70.);
     lerp.rules[0].weight = -1.;
     install(&mut cache, &mut ecs, e, &table, &[(e, &lerp)]).unwrap();
-    assert_eq!(
-        execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(false)).removed,
-        1
-    );
+    assert_eq!(execute_frame::<Light>(&mut ecs, &table, 1.).removed, 1);
     lerp.rules[0].weight = f32::NAN;
     assert!(install(&mut cache, &mut ecs, e, &table, &[(e, &lerp)]).is_err());
 }
@@ -275,13 +308,13 @@ fn native_and_dynamic_sources_use_identical_slots_and_authorized_members() {
     for (i, layout) in [&table, &dynamic].into_iter().enumerate() {
         assert!(install(&mut cache, &mut ecs, e, layout, &[(e, &decl)]).unwrap());
         assert_eq!(cache.len(), 1);
-        let stats = execute_frame::<Light>(&mut ecs, layout, 1., |_, _| Ok(false));
+        let stats = execute_frame::<Light>(&mut ecs, layout, 1.);
         assert_eq!(stats.writes, usize::from(i == 0));
         let out = ecs.get::<Resolved<Light>>(e).unwrap();
         assert_eq!(out.0.0.intensity, 11.);
         assert_eq!(out.0.0.color, profile.color.0);
     }
-    let stale = execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(false));
+    let stale = execute_frame::<Light>(&mut ecs, &table, 1.);
     assert_eq!(stale.errors.len(), 1);
     assert!(ecs.get::<Resolved<Light>>(e).is_none());
 }
@@ -487,7 +520,7 @@ fn equal_owners_share_a_write_and_ambiguity_recovers_per_field() {
         ecs.get::<Bound<Light>>(e).unwrap().routes()[0].owners.len(),
         2
     );
-    let run = |ecs: &mut EcsWorld| execute_frame::<Light>(ecs, &table, 1., |_, _| Ok(false));
+    let run = |ecs: &mut EcsWorld| execute_frame::<Light>(ecs, &table, 1.);
     assert_eq!(run(&mut ecs).writes, 1);
     close(intensity(&ecs, e), 60.);
     install(&mut cache, &mut ecs, e, &table, &[(other, &a)]).unwrap();
@@ -580,17 +613,14 @@ fn cross_component_rules_use_independent_bases_and_fixed_axis_rotation() {
     )
     .unwrap();
     assert_eq!(
-        execute_frame::<Environment>(&mut ecs, &table, 0.5, |_, _| Ok(false)).writes,
+        execute_frame::<Environment>(&mut ecs, &table, 0.5).writes,
         1
     );
     let output = &ecs.get::<Resolved<Environment>>(e).unwrap().0;
     close(output.skybox_intensity, 7.);
     close(output.ambient_intensity, 9.);
     assert_eq!(ecs.get::<Environment>(e), Some(&env));
-    assert_eq!(
-        execute_frame::<Pose>(&mut ecs, &table, 0.5, |_, _| Ok(false)).writes,
-        1
-    );
+    assert_eq!(execute_frame::<Pose>(&mut ecs, &table, 0.5).writes, 1);
     let output = &ecs.get::<Resolved<Pose>>(e).unwrap().0;
     let expected = Quat::from_euler(EulerRot::XYZEx, -0.2, 0.3, 0.4).slerp(rotation, 0.5);
     let point = glam::Vec3::new(0.1, 2., -1.);
@@ -614,25 +644,18 @@ fn invalid_result_revokes_whole_component_and_preserves_other_entities() {
     for e in [a, b] {
         install(&mut cache, &mut ecs, e, &table, &[(e, &decl)]).unwrap();
     }
-    assert_eq!(
-        execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(false)).writes,
-        2
-    );
-    let stats = execute_frame::<Light>(&mut ecs, &table, 1., |e, light| {
-        if e == a {
-            light.0.intensity = -1.;
-        }
-        Ok(e == a)
-    });
+    assert_eq!(execute_frame::<Light>(&mut ecs, &table, 1.).writes, 2);
+    ecs.get_mut::<Light>(a).unwrap().0.intensity = -1.;
+    let stats = execute_frame::<Light>(&mut ecs, &table, 1.);
     assert_eq!(stats.errors.len(), 1);
     assert_eq!(stats.errors[0].0, a);
     assert!(stats.errors[0].1.0.contains("intensity"));
     assert_eq!(stats.removed, 1);
     assert!(ecs.get::<Resolved<Light>>(a).is_none());
-    assert_eq!(ecs.get::<Light>(a), Some(&lamp(100.)));
     close(intensity(&ecs, b), 120.);
+    ecs.get_mut::<Light>(a).unwrap().0.intensity = 100.;
     ecs.get_mut::<Light>(a).unwrap().0.inner_cone = 1.2;
-    let stats = execute_frame::<Light>(&mut ecs, &table, 1., |_, _| Ok(false));
+    let stats = execute_frame::<Light>(&mut ecs, &table, 1.);
     assert_eq!(stats.errors.len(), 1);
     assert_eq!(stats.writes, 0);
 }
@@ -683,16 +706,36 @@ fn sparse_weather_uses_each_control_baseline_before_the_final_operation() {
     let mut evaluator = Evaluator::new(&table, &mut tracks, 12., &weather)
         .unwrap()
         .traced();
-    for (op, initial, expected) in [
-        (Operation::Override, 100., 85.),
-        (Operation::Multiply, 1., 90.),
-        (Operation::Add, 0., 110.),
-        (Operation::Lerp, 100., 96.25),
+    for (op, expected) in [
+        (Operation::Override, 85.),
+        (Operation::Multiply, 90.),
+        (Operation::Add, 110.),
+        (Operation::Lerp, 96.25),
     ] {
         install(&mut cache, &mut ecs, e, &table, &[(e, &declaration(op))]).unwrap();
-        let stats = execute::<Light>(
-            &mut ecs,
-            |req| {
+        let mut sampler = TestSampler {
+            table: &table,
+            cache: TrackCache::default(),
+            weather: weather.clone(),
+            weight: 1.,
+            source_default: None,
+            variants: &[("rain", AssetUid([1; 16]))],
+            slot_calls: 0,
+            affine_calls: 0,
+        };
+        let stats = execute::<Light>(&mut ecs, &mut sampler);
+        assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+        close(intensity(&ecs, e), expected);
+        // Also verify cold-path inspect still reports the exact per-op baseline.
+        let expected_initial = match op {
+            Operation::Multiply => 1.,
+            Operation::Add => 0.,
+            _ => 100.,
+        };
+        let base = ecs.get::<Light>(e).unwrap();
+        ecs.get::<Bound<Light>>(e)
+            .unwrap()
+            .inspect(e, base, |req| {
                 let result = evaluator.evaluate(
                     req.baseline,
                     &[WeightedSource {
@@ -703,14 +746,11 @@ fn sparse_weather_uses_each_control_baseline_before_the_final_operation() {
                     }],
                 )?;
                 let trace = result.trace(req.slot).unwrap();
-                assert_eq!(trace.baseline, Value::Float(initial));
+                assert_eq!(trace.baseline, Value::Float(expected_initial));
                 assert_eq!(trace.branches["sun"].value, trace.baseline);
-                Ok(Arc::new(result))
-            },
-            |_, _| Ok(false),
-        );
-        assert!(stats.errors.is_empty(), "{:?}", stats.errors);
-        close(intensity(&ecs, e), expected);
+                Ok(std::sync::Arc::new(result))
+            })
+            .unwrap();
     }
 }
 
@@ -750,11 +790,149 @@ fn built_in_group_hints_validate_and_linear_color_multiply_is_component_wise() {
         &[(entity, &decl)],
     )
     .unwrap();
-    let stats = execute_frame::<Light>(&mut ecs, &table, 0.5, |_, _| Ok(false));
+    let stats = execute_frame::<Light>(&mut ecs, &table, 0.5);
     assert_eq!(stats.writes, 1);
     assert_eq!(
         ecs.get::<Resolved<Light>>(entity).unwrap().0.0.color,
         [1., 6., 6.]
     );
     assert_eq!(ecs.get::<Light>(entity), Some(&base));
+}
+
+/// Custom BindingTarget registered dynamically into TargetRegistry without editing binding/ or volume/.
+#[derive(Component, FalxComponent, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[component(summary_tick)]
+#[falx(key = "test.custom_glow")]
+struct CustomGlow {
+    #[falx(target, semantic = "intensity", operations = NUMERIC)]
+    strength: f32,
+}
+
+#[test]
+fn custom_binding_target_registers_and_executes_with_dirty_skip_and_in_place_updates() {
+    let mut comp_reg = Registry::default();
+    comp_reg.register::<CustomGlow>().unwrap();
+
+    let table = table(LightProfile {
+        intensity: 40.,
+        ..Default::default()
+    });
+    let mut ecs = EcsWorld::new();
+    let e1 = ecs.spawn(CustomGlow { strength: 10. }).id();
+    let e2 = ecs.spawn(CustomGlow { strength: 80. }).id();
+
+    let decl = BindingDeclaration {
+        group: "Street".into(),
+        rules: vec![BindingRule {
+            source: "intensity".into(),
+            target: TargetKey::new(CustomGlow::KEY, "strength"),
+            operation: Operation::Override,
+            weight: 1.,
+        }],
+        ..Default::default()
+    };
+
+    let mut targets = TargetRegistry::default();
+    targets.register::<CustomGlow>();
+    assert_ne!(targets.bit(CustomGlow::KEY), 0);
+    assert_eq!(targets.available_mask(&ecs, e1), targets.bit(CustomGlow::KEY));
+
+    for e in [e1, e2] {
+        let resolution = resolve(
+            &table,
+            &comp_reg,
+            [ActiveBinding {
+                owner: BindingOwner {
+                    entity: e,
+                    index: 0,
+                },
+                sample: SampleId(7),
+                declaration: &decl,
+            }],
+        )
+        .unwrap();
+        let mut installed = 0usize;
+        targets.install_mask(
+            &mut ecs,
+            e,
+            &table,
+            &resolution,
+            targets.bit(CustomGlow::KEY),
+            |res| {
+                if res.unwrap() {
+                    installed += 1;
+                }
+            },
+        );
+        assert_eq!(installed, 1);
+    }
+
+    // Frame 1: initial run uses affine evaluation for both distinct bases.
+    ecs.increment_change_tick();
+    let inv_dirty = FrameInvalidation {
+        full: true,
+        ..Default::default()
+    };
+    let empty_pts = HashSet::new();
+    let mut sampler = TestSampler::new(&table, 0.5);
+    let mut writes = 0;
+    targets.execute_all(
+        &mut ecs,
+        &ExecutionContext {
+            invalidation: &inv_dirty,
+            points_changed: &empty_pts,
+        },
+        &mut sampler,
+        |key, exec| {
+            assert_eq!(key, CustomGlow::KEY);
+            assert!(exec.errors.is_empty(), "{:?}", exec.errors);
+            writes += exec.writes;
+        },
+    );
+    assert_eq!(writes, 2);
+    assert_eq!(sampler.affine_calls, 2);
+    assert_eq!(sampler.slot_calls, 0);
+    close(ecs.get::<Resolved<CustomGlow>>(e1).unwrap().0.strength, 25.);
+    close(ecs.get::<Resolved<CustomGlow>>(e2).unwrap().0.strength, 60.);
+
+    // Frame 2: clean static frame skips entire table (0 sampler calls, 0 writes)!
+    ecs.increment_change_tick();
+    let inv_clean = FrameInvalidation {
+        full: false,
+        animated: vec![false; table.group_count()],
+        weather_variants: vec![false; table.group_count()],
+        ..Default::default()
+    };
+    let mut sampler2 = TestSampler::new(&table, 0.5);
+    let mut writes2 = 0;
+    targets.execute_all(
+        &mut ecs,
+        &ExecutionContext {
+            invalidation: &inv_clean,
+            points_changed: &empty_pts,
+        },
+        &mut sampler2,
+        |_, exec| writes2 += exec.writes,
+    );
+    assert_eq!(writes2, 0);
+    assert_eq!(sampler2.affine_calls, 0);
+
+    // Frame 3: editing base CustomGlow on e1 recomputes ONLY e1 in-place on the same frame!
+    ecs.increment_change_tick();
+    ecs.get_mut::<CustomGlow>(e1).unwrap().strength = 100.;
+    let mut sampler3 = TestSampler::new(&table, 0.5);
+    let mut writes3 = 0;
+    targets.execute_all(
+        &mut ecs,
+        &ExecutionContext {
+            invalidation: &inv_clean,
+            points_changed: &empty_pts,
+        },
+        &mut sampler3,
+        |_, exec| writes3 += exec.writes,
+    );
+    assert_eq!(writes3, 1);
+    assert_eq!(sampler3.affine_calls, 1);
+    close(ecs.get::<Resolved<CustomGlow>>(e1).unwrap().0.strength, 70.);
+    close(ecs.get::<Resolved<CustomGlow>>(e2).unwrap().0.strength, 60.);
 }

@@ -1,26 +1,26 @@
 //! Per-World integration. The frame schedule owns the only time and publication
 //! boundaries. Consumers and debuggers never touch streaming or the live poses.
 use super::{
-    Baseline, CompiledTable, GroupId, Slot, SlotValue, Snapshot, VolumeCommands, VolumeStats,
-    VolumeTarget, VolumeTrace,
+    AffineSample, Baseline, CompiledTable, FrameInvalidation, GroupId, Slot, SlotSnapshot,
+    SlotValue, Snapshot, VolumeCommands, VolumeStats, VolumeTarget, VolumeTrace,
     assets::{Assets, Slots},
     commands::Layers,
     sampling::{Base, Cache, Inputs},
 };
 use crate::{
-    binding::{self, BindingTarget, Graph},
+    binding::{self, BindingSampler, BindingTarget, ExecutionContext, Graph, SlotSampleRequest, TargetRegistry},
     ecs::{EcsWorld, Entity, Mut, Resource, WorldInstanceId},
     environment::{
         EnvironmentSettings, WeatherState, WeatherWeights, WorldClock,
         render_params::{ViewLimits, ViewPostProcess},
     },
-    fileloader::{ecs_asset::FalxComponent, volume::VolumeGeneration},
+    fileloader::volume::VolumeGeneration,
     foundation::{Error, Result, ViewId, ensure},
     render::PostProcessSettings,
     residency::AssetLifecycleManager,
     scene::{
-        AssetStore, EntityHandle, Environment, GlobalRenderParams, Light, Pose, VolumeListener,
-        VolumeSamplePoint, World, hierarchy, streaming::volume::Index,
+        AssetStore, EntityHandle, GlobalRenderParams, VolumeListener, VolumeSamplePoint, World,
+        hierarchy, streaming::volume::Index,
     },
 };
 use glam::Vec3;
@@ -30,10 +30,9 @@ use std::{collections::HashMap, sync::Arc};
 pub struct Volumes {
     assets: Option<Assets>,
     graph: Graph,
+    targets: TargetRegistry,
     index: Index,
-    pose_index: Index,
     cache: Cache,
-    pose_cache: Cache,
     layers: Layers,
     revision: u64,
     hour: f64,
@@ -58,7 +57,9 @@ pub(crate) fn init(ecs: &mut EcsWorld, instance: WorldInstanceId) {
     ecs.insert_resource(weather);
     ecs.insert_resource(VolumeCommands::new(instance));
     ecs.init_resource::<binding::Changes>();
-    ecs.init_resource::<Volumes>();
+    let mut volumes = Volumes::default();
+    crate::scene::components::volume_bindings::register_builtin_targets(&mut volumes.targets);
+    ecs.insert_resource(volumes);
 }
 
 /// Called once, just after installing the root records, never on a sublevel mount.
@@ -115,10 +116,16 @@ pub(crate) fn retire_gameplay(
         // Unlike a failed hot reload, module retirement must not fall back to
         // a table still containing the outgoing project's types or programs.
         release(&mut world.ecs, life);
-        let mut graph = std::mem::take(&mut world.ecs.resource_mut::<Volumes>().graph);
-        graph.retire(world);
+        let (mut graph, mut targets) = {
+            let mut v = world.ecs.resource_mut::<Volumes>();
+            (std::mem::take(&mut v.graph), std::mem::take(&mut v.targets))
+        };
+        let roots = hierarchy::pose_roots(&mut world.ecs);
+        graph.retire(world, &mut targets);
+        hierarchy::publish_poses(&mut world.ecs, roots);
         world.ecs.insert_resource(Volumes {
             graph,
+            targets,
             ..Default::default()
         });
     }
@@ -159,6 +166,21 @@ impl World {
         self.volumes()
             .effective_globals
             .unwrap_or(self.global_params)
+    }
+
+    pub fn register_volume_target<C: BindingTarget>(&mut self) {
+        self.ecs
+            .resource_mut::<Volumes>()
+            .targets
+            .register::<C>();
+    }
+
+    pub fn volume_listener_point(&self, target: EntityHandle) -> Option<VolumeSamplePoint> {
+        let mode = self
+            .volumes()
+            .targets
+            .default_sample_mode(&self.ecs, target.entity);
+        self.volume_listener_point_with(target, mode)
     }
 
     /// Prefer the published consumer point. An unrequested entity can still
@@ -203,18 +225,14 @@ impl World {
         Some((target.entity, point))
     }
 
-    /// Inspect the selected component and its installed bindings. Reuse the
-    /// published spatial inputs, including the pre-rotation snapshot for poses.
+    /// Inspect the selected component and its installed bindings using the
+    /// published spatial inputs.
     pub fn trace_volume_binding<C: BindingTarget>(
         &self,
         entity: Entity,
     ) -> Result<Vec<BindingTrace>> {
         let state = self.volumes();
-        let mut inputs = state.inputs()?;
-        let pose = C::KEY == Pose::KEY;
-        if pose {
-            inputs.index = &state.pose_index;
-        }
+        let inputs = state.inputs()?;
         let Some(bound) = self.ecs.get::<binding::Bound<C>>(entity) else {
             return Ok(Vec::new());
         };
@@ -227,9 +245,9 @@ impl World {
         bound.inspect(entity, base, |r| {
             let point = state
                 .graph
-                .point(entity, r.sample, pose)
+                .point(entity, r.sample)
                 .ok_or_else(|| Error("expired binding route".into()))?;
-            let trace = inputs.trace(target, point, r.baseline)?;
+            let trace = inputs.trace_slot(target, point, r.baseline, Some(r.slot.index))?;
             let sample = Arc::new(trace.sample.clone());
             fields.push(BindingTrace {
                 owners: r.owners.to_vec(),
@@ -449,56 +467,8 @@ impl Volumes {
                 Err(e) => self.diagnostics.push(e.0),
             }
         }
-        self.graph.reconcile(world, &g.table, &mut self.stats);
-        let pose_samples = if self.graph.has_pose_targets() {
-            let roots = hierarchy::pose_roots(&mut world.ecs);
-            let poses = hierarchy::pose_matrices(&world.ecs, &roots, false);
-            let pose_changed = self
-                .pose_index
-                .refresh(world, &poses, &mut self.diagnostics);
-            // Transfer the one World track cache across the spatial barrier.
-            self.pose_cache.tracks = std::mem::take(&mut self.cache.tracks);
-            self.pose_cache.begin(
-                changed,
-                weather_changed,
-                pose_changed,
-                animated,
-                None,
-            );
-            self.graph.prepare(
-                world,
-                &g.table,
-                &self.pose_index,
-                Some(&poses),
-                &mut self.stats,
-                &mut self.diagnostics,
-            );
-            let inputs = Inputs {
-                generation: g,
-                index: &self.pose_index,
-                hour,
-                weather,
-                layers: &self.layers,
-            };
-            run_batch::<Pose>(
-                world,
-                &self.graph,
-                &inputs,
-                &mut self.pose_cache,
-                &mut self.stats,
-                &mut self.diagnostics,
-                &mut self.committed,
-                |_, _| Ok(false),
-            );
-            hierarchy::publish_poses(&mut world.ecs, roots);
-            let pose_samples = self.pose_cache.track_samples();
-            self.cache.tracks = std::mem::take(&mut self.pose_cache.tracks);
-            pose_samples
-        } else {
-            self.pose_index = Index::default();
-            self.pose_cache = Cache::default();
-            0
-        };
+        self.graph
+            .reconcile(world, &g.table, &mut self.targets, &mut self.stats);
 
         let spatial_changed = self
             .index
@@ -510,8 +480,9 @@ impl Volumes {
                 .group_weather_variants(self.index.sources_with_variants());
             self.weather_variants_key = variant_key;
         }
+        let full_invalidate = changed || bases_changed;
         self.cache.begin(
-            changed || bases_changed,
+            full_invalidate,
             weather_changed,
             spatial_changed,
             animated,
@@ -527,8 +498,8 @@ impl Volumes {
         self.graph.prepare(
             world,
             &g.table,
+            &mut self.targets,
             &self.index,
-            None,
             &mut self.stats,
             &mut self.diagnostics,
         );
@@ -552,7 +523,10 @@ impl Volumes {
             }
             let point = match target {
                 VolumeTarget::World => Some(world_point()),
-                VolumeTarget::Entity(h) => world.volume_listener_point(h),
+                VolumeTarget::Entity(h) => {
+                    let mode = self.targets.default_sample_mode(&world.ecs, h.entity);
+                    world.volume_listener_point_with(h, mode)
+                }
                 // A view defaults to its eye, independently of any other
                 // components attached to the camera.
                 VolumeTarget::View(_, h) => world.volume_sample_point(
@@ -584,76 +558,84 @@ impl Volumes {
             .get(&(VolumeTarget::World, g.programs.global.wind.group()))
             .map(|sample| g.programs.global.extract(&self.globals, sample))
             .transpose()?;
-        run_batch::<Light>(
-            world,
-            &self.graph,
-            &inputs,
-            &mut self.cache,
-            &mut self.stats,
-            &mut self.diagnostics,
-            &mut self.committed,
-            |entity, light| {
-                let Some(factor) = inputs.layers.light_scales.get(&entity) else {
-                    return Ok(false);
-                };
-                light.0.intensity *= factor;
-                Ok(true)
-            },
-        );
-        run_batch::<Environment>(
-            world,
-            &self.graph,
-            &inputs,
-            &mut self.cache,
-            &mut self.stats,
-            &mut self.diagnostics,
-            &mut self.committed,
-            |_, _| Ok(false),
-        );
-        self.stats.track_samples = self.cache.track_samples() + pose_samples;
+
+        let pose_roots = hierarchy::pose_roots(&mut world.ecs);
+        let invalidation = FrameInvalidation {
+            full: full_invalidate,
+            weather_changed,
+            hour_changed: animated.is_some(),
+            spatial_globals: spatial_changed.0,
+            spatial_locals: spatial_changed.1,
+            animated: g.programs.animated.clone(),
+            weather_variants: self.weather_variants.clone(),
+        };
+        let ctx = ExecutionContext {
+            invalidation: &invalidation,
+            points_changed: self.graph.points_changed(),
+        };
+        let mut sampler = FrameSampler {
+            instance: world.instance_id,
+            graph: &self.graph,
+            inputs: &inputs,
+            cache: &mut self.cache,
+            stats: &mut self.stats,
+        };
+        let diagnostics = &mut self.diagnostics;
+        let committed = &mut self.committed;
+        let mut total_writes = 0usize;
+        let mut total_removals = 0usize;
+        self.targets
+            .execute_all(&mut world.ecs, &ctx, &mut sampler, |key, execution| {
+                total_writes += execution.writes;
+                total_removals += execution.removed;
+                committed.extend(execution.committed.into_iter().map(|e| (key, e)));
+                diagnostics.extend(
+                    execution
+                        .errors
+                        .into_iter()
+                        .map(|(e, error)| format!("{e:?}: {error}")),
+                );
+            });
+        self.stats.writes += total_writes;
+        self.stats.removals += total_removals;
+        hierarchy::publish_poses(&mut world.ecs, pose_roots);
+        self.stats.track_samples = self.cache.track_samples();
         Ok(())
     }
 }
 
-fn run_batch<C: BindingTarget>(
-    world: &mut World,
-    graph: &Graph,
-    inputs: &Inputs<'_>,
-    cache: &mut Cache,
-    stats: &mut VolumeStats,
-    errors: &mut Vec<String>,
-    committed: &mut Vec<(&'static str, Entity)>,
-    modulate: impl FnMut(Entity, &mut C) -> Result<bool>,
-) {
-    let instance = world.instance_id;
-    let execution = binding::execute::<C>(
-        &mut world.ecs,
-        |request| {
-            let point = graph
-                .point(request.target, request.sample, C::KEY == Pose::KEY)
-                .ok_or_else(|| Error("expired binding route".into()))?;
-            let target = VolumeTarget::Entity(crate::scene::EntityHandle {
-                instance,
-                entity: request.target,
-            });
-            inputs.sample(
-                cache,
-                stats,
-                target,
-                point,
-                Base::binding(request.slot, &request.initial),
-                request.baseline,
-            )
-        },
-        modulate,
-    );
-    stats.writes += execution.writes;
-    stats.removals += execution.removed;
-    committed.extend(execution.committed.into_iter().map(|e| (C::KEY, e)));
-    errors.extend(
-        execution
-            .errors
-            .into_iter()
-            .map(|(e, error)| format!("{e:?}: {error}")),
-    );
+struct FrameSampler<'a> {
+    instance: WorldInstanceId,
+    graph: &'a Graph,
+    inputs: &'a Inputs<'a>,
+    cache: &'a mut Cache,
+    stats: &'a mut VolumeStats,
+}
+
+impl BindingSampler for FrameSampler<'_> {
+    fn sample_slot(&mut self, req: SlotSampleRequest<'_>, base: &super::Value) -> Result<SlotSnapshot> {
+        let point = self
+            .graph
+            .point(req.target, req.sample)
+            .ok_or_else(|| Error("expired binding route".into()))?;
+        let target = VolumeTarget::Entity(EntityHandle {
+            instance: self.instance,
+            entity: req.target,
+        });
+        self.inputs
+            .sample_slot(self.cache, self.stats, target, point, req.slot, base)
+    }
+
+    fn sample_affine(&mut self, req: SlotSampleRequest<'_>) -> Result<AffineSample> {
+        let point = self
+            .graph
+            .point(req.target, req.sample)
+            .ok_or_else(|| Error("expired binding route".into()))?;
+        let target = VolumeTarget::Entity(EntityHandle {
+            instance: self.instance,
+            entity: req.target,
+        });
+        self.inputs
+            .sample_affine(self.cache, self.stats, target, point, req.slot)
+    }
 }

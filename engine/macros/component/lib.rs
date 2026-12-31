@@ -57,6 +57,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut wrapped = false;
     let mut profile = false;
     let mut validate_binding: Option<syn::Path> = None;
+    let mut default_sample_mode: Option<syn::Path> = None;
     let mut key = None;
     let mut version = 1u32;
     let mut addable = false;
@@ -84,6 +85,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 profile = true
             } else if m.path.is_ident("validate_binding") {
                 validate_binding = Some(m.value()?.parse()?)
+            } else if m.path.is_ident("default_sample_mode") {
+                default_sample_mode = Some(m.value()?.parse()?)
             } else if m.path.is_ident("version") {
                 version = m.value()?.parse::<LitInt>()?.base10_parse()?
             } else if m.path.is_ident("addable") {
@@ -143,7 +146,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         ));
     }
     if (wrapped && component.is_none())
-        || (profile && (component.is_some() || validate_binding.is_some()))
+        || (profile
+            && (component.is_some()
+                || validate_binding.is_some()
+                || default_sample_mode.is_some()))
     {
         return Err(syn::Error::new_spanned(
             name,
@@ -446,15 +452,22 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         });
     }
     let bindings = if accessors.is_empty() {
-        if validate_binding.is_some() {
+        if validate_binding.is_some() || default_sample_mode.is_some() {
             return Err(syn::Error::new_spanned(
                 name,
-                "validate_binding requires a target",
+                "validate_binding / default_sample_mode requires a target",
             ));
         }
         quote!()
     } else {
         let validate = validate_binding.map_or_else(|| quote!(Ok(())), |p| quote!(#p(self)));
+        let sample_mode = default_sample_mode.map(|p| {
+            quote! {
+                fn default_sample_mode(&self) -> falx_runtime::scene::VolumeSampleMode {
+                    #p(self)
+                }
+            }
+        });
         quote! {
             impl #target { #(#constants)* }
             impl falx_runtime::binding::BindingTarget for #target {
@@ -464,6 +477,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     #(Self::#accessors.validate(self)?;)*
                     #validate
                 }
+                #sample_mode
             }
         }
     };

@@ -1,20 +1,18 @@
-use super::NativeProfile;
+//! Scene-owned native Volume profile definitions and built-in ECS `BindingTarget` adapters.
+//! Keeping these here ensures `engine/runtime/binding/` has zero coupling to concrete components.
 use crate::{
-    fileloader::{cooked::LightData, ecs_asset::FalxComponent},
+    binding::{NUMERIC, NativeProfile, ROTATION, TargetRegistry},
+    fileloader::{
+        cooked::{LightData, LightKind},
+        ecs_asset::FalxComponent,
+    },
     foundation::{Result, ensure},
-    scene::{Environment, Light, Pose},
+    scene::{Environment, Light, Pose, VolumeSampleMode},
     volume::{Definition, LinearColor, Operation, TargetHint, TypeKey},
 };
 use glam::Quat;
 use std::sync::LazyLock;
 
-pub const NUMERIC: &[Operation] = &[
-    Operation::Override,
-    Operation::Add,
-    Operation::Multiply,
-    Operation::Lerp,
-];
-pub const ROTATION: &[Operation] = &[Operation::Override, Operation::Lerp];
 const SCALE: &[Operation] = &[Operation::Multiply];
 const INTENSITY_OPS: &[Operation] = &[Operation::Override, Operation::Add, Operation::Lerp];
 
@@ -58,7 +56,7 @@ impl Default for LightProfile {
     }
 }
 
-/// Enumerate engine-owned profile definitions independently of scene assets.
+/// Enumerate engine-owned scene profile definitions independently of scene assets.
 pub fn definitions() -> Vec<Definition> {
     let mut definition = LightProfile::definition();
     for field in &mut definition.fields {
@@ -82,6 +80,21 @@ pub fn definitions() -> Vec<Definition> {
 pub fn groups() -> [(&'static str, &'static TypeKey, u32); 1] {
     static KEY: LazyLock<TypeKey> = LazyLock::new(LightProfile::type_key);
     [("Light", &KEY, LightProfile::VERSION)]
+}
+
+/// Register the built-in scene `BindingTarget` adapters into a World's `TargetRegistry`.
+pub fn register_builtin_targets(registry: &mut TargetRegistry) {
+    registry.register::<Pose>();
+    registry.register::<Light>();
+    registry.register::<Environment>();
+}
+
+pub(crate) fn light_default_sample_mode(light: &Light) -> VolumeSampleMode {
+    if light.0.kind == LightKind::Directional {
+        VolumeSampleMode::World
+    } else {
+        VolumeSampleMode::SelfEntity
+    }
 }
 
 pub(crate) fn validate_transform(transform: &Pose) -> Result<()> {

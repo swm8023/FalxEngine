@@ -1,18 +1,36 @@
 //! Compile once per layout and mapping. The hot path has no field lookup, JSON
-//! conversion or borrowed ECS state surviving the query.
+//! conversion, full-group Baseline cloning, or borrowed ECS state surviving the query.
 use super::{FieldMeta, Mapping, Resolution, TargetField};
 use crate::{
-    ecs::{Component, EcsWorld, Entity, Or, Resource, With},
+    ecs::{
+        Component, DetectChanges, EcsWorld, Entity, Mut, Or, Ref, Resource, Tick, With, Without,
+        archetype::ArchetypeGeneration,
+        prelude::ContiguousRef,
+        query::QueryState,
+    },
     fileloader::ecs_asset::FalxComponent,
     foundation::{Error, Result, ensure},
-    volume::{Baseline, CompiledTable, LinearColor, Operation, Slot, SlotValue, Snapshot, Value},
+    scene::VolumeSampleMode,
+    volume::{
+        AffineSample, Angle, Baseline, CompiledTable, FrameInvalidation, LinearColor, Operation,
+        Slot, SlotSnapshot, SlotValue, Snapshot, Value,
+    },
 };
-use std::{collections::HashMap, sync::Arc};
+use smallvec::SmallVec;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-/// Generated for explicitly writable components. The order matches FalxComponent::TARGETS.
+/// Generated for explicitly writable components. The order matches `FalxComponent::TARGETS`.
 pub trait BindingTarget: FalxComponent + Clone + PartialEq {
     const ACCESSORS: &'static [&'static dyn TargetAccessor<Self>];
     fn validate_result(&self) -> Result<()>;
+
+    /// Default sampling mode when an entity has no explicit `VolumeListener` component.
+    fn default_sample_mode(&self) -> VolumeSampleMode {
+        VolumeSampleMode::SelfEntity
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Hash)]
@@ -32,6 +50,18 @@ pub struct Route {
     pub sample: SampleId,
 }
 
+/// Single-slot request passed by compiled instructions during hot-path execution.
+pub struct SlotSampleRequest<'a> {
+    pub target: Entity,
+    pub sample: SampleId,
+    pub owners: &'a [BindingOwner],
+    pub field: &'static FieldMeta,
+    pub operation: Operation,
+    pub weight: f32,
+    pub slot: Slot<Value>,
+}
+
+/// Full-baseline request passed only on cold-path Debugger inspection (`Bound::inspect`).
 pub struct SampleRequest<'a> {
     pub target: Entity,
     pub sample: SampleId,
@@ -40,17 +70,28 @@ pub struct SampleRequest<'a> {
     pub operation: Operation,
     pub weight: f32,
     pub slot: Slot<Value>,
-    /// Only this slot differs from group defaults. Use slot and initial value
-    /// in a sample cache key. Fan-out to two fields may need different bases.
     pub initial: Value,
     pub baseline: &'a Baseline,
 }
 
-type Sampler<'a> = dyn FnMut(SampleRequest<'_>) -> Result<Arc<Snapshot>> + 'a;
-type Apply<C> = dyn Fn(Entity, &Route, &C, &mut C, &mut Sampler<'_>) -> Result<bool> + Send + Sync;
+/// Hot-path sampler interface supporting single-slot and entity-independent affine sampling.
+pub trait BindingSampler {
+    fn sample_slot(&mut self, req: SlotSampleRequest<'_>, base: &Value) -> Result<SlotSnapshot>;
+    fn sample_affine(&mut self, req: SlotSampleRequest<'_>) -> Result<AffineSample>;
+}
+
+type Apply<C> =
+    dyn Fn(Entity, &Route, &C, &mut C, &mut dyn BindingSampler) -> Result<bool> + Send + Sync;
+type InspectSampler<'a> = dyn FnMut(SampleRequest<'_>) -> Result<Arc<Snapshot>> + 'a;
+type Inspect<C> =
+    dyn Fn(Entity, &Route, &C, &mut C, &mut InspectSampler<'_>) -> Result<bool> + Send + Sync;
 
 #[doc(hidden)]
-pub struct Instruction<C>(Box<Apply<C>>);
+pub struct Instruction<C> {
+    slot: Slot<Value>,
+    apply: Box<Apply<C>>,
+    inspect: Box<Inspect<C>>,
+}
 
 #[doc(hidden)]
 pub trait TargetAccessor<C>: Sync {
@@ -59,18 +100,90 @@ pub trait TargetAccessor<C>: Sync {
 
 type Arithmetic<T> = (T, fn(T, T) -> T);
 
-/// Override and Lerp use the common volume semantics. Arithmetic requires
-/// an explicit identity and a component-wise implementation.
+#[inline]
+fn f32_in_range(x: f32, min: Option<f64>, max: Option<f64>) -> bool {
+    let n = f64::from(x);
+    n.is_finite() && min.is_none_or(|lo| n >= lo) && max.is_none_or(|hi| n <= hi)
+}
+
+#[inline]
+fn lerp_f32(a: f32, b: f32, weight: f32) -> f32 {
+    let w = weight.clamp(0., 1.) as f64;
+    (f64::from(a) * (1. - w) + f64::from(b) * w) as f32
+}
+
+/// Override and Lerp use the common volume semantics. Linear operands support
+/// entity-independent affine decomposition (`keep * base + accum`). Arithmetic
+/// requires an explicit identity and a component-wise implementation.
 trait Operand: SlotValue + Copy + Send + Sync + 'static {
+    const IS_LINEAR: bool = false;
+
     fn arithmetic(_: Operation) -> Option<Arithmetic<Self>> {
         None
+    }
+
+    fn in_range(self, _min: Option<f64>, _max: Option<f64>) -> bool {
+        true
+    }
+
+    fn to_linear(self) -> [f64; 4] {
+        unreachable!("non-linear operand")
+    }
+
+    fn from_linear(_: [f64; 4]) -> Self {
+        unreachable!("non-linear operand")
+    }
+
+    fn lerp_linear(self, _other: Self, _weight: f32) -> Self {
+        unreachable!("non-linear operand")
     }
 }
 
 impl Operand for glam::Quat {}
 impl Operand for bool {}
 
+impl Operand for Angle {
+    fn arithmetic(op: Operation) -> Option<Arithmetic<Self>> {
+        match op {
+            Operation::Add => Some((Angle(0.), |a, b| Angle(a.0 + b.0))),
+            _ => None,
+        }
+    }
+}
+
+impl Operand for i32 {
+    const IS_LINEAR: bool = true;
+
+    fn arithmetic(op: Operation) -> Option<Arithmetic<Self>> {
+        match op {
+            Operation::Multiply => Some((1, |a, b| a.saturating_mul(b))),
+            Operation::Add => Some((0, |a, b| a.saturating_add(b))),
+            _ => None,
+        }
+    }
+
+    fn in_range(self, min: Option<f64>, max: Option<f64>) -> bool {
+        let n = f64::from(self);
+        min.is_none_or(|lo| n >= lo) && max.is_none_or(|hi| n <= hi)
+    }
+
+    fn to_linear(self) -> [f64; 4] {
+        [f64::from(self), 0., 0., 0.]
+    }
+
+    fn from_linear(v: [f64; 4]) -> Self {
+        v[0].round() as i32
+    }
+
+    fn lerp_linear(self, other: Self, weight: f32) -> Self {
+        let w = weight.clamp(0., 1.) as f64;
+        (f64::from(self) * (1. - w) + f64::from(other) * w).round() as i32
+    }
+}
+
 impl Operand for f32 {
+    const IS_LINEAR: bool = true;
+
     fn arithmetic(op: Operation) -> Option<Arithmetic<Self>> {
         match op {
             Operation::Multiply => Some((1., |a, b| a * b)),
@@ -78,12 +191,34 @@ impl Operand for f32 {
             _ => None,
         }
     }
+
+    #[inline]
+    fn in_range(self, min: Option<f64>, max: Option<f64>) -> bool {
+        f32_in_range(self, min, max)
+    }
+
+    #[inline]
+    fn to_linear(self) -> [f64; 4] {
+        [f64::from(self), 0., 0., 0.]
+    }
+
+    #[inline]
+    fn from_linear(v: [f64; 4]) -> Self {
+        v[0] as f32
+    }
+
+    #[inline]
+    fn lerp_linear(self, other: Self, weight: f32) -> Self {
+        lerp_f32(self, other, weight)
+    }
 }
 
 impl<const N: usize> Operand for [f32; N]
 where
     [f32; N]: SlotValue,
 {
+    const IS_LINEAR: bool = true;
+
     fn arithmetic(op: Operation) -> Option<Arithmetic<Self>> {
         match op {
             Operation::Multiply => Some(([1.; N], |a, b| std::array::from_fn(|i| a[i] * b[i]))),
@@ -91,9 +226,35 @@ where
             _ => None,
         }
     }
+
+    #[inline]
+    fn in_range(self, min: Option<f64>, max: Option<f64>) -> bool {
+        self.iter().all(|&x| f32_in_range(x, min, max))
+    }
+
+    #[inline]
+    fn to_linear(self) -> [f64; 4] {
+        let mut out = [0.; 4];
+        for i in 0..N {
+            out[i] = f64::from(self[i]);
+        }
+        out
+    }
+
+    #[inline]
+    fn from_linear(v: [f64; 4]) -> Self {
+        std::array::from_fn(|i| v[i] as f32)
+    }
+
+    #[inline]
+    fn lerp_linear(self, other: Self, weight: f32) -> Self {
+        std::array::from_fn(|i| lerp_f32(self[i], other[i], weight))
+    }
 }
 
 impl Operand for LinearColor {
+    const IS_LINEAR: bool = true;
+
     fn arithmetic(op: Operation) -> Option<Arithmetic<Self>> {
         match op {
             Operation::Multiply => Some((Self([1.; 3]), |a, b| {
@@ -105,6 +266,33 @@ impl Operand for LinearColor {
             _ => None,
         }
     }
+
+    #[inline]
+    fn in_range(self, min: Option<f64>, max: Option<f64>) -> bool {
+        self.0.iter().all(|&x| f32_in_range(x, min, max))
+    }
+
+    #[inline]
+    fn to_linear(self) -> [f64; 4] {
+        [
+            f64::from(self.0[0]),
+            f64::from(self.0[1]),
+            f64::from(self.0[2]),
+            0.,
+        ]
+    }
+
+    #[inline]
+    fn from_linear(v: [f64; 4]) -> Self {
+        Self([v[0] as f32, v[1] as f32, v[2] as f32])
+    }
+
+    #[inline]
+    fn lerp_linear(self, other: Self, weight: f32) -> Self {
+        Self(std::array::from_fn(|i| {
+            lerp_f32(self.0[i], other.0[i], weight)
+        }))
+    }
 }
 
 impl<C: 'static, T: Operand> TargetAccessor<C> for TargetField<C, T> {
@@ -112,66 +300,178 @@ impl<C: 'static, T: Operand> TargetAccessor<C> for TargetField<C, T> {
         let rule = &mapping.rule;
         let (op, weight) = (rule.operation, rule.weight);
         let slot = table.slot::<T>(&mapping.group, &rule.source)?;
-        ensure(slot.untyped() == mapping.slot, "stale binding mapping")?;
-        self.meta.check(table.field(slot)?, op)?;
-        let mut defaults = table.baseline(&mapping.group)?;
+        let untyped = slot.untyped();
+        ensure(untyped == mapping.slot, "stale binding mapping")?;
+        let field_def = table.field(slot)?;
+        self.meta.check(field_def, op)?;
+        let field_min = field_def.min;
+        let field_max = field_def.max;
         let arithmetic = T::arithmetic(op);
-        if matches!(op, Operation::Add | Operation::Multiply) {
-            let (identity, _) = arithmetic.ok_or_else(|| Error("unsupported arithmetic".into()))?;
+        let mut defaults = table.baseline(&mapping.group)?;
+        let identity_value = if matches!(op, Operation::Add | Operation::Multiply) {
+            let (identity, _) =
+                arithmetic.ok_or_else(|| Error("unsupported arithmetic".into()))?;
             defaults.set(slot, identity)?;
-        }
+            Some(identity.into_value())
+        } else {
+            None
+        };
 
-        Ok(Instruction(Box::new(
-            move |entity, route, base, out, sample| {
+        let apply: Box<Apply<C>> = if let Some((_identity, combine)) = arithmetic {
+            let identity_val = identity_value.unwrap();
+            Box::new(move |entity, route, base, out, sampler| {
+                let b = (self.read)(base);
+                let result = sampler.sample_slot(
+                    SlotSampleRequest {
+                        target: entity,
+                        sample: route.sample,
+                        owners: &route.owners,
+                        field: &self.meta,
+                        operation: op,
+                        weight,
+                        slot: untyped,
+                    },
+                    &identity_val,
+                )?;
+                if !result.contributed {
+                    return Ok(false);
+                }
+                let v = T::read(&result.value)
+                    .ok_or_else(|| Error("incompatible binding sample".into()))?;
+                (self.write)(out, combine(b, v));
+                Ok(true)
+            })
+        } else if T::IS_LINEAR {
+            // Linear Override / Lerp: entity-independent affine evaluation!
+            Box::new(move |entity, route, base, out, sampler| {
                 if op == Operation::Lerp && weight == 0. {
                     return Ok(false);
                 }
                 let b = (self.read)(base);
-                let mut scratch;
-                let (initial, baseline) = if let Some((identity, _)) = arithmetic {
-                    (identity, &defaults)
-                } else {
-                    scratch = defaults.clone();
-                    scratch.set(slot, b)?;
-                    (b, &scratch)
-                };
-                let result = sample(SampleRequest {
+                ensure(
+                    b.in_range(field_min, field_max),
+                    "baseline value outside field range",
+                )?;
+                let affine = sampler.sample_affine(SlotSampleRequest {
                     target: entity,
                     sample: route.sample,
                     owners: &route.owners,
                     field: &self.meta,
                     operation: op,
                     weight,
-                    slot: slot.untyped(),
-                    initial: initial.into_value(),
-                    baseline,
+                    slot: untyped,
                 })?;
-                ensure(
-                    result.group() == slot.group(),
-                    "wrong or stale binding sample",
-                )?;
-                if !result.contributed(slot) {
+                if !affine.contributed {
                     return Ok(false);
                 }
-                let v = result
-                    .read(slot)
-                    .ok_or_else(|| Error("incompatible binding sample".into()))?;
+                let v = T::from_linear(affine.eval_linear(b.to_linear()));
+                ensure(
+                    v.in_range(field_min, field_max),
+                    "sampled value outside field range",
+                )?;
                 let value = match op {
                     Operation::Override => v,
-                    Operation::Lerp => T::read(&b.into_value().blend(&v.into_value(), weight)?)
-                        .ok_or_else(|| Error("incompatible lerp operands".into()))?,
-                    _ => (arithmetic.unwrap().1)(b, v),
+                    Operation::Lerp => b.lerp_linear(v, weight),
+                    _ => unreachable!(),
                 };
                 (self.write)(out, value);
                 Ok(true)
-            },
-        )))
+            })
+        } else {
+            // Non-linear Override / Lerp (e.g., Quat, Bool, Angle): single-slot sample.
+            Box::new(move |entity, route, base, out, sampler| {
+                if op == Operation::Lerp && weight == 0. {
+                    return Ok(false);
+                }
+                let b = (self.read)(base);
+                let b_val = b.into_value();
+                let result = sampler.sample_slot(
+                    SlotSampleRequest {
+                        target: entity,
+                        sample: route.sample,
+                        owners: &route.owners,
+                        field: &self.meta,
+                        operation: op,
+                        weight,
+                        slot: untyped,
+                    },
+                    &b_val,
+                )?;
+                if !result.contributed {
+                    return Ok(false);
+                }
+                let v = T::read(&result.value)
+                    .ok_or_else(|| Error("incompatible binding sample".into()))?;
+                let value = match op {
+                    Operation::Override => v,
+                    Operation::Lerp => T::read(&b_val.blend(&v.into_value(), weight)?)
+                        .ok_or_else(|| Error("incompatible lerp operands".into()))?,
+                    _ => unreachable!(),
+                };
+                (self.write)(out, value);
+                Ok(true)
+            })
+        };
+
+        let inspect: Box<Inspect<C>> = Box::new(move |entity, route, base, out, sample| {
+            if op == Operation::Lerp && weight == 0. {
+                return Ok(false);
+            }
+            let b = (self.read)(base);
+            let mut scratch;
+            let (initial, baseline) = if let Some((identity, _)) = arithmetic {
+                (identity, &defaults)
+            } else {
+                scratch = defaults.clone();
+                scratch.set(slot, b)?;
+                (b, &scratch)
+            };
+            let result = sample(SampleRequest {
+                target: entity,
+                sample: route.sample,
+                owners: &route.owners,
+                field: &self.meta,
+                operation: op,
+                weight,
+                slot: untyped,
+                initial: initial.into_value(),
+                baseline,
+            })?;
+            ensure(
+                result.group() == slot.group(),
+                "wrong or stale binding sample",
+            )?;
+            if !result.contributed(slot) {
+                return Ok(false);
+            }
+            let v = result
+                .read(slot)
+                .ok_or_else(|| Error("incompatible binding sample".into()))?;
+            let value = match op {
+                Operation::Override => v,
+                Operation::Lerp => T::read(&b.into_value().blend(&v.into_value(), weight)?)
+                    .ok_or_else(|| Error("incompatible lerp operands".into()))?,
+                _ => (arithmetic.unwrap().1)(b, v),
+            };
+            (self.write)(out, value);
+            Ok(true)
+        });
+
+        Ok(Instruction {
+            slot: untyped,
+            apply,
+            inspect,
+        })
     }
 }
 
-type Program<C> = Vec<Instruction<C>>;
+struct Program<C> {
+    steps: Vec<Instruction<C>>,
+    groups: SmallVec<[usize; 2]>,
+}
 
 #[derive(Component)]
+#[component(summary_tick)]
 pub struct Bound<C: BindingTarget> {
     program: Arc<Program<C>>,
     routes: Vec<Route>,
@@ -191,17 +491,18 @@ impl<C: BindingTarget> Bound<C> {
         mut sample: impl FnMut(SampleRequest<'_>) -> Result<Arc<Snapshot>>,
     ) -> Result<()> {
         let mut out = base.clone();
-        for (step, route) in self.program.iter().zip(&self.routes) {
-            (step.0)(entity, route, base, &mut out, &mut sample)?;
+        for (step, route) in self.program.steps.iter().zip(&self.routes) {
+            (step.inspect)(entity, route, base, &mut out, &mut sample)?;
         }
         Ok(())
     }
 }
 
 #[derive(Component, Clone, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct Resolved<C: BindingTarget>(pub C);
 
-/// Slot includes table generation and group. Never hash component data, owner
+/// Slot includes table layout generation and group. Never hash component data, owner
 /// identities or listener addresses into the compiled program key.
 #[derive(PartialEq, Eq, Hash)]
 struct OpKey {
@@ -213,15 +514,17 @@ struct OpKey {
 
 #[derive(Resource)]
 pub struct ProgramCache<C: BindingTarget> {
-    generation: Option<u64>,
+    layout_generation: Option<u64>,
     programs: HashMap<Vec<OpKey>, Arc<Program<C>>>,
+    referenced_groups: SmallVec<[usize; 4]>,
 }
 
 impl<C: BindingTarget> Default for ProgramCache<C> {
     fn default() -> Self {
         Self {
-            generation: None,
+            layout_generation: None,
             programs: HashMap::new(),
+            referenced_groups: SmallVec::new(),
         }
     }
 }
@@ -234,8 +537,29 @@ impl<C: BindingTarget> ProgramCache<C> {
         self.programs.is_empty()
     }
 
+    pub fn clear(&mut self) {
+        self.layout_generation = None;
+        self.programs.clear();
+        self.referenced_groups.clear();
+    }
+
+    fn any_group_dirty(&self, inv: &FrameInvalidation) -> bool {
+        if inv.full || inv.spatial_globals != 0 || inv.spatial_locals != 0 {
+            return true;
+        }
+        for &g in &self.referenced_groups {
+            if inv.hour_changed && inv.animated.get(g).copied().unwrap_or(true) {
+                return true;
+            }
+            if inv.weather_changed && inv.weather_variants.get(g).copied().unwrap_or(true) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Reconcile a changed target with all its active declarations. Returns
-    /// whether Bound changed. Publication/removal of Resolved happens in execute.
+    /// whether `Bound` changed. Publication/removal of `Resolved` happens in `execute`.
     pub fn install(
         &mut self,
         world: &mut EcsWorld,
@@ -243,9 +567,10 @@ impl<C: BindingTarget> ProgramCache<C> {
         table: &CompiledTable,
         resolution: &Resolution<BindingOwner, SampleId>,
     ) -> Result<bool> {
-        if self.generation != Some(table.generation()) {
-            self.generation = Some(table.generation());
+        if self.layout_generation != Some(table.layout_generation()) {
+            self.layout_generation = Some(table.layout_generation());
             self.programs.clear();
+            self.referenced_groups.clear();
         }
         let mut keys = Vec::new();
         let mut mappings = Vec::new();
@@ -297,7 +622,17 @@ impl<C: BindingTarget> ProgramCache<C> {
                 .zip(mappings)
                 .map(|(key, mapping)| C::ACCESSORS[key.target].compile(table, mapping))
                 .collect::<Result<Vec<_>>>()?;
-            let program = Arc::new(steps);
+            let mut groups = SmallVec::<[usize; 2]>::new();
+            for step in &steps {
+                let g = step.slot.group().index();
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+                if !self.referenced_groups.contains(&g) {
+                    self.referenced_groups.push(g);
+                }
+            }
+            let program = Arc::new(Program { steps, groups });
             self.programs.insert(keys, program.clone());
             program
         };
@@ -317,32 +652,84 @@ pub struct Execution {
     pub committed: Vec<Entity>,
 }
 
-/// Run one typed batch, then publish changes. A failed group drops its previous
-/// result, while other entities and component types continue. For each live
-/// binding, modulate the fresh copy once and report whether gameplay contributed,
-/// independently of the sampled environment.
+/// Standalone execution entry point (used by unit tests and direct callers).
+/// Runs one typed batch and publishes `Resolved<C>` in-place when already present.
 pub fn execute<C: BindingTarget>(
     world: &mut EcsWorld,
-    mut sample: impl FnMut(SampleRequest<'_>) -> Result<Arc<Snapshot>>,
-    mut modulate: impl FnMut(Entity, &mut C) -> Result<bool>,
+    sampler: &mut dyn BindingSampler,
 ) -> Execution {
-    let mut execution = Execution::default();
-    let mut changes = Vec::new();
     let mut query = world.query_filtered::<
-        (Entity, Option<&C>, Option<&Bound<C>>, Option<&Resolved<C>>),
+        (
+            Entity,
+            Option<Ref<'static, C>>,
+            Option<Ref<'static, Bound<C>>>,
+            Option<Mut<'static, Resolved<C>>>,
+        ),
         Or<(With<Bound<C>>, With<Resolved<C>>)>,
     >();
-    for (entity, base, bound, old) in query.iter(world) {
+    execute_with_query::<C>(world, &mut query, None, sampler)
+}
+
+pub(crate) struct ExecutionContext<'a> {
+    pub invalidation: &'a FrameInvalidation,
+    pub points_changed: &'a HashSet<Entity>,
+}
+
+struct SkipFilter<'a> {
+    points_changed: &'a HashSet<Entity>,
+    invalidation: &'a FrameInvalidation,
+}
+
+type ExecQuery<C> = QueryState<
+    (
+        Entity,
+        Option<Ref<'static, C>>,
+        Option<Ref<'static, Bound<C>>>,
+        Option<Mut<'static, Resolved<C>>>,
+    ),
+    Or<(With<Bound<C>>, With<Resolved<C>>)>,
+>;
+
+fn execute_with_query<C: BindingTarget>(
+    world: &mut EcsWorld,
+    query: &mut ExecQuery<C>,
+    skip: Option<SkipFilter<'_>>,
+    sampler: &mut dyn BindingSampler,
+) -> Execution {
+    let mut execution = Execution::default();
+    let mut structural: Vec<(Entity, Option<C>, bool, bool)> = Vec::new();
+    for (entity, base, bound, old) in query.iter_mut(world) {
+        if let Some(filter) = &skip
+            && let (Some(base_ref), Some(bound_ref)) = (&base, &bound)
+            && !base_ref.is_changed()
+            && !bound_ref.is_changed()
+            && !filter.points_changed.contains(&entity)
+            && !bound_ref.program.groups.iter().any(|&g| {
+                filter.invalidation.full
+                    || filter.invalidation.spatial_globals != 0
+                    || filter.invalidation.spatial_locals != 0
+                    || (filter.invalidation.hour_changed
+                        && filter.invalidation.animated.get(g).copied().unwrap_or(true))
+                    || (filter.invalidation.weather_changed
+                        && filter
+                            .invalidation
+                            .weather_variants
+                            .get(g)
+                            .copied()
+                            .unwrap_or(true))
+            })
+        {
+            continue;
+        }
         let mut derive = || -> Result<Option<C>> {
-            let (Some(base), Some(bound)) = (base, bound) else {
+            let (Some(base), Some(bound)) = (base.as_deref(), bound.as_deref()) else {
                 return Ok(None);
             };
             let mut out = base.clone();
             let mut contributed = false;
-            for (instruction, route) in bound.program.iter().zip(&bound.routes) {
-                contributed |= (instruction.0)(entity, route, base, &mut out, &mut sample)?;
+            for (instruction, route) in bound.program.steps.iter().zip(&bound.routes) {
+                contributed |= (instruction.apply)(entity, route, base, &mut out, sampler)?;
             }
-            contributed |= modulate(entity, &mut out)?;
             if !contributed {
                 return Ok(None);
             }
@@ -356,24 +743,371 @@ pub fn execute<C: BindingTarget>(
             None
         });
         let missing = base.is_none() && bound.is_some();
-        if missing || next.as_ref() != old.map(|resolved| &resolved.0) {
-            changes.push((entity, next, missing, old.is_some()));
+        match (next, old, missing) {
+            // Hot path: in-place overwrite of existing Resolved<C> without ECS structural insert!
+            (Some(value), Some(mut resolved), false) => {
+                if resolved.0 != value {
+                    resolved.0 = value;
+                    execution.writes += 1;
+                    execution.committed.push(entity);
+                }
+            }
+            (Some(value), None, false) => {
+                structural.push((entity, Some(value), false, false));
+            }
+            (None, Some(_), missing) => {
+                structural.push((entity, None, missing, true));
+            }
+            (None, None, true) => {
+                structural.push((entity, None, true, false));
+            }
+            (None, None, false) => {}
+            (Some(value), Some(_), true) => {
+                structural.push((entity, Some(value), true, true));
+            }
+            (Some(value), None, true) => {
+                structural.push((entity, Some(value), true, false));
+            }
         }
     }
-    changes.sort_unstable_by_key(|(entity, ..)| *entity);
-    for (entity, next, missing, published) in changes {
-        execution.committed.push(entity);
-        let mut entity = world.entity_mut(entity);
-        if missing {
-            entity.remove::<Bound<C>>();
+    if !structural.is_empty() {
+        structural.sort_unstable_by_key(|(entity, ..)| *entity);
+        for (entity, next, missing, published) in structural {
+            execution.committed.push(entity);
+            let mut row = world.entity_mut(entity);
+            if missing {
+                row.remove::<Bound<C>>();
+            }
+            if let Some(value) = next {
+                row.insert(Resolved(value));
+                execution.writes += 1;
+            } else if published {
+                row.remove::<Resolved<C>>();
+                execution.removed += 1;
+            }
         }
-        if let Some(value) = next {
-            entity.insert(Resolved(value));
-            execution.writes += 1;
-        } else if published {
-            entity.remove::<Resolved<C>>();
-            execution.removed += 1;
-        }
+    }
+    if execution.committed.len() > 1 {
+        execution.committed.sort_unstable();
     }
     execution
+}
+
+pub(crate) trait TargetAdapter: Send + Sync {
+    fn key(&self) -> &'static str;
+    fn has_component(&self, ecs: &EcsWorld, entity: Entity) -> bool;
+    fn default_sample_mode(&self, ecs: &EcsWorld, entity: Entity) -> Option<VolumeSampleMode>;
+    fn availability_changed(&mut self, ecs: &mut EcsWorld, last_tick: Tick) -> bool;
+    fn install(
+        &mut self,
+        ecs: &mut EcsWorld,
+        target: Entity,
+        table: &CompiledTable,
+        resolution: &Resolution<BindingOwner, SampleId>,
+    ) -> Result<bool>;
+    fn remove_all(&mut self, ecs: &mut EcsWorld, targets: &[Entity]);
+    fn clear_programs(&mut self);
+    fn program_count(&self) -> usize;
+    fn execute(
+        &mut self,
+        ecs: &mut EcsWorld,
+        ctx: &ExecutionContext<'_>,
+        sampler: &mut dyn BindingSampler,
+    ) -> Execution;
+}
+
+struct TypedTargetAdapter<C: BindingTarget> {
+    cache: ProgramCache<C>,
+    exec_query: Option<ExecQuery<C>>,
+    avail_query: Option<QueryState<Ref<'static, C>>>,
+    avail_count: usize,
+    check_base: Option<QueryState<Ref<'static, C>, With<Bound<C>>>>,
+    check_bound: Option<QueryState<Ref<'static, Bound<C>>>>,
+    check_resolved: Option<QueryState<Ref<'static, Resolved<C>>>>,
+    check_orphan_base: Option<QueryState<(), (Or<(With<Bound<C>>, With<Resolved<C>>)>, Without<C>)>>,
+    check_orphan_bound: Option<QueryState<(), (With<Resolved<C>>, Without<Bound<C>>)>>,
+    counts: [usize; 3],
+    last_tick: Tick,
+    initialized: bool,
+    had_errors: bool,
+    archetype_generation: Option<ArchetypeGeneration>,
+}
+
+impl<C: BindingTarget> Default for TypedTargetAdapter<C> {
+    fn default() -> Self {
+        Self {
+            cache: ProgramCache::default(),
+            exec_query: None,
+            avail_query: None,
+            avail_count: 0,
+            check_base: None,
+            check_bound: None,
+            check_resolved: None,
+            check_orphan_base: None,
+            check_orphan_bound: None,
+            counts: [0; 3],
+            last_tick: Tick::new(0),
+            initialized: false,
+            had_errors: false,
+            archetype_generation: None,
+        }
+    }
+}
+
+fn column_changed<T: Component, F: crate::ecs::query::ArchetypeFilter>(
+    query: &mut QueryState<Ref<'static, T>, F>,
+    ecs: &EcsWorld,
+    prev_count: &mut usize,
+) -> bool {
+    let mut count = 0usize;
+    let mut changed = false;
+    if let Ok(tables) = query.contiguous_iter(ecs) {
+        for col in tables {
+            let (values, ticks) = ContiguousRef::split(col);
+            count += values.len();
+            if !changed && ticks.summary_tick_is_changed() != Some(false) {
+                changed = true;
+            }
+        }
+    } else {
+        for item in query.iter(ecs) {
+            count += 1;
+            if !changed && item.is_changed() {
+                changed = true;
+            }
+        }
+    }
+    let diff = count != *prev_count;
+    *prev_count = count;
+    changed || diff
+}
+
+impl<C: BindingTarget> TargetAdapter for TypedTargetAdapter<C> {
+    fn key(&self) -> &'static str {
+        C::KEY
+    }
+
+    fn has_component(&self, ecs: &EcsWorld, entity: Entity) -> bool {
+        ecs.get::<C>(entity).is_some()
+    }
+
+    fn default_sample_mode(&self, ecs: &EcsWorld, entity: Entity) -> Option<VolumeSampleMode> {
+        ecs.get::<C>(entity).map(C::default_sample_mode)
+    }
+
+    fn availability_changed(&mut self, ecs: &mut EcsWorld, last_tick: Tick) -> bool {
+        let query = self.avail_query.get_or_insert_with(|| ecs.query());
+        let prev = &mut self.avail_count;
+        ecs.last_change_tick_scope(last_tick, |ecs| column_changed(query, ecs, prev))
+    }
+
+    fn install(
+        &mut self,
+        ecs: &mut EcsWorld,
+        target: Entity,
+        table: &CompiledTable,
+        resolution: &Resolution<BindingOwner, SampleId>,
+    ) -> Result<bool> {
+        self.cache.install(ecs, target, table, resolution)
+    }
+
+    fn remove_all(&mut self, ecs: &mut EcsWorld, targets: &[Entity]) {
+        for &entity in targets {
+            if let Ok(mut row) = ecs.get_entity_mut(entity) {
+                row.remove::<(Bound<C>, Resolved<C>)>();
+            }
+        }
+    }
+
+    fn clear_programs(&mut self) {
+        self.cache.clear();
+    }
+
+    fn program_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    fn execute(
+        &mut self,
+        ecs: &mut EcsWorld,
+        ctx: &ExecutionContext<'_>,
+        sampler: &mut dyn BindingSampler,
+    ) -> Execution {
+        let this_run = ecs.read_change_tick();
+        let arch_gen = ecs.archetypes().generation();
+        if self.exec_query.is_none() {
+            self.exec_query = Some(ecs.query_filtered());
+            self.check_base = Some(ecs.query_filtered());
+            self.check_bound = Some(ecs.query());
+            self.check_resolved = Some(ecs.query());
+            self.check_orphan_base = Some(ecs.query_filtered());
+            self.check_orphan_bound = Some(ecs.query_filtered());
+        }
+        let any_group_dirty = self.cache.any_group_dirty(ctx.invalidation);
+        let can_try_skip = self.initialized && this_run != self.last_tick && !self.had_errors;
+
+        // Always update O(archetypes) counts so counts stay synchronized across frames.
+        let (base_dirty, bound_dirty, resolved_dirty, has_orphans) =
+            ecs.last_change_tick_scope(self.last_tick, |ecs| {
+                let b = column_changed(self.check_base.as_mut().unwrap(), ecs, &mut self.counts[0]);
+                let bnd =
+                    column_changed(self.check_bound.as_mut().unwrap(), ecs, &mut self.counts[1]);
+                let res = column_changed(
+                    self.check_resolved.as_mut().unwrap(),
+                    ecs,
+                    &mut self.counts[2],
+                );
+                let orphans = !self.check_orphan_base.as_mut().unwrap().query(ecs).is_empty()
+                    || !self.check_orphan_bound.as_mut().unwrap().query(ecs).is_empty();
+                (b, bnd, res, orphans)
+            });
+
+        if can_try_skip
+            && !any_group_dirty
+            && ctx.points_changed.is_empty()
+            && self.archetype_generation == Some(arch_gen)
+            && !base_dirty
+            && !bound_dirty
+            && !resolved_dirty
+            && !has_orphans
+        {
+            self.last_tick = this_run;
+            return Execution::default();
+        }
+
+        let use_row_skip = can_try_skip && !any_group_dirty && !resolved_dirty && !has_orphans;
+        let query = self.exec_query.as_mut().unwrap();
+        let execution = ecs.last_change_tick_scope(self.last_tick, |ecs| {
+            let skip = use_row_skip.then_some(SkipFilter {
+                points_changed: ctx.points_changed,
+                invalidation: ctx.invalidation,
+            });
+            execute_with_query::<C>(ecs, query, skip, sampler)
+        });
+        self.initialized = true;
+        self.last_tick = this_run;
+        self.had_errors = !execution.errors.is_empty();
+        self.archetype_generation = Some(ecs.archetypes().generation());
+        // Refresh cached resolved count after any structural writes/removals.
+        if execution.writes > 0 || execution.removed > 0 {
+            self.counts[2] = self
+                .check_resolved
+                .as_mut()
+                .unwrap()
+                .iter(ecs)
+                .len();
+            self.counts[1] = self
+                .check_bound
+                .as_mut()
+                .unwrap()
+                .iter(ecs)
+                .len();
+        }
+        execution
+    }
+}
+
+/// Type-erased registry of all `BindingTarget` component adapters active in a World.
+/// Arbitrary components register via `register::<C>()` without editing `binding/`.
+#[derive(Default)]
+pub struct TargetRegistry {
+    adapters: Vec<Box<dyn TargetAdapter>>,
+    by_key: HashMap<&'static str, usize>,
+}
+
+impl TargetRegistry {
+    pub fn register<C: BindingTarget>(&mut self) {
+        if self.by_key.contains_key(C::KEY) {
+            return;
+        }
+        assert!(
+            self.adapters.len() < 64,
+            "TargetRegistry supports at most 64 BindingTarget component types"
+        );
+        let id = self.adapters.len();
+        self.adapters
+            .push(Box::new(TypedTargetAdapter::<C>::default()));
+        self.by_key.insert(C::KEY, id);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.adapters.is_empty()
+    }
+
+    pub(crate) fn bit(&self, key: &str) -> u64 {
+        self.by_key.get(key).map_or(0, |&id| 1u64 << id)
+    }
+
+    pub(crate) fn available_mask(&self, ecs: &EcsWorld, entity: Entity) -> u64 {
+        let mut mask = 0u64;
+        for (i, adapter) in self.adapters.iter().enumerate() {
+            if adapter.has_component(ecs, entity) {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn default_sample_mode(&self, ecs: &EcsWorld, entity: Entity) -> VolumeSampleMode {
+        for adapter in &self.adapters {
+            if adapter.default_sample_mode(ecs, entity) == Some(VolumeSampleMode::World) {
+                return VolumeSampleMode::World;
+            }
+        }
+        VolumeSampleMode::SelfEntity
+    }
+
+    pub(crate) fn availability_changed(&mut self, ecs: &mut EcsWorld, last_tick: Tick) -> bool {
+        let mut dirty = false;
+        for adapter in &mut self.adapters {
+            dirty |= adapter.availability_changed(ecs, last_tick);
+        }
+        dirty
+    }
+
+    pub(crate) fn install_mask(
+        &mut self,
+        ecs: &mut EcsWorld,
+        target: Entity,
+        table: &CompiledTable,
+        resolution: &Resolution<BindingOwner, SampleId>,
+        mask: u64,
+        mut on_result: impl FnMut(Result<bool>),
+    ) {
+        for (i, adapter) in self.adapters.iter_mut().enumerate() {
+            if mask & (1u64 << i) != 0 {
+                on_result(adapter.install(ecs, target, table, resolution));
+            }
+        }
+    }
+
+    pub(crate) fn remove_all(&mut self, ecs: &mut EcsWorld, targets: &[Entity]) {
+        for adapter in &mut self.adapters {
+            adapter.remove_all(ecs, targets);
+        }
+    }
+
+    pub(crate) fn clear_programs(&mut self) {
+        for adapter in &mut self.adapters {
+            adapter.clear_programs();
+        }
+    }
+
+    pub(crate) fn program_count(&self) -> usize {
+        self.adapters.iter().map(|a| a.program_count()).sum()
+    }
+
+    pub(crate) fn execute_all(
+        &mut self,
+        ecs: &mut EcsWorld,
+        ctx: &ExecutionContext<'_>,
+        sampler: &mut dyn BindingSampler,
+        mut on_batch: impl FnMut(&'static str, Execution),
+    ) {
+        for adapter in &mut self.adapters {
+            let key = adapter.key();
+            let execution = adapter.execute(ecs, ctx, sampler);
+            on_batch(key, execution);
+        }
+    }
 }

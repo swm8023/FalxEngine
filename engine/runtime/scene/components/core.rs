@@ -65,7 +65,7 @@ pub struct Hierarchy {
 #[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[component(summary_tick)]
 #[falx(
-    validate_binding = crate::binding::validate_transform,
+    validate_binding = crate::scene::components::volume_bindings::validate_transform,
     key = "falx.transform",
     column(check = Pose::valid),
     label = "Transform",
@@ -439,7 +439,9 @@ impl PlanarReflection {
 /// 场景实时光源（支持方向光、点光源、聚光灯与矩形面光源）
 #[derive(FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(component = crate::scene::Light,
-    wrapped, validate_binding = crate::binding::validate_light,
+    wrapped,
+    validate_binding = crate::scene::components::volume_bindings::validate_light,
+    default_sample_mode = crate::scene::components::volume_bindings::light_default_sample_mode,
     key = "falx.light",
     column(check = LightSpec::valid_column),
     addable,
@@ -726,7 +728,7 @@ fn default_far() -> f32 {
 /// 控制天空盒 HDRI/IBL 环境照明、基础环境光与局部盒式反射探针
 #[derive(FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(component = crate::scene::Environment,
-    validate_binding = crate::binding::validate_environment,
+    validate_binding = crate::scene::components::volume_bindings::validate_environment,
     key = "falx.environment",
     addable,
     label = "Environment & IBL",

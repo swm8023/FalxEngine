@@ -62,8 +62,7 @@ fn volume_simulate_advances_root_clock_once_for_two_views() {
 use super::*;
 use crate::{
     binding::{
-        BindingDeclaration, BindingRule, LightProfile, NativeProfile, Resolved, TargetKey,
-        VolumeBinding,
+        BindingDeclaration, BindingRule, NativeProfile, Resolved, TargetKey, VolumeBinding,
     },
     ecs::{DetectChanges, Entity},
     environment::{
@@ -81,6 +80,7 @@ use crate::{
         Camera, Environment, Light, SoftEntityRef, Volume, VolumeFallback, VolumeListener,
         VolumeProfileBinding, VolumeSampleMode, VolumeShape, VolumeShapeKind, World,
         WorldTransform,
+        components::{LightProfile, volume_bindings},
     },
 };
 use glam::{Quat, Vec3};
@@ -1092,7 +1092,7 @@ fn volume_holder_destruction_view_close_and_behavior_end_restore_the_current_bas
 fn volume_registry_swap_validates_live_routes_before_replacing_slots() {
     let mut app = scene(vec![source(1, 0., Some(1), None)]);
     let key = TypeKey::Native("game.street".into());
-    let mut definition = crate::binding::definitions().remove(0);
+    let mut definition = volume_bindings::definitions().remove(0);
     definition.key = key.clone();
     let mut project = VolumeRegistry {
         definitions: vec![definition],

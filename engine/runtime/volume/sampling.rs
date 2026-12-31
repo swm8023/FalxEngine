@@ -109,7 +109,7 @@ struct LocalKey {
 
 /// Summary of what changed on this frame so binding execution can skip clean targets.
 #[derive(Default, Clone, Debug)]
-pub(super) struct FrameInvalidation {
+pub(crate) struct FrameInvalidation {
     pub full: bool,
     pub weather_changed: bool,
     pub hour_changed: bool,

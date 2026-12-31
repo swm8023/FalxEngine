@@ -10,6 +10,14 @@ use crate::{
 use glam::{EulerRot, Quat};
 use serde::Serialize;
 
+pub const NUMERIC: &[Operation] = &[
+    Operation::Override,
+    Operation::Add,
+    Operation::Multiply,
+    Operation::Lerp,
+];
+pub const ROTATION: &[Operation] = &[Operation::Override, Operation::Lerp];
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct FieldMeta {
     pub key: &'static str,

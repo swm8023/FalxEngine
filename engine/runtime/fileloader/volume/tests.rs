@@ -12,8 +12,9 @@ use std::sync::Arc;
 #[test]
 fn volume_builtin_groups_resolve_with_or_without_authored_profiles() {
     use crate::{
-        binding::{LightProfile, NativeProfile},
+        binding::NativeProfile,
         environment::render_params::{GlobalRenderSlots, PostProcessSlots},
+        scene::components::LightProfile,
     };
     let registry = VolumeRegistry::builtins();
     let street = VolumeSource::Profile(Profile {

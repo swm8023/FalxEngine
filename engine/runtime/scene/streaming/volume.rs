@@ -2,7 +2,7 @@
 use super::demand;
 mod index;
 use crate::{
-    ecs::{Component, Entity},
+    ecs::{Component, DetectChanges, EcsWorld, Entity, Ref, Tick, prelude::ContiguousRef, query::QueryState},
     foundation::math::Vec3,
     scene::{
         Camera, EntityHandle, SoftEntityRef, Volume, VolumeListener, VolumeSampleMode, VolumeShape,
@@ -48,7 +48,77 @@ pub struct VolumeSamplePoint {
     pub fallback: Option<VolumeFallback>,
 }
 
+/// Tracks whether any `WorldTransform` or `Camera` changed in O(archetypes)
+/// without exposing concrete `Camera`/`WorldTransform` types to `binding/`.
+#[derive(Default)]
+pub(crate) struct PositionTracker {
+    transforms: Option<QueryState<Ref<'static, WorldTransform>>>,
+    cameras: Option<QueryState<Ref<'static, Camera>>>,
+    counts: [usize; 2],
+}
+
+impl PositionTracker {
+    pub fn any_changed(&mut self, ecs: &mut EcsWorld, last_tick: Tick) -> bool {
+        if self.transforms.is_none() {
+            self.transforms = Some(ecs.query());
+            self.cameras = Some(ecs.query());
+        }
+        let transforms = self.transforms.as_mut().unwrap();
+        let cameras = self.cameras.as_mut().unwrap();
+        let counts = &mut self.counts;
+        ecs.last_change_tick_scope(last_tick, |ecs| {
+            fn check<T: Component>(
+                query: &mut QueryState<Ref<'static, T>>,
+                ecs: &EcsWorld,
+                prev: &mut usize,
+            ) -> bool {
+                let mut count = 0usize;
+                let mut changed = false;
+                if let Ok(tables) = query.contiguous_iter(ecs) {
+                    for col in tables {
+                        let (values, ticks) = ContiguousRef::split(col);
+                        count += values.len();
+                        if !changed && ticks.summary_tick_is_changed() != Some(false) {
+                            changed = true;
+                        }
+                    }
+                } else {
+                    for item in query.iter(ecs) {
+                        count += 1;
+                        if !changed && item.is_changed() {
+                            changed = true;
+                        }
+                    }
+                }
+                let diff = count != *prev;
+                *prev = count;
+                changed || diff
+            }
+            let t = check(transforms, ecs, &mut counts[0]);
+            let c = check(cameras, ecs, &mut counts[1]);
+            t || c
+        })
+    }
+}
+
 impl World {
+    /// Resolves a listener sample point using explicit `VolumeListener` if present,
+    /// otherwise falling back to `default_mode` supplied by the registered binding targets.
+    pub(crate) fn volume_listener_point_with(
+        &self,
+        target: EntityHandle,
+        default_mode: VolumeSampleMode,
+    ) -> Option<VolumeSamplePoint> {
+        if let Some(listener) = self.ecs.get::<VolumeListener>(target.entity) {
+            return self.volume_sample_point(target, listener);
+        }
+        let listener = VolumeListener {
+            mode: default_mode,
+            ..VolumeListener::default()
+        };
+        self.volume_sample_point(target, &listener)
+    }
+
     /// Recheck cached handles against world, entity generation and all three
     /// streaming gates. Unmounted and preloaded entities cannot participate.
     pub fn active_volume_entity(&self, handle: EntityHandle) -> Option<Entity> {

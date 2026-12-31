@@ -229,6 +229,7 @@ impl Default for Environment {
 }
 
 #[derive(Component, Debug, Clone, Copy)]
+#[component(summary_tick)]
 pub struct Camera {
     pub pose: CameraPose,
     pub pipeline: PipelineId,

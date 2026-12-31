@@ -6,6 +6,7 @@ pub mod mesh_definition;
 mod persistence;
 pub mod streaming;
 pub mod volume;
+pub mod volume_bindings;
 
 pub use crate::binding::VolumeBinding;
 pub use crate::scene::{Camera, Environment, Light, MeshRenderer, Name, Visibility};
@@ -13,6 +14,7 @@ pub use core::*;
 pub use mesh_definition::*;
 pub use streaming::*;
 pub use volume::*;
+pub use volume_bindings::LightProfile;
 
 use crate::ecs::{EcsWorld, Entity};
 use crate::environment::EnvironmentSettings;

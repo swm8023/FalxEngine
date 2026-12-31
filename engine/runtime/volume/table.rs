@@ -27,6 +27,9 @@ impl GroupId {
     pub fn generation(self) -> u64 {
         self.generation
     }
+    pub(crate) fn index(self) -> usize {
+        self.index
+    }
 }
 
 /// Resolved once when binding. Slot<Value> is the checked dynamic equivalent.

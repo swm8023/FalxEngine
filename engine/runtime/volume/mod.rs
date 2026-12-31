@@ -30,6 +30,7 @@ pub use evaluate::{
 pub use frame::{BindingTrace, Volumes};
 pub(crate) use frame::{begin, init, init_root, install_gameplay, publish, release, retire_gameplay};
 pub use overrides::Overrides;
+pub(crate) use sampling::FrameInvalidation;
 pub use sampling::{VolumeStats, VolumeTrace};
 pub use schema::*;
 pub use table::{Baseline, CompiledTable, GroupId, Slot};
