@@ -24,6 +24,7 @@ pub const PRIORITY_LOW: u8 = 3;
 
 /// Marks which streaming cell owns an entity inside a persistent `World`.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[component(summary_tick)]
 pub struct CellMembership(pub CellId);
 
 /// Runtime streaming source component (attached to cameras, player anchors, or editor viewport).

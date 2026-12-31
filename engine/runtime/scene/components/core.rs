@@ -63,6 +63,7 @@ pub struct Hierarchy {
 /// 控制实体的局部空间位置、欧拉旋转与缩放
 #[repr(C)]
 #[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[component(summary_tick)]
 #[falx(
     validate_binding = crate::binding::validate_transform,
     key = "falx.transform",

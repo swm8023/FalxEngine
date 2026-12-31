@@ -2313,3 +2313,103 @@ fn volume_declarations_follow_repeated_level_activity_and_detached_target() {
     );
     assert_eq!(w.ecs.resource::<WorldClock>().hour(), 4.);
 }
+
+#[test]
+fn mounted_files_mount_revision_and_reverse_lookup_track_mounts_unmounts_and_forgets() {
+    let mut world = World::new(WorldId(1));
+    let store = AssetStore::default();
+    let rev0 = world.mount_revision();
+
+    let mut mounted_ids = Vec::new();
+    for c in 1..=5u32 {
+        let mut ents = Vec::new();
+        for j in 0..3u32 {
+            let sid = c * 100 + j;
+            let mut r = Record::new(sid);
+            r.put(DisplayName {
+                value: format!("c{c}_e{j}"),
+            });
+            r.put(Hierarchy {
+                parent: None,
+                order: j,
+            });
+            r.put(Pose::default());
+            ents.push(r);
+        }
+        let cell_asset = CellAsset {
+            name: format!("cell_{c}"),
+            cell_id: CellId(c),
+            entities: ents,
+            ..Default::default()
+        };
+        let spawned = world.mount_cell(&cell_asset, &store, TargetId(1)).unwrap();
+        mounted_ids.push(spawned);
+    }
+    let rev1 = world.mount_revision();
+    assert!(rev1 > rev0);
+
+    // O(1) reverse lookup resolves every entity across all 5 mounted cells.
+    for c in 1..=5u32 {
+        for j in 0..3u32 {
+            let sid = c * 100 + j;
+            let expected = mounted_ids[(c - 1) as usize][j as usize];
+            assert_eq!(world.resolve_instance_path(&[sid]), Some(expected));
+            assert_eq!(
+                world.resolve_file_entity(mounted_ids[0][0], sid),
+                Some(expected)
+            );
+        }
+    }
+
+    // Unmount cell 3: mount_revision increments and cell 3 entities disappear.
+    world.unmount_cell(CellId(3), None);
+    let rev2 = world.mount_revision();
+    assert!(rev2 > rev1);
+    for j in 0..3u32 {
+        assert_eq!(world.resolve_instance_path(&[300 + j]), None);
+    }
+    assert_eq!(world.resolve_instance_path(&[200]), Some(mounted_ids[1][0]));
+
+    // Remount cell 3: new entity handles resolve properly.
+    let mut remount_ents = Vec::new();
+    for j in 0..3u32 {
+        let mut r = Record::new(300 + j);
+        r.put(DisplayName {
+            value: format!("c3_re_{j}"),
+        });
+        r.put(Hierarchy {
+            parent: None,
+            order: j,
+        });
+        r.put(Pose::default());
+        remount_ents.push(r);
+    }
+    let remounted = world
+        .mount_cell(
+            &CellAsset {
+                name: "cell_3".into(),
+                cell_id: CellId(3),
+                entities: remount_ents,
+                ..Default::default()
+            },
+            &store,
+            TargetId(1),
+        )
+        .unwrap();
+    let rev3 = world.mount_revision();
+    assert!(rev3 > rev2);
+    for j in 0..3u32 {
+        assert_eq!(
+            world.resolve_instance_path(&[300 + j]),
+            Some(remounted[j as usize])
+        );
+    }
+
+    // Despawn one entity in cell 2: mount_revision increments and only that entity is gone.
+    world.despawn_entity_tree(mounted_ids[1][1], None);
+    let rev4 = world.mount_revision();
+    assert!(rev4 > rev3);
+    assert_eq!(world.resolve_instance_path(&[201]), None);
+    assert_eq!(world.resolve_instance_path(&[200]), Some(mounted_ids[1][0]));
+    assert_eq!(world.resolve_instance_path(&[202]), Some(mounted_ids[1][2]));
+}

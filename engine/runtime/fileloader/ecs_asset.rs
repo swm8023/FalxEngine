@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Component, Clone, Copy, Debug)]
+#[component(summary_tick)]
 pub struct PersistentId(pub u32);
 
 pub trait FalxComponent: Component {

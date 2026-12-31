@@ -21,6 +21,65 @@ pub struct WeightedSource<'a> {
     pub variants: &'a [(&'a str, AssetUid)],
 }
 
+/// Zero-allocation source reference borrowing pre-flattened weather variants from `Index`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndexedSource<'a> {
+    pub weight: f32,
+    pub default: Option<AssetUid>,
+    pub variants: &'a [(Box<str>, AssetUid)],
+}
+
+trait SourceInput {
+    fn key(&self) -> &str;
+    fn weight(&self) -> f32;
+    fn default_profile(&self) -> Option<AssetUid>;
+    fn variant_for(&self, weather: &str) -> Option<AssetUid>;
+}
+
+impl SourceInput for WeightedSource<'_> {
+    #[inline]
+    fn key(&self) -> &str {
+        self.key
+    }
+    #[inline]
+    fn weight(&self) -> f32 {
+        self.weight
+    }
+    #[inline]
+    fn default_profile(&self) -> Option<AssetUid> {
+        self.default
+    }
+    #[inline]
+    fn variant_for(&self, weather: &str) -> Option<AssetUid> {
+        self.variants
+            .iter()
+            .find(|(k, _)| *k == weather)
+            .map(|(_, uid)| *uid)
+    }
+}
+
+impl SourceInput for IndexedSource<'_> {
+    #[inline]
+    fn key(&self) -> &str {
+        "<indexed>"
+    }
+    #[inline]
+    fn weight(&self) -> f32 {
+        self.weight
+    }
+    #[inline]
+    fn default_profile(&self) -> Option<AssetUid> {
+        self.default
+    }
+    #[inline]
+    fn variant_for(&self, weather: &str) -> Option<AssetUid> {
+        self.variants
+            .iter()
+            .find(|(k, _)| k.as_ref() == weather)
+            .map(|(_, uid)| *uid)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     Default,
@@ -399,6 +458,56 @@ impl<'a> Evaluator<'a> {
         prefix: &GlobalPrefix,
         locals: &[WeightedSource<'_>],
     ) -> Result<Snapshot> {
+        self.evaluate_from_impl(prefix, locals)
+    }
+
+    pub(crate) fn global_prefix_indexed(
+        &mut self,
+        base: &Baseline,
+        globals: &[IndexedSource<'_>],
+    ) -> Result<GlobalPrefix> {
+        debug_assert_eq!(self.trace, TraceMode::Off);
+        let mut branches = self.start(base)?;
+        self.apply_sparse_sources(base.group, &mut branches, globals)?;
+        Ok(GlobalPrefix {
+            group: base.group,
+            data_revision: self.table.data_revision(),
+            hour: self.hour,
+            weather: self.weather.clone(),
+            readiness: self.readiness,
+            trace: self.trace,
+            baseline: None,
+            branches,
+        })
+    }
+
+    pub(crate) fn evaluate_from_indexed(
+        &mut self,
+        prefix: &GlobalPrefix,
+        locals: &[IndexedSource<'_>],
+    ) -> Result<Snapshot> {
+        ensure(
+            prefix.group.generation == self.table.layout_generation()
+                && prefix.data_revision == self.table.data_revision()
+                && prefix.hour == self.hour
+                && prefix.weather == *self.weather
+                && prefix.readiness == self.readiness
+                && prefix.trace == self.trace
+                && self.trace == TraceMode::Off,
+            "stale global volume prefix",
+        )?;
+        let mut branches = prefix.branches.clone();
+        if !locals.is_empty() {
+            self.apply_sparse_sources(prefix.group, &mut branches, locals)?;
+        }
+        self.finish(prefix.group, branches, None)
+    }
+
+    fn evaluate_from_impl(
+        &mut self,
+        prefix: &GlobalPrefix,
+        locals: &[WeightedSource<'_>],
+    ) -> Result<Snapshot> {
         ensure(
             prefix.group.generation == self.table.layout_generation()
                 && prefix.data_revision == self.table.data_revision()
@@ -470,6 +579,59 @@ impl<'a> Evaluator<'a> {
         prefix: &SlotGlobalPrefix,
         locals: &[WeightedSource<'_>],
     ) -> Result<SlotSnapshot> {
+        self.evaluate_slot_from_sources(prefix, locals)
+    }
+
+    pub(crate) fn slot_global_prefix_indexed(
+        &mut self,
+        slot: Slot<Value>,
+        base: &Value,
+        globals: &[IndexedSource<'_>],
+    ) -> Result<SlotGlobalPrefix> {
+        self.slot_global_prefix_sources(slot, base, globals)
+    }
+
+    pub(crate) fn evaluate_slot_from_indexed(
+        &mut self,
+        prefix: &SlotGlobalPrefix,
+        locals: &[IndexedSource<'_>],
+    ) -> Result<SlotSnapshot> {
+        self.evaluate_slot_from_sources(prefix, locals)
+    }
+
+    fn slot_global_prefix_sources<S: SourceInput>(
+        &mut self,
+        slot: Slot<Value>,
+        base: &Value,
+        globals: &[S],
+    ) -> Result<SlotGlobalPrefix> {
+        let field = self.table.field(slot)?;
+        field
+            .validate_value(base)
+            .map_err(|e| Error(format!("baseline field '{}': {e}", field.key)))?;
+        let mut branches = InlineBranches::new(
+            self.weather.iter().len(),
+            State {
+                value: Sample::from_validated(field, base),
+                contributed: false,
+            },
+        );
+        self.apply_slot(slot, branches.as_mut_slice(), globals)?;
+        Ok(SlotGlobalPrefix {
+            slot,
+            data_revision: self.table.data_revision(),
+            hour: self.hour,
+            weather: self.weather.clone(),
+            readiness: self.readiness,
+            branches,
+        })
+    }
+
+    fn evaluate_slot_from_sources<S: SourceInput>(
+        &mut self,
+        prefix: &SlotGlobalPrefix,
+        locals: &[S],
+    ) -> Result<SlotSnapshot> {
         ensure(
             prefix.slot.generation() == self.table.layout_generation()
                 && prefix.data_revision == self.table.data_revision()
@@ -507,6 +669,39 @@ impl<'a> Evaluator<'a> {
         slot: Slot<Value>,
         globals: &[WeightedSource<'_>],
     ) -> Result<AffineGlobalPrefix> {
+        self.affine_global_prefix_sources(slot, globals)
+    }
+
+    /// Completes affine evaluation from an `AffineGlobalPrefix` and local sources.
+    pub fn evaluate_slot_affine_from(
+        &mut self,
+        prefix: &AffineGlobalPrefix,
+        locals: &[WeightedSource<'_>],
+    ) -> Result<AffineSample> {
+        self.evaluate_slot_affine_from_sources(prefix, locals)
+    }
+
+    pub(crate) fn affine_global_prefix_indexed(
+        &mut self,
+        slot: Slot<Value>,
+        globals: &[IndexedSource<'_>],
+    ) -> Result<AffineGlobalPrefix> {
+        self.affine_global_prefix_sources(slot, globals)
+    }
+
+    pub(crate) fn evaluate_slot_affine_from_indexed(
+        &mut self,
+        prefix: &AffineGlobalPrefix,
+        locals: &[IndexedSource<'_>],
+    ) -> Result<AffineSample> {
+        self.evaluate_slot_affine_from_sources(prefix, locals)
+    }
+
+    fn affine_global_prefix_sources<S: SourceInput>(
+        &mut self,
+        slot: Slot<Value>,
+        globals: &[S],
+    ) -> Result<AffineGlobalPrefix> {
         let field = self.table.field(slot)?;
         ensure(
             field.kind().linear(),
@@ -523,11 +718,10 @@ impl<'a> Evaluator<'a> {
         })
     }
 
-    /// Completes affine evaluation from an `AffineGlobalPrefix` and local sources.
-    pub fn evaluate_slot_affine_from(
+    fn evaluate_slot_affine_from_sources<S: SourceInput>(
         &mut self,
         prefix: &AffineGlobalPrefix,
-        locals: &[WeightedSource<'_>],
+        locals: &[S],
     ) -> Result<AffineSample> {
         ensure(
             prefix.slot.generation() == self.table.layout_generation()
@@ -587,7 +781,7 @@ impl<'a> Evaluator<'a> {
         sources: &[WeightedSource<'_>],
     ) -> Result<()> {
         match self.trace {
-            TraceMode::Off => self.apply_sparse(group, branches, sources),
+            TraceMode::Off => self.apply_sparse_sources(group, branches, sources),
             TraceMode::All => self.apply_traced_all(group, branches, sources),
             TraceMode::Slot(target_idx) => {
                 self.apply_traced_slot(group, branches, sources, target_idx)
@@ -595,31 +789,31 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn apply_sparse(
+    fn apply_sparse_sources<S: SourceInput>(
         &mut self,
         group: GroupId,
         branches: &mut [Branch],
-        sources: &[WeightedSource<'_>],
+        sources: &[S],
     ) -> Result<()> {
         let table = self.table;
         let ready = self.ready;
         for source in sources {
-            if !source.weight.is_finite() {
-                return Err(Error(format!("volume '{}': non-finite weight", source.key)));
+            let raw_weight = source.weight();
+            if !raw_weight.is_finite() {
+                return Err(Error(format!(
+                    "volume '{}': non-finite weight",
+                    source.key()
+                )));
             }
-            let weight = source.weight.clamp(0., 1.);
+            let weight = raw_weight.clamp(0., 1.);
             if weight == 0. {
                 continue;
             }
             let defaults = source
-                .default
+                .default_profile()
                 .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group.index));
             for ((weather, _), branch) in self.weather.iter().zip(branches.iter_mut()) {
-                let variant = source
-                    .variants
-                    .iter()
-                    .find(|(key, _)| *key == weather)
-                    .map(|(_, uid)| *uid);
+                let variant = source.variant_for(weather);
                 let pending = variant.is_some_and(|id| !table.profiles.contains_key(&id));
                 if pending {
                     continue;
@@ -854,34 +1048,34 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn apply_slot(
+    fn apply_slot<S: SourceInput>(
         &mut self,
         slot: Slot<Value>,
         branches: &mut [State],
-        sources: &[WeightedSource<'_>],
+        sources: &[S],
     ) -> Result<()> {
         let table = self.table;
         let group_idx = slot.group.index;
         let field_idx = slot.index;
         let ready = self.ready;
         for source in sources {
-            if !source.weight.is_finite() {
-                return Err(Error(format!("volume '{}': non-finite weight", source.key)));
+            let raw_weight = source.weight();
+            if !raw_weight.is_finite() {
+                return Err(Error(format!(
+                    "volume '{}': non-finite weight",
+                    source.key()
+                )));
             }
-            let weight = source.weight.clamp(0., 1.);
+            let weight = raw_weight.clamp(0., 1.);
             if weight == 0. {
                 continue;
             }
             let default_input = source
-                .default
+                .default_profile()
                 .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group_idx))
                 .and_then(|g| g.enabled_input(field_idx));
             for ((weather, _), state) in self.weather.iter().zip(branches.iter_mut()) {
-                let variant = source
-                    .variants
-                    .iter()
-                    .find(|(key, _)| *key == weather)
-                    .map(|(_, uid)| *uid);
+                let variant = source.variant_for(weather);
                 let pending = variant.is_some_and(|id| !table.profiles.contains_key(&id));
                 if pending {
                     continue;
@@ -899,33 +1093,33 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn apply_slot_affine(
+    fn apply_slot_affine<S: SourceInput>(
         &mut self,
         slot: Slot<Value>,
         branches: &mut [AffineSample],
-        sources: &[WeightedSource<'_>],
+        sources: &[S],
     ) -> Result<()> {
         let table = self.table;
         let group_idx = slot.group.index;
         let field_idx = slot.index;
         for source in sources {
-            if !source.weight.is_finite() {
-                return Err(Error(format!("volume '{}': non-finite weight", source.key)));
+            let raw_weight = source.weight();
+            if !raw_weight.is_finite() {
+                return Err(Error(format!(
+                    "volume '{}': non-finite weight",
+                    source.key()
+                )));
             }
-            let weight = source.weight.clamp(0., 1.);
+            let weight = raw_weight.clamp(0., 1.);
             if weight == 0. {
                 continue;
             }
             let default_input = source
-                .default
+                .default_profile()
                 .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group_idx))
                 .and_then(|g| g.enabled_input(field_idx));
             for ((weather, _), affine) in self.weather.iter().zip(branches.iter_mut()) {
-                let variant = source
-                    .variants
-                    .iter()
-                    .find(|(key, _)| *key == weather)
-                    .map(|(_, uid)| *uid);
+                let variant = source.variant_for(weather);
                 let pending = variant.is_some_and(|id| !table.profiles.contains_key(&id));
                 if pending {
                     continue;

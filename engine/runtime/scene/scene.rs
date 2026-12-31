@@ -116,6 +116,7 @@ struct FilePlacement<'a> {
 
 /// World-space affine map. In particular, Affine3A would round this up to 64 bytes.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
+#[component(summary_tick)]
 #[repr(transparent)]
 pub struct WorldTransform {
     pub model: Affine3,
@@ -195,10 +196,12 @@ impl GlobalRenderParams {
 }
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[component(summary_tick)]
 #[serde(transparent)]
 pub struct Light(pub LightData);
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[component(summary_tick)]
 #[serde(
     from = "components::EnvironmentSpec",
     into = "components::EnvironmentSpec"

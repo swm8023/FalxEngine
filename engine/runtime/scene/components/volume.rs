@@ -27,6 +27,7 @@ pub enum VolumeFalloff {
 
 /// An influence's blend distance is in world metres, independent of its transform.
 #[derive(Component, FalxComponent, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[component(summary_tick)]
 #[falx(key = "falx.volume", column(check = Volume::valid), addable, label = "Volume", category = "环境")]
 #[serde(default)]
 pub struct Volume {
@@ -68,6 +69,7 @@ pub enum VolumeShapeKind {
 
 /// Box and sphere are centred at the entity's local origin.
 #[derive(Component, FalxComponent, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[component(summary_tick)]
 #[falx(
     key = "falx.volume_shape",
     column(check = VolumeShape::valid_column),
@@ -98,6 +100,7 @@ impl Default for VolumeShape {
 #[derive(
     Component, FalxComponent, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[component(summary_tick)]
 #[falx(
     key = "falx.volume_profile_binding",
     column_with = crate::scene::components::columns::owned::<Self>(),
@@ -174,6 +177,7 @@ pub enum VolumeSampleMode {
 }
 
 #[derive(Component, FalxComponent, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[component(summary_tick)]
 #[falx(
     key = "falx.volume_listener",
     column_with = crate::scene::components::columns::owned::<Self>(),

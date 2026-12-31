@@ -163,11 +163,82 @@ pub(crate) struct MountedFiles {
     root: AssetUid,
     editing: bool,
     last_instance: u64,
+    mount_revision: u64,
     next_cell: u32,
     next_group: u32,
     mounted: BTreeMap<CellId, ActiveCell>,
+    source_lookup: HashMap<(Option<Entity>, u32), Entity>,
     placements: HashMap<Entity, Placement>,
     holds: HashMap<(Option<Entity>, StreamRequest), u32>,
+}
+
+impl MountedFiles {
+    pub(super) fn bump_mount_revision(&mut self) {
+        self.mount_revision = self.mount_revision.wrapping_add(1);
+    }
+
+    pub(super) fn insert_mounted(&mut self, id: CellId, cell: ActiveCell) {
+        if let Some(old) = self.mounted.insert(id, cell) {
+            for (&sid, &e) in &old.source_id_to_entity {
+                if self.source_lookup.get(&(old.placement, sid)) == Some(&e) {
+                    self.source_lookup.remove(&(old.placement, sid));
+                }
+            }
+        }
+        let inserted = &self.mounted[&id];
+        for (&sid, &e) in &inserted.source_id_to_entity {
+            self.source_lookup.insert((inserted.placement, sid), e);
+        }
+        self.bump_mount_revision();
+    }
+
+    pub(super) fn remove_mounted(&mut self, id: CellId) -> Option<ActiveCell> {
+        let cell = self.mounted.remove(&id)?;
+        for (&sid, &e) in &cell.source_id_to_entity {
+            if self.source_lookup.get(&(cell.placement, sid)) == Some(&e) {
+                self.source_lookup.remove(&(cell.placement, sid));
+            }
+        }
+        self.bump_mount_revision();
+        Some(cell)
+    }
+
+    pub(super) fn insert_mounted_entity(&mut self, id: CellId, source: u32, entity: Entity) {
+        if let Some(cell) = self.mounted.get_mut(&id) {
+            cell.source_id_to_entity.insert(source, entity);
+            self.source_lookup.insert((cell.placement, source), entity);
+        }
+        self.bump_mount_revision();
+    }
+
+    pub(super) fn remove_mounted_entity(&mut self, id: CellId, source: u32) {
+        if let Some(cell) = self.mounted.get_mut(&id)
+            && let Some(entity) = cell.source_id_to_entity.remove(&source)
+            && self.source_lookup.get(&(cell.placement, source)) == Some(&entity)
+        {
+            self.source_lookup.remove(&(cell.placement, source));
+        }
+        self.bump_mount_revision();
+    }
+
+    pub(super) fn forget_entities(&mut self, removed: &HashSet<Entity>) {
+        if removed.is_empty() {
+            return;
+        }
+        for cell in self.mounted.values_mut() {
+            let placement = cell.placement;
+            cell.source_id_to_entity.retain(|&sid, &mut entity| {
+                if removed.contains(&entity) {
+                    if self.source_lookup.get(&(placement, sid)) == Some(&entity) {
+                        self.source_lookup.remove(&(placement, sid));
+                    }
+                    return false;
+                }
+                true
+            });
+        }
+        self.bump_mount_revision();
+    }
 }
 
 #[derive(Default)]
@@ -180,7 +251,11 @@ pub(super) struct Holds {
 
 impl World {
     pub fn set_root_scene_uid(&mut self, uid: AssetUid) {
-        self.ecs.resource_mut::<MountedFiles>().root = uid;
+        let mut files = self.ecs.resource_mut::<MountedFiles>();
+        if files.root != uid {
+            files.root = uid;
+            files.bump_mount_revision();
+        }
     }
 
     /// Editor worlds mount source files even when Play has registered temporary
@@ -234,6 +309,10 @@ impl World {
         self.ecs.resource::<MountedFiles>().mounted.values()
     }
 
+    pub(crate) fn mount_revision(&self) -> u64 {
+        self.ecs.resource::<MountedFiles>().mount_revision
+    }
+
     pub(crate) fn mounted_entity_for_source(&self, id: CellId, source: u32) -> Option<Entity> {
         self.ecs
             .resource::<MountedFiles>()
@@ -245,10 +324,9 @@ impl World {
     }
 
     pub(crate) fn forget_mounted_entities(&mut self, removed: &HashSet<Entity>) {
-        for cell in self.ecs.resource_mut::<MountedFiles>().mounted.values_mut() {
-            cell.source_id_to_entity
-                .retain(|_, entity| !removed.contains(entity));
-        }
+        self.ecs
+            .resource_mut::<MountedFiles>()
+            .forget_entities(removed);
     }
 
     /// Retry just the failed entry and required Cell 0 of the requested instance.
@@ -316,11 +394,7 @@ impl World {
                 return Some(e);
             }
         }
-        files
-            .mounted
-            .values()
-            .filter(|c| c.placement == placement)
-            .find_map(|c| c.source_id_to_entity.get(&source_id).copied())
+        files.source_lookup.get(&(placement, source_id)).copied()
     }
 
     /// Source IDs along the path from the root; runtime Entity handles need
@@ -345,12 +419,28 @@ impl World {
     }
 
     pub fn resolve_instance_path(&self, path: &[u32]) -> Option<Entity> {
-        let mut placement = None;
-        if let Some(e) = self.detached_at(path) {
+        let files = self.ecs.resource::<MountedFiles>();
+        let has_detached = !files.edits.live.is_empty();
+        if has_detached
+            && let Some(e) = files
+                .edits
+                .live
+                .get(path)
+                .copied()
+                .filter(|&e| self.ecs.contains_entity(e))
+        {
             return Some(e);
         }
+        let mut placement = None;
         for (i, &id) in path.iter().enumerate() {
-            if let Some(e) = self.detached_at(&path[..=i]) {
+            if has_detached
+                && let Some(e) = files
+                    .edits
+                    .live
+                    .get(&path[..=i])
+                    .copied()
+                    .filter(|&e| self.ecs.contains_entity(e))
+            {
                 placement = Some(e);
                 continue;
             }
@@ -359,11 +449,8 @@ impl World {
             } else {
                 None
             };
-            placement = Some(entity.or_else(|| {
-                self.mounted_cells()
-                    .filter(|c| c.placement == placement)
-                    .find_map(|c| c.source_id_to_entity.get(&id).copied())
-            })?);
+            placement =
+                Some(entity.or_else(|| files.source_lookup.get(&(placement, id)).copied())?);
         }
         placement
     }
@@ -522,7 +609,7 @@ impl World {
     }
 
     pub(crate) fn take_mounted_cell(&mut self, id: CellId) -> Option<ActiveCell> {
-        self.ecs.resource_mut::<MountedFiles>().mounted.remove(&id)
+        self.ecs.resource_mut::<MountedFiles>().remove_mounted(id)
     }
 
     pub(crate) fn forget_placement(
@@ -905,7 +992,7 @@ impl World {
         let mut files = self.ecs.resource_mut::<MountedFiles>();
         files.last_instance += 1;
         let instance = files.last_instance;
-        files.mounted.insert(
+        files.insert_mounted(
             id,
             ActiveCell {
                 instance,
@@ -932,10 +1019,13 @@ impl World {
                 return;
             }
             cell.active = active;
-            cell.source_id_to_entity
+            let entities = cell
+                .source_id_to_entity
                 .values()
                 .copied()
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            files.bump_mount_revision();
+            entities
         };
         for entity in entities {
             if let Some(mut status) = self.ecs.get_mut::<LevelActivity>(entity) {

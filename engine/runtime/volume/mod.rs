@@ -22,6 +22,7 @@ mod track;
 mod value;
 
 pub use commands::{VolumeCommands, VolumeHandle, VolumeHolder, VolumeTarget};
+pub(crate) use evaluate::IndexedSource;
 pub use evaluate::{
     AffineGlobalPrefix, AffineSample, BranchTrace, Evaluator, FieldTrace, GlobalPrefix, Origin,
     Outcome, SlotGlobalPrefix, SlotSnapshot, Snapshot, TraceStep, WeightedSource,

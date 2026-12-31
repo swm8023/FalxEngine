@@ -38,6 +38,8 @@ pub struct Volumes {
     revision: u64,
     hour: f64,
     weather: Option<WeatherWeights>,
+    weather_variants_key: (u64, u64),
+    weather_variants: Vec<bool>,
     dt: f64,
     post: PostProcessSettings,
     globals: GlobalRenderParams,
@@ -421,9 +423,9 @@ impl Volumes {
             return Ok(());
         };
         let hour = world.ecs.resource::<WorldClock>().hour();
+        let weather_changed = self.weather.as_ref() != Some(weather.weights());
         let changed = commands.publish(world, &g.table, &mut self.layers, &mut self.diagnostics)
-            || self.revision != g.revision.get()
-            || self.weather.as_ref() != Some(weather.weights());
+            || self.revision != g.revision.get();
         let animated = (hour != self.hour).then_some(g.programs.animated.as_slice());
         self.revision = g.revision.get();
         self.hour = hour;
@@ -456,7 +458,13 @@ impl Volumes {
                 .refresh(world, &poses, &mut self.diagnostics);
             // Transfer the one World track cache across the spatial barrier.
             self.pose_cache.tracks = std::mem::take(&mut self.cache.tracks);
-            self.pose_cache.begin(changed, pose_changed, animated);
+            self.pose_cache.begin(
+                changed,
+                weather_changed,
+                pose_changed,
+                animated,
+                None,
+            );
             self.graph.prepare(
                 world,
                 &g.table,
@@ -495,8 +503,20 @@ impl Volumes {
         let spatial_changed = self
             .index
             .refresh(world, &HashMap::new(), &mut self.diagnostics);
-        self.cache
-            .begin(changed || bases_changed, spatial_changed, animated);
+        let variant_key = (g.table.data_revision(), self.index.revision());
+        if self.weather_variants_key != variant_key {
+            self.weather_variants = g
+                .table
+                .group_weather_variants(self.index.sources_with_variants());
+            self.weather_variants_key = variant_key;
+        }
+        self.cache.begin(
+            changed || bases_changed,
+            weather_changed,
+            spatial_changed,
+            animated,
+            Some(self.weather_variants.as_slice()),
+        );
         let inputs = Inputs {
             generation: g,
             index: &self.index,

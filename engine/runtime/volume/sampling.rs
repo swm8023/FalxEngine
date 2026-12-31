@@ -1,5 +1,6 @@
 use super::{
-    Baseline, Evaluator, GlobalPrefix, GroupId, Slot, Snapshot, TrackCache, Value, VolumeTarget,
+    AffineGlobalPrefix, AffineSample, Baseline, Evaluator, GlobalPrefix, GroupId, IndexedSource,
+    Slot, SlotGlobalPrefix, SlotSnapshot, Snapshot, TrackCache, Value, VolumeTarget,
     assets::Slots, commands::Layers,
 };
 use crate::{
@@ -8,9 +9,10 @@ use crate::{
     foundation::Result,
     scene::{
         VolumeSamplePoint,
-        streaming::volume::{Index, VolumeCandidate},
+        streaming::volume::{Index, QueryScratch, VolumeCandidate},
     },
 };
+use smallvec::SmallVec;
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,26 +46,45 @@ pub struct VolumeTrace {
 pub(super) enum Base {
     Consumer(GroupId),
     Binding(Slot<Value>, [u32; 4]),
+    Affine(Slot<Value>),
 }
 
 impl Base {
     fn group(self) -> GroupId {
         match self {
             Self::Consumer(group) => group,
-            Self::Binding(slot, _) => slot.group(),
+            Self::Binding(slot, _) | Self::Affine(slot) => slot.group(),
         }
     }
-    pub fn binding(slot: Slot<Value>, initial: &Value) -> Self {
+
+    pub fn value_bits(initial: &Value) -> [u32; 4] {
         let mut bits = [0; 4];
         match initial {
-            Value::Float(x) => bits[0] = x.to_bits(),
+            Value::Float(x) | Value::Angle(x) => bits[0] = x.to_bits(),
+            Value::Int(x) => bits[0] = *x as u32,
             Value::Color(v) | Value::Vec3(v) => bits[..3].copy_from_slice(&v.map(f32::to_bits)),
             Value::Quaternion(v) | Value::Vec4(v) => bits = v.map(f32::to_bits),
             Value::Vec2(v) => bits[..2].copy_from_slice(&v.map(f32::to_bits)),
             Value::Bool(v) => bits[0] = *v as u32,
-            _ => unreachable!("unsupported binding operand"),
+            Value::Resource(uid) => {
+                for (dst, chunk) in bits.iter_mut().zip(uid.0.chunks_exact(4)) {
+                    *dst = u32::from_le_bytes(chunk.try_into().unwrap());
+                }
+            }
+            Value::Enum(s) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                s.hash(&mut h);
+                let v = h.finish();
+                bits[0] = v as u32;
+                bits[1] = (v >> 32) as u32;
+            }
         }
-        Self::Binding(slot, bits)
+        bits
+    }
+
+    pub fn binding(slot: Slot<Value>, initial: &Value) -> Self {
+        Self::Binding(slot, Self::value_bits(initial))
     }
 }
 
@@ -73,18 +94,75 @@ struct GlobalKey {
     mask: u32,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-struct Key {
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+struct GlobalSampleKey {
     globals: GlobalKey,
-    position: Option<[u32; 3]>,
     scope: VolumeTarget,
+}
+
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+struct LocalKey {
+    globals: GlobalKey,
+    position: [u32; 3],
+    scope: VolumeTarget,
+}
+
+/// Summary of what changed on this frame so binding execution can skip clean targets.
+#[derive(Default, Clone, Debug)]
+pub(super) struct FrameInvalidation {
+    pub full: bool,
+    pub weather_changed: bool,
+    pub hour_changed: bool,
+    pub spatial_globals: u32,
+    pub spatial_locals: u32,
+    pub animated: Vec<bool>,
+    pub weather_variants: Vec<bool>,
+}
+
+impl FrameInvalidation {
+    pub fn group_dirty(&self, group_index: usize, layer_mask: u32, local: bool) -> bool {
+        if self.full {
+            return true;
+        }
+        if layer_mask & self.spatial_globals != 0 {
+            return true;
+        }
+        if local && layer_mask & self.spatial_locals != 0 {
+            return true;
+        }
+        if self.hour_changed && self.animated.get(group_index).copied().unwrap_or(true) {
+            return true;
+        }
+        if self.weather_changed
+            && self
+                .weather_variants
+                .get(group_index)
+                .copied()
+                .unwrap_or(true)
+        {
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Cache {
     pub tracks: TrackCache,
+    pub scratch: QueryScratch,
+    global_hits: Vec<(usize, f32)>,
+    // Full group caches
     prefixes: HashMap<GlobalKey, (u64, GlobalPrefix)>,
-    samples: HashMap<Key, (u64, Arc<Snapshot>)>,
+    global_samples: HashMap<GlobalSampleKey, (u64, Arc<Snapshot>)>,
+    local_samples: HashMap<LocalKey, (u64, Arc<Snapshot>)>,
+    // Single-slot caches
+    slot_prefixes: HashMap<GlobalKey, (u64, SlotGlobalPrefix)>,
+    global_slots: HashMap<GlobalSampleKey, (u64, SlotSnapshot)>,
+    local_slots: HashMap<LocalKey, (u64, SlotSnapshot)>,
+    // Affine linear single-slot caches (entity-base independent!)
+    affine_prefixes: HashMap<GlobalKey, (u64, AffineGlobalPrefix)>,
+    global_affines: HashMap<GlobalSampleKey, (u64, AffineSample)>,
+    local_affines: HashMap<LocalKey, (u64, AffineSample)>,
     frame: u64,
     tracks_before: u64,
 }
@@ -92,25 +170,59 @@ pub(super) struct Cache {
 impl Cache {
     pub fn begin(
         &mut self,
-        invalidate: bool,
+        full_invalidate: bool,
+        weather_changed: bool,
         (globals, locals): (u32, u32),
         animated: Option<&[bool]>,
+        weather_variants: Option<&[bool]>,
     ) {
         self.tracks_before = self.tracks.samples();
-        if invalidate {
+        if full_invalidate {
             self.prefixes.clear();
-            self.samples.clear();
+            self.global_samples.clear();
+            self.local_samples.clear();
+            self.slot_prefixes.clear();
+            self.global_slots.clear();
+            self.local_slots.clear();
+            self.affine_prefixes.clear();
+            self.global_affines.clear();
+            self.local_affines.clear();
         } else {
-            let keep = |key: GlobalKey| {
+            let keep_group = |key: GlobalKey| {
+                let g = key.base.group().index;
                 key.mask & globals == 0
-                    && !animated.is_some_and(|tracks| tracks[key.base.group().index])
+                    && !animated.is_some_and(|tracks| tracks.get(g).copied().unwrap_or(true))
+                    && !(weather_changed
+                        && weather_variants.is_none_or(|v| v.get(g).copied().unwrap_or(true)))
             };
-            self.prefixes
-                .retain(|key, (last, _)| *last == self.frame && keep(*key));
-            self.samples.retain(|key, (last, _)| {
-                *last == self.frame
-                    && keep(key.globals)
-                    && (key.position.is_none() || key.globals.mask & locals == 0)
+            if weather_changed {
+                // Evaluator validates exact weather weights on prefixes; drop prefixes
+                // while retaining final snapshots for groups unaffected by weather variants.
+                self.prefixes.clear();
+                self.slot_prefixes.clear();
+                self.affine_prefixes.clear();
+            } else {
+                self.prefixes
+                    .retain(|key, (last, _)| *last == self.frame && keep_group(*key));
+                self.slot_prefixes
+                    .retain(|key, (last, _)| *last == self.frame && keep_group(*key));
+                self.affine_prefixes
+                    .retain(|key, (last, _)| *last == self.frame && keep_group(*key));
+            }
+            self.global_samples
+                .retain(|key, (last, _)| *last == self.frame && keep_group(key.globals));
+            self.local_samples.retain(|key, (last, _)| {
+                *last == self.frame && keep_group(key.globals) && key.globals.mask & locals == 0
+            });
+            self.global_slots
+                .retain(|key, (last, _)| *last == self.frame && keep_group(key.globals));
+            self.local_slots.retain(|key, (last, _)| {
+                *last == self.frame && keep_group(key.globals) && key.globals.mask & locals == 0
+            });
+            self.global_affines
+                .retain(|key, (last, _)| *last == self.frame && keep_group(key.globals));
+            self.local_affines.retain(|key, (last, _)| {
+                *last == self.frame && keep_group(key.globals) && key.globals.mask & locals == 0
             });
         }
         self.frame += 1;
@@ -136,13 +248,23 @@ impl Inputs<'_> {
         point: VolumeSamplePoint,
         base: &Baseline,
     ) -> Result<VolumeTrace> {
+        self.trace_slot(target, point, base, None)
+    }
+
+    pub fn trace_slot(
+        &self,
+        target: VolumeTarget,
+        point: VolumeSamplePoint,
+        base: &Baseline,
+        slot: Option<usize>,
+    ) -> Result<VolumeTrace> {
         let g = self.generation;
-        let globals = self.index.candidates(point, false);
-        let locals = self.index.candidates(point, true);
+        let globals = self.index.trace_candidates(point, false);
+        let locals = self.index.trace_candidates(point, true);
         let mut tracks = TrackCache::default();
         let ready = |uid| g.resource_ready(uid);
         let mut evaluator = Evaluator::new(&g.table, &mut tracks, self.hour, self.weather)?
-            .traced()
+            .traced_slot(slot)
             .with_resources(g.revision.get(), &ready);
         if let Some(layers) = self.layers.values.get(&self.layers.scope(target)) {
             evaluator = evaluator.with_overrides(layers);
@@ -156,6 +278,15 @@ impl Inputs<'_> {
             candidates: globals.describe().chain(locals.describe()).collect(),
             sample,
         })
+    }
+
+    #[inline]
+    fn effective_hour(&self, group_index: usize) -> f64 {
+        if self.generation.programs.animated[group_index] {
+            self.hour
+        } else {
+            0.
+        }
     }
 
     pub fn sample(
@@ -172,12 +303,49 @@ impl Inputs<'_> {
             mask: point.layer_mask,
         };
         let scope = self.layers.scope(target);
-        let key = Key {
-            globals,
-            position: point.position.map(|p| p.to_array().map(f32::to_bits)),
-            scope,
-        };
-        if let Some((last, value)) = cache.samples.get_mut(&key) {
+        let pos_bits = point.position.map(|p| p.to_array().map(f32::to_bits));
+
+        // 1. Check direct local cache hit if position is present.
+        if let Some(position) = pos_bits {
+            let local_key = LocalKey {
+                globals,
+                position,
+                scope,
+            };
+            if let Some((last, value)) = cache.local_samples.get_mut(&local_key) {
+                if *last != cache.frame
+                    && let Some((used, _)) = cache.prefixes.get_mut(&globals)
+                {
+                    *used = cache.frame;
+                }
+                *last = cache.frame;
+                stats.cache_hits += 1;
+                return Ok(value.clone());
+            }
+            // Query BVH into reusable scratch; if zero local volumes hit, reuse global snapshot!
+            let dist_tests = self.index.query_locals_into(point, &mut cache.scratch);
+            stats.distance_tests += dist_tests;
+            stats.candidates += cache.scratch.hits.len();
+            if cache.scratch.hits.is_empty() {
+                return self.sample_global_only(cache, stats, globals, scope, base);
+            }
+            return self.sample_local_hits(cache, stats, globals, local_key, base);
+        }
+
+        // 2. World sampling (no position): use global snapshot cache directly.
+        self.sample_global_only(cache, stats, globals, scope, base)
+    }
+
+    fn sample_global_only(
+        &self,
+        cache: &mut Cache,
+        stats: &mut VolumeStats,
+        globals: GlobalKey,
+        scope: VolumeTarget,
+        base: &Baseline,
+    ) -> Result<Arc<Snapshot>> {
+        let global_key = GlobalSampleKey { globals, scope };
+        if let Some((last, value)) = cache.global_samples.get_mut(&global_key) {
             if *last != cache.frame
                 && let Some((used, _)) = cache.prefixes.get_mut(&globals)
             {
@@ -189,11 +357,7 @@ impl Inputs<'_> {
         }
         let g = self.generation;
         let ready = |uid| g.resource_ready(uid);
-        let hour = if g.programs.animated[base.group().index] {
-            self.hour
-        } else {
-            0.
-        };
+        let hour = self.effective_hour(base.group().index);
         let mut evaluator = Evaluator::new(&g.table, &mut cache.tracks, hour, self.weather)?
             .with_resources(g.revision.get(), &ready);
         if let Some(layers) = self.layers.values.get(&scope) {
@@ -202,21 +366,318 @@ impl Inputs<'_> {
         let (last, prefix) = match cache.prefixes.entry(globals) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let candidates = self.index.candidates(point, false);
-                let sources = candidates.weighted();
+                self.index
+                    .query_globals_into(globals.mask, &mut cache.global_hits);
+                let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                self.index
+                    .indexed_sources(false, &cache.global_hits, &mut sources);
                 stats.candidates += sources.len();
                 stats.prefixes += 1;
-                entry.insert((cache.frame, evaluator.global_prefix(base, &sources)?))
+                entry.insert((
+                    cache.frame,
+                    evaluator.global_prefix_indexed(base, &sources)?,
+                ))
             }
         };
         *last = cache.frame;
-        let locals = self.index.candidates(point, true);
-        let sources = locals.weighted();
-        stats.candidates += sources.len();
-        stats.distance_tests += sources.len();
         stats.samples += 1;
-        let sample = Arc::new(evaluator.evaluate_from(prefix, &sources)?);
-        cache.samples.insert(key, (cache.frame, sample.clone()));
+        let sample = Arc::new(evaluator.evaluate_from_indexed(prefix, &[])?);
+        cache
+            .global_samples
+            .insert(global_key, (cache.frame, sample.clone()));
         Ok(sample)
+    }
+
+    fn sample_local_hits(
+        &self,
+        cache: &mut Cache,
+        stats: &mut VolumeStats,
+        globals: GlobalKey,
+        local_key: LocalKey,
+        base: &Baseline,
+    ) -> Result<Arc<Snapshot>> {
+        let g = self.generation;
+        let ready = |uid| g.resource_ready(uid);
+        let hour = self.effective_hour(base.group().index);
+        let mut evaluator = Evaluator::new(&g.table, &mut cache.tracks, hour, self.weather)?
+            .with_resources(g.revision.get(), &ready);
+        if let Some(layers) = self.layers.values.get(&local_key.scope) {
+            evaluator = evaluator.with_overrides(layers);
+        }
+        let (last, prefix) = match cache.prefixes.entry(globals) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.index
+                    .query_globals_into(globals.mask, &mut cache.global_hits);
+                let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                self.index
+                    .indexed_sources(false, &cache.global_hits, &mut sources);
+                stats.candidates += sources.len();
+                stats.prefixes += 1;
+                entry.insert((
+                    cache.frame,
+                    evaluator.global_prefix_indexed(base, &sources)?,
+                ))
+            }
+        };
+        *last = cache.frame;
+        let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+        self.index
+            .indexed_sources(true, &cache.scratch.hits, &mut local_sources);
+        stats.samples += 1;
+        let sample = Arc::new(evaluator.evaluate_from_indexed(prefix, &local_sources)?);
+        cache
+            .local_samples
+            .insert(local_key, (cache.frame, sample.clone()));
+        Ok(sample)
+    }
+
+    /// Single-slot cached sampling (used by bindings and Gameplay point queries).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_slot(
+        &self,
+        cache: &mut Cache,
+        stats: &mut VolumeStats,
+        target: VolumeTarget,
+        point: VolumeSamplePoint,
+        slot: Slot<Value>,
+        base: &Value,
+    ) -> Result<SlotSnapshot> {
+        let globals = GlobalKey {
+            base: Base::binding(slot, base),
+            mask: point.layer_mask,
+        };
+        let scope = self.layers.scope(target);
+        if let Some(position) = point.position.map(|p| p.to_array().map(f32::to_bits)) {
+            let local_key = LocalKey {
+                globals,
+                position,
+                scope,
+            };
+            if let Some((last, value)) = cache.local_slots.get_mut(&local_key) {
+                if *last != cache.frame
+                    && let Some((used, _)) = cache.slot_prefixes.get_mut(&globals)
+                {
+                    *used = cache.frame;
+                }
+                *last = cache.frame;
+                stats.cache_hits += 1;
+                return Ok(value.clone());
+            }
+            let dist_tests = self.index.query_locals_into(point, &mut cache.scratch);
+            stats.distance_tests += dist_tests;
+            stats.candidates += cache.scratch.hits.len();
+            if cache.scratch.hits.is_empty() {
+                return self.sample_slot_global_only(cache, stats, globals, scope, slot, base);
+            }
+            let g = self.generation;
+            let ready = |uid| g.resource_ready(uid);
+            let hour = self.effective_hour(slot.group().index);
+            let mut evaluator = Evaluator::new(&g.table, &mut cache.tracks, hour, self.weather)?
+                .with_resources(g.revision.get(), &ready);
+            if let Some(layers) = self.layers.values.get(&scope) {
+                evaluator = evaluator.with_overrides(layers);
+            }
+            let (last, prefix) = match cache.slot_prefixes.entry(globals) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    self.index
+                        .query_globals_into(globals.mask, &mut cache.global_hits);
+                    let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                    self.index
+                        .indexed_sources(false, &cache.global_hits, &mut sources);
+                    stats.candidates += sources.len();
+                    stats.prefixes += 1;
+                    entry.insert((
+                        cache.frame,
+                        evaluator.slot_global_prefix_indexed(slot, base, &sources)?,
+                    ))
+                }
+            };
+            *last = cache.frame;
+            let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+            self.index
+                .indexed_sources(true, &cache.scratch.hits, &mut local_sources);
+            stats.samples += 1;
+            let value = evaluator.evaluate_slot_from_indexed(prefix, &local_sources)?;
+            cache
+                .local_slots
+                .insert(local_key, (cache.frame, value.clone()));
+            return Ok(value);
+        }
+        self.sample_slot_global_only(cache, stats, globals, scope, slot, base)
+    }
+
+    fn sample_slot_global_only(
+        &self,
+        cache: &mut Cache,
+        stats: &mut VolumeStats,
+        globals: GlobalKey,
+        scope: VolumeTarget,
+        slot: Slot<Value>,
+        base: &Value,
+    ) -> Result<SlotSnapshot> {
+        let global_key = GlobalSampleKey { globals, scope };
+        if let Some((last, value)) = cache.global_slots.get_mut(&global_key) {
+            if *last != cache.frame
+                && let Some((used, _)) = cache.slot_prefixes.get_mut(&globals)
+            {
+                *used = cache.frame;
+            }
+            *last = cache.frame;
+            stats.cache_hits += 1;
+            return Ok(value.clone());
+        }
+        let g = self.generation;
+        let ready = |uid| g.resource_ready(uid);
+        let hour = self.effective_hour(slot.group().index);
+        let mut evaluator = Evaluator::new(&g.table, &mut cache.tracks, hour, self.weather)?
+            .with_resources(g.revision.get(), &ready);
+        if let Some(layers) = self.layers.values.get(&scope) {
+            evaluator = evaluator.with_overrides(layers);
+        }
+        let (last, prefix) = match cache.slot_prefixes.entry(globals) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.index
+                    .query_globals_into(globals.mask, &mut cache.global_hits);
+                let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                self.index
+                    .indexed_sources(false, &cache.global_hits, &mut sources);
+                stats.candidates += sources.len();
+                stats.prefixes += 1;
+                entry.insert((
+                    cache.frame,
+                    evaluator.slot_global_prefix_indexed(slot, base, &sources)?,
+                ))
+            }
+        };
+        *last = cache.frame;
+        stats.samples += 1;
+        let value = evaluator.evaluate_slot_from_indexed(prefix, &[])?;
+        cache
+            .global_slots
+            .insert(global_key, (cache.frame, value.clone()));
+        Ok(value)
+    }
+
+    /// Affine single-slot cached sampling: independent of entity initial base values.
+    pub fn sample_affine(
+        &self,
+        cache: &mut Cache,
+        stats: &mut VolumeStats,
+        target: VolumeTarget,
+        point: VolumeSamplePoint,
+        slot: Slot<Value>,
+    ) -> Result<AffineSample> {
+        let globals = GlobalKey {
+            base: Base::Affine(slot),
+            mask: point.layer_mask,
+        };
+        let scope = self.layers.scope(target);
+        if let Some(position) = point.position.map(|p| p.to_array().map(f32::to_bits)) {
+            let local_key = LocalKey {
+                globals,
+                position,
+                scope,
+            };
+            if let Some((last, value)) = cache.local_affines.get_mut(&local_key) {
+                if *last != cache.frame
+                    && let Some((used, _)) = cache.affine_prefixes.get_mut(&globals)
+                {
+                    *used = cache.frame;
+                }
+                *last = cache.frame;
+                stats.cache_hits += 1;
+                return Ok(*value);
+            }
+            let dist_tests = self.index.query_locals_into(point, &mut cache.scratch);
+            stats.distance_tests += dist_tests;
+            stats.candidates += cache.scratch.hits.len();
+            if cache.scratch.hits.is_empty() {
+                return self.sample_affine_global_only(cache, stats, globals, scope, slot);
+            }
+            let g = self.generation;
+            let hour = self.effective_hour(slot.group().index);
+            let mut evaluator = Evaluator::new(&g.table, &mut cache.tracks, hour, self.weather)?;
+            if let Some(layers) = self.layers.values.get(&scope) {
+                evaluator = evaluator.with_overrides(layers);
+            }
+            let (last, prefix) = match cache.affine_prefixes.entry(globals) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    self.index
+                        .query_globals_into(globals.mask, &mut cache.global_hits);
+                    let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                    self.index
+                        .indexed_sources(false, &cache.global_hits, &mut sources);
+                    stats.candidates += sources.len();
+                    stats.prefixes += 1;
+                    entry.insert((
+                        cache.frame,
+                        evaluator.affine_global_prefix_indexed(slot, &sources)?,
+                    ))
+                }
+            };
+            *last = cache.frame;
+            let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+            self.index
+                .indexed_sources(true, &cache.scratch.hits, &mut local_sources);
+            stats.samples += 1;
+            let value = evaluator.evaluate_slot_affine_from_indexed(prefix, &local_sources)?;
+            cache.local_affines.insert(local_key, (cache.frame, value));
+            return Ok(value);
+        }
+        self.sample_affine_global_only(cache, stats, globals, scope, slot)
+    }
+
+    fn sample_affine_global_only(
+        &self,
+        cache: &mut Cache,
+        stats: &mut VolumeStats,
+        globals: GlobalKey,
+        scope: VolumeTarget,
+        slot: Slot<Value>,
+    ) -> Result<AffineSample> {
+        let global_key = GlobalSampleKey { globals, scope };
+        if let Some((last, value)) = cache.global_affines.get_mut(&global_key) {
+            if *last != cache.frame
+                && let Some((used, _)) = cache.affine_prefixes.get_mut(&globals)
+            {
+                *used = cache.frame;
+            }
+            *last = cache.frame;
+            stats.cache_hits += 1;
+            return Ok(*value);
+        }
+        let g = self.generation;
+        let hour = self.effective_hour(slot.group().index);
+        let mut evaluator = Evaluator::new(&g.table, &mut cache.tracks, hour, self.weather)?;
+        if let Some(layers) = self.layers.values.get(&scope) {
+            evaluator = evaluator.with_overrides(layers);
+        }
+        let (last, prefix) = match cache.affine_prefixes.entry(globals) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.index
+                    .query_globals_into(globals.mask, &mut cache.global_hits);
+                let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                self.index
+                    .indexed_sources(false, &cache.global_hits, &mut sources);
+                stats.candidates += sources.len();
+                stats.prefixes += 1;
+                entry.insert((
+                    cache.frame,
+                    evaluator.affine_global_prefix_indexed(slot, &sources)?,
+                ))
+            }
+        };
+        *last = cache.frame;
+        stats.samples += 1;
+        let value = evaluator.evaluate_slot_affine_from_indexed(prefix, &[])?;
+        cache
+            .global_affines
+            .insert(global_key, (cache.frame, value));
+        Ok(value)
     }
 }

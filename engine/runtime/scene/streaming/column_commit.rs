@@ -230,7 +230,7 @@ impl Stage {
         let mut files = world.ecs.resource_mut::<MountedFiles>();
         files.last_instance += 1;
         let instance = files.last_instance;
-        files.mounted.insert(
+        files.insert_mounted(
             id,
             ActiveCell {
                 instance,
@@ -258,6 +258,7 @@ impl World {
         Stage::commit(self, std::slice::from_mut(&mut stage))?;
         let rows = stage.transfer(self);
         self.source_id_to_entity = rows.by_id;
+        self.ecs.resource_mut::<MountedFiles>().bump_mount_revision();
         Ok((rows.cameras, rows.main))
     }
 

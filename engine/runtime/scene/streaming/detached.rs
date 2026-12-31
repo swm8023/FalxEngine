@@ -33,7 +33,7 @@ struct Branch {
 #[derive(Default)]
 pub(super) struct Edits {
     branches: HashMap<EditAddress, Branch>,
-    live: HashMap<Vec<u32>, Entity>,
+    pub(super) live: HashMap<Vec<u32>, Entity>,
     // Per source placement and persistent ID. None suppresses all versions.
     // A confirmed cross-Cell move permits only the new file.
     suppressed: HashMap<EditAddress, HashMap<u32, Option<AssetUid>>>,
@@ -255,11 +255,9 @@ impl World {
             self.ecs
                 .entity_mut(root)
                 .insert(DetachedRow(edit.address.clone(), None));
-            self.ecs
-                .resource_mut::<MountedFiles>()
-                .edits
-                .live
-                .insert(path.clone(), root);
+            let mut files = self.ecs.resource_mut::<MountedFiles>();
+            files.edits.live.insert(path.clone(), root);
+            files.bump_mount_revision();
             return Ok(Branch {
                 origin: AssetUid::NIL,
                 parent: None,
@@ -337,9 +335,7 @@ impl World {
                 self.source_id_to_entity.remove(&source);
             }
             let mut files = self.ecs.resource_mut::<MountedFiles>();
-            if let Some(file) = files.mounted.get_mut(&id) {
-                file.source_id_to_entity.remove(&source);
-            }
+            files.remove_mounted_entity(id, source);
             files.edits.live.insert(address.path, e);
         }
         let mut files = self.ecs.resource_mut::<MountedFiles>();
@@ -391,11 +387,9 @@ impl World {
         for &(id, e) in b.rows.iter().rev() {
             let mut path = key.path.clone();
             path.push(id);
-            self.ecs
-                .resource_mut::<MountedFiles>()
-                .edits
-                .live
-                .remove(&path);
+            let mut files = self.ecs.resource_mut::<MountedFiles>();
+            files.edits.live.remove(&path);
+            files.bump_mount_revision();
             let _ = self.ecs.try_despawn(e);
         }
         b.deleted = true;
@@ -565,9 +559,7 @@ impl World {
                     self.source_id_to_entity.insert(source, e);
                 }
                 let mut files = self.ecs.resource_mut::<MountedFiles>();
-                if let Some(cell) = files.mounted.get_mut(&id) {
-                    cell.source_id_to_entity.insert(source, e);
-                }
+                files.insert_mounted_entity(id, source, e);
                 let mut path = key.path.clone();
                 path.push(source);
                 files.edits.live.remove(&path);

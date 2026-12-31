@@ -51,12 +51,12 @@
 
 **Acceptance:** `Index::refresh` skips static frames in `O(1)` using ECS change detection, flattens weather variants without per-frame `format!` labels, and populates caller-owned scratch buffers with zero heap allocations; `MountedFiles` exposes `mount_revision` and `(Option<Entity>, u32) -> Entity` lookup; `sampling::Cache` reuses global snapshots when `Self` points hit zero local volumes, shares affine samples across distinct entity bases, and invalidates per-group by `has_tracks` / `has_variants`.
 
-- [ ] **Step 1:** Update `engine/runtime/scene/streaming/level.rs` to add monotonic `mount_revision: u64` and a reverse map `(Option<Entity>, u32) -> Entity` maintained on mount/unmount/forget so `resolve_instance_path` avoids scanning all mounted cells linearly.
-- [ ] **Step 2:** Update `engine/runtime/scene/streaming/volume/index.rs` to store flattened `Box<[(Box<str>, AssetUid)]>` weather variants, drop eager `label: String` formatting, add ECS dirty-query gating (`Changed<Volume/VolumeShape/WorldTransform/VolumeProfileBinding/StreamingActivity>` + `RemovedComponents<Volume>` + `mount_revision`), and add `candidates_into` using reusable scratch vectors.
-- [ ] **Step 3:** Update `engine/runtime/volume/sampling.rs` to add reusable scratch buffers on `Cache`, a fast global-snapshot path when filtered local candidates are empty, `Base::Affine(Slot<Value>)` caching without entity base bits, single-slot sampling helpers, and per-group fine-grained cache invalidation for weather and TOD tracks.
-- [ ] **Step 4:** Add/update tests in `engine/runtime/scene/streaming/volume.rs` and `engine/runtime/scene/streaming/level_tests.rs` verifying dirty-skip refresh, `mount_revision` increments, and reverse-index resolution across repeated mounts/unmounts.
-- [ ] **Step 5:** Run `cargo test -p falx-runtime --lib --release --locked scene::streaming` and verify all tests pass.
-- [ ] **Step 6:** Git checkpoint via `git-workflow` for Task 2 files; record commit hash and subject.
+- [x] **Step 1:** Update `engine/runtime/scene/streaming/level.rs` to add monotonic `mount_revision: u64` and a reverse map `(Option<Entity>, u32) -> Entity` maintained on mount/unmount/forget so `resolve_instance_path` avoids scanning all mounted cells linearly.
+- [x] **Step 2:** Update `engine/runtime/scene/streaming/volume/index.rs` to store flattened `Box<[(Box<str>, AssetUid)]>` weather variants, drop eager `label: String` formatting, add ECS dirty-query gating (`Changed<Volume/VolumeShape/WorldTransform/VolumeProfileBinding/StreamingActivity>` + `RemovedComponents<Volume>` + `mount_revision`), and add `candidates_into` using reusable scratch vectors.
+- [x] **Step 3:** Update `engine/runtime/volume/sampling.rs` to add reusable scratch buffers on `Cache`, a fast global-snapshot path when filtered local candidates are empty, `Base::Affine(Slot<Value>)` caching without entity base bits, single-slot sampling helpers, and per-group fine-grained cache invalidation for weather and TOD tracks.
+- [x] **Step 4:** Add/update tests in `engine/runtime/scene/streaming/volume.rs` and `engine/runtime/scene/streaming/level_tests.rs` verifying dirty-skip refresh, `mount_revision` increments, and reverse-index resolution across repeated mounts/unmounts.
+- [x] **Step 5:** Run `cargo test -p falx-runtime --lib --release --locked scene::streaming` and verify all tests pass.
+- [x] **Step 6:** Git checkpoint via `git-workflow` for Task 2 files; record commit hash and subject.
 
 ---
 

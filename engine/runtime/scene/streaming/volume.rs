@@ -9,11 +9,12 @@ use crate::{
         VolumeShapeKind, World, WorldTransform,
     },
 };
-pub(crate) use index::Index;
+pub(crate) use index::{Index, QueryScratch};
 pub use index::VolumeCandidate;
 
 /// Runtime spawners supply a stable, unique key. It never enters a Record.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[component(summary_tick)]
 pub struct RuntimeVolumeKey(pub u64);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -340,5 +341,129 @@ mod tests {
             keys.iter().map(|e| e.1).collect::<Vec<_>>(),
             [90, 10, 20, 70]
         );
+    }
+
+    #[test]
+    fn index_refresh_skips_clean_frames_and_rebuilds_on_mutations_and_removals() {
+        let mut world = World::new(WorldId(1));
+        let mut volumes = Vec::new();
+        for i in 0..8u64 {
+            let e = world
+                .ecs
+                .spawn((
+                    Volume {
+                        layer_mask: 1 << (i % 4),
+                        blend_distance: 2.,
+                        ..Default::default()
+                    },
+                    VolumeShape {
+                        kind: VolumeShapeKind::Sphere,
+                        radius: 4.,
+                        ..Default::default()
+                    },
+                    WorldTransform {
+                        model: Affine3::from_translation(Vec3::new(i as f32 * 20., 0., 0.)),
+                    },
+                    RuntimeVolumeKey(i + 1),
+                ))
+                .id();
+            volumes.push(e);
+        }
+        let invalid = world
+            .ecs
+            .spawn((
+                Volume {
+                    weight: f32::NAN,
+                    ..Default::default()
+                },
+                RuntimeVolumeKey(999),
+            ))
+            .id();
+        let unrelated = world
+            .ecs
+            .spawn(WorldTransform {
+                model: Affine3::from_translation(Vec3::new(500., 0., 0.)),
+            })
+            .id();
+
+        let mut index = Index::default();
+        let empty = std::collections::HashMap::new();
+        let mut errors = Vec::new();
+
+        // Frame 1: initial build captures error and builds BVH.
+        world.ecs.increment_change_tick();
+        let masks = index.refresh(&mut world, &empty, &mut errors);
+        assert_eq!(index.rebuilds, 1);
+        assert_ne!(masks.1, 0);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("non-finite"));
+
+        // Frame 2: mutating an unrelated entity's WorldTransform skips rebuild and replays errors.
+        world.ecs.increment_change_tick();
+        world
+            .ecs
+            .get_mut::<WorldTransform>(unrelated)
+            .unwrap()
+            .model = Affine3::from_translation(Vec3::new(600., 0., 0.));
+        errors.clear();
+        let masks = index.refresh(&mut world, &empty, &mut errors);
+        assert_eq!(index.rebuilds, 1);
+        assert_eq!(masks, (0, 0));
+        assert_eq!(errors.len(), 1);
+
+        // Verify zero-alloc scratch queries inside and outside local volumes.
+        let mut scratch = QueryScratch::default();
+        let hit_pt = VolumeSamplePoint {
+            position: Some(Vec3::new(20., 0., 0.)),
+            source: None,
+            layer_mask: u32::MAX,
+            fallback: None,
+        };
+        let tests = index.query_locals_into(hit_pt, &mut scratch);
+        assert!(tests >= 1);
+        assert_eq!(scratch.hits.len(), 1);
+        let miss_pt = VolumeSamplePoint {
+            position: Some(Vec3::new(9000., 0., 0.)),
+            source: None,
+            layer_mask: u32::MAX,
+            fallback: None,
+        };
+        let tests = index.query_locals_into(miss_pt, &mut scratch);
+        assert_eq!(tests, 0);
+        assert!(scratch.hits.is_empty());
+
+        // Frame 3: moving a local Volume triggers rebuild.
+        world.ecs.increment_change_tick();
+        world
+            .ecs
+            .get_mut::<WorldTransform>(volumes[1])
+            .unwrap()
+            .model = Affine3::from_translation(Vec3::new(25., 0., 0.));
+        errors.clear();
+        let masks = index.refresh(&mut world, &empty, &mut errors);
+        assert_eq!(index.rebuilds, 2);
+        assert_ne!(masks.1, 0);
+
+        // Frame 4: clean again -> skips.
+        world.ecs.increment_change_tick();
+        errors.clear();
+        assert_eq!(index.refresh(&mut world, &empty, &mut errors), (0, 0));
+        assert_eq!(index.rebuilds, 2);
+
+        // Frame 5: removing VolumeShape (changes local -> global) triggers rebuild.
+        world.ecs.increment_change_tick();
+        world.ecs.entity_mut(volumes[2]).remove::<VolumeShape>();
+        errors.clear();
+        let masks = index.refresh(&mut world, &empty, &mut errors);
+        assert_eq!(index.rebuilds, 3);
+        assert_ne!(masks.0 | masks.1, 0);
+
+        // Frame 6: despawning invalid Volume triggers rebuild and clears error.
+        world.ecs.increment_change_tick();
+        world.ecs.despawn(invalid);
+        errors.clear();
+        index.refresh(&mut world, &empty, &mut errors);
+        assert_eq!(index.rebuilds, 4);
+        assert!(errors.is_empty());
     }
 }
