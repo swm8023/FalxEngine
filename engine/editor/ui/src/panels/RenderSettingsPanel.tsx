@@ -1,8 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/Icon";
+import { ColorInput } from "@/components/properties/ColorInput";
+import { ComponentCard } from "@/components/properties/ComponentCard";
+import { PropertyRow } from "@/components/properties/PropertySheet";
+import { ToggleSwitch } from "@/components/properties/SelectAndFlags";
+import { SliderInput } from "@/components/properties/SliderInput";
+import { Badge, Banner, Button } from "@/components/ui";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
-import { POST_GROUPS, countEffects, effectDefaults, effectEnabled, type Parameter } from "@/core/postProcess";
+import {
+  POST_GROUPS,
+  countEffects,
+  effectDefaults,
+  effectEnabled,
+  type Parameter,
+} from "@/core/postProcess";
 import {
   LIGHTING_PATH_OPTIONS,
   type LightingPath,
@@ -11,93 +23,6 @@ import {
 import "@/styles/renderSettings.css";
 import { showVolume } from "./volume/workspace";
 
-interface SliderProps {
-  field: Parameter;
-  value: number;
-  index?: number;
-  change: (value: number, commit: boolean) => boolean;
-  report: (message: string) => void;
-}
-
-function Slider({ field, value, index, change, report }: SliderProps) {
-  const [key, label, min, max, step = 0.01, unit, logarithmic] = field;
-  const id = "pp-" + key + (index === undefined ? "" : "-" + index);
-  const channel = index === undefined ? "" : ["R", "G", "B", "总控"][index];
-  const name = (label + " " + channel).trim();
-  const [draft, setDraft] = useState<string | null>(null);
-  const dragging = useRef(false);
-  const pending = useRef<number | null>(null);
-  const escape = useRef(false);
-  const amount = logarithmic ? Math.log(value / min) / Math.log(max / min) : (value - min) / (max - min);
-
-  const finishDrag = () => {
-    dragging.current = false;
-    if (pending.current !== null) change(pending.current, true);
-    pending.current = null;
-  };
-
-  return (
-    <div className="pp-field" data-channel={channel}>
-      <label htmlFor={id} title={name}>
-        {channel || label} {unit && <small>{unit}</small>}
-      </label>
-      <input
-        id={id}
-        type="range"
-        aria-label={name}
-        aria-valuetext={String(value) + (unit || "")}
-        min={logarithmic ? 0 : min}
-        max={logarithmic ? 1000 : max}
-        step={logarithmic ? 1 : step}
-        value={logarithmic ? Math.round(amount * 1000) : value}
-        style={{ "--fill": amount * 100 + "%" } as React.CSSProperties}
-        onPointerDown={(ev) => {
-          if (ev.button !== 0) return;
-          dragging.current = true;
-          ev.currentTarget.setPointerCapture(ev.pointerId);
-        }}
-        onChange={(ev) => {
-          const raw = ev.currentTarget.valueAsNumber;
-          const next = logarithmic ? Number((Math.round(min * (max / min) ** (raw / 1000) / step) * step).toFixed(4)) : raw;
-          if (change(next, !dragging.current) && dragging.current) pending.current = next;
-        }}
-        onPointerUp={finishDrag}
-        onLostPointerCapture={finishDrag}
-      />
-      <input
-        id={id + "-number"}
-        type="number"
-        min={min}
-        max={max}
-        step={step}
-        value={draft ?? Number(value.toPrecision(6))}
-        aria-label={name + "数值"}
-        title={name + " " + min + " – " + max + (unit || "")}
-        onChange={(ev) => setDraft(ev.target.value)}
-        onFocus={(ev) => ev.target.select()}
-        onKeyDown={(ev) => {
-          if (ev.key === "Enter" || ev.key === "Escape") {
-            escape.current = ev.key === "Escape";
-            ev.currentTarget.blur();
-          }
-        }}
-        onBlur={(ev) => {
-          const next = ev.currentTarget.valueAsNumber;
-          if (!escape.current && draft !== null) {
-            if (!Number.isFinite(next) || next < min || next > max) {
-              report(name + "应在 " + min + " 到 " + max + " 之间");
-            } else {
-              change(next, true);
-            }
-          }
-          escape.current = false;
-          setDraft(null);
-        }}
-      />
-    </div>
-  );
-}
-
 function validate(s: Settings): string | null {
   if (s.low_percent >= s.high_percent) return "低百分位必须小于高百分位";
   if (s.min_ev > s.max_ev) return "最低曝光不能高于最高曝光";
@@ -105,8 +30,11 @@ function validate(s: Settings): string | null {
   return null;
 }
 
-export const RenderSettingsPanel: React.FC = () => {
-  const { bridge, ready, snapshot, syncFromBridge, activeTabId, activateTab, projectEpoch } = useEditorStore();
+const RGB_CHANNELS = ["R", "G", "B", "总控"] as const;
+
+export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
+  const { bridge, ready, snapshot, syncFromBridge, activeTabId, activateTab, projectEpoch } =
+    useEditorStore();
   const {
     lightingPath,
     postProcess: settings,
@@ -122,8 +50,6 @@ export const RenderSettingsPanel: React.FC = () => {
   const current = preview ?? settings;
   const close = useWorkbenchStore((s) => s.setRegionOpen);
 
-  // Only poll the small renderer status while this panel is showing the live
-  // scene. A frame can fall back after its settings transaction has finished.
   useEffect(() => {
     setWarning(null);
     if (!ready || !bridge || bypass || activeTabId !== "scene" || !countEffects(settings)) return;
@@ -164,6 +90,13 @@ export const RenderSettingsPanel: React.FC = () => {
     }
   };
 
+  const cancelPreview = () => {
+    if (!previewing.current) return;
+    previewing.current = false;
+    setPreview(null);
+    bridge?.setPostProcess(settings, false);
+  };
+
   const changeLightingPath = (next: LightingPath) => {
     if (!bridge || !ready) return;
     try {
@@ -186,49 +119,151 @@ export const RenderSettingsPanel: React.FC = () => {
     }
   };
 
-  function parameter(field: Parameter) {
-    const [key, label] = field;
+  function renderParameter(field: Parameter) {
+    const [key, label, min, max, step = 0.01, unit, logarithmic] = field;
     const value = current[key];
+
     if (typeof value === "number") {
-      return <Slider key={key} field={field} value={value} report={report}
-        change={(next, commit) => update({ [key]: next }, commit)} />;
+      const baseId = `pp-${key}`;
+      return (
+        <PropertyRow
+          key={key}
+          label={label}
+          fieldKey={key}
+          unit={unit}
+          showLabelUnit={Boolean(unit)}
+          rowClass="stack-narrow"
+        >
+          <SliderInput
+            id={baseId}
+            numberInputId={`${baseId}-number`}
+            label={label}
+            value={value}
+            min={min}
+            max={max}
+            step={step}
+            logarithmic={Boolean(logarithmic)}
+            disabled={!ready}
+            onPreview={(next) => void update({ [key]: next }, false)}
+            onCommit={(next) => void update({ [key]: next }, true)}
+            onCancel={cancelPreview}
+          />
+        </PropertyRow>
+      );
     }
+
+    // 3-channel RGB color vectors (fog_color, exterior_color, flare_tint) use unified HDR ColorInput.
+    if (value.length === 3) {
+      return (
+        <PropertyRow
+          key={key}
+          label={label}
+          fieldKey={key}
+          typeLabel="color"
+          rowClass="stack-xs"
+        >
+          <ColorInput
+            id={`pp-${key}`}
+            label={label}
+            value={value}
+            hdr={max > 1}
+            maxChannel={max}
+            disabled={!ready}
+            onPreview={(next) => void update({ [key]: next.slice(0, 3) }, false)}
+            onCommit={(next) => void update({ [key]: next.slice(0, 3) }, true)}
+            onCancel={cancelPreview}
+          />
+        </PropertyRow>
+      );
+    }
+
+    // 4-channel RGB + Master grading vectors render inside a compact subbox with unified SliderInputs.
     return (
-      <div className="pp-vector" key={key}>
-        <div className="pp-vector-title">{label}</div>
-        {value.map((v, index) => (
-          <Slider key={index} field={field} index={index} value={v} report={report}
-            change={(next, commit) => {
-              const color = [...value];
-              color[index] = next;
-              return update({ [key]: color }, commit);
-            }} />
-        ))}
+      <div className="struct-subbox pp-grading-box" key={key}>
+        <div className="subbox-head">
+          <span className="subbox-title">{label}</span>
+          <span className="subbox-sub">RGB + 总控</span>
+        </div>
+        <div className="subbox-body">
+          {value.map((v, index) => {
+            const chLabel = RGB_CHANNELS[index] ?? String(index);
+            const sliderId = `pp-${key}-${index}`;
+            const updateCh = (next: number, commit: boolean) => {
+              const nextVec = [...value];
+              nextVec[index] = next;
+              update({ [key]: nextVec }, commit);
+            };
+            return (
+              <PropertyRow
+                key={index}
+                label={chLabel}
+                compactLabel
+                rowClass="stack-narrow"
+                fieldKey={`${key}.${index}`}
+              >
+                <SliderInput
+                  id={sliderId}
+                  numberInputId={`${sliderId}-number`}
+                  label={`${label} ${chLabel}`}
+                  value={v}
+                  min={min}
+                  max={max}
+                  step={step}
+                  disabled={!ready}
+                  onPreview={(n) => updateCh(n, false)}
+                  onCommit={(n) => updateCh(n, true)}
+                  onCancel={cancelPreview}
+                />
+              </PropertyRow>
+            );
+          })}
+        </div>
       </div>
     );
   }
 
   return (
     <section className="pp-panel" id="render-settings-panel" aria-label="项目设置 · 渲染">
-      <div className="panel-header">
-        <span className="panel-title">项目设置 · 渲染</span>
-        <span className="panel-header-spacer" />
-        <button className="btn ghost xs" id="pp-reset-all" onClick={() => update(defaults)}>全部重置</button>
-        <button className="btn ghost xs icon-only" title="收起右侧面板" onClick={() => close("right", false)}>
-          <Icon name="chevronRight" size="sm" />
-        </button>
-      </div>
+      {!embedded && (
+        <div className="panel-header">
+          <span className="panel-title">项目设置 · 渲染</span>
+          <span className="panel-header-spacer" />
+          <Button variant="ghost" size="sm" id="pp-reset-all" onClick={() => update(defaults)}>
+            全部重置
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            iconOnly
+            title="收起右侧面板"
+            onClick={() => close("right", false)}
+          >
+            <Icon name="chevronRight" size="sm" />
+          </Button>
+        </div>
+      )}
+      {embedded && (
+        <div className="ps-subhead">
+          <div>
+            <div className="ps-subhead-title">渲染管线与后处理</div>
+            <div className="ps-subhead-desc">配置光照路径、抗锯齿、阴影、泛光与色调映射基线。</div>
+          </div>
+          <Button variant="ghost" size="sm" id="pp-reset-all" onClick={() => update(defaults)}>
+            <Icon name="reset" size="sm" />
+            <span>全部重置</span>
+          </Button>
+        </div>
+      )}
+
       <div className="pp-pipeline">
-        <div className="pp-field">
-          <label htmlFor="render-lighting-path" title={lightingOption.summary}>
-            光照路径
-          </label>
+        <PropertyRow label="光照路径" fieldKey="lighting_path" description={lightingOption.summary}>
           <select
             id="render-lighting-path"
             aria-label="光照路径"
             value={lightingPath}
             disabled={!ready}
             title={lightingOption.summary}
+            style={{ width: "100%", height: 24 }}
             onChange={(ev) => changeLightingPath(ev.target.value as LightingPath)}
           >
             {LIGHTING_PATH_OPTIONS.map((opt) => (
@@ -237,82 +272,161 @@ export const RenderSettingsPanel: React.FC = () => {
               </option>
             ))}
           </select>
-        </div>
+        </PropertyRow>
         <div className="pp-pipeline-hint">{lightingOption.summary}</div>
-        {bridge?.volume && <div className="pp-pipeline-hint">
-          后处理使用项目基线。查看视图的实际结果
-          <button className="btn xs ghost" onClick={() => showVolume("debug")}>Volume Debugger</button>
-        </div>}
+        {bridge?.volume && (
+          <div className="pp-pipeline-hint">
+            后处理使用项目基线。查看视图的实际结果：
+            <Button size="sm" variant="ghost" onClick={() => showVolume("debug")}>
+              Volume Debugger
+            </Button>
+          </div>
+        )}
       </div>
+
       <div className="pp-status">
-        <div>
+        <div className="pp-status-title">
           <strong>后处理</strong>
-          <span>已配置 {countEffects(current)} 项</span>
+          <Badge tone={countEffects(current) > 0 ? "accent" : undefined}>
+            已配置 {countEffects(current)} 项
+          </Badge>
         </div>
-        <button className="btn xs" id="pp-bypass" aria-pressed={bypass} disabled={!ready}
-          title="临时关闭主场景的所有后处理，不影响保存与发布" onClick={toggleBypass}>
+        <Button
+          size="sm"
+          id="pp-bypass"
+          variant={bypass ? "primary" : "default"}
+          aria-pressed={bypass}
+          disabled={!ready}
+          title="临时关闭主场景的所有后处理，不影响保存与发布"
+          onClick={toggleBypass}
+        >
           <Icon name={bypass ? "eyeOff" : "eye"} size="sm" />
-          {bypass ? "已旁路 · 恢复" : "临时旁路"}
-        </button>
+          <span>{bypass ? "已旁路 · 恢复" : "临时旁路"}</span>
+        </Button>
       </div>
+
       {activeTabId !== "scene" && (
-        <button className="btn ghost xs" onClick={() => activateTab("scene")}>返回主场景查看效果 →</button>
+        <div className="pp-alert-wrap">
+          <Button size="sm" variant="ghost" onClick={() => activateTab("scene")}>
+            返回主场景查看效果 →
+          </Button>
+        </div>
       )}
-      {error && <div role="alert" className="pp-error">{error}</div>}
-      {warning && <div role="status" className="pp-error">当前设备已回退，工程配置保留。{warning}</div>}
+      {error && (
+        <div className="pp-alert-wrap">
+          <Banner tone="error">{error}</Banner>
+        </div>
+      )}
+      {warning && (
+        <div className="pp-alert-wrap">
+          <Banner tone="warn">当前设备已回退，工程配置保留。{warning}</Banner>
+        </div>
+      )}
+
       <nav className="pp-nav" aria-label="后处理分组">
         {POST_GROUPS.map(({ title }, i) => (
-          <button className="btn ghost xs" key={title}
-            onClick={() => document.getElementById("pp-group-" + i)?.scrollIntoView({ block: "start" })}>
+          <Button
+            size="sm"
+            variant="ghost"
+            key={title}
+            onClick={() => document.getElementById("pp-group-" + i)?.scrollIntoView({ block: "start" })}
+          >
             {title}
-          </button>
+          </Button>
         ))}
       </nav>
+
       <div className="pp-list" key={projectEpoch}>
         {POST_GROUPS.map(({ title, effects }, i) => (
-          <section id={"pp-group-" + i} key={title}>
+          <section id={"pp-group-" + i} key={title} className="pp-group-section">
             <h3>{title}</h3>
             {effects.map((effect) => {
               const { key, label, fields, hint } = effect;
               const enabled = effectEnabled(current, key);
+              const visibleFields = fields.filter(
+                ([field]) =>
+                  key !== "exposure_mode" || current.exposure_mode === "auto" || field === "exposure_ev"
+              );
+
               return (
-                <div className={"pp-effect" + (enabled ? " enabled" : "")} key={key}>
-                  <div className="pp-heading">
-                    <label htmlFor={"pp-" + key} title={hint}>{label}</label>
-                    {key === "exposure_mode" ? (
-                      <select id="pp-exposure_mode" value={current.exposure_mode}
-                        onChange={(e) => update({ exposure_mode: e.target.value as Settings["exposure_mode"] })}>
-                        <option value="camera">沿用相机</option>
-                        <option value="manual">手动曝光</option>
-                        <option value="auto">自动曝光</option>
-                      </select>
-                    ) : (
-                      <input type="checkbox" role="switch" id={"pp-" + key} checked={enabled}
-                        onChange={(e) => update({ [key]: e.target.checked })} />
-                    )}
-                    <button className="btn ghost xs icon-only" id={"pp-reset-" + key}
-                      title={"恢复" + label + "默认值"} onClick={() => update(effectDefaults(effect, defaults))}>
-                      <Icon name="undo" size="sm" />
-                    </button>
-                  </div>
-                  {enabled && (
-                    <div className="pp-body">
+                <ComponentCard
+                  key={key}
+                  title={label}
+                  icon="sliders"
+                  accentColor={enabled ? "var(--accent-hover)" : "var(--text-muted)"}
+                  description={hint}
+                  defaultCollapsed={!enabled}
+                  expandWhen={enabled && visibleFields.length > 0}
+                  headerPrefix={
+                    key === "exposure_mode" ? undefined : (
+                      <ToggleSwitch
+                        id={`pp-${key}`}
+                        label={label}
+                        checked={enabled}
+                        disabled={!ready}
+                        onChange={(checked) => void update({ [key]: checked })}
+                      />
+                    )
+                  }
+                  headerActions={
+                    <>
+                      {key === "exposure_mode" && (
+                        <select
+                          id="pp-exposure_mode"
+                          aria-label="曝光模式"
+                          value={current.exposure_mode}
+                          style={{ height: 20, fontSize: 11 }}
+                          onChange={(e) =>
+                            void update({
+                              exposure_mode: e.target.value as Settings["exposure_mode"],
+                            })
+                          }
+                        >
+                          <option value="camera">沿用相机</option>
+                          <option value="manual">手动曝光</option>
+                          <option value="auto">自动曝光</option>
+                        </select>
+                      )}
+                      <Button
+                        variant="ghost"
+                        size="micro"
+                        id={`pp-reset-${key}`}
+                        title={`恢复${label}默认值`}
+                        aria-label={`恢复${label}默认值`}
+                        onClick={() => void update(effectDefaults(effect, defaults))}
+                      >
+                        <Icon name="undo" size="sm" />
+                      </Button>
+                    </>
+                  }
+                >
+                  {enabled ? (
+                    <>
                       {key === "ao" && (
-                        <div className="pp-field">
-                          <label htmlFor="pp-ao_full_res">质量</label>
-                          <select id="pp-ao_full_res" value={current.ao_full_res ? "full" : "half"}
-                            onChange={(ev) => update({ ao_full_res: ev.target.value === "full" })}>
+                        <PropertyRow label="质量" fieldKey="ao_full_res">
+                          <select
+                            id="pp-ao_full_res"
+                            value={current.ao_full_res ? "full" : "half"}
+                            style={{ width: "100%", height: 24 }}
+                            onChange={(ev) =>
+                              void update({ ao_full_res: ev.target.value === "full" })
+                            }
+                          >
                             <option value="half">半分辨率</option>
                             <option value="full">全分辨率</option>
                           </select>
-                        </div>
+                        </PropertyRow>
                       )}
-                      {fields.filter(([field]) =>
-                        key !== "exposure_mode" || current.exposure_mode === "auto" || field === "exposure_ev"
-                      ).map(parameter)}
-                    </div>
+                      {visibleFields.length > 0 ? (
+                        visibleFields.map(renderParameter)
+                      ) : (
+                        <div className="pp-pipeline-hint">{hint || "该效果已启用，无额外参数。"}</div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="pp-pipeline-hint">{hint || "开启左侧开关以配置参数。"}</div>
                   )}
-                </div>
+                </ComponentCard>
               );
             })}
           </section>

@@ -216,7 +216,8 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
     const rows = page.locator('.tree-row[data-loaded="true"]');
     await rows.first().waitFor();
     const initial = await rows.count();
-    await page.getByLabel("新增实体", { exact: true }).selectOption("cube");
+    await page.locator("#hier-add-btn").click();
+    await page.locator("#add-cube").click();
     await rows.nth(initial).waitFor();
     await page.locator("#menu-settings-btn").click();
     await page.locator("#render-settings").click();

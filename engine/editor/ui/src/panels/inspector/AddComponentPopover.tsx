@@ -1,6 +1,6 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "@/components/Icon";
+import { Popover } from "@/components/ui/Popover";
 import type { ComponentType } from "@/core/types";
 
 export interface AddableComponentOption {
@@ -19,10 +19,10 @@ export const AddComponentPopover: React.FC<{
 }> = ({ options, disabled = false, onSelect }) => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [pos, setPos] = useState({ left: 0, top: 0, width: 280 });
+  const [activeIdx, setActiveIdx] = useState(-1);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const popRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
 
   const grouped = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -41,40 +41,55 @@ export const AddComponentPopover: React.FC<{
     return Array.from(map.entries());
   }, [options, query]);
 
-  useLayoutEffect(() => {
-    if (!open || !triggerRef.current) return;
-    const rect = triggerRef.current.getBoundingClientRect();
-    const width = Math.max(rect.width, 260);
-    const estH = 310;
-    const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.left));
-    const top =
-      rect.bottom + estH + 8 < window.innerHeight
-        ? rect.bottom + 5
-        : Math.max(8, rect.top - estH - 5);
-    setPos({ left, top, width });
-  }, [open, grouped.length]);
+  const flatEnabled = useMemo(
+    () => grouped.flatMap(([, items]) => items).filter((o) => !o.disabledReason),
+    [grouped]
+  );
 
   useEffect(() => {
     if (!open) {
       setQuery("");
+      setActiveIdx(-1);
       return;
     }
-    searchRef.current?.focus();
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (popRef.current?.contains(t) || triggerRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
+    setActiveIdx(flatEnabled.length > 0 ? 0 : -1);
+    const win = triggerRef.current?.ownerDocument?.defaultView ?? window;
+    const raf = win.requestAnimationFrame(() => searchRef.current?.focus({ preventScroll: true }));
+    return () => win.cancelAnimationFrame(raf);
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (activeIdx < 0 || activeIdx >= flatEnabled.length) {
+      setActiveIdx(flatEnabled.length > 0 ? 0 : -1);
+    }
+  }, [open, flatEnabled.length, activeIdx]);
+
+  useEffect(() => {
+    if (!open || activeIdx < 0) return;
+    const key = flatEnabled[activeIdx]?.type.key;
+    if (key) itemRefs.current.get(key)?.scrollIntoView?.({ block: "nearest" });
+  }, [open, activeIdx, flatEnabled]);
+
+  const handleKeyDown = (ev: React.KeyboardEvent) => {
+    if (!flatEnabled.length) return;
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      setActiveIdx((i) => (i + 1) % flatEnabled.length);
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      setActiveIdx((i) => (i - 1 + flatEnabled.length) % flatEnabled.length);
+    } else if (ev.key === "Enter" && activeIdx >= 0) {
+      ev.preventDefault();
+      const chosen = flatEnabled[activeIdx];
+      if (chosen) {
+        setOpen(false);
+        onSelect(chosen.type);
+      }
+    }
+  };
+
+  const activeKey = activeIdx >= 0 ? flatEnabled[activeIdx]?.type.key : null;
 
   return (
     <>
@@ -93,66 +108,84 @@ export const AddComponentPopover: React.FC<{
         <span>添加组件</span>
       </button>
 
-      {open &&
-        createPortal(
-          <div
-            ref={popRef}
-            className="prop-popover add-comp-popover"
-            role="listbox"
-            aria-label="可添加组件列表"
-            style={{ left: pos.left, top: pos.top, width: pos.width }}
-          >
-            <div className="search-wrap">
-              <Icon name="search" size="sm" />
-              <input
-                ref={searchRef}
-                type="search"
-                placeholder="搜索组件名称或类型…"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-            <div className="prop-picker-list">
-              {grouped.length === 0 ? (
-                <div style={{ padding: "12px 6px", color: "var(--text-muted)", fontSize: 11, textAlign: "center" }}>
-                  没有匹配的组件
-                </div>
-              ) : (
-                grouped.map(([category, items]) => (
-                  <React.Fragment key={category}>
-                    <div className="add-comp-cat">{category}</div>
-                    {items.map((opt) => (
-                      <button
-                        key={opt.type.key}
-                        type="button"
-                        role="option"
-                        data-component-add={opt.type.key}
-                        disabled={Boolean(opt.disabledReason)}
-                        className="prop-picker-item"
-                        title={opt.disabledReason || opt.description || opt.type.key}
-                        onClick={() => {
-                          setOpen(false);
-                          onSelect(opt.type);
-                        }}
-                      >
-                        <span className="comp-card-icon" style={{ color: "var(--accent-hover)" }}>
-                          <Icon name={opt.icon} size="sm" />
+      <Popover
+        open={open}
+        onClose={(reason) => {
+          setOpen(false);
+          if (reason === "escape") {
+            triggerRef.current?.focus({ preventScroll: true });
+          }
+        }}
+        anchorEl={triggerRef.current}
+        placement="bottom-start"
+        matchAnchorWidth
+        className="prop-popover add-comp-popover"
+        role="listbox"
+        aria-label="可添加组件列表"
+        onKeyDown={handleKeyDown}
+      >
+        <div className="search-wrap">
+          <Icon name="search" size="sm" />
+          <input
+            ref={searchRef}
+            type="search"
+            placeholder="搜索组件名称或类型…"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIdx(0);
+            }}
+          />
+        </div>
+        <div className="prop-picker-list">
+          {grouped.length === 0 ? (
+            <div className="fx-select-empty">没有匹配的组件</div>
+          ) : (
+            grouped.map(([category, items]) => (
+              <React.Fragment key={category}>
+                <div className="add-comp-cat">{category}</div>
+                {items.map((opt) => {
+                  const isHighlighted = opt.type.key === activeKey;
+                  return (
+                    <button
+                      key={opt.type.key}
+                      ref={(el) => {
+                        itemRefs.current.set(opt.type.key, el);
+                      }}
+                      type="button"
+                      role="option"
+                      data-component-add={opt.type.key}
+                      disabled={Boolean(opt.disabledReason)}
+                      className={`prop-picker-item${isHighlighted ? " is-highlighted" : ""}`}
+                      title={opt.disabledReason || opt.description || opt.type.key}
+                      onMouseEnter={() => {
+                        if (!opt.disabledReason) {
+                          const idx = flatEnabled.findIndex((f) => f.type.key === opt.type.key);
+                          if (idx >= 0) setActiveIdx(idx);
+                        }
+                      }}
+                      onClick={() => {
+                        setOpen(false);
+                        onSelect(opt.type);
+                      }}
+                    >
+                      <span className="comp-card-icon" style={{ color: "var(--accent-hover)" }}>
+                        <Icon name={opt.icon} size="sm" />
+                      </span>
+                      <span className="add-comp-item-main">
+                        <span className="prop-picker-title">{opt.label}</span>
+                        <span className="add-comp-item-desc">
+                          {opt.disabledReason || opt.description || opt.type.key}
                         </span>
-                        <span className="add-comp-item-main">
-                          <span style={{ fontSize: 11.5, fontWeight: 500 }}>{opt.label}</span>
-                          <span className="add-comp-item-desc">
-                            {opt.disabledReason || opt.description || opt.type.key}
-                          </span>
-                        </span>
-                      </button>
-                    ))}
-                  </React.Fragment>
-                ))
-              )}
-            </div>
-          </div>,
-          document.body
-        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </React.Fragment>
+            ))
+          )}
+        </div>
+      </Popover>
     </>
   );
 };

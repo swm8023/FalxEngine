@@ -1,6 +1,8 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import React, { useEffect, useRef, useState } from "react";
+import { Badge } from "@/components/ui";
+import { Popover } from "@/components/ui/Popover";
 import { DragNumberInput } from "./DragNumberInput";
+import { SliderInput } from "./SliderInput";
 
 export interface ColorInputProps {
   id?: string;
@@ -8,6 +10,8 @@ export interface ColorInputProps {
   value: number[];
   hasAlpha?: boolean;
   hdr?: boolean;
+  /** Optional upper limit per channel (defaults to 1 for sRGB, or 64 for HDR intensity). */
+  maxChannel?: number;
   disabled?: boolean;
   onPreview?: (next: number[]) => void;
   onCommit: (next: number[]) => void;
@@ -30,6 +34,13 @@ function rgbToHex(r: number, g: number, b: number): string {
 
 function hexToRgb(hex: string): [number, number, number] | null {
   const clean = hex.trim().replace(/^#/, "");
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    return [
+      parseInt(clean[0] + clean[0], 16) / 255,
+      parseInt(clean[1] + clean[1], 16) / 255,
+      parseInt(clean[2] + clean[2], 16) / 255,
+    ];
+  }
   if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
   return [
     parseInt(clean.slice(0, 2), 16) / 255,
@@ -56,7 +67,9 @@ function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
   const c = v * s;
   const hp = (((h % 360) + 360) % 360) / 60;
   const x = c * (1 - Math.abs((hp % 2) - 1));
-  let r = 0, g = 0, b = 0;
+  let r = 0,
+    g = 0,
+    b = 0;
   if (hp < 1) [r, g, b] = [c, x, 0];
   else if (hp < 2) [r, g, b] = [x, c, 0];
   else if (hp < 3) [r, g, b] = [0, c, x];
@@ -73,6 +86,7 @@ export const ColorInput: React.FC<ColorInputProps> = ({
   value,
   hasAlpha,
   hdr = false,
+  maxChannel,
   disabled = false,
   onPreview,
   onCommit,
@@ -84,20 +98,21 @@ export const ColorInput: React.FC<ColorInputProps> = ({
   const b0 = Number(value[2] ?? 1);
   const a0 = alphaEnabled ? clamp01(Number(value[3] ?? 1)) : 1;
 
+  const intensityMax = maxChannel ?? (hdr ? 16 : 1);
   const intensity0 = hdr ? Math.max(1, r0, g0, b0) : 1;
   const nr0 = clamp01(r0 / intensity0);
   const ng0 = clamp01(g0 / intensity0);
   const nb0 = clamp01(b0 / intensity0);
 
   const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState({ left: 0, top: 0 });
+  const [unitMode, setUnitMode] = useState<"0-1" | "0-255">("0-1");
   const [hsv, setHsv] = useState<[number, number, number]>(() => rgbToHsv(nr0, ng0, nb0));
   const [alpha, setAlpha] = useState(a0);
   const [intensity, setIntensity] = useState(intensity0);
   const [hexDraft, setHexDraft] = useState(() => rgbToHex(nr0, ng0, nb0));
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const popRef = useRef<HTMLDivElement | null>(null);
+  const activeDragCancelRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -108,40 +123,11 @@ export const ColorInput: React.FC<ColorInputProps> = ({
     }
   }, [nr0, ng0, nb0, a0, intensity0, open]);
 
-  useLayoutEffect(() => {
-    if (!open || !triggerRef.current) return;
-    const rect = triggerRef.current.getBoundingClientRect();
-    const popW = 248;
-    const popH = popRef.current?.offsetHeight ?? 290;
-    const left = Math.max(8, Math.min(window.innerWidth - popW - 8, rect.right - popW));
-    const top =
-      rect.bottom + popH + 10 < window.innerHeight
-        ? rect.bottom + 4
-        : Math.max(8, rect.top - popH - 4);
-    setPos({ left, top });
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (popRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
+  useEffect(() => () => activeDragCancelRef.current?.(), []);
 
   const packColor = (nextHsv: [number, number, number], nextA: number, nextI: number): number[] => {
     const [r, g, b] = hsvToRgb(nextHsv[0], nextHsv[1], nextHsv[2]);
-    const scale = hdr ? Math.max(0, nextI) : 1;
+    const scale = hdr ? Math.max(0, Math.min(intensityMax, nextI)) : 1;
     const out = [
       Number((r * scale).toFixed(4)),
       Number((g * scale).toFixed(4)),
@@ -171,34 +157,73 @@ export const ColorInput: React.FC<ColorInputProps> = ({
     ev: React.PointerEvent<HTMLDivElement>,
     compute: (rx: number, ry: number) => { h: number; s: number; v: number; a: number }
   ) => {
+    if (disabled || ev.button !== 0 || !ev.isPrimary) return;
     ev.preventDefault();
     const el = ev.currentTarget;
-    el.setPointerCapture(ev.pointerId);
+    const doc = el.ownerDocument;
+    const win = doc.defaultView ?? window;
+    const { pointerId } = ev;
+
+    const initialHsv: [number, number, number] = [...hsv];
+    const initialAlpha = alpha;
+    const initialIntensity = intensity;
+
+    el.setPointerCapture(pointerId);
     const sample = (clientX: number, clientY: number) => {
       const rect = el.getBoundingClientRect();
       const rx = clamp01((clientX - rect.left) / Math.max(1, rect.width));
       const ry = clamp01((clientY - rect.top) / Math.max(1, rect.height));
       return compute(rx, ry);
     };
+
     let last = sample(ev.clientX, ev.clientY);
     applyInteractive([last.h, last.s, last.v], last.a, intensity, false);
 
     const ac = new AbortController();
     const { signal } = ac;
     const onMove = (e: PointerEvent) => {
-      if (e.pointerId !== ev.pointerId) return;
+      if (e.pointerId !== pointerId) return;
       last = sample(e.clientX, e.clientY);
       applyInteractive([last.h, last.s, last.v], last.a, intensity, false);
     };
-    el.addEventListener("pointermove", onMove, { signal });
-    const end = (commit: boolean) => {
+
+    const finish = (commit: boolean) => {
       ac.abort();
-      if (el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId);
-      if (commit) applyInteractive([last.h, last.s, last.v], last.a, intensity, true);
-      else onCancel?.();
+      activeDragCancelRef.current = null;
+      if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId);
+      if (commit) {
+        applyInteractive([last.h, last.s, last.v], last.a, intensity, true);
+      } else {
+        setHsv(initialHsv);
+        setAlpha(initialAlpha);
+        setIntensity(initialIntensity);
+        const [r, g, b] = hsvToRgb(initialHsv[0], initialHsv[1], initialHsv[2]);
+        setHexDraft(rgbToHex(r, g, b));
+        onCancel?.();
+      }
     };
-    el.addEventListener("pointerup", () => end(true), { signal });
-    el.addEventListener("pointercancel", () => end(false), { signal });
+
+    const cancel = () => finish(false);
+    activeDragCancelRef.current = cancel;
+
+    const onUp = (e: PointerEvent) => {
+      if (e.pointerId === pointerId) finish(true);
+    };
+    el.addEventListener("pointermove", onMove, { signal });
+    el.addEventListener("pointerup", onUp, { signal });
+    el.addEventListener("pointercancel", cancel, { signal });
+    el.addEventListener("lostpointercapture", cancel, { signal });
+    win.addEventListener("blur", cancel, { signal });
+    win.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        cancel();
+      },
+      { signal, capture: true }
+    );
   };
 
   const [dispR, dispG, dispB] = hsvToRgb(hsv[0], hsv[1], hsv[2]);
@@ -228,126 +253,177 @@ export const ColorInput: React.FC<ColorInputProps> = ({
         {hdr && <span className="color-hdr-pill">HDR {intensity.toFixed(1)}×</span>}
       </button>
 
-      {open &&
-        createPortal(
-          <div ref={popRef} className="prop-popover color-popover" style={{ left: pos.left, top: pos.top }}>
-            <div
-              className="color-sv-pad"
-              style={{
-                background: `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, ${pureHueHex})`,
-              }}
-              onPointerDown={(ev) =>
-                startSurfaceDrag(ev, (rx, ry) => ({ h: hsv[0], s: rx, v: 1 - ry, a: alpha }))
-              }
+      <Popover
+        open={open}
+        onClose={(reason) => {
+          setOpen(false);
+          if (reason === "escape") {
+            triggerRef.current?.focus({ preventScroll: true });
+          }
+        }}
+        anchorEl={triggerRef.current}
+        placement="bottom-end"
+        className="prop-popover color-popover"
+        role="dialog"
+        aria-label={label ? `${label} 拾色器` : "拾色器"}
+      >
+        <div className="color-pop-header">
+          <Badge tone={hdr ? "warn" : "info"}>{hdr ? "HDR · Linear" : "sRGB"}</Badge>
+          <div className="color-mode-switch" role="group" aria-label="数值显示模式">
+            <button
+              type="button"
+              className={`color-mode-btn${unitMode === "0-1" ? " active" : ""}`}
+              onClick={() => setUnitMode("0-1")}
             >
-              <div
-                className="color-sv-thumb"
-                style={{ left: `${hsv[1] * 100}%`, top: `${(1 - hsv[2]) * 100}%` }}
-              />
-            </div>
-
-            <div
-              className="color-hue-bar"
-              onPointerDown={(ev) =>
-                startSurfaceDrag(ev, (rx) => ({ h: rx * 360, s: hsv[1], v: hsv[2], a: alpha }))
-              }
+              0–1
+            </button>
+            <button
+              type="button"
+              className={`color-mode-btn${unitMode === "0-255" ? " active" : ""}`}
+              onClick={() => setUnitMode("0-255")}
             >
-              <div className="color-bar-thumb" style={{ left: `${(hsv[0] / 360) * 100}%` }} />
-            </div>
+              0–255
+            </button>
+          </div>
+        </div>
 
-            {alphaEnabled && (
-              <div
-                className="color-alpha-bar"
-                style={{
-                  background: `linear-gradient(90deg, transparent, ${displayHex}), repeating-conic-gradient(#343b48 0% 25%, #1b2029 0% 50%) 50% / 8px 8px`,
-                }}
-                onPointerDown={(ev) =>
-                  startSurfaceDrag(ev, (rx) => ({ h: hsv[0], s: hsv[1], v: hsv[2], a: rx }))
-                }
-              >
-                <div className="color-bar-thumb" style={{ left: `${alpha * 100}%` }} />
-              </div>
-            )}
+        <div
+          className="color-sv-pad"
+          style={{
+            background: `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, ${pureHueHex})`,
+          }}
+          onPointerDown={(ev) =>
+            startSurfaceDrag(ev, (rx, ry) => ({ h: hsv[0], s: rx, v: 1 - ry, a: alpha }))
+          }
+        >
+          <div
+            className="color-sv-thumb"
+            style={{ left: `${hsv[1] * 100}%`, top: `${(1 - hsv[2]) * 100}%` }}
+          />
+        </div>
 
-            <div className="color-inputs-row">
-              {(["r", "g", "b"] as const).map((ch, idx) => (
-                <DragNumberInput
-                  key={ch}
-                  axis={ch === "r" ? "x" : ch === "g" ? "y" : "z"}
-                  label={ch.toUpperCase()}
-                  value={idx === 0 ? dispR : idx === 1 ? dispG : dispB}
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  speed={0.01}
-                  onPreview={(v) => {
-                    const rgb: [number, number, number] = [dispR, dispG, dispB];
-                    rgb[idx] = v;
-                    applyInteractive(rgbToHsv(rgb[0], rgb[1], rgb[2]), alpha, intensity, false);
-                  }}
-                  onCommit={(v) => {
-                    const rgb: [number, number, number] = [dispR, dispG, dispB];
-                    rgb[idx] = v;
-                    applyInteractive(rgbToHsv(rgb[0], rgb[1], rgb[2]), alpha, intensity, true);
-                  }}
-                  onCancel={onCancel}
-                />
-              ))}
-            </div>
+        <div
+          className="color-hue-bar"
+          onPointerDown={(ev) =>
+            startSurfaceDrag(ev, (rx) => ({ h: rx * 360, s: hsv[1], v: hsv[2], a: alpha }))
+          }
+        >
+          <div className="color-bar-thumb" style={{ left: `${(hsv[0] / 360) * 100}%` }} />
+        </div>
 
-            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-              <input
-                type="text"
-                aria-label="Hex 颜色"
-                style={{ width: 82, fontFamily: "var(--font-mono)", fontSize: 11, height: 24 }}
-                value={hexDraft}
-                onChange={(e) => setHexDraft(e.target.value)}
-                onBlur={() => {
-                  const rgb = hexToRgb(hexDraft);
-                  if (rgb) applyInteractive(rgbToHsv(rgb[0], rgb[1], rgb[2]), alpha, intensity, true);
-                  else setHexDraft(displayHex);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") e.currentTarget.blur();
-                }}
-              />
-              {alphaEnabled && (
-                <div style={{ flex: 1 }}>
-                  <DragNumberInput
-                    axis="A"
-                    label="透明度"
-                    value={alpha}
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    speed={0.01}
-                    onPreview={(a) => applyInteractive(hsv, a, intensity, false)}
-                    onCommit={(a) => applyInteractive(hsv, a, intensity, true)}
-                    onCancel={onCancel}
-                  />
-                </div>
-              )}
-              {hdr && (
-                <div style={{ flex: 1 }}>
-                  <DragNumberInput
-                    axis="I"
-                    label="HDR 强度"
-                    value={intensity}
-                    min={0}
-                    max={64}
-                    step={0.1}
-                    speed={0.05}
-                    unit="×"
-                    onPreview={(i) => applyInteractive(hsv, alpha, i, false)}
-                    onCommit={(i) => applyInteractive(hsv, alpha, i, true)}
-                    onCancel={onCancel}
-                  />
-                </div>
-              )}
-            </div>
-          </div>,
-          document.body
+        {alphaEnabled && (
+          <div
+            className="color-alpha-bar"
+            style={{
+              background: `linear-gradient(90deg, transparent, ${displayHex}), repeating-conic-gradient(var(--surface-3) 0% 25%, var(--surface-0) 0% 50%) 50% / 8px 8px`,
+            }}
+            onPointerDown={(ev) =>
+              startSurfaceDrag(ev, (rx) => ({ h: hsv[0], s: hsv[1], v: hsv[2], a: rx }))
+            }
+          >
+            <div className="color-bar-thumb" style={{ left: `${alpha * 100}%` }} />
+          </div>
         )}
+
+        <div className="color-inputs-row">
+          {(["r", "g", "b"] as const).map((ch, idx) => {
+            const rawCh = idx === 0 ? dispR : idx === 1 ? dispG : dispB;
+            const isByte = unitMode === "0-255";
+            const shownVal = isByte ? Math.round(rawCh * 255) : rawCh;
+            const updateCh = (v: number, commit: boolean) => {
+              const rgb: [number, number, number] = [dispR, dispG, dispB];
+              rgb[idx] = clamp01(isByte ? v / 255 : v);
+              applyInteractive(rgbToHsv(rgb[0], rgb[1], rgb[2]), alpha, intensity, commit);
+            };
+            return (
+              <DragNumberInput
+                key={ch}
+                axis={ch}
+                label={ch.toUpperCase()}
+                value={shownVal}
+                integer={isByte}
+                min={0}
+                max={isByte ? 255 : 1}
+                step={isByte ? 1 : 0.01}
+                speed={isByte ? 1 : 0.01}
+                onPreview={(v) => updateCh(v, false)}
+                onCommit={(v) => updateCh(v, true)}
+                onCancel={onCancel}
+              />
+            );
+          })}
+        </div>
+
+        <div className="color-hex-row">
+          <input
+            type="text"
+            aria-label="Hex 颜色"
+            className="color-hex-input"
+            value={hexDraft}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setHexDraft(raw);
+              if (/^#?[0-9a-fA-F]{6}$/.test(raw.trim())) {
+                const rgb = hexToRgb(raw);
+                if (rgb) applyInteractive(rgbToHsv(rgb[0], rgb[1], rgb[2]), alpha, intensity, false);
+              }
+            }}
+            onBlur={() => {
+              const rgb = hexToRgb(hexDraft);
+              if (rgb) applyInteractive(rgbToHsv(rgb[0], rgb[1], rgb[2]), alpha, intensity, true);
+              else setHexDraft(displayHex);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.currentTarget.blur();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setHexDraft(displayHex);
+                onCancel?.();
+                e.currentTarget.blur();
+              }
+            }}
+          />
+          {alphaEnabled && (
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <DragNumberInput
+                axis="a"
+                label="透明度"
+                value={unitMode === "0-255" ? Math.round(alpha * 255) : alpha}
+                integer={unitMode === "0-255"}
+                min={0}
+                max={unitMode === "0-255" ? 255 : 1}
+                step={unitMode === "0-255" ? 1 : 0.01}
+                speed={unitMode === "0-255" ? 1 : 0.01}
+                onPreview={(a) => applyInteractive(hsv, unitMode === "0-255" ? a / 255 : a, intensity, false)}
+                onCommit={(a) => applyInteractive(hsv, unitMode === "0-255" ? a / 255 : a, intensity, true)}
+                onCancel={onCancel}
+              />
+            </div>
+          )}
+        </div>
+
+        {hdr && (
+          <div className="color-hdr-row">
+            <span className="color-hdr-label">HDR 强度</span>
+            <SliderInput
+              label="HDR 强度"
+              value={intensity}
+              min={0}
+              max={intensityMax}
+              step={0.1}
+              precision={2}
+              unit="×"
+              disabled={disabled}
+              onPreview={(i) => applyInteractive(hsv, alpha, i, false)}
+              onCommit={(i) => applyInteractive(hsv, alpha, i, true)}
+              onCancel={onCancel}
+            />
+          </div>
+        )}
+      </Popover>
     </>
   );
 };

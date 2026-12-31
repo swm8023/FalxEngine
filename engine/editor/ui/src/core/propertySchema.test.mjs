@@ -8,6 +8,7 @@ import {
   groupPropertyFields,
   materialSchemaToPropertyFields,
   materialSurfaceOptionFields,
+  defaultValueForOptionalField,
   resolveWidgetKey,
 } from "./propertySchema.ts";
 import {
@@ -357,4 +358,99 @@ test("materialSurfaceOptionFields and enum keyword options render human labels w
   );
   assert.equal(bodyFields[0].widget, "select");
   assert.deepEqual(bodyFields[0].choices?.[2], { value: "2", label: "独立 AO 贴图" });
+});
+
+test("Option<T>, Vec<T>, bounds tuples, quat, mat4, unsigned ints, and snake_case enum labels normalize accurately", () => {
+  const streamingComp = {
+    key: "falx.lod",
+    version: 1,
+    addable: true,
+    meta: { label: "LOD", category: "流送", icon: "layers", description: "", order: 10 },
+    fields: [
+      ["lod_range", "Option<f32>"],
+      ["represents_group", "Option<u32>"],
+      ["bounds_override", "Option<([f32; 3], f32)>"],
+      ["aabb_override", "Option<([f32; 3], [f32; 3])>"],
+      ["baked_model", "Option<[f32; 16]>"],
+      ["optional_tex", "Option<AssetUid>"],
+      ["data_layers", "Vec<String>"],
+      ["orientation", "Quat"],
+      ["metric", "String"],
+      ["cell_mode", "String"],
+      ["load_mode", "String"],
+      ["lod_level", "u32"],
+    ],
+    hints: [
+      { field: "metric", label: "度量", choices: ["distance", "screen_size"], color: false },
+      { field: "cell_mode", label: "模式", choices: ["persistent", "auto_partition", "manual"], color: false },
+      { field: "load_mode", label: "加载模式", choices: ["auto", "always_resident", "on_demand"], color: false },
+      { field: "lod_level", label: "LOD 级别", min: 0, max: 4, choices: [], color: false },
+    ],
+  };
+
+  const fields = componentToPropertyFields(streamingComp, {});
+  const byName = Object.fromEntries(fields.map((f) => [f.name, f]));
+
+  // Option<f32> unwraps cleanly with optional wrapper
+  assert.equal(byName.lod_range.valueKind, "float");
+  assert.equal(byName.lod_range.optional, true);
+  assert.equal(byName.lod_range.widget, "drag");
+  assert.equal(defaultValueForOptionalField(byName.lod_range), 128);
+
+  // Option<u32> unwraps cleanly and applies min=0 default
+  assert.equal(byName.represents_group.valueKind, "int");
+  assert.equal(byName.represents_group.optional, true);
+  assert.equal(byName.represents_group.min, 0);
+  assert.equal(byName.represents_group.widget, "int");
+
+  // Option<([f32;3], f32)> and Option<([f32;3], [f32;3])> map to bounds widgets
+  assert.equal(byName.bounds_override.valueKind, "bounds_sphere");
+  assert.equal(byName.bounds_override.widget, "bounds_sphere");
+  assert.equal(byName.bounds_override.optional, true);
+  assert.deepEqual(defaultValueForOptionalField(byName.bounds_override), [[0, 0, 0], 10]);
+
+  assert.equal(byName.aabb_override.valueKind, "bounds_aabb");
+  assert.equal(byName.aabb_override.widget, "bounds_aabb");
+  assert.equal(byName.aabb_override.optional, true);
+  assert.deepEqual(defaultValueForOptionalField(byName.aabb_override), [[-10, -10, -10], [10, 10, 10]]);
+
+  // Option<[f32;16]> maps to mat4
+  assert.equal(byName.baked_model.valueKind, "mat4");
+  assert.equal(byName.baked_model.widget, "mat4");
+  assert.equal(byName.baked_model.optional, true);
+
+  // Option<AssetUid> is handled natively by asset_ref (nullable=true, optional=undefined)
+  assert.equal(byName.optional_tex.valueKind, "asset");
+  assert.equal(byName.optional_tex.widget, "asset_ref");
+  assert.equal(byName.optional_tex.nullable, true);
+  assert.equal(byName.optional_tex.optional, undefined);
+
+  // Vec<String> maps to array with elementKind="string"
+  assert.equal(byName.data_layers.valueKind, "array");
+  assert.equal(byName.data_layers.elementKind, "string");
+  assert.equal(byName.data_layers.widget, "array");
+
+  // Quat maps to quat
+  assert.equal(byName.orientation.valueKind, "quat");
+  assert.equal(byName.orientation.widget, "quat");
+
+  // Bounded int resolves to slider (fixing dead int slider branch)
+  assert.equal(byName.lod_level.valueKind, "int");
+  assert.equal(byName.lod_level.widget, "slider");
+
+  // snake_case enum values keep raw values while presenting Chinese labels
+  assert.deepEqual(byName.metric.choices, [
+    { value: "distance", label: "世界距离" },
+    { value: "screen_size", label: "屏幕占比" },
+  ]);
+  assert.deepEqual(byName.cell_mode.choices, [
+    { value: "persistent", label: "常驻域" },
+    { value: "auto_partition", label: "自动分桶" },
+    { value: "manual", label: "手动盒" },
+  ]);
+  assert.deepEqual(byName.load_mode.choices, [
+    { value: "auto", label: "自动" },
+    { value: "always_resident", label: "常驻" },
+    { value: "on_demand", label: "按需" },
+  ]);
 });

@@ -1,5 +1,7 @@
 import type { RuntimeHandle } from "./projectStorage";
 import { useConsoleStore } from "./consoleStore";
+import { confirmDialog } from "./dialogStore";
+import { toast } from "./toastStore";
 import { useEditorStore } from "./editorStore";
 import { hasDrafts, useGraphDocuments } from "./animationDocuments";
 
@@ -272,19 +274,36 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
 export async function prepareToLeave(action: string) {
   if (capturing) {
     useConsoleStore.getState().push("抓帧中，请稍后再试", "warn");
+    toast.warn("抓帧中，请稍后再试");
     return false;
   }
   const finish = stopRecording;
-  if (finish && !window.confirm("正在录制 Profiler。停止采集并写入录制尾块后" + action + "？")) return false;
+  if (finish) {
+    const ok = await confirmDialog({
+      title: "停止 Profiler 录制",
+      message: "正在录制 Profiler。停止采集并写入录制尾块后" + action + "？",
+      confirmLabel: "停止并" + action,
+      cancelLabel: "取消",
+    });
+    if (!ok) return false;
+  }
   const editor = useEditorStore.getState();
   if (editor.snapshot.dirty || hasDrafts(useGraphDocuments.getState())) {
-    if (!window.confirm("有未保存的更改。保存并" + action + "？")) return false;
+    const ok = await confirmDialog({
+      title: "保存未保存更改",
+      message: "有未保存的更改。保存并" + action + "？",
+      confirmLabel: "保存并" + action,
+      cancelLabel: "取消",
+    });
+    if (!ok) return false;
     try {
       await editor.bridge!.saveProject();
       editor.syncFromBridge();
       if (useEditorStore.getState().snapshot.dirty || hasDrafts(useGraphDocuments.getState())) return false;
     } catch (err) {
-      useConsoleStore.getState().push("保存失败 · " + String(err), "error");
+      const msg = "保存失败 · " + String(err);
+      useConsoleStore.getState().push(msg, "error");
+      toast.error(msg);
       return false;
     }
   }

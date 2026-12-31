@@ -1,8 +1,9 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "@/components/Icon";
+import { Popover } from "@/components/ui/Popover";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
+import { toast } from "@/core/toastStore";
 import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import { KIND_STYLE, type AssetRecord } from "@/core/types";
 
@@ -55,18 +56,21 @@ const MiniThumb: React.FC<{ asset: AssetRecord }> = ({ asset }) => {
     setUrl(cached);
     if (cached || !bridge) return;
     const ac = new AbortController();
-    const observer = new IntersectionObserver(entries => {
-      if (ac.signal.aborted || !entries.some(e => e.isIntersecting)) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (ac.signal.aborted || !entries.some((e) => e.isIntersecting)) return;
       observer.disconnect();
       void thumbnailPipeline.resolve(asset, bridge, ac.signal).then((res) => {
         if (res && !ac.signal.aborted) setUrl(res.url);
       });
     });
     if (tile.current) observer.observe(tile.current);
-    return () => { observer.disconnect(); ac.abort(); };
+    return () => {
+      observer.disconnect();
+      ac.abort();
+    };
   }, [asset.uid, asset.contentHash, bridge]);
 
-  const style = KIND_STYLE[asset.kind] || { color: "#94a3b8", label: asset.kind };
+  const style = KIND_STYLE[asset.kind] || { color: "var(--text-muted)", label: asset.kind };
   return (
     <span ref={tile} className="asset-ref-thumb">
       {url ? (
@@ -95,39 +99,45 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
   const pushLog = useConsoleStore((s) => s.push);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [activeIdx, setActiveIdx] = useState(0);
   const [dragState, setDragState] = useState<"none" | "valid" | "invalid">("none");
-  const [pos, setPos] = useState({ left: 0, top: 0, width: 280 });
   const slotRef = useRef<HTMLDivElement | null>(null);
-  const popRef = useRef<HTMLDivElement | null>(null);
+  const triggerInfoRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  // Typed pickers can filter their kind locally. For an untyped UID, only
-  // search beyond the known assets when the user supplies a query.
   const remoteSearch = assetKind ? "" : query.trim();
   useEffect(() => {
     if (!open || !bridge?.queryAssets || (!assetKind && !remoteSearch)) return;
     let live = true;
     const timer = window.setTimeout(() => {
-      void bridge.queryAssets!("", remoteSearch, assetKind || "all").then(() => {
-        if (live) syncFromBridge();
-      }).catch(err => {
-        if (live) pushLog(err.message, "error");
-      });
+      void bridge
+        .queryAssets!("", remoteSearch, assetKind || "all")
+        .then(() => {
+          if (live) syncFromBridge();
+        })
+        .catch((err) => {
+          if (live) pushLog(err.message, "error");
+        });
     }, remoteSearch ? 180 : 0);
-    return () => { live = false; window.clearTimeout(timer); };
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
   }, [open, assetKind, remoteSearch, bridge, syncFromBridge, pushLog]);
 
-  const select = async (id: string) => {
+  const select = async (nextUid: string) => {
     try {
       if (assetKind === "Behavior" || assetKind === "Mesh") {
-        await bridge?.readAssetDocument?.(id);
+        await bridge?.readAssetDocument?.(nextUid);
         syncFromBridge();
       }
-      onChange(id);
+      onChange(nextUid);
     } catch (err) {
       pushLog((err as Error).message, "error");
     }
   };
+
   const uid = value || "";
   const currentAsset = useMemo(
     () => (uid ? snapshot.assets.find((a) => a.uid === uid) ?? null : null),
@@ -148,44 +158,32 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
     );
   }, [snapshot.assets, assetKind, query]);
 
-  useLayoutEffect(() => {
-    if (!open || !slotRef.current) return;
-    const rect = slotRef.current.getBoundingClientRect();
-    const width = Math.max(rect.width, 268);
-    const estH = 296;
-    const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width));
-    const top =
-      rect.bottom + estH + 8 < window.innerHeight
-        ? rect.bottom + 4
-        : Math.max(8, rect.top - estH - 4);
-    setPos({ left, top, width });
-  }, [open]);
+  const totalItems = (nullable ? 1 : 0) + candidates.length;
 
   useEffect(() => {
     if (!open) {
       setQuery("");
       return;
     }
-    searchRef.current?.focus();
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (popRef.current?.contains(t) || slotRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
+    const selIdx = candidates.findIndex((a) => a.uid === uid);
+    setActiveIdx(selIdx >= 0 ? selIdx + (nullable ? 1 : 0) : 0);
+    const win = slotRef.current?.ownerDocument?.defaultView ?? window;
+    const raf = win.requestAnimationFrame(() => searchRef.current?.focus({ preventScroll: true }));
+    return () => win.cancelAnimationFrame(raf);
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (activeIdx >= totalItems) setActiveIdx(Math.max(0, totalItems - 1));
+  }, [open, totalItems, activeIdx]);
+
+  useEffect(() => {
+    if (!open || activeIdx < 0) return;
+    itemRefs.current[activeIdx]?.scrollIntoView?.({ block: "nearest" });
+  }, [open, activeIdx]);
 
   const checkDragKind = (dt: DataTransfer): "valid" | "invalid" | "none" => {
     if (!dt.types.includes("application/x-falx-asset")) return "none";
-    // During dragover browsers restrict getData(); accept optimistically and validate on drop.
     return "valid";
   };
 
@@ -194,7 +192,36 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
     ["Material", "Mesh", "Texture", "UiLayout", "Scene", "ShaderLibrary", "AnimationGraph"].includes(
       currentAsset!.kind
     );
-  const kindStyle = KIND_STYLE[currentAsset?.kind || assetKind] || { color: "#94a3b8", label: assetKind || "Asset" };
+  const kindStyle = KIND_STYLE[currentAsset?.kind || assetKind] || {
+    color: "var(--text-muted)",
+    label: assetKind || "Asset",
+  };
+
+  const commitIndex = (idx: number) => {
+    if (nullable && idx === 0) {
+      setOpen(false);
+      onChange(null);
+      return;
+    }
+    const item = candidates[nullable ? idx - 1 : idx];
+    if (!item) return;
+    setOpen(false);
+    void select(item.uid);
+  };
+
+  const handlePopKeyDown = (ev: React.KeyboardEvent) => {
+    if (!totalItems) return;
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      setActiveIdx((i) => (i + 1) % totalItems);
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      setActiveIdx((i) => (i - 1 + totalItems) % totalItems);
+    } else if (ev.key === "Enter") {
+      ev.preventDefault();
+      commitIndex(activeIdx);
+    }
+  };
 
   return (
     <>
@@ -232,7 +259,9 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
             const payload = JSON.parse(raw) as { uid?: string; kind?: string; packagePath?: string };
             if (!payload.uid) return;
             if (assetKind && payload.kind && payload.kind !== assetKind) {
-              pushLog(`资产类型不匹配：需要 ${assetKind}，拖入的是 ${payload.kind}`, "warn");
+              const msg = `资产类型不匹配：需要 ${assetKind}，拖入的是 ${payload.kind}`;
+              pushLog(msg, "warn");
+              toast.warn(msg);
               return;
             }
             void select(payload.uid);
@@ -250,11 +279,15 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
               size="sm"
               style={{ color: broken ? "var(--warn)" : kindStyle.color, opacity: broken ? 1 : 0.7 }}
             />
-            <span className="asset-ref-thumb-bar" style={{ background: broken ? "var(--warn)" : kindStyle.color }} />
+            <span
+              className="asset-ref-thumb-bar"
+              style={{ background: broken ? "var(--warn)" : kindStyle.color }}
+            />
           </span>
         )}
 
         <div
+          ref={triggerInfoRef}
           className="asset-ref-info"
           role="button"
           tabIndex={disabled ? -1 : 0}
@@ -341,74 +374,85 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
         </div>
       </div>
 
-      {open &&
-        createPortal(
-          <div
-            ref={popRef}
-            className="prop-popover"
-            role="dialog"
-            aria-label={label ? `选择 ${label}` : "选择资产"}
-            style={{ left: pos.left, top: pos.top, width: pos.width }}
-          >
-            <div className="search-wrap">
-              <Icon name="search" size="sm" />
-              <input
-                ref={searchRef}
-                type="search"
-                placeholder={`搜索 ${kindStyle.label} 路径或名称…`}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-            <div className="prop-picker-list">
-              {nullable && (
+      <Popover
+        open={open}
+        onClose={(reason) => {
+          setOpen(false);
+          if (reason === "escape") {
+            triggerInfoRef.current?.focus({ preventScroll: true });
+          }
+        }}
+        anchorEl={slotRef.current}
+        placement="bottom-end"
+        matchAnchorWidth
+        className="prop-popover asset-ref-popover"
+        role="dialog"
+        aria-label={label ? `选择 ${label}` : "选择资产"}
+        onKeyDown={handlePopKeyDown}
+      >
+        <div className="search-wrap">
+          <Icon name="search" size="sm" />
+          <input
+            ref={searchRef}
+            type="search"
+            placeholder={`搜索 ${kindStyle.label} 路径或名称…`}
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIdx(0);
+            }}
+          />
+        </div>
+        <div className="prop-picker-list">
+          {nullable && (
+            <button
+              ref={(el) => {
+                itemRefs.current[0] = el;
+              }}
+              type="button"
+              className={`prop-picker-item${!uid ? " active" : ""}${activeIdx === 0 ? " is-highlighted" : ""}`}
+              onMouseEnter={() => setActiveIdx(0)}
+              onClick={() => commitIndex(0)}
+            >
+              <Icon name="close" size="sm" style={{ color: "var(--text-muted)" }} />
+              <span className="prop-picker-label" style={{ color: "var(--text-secondary)" }}>
+                {emptyLabel}
+              </span>
+              {!uid && <Icon name="check" size="sm" />}
+            </button>
+          )}
+          {candidates.length === 0 ? (
+            <div className="fx-select-empty">没有匹配的 {kindStyle.label} 资产</div>
+          ) : (
+            candidates.map((a, i) => {
+              const listIdx = nullable ? i + 1 : i;
+              const active = a.uid === uid;
+              return (
                 <button
-                  type="button"
-                  className={`prop-picker-item${!uid ? " active" : ""}`}
-                  onClick={() => {
-                    setOpen(false);
-                    onChange(null);
+                  key={a.uid}
+                  ref={(el) => {
+                    itemRefs.current[listIdx] = el;
                   }}
+                  type="button"
+                  data-asset-option={a.uid}
+                  className={`prop-picker-item${active ? " active" : ""}${
+                    listIdx === activeIdx ? " is-highlighted" : ""
+                  }`}
+                  onMouseEnter={() => setActiveIdx(listIdx)}
+                  onClick={() => commitIndex(listIdx)}
                 >
-                  <Icon name="close" size="sm" style={{ color: "var(--text-muted)" }} />
-                  <span style={{ flex: 1, color: "var(--text-secondary)" }}>{emptyLabel}</span>
-                  {!uid && <Icon name="check" size="sm" />}
+                  <MiniThumb asset={a} />
+                  <span className="add-comp-item-main">
+                    <span className="prop-picker-title">{shortAssetName(a, ownerSourceFile)}</span>
+                    <span className="add-comp-item-desc">{a.packagePath}</span>
+                  </span>
+                  {active && <Icon name="check" size="sm" />}
                 </button>
-              )}
-              {candidates.length === 0 ? (
-                <div style={{ padding: "10px 6px", color: "var(--text-muted)", fontSize: 11, textAlign: "center" }}>
-                  没有匹配的 {kindStyle.label} 资产
-                </div>
-              ) : (
-                candidates.map((a) => {
-                  const active = a.uid === uid;
-                  return (
-                    <button
-                      key={a.uid}
-                      type="button"
-                      data-asset-option={a.uid}
-                      className={`prop-picker-item${active ? " active" : ""}`}
-                      onClick={() => {
-                        setOpen(false);
-                        void select(a.uid);
-                      }}
-                    >
-                      <MiniThumb asset={a} />
-                      <span className="add-comp-item-main">
-                        <span style={{ fontSize: 11.5, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {shortAssetName(a, ownerSourceFile)}
-                        </span>
-                        <span className="add-comp-item-desc">{a.packagePath}</span>
-                      </span>
-                      {active && <Icon name="check" size="sm" />}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>,
-          document.body
-        )}
+              );
+            })
+          )}
+        </div>
+      </Popover>
     </>
   );
 };

@@ -3,10 +3,13 @@ import { Icon } from "@/components/Icon";
 import { Splitter } from "@/components/Splitter";
 import { Dropdown } from "@/components/Dropdown";
 import { useContextMenuStore } from "@/components/ContextMenu";
+import { EmptyState } from "@/components/ui";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
 import { DEFAULT_WORKBENCH_LAYOUT, useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
+import { confirmDialog, promptDialog } from "@/core/dialogStore";
+import { toast } from "@/core/toastStore";
 import { thumbnailPipeline, type ThumbnailResult } from "@/core/thumbnailPipeline";
 import { KIND_STYLE, type AssetRecord } from "@/core/types";
 import { createVolume } from "./volume/workspace";
@@ -410,52 +413,84 @@ export const ContentBrowserPanel: React.FC = () => {
   const importFiles = async (files: FileList | File[]) => {
     if (!bridge) return;
     const relFolder = effectiveFolder.replace(/^\//, "");
+    let okCount = 0;
     for (const file of Array.from(files)) {
       try {
         const buf = new Uint8Array(await file.arrayBuffer());
         const uid = await bridge.importAsset(relFolder, file.name, buf);
         pushLog(`已导入资产 ${file.name} (${uid.slice(0, 8)}…)`, "info");
+        okCount += 1;
       } catch (err) {
-        pushLog(`导入失败 ${file.name}: ${(err as Error).message}`, "error");
+        const msg = `导入失败 ${file.name}: ${(err as Error).message}`;
+        pushLog(msg, "error");
+        toast.error(msg);
       }
+    }
+    if (okCount > 0) {
+      toast.ok(okCount === 1 ? "已导入 1 个资产" : `已导入 ${okCount} 个资产`);
     }
     syncFromBridge();
   };
 
-  const createMaterial = () => {
+  const createMaterial = async () => {
     if (!bridge) return;
-    const name = window.prompt("新建材质名称", "new_material");
+    const name = await promptDialog({
+      title: "新建材质",
+      label: "材质名称",
+      defaultValue: "new_material",
+      placeholder: "输入材质名称",
+      validate: (v) => (v.trim() ? null : "名称不能为空"),
+    });
     if (!name) return;
     try {
-      const uid = bridge.createMaterial(effectiveFolder.replace(/^\//, ""), name);
-      pushLog(`已创建材质 ${name} (${uid.slice(0, 8)}…)`, "info");
+      const uid = bridge.createMaterial(effectiveFolder.replace(/^\//, ""), name.trim());
+      pushLog(`已创建材质 ${name.trim()} (${uid.slice(0, 8)}…)`, "info");
+      toast.ok(`已创建材质 ${name.trim()}`);
       syncFromBridge();
     } catch (err) {
-      pushLog((err as Error).message, "error");
+      const msg = (err as Error).message;
+      pushLog(msg, "error");
+      toast.error(msg);
     }
   };
 
-  const createScene = () => {
+  const createScene = async () => {
     if (!bridge) return;
-    const name = window.prompt("新建场景名称", "level_02");
+    const name = await promptDialog({
+      title: "新建场景",
+      label: "场景名称",
+      defaultValue: "level_02",
+      placeholder: "输入场景名称",
+      validate: (v) => (v.trim() ? null : "名称不能为空"),
+    });
     if (!name) return;
     try {
-      bridge.createScene(effectiveFolder.replace(/^\//, ""), name);
-      pushLog(`已创建场景 ${name}`, "info");
+      bridge.createScene(effectiveFolder.replace(/^\//, ""), name.trim());
+      pushLog(`已创建场景 ${name.trim()}`, "info");
+      toast.ok(`已创建场景 ${name.trim()}`);
       syncFromBridge();
     } catch (err) {
-      pushLog((err as Error).message, "error");
+      const msg = (err as Error).message;
+      pushLog(msg, "error");
+      toast.error(msg);
     }
   };
 
-  const createFolder = () => {
-    const name = window.prompt("新建文件夹名称", "props");
+  const createFolder = async () => {
+    const name = await promptDialog({
+      title: "新建文件夹",
+      label: "文件夹名称",
+      defaultValue: "props",
+      placeholder: "输入文件夹名称",
+      validate: (v) => (v.trim() ? null : "文件夹名称不能为空"),
+    });
     if (!name) return;
     const safe = name.trim().replace(/[\\/\s]+/g, "_");
     if (!safe) return;
     const next = `${effectiveFolder}/${safe}`;
     addEmptyFolder(next);
     pushLog(`已新建文件夹 ${next}`, "info");
+    toast.ok(`已新建文件夹 ${safe}`);
   };
 
   const moveAssetToFolder = (uid: string, targetFolder: string) => {
@@ -470,9 +505,12 @@ export const ContentBrowserPanel: React.FC = () => {
       try {
         const newPkg = await bridge.moveAsset(uid, targetRel);
         pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
+        toast.ok(`已移动资产至 ${newPkg}`);
         syncFromBridge();
       } catch (err) {
-        pushLog((err as Error).message, "error");
+        const msg = (err as Error).message;
+        pushLog(msg, "error");
+        toast.error(msg);
       }
     })();
   };
@@ -509,15 +547,23 @@ export const ContentBrowserPanel: React.FC = () => {
           label: "移动 / 重命名…",
           onClick: () => {
             if (!bridge) return;
-            const next = window.prompt("输入新的工程相对路径 (assets/...)", asset.sourceFile);
-            if (!next || next === asset.sourceFile) return;
             void (async () => {
+              const next = await promptDialog({
+                title: "移动 / 重命名资产",
+                label: "输入新的工程相对路径 (assets/...)",
+                defaultValue: asset.sourceFile,
+                validate: (v) => (v.trim() ? null : "路径不能为空"),
+              });
+              if (!next || next === asset.sourceFile) return;
               try {
-                const newPkg = await bridge.moveAsset(asset.uid, next);
+                const newPkg = await bridge.moveAsset(asset.uid, next.trim());
                 pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
+                toast.ok(`已移动资产至 ${newPkg}`);
                 syncFromBridge();
               } catch (err) {
-                pushLog((err as Error).message, "error");
+                const msg = (err as Error).message;
+                pushLog(msg, "error");
+                toast.error(msg);
               }
             })();
           },
@@ -531,21 +577,32 @@ export const ContentBrowserPanel: React.FC = () => {
               try {
                 const refs = await bridge.deleteAsset(asset.uid, false);
                 if (refs.length > 0) {
-                  if (!window.confirm(`该资产被 ${refs.join(", ")} 引用，确认强制删除？`)) return;
+                  const ok = await confirmDialog({
+                    title: "强制删除被引用资产",
+                    message: "该资产仍被以下对象引用，确认强制删除？",
+                    details: refs,
+                    confirmLabel: "强制删除",
+                    cancelLabel: "取消",
+                    danger: true,
+                  });
+                  if (!ok) return;
                   await bridge.deleteAsset(asset.uid, true);
                 }
                 selectAsset(null);
                 pushLog(`已删除资产 ${asset.packagePath}`, "info");
+                toast.ok(`已删除资产 ${asset.packagePath}`);
                 syncFromBridge();
               } catch (err) {
-                pushLog((err as Error).message, "error");
+                const msg = (err as Error).message;
+                pushLog(msg, "error");
+                toast.error(msg);
               }
             })();
           },
         } as never
       );
     }
-    showContextMenu(ev.clientX, ev.clientY, items);
+    showContextMenu(ev.clientX, ev.clientY, items, ev.currentTarget.ownerDocument);
   };
 
   const renderFolderTree = (path: string, depth: number): React.ReactNode[] => {
@@ -676,7 +733,7 @@ export const ContentBrowserPanel: React.FC = () => {
 
         <div className="panel-header-spacer" />
 
-        <div className="search-wrap" style={{ width: 170, flex: "none" }}>
+        <div className="search-wrap cb-search-wrap">
           <Icon name="search" size="sm" />
           <input
             id="cb-search"
@@ -689,7 +746,8 @@ export const ContentBrowserPanel: React.FC = () => {
 
         <select
           id="cb-filter"
-          style={{ height: 24, fontSize: 11 }}
+          className="cb-filter-select"
+          aria-label="按资产类型筛选"
           value={kindFilter}
           onChange={(ev) => setKindFilter(ev.target.value)}
         >
@@ -702,18 +760,14 @@ export const ContentBrowserPanel: React.FC = () => {
           <option value="ShaderLibrary">Shader</option>
           <option value="AnimationClip">动画</option>
           <option value="AnimationGraph">动画图</option>
+          <option value="UiLayout">UI 布局</option>
+          <option value="Behavior">Rust 行为</option>
+          <option value="Font">字体</option>
           <option value="VolumeType">Profile Definition</option>
           <option value="VolumeProfile">Volume Profile</option>
         </select>
 
-        <div
-          style={{
-            display: "inline-flex",
-            border: "1px solid var(--border-default)",
-            borderRadius: "var(--radius-sm)",
-            overflow: "hidden",
-          }}
-        >
+        <div className="cb-view-toggle">
           <button
             id="cb-view-grid"
             type="button"
@@ -739,42 +793,50 @@ export const ContentBrowserPanel: React.FC = () => {
         {cbViewMode === "grid" && (
           <input
             id="cb-thumb-size"
+            className="cb-thumb-slider"
             type="range"
             min={84}
             max={180}
             value={cbThumbSize}
-            style={{ width: 68 }}
             title="调整缩略图尺寸"
             onChange={(ev) => setCbThumbSize(Number(ev.target.value))}
           />
         )}
 
-        <button
-          id="cb-import"
-          type="button"
-          className="btn xs"
-          onClick={() => importInputRef.current?.click()}
-        >
-          <Icon name="upload" size="sm" />
-          导入
-        </button>
+        <div className="cb-actions">
+          <button
+            id="cb-import"
+            type="button"
+            className="btn xs"
+            onClick={() => importInputRef.current?.click()}
+          >
+            <Icon name="upload" size="sm" />
+            <span>导入</span>
+          </button>
 
-        <Dropdown
-          triggerId="cb-new-btn"
-          triggerClassName="btn primary xs"
-          triggerContent="＋新建 ▾"
-          items={[
-            { id: "cb-new-material", label: "新建材质 (.material.toml)", onClick: createMaterial },
-            { id: "cb-new-scene", label: "新建场景 (.scene.toml)", onClick: createScene },
-            { id: "cb-new-animation", label: "新建动画图 (.animgraph.json)", disabled: !canCreateGraph, onClick: () => newAnimationGraph() },
-            { id: "cb-new-volume-type", label: "新建 Profile Definition", disabled: !canCreateVolume,
-              onClick: () => createVolume("VolumeType", effectiveFolder) },
-            { id: "cb-new-volume-profile", label: "新建 Volume Profile", disabled: !canCreateVolume,
-              onClick: () => createVolume("VolumeProfile", effectiveFolder) },
-            { divider: true },
-            { id: "cb-new-folder", label: "新建文件夹", onClick: createFolder },
-          ]}
-        />
+          <Dropdown
+            triggerId="cb-new-btn"
+            triggerClassName="btn primary xs"
+            triggerContent={
+              <>
+                <Icon name="plus" size="sm" />
+                <span>新建</span>
+                <Icon name="chevronDown" size="sm" />
+              </>
+            }
+            items={[
+              { id: "cb-new-material", label: "新建材质 (.material.toml)", onClick: createMaterial },
+              { id: "cb-new-scene", label: "新建场景 (.scene.toml)", onClick: createScene },
+              { id: "cb-new-animation", label: "新建动画图 (.animgraph.json)", disabled: !canCreateGraph, onClick: () => newAnimationGraph() },
+              { id: "cb-new-volume-type", label: "新建 Profile Definition", disabled: !canCreateVolume,
+                onClick: () => createVolume("VolumeType", effectiveFolder) },
+              { id: "cb-new-volume-profile", label: "新建 Volume Profile", disabled: !canCreateVolume,
+                onClick: () => createVolume("VolumeProfile", effectiveFolder) },
+              { divider: true },
+              { id: "cb-new-folder", label: "新建文件夹", onClick: createFolder },
+            ]}
+          />
+        </div>
       </div>
 
       <div className="cb-split">
@@ -822,11 +884,11 @@ export const ContentBrowserPanel: React.FC = () => {
           }}
         >
           {visibleGroups.length === 0 ? (
-            <div className="empty-state">
-              当前目录暂无匹配资产
-              <br />
-              可拖入 .glb / .png / .jpg / .hdr 文件，或点击右上角「＋新建」
-            </div>
+            <EmptyState
+              icon="folder"
+              title="当前目录暂无匹配资产"
+              description="可拖入 .glb / .png / .jpg / .hdr 文件，或点击右上角「新建」创建资源。"
+            />
           ) : cbViewMode === "grid" ? (
             <div className="cb-grid" style={{ paddingTop: before, paddingBottom: after }}>
               {groupsInView.map((group) => {

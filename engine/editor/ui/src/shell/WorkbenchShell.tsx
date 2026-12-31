@@ -38,7 +38,7 @@ function NativeConnection() {
       window.removeEventListener("online", check);
     };
   }, []);
-  return notice ? <span className="status-chip" role="alert" style={{ color: "#fbbf24" }}>{notice}</span> : null;
+  return notice ? <span className="status-chip status-warn" role="alert">{notice}</span> : null;
 }
 
 const StreamProgressChip: React.FC = () => {
@@ -71,7 +71,7 @@ const loadedThumbnails = () => thumbnailPipeline.getStats().loaded;
 
 function ThumbnailStats() {
   const loaded = React.useSyncExternalStore(subscribeThumbnails, loadedThumbnails);
-  return <>Thumbnails: .falx ({loaded} cached)</>;
+  return <>缩略图缓存: {loaded}</>;
 }
 
 interface WorkbenchShellProps {
@@ -90,22 +90,30 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   const clearUnreadErrors = useConsoleStore((s) => s.clearUnreadErrors);
   const mode = useEditorStore((s) => s.bridge?.mode || "wasm");
   const isReadOnly = useEditorStore((s) => s.isReadOnly);
-  // The animation tab can borrow the full workspace without rewriting the
-  // user's persisted dock sizes or focus mode.
-  const studio = useEditorStore(s => s.activeTabId.startsWith("animation:"));
-  const hideBottom = useEditorStore(s => s.animationWide && s.activeTabId.startsWith("animation:"));
+  // Scheme A: entering an animation tab auto-collapses regular docks while keeping HeaderBar & StatusBar.
+  // Toggling animationWide reversibly restores regular docks & rails without unmounting #viewport.
+  const hideStudioDocks = useEditorStore((s) => s.animationWide && s.activeTabId.startsWith("animation:"));
+
+  const lastResetNonce = React.useRef(wb.resetNonce);
+  React.useEffect(() => {
+    if (wb.resetNonce !== lastResetNonce.current) {
+      lastResetNonce.current = wb.resetNonce;
+      tools.reset();
+    }
+  }, [wb.resetNonce, tools]);
 
   const leftPanels = panelRegistry.byRegion("left");
   const rightPanels = panelRegistry.byRegion("right");
+  const rightRailPanels = rightPanels.filter((p) => !p.railHidden);
   const bottomPanels = panelRegistry.byRegion("bottom");
 
   const activeLeft = leftPanels.find((p) => p.id === wb.leftPanel) || leftPanels[0];
   const activeRight = rightPanels.find((p) => p.id === wb.rightPanel) || rightPanels[0];
   const activeBottom = bottomPanels.find((p) => p.id === wb.bottomPanel) || bottomPanels[0];
 
-  const showLeft = !studio && !wb.focusMode && wb.leftOpen && Boolean(activeLeft);
-  const showRight = !studio && !wb.focusMode && wb.rightOpen && Boolean(activeRight);
-  const showBottom = !hideBottom && !wb.focusMode && wb.bottomOpen && Boolean(activeBottom);
+  const showLeft = !hideStudioDocks && !wb.focusMode && wb.leftOpen && Boolean(activeLeft);
+  const showRight = !hideStudioDocks && !wb.focusMode && wb.rightOpen && Boolean(activeRight);
+  const showBottom = !hideStudioDocks && !wb.focusMode && wb.bottomOpen && Boolean(activeBottom);
 
   const LeftComp = activeLeft?.render;
   const RightComp = activeRight?.render;
@@ -117,7 +125,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 
       <div className="workbench" id="workbench">
         {/* Left Activity Rail */}
-        <nav className="rail rail-left" id="left-rail" aria-label="左侧工具栏" hidden={studio}>
+        <nav className="rail rail-left" id="left-rail" aria-label="左侧工具栏" hidden={hideStudioDocks}>
           {leftPanels.map((p) => (
             <button
               key={p.id}
@@ -186,7 +194,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
             />
           )}
 
-          {!hideBottom && !wb.focusMode && (
+          {!hideStudioDocks && !wb.focusMode && (
             <section
               id="bottom-dock"
               className={`bottom-dock${!wb.bottomOpen ? " collapsed" : ""}${
@@ -195,53 +203,66 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
               style={showBottom && !wb.bottomMaximized ? { height: wb.bottomHeight } : undefined}
             >
               <div className="dock-tabbar">
-                {bottomPanels.map((p) => {
-                  const badge = p.id === "console" ? (unreadErrors > 0 ? unreadErrors : null) : p.badge?.();
-                  return (
+                <div className="dock-tabs-scroll">
+                  {bottomPanels.map((p) => {
+                    const badge = p.id === "console" ? (unreadErrors > 0 ? unreadErrors : null) : p.badge?.();
+                    const isPopped = Boolean(tools.get(p.id));
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`dock-tab${wb.bottomPanel === p.id ? " active" : ""}${isPopped ? " is-popped" : ""}`}
+                        data-dock={p.id}
+                        title={isPopped ? `${p.title}（已在独立窗口打开）` : p.title}
+                        aria-label={p.title}
+                        onClick={() => {
+                          if (tools.focus(p.id)) return;
+                          wb.setBottomPanel(p.id);
+                          if (p.id === "console") clearUnreadErrors();
+                        }}
+                      >
+                        <Icon name={p.icon} size="sm" />
+                        <span className="dock-tab-label">{p.title}</span>
+                        {isPopped && <Icon name="externalLink" size="sm" className="dock-tab-pop" />}
+                        {badge !== null && badge !== undefined && <span className="err-pill">{badge}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="dock-tabbar-actions">
+                  {showBottom && isTool(activeBottom?.id) && (
                     <button
-                      key={p.id}
+                      id="btn-bottom-popout"
                       type="button"
-                      className={`dock-tab${wb.bottomPanel === p.id ? " active" : ""}`}
-                      data-dock={p.id}
-                      title={p.title}
-                      aria-label={p.title}
-                      onClick={() => {
-                        if (tools.focus(p.id)) return;
-                        wb.setBottomPanel(p.id);
-                        if (p.id === "console") clearUnreadErrors();
-                      }}
+                      className="btn ghost xs"
+                      title={`在独立窗口弹出 ${activeBottom.title}`}
+                      onClick={() => tools.pop(activeBottom.id, activeBottom.title)}
                     >
-                      <Icon name={p.icon} size="sm" />
-                      <span>{p.title}{tools.get(p.id) ? " ↗" : ""}</span>
-                      {badge !== null && badge !== undefined && <span className="err-pill">{badge}</span>}
+                      <Icon name="externalLink" size="sm" />
+                      <span className="dock-btn-label">弹出</span>
                     </button>
-                  );
-                })}
-                <div className="panel-header-spacer" />
-                {showBottom && isTool(activeBottom?.id) && (
-                  <button id="btn-bottom-popout" type="button" className="btn ghost xs"
-                    title={`弹出 ${activeBottom.title}`} onClick={() => tools.pop(activeBottom.id, activeBottom.title)}>
-                    ↗ 弹出
+                  )}
+                  <button
+                    id="btn-bottom-max"
+                    type="button"
+                    className="btn ghost xs icon-only"
+                    aria-label={wb.bottomMaximized ? "还原底部面板" : "最大化底部面板"}
+                    title={wb.bottomMaximized ? "还原底部面板" : "最大化底部面板"}
+                    onClick={() => wb.toggleBottomMaximized()}
+                  >
+                    <Icon name={wb.bottomMaximized ? "minimize" : "maximize"} size="sm" />
                   </button>
-                )}
-                <button
-                  id="btn-bottom-max"
-                  type="button"
-                  className="btn ghost xs icon-only"
-                  title="最大化/还原底部面板"
-                  onClick={() => wb.toggleBottomMaximized()}
-                >
-                  <Icon name={wb.bottomMaximized ? "chevronDown" : "chevronUp"} size="sm" />
-                </button>
-                <button
-                  id="btn-bottom-collapse"
-                  type="button"
-                  className="btn ghost xs icon-only"
-                  title="收起/展开底部面板"
-                  onClick={() => wb.setRegionOpen("bottom", !wb.bottomOpen)}
-                >
-                  <Icon name={wb.bottomOpen ? "chevronDown" : "chevronUp"} size="sm" />
-                </button>
+                  <button
+                    id="btn-bottom-collapse"
+                    type="button"
+                    className="btn ghost xs icon-only"
+                    aria-label={wb.bottomOpen ? "收起底部面板" : "展开底部面板"}
+                    title={wb.bottomOpen ? "收起底部面板" : "展开底部面板"}
+                    onClick={() => wb.setRegionOpen("bottom", !wb.bottomOpen)}
+                  >
+                    <Icon name={wb.bottomOpen ? "chevronDown" : "chevronUp"} size="sm" />
+                  </button>
+                </div>
               </div>
               {showBottom && BottomComp && (
                 <div className="dock-body">
@@ -275,9 +296,9 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
             ? <div className="dock-body" ref={tools.rightRef} /> : <RightComp />)}
         </aside>
 
-        {/* Right Tool Rail */}
-        <nav className="rail rail-right" id="right-rail" aria-label="右侧工具栏" hidden={studio}>
-          {rightPanels.map((p) => (
+        {/* Right Tool Rail (focused 3 core slots; render/texture settings remain dockable via Project Settings) */}
+        <nav className="rail rail-right" id="right-rail" aria-label="右侧工具栏" hidden={hideStudioDocks}>
+          {rightRailPanels.map((p) => (
             <button
               key={p.id}
               type="button"
@@ -298,16 +319,29 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 
       {tools.views}
       <footer className="status-bar">
-        <span id="status" className="status-msg" title={statusMessage}>
+        <button
+          id="status"
+          type="button"
+          className={`status-msg${unreadErrors > 0 ? " has-error" : ""}`}
+          title={`${statusMessage}（点击打开控制台日志）`}
+          onClick={() => {
+            useWorkbenchStore.setState({
+              focusMode: false,
+              bottomPanel: "console",
+              bottomOpen: true,
+            });
+            clearUnreadErrors();
+          }}
+        >
           {statusMessage}
-        </span>
+        </button>
         <span className="status-spacer" />
         {mode === "native" && <NativeConnection />}
         <StreamProgressChip />
         {isReadOnly && (
           <>
             <span className="pill-sep" />
-            <span id="readonly-badge" className="status-chip" style={{ color: "#fbbf24" }}>
+            <span id="readonly-badge" className="status-chip status-warn">
               只读模式
             </span>
           </>

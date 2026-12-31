@@ -4,6 +4,7 @@ import type { PanelRegion } from "./panelRegistry";
 
 export type LayoutPreset = "default" | "focus" | "asset";
 export type ContentViewMode = "grid" | "list";
+export type ProjectSettingsTab = "render" | "texture" | "world";
 
 export interface WorkbenchLayoutState {
   leftOpen: boolean;
@@ -25,6 +26,10 @@ export interface WorkbenchLayoutState {
   focusMode: boolean;
   /** Transient memory-only snapshot of the right dock prior to entering the bottom Profiler tab. */
   prevRightBeforeProfiler: { panel: string; open: boolean } | null;
+  /** Transient unified Project Settings modal state (null when closed). */
+  projectSettingsTab: ProjectSettingsTab | null;
+  /** Incremented on resetLayout so detached PanelWindows can be reclaimed cleanly. */
+  resetNonce: number;
 
   toggleRailPanel: (region: "left" | "right", panelId: string) => void;
   setRegionOpen: (region: PanelRegion, open: boolean) => void;
@@ -37,6 +42,8 @@ export interface WorkbenchLayoutState {
   setFocusMode: (enabled: boolean) => void;
   applyPreset: (preset: LayoutPreset) => void;
   resetLayout: () => void;
+  openProjectSettings: (tab?: ProjectSettingsTab) => void;
+  closeProjectSettings: () => void;
   setCbViewMode: (mode: ContentViewMode) => void;
   setCbThumbSize: (size: number) => void;
 }
@@ -57,6 +64,8 @@ export const DEFAULT_WORKBENCH_LAYOUT = {
   cbThumbSize: 108,
   focusMode: false,
   prevRightBeforeProfiler: null as { panel: string; open: boolean } | null,
+  projectSettingsTab: null as ProjectSettingsTab | null,
+  resetNonce: 0,
 };
 
 // Keep the desktop docks intact when a phone rotates or a window is resized.
@@ -170,7 +179,13 @@ export const useWorkbenchStore = create<WorkbenchLayoutState>()(
         }
       },
 
-      resetLayout: () => set(defaultLayout()),
+      resetLayout: () =>
+        set((s) => ({
+          ...defaultLayout(),
+          resetNonce: s.resetNonce + 1,
+        })),
+      openProjectSettings: (tab = "render") => set({ projectSettingsTab: tab }),
+      closeProjectSettings: () => set({ projectSettingsTab: null }),
       setCbViewMode: (mode) => set({ cbViewMode: mode }),
       setCbThumbSize: (size) => set({ cbThumbSize: Math.max(84, Math.min(180, Math.round(size))) }),
     }),
@@ -178,7 +193,12 @@ export const useWorkbenchStore = create<WorkbenchLayoutState>()(
       name: layoutKey(),
       merge: (saved, current) => ({ ...current, ...defaultLayout(), ...(saved as Partial<WorkbenchLayoutState>) }),
       partialize: (state) => {
-        const { prevRightBeforeProfiler: _ignored, ...persisted } = state;
+        const {
+          prevRightBeforeProfiler: _ignored,
+          projectSettingsTab: _ignoredTab,
+          resetNonce: _ignoredNonce,
+          ...persisted
+        } = state;
         return persisted;
       },
     }

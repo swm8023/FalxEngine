@@ -1,0 +1,375 @@
+/* ============================================================================
+   FalxEngine Streaming & World Partition Monitor
+   Aligned with docs/design/ui-mockup/styles/specialized.css & tokens.css
+   ============================================================================ */
+
+.stream-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--surface-1);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+.stream-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-subtle);
+  flex: none;
+}
+
+.stream-toolbar-spacer {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.stream-scale-control {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.stream-scale-control .mono-num {
+  min-width: 32px;
+  color: var(--text-primary);
+}
+
+.stream-scale-slider {
+  width: 112px;
+}
+
+.stream-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* --- Readiness & Phase Telemetry --- */
+.stream-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.stream-phase-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  align-items: center;
+}
+
+.stream-phase-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-secondary);
+}
+
+.stream-phase-item.failed {
+  color: var(--danger-text);
+}
+
+.stream-phase-item.done {
+  color: var(--ok-text);
+}
+
+.stream-phase-item.active {
+  color: var(--accent-text);
+}
+
+.stream-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+}
+
+.stream-summary-row strong {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+}
+
+.stream-summary-warn {
+  color: var(--warn-text);
+}
+
+.stream-files-details {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-2);
+}
+
+.stream-files-details > summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  user-select: none;
+}
+
+.stream-files-details > summary:hover {
+  color: var(--text-primary);
+}
+
+.stream-files-body {
+  margin-top: var(--space-3);
+  max-height: 220px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.stream-files-filter {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.stream-files-filter select {
+  height: var(--h-compact);
+  padding: 0 var(--space-3);
+  background: var(--surface-0);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+
+.stream-file-entry {
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+  font-size: var(--text-2xs);
+  user-select: text;
+}
+
+.stream-file-entry > summary {
+  cursor: pointer;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+}
+
+.stream-file-meta {
+  margin-top: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.stream-text-danger {
+  color: var(--danger-text);
+}
+
+.stream-text-ok {
+  color: var(--ok-text);
+}
+
+.stream-text-accent {
+  color: var(--accent-text);
+}
+
+.stream-text-warn {
+  color: var(--warn-text);
+}
+
+.stream-text-muted {
+  color: var(--text-muted);
+}
+
+/* --- Budget Strip --- */
+.stream-budget-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-5);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.budget-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 196px;
+  flex: 1;
+}
+
+.budget-head {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font-size: var(--text-2xs);
+  color: var(--text-secondary);
+}
+
+.budget-head .mono-num {
+  color: var(--text-primary);
+}
+
+.budget-track {
+  height: 5px;
+  background: var(--surface-0);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+
+.budget-fill {
+  height: 100%;
+  transition: width var(--dur-base) var(--ease-out);
+}
+
+.budget-fill.ok { background: var(--ok); }
+.budget-fill.warn { background: var(--warn); }
+.budget-fill.danger { background: var(--danger); }
+
+.stream-telemetry-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  font-size: var(--text-2xs);
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
+/* --- DataLayers Bar --- */
+.stream-datalayers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+
+.stream-datalayers-label {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+/* --- Levels & Bucket Filter --- */
+.stream-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  flex: 1;
+  min-height: 0;
+}
+
+.stream-level-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.stream-level-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+
+.stream-level-name {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.stream-level-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.stream-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.stream-cell-name {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.stream-cell-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* --- Analyze View --- */
+.stream-analyze-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.stream-analyze-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 132px;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.stream-analyze-stat-k {
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+}
+
+.stream-analyze-stat-v {
+  font-family: var(--font-mono);
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.stream-bucket-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}

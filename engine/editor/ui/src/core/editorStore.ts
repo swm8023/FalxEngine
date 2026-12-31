@@ -17,6 +17,7 @@ import {
 } from "./types";
 import { markPhase, useStreamProgressStore } from "./streamProgressStore";
 import { useConsoleStore } from "./consoleStore";
+import { confirmDialog } from "./dialogStore";
 import { useWorkbenchStore } from "./workbenchStore";
 
 interface EditorStoreState {
@@ -73,7 +74,7 @@ interface EditorStoreState {
   newAnimationGraph: (asset?: AssetRecord) => void;
   showAnimationGraph: (source: GraphSource, asset?: AssetRecord) => void;
   activateTab: (id: string) => void;
-  closeTab: (id: string) => void;
+  closeTab: (id: string) => Promise<void>;
   setMaterialPreviewShape: (shape: "sphere" | "cube") => void;
 
   setCurrentFolder: (folder: string) => void;
@@ -517,13 +518,23 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }
   },
 
-  closeTab: (id) => {
+  closeTab: async (id) => {
     if (id === "scene") return;
     const tab = get().tabs.find(t => t.id === id);
     if (tab?.kind === "animation") {
       const doc = useGraphDocuments.getState()[tab.uid];
       if (doc?.saving) return;
-      if (doc && doc.source !== doc.saved && !window.confirm("放弃这张动画图的未保存修改并关闭？")) return;
+      if (doc && doc.source !== doc.saved) {
+        const ok = await confirmDialog({
+          title: "放弃未保存修改",
+          message: "放弃这张动画图的未保存修改并关闭？",
+          confirmLabel: "放弃并关闭",
+          cancelLabel: "取消",
+          danger: true,
+        });
+        if (!ok) return;
+        if (useGraphDocuments.getState()[tab.uid]?.saving) return;
+      }
       closeGraph(tab.uid);
     }
     const wasActive = get().activeTabId === id;

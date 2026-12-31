@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Banner, Button, EmptyState } from "@/components/ui";
 import { Icon } from "@/components/Icon";
 import { AssetRefInput } from "@/components/properties/AssetRefInput";
 import { ComponentCard } from "@/components/properties/ComponentCard";
@@ -17,6 +18,8 @@ import { useEditorStore } from "@/core/editorStore";
 import { useViewportTools } from "@/core/viewportTools";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
+import { confirmDialog, promptDialog } from "@/core/dialogStore";
+import { toast } from "@/core/toastStore";
 import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import { asCustom, readCompression, texturePlatforms, textureSettings, textureTypes } from "@/core/textureSettings";
 import { KIND_STYLE, type ModelInspection, type SceneEntity, type TextureMetaData, type TextureMetaPlatform, type TexturePlatform, type TextureType } from "@/core/types";
@@ -41,25 +44,6 @@ const TEXTURE_FORMATS = [
 
 const deg = (r: number) => Number(((r * 180) / Math.PI).toFixed(2));
 const rad = (d: number) => (d * Math.PI) / 180;
-
-const PropCard: React.FC<{
-  title: string;
-  badge?: string;
-  defaultCollapsed?: boolean;
-  children: React.ReactNode;
-}> = ({ title, badge, defaultCollapsed = false, children }) => {
-  const [collapsed, setCollapsed] = useState(defaultCollapsed);
-  return (
-    <div className={`prop-card${collapsed ? " collapsed" : ""}`}>
-      <div className="prop-card-head" onClick={() => setCollapsed((v) => !v)}>
-        <Icon name={collapsed ? "chevronRight" : "chevronDown"} size="sm" />
-        <span className="prop-card-title">{title}</span>
-        {badge && <span className="prop-card-badge">{badge}</span>}
-      </div>
-      {!collapsed && <div className="prop-card-body">{children}</div>}
-    </div>
-  );
-};
 
 const ModelInspectorSection: React.FC<{ uid: string; showDescriptions?: boolean }> = ({
   uid,
@@ -616,9 +600,9 @@ function TransformSection({
     <ComponentCard
       dataComponentKey="falx.transform"
       title="Transform"
+      subtitle="局部姿态"
       icon="move"
       accentColor="var(--accent-hover)"
-      badge="局部姿态"
       description="控制实体的局部空间平移、欧拉旋转与缩放，支持拖拽轴标签微调。"
       showDescription={showDescriptions}
       forceExpanded={Boolean(q)}
@@ -632,7 +616,9 @@ function TransformSection({
             key={key}
             label={label}
             compactLabel
-            labelExtra={
+            rowClass="vec3-row"
+            showLabelUnit
+            tailExtra={
               lockable ? (
                 <button
                   type="button"
@@ -686,6 +672,7 @@ export const InspectorPanel: React.FC = () => {
   const {
     bridge,
     snapshot,
+    projectEpoch,
     selectedEntityId,
     selectedAssetUid,
     tabs,
@@ -705,8 +692,32 @@ export const InspectorPanel: React.FC = () => {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const modelUid = useMotion((s) => s.solo) || activeTab.uid;
   const entities = snapshot.scene?.entities || [];
-  const entity = entities.find((e) => e.id === selectedEntityId) || null;
-  const asset = snapshot.assets.find((a) => a.uid === selectedAssetUid) || null;
+
+  // Optional Pin target freezes the inspected entity or asset while navigating elsewhere.
+  const [pinnedTarget, setPinnedTarget] = useState<
+    | { kind: "entity"; id: number }
+    | { kind: "asset"; uid: string }
+    | null
+  >(null);
+  useEffect(() => setPinnedTarget(null), [projectEpoch]);
+
+  const effectiveEntityId =
+    pinnedTarget?.kind === "entity" ? pinnedTarget.id : selectedEntityId;
+  const effectiveAssetUid =
+    pinnedTarget?.kind === "asset"
+      ? pinnedTarget.uid
+      : pinnedTarget?.kind === "entity"
+      ? null
+      : selectedAssetUid;
+
+  const entity = entities.find((e) => e.id === effectiveEntityId) || null;
+  const asset = snapshot.assets.find((a) => a.uid === effectiveAssetUid) || null;
+
+  useEffect(() => {
+    if (pinnedTarget?.kind === "entity" && !entity) setPinnedTarget(null);
+    if (pinnedTarget?.kind === "asset" && !asset) setPinnedTarget(null);
+  }, [pinnedTarget, entity, asset]);
+
   const [assetPreviewUrl, setAssetPreviewUrl] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -724,20 +735,55 @@ export const InspectorPanel: React.FC = () => {
   }, [asset?.uid, asset?.contentHash, bridge]);
 
   const headerTitle =
-    activeTab.kind === "material"
+    activeTab.kind === "material" && !pinnedTarget
       ? "材质属性编辑器"
-      : activeTab.kind === "model"
+      : activeTab.kind === "model" && !pinnedTarget
       ? "模型资产属性"
-      : activeTab.kind === "texture"
+      : activeTab.kind === "texture" && !pinnedTarget
       ? "贴图导入规则"
       : "属性检查器";
 
-  const mapInspector = bridge?.maps && activeTab.kind === "scene" && (playLocked || !asset) ? bridge.maps : undefined;
+  const mapInspector =
+    !pinnedTarget && bridge?.maps && activeTab.kind === "scene" && (playLocked || !asset)
+      ? bridge.maps
+      : undefined;
   const showToolbar =
     (activeTab.kind === "scene" && !!(entity || mapInspector)) ||
     activeTab.kind === "material" ||
     activeTab.kind === "model" ||
-    activeTab.kind === "texture";
+    activeTab.kind === "texture" ||
+    Boolean(pinnedTarget);
+
+  const canPin = Boolean(entity || asset) && (activeTab.kind === "scene" || Boolean(pinnedTarget));
+  const togglePin = () => {
+    if (pinnedTarget) {
+      setPinnedTarget(null);
+    } else if (entity) {
+      setPinnedTarget({ kind: "entity", id: entity.id });
+    } else if (asset) {
+      setPinnedTarget({ kind: "asset", uid: asset.uid });
+    }
+  };
+
+  const contextLabel = pinnedTarget
+    ? pinnedTarget.kind === "entity"
+      ? `已锁定实体 › ${entity?.name ?? `#${pinnedTarget.id}`}`
+      : `已锁定资产 › ${asset?.packagePath ?? pinnedTarget.uid}`
+    : activeTab.kind === "material"
+    ? `材质标签 › ${activeTab.packagePath || activeTab.label}`
+    : activeTab.kind === "model"
+    ? `模型标签 › ${activeTab.packagePath || activeTab.label}`
+    : activeTab.kind === "texture"
+    ? `贴图标签 › ${activeTab.packagePath || activeTab.label}`
+    : activeTab.kind === "ui"
+    ? `UI 预览 › ${activeTab.packagePath || activeTab.label}`
+    : entity
+    ? `主场景 › ${entity.name} (#${entity.id})`
+    : asset
+    ? `资源浏览器 › ${asset.packagePath}`
+    : mapInspector?.tree.selected
+    ? `主场景 › ${mapInspector.tree.selected.name}`
+    : "未选择目标";
 
   return (
     <div className="inspector-root">
@@ -765,7 +811,28 @@ export const InspectorPanel: React.FC = () => {
         </button>
       </div>
 
-      {showToolbar && (activeTab.kind === "scene" || activeTab.kind === "material") && (
+      <div className={`inspector-context-bar${pinnedTarget ? " is-pinned" : ""}`}>
+        <Icon name={pinnedTarget ? "pin" : entity ? "cube" : asset ? "folder" : "sliders"} size="sm" />
+        <span className="inspector-context-path" title={contextLabel}>
+          {contextLabel}
+        </span>
+        {(canPin || pinnedTarget) && (
+          <Button
+            id="inspector-pin"
+            size="micro"
+            variant="ghost"
+            active={Boolean(pinnedTarget)}
+            aria-pressed={Boolean(pinnedTarget)}
+            title={pinnedTarget ? "取消锁定检查器（恢复跟随选中变化）" : "锁定当前检查器对象（切换资源浏览不跳转）"}
+            aria-label={pinnedTarget ? "解锁检查器" : "锁定检查器"}
+            onClick={togglePin}
+          >
+            <Icon name="pin" size="sm" />
+          </Button>
+        )}
+      </div>
+
+      {showToolbar && (activeTab.kind === "scene" || activeTab.kind === "material" || Boolean(pinnedTarget)) && (
         <div className="inspector-toolbar">
           <div className="search-wrap">
             <Icon name="search" size="sm" />
@@ -773,7 +840,7 @@ export const InspectorPanel: React.FC = () => {
               id="inspector-search"
               type="search"
               aria-label="搜索组件或属性"
-              placeholder={activeTab.kind === "material" ? "搜索材质参数、贴图或开关…" : "搜索组件或属性…"}
+              placeholder={activeTab.kind === "material" && !pinnedTarget ? "搜索材质参数、贴图或开关…" : "搜索组件或属性…"}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -793,19 +860,25 @@ export const InspectorPanel: React.FC = () => {
 
       <div id="inspector-body" className="inspector-scroll">
         {playLocked && (
-          <div id="inspector-play-lock" className="prop-diagnostic warn">
-            <span>Play Mode 运行中（检查器只读锁定，点击 Stop 后恢复编辑）</span>
-          </div>
+          <Banner id="inspector-play-lock" tone="warn">
+            Play Mode 运行中（检查器只读锁定，点击 Stop 后恢复编辑）
+          </Banner>
         )}
-        {mapInspector && <MapInspector maps={mapInspector} searchQuery={searchQuery}
-          showDescriptions={inspectorShowDescriptions} TransformSection={TransformSection}/>}
-        <div style={playLocked ? { pointerEvents: "none", opacity: 0.65, display: "flex", flexDirection: "column", gap: 7 } : { display: "flex", flexDirection: "column", gap: 7 }}>
-          {mapInspector ? null : activeTab.kind === "material" ? (
+        {mapInspector && (
+          <MapInspector
+            maps={mapInspector}
+            searchQuery={searchQuery}
+            showDescriptions={inspectorShowDescriptions}
+            TransformSection={TransformSection}
+          />
+        )}
+        <div className={`inspector-stack${playLocked ? " is-locked" : ""}`}>
+          {mapInspector ? null : !pinnedTarget && activeTab.kind === "material" ? (
             snapshot.assets.find((a) => a.uid === activeTab.uid)?.subName ? (
-              <PropCard title="内嵌材质" badge="只读">
-                <strong>{activeTab.packagePath}</strong>
+              <ComponentCard title="内嵌材质" icon="circle" accentColor="var(--kind-material)" badge="只读">
+                <div className="ins-kv-mono">{activeTab.packagePath}</div>
                 <div className="model-note">如需编辑，请在模型的“网格、材质与贴图”中提取材质。</div>
-              </PropCard>
+              </ComponentCard>
             ) : (
               <MaterialInspector2
                 key={activeTab.uid}
@@ -814,15 +887,15 @@ export const InspectorPanel: React.FC = () => {
                 showDescriptions={inspectorShowDescriptions}
               />
             )
-          ) : activeTab.kind === "model" ? (
+          ) : !pinnedTarget && activeTab.kind === "model" ? (
             <ModelInspectorSection key={modelUid} uid={modelUid} showDescriptions={inspectorShowDescriptions} />
-          ) : activeTab.kind === "texture" ? (
+          ) : !pinnedTarget && activeTab.kind === "texture" ? (
             <TextureMetaInspectorSection key={activeTab.uid} uid={activeTab.uid} showDescriptions={inspectorShowDescriptions} />
-          ) : activeTab.kind === "ui" ? (
-            <PropCard title="UI 只读预览" badge="UiDocument">
-              <div>{activeTab.packagePath}</div>
-              <p>显示布局的初始状态。预览中不运行 Rust 行为，也不接收游戏输入。</p>
-            </PropCard>
+          ) : !pinnedTarget && activeTab.kind === "ui" ? (
+            <ComponentCard title="UI 只读预览" icon="layout" accentColor="var(--kind-texture)" badge="UiDocument">
+              <div className="ins-kv-mono">{activeTab.packagePath}</div>
+              <div className="model-note">显示布局的初始状态。预览中不运行 Rust 行为，也不接收游戏输入。</div>
+            </ComponentCard>
           ) : entity ? (
             <>
               <div className="ins-hero">
@@ -889,15 +962,17 @@ export const InspectorPanel: React.FC = () => {
                     type="button"
                     className="btn danger xs icon-only"
                     title="删除节点"
-                    onClick={() => {
+                    onClick={async () => {
                       if (!bridge) return;
                       try {
-                        if (!confirmRemoval(entities, entity.id)) return;
+                        if (!(await confirmRemoval(entities, entity.id))) return;
                         bridge.deleteEntity(entity.id);
                         selectEntity(null);
                         syncFromBridge();
                       } catch (err) {
-                        pushLog((err as Error).message, "error");
+                        const msg = (err as Error).message;
+                        pushLog(msg, "error");
+                        toast.error(msg);
                       }
                     }}
                   >
@@ -933,35 +1008,27 @@ export const InspectorPanel: React.FC = () => {
                     <img src={assetPreviewUrl} alt={asset.packagePath} />
                   </div>
                 )}
-                <PropCard
+                <ComponentCard
                   title={asset.subName ? "模型内嵌资源" : "资产信息"}
+                  icon="folder"
+                  accentColor={KIND_STYLE[asset.kind]?.color || "var(--accent-hover)"}
                   badge={KIND_STYLE[asset.kind]?.label || asset.kind}
                 >
-                  <div className="field-grid">
-                    <span className="field-label">Package</span>
-                    <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, wordBreak: "break-all" }}>
-                      {asset.packagePath}
-                    </span>
-                  </div>
-                  <div className="field-grid">
-                    <span className="field-label">UID</span>
-                    <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
-                      {asset.uid}
-                    </span>
-                  </div>
-                  <div className="field-grid">
-                    <span className="field-label">{asset.subName ? "所属模型" : "源文件"}</span>
-                    <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
-                      {asset.sourceFile}
-                    </span>
-                  </div>
-                  <div className="field-grid">
-                    <span className="field-label">伴生 .meta</span>
-                    <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                  <PropertyRow label="Package">
+                    <span className="ins-kv-mono">{asset.packagePath}</span>
+                  </PropertyRow>
+                  <PropertyRow label="UID">
+                    <span className="ins-kv-muted">{asset.uid}</span>
+                  </PropertyRow>
+                  <PropertyRow label={asset.subName ? "所属模型" : "源文件"}>
+                    <span className="ins-kv-muted">{asset.sourceFile}</span>
+                  </PropertyRow>
+                  <PropertyRow label="伴生 .meta">
+                    <span className="ins-kv-muted">
                       {asset.subName ? "与所属模型共用" : asset.hasMeta ? "有" : asset.kind === "AnimationGraph" ? "无 (原生 JSON)" : "无 (原生 TOML)"}
                     </span>
-                  </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                  </PropertyRow>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
                     <button id="ins-open-asset" type="button" className="btn primary" onClick={() => openAssetTab(asset)}>
                       打开编辑器
                     </button>
@@ -992,15 +1059,23 @@ export const InspectorPanel: React.FC = () => {
                           className="btn"
                           onClick={() => {
                             if (!bridge) return;
-                            const next = window.prompt("输入新的工程相对路径 (assets/...)", asset.sourceFile);
-                            if (!next || next === asset.sourceFile) return;
                             void (async () => {
+                              const next = await promptDialog({
+                                title: "移动 / 重命名资产",
+                                label: "输入新的工程相对路径 (assets/...)",
+                                defaultValue: asset.sourceFile,
+                                validate: (v) => (v.trim() ? null : "路径不能为空"),
+                              });
+                              if (!next || next === asset.sourceFile) return;
                               try {
-                                const newPkg = await bridge.moveAsset(asset.uid, next);
+                                const newPkg = await bridge.moveAsset(asset.uid, next.trim());
                                 pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
+                                toast.ok(`已移动资产至 ${newPkg}`);
                                 syncFromBridge();
                               } catch (err) {
-                                pushLog((err as Error).message, "error");
+                                const msg = (err as Error).message;
+                                pushLog(msg, "error");
+                                toast.error(msg);
                               }
                             })();
                           }}
@@ -1017,14 +1092,25 @@ export const InspectorPanel: React.FC = () => {
                               try {
                                 const refs = await bridge.deleteAsset(asset.uid, false);
                                 if (refs.length > 0) {
-                                  if (!window.confirm(`该资产被 ${refs.join(", ")} 引用，确认强制删除？`)) return;
+                                  const ok = await confirmDialog({
+                                    title: "强制删除被引用资产",
+                                    message: "该资产仍被以下对象引用，确认强制删除？",
+                                    details: refs,
+                                    confirmLabel: "强制删除",
+                                    cancelLabel: "取消",
+                                    danger: true,
+                                  });
+                                  if (!ok) return;
                                   await bridge.deleteAsset(asset.uid, true);
                                 }
                                 selectAsset(null);
                                 pushLog(`已删除资产 ${asset.packagePath}`, "info");
+                                toast.ok(`已删除资产 ${asset.packagePath}`);
                                 syncFromBridge();
                               } catch (err) {
-                                pushLog((err as Error).message, "error");
+                                const msg = (err as Error).message;
+                                pushLog(msg, "error");
+                                toast.error(msg);
                               }
                             })();
                           }}
@@ -1034,13 +1120,16 @@ export const InspectorPanel: React.FC = () => {
                       </>
                     )}
                   </div>
-                </PropCard>
+                </ComponentCard>
               </>
             )
           ) : (
-            <div id="empty-selection" className="empty-state">
-              在左侧场景层级中选择节点，或在底部资源浏览器中选择资产以查看与编辑属性
-            </div>
+            <EmptyState
+              id="empty-selection"
+              icon="sliders"
+              title="未选择检查目标"
+              description="在左侧场景层级中选择节点，或在底部资源浏览器中选择资产以查看与编辑属性。"
+            />
           )}
         </div>
       </div>

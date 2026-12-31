@@ -6,7 +6,10 @@ import { sendHost } from "@/core/nativeEngine";
 import React, { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
+import { isAnyOverlayOpen } from "@/core/layerStack";
 import { useStreamProgressStore } from "@/core/streamProgressStore";
+import { Icon } from "@/components/Icon";
+import { useContextMenuStore } from "@/components/ContextMenu";
 import { ViewportOverlay } from "./ViewportOverlay";
 import { ViewportHud } from "./ViewportHud";
 import { useWorkbenchStore } from "@/core/workbenchStore";
@@ -46,7 +49,7 @@ const ViewportStreamBadge: React.FC<{ ready: boolean }> = ({ ready }) => {
   const streamProgress = useStreamProgressStore((s) => s.progress);
   if (!ready || streamProgress.settled) return null;
   return (
-    <div id="viewport-stream-badge" className="vp-pill" style={{ color: "#93c5fd" }}>
+    <div id="viewport-stream-badge" className="vp-pill" style={{ color: "var(--accent-text)" }}>
       异步流式加载 {streamProgress.loaded} /{" "}
       {streamProgress.loaded + streamProgress.queued + streamProgress.loading}…
     </div>
@@ -99,11 +102,29 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
   const animation = activeTab.kind === "animation";
   const graphDocs = useGraphDocuments();
   const [modelInfo, setModelInfo] = useState<ModelInspection | null>(null);
-  const activeButton = useRef<HTMLButtonElement>(null);
+  const activeTabRef = useRef<HTMLDivElement>(null);
+  const tabsScrollRef = useRef<HTMLDivElement>(null);
+  const [tabsOverflow, setTabsOverflow] = useState(false);
 
   useEffect(() => {
-    activeButton.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    activeTabRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [activeTabId]);
+
+  useEffect(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const check = () => {
+      setTabsOverflow(el.scrollWidth - el.clientWidth - el.scrollLeft > 4);
+    };
+    check();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(check) : null;
+    ro?.observe(el);
+    el.addEventListener("scroll", check, { passive: true });
+    return () => {
+      ro?.disconnect();
+      el.removeEventListener("scroll", check);
+    };
+  }, [tabs.length, activeTabId]);
 
   useEffect(() => {
     if (activeTab.kind !== "model" || !bridge) {
@@ -236,6 +257,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.target instanceof Element && ev.target.closest(".ag-play")) return;
       if (composing || ev.isComposing || ev.key === "Process") return;
+      // Do not steal keystrokes or exit Play Mode while an editor Modal/CommandPalette/Menu is open (except Shift+Esc).
+      if (isAnyOverlayOpen(document) && !(ev.code === "Escape" && ev.shiftKey)) return;
       if (ev.code === "Escape") {
         if (ev.shiftKey) {
           ev.preventDefault();
@@ -335,32 +358,99 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
   return (
     <>
       <div className="editor-tabbar">
-        <div id="editor-tabs" className="editor-tabs" role="tablist">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              ref={tab.id === activeTabId ? activeButton : null}
-              title={tab.packagePath || tab.label}
-              type="button"
-              role="tab"
-              data-tab={tab.id}
-              className={`editor-tab tab${tab.id === activeTabId ? " active" : ""}`}
-              onClick={() => activateTab(tab.id)}
-            >
-              <span>{tab.label}{tab.kind === "animation" && graphDocs[tab.uid]?.source !== graphDocs[tab.uid]?.saved ? " *" : ""}</span>
-              {tab.id !== "scene" && (
-                <span
-                  className="tab-close"
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    closeTab(tab.id);
+        <div className={`editor-tabs-wrap${tabsOverflow ? " has-overflow" : ""}`}>
+          <div id="editor-tabs" ref={tabsScrollRef} className="editor-tabs" role="tablist">
+            {tabs.map((tab) => {
+              const isActive = tab.id === activeTabId;
+              const isDirtyAnim =
+                tab.kind === "animation" && graphDocs[tab.uid]?.source !== graphDocs[tab.uid]?.saved;
+              const otherCloseable = tabs.filter((t) => t.id !== "scene" && t.id !== tab.id);
+              const allCloseable = tabs.filter((t) => t.id !== "scene");
+              return (
+                <div
+                  key={tab.id}
+                  ref={isActive ? activeTabRef : null}
+                  title={tab.packagePath || tab.label}
+                  role="tab"
+                  tabIndex={0}
+                  aria-selected={isActive}
+                  data-tab={tab.id}
+                  className={`editor-tab tab${isActive ? " active" : ""}`}
+                  onClick={() => activateTab(tab.id)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter" || ev.key === " ") {
+                      ev.preventDefault();
+                      activateTab(tab.id);
+                    }
+                  }}
+                  onMouseDown={(ev) => {
+                    if (ev.button === 1 && tab.id !== "scene") {
+                      ev.preventDefault();
+                    }
+                  }}
+                  onAuxClick={(ev) => {
+                    if (ev.button === 1 && tab.id !== "scene") {
+                      ev.preventDefault();
+                      void closeTab(tab.id);
+                    }
+                  }}
+                  onContextMenu={(ev) => {
+                    ev.preventDefault();
+                    useContextMenuStore.getState().show(
+                      ev.clientX,
+                      ev.clientY,
+                      [
+                        {
+                          label: "关闭当前标签",
+                          icon: "close",
+                          disabled: tab.id === "scene",
+                          onClick: () => void closeTab(tab.id),
+                        },
+                        {
+                          label: "关闭其他标签",
+                          disabled: otherCloseable.length === 0,
+                          onClick: () => {
+                            void (async () => {
+                              for (const t of otherCloseable) await closeTab(t.id);
+                            })();
+                          },
+                        },
+                        {
+                          label: "关闭全部非主场景标签",
+                          disabled: allCloseable.length === 0,
+                          onClick: () => {
+                            void (async () => {
+                              for (const t of allCloseable) await closeTab(t.id);
+                            })();
+                          },
+                        },
+                      ],
+                      ev.currentTarget.ownerDocument
+                    );
                   }}
                 >
-                  ×
-                </span>
-              )}
-            </button>
-          ))}
+                  <span className="editor-tab-label">
+                    {tab.label}
+                    {isDirtyAnim ? " *" : ""}
+                  </span>
+                  {tab.id !== "scene" && (
+                    <button
+                      type="button"
+                      className="tab-close editor-tab-close"
+                      aria-label={`关闭 ${tab.label}`}
+                      title="关闭标签 (中键)"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void closeTab(tab.id);
+                      }}
+                    >
+                      <Icon name="close" size="sm" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
         <div className="tabbar-meta">
           {!sceneNavigation && !isMock && activeTab.kind !== "texture" && quality}
@@ -427,7 +517,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
                 >
                   几何: {materialPreviewShape === "sphere" ? "球体" : "立方体"}
                 </button>
-                <div className="vp-pill" style={{ color: "#86efac" }}>
+                <div className="vp-pill" style={{ color: "var(--ok-text)" }}>
                   {snapshot.assets.find((a) => a.uid === activeTab.uid)?.subName ? "内嵌材质 · 只读" : "右侧编辑实时热更新"}
                 </div>
               </div>
@@ -435,39 +525,48 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           </div>
 
           <div className="vp-hud-tr vp-focus-controls">
-            <ViewportStreamBadge ready={ready} />
-            {ready && shader && (
-              <div id="viewport-shader-status" className="vp-pill" role="status"
-                style={{ color: shader.failed ? "var(--warning, #fbbf24)" : "#93c5fd" }}>
-                <span className="shader-progress-label">{shader.message}</span>
-                {shader.failed && (
-                  <button id="retry-project-shaders" className="btn xs" type="button"
-                    onClick={() => void bridge?.compileProjectShaders()}>
-                    重试
-                  </button>
-                )}
-              </div>
-            )}
-            {focusMode && (
-              <button
-                id="btn-exit-focus"
-                type="button"
-                className="btn vp-pill vp-focus-exit"
-                onClick={() => setFocusMode(false)}
-              >
-                退出专注模式 (Esc)
-              </button>
-            )}
-          </div>
-          {isPlaying && (
-            <div className="vp-hud-tr" style={{ pointerEvents: "none" }}>
+            <div className="vp-hud-tr-row">
+              <ViewportStreamBadge ready={ready} />
+              {ready && shader && (
+                <div
+                  id="viewport-shader-status"
+                  className="vp-pill"
+                  role="status"
+                  style={{ color: shader.failed ? "var(--warn-text)" : "var(--accent-text)" }}
+                >
+                  <span className="shader-progress-label">{shader.message}</span>
+                  {shader.failed && (
+                    <button
+                      id="retry-project-shaders"
+                      className="btn xs"
+                      type="button"
+                      onClick={() => void bridge?.compileProjectShaders()}
+                    >
+                      重试
+                    </button>
+                  )}
+                </div>
+              )}
+              {focusMode && (
+                <button
+                  id="btn-exit-focus"
+                  type="button"
+                  className="btn vp-pill vp-focus-exit"
+                  onClick={() => setFocusMode(false)}
+                >
+                  退出专注模式 (Esc)
+                </button>
+              )}
+            </div>
+            {isPlaying && (
               <div
                 id="play-mode-banner"
                 data-status={playStatus}
                 className="vp-pill"
                 style={{
-                  borderColor: playStatus === "faulted" ? "rgba(239,68,68,0.6)" : "rgba(74,222,128,0.5)",
-                  color: playStatus === "faulted" ? "#fca5a5" : "#86efac",
+                  pointerEvents: "none",
+                  borderColor: playStatus === "faulted" ? "var(--danger-border)" : "var(--ok-border)",
+                  color: playStatus === "faulted" ? "var(--danger-text)" : "var(--ok-text)",
                 }}
               >
                 <strong>
@@ -482,8 +581,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
                 <span className="pill-sep" />
                 <span>{playFault || <>Shift+Esc<span className="play-exit-hint"> 随时退出</span></>}</span>
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           {activeTab.kind==="model" && modelInfo?.uid===activeTab.uid && bridge && !isMock &&
             !!(modelInfo.binding_error || modelInfo.info?.skins.length || modelInfo.animations.length || modelInfo.sub_assets.filter(s=>s.kind==="Mesh").length>1) &&

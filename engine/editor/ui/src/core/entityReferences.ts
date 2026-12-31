@@ -1,9 +1,14 @@
+import { confirmDialog } from "./dialogStore";
 import type { SceneEntity } from "./types";
 
 // Only references from components that survive the removal need repair.
 // Entity references in the serialized component data have the same shape
 // in both hosts, including behavior overrides inside binding arrays.
-export function confirmRemoval(entities: SceneEntity[], id: number, component?: string): boolean {
+export async function confirmRemoval(
+  entities: SceneEntity[],
+  id: number,
+  component?: string
+): Promise<boolean> {
   const removed = new Set([id]);
   if (!component) {
     // The editor snapshot is in hierarchy order (parents precede children).
@@ -31,7 +36,13 @@ export function confirmRemoval(entities: SceneEntity[], id: number, component?: 
       visit(data, row.name + " (#" + row.id + ") " + key);
     }
   }
-  return !affected.length || window.confirm(
-    "删除后以下引用将失效，修复后才能试玩或发布。\n\n" + affected.join("\n") + "\n\n继续删除？"
-  );
+  if (!affected.length) return true;
+  return confirmDialog({
+    title: component ? "移除组件引用警告" : "删除节点引用警告",
+    message: "删除后以下引用将失效，修复后才能试玩或发布。继续删除？",
+    details: affected,
+    confirmLabel: "继续删除",
+    cancelLabel: "取消",
+    danger: true,
+  });
 }

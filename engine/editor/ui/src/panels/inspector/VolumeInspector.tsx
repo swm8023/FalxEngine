@@ -226,7 +226,9 @@ export function VolumeInspector({ entity, api, edit, disabled, searchQuery }: Co
     return <ComponentCard title={title} dataComponentKey={key} icon="layers" forceExpanded={!!query}
       headerActions={data[key] && <button type="button" className="btn ghost xs icon-only" disabled={disabled}
         title={"移除 " + title} aria-label={"移除 " + title} onClick={() => {
-          if (confirmRemoval(snapshot.scene?.entities ?? [], entity.id, key)) void edit({ [key]: null });
+          void (async () => {
+            if (await confirmRemoval(snapshot.scene?.entities ?? [], entity.id, key)) void edit({ [key]: null });
+          })();
         }}><Icon name="trash" size="sm"/></button>}>
       <div className="vol-fields">{body}</div>
     </ComponentCard>;

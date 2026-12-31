@@ -3,42 +3,52 @@ import { DragNumberInput } from "./DragNumberInput";
 
 export interface SliderInputProps {
   id?: string;
+  numberInputId?: string;
   label?: string;
   value: number;
   min: number;
   max: number;
   step?: number;
+  precision?: number;
   integer?: boolean;
   logarithmic?: boolean;
   unit?: string;
   disabled?: boolean;
   onPreview?: (next: number) => void;
-  onCommit: (next: number) => void;
+  onCommit?: (next: number) => void;
+  /** Convenience alias for standalone sliders that only need a single handler. */
+  onChange?: (next: number) => void;
   onCancel?: () => void;
 }
 
 export const SliderInput: React.FC<SliderInputProps> = ({
   id,
+  numberInputId,
   label,
   value,
   min,
   max,
   step,
+  precision = 4,
   integer = false,
   logarithmic = false,
   unit,
   disabled = false,
   onPreview,
   onCommit,
+  onChange,
   onCancel,
 }) => {
   const [dragging, setDragging] = useState(false);
   const [liveVal, setLiveVal] = useState<number | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
   const startValRef = useRef(value);
   const latestRef = useRef(value);
   const effectiveStep = step ?? (integer ? 1 : Math.max(0.001, Number(((max - min) / 200).toPrecision(2))));
   const useLog = logarithmic && min > 0 && max > min;
+  const commit = onCommit ?? onChange ?? (() => {});
+  const preview = onPreview ?? onChange;
 
   const shown = liveVal ?? value;
   const clamped = Math.max(min, Math.min(max, Number.isFinite(shown) ? shown : min));
@@ -52,6 +62,7 @@ export const SliderInput: React.FC<SliderInputProps> = ({
 
   useEffect(() => {
     if (!dragging) return;
+    const win = trackRef.current?.ownerDocument?.defaultView ?? window;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
@@ -61,8 +72,8 @@ export const SliderInput: React.FC<SliderInputProps> = ({
       setLiveVal(null);
       if (latestRef.current !== startValRef.current) onCancel?.();
     };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    win.addEventListener("keydown", onKey, true);
+    return () => win.removeEventListener("keydown", onKey, true);
   }, [dragging, onCancel]);
 
   const finishDrag = () => {
@@ -72,7 +83,7 @@ export const SliderInput: React.FC<SliderInputProps> = ({
     const finalVal = latestRef.current;
     setLiveVal(null);
     if (finalVal !== startValRef.current) {
-      onCommit(finalVal);
+      commit(finalVal);
     }
   };
 
@@ -84,11 +95,12 @@ export const SliderInput: React.FC<SliderInputProps> = ({
 
   return (
     <div className="prop-slider">
-      <div className={`prop-slider-track-wrap${dragging ? " dragging" : ""}`}>
+      <div ref={trackRef} className={`prop-slider-track-wrap${dragging ? " dragging" : ""}`}>
         <div className="prop-slider-fill" style={{ width: `${pct}%` }} />
         <div className="prop-slider-value-overlay">
-          <span>{integer ? Math.round(min) : Number(min.toFixed(2))}</span>
-          <span>{integer ? Math.round(max) : Number(max.toFixed(2))}</span>
+          <span className="prop-slider-bound">{integer ? Math.round(min) : Number(min.toFixed(2))}</span>
+          {useLog && <span className="prop-slider-log-badge">LOG</span>}
+          <span className="prop-slider-bound">{integer ? Math.round(max) : Number(max.toFixed(2))}</span>
         </div>
         <input
           id={id}
@@ -113,9 +125,9 @@ export const SliderInput: React.FC<SliderInputProps> = ({
             latestRef.current = next;
             if (draggingRef.current) {
               setLiveVal(next);
-              onPreview?.(next);
+              preview?.(next);
             } else {
-              onCommit(next);
+              commit(next);
             }
           }}
           onPointerUp={finishDrag}
@@ -123,23 +135,24 @@ export const SliderInput: React.FC<SliderInputProps> = ({
         />
       </div>
       <DragNumberInput
-        id={id ? `${id}-num` : undefined}
+        id={numberInputId ?? (id ? `${id}-num` : undefined)}
         label={label ? `${label} 数值` : undefined}
         value={clamped}
         integer={integer}
         min={min}
         max={max}
         step={effectiveStep}
+        precision={precision}
         speed={integer ? 0.25 : Math.max(0.005, (max - min) / 180)}
         unit={unit}
         disabled={disabled}
         onPreview={(v) => {
           setLiveVal(v);
-          onPreview?.(v);
+          preview?.(v);
         }}
         onCommit={(v) => {
           setLiveVal(null);
-          onCommit(v);
+          commit(v);
         }}
         onCancel={() => {
           setLiveVal(null);

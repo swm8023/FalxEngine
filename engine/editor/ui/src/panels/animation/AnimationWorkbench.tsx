@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "@/components/Icon";
 import type { EngineBridge } from "@/core/engineBridge";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
@@ -280,10 +281,22 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
       <button onClick={() => { retries.current = 0; refresh(n => n + 1); }} title="重新载入骨架和片段依赖">刷新预览</button>
       <span className="ag-fill">{message}</span>
       <button className="ag-show-monitor" onClick={() => setMonitor(!monitor)} aria-pressed={monitor}>诊断</button>
-      <button onClick={() => {
-        useEditorStore.setState({ animationWide: !wide });
-        if (wide) useWorkbenchStore.getState().setBottomPanel("browser");
-      }}>{wide ? "资源浏览器" : "展开工作台"}</button>
+      <button
+        id="animation-toggle-docks"
+        type="button"
+        aria-pressed={!wide}
+        title={wide ? "展开左右与底部常规工作台面板" : "收起常规工作台面板以最大化动画工作区"}
+        onClick={() => {
+          const nextWide = !wide;
+          useEditorStore.setState({ animationWide: nextWide });
+          if (!nextWide) {
+            useWorkbenchStore.setState({ focusMode: false, bottomOpen: true, bottomPanel: "browser" });
+          }
+        }}
+      >
+        <Icon name="layout" size="sm" />
+        <span>{wide ? "展开工作台面板" : "收起工作台面板"}</span>
+      </button>
       <button disabled={dirty || !!doc.saving} title={dirty ? "请先保存动画图" : "运行当前场景，在动画实例面板查看已挂载的角色"}
         onClick={() => void useEditorStore.getState().startPlay()}>运行场景</button>
     </header>
@@ -344,15 +357,26 @@ function Studio({ uid, bridge, doc }: Props & { doc: ReturnType<typeof useGraphD
         onChange={e => { setSolo(e.target.value === "clip"); seek(0); }}>
         <option value="graph">动画图</option><option value="clip">当前片段</option>
       </select>}
-      <button aria-label="回到起点" onClick={() => seek(0)}>⏮</button>
-      <button aria-label="上一帧" onClick={() => seek(liveTime - step)}>❘◀</button>
-      <button id="animation-play" aria-label={playing ? "暂停预览" : "播放预览"}
-        disabled={!frame || !total} onClick={() => play(!playing)}>{playing ? "❚❚" : "▶"}</button>
-      <button aria-label="下一帧" onClick={() => seek(liveTime + step)}>▶❘</button>
+      <button type="button" className="ag-icon-btn" aria-label="回到起点" title="回到起点" onClick={() => seek(0)}>
+        <Icon name="reset" size="sm" />
+      </button>
+      <button type="button" className="ag-icon-btn" aria-label="上一帧" title="上一帧" onClick={() => seek(liveTime - step)}>
+        <Icon name="chevronLeft" size="sm" />
+      </button>
+      <button type="button" className="ag-icon-btn ag-play-btn" id="animation-play" aria-label={playing ? "暂停预览" : "播放预览"}
+        title={playing ? "暂停预览" : "播放预览"}
+        disabled={!frame || !total} onClick={() => play(!playing)}>
+        <Icon name={playing ? "pause" : "play"} size="sm" />
+      </button>
+      <button type="button" className="ag-icon-btn" aria-label="下一帧" title="下一帧" onClick={() => seek(liveTime + step)}>
+        <Icon name="chevronRight" size="sm" />
+      </button>
       <input type="range" aria-label="预览时间" step="any" min={0} max={total} value={liveTime}
         onPointerDown={() => play(false)} onChange={e => seek(+e.target.value)} />
       <output>{liveTime.toFixed(3)} s</output>
-      <button aria-label="预览循环" aria-pressed={loop} onClick={() => setLoop(!loop)}>↻</button>
+      <button type="button" className="ag-icon-btn" aria-label="预览循环" title="预览循环" aria-pressed={loop} onClick={() => setLoop(!loop)}>
+        <Icon name="rotate" size="sm" />
+      </button>
       <select aria-label="预览速度" value={rate} onChange={e => setRate(+e.target.value)}>
         {[0.25, 0.5, 1, 1.5, 2].map(n => <option key={n} value={n}>{n}×</option>)}
       </select>

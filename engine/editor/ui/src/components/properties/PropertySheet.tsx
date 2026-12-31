@@ -1,7 +1,9 @@
 import React, { useState } from "react";
 import { Icon } from "@/components/Icon";
+import { OptionalFieldWrapper } from "./AdvancedInputs";
 import { RichTooltip } from "./RichTooltip";
 import {
+  defaultValueForOptionalField,
   evalPropertyVisibleIf,
   filterPropertySections,
   groupPropertyFields,
@@ -15,10 +17,18 @@ import {
   type PropertyWidgetContext,
 } from "@/core/propertyRegistry";
 
+export type PropertyRowLayoutClass = "stack-narrow" | "stack-xs" | "vec3-row";
+
 export interface PropertyRowProps {
   label: string;
   labelExtra?: React.ReactNode;
+  /** Extra micro actions placed in the tail slot (lifts to Row 1 right side on narrow stack). */
+  tailExtra?: React.ReactNode;
   compactLabel?: boolean;
+  /** §3.4 responsive stacking class for narrow panels. */
+  rowClass?: PropertyRowLayoutClass;
+  /** Show unit suffix beside the label text (e.g. Transform m / °). */
+  showLabelUnit?: boolean;
   fieldKey?: string;
   typeLabel?: string;
   description?: string;
@@ -49,7 +59,10 @@ export interface PropertyRowProps {
 export const PropertyRow: React.FC<PropertyRowProps> = ({
   label,
   labelExtra,
+  tailExtra,
   compactLabel = false,
+  rowClass,
+  showLabelUnit = false,
   fieldKey,
   typeLabel,
   description,
@@ -80,6 +93,8 @@ export const PropertyRow: React.FC<PropertyRowProps> = ({
     .filter(Boolean)
     .join(" ");
 
+  const hasTail = Boolean(tailExtra || (overridden && onReset) || reserveResetSlot);
+
   const labelEl = (
     <div className="prop-label-cell">
       {canToggleOverride && onToggleOverride && (
@@ -100,10 +115,14 @@ export const PropertyRow: React.FC<PropertyRowProps> = ({
         unit={unit}
         shortcutHint={shortcutHint}
       >
-        <span className={`prop-label-text${description ? " has-tip" : ""}`} tabIndex={description ? 0 : undefined}>
+        <span
+          className={`prop-label-text${description ? " has-tip" : ""}`}
+          tabIndex={description ? 0 : undefined}
+        >
           {label}
         </span>
       </RichTooltip>
+      {showLabelUnit && unit && <span className="prop-label-unit">({unit})</span>}
       {requiredMissing && (
         <span className="prop-req-star" title="必填参数，尚未指定值">
           *
@@ -118,26 +137,38 @@ export const PropertyRow: React.FC<PropertyRowProps> = ({
     </div>
   );
 
+  const rowClasses = [
+    "prop-row",
+    fullWidth && "full-width",
+    compactLabel && !fullWidth && "compact-label",
+    !fullWidth && rowClass,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
     <div className={wrapClass} data-field={fieldKey}>
-      <div className={`prop-row${fullWidth ? " full-width" : ""}${compactLabel ? " compact-label" : ""}`}>
+      <div className={rowClasses}>
         {labelEl}
-        <div className="prop-control-cell">
-          <div className="prop-control-main">{children}</div>
-          {overridden && onReset ? (
-            <button
-              type="button"
-              className="prop-reset-btn"
-              aria-label={`重置 ${label}`}
-              title={resetLabel}
-              onClick={onReset}
-            >
-              ↺
-            </button>
-          ) : reserveResetSlot ? (
-            <span className="prop-reset-placeholder" aria-hidden="true" />
-          ) : null}
-        </div>
+        <div className="prop-control-main">{children}</div>
+        {hasTail && (
+          <div className="prop-row-tail">
+            {tailExtra}
+            {overridden && onReset ? (
+              <button
+                type="button"
+                className="prop-reset-btn"
+                aria-label={`重置 ${label}`}
+                title={resetLabel}
+                onClick={onReset}
+              >
+                <Icon name="reset" size="sm" />
+              </button>
+            ) : reserveResetSlot ? (
+              <span className="prop-reset-placeholder" aria-hidden="true" />
+            ) : null}
+          </div>
+        )}
       </div>
       {showDescription && description && <div className="prop-inline-desc">{description}</div>}
       {metaBadges && metaBadges.length > 0 && (
@@ -218,11 +249,36 @@ function formatRange(field: PropertyFieldSpec): string | undefined {
 }
 
 function shortcutForWidget(widget: string): string | undefined {
-  if (widget === "slider" || widget === "drag" || widget === "angle" || widget === "vector") {
+  if (widget === "slider" || widget === "drag" || widget === "angle" || widget === "vector" || widget === "quat") {
     return "拖动微调 · Shift 0.1× · Alt 10× · Esc 取消";
   }
   if (widget === "int") return "拖动/滚轮/↑↓ 步进 · Shift ±10";
   if (widget === "asset_ref") return "点击搜索 · 支持资源浏览器拖放";
+  if (widget === "entity_ref") return "点击搜索 · 支持场景层级拖放";
+  return undefined;
+}
+
+function rowLayoutForWidget(widget: string): PropertyRowLayoutClass | undefined {
+  if (widget === "vector" || widget === "quat") return "vec3-row";
+  if (
+    widget === "slider" ||
+    widget === "angle" ||
+    widget === "asset_ref" ||
+    widget === "entity_ref" ||
+    widget === "segmented" ||
+    widget === "array"
+  ) {
+    return "stack-narrow";
+  }
+  if (
+    widget === "select" ||
+    widget === "bitflags" ||
+    widget === "color" ||
+    widget === "color_hdr" ||
+    widget === "text"
+  ) {
+    return "stack-xs";
+  }
   return undefined;
 }
 
@@ -283,88 +339,112 @@ export const PropertySheet: React.FC<PropertySheetProps> = ({
   return (
     <>
       {sections.map((sec) => {
-        const groupHasReset = Boolean(onResetField) && sec.fields.some((f) => f.overrideState?.overridden);
+        const groupHasReset =
+          Boolean(onResetField) && sec.fields.some((f) => f.overrideState?.overridden);
         return (
-        <PropertyGroup
-          key={sec.name}
-          name={sec.name}
-          forceExpanded={searching}
-          hideHeader={singleDefaultGroup}
-        >
-          {sec.fields.map((field) => {
-            const val = field.value !== undefined ? field.value : values[field.name];
-            const fieldDisabled = Boolean(disabled || field.readOnly || field.lockedReason);
-            const widgetCtx: PropertyWidgetContext = {
-              field,
-              value: val,
-              disabled: fieldDisabled,
-              showDescriptions,
-              allValues: values,
-              onPreview: onPreview ? (next) => onPreview(field, next) : undefined,
-              onCommit: (next) => onCommit(field, next),
-              onCancel: onCancel ? () => onCancel(field) : undefined,
-              onDiagnosticAction: onDiagnosticAction
-                ? (actionId) => onDiagnosticAction(field, actionId)
-                : undefined,
-            };
+          <PropertyGroup
+            key={sec.name}
+            name={sec.name}
+            forceExpanded={searching}
+            hideHeader={singleDefaultGroup}
+          >
+            {sec.fields.map((field) => {
+              const val = field.value !== undefined ? field.value : values[field.name];
+              const fieldDisabled = Boolean(disabled || field.readOnly || field.lockedReason);
 
-            const customDrawer = customization?.fieldDrawers?.[field.name];
-            const renderedControl = customDrawer
-              ? customDrawer({ ...widgetCtx, customizationCtx: customCtx })
-              : propertyWidgetRegistry.resolveWidget(field)?.(widgetCtx) ?? (
-                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}>
-                    {String(val ?? "")}
-                  </span>
+              const makeWidgetCtx = (effectiveValue: unknown): PropertyWidgetContext => ({
+                field,
+                value: effectiveValue,
+                disabled: fieldDisabled,
+                showDescriptions,
+                allValues: values,
+                onPreview: onPreview ? (next) => onPreview(field, next) : undefined,
+                onCommit: (next) => onCommit(field, next),
+                onCancel: onCancel ? () => onCancel(field) : undefined,
+                onDiagnosticAction: onDiagnosticAction
+                  ? (actionId) => onDiagnosticAction(field, actionId)
+                  : undefined,
+              });
+
+              const customDrawer = customization?.fieldDrawers?.[field.name];
+              const renderBaseWidget = (effectiveValue: unknown) => {
+                const wCtx = makeWidgetCtx(effectiveValue);
+                return (
+                  propertyWidgetRegistry.resolveWidget(field)?.(wCtx) ?? (
+                    <span className="ins-kv-muted">{String(effectiveValue ?? "")}</span>
+                  )
                 );
+              };
 
-            const isFullWidth =
-              fullWidthSet.has(field.name) ||
-              field.widget === "mix_vec" ||
-              field.widget === "multiline";
+              const renderedControl = customDrawer ? (
+                customDrawer({ ...makeWidgetCtx(val), customizationCtx: customCtx })
+              ) : field.optional ? (
+                <OptionalFieldWrapper
+                  id={field.domId}
+                  label={field.label}
+                  value={val}
+                  defaultValue={defaultValueForOptionalField(field)}
+                  disabled={fieldDisabled}
+                  onCommit={(next) => onCommit(field, next)}
+                  renderInner={(presentVal) => renderBaseWidget(presentVal)}
+                />
+              ) : (
+                renderBaseWidget(val)
+              );
 
-            return (
-              <PropertyRow
-                key={field.id}
-                label={field.label}
-                fieldKey={field.name}
-                typeLabel={field.rawKind || field.valueKind}
-                description={field.tooltip}
-                rangeText={formatRange(field)}
-                unit={field.unit}
-                shortcutHint={shortcutForWidget(field.widget)}
-                showDescription={showDescriptions}
-                fullWidth={isFullWidth}
-                inactive={field.active === false}
-                overridden={field.overrideState?.overridden}
-                canToggleOverride={field.overrideState?.canToggle}
-                onToggleOverride={
-                  onToggleOverride ? (next) => onToggleOverride(field, next) : undefined
-                }
-                onReset={onResetField ? () => onResetField(field) : undefined}
-                reserveResetSlot={groupHasReset && !isFullWidth}
-                resetLabel={field.overrideState?.resetLabel}
-                requiredMissing={field.overrideState?.isRequiredMissing}
-                lockedReason={field.lockedReason}
-                metaBadges={field.metaBadges}
-                diagnostic={
-                  field.diagnostic
-                    ? {
-                        level: field.diagnostic.level,
-                        message: field.diagnostic.message,
-                        actionLabel: field.diagnostic.actionLabel,
-                        onAction:
-                          field.diagnostic.actionId && onDiagnosticAction
-                            ? () => onDiagnosticAction(field, field.diagnostic!.actionId!)
-                            : undefined,
-                      }
-                    : undefined
-                }
-              >
-                {renderedControl}
-              </PropertyRow>
-            );
-          })}
-        </PropertyGroup>
+              const isFullWidth =
+                fullWidthSet.has(field.name) ||
+                field.widget === "mix_vec" ||
+                field.widget === "multiline" ||
+                field.widget === "bounds_aabb" ||
+                field.widget === "bounds_sphere" ||
+                field.widget === "struct" ||
+                field.widget === "mat4";
+
+              return (
+                <PropertyRow
+                  key={field.id}
+                  label={field.label}
+                  fieldKey={field.name}
+                  typeLabel={field.rawKind || field.valueKind}
+                  description={field.tooltip}
+                  rangeText={formatRange(field)}
+                  unit={field.unit}
+                  shortcutHint={shortcutForWidget(field.widget)}
+                  showDescription={showDescriptions}
+                  fullWidth={isFullWidth}
+                  rowClass={rowLayoutForWidget(field.widget)}
+                  inactive={field.active === false}
+                  overridden={field.overrideState?.overridden}
+                  canToggleOverride={field.overrideState?.canToggle}
+                  onToggleOverride={
+                    onToggleOverride ? (next) => onToggleOverride(field, next) : undefined
+                  }
+                  onReset={onResetField ? () => onResetField(field) : undefined}
+                  reserveResetSlot={groupHasReset && !isFullWidth}
+                  resetLabel={field.overrideState?.resetLabel}
+                  requiredMissing={field.overrideState?.isRequiredMissing}
+                  lockedReason={field.lockedReason}
+                  metaBadges={field.metaBadges}
+                  diagnostic={
+                    field.diagnostic
+                      ? {
+                          level: field.diagnostic.level,
+                          message: field.diagnostic.message,
+                          actionLabel: field.diagnostic.actionLabel,
+                          onAction:
+                            field.diagnostic.actionId && onDiagnosticAction
+                              ? () => onDiagnosticAction(field, field.diagnostic!.actionId!)
+                              : undefined,
+                        }
+                      : undefined
+                  }
+                >
+                  {renderedControl}
+                </PropertyRow>
+              );
+            })}
+          </PropertyGroup>
         );
       })}
       {customization?.extraSections?.(customCtx)}

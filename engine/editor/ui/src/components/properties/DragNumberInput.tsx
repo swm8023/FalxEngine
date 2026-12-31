@@ -11,7 +11,8 @@ export interface DragNumberInputProps {
   step?: number;
   speed?: number;
   unit?: string;
-  axis?: "x" | "y" | "z" | "w" | string;
+  precision?: number;
+  axis?: "x" | "y" | "z" | "w" | "r" | "g" | "b" | "a" | string;
   disabled?: boolean;
   onPreview?: (next: number) => void;
   onCommit: (next: number) => void;
@@ -39,10 +40,10 @@ function clampAndRound(
   return Number(n.toFixed(5));
 }
 
-function formatDisplay(v: number, integer: boolean): string {
+function formatDisplay(v: number, integer: boolean, precision = 4): string {
   if (!Number.isFinite(v)) return "0";
   if (integer) return String(Math.round(v));
-  return String(Number(v.toFixed(4)));
+  return String(Number(v.toFixed(precision)));
 }
 
 export const DragNumberInput: React.FC<DragNumberInputProps> = ({
@@ -55,6 +56,7 @@ export const DragNumberInput: React.FC<DragNumberInputProps> = ({
   step,
   speed,
   unit,
+  precision = 4,
   axis,
   disabled = false,
   onPreview,
@@ -66,7 +68,7 @@ export const DragNumberInput: React.FC<DragNumberInputProps> = ({
   const cancelDragRef = useRef<(() => void) | null>(null);
   const effectiveStep = step ?? (integer ? 1 : 0.01);
   const effectiveSpeed = speed ?? (integer ? 0.25 : Math.max(0.005, effectiveStep));
-  const formatted = formatDisplay(value, integer);
+  const formatted = formatDisplay(value, integer, precision);
 
   useEffect(() => () => cancelDragRef.current?.(), []);
 
@@ -119,7 +121,7 @@ export const DragNumberInput: React.FC<DragNumberInputProps> = ({
           frame = 0;
           if (shown === current) return;
           shown = current;
-          setDraft(formatDisplay(current, integer));
+          setDraft(formatDisplay(current, integer, precision));
           onPreview?.(current);
         });
       }
@@ -166,8 +168,18 @@ export const DragNumberInput: React.FC<DragNumberInputProps> = ({
     );
   };
 
+  const axisLower = axis?.toLowerCase();
   const axisClass =
-    axis === "x" || axis === "y" || axis === "z" || axis === "w" ? ` axis-${axis}` : "";
+    axisLower === "x" ||
+    axisLower === "y" ||
+    axisLower === "z" ||
+    axisLower === "w" ||
+    axisLower === "r" ||
+    axisLower === "g" ||
+    axisLower === "b" ||
+    axisLower === "a"
+      ? ` axis-${axisLower}`
+      : "";
 
   return (
     <div className={`drag-num${dragging ? " dragging" : ""}${disabled ? " disabled" : ""}`}>

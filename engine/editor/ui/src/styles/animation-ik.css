@@ -1,25 +1,74 @@
+/* ============================================================================
+   Inverse Kinematics (IK) Plot & Inspector (Unified Tokens)
+   ============================================================================ */
+
 .ag-ik {
-  --ik-chain: #98c9ff;
-  --ik-pole: #ffc578;
-  --ik-error: #ff9ba6;
+  --ik-chain: var(--accent-text);
+  --ik-pole: var(--warn-text);
+  --ik-error: var(--danger-text);
   container: ik-inspector / inline-size;
   min-width: 0;
 }
-.ag-ik > *, .ag-ik .ag-item > * { min-width: 0; }
-.ag-ik-bone { display: flex; align-items: center; gap: 6px; }
-.ag-ik-bone .ag-field { flex: 1 1 0; }
-.ag-ik .ag-ik-fit button { flex: 1 1 auto; }
-.ag-ik-empty, .ag-ik-view {
+
+.ag-ik > *,
+.ag-ik .ag-item > * {
+  min-width: 0;
+}
+
+.ag-ik-bone {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ag-ik-bone .ag-field {
+  flex: 1 1 0;
+}
+
+.ag-ik .ag-ik-fit button {
+  flex: 1 1 auto;
+}
+
+.ag-ik-empty,
+.ag-ik-view {
   background-color: var(--surface-0);
   border: var(--panel-line);
   border-radius: var(--radius-md);
 }
-.ag-ik-empty { padding: 18px 12px; display: grid; gap: 6px; text-align: center; }
-.ag-ik-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 6px; }
-.ag-ik-views { gap: 3px; }
-.ag-ik .ag-ik-views button:not(.btn) { flex: 1 1 47px; font-size: 11px; padding: 3px; }
-.ag-ik .ag-ik-views button:last-child:not(.btn) { margin-left: 4px; }
-.ag-ik-view :is(p, output) { padding-inline: 2px; overflow-wrap: anywhere; }
+
+.ag-ik-empty {
+  padding: 18px 12px;
+  display: grid;
+  gap: 6px;
+  text-align: center;
+}
+
+.ag-ik-view {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 6px;
+}
+
+.ag-ik-views {
+  gap: 3px;
+}
+
+.ag-ik .ag-ik-views button:not(.btn) {
+  flex: 1 1 47px;
+  font-size: var(--text-xs);
+  padding: 3px;
+}
+
+.ag-ik .ag-ik-views button:last-child:not(.btn) {
+  margin-left: 4px;
+}
+
+.ag-ik-view :is(p, output) {
+  padding-inline: 2px;
+  overflow-wrap: anywhere;
+}
+
 .ag-ik-plot {
   display: block;
   width: 100%;
@@ -27,59 +76,144 @@
   max-height: 245px;
   overflow: hidden;
   user-select: none;
-  color: var(--mint);
-  background-color: #10171f;
-  background-image: linear-gradient(#26344280 1px, transparent 1px),
-    linear-gradient(90deg, #26344280 1px, transparent 1px);
+  color: var(--accent-hover);
+  background-color: var(--surface-0);
+  background-image: linear-gradient(var(--border-subtle) 1px, transparent 1px),
+    linear-gradient(90deg, var(--border-subtle) 1px, transparent 1px);
   background-size: 18px 18px;
   background-position: center;
-  border-radius: 4px;
-  box-shadow: inset 0 0 0 1px #354554;
+  border-radius: var(--radius-sm);
+  box-shadow: inset 0 0 0 1px var(--border-default);
 }
-.ag-ik-plot[data-editable="true"] { cursor: crosshair; touch-action: none; }
+
+.ag-ik-plot[data-editable="true"] {
+  cursor: crosshair;
+  touch-action: none;
+}
+
 .ag-ik-plot text {
-  font: 600 11px var(--font-mono);
+  font: 600 var(--text-xs) var(--font-mono);
   fill: var(--ik-chain);
   paint-order: stroke;
-  stroke: #10171f;
+  stroke: var(--surface-0);
   stroke-width: 3;
   pointer-events: none;
 }
-.ag-ik-links, .ag-ik-link, .ag-ik-residual, .ag-ik-pole, .ag-ik-axes path {
+
+.ag-ik-links,
+.ag-ik-link,
+.ag-ik-residual,
+.ag-ik-pole,
+.ag-ik-axes path {
   fill: none;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.ag-ik-links { stroke: #617588; stroke-width: 1.6; }
-.ag-ik-dot { fill: #94a6b9; }
-.ag-ik-link { stroke: var(--ik-chain); stroke-width: 3; }
-.ag-ik-joint { stroke: #142a42; stroke-width: 1.5; fill: var(--ik-chain); }
-.ag-ik-residual { stroke: var(--ik-error); stroke-width: 2; stroke-dasharray: 4 4; }
-.ag-ik-pole { stroke: var(--ik-pole); stroke-width: 1.5; stroke-dasharray: 2 4; }
-.ag-ik-normal { color: #c4a2ff; }
-.ag-ik-axes { pointer-events: none; }
-.ag-ik-axes path { stroke: #849cb5; stroke-width: 1.5; }
-.ag-ik-axes text { fill: #a7bad0; }
-.ag-ik-plot [data-handle] { cursor: grab; }
-.ag-ik-plot [data-handle="pole"] { color: var(--ik-pole); }
+
+.ag-ik-links {
+  stroke: var(--text-muted);
+  stroke-width: 1.6;
+}
+
+.ag-ik-dot {
+  fill: var(--text-secondary);
+}
+
+.ag-ik-link {
+  stroke: var(--ik-chain);
+  stroke-width: 3;
+}
+
+.ag-ik-joint {
+  stroke: var(--surface-0);
+  stroke-width: 1.5;
+  fill: var(--ik-chain);
+}
+
+.ag-ik-residual {
+  stroke: var(--ik-error);
+  stroke-width: 2;
+  stroke-dasharray: 4 4;
+}
+
+.ag-ik-pole {
+  stroke: var(--ik-pole);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 4;
+}
+
+.ag-ik-normal {
+  color: var(--kind-material);
+}
+
+.ag-ik-axes {
+  pointer-events: none;
+}
+
+.ag-ik-axes path {
+  stroke: var(--text-muted);
+  stroke-width: 1.5;
+}
+
+.ag-ik-axes text {
+  fill: var(--text-secondary);
+}
+
+.ag-ik-plot [data-handle] {
+  cursor: grab;
+}
+
+.ag-ik-plot [data-handle="pole"] {
+  color: var(--ik-pole);
+}
+
 .ag-ik-plot [data-handle] :is(path, .ag-ik-ring) {
   stroke: currentColor;
-  fill: #111d29a6;
+  fill: color-mix(in srgb, var(--surface-0) 72%, transparent);
   stroke-width: 1.8;
 }
-.ag-ik-plot [data-handle]:is([data-active="true"], :hover) > circle:first-of-type { fill: currentColor; fill-opacity: .16; }
-.ag-ik-plot[data-dragging="true"], .ag-ik-plot[data-dragging="true"] [data-handle] { cursor: grabbing; }
+
+.ag-ik-plot [data-handle]:is([data-active="true"], :hover) > circle:first-of-type {
+  fill: currentColor;
+  fill-opacity: 0.16;
+}
+
+.ag-ik-plot[data-dragging="true"],
+.ag-ik-plot[data-dragging="true"] [data-handle] {
+  cursor: grabbing;
+}
+
 .ag-ik .ag-ik-status button:nth-child(2):not(.btn)[aria-pressed="true"] {
   color: var(--ik-pole);
-  background-color: #392b1f;
-  border-color: #8b6136;
+  background-color: var(--warn-soft);
+  border-color: var(--warn-border);
 }
-.ag-ik .ag-ik-status output { margin-left: auto; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+
+.ag-ik .ag-ik-status output {
+  margin-left: auto;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
 @container ik-inspector (max-width: 260px) {
-  .ag-ik .ag-ik-views button:not(.btn) { flex-basis: 38px; padding-inline: 1px; }
-  .ag-ik .ag-ik-views button:last-child:not(.btn) { margin-left: 0; }
-  .ag-ik .ag-ik-status output { flex-basis: 100%; }
-  .ag-ik .ag-item { padding-inline: 5px; }
-  .ag-ik .ag-vector .ag-row { gap: 3px; }
-  .ag-ik .ag-vector .ag-field { flex-basis: 54px; gap: 2px; }
+  .ag-ik .ag-ik-views button:not(.btn) {
+    flex-basis: 38px;
+    padding-inline: 1px;
+  }
+  .ag-ik .ag-ik-views button:last-child:not(.btn) {
+    margin-left: 0;
+  }
+  .ag-ik .ag-ik-status output {
+    flex-basis: 100%;
+  }
+  .ag-ik .ag-item {
+    padding-inline: 5px;
+  }
+  .ag-ik .ag-vector .ag-row {
+    gap: 3px;
+  }
+  .ag-ik .ag-vector .ag-field {
+    flex-basis: 54px;
+    gap: 2px;
+  }
 }

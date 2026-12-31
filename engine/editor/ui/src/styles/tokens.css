@@ -1,93 +1,263 @@
 /* ==========================================================================
-   FalxEngine Design Tokens — Dark Charcoal High-Density Engine Theme
-   Confirmed from docs/design/editor-ui-prototype.html
+   FalxEngine Design Tokens v1.0 — Obsidian Precision Engine UI
+   Mirrored 1:1 from docs/design/ui-mockup/styles/tokens.css (120 tokens)
    ========================================================================== */
 :root {
-  --surface-0: #111317;
-  --surface-1: #181b20;
-  --surface-2: #1f232a;
-  --surface-3: #272c35;
-  --surface-4: #313744;
+  /* --- Surface Depth (5+1 neutral micro-cool charcoal levels) --- */
+  --surface-canvas: #0b0d11;
+  --surface-0: #111318;
+  --surface-1: #161920;
+  --surface-2: #1d212a;
+  --surface-3: #252a35;
+  --surface-4: #2e3442;
   --surface-hover: rgba(255, 255, 255, 0.045);
+  --surface-active: rgba(255, 255, 255, 0.08);
+  --surface-glass: rgba(22, 25, 32, 0.84);
+  --surface-scrim: rgba(7, 9, 13, 0.64);
 
-  --border-subtle: #232832;
-  --border-default: #2d333f;
-  --border-strong: #3e4756;
+  /* --- Borders & Elevation Highlights --- */
+  --border-subtle: #222733;
+  --border-default: #2d3341;
+  --border-strong: #3e4759;
+  --border-highlight: rgba(255, 255, 255, 0.06);
+  --border-highlight-strong: rgba(255, 255, 255, 0.22);
 
-  --text-primary: #e4e8ef;
-  --text-secondary: #a1abbc;
-  --text-muted: #6c7687;
+  /* --- Typography Colors (WCAG AA+ on dark surfaces) --- */
+  --text-primary: #e6eaf2;
+  --text-secondary: #a2adbf;
+  --text-muted: #6e788a;
+  --text-disabled: #4d5566;
+  --text-on-accent: #ffffff;
 
+  /* --- Single Primary Accent (Electric Cobalt Blue) --- */
   --accent: #3b82f6;
   --accent-hover: #5695ff;
+  --accent-active: #2563eb;
   --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-soft-hover: rgba(59, 130, 246, 0.24);
+  --accent-fill-end: rgba(59, 130, 246, 0.56);
   --accent-border: rgba(59, 130, 246, 0.55);
+  --accent-text: #93c5fd;
+  --focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.55);
+  --focus-ring-danger: 0 0 0 2px rgba(239, 68, 68, 0.55);
 
+  /* --- Semantic Status Colors --- */
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.15);
+  --ok-soft-hover: rgba(34, 197, 94, 0.24);
+  --ok-border: rgba(34, 197, 94, 0.42);
+  --ok-text: #86efac;
+
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.15);
+  --warn-border: rgba(245, 158, 11, 0.45);
+  --warn-text: #fde68a;
+
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --danger-soft-hover: rgba(239, 68, 68, 0.26);
+  --danger-soft-active: rgba(239, 68, 68, 0.36);
+  --danger-border: rgba(239, 68, 68, 0.48);
+  --danger-text: #fca5a5;
+  --window-close-hover: #c42b38;
+
+  --info: #38bdf8;
+  --info-soft: rgba(56, 189, 248, 0.15);
+  --info-border: rgba(56, 189, 248, 0.45);
+  --info-text: #bae6fd;
+
+  /* --- Axis & Channel Colors (XYZW / RGBA) --- */
   --axis-x: #ef4444;
+  --axis-x-bg: rgba(239, 68, 68, 0.82);
   --axis-y: #22c55e;
+  --axis-y-bg: rgba(34, 197, 94, 0.76);
   --axis-z: #3b82f6;
+  --axis-z-bg: rgba(59, 130, 246, 0.84);
+  --axis-w: #a855f7;
+  --axis-w-bg: rgba(168, 85, 247, 0.82);
 
+  /* --- Domain / Asset Kind Colors (Badges, Icon Tint, Node Headers, Data Viz ONLY) --- */
   --kind-scene: #60a5fa;
   --kind-mesh: #38bdf8;
   --kind-material: #a78bfa;
   --kind-texture: #34d399;
   --kind-ibl: #fbbf24;
   --kind-anim: #f472b6;
+  --kind-anim-soft: rgba(244, 114, 182, 0.18);
+  --kind-anim-graph: #5eead4;
+  --kind-anim-graph-soft: rgba(94, 234, 212, 0.16);
+  --kind-shader: #fb923c;
+  --kind-ui: #2dd4bf;
+  --kind-behavior: #facc15;
+  --kind-font: #e879f9;
   --kind-light: #facc15;
   --kind-camera: #94a3b8;
+  --kind-level: #fb923c;
+  --kind-cell: #34d399;
 
-  --ok: #22c55e;
-  --warn: #f59e0b;
-  --danger: #ef4444;
-  --danger-soft: rgba(239, 68, 68, 0.16);
-
-  --radius-xs: 3px;
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.52), 0 0 0 1px var(--border-strong);
-
+  /* --- Typography Scale (5 tiers) --- */
   --font-ui: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+  --text-2xs: 10px;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-lg: 15px;
 
-  --rail-w: 38px;
-  --header-h: 38px;
-  --footer-h: 24px;
+  /* --- Spacing Scale (4px base grid + 2px/6px micro steps) --- */
+  --space-0: 0px;
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 6px;
+  --space-4: 8px;
+  --space-5: 12px;
+  --space-6: 16px;
+  --space-7: 24px;
+
+  /* --- Unified High-Density Control & Chrome Heights --- */
+  --h-compact: 22px;
+  --h-control: 24px;
+  --h-bar: 30px;
+  --h-header: 36px;
+  --h-footer: 24px;
+  --rail-w: 36px;
+  /* Legacy aliases for smooth product migration */
+  --header-h: var(--h-header);
+  --footer-h: var(--h-footer);
+
+  /* --- Radius Scale --- */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-pill: 999px;
+
+  /* --- Shadows --- */
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32);
+  --shadow-hud: 0 4px 16px rgba(0, 0, 0, 0.42);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.56), 0 0 0 1px var(--border-strong);
+  --shadow-modal: 0 20px 56px rgba(0, 0, 0, 0.72), 0 0 0 1px var(--border-strong);
+
+  /* --- Motion --- */
+  --dur-fast: 100ms;
+  --dur-base: 140ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* --- Strict 10-Tier Z-Index Scale --- */
+  --z-base: 1;
+  --z-viewport-hud: 10;
+  --z-splitter: 20;
+  --z-sticky: 30;
+  --z-header: 40;
+  --z-immersive: 85;
+  --z-popover: 200;
+  --z-modal: 300;
+  --z-tooltip: 400;
+  --z-toast: 500;
 }
 
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
 html, body, #root {
   height: 100%;
   width: 100%;
   margin: 0;
   background: var(--surface-0);
   color: var(--text-primary);
-  font: 12px/1.4 var(--font-ui);
+  font: var(--text-sm)/1.4 var(--font-ui);
+  color-scheme: dark;
   overflow: hidden;
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
-input, select, button, textarea { font: inherit; color: inherit; }
-input:not([type]), input[type="text"], input[type="search"], input[type="url"], input[type="number"], select {
+
+input, select, button, textarea {
+  font: inherit;
+  color: inherit;
+}
+
+select {
   background: var(--surface-0);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
-  padding: 3px 7px;
+  padding: 0 var(--space-3);
+  height: var(--h-control);
   color: var(--text-primary);
-  outline: none;
+  color-scheme: dark;
   min-width: 0;
-  transition: border-color 120ms ease, background 120ms ease;
+  transition: border-color var(--dur-fast) var(--ease-out),
+              background var(--dur-fast) var(--ease-out),
+              box-shadow var(--dur-fast) var(--ease-out);
 }
-input:focus, select:focus { border-color: var(--accent); background: #0e1014; }
-input[type="number"] { font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 11px; }
-input[type="range"] { accent-color: var(--accent); cursor: pointer; }
-input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; margin: 0; }
-input[type="color"] {
-  padding: 0; border: 1px solid var(--border-default); border-radius: var(--radius-sm);
-  background: transparent; cursor: pointer; height: 22px; width: 34px;
+select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+select option {
+  background: var(--surface-1);
+  color: var(--text-primary);
 }
 
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: #2c323e; border-radius: 99px; border: 2px solid transparent; background-clip: content-box; }
-::-webkit-scrollbar-thumb:hover { background: #414a5c; border: 2px solid transparent; background-clip: content-box; }
+input[type="number"] {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+input[type="range"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+  margin: 0;
+}
+input[type="color"] {
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: pointer;
+  height: var(--h-compact);
+  width: 34px;
+}
+
+/* Unified Keyboard Focus Ring — Never hide focus without visible ring */
+:where(button, input, select, textarea, [tabindex], [role="tab"], [role="treeitem"], [role="menuitem"]):focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* Custom Dark Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--surface-3);
+  border-radius: var(--radius-pill);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}

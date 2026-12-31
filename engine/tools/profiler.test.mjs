@@ -412,7 +412,12 @@ test("editor Viewport HUD, local memory Profiler, local recording/playback, dual
     await page.locator("#export-dialog-warning").waitFor({ state: "visible" });
     await page.locator("#export-dialog-profiler").uncheck();
     await page.keyboard.press("Escape");
+    await page.locator("#export-config-dialog").waitFor({ state: "detached" });
+    await page.locator("#menu-export-btn").click();
+    await page.locator("#export-open-dialog").click();
+    await page.locator("#export-config-dialog").waitFor({ state: "visible" });
     await page.locator("#export-config-dialog button", { hasText: "取消" }).click();
+    await page.locator("#export-config-dialog").waitFor({ state: "detached" });
 
     // 3. Open bottom Profiler panel -> right dock auto-switches to Profiler Details sidebar;
     // run pure browser in-memory local profiling (zero /api/profiler/ws, lazy analyzeRange!).

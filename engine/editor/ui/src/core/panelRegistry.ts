@@ -11,6 +11,8 @@ export interface PanelDescriptor {
   order: number;
   render: ComponentType;
   badge?: () => number | string | null;
+  /** Keep registered for programmatic docking (e.g. menu shortcuts/E2E) while omitting from the side rail. */
+  railHidden?: boolean;
 }
 
 class PanelRegistryImpl {

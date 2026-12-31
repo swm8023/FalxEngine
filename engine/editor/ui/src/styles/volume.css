@@ -76,7 +76,7 @@
   background: var(--surface-3);
   user-select: text;
 }
-#volume-panel [role="alert"] { background: var(--danger-soft); color: #fca5a5; }
+#volume-panel [role="alert"] { background: var(--danger-soft); color: var(--danger-text); }
 #volume-panel .vol-warning { color: var(--kind-ibl); }
 .vol-row { padding: 4px 0; }
 .vol-tools { border-bottom: 1px solid var(--border-default); margin-bottom: 4px; }
@@ -121,7 +121,7 @@
   height: 18px;
   top: -3px;
   transform: translateX(-50%);
-  border: 1px solid white;
+  border: 1px solid var(--text-on-accent);
   border-radius: 2px;
   box-shadow: 0 0 0 1px var(--surface-0);
 }

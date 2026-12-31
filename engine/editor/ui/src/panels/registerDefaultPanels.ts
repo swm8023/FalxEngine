@@ -57,6 +57,7 @@ export function registerDefaultPanels(): void {
     icon: "camera",
     order: 15,
     render: RenderSettingsPanel,
+    railHidden: true,
   });
 
   panelRegistry.register({
@@ -66,6 +67,7 @@ export function registerDefaultPanels(): void {
     icon: "layers",
     order: 16,
     render: TextureSettingsPanel,
+    railHidden: true,
   });
 
   panelRegistry.register({
@@ -143,7 +145,7 @@ export function registerDefaultPanels(): void {
   panelRegistry.register({
     id: "streaming",
     region: "bottom",
-    title: "流送与资源 (Streaming)",
+    title: "流送与资源",
     icon: "globe",
     order: 45,
     render: StreamingPanel,

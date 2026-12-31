@@ -3,6 +3,7 @@ import { persist } from "zustand/middleware";
 import { useEditorStore } from "./editorStore";
 import { useConsoleStore } from "./consoleStore";
 import { useViewportTools } from "./viewportTools";
+import { isAnyOverlayOpen } from "./layerStack";
 import type { RuntimeHandle } from "./projectStorage";
 
 export const speeds = [0.25, 0.5, 1, 2, 4, 8, 16];
@@ -217,6 +218,8 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: RuntimeHandl
     if (!scene() || !enabled() || e.isComposing || e.ctrlKey || e.metaKey ||
         (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.matches("input, textarea, select")))) return;
     if (useViewportTools.getState().preview) return;
+    // Block all single-key viewport/transform shortcuts (Q/W/E/R/G/F) while any Modal/Popover/Menu is open.
+    if (!drag && !pending && isAnyOverlayOpen(document)) return;
     // The browser can deliver W between granting the lock and firing pointerlockchange.
     if (pending && document.pointerLockElement === canvas) syncPointerLock();
     const flying = drag?.mode === "fly" || pending;

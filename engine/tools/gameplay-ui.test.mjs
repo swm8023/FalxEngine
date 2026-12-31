@@ -191,12 +191,12 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
     await page.locator('[aria-label="移除 仅编辑器"]').waitFor({state:"detached"});
     await page.locator("#objects .tree-row").filter({hasText:"HUD"}).first().click();
     for (const button of ["#delete-object", '[aria-label="移除 UiDocument"]']) {
-      let warning;
-      page.once("dialog", async dialog => {
-        warning = dialog.message();
-        await dialog.dismiss();
-      });
       await page.locator(button).click();
+      const dialog = page.locator('#falx-confirm-dialog[role="dialog"]');
+      await dialog.waitFor({ state: "visible" });
+      const warning = await dialog.innerText();
+      await dialog.locator("#falx-confirm-cancel").click();
+      await dialog.waitFor({ state: "detached" });
       assert.match(warning, /Controller .*overrides\.ui.*#6/);
       assert.equal(await page.locator("#saved-state").textContent(), "已保存");
     }

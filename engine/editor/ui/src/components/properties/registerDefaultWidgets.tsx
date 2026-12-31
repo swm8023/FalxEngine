@@ -13,6 +13,14 @@ import {
 } from "./SelectAndFlags";
 import { AssetRefInput } from "./AssetRefInput";
 import { EntityRefInput, type EntityRefValue } from "./EntityRefInput";
+import {
+  ArrayFieldInput,
+  BoundsAabbInput,
+  BoundsSphereInput,
+  Matrix4Input,
+  QuaternionInput,
+  StructGroupInput,
+} from "./AdvancedInputs";
 
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
@@ -42,7 +50,7 @@ export function registerDefaultPropertyWidgets(): void {
 
   propertyWidgetRegistry.registerWidget("int", ({ field, value, disabled, onPreview, onCommit, onCancel }) => {
     const n = Math.round(Number(value ?? 0));
-    if (field.min !== undefined && field.max !== undefined && field.widget === "slider") {
+    if (field.min !== undefined && field.max !== undefined) {
       return (
         <SliderInput
           id={field.domId}
@@ -240,45 +248,49 @@ export function registerDefaultPropertyWidgets(): void {
     const arr = Array.isArray(value) ? value.map(Number) : channels.map(() => 0);
     const axes = ["x", "y", "z", "w"] as const;
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-        {channels.map((ch, idx) => {
-          const val = arr[idx] ?? 0;
-          const updateAt = (n: number) => arr.map((prev, i) => (i === idx ? n : prev));
-          const hasBounds = ch.min != null && ch.max != null;
-          return (
-            <div key={idx} className="prop-row" style={{ gridTemplateColumns: "minmax(72px, 34%) minmax(0, 1fr)" }}>
-              <span className="prop-label-text" style={{ fontSize: 11, paddingLeft: 6 }}>
-                {ch.label}
-              </span>
-              {hasBounds ? (
-                <SliderInput
-                  id={field.domId ? `${field.domId}-${idx}` : undefined}
-                  label={ch.label}
-                  value={val}
-                  min={ch.min!}
-                  max={ch.max!}
-                  disabled={disabled}
-                  onPreview={onPreview ? (n) => onPreview(updateAt(n)) : undefined}
-                  onCommit={(n) => onCommit(updateAt(n))}
-                  onCancel={onCancel}
-                />
-              ) : (
-                <DragNumberInput
-                  id={field.domId ? `${field.domId}-${idx}` : undefined}
-                  axis={axes[idx] ?? String(idx)}
-                  label={ch.label}
-                  value={val}
-                  step={0.01}
-                  speed={0.02}
-                  disabled={disabled}
-                  onPreview={onPreview ? (n) => onPreview(updateAt(n)) : undefined}
-                  onCommit={(n) => onCommit(updateAt(n))}
-                  onCancel={onCancel}
-                />
-              )}
-            </div>
-          );
-        })}
+      <div className="struct-subbox mix-vec-stack">
+        <div className="subbox-body">
+          {channels.map((ch, idx) => {
+            const val = arr[idx] ?? 0;
+            const updateAt = (n: number) => arr.map((prev, i) => (i === idx ? n : prev));
+            const hasBounds = ch.min != null && ch.max != null;
+            return (
+              <div key={idx} className={`prop-row${hasBounds ? " stack-narrow" : ""}`}>
+                <div className="prop-label-cell">
+                  <span className="prop-label-text">{ch.label}</span>
+                </div>
+                <div className="prop-control-main">
+                  {hasBounds ? (
+                    <SliderInput
+                      id={field.domId ? `${field.domId}-${idx}` : undefined}
+                      label={ch.label}
+                      value={val}
+                      min={ch.min!}
+                      max={ch.max!}
+                      disabled={disabled}
+                      onPreview={onPreview ? (n) => onPreview(updateAt(n)) : undefined}
+                      onCommit={(n) => onCommit(updateAt(n))}
+                      onCancel={onCancel}
+                    />
+                  ) : (
+                    <DragNumberInput
+                      id={field.domId ? `${field.domId}-${idx}` : undefined}
+                      axis={axes[idx] ?? String(idx)}
+                      label={ch.label}
+                      value={val}
+                      step={0.01}
+                      speed={0.02}
+                      disabled={disabled}
+                      onPreview={onPreview ? (n) => onPreview(updateAt(n)) : undefined}
+                      onCommit={(n) => onCommit(updateAt(n))}
+                      onCancel={onCancel}
+                    />
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
     );
   });
@@ -334,6 +346,73 @@ export function registerDefaultPropertyWidgets(): void {
       />
     );
   });
+
+  propertyWidgetRegistry.registerWidget("array", ({ field, value, disabled, onCommit }) => (
+    <ArrayFieldInput
+      id={field.domId}
+      label={field.label}
+      value={Array.isArray(value) ? value : []}
+      elementKind={field.elementKind}
+      disabled={disabled}
+      onCommit={onCommit}
+    />
+  ));
+
+  propertyWidgetRegistry.registerWidget("bounds_aabb", ({ field, value, disabled, onPreview, onCommit, onCancel }) => (
+    <BoundsAabbInput
+      id={field.domId}
+      label={field.label}
+      value={value}
+      disabled={disabled}
+      onPreview={onPreview}
+      onCommit={onCommit}
+      onCancel={onCancel}
+    />
+  ));
+
+  propertyWidgetRegistry.registerWidget("bounds_sphere", ({ field, value, disabled, onPreview, onCommit, onCancel }) => (
+    <BoundsSphereInput
+      id={field.domId}
+      label={field.label}
+      value={value}
+      disabled={disabled}
+      onPreview={onPreview}
+      onCommit={onCommit}
+      onCancel={onCancel}
+    />
+  ));
+
+  propertyWidgetRegistry.registerWidget("struct", ({ field, value, disabled, onCommit }) => (
+    <StructGroupInput
+      id={field.domId}
+      label={field.label}
+      value={value}
+      disabled={disabled}
+      onCommit={onCommit}
+    />
+  ));
+
+  propertyWidgetRegistry.registerWidget("quat", ({ field, value, disabled, onPreview, onCommit, onCancel }) => (
+    <QuaternionInput
+      id={field.domId}
+      label={field.label}
+      value={value}
+      disabled={disabled}
+      onPreview={onPreview}
+      onCommit={onCommit}
+      onCancel={onCancel}
+    />
+  ));
+
+  propertyWidgetRegistry.registerWidget("mat4", ({ field, value, disabled, onCommit }) => (
+    <Matrix4Input
+      id={field.domId}
+      label={field.label}
+      value={value}
+      disabled={disabled}
+      onCommit={onCommit}
+    />
+  ));
 
   propertyWidgetRegistry.registerWidget("text", ({ field, value, disabled, onCommit }) => (
     <StringInput

@@ -6,6 +6,8 @@ import { PropertyRow, PropertySheet } from "@/components/properties/PropertyShee
 import { SegmentedControl, SelectInput, ToggleSwitch } from "@/components/properties/SelectAndFlags";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
+import { promptDialog } from "@/core/dialogStore";
+import { toast } from "@/core/toastStore";
 import {
   applyRenderStateOverride,
   applyTextureBinding,
@@ -19,6 +21,7 @@ import {
   type SrgbMismatchIssue,
 } from "@/core/materialSchema";
 import {
+  filterPropertySections,
   groupPropertyFields,
   materialSchemaToPropertyFields,
   materialSurfaceOptionFields,
@@ -206,6 +209,15 @@ export const MaterialInspector2: React.FC<{
     applyUpdate(null, { commit: false, cancelPreview: true });
   };
 
+  const groupedSections = useMemo(() => {
+    if (!inspection) return [];
+    const fields = materialSchemaToPropertyFields(shader, inspection, showInactive);
+    const grouped = groupPropertyFields(fields);
+    return searchQuery.trim()
+      ? filterPropertySections(grouped, searchQuery).sections
+      : grouped;
+  }, [shader, inspection, showInactive, searchQuery]);
+
   if (!inspection) {
     return <div className="empty-state">无法加载 Material 2.0 检查信息</div>;
   }
@@ -237,8 +249,6 @@ export const MaterialInspector2: React.FC<{
   );
 
   const surfaceOptionFields = materialSurfaceOptionFields(shader, inspection, showInactive);
-  const unifiedFields = materialSchemaToPropertyFields(shader, inspection, showInactive);
-  const groupedSections = groupPropertyFields(unifiedFields);
   const materialCustomization = shader
     ? customizationRegistry.getCustomization("material", shader.name) ??
       customizationRegistry.getCustomization("material", shader.uid)
@@ -398,221 +408,272 @@ export const MaterialInspector2: React.FC<{
       )}
 
       {/* Section 1: Surface Options & Inheritance */}
-      <ComponentCard
-        title="Surface Options · 表面与继承"
-        icon="sliders"
-        accentColor="var(--kind-material)"
-        badge={isChild ? "Instance" : "Master"}
-        defaultCollapsed={embedded}
-      >
-        <PropertyRow
-          label="Shader"
-          fieldKey="shader"
-          description="母材质绑定的 2.0 Surface Shader；子材质实例自动继承母材质 Shader。"
-          showDescription={showDescriptions}
-        >
-          <SelectInput
-            id="mat-shader"
-            label="Shader"
-            disabled={isChild}
-            value={resolved.shader_uid}
-            choices={shaderChoices}
-            placeholder={fallbackShaderPlaceholder}
-            searchable
-            onChange={(val) => {
-              const next = cloneAuthoring(authoring);
-              next.shader = String(val);
-              commit(next);
-            }}
-          />
-        </PropertyRow>
-
-        {nonSurfaceWarning && (
-          <div role="alert" className="prop-diagnostic warn">
-            <span>
-              当前材质引用了非 Surface 或隐藏着色器（domain={currentShaderSchema?.domain ?? "unknown"}），请从上方列表切换为合法 Surface Shader。
-            </span>
-          </div>
-        )}
-
-        <PropertyRow
-          label="继承链"
-          description="点击上游母材质可快速跳转查看或编辑基准参数。"
-          showDescription={showDescriptions}
-        >
-          <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", fontSize: 11 }}>
-            {inheritance_chain.map((node, idx) => {
-              const targetAsset = snapshot.assets.find((a) => a.uid === node.uid);
-              return (
-                <React.Fragment key={node.uid}>
-                  {idx > 0 && <span style={{ color: "var(--text-muted)" }}>→</span>}
-                  <button
-                    type="button"
-                    className="btn ghost xs"
-                    disabled={node.uid === uid || !targetAsset}
-                    onClick={() => targetAsset && openAssetTab(targetAsset)}
-                    style={{ padding: "1px 5px", fontSize: 11, height: 20 }}
-                  >
-                    {node.package_path.split("/").at(-1) || node.uid.slice(0, 8)}
-                    {node.lock_static_switches ? " 🔒" : ""}
-                  </button>
-                </React.Fragment>
-              );
-            })}
-          </div>
-        </PropertyRow>
-
-        {!isChild && (
-          <PropertyRow
-            label="锁定子材质开关"
-            fieldKey="lock_static_switches"
-            description="开启后子材质实例不可覆写任何静态 Shader 关键字，避免变体膨胀。"
-            showDescription={showDescriptions}
+      {(() => {
+        const mq = searchQuery.trim().toLowerCase();
+        const surfaceOptionMatched =
+          surfaceOptionFields.length > 0 &&
+          filterPropertySections(groupPropertyFields(surfaceOptionFields), searchQuery).sections.length > 0;
+        const showRS = (terms: string) =>
+          !mq || "surface options render state 渲染状态".includes(mq) || terms.includes(mq);
+        const surfaceHeaderMatched =
+          !mq ||
+          "surface options 表面 继承 shader 着色器 锁定 子材质 实例 render state 渲染状态".includes(mq) ||
+          surfaceOptionMatched ||
+          showRS("blend 混合模式 opaque mask transparent alpha") ||
+          showRS("cull 面剔除 背面 正面 双面") ||
+          showRS("depth_write 深度写入 zwrite") ||
+          showRS("depth_test 深度比较 ztest") ||
+          showRS("queue_offset 队列偏移 sort");
+        if (!surfaceHeaderMatched) return null;
+        return (
+          <ComponentCard
+            title="Surface Options"
+            subtitle="表面与继承"
+            icon="sliders"
+            accentColor="var(--kind-material)"
+            badge={isChild ? "Instance" : "Master"}
+            defaultCollapsed={embedded}
+            forceExpanded={Boolean(mq)}
           >
-            <ToggleSwitch
-              id="mat2-lock-switches"
-              label="锁定子材质开关"
-              checked={Boolean(authoring.lock_static_switches)}
-              onChange={(checked) => {
-                const next = cloneAuthoring(authoring);
-                next.lock_static_switches = checked;
-                commit(next);
-              }}
-            />
-          </PropertyRow>
-        )}
+            {(!mq || "surface options shader 着色器 表面 继承".includes(mq)) && (
+              <PropertyRow
+                label="Shader"
+                fieldKey="shader"
+                description="母材质绑定的 2.0 Surface Shader；子材质实例自动继承母材质 Shader。"
+                showDescription={showDescriptions}
+              >
+                <SelectInput
+                  id="mat-shader"
+                  label="Shader"
+                  disabled={isChild}
+                  value={resolved.shader_uid}
+                  choices={shaderChoices}
+                  placeholder={fallbackShaderPlaceholder}
+                  searchable
+                  onChange={(val) => {
+                    const next = cloneAuthoring(authoring);
+                    next.shader = String(val);
+                    commit(next);
+                  }}
+                />
+              </PropertyRow>
+            )}
 
-        <div style={{ display: "flex", gap: 6, marginBlock: 2 }}>
-          <button
-            id="mat2-create-child"
-            type="button"
-            className="btn xs"
-            onClick={() => {
-              if (!bridge) return;
-              const baseName = (asset?.packagePath.split("/").at(-1) || "mat") + "_inst";
-              const name = window.prompt("输入子材质实例名称", baseName);
-              if (!name) return;
-              const folder = asset?.sourceFile.includes("/")
-                ? asset.sourceFile.slice(0, asset.sourceFile.lastIndexOf("/"))
-                : "assets/materials";
-              try {
-                const childUid = bridge.createMaterialInstance(folder, name, uid);
-                syncFromBridge();
-                const created = useEditorStore.getState().snapshot.assets.find((a) => a.uid === childUid);
-                if (created) openAssetTab(created);
-                pushLog(`已创建子材质实例 ${name}（继承自 ${asset?.packagePath}）`, "info");
-              } catch (err) {
-                pushLog((err as Error).message, "error");
-              }
-            }}
-          >
-            <Icon name="plus" size="sm" />
-            创建子材质实例
-          </button>
-        </div>
+            {nonSurfaceWarning && (
+              <div role="alert" className="prop-diagnostic warn">
+                <span>
+                  当前材质引用了非 Surface 或隐藏着色器（domain={currentShaderSchema?.domain ?? "unknown"}），请从上方列表切换为合法 Surface Shader。
+                </span>
+              </div>
+            )}
 
-        {surfaceOptionFields.length > 0 && (
-          <PropertySheet
-            source="material"
-            targetKey={shader?.name || uid}
-            componentLabel="Surface Options"
-            fields={surfaceOptionFields}
-            values={Object.fromEntries(surfaceOptionFields.map((f) => [f.name, f.value]))}
-            searchQuery=""
-            showDescriptions={showDescriptions}
-            customization={materialCustomization}
-            hideSingleDefaultGroupHeader
-            onPreview={(field, next) => handleFieldChange(field, next, true)}
-            onCommit={(field, next) => handleFieldChange(field, next, false)}
-            onCancel={() => cancelPreview()}
-            onResetField={handleResetField}
-            onToggleOverride={handleToggleOverride}
-            onDiagnosticAction={handleDiagnosticAction}
-          />
-        )}
+            {(!mq || "surface options 继承链 继承 母材质 实例".includes(mq)) && (
+              <PropertyRow
+                label="继承链"
+                description="点击上游母材质可快速跳转查看或编辑基准参数。"
+                showDescription={showDescriptions}
+              >
+                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", fontSize: 11 }}>
+                  {inheritance_chain.map((node, idx) => {
+                    const targetAsset = snapshot.assets.find((a) => a.uid === node.uid);
+                    return (
+                      <React.Fragment key={node.uid}>
+                        {idx > 0 && <span style={{ color: "var(--text-muted)" }}>→</span>}
+                        <button
+                          type="button"
+                          className="btn ghost xs"
+                          disabled={node.uid === uid || !targetAsset}
+                          onClick={() => targetAsset && openAssetTab(targetAsset)}
+                          style={{ padding: "1px 5px", fontSize: 11, height: 20 }}
+                        >
+                          {node.package_path.split("/").at(-1) || node.uid.slice(0, 8)}
+                          {node.lock_static_switches ? <Icon name="lock" size="sm" /> : null}
+                        </button>
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+              </PropertyRow>
+            )}
 
-        <PropertyRow
-          label="混合模式"
-          fieldKey="render_state.blend"
-          description="决定表面参与延迟不透明、AlphaMask 镂空还是前向半透明混合队列。"
-          showDescription={showDescriptions}
-          {...renderStateRowProps("blend", resolved.render_state.blend)}
-        >
-          <SelectInput
-            id="mat-alpha"
-            label="混合模式"
-            value={resolved.render_state.blend}
-            choices={BLEND_CHOICES}
-            onChange={(v) => setRenderStateField("blend", String(v) as MaterialBlendMode)}
-          />
-        </PropertyRow>
+            {!isChild && (!mq || "surface options 锁定子材质开关 lock_static_switches 静态开关".includes(mq)) && (
+              <PropertyRow
+                label="锁定子材质开关"
+                fieldKey="lock_static_switches"
+                description="开启后子材质实例不可覆写任何静态 Shader 关键字，避免变体膨胀。"
+                showDescription={showDescriptions}
+              >
+                <ToggleSwitch
+                  id="mat2-lock-switches"
+                  label="锁定子材质开关"
+                  checked={Boolean(authoring.lock_static_switches)}
+                  onChange={(checked) => {
+                    const next = cloneAuthoring(authoring);
+                    next.lock_static_switches = checked;
+                    commit(next);
+                  }}
+                />
+              </PropertyRow>
+            )}
 
-        <PropertyRow
-          label="面剔除"
-          fieldKey="render_state.cull"
-          description="光栅化背面/正面剔除或双面渲染设置（动态零编译切换）。"
-          showDescription={showDescriptions}
-          {...renderStateRowProps("cull", resolved.render_state.cull)}
-        >
-          <SegmentedControl
-            id="mat2-cull"
-            label="面剔除"
-            value={resolved.render_state.cull}
-            choices={CULL_CHOICES}
-            onChange={(v) => setRenderStateField("cull", String(v) as MaterialCullMode)}
-          />
-        </PropertyRow>
+            {(!mq || "surface options 创建子材质实例 子材质".includes(mq)) && (
+              <div style={{ display: "flex", gap: 6, marginBlock: 2 }}>
+                <button
+                  id="mat2-create-child"
+                  type="button"
+                  className="btn xs"
+                  onClick={() => {
+                    if (!bridge) return;
+                    void (async () => {
+                      const baseName = (asset?.packagePath.split("/").at(-1) || "mat") + "_inst";
+                      const name = await promptDialog({
+                        title: "创建子材质实例",
+                        label: "输入子材质实例名称",
+                        defaultValue: baseName,
+                        validate: (v) => (v.trim() ? null : "名称不能为空"),
+                      });
+                      if (!name) return;
+                      const folder = asset?.sourceFile.includes("/")
+                        ? asset.sourceFile.slice(0, asset.sourceFile.lastIndexOf("/"))
+                        : "assets/materials";
+                      try {
+                        const childUid = bridge.createMaterialInstance(folder, name.trim(), uid);
+                        syncFromBridge();
+                        const created = useEditorStore.getState().snapshot.assets.find((a) => a.uid === childUid);
+                        if (created) openAssetTab(created);
+                        pushLog(`已创建子材质实例 ${name.trim()}（继承自 ${asset?.packagePath}）`, "info");
+                        toast.ok(`已创建子材质实例 ${name.trim()}`);
+                      } catch (err) {
+                        const msg = (err as Error).message;
+                        pushLog(msg, "error");
+                        toast.error(msg);
+                      }
+                    })();
+                  }}
+                >
+                  <Icon name="plus" size="sm" />
+                  创建子材质实例
+                </button>
+              </div>
+            )}
 
-        <PropertyRow
-          label="深度写入"
-          fieldKey="render_state.depth_write"
-          description="是否将片段深度写入深度缓冲；半透明材质通常关闭。"
-          showDescription={showDescriptions}
-          {...renderStateRowProps("depth_write", resolved.render_state.depth_write)}
-        >
-          <ToggleSwitch
-            id="mat2-depth-write"
-            label="深度写入"
-            checked={resolved.render_state.depth_write}
-            onChange={(v) => setRenderStateField("depth_write", v)}
-          />
-        </PropertyRow>
+            {surfaceOptionFields.length > 0 && (!mq || surfaceOptionMatched) && (
+              <PropertySheet
+                source="material"
+                targetKey={shader?.name || uid}
+                componentLabel="Surface Options"
+                fields={surfaceOptionFields}
+                values={Object.fromEntries(surfaceOptionFields.map((f) => [f.name, f.value]))}
+                searchQuery={searchQuery}
+                showDescriptions={showDescriptions}
+                customization={materialCustomization}
+                hideSingleDefaultGroupHeader
+                onPreview={(field, next) => handleFieldChange(field, next, true)}
+                onCommit={(field, next) => handleFieldChange(field, next, false)}
+                onCancel={() => cancelPreview()}
+                onResetField={handleResetField}
+                onToggleOverride={handleToggleOverride}
+                onDiagnosticAction={handleDiagnosticAction}
+              />
+            )}
 
-        <PropertyRow
-          label="深度比较"
-          fieldKey="render_state.depth_test"
-          description="深度测试比较函数（默认 LessEqual）。"
-          showDescription={showDescriptions}
-          {...renderStateRowProps("depth_test", resolved.render_state.depth_test)}
-        >
-          <SelectInput
-            id="mat2-depth-test"
-            label="深度比较"
-            value={resolved.render_state.depth_test}
-            choices={DEPTH_TEST_CHOICES}
-            onChange={(v) => setRenderStateField("depth_test", String(v) as MaterialDepthCompare)}
-          />
-        </PropertyRow>
+            {showRS("blend 混合模式 opaque mask transparent alpha") && (
+              <PropertyRow
+                label="混合模式"
+                fieldKey="render_state.blend"
+                rowClass="stack-xs"
+                description="决定表面参与延迟不透明、AlphaMask 镂空还是前向半透明混合队列。"
+                showDescription={showDescriptions}
+                {...renderStateRowProps("blend", resolved.render_state.blend)}
+              >
+                <SelectInput
+                  id="mat-alpha"
+                  label="混合模式"
+                  value={resolved.render_state.blend}
+                  choices={BLEND_CHOICES}
+                  onChange={(v) => setRenderStateField("blend", String(v) as MaterialBlendMode)}
+                />
+              </PropertyRow>
+            )}
 
-        <PropertyRow
-          label="队列偏移"
-          fieldKey="render_state.queue_offset"
-          description="同渲染桶内的绘制排序微调偏移量。"
-          showDescription={showDescriptions}
-          {...renderStateRowProps("queue_offset", resolved.render_state.queue_offset)}
-        >
-          <DragNumberInput
-            id="mat2-queue-offset"
-            label="队列偏移"
-            integer
-            value={resolved.render_state.queue_offset}
-            step={1}
-            onPreview={(v) => setRenderStateField("queue_offset", Math.round(v), true)}
-            onCommit={(v) => setRenderStateField("queue_offset", Math.round(v), false)}
-            onCancel={cancelPreview}
-          />
-        </PropertyRow>
-      </ComponentCard>
+            {showRS("cull 面剔除 背面 正面 双面") && (
+              <PropertyRow
+                label="面剔除"
+                fieldKey="render_state.cull"
+                rowClass="stack-narrow"
+                description="光栅化背面/正面剔除或双面渲染设置（动态零编译切换）。"
+                showDescription={showDescriptions}
+                {...renderStateRowProps("cull", resolved.render_state.cull)}
+              >
+                <SegmentedControl
+                  id="mat2-cull"
+                  label="面剔除"
+                  value={resolved.render_state.cull}
+                  choices={CULL_CHOICES}
+                  onChange={(v) => setRenderStateField("cull", String(v) as MaterialCullMode)}
+                />
+              </PropertyRow>
+            )}
+
+            {showRS("depth_write 深度写入 zwrite") && (
+              <PropertyRow
+                label="深度写入"
+                fieldKey="render_state.depth_write"
+                description="是否将片段深度写入深度缓冲；半透明材质通常关闭。"
+                showDescription={showDescriptions}
+                {...renderStateRowProps("depth_write", resolved.render_state.depth_write)}
+              >
+                <ToggleSwitch
+                  id="mat2-depth-write"
+                  label="深度写入"
+                  checked={resolved.render_state.depth_write}
+                  onChange={(v) => setRenderStateField("depth_write", v)}
+                />
+              </PropertyRow>
+            )}
+
+            {showRS("depth_test 深度比较 ztest") && (
+              <PropertyRow
+                label="深度比较"
+                fieldKey="render_state.depth_test"
+                rowClass="stack-xs"
+                description="深度测试比较函数（默认 LessEqual）。"
+                showDescription={showDescriptions}
+                {...renderStateRowProps("depth_test", resolved.render_state.depth_test)}
+              >
+                <SelectInput
+                  id="mat2-depth-test"
+                  label="深度比较"
+                  value={resolved.render_state.depth_test}
+                  choices={DEPTH_TEST_CHOICES}
+                  onChange={(v) => setRenderStateField("depth_test", String(v) as MaterialDepthCompare)}
+                />
+              </PropertyRow>
+            )}
+
+            {showRS("queue_offset 队列偏移 sort") && (
+              <PropertyRow
+                label="队列偏移"
+                fieldKey="render_state.queue_offset"
+                description="同渲染桶内的绘制排序微调偏移量。"
+                showDescription={showDescriptions}
+                {...renderStateRowProps("queue_offset", resolved.render_state.queue_offset)}
+              >
+                <DragNumberInput
+                  id="mat2-queue-offset"
+                  label="队列偏移"
+                  integer
+                  value={resolved.render_state.queue_offset}
+                  step={1}
+                  onPreview={(v) => setRenderStateField("queue_offset", Math.round(v), true)}
+                  onCommit={(v) => setRenderStateField("queue_offset", Math.round(v), false)}
+                  onCancel={cancelPreview}
+                />
+              </PropertyRow>
+            )}
+          </ComponentCard>
+        );
+      })()}
 
       {/* Section 2: Unified Reflection-Driven Surface Inputs */}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "2px 4px" }}>
@@ -660,77 +721,88 @@ export const MaterialInspector2: React.FC<{
       ))}
 
       {/* Section 3: Diagnostics & Ghost Textures */}
-      <ComponentCard
-        title="Diagnostics · 反射与变体诊断"
-        icon="activity"
-        accentColor="var(--text-secondary)"
-        badge={capabilities?.shading_model || shader?.shading_model || "v2"}
-        defaultCollapsed={embedded}
-      >
-        <PropertyRow label="ShadingModel">
-          <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
-            {capabilities?.shading_model || shader?.shading_model || "default_lit"}
-            {capabilities?.supports_deferred ? " (Deferred)" : " (Forward)"}
-          </span>
-        </PropertyRow>
-        <PropertyRow label="UBO / 贴图槽">
-          <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
-            {shader?.layout.stride_bytes ?? 0} B · {activeTextureNames.size}/{shader?.layout.textures.length ?? 0} 贴图 (上限 16)
-          </span>
-        </PropertyRow>
-        {capabilities && (
-          <>
-            <PropertyRow label="Shadow / PreDepth">
-              <span style={{ fontSize: 11 }}>
-                {capabilities.can_fallback_default_shadow_depth
-                  ? "✓ Default 复用"
-                  : `★ Custom (${[
-                      capabilities.has_wpo && "WPO",
-                      capabilities.has_alpha_clip && "AlphaClip",
-                      capabilities.has_pdo && "PDO",
-                      capabilities.is_transparent && "Transparent",
-                    ]
-                      .filter(Boolean)
-                      .join("+")})`}
+      {(() => {
+        const dq = searchQuery.trim().toLowerCase();
+        const diagMatch =
+          !dq ||
+          "diagnostics 反射 变体 诊断 shadingmodel ubo 贴图槽 shadow predepth velocity 路由 幽灵 ghost".includes(dq);
+        if (!diagMatch) return null;
+        return (
+          <ComponentCard
+            title="Diagnostics"
+            subtitle="反射与变体诊断"
+            icon="activity"
+            accentColor="var(--text-secondary)"
+            badge={capabilities?.shading_model || shader?.shading_model || "v2"}
+            defaultCollapsed={embedded}
+            forceExpanded={Boolean(dq)}
+          >
+            <PropertyRow label="ShadingModel">
+              <span className="ins-kv-mono">
+                {capabilities?.shading_model || shader?.shading_model || "default_lit"}
+                {capabilities?.supports_deferred ? " (Deferred)" : " (Forward)"}
               </span>
             </PropertyRow>
-            <PropertyRow label="Velocity 路由">
-              <span style={{ fontSize: 11 }}>
-                {capabilities.can_fallback_default_velocity ? "✓ Default 复用" : "★ Custom Velocity"}
+            <PropertyRow label="UBO / 贴图槽">
+              <span className="ins-kv-mono">
+                {shader?.layout.stride_bytes ?? 0} B · {activeTextureNames.size}/{shader?.layout.textures.length ?? 0} 贴图 (上限 16)
               </span>
             </PropertyRow>
-          </>
-        )}
-        {ghostTextures.length > 0 && (
-          <div className="prop-diagnostic warn" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
-            <div>
-              检测到 {ghostTextures.length} 个未激活的幽灵贴图引用：
-              <code>{ghostTextures.map((g) => g.slot).join(", ")}</code>
-            </div>
-            <button
-              id="mat2-clean-ghosts"
-              type="button"
-              className="btn xs"
-              disabled={busyAction !== null}
-              onClick={() => {
-                if (!bridge) return;
-                setBusyAction("clean-ghosts");
-                void bridge
-                  .cleanGhostTextures(uid, Array.from(activeTextureNames))
-                  .then((removed) => {
-                    syncFromBridge();
-                    setInspection(bridge.inspectMaterial(uid));
-                    pushLog(`已清理幽灵贴图引用: ${removed.join(", ")}`, "info");
-                  })
-                  .catch((err) => pushLog((err as Error).message, "error"))
-                  .finally(() => setBusyAction(null));
-              }}
-            >
-              一键清理幽灵贴图引用
-            </button>
-          </div>
-        )}
-      </ComponentCard>
+            {capabilities && (
+              <>
+                <PropertyRow label="Shadow / PreDepth">
+                  <span className="ins-kv-muted">
+                    {capabilities.can_fallback_default_shadow_depth
+                      ? "✓ Default 复用"
+                      : `★ Custom (${[
+                          capabilities.has_wpo && "WPO",
+                          capabilities.has_alpha_clip && "AlphaClip",
+                          capabilities.has_pdo && "PDO",
+                          capabilities.is_transparent && "Transparent",
+                        ]
+                          .filter(Boolean)
+                          .join("+")})`}
+                  </span>
+                </PropertyRow>
+                <PropertyRow label="Velocity 路由">
+                  <span className="ins-kv-muted">
+                    {capabilities.can_fallback_default_velocity ? "✓ Default 复用" : "★ Custom Velocity"}
+                  </span>
+                </PropertyRow>
+              </>
+            )}
+            {ghostTextures.length > 0 && (
+              <div className="prop-diagnostic warn" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                <div>
+                  检测到 {ghostTextures.length} 个未激活的幽灵贴图引用：
+                  <code>{ghostTextures.map((g) => g.slot).join(", ")}</code>
+                </div>
+                <button
+                  id="mat2-clean-ghosts"
+                  type="button"
+                  className="btn xs"
+                  disabled={busyAction !== null}
+                  onClick={() => {
+                    if (!bridge) return;
+                    setBusyAction("clean-ghosts");
+                    void bridge
+                      .cleanGhostTextures(uid, Array.from(activeTextureNames))
+                      .then((removed) => {
+                        syncFromBridge();
+                        setInspection(bridge.inspectMaterial(uid));
+                        pushLog(`已清理幽灵贴图引用: ${removed.join(", ")}`, "info");
+                      })
+                      .catch((err) => pushLog((err as Error).message, "error"))
+                      .finally(() => setBusyAction(null));
+                  }}
+                >
+                  一键清理幽灵贴图引用
+                </button>
+              </div>
+            )}
+          </ComponentCard>
+        );
+      })()}
     </>
   );
 };

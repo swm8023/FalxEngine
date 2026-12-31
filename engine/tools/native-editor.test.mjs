@@ -127,7 +127,7 @@ test("Windows editor opens a single native viewport and shares analysis windows"
   await main.waitForSelector(".rg-metrics-strip");
   await main.click("#btn-bottom-popout");
   await main.waitForFunction(() => ["profiler", "render-graph"].every(
-    id => document.querySelector('[data-dock="' + id + '"]').textContent.includes("↗")));
+    id => document.querySelector('[data-dock="' + id + '"]')?.classList.contains("is-popped")));
   await main.waitForFunction(n => Number(document.querySelector("#viewport").dataset.frames) > n + 2, Number(data.frames));
   if (process.env.FALX_TEST_CAPTURE === "1") {
     assert.match(await main.getAttribute("#vt-capture", "data-tip"), /抓取/);

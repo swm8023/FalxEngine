@@ -576,7 +576,8 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     const initialObjects = await rows.count();
     const waitCount = n => page.waitForFunction(expected =>
       document.querySelectorAll('.tree-row[data-loaded="true"]').length === expected, n);
-    await page.getByLabel("新增实体", {exact:true}).selectOption("cube");
+    await page.locator("#hier-add-btn").click();
+    await page.locator("#add-cube").click();
     await waitCount(initialObjects + 1);
     await rows.last().click();
     await page.keyboard.press("Control+d");
@@ -639,12 +640,15 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     assert.equal(await page.locator(".prop-inline-desc").count(), 0);
 
     const shared = page.locator('[data-override="shared"][data-slot="main"]');
-    await shared.getByRole("button",{name:/设置|更换/}).click();
-    const material = shared.locator("select option").filter({hasText:"polished_gold"});
-    await material.waitFor({state:"attached"});
-    const selected = await material.getAttribute("value");
-    await shared.locator("select").selectOption(selected);
-    await shared.getByText(selected, {exact:true}).waitFor();
+    await shared.locator(".asset-ref-info").click();
+    const materialOption = page.locator(".prop-popover [data-asset-option]").filter({ hasText: "polished_gold" }).first();
+    await materialOption.waitFor({ state: "visible" });
+    const selected = await materialOption.getAttribute("data-asset-option");
+    await materialOption.click();
+    await page.waitForFunction(
+      uid => document.querySelector('[data-override="shared"][data-slot="main"] .asset-ref-slot')?.getAttribute("data-asset-uid") === uid,
+      selected
+    );
     await shared.getByRole("button", {name:"调参"}).click();
     await shared.locator("[data-inline-material]").waitFor({state:"visible"});
     await shared.getByRole("button", {name:"恢复继承"}).click();

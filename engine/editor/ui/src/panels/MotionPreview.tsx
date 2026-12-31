@@ -1,4 +1,6 @@
 import React, { useEffect, useRef } from "react";
+import { Icon } from "@/components/Icon";
+import { Button } from "@/components/ui";
 import type { EngineBridge } from "@/core/engineBridge";
 import type { ModelInspection } from "@/core/types";
 import {
@@ -125,7 +127,7 @@ function JointTree({ model }: { model: ModelInspection }) {
                 })
               }
             >
-              <span>◇</span> {j.name}
+              <Icon name="locate" size="sm" className="joint-icon" /> {j.name}
             </button>
           );
         })}
@@ -148,7 +150,7 @@ export function MotionInspector({ model }: { model: ModelInspection }) {
   const tab = useMotion((s) => s.tab) ?? (hasClips ? "clips" : hasBones ? "joints" : "parts");
   const setTab = (tab: "clips" | "joints" | "parts") => change({ tab });
   return (
-    <section className="prop-card motion-inspector">
+    <section className="comp-card motion-inspector">
       <div className="motion-tabs">
         {hasClips && (
           <button aria-pressed={tab === "clips"} onClick={() => setTab("clips")}>
@@ -164,7 +166,7 @@ export function MotionInspector({ model }: { model: ModelInspection }) {
           部件 {info?.parts.length}
         </button>
       </div>
-      <div className="prop-card-body">
+      <div className="comp-card-body">
         {tab === "clips" ? (
           <Clips />
         ) : tab === "joints" ? (
@@ -207,15 +209,15 @@ function Overlay() {
     a && b && <line key={k} x1={val(a[0])} y1={val(a[1])} x2={val(b[0])} y2={val(b[1])} />;
   return (
     <svg className="motion-overlay">
-      <g stroke="#93aec9" opacity=".4">
+      <g stroke="var(--text-muted)" opacity=".4">
         {frame.grid.map(([a, b], i) => line(a, b, i))}
       </g>
-      <g stroke="#ffc66e" strokeWidth={3}>
+      <g stroke="var(--warn)" strokeWidth={3}>
         {frame.trail.slice(1).map((b, i) => line(frame.trail[i], b, i))}
       </g>
       {display !== "mesh" && (
         <>
-          <g stroke="#8ceaff" strokeWidth={2}>
+          <g stroke="var(--info)" strokeWidth={2}>
             {info.joints.map(
               (j) => j.parent !== null && line(frame.joints[j.parent], frame.joints[j.id], j.id)
             )}
@@ -231,9 +233,9 @@ function Overlay() {
                   cx={val(pt[0])}
                   cy={val(pt[1])}
                   r={active ? 6 : 3.7}
-                  stroke="#10232d"
+                  stroke="var(--surface-0)"
                   strokeWidth={1.4}
-                  fill={active ? "#ffbe52" : "#8ceaff"}
+                  fill={active ? "var(--warn)" : "var(--info)"}
                   onClick={() => change({ selected: j.id, tab: "joints", jointFilter: "" })}
                 >
                   <title>{j.name}</title>
@@ -304,7 +306,11 @@ export function MotionViewport({ model, bridge }: { model: ModelInspection; brid
         {s.error && <div role="alert">{s.error}</div>}
         <div className="motion-row">
           <strong id="current-motion">{s.pending ? "加载中…" : current?.name ?? "绑定姿态"}</strong>
-          {s.solo && <button onClick={() => openEmbedded("", "")}>完整模型</button>}
+          {s.solo && (
+            <Button size="sm" onClick={() => openEmbedded("", "")}>
+              完整模型
+            </Button>
+          )}
           {!!s.info?.joints.length && (
             <>
               <select
@@ -369,27 +375,48 @@ export function MotionViewport({ model, bridge }: { model: ModelInspection; brid
               </output>
             </div>
             <div className="motion-row">
-              <button aria-label="上一步" disabled={!current || s.pending} onClick={() => step(false)}>
-                ❘◀
-              </button>
-              <button
+              <Button
+                size="sm"
+                iconOnly
+                aria-label="上一步"
+                title="上一帧"
+                disabled={!current || s.pending}
+                onClick={() => step(false)}
+              >
+                <Icon name="chevronLeft" size="sm" />
+              </Button>
+              <Button
                 id="motion-play"
+                size="sm"
+                variant="primary"
+                iconOnly
                 aria-label={s.playing ? "暂停" : "播放"}
+                title={s.playing ? "暂停" : "播放"}
                 disabled={disabled}
                 onClick={togglePlay}
               >
-                {s.playing ? "❚❚" : "▶"}
-              </button>
-              <button aria-label="下一步" disabled={!current || s.pending} onClick={() => step(true)}>
-                ▶❘
-              </button>
-              <button
+                <Icon name={s.playing ? "pause" : "play"} size="sm" />
+              </Button>
+              <Button
+                size="sm"
+                iconOnly
+                aria-label="下一步"
+                title="下一帧"
+                disabled={!current || s.pending}
+                onClick={() => step(true)}
+              >
+                <Icon name="chevronRight" size="sm" />
+              </Button>
+              <Button
+                size="sm"
+                iconOnly
                 aria-label="停止"
+                title="停止"
                 disabled={!current}
                 onClick={() => change({ playing: false, time: 0 })}
               >
-                ■
-              </button>
+                <Icon name="stop" size="sm" />
+              </Button>
               <select
                 aria-label="播放模式"
                 value={s.mode}
@@ -410,9 +437,16 @@ export function MotionViewport({ model, bridge }: { model: ModelInspection; brid
                   </option>
                 ))}
               </select>
-              <button disabled={!s.ready} onClick={() => choose("")}>
-                恢复绑定姿态
-              </button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="motion-reset-btn"
+                disabled={!s.ready}
+                onClick={() => choose("")}
+              >
+                <Icon name="reset" size="sm" />
+                <span>恢复绑定姿态</span>
+              </Button>
             </div>
           </>
         )}

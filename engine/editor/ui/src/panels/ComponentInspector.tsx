@@ -44,9 +44,14 @@ const COMPONENT_COLORS: Record<string, string> = {
   "falx.camera": "var(--kind-camera)",
   "falx.environment": "var(--kind-ibl)",
   "falx.animator": "var(--kind-anim)",
-  "falx.ui_document": "#2dd4bf",
+  "falx.ui_document": "var(--kind-texture)",
   "falx.editor_only": "var(--text-secondary)",
-  [BEHAVIORS]: "#facc15",
+  "falx.cell_box": "var(--info-text)",
+  "falx.level": "var(--kind-material)",
+  "falx.lod": "var(--accent-text)",
+  "falx.load_mode": "var(--info-text)",
+  "falx.data_layers": "var(--kind-anim)",
+  [BEHAVIORS]: "var(--kind-shader)",
 };
 
 function iconForComponent(type: ComponentType): IconName {
@@ -60,6 +65,11 @@ function iconForComponent(type: ComponentType): IconName {
     case "falx.animator": return "film";
     case "falx.ui_document": return "layout";
     case "falx.editor_only": return "eyeOff";
+    case "falx.cell_box": return "box";
+    case "falx.level": return "map";
+    case "falx.lod": return "layers";
+    case "falx.load_mode": return "download";
+    case "falx.data_layers": return "layers";
     case BEHAVIORS: return "code";
     default: return "sparkles";
   }
@@ -91,10 +101,10 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
   const attached = entity.components ?? {};
   const bindings = (attached[BEHAVIORS]?.bindings ?? []) as Binding[];
 
-  const change = (key: string, value: ComponentValue | null) => {
+  const change = async (key: string, value: ComponentValue | null) => {
     if (!bridge) return;
     try {
-      if (value == null && !confirmRemoval(snapshot.scene?.entities ?? [], entity.id, key)) return;
+      if (value == null && !(await confirmRemoval(snapshot.scene?.entities ?? [], entity.id, key))) return;
       bridge.changeComponent(entity.id, key, value);
       syncFromBridge();
     } catch (err) {
@@ -186,21 +196,44 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
     }
     const fields: ComponentValue = {};
     for (const [name, kind] of type.fields) {
+      const compact = kind.replace(/\s+/g, "");
+      if (compact.startsWith("Option<")) continue;
       const hint = type.hints?.find((h) => h.field === name);
       if (hint?.choices.length) fields[name] = hint.choices[0];
-      else if (hint?.color) fields[name] = kind.endsWith("4]") ? [1, 1, 1, 1] : [1, 1, 1];
-      else if (kind.startsWith("asset:") || kind === "AssetUid") {
-        const assetKind = kind === "AssetUid" ? "" : kind.slice(6);
+      else if (hint?.color) fields[name] = compact.endsWith("4]") ? [1, 1, 1, 1] : [1, 1, 1];
+      else if (compact.startsWith("asset:") || compact === "AssetUid" || compact.startsWith("hard_asset:") || compact.startsWith("soft_asset:")) {
+        const assetKind =
+          compact === "AssetUid"
+            ? ""
+            : compact.startsWith("asset:")
+            ? compact.slice(6)
+            : compact.slice(11);
         const uid = first(assetKind);
         if (!uid) return { missingKind: assetKind, missingReason: `缺少 ${assetKind || "必需"} 资产` };
         fields[name] = uid;
+      } else if (compact === "entity" || compact.startsWith("component(")) {
+        // Optional reference; omit until user binds an entity.
+        continue;
+      } else if (compact.startsWith("Vec<") || compact.endsWith("[]")) {
+        fields[name] = [];
+      } else if (compact === "vec2" || compact === "[f32;2]" || compact === "[f64;2]") {
+        fields[name] = [0, 0];
+      } else if (compact === "vec3" || compact === "[f32;3]" || compact === "[f64;3]") {
+        fields[name] = [0, 0, 0];
+      } else if (compact === "vec4" || compact === "[f32;4]" || compact === "[f64;4]") {
+        fields[name] = [0, 0, 0, 0];
+      } else if (compact === "quat" || compact === "Quat") {
+        fields[name] = [0, 0, 0, 1];
+      } else if (compact === "mat4" || compact === "Mat4" || compact === "[f32;16]" || compact === "[f64;16]") {
+        fields[name] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+      } else if (compact === "bool") {
+        fields[name] = false;
+      } else if (compact === "String" || compact === "string") {
+        fields[name] = "";
       } else {
-        fields[name] =
-          kind === "bool"
-            ? false
-            : kind === "String"
-            ? ""
-            : Math.max(hint?.min ?? -Infinity, Math.min(hint?.max ?? Infinity, 0));
+        const lo = hint?.min ?? (/^u(?:8|16|32|64|size)$/.test(compact) ? 0 : -Infinity);
+        const hi = hint?.max ?? Infinity;
+        fields[name] = Math.max(lo, Math.min(hi, 0));
       }
     }
     return { value: fields };

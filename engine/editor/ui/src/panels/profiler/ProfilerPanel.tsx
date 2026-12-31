@@ -1,5 +1,6 @@
 import { registerRecorder } from "@/core/nativeEngine";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "@/components/Icon";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { ProfilerTimelineCanvas } from "./ProfilerTimelineCanvas";
@@ -965,7 +966,8 @@ export const ProfilerPanel: React.FC = () => {
               }
               onClick={handleStartCapture}
             >
-              ▶ 开始采集
+              <Icon name="play" size="sm" />
+              <span>开始采集</span>
             </button>
           ) : (
             <button
@@ -974,7 +976,8 @@ export const ProfilerPanel: React.FC = () => {
               className="prof-btn live"
               onClick={() => void handleStopCapture()}
             >
-              ■ 停止采集
+              <Icon name="stop" size="sm" />
+              <span>停止采集</span>
             </button>
           )}
 
@@ -996,9 +999,12 @@ export const ProfilerPanel: React.FC = () => {
             title="将采集流实时写入本机 .fprof（支持 showSaveFilePicker 或 OPFS，零 HTTP 上传）"
             onClick={() => void handleToggleRecord()}
           >
-            {recorderStats?.active
-              ? `● 结束录制 (${formatBytesShort(recorderStats.bytesWritten)})`
-              : "● 录制"}
+            <span className={`prof-rec-dot${recorderStats?.active ? " active" : ""}`} />
+            <span>
+              {recorderStats?.active
+                ? `结束录制 (${formatBytesShort(recorderStats.bytesWritten)})`
+                : "录制"}
+            </span>
           </button>
         </div>
 
@@ -1067,21 +1073,23 @@ export const ProfilerPanel: React.FC = () => {
             id="profiler-prev-frame"
             type="button"
             className="prof-btn icon-sm"
+            aria-label="上一帧"
             title="上一帧"
             disabled={!viewport || viewport.totalFrames === 0}
             onClick={() => void handleStepFrame(-1)}
           >
-            ◀
+            <Icon name="chevronLeft" size="sm" />
           </button>
           <button
             id="profiler-next-frame"
             type="button"
             className="prof-btn icon-sm"
+            aria-label="下一帧"
             title="下一帧"
             disabled={!viewport || viewport.totalFrames === 0}
             onClick={() => void handleStepFrame(1)}
           >
-            ▶
+            <Icon name="chevronRight" size="sm" />
           </button>
         </div>
 
@@ -1106,19 +1114,21 @@ export const ProfilerPanel: React.FC = () => {
                 id="profiler-search-prev"
                 type="button"
                 className="prof-btn icon-sm"
+                aria-label="上一个匹配"
                 disabled={matchCount === 0}
                 onClick={() => handleStepSearchMatch(-1)}
               >
-                ↑
+                <Icon name="chevronUp" size="sm" />
               </button>
               <button
                 id="profiler-search-next"
                 type="button"
                 className="prof-btn icon-sm"
+                aria-label="下一个匹配"
                 disabled={matchCount === 0}
                 onClick={() => handleStepSearchMatch(1)}
               >
-                ↓
+                <Icon name="chevronDown" size="sm" />
               </button>
             </>
           )}
@@ -1134,7 +1144,8 @@ export const ProfilerPanel: React.FC = () => {
             className={`prof-btn${playbackPlaying ? " live" : " primary"}`}
             onClick={() => setPlaybackPlaying((v) => !v)}
           >
-            {playbackPlaying ? "❚❚ 暂停" : "▶ 回放"}
+            <Icon name={playbackPlaying ? "pause" : "play"} size="sm" />
+            <span>{playbackPlaying ? "暂停" : "回放"}</span>
           </button>
           <input
             id="profiler-playback-scrub"
@@ -1202,8 +1213,8 @@ export const ProfilerPanel: React.FC = () => {
         <div id="profiler-notice-banner" className="prof-banner info">
           <span>{noticeBanner}</span>
           <div className="prof-spacer" />
-          <button type="button" className="prof-btn" onClick={() => setNoticeBanner(null)}>
-            ×
+          <button type="button" className="prof-btn icon-sm" aria-label="关闭提示" onClick={() => setNoticeBanner(null)}>
+            <Icon name="close" size="sm" />
           </button>
         </div>
       )}
@@ -1248,16 +1259,18 @@ export const ProfilerPanel: React.FC = () => {
               帧: {viewport.totalFrames} (已淘汰 {viewport.evictedFrames})
             </span>
             {(viewport.totalDroppedBatches > 0 || viewport.totalDroppedEvents > 0) && (
-              <span style={{ color: "#fde68a" }}>
-                ⚠ 丢弃 {viewport.totalDroppedBatches} 批 / {viewport.totalDroppedEvents} 事件
+              <span className="prof-status-warn">
+                <Icon name="warning" size="sm" />
+                <span>丢弃 {viewport.totalDroppedBatches} 批 / {viewport.totalDroppedEvents} 事件</span>
               </span>
             )}
           </>
         )}
         <div className="prof-spacer" />
         {recorderStats?.active && (
-          <span style={{ color: "#fca5a5" }}>
-            ● 录制中 {formatBytesShort(recorderStats.bytesWritten)} ({recorderStats.sinkLabel})
+          <span className="prof-status-rec">
+            <span className="prof-rec-dot active" />
+            <span>录制中 {formatBytesShort(recorderStats.bytesWritten)} ({recorderStats.sinkLabel})</span>
           </span>
         )}
       </div>

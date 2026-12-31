@@ -50,9 +50,13 @@ export interface PropertyFieldSpec {
   name: string;
   path: string[];
   source: PropertySource;
-  /** Normalized semantic kind: float | int | bool | string | vec2 | vec3 | vec4 | color | asset:<Kind> | entity | component:<Key> | enum | bitflags | object | array */
+  /** Normalized semantic kind: float | int | bool | string | vec2 | vec3 | vec4 | quat | mat4 | bounds_aabb | bounds_sphere | color | asset:<Kind> | entity | component:<Key> | enum | bitflags | struct | object | array */
   valueKind: string;
   rawKind?: string;
+  /** True when the Rust field is Option<T> and needs an OptionalFieldWrapper (non-asset/non-entity). */
+  optional?: boolean;
+  /** Element valueKind for array / Vec<T> fields (e.g. "string", "float", "int"). */
+  elementKind?: string;
   label: string;
   group: string;
   groupOrder: number;
@@ -93,9 +97,58 @@ export interface PropertySectionSpec {
   fields: PropertyFieldSpec[];
 }
 
+const CHOICE_DISPLAY_LABELS: Record<string, string> = {
+  persistent: "常驻域",
+  auto_partition: "自动分桶",
+  manual: "手动盒",
+  auto: "自动",
+  always_resident: "常驻",
+  on_demand: "按需",
+  distance: "世界距离",
+  screen_size: "屏幕占比",
+};
+
+export function formatChoiceLabel(raw: string): string {
+  return CHOICE_DISPLAY_LABELS[raw] ?? raw;
+}
+
+export function unwrapOptionKind(rawKind: string): { isOption: boolean; inner: string } {
+  const compact = rawKind.replace(/\s+/g, "");
+  if (compact.startsWith("Option<") && compact.endsWith(">")) {
+    return { isOption: true, inner: compact.slice(7, -1) };
+  }
+  return { isOption: false, inner: compact };
+}
+
+export function isUnsignedIntKind(rawKind: string): boolean {
+  const { inner } = unwrapOptionKind(rawKind);
+  return /^u(?:8|16|32|64|size)$/.test(inner);
+}
+
+export function extractArrayElementKind(rawKind: string): string | undefined {
+  const { inner } = unwrapOptionKind(rawKind);
+  if (inner.startsWith("Vec<") && inner.endsWith(">")) {
+    return normalizeValueKind(inner.slice(4, -1));
+  }
+  if (inner.endsWith("[]")) {
+    return normalizeValueKind(inner.slice(0, -2));
+  }
+  return undefined;
+}
+
 export function normalizeValueKind(rawKind: string, meta?: PropertyUiMeta | null): string {
-  const k = rawKind.replace(/\s+/g, "");
+  const { inner: k } = unwrapOptionKind(rawKind);
   if (meta?.color || k === "color") return "color";
+  if (meta?.widget === "quat" || k === "quat" || k === "Quat") return "quat";
+  if (meta?.widget === "mat4" || k === "mat4" || k === "Mat4" || k === "[f32;16]" || k === "[f64;16]") {
+    return "mat4";
+  }
+  if (k === "([f32;3],[f32;3])" || k === "([f64;3],[f64;3])" || k === "aabb" || k === "Aabb") {
+    return "bounds_aabb";
+  }
+  if (k === "([f32;3],f32)" || k === "([f64;3],f64)" || k === "sphere" || k === "BoundingSphere") {
+    return "bounds_sphere";
+  }
   if (k === "bool") return "bool";
   if (k === "String" || k === "string" || k === "&str") return "string";
   if (k === "int" || /^[iu](?:8|16|32|64|size)$/.test(k)) return "int";
@@ -105,17 +158,20 @@ export function normalizeValueKind(rawKind: string, meta?: PropertyUiMeta | null
   if (k === "vec4" || k === "[f32;4]" || k === "[f64;4]") return "vec4";
   if (k === "entity") return "entity";
   if (k.startsWith("component(") && k.endsWith(")")) return k;
-  if (k === "AssetUid" || k === "Option<AssetUid>" || k === "asset") return "asset";
+  if (k === "AssetUid" || k === "asset") return "asset";
   if (k.startsWith("asset:")) return k;
   if (k.startsWith("hard_asset:") || k.startsWith("soft_asset:")) return k.slice(5);
   if (k.startsWith("Vec<") || k.endsWith("[]")) return "array";
+  if (k === "struct" || k === "object" || (k.startsWith("(") && k.endsWith(")"))) return "struct";
   return k;
 }
 
 export function extractAssetKind(rawKind: string, valueKind: string): string | undefined {
+  const { inner } = unwrapOptionKind(rawKind);
   if (valueKind.startsWith("asset:")) return valueKind.slice(6);
-  if (rawKind.startsWith("asset:")) return rawKind.slice(6);
-  if (valueKind === "asset" || rawKind === "AssetUid" || rawKind === "Option<AssetUid>") return "";
+  if (inner.startsWith("asset:")) return inner.slice(6);
+  if (inner.startsWith("hard_asset:") || inner.startsWith("soft_asset:")) return inner.slice(11);
+  if (valueKind === "asset" || inner === "AssetUid") return "";
   return undefined;
 }
 
@@ -133,12 +189,73 @@ export function resolveWidgetKey(field: Pick<PropertyFieldSpec, "widget" | "valu
   if (field.valueKind === "entity" || field.valueKind.startsWith("component(")) return "entity_ref";
   if (field.valueKind === "bool") return "toggle";
   if (field.valueKind === "vec2" || field.valueKind === "vec3" || field.valueKind === "vec4") return "vector";
-  if (field.valueKind === "int") return "int";
+  if (field.valueKind === "quat") return "quat";
+  if (field.valueKind === "mat4") return "mat4";
+  if (field.valueKind === "bounds_aabb") return "bounds_aabb";
+  if (field.valueKind === "bounds_sphere") return "bounds_sphere";
+  if (field.valueKind === "array") return "array";
+  if (field.valueKind === "struct" || field.valueKind === "object") return "struct";
+  if (field.valueKind === "int") {
+    if (field.min !== undefined && field.max !== undefined) return "slider";
+    return "int";
+  }
   if (field.valueKind === "float") {
     if (field.min !== undefined && field.max !== undefined) return "slider";
     return "drag";
   }
   return "text";
+}
+
+const OPTIONAL_FIELD_NAMED_DEFAULTS: Record<string, unknown> = {
+  lod_range: 128,
+  split_threshold: 64,
+  represents_group: 1,
+  parent_group: 0,
+  load_range: 128,
+  unload_range: 144,
+};
+
+export function defaultValueForOptionalField(field: PropertyFieldSpec): unknown {
+  if (field.defaultValue !== undefined && field.defaultValue !== null) {
+    return field.defaultValue;
+  }
+  if (Object.prototype.hasOwnProperty.call(OPTIONAL_FIELD_NAMED_DEFAULTS, field.name)) {
+    return OPTIONAL_FIELD_NAMED_DEFAULTS[field.name];
+  }
+  if (field.choices && field.choices.length > 0) return field.choices[0].value;
+  switch (field.valueKind) {
+    case "bounds_aabb":
+      return [[-10, -10, -10], [10, 10, 10]];
+    case "bounds_sphere":
+      return [[0, 0, 0], 10];
+    case "quat":
+      return [0, 0, 0, 1];
+    case "mat4":
+      return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    case "vec2":
+      return [0, 0];
+    case "vec3":
+      return [0, 0, 0];
+    case "vec4":
+      return [0, 0, 0, 0];
+    case "color":
+      return [1, 1, 1];
+    case "array":
+      return [];
+    case "bool":
+      return false;
+    case "string":
+      return "";
+    case "int":
+    case "float": {
+      const lo = field.min ?? -Infinity;
+      const hi = field.max ?? Infinity;
+      const seed = lo > 0 ? lo : 0;
+      return Math.max(lo, Math.min(hi, seed));
+    }
+    default:
+      return "";
+  }
 }
 
 /** Evaluates simple `@visible_if` expressions against a record of values. */
@@ -192,16 +309,24 @@ function buildFieldFromMeta(
   meta: PropertyUiMeta | FieldHint | null | undefined,
   fallbackOrder: number
 ): PropertyFieldSpec {
+  const { isOption } = unwrapOptionKind(rawKind);
   const valueKind = normalizeValueKind(rawKind, meta);
   const assetKind = extractAssetKind(rawKind, valueKind);
+  const elementKind = valueKind === "array" ? extractArrayElementKind(rawKind) : undefined;
   const choices: PropertyChoice[] | undefined =
     meta?.choices && meta.choices.length > 0
-      ? meta.choices.map((c) => ({ value: c, label: c }))
+      ? meta.choices.map((c) => ({ value: c, label: formatChoiceLabel(c) }))
       : undefined;
   const flags = meta?.flags && meta.flags.length > 0 ? [...meta.flags] : undefined;
   const explicitWidget = meta?.widget?.trim() || "";
-  const nullable =
-    Boolean(meta?.nullable) || rawKind.replace(/\s+/g, "").startsWith("Option<");
+  const nullable = Boolean(meta?.nullable) || isOption;
+  const handlesNullNatively =
+    valueKind === "asset" ||
+    valueKind.startsWith("asset:") ||
+    valueKind === "entity" ||
+    valueKind.startsWith("component(");
+  const optional = isOption && !handlesNullNatively ? true : undefined;
+  const effectiveMin = meta?.min ?? (isUnsignedIntKind(rawKind) ? 0 : undefined);
 
   const draft: PropertyFieldSpec = {
     id: `${idPrefix}:${name}`,
@@ -210,6 +335,8 @@ function buildFieldFromMeta(
     source,
     valueKind,
     rawKind,
+    optional,
+    elementKind,
     label: (meta?.label && meta.label.trim()) || name,
     group: (meta?.group && meta.group.trim()) || "属性",
     groupOrder: meta?.group_order ?? 100,
@@ -217,7 +344,7 @@ function buildFieldFromMeta(
     tooltip: meta?.tooltip?.trim() || undefined,
     unit: meta?.unit?.trim() || undefined,
     widget: explicitWidget || "default",
-    min: meta?.min ?? undefined,
+    min: effectiveMin,
     max: meta?.max ?? undefined,
     step: meta?.step ?? undefined,
     speed: meta?.speed ?? undefined,
