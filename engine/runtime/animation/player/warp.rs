@@ -202,8 +202,11 @@ impl Player {
                     let scratch_global = &mut self.scratch_global;
                     self.timeline
                         .try_eval_warped_span_with(i, |t| {
+                            let Some(data) = &track.data else {
+                                return Ok(Motion::default());
+                            };
                             bindings.skeleton.sample(
-                                &track.data,
+                                data,
                                 &track.targets,
                                 def.start + t,
                                 scratch,

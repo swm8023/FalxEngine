@@ -19,11 +19,11 @@
 
 **Acceptance:** `FLXANM02` (constant/rest stripping, 48-bit Smallest-Three quats, per-track 16-bit AABB Vec3, 16/32-bit timestamps, RDP key reduction, 4 tiers) achieves >=6x RAM/size compression vs `FLXANM01` on >=30-bone/>=100-key clips with `Standard` max pos error <= 1 mm & rot error <= 0.1 deg and `Lossless` error <= 1e-4, O(1) `SampleCursor` sampling, and binary `Rig` (`FLXRIG01`) faster/smaller than JSON.
 
-- [ ] **Step 1:** Implement `engine/runtime/fileloader/clip_codec.rs` with `ANIMATION_V2_MAGIC`, `CompressionTier`, `CompressionStats`, `CompressedClip`, `CompressedTrackHeader`, `TrackEncoding`, `SampleCursor`, `compress_clip`, `encode_v2`/`decode_v2`, `to_uncompressed`, `ram_bytes`, and comprehensive accuracy/ratio/cursor tests.
-- [ ] **Step 2:** Implement `engine/runtime/fileloader/rig_codec.rs` with `RIG_BINARY_MAGIC` (`FLXRIG01`), `encode_rig_binary`, `decode_rig_binary`, corruption/bounds validation, and JSON vs binary round-trip/size/speed tests.
-- [ ] **Step 3:** Implement `engine/tools/resource-build/anim_compress.rs` exposing `AnimationCompressionConfig`, `compress_for_cook(clip, rig, tier) -> Result<(AnimationClipAsset, CompressionStats)>` and validation/regression tests.
-- [ ] **Step 4:** Verify `clip_codec`, `rig_codec`, and `anim_compress` unit tests (`cargo test --release --locked -p falx-runtime --lib clip_codec` / `rig_codec`, `-p falx-build --lib anim_compress`) via Parent integration gate.
-- [ ] **Step 5:** Record `git-workflow checkpoint` once Task 4 integration passes.
+- [x] **Step 1:** Implement `engine/runtime/fileloader/clip_codec.rs` with `ANIMATION_V2_MAGIC`, `CompressionTier`, `CompressionStats`, `CompressedClip`, `CompressedTrackHeader`, `TrackEncoding`, `SampleCursor`, `compress_clip`, `encode_v2`/`decode_v2`, `to_uncompressed`, `ram_bytes`, and comprehensive accuracy/ratio/cursor tests.
+- [x] **Step 2:** Implement `engine/runtime/fileloader/rig_codec.rs` with `RIG_BINARY_MAGIC` (`FLXRIG01`), `encode_rig_binary`, `decode_rig_binary`, corruption/bounds validation, and JSON vs binary round-trip/size/speed tests.
+- [x] **Step 3:** Implement `engine/tools/resource-build/anim_compress.rs` exposing `AnimationCompressionConfig`, `compress_for_cook(clip, rig, tier) -> Result<(AnimationClipAsset, CompressionStats)>` and validation/regression tests.
+- [x] **Step 4:** Verify `clip_codec`, `rig_codec`, and `anim_compress` unit tests (`cargo test --release --locked -p falx-runtime --lib clip_codec` / `rig_codec`, `-p falx-build --lib anim_compress`) via Parent integration gate.
+- [x] **Step 5:** Record `git-workflow checkpoint` once Task 4 integration passes.
 
 ### Task 2: Offline `IkRig` + `RetargetProfile` Solver & `falx-cli retarget` (Worker T3-B)
 **Files:**
@@ -33,11 +33,11 @@
 
 **Acceptance:** `.ikrig.json` (`IkRig`, `RetargetChain`, T/A-Pose offsets) and `.retarget.json` (`RetargetProfile`, `ChainMapping`, `RootScaleMode`) validate cleanly; `retarget_clip` transfers pelvis/chain rotations with hemisphere continuity, scales root by pelvis height ratio, refines end-effectors via optional IK, passes dual-proportion (>=30% height/limb diff, distinct bone names) humanoid tests without flipping/collapse, and `engine/tools/cli/retarget.rs` exports standard `.anim.toml` + `RetargetReport`.
 
-- [ ] **Step 1:** Implement `.ikrig.json` / `.retarget.json` schema, chain validation, and reference pose alignment in `engine/runtime/animation/retarget.rs`.
-- [ ] **Step 2:** Implement fixed-rate frame retarget solver (root/pelvis height scaling, normalized chain FK transfer with hemisphere continuity, optional 2-bone/FABRIK end-effector IK refinement, `RetargetReport`) and dual-proportion humanoid tests in `engine/runtime/animation/retarget.rs`.
-- [ ] **Step 3:** Implement `engine/tools/cli/retarget.rs` handling `--profile`, `--input`, `--output`, `--source-mesh`, `--target-mesh`, `--clip-index`, `--json` and writing valid `AnimationToml` output.
-- [ ] **Step 4:** Verify `retarget` solver and CLI unit tests (`cargo test --release --locked -p falx-runtime --lib retarget`, `-p falx-cli --bin falx-cli retarget`) via Parent integration gate.
-- [ ] **Step 5:** Record `git-workflow checkpoint` once Task 4 integration passes.
+- [x] **Step 1:** Implement `.ikrig.json` / `.retarget.json` schema, chain validation, and reference pose alignment in `engine/runtime/animation/retarget.rs`.
+- [x] **Step 2:** Implement fixed-rate frame retarget solver (root/pelvis height scaling, normalized chain FK transfer with hemisphere continuity, optional 2-bone/FABRIK end-effector IK refinement, `RetargetReport`) and dual-proportion humanoid tests in `engine/runtime/animation/retarget.rs`.
+- [x] **Step 3:** Implement `engine/tools/cli/retarget.rs` handling `--profile`, `--input`, `--output`, `--source-mesh`, `--target-mesh`, `--clip-index`, `--json` and writing valid `AnimationToml` output.
+- [x] **Step 4:** Verify `retarget` solver and CLI unit tests (`cargo test --release --locked -p falx-runtime --lib retarget`, `-p falx-cli --bin falx-cli retarget`) via Parent integration gate.
+- [x] **Step 5:** Record `git-workflow checkpoint` once Task 4 integration passes.
 
 ### Task 3: CPU Optimization, Dirty-Subtree FK, 4-Wide `nlerp`, Adaptive URO, Bone LOD, `CrowdPosePool` & Streaming Residency (Worker T3-C)
 **Files:**
@@ -48,11 +48,11 @@
 
 **Acceptance:** `Skeleton` exposes flat `parents`/`rest_t`/`rest_r`/`rest_s`/`depth`/`bone_lod`, `FkCache` dirty-subtree FK & `fk_lod` match `fk()` at full LOD and prune distal bones above `max_bone_lod`, 4-wide `nlerp` `blend`/`blend_lod` preserves exact `slerp` above 90 deg, `AnimationLodPolicy` computes screen-height URO/BoneLOD/crowd decisions while enforcing full precision on `critical`/socket-event actors, `CrowdPosePool` shares identical `Arc<[Mat4]>` per `CrowdPoseKey`, and `streaming.rs` computes reachable streaming clip leases.
 
-- [ ] **Step 1:** Upgrade `engine/runtime/animation/pose.rs` with flat `parents`/`rest_t`/`rest_r`/`rest_s`/`depth`/`bone_lod`, `FkCache` dirty-subtree FK, `fk_lod`, `sample_with_cursor_lod`, and 4-wide batched `nlerp` `blend`/`blend_lod` (keeping all existing public methods backward-compatible).
-- [ ] **Step 2:** Implement `engine/runtime/animation/lod.rs` with `AnimationLodTier`, `AnimationCameraView`, `AnimationLodDecision`, `AnimationLodPolicy`, `CrowdPoseKey`, `CrowdPosePool`, and unit tests.
-- [ ] **Step 3:** Implement `engine/runtime/animation/streaming.rs` with `StreamingClipResidency` & `reachable_streaming_clips` for `Clip.streaming = true` graphs and unit tests.
-- [ ] **Step 4:** Verify `pose`, `lod`, and `streaming` unit tests (`cargo test --release --locked -p falx-runtime --lib animation::pose`, `animation::lod`, `animation::streaming`) via Parent integration gate.
-- [ ] **Step 5:** Record `git-workflow checkpoint` once Task 4 integration passes.
+- [x] **Step 1:** Upgrade `engine/runtime/animation/pose.rs` with flat `parents`/`rest_t`/`rest_r`/`rest_s`/`depth`/`bone_lod`, `FkCache` dirty-subtree FK, `fk_lod`, `sample_with_cursor_lod`, and 4-wide batched `nlerp` `blend`/`blend_lod` (keeping all existing public methods backward-compatible).
+- [x] **Step 2:** Implement `engine/runtime/animation/lod.rs` with `AnimationLodTier`, `AnimationCameraView`, `AnimationLodDecision`, `AnimationLodPolicy`, `CrowdPoseKey`, `CrowdPosePool`, and unit tests.
+- [x] **Step 3:** Implement `engine/runtime/animation/streaming.rs` with `StreamingClipResidency` & `reachable_streaming_clips` for `Clip.streaming = true` graphs and unit tests.
+- [x] **Step 4:** Verify `pose`, `lod`, and `streaming` unit tests (`cargo test --release --locked -p falx-runtime --lib animation::pose`, `animation::lod`, `animation::streaming`) via Parent integration gate.
+- [x] **Step 5:** Record `git-workflow checkpoint` once Task 4 integration passes.
 
 ### Task 4: Parent Integration, Parallel ECS, Benchmarks & 4-Platform Verification
 **Files:**
@@ -65,7 +65,7 @@
 
 **Acceptance:** All 3 worker modules wired with 0 warnings across host Release & `wasm32`, `step_characters` & `commit_palettes` run in parallel via `ComputeTaskPool` with deterministic parity vs single-thread, 100/500-actor benchmarks verify CPU P95 speedup & `SkinningStats::dispatches <= crowd_phase_buckets`, `FLXANM02`/binary `Rig`/dual-proportion `falx-cli retarget` E2E tests pass, and 4-platform `.fpak` byte-parity passes.
 
-- [ ] **Step 1:** Wire `clip_codec`, `rig_codec`, `AnimationClipAsset.compressed`, `FLXANM02`, and `MESH_RIG_BINARY_VERSION = 6` into `fileloader/cooked.rs`, `rig.rs`, `falx-build` (`meta.rs`, `cook.rs`, `project.rs`), and update struct literals.
-- [ ] **Step 2:** Wire `retarget`, `lod`, `streaming`, `SampleCursor`, `FkCache` dirty-subtree FK, `max_bone_lod`, ECS parallel `step_characters` + `commit_palettes` + `CrowdPosePool`, `world_frame.rs` camera LOD update, `demand.rs` streaming clip residency, and `cli.rs` `retarget` subcommand.
-- [ ] **Step 3:** Add/run 100/500-actor CPU + `SkinningStats::dispatches` benchmarks, single-thread vs parallel determinism test, `FLXANM02` compression ratio/error benchmark, binary `Rig` decode benchmark, and dual-proportion `falx-cli retarget` E2E test.
-- [ ] **Step 4:** Run full Release `cargo test` (`falx-runtime`, `falx-build`, `falx-editor`, `falx-cli`), `wasm32` `cargo check`, `cargo clippy --release --locked` (0 warnings in Track 3 files), and `node --test engine/tools/character-animation.test.mjs`; update checkboxes and commit Track 3 checkpoint.
+- [x] **Step 1:** Wire `clip_codec`, `rig_codec`, `AnimationClipAsset.compressed`, `FLXANM02`, and `MESH_RIG_BINARY_VERSION = 6` into `fileloader/cooked.rs`, `rig.rs`, `falx-build` (`meta.rs`, `cook.rs`, `project.rs`), and update struct literals.
+- [x] **Step 2:** Wire `retarget`, `lod`, `streaming`, `SampleCursor`, `FkCache` dirty-subtree FK, `max_bone_lod`, ECS parallel `step_characters` + `commit_palettes` + `CrowdPosePool`, `world_frame.rs` camera LOD update, `demand.rs` streaming clip residency, and `cli.rs` `retarget` subcommand.
+- [x] **Step 3:** Add/run 100/500-actor CPU + `SkinningStats::dispatches` benchmarks, single-thread vs parallel determinism test, `FLXANM02` compression ratio/error benchmark, binary `Rig` decode benchmark, and dual-proportion `falx-cli retarget` E2E test.
+- [x] **Step 4:** Run full Release `cargo test` (`falx-runtime`, `falx-build`, `falx-editor`, `falx-cli`), `wasm32` `cargo check`, `cargo clippy --release --locked` (0 warnings in Track 3 files), and `node --test engine/tools/character-animation.test.mjs`; update checkboxes and commit Track 3 checkpoint.

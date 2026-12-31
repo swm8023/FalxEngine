@@ -1613,13 +1613,15 @@ fn write_graph_source(w: &mut Writer, source: &GraphSource) -> Result<()> {
             motion,
             motion_bone,
             sync_group,
+            streaming,
         } = clip;
         write_str(w, name)?;
         write_uid(w, *asset);
         write_f32_checked(w, *start)?;
         write_f32_checked(w, *end)?;
         write_f32_checked(w, *speed)?;
-        w.bool(*looping);
+        let clip_flags = u8::from(*looping) | (u8::from(*streaming) << 1);
+        w.u8(clip_flags);
 
         write_usize(w, markers.len())?;
         for marker in markers {
@@ -1880,7 +1882,10 @@ fn read_graph_source(r: &mut Reader<'_>) -> Result<GraphSource> {
         let start = r.f32()?;
         let end = r.f32()?;
         let speed = r.f32()?;
-        let looping = r.bool()?;
+        let clip_flags = r.u8()?;
+        ensure(clip_flags <= 3, "invalid clip flags in animation graph")?;
+        let looping = (clip_flags & 1) != 0;
+        let streaming = (clip_flags & 2) != 0;
         let duration = end - start;
         ensure(
             start >= 0.0 && duration.is_finite() && duration > 0.0,
@@ -1945,6 +1950,7 @@ fn read_graph_source(r: &mut Reader<'_>) -> Result<GraphSource> {
             motion,
             motion_bone,
             sync_group,
+            streaming,
         });
     }
 

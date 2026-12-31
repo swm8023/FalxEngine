@@ -252,6 +252,18 @@ impl Timeline {
         Ok(token)
     }
 
+    pub(crate) fn active_action_indices(&self) -> SmallVec<[usize; 4]> {
+        let mut out = SmallVec::new();
+        for slot in &self.slots {
+            if let Some(p) = slot.playing
+                && !out.contains(&p.action)
+            {
+                out.push(p.action);
+            }
+        }
+        out
+    }
+
     /// Add a sorted, non-overlapping warp window to the active segment of `token`.
     pub fn add_warp_window(
         &mut self,

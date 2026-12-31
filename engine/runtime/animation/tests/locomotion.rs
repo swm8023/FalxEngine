@@ -42,6 +42,7 @@ fn standing() -> (GraphSource, Rig, Vec<Arc<AnimationClipAsset>>) {
         duration: 1.,
         tracks: Vec::new(),
         looping: true,
+        compressed: None,
     })];
     (def, rig, clips)
 }

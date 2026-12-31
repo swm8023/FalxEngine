@@ -132,8 +132,11 @@ fn motion_only_glb_and_gltf_extract_recook_and_sample_losslessly() {
         else {
             panic!("expected clip")
         };
+        assert!(clip.is_compressed(), "cooked clip must use FLXANM02 compression");
+        let unpacked = clip.to_uncompressed();
         assert_eq!(
-            clip.tracks
+            unpacked
+                .tracks
                 .iter()
                 .map(|t| t.interpolation)
                 .collect::<Vec<_>>(),
@@ -144,7 +147,8 @@ fn motion_only_glb_and_gltf_extract_recook_and_sample_losslessly() {
             ]
         );
         assert!(
-            clip.tracks
+            unpacked
+                .tracks
                 .iter()
                 .all(|t| t.target_node == "Root/Left/Hand" && t.node_index == Some(0))
         );
@@ -160,10 +164,20 @@ fn motion_only_glb_and_gltf_extract_recook_and_sample_losslessly() {
             .cook_uid(extracted, WEB)
             .unwrap();
         let restored = AnimationClipAsset::decode(&cooked.encode().unwrap()).unwrap();
-        assert_eq!(restored, clip);
-        for (a, b) in clip.tracks.iter().zip(&restored.tracks) {
+        assert!(restored.is_compressed());
+        assert_eq!(restored.track_count(), clip.track_count());
+        for idx in 0..clip.track_count() {
             for t in [0., 0.125, 0.5, 0.99, 1.] {
-                assert_eq!(a.sample(t), b.sample(t));
+                let a = clip.sample_track(idx, t);
+                let b = restored.sample_track(idx, t);
+                for c in 0..4 {
+                    assert!(
+                        (a[c] - b[c]).abs() <= 1e-3,
+                        "track {idx} t={t} c={c}: a={} b={}",
+                        a[c],
+                        b[c]
+                    );
+                }
             }
         }
     }
@@ -289,9 +303,9 @@ fn duplicate_names_follow_distinct_tracks_across_clip_and_node_reorders() {
     else {
         panic!("expected primary clip")
     };
-    assert_eq!(clip.tracks[0].node_index, Some(4));
-    assert_eq!(clip.tracks[0].target_node, "Root/Left/Hand");
-    assert_eq!(clip.tracks[0].interpolation, Interpolation::Linear);
+    assert_eq!(clip.track_meta(0).unwrap().1, Some(4));
+    assert_eq!(clip.track_meta(0).unwrap().0, "Root/Left/Hand");
+    assert_eq!(clip.track_meta(0).unwrap().3, Interpolation::Linear);
     let previous = store.read_file(META).unwrap();
     // Both source names still collide, but neither old track is present.
     store.write_file_atomic(BIN, &motion_data(2.)).unwrap();
@@ -354,7 +368,7 @@ fn batch_reorder_preserves_duplicate_names_even_when_groups_share_tracks() {
             panic!("expected animation clip")
         };
         assert_eq!(
-            clip.tracks[0].interpolation,
+            clip.track_meta(0).unwrap().3,
             if mode == "STEP" {
                 Interpolation::Step
             } else {

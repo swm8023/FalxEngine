@@ -1322,6 +1322,7 @@ mod tests {
                         rotation.to_array(),
                     ),
                 ],
+                compressed: None,
             }),
         );
         let authored = Pose {
@@ -1409,6 +1410,7 @@ mod tests {
                     times: vec![0.0, 2.0],
                     values: vec![[0.0, 0.0, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]],
                 }],
+                compressed: None,
             }),
         );
         let scene = SceneAsset {

@@ -143,15 +143,15 @@ pub fn cache_index_rel_path(platform: CookPlatform) -> String {
 // materials in the same source. Older clip payloads contain only the leaf name.
 fn imported_rule_hash(kind: ResourceKind, rule: String) -> String {
     match kind {
-        ResourceKind::Mesh => format!("mesh-slots2:{rule}"),
-        ResourceKind::AnimationClip => format!("clip-paths1:{rule}"),
+        ResourceKind::Mesh => format!("mesh-slots3:{rule}"),
+        ResourceKind::AnimationClip => format!("clip-anm2:{rule}"),
         _ => rule,
     }
 }
 
 fn native_rule_hash(kind: ResourceKind) -> String {
     match kind {
-        ResourceKind::AnimationClip => "clip-tracks2".into(),
+        ResourceKind::AnimationClip => "clip-tracks3".into(),
         _ => "native".into(),
     }
 }
@@ -312,9 +312,19 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
             ResourceKind::Material => Err(Error(
                 "native materials must be cooked through MaterialInheritanceGraph".into(),
             )),
-            ResourceKind::AnimationClip => Ok(CookedAsset::AnimationClip(
-                AnimationToml::parse(&record.source_file, src_bytes)?.to_cooked()?,
-            )),
+            ResourceKind::AnimationClip => {
+                let raw = AnimationToml::parse(&record.source_file, src_bytes)?.to_cooked()?;
+                let (compressed, _) = crate::anim_compress::compress_for_cook(
+                    &raw,
+                    None,
+                    crate::anim_compress::CompressionTier::Standard,
+                )?;
+                Ok(CookedAsset::AnimationClip(
+                    falx_runtime::fileloader::cooked::AnimationClipAsset::from_compressed(
+                        compressed,
+                    ),
+                ))
+            }
             ResourceKind::UiLayout => Ok(CookedAsset::UiLayout(
                 UiLayoutToml::parse(&record.source_file, src_bytes)?.to_cooked()?,
             )),
@@ -380,14 +390,21 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
         MetaKind::Model => {
             let model_meta = meta.model.as_ref().cloned().unwrap_or_default();
             if record.kind == ResourceKind::AnimationClip {
-                return crate::import_gltf::import_clip(
+                let (raw, rest_rig) = crate::import_gltf::import_clip_with_rest_rig(
                     &record.source_file,
                     src_bytes,
                     model_meta.scale,
                     record.sub_index.unwrap_or(0) as usize,
                     &|ext| read_rel(ext).ok(),
-                )
-                .map(CookedAsset::AnimationClip);
+                )?;
+                let tier = model_meta.animation_compression.tier_for(&raw.name);
+                let (compressed, _) =
+                    crate::anim_compress::compress_for_cook(&raw, Some(&rest_rig), tier)?;
+                return Ok(CookedAsset::AnimationClip(
+                    falx_runtime::fileloader::cooked::AnimationClipAsset::from_compressed(
+                        compressed,
+                    ),
+                ));
             }
             let imported = import_gltf(
                 &record.source_file,
@@ -1446,6 +1463,7 @@ id=1
                 duration: 2.0,
                 looping: true,
                 tracks: vec![],
+                compressed: None,
             }),
         ];
         for asset in samples {

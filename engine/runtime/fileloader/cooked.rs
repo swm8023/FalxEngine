@@ -1,3 +1,6 @@
+pub use super::clip_codec::{
+    ANIMATION_V2_MAGIC, CompressedClip, CompressionStats, CompressionTier, SampleCursor,
+};
 pub use super::material_v2::{MATERIAL_V2_MAGIC, ResolvedMaterialV2};
 pub use super::shader_v2::{SHADER_LIB_V2_MAGIC, ShaderLibraryV2};
 pub use super::ui_asset::{
@@ -37,6 +40,7 @@ const ECS_SCENE_VERSION: u32 = 8;
 pub const DEFAULT_RENDER_LAYER_MASK: u32 = 1;
 const MESH_LIGHTMAP_VERSION: u32 = 2;
 const MESH_RIG_VERSION: u32 = 4;
+const MESH_RIG_BINARY_VERSION: u32 = 6;
 const MESH_COLOR_VERSION: u32 = 3;
 const MESH_SLOTS_VERSION: u32 = 5;
 pub const COOKED_FORMAT_VERSION: u32 = 1;
@@ -249,7 +253,7 @@ impl MeshAsset {
                 .any(|v| v.color != [1.; 4] || v.extra_uv != [0.; 4]);
         let lightmap = colors || self.vertices.iter().any(|v| v.lightmap_uv != [0.; 2]);
         w.u32(if self.binding.is_some() {
-            MESH_RIG_VERSION
+            MESH_RIG_BINARY_VERSION
         } else if colors {
             MESH_COLOR_VERSION
         } else if lightmap {
@@ -310,7 +314,7 @@ impl MeshAsset {
             }
         }
         if let Some(binding) = &self.binding {
-            let rig = serde_json::to_vec(&binding.rig).map_err(|e| Error(e.to_string()))?;
+            let rig = super::rig_codec::encode_rig_binary(&binding.rig)?;
             w.u32(rig.len() as u32);
             w.bytes(&rig);
             w.u32(binding.weights.len() as u32);
@@ -348,6 +352,7 @@ impl MeshAsset {
                     | MESH_LIGHTMAP_VERSION
                     | MESH_COLOR_VERSION
                     | MESH_RIG_VERSION
+                    | MESH_RIG_BINARY_VERSION
             ),
             "unsupported mesh version",
         )?;
@@ -444,11 +449,17 @@ impl MeshAsset {
                 aabb_max: s_max,
             });
         }
-        let binding = if version == MESH_RIG_VERSION {
+        let binding = if matches!(version, MESH_RIG_VERSION | MESH_RIG_BINARY_VERSION) {
             let len = r.u32()? as usize;
-            let rig: crate::rig::Rig =
-                serde_json::from_slice(r.bytes(len)?).map_err(|e| Error(e.to_string()))?;
-            rig.order()?;
+            let rig_bytes = r.bytes(len)?;
+            let rig: crate::rig::Rig = if version == MESH_RIG_BINARY_VERSION {
+                super::rig_codec::decode_rig_binary(rig_bytes)?
+            } else {
+                let decoded: crate::rig::Rig =
+                    serde_json::from_slice(rig_bytes).map_err(|e| Error(e.to_string()))?;
+                decoded.order()?;
+                decoded
+            };
             let count = r.u32()? as usize;
             ensure(
                 count == 0
@@ -1245,10 +1256,108 @@ pub struct AnimationClipAsset {
     pub duration: f32,
     pub looping: bool,
     pub tracks: Vec<TransformTrack>,
+    pub compressed: Option<CompressedClip>,
 }
 
 impl AnimationClipAsset {
+    pub fn from_compressed(compressed: CompressedClip) -> Self {
+        Self {
+            name: compressed.name.clone(),
+            duration: compressed.duration,
+            looping: compressed.looping,
+            tracks: Vec::new(),
+            compressed: Some(compressed),
+        }
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.compressed.is_some()
+    }
+
+    pub fn track_count(&self) -> usize {
+        match &self.compressed {
+            Some(c) => c.track_count(),
+            None => self.tracks.len(),
+        }
+    }
+
+    pub fn track_meta(
+        &self,
+        index: usize,
+    ) -> Option<(&str, Option<u32>, TrackProperty, crate::rig::Interpolation)> {
+        match &self.compressed {
+            Some(c) => c.tracks.get(index).map(|t| {
+                (
+                    t.target_node.as_str(),
+                    t.node_index,
+                    t.property,
+                    t.interpolation,
+                )
+            }),
+            None => self.tracks.get(index).map(|t| {
+                (
+                    t.target_node.as_str(),
+                    t.node_index,
+                    t.property,
+                    t.interpolation,
+                )
+            }),
+        }
+    }
+
+    pub fn sample_track(&self, index: usize, time: f32) -> [f32; 4] {
+        match &self.compressed {
+            Some(c) => c.sample_track(index, time),
+            None => self.tracks[index].sample(time),
+        }
+    }
+
+    pub fn sample_track_with_cursor(
+        &self,
+        index: usize,
+        time: f32,
+        cursor: &mut SampleCursor,
+    ) -> [f32; 4] {
+        match &self.compressed {
+            Some(c) => cursor.sample_compressed(c, index, time),
+            None => cursor.sample_track(&self.tracks[index], index, time),
+        }
+    }
+
+    pub fn to_uncompressed(&self) -> Self {
+        match &self.compressed {
+            Some(c) => c.to_uncompressed(),
+            None => self.clone(),
+        }
+    }
+
+    pub fn ram_bytes(&self) -> usize {
+        if let Some(c) = &self.compressed {
+            c.ram_bytes()
+        } else {
+            std::mem::size_of::<Self>()
+                + self.name.len()
+                + self
+                    .tracks
+                    .iter()
+                    .map(|t| {
+                        std::mem::size_of::<TransformTrack>()
+                            + t.target_node.len()
+                            + t.times.len() * std::mem::size_of::<f32>()
+                            + t.values.len() * std::mem::size_of::<[f32; 4]>()
+                    })
+                    .sum::<usize>()
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if let Some(compressed) = &self.compressed {
+            ensure(
+                self.tracks.is_empty(),
+                "compressed animation clip must not duplicate raw tracks",
+            )?;
+            return compressed.validate();
+        }
         ensure(
             self.duration.is_finite() && self.duration >= 0.0,
             "invalid animation duration",
@@ -1283,6 +1392,9 @@ impl AnimationClipAsset {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if let Some(compressed) = &self.compressed {
+            return compressed.encode();
+        }
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(ANIMATION_MAGIC);
@@ -1316,6 +1428,9 @@ impl AnimationClipAsset {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() >= 8 && &bytes[..8] == ANIMATION_V2_MAGIC {
+            return CompressedClip::decode(bytes).map(Self::from_compressed);
+        }
         let mut r = Reader::new(bytes);
         ensure(
             r.bytes(8)? == ANIMATION_MAGIC,
@@ -1380,6 +1495,7 @@ impl AnimationClipAsset {
             duration,
             looping,
             tracks,
+            compressed: None,
         };
         clip.validate()?;
         Ok(clip)
@@ -1906,7 +2022,9 @@ impl CookedAsset {
                 b if b == IBL_MAGIC => return Ok(ResourceKind::Ibl),
                 b if b == MATERIAL_V2_MAGIC => return Ok(ResourceKind::Material),
                 b if b == SHADER_LIB_V2_MAGIC => return Ok(ResourceKind::ShaderLibrary),
-                b if b == ANIMATION_MAGIC => return Ok(ResourceKind::AnimationClip),
+                b if b == ANIMATION_MAGIC || b == ANIMATION_V2_MAGIC => {
+                    return Ok(ResourceKind::AnimationClip);
+                }
                 b if b == ANIMATION_GRAPH_MAGIC => return Ok(ResourceKind::AnimationGraph),
                 b if b == super::volume::TYPE_MAGIC => return Ok(ResourceKind::VolumeType),
                 b if b == super::volume::PROFILE_MAGIC => return Ok(ResourceKind::VolumeProfile),
@@ -1958,6 +2076,7 @@ mod tests {
                 duration: 1.0,
                 looping: true,
                 tracks: vec![],
+                compressed: None,
             }),
             CookedAsset::AnimationGraph(
                 crate::animation::Program::compile(crate::animation::GraphSource {
@@ -1977,6 +2096,7 @@ mod tests {
                         motion: vec![],
                         motion_bone: None,
                         sync_group: None,
+                        streaming: false,
                     }],
                     states: vec![crate::animation::State {
                         name: "Idle".into(),
@@ -2519,6 +2639,7 @@ mod tests {
                 times: vec![0.0, 2.0],
                 values: vec![[0.0, 0.0, 0.0, 0.0], [0.0, std::f32::consts::TAU, 0.0, 0.0]],
             }],
+            compressed: None,
         };
         assert_eq!(
             AnimationClipAsset::decode(&anim.encode().unwrap()).unwrap(),

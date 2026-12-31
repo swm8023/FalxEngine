@@ -358,6 +358,7 @@ mod tests {
             motion: Vec::new(),
             motion_bone: None,
             sync_group: None,
+            streaming: false,
         }
     }
 

@@ -374,27 +374,29 @@ impl AnimationToml {
                     values: t.values.clone(),
                 })
                 .collect(),
+            compressed: None,
         };
         clip.validate()?;
         Ok(clip)
     }
 
     pub fn from_cooked(uid: AssetUid, clip: &AnimationClipAsset) -> Self {
+        let raw = clip.to_uncompressed();
         Self {
             uid,
-            name: clip.name.clone(),
-            duration: clip.duration,
-            looping: clip.looping,
-            tracks: clip
+            name: raw.name,
+            duration: raw.duration,
+            looping: raw.looping,
+            tracks: raw
                 .tracks
-                .iter()
+                .into_iter()
                 .map(|t| AnimationTrackToml {
-                    target_node: t.target_node.clone(),
+                    target_node: t.target_node,
                     node_index: t.node_index,
                     interpolation: t.interpolation,
                     property: t.property,
-                    times: t.times.clone(),
-                    values: t.values.clone(),
+                    times: t.times,
+                    values: t.values,
                 })
                 .collect(),
         }

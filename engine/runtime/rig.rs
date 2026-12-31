@@ -193,15 +193,15 @@ impl Rig {
             })
             .collect();
         if let Some(clip) = clip {
-            for track in &clip.tracks {
-                let target = track
-                    .node_index
+            for track_idx in 0..clip.track_count() {
+                let (target_node, node_index, property, _) = clip
+                    .track_meta(track_idx)
+                    .ok_or_else(|| Error("invalid animation track index".into()))?;
+                let target = node_index
                     .and_then(|i| local.get_mut(i as usize))
-                    .ok_or_else(|| {
-                        Error(format!("invalid animation target {}", track.target_node))
-                    })?;
-                let v = track.sample(time);
-                match track.property {
+                    .ok_or_else(|| Error(format!("invalid animation target {target_node}")))?;
+                let v = clip.sample_track(track_idx, time);
+                match property {
                     TrackProperty::Translation => {
                         target.translation = Vec4::from_array(v).truncate()
                     }
@@ -280,6 +280,7 @@ fn indexed_hierarchy_interpolation_and_independent_poses() {
         duration: 2.,
         looping: false,
         tracks: vec![track],
+        compressed: None,
     };
     let a = model.sample(Some(&clip), 1.).unwrap();
     let b = model.sample(Some(&clip), 2.).unwrap();

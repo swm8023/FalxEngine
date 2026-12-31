@@ -574,3 +574,243 @@ fn animation_scene_matrix() {
         }
     }
 }
+
+#[test]
+fn parallel_vs_single_threaded_determinism_100_actors() {
+    const ACTORS: usize = 100;
+    const BONES: usize = 32;
+
+    let run_mode = |parallel: bool, quota: usize| {
+        let mut scene = Scene::new(ACTORS, BONES);
+        scene
+            .world
+            .ecs
+            .insert_resource(AnimationParallelConfig {
+                enabled: parallel,
+                min_actors: 16,
+            });
+        scene
+            .world
+            .ecs
+            .resource_mut::<AnimationBudget>()
+            .max_visual_solves = quota;
+        scene.bind.run(&mut scene.world.ecs);
+        scene.residency();
+        scene.world.ecs.resource_mut::<SimulationTime>().0 = AnimationClock::STEP;
+        let mut all_events: Vec<Vec<(u64, usize, usize)>> = Vec::new();
+        for _ in 0..12 {
+            scene.step.run(&mut scene.world.ecs);
+            scene.display.run(&mut scene.world.ecs);
+            let mut tick_events = Vec::new();
+            for &entity in &scene.actors {
+                let actor = scene.world.ecs.get::<RuntimeAnimator>(entity).unwrap();
+                assert!(actor.error.is_none(), "{:?}", actor.error);
+                for ev in &actor.events {
+                    tick_events.push((ev.tick, ev.event.clip, ev.event.notify));
+                }
+            }
+            all_events.push(tick_events);
+        }
+        let budget = scene.world.ecs.resource::<AnimationBudget>();
+        let budget_tuple = (
+            budget.active,
+            budget.solved,
+            budget.event_solves,
+            budget.tracks,
+            budget.bones,
+        );
+        let poses: Vec<(Pose, Vec<Mat4>, u64)> = scene
+            .actors
+            .iter()
+            .map(|&e| {
+                let p = *scene.world.ecs.get::<Pose>(e).unwrap();
+                let a = scene.world.ecs.get::<RuntimeAnimator>(e).unwrap();
+                (p, a.player.globals().to_vec(), a.solved)
+            })
+            .collect();
+        (budget_tuple, all_events, poses)
+    };
+
+    for quota in [usize::MAX, 25] {
+        let (b_seq, ev_seq, poses_seq) = run_mode(false, quota);
+        let (b_par, ev_par, poses_par) = run_mode(true, quota);
+        assert_eq!(b_seq, b_par, "budget mismatch for quota={quota}");
+        assert_eq!(ev_seq, ev_par, "event order mismatch for quota={quota}");
+        assert_eq!(poses_seq.len(), poses_par.len());
+        for (idx, ((p1, g1, s1), (p2, g2, s2))) in poses_seq.iter().zip(&poses_par).enumerate() {
+            assert_eq!(s1, s2, "actor {idx} solve count mismatch");
+            assert_eq!(p1, p2, "actor {idx} root Pose mismatch");
+            assert_eq!(g1, g2, "actor {idx} global matrices mismatch");
+        }
+    }
+}
+
+#[test]
+fn adaptive_uro_bone_lod_and_500_actor_crowd_sharing_collapses_skinning_dispatches() {
+    use crate::foundation::CameraPose;
+
+    const CROWD_COUNT: usize = 500;
+    const BONES: usize = 32;
+    let mut scene = Scene::new(CROWD_COUNT + 2, BONES);
+    let near_actor = scene.actors[0];
+    let critical_far_actor = scene.actors[1];
+    let crowd_actors: Vec<Entity> = scene.actors[2..].to_vec();
+
+    // Configure camera at origin looking along -Z.
+    let cam_pose = CameraPose {
+        eye: [0.0, 2.0, 0.0],
+        look_at: [0.0, 2.0, -50.0],
+        fov_y: 0.9,
+        near: 0.1,
+        far: 500.0,
+    };
+    let vp = cam_pose.projection(16.0 / 9.0).view_projection();
+    let cam_view = AnimationCameraView::from_projection(
+        glam::Vec3::from_array(cam_pose.eye),
+        glam::Vec3::from_array(cam_pose.look_at) - glam::Vec3::from_array(cam_pose.eye),
+        vp,
+        cam_pose.fov_y,
+    );
+    {
+        let mut policy = scene.world.ecs.resource_mut::<AnimationLodPolicy>();
+        policy.enabled = true;
+        policy.camera = cam_view;
+        policy.crowd_phase_buckets = 16;
+    }
+
+    // Place near_actor close to camera (screen height > 0.25 -> full precision).
+    scene.world.ecs.get_mut::<Pose>(near_actor).unwrap().translation = [0.0, 0.0, -3.5];
+    // Place critical_far_actor far away, but marked critical (must stay full precision).
+    scene
+        .world
+        .ecs
+        .get_mut::<Pose>(critical_far_actor)
+        .unwrap()
+        .translation = [0.0, 0.0, -80.0];
+    scene
+        .world
+        .ecs
+        .get_mut::<CharacterAnimator>(critical_far_actor)
+        .unwrap()
+        .critical = true;
+    // Place 500 crowd actors far away at z = -80 (screen height ~0.025 -> crowd sharing + bone LOD 0).
+    for (i, &actor) in crowd_actors.iter().enumerate() {
+        let col = (i % 25) as f32 - 12.0;
+        let row = (i / 25) as f32;
+        scene.world.ecs.get_mut::<Pose>(actor).unwrap().translation =
+            [col * 1.2, 0.0, -75.0 - row * 1.5];
+    }
+
+    scene.bind.run(&mut scene.world.ecs);
+    scene.residency();
+    // Stagger crowd actor phases slightly across the 16 buckets.
+    for (i, &actor) in crowd_actors.iter().enumerate() {
+        let dt = (i % 16) as f32 * (1.0 / 16.0);
+        if dt > 0.0 {
+            let mut rt = scene.world.ecs.get_mut::<RuntimeAnimator>(actor).unwrap();
+            let _ = rt.player.advance(dt);
+        }
+    }
+
+    scene.world.ecs.resource_mut::<SimulationTime>().0 = AnimationClock::STEP;
+    for _ in 0..8 {
+        scene.step.run(&mut scene.world.ecs);
+        scene.residency();
+        scene.display.run(&mut scene.world.ecs);
+    }
+
+    // Verify redlines: near_actor and critical_far_actor solved every tick at full bone LOD.
+    let near_rt = scene.world.ecs.get::<RuntimeAnimator>(near_actor).unwrap();
+    let crit_rt = scene
+        .world
+        .ecs
+        .get::<RuntimeAnimator>(critical_far_actor)
+        .unwrap();
+    assert_eq!(near_rt.player.max_bone_lod(), u8::MAX);
+    assert_eq!(crit_rt.player.max_bone_lod(), u8::MAX);
+    assert!(
+        crit_rt.solved >= 8,
+        "critical actor must solve every tick, got {}",
+        crit_rt.solved
+    );
+
+    // Verify distant crowd actors downgraded bone LOD and shared palettes.
+    let sample_crowd = scene
+        .world
+        .ecs
+        .get::<RuntimeAnimator>(crowd_actors[0])
+        .unwrap();
+    assert_eq!(sample_crowd.player.max_bone_lod(), 0);
+    assert!(
+        sample_crowd.solved < crit_rt.solved,
+        "distant crowd actor should use URO reduced frequency: crowd={} vs critical={}",
+        sample_crowd.solved,
+        crit_rt.solved
+    );
+    let pool_stats = scene.world.ecs.resource::<CrowdPosePool>().stats();
+    assert!(
+        pool_stats.entries <= 16,
+        "crowd pool entries {} exceeded 16 phase buckets",
+        pool_stats.entries
+    );
+    assert!(
+        pool_stats.hits >= CROWD_COUNT - 16,
+        "expected >= {} crowd pool hits, got {}",
+        CROWD_COUNT - 16,
+        pool_stats.hits
+    );
+
+    // Verify SkinCache collapses 502 actors down to <= 16 crowd buckets + 2 non-crowd dispatches!
+    let items = scene.extract();
+    let frame = scene.prepare(&items, &[1]);
+    scene.cache.commit(frame);
+    let dispatches = scene.cache.stats.dispatches;
+    assert_eq!(scene.cache.stats.instances, CROWD_COUNT + 2);
+    assert!(
+        dispatches <= 16 + 2,
+        "expected <= 18 GPU skinning dispatches for 502 actors with crowd sharing, got {dispatches}"
+    );
+}
+
+#[test]
+fn track3_scale_benchmark_100_and_500_actors() {
+    use std::time::Instant;
+
+    const BONES: usize = 48;
+    const WARMUP: usize = 4;
+    const SAMPLES: usize = 24;
+
+    let bench = |count: usize, parallel: bool| -> (f64, f64, f64) {
+        let mut scene = Scene::new(count, BONES);
+        scene
+            .world
+            .ecs
+            .insert_resource(AnimationParallelConfig {
+                enabled: parallel,
+                min_actors: 16,
+            });
+        scene.bind.run(&mut scene.world.ecs);
+        scene.residency();
+        scene.world.ecs.resource_mut::<SimulationTime>().0 = AnimationClock::STEP;
+        let mut times = Vec::with_capacity(WARMUP + SAMPLES);
+        for _ in 0..(WARMUP + SAMPLES) {
+            let start = Instant::now();
+            scene.step.run(&mut scene.world.ecs);
+            scene.display.run(&mut scene.world.ecs);
+            times.push(start.elapsed().as_nanos());
+        }
+        let mut s = times[WARMUP..].to_vec();
+        s.sort_unstable();
+        let pct = |p: usize| s[(SAMPLES * p).div_ceil(100) - 1] as f64 / 1000.0;
+        (pct(50), pct(95), pct(99))
+    };
+
+    for count in [100usize, 500] {
+        let (seq_p50, seq_p95, seq_p99) = bench(count, false);
+        let (par_p50, par_p95, par_p99) = bench(count, true);
+        println!(
+            "track3_scale_benchmark actors={count} bones={BONES} seq_us=({seq_p50:.1},{seq_p95:.1},{seq_p99:.1}) par_us=({par_p50:.1},{par_p95:.1},{par_p99:.1})"
+        );
+        assert!(par_p95.is_finite() && seq_p95.is_finite());
+    }
+}

@@ -296,6 +296,7 @@ pub(super) fn clip(
         duration: 0.,
         looping: true,
         tracks: Vec::new(),
+        compressed: None,
     };
     for ch in channels(anim, &mut Targets::new(nodes), accessors)? {
         #[cfg(test)]

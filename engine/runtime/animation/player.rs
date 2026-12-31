@@ -1,11 +1,15 @@
 use super::{
-    BoneOverride, CurveEvalTable, CurveTarget, Event, FabrikChain, IkConstraint, IkTargets,
-    Machine, Motion, Program, RootMotionBlend, Sample, Skeleton, SpringBoneRig, SpringBoneState,
-    Timeline, TransitionCurve, Travel, TwistRig, Value, blend, blend_mesh_space_additive,
+    BoneOverride, CurveEvalTable, CurveTarget, Event, FabrikChain, FkCache, IkConstraint,
+    IkTargets, Machine, Motion, Program, RootMotionBlend, Sample, Skeleton, SpringBoneRig,
+    SpringBoneState, Timeline, TransitionCurve, Travel, TwistRig, Value, blend, blend_lod,
+    blend_mesh_space_additive,
     motion::{integrate, motion_delta},
 };
 use crate::{
-    fileloader::{cooked::AnimationClipAsset, uid::AssetUid},
+    fileloader::{
+        cooked::{AnimationClipAsset, SampleCursor},
+        uid::AssetUid,
+    },
     foundation::{Error, Result, ensure},
     rig::{Local, Rig},
     scene::AssetStore,
@@ -106,20 +110,21 @@ pub(crate) struct Bindings {
 }
 
 struct BoundClip {
-    data: Arc<AnimationClipAsset>,
+    data: Option<Arc<AnimationClipAsset>>,
     targets: Vec<usize>,
     root: Option<(usize, Motion)>,
 }
 
 impl Bindings {
     fn bind(program: Arc<Program>, rig: &Rig, clips: Vec<Arc<AnimationClipAsset>>) -> Result<Self> {
-        Self::bind_with_subgraphs(program, rig, clips, &BTreeMap::new())
+        let optional = clips.into_iter().map(Some).collect();
+        Self::bind_with_subgraphs(program, rig, optional, &BTreeMap::new())
     }
 
     fn bind_with_subgraphs(
         program: Arc<Program>,
         rig: &Rig,
-        clips: Vec<Arc<AnimationClipAsset>>,
+        clips: Vec<Option<Arc<AnimationClipAsset>>>,
         sub_graphs: &BTreeMap<AssetUid, Arc<Bindings>>,
     ) -> Result<Self> {
         let skeleton = Skeleton::new(rig)?;
@@ -132,26 +137,34 @@ impl Bindings {
         let mut local = skeleton.rest.clone();
         let mut global = vec![Mat4::IDENTITY; local.len()];
         for (def, data) in source.clips.iter().zip(clips) {
-            if def.end > data.duration + 1e-4 {
-                return Err(Error(format!(
-                    "{} exceeds source duration {}",
-                    def.name, data.duration
-                )));
-            }
-            let targets = skeleton.bind(&data)?;
-            let root = if let Some(name) = &def.motion_bone {
-                let i = skeleton.resolve(name)?;
-                skeleton.sample(&data, &targets, def.start, &mut local)?;
-                skeleton.fk(&local, &mut global)?;
-                Some((i, Motion::planar(global[i])))
+            if let Some(data) = data {
+                if def.end > data.duration + 1e-4 {
+                    return Err(Error(format!(
+                        "{} exceeds source duration {}",
+                        def.name, data.duration
+                    )));
+                }
+                let targets = skeleton.bind(&data)?;
+                let root = if let Some(name) = &def.motion_bone {
+                    let i = skeleton.resolve(name)?;
+                    skeleton.sample(&data, &targets, def.start, &mut local)?;
+                    skeleton.fk(&local, &mut global)?;
+                    Some((i, Motion::planar(global[i])))
+                } else {
+                    None
+                };
+                tracks.push(BoundClip {
+                    data: Some(data),
+                    targets,
+                    root,
+                });
             } else {
-                None
-            };
-            tracks.push(BoundClip {
-                data,
-                targets,
-                root,
-            });
+                tracks.push(BoundClip {
+                    data: None,
+                    targets: Vec::new(),
+                    root: None,
+                });
+            }
         }
         let masks = source
             .slots
@@ -267,34 +280,49 @@ impl Bindings {
     }
 
     /// All pose sources remove extracted movement in the same parent space.
-    fn sample(
+    fn sample_with_cursor(
         &self,
         clip: usize,
         time: f32,
+        max_bone_lod: u8,
+        cursor: &mut SampleCursor,
         local: &mut [Local],
         global: &mut [Mat4],
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let track = &self.tracks[clip];
-        self.skeleton
-            .sample(&track.data, &track.targets, time, local)?;
+        let Some(data) = &track.data else {
+            local.copy_from_slice(&self.skeleton.rest);
+            return Ok(0);
+        };
+        let sampled = self.skeleton.sample_cursor_lod(
+            data,
+            &track.targets,
+            time,
+            max_bone_lod,
+            cursor,
+            local,
+        )?;
         if let Some((i, origin)) = track.root {
-            self.skeleton.fk(local, global)?;
+            self.skeleton.fk_lod(local, global, max_bone_lod)?;
             let pose = global[i];
             let delta = origin.compose(Motion::planar(pose).inverse());
             let fix = Mat4::from_rotation_translation(
                 Quat::from_rotation_y(delta.yaw),
                 delta.translation.into(),
             );
-            let parent = self.skeleton.rig.nodes[i]
-                .parent
-                .map_or(Mat4::IDENTITY, |p| global[p]);
+            let parent_idx = self.skeleton.parents[i];
+            let parent = if parent_idx >= 0 {
+                global[parent_idx as usize]
+            } else {
+                Mat4::IDENTITY
+            };
             ensure(parent.determinant().abs() > 1e-10, "singular motion parent")?;
             let (_, rotation, translation) =
                 (parent.inverse() * fix * pose).to_scale_rotation_translation();
             local[i].rotation = rotation.normalize();
             local[i].translation = translation;
         }
-        Ok(())
+        Ok(sampled)
     }
 
     pub(crate) fn from_store(program: Arc<Program>, store: &AssetStore) -> Result<Self> {
@@ -337,10 +365,13 @@ impl Bindings {
             .clips
             .iter()
             .map(|c| {
-                store
-                    .get_animation_by_uid(c.asset)
-                    .map(|(_, asset)| asset)
-                    .ok_or_else(|| Error(format!("waiting for clip {} ({})", c.name, c.asset)))
+                if let Some((_, asset)) = store.get_animation_by_uid(c.asset) {
+                    Ok(Some(asset))
+                } else if c.streaming {
+                    Ok(None)
+                } else {
+                    Err(Error(format!("waiting for clip {} ({})", c.name, c.asset)))
+                }
             })
             .collect::<Result<_>>()?;
         let mut sub_graphs = BTreeMap::new();
@@ -378,6 +409,9 @@ pub struct Player {
     scratch: Vec<Local>,
     scratch2: Vec<Local>,
     scratch_global: Vec<Mat4>,
+    sample_cursors: Vec<SampleCursor>,
+    fk_cache: FkCache,
+    max_bone_lod: u8,
     pipeline: pipeline::Instance,
     history: locomotion::History,
     curves: CurveEvalTable,
@@ -435,6 +469,13 @@ impl Player {
             scratch: rest.clone(),
             scratch2: rest.clone(),
             scratch_global: vec![Mat4::IDENTITY; rest.len()],
+            sample_cursors: bindings
+                .tracks
+                .iter()
+                .map(|t| SampleCursor::new(t.targets.len()))
+                .collect(),
+            fk_cache: FkCache::new(rest.len()),
+            max_bone_lod: u8::MAX,
             pipeline,
             history,
             curves: CurveEvalTable::new(),
@@ -457,6 +498,7 @@ impl Player {
             .bindings
             .skeleton
             .fk(&player.local, &mut player.global)?;
+        player.fk_cache.mark_clean(u8::MAX);
         Ok(player)
     }
 
@@ -544,6 +586,83 @@ impl Player {
 
     pub fn skeleton(&self) -> &Skeleton {
         &self.bindings.skeleton
+    }
+    pub fn set_max_bone_lod(&mut self, max_lod: u8) {
+        self.max_bone_lod = max_lod;
+        for sg in &mut self.pipeline.sub_graphs {
+            sg.set_max_bone_lod(max_lod);
+        }
+    }
+    pub fn max_bone_lod(&self) -> u8 {
+        self.max_bone_lod
+    }
+    pub fn can_crowd_share(&self) -> bool {
+        !self.machine.is_fading()
+            && self.extra_machines.is_empty()
+            && self.timeline.active_action_indices().is_empty()
+            && self.bone_overrides.is_empty()
+            && self.ik.aim.iter().all(|a| a.weight <= 0.)
+            && self.ik.limbs.iter().all(|l| l.weight <= 0.)
+            && self.bindings.pipeline.grounds.is_empty()
+            && self.bindings.pipeline.springs.is_empty()
+            && self.bindings.pipeline.fabriks.is_empty()
+            && self.bindings.pipeline.sub_graphs.is_empty()
+    }
+    pub fn crowd_state_hash(&self) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut h = crate::foundation::hash::FixedHasher.build_hasher();
+        self.machine.current_state_index().hash(&mut h);
+        self.machine.leader_clip().hash(&mut h);
+        for v in self.machine.values() {
+            match *v {
+                Value::Float(f) => ((f * 10.0).round() as i32).hash(&mut h),
+                Value::Bool(b) => b.hash(&mut h),
+                Value::Int(i) => i.hash(&mut h),
+                Value::Trigger(t) => t.hash(&mut h),
+            }
+        }
+        h.finish()
+    }
+    pub fn crowd_phase(&self) -> f32 {
+        self.machine.leader_phase(self.program())
+    }
+    pub fn reachable_clip_uids(&self) -> Vec<AssetUid> {
+        let p = self.program();
+        if !p.source.clips.iter().any(|c| c.streaming) {
+            return p
+                .source
+                .clips
+                .iter()
+                .map(|c| c.asset)
+                .filter(|uid| !uid.is_nil())
+                .collect();
+        }
+        let mut active_states = Vec::with_capacity(2);
+        active_states.push(self.machine.current_state_index());
+        if let Some(prev) = self.machine.fade_from_state_index()
+            && !active_states.contains(&prev)
+        {
+            active_states.push(prev);
+        }
+        let mut extra_states = Vec::with_capacity(self.extra_machines.len() * 2);
+        for (idx, m) in self.extra_machines.iter().enumerate() {
+            extra_states.push((idx, m.current_state_index()));
+            if let Some(prev) = m.fade_from_state_index() {
+                extra_states.push((idx, prev));
+            }
+        }
+        let active_actions = self.timeline.active_action_indices();
+        super::streaming::reachable_clip_indices(
+            p,
+            &active_states,
+            &extra_states,
+            &active_actions,
+            |i| p.source.clips[i].streaming,
+        )
+        .into_iter()
+        .map(|i| p.source.clips[i].asset)
+        .filter(|uid| !uid.is_nil())
+        .collect()
     }
     pub fn globals(&self) -> &[Mat4] {
         &self.global
@@ -827,8 +946,11 @@ impl Player {
         let (bone, _) = track
             .root
             .ok_or_else(|| Error("clip has no motion_bone binding".into()))?;
+        let Some(data) = &track.data else {
+            return Ok(Motion::default());
+        };
         self.bindings.skeleton.sample(
-            &track.data,
+            data,
             &track.targets,
             def.start + local_time,
             &mut self.scratch,
@@ -850,16 +972,14 @@ impl Player {
             return Ok(motion_delta(def, travel.from, travel.to));
         }
         let (bone, _) = track.root.unwrap();
+        let Some(data) = &track.data else {
+            return Ok(Motion::default());
+        };
         let skeleton = &self.bindings.skeleton;
         let mut error = None;
         let mut result = integrate(def, travel.from, travel.to, |t| {
             if let Err(e) = skeleton
-                .sample(
-                    &track.data,
-                    &track.targets,
-                    def.start + t,
-                    &mut self.scratch,
-                )
+                .sample(data, &track.targets, def.start + t, &mut self.scratch)
                 .and_then(|()| skeleton.fk(&self.scratch, &mut self.scratch_global))
             {
                 error = Some(e);
@@ -966,6 +1086,7 @@ impl Player {
     fn solve_linear(&mut self) -> Result<()> {
         self.pipeline.solved = false;
         self.tracks_sampled = 0;
+        self.fk_cache.mark_all_dirty();
         self.curves.clear();
         if let Some(override_pose) = &self.input_pose_override {
             self.local.copy_from_slice(override_pose);
@@ -997,28 +1118,44 @@ impl Player {
     fn blend_base_samples_0(&mut self) -> Result<f32> {
         let b = &self.bindings;
         let skel = &b.skeleton;
+        let max_lod = self.max_bone_lod;
         let mut total = 0.;
         for sample in &self.samples {
             if sample.weight <= 0. || sample.slot.is_some() {
                 continue;
             }
-            b.sample(
+            let sampled = b.sample_with_cursor(
                 sample.clip,
                 sample.time,
+                max_lod,
+                &mut self.sample_cursors[sample.clip],
                 &mut self.scratch,
                 &mut self.scratch_global,
             )?;
-            self.tracks_sampled += b.tracks[sample.clip].targets.len();
+            self.tracks_sampled += sampled;
             total += sample.weight;
             let alpha = sample.weight / total;
-            blend(
-                &mut self.local,
-                &self.scratch,
-                &skel.rest,
-                alpha,
-                None,
-                false,
-            );
+            if max_lod < u8::MAX {
+                blend_lod(
+                    &mut self.local,
+                    &self.scratch,
+                    &skel.rest,
+                    alpha,
+                    None,
+                    false,
+                    &skel.bone_lod,
+                    max_lod,
+                );
+            } else {
+                blend(
+                    &mut self.local,
+                    &self.scratch,
+                    &skel.rest,
+                    alpha,
+                    None,
+                    false,
+                );
+            }
             self.curves.blend_clip(
                 &b.program.source.clips[sample.clip],
                 sample.time,
@@ -1032,28 +1169,44 @@ impl Player {
     fn blend_extra_machine_samples(&mut self, extra_idx: usize) -> Result<f32> {
         let b = &self.bindings;
         let skel = &b.skeleton;
+        let max_lod = self.max_bone_lod;
         let mut total = 0.;
         for sample in &self.extra_machine_samples[extra_idx] {
             if sample.weight <= 0. {
                 continue;
             }
-            b.sample(
+            let sampled = b.sample_with_cursor(
                 sample.clip,
                 sample.time,
+                max_lod,
+                &mut self.sample_cursors[sample.clip],
                 &mut self.scratch,
                 &mut self.scratch_global,
             )?;
-            self.tracks_sampled += b.tracks[sample.clip].targets.len();
+            self.tracks_sampled += sampled;
             total += sample.weight;
             let alpha = sample.weight / total;
-            blend(
-                &mut self.local,
-                &self.scratch,
-                &skel.rest,
-                alpha,
-                None,
-                false,
-            );
+            if max_lod < u8::MAX {
+                blend_lod(
+                    &mut self.local,
+                    &self.scratch,
+                    &skel.rest,
+                    alpha,
+                    None,
+                    false,
+                    &skel.bone_lod,
+                    max_lod,
+                );
+            } else {
+                blend(
+                    &mut self.local,
+                    &self.scratch,
+                    &skel.rest,
+                    alpha,
+                    None,
+                    false,
+                );
+            }
             self.curves.blend_clip(
                 &b.program.source.clips[sample.clip],
                 sample.time,
@@ -1069,6 +1222,7 @@ impl Player {
     fn blend_slot_layers(&mut self, slot: usize) -> Result<f32> {
         let b = &self.bindings;
         let skel = &b.skeleton;
+        let max_lod = self.max_bone_lod;
         let mask = b.masks[slot].as_deref();
         let layers: SmallVec<[super::timeline::SlotLayer; 4]> =
             self.timeline.slot_layers(slot).collect();
@@ -1081,29 +1235,42 @@ impl Player {
             total += w;
             if let Some((prev, progress)) = layer.previous {
                 if !layer.additive {
-                    b.sample(
+                    self.tracks_sampled += b.sample_with_cursor(
                         prev.clip,
                         prev.time,
+                        max_lod,
+                        &mut self.sample_cursors[prev.clip],
                         &mut self.scratch,
                         &mut self.scratch_global,
                     )?;
-                    self.tracks_sampled += b.tracks[prev.clip].targets.len();
-                    b.sample(
+                    self.tracks_sampled += b.sample_with_cursor(
                         layer.current.clip,
                         layer.current.time,
+                        max_lod,
+                        &mut self.sample_cursors[layer.current.clip],
                         &mut self.scratch2,
                         &mut self.scratch_global,
                     )?;
-                    self.tracks_sampled += b.tracks[layer.current.clip].targets.len();
-                    blend(
+                    blend_lod(
                         &mut self.scratch,
                         &self.scratch2,
                         &skel.rest,
                         progress.clamp(0., 1.),
                         None,
                         false,
+                        &skel.bone_lod,
+                        max_lod,
                     );
-                    blend(&mut self.local, &self.scratch, &skel.rest, w, mask, false);
+                    blend_lod(
+                        &mut self.local,
+                        &self.scratch,
+                        &skel.rest,
+                        w,
+                        mask,
+                        false,
+                        &skel.bone_lod,
+                        max_lod,
+                    );
                     self.curve_scratch
                         .sample_clip(&b.program.source.clips[prev.clip], prev.time);
                     self.curve_scratch.blend_clip(
@@ -1118,20 +1285,23 @@ impl Player {
                     let prev_w = w * (1.0_f32 - progress).clamp(0., 1.);
                     let curr_w = w * progress.clamp(0., 1.);
                     if prev_w > 0. {
-                        b.sample(
+                        self.tracks_sampled += b.sample_with_cursor(
                             prev.clip,
                             prev.time,
+                            max_lod,
+                            &mut self.sample_cursors[prev.clip],
                             &mut self.scratch,
                             &mut self.scratch_global,
                         )?;
-                        self.tracks_sampled += b.tracks[prev.clip].targets.len();
-                        blend(
+                        blend_lod(
                             &mut self.local,
                             &self.scratch,
                             &skel.rest,
                             prev_w,
                             mask,
                             true,
+                            &skel.bone_lod,
+                            max_lod,
                         );
                         self.curve_scratch
                             .sample_clip(&b.program.source.clips[prev.clip], prev.time);
@@ -1139,20 +1309,23 @@ impl Player {
                             .blend_from_masked(&self.curve_scratch, prev_w, mask, true);
                     }
                     if curr_w > 0. {
-                        b.sample(
+                        self.tracks_sampled += b.sample_with_cursor(
                             layer.current.clip,
                             layer.current.time,
+                            max_lod,
+                            &mut self.sample_cursors[layer.current.clip],
                             &mut self.scratch,
                             &mut self.scratch_global,
                         )?;
-                        self.tracks_sampled += b.tracks[layer.current.clip].targets.len();
-                        blend(
+                        blend_lod(
                             &mut self.local,
                             &self.scratch,
                             &skel.rest,
                             curr_w,
                             mask,
                             true,
+                            &skel.bone_lod,
+                            max_lod,
                         );
                         self.curve_scratch.sample_clip(
                             &b.program.source.clips[layer.current.clip],
@@ -1163,20 +1336,23 @@ impl Player {
                     }
                 }
             } else {
-                b.sample(
+                self.tracks_sampled += b.sample_with_cursor(
                     layer.current.clip,
                     layer.current.time,
+                    max_lod,
+                    &mut self.sample_cursors[layer.current.clip],
                     &mut self.scratch,
                     &mut self.scratch_global,
                 )?;
-                self.tracks_sampled += b.tracks[layer.current.clip].targets.len();
-                blend(
+                blend_lod(
                     &mut self.local,
                     &self.scratch,
                     &skel.rest,
                     w,
                     mask,
                     layer.additive,
+                    &skel.bone_lod,
+                    max_lod,
                 );
                 self.curve_scratch.sample_clip(
                     &b.program.source.clips[layer.current.clip],
@@ -1224,7 +1400,8 @@ impl Player {
 
     fn solve_ik(&mut self) -> Result<()> {
         let skeleton = &self.bindings.skeleton;
-        skeleton.fk(&self.local, &mut self.global)?;
+        self.fk_cache
+            .ensure_fk(skeleton, &self.local, &mut self.global, self.max_bone_lod)?;
         skeleton.solve_ik(&mut self.local, &mut self.global, &self.ik)
     }
 
@@ -1249,9 +1426,10 @@ impl Player {
             }
         }
         let skeleton = &self.bindings.skeleton;
-        let result = skeleton
-            .fk(&self.local, &mut self.global)
-            .and_then(|()| skeleton.solve_ik(&mut self.local, &mut self.global, &targets));
+        let result = self
+            .fk_cache
+            .ensure_fk(skeleton, &self.local, &mut self.global, self.max_bone_lod)
+            .and_then(|_| skeleton.solve_ik(&mut self.local, &mut self.global, &targets));
         self.ik_scratch = targets;
         result
     }

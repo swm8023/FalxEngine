@@ -260,6 +260,7 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
             animation::step_animations,
             scene_extensions,
             crate::animation::bind_characters,
+            crate::animation::update_animation_lod_camera,
             crate::animation::step_characters,
             crate::animation::apply_curve_bindings,
             crate::animation::attach_sockets,

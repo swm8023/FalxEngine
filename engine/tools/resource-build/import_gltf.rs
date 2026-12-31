@@ -501,6 +501,7 @@ fn read_nodes(json: &Value, scale: f32) -> Result<Vec<ImportedGltfNode>> {
 
 #[cfg(test)]
 thread_local! {static CURVES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+#[cfg(test)]
 pub(crate) fn import_clip(
     source_path: &str,
     bytes: &[u8],
@@ -508,6 +509,17 @@ pub(crate) fn import_clip(
     index: usize,
     resolve_external: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<AnimationClipAsset> {
+    import_clip_with_rest_rig(source_path, bytes, scale, index, resolve_external)
+        .map(|(clip, _)| clip)
+}
+
+pub(crate) fn import_clip_with_rest_rig(
+    source_path: &str,
+    bytes: &[u8],
+    scale: f32,
+    index: usize,
+    resolve_external: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<(AnimationClipAsset, falx_runtime::rig::Rig)> {
     let (json, glb_bin) = if bytes.len() >= 12 && &bytes[0..4] == b"glTF" {
         parse_glb(bytes)?
     } else {
@@ -523,8 +535,41 @@ pub(crate) fn import_clip(
     let accessors = json["accessors"].as_array().cloned().unwrap_or_default();
 
     let nodes = read_nodes(&json, scale)?;
-    gltf_animation::clip(&json, &nodes, &buffers, &views, &accessors, index, scale)
-        .map_err(|e| Error(format!("{source_path}: animation {index}: {e}")))
+    let clip = gltf_animation::clip(&json, &nodes, &buffers, &views, &accessors, index, scale)
+        .map_err(|e| Error(format!("{source_path}: animation {index}: {e}")))?;
+    let rig_nodes = nodes
+        .iter()
+        .map(|n| {
+            let t = n.transform;
+            Node {
+                name: n.name.clone(),
+                parent: n.parent,
+                mesh: n.mesh_index,
+                skin: None,
+                translation: t.translation,
+                rotation: Quat::from_euler(
+                    glam::EulerRot::XYZEx,
+                    t.rotation[0],
+                    t.rotation[1],
+                    t.rotation[2],
+                )
+                .to_array(),
+                scale: t.scale,
+            }
+        })
+        .collect();
+    let roots = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| n.parent.is_none().then_some(i))
+        .collect();
+    let rest_rig = falx_runtime::rig::Rig {
+        nodes: rig_nodes,
+        skins: Vec::new(),
+        roots,
+        diagnostic: None,
+    };
+    Ok((clip, rest_rig))
 }
 
 fn skin_info(json: &Value, nodes: &[ImportedGltfNode]) -> Result<Vec<SkinInfo>> {

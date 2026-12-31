@@ -708,6 +708,18 @@ impl Machine {
         &self.values
     }
 
+    pub(crate) fn current_state_index(&self) -> usize {
+        self.current.state
+    }
+
+    pub(crate) fn fade_from_state_index(&self) -> Option<usize> {
+        self.fade.as_ref().map(|f| f.outgoing.state)
+    }
+
+    pub(crate) fn is_fading(&self) -> bool {
+        self.fade.is_some()
+    }
+
     pub fn sync_values_from(&mut self, other: &Machine) {
         self.values.clone_from(&other.values);
     }

@@ -83,6 +83,7 @@ fn clip() -> AnimationClipAsset {
                 ],
             ),
         ],
+        compressed: None,
     }
 }
 

@@ -10,6 +10,7 @@ mod profiler_bridge;
 mod project_assets;
 mod project_server;
 mod release;
+mod retarget;
 mod shader_audit;
 mod shader_cook;
 mod web_build;
@@ -46,6 +47,7 @@ enum Action {
     Export,
     MigrateAnimation,
     MigrateMaterials,
+    Retarget,
     ShaderAudit,
     Analyze,
 }
@@ -63,6 +65,11 @@ struct Options {
     platform: Option<Target>,
     project: Option<PathBuf>,
     output: Option<PathBuf>,
+    profile: Option<PathBuf>,
+    input: Option<PathBuf>,
+    source_mesh: Option<PathBuf>,
+    target_mesh: Option<PathBuf>,
+    clip_index: usize,
     profiler: bool,
     profiler_port: Option<u16>,
     cloud_server: Option<std::net::SocketAddrV4>,
@@ -121,6 +128,10 @@ impl Options {
                 args.next();
                 Action::MigrateMaterials
             }
+            Some("retarget") => {
+                args.next();
+                Action::Retarget
+            }
             Some("shader-audit") => {
                 args.next();
                 Action::ShaderAudit
@@ -143,6 +154,11 @@ impl Options {
             platform: None,
             project: None,
             output: None,
+            profile: None,
+            input: None,
+            source_mesh: None,
+            target_mesh: None,
+            clip_index: 0,
             profiler: false,
             profiler_port: None,
             cloud_server: None,
@@ -156,7 +172,9 @@ impl Options {
                 {
                     result.dry_run = true
                 }
-                Some("--json") if matches!(action, Action::ShaderAudit | Action::Analyze) => {
+                Some("--json")
+                    if matches!(action, Action::ShaderAudit | Action::Analyze | Action::Retarget) =>
+                {
                     result.json = true
                 }
                 Some("--help" | "-h" | "help") => result.help = true,
@@ -229,14 +247,39 @@ impl Options {
                             | Action::Export
                             | Action::MigrateAnimation
                             | Action::MigrateMaterials
+                            | Action::Retarget
                             | Action::ShaderAudit
                             | Action::Analyze
                     ) =>
                 {
                     result.project = Some(args.next().ok_or("--project requires a path")?.into())
                 }
-                Some("--output") if matches!(action, Action::Export | Action::Pack) => {
+                Some("--output")
+                    if matches!(action, Action::Export | Action::Pack | Action::Retarget) =>
+                {
                     result.output = Some(args.next().ok_or("--output requires a path")?.into())
+                }
+                Some("--profile") if action == Action::Retarget => {
+                    result.profile = Some(args.next().ok_or("--profile requires a path")?.into())
+                }
+                Some("--input") if action == Action::Retarget => {
+                    result.input = Some(args.next().ok_or("--input requires a path")?.into())
+                }
+                Some("--source-mesh") if action == Action::Retarget => {
+                    result.source_mesh =
+                        Some(args.next().ok_or("--source-mesh requires a path")?.into())
+                }
+                Some("--target-mesh") if action == Action::Retarget => {
+                    result.target_mesh =
+                        Some(args.next().ok_or("--target-mesh requires a path")?.into())
+                }
+                Some("--clip-index") if action == Action::Retarget => {
+                    let value = args.next().ok_or("--clip-index requires a number")?;
+                    result.clip_index = value
+                        .to_str()
+                        .ok_or("invalid --clip-index")?
+                        .parse()
+                        .map_err(|_| "--clip-index must be a non-negative integer")?;
                 }
                 Some("--cloud-server") if action == Action::Export => {
                     let value = args
@@ -322,6 +365,15 @@ impl Options {
         if !result.help && action == Action::MigrateMaterials && project_path().is_none() {
             return Err("migrate-materials requires --project <dir> [--dry-run]".into());
         }
+        if !result.help
+            && action == Action::Retarget
+            && (result.profile.is_none() || result.input.is_none() || result.output.is_none())
+        {
+            return Err(
+                "retarget requires --profile <p.retarget.json> --input <clip> --output <out.anim.toml> [--source-mesh <m>] [--target-mesh <m>] [--project <dir>] [--clip-index N] [--json]"
+                    .into(),
+            );
+        }
         if !result.help && action == Action::ShaderAudit && project_path().is_none() {
             return Err(
                 "shader-audit requires --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]"
@@ -376,7 +428,7 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run --release --locked -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Build and serve the static editor\n  cargo run --release --locked -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Same as the default command\n  cargo run --release --locked -- build-editor-win [--debug] [--directory DIR]                                     Build Windows x64 Editor (Release by default)\n  cargo run --release --locked -- build                                                           Build production editor files in dist/editor\n  cargo run --release --locked -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Serve an existing build\n  cargo run --release --locked -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run --release --locked -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run --release --locked -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n  cargo run --release --locked -- migrate-animation <project-or-file> [--dry-run]\n  cargo run --release --locked -- migrate-materials --project DIR [--dry-run]\n  cargo run --release --locked -- shader-audit --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run --release --locked -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Build and serve the static editor\n  cargo run --release --locked -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Same as the default command\n  cargo run --release --locked -- build-editor-win [--debug] [--directory DIR]                                     Build Windows x64 Editor (Release by default)\n  cargo run --release --locked -- build                                                           Build production editor files in dist/editor\n  cargo run --release --locked -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Serve an existing build\n  cargo run --release --locked -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run --release --locked -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run --release --locked -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run --release --locked -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n  cargo run --release --locked -- migrate-animation <project-or-file> [--dry-run]\n  cargo run --release --locked -- migrate-materials --project DIR [--dry-run]\n  cargo run --release --locked -- retarget --profile FILE --input FILE --output FILE [--source-mesh FILE] [--target-mesh FILE] [--project DIR] [--clip-index N] [--json]\n  cargo run --release --locked -- shader-audit --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
@@ -416,6 +468,19 @@ fn run() -> Result<()> {
                     println!("  legacy shader: {s}");
                 }
             }
+        }
+        Action::Retarget => {
+            let retarget_options = retarget::RetargetOptions {
+                profile: options.profile.expect("validated --profile"),
+                input: options.input.expect("validated --input"),
+                output: options.output.expect("validated --output"),
+                source_mesh: options.source_mesh,
+                target_mesh: options.target_mesh,
+                project: options.project.or(options.directory),
+                clip_index: options.clip_index,
+                json: options.json,
+            };
+            retarget::run_retarget(&retarget_options)?;
         }
         Action::ShaderAudit => {
             let source = options.project_source();

@@ -1,3 +1,4 @@
+pub mod anim_compress;
 mod animation_graph;
 pub mod compact_toml;
 pub mod compress;

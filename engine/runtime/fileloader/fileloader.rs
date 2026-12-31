@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod clip_codec;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cloud;
 #[cfg(not(target_arch = "wasm32"))]
@@ -9,6 +10,7 @@ pub mod material_v2;
 pub mod mount;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_stream;
+pub mod rig_codec;
 pub mod shader;
 pub mod shader_v2;
 pub mod streamer;

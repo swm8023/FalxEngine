@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 pub(crate) const MAX_LEGS: usize = 8;
 
 pub(super) struct GaitRig {
-    pelvis: usize,
+    pub pelvis: usize,
     /// Ordered descending spine chain under pelvis with normalized weights summing to 1.
     spines: Vec<(usize, f32)>,
     legs: Vec<Limb>,

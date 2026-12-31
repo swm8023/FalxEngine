@@ -171,9 +171,12 @@ fn sample(playback: Playback, mut late: Option<&mut EntityHashSet>) {
             }
         }
         let t = anim.time;
-        for track in &clip.tracks {
-            let target = find_target_entity(&hierarchy, &mut stack, root, &track.target_node)
-                .unwrap_or(root);
+        for track_idx in 0..clip.track_count() {
+            let Some((target_node, _, property, _)) = clip.track_meta(track_idx) else {
+                continue;
+            };
+            let target =
+                find_target_entity(&hierarchy, &mut stack, root, target_node).unwrap_or(root);
             if target != root && !activity.active(target) {
                 continue;
             }
@@ -181,22 +184,23 @@ fn sample(playback: Playback, mut late: Option<&mut EntityHashSet>) {
                 continue;
             };
             let mut next = *local;
-            match track.property {
+            let sample = clip.sample_track(track_idx, t);
+            match property {
                 TrackProperty::Translation => {
-                    let v = glam::Vec4::from_array(track.sample(t)).truncate();
+                    let v = glam::Vec4::from_array(sample).truncate();
                     next.translation = v.to_array();
                 }
                 TrackProperty::RotationEuler => {
-                    let v = glam::Vec4::from_array(track.sample(t)).truncate();
+                    let v = glam::Vec4::from_array(sample).truncate();
                     next.rotation = v.to_array();
                 }
                 TrackProperty::RotationQuat => {
-                    let q = Quat::from_array(track.sample(t));
+                    let q = Quat::from_array(sample);
                     let (rz, ry, rx) = q.to_euler(EulerRot::ZYX);
                     next.rotation = [rx, ry, rz];
                 }
                 TrackProperty::Scale => {
-                    let v = glam::Vec4::from_array(track.sample(t)).truncate();
+                    let v = glam::Vec4::from_array(sample).truncate();
                     next.scale = v.to_array();
                 }
             }

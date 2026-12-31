@@ -94,6 +94,7 @@ pub(crate) fn init(ecs: &mut EcsWorld) {
     ecs.init_resource::<BehaviorRequests>();
     ecs.init_resource::<UiRequests>();
     ecs.init_resource::<Demands>();
+    ecs.init_resource::<crate::animation::StreamingClipLru>();
 }
 
 fn hard_demand(hard: Query<(Entity, &RequiredAssets)>, mut out: ResMut<HardRequests>) {
@@ -122,9 +123,13 @@ fn environment_demand(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_program_assets(
     entity: Entity,
     root: &crate::animation::Program,
+    bound: Option<&crate::animation::RuntimeAnimator>,
+    tick: u64,
+    lru: Option<&mut crate::animation::StreamingClipLru>,
     store: &AssetStore,
     visited: &mut HashSet<AssetUid>,
     out: &mut Vec<Key>,
@@ -132,10 +137,55 @@ fn collect_program_assets(
     if !root.source.uid.is_nil() {
         visited.insert(root.source.uid);
     }
-    let mut stack = Vec::new();
-    for (uid, kind) in root.assets() {
-        out.push((entity, Usage::Animation, uid, kind));
+    let has_streaming = root.source.clips.iter().any(|c| c.streaming);
+    if has_streaming {
+        if !root.source.skeleton.is_nil() {
+            out.push((entity, Usage::Animation, root.source.skeleton, Kind::Mesh));
+        }
+        let reachable_uids: Vec<AssetUid> = if let Some(actor) = bound
+            && std::ptr::eq(actor.player.program(), root)
+        {
+            actor.player.reachable_clip_uids()
+        } else {
+            let init_states = [root.machine_initial(0)];
+            let extra_init: Vec<(usize, usize)> = (0..root.extra_machines.len())
+                .map(|i| (i, root.machine_initial(i + 1)))
+                .collect();
+            crate::animation::reachable_clip_indices(
+                root,
+                &init_states,
+                &extra_init,
+                &[],
+                |i| root.source.clips[i].streaming,
+            )
+            .into_iter()
+            .map(|i| root.source.clips[i].asset)
+            .filter(|uid| !uid.is_nil())
+            .collect()
+        };
+        if let Some(lru) = lru {
+            for &uid in &reachable_uids {
+                lru.touch(uid, tick);
+            }
+            let mut retained = Vec::new();
+            lru.prune_and_collect(tick, &mut retained);
+            for uid in retained {
+                out.push((entity, Usage::Animation, uid, Kind::AnimationClip));
+            }
+        } else {
+            for uid in reachable_uids {
+                out.push((entity, Usage::Animation, uid, Kind::AnimationClip));
+            }
+        }
+        for sub_uid in root.sub_graph_uids() {
+            out.push((entity, Usage::Animation, sub_uid, Kind::AnimationGraph));
+        }
+    } else {
+        for (uid, kind) in root.assets() {
+            out.push((entity, Usage::Animation, uid, kind));
+        }
     }
+    let mut stack = Vec::new();
     for sub_uid in root.sub_graph_uids() {
         if visited.insert(sub_uid) {
             stack.push(sub_uid);
@@ -156,6 +206,7 @@ fn collect_program_assets(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn animation_demand(
     animators: Query<(Entity, &TransformAnimator, Option<&BoundClip>)>,
     characters: Query<(
@@ -164,10 +215,13 @@ fn animation_demand(
         Option<&crate::animation::RuntimeAnimator>,
     )>,
     store: Res<AssetStore>,
+    clock: Option<Res<crate::animation::AnimationClock>>,
+    mut lru: Option<ResMut<crate::animation::StreamingClipLru>>,
     activity: Activity,
     mut out: ResMut<AnimationRequests>,
 ) {
     out.0.clear();
+    let tick = clock.map_or(0, |c| c.tick);
     let mut visited = HashSet::new();
     for (e, actor, current) in &characters {
         if !activity.active(e) || actor.graph.is_nil() {
@@ -179,7 +233,16 @@ fn animation_demand(
         let requested = store.get_animation_graph_by_uid(actor.graph);
         if let Some((_, program)) = &requested {
             visited.insert(actor.graph);
-            collect_program_assets(e, program, &store, &mut visited, &mut out.0);
+            collect_program_assets(
+                e,
+                program,
+                current,
+                tick,
+                lru.as_deref_mut(),
+                &store,
+                &mut visited,
+                &mut out.0,
+            );
         }
         if let Some(bound) = current {
             let program = bound.player.program();
@@ -195,7 +258,16 @@ fn animation_demand(
                 program.source.uid,
                 Kind::AnimationGraph,
             ));
-            collect_program_assets(e, program, &store, &mut visited, &mut out.0);
+            collect_program_assets(
+                e,
+                program,
+                Some(bound),
+                tick,
+                lru.as_deref_mut(),
+                &store,
+                &mut visited,
+                &mut out.0,
+            );
         }
     }
     for (e, animator, current) in &animators {
@@ -958,6 +1030,7 @@ mod tests {
                 duration: 1.0,
                 looping: true,
                 tracks: vec![],
+                compressed: None,
             }),
         );
     }

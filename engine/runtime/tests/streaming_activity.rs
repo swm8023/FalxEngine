@@ -432,6 +432,7 @@ fn install_clip(store: &AssetStore) {
                 times: vec![0., 1.],
                 values: vec![[1.; 4], [3.; 4]],
             }],
+            compressed: None,
         }),
     );
 }

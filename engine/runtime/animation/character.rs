@@ -1,6 +1,7 @@
 //! Scene ownership, fixed-step simulation and mesh attachment systems.
 use super::{
-    CharacterPhysics, CurveOutputs, Event, FootPlacement, Motion, Player, Program, Value,
+    AnimationCameraView, AnimationLodDecision, AnimationLodPolicy, CharacterPhysics, CrowdPoseKey,
+    CrowdPosePool, CurveOutputs, Event, FootPlacement, Motion, Player, Program, Value,
     player::{Bindings, EventOrigin},
 };
 use crate::{
@@ -17,9 +18,12 @@ use crate::{
     render::skinning::SkinPose,
     rig::Local as JointLocal,
     scene::{
-        AssetStore, Name, Parent, Pose, Visibility,
+        AssetStore, Camera, FrameView, Name, Parent, Pose, Visibility,
         components::columns::StringField,
-        streaming::{Activity, lod_cut::MeshBinding},
+        streaming::{
+            Activity,
+            lod_cut::{MeshBinding, WorldBounds},
+        },
     },
 };
 use glam::{EulerRot, Mat4, Quat, Vec3};
@@ -195,10 +199,58 @@ impl AnimationBudget {
     }
 }
 
+/// Controls cross-actor parallel evaluation in `step_characters` and `commit_palettes`.
+/// Can be disabled in tests to compare single-threaded vs parallel determinism.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimationParallelConfig {
+    pub enabled: bool,
+    pub min_actors: usize,
+}
+
+impl Default for AnimationParallelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_actors: 16,
+        }
+    }
+}
+
 pub(crate) fn init(ecs: &mut EcsWorld) {
     ecs.init_resource::<AnimationClock>();
     ecs.init_resource::<AnimationBudget>();
     ecs.init_resource::<CharacterPhysics>();
+    ecs.init_resource::<AnimationLodPolicy>();
+    ecs.init_resource::<CrowdPosePool>();
+    ecs.init_resource::<AnimationParallelConfig>();
+}
+
+/// Publish the active main camera into [`AnimationLodPolicy`] so screen-size
+/// adaptive URO and bone LOD reflect the current view.
+pub(crate) fn update_animation_lod_camera(
+    view: Option<Res<FrameView>>,
+    cameras: Query<&Camera>,
+    mut policy: Option<ResMut<AnimationLodPolicy>>,
+) {
+    let Some(policy) = policy.as_deref_mut() else {
+        return;
+    };
+    let Some(camera_entity) = view.as_ref().and_then(|v| v.camera) else {
+        policy.camera.valid = false;
+        return;
+    };
+    let Ok(cam) = cameras.get(camera_entity) else {
+        policy.camera.valid = false;
+        return;
+    };
+    if !cam.pose.valid() {
+        policy.camera.valid = false;
+        return;
+    }
+    let eye = Vec3::from_array(cam.pose.eye);
+    let forward = Vec3::from_array(cam.pose.look_at) - eye;
+    let vp = cam.pose.projection(16.0 / 9.0).view_projection();
+    policy.camera = AnimationCameraView::from_projection(eye, forward, vp, cam.pose.fov_y);
 }
 
 #[derive(Clone, Debug)]
@@ -457,6 +509,20 @@ pub struct RuntimeAnimator {
     render: RenderPoseHistory,
     event_origin: Option<EventOrigin>,
     event_probe: Option<Box<Player>>,
+    max_bone_lod: u8,
+    crowd_share_allowed: bool,
+    step_decision: AnimationLodDecision,
+    step_captured_origin: bool,
+    step_before_root: Option<Pose>,
+    step_after_root: Option<Pose>,
+    step_needs_socket: bool,
+    step_critical: bool,
+    step_should_solve: bool,
+    step_solved_delta: usize,
+    step_event_solves_delta: usize,
+    step_bones_delta: usize,
+    step_tracks_delta: usize,
+    pending_curve_outputs: Option<CurveOutputs>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -660,24 +726,52 @@ fn collect_graph_deps(
     visited: &mut BTreeSet<AssetUid>,
     out: &mut Vec<(AssetUid, ResourceKind, u64)>,
 ) -> Option<()> {
-    for (uid, kind) in program.assets() {
-        let ver = store.resident_version(kind, uid)?;
-        if !out.iter().any(|&(u, k, _)| u == uid && k == kind) {
-            out.push((uid, kind, ver));
+    if !program.source.skeleton.is_nil() {
+        let uid = program.source.skeleton;
+        let ver = store.resident_version(ResourceKind::Mesh, uid)?;
+        if !out
+            .iter()
+            .any(|&(u, k, _)| u == uid && k == ResourceKind::Mesh)
+        {
+            out.push((uid, ResourceKind::Mesh, ver));
         }
-        if kind == ResourceKind::AnimationGraph && visited.insert(uid) {
-            let (_, child) = store.get_animation_graph_by_uid(uid)?;
+    }
+    for clip in &program.source.clips {
+        if clip.asset.is_nil() {
+            continue;
+        }
+        match store.resident_version(ResourceKind::AnimationClip, clip.asset) {
+            Some(ver) => {
+                if !out
+                    .iter()
+                    .any(|&(u, k, _)| u == clip.asset && k == ResourceKind::AnimationClip)
+                {
+                    out.push((clip.asset, ResourceKind::AnimationClip, ver));
+                }
+            }
+            None if clip.streaming => {}
+            None => return None,
+        }
+    }
+    for sub_uid in program.sub_graph_uids() {
+        let ver = store.resident_version(ResourceKind::AnimationGraph, sub_uid)?;
+        if !out
+            .iter()
+            .any(|&(u, k, _)| u == sub_uid && k == ResourceKind::AnimationGraph)
+        {
+            out.push((sub_uid, ResourceKind::AnimationGraph, ver));
+        }
+        if visited.insert(sub_uid) {
+            let (_, child) = store.get_animation_graph_by_uid(sub_uid)?;
             collect_graph_deps(&child, store, visited, out)?;
         }
     }
     Some(())
 }
 
-fn apply_solved_curve_outputs(
-    entity: Entity,
+fn evaluate_curve_outputs_in_place(
     actor: &mut RuntimeAnimator,
     existing: Option<&mut CurveOutputs>,
-    commands: &mut Commands,
 ) {
     let bindings = &actor.player.program().source.curve_bindings;
     if bindings.is_empty() {
@@ -702,6 +796,18 @@ fn apply_solved_curve_outputs(
         actor.player.set_ik_weight(&name, weight);
     }
     if let Some(comp) = owned {
+        actor.pending_curve_outputs = Some(comp);
+    }
+}
+
+fn apply_solved_curve_outputs(
+    entity: Entity,
+    actor: &mut RuntimeAnimator,
+    existing: Option<&mut CurveOutputs>,
+    commands: &mut Commands,
+) {
+    evaluate_curve_outputs_in_place(actor, existing);
+    if let Some(comp) = actor.pending_curve_outputs.take() {
         commands.entity(entity).insert(comp);
     }
 }
@@ -784,6 +890,26 @@ pub(crate) fn bind_characters(
                 render,
                 event_origin: None,
                 event_probe: None,
+                max_bone_lod: u8::MAX,
+                crowd_share_allowed: false,
+                step_decision: AnimationLodDecision {
+                    stride: 1,
+                    max_bone_lod: u8::MAX,
+                    allow_crowd_share: false,
+                    screen_height: 1.0,
+                    in_frustum: true,
+                },
+                step_captured_origin: false,
+                step_before_root: None,
+                step_after_root: None,
+                step_needs_socket: false,
+                step_critical: false,
+                step_should_solve: false,
+                step_solved_delta: 0,
+                step_event_solves_delta: 0,
+                step_bones_delta: 0,
+                step_tracks_delta: 0,
+                pending_curve_outputs: None,
             })
         };
         match make() {
@@ -814,6 +940,248 @@ pub(crate) fn bind_characters(
     }
 }
 
+fn actor_advance_phase(
+    entity: Entity,
+    cfg: &CharacterAnimator,
+    actor: &mut RuntimeAnimator,
+    mut root: Option<&mut Pose>,
+    physics: &CharacterPhysics,
+) {
+    actor.error = None;
+    actor.step_solved_delta = 0;
+    actor.step_event_solves_delta = 0;
+    actor.step_bones_delta = 0;
+    actor.step_tracks_delta = 0;
+    actor.step_needs_socket = false;
+    actor.step_should_solve = false;
+    actor.step_critical = false;
+    let captured_origin = if actor.player.may_emit_socket_event() {
+        if let Some(origin) = &mut actor.event_origin {
+            origin.capture(&actor.player);
+        } else {
+            actor.event_origin = actor.player.event_origin();
+        }
+        actor.event_origin.is_some()
+    } else {
+        false
+    };
+    actor.step_captured_origin = captured_origin;
+    let before = root.as_deref().copied();
+    actor.step_before_root = before;
+    let intent = match actor.player.advance(AnimationClock::STEP) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(origin) = &mut actor.event_origin {
+                origin.clear_history();
+            }
+            actor.error = Some(e.0);
+            actor.step_after_root = before;
+            return;
+        }
+    };
+    actor.intent = intent;
+    actor.actual = Motion::default();
+    if cfg.root_motion
+        && let Some(root) = root.as_mut()
+        && intent != Motion::default()
+    {
+        let start = **root;
+        let mut next = start;
+        physics
+            .0
+            .move_root(entity, &mut next, intent, AnimationClock::STEP);
+        if !next.valid() {
+            actor.error = Some("controller returned an invalid pose".into());
+            next = start;
+        }
+        if start != next {
+            **root = next;
+        }
+        let [x, y, z] = start.rotation;
+        let orientation = Quat::from_euler(EulerRot::XYZEx, x, y, z);
+        let displacement = Vec3::from(next.translation) - Vec3::from(start.translation);
+        let [x, y, z] = next.rotation;
+        let rotated = orientation.inverse() * Quat::from_euler(EulerRot::XYZEx, x, y, z);
+        actor.actual = Motion {
+            translation: (orientation.inverse() * displacement).to_array(),
+            yaw: rotated.to_euler(EulerRot::YXZ).0,
+        };
+    }
+    actor.step_after_root = root.as_deref().copied();
+    let needs_socket = captured_origin
+        && actor.player.events.iter().any(|ev| {
+            actor.player.program().source.clips[ev.clip].events[ev.notify]
+                .socket
+                .is_some()
+        });
+    actor.step_needs_socket = needs_socket;
+    if !needs_socket
+        && let Some(origin) = &mut actor.event_origin
+    {
+        origin.clear_history();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn actor_compute_lod_and_due(
+    cfg: &CharacterAnimator,
+    actor: &mut RuntimeAnimator,
+    visible: Option<&Visibility>,
+    bounds: Option<&WorldBounds>,
+    lod_policy: Option<&AnimationLodPolicy>,
+    hidden_stride: u32,
+    tick: u64,
+    final_tick: u64,
+) -> (bool, bool) {
+    let hidden = visible.is_some_and(|v| !v.0);
+    let needs_socket = actor.step_needs_socket;
+    let critical = needs_socket || cfg.critical;
+    let (center, radius) = match (bounds, actor.step_after_root) {
+        (Some(b), _) => (b.center, b.radius.max(0.5)),
+        (None, Some(p)) => (Vec3::from_array(p.translation), 1.0),
+        (None, None) => (Vec3::ZERO, 1.0),
+    };
+    let decision = match lod_policy {
+        Some(policy) => policy.evaluate(center, radius, hidden, critical, needs_socket),
+        None => AnimationLodDecision {
+            stride: 1,
+            max_bone_lod: u8::MAX,
+            allow_crowd_share: false,
+            screen_height: 1.0,
+            in_frustum: true,
+        },
+    };
+    actor.step_decision = decision;
+    actor.step_critical = critical;
+    actor.max_bone_lod = if critical {
+        u8::MAX
+    } else {
+        decision.max_bone_lod
+    };
+    actor.crowd_share_allowed =
+        decision.allow_crowd_share && !critical && actor.player.can_crowd_share();
+    let stride = cfg
+        .stride
+        .max(decision.stride)
+        .max(if hidden { hidden_stride } else { 1 })
+        .max(1) as u64;
+    let pending_inertial = !hidden && actor.player.has_pending_inertial_transition();
+    let due = tick == final_tick
+        && (tick.saturating_sub(actor.last_solved_tick) >= stride || pending_inertial);
+    (critical, due)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn actor_solve_and_events_phase(
+    instance: WorldInstanceId,
+    tick: u64,
+    entity: Entity,
+    cfg: &CharacterAnimator,
+    actor: &mut RuntimeAnimator,
+    physics: &CharacterPhysics,
+    feet: Option<&FootPlacement>,
+    curve_outputs: Option<&mut CurveOutputs>,
+) {
+    if actor.error.is_some() {
+        return;
+    }
+    let before = actor.step_before_root;
+    let after = actor.step_after_root;
+    let model = after.map_or(Mat4::IDENTITY, |r| Mat4::from(r.affine()));
+    let needs_socket = actor.step_needs_socket;
+    if actor.step_should_solve {
+        actor.player.set_max_bone_lod(actor.max_bone_lod);
+        if let Err(e) = actor.solve(entity, model, physics, feet) {
+            if let Some(origin) = &mut actor.event_origin {
+                origin.clear_history();
+            }
+            actor.error = Some(e.0);
+            return;
+        }
+        evaluate_curve_outputs_in_place(actor, curve_outputs);
+        actor.last_solved_tick = tick;
+        actor.step_solved_delta = 1;
+        actor.step_bones_delta = actor.player.globals().len();
+        actor.step_tracks_delta = actor.player.sampled_tracks();
+    }
+    actor.render.record_fixed_step(&actor.player, before, after);
+    let mut sampled: Option<(f32, Mat4)> = None;
+    for ev in &actor.player.events {
+        let notify = &actor.player.program().source.clips[ev.clip].events[ev.notify];
+        let socket = if let Some(name) = notify.socket.as_deref()
+            && needs_socket
+            && let Some(origin) = actor.event_origin.as_ref()
+        {
+            let time = ev.offset.clamp(0., AnimationClock::STEP);
+            if sampled.is_none_or(|(at, _)| at != time) {
+                let result = actor
+                    .player
+                    .reset_probe(&mut actor.event_probe, origin, time)
+                    .and_then(|delta| {
+                        let at = match (before, after) {
+                            (Some(start), Some(end))
+                                if cfg.root_motion && actor.error.is_none() =>
+                            {
+                                physics.0.root_at(
+                                    entity,
+                                    start,
+                                    end,
+                                    delta,
+                                    time / AnimationClock::STEP,
+                                )
+                            }
+                            _ => model,
+                        };
+                        let probe = actor.event_probe.as_deref_mut().unwrap();
+                        probe.set_max_bone_lod(u8::MAX);
+                        probe.solve_on(at, &|p| physics.0.ground(entity, p))?;
+                        if let Some(feet) = feet
+                            && !probe.has_ground_node()
+                        {
+                            probe.place_feet(entity, at, physics.0.as_ref(), feet)?;
+                        }
+                        Ok((time, at))
+                    });
+                match result {
+                    Ok(sample) => {
+                        actor.step_event_solves_delta += 1;
+                        sampled = Some(sample);
+                    }
+                    Err(e) => {
+                        actor.error = Some(e.0);
+                        sampled = None;
+                    }
+                }
+            }
+            sampled.and_then(|(_, at)| {
+                actor
+                    .event_probe
+                    .as_deref()
+                    .and_then(|probe| probe.socket(name))
+                    .map(|m| at * m)
+            })
+        } else {
+            None
+        };
+        actor.events.push(AnimationEvent {
+            world: instance,
+            actor: entity,
+            tick,
+            graph_version: actor.version,
+            event: ev.clone(),
+            socket,
+        });
+    }
+    if needs_socket {
+        if let Some(origin) = &mut actor.event_origin {
+            origin.clear_history();
+        }
+        if let Some(probe) = &mut actor.event_probe {
+            probe.clear_shared_history();
+        }
+    }
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn step_characters(
     frame: Res<CharacterFrame>,
@@ -821,6 +1189,8 @@ pub(crate) fn step_characters(
     mut clock: ResMut<AnimationClock>,
     physics: Res<CharacterPhysics>,
     mut budget: ResMut<AnimationBudget>,
+    lod_policy: Option<Res<AnimationLodPolicy>>,
+    parallel_cfg: Option<Res<AnimationParallelConfig>>,
     mut inspection: Option<ResMut<PlayInspection>>,
     mut commands: Commands,
     mut actors: Query<(
@@ -831,6 +1201,7 @@ pub(crate) fn step_characters(
         Option<&Visibility>,
         Option<&FootPlacement>,
         Option<&mut CurveOutputs>,
+        Option<&WorldBounds>,
     )>,
 ) {
     clock.playing = frame.playing;
@@ -863,7 +1234,7 @@ pub(crate) fn step_characters(
     let mut remaining = budget.max_visual_solves;
     // A game-owned clock may produce a pose even on a frame with zero fixed
     // steps. Its notifies refer to the submitted pose, including dynamic IK.
-    for (entity, _, mut actor, root, _, _, mut curve_outputs) in &mut actors {
+    for (entity, _, mut actor, root, _, _, mut curve_outputs, _) in &mut actors {
         let actor = &mut *actor;
         actor.events.clear();
         if !actor.is_driven() {
@@ -903,186 +1274,170 @@ pub(crate) fn step_characters(
             r.capture(actor, clock.tick);
         }
     }
+
+    let parallel_settings = parallel_cfg.as_deref().copied().unwrap_or_default();
+    let use_parallel = parallel_settings.enabled && count >= parallel_settings.min_actors;
+    let hidden_stride = budget.hidden_stride;
+    let max_visual_solves = budget.max_visual_solves;
+    let budget_cursor = budget.cursor;
+    let instance_id = frame.instance;
+    let final_tick = clock.tick;
+    let lod_ref = lod_policy.as_deref();
+    let physics_ref = &*physics;
+
     for tick in (clock.tick - steps + 1)..=clock.tick {
-        for (index, (entity, cfg, mut actor, mut root, visible, feet, mut curve_outputs)) in actors
-            .iter_mut()
-            .filter(|(_, _, actor, ..)| !actor.is_driven())
-            .enumerate()
-        {
-            let actor = &mut *actor;
-            actor.error = None;
-            let captured_origin = if actor.player.may_emit_socket_event() {
-                if let Some(origin) = &mut actor.event_origin {
-                    origin.capture(&actor.player);
-                } else {
-                    actor.event_origin = actor.player.event_origin();
-                }
-                actor.event_origin.is_some()
-            } else {
-                false
-            };
-            let before = root.as_deref().copied();
-            let intent = match actor.player.advance(AnimationClock::STEP) {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(origin) = &mut actor.event_origin {
-                        origin.clear_history();
-                    }
-                    actor.error = Some(e.0);
-                    continue;
-                }
-            };
-            actor.intent = intent;
-            actor.actual = Motion::default();
-            if cfg.root_motion
-                && let Some(root) = root.as_mut()
-                && intent != Motion::default()
-            {
-                let start = **root;
-                let mut next = start;
-                physics
-                    .0
-                    .move_root(entity, &mut next, intent, AnimationClock::STEP);
-                if !next.valid() {
-                    actor.error = Some("controller returned an invalid pose".into());
-                    next = start;
-                }
-                if start != next {
-                    **root = next;
-                }
-                let [x, y, z] = start.rotation;
-                let orientation = Quat::from_euler(EulerRot::XYZEx, x, y, z);
-                let displacement = Vec3::from(next.translation) - Vec3::from(start.translation);
-                let [x, y, z] = next.rotation;
-                let rotated = orientation.inverse() * Quat::from_euler(EulerRot::XYZEx, x, y, z);
-                actor.actual = Motion {
-                    translation: (orientation.inverse() * displacement).to_array(),
-                    yaw: rotated.to_euler(EulerRot::YXZ).0,
-                };
-            }
-            let after = root.as_deref().copied();
-            let model = after.map_or(Mat4::IDENTITY, |r| Mat4::from(r.affine()));
-            let needs_socket = captured_origin
-                && actor.player.events.iter().any(|ev| {
-                    actor.player.program().source.clips[ev.clip].events[ev.notify]
-                        .socket
-                        .is_some()
-                });
-            let hidden = visible.is_some_and(|v| !v.0);
-            // Drop the shared pre-step history on ordinary frames, before solving,
-            // so `Arc::make_mut` inside `Player::solve_on` mutates in place.
-            if !needs_socket && let Some(origin) = &mut actor.event_origin {
-                origin.clear_history();
-            }
-            let stride = cfg
-                .stride
-                .max(if hidden { budget.hidden_stride } else { 1 })
-                .max(1) as u64;
-            let pending_inertial = !hidden && actor.player.has_pending_inertial_transition();
-            // An actor deferred by the budget stays due. Otherwise a rotating
-            // budget window and an even stride can starve the same actors forever.
-            let due = tick == clock.tick
-                && (tick.saturating_sub(actor.last_solved_tick) >= stride || pending_inertial);
-            let critical = needs_socket || cfg.critical;
-            let eligible =
-                (index + count - budget.cursor.min(count)) % count < budget.max_visual_solves;
-            if critical || (due && remaining > 0 && eligible) {
-                if let Err(e) = actor.solve(entity, model, &physics, feet) {
-                    if let Some(origin) = &mut actor.event_origin {
-                        origin.clear_history();
-                    }
-                    actor.error = Some(e.0);
-                    continue;
-                }
-                apply_solved_curve_outputs(
-                    entity,
-                    actor,
-                    curve_outputs.as_deref_mut(),
-                    &mut commands,
+        if use_parallel {
+            if max_visual_solves == usize::MAX {
+                // Unlimited visual solve quota: advance + LOD + solve + socket probes
+                // run in one embarrassingly parallel pass over all non-driven actors.
+                actors.par_iter_mut().for_each(
+                    |(entity, cfg, mut actor, mut root, visible, feet, mut curve_outputs, bounds)| {
+                        let actor = &mut *actor;
+                        if actor.is_driven() {
+                            return;
+                        }
+                        actor_advance_phase(entity, cfg, actor, root.as_deref_mut(), physics_ref);
+                        if actor.error.is_some() {
+                            return;
+                        }
+                        let (critical, due) = actor_compute_lod_and_due(
+                            cfg,
+                            actor,
+                            visible,
+                            bounds,
+                            lod_ref,
+                            hidden_stride,
+                            tick,
+                            final_tick,
+                        );
+                        actor.step_should_solve = critical || due;
+                        actor_solve_and_events_phase(
+                            instance_id,
+                            tick,
+                            entity,
+                            cfg,
+                            actor,
+                            physics_ref,
+                            feet,
+                            curve_outputs.as_deref_mut(),
+                        );
+                    },
                 );
-                if !critical {
+            } else {
+                // Finite quota: parallel advance -> deterministic quota assignment -> parallel solve.
+                actors.par_iter_mut().for_each(|(entity, cfg, mut actor, mut root, ..)| {
+                    let actor = &mut *actor;
+                    if actor.is_driven() {
+                        return;
+                    }
+                    actor_advance_phase(entity, cfg, actor, root.as_deref_mut(), physics_ref);
+                });
+                for (index, (_, cfg, mut actor, _, visible, _, _, bounds)) in actors
+                    .iter_mut()
+                    .filter(|(_, _, actor, ..)| !actor.is_driven())
+                    .enumerate()
+                {
+                    let actor = &mut *actor;
+                    if actor.error.is_some() {
+                        continue;
+                    }
+                    let (critical, due) = actor_compute_lod_and_due(
+                        cfg,
+                        actor,
+                        visible,
+                        bounds,
+                        lod_ref,
+                        hidden_stride,
+                        tick,
+                        final_tick,
+                    );
+                    let eligible = (index + count - budget_cursor.min(count)) % count
+                        < max_visual_solves;
+                    let should_solve = critical || (due && remaining > 0 && eligible);
+                    actor.step_should_solve = should_solve;
+                    if should_solve && !critical {
+                        remaining = remaining.saturating_sub(1);
+                    }
+                }
+                actors.par_iter_mut().for_each(
+                    |(entity, cfg, mut actor, _, _, feet, mut curve_outputs, _)| {
+                        let actor = &mut *actor;
+                        if actor.is_driven() {
+                            return;
+                        }
+                        actor_solve_and_events_phase(
+                            instance_id,
+                            tick,
+                            entity,
+                            cfg,
+                            actor,
+                            physics_ref,
+                            feet,
+                            curve_outputs.as_deref_mut(),
+                        );
+                    },
+                );
+            }
+            for (entity, _, mut actor, ..) in &mut actors {
+                let actor = &mut *actor;
+                if actor.is_driven() {
+                    continue;
+                }
+                budget.solved += actor.step_solved_delta;
+                budget.event_solves += actor.step_event_solves_delta;
+                budget.bones += actor.step_bones_delta;
+                budget.tracks += actor.step_tracks_delta;
+                if let Some(comp) = actor.pending_curve_outputs.take() {
+                    commands.entity(entity).insert(comp);
+                }
+            }
+        } else {
+            for (
+                index,
+                (entity, cfg, mut actor, mut root, visible, feet, mut curve_outputs, bounds),
+            ) in actors
+                .iter_mut()
+                .filter(|(_, _, actor, ..)| !actor.is_driven())
+                .enumerate()
+            {
+                let actor = &mut *actor;
+                actor_advance_phase(entity, cfg, actor, root.as_deref_mut(), physics_ref);
+                if actor.error.is_some() {
+                    continue;
+                }
+                let (critical, due) = actor_compute_lod_and_due(
+                    cfg,
+                    actor,
+                    visible,
+                    bounds,
+                    lod_ref,
+                    hidden_stride,
+                    tick,
+                    final_tick,
+                );
+                let eligible =
+                    (index + count - budget_cursor.min(count)) % count < max_visual_solves;
+                let should_solve = critical || (due && remaining > 0 && eligible);
+                actor.step_should_solve = should_solve;
+                if should_solve && !critical {
                     remaining = remaining.saturating_sub(1);
                 }
-                actor.last_solved_tick = tick;
-                budget.solved += 1;
-                budget.bones += actor.player.globals().len();
-                budget.tracks += actor.player.sampled_tracks();
-            }
-            actor.render.record_fixed_step(&actor.player, before, after);
-            let mut sampled: Option<(f32, Mat4)> = None;
-            for ev in &actor.player.events {
-                let notify = &actor.player.program().source.clips[ev.clip].events[ev.notify];
-                let socket = if let Some(name) = notify.socket.as_deref()
-                    && needs_socket
-                    && let Some(origin) = actor.event_origin.as_ref()
-                {
-                    let time = ev.offset.clamp(0., AnimationClock::STEP);
-                    // Several notifies can share one timestamp and one solve. A
-                    // probe never changes live clocks, actions or pending events.
-                    if sampled.is_none_or(|(at, _)| at != time) {
-                        let result = actor
-                            .player
-                            .reset_probe(&mut actor.event_probe, origin, time)
-                            .and_then(|delta| {
-                                let at = match (before, after) {
-                                    (Some(start), Some(end))
-                                        if cfg.root_motion && actor.error.is_none() =>
-                                    {
-                                        physics.0.root_at(
-                                            entity,
-                                            start,
-                                            end,
-                                            delta,
-                                            time / AnimationClock::STEP,
-                                        )
-                                    }
-                                    _ => model,
-                                };
-                                let probe = actor.event_probe.as_deref_mut().unwrap();
-                                probe.solve_on(at, &|p| physics.0.ground(entity, p))?;
-                                if let Some(feet) = feet
-                                    && !probe.has_ground_node()
-                                {
-                                    probe.place_feet(entity, at, physics.0.as_ref(), feet)?;
-                                }
-                                Ok((time, at))
-                            });
-                        match result {
-                            Ok(sample) => {
-                                budget.event_solves += 1;
-                                sampled = Some(sample);
-                            }
-                            Err(e) => {
-                                actor.error = Some(e.0);
-                                sampled = None;
-                            }
-                        }
-                    }
-                    sampled.and_then(|(_, at)| {
-                        actor
-                            .event_probe
-                            .as_deref()
-                            .and_then(|probe| probe.socket(name))
-                            .map(|m| at * m)
-                    })
-                } else {
-                    None
-                };
-                actor.events.push(AnimationEvent {
-                    world: frame.instance,
-                    actor: entity,
+                actor_solve_and_events_phase(
+                    instance_id,
                     tick,
-                    graph_version: actor.version,
-                    event: ev.clone(),
-                    socket,
-                });
-            }
-            if needs_socket {
-                if let Some(origin) = &mut actor.event_origin {
-                    origin.clear_history();
-                }
-                if let Some(probe) = &mut actor.event_probe {
-                    probe.clear_shared_history();
+                    entity,
+                    cfg,
+                    actor,
+                    physics_ref,
+                    feet,
+                    curve_outputs.as_deref_mut(),
+                );
+                budget.solved += actor.step_solved_delta;
+                budget.event_solves += actor.step_event_solves_delta;
+                budget.bones += actor.step_bones_delta;
+                budget.tracks += actor.step_tracks_delta;
+                if let Some(comp) = actor.pending_curve_outputs.take() {
+                    commands.entity(entity).insert(comp);
                 }
             }
         }
@@ -1096,18 +1451,37 @@ pub(crate) fn step_characters(
     }
     let interpolated = clock.is_interpolated();
     let alpha = clock.render_alpha();
-    for (_, _, mut actor, root, ..) in &mut actors {
-        let actor = &mut *actor;
-        if actor.is_driven() {
-            continue;
-        }
-        if let Err(e) = actor.render.update_render_pose(
-            &actor.player,
-            root.as_deref().copied(),
-            interpolated,
-            alpha,
-        ) {
-            actor.error = Some(e.0);
+    if use_parallel {
+        actors
+            .par_iter_mut()
+            .for_each(|(_, _, mut actor, root, ..)| {
+                let actor = &mut *actor;
+                if actor.is_driven() {
+                    return;
+                }
+                if let Err(e) = actor.render.update_render_pose(
+                    &actor.player,
+                    root.as_deref().copied(),
+                    interpolated,
+                    alpha,
+                ) {
+                    actor.error = Some(e.0);
+                }
+            });
+    } else {
+        for (_, _, mut actor, root, ..) in &mut actors {
+            let actor = &mut *actor;
+            if actor.is_driven() {
+                continue;
+            }
+            if let Err(e) = actor.render.update_render_pose(
+                &actor.player,
+                root.as_deref().copied(),
+                interpolated,
+                alpha,
+            ) {
+                actor.error = Some(e.0);
+            }
         }
     }
     if steps > 0 && count > 0 {
@@ -1221,11 +1595,14 @@ pub(crate) struct BoundSkin {
     revision: (u64, u64, u64),
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn commit_palettes(
     store: Res<AssetStore>,
     actors: Query<&RuntimeAnimator>,
     activity: Activity,
+    lod_policy: Option<Res<AnimationLodPolicy>>,
+    mut crowd_pool: Option<ResMut<CrowdPosePool>>,
+    parallel_cfg: Option<Res<AnimationParallelConfig>>,
     mut draws: Query<
         (
             Entity,
@@ -1239,6 +1616,125 @@ pub(crate) fn commit_palettes(
     >,
     mut commands: Commands,
 ) {
+    if let Some(pool) = crowd_pool.as_deref_mut() {
+        pool.begin_frame();
+    }
+    let phase_buckets = lod_policy
+        .as_deref()
+        .map_or(16, |p| p.crowd_phase_buckets.max(1));
+    let parallel_settings = parallel_cfg.as_deref().copied().unwrap_or_default();
+    let draw_count = draws.iter().len();
+    let use_parallel = parallel_settings.enabled && draw_count >= parallel_settings.min_actors;
+
+    // Check if we can run the steady-state parallel palette update when no actor needs
+    // structural changes OR crowd pooling on this frame.
+    let mut all_steady_non_crowd = use_parallel;
+    if all_steady_non_crowd {
+        for (e, parent, part, binding, cached, pose) in &draws {
+            let actor = if activity.active(e) {
+                actors.get(e).ok().or_else(|| {
+                    let source = parent?.parent();
+                    (part.is_some() && activity.active(source))
+                        .then(|| actors.get(source).ok())
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            let Some(actor) = actor else {
+                if cached.is_some() {
+                    all_steady_non_crowd = false;
+                    break;
+                }
+                continue;
+            };
+            if actor.crowd_share_allowed {
+                all_steady_non_crowd = false;
+                break;
+            }
+            let Some((uid, version, _)) = binding
+                .and_then(|b| b.mesh_uid())
+                .and_then(|uid| store.get_mesh_by_uid(uid).map(|(v, m)| (uid, v, m)))
+                .filter(|(_, _, m)| m.binding.is_some())
+            else {
+                if cached.is_some() {
+                    all_steady_non_crowd = false;
+                    break;
+                }
+                continue;
+            };
+            let skin = part.map_or(0, |s| s.skin as usize);
+            let key = Arc::downgrade(&actor.player.bindings);
+            let valid = cached.is_some_and(|m| {
+                m.mesh == uid && m.version == version && m.skin == skin && m.source.ptr_eq(&key)
+            });
+            if !valid || pose.is_none() {
+                all_steady_non_crowd = false;
+                break;
+            }
+        }
+    }
+    if all_steady_non_crowd {
+        let store_ref = &*store;
+        let actors_ref = &actors;
+        draws
+            .par_iter_mut()
+            .for_each(|(e, parent, part, mut binding, mut cached, mut pose)| {
+                if !activity.active(e) {
+                    return;
+                }
+                let actor = actors_ref.get(e).ok().or_else(|| {
+                    let source = parent?.parent();
+                    (part.is_some() && activity.active(source))
+                        .then(|| actors_ref.get(source).ok())
+                        .flatten()
+                });
+                let Some(actor) = actor else { return };
+                let Some(b) = binding.as_deref_mut() else {
+                    return;
+                };
+                let Some(uid) = b.mesh_uid() else { return };
+                let Some((_, mesh)) = store_ref.get_mesh_by_uid(uid) else {
+                    return;
+                };
+                let Some(mesh_binding) = mesh.binding.as_ref() else {
+                    return;
+                };
+                let Some(entry) = cached.as_deref_mut() else {
+                    return;
+                };
+                let revision = actor.render_revision();
+                if revision == entry.revision && b.1.is_some() {
+                    return;
+                }
+                entry.revision = revision;
+                let Some(mapping) = entry.joints.as_ref() else {
+                    return;
+                };
+                let skin = part.map_or(0, |s| s.skin as usize);
+                let globals = actor.render_globals();
+                let palette: Arc<[Mat4]> = mapping
+                    .iter()
+                    .zip(&mesh_binding.rig.skins[skin].inverse)
+                    .map(|(&j, inv)| globals[j] * Mat4::from_cols_array(inv))
+                    .collect();
+                let skin_pose = SkinPose(palette);
+                if let Some(existing) = pose.as_deref_mut() {
+                    if *existing != skin_pose {
+                        *existing = skin_pose;
+                    }
+                    let shared = SkinPose::clone(existing);
+                    if b.1
+                        .as_ref()
+                        .is_none_or(|cur| !Arc::ptr_eq(&cur.0, &shared.0))
+                    {
+                        b.1 = Some(shared);
+                    }
+                }
+            });
+        return;
+    }
+
     for (e, parent, part, mut binding, mut cached, pose) in &mut draws {
         // Streaming can deactivate either side after character simulation.
         let actor = if activity.active(e) {
@@ -1279,13 +1775,14 @@ pub(crate) fn commit_palettes(
         let player = &actor.player;
         let key = Arc::downgrade(&player.bindings);
         let revision = actor.render_revision();
+        let use_crowd = actor.crowd_share_allowed && crowd_pool.is_some();
         let valid = cached.as_ref().is_some_and(|m| {
             m.mesh == uid && m.version == version && m.skin == skin && m.source.ptr_eq(&key)
         });
         let mut new_mapping = Vec::new();
         let mapping = if valid {
             let entry = cached.as_deref_mut().unwrap();
-            if revision == entry.revision && pose.is_some() && b.1.is_some() {
+            if !use_crowd && revision == entry.revision && pose.is_some() && b.1.is_some() {
                 continue;
             }
             entry.revision = revision;
@@ -1319,15 +1816,37 @@ pub(crate) fn commit_palettes(
             &new_mapping
         };
         let globals = actor.render_globals();
-        let palette: Arc<[Mat4]> = mapping
-            .iter()
-            .zip(&rig.skins[skin].inverse)
-            .map(|(&j, inv)| globals[j] * Mat4::from_cols_array(inv))
-            .collect();
+        let palette: Arc<[Mat4]> = if use_crowd
+            && let Some(pool) = crowd_pool.as_deref_mut()
+        {
+            let crowd_key = CrowdPoseKey {
+                graph: player.program().source.uid,
+                mesh: uid,
+                skin,
+                state_hash: player.crowd_state_hash(),
+                phase_bucket: CrowdPosePool::quantize_phase(player.crowd_phase(), phase_buckets),
+                max_bone_lod: actor.max_bone_lod,
+            };
+            pool.get_or_insert(crowd_key, || {
+                mapping
+                    .iter()
+                    .zip(&rig.skins[skin].inverse)
+                    .map(|(&j, inv)| globals[j] * Mat4::from_cols_array(inv))
+                    .collect()
+            })
+        } else {
+            mapping
+                .iter()
+                .zip(&rig.skins[skin].inverse)
+                .map(|(&j, inv)| globals[j] * Mat4::from_cols_array(inv))
+                .collect()
+        };
         let skin_pose = SkinPose(palette);
         let shared = match pose {
             Some(mut existing) => {
-                if *existing != skin_pose {
+                if !Arc::ptr_eq(&existing.0, &skin_pose.0) && *existing != skin_pose
+                    || (use_crowd && !Arc::ptr_eq(&existing.0, &skin_pose.0))
+                {
                     *existing = skin_pose;
                 }
                 SkinPose::clone(&existing)

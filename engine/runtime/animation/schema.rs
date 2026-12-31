@@ -479,6 +479,9 @@ pub struct Clip {
     /// Optional named cross-state synchronization group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_group: Option<String>,
+    /// When true, clip residency is leased on demand for active + 1-hop reachable states.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streaming: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

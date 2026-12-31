@@ -99,6 +99,7 @@ pub(super) fn assets() -> AssetStore {
                 duration: 1.,
                 looping: true,
                 tracks,
+                compressed: None,
             }),
         );
     }

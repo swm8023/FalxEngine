@@ -465,6 +465,7 @@ mod tests {
                 times: vec![0., end],
                 values: vec![[0.; 4], [4., 0., 0., 0.]],
             }],
+            compressed: None,
         }
     }
 

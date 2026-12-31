@@ -562,6 +562,11 @@ pub struct ModelMeta {
     pub sub_assets: Vec<SubAssetMeta>,
     #[serde(default)]
     pub material_overrides: BTreeMap<String, AssetUid>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::anim_compress::AnimationCompressionConfig::is_default"
+    )]
+    pub animation_compression: crate::anim_compress::AnimationCompressionConfig,
 }
 
 fn default_scale() -> f32 {
@@ -585,6 +590,7 @@ impl Default for ModelMeta {
             generate_tangents: true,
             sub_assets: Vec::new(),
             material_overrides: BTreeMap::new(),
+            animation_compression: crate::anim_compress::AnimationCompressionConfig::default(),
         }
     }
 }
@@ -764,6 +770,15 @@ impl AssetMeta {
                     );
                     buf.extend_from_slice(&m.scale.to_bits().to_le_bytes());
                     buf.push(u8::from(m.generate_tangents));
+                    if !m.animation_compression.is_default() {
+                        buf.extend_from_slice(b"anm-tier1");
+                        buf.push(m.animation_compression.tier as u8);
+                        for (clip_name, &tier) in &m.animation_compression.clip_overrides {
+                            buf.extend_from_slice(clip_name.as_bytes());
+                            buf.push(0);
+                            buf.push(tier as u8);
+                        }
+                    }
                     for (slot, uid) in &m.material_overrides {
                         buf.extend_from_slice(slot.as_bytes());
                         buf.extend_from_slice(uid.as_bytes());

@@ -5,10 +5,13 @@ mod constraints;
 mod controller;
 mod curve_binding;
 mod graph;
+pub mod lod;
 mod motion;
 mod player;
 mod pose;
+pub mod retarget;
 mod schema;
+pub mod streaming;
 mod timeline;
 
 pub use character::*;
@@ -16,13 +19,18 @@ pub use constraints::bind_ik_subset;
 pub use controller::*;
 pub use curve_binding::{AnimatedMaterials, CurveEvalTable, CurveOutputs, apply_curve_bindings};
 pub use graph::{Machine, Program};
+pub use lod::{
+    AnimationCameraView, AnimationLodDecision, AnimationLodPolicy, AnimationLodTier,
+    CrowdPoolStats, CrowdPoseKey, CrowdPosePool,
+};
 pub use motion::motion_delta;
 pub use player::{MotionQuality, Player};
 pub use pose::{
-    Aim, BoneOverride, FabrikChain, IkTargets, JointLimit, Limb, Skeleton, SpringBoneRig,
-    SpringBoneState, TwistRig, blend, blend_mesh_space_additive,
+    Aim, BoneOverride, FabrikChain, FkCache, IkTargets, JointLimit, Limb, Skeleton, SpringBoneRig,
+    SpringBoneState, TwistRig, blend, blend_lod, blend_mesh_space_additive,
 };
 pub use schema::*;
+pub use streaming::{DEFAULT_RETAIN_TICKS, StreamingClipLru, reachable_clip_indices};
 pub use timeline::{Timeline, Travel};
 
 use crate::fileloader::uid::{AssetUid, ResourceKind};

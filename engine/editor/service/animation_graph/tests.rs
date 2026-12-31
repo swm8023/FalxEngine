@@ -215,6 +215,7 @@ fn preview_fixture() -> (DirectoryProject, Json, Application) {
             times: vec![0., 1.],
             values: vec![[0.; 4], [4., 0., 0., 0.]],
         }],
+        compressed: None,
     };
     app.install_streamed_asset(
         serde_json::from_value(source["clips"][0]["asset"].clone()).unwrap(),

@@ -4,7 +4,7 @@
 use super::super::graph::{PoseOp, eval_transition_curve};
 use super::{
     Bindings, BoneOverride, CurveEvalTable, FabrikChain, Local, Player, Program, Result, Skeleton,
-    SpringBoneRig, TwistRig, blend, blend_mesh_space_additive,
+    SpringBoneRig, TwistRig, blend_lod, blend_mesh_space_additive,
     gait::GaitRig,
     grounding::{GroundRig, Surface},
     json,
@@ -548,6 +548,8 @@ impl Player {
             Surface::InPlace => Mat4::IDENTITY,
         };
         let node_count = self.pipeline.nodes.len();
+        self.fk_cache.mark_all_dirty();
+        let max_lod = self.max_bone_lod;
         for i in 0..node_count {
             let Node { active, weight } = self.pipeline.nodes[i];
             if !active {
@@ -568,6 +570,7 @@ impl Player {
                     } else {
                         self.curves.clear();
                     }
+                    self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::Machine { machine } => {
                     self.local.copy_from_slice(&self.bindings.skeleton.rest);
@@ -579,6 +582,7 @@ impl Player {
                     }
                     let w = self.smooth_machine_inertial(machine);
                     max_inertia = max_inertia.max(w);
+                    self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::Clip {
                     clip,
@@ -601,14 +605,22 @@ impl Player {
                         };
                         (def.start + local_t).min(def.end)
                     };
-                    self.bindings
-                        .sample(clip, time, &mut self.local, &mut self.scratch_global)?;
+                    let sampled = self.bindings.sample_with_cursor(
+                        clip,
+                        time,
+                        max_lod,
+                        &mut self.sample_cursors[clip],
+                        &mut self.local,
+                        &mut self.scratch_global,
+                    )?;
                     self.curves.sample_clip(def, time);
-                    self.tracks_sampled += self.bindings.tracks[clip].targets.len();
+                    self.tracks_sampled += sampled;
+                    self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::Slot { input, slot } => {
                     self.restore_input(i, input);
                     self.pipeline.nodes[i].weight = self.blend_slot_layers(slot)?;
+                    self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::Blend {
                     a,
@@ -638,19 +650,22 @@ impl Player {
                                     mask_slice,
                                 );
                             } else {
-                                blend(
+                                blend_lod(
                                     &mut self.local,
                                     rhs_pose,
                                     &self.bindings.skeleton.rest,
                                     weight,
                                     mask_slice,
                                     additive,
+                                    &self.bindings.skeleton.bone_lod,
+                                    max_lod,
                                 );
                             }
                             self.curves
                                 .blend_from_masked(rhs_curves, weight, mask_slice, additive);
                         }
                     }
+                    self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::BlendList {
                     index,
@@ -701,13 +716,15 @@ impl Player {
                         let from_r = self.bindings.pipeline.cache[inputs[from_idx]].unwrap();
                         self.local.copy_from_slice(&self.pipeline.poses[from_r]);
                         self.curves.copy_from(&self.pipeline.curves[from_r]);
-                        blend(
+                        blend_lod(
                             &mut self.local,
                             &self.pipeline.poses[active_r],
                             &self.bindings.skeleton.rest,
                             w,
                             None,
                             false,
+                            &self.bindings.skeleton.bone_lod,
+                            max_lod,
                         );
                         self.curves
                             .blend_from(&self.pipeline.curves[active_r], w, false);
@@ -717,9 +734,13 @@ impl Player {
                         self.curves.copy_from(&self.pipeline.curves[active_r]);
                         self.pipeline.nodes[i].weight = 1.;
                     }
+                    self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::CachedPose { input } => {
-                    self.restore_input(i, input);
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                        self.fk_cache.mark_all_dirty();
+                    }
                 }
                 PoseOp::SubGraph { input, .. } => {
                     let slot = self.bindings.pipeline.slot_by_inst[i];
@@ -728,6 +749,7 @@ impl Player {
                     }
                     let sg_binding = &self.bindings.pipeline.sub_graphs[slot];
                     let child = &mut self.pipeline.sub_graphs[slot];
+                    child.set_max_bone_lod(max_lod);
                     if input.is_some() {
                         let child_len = child.bindings.skeleton.rest.len();
                         let mut override_pose = child.bindings.skeleton.rest.clone();
@@ -769,6 +791,7 @@ impl Player {
                         }
                     }
                     self.curves.copy_from(&child.curves);
+                    self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::AimOffset {
                     input, pose, mask, ..
@@ -792,17 +815,26 @@ impl Player {
                             } else {
                                 def.start
                             };
-                            b.sample(clip_idx, time, &mut self.scratch2, &mut self.scratch_global)?;
-                            self.tracks_sampled += b.tracks[clip_idx].targets.len();
+                            let sampled = b.sample_with_cursor(
+                                clip_idx,
+                                time,
+                                max_lod,
+                                &mut self.sample_cursors[clip_idx],
+                                &mut self.scratch2,
+                                &mut self.scratch_global,
+                            )?;
+                            self.tracks_sampled += sampled;
                             total += sample_w;
                             let alpha = sample_w / total;
-                            blend(
+                            blend_lod(
                                 &mut self.scratch,
                                 &self.scratch2,
                                 &b.skeleton.rest,
                                 alpha,
                                 None,
                                 false,
+                                &b.skeleton.bone_lod,
+                                max_lod,
                             );
                             self.curve_scratch.blend_clip(def, time, alpha, false);
                         }
@@ -822,23 +854,33 @@ impl Player {
                                 mask_slice,
                                 true,
                             );
+                            self.fk_cache.mark_all_dirty();
                         }
                     }
                 }
                 PoseOp::Inertial { input } => {
-                    self.restore_input(i, input);
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                        self.fk_cache.mark_all_dirty();
+                    }
                     let slot = self.bindings.pipeline.slot_by_inst[i];
                     let w = self.smooth_transition(slot);
                     self.pipeline.nodes[i].weight = w;
                     self.pipeline.active_inertials[slot] = true;
                     max_inertia = max_inertia.max(w);
+                    if w > 0. {
+                        self.fk_cache.mark_all_dirty();
+                    }
                 }
                 PoseOp::Gait {
                     input,
                     stride_parameter,
                     yaw_parameter,
                 } => {
-                    self.restore_input(i, input);
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                        self.fk_cache.mark_all_dirty();
+                    }
                     let slot = self.bindings.pipeline.slot_by_inst[i];
                     let b = &self.bindings;
                     let rig = &b.pipeline.gaits[slot];
@@ -855,14 +897,27 @@ impl Player {
                         &mut self.foot_targets,
                         (stride, yaw),
                     )?;
+                    if stride != 1. {
+                        self.fk_cache.mark_clean(u8::MAX);
+                    } else if yaw != 0. {
+                        self.fk_cache.mark_bone_dirty(&b.skeleton, rig.pelvis);
+                    }
                     gait = Some((stride, yaw));
                 }
                 PoseOp::Ground { input } => {
-                    self.restore_input(i, input);
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                        self.fk_cache.mark_all_dirty();
+                    }
                     let slot = self.bindings.pipeline.slot_by_inst[i];
                     let b = &self.bindings;
                     let rig = &b.pipeline.grounds[slot];
-                    b.skeleton.fk(&self.local, &mut self.global)?;
+                    self.fk_cache.ensure_fk(
+                        &b.skeleton,
+                        &self.local,
+                        &mut self.global,
+                        max_lod,
+                    )?;
                     let dt = self.history.elapsed;
                     let state = self.history.current();
                     if state.grounds.len() <= slot {
@@ -879,7 +934,10 @@ impl Player {
                     self.pipeline.active_grounds[slot] = true;
                 }
                 PoseOp::Ik { input, constraints } => {
-                    self.restore_input(i, input);
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                        self.fk_cache.mark_all_dirty();
+                    }
                     self.apply_curve_ik_weights();
                     if constraints.is_empty() {
                         self.solve_ik()?;
@@ -888,10 +946,18 @@ impl Player {
                     }
                 }
                 PoseOp::Fabrik { input } => {
-                    self.restore_input(i, input);
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                        self.fk_cache.mark_all_dirty();
+                    }
                     let slot = self.bindings.pipeline.slot_by_inst[i];
                     let b = &self.bindings;
-                    b.skeleton.fk(&self.local, &mut self.global)?;
+                    self.fk_cache.ensure_fk(
+                        &b.skeleton,
+                        &self.local,
+                        &mut self.global,
+                        max_lod,
+                    )?;
                     b.skeleton.solve_fabrik(
                         &mut self.local,
                         &mut self.global,
@@ -899,16 +965,27 @@ impl Player {
                     )?;
                 }
                 PoseOp::Twist { input } => {
-                    self.restore_input(i, input);
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                    }
                     let slot = self.bindings.pipeline.slot_by_inst[i];
                     self.bindings.pipeline.twists[slot]
                         .apply(&self.bindings.skeleton, &mut self.local)?;
+                    self.fk_cache.mark_all_dirty();
                 }
                 PoseOp::ModifyBone { input } => {
-                    self.restore_input(i, input);
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                        self.fk_cache.mark_all_dirty();
+                    }
                     let slot = self.bindings.pipeline.slot_by_inst[i];
                     let b = &self.bindings;
-                    b.skeleton.fk(&self.local, &mut self.global)?;
+                    self.fk_cache.ensure_fk(
+                        &b.skeleton,
+                        &self.local,
+                        &mut self.global,
+                        max_lod,
+                    )?;
                     b.skeleton.apply_bone_overrides(
                         &mut self.local,
                         &mut self.global,
@@ -916,10 +993,18 @@ impl Player {
                     )?;
                 }
                 PoseOp::SpringBone { input } => {
-                    self.restore_input(i, input);
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                        self.fk_cache.mark_all_dirty();
+                    }
                     let slot = self.bindings.pipeline.slot_by_inst[i];
                     let b = &self.bindings;
-                    b.skeleton.fk(&self.local, &mut self.global)?;
+                    self.fk_cache.ensure_fk(
+                        &b.skeleton,
+                        &self.local,
+                        &mut self.global,
+                        max_lod,
+                    )?;
                     let dt = self.history.elapsed;
                     let state = self.history.current();
                     if state.springs.len() <= slot {
@@ -935,14 +1020,24 @@ impl Player {
                     )?;
                     self.pipeline.active_springs[slot] = true;
                 }
-                PoseOp::Output { input } => self.restore_input(i, input),
+                PoseOp::Output { input } => {
+                    if input + 1 != i {
+                        self.restore_input(i, input);
+                        self.fk_cache.mark_all_dirty();
+                    }
+                }
             }
             if let Some(r) = self.bindings.pipeline.cache[i] {
                 self.pipeline.poses[r].copy_from_slice(&self.local);
                 self.pipeline.curves[r].copy_from(&self.curves);
             }
         }
-        self.bindings.skeleton.fk(&self.local, &mut self.global)?;
+        self.fk_cache.ensure_fk(
+            &self.bindings.skeleton,
+            &self.local,
+            &mut self.global,
+            max_lod,
+        )?;
         if !self.bone_overrides.is_empty() {
             self.bindings.skeleton.apply_bone_overrides(
                 &mut self.local,
