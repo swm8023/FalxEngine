@@ -220,13 +220,31 @@ impl Project {
         self.shaders(&bytes)
     }
 
-    pub fn fetch_single_shader(&self, uid: &str) -> Result<ShaderLibraryV2, String> {
+    pub fn fetch_single_shader(
+        &self,
+        uid: &str,
+        variants_json: Option<&str>,
+    ) -> Result<ShaderLibraryV2, String> {
+        let mut url = format!(
+            "{}/api/shaders/compile-one?uid={uid}&target={}",
+            self.origin, self.target
+        );
+        if let Some(variants) = variants_json
+            && !variants.is_empty()
+        {
+            url.push_str("&variants=");
+            for b in variants.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    url.push(b as char);
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(url, "%{b:02X}");
+                }
+            }
+        }
         let mut response = self
             .client
-            .post(format!(
-                "{}/api/shaders/compile-one?uid={uid}&target={}",
-                self.origin, self.target
-            ))
+            .post(url)
             .header("Origin", &self.origin)
             .config()
             .http_status_as_error(false)

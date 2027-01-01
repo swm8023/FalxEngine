@@ -426,7 +426,8 @@ impl GpuResourceCache {
         store: &AssetStore,
         uid: AssetUid,
     ) -> Result<Option<&GpuTexture>> {
-        get_or_upload_texture(
+        let mut replaced = None;
+        let _ = get_or_upload_texture(
             &mut self.textures,
             &mut self.active_vram_bytes,
             &mut self.retired_vram_bytes,
@@ -437,7 +438,14 @@ impl GpuResourceCache {
             device,
             store,
             uid,
-        )
+            &mut replaced,
+        )?;
+        if let Some((tex_uid, new_ver)) = replaced {
+            for bindings in self.materials.invalidate_stale_texture_groups(tex_uid, new_ver) {
+                self.retire_object(0, RetiredGpuObject::BindGroup(bindings));
+            }
+        }
+        Ok(self.textures.get(&uid))
     }
 
     /// Uploads a borrowed decoded texture directly to the GPU without storing a CPU copy in `AssetStore`.
@@ -464,6 +472,9 @@ impl GpuResourceCache {
             let old_bytes = old.vram_bytes;
             self.active_vram_bytes = self.active_vram_bytes.saturating_sub(old_bytes);
             self.retire_object(old_bytes, RetiredGpuObject::Texture(old));
+            for bindings in self.materials.invalidate_stale_texture_groups(uid, version) {
+                self.retire_object(0, RetiredGpuObject::BindGroup(bindings));
+            }
         }
         self.active_vram_bytes = self.active_vram_bytes.saturating_add(vram_bytes);
         self.residency_events.push(GpuResidencyEvent::Ready {
@@ -557,7 +568,8 @@ impl GpuResourceCache {
         let residency_events = &mut self.residency_events;
         let current_frame = self.current_frame;
         let release_cpu = self.release_cpu_textures_after_upload;
-        self.materials.build_group1(
+        let mut replaced_textures: Vec<(AssetUid, u64)> = Vec::new();
+        let built = self.materials.build_group1(
             device,
             store,
             uid,
@@ -566,6 +578,7 @@ impl GpuResourceCache {
             group1_bindings,
             &empty_bind_group,
             |tex_uid| {
+                let mut replaced = None;
                 let tex = get_or_upload_texture(
                     textures,
                     active_vram_bytes,
@@ -577,11 +590,24 @@ impl GpuResourceCache {
                     device,
                     store,
                     tex_uid,
+                    &mut replaced,
                 )?;
+                if let Some(pair) = replaced {
+                    replaced_textures.push(pair);
+                }
                 Ok(tex.map(|t| (t.view.clone(), t.dimension, t.version)))
             },
             |kind, fb_kind| fallback_view_from(fb, kind, fb_kind),
-        )
+        )?;
+        for (tex_uid, new_ver) in replaced_textures {
+            for bindings in self
+                .materials
+                .invalidate_stale_texture_groups(tex_uid, new_ver)
+            {
+                self.retire_object(0, RetiredGpuObject::BindGroup(bindings));
+            }
+        }
+        Ok(built)
     }
 }
 
@@ -597,6 +623,7 @@ fn get_or_upload_texture<'a>(
     device: &dyn gpu::Device,
     store: &AssetStore,
     uid: AssetUid,
+    replaced_out: &mut Option<(AssetUid, u64)>,
 ) -> Result<Option<&'a GpuTexture>> {
     let Some(ver) = store.texture_version(uid) else {
         return Ok(None);
@@ -617,6 +644,7 @@ fn get_or_upload_texture<'a>(
                 vram_bytes: old_bytes,
                 _object: RetiredGpuObject::Texture(old),
             });
+            *replaced_out = Some((uid, cur_ver));
         }
         *active_vram_bytes = active_vram_bytes.saturating_add(vram_bytes);
         residency_events.push(GpuResidencyEvent::Ready {

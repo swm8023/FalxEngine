@@ -3,7 +3,10 @@ use crate::ibl::{MAX_REFLECTION_BYTES, companion_paths, cook_hdri_to_ibl, cook_l
 use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh};
 use crate::{import_model_clip_with_rest_rig, import_model_source};
 use crate::import_texture::cook_texture_with_settings;
-use crate::material_v2::MaterialInheritanceGraph;
+use crate::material_v2::{
+    MaterialInheritanceGraph, ShaderMaterialHints, shader_material_hints_from_files,
+    shader_material_hints_from_store, strip_ghost_textures_for_cook,
+};
 use crate::meta::{
     AssetMeta, CookPlatform, MetaKind, TEXTURE_SETTINGS_PATH, TextureMeta, TextureSettings,
 };
@@ -16,7 +19,7 @@ use falx_runtime::fileloader::cooked::{FCOOK_ZSTD_MAGIC, is_zstd_fcook};
 use falx_runtime::{
     fileloader::{
         cooked::{BehaviorAsset, CookedAsset, FontAsset, IrradianceVolume, TextureAsset},
-        material_v2::{MaterialRenderState, ResolvedMaterialV2},
+        material_v2::ResolvedMaterialV2,
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
@@ -39,7 +42,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // v13: versioned map directory, hierarchy, and local Cell tables.
 // v14: strict logical model sources, unified versioned Map + Cell output.
 // v15: Volume source graph checks, spatial bounds and persistent ownership.
-pub const COOKER_VERSION: u32 = 15;
+// v16: Real shader default_render_state / @lock_static_switches resolution and cook-time ghost texture cleanup.
+pub const COOKER_VERSION: u32 = 16;
 pub mod map;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
@@ -184,7 +188,17 @@ pub fn record_rule_hash(
         )
     } else if record.kind == ResourceKind::Material && !record.is_builtin {
         let graph = MaterialInheritanceGraph::from_store(store)?;
-        Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
+        let mat_hash = graph.effective_source_hash(record.uid)?;
+        let shader_hash = graph
+            .root_shader_uid(record.uid)
+            .ok()
+            .and_then(|suid| {
+                store_registry(store)
+                    .ok()
+                    .and_then(|reg| shader_material_hints_from_store(store, &reg, suid).source_hash)
+            })
+            .unwrap_or_default();
+        Ok(format!("mat2:{mat_hash}:{shader_hash}"))
     } else {
         Ok(native_rule_hash(record.kind))
     }
@@ -214,7 +228,11 @@ pub fn cook_record_uncached(
     }
     if record.meta_file.is_none() && record.kind == ResourceKind::Material {
         let graph = MaterialInheritanceGraph::from_store(store)?;
-        let resolved = graph.resolve(record.uid, MaterialRenderState::default(), |_| false)?;
+        let registry = store_registry(store)?;
+        let (mut resolved, hints) = graph.resolve_with_hints(record.uid, |shader_uid| {
+            shader_material_hints_from_store(store, &registry, shader_uid)
+        })?;
+        strip_ghost_textures_for_cook(&mut resolved, &hints);
         return Ok(CookedAsset::Material(resolved));
     }
     let src_bytes = store.read_file(&record.source_file)?;
@@ -438,7 +456,7 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
                             record.source_file
                         ))
                     })?;
-                    let mat = mat_entry.resolve(|image| {
+                    let mut mat = mat_entry.resolve(|image| {
                         let idx = image as u32;
                         model_meta
                             .sub_assets
@@ -446,6 +464,9 @@ fn cook_record_with_bytes<T: AsRef<[u8]>>(
                             .find(|s| s.kind == ResourceKind::Texture && s.source_index == idx)
                             .map(|s| s.extracted_to.unwrap_or(s.uid))
                     });
+                    if let Some(hints) = ShaderMaterialHints::for_builtin(mat.shader_uid) {
+                        strip_ghost_textures_for_cook(&mut mat, &hints);
+                    }
                     Ok(CookedAsset::Material(mat))
                 }
                 ResourceKind::Texture => {
@@ -780,7 +801,15 @@ impl<'a> LazyCooker<'a> {
             )
         } else if record.kind == ResourceKind::Material && !record.is_builtin {
             let graph = MaterialInheritanceGraph::from_files(self.files)?;
-            Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
+            let mat_hash = graph.effective_source_hash(record.uid)?;
+            let shader_hash = graph
+                .root_shader_uid(record.uid)
+                .ok()
+                .and_then(|suid| {
+                    shader_material_hints_from_files(self.files, self.registry, suid).source_hash
+                })
+                .unwrap_or_default();
+            Ok(format!("mat2:{mat_hash}:{shader_hash}"))
         } else {
             Ok(native_rule_hash(record.kind))
         }
@@ -907,7 +936,10 @@ impl<'a> LazyCooker<'a> {
         }
         if record.meta_file.is_none() && record.kind == ResourceKind::Material {
             let graph = MaterialInheritanceGraph::from_files(self.files)?;
-            let resolved = graph.resolve(record.uid, MaterialRenderState::default(), |_| false)?;
+            let (mut resolved, hints) = graph.resolve_with_hints(record.uid, |shader_uid| {
+                shader_material_hints_from_files(self.files, self.registry, shader_uid)
+            })?;
+            strip_ghost_textures_for_cook(&mut resolved, &hints);
             return Ok(CookedAsset::Material(resolved));
         }
         let src_bytes = self
@@ -1768,6 +1800,98 @@ id=1
             .unwrap();
         assert_eq!(resolved.params.get("roughness"), Some(&ParamValue::F32(0.75)));
         assert_eq!(resolved.params.get("metallic"), Some(&ParamValue::F32(0.8)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cook_material_inherits_shader_defaults_and_strips_ghost_textures() {
+        use crate::material_v2::MaterialTomlV2;
+        use falx_runtime::fileloader::material_v2::{
+            MaterialBlendMode, MaterialCullMode, MaterialRenderStateOverrides,
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "falx-cook-shader-hints-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("assets/shaders")).unwrap();
+        fs::create_dir_all(root.join("assets/materials")).unwrap();
+
+        let shader_wesl = r#"
+@shader(shading_model(default_lit), blend(blend), cull(none), depth_write(false), queue_offset(7))
+@material_params
+struct MaterialParams {
+    tint: vec4<f32>,
+};
+@material_texture
+@bind_keyword(USE_ALBEDO)
+var albedo_map: texture_2d<f32>;
+@keyword
+override USE_ALBEDO: bool = false;
+"#;
+        fs::write(root.join("assets/shaders/water.wesl"), shader_wesl).unwrap();
+        fs::write(
+            root.join("assets/shaders/water.shader.toml"),
+            "name = \"Water\"\nsource = \"water.wesl\"\n",
+        )
+        .unwrap();
+        let store = DiskWorkspaceStore::new(&root).unwrap();
+        let (reg0, _) = scan_store(&store).unwrap();
+        let shader_uid = reg0
+            .records
+            .values()
+            .find(|r| r.source_file == "assets/shaders/water.shader.toml")
+            .unwrap()
+            .uid;
+
+        let mat_uid = AssetUid::deterministic("test", "/assets/materials/water");
+        let ghost_tex = AssetUid::deterministic("test", "/assets/textures/ghost_coat");
+        let mat = MaterialTomlV2 {
+            schema_version: 2,
+            uid: mat_uid,
+            shader: Some(shader_uid),
+            parent: None,
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::new(),
+            textures: BTreeMap::from([
+                ("albedo_map".into(), Some(ghost_tex)),
+                ("coat_map".into(), Some(ghost_tex)),
+            ]),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+        fs::write(
+            root.join("assets/materials/water.material.toml"),
+            mat.to_toml_bytes().unwrap(),
+        )
+        .unwrap();
+
+        let (reg, _) = scan_store(&store).unwrap();
+        let rec = reg.get(mat_uid).unwrap();
+        let CookedAsset::Material(cooked) =
+            cook_record_uncached(&store, rec, CookPlatform::Web).unwrap()
+        else {
+            panic!("expected cooked material");
+        };
+        assert_eq!(cooked.render_state.blend, MaterialBlendMode::Blend);
+        assert_eq!(cooked.render_state.cull, MaterialCullMode::None);
+        assert!(!cooked.render_state.depth_write);
+        assert_eq!(cooked.render_state.queue_offset, 7);
+        assert!(
+            !cooked.textures.contains_key("coat_map"),
+            "undeclared glTF ghost texture must be stripped at cook time: {:?}",
+            cooked.textures
+        );
+        assert!(
+            cooked.textures.contains_key("albedo_map"),
+            "declared texture slot must be retained: {:?}",
+            cooked.textures
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

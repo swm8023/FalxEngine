@@ -681,14 +681,22 @@ pub fn compile_prepared_shader(
 
             let all_bindings = merge_stage_bindings(&vs.bindings, fs.as_ref().map(|f| f.bindings.as_slice()));
             let is_transparent = pass.default_render_state.blend.is_transparent();
-            let caps: ShaderCapabilities =
-                reflect_variant_capabilities(&parsed, &vs, fs.as_ref(), &merged, is_transparent, false);
+            let is_skinned = pass.pass_name == "velocity_skinned";
+            let caps: ShaderCapabilities = reflect_variant_capabilities(
+                &parsed,
+                &vs,
+                fs.as_ref(),
+                &merged,
+                is_transparent,
+                is_skinned,
+            );
 
             // Dynamic pass role refinement for alpha-masked geometric passes
             let resolved_role = match pass.pass_name.as_str() {
                 "shadow" if caps.has_alpha_clip => "shadow_mask".to_owned(),
                 "pre_depth" if caps.has_alpha_clip => "pre_depth_mask".to_owned(),
                 "velocity" if caps.has_alpha_clip => "velocity_mask".to_owned(),
+                "velocity_skinned" if caps.has_alpha_clip => "velocity_skinned_mask".to_owned(),
                 "planar" if caps.has_alpha_clip => "pre_depth_planar_mask".to_owned(),
                 _ => pass.role.clone(),
             };

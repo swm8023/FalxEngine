@@ -258,8 +258,8 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
     async loadEditorShaders() {
       await request("library");
     },
-    async patchEditorShader(uid: string) {
-      await request("patch_shader", [uid]);
+    async patchEditorShader(uid: string, variantsJson?: string) {
+      await request("patch_shader", variantsJson ? [uid, variantsJson] : [uid]);
     },
     begin: () => { sendHost("ready"); frame(); },
     dispose: () => {

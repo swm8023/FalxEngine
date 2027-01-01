@@ -2171,10 +2171,66 @@ impl ProjectServer {
         }
     }
 
+    fn parse_extra_variants_param(
+        params: &HashMap<String, String>,
+    ) -> std::result::Result<
+        Vec<BTreeMap<String, falx_runtime::fileloader::shader::VariantValue>>,
+        (u16, String),
+    > {
+        use falx_runtime::fileloader::shader::VariantValue;
+        let Some(raw) = params.get("variants").filter(|s| !s.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        if raw.len() > 4096 {
+            return Err((400, "variants query parameter exceeds 4096 bytes".into()));
+        }
+        let val: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| (400, format!("invalid variants JSON: {e}")))?;
+        let parse_obj = |obj: &serde_json::Map<String, serde_json::Value>| -> std::result::Result<
+            BTreeMap<String, VariantValue>,
+            (u16, String),
+        > {
+            let mut out = BTreeMap::new();
+            for (k, v) in obj {
+                let parsed = match v {
+                    serde_json::Value::Bool(b) => VariantValue::Bool(*b),
+                    serde_json::Value::Number(n) => {
+                        let Some(i) = n.as_i64().and_then(|v| i32::try_from(v).ok()) else {
+                            return Err((400, format!("invalid integer variant value for '{k}'")));
+                        };
+                        VariantValue::Int(i)
+                    }
+                    serde_json::Value::String(s) => VariantValue::Enum(s.clone()),
+                    _ => return Err((400, format!("unsupported variant value type for '{k}'"))),
+                };
+                out.insert(k.clone(), parsed);
+            }
+            Ok(out)
+        };
+        match &val {
+            serde_json::Value::Object(obj) => Ok(vec![parse_obj(obj)?]),
+            serde_json::Value::Array(arr) => {
+                if arr.len() > 8 {
+                    return Err((400, "variants array exceeds 8 entries".into()));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(obj) = item.as_object() else {
+                        return Err((400, "variants array entries must be JSON objects".into()));
+                    };
+                    out.push(parse_obj(obj)?);
+                }
+                Ok(out)
+            }
+            _ => Err((400, "variants must be a JSON object or array of objects".into())),
+        }
+    }
+
     fn resolve_shader_compile_request(
         &self,
         uid: AssetUid,
         target: export::Target,
+        extra_variants: &[BTreeMap<String, falx_runtime::fileloader::shader::VariantValue>],
     ) -> std::result::Result<
         (
             String,
@@ -2183,6 +2239,7 @@ impl ProjectServer {
         ),
         (u16, String),
     > {
+        use falx_runtime::fileloader::shader::VariantValue;
         let registry = self.state.read().unwrap().registry.clone();
         let manifest_path = if uid == falx_runtime::fileloader::uid::builtin_uids::lit_shader() {
             project_assets::LIT.to_owned()
@@ -2203,7 +2260,7 @@ impl ProjectServer {
             None,
         )
         .map_err(|e| (500, format!("collect shader requests failed: {e}")))?;
-        let req = requests
+        let mut req = requests
             .into_iter()
             .find(|r| r.manifest_path == manifest_path)
             .unwrap_or_else(|| falx_shader_build::v2::ShaderCompileRequestV2 {
@@ -2212,6 +2269,16 @@ impl ProjectServer {
                 platform: Some(target.name().to_owned()),
                 quality: None,
             });
+        for extra in extra_variants {
+            if !req.variant_sets.contains(extra) {
+                req.variant_sets.push(extra.clone());
+            }
+            let mut clipped = extra.clone();
+            clipped.insert("USE_PLANAR_CLIP".into(), VariantValue::Bool(true));
+            if !req.variant_sets.contains(&clipped) {
+                req.variant_sets.push(clipped);
+            }
+        }
         Ok((manifest_path, sources, req))
     }
 
@@ -2230,10 +2297,15 @@ impl ProjectServer {
         let Ok(uid) = AssetUid::parse(uid_str) else {
             return HttpResponse::text(400, format!("invalid shader uid: {uid_str}"));
         };
-        let (manifest_path, sources, req) = match self.resolve_shader_compile_request(uid, target) {
+        let extra_variants = match Self::parse_extra_variants_param(&params) {
             Ok(v) => v,
             Err((status, msg)) => return HttpResponse::text(status, msg),
         };
+        let (manifest_path, sources, req) =
+            match self.resolve_shader_compile_request(uid, target, &extra_variants) {
+                Ok(v) => v,
+                Err((status, msg)) => return HttpResponse::text(status, msg),
+            };
         let started = std::time::Instant::now();
         match crate::shader_cook::single(
             &self.workspace_root,
@@ -2325,7 +2397,9 @@ impl ProjectServer {
             }
         }
         // The shared include tree can change without touching project sources.
-        // Keep engine paths out of the project file list sent to the inspector.
+        // Emit a dedicated `engine_fingerprint` so native editors detect built-in shader edits
+        // without polluting the project `wesl_hashes` list sent to the inspector.
+        let mut engine_digest_input = Vec::new();
         if let Ok(engine) = DiskWorkspaceStore::new(self.workspace_root.join("engine/assets/shaders"))
             && let Ok(files) = engine.list_files()
         {
@@ -2333,13 +2407,17 @@ impl ProjectServer {
                 if (rel.ends_with(".wesl") || rel.ends_with(".shader.toml"))
                     && let Ok(hash) = engine.file_hash_prefix(&rel)
                 {
-                    digest_input.extend_from_slice(format!("engine/{rel}={hash}\n").as_bytes());
+                    let line = format!("engine/{rel}={hash}\n");
+                    digest_input.extend_from_slice(line.as_bytes());
+                    engine_digest_input.extend_from_slice(line.as_bytes());
                 }
             }
         }
         let fingerprint = hex_encode(&sha256(&digest_input)[..16]);
+        let engine_fingerprint = hex_encode(&sha256(&engine_digest_input)[..16]);
         let mut payload = serde_json::json!({
             "fingerprint": fingerprint,
+            "engine_fingerprint": engine_fingerprint,
             "project_revision": self.state.read().unwrap().revision,
         });
         let params = parse_query(query);
@@ -2362,10 +2440,11 @@ impl ProjectServer {
             "vulkan" => export::Target::Vulkan,
             _ => return HttpResponse::text(400, "unknown shader target"),
         };
-        let (manifest_path, sources, req) = match self.resolve_shader_compile_request(uid, target) {
-            Ok(v) => v,
-            Err((status, msg)) => return HttpResponse::text(status, msg),
-        };
+        let (manifest_path, sources, req) =
+            match self.resolve_shader_compile_request(uid, target, &[]) {
+                Ok(v) => v,
+                Err((status, msg)) => return HttpResponse::text(status, msg),
+            };
         match crate::shader_cook::single(
             &self.workspace_root,
             &self.store,
@@ -3058,7 +3137,11 @@ impl ProjectServer {
             let Ok(uid) = AssetUid::parse(uid) else {
                 return HttpResponse::text(400, "invalid shader uid");
             };
-            match self.resolve_shader_compile_request(uid, export::Target::Web) {
+            let extra_variants = match Self::parse_extra_variants_param(&params) {
+                Ok(v) => v,
+                Err((status, msg)) => return HttpResponse::text(status, msg),
+            };
+            match self.resolve_shader_compile_request(uid, export::Target::Web, &extra_variants) {
                 Ok((_, sources, req)) => Some((sources, vec![req])),
                 Err((status, message)) => return HttpResponse::text(status, message),
             }
@@ -4269,10 +4352,33 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
         assert!(insp_json["ui_schema"]["params"].as_array().unwrap().len() == 1);
         assert!(insp_json["audit"]["total_variants"].as_u64().unwrap() >= 1);
 
-        // 3. Watch endpoint changes fingerprint when `.wesl` is edited; broken `.wesl` returns 422 structured diagnostic.
+        // 3. Watch endpoint exposes engine_fingerprint and changes fingerprint when `.wesl` is edited; broken `.wesl` returns 422 structured diagnostic.
         let w1: serde_json::Value =
             serde_json::from_slice(&srv.api_watch_shaders(None).body).unwrap();
         let fp1 = w1["fingerprint"].as_str().unwrap().to_owned();
+        let engine_fp1 = w1["engine_fingerprint"].as_str().unwrap().to_owned();
+        assert!(!engine_fp1.is_empty(), "watch must emit non-empty engine_fingerprint");
+
+        // 3b. On-demand single-variant compile accepts transient unsaved `variants` JSON override.
+        let extra_var_res = srv.api_compile_single_shader(Some(&format!(
+            "uid={}&target=web&variants=%7B%22USE_ALPHA_MASK%22%3Atrue%7D",
+            shader_uid.to_canonical()
+        )));
+        assert_eq!(
+            extra_var_res.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&extra_var_res.body)
+        );
+        let extra_patch = ShaderLibraryV2::decode(&extra_var_res.body).unwrap();
+        assert!(
+            extra_patch.shaders[0].variants.iter().any(|v| {
+                v.pass == "forward"
+                    && v.values.get("USE_ALPHA_MASK")
+                        == Some(&falx_runtime::fileloader::shader::VariantValue::Bool(true))
+            }),
+            "on-demand variants param must compile requested unsaved keyword combination"
+        );
         let broken_wesl = good_wesl.replace("mat.base_color.rgb", "mat.nonexistent_field.rgb");
         fs::write(
             proj_dir.join("assets/shaders/test_custom.wesl"),

@@ -6,7 +6,7 @@ use falx_build::{
     import_gltf::import_gltf,
     material_v2::{
         MATERIAL_TOML_SCHEMA_V2, MaterialInheritanceGraph, MaterialTomlV2,
-        convert_v1_material_toml_to_v2, is_v2_material_toml,
+        convert_v1_material_toml_to_v2, is_v2_material_toml, shader_material_hints_from_files,
     },
     mesh_source::{model_path, refresh_definitions},
     meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta, TextureType},
@@ -17,9 +17,7 @@ use falx_build::{
 use falx_runtime::{
     fileloader::{
         cooked::{CookedAsset, CookedPixelFormat, TextureAsset},
-        material_v2::{
-            MaterialRenderState, MaterialRenderStateOverrides, ParamValue, ResolvedMaterialV2,
-        },
+        material_v2::{MaterialRenderStateOverrides, ParamValue, ResolvedMaterialV2},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     filesystem::validate_path,
@@ -459,13 +457,21 @@ pub fn inspect_material_v2(
     )?;
     let authoring = read_material_toml(project, uid)?;
     let graph = MaterialInheritanceGraph::from_files(&project.files)?;
-    let resolved = graph.resolve(uid, MaterialRenderState::default(), |_| false)?;
+    let (resolved, hints) = graph.resolve_with_hints(uid, |shader_uid| {
+        shader_material_hints_from_files(&project.files, &project.registry, shader_uid)
+    })?;
     let parent_resolved = match authoring.parent {
-        Some(puid) => Some(graph.resolve(puid, MaterialRenderState::default(), |_| false)?),
+        Some(puid) => Some(
+            graph
+                .resolve_with_hints(puid, |shader_uid| {
+                    shader_material_hints_from_files(&project.files, &project.registry, shader_uid)
+                })?
+                .0,
+        ),
         None => None,
     };
     let chain_uids = graph.inheritance_chain(uid)?;
-    let mut effective_lock = false;
+    let mut effective_lock = chain_uids.len() > 1 && hints.lock_static_switches;
     let mut inheritance_chain = Vec::with_capacity(chain_uids.len());
     for (idx, cid) in chain_uids.iter().copied().enumerate() {
         let locked = graph
@@ -540,49 +546,6 @@ pub fn inspect_material_v2(
     })
 }
 
-/// Extracts an explicit `domain(...)` annotation from a WESL `@shader(...)` header if present.
-fn parse_wesl_shader_domain(
-    src: &str,
-) -> Option<falx_runtime::fileloader::shader_v2::ShaderDomain> {
-    use falx_runtime::fileloader::shader_v2::ShaderDomain;
-    let mut rest = src;
-    while let Some(idx) = rest.find("@shader") {
-        rest = &rest[idx + "@shader".len()..];
-        let trimmed = rest.trim_start();
-        let Some(after_open) = trimmed.strip_prefix('(') else {
-            continue;
-        };
-        let mut depth = 1usize;
-        let mut end = None;
-        for (i, ch) in after_open.char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let body = end.map_or(after_open, |i| &after_open[..i]);
-        if let Some(d_idx) = body.find("domain") {
-            let after_dom = body[d_idx + "domain".len()..].trim_start();
-            if let Some(inner) = after_dom.strip_prefix('(')
-                && let Some(close) = inner.find(')')
-            {
-                let ident = inner[..close].trim().trim_matches('"').trim_matches('\'');
-                if let Some(dom) = ShaderDomain::parse_name(ident) {
-                    return Some(dom);
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Resolves the `ShaderDomain` of `shader_uid` and rejects any non-`Surface` shader
 /// from being assigned to a 3D surface material.
 pub fn validate_material_shader_domain(
@@ -635,47 +598,8 @@ pub fn validate_material_shader_domain(
         )));
     }
 
-    let mut domain = ShaderDomain::Surface;
-    if let Some(raw) = project.files.get(&rec.source_file)
-        && let Ok(text) = std::str::from_utf8(raw)
-    {
-        if rec.source_file.ends_with(".wesl") {
-            if let Some(parsed) = parse_wesl_shader_domain(text) {
-                domain = parsed;
-            }
-        } else if let Ok(val) = toml::from_str::<toml::Value>(text) {
-            if let Some(dom_str) = val.get("domain").and_then(toml::Value::as_str)
-                && let Some(parsed) = ShaderDomain::parse_name(dom_str)
-            {
-                domain = parsed;
-            } else if let Some(src_rel) = val.get("source").and_then(toml::Value::as_str) {
-                let normalized = src_rel.replace('\\', "/");
-                let resolved_wesl = if project.files.contains_key(&normalized) {
-                    Some(normalized)
-                } else if let Some((parent, _)) = rec.source_file.rsplit_once('/') {
-                    let candidate = format!("{parent}/{normalized}");
-                    project.files.contains_key(&candidate).then_some(candidate)
-                } else {
-                    None
-                };
-                if let Some(wesl_path) = resolved_wesl
-                    && let Some(wesl_bytes) = project.files.get(&wesl_path)
-                    && let Ok(wesl_text) = std::str::from_utf8(wesl_bytes)
-                    && let Some(parsed) = parse_wesl_shader_domain(wesl_text)
-                {
-                    domain = parsed;
-                }
-            } else if let Some(passes) = val.get("passes").and_then(toml::Value::as_table) {
-                let roles: Vec<&str> = passes
-                    .values()
-                    .filter_map(|p| p.get("role").and_then(toml::Value::as_str))
-                    .collect();
-                if !roles.is_empty() {
-                    domain = ShaderDomain::infer_from_roles(&roles);
-                }
-            }
-        }
-    }
+    let hints = shader_material_hints_from_files(&project.files, &project.registry, shader_uid);
+    let domain = hints.domain;
 
     if !domain.is_surface() {
         return Err(Error(format!(
@@ -711,12 +635,16 @@ pub fn update_material_asset_cascade(
     let mut trial_files = project.files.clone();
     trial_files.insert(rec.source_file.clone(), bytes.clone());
     let graph = MaterialInheritanceGraph::from_files(&trial_files)?;
-    let cooked = graph.resolve(uid, MaterialRenderState::default(), |_| false)?;
+    let (cooked, _) = graph.resolve_with_hints(uid, |shader_uid| {
+        shader_material_hints_from_files(&trial_files, &project.registry, shader_uid)
+    })?;
     validate_material_shader_domain(project, cooked.shader_uid)?;
     let descendants = graph.reverse_dependents(uid);
     let mut cascade = Vec::with_capacity(descendants.len());
     for desc_uid in &descendants {
-        let resolved_desc = graph.resolve(*desc_uid, MaterialRenderState::default(), |_| false)?;
+        let (resolved_desc, _) = graph.resolve_with_hints(*desc_uid, |shader_uid| {
+            shader_material_hints_from_files(&trial_files, &project.registry, shader_uid)
+        })?;
         cascade.push((*desc_uid, CookedAsset::Material(resolved_desc)));
     }
     project.update_native_asset_file(uid, rec.source_file, bytes)?;

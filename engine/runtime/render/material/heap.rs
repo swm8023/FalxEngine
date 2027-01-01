@@ -379,13 +379,34 @@ impl MaterialBindGroupCache {
     /// Removes any cached `@group(1)` BindGroups referencing `tex_uid` and returns their RHI
     /// binding handles so the caller can retire them safely after in-flight frames complete.
     pub fn invalidate_texture_groups(&mut self, tex_uid: AssetUid) -> Vec<gfx::Bindings> {
+        self.invalidate_texture_groups_matching(tex_uid, None)
+    }
+
+    /// Removes cached `@group(1)` BindGroups referencing an older version of `tex_uid` (keeping
+    /// groups already referencing `keep_version`) and returns their RHI binding handles for retirement.
+    pub fn invalidate_stale_texture_groups(
+        &mut self,
+        tex_uid: AssetUid,
+        keep_version: u64,
+    ) -> Vec<gfx::Bindings> {
+        self.invalidate_texture_groups_matching(tex_uid, Some(keep_version))
+    }
+
+    fn invalidate_texture_groups_matching(
+        &mut self,
+        tex_uid: AssetUid,
+        keep_version: Option<u64>,
+    ) -> Vec<gfx::Bindings> {
         let doomed: Vec<MaterialGroupV2Key> = self
             .groups
             .keys()
             .filter(|k| {
-                k.slots
-                    .iter()
-                    .any(|(_, s)| matches!(s, MaterialSlotKey::Texture(t, _) if *t == tex_uid))
+                k.slots.iter().any(|(_, s)| match s {
+                    MaterialSlotKey::Texture(t, ver) if *t == tex_uid => {
+                        keep_version.is_none_or(|keep| *ver != keep)
+                    }
+                    _ => false,
+                })
             })
             .cloned()
             .collect();
@@ -966,11 +987,17 @@ mod tests {
         assert!(gh1.same_resource(&gh2));
         assert_eq!(sort_h1, sort_h2);
 
-        // Hot-swapping texture invalidates BindGroup via monotonic version.
+        // Hot-swapping texture invalidates BindGroup via monotonic version AND evicts stale groups.
+        let cached_before_swap = cache.material_group_cache_len();
         store.upsert_texture(tex_uid, make_tex([0, 255, 0, 255]));
         let (ga2, _, _) = cache
             .material_v2_group(&device, &store, uid_a, &layout, &g1_layout, &group1_bindings)
             .unwrap();
         assert!(!ga.same_resource(&ga2));
+        assert_eq!(
+            cache.material_group_cache_len(),
+            cached_before_swap,
+            "hot-swapping texture must evict stale BindGroup entries instead of leaking them"
+        );
     }
 }

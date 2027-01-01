@@ -85,10 +85,20 @@ pub fn synthesize_surface_passes(
             .to_owned()
     };
 
-    let cutout_eval = if has_alpha_clip {
-        format!("let alpha_val = {user_module_path}::eval_alpha_clip(fin, mat);")
+    let cutout_discard = if has_alpha_clip {
+        format!(
+            "let alpha_val = {user_module_path}::eval_alpha_clip(fin, mat);\n\
+             if (alpha_val < 0.5) {{\n\
+                 discard;\n\
+             }}"
+        )
     } else {
-        format!("let alpha_val = {user_module_path}::eval_surface(fin, mat).alpha;")
+        format!(
+            "let surface = {user_module_path}::eval_surface(fin, mat);\n\
+             if (surface.alpha < surface.alpha_cutoff) {{\n\
+                 discard;\n\
+             }}"
+        )
     };
 
     let sm_u32 = parsed.shading_model as u32;
@@ -294,10 +304,7 @@ fn falx_shadow_fs(v: FalxShadowVarying, @builtin(front_facing) front_facing: boo
         let obj = objects[v.draw_ids.x];
         let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
         let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
-        {cutout_eval}
-        if (alpha_val < 0.5) {{
-            discard;
-        }}
+        {cutout_discard}
     }}
 }}
 "#
@@ -360,10 +367,7 @@ fn falx_pre_depth_fs(v: FalxDepthVarying, @builtin(front_facing) front_facing: b
         let obj = objects[v.draw_ids.x];
         let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
         let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
-        {cutout_eval}
-        if (alpha_val < 0.5) {{
-            discard;
-        }}
+        {cutout_discard}
     }}
 }}
 "#
@@ -430,10 +434,7 @@ fn falx_velocity_fs(v: FalxVelocityVarying, @builtin(front_facing) front_facing:
     if (USE_ALPHA_MASK) {{
         let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
         let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
-        {cutout_eval}
-        if (alpha_val < 0.5) {{
-            discard;
-        }}
+        {cutout_discard}
     }}
     if (!object_has_prev_transform(obj) || v.old_clip.w <= 0.00001) {{
         return vec4<f32>(0.0);
@@ -473,16 +474,12 @@ fn falx_velocity_fs(v: FalxVelocityVarying, @builtin(front_facing) front_facing:
 
         // 6. PLANAR DEPTH PASS
         let planar_wesl = format!(
-            r#"import falx::scene_common::{{Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent, outside_planar_clip}};
+            r#"import falx::scene_common::{{PlanarDepthView, Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent, outside_planar_clip}};
 import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
 import {user_module_path};
 
 override USE_ALPHA_MASK: bool = false;
 
-struct PlanarDepthView {{
-    vp: mat4x4<f32>,
-    clip_plane: vec4<f32>,
-}};
 @group(0) @binding(0) var<uniform> planar_geometry: PlanarDepthView;
 
 @group(2) @binding(0) var<storage, read> objects: array<Object>;
@@ -527,10 +524,7 @@ fn falx_planar_fs(v: FalxPlanarVarying, @builtin(front_facing) front_facing: boo
         let obj = objects[v.draw_ids.x];
         let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
         let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
-        {cutout_eval}
-        if (alpha_val < 0.5) {{
-            discard;
-        }}
+        {cutout_discard}
     }}
 }}
 "#
@@ -567,11 +561,8 @@ fn falx_planar_fs(v: FalxPlanarVarying, @builtin(front_facing) front_facing: boo
         let extra_wesl = format!(
             r#"import falx::scene_common::{{View, Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent}};
 import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
+import falx::passes::{{view, objects}};
 import {user_module_path};
-
-@group(0) @binding(0) var<uniform> view: View;
-
-@group(2) @binding(0) var<storage, read> objects: array<Object>;
 
 struct FalxExtraVarying {{
     @invariant @builtin(position) clip_pos: vec4<f32>,

@@ -1126,6 +1126,7 @@ pub fn effective_layout_groups_v2(role: &str, bindings: &[Binding]) -> Vec<Vec<E
         | "pre_depth_planar_mask"
         | "velocity_opaque"
         | "velocity_skinned_opaque"
+        | "velocity_skinned_mask"
         | "velocity_mask" => (
             CANONICAL_V2_PREPASS_GROUP0,
             CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2,

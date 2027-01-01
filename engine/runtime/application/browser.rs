@@ -993,8 +993,9 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
                 let (library, index, pipelines) = candidate;
                 match s.pbr.prepare_replacement(device, render_shaders(library), &frame, index, pipelines) {
                     Ok(true) => {
-                        s.pbr_shaders = s.replacement.take().unwrap().0;
-                        s.pbr.reset_shaders();
+                        let (library, index, pipelines) = *s.replacement.take().unwrap();
+                        s.pbr_shaders = library;
+                        s.pbr.install_prepared_replacement(device, index, pipelines);
                     }
                     Ok(false) => {} // The active library continues drawing below.
                     Err(e) => {

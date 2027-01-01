@@ -1389,6 +1389,13 @@ impl gpu::Device for WgpuDevice {
         Ok(pipeline)
     }
 
+    fn clear_pipeline_cache(&self) {
+        let mut cache = self.cache.borrow_mut();
+        cache.jobs.clear();
+        cache.graphics.clear();
+        cache.compute.clear();
+    }
+
     fn queue(&self) -> &dyn gpu::Queue {
         self
     }

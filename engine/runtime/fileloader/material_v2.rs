@@ -455,6 +455,21 @@ impl ResolvedMaterialV2 {
     pub fn resolve_chain<'a, F>(
         leaf_uid: AssetUid,
         default_render_state: MaterialRenderState,
+        load: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(AssetUid) -> Result<&'a MaterialAssetV2>,
+    {
+        Self::resolve_chain_with_options(leaf_uid, default_render_state, false, load)
+    }
+
+    /// Resolves a multi-level inheritance chain (`root master -> ... -> leaf`) with cycle detection,
+    /// shader default render state, and strict `lock_static_switches` enforcement from both the
+    /// root shader (`@lock_static_switches`) and any ancestor material across all child depths.
+    pub fn resolve_chain_with_options<'a, F>(
+        leaf_uid: AssetUid,
+        default_render_state: MaterialRenderState,
+        shader_locks_switches: bool,
         mut load: F,
     ) -> Result<Self>
     where
@@ -487,7 +502,7 @@ impl ResolvedMaterialV2 {
         let shader_uid = root
             .shader
             .ok_or_else(|| Error("root master material missing shader uid".into()))?;
-        let mut locked_by_ancestor = false;
+        let mut locked_by_ancestor = shader_locks_switches;
         let mut render_state = default_render_state;
         let mut keywords: BTreeMap<String, VariantValue> = BTreeMap::new();
         let mut params: BTreeMap<String, ParamValue> = BTreeMap::new();
@@ -499,7 +514,7 @@ impl ResolvedMaterialV2 {
                 for (k, v) in &mat.keyword_overrides {
                     if keywords.get(k) != Some(v) {
                         return Err(Error(format!(
-                            "cannot override static keyword '{k}': ancestor locked static switches"
+                            "cannot override static keyword '{k}': ancestor or shader locked static switches"
                         )));
                     }
                 }
@@ -508,7 +523,7 @@ impl ResolvedMaterialV2 {
                         || child_blend.is_transparent() != render_state.blend.is_transparent())
                 {
                     return Err(Error(
-                        "cannot override compile-time alpha_mode: ancestor locked static switches"
+                        "cannot override compile-time alpha_mode: ancestor or shader locked static switches"
                             .into(),
                     ));
                 }
@@ -948,5 +963,70 @@ mod tests {
         assert_eq!(removed, vec!["detail_map".to_string()]);
         assert!(mat.texture_overrides.contains_key("albedo_map"));
         assert!(!mat.texture_overrides.contains_key("detail_map"));
+    }
+
+    #[test]
+    fn shader_lock_static_switches_enforced_across_three_level_chain_and_blend() {
+        let shader = builtin_uids::lit_shader();
+        let root_uid = AssetUid::deterministic("test", "/assets/mat/sh_lock_root");
+        let mid_uid = AssetUid::deterministic("test", "/assets/mat/sh_lock_mid");
+        let leaf_uid = AssetUid::deterministic("test", "/assets/mat/sh_lock_leaf");
+
+        let mut root = MaterialAssetV2::master(shader);
+        root.keyword_overrides
+            .insert("USE_WIND".into(), VariantValue::Bool(false));
+
+        // 1. Intermediate child overriding static keyword under shader-level lock must fail even when leaf has no overrides.
+        let mut mid_kw = MaterialAssetV2::child(root_uid);
+        mid_kw
+            .keyword_overrides
+            .insert("USE_WIND".into(), VariantValue::Bool(true));
+        let leaf = MaterialAssetV2::child(mid_uid);
+        let store_kw = HashMap::from([
+            (root_uid, root.clone()),
+            (mid_uid, mid_kw),
+            (leaf_uid, leaf.clone()),
+        ]);
+        let err = ResolvedMaterialV2::resolve_chain_with_options(
+            leaf_uid,
+            MaterialRenderState::default(),
+            true,
+            |id| store_kw.get(&id).ok_or_else(|| Error("missing".into())),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("locked static switches"), "{err}");
+
+        // 2. Intermediate child changing compile-time blend (Opaque -> Mask) under shader-level lock must fail.
+        let mut mid_blend = MaterialAssetV2::child(root_uid);
+        mid_blend.render_state_overrides.blend = Some(MaterialBlendMode::Mask);
+        let store_blend = HashMap::from([
+            (root_uid, root.clone()),
+            (mid_uid, mid_blend),
+            (leaf_uid, leaf.clone()),
+        ]);
+        let err = ResolvedMaterialV2::resolve_chain_with_options(
+            leaf_uid,
+            MaterialRenderState::default(),
+            true,
+            |id| store_blend.get(&id).ok_or_else(|| Error("missing".into())),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("locked static switches"), "{err}");
+
+        // 3. Valid dynamic param override on 3-level chain under shader-level lock succeeds and propagates lock flag.
+        let mut mid_ok = MaterialAssetV2::child(root_uid);
+        mid_ok
+            .param_overrides
+            .insert("roughness".into(), ParamValue::F32(0.3));
+        let store_ok = HashMap::from([(root_uid, root), (mid_uid, mid_ok), (leaf_uid, leaf)]);
+        let resolved = ResolvedMaterialV2::resolve_chain_with_options(
+            leaf_uid,
+            MaterialRenderState::default(),
+            true,
+            |id| store_ok.get(&id).ok_or_else(|| Error("missing".into())),
+        )
+        .unwrap();
+        assert!(resolved.lock_static_switches);
+        assert_eq!(resolved.params.get("roughness"), Some(&ParamValue::F32(0.3)));
     }
 }

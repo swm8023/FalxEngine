@@ -4,17 +4,19 @@
 
 use crate::legacy_v1_toml::{LEGACY_IDENTITY_UV, LegacyMaterialV1Data, MaterialToml};
 use crate::meta::TextureType;
+use crate::registry::AssetRegistry;
 use crate::store::WorkspaceStore;
 use falx_runtime::{
     fileloader::{
         cooked::AlphaMode,
         material_v2::{
-            MATERIAL_V2_VERSION, MaterialAssetV2, MaterialBlendMode, MaterialCullMode,
-            MaterialRenderState, MaterialRenderStateOverrides, MaterialSamplerDesc, ParamValue,
-            ResolvedMaterialV2,
+            DepthCompareOp, MATERIAL_V2_VERSION, MaterialAssetV2, MaterialBlendMode,
+            MaterialCullMode, MaterialRenderState, MaterialRenderStateOverrides,
+            MaterialSamplerDesc, ParamValue, ResolvedMaterialV2,
         },
         shader::VariantValue,
-        uid::{AssetUid, builtin_uids},
+        shader_v2::ShaderDomain,
+        uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
         Error, Result,
@@ -209,6 +211,594 @@ pub fn record_v2_texture_usage(mat: &MaterialTomlV2, usages: &mut BTreeMap<Asset
     }
 }
 
+/// Lightweight shader texture declaration metadata parsed from `.wesl` / built-in shaders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderTextureSlotHint {
+    pub name: String,
+    pub bind_keyword: Option<String>,
+    pub required_keyword_eq: Option<(String, VariantValue)>,
+}
+
+/// Lightweight shader metadata extracted without full WGSL/SPIR-V compilation so Material 2.0
+/// inheritance resolution, Cook ghost-texture stripping, and Editor validation all honor the
+/// real shader `@shader(...)` defaults, `@lock_static_switches`, domain, and declared textures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderMaterialHints {
+    pub domain: ShaderDomain,
+    pub default_render_state: MaterialRenderState,
+    pub lock_static_switches: bool,
+    pub declared_textures: Option<Vec<ShaderTextureSlotHint>>,
+    pub default_keywords: BTreeMap<String, VariantValue>,
+    pub source_hash: Option<String>,
+}
+
+impl Default for ShaderMaterialHints {
+    fn default() -> Self {
+        Self {
+            domain: ShaderDomain::Surface,
+            default_render_state: MaterialRenderState::default(),
+            lock_static_switches: false,
+            declared_textures: None,
+            default_keywords: BTreeMap::new(),
+            source_hash: None,
+        }
+    }
+}
+
+impl ShaderMaterialHints {
+    pub fn builtin_lit() -> Self {
+        Self {
+            domain: ShaderDomain::Surface,
+            default_render_state: MaterialRenderState::default(),
+            lock_static_switches: false,
+            declared_textures: Some(vec![
+                ShaderTextureSlotHint {
+                    name: "base_color_map".into(),
+                    bind_keyword: Some("USE_BASE_COLOR_MAP".into()),
+                    required_keyword_eq: None,
+                },
+                ShaderTextureSlotHint {
+                    name: "normal_map".into(),
+                    bind_keyword: Some("USE_NORMAL_MAP".into()),
+                    required_keyword_eq: None,
+                },
+                ShaderTextureSlotHint {
+                    name: "metallic_roughness_map".into(),
+                    bind_keyword: Some("USE_MR_MAP".into()),
+                    required_keyword_eq: None,
+                },
+                ShaderTextureSlotHint {
+                    name: "occlusion_map".into(),
+                    bind_keyword: None,
+                    required_keyword_eq: Some(("AO_SOURCE".into(), VariantValue::Int(2))),
+                },
+                ShaderTextureSlotHint {
+                    name: "emissive_map".into(),
+                    bind_keyword: Some("USE_EMISSIVE_MAP".into()),
+                    required_keyword_eq: None,
+                },
+                ShaderTextureSlotHint {
+                    name: "detail_map".into(),
+                    bind_keyword: Some("USE_DETAIL_MAP".into()),
+                    required_keyword_eq: None,
+                },
+            ]),
+            default_keywords: BTreeMap::from([
+                ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(false)),
+                ("USE_NORMAL_MAP".into(), VariantValue::Bool(false)),
+                ("USE_MR_MAP".into(), VariantValue::Bool(false)),
+                ("USE_EMISSIVE_MAP".into(), VariantValue::Bool(false)),
+                ("USE_DETAIL_MAP".into(), VariantValue::Bool(false)),
+                ("AO_SOURCE".into(), VariantValue::Int(0)),
+            ]),
+            source_hash: None,
+        }
+    }
+
+    pub fn builtin_unlit() -> Self {
+        Self {
+            domain: ShaderDomain::Surface,
+            default_render_state: MaterialRenderState::default(),
+            lock_static_switches: false,
+            declared_textures: Some(vec![ShaderTextureSlotHint {
+                name: "base_color_map".into(),
+                bind_keyword: Some("USE_BASE_COLOR_MAP".into()),
+                required_keyword_eq: None,
+            }]),
+            default_keywords: BTreeMap::from([(
+                "USE_BASE_COLOR_MAP".into(),
+                VariantValue::Bool(false),
+            )]),
+            source_hash: None,
+        }
+    }
+
+    pub fn for_builtin(uid: AssetUid) -> Option<Self> {
+        if uid == builtin_uids::lit_shader() {
+            Some(Self::builtin_lit())
+        } else if uid == builtin_uids::unlit_shader() {
+            Some(Self::builtin_unlit())
+        } else if uid == builtin_uids::shadow_shader() {
+            Some(Self {
+                domain: ShaderDomain::System,
+                ..Default::default()
+            })
+        } else if uid == builtin_uids::skybox_shader() {
+            Some(Self {
+                domain: ShaderDomain::Skybox,
+                ..Default::default()
+            })
+        } else if uid == builtin_uids::tone_map_shader() {
+            Some(Self {
+                domain: ShaderDomain::PostProcess,
+                ..Default::default()
+            })
+        } else if uid == builtin_uids::ui_shader() {
+            Some(Self {
+                domain: ShaderDomain::Ui,
+                ..Default::default()
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Strips `//` line comments and nested `/* ... */` block comments from WGSL/WESL source.
+fn strip_wgsl_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        if in_line_comment {
+            if bytes[i] == b'\n' {
+                in_line_comment = false;
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                out.push_str("  ");
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                out.push_str("  ");
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            out.push_str("  ");
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            out.push_str("  ");
+            i += 2;
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let part = s[start..i].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn extract_balanced_parens(s: &str) -> Option<(&str, &str)> {
+    let rest = s.trim_start().strip_prefix('(')?;
+    let mut depth = 1usize;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&rest[..i], &rest[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn take_ident(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_start();
+    let first = trimmed.chars().next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    let end = trimmed
+        .char_indices()
+        .find(|(_, ch)| !(ch.is_ascii_alphanumeric() || *ch == '_'))
+        .map_or(trimmed.len(), |(i, _)| i);
+    Some((&trimmed[..end], &trimmed[end..]))
+}
+
+fn apply_shader_option(key: &str, val: &str, hints: &mut ShaderMaterialHints) {
+    let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+    match key {
+        "domain" => {
+            if let Some(d) = ShaderDomain::parse_name(cleaned) {
+                hints.domain = d;
+            }
+        }
+        "blend" | "alpha_mode" => match cleaned.to_ascii_lowercase().as_str() {
+            "opaque" | "replace" => hints.default_render_state.blend = MaterialBlendMode::Opaque,
+            "mask" | "alpha_mask" | "cutout" => {
+                hints.default_render_state.blend = MaterialBlendMode::Mask;
+            }
+            "blend" | "alpha" | "transparent" => {
+                hints.default_render_state.blend = MaterialBlendMode::Blend;
+            }
+            "additive" | "add" => hints.default_render_state.blend = MaterialBlendMode::Additive,
+            "premultiply" | "premultiplied" => {
+                hints.default_render_state.blend = MaterialBlendMode::Premultiply;
+            }
+            _ => {}
+        },
+        "cull" => match cleaned.to_ascii_lowercase().as_str() {
+            "none" | "off" => hints.default_render_state.cull = MaterialCullMode::None,
+            "front" => hints.default_render_state.cull = MaterialCullMode::Front,
+            "back" => hints.default_render_state.cull = MaterialCullMode::Back,
+            _ => {}
+        },
+        "depth_write" => match cleaned.to_ascii_lowercase().as_str() {
+            "true" => hints.default_render_state.depth_write = true,
+            "false" => hints.default_render_state.depth_write = false,
+            _ => {}
+        },
+        "depth_test" => match cleaned.to_ascii_lowercase().as_str() {
+            "never" => hints.default_render_state.depth_test = DepthCompareOp::Never,
+            "less" => hints.default_render_state.depth_test = DepthCompareOp::Less,
+            "less_equal" | "lequal" => {
+                hints.default_render_state.depth_test = DepthCompareOp::LessEqual;
+            }
+            "equal" => hints.default_render_state.depth_test = DepthCompareOp::Equal,
+            "greater_equal" | "gequal" => {
+                hints.default_render_state.depth_test = DepthCompareOp::GreaterEqual;
+            }
+            "greater" => hints.default_render_state.depth_test = DepthCompareOp::Greater,
+            "always" => hints.default_render_state.depth_test = DepthCompareOp::Always,
+            _ => {}
+        },
+        "queue_offset" => {
+            if let Ok(q) = cleaned.parse::<i16>() {
+                hints.default_render_state.queue_offset = q;
+            }
+        }
+        "lock_static_switches" => {
+            hints.lock_static_switches = !matches!(cleaned.to_ascii_lowercase().as_str(), "false");
+        }
+        _ => {}
+    }
+}
+
+/// Parses `@shader(...)`, `@lock_static_switches`, `@keyword override ...`, and `@material_texture`
+/// declarations directly from a `.wesl` source string (ignoring comments).
+pub fn parse_shader_material_hints_from_wesl(src: &str) -> ShaderMaterialHints {
+    let clean = strip_wgsl_comments(src);
+    let mut hints = ShaderMaterialHints::default();
+    let mut explicit_domain = false;
+    let mut explicit_pass_roles: Vec<String> = Vec::new();
+    let mut textures: Vec<ShaderTextureSlotHint> = Vec::new();
+
+    let mut cursor = clean.as_str();
+    while let Some(at_idx) = cursor.find('@') {
+        let after_at = &cursor[at_idx + 1..];
+        let Some((attr_name, after_name)) = take_ident(after_at) else {
+            cursor = after_at;
+            continue;
+        };
+        match attr_name {
+            "shader" => {
+                if let Some((body, rest)) = extract_balanced_parens(after_name) {
+                    for part in split_top_level_commas(body) {
+                        if let Some((opt_name, opt_rest)) = take_ident(part) {
+                            if opt_name == "domain" {
+                                explicit_domain = true;
+                            }
+                            if let Some((inner, _)) = extract_balanced_parens(opt_rest) {
+                                apply_shader_option(opt_name, inner, &mut hints);
+                            } else if opt_name == "lock_static_switches" {
+                                hints.lock_static_switches = true;
+                            }
+                        }
+                    }
+                    cursor = rest;
+                    continue;
+                }
+            }
+            "lock_static_switches" => {
+                hints.lock_static_switches = true;
+            }
+            "pass" => {
+                if let Some((body, rest)) = extract_balanced_parens(after_name) {
+                    for part in split_top_level_commas(body) {
+                        if let Some((opt_name, opt_rest)) = take_ident(part)
+                            && opt_name == "role"
+                            && let Some((inner, _)) = extract_balanced_parens(opt_rest)
+                        {
+                            let role = inner.trim().trim_matches('"').trim_matches('\'');
+                            if !role.is_empty() {
+                                explicit_pass_roles.push(role.to_owned());
+                            }
+                        }
+                    }
+                    cursor = rest;
+                    continue;
+                }
+            }
+            "keyword" => {
+                let mut scan = after_name.trim_start();
+                while scan.starts_with('@') {
+                    let Some((_, after_a)) = take_ident(&scan[1..]) else {
+                        break;
+                    };
+                    if let Some((_, rest)) = extract_balanced_parens(after_a) {
+                        scan = rest.trim_start();
+                    } else {
+                        scan = after_a.trim_start();
+                    }
+                }
+                if let Some(after_kw) = scan.strip_prefix("override")
+                    && after_kw
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_whitespace())
+                    && let Some((kw_name, after_kw_name)) = take_ident(after_kw)
+                    && let Some(semi) = after_kw_name.find(';')
+                {
+                    let decl = &after_kw_name[..semi];
+                    if let Some((_, rhs)) = decl.split_once('=') {
+                        let rhs = rhs.trim();
+                        if rhs == "true" {
+                            hints
+                                .default_keywords
+                                .insert(kw_name.to_owned(), VariantValue::Bool(true));
+                        } else if rhs == "false" {
+                            hints
+                                .default_keywords
+                                .insert(kw_name.to_owned(), VariantValue::Bool(false));
+                        } else if let Ok(v) = rhs.trim_end_matches(['i', 'u']).parse::<i32>() {
+                            hints
+                                .default_keywords
+                                .insert(kw_name.to_owned(), VariantValue::Int(v));
+                        }
+                    }
+                }
+            }
+            "material_texture" => {
+                let mut scan = after_name.trim_start();
+                let mut bind_keyword: Option<String> = None;
+                while scan.starts_with('@') {
+                    let Some((sub_attr, after_a)) = take_ident(&scan[1..]) else {
+                        break;
+                    };
+                    if let Some((inner, rest)) = extract_balanced_parens(after_a) {
+                        if sub_attr == "bind_keyword" {
+                            let kw = inner.trim().trim_matches('"').trim_matches('\'');
+                            if !kw.is_empty() {
+                                bind_keyword = Some(kw.to_owned());
+                            }
+                        }
+                        scan = rest.trim_start();
+                    } else {
+                        scan = after_a.trim_start();
+                    }
+                }
+                if let Some(after_var) = scan.strip_prefix("var")
+                    && after_var
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_whitespace())
+                    && let Some((tex_name, _)) = take_ident(after_var)
+                {
+                    textures.push(ShaderTextureSlotHint {
+                        name: tex_name.to_owned(),
+                        bind_keyword,
+                        required_keyword_eq: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+        cursor = after_name;
+    }
+
+    if !explicit_domain && !explicit_pass_roles.is_empty() {
+        let refs: Vec<&str> = explicit_pass_roles.iter().map(String::as_str).collect();
+        hints.domain = ShaderDomain::infer_from_roles(&refs);
+    }
+    if hints.domain.is_surface() {
+        hints.declared_textures = Some(textures);
+    }
+    hints
+}
+
+fn resolve_shader_hints_with_reader(
+    registry: &AssetRegistry,
+    shader_uid: AssetUid,
+    read_file: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> ShaderMaterialHints {
+    if let Some(builtin) = ShaderMaterialHints::for_builtin(shader_uid) {
+        return builtin;
+    }
+    let Some(rec) = registry.get(shader_uid) else {
+        return ShaderMaterialHints::default();
+    };
+    if rec.kind != ResourceKind::ShaderLibrary {
+        return ShaderMaterialHints::default();
+    }
+    let Some(raw) = read_file(&rec.source_file) else {
+        return ShaderMaterialHints::default();
+    };
+    let mut hasher = Blake3::new();
+    hasher.update(rec.source_file.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&raw);
+
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return ShaderMaterialHints::default();
+    };
+    let mut hints = if rec.source_file.to_ascii_lowercase().ends_with(".wesl") {
+        parse_shader_material_hints_from_wesl(text)
+    } else {
+        let mut h = ShaderMaterialHints::default();
+        if let Ok(val) = toml::from_str::<toml::Value>(text) {
+            if let Some(src_rel) = val.get("source").and_then(toml::Value::as_str) {
+                let normalized = src_rel.replace('\\', "/");
+                let wesl_candidate = if read_file(&normalized).is_some() {
+                    Some(normalized)
+                } else if let Some((parent, _)) = rec.source_file.rsplit_once('/') {
+                    let cand = format!("{parent}/{normalized}");
+                    read_file(&cand).is_some().then_some(cand)
+                } else {
+                    None
+                };
+                if let Some(wesl_path) = wesl_candidate
+                    && let Some(wesl_bytes) = read_file(&wesl_path)
+                {
+                    hasher.update(b"\0");
+                    hasher.update(wesl_path.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(&wesl_bytes);
+                    if let Ok(wesl_text) = std::str::from_utf8(&wesl_bytes) {
+                        h = parse_shader_material_hints_from_wesl(wesl_text);
+                    }
+                }
+            }
+            if let Some(dom_str) = val.get("domain").and_then(toml::Value::as_str)
+                && let Some(dom) = ShaderDomain::parse_name(dom_str)
+            {
+                h.domain = dom;
+            } else if val.get("source").is_none()
+                && let Some(passes) = val.get("passes").and_then(toml::Value::as_table)
+            {
+                let roles: Vec<&str> = passes
+                    .values()
+                    .filter_map(|p| p.get("role").and_then(toml::Value::as_str))
+                    .collect();
+                if !roles.is_empty() {
+                    h.domain = ShaderDomain::infer_from_roles(&roles);
+                }
+            }
+            if let Some(lock) = val
+                .get("lock_static_switches")
+                .and_then(toml::Value::as_bool)
+            {
+                h.lock_static_switches = lock;
+            }
+            for key in [
+                "blend",
+                "alpha_mode",
+                "cull",
+                "depth_write",
+                "depth_test",
+                "queue_offset",
+            ] {
+                if let Some(v) = val.get(key) {
+                    match v {
+                        toml::Value::String(s) => apply_shader_option(key, s, &mut h),
+                        toml::Value::Boolean(b) => {
+                            apply_shader_option(key, if *b { "true" } else { "false" }, &mut h);
+                        }
+                        toml::Value::Integer(i) => apply_shader_option(key, &i.to_string(), &mut h),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        h
+    };
+    hints.source_hash = Some(hex_encode(&hasher.finalize()[..16]));
+    hints
+}
+
+/// Resolves `ShaderMaterialHints` for `shader_uid` from an in-memory project file map + registry.
+pub fn shader_material_hints_from_files(
+    files: &BTreeMap<String, Vec<u8>>,
+    registry: &AssetRegistry,
+    shader_uid: AssetUid,
+) -> ShaderMaterialHints {
+    resolve_shader_hints_with_reader(registry, shader_uid, &|path| files.get(path).cloned())
+}
+
+/// Resolves `ShaderMaterialHints` for `shader_uid` from a `WorkspaceStore` + registry.
+pub fn shader_material_hints_from_store(
+    store: &dyn WorkspaceStore,
+    registry: &AssetRegistry,
+    shader_uid: AssetUid,
+) -> ShaderMaterialHints {
+    resolve_shader_hints_with_reader(registry, shader_uid, &|path| store.read_file(path).ok())
+}
+
+/// Strips undeclared ("ghost") texture overrides (and matching custom samplers) from a cooked
+/// `ResolvedMaterialV2` against the shader's declared `@material_texture` slots so dead glTF
+/// extended maps (e.g. `coat_map`, `transmission_map` on `StandardLit`) and stale cross-shader
+/// slots are never packed into `.fcook` / `.fpak` dependencies or streamed at runtime.
+pub fn strip_ghost_textures_for_cook(
+    resolved: &mut ResolvedMaterialV2,
+    hints: &ShaderMaterialHints,
+) -> Vec<String> {
+    let Some(declared) = &hints.declared_textures else {
+        return Vec::new();
+    };
+    let declared_slots: HashSet<&str> = declared.iter().map(|s| s.name.as_str()).collect();
+    let mut removed = Vec::new();
+    resolved.textures.retain(|slot, _| {
+        if declared_slots.contains(slot.as_str()) {
+            true
+        } else {
+            removed.push(slot.clone());
+            false
+        }
+    });
+    for slot in &removed {
+        resolved.samplers.remove(&format!("{slot}_sampler"));
+    }
+    removed
+}
+
 /// Material 2.0 inheritance resolver & reverse parent->child dependency graph.
 #[derive(Clone, Debug, Default)]
 pub struct MaterialInheritanceGraph {
@@ -293,31 +883,60 @@ impl MaterialInheritanceGraph {
         Ok(graph)
     }
 
+    /// Returns the root master's `shader` UID for `uid` by walking up the inheritance chain.
+    pub fn root_shader_uid(&self, uid: AssetUid) -> Result<AssetUid> {
+        let chain = self.inheritance_chain(uid)?;
+        let root_uid = *chain
+            .first()
+            .ok_or_else(|| Error(format!("empty material inheritance chain for {uid}")))?;
+        self.materials
+            .get(&root_uid)
+            .and_then(|m| m.shader)
+            .ok_or_else(|| Error(format!("root master material {root_uid} missing shader uid")))
+    }
+
     /// Resolves `uid` through its full `parent` inheritance chain, rejecting cycles and enforcing
-    /// `lock_static_switches` (from both the root shader and any ancestor material).
+    /// `lock_static_switches` (from both the root shader and any ancestor material across all depths).
     pub fn resolve(
         &self,
         uid: AssetUid,
         default_render_state: MaterialRenderState,
         shader_locks_switches: impl Fn(AssetUid) -> bool,
     ) -> Result<ResolvedMaterialV2> {
-        let resolved = ResolvedMaterialV2::resolve_chain(uid, default_render_state, |id| {
-            self.materials
-                .get(&id)
-                .ok_or_else(|| Error(format!("missing material {id} in inheritance chain")))
-        })?;
-        // Enforce shader-level `@lock_static_switches` on any child instance too.
-        if resolved.parent_uid.is_some()
-            && shader_locks_switches(resolved.shader_uid)
-            && let Some(leaf) = self.materials.get(&uid)
-            && !leaf.keyword_overrides.is_empty()
-        {
-            return Err(Error(format!(
-                "material {uid} cannot override static keywords: shader {} declares @lock_static_switches",
-                resolved.shader_uid
-            )));
-        }
-        Ok(resolved)
+        let shader_uid = self.root_shader_uid(uid)?;
+        let locked_by_shader = shader_locks_switches(shader_uid);
+        ResolvedMaterialV2::resolve_chain_with_options(
+            uid,
+            default_render_state,
+            locked_by_shader,
+            |id| {
+                self.materials
+                    .get(&id)
+                    .ok_or_else(|| Error(format!("missing material {id} in inheritance chain")))
+            },
+        )
+    }
+
+    /// Resolves `uid` using real per-shader `ShaderMaterialHints` (`default_render_state` and
+    /// `@lock_static_switches`) looked up from the chain's root `shader_uid`.
+    pub fn resolve_with_hints(
+        &self,
+        uid: AssetUid,
+        shader_hints: impl Fn(AssetUid) -> ShaderMaterialHints,
+    ) -> Result<(ResolvedMaterialV2, ShaderMaterialHints)> {
+        let shader_uid = self.root_shader_uid(uid)?;
+        let hints = shader_hints(shader_uid);
+        let resolved = ResolvedMaterialV2::resolve_chain_with_options(
+            uid,
+            hints.default_render_state,
+            hints.lock_static_switches,
+            |id| {
+                self.materials
+                    .get(&id)
+                    .ok_or_else(|| Error(format!("missing material {id} in inheritance chain")))
+            },
+        )?;
+        Ok((resolved, hints))
     }
 
     /// Returns the inheritance chain `[root_master, ..., leaf]` for diagnostics & editor UI.
@@ -1001,5 +1620,133 @@ mod tests {
         let removed = v2.clean_ghost_textures(&["base_color_map", "metallic_roughness_map"]);
         assert_eq!(removed, vec!["detail_map"]);
         assert!(!v2.textures.contains_key("detail_map"));
+    }
+
+    #[test]
+    fn shader_hints_parse_defaults_ignore_comments_enforce_3_level_lock_and_strip_ghosts() {
+        let custom_shader_uid = AssetUid::deterministic("test", "/assets/shaders/glass_fx");
+        let wesl = r#"
+// @shader(blend(opaque), cull(back), depth_write(true))
+/* @shader(blend(mask), queue_offset(-5))
+   /* nested comment @lock_static_switches */
+*/
+@shader(shading_model(default_lit), blend(blend), cull(none), depth_write(false), depth_test(less), queue_offset(12))
+@lock_static_switches
+@material_params
+struct MaterialParams {
+    tint: vec4<f32>,
+};
+
+@material_texture
+@srgb
+@bind_keyword(USE_ALBEDO)
+var albedo_map: texture_2d<f32>;
+
+@material_texture
+var always_map: texture_2d<f32>;
+
+@keyword
+override USE_ALBEDO: bool = false;
+"#;
+        let hints = parse_shader_material_hints_from_wesl(wesl);
+        assert_eq!(hints.domain, ShaderDomain::Surface);
+        assert_eq!(hints.default_render_state.blend, MaterialBlendMode::Blend);
+        assert_eq!(hints.default_render_state.cull, MaterialCullMode::None);
+        assert!(!hints.default_render_state.depth_write);
+        assert_eq!(hints.default_render_state.depth_test, DepthCompareOp::Less);
+        assert_eq!(hints.default_render_state.queue_offset, 12);
+        assert!(hints.lock_static_switches);
+        let declared = hints.declared_textures.as_ref().unwrap();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(declared[0].name, "albedo_map");
+        assert_eq!(declared[0].bind_keyword.as_deref(), Some("USE_ALBEDO"));
+        assert_eq!(declared[1].name, "always_map");
+        assert_eq!(declared[1].bind_keyword, None);
+
+        let root_uid = AssetUid::deterministic("test", "/assets/mat/glass_root");
+        let mid_uid = AssetUid::deterministic("test", "/assets/mat/glass_mid");
+        let leaf_uid = AssetUid::deterministic("test", "/assets/mat/glass_leaf");
+        let tex_keep = AssetUid::deterministic("test", "/assets/tex/keep");
+        let tex_ghost = AssetUid::deterministic("test", "/assets/tex/ghost");
+        let tex_undecl = AssetUid::deterministic("test", "/assets/tex/undecl");
+
+        let root = MaterialTomlV2 {
+            schema_version: 2,
+            uid: root_uid,
+            shader: Some(custom_shader_uid),
+            parent: None,
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::new(),
+            textures: BTreeMap::from([
+                ("always_map".into(), Some(tex_keep)),
+                ("albedo_map".into(), Some(tex_ghost)),
+                ("coat_map".into(), Some(tex_undecl)),
+            ]),
+            samplers: BTreeMap::from([(
+                "coat_map_sampler".into(),
+                MaterialSamplerDesc::default(),
+            )]),
+            keywords: BTreeMap::new(),
+        };
+        let mid_ok = MaterialTomlV2 {
+            schema_version: 2,
+            uid: mid_uid,
+            shader: None,
+            parent: Some(root_uid),
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+        let leaf = MaterialTomlV2 {
+            schema_version: 2,
+            uid: leaf_uid,
+            shader: None,
+            parent: Some(mid_uid),
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+        let mut files = BTreeMap::from([
+            ("assets/mat/glass_root.material.toml".into(), root.to_toml_bytes().unwrap()),
+            ("assets/mat/glass_mid.material.toml".into(), mid_ok.to_toml_bytes().unwrap()),
+            ("assets/mat/glass_leaf.material.toml".into(), leaf.to_toml_bytes().unwrap()),
+        ]);
+        let graph = MaterialInheritanceGraph::from_files(&files).unwrap();
+        let (mut resolved, resolved_hints) = graph
+            .resolve_with_hints(leaf_uid, |_| hints.clone())
+            .unwrap();
+        assert_eq!(resolved.render_state.blend, MaterialBlendMode::Blend);
+        assert_eq!(resolved.render_state.cull, MaterialCullMode::None);
+        assert!(!resolved.render_state.depth_write);
+        assert_eq!(resolved.render_state.queue_offset, 12);
+        assert!(resolved.lock_static_switches);
+
+        let stripped = strip_ghost_textures_for_cook(&mut resolved, &resolved_hints);
+        assert_eq!(stripped, vec!["coat_map".to_string()]);
+        assert_eq!(resolved.textures.len(), 2);
+        assert_eq!(resolved.textures.get("always_map"), Some(&Some(tex_keep)));
+        assert_eq!(resolved.textures.get("albedo_map"), Some(&Some(tex_ghost)));
+        assert!(!resolved.samplers.contains_key("coat_map_sampler"));
+
+        let mut mid_bad = mid_ok;
+        mid_bad
+            .keywords
+            .insert("USE_ALBEDO".into(), VariantValue::Bool(true));
+        files.insert(
+            "assets/mat/glass_mid.material.toml".into(),
+            mid_bad.to_toml_bytes().unwrap(),
+        );
+        let graph_bad = MaterialInheritanceGraph::from_files(&files).unwrap();
+        let err = graph_bad
+            .resolve_with_hints(leaf_uid, |_| hints.clone())
+            .unwrap_err();
+        assert!(err.to_string().contains("locked static switches"), "{err}");
     }
 }

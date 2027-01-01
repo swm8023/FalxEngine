@@ -40,6 +40,10 @@ public struct GeometryView {
     previous_vp: mat4x4<f32>,
     jitter: vec4<f32>,
 };
+public struct PlanarDepthView {
+    vp: mat4x4<f32>,
+    clip_plane: vec4<f32>,
+};
 public struct UserGlobals {
     time: vec4<f32>,
     wind: vec4<f32>,
@@ -1464,4 +1468,126 @@ fn main_cs() {
         "expected migration diagnostic, got: {}",
         err.message
     );
+}
+
+#[test]
+fn synthesize_cutout_uses_alpha_cutoff_velocity_skinned_sets_mask_and_extra_pass_merges_state() {
+    use falx_runtime::fileloader::material_v2::MaterialCullMode;
+
+    let mut files = stub_engine_modules();
+    files.insert(
+        "assets/shaders/cutout_outline.shader.toml".into(),
+        b"name = \"CutoutOutline\"\nsource = \"cutout_outline.wesl\"\n".to_vec(),
+    );
+    files.insert(
+        "assets/shaders/cutout_outline.wesl".into(),
+        r#"
+import falx::passes::{view};
+import falx::surface::{VertexIn, VertexOutput, FragmentIn, SurfaceData, default_surface, default_vertex_output};
+
+@shader(shading_model(default_lit), blend(opaque), cull(back))
+@material_params
+struct MaterialParams {
+    @default(vec4(1.0, 1.0, 1.0, 1.0))
+    base_color: vec4<f32>,
+    @default(0.35)
+    alpha_cutoff: f32,
+};
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    s.base_color = mat.base_color.rgb;
+    s.alpha = mat.base_color.a * in_f.uv0.x;
+    s.alpha_cutoff = mat.alpha_cutoff;
+    return s;
+}
+
+@extra_pass(name(outline), stage(vertex), cull(front))
+fn outline_vs(in_v: VertexIn, mat: MaterialParams) -> VertexOutput {
+    var o = default_vertex_output();
+    o.world_offset = in_v.world_normal * 0.02;
+    return o;
+}
+
+@extra_pass(name(outline), stage(fragment))
+fn outline_fs(in_f: FragmentIn, mat: MaterialParams) -> vec4<f32> {
+    let dist = length(view.eye.xyz - in_f.world_pos);
+    return vec4<f32>(mat.base_color.rgb * clamp(dist * 0.01, 0.1, 1.0), 1.0);
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+
+    let req = ShaderCompileRequestV2 {
+        manifest_path: "assets/shaders/cutout_outline.shader.toml".into(),
+        variant_sets: vec![
+            BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
+            BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(true))]),
+        ],
+        platform: Some("web".into()),
+        quality: None,
+    };
+
+    let compiled = compile_single_shader_v2(
+        crate::workspace_root(),
+        &files,
+        &req,
+        ShaderTarget::Web,
+    )
+    .expect("shader omitting eval_alpha_clip and using view in @extra_pass must compile");
+
+    // 1. Omitting eval_alpha_clip must still honor mat.alpha_cutoff in shadow/pre_depth/velocity/planar
+    //    (so `alpha_cutoff` stays active in masked shadow fragment stage!).
+    let shadow_mask = compiled
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "shadow" && v.role == "shadow_mask")
+        .expect("missing shadow_mask variant");
+    let cutoff_idx = compiled
+        .entry
+        .layout
+        .params
+        .iter()
+        .position(|p| p.name == "alpha_cutoff")
+        .unwrap() as u16;
+    assert!(
+        shadow_mask.capabilities.active_params.contains(&cutoff_idx),
+        "omitted eval_alpha_clip must evaluate surface.alpha < surface.alpha_cutoff, active_params={:?}",
+        shadow_mask.capabilities.active_params
+    );
+
+    // 2. velocity_skinned must set is_skinned=true (needs_prev_frame=true) and refine to velocity_skinned_mask when alpha-clipped.
+    let vel_skin_opaque = compiled
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "velocity_skinned" && v.role == "velocity_skinned_opaque")
+        .expect("missing velocity_skinned_opaque variant");
+    assert!(vel_skin_opaque.capabilities.needs_prev_frame);
+    let vel_skin_mask = compiled
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "velocity_skinned" && v.role == "velocity_skinned_mask")
+        .expect("missing velocity_skinned_mask variant");
+    assert!(vel_skin_mask.capabilities.needs_prev_frame);
+    assert!(vel_skin_mask.capabilities.has_alpha_clip);
+
+    // 3. @extra_pass vertex cull(front) must survive fragment @extra_pass without cull(...), and importing `view` must not conflict.
+    let outline_desc = compiled
+        .entry
+        .extra_passes
+        .iter()
+        .find(|p| p.name == "outline")
+        .expect("missing outline extra_pass");
+    assert_eq!(outline_desc.render_state.cull, MaterialCullMode::Front);
+    let outline_var = compiled
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "outline" && v.role == "extra_outline")
+        .expect("missing compiled outline variant");
+    assert_eq!(outline_var.default_render_state.cull, MaterialCullMode::Front);
 }

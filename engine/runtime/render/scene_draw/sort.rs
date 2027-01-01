@@ -26,6 +26,21 @@ pub struct SortContext {
     pub mode: SortMode,
 }
 
+/// Maps signed `MaterialRenderState::queue_offset` (`i16`, clamped to `[-128, 127]`) to an
+/// ascending 8-bit `SortKey` `queue_priority` (`0` = earliest / `-128`, `128` = default `0`,
+/// `255` = latest / `+127`).
+#[inline]
+pub const fn queue_offset_to_priority(queue_offset: i16) -> u8 {
+    let clamped = if queue_offset < -128 {
+        -128
+    } else if queue_offset > 127 {
+        127
+    } else {
+        queue_offset
+    };
+    (clamped + 128) as u8
+}
+
 /// 64-bit ascending draw sort key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SortKey(pub u64);
@@ -83,20 +98,20 @@ impl SortKey {
             }
             SortMode::BackToFront => {
                 // Transparent (all platforms):
-                // [QueuePriority(8b) | FarToNearDepth(24b) | Pipeline(12b) | StableTieBreaker(20b)]
+                // [QueuePriority(8b) | FarToNearDepth(24b) | Pipeline(15b) | StableTieBreaker(17b)]
                 let far_to_near = quantize_far_to_near_u24(input.view_depth);
                 (u64::from(input.queue_priority) << 56)
                     | ((far_to_near & 0xFF_FFFF) << 32)
-                    | ((u64::from(input.pipeline_id) & 0xFFF) << 20)
-                    | (u64::from(input.stable_tie_breaker) & 0xF_FFFF)
+                    | ((u64::from(input.pipeline_id) & 0x7FFF) << 17)
+                    | (u64::from(input.stable_tie_breaker) & 0x1_FFFF)
             }
             SortMode::FrontToBack => {
                 // Explicit fine-grained front-to-back override:
-                // [AlphaTest(1b) | NearToFarDepth(24b) | Pipeline(13b) | Material(13b) | Mesh(13b)]
-                let near_to_far = quantize_near_to_far_u24(input.view_depth);
+                // [AlphaTest(1b) | NearToFarDepth(22b) | Pipeline(15b) | Material(13b) | Mesh(13b)]
+                let near_to_far = quantize_near_to_far_u22(input.view_depth);
                 (alpha_test_bit << 63)
-                    | ((near_to_far & 0xFF_FFFF) << 39)
-                    | ((u64::from(input.pipeline_id) & 0x1FFF) << 26)
+                    | ((near_to_far & 0x3F_FFFF) << 41)
+                    | ((u64::from(input.pipeline_id) & 0x7FFF) << 26)
                     | ((u64::from(input.material_id) & 0x1FFF) << 13)
                     | (u64::from(input.mesh_id) & 0x1FFF)
             }
@@ -170,8 +185,8 @@ fn float_to_ordered_u32(v: f32) -> u32 {
 }
 
 #[inline]
-fn quantize_near_to_far_u24(depth: f32) -> u64 {
-    u64::from(float_to_ordered_u32(depth) >> 8)
+fn quantize_near_to_far_u22(depth: f32) -> u64 {
+    u64::from(float_to_ordered_u32(depth) >> 10)
 }
 
 #[inline]

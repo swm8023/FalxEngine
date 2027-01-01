@@ -634,7 +634,7 @@ impl CommandEncoder {
 struct RenderState {
     pipeline: Option<usize>,
     bind_groups: [Option<usize>; 4],
-    vertex_buffers: [Option<usize>; 2],
+    vertex_buffers: [Option<usize>; 3],
     index: Option<usize>,
     stencil_ref: Option<u32>,
 }
@@ -892,6 +892,9 @@ pub trait Device {
         self.graphics_pipeline(desc).map(Some)
     }
     fn compute_pipeline(&self, desc: &ComputePipelineDesc<'_>) -> Result<ComputePipeline>;
+    /// Evicts cached compiled pipelines so hot-reloaded shader modules do not accumulate
+    /// unbounded GPU pipeline objects. Callers holding live pipeline handles keep them alive.
+    fn clear_pipeline_cache(&self) {}
     fn encoder(&self) -> CommandEncoder {
         CommandEncoder::new(self.id())
     }
@@ -1299,5 +1302,34 @@ mod tests {
         assert_ne!(mod_a.resource_key(), mod_other.resource_key());
         assert_eq!(*mod_a.get::<&str>(dev_a).unwrap(), "vs_mod");
         assert!(mod_a.get::<&str>(dev_b).is_err());
+    }
+
+    #[test]
+    fn render_pass_deduplicates_vertex_buffer_slot2() {
+        let dev = DeviceId::allocate();
+        let buf_a = Buffer::new(dev, "slot2_a");
+        let buf_b = Buffer::new(dev, "slot2_b");
+        let mut encoder = CommandEncoder::new(dev);
+        {
+            let mut rp = encoder.render_pass(RenderPassDesc {
+                label: "SkinnedVelocity",
+                colors: &[],
+                depth: None,
+            });
+            rp.set_vertex_buffer(2, &buf_a, 0..64);
+            rp.set_vertex_buffer(2, &buf_a, 0..64); // duplicate -> deduplicated
+            rp.set_vertex_buffer(2, &buf_a, 0..128); // range changed -> emitted
+            rp.set_vertex_buffer(2, &buf_b, 0..128); // buffer changed -> emitted
+            rp.set_vertex_buffer(2, &buf_b, 0..128); // duplicate -> deduplicated
+        }
+        let commands = encoder.finish().into_commands(dev).unwrap();
+        let Command::Render { commands, .. } = &commands[0] else {
+            panic!("expected Command::Render");
+        };
+        let slot2_cmds: Vec<_> = commands
+            .iter()
+            .filter(|c| matches!(c, RenderCommand::VertexBuffer(2, _, _)))
+            .collect();
+        assert_eq!(slot2_cmds.len(), 3);
     }
 }

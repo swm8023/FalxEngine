@@ -147,6 +147,65 @@ function resolveSymbol(
   return undefined;
 }
 
+/** Builds the normalized static keyword map needed to compile/match a material's active variant. */
+export function buildVariantCompileTuple(
+  shader: ShaderEntrySchema | null | undefined,
+  effectiveKeywords: Record<string, VariantValue>,
+  renderState?: MaterialRenderState
+): Record<string, VariantValue> {
+  const merged: Record<string, VariantValue> = {
+    ...(shader?.default_keywords ?? {}),
+    ...effectiveKeywords,
+  };
+  if (renderState) {
+    merged.USE_ALPHA_MASK = renderState.blend === "mask";
+    merged.DOUBLE_SIDED = renderState.cull === "none";
+  }
+  const allowed = new Set<string>();
+  for (const list of Object.values(shader?.inferred_pass_keywords ?? {})) {
+    for (const k of list) allowed.add(k);
+  }
+  for (const k of Object.keys(shader?.default_keywords ?? {})) allowed.add(k);
+  allowed.add("USE_ALPHA_MASK");
+  allowed.add("DOUBLE_SIDED");
+  const out: Record<string, VariantValue> = {};
+  for (const key of Object.keys(merged).sort()) {
+    if (allowed.size === 0 || allowed.has(key)) {
+      out[key] = merged[key];
+    }
+  }
+  return out;
+}
+
+/**
+ * Returns `true` when the shader's currently loaded primary variants (`forward` / `gbuffer`)
+ * already contain an exact match for the material's active static keyword tuple.
+ */
+export function hasCompiledVariant(
+  shader: ShaderEntrySchema | null | undefined,
+  effectiveKeywords: Record<string, VariantValue>,
+  renderState?: MaterialRenderState
+): boolean {
+  if (!shader || shader.variants.length === 0) return false;
+  const merged = buildVariantCompileTuple(shader, effectiveKeywords, renderState);
+  const primaryPasses = shader.variants.filter(
+    (v) => v.pass === "forward" || v.pass === "gbuffer" || v.role === "forward_opaque" || v.role === "deferred"
+  );
+  const pool = primaryPasses.length > 0 ? primaryPasses : shader.variants;
+  const inferred = shader.inferred_pass_keywords ?? {};
+  return pool.some((variant) => {
+    const scope = inferred[variant.pass];
+    const keys = scope && scope.length > 0 ? scope : Object.keys(variant.values);
+    for (const k of keys) {
+      if (k === "USE_PLANAR_CLIP") continue;
+      const expected = merged[k] ?? shader.default_keywords?.[k];
+      const compiled = variant.values[k] ?? shader.default_keywords?.[k];
+      if (expected !== undefined && compiled !== expected) return false;
+    }
+    return true;
+  });
+}
+
 /** Finds the best matching compiled forward/gbuffer variant for the material's active keywords. */
 export function matchActiveVariant(
   shader: ShaderEntrySchema | null | undefined,

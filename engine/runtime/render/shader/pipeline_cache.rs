@@ -476,8 +476,10 @@ impl PipelineCache {
             .map(|s| s.inputs.as_slice())
             .unwrap_or(&[]);
         let uses_instance_slot1 = is_geometry || vs_inputs.iter().any(|i| i.location == 7);
-        let uses_prev_vertex_slot2 = variant.role == "velocity_skinned_opaque"
-            || vs_inputs.iter().any(|i| i.location == 8);
+        let uses_prev_vertex_slot2 = matches!(
+            variant.role.as_str(),
+            "velocity_skinned_opaque" | "velocity_skinned_mask"
+        ) || vs_inputs.iter().any(|i| i.location == 8);
 
         let vertex = shaders.stage(variant, Stage::Vertex)?;
         let vertex_module =
@@ -720,6 +722,7 @@ fn is_geometry_role(role: &str) -> bool {
             | "pre_depth_planar_mask"
             | "velocity_opaque"
             | "velocity_skinned_opaque"
+            | "velocity_skinned_mask"
             | "velocity_mask"
     ) || role.starts_with("extra_")
 }

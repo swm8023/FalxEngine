@@ -15,6 +15,10 @@ pub(super) struct PipelineJobs {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PipelineJobs {
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+    }
+
     pub(super) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -75,6 +79,10 @@ pub(super) struct PipelineJobs {
 
 #[cfg(target_arch = "wasm32")]
 impl PipelineJobs {
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+    }
+
     pub(super) fn prepare(
         &mut self,
         device: &wgpu::Device,

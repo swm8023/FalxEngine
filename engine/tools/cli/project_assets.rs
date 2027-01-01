@@ -5,7 +5,7 @@ use crate::{
 };
 use falx_build::{
     cook::{CookStats, DiskCooker, collect_project_export_roots},
-    material_v2::MaterialInheritanceGraph,
+    material_v2::{MaterialInheritanceGraph, shader_material_hints_from_store},
     meta::CookPlatform,
     pak::build_paks_v3_from_store,
     project::{ProjectManifest, RenderSettings},
@@ -15,7 +15,7 @@ use falx_build::{
 use falx_editor::project::DirectoryProject;
 use falx_runtime::fileloader::{
     cooked::{BootManifest, CookedAsset},
-    material_v2::{MaterialRenderState, ResolvedMaterialV2},
+    material_v2::ResolvedMaterialV2,
     shader::VariantValue,
     shader_v2::{ShaderLibraryV2, StageBlobPayload},
     ui_asset::BOOT_MANIFEST_VERSION,
@@ -202,7 +202,10 @@ pub fn collect_project_shader_requests_v2(
 
     let graph = MaterialInheritanceGraph::from_store(store)?;
     for &mat_uid in graph.materials.keys() {
-        push_material(graph.resolve(mat_uid, MaterialRenderState::default(), |_| false)?);
+        let (resolved, _) = graph.resolve_with_hints(mat_uid, |shader_uid| {
+            shader_material_hints_from_store(store, registry, shader_uid)
+        })?;
+        push_material(resolved);
     }
     for src in gltf_sources {
         if let Ok(bytes) = store.read_file(&src)

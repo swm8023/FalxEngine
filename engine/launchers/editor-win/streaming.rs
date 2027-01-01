@@ -21,7 +21,7 @@ type Key = (AssetUid, String);
 enum Work {
     Asset(Key, u32),
     Library(u64),
-    PatchShader(u64, String),
+    PatchShader(u64, String, Option<String>),
 }
 enum Completion {
     Asset(Key, u32, Reply),
@@ -44,9 +44,10 @@ fn read(project: &Project, work: Work) -> Completion {
             Completion::Asset(key, ticket, bytes)
         }
         Work::Library(id) => Completion::Library(id, project.fetch_library()),
-        Work::PatchShader(id, uid) => {
-            Completion::PatchShader(id, project.fetch_single_shader(&uid))
-        }
+        Work::PatchShader(id, uid, variants) => Completion::PatchShader(
+            id,
+            project.fetch_single_shader(&uid, variants.as_deref()),
+        ),
     }
 }
 
@@ -105,7 +106,13 @@ impl Streaming {
                 let uid: String =
                     serde_json::from_value(args.first().cloned().ok_or("missing shader uid")?)
                         .map_err(|e| e.to_string())?;
-                self.submit(Work::PatchShader(id, uid));
+                let variants: Option<String> = match args.get(1) {
+                    Some(v) if !v.is_null() => {
+                        Some(serde_json::from_value(v.clone()).map_err(|e| e.to_string())?)
+                    }
+                    _ => None,
+                };
+                self.submit(Work::PatchShader(id, uid, variants));
             }
             "preview" => {
                 let (uid, platform, retain): (AssetUid, String, bool) =

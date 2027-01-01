@@ -39,7 +39,7 @@ pub use registry::{
     PARALLEL_DRAW_BUILD_THRESHOLD, PARALLEL_LIST_BUILD_THRESHOLD, RegisteredRendererList,
     RendererListSystem,
 };
-pub use sort::{SortContext, SortKey, SortKeyInput};
+pub use sort::{SortContext, SortKey, SortKeyInput, queue_offset_to_priority};
 
 #[cfg(test)]
 mod tests {
@@ -343,6 +343,51 @@ mod tests {
             mode: SortMode::FrontToBack,
         };
         assert!(SortKey::encode(ftb_ctx, near_pso9) < SortKey::encode(ftb_ctx, far_pso1));
+
+        // 6. queue_offset mapping is monotonic around 0 and BackToFront / FrontToBack preserve
+        //    all 15 bits of `pso_sort_id` (including upper `pipeline_layout_id` bits 12..14).
+        assert_eq!(queue_offset_to_priority(-200), 0);
+        assert_eq!(queue_offset_to_priority(0), 128);
+        assert_eq!(queue_offset_to_priority(200), 255);
+        assert!(queue_offset_to_priority(-10) < queue_offset_to_priority(0));
+        assert!(queue_offset_to_priority(0) < queue_offset_to_priority(10));
+
+        let btf_lo = SortKeyInput {
+            alpha_mode: AlphaMode::Blend,
+            view_depth: 10.0,
+            pipeline_id: 0x0001,
+            queue_priority: queue_offset_to_priority(0),
+            ..base
+        };
+        let btf_hi = SortKeyInput {
+            pipeline_id: 0x7001, // differs only in bits 12..14 (`pipeline_layout_id`)
+            ..btf_lo
+        };
+        assert!(SortKey::encode(trans_ctx, btf_lo) < SortKey::encode(trans_ctx, btf_hi));
+
+        let btf_neg = SortKeyInput {
+            view_depth: 2.0,
+            queue_priority: queue_offset_to_priority(-5),
+            ..btf_lo
+        };
+        let btf_pos = SortKeyInput {
+            view_depth: 100.0,
+            queue_priority: queue_offset_to_priority(5),
+            ..btf_lo
+        };
+        assert!(SortKey::encode(trans_ctx, btf_neg) < SortKey::encode(trans_ctx, btf_lo));
+        assert!(SortKey::encode(trans_ctx, btf_lo) < SortKey::encode(trans_ctx, btf_pos));
+
+        let ftb_lo = SortKeyInput {
+            view_depth: 10.0,
+            pipeline_id: 0x0001,
+            ..base
+        };
+        let ftb_hi = SortKeyInput {
+            pipeline_id: 0x6001, // differs only in bits 13..14
+            ..ftb_lo
+        };
+        assert!(SortKey::encode(ftb_ctx, ftb_lo) < SortKey::encode(ftb_ctx, ftb_hi));
     }
 
     #[test]

@@ -290,6 +290,30 @@ impl PbrRenderer {
         self.last_prewarmed = false;
     }
 
+    /// Atomically adopts a prewarmed `(ShaderIndex, PipelineCache)` produced by
+    /// `prepare_replacement` instead of discarding it, and evicts stale pipeline entries from
+    /// the device cache so repeated shader hot-reloads do not leak GPU shader/pipeline objects.
+    #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
+    pub(crate) fn install_prepared_replacement(
+        &mut self,
+        device: &dyn gpu::Device,
+        index: ShaderIndex,
+        pipelines: PipelineCache,
+    ) {
+        self.cache.skinning = Default::default();
+        self.cache.clear_material_bind_groups();
+        self.ui_cache.clear();
+        self.shader_index = index;
+        self.pipeline_cache = pipelines;
+        self.frames.clear();
+        self.last_submitted_slot = None;
+        self.post_states.clear();
+        self.atlases.clear();
+        self.rg_cache.reset_device_resources();
+        self.last_prewarmed = self.pipeline_cache.all_draws_ready();
+        device.clear_pipeline_cache();
+    }
+
     pub fn last_pass_count(&self) -> usize {
         self.pass_count
     }

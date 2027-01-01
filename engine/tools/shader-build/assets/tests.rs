@@ -676,7 +676,14 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
                 })
                 .expect("matching non-skinned velocity variant");
 
-            assert_eq!(skinned.role, "velocity_skinned_opaque");
+            assert_eq!(
+                skinned.role,
+                if mask {
+                    "velocity_skinned_mask"
+                } else {
+                    "velocity_skinned_opaque"
+                }
+            );
             assert_eq!(skinned.stages.len(), 2);
             let vs = &skinned.stages[0];
             let fs = &skinned.stages[1];
@@ -790,7 +797,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
                     && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(true))
             })
             .expect("StandardLit missing masked velocity_skinned variant");
-        assert_eq!(lit_skinned_mask.role, "velocity_skinned_opaque");
+        assert_eq!(lit_skinned_mask.role, "velocity_skinned_mask");
         assert!(lit_skinned_mask.capabilities.has_alpha_clip);
         assert!(
             !lit_skinned_mask

@@ -40,7 +40,7 @@ export interface RuntimeHandle {
     pendingDeletes?: string[];
   };
   loadEditorShaders: (urlOrBytes?: string | Uint8Array) => Promise<void>;
-  patchEditorShader?: (uid: string) => Promise<void>;
+  patchEditorShader?: (uid: string, variantsJson?: string) => Promise<void>;
   dispose: () => void;
 }
 

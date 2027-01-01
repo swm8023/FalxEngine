@@ -5,12 +5,14 @@ import {
   applyTextureBinding,
   buildInspectorGroups,
   buildSurfaceOptionKeywords,
+  buildVariantCompileTuple,
   detectGhostTextures,
   detectSrgbMismatches,
   effectiveParamValue,
   evalVisibleIf,
   filterSurfaceShaders,
   groupSurfaceShaders,
+  hasCompiledVariant,
   isFieldOverridden,
   resetFieldToParent,
   sliceMixVecChannels,
@@ -668,4 +670,33 @@ test("applyRenderStateOverride syncs blend==mask to USE_ALPHA_MASK and cull==non
   const back = applyRenderStateOverride(dbl, "cull", "back");
   assert.equal(back.render_state.cull, "back");
   assert.equal(back.keywords.DOUBLE_SIDED, false);
+});
+
+test("hasCompiledVariant and buildVariantCompileTuple detect unsaved static keyword toggles", () => {
+  const rsOpaque = { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 };
+  const rsMask = { ...rsOpaque, blend: "mask" };
+  const shaderWithVariants = {
+    ...sampleShader,
+    inferred_pass_keywords: { forward: ["USE_ALBEDO", "USE_WIND", "USE_ALPHA_MASK"] },
+    default_keywords: { USE_ALBEDO: false, USE_WIND: false, USE_ALPHA_MASK: false },
+    variants: [
+      {
+        pass: "forward",
+        role: "forward_opaque",
+        variant_key_hash: "0001",
+        values: { USE_ALBEDO: false, USE_WIND: false, USE_ALPHA_MASK: false },
+        capabilities: sampleShader.variants[0].capabilities,
+        default_render_state: rsOpaque,
+      },
+    ],
+  };
+
+  assert.equal(hasCompiledVariant(shaderWithVariants, {}, rsOpaque), true);
+  assert.equal(hasCompiledVariant(shaderWithVariants, { USE_WIND: true }, rsOpaque), false);
+  assert.equal(hasCompiledVariant(shaderWithVariants, {}, rsMask), false);
+
+  const tuple = buildVariantCompileTuple(shaderWithVariants, { USE_WIND: true }, rsMask);
+  assert.equal(tuple.USE_WIND, true);
+  assert.equal(tuple.USE_ALPHA_MASK, true);
+  assert.equal(tuple.USE_ALBEDO, false);
 });

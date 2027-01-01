@@ -331,7 +331,7 @@ pub struct StreamingSnapshot {
 }
 
 #[derive(Clone)]
-struct UndoDelta {
+pub(crate) struct UndoDelta {
     scene: Option<(SceneChange, String)>,
     manifest: ProjectManifest,
     settings: RenderSettings,
@@ -349,6 +349,7 @@ pub struct Editor {
     pub post_process_bypass: bool,
     undo: VecDeque<UndoDelta>,
     redo: Vec<UndoDelta>,
+    undo_seq: u64,
     saved_hashes: BTreeMap<String, String>,
     pending_scene_preview: Option<UndoDelta>,
     pending_material_preview: Option<(AssetUid, String, UndoDelta, Option<String>)>,
@@ -362,6 +363,7 @@ impl Editor {
             post_process_bypass: false,
             undo: VecDeque::new(),
             redo: Vec::new(),
+            undo_seq: 0,
             saved_hashes: BTreeMap::new(),
             pending_scene_preview: None,
             pending_material_preview: None,
@@ -852,7 +854,67 @@ impl Editor {
             self.undo.pop_front();
         }
         self.undo.push_back(delta);
+        self.undo_seq = self.undo_seq.saturating_add(1);
         self.redo.clear();
+    }
+
+    #[cfg(any(test, target_arch = "wasm32", feature = "native-editor"))]
+    pub(crate) fn undo_seq(&self) -> u64 {
+        self.undo_seq
+    }
+
+    #[cfg(any(test, target_arch = "wasm32", feature = "native-editor"))]
+    pub(crate) fn take_last_undo_if_advanced(&mut self, before_seq: u64) -> Option<UndoDelta> {
+        if self.undo_seq > before_seq {
+            self.undo.pop_back()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
+    pub(crate) fn restore_undo_delta(&mut self, delta: UndoDelta) {
+        self.push_undo(delta);
+    }
+
+    /// Applies only the file & registry changes from a material `UndoDelta` without clobbering
+    /// unrelated `manifest`, `settings`, or `active_scene` state modified by interleaved edits.
+    pub(crate) fn apply_material_delta(&mut self, delta: UndoDelta) -> Result<UndoDelta> {
+        let mut inverse_files = Vec::with_capacity(delta.file_changes.len());
+        for (path, target_bytes) in delta.file_changes {
+            let cur = self.project.files.get(&path).cloned();
+            match target_bytes {
+                Some(bytes) => self.project.set_file(path.clone(), bytes),
+                None => {
+                    self.project.remove_file(&path);
+                }
+            }
+            inverse_files.push((path, cur));
+        }
+        let (inv_full_registry, inv_single_record) = if let Some(reg) = delta.full_registry {
+            let prev = std::mem::replace(&mut self.project.registry, reg);
+            (Some(prev), None)
+        } else if let Some((uid, rec)) = delta.single_record {
+            let prev = self
+                .project
+                .registry
+                .records
+                .insert(uid, rec)
+                .map(|old| (uid, old));
+            (None, prev)
+        } else {
+            (None, None)
+        };
+        let _ = self.project.refresh_registry_file();
+        Ok(UndoDelta {
+            scene: None,
+            manifest: self.project.manifest.clone(),
+            settings: self.project.settings.clone(),
+            active_scene: self.project.active_scene,
+            full_registry: inv_full_registry,
+            single_record: inv_single_record,
+            file_changes: inverse_files,
+        })
     }
 
     fn apply_delta(&mut self, delta: UndoDelta) -> Result<UndoDelta> {

@@ -211,6 +211,52 @@ struct Batch {
     rows: Vec<Patch>,
     volumes: Vec<volume::Change>,
     post: Option<Box<PostEdit>>,
+    material: Option<Box<MaterialEdit>>,
+}
+
+/// A native `.material.toml` edit (update, create, instance, or ghost-texture cleanup)
+/// recorded on the unified Map Editor undo/redo timeline so Ctrl+Z / Ctrl+Y restores both
+/// authoring files and live GPU `ResolvedMaterialV2` assets (plus cascaded descendants).
+pub(crate) struct MaterialEdit {
+    pub uids: Vec<AssetUid>,
+    pub delta: Option<UndoDelta>,
+}
+
+impl MaterialEdit {
+    fn apply(&mut self, app: &mut Application, editor: &mut Editor) -> Result<()> {
+        let delta = self
+            .delta
+            .take()
+            .ok_or_else(|| Error("missing material history delta".into()))?;
+        let inverse = editor.apply_material_delta(delta)?;
+        self.delta = Some(inverse);
+        let mut to_hot_swap = self.uids.clone();
+        if let Ok(graph) =
+            falx_build::material_v2::MaterialInheritanceGraph::from_files(&editor.project.files)
+        {
+            for &u in &self.uids {
+                for desc in graph.reverse_dependents(u) {
+                    if !to_hot_swap.contains(&desc) {
+                        to_hot_swap.push(desc);
+                    }
+                }
+            }
+            for u in to_hot_swap {
+                if editor.project.registry.get(u).is_some_and(|r| {
+                    r.kind == ResourceKind::Material && r.meta_file.is_none() && !r.is_builtin
+                }) && let Ok((resolved, _)) = graph.resolve_with_hints(u, |suid| {
+                    falx_build::material_v2::shader_material_hints_from_files(
+                        &editor.project.files,
+                        &editor.project.registry,
+                        suid,
+                    )
+                }) {
+                    app.install_streamed_asset(u, CookedAsset::Material(resolved));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A project baseline is edited alongside scene and Profile commands. Preserve
@@ -755,6 +801,16 @@ impl EditorChanges {
         Ok(())
     }
 
+    #[cfg(any(test, target_arch = "wasm32", feature = "native-editor"))]
+    pub(crate) fn push_material_edit(&mut self, edit: MaterialEdit) {
+        self.commit_gesture();
+        self.undo.push(Batch {
+            material: Some(Box::new(edit)),
+            ..Default::default()
+        });
+        self.redo.clear();
+    }
+
     pub fn history(
         &mut self,
         app: &mut Application,
@@ -776,6 +832,10 @@ impl EditorChanges {
                 .ok_or_else(|| Error("missing project history".into()))?;
             post.apply(app, self.world, ed, redo)?;
         }
+        if batch.material.is_some() {
+            self.live(app)?;
+            ensure(editor.is_some(), "missing project history")?;
+        }
         let prepared = if batch.volumes.is_empty() {
             None
         } else {
@@ -796,7 +856,16 @@ impl EditorChanges {
         } else {
             (&mut self.undo, &mut self.redo)
         };
-        let batch = from.pop().unwrap();
+        let mut batch = from.pop().unwrap();
+        if let Some(mat_edit) = batch.material.as_deref_mut() {
+            let ed = editor
+                .as_deref_mut()
+                .ok_or_else(|| Error("missing project history".into()))?;
+            if let Err(err) = mat_edit.apply(app, ed) {
+                from.push(batch);
+                return Err(err);
+            }
+        }
         if let (Some(ed), Some(index)) = (editor, prepared) {
             ed.install_volumes(app, index, &batch.volumes, redo);
         }
@@ -1655,5 +1724,80 @@ mod tests {
         assert!(tx.dirty());
         app.worlds.insert(id, World::new(id));
         assert!(tx.redo(&mut app).is_err());
+    }
+
+    #[test]
+    fn map_editor_undo_redo_reverts_and_reapplies_material_edits_and_hot_swaps_gpu() {
+        use falx_runtime::fileloader::material_v2::ParamValue;
+        use falx_runtime::scene::World;
+
+        let project = DirectoryProject::new("test");
+        let mut editor = Editor::new(project);
+        let mat_uid = editor.create_material("/assets/materials", "undo_mat").unwrap();
+        let child_uid = editor
+            .create_material_instance("/assets/materials", "undo_child", mat_uid)
+            .unwrap();
+
+        let mut app = Application::default();
+        let id = WorldId(1);
+        let map = editor.project.active_scene;
+        let mut w = World::new(id);
+        w.set_root_scene_uid(map);
+        app.worlds.insert(id, w);
+        let base = MapRequest {
+            project_id: "p".into(),
+            revision: "v".into(),
+            map,
+            platform: CookPlatform::Pc,
+            purpose: Purpose::Edit,
+            patches: vec![],
+        };
+        let mut tx = EditorChanges::attach(&app, id, base, false).unwrap();
+
+        // Commit a roughness edit on the master material and hand its delta to Map EditorChanges.
+        let mut mat_doc = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
+        let initial_roughness = mat_doc.params.get("roughness").cloned();
+        mat_doc
+            .params
+            .insert("roughness".into(), ParamValue::F32(0.15));
+        let before_seq = editor.undo_seq();
+        let (cooked, cascade) = editor.update_material_cascade(mat_uid, mat_doc).unwrap();
+        let delta = editor.take_last_undo_if_advanced(before_seq).unwrap();
+        app.install_streamed_asset(mat_uid, cooked);
+        let mut touched = vec![mat_uid];
+        for (duid, dc) in cascade {
+            touched.push(duid);
+            app.install_streamed_asset(duid, dc);
+        }
+        tx.push_material_edit(MaterialEdit {
+            uids: touched,
+            delta: Some(delta),
+        });
+        assert_eq!(tx.undo_len(), 1);
+        assert_eq!(tx.redo.len(), 0);
+
+        // Undo must revert authoring file AND hot-swap both master & child in Application::assets!
+        tx.history(&mut app, Some(&mut editor), false).unwrap();
+        assert_eq!(tx.undo_len(), 0);
+        assert_eq!(tx.redo.len(), 1);
+        let mat_after_undo = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
+        assert_eq!(mat_after_undo.params.get("roughness").cloned(), initial_roughness);
+        let (_, gpu_child_undo) = app.assets.get_material_by_uid(child_uid).unwrap();
+        assert_eq!(gpu_child_undo.params.get("roughness").cloned(), initial_roughness);
+
+        // Redo must re-apply roughness=0.15 AND hot-swap both master & child back!
+        tx.history(&mut app, Some(&mut editor), true).unwrap();
+        assert_eq!(tx.undo_len(), 1);
+        assert_eq!(tx.redo.len(), 0);
+        let mat_after_redo = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
+        assert_eq!(
+            mat_after_redo.params.get("roughness"),
+            Some(&ParamValue::F32(0.15))
+        );
+        let (_, gpu_child_redo) = app.assets.get_material_by_uid(child_uid).unwrap();
+        assert_eq!(
+            gpu_child_redo.params.get("roughness"),
+            Some(&ParamValue::F32(0.15))
+        );
     }
 }

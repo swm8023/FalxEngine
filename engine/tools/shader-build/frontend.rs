@@ -1485,7 +1485,6 @@ pub fn parse_surface_wesl(
                         "extra_pass" => {
                             is_hook_or_extra = true;
                             let mut pass_name = fn_name.clone();
-                            let mut pass_state = MaterialRenderState::default();
                             let mut ignored_sm = None;
                             let mut stage_hint: Option<String> = None;
                             if let Some(args) = &ca.arguments {
@@ -1502,9 +1501,22 @@ pub fn parse_surface_wesl(
                                         }
                                     }
                                 }
+                            }
+                            let entry = extra_passes_map.entry(pass_name.clone()).or_insert_with(|| {
+                                ExtraPassEntry {
+                                    desc: ExtraPassDesc {
+                                        name: pass_name.clone(),
+                                        role: format!("extra_{pass_name}"),
+                                        render_state: MaterialRenderState::default(),
+                                    },
+                                    vertex_fn: None,
+                                    fragment_fn: None,
+                                }
+                            });
+                            if let Some(args) = &ca.arguments {
                                 parse_render_state_from_args(
                                     args,
-                                    &mut pass_state,
+                                    &mut entry.desc.render_state,
                                     &mut ignored_sm,
                                     None,
                                     source_path,
@@ -1512,18 +1524,6 @@ pub fn parse_surface_wesl(
                                     a_start,
                                 )?;
                             }
-                            let entry = extra_passes_map.entry(pass_name.clone()).or_insert_with(|| {
-                                ExtraPassEntry {
-                                    desc: ExtraPassDesc {
-                                        name: pass_name.clone(),
-                                        role: format!("extra_{pass_name}"),
-                                        render_state: pass_state,
-                                    },
-                                    vertex_fn: None,
-                                    fragment_fn: None,
-                                }
-                            });
-                            entry.desc.render_state = pass_state;
                             let is_vs = stage_hint.as_deref() == Some("vertex")
                                 || func.attributes.iter().any(|a| matches!(a.node(), Attribute::Vertex));
                             if is_vs {

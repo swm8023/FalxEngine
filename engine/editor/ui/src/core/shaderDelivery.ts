@@ -48,12 +48,14 @@ export async function loadProjectShaders(
   pending: Map<string, Uint8Array>,
   uid?: string,
   include: string[] = [],
+  variantsJson?: string,
 ) {
   const retry = (name: string) => (count: number, error: Error) =>
     report(`${name} 下载重试 ${count}/3 · ${error.message}`, true);
   report("正在检查工程 Shader…");
   const query = new URLSearchParams(uid ? { uid } : { base: "1" });
   if (!uid && include.length) query.set("include", include.join(","));
+  if (uid && variantsJson) query.set("variants", variantsJson);
   const path = "/api/shaders/manifest?" + query;
   const { shaders, compiled, elapsed_ms } = await download<Manifest>(path,
     r => r.json(), { signal, onRetry: retry("Shader 清单") });

@@ -605,13 +605,41 @@ pub fn editor_ack_save() {
     EDITOR.with(|e| e.borrow_mut().acknowledge_save());
 }
 
+fn record_material_history_in_map(
+    uids: Vec<AssetUid>,
+    mut delta: Option<crate::service::UndoDelta>,
+) {
+    if delta.is_none() {
+        return;
+    }
+    MAPS.with(|m| {
+        if let Some(maps) = m.borrow_mut().as_mut()
+            && let Ok(tx) = maps.tx()
+        {
+            tx.push_material_edit(crate::service::editor_changes::MaterialEdit {
+                uids,
+                delta: delta.take(),
+            });
+        }
+    });
+    if let Some(delta) = delta {
+        EDITOR.with(|e| e.borrow_mut().restore_undo_delta(delta));
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_undo() -> i32 {
+    if MAPS.with(|m| m.borrow().is_none()) {
+        return runtime::result(EDITOR.with(|e| e.borrow_mut().undo()));
+    }
     map_edit(|tx, app| EDITOR.with(|e| tx.history(app, Some(&mut e.borrow_mut()), false)))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_redo() -> i32 {
+    if MAPS.with(|m| m.borrow().is_none()) {
+        return runtime::result(EDITOR.with(|e| e.borrow_mut().redo()));
+    }
     map_edit(|tx, app| EDITOR.with(|e| tx.history(app, Some(&mut e.borrow_mut()), true)))
 }
 
@@ -1358,9 +1386,16 @@ pub fn editor_take_play_window_commands() -> i32 {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_create_material(folder: String, name: String) -> i32 {
-    let res = EDITOR.with(|e| e.borrow_mut().create_material(&folder, &name));
+    let res = EDITOR.with(|e| {
+        let mut ed = e.borrow_mut();
+        let before = ed.undo_seq();
+        let uid = ed.create_material(&folder, &name)?;
+        let delta = ed.take_last_undo_if_advanced(before);
+        Ok::<_, Error>((uid, delta))
+    });
     match res {
-        Ok(uid) => {
+        Ok((uid, delta)) => {
+            record_material_history_in_map(vec![uid], delta);
             runtime::output(uid.to_canonical().into_bytes());
             0
         }
@@ -1388,12 +1423,16 @@ pub fn editor_create_material_instance(
 ) -> i32 {
     let res = AssetUid::parse(&parent_uid_str).and_then(|parent_uid| {
         EDITOR.with(|e| {
-            e.borrow_mut()
-                .create_material_instance(&folder, &name, parent_uid)
+            let mut ed = e.borrow_mut();
+            let before = ed.undo_seq();
+            let uid = ed.create_material_instance(&folder, &name, parent_uid)?;
+            let delta = ed.take_last_undo_if_advanced(before);
+            Ok::<_, Error>((uid, delta))
         })
     });
     match res {
-        Ok(uid) => {
+        Ok((uid, delta)) => {
+            record_material_history_in_map(vec![uid], delta);
             runtime::output(uid.to_canonical().into_bytes());
             0
         }
@@ -1463,16 +1502,24 @@ pub fn editor_update_material(uid_str: String) -> i32 {
     let res = (|| -> Result<()> {
         let uid = AssetUid::parse(&uid_str)?;
         let (updated, commit, cancel_preview) = parse_material_update_payload(&bytes)?;
-        let (cooked, cascade) = EDITOR.with(|e| {
+        let (cooked, cascade, delta) = EDITOR.with(|e| {
             let mut ed = e.borrow_mut();
+            let before = ed.undo_seq();
             let (c, desc) =
                 ed.update_material_cascade_with_mode(uid, updated, commit, cancel_preview)?;
+            let delta = ed.take_last_undo_if_advanced(before);
             record_loaded_asset(&ed.project, uid);
             for (duid, _) in &desc {
                 record_loaded_asset(&ed.project, *duid);
             }
-            Ok::<_, Error>((c, desc))
+            Ok::<_, Error>((c, desc, delta))
         })?;
+        let mut touched_uids = Vec::with_capacity(1 + cascade.len());
+        touched_uids.push(uid);
+        for (duid, _) in &cascade {
+            touched_uids.push(*duid);
+        }
+        record_material_history_in_map(touched_uids, delta);
         runtime::hot_swap_asset(uid, &cooked);
         let mut all_deps = Vec::new();
         if let CookedAsset::Material(ref m) = cooked {
@@ -1516,15 +1563,23 @@ pub fn editor_clean_ghost_textures(uid_str: String) -> i32 {
         let uid = AssetUid::parse(&uid_str)?;
         let payload: Payload = serde_json::from_slice(&bytes)
             .map_err(|e| Error(format!("invalid ghost texture cleanup payload: {e}")))?;
-        let (removed, cooked, cascade) = EDITOR.with(|e| {
+        let (removed, cooked, cascade, delta) = EDITOR.with(|e| {
             let mut ed = e.borrow_mut();
+            let before = ed.undo_seq();
             let res = ed.clean_material_ghost_textures(uid, &payload.active_slots)?;
+            let delta = ed.take_last_undo_if_advanced(before);
             record_loaded_asset(&ed.project, uid);
             for (duid, _) in &res.2 {
                 record_loaded_asset(&ed.project, *duid);
             }
-            Ok::<_, Error>(res)
+            Ok::<_, Error>((res.0, res.1, res.2, delta))
         })?;
+        let mut touched_uids = Vec::with_capacity(1 + cascade.len());
+        touched_uids.push(uid);
+        for (duid, _) in &cascade {
+            touched_uids.push(*duid);
+        }
+        record_material_history_in_map(touched_uids, delta);
         runtime::hot_swap_asset(uid, &cooked);
         for (duid, dc) in cascade {
             runtime::hot_swap_asset(duid, &dc);

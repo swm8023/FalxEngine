@@ -293,10 +293,24 @@ impl FrameRendererLists {
                     .map(|h| h.uid)
                     .or(sub.default_material)
                     .unwrap_or_else(builtin_uids::default_material);
-                let (alpha_mode, transmissive, double_sided) = material_summaries
+                let (alpha_mode, transmissive, double_sided, queue_priority) = material_summaries
                     .get(&mat_uid)
-                    .map(|s| (s.alpha_mode, s.transmissive, s.double_sided))
-                    .unwrap_or((AlphaMode::Opaque, false, false));
+                    .map(|s| {
+                        (
+                            s.alpha_mode,
+                            s.transmissive,
+                            s.double_sided,
+                            crate::render::scene_draw::queue_offset_to_priority(
+                                s.render_state.queue_offset,
+                            ),
+                        )
+                    })
+                    .unwrap_or((
+                        AlphaMode::Opaque,
+                        false,
+                        false,
+                        crate::render::scene_draw::queue_offset_to_priority(0),
+                    ));
                 // Without a receiver transform the lens shader must use the primary
                 // snapshot, never sample a cropped capture as a full-screen image.
                 let lens_idx = captures
@@ -316,7 +330,7 @@ impl FrameRendererLists {
                     transmissive,
                     double_sided,
                     planar_index,
-                    queue_priority: 0,
+                    queue_priority,
                     aabb_min: sub.aabb_min,
                     aabb_max: sub.aabb_max,
                     world_center,

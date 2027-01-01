@@ -170,7 +170,15 @@ export const MaterialInspector2: React.FC<{
     if (!bridge) return;
     try {
       bridge.updateMaterial(uid, nextAuthoring, options);
-      setInspection(bridge.inspectMaterial(uid));
+      const nextInspection = bridge.inspectMaterial(uid);
+      setInspection(nextInspection);
+      if (options.commit && nextInspection) {
+        void bridge.ensureMaterialVariant?.(
+          nextInspection.resolved.shader_uid,
+          nextInspection.resolved.keywords,
+          nextInspection.resolved.render_state
+        );
+      }
       if (options.commit || options.cancelPreview) {
         syncFromBridge();
       }

@@ -12,6 +12,7 @@ import type {
   ExportPlatform,
   LightingPath,
   MaterialInspectionV2,
+  MaterialRenderState,
   MaterialTomlV2,
   ModelInspection,
   PlayStateSnapshot,
@@ -24,6 +25,7 @@ import type {
   TextureInspection,
   TexturePlatform,
   TextureMetaData,
+  VariantValue,
   ViewPose,
 } from "./types";
 
@@ -62,7 +64,15 @@ export interface EngineBridge {
   exportTarget(target: ExportPlatform, options?: ExportBuildOptions): Promise<void>;
   retainSurfaceShader?(uid: string): () => void;
   compileProjectShaders(): Promise<boolean>;
-  compileSingleShader(uid: string): Promise<SingleShaderCompileResult>;
+  compileSingleShader(
+    uid: string,
+    extraVariants?: Record<string, VariantValue>,
+  ): Promise<SingleShaderCompileResult>;
+  ensureMaterialVariant?(
+    shaderUid: string,
+    effectiveKeywords: Record<string, VariantValue>,
+    renderState?: MaterialRenderState,
+  ): Promise<void>;
   getShaderSchemas(): ShaderLibrarySchemaSnapshot;
   inspectShader(uid: string): Promise<ShaderInspectionPayload>;
   setDebugViewMode(mode: DebugViewMode): void;

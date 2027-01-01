@@ -1,6 +1,6 @@
 import { MapClient } from "./mapClient";
 import { volumeCommand, type VolumeBridge, type VolumeRequest, type VolumeReplies } from "./volume";
-import { createNativeEngine, isNative } from "./nativeEngine";
+import { createNativeEngine, isNative, nativeStatus } from "./nativeEngine";
 import type { GraphReply, GraphRequest, GraphSource } from "./animationGraph";
 import { savePendingGraphs } from "./animationDocuments";
 import { textureSettingsPath } from "./textureSettings";
@@ -31,6 +31,7 @@ import type {
   ExportPlatform,
   LightingPath,
   MaterialInspectionV2,
+  MaterialRenderState,
   MaterialTomlV2,
   ModelInspection,
   PlayStateSnapshot,
@@ -43,8 +44,10 @@ import type {
   TextureInspection,
   TexturePlatform,
   TextureMetaData,
+  VariantValue,
   ViewPose,
 } from "./types";
+import { buildVariantCompileTuple, hasCompiledVariant } from "./materialSchema";
 import { download, DownloadError } from "../../../../launchers/web/host/download.js";
 import { loadProjectShaders } from "./shaderDelivery";
 import { useConsoleStore } from "./consoleStore";
@@ -126,6 +129,7 @@ export class EditorEngineBridge implements EngineBridge {
   private detachNavigation?: () => void;
   private watchTimer?: number;
   private lastWatchFingerprint = "";
+  private lastEngineFingerprint = "";
   private lastWeslHashes: Record<string, string> = {};
   private watchBusy = false;
   private readonly lifetime = new AbortController();
@@ -137,6 +141,7 @@ export class EditorEngineBridge implements EngineBridge {
   private installed = new Set<string>();
   private loading = new Map<string, AbortController>();
   private failed = new Set<string>();
+  private requestedVariants = new Map<string, Set<string>>();
 
   get storageLabel(): string {
     return this.client?.label || "连接后端…";
@@ -290,26 +295,39 @@ export class EditorEngineBridge implements EngineBridge {
       if (!resp.ok) return;
       const data = (await resp.json()) as {
         fingerprint: string;
+        engine_fingerprint?: string;
         project_revision: string;
         shaders: Array<{ uid: string; path: string; hash: string }>;
         wesl_hashes: Record<string, string>;
       };
       if (!this.lastWatchFingerprint) {
         this.lastWatchFingerprint = data.fingerprint;
+        this.lastEngineFingerprint = data.engine_fingerprint ?? "";
         this.lastWeslHashes = data.wesl_hashes ?? {};
         return;
       }
       if (data.fingerprint === this.lastWatchFingerprint) return;
       if (!isNative) {
         this.lastWatchFingerprint = data.fingerprint;
+        this.lastEngineFingerprint = data.engine_fingerprint ?? this.lastEngineFingerprint;
         await this.compileProjectShaders();
         return;
       }
+      const engineChanged =
+        Boolean(data.engine_fingerprint) &&
+        data.engine_fingerprint !== this.lastEngineFingerprint;
       const changedFiles = Object.entries(data.wesl_hashes ?? {})
         .filter(([p, h]) => this.lastWeslHashes[p] !== h)
         .map(([p]) => p);
       this.lastWatchFingerprint = data.fingerprint;
+      if (data.engine_fingerprint) {
+        this.lastEngineFingerprint = data.engine_fingerprint;
+      }
       this.lastWeslHashes = data.wesl_hashes ?? {};
+      if (engineChanged) {
+        await this.compileProjectShaders();
+        return;
+      }
       if (changedFiles.length === 0) return;
 
       // Determine affected shaders (matching manifest or same directory `.wesl`; fallback to all custom shaders).
@@ -567,21 +585,63 @@ export class EditorEngineBridge implements EngineBridge {
     }
   }
 
-  compileSingleShader(uid: string): Promise<SingleShaderCompileResult> {
-    return this.loadSingleShader(uid, this.lifetime.signal);
+  compileSingleShader(
+    uid: string,
+    extraVariants?: Record<string, VariantValue>,
+  ): Promise<SingleShaderCompileResult> {
+    return this.loadSingleShader(uid, this.lifetime.signal, extraVariants);
   }
 
-  private async loadSingleShader(uid: string, signal: AbortSignal): Promise<SingleShaderCompileResult> {
+  async ensureMaterialVariant(
+    shaderUid: string,
+    effectiveKeywords: Record<string, VariantValue>,
+    renderState?: MaterialRenderState,
+  ): Promise<void> {
+    if (!this.engine || !this.shaderBaseReady) return;
+    const schemas = this.getShaderSchemas();
+    const shader = schemas.shaders.find((s) => s.uid === shaderUid);
+    if (!shader || hasCompiledVariant(shader, effectiveKeywords, renderState)) return;
+    const tuple = buildVariantCompileTuple(shader, effectiveKeywords, renderState);
+    const key = JSON.stringify(tuple);
+    let seen = this.requestedVariants.get(shaderUid);
+    if (!seen) {
+      seen = new Set();
+      this.requestedVariants.set(shaderUid, seen);
+    }
+    if (seen.has(key)) return;
+    seen.add(key);
+    const result = await this.compileSingleShader(shaderUid, tuple);
+    if (!result.ok) {
+      // Allow retry if user edits the shader later.
+      seen.delete(key);
+    }
+  }
+
+  private async loadSingleShader(
+    uid: string,
+    signal: AbortSignal,
+    extraVariants?: Record<string, VariantValue>,
+  ): Promise<SingleShaderCompileResult> {
     const engine = this.reqEngine();
     const store = useEditorStore.getState();
     const log = useConsoleStore.getState().push;
+    const variantsJson =
+      extraVariants && Object.keys(extraVariants).length > 0
+        ? JSON.stringify(extraVariants)
+        : undefined;
     try {
       let stats: { compileMs?: number; variants?: number } = {};
       if (isNative && engine.patchEditorShader) {
-        await engine.patchEditorShader(uid);
+        await engine.patchEditorShader(uid, variantsJson);
       } else {
         const { compileMs, variants } = await loadProjectShaders(
-          engine, signal, (msg, retry) => { if (retry) log(msg, "warn"); }, new Map(), uid,
+          engine,
+          signal,
+          (msg, retry) => { if (retry) log(msg, "warn"); },
+          new Map(),
+          uid,
+          [],
+          variantsJson,
         );
         stats = { compileMs, variants };
       }
@@ -624,7 +684,7 @@ export class EditorEngineBridge implements EngineBridge {
   }
 
   async inspectShader(uid: string): Promise<ShaderInspectionPayload> {
-    const target = isNative ? "vulkan" : "web";
+    const target = isNative ? (nativeStatus()?.target ?? "dx12") : "web";
     const resp = await fetch(`/api/shaders/${encodeURIComponent(uid)}/inspect?target=${target}`, {
       credentials: "same-origin",
       cache: "no-store",
@@ -843,12 +903,16 @@ export class EditorEngineBridge implements EngineBridge {
   createMaterial(folder: string, name: string): string {
     const engine = this.reqEngine();
     engine.call("editor_create_material", folder, name);
-    return engine.decoder.decode(engine.output());
+    const uid = engine.decoder.decode(engine.output());
+    this.maps?.refresh();
+    return uid;
   }
   createMaterialInstance(folder: string, name: string, parentUid: string): string {
     const engine = this.reqEngine();
     engine.call("editor_create_material_instance", folder, name, parentUid);
-    return engine.decoder.decode(engine.output());
+    const uid = engine.decoder.decode(engine.output());
+    this.maps?.refresh();
+    return uid;
   }
   createScene(folder: string, name: string): string {
     const engine = this.reqEngine();
@@ -905,6 +969,9 @@ export class EditorEngineBridge implements EngineBridge {
       return;
     }
     engine.call("editor_update_material", uid);
+    if (!options || options.commit !== false || options.cancelPreview) {
+      this.maps?.refresh();
+    }
     this.client?.drainPendingDeps();
   }
   async cleanGhostTextures(uid: string, activeSlots: string[]): Promise<string[]> {
@@ -912,6 +979,7 @@ export class EditorEngineBridge implements EngineBridge {
     engine.input(JSON.stringify({ active_slots: activeSlots }));
     engine.call("editor_clean_ghost_textures", uid);
     const { removed } = JSON.parse(engine.decoder.decode(engine.output())) as { removed: string[] };
+    this.maps?.refresh();
     this.client?.drainPendingDeps();
     return removed;
   }
