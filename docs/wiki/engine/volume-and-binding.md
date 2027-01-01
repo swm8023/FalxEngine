@@ -55,9 +55,9 @@
   - `binding/` 暴露类型擦除的 [`TargetRegistry`](../../../engine/runtime/binding/program.rs) 与 `BindingTarget::default_sample_mode()`；[`LightProfile`](../../../engine/runtime/scene/components/volume_bindings.rs) 及 `Light`/`Pose`/`Environment` 目标注册归属 `scene/components/volume_bindings.rs`，任意业务组件只需实现 `BindingTarget` 即可动态注册接入。
 - **元数据与编译表分离代际**：引擎与 Gameplay 可注册原生定义，编辑器还可新增纯数据的 `.volume-type.toml` 定义和 `.volume.toml` 资产。[`CompiledTable`](../../../engine/runtime/volume/table.rs) 将 `layout_generation`（结构/槽位代际）与 `data_revision`（Profile 数值修订）分离，仅挂卸局部 Profile 或修改数值时保持 `layout_generation` 稳定，绑定图零重绑、外部 `VolumeHandle` 不失效。
 - **热路径优化**：
-  - 内部 `Sample` 为 `Copy`（枚举离散值按 `u16` 索引，热路径零 `String` 堆分配），`CompiledProfile` 仅遍历稀疏启用字段，`Evaluator` 支持单槽位（`evaluate_slot`）与仿射求值（`evaluate_slot_affine`）。
-  - [空间索引](../../../engine/runtime/scene/streaming/volume/index.rs)通过 ECS 变更检测在静态帧 `O(1)` 跳过重建，复用外部 scratch 缓冲零分配；[采样缓存](../../../engine/runtime/volume/sampling.rs)在 `Self` 点未命中任何局部 Volume 时直接复用全局快照，并按组的 `has_tracks` / `has_variants` 细粒度失效。
-  - [执行程序](../../../engine/runtime/binding/program.rs)复用 `QueryState`，利用组件 `summary_tick` 在静态帧跳过未脏目标（同时响应 `Changed<C>` 基础组件编辑），原地更新已有的 `Resolved<C>`，消除反复 `insert` 引发的原型迁移。
+  - 内部 `Sample` 为 `Copy`（枚举离散值按 `u16` 索引，热路径零 `String` 堆分配），`CompiledTable` 使用 `FixedHasher` 与按组索引直查的 `CompiledProfile.groups` 连续数组并仅遍历稀疏启用字段；`Evaluator` 支持单槽位（`evaluate_slot`）、仿射求值（`evaluate_slot_affine`）与只读点查（`query_readonly` / `query_readonly_slot`，复用线程局部 scratch 与消费方已缓存 `GlobalPrefix` 及 `TrackCache`，免建完整 `State` 与 `Vec` 堆分配）。
+  - [空间索引](../../../engine/runtime/scene/streaming/volume/index.rs)通过 ECS 变更检测在静态帧 `O(1)` 跳过重建，并将发生 `WorldTransform`/`Volume` 变更的局部 Volume 自动晋升至动态小集（超过 64 个时建次级小型 BVH，连续 60 帧静止后批量回迁静态 BVH），避免单/少量动态 Volume 触发静态大 BVH 全量重建；[采样缓存](../../../engine/runtime/volume/sampling.rs)在 `Self` 点未命中任何局部 Volume 时直接复用全局快照，并按组的 `has_tracks` / `has_variants` 细粒度失效。
+  - [执行程序](../../../engine/runtime/binding/program.rs)复用 `QueryState`，利用组件 `summary_tick` 在静态帧跳过未脏目标（同时响应 `Changed<C>` 基础组件编辑），原地更新已有的 `Resolved<C>` 消除原型迁移；在非 Wasm 多线程构建且单程序目标 `>= 256` 时，先主线程预热 1 个实体，再经 `QueryState::par_iter_mut` 搭配线程局部 `WorkerCache` 并行求值与原地写回，并在主线程按稳定 `Entity` 顺序归并结构变更与统计。
 - **单次发布与增量姿态传播**：[世界调度](../../../engine/runtime/application/world_frame.rs)在流送提交和动画之后、LOD 之前执行 `collect_changes` → `publish_volumes` → [`propagate_resolved_poses`](../../../engine/runtime/scene/hierarchy.rs)。已移除双阶段 `pose_index`/`pose_cache`；所有绑定目标在单次发布中统一求值，`propagate_resolved_poses` 仅对 `Resolved<Pose>` 变更或移除的实体子树增量传播世界变换，渲染与调试读取同一帧的有效值。
 
 ## 流送、查询和排错
@@ -73,4 +73,4 @@ let fog = ctx.volume_slot::<f32>("fog", "fog_density")?;
 let density = ctx.volume_query(position, 1, fog)?;
 ```
 
-完整的多视口、基础灯光强度编辑与天气切换用法见[回归行为](../../../engine/tools/volume-system/probe.rs)。设计约定与边界见[初始规格](../../scope/2026-12-30-volume-system.md)与[解耦和性能优化规格](../../scope/2026-12-31-volume-decoupling-and-perf.md)。
+完整的多视口、基础灯光强度编辑与天气切换用法见[回归行为](../../../engine/tools/volume-system/probe.rs)。设计约定与边界见[初始规格](../../scope/2026-12-30-volume-system.md)、[解耦和性能优化规格](../../scope/2026-12-31-volume-decoupling-and-perf.md)与[二次热路径性能优化规格](../../scope/2027-01-01-volume-perf-followup.md)。

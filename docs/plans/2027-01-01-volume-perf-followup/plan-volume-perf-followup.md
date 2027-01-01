@@ -76,15 +76,15 @@
 
 **Acceptance:** Release M6 `query_slot` 100% local hit p50 `< 1.0 µs`, M4-A 1,000V moving-1-Volume p50 `< 100 µs`, M4-B 10,000L `Self Inside` p50 `< 3,000 µs` (`>= 3×` speedup), M1/M2/M5 show zero regression, temporary `build/verification/volume-perf-followup-bench/` is deleted, and full workspace Release tests plus native and `wasm32` clippy pass with zero warnings.
 
-- [ ] **Step 1:** Build Release `falx-runtime` in `.worktree/volume-perf-followup` via `cargo build --release --locked -p falx-runtime --lib` and run the standalone M1/M2/M4-A/M4-B/M5/M6 Release benchmark in `build/verification/volume-perf-followup-bench/`. Record all p50/p95/mean numbers and `VolumeStats` against the pre-optimization baseline.
-- [ ] **Step 2:** Verify `PARALLEL_THRESHOLD` across 200L, 500L (M1), 1,000L, 5,000L, and 10,000L; if tuning improves M1/M4-B without hurting small scenes, apply adjustment, re-measure, and checkpoint.
-- [ ] **Step 3:** Remove `build/verification/volume-perf-followup-bench/` completely so no temporary verification files remain.
-- [ ] **Step 4:** Run full verification commands inside `.worktree/volume-perf-followup`:
+- [x] **Step 1:** Build Release `falx-runtime` in `.worktree/volume-perf-followup` via `cargo build --release --locked -p falx-runtime --lib` and run the standalone M1/M2/M4-A/M4-B/M5/M6 Release benchmark in `build/verification/volume-perf-followup-bench/`. Record all p50/p95/mean numbers and `VolumeStats` against the pre-optimization baseline.
+- [x] **Step 2:** Verify `PARALLEL_THRESHOLD` across 200L, 500L (M1), 1,000L, 5,000L, and 10,000L; if tuning improves M1/M4-B without hurting small scenes, apply adjustment, re-measure, and checkpoint.
+- [x] **Step 3:** Remove `build/verification/volume-perf-followup-bench/` completely so no temporary verification files remain.
+- [x] **Step 4:** Run full verification commands inside `.worktree/volume-perf-followup`:
   - `cargo test --workspace --release --locked`
   - `cargo clippy --workspace --all-targets --release --locked -- -D warnings`
   - `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings`
   Verify all exit 0 with zero failures and zero warnings.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` if any tuning edits occurred during Task 4; otherwise record skipped checkpoint (no code changes).
+- [x] **Step 5:** Git checkpoint via `git-workflow` if any tuning edits occurred during Task 4; otherwise record skipped checkpoint (no code changes).
 
 ---
 
@@ -96,6 +96,6 @@
 
 **Acceptance:** `docs/wiki/engine/volume-and-binding.md` accurately documents the read-only slot prefix & `TrackCache` reuse, dual static-BVH/dynamic-list spatial index, and multi-threaded `par_iter_mut` large-scale binding execution, passes `wiki-tool.mjs validate`, and the branch passes `git-workflow` `finalize`.
 
-- [ ] **Step 1:** Update `docs/wiki/engine/volume-and-binding.md` hot-path optimization bullets to reflect the three implemented optimizations concisely and accurately.
-- [ ] **Step 2:** Run `node engine/tools/wiki-tool.mjs validate` (inside `.worktree/volume-perf-followup`) and confirm exit 0 with zero broken links or formatting errors.
-- [ ] **Step 3:** Git checkpoint via `git-workflow` for `docs/wiki/engine/volume-and-binding.md` and plan checkbox updates; then execute `git-workflow` `finalize` (`complete`) to sync/rebase, push, merge into clean `main`, push `main`, and clean up the worktree and feature branch.
+- [x] **Step 1:** Update `docs/wiki/engine/volume-and-binding.md` hot-path optimization bullets to reflect the three implemented optimizations concisely and accurately.
+- [x] **Step 2:** Run `node engine/tools/wiki-tool.mjs validate` (inside `.worktree/volume-perf-followup`) and confirm exit 0 with zero broken links or formatting errors.
+- [x] **Step 3:** Git checkpoint via `git-workflow` for `docs/wiki/engine/volume-and-binding.md` and plan checkbox updates; then execute `git-workflow` `finalize` (`complete`) to sync/rebase, push, merge into clean `main`, push `main`, and clean up the worktree and feature branch.
