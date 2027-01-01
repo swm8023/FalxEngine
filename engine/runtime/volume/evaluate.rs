@@ -382,6 +382,7 @@ pub struct AffineGlobalPrefix {
 enum TrackLookup<'a> {
     Mut(&'a mut TrackCache),
     ReadOnly(&'a TrackCache),
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
     Worker {
         shared: &'a TrackCache,
         local: &'a mut TrackCache,
@@ -437,6 +438,7 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
     pub(crate) fn new_worker(
         table: &'a CompiledTable,
         shared: &'a TrackCache,
@@ -887,6 +889,7 @@ impl<'a> Evaluator<'a> {
                 TrackLookup::ReadOnly(cache) => cache
                     .get(self.table.data_revision(), index, self.hour)
                     .unwrap_or_else(|| self.table.tracks[index].at(self.hour)),
+                #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
                 TrackLookup::Worker { shared, local } => local.sample_with_fallback(
                     shared,
                     self.table.data_revision(),

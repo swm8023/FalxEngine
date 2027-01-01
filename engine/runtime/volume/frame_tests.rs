@@ -1424,3 +1424,316 @@ fn volume_readonly_query_and_query_slot_match_trace_across_weather_tracks_masks_
     // Read-only queries must leave published frame stats completely untouched.
     assert_eq!(volumes.stats, stats_before);
 }
+
+#[test]
+fn volume_parallel_binding_large_batch_handles_modes_affine_quat_structural_and_errors() {
+    let mut env = source(1, 0., Some(1), Some(2));
+    env.put(EnvironmentSettings {
+        hour: 0.,
+        speed: 3600.,
+        default_weather: "sun".into(),
+        weights: BTreeMap::from([("sun".into(), 0.6), ("rain".into(), 0.4)]),
+        ..Default::default()
+    });
+    let mut local_a = source(2, 8., Some(3), Some(4));
+    local_a.put(Pose {
+        translation: [10., 0., 0.],
+        ..Default::default()
+    });
+    local_a.put(Volume {
+        priority: 10,
+        weight: 1.0,
+        blend_distance: 4.0,
+        ..Default::default()
+    });
+    let mut anchor_in = row(50);
+    anchor_in.put(Pose {
+        translation: [10., 0., 0.],
+        ..Default::default()
+    });
+    let mut anchor_out = row(51);
+    anchor_out.put(Pose {
+        translation: [-50., 0., 0.],
+        ..Default::default()
+    });
+
+    let mut app = scene(vec![env, local_a, anchor_in, anchor_out]);
+
+    let make_light_group = |scale_a: f32, scale_b: f32, intensity: f32, color: [f32; 3], yaw: f32| {
+        let q0 = Quat::from_rotation_y(yaw).to_array();
+        let q1 = Quat::from_rotation_y(yaw + 0.5).to_array();
+        ProfileGroup {
+            id: "Light".into(),
+            type_key: volume_bindings::definitions()[0].key.clone(),
+            version: 1,
+            fields: vec![
+                ProfileField {
+                    key: "intensity_scale".into(),
+                    enabled: true,
+                    source: FieldSource::Track(Track {
+                        interpolation: Interpolation::Linear,
+                        keys: vec![
+                            Keyframe {
+                                hour: 0.,
+                                value: Value::Float(scale_a),
+                            },
+                            Keyframe {
+                                hour: 12.,
+                                value: Value::Float(scale_b),
+                            },
+                        ],
+                    }),
+                },
+                ProfileField {
+                    key: "intensity".into(),
+                    enabled: true,
+                    source: FieldSource::Constant(Value::Float(intensity)),
+                },
+                ProfileField {
+                    key: "color".into(),
+                    enabled: true,
+                    source: FieldSource::Constant(Value::Color(color)),
+                },
+                ProfileField {
+                    key: "rotation".into(),
+                    enabled: true,
+                    source: FieldSource::Track(Track {
+                        interpolation: Interpolation::Linear,
+                        keys: vec![
+                            Keyframe {
+                                hour: 0.,
+                                value: Value::Quaternion(q0),
+                            },
+                            Keyframe {
+                                hour: 12.,
+                                value: Value::Quaternion(q1),
+                            },
+                        ],
+                    }),
+                },
+            ],
+        }
+    };
+    // Global sun / rain
+    profile(&mut app, 1, 1, vec![make_light_group(0.5, 1.0, 20., [1.0, 0.8, 0.6], 0.0)]);
+    profile(&mut app, 2, 1, vec![make_light_group(0.25, 0.75, 40., [0.5, 0.6, 0.8], 0.2)]);
+    // Local sun / rain
+    profile(&mut app, 3, 1, vec![make_light_group(1.5, 2.0, 80., [0.9, 0.4, 0.2], 0.4)]);
+    profile(&mut app, 4, 1, vec![make_light_group(1.0, 1.5, 60., [0.3, 0.4, 0.9], 0.6)]);
+
+    let world_listener = VolumeListener {
+        mode: VolumeSampleMode::World,
+        ..Default::default()
+    };
+    let anchor_in_listener = VolumeListener {
+        mode: VolumeSampleMode::Anchor,
+        anchor: Some(SoftEntityRef::Local { source_id: 50 }),
+        ..Default::default()
+    };
+    let anchor_out_listener = VolumeListener {
+        mode: VolumeSampleMode::Anchor,
+        anchor: Some(SoftEntityRef::Local { source_id: 51 }),
+        ..Default::default()
+    };
+    let mul_binding = scale_binding(SoftEntityRef::SelfEntity);
+    let affine_binding = VolumeBinding {
+        declarations: vec![BindingDeclaration {
+            group: "Light".into(),
+            target: SoftEntityRef::SelfEntity,
+            rules: vec![
+                BindingRule {
+                    source: "color".into(),
+                    target: TargetKey::new(Light::KEY, "color"),
+                    operation: Operation::Override,
+                    weight: 1.0,
+                },
+                BindingRule {
+                    source: "intensity".into(),
+                    target: TargetKey::new(Light::KEY, "intensity"),
+                    operation: Operation::Lerp,
+                    weight: 0.5,
+                },
+            ],
+            ..Default::default()
+        }],
+    };
+    let rot_binding = VolumeBinding {
+        declarations: vec![BindingDeclaration {
+            group: "Light".into(),
+            target: SoftEntityRef::SelfEntity,
+            accepted: vec![TargetKey::new(Pose::KEY, "rotation")],
+            ..Default::default()
+        }],
+    };
+
+    let w = app.worlds.get_mut(&MAIN).unwrap();
+    let mut world_lights = Vec::with_capacity(200);
+    for i in 0..200 {
+        world_lights.push(
+            w.ecs
+                .spawn((
+                    lamp(100. + i as f32),
+                    world_listener.clone(),
+                    mul_binding.clone(),
+                ))
+                .id(),
+        );
+    }
+    let mut self_affine_lights = Vec::with_capacity(200);
+    for i in 0..200 {
+        // Half inside local_a at x=10, half outside at x=-40.
+        let x = if i % 2 == 0 { 10. } else { -40. };
+        self_affine_lights.push(
+            w.ecs
+                .spawn((
+                    lamp(40. + i as f32 * 0.5),
+                    Pose {
+                        translation: [x, 0., 0.],
+                        ..Default::default()
+                    },
+                    affine_binding.clone(),
+                ))
+                .id(),
+        );
+    }
+    let mut anchor_lights = Vec::with_capacity(100);
+    for i in 0..100 {
+        let listener = if i % 2 == 0 {
+            anchor_in_listener.clone()
+        } else {
+            anchor_out_listener.clone()
+        };
+        anchor_lights.push(
+            w.ecs
+                .spawn((
+                    crate::scene::CellMembership(CellId::PERSISTENT),
+                    lamp(80. + i as f32),
+                    listener,
+                    mul_binding.clone(),
+                ))
+                .id(),
+        );
+    }
+    let mut pose_entities = Vec::with_capacity(100);
+    for i in 0..100 {
+        let x = if i % 2 == 0 { 10. } else { -40. };
+        pose_entities.push(
+            w.ecs
+                .spawn((
+                    Pose {
+                        translation: [x, 1., 0.],
+                        ..Default::default()
+                    },
+                    rot_binding.clone(),
+                ))
+                .id(),
+        );
+    }
+
+    // Frame 0: initial structural insert of 500 Resolved<Light> + 100 Resolved<Pose> (> PARALLEL_THRESHOLD).
+    app.simulate(0.).unwrap();
+    {
+        let w = &app.worlds[&MAIN];
+        let stats = w.volumes().stats;
+        assert_eq!(stats.writes, 600, "{stats:?}");
+        assert_eq!(stats.removals, 0);
+        assert!(w.volumes().diagnostics.is_empty(), "{:?}", w.volumes().diagnostics);
+        // Expected hour=0 weights (sun=0.6, rain=0.4):
+        // Global scale = 0.6*0.5 + 0.4*0.25 = 0.4
+        // Local scale  = 0.6*1.5 + 0.4*1.0  = 1.3
+        // Global intensity = 0.6*20 + 0.4*40 = 28; Local intensity = 0.6*80 + 0.4*60 = 72
+        for (i, &e) in world_lights.iter().enumerate() {
+            close(resolved(w, e).unwrap(), (100. + i as f32) * 0.4);
+        }
+        for (i, &e) in self_affine_lights.iter().enumerate() {
+            let base = 40. + i as f32 * 0.5;
+            let target_i = if i % 2 == 0 { 72. } else { 28. };
+            close(resolved(w, e).unwrap(), base * 0.5 + target_i * 0.5);
+            let col = w.ecs.get::<Resolved<Light>>(e).unwrap().0.0.color;
+            let exp_col = if i % 2 == 0 {
+                [0.6 * 0.9 + 0.4 * 0.3, 0.4, 0.6 * 0.2 + 0.4 * 0.9]
+            } else {
+                [0.6 * 1.0 + 0.4 * 0.5, 0.6 * 0.8 + 0.4 * 0.6, 0.6 * 0.6 + 0.4 * 0.8]
+            };
+            for c in 0..3 {
+                assert!((col[c] - exp_col[c]).abs() < 1e-4);
+            }
+        }
+        for (i, &e) in anchor_lights.iter().enumerate() {
+            let factor = if i % 2 == 0 { 1.3 } else { 0.4 };
+            close(resolved(w, e).unwrap(), (80. + i as f32) * factor);
+        }
+        for &e in &pose_entities {
+            assert!(w.ecs.get::<Resolved<Pose>>(e).is_some());
+        }
+    }
+
+    // Frame 1: advance TOD by 6 hours (dt=6s at speed=3600) -> parallel in-place overwrite!
+    app.simulate(6.).unwrap();
+    {
+        let w = &app.worlds[&MAIN];
+        let stats = w.volumes().stats;
+        // 300 animated scale lights (200 world + 100 anchor) + 100 animated pose entities = 400 writes;
+        // 200 affine lights use constant intensity & color so their Resolved<Light> values are unchanged!
+        assert_eq!(stats.writes, 400, "{stats:?}");
+        assert_eq!(stats.removals, 0);
+        // Hour=6: Global scale = 0.6*0.75 + 0.4*0.5 = 0.65; Local scale = 0.6*1.75 + 0.4*1.25 = 1.55
+        for (i, &e) in world_lights.iter().enumerate() {
+            close(resolved(w, e).unwrap(), (100. + i as f32) * 0.65);
+        }
+        for (i, &e) in anchor_lights.iter().enumerate() {
+            let factor = if i % 2 == 0 { 1.55 } else { 0.65 };
+            close(resolved(w, e).unwrap(), (80. + i as f32) * factor);
+        }
+    }
+
+    // Frame 2: stationary frame -> table-level dirty skip!
+    app.simulate(0.).unwrap();
+    {
+        let w = &app.worlds[&MAIN];
+        assert_eq!(w.volumes().stats.writes, 0);
+        assert_eq!(w.volumes().stats.removals, 0);
+        assert_eq!(w.volumes().stats.samples, 0);
+    }
+
+    // Frame 3: mixed structural mutations, orphan cleanup, and validation errors in parallel.
+    {
+        let w = app.worlds.get_mut(&MAIN).unwrap();
+        // 5 lights drop layer_mask to 0 -> no volume contribution -> Resolved<Light> removed.
+        for &e in &world_lights[0..5] {
+            w.ecs.get_mut::<VolumeListener>(e).unwrap().layer_mask = 0;
+        }
+        // 5 lights lose base Light component -> orphan Bound<Light> & Resolved<Light> removed.
+        for &e in &world_lights[5..10] {
+            w.ecs.entity_mut(e).remove::<Light>();
+        }
+        // 5 affine lights get negative base intensity -> validation error + Resolved<Light> removed.
+        for &e in &self_affine_lights[0..5] {
+            w.ecs.get_mut::<Light>(e).unwrap().0.intensity = -5.0;
+        }
+        // 5 world lights modify base intensity -> in-place recompute.
+        for &e in &world_lights[10..15] {
+            w.ecs.get_mut::<Light>(e).unwrap().0.intensity = 200.0;
+        }
+    }
+    app.simulate(0.).unwrap();
+    {
+        let w = &app.worlds[&MAIN];
+        assert_eq!(w.volumes().stats.writes, 5);
+        assert_eq!(w.volumes().stats.removals, 15);
+        assert_eq!(w.volumes().diagnostics.len(), 5, "{:?}", w.volumes().diagnostics);
+        for &e in &world_lights[0..5] {
+            assert_eq!(resolved(w, e), None);
+        }
+        for &e in &world_lights[5..10] {
+            assert!(w.ecs.get::<crate::binding::Bound<Light>>(e).is_none());
+            assert_eq!(resolved(w, e), None);
+        }
+        for &e in &self_affine_lights[0..5] {
+            assert_eq!(resolved(w, e), None);
+        }
+        for &e in &world_lights[10..15] {
+            close(resolved(w, e).unwrap(), 200.0 * 0.65);
+        }
+    }
+}

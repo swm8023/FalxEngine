@@ -706,4 +706,111 @@ impl BindingSampler for FrameSampler<'_> {
         self.inputs
             .sample_affine(self.cache, self.stats, target, point, req.slot)
     }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    fn with_parallel(
+        &mut self,
+        run: &mut dyn FnMut(&dyn crate::binding::ParallelBindingAccess),
+    ) -> bool {
+        use super::sampling::WorkerCache;
+        use crate::foundation::tasks::Parallel;
+
+        #[derive(Default)]
+        struct WorkerState {
+            cache: WorkerCache,
+            stats: VolumeStats,
+        }
+
+        struct WorkerSamplerGuard<'a, G: std::ops::DerefMut<Target = WorkerState>> {
+            instance: WorldInstanceId,
+            graph: &'a Graph,
+            inputs: &'a Inputs<'a>,
+            shared_cache: &'a Cache,
+            state: G,
+        }
+
+        impl<G: std::ops::DerefMut<Target = WorkerState>> BindingSampler for WorkerSamplerGuard<'_, G> {
+            fn sample_slot(
+                &mut self,
+                req: SlotSampleRequest<'_>,
+                base: &super::Value,
+            ) -> Result<SlotSnapshot> {
+                let point = self
+                    .graph
+                    .point(req.target, req.sample)
+                    .ok_or_else(|| Error("expired binding route".into()))?;
+                let target = VolumeTarget::Entity(EntityHandle {
+                    instance: self.instance,
+                    entity: req.target,
+                });
+                let state = &mut *self.state;
+                self.inputs.sample_slot_worker(
+                    self.shared_cache,
+                    &mut state.cache,
+                    &mut state.stats,
+                    target,
+                    point,
+                    req.slot,
+                    base,
+                )
+            }
+
+            fn sample_affine(&mut self, req: SlotSampleRequest<'_>) -> Result<AffineSample> {
+                let point = self
+                    .graph
+                    .point(req.target, req.sample)
+                    .ok_or_else(|| Error("expired binding route".into()))?;
+                let target = VolumeTarget::Entity(EntityHandle {
+                    instance: self.instance,
+                    entity: req.target,
+                });
+                let state = &mut *self.state;
+                self.inputs.sample_affine_worker(
+                    self.shared_cache,
+                    &mut state.cache,
+                    &mut state.stats,
+                    target,
+                    point,
+                    req.slot,
+                )
+            }
+        }
+
+        struct Access<'a> {
+            instance: WorldInstanceId,
+            graph: &'a Graph,
+            inputs: &'a Inputs<'a>,
+            shared_cache: &'a Cache,
+            workers: Parallel<WorkerState>,
+        }
+
+        impl crate::binding::ParallelBindingAccess for Access<'_> {
+            fn borrow_worker(&self) -> Box<dyn BindingSampler + '_> {
+                Box::new(WorkerSamplerGuard {
+                    instance: self.instance,
+                    graph: self.graph,
+                    inputs: self.inputs,
+                    shared_cache: self.shared_cache,
+                    state: self.workers.borrow_local_mut(),
+                })
+            }
+        }
+
+        let mut workers = {
+            let access = Access {
+                instance: self.instance,
+                graph: self.graph,
+                inputs: self.inputs,
+                shared_cache: &*self.cache,
+                workers: Parallel::default(),
+            };
+            run(&access);
+            access.workers
+        };
+        for state in workers.iter_mut() {
+            self.stats.merge_from(&state.stats);
+            self.cache.merge_worker(&mut state.cache);
+        }
+        true
+    }
 }

@@ -73,10 +73,23 @@ pub struct SampleRequest<'a> {
     pub baseline: &'a Baseline,
 }
 
+/// Read-only shared factory passed to parallel binding workers on native multi-threaded builds.
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+pub trait ParallelBindingAccess: Sync {
+    fn borrow_worker(&self) -> Box<dyn BindingSampler + '_>;
+}
+
 /// Hot-path sampler interface supporting single-slot and entity-independent affine sampling.
 pub trait BindingSampler {
     fn sample_slot(&mut self, req: SlotSampleRequest<'_>, base: &Value) -> Result<SlotSnapshot>;
     fn sample_affine(&mut self, req: SlotSampleRequest<'_>) -> Result<AffineSample>;
+
+    /// Optional parallel execution hook. Returns `true` when `run` was executed with
+    /// lock-free per-worker samplers and merged back; default returns `false` (serial fallback).
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    fn with_parallel(&mut self, _run: &mut dyn FnMut(&dyn ParallelBindingAccess)) -> bool {
+        false
+    }
 }
 
 type Apply<C> =
@@ -674,10 +687,15 @@ pub(crate) struct ExecutionContext<'a> {
     pub points_changed: &'a HashSet<Entity>,
 }
 
+#[derive(Clone, Copy)]
 struct SkipFilter<'a> {
     points_changed: &'a HashSet<Entity>,
     invalidation: &'a FrameInvalidation<'a>,
 }
+
+/// Minimum matched binding rows before engaging multi-threaded `QueryState::par_iter_mut`.
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+const PARALLEL_THRESHOLD: usize = 256;
 
 type ExecQuery<C> = QueryState<
     (
@@ -689,86 +707,106 @@ type ExecQuery<C> = QueryState<
     Or<(With<Bound<C>>, With<Resolved<C>>)>,
 >;
 
-fn execute_with_query<C: BindingTarget>(
-    world: &mut EcsWorld,
-    query: &mut ExecQuery<C>,
+type StructuralOp<C> = (Entity, Option<C>, bool, bool);
+
+#[inline]
+fn should_skip<C: BindingTarget>(
     skip: Option<SkipFilter<'_>>,
+    entity: Entity,
+    base: &Option<Ref<'_, C>>,
+    bound: &Option<Ref<'_, Bound<C>>>,
+) -> bool {
+    let Some(filter) = skip else {
+        return false;
+    };
+    let (Some(base_ref), Some(bound_ref)) = (base, bound) else {
+        return false;
+    };
+    !base_ref.is_changed()
+        && !bound_ref.is_changed()
+        && !filter.points_changed.contains(&entity)
+        && !bound_ref.program.groups.iter().any(|&g| {
+            filter.invalidation.full
+                || filter.invalidation.spatial_globals != 0
+                || filter.invalidation.spatial_locals != 0
+                || (filter.invalidation.hour_changed
+                    && filter.invalidation.animated.get(g).copied().unwrap_or(true))
+                || (filter.invalidation.weather_changed
+                    && filter
+                        .invalidation
+                        .weather_variants
+                        .get(g)
+                        .copied()
+                        .unwrap_or(true))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn process_row<C: BindingTarget>(
+    entity: Entity,
+    base: Option<Ref<'_, C>>,
+    bound: Option<Ref<'_, Bound<C>>>,
+    old: Option<Mut<'_, Resolved<C>>>,
     sampler: &mut dyn BindingSampler,
-) -> Execution {
-    let mut execution = Execution::default();
-    let mut structural: Vec<(Entity, Option<C>, bool, bool)> = Vec::new();
-    for (entity, base, bound, old) in query.iter_mut(world) {
-        if let Some(filter) = &skip
-            && let (Some(base_ref), Some(bound_ref)) = (&base, &bound)
-            && !base_ref.is_changed()
-            && !bound_ref.is_changed()
-            && !filter.points_changed.contains(&entity)
-            && !bound_ref.program.groups.iter().any(|&g| {
-                filter.invalidation.full
-                    || filter.invalidation.spatial_globals != 0
-                    || filter.invalidation.spatial_locals != 0
-                    || (filter.invalidation.hour_changed
-                        && filter.invalidation.animated.get(g).copied().unwrap_or(true))
-                    || (filter.invalidation.weather_changed
-                        && filter
-                            .invalidation
-                            .weather_variants
-                            .get(g)
-                            .copied()
-                            .unwrap_or(true))
-            })
-        {
-            continue;
-        }
-        let mut derive = || -> Result<Option<C>> {
-            let (Some(base), Some(bound)) = (base.as_deref(), bound.as_deref()) else {
-                return Ok(None);
-            };
-            let mut out = base.clone();
-            let mut contributed = false;
-            for (instruction, route) in bound.program.steps.iter().zip(&bound.routes) {
-                contributed |= (instruction.apply)(entity, route, base, &mut out, sampler)?;
-            }
-            if !contributed {
-                return Ok(None);
-            }
-            out.validate_result()?;
-            Ok(Some(out))
+    writes: &mut usize,
+    committed: &mut Vec<Entity>,
+    errors: &mut Vec<(Entity, Error)>,
+    structural: &mut Vec<StructuralOp<C>>,
+) {
+    let mut derive = || -> Result<Option<C>> {
+        let (Some(base), Some(bound)) = (base.as_deref(), bound.as_deref()) else {
+            return Ok(None);
         };
-        let next = derive().unwrap_or_else(|error| {
-            execution
-                .errors
-                .push((entity, Error(format!("{}: {error}", C::KEY))));
-            None
-        });
-        let missing = base.is_none() && bound.is_some();
-        match (next, old, missing) {
-            // Hot path: in-place overwrite of existing Resolved<C> without ECS structural insert!
-            (Some(value), Some(mut resolved), false) => {
-                if resolved.0 != value {
-                    resolved.0 = value;
-                    execution.writes += 1;
-                    execution.committed.push(entity);
-                }
+        let mut out = base.clone();
+        let mut contributed = false;
+        for (instruction, route) in bound.program.steps.iter().zip(&bound.routes) {
+            contributed |= (instruction.apply)(entity, route, base, &mut out, sampler)?;
+        }
+        if !contributed {
+            return Ok(None);
+        }
+        out.validate_result()?;
+        Ok(Some(out))
+    };
+    let next = derive().unwrap_or_else(|error| {
+        errors.push((entity, Error(format!("{}: {error}", C::KEY))));
+        None
+    });
+    let missing = base.is_none() && bound.is_some();
+    match (next, old, missing) {
+        // Hot path: in-place overwrite of existing Resolved<C> without ECS structural insert!
+        (Some(value), Some(mut resolved), false) => {
+            if resolved.0 != value {
+                resolved.0 = value;
+                *writes += 1;
+                committed.push(entity);
             }
-            (Some(value), None, false) => {
-                structural.push((entity, Some(value), false, false));
-            }
-            (None, Some(_), missing) => {
-                structural.push((entity, None, missing, true));
-            }
-            (None, None, true) => {
-                structural.push((entity, None, true, false));
-            }
-            (None, None, false) => {}
-            (Some(value), Some(_), true) => {
-                structural.push((entity, Some(value), true, true));
-            }
-            (Some(value), None, true) => {
-                structural.push((entity, Some(value), true, false));
-            }
+        }
+        (Some(value), None, false) => {
+            structural.push((entity, Some(value), false, false));
+        }
+        (None, Some(_), missing) => {
+            structural.push((entity, None, missing, true));
+        }
+        (None, None, true) => {
+            structural.push((entity, None, true, false));
+        }
+        (None, None, false) => {}
+        (Some(value), Some(_), true) => {
+            structural.push((entity, Some(value), true, true));
+        }
+        (Some(value), None, true) => {
+            structural.push((entity, Some(value), true, false));
         }
     }
+}
+
+fn apply_structural_and_finalize<C: BindingTarget>(
+    world: &mut EcsWorld,
+    mut execution: Execution,
+    mut structural: Vec<StructuralOp<C>>,
+) -> Execution {
     if !structural.is_empty() {
         structural.sort_unstable_by_key(|(entity, ..)| *entity);
         for (entity, next, missing, published) in structural {
@@ -789,7 +827,152 @@ fn execute_with_query<C: BindingTarget>(
     if execution.committed.len() > 1 {
         execution.committed.sort_unstable();
     }
+    if execution.errors.len() > 1 {
+        execution.errors.sort_unstable_by_key(|(entity, _)| *entity);
+    }
     execution
+}
+
+fn execute_with_query<C: BindingTarget>(
+    world: &mut EcsWorld,
+    query: &mut ExecQuery<C>,
+    skip: Option<SkipFilter<'_>>,
+    sampler: &mut dyn BindingSampler,
+) -> Execution {
+    let mut execution = Execution::default();
+    let mut structural: Vec<StructuralOp<C>> = Vec::new();
+    for (entity, base, bound, old) in query.iter_mut(world) {
+        if should_skip(skip, entity, &base, &bound) {
+            continue;
+        }
+        process_row::<C>(
+            entity,
+            base,
+            bound,
+            old,
+            sampler,
+            &mut execution.writes,
+            &mut execution.committed,
+            &mut execution.errors,
+            &mut structural,
+        );
+    }
+    apply_structural_and_finalize(world, execution, structural)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+fn execute_parallel_with_query<C: BindingTarget>(
+    world: &mut EcsWorld,
+    query: &mut ExecQuery<C>,
+    skip: Option<SkipFilter<'_>>,
+    sampler: &mut dyn BindingSampler,
+) -> Execution {
+    use crate::ecs::batching::BatchingStrategy;
+    use crate::foundation::tasks::Parallel;
+
+    struct WorkerExec<C> {
+        writes: usize,
+        committed: Vec<Entity>,
+        errors: Vec<(Entity, Error)>,
+        structural: Vec<StructuralOp<C>>,
+    }
+
+    impl<C> Default for WorkerExec<C> {
+        fn default() -> Self {
+            Self {
+                writes: 0,
+                committed: Vec::new(),
+                errors: Vec::new(),
+                structural: Vec::new(),
+            }
+        }
+    }
+
+    let mut execution = Execution::default();
+    let mut structural: Vec<StructuralOp<C>> = Vec::new();
+
+    // Warm global prefixes, global samples, and tracks once on the main thread
+    // using the first active entity so all parallel workers hit shared cache entries.
+    let mut warmed: Option<Entity> = None;
+    for (entity, base, bound, old) in query.iter_mut(world) {
+        if should_skip(skip, entity, &base, &bound) {
+            continue;
+        }
+        warmed = Some(entity);
+        process_row::<C>(
+            entity,
+            base,
+            bound,
+            old,
+            sampler,
+            &mut execution.writes,
+            &mut execution.committed,
+            &mut execution.errors,
+            &mut structural,
+        );
+        break;
+    }
+    let Some(warmed_entity) = warmed else {
+        return execution;
+    };
+
+    let mut parallel_acc = Parallel::<WorkerExec<C>>::default();
+    let strategy = BatchingStrategy::new()
+        .min_batch_size(64)
+        .batches_per_thread(2);
+    let ran_parallel = sampler.with_parallel(&mut |access| {
+        query
+            .par_iter_mut(world)
+            .batching_strategy(strategy.clone())
+            .for_each_init(
+                || (parallel_acc.borrow_local_mut(), access.borrow_worker()),
+                |(acc, worker), (entity, base, bound, old)| {
+                    if entity == warmed_entity || should_skip(skip, entity, &base, &bound) {
+                        return;
+                    }
+                    let acc = &mut **acc;
+                    process_row::<C>(
+                        entity,
+                        base,
+                        bound,
+                        old,
+                        worker.as_mut(),
+                        &mut acc.writes,
+                        &mut acc.committed,
+                        &mut acc.errors,
+                        &mut acc.structural,
+                    );
+                },
+            );
+    });
+
+    if ran_parallel {
+        for acc in parallel_acc.iter_mut() {
+            execution.writes += acc.writes;
+            execution.committed.append(&mut acc.committed);
+            execution.errors.append(&mut acc.errors);
+            structural.append(&mut acc.structural);
+        }
+    } else {
+        for (entity, base, bound, old) in query.iter_mut(world) {
+            if entity == warmed_entity || should_skip(skip, entity, &base, &bound) {
+                continue;
+            }
+            process_row::<C>(
+                entity,
+                base,
+                bound,
+                old,
+                sampler,
+                &mut execution.writes,
+                &mut execution.committed,
+                &mut execution.errors,
+                &mut structural,
+            );
+        }
+    }
+
+    apply_structural_and_finalize(world, execution, structural)
 }
 
 pub(crate) trait TargetAdapter: Send + Sync {
@@ -975,12 +1158,28 @@ impl<C: BindingTarget> TargetAdapter for TypedTargetAdapter<C> {
         }
 
         let use_row_skip = can_try_skip && !any_group_dirty && !resolved_dirty && !has_orphans;
+        let row_count = self.counts[1].max(self.counts[2]);
         let query = self.exec_query.as_mut().unwrap();
         let execution = ecs.last_change_tick_scope(self.last_tick, |ecs| {
             let skip = use_row_skip.then_some(SkipFilter {
                 points_changed: ctx.points_changed,
                 invalidation: ctx.invalidation,
             });
+            #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+            {
+                let worth_parallel = !use_row_skip
+                    || base_dirty
+                    || bound_dirty
+                    || ctx.points_changed.len() >= PARALLEL_THRESHOLD;
+                if worth_parallel
+                    && row_count >= PARALLEL_THRESHOLD
+                    && crate::foundation::tasks::ComputeTaskPool::get().thread_num() > 1
+                {
+                    return execute_parallel_with_query::<C>(ecs, query, skip, sampler);
+                }
+            }
+            #[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
+            let _ = row_count;
             execute_with_query::<C>(ecs, query, skip, sampler)
         });
         self.initialized = true;

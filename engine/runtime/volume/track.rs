@@ -129,6 +129,7 @@ impl TrackCache {
         sample
     }
 
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
     #[inline]
     pub(super) fn sample_with_fallback(
         &mut self,
@@ -144,6 +145,7 @@ impl TrackCache {
         self.sample(data_revision, tracks, index, hour)
     }
 
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
     pub(crate) fn merge_from(&mut self, other: &TrackCache) {
         if other.entries.is_empty() {
             return;

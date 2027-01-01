@@ -31,6 +31,17 @@ pub struct VolumeStats {
     pub prefixes: usize,
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+impl VolumeStats {
+    pub(super) fn merge_from(&mut self, other: &VolumeStats) {
+        self.candidates += other.candidates;
+        self.distance_tests += other.distance_tests;
+        self.samples += other.samples;
+        self.cache_hits += other.cache_hits;
+        self.prefixes += other.prefixes;
+    }
+}
+
 #[derive(Debug)]
 pub struct VolumeTrace {
     pub point: VolumeSamplePoint,
@@ -292,6 +303,101 @@ impl Cache {
             })
             .map(|(_, p)| p)
     }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    pub fn merge_worker(&mut self, worker: &mut WorkerCache) {
+        self.tracks.merge_from(&worker.tracks);
+        let frame = self.frame;
+        for key in worker.touched_slot_prefixes.drain(..) {
+            if let Some((used, _)) = self.slot_prefixes.get_mut(&key) {
+                *used = frame;
+            }
+        }
+        for key in worker.touched_affine_prefixes.drain(..) {
+            if let Some((used, _)) = self.affine_prefixes.get_mut(&key) {
+                *used = frame;
+            }
+        }
+        for (key, prefix) in worker.slot_prefixes.drain() {
+            match self.slot_prefixes.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().0 = frame,
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((frame, prefix));
+                }
+            }
+        }
+        for (key, prefix) in worker.affine_prefixes.drain() {
+            match self.affine_prefixes.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().0 = frame,
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((frame, prefix));
+                }
+            }
+        }
+        for (key, value) in worker.global_slots.drain() {
+            if let Some((used, _)) = self.slot_prefixes.get_mut(&key.globals) {
+                *used = frame;
+            }
+            match self.global_slots.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().0 = frame,
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((frame, value));
+                }
+            }
+        }
+        for (key, value) in worker.global_affines.drain() {
+            if let Some((used, _)) = self.affine_prefixes.get_mut(&key.globals) {
+                *used = frame;
+            }
+            match self.global_affines.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().0 = frame,
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((frame, value));
+                }
+            }
+        }
+        // Only merge low-cardinality local maps (e.g. shared Anchors) to avoid
+        // single-threaded rehashing of 10k unique Self positions every dynamic frame.
+        if worker.local_slots.len() <= 128 {
+            for (key, value) in worker.local_slots.drain() {
+                if let Some((used, _)) = self.slot_prefixes.get_mut(&key.globals) {
+                    *used = frame;
+                }
+                self.local_slots.insert(key, (frame, value));
+            }
+        } else {
+            worker.local_slots.clear();
+        }
+        if worker.local_affines.len() <= 128 {
+            for (key, value) in worker.local_affines.drain() {
+                if let Some((used, _)) = self.affine_prefixes.get_mut(&key.globals) {
+                    *used = frame;
+                }
+                self.local_affines.insert(key, (frame, value));
+            }
+        } else {
+            worker.local_affines.clear();
+        }
+    }
+}
+
+/// Thread-local worker cache used during parallel binding execution.
+/// Reads through the immutable published `&Cache` and writes misses locally
+/// without locking; lightweight global/track entries merge back into `Cache`.
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+#[derive(Default)]
+pub(super) struct WorkerCache {
+    pub tracks: TrackCache,
+    pub scratch: QueryScratch,
+    global_hits: Vec<(usize, f32)>,
+    slot_prefixes: HashMap<GlobalKey, SlotGlobalPrefix>,
+    global_slots: HashMap<GlobalSampleKey, SlotSnapshot>,
+    local_slots: HashMap<LocalKey, SlotSnapshot>,
+    affine_prefixes: HashMap<GlobalKey, AffineGlobalPrefix>,
+    global_affines: HashMap<GlobalSampleKey, AffineSample>,
+    local_affines: HashMap<LocalKey, AffineSample>,
+    touched_slot_prefixes: SmallVec<[GlobalKey; 4]>,
+    touched_affine_prefixes: SmallVec<[GlobalKey; 4]>,
 }
 
 pub(super) struct Inputs<'a> {
@@ -730,6 +836,280 @@ impl Inputs<'_> {
         cache
             .global_affines
             .insert(global_key, (cache.frame, value));
+        Ok(value)
+    }
+
+    /// Lock-free worker single-slot sampling used during parallel binding execution.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_slot_worker(
+        &self,
+        shared: &Cache,
+        worker: &mut WorkerCache,
+        stats: &mut VolumeStats,
+        target: VolumeTarget,
+        point: VolumeSamplePoint,
+        slot: Slot<Value>,
+        base: &Value,
+    ) -> Result<SlotSnapshot> {
+        let globals = GlobalKey {
+            base: Base::binding(slot, base),
+            mask: point.layer_mask,
+        };
+        let scope = self.layers.scope(target);
+        if let Some(position) = point.position.map(|p| p.to_array().map(f32::to_bits)) {
+            let local_key = LocalKey {
+                globals,
+                position,
+                scope,
+            };
+            if let Some(value) = worker.local_slots.get(&local_key) {
+                stats.cache_hits += 1;
+                return Ok(value.clone());
+            }
+            if let Some((_, value)) = shared.local_slots.get(&local_key) {
+                if worker.local_slots.len() < 128 {
+                    worker.local_slots.insert(local_key, value.clone());
+                }
+                stats.cache_hits += 1;
+                return Ok(value.clone());
+            }
+            let dist_tests = self.index.query_locals_into(point, &mut worker.scratch);
+            stats.distance_tests += dist_tests;
+            stats.candidates += worker.scratch.hits.len();
+            if worker.scratch.hits.is_empty() {
+                return self.sample_slot_global_only_worker(
+                    shared, worker, stats, globals, scope, slot, base,
+                );
+            }
+            let g = self.generation;
+            let ready = |uid| g.resource_ready(uid);
+            let hour = self.effective_hour(slot.group().index);
+            let mut evaluator =
+                Evaluator::new_worker(&g.table, &shared.tracks, &mut worker.tracks, hour, self.weather)?
+                    .with_resources(g.revision.get(), &ready);
+            if let Some(layers) = self.layers.values.get(&scope) {
+                evaluator = evaluator.with_overrides(layers);
+            }
+            let prefix: &SlotGlobalPrefix = if let Some((last, p)) = shared.slot_prefixes.get(&globals) {
+                if *last != shared.frame && !worker.touched_slot_prefixes.contains(&globals) {
+                    worker.touched_slot_prefixes.push(globals);
+                }
+                p
+            } else {
+                match worker.slot_prefixes.entry(globals) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        self.index
+                            .query_globals_into(globals.mask, &mut worker.global_hits);
+                        let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                        self.index
+                            .indexed_sources(false, &worker.global_hits, &mut sources);
+                        stats.candidates += sources.len();
+                        stats.prefixes += 1;
+                        entry.insert(evaluator.slot_global_prefix_indexed(slot, base, &sources)?)
+                    }
+                }
+            };
+            let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+            self.index
+                .indexed_sources(true, &worker.scratch.hits, &mut local_sources);
+            stats.samples += 1;
+            let value = evaluator.evaluate_slot_from_indexed(prefix, &local_sources)?;
+            worker.local_slots.insert(local_key, value.clone());
+            return Ok(value);
+        }
+        self.sample_slot_global_only_worker(shared, worker, stats, globals, scope, slot, base)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    #[allow(clippy::too_many_arguments)]
+    fn sample_slot_global_only_worker(
+        &self,
+        shared: &Cache,
+        worker: &mut WorkerCache,
+        stats: &mut VolumeStats,
+        globals: GlobalKey,
+        scope: VolumeTarget,
+        slot: Slot<Value>,
+        base: &Value,
+    ) -> Result<SlotSnapshot> {
+        let global_key = GlobalSampleKey { globals, scope };
+        if let Some(value) = worker.global_slots.get(&global_key) {
+            stats.cache_hits += 1;
+            return Ok(value.clone());
+        }
+        if let Some((_, value)) = shared.global_slots.get(&global_key) {
+            worker.global_slots.insert(global_key, value.clone());
+            stats.cache_hits += 1;
+            return Ok(value.clone());
+        }
+        let g = self.generation;
+        let ready = |uid| g.resource_ready(uid);
+        let hour = self.effective_hour(slot.group().index);
+        let mut evaluator =
+            Evaluator::new_worker(&g.table, &shared.tracks, &mut worker.tracks, hour, self.weather)?
+                .with_resources(g.revision.get(), &ready);
+        if let Some(layers) = self.layers.values.get(&scope) {
+            evaluator = evaluator.with_overrides(layers);
+        }
+        let prefix: &SlotGlobalPrefix = if let Some((last, p)) = shared.slot_prefixes.get(&globals) {
+            if *last != shared.frame && !worker.touched_slot_prefixes.contains(&globals) {
+                worker.touched_slot_prefixes.push(globals);
+            }
+            p
+        } else {
+            match worker.slot_prefixes.entry(globals) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    self.index
+                        .query_globals_into(globals.mask, &mut worker.global_hits);
+                    let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                    self.index
+                        .indexed_sources(false, &worker.global_hits, &mut sources);
+                    stats.candidates += sources.len();
+                    stats.prefixes += 1;
+                    entry.insert(evaluator.slot_global_prefix_indexed(slot, base, &sources)?)
+                }
+            }
+        };
+        stats.samples += 1;
+        let value = evaluator.evaluate_slot_from_indexed(prefix, &[])?;
+        worker.global_slots.insert(global_key, value.clone());
+        Ok(value)
+    }
+
+    /// Lock-free worker affine sampling used during parallel binding execution.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_affine_worker(
+        &self,
+        shared: &Cache,
+        worker: &mut WorkerCache,
+        stats: &mut VolumeStats,
+        target: VolumeTarget,
+        point: VolumeSamplePoint,
+        slot: Slot<Value>,
+    ) -> Result<AffineSample> {
+        let globals = GlobalKey {
+            base: Base::Affine(slot),
+            mask: point.layer_mask,
+        };
+        let scope = self.layers.scope(target);
+        if let Some(position) = point.position.map(|p| p.to_array().map(f32::to_bits)) {
+            let local_key = LocalKey {
+                globals,
+                position,
+                scope,
+            };
+            if let Some(value) = worker.local_affines.get(&local_key) {
+                stats.cache_hits += 1;
+                return Ok(*value);
+            }
+            if let Some((_, value)) = shared.local_affines.get(&local_key) {
+                if worker.local_affines.len() < 128 {
+                    worker.local_affines.insert(local_key, *value);
+                }
+                stats.cache_hits += 1;
+                return Ok(*value);
+            }
+            let dist_tests = self.index.query_locals_into(point, &mut worker.scratch);
+            stats.distance_tests += dist_tests;
+            stats.candidates += worker.scratch.hits.len();
+            if worker.scratch.hits.is_empty() {
+                return self
+                    .sample_affine_global_only_worker(shared, worker, stats, globals, scope, slot);
+            }
+            let g = self.generation;
+            let hour = self.effective_hour(slot.group().index);
+            let mut evaluator =
+                Evaluator::new_worker(&g.table, &shared.tracks, &mut worker.tracks, hour, self.weather)?;
+            if let Some(layers) = self.layers.values.get(&scope) {
+                evaluator = evaluator.with_overrides(layers);
+            }
+            let prefix: &AffineGlobalPrefix =
+                if let Some((last, p)) = shared.affine_prefixes.get(&globals) {
+                    if *last != shared.frame && !worker.touched_affine_prefixes.contains(&globals) {
+                        worker.touched_affine_prefixes.push(globals);
+                    }
+                    p
+                } else {
+                    match worker.affine_prefixes.entry(globals) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            self.index
+                                .query_globals_into(globals.mask, &mut worker.global_hits);
+                            let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                            self.index
+                                .indexed_sources(false, &worker.global_hits, &mut sources);
+                            stats.candidates += sources.len();
+                            stats.prefixes += 1;
+                            entry.insert(evaluator.affine_global_prefix_indexed(slot, &sources)?)
+                        }
+                    }
+                };
+            let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+            self.index
+                .indexed_sources(true, &worker.scratch.hits, &mut local_sources);
+            stats.samples += 1;
+            let value = evaluator.evaluate_slot_affine_from_indexed(prefix, &local_sources)?;
+            worker.local_affines.insert(local_key, value);
+            return Ok(value);
+        }
+        self.sample_affine_global_only_worker(shared, worker, stats, globals, scope, slot)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    fn sample_affine_global_only_worker(
+        &self,
+        shared: &Cache,
+        worker: &mut WorkerCache,
+        stats: &mut VolumeStats,
+        globals: GlobalKey,
+        scope: VolumeTarget,
+        slot: Slot<Value>,
+    ) -> Result<AffineSample> {
+        let global_key = GlobalSampleKey { globals, scope };
+        if let Some(value) = worker.global_affines.get(&global_key) {
+            stats.cache_hits += 1;
+            return Ok(*value);
+        }
+        if let Some((_, value)) = shared.global_affines.get(&global_key) {
+            worker.global_affines.insert(global_key, *value);
+            stats.cache_hits += 1;
+            return Ok(*value);
+        }
+        let g = self.generation;
+        let hour = self.effective_hour(slot.group().index);
+        let mut evaluator =
+            Evaluator::new_worker(&g.table, &shared.tracks, &mut worker.tracks, hour, self.weather)?;
+        if let Some(layers) = self.layers.values.get(&scope) {
+            evaluator = evaluator.with_overrides(layers);
+        }
+        let prefix: &AffineGlobalPrefix =
+            if let Some((last, p)) = shared.affine_prefixes.get(&globals) {
+                if *last != shared.frame && !worker.touched_affine_prefixes.contains(&globals) {
+                    worker.touched_affine_prefixes.push(globals);
+                }
+                p
+            } else {
+                match worker.affine_prefixes.entry(globals) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        self.index
+                            .query_globals_into(globals.mask, &mut worker.global_hits);
+                        let mut sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                        self.index
+                            .indexed_sources(false, &worker.global_hits, &mut sources);
+                        stats.candidates += sources.len();
+                        stats.prefixes += 1;
+                        entry.insert(evaluator.affine_global_prefix_indexed(slot, &sources)?)
+                    }
+                }
+            };
+        stats.samples += 1;
+        let value = evaluator.evaluate_slot_affine_from_indexed(prefix, &[])?;
+        worker.global_affines.insert(global_key, value);
         Ok(value)
     }
 
