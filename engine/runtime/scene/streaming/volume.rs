@@ -551,4 +551,170 @@ mod tests {
         assert_eq!(index.rebuilds, 4);
         assert!(errors.is_empty());
     }
+
+    #[test]
+    fn moving_local_volumes_use_dynamic_fast_path_without_rebuilding_static_bvh() {
+        let mut world = World::new(WorldId(1));
+        let global = world
+            .ecs
+            .spawn((
+                Volume {
+                    priority: 0,
+                    ..Default::default()
+                },
+                VolumeShape {
+                    kind: VolumeShapeKind::Global,
+                    ..Default::default()
+                },
+                WorldTransform::default(),
+                RuntimeVolumeKey(1),
+            ))
+            .id();
+        let mut locals = Vec::new();
+        for i in 0..80u64 {
+            let e = world
+                .ecs
+                .spawn((
+                    Volume {
+                        priority: (i % 5) as i32,
+                        weight: 1.0,
+                        blend_distance: 2.0,
+                        layer_mask: 1 << (i % 4),
+                        ..Default::default()
+                    },
+                    VolumeShape {
+                        kind: VolumeShapeKind::Sphere,
+                        radius: 4.0,
+                        ..Default::default()
+                    },
+                    WorldTransform {
+                        model: Affine3::from_translation(Vec3::new(i as f32 * 10., 0., 0.)),
+                    },
+                    RuntimeVolumeKey(100 + i),
+                ))
+                .id();
+            locals.push(e);
+        }
+
+        let mut index = Index::default();
+        let mut errors = Vec::new();
+
+        // Initial build.
+        world.ecs.increment_change_tick();
+        let masks = index.refresh(&mut world, &mut errors);
+        assert_eq!(index.rebuilds, 1);
+        assert!(errors.is_empty());
+        assert_ne!(masks.1, 0);
+
+        // Moving Global Volume transform produces zero mask and zero rebuilds.
+        world.ecs.increment_change_tick();
+        world
+            .ecs
+            .get_mut::<WorldTransform>(global)
+            .unwrap()
+            .model = Affine3::from_translation(Vec3::new(123., 0., 0.));
+        let masks = index.refresh(&mut world, &mut errors);
+        assert_eq!(masks, (0, 0));
+        assert_eq!(index.rebuilds, 1);
+
+        // Move one local Volume into overlapping range of locals[0] (at x = 0): must NOT rebuild static BVH!
+        world.ecs.increment_change_tick();
+        world
+            .ecs
+            .get_mut::<WorldTransform>(locals[5])
+            .unwrap()
+            .model = Affine3::from_translation(Vec3::new(1.5, 0., 0.));
+        let masks = index.refresh(&mut world, &mut errors);
+        assert_eq!(index.rebuilds, 1, "moving local volume must not trigger full BVH rebuild");
+        assert_eq!(index.dynamic_updates, 1);
+        assert_eq!(index.dynamic_count(), 1);
+        assert_eq!(masks.0, 0);
+        assert_ne!(masks.1, 0);
+
+        // Query & trace results must match a freshly built reference Index identically (including VolumeSortKey order).
+        let mut reference = Index::default();
+        let mut ref_errors = Vec::new();
+        reference.refresh(&mut world, &mut ref_errors);
+        assert!(ref_errors.is_empty());
+
+        let probe = VolumeSamplePoint {
+            position: Some(Vec3::new(1.0, 0., 0.)),
+            source: None,
+            layer_mask: u32::MAX,
+            fallback: None,
+        };
+        let mut scratch = QueryScratch::default();
+        let mut ref_scratch = QueryScratch::default();
+        index.query_locals_into(probe, &mut scratch);
+        reference.query_locals_into(probe, &mut ref_scratch);
+        assert_eq!(scratch.hits, ref_scratch.hits);
+        assert_eq!(scratch.hits.len(), 2);
+
+        let traced: Vec<_> = index
+            .trace_candidates(probe, true)
+            .describe()
+            .map(|c| (c.entity, c.key, c.weight.to_bits()))
+            .collect();
+        let ref_traced: Vec<_> = reference
+            .trace_candidates(probe, true)
+            .describe()
+            .map(|c| (c.entity, c.key, c.weight.to_bits()))
+            .collect();
+        assert_eq!(traced, ref_traced);
+
+        // Animating weight/blend_distance without changing priority/enabled stays on hot path.
+        world.ecs.increment_change_tick();
+        {
+            let mut vol = world.ecs.get_mut::<Volume>(locals[5]).unwrap();
+            vol.weight = 0.6;
+            vol.blend_distance = 3.5;
+        }
+        let masks = index.refresh(&mut world, &mut errors);
+        assert_eq!(index.rebuilds, 1);
+        assert_ne!(masks.1, 0);
+
+        // Moving 70 (> DYNAMIC_TREE_THRESHOLD = 64) volumes engages secondary dynamic BVH with zero static rebuilds.
+        world.ecs.increment_change_tick();
+        for (k, &e) in locals.iter().take(70).enumerate() {
+            world.ecs.get_mut::<WorldTransform>(e).unwrap().model =
+                Affine3::from_translation(Vec3::new((k % 5) as f32 * 0.5 + 0.25, 0., 0.));
+        }
+        let masks = index.refresh(&mut world, &mut errors);
+        assert_eq!(index.rebuilds, 1);
+        assert_eq!(index.dynamic_count(), 70);
+        assert_ne!(masks.1, 0);
+
+        let mut reference2 = Index::default();
+        reference2.refresh(&mut world, &mut ref_errors);
+        index.query_locals_into(probe, &mut scratch);
+        reference2.query_locals_into(probe, &mut ref_scratch);
+        assert_eq!(scratch.hits, ref_scratch.hits);
+        assert_eq!(scratch.hits.len(), 70);
+
+        // 60 stationary frames demote idle dynamic volumes cleanly with zero spatial change masks.
+        for _ in 0..60 {
+            world.ecs.increment_change_tick();
+            let m = index.refresh(&mut world, &mut errors);
+            assert_eq!(m, (0, 0));
+        }
+        assert_eq!(index.rebuilds, 1);
+        assert_eq!(index.dynamic_count(), 0);
+        assert_eq!(index.demotions, 1);
+        index.query_locals_into(probe, &mut scratch);
+        assert_eq!(scratch.hits, ref_scratch.hits);
+
+        // Changing priority must fall back to full structural rebuild (VolumeSortKey changed).
+        world.ecs.increment_change_tick();
+        world.ecs.get_mut::<Volume>(locals[5]).unwrap().priority = 99;
+        let masks = index.refresh(&mut world, &mut errors);
+        assert_eq!(index.rebuilds, 2);
+        assert_ne!(masks.1, 0);
+
+        // Disabling a volume must also fall back to full structural rebuild.
+        world.ecs.increment_change_tick();
+        world.ecs.get_mut::<Volume>(locals[5]).unwrap().enabled = false;
+        let masks = index.refresh(&mut world, &mut errors);
+        assert_eq!(index.rebuilds, 3);
+        assert_ne!(masks.1, 0);
+    }
 }
