@@ -306,12 +306,17 @@ export function registerDefaultPropertyWidgets(): void {
         : field.nullable
         ? "无 / 使用默认"
         : "未选择资产";
+    const textureDim =
+      typeof field.sourceMeta?.textureDim === "string"
+        ? (field.sourceMeta.textureDim as "d2" | "d2_array" | "cube" | "d3")
+        : undefined;
     return (
       <AssetRefInput
         id={field.domId}
         label={field.label}
         value={currentUid}
         assetKind={field.assetKind ?? ""}
+        textureDim={textureDim}
         nullable={Boolean(field.nullable || isWrapped)}
         disabled={disabled}
         emptyLabel={fallbackText}

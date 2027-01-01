@@ -637,10 +637,14 @@ mod tests {
             payload: DrawPayload::Indexed(vec![
                 DrawItem {
                     sort_key: 1,
+                    group0_idx: 0,
                     pipeline_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
-                    binding_mode: DrawBindingMode::Storage { instance_slot: s0 },
+                    binding_mode: DrawBindingMode::Storage {
+                        first_instance: s0,
+                        instance_count: 1,
+                    },
                     stencil_ref: None,
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb.clone(),
@@ -655,10 +659,14 @@ mod tests {
                 },
                 DrawItem {
                     sort_key: 2,
+                    group0_idx: 0,
                     pipeline_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
-                    binding_mode: DrawBindingMode::Storage { instance_slot: s1 },
+                    binding_mode: DrawBindingMode::Storage {
+                        first_instance: s1,
+                        instance_count: 1,
+                    },
                     stencil_ref: None,
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb,
@@ -977,28 +985,40 @@ mod tests {
             payload: DrawPayload::Indexed(vec![
                 DrawItem {
                     sort_key: 1,
+                    group0_idx: 0,
                     pipeline_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
-                    binding_mode: DrawBindingMode::Storage { instance_slot: s0 },
+                    binding_mode: DrawBindingMode::Storage {
+                        first_instance: s0,
+                        instance_count: 1,
+                    },
                     stencil_ref: None,
                     geometry: geom.clone(),
                 },
                 DrawItem {
                     sort_key: 2,
+                    group0_idx: 0,
                     pipeline_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
-                    binding_mode: DrawBindingMode::Storage { instance_slot: s1 },
+                    binding_mode: DrawBindingMode::Storage {
+                        first_instance: s1,
+                        instance_count: 1,
+                    },
                     stencil_ref: None,
                     geometry: geom.clone(),
                 },
                 DrawItem {
                     sort_key: 3,
+                    group0_idx: 0,
                     pipeline_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
-                    binding_mode: DrawBindingMode::Storage { instance_slot: s2 },
+                    binding_mode: DrawBindingMode::Storage {
+                        first_instance: s2,
+                        instance_count: 1,
+                    },
                     stencil_ref: None,
                     geometry: geom,
                 },

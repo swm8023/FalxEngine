@@ -1,7 +1,7 @@
 use falx_runtime::{
     fileloader::{
         ANDROID_PACKAGE_TARGET, PC_VULKAN_PACKAGE_TARGET,
-        cooked::{CookedPixelFormat, SamplerConfig},
+        cooked::{CookedPixelFormat, CookedTextureDimension, SamplerConfig},
         uid::{AssetUid, ResourceKind},
     },
     foundation::{
@@ -257,6 +257,9 @@ pub struct TextureMeta {
     pub generate_mips: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detail_from_height: bool,
+    /// Optional vertical strip layer count (`>= 2`) to cook this source image as a `Texture2DArray`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array_layers: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_size: Option<u32>,
     #[serde(default, skip_serializing_if = "default_sampler")]
@@ -282,6 +285,7 @@ impl TextureMeta {
             color_space: None,
             generate_mips: None,
             detail_from_height: false,
+            array_layers: None,
             max_size: None,
             sampler: SamplerConfig::default(),
             platforms: BTreeMap::new(),
@@ -307,6 +311,14 @@ impl TextureMeta {
 
     pub fn effective_mips(&self) -> bool {
         self.generate_mips.unwrap_or(self.defaults().generate_mips)
+    }
+
+    pub fn effective_dimension(&self) -> CookedTextureDimension {
+        if self.array_layers.is_some_and(|layers| layers >= 2) {
+            CookedTextureDimension::D2Array
+        } else {
+            CookedTextureDimension::D2
+        }
     }
 
     pub fn default_format(&self, platform: CookPlatform) -> CookedPixelFormat {
@@ -417,6 +429,16 @@ impl TextureMeta {
             !self.detail_from_height || cs == ColorSpace::Linear,
             "height detail requires linear color",
         )?;
+        if let Some(layers) = self.array_layers {
+            ensure(
+                (2..=2048).contains(&layers),
+                "array_layers must be in 2..=2048",
+            )?;
+            ensure(
+                !self.detail_from_height,
+                "array_layers cannot be combined with detail_from_height",
+            )?;
+        }
         for rule in self.platforms.values() {
             ensure(
                 !rule.auto_size || rule.max_size.is_none(),

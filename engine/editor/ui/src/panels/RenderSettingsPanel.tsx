@@ -307,6 +307,21 @@ export const RenderSettingsPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                           </select>
                         </PropertyRow>
                       )}
+                      {key === "ssr" && (
+                        <PropertyRow label="质量" fieldKey="ssr_full_res">
+                          <select
+                            id="pp-ssr_full_res"
+                            value={current.ssr_full_res ? "full" : "half"}
+                            style={{ width: "100%", height: 24 }}
+                            onChange={(ev) =>
+                              void update({ ssr_full_res: ev.target.value === "full" })
+                            }
+                          >
+                            <option value="half">半分辨率</option>
+                            <option value="full">全分辨率</option>
+                          </select>
+                        </PropertyRow>
+                      )}
                       {fields.length > 0 ? (
                         fields.map(renderParameter)
                       ) : (

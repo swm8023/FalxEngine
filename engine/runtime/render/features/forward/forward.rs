@@ -21,7 +21,9 @@ pub use crate::render::view::{
 };
 use crate::rhi::gfx;
 
-/// Builds and caches `@group(0)` (Pass / View + Shadow + IBL + AO + SSR) once per forward RenderPass.
+/// Builds and caches `@group(0)` (Pass / View + Shadow + IBL + AO + ScreenSsr) per forward RenderPass.
+/// Automatically handles both `CANONICAL_V2_FORWARD_GROUP0` (Full) and `CANONICAL_V2_FORWARD_LITE_GROUP0` (Lite)
+/// because `NameBindCollector` binds only slots present in `group0_pipe`'s layout.
 #[allow(clippy::too_many_arguments)]
 pub fn bind_forward_group0(
     ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
@@ -30,9 +32,7 @@ pub fn bind_forward_group0(
     ibl: &ForwardIblResources,
     shadow_tok: RgRead<TextureTag>,
     ao_tok: Option<RgRead<TextureTag>>,
-    refl_depth_tok: Option<RgRead<TextureTag>>,
-    refl_vel_tok: Option<RgRead<TextureTag>>,
-    ssr_hist_tok: Option<RgRead<TextureTag>>,
+    screen_ssr_tok: Option<RgRead<TextureTag>>,
 ) -> Result<gfx::Bindings> {
     bind_tiled_forward_group0(
         ctx,
@@ -43,9 +43,7 @@ pub fn bind_forward_group0(
         ibl,
         shadow_tok,
         ao_tok,
-        refl_depth_tok,
-        refl_vel_tok,
-        ssr_hist_tok,
+        screen_ssr_tok,
     )
 }
 
@@ -59,9 +57,7 @@ pub(super) fn bind_tiled_forward_group0(
     ibl: &ForwardIblResources,
     shadow_tok: RgRead<TextureTag>,
     ao_tok: Option<RgRead<TextureTag>>,
-    refl_depth_tok: Option<RgRead<TextureTag>>,
-    refl_vel_tok: Option<RgRead<TextureTag>>,
-    ssr_hist_tok: Option<RgRead<TextureTag>>,
+    screen_ssr_tok: Option<RgRead<TextureTag>>,
 ) -> Result<gfx::Bindings> {
     ctx.build_named_bind_group(
         |env| env.pipelines[&group0_pipe].group0(),
@@ -71,15 +67,7 @@ pub(super) fn bind_tiled_forward_group0(
                 Some(tok) => res.texture_srv(tok)?,
                 None => &env.globals.white_view,
             };
-            let refl_depth = match refl_depth_tok {
-                Some(tok) => res.texture_srv(tok)?,
-                None => shadow_view,
-            };
-            let refl_vel = match refl_vel_tok {
-                Some(tok) => res.texture_srv(tok)?,
-                None => &env.globals.black_view,
-            };
-            let refl_hist = match ssr_hist_tok {
+            let ssr_view = match screen_ssr_tok {
                 Some(tok) => res.texture_srv(tok)?,
                 None => &env.globals.black_view,
             };
@@ -100,9 +88,7 @@ pub(super) fn bind_tiled_forward_group0(
             binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
             binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
             binder.bind_texture("screen_ao", ao_view);
-            binder.bind_texture("reflection_depth", refl_depth);
-            binder.bind_texture("reflection_velocity", refl_vel);
-            binder.bind_texture("reflection_history", refl_hist);
+            binder.bind_texture("screen_ssr", ssr_view);
             bind_v2_static_group0_tail(binder, user_globals_buf, env.globals);
             Ok(())
         },
@@ -287,19 +273,9 @@ fn schedule_forward_list_pass<'g, 'e>(
     let ao_tok = scene
         .screen_ao
         .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS));
-    let (ssr_hist_tok, refl_depth_tok, refl_vel_tok) = if let Some(hist) = scene.ssr_history {
-        (
-            Some(pass.read_texture(hist, ResourceStateFlags::SHADER_READ_PS)),
-            scene
-                .prepass_depth
-                .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS)),
-            scene
-                .velocity
-                .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS)),
-        )
-    } else {
-        (None, None, None)
-    };
+    let screen_ssr_tok = scene
+        .screen_ssr
+        .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS));
     if needs_snapshot && let Some(h) = scene.opaque_snapshot {
         let _ = pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS);
     }
@@ -334,9 +310,7 @@ fn schedule_forward_list_pass<'g, 'e>(
                 &ibl,
                 shadow_tok,
                 ao_tok,
-                refl_depth_tok,
-                refl_vel_tok,
-                ssr_hist_tok,
+                screen_ssr_tok,
             )
         })?;
         Ok(())
@@ -358,7 +332,7 @@ impl RenderFeature for ForwardOpaqueFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
-        let scene = graph.blackboard().require::<SceneTextures>()?.clone();
+        let mut scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let Some(uniform) = view
             .prepared
             .view_pass_data
@@ -404,6 +378,7 @@ impl RenderFeature for ForwardOpaqueFeature {
             .blackboard()
             .require::<crate::render::features::FrameGlobals>()?
             .debug_view_mode;
+        let ibl = pass_data.ibl.clone();
         let gbuffer_list_id = reg.list_id;
         schedule_forward_list_pass(
             graph,
@@ -418,38 +393,66 @@ impl RenderFeature for ForwardOpaqueFeature {
             mrt,
         )?;
         if let Some(mrt) = mrt {
-            let ibl = pass_data.ibl.clone();
-            schedule_lighting(
-                graph,
-                view,
-                &scene,
-                mirror_slots,
-                mrt,
-                grid,
-                uniform,
-                ibl,
-                view.view_proj,
-                "TiledLighting",
-                AttachmentAccess::ReadModifyWrite,
-                debug_view_mode,
-                gbuffer_list_id,
-            )?;
-            if let Some(reg) = forward_only
-                && let Some(data) = view.prepared.view_pass_data.as_ref()
+            if debug_view_mode == DebugViewMode::Velocity
+                && view.shader_index.has_role("post_debug_velocity")
             {
-                schedule_forward_list_pass(
+                schedule_debug_velocity(graph, view, &scene)?;
+            } else {
+                if debug_view_mode == DebugViewMode::Lit
+                    && view.pass.post_process.ssr
+                    && let (Some(ssr_history), Some(velocity)) = (scene.ssr_history, scene.velocity)
+                    && view.shader_index.has_role("post_ssr_trace")
+                    && view.shader_index.has_role("post_ssr_denoise")
+                {
+                    let screen_ssr = schedule_ssr(
+                        graph,
+                        view,
+                        &scene,
+                        mrt,
+                        uniform.clone(),
+                        view.view_proj,
+                        ssr_history,
+                        velocity,
+                    )?;
+                    scene.screen_ssr = Some(screen_ssr);
+                    graph.blackboard_mut().insert(scene.clone());
+                }
+                schedule_lighting(
                     graph,
-                    "ForwardOpaqueExtras",
+                    view,
                     &scene,
-                    data,
-                    reg,
-                    RendererListCullPolicy::CullPassIfEmpty,
+                    mirror_slots,
+                    mrt,
+                    grid,
+                    uniform,
+                    ibl,
+                    view.view_proj,
+                    "TiledLighting",
                     AttachmentAccess::ReadModifyWrite,
-                    None,
-                    false,
-                    None,
+                    debug_view_mode,
+                    gbuffer_list_id,
                 )?;
+                if let Some(reg) = forward_only
+                    && let Some(data) = view.prepared.view_pass_data.as_ref()
+                {
+                    schedule_forward_list_pass(
+                        graph,
+                        "ForwardOpaqueExtras",
+                        &scene,
+                        data,
+                        reg,
+                        RendererListCullPolicy::CullPassIfEmpty,
+                        AttachmentAccess::ReadModifyWrite,
+                        None,
+                        false,
+                        None,
+                    )?;
+                }
             }
+        } else if debug_view_mode == DebugViewMode::Velocity
+            && view.shader_index.has_role("post_debug_velocity")
+        {
+            schedule_debug_velocity(graph, view, &scene)?;
         }
         // Schedule Shader 2.0 `@extra_pass` multi-pass layers (e.g. Toon outline / rim overlay).
         for extra_idx in 0..view.max_extra_passes {
@@ -506,10 +509,8 @@ struct DeferredLightingPassParams {
     screen_ao: RgTextureOrExternal,
     #[rg(read_ps, name = "reflection_depth")]
     reflection_depth: RgHandle<TextureTag>,
-    #[rg(read_ps_or_external, name = "reflection_velocity")]
-    reflection_velocity: RgTextureOrExternal,
-    #[rg(read_ps_or_external, name = "reflection_history")]
-    reflection_history: RgTextureOrExternal,
+    #[rg(read_ps_or_external, name = "screen_ssr")]
+    screen_ssr: RgTextureOrExternal,
     #[rg(storage_read_ps_or_external, name = "light_tiles")]
     light_tiles: RgBufferOrExternal,
     #[rg(uniform_pod = DeferredLightingParamsGpu, name = "deferred_params")]
@@ -552,6 +553,120 @@ pub const fn opaque_snapshot_contract() -> SystemShaderContract {
         collect_bindings: OpaqueSnapshotParams::collect_schema,
         keywords: &[],
     }
+}
+
+/// Independent screen-space reflection pass (`post_ssr_trace` + `post_ssr_denoise`) using
+/// 2A multi-group binding (`@group(0)` shared `View`, `@group(1)` pass-private GBuffer/history).
+#[allow(clippy::too_many_arguments)]
+fn schedule_ssr<'g, 'e>(
+    graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+    view: &mut ViewBuildContext<'_>,
+    scene: &SceneTextures,
+    mrt: GBuffer,
+    view_buf: gfx::Buffer,
+    vp: Mat4,
+    ssr_history: RgHandle<TextureTag>,
+    velocity: RgHandle<TextureTag>,
+) -> Result<RgHandle<TextureTag>> {
+    let settings = &view.pass.post_process;
+    let trace_size = if settings.ssr_full_res {
+        scene.size
+    } else {
+        [
+            scene.size[0].div_ceil(2).max(1),
+            scene.size[1].div_ceil(2).max(1),
+        ]
+    };
+    let frame_phase = view
+        .prepared
+        .post
+        .as_ref()
+        .map_or(0.0, |p| p.next.sample_phase());
+    let ssr_ubo = super::post::SsrParamsGpu {
+        inv_vp: vp.inverse().to_cols_array_2d(),
+        size: [
+            scene.size[0] as f32,
+            scene.size[1] as f32,
+            view.pass.camera.near,
+            view.pass.camera.far,
+        ],
+        ssr: [
+            f32::from(u8::from(settings.ssr_full_res)),
+            settings.ssr_strength,
+            settings.ssr_distance,
+            frame_phase,
+        ],
+    };
+    let params_buf = view.resources.uniform_pod(view.device, &ssr_ubo)?;
+    let trace_key = view
+        .shader_index
+        .fullscreen_key("post_ssr_trace", super::SCENE_COLOR, &[])?;
+    let denoise_key = view
+        .shader_index
+        .fullscreen_key("post_ssr_denoise", super::SCENE_COLOR, &[])?;
+    let globals = graph.blackboard().require::<super::FrameGlobals>()?.clone();
+    let [gb_a, _, gb_c, _] = mrt.targets();
+
+    let mut scoped = graph.scope("PostSSR");
+    let ssr_raw = scoped.create_texture(
+        "SsrRaw",
+        RgTextureDesc::d2(trace_size[0], trace_size[1], super::SCENE_COLOR),
+    );
+    let screen_ssr = scoped.create_texture(
+        "ScreenSsr",
+        RgTextureDesc::d2(scene.size[0], scene.size[1], super::SCENE_COLOR),
+    );
+    common::add_fullscreen_pass(
+        &mut scoped,
+        "PostSsrTrace",
+        ssr_raw,
+        super::post::PostSsrTraceParams {
+            view: view_buf.clone(),
+            params: params_buf.clone(),
+            gb_a,
+            gb_c,
+            depth_tex: scene.depth,
+            velocity,
+            history: ssr_history,
+            post_sampler: globals.clamp_sampler.clone(),
+        },
+        move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&trace_key),
+    )?;
+    common::add_fullscreen_pass(
+        &mut scoped,
+        "PostSsrDenoise",
+        screen_ssr,
+        super::post::PostSsrDenoiseParams {
+            view: view_buf,
+            params: params_buf,
+            gb_a,
+            depth_tex: scene.depth,
+            ssr_raw,
+        },
+        move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&denoise_key),
+    )?;
+    Ok(screen_ssr)
+}
+
+/// Standalone velocity debug visualization pass executed only when `DebugViewMode::Velocity` is active.
+fn schedule_debug_velocity<'g, 'e>(
+    graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+    view: &mut ViewBuildContext<'_>,
+    scene: &SceneTextures,
+) -> Result<()> {
+    let pipe_key = view
+        .shader_index
+        .fullscreen_key("post_debug_velocity", scene.scene_color_format, &[])?;
+    let globals = graph.blackboard().require::<super::FrameGlobals>()?.clone();
+    common::add_fullscreen_pass(
+        graph,
+        "PostDebugVelocity",
+        scene.scene_color,
+        super::post::PostDebugVelocityParams {
+            velocity: RgTextureOrExternal::from_option(scene.velocity, &globals.black_view),
+        },
+        move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&pipe_key),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -605,9 +720,6 @@ pub(super) fn schedule_lighting<'g, 'e>(
         }
     }
     let globals = graph.blackboard().require::<super::FrameGlobals>()?.clone();
-    let velocity_handle = scene
-        .velocity
-        .filter(|_| scene.ssr_history.is_some() || debug_view_mode == DebugViewMode::Velocity);
     let [gb_a, gb_b, gb_c, gb_d] = mrt.targets();
     let plane_src = |i: usize| {
         RgTextureOrExternal::from_option(
@@ -626,14 +738,7 @@ pub(super) fn schedule_lighting<'g, 'e>(
         ibl_sampler: ibl.ibl_sampler,
         screen_ao: RgTextureOrExternal::from_option(scene.screen_ao, &globals.white_view),
         reflection_depth: scene.depth,
-        reflection_velocity: RgTextureOrExternal::from_option(
-            velocity_handle,
-            &globals.black_view,
-        ),
-        reflection_history: RgTextureOrExternal::from_option(
-            scene.ssr_history,
-            &globals.black_view,
-        ),
+        screen_ssr: RgTextureOrExternal::from_option(scene.screen_ssr, &globals.black_view),
         light_tiles: RgBufferOrExternal::from_option(grid, &globals.empty_tiles),
         deferred_params,
         gb_a,

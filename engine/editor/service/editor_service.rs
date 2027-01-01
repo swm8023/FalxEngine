@@ -2131,6 +2131,30 @@ impl Editor {
                     }
                     hex_encode(&sha256(key.as_bytes())[..8])
                 };
+                let texture_dim = (r.kind == ResourceKind::Texture).then(|| {
+                    let dim = r
+                        .meta_file
+                        .as_ref()
+                        .and_then(|mp| self.project.files.get(mp))
+                        .and_then(|bytes| {
+                            falx_build::meta::AssetMeta::parse(
+                                r.meta_file.as_deref().unwrap_or(""),
+                                bytes,
+                            )
+                            .ok()
+                        })
+                        .and_then(|m| m.texture)
+                        .map(|t| t.effective_dimension());
+                    match dim {
+                        Some(falx_runtime::fileloader::cooked::CookedTextureDimension::D2Array) => {
+                            "d2_array"
+                        }
+                        Some(falx_runtime::fileloader::cooked::CookedTextureDimension::Cube) => {
+                            "cube"
+                        }
+                        _ => "d2",
+                    }
+                });
                 serde_json::json!({
                     "uid": r.uid.to_canonical(),
                     "packagePath": r.package_path.as_str(),
@@ -2140,6 +2164,7 @@ impl Editor {
                     "subName": r.sub_name,
                     "builtin": r.is_builtin,
                     "contentHash": content_hash,
+                    "textureDim": texture_dim,
                 })
             })
             .collect();

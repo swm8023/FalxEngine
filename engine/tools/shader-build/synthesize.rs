@@ -34,6 +34,7 @@ pub fn synthesize_surface_passes(
     let has_wpo = parsed.hooks.eval_vertex;
     let has_alpha_clip = parsed.hooks.eval_alpha_clip;
     let is_custom_forward = parsed.shading_model == ShadingModelId::CustomForward;
+    let is_unlit = parsed.shading_model == ShadingModelId::Unlit;
 
     let forward_role = if is_transparent {
         "forward_transparent"
@@ -104,21 +105,32 @@ pub fn synthesize_surface_passes(
     let sm_u32 = parsed.shading_model as u32;
 
     // 1. FORWARD PASS
-    let forward_lighting_body = if is_custom_forward {
-        format!(
-            "    let ctx = falx::passes::make_lighting_context(fin);\n\
-             return {user_module_path}::eval_custom_lighting(fin, surface, ctx);"
+    let (forward_passes_import, forward_lighting_body) = if is_custom_forward {
+        (
+            "view, objects, make_lighting_context",
+            format!(
+                "    let ctx = falx::passes::make_lighting_context(fin);\n\
+                 return {user_module_path}::eval_custom_lighting(fin, surface, ctx);"
+            ),
+        )
+    } else if is_unlit {
+        (
+            "view, objects, evaluate_unlit_surface",
+            "    return falx::passes::evaluate_unlit_surface(fin, surface);".to_owned(),
         )
     } else {
-        format!(
-            "    return falx::passes::evaluate_forward_surface(fin, surface, {sm_u32}u, obj);"
+        (
+            "view, objects, evaluate_forward_surface",
+            format!(
+                "    return falx::passes::evaluate_forward_surface(fin, surface, {sm_u32}u, obj);"
+            ),
         )
     };
 
     let forward_wesl = format!(
         r#"import falx::scene_common::{{View, Object, UserGlobals, user_globals, sampler_linear_repeat, sampler_linear_clamp, sampler_nearest_clamp, sampler_aniso_repeat, transform_world_position, transform_world_normal, transform_world_tangent, outside_planar_clip}};
 import falx::surface::{{VertexIn, FragmentIn, SurfaceData, make_vertex_in, make_fragment_in}};
-import falx::passes::{{view, objects, evaluate_forward_surface, make_lighting_context}};
+import falx::passes::{{{forward_passes_import}}};
 import {user_module_path};
 
 override USE_ALPHA_MASK: bool = false;

@@ -23,6 +23,7 @@ pub struct RenderQualitySettings {
     pub ao: bool,
     pub ao_full_res: bool,
     pub ssr: bool,
+    pub ssr_full_res: bool,
     pub motion_blur: bool,
 }
 
@@ -36,6 +37,7 @@ impl Default for RenderQualitySettings {
             ao: d.ao,
             ao_full_res: d.ao_full_res,
             ssr: d.ssr,
+            ssr_full_res: d.ssr_full_res,
             motion_blur: d.motion_blur,
         }
     }
@@ -63,6 +65,7 @@ impl RenderQualitySettings {
         settings.ao = self.ao;
         settings.ao_full_res = self.ao_full_res;
         settings.ssr = self.ssr;
+        settings.ssr_full_res = self.ssr_full_res;
         settings.motion_blur = self.motion_blur;
     }
 
@@ -87,6 +90,7 @@ pub struct PostProcessSettings {
     /// Reflection ray length is in scene metres. Outside the current camera
     /// the local probe and analytical emitters retain full weight.
     pub ssr: bool,
+    pub ssr_full_res: bool,
     pub ssr_strength: f32,
     pub ssr_distance: f32,
     /// Shadowed single scattering, computed before temporal reconstruction.
@@ -168,6 +172,7 @@ impl Default for PostProcessSettings {
             ao_radius: 0.5,
             ao_full_res: false,
             ssr: false,
+            ssr_full_res: false,
             ssr_strength: 1.,
             ssr_distance: 5.,
             fog: false,

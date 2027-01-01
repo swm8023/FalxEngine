@@ -147,7 +147,7 @@ pub(crate) fn compile_dxil(
         entry,
     )
         .hash(&mut key);
-    let cache = root.join("target/falx-shaders/dxil");
+    let cache = root.join("build/shader-cache/dxil");
     fs::create_dir_all(&cache)?;
     let artifact = cache.join(format!("{:016x}.cache", key.finish()));
     let input = format!("{dxc:?}\n{compiler_meta:?}\n{profile}\n{entry}\n{hlsl}");

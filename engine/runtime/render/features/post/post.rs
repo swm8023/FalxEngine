@@ -129,6 +129,8 @@ pub struct Plan {
     pub enabled: bool,
     pub ao: bool,
     pub ao_full_res: bool,
+    pub ssr: bool,
+    pub ssr_full_res: bool,
     pub fog: bool,
     pub dust: bool,
     pub exterior: bool,
@@ -157,6 +159,7 @@ impl Plan {
             return Self::default();
         }
         let ao = s.ao;
+        let ssr = s.ssr;
         let fog = s.fog;
         let dust = fog && s.dust_intensity > 0.0 && s.fog_sun > 0.0;
         let exterior = fog && s.exterior_density > 0.0;
@@ -181,6 +184,8 @@ impl Plan {
             enabled: true,
             ao,
             ao_full_res: s.ao_full_res,
+            ssr,
+            ssr_full_res: s.ssr_full_res,
             fog,
             dust,
             exterior,
@@ -210,6 +215,10 @@ impl Plan {
         if self.ao {
             keys.insert(shader_index.fullscreen_key("post_ao", SCENE_COLOR, &[])?);
             keys.insert(shader_index.fullscreen_key("post_denoise", SCENE_COLOR, &[])?);
+        }
+        if self.ssr && shader_index.has_role("post_ssr_trace") && shader_index.has_role("post_ssr_denoise") {
+            keys.insert(shader_index.fullscreen_key("post_ssr_trace", SCENE_COLOR, &[])?);
+            keys.insert(shader_index.fullscreen_key("post_ssr_denoise", SCENE_COLOR, &[])?);
         }
         if self.exterior {
             keys.insert(post_exterior_key(shader_index, scene_color_format)?);

@@ -73,6 +73,15 @@ export interface SrgbMismatchIssue {
   effectiveFormat: string;
 }
 
+export interface TextureDimMismatchIssue {
+  slot: string;
+  textureUid: string;
+  packagePath: string;
+  expectedDim: "d2" | "cube" | "d2_array" | "d3";
+  actualDim: "d2" | "cube" | "d2_array";
+  layers: number;
+}
+
 export function cloneAuthoring(mat: MaterialTomlV2): MaterialTomlV2 {
   return {
     schema_version: mat.schema_version ?? 2,
@@ -550,6 +559,31 @@ export function detectGhostTextures(
     if (!uid) continue;
     if (!activeTextureNames.has(slot)) {
       issues.push({ slot, textureUid: uid });
+    }
+  }
+  return issues;
+}
+
+/** Detects texture dimension mismatches (e.g., 2D texture bound to a `texture_2d_array` slot). */
+export function detectTextureDimMismatches(
+  shader: ShaderEntrySchema | null | undefined,
+  diagnostics: Record<string, TextureSlotDiagnostic>
+): TextureDimMismatchIssue[] {
+  if (!shader) return [];
+  const issues: TextureDimMismatchIssue[] = [];
+  for (const texLayout of shader.layout.textures) {
+    const diag = diagnostics[texLayout.name];
+    if (!diag) continue;
+    const actualDim = diag.dimension ?? "d2";
+    if (actualDim !== texLayout.dim) {
+      issues.push({
+        slot: texLayout.name,
+        textureUid: diag.uid,
+        packagePath: diag.package_path,
+        expectedDim: texLayout.dim,
+        actualDim,
+        layers: diag.layers ?? 1,
+      });
     }
   }
   return issues;

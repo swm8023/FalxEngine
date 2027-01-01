@@ -140,10 +140,25 @@ impl FrameQueue {
             if !full || !pass.post_process.enabled() {
                 keys.insert(shader_index.tone_map(format)?);
             }
-            if full && (pass.post_process.enabled() || tiled) {
+            let need_debug_velocity = debug_view_mode == DebugViewMode::Velocity
+                && shader_index.has_role("post_debug_velocity");
+            if need_debug_velocity {
+                keys.insert(shader_index.fullscreen_key(
+                    "post_debug_velocity",
+                    primary_scene_fmt,
+                    &[],
+                )?);
+            }
+            if full
+                && (pass.post_process.enabled()
+                    || tiled
+                    || (need_debug_velocity
+                        && sampled_depth
+                        && shader_index.has_builtin("velocity_opaque")))
+            {
                 let mut plan =
                     post::Plan::new(&pass.post_process, [pass.target.width, pass.target.height]);
-                if tiled {
+                if tiled || need_debug_velocity {
                     plan.geometry = Some("velocity");
                 }
                 plan.warm(pass, shader_index, format, primary_scene_fmt, keys)?;
@@ -312,6 +327,8 @@ impl FrameQueue {
             if view.lighting.deferred() {
                 if !has_deferred {
                     view.lighting = LightingPath::TiledForward;
+                } else if debug_view_mode == DebugViewMode::Velocity && need_debug_velocity {
+                    // Handled by standalone `post_debug_velocity` warmed above.
                 } else if debug_view_mode != DebugViewMode::Lit {
                     keys.insert(shader_index.tiled_lighting_key(
                         primary_scene_fmt,

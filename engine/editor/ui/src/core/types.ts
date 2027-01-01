@@ -23,6 +23,8 @@ export interface AssetRecord {
   subName: string | null;
   builtin: boolean;
   contentHash: string;
+  /** Texture dimension derived from `.meta` (`d2` | `d2_array` | `cube`) for Texture assets. */
+  textureDim?: "d2" | "d2_array" | "cube" | "d3" | null;
 }
 
 export interface MaterialOverride {
@@ -242,7 +244,7 @@ export type PlayWindowCommand =
 export const EMPTY_POST_PROCESS = {
   taa: false, history_weight: 0.9, taa_reactivity: 0,
   ao: false, ao_full_res: false,
-  ssr: false,
+  ssr: false, ssr_full_res: false,
   motion_blur: false,
 };
 export type PostProcessSettings = typeof EMPTY_POST_PROCESS;
@@ -406,6 +408,8 @@ export interface TextureSlotDiagnostic {
   texture_type: TextureType;
   is_srgb_meta: boolean;
   effective_format: string;
+  dimension?: "d2" | "d2_array" | "cube";
+  layers?: number;
 }
 
 export interface MaterialInspectionV2 {
@@ -639,6 +643,7 @@ export interface TextureMetaData {
   color_space?: "srgb" | "linear";
   generate_mips?: boolean;
   detail_from_height?: boolean;
+  array_layers?: number;
   max_size?: number;
   sampler?: unknown;
   platforms?: Record<string, TextureMetaPlatform>;
@@ -650,6 +655,8 @@ export interface TextureInspection {
   source_file: string;
   width: number;
   height: number;
+  layers?: number;
+  dimension?: "d2" | "d2_array" | "cube";
   mip_count: number;
   cooked_format: string;
   effective_format: string;

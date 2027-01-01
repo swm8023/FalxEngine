@@ -25,7 +25,8 @@ struct DeferredLightingParams {
     // x = debug_view_mode:
     //   0 = Lit (normal additive lighting)
     //   1 = BaseColor, 2 = Normal, 3 = Roughness, 4 = Metallic,
-    //   5 = AO, 6 = Emissive (pass-through), 7 = ShadingModel, 8 = Velocity
+    //   5 = AO, 6 = Emissive (pass-through), 7 = ShadingModel
+    //   (8 = Velocity is handled by standalone `post_debug_velocity.wesl`)
     debug_mode: vec4<u32>,
 };
 
@@ -37,8 +38,7 @@ struct DeferredLightingParams {
 @group(0) @binding(6) var ibl_sampler: sampler;
 @group(0) @binding(7) var screen_ao: texture_2d<f32>;
 @group(0) @binding(8) var reflection_depth: texture_depth_2d;
-@group(0) @binding(9) var reflection_velocity: texture_2d<f32>;
-@group(0) @binding(10) var reflection_history: texture_2d<f32>;
+@group(0) @binding(9) var screen_ssr: texture_2d<f32>;
 @group(0) @binding(11) var<storage, read> light_tiles: array<vec2<u32>>;
 @group(0) @binding(12) var<uniform> deferred_params: DeferredLightingParams;
 @group(0) @binding(13) var gb_a: texture_2d<f32>;
@@ -105,11 +105,6 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
                 case 5u: { return vec4<f32>(vec3<f32>(ab_dbg.ao), 1.0); }
                 case 6u: { discard; } // Emissive/SceneColor already present in MRT 0
                 case 7u: { return vec4<f32>(shading_model_debug_color(c.shading_model), 1.0); }
-                case 8u: {
-                    let mv = textureLoad(reflection_velocity, coord, 0);
-                    let vis = vec3<f32>(abs(mv.x) * 24.0, abs(mv.y) * 24.0, select(0.0, 0.15, mv.w > 0.5));
-                    return vec4<f32>(vis, 1.0);
-                }
                 default: {}
             }
         }
@@ -275,7 +270,7 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
     let result = shade_full_surface(
         shadow_map, shadow_sampler,
         irradiance_map, prefilter_map, brdf_lut, ibl_sampler,
-        screen_ao, reflection_depth, reflection_velocity, reflection_history,
+        screen_ao, screen_ssr,
         sp, world, pixel.xy, v, ab.ao,
         vec3<f32>(0.0), vec3<f32>(0.0), 0.0, horizon,
         ab.receive_shadow, t_mask, 0u, ab.has_bake, capture, true,

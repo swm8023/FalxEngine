@@ -497,10 +497,10 @@ impl MaterialBindGroupCache {
         group1_layout: &gpu::BindGroupLayout,
         group1_bindings: &[Binding],
         empty_bind_group: &gfx::Bindings,
-        mut resolve_texture: impl FnMut(
+        resolve_texture: impl FnMut(
             AssetUid,
         ) -> Result<Option<(gfx::TextureView, CookedTextureDimension, u64)>>,
-        mut fallback_view_for: impl FnMut(BindingKind, TextureFallback) -> (gfx::TextureView, u8),
+        fallback_view_for: impl FnMut(BindingKind, TextureFallback) -> (gfx::TextureView, u8),
     ) -> Result<(gfx::Bindings, u32, u32)> {
         if group1_bindings.is_empty() {
             return Ok((empty_bind_group.clone(), 0, 0));
@@ -519,6 +519,42 @@ impl MaterialBindGroupCache {
             let (_resolved_uid, _ver, asset) = Self::resolve_material_asset(store, uid)?;
             (asset, 0u32, None)
         };
+        self.build_group1_presynced(
+            device,
+            &asset,
+            qword_offset,
+            heap_binding.as_ref(),
+            material_layout,
+            group1_layout,
+            group1_bindings,
+            empty_bind_group,
+            resolve_texture,
+            fallback_view_for,
+        )
+    }
+
+    /// Reflection-driven `@group(1)` Material BindGroup builder & cache assuming the caller
+    /// already synced `asset` into `MaterialHeap` and flushed the heap once for the frame.
+    /// Avoids per-draw redundant `sync_material_v2` / `flush_material_heap` calls in Pass 2.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_group1_presynced(
+        &mut self,
+        device: &dyn gpu::Device,
+        asset: &ResolvedMaterialV2,
+        qword_offset: u32,
+        heap_binding: Option<&(gfx::Buffer, u64)>,
+        material_layout: &MaterialLayout,
+        group1_layout: &gpu::BindGroupLayout,
+        group1_bindings: &[Binding],
+        empty_bind_group: &gfx::Bindings,
+        mut resolve_texture: impl FnMut(
+            AssetUid,
+        ) -> Result<Option<(gfx::TextureView, CookedTextureDimension, u64)>>,
+        mut fallback_view_for: impl FnMut(BindingKind, TextureFallback) -> (gfx::TextureView, u8),
+    ) -> Result<(gfx::Bindings, u32, u32)> {
+        if group1_bindings.is_empty() {
+            return Ok((empty_bind_group.clone(), 0, 0));
+        }
 
         enum ResolvedResource {
             Buffer(gfx::Buffer),
@@ -534,8 +570,7 @@ impl MaterialBindGroupCache {
             match b.kind {
                 BindingKind::Storage { .. } | BindingKind::Uniform => {
                     let (heap_buf, heap_gen) = heap_binding
-                        .as_ref()
-                        .expect("heap_binding resolved when needs_heap is true");
+                        .ok_or_else(|| Error("MaterialHeap not allocated".into()))?;
                     slot_keys.push((b.binding, MaterialSlotKey::HeapBuffer(*heap_gen)));
                     resolved_entries.push((b.binding, ResolvedResource::Buffer(heap_buf.clone())));
                 }

@@ -522,6 +522,60 @@ pub fn post_final_key(shader_index: &ShaderIndex, output_format: gfx::Format) ->
     }
 }
 
+/// Strongly typed GPU uniform matching `post_ssr.wesl::SsrParams` (96 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, GpuUniform)]
+pub struct SsrParamsGpu {
+    pub inv_vp: [[f32; 4]; 4],
+    pub size: [f32; 4],
+    pub ssr: [f32; 4],
+}
+
+/// Multi-group 2A RenderGraph params for `post_ssr_trace`:
+/// `@group(0)` shared camera `View`, `@group(1)` pass-private SSR inputs.
+#[derive(RgPassParams)]
+pub struct PostSsrTraceParams {
+    #[rg(group = 0, uniform_pod = super::super::ViewGpu, name = "view")]
+    pub view: gfx::Buffer,
+    #[rg(group = 1, uniform_pod = SsrParamsGpu, name = "params")]
+    pub params: gfx::Buffer,
+    #[rg(group = 1, read_ps, name = "gb_a")]
+    pub gb_a: RgHandle<TextureTag>,
+    #[rg(group = 1, read_ps, name = "gb_c")]
+    pub gb_c: RgHandle<TextureTag>,
+    #[rg(group = 1, read_ps, name = "depth_tex")]
+    pub depth_tex: RgHandle<TextureTag>,
+    #[rg(group = 1, read_ps, name = "velocity")]
+    pub velocity: RgHandle<TextureTag>,
+    #[rg(group = 1, read_ps, name = "history")]
+    pub history: RgHandle<TextureTag>,
+    #[rg(group = 1, sampler, name = "post_sampler")]
+    pub post_sampler: gfx::Sampler,
+}
+
+/// Multi-group 2A RenderGraph params for `post_ssr_denoise`:
+/// `@group(0)` shared camera `View`, `@group(1)` pass-private bilateral upsample inputs.
+#[derive(RgPassParams)]
+pub struct PostSsrDenoiseParams {
+    #[rg(group = 0, uniform_pod = super::super::ViewGpu, name = "view")]
+    pub view: gfx::Buffer,
+    #[rg(group = 1, uniform_pod = SsrParamsGpu, name = "params")]
+    pub params: gfx::Buffer,
+    #[rg(group = 1, read_ps, name = "gb_a")]
+    pub gb_a: RgHandle<TextureTag>,
+    #[rg(group = 1, read_ps, name = "depth_tex")]
+    pub depth_tex: RgHandle<TextureTag>,
+    #[rg(group = 1, read_ps, name = "ssr_raw")]
+    pub ssr_raw: RgHandle<TextureTag>,
+}
+
+/// Standalone velocity debug visualization pass (`DebugViewMode::Velocity`).
+#[derive(RgPassParams)]
+pub struct PostDebugVelocityParams {
+    #[rg(read_ps_or_external, name = "velocity")]
+    pub velocity: crate::render::graph::RgTextureOrExternal,
+}
+
 /// Complete list of built-in modular post-processing pass contracts.
 pub const POST_CONTRACTS: &[SystemShaderContract] = &[
     SystemShaderContract {
@@ -532,6 +586,21 @@ pub const POST_CONTRACTS: &[SystemShaderContract] = &[
     SystemShaderContract {
         role: "post_denoise",
         collect_bindings: PostDenoiseParams::collect_schema,
+        keywords: &[],
+    },
+    SystemShaderContract {
+        role: "post_ssr_trace",
+        collect_bindings: PostSsrTraceParams::collect_schema,
+        keywords: &[],
+    },
+    SystemShaderContract {
+        role: "post_ssr_denoise",
+        collect_bindings: PostSsrDenoiseParams::collect_schema,
+        keywords: &[],
+    },
+    SystemShaderContract {
+        role: "post_debug_velocity",
+        collect_bindings: PostDebugVelocityParams::collect_schema,
         keywords: &[],
     },
     SystemShaderContract {

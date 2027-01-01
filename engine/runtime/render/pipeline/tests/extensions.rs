@@ -312,8 +312,6 @@ fn extension_renderer_list_filters_by_layer_mask_and_participates_in_rg_culling(
                     shadow_tok,
                     None,
                     None,
-                    None,
-                    None,
                 )?;
                 let (rp, env) = ctx.split_raster_and_env()?;
                 rp.set_bind_group(0, &group0);
@@ -509,8 +507,6 @@ fn custom_pass_tag_extension_compiles_on_demand_and_submits_draws() {
                     &view_buf,
                     &ibl,
                     shadow_tok,
-                    None,
-                    None,
                     None,
                     None,
                 )?;

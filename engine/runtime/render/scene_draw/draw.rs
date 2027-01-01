@@ -27,14 +27,19 @@ pub enum DrawGeometry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawBindingMode {
     /// Persistent Storage ABI: Vertex Slot 1 `DrawInstanceBuffer` indexed via
-    /// `instance_slot..(instance_slot + 1)` with zero dynamic offsets on `@group(2)`.
-    Storage { instance_slot: u32 },
+    /// `first_instance..(first_instance + instance_count)` with zero dynamic offsets on `@group(2)`.
+    Storage {
+        first_instance: u32,
+        instance_count: u32,
+    },
 }
 
 /// Compact sorted draw item referencing deduplicated pipeline / BindGroup tables on its list.
 #[derive(Clone)]
 pub struct DrawItem {
     pub sort_key: u64,
+    /// Index into the list's per-layout `@group(0)` table (0 for homogeneous lists, 0..N for mixed Full/Lite Forward lists).
+    pub group0_idx: u8,
     pub pipeline_idx: u16,
     pub material_group_idx: Option<u16>,
     pub object_group_idx: u16,
@@ -115,18 +120,47 @@ impl IndexedDrawSubmitter {
         list: &CompiledRendererList,
         pass_group: Option<&gfx::Bindings>,
     ) -> Result<usize> {
+        let single;
+        let table: &[gfx::Bindings] = match pass_group {
+            Some(g0) => {
+                single = [g0.clone()];
+                &single
+            }
+            None => &[],
+        };
+        self.submit_with_group0_table(pass, list, table)
+    }
+
+    /// Submits all draws in `list` into `pass`, selecting each item's `@group(0)` from `pass_groups`
+    /// by `item.group0_idx` (relying on `gpu::RenderPass::set_bind_group` deduplication so
+    /// homogeneous lists bind `@group(0)` once and mixed Full/Lite Forward lists switch at most once).
+    pub fn submit_with_group0_table(
+        &self,
+        pass: &mut gpu::RenderPass<'_>,
+        list: &CompiledRendererList,
+        pass_groups: &[gfx::Bindings],
+    ) -> Result<usize> {
         let DrawPayload::Indexed(items) = &list.payload;
         if items.is_empty() {
             return Ok(0);
         }
-        if let Some(g0) = pass_group {
-            pass.set_bind_group(0, g0);
+        if pass_groups.len() == 1 {
+            pass.set_bind_group(0, &pass_groups[0]);
         }
         if let Some((inst_buf, inst_bytes)) = &list.draw_instances {
             pass.set_vertex_buffer(1, inst_buf, 0..*inst_bytes);
         }
         let mut submitted = 0usize;
         for item in items {
+            if pass_groups.len() > 1 {
+                let g0 = pass_groups
+                    .get(item.group0_idx as usize)
+                    .or_else(|| pass_groups.first())
+                    .ok_or_else(|| {
+                        crate::foundation::Error("DrawItem group0 index out of range".into())
+                    })?;
+                pass.set_bind_group(0, g0);
+            }
             let pipeline = list
                 .pipelines
                 .get(item.pipeline_idx as usize)
@@ -152,9 +186,13 @@ impl IndexedDrawSubmitter {
             }
 
             let instances = match item.binding_mode {
-                DrawBindingMode::Storage { instance_slot } => {
+                DrawBindingMode::Storage {
+                    first_instance,
+                    instance_count,
+                } => {
+                    ensure(instance_count > 0, "DrawItem instance_count must be positive")?;
                     pass.set_bind_group(2, object_group);
-                    instance_slot..(instance_slot + 1)
+                    first_instance..(first_instance + instance_count)
                 }
             };
 

@@ -790,6 +790,19 @@ pub(crate) fn cook_texture_with_settings(
     let (format, max_size) = (rule.format, rule.max_size);
     let srgb = meta.effective_color_space() == ColorSpace::Srgb;
     let (mut w, mut h, mut rgba) = decode_image_rgba8(path, source_bytes)?;
+    if let Some(layers) = meta.array_layers {
+        return cook_texture_2d_array_slices(
+            path,
+            w,
+            h,
+            &rgba,
+            layers,
+            meta,
+            format,
+            max_size,
+            srgb,
+        );
+    }
     if max_size > 0 && (w > max_size || h > max_size) {
         let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
         let nw = ((w as f32 * scale).round() as u32).max(1);
@@ -861,6 +874,110 @@ pub(crate) fn cook_texture_with_settings(
         height: h,
         layers: 1,
         dimension: CookedTextureDimension::D2,
+        format,
+        sampler: meta.sampler,
+        mips,
+    };
+    tex.validate()?;
+    Ok(tex)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cook_texture_2d_array_slices(
+    path: &str,
+    src_w: u32,
+    src_h: u32,
+    src_rgba: &[u8],
+    layers: u32,
+    meta: &TextureMeta,
+    format: CookedPixelFormat,
+    max_size: u32,
+    srgb: bool,
+) -> Result<TextureAsset> {
+    ensure(
+        (2..=2048).contains(&layers),
+        "2D texture array layer count must be in 2..=2048",
+    )?;
+    ensure(
+        src_h >= layers && src_h.is_multiple_of(layers),
+        &format!(
+            "texture array '{path}' height ({src_h}) must be evenly divisible by array_layers ({layers})"
+        ),
+    )?;
+    let slice_src_h = src_h / layers;
+    let slice_stride = (src_w as usize)
+        .checked_mul(slice_src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| Error("texture array slice byte size overflow".into()))?;
+    ensure(
+        src_rgba.len() == slice_stride * layers as usize,
+        "decoded texture array pixel buffer length mismatch",
+    )?;
+
+    let (mut w, mut h) = (src_w, slice_src_h);
+    if max_size > 0 && (w > max_size || h > max_size) {
+        let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
+        w = ((w as f32 * scale).round() as u32).max(1);
+        h = ((h as f32 * scale).round() as u32).max(1);
+    }
+    let (bw, bh) = format.block_dimensions();
+    if (bw > 1 || bh > 1) && (!w.is_multiple_of(bw) || !h.is_multiple_of(bh)) {
+        w = (w / bw).max(1) * bw;
+        h = (h / bh).max(1) * bh;
+    }
+
+    let mut current_slices: Vec<Vec<u8>> = (0..layers as usize)
+        .map(|layer| {
+            let raw = &src_rgba[layer * slice_stride..(layer + 1) * slice_stride];
+            if (w, h) != (src_w, slice_src_h) {
+                downsample_rgba8(raw, src_w, slice_src_h, w, h, srgb)
+            } else {
+                raw.to_vec()
+            }
+        })
+        .collect();
+
+    let mut mips = Vec::new();
+    let (mut cw, mut ch) = (w, h);
+    loop {
+        let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
+        let want_next = meta.effective_mips() && (cw > 1 || ch > 1);
+        let next_slices = want_next.then(|| {
+            current_slices
+                .iter()
+                .map(|slice| downsample_rgba8(slice, cw, ch, nw, nh, srgb))
+                .collect::<Vec<_>>()
+        });
+        let per_layer = format.layer_byte_len(cw, ch)?;
+        let mut mip_data = Vec::with_capacity(per_layer * layers as usize);
+        for slice in &current_slices {
+            if matches!(
+                format,
+                CookedPixelFormat::Rgba8Unorm | CookedPixelFormat::Rgba8UnormSrgb
+            ) {
+                mip_data.extend_from_slice(slice);
+            } else {
+                let compressed = compress_rgba8(slice, cw, ch, format)?;
+                mip_data.extend_from_slice(&compressed);
+            }
+        }
+        mips.push(TextureMip {
+            width: cw,
+            height: ch,
+            data: mip_data,
+        });
+        let Some(next) = next_slices else {
+            break;
+        };
+        current_slices = next;
+        (cw, ch) = (nw, nh);
+    }
+
+    let tex = TextureAsset {
+        width: w,
+        height: h,
+        layers,
+        dimension: CookedTextureDimension::D2Array,
         format,
         sampler: meta.sampler,
         mips,
@@ -990,5 +1107,34 @@ mod texture_filter_tests {
         .unwrap();
         assert_eq!(rgba.format, CookedPixelFormat::Rgba8UnormSrgb);
         assert_eq!((rgba.width, rgba.height), (13, 11));
+    }
+
+    #[test]
+    fn texture_2d_array_cooks_vertical_strip_slices_and_rejects_bad_height() {
+        let strip = test_png(16, 64);
+        let mut meta = TextureMeta::default_for_name("assets/textures/terrain_albedo_array.png");
+        meta.array_layers = Some(4);
+        let cooked = cook_texture_2d(
+            "assets/textures/terrain_albedo_array.png",
+            &strip,
+            &meta,
+            CookPlatform::Web,
+        )
+        .expect("cook 4-layer vertical strip as D2Array");
+        assert_eq!(cooked.dimension, CookedTextureDimension::D2Array);
+        assert_eq!(cooked.layers, 4);
+        assert_eq!((cooked.width, cooked.height), (16, 16));
+        assert_eq!(cooked.mips.len(), 5);
+        cooked.validate().unwrap();
+
+        meta.array_layers = Some(3);
+        let err = cook_texture_2d(
+            "assets/textures/terrain_albedo_array.png",
+            &strip,
+            &meta,
+            CookPlatform::Web,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("evenly divisible"), "{err}");
     }
 }

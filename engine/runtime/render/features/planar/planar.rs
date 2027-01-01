@@ -698,8 +698,6 @@ impl RenderFeature for PlanarFeature {
                                     shadow_tok,
                                     None,
                                     None,
-                                    None,
-                                    None,
                                 )
                             },
                         )?;
@@ -715,6 +713,7 @@ impl RenderFeature for PlanarFeature {
                 capture.scene_color = color;
                 capture.size = pv.resolution;
                 capture.screen_ao = None;
+                capture.screen_ssr = None;
                 capture.ssr_history = None;
                 capture.velocity = None;
                 capture.planar_colors.clear();
@@ -830,8 +829,6 @@ impl RenderFeature for PlanarFeature {
                                     },
                                     &ibl_bg,
                                     shadow_tok,
-                                    None,
-                                    None,
                                     None,
                                     None,
                                 )

@@ -609,6 +609,72 @@ impl GpuResourceCache {
         }
         Ok(built)
     }
+
+    /// Reflection-driven `@group(1)` Material BindGroup builder & cache reusing an already-synced
+    /// `ResolvedMaterialV2` and once-flushed `MaterialHeap` buffer (zero redundant heap sync/flush).
+    #[allow(clippy::too_many_arguments)]
+    pub fn material_v2_group_presynced(
+        &mut self,
+        device: &dyn gpu::Device,
+        store: &AssetStore,
+        asset: &ResolvedMaterialV2,
+        qword_offset: u32,
+        heap_binding: Option<&(gfx::Buffer, u64)>,
+        material_layout: &MaterialLayout,
+        group1_layout: &gpu::BindGroupLayout,
+        group1_bindings: &[Binding],
+    ) -> Result<(gfx::Bindings, u32, u32)> {
+        let fb = self.fallbacks.as_ref().expect("ensure_device called");
+        let empty_bind_group = fb.empty_bind_group.clone();
+        let textures = &mut self.textures;
+        let active_vram_bytes = &mut self.active_vram_bytes;
+        let retired_vram_bytes = &mut self.retired_vram_bytes;
+        let retire_queue = &mut self.retire_queue;
+        let residency_events = &mut self.residency_events;
+        let current_frame = self.current_frame;
+        let release_cpu = self.release_cpu_textures_after_upload;
+        let mut replaced_textures: Vec<(AssetUid, u64)> = Vec::new();
+        let built = self.materials.build_group1_presynced(
+            device,
+            asset,
+            qword_offset,
+            heap_binding,
+            material_layout,
+            group1_layout,
+            group1_bindings,
+            &empty_bind_group,
+            |tex_uid| {
+                let mut replaced = None;
+                let tex = get_or_upload_texture(
+                    textures,
+                    active_vram_bytes,
+                    retired_vram_bytes,
+                    retire_queue,
+                    residency_events,
+                    current_frame,
+                    release_cpu,
+                    device,
+                    store,
+                    tex_uid,
+                    &mut replaced,
+                )?;
+                if let Some(pair) = replaced {
+                    replaced_textures.push(pair);
+                }
+                Ok(tex.map(|t| (t.view.clone(), t.dimension, t.version)))
+            },
+            |kind, fb_kind| fallback_view_from(fb, kind, fb_kind),
+        )?;
+        for (tex_uid, new_ver) in replaced_textures {
+            for bindings in self
+                .materials
+                .invalidate_stale_texture_groups(tex_uid, new_ver)
+            {
+                self.retire_object(0, RetiredGpuObject::BindGroup(bindings));
+            }
+        }
+        Ok(built)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

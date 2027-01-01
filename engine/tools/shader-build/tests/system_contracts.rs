@@ -161,6 +161,15 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
     );
 
     // Modular post-processing roles & specialization keywords
+    index
+        .fullscreen_key("post_ssr_trace", SCENE_COLOR, &[])
+        .expect("resolve post_ssr_trace");
+    index
+        .fullscreen_key("post_ssr_denoise", SCENE_COLOR, &[])
+        .expect("resolve post_ssr_denoise");
+    index
+        .fullscreen_key("post_debug_velocity", SCENE_COLOR, &[])
+        .expect("resolve post_debug_velocity");
     post::post_exterior_key(&index, SCENE_COLOR).expect("resolve post_exterior");
     post::post_dust_key(&index, SCENE_COLOR).expect("resolve post_dust");
     for role in ["post_local_scatter", "post_fog_local"] {

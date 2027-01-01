@@ -210,6 +210,8 @@ pub mod builtin_uids {
             skybox_shader => "/engine/shaders/skybox" : Skybox,
             post_snapshot_shader => "/engine/shaders/post-snapshot" : PostProcess,
             post_ao_shader => "/engine/shaders/post-ao" : PostProcess,
+            post_ssr_shader => "/engine/shaders/post-ssr" : PostProcess,
+            post_debug_velocity_shader => "/engine/shaders/post-debug-velocity" : System,
             post_atmosphere_shader => "/engine/shaders/post-atmosphere" : PostProcess,
             post_taa_shader => "/engine/shaders/post-taa" : PostProcess,
             post_exposure_shader => "/engine/shaders/post-exposure" : PostProcess,

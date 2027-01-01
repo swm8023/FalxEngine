@@ -277,7 +277,7 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
     assert!(samples(&steady, "Transparent", "ShadowAtlas"));
     assert!(samples(&steady, "FogScatter", "ShadowAtlas"));
     assert!(samples(&steady, "ForwardOpaque", "ScreenAO"));
-    assert!(samples(&steady, "ForwardOpaque", "OldTaaHistory"));
+    assert!(!samples(&steady, "ForwardOpaque", "OldTaaHistory"));
     assert!(samples(&steady, "Transparent", "OpaqueSnapshot"));
     assert!(samples(&steady, "TemporalAA", "OldTaaHistory"));
     assert!(samples(&steady, "ExposureAdapt", "OldAdaptHistory"));
@@ -491,7 +491,8 @@ fn pausing_a_feature_invalidates_only_its_own_history() {
     };
     draw(true, ExposureMode::Auto);
     let manual = draw(true, ExposureMode::Camera);
-    assert!(samples(&manual, "ForwardOpaque", "OldTaaHistory"));
+    assert!(samples(&manual, "TemporalAA", "OldTaaHistory"));
+    assert!(!samples(&manual, "ForwardOpaque", "OldTaaHistory"));
     let resumed = draw(true, ExposureMode::Auto);
     assert!(samples(&resumed, "TemporalAA", "OldTaaHistory"));
     assert!(!samples(&resumed, "ExposureAdapt", "OldAdaptHistory"));
@@ -580,8 +581,7 @@ pub(super) fn deferred_library() -> ShaderLibraryV2 {
                 mk_b(0, 6, "ibl_sampler", BindingKind::Sampler),
                 mk_b(0, 7, "screen_ao", BindingKind::Texture2D),
                 mk_b(0, 8, "reflection_depth", BindingKind::DepthTexture2D),
-                mk_b(0, 9, "reflection_velocity", BindingKind::Texture2D),
-                mk_b(0, 10, "reflection_history", BindingKind::Texture2D),
+                mk_b(0, 9, "screen_ssr", BindingKind::Texture2D),
                 mk_b(0, 11, "light_tiles", ro_storage),
                 mk_b(0, 12, "deferred_params", BindingKind::Uniform),
                 mk_b(0, 13, "gb_a", BindingKind::Texture2D),
@@ -595,6 +595,86 @@ pub(super) fn deferred_library() -> ShaderLibraryV2 {
                 mk_b(0, 21, "plane3", BindingKind::Texture2D),
                 mk_b(0, 22, "irradiance_volume", ro_storage),
             ],
+            stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+            capabilities: ShaderCapabilities::default(),
+            default_render_state: MaterialRenderState {
+                depth_write: false,
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    });
+    lib.shaders.push(ShaderEntry {
+        uid: builtin_uids::post_ssr_shader(),
+        path: "engine/system/post-ssr.shader.toml".into(),
+        name: "PostSsr".into(),
+        variants: vec![
+            CompiledVariant {
+                pass: "post_ssr_trace".into(),
+                role: "post_ssr_trace".into(),
+                variant_key_hash: compute_variant_key_hash(
+                    "post_ssr_trace",
+                    &BTreeMap::new(),
+                    None,
+                ),
+                values: BTreeMap::new(),
+                bindings: vec![
+                    mk_b(0, 0, "view", BindingKind::Uniform),
+                    mk_b(1, 0, "params", BindingKind::Uniform),
+                    mk_b(1, 1, "gb_a", BindingKind::Texture2D),
+                    mk_b(1, 2, "gb_c", BindingKind::Texture2D),
+                    mk_b(1, 3, "depth_tex", BindingKind::DepthTexture2D),
+                    mk_b(1, 4, "velocity", BindingKind::Texture2D),
+                    mk_b(1, 5, "history", BindingKind::Texture2D),
+                    mk_b(1, 6, "post_sampler", BindingKind::Sampler),
+                ],
+                stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+                capabilities: ShaderCapabilities::default(),
+                default_render_state: MaterialRenderState {
+                    depth_write: false,
+                    ..Default::default()
+                },
+            },
+            CompiledVariant {
+                pass: "post_ssr_denoise".into(),
+                role: "post_ssr_denoise".into(),
+                variant_key_hash: compute_variant_key_hash(
+                    "post_ssr_denoise",
+                    &BTreeMap::new(),
+                    None,
+                ),
+                values: BTreeMap::new(),
+                bindings: vec![
+                    mk_b(0, 0, "view", BindingKind::Uniform),
+                    mk_b(1, 0, "params", BindingKind::Uniform),
+                    mk_b(1, 1, "gb_a", BindingKind::Texture2D),
+                    mk_b(1, 3, "depth_tex", BindingKind::DepthTexture2D),
+                    mk_b(1, 7, "ssr_raw", BindingKind::Texture2D),
+                ],
+                stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+                capabilities: ShaderCapabilities::default(),
+                default_render_state: MaterialRenderState {
+                    depth_write: false,
+                    ..Default::default()
+                },
+            },
+        ],
+        ..Default::default()
+    });
+    lib.shaders.push(ShaderEntry {
+        uid: builtin_uids::post_debug_velocity_shader(),
+        path: "engine/system/post-debug-velocity.shader.toml".into(),
+        name: "PostDebugVelocity".into(),
+        variants: vec![CompiledVariant {
+            pass: "post_debug_velocity".into(),
+            role: "post_debug_velocity".into(),
+            variant_key_hash: compute_variant_key_hash(
+                "post_debug_velocity",
+                &BTreeMap::new(),
+                None,
+            ),
+            values: BTreeMap::new(),
+            bindings: vec![mk_b(0, 0, "velocity", BindingKind::Texture2D)],
             stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
             capabilities: ShaderCapabilities::default(),
             default_render_state: MaterialRenderState {
@@ -1390,4 +1470,373 @@ fn check_stencil_deferred_dispatch(legacy_default_lit: bool) {
         vec![1, 7],
         "must emit exactly 2 specialized fullscreen lighting draws paired with active models [1, 7]"
     );
+}
+
+#[test]
+fn ssr_feature_schedules_only_when_enabled_with_valid_history_and_honors_full_res() {
+    let mut lib = deferred_library();
+    // Append post_taa / post_color / post_final variants so SSR writes temporal history on frame 2.
+    let stack = stack_library();
+    let existing_uids: std::collections::HashSet<_> = lib.shaders.iter().map(|s| s.uid).collect();
+    for s in stack.shaders {
+        if !existing_uids.contains(&s.uid) {
+            lib.shaders.push(s);
+        }
+    }
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+
+    // Frame 1: SSR off -> zero PostSsrTrace / PostSsrDenoise passes and zero ScreenSsr texture.
+    let mut pass = make_test_pass(1, 2, false, false);
+    pass.target.width = 128;
+    pass.target.height = 64;
+    pass.post_process.ssr = false;
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass.clone()],
+                    ui_passes: Vec::new(),
+                },
+            )
+            .unwrap()
+    );
+    device.validate_last_submission_bind_groups().unwrap();
+    let snap1 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    assert!(!snap1.passes.iter().any(|p| p.name == "PostSsrTrace"));
+    assert!(!snap1.passes.iter().any(|p| p.name == "PostSsrDenoise"));
+    assert!(!snap1.resources.iter().any(|r| r.name == "ScreenSsr"));
+
+    // Frame 2: SSR on, first frame (no valid temporal history yet) -> still zero SSR passes.
+    pass.post_process.ssr = true;
+    pass.post_process.ssr_full_res = false;
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 2,
+                    pbr_passes: vec![pass.clone()],
+                    ui_passes: Vec::new(),
+                },
+            )
+            .unwrap()
+    );
+    device.validate_last_submission_bind_groups().unwrap();
+    let snap2 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    assert!(!snap2.passes.iter().any(|p| p.name == "PostSsrTrace"));
+    assert!(!snap2.resources.iter().any(|r| r.name == "ScreenSsr"));
+
+    // Frame 3: SSR on, valid history, half-res default -> PostSsrTrace (64x32) + PostSsrDenoise (128x64)
+    // run between GBuffer and TiledLighting.
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 3,
+                    pbr_passes: vec![pass.clone()],
+                    ui_passes: Vec::new(),
+                },
+            )
+            .unwrap()
+    );
+    device.validate_last_submission_bind_groups().unwrap();
+    let snap3 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    let gb_idx = snap3.passes.iter().position(|p| p.name == "GBuffer").unwrap();
+    let trace_idx = snap3
+        .passes
+        .iter()
+        .position(|p| p.name == "PostSsrTrace" && !p.is_culled)
+        .expect("PostSsrTrace must execute on frame 3");
+    let denoise_idx = snap3
+        .passes
+        .iter()
+        .position(|p| p.name == "PostSsrDenoise" && !p.is_culled)
+        .expect("PostSsrDenoise must execute on frame 3");
+    let light_idx = snap3
+        .passes
+        .iter()
+        .position(|p| p.name == "TiledLighting" && !p.is_culled)
+        .unwrap();
+    assert!(gb_idx < trace_idx && trace_idx < denoise_idx && denoise_idx < light_idx);
+    assert!(samples(&snap3, "PostSsrTrace", "OldTaaHistory"));
+    assert!(samples(&snap3, "TiledLighting", "ScreenSsr"));
+    let raw_half = snap3
+        .resources
+        .iter()
+        .find(|r| r.name == "SsrRaw")
+        .expect("SsrRaw allocated");
+    assert_eq!(raw_half.width, 64);
+    assert_eq!(raw_half.height, 32);
+
+    // Frame 4: ssr_full_res = true -> SsrRaw allocated at full 128x64 resolution.
+    pass.post_process.ssr_full_res = true;
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 4,
+                    pbr_passes: vec![pass],
+                    ui_passes: Vec::new(),
+                },
+            )
+            .unwrap()
+    );
+    device.validate_last_submission_bind_groups().unwrap();
+    let snap4 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    let raw_full = snap4
+        .resources
+        .iter()
+        .find(|r| r.name == "SsrRaw")
+        .expect("SsrRaw allocated at full res");
+    assert_eq!(raw_full.width, 128);
+    assert_eq!(raw_full.height, 64);
+}
+
+#[test]
+fn debug_view_velocity_uses_standalone_post_debug_velocity_pass() {
+    let lib = deferred_library();
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    renderer.set_debug_view_mode(crate::render::DebugViewMode::Velocity);
+
+    let pass = make_test_pass(1, 2, false, false);
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass],
+                    ui_passes: Vec::new(),
+                },
+            )
+            .unwrap()
+    );
+    device.validate_last_submission_bind_groups().unwrap();
+    let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    assert!(
+        snap.passes
+            .iter()
+            .any(|p| p.name == "PostDebugVelocity" && !p.is_culled),
+        "DebugViewMode::Velocity must run standalone PostDebugVelocity"
+    );
+    assert!(
+        !snap.passes.iter().any(|p| p.name == "TiledLighting"),
+        "DebugViewMode::Velocity must bypass TiledLighting"
+    );
+}
+
+#[test]
+fn consecutive_draws_with_shared_textures_and_distinct_material_heap_offsets_batch_into_single_draw_indexed() {
+    use crate::fileloader::material_v2::{ParamValue, ResolvedMaterialV2};
+    use crate::fileloader::shader::{Binding, BindingKind, Stage};
+    use crate::fileloader::shader_v2::{
+        MaterialLayout, ParamDeclInput, ParamType,
+    };
+
+    let mut lib = deferred_library();
+    let lit = lib
+        .shaders
+        .iter_mut()
+        .find(|s| s.uid == builtin_uids::lit_shader())
+        .unwrap();
+    lit.layout = MaterialLayout::build(
+        &[ParamDeclInput {
+            name: "base_color".into(),
+            ty: ParamType::Vec4,
+            default_value: ParamValue::Vec4([1.0, 1.0, 1.0, 1.0]),
+        }],
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    for v in &mut lit.variants {
+        if matches!(v.role.as_str(), "forward_opaque" | "deferred")
+            && !v.bindings.iter().any(|b| b.group == 1 && b.binding == 0)
+        {
+            v.bindings.push(Binding {
+                group: 1,
+                binding: 0,
+                name: "material_heap".into(),
+                kind: BindingKind::Storage { read_only: true },
+                stages: vec![Stage::Fragment],
+                minimum_size: Some(16),
+                fields: Vec::new(),
+            });
+        }
+    }
+
+    let mut pass = make_test_pass(1, 1, false, false);
+    let mut mat_handles = Vec::new();
+    for i in 0..4u32 {
+        let mut mat = ResolvedMaterialV2::default_standard_lit();
+        mat.shader_uid = builtin_uids::lit_shader();
+        mat.params.insert(
+            "base_color".into(),
+            ParamValue::Vec4([0.2 * (i as f32 + 1.0), 0.5, 0.8, 1.0]),
+        );
+        let h = pass.assets.upsert_material(
+            AssetUid::deterministic("falx.test", &format!("/mat/batch_scalar_{i}")),
+            Arc::new(mat),
+        );
+        mat_handles.push(h);
+    }
+    mutate_objects(&mut pass, |objs| {
+        let template = objs[0].clone();
+        objs.clear();
+        for (i, &h) in mat_handles.iter().enumerate() {
+            let mut o = template.clone();
+            o.object_key = 100 + i as u64;
+            // Same depth so FrontToBack/ByState places all 4 identically adjacent.
+            o.model = Mat4::from_translation(glam::Vec3::new((i as f32 - 1.5) * 0.1, 0.0, 0.0));
+            o.materials = vec![Some(h)];
+            objs.push(o);
+        }
+    });
+
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass],
+                    ui_passes: Vec::new(),
+                },
+            )
+            .unwrap()
+    );
+    device.validate_last_submission_bind_groups().unwrap();
+
+    let cmds = device.last_submission_commands();
+    let gb_draws: Vec<std::ops::Range<u32>> = cmds
+        .iter()
+        .find_map(|c| match c {
+            gpu::Command::Render {
+                label, commands, ..
+            } if label == "GBuffer" => Some(
+                commands
+                    .iter()
+                    .filter_map(|rc| match rc {
+                        gpu::RenderCommand::DrawIndexed(_, _, instances) => Some(instances.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("missing GBuffer RenderPass");
+    assert_eq!(
+        gb_draws.len(),
+        1,
+        "4 identical meshes with shared Group 1 BindGroup and distinct MaterialHeap scalar offsets must merge into 1 DrawIndexed call, got {gb_draws:?}"
+    );
+    assert_eq!(gb_draws[0].len(), 4, "merged DrawIndexed must draw all 4 instances");
+}
+
+#[test]
+fn mixed_full_and_forward_lite_draws_in_same_forward_list_validate_bind_groups() {
+    use crate::fileloader::material_v2::ResolvedMaterialV2;
+    use crate::fileloader::shader::{Binding, BindingKind, Stage};
+    use crate::fileloader::shader_v2::{CompiledVariant, ShaderCapabilities, ShaderEntry, ShadingModelId};
+
+    let mut lib = storage_shader_library();
+    let ro_storage = BindingKind::Storage { read_only: true };
+    let mk_b = |group, binding, name: &str, kind| Binding {
+        group,
+        binding,
+        name: name.into(),
+        kind,
+        stages: vec![Stage::Vertex, Stage::Fragment],
+        fields: Vec::new(),
+        minimum_size: None,
+    };
+    let unlit_uid = builtin_uids::unlit_shader();
+    // Forward-Lite Unlit shader: uses ONLY view + user_globals in G0 and objects in G2 (0 engine textures).
+    lib.shaders.push(ShaderEntry {
+        uid: unlit_uid,
+        path: "engine/surface/unlit.shader.toml".into(),
+        name: "UnlitLite".into(),
+        variants: vec![CompiledVariant {
+            pass: "forward".into(),
+            role: "forward_opaque".into(),
+            variant_key_hash: compute_variant_key_hash("forward", &BTreeMap::new(), None),
+            values: BTreeMap::new(),
+            bindings: vec![
+                mk_b(0, 0, "view", BindingKind::Uniform),
+                mk_b(0, 12, "user_globals", BindingKind::Uniform),
+                mk_b(2, 0, "objects", ro_storage),
+            ],
+            stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+            capabilities: ShaderCapabilities {
+                shading_model: ShadingModelId::Unlit,
+                supports_deferred: false,
+                ..Default::default()
+            },
+            default_render_state: MaterialRenderState::default(),
+        }],
+        ..Default::default()
+    });
+    // Ensure Lit forward_opaque uses full CANONICAL_V2_FORWARD_GROUP0 by referencing shadow_map.
+    let lit = lib
+        .shaders
+        .iter_mut()
+        .find(|s| s.uid == builtin_uids::lit_shader())
+        .unwrap();
+    for v in &mut lit.variants {
+        if v.role == "forward_opaque" {
+            v.bindings.push(mk_b(0, 1, "shadow_map", BindingKind::DepthTexture2D));
+            v.bindings.push(mk_b(2, 2, "planar_color", BindingKind::Texture2D));
+        }
+    }
+
+    let mut pass = make_test_pass(1, 1, false, false);
+    let mut unlit_mat = ResolvedMaterialV2::default_unlit();
+    unlit_mat.shader_uid = unlit_uid;
+    let unlit_h = pass.assets.upsert_material(
+        AssetUid::deterministic("falx.test", "/mat/unlit_lite"),
+        Arc::new(unlit_mat),
+    );
+    mutate_objects(&mut pass, |objs| {
+        let mut o2 = objs[0].clone();
+        o2.object_key = 777;
+        o2.model = Mat4::from_translation(glam::Vec3::new(0.5, 0.0, 0.0));
+        o2.materials = vec![Some(unlit_h)];
+        objs.push(o2);
+    });
+
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_lighting_path(crate::render::features::tiles::LightingPath::Forward);
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass],
+                    ui_passes: Vec::new(),
+                },
+            )
+            .unwrap()
+    );
+    device
+        .validate_last_submission_bind_groups()
+        .expect("mixed Full Forward + Forward-Lite list must bind matching @group(0) layouts per draw");
 }

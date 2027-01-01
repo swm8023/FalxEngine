@@ -149,10 +149,15 @@ fn camera_cut_and_subpixel_sampling() {
 
 #[test]
 fn post_contracts_cover_all_modular_roles_uniquely() {
-    assert_eq!(POST_CONTRACTS.len(), 22);
+    assert_eq!(POST_CONTRACTS.len(), 25);
     let unique: HashSet<&str> = POST_CONTRACTS.iter().map(|c| c.role).collect();
     assert_eq!(unique.len(), POST_CONTRACTS.len());
     assert!(unique.contains("post_local_scatter") && unique.contains("post_fog_local"));
+    assert!(
+        unique.contains("post_ssr_trace")
+            && unique.contains("post_ssr_denoise")
+            && unique.contains("post_debug_velocity")
+    );
 }
 
 #[test]

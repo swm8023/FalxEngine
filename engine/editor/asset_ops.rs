@@ -16,7 +16,7 @@ use falx_build::{
 };
 use falx_runtime::{
     fileloader::{
-        cooked::{CookedAsset, CookedPixelFormat, TextureAsset},
+        cooked::{CookedAsset, CookedPixelFormat, CookedTextureDimension, TextureAsset},
         material_v2::{MaterialRenderStateOverrides, ParamValue, ResolvedMaterialV2},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
@@ -37,6 +37,8 @@ pub struct TextureInspection {
     pub source_file: String,
     pub width: u32,
     pub height: u32,
+    pub layers: u32,
+    pub dimension: CookedTextureDimension,
     pub mip_count: usize,
     pub cooked_format: CookedPixelFormat,
     pub effective_format: CookedPixelFormat,
@@ -367,6 +369,8 @@ pub struct TextureSlotDiagnostic {
     pub texture_type: TextureType,
     pub is_srgb_meta: bool,
     pub effective_format: CookedPixelFormat,
+    pub dimension: CookedTextureDimension,
+    pub layers: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -524,6 +528,8 @@ pub fn inspect_material_v2(
                     texture_type: tex_meta.texture_type,
                     is_srgb_meta,
                     effective_format,
+                    dimension: tex_meta.effective_dimension(),
+                    layers: tex_meta.array_layers.unwrap_or(1),
                 },
             );
         }
@@ -847,7 +853,9 @@ pub fn inspect_cooked_texture(
     ensure(!tex.mips.is_empty(), "texture has no mips")?;
     let mip_idx = mip_level.min(tex.mips.len() - 1);
     let mip = &tex.mips[mip_idx];
-    let preview_rgba = decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format)?;
+    let layer_bytes = tex.format.layer_byte_len(mip.width, mip.height)?;
+    let layer0 = mip.data.get(..layer_bytes).unwrap_or(&mip.data);
+    let preview_rgba = decompress_to_rgba8(layer0, mip.width, mip.height, tex.format)?;
     let compressed_bytes = tex.mips.iter().map(|m| m.data.len()).sum();
     Ok(TextureInspection {
         uid: rec.uid,
@@ -855,6 +863,8 @@ pub fn inspect_cooked_texture(
         source_file: rec.source_file.clone(),
         width: tex.width,
         height: tex.height,
+        layers: tex.layers,
+        dimension: tex.dimension,
         mip_count: tex.mips.len(),
         cooked_format: tex.format,
         effective_format: tex.format,

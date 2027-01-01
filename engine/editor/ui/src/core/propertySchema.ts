@@ -7,6 +7,7 @@ import {
   buildInspectorGroups,
   buildSurfaceOptionKeywords,
   detectSrgbMismatches,
+  detectTextureDimMismatches,
   effectiveParamValue,
   isFieldOverridden,
 } from "./materialSchema.ts";
@@ -459,6 +460,8 @@ export function materialSchemaToPropertyFields(
   );
   const srgbMismatches = detectSrgbMismatches(shader, inspection.texture_diagnostics);
   const srgbBySlot = new Map(srgbMismatches.map((m) => [m.slot, m]));
+  const dimMismatches = detectTextureDimMismatches(shader, inspection.texture_diagnostics);
+  const dimBySlot = new Map(dimMismatches.map((m) => [m.slot, m]));
   const fields: PropertyFieldSpec[] = [];
 
   for (const grp of groups) {
@@ -542,11 +545,18 @@ export function materialSchemaToPropertyFields(
         const currentUid = resolved.textures[layout.name] ?? null;
         const diag = inspection.texture_diagnostics[layout.name];
         const mismatch = srgbBySlot.get(layout.name);
+        const dimMismatch = dimBySlot.get(layout.name);
         const overridden = isChild && isFieldOverridden(inspection, "texture", layout.name);
         const badges: string[] = [
           `${(layout.expected_srgb ?? layout.srgb) ? "sRGB" : "Linear"} · ${layout.dim.toUpperCase()}`,
         ];
-        if (diag) badges.push(`实际: ${diag.effective_format}`);
+        if (diag) {
+          badges.push(
+            diag.dimension === "d2_array"
+              ? `实际: ${diag.effective_format} (${diag.layers ?? 1}层)`
+              : `实际: ${diag.effective_format}`
+          );
+        }
         if (!currentUid) badges.push(`Fallback: ${layout.default_fallback ?? layout.fallback ?? "white"}`);
         if (schema.bind_keyword) badges.push(`BIND: ${schema.bind_keyword}`);
         const hints = schema.channel_hints.filter(Boolean).join(" · ");
@@ -575,7 +585,12 @@ export function materialSchemaToPropertyFields(
           overrideState: isChild
             ? { overridden, canToggle: true, resetLabel: "重置为父材质贴图" }
             : undefined,
-          diagnostic: mismatch
+          diagnostic: dimMismatch
+            ? {
+                level: "error",
+                message: `贴图维度不匹配：Shader 槽位需要 ${dimMismatch.expectedDim.toUpperCase()}，当前贴图为 ${dimMismatch.actualDim.toUpperCase()}${dimMismatch.expectedDim === "d2_array" ? "（请在贴图导入设置中配置 array_layers ≥ 2）" : ""}`,
+              }
+            : mismatch
             ? {
                 level: "warn",
                 message: `色彩空间不匹配：Shader 期望 ${mismatch.expectedSrgb ? "sRGB" : "Linear"}，贴图实际为 ${mismatch.actualSrgb ? "sRGB" : "Linear"} (${mismatch.effectiveFormat})`,
@@ -586,9 +601,11 @@ export function materialSchemaToPropertyFields(
           metaBadges: badges,
           sourceMeta: {
             materialKind: "texture",
+            textureDim: layout.dim,
             bindKeyword: schema.bind_keyword ?? null,
             fallbackLabel: layout.default_fallback ?? layout.fallback ?? "white",
             mismatch,
+            dimMismatch,
           },
         });
       } else {

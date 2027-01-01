@@ -88,6 +88,7 @@ impl StorageInstance {
 
 struct ResolvedDraw {
     pkey: PipelineKey,
+    group0_idx: u8,
     mat_group: Option<(gfx::Bindings, u32)>,
     obj_group: (gfx::Bindings, u32),
     storage_instance: Option<StorageInstance>,
@@ -100,7 +101,7 @@ pub struct FrameRendererLists {
     pub system: RendererListSystem,
     views: Vec<Option<ViewSceneContext>>,
     list_owners: Vec<Option<usize>>,
-    list_group0_pipe: Vec<Option<PipelineKey>>,
+    list_group0_pipes: Vec<Vec<PipelineKey>>,
     pub(crate) incomplete_shadows: HashSet<u64>,
 }
 
@@ -110,10 +111,17 @@ impl FrameRendererLists {
     }
 
     pub fn group0_pipe(&self, list_id: u16) -> Option<PipelineKey> {
-        self.list_group0_pipe
+        self.list_group0_pipes
             .get(list_id as usize)
+            .and_then(|v| v.first())
             .copied()
-            .flatten()
+    }
+
+    pub fn group0_pipes(&self, list_id: u16) -> &[PipelineKey] {
+        self.list_group0_pipes
+            .get(list_id as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub(crate) fn planar_receivers(&self, view_idx: usize) -> &[([f32; 4], [f32; 4])] {
@@ -640,16 +648,21 @@ impl FrameRendererLists {
             custom_data: rec.custom_data,
         };
 
-        // Pass 1: On-demand PSO resolution + persistent ObjectStorage upsert.
+        // Pass 1: On-demand PSO resolution + deduplicated MaterialHeap sync + persistent ObjectStorage upsert.
         #[derive(Clone, Copy)]
         struct PreparedDraw<'a> {
             pkey: PipelineKey,
+            group0_idx: u8,
             object_slot: u32,
             planar_view: Option<&'a gfx::TextureView>,
         }
-        self.list_group0_pipe.clear();
+        self.list_group0_pipes.clear();
         let mut prepared_draws: HashMap<u16, Vec<Option<PreparedDraw<'_>>>> =
             HashMap::with_capacity(alive_list_ids.len());
+        let mut synced_materials: HashMap<
+            (usize, AssetUid, u16),
+            (Arc<crate::fileloader::material_v2::ResolvedMaterialV2>, u32),
+        > = HashMap::new();
         let mut touched_storage_views: HashSet<u64> = HashSet::new();
         let mut storage_object_slots: HashMap<(u64, u64, Option<u16>), u32> = HashMap::new();
         // A depth prepass must not occlude a surface whose color PSO is still pending.
@@ -671,7 +684,7 @@ impl FrameRendererLists {
             let planar_clip = is_planar_capture_forward(view, filter) && !filter.reuse_depth;
 
             let mut draws = vec![None; matched.refs.len()];
-            let mut first_g0_pipe: Option<PipelineKey> = None;
+            let mut list_g0_layouts: Vec<(usize, PipelineKey)> = Vec::new();
 
             for (ref_idx, r) in matched.refs.iter().enumerate() {
                 let Some(rec) = view
@@ -747,18 +760,43 @@ impl FrameRendererLists {
                 if pipe.has_material_group
                     && let Some(shader_entry) =
                         shaders.library.shaders.get(pipe.shader_idx as usize)
-                    && !shader_entry.layout.params.is_empty()
                 {
-                    let _ = cache.sync_material_v2(
-                        &view.assets,
-                        r.material_uid,
-                        &shader_entry.layout,
-                    )?;
+                    let sync_key = (view_idx, r.material_uid, pipe.shader_idx);
+                    if let std::collections::hash_map::Entry::Vacant(slot_entry) =
+                        synced_materials.entry(sync_key)
+                    {
+                        let synced = if !shader_entry.layout.params.is_empty() {
+                            let (_resolved_uid, _ver, asset, qword_offset) = cache
+                                .sync_material_v2(
+                                    &view.assets,
+                                    r.material_uid,
+                                    &shader_entry.layout,
+                                )?;
+                            (asset, qword_offset)
+                        } else {
+                            let (_resolved_uid, _ver, asset) =
+                                GpuResourceCache::resolve_material_asset(
+                                    &view.assets,
+                                    r.material_uid,
+                                )?;
+                            (asset, 0u32)
+                        };
+                        slot_entry.insert(synced);
+                    }
                 }
 
-                if first_g0_pipe.is_none() {
-                    first_g0_pipe = Some(pkey);
-                }
+                let g0_layout_key = pipe.layout(0).map_or(0usize, |l| l.resource_key());
+                let group0_idx = match list_g0_layouts
+                    .iter()
+                    .position(|(k, _)| *k == g0_layout_key)
+                {
+                    Some(idx) => idx as u8,
+                    None => {
+                        let idx = list_g0_layouts.len().min(u8::MAX as usize) as u8;
+                        list_g0_layouts.push((g0_layout_key, pkey));
+                        idx
+                    }
+                };
                 if touched_storage_views.insert(view.view_key) {
                     object_storages
                         .entry(view.view_key)
@@ -782,24 +820,27 @@ impl FrameRendererLists {
                 });
                 draws[ref_idx] = Some(PreparedDraw {
                     pkey,
+                    group0_idx,
                     object_slot,
                     planar_view,
                 });
             }
 
-            if let Some(g0) = first_g0_pipe {
+            if !list_g0_layouts.is_empty() {
                 let slot = list_id as usize;
-                if self.list_group0_pipe.len() <= slot {
-                    self.list_group0_pipe.resize(slot + 1, None);
+                if self.list_group0_pipes.len() <= slot {
+                    self.list_group0_pipes.resize_with(slot + 1, Vec::new);
                 }
-                self.list_group0_pipe[slot] = Some(g0);
+                self.list_group0_pipes[slot] =
+                    list_g0_layouts.into_iter().map(|(_, pkey)| pkey).collect();
             }
             prepared_draws.insert(list_id, draws);
         }
 
         // Pass 2: Flush dirty ObjectStorage buffers and the single global MaterialHeap once per
-        // frame, then resolve reflection-driven @group(1) Material & @group(2) Object BindGroups.
-        let _ = cache.flush_material_heap(device)?;
+        // frame, then resolve reflection-driven @group(1) Material & @group(2) Object BindGroups
+        // reusing Pass 1's synced materials and flushed heap buffer (zero redundant sync/flush).
+        let heap_binding = cache.flush_material_heap(device)?;
         let mut view_storage_bufs: HashMap<u64, gfx::Buffer> =
             HashMap::with_capacity(touched_storage_views.len());
         for &view_key in &touched_storage_views {
@@ -845,6 +886,7 @@ impl FrameRendererLists {
                 }
                 let Some(PreparedDraw {
                     pkey,
+                    group0_idx,
                     object_slot,
                     planar_view,
                 }) = draws[ref_idx]
@@ -876,14 +918,29 @@ impl FrameRendererLists {
                     else {
                         continue;
                     };
-                    let (bg, slot, sort_id) = cache.material_v2_group(
-                        device,
-                        &view.assets,
-                        r.material_uid,
-                        &shader_entry.layout,
-                        g1_layout,
-                        pipe.bindings(1),
-                    )?;
+                    let (bg, slot, sort_id) = if let Some((asset, qword_offset)) =
+                        synced_materials.get(&(view_idx, r.material_uid, pipe.shader_idx))
+                    {
+                        cache.material_v2_group_presynced(
+                            device,
+                            &view.assets,
+                            asset,
+                            *qword_offset,
+                            heap_binding.as_ref(),
+                            &shader_entry.layout,
+                            g1_layout,
+                            pipe.bindings(1),
+                        )?
+                    } else {
+                        cache.material_v2_group(
+                            device,
+                            &view.assets,
+                            r.material_uid,
+                            &shader_entry.layout,
+                            g1_layout,
+                            pipe.bindings(1),
+                        )?
+                    };
                     (Some((bg, sort_id)), slot)
                 };
 
@@ -930,6 +987,7 @@ impl FrameRendererLists {
 
                 out_draws[ref_idx] = Some(ResolvedDraw {
                     pkey,
+                    group0_idx,
                     mat_group,
                     obj_group,
                     storage_instance,
@@ -1076,7 +1134,8 @@ impl FrameRendererLists {
                     );
 
                     let binding_mode = DrawBindingMode::Storage {
-                        instance_slot: ref_idx as u32,
+                        first_instance: ref_idx as u32,
+                        instance_count: 1,
                     };
 
                     if let Some(sm_id) = rd.stencil_ref
@@ -1089,6 +1148,7 @@ impl FrameRendererLists {
                     {
                         items.push(DrawItem {
                             sort_key: sort_key.0,
+                            group0_idx: rd.group0_idx,
                             pipeline_idx,
                             material_group_idx,
                             object_group_idx,
@@ -1126,7 +1186,9 @@ impl FrameRendererLists {
             },
         )?;
 
-        // Pass 4: Pack Vertex Slot 1 `DrawInstanceBuffer` sequentially in sorted draw order.
+        // Pass 4: Pack Vertex Slot 1 `DrawInstanceBuffer` sequentially in sorted draw order,
+        // then coalesce consecutive compatible DrawItems with contiguous instance slots into a
+        // single instanced `draw_indexed(..., first..(first + count))` submission.
         let mut storage_lists = Vec::new();
         for &list_id in alive_list_ids {
             let Some(resolved_draws) = resolved_lists.get_mut(&list_id) else {
@@ -1138,18 +1200,23 @@ impl FrameRendererLists {
             let DrawPayload::Indexed(items) = &mut compiled.payload;
             let mut list_has_storage = false;
             for item in items.iter_mut() {
-                let DrawBindingMode::Storage { instance_slot } = &mut item.binding_mode;
-                let ref_idx = *instance_slot as usize;
+                let DrawBindingMode::Storage {
+                    first_instance,
+                    instance_count,
+                } = &mut item.binding_mode;
+                let ref_idx = *first_instance as usize;
                 if let Some(inst) = resolved_draws
                     .get_mut(ref_idx)
                     .and_then(Option::as_mut)
                     .and_then(|rd| rd.storage_instance.as_mut())
                 {
-                    *instance_slot = inst.slot(&mut resources.draw_instances)?;
+                    *first_instance = inst.slot(&mut resources.draw_instances)?;
+                    *instance_count = 1;
                     list_has_storage = true;
                 }
             }
             if list_has_storage {
+                coalesce_consecutive_draws(items);
                 storage_lists.push(list_id);
             }
         }
@@ -1163,6 +1230,90 @@ impl FrameRendererLists {
 
         Ok(())
     }
+}
+
+fn can_coalesce_draws(a: &DrawItem, b: &DrawItem) -> bool {
+    if a.group0_idx != b.group0_idx
+        || a.pipeline_idx != b.pipeline_idx
+        || a.stencil_ref != b.stencil_ref
+        || a.material_group_idx != b.material_group_idx
+        || a.object_group_idx != b.object_group_idx
+    {
+        return false;
+    }
+    let (
+        DrawBindingMode::Storage {
+            first_instance: a_first,
+            instance_count: a_count,
+        },
+        DrawBindingMode::Storage {
+            first_instance: b_first,
+            instance_count: b_count,
+        },
+    ) = (a.binding_mode, b.binding_mode);
+    if b_first != a_first.saturating_add(a_count) || a_count.checked_add(b_count).is_none() {
+        return false;
+    }
+    match (&a.geometry, &b.geometry) {
+        (
+            DrawGeometry::IndexedMesh {
+                vertex_buffer: avb,
+                vertex_bytes: avlen,
+                prev_vertex_buffer: apvb,
+                index_buffer: aib,
+                index_bytes: ailen,
+                first_index: afi,
+                index_count: aic,
+                base_vertex: abv,
+            },
+            DrawGeometry::IndexedMesh {
+                vertex_buffer: bvb,
+                vertex_bytes: bvlen,
+                prev_vertex_buffer: bpvb,
+                index_buffer: bib,
+                index_bytes: bilen,
+                first_index: bfi,
+                index_count: bic,
+                base_vertex: bbv,
+            },
+        ) => {
+            avb.same_resource(bvb)
+                && avlen == bvlen
+                && match (apvb, bpvb) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => x.same_resource(y),
+                    _ => false,
+                }
+                && aib.same_resource(bib)
+                && ailen == bilen
+                && afi == bfi
+                && aic == bic
+                && abv == bbv
+        }
+    }
+}
+
+fn coalesce_consecutive_draws(items: &mut Vec<DrawItem>) {
+    if items.len() <= 1 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 1..items.len() {
+        if can_coalesce_draws(&items[write], &items[read]) {
+            let DrawBindingMode::Storage {
+                instance_count: add_count,
+                ..
+            } = items[read].binding_mode;
+            let DrawBindingMode::Storage { instance_count, .. } = &mut items[write].binding_mode;
+            *instance_count += add_count;
+        } else {
+            write += 1;
+            if write != read {
+                items.swap(write, read);
+            }
+        }
+    }
+    items.truncate(write + 1);
 }
 
 #[cfg(test)]

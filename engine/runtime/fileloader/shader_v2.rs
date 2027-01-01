@@ -1111,7 +1111,10 @@ impl ShaderLibraryV2 {
 }
 
 /// Shader 2.0 Canonical Forward `@group(0)` bindings:
-/// extends 1.0 bindings (0..11, 22) with `user_globals` (12) and 4 engine static samplers (13..16).
+/// 6 sampled textures (`shadow_map`, `irradiance_map`, `prefilter_map`, `brdf_lut`, `screen_ao`,
+/// `screen_ssr`) + `view`, `light_tiles`, `user_globals`, `irradiance_volume`, and 6 samplers.
+/// Paired with `CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2` (2 textures), leaving **8 material
+/// texture slots** within the WebGPU 16-texture baseline.
 pub const CANONICAL_V2_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
     CanonicalBindingSpec { binding: 0, name: "view", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 1, name: "shadow_map", kind: BindingKind::DepthTexture2D, vertex: false, fragment: true, has_dynamic_offset: false },
@@ -1121,9 +1124,7 @@ pub const CANONICAL_V2_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
     CanonicalBindingSpec { binding: 5, name: "brdf_lut", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 6, name: "ibl_sampler", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 7, name: "screen_ao", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 8, name: "reflection_depth", kind: BindingKind::DepthTexture2D, vertex: false, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 9, name: "reflection_velocity", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 10, name: "reflection_history", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 8, name: "screen_ssr", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 11, name: "light_tiles", kind: BindingKind::Storage { read_only: true }, vertex: false, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 12, name: "user_globals", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
@@ -1131,6 +1132,18 @@ pub const CANONICAL_V2_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
     CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 22, name: "irradiance_volume", kind: BindingKind::Storage { read_only: true }, vertex: false, fragment: true, has_dynamic_offset: false },
+];
+
+/// Shader 2.0 Canonical Forward-Lite `@group(0)` bindings for `Unlit` and `CustomForward` shaders
+/// that do not consume engine lighting/shadow/IBL textures (0 engine textures; paired with
+/// `CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2` to leave all **16 texture slots** for `@group(1)`).
+pub const CANONICAL_V2_FORWARD_LITE_GROUP0: &[CanonicalBindingSpec] = &[
+    CanonicalBindingSpec { binding: 0, name: "view", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 12, name: "user_globals", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
 ];
 
 /// Shader 2.0 Canonical Deferred BasePass `@group(0)` bindings (sparse indices match Forward).
@@ -1192,15 +1205,33 @@ pub fn effective_layout_groups_v2(role: &str, bindings: &[Binding]) -> Vec<Vec<E
         entries
     };
 
+    let select_forward_groups = || -> (&[CanonicalBindingSpec], &[CanonicalBindingSpec]) {
+        if bindings.is_empty() {
+            return (
+                CANONICAL_V2_FORWARD_GROUP0,
+                CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2,
+            );
+        }
+        let uses_lighting = bindings
+            .iter()
+            .any(|b| b.group == 0 && !matches!(b.binding, 0 | 12 | 13 | 14 | 15 | 16));
+        let uses_g2_textures = bindings.iter().any(|b| b.group == 2 && b.binding != 0);
+        let g0 = if uses_lighting {
+            CANONICAL_V2_FORWARD_GROUP0
+        } else {
+            CANONICAL_V2_FORWARD_LITE_GROUP0
+        };
+        let g2 = if uses_g2_textures {
+            CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2
+        } else {
+            CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2
+        };
+        (g0, g2)
+    };
+
     let (g0_spec, g2_spec): (&[CanonicalBindingSpec], &[CanonicalBindingSpec]) = match role {
-        "forward_opaque" | "forward_transparent" => (
-            CANONICAL_V2_FORWARD_GROUP0,
-            CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2,
-        ),
-        r if r.starts_with("extra_") => (
-            CANONICAL_V2_FORWARD_GROUP0,
-            CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2,
-        ),
+        "forward_opaque" | "forward_transparent" => select_forward_groups(),
+        r if r.starts_with("extra_") => select_forward_groups(),
         "deferred" => (
             CANONICAL_V2_DEFERRED_GROUP0,
             CANONICAL_DEFERRED_OBJECT_STORAGE_GROUP2,
@@ -1225,10 +1256,7 @@ pub fn effective_layout_groups_v2(role: &str, bindings: &[Binding]) -> Vec<Vec<E
             .any(|b| b.group == 0 && b.binding == 0 && b.name == "view")
             && bindings.iter().any(|b| b.group == 2 && b.binding == 0) =>
         {
-            (
-                CANONICAL_V2_FORWARD_GROUP0,
-                CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2,
-            )
+            select_forward_groups()
         }
         _ => {
             let Some(max_group) = bindings.iter().map(|b| b.group).max() else {

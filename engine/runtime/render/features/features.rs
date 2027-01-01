@@ -82,6 +82,7 @@ pub struct SceneTextures {
     pub shadow_atlas: RgHandle<TextureTag>,
     pub velocity: Option<RgHandle<TextureTag>>,
     pub screen_ao: Option<RgHandle<TextureTag>>,
+    pub screen_ssr: Option<RgHandle<TextureTag>>,
     pub opaque_snapshot: Option<RgHandle<TextureTag>>,
     pub ssr_history: Option<RgHandle<TextureTag>>,
     pub planar_colors: Vec<RgHandle<TextureTag>>,
@@ -283,6 +284,12 @@ impl PipelineExecEnv<'_> {
         self.frame_lists.group0_pipe(list_id)
     }
 
+    /// Returns all unique Canonical `@group(0)` pipeline keys required by `list_id`
+    /// (1 for homogeneous lists; 2 when a Forward list mixes Lit and Forward-Lite Unlit/CustomForward draws).
+    pub fn renderer_list_group0_pipes(&self, list_id: u16) -> &[PipelineKey] {
+        self.frame_lists.group0_pipes(list_id)
+    }
+
     /// Submits a compiled `RendererList` into `rp` (assuming `@group(0)` is already bound).
     pub fn submit_renderer_list(
         &self,
@@ -308,10 +315,24 @@ impl PipelineExecEnv<'_> {
         };
         IndexedDrawSubmitter.submit_with_group0(rp, list, Some(pass_group))
     }
+
+    /// Submits a compiled `RendererList` into `rp` with a per-layout `@group(0)` table
+    /// (for lists that may mix Full Forward and Forward-Lite pipelines).
+    pub fn submit_renderer_list_with_group0_table(
+        &self,
+        rp: &mut gpu::RenderPass<'_>,
+        list_id: u16,
+        pass_groups: &[gfx::Bindings],
+    ) -> Result<usize> {
+        let Some(list) = self.frame_lists.system.compiled(list_id) else {
+            return Ok(0);
+        };
+        IndexedDrawSubmitter.submit_with_group0_table(rp, list, pass_groups)
+    }
 }
 
-/// Builds and caches a single Canonical `@group(0)` BindGroup for `list_id` and submits the
-/// compiled `RendererList`, guaranteeing `@group(0)` is bound strictly once per pass.
+/// Builds and caches Canonical `@group(0)` BindGroup(s) for `list_id` (1 for homogeneous lists,
+/// up to 2 for mixed Full/Lite Forward lists) and submits the compiled `RendererList`.
 pub fn submit_renderer_list_with_group0(
     ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
     list_id: u16,
@@ -321,12 +342,18 @@ pub fn submit_renderer_list_with_group0(
     ) -> Result<gfx::Bindings>,
 ) -> Result<usize> {
     // Empty lists (including those waiting for PSOs) have no layout to bind.
-    let Some(g0_pipe) = ctx.env().renderer_list_group0_pipe(list_id) else {
+    let g0_pipes: smallvec::SmallVec<[PipelineKey; 2]> =
+        ctx.env().renderer_list_group0_pipes(list_id).into();
+    if g0_pipes.is_empty() {
         return Ok(0);
-    };
-    let pass_group = bind_group0(ctx, g0_pipe)?;
+    }
+    let mut pass_groups: smallvec::SmallVec<[gfx::Bindings; 2]> =
+        smallvec::SmallVec::with_capacity(g0_pipes.len());
+    for g0_pipe in g0_pipes {
+        pass_groups.push(bind_group0(ctx, g0_pipe)?);
+    }
     let (rp, env) = ctx.split_raster_and_env()?;
-    env.submit_renderer_list_with_group0_binding(rp, list_id, &pass_group)
+    env.submit_renderer_list_with_group0_table(rp, list_id, &pass_groups)
 }
 
 /// Pre-recipe prepared pass metadata populated during `ViewPrepare` before `Recipe::build_view`.

@@ -349,14 +349,15 @@ pub fn build_paks_from_store(
         Some(settings.lighting_path),
     )?;
     let roots = collect_project_export_roots(manifest, registry);
-    let web_lib = (target == Target::Web).then_some(&library);
+    // Web exports ship `player/shaders.fshader` alongside the host files and load it via HTTP
+    // (`engine.js`), so do not duplicate the shader library inside `game.fpak`.
     let paks = build_paks_v3_from_store(
         store,
         registry,
         &roots,
         target.package_id(),
         settings,
-        web_lib,
+        None,
     )?;
     Ok((paks, library))
 }
@@ -842,6 +843,12 @@ mod tests {
             assert!(mount.entries().contains_key(&ui_uid));
             assert!(mount.entries().contains_key(&behavior_uid));
             assert!(mount.entries().contains_key(&font_uid));
+            assert!(
+                !mount
+                    .entries()
+                    .contains_key(&falx_build::pak::web_shader_library_uid()),
+                "game.fpak must not duplicate player/shaders.fshader for {target:?}"
+            );
         }
     }
 }

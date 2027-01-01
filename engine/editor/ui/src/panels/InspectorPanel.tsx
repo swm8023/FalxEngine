@@ -327,6 +327,12 @@ const TextureMetaInspectorSection: React.FC<{ uid: string; showDescriptions?: bo
             {inspection.effective_format || inspection.cooked_format}
           </span>
         </PropertyRow>
+        <PropertyRow label="维度 / 层数">
+          <span id="tm-dimension" style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+            {(inspection.dimension ?? "d2").toUpperCase()}
+            {(inspection.layers ?? 1) > 1 ? ` · ${inspection.layers} 层` : ""}
+          </span>
+        </PropertyRow>
         <PropertyRow label="最大尺寸">
           <span id="tm-effective-max">{effectiveSize.auto ? "Auto · " + dimensions : effectiveSize.limit ? effectiveSize.limit + " px" : "不限"}</span>
         </PropertyRow>
@@ -406,6 +412,35 @@ const TextureMetaInspectorSection: React.FC<{ uid: string; showDescriptions?: bo
           showDescription={showDescriptions}
         >
           {sizeInput()}
+        </PropertyRow>
+        <PropertyRow
+          label="数组切片层数"
+          fieldKey="array_layers"
+          description="留空或 1 为普通 2D 贴图；填 ≥2 将纵向条带图片等分切为 Texture2DArray（需满足高度被层数整除）。"
+          showDescription={showDescriptions}
+        >
+          <input
+            id="tm-array-layers"
+            type="number"
+            min={1}
+            max={2048}
+            step={1}
+            placeholder="1 (普通 2D)"
+            disabled={isReadOnly || meta.detail_from_height}
+            style={{ width: "100%", height: 24 }}
+            value={meta.array_layers ?? ""}
+            onChange={(e) => {
+              const raw = e.target.value.trim();
+              if (!raw) {
+                update({ array_layers: undefined });
+                return;
+              }
+              const n = Number.parseInt(raw, 10);
+              if (Number.isFinite(n)) {
+                update({ array_layers: n >= 2 ? Math.min(n, 2048) : undefined });
+              }
+            }}
+          />
         </PropertyRow>
         <PropertyRow
           label="高度转细节"

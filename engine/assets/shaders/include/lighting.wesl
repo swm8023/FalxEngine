@@ -415,169 +415,8 @@ public fn probe_ray(view: View, origin: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
     return unit_vector(hit - view.probe_position.xyz);
 }
 
-fn screen_reflection(
-    view: View,
-    reflection_depth: texture_depth_2d,
-    reflection_velocity: texture_2d<f32>,
-    reflection_history: texture_2d<f32>,
-    ibl_sampler: sampler,
-    p: vec3<f32>,
-    n: vec3<f32>,
-    r: vec3<f32>,
-    roughness: f32,
-) -> vec4<f32> {
-    let miss = vec4<f32>(0.0);
-    let fade = (1.0 - smoothstep(0.14, 0.46, roughness)) * view.reflection.w;
-    if (fade <= 0.0 || dot(n, r) < 0.005) {
-        return miss;
-    }
-    let dimensions = vec2<f32>(textureDimensions(reflection_depth));
-    let near = view.reflection.x;
-    let far = view.reflection.y;
-    let reach = view.reflection.z;
-    let start = view.view_projection * vec4<f32>(p, 1.0);
-    let bias = clamp(start.w * 0.0011, 0.0012, 0.014);
-    let origin = start + view.view_projection * vec4<f32>(n * bias, 0.0);
-    let direction = view.view_projection * vec4<f32>(r, 0.0);
-    var last_t = 0.0;
-    var low = 0.0;
-    var high = 0.0;
-    var found = false;
-    var uv = vec2<f32>(0.0);
-    let stride = max(0.006, min(0.036, 0.0035 * start.w));
-    let depth_end = vec2<i32>(dimensions) - 1;
-    for (var i = 0; i < 26; i += 2) {
-        let t0 = min(reach, last_t * 1.258 + stride);
-        let t1 = min(reach, t0 * 1.258 + stride);
-        let c0 = origin + direction * t0;
-        let c1 = origin + direction * t1;
-        let uv0 = c0.xy / max(c0.w, near) * vec2<f32>(0.5, -0.5) + 0.5;
-        let uv1 = c1.xy / max(c1.w, near) * vec2<f32>(0.5, -0.5) + 0.5;
-        let d0 = textureLoad(reflection_depth, clamp(vec2<i32>(uv0 * dimensions), vec2<i32>(0), depth_end), 0);
-        let d1 = textureLoad(reflection_depth, clamp(vec2<i32>(uv1 * dimensions), vec2<i32>(0), depth_end), 0);
-        let s0 = c0.w - near * far / mix(far, near, d0);
-        let s1 = c1.w - near * far / mix(far, near, d1);
-        if (c0.w <= near || any(abs(uv0 - 0.5) >= vec2<f32>(0.5))) {
-            return miss;
-        }
-        let first = s0 > bias;
-        if (!first && (t0 >= reach || c1.w <= near || any(abs(uv1 - 0.5) >= vec2<f32>(0.5)))) {
-            return miss;
-        }
-        if (first || s1 > bias) {
-            low = select(t0, last_t, first);
-            high = select(t1, t0, first);
-            if (select(s1, s0, first) >= clamp(1.75 * (high - low), 0.042, 0.38)) {
-                return miss;
-            }
-            uv = select(uv1, uv0, first);
-            found = true;
-            break;
-        }
-        if (t1 >= reach || t1 * roughness * roughness >= 0.17) {
-            return miss;
-        }
-        last_t = t1;
-    }
-    if (!found) {
-        return miss;
-    }
-    let coarse_edge = min(uv, vec2<f32>(1.0) - uv);
-    for (var i = 0; i < 4; i++) {
-        let mid = (low + high) * 0.5;
-        let clip = origin + direction * mid;
-        let q = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
-        let depth = textureLoad(reflection_depth, vec2<i32>(q * dimensions), 0);
-        if (clip.w - near * far / mix(far, near, depth) > bias) {
-            uv = q;
-            high = mid;
-        } else {
-            low = mid;
-        }
-    }
-    if (high * roughness * roughness >= 0.17 || high <= bias * 1.8 || high >= reach) {
-        return miss;
-    }
-    let mv = textureLoad(reflection_velocity, vec2<i32>(uv * dimensions), 0);
-    let old_uv = uv - mv.xy;
-    let old_edge = min(old_uv, vec2<f32>(1.0) - old_uv);
-    let hit_edge = min(uv, vec2<f32>(1.0) - uv);
-    let both = min(old_edge, hit_edge);
-    // A coarse endpoint can exit before the refined intersection. Use its
-    // margin only on an outward-moving axis inside the original fade band.
-    let outward = saturate((old_edge - hit_edge) * dimensions - vec2<f32>(1.0));
-    let inside_band = vec2<f32>(1.0) - smoothstep(vec2<f32>(0.0), vec2<f32>(0.048), hit_edge);
-    // Only the part swept beyond the coarse endpoint can use the
-    // midpoint of the projected segment. Weight it by the normalized
-    // slope of smoothstep, so confidence stays smooth near both ends.
-    let gap = both - min(both, coarse_edge);
-    let swept = min(gap, saturate(old_edge - hit_edge - gap));
-    let band_t = saturate(hit_edge * (1.0 / 0.048));
-    let midpoint = 2.0 * band_t * (vec2<f32>(1.0) - band_t);
-    let edge = both - outward * (gap * inside_band + swept * (midpoint - inside_band));
-    if (mv.w < 0.5 || min(edge.x, edge.y) <= 0.0) {
-        return miss;
-    }
-    let previous = textureLoad(reflection_history, vec2<i32>(old_uv * dimensions), 0);
-    let error = abs(mv.z - previous.a) / max(0.02, mv.z);
-    if (error > 0.05) {
-        return miss;
-    }
-    let confidence = fade * smoothstep(0.0, 0.048, min(edge.x, edge.y))
-        * (1.0 - smoothstep(0.008, 0.05, error))
-        * (1.0 - smoothstep(reach * 0.35, reach, high))
-        * (1.0 - smoothstep(0.02, 0.17, high * roughness * roughness))
-        * smoothstep(bias * 1.8, bias * 8.0, high);
-    let radius = clamp(high * roughness * roughness * 0.14 / max(0.1, mv.z), 0.0, 0.0075);
-    let pixel = vec2<f32>(dimensions.y / dimensions.x, 1.0) * radius;
-    var total = textureSampleLevel(reflection_history, ibl_sampler, old_uv, 0.0).rgb * 2.0;
-    var weight = 2.0;
-    for (var i = 0; i < 4; i++) {
-        let delta = select(vec2<f32>(pixel.x, 0.0), vec2<f32>(0.0, pixel.y), i >= 2);
-        let q = old_uv + delta * select(-1.0, 1.0, (i & 1) != 0);
-        let tap = textureSampleLevel(reflection_history, ibl_sampler, q, 0.0);
-        let w = 1.0 - smoothstep(0.02, 0.11, abs(mv.z - tap.a) / max(0.02, mv.z));
-        total += tap.rgb * w;
-        weight += w;
-    }
-    return vec4<f32>(min(max(total / weight, vec3<f32>(0.0)), vec3<f32>(18.0)), confidence);
-}
-
-fn glossy_trace(
-    view: View,
-    reflection_depth: texture_depth_2d,
-    reflection_velocity: texture_2d<f32>,
-    reflection_history: texture_2d<f32>,
-    ibl_sampler: sampler,
-    p: vec3<f32>,
-    n: vec3<f32>,
-    r: vec3<f32>,
-    roughness: f32,
-    pixel: vec2<f32>,
-) -> vec4<f32> {
-    if (roughness < 0.09) {
-        return screen_reflection(view, reflection_depth, reflection_velocity, reflection_history, ibl_sampler, p, n, r, roughness);
-    }
-    if (roughness >= 0.46) {
-        return vec4<f32>(0.0);
-    }
-    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r.y) > 0.98);
-    let u = unit_vector(cross(r, up));
-    let v = cross(r, u);
-    let seed = fract(52.982 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
-    let phase = 6.283185 * fract(seed + view.eye.w);
-    var offset = vec2<f32>(cos(phase), sin(phase));
-    let turn = mat2x2<f32>(vec2<f32>(-0.5, 0.8660254), vec2<f32>(-0.8660254, -0.5));
-    var sum = vec4<f32>(0.0);
-    for (var i = 0; i < 3; i++) {
-        let width = (0.34 + 0.59 * f32(i)) * roughness * roughness;
-        let ray = unit_vector(r + (offset.x * u + offset.y * v) * width);
-        let res = screen_reflection(view, reflection_depth, reflection_velocity, reflection_history, ibl_sampler, p, n, ray, roughness);
-        sum += vec4<f32>(res.rgb, 1.0) * res.w;
-        offset = turn * offset;
-    }
-    return vec4<f32>(sum.rgb / max(0.0001, sum.w), sum.w / 3.0);
-}
+// Screen-space reflections are computed in the standalone `SsrFeature` (`post_ssr.wesl`) pass
+// and sampled as a single denoised `screen_ssr` (`rgb = radiance, a = confidence`) texture.
 
 public fn capture_fog_transmittance(view: View, world: vec3<f32>, v: vec3<f32>) -> f32 {
     let outside = max(world - view.probe_max.xyz, view.probe_min.xyz - world);
@@ -738,9 +577,7 @@ public fn shade_full_surface(
     brdf_lut: texture_2d<f32>,
     ibl_sampler: sampler,
     screen_ao: texture_2d<f32>,
-    reflection_depth: texture_depth_2d,
-    reflection_velocity: texture_2d<f32>,
-    reflection_history: texture_2d<f32>,
+    screen_ssr: texture_2d<f32>,
     sp: ShadingParams,
     world: vec3<f32>,
     pixel: vec2<f32>,
@@ -761,11 +598,9 @@ public fn shade_full_surface(
     ray_roughness: f32,
 ) -> vec3<f32> {
     var hit = mirror.sample_color;
-    if (hit.w <= 0.0 && view.reflection.w > 0.0) {
-        hit = glossy_trace(
-            view, reflection_depth, reflection_velocity, reflection_history, ibl_sampler,
-            world, sp.geom_n, reflected, ray_roughness, pixel,
-        );
+    if (hit.w <= 0.0 && !capture && view.reflection.w > 0.0 && textureDimensions(screen_ssr).x > 1u) {
+        let ssr_dims = vec2<i32>(textureDimensions(screen_ssr)) - 1;
+        hit = textureLoad(screen_ssr, clamp(vec2<i32>(pixel), vec2<i32>(0), ssr_dims), 0);
     }
 
     // Screen-space GTAO + bent normal

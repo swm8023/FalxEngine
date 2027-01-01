@@ -8,6 +8,7 @@ import {
   buildVariantCompileTuple,
   detectGhostTextures,
   detectSrgbMismatches,
+  detectTextureDimMismatches,
   effectiveParamValue,
   evalVisibleIf,
   filterSurfaceShaders,
@@ -699,4 +700,57 @@ test("hasCompiledVariant and buildVariantCompileTuple detect unsaved static keyw
   assert.equal(tuple.USE_WIND, true);
   assert.equal(tuple.USE_ALPHA_MASK, true);
   assert.equal(tuple.USE_ALBEDO, false);
+});
+
+test("detectTextureDimMismatches flags 2D texture bound to texture_2d_array slot", () => {
+  const arrayShader = {
+    ...sampleShader,
+    layout: {
+      ...sampleShader.layout,
+      textures: [
+        { name: "albedo_array", binding: 1, dim: "d2_array", srgb: true, fallback: "white" },
+        { name: "normal_map", binding: 2, dim: "d2", srgb: false, fallback: "flat_normal" },
+      ],
+    },
+  };
+  const issues = detectTextureDimMismatches(arrayShader, {
+    albedo_array: {
+      uid: "tex-2d",
+      package_path: "/assets/textures/flat",
+      source_file: "assets/textures/flat.png",
+      texture_type: "color",
+      is_srgb_meta: true,
+      effective_format: "Bc3RgbaUnormSrgb",
+      dimension: "d2",
+      layers: 1,
+    },
+    normal_map: {
+      uid: "tex-nrm",
+      package_path: "/assets/textures/nrm",
+      source_file: "assets/textures/nrm.png",
+      texture_type: "normal",
+      is_srgb_meta: false,
+      effective_format: "Bc5RgUnorm",
+      dimension: "d2",
+      layers: 1,
+    },
+  });
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].slot, "albedo_array");
+  assert.equal(issues[0].expectedDim, "d2_array");
+  assert.equal(issues[0].actualDim, "d2");
+
+  const ok = detectTextureDimMismatches(arrayShader, {
+    albedo_array: {
+      uid: "tex-arr",
+      package_path: "/assets/textures/terrain_array",
+      source_file: "assets/textures/terrain_array.png",
+      texture_type: "color",
+      is_srgb_meta: true,
+      effective_format: "Bc3RgbaUnormSrgb",
+      dimension: "d2_array",
+      layers: 4,
+    },
+  });
+  assert.equal(ok.length, 0);
 });

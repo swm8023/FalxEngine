@@ -318,7 +318,7 @@ fn default_shadow_and_dual_buffer_skinned_velocity_compile_cleanly() {
             )
         })
         .count();
-    assert_eq!(tex_count, 16);
+    assert_eq!(tex_count, 15);
 }
 
 #[test]

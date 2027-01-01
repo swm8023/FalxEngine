@@ -1,7 +1,7 @@
 import type { PostProcessSettings as Settings } from "./types";
 
 type FieldsOf<T> = { [K in keyof Settings]: Settings[K] extends T ? K : never }[keyof Settings];
-type EffectKey = Exclude<FieldsOf<boolean>, "ao_full_res">;
+type EffectKey = Exclude<FieldsOf<boolean>, "ao_full_res" | "ssr_full_res">;
 export type Parameter = [
   key: FieldsOf<number>, label: string,
   min: number, max: number, step?: number, unit?: string, logarithmic?: boolean,
@@ -43,5 +43,6 @@ export function countEffects(s: Settings): number {
 export function effectDefaults(effect: Effect, defaults: Settings): Partial<Settings> {
   const keys: (keyof Settings)[] = [effect.key, ...effect.fields.map(([key]) => key)];
   if (effect.key === "ao") keys.push("ao_full_res");
+  if (effect.key === "ssr") keys.push("ssr_full_res");
   return Object.fromEntries(keys.map((key) => [key, defaults[key]]));
 }

@@ -6,7 +6,7 @@ use falx_build::{
 };
 use falx_runtime::fileloader::{
     shader::Stage,
-    shader_v2::{ShaderLibraryV2, StageBlob, StageBlobPayload},
+    shader_v2::{ShaderDomain, ShaderLibraryV2, StageBlob, StageBlobPayload},
     uid::builtin_uids,
 };
 use std::{
@@ -23,6 +23,32 @@ const RUST_TARGET: &str = "aarch64-linux-android";
 const MIN_SDK: &str = "24";
 const TARGET_SDK: &str = "35";
 const LIB_NAME: &str = "falx_android";
+
+/// Collects fragment SPIR-V blob indices eligible for offline `spirv-opt -O` on Android:
+/// all `ShaderDomain::Surface` shaders (built-in and custom project shaders) plus
+/// `deferred_lighting`, avoiding Mali-G710 driver hangs while keeping reflection layouts intact.
+fn collect_android_opt_blob_indices(library: &ShaderLibraryV2) -> std::collections::BTreeSet<usize> {
+    let mut target_blobs = std::collections::BTreeSet::new();
+    for entry in &library.shaders {
+        let is_surface = entry.domain == ShaderDomain::Surface
+            || entry.uid == builtin_uids::lit_shader()
+            || entry.path == project_assets::LIT;
+        let is_deferred_lighting = entry.uid == builtin_uids::deferred_lighting_shader()
+            || entry.path == "engine/system/deferred-lighting.shader.toml"
+            || entry.variants.iter().any(|v| v.role == "tiled_lighting");
+        if !is_surface && !is_deferred_lighting {
+            continue;
+        }
+        for variant in &entry.variants {
+            for stage in &variant.stages {
+                if stage.kind == Stage::Fragment {
+                    target_blobs.insert(stage.blob_index as usize);
+                }
+            }
+        }
+    }
+    target_blobs
+}
 
 struct Sdk {
     android_jar: PathBuf,
@@ -91,27 +117,17 @@ impl Sdk {
         })
     }
 
-    // Mali-G710 can crash inside vkCreateGraphicsPipelines on the unoptimized
-    // Naga lit fragment modules. Optimize offline, retaining the reflected layout.
-    fn optimize_lit(&self, dir: &Path, library: &mut ShaderLibraryV2) -> Result<()> {
+    // Mali-G710 and similar mobile Vulkan drivers can fail or compile slowly inside
+    // vkCreateGraphicsPipelines on unoptimized Naga fragment modules. Optimize offline
+    // across all Surface shaders (built-in and custom) plus `deferred_lighting`, preserving
+    // reflected descriptor layouts.
+    fn optimize_shaders(&self, dir: &Path, library: &mut ShaderLibraryV2) -> Result<()> {
         if !self.spirv_opt.is_file() {
             eprintln!("NDK spirv-opt unavailable, using unoptimized Android shaders");
             return Ok(());
         }
-        let file = dir.join("lit.spv");
-        let mut target_blobs = std::collections::BTreeSet::new();
-        for entry in &library.shaders {
-            if entry.uid != builtin_uids::lit_shader() && entry.path != project_assets::LIT {
-                continue;
-            }
-            for variant in &entry.variants {
-                for stage in &variant.stages {
-                    if stage.kind == Stage::Fragment {
-                        target_blobs.insert(stage.blob_index as usize);
-                    }
-                }
-            }
-        }
+        let file = dir.join("android_opt.spv");
+        let target_blobs = collect_android_opt_blob_indices(library);
         for blob_idx in target_blobs {
             let Some(blob) = library.blobs.get_mut(blob_idx) else {
                 continue;
@@ -125,7 +141,7 @@ impl Sdk {
                         .collect::<Vec<_>>(),
                 )?;
                 command(
-                    "optimizing Android lit shader",
+                    "optimizing Android SPIR-V shader",
                     Command::new(&self.spirv_opt)
                         .arg("-O")
                         .arg(&file)
@@ -137,8 +153,10 @@ impl Sdk {
                     return Err("invalid spirv-opt output".into());
                 }
                 let optimized: Vec<u32> = bytes
-                    .chunks_exact(4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
                     .collect();
                 *blob = StageBlob::from_spirv(optimized);
             }
@@ -239,7 +257,7 @@ pub fn gameplay(root: &Path, source: &Path, profiler: bool) -> Result<Vec<u8>> {
 }
 
 pub fn optimize_shaders(stage: &Path, library: &mut ShaderLibraryV2) -> Result<()> {
-    Sdk::find()?.optimize_lit(stage, library)
+    Sdk::find()?.optimize_shaders(stage, library)
 }
 
 fn newest_matching(parent: &Path, suitable: impl Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -453,7 +471,7 @@ pub fn bundle_from_store(
             .map(|(addr, source)| (addr, crate::native_project::project_id(&source))),
     )?;
     if binding.is_none() {
-        sdk.optimize_lit(&shaders, &mut library)?;
+        sdk.optimize_shaders(&shaders, &mut library)?;
         fs::write(shaders.join("shaders.fshader"), library.encode()?)?;
     }
     let source = if binding.is_none() {
@@ -601,5 +619,79 @@ mod tests {
         let v28_styles = styles_v28_xml();
         assert!(v28_styles.contains("android:windowLayoutInDisplayCutoutMode"));
         assert!(v28_styles.contains("shortEdges"));
+    }
+
+    #[test]
+    fn android_spirv_opt_targets_all_surface_shaders_and_deferred_lighting() {
+        use falx_runtime::fileloader::shader_v2::{CompiledStageRef, CompiledVariant, ShaderEntry};
+        use falx_runtime::fileloader::uid::AssetUid;
+
+        let mut lib = ShaderLibraryV2::default();
+        let make_stage = |lib: &mut ShaderLibraryV2, kind: Stage, tag: u32| CompiledStageRef {
+            kind,
+            entry: "main".into(),
+            blob_index: lib.intern_blob(StageBlob::from_spirv(vec![0x0723_0203, tag])),
+            constants: Vec::new(),
+            inputs: Vec::new(),
+            workgroup_size: [1, 1, 1],
+        };
+        let lit_vs = make_stage(&mut lib, Stage::Vertex, 1);
+        let lit_fs = make_stage(&mut lib, Stage::Fragment, 2);
+        let custom_vs = make_stage(&mut lib, Stage::Vertex, 3);
+        let custom_fs = make_stage(&mut lib, Stage::Fragment, 4);
+        let deferred_vs = make_stage(&mut lib, Stage::Vertex, 5);
+        let deferred_fs = make_stage(&mut lib, Stage::Fragment, 6);
+        let post_fs = make_stage(&mut lib, Stage::Fragment, 7);
+
+        let mk_var = |role: &str, stages: Vec<CompiledStageRef>| CompiledVariant {
+            pass: role.into(),
+            role: role.into(),
+            variant_key_hash: 0,
+            values: BTreeMap::new(),
+            bindings: Vec::new(),
+            stages,
+            capabilities: Default::default(),
+            default_render_state: Default::default(),
+        };
+
+        lib.shaders.push(ShaderEntry {
+            uid: builtin_uids::lit_shader(),
+            path: project_assets::LIT.into(),
+            name: "StandardLit".into(),
+            domain: ShaderDomain::Surface,
+            variants: vec![mk_var("forward_opaque", vec![lit_vs, lit_fs.clone()])],
+            ..Default::default()
+        });
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.test", "/shaders/custom_toon"),
+            path: "assets/shaders/custom_toon.shader.toml".into(),
+            name: "CustomToon".into(),
+            domain: ShaderDomain::Surface,
+            variants: vec![mk_var("forward_opaque", vec![custom_vs, custom_fs.clone()])],
+            ..Default::default()
+        });
+        lib.shaders.push(ShaderEntry {
+            uid: builtin_uids::deferred_lighting_shader(),
+            path: "engine/system/deferred-lighting.shader.toml".into(),
+            name: "DeferredLighting".into(),
+            domain: ShaderDomain::System,
+            variants: vec![mk_var("tiled_lighting", vec![deferred_vs, deferred_fs.clone()])],
+            ..Default::default()
+        });
+        lib.shaders.push(ShaderEntry {
+            uid: builtin_uids::post_ao_shader(),
+            path: "engine/system/post-ao.shader.toml".into(),
+            name: "PostAo".into(),
+            domain: ShaderDomain::PostProcess,
+            variants: vec![mk_var("post_ao", vec![post_fs.clone()])],
+            ..Default::default()
+        });
+
+        let selected = collect_android_opt_blob_indices(&lib);
+        assert!(selected.contains(&(lit_fs.blob_index as usize)));
+        assert!(selected.contains(&(custom_fs.blob_index as usize)));
+        assert!(selected.contains(&(deferred_fs.blob_index as usize)));
+        assert!(!selected.contains(&(post_fs.blob_index as usize)));
+        assert_eq!(selected.len(), 3, "only fragment blobs of Surface + deferred_lighting");
     }
 }

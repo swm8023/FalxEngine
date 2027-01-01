@@ -302,7 +302,7 @@ pub struct PostProcessSlots {
 }
 
 impl PostProcessSlots {
-    /// All 72 fields of `PostProcessSettings` (7 quality + 65 Volume), used for
+    /// All 73 fields of `PostProcessSettings` (8 quality + 65 Volume), used for
     /// view-level full-bypass / Android compatibility adjustment reporting.
     pub const ALL_KEYS: &'static [&'static str] = &[
         "taa",
@@ -313,6 +313,7 @@ impl PostProcessSlots {
         "ao_radius",
         "ao_full_res",
         "ssr",
+        "ssr_full_res",
         "ssr_strength",
         "ssr_distance",
         "fog",
@@ -405,7 +406,7 @@ impl PostProcessSlots {
         ]
     }
 
-    /// Exhaustively assemble all 72 fields from `RenderQualitySettings` (7 fields)
+    /// Exhaustively assemble all 73 fields from `RenderQualitySettings` (8 fields)
     /// and the 8 modular Volume snapshots (65 fields). Compiler checks ensure zero
     /// missing or duplicated fields.
     pub(super) fn unpack(
@@ -414,13 +415,14 @@ impl PostProcessSlots {
         s: PostProcessSnapshots<'_>,
     ) -> Result<PostProcessSettings> {
         Ok(PostProcessSettings {
-            // 7 quality/pipeline settings from RenderQualitySettings (never in Volume).
+            // 8 quality/pipeline settings from RenderQualitySettings (never in Volume).
             taa: quality.taa,
             history_weight: quality.history_weight,
             taa_reactivity: quality.taa_reactivity,
             ao: quality.ao,
             ao_full_res: quality.ao_full_res,
             ssr: quality.ssr,
+            ssr_full_res: quality.ssr_full_res,
             motion_blur: quality.motion_blur,
             // Group: ao (2)
             ao_strength: read(s.ao, self.ao.ao_strength, "ao_strength")?,
@@ -526,6 +528,7 @@ impl PostProcessSlots {
             "ao_radius" => settings.ao_radius.into_value(),
             "ao_full_res" => settings.ao_full_res.into_value(),
             "ssr" => settings.ssr.into_value(),
+            "ssr_full_res" => settings.ssr_full_res.into_value(),
             "ssr_strength" => settings.ssr_strength.into_value(),
             "ssr_distance" => settings.ssr_distance.into_value(),
             "fog" => settings.fog.into_value(),

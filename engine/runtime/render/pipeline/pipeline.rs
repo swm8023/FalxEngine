@@ -619,6 +619,7 @@ impl PbrRenderer {
                     prepass_depth: None,
                     velocity: None,
                     screen_ao: None,
+                    screen_ssr: None,
                     opaque_snapshot: None,
                     ssr_history: None,
                     planar_colors: Vec::new(),

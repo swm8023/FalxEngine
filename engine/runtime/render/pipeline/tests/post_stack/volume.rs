@@ -26,10 +26,9 @@ fn volume_post_switches_only_incompatible_history_and_replans_ao() {
             "frame {}",
             frame.number
         );
-        assert_eq!(
-            samples(&g, "ForwardOpaque", "OldTaaHistory"),
-            temporal && settings.ssr
-        );
+        // Forward-only path no longer binds `reflection_history` directly on ForwardOpaque
+        // (SSR executes in the standalone `SsrFeature` pass on Deferred views).
+        assert!(!samples(&g, "ForwardOpaque", "OldTaaHistory"));
         assert_eq!(samples(&g, "ExposureAdapt", "OldAdaptHistory"), adaptation);
         assert_eq!(
             g.passes.iter().any(|p| p.name == "ExposureHistogram"),

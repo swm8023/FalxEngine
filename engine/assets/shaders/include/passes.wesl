@@ -32,9 +32,7 @@ import super::lighting::{
 @group(0) @binding(5) public var brdf_lut: texture_2d<f32>;
 @group(0) @binding(6) public var ibl_sampler: sampler;
 @group(0) @binding(7) public var screen_ao: texture_2d<f32>;
-@group(0) @binding(8) public var reflection_depth: texture_depth_2d;
-@group(0) @binding(9) public var reflection_velocity: texture_2d<f32>;
-@group(0) @binding(10) public var reflection_history: texture_2d<f32>;
+@group(0) @binding(8) public var screen_ssr: texture_2d<f32>;
 @group(0) @binding(11) public var<storage, read> light_tiles: array<vec2<u32>>;
 
 @group(2) @binding(0) public var<storage, read> objects: array<Object>;
@@ -121,6 +119,18 @@ public fn make_lighting_context(fin: FragmentIn) -> LightingContext {
     );
 }
 
+// Lightweight Forward Unlit evaluator referencing ONLY `view` + `user_globals` (0 engine textures),
+// enabling `CANONICAL_V2_FORWARD_LITE_GROUP0` + `CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2` (16 material slots).
+public fn evaluate_unlit_surface(
+    fin: FragmentIn,
+    surface: SurfaceData,
+) -> vec4<f32> {
+    let capture = view.planar_transform.x < 0.0;
+    let opaque_alpha = compute_capture_opaque_alpha(fin.world_pos, capture);
+    let out_a = select(surface.alpha, opaque_alpha, capture && surface.alpha >= 0.999);
+    return vec4<f32>((surface.base_color + surface.emissive) * view.env_params.y, out_a);
+}
+
 // Forward shading pass evaluator invoked by synthesized `falx_forward_fs`.
 public fn evaluate_forward_surface(
     fin: FragmentIn,
@@ -187,7 +197,7 @@ public fn evaluate_forward_surface(
     let lit = shade_full_surface(
         shadow_map, shadow_sampler,
         irradiance_map, prefilter_map, brdf_lut, ibl_sampler,
-        screen_ao, reflection_depth, reflection_velocity, reflection_history,
+        screen_ao, screen_ssr,
         sp, fin.world_pos, fin.clip_pos.xy, v, surface.ao,
         surface.emissive, baked.rgb, baked_scale, baked.a,
         object_receive_shadow(obj), t_mask, excluded, has_bake, capture, false,

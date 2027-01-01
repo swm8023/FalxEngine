@@ -454,3 +454,73 @@ test("Option<T>, Vec<T>, bounds tuples, quat, mat4, unsigned ints, and snake_cas
     { value: "on_demand", label: "按需" },
   ]);
 });
+
+test("materialSchemaToPropertyFields propagates textureDim and emits error diagnostic on d2_array mismatch", () => {
+  const shader = {
+    uid: "shd-terrain",
+    path: "assets/shaders/terrain.shader.toml",
+    name: "TerrainArray",
+    shading_model: "default_lit",
+    lock_static_switches: false,
+    default_render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },
+    layout: {
+      layout_hash: "arr",
+      stride_bytes: 0,
+      params: [],
+      textures: [
+        { name: "albedo_layers", binding: 1, dim: "d2_array", expected_srgb: true, default_fallback: "white" },
+      ],
+      samplers: [],
+    },
+    variants: [],
+    ui_schema: {
+      groups: [{ name: "贴图", order: 10 }],
+      params: [],
+      textures: [
+        { name: "albedo_layers", display_name: "地表贴图数组", group: "贴图", order: 10, tooltip: "", hidden: false, visible_if: null, channel_hints: [] },
+      ],
+      keywords: [],
+    },
+  };
+  const inspection = {
+    uid: "mat-terrain",
+    package_path: "/assets/mat_terrain",
+    source_file: "assets/mat_terrain.material.toml",
+    authoring: { schema_version: 2, uid: "mat-terrain", textures: { albedo_layers: "tex-2d" } },
+    resolved: {
+      shader_uid: "shd-terrain",
+      parent_uid: null,
+      lock_static_switches: false,
+      render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },
+      keywords: {},
+      params: {},
+      textures: { albedo_layers: "tex-2d" },
+      samplers: {},
+    },
+    parent_resolved: null,
+    inheritance_chain: [],
+    effective_lock_static_switches: false,
+    overridden_params: [],
+    overridden_textures: ["albedo_layers"],
+    overridden_samplers: [],
+    overridden_keywords: [],
+    overridden_render_state: {},
+    texture_diagnostics: {
+      albedo_layers: {
+        uid: "tex-2d",
+        package_path: "/assets/textures/stone",
+        source_file: "assets/textures/stone.png",
+        texture_type: "color",
+        is_srgb_meta: true,
+        effective_format: "Bc3RgbaUnormSrgb",
+        dimension: "d2",
+        layers: 1,
+      },
+    },
+  };
+  const fields = materialSchemaToPropertyFields(shader, inspection, false);
+  assert.equal(fields.length, 1);
+  assert.equal(fields[0].sourceMeta.textureDim, "d2_array");
+  assert.equal(fields[0].diagnostic?.level, "error");
+  assert.match(fields[0].diagnostic?.message ?? "", /D2_ARRAY/);
+});

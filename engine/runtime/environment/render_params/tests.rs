@@ -89,7 +89,7 @@ fn snapshots_from<'a>(map: &'a HashMap<&'static str, Snapshot>) -> PostProcessSn
 }
 
 #[test]
-fn post_process_definitions_cover_all_65_volume_fields_and_7_quality_fields() {
+fn post_process_definitions_cover_all_65_volume_fields_and_8_quality_fields() {
     let table = table(&[]);
     let Json::Object(mut defaults) = json!(PostProcessSettings::default()) else {
         unreachable!()
@@ -97,9 +97,9 @@ fn post_process_definitions_cover_all_65_volume_fields_and_7_quality_fields() {
     let Json::Object(quality_defaults) = json!(RenderQualitySettings::default()) else {
         unreachable!()
     };
-    assert_eq!(defaults.len(), 72);
-    assert_eq!(quality_defaults.len(), 7);
-    assert_eq!(PostProcessSlots::ALL_KEYS.len(), 72);
+    assert_eq!(defaults.len(), 73);
+    assert_eq!(quality_defaults.len(), 8);
+    assert_eq!(PostProcessSlots::ALL_KEYS.len(), 73);
 
     for (key, value) in &quality_defaults {
         assert_eq!(defaults.remove(key).as_ref(), Some(value), "quality {key}");

@@ -12,6 +12,8 @@ export interface AssetRefInputProps {
   label?: string;
   value: string | null | undefined;
   assetKind?: string;
+  /** Optional texture dimension filter (`d2` | `d2_array` | `cube` | `d3`) when `assetKind === "Texture"`. */
+  textureDim?: "d2" | "d2_array" | "cube" | "d3";
   nullable?: boolean;
   disabled?: boolean;
   emptyLabel?: string;
@@ -88,6 +90,7 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
   label,
   value,
   assetKind = "",
+  textureDim,
   nullable = false,
   disabled = false,
   emptyLabel = "未指定资产",
@@ -146,7 +149,14 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
   const broken = Boolean(uid) && !currentAsset;
 
   const candidates = useMemo(() => {
-    const list = snapshot.assets.filter((a) => !assetKind || a.kind === assetKind);
+    const list = snapshot.assets.filter((a) => {
+      if (assetKind && a.kind !== assetKind) return false;
+      if (assetKind === "Texture" && textureDim) {
+        const actualDim = a.textureDim ?? "d2";
+        if (actualDim !== textureDim) return false;
+      }
+      return true;
+    });
     const q = query.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
@@ -156,7 +166,7 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
         (a.subName ?? "").toLowerCase().includes(q) ||
         a.sourceFile.toLowerCase().includes(q)
     );
-  }, [snapshot.assets, assetKind, query]);
+  }, [snapshot.assets, assetKind, textureDim, query]);
 
   const totalItems = (nullable ? 1 : 0) + candidates.length;
 
@@ -263,6 +273,16 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
               pushLog(msg, "warn");
               toast.warn(msg);
               return;
+            }
+            if (assetKind === "Texture" && textureDim) {
+              const dragged = snapshot.assets.find((a) => a.uid === payload.uid);
+              const actualDim = dragged?.textureDim ?? "d2";
+              if (dragged && actualDim !== textureDim) {
+                const msg = `贴图维度不匹配：槽位需要 ${textureDim.toUpperCase()}，拖入的是 ${actualDim.toUpperCase()}`;
+                pushLog(msg, "warn");
+                toast.warn(msg);
+                return;
+              }
             }
             void select(payload.uid);
           } catch {
@@ -422,7 +442,11 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
             </button>
           )}
           {candidates.length === 0 ? (
-            <div className="fx-select-empty">没有匹配的 {kindStyle.label} 资产</div>
+            <div className="fx-select-empty">
+              {assetKind === "Texture" && textureDim === "d2_array"
+                ? "没有匹配的 D2_ARRAY 贴图（可在贴图 .meta 中设置 array_layers ≥ 2）"
+                : `没有匹配的 ${kindStyle.label}${textureDim ? ` (${textureDim.toUpperCase()})` : ""} 资产`}
+            </div>
           ) : (
             candidates.map((a, i) => {
               const listIdx = nullable ? i + 1 : i;
@@ -443,7 +467,10 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
                 >
                   <MiniThumb asset={a} />
                   <span className="add-comp-item-main">
-                    <span className="prop-picker-title">{shortAssetName(a, ownerSourceFile)}</span>
+                    <span className="prop-picker-title">
+                      {shortAssetName(a, ownerSourceFile)}
+                      {a.textureDim === "d2_array" ? " [2D Array]" : a.textureDim === "cube" ? " [Cube]" : ""}
+                    </span>
                     <span className="add-comp-item-desc">{a.packagePath}</span>
                   </span>
                   {active && <Icon name="check" size="sm" />}

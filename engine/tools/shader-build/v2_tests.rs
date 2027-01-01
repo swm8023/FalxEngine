@@ -199,9 +199,7 @@ import falx::gbuffer::{GBufferOutputs, pack_gbuffer};
 @group(0) @binding(5) public var brdf_lut: texture_2d<f32>;
 @group(0) @binding(6) public var ibl_sampler: sampler;
 @group(0) @binding(7) public var screen_ao: texture_2d<f32>;
-@group(0) @binding(8) public var reflection_depth: texture_depth_2d;
-@group(0) @binding(9) public var reflection_velocity: texture_2d<f32>;
-@group(0) @binding(10) public var reflection_history: texture_2d<f32>;
+@group(0) @binding(8) public var screen_ssr: texture_2d<f32>;
 @group(0) @binding(11) public var<storage, read> light_tiles: array<vec2<u32>>;
 @group(2) @binding(0) public var<storage, read> objects: array<Object>;
 @group(2) @binding(1) public var lightmap: texture_2d<f32>;
@@ -211,26 +209,31 @@ public fn make_lighting_context(fin: FragmentIn) -> LightingContext {
     return LightingContext(fin.view_dir, user_globals.time.x);
 }
 
+public fn evaluate_unlit_surface(
+    fin: FragmentIn,
+    surface: SurfaceData,
+) -> vec4<f32> {
+    return vec4<f32>(surface.base_color + surface.emissive, surface.alpha);
+}
+
 public fn evaluate_forward_surface(
     fin: FragmentIn,
     surface: SurfaceData,
     shading_model: u32,
     obj: Object,
 ) -> vec4<f32> {
-    // Reference canonical Forward Group 0 + Group 2 textures (10 textures total) so WebGPU 16-texture budget tests are realistic.
+    // Reference canonical Forward Group 0 + Group 2 textures (8 textures total) so WebGPU 16-texture budget tests are realistic.
     let s0 = textureSampleCompareLevel(shadow_map, shadow_sampler, fin.uv0, 0.5);
     let s1 = textureSampleLevel(irradiance_map, ibl_sampler, surface.normal_ws, 0.0).rgb;
     let s2 = textureSampleLevel(prefilter_map, ibl_sampler, surface.normal_ws, 0.0).rgb;
     let s3 = textureSampleLevel(brdf_lut, ibl_sampler, fin.uv0, 0.0).rg;
     let s4 = textureSampleLevel(screen_ao, ibl_sampler, fin.uv0, 0.0).r;
-    let s5 = textureLoad(reflection_depth, vec2<i32>(0, 0), 0);
-    let s6 = textureLoad(reflection_velocity, vec2<i32>(0, 0), 0).x;
-    let s7 = textureLoad(reflection_history, vec2<i32>(0, 0), 0).x;
+    let s5 = textureLoad(screen_ssr, vec2<i32>(0, 0), 0).x;
     let s8 = textureSampleLevel(lightmap, sampler_linear_clamp, fin.uv1, 0.0).rgb;
     let s9 = textureSampleLevel(planar_color, sampler_linear_clamp, fin.uv0, 0.0).rgb;
     let t_cnt = f32(light_tiles[0].x) * 0.0;
     let ndl = max(dot(normalize(surface.normal_ws), vec3<f32>(0.0, 1.0, 0.0)), 0.1) * s0;
-    let env = (s1 + s2 + s8 + s9) * (s3.x * 0.0 + s4 * 0.0 + s5 * 0.0 + s6 * 0.0 + s7 * 0.0 + t_cnt);
+    let env = (s1 + s2 + s8 + s9) * (s3.x * 0.0 + s4 * 0.0 + s5 * 0.0 + t_cnt);
     return vec4<f32>(surface.base_color * ndl + env + surface.emissive, surface.alpha);
 }
 
@@ -554,19 +557,19 @@ fn rejects_exceeding_webgpu_16_sampled_textures_per_stage() {
             .as_bytes()
             .to_vec(),
     );
-    // Forward Group 0 already binds 8 sampled textures + Group 2 binds 2 = 10; adding 7 active material textures = 17 > 16!
+    // Forward Group 0 now binds 6 sampled textures + Group 2 binds 2 = 8; adding 9 active material textures = 17 > 16!
     let mut wesl = String::from(
         "import falx::surface::{FragmentIn, SurfaceData, default_surface};\n\
          @shader(shading_model(default_lit))\n\
          @material_params struct MaterialParams { @default(1.0) s: f32 };\n",
     );
-    for i in 0..7 {
+    for i in 0..9 {
         wesl.push_str(&format!(
             "@material_texture var t{i}: texture_2d<f32>;\n"
         ));
     }
     wesl.push_str("fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {\n    var s = default_surface(in_f);\n    var acc = vec3<f32>(0.0);\n");
-    for i in 0..7 {
+    for i in 0..9 {
         wesl.push_str(&format!(
             "    acc += textureSample(t{i}, sampler_linear_repeat, in_f.uv0).rgb;\n"
         ));
@@ -586,6 +589,138 @@ fn rejects_exceeding_webgpu_16_sampled_textures_per_stage() {
         "{err}"
     );
     assert_eq!(err.file, "assets/shaders/too_many.wesl");
+}
+
+#[test]
+fn forward_8_textures_and_forward_lite_12_textures_fit_within_webgpu_16_limit() {
+    use falx_runtime::fileloader::shader_v2::{
+        CANONICAL_V2_FORWARD_GROUP0, CANONICAL_V2_FORWARD_LITE_GROUP0,
+        effective_layout_groups_v2,
+    };
+
+    // 1. DefaultLit Forward with 8 material textures (+ 6 G0 + 2 G2 = 16 exact).
+    let mut files = stub_engine_modules();
+    files.insert(
+        "assets/shaders/lit8.shader.toml".into(),
+        "name = \"Lit8\"\nsource = \"lit8.wesl\"\n".as_bytes().to_vec(),
+    );
+    let mut lit8 = String::from(
+        "import falx::surface::{FragmentIn, SurfaceData, default_surface};\n\
+         @shader(shading_model(default_lit))\n\
+         @material_params struct MaterialParams { @default(1.0) s: f32 };\n",
+    );
+    for i in 0..8 {
+        lit8.push_str(&format!("@material_texture var t{i}: texture_2d<f32>;\n"));
+    }
+    lit8.push_str("fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {\n    var s = default_surface(in_f);\n    var acc = vec3<f32>(0.0);\n");
+    for i in 0..8 {
+        lit8.push_str(&format!("    acc += textureSample(t{i}, sampler_linear_repeat, in_f.uv0).rgb;\n"));
+    }
+    lit8.push_str("    s.base_color = acc;\n    return s;\n}\n");
+    files.insert("assets/shaders/lit8.wesl".into(), lit8.into_bytes());
+
+    let lit8_res = compile_single_shader_v2(
+        crate::workspace_root(),
+        &files,
+        &ShaderCompileRequestV2::default_only("assets/shaders/lit8.shader.toml"),
+        ShaderTarget::Web,
+    )
+    .expect("DefaultLit with 8 material textures must compile within 16-texture budget");
+    let lit8_fwd = lit8_res
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "forward")
+        .unwrap();
+    let lit8_groups = effective_layout_groups_v2(&lit8_fwd.role, &lit8_fwd.bindings);
+    assert_eq!(lit8_groups[0].len(), CANONICAL_V2_FORWARD_GROUP0.len());
+    assert_eq!(lit8_groups[2].len(), 3);
+    let lit8_total_tex: usize = lit8_groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .filter(|b| b.fragment && crate::v2::is_sampled_texture_kind(b.kind))
+        .count();
+    assert_eq!(lit8_total_tex, 16, "6 G0 + 8 G1 + 2 G2 = 16 textures");
+
+    // 2. Unlit with 12 material textures -> auto-selects CANONICAL_V2_FORWARD_LITE_GROUP0 (0 engine textures).
+    files.insert(
+        "assets/shaders/unlit12.shader.toml".into(),
+        "name = \"Unlit12\"\nsource = \"unlit12.wesl\"\n".as_bytes().to_vec(),
+    );
+    let mut unlit12 = String::from(
+        "import falx::surface::{FragmentIn, SurfaceData, default_surface};\n\
+         @shader(shading_model(unlit))\n\
+         @material_params struct MaterialParams { @default(1.0) s: f32 };\n",
+    );
+    for i in 0..12 {
+        unlit12.push_str(&format!("@material_texture var t{i}: texture_2d<f32>;\n"));
+    }
+    unlit12.push_str("fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {\n    var s = default_surface(in_f);\n    var acc = vec3<f32>(0.0);\n");
+    for i in 0..12 {
+        unlit12.push_str(&format!("    acc += textureSample(t{i}, sampler_linear_repeat, in_f.uv0).rgb;\n"));
+    }
+    unlit12.push_str("    s.base_color = acc;\n    return s;\n}\n");
+    files.insert("assets/shaders/unlit12.wesl".into(), unlit12.into_bytes());
+
+    let unlit12_res = compile_single_shader_v2(
+        crate::workspace_root(),
+        &files,
+        &ShaderCompileRequestV2::default_only("assets/shaders/unlit12.shader.toml"),
+        ShaderTarget::Web,
+    )
+    .expect("Unlit with 12 material textures must compile using Forward-Lite group0");
+    let unlit12_fwd = unlit12_res
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "forward")
+        .unwrap();
+    let unlit12_groups = effective_layout_groups_v2(&unlit12_fwd.role, &unlit12_fwd.bindings);
+    assert_eq!(unlit12_groups[0].len(), CANONICAL_V2_FORWARD_LITE_GROUP0.len());
+    assert_eq!(unlit12_groups[2].len(), 1, "Unlit uses minimal Object-only Group 2");
+    let unlit12_total_tex: usize = unlit12_groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .filter(|b| b.fragment && crate::v2::is_sampled_texture_kind(b.kind))
+        .count();
+    assert_eq!(unlit12_total_tex, 12, "0 G0 + 12 G1 + 0 G2 = 12 textures");
+
+    // 3. CustomForward with 14 material textures -> also selects Forward-Lite group0 + minimal group2.
+    files.insert(
+        "assets/shaders/custom14.shader.toml".into(),
+        "name = \"Custom14\"\nsource = \"custom14.wesl\"\n".as_bytes().to_vec(),
+    );
+    let mut custom14 = String::from(
+        "import falx::surface::{FragmentIn, SurfaceData, LightingContext, default_surface};\n\
+         @shader(shading_model(custom_forward))\n\
+         @material_params struct MaterialParams { @default(1.0) s: f32 };\n",
+    );
+    for i in 0..14 {
+        custom14.push_str(&format!("@material_texture var t{i}: texture_2d<f32>;\n"));
+    }
+    custom14.push_str("fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {\n    var s = default_surface(in_f);\n    var acc = vec3<f32>(0.0);\n");
+    for i in 0..14 {
+        custom14.push_str(&format!("    acc += textureSample(t{i}, sampler_linear_repeat, in_f.uv0).rgb;\n"));
+    }
+    custom14.push_str("    s.base_color = acc;\n    return s;\n}\nfn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) -> vec4<f32> {\n    return vec4<f32>(s.base_color * (0.5 + 0.5 * ctx.time), s.alpha);\n}\n");
+    files.insert("assets/shaders/custom14.wesl".into(), custom14.into_bytes());
+
+    let custom14_res = compile_single_shader_v2(
+        crate::workspace_root(),
+        &files,
+        &ShaderCompileRequestV2::default_only("assets/shaders/custom14.shader.toml"),
+        ShaderTarget::Web,
+    )
+    .expect("CustomForward with 14 material textures must compile using Forward-Lite group0");
+    let custom14_fwd = custom14_res
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "forward")
+        .unwrap();
+    let custom14_groups = effective_layout_groups_v2(&custom14_fwd.role, &custom14_fwd.bindings);
+    assert_eq!(custom14_groups[0].len(), CANONICAL_V2_FORWARD_LITE_GROUP0.len());
+    assert_eq!(custom14_groups[2].len(), 1);
 }
 
 #[test]
@@ -815,8 +950,8 @@ fn assert_deferred_lighting_variants(entry: &ShaderEntry) {
             })
             .count();
         assert!(
-            textures <= 16,
-            "model {sm} requires {textures} sampled textures"
+            textures <= 15,
+            "model {sm} requires {textures} sampled textures (expected <= 15 after SSR extraction)"
         );
     }
 }
