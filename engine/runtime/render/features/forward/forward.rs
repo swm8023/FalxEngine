@@ -393,6 +393,14 @@ impl RenderFeature for ForwardOpaqueFeature {
             mrt,
         )?;
         if let Some(mrt) = mrt {
+            scene.gb_a = Some(mrt.targets()[0]);
+            graph.blackboard_mut().insert(scene.clone());
+            if let Some(chain) = graph
+                .blackboard_mut()
+                .get_mut::<crate::render::features::post::PostChainState>()
+            {
+                chain.gb_a = Some(mrt.targets()[0]);
+            }
             if debug_view_mode == DebugViewMode::Velocity
                 && view.shader_index.has_role("post_debug_velocity")
             {

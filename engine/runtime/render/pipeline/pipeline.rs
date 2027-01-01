@@ -620,6 +620,7 @@ impl PbrRenderer {
                     velocity: None,
                     screen_ao: None,
                     screen_ssr: None,
+                    gb_a: None,
                     opaque_snapshot: None,
                     ssr_history: None,
                     planar_colors: Vec::new(),
@@ -974,6 +975,21 @@ impl PbrRenderer {
             ],
             &mut keys,
         )?;
+        let primary_scene_fmt = primary_scene_color_format(&device.capabilities());
+        for pass in &frame.pbr_passes {
+            let out_fmt = match pass.target.kind {
+                TargetKind::Present => format,
+                TargetKind::Texture => OFFSCREEN,
+            };
+            self.extensions.prewarm(
+                self.pipeline_kind,
+                pass,
+                index,
+                out_fmt,
+                primary_scene_fmt,
+                &mut keys,
+            )?;
+        }
         let empty = &self.cache.fallbacks().empty_layout;
         pipelines.warm_keys(device, shaders, keys, empty, true)
     }
@@ -1042,6 +1058,21 @@ impl PbrRenderer {
                     keys.insert(ui_key);
                 }
             }
+        }
+        let primary_scene_fmt = primary_scene_color_format(&device.capabilities());
+        for pass in &frame.pbr_passes {
+            let out_fmt = match pass.target.kind {
+                TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
+                TargetKind::Texture => OFFSCREEN,
+            };
+            self.extensions.prewarm(
+                self.pipeline_kind,
+                pass,
+                &self.shader_index,
+                out_fmt,
+                primary_scene_fmt,
+                &mut keys,
+            )?;
         }
         let empty_layout = self.cache.fallbacks().empty_layout.clone();
         let ready = {

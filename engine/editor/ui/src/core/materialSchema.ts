@@ -198,7 +198,13 @@ export function hasCompiledVariant(
   if (!shader || shader.variants.length === 0) return false;
   const merged = buildVariantCompileTuple(shader, effectiveKeywords, renderState);
   const primaryPasses = shader.variants.filter(
-    (v) => v.pass === "forward" || v.pass === "gbuffer" || v.role === "forward_opaque" || v.role === "deferred"
+    (v) =>
+      v.pass === "forward" ||
+      v.pass === "gbuffer" ||
+      v.pass === "custom_post" ||
+      v.role === "forward_opaque" ||
+      v.role === "deferred" ||
+      v.role === "custom_post"
   );
   const pool = primaryPasses.length > 0 ? primaryPasses : shader.variants;
   const inferred = shader.inferred_pass_keywords ?? {};
@@ -229,7 +235,13 @@ export function matchActiveVariant(
   if (renderState?.blend === "mask") merged.USE_ALPHA_MASK = true;
   if (renderState) merged.DOUBLE_SIDED = renderState.cull === "none";
   const primaryPasses = shader.variants.filter(
-    (v) => v.pass === "forward" || v.pass === "gbuffer" || v.role === "forward_opaque" || v.role === "deferred"
+    (v) =>
+      v.pass === "forward" ||
+      v.pass === "gbuffer" ||
+      v.pass === "custom_post" ||
+      v.role === "forward_opaque" ||
+      v.role === "deferred" ||
+      v.role === "custom_post"
   );
   const pool = primaryPasses.length > 0 ? primaryPasses : shader.variants;
   let best: ShaderVariantSummary | null = null;
@@ -662,6 +674,8 @@ export interface SelectableShaderOption {
   domain: ShaderDomain;
   hidden: boolean;
   path: string;
+  postStage?: "before_transparency" | "before_tonemap" | "after_tonemap" | null;
+  postOrder?: number;
 }
 
 export interface GroupedShaderOptions {
@@ -674,13 +688,10 @@ const BUILTIN_SURFACE_PATHS = new Set([
   "/engine/shaders/unlit",
 ]);
 
-/**
- * Filters shaders eligible for 3D Material assignment: strictly `domain === "surface" && !hidden`.
- * Excludes system/post_process/ui/skybox/compute and hidden shaders from the material shader picker.
- */
-export function filterSurfaceShaders(
+function filterShadersByDomains(
   shaders: ShaderEntrySchema[],
-  assets: AssetRecord[] = []
+  assets: AssetRecord[],
+  allowedDomains: Set<ShaderDomain>
 ): SelectableShaderOption[] {
   const shaderAssets = assets.filter((a) => a.kind === "ShaderLibrary");
   const assetByUid = new Map(shaderAssets.map((a) => [a.uid, a]));
@@ -691,13 +702,17 @@ export function filterSurfaceShaders(
     seen.add(s.uid);
     const domain: ShaderDomain = s.domain ?? "surface";
     const hidden = Boolean(s.hidden);
-    if (domain !== "surface" || hidden) continue;
+    if (!allowedDomains.has(domain) || hidden) continue;
     const asset = assetByUid.get(s.uid);
     const builtin = Boolean(asset?.builtin || s.path.startsWith("engine/"));
     const rawCat = (s.category ?? "").trim();
     const category = rawCat || (builtin ? "Built-in" : "");
     const displayPath = asset?.packagePath ?? s.path;
-    const label = s.name ? `${s.name} (${displayPath})` : displayPath;
+    const stageSuffix =
+      domain === "post_process" && s.post_stage ? ` · ${s.post_stage}` : "";
+    const label = s.name
+      ? `${s.name} (${displayPath}${stageSuffix})`
+      : `${displayPath}${stageSuffix}`;
     out.push({
       uid: s.uid,
       label,
@@ -706,6 +721,8 @@ export function filterSurfaceShaders(
       domain,
       hidden,
       path: displayPath,
+      postStage: s.post_stage ?? null,
+      postOrder: s.post_order,
     });
   }
 
@@ -719,6 +736,7 @@ export function filterSurfaceShaders(
         continue;
       }
     }
+    if (!allowedDomains.has("surface")) continue;
     out.push({
       uid: asset.uid,
       label: asset.builtin ? `${asset.packagePath} (内置)` : asset.packagePath,
@@ -733,20 +751,52 @@ export function filterSurfaceShaders(
   return out;
 }
 
-/** Groups selectable Surface shaders into Built-in first, then project custom categories. */
+/**
+ * Filters shaders eligible for 3D Surface Material assignment: strictly `domain === "surface" && !hidden`.
+ */
+export function filterSurfaceShaders(
+  shaders: ShaderEntrySchema[],
+  assets: AssetRecord[] = []
+): SelectableShaderOption[] {
+  return filterShadersByDomains(shaders, assets, new Set<ShaderDomain>(["surface"]));
+}
+
+/**
+ * Filters shaders eligible for Material 2.0 authoring: `surface` and non-hidden programmable
+ * `post_process` (`eval_post`) shaders, excluding `system`/`ui`/`skybox`/`compute` and hidden ones.
+ */
+export function filterAssignableMaterialShaders(
+  shaders: ShaderEntrySchema[],
+  assets: AssetRecord[] = []
+): SelectableShaderOption[] {
+  return filterShadersByDomains(
+    shaders,
+    assets,
+    new Set<ShaderDomain>(["surface", "post_process"])
+  );
+}
+
+/** Groups selectable Surface / Post-Process shaders clearly by domain and category. */
 export function groupSurfaceShaders(options: SelectableShaderOption[]): GroupedShaderOptions[] {
   const builtinOpts: SelectableShaderOption[] = [];
-  const customByCategory = new Map<string, SelectableShaderOption[]>();
+  const customSurfaceByCategory = new Map<string, SelectableShaderOption[]>();
+  const postByCategory = new Map<string, SelectableShaderOption[]>();
 
   for (const opt of options) {
-    if (opt.builtin) {
+    if (opt.domain === "post_process") {
+      const cat = opt.category && opt.category !== "Built-in" ? opt.category : "";
+      const groupLabel = cat ? `后处理 (Post-Process) · ${cat}` : "后处理 (Post-Process)";
+      const list = postByCategory.get(groupLabel) ?? [];
+      list.push(opt);
+      postByCategory.set(groupLabel, list);
+    } else if (opt.builtin) {
       builtinOpts.push(opt);
     } else {
       const cat = opt.category && opt.category !== "Built-in" ? opt.category : "";
       const groupLabel = cat ? `工程自定义 · ${cat}` : "工程自定义";
-      const list = customByCategory.get(groupLabel) ?? [];
+      const list = customSurfaceByCategory.get(groupLabel) ?? [];
       list.push(opt);
-      customByCategory.set(groupLabel, list);
+      customSurfaceByCategory.set(groupLabel, list);
     }
   }
 
@@ -755,11 +805,19 @@ export function groupSurfaceShaders(options: SelectableShaderOption[]): GroupedS
     builtinOpts.sort((a, b) => a.label.localeCompare(b.label));
     groups.push({ groupLabel: "内置 (Built-in)", options: builtinOpts });
   }
-  const customKeys = Array.from(customByCategory.keys()).sort((a, b) => a.localeCompare(b));
+  const customKeys = Array.from(customSurfaceByCategory.keys()).sort((a, b) => a.localeCompare(b));
   for (const key of customKeys) {
-    const opts = customByCategory.get(key)!;
+    const opts = customSurfaceByCategory.get(key)!;
+    opts.sort((a, b) => a.label.localeCompare(b.label));
+    groups.push({ groupLabel: key, options: opts });
+  }
+  const postKeys = Array.from(postByCategory.keys()).sort((a, b) => a.localeCompare(b));
+  for (const key of postKeys) {
+    const opts = postByCategory.get(key)!;
     opts.sort((a, b) => a.label.localeCompare(b.label));
     groups.push({ groupLabel: key, options: opts });
   }
   return groups;
 }
+
+export const groupMaterialShaders = groupSurfaceShaders;

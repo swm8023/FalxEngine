@@ -13,8 +13,8 @@ import {
   applyTextureBinding,
   cloneAuthoring,
   detectGhostTextures,
-  filterSurfaceShaders,
-  groupSurfaceShaders,
+  filterAssignableMaterialShaders,
+  groupMaterialShaders,
   isFieldOverridden,
   resetFieldToParent,
   resolveActiveReflection,
@@ -232,14 +232,17 @@ export const MaterialInspector2: React.FC<{
 
   const { authoring, resolved, inheritance_chain, effective_lock_static_switches } = inspection;
   const isChild = Boolean(authoring.parent);
-  const selectableShaders = filterSurfaceShaders(shaderSchemas.shaders, snapshot.assets);
-  const shaderGroups = groupSurfaceShaders(selectableShaders);
+  const selectableShaders = filterAssignableMaterialShaders(shaderSchemas.shaders, snapshot.assets);
+  const shaderGroups = groupMaterialShaders(selectableShaders);
   const currentShaderSelectable = selectableShaders.some((s) => s.uid === resolved.shader_uid);
   const currentShaderSchema = shaderSchemas.shaders.find((s) => s.uid === resolved.shader_uid);
-  const nonSurfaceWarning =
+  const currentDomain = currentShaderSchema?.domain ?? shader?.domain ?? "surface";
+  const isPostProcess = currentDomain === "post_process";
+  const nonAssignableWarning =
     !currentShaderSelectable &&
     Boolean(currentShaderSchema) &&
-    ((currentShaderSchema?.domain ?? "surface") !== "surface" || Boolean(currentShaderSchema?.hidden));
+    ((currentDomain !== "surface" && currentDomain !== "post_process") ||
+      Boolean(currentShaderSchema?.hidden));
   const asset = snapshot.assets.find((a) => a.uid === uid);
   const activeError = shaderErrors[resolved.shader_uid];
   const switchesLocked = effective_lock_static_switches || Boolean(shader?.lock_static_switches);
@@ -368,7 +371,7 @@ export const MaterialInspector2: React.FC<{
   const shaderChoices = shaderGroups.flatMap((group) =>
     group.options.map((s) => ({
       value: s.uid,
-      label: s.label,
+      label: `[${group.groupLabel}] ${s.label}`,
     }))
   );
   const fallbackShaderPlaceholder = !currentShaderSelectable
@@ -435,19 +438,29 @@ export const MaterialInspector2: React.FC<{
         if (!surfaceHeaderMatched) return null;
         return (
           <ComponentCard
-            title="Surface Options"
-            subtitle="表面与继承"
-            icon="sliders"
+            title={isPostProcess ? "Post-Process Options" : "Surface Options"}
+            subtitle={isPostProcess ? "后处理与继承" : "表面与继承"}
+            icon={isPostProcess ? "sparkles" : "sliders"}
             accentColor="var(--kind-material)"
-            badge={isChild ? "Instance" : "Master"}
+            badge={
+              isPostProcess
+                ? `${isChild ? "Instance" : "Post"} · ${currentShaderSchema?.post_stage ?? "before_tonemap"} #${currentShaderSchema?.post_order ?? 100}`
+                : isChild
+                ? "Instance"
+                : "Master"
+            }
             defaultCollapsed={embedded}
             forceExpanded={Boolean(mq)}
           >
-            {(!mq || "surface options shader 着色器 表面 继承".includes(mq)) && (
+            {(!mq || "surface options post process shader 着色器 表面 后处理 继承".includes(mq)) && (
               <PropertyRow
                 label="Shader"
                 fieldKey="shader"
-                description="母材质绑定的 2.0 Surface Shader；子材质实例自动继承母材质 Shader。"
+                description={
+                  isPostProcess
+                    ? "母材质绑定的 2.0 后处理 Shader（eval_post）；可挂载在相机后处理栈或 Volume custom_post 组中，不可赋给 3D 网格槽位。"
+                    : "母材质绑定的 2.0 Surface 或 Post-Process Shader；子材质实例自动继承母材质 Shader。"
+                }
                 showDescription={showDescriptions}
               >
                 <SelectInput
@@ -467,10 +480,10 @@ export const MaterialInspector2: React.FC<{
               </PropertyRow>
             )}
 
-            {nonSurfaceWarning && (
+            {nonAssignableWarning && (
               <div role="alert" className="prop-diagnostic warn">
                 <span>
-                  当前材质引用了非 Surface 或隐藏着色器（domain={currentShaderSchema?.domain ?? "unknown"}），请从上方列表切换为合法 Surface Shader。
+                  当前材质引用了不可分配或隐藏着色器（domain={currentShaderSchema?.domain ?? "unknown"}），请从上方列表切换为合法 Surface 或 Post-Process Shader。
                 </span>
               </div>
             )}
@@ -585,7 +598,7 @@ export const MaterialInspector2: React.FC<{
               />
             )}
 
-            {showRS("blend 混合模式 opaque mask transparent alpha") && (
+            {!isPostProcess && showRS("blend 混合模式 opaque mask transparent alpha") && (
               <PropertyRow
                 label="混合模式"
                 fieldKey="render_state.blend"
@@ -604,7 +617,7 @@ export const MaterialInspector2: React.FC<{
               </PropertyRow>
             )}
 
-            {showRS("cull 面剔除 背面 正面 双面") && (
+            {!isPostProcess && showRS("cull 面剔除 背面 正面 双面") && (
               <PropertyRow
                 label="面剔除"
                 fieldKey="render_state.cull"
@@ -623,7 +636,7 @@ export const MaterialInspector2: React.FC<{
               </PropertyRow>
             )}
 
-            {showRS("depth_write 深度写入 zwrite") && (
+            {!isPostProcess && showRS("depth_write 深度写入 zwrite") && (
               <PropertyRow
                 label="深度写入"
                 fieldKey="render_state.depth_write"
@@ -640,7 +653,7 @@ export const MaterialInspector2: React.FC<{
               </PropertyRow>
             )}
 
-            {showRS("depth_test 深度比较 ztest") && (
+            {!isPostProcess && showRS("depth_test 深度比较 ztest") && (
               <PropertyRow
                 label="深度比较"
                 fieldKey="render_state.depth_test"
@@ -659,7 +672,7 @@ export const MaterialInspector2: React.FC<{
               </PropertyRow>
             )}
 
-            {showRS("queue_offset 队列偏移 sort") && (
+            {!isPostProcess && showRS("queue_offset 队列偏移 sort") && (
               <PropertyRow
                 label="队列偏移"
                 fieldKey="render_state.queue_offset"

@@ -610,6 +610,53 @@ impl GpuResourceCache {
         Ok(built)
     }
 
+    /// Builds a `@group(1)` Material BindGroup with transient parameter overrides (e.g. Volume
+    /// `custom_post` blended `tint`/`intensity`), storing the overridden bytes in a stable
+    /// `MaterialHeap` slot keyed by `override_uid` so shared material assets stay untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn material_v2_group_with_overrides(
+        &mut self,
+        device: &dyn gpu::Device,
+        store: &AssetStore,
+        override_uid: AssetUid,
+        asset: &ResolvedMaterialV2,
+        material_layout: &MaterialLayout,
+        group1_layout: &gpu::BindGroupLayout,
+        group1_bindings: &[Binding],
+    ) -> Result<(gfx::Bindings, u32, u32)> {
+        let needs_heap = group1_bindings
+            .iter()
+            .any(|b| matches!(b.kind, BindingKind::Storage { .. } | BindingKind::Uniform));
+        let (qword_offset, heap_binding) = if needs_heap {
+            let packed = material_layout.pack_material_bytes(&asset.params);
+            let mut h = crate::foundation::binary::Blake3::new();
+            h.update(&packed);
+            let content_ver = u64::from_le_bytes(h.finalize()[..8].try_into().unwrap());
+            let qword_offset = self.materials.sync_material_bytes(
+                override_uid,
+                content_ver,
+                material_layout.layout_hash,
+                &packed,
+            );
+            let (heap_buf, heap_gen) = self
+                .flush_material_heap(device)?
+                .ok_or_else(|| Error("MaterialHeap not allocated".into()))?;
+            (qword_offset, Some((heap_buf, heap_gen)))
+        } else {
+            (0u32, None)
+        };
+        self.material_v2_group_presynced(
+            device,
+            store,
+            asset,
+            qword_offset,
+            heap_binding.as_ref(),
+            material_layout,
+            group1_layout,
+            group1_bindings,
+        )
+    }
+
     /// Reflection-driven `@group(1)` Material BindGroup builder & cache reusing an already-synced
     /// `ResolvedMaterialV2` and once-flushed `MaterialHeap` buffer (zero redundant heap sync/flush).
     #[allow(clippy::too_many_arguments)]

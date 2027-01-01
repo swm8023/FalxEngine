@@ -198,3 +198,47 @@ test("debugger uses typed paths and lossless live handles, cancels sampling on c
   t.mock.timers.tick(1000);
   assert.equal(samples, 3);
 });
+
+test("isVolumeFieldVisible hides custom_post overrides and disabled post subfields unless toggled or searched", () => {
+  const customDef = {
+    key: { native: "engine.post_custom" },
+    version: 1,
+    fields: [
+      { key: "material", default: { resource: "" }, semantic: "post_material" },
+      { key: "weight", default: { float: 0 }, min: 0, max: 1 },
+      { key: "tint_override", default: { bool: false } },
+      { key: "tint", default: { color: [1, 1, 1] } },
+      { key: "intensity_override", default: { bool: false } },
+      { key: "intensity", default: { float: 1 } },
+    ],
+  };
+  const groupOff = { id: "custom_post", type_key: customDef.key, version: 1, fields: [] };
+  assert.equal(author.inferVolumeResourceKind(customDef.fields[0]), "Material");
+  assert.equal(author.isVolumeFieldVisible(customDef.fields[3], customDef, groupOff, ""), false);
+  assert.equal(author.isVolumeFieldVisible(customDef.fields[5], customDef, groupOff, ""), false);
+  assert.equal(author.isVolumeFieldVisible(customDef.fields[3], customDef, groupOff, "tint"), true);
+
+  const groupOn = {
+    ...groupOff,
+    fields: [{ key: "tint_override", enabled: true, source: { constant: { bool: true } } }],
+  };
+  assert.equal(author.isVolumeFieldVisible(customDef.fields[3], customDef, groupOn, ""), true);
+  assert.equal(author.isVolumeFieldVisible(customDef.fields[5], customDef, groupOn, ""), false);
+
+  const fogDef = {
+    key: { native: "engine.post_fog" },
+    version: 1,
+    fields: [
+      { key: "fog", default: { bool: false } },
+      { key: "fog_density", default: { float: 0.01 } },
+    ],
+  };
+  const fogDisabled = {
+    id: "fog",
+    type_key: fogDef.key,
+    version: 1,
+    fields: [{ key: "fog", enabled: true, source: { constant: { bool: false } } }],
+  };
+  assert.equal(author.isVolumeFieldVisible(fogDef.fields[1], fogDef, fogDisabled, ""), false);
+  assert.equal(author.isVolumeFieldVisible(fogDef.fields[1], fogDef, fogDisabled, "density"), true);
+});

@@ -628,3 +628,95 @@ fn falx_extra_fs(v: FalxExtraVarying, @builtin(front_facing) front_facing: bool)
 
     passes
 }
+
+/// Synthesizes the single fullscreen `custom_post` pass wrapper for a programmable
+/// `@shader(domain(post_process))` shader declaring `fn eval_post(in_p: PostIn, mat: MaterialParams) -> vec4<f32>`.
+///
+/// Only samples optional `PostIn` inputs (`depth`, `linear_depth`, `world_pos`, `velocity`) when
+/// the user shader actually references them, so WESL/Naga DCE strips unused `@group(0)` textures.
+pub fn synthesize_post_passes(
+    parsed: &ParsedSurfaceShader,
+    user_module_path: &str,
+) -> Vec<SynthesizedPass> {
+    let usage = parsed.post_inputs;
+    let mut input_imports = vec!["post_dispatch", "post_sample_scene"];
+    let mut common_imports = vec!["Screen", "fullscreen_vertex", "PostIn", "make_post_in"];
+    if usage.reads_depth {
+        input_imports.push("post_sample_depth");
+    }
+    if usage.reads_linear_depth {
+        common_imports.push("view_depth");
+    }
+    if usage.reads_world_pos {
+        common_imports.push("unproject");
+    }
+    if usage.reads_velocity {
+        input_imports.push("post_sample_velocity");
+    }
+
+    let depth_stmt = if usage.reads_depth {
+        "    let depth_val = post_sample_depth(v.uv);\n"
+    } else {
+        "    let depth_val = 1.0;\n"
+    };
+    let linear_depth_stmt = if usage.reads_linear_depth {
+        "    let lin_depth_val = view_depth(depth_val, post_dispatch.inv_vp, post_dispatch.near_far_time_weight.xy);\n"
+    } else {
+        "    let lin_depth_val = post_dispatch.near_far_time_weight.y;\n"
+    };
+    let world_pos_stmt = if usage.reads_world_pos {
+        "    let world_pos_val = unproject(v.uv, depth_val, post_dispatch.inv_vp);\n"
+    } else {
+        "    let world_pos_val = vec3<f32>(0.0);\n"
+    };
+    let velocity_stmt = if usage.reads_velocity {
+        "    let velocity_val = post_sample_velocity(v.uv);\n"
+    } else {
+        "    let velocity_val = vec2<f32>(0.0);\n"
+    };
+
+    let post_wesl = format!(
+        r#"import falx::post_common::{{{common}}};
+import falx::post_inputs::{{{inputs}}};
+import {user_module_path};
+
+@vertex
+fn falx_post_vs(@builtin(vertex_index) vertex_index: u32) -> Screen {{
+    return fullscreen_vertex(vertex_index);
+}}
+
+@fragment
+fn falx_post_fs(v: Screen) -> @location(0) vec4<f32> {{
+    let base_color = post_sample_scene(v.uv);
+    let mat = {user_module_path}::falx_load_material(post_dispatch.material_flags.x);
+    let weight = clamp(post_dispatch.near_far_time_weight.w, 0.0, 1.0);
+{depth_stmt}{linear_depth_stmt}{world_pos_stmt}{velocity_stmt}    let in_p = make_post_in(
+        v.uv,
+        vec2<u32>(v.position.xy),
+        post_dispatch.size_inv_size.xy,
+        post_dispatch.size_inv_size.zw,
+        base_color,
+        depth_val,
+        lin_depth_val,
+        world_pos_val,
+        velocity_val,
+        post_dispatch.near_far_time_weight.z,
+        weight,
+    );
+    let raw_out = {user_module_path}::eval_post(in_p, mat);
+    return vec4<f32>(mix(base_color.rgb, raw_out.rgb, weight), base_color.a);
+}}
+"#,
+        common = common_imports.join(", "),
+        inputs = input_imports.join(", "),
+    );
+
+    vec![SynthesizedPass {
+        pass_name: "custom_post".into(),
+        role: "custom_post".into(),
+        vertex_entry: "falx_post_vs".into(),
+        fragment_entry: Some("falx_post_fs".into()),
+        wrapper_wesl: post_wesl,
+        default_render_state: MaterialRenderState::default(),
+    }]
+}

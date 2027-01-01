@@ -7,7 +7,7 @@ use super::{
 use crate::render::features::{
     forward::{ForwardOpaqueFeature, OpaqueSnapshotFeature, PrePassFeature, TransparentFeature},
     planar::PlanarFeature,
-    post::PostPreAoFeature,
+    post::{CUSTOM_POST_BEFORE_TRANSPARENCY, PostPreAoFeature},
     shadow::ShadowFeature,
     skybox::SkyboxFeature,
     ui::UiRenderFeature,
@@ -28,6 +28,7 @@ impl MainPbrPipeline {
                 &[
                     Builtin(&ForwardOpaqueFeature),
                     Builtin(&SkyboxFeature),
+                    Builtin(&CUSTOM_POST_BEFORE_TRANSPARENCY),
                     Extensions(AfterOpaque),
                     Builtin(&OpaqueSnapshotFeature),
                     Builtin(&TransparentFeature),

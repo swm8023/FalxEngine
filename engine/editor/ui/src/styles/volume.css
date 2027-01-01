@@ -106,6 +106,12 @@
 #volume-panel .vol-field[data-enabled="true"] strong { color: var(--kind-scene); }
 .vol-vector { gap: 4px; }
 #volume-panel .vol-vector input[type="number"] { width: 70px; padding-inline: 4px; }
+.vol-control { flex: 1; min-width: 120px; max-width: 340px; }
+.vol-slider-wrap { min-width: 210px; max-width: 380px; }
+.vol-color-wrap { min-width: 140px; max-width: 240px; }
+#volume-panel .drag-num { max-width: 140px; }
+#volume-panel .vol-vector .drag-num { width: 92px; }
+#volume-panel .prop-slider input[type="number"] { width: 64px; }
 .vol-resource { min-width: 0; width: min(100%, 310px); }
 .vol-resource > input { width: 100%; margin-top: 3px; }
 .vol-swatch, .vol-gradient {

@@ -592,3 +592,75 @@ fn custom_pass_tag_extension_compiles_on_demand_and_submits_draws() {
         "PassTag::Custom('custom_outline') must compile on demand and submit draws without silent drop"
     );
 }
+
+#[test]
+fn feature_extensions_invoke_prewarm_and_allow_controlled_uniform_allocation() {
+    use crate::render::graph::GpuUniform;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, GpuUniform)]
+    struct ExtParamsGpu {
+        tint: [f32; 4],
+    }
+
+    struct PrewarmProbeExt {
+        prewarm_calls: Arc<AtomicUsize>,
+        alloc_ok: Arc<AtomicUsize>,
+    }
+
+    impl RenderFeature for PrewarmProbeExt {
+        fn name(&self) -> &'static str {
+            "PrewarmProbeExt"
+        }
+
+        fn prewarm(
+            &self,
+            _pass: &crate::render::pbr::PbrPass,
+            _shader_index: &crate::render::shader::ShaderIndex,
+            _output_format: gfx::Format,
+            _scene_color_format: gfx::Format,
+            _keys: &mut std::collections::HashSet<crate::render::shader::PipelineKey>,
+        ) -> Result<()> {
+            self.prewarm_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn add_passes<'g, 'e, 'v>(
+            &self,
+            _graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+            view: &mut ViewBuildContext<'v>,
+        ) -> Result<()> {
+            let _buf = view.alloc_uniform_pod(&ExtParamsGpu {
+                tint: [1.0, 0.5, 0.25, 1.0],
+            })?;
+            self.alloc_ok.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let prewarm_calls = Arc::new(AtomicUsize::new(0));
+    let alloc_ok = Arc::new(AtomicUsize::new(0));
+    let lib = storage_shader_library();
+    let mut renderer = PbrRenderer::default();
+    let mut dev = FakeDevice::default_wgpu_like();
+    renderer
+        .extensions
+        .insert(
+            PipelineKind::MainPbr,
+            FeaturePoint::BeforePost,
+            PrewarmProbeExt {
+                prewarm_calls: prewarm_calls.clone(),
+                alloc_ok: alloc_ok.clone(),
+            },
+        )
+        .unwrap();
+    let frame = Frame {
+        number: 1,
+        pbr_passes: vec![make_test_pass(1, 708, false, false)],
+        ui_passes: Vec::new(),
+    };
+    assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
+    assert_eq!(prewarm_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(alloc_ok.load(Ordering::Relaxed), 1);
+}

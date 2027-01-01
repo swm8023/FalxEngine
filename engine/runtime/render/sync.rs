@@ -92,10 +92,12 @@ pub struct SceneDelta {
     pub render_states: Vec<RenderStateDelta>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RenderCamera {
     pub orthographic_height: Option<f32>,
     pub post_process: super::PostProcessSettings,
+    pub global_params: GlobalRenderParams,
+    pub custom_post_passes: Vec<crate::environment::render_params::CustomPostEntry>,
     pub view_key: u64,
     pub dt: f32,
     pub pose: CameraPose,

@@ -77,6 +77,7 @@ mod tests {
             shadow_map_size: 256,
             environment: Default::default(),
             global_params: Default::default(),
+            custom_post_passes: Vec::new(),
             baked_light_occlusion: Default::default(),
             lights: Vec::new(),
             objects: Default::default(),

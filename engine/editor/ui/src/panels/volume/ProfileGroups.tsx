@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { useEditorStore } from "@/core/editorStore";
 import type { ProfileField, VolumeBridge, VolumeCatalog, VolumeDefinition, VolumeField,
   VolumeGroup, VolumeProfile } from "@/core/volume";
-import { editField, kindOf, newGroup, typeId, valueText } from "@/core/volumeAuthoring";
+import { editField, isVolumeFieldVisible, kindOf, newGroup, typeId, valueText } from "@/core/volumeAuthoring";
 import { Matching } from "./DefinitionEditor";
 import { Numeric, SourceEditor } from "./ValueEditor";
 
@@ -12,24 +12,34 @@ function fits(entry: ProfileField, field: VolumeField) {
     : entry.source.track.keys.every(k => kindOf(k.value) === kind);
 }
 
-function GroupFields({ definition, group, change }: {
-  definition: VolumeDefinition; group: VolumeGroup; change: (next: VolumeGroup) => void;
+function GroupFields({ definition, group, change, onPreview, onCancel }: {
+  definition: VolumeDefinition;
+  group: VolumeGroup;
+  change: (next: VolumeGroup) => void;
+  onPreview?: (next: VolumeGroup) => void;
+  onCancel?: () => void;
 }) {
   const [search, setSearch] = useState("");
   const entries = new Map(group.fields.map(f => [f.key, f]));
-  const fields = definition.fields.filter(f =>
+  const matching = definition.fields.filter(f =>
     [f.key, f.display_name, f.semantic].some(s => s?.toLowerCase().includes(search.trim().toLowerCase())));
-  function patch(field: VolumeField, update: Partial<ProfileField>) {
+  const fields = matching.filter(f => isVolumeFieldVisible(f, definition, group, search));
+  const hiddenCount = matching.length - fields.length;
+  function patch(field: VolumeField, update: Partial<ProfileField>, preview = false) {
     const next = structuredClone(group);
     editField(next, field, update);
-    change(next);
+    if (preview && onPreview) onPreview(next);
+    else change(next);
   }
   const remove = (key: string) => change({ ...group, fields: group.fields.filter(f => f.key !== key) });
   return <>
     <div className="vol-row">
       <input type="search" aria-label={group.id + " 搜索字段"} placeholder="键、名称或语义" value={search}
         onChange={e => setSearch(e.target.value)} />
-      <small>覆盖 {group.fields.filter(f => f.enabled).length} / {definition.fields.length} · 关闭后保留编辑值并继承下层</small>
+      <small>
+        覆盖 {group.fields.filter(f => f.enabled).length} / {definition.fields.length}
+        {hiddenCount > 0 ? ` · 已按条件隐藏 ${hiddenCount} 项` : ""} · 关闭后保留编辑值并继承下层
+      </small>
     </div>
     {group.fields.map(entry => {
       const meta = definition.fields.find(f => f.key === entry.key);
@@ -62,7 +72,9 @@ function GroupFields({ definition, group, change }: {
         </div>
         <div>
           <SourceEditor field={field} name={name} source={entry?.source ?? { constant: field.default }}
-            change={source => patch(field, { source, enabled: entry?.enabled ?? true })} />
+            change={source => patch(field, { source, enabled: entry?.enabled ?? true })}
+            onPreview={onPreview ? (source => patch(field, { source, enabled: entry?.enabled ?? true }, true)) : undefined}
+            onCancel={onCancel} />
           <small>定义默认值 {valueText(field.default)}{!entry?.enabled && " · 继承下层"}</small>
           {entry && <button className="btn xs ghost" aria-label={"清除 " + name + " 编辑值"}
             onClick={() => remove(field.key)}>清除编辑值</button>}
@@ -75,9 +87,11 @@ function GroupFields({ definition, group, change }: {
 type GroupProps = {
   catalog: VolumeCatalog; api: VolumeBridge; types: Map<string, VolumeDefinition>;
   profile: VolumeProfile; change: (next: VolumeProfile) => void;
+  onPreview?: (next: VolumeProfile) => void;
+  onCancel?: () => void;
 };
 
-export function ProfileGroups({ catalog, api, types, profile, change }: GroupProps) {
+export function ProfileGroups({ catalog, api, types, profile, change, onPreview, onCancel }: GroupProps) {
   const [key, setKey] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState("");
@@ -121,6 +135,9 @@ export function ProfileGroups({ catalog, api, types, profile, change }: GroupPro
       const id = typeId(group.type_key);
       const type = types.get(id);
       const update = (next: VolumeGroup) => change({ ...profile, groups: groups.map((g, index) => index === i ? next : g) });
+      const previewGroup = onPreview
+        ? (next: VolumeGroup) => onPreview({ ...profile, groups: groups.map((g, index) => index === i ? next : g) })
+        : undefined;
       return <details open className="vol-box" key={i + id}>
         <summary>{group.id} · {type?.display_name || id} · v{group.version}</summary>
         <div className="vol-row">
@@ -135,7 +152,7 @@ export function ProfileGroups({ catalog, api, types, profile, change }: GroupPro
         {type ? <>
           {catalog.definitions.some(d => typeId(d.key) === id) &&
             <Matching api={api} group={group.id} catalog={catalog} definition={type} />}
-          <GroupFields definition={type} group={group} change={update} />
+          <GroupFields definition={type} group={group} change={update} onPreview={previewGroup} onCancel={onCancel} />
         </> : <div role="alert">未找到定义 {id}，请恢复定义或移除参数组</div>}
       </details>;
     })}

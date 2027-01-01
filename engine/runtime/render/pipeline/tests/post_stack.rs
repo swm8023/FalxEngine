@@ -1840,3 +1840,223 @@ fn mixed_full_and_forward_lite_draws_in_same_forward_list_validate_bind_groups()
         .validate_last_submission_bind_groups()
         .expect("mixed Full Forward + Forward-Lite list must bind matching @group(0) layouts per draw");
 }
+
+#[test]
+fn custom_post_feature_executes_all_three_stages_in_order_and_skips_zero_weight() {
+    use crate::environment::render_params::CustomPostEntry;
+    use crate::fileloader::{
+        material_v2::{MaterialRenderState, ParamValue, ResolvedMaterialV2},
+        shader::{Binding, BindingKind, Stage},
+        shader_v2::{
+            CompiledVariant, MaterialLayout, ParamDeclInput, ParamType, PostStage,
+            ShaderCapabilities, ShaderDomain, ShaderEntry, compute_variant_key_hash,
+        },
+        uid::AssetUid,
+    };
+
+    let mut lib = stack_library();
+    let mk_post_shader = |uid: AssetUid, name: &str, stage: PostStage, order: i32| {
+        let layout = MaterialLayout::build(
+            &[
+                ParamDeclInput {
+                    name: "tint".into(),
+                    ty: ParamType::Vec4,
+                    default_value: ParamValue::Vec4([1.0, 0.5, 0.25, 1.0]),
+                },
+                ParamDeclInput {
+                    name: "intensity".into(),
+                    ty: ParamType::F32,
+                    default_value: ParamValue::F32(0.5),
+                },
+            ],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let ro_storage = BindingKind::Storage { read_only: true };
+        ShaderEntry {
+            uid,
+            path: format!("assets/shaders/{name}.shader.toml"),
+            name: name.into(),
+            domain: ShaderDomain::PostProcess,
+            hidden: false,
+            post_stage: Some(stage),
+            post_order: order,
+            layout,
+            variants: vec![CompiledVariant {
+                pass: "custom_post".into(),
+                role: "custom_post".into(),
+                variant_key_hash: compute_variant_key_hash("custom_post", &BTreeMap::new(), None),
+                values: BTreeMap::new(),
+                bindings: vec![
+                    Binding {
+                        group: 0,
+                        binding: 1,
+                        name: "post_dispatch".into(),
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Fragment],
+                        fields: Vec::new(),
+                        minimum_size: Some(112),
+                    },
+                    Binding {
+                        group: 0,
+                        binding: 2,
+                        name: "scene_color".into(),
+                        kind: BindingKind::Texture2D,
+                        stages: vec![Stage::Fragment],
+                        fields: Vec::new(),
+                        minimum_size: None,
+                    },
+                    Binding {
+                        group: 0,
+                        binding: 14,
+                        name: "sampler_linear_clamp".into(),
+                        kind: BindingKind::Sampler,
+                        stages: vec![Stage::Fragment],
+                        fields: Vec::new(),
+                        minimum_size: None,
+                    },
+                    Binding {
+                        group: 1,
+                        binding: 0,
+                        name: "material_heap".into(),
+                        kind: ro_storage,
+                        stages: vec![Stage::Fragment],
+                        fields: Vec::new(),
+                        minimum_size: None,
+                    },
+                ],
+                stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+                capabilities: ShaderCapabilities::default(),
+                default_render_state: MaterialRenderState::default(),
+            }],
+            ..Default::default()
+        }
+    };
+
+    let s_bt = AssetUid::deterministic("test.cp", "before_trans");
+    let s_tm_hi = AssetUid::deterministic("test.cp", "before_tm_200");
+    let s_tm_lo = AssetUid::deterministic("test.cp", "before_tm_50");
+    let s_at = AssetUid::deterministic("test.cp", "after_tm");
+    lib.shaders.push(mk_post_shader(s_bt, "BeforeTrans", PostStage::BeforeTransparency, 10));
+    lib.shaders.push(mk_post_shader(s_tm_hi, "BeforeTM200", PostStage::BeforeTonemap, 200));
+    lib.shaders.push(mk_post_shader(s_tm_lo, "BeforeTM50", PostStage::BeforeTonemap, 50));
+    lib.shaders.push(mk_post_shader(s_at, "AfterTM", PostStage::AfterTonemap, 100));
+
+    let make_mat = |shader_uid: AssetUid| -> ResolvedMaterialV2 {
+        ResolvedMaterialV2 {
+            shader_uid,
+            parent_uid: None,
+            lock_static_switches: false,
+            effective_compile_key: ResolvedMaterialV2::compute_compile_key(
+                shader_uid,
+                &BTreeMap::new(),
+                MaterialRenderState::default(),
+            ),
+            render_state: MaterialRenderState::default(),
+            keywords: BTreeMap::new(),
+            params: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+        }
+    };
+    let m_bt = AssetUid::deterministic("test.cp.mat", "bt");
+    let m_tm_hi = AssetUid::deterministic("test.cp.mat", "tm_hi");
+    let m_tm_lo = AssetUid::deterministic("test.cp.mat", "tm_lo");
+    let m_at = AssetUid::deterministic("test.cp.mat", "at");
+
+    // 1. Zero-weight entries must execute ZERO custom post passes (zero RT/pass overhead).
+    let mut pass_zero = make_test_pass(1, 1, false, false);
+    pass_zero.assets.upsert_material(m_bt, Arc::new(make_mat(s_bt)));
+    pass_zero.assets.upsert_material(m_at, Arc::new(make_mat(s_at)));
+    pass_zero.custom_post_passes = vec![
+        CustomPostEntry { material: m_bt, weight: 0.0, param_overrides: Vec::new() },
+        CustomPostEntry { material: m_at, weight: 0.0, param_overrides: Vec::new() },
+    ];
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame { number: 1, pbr_passes: vec![pass_zero], ui_passes: Vec::new() }
+            )
+            .unwrap()
+    );
+    device.validate_last_submission_bind_groups().unwrap();
+    let snap_zero = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    let zero_names: Vec<&str> = snap_zero.passes.iter().map(|p| p.name.as_str()).collect();
+    assert!(
+        !zero_names.iter().any(|n| n.contains("CustomPost_")),
+        "weight == 0.0 must skip all custom post passes, got {zero_names:?}"
+    );
+
+    // 2. Active entries across all 3 stages (native post disabled -> ToneMap -> AfterTonemap -> Output).
+    let mut pass_no_post = make_test_pass(2, 2, false, false);
+    pass_no_post.assets.upsert_material(m_bt, Arc::new(make_mat(s_bt)));
+    pass_no_post.assets.upsert_material(m_tm_hi, Arc::new(make_mat(s_tm_hi)));
+    pass_no_post.assets.upsert_material(m_tm_lo, Arc::new(make_mat(s_tm_lo)));
+    pass_no_post.assets.upsert_material(m_at, Arc::new(make_mat(s_at)));
+    pass_no_post.custom_post_passes = vec![
+        CustomPostEntry { material: m_bt, weight: 0.5, param_overrides: Vec::new() },
+        // Deliberately push order 200 before order 50 to assert sorting by post_order
+        CustomPostEntry { material: m_tm_hi, weight: 0.8, param_overrides: Vec::new() },
+        CustomPostEntry {
+            material: m_tm_lo,
+            weight: 1.0,
+            param_overrides: vec![("tint".into(), ParamValue::Vec4([0.2, 0.4, 0.8, 1.0]))],
+        },
+        CustomPostEntry { material: m_at, weight: 0.75, param_overrides: Vec::new() },
+    ];
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame { number: 2, pbr_passes: vec![pass_no_post], ui_passes: Vec::new() }
+            )
+            .unwrap()
+    );
+    device
+        .validate_last_submission_bind_groups()
+        .expect("custom post passes with @group(0)+@group(1) MaterialHeap must validate");
+    let snap_active = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    let names: Vec<&str> = snap_active.passes.iter().map(|p| p.name.as_str()).collect();
+    let idx_bt = names.iter().position(|n| n.contains("CustomPost_before_transparency_0")).expect("missing BeforeTransparency");
+    let idx_tm0 = names.iter().position(|n| n.contains("CustomPost_before_tonemap_0")).expect("missing BeforeTonemap 0");
+    let idx_tm1 = names.iter().position(|n| n.contains("CustomPost_before_tonemap_1")).expect("missing BeforeTonemap 1");
+    let idx_tonemap = names.iter().position(|n| n.ends_with("ToneMap")).expect("missing ToneMap");
+    let idx_at = names.iter().position(|n| n.contains("CustomPost_after_tonemap_0")).expect("missing AfterTonemap");
+    assert!(idx_bt < idx_tm0 && idx_tm0 < idx_tm1 && idx_tm1 < idx_tonemap && idx_tonemap < idx_at, "order={names:?}");
+
+    // 3. Active entries with native PostProcess enabled (ColorGrading -> AfterTonemap -> PostFinal).
+    let mut pass_with_post = make_test_pass(3, 3, false, false);
+    pass_with_post.post_process.bloom = true;
+    pass_with_post.assets.upsert_material(m_tm_lo, Arc::new(make_mat(s_tm_lo)));
+    pass_with_post.assets.upsert_material(m_at, Arc::new(make_mat(s_at)));
+    pass_with_post.custom_post_passes = vec![
+        CustomPostEntry { material: m_tm_lo, weight: 0.9, param_overrides: Vec::new() },
+        CustomPostEntry { material: m_at, weight: 0.5, param_overrides: Vec::new() },
+    ];
+    assert!(
+        renderer
+            .draw(
+                &mut device,
+                PbrShaders::web(&lib),
+                &Frame { number: 3, pbr_passes: vec![pass_with_post], ui_passes: Vec::new() }
+            )
+            .unwrap()
+    );
+    device
+        .validate_last_submission_bind_groups()
+        .expect("custom post passes inside full PostProcess chain must validate");
+    let snap_full = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    let full_names: Vec<&str> = snap_full.passes.iter().map(|p| p.name.as_str()).collect();
+    let f_btm = full_names.iter().position(|n| n.contains("CustomPost_before_tonemap_0")).unwrap();
+    let f_color = full_names.iter().position(|n| n.ends_with("ColorGrading")).unwrap();
+    let f_atm = full_names.iter().position(|n| n.contains("CustomPost_after_tonemap_0")).unwrap();
+    let f_final = full_names.iter().position(|n| n.ends_with("PostFinal")).unwrap();
+    assert!(f_btm < f_color && f_color < f_atm && f_atm < f_final, "full_order={full_names:?}");
+}

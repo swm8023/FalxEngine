@@ -133,3 +133,59 @@ public fn inside_length(
     let t = abs(wall - eye) / max(abs(ray), vec3<f32>(1e-7));
     return min(distance, min(t.x, min(t.y, t.z)));
 }
+
+// Per-dispatch uniform payload for programmable `domain(post_process)` (`eval_post`) shaders.
+// Exact byte size: 112 bytes (std140 aligned; validated against `PostDispatchGpu`).
+public struct PostDispatch {
+    inv_vp: mat4x4<f32>,
+    // xy = target size in pixels, zw = 1.0 / target size
+    size_inv_size: vec4<f32>,
+    // x = camera near, y = camera far, z = elapsed time, w = effective blend weight [0..1]
+    near_far_time_weight: vec4<f32>,
+    // x = material_qword_offset in MaterialHeap, y = has_depth, z = has_velocity, w = has_gbuffer
+    material_flags: vec4<u32>,
+};
+
+// Fragment input contract handed to user `fn eval_post(in_p: PostIn, mat: MaterialParams) -> vec4<f32>`.
+public struct PostIn {
+    uv: vec2<f32>,
+    pixel: vec2<u32>,
+    size: vec2<f32>,
+    inv_size: vec2<f32>,
+    scene_color: vec4<f32>,
+    depth: f32,
+    linear_depth: f32,
+    world_pos: vec3<f32>,
+    velocity: vec2<f32>,
+    time: f32,
+    weight: f32,
+};
+
+public fn make_post_in(
+    uv: vec2<f32>,
+    pixel: vec2<u32>,
+    size: vec2<f32>,
+    inv_size: vec2<f32>,
+    scene_color: vec4<f32>,
+    depth: f32,
+    linear_depth: f32,
+    world_pos: vec3<f32>,
+    velocity: vec2<f32>,
+    time: f32,
+    weight: f32,
+) -> PostIn {
+    return PostIn(
+        uv,
+        pixel,
+        size,
+        inv_size,
+        scene_color,
+        depth,
+        linear_depth,
+        world_pos,
+        velocity,
+        time,
+        weight,
+    );
+}
+

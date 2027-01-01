@@ -957,3 +957,55 @@ pub struct AnimatorSpec {
     #[serde(default = "default_true")]
     pub looping: bool,
 }
+
+/// Single entry inside a camera/view `PostProcessStack` referencing a `domain(post_process)` material.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PostProcessStackEntry {
+    pub material: AssetUid,
+    #[serde(default = "default_one")]
+    pub weight: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for PostProcessStackEntry {
+    fn default() -> Self {
+        Self {
+            material: AssetUid::NIL,
+            weight: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+/// 挂载在相机或视图实体上的自定义后处理材质栈（按 `post_order` 与栈序链式执行）
+#[derive(Component, FalxComponent, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[falx(
+    key = "falx.post_process_stack",
+    column_with = super::columns::owned::<Self>(),
+    addable,
+    label = "自定义后处理栈",
+    category = "渲染",
+    icon = "sparkles",
+    order = 45
+)]
+#[serde(default, deny_unknown_fields)]
+pub struct PostProcessStack {
+    #[serde(default)]
+    pub entries: Vec<PostProcessStackEntry>,
+}
+
+impl PostProcessStack {
+    pub fn validate(&self) -> crate::foundation::Result<()> {
+        for (i, entry) in self.entries.iter().enumerate() {
+            crate::foundation::ensure(
+                entry.weight.is_finite() && entry.weight >= 0.0,
+                &format!(
+                    "post_process_stack entry #{i} weight must be finite and nonnegative"
+                ),
+            )?;
+        }
+        Ok(())
+    }
+}

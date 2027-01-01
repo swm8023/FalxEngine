@@ -177,6 +177,7 @@ fn mirrors() -> PbrPass {
         view_layers: Default::default(),
         orthographic_height: None,
         post_process: Default::default(),
+        custom_post_passes: Vec::new(),
         view_key: 1,
         dt: 0.,
         target: RenderTarget {

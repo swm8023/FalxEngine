@@ -10,13 +10,13 @@ use crate::{
         reflect_variant_capabilities,
     },
     stripper::ShaderHeaderV2,
-    synthesize::synthesize_surface_passes,
+    synthesize::{synthesize_post_passes, synthesize_surface_passes},
     translate,
 };
 use falx_runtime::fileloader::{
     shader::{Binding, BindingKind, Stage, VariantValue},
     shader_v2::{
-        CompiledStageRef, CompiledVariant, ShaderCapabilities, ShaderEntry,
+        CompiledStageRef, CompiledVariant, ShaderCapabilities, ShaderDomain, ShaderEntry,
         ShaderLibraryV2, ShaderUiSchema, StageBlob, compute_variant_key_hash,
     },
     uid::AssetUid,
@@ -267,6 +267,7 @@ fn compile_non_surface_shader_v2(
     source_path: &str,
     parsed: &ParsedSurfaceShader,
     target: ShaderTarget,
+    previous: Option<&ShaderLibraryV2>,
 ) -> std::result::Result<SingleShaderBuildResult, ShaderCompileDiagnostic> {
     if parsed.explicit_passes.is_empty() {
         return Err(ShaderCompileDiagnostic {
@@ -300,8 +301,21 @@ fn compile_non_surface_shader_v2(
     let mut variants = Vec::new();
     let mut inferred_pass_keywords = BTreeMap::new();
     let mut raw_stage_count = 0usize;
+    let prior = previous.and_then(|lib| lib.shaders.first());
+    let mut default_keywords = BTreeMap::new();
+    for kw in &parsed.keywords {
+        default_keywords.insert(kw.name.clone(), kw.default_value.clone());
+    }
 
     for pass in &parsed.explicit_passes {
+        if header.stripper.should_strip(
+            &pass.pass_name,
+            &BTreeMap::new(),
+            req.platform.as_deref(),
+            req.quality.as_deref(),
+        ) {
+            continue;
+        }
         let mut stage_entries: Vec<(Stage, &str)> = Vec::new();
         if let Some(cs) = pass.compute_entry.as_deref() {
             stage_entries.push((Stage::Compute, cs));
@@ -313,14 +327,45 @@ fn compile_non_surface_shader_v2(
                 stage_entries.push((Stage::Fragment, fs));
             }
         }
-        let mut scope_kws =
-            infer_entries_keyword_scope(&resolver, &root_mod, &stage_entries, parsed)?;
+        let mut scope_kws = match prior.and_then(|s| s.inferred_pass_keywords.get(&pass.pass_name)) {
+            Some(keywords) => keywords.clone(),
+            None => infer_entries_keyword_scope(&resolver, &root_mod, &stage_entries, parsed)?,
+        };
         scope_kws.sort();
         inferred_pass_keywords.insert(pass.pass_name.clone(), scope_kws.clone());
         let combos = expand_non_surface_variants(&scope_kws, &parsed.keywords);
 
         for vals in combos {
+            let mut merged = default_keywords.clone();
+            for (k, v) in &vals {
+                merged.insert(k.clone(), v.clone());
+            }
+            if header.stripper.should_strip(
+                &pass.pass_name,
+                &merged,
+                req.platform.as_deref(),
+                req.quality.as_deref(),
+            ) {
+                continue;
+            }
             let key_hash = compute_variant_key_hash(&pass.pass_name, &vals, Some(&scope_kws));
+            if let Some(lib) = previous
+                && let Some(cached) = prior.and_then(|shader| {
+                    shader.variants.iter().find(|v| {
+                        v.pass == pass.pass_name
+                            && v.variant_key_hash == key_hash
+                            && v.values == vals
+                    })
+                })
+            {
+                let mut variant = cached.clone();
+                for stage in &mut variant.stages {
+                    stage.blob_index = intern_blob(lib.blobs[stage.blob_index as usize].clone());
+                    raw_stage_count += 1;
+                }
+                variants.push(variant);
+                continue;
+            }
             let mut compiled_stages = Vec::new();
             let all_bindings = if let Some(cs_entry) = &pass.compute_entry {
                 let cs = compile_specialized_stage(
@@ -436,10 +481,6 @@ fn compile_non_surface_shader_v2(
     }
 
     let unique_blob_count = blobs.len();
-    let mut default_keywords = BTreeMap::new();
-    for kw in &parsed.keywords {
-        default_keywords.insert(kw.name.clone(), kw.default_value.clone());
-    }
     Ok(SingleShaderBuildResult {
         entry: ShaderEntry {
             uid,
@@ -448,6 +489,8 @@ fn compile_non_surface_shader_v2(
             domain: parsed.domain,
             hidden: parsed.hidden,
             category: parsed.category.clone(),
+            post_stage: parsed.post_stage,
+            post_order: parsed.post_order,
             shading_model: parsed.shading_model,
             lock_static_switches: true,
             default_render_state: parsed.default_render_state,
@@ -549,8 +592,11 @@ pub fn compile_prepared_shader(
     let ShaderInput { header, uid, source_path, wesl_text, .. } = input;
     let parsed: ParsedSurfaceShader =
         parse_surface_wesl(uid, &header.name, &source_path, &wesl_text)?;
+    let is_eval_post = parsed.domain == ShaderDomain::PostProcess
+        && parsed.hooks.eval_post
+        && parsed.explicit_passes.is_empty();
     if !parsed.explicit_passes.is_empty()
-        || (!parsed.domain.is_surface() && !parsed.hooks.eval_surface)
+        || (!parsed.domain.is_surface() && !parsed.hooks.eval_surface && !is_eval_post)
     {
         return compile_non_surface_shader_v2(
             root,
@@ -561,17 +607,26 @@ pub fn compile_prepared_shader(
             &source_path,
             &parsed,
             target,
+            previous,
         );
     }
 
     let mut resolver = modules.resolver(true, imports);
-    let user_mod_name = "__falx_user_surface";
+    let user_mod_name = if is_eval_post {
+        "__falx_user_post"
+    } else {
+        "__falx_user_surface"
+    };
     resolver.add_module(
         ModulePath::new(PathOrigin::Absolute, vec![user_mod_name.into()]),
         Cow::Owned(parsed.cleaned_wesl.clone()),
     );
 
-    let synth_passes = synthesize_surface_passes(&parsed, &format!("package::{user_mod_name}"));
+    let synth_passes = if is_eval_post {
+        synthesize_post_passes(&parsed, &format!("package::{user_mod_name}"))
+    } else {
+        synthesize_surface_passes(&parsed, &format!("package::{user_mod_name}"))
+    };
     let mut blobs: Vec<StageBlob> = Vec::new();
     let mut intern_blob = |blob: StageBlob| -> u32 {
         if let Some(pos) = blobs.iter().position(|b| b.hash == blob.hash) {
@@ -588,11 +643,13 @@ pub fn compile_prepared_shader(
 
     // Default keyword values from `.wesl` declarations
     let mut default_kw_values: BTreeMap<String, VariantValue> = BTreeMap::new();
-    default_kw_values.insert(
-        "USE_ALPHA_MASK".into(),
-        VariantValue::Bool(parsed.default_render_state.blend.is_alpha_mask()),
-    );
-    default_kw_values.insert("USE_PLANAR_CLIP".into(), VariantValue::Bool(false));
+    if !is_eval_post {
+        default_kw_values.insert(
+            "USE_ALPHA_MASK".into(),
+            VariantValue::Bool(parsed.default_render_state.blend.is_alpha_mask()),
+        );
+        default_kw_values.insert("USE_PLANAR_CLIP".into(), VariantValue::Bool(false));
+    }
     for kw in &parsed.keywords {
         default_kw_values.insert(kw.name.clone(), kw.default_value.clone());
     }
@@ -690,7 +747,7 @@ pub fn compile_prepared_shader(
             let all_bindings = merge_stage_bindings(&vs.bindings, fs.as_ref().map(|f| f.bindings.as_slice()));
             let is_transparent = pass.default_render_state.blend.is_transparent();
             let is_skinned = pass.pass_name == "velocity_skinned";
-            let caps: ShaderCapabilities = reflect_variant_capabilities(
+            let mut caps: ShaderCapabilities = reflect_variant_capabilities(
                 &parsed,
                 &vs,
                 fs.as_ref(),
@@ -698,6 +755,10 @@ pub fn compile_prepared_shader(
                 is_transparent,
                 is_skinned,
             );
+            if is_eval_post {
+                caps.supports_deferred = false;
+                caps.can_fallback_default_shadow_depth = false;
+            }
 
             // Dynamic pass role refinement for alpha-masked geometric passes
             let resolved_role = match pass.pass_name.as_str() {
@@ -770,6 +831,8 @@ pub fn compile_prepared_shader(
         domain: parsed.domain,
         hidden: parsed.hidden,
         category: parsed.category.clone(),
+        post_stage: parsed.post_stage,
+        post_order: parsed.post_order,
         shading_model: parsed.shading_model,
         lock_static_switches: parsed.lock_static_switches,
         default_render_state: parsed.default_render_state,

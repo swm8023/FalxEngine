@@ -1726,3 +1726,327 @@ fn outline_fs(in_f: FragmentIn, mat: MaterialParams) -> vec4<f32> {
         .expect("missing compiled outline variant");
     assert_eq!(outline_var.default_render_state.cull, MaterialCullMode::Front);
 }
+
+#[test]
+fn eval_post_synthesizes_2a_groups_prunes_unused_inputs_and_supports_globals() {
+    use falx_runtime::fileloader::shader_v2::{PostStage, ShaderDomain};
+    let mut files = ProjectSources::new();
+    files.insert(
+        "settings/shader_globals.toml".into(),
+        r#"
+[[fields]]
+name = "rain_wetness"
+type = "f32"
+slot = 0
+components = "x"
+default = 0.25
+min = 0.0
+max = 1.0
+display_name = "雨湿强度"
+
+[[fields]]
+name = "snow_tint"
+type = "color"
+slot = 0
+components = "yzw"
+default = [0.8, 0.9, 1.0]
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/vignette.shader.toml".into(),
+        "name = \"VignettePost\"\nsource = \"vignette.wesl\"\n"
+            .as_bytes()
+            .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/vignette.wesl".into(),
+        r#"
+@shader(domain(post_process), post_stage(after_tonemap), post_order(200))
+@material_params
+struct MaterialParams {
+    @color @default(vec4(0.0, 0.0, 0.0, 1.0))
+    tint: vec4<f32>,
+    @range(0.0, 1.0) @default(0.5)
+    strength: f32,
+};
+
+fn eval_post(in_p: PostIn, mat: MaterialParams) -> vec4<f32> {
+    let d = length(in_p.uv - vec2<f32>(0.5));
+    let mask = smoothstep(0.25, 0.8, d) * mat.strength;
+    return vec4<f32>(mix(in_p.scene_color.rgb, mat.tint.rgb, mask), in_p.scene_color.a);
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/underwater.shader.toml".into(),
+        "name = \"UnderwaterPost\"\nsource = \"underwater.wesl\"\n"
+            .as_bytes()
+            .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/underwater.wesl".into(),
+        r#"
+import falx::globals::globals;
+
+@shader(domain(post_process), post_stage(before_tonemap), post_order(50))
+@material_params
+struct MaterialParams {
+    @default(0.15)
+    density: f32,
+};
+
+fn eval_post(in_p: PostIn, mat: MaterialParams) -> vec4<f32> {
+    let g = globals();
+    let gb = post_sample_gbuffer_a(in_p.uv);
+    let fog = clamp(in_p.linear_depth * mat.density * 0.05 + g.rain_wetness, 0.0, 1.0);
+    let vel_boost = length(in_p.velocity) * 0.1 + abs(in_p.world_pos.y) * 0.001 + gb.x * 0.01;
+    return vec4<f32>(mix(in_p.scene_color.rgb, g.snow_tint, clamp(fog + vel_boost, 0.0, 1.0)), 1.0);
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+
+    let vig_req = ShaderCompileRequestV2::default_only("assets/shaders/vignette.shader.toml");
+    for target in [ShaderTarget::Web, ShaderTarget::Vulkan] {
+        let vig = compile_single_shader_v2(crate::workspace_root(), &files, &vig_req, target)
+            .expect("vignette eval_post must compile");
+        assert_eq!(vig.entry.domain, ShaderDomain::PostProcess);
+        assert!(!vig.entry.hidden);
+        assert_eq!(vig.entry.post_stage, Some(PostStage::AfterTonemap));
+        assert_eq!(vig.entry.post_order, 200);
+        assert_eq!(vig.ui_schema.post_stage, Some(PostStage::AfterTonemap));
+        assert_eq!(vig.ui_schema.post_order, 200);
+        assert_eq!(vig.entry.variants.len(), 1);
+        let var = &vig.entry.variants[0];
+        assert_eq!(var.pass, "custom_post");
+        assert_eq!(var.role, "custom_post");
+        let g0_names: Vec<&str> = var
+            .bindings
+            .iter()
+            .filter(|b| b.group == 0)
+            .map(|b| b.name.as_str())
+            .collect();
+        let g1_names: Vec<&str> = var
+            .bindings
+            .iter()
+            .filter(|b| b.group == 1)
+            .map(|b| b.name.as_str())
+            .collect();
+        assert!(g0_names.contains(&"post_dispatch"), "g0={g0_names:?}");
+        assert!(g0_names.contains(&"scene_color"), "g0={g0_names:?}");
+        assert!(!g0_names.contains(&"depth_tex"), "unused depth_tex must be pruned: {g0_names:?}");
+        assert!(!g0_names.contains(&"velocity_tex"), "unused velocity_tex must be pruned: {g0_names:?}");
+        assert!(!g0_names.contains(&"gb_a"), "unused gb_a must be pruned: {g0_names:?}");
+        assert!(g1_names.contains(&"material_heap"), "g1={g1_names:?}");
+    }
+
+    let uw_req = ShaderCompileRequestV2::default_only("assets/shaders/underwater.shader.toml");
+    for target in [ShaderTarget::Web, ShaderTarget::Vulkan] {
+        let uw = compile_single_shader_v2(crate::workspace_root(), &files, &uw_req, target)
+            .expect("underwater eval_post with depth+velocity+gb_a+falx::globals must compile");
+        assert_eq!(uw.entry.post_stage, Some(PostStage::BeforeTonemap));
+        assert_eq!(uw.entry.post_order, 50);
+        let var = &uw.entry.variants[0];
+        let g0_names: Vec<&str> = var
+            .bindings
+            .iter()
+            .filter(|b| b.group == 0)
+            .map(|b| b.name.as_str())
+            .collect();
+        assert!(g0_names.contains(&"depth_tex"), "g0={g0_names:?}");
+        assert!(g0_names.contains(&"velocity_tex"), "g0={g0_names:?}");
+        assert!(g0_names.contains(&"gb_a"), "g0={g0_names:?}");
+        assert!(g0_names.contains(&"user_globals"), "g0={g0_names:?}");
+    }
+}
+
+#[test]
+fn shader_globals_toml_works_in_surface_and_rejects_overlapping_lanes() {
+    let mut files = ProjectSources::new();
+    files.insert(
+        "settings/shader_globals.toml".into(),
+        r#"
+[[fields]]
+name = "wetness"
+type = "f32"
+slot = 2
+components = "x"
+default = 0.0
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/wet_surface.shader.toml".into(),
+        "name = \"WetSurface\"\nsource = \"wet_surface.wesl\"\n"
+            .as_bytes()
+            .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/wet_surface.wesl".into(),
+        r#"
+import falx::globals::globals;
+import falx::surface::{FragmentIn, SurfaceData, default_surface};
+
+@shader(shading_model(default_lit))
+@material_params
+struct MaterialParams {
+    @default(0.6)
+    roughness: f32,
+};
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    let g = globals();
+    s.roughness = mix(mat.roughness, 0.08, clamp(g.wetness, 0.0, 1.0));
+    return s;
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    let req = ShaderCompileRequestV2::default_only("assets/shaders/wet_surface.shader.toml");
+    let compiled =
+        compile_single_shader_v2(crate::workspace_root(), &files, &req, ShaderTarget::Web)
+            .expect("surface shader importing falx::globals must compile");
+    assert!(!compiled.entry.variants.is_empty());
+
+    // Overlapping slot+lane must fail with a crisp diagnostic pointing to settings/shader_globals.toml
+    files.insert(
+        "settings/shader_globals.toml".into(),
+        r#"
+[[fields]]
+name = "a"
+type = "vec2"
+slot = 0
+components = "xy"
+
+[[fields]]
+name = "b"
+type = "f32"
+slot = 0
+components = "y"
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    let err = compile_single_shader_v2(crate::workspace_root(), &files, &req, ShaderTarget::Web)
+        .unwrap_err();
+    assert_eq!(err.file, "settings/shader_globals.toml");
+    assert!(err.message.contains("overlaps"), "err={err}");
+}
+
+#[test]
+fn non_surface_stripper_and_incremental_previous_cache_reuse() {
+    use crate::v2::{ShaderModules, compile_prepared_shader, prepare_shader};
+    use falx_runtime::fileloader::shader_v2::ShaderLibraryV2;
+
+    let mut files = ProjectSources::new();
+    files.insert(
+        "assets/shaders/sys_strip.shader.toml".into(),
+        r#"
+name = "SysStrip"
+source = "sys_strip.wesl"
+
+[stripper]
+skip_passes = ["debug_pass"]
+
+[stripper.platform_exclude]
+android = [{ ENABLE_HQ = true }]
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/sys_strip.wesl".into(),
+        r#"
+import falx::post_common::{Screen, fullscreen_vertex};
+
+@shader(domain(system), hidden)
+@keyword
+override ENABLE_HQ: bool = false;
+
+@vertex
+fn vertex_main(@builtin(vertex_index) vi: u32) -> Screen {
+    return fullscreen_vertex(vi);
+}
+
+@pass(role(sys_main), name(main_pass))
+@fragment
+fn fs_main(v: Screen) -> @location(0) vec4<f32> {
+    if (ENABLE_HQ) {
+        return vec4<f32>(v.uv, 1.0, 1.0);
+    }
+    return vec4<f32>(v.uv, 0.0, 1.0);
+}
+
+@pass(role(sys_debug), name(debug_pass))
+@fragment
+fn fs_debug(v: Screen) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, v.uv.x, 0.0, 1.0);
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+
+    let modules = ShaderModules::new(crate::workspace_root(), &files).unwrap();
+    let req_web = ShaderCompileRequestV2 {
+        manifest_path: "assets/shaders/sys_strip.shader.toml".into(),
+        variant_sets: vec![BTreeMap::new()],
+        platform: Some("web".into()),
+        quality: None,
+    };
+    let input_web = prepare_shader(crate::workspace_root(), &files, &req_web).unwrap();
+    let full = compile_prepared_shader(
+        crate::workspace_root(),
+        &modules,
+        input_web,
+        &req_web,
+        ShaderTarget::Web,
+        None,
+        &Default::default(),
+    )
+    .expect("web compile must keep all variants");
+    assert_eq!(full.entry.variants.len(), 2); // main_pass x2; debug_pass stripped via skip_passes
+
+    // Reuse `previous` library when building android subset -> strips debug_pass & ENABLE_HQ=true
+    let mut prev_lib = ShaderLibraryV2::default();
+    prev_lib
+        .upsert_shader(full.entry.clone(), &full.blobs, Some(full.ui_schema.clone()))
+        .unwrap();
+
+    let req_android = ShaderCompileRequestV2 {
+        manifest_path: "assets/shaders/sys_strip.shader.toml".into(),
+        variant_sets: vec![BTreeMap::new()],
+        platform: Some("android".into()),
+        quality: None,
+    };
+    let input_android = prepare_shader(crate::workspace_root(), &files, &req_android).unwrap();
+    let stripped = compile_prepared_shader(
+        crate::workspace_root(),
+        &modules,
+        input_android,
+        &req_android,
+        ShaderTarget::Web,
+        Some(&prev_lib),
+        &Default::default(),
+    )
+    .expect("android stripped compile reusing previous cache must succeed");
+    assert_eq!(stripped.entry.variants.len(), 1);
+    assert_eq!(stripped.entry.variants[0].pass, "main_pass");
+    assert_eq!(
+        stripped.entry.variants[0].values.get("ENABLE_HQ"),
+        Some(&VariantValue::Bool(false))
+    );
+    // Reused stage blobs match exact Blake3 hashes from previous build
+    for stage in &stripped.entry.variants[0].stages {
+        let reused_hash = stripped.blobs[stage.blob_index as usize].hash;
+        assert!(prev_lib.blobs.iter().any(|b| b.hash == reused_hash));
+    }
+}

@@ -53,9 +53,17 @@ impl Application {
                         adjustment.reason
                     );
                 }
+                let global_params = w.volume_global_params(v.id, *e)?;
+                let custom_post_passes = if w.bypass_post_process {
+                    Vec::new()
+                } else {
+                    w.volume_custom_post(v.id, *e)?
+                };
                 cameras.push(RenderCamera {
                     orthographic_height,
                     post_process: post.settings,
+                    global_params,
+                    custom_post_passes,
                     view_key: hash.finish(),
                     dt: cam_dt,
                     pose: c.pose,

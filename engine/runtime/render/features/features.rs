@@ -83,6 +83,7 @@ pub struct SceneTextures {
     pub velocity: Option<RgHandle<TextureTag>>,
     pub screen_ao: Option<RgHandle<TextureTag>>,
     pub screen_ssr: Option<RgHandle<TextureTag>>,
+    pub gb_a: Option<RgHandle<TextureTag>>,
     pub opaque_snapshot: Option<RgHandle<TextureTag>>,
     pub ssr_history: Option<RgHandle<TextureTag>>,
     pub planar_colors: Vec<RgHandle<TextureTag>>,
@@ -430,11 +431,30 @@ impl ViewBuildContext<'_> {
     pub fn primary_forward_pass_data(&self) -> Option<&ViewPassResources> {
         self.prepared.view_pass_data.as_ref()
     }
+
+    /// Allocates a pooled, frame-scoped uniform buffer populated from a strongly typed
+    /// `#[derive(GpuUniform)]` struct for built-in features and `FeatureExtensions`.
+    pub fn alloc_uniform_pod<T: GpuUniform>(&mut self, value: &T) -> Result<gfx::Buffer> {
+        self.resources.uniform_pod(self.device, value)
+    }
 }
 
 /// Uniform feature contract composed by `MainPbrPipeline` and `PreviewPipeline`.
 pub trait RenderFeature {
     fn name(&self) -> &'static str;
+
+    /// Optional prewarm hook invoked before surface acquisition so extension features can
+    /// precompile their required graphics `PipelineKey`s alongside built-in passes.
+    fn prewarm(
+        &self,
+        _pass: &PbrPass,
+        _shader_index: &ShaderIndex,
+        _output_format: gfx::Format,
+        _scene_color_format: gfx::Format,
+        _keys: &mut std::collections::HashSet<PipelineKey>,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Declare view resources and prepare draw data before any feature registers passes.
     /// The pipeline publishes the completed SceneTextures on the view blackboard.

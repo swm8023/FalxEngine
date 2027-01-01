@@ -137,8 +137,72 @@ impl FrameQueue {
                 TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
                 TargetKind::Texture => OFFSCREEN,
             };
+            // Prewarm active programmable `eval_post` custom post-process materials and collect
+            // their optional depth/velocity requirements so PrePass schedules automatically.
+            let mut custom_post_needs_depth = false;
+            let mut custom_post_needs_velocity = false;
+            let mut custom_after_tonemap_count = 0usize;
+            if full {
+                use crate::fileloader::shader_v2::PostStage;
+                let mut stage_entries: [Vec<(std::sync::Arc<crate::fileloader::cooked::ResolvedMaterialV2>, i32, usize)>; 3] =
+                    [Vec::new(), Vec::new(), Vec::new()];
+                for (idx, cp) in pass.custom_post_passes.iter().enumerate() {
+                    if cp.material.is_nil() || !cp.weight.is_finite() || cp.weight <= 0.0 {
+                        continue;
+                    }
+                    let Ok((_, _, mat)) =
+                        GpuResourceCache::resolve_material_asset(&pass.assets, cp.material)
+                    else {
+                        continue;
+                    };
+                    if let Some((_, stage, order)) =
+                        shader_index.custom_post_entry(&mat, SCENE_COLOR)
+                    {
+                        stage_entries[stage as usize].push((mat, order, idx));
+                    }
+                }
+                for list in &mut stage_entries {
+                    list.sort_by_key(|(_, order, idx)| (*order, *idx));
+                }
+                custom_after_tonemap_count = stage_entries[PostStage::AfterTonemap as usize].len();
+                let post_enabled = pass.post_process.enabled();
+                for (stage_idx, list) in stage_entries.iter().enumerate() {
+                    let stage_len = list.len();
+                    for (i, (mat, _, _)) in list.iter().enumerate() {
+                        let target_fmt = match stage_idx {
+                            0 => primary_scene_fmt,
+                            1 => {
+                                if post_enabled {
+                                    SCENE_COLOR
+                                } else {
+                                    primary_scene_fmt
+                                }
+                            }
+                            _ => {
+                                if post_enabled {
+                                    SCENE_COLOR
+                                } else if i + 1 == stage_len {
+                                    format
+                                } else {
+                                    OFFSCREEN
+                                }
+                            }
+                        };
+                        if let Some((key, _, _)) = shader_index.custom_post_entry(mat, target_fmt) {
+                            let req = shader_index.custom_post_requirements(_shaders.library, key);
+                            custom_post_needs_depth |= req.needs_depth;
+                            custom_post_needs_velocity |= req.needs_velocity;
+                            keys.insert(key);
+                        }
+                    }
+                }
+            }
             if !full || !pass.post_process.enabled() {
-                keys.insert(shader_index.tone_map(format)?);
+                if full && custom_after_tonemap_count > 0 {
+                    keys.insert(shader_index.tone_map(OFFSCREEN)?);
+                } else {
+                    keys.insert(shader_index.tone_map(format)?);
+                }
             }
             let need_debug_velocity = debug_view_mode == DebugViewMode::Velocity
                 && shader_index.has_role("post_debug_velocity");
@@ -149,17 +213,27 @@ impl FrameQueue {
                     &[],
                 )?);
             }
+            let need_custom_velocity = custom_post_needs_velocity
+                && sampled_depth
+                && shader_index.has_builtin("velocity_opaque");
+            let need_custom_depth = custom_post_needs_depth
+                && sampled_depth
+                && shader_index.has_builtin("pre_depth_opaque");
             if full
                 && (pass.post_process.enabled()
                     || tiled
+                    || need_custom_velocity
+                    || need_custom_depth
                     || (need_debug_velocity
                         && sampled_depth
                         && shader_index.has_builtin("velocity_opaque")))
             {
                 let mut plan =
                     post::Plan::new(&pass.post_process, [pass.target.width, pass.target.height]);
-                if tiled || need_debug_velocity {
+                if tiled || need_debug_velocity || need_custom_velocity {
                     plan.geometry = Some("velocity");
+                } else if need_custom_depth && plan.geometry.is_none() {
+                    plan.geometry = Some("pre_depth");
                 }
                 plan.warm(pass, shader_index, format, primary_scene_fmt, keys)?;
                 view.post = Some(plan);

@@ -11,7 +11,9 @@ import {
   detectTextureDimMismatches,
   effectiveParamValue,
   evalVisibleIf,
+  filterAssignableMaterialShaders,
   filterSurfaceShaders,
+  groupMaterialShaders,
   groupSurfaceShaders,
   hasCompiledVariant,
   isFieldOverridden,
@@ -753,4 +755,45 @@ test("detectTextureDimMismatches flags 2D texture bound to texture_2d_array slot
     },
   });
   assert.equal(ok.length, 0);
+});
+
+test("filterAssignableMaterialShaders includes non-hidden eval_post shaders and groups them under Post-Process", () => {
+  const shaders = [
+    { ...sampleShader, uid: "s-lit", name: "StandardLit", path: "engine/surface/lit.shader.toml", domain: "surface", hidden: false },
+    { ...sampleShader, uid: "s-sys", name: "Shadow", path: "engine/system/shadow.shader.toml", domain: "system", hidden: true },
+    { ...sampleShader, uid: "s-ao", name: "PostAo", path: "engine/system/post-ao.shader.toml", domain: "post_process", hidden: true },
+    {
+      ...sampleShader,
+      uid: "s-vig",
+      name: "VignettePost",
+      path: "assets/shaders/vignette.shader.toml",
+      domain: "post_process",
+      hidden: false,
+      post_stage: "after_tonemap",
+      post_order: 200,
+      variants: [
+        {
+          pass: "custom_post",
+          role: "custom_post",
+          variant_key_hash: "0",
+          values: {},
+          capabilities: sampleShader.variants[0].capabilities,
+          default_render_state: sampleShader.default_render_state,
+        },
+      ],
+    },
+  ];
+  const assignable = filterAssignableMaterialShaders(shaders, []);
+  assert.deepEqual(assignable.map((s) => s.uid), ["s-lit", "s-vig"]);
+  assert.equal(assignable[1].postStage, "after_tonemap");
+  assert.equal(assignable[1].postOrder, 200);
+
+  const surfaceOnly = filterSurfaceShaders(shaders, []);
+  assert.deepEqual(surfaceOnly.map((s) => s.uid), ["s-lit"]);
+
+  const grouped = groupMaterialShaders(assignable);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].groupLabel, "内置 (Built-in)");
+  assert.equal(grouped[1].groupLabel, "后处理 (Post-Process)");
+  assert.equal(hasCompiledVariant(shaders[3], {}, shaders[3].default_render_state), true);
 });

@@ -75,6 +75,42 @@ impl ShaderModules {
             };
             surface.add_module(path, Cow::Owned(text.to_owned()));
         }
+        // Generate and mount virtual `falx::globals` module from optional `settings/shader_globals.toml`
+        // (empty placeholder when absent so shaders importing `falx::globals` still resolve).
+        let globals_cfg = if let Some(bytes) =
+            sources.get(falx_runtime::environment::SHADER_GLOBALS_PATH)
+        {
+            let text = std::str::from_utf8(bytes).map_err(|e| ShaderCompileDiagnostic {
+                file: falx_runtime::environment::SHADER_GLOBALS_PATH.to_owned(),
+                line: 1,
+                column: 1,
+                message: format!("invalid UTF-8: {e}"),
+            })?;
+            let cfg: falx_runtime::environment::ShaderGlobalsConfig =
+                toml::from_str(text).map_err(|e| ShaderCompileDiagnostic {
+                    file: falx_runtime::environment::SHADER_GLOBALS_PATH.to_owned(),
+                    line: 1,
+                    column: 1,
+                    message: format!("invalid shader_globals.toml: {e}"),
+                })?;
+            cfg.validate().map_err(|e| ShaderCompileDiagnostic {
+                file: falx_runtime::environment::SHADER_GLOBALS_PATH.to_owned(),
+                line: 1,
+                column: 1,
+                message: e.0,
+            })?;
+            cfg
+        } else {
+            falx_runtime::environment::ShaderGlobalsConfig::default()
+        };
+        let globals_wesl = globals_cfg.generate_wesl_module();
+        let globals_pkg_path = ModulePath::new(PathOrigin::Package("falx".into()), vec!["globals".into()]);
+        surface.add_module(globals_pkg_path.clone(), Cow::Owned(globals_wesl.clone()));
+        explicit.add_module(globals_pkg_path, Cow::Owned(globals_wesl.clone()));
+        explicit.add_module(
+            ModulePath::new(PathOrigin::Absolute, vec!["globals".into()]),
+            Cow::Owned(globals_wesl),
+        );
         let mut hashes = BTreeMap::new();
         for (is_surface, modules) in [(true, &surface), (false, &explicit)] {
             for (path, text) in modules.modules() {

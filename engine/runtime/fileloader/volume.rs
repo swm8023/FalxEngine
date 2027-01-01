@@ -58,6 +58,28 @@ impl VolumeRegistry {
         self.definitions.is_empty() && self.groups.is_empty()
     }
 
+    /// Appends the project's `settings/shader_globals.toml` named parameter set as the
+    /// `shader_globals` Volume group (no-op when `config.fields` is empty).
+    pub fn register_shader_globals(
+        &mut self,
+        config: &crate::environment::ShaderGlobalsConfig,
+    ) -> Result<()> {
+        if config.fields.is_empty() {
+            return Ok(());
+        }
+        let def = config.to_volume_definition()?;
+        let group = (
+            crate::environment::SHADER_GLOBALS_GROUP.to_owned(),
+            def.key.clone(),
+            def.version,
+        );
+        self.definitions.retain(|d| d.key != def.key);
+        self.definitions.push(def);
+        self.groups.retain(|(id, _, _)| id != &group.0);
+        self.groups.push(group);
+        Ok(())
+    }
+
     pub fn compile<'a>(
         &self,
         sources: impl IntoIterator<Item = &'a VolumeSource>,

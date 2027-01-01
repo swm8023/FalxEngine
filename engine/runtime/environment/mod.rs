@@ -9,6 +9,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod render_params;
+pub mod shader_globals;
+
+pub use shader_globals::{
+    SHADER_GLOBALS_GROUP, SHADER_GLOBALS_PATH, SHADER_GLOBALS_TYPE_KEY, ShaderGlobalDefault,
+    ShaderGlobalField, ShaderGlobalType, ShaderGlobalsConfig,
+};
 
 /// Initial values authored on the root map. A placement of another map
 /// keeps its own record but cannot replace the playing World's resources.

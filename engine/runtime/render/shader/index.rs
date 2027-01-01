@@ -9,8 +9,8 @@ use crate::fileloader::{
     material_v2::{MaterialRenderState, ResolvedMaterialV2},
     shader::{DepthRoles, VariantValue},
     shader_v2::{
-        ExtraPassDesc, ShaderCapabilities, ShaderLibraryV2, ShadingModelId, StageBlobPayload,
-        compute_variant_key_hash,
+        ExtraPassDesc, PostStage, ShaderCapabilities, ShaderDomain, ShaderLibraryV2,
+        ShadingModelId, StageBlobPayload, compute_variant_key_hash,
     },
     uid::{AssetUid, builtin_uids},
 };
@@ -82,8 +82,20 @@ pub(crate) struct MaterialVariants {
     clipped_forward: OnceLock<Option<u16>>,
 }
 
+/// Reflected optional inputs consumed by a compiled `custom_post` variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CustomPostRequirements {
+    pub needs_depth: bool,
+    pub needs_velocity: bool,
+    pub needs_gbuffer: bool,
+    pub has_group1: bool,
+}
+
 #[derive(Default)]
 struct ShaderRecord {
+    domain: ShaderDomain,
+    post_stage: Option<PostStage>,
+    post_order: i32,
     shading_model: ShadingModelId,
     inferred_pass_keywords: BTreeMap<String, Vec<String>>,
     default_keywords: BTreeMap<String, VariantValue>,
@@ -137,6 +149,9 @@ impl ShaderIndex {
                 0u8
             };
             let mut rec = ShaderRecord {
+                domain: shader.domain,
+                post_stage: shader.post_stage,
+                post_order: shader.post_order,
                 shading_model: shader.shading_model,
                 inferred_pass_keywords: shader.inferred_pass_keywords.clone(),
                 default_keywords: shader.default_keywords.clone(),
@@ -402,6 +417,64 @@ impl ShaderIndex {
         self.shaders
             .get(id as usize)
             .map_or(0, |r| r.extra_passes.len() as u16)
+    }
+
+    /// Resolves a programmable `domain(post_process)` (`eval_post`) material into its
+    /// fullscreen `PipelineKey`, injection `PostStage`, and sort `post_order`.
+    pub fn custom_post_entry(
+        &self,
+        mat: &ResolvedMaterialV2,
+        color_format: gfx::Format,
+    ) -> Option<(PipelineKey, PostStage, i32)> {
+        let shader_idx = self.shader_idx(mat.shader_uid)?;
+        let rec = self.shaders.get(shader_idx as usize)?;
+        if rec.domain != ShaderDomain::PostProcess {
+            return None;
+        }
+        let variant_idx = self.resolve_variant_in(shader_idx, "custom_post", &mat.keywords, &[])?;
+        let key = PipelineKey {
+            shader_idx,
+            variant_idx,
+            color: Some(color_format),
+            depth: None,
+            samples: 1,
+            cull: gfx::CullMode::None,
+            blend: gfx::Blend::Replace,
+            depth_write: false,
+            depth_compare: gfx::DepthCompare::Always,
+            reuse_depth: false,
+            stencil: StencilMode::None,
+        };
+        Some((key, rec.post_stage.unwrap_or_default(), rec.post_order))
+    }
+
+    /// Inspects reflected bindings of a compiled `custom_post` variant so the pipeline only
+    /// enables optional depth/velocity/gbuffer inputs and `@group(1)` material binding when used.
+    pub fn custom_post_requirements(
+        &self,
+        library: &ShaderLibraryV2,
+        key: PipelineKey,
+    ) -> CustomPostRequirements {
+        let Some(shader) = library.shaders.get(key.shader_idx as usize) else {
+            return CustomPostRequirements::default();
+        };
+        let Some(variant) = shader.variants.get(key.variant_idx as usize) else {
+            return CustomPostRequirements::default();
+        };
+        let mut req = CustomPostRequirements::default();
+        for b in &variant.bindings {
+            if b.group == 0 {
+                match b.name.as_str() {
+                    "depth_tex" => req.needs_depth = true,
+                    "velocity_tex" => req.needs_velocity = true,
+                    "gb_a" => req.needs_gbuffer = true,
+                    _ => {}
+                }
+            } else if b.group == 1 {
+                req.has_group1 = true;
+            }
+        }
+        req
     }
 
     /// O(1) scoped variant lookup inside `shader_idx` for `pass_name`.

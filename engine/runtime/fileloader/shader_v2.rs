@@ -87,6 +87,41 @@ impl ShaderDomain {
     }
 }
 
+/// Injection stage for programmable `domain(post_process)` (`eval_post`) shaders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum PostStage {
+    /// After opaque geometry and skybox, before `OpaqueSnapshot` and `TransparentFeature`.
+    BeforeTransparency = 0,
+    /// After transparency and native HDR post passes, immediately before tone mapping / color grading.
+    #[default]
+    BeforeTonemap = 1,
+    /// After tone mapping / color grading, immediately before final display output.
+    AfterTonemap = 2,
+}
+
+impl PostStage {
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "before_transparency" | "before_translucency" | "after_opaque" => {
+                Some(Self::BeforeTransparency)
+            }
+            "before_tonemap" | "before_tonemapping" | "before_color" => Some(Self::BeforeTonemap),
+            "after_tonemap" | "after_tonemapping" | "after_color" => Some(Self::AfterTonemap),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeTransparency => "before_transparency",
+            Self::BeforeTonemap => "before_tonemap",
+            Self::AfterTonemap => "after_tonemap",
+        }
+    }
+}
+
 /// Shading Model ID matching `falx::gbuffer` 4-bit GBuffer encoding + Forward-only `CustomForward`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -716,6 +751,10 @@ pub struct ShaderUiSchema {
     pub hidden: bool,
     #[serde(default)]
     pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_stage: Option<PostStage>,
+    #[serde(default)]
+    pub post_order: i32,
     pub shading_model: ShadingModelId,
     pub lock_static_switches: bool,
     pub default_render_state: MaterialRenderState,
@@ -814,6 +853,10 @@ pub struct ShaderEntry {
     pub hidden: bool,
     #[serde(default)]
     pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_stage: Option<PostStage>,
+    #[serde(default)]
+    pub post_order: i32,
     pub shading_model: ShadingModelId,
     pub lock_static_switches: bool,
     pub default_render_state: MaterialRenderState,
@@ -945,7 +988,13 @@ impl ShaderLibraryV2 {
         for s in &self.shaders {
             h.update(s.uid.as_bytes());
             h.update(&s.layout.layout_hash.to_le_bytes());
-            h.update(&[s.domain as u8, s.shading_model as u8, u8::from(s.hidden)]);
+            h.update(&[
+                s.domain as u8,
+                s.shading_model as u8,
+                u8::from(s.hidden),
+                s.post_stage.map_or(255u8, |ps| ps as u8),
+            ]);
+            h.update(&s.post_order.to_le_bytes());
             h.update(&(s.extra_passes.len() as u32).to_le_bytes());
             h.update(&(s.variants.len() as u32).to_le_bytes());
             for v in &s.variants {
@@ -1251,6 +1300,15 @@ pub fn effective_layout_groups_v2(role: &str, bindings: &[Binding]) -> Vec<Vec<E
             CANONICAL_V2_PREPASS_GROUP0,
             CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2,
         ),
+        "custom_post" => {
+            let g0 = reflected_group(0);
+            let g1 = reflected_group(1);
+            return if g1.is_empty() {
+                vec![g0]
+            } else {
+                vec![g0, g1]
+            };
+        }
         _ if bindings
             .iter()
             .any(|b| b.group == 0 && b.binding == 0 && b.name == "view")
@@ -1342,6 +1400,8 @@ mod tests {
             domain: ShaderDomain::Surface,
             hidden: false,
             category: Some("Character/Skin".into()),
+            post_stage: None,
+            post_order: 0,
             shading_model: ShadingModelId::Subsurface,
             lock_static_switches: true,
             default_render_state: MaterialRenderState::default(),
@@ -1373,6 +1433,8 @@ mod tests {
             domain: ShaderDomain::Surface,
             hidden: false,
             category: Some("Character/Skin".into()),
+            post_stage: None,
+            post_order: 0,
             shading_model: ShadingModelId::Subsurface,
             ..Default::default()
         }]);

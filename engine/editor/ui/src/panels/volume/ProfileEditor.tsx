@@ -1,8 +1,17 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useEditorStore } from "@/core/editorStore";
 import { newVolumeDocument, type VolumeBridge, type VolumeCatalog, type VolumeDocument, type VolumeKind } from "@/core/volume";
 import { checkNewPath, definitionsFor, documentUid } from "@/core/volumeAuthoring";
-import { createVolume, discardVolume, stageVolume, useVolumeDesk, volumeAction } from "./workspace";
+import {
+  cancelVolumePreview,
+  commitVolumePreview,
+  createVolume,
+  discardVolume,
+  previewVolume,
+  stageVolume,
+  useVolumeDesk,
+  volumeAction,
+} from "./workspace";
 import { DefinitionEditor, References } from "./DefinitionEditor";
 import { ProfileGroups } from "./ProfileGroups";
 import { ReadOnly } from "./ValueEditor";
@@ -47,10 +56,41 @@ function OpenDocument({ api, catalog, uid }: { api: VolumeBridge; catalog: Volum
     }, e => { if (live) setError(String(e)); });
     return () => { live = false; };
   }, [api, uid, catalog, draft]);
+  const pendingRef = useRef<VolumeDocument["source"] | null>(null);
+  const rafRef = useRef<number>(0);
+  useEffect(() => () => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+  }, [uid]);
   const doc = draft?.edit ?? loaded;
   if (!doc) return error ? <div role="alert">{error}</div> : <small>正在读取资产…</small>;
   const { source } = doc;
-  const stage = (source: VolumeDocument["source"]) => stageVolume({ ...doc, source }, loaded);
+  const stage = (nextSource: VolumeDocument["source"]) => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    pendingRef.current = null;
+    commitVolumePreview({ ...doc, source: nextSource }, loaded);
+  };
+  const stagePreview = (nextSource: VolumeDocument["source"]) => {
+    pendingRef.current = nextSource;
+    if (!rafRef.current) {
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = 0;
+        const latest = pendingRef.current;
+        pendingRef.current = null;
+        if (latest) previewVolume({ ...doc, source: latest }, loaded);
+      });
+    }
+  };
+  const cancelPreview = () => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    pendingRef.current = null;
+    cancelVolumePreview(uid);
+  };
   return <>
     <div className="vol-row">
       <strong>{"definition" in source ? "Profile Definition" : "Volume Profile"}</strong>
@@ -60,7 +100,8 @@ function OpenDocument({ api, catalog, uid }: { api: VolumeBridge; catalog: Volum
       ? <DefinitionEditor api={api} definition={source.definition} catalog={catalog} created={!!draft?.edit.create}
           change={definition => stage({ definition })} />
       : <ProfileGroups api={api} catalog={catalog} types={definitionsFor(catalog.definitions, Object.values(drafts))}
-          profile={source.profile} change={profile => stage({ profile })} />}
+          profile={source.profile} change={profile => stage({ profile })}
+          onPreview={profile => stagePreview({ profile })} onCancel={cancelPreview} />}
   </>;
 }
 

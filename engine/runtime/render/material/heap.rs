@@ -457,6 +457,22 @@ impl MaterialBindGroupCache {
         Ok((resolved_uid, ver, asset, qword_offset))
     }
 
+    /// Allocates or updates a material's heap block directly from packed bytes (used for
+    /// transient per-view Volume overrides on `eval_post` custom post-process materials).
+    pub fn sync_material_bytes(
+        &mut self,
+        uid: AssetUid,
+        version: u64,
+        layout_hash: u64,
+        bytes: &[u8],
+    ) -> u32 {
+        if let Some(existing) = self.heap.existing_offset_if_fresh(uid, layout_hash, version) {
+            existing
+        } else {
+            self.heap.upsert(uid, layout_hash, version, bytes)
+        }
+    }
+
     /// Flushes all dirty qwords in the single global `MaterialHeap` in coalesced runs.
     /// Automatically invalidates cached `@group(1)` BindGroups if the backing GPU buffer grew.
     pub fn flush_material_heap(

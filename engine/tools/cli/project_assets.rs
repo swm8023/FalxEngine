@@ -132,7 +132,10 @@ pub fn collect_project_shader_requests_v2(
 ) -> Result<(BTreeMap<String, Vec<u8>>, Vec<ShaderCompileRequestV2>)> {
     let mut shader_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for path in store.list_files()? {
-        if path.ends_with(".wesl") || path.ends_with(".shader.toml") {
+        if path.ends_with(".wesl")
+            || path.ends_with(".shader.toml")
+            || path == falx_runtime::environment::SHADER_GLOBALS_PATH
+        {
             shader_sources.insert(path.clone(), store.read_file(&path)?);
         }
     }

@@ -52,6 +52,7 @@ pub struct PbrPass {
     pub shadow_map_size: u32,
     pub environment: EnvironmentProxyDesc,
     pub global_params: GlobalRenderParams,
+    pub custom_post_passes: Vec<crate::environment::render_params::CustomPostEntry>,
     pub baked_light_occlusion: super::BakedLightOcclusion,
     pub lights: Vec<PbrLight>,
     pub objects: std::sync::Arc<[PbrDrawItem]>,

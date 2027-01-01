@@ -704,6 +704,8 @@ pub fn shader_schemas_json() -> Vec<u8> {
                     "domain": entry.domain,
                     "hidden": entry.hidden,
                     "category": entry.category,
+                    "post_stage": entry.post_stage,
+                    "post_order": entry.post_order,
                     "shading_model": entry.shading_model,
                     "lock_static_switches": entry.lock_static_switches,
                     "default_render_state": entry.default_render_state,

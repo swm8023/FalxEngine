@@ -14,6 +14,47 @@ use crate::render::graph::{
 };
 use crate::rhi::gfx;
 
+/// Matches `engine/assets/shaders/include/post_common.wesl::PostDispatch` (`112` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, GpuUniform)]
+pub struct PostDispatchGpu {
+    pub inv_vp: [[f32; 4]; 4],
+    pub size_inv_size: [f32; 4],
+    pub near_far_time_weight: [f32; 4],
+    pub material_flags: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<PostDispatchGpu>() == 112);
+
+/// `@group(0)` parameter block for programmable `domain(post_process)` (`eval_post`) passes.
+/// Optional textures (`depth_tex`, `velocity_tex`, `gb_a`) are passed as `RgTextureOrExternal`
+/// so unused textures neither force RenderGraph liveness nor trigger unused-binding errors.
+#[derive(RgPassParams)]
+pub struct CustomPostGroup0Params {
+    #[rg(uniform_pod = crate::render::features::ViewGpu, name = "view")]
+    pub view: gfx::Buffer,
+    #[rg(uniform_pod = PostDispatchGpu, name = "post_dispatch")]
+    pub post_dispatch: gfx::Buffer,
+    #[rg(read_ps, name = "scene_color")]
+    pub scene_color: RgHandle<TextureTag>,
+    #[rg(read_ps_or_external, name = "depth_tex")]
+    pub depth_tex: RgTextureOrExternal,
+    #[rg(read_ps_or_external, name = "velocity_tex")]
+    pub velocity_tex: RgTextureOrExternal,
+    #[rg(read_ps_or_external, name = "gb_a")]
+    pub gb_a: RgTextureOrExternal,
+    #[rg(uniform_pod = crate::render::features::UserGlobalsGpu, name = "user_globals")]
+    pub user_globals: gfx::Buffer,
+    #[rg(sampler, name = "sampler_linear_repeat")]
+    pub sampler_linear_repeat: gfx::Sampler,
+    #[rg(sampler, name = "sampler_linear_clamp")]
+    pub sampler_linear_clamp: gfx::Sampler,
+    #[rg(sampler, name = "sampler_nearest_clamp")]
+    pub sampler_nearest_clamp: gfx::Sampler,
+    #[rg(sampler, name = "sampler_aniso_repeat")]
+    pub sampler_aniso_repeat: gfx::Sampler,
+}
+
 /// Strongly typed pre-pass geometry uniform (`144` bytes) matching `falx::scene_common::GeometryView`.
 #[repr(C)]
 #[derive(Clone, Copy, GpuUniform)]

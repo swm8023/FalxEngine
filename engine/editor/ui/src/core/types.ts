@@ -494,6 +494,7 @@ export interface UiKeywordSchema {
 }
 
 export type ShaderDomain = "surface" | "system" | "post_process" | "ui" | "skybox" | "compute";
+export type PostStage = "before_transparency" | "before_tonemap" | "after_tonemap";
 
 export interface ShaderUiSchema {
   shader_uid: string;
@@ -501,6 +502,8 @@ export interface ShaderUiSchema {
   domain?: ShaderDomain;
   hidden?: boolean;
   category?: string;
+  post_stage?: PostStage | null;
+  post_order?: number;
   shading_model: string;
   lock_static_switches: boolean;
   default_render_state: MaterialRenderState;
@@ -575,6 +578,8 @@ export interface ShaderEntrySchema {
   domain?: ShaderDomain;
   hidden?: boolean;
   category?: string;
+  post_stage?: PostStage | null;
+  post_order?: number;
   shading_model: string;
   lock_static_switches: boolean;
   default_render_state: MaterialRenderState;

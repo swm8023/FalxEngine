@@ -112,6 +112,9 @@ pub(crate) fn validate_renderer_edit(
         });
         value["material_overrides"] = json!(renderer.material_overrides);
     }
+    for item in &renderer.material_overrides {
+        crate::asset_ops::validate_surface_material_for_mesh(project, item.material)?;
+    }
     model.validate_renderer("edit", id, &renderer)
 }
 
@@ -1596,6 +1599,9 @@ impl Editor {
                 .get(slot)
                 .ok_or_else(|| Error("material slot out of range".into()))?;
             renderer.set_material(&slot.id, None, material);
+            for item in &renderer.material_overrides {
+                crate::asset_ops::validate_surface_material_for_mesh(project, item.material)?;
+            }
             model.validate_renderer("edit", id, &renderer)?;
             row.put(renderer);
             Ok(())
@@ -4119,6 +4125,79 @@ mod tests {
         assert!(
             light_comp.get("intensity").is_some(),
             "intensity must be hydrated: {light_comp}"
+        );
+    }
+
+    #[test]
+    fn material_accepts_eval_post_shader_while_mesh_renderer_rejects_post_material() {
+        let mut proj = DirectoryProject::new("PostDomainGuard");
+        let post_shader_uid = AssetUid::deterministic("test.post", "/assets/shaders/vignette");
+        proj.files.insert(
+            "assets/shaders/vignette.shader.toml".into(),
+            format!(
+                "uid = \"{}\"\nname = \"Vignette\"\nsource = \"vignette.wesl\"\n",
+                post_shader_uid.to_canonical()
+            )
+            .into_bytes(),
+        );
+        proj.files.insert(
+            "assets/shaders/vignette.wesl".into(),
+            r#"
+@shader(domain(post_process), post_stage(after_tonemap), post_order(150))
+@material_params
+struct MaterialParams {
+    @default(0.5)
+    strength: f32,
+};
+fn eval_post(in_p: PostIn, mat: MaterialParams) -> vec4<f32> {
+    return vec4<f32>(in_p.scene_color.rgb * (1.0 - mat.strength * 0.2), 1.0);
+}
+"#
+            .as_bytes()
+            .to_vec(),
+        );
+        let hidden_post_uid = AssetUid::deterministic("test.post", "/assets/shaders/internal_fx");
+        proj.files.insert(
+            "assets/shaders/internal_fx.shader.toml".into(),
+            format!(
+                "uid = \"{}\"\nname = \"InternalFx\"\nsource = \"internal_fx.wesl\"\n",
+                hidden_post_uid.to_canonical()
+            )
+            .into_bytes(),
+        );
+        proj.files.insert(
+            "assets/shaders/internal_fx.wesl".into(),
+            "@shader(domain(post_process), hidden)\n@pass(role(post_internal))\n@fragment\nfn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n"
+                .as_bytes()
+                .to_vec(),
+        );
+        proj.rescan().unwrap();
+
+        // Non-hidden eval_post shader is valid for a material asset; hidden internal post shader is rejected.
+        crate::asset_ops::validate_material_shader_domain(&proj, post_shader_uid).unwrap();
+        assert!(crate::asset_ops::validate_material_shader_domain(&proj, hidden_post_uid).is_err());
+
+        let post_mat_uid = AssetUid::deterministic("test.post", "/assets/materials/vignette");
+        proj.files.insert(
+            "assets/materials/vignette.material.toml".into(),
+            format!(
+                "schema_version = 2\nuid = \"{}\"\nshader = \"{}\"\n",
+                post_mat_uid.to_canonical(),
+                post_shader_uid.to_canonical()
+            )
+            .into_bytes(),
+        );
+        proj.rescan().unwrap();
+
+        let mut editor = Editor::new(proj);
+        let cube_id = editor.add_entity("cube", None, None).unwrap();
+        let err = editor
+            .set_entity_material(cube_id, 0, Some(post_mat_uid))
+            .unwrap_err()
+            .0;
+        assert!(
+            err.contains("post_process") && err.contains("MeshRenderer"),
+            "unexpected error: {err}"
         );
     }
 }

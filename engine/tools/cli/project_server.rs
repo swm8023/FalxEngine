@@ -2368,6 +2368,16 @@ impl ProjectServer {
         let mut shaders = Vec::new();
         let mut digest_input = Vec::new();
         for rel in files {
+            if rel == falx_runtime::environment::SHADER_GLOBALS_PATH {
+                if let Ok(h) = self.store.file_hash_prefix(&rel) {
+                    digest_input.extend_from_slice(rel.as_bytes());
+                    digest_input.push(b'=');
+                    digest_input.extend_from_slice(h.as_bytes());
+                    digest_input.push(b'\n');
+                    wesl_hashes.insert(rel.clone(), h);
+                }
+                continue;
+            }
             if !rel.starts_with("assets/") {
                 continue;
             }
@@ -2477,6 +2487,8 @@ impl ProjectServer {
                     "domain": single.entry.domain,
                     "hidden": single.entry.hidden,
                     "category": single.entry.category,
+                    "post_stage": single.entry.post_stage,
+                    "post_order": single.entry.post_order,
                     "shading_model": single.entry.shading_model,
                     "lock_static_switches": single.entry.lock_static_switches,
                     "default_render_state": single.entry.default_render_state,

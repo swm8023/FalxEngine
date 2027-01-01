@@ -13,10 +13,10 @@ use falx_runtime::fileloader::{
     },
     shader::VariantValue,
     shader_v2::{
-        ExtraPassDesc, MaterialLayout, MixVecChannel, ParamDeclInput, ParamType, ReflectedSampler,
-        ReflectedTexture, SamplerRef, ShaderDomain, ShaderUiSchema, ShadingModelId,
-        StaticSamplerKind, TextureDim, TextureFallback, UiGroupMeta, UiKeywordOption,
-        UiKeywordSchema, UiParamSchema, UiTextureSchema, UiWidgetKind,
+        ExtraPassDesc, MaterialLayout, MixVecChannel, ParamDeclInput, ParamType, PostStage,
+        ReflectedSampler, ReflectedTexture, SamplerRef, ShaderDomain, ShaderUiSchema,
+        ShadingModelId, StaticSamplerKind, TextureDim, TextureFallback, UiGroupMeta,
+        UiKeywordOption, UiKeywordSchema, UiParamSchema, UiTextureSchema, UiWidgetKind,
     },
     uid::AssetUid,
 };
@@ -68,6 +68,15 @@ pub struct HookPresence {
     pub eval_vertex: bool,
     pub eval_alpha_clip: bool,
     pub eval_custom_lighting: bool,
+    pub eval_post: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostInputUsage {
+    pub reads_depth: bool,
+    pub reads_linear_depth: bool,
+    pub reads_world_pos: bool,
+    pub reads_velocity: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +107,9 @@ pub struct ParsedSurfaceShader {
     pub domain: ShaderDomain,
     pub hidden: bool,
     pub category: Option<String>,
+    pub post_stage: Option<PostStage>,
+    pub post_order: i32,
+    pub post_inputs: PostInputUsage,
     pub shading_model: ShadingModelId,
     pub lock_static_switches: bool,
     pub default_render_state: MaterialRenderState,
@@ -378,6 +390,8 @@ struct ShaderHeaderAttrs {
     domain: Option<ShaderDomain>,
     hidden: Option<bool>,
     category: Option<String>,
+    post_stage: Option<PostStage>,
+    post_order: Option<i32>,
 }
 
 fn parse_render_state_from_args(
@@ -438,6 +452,40 @@ fn parse_render_state_from_args(
                 }
                 if let Some(meta) = shader_meta.as_deref_mut() {
                     meta.category = Some(parts.join("/"));
+                }
+            }
+            "post_stage" => {
+                let Some(val_name) = vals.first().and_then(|e| expr_to_ident(e)) else {
+                    return Err(diag(
+                        file,
+                        source,
+                        span_start,
+                        "post_stage(...) expects before_transparency/before_tonemap/after_tonemap",
+                    ));
+                };
+                let parsed = PostStage::parse_name(&val_name).ok_or_else(|| {
+                    diag(
+                        file,
+                        source,
+                        arg.span().start,
+                        format!("unknown post_stage '{val_name}'"),
+                    )
+                })?;
+                if let Some(meta) = shader_meta.as_deref_mut() {
+                    meta.post_stage = Some(parsed);
+                }
+            }
+            "post_order" => {
+                let Some(ord) = vals.first().and_then(|e| expr_to_i32(e)) else {
+                    return Err(diag(
+                        file,
+                        source,
+                        span_start,
+                        "post_order(...) expects integer",
+                    ));
+                };
+                if let Some(meta) = shader_meta.as_deref_mut() {
+                    meta.post_order = Some(ord);
                 }
             }
             "shading_model" => {
@@ -733,6 +781,67 @@ fn find_top_directive_and_import_spans(source: &str, limit: usize) -> Vec<(usize
     spans
 }
 
+/// Scans non-comment code in a user `eval_post` shader for `.depth`, `.linear_depth`,
+/// `.world_pos`, and `.velocity` member accesses so the synthesized wrapper only samples
+/// optional inputs that the shader actually consumes (allowing WESL/Naga DCE to strip unused ones).
+fn detect_post_input_usage(source: &str) -> PostInputUsage {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut usage = PostInputUsage::default();
+    while i < len {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < len && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'.' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            match &source[start..i] {
+                "depth" => usage.reads_depth = true,
+                "linear_depth" => {
+                    usage.reads_depth = true;
+                    usage.reads_linear_depth = true;
+                }
+                "world_pos" => {
+                    usage.reads_depth = true;
+                    usage.reads_world_pos = true;
+                }
+                "velocity" => usage.reads_velocity = true,
+                _ => {}
+            }
+            continue;
+        }
+        i += 1;
+    }
+    usage
+}
+
 /// Parses a single-file `.wesl` 2.0 Surface Shader and builds its packed `MaterialLayout`,
 /// separated `ShaderUiSchema`, keyword declarations, hooks, and cleaned WESL source.
 pub fn parse_surface_wesl(
@@ -753,6 +862,8 @@ pub fn parse_surface_wesl(
         domain: None,
         hidden: None,
         category: None,
+        post_stage: None,
+        post_order: None,
     };
     let mut lock_static_switches = false;
     let mut default_render_state = MaterialRenderState::default();
@@ -1355,6 +1466,10 @@ pub fn parse_surface_wesl(
                         hooks.eval_custom_lighting = true;
                         is_hook_or_extra = true;
                     }
+                    "eval_post" => {
+                        hooks.eval_post = true;
+                        is_hook_or_extra = true;
+                    }
                     _ => {}
                 }
                 for (a_start, ca) in custom_attrs(&func.attributes) {
@@ -1581,26 +1696,56 @@ pub fn parse_surface_wesl(
         if !explicit_passes.is_empty() {
             let roles: Vec<&str> = explicit_passes.iter().map(|p| p.role.as_str()).collect();
             ShaderDomain::infer_from_roles(&roles)
+        } else if hooks.eval_post {
+            ShaderDomain::PostProcess
         } else {
             ShaderDomain::Surface
         }
     });
+    if hooks.eval_post && resolved_domain != ShaderDomain::PostProcess {
+        return Err(diag(
+            source_path,
+            source,
+            0,
+            format!(
+                "`fn eval_post(...)` requires `@shader(domain(post_process))` (found domain '{}')",
+                resolved_domain.as_str()
+            ),
+        ));
+    }
+    let is_eval_post =
+        resolved_domain == ShaderDomain::PostProcess && hooks.eval_post && explicit_passes.is_empty();
     let resolved_hidden = shader_attrs
         .hidden
-        .unwrap_or(!resolved_domain.is_surface());
+        .unwrap_or(!(resolved_domain.is_surface() || is_eval_post));
+    let resolved_post_stage = if is_eval_post {
+        Some(shader_attrs.post_stage.unwrap_or_default())
+    } else {
+        shader_attrs.post_stage
+    };
+    let resolved_post_order = if is_eval_post {
+        shader_attrs.post_order.unwrap_or(100)
+    } else {
+        shader_attrs.post_order.unwrap_or(0)
+    };
     let is_direct_non_surface = !explicit_passes.is_empty()
         || (!resolved_domain.is_surface()
             && !hooks.eval_surface
+            && !hooks.eval_post
             && param_decls.is_empty()
             && textures.is_empty()
             && samplers.is_empty());
 
-    let resolved_sm = if is_direct_non_surface {
+    let resolved_sm = if is_direct_non_surface || is_eval_post {
         shading_model.unwrap_or(ShadingModelId::Unlit)
     } else {
         shading_model.unwrap_or(ShadingModelId::DefaultLit)
     };
-    if !is_direct_non_surface && resolved_sm == ShadingModelId::CustomForward && !hooks.eval_custom_lighting {
+    if !is_direct_non_surface
+        && !is_eval_post
+        && resolved_sm == ShadingModelId::CustomForward
+        && !hooks.eval_custom_lighting
+    {
         return Err(diag(
             source_path,
             source,
@@ -1613,6 +1758,7 @@ pub fn parse_surface_wesl(
         diag(source_path, source, 0, format!("material layout build failed: {e}"))
     })?;
 
+    let mut post_inputs = PostInputUsage::default();
     let (cleaned_wesl, header_line_offset) = if is_direct_non_surface {
         let mut cleaned_body = source.as_bytes().to_vec();
         for (s, e) in blank_ranges {
@@ -1645,6 +1791,9 @@ pub fn parse_surface_wesl(
         let mut cleaned_body = String::from_utf8(cleaned_body).map_err(|e| {
             diag(source_path, source, 0, format!("utf-8 error: {e}"))
         })?;
+        if is_eval_post {
+            post_inputs = detect_post_input_usage(&cleaned_body);
+        }
         // Promote hook / extra_pass functions to `public fn` (in reverse offset order so offsets stay valid,
         // without inserting any newlines so line numbers remain 1-to-1).
         public_fn_offsets.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
@@ -1678,6 +1827,30 @@ pub fn parse_surface_wesl(
                 "import falx::scene_common::{{{}}};\n",
                 missing_common.join(", ")
             ));
+        }
+        if is_eval_post {
+            if !hoisted_top.contains("PostIn") {
+                header.push_str("import falx::post_common::PostIn;\n");
+            }
+            let auto_post_syms = [
+                "post_sample_scene",
+                "post_sample_depth",
+                "post_sample_linear_depth",
+                "post_sample_world_pos",
+                "post_sample_velocity",
+                "post_sample_gbuffer_a",
+            ];
+            let missing_post: Vec<&str> = auto_post_syms
+                .iter()
+                .copied()
+                .filter(|sym| !hoisted_top.contains(sym))
+                .collect();
+            if !missing_post.is_empty() {
+                header.push_str(&format!(
+                    "import falx::post_inputs::{{{}}};\n",
+                    missing_post.join(", ")
+                ));
+            }
         }
         header.push_str("public struct MaterialParams {\n");
         if layout.params.is_empty() {
@@ -1775,6 +1948,8 @@ pub fn parse_surface_wesl(
         domain: resolved_domain,
         hidden: resolved_hidden,
         category: shader_attrs.category.clone(),
+        post_stage: resolved_post_stage,
+        post_order: resolved_post_order,
         shading_model: resolved_sm,
         lock_static_switches,
         default_render_state,
@@ -1791,6 +1966,9 @@ pub fn parse_surface_wesl(
         domain: resolved_domain,
         hidden: resolved_hidden,
         category: shader_attrs.category,
+        post_stage: resolved_post_stage,
+        post_order: resolved_post_order,
+        post_inputs,
         shading_model: resolved_sm,
         lock_static_switches,
         default_render_state,

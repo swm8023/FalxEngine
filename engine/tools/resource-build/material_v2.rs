@@ -225,6 +225,7 @@ pub struct ShaderTextureSlotHint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderMaterialHints {
     pub domain: ShaderDomain,
+    pub hidden: bool,
     pub default_render_state: MaterialRenderState,
     pub lock_static_switches: bool,
     pub declared_textures: Option<Vec<ShaderTextureSlotHint>>,
@@ -236,6 +237,7 @@ impl Default for ShaderMaterialHints {
     fn default() -> Self {
         Self {
             domain: ShaderDomain::Surface,
+            hidden: false,
             default_render_state: MaterialRenderState::default(),
             lock_static_switches: false,
             declared_textures: None,
@@ -249,6 +251,7 @@ impl ShaderMaterialHints {
     pub fn builtin_lit() -> Self {
         Self {
             domain: ShaderDomain::Surface,
+            hidden: false,
             default_render_state: MaterialRenderState::default(),
             lock_static_switches: false,
             declared_textures: Some(vec![
@@ -298,6 +301,7 @@ impl ShaderMaterialHints {
     pub fn builtin_unlit() -> Self {
         Self {
             domain: ShaderDomain::Surface,
+            hidden: false,
             default_render_state: MaterialRenderState::default(),
             lock_static_switches: false,
             declared_textures: Some(vec![ShaderTextureSlotHint {
@@ -321,6 +325,7 @@ impl ShaderMaterialHints {
         } else {
             builtin_uids::shader_info(uid).map(|info| Self {
                 domain: info.domain,
+                hidden: !info.domain.is_surface(),
                 ..Default::default()
             })
         }
@@ -502,8 +507,10 @@ pub fn parse_shader_material_hints_from_wesl(src: &str) -> ShaderMaterialHints {
     let clean = strip_wgsl_comments(src);
     let mut hints = ShaderMaterialHints::default();
     let mut explicit_domain = false;
+    let mut explicit_hidden: Option<bool> = None;
     let mut explicit_pass_roles: Vec<String> = Vec::new();
     let mut textures: Vec<ShaderTextureSlotHint> = Vec::new();
+    let has_eval_post = clean.contains("fn eval_post");
 
     let mut cursor = clean.as_str();
     while let Some(at_idx) = cursor.find('@') {
@@ -521,9 +528,17 @@ pub fn parse_shader_material_hints_from_wesl(src: &str) -> ShaderMaterialHints {
                                 explicit_domain = true;
                             }
                             if let Some((inner, _)) = extract_balanced_parens(opt_rest) {
-                                apply_shader_option(opt_name, inner, &mut hints);
+                                if opt_name == "hidden" {
+                                    explicit_hidden = Some(
+                                        !matches!(inner.trim().to_ascii_lowercase().as_str(), "false"),
+                                    );
+                                } else {
+                                    apply_shader_option(opt_name, inner, &mut hints);
+                                }
                             } else if opt_name == "lock_static_switches" {
                                 hints.lock_static_switches = true;
+                            } else if opt_name == "hidden" {
+                                explicit_hidden = Some(true);
                             }
                         }
                     }
@@ -631,8 +646,13 @@ pub fn parse_shader_material_hints_from_wesl(src: &str) -> ShaderMaterialHints {
     if !explicit_domain && !explicit_pass_roles.is_empty() {
         let refs: Vec<&str> = explicit_pass_roles.iter().map(String::as_str).collect();
         hints.domain = ShaderDomain::infer_from_roles(&refs);
+    } else if !explicit_domain && has_eval_post {
+        hints.domain = ShaderDomain::PostProcess;
     }
-    if hints.domain.is_surface() {
+    let is_eval_post =
+        hints.domain == ShaderDomain::PostProcess && has_eval_post && explicit_pass_roles.is_empty();
+    hints.hidden = explicit_hidden.unwrap_or(!(hints.domain.is_surface() || is_eval_post));
+    if hints.domain.is_surface() || is_eval_post {
         hints.declared_textures = Some(textures);
     }
     hints

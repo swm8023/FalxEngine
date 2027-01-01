@@ -245,6 +245,13 @@ pub fn scan_workspace(
     let mut registry = AssetRegistry::default();
     let mut gameplay = volume::GameplayProfiles::default();
     registry.register_builtins()?;
+    if let Some(bytes) = files.get(falx_runtime::environment::SHADER_GLOBALS_PATH) {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| Error(format!("{}: {e}", falx_runtime::environment::SHADER_GLOBALS_PATH)))?;
+        let cfg: falx_runtime::environment::ShaderGlobalsConfig = toml::from_str(text)
+            .map_err(|e| Error(format!("{}: {e}", falx_runtime::environment::SHADER_GLOBALS_PATH)))?;
+        registry.volume.register_shader_globals(&cfg)?;
+    }
     let mut created_metas = Vec::new();
 
     let mut asset_paths: Vec<String> = files
@@ -536,6 +543,13 @@ pub fn scan_store_with_options(
     let mut registry = AssetRegistry::default();
     let mut gameplay = volume::GameplayProfiles::default();
     registry.register_builtins()?;
+    if let Ok(bytes) = store.read_file(falx_runtime::environment::SHADER_GLOBALS_PATH) {
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| Error(format!("{}: {e}", falx_runtime::environment::SHADER_GLOBALS_PATH)))?;
+        let cfg: falx_runtime::environment::ShaderGlobalsConfig = toml::from_str(text)
+            .map_err(|e| Error(format!("{}: {e}", falx_runtime::environment::SHADER_GLOBALS_PATH)))?;
+        registry.volume.register_shader_globals(&cfg)?;
+    }
     let mut created_metas = Vec::new();
 
     let mut asset_paths: Vec<String> = store

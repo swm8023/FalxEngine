@@ -209,3 +209,64 @@ export function watchVolume(sample: () => void, interval: number) {
   const timer = setInterval(sample, interval);
   return () => clearInterval(timer);
 }
+
+/** Infers `AssetRefInput` assetKind filter from a Volume `resource` field's semantic/key. */
+export function inferVolumeResourceKind(field: VolumeField): string | undefined {
+  const sem = (field.semantic ?? "").toLowerCase();
+  const key = field.key.toLowerCase();
+  if (sem.includes("material") || key.endsWith("material")) return "Material";
+  if (sem.includes("texture") || key.endsWith("_map") || key.endsWith("_tex")) return "Texture";
+  if (sem.includes("ibl") || key.includes("ibl")) return "Ibl";
+  return undefined;
+}
+
+function constantBoolOverride(group: VolumeGroup, key: string): boolean | undefined {
+  const entry = group.fields.find((f) => f.key === key);
+  if (!entry?.enabled || !("constant" in entry.source)) return undefined;
+  return "bool" in entry.source.constant ? entry.source.constant.bool : undefined;
+}
+
+/**
+ * Conditional visibility for Volume Profile fields:
+ * - Always visible while search query is active or when the field itself is explicitly enabled.
+ * - For `engine.post_custom`: `<prefix>tint` / `<prefix>intensity` require `<prefix>tint_override` /
+ *   `<prefix>intensity_override` to be enabled and true.
+ * - For native post groups: `<toggle>_*` sub-fields hide when their master boolean toggle `<toggle>`
+ *   is explicitly overridden to `false`.
+ */
+export function isVolumeFieldVisible(
+  field: VolumeField,
+  definition: VolumeDefinition,
+  group: VolumeGroup,
+  searchQuery = ""
+): boolean {
+  if (searchQuery.trim().length > 0) return true;
+  const selfEntry = group.fields.find((f) => f.key === field.key);
+  if (selfEntry?.enabled) return true;
+
+  const defId = typeId(definition.key);
+  if (defId === "engine.post_custom") {
+    const tintMatch = field.key.match(/^(slot\d+_)?tint$/);
+    if (tintMatch) {
+      const toggleKey = `${tintMatch[1] ?? ""}tint_override`;
+      return constantBoolOverride(group, toggleKey) === true;
+    }
+    const intMatch = field.key.match(/^(slot\d+_)?intensity$/);
+    if (intMatch) {
+      const toggleKey = `${intMatch[1] ?? ""}intensity_override`;
+      return constantBoolOverride(group, toggleKey) === true;
+    }
+    return true;
+  }
+
+  const boolKeys = definition.fields
+    .filter((f) => f.key !== field.key && "bool" in f.default)
+    .map((f) => f.key);
+  for (const toggleKey of boolKeys) {
+    if (field.key.startsWith(`${toggleKey}_`)) {
+      const overrideVal = constantBoolOverride(group, toggleKey);
+      if (overrideVal === false) return false;
+    }
+  }
+  return true;
+}

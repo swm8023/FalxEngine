@@ -1201,13 +1201,16 @@ pub fn editor_component_command() -> i32 {
                 } else {
                     fields.remove(field);
                 }
-                if cmd.key == "falx.mesh_renderer" && parents.is_empty() && field == "mesh" {
+                if cmd.key == "falx.mesh_renderer"
+                    && parents.is_empty()
+                    && matches!(field.as_str(), "mesh" | "material_overrides")
+                {
                     EDITOR.with(|e| {
                         crate::service::validate_renderer_edit(
                             &e.borrow().project,
                             cmd.id,
                             target,
-                            true,
+                            field == "mesh",
                         )
                     })?;
                 }

@@ -659,3 +659,379 @@ fn post_process_exposure_and_history_follow_the_final_render_plan() {
     assert!(!HistoryCompatibility::between(&current, &ssr_only).temporal);
     assert!(HistoryCompatibility::between(&ssr_only, &ssr_only).temporal);
 }
+
+#[test]
+fn volume_target_view_blends_global_params_shader_globals_and_custom_post() {
+    use crate::{
+        application::Application,
+        environment::{ShaderGlobalDefault, ShaderGlobalField, ShaderGlobalType, ShaderGlobalsConfig},
+        fileloader::{
+            cooked::{CookedAsset, SceneAsset},
+            ecs_asset::Record,
+            material_v2::{MaterialRenderState, ParamValue, ResolvedMaterialV2},
+            uid::{ResourceKind, builtin_uids},
+            volume::{VolumeAsset, VolumeRegistry, VolumeSource},
+        },
+        foundation::{ViewId, WorldId},
+        scene::{
+            Camera, GameView, Name, Pose,
+            components::{
+                Hierarchy, PostProcessStack, PostProcessStackEntry, Volume, VolumeFalloff,
+                VolumeProfileBinding, VolumeShape, VolumeShapeKind,
+            },
+        },
+        volume::{FieldSource, ProfileField},
+    };
+    use std::collections::BTreeMap;
+
+    let sg_cfg = ShaderGlobalsConfig {
+        fields: vec![
+            ShaderGlobalField {
+                name: "rain_wetness".into(),
+                ty: ShaderGlobalType::F32,
+                slot: 0,
+                components: Some("x".into()),
+                default: Some(ShaderGlobalDefault::Scalar(0.1)),
+                min: Some(0.0),
+                max: Some(1.0),
+                display_name: Some("雨湿".into()),
+            },
+            ShaderGlobalField {
+                name: "snow_tint".into(),
+                ty: ShaderGlobalType::Color,
+                slot: 1,
+                components: Some("xyz".into()),
+                default: Some(ShaderGlobalDefault::Array(vec![0.2, 0.3, 0.4])),
+                min: None,
+                max: None,
+                display_name: None,
+            },
+        ],
+    };
+    let mut reg = VolumeRegistry::builtins();
+    reg.register_shader_globals(&sg_cfg).unwrap();
+
+    let cam_post_mat = AssetUid::deterministic("test.post", "camera_vignette");
+    let vol_post_mat = AssetUid::deterministic("test.post", "underwater_fx");
+    let local_profile_uid = AssetUid::deterministic("test.vol", "local_rain_cave");
+    let sg_def = sg_cfg.to_volume_definition().unwrap();
+
+    let profile = Profile {
+        uid: local_profile_uid,
+        version: 1,
+        groups: vec![
+            ProfileGroup {
+                id: GLOBAL_RENDER_PARAMS.into(),
+                type_key: definitions()[8].key.clone(),
+                version: 1,
+                fields: vec![
+                    ProfileField {
+                        key: "wind".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Vec4([4.0, 0.0, 2.0, 1.5])),
+                    },
+                    ProfileField {
+                        key: "baked_lighting_blend".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Float(0.75)),
+                    },
+                ],
+            },
+            ProfileGroup {
+                id: crate::environment::SHADER_GLOBALS_GROUP.into(),
+                type_key: sg_def.key.clone(),
+                version: sg_def.version,
+                fields: vec![
+                    ProfileField {
+                        key: "rain_wetness".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Float(0.9)),
+                    },
+                    ProfileField {
+                        key: "snow_tint".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Color([0.8, 0.9, 1.0])),
+                    },
+                ],
+            },
+            ProfileGroup {
+                id: POST_CUSTOM.into(),
+                type_key: definitions()[9].key.clone(),
+                version: 1,
+                fields: vec![
+                    ProfileField {
+                        key: "material".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Resource(vol_post_mat)),
+                    },
+                    ProfileField {
+                        key: "weight".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Float(0.8)),
+                    },
+                    ProfileField {
+                        key: "tint_override".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Bool(true)),
+                    },
+                    ProfileField {
+                        key: "tint".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Color([0.1, 0.5, 0.9])),
+                    },
+                    ProfileField {
+                        key: "intensity_override".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Bool(true)),
+                    },
+                    ProfileField {
+                        key: "intensity".into(),
+                        enabled: true,
+                        source: FieldSource::Constant(Value::Float(1.5)),
+                    },
+                ],
+            },
+        ],
+    };
+
+    // Build scene with a local box volume centered at origin covering [-5..5]
+    let mut vol_rec = Record::new(1);
+    vol_rec.put(Name("local_rain_volume".into()));
+    vol_rec.put(Hierarchy { parent: None, order: 0 });
+    vol_rec.put(Pose::default());
+    vol_rec.put(Volume {
+        enabled: true,
+        layer_mask: u32::MAX,
+        priority: 10,
+        weight: 1.0,
+        blend_distance: 0.0,
+        falloff: VolumeFalloff::Linear,
+    });
+    vol_rec.put(VolumeShape {
+        kind: VolumeShapeKind::Box,
+        half_extents: [5.0, 5.0, 5.0],
+        radius: 5.0,
+    });
+    vol_rec.put(VolumeProfileBinding {
+        default_profile: Some(local_profile_uid),
+        ..Default::default()
+    });
+
+    let mut app = Application::default();
+    app.load_scene_asset(
+        &SceneAsset {
+            entities: vec![vol_rec],
+            ..Default::default()
+        },
+        320,
+        200,
+    )
+    .unwrap();
+    app.install_streamed_asset(
+        vol_post_mat,
+        CookedAsset::Material(ResolvedMaterialV2 {
+            shader_uid: AssetUid::deterministic("test.post", "underwater_shader"),
+            parent_uid: None,
+            lock_static_switches: false,
+            effective_compile_key: [0; 32],
+            render_state: MaterialRenderState::default(),
+            keywords: BTreeMap::new(),
+            params: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+        }),
+    );
+    app.install_streamed_asset(
+        local_profile_uid,
+        CookedAsset::Volume(VolumeAsset {
+            source: VolumeSource::Profile(profile),
+            dependencies: BTreeMap::from([
+                (vol_post_mat, ResourceKind::Material),
+                (builtin_uids::default_material(), ResourceKind::Material),
+            ]),
+        }),
+    );
+
+    let (view_in, cam_in, view_out, cam_out) = {
+        let world = app.worlds.get_mut(&WorldId(1)).unwrap();
+        world.global_params.custom[7] = [9.0, 8.0, 7.0, 6.0];
+        world.volume_commands().set_registry(reg).unwrap();
+
+        let view_in = world.views[0].id;
+        let cam_in = world.views[0].main_camera;
+        if let Some(mut cam) = world.ecs.get_mut::<Camera>(cam_in) {
+            cam.pose.eye = [0.0, 0.0, 0.0];
+            cam.pose.look_at = [0.0, 0.0, -1.0];
+        }
+        if let Some(mut pose) = world.ecs.get_mut::<Pose>(cam_in) {
+            pose.translation = [0.0, 0.0, 0.0];
+        }
+        world.ecs.entity_mut(cam_in).insert(PostProcessStack {
+            entries: vec![
+                PostProcessStackEntry {
+                    material: cam_post_mat,
+                    weight: 0.6,
+                    enabled: true,
+                },
+                PostProcessStackEntry {
+                    material: AssetUid::deterministic("test.post", "disabled_fx"),
+                    weight: 0.9,
+                    enabled: false,
+                },
+            ],
+        });
+
+        let mut c_out = *world.ecs.get::<Camera>(cam_in).unwrap();
+        c_out.pose.eye = [100.0, 0.0, 0.0];
+        c_out.pose.look_at = [100.0, 0.0, -1.0];
+        let cam_out = world
+            .ecs
+            .spawn((
+                Pose {
+                    translation: [100.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                c_out,
+            ))
+            .id();
+        let view_out = ViewId(view_in.0 + 1);
+        let viewport = world.views[0].viewport;
+        world.views.push(GameView {
+            id: view_out,
+            world: WorldId(1),
+            viewport,
+            main_camera: cam_out,
+            cameras: vec![cam_out],
+            orthographic_height: None,
+        });
+        (view_in, cam_in, view_out, cam_out)
+    };
+
+    app.simulate(0.0).unwrap();
+    let world = &app.worlds[&WorldId(1)];
+    assert!(
+        world.volumes().diagnostics.is_empty(),
+        "unexpected volume diagnostics: {:?}",
+        world.volumes().diagnostics
+    );
+
+    // Inside local Volume: View-scoped global_render_params & shader_globals apply while custom[7] stays intact
+    let gp_in = world.volume_global_params(view_in, cam_in).unwrap();
+    assert_eq!(gp_in.wind, [4.0, 0.0, 2.0, 1.5]);
+    assert!((gp_in.baked_lighting_blend - 0.75).abs() < 1e-5);
+    assert!((gp_in.custom[0][0] - 0.9).abs() < 1e-5);
+    assert!((gp_in.custom[1][0] - 0.8).abs() < 1e-5);
+    assert!((gp_in.custom[1][1] - 0.9).abs() < 1e-5);
+    assert!((gp_in.custom[1][2] - 1.0).abs() < 1e-5);
+    assert_eq!(gp_in.custom[7], [9.0, 8.0, 7.0, 6.0]);
+
+    // Outside local Volume: falls back cleanly to World defaults + shader_globals defaults
+    let gp_out = world.volume_global_params(view_out, cam_out).unwrap();
+    assert_eq!(gp_out.wind, GlobalRenderParams::default().wind);
+    assert!((gp_out.custom[0][0] - 0.1).abs() < 1e-5);
+    assert!((gp_out.custom[1][0] - 0.2).abs() < 1e-5);
+    assert_eq!(gp_out.custom[7], [9.0, 8.0, 7.0, 6.0]);
+
+    // Custom post merges Camera PostProcessStack + Volume custom_post (ignoring disabled entries)
+    let cp_in = world.volume_custom_post(view_in, cam_in).unwrap();
+    assert_eq!(cp_in.len(), 2);
+    assert_eq!(cp_in[0].material, cam_post_mat);
+    assert!((cp_in[0].weight - 0.6).abs() < 1e-5);
+    assert_eq!(cp_in[1].material, vol_post_mat);
+    assert!((cp_in[1].weight - 0.8).abs() < 1e-5);
+    assert!(cp_in[1]
+        .param_overrides
+        .iter()
+        .any(|(k, v)| k == "tint" && *v == ParamValue::Vec4([0.1, 0.5, 0.9, 1.0])));
+    assert!(cp_in[1]
+        .param_overrides
+        .iter()
+        .any(|(k, v)| k == "intensity" && *v == ParamValue::F32(1.5)));
+
+    let cp_out = world.volume_custom_post(view_out, cam_out).unwrap();
+    assert!(cp_out.is_empty());
+}
+
+#[test]
+fn post_process_stack_document_and_v8_column_roundtrip() {
+    use crate::{
+        fileloader::{
+            cooked::CellId,
+            ecs_asset::{Document, Record},
+            world_format::{
+                column_install::PreparedCell,
+                columns::{Batch, CellColumns},
+            },
+        },
+        scene::{
+            Name,
+            components::{
+                Hierarchy, Pose, PostProcessStack, PostProcessStackEntry, columns,
+            },
+        },
+    };
+    let mat = AssetUid::deterministic("test.post", "stack_mat");
+    let stack = PostProcessStack {
+        entries: vec![PostProcessStackEntry {
+            material: mat,
+            weight: 0.75,
+            enabled: true,
+        }],
+    };
+    let mut rec = Record::new(1);
+    rec.put(Name("post_stack_camera".into()));
+    rec.put(Hierarchy { parent: None, order: 0 });
+    rec.put(Pose::default());
+    rec.put(stack.clone());
+
+    let mut doc = Document {
+        format: "falx.ecs".into(),
+        kind: "scene".into(),
+        version: 2,
+        uid: AssetUid::deterministic("test.scene", "post_stack_scene"),
+        name: "PostStackScene".into(),
+        next_id: 2,
+        default_font: None,
+        world_partition: None,
+        entities: vec![rec],
+    };
+    doc.normalize().unwrap();
+    let roundtrip: PostProcessStack = doc.entities[0].read().unwrap().unwrap();
+    assert_eq!(roundtrip, stack);
+
+    // Full v8 Cell binary encode -> PreparedCell::decode -> EcsWorld install roundtrip
+    let direct = columns::direct_registry().unwrap();
+    let mut col_rec = Record::new(1);
+    col_rec.put(Pose::default());
+    col_rec.put(stack.clone());
+    let batch = Batch::from_records(&direct, &[&col_rec]).unwrap();
+    let cell = CellColumns {
+        owner: AssetUid::deterministic("world", "post_stack"),
+        uid: AssetUid::deterministic("cell", "post_stack"),
+        cell_id: CellId::PERSISTENT,
+        local_offset: Default::default(),
+        name: "post_stack_cell".into(),
+        dependencies: Vec::new(),
+        shared: Vec::new(),
+        batches: vec![batch],
+    };
+    let raw = cell.encode(&direct).unwrap();
+    let prepared = PreparedCell::decode("post_stack_cell", &raw, &direct).unwrap();
+    let mut ecs = crate::ecs::EcsWorld::new();
+    let _installed = prepared.install(&mut ecs).unwrap();
+    let installed: Vec<&PostProcessStack> = ecs.query::<&PostProcessStack>().iter(&ecs).collect();
+    assert_eq!(installed, vec![&stack]);
+
+    // Negative / NaN weights must fail validation
+    assert!(
+        PostProcessStack {
+            entries: vec![PostProcessStackEntry {
+                material: mat,
+                weight: -0.1,
+                enabled: true,
+            }],
+        }
+        .validate()
+        .is_err()
+    );
+}

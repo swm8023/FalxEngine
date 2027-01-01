@@ -64,6 +64,24 @@ impl FeatureExtensions {
             .retain(|(k, _, f)| *k != kind || f.name() != name);
         self.entries.len() != before
     }
+
+    /// Invokes every registered extension's `prewarm` hook for `kind` before surface acquire.
+    pub fn prewarm(
+        &self,
+        kind: PipelineKind,
+        pass: &crate::render::pbr::PbrPass,
+        shader_index: &crate::render::shader::ShaderIndex,
+        output_format: crate::rhi::gfx::Format,
+        scene_color_format: crate::rhi::gfx::Format,
+        keys: &mut std::collections::HashSet<crate::render::shader::PipelineKey>,
+    ) -> Result<()> {
+        for (entry_kind, _, feature) in &self.entries {
+            if *entry_kind == kind {
+                feature.prewarm(pass, shader_index, output_format, scene_color_format, keys)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) enum Stage {
@@ -113,7 +131,11 @@ impl Recipe {
                         }
                     }
                 }
-                Stage::Output if !post_enabled => ToneMapFeature.prepare(graph, view, scene)?,
+                Stage::Output if !post_enabled => {
+                    post::CUSTOM_POST_BEFORE_TONEMAP.prepare(graph, view, scene)?;
+                    ToneMapFeature.prepare(graph, view, scene)?;
+                    post::CUSTOM_POST_AFTER_TONEMAP.prepare(graph, view, scene)?;
+                }
                 Stage::Output => {
                     for feature in post::POST_FEATURES {
                         feature.prepare(graph, view, scene)?;
@@ -147,7 +169,11 @@ impl Recipe {
                         }
                     }
                 }
-                Stage::Output if !post_enabled => ToneMapFeature.add_passes(graph, view)?,
+                Stage::Output if !post_enabled => {
+                    post::CUSTOM_POST_BEFORE_TONEMAP.add_passes(graph, view)?;
+                    ToneMapFeature.add_passes(graph, view)?;
+                    post::CUSTOM_POST_AFTER_TONEMAP.add_passes(graph, view)?;
+                }
                 Stage::Output => {
                     let mut scoped = graph.scope("PostProcess");
                     for feature in post::POST_FEATURES {

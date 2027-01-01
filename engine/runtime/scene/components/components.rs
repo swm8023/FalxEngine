@@ -70,6 +70,7 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<crate::animation::SkinPart>()?;
     r.register::<crate::animation::SocketBinding>()?;
     r.register::<Camera>()?;
+    r.register::<PostProcessStack>()?;
     r.register::<LodSpec>()?;
     r.register::<CellBox>()?;
     r.register::<Level>()?;
@@ -220,6 +221,15 @@ impl Record {
             )?;
         }
         self.validate_volume_components(ui)?;
+        if let Some(stack) = self.read::<PostProcessStack>()? {
+            stack.validate().map_err(|err| {
+                Error(format!(
+                    "entity {} {}: {err}",
+                    self.id,
+                    PostProcessStack::KEY
+                ))
+            })?;
+        }
         if let Some(lod) = lod {
             lod.validate()
                 .map_err(|err| Error(format!("entity {} {}: {err}", self.id, LodSpec::KEY)))?;

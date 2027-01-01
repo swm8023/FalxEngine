@@ -147,6 +147,11 @@ impl OwnedRow for CellBox {
         self.validate()
     }
 }
+impl OwnedRow for PostProcessStack {
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+}
 
 /// Offset-delimited typed data for the nested UI definitions and lists.
 /// Deserialize straight to the final component, without a reflection map.

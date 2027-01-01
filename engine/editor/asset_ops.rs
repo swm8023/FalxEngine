@@ -552,8 +552,9 @@ pub fn inspect_material_v2(
     })
 }
 
-/// Resolves the `ShaderDomain` of `shader_uid` and rejects any non-`Surface` shader
-/// from being assigned to a 3D surface material.
+/// Resolves the `ShaderDomain` of `shader_uid` and accepts assignable material shaders:
+/// `Surface` shaders and non-hidden programmable `PostProcess` (`eval_post`) shaders.
+/// Rejects `System`, `Ui`, `Skybox`, `Compute`, and hidden internal post-process shaders.
 pub fn validate_material_shader_domain(
     project: &DirectoryProject,
     shader_uid: AssetUid,
@@ -563,7 +564,7 @@ pub fn validate_material_shader_domain(
             return Ok(());
         }
         return Err(Error(format!(
-            "shader '{}' has domain '{}' and cannot be assigned to a 3D surface material (requires domain 'surface')",
+            "shader '{}' has domain '{}' and cannot be assigned to a material (requires domain 'surface' or non-hidden 'post_process')",
             info.path,
             info.domain.as_str()
         )));
@@ -574,7 +575,7 @@ pub fn validate_material_shader_domain(
     };
     if rec.kind != ResourceKind::ShaderLibrary {
         return Err(Error(format!(
-            "asset '{}' is {:?}, not a Surface Shader",
+            "asset '{}' is {:?}, not a Shader",
             rec.package_path, rec.kind
         )));
     }
@@ -582,9 +583,45 @@ pub fn validate_material_shader_domain(
     let hints = shader_material_hints_from_files(&project.files, &project.registry, shader_uid);
     let domain = hints.domain;
 
+    let assignable_post =
+        domain == falx_runtime::fileloader::shader_v2::ShaderDomain::PostProcess && !hints.hidden;
+    if !domain.is_surface() && !assignable_post {
+        return Err(Error(format!(
+            "shader '{}' has domain '{}' and cannot be assigned to a material (requires domain 'surface' or non-hidden 'post_process')",
+            rec.package_path,
+            domain.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that `material_uid` resolves to a `Surface` domain shader (rejecting `PostProcess`
+/// domain materials on 3D `MeshRenderer` slots).
+pub fn validate_surface_material_for_mesh(
+    project: &DirectoryProject,
+    material_uid: AssetUid,
+) -> Result<()> {
+    if material_uid.is_nil() {
+        return Ok(());
+    }
+    let Some(rec) = project.registry.get(material_uid) else {
+        return Ok(());
+    };
+    if rec.is_builtin || rec.kind != ResourceKind::Material || rec.meta_file.is_some() {
+        return Ok(());
+    }
+    let graph = MaterialInheritanceGraph::from_files(&project.files)?;
+    let Ok(shader_uid) = graph.root_shader_uid(material_uid) else {
+        return Ok(());
+    };
+    let domain = if let Some(info) = builtin_uids::shader_info(shader_uid) {
+        info.domain
+    } else {
+        shader_material_hints_from_files(&project.files, &project.registry, shader_uid).domain
+    };
     if !domain.is_surface() {
         return Err(Error(format!(
-            "shader '{}' has domain '{}' and cannot be assigned to a 3D surface material (requires domain 'surface')",
+            "material '{}' uses '{}' domain shader and cannot be assigned to a 3D MeshRenderer slot (requires 'surface' domain)",
             rec.package_path,
             domain.as_str()
         )));

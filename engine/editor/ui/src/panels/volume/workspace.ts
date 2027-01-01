@@ -63,6 +63,44 @@ export function stageVolume(edit: VolumeDraft["edit"], original?: VolumeDocument
   });
 }
 
+// Live drag preview (`commit=false` semantics): captures the pre-drag snapshot once so dragging
+// sliders/colors updates live without accumulating history, and Escape restores pre-drag state.
+const previewSnapshots = new Map<string, VolumeDraft | undefined>();
+
+export function previewVolume(edit: VolumeDraft["edit"], original?: VolumeDocument) {
+  const uid = documentUid(edit);
+  useVolumeDesk.setState(s => {
+    if (s.busy) return s;
+    if (!previewSnapshots.has(uid)) {
+      previewSnapshots.set(uid, s.drafts[uid] ? structuredClone(s.drafts[uid]) : undefined);
+    }
+    return {
+      uid, create: undefined, notice: "", error: "",
+      drafts: { ...s.drafts, [uid]: { edit, original: s.drafts[uid]?.original ?? original } },
+      repair: "definition" in edit.source ? [] : s.repair,
+    };
+  });
+}
+
+export function commitVolumePreview(edit: VolumeDraft["edit"], original?: VolumeDocument) {
+  const uid = documentUid(edit);
+  previewSnapshots.delete(uid);
+  stageVolume(edit, original);
+}
+
+export function cancelVolumePreview(uid: string) {
+  if (!previewSnapshots.has(uid)) return;
+  const previous = previewSnapshots.get(uid);
+  previewSnapshots.delete(uid);
+  useVolumeDesk.setState(s => {
+    if (s.busy) return s;
+    const nextDrafts = { ...s.drafts };
+    if (previous) nextDrafts[uid] = previous;
+    else delete nextDrafts[uid];
+    return { drafts: nextDrafts, notice: "", error: "" };
+  });
+}
+
 export function discardVolume(uid: string) {
   useVolumeDesk.setState(s => {
     const { [uid]: discarded, ...drafts } = s.drafts;
