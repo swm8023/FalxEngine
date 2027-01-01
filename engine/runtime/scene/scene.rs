@@ -30,8 +30,11 @@ pub mod mesh_descriptors;
 pub mod streaming;
 
 pub use crate::application::FrameView;
-pub use crate::render::material::{DynamicMaterial, ParamHandle};
-pub use assets::{AssetHandle, AssetStore};
+pub use crate::fileloader::shader_v2::ParamId;
+pub use crate::render::material::{
+    DynamicMaterial, DynamicMaterialEdit, MaterialInstanceHandle, ParamHandle,
+};
+pub use assets::{AssetHandle, AssetStore, ShaderMaterialSchema};
 pub use components::{
     BakedLightOccluder, CellBox, Level, Lightmap, LodSpec, PlanarReflection, Pose, SoftEntityRef,
     TransformAnimator, Volume, VolumeFalloff, VolumeListener, VolumeProfileBinding, VolumeSampleMode,
@@ -160,7 +163,21 @@ pub struct MeshProjection {
 
 /// Per-entity custom shader parameters mapped directly to `Object.custom_data` (`array<vec4<f32>, 2>`).
 /// Mutating this component never breaks material SRP batching.
-#[derive(Component, Debug, Clone, Copy, Default, PartialEq)]
+#[derive(
+    Component,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[component(summary_tick)]
+#[serde(
+    from = "components::RenderCustomDataSpec",
+    into = "components::RenderCustomDataSpec"
+)]
 pub struct RenderCustomData(pub [[f32; 4]; 2]);
 
 /// Per-world rendering parameters. Wind and custom values are published via

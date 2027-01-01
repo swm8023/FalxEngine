@@ -190,6 +190,14 @@ impl PbrRenderer {
         for &(uid, kind) in evictions {
             self.cache.evict_uid(kind, uid);
         }
+        if let Some(store) = assets {
+            for uid in store.drain_retired_dynamic_materials() {
+                self.cache.evict_uid(
+                    crate::fileloader::uid::ResourceKind::Material,
+                    uid,
+                );
+            }
+        }
         self.advance_gpu_retire(frame_id);
         if let Some(store) = assets {
             for &(uid, kind) in preuploads {
@@ -391,6 +399,17 @@ impl PbrRenderer {
         }
         self.cache.ensure_device(device)?;
         self.ensure_shader_library(shaders)?;
+        let shader_sig = self.shader_index.signature();
+        for pass in &frame.pbr_passes {
+            if let Some(sig) = shader_sig {
+                pass.assets
+                    .register_shader_library_with_signature(shaders.library, sig);
+            }
+            for uid in pass.assets.drain_retired_dynamic_materials() {
+                self.cache
+                    .evict_uid(crate::fileloader::uid::ResourceKind::Material, uid);
+            }
+        }
         self.prev_animation_seconds = self.animation_seconds;
         self.animation_seconds += f64::from(frame.pbr_passes[0].dt);
 

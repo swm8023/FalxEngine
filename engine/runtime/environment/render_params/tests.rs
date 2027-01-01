@@ -1035,3 +1035,98 @@ fn post_process_stack_document_and_v8_column_roundtrip() {
         .is_err()
     );
 }
+
+#[test]
+fn render_custom_data_document_and_v8_fixed_32b_column_roundtrip() {
+    use crate::{
+        fileloader::{
+            cooked::CellId,
+            ecs_asset::{Document, Record},
+            world_format::{
+                column_install::PreparedCell,
+                columns::{Batch, CellColumns},
+            },
+        },
+        scene::{
+            Name, RenderCustomData,
+            components::{Hierarchy, Pose, RenderCustomDataSpec, columns},
+        },
+    };
+    let custom = RenderCustomData([[0.25, 0.5, 0.75, 1.0], [0.9, 0.1, 0.0, 2.0]]);
+    let mut rec_with = Record::new(1);
+    rec_with.put(Name("tinted_tree".into()));
+    rec_with.put(Hierarchy { parent: None, order: 0 });
+    rec_with.put(Pose::default());
+    rec_with.put(custom);
+
+    let mut rec_without = Record::new(2);
+    rec_without.put(Name("plain_rock".into()));
+    rec_without.put(Hierarchy { parent: None, order: 1 });
+    rec_without.put(Pose::default());
+
+    let mut doc = Document {
+        format: "falx.ecs".into(),
+        kind: "scene".into(),
+        version: 2,
+        uid: AssetUid::deterministic("test.scene", "custom_data_scene"),
+        name: "CustomDataScene".into(),
+        next_id: 3,
+        default_font: None,
+        world_partition: None,
+        entities: vec![rec_with, rec_without],
+    };
+    doc.normalize().unwrap();
+    let rt: RenderCustomData = doc.entities[0].read().unwrap().unwrap();
+    assert_eq!(rt, custom);
+    assert!(doc.entities[1].read::<RenderCustomData>().unwrap().is_none());
+
+    // Sparse v8 fixed 32-byte column: entity without component carries 0 column bytes!
+    let direct = columns::direct_registry().unwrap();
+    let mut col_with = Record::new(1);
+    col_with.put(Pose::default());
+    col_with.put(custom);
+    let mut col_without = Record::new(2);
+    col_without.put(Pose::default());
+    let batch_with = Batch::from_records(&direct, &[&col_with]).unwrap();
+    let batch_without = Batch::from_records(&direct, &[&col_without]).unwrap();
+    let cd_col = batch_with
+        .columns
+        .iter()
+        .find(|c| c.key == RenderCustomDataSpec::KEY)
+        .expect("missing falx.render_custom_data column");
+    assert_eq!(cd_col.data.len(), 32);
+    assert!(
+        !batch_without
+            .columns
+            .iter()
+            .any(|c| c.key == RenderCustomDataSpec::KEY),
+        "entities without RenderCustomData must carry 0 bytes in v8 Cell"
+    );
+
+    let cell = CellColumns {
+        owner: AssetUid::deterministic("world", "custom_data"),
+        uid: AssetUid::deterministic("cell", "custom_data"),
+        cell_id: CellId::PERSISTENT,
+        local_offset: Default::default(),
+        name: "custom_data_cell".into(),
+        dependencies: Vec::new(),
+        shared: Vec::new(),
+        batches: vec![batch_with, batch_without],
+    };
+    let raw = cell.encode(&direct).unwrap();
+    let prepared = PreparedCell::decode("custom_data_cell", &raw, &direct).unwrap();
+    let mut ecs = crate::ecs::EcsWorld::new();
+    let _installed = prepared.install(&mut ecs).unwrap();
+    let installed: Vec<&RenderCustomData> = ecs.query::<&RenderCustomData>().iter(&ecs).collect();
+    assert_eq!(installed, vec![&custom]);
+
+    // Non-finite values must be rejected by validation.
+    assert!(
+        RenderCustomDataSpec {
+            slot0: [f32::NAN, 0.0, 0.0, 0.0],
+            slot1: [0.0; 4],
+        }
+        .validate()
+        .is_err()
+    );
+}

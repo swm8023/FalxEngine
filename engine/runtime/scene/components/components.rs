@@ -9,7 +9,7 @@ pub mod volume;
 pub mod volume_bindings;
 
 pub use crate::binding::VolumeBinding;
-pub use crate::scene::{Camera, Environment, Light, MeshRenderer, Name, Visibility};
+pub use crate::scene::{Camera, Environment, Light, MeshRenderer, Name, RenderCustomData, Visibility};
 pub use core::*;
 pub use mesh_definition::*;
 pub use streaming::*;
@@ -54,6 +54,7 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<Stacking>()?;
     r.register::<HitTest>()?;
     r.register::<MeshRenderer>()?;
+    r.register::<RenderCustomData>()?;
     r.register::<Lightmap>()?;
     r.register::<PlanarReflection>()?;
     r.register::<Light>()?;
@@ -227,6 +228,15 @@ impl Record {
                     "entity {} {}: {err}",
                     self.id,
                     PostProcessStack::KEY
+                ))
+            })?;
+        }
+        if let Some(custom) = self.read::<RenderCustomData>()? {
+            RenderCustomDataSpec::from(custom).validate().map_err(|err| {
+                Error(format!(
+                    "entity {} {}: {err}",
+                    self.id,
+                    RenderCustomDataSpec::KEY
                 ))
             })?;
         }

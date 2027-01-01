@@ -9,6 +9,7 @@ import {
   detectGhostTextures,
   detectSrgbMismatches,
   detectTextureDimMismatches,
+  diagnosticItems,
   effectiveParamValue,
   evalVisibleIf,
   filterAssignableMaterialShaders,
@@ -17,9 +18,12 @@ import {
   groupSurfaceShaders,
   hasCompiledVariant,
   isFieldOverridden,
+  readCustomDataField,
   resetFieldToParent,
+  resolveMaterialShaderSchema,
   sliceMixVecChannels,
   updateMixVecChannel,
+  writeCustomDataField,
 } from "./materialSchema.ts";
 
 const sampleShader = {
@@ -796,4 +800,65 @@ test("filterAssignableMaterialShaders includes non-hidden eval_post shaders and 
   assert.equal(grouped[0].groupLabel, "内置 (Built-in)");
   assert.equal(grouped[1].groupLabel, "后处理 (Post-Process)");
   assert.equal(hasCompiledVariant(shaders[3], {}, shaders[3].default_render_state), true);
+});
+
+test("resolveMaterialShaderSchema never falls back to StandardLit while custom schema is loading", () => {
+  const lit = { ...sampleShader, uid: "s-lit", name: "StandardLit" };
+  const custom = { ...sampleShader, uid: "s-custom", name: "WaterCustom" };
+  assert.equal(resolveMaterialShaderSchema([lit], "s-custom"), null);
+  assert.equal(resolveMaterialShaderSchema([lit, custom], "s-custom")?.name, "WaterCustom");
+  assert.equal(resolveMaterialShaderSchema([lit], null), null);
+});
+
+test("custom_data lane helpers pack and unpack slots without clobbering sibling lanes", () => {
+  const tintField = { slot: 0, components: "rgb" };
+  const flashField = { slot: 1, components: "x" };
+  const phaseField = { slot: 1, components: "y" };
+  let s0 = [0, 0, 0, 1];
+  let s1 = [0, 0, 0.5, 0.25];
+
+  ({ slot0: s0, slot1: s1 } = writeCustomDataField(s0, s1, tintField, [0.2, 0.6, 0.8]));
+  ({ slot0: s0, slot1: s1 } = writeCustomDataField(s0, s1, flashField, [0.9]));
+  ({ slot0: s0, slot1: s1 } = writeCustomDataField(s0, s1, phaseField, [3.14]));
+
+  assert.deepEqual(s0, [0.2, 0.6, 0.8, 1]);
+  assert.deepEqual(s1, [0.9, 3.14, 0.5, 0.25]);
+  assert.deepEqual(readCustomDataField(s0, s1, tintField), [0.2, 0.6, 0.8]);
+  assert.deepEqual(readCustomDataField(s0, s1, flashField), [0.9]);
+  assert.deepEqual(readCustomDataField(s0, s1, phaseField), [3.14]);
+});
+
+test("sampler override diff and multi-error diagnosticItems normalize cleanly", () => {
+  const insp = {
+    overridden_params: [],
+    overridden_textures: [],
+    overridden_samplers: ["detail_sampler"],
+    overridden_keywords: [],
+    overridden_render_state: {},
+  };
+  assert.equal(isFieldOverridden(insp, "sampler", "detail_sampler"), true);
+  assert.equal(isFieldOverridden(insp, "sampler", "other"), false);
+
+  const single = diagnosticItems({
+    file: "assets/shaders/a.wesl",
+    line: 12,
+    column: 4,
+    message: "bad token",
+    snippet: "12 | foo\n   |    ^",
+  });
+  assert.equal(single.length, 1);
+  assert.equal(single[0].snippet, "12 | foo\n   |    ^");
+
+  const multi = diagnosticItems({
+    file: "assets/shaders/a.wesl",
+    line: 3,
+    column: 1,
+    message: "err 1",
+    errors: [
+      { file: "assets/shaders/a.wesl", line: 3, column: 1, message: "err 1" },
+      { file: "assets/shaders/a.wesl", line: 9, column: 5, message: "err 2" },
+    ],
+  });
+  assert.equal(multi.length, 2);
+  assert.equal(multi[1].line, 9);
 });

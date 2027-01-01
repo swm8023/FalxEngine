@@ -12,10 +12,13 @@ import type {
   MaterialTomlV2,
   ParamValue,
   ShaderCapabilities,
+  ShaderCompileDiagnostic,
+  ShaderDiagnosticItem,
   ShaderDomain,
   ShaderEntrySchema,
   ShaderVariantSummary,
   TextureSlotDiagnostic,
+  UiCustomDataField,
   UiKeywordSchema,
   UiParamSchema,
   UiTextureSchema,
@@ -545,14 +548,96 @@ export function resetFieldToParent(
 /** Detects whether a child material's current value differs from its inherited parent value. */
 export function isFieldOverridden(
   inspection: MaterialInspectionV2,
-  category: "param" | "texture" | "keyword" | "render_state",
+  category: "param" | "texture" | "keyword" | "sampler" | "render_state",
   key: string
 ): boolean {
   if (category === "param") return inspection.overridden_params.includes(key);
   if (category === "texture") return inspection.overridden_textures.includes(key);
   if (category === "keyword") return inspection.overridden_keywords.includes(key);
+  if (category === "sampler") return inspection.overridden_samplers.includes(key);
   const rs = inspection.overridden_render_state as Record<string, unknown>;
   return rs[key] !== undefined && rs[key] !== null;
+}
+
+/**
+ * Strictly resolves the exact Shader schema for a material without silently falling back to
+ * `StandardLit` (which previously caused custom shaders to flash StandardLit fields while loading).
+ */
+export function resolveMaterialShaderSchema(
+  shaders: ShaderEntrySchema[],
+  shaderUid: string | null | undefined
+): ShaderEntrySchema | null {
+  if (!shaderUid) return null;
+  return shaders.find((s) => s.uid === shaderUid) ?? null;
+}
+
+/** Maps a `@custom_data` component swizzle (`x`, `xy`, `rgb`, `xyzw`, etc.) to `[0..3]` lane indices. */
+export function parseCustomDataLanes(components: string): number[] {
+  const out: number[] = [];
+  for (const ch of components) {
+    const lane =
+      ch === "x" || ch === "r"
+        ? 0
+        : ch === "y" || ch === "g"
+        ? 1
+        : ch === "z" || ch === "b"
+        ? 2
+        : ch === "w" || ch === "a"
+        ? 3
+        : -1;
+    if (lane >= 0 && !out.includes(lane)) out.push(lane);
+  }
+  return out;
+}
+
+export function readCustomDataField(
+  slot0: number[],
+  slot1: number[],
+  field: Pick<UiCustomDataField, "slot" | "components">
+): number[] {
+  const src = field.slot === 1 ? slot1 : slot0;
+  return parseCustomDataLanes(field.components).map((lane) => Number(src[lane] ?? 0));
+}
+
+export function writeCustomDataField(
+  slot0: number[],
+  slot1: number[],
+  field: Pick<UiCustomDataField, "slot" | "components">,
+  values: number[]
+): { slot0: [number, number, number, number]; slot1: [number, number, number, number] } {
+  const next0: [number, number, number, number] = [
+    Number(slot0[0] ?? 0),
+    Number(slot0[1] ?? 0),
+    Number(slot0[2] ?? 0),
+    Number(slot0[3] ?? 0),
+  ];
+  const next1: [number, number, number, number] = [
+    Number(slot1[0] ?? 0),
+    Number(slot1[1] ?? 0),
+    Number(slot1[2] ?? 0),
+    Number(slot1[3] ?? 0),
+  ];
+  const dst = field.slot === 1 ? next1 : next0;
+  const lanes = parseCustomDataLanes(field.components);
+  lanes.forEach((lane, i) => {
+    const v = Number(values[i] ?? 0);
+    if (Number.isFinite(v)) dst[lane] = v;
+  });
+  return { slot0: next0, slot1: next1 };
+}
+
+/** Returns all structured diagnostic entries (supporting multi-error payloads + single fallback). */
+export function diagnosticItems(diag: ShaderCompileDiagnostic): ShaderDiagnosticItem[] {
+  if (diag.errors && diag.errors.length > 0) return diag.errors;
+  return [
+    {
+      file: diag.file,
+      line: diag.line,
+      column: diag.column,
+      message: diag.message,
+      snippet: diag.snippet ?? null,
+    },
+  ];
 }
 
 /**

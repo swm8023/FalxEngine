@@ -342,7 +342,14 @@ export type ParamValue =
 
 export type MaterialBlendMode = "opaque" | "mask" | "blend" | "additive" | "premultiply";
 export type MaterialCullMode = "none" | "front" | "back";
-export type MaterialDepthCompare = "always" | "never" | "less" | "less_equal" | "greater" | "greater_equal";
+export type MaterialDepthCompare =
+  | "always"
+  | "never"
+  | "less"
+  | "less_equal"
+  | "equal"
+  | "greater"
+  | "greater_equal";
 
 export interface MaterialRenderState {
   blend: MaterialBlendMode;
@@ -496,6 +503,16 @@ export interface UiKeywordSchema {
 export type ShaderDomain = "surface" | "system" | "post_process" | "ui" | "skybox" | "compute";
 export type PostStage = "before_transparency" | "before_tonemap" | "after_tonemap";
 
+export interface UiCustomDataField {
+  name: string;
+  display_name: string;
+  slot: 0 | 1;
+  components: string;
+  tooltip: string;
+  widget: UiWidgetKind;
+  default_value?: number[];
+}
+
 export interface ShaderUiSchema {
   shader_uid: string;
   display_name: string;
@@ -511,6 +528,7 @@ export interface ShaderUiSchema {
   params: UiParamSchema[];
   textures: UiTextureSchema[];
   keywords: UiKeywordSchema[];
+  custom_data?: UiCustomDataField[];
 }
 
 export interface MaterialParamLayout {
@@ -596,11 +614,21 @@ export interface ShaderLibrarySchemaSnapshot {
   shaders: ShaderEntrySchema[];
 }
 
+export interface ShaderDiagnosticItem {
+  file: string;
+  line: number;
+  column: number;
+  message: string;
+  snippet?: string | null;
+}
+
 export interface ShaderCompileDiagnostic {
   file: string;
   line: number;
   column: number;
   message: string;
+  snippet?: string | null;
+  errors?: ShaderDiagnosticItem[];
 }
 
 export interface ShaderCompileError {
@@ -620,8 +648,15 @@ export interface ShaderAuditPassSummary {
   custom_wpo_or_clip_variants: number;
 }
 
+export interface ShaderReferencingMaterial {
+  uid: string;
+  package_path: string;
+  source_file: string;
+}
+
 export interface ShaderInspectionPayload extends ShaderEntrySchema {
   ok: true;
+  referencing_materials?: ShaderReferencingMaterial[];
   audit: {
     material_stride_bytes: number;
     texture_count: number;

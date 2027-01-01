@@ -266,12 +266,7 @@ fn match_declared_keyword(mangled: &str, parsed: &ParsedSurfaceShader) -> Option
 pub fn map_wesl_error(source_path: &str, header_offset: u32, raw: &str) -> ShaderCompileDiagnostic {
     // Try extracting line:col from WESL/Naga diagnostic strings and adjusting by header_offset.
     let (line, col) = extract_line_col_from_msg(raw, header_offset);
-    ShaderCompileDiagnostic {
-        file: source_path.to_owned(),
-        line,
-        column: col,
-        message: raw.to_owned(),
-    }
+    ShaderCompileDiagnostic::new(source_path, line, col, raw)
 }
 
 fn extract_line_col_from_msg(msg: &str, header_offset: u32) -> (u32, u32) {
@@ -558,12 +553,7 @@ pub fn compile_specialized_stage(
         let (line, col) = e
             .location(&linked_wgsl)
             .map_or((1, 1), |loc| (loc.line_number.saturating_sub(parsed.header_line_offset).max(1), loc.line_position.max(1)));
-        ShaderCompileDiagnostic {
-            file: parsed.source_path.clone(),
-            line,
-            column: col,
-            message: format!("WGSL parse error in {entry}: {msg}"),
-        }
+        ShaderCompileDiagnostic::new(&parsed.source_path, line, col, format!("WGSL parse error in {entry}: {msg}"))
     })?;
 
     let naga_stage = match stage {
@@ -576,12 +566,12 @@ pub fn compile_specialized_stage(
         .entry_points
         .retain(|ep| ep.stage == naga_stage && ep.name == entry);
     if selected.entry_points.is_empty() {
-        return Err(ShaderCompileDiagnostic {
-            file: parsed.source_path.clone(),
-            line: 1,
-            column: 1,
-            message: format!("missing {stage:?} entry point '{entry}'"),
-        });
+        return Err(ShaderCompileDiagnostic::new(
+            &parsed.source_path,
+            1,
+            1,
+            format!("missing {stage:?} entry point '{entry}'"),
+        ));
     }
     naga::compact::compact(&mut selected, naga::compact::KeepUnused::No);
 
@@ -618,12 +608,7 @@ pub fn compile_specialized_stage(
     let info_pre = naga_validator().validate(&selected).map_err(|e| {
         let msg = e.emit_to_string(&linked_wgsl);
         let (line, col) = extract_line_col_from_msg(&msg, parsed.header_line_offset);
-        ShaderCompileDiagnostic {
-            file: parsed.source_path.clone(),
-            line,
-            column: col,
-            message: format!("WGSL validation error in {entry}: {msg}"),
-        }
+        ShaderCompileDiagnostic::new(&parsed.source_path, line, col, format!("WGSL validation error in {entry}: {msg}"))
     })?;
 
     let unpruned_metallic_texture = if stage == Stage::Fragment {
@@ -638,23 +623,13 @@ pub fn compile_specialized_stage(
         None,
         &override_map,
     )
-    .map_err(|e| ShaderCompileDiagnostic {
-        file: parsed.source_path.clone(),
-        line: 1,
-        column: 1,
-        message: format!("override specialization error in {entry}: {e}"),
-    })?;
+    .map_err(|e| ShaderCompileDiagnostic::new(&parsed.source_path, 1, 1, format!("override specialization error in {entry}: {e}")))?;
     let mut module = specialized.into_owned();
     prune_and_compact(&mut module);
     let info = naga_validator().validate(&module).map_err(|e| {
         let msg = e.emit_to_string(&linked_wgsl);
         let (line, col) = extract_line_col_from_msg(&msg, parsed.header_line_offset);
-        ShaderCompileDiagnostic {
-            file: parsed.source_path.clone(),
-            line,
-            column: col,
-            message: format!("post-prune validation error in {entry}: {msg}"),
-        }
+        ShaderCompileDiagnostic::new(&parsed.source_path, line, col, format!("post-prune validation error in {entry}: {msg}"))
     })?;
 
     let bindings = reflect_stage_bindings(&module, &info, stage, &parsed.source_path)?;
@@ -674,28 +649,28 @@ pub fn compile_specialized_stage(
         .count();
     if sampled_tex_count > WEBGPU_MAX_SAMPLED_TEXTURES_PER_STAGE {
         let (line, col) = byte_offset_to_line_col(&parsed.cleaned_wesl, 0);
-        return Err(ShaderCompileDiagnostic {
-            file: parsed.source_path.clone(),
-            line: line.saturating_sub(parsed.header_line_offset).max(1),
-            column: col,
-            message: format!(
+        return Err(ShaderCompileDiagnostic::new(
+            &parsed.source_path,
+            line.saturating_sub(parsed.header_line_offset).max(1),
+            col,
+            format!(
                 "stage '{entry}' uses {sampled_tex_count} sampled textures, exceeding WebGPU baseline limit of {WEBGPU_MAX_SAMPLED_TEXTURES_PER_STAGE} (pack into texture_2d_array or gate unused maps with static @keyword)"
             ),
-        });
+        ));
     }
     let sampler_count = bindings
         .iter()
         .filter(|b| matches!(b.kind, BindingKind::Sampler | BindingKind::ComparisonSampler))
         .count();
     if sampler_count > WEBGPU_MAX_SAMPLERS_PER_STAGE {
-        return Err(ShaderCompileDiagnostic {
-            file: parsed.source_path.clone(),
-            line: 1,
-            column: 1,
-            message: format!(
+        return Err(ShaderCompileDiagnostic::new(
+            &parsed.source_path,
+            1,
+            1,
+            format!(
                 "stage '{entry}' uses {sampler_count} samplers, exceeding WebGPU baseline limit of {WEBGPU_MAX_SAMPLERS_PER_STAGE} (reuse @group(0) static samplers)"
             ),
-        });
+        ));
     }
 
     let mut inputs = Vec::new();
@@ -739,11 +714,8 @@ fn reflect_stage_bindings(
 ) -> std::result::Result<Vec<Binding>, ShaderCompileDiagnostic> {
     let active = info.get_entry_point(0);
     let mut layouter = naga::proc::Layouter::default();
-    layouter.update(module.to_ctx()).map_err(|e| ShaderCompileDiagnostic {
-        file: path.to_owned(),
-        line: 1,
-        column: 1,
-        message: format!("layout error: {e}"),
+    layouter.update(module.to_ctx()).map_err(|e| {
+        ShaderCompileDiagnostic::new(path, 1, 1, format!("layout error: {e}"))
     })?;
     let mut out = Vec::new();
     for (handle, var) in module.global_variables.iter() {
@@ -799,12 +771,12 @@ fn reflect_stage_bindings(
                 },
             ) => BindingKind::Texture3D,
             _ => {
-                return Err(ShaderCompileDiagnostic {
-                    file: path.to_owned(),
-                    line: 1,
-                    column: 1,
-                    message: format!("unsupported WGSL binding {}:{}", binding.group, binding.binding),
-                });
+                return Err(ShaderCompileDiagnostic::new(
+                    path,
+                    1,
+                    1,
+                    format!("unsupported WGSL binding {}:{}", binding.group, binding.binding),
+                ));
             }
         };
         let minimum_size = matches!(kind, BindingKind::Uniform | BindingKind::Storage { .. })

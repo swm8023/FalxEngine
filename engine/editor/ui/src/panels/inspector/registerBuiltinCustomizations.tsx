@@ -1,17 +1,27 @@
 import React, { useEffect, useState } from "react";
 import { Icon } from "@/components/Icon";
 import { AssetRefInput } from "@/components/properties/AssetRefInput";
+import { ColorInput } from "@/components/properties/ColorInput";
 import { DragNumberInput } from "@/components/properties/DragNumberInput";
 import { SliderInput } from "@/components/properties/SliderInput";
 import { VectorInput } from "@/components/properties/VectorInput";
-import { SegmentedControl, ToggleSwitch } from "@/components/properties/SelectAndFlags";
+import { SegmentedControl, SelectInput, ToggleSwitch } from "@/components/properties/SelectAndFlags";
 import { PropertyRow } from "@/components/properties/PropertySheet";
+import { Banner, Button } from "@/components/ui";
 import { customizationRegistry } from "@/core/propertyRegistry";
 import { useEditorStore } from "@/core/editorStore";
 import { useStreamingStore } from "@/core/streamingStore";
 import { useConsoleStore } from "@/core/consoleStore";
+import { toast } from "@/core/toastStore";
+import { readCustomDataField, writeCustomDataField } from "@/core/materialSchema";
 import { MaterialInspector2 } from "@/panels/MaterialInspector2";
-import type { CameraData, EnvironmentData, LightData, MeshRendererData } from "@/core/types";
+import type {
+  CameraData,
+  EnvironmentData,
+  LightData,
+  MeshRendererData,
+  UiCustomDataField,
+} from "@/core/types";
 import { assignSlot, materialRows } from "./meshSlots";
 import { MeshRendererInspector } from "./MeshRendererInspector";
 
@@ -40,6 +50,193 @@ const PLANE_AXES: Array<{ value: string; label: string; normal: [number, number,
   { value: "4", label: "+X", normal: [1, 0, 0] },
   { value: "5", label: "−X", normal: [-1, 0, 0] },
 ];
+
+const RenderCustomDataDrawer: React.FC<{
+  entityId: number;
+  slot0: number[];
+  slot1: number[];
+  disabled?: boolean;
+}> = ({ entityId, slot0, slot1, disabled }) => {
+  const { bridge, snapshot, shaderSchemas, syncFromBridge } = useEditorStore();
+  const pushLog = useConsoleStore((s) => s.push);
+  const [showRaw, setShowRaw] = useState(false);
+
+  const entity = snapshot.scene?.entities.find((e) => e.id === entityId);
+  const meshRenderer = entity?.components?.["falx.mesh_renderer"] as MeshRendererData | undefined;
+  const model = meshRenderer ? snapshot.scene?.models?.[meshRenderer.mesh] : undefined;
+  const mapSelectedMatUid = bridge?.maps?.selected?.mesh_renderer?.bound_materials?.[0] ?? null;
+
+  // Resolve primary material UID for this entity to discover optional `@custom_data` shader metadata.
+  const primaryMatUid = (() => {
+    if (mapSelectedMatUid) return mapSelectedMatUid;
+    if (!meshRenderer || !model) return null;
+    const rows = materialRows(model, meshRenderer, undefined);
+    return rows.find((r) => Boolean(r.material))?.material ?? null;
+  })();
+
+  let customFields: UiCustomDataField[] = [];
+  let shaderName: string | null = null;
+  if (bridge && primaryMatUid) {
+    try {
+      const insp = bridge.inspectMaterial(primaryMatUid);
+      const schema = shaderSchemas.shaders.find((s) => s.uid === insp.resolved.shader_uid);
+      if (schema?.ui_schema?.custom_data?.length) {
+        customFields = schema.ui_schema.custom_data;
+        shaderName = schema.name;
+      }
+    } catch {
+      // Material document not loaded yet; fall back cleanly to raw slot0/slot1 editors.
+    }
+  }
+
+  const s0: [number, number, number, number] = [
+    Number(slot0[0] ?? 0),
+    Number(slot0[1] ?? 0),
+    Number(slot0[2] ?? 0),
+    Number(slot0[3] ?? 0),
+  ];
+  const s1: [number, number, number, number] = [
+    Number(slot1[0] ?? 0),
+    Number(slot1[1] ?? 0),
+    Number(slot1[2] ?? 0),
+    Number(slot1[3] ?? 0),
+  ];
+
+  const writeSlots = (
+    next0: [number, number, number, number],
+    next1: [number, number, number, number],
+    commit: boolean
+  ) => {
+    if (!bridge || disabled) return;
+    try {
+      const maps = bridge.maps;
+      if (maps) {
+        maps.edit("falx.render_custom_data", { slot0: next0, slot1: next1 });
+      } else {
+        bridge.editComponentField(entityId, "falx.render_custom_data", ["slot0"], next0, undefined, { commit });
+        bridge.editComponentField(entityId, "falx.render_custom_data", ["slot1"], next1, undefined, { commit });
+      }
+      if (commit) syncFromBridge();
+    } catch (err) {
+      pushLog((err as Error).message, "error");
+    }
+  };
+
+  const renderSemanticField = (field: UiCustomDataField) => {
+    const vals = readCustomDataField(s0, s1, field);
+    const apply = (nextVals: number[], commit: boolean) => {
+      const next = writeCustomDataField(s0, s1, field, nextVals);
+      writeSlots(next.slot0, next.slot1, commit);
+    };
+    const w = field.widget;
+    const isColor = typeof w === "object" && "color" in w;
+    const isSlider = typeof w === "object" && "slider" in w;
+    const isEnum = typeof w === "object" && "enum" in w;
+
+    return (
+      <PropertyRow
+        key={field.name}
+        label={field.display_name}
+        description={field.tooltip || `Object.custom_data[${field.slot}].${field.components}`}
+      >
+        {isColor && (vals.length === 3 || vals.length === 4) ? (
+          <ColorInput
+            label={field.display_name}
+            value={vals}
+            hdr={w.color.hdr}
+            disabled={disabled}
+            onPreview={(v) => apply(v, false)}
+            onCommit={(v) => apply(v, true)}
+          />
+        ) : isSlider && vals.length === 1 ? (
+          <SliderInput
+            label={field.display_name}
+            value={vals[0]}
+            min={w.slider.min}
+            max={w.slider.max}
+            disabled={disabled}
+            onPreview={(v) => apply([v], false)}
+            onCommit={(v) => apply([v], true)}
+          />
+        ) : isEnum && vals.length === 1 ? (
+          <SelectInput
+            label={field.display_name}
+            value={String(Math.round(vals[0]))}
+            choices={w.enum.labels.map((lbl, idx) => ({ value: String(idx), label: lbl }))}
+            disabled={disabled}
+            onChange={(v) => apply([Number(v)], true)}
+          />
+        ) : vals.length === 1 ? (
+          <DragNumberInput
+            label={field.display_name}
+            value={vals[0]}
+            speed={0.02}
+            disabled={disabled}
+            onPreview={(v) => apply([v], false)}
+            onCommit={(v) => apply([v], true)}
+          />
+        ) : (
+          <VectorInput
+            label={field.display_name}
+            value={vals}
+            speed={0.02}
+            disabled={disabled}
+            onPreview={(v) => apply(v, false)}
+            onCommit={(v) => apply(v, true)}
+          />
+        )}
+      </PropertyRow>
+    );
+  };
+
+  return (
+    <div style={{ display: "grid", gap: 6, width: "100%" }}>
+      {customFields.length > 0 && (
+        <>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 10.5 }}>
+            <span className="ins-kv-muted">
+              按着色器 <code>{shaderName}</code> 的 <code>@custom_data</code> 映射
+            </span>
+            <button
+              type="button"
+              className="btn ghost xs"
+              style={{ height: 18, fontSize: 10 }}
+              onClick={() => setShowRaw((v) => !v)}
+            >
+              {showRaw ? "隐藏原始槽" : "原始 Slot 0/1"}
+            </button>
+          </div>
+          {customFields.map(renderSemanticField)}
+        </>
+      )}
+
+      {(customFields.length === 0 || showRaw) && (
+        <>
+          <PropertyRow label="Slot 0 (vec4)">
+            <VectorInput
+              label="CustomData Slot 0"
+              value={s0}
+              speed={0.02}
+              disabled={disabled}
+              onPreview={(v) => writeSlots([v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 0], s1, false)}
+              onCommit={(v) => writeSlots([v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 0], s1, true)}
+            />
+          </PropertyRow>
+          <PropertyRow label="Slot 1 (vec4)">
+            <VectorInput
+              label="CustomData Slot 1"
+              value={s1}
+              speed={0.02}
+              disabled={disabled}
+              onPreview={(v) => writeSlots(s0, [v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 0], false)}
+              onCommit={(v) => writeSlots(s0, [v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 0], true)}
+            />
+          </PropertyRow>
+        </>
+      )}
+    </div>
+  );
+};
 
 const MaterialSlotsDrawer: React.FC<{
   entityId: number;
@@ -194,20 +391,51 @@ const MaterialSlotsDrawer: React.FC<{
 
             {isExpanded && effectiveAsset && (
               <div className="mat-inline-embed" data-inline-material={effectiveAsset.uid}>
-                <div className="mat-inline-banner">
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    正在编辑共享材质：{effectiveAsset.packagePath.split("/").at(-1)}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn ghost xs"
-                    style={{ height: 19, padding: "0 5px", fontSize: 10 }}
-                    onClick={() => openAssetTab(effectiveAsset)}
-                  >
-                    <Icon name="externalLink" size="sm" />
-                    独立预览
-                  </button>
-                </div>
+                <Banner tone="warn">
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
+                    <span>
+                      正在直接编辑共享材质 <strong>{effectiveAsset.packagePath.split("/").at(-1)}</strong>，修改将影响所有使用该材质的实体。
+                    </span>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {!disabled && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => {
+                            if (!bridge) return;
+                            try {
+                              const baseName = effectiveAsset.packagePath.split("/").at(-1) || "mat";
+                              const folder = effectiveAsset.sourceFile.includes("/")
+                                ? effectiveAsset.sourceFile.slice(0, effectiveAsset.sourceFile.lastIndexOf("/"))
+                                : "assets/materials";
+                              const existingPaths = new Set(snapshot.assets.map((a) => a.packagePath));
+                              let seq = 1;
+                              let childName = `${baseName}_e${entityId}_${slot}`;
+                              while (existingPaths.has(`/${folder}/${childName}`)) {
+                                seq += 1;
+                                childName = `${baseName}_e${entityId}_${slot}_${seq}`;
+                              }
+                              const childUid = bridge.createMaterialInstance(folder, childName, effectiveAsset.uid);
+                              setSlot(slot, childUid);
+                              syncFromBridge();
+                              toast.ok(`已为当前实体派生子材质实例 ${childName}`);
+                            } catch (err) {
+                              const msg = (err as Error).message;
+                              pushLog(msg, "error");
+                              toast.error(msg);
+                            }
+                          }}
+                        >
+                          为当前实体创建子材质实例
+                        </Button>
+                      )}
+                      <Button size="sm" variant="ghost" onClick={() => openAssetTab(effectiveAsset)}>
+                        <Icon name="externalLink" size="sm" />
+                        独立预览
+                      </Button>
+                    </div>
+                  </div>
+                </Banner>
                 <MaterialInspector2
                   key={effectiveAsset.uid}
                   uid={effectiveAsset.uid}
@@ -456,6 +684,24 @@ export function registerBuiltinCustomizations(): void {
     },
   });
 
+  // 1b. RenderCustomData (32 B per-entity Object.custom_data[2]) with @custom_data semantic UI
+  customizationRegistry.registerCustomization("component", "falx.render_custom_data", {
+    headerBadge: () => "32 B · Zero-Batch-Break",
+    fullWidthFields: ["slot0", "slot1"],
+    hiddenFields: ["slot1"],
+    fieldDrawers: {
+      slot0: ({ customizationCtx, disabled }) => (
+        <RenderCustomDataDrawer
+          entityId={customizationCtx.entityId ?? 0}
+          slot0={(customizationCtx.data.slot0 as number[]) ?? [0, 0, 0, 0]}
+          slot1={(customizationCtx.data.slot1 as number[]) ?? [0, 0, 0, 0]}
+          disabled={disabled}
+        />
+      ),
+    },
+  });
+
+  // 2. Lightmap & Planar Reflection
   customizationRegistry.registerCustomization("component", "falx.lightmap", {
     headerBadge: (ctx) => ctx.data.dual_state ? "UV1 · 双态" : "UV1",
     fullWidthFields: ["uv_transform"],

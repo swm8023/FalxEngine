@@ -270,16 +270,16 @@ fn compile_non_surface_shader_v2(
     previous: Option<&ShaderLibraryV2>,
 ) -> std::result::Result<SingleShaderBuildResult, ShaderCompileDiagnostic> {
     if parsed.explicit_passes.is_empty() {
-        return Err(ShaderCompileDiagnostic {
-            file: source_path.to_owned(),
-            line: 1,
-            column: 1,
-            message: format!(
+        return Err(ShaderCompileDiagnostic::new(
+            source_path,
+            1,
+            1,
+            format!(
                 "non-surface shader '{}' (domain '{}') requires at least one @pass(role(...)) entry function",
                 header.name,
                 parsed.domain.as_str()
             ),
-        });
+        ));
     }
 
     let root_stem = source_path.strip_prefix("engine/").unwrap_or(source_path);
@@ -378,12 +378,7 @@ fn compile_non_surface_shader_v2(
                 )?;
                 let bindings = cs.bindings.clone();
                 let blob = emit_stage_blob(root, source_path, &pass.role, &bindings, &cs, target)
-                    .map_err(|e| ShaderCompileDiagnostic {
-                        file: source_path.to_owned(),
-                        line: 1,
-                        column: 1,
-                        message: e.to_string(),
-                    })?;
+                    .map_err(|e| ShaderCompileDiagnostic::new(source_path, 1, 1, e.to_string()))?;
                 raw_stage_count += 1;
                 compiled_stages.push(CompiledStageRef {
                     kind: Stage::Compute,
@@ -395,11 +390,13 @@ fn compile_non_surface_shader_v2(
                 });
                 bindings
             } else {
-                let vs_entry = pass.vertex_entry.as_deref().ok_or_else(|| ShaderCompileDiagnostic {
-                    file: source_path.to_owned(),
-                    line: 1,
-                    column: 1,
-                    message: format!("pass '{}' requires either compute or vertex entry", pass.pass_name),
+                let vs_entry = pass.vertex_entry.as_deref().ok_or_else(|| {
+                    ShaderCompileDiagnostic::new(
+                        source_path,
+                        1,
+                        1,
+                        format!("pass '{}' requires either compute or vertex entry", pass.pass_name),
+                    )
                 })?;
                 let vs = compile_specialized_stage(
                     &resolver,
@@ -424,12 +421,7 @@ fn compile_non_surface_shader_v2(
                     merge_stage_bindings(&vs.bindings, fs.as_ref().map(|f| f.bindings.as_slice()));
                 let vs_blob =
                     emit_stage_blob(root, source_path, &pass.role, &bindings, &vs, target)
-                        .map_err(|e| ShaderCompileDiagnostic {
-                            file: source_path.to_owned(),
-                            line: 1,
-                            column: 1,
-                            message: e.to_string(),
-                        })?;
+                        .map_err(|e| ShaderCompileDiagnostic::new(source_path, 1, 1, e.to_string()))?;
                 raw_stage_count += 1;
                 compiled_stages.push(CompiledStageRef {
                     kind: Stage::Vertex,
@@ -448,12 +440,7 @@ fn compile_non_surface_shader_v2(
                         &fs_stage,
                         target,
                     )
-                    .map_err(|e| ShaderCompileDiagnostic {
-                        file: source_path.to_owned(),
-                        line: 1,
-                        column: 1,
-                        message: e.to_string(),
-                    })?;
+                    .map_err(|e| ShaderCompileDiagnostic::new(source_path, 1, 1, e.to_string()))?;
                     raw_stage_count += 1;
                     compiled_stages.push(CompiledStageRef {
                         kind: Stage::Fragment,
@@ -527,55 +514,32 @@ pub fn prepare_shader(
     sources: &ProjectSources,
     req: &ShaderCompileRequestV2,
 ) -> std::result::Result<ShaderInput, ShaderCompileDiagnostic> {
-    let manifest_text = read_text(root, sources, &req.manifest_path).map_err(|e| {
-        ShaderCompileDiagnostic {
-            file: req.manifest_path.clone(),
-            line: 1,
-            column: 1,
-            message: e.to_string(),
-        }
-    })?;
+    let manifest_text = read_text(root, sources, &req.manifest_path)
+        .map_err(|e| ShaderCompileDiagnostic::new(&req.manifest_path, 1, 1, e.to_string()))?;
     if manifest_text.contains("[passes.") || manifest_text.contains("[variants.") {
-        return Err(ShaderCompileDiagnostic {
-            file: req.manifest_path.clone(),
-            line: 1,
-            column: 1,
-            message: "legacy '[passes.*]' / '[variants.*]' manifest format has been retired; use a 2-line ShaderHeaderV2 (.shader.toml) with '@shader(domain(...), hidden)', '@keyword'/'@enum_keyword', and '@pass(role(...))' in the .wesl file".into(),
-        });
+        return Err(ShaderCompileDiagnostic::new(
+            &req.manifest_path,
+            1,
+            1,
+            "legacy '[passes.*]' / '[variants.*]' manifest format has been retired; use a 2-line ShaderHeaderV2 (.shader.toml) with '@shader(domain(...), hidden)', '@keyword'/'@enum_keyword', and '@pass(role(...))' in the .wesl file",
+        ));
     }
-    let header = ShaderHeaderV2::parse(&manifest_text, &req.manifest_path).map_err(|e| {
-        ShaderCompileDiagnostic {
-            file: req.manifest_path.clone(),
-            line: 1,
-            column: 1,
-            message: e.to_string(),
-        }
-    })?;
-    let uid = header.resolved_uid(&req.manifest_path).map_err(|e| {
-        ShaderCompileDiagnostic {
-            file: req.manifest_path.clone(),
-            line: 1,
-            column: 1,
-            message: e.to_string(),
-        }
-    })?;
+    let header = ShaderHeaderV2::parse(&manifest_text, &req.manifest_path)
+        .map_err(|e| ShaderCompileDiagnostic::new(&req.manifest_path, 1, 1, e.to_string()))?;
+    let uid = header
+        .resolved_uid(&req.manifest_path)
+        .map_err(|e| ShaderCompileDiagnostic::new(&req.manifest_path, 1, 1, e.to_string()))?;
     let source_path = resolve_rel(&req.manifest_path, &header.source);
     if !source_path.ends_with(".wesl") {
-        return Err(ShaderCompileDiagnostic {
-            file: req.manifest_path.clone(),
-            line: 1,
-            column: 1,
-            message: format!("shader source '{source_path}' must use the .wesl extension"),
-        });
+        return Err(ShaderCompileDiagnostic::new(
+            &req.manifest_path,
+            1,
+            1,
+            format!("shader source '{source_path}' must use the .wesl extension"),
+        ));
     }
-    let wesl_text = read_text(root, sources, &source_path).map_err(|e| {
-        ShaderCompileDiagnostic {
-            file: source_path.clone(),
-            line: 1,
-            column: 1,
-            message: e.to_string(),
-        }
-    })?;
+    let wesl_text = read_text(root, sources, &source_path)
+        .map_err(|e| ShaderCompileDiagnostic::new(&source_path, 1, 1, e.to_string()))?;
 
     Ok(ShaderInput { manifest_text, header, uid, source_path, wesl_text })
 }
@@ -608,7 +572,8 @@ pub fn compile_prepared_shader(
             &parsed,
             target,
             previous,
-        );
+        )
+        .map_err(|d| d.with_source_snippet(&wesl_text));
     }
 
     let mut resolver = modules.resolver(true, imports);
@@ -731,16 +696,20 @@ pub fn compile_prepared_shader(
                 &pass.vertex_entry,
                 &merged,
                 &parsed,
-            )?;
+            )
+            .map_err(|d| d.with_source_snippet(&wesl_text))?;
             let fs = match &pass.fragment_entry {
-                Some(entry) => Some(compile_specialized_stage(
-                    &resolver,
-                    &pass_mod_path,
-                    Stage::Fragment,
-                    entry,
-                    &merged,
-                    &parsed,
-                )?),
+                Some(entry) => Some(
+                    compile_specialized_stage(
+                        &resolver,
+                        &pass_mod_path,
+                        Stage::Fragment,
+                        entry,
+                        &merged,
+                        &parsed,
+                    )
+                    .map_err(|d| d.with_source_snippet(&wesl_text))?,
+                ),
                 None => None,
             };
 
@@ -772,12 +741,7 @@ pub fn compile_prepared_shader(
 
             let mut stages = Vec::new();
             let vs_blob = emit_stage_blob(root, &source_path, &resolved_role, &all_bindings, &vs, target)
-                .map_err(|e| ShaderCompileDiagnostic {
-                    file: source_path.clone(),
-                    line: 1,
-                    column: 1,
-                    message: e.to_string(),
-                })?;
+                .map_err(|e| ShaderCompileDiagnostic::new(&source_path, 1, 1, e.to_string()).with_source_snippet(&wesl_text))?;
             raw_stage_count += 1;
             let vs_blob_idx = intern_blob(vs_blob);
             stages.push(CompiledStageRef {
@@ -792,12 +756,7 @@ pub fn compile_prepared_shader(
             if let Some(f) = fs {
                 let fs_blob =
                     emit_stage_blob(root, &source_path, &resolved_role, &all_bindings, &f, target)
-                        .map_err(|e| ShaderCompileDiagnostic {
-                            file: source_path.clone(),
-                            line: 1,
-                            column: 1,
-                            message: e.to_string(),
-                        })?;
+                        .map_err(|e| ShaderCompileDiagnostic::new(&source_path, 1, 1, e.to_string()).with_source_snippet(&wesl_text))?;
                 raw_stage_count += 1;
                 let fs_blob_idx = intern_blob(fs_blob);
                 stages.push(CompiledStageRef {
@@ -872,12 +831,7 @@ pub fn build_library_v2(
             &single.blobs,
             include_ui_schemas.then_some(single.ui_schema),
         )
-        .map_err(|e| ShaderCompileDiagnostic {
-            file: req.manifest_path.clone(),
-            line: 1,
-            column: 1,
-            message: e.to_string(),
-        })?;
+        .map_err(|e| ShaderCompileDiagnostic::new(&req.manifest_path, 1, 1, e.to_string()))?;
     }
     Ok(lib)
 }

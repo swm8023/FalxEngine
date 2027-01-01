@@ -13,11 +13,13 @@ import {
   applyTextureBinding,
   cloneAuthoring,
   detectGhostTextures,
+  diagnosticItems,
   filterAssignableMaterialShaders,
   groupMaterialShaders,
   isFieldOverridden,
   resetFieldToParent,
   resolveActiveReflection,
+  resolveMaterialShaderSchema,
   type SrgbMismatchIssue,
 } from "@/core/materialSchema";
 import {
@@ -33,10 +35,22 @@ import type {
   MaterialCullMode,
   MaterialDepthCompare,
   MaterialInspectionV2,
+  MaterialSamplerDesc,
   MaterialTomlV2,
   ParamValue,
   VariantValue,
 } from "@/core/types";
+
+const WRAP_CHOICES = [
+  { value: "repeat", label: "Repeat" },
+  { value: "clamp_to_edge", label: "Clamp" },
+  { value: "mirror_repeat", label: "Mirror" },
+];
+
+const FILTER_CHOICES = [
+  { value: "linear", label: "Linear" },
+  { value: "nearest", label: "Nearest" },
+];
 
 const BLEND_CHOICES = [
   { value: "opaque", label: "不透明 (Opaque)" },
@@ -55,6 +69,7 @@ const CULL_CHOICES = [
 const DEPTH_TEST_CHOICES = [
   { value: "less_equal", label: "LessEqual" },
   { value: "less", label: "Less" },
+  { value: "equal", label: "Equal" },
   { value: "always", label: "Always" },
   { value: "greater_equal", label: "GreaterEqual" },
   { value: "greater", label: "Greater" },
@@ -153,15 +168,10 @@ export const MaterialInspector2: React.FC<{
     };
   }, [uid]);
 
-  const shader = useMemo(() => {
-    if (!inspection) return null;
-    return (
-      shaderSchemas.shaders.find((s) => s.uid === inspection.resolved.shader_uid) ??
-      shaderSchemas.shaders.find((s) => s.name === "StandardLit") ??
-      shaderSchemas.shaders[0] ??
-      null
-    );
-  }, [inspection, shaderSchemas.shaders]);
+  const shader = useMemo(
+    () => resolveMaterialShaderSchema(shaderSchemas.shaders, inspection?.resolved.shader_uid),
+    [inspection, shaderSchemas.shaders]
+  );
 
   const applyUpdate = (
     nextAuthoring: MaterialTomlV2 | null,
@@ -290,6 +300,14 @@ export const MaterialInspector2: React.FC<{
     else commit(next);
   };
 
+  const setSamplerDesc = (name: string, desc: MaterialSamplerDesc, isPreview = false) => {
+    const next = cloneAuthoring(authoring);
+    next.samplers = next.samplers ?? {};
+    next.samplers[name] = desc;
+    if (isPreview) previewCoalesced(next);
+    else commit(next);
+  };
+
   const handleFieldChange = (field: PropertyFieldSpec, nextPlain: unknown, isPreview: boolean) => {
     const kind = field.sourceMeta?.materialKind;
     if (kind === "param") {
@@ -409,12 +427,23 @@ export const MaterialInspector2: React.FC<{
       )}
 
       {activeError && (
-        <div role="alert" className="prop-diagnostic error" style={{ flexDirection: "column", alignItems: "flex-start" }}>
-          <strong>Shader 编译错误（已安全回退 DefaultMaterial）</strong>
-          <div style={{ fontFamily: "var(--font-mono)", fontSize: 10.5 }}>
-            {activeError.diagnostic.file}:{activeError.diagnostic.line}:{activeError.diagnostic.column}
-          </div>
-          <div>{activeError.diagnostic.message}</div>
+        <div role="alert" className="prop-diagnostic error" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
+          <strong>
+            Shader 编译错误（已安全回退 DefaultMaterial · {diagnosticItems(activeError.diagnostic).length} 项）
+          </strong>
+          {diagnosticItems(activeError.diagnostic).map((item, idx) => (
+            <div key={idx} style={{ width: "100%" }}>
+              <div style={{ fontFamily: "var(--font-mono)", fontSize: 10.5 }}>
+                {item.file}:{item.line}:{item.column}
+              </div>
+              <div>{item.message}</div>
+              {item.snippet && (
+                <pre style={{ margin: "3px 0 0", padding: "4px 6px", background: "rgba(0,0,0,0.25)", borderRadius: 4, fontSize: 10, fontFamily: "var(--font-mono)", overflowX: "auto" }}>
+                  {item.snippet}
+                </pre>
+              )}
+            </div>
+          ))}
         </div>
       )}
 
@@ -697,49 +726,124 @@ export const MaterialInspector2: React.FC<{
       })()}
 
       {/* Section 2: Unified Reflection-Driven Surface Inputs */}
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "2px 4px" }}>
-        <span style={{ fontSize: 11, color: "var(--text-secondary)", fontWeight: 500 }}>
-          反射参数 ({shader?.name || "Unknown"})
-        </span>
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, cursor: "pointer", color: "var(--text-secondary)" }}>
-          <input
-            id="mat2-show-inactive"
-            type="checkbox"
-            checked={showInactive}
-            onChange={(e) => setShowInactive(e.target.checked)}
-          />
-          显示未激活参数
-        </label>
-      </div>
+      {!shader ? (
+        <div className="prop-diagnostic info" data-shader-schema-loading={resolved.shader_uid}>
+          <span>正在加载着色器反射 Schema（{resolved.shader_uid.slice(0, 12)}…）</span>
+        </div>
+      ) : (
+        <>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "2px 4px" }}>
+            <span style={{ fontSize: 11, color: "var(--text-secondary)", fontWeight: 500 }}>
+              反射参数 ({shader.name})
+            </span>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, cursor: "pointer", color: "var(--text-secondary)" }}>
+              <input
+                id="mat2-show-inactive"
+                type="checkbox"
+                checked={showInactive}
+                onChange={(e) => setShowInactive(e.target.checked)}
+              />
+              显示未激活参数
+            </label>
+          </div>
 
-      {groupedSections.map((section) => (
-        <ComponentCard
-          key={section.name}
-          title={section.name}
-          icon="sparkles"
-          accentColor="var(--kind-material)"
-          badge={String(section.fields.length)}
-          forceExpanded={Boolean(searchQuery.trim())}
-        >
-          <PropertySheet
-            source="material"
-            targetKey={shader?.name || uid}
-            componentLabel={section.name}
-            fields={section.fields}
-            values={Object.fromEntries(section.fields.map((f) => [f.name, f.value]))}
-            searchQuery={searchQuery}
-            showDescriptions={showDescriptions}
-            customization={materialCustomization}
-            hideSingleDefaultGroupHeader
-            onPreview={(field, next) => handleFieldChange(field, next, true)}
-            onCommit={(field, next) => handleFieldChange(field, next, false)}
-            onCancel={() => cancelPreview()}
-            onResetField={handleResetField}
-            onToggleOverride={handleToggleOverride}
-            onDiagnosticAction={handleDiagnosticAction}
-          />
-        </ComponentCard>
-      ))}
+          {groupedSections.map((section) => (
+            <ComponentCard
+              key={section.name}
+              title={section.name}
+              icon="sparkles"
+              accentColor="var(--kind-material)"
+              badge={String(section.fields.length)}
+              forceExpanded={Boolean(searchQuery.trim())}
+            >
+              <PropertySheet
+                source="material"
+                targetKey={shader.name || uid}
+                componentLabel={section.name}
+                fields={section.fields}
+                values={Object.fromEntries(section.fields.map((f) => [f.name, f.value]))}
+                searchQuery={searchQuery}
+                showDescriptions={showDescriptions}
+                customization={materialCustomization}
+                hideSingleDefaultGroupHeader
+                onPreview={(field, next) => handleFieldChange(field, next, true)}
+                onCommit={(field, next) => handleFieldChange(field, next, false)}
+                onCancel={() => cancelPreview()}
+                onResetField={handleResetField}
+                onToggleOverride={handleToggleOverride}
+                onDiagnosticAction={handleDiagnosticAction}
+              />
+            </ComponentCard>
+          ))}
+
+          {shader.layout.samplers.length > 0 && (
+            <ComponentCard
+              title="自定义采样器"
+              subtitle="@material_sampler"
+              icon="sliders"
+              accentColor="var(--kind-texture)"
+              badge={String(shader.layout.samplers.length)}
+              defaultCollapsed={embedded}
+              forceExpanded={Boolean(searchQuery.trim())}
+            >
+              {shader.layout.samplers.map((samp) => {
+                const cur: MaterialSamplerDesc = resolved.samplers[samp.name] ?? samp.default_desc;
+                const overridden = isChild && isFieldOverridden(inspection, "sampler", samp.name);
+                const updateSamp = (patch: Partial<MaterialSamplerDesc>, isPreview = false) =>
+                  setSamplerDesc(samp.name, { ...cur, ...patch }, isPreview);
+                return (
+                  <div key={samp.name} className="struct-subbox" data-sampler={samp.name}>
+                    <div className="subbox-head">
+                      <span className="subbox-title">
+                        {samp.name} · @binding({samp.binding})
+                      </span>
+                      {overridden && (
+                        <button
+                          type="button"
+                          className="prop-reset-btn"
+                          title="重置为父材质采样器"
+                          onClick={() => commit(resetFieldToParent(authoring, "sampler", samp.name))}
+                        >
+                          ↺
+                        </button>
+                      )}
+                    </div>
+                    <div className="subbox-body">
+                      <PropertyRow label="寻址 U / V / W" compactLabel>
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 4 }}>
+                          <SelectInput label={`${samp.name} U`} value={cur.wrap_u} choices={WRAP_CHOICES} onChange={(v) => updateSamp({ wrap_u: String(v) as MaterialSamplerDesc["wrap_u"] })} />
+                          <SelectInput label={`${samp.name} V`} value={cur.wrap_v} choices={WRAP_CHOICES} onChange={(v) => updateSamp({ wrap_v: String(v) as MaterialSamplerDesc["wrap_v"] })} />
+                          <SelectInput label={`${samp.name} W`} value={cur.wrap_w} choices={WRAP_CHOICES} onChange={(v) => updateSamp({ wrap_w: String(v) as MaterialSamplerDesc["wrap_w"] })} />
+                        </div>
+                      </PropertyRow>
+                      <PropertyRow label="过滤 Min / Mag / Mip" compactLabel>
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 4 }}>
+                          <SelectInput label={`${samp.name} Min`} value={cur.min_filter} choices={FILTER_CHOICES} onChange={(v) => updateSamp({ min_filter: String(v) as MaterialSamplerDesc["min_filter"] })} />
+                          <SelectInput label={`${samp.name} Mag`} value={cur.mag_filter} choices={FILTER_CHOICES} onChange={(v) => updateSamp({ mag_filter: String(v) as MaterialSamplerDesc["mag_filter"] })} />
+                          <SelectInput label={`${samp.name} Mip`} value={cur.mip_filter} choices={FILTER_CHOICES} onChange={(v) => updateSamp({ mip_filter: String(v) as MaterialSamplerDesc["mip_filter"] })} />
+                        </div>
+                      </PropertyRow>
+                      <PropertyRow label="各向异性 (Aniso)" compactLabel>
+                        <DragNumberInput
+                          label={`${samp.name} Anisotropy`}
+                          integer
+                          min={1}
+                          max={16}
+                          step={1}
+                          value={cur.anisotropy}
+                          onPreview={(v) => updateSamp({ anisotropy: Math.max(1, Math.min(16, Math.round(v))) }, true)}
+                          onCommit={(v) => updateSamp({ anisotropy: Math.max(1, Math.min(16, Math.round(v))) }, false)}
+                          onCancel={cancelPreview}
+                        />
+                      </PropertyRow>
+                    </div>
+                  </div>
+                );
+              })}
+            </ComponentCard>
+          )}
+        </>
+      )}
 
       {/* Section 3: Diagnostics & Ghost Textures */}
       {(() => {

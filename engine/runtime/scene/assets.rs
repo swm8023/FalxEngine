@@ -4,6 +4,8 @@ use crate::fileloader::{
         MeshVertex, ResolvedMaterialV2, SceneAsset, SubMesh, TextureAsset, UiLayoutAsset,
         WorldManifest,
     },
+    material_v2::{MaterialRenderState, MaterialSamplerDesc, ParamValue},
+    shader_v2::{MaterialLayout, ShaderLibraryV2},
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
 use crate::foundation::collections::HashMap;
@@ -12,8 +14,16 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock, Weak},
 };
+
+/// Reflected shader metadata cached in `AssetStore` so `DynamicMaterial` validates parameter/slot
+/// names, value types, and `DOUBLE_SIDED` keyword constraints in O(1) at runtime.
+#[derive(Clone, Debug)]
+pub struct ShaderMaterialSchema {
+    pub layout: MaterialLayout,
+    pub has_double_sided_keyword: bool,
+}
 
 /// Lightweight indirect handle referencing a slot inside `AssetStore` / `GpuResourceCache`.
 /// Updating the underlying asset content swaps the slot payload in place without dirtying entities.
@@ -406,6 +416,10 @@ struct AssetStoreInner {
     texture_dims: HashMap<AssetUid, [u32; 2]>,
     ibls: SlotTable<IblAsset>,
     materials: SlotTable<ResolvedMaterialV2, true>,
+    shader_schemas: HashMap<AssetUid, Arc<ShaderMaterialSchema>>,
+    shader_schemas_signature: Option<[u8; 32]>,
+    dynamic_packed_bytes: HashMap<AssetUid, (u64, u64, Arc<[u8]>)>,
+    retired_dynamic_materials: Arc<Mutex<Vec<AssetUid>>>,
     animations: SlotTable<AnimationClipAsset>,
     graphs: SlotTable<crate::animation::Program>,
     volume_types: SlotTable<crate::fileloader::volume::VolumeAsset>,
@@ -521,11 +535,185 @@ impl AssetStore {
         asset: Arc<ResolvedMaterialV2>,
     ) -> AssetHandle<ResolvedMaterialV2> {
         let bytes = estimate_material_bytes(&asset);
+        let mut guard = self.inner.write().unwrap();
+        guard.dynamic_packed_bytes.remove(&uid);
+        guard.materials.upsert(uid, asset, bytes)
+    }
+
+    /// Registers reflected `MaterialLayout` and keyword metadata for all shaders in `lib` so
+    /// `DynamicMaterial` validates parameter/texture/sampler names, types, and `DOUBLE_SIDED`.
+    pub fn register_shader_library(&self, lib: &ShaderLibraryV2) {
+        self.register_shader_library_with_signature(lib, lib.content_signature());
+    }
+
+    pub(crate) fn register_shader_library_with_signature(
+        &self,
+        lib: &ShaderLibraryV2,
+        signature: [u8; 32],
+    ) {
+        if self.inner.read().unwrap().shader_schemas_signature == Some(signature) {
+            return;
+        }
+        let mut guard = self.inner.write().unwrap();
+        if guard.shader_schemas_signature == Some(signature) {
+            return;
+        }
+        for shader in &lib.shaders {
+            let has_double_sided = shader.default_keywords.contains_key("DOUBLE_SIDED")
+                || shader
+                    .variants
+                    .iter()
+                    .any(|v| v.values.contains_key("DOUBLE_SIDED"));
+            guard.shader_schemas.insert(
+                shader.uid,
+                Arc::new(ShaderMaterialSchema {
+                    layout: shader.layout.clone(),
+                    has_double_sided_keyword: has_double_sided,
+                }),
+            );
+        }
+        guard.shader_schemas_signature = Some(signature);
+    }
+
+    /// Registers or replaces a single shader's reflected `MaterialLayout` metadata.
+    pub fn register_shader_layout(
+        &self,
+        shader_uid: AssetUid,
+        layout: MaterialLayout,
+        has_double_sided_keyword: bool,
+    ) {
+        self.inner.write().unwrap().shader_schemas.insert(
+            shader_uid,
+            Arc::new(ShaderMaterialSchema {
+                layout,
+                has_double_sided_keyword,
+            }),
+        );
+    }
+
+    pub fn shader_material_schema(&self, shader_uid: AssetUid) -> Option<Arc<ShaderMaterialSchema>> {
         self.inner
-            .write()
+            .read()
             .unwrap()
+            .shader_schemas
+            .get(&shader_uid)
+            .cloned()
+    }
+
+    pub(crate) fn dynamic_material_retirement(&self) -> Weak<Mutex<Vec<AssetUid>>> {
+        Arc::downgrade(&self.inner.read().unwrap().retired_dynamic_materials)
+    }
+
+    /// Drains all `DynamicMaterial` UIDs whose handles have been dropped, evicts their CPU
+    /// `AssetStore` slots, and returns the evicted UIDs so the renderer can immediately reclaim
+    /// their GPU `MaterialHeap` blocks.
+    pub fn drain_retired_dynamic_materials(&self) -> Vec<AssetUid> {
+        let queue = {
+            let guard = self.inner.read().unwrap();
+            Arc::clone(&guard.retired_dynamic_materials)
+        };
+        let pending = {
+            let mut q = queue.lock().unwrap();
+            if q.is_empty() {
+                return Vec::new();
+            }
+            std::mem::take(&mut *q)
+        };
+        let mut guard = self.inner.write().unwrap();
+        let mut evicted = Vec::with_capacity(pending.len());
+        for uid in pending {
+            guard.dynamic_packed_bytes.remove(&uid);
+            if guard.materials.evict(uid) {
+                evicted.push(uid);
+            }
+        }
+        evicted
+    }
+
+    /// Fast-path batch update for `DynamicMaterial` scalar/texture/sampler/render-state edits.
+    /// Acquires a single write lock, mutates the stored `Arc<ResolvedMaterialV2>` in place when
+    /// uniquely owned (avoiding 4-`BTreeMap` cloning on steady scalar frames), bumps version once,
+    /// and caches optional pre-packed `MaterialHeap` bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_dynamic_material_batch(
+        &self,
+        uid: AssetUid,
+        fallback_base: &Arc<ResolvedMaterialV2>,
+        params: &[(String, ParamValue)],
+        textures: &[(String, Option<AssetUid>)],
+        samplers: &[(String, MaterialSamplerDesc)],
+        render_state: Option<MaterialRenderState>,
+        packed: Option<(u64, Arc<[u8]>)>,
+    ) {
+        let mut guard = self.inner.write().unwrap();
+        let h = guard.materials.handle(uid);
+        let entry = &mut guard.materials.slots[h.slot as usize];
+        let old_bytes = entry.cpu_bytes;
+        let data = entry
+            .data
+            .get_or_insert_with(|| Arc::clone(fallback_base));
+        let mat = Arc::make_mut(data);
+        for (k, v) in params {
+            mat.params.insert(k.clone(), v.clone());
+        }
+        for (k, v) in textures {
+            mat.textures.insert(k.clone(), *v);
+        }
+        for (k, v) in samplers {
+            mat.samplers.insert(k.clone(), *v);
+        }
+        if let Some(rs) = render_state {
+            mat.render_state = rs;
+        }
+        let new_bytes = estimate_material_bytes(mat);
+        entry.cpu_bytes = new_bytes;
+        entry.resident = true;
+        entry.version = entry.version.wrapping_add(1).max(1);
+        let version = entry.version;
+        guard.materials.total_cpu_bytes = guard
             .materials
-            .upsert(uid, asset, bytes)
+            .total_cpu_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        guard.materials.changed(uid);
+        if let Some((layout_hash, bytes)) = packed {
+            guard
+                .dynamic_packed_bytes
+                .insert(uid, (layout_hash, version, bytes));
+        } else {
+            guard.dynamic_packed_bytes.remove(&uid);
+        }
+    }
+
+    pub(crate) fn upsert_material_with_packed(
+        &self,
+        uid: AssetUid,
+        asset: Arc<ResolvedMaterialV2>,
+        packed: Option<(u64, Arc<[u8]>)>,
+    ) -> AssetHandle<ResolvedMaterialV2> {
+        let bytes = estimate_material_bytes(&asset);
+        let mut guard = self.inner.write().unwrap();
+        let handle = guard.materials.upsert(uid, asset, bytes);
+        let version = guard.materials.slots[handle.slot as usize].version;
+        if let Some((layout_hash, buf)) = packed {
+            guard
+                .dynamic_packed_bytes
+                .insert(uid, (layout_hash, version, buf));
+        } else {
+            guard.dynamic_packed_bytes.remove(&uid);
+        }
+        handle
+    }
+
+    pub(crate) fn dynamic_packed_bytes(
+        &self,
+        uid: AssetUid,
+        layout_hash: u64,
+        version: u64,
+    ) -> Option<Arc<[u8]>> {
+        let guard = self.inner.read().unwrap();
+        let (h, v, bytes) = guard.dynamic_packed_bytes.get(&uid)?;
+        (*h == layout_hash && *v == version).then(|| Arc::clone(bytes))
     }
     pub fn upsert_animation(
         &self,
@@ -686,7 +874,10 @@ impl AssetStore {
             ResourceKind::Mesh => guard.meshes.evict(uid),
             ResourceKind::Texture => guard.textures.evict(uid),
             ResourceKind::Ibl => guard.ibls.evict(uid),
-            ResourceKind::Material => guard.materials.evict(uid),
+            ResourceKind::Material => {
+                guard.dynamic_packed_bytes.remove(&uid);
+                guard.materials.evict(uid)
+            }
             ResourceKind::AnimationClip => guard.animations.evict(uid),
             ResourceKind::AnimationGraph => guard.graphs.evict(uid),
             ResourceKind::VolumeType => guard.volume_types.evict(uid),

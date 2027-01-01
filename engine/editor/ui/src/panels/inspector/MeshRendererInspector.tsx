@@ -2,9 +2,10 @@ import React, { useMemo, useState } from "react";
 import { AssetRefInput } from "@/components/properties/AssetRefInput";
 import { ComponentCard } from "@/components/properties/ComponentCard";
 import { PropertyRow } from "@/components/properties/PropertySheet";
-import { Badge, Button } from "@/components/ui";
+import { Badge, Banner, Button } from "@/components/ui";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
+import { toast } from "@/core/toastStore";
 import type { MapClient } from "@/core/mapClient";
 import type { MeshProjection } from "@/core/types";
 import { assignSlot, bindingState, usedSlots } from "./meshSlots";
@@ -58,7 +59,10 @@ function Override({
   disabled: boolean;
 }) {
   const [inline, setInline] = useState(false);
+  const [creatingChild, setCreatingChild] = useState(false);
+  const bridge = useEditorStore((s) => s.bridge);
   const assets = useEditorStore((s) => s.snapshot.assets);
+  const syncFromBridge = useEditorStore((s) => s.syncFromBridge);
   const current = view.component.material_overrides?.find(
     (item) => item.slot === slot && item.lod === lod
   );
@@ -78,6 +82,33 @@ function Override({
       if (!uid) setInline(false);
     } catch (e) {
       reportError(e);
+    }
+  };
+
+  const handleDeriveChild = () => {
+    if (!bridge || !material || disabled || creatingChild) return;
+    setCreatingChild(true);
+    try {
+      const baseName = material.packagePath.split("/").at(-1) || "mat";
+      const folder = material.sourceFile.includes("/")
+        ? material.sourceFile.slice(0, material.sourceFile.lastIndexOf("/"))
+        : "assets/materials";
+      const existingPaths = new Set(assets.map((a) => a.packagePath));
+      let idx = 1;
+      let candidate = `${baseName}_${slot}_inst`;
+      while (existingPaths.has(`/${folder}/${candidate}`)) {
+        idx += 1;
+        candidate = `${baseName}_${slot}_inst_${idx}`;
+      }
+      const childUid = bridge.createMaterialInstance(folder, candidate, material.uid);
+      maps.edit("falx.mesh_renderer", assignSlot(view.component, slot, lod, childUid));
+      syncFromBridge();
+      toast.ok(`已派生子材质实例 ${candidate} 并挂载至槽位 ${slot}`);
+    } catch (e) {
+      reportError(e);
+      toast.error(String(e));
+    } finally {
+      setCreatingChild(false);
     }
   };
 
@@ -124,6 +155,26 @@ function Override({
 
       {inline && material && !disabled && (
         <div className="mat-inline-embed" data-inline-material={effectiveUid}>
+          <Banner tone="warn">
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
+              <span>
+                正在直接编辑共享材质 <strong>{material.packagePath.split("/").at(-1)}</strong>，修改将影响场景中所有使用该材质的实体。
+              </span>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={creatingChild}
+                  onClick={handleDeriveChild}
+                >
+                  {creatingChild ? "派生中…" : "为当前实体创建子材质实例"}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => openAsset(material.uid)}>
+                  独立标签编辑
+                </Button>
+              </div>
+            </div>
+          </Banner>
           <MaterialInspector2 key={material.uid} uid={material.uid} embedded />
         </div>
       )}

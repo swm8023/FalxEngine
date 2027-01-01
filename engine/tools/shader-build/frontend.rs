@@ -15,23 +15,125 @@ use falx_runtime::fileloader::{
     shader_v2::{
         ExtraPassDesc, MaterialLayout, MixVecChannel, ParamDeclInput, ParamType, PostStage,
         ReflectedSampler, ReflectedTexture, SamplerRef, ShaderDomain, ShaderUiSchema,
-        ShadingModelId, StaticSamplerKind, TextureDim, TextureFallback, UiGroupMeta,
-        UiKeywordOption, UiKeywordSchema, UiParamSchema, UiTextureSchema, UiWidgetKind,
+        ShadingModelId, StaticSamplerKind, TextureDim, TextureFallback, UiCustomDataField,
+        UiGroupMeta, UiKeywordOption, UiKeywordSchema, UiParamSchema, UiTextureSchema,
+        UiWidgetKind,
     },
     uid::AssetUid,
 };
+use falx_runtime::foundation::property_meta::PropertyUiMeta;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use wesl::syntax::{
     Attribute, CustomAttribute, DeclarationKind, Expression, GlobalDeclaration, LiteralExpression,
     Spanned, TranslationUnit, TypeExpression, UnaryOperator,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticItem {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShaderCompileDiagnostic {
     pub file: String,
     pub line: u32,
     pub column: u32,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<DiagnosticItem>,
+}
+
+impl ShaderCompileDiagnostic {
+    pub fn new(
+        file: impl Into<String>,
+        line: u32,
+        column: u32,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            file: file.into(),
+            line,
+            column,
+            message: message.into(),
+            snippet: None,
+            errors: Vec::new(),
+        }
+    }
+
+    pub fn with_source_snippet(mut self, source: &str) -> Self {
+        if self.snippet.is_none() {
+            self.snippet = extract_source_snippet(source, self.line, self.column);
+        }
+        for item in &mut self.errors {
+            if item.snippet.is_none() && item.file == self.file {
+                item.snippet = extract_source_snippet(source, item.line, item.column);
+            }
+        }
+        self
+    }
+
+    pub fn from_items(items: Vec<DiagnosticItem>) -> Self {
+        if let Some(first) = items.first().cloned() {
+            Self {
+                file: first.file,
+                line: first.line,
+                column: first.column,
+                message: first.message,
+                snippet: first.snippet,
+                errors: items,
+            }
+        } else {
+            Self::new("", 1, 1, "unknown shader compilation error")
+        }
+    }
+
+    pub fn all_items(&self) -> Vec<DiagnosticItem> {
+        if !self.errors.is_empty() {
+            return self.errors.clone();
+        }
+        vec![DiagnosticItem {
+            file: self.file.clone(),
+            line: self.line,
+            column: self.column,
+            message: self.message.clone(),
+            snippet: self.snippet.clone(),
+        }]
+    }
+}
+
+/// Renders a concise 3-line source excerpt with a caret pointing at `(line, column)`.
+pub fn extract_source_snippet(source: &str, line: u32, column: u32) -> Option<String> {
+    if line == 0 || source.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    let idx = (line as usize).checked_sub(1)?;
+    if idx >= lines.len() {
+        return None;
+    }
+    let start = idx.saturating_sub(1);
+    let end = (idx + 1).min(lines.len().saturating_sub(1));
+    let width = (end + 1).to_string().len().max(2);
+    let mut out = String::new();
+    for (i, text) in lines.iter().enumerate().take(end + 1).skip(start) {
+        let ln = i + 1;
+        out.push_str(&format!("{ln:>width$} | {text}\n"));
+        if i == idx {
+            let caret_col = (column.max(1) as usize).saturating_sub(1).min(text.chars().count());
+            let pad = " ".repeat(width);
+            let spaces = " ".repeat(caret_col);
+            out.push_str(&format!("{pad} | {spaces}^\n"));
+        }
+    }
+    Some(out.trim_end_matches('\n').to_owned())
 }
 
 impl std::fmt::Display for ShaderCompileDiagnostic {
@@ -129,6 +231,10 @@ struct DocMeta {
     order: Option<i32>,
     tooltip: Option<String>,
     category: Option<String>,
+    unit: Option<String>,
+    step: Option<f64>,
+    speed: Option<f64>,
+    logarithmic: bool,
     channel_hints: [Option<String>; 4],
     option_labels: BTreeMap<String, String>,
 }
@@ -169,6 +275,16 @@ fn extract_adjacent_doc_meta(source: &str, decl_byte_start: usize) -> DocMeta {
             meta.order = rest.parse::<i32>().ok();
         } else if let Some(rest) = strip_key_ci(seg, "tip:") {
             meta.tooltip = Some(rest.to_owned());
+        } else if let Some(rest) = strip_key_ci(seg, "unit:") {
+            if !rest.is_empty() {
+                meta.unit = Some(rest.to_owned());
+            }
+        } else if let Some(rest) = strip_key_ci(seg, "step:") {
+            meta.step = rest.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        } else if let Some(rest) = strip_key_ci(seg, "speed:") {
+            meta.speed = rest.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        } else if seg.eq_ignore_ascii_case("log") || seg.eq_ignore_ascii_case("logarithmic") {
+            meta.logarithmic = true;
         } else if let Some(rest) = strip_key_ci(seg, "category:") {
             if !rest.is_empty() {
                 meta.category = Some(rest.to_owned());
@@ -221,19 +337,184 @@ fn strip_key_ci<'a>(s: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
-fn diag(file: &str, source: &str, offset: usize, message: impl Into<String>) -> ShaderCompileDiagnostic {
+fn diag_item(file: &str, source: &str, offset: usize, message: impl Into<String>) -> DiagnosticItem {
     let (line, column) = byte_offset_to_line_col(source, offset);
-    ShaderCompileDiagnostic {
+    DiagnosticItem {
         file: file.to_owned(),
         line,
         column,
         message: message.into(),
+        snippet: extract_source_snippet(source, line, column),
+    }
+}
+
+fn diag(file: &str, source: &str, offset: usize, message: impl Into<String>) -> ShaderCompileDiagnostic {
+    let item = diag_item(file, source, offset, message);
+    ShaderCompileDiagnostic::from_items(vec![item])
+}
+
+fn parse_ui_meta_attr(
+    ca: &CustomAttribute,
+    file: &str,
+    source: &str,
+    span_start: usize,
+) -> std::result::Result<PropertyUiMeta, ShaderCompileDiagnostic> {
+    let args = ca
+        .arguments
+        .as_ref()
+        .ok_or_else(|| diag(file, source, span_start, "@ui_meta(...) expects one or more entries"))?;
+    let mut meta = PropertyUiMeta::default();
+    for arg in args {
+        let Some((key, vals)) = parse_named_call_arg(arg.node()) else {
+            return Err(diag(
+                file,
+                source,
+                arg.span().start,
+                "invalid entry inside @ui_meta(...)",
+            ));
+        };
+        match key.as_str() {
+            "unit" => {
+                let raw = vals
+                    .first()
+                    .and_then(|e| expr_to_ident(e))
+                    .ok_or_else(|| diag(file, source, arg.span().start, "@ui_meta unit(...) expects identifier"))?;
+                let mapped = match raw.as_str() {
+                    "deg" => "°".to_owned(),
+                    "pct" | "percent" => "%".to_owned(),
+                    "x" | "mul" => "×".to_owned(),
+                    _ => raw,
+                };
+                meta.unit = Some(mapped);
+            }
+            "step" => {
+                let v = vals
+                    .first()
+                    .and_then(|e| expr_to_f64(e))
+                    .ok_or_else(|| diag(file, source, arg.span().start, "@ui_meta step(...) expects number"))?;
+                meta.step = Some(v);
+            }
+            "speed" => {
+                let v = vals
+                    .first()
+                    .and_then(|e| expr_to_f64(e))
+                    .ok_or_else(|| diag(file, source, arg.span().start, "@ui_meta speed(...) expects number"))?;
+                meta.speed = Some(v);
+            }
+            "min" => {
+                let v = vals
+                    .first()
+                    .and_then(|e| expr_to_f64(e))
+                    .ok_or_else(|| diag(file, source, arg.span().start, "@ui_meta min(...) expects number"))?;
+                meta.min = Some(v);
+            }
+            "max" => {
+                let v = vals
+                    .first()
+                    .and_then(|e| expr_to_f64(e))
+                    .ok_or_else(|| diag(file, source, arg.span().start, "@ui_meta max(...) expects number"))?;
+                meta.max = Some(v);
+            }
+            "log" | "logarithmic" => {
+                meta.logarithmic = vals.first().and_then(|e| expr_to_bool(e)).unwrap_or(true);
+            }
+            "read_only" => {
+                meta.read_only = vals.first().and_then(|e| expr_to_bool(e)).unwrap_or(true);
+            }
+            "color" => {
+                meta.color = vals.first().and_then(|e| expr_to_bool(e)).unwrap_or(true);
+            }
+            "hdr" => {
+                meta.hdr = vals.first().and_then(|e| expr_to_bool(e)).unwrap_or(true);
+            }
+            "hidden" => {
+                meta.hidden = vals.first().and_then(|e| expr_to_bool(e)).unwrap_or(true);
+            }
+            "widget" => {
+                let w = vals
+                    .first()
+                    .and_then(|e| expr_to_ident(e))
+                    .ok_or_else(|| diag(file, source, arg.span().start, "@ui_meta widget(...) expects identifier"))?;
+                meta.widget = Some(w);
+            }
+            "label" => {
+                let l = vals
+                    .first()
+                    .and_then(|e| expr_to_ident(e))
+                    .ok_or_else(|| diag(file, source, arg.span().start, "@ui_meta label(...) expects identifier"))?;
+                meta.label = Some(l);
+            }
+            other => {
+                return Err(diag(
+                    file,
+                    source,
+                    arg.span().start,
+                    format!("unknown @ui_meta key '{other}'"),
+                ));
+            }
+        }
+    }
+    Ok(meta)
+}
+
+fn parse_custom_data_lanes(components: &str, expected_len: usize) -> Option<Vec<usize>> {
+    if components.len() != expected_len {
+        return None;
+    }
+    let mut lanes = Vec::with_capacity(expected_len);
+    for ch in components.chars() {
+        let lane = match ch {
+            'x' | 'r' => 0usize,
+            'y' | 'g' => 1usize,
+            'z' | 'b' => 2usize,
+            'w' | 'a' => 3usize,
+            _ => return None,
+        };
+        if lanes.contains(&lane) {
+            return None;
+        }
+        lanes.push(lane);
+    }
+    Some(lanes)
+}
+
+fn default_custom_data_components(ty: ParamType) -> Option<(&'static str, usize)> {
+    match ty {
+        ParamType::F32 => Some(("x", 1)),
+        ParamType::Vec2 => Some(("xy", 2)),
+        ParamType::Vec3 => Some(("xyz", 3)),
+        ParamType::Vec4 => Some(("xyzw", 4)),
+        _ => None,
+    }
+}
+
+fn param_value_to_f32_vec(v: &ParamValue) -> Vec<f32> {
+    match v {
+        ParamValue::F32(x) => vec![*x],
+        ParamValue::Vec2(a) => a.to_vec(),
+        ParamValue::Vec3(a) => a.to_vec(),
+        ParamValue::Vec4(a) => a.to_vec(),
+        _ => Vec::new(),
     }
 }
 
 fn expr_to_ident(expr: &Expression) -> Option<String> {
     match expr {
         Expression::TypeOrIdentifier(t) => Some(t.ident.name().to_string()),
+        _ => None,
+    }
+}
+
+fn expr_to_f64(expr: &Expression) -> Option<f64> {
+    match expr {
+        Expression::Literal(LiteralExpression::AbstractFloat(v)) => Some(*v),
+        Expression::Literal(LiteralExpression::F32(v)) => Some(f64::from(*v)),
+        Expression::Literal(LiteralExpression::AbstractInt(v)) => Some(*v as f64),
+        Expression::Literal(LiteralExpression::I32(v)) => Some(f64::from(*v)),
+        Expression::Literal(LiteralExpression::U32(v)) => Some(f64::from(*v)),
+        Expression::Unary(u) if u.operator == UnaryOperator::Negation => {
+            expr_to_f64(u.operand.node()).map(|v| -v)
+        }
         _ => None,
     }
 }
@@ -850,11 +1131,11 @@ pub fn parse_surface_wesl(
     source_path: &str,
     source: &str,
 ) -> std::result::Result<ParsedSurfaceShader, ShaderCompileDiagnostic> {
-    let tu: TranslationUnit = source.parse().map_err(|e| ShaderCompileDiagnostic {
-        file: source_path.to_owned(),
-        line: 1,
-        column: 1,
-        message: format!("WESL syntax error: {e}"),
+    let tu: TranslationUnit = source.parse().map_err(|e| {
+        let msg = format!("WESL syntax error: {e}");
+        let mut d = ShaderCompileDiagnostic::new(source_path, 1, 1, msg);
+        d.snippet = extract_source_snippet(source, 1, 1);
+        d
     })?;
 
     let mut shading_model: Option<ShadingModelId> = None;
@@ -869,6 +1150,8 @@ pub fn parse_surface_wesl(
     let mut default_render_state = MaterialRenderState::default();
     let mut param_decls: Vec<ParamDeclInput> = Vec::new();
     let mut ui_params: Vec<UiParamSchema> = Vec::new();
+    let mut ui_custom_data: Vec<UiCustomDataField> = Vec::new();
+    let mut custom_data_used_lanes = [[false; 4]; 2];
     let mut textures: Vec<ReflectedTexture> = Vec::new();
     let mut ui_textures: Vec<UiTextureSchema> = Vec::new();
     let mut samplers: Vec<ReflectedSampler> = Vec::new();
@@ -878,6 +1161,7 @@ pub fn parse_surface_wesl(
     let mut hooks = HookPresence::default();
     let mut extra_passes_map: BTreeMap<String, ExtraPassEntry> = BTreeMap::new();
     let mut explicit_passes: Vec<ExplicitPassDecl> = Vec::new();
+    let mut collected_errors: Vec<DiagnosticItem> = Vec::new();
 
     // Byte ranges in `source` to strip (custom attributes & replaced MaterialParams/texture/sampler decls).
     let mut blank_ranges: Vec<(usize, usize)> = Vec::new();
@@ -889,6 +1173,7 @@ pub fn parse_surface_wesl(
         match decl.node() {
             GlobalDeclaration::Struct(st) => {
                 let mut is_mat_params = false;
+                let mut is_custom_data = false;
                 for (span_start, ca) in custom_attrs(&st.attributes) {
                     match ca.name.as_str() {
                         "shader" => {
@@ -910,8 +1195,9 @@ pub fn parse_surface_wesl(
                         }
                         "lock_static_switches" => lock_static_switches = true,
                         "material_params" => is_mat_params = true,
+                        "custom_data" => is_custom_data = true,
                         other => {
-                            return Err(diag(
+                            collected_errors.push(diag_item(
                                 source_path,
                                 source,
                                 span_start,
@@ -922,7 +1208,7 @@ pub fn parse_surface_wesl(
                 }
                 if is_mat_params {
                     if st.ident.name().as_str() != "MaterialParams" {
-                        return Err(diag(
+                        collected_errors.push(diag_item(
                             source_path,
                             source,
                             decl_span.start,
@@ -935,7 +1221,7 @@ pub fn parse_surface_wesl(
                         let m_span = member.span();
                         let field_name = member.ident.name().to_string();
                         let Some(ty) = type_expr_to_param_type(&member.ty) else {
-                            return Err(diag(
+                            collected_errors.push(diag_item(
                                 source_path,
                                 source,
                                 m_span.start,
@@ -944,6 +1230,7 @@ pub fn parse_surface_wesl(
                                     member.ty
                                 ),
                             ));
+                            continue;
                         };
                         let doc = extract_adjacent_doc_meta(source, m_span.start);
                         let mut default_val = ty.default_value();
@@ -952,36 +1239,65 @@ pub fn parse_surface_wesl(
                         let mut order = doc.order.unwrap_or((idx as i32) * 10);
                         let mut hidden = false;
                         let mut visible_if: Option<String> = None;
+                        let mut ui_meta: Option<PropertyUiMeta> = if doc.unit.is_some()
+                            || doc.step.is_some()
+                            || doc.speed.is_some()
+                            || doc.logarithmic
+                        {
+                            Some(PropertyUiMeta {
+                                unit: doc.unit,
+                                step: doc.step,
+                                speed: doc.speed,
+                                logarithmic: doc.logarithmic,
+                                ..Default::default()
+                            })
+                        } else {
+                            None
+                        };
 
                         for (a_start, ca) in custom_attrs(&member.attributes) {
                             match ca.name.as_str() {
                                 "default" => {
-                                    let arg = ca.arguments.as_ref().and_then(|v| v.first()).ok_or_else(|| {
-                                        diag(source_path, source, a_start, "@default expects a value")
-                                    })?;
-                                    default_val = expr_to_param_value(arg.node(), ty).ok_or_else(|| {
-                                        diag(
+                                    let Some(arg) = ca.arguments.as_ref().and_then(|v| v.first()) else {
+                                        collected_errors.push(diag_item(
+                                            source_path,
+                                            source,
+                                            a_start,
+                                            "@default expects a value",
+                                        ));
+                                        continue;
+                                    };
+                                    match expr_to_param_value(arg.node(), ty) {
+                                        Some(v) => default_val = v,
+                                        None => collected_errors.push(diag_item(
                                             source_path,
                                             source,
                                             a_start,
                                             format!("@default value does not match field type {ty:?}"),
-                                        )
-                                    })?;
+                                        )),
+                                    }
                                 }
                                 "range" => {
-                                    let args = ca.arguments.as_ref().ok_or_else(|| {
-                                        diag(source_path, source, a_start, "@range(min, max) expects 2 numbers")
-                                    })?;
-                                    if args.len() != 2 {
-                                        return Err(diag(source_path, source, a_start, "@range expects 2 args"));
+                                    let Some(args) = ca.arguments.as_ref().filter(|a| a.len() == 2) else {
+                                        collected_errors.push(diag_item(
+                                            source_path,
+                                            source,
+                                            a_start,
+                                            "@range(min, max) expects 2 numbers",
+                                        ));
+                                        continue;
+                                    };
+                                    match (expr_to_f32(args[0].node()), expr_to_f32(args[1].node())) {
+                                        (Some(min), Some(max)) => {
+                                            widget = UiWidgetKind::Slider { min, max };
+                                        }
+                                        _ => collected_errors.push(diag_item(
+                                            source_path,
+                                            source,
+                                            a_start,
+                                            "@range min and max must be numeric",
+                                        )),
                                     }
-                                    let min = expr_to_f32(args[0].node()).ok_or_else(|| {
-                                        diag(source_path, source, a_start, "@range min must be numeric")
-                                    })?;
-                                    let max = expr_to_f32(args[1].node()).ok_or_else(|| {
-                                        diag(source_path, source, a_start, "@range max must be numeric")
-                                    })?;
-                                    widget = UiWidgetKind::Slider { min, max };
                                 }
                                 "color" => widget = UiWidgetKind::Color { hdr: false },
                                 "hdr" => widget = UiWidgetKind::Color { hdr: true },
@@ -1006,6 +1322,41 @@ pub fn parse_surface_wesl(
                                     }
                                     widget = UiWidgetKind::MixVec { channels };
                                 }
+                                "ui_meta" => match parse_ui_meta_attr(ca, source_path, source, a_start) {
+                                    Ok(parsed_meta) => {
+                                        let slot = ui_meta.get_or_insert_with(PropertyUiMeta::default);
+                                        if parsed_meta.label.is_some() {
+                                            slot.label = parsed_meta.label;
+                                        }
+                                        if parsed_meta.tooltip.is_some() {
+                                            slot.tooltip = parsed_meta.tooltip;
+                                        }
+                                        if parsed_meta.widget.is_some() {
+                                            slot.widget = parsed_meta.widget;
+                                        }
+                                        if parsed_meta.min.is_some() {
+                                            slot.min = parsed_meta.min;
+                                        }
+                                        if parsed_meta.max.is_some() {
+                                            slot.max = parsed_meta.max;
+                                        }
+                                        if parsed_meta.step.is_some() {
+                                            slot.step = parsed_meta.step;
+                                        }
+                                        if parsed_meta.speed.is_some() {
+                                            slot.speed = parsed_meta.speed;
+                                        }
+                                        if parsed_meta.unit.is_some() {
+                                            slot.unit = parsed_meta.unit;
+                                        }
+                                        slot.logarithmic |= parsed_meta.logarithmic;
+                                        slot.read_only |= parsed_meta.read_only;
+                                        slot.color |= parsed_meta.color;
+                                        slot.hdr |= parsed_meta.hdr;
+                                        slot.hidden |= parsed_meta.hidden;
+                                    }
+                                    Err(d) => collected_errors.extend(d.all_items()),
+                                },
                                 "ui_group" => {
                                     if let Some(g) = ca
                                         .arguments
@@ -1033,7 +1384,7 @@ pub fn parse_surface_wesl(
                                     }
                                 }
                                 other => {
-                                    return Err(diag(
+                                    collected_errors.push(diag_item(
                                         source_path,
                                         source,
                                         a_start,
@@ -1064,7 +1415,177 @@ pub fn parse_surface_wesl(
                             hidden,
                             visible_if,
                             widget,
-                            ui_meta: None,
+                            ui_meta,
+                        });
+                    }
+                } else if is_custom_data {
+                    // Editor-only per-entity Object.custom_data[2] semantic schema; stripped from WGSL.
+                    blank_ranges.push((decl_span.start, decl_span.end));
+                    for member in &st.members {
+                        let m_span = member.span();
+                        let field_name = member.ident.name().to_string();
+                        let Some(ty) = type_expr_to_param_type(&member.ty) else {
+                            collected_errors.push(diag_item(
+                                source_path,
+                                source,
+                                m_span.start,
+                                format!("unsupported @custom_data field type '{}' for '{field_name}'", member.ty),
+                            ));
+                            continue;
+                        };
+                        let Some((default_swiz, expected_len)) = default_custom_data_components(ty) else {
+                            collected_errors.push(diag_item(
+                                source_path,
+                                source,
+                                m_span.start,
+                                format!("@custom_data field '{field_name}' must be f32/vec2/vec3/vec4"),
+                            ));
+                            continue;
+                        };
+                        let doc = extract_adjacent_doc_meta(source, m_span.start);
+                        let mut slot_idx: Option<u8> = None;
+                        let mut components: String = default_swiz.to_owned();
+                        let mut widget = UiWidgetKind::Default;
+                        let mut default_val = ty.default_value();
+
+                        for (a_start, ca) in custom_attrs(&member.attributes) {
+                            match ca.name.as_str() {
+                                "slot" | "custom_data" => {
+                                    let Some(args) = ca.arguments.as_ref().filter(|a| !a.is_empty()) else {
+                                        collected_errors.push(diag_item(
+                                            source_path,
+                                            source,
+                                            a_start,
+                                            "@slot expects slot index 0 or 1 (and optional swizzle like x/xy/rgb)",
+                                        ));
+                                        continue;
+                                    };
+                                    match expr_to_u32(args[0].node()) {
+                                        Some(s) if s <= 1 => slot_idx = Some(s as u8),
+                                        _ => {
+                                            collected_errors.push(diag_item(
+                                                source_path,
+                                                source,
+                                                a_start,
+                                                "@slot index must be 0 or 1 (Object.custom_data[2])",
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(swiz_arg) = args.get(1) {
+                                        if let Some(swiz) = expr_to_ident(swiz_arg.node()) {
+                                            components = swiz;
+                                        } else {
+                                            collected_errors.push(diag_item(
+                                                source_path,
+                                                source,
+                                                swiz_arg.span().start,
+                                                "@slot swizzle must be an identifier (e.g. x, xy, rgb, xyzw)",
+                                            ));
+                                        }
+                                    }
+                                }
+                                "default" => {
+                                    if let Some(arg) = ca.arguments.as_ref().and_then(|v| v.first())
+                                        && let Some(v) = expr_to_param_value(arg.node(), ty)
+                                    {
+                                        default_val = v;
+                                    } else {
+                                        collected_errors.push(diag_item(
+                                            source_path,
+                                            source,
+                                            a_start,
+                                            format!("@custom_data @default does not match {ty:?}"),
+                                        ));
+                                    }
+                                }
+                                "range" => {
+                                    if let Some(args) = ca.arguments.as_ref().filter(|a| a.len() == 2)
+                                        && let (Some(min), Some(max)) = (
+                                            expr_to_f32(args[0].node()),
+                                            expr_to_f32(args[1].node()),
+                                        )
+                                    {
+                                        widget = UiWidgetKind::Slider { min, max };
+                                    } else {
+                                        collected_errors.push(diag_item(
+                                            source_path,
+                                            source,
+                                            a_start,
+                                            "@range(min, max) expects 2 numbers",
+                                        ));
+                                    }
+                                }
+                                "color" => widget = UiWidgetKind::Color { hdr: false },
+                                "hdr" => widget = UiWidgetKind::Color { hdr: true },
+                                "enum_ui" => {
+                                    let labels: Vec<String> = ca
+                                        .arguments
+                                        .iter()
+                                        .flatten()
+                                        .filter_map(|e| expr_to_ident(e.node()))
+                                        .collect();
+                                    widget = UiWidgetKind::Enum { labels };
+                                }
+                                other => {
+                                    collected_errors.push(diag_item(
+                                        source_path,
+                                        source,
+                                        a_start,
+                                        format!("unknown @custom_data attribute '@{other}'"),
+                                    ));
+                                }
+                            }
+                        }
+
+                        let Some(slot) = slot_idx else {
+                            collected_errors.push(diag_item(
+                                source_path,
+                                source,
+                                m_span.start,
+                                format!("@custom_data field '{field_name}' requires @slot(0|1[, swizzle])"),
+                            ));
+                            continue;
+                        };
+                        let Some(lanes) = parse_custom_data_lanes(&components, expected_len) else {
+                            collected_errors.push(diag_item(
+                                source_path,
+                                source,
+                                m_span.start,
+                                format!(
+                                    "@custom_data field '{field_name}': invalid swizzle '{components}' for {expected_len}-component type"
+                                ),
+                            ));
+                            continue;
+                        };
+                        let mut overlap = false;
+                        for &lane in &lanes {
+                            if custom_data_used_lanes[slot as usize][lane] {
+                                overlap = true;
+                            }
+                        }
+                        if overlap {
+                            collected_errors.push(diag_item(
+                                source_path,
+                                source,
+                                m_span.start,
+                                format!(
+                                    "@custom_data field '{field_name}': slot {slot}.{components} overlaps an earlier field"
+                                ),
+                            ));
+                            continue;
+                        }
+                        for lane in lanes {
+                            custom_data_used_lanes[slot as usize][lane] = true;
+                        }
+                        ui_custom_data.push(UiCustomDataField {
+                            name: field_name.clone(),
+                            display_name: doc.display_name.unwrap_or(field_name),
+                            slot,
+                            components,
+                            tooltip: doc.tooltip.unwrap_or_default(),
+                            widget,
+                            default_value: param_value_to_f32_vec(&default_val),
                         });
                     }
                 } else {
@@ -1942,6 +2463,10 @@ pub fn parse_surface_wesl(
     ui_textures.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
     ui_keywords.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
 
+    if !collected_errors.is_empty() {
+        return Err(ShaderCompileDiagnostic::from_items(collected_errors));
+    }
+
     let ui_schema = ShaderUiSchema {
         shader_uid,
         display_name: display_name.to_owned(),
@@ -1957,6 +2482,7 @@ pub fn parse_surface_wesl(
         params: ui_params,
         textures: ui_textures,
         keywords: ui_keywords,
+        custom_data: ui_custom_data,
     };
 
     Ok(ParsedSurfaceShader {

@@ -2050,3 +2050,145 @@ fn fs_debug(v: Screen) -> @location(0) vec4<f32> {
         assert!(prev_lib.blobs.iter().any(|b| b.hash == reused_hash));
     }
 }
+
+#[test]
+fn custom_data_ui_meta_and_multi_error_diagnostics_with_source_snippet() {
+    use falx_runtime::fileloader::shader_v2::{ShaderLibraryV2, UiWidgetKind};
+
+    let mut files = ProjectSources::new();
+    files.insert(
+        "assets/shaders/tree_tint.shader.toml".into(),
+        "name = \"TreeTint\"\nsource = \"tree_tint.wesl\"\n"
+            .as_bytes()
+            .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/tree_tint.wesl".into(),
+        r#"
+import falx::surface::{FragmentIn, SurfaceData, default_surface};
+
+@shader(shading_model(default_lit))
+@material_params
+struct MaterialParams {
+    /// 叶片厚度 | unit: mm | tip: 次表面散射厚度
+    @default(0.4) @range(0.0, 2.0) @ui_meta(step(0.05), speed(0.02), log)
+    thickness: f32,
+};
+
+@custom_data
+struct CustomData {
+    /// 树叶随机色偏 | tip: 逐实例 RGBA 颜色偏移
+    @slot(0) @color @default(vec4(1.0, 1.0, 1.0, 1.0))
+    tint: vec4<f32>,
+    /// 受击闪白
+    @slot(1, x) @range(0.0, 1.0) @default(0.0)
+    hit_flash: f32,
+    /// 风场相位
+    @slot(1, y) @range(0.0, 6.28) @default(0.0)
+    wind_phase: f32,
+};
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    let tint = in_f.custom_data[0].rgb;
+    let flash = in_f.custom_data[1].x;
+    s.base_color = mix(s.base_color * tint, vec3<f32>(1.0), clamp(flash, 0.0, 1.0));
+    s.roughness = clamp(mat.thickness * 0.25, 0.05, 1.0);
+    return s;
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    let req = ShaderCompileRequestV2::default_only("assets/shaders/tree_tint.shader.toml");
+    let compiled = compile_single_shader_v2(crate::workspace_root(), &files, &req, ShaderTarget::Web)
+        .expect("shader with @custom_data and @ui_meta must compile cleanly");
+
+    // 1. @ui_meta & doc-comment metadata flowed into ShaderUiSchema.params
+    let thickness = compiled
+        .ui_schema
+        .params
+        .iter()
+        .find(|p| p.name == "thickness")
+        .expect("missing thickness ui param");
+    let meta = thickness.ui_meta.as_ref().expect("missing ui_meta");
+    assert_eq!(meta.unit.as_deref(), Some("mm"));
+    assert_eq!(meta.step, Some(0.05));
+    assert_eq!(meta.speed, Some(0.02));
+    assert!(meta.logarithmic);
+
+    // 2. @custom_data semantic fields reflected in editor ui_schema & stripped from release builds
+    assert_eq!(compiled.ui_schema.custom_data.len(), 3);
+    assert_eq!(compiled.ui_schema.custom_data[0].name, "tint");
+    assert_eq!(compiled.ui_schema.custom_data[0].display_name, "树叶随机色偏");
+    assert_eq!(compiled.ui_schema.custom_data[0].slot, 0);
+    assert_eq!(compiled.ui_schema.custom_data[0].components, "xyzw");
+    assert!(matches!(
+        compiled.ui_schema.custom_data[0].widget,
+        UiWidgetKind::Color { hdr: false }
+    ));
+    assert_eq!(compiled.ui_schema.custom_data[1].slot, 1);
+    assert_eq!(compiled.ui_schema.custom_data[1].components, "x");
+    assert_eq!(compiled.ui_schema.custom_data[2].slot, 1);
+    assert_eq!(compiled.ui_schema.custom_data[2].components, "y");
+
+    // Release library strips ui_schemas completely (0 bytes of @custom_data metadata in release)
+    let mut lib = ShaderLibraryV2 {
+        ui_schemas: Some(Vec::new()),
+        ..Default::default()
+    };
+    lib.upsert_shader(compiled.entry, &compiled.blobs, Some(compiled.ui_schema))
+        .unwrap();
+    let editor_rt = ShaderLibraryV2::decode(&lib.encode().unwrap()).unwrap();
+    assert_eq!(editor_rt.ui_schemas.as_ref().unwrap()[0].custom_data.len(), 3);
+    lib.strip_ui_schemas();
+    let release_rt = ShaderLibraryV2::decode(&lib.encode().unwrap()).unwrap();
+    assert!(release_rt.ui_schemas.is_none());
+
+    // 3. Multi-error accumulation & source snippet on overlapping @custom_data + bad @ui_meta
+    files.insert(
+        "assets/shaders/tree_tint.wesl".into(),
+        r#"
+import falx::surface::{FragmentIn, SurfaceData, default_surface};
+
+@shader(shading_model(default_lit))
+@material_params
+struct MaterialParams {
+    @bogus_attr
+    thickness: f32,
+};
+
+@custom_data
+struct CustomData {
+    @slot(0, xy)
+    a: vec2<f32>,
+    @slot(0, yz)
+    b: vec2<f32>,
+    @slot(2, x)
+    c: f32,
+};
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    return default_surface(in_f);
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    let diag =
+        compile_single_shader_v2(crate::workspace_root(), &files, &req, ShaderTarget::Web)
+            .unwrap_err();
+    assert!(
+        diag.errors.len() >= 3,
+        "expected >=3 accumulated diagnostics, got {:?}",
+        diag.errors
+    );
+    assert!(
+        diag.snippet.as_deref().is_some_and(|s| s.contains('^')),
+        "diagnostic must include caret source snippet, got {:?}",
+        diag.snippet
+    );
+    assert!(diag.errors.iter().any(|e| e.message.contains("bogus_attr")));
+    assert!(diag.errors.iter().any(|e| e.message.contains("overlaps")));
+    assert!(diag.errors.iter().any(|e| e.message.contains("0 or 1")));
+}

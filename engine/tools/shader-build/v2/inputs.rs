@@ -44,12 +44,7 @@ impl ShaderModules {
             PathOrigin::Package("falx".into()),
             &mut surface,
         )
-        .map_err(|e| ShaderCompileDiagnostic {
-            file: crate::ENGINE_SHADER_DIR.to_owned(),
-            line: 1,
-            column: 1,
-            message: e.to_string(),
-        })?;
+        .map_err(|e| ShaderCompileDiagnostic::new(crate::ENGINE_SHADER_DIR, 1, 1, e.to_string()))?;
         for (path, text) in surface.modules() {
             explicit.add_module(path.clone(), Cow::Owned(text.to_owned()));
             explicit.add_module(
@@ -80,24 +75,32 @@ impl ShaderModules {
         let globals_cfg = if let Some(bytes) =
             sources.get(falx_runtime::environment::SHADER_GLOBALS_PATH)
         {
-            let text = std::str::from_utf8(bytes).map_err(|e| ShaderCompileDiagnostic {
-                file: falx_runtime::environment::SHADER_GLOBALS_PATH.to_owned(),
-                line: 1,
-                column: 1,
-                message: format!("invalid UTF-8: {e}"),
+            let text = std::str::from_utf8(bytes).map_err(|e| {
+                ShaderCompileDiagnostic::new(
+                    falx_runtime::environment::SHADER_GLOBALS_PATH,
+                    1,
+                    1,
+                    format!("invalid UTF-8: {e}"),
+                )
             })?;
             let cfg: falx_runtime::environment::ShaderGlobalsConfig =
-                toml::from_str(text).map_err(|e| ShaderCompileDiagnostic {
-                    file: falx_runtime::environment::SHADER_GLOBALS_PATH.to_owned(),
-                    line: 1,
-                    column: 1,
-                    message: format!("invalid shader_globals.toml: {e}"),
+                toml::from_str(text).map_err(|e| {
+                    ShaderCompileDiagnostic::new(
+                        falx_runtime::environment::SHADER_GLOBALS_PATH,
+                        1,
+                        1,
+                        format!("invalid shader_globals.toml: {e}"),
+                    )
+                    .with_source_snippet(text)
                 })?;
-            cfg.validate().map_err(|e| ShaderCompileDiagnostic {
-                file: falx_runtime::environment::SHADER_GLOBALS_PATH.to_owned(),
-                line: 1,
-                column: 1,
-                message: e.0,
+            cfg.validate().map_err(|e| {
+                ShaderCompileDiagnostic::new(
+                    falx_runtime::environment::SHADER_GLOBALS_PATH,
+                    1,
+                    1,
+                    e.0,
+                )
+                .with_source_snippet(text)
             })?;
             cfg
         } else {

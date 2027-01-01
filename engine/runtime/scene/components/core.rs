@@ -1009,3 +1009,44 @@ impl PostProcessStack {
         Ok(())
     }
 }
+
+/// 逐实体自定义着色器参数（固定 32 B = `Object.custom_data[2]`），不破坏材质合批；
+/// 仅挂载在需要的实体上，未挂载实体在场景与 v8 Cell 中 0 字节开销。
+#[repr(C)]
+#[derive(FalxComponent, Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+#[falx(
+    component = crate::scene::RenderCustomData,
+    key = "falx.render_custom_data",
+    column(check = RenderCustomDataSpec::valid),
+    addable,
+    label = "材质自定义数据",
+    category = "渲染",
+    icon = "sliders",
+    order = 18
+)]
+pub struct RenderCustomDataSpec {
+    /// 槽位 0（映射到 `Object.custom_data[0]`，`vec4<f32>`）
+    #[serde(default)]
+    #[falx(label = "Slot 0", order = 10, speed = 0.02)]
+    pub slot0: [f32; 4],
+    /// 槽位 1（映射到 `Object.custom_data[1]`，`vec4<f32>`）
+    #[serde(default)]
+    #[falx(label = "Slot 1", order = 20, speed = 0.02)]
+    pub slot1: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<RenderCustomDataSpec>() == 32);
+
+impl RenderCustomDataSpec {
+    pub fn valid(&self) -> bool {
+        self.slot0.iter().all(|v| v.is_finite()) && self.slot1.iter().all(|v| v.is_finite())
+    }
+
+    pub fn validate(&self) -> crate::foundation::Result<()> {
+        crate::foundation::ensure(
+            self.valid(),
+            "render_custom_data slots must contain only finite f32 values",
+        )
+    }
+}

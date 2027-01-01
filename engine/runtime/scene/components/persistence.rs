@@ -63,6 +63,11 @@ macro_rules! fields {
 
 fields!(DisplayName => Name, |v| Name(v.value), |c| Self{ value: c.0 });
 fields!(Visible => Visibility, |v| Visibility(v.value), |c| Self{ value: c.0 });
+fields!(
+    RenderCustomDataSpec => RenderCustomData,
+    |v| RenderCustomData([v.slot0, v.slot1]),
+    |c| Self { slot0: c.0[0], slot1: c.0[1] }
+);
 fields!(LightSpec => Light, |v| Light(v), |c| c.0);
 fields!(LoadModeSpec => AssetLoadMode, |v| v.mode, |c| Self { mode:c });
 fields!(AnimatorSpec => TransformAnimator, |v| TransformAnimator {

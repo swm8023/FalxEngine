@@ -449,6 +449,11 @@ impl MaterialBindGroupCache {
             .existing_offset_if_fresh(resolved_uid, layout.layout_hash, ver)
         {
             existing
+        } else if let Some(prepacked) =
+            store.dynamic_packed_bytes(resolved_uid, layout.layout_hash, ver)
+        {
+            self.heap
+                .upsert(resolved_uid, layout.layout_hash, ver, &prepacked)
         } else {
             let packed = layout.pack_material_bytes(&asset.params);
             self.heap

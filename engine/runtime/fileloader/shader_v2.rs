@@ -424,6 +424,14 @@ pub struct ReflectedParam {
     pub default_bytes: Vec<u8>,
 }
 
+/// Pre-resolved O(1) material parameter index tied to a `MaterialLayout::layout_hash`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParamId {
+    pub layout_hash: u64,
+    pub index: u16,
+    pub ty: ParamType,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReflectedTexture {
     pub name: String,
@@ -544,6 +552,65 @@ impl MaterialLayout {
             }
         }
         buf
+    }
+
+    /// Resolves a parameter name into a pre-validated O(1) [`ParamId`].
+    pub fn param_id(&self, name: &str) -> Option<ParamId> {
+        self.params.iter().enumerate().find_map(|(i, p)| {
+            (p.name == name).then_some(ParamId {
+                layout_hash: self.layout_hash,
+                index: i as u16,
+                ty: p.ty,
+            })
+        })
+    }
+
+    /// Resolves a [`ParamId`] back to its reflected metadata after verifying layout identity.
+    pub fn param_by_id(&self, id: ParamId) -> Result<&ReflectedParam> {
+        ensure(
+            id.layout_hash == self.layout_hash,
+            "ParamId belongs to a different shader MaterialLayout",
+        )?;
+        self.params
+            .get(id.index as usize)
+            .filter(|p| p.ty == id.ty)
+            .ok_or_else(|| Error(format!("stale or invalid ParamId index {}", id.index)))
+    }
+
+    /// Validates and patches a single parameter directly into a packed `MaterialHeap` byte buffer.
+    pub fn write_param_bytes(
+        &self,
+        id: ParamId,
+        value: &ParamValue,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        let p = self.param_by_id(id)?;
+        ensure(
+            value.param_type() == p.ty,
+            &format!(
+                "material parameter '{}' expects {:?}, got {:?}",
+                p.name,
+                p.ty,
+                value.param_type()
+            ),
+        )?;
+        let bytes = value.to_gpu_bytes();
+        let start = p.offset as usize;
+        let end = start + p.size as usize;
+        ensure(
+            bytes.len() == p.size as usize && end <= dst.len(),
+            &format!("material parameter '{}' out of layout bounds", p.name),
+        )?;
+        dst[start..end].copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    pub fn has_texture(&self, slot: &str) -> bool {
+        self.textures.iter().any(|t| t.name == slot)
+    }
+
+    pub fn has_sampler(&self, slot: &str) -> bool {
+        self.samplers.iter().any(|s| s.name == slot)
     }
 
     /// Reflection-driven generic CPU-to-GPU parameter packer (zero hardcoded parameter names).
@@ -741,6 +808,23 @@ pub struct UiGroupMeta {
     pub order: i32,
 }
 
+/// Optional editor-only semantic descriptor for per-entity `Object.custom_data` (`slot0` / `slot1`,
+/// 32 B total) parsed from `@custom_data` annotations in `.wesl`. Stripped from release cooks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiCustomDataField {
+    pub name: String,
+    pub display_name: String,
+    /// `0` maps to `Object.custom_data[0]`, `1` maps to `Object.custom_data[1]`.
+    pub slot: u8,
+    /// Swizzle within the vec4: e.g. `"x"`, `"xy"`, `"xyz"`, `"xyzw"`, `"rgb"`, `"rgba"`.
+    pub components: String,
+    #[serde(default)]
+    pub tooltip: String,
+    pub widget: UiWidgetKind,
+    #[serde(default)]
+    pub default_value: Vec<f32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ShaderUiSchema {
     pub shader_uid: AssetUid,
@@ -762,6 +846,8 @@ pub struct ShaderUiSchema {
     pub params: Vec<UiParamSchema>,
     pub textures: Vec<UiTextureSchema>,
     pub keywords: Vec<UiKeywordSchema>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_data: Vec<UiCustomDataField>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

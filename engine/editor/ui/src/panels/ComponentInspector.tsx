@@ -28,6 +28,8 @@ const FALLBACK_LABELS: Record<string, string> = {
   "falx.light": "Light",
   "falx.environment": "Environment & IBL",
   "falx.mesh_renderer": "MeshRenderer",
+  "falx.render_custom_data": "材质自定义数据",
+  "falx.post_process_stack": "自定义后处理栈",
   "falx.lightmap": "静态光照图",
   "falx.planar_reflection": "平面反射",
   "falx.animator": "Animator",
@@ -38,6 +40,8 @@ const FALLBACK_LABELS: Record<string, string> = {
 
 const COMPONENT_COLORS: Record<string, string> = {
   "falx.mesh_renderer": "var(--kind-mesh)",
+  "falx.render_custom_data": "var(--kind-material)",
+  "falx.post_process_stack": "var(--kind-shader)",
   "falx.lightmap": "var(--kind-light)",
   "falx.planar_reflection": "var(--kind-ibl)",
   "falx.light": "var(--kind-light)",
@@ -59,6 +63,8 @@ function iconForComponent(type: ComponentType): IconName {
   if (name) return name;
   switch (type.key) {
     case "falx.mesh_renderer": return "cube";
+    case "falx.render_custom_data": return "sliders";
+    case "falx.post_process_stack": return "sparkles";
     case "falx.light": return "light";
     case "falx.camera": return "camera";
     case "falx.environment": return "globe";
@@ -164,6 +170,10 @@ export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
       }
       case "falx.planar_reflection":
         return { value: { plane: [0, 1, 0, 0] } };
+      case "falx.render_custom_data":
+        return { value: { slot0: [0, 0, 0, 0], slot1: [0, 0, 0, 0] } };
+      case "falx.post_process_stack":
+        return { value: { entries: [] } };
       case "falx.animator": {
         const uid = first("AnimationClip");
         return uid ? { value: { clip: uid } } : { missingKind: "AnimationClip", missingReason: "工程中暂无动画片段资产" };

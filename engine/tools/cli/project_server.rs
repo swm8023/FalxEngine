@@ -2347,12 +2347,7 @@ impl ProjectServer {
                     "uid": uid.to_canonical(),
                     "path": manifest_path,
                     "fallback": "default_material",
-                    "diagnostic": {
-                        "file": diag.file,
-                        "line": diag.line,
-                        "column": diag.column,
-                        "message": diag.message,
-                    },
+                    "diagnostic": diag,
                 });
                 HttpResponse::json(422, serde_json::to_vec(&payload).unwrap_or_default())
             }
@@ -2479,6 +2474,29 @@ impl ProjectServer {
                         })
                     })
                     .collect();
+                let referencing_materials = {
+                    let guard = self.state.read().unwrap();
+                    let graph = falx_build::material_v2::MaterialInheritanceGraph::from_store(&self.store).ok();
+                    let mut refs = Vec::new();
+                    for rec in guard.registry.records.values() {
+                        if rec.kind != ResourceKind::Material || rec.is_builtin {
+                            continue;
+                        }
+                        let matched = graph
+                            .as_ref()
+                            .and_then(|g| g.resolve(rec.uid, Default::default(), |_| false).ok())
+                            .is_some_and(|r| r.shader_uid == uid);
+                        if matched {
+                            refs.push(serde_json::json!({
+                                "uid": rec.uid.to_canonical(),
+                                "package_path": rec.package_path.as_str(),
+                                "source_file": rec.source_file,
+                            }));
+                        }
+                    }
+                    refs.sort_by(|a, b| a["package_path"].as_str().cmp(&b["package_path"].as_str()));
+                    refs
+                };
                 let payload = serde_json::json!({
                     "ok": true,
                     "uid": single.entry.uid.to_canonical(),
@@ -2498,6 +2516,7 @@ impl ProjectServer {
                     "extra_passes": single.entry.extra_passes,
                     "ui_schema": single.ui_schema,
                     "variants": variants,
+                    "referencing_materials": referencing_materials,
                     "audit": {
                         "material_stride_bytes": audit.material_stride_bytes,
                         "texture_count": audit.texture_count,
@@ -2524,12 +2543,7 @@ impl ProjectServer {
                     "uid": uid.to_canonical(),
                     "path": manifest_path,
                     "fallback": "default_material",
-                    "diagnostic": {
-                        "file": diag.file,
-                        "line": diag.line,
-                        "column": diag.column,
-                        "message": diag.message,
-                    },
+                    "diagnostic": diag,
                 });
                 HttpResponse::json(422, serde_json::to_vec(&payload).unwrap_or_default())
             }
@@ -3219,8 +3233,7 @@ impl ProjectServer {
                 if let Some(diag) = e.downcast_ref::<falx_shader_build::frontend::ShaderCompileDiagnostic>() {
                     let body = serde_json::json!({
                         "uid": params.get("uid"), "path": diag.file, "fallback": "default_material",
-                        "diagnostic": { "file": diag.file, "line": diag.line,
-                                        "column": diag.column, "message": diag.message },
+                        "diagnostic": diag,
                     });
                     HttpResponse::json(422, body.to_string().into_bytes())
                 } else {

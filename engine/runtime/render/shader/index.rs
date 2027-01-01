@@ -127,6 +127,10 @@ pub struct ShaderIndex {
 }
 
 impl ShaderIndex {
+    pub fn signature(&self) -> Option<[u8; 32]> {
+        self.library_sig
+    }
+
     pub fn build(library: &ShaderLibraryV2) -> Self {
         let mut idx = Self {
             library_sig: Some(library.content_signature()),

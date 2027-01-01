@@ -217,12 +217,7 @@ pub fn single(
     )
     .map_err(|err| match err.downcast::<ShaderCompileDiagnostic>() {
         Ok(diag) => *diag,
-        Err(err) => ShaderCompileDiagnostic {
-            file: request.manifest_path.clone(),
-            line: 1,
-            column: 1,
-            message: err.to_string(),
-        },
+        Err(err) => ShaderCompileDiagnostic::new(&request.manifest_path, 1, 1, err.to_string()),
     })?;
     Ok(cooked.remove(0).into_single())
 }

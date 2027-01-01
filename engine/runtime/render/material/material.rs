@@ -4,7 +4,7 @@
 pub mod dynamic;
 pub mod heap;
 
-pub use dynamic::{DynamicMaterial, ParamHandle};
+pub use dynamic::{DynamicMaterial, DynamicMaterialEdit, MaterialInstanceHandle, ParamHandle};
 pub use heap::{
     INITIAL_MATERIAL_HEAP_QWORDS, MATERIAL_HEAP_BLOCK_BYTES, MaterialBindGroupCache, MaterialHeap,
 };
