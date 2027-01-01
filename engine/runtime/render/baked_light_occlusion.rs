@@ -3,6 +3,7 @@
 use crate::ecs::{EcsWorld, Entity};
 use crate::fileloader::ecs_asset::PersistentId;
 use crate::foundation::math::{Mat4, Vec3, Vec4};
+use crate::render::graph::GpuUniform;
 use crate::render::scene_draw::ObjectClip;
 use crate::scene::{
     BakedLightOccluder, CellMembership, GlobalRenderParams, Visibility, WorldTransform,
@@ -11,8 +12,20 @@ use crate::scene::{
 use std::cmp::Reverse;
 use std::sync::Arc;
 
-const MAX_REGIONS: usize = 4;
+pub const MAX_BAKED_OCCLUDERS: usize = 4;
+const MAX_REGIONS: usize = MAX_BAKED_OCCLUDERS;
 type Region = [[f32; 4]; 5];
+
+/// Strongly typed GPU struct matching `falx::scene_common::BakedLightOccluder` (`80` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, GpuUniform)]
+pub struct BakedLightOccluderGpu {
+    pub local_x: [f32; 4],
+    pub local_y: [f32; 4],
+    pub local_z: [f32; 4],
+    pub feather_min: [f32; 4],
+    pub feather_max: [f32; 4],
+}
 
 #[derive(Debug)]
 struct Candidate {
@@ -111,16 +124,16 @@ impl BakedLightOcclusion {
         Self((!regions.is_empty()).then(|| regions.into()))
     }
 
-    pub(crate) fn append_uniform(
+    pub(crate) fn fill_uniform(
         &self,
-        bytes: &mut Vec<u8>,
         vp: Mat4,
         plane: Option<Vec4>,
         temporal: Option<([f32; 2], [u32; 2])>,
-    ) {
-        let start = bytes.len();
-        bytes.resize(start + Self::UNIFORM_BYTES, 0);
-        let Some(regions) = &self.0 else { return };
+    ) -> ([u32; 4], [BakedLightOccluderGpu; MAX_BAKED_OCCLUDERS]) {
+        let mut occluders = [BakedLightOccluderGpu::default(); MAX_BAKED_OCCLUDERS];
+        let Some(regions) = &self.0 else {
+            return ([0; 4], occluders);
+        };
         // Undo primary jitter without assuming a particular projection. A half
         // pixel guard retains the full sample sequence. Captures supply their
         // own cropped projection and world clip plane.
@@ -139,17 +152,33 @@ impl BakedLightOcclusion {
         {
             let data = &candidate.data;
             channels |= u32::from(data[3][3] > 0.) | (u32::from(data[4][3] > 0.) << 1);
-            let offset = start + 16 + count as usize * 80;
-            for (chunk, value) in bytes[offset..offset + 80]
-                .chunks_exact_mut(4)
-                .zip(data.iter().flatten())
-            {
-                chunk.copy_from_slice(&value.to_le_bytes());
-            }
+            occluders[count as usize] = BakedLightOccluderGpu {
+                local_x: data[0],
+                local_y: data[1],
+                local_z: data[2],
+                feather_min: data[3],
+                feather_max: data[4],
+            };
             count += 1;
         }
-        bytes[start..start + 4].copy_from_slice(&count.to_le_bytes());
-        bytes[start + 4..start + 8].copy_from_slice(&channels.to_le_bytes());
+        ([count, channels, 0, 0], occluders)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append_uniform(
+        &self,
+        bytes: &mut Vec<u8>,
+        vp: Mat4,
+        plane: Option<Vec4>,
+        temporal: Option<([f32; 2], [u32; 2])>,
+    ) {
+        let (header, occluders) = self.fill_uniform(vp, plane, temporal);
+        for word in header {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for occ in &occluders {
+            bytes.extend_from_slice(occ.as_bytes());
+        }
     }
 }
 

@@ -476,31 +476,35 @@ impl RenderFeature for UiRenderFeature {
         };
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let mut pass = graph.add_raster_pass("UiOverlay");
+        let pipe_key = prepared.pipeline_key;
+        let viewport = prepared.viewport;
+        let mut bound_batches = Vec::with_capacity(prepared.batches.len());
+        for batch in prepared.batches {
+            let bound = pass.bind_params(UiOverlayParams {
+                ui_batch: batch.batch_ubo,
+                quads: batch.quad_buf,
+                ui_tex: batch.tex_view,
+                ui_sampler: batch.sampler,
+            })?;
+            bound_batches.push((bound, batch.scissor, batch.quad_count));
+        }
         pass.use_color_target(0, scene.output, AttachmentAccess::ReadModifyWrite);
         pass.execute(move |ctx| {
-            let pipe_key = prepared.pipeline_key;
-            let mut resolved_groups = Vec::with_capacity(prepared.batches.len());
-            for batch in &prepared.batches {
-                let bg = ctx.build_named_bind_group(
-                    |env| env.pipelines[&pipe_key].group0(),
-                    |_res, _env, binder| {
-                        binder.bind_external_buffer("ui_batch", &batch.batch_ubo);
-                        binder.bind_external_buffer("quads", &batch.quad_buf);
-                        binder.bind_external_texture("ui_tex", &batch.tex_view);
-                        binder.bind_sampler("ui_sampler", &batch.sampler);
-                        Ok(())
-                    },
-                )?;
+            let mut resolved_groups = Vec::with_capacity(bound_batches.len());
+            for (bound, _, _) in &bound_batches {
+                let bg = ctx.build_params_bind_group_with::<UiOverlayParams, _>(bound, |env| {
+                    env.pipelines[&pipe_key].group0()
+                })?;
                 resolved_groups.push(bg);
             }
             let (rp, env) = ctx.split_raster_and_env()?;
             let pipe = &env.pipelines[&pipe_key];
-            rp.set_viewport(prepared.viewport);
+            rp.set_viewport(viewport);
             rp.set_pipeline(&pipe.raw);
-            for (batch, bg) in prepared.batches.iter().zip(resolved_groups.iter()) {
-                rp.set_scissor(batch.scissor);
+            for ((_, scissor, quad_count), bg) in bound_batches.iter().zip(resolved_groups.iter()) {
+                rp.set_scissor(*scissor);
                 rp.set_bind_group(0, bg);
-                rp.draw(0..6, 0..batch.quad_count);
+                rp.draw(0..6, 0..*quad_count);
             }
             Ok(())
         });

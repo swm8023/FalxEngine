@@ -145,7 +145,7 @@ fn prepare_view_post(
         }
         let geom_ubo = GeometryViewGpu {
             vp: vp.to_cols_array_2d(),
-            prev_vp: prev_vp.to_cols_array_2d(),
+            previous_vp: prev_vp.to_cols_array_2d(),
             jitter: jitter_vec,
         };
         let uniform = view.resources.uniform_pod(device, &geom_ubo)?;

@@ -134,37 +134,20 @@ impl AssetRegistry {
     }
 
     pub fn register_builtins(&mut self) -> Result<()> {
+        for shader in builtin_uids::all_shaders() {
+            self.insert(AssetRecord {
+                uid: shader.uid,
+                package_path: PackagePath::parse(shader.path)?,
+                kind: ResourceKind::ShaderLibrary,
+                source_file: shader.path.to_owned(),
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash: "builtin-v1".into(),
+                is_builtin: true,
+            })?;
+        }
         let builtins = [
-            (
-                "/engine/shaders/lit",
-                builtin_uids::lit_shader(),
-                ResourceKind::ShaderLibrary,
-            ),
-            (
-                "/engine/shaders/unlit",
-                builtin_uids::unlit_shader(),
-                ResourceKind::ShaderLibrary,
-            ),
-            (
-                "/engine/shaders/shadow",
-                builtin_uids::shadow_shader(),
-                ResourceKind::ShaderLibrary,
-            ),
-            (
-                "/engine/shaders/skybox",
-                builtin_uids::skybox_shader(),
-                ResourceKind::ShaderLibrary,
-            ),
-            (
-                "/engine/shaders/tone-map",
-                builtin_uids::tone_map_shader(),
-                ResourceKind::ShaderLibrary,
-            ),
-            (
-                "/engine/shaders/ui",
-                builtin_uids::ui_shader(),
-                ResourceKind::ShaderLibrary,
-            ),
             (
                 "/engine/materials/default",
                 builtin_uids::default_material(),

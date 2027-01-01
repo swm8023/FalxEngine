@@ -6,15 +6,16 @@ use crate::{
     workspace_root,
 };
 use falx_runtime::fileloader::{
-    shader::ShaderArtifact,
+    shader::{BindingKind, Stage, VariantValue},
     shader_v2::{StageBlobPayload, effective_layout_groups_v2},
 };
 use std::{
+    collections::BTreeMap,
     env, fs, process,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn sources(files: &[(&str, &str)]) -> Sources {
+fn sources(files: &[(&str, &str)]) -> ProjectSources {
     files
         .iter()
         .map(|&(name, content)| (name.to_owned(), content.as_bytes().to_vec()))
@@ -44,14 +45,17 @@ fn shader_descriptors_reject_wgsl_source_files() {
     let files = sources(&[
         (
             "compute.shader.toml",
-            "name = \"Compute\"\nsource = \"main.wgsl\"\n[passes.main]\nrole = \"compute\"\ncompute = \"main\"\n",
+            "name = \"Compute\"\nsource = \"main.wgsl\"\n",
         ),
-        ("main.wgsl", "@compute @workgroup_size(1) fn main() {}"),
+        (
+            "main.wgsl",
+            "@shader(domain(compute), hidden)\n@pass(role(compute))\n@compute @workgroup_size(1) fn main() {}",
+        ),
     ]);
-    let error = build_assets(
+    let error = compile_single_shader_v2(
         workspace_root(),
         &files,
-        &[ShaderRequest::new("compute.shader.toml")],
+        &ShaderCompileRequestV2::default_only("compute.shader.toml"),
         ShaderTarget::Vulkan,
     )
     .expect_err("a .wgsl file is no longer a valid shader source")
@@ -79,16 +83,18 @@ fn wesl_links_project_and_engine_modules_and_tracks_transitive_changes() {
     let mut files = sources(&[
         (
             "compute.shader.toml",
-            "name = \"Compute\"\nsource = \"main.wesl\"\n[passes.main]\nrole = \"compute\"\ncompute = \"main\"\n",
+            "name = \"Compute\"\nsource = \"main.wesl\"\n",
         ),
         (
             "main.wesl",
             r#"
+@shader(domain(compute), hidden)
 import falx::lighting::sample_lighting;
 import package::lib::sample::sample_value;
 
 @group(0) @binding(0) var<storage, read_write> output: array<u32>;
 
+@pass(role(compute))
 @compute @workgroup_size(1)
 fn main() {
     output[0] = sample_value();
@@ -102,89 +108,24 @@ fn main() {
         ),
         ("lib/value.wesl", "const VALUE = 17u;"),
     ]);
-    let requests = [ShaderRequest::new("compute.shader.toml")];
-    let before = build_assets(&engine_root, &files, &requests, ShaderTarget::Vulkan);
+    let req = ShaderCompileRequestV2::default_only("compute.shader.toml");
+    let before = compile_single_shader_v2(&engine_root, &files, &req, ShaderTarget::Vulkan);
     files.insert("lib/value.wesl".into(), b"const VALUE = 91u;".to_vec());
-    let after = build_assets(&engine_root, &files, &requests, ShaderTarget::Vulkan);
+    let after = compile_single_shader_v2(&engine_root, &files, &req, ShaderTarget::Vulkan);
     fs::remove_dir_all(&engine_root).unwrap();
     let before = before.unwrap();
     let after = after.unwrap();
-    let dependencies = &before.dependencies["compute.shader.toml"];
-    assert!(
-        dependencies
-            .iter()
-            .any(|dependency| dependency.path == "engine/lighting.wesl")
-    );
-    assert!(
-        dependencies
-            .iter()
-            .any(|dependency| dependency.path == "lib/sample.wesl")
-    );
-    let transitive_dependency = |library: &ShaderLibrary| {
-        library.dependencies["compute.shader.toml"]
-            .iter()
-            .find(|dependency| dependency.path == "lib/value.wesl")
-            .unwrap()
-            .content_version
-            .clone()
-    };
-    assert_ne!(
-        transitive_dependency(&before),
-        transitive_dependency(&after)
-    );
-    let ShaderArtifact::Spirv(before) = &before.variants[0].stages[0].artifact else {
+    let StageBlobPayload::Spirv(before_spv) =
+        &before.blobs[before.entry.variants[0].stages[0].blob_index as usize].payload
+    else {
         panic!("expected Vulkan shader bytecode");
     };
-    let ShaderArtifact::Spirv(after) = &after.variants[0].stages[0].artifact else {
+    let StageBlobPayload::Spirv(after_spv) =
+        &after.blobs[after.entry.variants[0].stages[0].blob_index as usize].payload
+    else {
         panic!("expected Vulkan shader bytecode");
     };
-    assert_ne!(before, after);
-}
-
-#[test]
-fn material_dimensions_keep_actual_tuples_and_pipeline_modes() {
-    let manifest: Manifest = toml::from_str(
-        r#"
-name = "test"
-source = "test.wesl"
-[variants.A]
-source = "material"
-values = [false, true]
-default = false
-[variants.B]
-source = "material"
-values = [false, true]
-default = false
-[variants.Q]
-source = "render_pipeline"
-values = [0, 1, 2]
-default = 0
-[passes.forward]
-role = "forward_opaque"
-vertex = "vs"
-fragment = "fs"
-variants = ["A", "B", "Q"]
-pipeline_values = { Q = [0, 2] }
-keep = [{ A = true, B = true, Q = 2 }]
-"#,
-    )
-    .unwrap();
-    let first = BTreeMap::from([("A".into(), VariantValue::Bool(true))]);
-    let second = BTreeMap::from([("B".into(), VariantValue::Bool(true))]);
-    let values = manifest.passes["forward"]
-        .values("shader", &manifest.variants, &[&first, &second])
-        .unwrap();
-    assert_eq!(values.len(), 5);
-    assert!(
-        values
-            .iter()
-            .all(|value| value["Q"] != VariantValue::Int(1))
-    );
-    assert!(!values.contains(&BTreeMap::from([
-        ("A".into(), VariantValue::Bool(true)),
-        ("B".into(), VariantValue::Bool(true)),
-        ("Q".into(), VariantValue::Int(0))
-    ])));
+    assert_ne!(before_spv, after_spv);
 }
 
 #[test]
@@ -192,34 +133,30 @@ fn reflected_compute_layout_compiles_sparse_subgroup_bindings_to_spirv() {
     let files = sources(&[
         (
             "test.shader.toml",
-            r#"
-name = "Compute"
-source = "test.wesl"
-[passes.compute]
-role = "compute"
-compute = "main"
-"#,
+            "name = \"Compute\"\nsource = \"test.wesl\"\n",
         ),
         (
             "test.wesl",
-            "@group(1) @binding(5) var<storage, read_write> output: array<u32>; @compute @workgroup_size(1) fn main() { output[0] = 42u; }",
+            "@shader(domain(compute), hidden)\n@group(1) @binding(5) var<storage, read_write> output: array<u32>;\n@pass(role(compute))\n@compute @workgroup_size(1) fn main() { output[0] = 42u; }",
         ),
     ]);
-    let library = build_assets(
-        Path::new("."),
+    let built = compile_single_shader_v2(
+        workspace_root(),
         &files,
-        &[ShaderRequest::new("test.shader.toml")],
+        &ShaderCompileRequestV2::default_only("test.shader.toml"),
         ShaderTarget::Vulkan,
     )
     .unwrap();
-    let variant = &library.variants[0];
+    let variant = &built.entry.variants[0];
     assert_eq!(variant.bindings[0].binding, 5);
     assert_eq!(
         variant.bindings[0].kind,
         BindingKind::Storage { read_only: false }
     );
     assert_eq!(variant.stages[0].workgroup_size, [1, 1, 1]);
-    let ShaderArtifact::Spirv(words) = &variant.stages[0].artifact else {
+    let StageBlobPayload::Spirv(words) =
+        &built.blobs[variant.stages[0].blob_index as usize].payload
+    else {
         panic!("expected SPIR-V");
     };
     assert_eq!(words[0], 0x0723_0203);

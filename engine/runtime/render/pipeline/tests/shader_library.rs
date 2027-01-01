@@ -64,7 +64,9 @@ fn invalid_shader_contract_is_rejected_on_retry_and_can_be_repaired() {
 #[test]
 fn changing_shader_library_redraws_static_shadows_once() {
     let original = shadow_clear_library();
-    let replacement = shadow_clear_library();
+    let identical_clone = shadow_clear_library();
+    let mut replacement = shadow_clear_library();
+    replacement.intern_blob(StageBlob::from_wgsl("/* hot reloaded shader */".into()));
     let mut dev = FakeDevice::default_wgpu_like();
     let mut renderer = PbrRenderer::default();
     let mut pass = shadow_test_pass();
@@ -73,8 +75,8 @@ fn changing_shader_library_redraws_static_shadows_once() {
         pbr_passes: vec![pass],
         ..Default::default()
     };
-    for library in [&original, &replacement] {
-        for redraw in [true, false] {
+    for (library, first_redraw) in [(&original, true), (&identical_clone, false), (&replacement, true)] {
+        for redraw in [first_redraw, false] {
             frame.number += 1;
             assert!(
                 renderer

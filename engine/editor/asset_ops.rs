@@ -552,40 +552,15 @@ pub fn validate_material_shader_domain(
     project: &DirectoryProject,
     shader_uid: AssetUid,
 ) -> Result<()> {
-    use falx_runtime::fileloader::shader_v2::ShaderDomain;
-
-    let builtin_non_surface = [
-        (
-            builtin_uids::shadow_shader(),
-            "/engine/shaders/shadow",
-            ShaderDomain::System,
-        ),
-        (
-            builtin_uids::skybox_shader(),
-            "/engine/shaders/skybox",
-            ShaderDomain::Skybox,
-        ),
-        (
-            builtin_uids::tone_map_shader(),
-            "/engine/shaders/tone-map",
-            ShaderDomain::PostProcess,
-        ),
-        (
-            builtin_uids::ui_shader(),
-            "/engine/shaders/ui",
-            ShaderDomain::Ui,
-        ),
-    ];
-    for (uid, path, domain) in builtin_non_surface {
-        if shader_uid == uid {
-            return Err(Error(format!(
-                "shader '{path}' has domain '{}' and cannot be assigned to a 3D surface material (requires domain 'surface')",
-                domain.as_str()
-            )));
+    if let Some(info) = builtin_uids::shader_info(shader_uid) {
+        if info.domain.is_surface() {
+            return Ok(());
         }
-    }
-    if shader_uid == builtin_uids::lit_shader() || shader_uid == builtin_uids::unlit_shader() {
-        return Ok(());
+        return Err(Error(format!(
+            "shader '{}' has domain '{}' and cannot be assigned to a 3D surface material (requires domain 'surface')",
+            info.path,
+            info.domain.as_str()
+        )));
     }
 
     let Some(rec) = project.registry.get(shader_uid) else {

@@ -5,11 +5,8 @@ use falx_build::{
     registry::AssetRegistry,
     store::WorkspaceStore,
 };
-use falx_runtime::{
-    fileloader::{
-        ANDROID_PACKAGE_TARGET, DX12_PACKAGE_TARGET, PC_VULKAN_PACKAGE_TARGET, WEB_PACKAGE_TARGET,
-    },
-    rhi::gfx::Shader,
+use falx_runtime::fileloader::{
+    ANDROID_PACKAGE_TARGET, DX12_PACKAGE_TARGET, PC_VULKAN_PACKAGE_TARGET, WEB_PACKAGE_TARGET,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -329,19 +326,27 @@ fn bundle(
                 );
             }
             let directory = staging.directory.join("shaders");
+            fs::create_dir_all(&directory)?;
+            let shader_target = target.shader_target();
+            fs::write(
+                directory.join("texture-check.fshader"),
+                project_assets::verification_library_v2(
+                    root,
+                    "engine/internal/texture-check.shader.toml",
+                    shader_target,
+                )?,
+            )?;
+            fs::write(
+                directory.join("compute-check.fshader"),
+                project_assets::verification_library_v2(
+                    root,
+                    "engine/internal/compute-check.shader.toml",
+                    shader_target,
+                )?,
+            )?;
             let natives = if target == Target::Dx12 {
-                shader_build::compile(root, &directory)?;
-                fs::write(
-                    directory.join("compute-check.dxil"),
-                    project_assets::verification_shader(root, target.shader_target())?,
-                )?;
                 web_build::NativeShaders::Dxil(&directory)
             } else {
-                shader_build::compile_vulkan(root, &directory, &[Shader::TextureCheck])?;
-                fs::write(
-                    directory.join("compute-check.spv"),
-                    project_assets::verification_shader(root, target.shader_target())?,
-                )?;
                 web_build::NativeShaders::Spirv(&directory)
             };
             let mut features = prof_features.to_vec();

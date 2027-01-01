@@ -750,51 +750,84 @@ impl ResolvedMaterialV2 {
         self.render_state.cull == MaterialCullMode::None
     }
 
-    /// Static feature used when retaining planar-clip variants in a package.
-    /// StandardLit defaults the switch to false. A stored slider value alone
-    /// must not turn it back on after the author disables transmission.
+    /// Static keyword flag used before shader compilation to retain planar-clip variants.
+    /// Runtime queue routing uses compiler-reflected `ShaderCapabilities::transmission` instead.
     pub fn is_transmissive(&self) -> bool {
-        // Custom surfaces may drive transmission without a StandardLit switch.
         matches!(
             self.keywords.get("USE_TRANSMISSION"),
             Some(VariantValue::Bool(true))
-        ) || (self.shader_uid != builtin_uids::lit_shader() && self.transmission_amount().is_some())
+        )
     }
 
-    /// Queue membership follows the current StandardLit dielectric transmission.
-    /// Animating the material parameters does not require a new variant.
-    pub(crate) fn has_active_transmission(&self) -> bool {
-        if !self.is_transmissive() {
+    /// Queue membership driven strictly by compiler-reflected `ShaderCapabilities::transmission`
+    /// (zero hardcoded shader UIDs, parameter names, or texture slot names).
+    /// Animating the material parameters reclassifies queues without changing shader variants.
+    pub fn has_active_transmission(
+        &self,
+        caps: &super::shader_v2::ShaderCapabilities,
+    ) -> bool {
+        let tx = &caps.transmission;
+        if !tx.enabled {
             return false;
         }
-        if self.shader_uid != builtin_uids::lit_shader() {
-            return true;
+        if let Some(amount_name) = tx.amount_param.as_deref()
+            && !matches!(self.params.get(amount_name), Some(ParamValue::F32(v)) if *v > 0.0)
+        {
+            return false;
         }
-        // StandardLit multiplies transmission by (1 - metallic). glTF defaults
-        // metallicFactor to 1, but a texture can still make individual pixels glass.
-        self.transmission_amount().is_some()
-            && (!matches!(self.params.get("metallic"), Some(ParamValue::F32(m)) if *m >= 1.0)
-                || matches!(self.textures.get("metallic_roughness_map"), Some(Some(_))))
+        if let Some(metallic_name) = tx.metallic_param.as_deref()
+            && matches!(self.params.get(metallic_name), Some(ParamValue::F32(m)) if *m >= 1.0)
+        {
+            let has_metallic_map = tx
+                .metallic_texture
+                .as_deref()
+                .is_some_and(|tex| matches!(self.textures.get(tex), Some(Some(_))));
+            if !has_metallic_map {
+                return false;
+            }
+        }
+        true
     }
 
-    fn transmission_amount(&self) -> Option<f32> {
-        match self.params.get("transmission") {
-            Some(ParamValue::F32(v)) if *v > 0.0 => Some(*v),
-            _ => None,
+    pub fn optical_lens(
+        &self,
+        caps: &super::shader_v2::ShaderCapabilities,
+    ) -> Option<super::cooked::Transmission> {
+        let tx = &caps.transmission;
+        if !tx.enabled {
+            return None;
         }
-    }
-
-    pub fn optical_lens(&self) -> Option<super::cooked::Transmission> {
-        let amount = self.transmission_amount()?;
-        let ior = match self.params.get("ior") {
-            Some(ParamValue::F32(v)) => *v,
-            _ => 1.5,
+        let amount = match tx.amount_param.as_deref() {
+            Some(name) => match self.params.get(name) {
+                Some(ParamValue::F32(v)) if *v > 0.0 => *v,
+                _ => return None,
+            },
+            None => 1.0,
         };
-        let [thickness, attenuation_distance, lens_radius, dispersion] =
-            match self.params.get("optics_params") {
-                Some(ParamValue::Vec4(v)) => *v,
-                _ => [0.01, 1.0, 0.0, 0.0],
+        let read_opt = |field: &Option<super::shader_v2::OpticalFieldRef>, default: f32| -> f32 {
+            let Some(spec) = field.as_ref() else {
+                return default;
             };
+            match (self.params.get(&spec.param), spec.component) {
+                (Some(ParamValue::F32(v)), None) => *v,
+                (Some(ParamValue::Vec2(v)), Some(c)) if (c as usize) < 2 => v[c as usize],
+                (Some(ParamValue::Vec3(v)), Some(c)) if (c as usize) < 3 => v[c as usize],
+                (Some(ParamValue::Vec4(v)), Some(c)) if (c as usize) < 4 => v[c as usize],
+                _ => default,
+            }
+        };
+        let ior = tx
+            .ior_param
+            .as_deref()
+            .and_then(|name| match self.params.get(name) {
+                Some(ParamValue::F32(v)) => Some(*v),
+                _ => None,
+            })
+            .unwrap_or(1.5);
+        let thickness = read_opt(&tx.thickness_param, 0.01);
+        let attenuation_distance = read_opt(&tx.attenuation_distance_param, 1.0);
+        let lens_radius = read_opt(&tx.lens_radius_param, 0.0);
+        let dispersion = read_opt(&tx.dispersion_param, 0.0);
         (lens_radius > 0.0).then_some(super::cooked::Transmission {
             amount,
             ior,

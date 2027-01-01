@@ -17,6 +17,18 @@ use crate::rhi::{gfx, gpu};
 use std::collections::{HashMap, HashSet};
 use std::ops::Index;
 
+pub type ComputePipelineGroups<'a> = (
+    &'a gpu::ComputePipeline,
+    &'a [gpu::BindGroupLayout],
+    &'a [Vec<Binding>],
+);
+
+pub type GraphicsPipelineGroups<'a> = (
+    &'a gfx::GraphicsPipeline,
+    &'a [gpu::BindGroupLayout],
+    &'a [Vec<Binding>],
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectGroupKind {
     None,
@@ -79,12 +91,33 @@ pub struct ComputePipelineKey {
     pub variant_idx: u16,
 }
 
-/// Compiled compute pipeline plus reflected `@group(0)` layout and bindings.
+/// Compiled compute pipeline plus reflected per-group layouts and bindings (`0..N`).
 pub struct ComputePipelineEntry {
     pub raw: gpu::ComputePipeline,
-    pub layout: gpu::BindGroupLayout,
-    pub bindings: Vec<Binding>,
+    pub layouts: Vec<gpu::BindGroupLayout>,
+    pub group_bindings: Vec<Vec<Binding>>,
     pub workgroup_size: [u32; 3],
+}
+
+impl ComputePipelineEntry {
+    pub fn layout(&self, group: usize) -> Option<&gpu::BindGroupLayout> {
+        self.layouts.get(group)
+    }
+
+    pub fn bindings(&self, group: usize) -> &[Binding] {
+        self.group_bindings
+            .get(group)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn group0(&self) -> Result<(&gpu::BindGroupLayout, &[Binding])> {
+        let layout = self
+            .layouts
+            .first()
+            .ok_or_else(|| Error("compute pipeline missing @group(0) layout".into()))?;
+        Ok((layout, self.bindings(0)))
+    }
 }
 
 /// Complete Shader 2.0 graphics pipeline cache key (supports zero-compile runtime render state swaps).
@@ -225,7 +258,16 @@ impl PipelineCache {
         key: &ComputePipelineKey,
     ) -> Result<(&gpu::ComputePipeline, &gpu::BindGroupLayout, &[Binding])> {
         let entry = self.compute(key)?;
-        Ok((&entry.raw, &entry.layout, &entry.bindings))
+        let (layout0, bindings0) = entry.group0()?;
+        Ok((&entry.raw, layout0, bindings0))
+    }
+
+    pub fn compute_groups(
+        &self,
+        key: &ComputePipelineKey,
+    ) -> Result<ComputePipelineGroups<'_>> {
+        let entry = self.compute(key)?;
+        Ok((&entry.raw, &entry.layouts, &entry.group_bindings))
     }
 
     pub fn fullscreen_entry(
@@ -240,6 +282,19 @@ impl PipelineCache {
         })?;
         let (layout0, bindings0) = pipe.group0()?;
         Ok((&pipe.raw, layout0, bindings0))
+    }
+
+    pub fn graphics_groups(
+        &self,
+        key: &PipelineKey,
+    ) -> Result<GraphicsPipelineGroups<'_>> {
+        let pipe = self.pipelines.get(key).ok_or_else(|| {
+            Error(format!(
+                "missing graphics pipeline ({}, {})",
+                key.shader_idx, key.variant_idx
+            ))
+        })?;
+        Ok((&pipe.raw, &pipe.layouts, &pipe.group_bindings))
     }
 
     pub fn warm_compute_keys(
@@ -297,21 +352,34 @@ impl PipelineCache {
         let label = format!("{}:{}", shader.name, variant.role);
         let module = self.get_or_create_shader_module(device, &label, &stage, workgroup_size)?;
         let groups = effective_layout_groups_v2(&variant.role, &variant.bindings);
-        let entries: Vec<_> = groups
-            .first()
-            .map(|g| g.iter().map(effective_to_gpu_layout_entry).collect())
-            .unwrap_or_default();
-        let layout = device.bind_group_layout(&entries)?;
+        let group_count = groups.len().max(1);
+        let mut layouts = Vec::with_capacity(group_count);
+        let mut group_bindings = Vec::with_capacity(group_count);
+        for g_idx in 0..group_count {
+            let entries: Vec<_> = groups
+                .get(g_idx)
+                .map(|g| g.iter().map(effective_to_gpu_layout_entry).collect())
+                .unwrap_or_default();
+            layouts.push(device.bind_group_layout(&entries)?);
+            let mut reflected: Vec<Binding> = variant
+                .bindings
+                .iter()
+                .filter(|b| b.group == g_idx as u32)
+                .cloned()
+                .collect();
+            reflected.sort_unstable_by_key(|b| b.binding);
+            group_bindings.push(reflected);
+        }
         let raw = device.compute_pipeline(&gpu::ComputePipelineDesc {
             label: &label,
             shader: stage.as_gpu(&module),
-            layout: std::slice::from_ref(&layout),
+            layout: &layouts,
             workgroup_size,
         })?;
         Ok(ComputePipelineEntry {
             raw,
-            layout,
-            bindings: variant.bindings.clone(),
+            layouts,
+            group_bindings,
             workgroup_size,
         })
     }

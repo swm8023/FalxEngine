@@ -558,12 +558,30 @@ pub fn web_boot_manifest_json(
     boot_manifest_json(Target::Web, manifest, settings, registry, &BTreeMap::new())
 }
 
-pub fn verification_shader(root: &Path, target: ShaderTarget) -> Result<Vec<u8>> {
+/// Compiles an internal verification shader into a standalone V2 `FLXSHD02` binary library.
+pub fn verification_library_v2(
+    root: &Path,
+    manifest_path: &str,
+    target: ShaderTarget,
+) -> Result<Vec<u8>> {
+    let lib = falx_shader_build::build_library_v2(
+        root,
+        &BTreeMap::new(),
+        &[ShaderCompileRequestV2::default_only(manifest_path)],
+        target,
+        false,
+    )
+    .map_err(|e| format!("verification shader '{manifest_path}' failed: {e}"))?;
+    Ok(lib.encode()?)
+}
+
+/// Compiles `compute-check.shader.toml` via V2 for WebGPU verification and returns its WGSL text.
+pub fn verification_compute_wgsl(root: &Path) -> Result<Vec<u8>> {
     let single = compile_single_shader_v2(
         root,
         &BTreeMap::new(),
         &ShaderCompileRequestV2::default_only("engine/internal/compute-check.shader.toml"),
-        target,
+        ShaderTarget::Web,
     )
     .map_err(|e| format!("compute verification shader failed: {e}"))?;
     let stage = single
@@ -578,11 +596,30 @@ pub fn verification_shader(root: &Path, target: ShaderTarget) -> Result<Vec<u8>>
         .ok_or("missing compute verification blob")?;
     match &blob.payload {
         StageBlobPayload::Wgsl(source) => Ok(source.as_bytes().to_vec()),
-        StageBlobPayload::Dxil(bytes) => Ok(bytes.clone()),
-        StageBlobPayload::Spirv(words) => {
-            Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
-        }
+        _ => Err("expected Web WGSL blob for compute verification shader".into()),
     }
+}
+
+/// Validates `texture-check.shader.toml` via V2 and returns combined WGSL (`vertex_main` + `fragment_main`)
+/// for browser GPU verification.
+pub fn verification_texture_wgsl(root: &Path) -> Result<Vec<u8>> {
+    let _ = compile_single_shader_v2(
+        root,
+        &BTreeMap::new(),
+        &ShaderCompileRequestV2::default_only("engine/internal/texture-check.shader.toml"),
+        ShaderTarget::Web,
+    )
+    .map_err(|e| format!("texture verification shader failed: {e}"))?;
+    let source_path = root.join("engine/assets/shaders/internal/texture_check.wesl");
+    let raw = fs::read_to_string(&source_path)?;
+    let parsed = falx_shader_build::frontend::parse_surface_wesl(
+        falx_runtime::fileloader::uid::builtin_uids::texture_check_shader(),
+        "Texture Check",
+        "engine/internal/texture_check.wesl",
+        &raw,
+    )
+    .map_err(|e| format!("parse texture_check.wesl failed: {e}"))?;
+    Ok(parsed.cleaned_wesl.into_bytes())
 }
 
 #[cfg(test)]

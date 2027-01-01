@@ -77,6 +77,7 @@ impl ParamSlotKind {
 /// Single declared pass parameter slot produced by `#[derive(RgPassParams)]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParamSlotSchema {
+    pub group: u32,
     pub name: &'static str,
     pub kind: ParamSlotKind,
     pub optional: bool,
@@ -135,29 +136,33 @@ pub fn validate_pass_contract(
 
     let mut declared = Vec::new();
     (contract.collect_bindings)(&mut declared);
-    let mut referenced_declared: HashSet<&'static str> = HashSet::new();
+    let mut referenced_declared: HashSet<(u32, &'static str)> = HashSet::new();
 
     for (shader, variant) in &matched_variants {
-        for b in variant.bindings.iter().filter(|b| b.group == 0) {
-            let Some(slot) = declared.iter().find(|s| s.name == b.name) else {
+        for b in &variant.bindings {
+            let Some(slot) = declared
+                .iter()
+                .find(|s| s.group == b.group && s.name == b.name)
+            else {
                 return Err(Error(format!(
-                    "system shader contract '{}' ({}): shader requires binding '{}' ({:?}) missing from Rust RgPassParams",
-                    contract.role, shader.path, b.name, b.kind
+                    "system shader contract '{}' ({}): shader requires @group({}) binding '{}' ({:?}) missing from Rust RgPassParams",
+                    contract.role, shader.path, b.group, b.name, b.kind
                 )));
             };
-            referenced_declared.insert(slot.name);
+            referenced_declared.insert((slot.group, slot.name));
             if !slot.kind.matches(b.kind) {
                 return Err(Error(format!(
-                    "system shader contract '{}' ({}): binding '{}' kind mismatch: Rust={:?} vs WGSL={:?}",
-                    contract.role, shader.path, b.name, slot.kind, b.kind
+                    "system shader contract '{}' ({}): @group({}) binding '{}' kind mismatch: Rust={:?} vs WGSL={:?}",
+                    contract.role, shader.path, b.group, b.name, slot.kind, b.kind
                 )));
             }
             if let Some(layout) = slot.uniform_layout {
                 if b.minimum_size != Some(layout.size as u32) {
                     return Err(Error(format!(
-                        "system shader contract '{}' ({}): uniform '{}' ({}) size mismatch: Rust={}B vs WGSL={:?}B",
+                        "system shader contract '{}' ({}): @group({}) buffer '{}' ({}) size mismatch: Rust={}B vs WGSL={:?}B",
                         contract.role,
                         shader.path,
+                        b.group,
                         b.name,
                         layout.type_name,
                         layout.size,
@@ -167,9 +172,10 @@ pub fn validate_pass_contract(
                 if !b.fields.is_empty() {
                     if b.fields.len() != layout.fields.len() {
                         return Err(Error(format!(
-                            "system shader contract '{}' ({}): uniform '{}' ({}) field count mismatch: Rust={} vs WGSL={}",
+                            "system shader contract '{}' ({}): @group({}) buffer '{}' ({}) field count mismatch: Rust={} vs WGSL={}",
                             contract.role,
                             shader.path,
+                            b.group,
                             b.name,
                             layout.type_name,
                             layout.fields.len(),
@@ -179,15 +185,16 @@ pub fn validate_pass_contract(
                     for rf in layout.fields {
                         let Some(wgsl_f) = b.fields.iter().find(|f| f.name == rf.name) else {
                             return Err(Error(format!(
-                                "system shader contract '{}' ({}): uniform '{}' ({}) field '{}' missing in WGSL reflection",
-                                contract.role, shader.path, b.name, layout.type_name, rf.name
+                                "system shader contract '{}' ({}): @group({}) buffer '{}' ({}) field '{}' missing in WGSL reflection",
+                                contract.role, shader.path, b.group, b.name, layout.type_name, rf.name
                             )));
                         };
                         if wgsl_f.offset != rf.offset as u32 {
                             return Err(Error(format!(
-                                "system shader contract '{}' ({}): uniform '{}' ({}) field '{}' offset mismatch: Rust={} vs WGSL={}",
+                                "system shader contract '{}' ({}): @group({}) buffer '{}' ({}) field '{}' offset mismatch: Rust={} vs WGSL={}",
                                 contract.role,
                                 shader.path,
+                                b.group,
                                 b.name,
                                 layout.type_name,
                                 rf.name,
@@ -202,10 +209,10 @@ pub fn validate_pass_contract(
     }
 
     for slot in &declared {
-        if !slot.optional && !referenced_declared.contains(slot.name) {
+        if !slot.optional && !referenced_declared.contains(&(slot.group, slot.name)) {
             return Err(Error(format!(
-                "system shader contract '{}': dead or typo binding '{}' in Rust RgPassParams is never referenced by any compiled variant",
-                contract.role, slot.name
+                "system shader contract '{}': dead or typo @group({}) binding '{}' in Rust RgPassParams is never referenced by any compiled variant",
+                contract.role, slot.group, slot.name
             )));
         }
     }
@@ -238,13 +245,70 @@ pub enum RgBoundTextureOrExternal {
     External(gfx::TextureView),
 }
 
-/// Backend-agnostic parameter binder bridging `RgPassParams` to traditional BindGroup or future Bindless.
+/// Buffer input that either reads a RenderGraph virtual buffer (registering an RG dependency)
+/// or binds a static external fallback buffer without adding a graph edge.
+#[derive(Clone)]
+pub enum RgBufferOrExternal {
+    Graph(super::handle::RgHandle<super::handle::BufferTag>),
+    External(gfx::Buffer),
+}
+
+impl RgBufferOrExternal {
+    pub fn from_option(
+        handle: Option<super::handle::RgHandle<super::handle::BufferTag>>,
+        fallback: &gfx::Buffer,
+    ) -> Self {
+        match handle {
+            Some(h) => Self::Graph(h),
+            None => Self::External(fallback.clone()),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub enum RgBoundBufferOrExternal {
+    Graph(super::handle::RgRead<super::handle::BufferTag>),
+    External(gfx::Buffer),
+}
+
+/// Sub-slice of a RenderGraph virtual buffer bound at `base.offset + offset` with byte `size`.
+#[derive(Clone, Copy)]
+pub struct RgBufferSubSlice {
+    pub handle: super::handle::RgHandle<super::handle::BufferTag>,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[doc(hidden)]
+pub struct RgBoundBufferSubSlice {
+    pub read: super::handle::RgRead<super::handle::BufferTag>,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// Backend-agnostic parameter binder bridging `RgPassParams` to multi-group BindGroups or future Bindless.
 pub trait RgParamBinder {
-    fn bind_texture(&mut self, name: &'static str, view: &gfx::TextureView);
-    fn bind_buffer_slice(&mut self, name: &'static str, slice: &RgBufferSlice);
-    fn bind_sampler(&mut self, name: &'static str, sampler: &gfx::Sampler);
-    fn bind_external_buffer(&mut self, name: &'static str, buffer: &gfx::Buffer);
-    fn bind_external_texture(&mut self, name: &'static str, view: &gfx::TextureView);
+    fn bind_texture_in(&mut self, group: u32, name: &'static str, view: &gfx::TextureView);
+    fn bind_buffer_slice_in(&mut self, group: u32, name: &'static str, slice: &RgBufferSlice);
+    fn bind_sampler_in(&mut self, group: u32, name: &'static str, sampler: &gfx::Sampler);
+    fn bind_external_buffer_in(&mut self, group: u32, name: &'static str, buffer: &gfx::Buffer);
+    fn bind_external_texture_in(&mut self, group: u32, name: &'static str, view: &gfx::TextureView);
+
+    fn bind_texture(&mut self, name: &'static str, view: &gfx::TextureView) {
+        self.bind_texture_in(0, name, view);
+    }
+    fn bind_buffer_slice(&mut self, name: &'static str, slice: &RgBufferSlice) {
+        self.bind_buffer_slice_in(0, name, slice);
+    }
+    fn bind_sampler(&mut self, name: &'static str, sampler: &gfx::Sampler) {
+        self.bind_sampler_in(0, name, sampler);
+    }
+    fn bind_external_buffer(&mut self, name: &'static str, buffer: &gfx::Buffer) {
+        self.bind_external_buffer_in(0, name, buffer);
+    }
+    fn bind_external_texture(&mut self, name: &'static str, view: &gfx::TextureView) {
+        self.bind_external_texture_in(0, name, view);
+    }
 }
 
 /// Core parameter block contract decoupling RenderGraph from shader reflection.
@@ -271,14 +335,14 @@ pub trait RgPassParams: Sized {
     }
 }
 
-/// Collects named bindings during pass execution and builds/caches a `gfx::Bindings`
-/// against Falx's offline Naga reflection table.
+/// Collects named bindings (tagged by `@group(N)`) during pass execution and builds/caches
+/// per-group `gfx::Bindings` against Falx's offline Naga reflection table.
 #[derive(Default)]
 pub struct NameBindCollector {
-    pub textures: Vec<(&'static str, gfx::TextureView)>,
-    pub buffer_slices: Vec<(&'static str, RgBufferSlice)>,
-    pub external_buffers: Vec<(&'static str, gfx::Buffer)>,
-    pub samplers: Vec<(&'static str, gfx::Sampler)>,
+    pub textures: Vec<(u32, &'static str, gfx::TextureView)>,
+    pub buffer_slices: Vec<(u32, &'static str, RgBufferSlice)>,
+    pub external_buffers: Vec<(u32, &'static str, gfx::Buffer)>,
+    pub samplers: Vec<(u32, &'static str, gfx::Sampler)>,
 }
 
 impl NameBindCollector {
@@ -295,25 +359,35 @@ impl NameBindCollector {
         layout: &gpu::BindGroupLayout,
         reflection: &[Binding],
     ) -> Result<gfx::Bindings> {
+        self.build_bind_group_for(device, 0, layout, reflection)
+    }
+
+    pub fn build_bind_group_for(
+        &self,
+        device: &dyn gpu::Device,
+        group: u32,
+        layout: &gpu::BindGroupLayout,
+        reflection: &[Binding],
+    ) -> Result<gfx::Bindings> {
         let mut entries = Vec::with_capacity(reflection.len());
         for slot in reflection {
             let resource = match slot.kind {
                 BindingKind::Uniform | BindingKind::Storage { .. } => {
-                    if let Some((_, slice)) = self
+                    if let Some((_, _, slice)) = self
                         .buffer_slices
                         .iter()
-                        .find(|(name, _)| *name == slot.name)
+                        .find(|(g, name, _)| *g == group && *name == slot.name)
                     {
                         slice.as_binding()
-                    } else if let Some((_, buf)) = self
+                    } else if let Some((_, _, buf)) = self
                         .external_buffers
                         .iter()
-                        .find(|(name, _)| *name == slot.name)
+                        .find(|(g, name, _)| *g == group && *name == slot.name)
                     {
                         gpu::Binding::Buffer(buf)
                     } else {
                         return Err(Error(format!(
-                            "missing buffer binding '{}' in RgPassParams",
+                            "missing @group({group}) buffer binding '{}' in RgPassParams",
                             slot.name
                         )));
                     }
@@ -323,27 +397,27 @@ impl NameBindCollector {
                 | BindingKind::Texture3D
                 | BindingKind::TextureCube
                 | BindingKind::DepthTexture2D => {
-                    let (_, view) = self
+                    let (_, _, view) = self
                         .textures
                         .iter()
-                        .find(|(name, _)| *name == slot.name)
+                        .find(|(g, name, _)| *g == group && *name == slot.name)
                         .ok_or_else(|| {
                             Error(format!(
-                                "missing texture binding '{}' in RgPassParams",
+                                "missing @group({group}) texture binding '{}' in RgPassParams",
                                 slot.name
                             ))
                         })?;
                     gpu::Binding::Texture(view)
                 }
                 BindingKind::Sampler | BindingKind::ComparisonSampler => {
-                    let (_, sampler) = self
+                    let (_, _, sampler) = self
                         .samplers
                         .iter()
-                        .find(|(name, _)| *name == slot.name)
-                        .or_else(|| self.samplers.first())
+                        .find(|(g, name, _)| *g == group && *name == slot.name)
+                        .or_else(|| self.samplers.iter().find(|(g, _, _)| *g == group))
                         .ok_or_else(|| {
                             Error(format!(
-                                "missing sampler binding '{}' in RgPassParams",
+                                "missing @group({group}) sampler binding '{}' in RgPassParams",
                                 slot.name
                             ))
                         })?;
@@ -360,24 +434,24 @@ impl NameBindCollector {
 }
 
 impl RgParamBinder for NameBindCollector {
-    fn bind_texture(&mut self, name: &'static str, view: &gfx::TextureView) {
-        self.textures.push((name, view.clone()));
+    fn bind_texture_in(&mut self, group: u32, name: &'static str, view: &gfx::TextureView) {
+        self.textures.push((group, name, view.clone()));
     }
 
-    fn bind_buffer_slice(&mut self, name: &'static str, slice: &RgBufferSlice) {
-        self.buffer_slices.push((name, slice.clone()));
+    fn bind_buffer_slice_in(&mut self, group: u32, name: &'static str, slice: &RgBufferSlice) {
+        self.buffer_slices.push((group, name, slice.clone()));
     }
 
-    fn bind_sampler(&mut self, name: &'static str, sampler: &gfx::Sampler) {
-        self.samplers.push((name, sampler.clone()));
+    fn bind_sampler_in(&mut self, group: u32, name: &'static str, sampler: &gfx::Sampler) {
+        self.samplers.push((group, name, sampler.clone()));
     }
 
-    fn bind_external_buffer(&mut self, name: &'static str, buffer: &gfx::Buffer) {
-        self.external_buffers.push((name, buffer.clone()));
+    fn bind_external_buffer_in(&mut self, group: u32, name: &'static str, buffer: &gfx::Buffer) {
+        self.external_buffers.push((group, name, buffer.clone()));
     }
 
-    fn bind_external_texture(&mut self, name: &'static str, view: &gfx::TextureView) {
-        self.textures.push((name, view.clone()));
+    fn bind_external_texture_in(&mut self, group: u32, name: &'static str, view: &gfx::TextureView) {
+        self.textures.push((group, name, view.clone()));
     }
 }
 
@@ -391,6 +465,7 @@ pub struct FrameBindGroupCache {
 }
 
 struct CachedBindGroup {
+    group: u32,
     layout: gpu::BindGroupLayout,
     textures: Vec<(&'static str, gfx::TextureView)>,
     buffer_slices: Vec<(&'static str, RgBufferSlice)>,
@@ -428,29 +503,59 @@ impl FrameBindGroupCache {
         reflection: &[Binding],
         collector: &NameBindCollector,
     ) -> Result<gfx::Bindings> {
+        self.get_or_build_for(device, 0, layout, reflection, collector)
+    }
+
+    pub fn get_or_build_for(
+        &mut self,
+        device: &dyn gpu::Device,
+        group: u32,
+        layout: &gpu::BindGroupLayout,
+        reflection: &[Binding],
+        collector: &NameBindCollector,
+    ) -> Result<gfx::Bindings> {
         let dev_id = device.id();
         if self.device_id != Some(dev_id) {
             self.entries.clear();
             self.device_id = Some(dev_id);
         }
-        let key = hash_collector(layout, collector);
+        let key = hash_collector_group(group, layout, collector);
         let bucket = self.entries.entry(key).or_default();
+        let tex_count = collector.textures.iter().filter(|(g, _, _)| *g == group).count();
+        let slice_count = collector
+            .buffer_slices
+            .iter()
+            .filter(|(g, _, _)| *g == group)
+            .count();
+        let ext_buf_count = collector
+            .external_buffers
+            .iter()
+            .filter(|(g, _, _)| *g == group)
+            .count();
+        let sampler_count = collector.samplers.iter().filter(|(g, _, _)| *g == group).count();
+
         if let Some(hit) = bucket.iter_mut().find(|entry| {
-            entry.layout.same_resource(layout)
-                && entry.textures.len() == collector.textures.len()
-                && entry.buffer_slices.len() == collector.buffer_slices.len()
-                && entry.external_buffers.len() == collector.external_buffers.len()
-                && entry.samplers.len() == collector.samplers.len()
+            entry.group == group
+                && entry.layout.same_resource(layout)
+                && entry.textures.len() == tex_count
+                && entry.buffer_slices.len() == slice_count
+                && entry.external_buffers.len() == ext_buf_count
+                && entry.samplers.len() == sampler_count
                 && entry
                     .textures
                     .iter()
-                    .zip(&collector.textures)
-                    .all(|((a, av), (b, bv))| a == b && av.same_resource(bv))
+                    .zip(collector.textures.iter().filter(|(g, _, _)| *g == group))
+                    .all(|((a, av), (_, b, bv))| a == b && av.same_resource(bv))
                 && entry
                     .buffer_slices
                     .iter()
-                    .zip(&collector.buffer_slices)
-                    .all(|((a, av), (b, bv))| {
+                    .zip(
+                        collector
+                            .buffer_slices
+                            .iter()
+                            .filter(|(g, _, _)| *g == group),
+                    )
+                    .all(|((a, av), (_, b, bv))| {
                         a == b
                             && av.buffer.same_resource(&bv.buffer)
                             && av.offset == bv.offset
@@ -459,24 +564,50 @@ impl FrameBindGroupCache {
                 && entry
                     .external_buffers
                     .iter()
-                    .zip(&collector.external_buffers)
-                    .all(|((a, av), (b, bv))| a == b && av.same_resource(bv))
+                    .zip(
+                        collector
+                            .external_buffers
+                            .iter()
+                            .filter(|(g, _, _)| *g == group),
+                    )
+                    .all(|((a, av), (_, b, bv))| a == b && av.same_resource(bv))
                 && entry
                     .samplers
                     .iter()
-                    .zip(&collector.samplers)
-                    .all(|((a, av), (b, bv))| a == b && av.same_resource(bv))
+                    .zip(collector.samplers.iter().filter(|(g, _, _)| *g == group))
+                    .all(|((a, av), (_, b, bv))| a == b && av.same_resource(bv))
         }) {
             hit.last_used_frame = self.frame_counter;
             return Ok(hit.bindings.clone());
         }
-        let bindings = collector.build_bind_group(device, layout, reflection)?;
+        let bindings = collector.build_bind_group_for(device, group, layout, reflection)?;
         bucket.push(CachedBindGroup {
+            group,
             layout: layout.clone(),
-            textures: collector.textures.clone(),
-            buffer_slices: collector.buffer_slices.clone(),
-            external_buffers: collector.external_buffers.clone(),
-            samplers: collector.samplers.clone(),
+            textures: collector
+                .textures
+                .iter()
+                .filter(|(g, _, _)| *g == group)
+                .map(|(_, n, v)| (*n, v.clone()))
+                .collect(),
+            buffer_slices: collector
+                .buffer_slices
+                .iter()
+                .filter(|(g, _, _)| *g == group)
+                .map(|(_, n, v)| (*n, v.clone()))
+                .collect(),
+            external_buffers: collector
+                .external_buffers
+                .iter()
+                .filter(|(g, _, _)| *g == group)
+                .map(|(_, n, v)| (*n, v.clone()))
+                .collect(),
+            samplers: collector
+                .samplers
+                .iter()
+                .filter(|(g, _, _)| *g == group)
+                .map(|(_, n, v)| (*n, v.clone()))
+                .collect(),
             bindings: bindings.clone(),
             last_used_frame: self.frame_counter,
         });
@@ -484,7 +615,11 @@ impl FrameBindGroupCache {
     }
 }
 
-fn hash_collector(layout: &gpu::BindGroupLayout, collector: &NameBindCollector) -> u64 {
+fn hash_collector_group(
+    group: u32,
+    layout: &gpu::BindGroupLayout,
+    collector: &NameBindCollector,
+) -> u64 {
     let mut h = 0xcbf29ce484222325_u64;
     let mut mix = |v: u64| {
         h ^= v;
@@ -496,29 +631,46 @@ fn hash_collector(layout: &gpu::BindGroupLayout, collector: &NameBindCollector) 
             mix(u64::from(b));
         }
     };
+    mix(u64::from(group));
     mix(layout.resource_key() as u64);
 
-    mix(collector.textures.len() as u64);
-    for (name, view) in &collector.textures {
-        mix_name(&mut mix, name);
-        mix(view.resource_key() as u64);
+    let mut tex_count = 0u64;
+    for (g, name, view) in &collector.textures {
+        if *g == group {
+            tex_count += 1;
+            mix_name(&mut mix, name);
+            mix(view.resource_key() as u64);
+        }
     }
-    mix(collector.buffer_slices.len() as u64);
-    for (name, slice) in &collector.buffer_slices {
-        mix_name(&mut mix, name);
-        mix(slice.buffer.resource_key() as u64);
-        mix(slice.offset);
-        mix(slice.size);
+    mix(tex_count);
+    let mut slice_count = 0u64;
+    for (g, name, slice) in &collector.buffer_slices {
+        if *g == group {
+            slice_count += 1;
+            mix_name(&mut mix, name);
+            mix(slice.buffer.resource_key() as u64);
+            mix(slice.offset);
+            mix(slice.size);
+        }
     }
-    mix(collector.external_buffers.len() as u64);
-    for (name, buf) in &collector.external_buffers {
-        mix_name(&mut mix, name);
-        mix(buf.resource_key() as u64);
+    mix(slice_count);
+    let mut ext_buf_count = 0u64;
+    for (g, name, buf) in &collector.external_buffers {
+        if *g == group {
+            ext_buf_count += 1;
+            mix_name(&mut mix, name);
+            mix(buf.resource_key() as u64);
+        }
     }
-    mix(collector.samplers.len() as u64);
-    for (name, sampler) in &collector.samplers {
-        mix_name(&mut mix, name);
-        mix(sampler.resource_key() as u64);
+    mix(ext_buf_count);
+    let mut sampler_count = 0u64;
+    for (g, name, sampler) in &collector.samplers {
+        if *g == group {
+            sampler_count += 1;
+            mix_name(&mut mix, name);
+            mix(sampler.resource_key() as u64);
+        }
     }
+    mix(sampler_count);
     h
 }

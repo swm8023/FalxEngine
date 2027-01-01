@@ -16,11 +16,18 @@ enum FieldKind {
     UavCs,
     UavRwCs,
     Uniform,
+    UniformSlice,
     StorageRead,
+    StorageReadPs,
+    StorageReadPsOrExternal,
+    StorageReadOrExternal,
+    StorageReadSlice,
+    StorageReadPsSlice,
     StorageWrite,
     StorageRw,
     Sampler,
     ExternalBuffer,
+    ExternalBufferSlice,
     ExternalStorageRead,
     ExternalStorageRw,
     ExternalTexture,
@@ -32,6 +39,7 @@ struct ParsedField {
     ident: Ident,
     ty: syn::Type,
     kind: FieldKind,
+    group: u32,
     binding_name: String,
     optional: bool,
     uniform_pod: Option<Path>,
@@ -64,6 +72,7 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<ParsedField> {
         )
     })?;
     let mut kind: Option<FieldKind> = None;
+    let mut group: u32 = 0;
     let mut binding_name = ident.to_string();
     let mut optional = false;
     let mut uniform_pod: Option<Path> = None;
@@ -95,8 +104,22 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<ParsedField> {
                         FieldKind::UavRwCs
                     } else if path.is_ident("uniform") {
                         FieldKind::Uniform
+                    } else if path.is_ident("uniform_slice") {
+                        FieldKind::UniformSlice
                     } else if path.is_ident("storage_read") {
                         FieldKind::StorageRead
+                    } else if path.is_ident("storage_read_ps") {
+                        FieldKind::StorageReadPs
+                    } else if path.is_ident("buffer_or_external")
+                        || path.is_ident("storage_read_ps_or_external")
+                    {
+                        FieldKind::StorageReadPsOrExternal
+                    } else if path.is_ident("storage_read_or_external") {
+                        FieldKind::StorageReadOrExternal
+                    } else if path.is_ident("storage_read_slice") {
+                        FieldKind::StorageReadSlice
+                    } else if path.is_ident("storage_read_ps_slice") {
+                        FieldKind::StorageReadPsSlice
                     } else if path.is_ident("storage_write") {
                         FieldKind::StorageWrite
                     } else if path.is_ident("storage_rw") {
@@ -105,6 +128,8 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<ParsedField> {
                         FieldKind::Sampler
                     } else if path.is_ident("external_buffer") {
                         FieldKind::ExternalBuffer
+                    } else if path.is_ident("external_buffer_slice") {
+                        FieldKind::ExternalBufferSlice
                     } else if path.is_ident("external_storage_read") {
                         FieldKind::ExternalStorageRead
                     } else if path.is_ident("external_storage_rw") {
@@ -144,6 +169,50 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<ParsedField> {
                         ));
                     }
                 }
+                Meta::NameValue(nv) if nv.path.is_ident("uniform_slice_pod") => {
+                    if let Expr::Path(ep) = &nv.value {
+                        uniform_pod = Some(ep.path.clone());
+                        if kind.replace(FieldKind::UniformSlice).is_some() {
+                            return Err(syn::Error::new_spanned(
+                                attr,
+                                "duplicate resource kind in #[rg(...)]",
+                            ));
+                        }
+                    } else {
+                        return Err(syn::Error::new_spanned(
+                            nv,
+                            "#[rg(uniform_slice_pod = MyUniformStruct)] expects a type path",
+                        ));
+                    }
+                }
+                Meta::NameValue(nv) if nv.path.is_ident("external_storage_read_pod") => {
+                    if let Expr::Path(ep) = &nv.value {
+                        uniform_pod = Some(ep.path.clone());
+                        if kind.replace(FieldKind::ExternalStorageRead).is_some() {
+                            return Err(syn::Error::new_spanned(
+                                attr,
+                                "duplicate resource kind in #[rg(...)]",
+                            ));
+                        }
+                    } else {
+                        return Err(syn::Error::new_spanned(
+                            nv,
+                            "#[rg(external_storage_read_pod = MyStruct)] expects a type path",
+                        ));
+                    }
+                }
+                Meta::NameValue(nv) if nv.path.is_ident("group") => {
+                    if let Expr::Lit(expr_lit) = &nv.value
+                        && let Lit::Int(lit_int) = &expr_lit.lit
+                    {
+                        group = lit_int.base10_parse::<u32>()?;
+                    } else {
+                        return Err(syn::Error::new_spanned(
+                            nv,
+                            "#[rg(group = N)] expects a non-negative integer literal",
+                        ));
+                    }
+                }
                 Meta::NameValue(nv) if nv.path.is_ident("name") => {
                     if let Expr::Lit(expr_lit) = &nv.value
                         && let Lit::Str(lit_str) = &expr_lit.lit
@@ -177,6 +246,7 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<ParsedField> {
         ident,
         ty: field.ty.clone(),
         kind,
+        group,
         binding_name,
         optional,
         uniform_pod,
@@ -220,6 +290,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
     for field in &fields {
         let ident = &field.ident;
         let ty = &field.ty;
+        let group = field.group;
         let bname = &field.binding_name;
         let optional = field.optional;
         let uniform_layout_expr = if let Some(pod_ty) = &field.uniform_pod {
@@ -230,6 +301,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
         let push_slot = |slot_kind: TokenStream2| -> TokenStream2 {
             quote! {
                 out.push(#crate_path::ParamSlotSchema {
+                    group: #group,
                     name: #bname,
                     kind: #slot_kind,
                     optional: #optional,
@@ -245,7 +317,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let view = ctx.texture_srv(bound.#ident)?;
-                    binder.bind_texture(#bname, view);
+                    binder.bind_texture_in(#group, #bname, view);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Texture }));
             }
@@ -256,7 +328,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let view = ctx.texture_srv(bound.#ident)?;
-                    binder.bind_texture(#bname, view);
+                    binder.bind_texture_in(#group, #bname, view);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Texture }));
             }
@@ -278,10 +350,10 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                     match &bound.#ident {
                         #crate_path::RgBoundTextureOrExternal::Graph(read) => {
                             let view = ctx.texture_srv(*read)?;
-                            binder.bind_texture(#bname, view);
+                            binder.bind_texture_in(#group, #bname, view);
                         }
                         #crate_path::RgBoundTextureOrExternal::External(view) => {
-                            binder.bind_external_texture(#bname, view);
+                            binder.bind_external_texture_in(#group, #bname, view);
                         }
                     }
                 });
@@ -294,7 +366,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let view = ctx.texture_srv(bound.#ident)?;
-                    binder.bind_texture(#bname, view);
+                    binder.bind_texture_in(#group, #bname, view);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Texture }));
             }
@@ -305,7 +377,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let view = ctx.texture_srv(bound.#ident)?;
-                    binder.bind_texture(#bname, view);
+                    binder.bind_texture_in(#group, #bname, view);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Texture }));
             }
@@ -316,7 +388,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let view = ctx.texture_uav(bound.#ident)?;
-                    binder.bind_texture(#bname, view);
+                    binder.bind_texture_in(#group, #bname, view);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Texture }));
             }
@@ -327,7 +399,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let view = ctx.texture_uav(bound.#ident)?;
-                    binder.bind_texture(#bname, view);
+                    binder.bind_texture_in(#group, #bname, view);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Texture }));
             }
@@ -338,7 +410,27 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let slice = ctx.buffer_read(bound.#ident)?;
-                    binder.bind_buffer_slice(#bname, slice);
+                    binder.bind_buffer_slice_in(#group, #bname, slice);
+                });
+                schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Uniform }));
+            }
+            FieldKind::UniformSlice => {
+                bound_fields.push(quote! { pub #ident: #crate_path::RgBoundBufferSubSlice });
+                declare_stmts.push(quote! {
+                    #ident: #crate_path::RgBoundBufferSubSlice {
+                        read: pass.read_buffer(self.#ident.handle, #crate_path::ResourceStateFlags::UNIFORM_BUFFER),
+                        offset: self.#ident.offset,
+                        size: self.#ident.size,
+                    }
+                });
+                write_stmts.push(quote! {
+                    let base = ctx.buffer_read(bound.#ident.read)?;
+                    let slice = #crate_path::RgBufferSlice {
+                        buffer: base.buffer.clone(),
+                        offset: base.offset + bound.#ident.offset,
+                        size: bound.#ident.size,
+                    };
+                    binder.bind_buffer_slice_in(#group, #bname, &slice);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Uniform }));
             }
@@ -349,7 +441,112 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let slice = ctx.buffer_read(bound.#ident)?;
-                    binder.bind_buffer_slice(#bname, slice);
+                    binder.bind_buffer_slice_in(#group, #bname, slice);
+                });
+                schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageRead }));
+            }
+            FieldKind::StorageReadPs => {
+                bound_fields.push(quote! { pub #ident: #crate_path::RgRead<#crate_path::BufferTag> });
+                declare_stmts.push(quote! {
+                    #ident: pass.read_buffer(self.#ident, #crate_path::ResourceStateFlags::SHADER_READ_PS)
+                });
+                write_stmts.push(quote! {
+                    let slice = ctx.buffer_read(bound.#ident)?;
+                    binder.bind_buffer_slice_in(#group, #bname, slice);
+                });
+                schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageRead }));
+            }
+            FieldKind::StorageReadPsOrExternal => {
+                bound_fields.push(quote! { pub #ident: #crate_path::RgBoundBufferOrExternal });
+                declare_stmts.push(quote! {
+                    #ident: match self.#ident {
+                        #crate_path::RgBufferOrExternal::Graph(handle) => {
+                            #crate_path::RgBoundBufferOrExternal::Graph(
+                                pass.read_buffer(handle, #crate_path::ResourceStateFlags::SHADER_READ_PS)
+                            )
+                        }
+                        #crate_path::RgBufferOrExternal::External(buf) => {
+                            #crate_path::RgBoundBufferOrExternal::External(buf)
+                        }
+                    }
+                });
+                write_stmts.push(quote! {
+                    match &bound.#ident {
+                        #crate_path::RgBoundBufferOrExternal::Graph(read) => {
+                            let slice = ctx.buffer_read(*read)?;
+                            binder.bind_buffer_slice_in(#group, #bname, slice);
+                        }
+                        #crate_path::RgBoundBufferOrExternal::External(buf) => {
+                            binder.bind_external_buffer_in(#group, #bname, buf);
+                        }
+                    }
+                });
+                schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageRead }));
+            }
+            FieldKind::StorageReadOrExternal => {
+                bound_fields.push(quote! { pub #ident: #crate_path::RgBoundBufferOrExternal });
+                declare_stmts.push(quote! {
+                    #ident: match self.#ident {
+                        #crate_path::RgBufferOrExternal::Graph(handle) => {
+                            #crate_path::RgBoundBufferOrExternal::Graph(
+                                pass.read_buffer(handle, #crate_path::ResourceStateFlags::SHADER_READ_CS)
+                            )
+                        }
+                        #crate_path::RgBufferOrExternal::External(buf) => {
+                            #crate_path::RgBoundBufferOrExternal::External(buf)
+                        }
+                    }
+                });
+                write_stmts.push(quote! {
+                    match &bound.#ident {
+                        #crate_path::RgBoundBufferOrExternal::Graph(read) => {
+                            let slice = ctx.buffer_read(*read)?;
+                            binder.bind_buffer_slice_in(#group, #bname, slice);
+                        }
+                        #crate_path::RgBoundBufferOrExternal::External(buf) => {
+                            binder.bind_external_buffer_in(#group, #bname, buf);
+                        }
+                    }
+                });
+                schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageRead }));
+            }
+            FieldKind::StorageReadSlice => {
+                bound_fields.push(quote! { pub #ident: #crate_path::RgBoundBufferSubSlice });
+                declare_stmts.push(quote! {
+                    #ident: #crate_path::RgBoundBufferSubSlice {
+                        read: pass.read_buffer(self.#ident.handle, #crate_path::ResourceStateFlags::SHADER_READ_CS),
+                        offset: self.#ident.offset,
+                        size: self.#ident.size,
+                    }
+                });
+                write_stmts.push(quote! {
+                    let base = ctx.buffer_read(bound.#ident.read)?;
+                    let slice = #crate_path::RgBufferSlice {
+                        buffer: base.buffer.clone(),
+                        offset: base.offset + bound.#ident.offset,
+                        size: bound.#ident.size,
+                    };
+                    binder.bind_buffer_slice_in(#group, #bname, &slice);
+                });
+                schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageRead }));
+            }
+            FieldKind::StorageReadPsSlice => {
+                bound_fields.push(quote! { pub #ident: #crate_path::RgBoundBufferSubSlice });
+                declare_stmts.push(quote! {
+                    #ident: #crate_path::RgBoundBufferSubSlice {
+                        read: pass.read_buffer(self.#ident.handle, #crate_path::ResourceStateFlags::SHADER_READ_PS),
+                        offset: self.#ident.offset,
+                        size: self.#ident.size,
+                    }
+                });
+                write_stmts.push(quote! {
+                    let base = ctx.buffer_read(bound.#ident.read)?;
+                    let slice = #crate_path::RgBufferSlice {
+                        buffer: base.buffer.clone(),
+                        offset: base.offset + bound.#ident.offset,
+                        size: bound.#ident.size,
+                    };
+                    binder.bind_buffer_slice_in(#group, #bname, &slice);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageRead }));
             }
@@ -360,7 +557,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let slice = ctx.buffer_write(bound.#ident)?;
-                    binder.bind_buffer_slice(#bname, slice);
+                    binder.bind_buffer_slice_in(#group, #bname, slice);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageReadWrite }));
             }
@@ -371,7 +568,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 write_stmts.push(quote! {
                     let slice = ctx.buffer_write(bound.#ident)?;
-                    binder.bind_buffer_slice(#bname, slice);
+                    binder.bind_buffer_slice_in(#group, #bname, slice);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageReadWrite }));
             }
@@ -379,7 +576,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 bound_fields.push(quote! { pub #ident: #ty });
                 declare_stmts.push(quote! { #ident: self.#ident });
                 write_stmts.push(quote! {
-                    binder.bind_sampler(#bname, &bound.#ident);
+                    binder.bind_sampler_in(#group, #bname, &bound.#ident);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Sampler }));
             }
@@ -387,7 +584,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 bound_fields.push(quote! { pub #ident: #ty });
                 declare_stmts.push(quote! { #ident: self.#ident });
                 write_stmts.push(quote! {
-                    binder.bind_external_buffer(#bname, &bound.#ident);
+                    binder.bind_external_buffer_in(#group, #bname, &bound.#ident);
                 });
                 let slot_kind = if field.uniform_pod.is_some() {
                     quote! { #crate_path::ParamSlotKind::Uniform }
@@ -396,11 +593,19 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 };
                 schema_stmts.push(push_slot(slot_kind));
             }
+            FieldKind::ExternalBufferSlice => {
+                bound_fields.push(quote! { pub #ident: #ty });
+                declare_stmts.push(quote! { #ident: self.#ident });
+                write_stmts.push(quote! {
+                    binder.bind_buffer_slice_in(#group, #bname, &bound.#ident);
+                });
+                schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::BufferAny }));
+            }
             FieldKind::ExternalStorageRead => {
                 bound_fields.push(quote! { pub #ident: #ty });
                 declare_stmts.push(quote! { #ident: self.#ident });
                 write_stmts.push(quote! {
-                    binder.bind_external_buffer(#bname, &bound.#ident);
+                    binder.bind_external_buffer_in(#group, #bname, &bound.#ident);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageRead }));
             }
@@ -408,7 +613,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 bound_fields.push(quote! { pub #ident: #ty });
                 declare_stmts.push(quote! { #ident: self.#ident });
                 write_stmts.push(quote! {
-                    binder.bind_external_buffer(#bname, &bound.#ident);
+                    binder.bind_external_buffer_in(#group, #bname, &bound.#ident);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::StorageReadWrite }));
             }
@@ -416,7 +621,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 bound_fields.push(quote! { pub #ident: #ty });
                 declare_stmts.push(quote! { #ident: self.#ident });
                 write_stmts.push(quote! {
-                    binder.bind_external_texture(#bname, &bound.#ident);
+                    binder.bind_external_texture_in(#group, #bname, &bound.#ident);
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Texture }));
             }
@@ -520,12 +725,26 @@ fn eval_array_len(expr: &Expr) -> Option<usize> {
     None
 }
 
-fn validate_uniform_field_type(ty: &Type, nested_checks: &mut Vec<TokenStream2>, crate_path: &Path) -> syn::Result<()> {
+fn is_32bit_scalar(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Path(tp) if tp
+            .path
+            .get_ident()
+            .is_some_and(|id| matches!(id.to_string().as_str(), "f32" | "u32" | "i32"))
+    )
+}
+
+fn validate_uniform_field_type(
+    ty: &Type,
+    nested_checks: &mut Vec<TokenStream2>,
+    crate_path: &Path,
+) -> syn::Result<usize> {
     match ty {
         Type::Path(tp) => {
             if let Some(ident) = tp.path.get_ident() {
                 match ident.to_string().as_str() {
-                    "f32" | "u32" | "i32" => Ok(()),
+                    "f32" | "u32" | "i32" => Ok(4),
                     "bool" | "u8" | "i8" | "u16" | "i16" | "u64" | "i64" | "f64" | "usize" | "isize" => {
                         Err(syn::Error::new_spanned(
                             ty,
@@ -539,7 +758,8 @@ fn validate_uniform_field_type(ty: &Type, nested_checks: &mut Vec<TokenStream2>,
                                 assert_nested::<#ty>();
                             };
                         });
-                        Ok(())
+                        // WGSL uniform address space requires 16-byte alignment for struct members.
+                        Ok(16)
                     }
                 }
             } else {
@@ -549,24 +769,32 @@ fn validate_uniform_field_type(ty: &Type, nested_checks: &mut Vec<TokenStream2>,
                         assert_nested::<#ty>();
                     };
                 });
-                Ok(())
+                Ok(16)
             }
         }
         Type::Array(arr) => {
-            if let Some(len) = eval_array_len(&arr.len)
-                && len == 3
-                && let Type::Path(elem_tp) = arr.elem.as_ref()
-                && elem_tp
-                    .path
-                    .get_ident()
-                    .is_some_and(|id| matches!(id.to_string().as_str(), "f32" | "u32" | "i32"))
-            {
+            if is_32bit_scalar(&arr.elem) {
+                return match eval_array_len(&arr.len) {
+                    Some(2) => Ok(8),
+                    Some(3) => Err(syn::Error::new_spanned(
+                        ty,
+                        "GpuUniform forbids bare [f32; 3]/[u32; 3]/[i32; 3] due to WGSL 16-byte vec3 alignment; use [T; 4] with explicit packing instead",
+                    )),
+                    Some(4) => Ok(16),
+                    _ => Err(syn::Error::new_spanned(
+                        ty,
+                        "GpuUniform forbids scalar arrays other than [T; 2] (vec2) or [T; 4] (vec4) because WGSL uniform arrays require 16-byte element stride; pack into [[T; 4]; N]",
+                    )),
+                };
+            }
+            let elem_align = validate_uniform_field_type(&arr.elem, nested_checks, crate_path)?;
+            if elem_align < 16 {
                 return Err(syn::Error::new_spanned(
                     ty,
-                    "GpuUniform forbids bare [f32; 3]/[u32; 3]/[i32; 3] due to WGSL 16-byte vec3 alignment; use [T; 4] with explicit packing instead",
+                    "GpuUniform array elements must be 16-byte aligned (use [[T; 4]; N] or [NestedGpuUniform; N]) to satisfy WGSL uniform array stride rules",
                 ));
             }
-            validate_uniform_field_type(&arr.elem, nested_checks, crate_path)
+            Ok(16)
         }
         _ => Err(syn::Error::new_spanned(
             ty,
@@ -606,11 +834,23 @@ fn expand_gpu_uniform(input: DeriveInput) -> syn::Result<TokenStream2> {
 
     let mut field_layouts = Vec::with_capacity(named_fields.len());
     let mut size_terms = Vec::with_capacity(named_fields.len());
+    let mut align_asserts = Vec::with_capacity(named_fields.len());
     let mut nested_checks = Vec::new();
     for f in named_fields {
         let f_ident = f.ident.as_ref().unwrap();
         let f_ty = &f.ty;
-        validate_uniform_field_type(f_ty, &mut nested_checks, &crate_path)?;
+        let wgsl_align = validate_uniform_field_type(f_ty, &mut nested_checks, &crate_path)?;
+        if wgsl_align > 4 {
+            let align_msg = format!(
+                "GpuUniform `{struct_ident}` field `{f_ident}` must be {wgsl_align}-byte aligned for WGSL layout"
+            );
+            align_asserts.push(quote! {
+                assert!(
+                    ::core::mem::offset_of!(#struct_ident, #f_ident) % #wgsl_align == 0,
+                    #align_msg
+                );
+            });
+        }
         field_layouts.push(quote! {
             #crate_path::UniformFieldLayout {
                 name: stringify!(#f_ident),
@@ -635,6 +875,7 @@ fn expand_gpu_uniform(input: DeriveInput) -> syn::Result<TokenStream2> {
                 sum_fields == total_size,
                 "GpuUniform struct must contain zero implicit padding bytes"
             );
+            #(#align_asserts)*
         };
 
         impl #impl_generics #crate_path::GpuUniform for #struct_ident #ty_generics #where_clause {
@@ -753,6 +994,44 @@ mod tests {
     }
 
     #[test]
+    fn gpu_uniform_emits_wgsl_field_alignment_asserts_and_rejects_bad_arrays() {
+        let aligned: DeriveInput = syn::parse_quote! {
+            #[repr(C)]
+            struct AlignedUniform {
+                a: f32,
+                b: f32,
+                pair: [f32; 2],
+                vec4_val: [f32; 4],
+                mat_val: [[f32; 4]; 4],
+                nested: InnerUniform,
+                nested_arr: [InnerUniform; 4],
+            }
+        };
+        let out = expand_gpu_uniform(aligned).unwrap().to_string();
+        assert!(out.contains("offset_of ! (AlignedUniform , pair) % 8usize == 0"), "{out}");
+        assert!(out.contains("offset_of ! (AlignedUniform , vec4_val) % 16usize == 0"), "{out}");
+        assert!(out.contains("offset_of ! (AlignedUniform , mat_val) % 16usize == 0"), "{out}");
+        assert!(out.contains("offset_of ! (AlignedUniform , nested) % 16usize == 0"), "{out}");
+        assert!(out.contains("offset_of ! (AlignedUniform , nested_arr) % 16usize == 0"), "{out}");
+
+        let vec2_array: DeriveInput = syn::parse_quote! {
+            #[repr(C)]
+            struct BadVec2Array {
+                items: [[f32; 2]; 4],
+            }
+        };
+        assert!(expand_gpu_uniform(vec2_array).is_err());
+
+        let scalar_array: DeriveInput = syn::parse_quote! {
+            #[repr(C)]
+            struct BadScalarArray {
+                items: [f32; 8],
+            }
+        };
+        assert!(expand_gpu_uniform(scalar_array).is_err());
+    }
+
+    #[test]
     fn rg_pass_params_emits_schema_for_uniform_pod_and_optional() {
         let input: DeriveInput = syn::parse_quote! {
             struct BloomBright {
@@ -766,5 +1045,31 @@ mod tests {
         assert!(out.contains("collect_schema"));
         assert!(out.contains("BloomParamsGpu"));
         assert!(out.contains("optional : true"));
+    }
+
+    #[test]
+    fn rg_pass_params_supports_multi_group_storage_read_ps_buffer_or_external_and_sub_slices() {
+        let input: DeriveInput = syn::parse_quote! {
+            struct MultiGroupPass {
+                #[rg(uniform_pod = ViewGpu, name = "view")]
+                view: Buffer,
+                #[rg(group = 1, storage_read_ps, name = "tiles")]
+                tiles: RgHandle<BufferTag>,
+                #[rg(group = 1, buffer_or_external, name = "opt_tiles")]
+                opt_tiles: RgBufferOrExternal,
+                #[rg(group = 1, uniform_slice_pod = DispatchGpu, name = "params")]
+                params: RgBufferSubSlice,
+                #[rg(group = 2, external_storage_read_pod = ObjectGpu, name = "objects")]
+                objects: Buffer,
+            }
+        };
+        let out = expand_rg_pass_params(input).unwrap().to_string();
+        assert!(out.contains("group : 0u32"), "{out}");
+        assert!(out.contains("group : 1u32"), "{out}");
+        assert!(out.contains("group : 2u32"), "{out}");
+        assert!(out.contains("SHADER_READ_PS"), "{out}");
+        assert!(out.contains("RgBoundBufferOrExternal"), "{out}");
+        assert!(out.contains("RgBoundBufferSubSlice"), "{out}");
+        assert!(out.contains("bind_external_buffer_in (2u32"), "{out}");
     }
 }

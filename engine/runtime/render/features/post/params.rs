@@ -14,12 +14,12 @@ use crate::render::graph::{
 };
 use crate::rhi::gfx;
 
-/// Strongly typed pre-pass geometry uniform (`144` bytes).
+/// Strongly typed pre-pass geometry uniform (`144` bytes) matching `falx::scene_common::GeometryView`.
 #[repr(C)]
 #[derive(Clone, Copy, GpuUniform)]
 pub struct GeometryViewGpu {
     pub vp: [[f32; 4]; 4],
-    pub prev_vp: [[f32; 4]; 4],
+    pub previous_vp: [[f32; 4]; 4],
     pub jitter: [f32; 4],
 }
 
@@ -223,6 +223,7 @@ impl RgPassParams for FogTiles {
 
     fn collect_schema(out: &mut Vec<ParamSlotSchema>) {
         out.push(ParamSlotSchema {
+            group: 0,
             name: "light_tiles",
             kind: ParamSlotKind::StorageRead,
             optional: false,
@@ -235,7 +236,7 @@ impl RgPassParams for FogTiles {
 pub(super) struct PostLocalScatterParams {
     #[rg(nested)]
     pub atmosphere: PostScatterParams,
-    #[rg(external_buffer)]
+    #[rg(uniform_pod = crate::render::features::ViewGpu)]
     pub fog_view: gfx::Buffer,
     #[rg(nested)]
     pub tiles: FogTiles,
@@ -566,7 +567,7 @@ pub const POST_CONTRACTS: &[SystemShaderContract] = &[
     SystemShaderContract {
         role: "post_taa",
         collect_bindings: PostTaaParams::collect_schema,
-        keywords: &[],
+        keywords: &["TAA_REACTIVE"],
     },
     SystemShaderContract {
         role: "post_histogram",

@@ -12,8 +12,8 @@ use crate::render::features::{
 };
 use crate::render::graph::{
     AttachmentAccess, BufferTag, FromBlackboard, GpuUniform, PassContext, RenderGraph,
-    RendererListCullPolicy, ResourceStateFlags, RgHandle, RgPassParams, RgRead, RgTextureDesc,
-    SystemShaderContract, TextureTag,
+    RendererListCullPolicy, ResourceStateFlags, RgBufferOrExternal, RgHandle, RgPassParams,
+    RgRead, RgTextureDesc, RgTextureOrExternal, SystemShaderContract, TextureTag,
 };
 use crate::render::scene_draw::{CullViewId, RendererListFilter};
 pub use crate::render::view::{
@@ -488,7 +488,7 @@ pub struct DeferredLightingParamsGpu {
 
 #[derive(RgPassParams)]
 struct DeferredLightingPassParams {
-    #[rg(external_buffer, name = "view")]
+    #[rg(uniform_pod = super::ViewGpu, name = "view")]
     view: gfx::Buffer,
     #[rg(read_ps, name = "shadow_map")]
     shadow_map: RgHandle<TextureTag>,
@@ -502,16 +502,16 @@ struct DeferredLightingPassParams {
     brdf_lut: gfx::TextureView,
     #[rg(sampler, name = "ibl_sampler")]
     ibl_sampler: gfx::Sampler,
-    #[rg(read_ps, name = "screen_ao")]
-    screen_ao: RgHandle<TextureTag>,
+    #[rg(read_ps_or_external, name = "screen_ao")]
+    screen_ao: RgTextureOrExternal,
     #[rg(read_ps, name = "reflection_depth")]
     reflection_depth: RgHandle<TextureTag>,
-    #[rg(read_ps, name = "reflection_velocity")]
-    reflection_velocity: RgHandle<TextureTag>,
-    #[rg(read_ps, name = "reflection_history")]
-    reflection_history: RgHandle<TextureTag>,
-    #[rg(external_storage_read, name = "light_tiles")]
-    light_tiles: gfx::Buffer,
+    #[rg(read_ps_or_external, name = "reflection_velocity")]
+    reflection_velocity: RgTextureOrExternal,
+    #[rg(read_ps_or_external, name = "reflection_history")]
+    reflection_history: RgTextureOrExternal,
+    #[rg(storage_read_ps_or_external, name = "light_tiles")]
+    light_tiles: RgBufferOrExternal,
     #[rg(uniform_pod = DeferredLightingParamsGpu, name = "deferred_params")]
     deferred_params: gfx::Buffer,
     #[rg(read_ps, name = "gb_a")]
@@ -522,16 +522,16 @@ struct DeferredLightingPassParams {
     gb_c: RgHandle<TextureTag>,
     #[rg(read_ps, name = "gb_d")]
     gb_d: RgHandle<TextureTag>,
-    #[rg(external_buffer, name = "planar_receivers")]
+    #[rg(uniform_pod = super::PlanarReceiversGpu, name = "planar_receivers")]
     planar_receivers: gfx::Buffer,
-    #[rg(read_ps, name = "plane0")]
-    plane0: RgHandle<TextureTag>,
-    #[rg(read_ps, name = "plane1")]
-    plane1: RgHandle<TextureTag>,
-    #[rg(read_ps, name = "plane2")]
-    plane2: RgHandle<TextureTag>,
-    #[rg(read_ps, name = "plane3")]
-    plane3: RgHandle<TextureTag>,
+    #[rg(read_ps_or_external, name = "plane0")]
+    plane0: RgTextureOrExternal,
+    #[rg(read_ps_or_external, name = "plane1")]
+    plane1: RgTextureOrExternal,
+    #[rg(read_ps_or_external, name = "plane2")]
+    plane2: RgTextureOrExternal,
+    #[rg(read_ps_or_external, name = "plane3")]
+    plane3: RgTextureOrExternal,
     // Pre-volume FLXSHD02 libraries omit this read. New libraries always
     // bind a valid buffer, including for environments without a volume.
     #[rg(external_storage_read, optional, name = "irradiance_volume")]
@@ -578,19 +578,15 @@ pub(super) fn schedule_lighting<'g, 'e>(
         },
     )?;
     let receivers = view.frame_lists.planar_receivers(view.view_idx);
-    let mut receiver_bytes = [0u8; tiles::MAX_MIRRORS * 32];
+    let mut planar_gpu = super::PlanarReceiversGpu::default();
     for (i, &active) in mirror_slots.iter().enumerate() {
         if active
             && let Some(&(plane, transform)) = receivers.get(i)
         {
-            let base = i * 32;
-            for (j, f) in plane.into_iter().chain(transform).enumerate() {
-                receiver_bytes[base + j * 4..base + (j + 1) * 4]
-                    .copy_from_slice(&f.to_le_bytes());
-            }
+            planar_gpu.receivers[i] = super::PlanarReceiverGpu { plane, transform };
         }
     }
-    let planar_receivers_buf = view.resources.uniform(view.device, &receiver_bytes)?;
+    let planar_receivers_buf = view.resources.uniform_pod(view.device, &planar_gpu)?;
     let is_debug = debug_view_mode != DebugViewMode::Lit;
     let debug_key = is_debug
         .then(|| {
@@ -608,25 +604,51 @@ pub(super) fn schedule_lighting<'g, 'e>(
             )?);
         }
     }
-    let mut pass = graph.add_raster_pass(name);
-    let ps = ResourceStateFlags::SHADER_READ_PS;
-    let shadow = pass.read_texture(scene.shadow_atlas, ps);
-    let ao = scene.screen_ao.map(|t| pass.read_texture(t, ps));
-    let history = scene.ssr_history.map(|t| pass.read_texture(t, ps));
-    let velocity = scene
+    let globals = graph.blackboard().require::<super::FrameGlobals>()?.clone();
+    let velocity_handle = scene
         .velocity
-        .filter(|_| history.is_some() || debug_view_mode == DebugViewMode::Velocity)
-        .map(|t| pass.read_texture(t, ps));
-    let depth = pass.read_texture(scene.depth, ps);
-    let planes = std::array::from_fn::<_, { tiles::MAX_MIRRORS }, _>(|i| {
-        scene
-            .planar_colors
-            .get(i)
-            .filter(|_| mirror_slots[i])
-            .map(|&h| pass.read_texture(h, ps))
-    });
-    let targets = mrt.targets().map(|t| pass.read_texture(t, ps));
-    let grid = grid.map(|grid| pass.read_buffer(grid, ps));
+        .filter(|_| scene.ssr_history.is_some() || debug_view_mode == DebugViewMode::Velocity);
+    let [gb_a, gb_b, gb_c, gb_d] = mrt.targets();
+    let plane_src = |i: usize| {
+        RgTextureOrExternal::from_option(
+            scene.planar_colors.get(i).filter(|_| mirror_slots[i]).copied(),
+            &globals.black_view,
+        )
+    };
+    let mut pass = graph.add_raster_pass(name);
+    let bound = pass.bind_params(DeferredLightingPassParams {
+        view: uniform,
+        shadow_map: scene.shadow_atlas,
+        shadow_sampler: ibl.shadow_sampler,
+        irradiance_map: ibl.irr_view,
+        prefilter_map: ibl.pre_view,
+        brdf_lut: ibl.brdf_view,
+        ibl_sampler: ibl.ibl_sampler,
+        screen_ao: RgTextureOrExternal::from_option(scene.screen_ao, &globals.white_view),
+        reflection_depth: scene.depth,
+        reflection_velocity: RgTextureOrExternal::from_option(
+            velocity_handle,
+            &globals.black_view,
+        ),
+        reflection_history: RgTextureOrExternal::from_option(
+            scene.ssr_history,
+            &globals.black_view,
+        ),
+        light_tiles: RgBufferOrExternal::from_option(grid, &globals.empty_tiles),
+        deferred_params,
+        gb_a,
+        gb_b,
+        gb_c,
+        gb_d,
+        planar_receivers: planar_receivers_buf,
+        plane0: plane_src(0),
+        plane1: plane_src(1),
+        plane2: plane_src(2),
+        plane3: plane_src(3),
+        irradiance_volume: ibl
+            .irradiance_volume
+            .unwrap_or_else(|| globals.empty_tiles.clone()),
+    })?;
     pass.use_color_target(0, scene.scene_color, access);
     if !is_debug {
         // Dual read-only DepthStencil attachment for 3-bit Stencil test inside one single RenderPass,
@@ -642,69 +664,9 @@ pub(super) fn schedule_lighting<'g, 'e>(
                 if !ctx.env().pipelines.contains_key(&key) {
                     return Ok(());
                 }
-                let bindings = ctx.build_named_bind_group(
+                let bindings = ctx.build_params_bind_group_with::<DeferredLightingPassParams, _>(
+                    &bound,
                     |env| env.pipelines[&key].group0(),
-                    |res, env, binder| {
-                        binder.bind_external_buffer("view", &uniform);
-                        binder.bind_external_buffer("deferred_params", &deferred_params);
-                        binder.bind_external_buffer("planar_receivers", &planar_receivers_buf);
-                        if let Some(t) = grid {
-                            binder.bind_buffer_slice("light_tiles", res.buffer_read(t)?);
-                        } else {
-                            binder.bind_external_buffer("light_tiles", &env.globals.empty_tiles);
-                        }
-                        binder.bind_texture("reflection_depth", res.texture_srv(depth)?);
-                        binder.bind_texture("shadow_map", res.texture_srv(shadow)?);
-                        binder.bind_sampler("shadow_sampler", &ibl.shadow_sampler);
-                        binder.bind_external_texture("irradiance_map", &ibl.irr_view);
-                        binder.bind_external_buffer(
-                            "irradiance_volume",
-                            ibl.irradiance_volume.as_ref().unwrap_or(&env.globals.empty_tiles),
-                        );
-                        binder.bind_external_texture("prefilter_map", &ibl.pre_view);
-                        binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
-                        binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
-                        binder.bind_texture(
-                            "screen_ao",
-                            match ao {
-                                Some(t) => res.texture_srv(t)?,
-                                None => &env.globals.white_view,
-                            },
-                        );
-                        binder.bind_texture(
-                            "reflection_velocity",
-                            match velocity {
-                                Some(t) => res.texture_srv(t)?,
-                                None => &env.globals.black_view,
-                            },
-                        );
-                        binder.bind_texture(
-                            "reflection_history",
-                            match history {
-                                Some(t) => res.texture_srv(t)?,
-                                None => &env.globals.black_view,
-                            },
-                        );
-                        for (i, name) in ["plane0", "plane1", "plane2", "plane3"]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            binder.bind_texture(
-                                name,
-                                match planes[i] {
-                                    Some(h) => res.texture_srv(h)?,
-                                    None => &env.globals.black_view,
-                                },
-                            );
-                        }
-                        for (name, t) in ["gb_a", "gb_b", "gb_c", "gb_d"]
-                            .into_iter()
-                            .zip(targets)
-                        {
-                            binder.bind_texture(name, res.texture_srv(t)?);
-                        }
-                        Ok(())
-                    },
                 )?;
                 let (rp, env) = ctx.split_raster_and_env()?;
                 rp.set_pipeline(&env.pipelines[&key].raw);
@@ -794,11 +756,7 @@ impl RenderFeature for OpaqueSnapshotFeature {
                 src: scene.scene_color,
                 depth: FromBlackboard::new(),
             },
-            move |env: &PipelineExecEnv<'_>| {
-                let pipe = &env.pipelines[&pipe_key];
-                let (layout0, bindings0) = pipe.group0()?;
-                Ok((&pipe.raw, layout0, bindings0))
-            },
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&pipe_key),
         )
     }
 }

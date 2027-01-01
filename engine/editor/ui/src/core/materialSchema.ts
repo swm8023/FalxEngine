@@ -635,16 +635,9 @@ export interface GroupedShaderOptions {
   options: SelectableShaderOption[];
 }
 
-const BUILTIN_NON_SURFACE_PATHS = new Set([
-  "/engine/shaders/shadow",
-  "/engine/shaders/skybox",
-  "/engine/shaders/tone-map",
-  "/engine/shaders/ui",
-  "/engine/shaders/velocity",
-  "/engine/shaders/post",
-  "/engine/shaders/skinning",
-  "/engine/shaders/light_tiles",
-  "/engine/shaders/deferred_lighting",
+const BUILTIN_SURFACE_PATHS = new Set([
+  "/engine/shaders/lit",
+  "/engine/shaders/unlit",
 ]);
 
 /**
@@ -685,11 +678,12 @@ export function filterSurfaceShaders(
   for (const asset of shaderAssets) {
     if (seen.has(asset.uid)) continue;
     if (
-      BUILTIN_NON_SURFACE_PATHS.has(asset.packagePath) ||
-      asset.packagePath.startsWith("/engine/shaders/system/") ||
-      asset.packagePath.startsWith("/engine/shaders/internal/")
+      asset.builtin ||
+      asset.packagePath.startsWith("/engine/shaders/")
     ) {
-      continue;
+      if (!BUILTIN_SURFACE_PATHS.has(asset.packagePath)) {
+        continue;
+      }
     }
     out.push({
       uid: asset.uid,

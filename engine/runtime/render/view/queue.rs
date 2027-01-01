@@ -217,7 +217,7 @@ impl FrameQueue {
                         let extra_pass_count = shader_index.extra_pass_count(mat.shader_uid);
                         view.max_extra_passes = view.max_extra_passes.max(extra_pass_count);
                         let alpha_mode = mat.alpha_mode();
-                        let transmissive = mat.has_active_transmission();
+                        let transmissive = mat.has_active_transmission(&variants.capabilities);
                         let s = MaterialSummary {
                             variants,
                             render_state: mat.render_state,
@@ -273,7 +273,7 @@ impl FrameQueue {
                     }
 
                     if summary.transmissive && sampled_hdr {
-                        if let Some(glass) = mat.optical_lens() {
+                        if let Some(glass) = mat.optical_lens(&summary.variants.capabilities) {
                             view.lenses.push(planar::optics::Lens {
                                 object_index: obj_idx as u32,
                                 slot: (obj.object_key, i),

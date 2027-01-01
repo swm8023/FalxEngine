@@ -29,8 +29,6 @@ pub enum DrawBindingMode {
     /// Persistent Storage ABI: Vertex Slot 1 `DrawInstanceBuffer` indexed via
     /// `instance_slot..(instance_slot + 1)` with zero dynamic offsets on `@group(2)`.
     Storage { instance_slot: u32 },
-    /// Legacy 3-group Uniform ABI: `@group(2)` bound with dynamic uniform offset, `0..1` instance.
-    LegacyUniform { object_offset: u32 },
 }
 
 /// Compact sorted draw item referencing deduplicated pipeline / BindGroup tables on its list.
@@ -157,10 +155,6 @@ impl IndexedDrawSubmitter {
                 DrawBindingMode::Storage { instance_slot } => {
                     pass.set_bind_group(2, object_group);
                     instance_slot..(instance_slot + 1)
-                }
-                DrawBindingMode::LegacyUniform { object_offset } => {
-                    pass.set_bind_group_with_offsets(2, object_group, &[object_offset]);
-                    0..1
                 }
             };
 

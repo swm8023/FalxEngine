@@ -1,38 +1,56 @@
-//! Per-frame-slot uniform buffer reuse, `ObjectUniformSlab` dynamic offsets, and Group 2 cache.
+//! Per-frame-slot size-bucketed uniform buffer pool and Vertex Slot 1 `DrawInstanceBuffer`.
 
 use crate::foundation::Result;
 use crate::render::features::upload_uniform;
-use crate::render::scene_draw::{DrawInstanceBuffer, ObjectBindGroupCache, ObjectUniformSlab};
+use crate::render::scene_draw::DrawInstanceBuffer;
 use crate::rhi::{gfx, gpu};
+use std::collections::HashMap;
+
+/// Number of consecutive unused frames before a pooled uniform buffer is released.
+/// Keeps handles stable across transient effect toggles without leaking GPU buffers.
+const UNIFORM_BUCKET_IDLE_RETIRE_FRAMES: u64 = 60;
 
 /// Per-frame-slot uniform/instance storage reused once its GPU submission completes.
-/// Pass/View/Post/Sky uniforms use `uniform(...)`; Storage-ABI draws pack 8B/draw instances
-/// into `draw_instances`; legacy custom uniform shaders lazily use `object_slab` + `object_groups`.
+/// Pass/View/Post/Sky uniforms use size-bucketed stable pooling via `uniform(...)` so toggling
+/// an optional effect never shifts buffer handles for unrelated passes or churns
+/// `FrameBindGroupCache`. Storage-ABI draws pack 8 B/draw instances into `draw_instances`.
 #[derive(Default)]
 pub(crate) struct DrawResources {
-    uniforms: Vec<Uniform>,
-    next_uniform: usize,
+    uniform_buckets: HashMap<usize, UniformBucket>,
+    frame_tick: u64,
     pub(crate) draw_instances: DrawInstanceBuffer,
-    pub(crate) object_slab: ObjectUniformSlab,
-    pub(crate) object_groups: ObjectBindGroupCache,
+}
+
+#[derive(Default)]
+struct UniformBucket {
+    entries: Vec<Uniform>,
+    next: usize,
 }
 
 struct Uniform {
     buffer: gfx::Buffer,
     bytes: Vec<u8>,
+    last_used_frame: u64,
 }
 
 impl DrawResources {
-    pub(crate) fn begin_frame(&mut self, min_uniform_buffer_offset_alignment: u32) {
+    pub(crate) fn begin_frame(&mut self) {
         self.draw_instances.begin_frame();
-        self.object_slab
-            .begin_frame(min_uniform_buffer_offset_alignment);
+        for bucket in self.uniform_buckets.values_mut() {
+            bucket.next = 0;
+        }
     }
 
     pub(crate) fn finish(&mut self) {
-        self.object_groups.finish();
-        self.uniforms.truncate(self.next_uniform);
-        self.next_uniform = 0;
+        self.frame_tick = self.frame_tick.saturating_add(1);
+        let now = self.frame_tick;
+        self.uniform_buckets.retain(|_, bucket| {
+            bucket.next = 0;
+            bucket
+                .entries
+                .retain(|entry| now.saturating_sub(entry.last_used_frame) < UNIFORM_BUCKET_IDLE_RETIRE_FRAMES);
+            !bucket.entries.is_empty()
+        });
     }
 
     pub(crate) fn uniform(
@@ -42,11 +60,12 @@ impl DrawResources {
     ) -> Result<gfx::Buffer> {
         // All shader uniforms here are serialized from 32-bit words.
         debug_assert!(bytes.len().is_multiple_of(4));
-        let i = self.next_uniform;
-        self.next_uniform += 1;
-        if let Some(old) = self.uniforms.get_mut(i)
-            && old.bytes.len() == bytes.len()
-        {
+        let now = self.frame_tick;
+        let bucket = self.uniform_buckets.entry(bytes.len()).or_default();
+        let i = bucket.next;
+        bucket.next += 1;
+        if let Some(old) = bucket.entries.get_mut(i) {
+            old.last_used_frame = now;
             if old.bytes != bytes {
                 device.upload_buffer(&old.buffer, 0, bytes)?;
                 old.bytes.copy_from_slice(bytes);
@@ -54,15 +73,11 @@ impl DrawResources {
             return Ok(old.buffer.clone());
         }
         let buffer = upload_uniform(device, bytes)?;
-        let current = Uniform {
+        bucket.entries.push(Uniform {
             buffer: buffer.clone(),
             bytes: bytes.to_vec(),
-        };
-        if i == self.uniforms.len() {
-            self.uniforms.push(current);
-        } else {
-            self.uniforms[i] = current;
-        }
+            last_used_frame: now,
+        });
         Ok(buffer)
     }
 
@@ -79,139 +94,56 @@ impl DrawResources {
 mod tests {
     use super::*;
     use crate::render::graph::tests::FakeDevice;
-    use crate::render::scene_draw::ObjectUniformData;
-    use crate::rhi::gpu::Device as _;
 
     #[test]
-    fn finishing_a_slot_resets_cursors_and_releases_unused_entries() {
-        let id = gfx::DeviceId::allocate();
-        let mut slot = DrawResources::default();
-        for value in [1u32, 2] {
-            slot.uniforms.push(Uniform {
-                buffer: gfx::Buffer::new(id, value),
-                bytes: value.to_ne_bytes().to_vec(),
-            });
-        }
-        slot.next_uniform = 1;
-        slot.finish();
-        assert_eq!(slot.uniforms.len(), 1);
-        assert_eq!(slot.next_uniform, 0);
-        slot.finish();
-        assert!(slot.uniforms.is_empty());
-    }
-
-    #[test]
-    fn frame_slot_resets_object_slab_and_reuses_buffer_across_frames() {
+    fn toggling_optional_uniform_preserves_downstream_handles_and_retires_idle_buckets() {
         let device = FakeDevice::default_wgpu_like();
-        let align = device.capabilities().min_uniform_buffer_offset_alignment;
         let mut slot = DrawResources::default();
 
-        slot.begin_frame(align);
-        assert_eq!(slot.object_slab.push(&ObjectUniformData::default()).unwrap(), 0);
-        assert_eq!(
-            slot.object_slab.push(&ObjectUniformData::default()).unwrap(),
-            slot.object_slab.stride()
-        );
-        let b1 = slot.object_slab.flush(&device).unwrap().unwrap();
+        // Frame 0: Pass A (64 B), optional Pass B (48 B), Pass C (96 B).
+        slot.begin_frame();
+        let a0 = slot.uniform(&device, &[1u8; 64]).unwrap();
+        let b0 = slot.uniform(&device, &[2u8; 48]).unwrap();
+        let c0 = slot.uniform(&device, &[3u8; 96]).unwrap();
         slot.finish();
 
-        slot.begin_frame(align);
-        assert_eq!(slot.object_slab.used_slots(), 0);
-        assert_eq!(slot.object_slab.push(&ObjectUniformData::default()).unwrap(), 0);
-        let b2 = slot.object_slab.flush(&device).unwrap().unwrap();
-        assert!(b1.same_resource(&b2));
-    }
+        // Frame 1: Pass B disabled — Pass A and Pass C MUST keep their exact buffer handles.
+        slot.begin_frame();
+        let a1 = slot.uniform(&device, &[4u8; 64]).unwrap();
+        let c1 = slot.uniform(&device, &[5u8; 96]).unwrap();
+        slot.finish();
+        assert!(a0.same_resource(&a1));
+        assert!(c0.same_resource(&c1));
 
-    #[test]
-    fn planar_binding_keeps_its_view_identity_until_the_slot_retires_it() {
-        use crate::fileloader::shader::{Binding, BindingKind, Stage};
-        use std::sync::Arc;
+        // Frame 2: Pass B re-enabled within idle window — reuses its original buffer with zero allocs.
+        slot.begin_frame();
+        let a2 = slot.uniform(&device, &[6u8; 64]).unwrap();
+        let b2 = slot.uniform(&device, &[7u8; 48]).unwrap();
+        let c2 = slot.uniform(&device, &[8u8; 96]).unwrap();
+        slot.finish();
+        assert!(a0.same_resource(&a2));
+        assert!(b0.same_resource(&b2));
+        assert!(c0.same_resource(&c2));
 
-        let device = FakeDevice::default_wgpu_like();
-        let align = device.capabilities().min_uniform_buffer_offset_alignment;
-        let mut slot = DrawResources::default();
-        let layout = device
-            .bind_group_layout(&[
-                gpu::BindingLayoutEntry::new(
-                    0,
-                    gpu::ShaderStages::VERTEX,
-                    gpu::BindingKind::Uniform,
-                )
-                .with_dynamic_offset(),
-                gpu::BindingLayoutEntry::new(
-                    2,
-                    gpu::ShaderStages::FRAGMENT,
-                    gpu::BindingKind::Texture2D,
-                ),
-            ])
-            .unwrap();
-        let binding = |binding, name: &str, kind, stage| Binding {
-            group: 2,
-            binding,
-            name: name.into(),
-            kind,
-            stages: vec![stage],
-            minimum_size: None,
-            fields: vec![],
-        };
-        let reflection = [
-            binding(0, "object", BindingKind::Uniform, Stage::Vertex),
-            binding(2, "planar_color", BindingKind::Texture2D, Stage::Fragment),
-        ];
-        let draw = |slot: &mut DrawResources, view: &gfx::TextureView| {
-            slot.begin_frame(align);
-            slot.object_slab
-                .push(&ObjectUniformData::default())
-                .unwrap();
-            let slab = slot.object_slab.flush(&device).unwrap().unwrap();
-            let group = slot
-                .object_groups
-                .get_or_create_for_bindings(
-                    &device,
-                    &layout,
-                    &reflection,
-                    &slab,
-                    slot.object_slab.stride(),
-                    &gfx::TextureView::new(device.id(), ()),
-                    view,
-                )
-                .unwrap();
+        // Retire idle bucket cleanly after UNIFORM_BUCKET_IDLE_RETIRE_FRAMES unused frames.
+        for _ in 0..UNIFORM_BUCKET_IDLE_RETIRE_FRAMES {
+            slot.begin_frame();
+            let _ = slot.uniform(&device, &[9u8; 64]).unwrap();
             slot.finish();
-            group
-        };
-
-        // Observe the view lifetime independently of allocator address reuse.
-        let owner = Arc::new(());
-        let lifetime = Arc::downgrade(&owner);
-        let old = gfx::TextureView::new(device.id(), owner);
-        let first = draw(&mut slot, &old);
-        assert!(first.same_resource(&draw(&mut slot, &old.clone())));
-        drop(old);
-        assert!(
-            lifetime.upgrade().is_some(),
-            "the cached address must still belong to the old view"
-        );
-
-        let new = gfx::TextureView::new(device.id(), Arc::new(()));
-        let second = draw(&mut slot, &new);
-        assert!(!first.same_resource(&second));
-        assert!(
-            lifetime.upgrade().is_none(),
-            "the unused capture must be released"
-        );
-        assert_eq!(slot.object_groups.len(), 1);
-        assert!(second.same_resource(&draw(&mut slot, &new)));
+        }
+        assert!(slot.uniform_buckets.contains_key(&64));
+        assert!(!slot.uniform_buckets.contains_key(&48));
+        assert!(!slot.uniform_buckets.contains_key(&96));
     }
 
     #[test]
-    fn frame_slot_manages_draw_instance_buffer_while_keeping_legacy_slab_idle() {
+    fn frame_slot_manages_draw_instance_buffer_and_reuses_it_across_frames() {
         use crate::render::scene_draw::{DRAW_INSTANCE_BYTES, DrawInstance};
 
         let device = FakeDevice::default_wgpu_like();
-        let align = device.capabilities().min_uniform_buffer_offset_alignment;
         let mut slot = DrawResources::default();
 
-        slot.begin_frame(align);
+        slot.begin_frame();
         assert_eq!(
             slot.draw_instances
                 .push(DrawInstance {
@@ -232,13 +164,9 @@ mod tests {
         );
         let (buf, bytes) = slot.draw_instances.flush(&device).unwrap().unwrap();
         assert_eq!(bytes, (2 * DRAW_INSTANCE_BYTES) as u64);
-        assert!(
-            slot.object_slab.buffer().is_none(),
-            "legacy ObjectUniformSlab must remain unallocated when unused"
-        );
         slot.finish();
 
-        slot.begin_frame(align);
+        slot.begin_frame();
         assert_eq!(slot.draw_instances.used_instances(), 0);
         slot.draw_instances
             .push(DrawInstance {

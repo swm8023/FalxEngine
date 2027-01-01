@@ -45,7 +45,11 @@ struct DeferredLightingParams {
 @group(0) @binding(14) var gb_b: texture_2d<f32>;
 @group(0) @binding(15) var gb_c: texture_2d<f32>;
 @group(0) @binding(16) var gb_d: texture_2d<f32>;
-@group(0) @binding(17) var<uniform> planar_receivers: array<PlanarReceiver, 4>;
+struct PlanarReceivers {
+    receivers: array<PlanarReceiver, 4>,
+};
+
+@group(0) @binding(17) var<uniform> planar_receivers: PlanarReceivers;
 @group(0) @binding(18) var plane0: texture_2d<f32>;
 @group(0) @binding(19) var plane1: texture_2d<f32>;
 @group(0) @binding(20) var plane2: texture_2d<f32>;
@@ -245,22 +249,22 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
         }
         switch (c.mirror_or_field - 1u) {
             case 0u: {
-                let rec = planar_receivers[0];
+                let rec = planar_receivers.receivers[0];
                 let pn = select(geom_n, rec.plane.xyz, dot(geom_n, rec.plane.xyz) < 0.95);
                 mirror = sample_plane_tex(view, plane0, ibl_sampler, rec.transform, rec.plane, 0.0, world, pn, reflected, width);
             }
             case 1u: {
-                let rec = planar_receivers[1];
+                let rec = planar_receivers.receivers[1];
                 let pn = select(geom_n, rec.plane.xyz, dot(geom_n, rec.plane.xyz) < 0.95);
                 mirror = sample_plane_tex(view, plane1, ibl_sampler, rec.transform, rec.plane, 0.0, world, pn, reflected, width);
             }
             case 2u: {
-                let rec = planar_receivers[2];
+                let rec = planar_receivers.receivers[2];
                 let pn = select(geom_n, rec.plane.xyz, dot(geom_n, rec.plane.xyz) < 0.95);
                 mirror = sample_plane_tex(view, plane2, ibl_sampler, rec.transform, rec.plane, 0.0, world, pn, reflected, width);
             }
             default: {
-                let rec = planar_receivers[3];
+                let rec = planar_receivers.receivers[3];
                 let pn = select(geom_n, rec.plane.xyz, dot(geom_n, rec.plane.xyz) < 0.95);
                 mirror = sample_plane_tex(view, plane3, ibl_sampler, rec.transform, rec.plane, 0.0, world, pn, reflected, width);
             }

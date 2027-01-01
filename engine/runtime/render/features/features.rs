@@ -21,13 +21,13 @@ pub use crate::render::shader::{
 use crate::fileloader::cooked::LightKind;
 use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec3};
-use crate::render::{BakedLightOcclusion, DebugViewMode};
+use crate::render::{BakedLightOccluderGpu, BakedLightOcclusion, DebugViewMode, MAX_BAKED_OCCLUDERS};
 use crate::render::draw_resources::DrawResources;
 use crate::render::graph::{
     Blackboard, GpuUniform, PassContext, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle,
     RgParamBinder, RgPassParams, SystemShaderContract, TextureTag,
 };
-use crate::render::pbr::{PbrLight, PbrPass, matrix_bytes};
+use crate::render::pbr::{PbrLight, PbrPass};
 use crate::render::resource::GpuResourceCache;
 use crate::render::scene_draw::{
     CompiledRendererList, CullViewId, DrawSubmitter, IndexedDrawSubmitter, RegisteredRendererList,
@@ -112,6 +112,100 @@ pub struct FrameGlobals {
     pub debug_view_mode: DebugViewMode,
 }
 
+/// Strongly typed GPU struct matching `falx::scene_common::PunctualLight` (`64` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, GpuUniform)]
+pub struct PunctualLightGpu {
+    pub pos_kind: [f32; 4],
+    pub dir_range: [f32; 4],
+    pub color_intensity: [f32; 4],
+    pub cone_params: [f32; 4],
+}
+
+/// Strongly typed GPU struct matching `falx::scene_common::PlanarReceiver` (`32` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, GpuUniform)]
+pub struct PlanarReceiverGpu {
+    pub plane: [f32; 4],
+    pub transform: [f32; 4],
+}
+
+/// Strongly typed GPU uniform matching `deferred_lighting.wesl::PlanarReceivers` (`128` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, GpuUniform)]
+pub struct PlanarReceiversGpu {
+    pub receivers: [PlanarReceiverGpu; 4],
+}
+
+/// Strongly typed GPU uniform matching `falx::scene_common::View` (`3472` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, GpuUniform)]
+pub struct ViewGpu {
+    pub view_projection: [[f32; 4]; 4],
+    pub shadow_view_projection: [[f32; 4]; 4],
+    pub eye: [f32; 4],
+    pub light_direction: [f32; 4],
+    pub light_color: [f32; 4],
+    pub shadow_params: [f32; 4],
+    pub ibl_ambient: [f32; 4],
+    pub env_params: [f32; 4],
+    pub lights: [PunctualLightGpu; MAX_PUNCTUAL_LIGHTS],
+    pub probe_position: [f32; 4],
+    pub probe_min: [f32; 4],
+    pub probe_max: [f32; 4],
+    pub areas: [[f32; 4]; MAX_PUNCTUAL_LIGHTS],
+    pub reflection: [f32; 4],
+    pub planar_plane: [f32; 4],
+    pub planar_transform: [f32; 4],
+    pub planar_receivers: [PlanarReceiverGpu; MAX_PLANAR_RECEIVERS],
+    pub baked_occlusion: [u32; 4],
+    pub baked_occluders: [BakedLightOccluderGpu; MAX_BAKED_OCCLUDERS],
+}
+
+const _: () = assert!(std::mem::size_of::<ViewGpu>() == VIEW_UNIFORM_BYTES);
+
+/// Strongly typed GPU uniform matching `falx::scene_common::UserGlobals` (`160` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, GpuUniform)]
+pub struct UserGlobalsGpu {
+    pub time: [f32; 4],
+    pub wind: [f32; 4],
+    pub custom: [[f32; 4]; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<UserGlobalsGpu>() == USER_GLOBALS_BYTES);
+
+/// Strongly typed GPU uniform matching `falx::scene_common::ShadowView` (`80` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, GpuUniform)]
+pub struct ShadowViewGpu {
+    pub light_view_projection: [[f32; 4]; 4],
+    pub clip_plane: [f32; 4],
+}
+
+/// Strongly typed GPU uniform matching `falx::scene_common::PlanarDepthView` (`80` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, GpuUniform)]
+pub struct PlanarDepthViewGpu {
+    pub vp: [[f32; 4]; 4],
+    pub clip_plane: [f32; 4],
+}
+
+/// Builds Layer 1 `UserGlobalsGpu` (`@group(0) @binding(12)`, 160 bytes) matching `falx::scene_common::UserGlobals`.
+pub(crate) fn build_user_globals(
+    time: f32,
+    prev_time: f32,
+    dt: f32,
+    frame_number: u64,
+    globals: &GlobalRenderParams,
+) -> UserGlobalsGpu {
+    UserGlobalsGpu {
+        time: [time, prev_time, dt, (frame_number & 0x00ff_ffff) as f32],
+        wind: globals.wind,
+        custom: globals.custom,
+    }
+}
+
 /// Packs Layer 1 `UserGlobals` (`@group(0) @binding(12)`, 160 bytes) matching `falx::scene_common::UserGlobals`.
 pub(crate) fn pack_user_globals(
     time: f32,
@@ -120,25 +214,8 @@ pub(crate) fn pack_user_globals(
     frame_number: u64,
     globals: &GlobalRenderParams,
 ) -> [u8; USER_GLOBALS_BYTES] {
-    let mut out = [0u8; USER_GLOBALS_BYTES];
-    let mut cursor = 0usize;
-    let mut push_f32 = |v: f32| {
-        out[cursor..cursor + 4].copy_from_slice(&v.to_le_bytes());
-        cursor += 4;
-    };
-    for v in [time, prev_time, dt, (frame_number & 0x00ff_ffff) as f32] {
-        push_f32(v);
-    }
-    for v in globals.wind {
-        push_f32(v);
-    }
-    for row in globals.custom {
-        for v in row {
-            push_f32(v);
-        }
-    }
-    debug_assert_eq!(cursor, USER_GLOBALS_BYTES);
-    out
+    let pod = build_user_globals(time, prev_time, dt, frame_number, globals);
+    pod.as_bytes().try_into().expect("UserGlobalsGpu is 160 bytes")
 }
 
 /// Binds Shader 2.0 `@group(0)` tail slots (`user_globals` + 4 engine static shared samplers).
@@ -378,16 +455,65 @@ pub const fn skybox_contract() -> SystemShaderContract {
     }
 }
 
-/// Complete bidirectional contract registry for every built-in System, Compute, Skybox,
-/// UI, and modular PostProcess shader role.
+#[derive(RgPassParams)]
+struct ShadowDepthPassParams {
+    #[rg(uniform_pod = ShadowViewGpu, name = "shadow")]
+    shadow: gfx::Buffer,
+    #[rg(group = 2, external_storage_read_pod = crate::render::scene_draw::ObjectGpu, name = "objects")]
+    objects: gfx::Buffer,
+}
+
+#[derive(RgPassParams)]
+struct GeometryPrepassParams {
+    #[rg(uniform_pod = post::GeometryViewGpu, name = "geometry")]
+    geometry: gfx::Buffer,
+    #[rg(group = 2, external_storage_read_pod = crate::render::scene_draw::ObjectGpu, name = "objects")]
+    objects: gfx::Buffer,
+}
+
+#[derive(RgPassParams)]
+struct PlanarDepthPassParams {
+    #[rg(uniform_pod = PlanarDepthViewGpu, name = "planar_geometry")]
+    planar_geometry: gfx::Buffer,
+    #[rg(group = 2, external_storage_read_pod = crate::render::scene_draw::ObjectGpu, name = "objects")]
+    objects: gfx::Buffer,
+}
+
+/// Complete bidirectional contract registry for every built-in System, Compute, Geometry,
+/// Skybox, UI, and modular PostProcess shader role.
 pub fn builtin_system_shader_contracts() -> Vec<SystemShaderContract> {
     let mut contracts = vec![
         forward::deferred_lighting_contract(),
         forward::opaque_snapshot_contract(),
+        SystemShaderContract {
+            role: "shadow_depth",
+            collect_bindings: ShadowDepthPassParams::collect_schema,
+            keywords: &[],
+        },
         // The scissored depth clear uses only the built-in vertex index.
         SystemShaderContract {
             role: "shadow_clear",
             collect_bindings: |_| {},
+            keywords: &[],
+        },
+        SystemShaderContract {
+            role: "pre_depth_opaque",
+            collect_bindings: GeometryPrepassParams::collect_schema,
+            keywords: &[],
+        },
+        SystemShaderContract {
+            role: "velocity_opaque",
+            collect_bindings: GeometryPrepassParams::collect_schema,
+            keywords: &[],
+        },
+        SystemShaderContract {
+            role: "velocity_skinned_opaque",
+            collect_bindings: GeometryPrepassParams::collect_schema,
+            keywords: &[],
+        },
+        SystemShaderContract {
+            role: "pre_depth_planar_opaque",
+            collect_bindings: PlanarDepthPassParams::collect_schema,
             keywords: &[],
         },
         tiles::contract(),
@@ -409,28 +535,31 @@ pub struct SkyDraw {
     pub sampler: gfx::Sampler,
 }
 
-pub fn record_sky_draw(
+pub fn record_sky_draw_bound(
     ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
-    sky: &SkyDraw,
+    pipe_key: PipelineKey,
+    bound: &SkyboxParamsBound,
 ) -> Result<()> {
-    let pipe_key = sky.pipeline_key;
-    let bindings = ctx.build_named_bind_group(
-        |env| {
-            let pipe = &env.pipelines[&pipe_key];
-            pipe.group0()
-        },
-        |_res, _env, binder| {
-            binder.bind_external_buffer("sky", &sky.sky_buf);
-            binder.bind_external_texture("skybox_map", &sky.sky_view);
-            binder.bind_sampler("skybox_sampler", &sky.sampler);
-            Ok(())
-        },
-    )?;
+    let bindings = ctx.build_params_bind_group_with::<SkyboxParams, _>(bound, |env| {
+        env.pipelines[&pipe_key].group0()
+    })?;
     let (rp, env) = ctx.split_raster_and_env()?;
     rp.set_pipeline(&env.pipelines[&pipe_key].raw);
     rp.set_bind_group(0, &bindings);
     rp.draw(0..3, 0..1);
     Ok(())
+}
+
+pub fn record_sky_draw(
+    ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
+    sky: &SkyDraw,
+) -> Result<()> {
+    let bound = SkyboxParamsBound {
+        sky: sky.sky_buf.clone(),
+        skybox_map: sky.sky_view.clone(),
+        skybox_sampler: sky.sampler.clone(),
+    };
+    record_sky_draw_bound(ctx, sky.pipeline_key, &bound)
 }
 
 pub struct PackedPunctual {
@@ -615,7 +744,7 @@ pub(crate) fn collect_lights(pass: &PbrPass, seconds: f32) -> PackedLights {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pack_view_uniform(
+pub(crate) fn build_view_uniform(
     view_proj: Mat4,
     shadow_vp: Mat4,
     eye: [f32; 3],
@@ -640,77 +769,66 @@ pub(crate) fn pack_view_uniform(
     local_reflections_offset: u32,
     baked_lighting_blend: f32,
     reflection: [f32; 4],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(VIEW_UNIFORM_BYTES);
-    out.extend_from_slice(&matrix_bytes(view_proj));
-    out.extend_from_slice(&matrix_bytes(shadow_vp));
-    let header = [
-        eye[0],
-        eye[1],
-        eye[2],
-        sample_phase,
-        sun_dir.x,
-        sun_dir.y,
-        sun_dir.z,
-        sun_radius,
-        sun_color.x,
-        sun_color.y,
-        sun_color.z,
-        sun_baked,
-        punctual_count as f32,
-        if shadow_enabled { 1.0 } else { 0.0 },
-        shadow_bias,
-        shadow_texel,
-        ambient_color[0] * ambient_intensity,
-        ambient_color[1] * ambient_intensity,
-        ambient_color[2] * ambient_intensity,
-        ibl_intensity,
-        prefilter_max_mip,
-        exposure,
-        has_ibl,
-        seconds,
-    ];
-    for f in header {
-        out.extend_from_slice(&f.to_le_bytes());
+    planar_plane: [f32; 4],
+    planar_transform: [f32; 4],
+    receivers: &[([f32; 4], [f32; 4])],
+    baked_occlusion: [u32; 4],
+    baked_occluders: [BakedLightOccluderGpu; MAX_BAKED_OCCLUDERS],
+) -> ViewGpu {
+    let mut lights = [PunctualLightGpu::default(); MAX_PUNCTUAL_LIGHTS];
+    let mut areas = [[0.0f32; 4]; MAX_PUNCTUAL_LIGHTS];
+    for (i, p) in punctual.iter().take(MAX_PUNCTUAL_LIGHTS).enumerate() {
+        lights[i] = PunctualLightGpu {
+            pos_kind: p.pos_kind,
+            dir_range: p.dir_range,
+            color_intensity: p.color_intensity,
+            cone_params: p.cone_params,
+        };
+        areas[i] = p.area;
     }
-    for i in 0..MAX_PUNCTUAL_LIGHTS {
-        if let Some(p) = punctual.get(i) {
-            for f in p
-                .pos_kind
-                .into_iter()
-                .chain(p.dir_range)
-                .chain(p.color_intensity)
-                .chain(p.cone_params)
-            {
-                out.extend_from_slice(&f.to_le_bytes());
-            }
-        } else {
-            out.extend_from_slice(&[0_u8; 64]);
-        }
-    }
+
     let active = if probe.is_some() { 1.0 } else { 0.0 };
-    let points = probe.map_or([[0.; 3]; 3], |p| [p.position, p.min, p.max]);
+    let [p_pos, p_min, p_max] = probe.map_or([[0.; 3]; 3], |p| [p.position, p.min, p.max]);
     // Preserve the active flag. Reuse the two box padding words for the atlas
     // offset and the world-local lighting blend, without growing the view ABI.
     let blend = GlobalRenderParams::bounded_lighting_blend(baked_lighting_blend);
-    for (point, w) in points.into_iter().zip([active, local_reflections_offset as f32, blend]) {
-        for f in point.into_iter().chain([w]) {
-            out.extend_from_slice(&f.to_le_bytes());
-        }
+
+    let mut planar_receivers = [PlanarReceiverGpu::default(); MAX_PLANAR_RECEIVERS];
+    for (i, &(plane, transform)) in receivers.iter().take(MAX_PLANAR_RECEIVERS).enumerate() {
+        planar_receivers[i] = PlanarReceiverGpu { plane, transform };
     }
-    for i in 0..MAX_PUNCTUAL_LIGHTS {
-        for f in punctual.get(i).map_or([0.; 4], |p| p.area) {
-            out.extend_from_slice(&f.to_le_bytes());
-        }
+
+    ViewGpu {
+        view_projection: view_proj.to_cols_array_2d(),
+        shadow_view_projection: shadow_vp.to_cols_array_2d(),
+        eye: [eye[0], eye[1], eye[2], sample_phase],
+        light_direction: [sun_dir.x, sun_dir.y, sun_dir.z, sun_radius],
+        light_color: [sun_color.x, sun_color.y, sun_color.z, sun_baked],
+        shadow_params: [
+            punctual_count as f32,
+            if shadow_enabled { 1.0 } else { 0.0 },
+            shadow_bias,
+            shadow_texel,
+        ],
+        ibl_ambient: [
+            ambient_color[0] * ambient_intensity,
+            ambient_color[1] * ambient_intensity,
+            ambient_color[2] * ambient_intensity,
+            ibl_intensity,
+        ],
+        env_params: [prefilter_max_mip, exposure, has_ibl, seconds],
+        lights,
+        probe_position: [p_pos[0], p_pos[1], p_pos[2], active],
+        probe_min: [p_min[0], p_min[1], p_min[2], local_reflections_offset as f32],
+        probe_max: [p_max[0], p_max[1], p_max[2], blend],
+        areas,
+        reflection,
+        planar_plane,
+        planar_transform,
+        planar_receivers,
+        baked_occlusion,
+        baked_occluders,
     }
-    for f in reflection {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    debug_assert_eq!(
-        out.len(),
-        VIEW_UNIFORM_BYTES - 32 - 32 * MAX_PLANAR_RECEIVERS - BakedLightOcclusion::UNIFORM_BYTES
-    );
-    out
 }
 
 pub(crate) fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {

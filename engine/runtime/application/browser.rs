@@ -21,8 +21,6 @@ use crate::render::{
     features::{PipelineCache, ShaderIndex},
     pbr::{PbrRenderer, PbrShaders},
 };
-#[cfg(target_arch = "wasm32")]
-use crate::rhi::gfx::ShaderCode;
 use crate::rhi::gpu;
 use crate::wgpu_backend::WgpuDevice;
 use std::{cell::RefCell, sync::Arc};
@@ -417,9 +415,38 @@ pub async fn init(
         );
     }
     if let Some(wgsl) = verification {
-        verify_textures(&device, ShaderCode::Wgsl(&wgsl))
-            .await
+        use gpu::Device as _;
+        let vs_module = device
+            .create_shader_module(&gpu::ShaderModuleDesc {
+                label: "Falx texture check vertex",
+                source: gpu::ShaderSource::Wgsl(&wgsl),
+                entry: "vertex_main",
+                workgroup_size: [0; 3],
+            })
             .map_err(|e| JsValue::from_str(&e.0))?;
+        let fs_module = device
+            .create_shader_module(&gpu::ShaderModuleDesc {
+                label: "Falx texture check fragment",
+                source: gpu::ShaderSource::Wgsl(&wgsl),
+                entry: "fragment_main",
+                workgroup_size: [0; 3],
+            })
+            .map_err(|e| JsValue::from_str(&e.0))?;
+        verify_textures(
+            &device,
+            gpu::ShaderStage {
+                module: &vs_module,
+                entry: "vertex_main",
+                constants: &[],
+            },
+            gpu::ShaderStage {
+                module: &fs_module,
+                entry: "fragment_main",
+                constants: &[],
+            },
+        )
+        .await
+        .map_err(|e| JsValue::from_str(&e.0))?;
     }
     if let Some(source) = compute_verification {
         use gpu::Device as _;

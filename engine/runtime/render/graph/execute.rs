@@ -389,6 +389,43 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
         result
     }
 
+    /// Resolves all declared BindGroups (`0..layouts.len()`) for a multi-group `#[derive(RgPassParams)]`
+    /// parameter block while borrowing layouts & per-group reflections directly from `&Env`.
+    pub fn build_params_bind_groups_with<P, F>(
+        &mut self,
+        bound: &P::Bound,
+        lookup: F,
+    ) -> Result<Vec<(u32, gfx::Bindings)>>
+    where
+        P: RgPassParams,
+        F: FnOnce(&Env) -> Result<(&[gpu::BindGroupLayout], &[Vec<Binding>])>,
+    {
+        let mut collector = std::mem::take(self.collector);
+        collector.clear();
+        let write_result = P::write_bindings(bound, self, &mut collector);
+        let result = write_result.and_then(|()| {
+            let (layouts, group_bindings) = lookup(self.env)?;
+            let mut groups = Vec::with_capacity(layouts.len());
+            for (group_idx, layout) in layouts.iter().enumerate() {
+                let reflection = group_bindings
+                    .get(group_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let bg = self.bind_cache.get_or_build_for(
+                    self.device,
+                    group_idx as u32,
+                    layout,
+                    reflection,
+                    &collector,
+                )?;
+                groups.push((group_idx as u32, bg));
+            }
+            Ok(groups)
+        });
+        *self.collector = collector;
+        result
+    }
+
     /// Builds or reuses a cross-frame cached `gfx::Bindings` via dynamic named bindings while
     /// borrowing `RgPassResources` and `&Env` without cloning `TextureView`s or pipeline metadata.
     pub fn build_named_bind_group<F, W>(&mut self, lookup: F, write: W) -> Result<gfx::Bindings>

@@ -1,9 +1,5 @@
 #[cfg(windows)]
 mod windows_player {
-    #[cfg(not(feature = "pc-vulkan"))]
-    use falx_runtime::rhi::gfx::TrustedDxil;
-    #[cfg(feature = "pc-vulkan")]
-    use falx_runtime::rhi::gfx::TrustedSpirv;
     use falx_runtime::{
         application::Application,
         fileloader::{
@@ -12,6 +8,7 @@ mod windows_player {
                 MountedScene, NativeSource, StreamCommand, StreamMessage,
                 stream_root_asset_with_commands,
             },
+            shader_v2::ShaderLibraryV2,
             uid::{AssetUid, ResourceKind},
         },
         filesystem::{LocalFileSystem, ready},
@@ -19,14 +16,11 @@ mod windows_player {
         input::{InputEvent, KeyCode, MouseButton},
         render::{
             Frame, LightingPath,
-            graphics::{verify_compute, verify_textures},
+            graphics::{verify_compute_v2, verify_textures_v2},
             pbr::{PbrRenderer, PbrShaders},
             render_frame,
         },
-        rhi::{
-            gfx::{Shader, ShaderCode},
-            gpu::{self, Surface as _},
-        },
+        rhi::gpu::Surface as _,
         wgpu_backend::{SurfaceTargetUnsafe, WgpuDevice, rwh},
         window::{PresentMode, WindowCommand, WindowConfig, WindowMode},
     };
@@ -72,10 +66,6 @@ mod windows_player {
     };
 
     #[cfg(not(feature = "pc-vulkan"))]
-    type EmbeddedStage = [u8];
-    #[cfg(feature = "pc-vulkan")]
-    type EmbeddedStage = [u32];
-    #[cfg(not(feature = "pc-vulkan"))]
     const BACKEND: &str = "DX12";
     #[cfg(feature = "pc-vulkan")]
     const BACKEND: &str = "Vulkan";
@@ -86,35 +76,13 @@ mod windows_player {
 
     include!(concat!(env!("OUT_DIR"), "/built_shaders.rs"));
 
-    fn built_shader(
-        shader: Shader,
-        stages: Option<(&'static EmbeddedStage, &'static EmbeddedStage)>,
-    ) -> Result<ShaderCode<'static>> {
-        let (vertex, fragment) = stages.ok_or_else(|| {
+    fn decode_embedded_library(bytes: Option<&[u8]>, name: &str) -> Result<ShaderLibraryV2> {
+        let raw = bytes.ok_or_else(|| {
             Error(format!(
-                "offline {BACKEND} shaders are missing. Build the player through falx-cli export"
+                "offline {BACKEND} {name} shader library is missing. Build the player through falx-cli export"
             ))
         })?;
-        #[cfg(not(feature = "pc-vulkan"))]
-        let code = ShaderCode::Dxil(unsafe { TrustedDxil::new(shader, vertex, fragment) });
-        #[cfg(feature = "pc-vulkan")]
-        let code = ShaderCode::Spirv(unsafe { TrustedSpirv::new(shader, vertex, fragment) });
-        Ok(code)
-    }
-
-    fn compute_shader_module(device: &dyn gpu::Device) -> Result<gpu::ShaderModule> {
-        let compute = COMPUTE_CHECK
-            .ok_or_else(|| Error("missing embedded compute verification shader".into()))?;
-        #[cfg(not(feature = "pc-vulkan"))]
-        let source = unsafe { gpu::ShaderSource::dxil(compute) };
-        #[cfg(feature = "pc-vulkan")]
-        let source = unsafe { gpu::ShaderSource::spirv(compute) };
-        device.create_shader_module(&gpu::ShaderModuleDesc {
-            label: "Falx compute check",
-            source,
-            entry: "compute_main",
-            workgroup_size: [1, 1, 1],
-        })
+        ShaderLibraryV2::decode(raw)
     }
 
     unsafe fn open_device(surface: Option<SurfaceTargetUnsafe>) -> Result<WgpuDevice> {
@@ -1774,18 +1742,13 @@ mod windows_player {
 
         while let Some(flag) = arguments.next() {
             if flag == "--verify-gpu" {
-                let texture_check = built_shader(Shader::TextureCheck, TEXTURE_CHECK)?;
+                let texture_lib = decode_embedded_library(TEXTURE_CHECK_SHADERS, "texture-check")?;
+                let compute_lib = decode_embedded_library(COMPUTE_CHECK_SHADERS, "compute-check")?;
                 let device = unsafe { open_device(None) }?;
-                pollster::block_on(verify_textures(&device, texture_check))?;
-                let compute_mod = compute_shader_module(&device)?;
-                pollster::block_on(verify_compute(
-                    &device,
-                    gpu::ShaderStage {
-                        module: &compute_mod,
-                        entry: "compute_main",
-                        constants: &[],
-                    },
-                ))?;
+                let texture_shaders = unsafe { PbrShaders::embedded_native(&texture_lib) };
+                let compute_shaders = unsafe { PbrShaders::embedded_native(&compute_lib) };
+                pollster::block_on(verify_textures_v2(&device, texture_shaders))?;
+                pollster::block_on(verify_compute_v2(&device, compute_shaders))?;
                 println!(
                     "{} verified 2D/3D texture upload and sampling and compute readback",
                     device.adapter_name()

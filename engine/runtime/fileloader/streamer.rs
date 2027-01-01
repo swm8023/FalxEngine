@@ -144,18 +144,15 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
     }
 
     fn seed_builtins(&mut self) {
+        for shader in builtin_uids::all_shaders() {
+            self.states.insert(shader.uid, AssetLoadState::GpuReady);
+        }
         for uid in [
             builtin_uids::cube_mesh(),
             builtin_uids::plane_mesh(),
             builtin_uids::sphere_mesh(),
             builtin_uids::default_material(),
             builtin_uids::default_unlit_material(),
-            builtin_uids::lit_shader(),
-            builtin_uids::unlit_shader(),
-            builtin_uids::shadow_shader(),
-            builtin_uids::skybox_shader(),
-            builtin_uids::tone_map_shader(),
-            builtin_uids::ui_shader(),
         ] {
             self.states.insert(uid, AssetLoadState::GpuReady);
         }

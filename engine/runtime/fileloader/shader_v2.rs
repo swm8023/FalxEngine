@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 pub const SHADER_LIB_V2_MAGIC: &[u8; 8] = b"FLXSHD02";
-// v6 extends View with baked diffuse occluders on all backends. Older libraries
-// would silently ignore regions or expose a shorter buffer to the new shaders.
-pub const SHADER_LIB_V2_VERSION: u32 = 6;
+// v7 adds compiler-reflected `ShaderCapabilities::transmission` metadata (replacing
+// hardcoded StandardLit parameter/texture checks) and wraps deferred planar receivers
+// in `struct PlanarReceivers` for full CPU-GPU layout contract validation.
+pub const SHADER_LIB_V2_VERSION: u32 = 7;
 pub const MAX_SHADER_NAME: usize = 512;
 pub const MAX_TEXT_FIELD: usize = 4096;
 
@@ -553,6 +554,45 @@ impl VertexStreamMask {
     }
 }
 
+/// Reflected scalar component reference inside `MaterialParams` (`param` + optional vector component `0..=3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpticalFieldRef {
+    pub param: String,
+    #[serde(default)]
+    pub component: Option<u8>,
+}
+
+/// Compiler-reflected transmission capability metadata for a shader variant.
+/// Eliminates hardcoded `StandardLit` UID, parameter, and texture-name checks in runtime queue routing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransmissionCaps {
+    /// True iff this specialized variant's fragment stage writes a non-zero `SurfaceData.transmission`.
+    pub enabled: bool,
+    /// Optional `MaterialParams` `f32` field controlling transmission amount (`> 0.0` activates transmission).
+    /// When `None` and `enabled == true`, transmission is always active for this variant.
+    #[serde(default)]
+    pub amount_param: Option<String>,
+    /// Optional `MaterialParams` `f32` field driving `SurfaceData.metallic` (`>= 1.0` suppresses
+    /// dielectric transmission unless overridden by `metallic_texture`).
+    #[serde(default)]
+    pub metallic_param: Option<String>,
+    /// Optional `@material_texture` slot name participating in `SurfaceData.metallic`.
+    #[serde(default)]
+    pub metallic_texture: Option<String>,
+    /// Optional `MaterialParams` `f32` field driving `SurfaceData.ior`.
+    #[serde(default)]
+    pub ior_param: Option<String>,
+    /// Optional `MaterialParams` fields driving optical lens refraction parameters.
+    #[serde(default)]
+    pub thickness_param: Option<OpticalFieldRef>,
+    #[serde(default)]
+    pub attenuation_distance_param: Option<OpticalFieldRef>,
+    #[serde(default)]
+    pub lens_radius_param: Option<OpticalFieldRef>,
+    #[serde(default)]
+    pub dispersion_param: Option<OpticalFieldRef>,
+}
+
 /// Compiler-reflected per-variant capability flags driving zero-hardcoded RenderGraph routing
 /// and safe Default geometric pass fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,6 +613,9 @@ pub struct ShaderCapabilities {
     pub active_params: Vec<u16>,
     /// Indices into `MaterialLayout::textures` that survived dead-branch pruning.
     pub active_textures: Vec<u16>,
+    /// Compiler-reflected transmission/optical-lens metadata for this variant.
+    #[serde(default)]
+    pub transmission: TransmissionCaps,
 }
 
 impl ShaderCapabilities {
@@ -888,6 +931,52 @@ impl ShaderLibraryV2 {
             }
         }
         Ok(())
+    }
+
+    /// Content-based Blake3 signature over all blobs, shaders, layouts, variants, and capabilities.
+    /// Replaces raw pointer addresses so in-place hot-reload mutations invalidate `ShaderIndex` reliably.
+    pub fn content_signature(&self) -> [u8; 32] {
+        let mut h = Blake3::new();
+        h.update(&(self.blobs.len() as u32).to_le_bytes());
+        for blob in &self.blobs {
+            h.update(&blob.hash);
+        }
+        h.update(&(self.shaders.len() as u32).to_le_bytes());
+        for s in &self.shaders {
+            h.update(s.uid.as_bytes());
+            h.update(&s.layout.layout_hash.to_le_bytes());
+            h.update(&[s.domain as u8, s.shading_model as u8, u8::from(s.hidden)]);
+            h.update(&(s.extra_passes.len() as u32).to_le_bytes());
+            h.update(&(s.variants.len() as u32).to_le_bytes());
+            for v in &s.variants {
+                h.update(&(v.pass.len() as u32).to_le_bytes());
+                h.update(v.pass.as_bytes());
+                h.update(&(v.role.len() as u32).to_le_bytes());
+                h.update(v.role.as_bytes());
+                h.update(&v.variant_key_hash.to_le_bytes());
+                h.update(&[
+                    v.capabilities.shading_model as u8,
+                    u8::from(v.capabilities.supports_deferred),
+                    u8::from(v.capabilities.has_wpo),
+                    u8::from(v.capabilities.has_alpha_clip),
+                    u8::from(v.capabilities.has_pdo),
+                    u8::from(v.capabilities.transmission.enabled),
+                ]);
+                h.update(&(v.stages.len() as u32).to_le_bytes());
+                for st in &v.stages {
+                    h.update(&st.blob_index.to_le_bytes());
+                }
+                h.update(&(v.bindings.len() as u32).to_le_bytes());
+                for b in &v.bindings {
+                    h.update(&b.group.to_le_bytes());
+                    h.update(&b.binding.to_le_bytes());
+                    h.update(&b.minimum_size.unwrap_or(0).to_le_bytes());
+                    h.update(&(b.name.len() as u32).to_le_bytes());
+                    h.update(b.name.as_bytes());
+                }
+            }
+        }
+        h.finalize()
     }
 
     /// Compact binary `FLXSHD02` encoder (deduplicated raw stage blobs + structured metadata).
@@ -1284,8 +1373,8 @@ mod tests {
             let mut lib = ShaderLibraryV2::default();
             lib.intern_blob(blob);
             let bytes = lib.encode().unwrap();
-            assert_eq!(&bytes[8..12], &6u32.to_le_bytes());
-            for version in [3u32, 4, 5, 7] {
+            assert_eq!(&bytes[8..12], &7u32.to_le_bytes());
+            for version in [3u32, 4, 5, 6, 8] {
                 // Keep the checksum valid so only the ABI check rejects this object.
                 let mut stale = bytes.clone();
                 stale[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1294,7 +1383,7 @@ mod tests {
                 checksum.copy_from_slice(&blake3_256(payload));
                 let error = ShaderLibraryV2::decode(&stale).unwrap_err().0;
                 assert!(error.contains(&format!("FLXSHD02 v{version}")));
-                assert!(error.contains("expected v6") && error.contains("rebuild"));
+                assert!(error.contains("expected v7") && error.contains("rebuild"));
             }
             assert_eq!(ShaderLibraryV2::decode(&bytes).unwrap(), lib);
         }

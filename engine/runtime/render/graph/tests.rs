@@ -3045,3 +3045,224 @@ fn gpu_uniform_and_pass_contract_validation_enforce_layout_and_subset_semantics(
     let err = validate_pass_contract(&bad_kw, &ok_lib).unwrap_err();
     assert!(err.0.contains("ENABLE_FLARES"), "expected unknown keyword error, got: {}", err.0);
 }
+
+#[test]
+fn multi_group_rg_pass_params_binds_and_caches_group0_and_group1_independently() {
+    use crate::fileloader::shader::{Binding, BindingKind, BufferField, Stage};
+    use crate::fileloader::shader_v2::{CompiledVariant, ShaderDomain, ShaderEntry, ShaderLibraryV2};
+    use crate::render::graph::params::{
+        GpuUniform, RgBufferOrExternal, RgBufferSubSlice, SystemShaderContract,
+        validate_pass_contract,
+    };
+    use std::collections::BTreeMap;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, GpuUniform)]
+    struct SharedViewUbo {
+        vp: [[f32; 4]; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, GpuUniform)]
+    struct LocalPassUbo {
+        a: f32,
+        b: f32,
+        pair: [f32; 2],
+    }
+
+    #[derive(RgPassParams)]
+    struct TwoGroupParams {
+        #[rg(group = 0, uniform_pod = SharedViewUbo, name = "view")]
+        view: gfx::Buffer,
+        #[rg(group = 1, uniform_slice_pod = LocalPassUbo, name = "pass_params")]
+        pass_params: RgBufferSubSlice,
+        #[rg(group = 1, storage_read_ps_or_external, name = "tiles")]
+        tiles: RgBufferOrExternal,
+        #[rg(group = 1, read_ps, name = "src")]
+        src: RgHandle<TextureTag>,
+    }
+
+    // 1. Multi-group validate_pass_contract verifies both group 0 and group 1!
+    let make_variant = |group1_tile_group: u32| CompiledVariant {
+        pass: "post".into(),
+        role: "two_group_test".into(),
+        variant_key_hash: 0,
+        values: BTreeMap::new(),
+        bindings: vec![
+            Binding {
+                group: 0,
+                binding: 0,
+                name: "view".into(),
+                kind: BindingKind::Uniform,
+                stages: vec![Stage::Fragment],
+                minimum_size: Some(64),
+                fields: vec![BufferField {
+                    name: "vp".into(),
+                    offset: 0,
+                    ty: "mat4x4<f32>".into(),
+                }],
+            },
+            Binding {
+                group: 1,
+                binding: 0,
+                name: "pass_params".into(),
+                kind: BindingKind::Uniform,
+                stages: vec![Stage::Fragment],
+                minimum_size: Some(16),
+                fields: vec![
+                    BufferField { name: "a".into(), offset: 0, ty: "f32".into() },
+                    BufferField { name: "b".into(), offset: 4, ty: "f32".into() },
+                    BufferField { name: "pair".into(), offset: 8, ty: "vec2<f32>".into() },
+                ],
+            },
+            Binding {
+                group: group1_tile_group,
+                binding: 1,
+                name: "tiles".into(),
+                kind: BindingKind::Storage { read_only: true },
+                stages: vec![Stage::Fragment],
+                minimum_size: None,
+                fields: Vec::new(),
+            },
+            Binding {
+                group: 1,
+                binding: 2,
+                name: "src".into(),
+                kind: BindingKind::Texture2D,
+                stages: vec![Stage::Fragment],
+                minimum_size: None,
+                fields: Vec::new(),
+            },
+        ],
+        stages: Vec::new(),
+        capabilities: Default::default(),
+        default_render_state: Default::default(),
+    };
+    let make_lib = |v: CompiledVariant| ShaderLibraryV2 {
+        blobs: Vec::new(),
+        shaders: vec![ShaderEntry {
+            uid: crate::fileloader::uid::AssetUid::deterministic("falx.test", "/two_group"),
+            path: "engine/system/two-group.shader.toml".into(),
+            name: "TwoGroup".into(),
+            domain: ShaderDomain::PostProcess,
+            variants: vec![v],
+            ..Default::default()
+        }],
+        ui_schemas: None,
+    };
+    let contract = SystemShaderContract {
+        role: "two_group_test",
+        collect_bindings: TwoGroupParams::collect_schema,
+        keywords: &[],
+    };
+    validate_pass_contract(&contract, &make_lib(make_variant(1))).unwrap();
+    // Moving `tiles` to @group(0) when Rust declared @group(1) must fail!
+    let err = validate_pass_contract(&contract, &make_lib(make_variant(0))).unwrap_err();
+    assert!(err.0.contains("@group(0)") && err.0.contains("tiles"), "got: {}", err.0);
+
+    // 2. Execute RenderGraph pass using `build_params_bind_groups_with` and verify both groups bind and cache.
+    let device = FakeDevice::default_wgpu_like();
+    let view_buf = device
+        .buffer(64, gpu::BufferUsage::UNIFORM | gpu::BufferUsage::COPY_DST)
+        .unwrap();
+    let pass_buf = device
+        .buffer(512, gpu::BufferUsage::UNIFORM | gpu::BufferUsage::COPY_DST)
+        .unwrap();
+    let tiles_buf = device
+        .buffer(64, gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST)
+        .unwrap();
+    let layout0 = device
+        .bind_group_layout(&[gpu::BindingLayoutEntry {
+            binding: 0,
+            visibility: gpu::ShaderStages::FRAGMENT,
+            kind: gpu::BindingKind::Uniform,
+            has_dynamic_offset: false,
+        }])
+        .unwrap();
+    let layout1 = device
+        .bind_group_layout(&[
+            gpu::BindingLayoutEntry {
+                binding: 0,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                kind: gpu::BindingKind::Uniform,
+                has_dynamic_offset: false,
+            },
+            gpu::BindingLayoutEntry {
+                binding: 1,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                kind: gpu::BindingKind::Storage { read_only: true },
+                has_dynamic_offset: false,
+            },
+            gpu::BindingLayoutEntry {
+                binding: 2,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                kind: gpu::BindingKind::Texture2D,
+                has_dynamic_offset: false,
+            },
+        ])
+        .unwrap();
+    let v = make_variant(1);
+    let g0_ref: Vec<Binding> = v.bindings.iter().filter(|b| b.group == 0).cloned().collect();
+    let g1_ref: Vec<Binding> = v.bindings.iter().filter(|b| b.group == 1).cloned().collect();
+    struct TwoGroupEnv {
+        layouts: Vec<gpu::BindGroupLayout>,
+        group_refs: Vec<Vec<Binding>>,
+        out: Vec<(u32, gfx::Bindings)>,
+    }
+    let mut env = TwoGroupEnv {
+        layouts: vec![layout0, layout1],
+        group_refs: vec![g0_ref, g1_ref],
+        out: Vec::new(),
+    };
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+
+    for frame in 0..2 {
+        let mut graph = cache.begin_frame::<TwoGroupEnv>();
+        let src_h = graph.create_texture("Src", RgTextureDesc::d2(4, 4, gfx::Format::Rgba8));
+        let dst_h = graph.create_texture("Dst", RgTextureDesc::d2(4, 4, gfx::Format::Rgba8));
+        let pass_buf_h = graph.import_buffer(
+            "PassUbo",
+            pass_buf.clone(),
+            512,
+            ResourceStateFlags::UNIFORM_BUFFER,
+            ResourceStateFlags::UNIFORM_BUFFER,
+        );
+        let mut seed = graph.add_raster_pass("Seed");
+        seed.use_color_target(0, src_h, AttachmentAccess::WriteClear([0.0; 4]));
+        seed.execute(|_| Ok(()));
+
+        let mut p = graph.add_raster_pass("TwoGroup");
+        let bound = p
+            .bind_params(TwoGroupParams {
+                view: view_buf.clone(),
+                pass_params: RgBufferSubSlice {
+                    handle: pass_buf_h,
+                    offset: 256,
+                    size: 16,
+                },
+                tiles: RgBufferOrExternal::External(tiles_buf.clone()),
+                src: src_h,
+            })
+            .unwrap();
+        p.use_color_target(0, dst_h, AttachmentAccess::WriteOverwrite);
+        p.never_cull();
+        p.execute(move |ctx| {
+            let built = ctx.build_params_bind_groups_with::<TwoGroupParams, _>(&bound, |env| {
+                Ok((env.layouts.as_slice(), env.group_refs.as_slice()))
+            })?;
+            ctx.env_mut().out = built;
+            Ok(())
+        });
+
+        env.out.clear();
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+        assert_eq!(env.out.len(), 2, "frame {frame} must bind both group 0 and group 1");
+        assert_eq!(env.out[0].0, 0);
+        assert_eq!(env.out[1].0, 1);
+    }
+    // Two distinct groups cached across frames without creating duplicates on frame 2.
+    assert_eq!(cache.bind_cache.entry_count(), 2);
+}

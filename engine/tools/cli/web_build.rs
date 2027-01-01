@@ -1,5 +1,4 @@
-use crate::{Result, project_assets, shader_build};
-use falx_runtime::rhi::gfx::Shader;
+use crate::{Result, project_assets};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -184,14 +183,13 @@ fn browser_host(root: &Path, output: &Path) -> Result<()> {
             &format!("engine/launchers/web/host/{name}"),
         )?;
     }
-    let check_stem = Shader::TextureCheck.file_stem();
     fs::write(
-        output.join(format!("{check_stem}.wgsl")),
-        shader_build::builtin_wgsl(root, check_stem)?,
+        output.join("texture-check.wgsl"),
+        project_assets::verification_texture_wgsl(root)?,
     )?;
     fs::write(
         output.join("compute-check.wgsl"),
-        project_assets::verification_shader(root, shader_build::ShaderTarget::Web)?,
+        project_assets::verification_compute_wgsl(root)?,
     )?;
     Ok(())
 }

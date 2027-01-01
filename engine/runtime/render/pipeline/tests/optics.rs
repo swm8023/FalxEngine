@@ -288,7 +288,10 @@ fn solid_metal_cannot_transmit_but_a_metallic_map_can_expose_glass() {
         "metallic_roughness_map".into(),
         Some(AssetUid::deterministic("falx.test", "/tex/metallic")),
     );
-    assert!(mat.has_active_transmission());
+    let lib = storage_shader_library();
+    let idx = crate::render::features::ShaderIndex::build(&lib);
+    let caps = idx.capabilities_for(mat.shader_uid, &mat.keywords, mat.render_state);
+    assert!(mat.has_active_transmission(&caps));
 }
 
 #[test]

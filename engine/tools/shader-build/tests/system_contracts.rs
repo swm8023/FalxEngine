@@ -11,7 +11,8 @@ use falx_runtime::render::features::{
 use falx_runtime::render::graph::validate_pass_contract;
 use falx_runtime::rhi::gfx;
 use falx_shader_build::{
-    BUILTIN_SYSTEM_SHADERS, ProjectSources, ShaderCompileRequestV2, ShaderTarget, build_library_v2,
+    BUILTIN_INTERNAL_SHADERS, BUILTIN_SYSTEM_SHADERS, ProjectSources, ShaderCompileRequestV2,
+    ShaderTarget, build_library_v2, compile_single_shader_v2,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -91,8 +92,8 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
     let contracts = builtin_system_shader_contracts();
     assert_eq!(
         contracts.len(),
-        8 + post::POST_CONTRACTS.len(),
-        "expected 8 core system contracts plus all modular post contracts"
+        13 + post::POST_CONTRACTS.len(),
+        "expected 13 core + geometry system contracts plus all modular post contracts"
     );
 
     let mut seen_roles = HashSet::new();
@@ -192,6 +193,15 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
             )
             .expect("resolve post_final OUTPUT_SRGB variant");
     }
+    for reactive in [false, true] {
+        index
+            .fullscreen_key(
+                "post_taa",
+                SCENE_COLOR,
+                &[("TAA_REACTIVE", VariantValue::Bool(reactive))],
+            )
+            .expect("resolve post_taa TAA_REACTIVE variant");
+    }
 
     // Negative checks: strict lookup never silently falls back on unknown role/keyword/type.
     assert!(index.fullscreen_key("nonexistent_role", SCENE_COLOR, &[]).is_err());
@@ -215,7 +225,7 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
     );
 
     // Mutating a real compiled shader's UBO size must fail runtime contract validation.
-    let mut broken = library;
+    let mut broken = library.clone();
     let bloom_shader = broken
         .shaders
         .iter_mut()
@@ -236,4 +246,257 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
         err.to_string().contains("size mismatch"),
         "unexpected error: {err}"
     );
+
+    // Multi-group contract guard: mutating @group(2) `objects` layout on shadow_depth must fail!
+    let mut broken_g2 = library;
+    let shadow_shader = broken_g2
+        .shaders
+        .iter_mut()
+        .find(|s| s.path == "engine/system/shadow.shader.toml")
+        .expect("shadow shader present");
+    let objects_binding = shadow_shader
+        .variants
+        .iter_mut()
+        .flat_map(|v| v.bindings.iter_mut())
+        .find(|b| b.group == 2 && b.name == "objects")
+        .expect("shadow @group(2) objects binding");
+    objects_binding.minimum_size = Some(objects_binding.minimum_size.unwrap_or(0) + 16);
+    let broken_g2_index = ShaderIndex::build(&broken_g2);
+    let err = broken_g2_index
+        .validate_present_contracts(&broken_g2, &contracts)
+        .expect_err("corrupted @group(2) objects minimum_size must fail multi-group validation");
+    assert!(
+        err.to_string().contains("@group(2)") && err.to_string().contains("size mismatch"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn core_scene_gpu_uniform_layouts_match_compiled_wgsl_reflection() {
+    use falx_runtime::render::features::{UserGlobalsGpu, ViewGpu};
+    use falx_runtime::render::graph::GpuUniform;
+
+    let root = repo_root();
+    let reqs = [ShaderCompileRequestV2::default_only("engine/surface/lit.shader.toml")];
+    let lib = build_library_v2(&root, &ProjectSources::new(), &reqs, ShaderTarget::Web, false)
+        .expect("lit.shader.toml must compile");
+    let fwd = lib.shaders[0]
+        .variants
+        .iter()
+        .find(|v| v.role == "forward_opaque")
+        .expect("forward_opaque variant");
+
+    for (binding_name, layout) in [
+        ("view", &ViewGpu::LAYOUT),
+        ("user_globals", &UserGlobalsGpu::LAYOUT),
+    ] {
+        let b = fwd
+            .bindings
+            .iter()
+            .find(|b| b.group == 0 && b.name == binding_name)
+            .unwrap_or_else(|| panic!("missing @group(0) {binding_name} in forward_opaque"));
+        assert_eq!(
+            b.minimum_size,
+            Some(layout.size as u32),
+            "{binding_name} size mismatch"
+        );
+        assert_eq!(
+            b.fields.len(),
+            layout.fields.len(),
+            "{binding_name} field count mismatch"
+        );
+        for rf in layout.fields {
+            let wf = b
+                .fields
+                .iter()
+                .find(|f| f.name == rf.name)
+                .unwrap_or_else(|| panic!("{binding_name} missing field {}", rf.name));
+            assert_eq!(
+                wf.offset, rf.offset as u32,
+                "{binding_name}.{} offset mismatch",
+                rf.name
+            );
+        }
+    }
+}
+
+#[test]
+fn builtin_internal_shaders_compile_via_v2_on_web_and_vulkan() {
+    let root = repo_root();
+    assert!(
+        BUILTIN_INTERNAL_SHADERS.contains(&"engine/internal/primitive.shader.toml")
+            && BUILTIN_INTERNAL_SHADERS.contains(&"engine/internal/texture-check.shader.toml")
+            && BUILTIN_INTERNAL_SHADERS.contains(&"engine/internal/compute-check.shader.toml"),
+        "auto-discovered BUILTIN_INTERNAL_SHADERS missing expected entries: {BUILTIN_INTERNAL_SHADERS:?}"
+    );
+    let reqs: Vec<ShaderCompileRequestV2> = BUILTIN_INTERNAL_SHADERS
+        .iter()
+        .map(|&path| ShaderCompileRequestV2::default_only(path))
+        .collect();
+    for target in [ShaderTarget::Web, ShaderTarget::Vulkan] {
+        let lib = build_library_v2(&root, &ProjectSources::new(), &reqs, target, false)
+            .unwrap_or_else(|e| panic!("internal shaders failed on {target:?}: {e}"));
+        assert_eq!(lib.shaders.len(), BUILTIN_INTERNAL_SHADERS.len());
+        let roles: HashSet<&str> = lib
+            .shaders
+            .iter()
+            .flat_map(|s| s.variants.iter().map(|v| v.role.as_str()))
+            .collect();
+        assert!(roles.contains("primitive"));
+        assert!(roles.contains("texture_check"));
+        assert!(roles.contains("compute_check"));
+    }
+}
+
+#[test]
+fn all_builtin_shader_manifests_match_builtin_uids_and_domains() {
+    use falx_runtime::fileloader::uid::builtin_uids;
+
+    let root = repo_root();
+    let shader_root = root.join("engine/assets/shaders");
+    let mut disk_manifests = Vec::new();
+    for bucket in ["surface", "system", "internal"] {
+        let dir = shader_root.join(bucket);
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".shader.toml") {
+                disk_manifests.push(format!("engine/{bucket}/{name}"));
+            }
+        }
+    }
+    disk_manifests.sort();
+
+    let registered = builtin_uids::all_shaders();
+    assert_eq!(
+        disk_manifests.len(),
+        registered.len(),
+        "disk built-in shader manifests ({}) must match builtin_uids::all_shaders() ({})",
+        disk_manifests.len(),
+        registered.len()
+    );
+
+    let reqs: Vec<ShaderCompileRequestV2> = disk_manifests
+        .iter()
+        .map(|p| ShaderCompileRequestV2::default_only(p.clone()))
+        .collect();
+    let lib = build_library_v2(&root, &ProjectSources::new(), &reqs, ShaderTarget::Web, false)
+        .expect("all built-in manifests must compile");
+
+    for shader in &lib.shaders {
+        let info = builtin_uids::shader_info(shader.uid).unwrap_or_else(|| {
+            panic!(
+                "built-in shader '{}' ({}) is missing from builtin_uids::all_shaders()",
+                shader.path, shader.uid
+            )
+        });
+        assert!(builtin_uids::is_builtin(shader.uid));
+        assert_eq!(
+            info.domain, shader.domain,
+            "domain mismatch for built-in shader '{}'",
+            shader.path
+        );
+    }
+}
+
+#[test]
+fn standard_lit_reflects_transmission_caps_from_wesl_ir() {
+    use falx_runtime::fileloader::{
+        material_v2::{ParamValue, ResolvedMaterialV2},
+        shader_v2::OpticalFieldRef,
+        uid::AssetUid,
+    };
+    use std::collections::BTreeMap;
+
+    let root = repo_root();
+    let req = ShaderCompileRequestV2 {
+        manifest_path: "engine/surface/lit.shader.toml".into(),
+        variant_sets: vec![
+            BTreeMap::from([("USE_TRANSMISSION".into(), VariantValue::Bool(false))]),
+            BTreeMap::from([("USE_TRANSMISSION".into(), VariantValue::Bool(true))]),
+        ],
+        platform: None,
+        quality: None,
+    };
+    let built = compile_single_shader_v2(&root, &ProjectSources::new(), &req, ShaderTarget::Web)
+        .expect("lit.shader.toml must compile with USE_TRANSMISSION=false/true");
+
+    let solid = built
+        .entry
+        .variants
+        .iter()
+        .find(|v| {
+            v.pass == "forward"
+                && v.values.get("USE_TRANSMISSION") == Some(&VariantValue::Bool(false))
+        })
+        .expect("solid forward variant");
+    assert!(!solid.capabilities.transmission.enabled);
+    assert!(solid.capabilities.transmission.amount_param.is_none());
+
+    let glass = built
+        .entry
+        .variants
+        .iter()
+        .find(|v| {
+            v.pass == "forward"
+                && v.values.get("USE_TRANSMISSION") == Some(&VariantValue::Bool(true))
+        })
+        .expect("transmissive forward variant");
+    let tx = &glass.capabilities.transmission;
+    assert!(tx.enabled);
+    assert_eq!(tx.amount_param.as_deref(), Some("transmission"));
+    assert_eq!(tx.metallic_param.as_deref(), Some("metallic"));
+    assert_eq!(tx.metallic_texture.as_deref(), Some("metallic_roughness_map"));
+    assert_eq!(tx.ior_param.as_deref(), Some("ior"));
+    assert_eq!(
+        tx.thickness_param,
+        Some(OpticalFieldRef {
+            param: "optics_params".into(),
+            component: Some(0)
+        })
+    );
+    assert_eq!(
+        tx.attenuation_distance_param,
+        Some(OpticalFieldRef {
+            param: "optics_params".into(),
+            component: Some(1)
+        })
+    );
+    assert_eq!(
+        tx.lens_radius_param,
+        Some(OpticalFieldRef {
+            param: "optics_params".into(),
+            component: Some(2)
+        })
+    );
+    assert_eq!(
+        tx.dispersion_param,
+        Some(OpticalFieldRef {
+            param: "optics_params".into(),
+            component: Some(3)
+        })
+    );
+
+    // End-to-end check on ResolvedMaterialV2 driven purely by reflected TransmissionCaps.
+    let mut mat = ResolvedMaterialV2::default_standard_lit();
+    mat.params.insert("transmission".into(), ParamValue::F32(0.8));
+    assert!(!mat.has_active_transmission(&solid.capabilities));
+    assert!(mat.has_active_transmission(&glass.capabilities));
+    mat.params.insert("metallic".into(), ParamValue::F32(1.0));
+    assert!(!mat.has_active_transmission(&glass.capabilities));
+    mat.textures.insert(
+        "metallic_roughness_map".into(),
+        Some(AssetUid::deterministic("test", "/tex/mr")),
+    );
+    assert!(mat.has_active_transmission(&glass.capabilities));
+    mat.params
+        .insert("optics_params".into(), ParamValue::Vec4([0.05, 2.0, 0.35, 0.02]));
+    let lens = mat
+        .optical_lens(&glass.capabilities)
+        .expect("reflected optical lens");
+    assert_eq!(lens.amount, 0.8);
+    assert_eq!(lens.thickness, 0.05);
+    assert_eq!(lens.attenuation_distance, 2.0);
+    assert_eq!(lens.lens_radius, 0.35);
+    assert_eq!(lens.dispersion, 0.02);
 }

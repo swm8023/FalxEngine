@@ -6,10 +6,10 @@ use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec3, Vec4};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
-    MAX_PLANAR_RECEIVERS, PackedLights, SCENE_COLOR, SkyDraw, VIEW_UNIFORM_BYTES,
-    pack_user_globals, pack_view_uniform, planar, post,
+    PackedLights, PlanarDepthViewGpu, SCENE_COLOR, SkyDraw, build_user_globals,
+    build_view_uniform, planar, post,
 };
-use crate::render::pbr::{PbrPass, matrix_bytes};
+use crate::render::pbr::PbrPass;
 use crate::render::resource::GpuResourceCache;
 use crate::render::shader::{PipelineCache, ShaderIndex};
 use crate::rhi::{gfx, gpu};
@@ -120,7 +120,14 @@ pub(crate) fn build_view_pass_resources(
             pass.exposure
         };
         let has_ssr = !is_capture && post_plan.is_some_and(|p| p.ssr_history.is_some());
-        let mut bytes = pack_view_uniform(
+        let (baked_occlusion, baked_occluders) = pass.baked_light_occlusion.fill_uniform(
+            vp,
+            is_capture.then(|| Vec4::from_array(plane)),
+            post_plan
+                .filter(|_| !is_capture && pass.post_process.taa)
+                .map(|p| (p.next.jitter, p.next.size)),
+        );
+        let view_gpu = build_view_uniform(
             vp,
             lights.shadow_vp,
             cam_eye.to_array(),
@@ -159,26 +166,13 @@ pub(crate) fn build_view_pass_resources(
                     },
                 ]
             },
+            plane,
+            transform,
+            receivers,
+            baked_occlusion,
+            baked_occluders,
         );
-        for x in plane.into_iter().chain(transform) {
-            bytes.extend_from_slice(&x.to_le_bytes());
-        }
-        for i in 0..MAX_PLANAR_RECEIVERS {
-            let (rec_plane, rec_tr) = receivers.get(i).copied().unwrap_or(([0.0; 4], [0.0; 4]));
-            for x in rec_plane.into_iter().chain(rec_tr) {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        pass.baked_light_occlusion.append_uniform(
-            &mut bytes,
-            vp,
-            is_capture.then(|| Vec4::from_array(plane)),
-            post_plan
-                .filter(|_| !is_capture && pass.post_process.taa)
-                .map(|p| (p.next.jitter, p.next.size)),
-        );
-        debug_assert_eq!(bytes.len(), VIEW_UNIFORM_BYTES);
-        resources.uniform(device, &bytes)
+        resources.uniform_pod(device, &view_gpu)
     };
 
     let make_sky = |resources: &mut DrawResources,
@@ -228,12 +222,13 @@ pub(crate) fn build_view_pass_resources(
                                vp: Mat4,
                                plane: [f32; 4]|
      -> Result<gfx::Buffer> {
-        let mut bytes = Vec::with_capacity(80);
-        bytes.extend_from_slice(&matrix_bytes(vp));
-        for c in plane {
-            bytes.extend_from_slice(&c.to_le_bytes());
-        }
-        resources.uniform(device, &bytes)
+        resources.uniform_pod(
+            device,
+            &PlanarDepthViewGpu {
+                vp: vp.to_cols_array_2d(),
+                clip_plane: plane,
+            },
+        )
     };
 
     let planar_receivers: Vec<([f32; 4], [f32; 4])> = captures
@@ -316,14 +311,14 @@ pub(crate) fn build_view_pass_resources(
         });
     }
 
-    let user_globals_bytes = pack_user_globals(
+    let user_globals = build_user_globals(
         animation_seconds,
         prev_animation_seconds,
         pass.dt,
         frame_number,
         &pass.global_params,
     );
-    let user_globals_buf = resources.uniform(device, &user_globals_bytes)?;
+    let user_globals_buf = resources.uniform_pod(device, &user_globals)?;
 
     Ok((
         ViewPassResources {

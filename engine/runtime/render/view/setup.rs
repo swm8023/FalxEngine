@@ -1138,16 +1138,15 @@ impl FrameRendererLists {
             let DrawPayload::Indexed(items) = &mut compiled.payload;
             let mut list_has_storage = false;
             for item in items.iter_mut() {
-                if let DrawBindingMode::Storage { instance_slot } = &mut item.binding_mode {
-                    let ref_idx = *instance_slot as usize;
-                    if let Some(inst) = resolved_draws
-                        .get_mut(ref_idx)
-                        .and_then(Option::as_mut)
-                        .and_then(|rd| rd.storage_instance.as_mut())
-                    {
-                        *instance_slot = inst.slot(&mut resources.draw_instances)?;
-                        list_has_storage = true;
-                    }
+                let DrawBindingMode::Storage { instance_slot } = &mut item.binding_mode;
+                let ref_idx = *instance_slot as usize;
+                if let Some(inst) = resolved_draws
+                    .get_mut(ref_idx)
+                    .and_then(Option::as_mut)
+                    .and_then(|rd| rd.storage_instance.as_mut())
+                {
+                    *instance_slot = inst.slot(&mut resources.draw_instances)?;
+                    list_has_storage = true;
                 }
             }
             if list_has_storage {

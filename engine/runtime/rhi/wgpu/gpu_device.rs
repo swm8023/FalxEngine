@@ -53,7 +53,6 @@ pub(super) struct Cache {
     jobs: pipeline_jobs::PipelineJobs,
     layouts: HashMap<Vec<gpu::BindingLayoutEntry>, gpu::BindGroupLayout>,
     pipeline_layouts: HashMap<Vec<wgpu::BindGroupLayout>, wgpu::PipelineLayout>,
-    legacy_shaders: HashMap<(gfx::Shader, &'static str), gpu::ShaderModule>,
     graphics: HashMap<GraphicsKey, gfx::GraphicsPipeline>,
     compute: HashMap<ComputeKey, gpu::ComputePipeline>,
 }
@@ -78,7 +77,6 @@ struct GroupLayout {
 
 struct GraphicsPipeline {
     raw: wgpu::RenderPipeline,
-    layouts: Vec<gpu::BindGroupLayout>,
     #[cfg(feature = "profiler")]
     topology: gfx::Topology,
 }
@@ -612,29 +610,6 @@ impl WgpuDevice {
         ))
     }
 
-    fn legacy_shader_module(
-        &self,
-        shader: gfx::Shader,
-        label: &str,
-        source: gpu::ShaderSource<'_>,
-        entry: &'static str,
-    ) -> Result<gpu::ShaderModule> {
-        if let Some(cached) = self.cache.borrow().legacy_shaders.get(&(shader, entry)) {
-            return Ok(cached.clone());
-        }
-        let module = self.create_shader_module(&gpu::ShaderModuleDesc {
-            label,
-            source,
-            entry,
-            workgroup_size: [0; 3],
-        })?;
-        self.cache
-            .borrow_mut()
-            .legacy_shaders
-            .insert((shader, entry), module.clone());
-        Ok(module)
-    }
-
     fn layouts(&self, layouts: &[gpu::BindGroupLayout]) -> Result<Vec<wgpu::BindGroupLayout>> {
         layouts
             .iter()
@@ -871,7 +846,6 @@ impl WgpuDevice {
             self.id,
             GraphicsPipeline {
                 raw,
-                layouts: desc.layout.to_vec(),
                 #[cfg(feature = "profiler")]
                 topology: desc.topology,
             },
@@ -2216,180 +2190,5 @@ impl gpu::Surface for WgpuDevice {
             surface.size = None;
         }
         Ok(resolved)
-    }
-}
-
-impl gfx::Device for WgpuDevice {
-    fn create_buffer(&self, size: u64) -> Result<gfx::Buffer> {
-        ensure(size.is_multiple_of(4), "invalid vertex buffer size")?;
-        self.buffer(size, BufferUsage::VERTEX | BufferUsage::COPY_DST)
-    }
-
-    fn write_buffer(&self, buffer: &gfx::Buffer, bytes: &[u8]) -> Result<()> {
-        self.upload_buffer(buffer, 0, bytes)
-    }
-
-    fn create_texture(&self, desc: gfx::TextureDescription) -> Result<gfx::Texture> {
-        desc.validate()?;
-        let usage = match desc.usage {
-            gfx::TextureUsage::ColorTarget => {
-                TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC
-            }
-            gfx::TextureUsage::DepthTarget => TextureUsage::RENDER_ATTACHMENT,
-            gfx::TextureUsage::Sampled => TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-        };
-        self.texture(gpu::TextureDesc {
-            size: desc.extent(),
-            dimension: desc.dimension,
-            format: desc.format,
-            usage,
-            mip_levels: 1,
-            samples: 1,
-        })
-    }
-
-    fn create_view(&self, texture: &gfx::Texture) -> Result<gfx::TextureView> {
-        self.view(texture)
-    }
-
-    fn write_texture(&self, texture: &gfx::Texture, rgba: &[u8]) -> Result<()> {
-        self.upload_texture(texture, rgba)
-    }
-
-    fn create_sampler(&self) -> Result<gfx::Sampler> {
-        self.sampler()
-    }
-
-    fn create_pipeline(
-        &self,
-        desc: gfx::PipelineDescription,
-        shader: gfx::ShaderCode<'_>,
-    ) -> Result<gfx::GraphicsPipeline> {
-        let (compiled, vertex, fragment) = match shader {
-            gfx::ShaderCode::Wgsl(source) => (
-                None,
-                gpu::ShaderSource::Wgsl(source),
-                gpu::ShaderSource::Wgsl(source),
-            ),
-            gfx::ShaderCode::Dxil(shader) => {
-                let (vertex, fragment) = shader.stages();
-                (
-                    Some(shader.shader()),
-                    unsafe { gpu::ShaderSource::dxil(vertex) },
-                    unsafe { gpu::ShaderSource::dxil(fragment) },
-                )
-            }
-            gfx::ShaderCode::Spirv(shader) => {
-                let (vertex, fragment) = shader.stages();
-                (
-                    Some(shader.shader()),
-                    unsafe { gpu::ShaderSource::spirv(vertex) },
-                    unsafe { gpu::ShaderSource::spirv(fragment) },
-                )
-            }
-        };
-        if let Some(shader) = compiled {
-            let compiled = gfx::PipelineDescription::builtin(shader, desc.color);
-            ensure(
-                desc.shader == compiled.shader
-                    && desc.bindings == compiled.bindings
-                    && desc.vertex_layout == compiled.vertex_layout,
-                "offline shader does not match the PSO's shader interface",
-            )?;
-        }
-        let layout = if desc.bindings.is_empty() {
-            Vec::new()
-        } else {
-            let entries: Vec<_> = desc
-                .bindings
-                .iter()
-                .map(|binding| gpu::BindingLayoutEntry {
-                    binding: binding.binding,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: match binding.kind {
-                        gfx::BindingKind::Texture2D => gpu::BindingKind::Texture2D,
-                        gfx::BindingKind::Texture3D => gpu::BindingKind::Texture3D,
-                        gfx::BindingKind::Sampler => gpu::BindingKind::Sampler,
-                    },
-                    has_dynamic_offset: false,
-                })
-                .collect();
-            vec![self.bind_group_layout(&entries)?]
-        };
-        let vertex_buffers = [gpu::VertexBufferLayout {
-            stride: 32,
-            step_mode: gpu::VertexStepMode::Vertex,
-            attributes: &[
-                gpu::VertexAttribute {
-                    location: 0,
-                    offset: 0,
-                    format: gpu::VertexFormat::Float32x4,
-                },
-                gpu::VertexAttribute {
-                    location: 1,
-                    offset: 16,
-                    format: gpu::VertexFormat::Float32x4,
-                },
-            ],
-        }];
-        let label = desc.shader.file_stem();
-        let vs_module = self.legacy_shader_module(desc.shader, label, vertex, gfx::Shader::VERTEX)?;
-        let fs_module =
-            self.legacy_shader_module(desc.shader, label, fragment, gfx::Shader::FRAGMENT)?;
-        self.graphics_pipeline(&gpu::GraphicsPipelineDesc {
-            label,
-            vertex: gpu::ShaderStage {
-                module: &vs_module,
-                entry: gfx::Shader::VERTEX,
-                constants: &[],
-            },
-            fragment: Some(gpu::ShaderStage {
-                module: &fs_module,
-                entry: gfx::Shader::FRAGMENT,
-                constants: &[],
-            }),
-            layout: &layout,
-            vertex_buffers: match desc.vertex_layout {
-                gfx::VertexLayout::ClipColor => &vertex_buffers,
-                gfx::VertexLayout::Generated => &[],
-            },
-            colors: &[gpu::ColorTarget {
-                format: desc.color,
-                blend: desc.blend,
-            }],
-            depth: desc.depth,
-            topology: desc.topology,
-            cull: desc.cull,
-            samples: desc.samples,
-        })
-    }
-
-    fn create_bindings(
-        &self,
-        pipeline: &gfx::GraphicsPipeline,
-        bindings: &[gfx::Binding<'_>],
-    ) -> Result<gfx::Bindings> {
-        let pipeline = pipeline.get::<GraphicsPipeline>(self.id)?;
-        let layout = pipeline
-            .layouts
-            .first()
-            .ok_or_else(|| error("pipeline has no bindings"))?;
-        let entries = &layout.get::<GroupLayout>(self.id)?.entries;
-        ensure(
-            bindings.len() == entries.len(),
-            "wrong graphics binding count",
-        )?;
-        let entries: Vec<_> = bindings
-            .iter()
-            .zip(entries)
-            .map(|(binding, slot)| gpu::BindingEntry {
-                binding: slot.binding,
-                resource: match binding {
-                    gfx::Binding::Texture(view) => gpu::Binding::Texture(view),
-                    gfx::Binding::Sampler(sampler) => gpu::Binding::Sampler(sampler),
-                },
-            })
-            .collect();
-        self.bind_group(layout, &entries)
     }
 }

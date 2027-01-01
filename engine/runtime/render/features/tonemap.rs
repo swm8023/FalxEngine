@@ -35,7 +35,7 @@ impl RenderFeature for ToneMapFeature {
             "ToneMap",
             scene.output,
             FromBlackboard::<SceneColorRead>::new(),
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&tk),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&tk),
         )
     }
 }

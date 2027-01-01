@@ -63,7 +63,7 @@ pub struct InverseVpGpu {
 
 #[derive(RgPassParams)]
 struct BuildLightTilesParams {
-    #[rg(external_buffer, name = "view")]
+    #[rg(uniform_pod = crate::render::features::ViewGpu, name = "view")]
     view: gfx::Buffer,
     #[rg(uniform_pod = InverseVpGpu, name = "inverse_vp")]
     inverse_vp: gfx::Buffer,
@@ -120,7 +120,7 @@ pub(crate) fn schedule<'g, 'e>(
             tiles: grid,
         },
         [x, y, 1],
-        move |env| env.pipelines.compute_entry(&tile_key),
+        move |env| env.pipelines.compute_groups(&tile_key),
     )?;
     Ok(Some(grid))
 }

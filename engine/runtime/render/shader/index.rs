@@ -100,7 +100,7 @@ struct ShaderRecord {
 /// Pre-indexed O(1) lookup table over a Shader 2.0 `ShaderLibraryV2` (`FLXSHD02`).
 #[derive(Default)]
 pub struct ShaderIndex {
-    library_sig: (usize, usize, usize),
+    library_sig: Option<[u8; 32]>,
     shaders: Vec<ShaderRecord>,
     materials: HashMap<[u8; 32], Arc<MaterialVariants>>,
     uid_to_shader: HashMap<AssetUid, u16>,
@@ -117,7 +117,7 @@ pub struct ShaderIndex {
 impl ShaderIndex {
     pub fn build(library: &ShaderLibraryV2) -> Self {
         let mut idx = Self {
-            library_sig: Self::signature(library),
+            library_sig: Some(library.content_signature()),
             ..Default::default()
         };
 
@@ -213,9 +213,9 @@ impl ShaderIndex {
                 }
             }
 
-            // Prefer base-pass reflection. Forward-only shaders and old libraries
-            // may have combinations not represented by a GBuffer entry.
-            for pass in ["gbuffer", "forward"] {
+            // Prefer Forward pass reflection first so capabilities like `transmission`
+            // (which are DCE-pruned in the opaque GBuffer pass) are preserved accurately.
+            for pass in ["forward", "gbuffer"] {
                 let mut surface = SurfaceCapabilities::default();
                 for v in shader.variants.iter().filter(|v| v.pass == pass) {
                     if v.values.get("USE_PLANAR_CLIP") == Some(&VariantValue::Bool(true)) {
@@ -263,19 +263,10 @@ impl ShaderIndex {
         idx
     }
 
-    fn signature(library: &ShaderLibraryV2) -> (usize, usize, usize) {
-        let total_variants: usize = library.shaders.iter().map(|s| s.variants.len()).sum();
-        (
-            std::ptr::from_ref(library) as usize,
-            library.shaders.len(),
-            total_variants ^ (library.blobs.len().wrapping_mul(31)),
-        )
-    }
-
-    /// Rebuilds the index if `library` changed (returns `true` so callers invalidate PSO caches).
+    /// Rebuilds the index if `library` content changed (returns `true` so callers invalidate PSO caches).
     pub fn ensure_library(&mut self, library: &ShaderLibraryV2) -> bool {
-        let sig = Self::signature(library);
-        if self.library_sig == sig && !self.shaders.is_empty() {
+        let sig = library.content_signature();
+        if self.library_sig == Some(sig) && !self.shaders.is_empty() {
             return false;
         }
         *self = Self::build(library);
@@ -492,23 +483,34 @@ impl ShaderIndex {
         };
         let rec = &self.shaders[sid as usize];
         let use_mask = render_state.blend.is_alpha_mask();
-        let mut caps = rec
-            .surfaces
-            .iter()
-            .find_map(|surface| {
+        let lookup_surface = |override_kws: &BTreeMap<String, VariantValue>| {
+            rec.surfaces.iter().find_map(|surface| {
                 let values: Option<Vec<_>> = surface
                     .scope
                     .iter()
                     .map(|k| match k.as_str() {
                         "USE_ALPHA_MASK" => Some(VariantValue::Bool(use_mask)),
                         "USE_PLANAR_CLIP" => Some(VariantValue::Bool(false)),
-                        _ => keywords
+                        _ => override_kws
                             .get(k)
                             .or_else(|| rec.default_keywords.get(k))
                             .cloned(),
                     })
                     .collect();
                 surface.entries.get(&values?)
+            })
+        };
+        let mut caps = lookup_surface(keywords)
+            .or_else(|| {
+                if self.builtin_lit == Some(sid)
+                    && keywords.get("USE_TRANSMISSION") == Some(&VariantValue::Bool(true))
+                {
+                    let mut glass = rec.default_keywords.clone();
+                    glass.insert("USE_TRANSMISSION".into(), VariantValue::Bool(true));
+                    lookup_surface(&glass)
+                } else {
+                    None
+                }
             })
             .cloned()
             .unwrap_or_else(|| ShaderCapabilities {
@@ -1912,5 +1914,49 @@ mod tests {
                 .pass,
             "velocity"
         );
+    }
+
+    #[test]
+    fn content_signature_detects_in_place_library_mutation_at_same_address() {
+        let mut lib = ShaderLibraryV2::default();
+        let b0 = lib.intern_blob(StageBlob::from_wgsl("fn vs() {}".into()));
+        let uid = AssetUid::deterministic("falx.test", "/hot_reload_same_addr");
+        lib.shaders.push(ShaderEntry {
+            uid,
+            path: "assets/shaders/hot.shader.toml".into(),
+            name: "Hot".into(),
+            variants: vec![CompiledVariant {
+                pass: "forward".into(),
+                role: "forward_opaque".into(),
+                variant_key_hash: compute_variant_key_hash("forward", &BTreeMap::new(), None),
+                values: BTreeMap::new(),
+                bindings: Vec::new(),
+                stages: vec![CompiledStageRef {
+                    kind: Stage::Vertex,
+                    entry: "vs".into(),
+                    blob_index: b0,
+                    constants: Vec::new(),
+                    inputs: Vec::new(),
+                    workgroup_size: [0; 3],
+                }],
+                capabilities: ShaderCapabilities::default(),
+                default_render_state: MaterialRenderState::default(),
+            }],
+            ..Default::default()
+        });
+
+        let mut index = ShaderIndex::build(&lib);
+        assert!(
+            !index.ensure_library(&lib),
+            "unchanged library must not rebuild index"
+        );
+
+        // Mutate blob content in-place at the exact same address and vector lengths.
+        lib.blobs[0] = StageBlob::from_wgsl("fn vs() { /* hot reloaded */ }".into());
+        assert!(
+            index.ensure_library(&lib),
+            "in-place blob mutation at same address must invalidate ShaderIndex"
+        );
+        assert!(!index.ensure_library(&lib));
     }
 }

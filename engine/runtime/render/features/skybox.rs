@@ -1,7 +1,8 @@
 //! Skybox and distant exterior fog compositing over `SceneTextures::scene_color`.
 use crate::foundation::Result;
 use crate::render::features::{
-    PipelineExecEnv, RenderFeature, SceneTextures, ViewBuildContext, post, record_sky_draw,
+    PipelineExecEnv, RenderFeature, SceneTextures, SkyboxParams, ViewBuildContext, post,
+    record_sky_draw_bound,
 };
 use crate::render::graph::{AttachmentAccess, RenderGraph};
 
@@ -33,6 +34,18 @@ impl RenderFeature for SkyboxFeature {
 
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let mut pass = graph.add_raster_pass("Skybox");
+        let sky_bound = if let Some(d) = sky {
+            Some((
+                d.pipeline_key,
+                pass.bind_params(SkyboxParams {
+                    sky: d.sky_buf,
+                    skybox_map: d.sky_view,
+                    skybox_sampler: d.sampler,
+                })?,
+            ))
+        } else {
+            None
+        };
         let ext_bound = if let Some(ext) = exterior {
             Some((
                 ext.pipeline_key,
@@ -48,8 +61,8 @@ impl RenderFeature for SkyboxFeature {
         pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
 
         pass.execute(move |ctx| {
-            if let Some(d) = sky.as_ref() {
-                record_sky_draw(ctx, d)?;
+            if let Some((pipe_key, ref bound)) = sky_bound {
+                record_sky_draw_bound(ctx, pipe_key, bound)?;
             }
             if let Some((pipe_key, ref bound)) = ext_bound {
                 let bindings = ctx

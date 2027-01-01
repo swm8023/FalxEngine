@@ -138,41 +138,100 @@ impl<'de> Deserialize<'de> for AssetUid {
 
 /// Well-known deterministic UIDs for built-in `/engine/...` assets.
 pub mod builtin_uids {
+    use super::super::shader_v2::ShaderDomain;
     use super::AssetUid;
 
     use std::sync::LazyLock;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct BuiltinShaderInfo {
+        pub path: &'static str,
+        pub uid: AssetUid,
+        pub domain: ShaderDomain,
+    }
+
     // Define the lookup and the public getters from the same list. Streaming
     // checks membership for each dependency, including every non-builtin UID.
     macro_rules! builtins {
-        ($($name:ident => $path:literal),+ $(,)?) => {
-            struct Builtins { $($name: AssetUid),+ }
+        (
+            shaders { $($s_name:ident => $s_path:literal : $s_domain:ident),+ $(,)? }
+            other { $($o_name:ident => $o_path:literal),+ $(,)? }
+        ) => {
+            struct Builtins {
+                $($s_name: AssetUid,)+
+                $($o_name: AssetUid,)+
+            }
 
             static IDS: LazyLock<Builtins> = LazyLock::new(|| Builtins {
-                $($name: AssetUid::deterministic("falx.engine", $path)),+
+                $($s_name: AssetUid::deterministic("falx.engine", $s_path),)+
+                $($o_name: AssetUid::deterministic("falx.engine", $o_path),)+
             });
 
-            $(pub fn $name() -> AssetUid { IDS.$name })+
+            static ALL_SHADERS: LazyLock<Vec<BuiltinShaderInfo>> = LazyLock::new(|| {
+                let ids = &*IDS;
+                vec![
+                    $(BuiltinShaderInfo {
+                        path: $s_path,
+                        uid: ids.$s_name,
+                        domain: ShaderDomain::$s_domain,
+                    }),+
+                ]
+            });
+
+            $(pub fn $s_name() -> AssetUid { IDS.$s_name })+
+            $(pub fn $o_name() -> AssetUid { IDS.$o_name })+
+
+            pub fn all_shaders() -> &'static [BuiltinShaderInfo] {
+                ALL_SHADERS.as_slice()
+            }
+
+            pub fn shader_info(uid: AssetUid) -> Option<BuiltinShaderInfo> {
+                all_shaders().iter().copied().find(|info| info.uid == uid)
+            }
 
             pub fn is_builtin(uid: AssetUid) -> bool {
                 let ids = &*IDS;
-                $(uid == ids.$name)||+
+                $(uid == ids.$s_name)||+ || $(uid == ids.$o_name)||+
             }
         };
     }
 
     builtins! {
-        lit_shader => "/engine/shaders/lit",
-        unlit_shader => "/engine/shaders/unlit",
-        shadow_shader => "/engine/shaders/shadow",
-        skybox_shader => "/engine/shaders/skybox",
-        tone_map_shader => "/engine/shaders/tone-map",
-        ui_shader => "/engine/shaders/ui",
-        default_material => "/engine/materials/default",
-        default_unlit_material => "/engine/materials/default_unlit",
-        cube_mesh => "/engine/meshes/cube",
-        plane_mesh => "/engine/meshes/plane",
-        sphere_mesh => "/engine/meshes/sphere",
+        shaders {
+            // Surface shaders
+            lit_shader => "/engine/shaders/lit" : Surface,
+            unlit_shader => "/engine/shaders/unlit" : Surface,
+            // System / pipeline shaders
+            deferred_lighting_shader => "/engine/shaders/deferred-lighting" : System,
+            shadow_shader => "/engine/shaders/shadow" : System,
+            velocity_shader => "/engine/shaders/velocity" : System,
+            skinning_shader => "/engine/shaders/skinning" : Compute,
+            light_tiles_shader => "/engine/shaders/light_tiles" : Compute,
+            skybox_shader => "/engine/shaders/skybox" : Skybox,
+            post_snapshot_shader => "/engine/shaders/post-snapshot" : PostProcess,
+            post_ao_shader => "/engine/shaders/post-ao" : PostProcess,
+            post_atmosphere_shader => "/engine/shaders/post-atmosphere" : PostProcess,
+            post_taa_shader => "/engine/shaders/post-taa" : PostProcess,
+            post_exposure_shader => "/engine/shaders/post-exposure" : PostProcess,
+            post_dof_shader => "/engine/shaders/post-dof" : PostProcess,
+            post_motion_blur_shader => "/engine/shaders/post-motion-blur" : PostProcess,
+            post_bloom_shader => "/engine/shaders/post-bloom" : PostProcess,
+            post_local_exposure_shader => "/engine/shaders/post-local-exposure" : PostProcess,
+            post_color_shader => "/engine/shaders/post-color" : PostProcess,
+            tone_map_shader => "/engine/shaders/tone-map" : PostProcess,
+            ui_shader => "/engine/shaders/ui" : Ui,
+            // Internal verification / debug shaders
+            primitive_shader => "/engine/shaders/primitive" : System,
+            texture_check_shader => "/engine/shaders/texture-check" : System,
+            compute_check_shader => "/engine/shaders/compute-check" : Compute,
+        }
+        other {
+            default_material => "/engine/materials/default",
+            default_unlit_material => "/engine/materials/default_unlit",
+            cube_mesh => "/engine/meshes/cube",
+            plane_mesh => "/engine/meshes/plane",
+            sphere_mesh => "/engine/meshes/sphere",
+        }
     }
 }
 

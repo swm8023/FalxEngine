@@ -318,28 +318,11 @@ impl ShaderMaterialHints {
             Some(Self::builtin_lit())
         } else if uid == builtin_uids::unlit_shader() {
             Some(Self::builtin_unlit())
-        } else if uid == builtin_uids::shadow_shader() {
-            Some(Self {
-                domain: ShaderDomain::System,
-                ..Default::default()
-            })
-        } else if uid == builtin_uids::skybox_shader() {
-            Some(Self {
-                domain: ShaderDomain::Skybox,
-                ..Default::default()
-            })
-        } else if uid == builtin_uids::tone_map_shader() {
-            Some(Self {
-                domain: ShaderDomain::PostProcess,
-                ..Default::default()
-            })
-        } else if uid == builtin_uids::ui_shader() {
-            Some(Self {
-                domain: ShaderDomain::Ui,
-                ..Default::default()
-            })
         } else {
-            None
+            builtin_uids::shader_info(uid).map(|info| Self {
+                domain: info.domain,
+                ..Default::default()
+            })
         }
     }
 }

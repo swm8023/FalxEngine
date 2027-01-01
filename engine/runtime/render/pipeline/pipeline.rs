@@ -13,10 +13,10 @@ use crate::foundation::{Error, Result, TargetId};
 use crate::render::DebugViewMode;
 use crate::render::draw_resources::DrawResources;
 #[cfg(test)]
-use crate::render::features::SCENE_COLOR;
+use crate::render::features::{SCENE_COLOR, pack_user_globals};
 use crate::render::features::{
     DEPTH, FrameGlobals, OFFSCREEN, PipelineExecEnv, SHADOW_DEPTH, SceneTextures, ViewBuildContext,
-    ViewPreparedData, builtin_system_shader_contracts, collect_lights, pack_user_globals, post,
+    ViewPreparedData, build_user_globals, builtin_system_shader_contracts, collect_lights, post,
     primary_scene_color_format, shadow, tiles::LightingPath, ui,
 };
 use crate::render::graph::{RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc};
@@ -467,19 +467,18 @@ impl PbrRenderer {
             None
         };
 
-        let min_ubo_align = device.capabilities().min_uniform_buffer_offset_alignment;
         let frame_slot = &mut self.frames[slot_idx];
-        frame_slot.resources.begin_frame(min_ubo_align);
+        frame_slot.resources.begin_frame();
         let animation_seconds = self.animation_seconds as f32;
         let prev_animation_seconds = self.prev_animation_seconds as f32;
-        let default_ug_bytes = pack_user_globals(
+        let default_ug = build_user_globals(
             animation_seconds,
             prev_animation_seconds,
             frame.pbr_passes[0].dt,
             frame.number,
             &frame.pbr_passes[0].global_params,
         );
-        let default_user_globals = frame_slot.resources.uniform(device, &default_ug_bytes)?;
+        let default_user_globals = frame_slot.resources.uniform_pod(device, &default_ug)?;
         let frame_globals = {
             let fb = self.cache.fallbacks();
             FrameGlobals {

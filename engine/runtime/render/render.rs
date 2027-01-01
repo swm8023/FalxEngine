@@ -26,7 +26,7 @@ pub mod sync;
 #[path = "view/view.rs"]
 pub mod view;
 
-pub use baked_light_occlusion::BakedLightOcclusion;
+pub use baked_light_occlusion::{BakedLightOccluderGpu, BakedLightOcclusion, MAX_BAKED_OCCLUDERS};
 pub use features::tiles::LightingPath;
 pub use frame::{Frame, RenderTarget, TargetKind};
 pub use post_process::{ExposureMode, PostProcessSettings, RenderQualitySettings};

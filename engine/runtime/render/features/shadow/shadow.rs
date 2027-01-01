@@ -15,7 +15,7 @@ use crate::render::graph::{
     AttachmentAccess, RenderGraph, RendererListCullPolicy, ResourceStateFlags, RgPersistentTexture,
     RgTextureDesc,
 };
-use crate::render::pbr::{PbrDrawItem, PbrPass, matrix_bytes};
+use crate::render::pbr::{PbrDrawItem, PbrPass};
 use crate::render::scene_draw::{CullFrustum, CullViewId, ObjectClip, RendererListFilter};
 use crate::render::shader::{PipelineKey, ShaderIndex, StencilMode, SystemPipelineState};
 use crate::rhi::{gfx, gpu};
@@ -569,11 +569,10 @@ impl Atlas {
             if dirty.as_ref().is_some_and(|pages| !pages[page_index]) {
                 continue;
             }
-            let mut bytes = Vec::with_capacity(80);
-            bytes.extend_from_slice(&matrix_bytes(page.matrix));
-            for c in [0_f32, 0., 0., 1.] {
-                bytes.extend_from_slice(&c.to_le_bytes());
-            }
+            let shadow_view = crate::render::features::ShadowViewGpu {
+                light_view_projection: page.matrix.to_cols_array_2d(),
+                clip_plane: [0_f32, 0., 0., 1.],
+            };
             let frustum = CullFrustum::from_view_proj(
                 page.matrix,
                 page.eye,
@@ -588,7 +587,7 @@ impl Atlas {
                 matrix: page.matrix,
                 viewport: page.viewport,
                 frustum,
-                uniform: resources.uniform(device, &bytes)?,
+                uniform: resources.uniform_pod(device, &shadow_view)?,
                 cull_view_id: None,
             });
         }

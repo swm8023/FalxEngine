@@ -4,7 +4,7 @@ use super::super::{
 };
 use crate::Result;
 use falx_runtime::fileloader::{
-    shader::{Binding, BindingKind, EffectiveBinding, Stage, effective_layout_groups},
+    shader::{Binding, BindingKind, EffectiveBinding, Stage},
     shader_v2::effective_layout_groups_v2,
 };
 use std::{
@@ -14,10 +14,6 @@ use std::{
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
-
-pub(crate) fn dx12_options(role: &str, bindings: &[Binding]) -> Options {
-    dx12_options_for_groups(&effective_layout_groups(role, bindings))
-}
 
 pub(crate) fn dx12_options_v2(role: &str, bindings: &[Binding]) -> Options {
     dx12_options_for_groups(&effective_layout_groups_v2(role, bindings))
@@ -91,10 +87,6 @@ fn dx12_options_for_groups(groups: &[Vec<EffectiveBinding>]) -> Options {
         }
     }
     options
-}
-
-pub(crate) fn spirv_options(role: &str, bindings: &[Binding]) -> naga::back::spv::Options<'static> {
-    spirv_options_for_groups(&effective_layout_groups(role, bindings))
 }
 
 pub(crate) fn spirv_options_v2(role: &str, bindings: &[Binding]) -> naga::back::spv::Options<'static> {

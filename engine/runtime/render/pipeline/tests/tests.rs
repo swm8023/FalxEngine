@@ -124,8 +124,35 @@ pub(super) fn test_shader_library() -> ShaderLibraryV2 {
 
     // Built-in StandardLit 2.0 (Forward + synthesized geometric shadow/pre_depth/velocity/planar for AlphaMask)
     let mut lit_variants = Vec::new();
-    let fwd_scope = vec!["USE_ALPHA_MASK".to_owned(), "USE_PLANAR_CLIP".to_owned()];
+    let fwd_scope = vec![
+        "USE_ALPHA_MASK".to_owned(),
+        "USE_PLANAR_CLIP".to_owned(),
+        "USE_TRANSMISSION".to_owned(),
+    ];
     let mask_scope = vec!["USE_ALPHA_MASK".to_owned()];
+    let lit_transmission_caps = crate::fileloader::shader_v2::TransmissionCaps {
+        enabled: true,
+        amount_param: Some("transmission".into()),
+        metallic_param: Some("metallic".into()),
+        metallic_texture: Some("metallic_roughness_map".into()),
+        ior_param: Some("ior".into()),
+        thickness_param: Some(crate::fileloader::shader_v2::OpticalFieldRef {
+            param: "optics_params".into(),
+            component: Some(0),
+        }),
+        attenuation_distance_param: Some(crate::fileloader::shader_v2::OpticalFieldRef {
+            param: "optics_params".into(),
+            component: Some(1),
+        }),
+        lens_radius_param: Some(crate::fileloader::shader_v2::OpticalFieldRef {
+            param: "optics_params".into(),
+            component: Some(2),
+        }),
+        dispersion_param: Some(crate::fileloader::shader_v2::OpticalFieldRef {
+            param: "optics_params".into(),
+            component: Some(3),
+        }),
+    };
     for use_mask in [false, true] {
         let mut caps = ShaderCapabilities {
             shading_model: ShadingModelId::DefaultLit,
@@ -133,31 +160,41 @@ pub(super) fn test_shader_library() -> ShaderLibraryV2 {
             ..Default::default()
         };
         caps.recompute_fallback_gates(false);
-        for planar_clip in [false, true] {
-            let vals = BTreeMap::from([
-                ("USE_ALPHA_MASK".into(), VariantValue::Bool(use_mask)),
-                ("USE_PLANAR_CLIP".into(), VariantValue::Bool(planar_clip)),
-            ]);
-            lit_variants.push(CompiledVariant {
-                pass: "forward".into(),
-                role: "forward_opaque".into(),
-                variant_key_hash: compute_variant_key_hash("forward", &vals, Some(&fwd_scope)),
-                values: vals,
-                bindings: vec![
-                    mk_b(0, 0, "view", BindingKind::Uniform),
-                    mk_b(0, 1, "shadow_map", BindingKind::DepthTexture2D),
-                    mk_b(0, 2, "shadow_sampler", BindingKind::ComparisonSampler),
-                    mk_b(0, 12, "user_globals", BindingKind::Uniform),
-                    mk_b(1, 0, "materials", ro_storage),
-                    mk_b(1, 1, "albedo_map", BindingKind::Texture2D),
-                    mk_b(2, 0, "objects", ro_storage),
-                    mk_b(2, 1, "lightmap", BindingKind::Texture2D),
-                    mk_b(2, 2, "planar_color", BindingKind::Texture2D),
-                ],
-                stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
-                capabilities: caps.clone(),
-                default_render_state: MaterialRenderState::default(),
-            });
+        for use_transmission in [false, true] {
+            let mut fwd_caps = caps.clone();
+            if use_transmission {
+                fwd_caps.transmission = lit_transmission_caps.clone();
+            }
+            for planar_clip in [false, true] {
+                let vals = BTreeMap::from([
+                    ("USE_ALPHA_MASK".into(), VariantValue::Bool(use_mask)),
+                    ("USE_PLANAR_CLIP".into(), VariantValue::Bool(planar_clip)),
+                    (
+                        "USE_TRANSMISSION".into(),
+                        VariantValue::Bool(use_transmission),
+                    ),
+                ]);
+                lit_variants.push(CompiledVariant {
+                    pass: "forward".into(),
+                    role: "forward_opaque".into(),
+                    variant_key_hash: compute_variant_key_hash("forward", &vals, Some(&fwd_scope)),
+                    values: vals,
+                    bindings: vec![
+                        mk_b(0, 0, "view", BindingKind::Uniform),
+                        mk_b(0, 1, "shadow_map", BindingKind::DepthTexture2D),
+                        mk_b(0, 2, "shadow_sampler", BindingKind::ComparisonSampler),
+                        mk_b(0, 12, "user_globals", BindingKind::Uniform),
+                        mk_b(1, 0, "materials", ro_storage),
+                        mk_b(1, 1, "albedo_map", BindingKind::Texture2D),
+                        mk_b(2, 0, "objects", ro_storage),
+                        mk_b(2, 1, "lightmap", BindingKind::Texture2D),
+                        mk_b(2, 2, "planar_color", BindingKind::Texture2D),
+                    ],
+                    stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+                    capabilities: fwd_caps.clone(),
+                    default_render_state: MaterialRenderState::default(),
+                });
+            }
         }
         let mask_vals = BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(use_mask))]);
         lit_variants.push(CompiledVariant {
@@ -243,6 +280,7 @@ pub(super) fn test_shader_library() -> ShaderLibraryV2 {
         default_keywords: BTreeMap::from([
             ("USE_ALPHA_MASK".into(), VariantValue::Bool(false)),
             ("USE_PLANAR_CLIP".into(), VariantValue::Bool(false)),
+            ("USE_TRANSMISSION".into(), VariantValue::Bool(false)),
         ]),
         variants: lit_variants,
         ..Default::default()

@@ -8,7 +8,7 @@ use super::{
     features::PipelineExecEnv,
     graph::{
         BufferTag, GpuUniform, PassBuilder, RenderGraph, ResourceStateFlags as State,
-        RgBufferSlice, RgHandle, RgPassParams, SystemShaderContract,
+        RgBufferSubSlice, RgHandle, RgPassParams, SystemShaderContract,
     },
     pbr::PbrDrawItem,
     resource::{GpuMesh, GpuMorphData, SharedGpuMesh},
@@ -62,8 +62,8 @@ struct SkinningParams {
     palette: RgHandle<BufferTag>,
     #[rg(storage_write, name = "deformed")]
     deformed: RgHandle<BufferTag>,
-    #[rg(uniform_pod = SkinDispatchParamsGpu, name = "params")]
-    params: gfx::Buffer,
+    #[rg(uniform_slice_pod = SkinDispatchParamsGpu, name = "params")]
+    params: RgBufferSubSlice,
     #[rg(storage_read, name = "morph_offsets")]
     morph_offsets: RgHandle<BufferTag>,
     #[rg(storage_read, name = "morph_deltas")]
@@ -934,21 +934,18 @@ pub(crate) fn schedule<'g, 'e>(
 
     let mut scope = graph.scope("Skinning");
     let mut source_handles: HashMap<usize, RgHandle<BufferTag>> = HashMap::new();
-    let mut unique_sources: Vec<RgHandle<BufferTag>> = Vec::new();
     macro_rules! import_ro {
         ($label:expr, $buf:expr, $size:expr) => {{
             let buf = $buf;
             let key = buf.resource_key();
             *source_handles.entry(key).or_insert_with(|| {
-                let handle = scope.import_buffer(
+                scope.import_buffer(
                     $label,
                     buf,
                     $size,
                     State::SHADER_READ_CS,
                     State::SHADER_READ_CS,
-                );
-                unique_sources.push(handle);
-                handle
+                )
             })
         }};
     }
@@ -1030,36 +1027,28 @@ pub(crate) fn schedule<'g, 'e>(
     update_live_gpu_bytes(&mut frame.next);
 
     let mut pass = scope.add_compute_pass("Skinning");
-    let params_read = pass.read_buffer(params_handle, State::UNIFORM_BUFFER);
-    let mut read_tokens = HashMap::with_capacity(unique_sources.len());
-    for handle in unique_sources {
-        read_tokens.insert(handle, pass.read_buffer(handle, State::SHADER_READ_CS));
-    }
-    let palette_read = read_tokens[&palette_handle];
-    let morph_weights_read = read_tokens[&morph_weights_handle];
     struct ExecDispatch {
-        vertices: super::graph::RgRead<BufferTag>,
-        influences: super::graph::RgRead<BufferTag>,
-        morph_offsets: super::graph::RgRead<BufferTag>,
-        morph_deltas: super::graph::RgRead<BufferTag>,
-        deformed: super::graph::RgWrite<BufferTag>,
-        params_offset: u64,
+        bound: SkinningParamsBound,
         groups: u32,
     }
     let mut exec_jobs = Vec::with_capacity(prepared.len());
     for job in prepared {
-        let vertices = read_tokens[&job.vertices];
-        let influences = read_tokens[&job.influences];
-        let morph_offsets = read_tokens[&job.morph_offsets];
-        let morph_deltas = read_tokens[&job.morph_deltas];
-        let deformed = pass.write_buffer(job.deformed, State::STORAGE_WRITE_CS);
+        let bound = pass.bind_params(SkinningParams {
+            vertices: job.vertices,
+            influences: job.influences,
+            palette: palette_handle,
+            deformed: job.deformed,
+            params: RgBufferSubSlice {
+                handle: params_handle,
+                offset: job.params_offset,
+                size: params_stride,
+            },
+            morph_offsets: job.morph_offsets,
+            morph_deltas: job.morph_deltas,
+            morph_weights: morph_weights_handle,
+        })?;
         exec_jobs.push(ExecDispatch {
-            vertices,
-            influences,
-            morph_offsets,
-            morph_deltas,
-            deformed,
-            params_offset: job.params_offset,
+            bound,
             groups: job.groups,
         });
     }
@@ -1067,35 +1056,9 @@ pub(crate) fn schedule<'g, 'e>(
     pass.execute(move |ctx| {
         let mut bind_groups = Vec::with_capacity(exec_jobs.len());
         for job in &exec_jobs {
-            let bindings = ctx.build_named_bind_group(
-                |env| {
-                    let (_, layout, reflection) = env.pipelines.compute_entry(&skin_key)?;
-                    Ok((layout, reflection))
-                },
-                |res, _env, binder| {
-                    let vertices = res.buffer_read(job.vertices)?;
-                    let influences = res.buffer_read(job.influences)?;
-                    let palette = res.buffer_read(palette_read)?;
-                    let deformed = res.buffer_write(job.deformed)?;
-                    let params_base = res.buffer_read(params_read)?;
-                    let morph_offsets = res.buffer_read(job.morph_offsets)?;
-                    let morph_deltas = res.buffer_read(job.morph_deltas)?;
-                    let morph_weights = res.buffer_read(morph_weights_read)?;
-                    let params_slice = RgBufferSlice {
-                        buffer: params_base.buffer.clone(),
-                        offset: params_base.offset + job.params_offset,
-                        size: params_stride,
-                    };
-                    binder.bind_buffer_slice("vertices", vertices);
-                    binder.bind_buffer_slice("influences", influences);
-                    binder.bind_buffer_slice("palette", palette);
-                    binder.bind_buffer_slice("deformed", deformed);
-                    binder.bind_buffer_slice("params", &params_slice);
-                    binder.bind_buffer_slice("morph_offsets", morph_offsets);
-                    binder.bind_buffer_slice("morph_deltas", morph_deltas);
-                    binder.bind_buffer_slice("morph_weights", morph_weights);
-                    Ok(())
-                },
+            let bindings = ctx.build_params_bind_group_with::<SkinningParams, _>(
+                &job.bound,
+                |env| env.pipelines.compute(&skin_key)?.group0(),
             )?;
             bind_groups.push(bindings);
         }

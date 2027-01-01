@@ -517,6 +517,14 @@ pub fn prepare_shader(
         }
     })?;
     let source_path = resolve_rel(&req.manifest_path, &header.source);
+    if !source_path.ends_with(".wesl") {
+        return Err(ShaderCompileDiagnostic {
+            file: req.manifest_path.clone(),
+            line: 1,
+            column: 1,
+            message: format!("shader source '{source_path}' must use the .wesl extension"),
+        });
+    }
     let wesl_text = read_text(root, sources, &source_path).map_err(|e| {
         ShaderCompileDiagnostic {
             file: source_path.clone(),

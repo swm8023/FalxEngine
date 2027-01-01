@@ -109,7 +109,7 @@ impl RenderFeature for PostPreAoFeature {
                 params: params_buf.clone(),
                 depth_tex: depth,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&ao_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&ao_key),
         )?;
         common::add_fullscreen_pass(
             &mut scoped,
@@ -120,7 +120,7 @@ impl RenderFeature for PostPreAoFeature {
                 depth_tex: depth,
                 src: visibility,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&denoise_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&denoise_key),
         )
     }
 }
@@ -185,7 +185,7 @@ impl RenderFeature for FogFeature {
             "FogScatter",
             scatter,
             atmosphere(),
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&scatter_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&scatter_key),
         )?;
 
         let local_scatter = if local {
@@ -207,7 +207,7 @@ impl RenderFeature for FogFeature {
                     fog_view: view_data.primary_view_buf.clone(),
                     tiles: FogTiles,
                 },
-                move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&key),
+                move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&key),
             )?;
             Some(tex)
         } else {
@@ -338,7 +338,7 @@ impl RenderFeature for TemporalFeature {
                 velocity,
                 history: RgTextureOrExternal::from_option(chain.old_taa, &globals.black_view),
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&taa_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&taa_key),
         )?;
         scoped.blackboard_mut().require_mut::<PostChainState>()?.color = taa_out;
         Ok(())
@@ -386,7 +386,7 @@ impl RenderFeature for AutoExposureFeature {
             "ExposureHistogram",
             bins,
             PostHistogramParams { src: chain.color },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&hist_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&hist_key),
         )?;
 
         let adapt = create_post_tex(&mut scoped, "Post_adapt", [1, 1]);
@@ -400,7 +400,7 @@ impl RenderFeature for AutoExposureFeature {
                 src: bins,
                 aux: RgTextureOrExternal::from_option(chain.old_adapt, &globals.white_view),
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&adapt_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&adapt_key),
         )?;
         scoped
             .blackboard_mut()
@@ -459,7 +459,7 @@ impl RenderFeature for DepthOfFieldFeature {
                 src: chain.color,
                 depth_tex: depth,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&lens_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&lens_key),
         )?;
 
         let bokeh = create_post_tex(&mut scoped, "Post_bokeh", h);
@@ -472,7 +472,7 @@ impl RenderFeature for DepthOfFieldFeature {
                 post_sampler: globals.clamp_sampler.clone(),
                 src: lens,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&bokeh_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&bokeh_key),
         )?;
 
         let focused = create_post_tex(&mut scoped, "Post_focused", view.size);
@@ -487,7 +487,7 @@ impl RenderFeature for DepthOfFieldFeature {
                 depth_tex: depth,
                 aux: bokeh,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&dof_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&dof_key),
         )?;
         scoped.blackboard_mut().require_mut::<PostChainState>()?.color = focused;
         Ok(())
@@ -539,7 +539,7 @@ impl RenderFeature for MotionBlurFeature {
                 depth_tex: depth,
                 velocity,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&motion_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&motion_key),
         )?;
         scoped.blackboard_mut().require_mut::<PostChainState>()?.color = motion_out;
         Ok(())
@@ -599,7 +599,7 @@ impl RenderFeature for BloomFeature {
                     &globals.white_view,
                 ),
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&bright_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&bright_key),
         )?;
 
         let quarter = create_post_tex(&mut scoped, "Post_quarter", q);
@@ -611,7 +611,7 @@ impl RenderFeature for BloomFeature {
                 post_sampler: globals.clamp_sampler.clone(),
                 src: bright,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&down_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&down_key),
         )?;
 
         let eighth = create_post_tex(&mut scoped, "Post_eighth", e);
@@ -623,7 +623,7 @@ impl RenderFeature for BloomFeature {
                 post_sampler: globals.clamp_sampler.clone(),
                 src: quarter,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&down_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&down_key),
         )?;
 
         let up_quarter = create_post_tex(&mut scoped, "Post_up", q);
@@ -637,7 +637,7 @@ impl RenderFeature for BloomFeature {
                 src: eighth,
                 aux: quarter,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&up_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&up_key),
         )?;
 
         let glow = create_post_tex(&mut scoped, "Post_glow", h);
@@ -651,7 +651,7 @@ impl RenderFeature for BloomFeature {
                 src: up_quarter,
                 aux: bright,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&up_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&up_key),
         )?;
 
         scoped
@@ -710,7 +710,7 @@ impl RenderFeature for LocalExposureFeature {
                     &globals.white_view,
                 ),
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&moments_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&moments_key),
         )?;
 
         let guided = create_post_tex(&mut scoped, "Post_guided", half(q));
@@ -723,7 +723,7 @@ impl RenderFeature for LocalExposureFeature {
                 post_sampler: globals.clamp_sampler,
                 src: moments,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&guided_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&guided_key),
         )?;
 
         scoped
@@ -779,7 +779,7 @@ impl RenderFeature for ColorFeature {
                 glow: RgTextureOrExternal::from_option(chain.bloom_glow, &globals.black_view),
                 aux: RgTextureOrExternal::from_option(chain.local_guided, &globals.black_view),
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&color_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&color_key),
         )?;
         scoped.blackboard_mut().require_mut::<PostChainState>()?.color = display;
         Ok(())
@@ -824,7 +824,7 @@ impl RenderFeature for FinalFeature {
                 post_sampler: globals.clamp_sampler,
                 src: chain.color,
             },
-            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&final_key),
+            move |env: &PipelineExecEnv<'_>| env.pipelines.graphics_groups(&final_key),
         )
     }
 }

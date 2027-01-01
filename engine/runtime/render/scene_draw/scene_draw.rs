@@ -1,5 +1,5 @@
 //! Scene drawing scheduler: coarse culling, `RendererListFilter`, platform-adaptive 64-bit
-//! `SortKey`, `ObjectUniformSlab` dynamic offsets, compact `DrawItem`s, and `RendererListSystem`.
+//! `SortKey`, persistent `Object` SSBO storage, compact `DrawItem`s, and `RendererListSystem`.
 //!
 //! Unidirectional dependency boundary:
 //! `rhi` <- `render/graph` <- `render/scene_draw` <- `render/features` <- `render/pipeline`.
@@ -29,10 +29,10 @@ pub use object_storage::{
     DEFAULT_OBJECT_RETIRE_IDLE_FRAMES, DRAW_INSTANCE_BYTES, DRAW_INSTANCE_VERTEX_ATTRS,
     DRAW_INSTANCE_VERTEX_LAYOUT, DrawInstance, DrawInstanceBuffer,
     OBJECT_FLAG_DUAL_STATE_LIGHTMAP, OBJECT_FLAG_PREV_TRANSFORM_VALID, OBJECT_FLAG_RECEIVE_SHADOW,
-    OBJECT_FLAG_STANDARD_VERTEX_PATH, OBJECT_UNIFORM_BYTES, ObjectBindGroupCache,
-    ObjectStorageBindGroupCache, ObjectStorageKey, ObjectUniformData, ObjectUniformSlab,
+    OBJECT_FLAG_STANDARD_VERTEX_PATH, OBJECT_UNIFORM_BYTES, ObjectGpu,
+    ObjectStorageBindGroupCache, ObjectStorageKey, ObjectUniformData,
     PREV_POSITION_VERTEX_ATTRS, PREV_POSITION_VERTEX_LAYOUT, PersistentObjectStorage,
-    align_object_stride, pack_object_flags,
+    pack_object_flags,
 };
 pub use parallel::ParallelRunner;
 pub use registry::{
@@ -391,49 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn object_uniform_slab_aligns_offsets_grows_and_caches_object_bind_groups() {
-        let device = FakeDevice::default_wgpu_like();
-        let align = device.capabilities().min_uniform_buffer_offset_alignment;
-        let mut slab = ObjectUniformSlab::new(align);
-        assert_eq!(slab.stride(), 256);
-
-        slab.begin_frame(align);
-        let mut offsets = Vec::new();
-        for i in 0..80 {
-            let mut data = ObjectUniformData::default();
-            data.flags_bits = i as u32;
-            let off = slab.push(&data).unwrap();
-            assert_eq!(off % align, 0);
-            offsets.push(off);
-        }
-        assert_eq!(offsets[0], 0);
-        assert_eq!(offsets[1], 256);
-        assert_eq!(offsets[79], 79 * 256);
-
-        let buf = slab.flush(&device).unwrap().expect("slab gpu buffer");
-        assert!(slab.capacity_slots() >= 80);
-        assert_eq!(slab.capacity_slots(), 128); // grew from 64 -> 128
-
-        let layout = device
-            .bind_group_layout(&[gpu::BindingLayoutEntry::new(
-                0,
-                gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT,
-                gpu::BindingKind::Uniform,
-            )
-            .with_dynamic_offset()])
-            .unwrap();
-        let mut group_cache = ObjectBindGroupCache::default();
-        let g1 = group_cache
-            .get_or_create_object_only(&device, &layout, &buf, slab.stride())
-            .unwrap();
-        let g2 = group_cache
-            .get_or_create_object_only(&device, &layout, &buf, slab.stride())
-            .unwrap();
-        assert!(g1.same_resource(&g2));
-        assert_eq!(group_cache.len(), 1);
-    }
-
-    #[test]
     fn filter_predicates_and_renderer_list_system_build_only_alive_lists() {
         let frustum = perspective_frustum([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], None);
         let cull = CullResult {
@@ -590,23 +547,22 @@ mod tests {
     }
 
     #[test]
-    fn indexed_draw_submitter_records_dynamic_offsets_and_deduplicates_material_group() {
+    fn indexed_draw_submitter_deduplicates_material_and_object_groups() {
         let device = FakeDevice::default_wgpu_like();
         let layout0 = device.bind_group_layout(&[]).unwrap();
         let layout1 = device
             .bind_group_layout(&[gpu::BindingLayoutEntry::new(
                 0,
                 gpu::ShaderStages::FRAGMENT,
-                gpu::BindingKind::Uniform,
+                gpu::BindingKind::Storage { read_only: true },
             )])
             .unwrap();
         let layout2 = device
             .bind_group_layout(&[gpu::BindingLayoutEntry::new(
                 0,
                 gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT,
-                gpu::BindingKind::Uniform,
-            )
-            .with_dynamic_offset()])
+                gpu::BindingKind::Storage { read_only: true },
+            )])
             .unwrap();
         let vs_mod = device
             .create_shader_module(&gpu::ShaderModuleDesc {
@@ -634,7 +590,7 @@ mod tests {
                 samples: 1,
             })
             .unwrap();
-        let mat_buf = device.buffer(256, gpu::BufferUsage::UNIFORM).unwrap();
+        let mat_buf = device.buffer(256, gpu::BufferUsage::STORAGE).unwrap();
         let mat_group = device
             .bind_group(
                 &layout1,
@@ -644,28 +600,39 @@ mod tests {
                 }],
             )
             .unwrap();
-        let slab_buf = device.buffer(1024, gpu::BufferUsage::UNIFORM).unwrap();
+        let obj_buf = device.buffer(1024, gpu::BufferUsage::STORAGE).unwrap();
         let obj_group = device
             .bind_group(
                 &layout2,
                 &[gpu::BindingEntry {
                     binding: 0,
-                    resource: gpu::Binding::BufferSlice {
-                        buffer: &slab_buf,
-                        offset: 0,
-                        size: Some(512),
-                    },
+                    resource: gpu::Binding::Buffer(&obj_buf),
                 }],
             )
             .unwrap();
         let vb = device.buffer(128, gpu::BufferUsage::VERTEX).unwrap();
         let ib = device.buffer(64, gpu::BufferUsage::INDEX).unwrap();
+        let mut inst_buf = DrawInstanceBuffer::default();
+        inst_buf.begin_frame();
+        let s0 = inst_buf
+            .push(DrawInstance {
+                object_index: 0,
+                material_index: 1,
+            })
+            .unwrap();
+        let s1 = inst_buf
+            .push(DrawInstance {
+                object_index: 1,
+                material_index: 1,
+            })
+            .unwrap();
+        let draw_instances = inst_buf.flush(&device).unwrap();
 
         let compiled = CompiledRendererList {
             pipelines: vec![pso],
             material_groups: vec![mat_group],
             object_groups: vec![obj_group],
-            draw_instances: None,
+            draw_instances,
             active_shading_models: 0,
             payload: DrawPayload::Indexed(vec![
                 DrawItem {
@@ -673,7 +640,7 @@ mod tests {
                     pipeline_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
-                    binding_mode: DrawBindingMode::LegacyUniform { object_offset: 0 },
+                    binding_mode: DrawBindingMode::Storage { instance_slot: s0 },
                     stencil_ref: None,
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb.clone(),
@@ -691,7 +658,7 @@ mod tests {
                     pipeline_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
-                    binding_mode: DrawBindingMode::LegacyUniform { object_offset: 512 },
+                    binding_mode: DrawBindingMode::Storage { instance_slot: s1 },
                     stencil_ref: None,
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb,
@@ -723,21 +690,22 @@ mod tests {
             panic!("expected render pass");
         };
         let mut g1_binds = 0;
-        let mut g2_offsets = Vec::new();
-        let mut draws = 0;
+        let mut g2_binds = 0;
+        let mut instance_ranges = Vec::new();
         for cmd in commands {
             match cmd {
                 gpu::RenderCommand::Binding(1, _, _) => g1_binds += 1,
                 gpu::RenderCommand::Binding(2, _, offs) => {
-                    g2_offsets.push(offs.as_slice().to_vec())
+                    assert!(offs.is_empty());
+                    g2_binds += 1;
                 }
-                gpu::RenderCommand::DrawIndexed(_, _, _) => draws += 1,
+                gpu::RenderCommand::DrawIndexed(_, _, inst) => instance_ranges.push(inst.clone()),
                 _ => {}
             }
         }
         assert_eq!(g1_binds, 1, "Group 1 material bind must deduplicate across identical materials");
-        assert_eq!(g2_offsets, vec![vec![0], vec![512]]);
-        assert_eq!(draws, 2);
+        assert_eq!(g2_binds, 1, "Group 2 storage bind must deduplicate across identical object buffers");
+        assert_eq!(instance_ranges, vec![0..1, 1..2]);
     }
 
     #[test]
@@ -922,14 +890,6 @@ mod tests {
                 gpu::BindingKind::Storage { read_only: true },
             )])
             .unwrap();
-        let layout2_legacy = device
-            .bind_group_layout(&[gpu::BindingLayoutEntry::new(
-                0,
-                gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT,
-                gpu::BindingKind::Uniform,
-            )
-            .with_dynamic_offset()])
-            .unwrap();
 
         let vs_mod = device
             .create_shader_module(&gpu::ShaderModuleDesc {
@@ -969,25 +929,10 @@ mod tests {
                 samples: 1,
             })
             .unwrap();
-        let pso_legacy = device
-            .graphics_pipeline(&gpu::GraphicsPipelineDesc {
-                label: "legacy_pso",
-                vertex: stage,
-                fragment: None,
-                layout: &[layout0.clone(), layout1_storage.clone(), layout2_legacy.clone()],
-                vertex_buffers: &[],
-                topology: gfx::Topology::TriangleList,
-                cull: gfx::CullMode::Back,
-                colors: &[],
-                depth: None,
-                samples: 1,
-            })
-            .unwrap();
 
         let g0 = device.bind_group(&layout0, &[]).unwrap();
         let g1_shared = device.bind_group(&layout1_storage, &[]).unwrap();
         let g2_storage = device.bind_group(&layout2_storage, &[]).unwrap();
-        let g2_legacy = device.bind_group(&layout2_legacy, &[]).unwrap();
         let vb = device.buffer(128, gpu::BufferUsage::VERTEX).unwrap();
         let ib = device.buffer(64, gpu::BufferUsage::INDEX).unwrap();
 
@@ -1024,9 +969,9 @@ mod tests {
             base_vertex: 0,
         };
         let compiled = CompiledRendererList {
-            pipelines: vec![pso_storage, pso_legacy],
+            pipelines: vec![pso_storage],
             material_groups: vec![g1_shared],
-            object_groups: vec![g2_storage, g2_legacy],
+            object_groups: vec![g2_storage],
             draw_instances,
             active_shading_models: 0,
             payload: DrawPayload::Indexed(vec![
@@ -1055,15 +1000,6 @@ mod tests {
                     object_group_idx: 0,
                     binding_mode: DrawBindingMode::Storage { instance_slot: s2 },
                     stencil_ref: None,
-                    geometry: geom.clone(),
-                },
-                DrawItem {
-                    sort_key: 4,
-                    pipeline_idx: 1,
-                    material_group_idx: Some(0),
-                    object_group_idx: 1,
-                    binding_mode: DrawBindingMode::LegacyUniform { object_offset: 512 },
-                    stencil_ref: None,
                     geometry: geom,
                 },
             ]),
@@ -1072,14 +1008,14 @@ mod tests {
         let mut encoder = device.encoder();
         {
             let mut pass = encoder.render_pass(gpu::RenderPassDesc {
-                label: "StorageAndLegacyMix",
+                label: "StorageBatch",
                 colors: &[],
                 depth: None,
             });
             let count = IndexedDrawSubmitter
                 .submit_with_group0(&mut pass, &compiled, Some(&g0))
                 .unwrap();
-            assert_eq!(count, 4);
+            assert_eq!(count, 3);
         }
         device.queue().submit(vec![encoder.finish()]).unwrap();
         device.validate_last_submission_bind_groups().unwrap();
@@ -1106,9 +1042,8 @@ mod tests {
         assert_eq!(g0_binds, 1, "@group(0) must bind strictly once");
         assert_eq!(slot1_binds, 1, "Vertex Slot 1 DrawInstanceBuffer must bind strictly once");
         assert_eq!(g1_binds, 1, "shared @group(1) must bind strictly once");
-        // First 3 storage draws share 1 @group(2) bind with empty offsets; 4th legacy draw switches to [512].
-        assert_eq!(g2_binds, vec![Vec::<u32>::new(), vec![512]]);
-        assert_eq!(instance_ranges, vec![0..1, 1..2, 2..3, 0..1]);
+        assert_eq!(g2_binds, vec![Vec::<u32>::new()]);
+        assert_eq!(instance_ranges, vec![0..1, 1..2, 2..3]);
     }
 
     #[test]
