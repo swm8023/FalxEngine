@@ -79,6 +79,8 @@ Application                           整个应用
 | `ChildOf`、`Children` | 从子到父和从父到子。场景模块把 `ChildOf` 也导出为 `Parent` |
 | `MeshRenderer` | 16 B，保存模型句柄、命名槽覆盖索引、阴影开关和渲染层掩码 |
 | `Lightmap`、`PlanarReflection` | 光照贴图与平面反射各自可选。脚本可以单独查询、增删或替换 |
+| `RenderCustomData` | 独立可选 32 B 固定列（`falx.render_custom_data`，`[[f32; 4]; 2]`），未挂载实体 0 字节开销。直接写入 `Object.custom_data` 而不破坏连续 Draw GPU 实例合批；编辑器按 Shader `@custom_data` 渲染中文控件，与玩法 `set_entity_custom_data` 共用同一组件 |
+| `PostProcessStack` | 独立可选相机/视图组件（`falx.post_process_stack`），按序挂载自定义 `eval_post` 后处理材质条目（`{ material, weight, enabled }`），与 Volume `custom_post` 合并求值 |
 | `StreamingActivity` | 有流送条件时用 1 B 合并关卡、源域和数据层的阻塞位。普通实体无需额外标记 |
 | `WorldBounds` | 选档使用的世界球，中心和半径共 16 B。`FixedBounds` 指定固定球。分区用的 AABB 独立保留 |
 | `Lod` | 规则槽和代际、范围和距离倍率。单档且没有范围和分组的模型跳过选档 |
@@ -212,9 +214,9 @@ Application                           整个应用
 
 **增量传输仍有遍历成本。** 传播会走访层级，提取会遍历各类匹配组件再看 Tick。[绘制快照](../../../engine/runtime/render/sync.rs#L375)在静止帧可以共享同一份 `Arc`，一旦可绘制对象变化，重建时会重新遍历网格。空的两张清单也不代表没有相机、UI 或绘制工作。
 
-### 换材质和修改材质的区别
+### 换材质、修改材质与逐实体参数覆写
 
-给球从红材质换到蓝材质时，编辑器更新实体的命名槽覆盖，玩法也可用 `InstanceMaterialOverrides` 临时指定。`material_demand` 解析当前档实际使用的槽并取得新资源，`commit_bindings` 在就绪后切换绑定，渲染提取再发出 `UpsertMesh`。如果仍引用红材质，只把红色调深，[AssetStore](../../../engine/runtime/scene/assets.rs)会原位更新对应槽位、递增版本。共享该句柄的物体都能读到新内容。[缓存](../../../engine/runtime/render/resource/resource.rs)按版本更新，网格数据到达时还会更新世界空间包围盒。
+给球从红材质换到蓝材质时，编辑器更新实体的命名槽覆盖，玩法也可用 `InstanceMaterialOverrides` 临时指定。`material_demand` 解析当前档实际使用的槽并取得新资源，`commit_bindings` 在就绪后切换绑定，渲染提取再发出 `UpsertMesh`。如果仍引用红材质，只把红色调深，[AssetStore](../../../engine/runtime/scene/assets.rs)会原位更新对应槽位、递增版本，共享该句柄的物体都能读到新内容（编辑器嵌入修改共享材质时会弹出提示并支持一键派生稀疏子材质）。需要给单个实体做高频或轻量参数差异（如色偏、受击闪白、随机相移）时，优先给实体挂载 32 B 的 `RenderCustomData`（仅刷新对应 `Object.custom_data` 槽位，不新建材质、不破坏连续 Draw 合批）；需要运行时独立修改完整材质参数或贴图时使用 RAII 强校验 `DynamicMaterial`（`MaterialInstanceHandle`），对象释放时帧末同步自动回收 CPU 槽位与 GPU `MaterialHeap` 块。[缓存](../../../engine/runtime/render/resource/resource.rs)按版本更新，网格数据到达时还会更新世界空间包围盒。
 
 ## 6. 写玩法和 UI 时能做什么
 

@@ -1,4 +1,4 @@
-> 摘要：在 FalxEngine 用解耦的 Volume 核心与 8 个模块化后处理参数组（配合 7 项项目画质开关）组合昼夜轨道、天气和空间影响，通过 `TargetRegistry` 与 `LightProfile` 绑定光源、姿态和环境组件，采用单次发布、仿射缓存与零重绑机制保障高性能。
+> 摘要：在 FalxEngine 用解耦的 Volume 核心、8 项项目画质开关、8 个原生后处理参数组、自定义 `eval_post` 后处理（`custom_post` + Camera `falx.post_process_stack`）与命名化全局参数集（`settings/shader_globals.toml` → `shader_globals` / `falx::globals`）组合昼夜轨道、天气和空间影响，通过 `VolumeTarget::View` 视图混合、`TargetRegistry` 与 `LightProfile` 绑定光源、姿态和环境组件，并由统一 `PropertySheet` 编辑器控件与单次发布、仿射缓存、零重绑机制保障体验与性能。
 # Volume 与 ECS 参数绑定
 
 ## 从一盏路灯开始
@@ -12,12 +12,12 @@
 
 基础强度 60 和 120 乘以 0.5 后分别为 30 和 60。连续帧都从当帧基础组件出发，暂停时不会再乘一次。玩法直接修改实体的基础组件 `Light.intensity`（例如乘以 0.5），当帧绑定会基于新的基础强度自动重算 `Resolved<Light>`，恢复基础强度即回到当前环境结果（已移除专用的 `volume_light_scale` 接口）。
 
-## 画质开关与 8 个模块化后处理 Volume 组
+## 画质开关、后处理 Volume 组与命名全局着色器参数
 
-渲染后处理的 72 个参数按职责拆分为两层，互不重叠且无遗漏：
+渲染后处理与全局着色器环境参数按职责分为四层，互不重叠且边界清晰：
 
-- **项目画质与管线开关（7 项，[`RenderQualitySettings`](../../../engine/runtime/render/post_process.rs)）**：保存在 `settings/render.toml` 的 `[post_process]` 并由编辑器「项目设置 → 渲染」维护，仅包含 `taa`、`history_weight`、`taa_reactivity`、`ao`、`ao_full_res`、`ssr`、`motion_blur`。反序列化默认宽容忽略旧版大气/色调键。
-- **8 个独立原生后处理 Volume 组（65 项，[`render_params/post_process.rs`](../../../engine/runtime/environment/render_params/post_process.rs)）**：所有视觉与艺术参数均在 Volume Profile 中按需启用，未覆盖字段直接回退至各自 `Definition` 默认值（不再做 `world.post_process` 全局基线桥接）：
+- **项目画质与管线开关（8 项，[`RenderQualitySettings`](../../../engine/runtime/render/post_process.rs)）**：保存在 `settings/render.toml` 的 `[post_process]` 并由编辑器「项目设置 → 渲染」维护，包含 `taa`、`history_weight`、`taa_reactivity`、`ao`、`ao_full_res`、`ssr`、`ssr_full_res`（独立 `SsrFeature` 全分辨率开关，默认半分辨率）、`motion_blur`。反序列化默认宽容忽略旧版大气/色调键。
+- **8 个独立原生后处理 Volume 组（65 项，[`render_params/post_process.rs`](../../../engine/runtime/environment/render_params/post_process.rs)）**：保持硬编码快路径，所有视觉与艺术参数均在 Volume Profile 中按需启用，未覆盖字段直接回退至各自 `Definition` 默认值（不再做 `world.post_process` 全局基线桥接）：
   - `fog`（`engine.post_fog`，10 字段）：体积雾、光束、浮尘与室外雾。
   - `exposure`（`engine.post_exposure`，13 字段）：曝光模式、自动/手动曝光与局部曝光。
   - `color_grading`（`engine.post_color_grading`，10 字段）：胶片色调映射、白平衡与全局调色。
@@ -26,8 +26,10 @@
   - `lens`（`engine.post_lens`，18 字段）：快门/运动模糊参数、镜头光晕、暗角、色差、颗粒与锐化。
   - `ao`（`engine.post_ao`，2 字段）：`ao_strength`、`ao_radius`，受画质开关 `ao` 门控。
   - `ssr`（`engine.post_ssr`，2 字段）：`ssr_strength`、`ssr_distance`，受画质开关 `ssr` 门控；`motion_blur` 开关同样门控 `lens` 中的 `shutter`/`max_trail`。
+- **自定义 `eval_post` 后处理（`custom_post` / `engine.post_custom` 与 Camera `falx.post_process_stack`）**（[render_params.rs](../../../engine/runtime/environment/render_params.rs)、[effects.rs](../../../engine/runtime/render/features/post/effects.rs)）：Volume Profile 可在 `custom_post` 组中挂载最多 4 槽 `domain(post_process)` 材质，并按 `VolumeTarget::View` 空间/天气/TOD 混合 `weight` 与标量/颜色覆写；相机实体也可通过独立可选组件 `falx.post_process_stack` 挂载固定后处理栈。运行时由 `CustomPostFeature` 合并两者，在 `BeforeTransparency` / `BeforeTonemap` / `AfterTonemap` 三个注入点按 `post_order` 链式执行，`weight <= 0` 的条目自动跳过零开销。
+- **命名化全局参数集（`settings/shader_globals.toml` → `shader_globals` / `engine.shader_globals`）**（[shader_globals.rs](../../../engine/runtime/environment/shader_globals.rs)）：工程在 `settings/shader_globals.toml` 中声明的命名环境因子（如雨湿、积雪、全局风场、昼夜发光，支持 `f32`/`vec2`/`vec3`/`vec4`/`color`，打包映射进 `UserGlobals.custom[0..8]` 128 B 空间，零新增绑定槽）会自动注册为 Volume 的 `shader_globals` 组，并由编译器生成虚拟模块 `falx::globals` 供 Surface 与 `eval_post` Shader 直接读取。`RenderParamsConsumer` 将 `global_render_params`、`shader_globals` 与 `custom_post` 统一按 **`VolumeTarget::View`** 空间采样（无局部 Volume 时回退 `World`）；引擎刻意禁止 Volume 直接覆写共享 3D 材质，个体特例由 `RenderCustomData` 或轻量 `DynamicMaterial` 承接。
 
-拆分后，仅某一组（例如 `fog`）含 TOD 轨道时，其余 7 个静态后处理组在帧间 100% 命中采样缓存。跨字段约束（`low_percent < high_percent`、`min_ev <= max_ev`、`focus_distance * 1000 > focal_length`）在视图装配期按模块仅回退失败字段对至模块默认值，并记录到 `PostProcessAdjustment`。
+拆分后，仅某一组（例如 `fog`）含 TOD 轨道时，其余静态后处理组在帧间 100% 命中采样缓存。跨字段约束（`low_percent < high_percent`、`min_ev <= max_ev`、`focus_distance * 1000 > focal_length`）在视图装配期按模块仅回退失败字段对至模块默认值，并记录到 `PostProcessAdjustment`。Volume 编辑器（[ValueEditor.tsx](../../../engine/editor/ui/src/panels/volume/ValueEditor.tsx)）已接入统一 `PropertySheet` 控件（`SliderInput`/`DragNumberInput`/`ColorInput` HDR/枚举下拉/条件显隐），支持拖拽实时预览（`commit=false`）。
 
 ## 采样点与求值顺序
 
@@ -51,7 +53,7 @@
 ## 解耦内核与高性能执行路径
 
 - **核心零耦合具体系统**：[`engine/runtime/volume/`](../../../engine/runtime/volume/mod.rs) 与 [`engine/runtime/binding/`](../../../engine/runtime/binding/mod.rs) 非测试代码不引用 `Light`、`Environment`、`Pose`、`PostProcessSettings`、`GlobalRenderParams`、`Camera` 或层级系统。
-  - `volume/` 暴露通用 [`VolumeConsumer`](../../../engine/runtime/volume/frame.rs) 协议，由上层按需注册（例如 [`environment/render_params/`](../../../engine/runtime/environment/render_params/mod.rs) 注册 `RenderParamsConsumer` 订阅 `global_render_params` 与 8 个后处理组）。
+  - `volume/` 暴露通用 [`VolumeConsumer`](../../../engine/runtime/volume/frame.rs) 协议，由上层按需注册（例如 [`environment/render_params.rs`](../../../engine/runtime/environment/render_params.rs) 注册 `RenderParamsConsumer` 订阅 `global_render_params`、`shader_globals`、8 个原生后处理组与 `custom_post` 自定义后处理组，均支持 `VolumeTarget::View` 空间混合）。
   - `binding/` 暴露类型擦除的 [`TargetRegistry`](../../../engine/runtime/binding/program.rs) 与 `BindingTarget::default_sample_mode()`；[`LightProfile`](../../../engine/runtime/scene/components/volume_bindings.rs) 及 `Light`/`Pose`/`Environment` 目标注册归属 `scene/components/volume_bindings.rs`，任意业务组件只需实现 `BindingTarget` 即可动态注册接入。
 - **元数据与编译表分离代际**：引擎与 Gameplay 可注册原生定义，编辑器还可新增纯数据的 `.volume-type.toml` 定义和 `.volume.toml` 资产。[`CompiledTable`](../../../engine/runtime/volume/table.rs) 将 `layout_generation`（结构/槽位代际）与 `data_revision`（Profile 数值修订）分离，仅挂卸局部 Profile 或修改数值时保持 `layout_generation` 稳定，绑定图零重绑、外部 `VolumeHandle` 不失效。
 - **热路径优化**：
