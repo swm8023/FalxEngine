@@ -6,7 +6,7 @@ use super::{
 use crate::{
     environment::WeatherWeights,
     fileloader::volume::VolumeGeneration,
-    foundation::Result,
+    foundation::{Result, hash::FixedHasher},
     scene::{
         VolumeSamplePoint,
         streaming::volume::{Index, QueryScratch, VolumeCandidate},
@@ -14,6 +14,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{collections::HashMap, sync::Arc};
+
+type FastMap<K, V> = HashMap<K, V, FixedHasher>;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VolumeStats {
@@ -136,17 +138,17 @@ pub(super) struct Cache {
     pub scratch: QueryScratch,
     global_hits: Vec<(usize, f32)>,
     // Full group caches
-    prefixes: HashMap<GlobalKey, (u64, GlobalPrefix)>,
-    global_samples: HashMap<GlobalSampleKey, (u64, Arc<Snapshot>)>,
-    local_samples: HashMap<LocalKey, (u64, Arc<Snapshot>)>,
+    prefixes: FastMap<GlobalKey, (u64, GlobalPrefix)>,
+    global_samples: FastMap<GlobalSampleKey, (u64, Arc<Snapshot>)>,
+    local_samples: FastMap<LocalKey, (u64, Arc<Snapshot>)>,
     // Single-slot caches
-    slot_prefixes: HashMap<GlobalKey, (u64, SlotGlobalPrefix)>,
-    global_slots: HashMap<GlobalSampleKey, (u64, SlotSnapshot)>,
-    local_slots: HashMap<LocalKey, (u64, SlotSnapshot)>,
+    slot_prefixes: FastMap<GlobalKey, (u64, SlotGlobalPrefix)>,
+    global_slots: FastMap<GlobalSampleKey, (u64, SlotSnapshot)>,
+    local_slots: FastMap<LocalKey, (u64, SlotSnapshot)>,
     // Affine linear single-slot caches (entity-base independent!)
-    affine_prefixes: HashMap<GlobalKey, (u64, AffineGlobalPrefix)>,
-    global_affines: HashMap<GlobalSampleKey, (u64, AffineSample)>,
-    local_affines: HashMap<LocalKey, (u64, AffineSample)>,
+    affine_prefixes: FastMap<GlobalKey, (u64, AffineGlobalPrefix)>,
+    global_affines: FastMap<GlobalSampleKey, (u64, AffineSample)>,
+    local_affines: FastMap<LocalKey, (u64, AffineSample)>,
     frame: u64,
     tracks_before: u64,
 }
@@ -390,12 +392,12 @@ pub(super) struct WorkerCache {
     pub tracks: TrackCache,
     pub scratch: QueryScratch,
     global_hits: Vec<(usize, f32)>,
-    slot_prefixes: HashMap<GlobalKey, SlotGlobalPrefix>,
-    global_slots: HashMap<GlobalSampleKey, SlotSnapshot>,
-    local_slots: HashMap<LocalKey, SlotSnapshot>,
-    affine_prefixes: HashMap<GlobalKey, AffineGlobalPrefix>,
-    global_affines: HashMap<GlobalSampleKey, AffineSample>,
-    local_affines: HashMap<LocalKey, AffineSample>,
+    slot_prefixes: FastMap<GlobalKey, SlotGlobalPrefix>,
+    global_slots: FastMap<GlobalSampleKey, SlotSnapshot>,
+    local_slots: FastMap<LocalKey, SlotSnapshot>,
+    affine_prefixes: FastMap<GlobalKey, AffineGlobalPrefix>,
+    global_affines: FastMap<GlobalSampleKey, AffineSample>,
+    local_affines: FastMap<LocalKey, AffineSample>,
     touched_slot_prefixes: SmallVec<[GlobalKey; 4]>,
     touched_affine_prefixes: SmallVec<[GlobalKey; 4]>,
 }

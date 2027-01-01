@@ -4,10 +4,10 @@ use super::{
 };
 use crate::{
     fileloader::uid::AssetUid,
-    foundation::{Error, Result, ensure},
+    foundation::{Error, Result, ensure, hash::FixedHasher},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     hash::{Hash, Hasher},
     marker::PhantomData,
     sync::{
@@ -119,7 +119,14 @@ impl CompiledGroup {
 #[derive(Debug)]
 pub(super) struct CompiledProfile {
     version: u32,
-    pub groups: BTreeMap<usize, CompiledGroup>,
+    pub groups: Box<[Option<CompiledGroup>]>,
+}
+
+impl CompiledProfile {
+    #[inline]
+    pub fn group(&self, index: usize) -> Option<&CompiledGroup> {
+        self.groups.get(index).and_then(Option::as_ref)
+    }
 }
 
 /// Built atomically from the currently ready asset set. Share with Arc.
@@ -134,7 +141,7 @@ pub struct CompiledTable {
     definitions: BTreeMap<TypeKey, Arc<Definition>>,
     group_by_name: BTreeMap<String, usize>,
     group_has_tracks: Vec<bool>,
-    pub(super) profiles: BTreeMap<AssetUid, CompiledProfile>,
+    pub(super) profiles: HashMap<AssetUid, CompiledProfile, FixedHasher>,
     pub(super) tracks: Vec<CompiledTrack>,
 }
 
@@ -241,12 +248,13 @@ impl CompiledTable {
                 groups: layouts,
             })
         };
-        let mut compiled = BTreeMap::new();
+        let mut compiled = HashMap::with_capacity_and_hasher(profiles.len(), FixedHasher);
         let mut tracks = Vec::new();
         let mut group_has_tracks = vec![false; layout.groups.len()];
         for profile in profiles {
             let uid = profile.uid;
-            let mut profile_groups = BTreeMap::new();
+            let mut profile_groups: Vec<Option<CompiledGroup>> =
+                (0..layout.groups.len()).map(|_| None).collect();
             for group in &profile.groups {
                 let context = |e: Error| {
                     Error(format!(
@@ -258,13 +266,13 @@ impl CompiledTable {
                 let inputs = compile_fields(&layout.groups[index].1, group, &mut tracks)
                     .map_err(context)?;
                 group_has_tracks[index] |= inputs.has_tracks;
-                profile_groups.insert(index, inputs);
+                profile_groups[index] = Some(inputs);
             }
             compiled.insert(
                 uid,
                 CompiledProfile {
                     version: profile.version,
-                    groups: profile_groups,
+                    groups: profile_groups.into_boxed_slice(),
                 },
             );
         }
@@ -321,8 +329,8 @@ impl CompiledTable {
             let mut has_pending = false;
             for variant_uid in variants {
                 if let Some(profile) = self.profiles.get(&variant_uid) {
-                    for (&group_index, group) in &profile.groups {
-                        if !group.enabled.is_empty() {
+                    for (group_index, group) in profile.groups.iter().enumerate() {
+                        if group.as_ref().is_some_and(|g| !g.enabled.is_empty()) {
                             flags[group_index] = true;
                         }
                     }
@@ -334,8 +342,8 @@ impl CompiledTable {
                 && let Some(default_uid) = default_uid
                 && let Some(profile) = self.profiles.get(&default_uid)
             {
-                for (&group_index, group) in &profile.groups {
-                    if !group.enabled.is_empty() {
+                for (group_index, group) in profile.groups.iter().enumerate() {
+                    if group.as_ref().is_some_and(|g| !g.enabled.is_empty()) {
                         flags[group_index] = true;
                     }
                 }
@@ -357,7 +365,7 @@ impl CompiledTable {
             .profiles
             .get(&uid)
             .ok_or_else(|| Error(format!("unknown profile {uid}")))?;
-        Ok(profile.groups.get(&slot.group.index).and_then(|group| {
+        Ok(profile.group(slot.group.index).and_then(|group| {
             if group.enabled_input(slot.index).is_some() {
                 Some(true)
             } else if group.is_disabled(slot.index) {

@@ -404,9 +404,7 @@ impl Index {
         // Validate every dirty entity before mutating self so fallback leaves state intact.
         let mut updates = SmallVec::<[HotUpdate; 16]>::new();
         for &e in &dirty_entities {
-            let Some(v) = world.ecs.get::<Volume>(e).copied() else {
-                return None;
-            };
+            let v = world.ecs.get::<Volume>(e).copied()?;
             if !v.weight.is_finite() {
                 return None;
             }

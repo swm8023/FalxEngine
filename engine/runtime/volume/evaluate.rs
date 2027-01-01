@@ -962,15 +962,15 @@ impl<'a> Evaluator<'a> {
             }
             let defaults = source
                 .default_profile()
-                .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group.index));
+                .and_then(|uid| table.profiles.get(&uid)?.group(group.index));
             for ((weather, _), branch) in self.weather.iter().zip(branches.iter_mut()) {
-                let variant = source.variant_for(weather);
-                let pending = variant.is_some_and(|id| !table.profiles.contains_key(&id));
-                if pending {
-                    continue;
-                }
-                let variants = variant
-                    .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group.index));
+                let variants = match source.variant_for(weather) {
+                    Some(uid) => match table.profiles.get(&uid) {
+                        Some(profile) => profile.group(group.index),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 self.apply_branch_sparse(defaults, variants, None, weight, ready, &mut branch.fields);
             }
         }
@@ -993,16 +993,20 @@ impl<'a> Evaluator<'a> {
             let weight = source.weight.clamp(0., 1.);
             let defaults = source
                 .default
-                .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group.index));
+                .and_then(|uid| table.profiles.get(&uid)?.group(group.index));
             for ((weather, _), branch) in self.weather.iter().zip(branches.iter_mut()) {
                 let variant = source
                     .variants
                     .iter()
                     .find(|(key, _)| *key == weather)
                     .map(|(_, uid)| *uid);
-                let pending = variant.is_some_and(|id| !table.profiles.contains_key(&id));
-                let variants = variant
-                    .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group.index));
+                let (pending, variants) = match variant {
+                    Some(uid) => match table.profiles.get(&uid) {
+                        Some(profile) => (false, profile.group(group.index)),
+                        None => (true, None),
+                    },
+                    None => (false, None),
+                };
                 if weight > 0. && !pending {
                     self.apply_branch_sparse(
                         defaults,
@@ -1045,16 +1049,20 @@ impl<'a> Evaluator<'a> {
             let weight = source.weight.clamp(0., 1.);
             let defaults = source
                 .default
-                .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group.index));
+                .and_then(|uid| table.profiles.get(&uid)?.group(group.index));
             for ((weather, _), branch) in self.weather.iter().zip(branches.iter_mut()) {
                 let variant = source
                     .variants
                     .iter()
                     .find(|(key, _)| *key == weather)
                     .map(|(_, uid)| *uid);
-                let pending = variant.is_some_and(|id| !table.profiles.contains_key(&id));
-                let variants = variant
-                    .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group.index));
+                let (pending, variants) = match variant {
+                    Some(uid) => match table.profiles.get(&uid) {
+                        Some(profile) => (false, profile.group(group.index)),
+                        None => (true, None),
+                    },
+                    None => (false, None),
+                };
                 for i in 0..branch.fields.len() {
                     let step = self.apply_field_traced(
                         source,
@@ -1223,18 +1231,19 @@ impl<'a> Evaluator<'a> {
             }
             let default_input = source
                 .default_profile()
-                .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group_idx))
+                .and_then(|uid| table.profiles.get(&uid)?.group(group_idx))
                 .and_then(|g| g.enabled_input(field_idx));
             for ((weather, _), state) in self.weather.iter().zip(branches.iter_mut()) {
-                let variant = source.variant_for(weather);
-                let pending = variant.is_some_and(|id| !table.profiles.contains_key(&id));
-                if pending {
-                    continue;
-                }
-                let input = variant
-                    .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group_idx))
-                    .and_then(|g| g.enabled_input(field_idx))
-                    .or(default_input);
+                let input = match source.variant_for(weather) {
+                    Some(uid) => match table.profiles.get(&uid) {
+                        Some(profile) => profile
+                            .group(group_idx)
+                            .and_then(|g| g.enabled_input(field_idx))
+                            .or(default_input),
+                        None => continue,
+                    },
+                    None => default_input,
+                };
                 if let Some(input) = input {
                     let sample = self.sample_input(input);
                     state.apply(sample, weight, ready);
@@ -1267,18 +1276,19 @@ impl<'a> Evaluator<'a> {
             }
             let default_input = source
                 .default_profile()
-                .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group_idx))
+                .and_then(|uid| table.profiles.get(&uid)?.group(group_idx))
                 .and_then(|g| g.enabled_input(field_idx));
             for ((weather, _), affine) in self.weather.iter().zip(branches.iter_mut()) {
-                let variant = source.variant_for(weather);
-                let pending = variant.is_some_and(|id| !table.profiles.contains_key(&id));
-                if pending {
-                    continue;
-                }
-                let input = variant
-                    .and_then(|uid| table.profiles.get(&uid)?.groups.get(&group_idx))
-                    .and_then(|g| g.enabled_input(field_idx))
-                    .or(default_input);
+                let input = match source.variant_for(weather) {
+                    Some(uid) => match table.profiles.get(&uid) {
+                        Some(profile) => profile
+                            .group(group_idx)
+                            .and_then(|g| g.enabled_input(field_idx))
+                            .or(default_input),
+                        None => continue,
+                    },
+                    None => default_input,
+                };
                 if let Some(input) = input {
                     let Sample::Linear(v) = self.sample_input(input) else {
                         unreachable!("affine evaluation on linear field");
