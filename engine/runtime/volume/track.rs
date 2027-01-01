@@ -55,7 +55,7 @@ impl CompiledTrack {
         (self.keys.len() == 1).then(|| self.keys[0].1)
     }
 
-    fn at(&self, hour: f64) -> Sample {
+    pub(super) fn at(&self, hour: f64) -> Sample {
         let n = self.keys.len();
         let i = self.keys.partition_point(|(time, _)| *time <= hour);
         let (a, x) = self.keys[(i + n - 1) % n];
@@ -94,6 +94,17 @@ impl TrackCache {
         self.samples
     }
 
+    #[inline]
+    pub(super) fn get(&self, data_revision: u64, index: usize, hour: f64) -> Option<Sample> {
+        if data_revision != self.data_revision {
+            return None;
+        }
+        match self.entries.get(index).copied().flatten() {
+            Some((time, sample)) if time == hour => Some(sample),
+            _ => None,
+        }
+    }
+
     pub(super) fn sample(
         &mut self,
         data_revision: u64,
@@ -116,5 +127,39 @@ impl TrackCache {
         *entry = Some((hour, sample));
         self.samples += 1;
         sample
+    }
+
+    #[inline]
+    pub(super) fn sample_with_fallback(
+        &mut self,
+        shared: &TrackCache,
+        data_revision: u64,
+        tracks: &[CompiledTrack],
+        index: usize,
+        hour: f64,
+    ) -> Sample {
+        if let Some(sample) = shared.get(data_revision, index, hour) {
+            return sample;
+        }
+        self.sample(data_revision, tracks, index, hour)
+    }
+
+    pub(crate) fn merge_from(&mut self, other: &TrackCache) {
+        if other.entries.is_empty() {
+            return;
+        }
+        if self.data_revision != other.data_revision {
+            self.entries.clear();
+            self.entries.resize_with(other.entries.len(), || None);
+            self.data_revision = other.data_revision;
+        } else if self.entries.len() < other.entries.len() {
+            self.entries.resize_with(other.entries.len(), || None);
+        }
+        for (dst, &src) in self.entries.iter_mut().zip(&other.entries) {
+            if let Some(entry) = src {
+                *dst = Some(entry);
+            }
+        }
+        self.samples += other.samples;
     }
 }

@@ -755,39 +755,43 @@ impl Inputs<'_> {
             layer_mask: mask,
             fallback: None,
         };
-        let mut scratch = QueryScratch::default();
-        self.index.query_locals_into(point, &mut scratch);
-        if scratch.hits.is_empty()
-            && let Some(hit) = cache.get_global_snapshot(id, mask, scope)
-        {
-            return Ok(hit);
-        }
-        let g = self.generation;
-        let ready = |uid| g.resource_ready(uid);
-        let hour = self.effective_hour(group.index);
-        let mut tracks = TrackCache::default();
-        let mut evaluator = Evaluator::new(&g.table, &mut tracks, hour, self.weather)?
-            .with_resources(g.revision.get(), &ready);
-        if let Some(layers) = self.layers.values.get(&scope) {
-            evaluator = evaluator.with_overrides(layers);
-        }
-        let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
-        if !scratch.hits.is_empty() {
-            self.index
-                .indexed_sources(true, &scratch.hits, &mut local_sources);
-        }
-        let sample = if let Some(prefix) = cache.get_global_prefix(id, mask) {
-            evaluator.evaluate_from_indexed(prefix, &local_sources)?
-        } else {
-            let mut global_hits = Vec::new();
-            self.index.query_globals_into(mask, &mut global_hits);
-            let mut global_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
-            self.index
-                .indexed_sources(false, &global_hits, &mut global_sources);
-            let prefix = evaluator.global_prefix_indexed(base, &global_sources)?;
-            evaluator.evaluate_from_indexed(&prefix, &local_sources)?
-        };
-        Ok(Arc::new(sample))
+        with_readonly_scratch(|scratch| {
+            self.index.query_locals_into(point, &mut scratch.query);
+            if scratch.query.hits.is_empty()
+                && let Some(hit) = cache.get_global_snapshot(id, mask, scope)
+            {
+                return Ok(hit);
+            }
+            let g = self.generation;
+            let ready = |uid| g.resource_ready(uid);
+            let hour = self.effective_hour(group.index);
+            let mut evaluator =
+                Evaluator::new_readonly(&g.table, &cache.tracks, hour, self.weather)?
+                    .with_resources(g.revision.get(), &ready);
+            if let Some(layers) = self.layers.values.get(&scope) {
+                evaluator = evaluator.with_overrides(layers);
+            }
+            let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+            if !scratch.query.hits.is_empty() {
+                self.index
+                    .indexed_sources(true, &scratch.query.hits, &mut local_sources);
+            }
+            let sample = if let Some(prefix) = cache.get_global_prefix(id, mask) {
+                evaluator.evaluate_from_indexed(prefix, &local_sources)?
+            } else {
+                self.index
+                    .query_globals_into(mask, &mut scratch.global_hits);
+                let mut global_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                self.index
+                    .indexed_sources(false, &scratch.global_hits, &mut global_sources);
+                evaluator.evaluate_globals_and_locals_indexed(
+                    base,
+                    &global_sources,
+                    &local_sources,
+                )?
+            };
+            Ok(Arc::new(sample))
+        })
     }
 
     /// Read-only single-slot query reusing published snapshots/prefixes when available
@@ -817,49 +821,91 @@ impl Inputs<'_> {
             layer_mask: mask,
             fallback: None,
         };
-        let mut scratch = QueryScratch::default();
-        self.index.query_locals_into(point, &mut scratch);
-        if scratch.hits.is_empty()
-            && let Some(hit) = cache.get_global_snapshot(group_id, mask, scope)
-            && let Some(value) = hit.read(slot)
-        {
-            return Ok(SlotSnapshot {
-                value,
-                contributed: hit.contributed(slot),
-            });
-        }
-        let base_val = base.value(slot)?;
-        if scratch.hits.is_empty() {
-            if let Some(hit) = cache.get_global_slot(slot, &base_val, mask, scope) {
+        with_readonly_scratch(|scratch| {
+            self.index.query_locals_into(point, &mut scratch.query);
+            if scratch.query.hits.is_empty()
+                && let Some(hit) = cache.get_global_snapshot(group_id, mask, scope)
+                && let Some(value) = hit.read(slot)
+            {
+                return Ok(SlotSnapshot {
+                    value,
+                    contributed: hit.contributed(slot),
+                });
+            }
+            let g = self.generation;
+            let ready = |uid| g.resource_ready(uid);
+            let hour = self.effective_hour(slot.group().index);
+            let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+            if !scratch.query.hits.is_empty() {
+                self.index
+                    .indexed_sources(true, &scratch.query.hits, &mut local_sources);
+            }
+            // Fast path: reuse published consumer group GlobalPrefix directly without
+            // allocating TrackCache, cloning baseline Value, or building a SlotGlobalPrefix.
+            if let Some(prefix) = cache.get_global_prefix(group_id, mask) {
+                let mut evaluator =
+                    Evaluator::new_readonly(&g.table, &cache.tracks, hour, self.weather)?
+                        .with_resources(g.revision.get(), &ready);
+                if let Some(layers) = self.layers.values.get(&scope) {
+                    evaluator = evaluator.with_overrides(layers);
+                }
+                return evaluator.evaluate_slot_from_group_prefix_indexed(
+                    slot,
+                    prefix,
+                    &local_sources,
+                );
+            }
+            let base_val = base.value(slot)?;
+            if scratch.query.hits.is_empty() {
+                if let Some(hit) = cache.get_global_slot(slot, &base_val, mask, scope) {
+                    return Ok(hit.clone());
+                }
+            } else if let Some(hit) = cache.get_local_slot(slot, &base_val, mask, pos_bits, scope) {
                 return Ok(hit.clone());
             }
-        } else if let Some(hit) = cache.get_local_slot(slot, &base_val, mask, pos_bits, scope) {
-            return Ok(hit.clone());
-        }
-        let g = self.generation;
-        let ready = |uid| g.resource_ready(uid);
-        let hour = self.effective_hour(slot.group().index);
-        let mut tracks = TrackCache::default();
-        let mut evaluator = Evaluator::new(&g.table, &mut tracks, hour, self.weather)?
-            .with_resources(g.revision.get(), &ready);
-        if let Some(layers) = self.layers.values.get(&scope) {
-            evaluator = evaluator.with_overrides(layers);
-        }
-        let mut local_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
-        if !scratch.hits.is_empty() {
-            self.index
-                .indexed_sources(true, &scratch.hits, &mut local_sources);
-        }
-        if let Some(prefix) = cache.get_slot_prefix(slot, &base_val, mask) {
-            evaluator.evaluate_slot_from_indexed(prefix, &local_sources)
-        } else {
-            let mut global_hits = Vec::new();
-            self.index.query_globals_into(mask, &mut global_hits);
-            let mut global_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
-            self.index
-                .indexed_sources(false, &global_hits, &mut global_sources);
-            let prefix = evaluator.slot_global_prefix_indexed(slot, &base_val, &global_sources)?;
-            evaluator.evaluate_slot_from_indexed(&prefix, &local_sources)
-        }
+            let mut evaluator =
+                Evaluator::new_readonly(&g.table, &cache.tracks, hour, self.weather)?
+                    .with_resources(g.revision.get(), &ready);
+            if let Some(layers) = self.layers.values.get(&scope) {
+                evaluator = evaluator.with_overrides(layers);
+            }
+            if let Some(prefix) = cache.get_slot_prefix(slot, &base_val, mask) {
+                evaluator.evaluate_slot_from_indexed(prefix, &local_sources)
+            } else {
+                self.index
+                    .query_globals_into(mask, &mut scratch.global_hits);
+                let mut global_sources = SmallVec::<[IndexedSource<'_>; 8]>::new();
+                self.index
+                    .indexed_sources(false, &scratch.global_hits, &mut global_sources);
+                evaluator.evaluate_slot_globals_and_locals_indexed(
+                    slot,
+                    &base_val,
+                    &global_sources,
+                    &local_sources,
+                )
+            }
+        })
     }
+}
+
+#[derive(Default)]
+struct ReadonlyScratch {
+    query: QueryScratch,
+    global_hits: Vec<(usize, f32)>,
+}
+
+std::thread_local! {
+    static READONLY_SCRATCH: std::cell::RefCell<ReadonlyScratch> =
+        std::cell::RefCell::new(ReadonlyScratch::default());
+}
+
+fn with_readonly_scratch<R>(f: impl FnOnce(&mut ReadonlyScratch) -> R) -> R {
+    READONLY_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut fallback = ReadonlyScratch::default();
+            f(&mut fallback)
+        }
+    })
 }

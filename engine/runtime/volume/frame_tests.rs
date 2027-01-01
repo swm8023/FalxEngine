@@ -1310,3 +1310,117 @@ fn volume_runtime_owner_without_a_persistent_id_resolves_in_its_file() {
     app.simulate(0.).unwrap();
     assert_eq!(resolved(&app.worlds[&MAIN], e), None);
 }
+
+#[test]
+fn volume_readonly_query_and_query_slot_match_trace_across_weather_tracks_masks_and_overrides() {
+    let mut env = source(1, 0., Some(1), Some(2));
+    env.put(EnvironmentSettings {
+        hour: 6.,
+        speed: 3600.,
+        default_weather: "sun".into(),
+        weights: BTreeMap::from([("sun".into(), 0.5), ("rain".into(), 0.5)]),
+        ..Default::default()
+    });
+    let mut local_a = source(2, 10., Some(3), Some(4));
+    local_a.put(Pose {
+        translation: [10., 0., 0.],
+        ..Default::default()
+    });
+    local_a.put(Volume {
+        priority: 10,
+        weight: 1.0,
+        blend_distance: 4.0,
+        layer_mask: 0b11,
+        ..Default::default()
+    });
+    let mut local_b = source(3, 4., Some(5), None);
+    local_b.put(Pose {
+        translation: [10., 0., 0.],
+        ..Default::default()
+    });
+    local_b.put(Volume {
+        priority: 20,
+        weight: 0.7,
+        blend_distance: 2.0,
+        layer_mask: 0b10,
+        ..Default::default()
+    });
+
+    let mut app = scene(vec![env, local_a, local_b]);
+    let fog_track = |a: f32, b: f32| {
+        let mut g = fog(a);
+        g.fields[0].source = FieldSource::Track(Track {
+            interpolation: Interpolation::Linear,
+            keys: vec![
+                Keyframe {
+                    hour: 0.,
+                    value: Value::Float(a),
+                },
+                Keyframe {
+                    hour: 12.,
+                    value: Value::Float(b),
+                },
+            ],
+        });
+        g
+    };
+    profile(&mut app, 1, 1, vec![fog_track(0.01, 0.03)]);
+    profile(&mut app, 2, 1, vec![fog_track(0.02, 0.06)]);
+    profile(&mut app, 3, 1, vec![fog_track(0.04, 0.08)]);
+    profile(&mut app, 4, 1, vec![fog_track(0.08, 0.16)]);
+    profile(&mut app, 5, 1, vec![fog(0.20)]);
+
+    // Simulate one frame so consumer global prefixes & tracks are populated,
+    // and add a World temporary override layer on fog_density to verify override composition.
+    app.simulate(0.).unwrap();
+    {
+        let w = app.worlds.get_mut(&MAIN).unwrap();
+        let slot = fog_slot(w);
+        let h = w
+            .volume_commands()
+            .acquire(Default::default(), VolumeTarget::World, "mist_boost", 50, 0.25)
+            .unwrap();
+        w.volume_commands().set(h, slot, 0.5_f32).unwrap();
+    }
+    app.simulate(1.).unwrap();
+
+    let w = &app.worlds[&MAIN];
+    let volumes = w.volumes();
+    let table = volumes.table().unwrap();
+    let fog_group = table.group_id(POST_FOG).unwrap();
+    let slot = fog_slot(w);
+    let stats_before = volumes.stats;
+
+    // Test points: outside all locals, edge of local_a, core of local_a + local_b.
+    let points = [
+        Vec3::new(-50., 0., 0.),
+        Vec3::new(10. + 12., 0., 0.),
+        Vec3::new(10., 0., 0.),
+    ];
+    for pos in points {
+        for mask in [u32::MAX, 0b01, 0b10, 0] {
+            let traced = volumes
+                .trace_at_slot(fog_group, pos, mask, Some(slot.index))
+                .unwrap()
+                .sample
+                .read(slot)
+                .unwrap();
+            let queried_group = volumes
+                .query(fog_group, pos, mask)
+                .unwrap()
+                .read(slot)
+                .unwrap();
+            let queried_slot = volumes.query_slot(slot, pos, mask).unwrap();
+            assert!(
+                (queried_group - traced).abs() < 1e-6,
+                "query mismatch at {pos:?} mask={mask:#x}: {queried_group} vs {traced}"
+            );
+            assert!(
+                (queried_slot - traced).abs() < 1e-6,
+                "query_slot mismatch at {pos:?} mask={mask:#x}: {queried_slot} vs {traced}"
+            );
+        }
+    }
+    // Read-only queries must leave published frame stats completely untouched.
+    assert_eq!(volumes.stats, stats_before);
+}

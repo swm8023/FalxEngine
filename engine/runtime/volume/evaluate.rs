@@ -308,6 +308,24 @@ impl<T: Copy> InlineBranches<T> {
         }
     }
 
+    fn from_slice_map<U>(slice: &[U], mut f: impl FnMut(&U) -> T) -> Self {
+        let count = slice.len();
+        if count == 0 {
+            Self::Heap(Vec::new())
+        } else if count <= 4 {
+            let mut data = [f(&slice[0]); 4];
+            for (dst, src) in data[1..count].iter_mut().zip(&slice[1..]) {
+                *dst = f(src);
+            }
+            Self::Inline {
+                len: count as u8,
+                data,
+            }
+        } else {
+            Self::Heap(slice.iter().map(f).collect())
+        }
+    }
+
     #[inline]
     fn as_slice(&self) -> &[T] {
         match self {
@@ -361,10 +379,19 @@ pub struct AffineGlobalPrefix {
     branches: InlineBranches<AffineSample>,
 }
 
+enum TrackLookup<'a> {
+    Mut(&'a mut TrackCache),
+    ReadOnly(&'a TrackCache),
+    Worker {
+        shared: &'a TrackCache,
+        local: &'a mut TrackCache,
+    },
+}
+
 /// One read-only environment input set. Only the caller-owned track cache is mutated.
 pub struct Evaluator<'a> {
     table: &'a CompiledTable,
-    cache: &'a mut TrackCache,
+    cache: TrackLookup<'a>,
     hour: f64,
     weather: &'a WeatherWeights,
     trace: TraceMode,
@@ -382,7 +409,44 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Self> {
         Ok(Self {
             table,
-            cache,
+            cache: TrackLookup::Mut(cache),
+            hour: normalize_hour(hour)?,
+            weather,
+            trace: TraceMode::Off,
+            readiness: None,
+            ready: None,
+            overrides: None,
+        })
+    }
+
+    pub(crate) fn new_readonly(
+        table: &'a CompiledTable,
+        cache: &'a TrackCache,
+        hour: f64,
+        weather: &'a WeatherWeights,
+    ) -> Result<Self> {
+        Ok(Self {
+            table,
+            cache: TrackLookup::ReadOnly(cache),
+            hour: normalize_hour(hour)?,
+            weather,
+            trace: TraceMode::Off,
+            readiness: None,
+            ready: None,
+            overrides: None,
+        })
+    }
+
+    pub(crate) fn new_worker(
+        table: &'a CompiledTable,
+        shared: &'a TrackCache,
+        local: &'a mut TrackCache,
+        hour: f64,
+        weather: &'a WeatherWeights,
+    ) -> Result<Self> {
+        Ok(Self {
+            table,
+            cache: TrackLookup::Worker { shared, local },
             hour: normalize_hour(hour)?,
             weather,
             trace: TraceMode::Off,
@@ -503,6 +567,23 @@ impl<'a> Evaluator<'a> {
         self.finish(prefix.group, branches, None)
     }
 
+    pub(crate) fn evaluate_globals_and_locals_indexed(
+        &mut self,
+        base: &Baseline,
+        globals: &[IndexedSource<'_>],
+        locals: &[IndexedSource<'_>],
+    ) -> Result<Snapshot> {
+        debug_assert_eq!(self.trace, TraceMode::Off);
+        let mut branches = self.start(base)?;
+        if !globals.is_empty() {
+            self.apply_sparse_sources(base.group, &mut branches, globals)?;
+        }
+        if !locals.is_empty() {
+            self.apply_sparse_sources(base.group, &mut branches, locals)?;
+        }
+        self.finish(base.group, branches, None)
+    }
+
     fn evaluate_from_impl(
         &mut self,
         prefix: &GlobalPrefix,
@@ -597,6 +678,61 @@ impl<'a> Evaluator<'a> {
         locals: &[IndexedSource<'_>],
     ) -> Result<SlotSnapshot> {
         self.evaluate_slot_from_sources(prefix, locals)
+    }
+
+    /// Completes single-slot evaluation directly from an existing group-level `GlobalPrefix`
+    /// without cloning the full group or `WeatherWeights`.
+    pub(crate) fn evaluate_slot_from_group_prefix_indexed(
+        &mut self,
+        slot: Slot<Value>,
+        prefix: &GlobalPrefix,
+        locals: &[IndexedSource<'_>],
+    ) -> Result<SlotSnapshot> {
+        ensure(
+            prefix.group == slot.group
+                && prefix.group.generation == self.table.layout_generation()
+                && prefix.data_revision == self.table.data_revision()
+                && prefix.hour == self.hour
+                && prefix.weather == *self.weather
+                && prefix.readiness == self.readiness
+                && prefix.trace == TraceMode::Off,
+            "stale global volume prefix",
+        )?;
+        let mut branches =
+            InlineBranches::from_slice_map(&prefix.branches, |branch| branch.fields[slot.index]);
+        if !locals.is_empty() {
+            self.apply_slot(slot, branches.as_mut_slice(), locals)?;
+        }
+        self.finish_slot(slot, branches.as_slice())
+    }
+
+    /// Evaluates a single slot across globals then locals in one stack-backed pass,
+    /// avoiding temporary `SlotGlobalPrefix` / `WeatherWeights` cloning on prefix misses.
+    pub(crate) fn evaluate_slot_globals_and_locals_indexed(
+        &mut self,
+        slot: Slot<Value>,
+        base: &Value,
+        globals: &[IndexedSource<'_>],
+        locals: &[IndexedSource<'_>],
+    ) -> Result<SlotSnapshot> {
+        let field = self.table.field(slot)?;
+        field
+            .validate_value(base)
+            .map_err(|e| Error(format!("baseline field '{}': {e}", field.key)))?;
+        let mut branches = InlineBranches::new(
+            self.weather.iter().len(),
+            State {
+                value: Sample::from_validated(field, base),
+                contributed: false,
+            },
+        );
+        if !globals.is_empty() {
+            self.apply_slot(slot, branches.as_mut_slice(), globals)?;
+        }
+        if !locals.is_empty() {
+            self.apply_slot(slot, branches.as_mut_slice(), locals)?;
+        }
+        self.finish_slot(slot, branches.as_slice())
     }
 
     fn slot_global_prefix_sources<S: SourceInput>(
@@ -741,12 +877,24 @@ impl<'a> Evaluator<'a> {
     fn sample_input(&mut self, input: EnabledInput) -> Sample {
         match input {
             EnabledInput::Constant(value) => value,
-            EnabledInput::Animated(index) => self.cache.sample(
-                self.table.data_revision(),
-                &self.table.tracks,
-                index,
-                self.hour,
-            ),
+            EnabledInput::Animated(index) => match &mut self.cache {
+                TrackLookup::Mut(cache) => cache.sample(
+                    self.table.data_revision(),
+                    &self.table.tracks,
+                    index,
+                    self.hour,
+                ),
+                TrackLookup::ReadOnly(cache) => cache
+                    .get(self.table.data_revision(), index, self.hour)
+                    .unwrap_or_else(|| self.table.tracks[index].at(self.hour)),
+                TrackLookup::Worker { shared, local } => local.sample_with_fallback(
+                    shared,
+                    self.table.data_revision(),
+                    &self.table.tracks,
+                    index,
+                    self.hour,
+                ),
+            },
         }
     }
 
