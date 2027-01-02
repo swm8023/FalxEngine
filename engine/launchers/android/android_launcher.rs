@@ -206,6 +206,7 @@ impl Workers {
                 .spawn(move || -> Result<()> {
                     falx_runtime::profile_thread!("Falx Game");
                     let mut app = Application::default();
+                    app.submission_mode = falx_runtime::render::driven::SubmissionMode::Gpu;
                     entry.start(&mut app, 1, 1)?;
                     app.window_state_mut().mode = WindowMode::BorderlessFullscreen;
                     let origin = Instant::now();
@@ -463,6 +464,12 @@ impl Surface {
         );
         let mut pbr = PbrRenderer::default();
         pbr.set_lighting_path(lighting_path);
+        pbr.set_submission_mode(falx_runtime::render::driven::SubmissionMode::Gpu);
+        pbr.set_cluster_options(falx_runtime::render::driven::clusters::ClusterOptions {
+            enabled: true,
+            prefer_instancing: true,
+            ..Default::default()
+        });
         log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
         Ok(Self {
             pbr,

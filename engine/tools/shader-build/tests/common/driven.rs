@@ -450,6 +450,176 @@ fn verify_splits(device: &mut WgpuDevice, shaders: PbrShaders<'_>, mut frame: Fr
 
 /// Geometry-only throughput sample. No ECS, gameplay or streaming time is
 /// implied here. A frame never maps its own commands to decide what to draw.
+// Rigid cutout foliage cards. This stresses view/LOD submission independently
+// from the streaming map tour; no authored plant meshes are required.
+fn verify_foliage(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
+    use falx_runtime::{
+        fileloader::{
+            hybrid::{ClusterNode, HybridGeometry},
+            material_v2::{MaterialBlendMode, MaterialCullMode, ParamValue, ResolvedMaterialV2},
+            shader::VariantValue,
+        },
+        render::driven::{
+            clusters::ClusterOptions,
+            lod::{DrawTier, Payload},
+            ranges::Ranges,
+        },
+    };
+    let mut scene = fixture();
+    let p = &mut scene.pbr_passes[0];
+    p.target.width = 320;
+    p.target.height = 180;
+    let assets = &p.assets;
+    let texture = upload_alpha(assets, "foliage_mask", [0, 255, 255, 255]);
+    let mut material = ResolvedMaterialV2::default_standard_lit();
+    material.render_state.blend = MaterialBlendMode::Mask;
+    material.render_state.cull = MaterialCullMode::None;
+    material
+        .textures
+        .insert("base_color_map".into(), Some(texture));
+    for name in ["USE_BASE_COLOR_MAP", "USE_ALPHA_MASK"] {
+        material
+            .keywords
+            .insert(name.into(), VariantValue::Bool(true));
+    }
+    material.params.insert(
+        "base_color".into(),
+        ParamValue::Vec4([0.12, 0.67, 0.09, 1.]),
+    );
+    material.effective_compile_key = ResolvedMaterialV2::compute_compile_key(
+        material.shader_uid,
+        &material.keywords,
+        material.render_state,
+    );
+    let cutout = assets.upsert_material(
+        AssetUid::deterministic("driven", "foliage"),
+        Arc::new(material),
+    );
+    let card = |name, blades: usize| {
+        let mut m = fallback_cube_mesh();
+        m.vertices.truncate(blades * 4);
+        m.indices.truncate(blades * 6);
+        for (i, v) in m.vertices.iter_mut().enumerate() {
+            let slope = if i < 4 { 0.5 } else { -0.5 };
+            v.position[2] = slope * v.position[0];
+            v.position[0] *= if i < 4 { 0.9 } else { 0.7 };
+            v.normal = [-slope, 0., 1.];
+        }
+        let n = m.indices.len() as u32;
+        m.submeshes[0].index_count = n;
+        m.hybrid = Some(Arc::new(HybridGeometry {
+            original: vec![],
+            nodes: vec![ClusterNode {
+                min: [-0.5; 3],
+                max: [0.5; 3],
+                section: 0,
+                first_index: 0,
+                index_count: n,
+                escape: 1,
+            }],
+        }));
+        assets.upsert_mesh(AssetUid::deterministic("driven", name), Arc::new(m))
+    };
+    let near = card("two_blades", 2);
+    let far = card("one_blade", 1);
+    let payload = Arc::new(Payload {
+        revision: 1,
+        entry: 1,
+        max_range: 3.36,
+        distance_scale: 1.,
+        tiers: [near, far]
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| DrawTier {
+                level: i as u8,
+                enter_sq: if i == 0 { 3.12f32.powi(2) } else { 12. },
+                exit_sq: if i == 0 { 3.2f32.powi(2) } else { 12. },
+                geometry: h.uid,
+                materials: Arc::from([Some(cutout.uid)]),
+                ready: true,
+            })
+            .collect(),
+    });
+    let mut ranges = Ranges::default();
+    let mut items = Vec::new();
+    for i in 0..1024u32 {
+        let center = Vec3::new(
+            ((i % 32) as f32 - 15.5) * 0.1,
+            ((i / 32) as f32 - 15.5) * 0.056,
+            0.,
+        );
+        let mut o = p.objects[0].clone();
+        o.object_key = i as u64 + 1;
+        o.mesh = near;
+        o.materials[0] = Some(cutout);
+        o.source.model = 7;
+        o.source.cell = Some(1 + i / 256);
+        o.source.payload = Some(payload.clone());
+        o.source.center = Some(center);
+        o.model = Mat4::from_translation(center)
+            * Mat4::from_scale(Vec3::new(
+                if i % 2 == 0 { 0.062 } else { -0.062 },
+                0.05,
+                0.05,
+            ));
+        o.normal_to_world = o.model.inverse().transpose();
+        o.world_center = center.to_array();
+        o.world_extent = [0.031, 0.025, 0.025];
+        ranges.add(i, &o.source, center, o.world_extent.into(), true);
+        items.push(o);
+    }
+    p.objects = items.into();
+    p.ranges = Some(Arc::new(ranges));
+    let mut reference = Vec::new();
+    for (mode, limited) in [
+        (SubmissionMode::Cpu, false),
+        (SubmissionMode::Gpu, false),
+        (SubmissionMode::Gpu, true),
+    ] {
+        let mut renderer = PbrRenderer::default();
+        renderer.set_lighting_path(LightingPath::Deferred);
+        renderer.set_submission_mode(mode);
+        renderer.set_cluster_options(ClusterOptions {
+            enabled: mode == SubmissionMode::Gpu,
+            prefer_instancing: true,
+            index_limit: limited.then_some(72),
+            ..Default::default()
+        });
+        for (step, z) in [3., 3.24, 3.].into_iter().enumerate() {
+            scene.number += 1;
+            scene.pbr_passes[0].camera.eye[2] = z;
+            assert!(renderer.draw(device, shaders, &scene).unwrap());
+            let report = block_on(renderer.submission_report(device)).unwrap();
+            let image = block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+            device.check().unwrap();
+            let levels: Vec<_> = report.selections.iter().map(|(_, l)| *l).collect();
+            assert_eq!(levels.len(), 1024);
+            let close = levels.iter().filter(|&&l| l == Some(0)).count();
+            let distant = levels.iter().filter(|&&l| l == Some(1)).count();
+            assert!(distant > 0 && close + distant < levels.len());
+            assert_eq!(close == 0, step == 1);
+            let triangles = report.main_shading(1).triangles;
+            assert_eq!(triangles, (4 * close + 2 * distant) as u64);
+            if mode == SubmissionMode::Cpu {
+                reference.push((image, levels));
+            } else {
+                assert_eq!(reference[step].1, levels);
+                assert!(
+                    image
+                        .iter()
+                        .zip(&reference[step].0)
+                        .all(|(x, y)| x.abs_diff(*y) <= 1)
+                );
+                assert!(report.passes.iter().any(|p| p.cluster_batches != 0));
+                assert_eq!(report.capacity_fallbacks > 0, limited);
+            }
+            println!(
+                "DRIVEN_FOLIAGE {target} {mode:?} limited={limited} step={step} near={close} far={distant} triangles={triangles}"
+            );
+        }
+    }
+}
+
 fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
     use SubmissionMode::*;
     use falx_runtime::{
@@ -577,7 +747,8 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
             renderer.set_submission_mode(mode);
             renderer.set_lighting_path(LightingPath::Deferred);
             renderer.set_cluster_options(ClusterOptions {
-                enabled: cluster,
+                enabled: mode == Gpu,
+                prefer_instancing: !cluster,
                 ..Default::default()
             });
             renderer.set_hiz(hiz);
@@ -650,6 +821,9 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
             }
             if cluster {
                 assert!(report.passes.iter().any(|p| p.cluster_batches > 0));
+            } else if mode == Gpu {
+                assert_eq!(report.cluster_output_bytes, 0);
+                assert!(report.instance_only_items > 0);
             }
             let image = block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
             let baseline = baseline.get_or_insert_with(|| (image.clone(), main.triangles));
@@ -670,6 +844,29 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                 report.replayed,
                 report.cluster_output_bytes
             );
+            if count == 8192 && moving == 0 {
+                // Capture a separate window so query writes and readback never
+                // enter the normal wall-time sample.
+                #[cfg(windows)]
+                crate::timing::profile(
+                    device,
+                    shaders,
+                    &mut frame,
+                    &mut renderer,
+                    &format!("{target} {mode:?} cluster={cluster} hiz={hiz}"),
+                );
+                #[cfg(target_os = "android")]
+                {
+                    #[cfg(feature = "profiler")]
+                    crate::timing::profile(
+                        device,
+                        shaders,
+                        &mut frame,
+                        &mut renderer,
+                        &format!("{target} {mode:?} cluster={cluster} hiz={hiz}"),
+                    );
+                }
+            }
             if count == 1024 && mode != Legacy && !hiz {
                 // No change to the range union. Every instance now crosses
                 // its 3.575 m exit. Reusing the old count or LOD fails here.
@@ -833,6 +1030,7 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
                     bypass_bvh,
                     index_limit,
                     reference_limit,
+                    prefer_instancing: true,
                 });
                 frame.number += 1;
                 assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
@@ -869,6 +1067,7 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
             }
         }
         verify_bvh(&mut device, shaders);
+        verify_foliage(&mut device, shaders, target);
         verify_splits(&mut device, shaders, frame.clone());
         verify_surfaces(&mut device, shaders, &frame);
         for path in [LightingPath::TiledForward, LightingPath::Deferred] {
@@ -1051,6 +1250,35 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
         let report = block_on(renderer.submission_report(&device)).unwrap();
         assert_eq!(report.selections[1].1, Some(level));
         assert_eq!(report.template_hits, 1);
+    }
+    // The third object is outside the main view. Its entry is 2, level 1
+    // is configured but streaming. Change history owner, retire and restore
+    // individual tiers without ever selecting a missing or stale binding.
+    for (revision, d, ready, expected) in [
+        (41, 60., 0b101, Some(2)),
+        (41, 35., 0b101, Some(0)),
+        (41, 60., 0b101, Some(0)),
+        (41, 60., 0b100, Some(2)),
+        (41, 60., 0, None),
+        (41, 60., 0b111, Some(1)),
+        (42, 60., 0b101, Some(2)),
+    ] {
+        frame.number += 1;
+        let o = &mut Arc::make_mut(&mut frame.pbr_passes[0].objects)[2];
+        o.source.center = Some(Vec3::Z * (3. - d));
+        let payload = Arc::make_mut(o.source.payload.as_mut().unwrap());
+        payload.revision = revision;
+        for t in &mut payload.tiers {
+            t.ready = (ready & (1 << t.level)) != 0;
+        }
+        assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
+        let report = block_on(renderer.submission_report(&device)).unwrap();
+        assert_eq!(report.actual, Gpu);
+        assert_eq!(report.selections[2].1, expected);
+        assert_eq!(report.main_shading(1).triangles, 24);
+        println!(
+            "DRIVEN_WAIT {target} revision={revision} distance={d} ready={ready} selected={expected:?}"
+        );
     }
     if cfg!(target_os = "android") || std::env::var_os("FALX_VERIFY_SWEEP").is_some() {
         sweep(&mut device, shaders, target);

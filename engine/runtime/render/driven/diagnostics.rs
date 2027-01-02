@@ -43,6 +43,9 @@ pub struct PassReport {
 pub struct FrameReport {
     pub requested: SubmissionMode,
     pub actual: SubmissionMode,
+    pub fallback: Option<super::FallbackReason>,
+    pub compatibility_lods: usize,
+    pub instance_only_items: u64,
     pub passes: Vec<PassReport>,
     pub uploaded_bytes: u64,
     pub capacity_fallbacks: u64,

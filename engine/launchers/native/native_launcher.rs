@@ -1263,6 +1263,7 @@ mod windows_player {
                 falx_runtime::profile_thread!("Game");
                 let _timer_guard = TimerPeriodGuard::new(1);
                 let mut app = Application::default();
+                app.submission_mode = falx_runtime::render::driven::SubmissionMode::Gpu;
                 app.set_dpi_scale(initial_dpi);
                 app.window_state_mut().dpi_scale = initial_dpi;
                 let init_w = ((initial_size >> 32) as u32).max(1);
@@ -1471,6 +1472,12 @@ mod windows_player {
                 );
                 let mut pbr = PbrRenderer::default();
                 pbr.set_lighting_path(lighting_path);
+                pbr.set_submission_mode(falx_runtime::render::driven::SubmissionMode::Gpu);
+                pbr.set_cluster_options(falx_runtime::render::driven::clusters::ClusterOptions {
+                    enabled: true,
+                    prefer_instancing: true,
+                    ..Default::default()
+                });
                 log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
                 let mut last_size = None;
                 let mut last_warm = None;
@@ -1576,6 +1583,7 @@ mod windows_player {
         let mut device = unsafe { open_device(None) }?;
         log::info!(target: "falx::rhi", "Native graphics adapter: {}", device.adapter_name());
         let mut app = Application::default();
+        app.submission_mode = falx_runtime::render::driven::SubmissionMode::Gpu;
         let is_partitioned = mounted.entry.is_partitioned();
         let (cmd_tx, cmd_rx) = channel::<StreamCommand>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1592,6 +1600,12 @@ mod windows_player {
         // Step one skeleton frame before async assets arrive to verify progressive fallback safety.
         let mut pbr = PbrRenderer::default();
         pbr.set_lighting_path(lighting_path);
+        pbr.set_submission_mode(falx_runtime::render::driven::SubmissionMode::Gpu);
+        pbr.set_cluster_options(falx_runtime::render::driven::clusters::ClusterOptions {
+            enabled: true,
+            prefer_instancing: true,
+            ..Default::default()
+        });
         log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
         let skeleton_frame = app.frame(0.0)?;
         let (pre, evict) = app.take_frame_gpu_ops();

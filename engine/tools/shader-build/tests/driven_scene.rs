@@ -3,6 +3,8 @@
 
 #[path = "common/driven.rs"]
 mod driven;
+#[path = "common/timing.rs"]
+mod timing;
 use falx_runtime::{
     foundation::tasks::block_on, render::pbr::PbrShaders, wgpu_backend::WgpuDevice,
 };

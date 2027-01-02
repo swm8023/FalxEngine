@@ -266,6 +266,17 @@ impl Selection {
             .collect();
         let mut rows = Vec::new();
         let mut bindings = Vec::new();
+        // Split off incompatible payloads *before* any dispatch. The history
+        // and actual buffers are indexed across all views, unlike input pages.
+        let output_limit = if mode == SubmissionMode::Gpu {
+            device
+                .indirect_limits()
+                .unwrap()
+                .storage_binding_bytes
+                .min(device.capabilities().max_buffer_size)
+        } else {
+            u64::MAX
+        };
         for (p, pass) in frame.pbr_passes.iter().enumerate() {
             let direct = needs_direct_captures(pass, index);
             if pass
@@ -285,7 +296,11 @@ impl Selection {
                     model: o.source.model,
                     revision: payload.revision,
                 };
-                if direct || !supported(o, pass, index, payload) {
+                if direct
+                    || !supported(o, pass, index, payload)
+                    || (rows.len() as u64 + 1) * 4 > output_limit
+                    || (5 + payload.tiers.len() as u64) * 16 > output_limit
+                {
                     // Keep all sections of an incompatible model in one CPU
                     // decision before any pass filtering, including shadows.
                     let center = o.source.center.unwrap_or_else(|| o.world_center.into());

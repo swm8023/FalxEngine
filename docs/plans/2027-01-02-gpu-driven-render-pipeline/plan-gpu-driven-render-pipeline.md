@@ -6,7 +6,7 @@
 **Scope Source:** `docs/scope/2027-01-02-gpu-driven-render-pipeline.md`
 **Architecture:** 沿用流送 Cell 和模型表，CPU 维护候选段、资源与可用档快照，GPU 对实例统一选档后逐视图筛选。Hybrid 几何共享完整范围与同档 Cluster，CPU 直接实例绘制保底，GPU 按绑定兼容批次填充索引间接参数。
 **Tech Stack:** Rust、wgpu、WESL、React 与 TypeScript，Windows DX12/Vulkan、Android Vulkan、Web。
-**Verification:** 运行 `cargo test --release --locked -p falx-runtime --features pc-vulkan` 和下列原生离屏、跨端与场景检查。按规格验收表逐项报告，保持原样例只读，临时输出限 `build/verification/gpu-driven-render-v1/`。 A/B/C 使用同一个同步后提交和相同配置，分离 16:9 旧路径百万三角形镜头与独立实例阶梯。城市基准串行等待仅作正确性与串行延迟诊断。
+**Verification:** 运行 `cargo test --release --locked -p falx-runtime --features pc-vulkan` 和下列原生离屏、跨端与场景检查。按规格验收表逐项报告，保持原样例只读，本任务新增验证临时输出限 `build/verification/gpu-driven-render-v1/`。工作区既有测试将运行于隔离树中，沿用其 `build/verification/<task>/` 固定目录并在验后核对清理，系统临时路径定向到本任务验证目录。 A/B/C 使用同一个同步后提交和相同配置，分离 16:9 旧路径百万三角形镜头与独立实例阶梯。城市基准串行等待仅作正确性与串行延迟诊断。
 
 ---
 
@@ -140,8 +140,103 @@ Windows 实机扩大回归。`FALX_VERIFY_SWEEP=1` 运行 `cargo test --release 
 
 **Acceptance:** 逐条记录规格 12 项验收，硬件未验项目保留明确缺口。仅同步已验证事实。
 
-- [ ] **Step 1:** 在 Windows DX12/Vulkan、Android Vulkan、Web 对照 A/B/C，使用 College Office、After the Rain、多 Cell 植被和 world-streaming-demo 的隔离数据，记录几何负载、独立实例递增、图像和逐阶段开销。 执行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test driven_scene -- --ignored --nocapture`，Windows 两后端均记录正常流水帧时，另用 `city_hlod_gpu` 和 `dual_state_lightmap` 对照。通过 `cargo build --release --locked -p falx-android --example driven_probe --target aarch64-linux-android` 和独立 adb shell 入口运行 Android Vulkan，核实真实剔除、跨 Mesh IB、间接参数、像素和适配器。不得覆盖原 APK 或以包校验代替真机。Web 核对兼容。 验证用的内置着色器库由 Windows 测试输出到本工作树唯一验证目录，Android 和 Windows 共用离屏场景与断言，独立 ARM64 进程不依赖已安装应用。 实景只对已隔离的验证目录副本运行 `cargo test --release --locked -p falx-cli --features driven-verify --bin falx-cli -- driven_verify::project --ignored --nocapture`。固定原始相机和 16:9，逐轮对照，参数读回与图像核对移出计时区间。 三组分别冷建场景和渲染器。记录各帧的资产、几何页、剔除页及 RenderGraph 已知分项峰值，几何页与资产重叠，不相加。 追加 `FALX_VERIFY_SWEEP=1` 运行 driven_scene（测试参数 `--ignored --nocapture --test-threads=1`），不与其它 GPU 测试并发采样。以 1,024 和 8,192 个物体、1 和 8 个 Cell、每 8 个移动 1 个的轨迹核对 B/C 选择、上传、剔除和在途页。 以 `FALX_VERIFY_PROJECT=world-streaming-demo` 选择主地图，固定高度 14 米往返 25–510 米，逐站核对塔楼代理、实际几何与材质版本。用相同冻结对象帧比较 A/A、B/A、C/A，单列独立重建与冻结画面差异。 在 `engine/runtime/render/driven.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/driven/selection.rs`、`engine/runtime/render/driven/clusters.rs`、`engine/runtime/render/pipeline/pipeline.rs` 和 `engine/runtime/render/view/setup.rs` 补弱端路径原因与单叶同几何的工作量判定。原生启动器和实景默认对单叶同几何组走实例，跨网格组仍可走 Cluster。网格压力测试的实例行打开自动选择并断言零临时 IB，细筛行强制打开对照。 早期 C 在两个实景中单帧记录 626/553 个 Pass，超过 `engine/runtime/rhi/wgpu/gpu_device.rs` 原 256 个计时上限。增加查询容量，复测覆盖率并单列间接、深度和主色阶段，不得把不完整的 GPU 总计当作整帧。冻结图像对照另加关闭细筛与单独查看 BaseColor 的诊断组（单列，不替代完整照明）以定位差异。 另在 `engine/tools/shader-build/tests/common/driven.rs` 对照四 Cell 遮罩植被卡片、镜像缩放和最大距离，按三端 B/C 核查。实景连续多次冷建出现过设备内存不足，正式分场景和后端使用独立测试进程，完整退出后再开始下一组。
+- [ ] **Step 1:** 在 Windows DX12/Vulkan、Android Vulkan、Web 对照 A/B/C，使用 College Office、After the Rain、多 Cell 植被和 world-streaming-demo 的隔离数据，记录几何负载、独立实例递增、图像和逐阶段开销。 执行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test driven_scene -- --ignored --nocapture`，Windows 两后端均记录正常流水帧时，另用 `city_hlod_gpu` 和 `dual_state_lightmap` 对照。通过 `cargo build --release --locked -p falx-android --example driven_probe --target aarch64-linux-android` 和独立 adb shell 入口运行 Android Vulkan，核实真实剔除、跨 Mesh IB、间接参数、像素和适配器。不得覆盖原 APK 或以包校验代替真机。Web 核对兼容。 验证用的内置着色器库由 Windows 测试输出到本工作树唯一验证目录，Android 和 Windows 共用离屏场景与断言，独立 ARM64 进程不依赖已安装应用。 实景只对已隔离的验证目录副本运行 `cargo test --release --locked -p falx-cli --features driven-verify --bin falx-cli -- driven_verify::project --ignored --nocapture`。固定原始相机和 16:9，逐轮对照，参数读回与图像核对移出计时区间。 三组分别冷建场景和渲染器。记录各帧的资产、几何页、剔除页及 RenderGraph 已知分项峰值，几何页与资产重叠，不相加。 追加 `FALX_VERIFY_SWEEP=1` 运行 driven_scene（测试参数 `--ignored --nocapture --test-threads=1`），不与其它 GPU 测试并发采样。以 1,024 和 8,192 个物体、1 和 8 个 Cell、每 8 个移动 1 个的轨迹核对 B/C 选择、上传、剔除和在途页。 以 `FALX_VERIFY_PROJECT=world-streaming-demo` 选择主地图，固定高度 14 米往返 25–510 米，逐站核对塔楼代理、实际几何与材质版本。用相同冻结对象帧比较 A/A、B/A、C/A，单列独立重建与冻结画面差异。 在 `engine/runtime/render/driven.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/driven/selection.rs`、`engine/runtime/render/driven/clusters.rs`、`engine/runtime/render/pipeline/pipeline.rs` 和 `engine/runtime/render/view/setup.rs` 补弱端路径原因与单叶同几何的工作量判定。原生启动器和实景默认对单叶同几何组走实例，跨网格组仍可走 Cluster。网格压力测试的实例行打开自动选择并断言零临时 IB，细筛行强制打开对照。 早期 C 在两个实景中单帧记录 626/553 个 Pass，超过 `engine/runtime/rhi/wgpu/gpu_device.rs` 原 256 个计时上限。增加查询容量，复测覆盖率并单列间接、深度和主色阶段，不得把不完整的 GPU 总计当作整帧。冻结图像对照另加关闭细筛与单独查看 BaseColor 的诊断组（单列，不替代完整照明）以定位差异。 另在 `engine/tools/shader-build/tests/common/driven.rs` 对照四 Cell 遮罩植被卡片、镜像缩放和最大距离，按三端 B/C 核查。实景连续多次冷建出现过设备内存不足，正式分场景和后端使用独立测试进程，完整退出后再开始下一组。 为 PC 和 Android 在 `engine/tools/shader-build/tests/common/timing.rs` 共享 8 帧分阶段采集。由 `engine/tools/shader-build/tests/driven_scene.rs` 和 `engine/launchers/android/examples/driven_probe.rs` 接入。Android 验证程序再加 `--features profiler` 单独运行，识别不支持时间戳的设备。 以同一植被轨迹限制每批临时 IB 至 72 项，要求溢出时仍与 B 完全同档，面数不变。GPU 距离 60 米另覆盖规则版本变化、旧档失效、无可用档及重获资源。 After the Rain 的 Vulkan 在第十组冷建时仍耗尽设备内存，冻结图像单独重开同后端、同物理适配器设备；用 `FALX_VERIFY_SMOKE=1` 复测不含计时的图像组，单独保留前面已经跑完的帧时。 已测到 8,192 实例强制细筛下单线程 ClusterScan 占用突出。使用 `engine/assets/shaders/system/cluster_cull.wesl` 现有一次调度的 64 个线程并行扫描。先检验整页容量，不能完整容纳时继续逐单元分配。复测多块边界、溢出、空计数、近远档、覆盖及三端时间。
 - [ ] **Step 2:** 运行 `cargo test --release --locked --workspace`、`cargo check --release --locked -p falx-web --target wasm32-unknown-unknown` 与 `cargo check --release --locked -p falx-android --target aarch64-linux-android`。复核各阶段计数、峰值显存、带宽和帧时分布后同步 wiki。
 - [ ] **Step 3:** 验证通过后通过 git-workflow 单独 checkpoint，限定本单元文件并记录 verification 结果。
 
 三端离屏验证入口。先运行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test driven_scene -- --ignored` 产生同源 Vulkan 库，再通过上述 ARM64 构建命令和 NDK 27.2 的 API 24 clang 链接，使用 adb 在独占临时目录执行，验后移除。PA2373（API 34，Mali-G710 MC10）实机退出码 0。阴影、Velocity、Deferred 的跨网格非空参数均为 `[108,1,0,0,0]`，限制任一容量为 72 后由 72 和 36 两条非空命令覆盖。Forward、逐通道图像对照、实际档交接、65,537 个实例末项可见均通过。此入口逐帧读回用于核对正确性，不能用作正常流水帧时。 重新构建的 Android Vulkan 探针也已在同一设备复核两种主色和两种粒度的补绘，遮挡移开补绘 12 个三角形，主色 12 个。Web `cargo check --release --locked -p falx-web --target wasm32-unknown-unknown` 通过。
+
+#### 验收证据索引
+
+A、B、C 分别指 Legacy、Cpu、Gpu。各过程使用同一任务提交基础 `3b64367` 与内置 Shader 库，没有混入主工作树并行的灯光、阴影和后处理改动。图像读回、参数诊断和单独的 Profiler 采样均不参与当帧选档。下列序号对应规格验收。
+
+| 项 | 覆盖与边界 |
+| --- | --- |
+| 1 | `falx-build --lib hybrid` 的 GLB 别名、重导、平台派生与损坏缓存测试，运行时旧布局、属性、原序与模型开关。FBX 的解码后入口相同，未单列 FBX 人工重导。 |
+| 2 | `scene::instanced`、`render::sync` 及段测试检查身份复用、批量修改、移动、跨界和不可靠范围。四 Cell 遮罩卡片包含镜像缩放。真实多 Cell 批量组件与普通组件混用的整场播放未独立量时。 |
+| 3 | `verify_bvh` 对照关闭、逐叶与层次路径，访问 / 跳过 / 测试叶子从 5/0/3 到 3/2/1。深度与 Atlas 另用 `verify_surfaces` 对照。 |
+| 4 | `world-streaming-demo` 实际塔楼档号、材质和 HLOD 互斥。另用 4 个 Cell 的 1,024 株刚性遮罩卡片，近档两片、远档一片，实际绘制距离上限 3.36 米。相机 Z 为 3、3.24、3 米时，近 / 远 / 隐藏依次为 412/496/116、0/452/572、412/496/116，主色为 2,640、904、2,640 面，B/C 一致。卡片是构造的功能样本，不作真实植被性能数据。 |
+| 5 | `driven_scene` 同批两来源集合、105 米双向历史、100/110 米等号、111 米退档和 60 米缺档 / 等待。真实 GPU 额外核对第 3 个离屏对象在 60 米的无历史入口、旧档失效、空集、就绪及规则版本变化。 |
+| 6 | `verify_splits` 比较仅移动光源、换纹理、改 cutoff、停投和冷建 Atlas。CPU 对潜在多档投影者整图保守失效。 |
+| 7 | `verify_surfaces` 比较主深度零级、影图和速度图。两个 Windows 后端和 Android 的局部遮挡与恢复序列通过。透明、镜面、蒙皮和变形另有运行时测试，未把它们计入刚性间接命令。 |
+| 8–9 | `driven_scene` 同页不同几何与相同局部编号，主色无直接项，充分容量 108 索引，受限时 72 与 36，纹理和灯图变更拆批。StencilRef 由状态键单测覆盖。三端植被用例同时限制每批 72 项，确有容量回退，档号、像素与面数仍与 B 一致。 |
+| 10 | `indirect_gpu` 两帧核对五字段、偏移、负基点和像素。原生 65,537 项只显示最后一项，B 为 1 条直接命令，C 为 2 条间接命令且仅 1 条非空，均 12 面。Web 使用兼容路径。 |
+| 11–12 | 分别记录实景和独立实例规模、帧时、图像差异、上传和可观测内存。帧时反映离屏工作量，不包含窗口呈现、桌面合成和屏幕刷新。 |
+
+#### 独立实例压力（并行扫描前）
+
+Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 34、Mali-G710 MC10，未采到 GPU 驱动版本。两台设备均获授 8 个阶段存储绑定、128 MiB 绑定上限。以 `FALX_VERIFY_SWEEP=1` 串行运行 `driven_scene`，Android 运行 Release 版 `driven_probe`。固定 320×180 正交镜头，无灯，12 面立方体，含一对同几何异材质距离档。A 用预先求得的同档快照。每个组合预热 16 帧、3 轮各 16 帧，轮末排空。帧样本从准备本帧变换到 `PbrRenderer::draw` 提交，含等待可用帧槽，不含游戏世界更新。P95 按最近秩在 16 帧中为最大值。Windows 有并行开发活动，极端峰值保留，不能认定来自单个渲染阶段。
+
+移动间隔 0 表示全静态，8 表示每 8 个实例沿 Z 移动 1 个。C 为单叶同几何组自动走完整实例，C+F 强制细筛，C+H 再开启 Hi-Z。1,024 / 8,192 例的主色分别为 12,288 / 86,016 面，B/C 与 A 的图像通道差均不超过 1。C 的静态 8 Cell 拒绝 1 个 Cell，命中 7 个段，复用帧槽时可见性与选档输入仅上传 32 B。此处上传量不含普通对象缓冲、纹理和全局参数。
+
+| GPU 与实例数 / Cell 数 / 移动间隔 | 模式 | 中位数 3 轮（ms） | P95 3 轮（ms） | 含排空均时 3 轮（ms） | 峰值剔除页（B） |
+| --- | --- | --- | --- | --- | ---: |
+| Dx12 1024/1/0 | A | 2.25/2.30/2.27 | 2.54/2.80/2.56 | 2.30/2.35/2.30 | 0 |
+| Dx12 1024/1/0 | B | 2.93/3.41/4.03 | 3.57/4.53/5.61 | 3.12/3.45/4.11 | 0 |
+| Dx12 1024/1/0 | C | 0.55/0.56/0.56 | 0.91/0.90/0.80 | 0.64/0.64/0.61 | 590368 |
+| Dx12 8192/8/0 | A | 15.75/16.27/16.34 | 17.18/18.52/18.37 | 15.75/16.38/16.59 | 0 |
+| Dx12 8192/8/0 | B | 25.99/26.75/25.88 | 28.87/29.98/28.51 | 25.82/26.79/25.39 | 0 |
+| Dx12 8192/8/0 | C | 0.90/0.82/0.93 | 1.32/1.30/1.41 | 0.98/0.96/1.03 | 4129312 |
+| Dx12 8192/8/0 | C+F | 14.73/14.84/15.06 | 15.42/15.47/15.92 | 15.09/15.09/15.31 | 20647424 |
+| Dx12 8192/8/0 | C+H | 52.30/50.94/52.83 | 58.55/516.73/497.19 | 53.82/81.59/81.41 | 36476160 |
+| Dx12 8192/8/8 | A | 29.03/28.45/29.51 | 36.04/34.62/35.60 | 29.24/28.74/29.92 | 0 |
+| Dx12 8192/8/8 | B | 37.42/34.63/36.75 | 44.28/41.57/49.78 | 37.44/36.66/38.73 | 0 |
+| Dx12 8192/8/8 | C | 77.24/65.72/104.11 | 625.18/1073.42/1140.17 | 141.30/169.46/166.56 | 4129312 |
+| Vulkan 1024/1/0 | A | 2.12/2.18/2.25 | 2.36/2.31/2.46 | 2.15/2.19/2.28 | 0 |
+| Vulkan 1024/1/0 | B | 3.17/3.11/3.21 | 3.41/3.49/3.32 | 3.19/3.13/3.16 | 0 |
+| Vulkan 1024/1/0 | C | 0.39/0.36/0.40 | 0.48/0.50/0.59 | 0.42/0.38/0.42 | 590368 |
+| Vulkan 8192/8/0 | A | 17.23/16.61/16.36 | 22.31/18.39/17.78 | 17.30/16.60/16.62 | 0 |
+| Vulkan 8192/8/0 | B | 26.92/25.47/26.85 | 29.47/27.06/33.38 | 26.56/25.57/26.82 | 0 |
+| Vulkan 8192/8/0 | C | 0.52/0.51/0.59 | 1.17/1.11/0.97 | 0.63/0.64/0.64 | 4129312 |
+| Vulkan 8192/8/0 | C+F | 7.88/7.93/7.94 | 8.87/8.97/8.40 | 8.10/8.14/8.14 | 20647424 |
+| Vulkan 8192/8/0 | C+H | 51.58/52.98/52.84 | 56.92/57.23/60.76 | 52.96/53.08/52.73 | 36476160 |
+| Vulkan 8192/8/8 | A | 24.09/23.89/24.54 | 26.00/24.59/28.44 | 24.12/23.57/24.79 | 0 |
+| Vulkan 8192/8/8 | B | 31.87/32.69/31.87 | 38.95/34.29/38.71 | 32.32/32.50/32.36 | 0 |
+| Vulkan 8192/8/8 | C | 68.89/71.36/62.52 | 79.44/517.79/84.75 | 67.98/125.92/65.81 | 4129312 |
+| Android Vulkan 1024/1/0 | A | 4.99/6.88/5.60 | 7.94/8.44/10.81 | 5.87/7.01/6.60 | 0 |
+| Android Vulkan 1024/1/0 | B | 9.87/8.57/8.50 | 13.42/15.38/10.53 | 10.50/10.23/9.13 | 0 |
+| Android Vulkan 1024/1/0 | C | 3.08/3.00/2.96 | 3.86/3.82/3.35 | 3.26/3.15/3.13 | 590368 |
+| Android Vulkan 8192/8/0 | A | 60.59/60.76/60.36 | 68.81/61.92/62.80 | 61.74/61.14/60.84 | 0 |
+| Android Vulkan 8192/8/0 | B | 90.17/90.46/89.88 | 92.24/91.94/92.39 | 90.44/90.47/90.45 | 0 |
+| Android Vulkan 8192/8/0 | C | 7.78/7.03/7.12 | 9.55/7.88/8.40 | 7.87/7.28/7.41 | 4129312 |
+| Android Vulkan 8192/8/0 | C+F | 31.64/32.91/32.33 | 34.26/37.52/37.54 | 32.35/33.97/33.62 | 20647424 |
+| Android Vulkan 8192/8/0 | C+H | 158.65/158.81/157.34 | 160.09/159.68/160.00 | 161.17/161.35/160.14 | 36476160 |
+| Android Vulkan 8192/8/8 | A | 80.18/78.95/78.33 | 81.79/84.70/85.11 | 85.29/85.54/85.04 | 0 |
+| Android Vulkan 8192/8/8 | B | 106.90/106.90/106.90 | 108.04/108.59/109.52 | 111.25/111.17/111.42 | 0 |
+| Android Vulkan 8192/8/8 | C | 176.74/176.73/174.98 | 391.09/180.80/181.13 | 208.76/180.76/180.09 | 4129312 |
+
+对三轮中位数取中位数，以下为耗时变化百分比，负值代表耗时下降。
+
+| GPU 与规模 | B/A | C/A | C/B |
+| --- | ---: | ---: | ---: |
+| Dx12 1024/1/0 | 50.2 | -75.3 | -83.5 |
+| Dx12 8192/8/0 | 59.7 | -94.5 | -96.5 |
+| Dx12 8192/8/8 | 26.6 | 166.1 | 110.2 |
+| Vulkan 1024/1/0 | 45.1 | -82.1 | -87.7 |
+| Vulkan 8192/8/0 | 61.6 | -96.9 | -98.1 |
+| Vulkan 8192/8/8 | 32.3 | 186.0 | 116.1 |
+| Android Vulkan 1024/1/0 | 53.1 | -46.4 | -65.0 |
+| Android Vulkan 8192/8/0 | 48.8 | -88.2 | -92.1 |
+| Android Vulkan 8192/8/8 | 35.4 | 123.8 | 65.3 |
+
+全静态 C 有明确提升。移动 1/8 时三端均回退，实测 C 输入上传 655,392–786,464 B（末帧、按后端），移动打断静止快照与批次复用，仍需重新准备扩展候选。B 在该样本慢于 A。8,192 个静态实例时 Android 的 C / C+F / C+H 三轮中位数分别为 7.12 / 32.33 / 158.65 ms。临时 IB 与引用容量依次为 0 / 4,587,520 / 6,881,280 B 每帧，按分配上界估算额外缓冲压力，没有实测外部内存总线流量。
+
+原生路径和压力单元。Windows 默认及 `--features pc-vulkan,profiler` 的 `falx-native`、Web Wasm、Android ARM64 和 `cargo check --release --locked --workspace --tests` 均通过。Android 先用默认构建验证，再由同源 probe 开启 `--features profiler`，通过新建的临时 ADB shell 目录执行，无 APK 写入。Windows 的 `driven_scene` 与 `system_contracts` 分别通过 2 / 7 项。补充 8 帧独立采样，以下以微秒表示按同名标记逐帧合计后的中位数，Hi-Z 列为各子项中位数之和。破折号表示无对应标记，整段复用会跳过部分 CPU 工作。此处无投影光源。
+
+| 后端与模式 | Pass 覆盖 | CPU 段筛 / 排序 / 编码 / 提交 | GPU 选档 / 实例 / Count / Scan / Scatter | GPU Hi-Z / 预深度速度 / 主色 |
+| --- | --- | --- | --- | --- |
+| Dx12 A | 4/4 | —/—/404.3/263.6 | —/—/—/—/— | —/470.1/461.2 |
+| Dx12 B | 4/4 | 94.8/275.7/397.7/207.3 | —/—/—/—/— | —/477.1/465.7 |
+| Dx12 C | 7/7 | —/—/440.3/96.8 | 35.9/160.9/—/—/— | —/419.4/426.1 |
+| Dx12 C+F | 29/29 | —/—/1437.5/243.4 | 17.5/—/167.2/14315.3/236.8 | —/194.5/357.7 |
+| Dx12 C+H | 74/74 | 243.6/1124.2/3459.6/449.5 | 45.5/—/645.9/64933.4/1073.8 | 1101.9/759.8/1571.8 |
+| Vulkan A | 4/4 | —/—/244.3/180.2 | —/—/—/—/— | —/422.4/451.8 |
+| Vulkan B | 4/4 | 89.1/272.7/240.6/183.3 | —/—/—/—/— | —/424.9/452.2 |
+| Vulkan C | 7/7 | —/—/181.0/50.7 | 35.5/155.0/—/—/— | —/389.8/441.8 |
+| Vulkan C+F | 29/29 | —/—/638.6/95.3 | 20.3/—/203.1/12343.0/217.8 | —/168.2/254.0 |
+| Vulkan C+H | 74/74 | 255.5/1312.4/1335.1/620.4 | 61.1/—/568.3/45570.7/873.1 | 1047.1/496.3/734.9 |
+| Android Vulkan A | 4/4 | —/—/765.4/2356.3 | —/—/—/—/— | —/1605.7/1442.6 |
+| Android Vulkan B | 4/4 | 188.7/778.1/752.7/1861.6 | —/—/—/—/— | —/1414.0/1695.2 |
+| Android Vulkan C | 7/7 | —/—/490.3/326.9 | 4.9/269.1/—/—/— | —/617.5/958.3 |
+| Android Vulkan C+F | 29/29 | —/—/1977.8/799.6 | 6.6/—/153.4/23074.4/1099.8 | —/1181.7/1320.4 |
+| Android Vulkan C+H | 74/74 | 345.3/3253.0/4462.8/7542.1 | 28.6/—/1076.8/30209.5/1352.5 | 659.9/1413.5/1301.3 |

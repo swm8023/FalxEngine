@@ -1605,7 +1605,26 @@ impl FrameRendererLists {
                         let first = &rest.as_slice()[0];
                         let rule = key(first);
                         let remaining = clusters::remaining_output(&self.capture);
-                        let eligible = remaining >= 28
+                        // One compatible state, one geometry, one leaf: there
+                        // is neither a batch nor a BVH subtree to eliminate.
+                        let whole_leaf = self.clusters.prefer_instancing
+                            && find(first).cluster.as_ref().is_some_and(|g| {
+                                g.slice.sections[g.section as usize].len() == 1
+                                    && rest
+                                        .as_slice()
+                                        .iter()
+                                        .skip(1)
+                                        .take_while(|d| key(d) == rule)
+                                        .all(|d| {
+                                            find(d).cluster.as_ref().is_some_and(|other| {
+                                                Arc::ptr_eq(&g.slice, &other.slice)
+                                                    && g.section == other.section
+                                                    && g.base == other.base
+                                            })
+                                        })
+                            });
+                        let eligible = !whole_leaf
+                            && remaining >= 28
                             && rule.cluster_page.is_some()
                             && self.clusters.enabled
                             && shader_index.compute_key("cluster_cull", &[]).is_ok();
@@ -1643,7 +1662,7 @@ impl FrameRendererLists {
                             .iter()
                             .take(max)
                             .take_while(|d| {
-                                if pull.is_some() {
+                                if pull.is_some() || whole_leaf {
                                     key(d) == rule
                                 } else if !self.clusters.enabled {
                                     true
@@ -1653,6 +1672,9 @@ impl FrameRendererLists {
                             })
                             .count();
                         ensure(n > 0, "empty cluster candidate page")?;
+                        if pull.is_none() {
+                            self.capture.report.instance_only_items += n as u64;
+                        }
                         let mut run: Vec<_> = rest.by_ref().take(n).collect();
                         let mut inputs = Vec::new();
                         let mut candidates = Vec::with_capacity(run.len());

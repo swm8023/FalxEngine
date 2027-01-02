@@ -5,6 +5,9 @@ use crate::rhi::{gfx, gpu};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClusterOptions {
     pub enabled: bool,
+    /// Skip a temporary IB when a one-leaf section already forms a single
+    /// complete indexed instance batch. Distinct geometries can still merge.
+    pub prefer_instancing: bool,
     pub bypass_bvh: bool,
     pub index_limit: Option<u32>,
     /// Limit on logical index-to-vertex references, including repeated vertices.

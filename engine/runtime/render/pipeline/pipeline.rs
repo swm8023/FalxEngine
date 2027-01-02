@@ -612,7 +612,9 @@ impl PbrRenderer {
         let mut visibility = device.encoder();
         #[cfg(feature = "profiler")]
         visibility.set_profile_frame(frame.number);
-        let mode = self.submission_mode.resolve(device, &self.shader_index);
+        let (mode, fallback) =
+            self.submission_mode
+                .resolve(device, &self.shader_index, self.clusters.enabled);
         let (selection, chosen) = crate::render::driven::selection::Selection::prepare(
             &self.selection,
             device,
@@ -696,6 +698,9 @@ impl PbrRenderer {
         let enable_planar = recipe.has_feature("PlanarFeature");
         let mut frame_lists = FrameRendererLists::new();
         frame_lists.clusters = self.clusters;
+        frame_lists.clusters.enabled &= fallback.is_none();
+        frame_lists.capture.report.fallback = fallback;
+        frame_lists.capture.report.compatibility_lods = selection.compatibility.len();
         frame_lists.hiz.enabled = self.enable_hiz;
         frame_lists.hiz.number = frame.number;
         frame_lists.hiz.histories = self.depth_history.clone();

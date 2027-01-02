@@ -3,6 +3,9 @@
 #[cfg(target_os = "android")]
 #[path = "../../../tools/shader-build/tests/common/driven.rs"]
 mod driven;
+#[cfg(all(target_os = "android", feature = "profiler"))]
+#[path = "../../../tools/shader-build/tests/common/timing.rs"]
+mod timing;
 
 #[cfg(target_os = "android")]
 fn main() {
