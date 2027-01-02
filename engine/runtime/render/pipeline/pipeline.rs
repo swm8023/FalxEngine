@@ -11,6 +11,7 @@ pub use preview::PreviewPipeline;
 use crate::environment::render_params::{ViewLimits, ViewPostProcess};
 use crate::foundation::{Error, Result, TargetId};
 use crate::render::DebugViewMode;
+use crate::render::driven::{SubmissionMode, FrameReport, diagnostics::Capture};
 use crate::render::draw_resources::DrawResources;
 #[cfg(test)]
 use crate::render::features::{SCENE_COLOR, pack_user_globals};
@@ -50,6 +51,8 @@ struct FrameSlot {
 
 #[derive(Default)]
 pub struct PbrRenderer {
+    submission_mode: SubmissionMode,
+    capture: Capture,
     device: Option<gfx::DeviceId>,
     shader_index: ShaderIndex,
     pipeline_cache: PipelineCache,
@@ -81,6 +84,20 @@ pub struct PbrRenderer {
 }
 
 impl PbrRenderer {
+    pub fn set_submission_mode(&mut self, mode: SubmissionMode) {
+        if self.submission_mode != mode {
+            self.submission_mode = mode;
+            for atlas in self.atlases.values_mut() {
+                atlas.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Opt-in diagnostic copy after submission. Never part of the frame decision path.
+    pub async fn submission_report(&self, device: &dyn gpu::Device) -> Result<FrameReport> {
+        self.capture.read(device).await
+    }
+
     pub fn with_pipeline(kind: PipelineKind) -> Self {
         Self {
             pipeline_kind: kind,
@@ -555,6 +572,9 @@ impl PbrRenderer {
         };
         let enable_planar = recipe.has_feature("PlanarFeature");
         let mut frame_lists = FrameRendererLists::new();
+        let mode = self.submission_mode.resolve(device, &self.shader_index);
+        frame_lists.capture.report.requested = self.submission_mode;
+        frame_lists.capture.report.actual = mode;
         let mut atlases = HashMap::new();
         let mut pending_post_states = HashMap::new();
         let pending_outputs = &mut self.offscreen_scratch;
@@ -912,6 +932,9 @@ impl PbrRenderer {
                 frame_lists: &mut frame_lists,
                 globals: &frame_globals,
             };
+            let mut visibility = device.encoder();
+            #[cfg(feature = "profiler")]
+            visibility.set_profile_frame(frame.number);
             let mut encoder = device.encoder();
             #[cfg(feature = "profiler")]
             encoder.set_profile_frame(frame.number);
@@ -928,6 +951,7 @@ impl PbrRenderer {
                 |dev, alive_list_ids, resolved, env| {
                     env.frame_lists.prepare_alive_lists(
                         dev,
+                        &mut visibility,
                         shaders,
                         shader_index_ref,
                         env.pipelines,
@@ -943,7 +967,14 @@ impl PbrRenderer {
             )?;
             let compiled_lists = exec_env.frame_lists.system.compiled_count();
             let cmd = encoder.finish();
-            let submission = device.queue().submit(vec![cmd])?;
+            // The list preparation callback runs after graph liveness but before
+            // raster recording. Both command buffers belong to one queue submission.
+            let commands = if exec_env.frame_lists.capture.buffers.is_empty() {
+                vec![cmd]
+            } else {
+                vec![visibility.finish(), cmd]
+            };
+            let submission = device.queue().submit(commands)?;
             Ok((
                 submission,
                 outputs.executed_pass_count(),
@@ -993,6 +1024,7 @@ impl PbrRenderer {
                 atlas.needs_redraw = true;
             }
         }
+        self.capture = frame_lists.capture;
         self.atlases = atlases;
         self.post_states = pending_post_states;
         self.last_prewarmed = self.pipeline_cache.all_draws_ready();

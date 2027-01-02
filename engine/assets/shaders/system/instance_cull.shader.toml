@@ -1,0 +1,2 @@
+name = "InstanceCull"
+source = "instance_cull.wesl"

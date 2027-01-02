@@ -82,6 +82,7 @@ pub struct CompiledRendererList {
     /// Shared per-frame Vertex Buffer Slot 1 (`DrawInstanceBuffer`) when any draw uses
     /// `DrawBindingMode::Storage`. Bound strictly once per render pass/list.
     pub draw_instances: Option<(gfx::Buffer, u64)>,
+    pub indirect: Option<crate::render::driven::submit::IndirectList>,
     /// Bitmask of active Deferred ShadingModel IDs (`1u8 << id` for `id in 1..=7`) stamped by this list.
     pub active_shading_models: u8,
     pub payload: DrawPayload,
@@ -151,7 +152,7 @@ impl IndexedDrawSubmitter {
             pass.set_vertex_buffer(1, inst_buf, 0..*inst_bytes);
         }
         let mut submitted = 0usize;
-        for item in items {
+        for (batch, item) in items.iter().enumerate() {
             if pass_groups.len() > 1 {
                 let g0 = pass_groups
                     .get(item.group0_idx as usize)
@@ -213,11 +214,21 @@ impl IndexedDrawSubmitter {
                         pass.set_vertex_buffer(2, prev_vb, 0..*vertex_bytes);
                     }
                     pass.set_index_buffer(index_buffer, 0..*index_bytes, gpu::IndexFormat::U32);
-                    pass.draw_indexed(
-                        *first_index..(*first_index + *index_count),
-                        *base_vertex,
-                        instances,
-                    );
+                    if let Some(indirect) = &list.indirect {
+                        // Shift slot 1, never firstInstance, for portable native indirect draws.
+                        let bytes = u64::from(instances.start) * 8..u64::from(instances.end) * 8;
+                        pass.set_vertex_buffer(1, &indirect.visible, bytes);
+                        pass.draw_indexed_indirect(
+                            &indirect.commands,
+                            batch as u64 * gpu::INDEXED_ARGS_BYTES,
+                        )?;
+                    } else {
+                        pass.draw_indexed(
+                            *first_index..(*first_index + *index_count),
+                            *base_vertex,
+                            instances,
+                        );
+                    }
                 }
             }
             submitted += 1;

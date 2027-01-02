@@ -565,6 +565,7 @@ pub fn builtin_system_shader_contracts() -> Vec<SystemShaderContract> {
             keywords: &[],
         },
         tiles::contract(),
+        crate::render::driven::submit::contract(),
         crate::render::skinning::contract(),
         skybox_contract(),
         tonemap::ToneMapFeature::contract(),

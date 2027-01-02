@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 mod baked_light_occlusion;
 pub(crate) mod draw_resources;
+pub mod driven;
 #[path = "features/features.rs"]
 pub mod features;
 mod frame;

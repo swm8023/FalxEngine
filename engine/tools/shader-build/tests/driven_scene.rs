@@ -1,0 +1,211 @@
+//! Real renderer, same scene and configuration for all three submission paths.
+#![cfg(all(windows, feature = "city-gpu"))]
+
+use falx_runtime::{
+    fileloader::{
+        cooked::{LightData, LightKind},
+        uid::{AssetUid, builtin_uids},
+    },
+    foundation::{
+        CameraPose, TargetId,
+        math::{Mat4, Vec3},
+        tasks::block_on,
+    },
+    render::{
+        Frame, RenderTarget, TargetKind,
+        driven::SubmissionMode,
+        pbr::{LightingPath, PbrDrawItem, PbrLight, PbrPass, PbrRenderer, PbrShaders},
+    },
+    rhi::gpu::Device,
+    scene::{AssetStore, assets::fallback_cube_mesh},
+    wgpu_backend::WgpuDevice,
+};
+use falx_shader_build::{
+    BUILTIN_SYSTEM_SHADERS, ShaderCompileRequestV2, ShaderTarget, build_library_v2,
+};
+use std::{path::Path, sync::Arc};
+
+fn fixture() -> Frame {
+    let assets = AssetStore::default();
+    let mesh = assets.upsert_mesh(
+        AssetUid::deterministic("driven", "cube"),
+        Arc::new(fallback_cube_mesh()),
+    );
+    let objects = [-0.75, 0.75, 500.]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| PbrDrawItem {
+            skin: None,
+            skin_mode: Default::default(),
+            morph: None,
+            object_key: i as u64 + 1,
+            model: Mat4::from_translation(Vec3::X * x),
+            normal_to_world: Mat4::IDENTITY,
+            mesh,
+            materials: vec![Some(
+                assets.material_handle(builtin_uids::default_material()),
+            )],
+            cast_shadow: true,
+            receive_shadow: true,
+            lightmap: None,
+            reflection_plane: None,
+            render_layer_mask: 1,
+            world_center: [x, 0., 0.],
+            world_extent: [0.5; 3],
+            bounds_valid: true,
+            custom_data: [[0.; 4]; 2],
+        })
+        .collect::<Vec<_>>();
+    let pass = PbrPass {
+        view_layers: Default::default(),
+        post_process: Default::default(),
+        view_key: 1,
+        dt: 1. / 60.,
+        target: RenderTarget {
+            id: TargetId(1),
+            kind: TargetKind::Texture,
+            width: 160,
+            height: 90,
+        },
+        clear: [0., 0., 0., 1.],
+        camera: CameraPose {
+            eye: [0., 0., 3.],
+            look_at: [0.; 3],
+            ..Default::default()
+        },
+        orthographic_height: Some(2.),
+        exposure: 1.,
+        shadow_map_size: 256,
+        environment: Default::default(),
+        global_params: Default::default(),
+        custom_post_passes: Vec::new(),
+        baked_light_occlusion: Default::default(),
+        lights: vec![PbrLight {
+            model: Mat4::IDENTITY,
+            data: LightData {
+                kind: LightKind::Directional,
+                intensity: 2.,
+                cast_shadow: true,
+                ..Default::default()
+            },
+        }],
+        objects: objects.into(),
+        assets,
+    };
+    Frame {
+        pbr_passes: vec![pass],
+        ..Default::default()
+    }
+}
+
+fn run(target: ShaderTarget) {
+    use SubmissionMode::*;
+    let mut device = match target {
+        ShaderTarget::Vulkan => block_on(WgpuDevice::vulkan_headless()).unwrap(),
+        // SAFETY: no surface or borrowed native window.
+        ShaderTarget::Dx12 => block_on(unsafe { WgpuDevice::dx12(None) }).unwrap(),
+        _ => unreachable!(),
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let scratch = root.join("build/verification/gpu-driven-render-v1").join(format!("{target:?}"));
+    let sources = falx_shader_build::ProjectSources::new();
+    for sub in ["system", "surface", "include", "internal"] {
+        for file in std::fs::read_dir(root.join("engine/assets/shaders").join(sub)).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_file() {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let dest = scratch.join("engine/assets/shaders").join(sub);
+                std::fs::create_dir_all(&dest).unwrap();
+                std::fs::copy(&path, dest.join(name)).unwrap();
+            }
+        }
+    }
+    let requests = [
+        "engine/surface/lit.shader.toml",
+        "engine/surface/unlit.shader.toml",
+    ]
+    .into_iter()
+    .chain(BUILTIN_SYSTEM_SHADERS.iter().copied())
+    .map(|path| {
+        let mut req = ShaderCompileRequestV2::default_only(path);
+        req.platform = Some(
+            if target == ShaderTarget::Vulkan {
+                "vulkan"
+            } else {
+                "dx12"
+            }
+            .into(),
+        );
+        req
+    })
+    .collect::<Vec<_>>();
+    let library = build_library_v2(&scratch, &sources, &requests, target, false).unwrap();
+    // SAFETY: the library was compiled directly above from Falx built-ins for this device.
+    let shaders = unsafe { PbrShaders::embedded_native(&library) };
+    println!(
+        "adapter={} limits={:?}",
+        device.adapter_name(),
+        device.indirect_limits()
+    );
+    for path in [LightingPath::Forward, LightingPath::Deferred] {
+        let mut reference = None;
+        for mode in [Legacy, Cpu, Gpu] {
+            let mut frame = fixture();
+            let mut renderer = PbrRenderer::default();
+            renderer.set_lighting_path(path);
+            renderer.set_submission_mode(mode);
+            for visible in [true, false] {
+                frame.number += 1;
+                if !visible {
+                    for obj in Arc::make_mut(&mut frame.pbr_passes[0].objects) {
+                        obj.model = Mat4::from_translation(Vec3::X * 500.);
+                        obj.world_center[0] = 500.;
+                    }
+                }
+                assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
+                let report = block_on(renderer.submission_report(&device)).unwrap();
+                let counts = report.main_shading(1);
+                let image =
+                    block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+                device.check().unwrap();
+                println!("{target:?} {path:?} visible={visible} main={counts:?} {report:?}");
+                assert_eq!(report.actual, mode);
+                assert_eq!(counts.triangles, if visible { 24 } else { 0 });
+                if mode == Gpu {
+                    assert!(report.passes.iter().any(|p| {
+                        p.arguments
+                            .iter()
+                            .any(|a| a[0] == 36 && a[1] == if visible { 2 } else { 0 })
+                    }));
+                }
+                if visible {
+                    let expected = reference.get_or_insert_with(|| image.clone());
+                    assert!(
+                        image
+                            .iter()
+                            .zip(expected.iter())
+                            .all(|(a, b)| a.abs_diff(*b) <= 1)
+                    );
+                } else {
+                    assert_ne!(
+                        Some(&image),
+                        reference.as_ref(),
+                        "geometry must change the output"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn vulkan_submission_modes() {
+    run(ShaderTarget::Vulkan);
+}
+
+#[test]
+#[ignore = "requires DX12 and DXC"]
+fn dx12_submission_modes() {
+    run(ShaderTarget::Dx12);
+}
