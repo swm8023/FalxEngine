@@ -581,6 +581,80 @@ pub fn output(bytes: Vec<u8>) {
     with(|s| s.output = bytes);
 }
 
+/// One explicit player query. Only the lifecycle manager's asset accounting
+/// is included, excluding process memory and render-target/driver allocations.
+/// Bytes and frame counts are decimal u64 strings. Counts of entries, leases
+/// and evictions are wasm32 usize values, exactly representable by JS numbers.
+#[cfg(any(target_arch = "wasm32", test))]
+fn asset_residency_snapshot(s: &BrowserState, settled: bool) -> serde_json::Value {
+    use serde_json::json;
+    match s.status {
+        0 => return json!({"status": "not_started"}),
+        1 => return json!({"status": "loading"}),
+        2 => {}
+        _ => return json!({"status": "failed"}),
+    }
+    let Some(session) = s.app.play_session() else {
+        return json!({"status": "no_scene"});
+    };
+    if matches!(session.status, PlayStatus::Faulted(_)) {
+        return json!({"status": "failed"});
+    }
+    if session.pending_scene_switch().is_some() {
+        return json!({"status": "loading"});
+    }
+    let world = session.config.world_id;
+    let Some(scene) = session.active_scene_uid.filter(|uid| {
+        !uid.is_nil()
+            && !session.stop_requested()
+            && s.app.active_world == Some(world)
+            && s.app.worlds.contains_key(&world)
+    }) else {
+        return json!({"status": "no_scene"});
+    };
+    let lifecycle = &s.app.lifecycle;
+    if !settled || lifecycle.current_frame() == 0 {
+        return json!({"status": "loading"});
+    }
+    let budget = lifecycle.budget;
+    let stats = lifecycle.stats();
+    json!({
+        "status": "ready",
+        "active_scene": scene.to_canonical(),
+        "lifecycle_frame": lifecycle.current_frame().to_string(),
+        "budget": {
+            "soft_vram_bytes": budget.soft_vram_bytes.to_string(),
+            "hard_vram_bytes": budget.hard_vram_bytes.to_string(),
+            "soft_cpu_bytes": budget.soft_cpu_bytes.to_string(),
+            "hard_cpu_bytes": budget.hard_cpu_bytes.to_string(),
+            "grace_ttl_frames": budget.grace_ttl_frames.to_string(),
+            "max_evictions_per_frame": budget.max_evictions_per_frame,
+        },
+        "stats": {
+            "cpu_bytes": stats.cpu_bytes.to_string(),
+            "vram_bytes": stats.vram_bytes.to_string(),
+            "total_entries": stats.total_entries,
+            "active_leases": stats.active_leases,
+            "grace_count": stats.grace_count,
+            "failed_count": stats.failed_count,
+            "required_failed_count": stats.required_failed_count,
+        },
+    })
+}
+
+/// Replace the output even on unavailable states. Never borrow STATE recursively.
+#[cfg(any(target_arch = "wasm32", test))]
+pub fn write_asset_residency() {
+    let snapshot = with(|s| {
+        #[cfg(target_arch = "wasm32")]
+        let settled = s.stream.is_some() && s.assets_settled();
+        #[cfg(not(target_arch = "wasm32"))]
+        let settled = true;
+        asset_residency_snapshot(s, settled)
+    });
+    output(snapshot.to_string().into_bytes());
+}
+
 #[cfg(all(windows, feature = "native-editor"))]
 pub fn scene_capture_device() -> Option<*mut std::ffi::c_void> {
     with(|s| {
@@ -1486,4 +1560,116 @@ macro_rules! export_browser_runtime {
             0
         }
     };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod asset_residency_tests {
+    use super::*;
+    use crate::gameplay::{PlayConfig, PlaySession};
+    use crate::residency::{AssetBudgetConfig, GpuResidencyEvent, LifecycleAction};
+    use serde_json::{Value, json};
+
+    fn read() -> Value {
+        write_asset_residency();
+        with(|s| serde_json::from_slice(&s.output).unwrap())
+    }
+
+    fn activate(scene: AssetUid) {
+        with(|s| {
+            let mut session = PlaySession::new(PlayConfig::default());
+            let world = session.config.world_id;
+            session.active_scene_uid = Some(scene);
+            s.app.worlds.insert(world, crate::scene::World::new(world));
+            s.app.active_world = Some(world);
+            s.app.play_session = Some(session);
+            s.status = 2;
+        });
+    }
+
+    #[test]
+    fn reads_live_accounting_without_mutating_leases_or_draining_requests() {
+        with(|s| *s = BrowserState::default());
+        let scene = AssetUid::deterministic("test", "scene");
+        let uid = AssetUid::deterministic("test", "texture");
+        let kind = ResourceKind::Texture;
+        let large = (1_u64 << 53) + 1;
+        activate(scene);
+        let lease = with(|s| {
+            s.app.set_asset_budget(AssetBudgetConfig {
+                hard_vram_bytes: u64::MAX,
+                grace_ttl_frames: large,
+                ..AssetBudgetConfig::web_default()
+            });
+            let manager = &mut s.app.lifecycle;
+            manager.set_frame(large);
+            let lease = manager.acquire_lease(uid, kind, 1, true);
+            manager.on_cpu_ready(uid, kind, 1, large);
+            lease
+        });
+        let first = read();
+        assert_eq!(first["status"], "ready");
+        assert_eq!(first["active_scene"], scene.to_canonical());
+        assert_eq!(first["lifecycle_frame"], "9007199254740993");
+        assert_eq!(first["budget"]["hard_vram_bytes"], "18446744073709551615");
+        assert_eq!(first["budget"]["grace_ttl_frames"], "9007199254740993");
+        assert_eq!(first["stats"], json!({
+            "total_entries": 1, "active_leases": 1, "grace_count": 0,
+            "cpu_bytes": "9007199254740993", "vram_bytes": "0",
+            "failed_count": 0, "required_failed_count": 0,
+        }));
+        assert_eq!(read(), first);
+        with(|s| {
+            assert!(matches!(s.app.drain_lifecycle_actions().as_slice(),
+                [LifecycleAction::RequestLoad { uid: k, .. }] if *k == uid));
+            s.app.set_asset_budget(AssetBudgetConfig::pc_default());
+            let manager = &mut s.app.lifecycle;
+            manager.set_frame(large + 1);
+            manager.on_gpu_event(GpuResidencyEvent::Ready {
+                uid, kind, version: 1, vram_bytes: u64::MAX,
+            });
+            manager.release_lease(lease);
+            manager.on_failed(AssetUid::deterministic("test", "other"), kind, "missing".into(), true);
+        });
+        let second = read();
+        assert_eq!(second["lifecycle_frame"], "9007199254740994");
+        assert_eq!(second["budget"]["hard_vram_bytes"], AssetBudgetConfig::pc_default().hard_vram_bytes.to_string());
+        assert_eq!(second["stats"]["vram_bytes"], "18446744073709551615");
+        assert_eq!(second["stats"]["active_leases"], 0);
+        assert_eq!(second["stats"]["total_entries"], 2);
+        assert_eq!(second["stats"]["failed_count"], 1);
+        assert_eq!(second["stats"]["required_failed_count"], 1);
+        assert_eq!(read(), second);
+    }
+
+    #[test]
+    fn unavailable_and_replaced_scenes_overwrite_the_previous_response() {
+        with(|s| *s = BrowserState::default());
+        assert_eq!(read(), json!({"status": "not_started"}));
+        activate(AssetUid::deterministic("test", "old"));
+        assert_eq!(read(), json!({"status": "loading"}));
+        with(|s| {
+            s.app.lifecycle.set_frame(42);
+            s.app.lifecycle.on_cpu_ready(AssetUid::deterministic("test", "old-mesh"), ResourceKind::Mesh, 1, 2048);
+        });
+        assert_eq!(read()["stats"]["cpu_bytes"], "2048");
+        assert_eq!(with(|s| asset_residency_snapshot(s, false)), json!({"status": "loading"}));
+        with(|s| {
+            s.app = Application::default();
+            s.status = 1;
+        });
+        assert_eq!(read(), json!({"status": "loading"}));
+        with(|s| s.status = 2);
+        assert_eq!(read(), json!({"status": "no_scene"}));
+        let scene = AssetUid::deterministic("test", "new");
+        activate(scene);
+        with(|s| s.app.lifecycle.set_frame(1));
+        let fresh = read();
+        assert_eq!(fresh["active_scene"], scene.to_canonical());
+        assert_eq!(fresh["stats"]["total_entries"], 0);
+        assert_eq!(fresh["stats"]["cpu_bytes"], "0");
+        with(|s| s.app.worlds.clear());
+        assert_eq!(read(), json!({"status": "no_scene"}));
+        with(|s| s.status = -1);
+        assert_eq!(read(), json!({"status": "failed"}));
+    }
 }

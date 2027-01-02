@@ -25,6 +25,12 @@ const budget = {
   soft_cpu_bytes: 134217728, hard_cpu_bytes: 201326592,
   grace_ttl_frames: 123, max_evictions_per_frame: 5,
 };
+const MiB = 1024 * 1024;
+const webDefaults = {
+  soft_vram_bytes: 512 * MiB, hard_vram_bytes: 768 * MiB,
+  soft_cpu_bytes: 256 * MiB, hard_cpu_bytes: 384 * MiB,
+  grace_ttl_frames: 300, max_evictions_per_frame: 8,
+};
 const viewport = { width: 512, height: 320 };
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const fingerprint = async path => sha(await readFile(path));
@@ -421,6 +427,54 @@ function ready(s) {
     "Hardware WebGPU not verified " + JSON.stringify(info));
 }
 
+// Asset manager accounting only. Pull three times outside the timing runs.
+// The output buffer is shared with camera, play state and other player calls.
+async function readResidency(page) {
+  return page.evaluate(() => {
+    const player = window.__falxEngine;
+    const frame = player.exports.engine_frames();
+    if (player.call("engine_asset_residency") !== 0) throw Error("asset residency query failed");
+    const data = JSON.parse(player.decoder.decode(player.output()));
+    return { frame, data };
+  });
+}
+
+function decimalU64(value) {
+  assert.equal(typeof value, "string");
+  assert.match(value, /^(0|[1-9]\d*)$/);
+  const n = BigInt(value);
+  assert.ok(n <= 0xffff_ffff_ffff_ffffn, "out of u64 range");
+  return n;
+}
+
+function verifyResidency(readings, expected) {
+  assert.equal(readings.length, 3);
+  // Independent of the manifest: the default package has no streaming_budget.
+  const expectedBudget = Object.fromEntries(Object.entries(expected).map(([key, n]) =>
+    [key, key === "max_evictions_per_frame" ? n : String(n)]));
+  let previous = 0n;
+  for (const [i, { frame, data }] of readings.entries()) {
+    assert.equal(data.status, "ready");
+    assert.equal(data.active_scene, scene);
+    assert.deepEqual(data.budget, expectedBudget);
+    const tick = decimalU64(data.lifecycle_frame);
+    assert.ok(tick > previous, "stale lifecycle snapshot");
+    previous = tick;
+    if (i) assert.ok(frame >= readings[i - 1].frame + 12);
+    const stats = data.stats;
+    for (const key of ["total_entries", "active_leases", "grace_count"]) {
+      assert.ok(Number.isSafeInteger(stats[key]) && stats[key] >= 0, key);
+    }
+    assert.ok(stats.total_entries > 0 && stats.active_leases > 0);
+    assert.ok(stats.grace_count <= stats.total_entries);
+    assert.equal(stats.failed_count, 0);
+    assert.equal(stats.required_failed_count, 0);
+    // This fixture has a live, uploaded GLB mesh under both budgets.
+    assert.ok(decimalU64(stats.cpu_bytes) > 0n && decimalU64(stats.vram_bytes) > 0n);
+    assert.deepEqual(stats, readings[0].data.stats, "unstable asset accounting");
+  }
+}
+
 async function readPixels(page) {
   // Decode the compositor capture off the measured path. No changes to the
   // player's WebGPU textures, usages, canvas or command stream.
@@ -503,6 +557,15 @@ async function play(chromium, dir, pkg, { perf = false, pixels = false } = {}) {
     ready(before);
     phase = "stable";
     const timing = perf ? await page.evaluate(measureIntervals, 180) : undefined;
+    const residency = [];
+    if (!perf && pkg.residency) {
+      for (let i = 0; i < 3; i++) {
+        if (i) await waitForFrames(page, residency[i - 1].frame + 12);
+        residency.push(await readResidency(page));
+      }
+      report("residency", { name, readings: residency });
+      verifyResidency(residency, pkg.override ? budget : webDefaults);
+    }
     const samples = [];
     for (let i = 0; i < (pixels ? 3 : 1); i++) {
       if (pixels) samples.push(await readPixels(page));
@@ -520,7 +583,7 @@ async function play(chromium, dir, pkg, { perf = false, pixels = false } = {}) {
     assert.deepEqual(errors, []);
     assert.ok(after.frames >= before.frames + 12);
     assert.ok(lighting.length && lighting.every(m => m.phase === "startup"), "missing or repeated lighting log");
-    return { ...result, recent: after.recent };
+    return { ...result, recent: after.recent, residency };
   } catch (error) {
     const state = await page?.evaluate(() => ({
       text: document.body.innerText, status: window.__falxEngine?.exports.engine_status(),
@@ -675,16 +738,21 @@ async function run(dir) {
 
   // First establish the real player's queue decisions and the applied bindings.
   const forward = { name: "one", path: "forward", csm: true };
-  let single, lit;
+  let single, lit, litStats;
   for (const spec of [
-    { name: "lit" }, { name: "budget", override: true }, forward,
+    { name: "lit", residency: true }, { name: "budget", override: true, residency: true }, forward,
     { name: "tiled", path: "tiled_forward" }, { name: "lite", lite: true },
     { name: "no-local", path: "tiled_forward", local: false },
   ]) {
     const pkg = await exportCase(spec);
     if (spec.name === "lit") lit = pkg;
     if (spec.override) assert.equal(pkg.hashes["game.fpak"], lit.hashes["game.fpak"], "budget scene changed");
-    await check(pkg);
+    const obs = await check(pkg);
+    if (spec.residency) {
+      const stats = obs.residency[0].data.stats;
+      litStats ??= stats;
+      assert.deepEqual(stats, litStats, "same resident assets under both budgets");
+    }
     if (spec === forward) single = pkg;
   }
   const images = {}, levels = [single];
@@ -708,6 +776,36 @@ async function run(dir) {
   }
   assert.equal(head(), revision);
 }
+
+test("asset diagnostics preserve decimal u64 values and reject stale frames or manifest numbers", () => {
+  const max = (1n << 64n) - 1n;
+  assert.equal(decimalU64(String(max)), max);
+  for (const invalid of [Number(max), String(max + 1n), "-1", "1.5", "1e2", ""]) {
+    assert.throws(() => decimalU64(invalid));
+  }
+  const readings = [0, 1, 2].map(i => ({
+    frame: i * 12 + 1,
+    data: {
+      status: "ready", active_scene: scene, lifecycle_frame: String((1n << 53n) + BigInt(i)),
+      budget: {
+        soft_vram_bytes: "536870912", hard_vram_bytes: "805306368",
+        soft_cpu_bytes: "268435456", hard_cpu_bytes: "402653184",
+        grace_ttl_frames: "300", max_evictions_per_frame: 8,
+      },
+      stats: { cpu_bytes: "1", vram_bytes: "2", total_entries: 1, active_leases: 1,
+        grace_count: 0, failed_count: 0, required_failed_count: 0 },
+    },
+  }));
+  verifyResidency(readings, webDefaults);
+  assert.throws(() => verifyResidency(readings, budget));
+  const changed = patch => [...readings.slice(0, 2),
+    { ...readings[2], data: { ...readings[2].data, ...patch } }];
+  assert.throws(() => verifyResidency(changed({
+    lifecycle_frame: readings[1].data.lifecycle_frame,
+  }), webDefaults), /stale lifecycle/);
+  assert.throws(() => verifyResidency(changed({ budget: webDefaults }), webDefaults), assert.AssertionError);
+  assert.throws(() => verifyResidency(changed({ status: "loading" }), webDefaults), assert.AssertionError);
+});
 
 // Drive the exact observer and timing subscriber used in Edge without loading
 // Playwright or building a player. One step represents one browser observation.
