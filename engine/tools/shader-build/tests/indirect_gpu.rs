@@ -165,31 +165,34 @@ fn run(device: WgpuDevice, target: ShaderTarget) {
             workgroup_size: [1; 3],
         })
         .unwrap();
-    let raster = device
-        .graphics_pipeline(&gpu::GraphicsPipelineDesc {
-            label: "indirect coverage",
-            vertex: stage(&vs),
-            fragment: Some(stage(&fs)),
-            layout: &[],
-            vertex_buffers: &[gpu::VertexBufferLayout {
-                stride: 4,
-                step_mode: gpu::VertexStepMode::Vertex,
-                attributes: &[gpu::VertexAttribute {
-                    location: 0,
-                    offset: 0,
-                    format: gpu::VertexFormat::Uint32,
+    let pipeline = |depth| {
+        device
+            .graphics_pipeline(&gpu::GraphicsPipelineDesc {
+                label: "indirect coverage",
+                vertex: stage(&vs),
+                fragment: Some(stage(&fs)),
+                layout: &[],
+                vertex_buffers: &[gpu::VertexBufferLayout {
+                    stride: 4,
+                    step_mode: gpu::VertexStepMode::Vertex,
+                    attributes: &[gpu::VertexAttribute {
+                        location: 0,
+                        offset: 0,
+                        format: gpu::VertexFormat::Uint32,
+                    }],
                 }],
-            }],
-            colors: &[gpu::ColorTarget {
-                format: gfx::Format::Rgba8,
-                blend: gfx::Blend::Replace,
-            }],
-            depth: None,
-            topology: gfx::Topology::TriangleList,
-            cull: gfx::CullMode::None,
-            samples: 1,
-        })
-        .unwrap();
+                colors: &[gpu::ColorTarget {
+                    format: gfx::Format::Rgba8,
+                    blend: gfx::Blend::Replace,
+                }],
+                depth,
+                topology: gfx::Topology::TriangleList,
+                cull: gfx::CullMode::None,
+                samples: 1,
+            })
+            .unwrap()
+    };
+    let raster = pipeline(None);
     let output = device
         .texture(gpu::TextureDesc {
             size: [32, 8, 1],
@@ -266,6 +269,111 @@ fn run(device: WgpuDevice, target: ShaderTarget) {
         }
         device.check().unwrap();
         println!("{target:?} frame={frame} args={words:?} checked=256 pixels");
+    }
+    // The surviving indirect command covers x=0..16. Paint two stencil
+    // references there, then reuse one PSO, arguments and all bindings at
+    // identical viewport/scissor. Only the dynamic reference selects the half.
+    let ds = device
+        .texture(gpu::TextureDesc {
+            size: [32, 8, 1],
+            dimension: gfx::Dimension::D2,
+            format: gfx::Format::Depth24PlusStencil8,
+            usage: gpu::TextureUsage::RENDER_ATTACHMENT,
+            mip_levels: 1,
+            samples: 1,
+        })
+        .unwrap();
+    let ds = device.view(&ds).unwrap();
+    let stencil = |write| {
+        let face = gfx::StencilFaceState {
+            compare: if write {
+                gfx::DepthCompare::Always
+            } else {
+                gfx::DepthCompare::Equal
+            },
+            pass_op: if write {
+                gfx::StencilOp::Replace
+            } else {
+                gfx::StencilOp::Keep
+            },
+            ..Default::default()
+        };
+        Some(gfx::DepthState {
+            format: gfx::Format::Depth24PlusStencil8,
+            write: false,
+            compare: gfx::DepthCompare::Always,
+            bias: Default::default(),
+            stencil: Some(gfx::StencilState {
+                front: face,
+                back: face,
+                write_mask: if write { 7 } else { 0 },
+                read_mask: 7,
+            }),
+        })
+    };
+    let mark = pipeline(stencil(true));
+    let probe = pipeline(stencil(false));
+    for reference in [1, 2] {
+        let mut encoder = gpu::CommandEncoder::new(device.id());
+        for write in [true, false] {
+            let mut p = encoder.render_pass(gpu::RenderPassDesc {
+                label: "indirect stencil identity",
+                colors: &[gpu::ColorAttachment {
+                    view: &view,
+                    resolve: None,
+                    load: gpu::LoadOp::Clear([0., 0., 1., 1.]),
+                    store: gpu::StoreOp::Store,
+                }],
+                depth: Some(gpu::DepthAttachment {
+                    view: &ds,
+                    ops: Some((gpu::LoadOp::Clear(1.), gpu::StoreOp::Store)),
+                    stencil_ops: Some((
+                        if write {
+                            gpu::LoadOp::Clear(0)
+                        } else {
+                            gpu::LoadOp::Load
+                        },
+                        gpu::StoreOp::Store,
+                    )),
+                }),
+            });
+            p.set_pipeline(if write { &mark } else { &probe });
+            p.set_vertex_buffer(0, &vertices, 0..32);
+            p.set_index_buffer(&indices, 0..52, gpu::IndexFormat::U32);
+            p.set_viewport([0, 0, 32, 8]);
+            if write {
+                for id in [1, 2] {
+                    p.set_scissor([8 * (id - 1), 0, 8, 8]);
+                    p.set_stencil_reference(id);
+                    p.draw_indexed_indirect(&args, 0).unwrap();
+                }
+            } else {
+                p.set_scissor([0, 0, 32, 8]);
+                p.set_stencil_reference(reference);
+                p.draw_indexed_indirect(&args, 0).unwrap();
+            }
+        }
+        device.queue().submit(vec![encoder.finish()]).unwrap();
+        assert_eq!(
+            device
+                .last_submission_rendering_counts()
+                .indirect_draw_calls,
+            3
+        );
+        let pixels = block_on(device.read_rgba(&output)).unwrap();
+        for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+            assert_eq!(
+                pixel,
+                if i % 32 / 8 + 1 == reference as usize {
+                    red
+                } else {
+                    blue
+                },
+                "stencil {reference} pixel {i}"
+            );
+        }
+        device.check().unwrap();
+        println!("STENCIL {target:?} reference={reference} checked=256 pixels");
     }
 }
 

@@ -386,6 +386,8 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **资产回归。** `cargo test --release --locked -p falx-build --lib -- hybrid_ fbx_axes_unit_scale --nocapture` 通过 5 项。内存工程真实导入 GLB 和 FBX，去除或保留旧版本缓存后补建，对照三端 Cook 编码，FBX 修改坐标重导得到新键和新内容，显式关闭开关仍保留。GLB 球的基础编码 43,991 B，增加 3,332 B（11 个节点、720 个顺序索引），FBX 单三角为 518 B 加 52 B。重复解析同源只产生一条缓存，克隆共享派生数据。这是编码增量，不代表显存或整工程内存。
 
+**动态模板参考值。** `cargo test --release --locked -p falx-shader-build --features city-gpu --test indirect_gpu -- --include-ignored --nocapture --test-threads=1` 在 Intel Graphics 的 DX12、Vulkan 各通过 1 项。Compute 连续两帧产生 `[6,0,7,4,0]` 和 `[6,2,1,-1,0]` 再互换非空项，验证参数和顶点身份。写入模板 1、2 后，读取阶段保持 PSO、绑定、视口、裁剪及间接命令相同，仅切换 `StencilRef`，两次各 256 像素均命中指定半区。该测试验证动态状态真正作用于间接绘制，合批键另由 `driven_state_keeps_stencil_and_reuses_only_an_identical_order` 覆盖。
+
 ### Task 12: 复跑批准稿验收
 
 **Files:**
