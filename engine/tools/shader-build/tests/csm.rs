@@ -39,6 +39,7 @@ const TARGET: TargetId = TargetId(1);
 fn cube(assets: &AssetStore, key: u64, center: Vec3, size: Vec3) -> PbrDrawItem {
     let model = Mat4::from_translation(center) * Mat4::from_scale(size);
     PbrDrawItem {
+        source: Default::default(),
         object_key: key,
         model,
         normal_to_world: model.inverse().transpose(),
@@ -112,6 +113,8 @@ fn scene(assets: &AssetStore, depth: f32, caster_x: f32, mixed: bool) -> Frame {
         }
     }
     let mut pass = PbrPass {
+        source_scale: 1.,
+        ranges: None,
         view_layers: Default::default(),
         post_process: Default::default(),
         view_key: 1,

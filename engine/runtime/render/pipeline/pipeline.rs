@@ -636,7 +636,11 @@ impl PbrRenderer {
             .iter()
             .chain(&selection.shadow_views)
         {
-            if let Some(atlas) = self.atlases.get_mut(view) {
+            // The empty 1x1 fallback has no caster coverage. Transitions
+            // into or out of it already invalidate the atlas by layout.
+            if let Some(atlas) = self.atlases.get_mut(view)
+                && atlas.size() != [1, 1]
+            {
                 atlas.needs_redraw = true;
             }
         }

@@ -257,7 +257,7 @@ fn only_the_stale_embedded_material_is_recooked() {
         let rule = meta.platform_rule_hash(platform);
         assert_eq!(
             index.entries[&mesh].rule_hash,
-            format!("mesh-slots4:{rule}")
+            format!("mesh-hybrid1:{rule}")
         );
         assert_eq!(index.entries[&texture].rule_hash, rule);
         let entry = index.entries.get_mut(&material).unwrap();

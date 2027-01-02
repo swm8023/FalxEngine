@@ -10,6 +10,8 @@ use crate::rhi::gfx;
 
 fn pass() -> PbrPass {
     PbrPass {
+        source_scale: 1.,
+        ranges: None,
         view_layers: Default::default(),
         orthographic_height: None,
         post_process: Default::default(),

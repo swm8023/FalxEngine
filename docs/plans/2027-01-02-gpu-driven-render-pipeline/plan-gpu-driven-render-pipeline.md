@@ -161,7 +161,7 @@ Windows 实机扩大回归。`FALX_VERIFY_SWEEP=1` 运行 `cargo test --release 
 - 首轮全库验证因独立树没有私有样例而失败。`engine/tools/cli/cli.rs` 的多平台压缩测试可从上述隔离目录取样，默认目录、真实 Cook、打包及格式断言保持不变。第二轮定位到 `engine/tools/shader-build/v2.rs` 插入顶点拉取入口破坏传统 VS、FS 槽位。改为两类编译器都将可选顶点入口放在传统阶段之后。`engine/tools/shader-build/assets/tests.rs` 补充入口名、类型与平台约束。原先失败的 Early-Z、Masked 和速度片元复用测试均恢复。着色器库 27 个用例及 7 个系统反射契约通过，库中另有 3 项忽略。
 - 直送中心分离涉及 `engine/runtime/render/driven/selection.rs`、`engine/runtime/render/pbr.rs`、`engine/runtime/render/view/view.rs`、`engine/runtime/render/view/queue.rs`、`engine/assets/shaders/system/select_lod.wesl` 与 `engine/tools/shader-build/tests/system_contracts.rs`。`engine/runtime/render/driven/diagnostics.rs` 与 `engine/runtime/render/pipeline/pipeline.rs` 区分选档上传与列表上传。
 
-最终工作区测试通过 1,233 项，失败 0 项，忽略 34 项。Windows、Web、Android 目标编译检查和编辑器类型检查均通过。Web 验证覆盖 Wasm 编译与 Shader 契约，未在真实浏览器测帧时。
+同步前工作区测试通过 1,233 项，失败 0 项，忽略 34 项。Windows、Web、Android 目标编译检查和编辑器类型检查均通过。Web 验证覆盖 Wasm 编译与 Shader 契约，未在真实浏览器测帧时。
 
 三端离屏验证入口。先运行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test driven_scene -- --ignored` 产生同源 Vulkan 库，再通过上述 ARM64 构建命令和 NDK 27.2 的 API 24 clang 链接，使用 adb 在独占临时目录执行，验后移除。PA2373（API 34，Mali-G710 MC10）实机退出码 0。阴影、Velocity、Deferred 的跨网格非空参数均为 `[108,1,0,0,0]`，限制任一容量为 72 后由 72 和 36 两条非空命令覆盖。Forward、逐通道图像对照、实际档交接、65,537 个实例末项可见均通过。此入口逐帧读回用于核对正确性，不能用作正常流水帧时。 重新构建的 Android Vulkan 探针也已在同一设备复核两种主色和两种粒度的补绘，遮挡移开补绘 12 个三角形，主色 12 个。Web `cargo check --release --locked -p falx-web --target wasm32-unknown-unknown` 通过。
 
@@ -169,15 +169,21 @@ Windows 实机扩大回归。`FALX_VERIFY_SWEEP=1` 运行 `cargo test --release 
 
 #### 合入远端已提交的主线更新
 
-同步前任务提交基于 `3b64367`。2027-01-02 13:43 刷新后 `origin/main` 前进至 `1031254`，包含新的各视图灯光预算、1×1 空图集、太阳级联、物理系统和测试入口。本工作树独立 rebase，不改动主工作树。以下为同步复核点。
+同步前任务提交基于 `3b64367`。2027-01-02 13:43 刷新后 `origin/main` 前进至 `1031254`，包含新的各视图灯光预算、1×1 空图集、太阳级联、物理系统和测试入口。本工作树独立 rebase，不改动主工作树。以下为同步复核点。 刷新至 `0da9e0d` 后在独立分支执行 rebase，共 25 个新主线提交。为 `engine/runtime/render/light_budget.rs` 的测试相机填默认距离倍率，为 `engine/tools/resource-build/cook/map/collision.rs` 的只读预处理提供不发布缓存的写回参数，执行 `engine/tools/resource-build/tests/physics_geometry.rs`。 同步后全库初测 1,330 项通过、2 项失败。`engine/tools/resource-build/cook.rs` 和 `engine/tools/resource-build/tests/gltf_material.rs` 仍断言旧的 `mesh-slots4`。按已生效的新几何版本改为精确断言 `mesh-hybrid1`，保持动画、材质和纹理失效范围及所有平台检查。
 
 - 检查 `engine/runtime/render/features/shadow/shadow.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/runtime/render/shader/index.rs`、`engine/runtime/render/graph/params.rs`。沿用主线的接收器与投影视口区分、空图集和级联选择，保留 C 的保守失效与统计。以主线更细的深度材质绑定校验覆盖 Surface，不跳过材质域。若反射与提交状态不一致须定位修正。
 - 核对 `engine/runtime/render/features/shadow/cascades/tests.rs`、`engine/tools/shader-build/tests/csm.rs`、`engine/tools/shader-build/tests/local_shadow_cache.rs`、`engine/tools/shader-build/tests/orthographic_fog.rs`、`engine/tools/shader-build/tests/sky_atmosphere.rs`、`engine/tools/shader-build/tests/dual_state_lightmap.rs`、`engine/tools/shader-build/tests/system_contracts.rs`、`engine/tools/cli/Cargo.toml`、`engine/tools/cli/cli.rs`。补齐新增构造点的实例来源、视图距离倍率和候选范围，保留原有场景测试开关。
-- 在同一个同步后提交基础上重跑工作区、Web、Android、Windows 真实 GPU、HLOD 与 A/B/C 场景。检查能力查询、库契约、原生间接参数和主影图像。不同基线的轮次分开记录。
+- 在同一个同步后提交基础上重跑工作区、Web、Android、Windows 真实 GPU、HLOD 与 A/B/C 场景。检查能力查询、库契约、原生间接参数和主影图像。不同基线的轮次分开记录。 用 `node --test engine/tools/render-depth.test.mjs` 单独检查浏览器能否在渲染后读主深度与阴影深度。
+
+**同步结果。** 以 `0da9e0d` 为提交基线，保留主线的级联和光源预算，空图集不因多档投影者重复失效。CLI 的 `scene-gpu` 和 `driven-verify` 两个入口并存。执行工作区测试、`city-gpu`、`driven-verify,scene-gpu` 的编译检查和前述各目标检查，均通过。完整 `cargo test --release --locked --workspace --jobs 4 --no-fail-fast` 通过 1,332 项，0 项失败、39 项忽略。物理几何 4 项及两个此前失败的缓存测试全部通过。
+
+Windows 以 `--features city-gpu` 单线程运行 `driven_scene`、`indirect_gpu`、`dual_state_lightmap`、`csm`、`local_shadow_cache`、`city_gpu`、`orthographic_fog`、`sky_atmosphere` 和 `system_contracts`，含忽略项，排除需要单独磁盘数据的 `city_hlod_files_gpu`。9 个目标共 26 项通过，包括 9 个系统契约。城市测试依赖有两个既有死代码告警。Edge 实际 WebGPU 读回 D24S8 主深度 0.25、D32F 阴影深度 0.75，Intel Xe LPG 硬件适配器。这是 Web 设备能力验证，未执行浏览器完整场景渲染。PA2373 使用本轮生成的 Vulkan 库，ARM64 探针全部通过，验证临时目录已删除。
+
+`world-streaming-demo` 在 DX12 与 Vulkan 分别完成 12 站往返，B、C 相同。宽度 14 的塔楼在 25、60、100、105、111、150 米对应 0、1、1、1、2、2 档，230、510 米切到宽度 16、24 的代理。1、2 档使用同几何不同材质。该实景使用 CPU 的 HLOD 交接，GPU 逐实例档位断言来自独立的植被和直送测试。
 
 #### 验收证据索引
 
-A、B、C 分别指 Legacy、Cpu、Gpu。各过程使用同一任务提交基础 `3b64367` 与内置 Shader 库，没有混入主工作树并行的灯光、阴影和后处理改动。图像读回、参数诊断和单独的 Profiler 采样均不参与当帧选档。下列序号对应规格验收。
+A、B、C 分别指 Legacy、Cpu、Gpu。各组使用对应的同一提交基础与同一份内置 Shader 库，不跨基线比较 A/B/C。未采用主工作树的未提交变更。图像读回、参数诊断和单独的 Profiler 采样均不参与当帧选档。下列序号对应规格验收。
 
 | 项 | 覆盖与边界 |
 | --- | --- |

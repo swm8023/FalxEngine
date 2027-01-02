@@ -42,6 +42,7 @@ fn cubes(assets: &AssetStore) -> Arc<[PbrDrawItem]> {
         .map(|(i, &(x, distance))| {
             let center = Vec3::new(x, 0., -distance - 1.);
             PbrDrawItem {
+                source: Default::default(),
                 skin: None,
                 skin_mode: Default::default(),
                 morph: None,

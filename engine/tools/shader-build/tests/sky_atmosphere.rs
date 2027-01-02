@@ -144,6 +144,7 @@ mod fixture {
         let mesh = assets.upsert_mesh(builtin_uids::cube_mesh(), Arc::new(fallback_cube_mesh()));
         let center = Vec3::new(0., 2., -5000.);
         let object = PbrDrawItem {
+            source: Default::default(),
             skin: None,
             skin_mode: Default::default(),
             morph: None,
@@ -165,6 +166,8 @@ mod fixture {
             custom_data: [[0.; 4]; 2],
         };
         let pass = PbrPass {
+            source_scale: 1.,
+            ranges: None,
             view_layers: Default::default(),
             post_process: sky_settings(),
             view_key: 1,

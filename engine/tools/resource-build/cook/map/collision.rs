@@ -127,6 +127,9 @@ impl crate::partition::ColumnCook {
                     CookPlatform::Pc,
                     &TextureSettings::default(),
                     read,
+                    // Collision staging can read the shared Hybrid cache.
+                    // Only the owning import/Cook store publishes a miss.
+                    &mut |_, _| Ok(()),
                     &|_, _| Ok(None),
                 )?
             };

@@ -177,6 +177,7 @@ mod tests {
 
     fn camera() -> RenderCamera {
         RenderCamera {
+            source_scale: 1.,
             pose: CameraPose {
                 eye: [0.; 3],
                 look_at: [0., 0., -1.],

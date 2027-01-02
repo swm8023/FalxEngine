@@ -160,11 +160,6 @@ pub fn validate_pass_contract(
     let mut matched_variants = Vec::new();
     let mut matched_shader = None;
     for shader in &library.shaders {
-        // A synthesized material pass may share a role with its rigid fallback
-        // (shadow_depth) but uses the material's own reflected bindings.
-        if shader.domain == crate::fileloader::shader_v2::ShaderDomain::Surface {
-            continue;
-        }
         for v in &shader.variants {
             if v.role == contract.role {
                 matched_shader.get_or_insert(shader);

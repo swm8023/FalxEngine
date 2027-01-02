@@ -1264,7 +1264,7 @@ mod tests {
         );
         assert_eq!(
             imported_rule_hash(ResourceKind::Mesh, "v".into()),
-            "mesh-slots4:v"
+            "mesh-hybrid1:v"
         );
         assert_eq!(
             imported_rule_hash(ResourceKind::AnimationClip, "v".into()),
