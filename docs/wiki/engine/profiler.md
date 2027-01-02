@@ -60,6 +60,8 @@ flowchart LR
 
 核对[GPU 驱动提交](gpu-driven-rendering.md)时先看 `gpu_covered_passes` 与 `gpu_total_passes`。剔除、计数、扫描和紧排各占用查询，覆盖不足时不能据此报告整帧 GPU 耗时。`PbrRenderer::submission_report` 用于提交后核对选档、已编码与非空命令及容量回退。把诊断读回放到帧时采样区间之外，主视图单次着色按 `main_shading(view_key)` 计。
 
+[原生压力测试](../../../engine/tools/shader-build/tests/common/driven.rs)区分静态输入和每八个实例移动一个的输入。`DRIVEN_GRID` 计入更新和提交，`drained` 含最后排空时间。默认移动轨迹在两个位置间交替，同一帧槽再次使用时可能命中原值。在 `FALX_VERIFY_SWEEP=1` 下加 `FALX_VERIFY_UNIQUE_POSES=1` 可单测每帧位置都变化的移动组。用 `DRIVEN_TRAJECTORY`、`cull_edits`、`cull_writes` 核对输入和实际上传。另开八帧采样窗口，带 `moving` 的窗口保持原移动比例。比较 `RHI::PbrDraw`、`ViewPrepare::Post`、`RHI::Encode`、`RHI::Submit` 和 GPU 分段时，先确认观察的是同一组输入。CPU 父级耗时包含子级，不重复相加。按 `PassReport` 区分物理计算页与图形批次，一页可对应多条图形命令，已录命令也可能为零计数。
+
 ### 内置模块与可扩展埋点
 
 `engine/runtime/profiler/` 内置三个模块（`MODULE_CPU = 0`、`MODULE_GPU = 1`、`MODULE_RENDERING = 2`），同时支持通过 `register_module`、`register_counter_track`、`register_marker_track`、`register_gpu_queue` 与 `profile_thread!`（`set_current_thread_name`）动态注册自定义模块、轨道、Scope、Counter 与 Marker，通用轨道按事件类型自动呈现。

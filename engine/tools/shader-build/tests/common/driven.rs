@@ -1115,9 +1115,14 @@ fn verify_foliage(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str
     }
 }
 
-fn move_subset(frame: &mut Frame, moving: usize) {
+fn move_subset(frame: &mut Frame, moving: usize, unique: bool) {
     if moving > 0 {
-        let dz = if frame.number.is_multiple_of(2) {
+        // Keep the original two-position trajectory for baseline comparison.
+        // A frame slot may see the same position every other frame. The
+        // supplemental run changes all 1,024 direct positions every time.
+        let dz = if unique {
+            (frame.number % 97) as f32 * (0.0001 / 97.)
+        } else if frame.number.is_multiple_of(2) {
             0.
         } else {
             0.0001
@@ -1126,7 +1131,7 @@ fn move_subset(frame: &mut Frame, moving: usize) {
             .iter_mut()
             .step_by(moving)
         {
-            // Small symmetric motion keeps the analytically fixed LOD.
+            // Small motion keeps the analytically fixed LOD.
             o.model.w_axis.z = dz;
             o.world_center[2] = dz;
             o.source.center = Some(o.world_center.into());
@@ -1174,7 +1179,12 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
         block_on(device.queue().wait(ticket)).unwrap();
         device.check().unwrap();
     };
+    let unique = std::env::var_os("FALX_VERIFY_UNIQUE_POSES").is_some();
+    println!("DRIVEN_TRAJECTORY {target} unique={unique}");
     for (count, cells, moving) in [(1024usize, 1u32, 0usize), (8192, 8, 0), (8192, 8, 8)] {
+        if unique && moving == 0 {
+            continue;
+        }
         let mut initial = fixture();
         let p = &mut initial.pbr_passes[0];
         p.target.width = 320;
@@ -1295,7 +1305,7 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                 for _ in 0..16 {
                     let t = Instant::now();
                     frame.number += 1;
-                    move_subset(&mut frame, moving);
+                    move_subset(&mut frame, moving, unique);
                     edits.push(t.elapsed().as_secs_f64() * 1000.);
                     while !renderer.draw(device, shaders, &frame).unwrap() {
                         assert!(t.elapsed().as_secs() < 60);
@@ -1350,6 +1360,10 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                     "missing active pose patches: {}",
                     report.patched_poses
                 );
+                if unique {
+                    assert!(report.cull_record_edits >= count / moving);
+                    assert!((1..count / moving).contains(&report.cull_record_uploads));
+                }
                 assert_eq!(report.pose_upload_calls, 1, "scattered pose uploads");
                 assert_eq!(report.pose_upload_bytes, 192 * report.patched_poses as u64);
                 // One page header and one vec4 per direct instance.
@@ -1399,7 +1413,7 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                     &mut frame,
                     &mut renderer,
                     &format!("{phase}{target} {mode:?} cluster={cluster} hiz={hiz}"),
-                    |input| move_subset(input, moving)
+                    |input| move_subset(input, moving, unique)
                 );
             }
             if moving != 0 {
