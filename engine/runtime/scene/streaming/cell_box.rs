@@ -443,6 +443,26 @@ pub(crate) type SourceList = SmallVec<[([f32; 3], f32); 2]>;
 #[derive(Resource)]
 pub(crate) struct StreamingSources(pub(crate) SourceList);
 
+/// Draw references widen the demand interval for already mounted instances.
+/// They never load Levels/Cells or change the existing HLOD source set.
+#[derive(Resource)]
+pub(crate) struct RenderOrigins(pub(crate) SourceList);
+
+pub(crate) fn camera_distance_scale(world: &World, entity: Entity) -> f32 {
+    let streaming = world.streaming_state();
+    let global = streaming.map_or(1., |s| s.global_radius_scale.max(0.01));
+    let camera = world
+        .ecs
+        .get::<StreamingSource>(entity)
+        .filter(|src| {
+            src.enabled
+                && streaming.is_none_or(|s| s.camera_streaming_enabled)
+                && super::active(&world.ecs, entity)
+        })
+        .map_or(1., |src| src.radius_scale.max(0.01));
+    global * camera
+}
+
 type SourceInputs = (
     Entity,
     &'static StreamingSource,
@@ -468,12 +488,29 @@ pub fn begin_streaming_frame(world: &mut World) {
     }
     super::StreamingActivitySystem(&mut world.ecs);
     let sources = query_streaming_sources(world);
+    if matches!(
+        world
+            .ecs
+            .get_resource::<crate::render::driven::SubmissionMode>(),
+        Some(
+            crate::render::driven::SubmissionMode::Cpu | crate::render::driven::SubmissionMode::Gpu
+        )
+    ) {
+        let mut origins = SourceList::new();
+        for entity in world.views.iter().flat_map(|v| v.cameras.iter().copied()) {
+            if let Some(c) = world.ecs.get::<Camera>(entity) {
+                origins.push((c.pose.eye, camera_distance_scale(world, entity)));
+            }
+        }
+        world.ecs.insert_resource(RenderOrigins(origins));
+    }
     world.ecs.insert_resource(StreamingSources(sources));
 }
 
 /// Standalone system calls outside the scheduled tick read live inputs.
 pub fn end_streaming_frame(world: &mut World) {
     world.ecs.remove_resource::<StreamingSources>();
+    world.ecs.remove_resource::<RenderOrigins>();
 }
 
 pub(super) fn collect_streaming_sources(world: &mut World) -> SourceList {

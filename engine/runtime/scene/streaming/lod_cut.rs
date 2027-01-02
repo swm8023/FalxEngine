@@ -431,11 +431,14 @@ pub struct MeshBinding(
     Option<Arc<PreparedMesh>>,
     pub(crate) Option<crate::render::skinning::SkinPose>,
     pub(crate) Option<Arc<crate::render::driven::lod::Payload>>,
+    // The dependency graph can be shared across tiers. Its cache key uses
+    // zero when no overrides are LOD-specific, even for nonzero draw tiers.
+    u8,
 );
 
 impl MeshBinding {
     pub fn committed_level(&self) -> u8 {
-        self.0.as_ref().map_or(0, |p| p.lod)
+        self.3
     }
 
     /// Mesh actually committed for display, including a retained fallback.
@@ -1002,6 +1005,14 @@ mod mesh_bindings {
                 .is_none()
         );
         assert_eq!(current(&world), (far, vec![prop, body]));
+        assert_eq!(
+            world
+                .ecs
+                .get::<MeshBinding>(entity)
+                .unwrap()
+                .committed_level(),
+            1
+        );
         let changed = |world: &World| {
             world
                 .ecs
@@ -1025,6 +1036,14 @@ mod mesh_bindings {
         assert_eq!(
             world
                 .ecs
+                .get::<MeshBinding>(entity)
+                .unwrap()
+                .committed_level(),
+            1
+        );
+        assert_eq!(
+            world
+                .ecs
                 .resource::<MeshDescriptors>()
                 .key(world.ecs.get::<MeshRenderer>(entity).unwrap().handle())
                 .unwrap()
@@ -1038,9 +1057,25 @@ mod mesh_bindings {
         world.ecs.get_mut::<Visibility>(entity).unwrap().0 = true;
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert_eq!(current(&world), (far, vec![prop, body]));
+        assert_eq!(
+            world
+                .ecs
+                .get::<MeshBinding>(entity)
+                .unwrap()
+                .committed_level(),
+            1
+        );
         world.ecs.get_mut::<Camera>(camera).unwrap().pose.eye = [10., 0., 0.];
         step_lod_residency_and_cut(&mut world, &store, &mut lifecycle);
         assert_eq!(current(&world), (far, vec![prop, body]));
+        assert_eq!(
+            world
+                .ecs
+                .get::<MeshBinding>(entity)
+                .unwrap()
+                .committed_level(),
+            1
+        );
         assert_eq!(
             lifecycle.entry(far, ResourceKind::Mesh).unwrap().ref_count,
             1

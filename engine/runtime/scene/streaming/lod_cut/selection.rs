@@ -715,7 +715,10 @@ pub(crate) fn queue_lod_demand(
         });
         let safety = force || ((member.is_some() || rep.is_some()) && target.is_some());
         let mut desired = SmallVec::<[(u8, u8); 4]>::new();
-        if resident || (state.demand() == Some(AssetLoadMode::Auto) && !work.sources.is_empty()) {
+        if resident
+            || (state.demand() == Some(AssetLoadMode::Auto)
+                && (!work.sources.is_empty() || range.as_ref().is_some_and(|r| r.anchor.is_some())))
+        {
             // The renderer may have selected any ready tier last frame.
             // While a requested tier waits, retain the entire previous ready set.
             if let Some(range) = range.as_ref().filter(|_| target.is_some()) {

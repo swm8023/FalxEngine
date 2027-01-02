@@ -6,6 +6,7 @@ use crate::ecs::{Changed, Or, prelude::Has};
 #[derive(crate::ecs::system::SystemParam)]
 pub(crate) struct Inputs<'w, 's> {
     mode: Option<Res<'w, crate::render::driven::SubmissionMode>>,
+    origins: Option<Res<'w, super::super::cell_box::RenderOrigins>>,
     #[allow(clippy::type_complexity)]
     objects: Query<
         'w,
@@ -40,6 +41,7 @@ pub(crate) struct Inputs<'w, 's> {
 #[derive(Default)]
 pub(crate) struct DemandRanges {
     active: bool,
+    sources: SourceList,
     count: usize,
     rows: HashMap<Entity, usize>,
     legacy: Vec<Entity>,
@@ -224,12 +226,21 @@ impl DemandRanges {
             return if rebuild { Some(false) } else { None };
         }
         dirty.clear();
-        let refresh = rebuild || work.camera_changed || work.reset_windows;
+        let mut sources = work.sources.clone();
+        if let Some(origins) = &inputs.origins {
+            for point in &origins.0 {
+                if !sources.contains(point) {
+                    sources.push(*point);
+                }
+            }
+        }
+        let refresh = rebuild || self.sources != sources || work.reset_windows;
+        self.sources = sources;
         if refresh {
             for segment in &mut self.segments {
                 let rule = rules.get(segment.lod.index)?;
                 stats.lod_ranges += 1;
-                let next = segment.demand(rule, &work.sources);
+                let next = segment.demand(rule, &self.sources);
                 if next != segment.demand {
                     segment.demand = next;
                     if !rebuild {

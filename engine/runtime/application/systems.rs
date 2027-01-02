@@ -59,14 +59,8 @@ impl Application {
                 } else {
                     w.volume_custom_post(v.id, *e)?
                 };
-                let streaming = w.streaming_state();
-                let global_scale = streaming.map_or(1., |s| s.global_radius_scale.max(0.01));
-                let camera_scale = w.ecs.get::<crate::scene::streaming::StreamingSource>(*e)
-                    .filter(|s| s.enabled && streaming.is_none_or(|s|s.camera_streaming_enabled)
-                        && crate::scene::streaming::active(&w.ecs,*e))
-                    .map_or(1., |s|s.radius_scale.max(0.01));
                 cameras.push(RenderCamera {
-                    source_scale: camera_scale * global_scale,
+                    source_scale: crate::scene::streaming::cell_box::camera_distance_scale(w, *e),
                     orthographic_height,
                     post_process: post.settings,
                     global_params,
@@ -302,7 +296,6 @@ fn play_systems(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
     let viewport = ([width as f32 / dpi, height as f32 / dpi], dpi);
     app.window_state.physical_size = [width, height];
     w.ecs.insert_resource(app.window_state.clone());
-    w.ecs.insert_resource(app.submission_mode);
     super::world_frame::play(
         w,
         &app.assets,
@@ -360,6 +353,9 @@ fn world_systems(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
     crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::WorldUpdate", app.number);
     let app = &mut *app;
     let w = app.worlds.get_mut(&t.id).unwrap();
+    // Every world, including a directly mounted map without a Play session,
+    // must issue range-based residency when rendered by the driven pipeline.
+    w.ecs.insert_resource(app.submission_mode);
     let frame = super::world_frame::run(
         w,
         &app.assets,

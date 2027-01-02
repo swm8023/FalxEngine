@@ -99,7 +99,9 @@ fn distance_payload(
                 .iter()
                 .find(|(index, _)| *index == level)
                 .map(|(_, p)| p)
-                .or_else(|| prior.filter(|p| p.lod == level))?;
+                .or_else(|| {
+                    prior.filter(|_| outgoing.is_some_and(|b| b.committed_level() == level))
+                })?;
             if graph.mesh.is_nil() {
                 return None;
             }
@@ -320,6 +322,7 @@ pub(crate) fn commit_bindings(
             candidate.map(|(_, p)| p.clone()),
             candidate.and_then(|_| pose.cloned()),
             payload,
+            candidate.map_or(0, |(idx, _)| *idx),
         );
         if let Some(mut binding) = binding {
             if *binding == next {

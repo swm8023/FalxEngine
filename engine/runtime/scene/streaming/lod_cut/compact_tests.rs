@@ -440,6 +440,22 @@ fn driven_streaming_distances_work_once_per_static_source_range() {
         .insert(CellMembership(CellId(2)));
     frame(&mut w, &store, &mut manager, 201.);
     assert_eq!(w.ecs.resource::<BindingStats>().lod_ranges, 2);
+    // A non-camera streaming source remains far. A different main camera
+    // still needs ready close geometry from this mounted Cell.
+    use crate::scene::streaming::cell_box::RenderOrigins;
+    w.ecs
+        .insert_resource(RenderOrigins(smallvec::smallvec![([11., 0., 0.], 1.)]));
+    frame(&mut w, &store, &mut manager, 201.);
+    let view = w
+        .ecs
+        .get::<MeshBinding>(entities[1])
+        .unwrap()
+        .2
+        .as_ref()
+        .unwrap();
+    assert_eq!(view.select(11. * 11., 1., None), Some(0));
+    assert_eq!(view.select(201. * 201., 1., None), Some(3));
+    w.ecs.remove_resource::<RenderOrigins>();
     w.ecs.insert_resource(SubmissionMode::Legacy);
     frame(&mut w, &store, &mut manager, 12.);
     assert_eq!(
