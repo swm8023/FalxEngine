@@ -302,6 +302,22 @@ Intel Xe-LPG、Chromium 159、1280 × 720 离屏，使用 WebGPU 时间戳，预
 
 临时文件往返与前端请求顺序分别验证。生产 HTTP 端点、真实编辑器视口读数、Web 整包和 Android 多级画面仍待实测。
 
+### R03–R04 业务相机的光照路径与降级诊断
+
+[PbrRenderer](../../engine/runtime/render/pipeline/pipeline.rs) 的 `lighting_path()` 保留请求值。用稳定的 `view_key` 调用 `lighting_diagnostics()`，可查询最近成功帧的[诊断结果](../../engine/runtime/render/pipeline/lighting.rs)，包括请求、[队列选择](../../engine/runtime/render/view/queue.rs)、首个降级原因、主不透明绘制路径、灯光网格状态和额外前向绘制标记。镜面捕获和透明绘制不计入主路径。成功提交但主列表没有绘制时，`actual` 为 `None`，日志为 `no_draws`。跳帧、系统管线预热导致整帧未提交或提交失败时，保留上次读数。成功提交后移除离场相机的记录。
+
+| [模拟设备绘制命令](../../engine/runtime/render/pipeline/tests/lighting_paths.rs) | 验收结果 |
+| --- | --- |
+| 预览与硬件限制 | 主动选择 Forward 时，预览不报告降级。其余三种请求在预览下报告 `Preview`。覆盖场景与阴影深度格式、附件 4/5、每采样字节 39/40、纹理槽 15/16、缺程序、无合适延迟材质及恢复 |
+| [网格绑定](../../engine/runtime/render/features/forward/forward.rs) | 对照计算写入与绘制使用的缓冲区、偏移和长度。纯 Full 和混合列表中，至少一次主绘制绑定本视图网格才计为 TiledForward。只有 Lite 出图时，即使网格已调度也计为 Forward，覆盖 Full 被剔除或管线尚未就绪的情况。无局部灯时未调度网格 |
+| 多视图与混合路径 | 双相机交换顺序后，绑定和读数仍对应各自视图。额外前向绘制单独标记，主 GBuffer 保持 Deferred。两种延迟策略的镜面路径不同，均不改变主相机读数 |
+
+主管在材质筛选前对照 `5939faa` 的选路条件，共 6912 组，计划路径全部一致。1852 组请求与计划相同的输入中，预览误报由 864 组降至 0。另在 CPU 上向生产日志模块送入 1024 帧交替排序的双视图数据，收到两条初始日志和四条变化日志，稳定帧未重复输出。
+
+主管复跑 Release 定向 52 项、渲染与应用默认配置 260 项、启用 `native-editor` 的渲染与应用 264 项，全部通过。三组测试存在重叠。Web 本地玩法与云玩法、Windows DX12 与 Vulkan、Windows 编辑器、Android ARM64 六组编译检查通过。
+
+本轮核实到绘制绑定层，不能据此断言着色器一定采样网格。各端播放器的光照路径日志、Web 整包画面、真实驻留预算和帧耗待验。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。

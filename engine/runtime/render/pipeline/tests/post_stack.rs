@@ -1,5 +1,5 @@
 use super::*;
-use crate::render::ExposureMode;
+use crate::render::{ExposureMode, LightingFallback, OpaqueLightingPath};
 
 // One opaque object and a glass surface. No moving shadows after the first frame.
 const STEADY_STACK: &[&str] = &[
@@ -815,6 +815,10 @@ fn pending_gbuffer_skips_the_corresponding_depth_until_ready() {
                 .unwrap()
         );
         assert_eq!(renderer.last_frame_prewarmed(), !pending);
+        assert_eq!(
+            renderer.lighting_diagnostics(20).unwrap().actual,
+            (!pending).then_some(OpaqueLightingPath::Deferred)
+        );
         device.validate_last_submission_bind_groups().unwrap();
         let cmds = device.last_submission_commands();
         for name in ["PrePassVelocity", "GBuffer"] {
@@ -1077,6 +1081,10 @@ fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     assert!(has(&graph, "GBuffer"));
     assert!(has(&graph, "ForwardOpaqueExtras"));
     assert!(samples(&graph, "ForwardOpaqueExtras", "LightTiles"));
+    let mixed = renderer.lighting_diagnostics(pass.view_key).unwrap();
+    assert_eq!(mixed.actual, Some(OpaqueLightingPath::Deferred));
+    assert_eq!(mixed.fallback, None);
+    assert!(mixed.forward_opaque_extras);
 
     // Frustum-culling the multi-lobe object automatically culls ForwardOpaqueExtras again.
     mutate_objects(&mut pass, |objects| {
@@ -1085,6 +1093,7 @@ fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     let graph = capture(&mut renderer, &mut device, &pass, 5);
     assert!(has(&graph, "GBuffer"));
     assert!(!has(&graph, "ForwardOpaqueExtras"));
+    assert!(!renderer.lighting_diagnostics(pass.view_key).unwrap().forward_opaque_extras);
 
     // Device with fewer than 5 color attachments or WebGPU 32-byte budget degrades cleanly to TiledForward.
     let mut caps = device.capabilities();
@@ -1104,6 +1113,25 @@ fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     assert!(has(&graph, "ForwardOpaque"));
     assert!(!has(&graph, "PrePassVelocity"));
     assert!(!has(&graph, "LightTiles"));
+
+    // Leave a Lite opaque object and a Full transparent one. Both passes
+    // declare a grid read, but only the transparent draw can bind it.
+    renderer.set_lighting_path(LightingPath::Deferred);
+    mutate_objects(&mut pass, |objects| {
+        objects.truncate(2);
+        objects[0].materials = vec![Some(multi_h)];
+    });
+    let graph = capture(&mut renderer, &mut device, &pass, 9);
+    assert!(samples(&graph, "ForwardOpaque", "LightTiles"));
+    assert!(samples(&graph, "Transparent", "LightTiles"));
+    assert!(!has(&graph, "GBuffer"));
+    assert!(!has(&graph, "ForwardOpaqueExtras"));
+    let report = renderer.lighting_diagnostics(pass.view_key).unwrap();
+    assert_eq!(report.planned, LightingPath::TiledForward);
+    assert_eq!(report.fallback, Some(LightingFallback::NoDeferredMaterial));
+    assert_eq!(report.grid, crate::render::LightGridStatus::Scheduled);
+    assert_eq!(report.actual, Some(OpaqueLightingPath::Forward));
+    assert!(!report.forward_opaque_extras);
 }
 
 #[test]
@@ -1300,6 +1328,10 @@ fn custom_deferred_shader_shares_gbuffer_and_non_deferred_routes_to_extras() {
         extras_draws, 1,
         "non-deferred custom shader must route to ForwardOpaqueExtras inside the merged lighting pass"
     );
+    let report = renderer.lighting_diagnostics(23).unwrap();
+    assert_eq!(report.actual, Some(OpaqueLightingPath::Deferred));
+    assert_eq!(report.fallback, None);
+    assert!(report.forward_opaque_extras);
 }
 
 #[test]
@@ -1749,13 +1781,11 @@ fn consecutive_draws_with_shared_textures_and_distinct_material_heap_offsets_bat
     assert_eq!(gb_draws[0].len(), 4, "merged DrawIndexed must draw all 4 instances");
 }
 
-#[test]
-fn mixed_full_and_forward_lite_draws_in_same_forward_list_validate_bind_groups() {
+pub(super) fn add_unlit_lite(lib: &mut ShaderLibraryV2, pass: &mut PbrPass) {
     use crate::fileloader::material_v2::ResolvedMaterialV2;
     use crate::fileloader::shader::{Binding, BindingKind, Stage};
     use crate::fileloader::shader_v2::{CompiledVariant, ShaderCapabilities, ShaderEntry, ShadingModelId};
 
-    let mut lib = storage_shader_library();
     let ro_storage = BindingKind::Storage { read_only: true };
     let mk_b = |group, binding, name: &str, kind| Binding {
         group,
@@ -1792,33 +1822,27 @@ fn mixed_full_and_forward_lite_draws_in_same_forward_list_validate_bind_groups()
         }],
         ..Default::default()
     });
-    // Ensure Lit forward_opaque uses full CANONICAL_V2_FORWARD_GROUP0 by referencing shadow_map.
-    let lit = lib
-        .shaders
-        .iter_mut()
-        .find(|s| s.uid == builtin_uids::lit_shader())
-        .unwrap();
-    for v in &mut lit.variants {
-        if v.role == "forward_opaque" {
-            v.bindings.push(mk_b(0, 1, "shadow_map", BindingKind::DepthTexture2D));
-            v.bindings.push(mk_b(2, 2, "planar_color", BindingKind::Texture2D));
-        }
-    }
-
-    let mut pass = make_test_pass(1, 1, false, false);
     let mut unlit_mat = ResolvedMaterialV2::default_unlit();
     unlit_mat.shader_uid = unlit_uid;
     let unlit_h = pass.assets.upsert_material(
         AssetUid::deterministic("falx.test", "/mat/unlit_lite"),
         Arc::new(unlit_mat),
     );
-    mutate_objects(&mut pass, |objs| {
+    mutate_objects(pass, |objs| {
         let mut o2 = objs[0].clone();
         o2.object_key = 777;
         o2.model = Mat4::from_translation(glam::Vec3::new(0.5, 0.0, 0.0));
         o2.materials = vec![Some(unlit_h)];
         objs.push(o2);
     });
+}
+
+#[test]
+fn mixed_full_and_forward_lite_draws_in_same_forward_list_validate_bind_groups() {
+    // The base library's Lit forward variants already use shadow_map and planar_color.
+    let mut lib = storage_shader_library();
+    let mut pass = make_test_pass(1, 1, false, false);
+    add_unlit_lite(&mut lib, &mut pass);
 
     let mut device = FakeDevice::default_wgpu_like();
     let mut renderer = PbrRenderer::default();

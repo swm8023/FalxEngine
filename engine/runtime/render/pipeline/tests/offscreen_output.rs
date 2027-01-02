@@ -85,6 +85,8 @@ fn failed_frame_cannot_publish_a_resize_or_a_new_target() {
             .unwrap()
     );
     let first = renderer.output(TargetId(1)).unwrap().clone();
+    let lighting = renderer.lighting_diagnostics(1).unwrap();
+    renderer.set_lighting_path(LightingPath::Forward);
     renderer
         .extensions
         .insert(PipelineKind::MainPbr, FeaturePoint::BeforePost, Reject)
@@ -101,6 +103,8 @@ fn failed_frame_cannot_publish_a_resize_or_a_new_target() {
     assert!(renderer.output(TargetId(1)).unwrap().same_resource(&first));
     assert!(renderer.output(TargetId(2)).is_none());
     assert!(renderer.offscreen_scratch.is_empty());
+    assert_eq!(renderer.lighting_diagnostics(1), Some(lighting));
+    assert_eq!(renderer.lighting_diagnostics(2), None);
     assert!(renderer.extensions.remove(PipelineKind::MainPbr, "Reject"));
     assert!(
         renderer
@@ -108,6 +112,7 @@ fn failed_frame_cannot_publish_a_resize_or_a_new_target() {
             .unwrap()
     );
     assert!(renderer.output(TargetId(1)).unwrap().same_resource(&first));
+    assert_eq!(renderer.lighting_diagnostics(1).unwrap().requested, LightingPath::Forward);
 
     let mut resized = frame(&[1]);
     resized.pbr_passes[0].target.width *= 2;

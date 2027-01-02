@@ -273,6 +273,7 @@ impl RgFromBlackboard for SceneColorRead {
 pub struct PipelineExecEnv<'a> {
     pub pipelines: &'a mut PipelineCache,
     pub(crate) frame_lists: &'a mut FrameRendererLists,
+    pub(crate) lighting: &'a mut [crate::render::pipeline::lighting::PendingLighting],
     pub globals: &'a FrameGlobals,
 }
 

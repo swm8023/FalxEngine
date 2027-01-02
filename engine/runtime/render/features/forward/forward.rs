@@ -3,9 +3,10 @@
 //! three-group frequency-split BindGroup submission (`@group(0)` Pass / `@group(1)` Material /
 //! `@group(2)` Object SSBO).
 use super::tiles::{self, PrimaryTiles};
+use crate::fileloader::shader::BindingKind;
 use crate::foundation::Result;
 use crate::foundation::math::Mat4;
-use crate::render::DebugViewMode;
+use crate::render::{DebugViewMode, LightGridStatus, OpaqueLightingPath};
 use crate::render::features::{
     PipelineExecEnv, PipelineKey, RenderFeature, SceneDepthRead, SceneTextures, ViewBuildContext,
     bind_v2_static_group0_tail, common, submit_renderer_list_with_group0,
@@ -15,7 +16,7 @@ use crate::render::graph::{
     RendererListCullPolicy, ResourceStateFlags, RgBufferOrExternal, RgHandle, RgPassParams,
     RgRead, RgTextureDesc, RgTextureOrExternal, SystemShaderContract, TextureTag,
 };
-use crate::render::scene_draw::{CullViewId, RendererListFilter};
+use crate::render::scene_draw::{CullViewId, DrawPayload, RendererListFilter};
 pub use crate::render::view::{
     ForwardIblResources, FrameRendererLists, PlanarCaptureResources, ViewPassResources,
 };
@@ -227,6 +228,58 @@ impl GBuffer {
     }
 }
 
+// Tag only the primary camera's two opaque lists. Record the submitter count
+// after culling and asynchronous PSO preparation, even inside a merged pass.
+#[derive(Clone, Copy)]
+enum OpaquePass {
+    Primary(usize, LightGridStatus),
+    Extras(usize),
+    Other,
+}
+
+impl OpaquePass {
+    fn record(self, env: &mut PipelineExecEnv<'_>, path: OpaqueLightingPath, draws: usize) {
+        match self {
+            Self::Primary(index, grid) => {
+                let view = &mut env.lighting[index];
+                view.grid = Some(grid);
+                view.actual = (draws > 0).then_some(path);
+            }
+            Self::Extras(index) => env.lighting[index].forward_opaque_extras = draws > 0,
+            Self::Other => {}
+        }
+    }
+}
+
+/// Called only after successful submission with a real grid slice passed to
+/// bind_tiled_forward_group0. Its named binder resolves that slice only for
+/// effective group layouts containing light_tiles (including cache hits).
+fn submitted_grid_binding(env: &PipelineExecEnv<'_>, list_id: u16) -> bool {
+    let pipes = env.renderer_list_group0_pipes(list_id);
+    let binds_grid = |pipe: &PipelineKey| {
+        env.pipelines[pipe].bindings(0).iter().any(|slot| {
+            slot.name == "light_tiles"
+                && matches!(slot.kind, BindingKind::Storage { read_only: true })
+        })
+    };
+    // IndexedDrawSubmitter binds a single group once for the whole list.
+    if let [pipe] = pipes {
+        return binds_grid(pipe);
+    }
+    // A pending prepass PSO can remove a surface after group table creation.
+    // Only indices in the final, successfully submitted batch count.
+    let Some(list) = env.compiled_renderer_list(list_id) else {
+        return false;
+    };
+    let DrawPayload::Indexed(items) = &list.payload;
+    pipes.iter().enumerate().any(|(index, pipe)| {
+        binds_grid(pipe)
+            && items
+                .iter()
+                .any(|item| usize::from(item.group0_idx) == index)
+    })
+}
+
 /// Shared RenderGraph pass builder for `ForwardOpaqueFeature`, `ForwardExtraPass`, and `TransparentFeature`.
 #[allow(clippy::too_many_arguments)]
 fn schedule_forward_list_pass<'g, 'e>(
@@ -240,6 +293,7 @@ fn schedule_forward_list_pass<'g, 'e>(
     depth_access: Option<AttachmentAccess<f32>>,
     allow_snapshot: bool,
     gbuffer: Option<GBuffer>,
+    opaque: OpaquePass,
 ) -> Result<()> {
     let needs_snapshot = allow_snapshot && reg.has_transmissive;
     let view_buf = pass_data.primary_view_buf.clone();
@@ -262,11 +316,14 @@ fn schedule_forward_list_pass<'g, 'e>(
         pass.use_depth_readonly_stencil_write_from_blackboard::<SceneTextures>()?;
         let list = pass.use_renderer_list(reg.handle, cull_policy);
         pass.execute(move |ctx| {
-            if let Some(id) = ctx.renderer_list_id(list)? {
+            let draws = if let Some(id) = ctx.renderer_list_id(list)? {
                 submit_renderer_list_with_group0(ctx, id, |ctx, pipe| {
                     bind_gbuffer(ctx, pipe, &view_buf, Some(&user_globals_buf), &ibl, ao_tok)
-                })?;
-            }
+                })?
+            } else {
+                0
+            };
+            opaque.record(ctx.env_mut(), OpaqueLightingPath::Deferred, draws);
             Ok(())
         });
         return Ok(());
@@ -301,9 +358,10 @@ fn schedule_forward_list_pass<'g, 'e>(
 
     pass.execute(move |ctx| {
         let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
+            opaque.record(ctx.env_mut(), OpaqueLightingPath::Forward, 0);
             return Ok(());
         };
-        submit_renderer_list_with_group0(ctx, list_id, |ctx, g0_pipe| {
+        let draws = submit_renderer_list_with_group0(ctx, list_id, |ctx, g0_pipe| {
             bind_tiled_forward_group0(
                 ctx,
                 g0_pipe,
@@ -316,6 +374,16 @@ fn schedule_forward_list_pass<'g, 'e>(
                 screen_ssr_tok,
             )
         })?;
+        let path = if draws > 0
+            && matches!(opaque, OpaquePass::Primary(_, LightGridStatus::Scheduled))
+            && tile_tok.is_some()
+            && submitted_grid_binding(ctx.env(), list_id)
+        {
+            OpaqueLightingPath::TiledForward
+        } else {
+            OpaqueLightingPath::Forward
+        };
+        opaque.record(ctx.env_mut(), path, draws);
         Ok(())
     });
     Ok(())
@@ -373,6 +441,17 @@ impl RenderFeature for ForwardOpaqueFeature {
                 .with_color_format(scene.scene_color_format),
             use_deferred,
         );
+        let grid_status = if grid.is_some() {
+            LightGridStatus::Scheduled
+        } else if !view.prepared.lighting.tiled() {
+            LightGridStatus::Disabled
+        } else if !scene.reuse_depth {
+            LightGridStatus::DepthNotReused
+        } else {
+            // tiles::schedule skips a tiled, depth-reusing view only for this case.
+            debug_assert!(view.lights.punctual.is_empty());
+            LightGridStatus::NoLocalLights
+        };
         let Some(pass_data) = view.prepared.view_pass_data.as_ref() else {
             return Ok(());
         };
@@ -394,6 +473,7 @@ impl RenderFeature for ForwardOpaqueFeature {
             (!scene.reuse_depth).then_some(AttachmentAccess::WriteClear(1.0)),
             false,
             mrt,
+            OpaquePass::Primary(view.view_idx, grid_status),
         )?;
         if let Some(mrt) = mrt {
             scene.gb_a = Some(mrt.targets()[0]);
@@ -457,6 +537,7 @@ impl RenderFeature for ForwardOpaqueFeature {
                         None,
                         false,
                         None,
+                        OpaquePass::Extras(view.view_idx),
                     )?;
                 }
             }
@@ -485,6 +566,7 @@ impl RenderFeature for ForwardOpaqueFeature {
                     Some(AttachmentAccess::ReadModifyWrite),
                     false,
                     None,
+                    OpaquePass::Other,
                 )?;
             }
         }
@@ -918,6 +1000,7 @@ impl RenderFeature for TransparentFeature {
             None,
             true,
             None,
+            OpaquePass::Other,
         )
     }
 }

@@ -1,5 +1,6 @@
 mod csm;
 mod extensions;
+mod lighting_paths;
 mod offscreen_output;
 mod optics;
 mod post_stack;

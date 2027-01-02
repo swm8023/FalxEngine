@@ -31,6 +31,9 @@ pub mod view;
 pub use baked_light_occlusion::{BakedLightOccluderGpu, BakedLightOcclusion, MAX_BAKED_OCCLUDERS};
 pub use features::tiles::LightingPath;
 pub use frame::{Frame, RenderTarget, TargetKind};
+pub use pipeline::lighting::{
+    LightGridStatus, LightingDiagnostics, LightingFallback, OpaqueLightingPath,
+};
 pub use post_process::{ExposureMode, PostProcessSettings, RenderQualitySettings};
 pub use sun_cascades::SunCascades;
 pub use sync::{

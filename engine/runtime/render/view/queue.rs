@@ -17,7 +17,7 @@ use crate::render::resource::GpuResourceCache;
 use crate::render::scene_draw::RenderQueueRange;
 use crate::render::shader::index::MaterialVariants;
 use crate::render::shader::{PbrShaders, PipelineKey, ShaderIndex};
-use crate::render::{DebugViewMode, Frame, TargetKind};
+use crate::render::{DebugViewMode, Frame, LightingFallback, TargetKind};
 use crate::rhi::{gfx, gpu};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -41,6 +41,7 @@ impl MaterialSummary {
 #[derive(Default)]
 pub(crate) struct ViewQueue {
     pub lighting: LightingPath,
+    pub lighting_fallback: Option<LightingFallback>,
     pub forward_only: HashSet<AssetUid>,
     /// Slots of the frame's shared deformation jobs consumed by this view.
     pub skinning: Vec<usize>,
@@ -58,6 +59,52 @@ pub(crate) struct ViewQueue {
 pub(crate) struct FrameQueue {
     pub views: Vec<ViewQueue>,
     pub skinning: crate::render::skinning::SkinFrame,
+}
+
+// Return the first gate that determined the path. Keep the same short-circuit
+// order for the lighting plan and its explanation.
+fn lighting_plan(
+    preferred: LightingPath,
+    full: bool,
+    sampled_depth: bool,
+    caps: &gpu::Capabilities,
+    shaders: &ShaderIndex,
+) -> (LightingPath, Option<LightingFallback>) {
+    use LightingFallback::*;
+    use LightingPath::{Forward, TiledForward};
+
+    if !preferred.tiled() {
+        return (Forward, None);
+    }
+    if !full {
+        return (Forward, Some(Preview));
+    }
+    if !sampled_depth {
+        return (Forward, Some(SceneDepthNotSampleable));
+    }
+    for role in ["build_light_tiles", "velocity_opaque"] {
+        if !shaders.has_builtin(role) {
+            return (Forward, Some(MissingBuiltin(role)));
+        }
+    }
+    if !preferred.deferred() {
+        return (TiledForward, None);
+    }
+    // The five targets occupy 20 or 24 physical B/px, but WebGPU bills 5 * 8 B/sample.
+    let reason = if caps.max_color_attachments < 5 {
+        ColorAttachments(caps.max_color_attachments)
+    } else if caps.max_color_attachment_bytes_per_sample < 40 {
+        ColorBytesPerSample(caps.max_color_attachment_bytes_per_sample)
+    } else if caps.max_sampled_textures_per_shader_stage < 16 {
+        SampledTexturesPerStage(caps.max_sampled_textures_per_shader_stage)
+    } else if !shaders.has_builtin("tiled_lighting") {
+        MissingBuiltin("tiled_lighting")
+    } else if !shaders.has_builtin("deferred") {
+        MissingBuiltin("deferred")
+    } else {
+        return (preferred, None);
+    };
+    (TiledForward, Some(reason))
 }
 
 impl FrameQueue {
@@ -92,29 +139,14 @@ impl FrameQueue {
         let sampled_depth = full && device.supports_texture(DEPTH, sampled_target);
         let sampled_hdr = full && device.supports_texture(SCENE_COLOR, sampled_target);
         let can_snapshot = sampled_hdr && sampled_depth && shader_index.has_role("opaque_snapshot");
-        let tiled = sampled_depth
-            && preferred.tiled()
-            && shader_index.has_builtin("build_light_tiles")
-            && shader_index.has_builtin("velocity_opaque");
-        // Physical BasePass bandwidth is 20 B/px primary (24 B/px planar/fallback), while WebGPU
-        // bills each Rg11b10/Rgba16F/Rgb10a2/Rgba8 color attachment at 8 B/sample (5 * 8 = 40).
-        let can_defer = tiled
-            && preferred.deferred()
-            && caps.max_color_attachments >= 5
-            && caps.max_color_attachment_bytes_per_sample >= 40
-            && caps.max_sampled_textures_per_shader_stage >= 16
-            && shader_index.has_builtin("tiled_lighting")
-            && shader_index.has_builtin("deferred");
+        let (lighting, lighting_fallback) =
+            lighting_plan(preferred, full, sampled_depth, &caps, shader_index);
+        let tiled = lighting.tiled();
 
         for pass in &frame.pbr_passes {
             let mut view = ViewQueue {
-                lighting: if can_defer {
-                    preferred
-                } else if tiled {
-                    LightingPath::TiledForward
-                } else {
-                    LightingPath::Forward
-                },
+                lighting,
+                lighting_fallback,
                 ..Default::default()
             };
             // Even a single cube may keep clean faces when a rigid caster moves.
@@ -401,6 +433,7 @@ impl FrameQueue {
             if view.lighting.deferred() {
                 if !has_deferred {
                     view.lighting = LightingPath::TiledForward;
+                    view.lighting_fallback = Some(LightingFallback::NoDeferredMaterial);
                 } else if debug_view_mode == DebugViewMode::Velocity && need_debug_velocity {
                     // Handled by standalone `post_debug_velocity` warmed above.
                 } else if debug_view_mode != DebugViewMode::Lit {

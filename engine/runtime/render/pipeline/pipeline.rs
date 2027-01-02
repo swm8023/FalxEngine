@@ -1,6 +1,7 @@
 //! High-level render pipelines (`MainPbrPipeline`, `PreviewPipeline`) and `PbrRenderer`
 //! driving a single-frame RenderGraph v2 across all views in a `Frame`.
 mod composition;
+pub(crate) mod lighting;
 pub use composition::{FeatureExtensions, FeaturePoint};
 pub mod main_pbr;
 pub mod preview;
@@ -88,6 +89,7 @@ pub struct PbrRenderer {
     warning: Option<&'static str>,
     pipeline_kind: PipelineKind,
     lighting_path: LightingPath,
+    lighting_history: lighting::LightingHistory,
     debug_view_mode: DebugViewMode,
     pub extensions: FeatureExtensions,
 }
@@ -109,8 +111,15 @@ impl PbrRenderer {
         }
     }
 
+    /// The requested policy, including changes awaiting the next successful draw.
     pub fn lighting_path(&self) -> LightingPath {
         self.lighting_path
+    }
+
+    /// Primary opaque lighting for a PbrPass in the last successfully drawn frame.
+    /// Skips, prewarming and failed submissions leave these keyed readings intact.
+    pub fn lighting_diagnostics(&self, view_key: u64) -> Option<crate::render::LightingDiagnostics> {
+        self.lighting_history.submitted.get(&view_key).copied()
     }
 
     /// Create a fresh renderer for a player or a recreated player surface.
@@ -594,6 +603,8 @@ impl PbrRenderer {
         let mut atlases = HashMap::new();
         let mut pending_post_states = HashMap::new();
         let mut multi_history = SmallVec::new();
+        let lighting = &mut self.lighting_history.pending;
+        lighting.clear();
         let pending_outputs = &mut self.offscreen_scratch;
 
         // Record, compile, execute, and submit while borrowing `frame_slot` in place so any
@@ -630,6 +641,12 @@ impl PbrRenderer {
             // visible in any primary, dirty shadow, or planar capture frustum.
             let mut prepared_views = Vec::with_capacity(views.len());
             for (view_idx, (pass, queued)) in frame.pbr_passes.iter().zip(views).enumerate() {
+                lighting.push(lighting::PendingLighting {
+                    key: pass.view_key,
+                    planned: queued.lighting,
+                    fallback: queued.lighting_fallback,
+                    ..Default::default()
+                });
                 let output_format = match pass.target.kind {
                     TargetKind::Present => acquired
                         .as_ref()
@@ -966,6 +983,7 @@ impl PbrRenderer {
             let mut exec_env = PipelineExecEnv {
                 pipelines: &mut self.pipeline_cache,
                 frame_lists: &mut frame_lists,
+                lighting,
                 globals: &frame_globals,
             };
             let mut encoder = device.encoder();
@@ -1065,6 +1083,7 @@ impl PbrRenderer {
             let key = scope.main?;
             Some((key, self.atlases.get(&key)?.sun_levels()))
         });
+        self.lighting_history.publish(self.lighting_path, &active_views);
         Ok(true)
     }
 
