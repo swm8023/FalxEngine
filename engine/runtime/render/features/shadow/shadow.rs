@@ -1,6 +1,9 @@
 //! A view's sunlight, spot projections and cubes share one sampled depth atlas.
 //! The top square belongs to the sun. All local faces below it have the same
 //! pitch. This also works at WebGPU's baseline 16 sampled textures per stage.
+mod cascades;
+pub(crate) use cascades::CascadeSettings;
+
 use crate::fileloader::cooked::{AlphaMode, LightKind, ResolvedMaterialV2};
 use crate::fileloader::shader_v2::ShaderCapabilities;
 use crate::fileloader::uid::{AssetUid, builtin_uids};
@@ -105,6 +108,13 @@ impl Caster {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum Projection {
+    Sun(u8),
+    Spot,
+    Cube,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Page {
     viewport: [u32; 4],
     matrix: Mat4,
@@ -112,18 +122,34 @@ struct Page {
     forward: Vec3,
     near: f32,
     far: f32,
-    orthographic: bool,
-    cube: bool,
+    projection: Projection,
 }
 
 impl Page {
-    // Match the shader's one-based local face numbers. Zero is the sun.
+    // Keep the legacy sun and one-based local face addresses. Extra sun pages
+    // have separate cache slots even when their physical rectangles move.
     fn slot(&self, size: u32) -> usize {
-        if self.orthographic {
-            return 0;
+        if let Projection::Sun(i) = self.projection {
+            return if i == 0 {
+                0
+            } else {
+                MAX_SLOTS + usize::from(i)
+            };
         }
         let [x, y, pitch, _] = self.viewport;
         (1 + x / pitch + (y - size) / pitch * (size / pitch)) as usize
+    }
+
+    fn frustum(&self) -> CullFrustum {
+        CullFrustum::from_view_proj(
+            self.matrix,
+            self.eye,
+            self.forward,
+            self.near,
+            self.far,
+            matches!(self.projection, Projection::Sun(_)),
+            None,
+        )
     }
 
     fn same_projection(&self, old: &Self) -> bool {
@@ -135,8 +161,12 @@ impl Page {
 }
 
 #[derive(PartialEq)]
-struct Layout {
+pub(crate) struct Layout {
     size: [u32; 2],
+    // The local grid ends here. The appended rows never participate in
+    // punctual slot retention, even if the atlas dimensions happen to match.
+    local_end: u32,
+    splits: cascades::Splits,
     pages: Vec<Page>,
 }
 
@@ -186,19 +216,24 @@ fn grid(size: u32, lights: u32, faces: u32) -> (u32, u32, u32) {
 
 impl Layout {
     fn same_grid(&self, old: &Self) -> bool {
-        self.size == old.size
-            && self.pages.first().map(|p| p.orthographic)
-                == old.pages.first().map(|p| p.orthographic)
+        self.size == old.size && self.splits.count == old.splits.count && self.same_local_grid(old)
+    }
+
+    fn same_local_grid(&self, old: &Self) -> bool {
+        self.size[0] == old.size[0]
+            && self.local_end == old.local_end
+            && (self.splits.count > 0) == (old.splits.count > 0)
             && self.pages.last().map(|p| p.viewport[2]) == old.pages.last().map(|p| p.viewport[2])
     }
 
     fn local_groups(&self) -> impl Iterator<Item = &[Page]> {
-        let mut pages = self.pages.as_slice();
-        if pages.first().is_some_and(|p| p.orthographic) {
-            pages = &pages[1..];
-        }
+        let mut pages = &self.pages[self.splits.count..];
         std::iter::from_fn(move || {
-            let n = if pages.first()?.cube { 6 } else { 1 };
+            let n = if pages.first()?.projection == Projection::Cube {
+                6
+            } else {
+                1
+            };
             let (group, rest) = pages.split_at(n);
             pages = rest;
             Some(group)
@@ -209,10 +244,11 @@ impl Layout {
     // first, then fit new cubes before single cones. Until every group fits,
     // both the viewports and light addresses keep their valid dense defaults.
     fn retain_slots(&mut self, old: &Self, lights: &mut PackedLights) {
-        if !self.same_grid(old) || self.pages == old.pages {
+        if !self.same_local_grid(old) || self.pages == old.pages {
             return;
         }
-        let [size, height] = self.size;
+        let size = self.size[0];
+        let height = self.local_end;
         if height == size || lights.punctual.len() > super::MAX_PUNCTUAL_LIGHTS {
             return;
         }
@@ -260,7 +296,7 @@ impl Layout {
             }
         }
 
-        let mut pages = self.pages[usize::from(lights.shadow_enabled)..].iter_mut();
+        let mut pages = self.pages[self.splits.count..].iter_mut();
         for (light, slot) in lights
             .punctual
             .iter_mut()
@@ -285,7 +321,9 @@ impl Layout {
         can_clear_pages: bool,
     ) -> PageUpdate {
         let same_casters = previous == casters;
-        if same_casters && self == old {
+        // Split/fade distances are receiver data. If snapping produces the
+        // same projections and viewports, the stored depth stays valid.
+        if same_casters && self.same_grid(old) && self.pages == old.pages {
             return PageUpdate::Reuse;
         }
         if !can_clear_pages || casters.len() != previous.len() || !self.same_grid(old) {
@@ -294,7 +332,7 @@ impl Layout {
 
         // Compare only against the previous frame's active occupants. Holes
         // may still contain old depth and must be cleared before reuse.
-        let mut occupied = [None; MAX_SLOTS + 1];
+        let mut occupied = [None; MAX_SLOTS + cascades::MAX_CASCADES];
         for page in &old.pages {
             occupied[page.slot(self.size[0])] = Some(page);
         }
@@ -375,6 +413,8 @@ impl Layout {
         if !lights.shadow_enabled && faces == 0 {
             return Self {
                 size: [1, 1],
+                local_end: 1,
+                splits: Default::default(),
                 pages: Vec::new(),
             };
         }
@@ -388,8 +428,7 @@ impl Layout {
                 forward: -lights.sun_dir,
                 near: 0.5,
                 far: 60.0,
-                orthographic: true,
-                cube: false,
+                projection: Projection::Sun(0),
             });
         }
         let mut face = 0;
@@ -440,14 +479,22 @@ impl Layout {
                     forward: dir,
                     near,
                     far,
-                    orthographic: false,
-                    cube: directions.len() == CUBE_FACES.len(),
+                    projection: if directions.len() == CUBE_FACES.len() {
+                        Projection::Cube
+                    } else {
+                        Projection::Spot
+                    },
                 });
                 face += 1;
             }
         }
         Self {
             size: [size, height],
+            local_end: height,
+            splits: cascades::Splits {
+                count: usize::from(lights.shadow_enabled),
+                ..Default::default()
+            },
             pages,
         }
     }
@@ -512,13 +559,13 @@ impl Atlas {
     pub(crate) fn prepare(
         device: &dyn gpu::Device,
         old: Option<&Self>,
-        size: u32,
+        mut layout: Layout,
         lights: &mut PackedLights,
         casters: Vec<Caster>,
         clear: Option<PipelineKey>,
         resources: &mut DrawResources,
     ) -> Result<(Self, Option<Update>)> {
-        let mut layout = Layout::new(size, lights);
+        let size = layout.size[0];
         // No caster can affect the cleared fallback. Do not retain animated poses
         // or invalidate it on movement while all light shadows are disabled.
         let casters = if layout.pages.is_empty() {
@@ -527,10 +574,11 @@ impl Atlas {
             casters
         };
         let desc = RgTextureDesc::d2(layout.size[0], layout.size[1], SHADOW_DEPTH);
-        let previous = old.filter(|a| a.layout.size == layout.size);
-        if let Some(old) = previous {
+        // The sun tail may resize the texture without moving the local grid.
+        if let Some(old) = old {
             layout.retain_slots(&old.layout, lights);
         }
+        let previous = old.filter(|a| a.layout.size == layout.size);
         let update = match previous {
             Some(old) if !old.needs_redraw => layout.update_from(
                 &old.layout,
@@ -588,15 +636,7 @@ impl Atlas {
                 light_view_projection: page.matrix.to_cols_array_2d(),
                 clip_plane: [0_f32, 0., 0., 1.],
             };
-            let frustum = CullFrustum::from_view_proj(
-                page.matrix,
-                page.eye,
-                page.forward,
-                page.near,
-                page.far,
-                page.orthographic,
-                None,
-            );
+            let frustum = page.frustum();
             tiles.push(Tile {
                 page_index: page.slot(size) - usize::from(!lights.shadow_enabled),
                 matrix: page.matrix,
@@ -1322,15 +1362,7 @@ mod tests {
         let layout = Layout::new(1024, &mut lights);
         let dir_page = layout.pages[0];
         assert_eq!(dir_page.eye, sun_eye);
-        let frustum = CullFrustum::from_view_proj(
-            dir_page.matrix,
-            dir_page.eye,
-            dir_page.forward,
-            dir_page.near,
-            dir_page.far,
-            dir_page.orthographic,
-            None,
-        );
+        let frustum = dir_page.frustum();
         assert!(frustum.test_world_aabb(center.to_array(), [1.0, 1.0, 1.0]));
         assert!((frustum.view_depth(center.to_array()) - 20.0).abs() < 1e-4);
     }

@@ -89,6 +89,12 @@
 | 聚光静止 | 119.64 / 122.08 | 129.43 / 130.68 | 跳过 | 13.39 / 13.96 |
 | 聚光切换 | 120.89 / 123.18 | 129.64 / 132.81 | 4.74 / 5.21 | 13.44 / 14.32 |
 
+### R08–R09 级联阴影投影与图集
+
+接收[分级投影](../../engine/runtime/render/features/shadow/cascades.rs)、布局、剔除和缓存单元。1、2、4 级的[核心用例](../../engine/runtime/render/features/shadow/cascades/tests.rs)与[模拟设备渲染图用例](../../engine/runtime/render/pipeline/tests/csm.rs)覆盖透视和正交相机、重叠区域、亚像素移动、设备与容量限制、同尺寸切换级数、局部灯共存，以及 100 米处接收面和高 320 米的视锥外投影物。主管复跑 Release 专项 58 项通过，其中 9 项为新增回归。同一测试程序全量运行 807 项通过、3 项忽略。
+
+本阶段仅通过内部测试请求多级，正式路径仍为单级。后续接入须保留旧库的绑定布局，验证 DX12 跨组寄存器、表面与雾的过渡、无法取得形变包围盒时的深度精度，以及多级真实像素和耗时。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。

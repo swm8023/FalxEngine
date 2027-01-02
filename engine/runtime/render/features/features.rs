@@ -752,6 +752,22 @@ pub(crate) fn collect_lights(pass: &PbrPass, seconds: f32) -> PackedLights {
         }
     }
 
+    let (sun_eye, shadow_vp) =
+        single_sun_projection(pass, sun_dir, pass.shadow_map_size.clamp(256, 4096));
+    PackedLights {
+        sun_dir,
+        sun_eye,
+        sun_color,
+        sun_radius,
+        sun_baked,
+        shadow_enabled,
+        shadow_bias,
+        shadow_vp,
+        punctual,
+    }
+}
+
+fn single_sun_projection(pass: &PbrPass, sun_dir: Vec3, resolution: u32) -> (Vec3, Mat4) {
     let aim = Vec3::from_array(pass.camera.look_at);
     let center = pass
         .environment
@@ -772,23 +788,11 @@ pub(crate) fn collect_lights(pass: &PbrPass, seconds: f32) -> PackedLights {
     };
     let mut light_view = look_at_rh(light_pos, center, up);
     let extent = 12.0_f32;
-    let step = 2. * extent / pass.shadow_map_size.clamp(256, 4096) as f32;
+    let step = 2. * extent / resolution as f32;
     light_view.w_axis.x = (light_view.w_axis.x / step).round() * step;
     light_view.w_axis.y = (light_view.w_axis.y / step).round() * step;
     let light_proj = orthographic_rh_zo(-extent, extent, -extent, extent, 0.5, 60.0);
-    let shadow_vp = light_proj * light_view;
-
-    PackedLights {
-        sun_dir,
-        sun_eye: light_pos,
-        sun_color,
-        sun_radius,
-        sun_baked,
-        shadow_enabled,
-        shadow_bias,
-        shadow_vp,
-        punctual,
-    }
+    (light_pos, light_proj * light_view)
 }
 
 #[allow(clippy::too_many_arguments)]

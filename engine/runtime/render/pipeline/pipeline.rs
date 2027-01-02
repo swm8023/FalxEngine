@@ -65,6 +65,8 @@ pub struct PbrRenderer {
     last_prewarmed: bool,
     post_states: HashMap<u64, post::ViewPostState>,
     atlases: HashMap<u64, shadow::Atlas>,
+    // Keep single-level projections until every receiver declares CSM support.
+    sun_cascades: shadow::CascadeSettings,
     pass_count: usize,
     last_rp_group_count: usize,
     last_compiled_renderer_list_count: usize,
@@ -570,8 +572,6 @@ impl PbrRenderer {
                     TargetKind::Present => acquired.as_ref().unwrap().size,
                     TargetKind::Texture => [pass.target.width, pass.target.height],
                 };
-                let shadow_size = pass.shadow_map_size.clamp(256, 4096);
-
                 let (out_tex_opt, out_view) = match pass.target.kind {
                     TargetKind::Present => (None, acquired.as_ref().unwrap().color.clone()),
                     TargetKind::Texture => {
@@ -589,10 +589,19 @@ impl PbrRenderer {
                 };
 
                 let mut lights = collect_lights(pass, animation_seconds);
+                let caps = device.capabilities();
+                let layout = shadow::Layout::for_view(
+                    pass,
+                    size,
+                    self.sun_cascades,
+                    caps.max_texture_size_2d,
+                    &mut lights,
+                    &queued.casters,
+                );
                 let (atlas, mut shadow_update) = shadow::Atlas::prepare(
                     device,
                     self.atlases.get(&pass.view_key),
-                    shadow_size,
+                    layout,
                     &mut lights,
                     queued.casters,
                     queued
@@ -600,6 +609,10 @@ impl PbrRenderer {
                         .filter(|key| self.pipeline_cache.contains_key(key)),
                     &mut frame_slot.resources,
                 )?;
+                let shadow_size = match atlas.size()[0] {
+                    1 => pass.shadow_map_size.clamp(256, 4096),
+                    side => side,
+                };
                 let scope_name = match pass.target.kind {
                     TargetKind::Present if present_count == 1 => "MainView".to_owned(),
                     TargetKind::Present => format!("MainView_{view_idx}"),
@@ -619,7 +632,7 @@ impl PbrRenderer {
                         ResourceStateFlags::SHADER_READ_PS
                     },
                 );
-                let scene_color_format = primary_scene_color_format(&device.capabilities());
+                let scene_color_format = primary_scene_color_format(&caps);
                 let scene_color = graph.create_texture(
                     "SceneColor",
                     RgTextureDesc::d2(size[0], size[1], scene_color_format),
