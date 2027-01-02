@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyKeywordOverride,
   applyRenderStateOverride,
   applyTextureBinding,
   buildInspectorGroups,
@@ -269,6 +270,169 @@ test("BIND texture linkage syncs keyword unless static switches are locked", () 
   const locked = applyTextureBinding(base, "albedo_map", "tex-1", "USE_ALBEDO", true);
   assert.equal(locked.textures.albedo_map, "tex-1");
   assert.equal(locked.keywords.USE_ALBEDO, undefined);
+});
+
+const mapsKey = "USE_EXTENSION_MAPS";
+const layerSlots = ["coat_map", "coat_roughness_map", "transmission_map", "thickness_map"];
+const layerShader = {
+  ...sampleShader,
+  layout: {
+    ...sampleShader.layout,
+    textures: [
+      ...sampleShader.layout.textures,
+      ...layerSlots.map((name, i) => ({ ...sampleShader.layout.textures[1], name, binding: i + 3 })),
+    ],
+  },
+  default_keywords: { ...sampleShader.default_keywords, SHADING_MODEL: 1, USE_TRANSMISSION: false, [mapsKey]: false },
+  ui_schema: {
+    ...sampleShader.ui_schema,
+    keywords: [
+      ...sampleShader.ui_schema.keywords,
+      { name: "SHADING_MODEL", default_value: 1, options: [{ name: "ClearCoat", value: 2 }] },
+      { name: "USE_TRANSMISSION", default_value: false },
+      { name: mapsKey, default_value: false, hidden: true },
+    ],
+    textures: [
+      ...sampleShader.ui_schema.textures,
+      ...layerSlots.map((name, i) => ({
+        ...sampleShader.ui_schema.textures[0], name, bind_keyword: mapsKey,
+        visible_if: i < 2 ? "SHADING_MODEL == ClearCoat" : "USE_TRANSMISSION",
+      })),
+    ],
+  },
+};
+
+test("clearing any one of four layered maps keeps the shared keyword until the last map", () => {
+  const context = { shader: layerShader, parent: null };
+  const original = {
+    schema_version: 2, uid: "layered",
+    keywords: { SHADING_MODEL: 2, USE_TRANSMISSION: true, [mapsKey]: true, USE_ALBEDO: true },
+    textures: { albedo_map: "base", ...Object.fromEntries(layerSlots.map(slot => [slot, "tex-" + slot])) },
+  };
+  for (const first of layerSlots) {
+    let current = original;
+    const order = [first, ...layerSlots.filter(name => name !== first)];
+    for (const [i, name] of order.entries()) {
+      current = applyTextureBinding(current, name, null, mapsKey, false, context);
+      assert.equal(current.keywords[mapsKey], i + 1 < order.length, "after clearing " + name);
+      assert.equal(current.textures[name], null);
+      assert.equal(current.keywords.USE_ALBEDO, true);
+    }
+    assert.equal(original.textures[first], "tex-" + first);
+  }
+});
+
+test("layer conditions gate saved maps across model and transmission switches without using the old variant", () => {
+  const context = { shader: layerShader, parent: null };
+  const base = { schema_version: 2, uid: "master", keywords: { USE_WIND: true } };
+  const coat = applyTextureBinding(base, "coat_map", "coat", mapsKey, false, context);
+  assert.equal(coat.keywords[mapsKey], false, "Show Inactive must not activate a disabled layer");
+  const on = applyKeywordOverride(coat, "SHADING_MODEL", 2, context);
+  assert.equal(on.keywords[mapsKey], true, "enum option ClearCoat enables the saved map");
+  const both = applyTextureBinding(on, "thickness_map", "glass", mapsKey, false, context);
+  const cleared = applyTextureBinding(both, "coat_map", null, mapsKey, false, context);
+  assert.equal(cleared.keywords[mapsKey], false, "dormant glass must not hold the switch on");
+  const glass = applyKeywordOverride(cleared, "USE_TRANSMISSION", true, context);
+  assert.equal(glass.keywords[mapsKey], true);
+  const noCoat = applyKeywordOverride(glass, "SHADING_MODEL", 1, context);
+  assert.equal(noCoat.keywords[mapsKey], true);
+  const off = applyKeywordOverride(noCoat, "USE_TRANSMISSION", false, context);
+  assert.equal(off.keywords[mapsKey], false);
+  assert.equal(off.textures.thickness_map, "glass");
+  assert.equal(off.keywords.USE_WIND, true);
+  const unrelated = applyKeywordOverride(base, "USE_WIND", false, context);
+  assert.deepEqual(unrelated.keywords, { USE_WIND: false });
+});
+
+test("null masks an inherited image, resetting a texture or a layer returns to sparse inheritance", () => {
+  const parent = {
+    keywords: { SHADING_MODEL: 2, [mapsKey]: true },
+    textures: { coat_map: "weight", coat_roughness_map: "roughness" },
+    render_state: sampleShader.default_render_state,
+  };
+  const context = { shader: layerShader, parent };
+  const child = { schema_version: 2, uid: "child", parent: "master", keywords: { USE_WIND: true, [mapsKey]: false } };
+  const partial = applyTextureBinding(child, "coat_map", null, mapsKey, false, context);
+  assert.deepEqual(partial.textures, { coat_map: null });
+  assert.equal(({ ...parent.keywords, ...partial.keywords })[mapsKey], true);
+  const empty = applyTextureBinding(partial, "coat_roughness_map", "", mapsKey, false, context);
+  assert.equal(empty.keywords[mapsKey], false);
+  assert.equal(empty.textures.coat_roughness_map, null);
+  const restored = resetFieldToParent(JSON.parse(JSON.stringify(empty)), "texture", "coat_map", context);
+  assert.deepEqual(restored.textures, { coat_roughness_map: null });
+  assert.deepEqual(restored.keywords, { USE_WIND: true });
+  const hidden = applyKeywordOverride(restored, "SHADING_MODEL", 1, context);
+  assert.equal(hidden.keywords[mapsKey], false);
+  const original = resetFieldToParent(hidden, "keyword", "SHADING_MODEL", context);
+  assert.deepEqual(original, restored);
+  assert.equal(parent.textures.coat_map, "weight");
+});
+
+test("custom binding groups honor conditions, hidden inputs, layout membership and independent switches", () => {
+  const shader = structuredClone(sampleShader);
+  const key = "USE_PATTERN";
+  const slots = [
+    { name: "pattern", bind_keyword: key },
+    { name: "mask", bind_keyword: key, hidden: true, visible_if: "USE_PATTERN && USE_ALPHA_MASK" },
+    { name: "undeclared", bind_keyword: key },
+  ];
+  shader.layout.textures.push(...slots.slice(0, 2));
+  shader.ui_schema.textures.push(...slots);
+  const context = { shader, parent: null };
+  const base = {
+    schema_version: 2, uid: "custom",
+    textures: { pattern: "p", mask: "m", undeclared: "stale", albedo_map: "a" },
+    keywords: { USE_ALBEDO: false, USE_PATTERN: true },
+  };
+  const off = applyTextureBinding(base, "pattern", null, key, false, context);
+  assert.deepEqual(off.keywords, { USE_ALBEDO: false, USE_PATTERN: false });
+  const on = applyRenderStateOverride(off, "blend", "mask", context);
+  assert.equal(on.keywords.USE_PATTERN, true, "UI-hidden but enabled slot is still sampled");
+  assert.equal(on.keywords.USE_ALBEDO, false, "manual single-slot switch is independent");
+  const baseMap = applyTextureBinding(on, "albedo_map", "other", "USE_ALBEDO", false, context);
+  assert.equal(baseMap.keywords.USE_ALBEDO, true);
+  assert.equal(baseMap.keywords.USE_PATTERN, true);
+  const reset = resetFieldToParent(baseMap, "render_state", "blend", context);
+  assert.equal(reset.keywords.USE_PATTERN, false);
+});
+
+test("group defaults and single-slot parent switches survive unrelated edits and resets", () => {
+  const shader = structuredClone(layerShader);
+  shader.default_keywords.USE_TRANSMISSION = true;
+  const parent = {
+    keywords: { USE_ALBEDO: false }, textures: { albedo_map: "manual" },
+    render_state: shader.default_render_state,
+  };
+  const context = { shader, parent };
+  const child = { schema_version: 2, uid: "child", parent: "master" };
+  const controls = buildInspectorGroups(shader, parent.keywords, parent.render_state, false);
+  assert.ok(controls.flatMap(g => g.items).some(item => item.schema.name === "transmission_map"));
+  const glass = applyTextureBinding(child, "transmission_map", "gradient", mapsKey, false, context);
+  assert.deepEqual(glass.keywords, { [mapsKey]: true });
+  const local = applyTextureBinding(glass, "albedo_map", "replacement", "USE_ALBEDO", false, context);
+  assert.deepEqual(local.keywords, { [mapsKey]: true, USE_ALBEDO: true });
+  const reset = resetFieldToParent(local, "texture", "albedo_map", context);
+  assert.deepEqual(reset, glass, "reset must not force a manually disabled parent switch on");
+  const cleared = resetFieldToParent(reset, "texture", "transmission_map", context);
+  assert.deepEqual(cleared.keywords, {});
+  assert.deepEqual(cleared.textures, {});
+});
+
+test("global, ancestor and per-keyword locks allow texture edits but never write the binding switch", () => {
+  const base = { schema_version: 2, uid: "child", parent: "master", keywords: { SHADING_MODEL: 2 } };
+  const parent = { render_state: sampleShader.default_render_state, keywords: {}, textures: {} };
+  const lockedKeyword = structuredClone(layerShader);
+  lockedKeyword.ui_schema.keywords.find(k => k.name === mapsKey).locked_for_children = true;
+  for (const [shader, inherited, locked] of [
+    [layerShader, parent, true],
+    [layerShader, { ...parent, lock_static_switches: true }, false],
+    [{ ...layerShader, lock_static_switches: true }, parent, false],
+    [lockedKeyword, parent, false],
+  ]) {
+    const bound = applyTextureBinding(base, "coat_map", "image", mapsKey, locked, { shader, parent: inherited });
+    assert.deepEqual(bound.textures, { coat_map: "image" });
+    assert.deepEqual(bound.keywords, base.keywords);
+  }
 });
 
 test("child override diff and Reset-to-Parent remove only the target sparse key", () => {

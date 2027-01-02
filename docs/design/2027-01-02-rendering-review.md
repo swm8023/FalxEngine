@@ -70,7 +70,9 @@
 
 [绑定与编译](../../engine/tools/shader-build/tests/gltf_material.rs)和[纹理过滤](../../engine/tools/shader-build/tests/standard_lit_filter.rs)共 5 项通过。Web、DX12、Vulkan、Android 各编译 30 个定向变体，理论上界为 64,552。Intel Graphics Vulkan 创建 14 条原生管线，前向材质实际绑定 0、2、4、6、8 张纹理，20 次解绑与恢复检查通过。另用 8 份旧 PC 和 Web 材质缓存命中无贴图变体。原生端尚未回读这些材质的像素。
 
-编辑器草稿待修。主管复现四槽同时有图时清空任一槽，[检查器逻辑](../../engine/editor/ui/src/core/materialSchema.ts)会将共享开关写为关闭。资源解析会按继承后的有效槽重算，编辑器即时行为仍需单独验证。
+编辑器共享开关已复验。四槽同时有图时，分别清空任一槽，`303e5b4` 的四份草稿均误关开关。[修复后](../../engine/editor/ui/src/core/materialSchema.ts)四份均保持开启。主管从 StandardLit 声明读取四个槽的条件，组合 64 种父材质状态与 81 种子材质覆盖，逐次核对初始值、解绑、切层和恢复继承，67,392 次检查均符合预期。
+
+主管复跑[材质规则](../../engine/editor/ui/src/core/materialSchema.test.mjs)、[检查器交互](../../engine/editor/ui/src/panels/MaterialInspector2.test.mjs)、属性和网格槽位共 31 项通过，编辑器 TypeScript 检查通过。浏览器用真实检查器控件与内存模拟桥接，含父材质锁定与变体选择。此轮未在真实工程中写盘或验证引擎出图。
 
 ### 刚体运动矢量与时域回归
 

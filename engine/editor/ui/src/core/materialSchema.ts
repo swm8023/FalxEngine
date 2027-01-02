@@ -311,6 +311,24 @@ export function resolveActiveReflection(
   return { variant, capabilities: caps, activeParamNames, activeTextureNames };
 }
 
+// Layout and edits must evaluate layer gates against the same defaults, even
+// when the material contains only a sparse subset of the shader's keywords.
+function textureConditions(
+  shader: ShaderEntrySchema,
+  effectiveKeywords: Record<string, VariantValue>,
+  state: MaterialRenderState
+) {
+  const keywords = { ...shader.default_keywords, ...effectiveKeywords };
+  // resolveSymbol reads these derived flags from the effective render state.
+  delete keywords.USE_ALPHA_MASK;
+  delete keywords.DOUBLE_SIDED;
+  return (slot: UiTextureSchema, enabledKey?: string) => {
+    if (!slot.visible_if) return true;
+    const scope = enabledKey ? { ...keywords, [enabledKey]: true } : keywords;
+    return evalVisibleIf(slot.visible_if, scope, state, shader.ui_schema?.keywords);
+  };
+}
+
 /**
  * Groups & orders all reflected params, textures, and keywords from `ShaderUiSchema` + `MaterialLayout`.
  * Respects `active_params`, `active_textures`, `visible_if`, and `showInactive`.
@@ -373,6 +391,7 @@ export function buildInspectorGroups(
   }
 
   const texSchemaMap = new Map((ui?.textures ?? []).map((t) => [t.name, t]));
+  const conditionMet = textureConditions(shader, effectiveKeywords, renderState);
   for (let i = 0; i < shader.layout.textures.length; i++) {
     const layout = shader.layout.textures[i];
     const schema: UiTextureSchema = texSchemaMap.get(layout.name) ?? {
@@ -387,7 +406,7 @@ export function buildInspectorGroups(
       visible_if: null,
     };
     if (schema.hidden && !showInactive) continue;
-    const condOk = evalVisibleIf(schema.visible_if, effectiveKeywords, renderState, shaderKeywords);
+    const condOk = conditionMet(schema);
     // Textures with `@bind_keyword` remain visible when their keyword is off so users can assign
     // a texture to automatically turn the keyword ON!
     const active = activeTextureNames.has(layout.name) && condOk;
@@ -460,7 +479,8 @@ export function buildSurfaceOptionKeywords(
 export function applyRenderStateOverride<K extends keyof NonNullable<MaterialTomlV2["render_state"]>>(
   authoring: MaterialTomlV2,
   key: K,
-  val: NonNullable<MaterialTomlV2["render_state"]>[K]
+  val: NonNullable<MaterialTomlV2["render_state"]>[K],
+  bindings?: TextureBindingContext
 ): MaterialTomlV2 {
   const next = cloneAuthoring(authoring);
   next.render_state = { ...(next.render_state ?? {}), [key]: val };
@@ -469,7 +489,7 @@ export function applyRenderStateOverride<K extends keyof NonNullable<MaterialTom
   } else if (key === "cull") {
     next.keywords = { ...(next.keywords ?? {}), DOUBLE_SIDED: val === "none" };
   }
-  return next;
+  return syncTextureKeywords(authoring, next, bindings);
 }
 
 /** Slices a `vec2`/`vec3`/`vec4` `ParamValue` into numeric channels for `MIXVEC` widgets. */
@@ -503,23 +523,103 @@ export function updateMixVecChannel(val: ParamValue, channelIndex: number, nextS
   return { type: "f32", value: nextScalar };
 }
 
-/**
- * Sets or clears a texture slot on `authoring`, automatically syncing `@bind_keyword`
- * when static switches are not locked.
- */
+export interface TextureBindingContext {
+  shader: ShaderEntrySchema;
+  parent: MaterialInspectionV2["parent_resolved"];
+}
+
+// Rebuild from the sparse draft. Resolved textures still contain the old overrides
+// during a reset, and active_textures describes the variant *before* the edit.
+function syncTextureKeywords(
+  before: MaterialTomlV2,
+  next: MaterialTomlV2,
+  context?: TextureBindingContext,
+  editedSlot?: string
+): MaterialTomlV2 {
+  if (!context) return next;
+  const { shader, parent } = context;
+  const ui = shader.ui_schema;
+  if (!ui || shader.lock_static_switches || parent?.lock_static_switches) return next;
+  const declared = new Set(shader.layout.textures.map(t => t.name));
+  const groups = new Map<string, UiTextureSchema[]>();
+  for (const slot of ui.textures) {
+    const key = slot.bind_keyword;
+    if (!key || !declared.has(slot.name)) continue;
+    const group = groups.get(key) ?? [];
+    group.push(slot);
+    groups.set(key, group);
+  }
+
+  const textures = { ...parent?.textures, ...next.textures };
+  const inheritedState = parent?.render_state ?? shader.default_render_state;
+  const layerConditions = (doc: MaterialTomlV2) =>
+    textureConditions(shader, { ...parent?.keywords, ...doc.keywords }, {
+      ...inheritedState,
+      blend: doc.render_state?.blend ?? inheritedState.blend,
+      cull: doc.render_state?.cull ?? inheritedState.cull,
+      depth_write: doc.render_state?.depth_write ?? inheritedState.depth_write,
+    });
+  const wasEnabled = layerConditions(before);
+  const isEnabled = layerConditions(next);
+
+  for (const [key, slots] of groups) {
+    if (next.parent && ui.keywords.some(k => k.name === key && k.locked_for_children)) continue;
+    if (slots.length === 1) {
+      // A single-slot binding follows direct edits only. On reset the parent
+      // owns both values, including any explicit keyword override.
+      if (editedSlot !== slots[0].name) continue;
+      next.keywords ??= {};
+      if (Object.hasOwn(next.textures ?? {}, editedSlot)) next.keywords[key] = Boolean(textures[editedSlot]);
+      else delete next.keywords[key];
+      continue;
+    }
+    // A layer switch may hide or reveal saved images without editing a slot.
+    const affected = editedSlot !== undefined
+      ? slots.some(s => s.name === editedSlot)
+      : slots.some(s => wasEnabled(s, key) !== isEnabled(s, key));
+    if (!affected) continue;
+    // @hidden only controls presentation. Test with the binding enabled so an
+    // empty variant can accept its first texture.
+    const enabled = slots.some(s => Boolean(textures[s.name]) && isEnabled(s, key));
+    const inherited = parent?.keywords[key] ?? shader.default_keywords[key] ?? false;
+    next.keywords ??= {};
+    if (parent && enabled === inherited) {
+      delete next.keywords[key];
+    } else if (editedSlot !== undefined || enabled || next.keywords[key] || inherited) {
+      next.keywords[key] = enabled;
+    }
+  }
+  return next;
+}
+
+export function applyKeywordOverride(
+  authoring: MaterialTomlV2,
+  key: string,
+  value: VariantValue,
+  bindings?: TextureBindingContext
+): MaterialTomlV2 {
+  const next = cloneAuthoring(authoring);
+  next.keywords = { ...next.keywords, [key]: value };
+  return syncTextureKeywords(authoring, next, bindings);
+}
+
+/** Set or explicitly clear a texture. Schema-less callers retain single-slot linkage. */
 export function applyTextureBinding(
   authoring: MaterialTomlV2,
   slotName: string,
   textureUid: string | null,
   bindKeyword: string | null | undefined,
-  staticSwitchesLocked: boolean
+  staticSwitchesLocked: boolean,
+  bindings?: TextureBindingContext
 ): MaterialTomlV2 {
   const next = cloneAuthoring(authoring);
   next.textures = next.textures ?? {};
-  next.textures[slotName] = textureUid;
-  if (bindKeyword && !staticSwitchesLocked) {
+  next.textures[slotName] = textureUid || null;
+  if (staticSwitchesLocked) return next;
+  if (bindings?.shader.ui_schema) return syncTextureKeywords(authoring, next, bindings, slotName);
+  if (bindKeyword) {
     next.keywords = next.keywords ?? {};
-    next.keywords[bindKeyword] = textureUid !== null && textureUid !== "";
+    next.keywords[bindKeyword] = Boolean(textureUid);
   }
   return next;
 }
@@ -528,19 +628,23 @@ export function applyTextureBinding(
 export function resetFieldToParent(
   authoring: MaterialTomlV2,
   category: "param" | "texture" | "keyword" | "sampler" | "render_state",
-  key: string
+  key: string,
+  bindings?: TextureBindingContext
 ): MaterialTomlV2 {
   const next = cloneAuthoring(authoring);
   if (category === "param" && next.params) {
     delete next.params[key];
   } else if (category === "texture" && next.textures) {
     delete next.textures[key];
+    return syncTextureKeywords(authoring, next, bindings, key);
   } else if (category === "keyword" && next.keywords) {
     delete next.keywords[key];
+    return syncTextureKeywords(authoring, next, bindings);
   } else if (category === "sampler" && next.samplers) {
     delete next.samplers[key];
   } else if (category === "render_state" && next.render_state) {
     delete (next.render_state as Record<string, unknown>)[key];
+    return syncTextureKeywords(authoring, next, bindings);
   }
   return next;
 }

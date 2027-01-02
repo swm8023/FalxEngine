@@ -9,6 +9,7 @@ import { useConsoleStore } from "@/core/consoleStore";
 import { promptDialog } from "@/core/dialogStore";
 import { toast } from "@/core/toastStore";
 import {
+  applyKeywordOverride,
   applyRenderStateOverride,
   applyTextureBinding,
   cloneAuthoring,
@@ -256,6 +257,7 @@ export const MaterialInspector2: React.FC<{
   const asset = snapshot.assets.find((a) => a.uid === uid);
   const activeError = shaderErrors[resolved.shader_uid];
   const switchesLocked = effective_lock_static_switches || Boolean(shader?.lock_static_switches);
+  const bindings = shader && !switchesLocked ? { shader, parent: inspection.parent_resolved } : undefined;
 
   const { capabilities, activeTextureNames } = resolveActiveReflection(
     shader,
@@ -284,10 +286,7 @@ export const MaterialInspector2: React.FC<{
   };
 
   const setKeyword = (name: string, val: VariantValue) => {
-    const next = cloneAuthoring(authoring);
-    next.keywords = next.keywords ?? {};
-    next.keywords[name] = val;
-    commit(next);
+    commit(applyKeywordOverride(authoring, name, val, bindings));
   };
 
   const setRenderStateField = <K extends keyof NonNullable<MaterialTomlV2["render_state"]>>(
@@ -295,7 +294,7 @@ export const MaterialInspector2: React.FC<{
     val: NonNullable<MaterialTomlV2["render_state"]>[K],
     isPreview = false
   ) => {
-    const next = applyRenderStateOverride(authoring, key, val);
+    const next = applyRenderStateOverride(authoring, key, val, bindings);
     if (isPreview) previewCoalesced(next);
     else commit(next);
   };
@@ -316,7 +315,7 @@ export const MaterialInspector2: React.FC<{
     } else if (kind === "texture") {
       const bindKw = (field.sourceMeta?.bindKeyword as string | null) ?? null;
       const uidVal = (nextPlain as string | null) || null;
-      commit(applyTextureBinding(authoring, field.name, uidVal, bindKw, switchesLocked));
+      commit(applyTextureBinding(authoring, field.name, uidVal, bindKw, switchesLocked, bindings));
     } else if (kind === "keyword") {
       const allowed = (field.sourceMeta?.allowedValues as VariantValue[] | undefined) ?? [];
       if (field.valueKind === "bool") {
@@ -331,39 +330,21 @@ export const MaterialInspector2: React.FC<{
 
   const handleResetField = (field: PropertyFieldSpec) => {
     const kind = field.sourceMeta?.materialKind as "param" | "texture" | "keyword" | undefined;
-    if (kind) commit(resetFieldToParent(authoring, kind, field.name));
+    if (kind) commit(resetFieldToParent(authoring, kind, field.name, bindings));
   };
 
   const handleToggleOverride = (field: PropertyFieldSpec, nextOn: boolean) => {
     const kind = field.sourceMeta?.materialKind as "param" | "texture" | "keyword" | undefined;
     if (!kind) return;
     if (!nextOn) {
-      commit(resetFieldToParent(authoring, kind, field.name));
+      handleResetField(field);
       return;
     }
     if (kind === "param") {
       const pVal = field.sourceMeta?.paramValue as ParamValue | undefined;
       if (pVal) setParam(field.name, pVal, false);
-    } else if (kind === "texture") {
-      const bindKw = (field.sourceMeta?.bindKeyword as string | null) ?? null;
-      commit(
-        applyTextureBinding(
-          authoring,
-          field.name,
-          (field.value as string | null) ?? null,
-          bindKw,
-          switchesLocked
-        )
-      );
-    } else if (kind === "keyword") {
-      const allowed = (field.sourceMeta?.allowedValues as VariantValue[] | undefined) ?? [];
-      if (field.valueKind === "bool") {
-        setKeyword(field.name, Boolean(field.value));
-      } else {
-        const raw = String(field.value);
-        const matched = allowed.find((v) => String(v) === raw);
-        setKeyword(field.name, matched ?? raw);
-      }
+    } else {
+      handleFieldChange(field, field.value, false);
     }
   };
 
@@ -405,9 +386,9 @@ export const MaterialInspector2: React.FC<{
           canToggleOverride: true,
           onToggleOverride: (on: boolean) => {
             if (on) setRenderStateField(key, currentVal as never);
-            else commit(resetFieldToParent(authoring, "render_state", key));
+            else commit(resetFieldToParent(authoring, "render_state", key, bindings));
           },
-          onReset: () => commit(resetFieldToParent(authoring, "render_state", key)),
+          onReset: () => commit(resetFieldToParent(authoring, "render_state", key, bindings)),
           resetLabel: "重置为父材质渲染状态",
         }
       : {};
