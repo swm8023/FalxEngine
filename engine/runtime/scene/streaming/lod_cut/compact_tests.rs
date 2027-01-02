@@ -393,6 +393,66 @@ fn assert_bound(w: &World, e: Entity, mesh: &str, palette: &[&str]) {
 }
 
 #[test]
+fn driven_streaming_distances_work_once_per_static_source_range() {
+    use crate::render::driven::SubmissionMode;
+    let mut w = World::new(WorldId(177));
+    w.ecs.insert_resource(SubmissionMode::Gpu);
+    let mut manager = AssetLifecycleManager::default();
+    let store = AssetStore::default();
+    let (model, spec) = tower();
+    materials(&store);
+    for (geometry, parts) in [("G0", 3), ("G1", 2), ("G2", 1), ("G3", 1)] {
+        upload(&store, &mut manager, geometry, parts);
+    }
+    let mut entities = vec![];
+    for i in 0..128 {
+        let e = w.ecs.spawn((CellMembership(CellId(1)), FixedBounds)).id();
+        install_source_model(&mut w.ecs, e, &model, spec.clone(), None).unwrap();
+        w.ecs.get_mut::<WorldBounds>(e).unwrap().center =
+            Vec3::new(if i == 0 { 70. } else { 0. }, 0., 0.);
+        entities.push(e);
+    }
+    for d in [10., 10., 10., 11.] {
+        frame(&mut w, &store, &mut manager, d);
+    }
+    let stats = w.ecs.resource::<BindingStats>();
+    assert_eq!(
+        (stats.lod_ranges, stats.lod_visited, stats.lod_selected),
+        (1, 0, 0)
+    );
+    let payload = |e| w.ecs.get::<MeshBinding>(e).unwrap().2.clone().unwrap();
+    let a = payload(entities[0]);
+    let b = payload(entities[1]);
+    assert_eq!(a.select(59. * 59., 1., None), Some(1));
+    assert_eq!(b.select(11. * 11., 1., None), Some(0));
+    frame(&mut w, &store, &mut manager, 200.);
+    let moved = w
+        .ecs
+        .get::<MeshBinding>(entities[1])
+        .unwrap()
+        .2
+        .as_ref()
+        .unwrap();
+    assert_eq!(moved.select(200. * 200., 1., None), Some(3));
+    assert_eq!(moved.select(301. * 301., 1., None), None);
+    w.ecs
+        .entity_mut(entities[1])
+        .insert(CellMembership(CellId(2)));
+    frame(&mut w, &store, &mut manager, 201.);
+    assert_eq!(w.ecs.resource::<BindingStats>().lod_ranges, 2);
+    w.ecs.insert_resource(SubmissionMode::Legacy);
+    frame(&mut w, &store, &mut manager, 12.);
+    assert_eq!(
+        w.ecs.get::<LodState>(entities[1]).unwrap().active_lod(),
+        Some(0)
+    );
+    assert_eq!(
+        w.ecs.get::<LodState>(entities[0]).unwrap().active_lod(),
+        Some(1)
+    );
+}
+
+#[test]
 fn source_model_inherits_default_range_and_releases_old_rules_on_edit() {
     let (model, spec) = tower();
     let mut w = World::new(WorldId(98));

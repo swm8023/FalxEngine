@@ -11,7 +11,7 @@ pub(crate) mod submit;
 
 pub use diagnostics::{DrawCounts, FrameReport, PassReport};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, crate::ecs::Resource)]
 pub enum SubmissionMode {
     /// Existing view culling, platform order and adjacent coalescing.
     #[default]

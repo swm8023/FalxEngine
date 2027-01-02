@@ -38,6 +38,7 @@ mod commit;
 #[cfg(test)]
 mod compact_tests;
 mod filter;
+mod ranges;
 mod removal;
 #[cfg(test)]
 mod rule_tests;
@@ -513,6 +514,8 @@ pub struct BindingStats {
     pub lod_scanned: usize,
     /// Rows visited by the selection loop after stationary filtering.
     pub lod_visited: usize,
+    /// Distance intervals evaluated for grouped residency, not per-instance selections.
+    pub lod_ranges: usize,
     pub lod_selected: usize,
     /// Distance-window hits and single-tier gates bypass the rule table.
     pub lod_rule_reads: usize,

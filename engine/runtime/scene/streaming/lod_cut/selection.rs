@@ -150,6 +150,7 @@ pub(super) struct Decision {
     value: f32,
     entry: u8,
     force: bool,
+    range: Option<ranges::Demand>,
 }
 
 #[allow(clippy::type_complexity)]
@@ -508,6 +509,7 @@ pub(crate) fn prepare_lod(
 
 /// The hot query contains only spatial values, numeric parameters and group IDs.
 /// On a distance-window hit no rule, descriptor, lease or binding is fetched.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_lod(
     mut work: ResMut<BindingWork>,
     mut stats: ResMut<BindingStats>,
@@ -515,15 +517,27 @@ pub(crate) fn select_lod(
     rules: Res<rules::LodRuleTable>,
     mut nodes: Query<LodRow<'static>>,
     mut candidates: Local<Vec<Entity>>,
+    mut inputs: ranges::Inputs,
+    mut segments: Local<ranges::DemandRanges>,
 ) {
     let work = &mut *work;
     work.decisions.clear();
     let group_inputs_changed = work.groups_dirty;
     stats.lod_scanned = nodes.count();
-    let sparse = !work.camera_changed
-        && !group_inputs_changed
-        && !work.refresh
-        && collect_stationary(&nodes, work, &mut candidates, stats.lod_scanned);
+    let range_filter = segments.update(
+        &mut inputs,
+        &nodes,
+        &rules,
+        work,
+        &mut stats,
+        &mut candidates,
+    );
+    let sparse = range_filter.unwrap_or_else(|| {
+        !work.camera_changed
+            && !group_inputs_changed
+            && !work.refresh
+            && collect_stationary(&nodes, work, &mut candidates, stats.lod_scanned)
+    });
     stats.lod_visited = if sparse {
         candidates.len()
     } else {
@@ -540,8 +554,28 @@ pub(crate) fn select_lod(
     } else {
         dirty.as_mut().unwrap().fetch_next()
     } {
+        if let Some(range) = segments.get(entity) {
+            let previous = state.target_lod();
+            let target = range.anchor.filter(|_| state.demand().is_some());
+            if previous != target {
+                state.set_target(target);
+            }
+            if state.prefetch().is_some() {
+                state.set_prefetch(None);
+            }
+            work.decisions.push(Decision {
+                entity,
+                previous,
+                value: 0.,
+                entry: rules.get(lod.index).unwrap().entry,
+                force: false,
+                range: Some(range.clone()),
+            });
+            continue;
+        }
         let grouped = member.is_some() || proxy.is_some();
-        let changed = work.refresh
+        let changed = range_filter == Some(false)
+            || work.refresh
             || lod.is_changed()
             || state.is_changed()
             || (!work.changed_inputs.lod.is_empty() && work.changed_inputs.contains(entity))
@@ -622,6 +656,7 @@ pub(crate) fn select_lod(
             value,
             entry: rule.entry,
             force,
+            range: None,
         });
     }
 }
@@ -630,6 +665,7 @@ pub(crate) fn select_lod(
 pub(crate) fn queue_lod_demand(
     mut work: ResMut<BindingWork>,
     groups: Option<Res<GroupResidencyTable>>,
+    lifecycle: Res<AssetLifecycleManager>,
     nodes: Query<(
         &LodState,
         &LodLeases,
@@ -646,6 +682,7 @@ pub(crate) fn queue_lod_demand(
         value,
         entry,
         force,
+        range,
     } in work.decisions.drain(..)
     {
         let Ok((state, leases, member, rep, cache)) = nodes.get(entity) else {
@@ -679,7 +716,34 @@ pub(crate) fn queue_lod_demand(
         let safety = force || ((member.is_some() || rep.is_some()) && target.is_some());
         let mut desired = SmallVec::<[(u8, u8); 4]>::new();
         if resident || (state.demand() == Some(AssetLoadMode::Auto) && !work.sources.is_empty()) {
-            // At most three distinct tiers can be live. Keep their stable ordering.
+            // The renderer may have selected any ready tier last frame.
+            // While a requested tier waits, retain the entire previous ready set.
+            if let Some(range) = range.as_ref().filter(|_| target.is_some()) {
+                let ready = |i: u8| {
+                    cache
+                        .and_then(|c| c.tiers.iter().find(|(level, _)| *level == i))
+                        .is_some_and(|(_, g)| g.ready(&lifecycle))
+                };
+                for &i in range.tiers.iter() {
+                    desired.push((
+                        i,
+                        if i == entry {
+                            PRIORITY_HIGH
+                        } else {
+                            PRIORITY_NORMAL
+                        },
+                    ));
+                }
+                if range.tiers.iter().any(|&i| !ready(i))
+                    && let Some(cache) = cache
+                {
+                    for (i, g) in &cache.tiers {
+                        if !range.tiers.contains(i) && g.ready(&lifecycle) {
+                            desired.push((*i, PRIORITY_LOW));
+                        }
+                    }
+                }
+            }
             for tier in [target, prefetch, (safety || reload).then_some(entry)]
                 .into_iter()
                 .flatten()
