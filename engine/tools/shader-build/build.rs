@@ -55,6 +55,7 @@ fn main() {
         "lib.rs",
         "v2.rs",
         "v2/inputs.rs",
+        "v2/cluster.rs",
         "frontend.rs",
         "stripper.rs",
         "synthesize.rs",

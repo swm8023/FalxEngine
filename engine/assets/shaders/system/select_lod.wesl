@@ -10,18 +10,20 @@ const missing = 0xffffffffu;
 @compute @workgroup_size(64)
 fn select_main(@builtin(global_invocation_id) id:vec3<u32>) {
     if id.x >= payloads[0].x { return; }
-    let base = 1u + id.x * 4u;
+    let slot = payloads[0].y + id.x;
+    let base = 2u + id.x * 3u;
     let center = bitcast<vec4<f32>>(payloads[base]);
-    let eye = bitcast<vec4<f32>>(payloads[base+1u]);
-    let spec = payloads[base+2u];
-    let seed = payloads[base+3u];
+    let eye = bitcast<vec4<f32>>(payloads[1]);
+    let spec = payloads[base+1u];
+    let seed = payloads[base+2u];
     let delta = eye.xyz - center.xyz;
     let dist = dot(delta,delta) / eye.w;
-    actual[id.x] = missing;
+    actual[slot] = missing;
     if dist > bitcast<f32>(spec.w) { return; }
     let d = dist / center.w;
     var old = seed.y;
-    if seed.x != missing { old = history[seed.x]; }
+    if payloads[0].z != 0u { old = history[slot]; }
+    else if seed.x != missing { old = history[seed.x]; }
     var chosen = missing;
     var nearest_ready = missing;
     var last_ready = missing;
@@ -47,10 +49,10 @@ fn select_main(@builtin(global_invocation_id) id:vec3<u32>) {
         }
         if tier.x == spec.z { entry_ready = true; }
     }
-    if ready_count <= 1u { actual[id.x] = last_ready; return; }
-    if retain_old && old < chosen { actual[id.x] = old; return; }
-    if chosen_ready { actual[id.x] = chosen; return; }
-    if old_ready { actual[id.x] = old; return; }
-    if entry_ready { actual[id.x] = spec.z; return; }
-    actual[id.x] = select(nearest_ready,last_ready,nearest_ready == missing);
+    if ready_count <= 1u { actual[slot] = last_ready; return; }
+    if retain_old && old < chosen { actual[slot] = old; return; }
+    if chosen_ready { actual[slot] = chosen; return; }
+    if old_ready { actual[slot] = old; return; }
+    if entry_ready { actual[slot] = spec.z; return; }
+    actual[slot] = select(nearest_ready,last_ready,nearest_ready == missing);
 }

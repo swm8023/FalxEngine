@@ -403,6 +403,7 @@ mod tests {
         let mat_glass = AssetUid::deterministic("test", "glass");
         let objects = vec![
             Some(FilterObjectMeta {
+                driven: false,
                 object_key: 100,
                 model: Mat4::IDENTITY,
                 render_layer_mask: 0b01,
@@ -436,6 +437,7 @@ mod tests {
                 ],
             }),
             Some(FilterObjectMeta {
+                driven: false,
                 object_key: 200,
                 model: Mat4::IDENTITY,
                 render_layer_mask: 0b10,

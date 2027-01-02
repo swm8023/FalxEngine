@@ -5,8 +5,104 @@ use crate::{
     rhi::{gfx, gpu},
 };
 
+/// Local table indices belong to the current RendererList. A cached permutation
+/// is legal only after full equality in the new list, never by packed sort hash.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct State {
+    pub alpha: u8,
+    pub priority: u8,
+    pub group0: u32,
+    pub pipeline: u32,
+    pub stencil: Option<u8>,
+    pub material: Option<u32>,
+    pub object: u32,
+    pub cluster_page: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OrderKey {
+    pub state: State,
+    pub geometry: (
+        usize,
+        [u64; 2],
+        u64,
+        Option<usize>,
+        usize,
+        u64,
+        u32,
+        u32,
+        i32,
+    ),
+}
+
+#[derive(Default)]
+struct Order {
+    keys: Vec<OrderKey>,
+    swaps: Vec<(u32, u32)>,
+}
+
+impl Order {
+    fn apply<T>(&mut self, items: &mut [T], key: impl Fn(&T) -> OrderKey) -> bool {
+        let hit = self.keys.len() == items.len()
+            && self
+                .keys
+                .iter()
+                .zip(items.iter())
+                .all(|(k, d)| *k == key(d));
+        if !hit {
+            self.keys.clear();
+            self.keys.extend(items.iter().map(key));
+            self.swaps.clear();
+            let mut sorted: Vec<_> = (0..items.len()).collect();
+            sorted.sort_by_key(|&i| self.keys[i]);
+            // Move each old item to its destination using in-place cycles.
+            let mut destinations = vec![0; items.len()];
+            for (to, from) in sorted.into_iter().enumerate() {
+                destinations[from] = to;
+            }
+            for i in 0..destinations.len() {
+                while destinations[i] != i {
+                    let j = destinations[i];
+                    self.swaps.push((i as u32, j as u32));
+                    destinations.swap(i, j);
+                }
+            }
+        }
+        for &(i, j) in &self.swaps {
+            items.swap(i as usize, j as usize);
+        }
+        hit
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn driven_state_keeps_stencil_and_reuses_only_an_identical_order() {
+    let mut order = Order::default();
+    let key = |x: &u8| OrderKey {
+        state: State {
+            alpha: 0,
+            priority: 0,
+            group0: 0,
+            pipeline: 1,
+            stencil: Some(*x),
+            material: Some(0),
+            object: 0,
+            cluster_page: Some(1),
+        },
+        geometry: (0, [0; 2], 0, None, 0, 0, 0, 36, 0),
+    };
+    for (mut input, expected) in [([3, 1, 2], false), ([3, 1, 2], true), ([2, 3, 1], false)] {
+        assert_eq!(order.apply(&mut input, key), expected);
+        assert_eq!(input, [1, 2, 3]);
+    }
+    assert!(key(&1).state != key(&2).state);
+}
+
 #[derive(Default)]
 pub(crate) struct Pages {
+    orders: Vec<Order>,
+    next_order: usize,
     entries: Vec<Page>,
     next: usize,
 }
@@ -19,11 +115,25 @@ struct Page {
 }
 
 impl Pages {
+    pub fn reserved_bytes(&self) -> u64 {
+        self.entries.iter().map(|p| p.size as u64).sum()
+    }
+
     pub fn begin(&mut self) {
         self.next = 0;
+        self.next_order = 0;
     }
     pub fn finish(&mut self) {
         self.entries.truncate(self.next);
+        self.orders.truncate(self.next_order);
+    }
+    pub fn reorder<T>(&mut self, items: &mut [T], key: impl Fn(&T) -> OrderKey) -> bool {
+        let i = self.next_order;
+        self.next_order += 1;
+        if i == self.orders.len() {
+            self.orders.push(Order::default());
+        }
+        self.orders[i].apply(items, key)
     }
     pub fn get(
         &mut self,

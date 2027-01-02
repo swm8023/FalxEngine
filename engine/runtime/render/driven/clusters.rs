@@ -7,6 +7,7 @@ pub struct ClusterOptions {
     pub enabled: bool,
     pub bypass_bvh: bool,
     pub index_limit: Option<u32>,
+    /// Limit on logical index-to-vertex references, including repeated vertices.
     pub reference_limit: Option<u32>,
 }
 
@@ -34,7 +35,7 @@ struct Params {
     commands: RgHandle<BufferTag>,
     #[rg(storage_write, name = "visible")]
     visible: RgHandle<BufferTag>,
-    #[rg(uniform_pod=ClusterPhase,name="phase")]
+    #[rg(uniform_pod=ClusterPhase,name="cluster_phase_v2")]
     phase: gfx::Buffer,
 }
 
@@ -59,6 +60,22 @@ use crate::{
     },
 };
 use std::sync::Arc;
+
+// Packed IB ABI shared by cluster_cull and the native vertex entry.
+// Reserve 12 bits for instance-section and 20 for local vertex.
+pub(crate) const ITEMS_PER_PAGE: usize = 1 << 12;
+pub(crate) const VERTICES_PER_MESH: u32 = 1 << 20;
+
+pub(crate) fn remaining_output(capture: &Capture) -> u64 {
+    // Upper bound for transient IB + references across all passes of one
+    // in-flight frame. Commands beyond this use the native instance path.
+    let mb = if cfg!(target_os = "android") {
+        16u64
+    } else {
+        64u64
+    };
+    (mb << 20).saturating_sub(capture.report.cluster_output_bytes)
+}
 
 #[derive(Clone)]
 pub(crate) struct Input {
@@ -102,7 +119,10 @@ pub(crate) fn encode(
         .map(|p| p.to_array().map(f32::to_bits))
         .collect();
     let mut args = vec![0u8; 20];
+    let stride = if probe.is_some() { 13u32 } else { 9u32 };
     let mut upper = 0u64;
+    let mut spans = 0usize;
+    let mut max_leaves = 1usize;
     for (group, batch) in batches.iter().enumerate() {
         let DrawGeometry::IndexedMesh {
             index_count,
@@ -127,7 +147,7 @@ pub(crate) fn encode(
             ensure(s.page.buffer.same_resource(page), "mixed geometry pages")?;
             let section = &s.sections[geom.section as usize];
             let [x, y, z] = c.center;
-            rows.push([x, y, z, 1.].map(f32::to_bits));
+            rows.push([x.to_bits(), y.to_bits(), z.to_bits(), s.vertex / 4]);
             let [x, y, z] = c.extent;
             rows.push([x, y, z, 0.].map(f32::to_bits));
             let (id, tier) = c.selection.unwrap_or((u32::MAX, 0));
@@ -137,14 +157,25 @@ pub(crate) fn encode(
                 id,
                 u32::from(tier),
             ]);
-            let first = (s.vertex / 4).wrapping_add((geom.base as u32).wrapping_mul(22));
+            let first = geom.base as u32;
             rows.push([first, s.index / 4, s.nodes, s.order]);
             rows.push([section.start, section.end, group as u32, first_instance]);
-            rows.extend(
-                geom.model
-                    .to_cols_array_2d()
-                    .map(|col| col.map(f32::to_bits)),
-            );
+            // Affine transforms only need xyz. Pack the leaf scratch range
+            // and original section into the unused fourth components.
+            let mut transform = geom
+                .model
+                .to_cols_array_2d()
+                .map(|col| col.map(f32::to_bits));
+            transform[0][3] = spans as u32;
+            transform[1][3] = index_count;
+            transform[2][3] = first_index;
+            let leaves = section.len().div_ceil(2);
+            spans += leaves;
+            max_leaves = max_leaves.max(leaves);
+            rows.extend(transform);
+            if probe.is_some() {
+                rows.extend([[0; 4]; 4]);
+            }
         }
     }
     let n = inputs.len() as u32;
@@ -152,7 +183,9 @@ pub(crate) fn encode(
     let limit = limits
         .storage_binding_bytes
         .min(device.capabilities().max_buffer_size);
-    let upper = upper.min(limit / 16).min(u32::MAX as u64) as u32;
+    let ref_bytes = u64::from(n) * 16;
+    let available = remaining_output(capture).saturating_sub(ref_bytes);
+    let upper = upper.min(limit.min(available) / 4).min(u32::MAX as u64) as u32;
     let cap = upper
         .min(options.index_limit.unwrap_or(upper))
         .min(options.reference_limit.unwrap_or(upper));
@@ -195,12 +228,13 @@ pub(crate) fn encode(
     let scratch = pages.get(
         device,
         "Cluster.Scratch",
-        inputs.len() * 32,
+        inputs.len() * 32 + spans * 16,
         U::STORAGE | U::COPY_SRC,
         None,
         uploaded,
     )?;
     let size = cap.max(1) as usize;
+    capture.report.cluster_output_bytes += (size * 4) as u64 + ref_bytes;
     let indices = pages.get(
         device,
         "Cluster.Indices",
@@ -212,7 +246,7 @@ pub(crate) fn encode(
     let refs = pages.get(
         device,
         "Cluster.Refs",
-        size * 16,
+        inputs.len() * 16,
         U::STORAGE | U::COPY_SRC,
         None,
         uploaded,
@@ -226,8 +260,11 @@ pub(crate) fn encode(
         uploaded,
     )?;
     if let Some(q) = probe {
-        q.encode(device, encoder, resources, &records, n, 9)?;
+        q.encode(device, encoder, resources, &records, n, Some(page))?;
     }
+    let groups = (max_leaves as u32)
+        .min(32)
+        .min(limits.workgroups_per_dimension);
     for (i, (label, x)) in [
         ("ClusterCount", n.div_ceil(64)),
         ("ClusterScan", 1),
@@ -239,7 +276,12 @@ pub(crate) fn encode(
         let uniform = resources.uniform_pod(
             device,
             &ClusterPhase {
-                config: [i as u32, n, cap, u32::from(!options.bypass_bvh)],
+                config: [
+                    i as u32,
+                    n,
+                    cap,
+                    (groups << 8) | (stride << 1) | u32::from(!options.bypass_bvh),
+                ],
             },
         )?;
         let buffers = [
@@ -266,7 +308,7 @@ pub(crate) fn encode(
             let mut pass = encoder.compute_pass(label);
             pass.set_pipeline(&pipeline.raw);
             pass.set_bind_group(0, &group);
-            pass.dispatch([x, 1, 1]);
+            pass.dispatch([x, if i == 2 { groups } else { 1 }, 1]);
         }
         #[cfg(feature = "profiler")]
         encoder.set_last_pass_profile(label.into(), vec![label.into()]);

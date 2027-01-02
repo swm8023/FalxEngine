@@ -134,6 +134,7 @@ pub struct FallbackGpuResources {
 /// next draw without dirtying any scene entity or `RenderProxy`.
 #[derive(Default)]
 pub struct GpuResourceCache {
+    pub(crate) rigid_templates: HashMap<u64, crate::render::view::queue::RigidTemplate>,
     geometry:crate::render::driven::arena::Arena,
     pub(crate) skinning: crate::render::skinning::SkinCache,
     device_id: Option<gfx::DeviceId>,
@@ -154,6 +155,7 @@ impl GpuResourceCache {
     pub fn ensure_device(&mut self, device: &dyn gpu::Device) -> Result<()> {
         if self.device_id != Some(device.id()) {
             self.meshes.clear();
+            self.rigid_templates.clear();
             self.geometry=Default::default();
             self.skinning = Default::default();
             self.textures.clear();
@@ -200,6 +202,7 @@ impl GpuResourceCache {
     /// Evicts a single non-builtin GPU asset cleanly via the frame-safe retire queue and
     /// invalidates any dependent `@group(1)` material BindGroups.
     pub fn evict_uid(&mut self, kind: ResourceKind, uid: AssetUid) -> bool {
+        self.rigid_templates.clear();
         if builtin_uids::is_builtin(uid) {
             return false;
         }
@@ -297,6 +300,10 @@ impl GpuResourceCache {
                 vram_bytes,
             });
         }
+    }
+
+    pub(crate) fn geometry_page_bytes(&self) -> u64 {
+        self.geometry.reserved_bytes()
     }
 
     pub fn active_vram_bytes(&self) -> u64 {

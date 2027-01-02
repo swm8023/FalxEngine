@@ -302,6 +302,7 @@ fn play_systems(mut app: ResMut<Application>, mut t: ResMut<Tick>) {
     let viewport = ([width as f32 / dpi, height as f32 / dpi], dpi);
     app.window_state.physical_size = [width, height];
     w.ecs.insert_resource(app.window_state.clone());
+    w.ecs.insert_resource(app.submission_mode);
     super::world_frame::play(
         w,
         &app.assets,

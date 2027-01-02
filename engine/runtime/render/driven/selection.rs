@@ -45,22 +45,103 @@ pub struct Identity {
     pub revision: u64,
 }
 
+#[derive(Clone)]
+struct ViewTemplate {
+    view: u64,
+    original: Arc<[PbrDrawItem]>,
+    resolved: Arc<[PbrDrawItem]>,
+    ranges: Option<Arc<super::ranges::Ranges>>,
+    versions: crate::scene::assets::BindingCursor,
+}
+
+fn versions(pass: &PbrPass) -> crate::scene::assets::BindingCursor {
+    let mut v = crate::scene::assets::BindingCursor::default();
+    pass.assets.binding_changes(&mut v, |_, _| {});
+    v
+}
+
+#[derive(Clone)]
+struct Page {
+    view: usize,
+    start: u32,
+    count: u32,
+    buffer: gfx::Buffer,
+}
+
 #[derive(Default)]
 pub(crate) struct Selection {
-    pub keys: Vec<Identity>,
-    indices: HashMap<Identity, u32>,
+    pub keys: Arc<Vec<Identity>>,
+    indices: Arc<HashMap<Identity, u32>>,
     pub gpu: Option<gfx::Buffer>,
     pub cpu: Vec<u32>,
     pub uploaded: u64,
+    pub compatibility: HashMap<Identity, Option<u8>>,
+    views: Vec<ViewTemplate>,
+    pages: Vec<Page>,
+    signature: Option<[u8; 32]>,
 }
 
 struct Row {
+    view: usize,
     payload: Arc<Payload>,
     center: Vec3,
     eye: Vec3,
     source_scale: f32,
     prev_index: u32,
     seed: u32,
+}
+
+/// Captures use ordered direct lists and cannot consume the primary view's
+/// per-tier GPU predicate. Resolve a single LOD before any view sees an item,
+/// including lenses introduced by a newly resident material override.
+fn needs_direct_captures(pass: &PbrPass, index: &mut ShaderIndex) -> bool {
+    if pass.objects.iter().any(|o| o.reflection_plane.is_some()) {
+        return true;
+    }
+    if !pass.objects.iter().any(|o| o.source.payload.is_some()) {
+        return false;
+    }
+    let mut checked = std::collections::HashSet::new();
+    let mut lens = |material: Option<crate::fileloader::uid::AssetUid>| {
+        let id = material.unwrap_or_else(builtin_uids::default_material);
+        checked.insert(id)
+            && GpuResourceCache::resolve_material_asset(&pass.assets, id).is_ok_and(
+                |(_, _, mat)| {
+                    let variants = index.material_variants(&mat);
+                    mat.has_active_transmission(&variants.capabilities)
+                        && mat.optical_lens(&variants.capabilities).is_some()
+                },
+            )
+    };
+    pass.objects.iter().any(|o| {
+        if let Some(p) = &o.source.payload {
+            return p.tiers.iter().filter(|tier| tier.ready).any(|tier| {
+                pass.assets
+                    .get_mesh_by_uid(tier.geometry)
+                    .is_some_and(|(_, mesh)| {
+                        mesh.submeshes.iter().enumerate().any(|(i, sub)| {
+                            lens(
+                                tier.materials
+                                    .get(i)
+                                    .copied()
+                                    .flatten()
+                                    .or(sub.default_material),
+                            )
+                        })
+                    })
+            });
+        }
+        pass.assets.get_mesh(o.mesh).is_some_and(|(_, mesh)| {
+            mesh.submeshes.iter().enumerate().any(|(i, sub)| {
+                lens(
+                    o.materials
+                        .get(i)
+                        .and_then(|m| m.map(|h| h.uid))
+                        .or(sub.default_material),
+                )
+            })
+        })
+    })
 }
 
 fn supported(o: &PbrDrawItem, pass: &PbrPass, index: &mut ShaderIndex, payload: &Payload) -> bool {
@@ -92,6 +173,12 @@ fn supported(o: &PbrDrawItem, pass: &PbrPass, index: &mut ShaderIndex, payload: 
                 let variants = index.material_variants(&mat);
                 resolved == id
                     && matches!(mat.alpha_mode(), AlphaMode::Opaque | AlphaMode::Mask)
+                    && mat.render_state.depth_write
+                    && matches!(
+                        mat.render_state.depth_test,
+                        crate::fileloader::material_v2::DepthCompareOp::Less
+                            | crate::fileloader::material_v2::DepthCompareOp::LessEqual
+                    )
                     && !mat.has_active_transmission(&variants.capabilities)
                     && !variants.capabilities.has_wpo
                     && index.extra_pass_count(mat.shader_uid) == 0
@@ -133,36 +220,88 @@ impl Selection {
         if mode == SubmissionMode::Legacy {
             return Ok((result, None));
         }
+        result.signature = index.signature();
+        let stable = mode == SubmissionMode::Gpu
+            && previous.compatibility.is_empty()
+            && previous.signature == result.signature
+            && (previous.keys.is_empty() || previous.gpu.is_some())
+            && previous.views.len() == frame.pbr_passes.len()
+            && previous.views.iter().zip(&frame.pbr_passes).all(|(v, p)| {
+                v.view == p.view_key
+                    && Arc::ptr_eq(&v.original, &p.objects)
+                    && versions(p) == v.versions
+            });
+        if stable {
+            // Only camera data changes. Keep tier records, material bindings,
+            // geometry references and the stable slot mapping on the device.
+            result.views.clone_from(&previous.views);
+            if previous.keys.is_empty() {
+                return Ok((result, None));
+            }
+            result.keys = previous.keys.clone();
+            result.indices = previous.indices.clone();
+            result.pages.clone_from(&previous.pages);
+            let mut resolved = frame.clone();
+            for (pass, v) in resolved.pbr_passes.iter_mut().zip(&result.views) {
+                pass.objects = v.resolved.clone();
+                pass.ranges = v.ranges.clone();
+            }
+            result.encode(
+                previous, frame, true, device, index, pipelines, shaders, encoder,
+            )?;
+            return Ok((result, Some(resolved)));
+        }
+        result.views = frame
+            .pbr_passes
+            .iter()
+            .map(|p| ViewTemplate {
+                view: p.view_key,
+                original: p.objects.clone(),
+                resolved: p.objects.clone(),
+                ranges: p.ranges.clone(),
+                versions: versions(p),
+            })
+            .collect();
         let mut rows = Vec::new();
         let mut bindings = Vec::new();
         for (p, pass) in frame.pbr_passes.iter().enumerate() {
-            // A mirrored pass requires its own clipping and order. Keep the
-            // whole family on its already committed result in this case.
-            if pass.objects.iter().any(|o| o.reflection_plane.is_some()) {
-                continue;
-            }
+            let direct = needs_direct_captures(pass, index);
             for (i, o) in pass.objects.iter().enumerate() {
                 let Some(payload) = &o.source.payload else {
                     continue;
                 };
-                if !supported(o, pass, index, payload) {
-                    continue;
-                }
                 let id = Identity {
                     view: pass.view_key,
                     object: o.object_key,
                     model: o.source.model,
                     revision: payload.revision,
                 };
+                if direct || !supported(o, pass, index, payload) {
+                    // Keep all sections of an incompatible model in one CPU
+                    // decision before any pass filtering, including shadows.
+                    let center = o.source.center.unwrap_or_else(|| o.world_center.into());
+                    let prior = previous.compatibility.get(&id).copied().flatten();
+                    let level = payload.select(
+                        center.distance_squared(pass.camera.eye.into()),
+                        pass.source_scale,
+                        prior,
+                    );
+                    result.compatibility.insert(id, level);
+                    bindings.push((p, i, HIDDEN, level));
+                    continue;
+                }
                 let slot = rows.len() as u32;
                 let prior = previous.indices.get(&id).copied();
                 ensure(
-                    result.indices.insert(id, slot).is_none(),
+                    Arc::make_mut(&mut result.indices)
+                        .insert(id, slot)
+                        .is_none(),
                     "duplicate LOD owner",
                 )?;
-                result.keys.push(id);
-                bindings.push((p, i, slot));
+                Arc::make_mut(&mut result.keys).push(id);
+                bindings.push((p, i, slot, None));
                 rows.push(Row {
+                    view: p,
                     payload: payload.clone(),
                     center: o.source.center.unwrap_or_else(|| o.world_center.into()),
                     eye: pass.camera.eye.into(),
@@ -174,11 +313,16 @@ impl Selection {
                 });
             }
         }
-        if rows.is_empty() {
+        if bindings.is_empty() {
             return Ok((result, None));
         }
         if mode == SubmissionMode::Gpu {
-            result.encode(previous, &rows, device, index, pipelines, shaders, encoder)?;
+            if !rows.is_empty() {
+                result.build_pages(&rows, device)?;
+                result.encode(
+                    previous, frame, false, device, index, pipelines, shaders, encoder,
+                )?;
+            }
         } else {
             ensure(
                 previous.gpu.is_none(),
@@ -203,13 +347,15 @@ impl Selection {
             }
             let mut objects = Vec::with_capacity(pass.objects.len());
             for (i, o) in pass.objects.iter().enumerate() {
-                let Some((_, _, slot)) = input.next_if(|x| x.0 == p && x.1 == i) else {
+                let Some((_, _, slot, compat)) = input.next_if(|x| x.0 == p && x.1 == i) else {
                     objects.push(o.clone());
                     continue;
                 };
-                for t in &rows[slot as usize].payload.tiers {
+                for t in &o.source.payload.as_ref().unwrap().tiers {
                     if !t.ready
-                        || (mode == SubmissionMode::Cpu
+                        || (slot == HIDDEN && compat != Some(t.level))
+                        || (slot != HIDDEN
+                            && mode == SubmissionMode::Cpu
                             && result.cpu[slot as usize] != t.level as u32)
                     {
                         continue;
@@ -221,24 +367,125 @@ impl Selection {
                         .iter()
                         .map(|x| x.map(|u| pass.assets.material_handle(u)))
                         .collect();
-                    draw.source.selection = (mode == SubmissionMode::Gpu).then_some(slot);
+                    draw.source.selection =
+                        (slot != HIDDEN && mode == SubmissionMode::Gpu).then_some(slot);
                     draw.source.committed = t.level;
-                    // The mesh may differ from the previously committed tier.
                     draw.bounds_valid = false;
+                    if slot != HIDDEN
+                        && let Some((_, mesh)) = pass.assets.get_mesh_by_uid(t.geometry)
+                    {
+                        let (center, extent) = crate::render::view::world_bounds(
+                            draw.model,
+                            mesh.aabb_min,
+                            mesh.aabb_max,
+                        );
+                        draw.world_center = center.to_array();
+                        draw.world_extent = extent.to_array();
+                        draw.bounds_valid = true;
+                    }
                     objects.push(draw);
                 }
             }
             pass.objects = objects.into();
-            pass.ranges = None;
+            let mut ranges = super::ranges::Ranges::default();
+            for (i, o) in pass.objects.iter().enumerate() {
+                ranges.add(
+                    i as u32,
+                    &o.source,
+                    o.world_center.into(),
+                    o.world_extent.into(),
+                    o.bounds_valid,
+                );
+            }
+            pass.ranges = Some(Arc::new(ranges));
+            result.views[p].resolved = pass.objects.clone();
+            result.views[p].ranges = pass.ranges.clone();
         }
         Ok((result, Some(resolved)))
+    }
+
+    /// Split inputs on view, dispatch and storage-binding limits. Each page
+    /// writes to disjoint global slots, so different pages can share a batch.
+    fn build_pages(&mut self, rows: &[Row], device: &dyn gpu::Device) -> Result<()> {
+        use gpu::BufferUsage as U;
+        let limits = device.indirect_limits().unwrap();
+        let max_bytes = limits
+            .storage_binding_bytes
+            .min(device.capabilities().max_buffer_size);
+        ensure(
+            rows.len() as u64 * 4 <= max_bytes,
+            "LOD outputs exceed a single binding",
+        )?;
+        let max_words = (max_bytes / 16) as usize;
+        let mut start = 0;
+        while start < rows.len() {
+            let view = rows[start].view;
+            let mut n = 0;
+            let mut bytes = 2usize;
+            for row in rows[start..]
+                .iter()
+                .take(limits.workgroups_per_dimension as usize * 64)
+            {
+                if row.view != view || bytes + 3 + row.payload.tiers.len() > max_words {
+                    break;
+                }
+                bytes += 3 + row.payload.tiers.len();
+                n += 1;
+            }
+            ensure(n > 0, "a single LOD payload exceeds the binding limit")?;
+            let mut records = Vec::<[u32; 4]>::with_capacity(bytes);
+            let mut offset = 2 + n * 3;
+            let group = &rows[start..start + n];
+            for row in group {
+                let p = &row.payload;
+                let [x, y, z] = row.center.to_array();
+                records.push([x, y, z, p.distance_scale * p.distance_scale].map(f32::to_bits));
+                records.push([
+                    offset as u32,
+                    p.tiers.len() as u32,
+                    u32::from(p.entry),
+                    (p.max_range * p.max_range).to_bits(),
+                ]);
+                records.push([row.prev_index, row.seed, 0, 0]);
+                offset += p.tiers.len();
+            }
+            for t in group.iter().flat_map(|row| &row.payload.tiers) {
+                records.push([
+                    u32::from(t.level),
+                    u32::from(t.ready),
+                    t.enter_sq.to_bits(),
+                    t.exit_sq.to_bits(),
+                ]);
+            }
+            let data = records
+                .into_iter()
+                .flatten()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let buffer = device.labeled_buffer(
+                "LOD.Payloads",
+                (bytes * 16) as u64,
+                U::STORAGE | U::COPY_DST,
+            )?;
+            device.upload_buffer(&buffer, 32, &data)?;
+            self.uploaded += data.len() as u64;
+            self.pages.push(Page {
+                view,
+                start: start as u32,
+                count: n as u32,
+                buffer,
+            });
+            start += n;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn encode(
         &mut self,
         previous: &Self,
-        rows: &[Row],
+        frame: &Frame,
+        stable: bool,
         device: &dyn gpu::Device,
         index: &ShaderIndex,
         pipelines: &mut PipelineCache,
@@ -246,51 +493,7 @@ impl Selection {
         encoder: &mut gpu::CommandEncoder,
     ) -> Result<()> {
         use gpu::BufferUsage as U;
-        let count = rows.len() as u32;
-        let mut records = Vec::with_capacity(1 + rows.len() * 4);
-        let mut tiers = Vec::new();
-        records.push([count, 0, 0, 0]);
-        for row in rows {
-            let p = &row.payload;
-            let [x, y, z] = row.center.to_array();
-            records.push([x, y, z, p.distance_scale * p.distance_scale].map(f32::to_bits));
-            let [x, y, z] = row.eye.to_array();
-            records.push([x, y, z, row.source_scale * row.source_scale].map(f32::to_bits));
-            records.push([
-                1 + 4 * count + tiers.len() as u32,
-                p.tiers.len() as u32,
-                p.entry as u32,
-                (p.max_range * p.max_range).to_bits(),
-            ]);
-            records.push([row.prev_index, row.seed, 0, 0]);
-            for tier in &p.tiers {
-                tiers.push([
-                    tier.level as u32,
-                    u32::from(tier.ready),
-                    tier.enter_sq.to_bits(),
-                    tier.exit_sq.to_bits(),
-                ]);
-            }
-        }
-        let bytes: Vec<u8> = records
-            .into_iter()
-            .chain(tiers)
-            .flatten()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let limits = device.indirect_limits().unwrap();
-        ensure(
-            bytes.len() as u64
-                <= limits
-                    .storage_binding_bytes
-                    .min(device.capabilities().max_buffer_size)
-                && count.div_ceil(64) <= limits.workgroups_per_dimension,
-            "LOD selector capacity exceeded",
-        )?;
-        let payloads =
-            device.labeled_buffer("LOD.Payloads", bytes.len() as u64, U::STORAGE | U::COPY_DST)?;
-        device.upload_buffer(&payloads, 0, &bytes)?;
-        self.uploaded = bytes.len() as u64;
+        let count = self.keys.len();
         let actual =
             device.labeled_buffer("LOD.Actual", count as u64 * 4, U::STORAGE | U::COPY_SRC)?;
         let seed;
@@ -305,31 +508,42 @@ impl Selection {
             shaders,
             index.compute_key("select_lod", &[])?,
         )?;
-        let group = device.bind_group(
-            &pipeline.layouts[0],
-            &[
-                gpu::BindingEntry {
-                    binding: 0,
-                    resource: gpu::Binding::Buffer(&payloads),
-                },
-                gpu::BindingEntry {
-                    binding: 1,
-                    resource: gpu::Binding::Buffer(history),
-                },
-                gpu::BindingEntry {
-                    binding: 2,
-                    resource: gpu::Binding::Buffer(&actual),
-                },
-            ],
-        )?;
-        {
-            let mut pass = encoder.compute_pass("SelectLOD");
-            pass.set_pipeline(&pipeline.raw);
-            pass.set_bind_group(0, &group);
-            pass.dispatch([count.div_ceil(64), 1, 1]);
+        for page in &self.pages {
+            let p = &frame.pbr_passes[page.view];
+            let [x, y, z] = p.camera.eye;
+            let header = [page.count, page.start, u32::from(stable), 0]
+                .into_iter()
+                .chain([x, y, z, p.source_scale * p.source_scale].map(f32::to_bits))
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            device.upload_buffer(&page.buffer, 0, &header)?;
+            self.uploaded += 32;
+            let group = device.bind_group(
+                &pipeline.layouts[0],
+                &[
+                    gpu::BindingEntry {
+                        binding: 0,
+                        resource: gpu::Binding::Buffer(&page.buffer),
+                    },
+                    gpu::BindingEntry {
+                        binding: 1,
+                        resource: gpu::Binding::Buffer(history),
+                    },
+                    gpu::BindingEntry {
+                        binding: 2,
+                        resource: gpu::Binding::Buffer(&actual),
+                    },
+                ],
+            )?;
+            {
+                let mut pass = encoder.compute_pass("SelectLOD");
+                pass.set_pipeline(&pipeline.raw);
+                pass.set_bind_group(0, &group);
+                pass.dispatch([page.count.div_ceil(64), 1, 1]);
+            }
+            #[cfg(feature = "profiler")]
+            encoder.set_last_pass_profile("SelectLOD".into(), vec!["SelectLOD".into()]);
         }
-        #[cfg(feature = "profiler")]
-        encoder.set_last_pass_profile("SelectLOD".into(), vec!["SelectLOD".into()]);
         self.gpu = Some(actual);
         Ok(())
     }

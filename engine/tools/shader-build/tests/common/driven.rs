@@ -95,6 +95,440 @@ fn fixture() -> Frame {
     }
 }
 
+fn verify_bvh(device: &mut WgpuDevice, shaders: PbrShaders<'_>) {
+    use falx_runtime::{
+        fileloader::hybrid::{ClusterNode, HybridGeometry},
+        render::driven::clusters::ClusterOptions,
+    };
+    let mut frame = fixture();
+    let view = &mut frame.pbr_passes[0];
+    let mut mesh = fallback_cube_mesh();
+    let cube = mesh.clone();
+    for x in [100., 110.] {
+        let base = mesh.vertices.len() as u32;
+        mesh.vertices
+            .extend(cube.vertices.iter().cloned().map(|mut v| {
+                v.position[0] += x;
+                v
+            }));
+        mesh.indices.extend(cube.indices.iter().map(|i| base + *i));
+    }
+    mesh.aabb_max[0] = 110.5;
+    mesh.submeshes[0].index_count = 108;
+    mesh.submeshes[0].aabb_max = mesh.aabb_max;
+    let node = |lo, hi, first_index, index_count, escape| ClusterNode {
+        min: [lo, -0.5, -0.5],
+        max: [hi, 0.5, 0.5],
+        section: 0,
+        first_index,
+        index_count,
+        escape,
+    };
+    mesh.hybrid = Some(Arc::new(HybridGeometry {
+        original: vec![],
+        nodes: vec![
+            node(-0.5, 110.5, 0, 0, 5),
+            node(-0.5, 0.5, 0, 36, 2),
+            node(99.5, 110.5, 0, 0, 5),
+            node(99.5, 100.5, 36, 36, 4),
+            node(109.5, 110.5, 72, 36, 5),
+        ],
+    }));
+    let mut o = view.objects[0].clone();
+    o.mesh = view
+        .assets
+        .upsert_mesh(AssetUid::deterministic("driven", "subtree"), Arc::new(mesh));
+    o.model = Mat4::IDENTITY;
+    o.bounds_valid = false;
+    view.objects = Arc::from([o]);
+    let mut first = None;
+    for (enabled, bypass_bvh) in [(false, false), (true, true), (true, false)] {
+        let mut renderer = PbrRenderer::default();
+        renderer.set_submission_mode(SubmissionMode::Gpu);
+        renderer.set_lighting_path(LightingPath::Deferred);
+        renderer.set_cluster_options(ClusterOptions {
+            enabled,
+            bypass_bvh,
+            ..Default::default()
+        });
+        frame.number += 1;
+        assert!(renderer.draw(device, shaders, &frame).unwrap());
+        let report = block_on(renderer.submission_report(device)).unwrap();
+        let main = report.main_shading(1);
+        let image = block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+        assert!(
+            first
+                .get_or_insert_with(|| image.clone())
+                .iter()
+                .zip(&image)
+                .all(|(a, b)| a.abs_diff(*b) <= 1)
+        );
+        assert_eq!(main.triangles, if enabled { 12 } else { 36 });
+        if enabled {
+            let expected = if bypass_bvh { (5, 0, 3) } else { (3, 2, 1) };
+            assert!(
+                report
+                    .passes
+                    .iter()
+                    .any(|p| (p.node_visits, p.skipped_nodes, p.tested_leaves) == expected),
+                "{report:?}"
+            );
+            println!("BVH bypass={bypass_bvh} visits/skipped/leaves={expected:?} main={main:?}");
+        }
+    }
+}
+
+fn upload(assets: &AssetStore, name: &str, alpha: u8) -> AssetUid {
+    use falx_runtime::fileloader::cooked::{
+        CookedPixelFormat, CookedTextureDimension, TextureAsset, TextureMip,
+    };
+    let uid = AssetUid::deterministic("driven", name);
+    assets.upsert_texture(
+        uid,
+        Arc::new(TextureAsset {
+            width: 2,
+            height: 2,
+            layers: 1,
+            dimension: CookedTextureDimension::D2,
+            format: CookedPixelFormat::Rgba8Unorm,
+            sampler: Default::default(),
+            mips: vec![TextureMip {
+                width: 2,
+                height: 2,
+                data: [255, 255, 255, alpha].repeat(4),
+            }],
+        }),
+    );
+    uid
+}
+
+fn verify_splits(device: &mut WgpuDevice, shaders: PbrShaders<'_>, mut frame: Frame) {
+    use falx_runtime::fileloader::{
+        cooked::Lightmap,
+        material_v2::{MaterialBlendMode, ParamValue, ResolvedMaterialV2},
+        shader::VariantValue,
+    };
+    use falx_runtime::render::{driven::clusters::ClusterOptions, scene_draw::PassTag};
+    let assets = frame.pbr_passes[0].assets.clone();
+    let t = upload(&assets, "T", 180);
+    let u = upload(&assets, "U", 180);
+    let l0 = upload(&assets, "L0", 255);
+    let l1 = upload(&assets, "L1", 255);
+    let material = |id: &str, texture, cutoff| {
+        let mut m = ResolvedMaterialV2::default_standard_lit();
+        m.render_state.blend = MaterialBlendMode::Mask;
+        m.textures.insert("base_color_map".into(), Some(texture));
+        m.keywords
+            .insert("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true));
+        m.keywords
+            .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
+        m.params
+            .insert("alpha_cutoff".into(), ParamValue::F32(cutoff));
+        m.effective_compile_key =
+            ResolvedMaterialV2::compute_compile_key(m.shader_uid, &m.keywords, m.render_state);
+        assets.upsert_material(AssetUid::deterministic("driven", id), Arc::new(m))
+    };
+    let m0 = material("clip0", t, 0.5);
+    let m1 = material("clip1", u, 0.5);
+    let mut renderer = PbrRenderer::default();
+    renderer.set_submission_mode(SubmissionMode::Gpu);
+    renderer.set_cluster_options(ClusterOptions {
+        enabled: true,
+        ..Default::default()
+    });
+    renderer.set_lighting_path(LightingPath::Deferred);
+    let mut prior = None;
+    for step in 0..8 {
+        frame.number += 1;
+        let p = &mut frame.pbr_passes[0];
+        if step < 4 {
+            for (i, o) in Arc::make_mut(&mut p.objects).iter_mut().enumerate() {
+                o.materials[0] = Some(if step == 1 && i == 1 { m1 } else { m0 });
+                o.lightmap = Some(Lightmap {
+                    texture: if step == 2 && i == 1 { l1 } else { l0 },
+                    uv_transform: [1., 1., 0., 0.],
+                    scale: 1.,
+                    dual_state: false,
+                    baked_model: None,
+                });
+            }
+        }
+        match step {
+            4 => p.lights[0].model = Mat4::from_rotation_y(0.45),
+            5 => {
+                material("clip0", t, 0.9);
+            }
+            6 => {
+                upload(&assets, "T", 255);
+            }
+            7 => {
+                for o in Arc::make_mut(&mut p.objects) {
+                    o.cast_shadow = false;
+                }
+            }
+            _ => {}
+        }
+        assert!(renderer.draw(device, shaders, &frame).unwrap());
+        let report = block_on(renderer.submission_report(device)).unwrap();
+        let image = block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+        // Fresh atlases force a full redraw and provide an independent GPU-free-culling reference.
+        let mut reference = PbrRenderer::default();
+        reference.set_lighting_path(LightingPath::Deferred);
+        assert!(reference.draw(device, shaders, &frame).unwrap());
+        let full = block_on(device.read_rgba(reference.output(TargetId(1)).unwrap())).unwrap();
+        device.check().unwrap();
+        let max = image
+            .iter()
+            .zip(&full)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        let shadows = report
+            .passes
+            .iter()
+            .filter(|p| matches!(p.pass, PassTag::ShadowDepth | PassTag::ShadowMask))
+            .count();
+        let batches = report
+            .passes
+            .iter()
+            .filter(|p| p.pass == PassTag::Deferred)
+            .map(|p| p.cluster_batches)
+            .sum::<u32>();
+        println!("Masked step={step} batches={batches} shadows={shadows} delta={max}");
+        assert!(max <= 1, "masked step {step} differs by {max}");
+        assert_eq!(
+            batches,
+            if matches!(step, 1 | 2) { 2 } else { 1 },
+            "{report:?}"
+        );
+        if (4..=6).contains(&step) {
+            assert!(shadows > 0, "missing shadow refresh {step}");
+        }
+        if matches!(step, 5 | 6) {
+            assert_ne!(prior.as_ref(), Some(&image));
+        }
+        prior = Some(image);
+    }
+}
+
+/// Geometry-only throughput sample. No ECS, gameplay or streaming time is
+/// implied here. A frame never maps its own commands to decide what to draw.
+fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
+    use SubmissionMode::*;
+    use falx_runtime::{
+        fileloader::{
+            hybrid::{ClusterNode, HybridGeometry},
+            material_v2::{ParamValue, ResolvedMaterialV2},
+        },
+        render::driven::{
+            clusters::ClusterOptions,
+            lod::{DrawTier, Payload},
+            ranges::Ranges,
+        },
+    };
+    use std::time::Instant;
+    let drain = |device: &WgpuDevice| {
+        let ticket = device.queue().submit(vec![]).unwrap();
+        block_on(device.queue().wait(ticket)).unwrap();
+        device.check().unwrap();
+    };
+    for (count, cells, moving) in [(1024usize, 1u32, 0usize), (8192, 8, 0), (8192, 8, 8)] {
+        let mut initial = fixture();
+        let p = &mut initial.pbr_passes[0];
+        p.target.width = 320;
+        p.target.height = 180;
+        p.lights.clear();
+        let mut mesh = fallback_cube_mesh();
+        mesh.hybrid = Some(Arc::new(HybridGeometry {
+            original: vec![],
+            nodes: vec![ClusterNode {
+                min: [-0.5; 3],
+                max: [0.5; 3],
+                section: 0,
+                first_index: 0,
+                index_count: 36,
+                escape: 1,
+            }],
+        }));
+        let model = p
+            .assets
+            .upsert_mesh(AssetUid::deterministic("driven", "grid"), Arc::new(mesh));
+        let mut material = ResolvedMaterialV2::default_standard_lit();
+        material.params.insert(
+            "base_color".into(),
+            ParamValue::Vec4([0.14, 0.82, 0.19, 1.]),
+        );
+        let green = p.assets.upsert_material(
+            AssetUid::deterministic("driven", "grid-far"),
+            Arc::new(material),
+        );
+        let white = p.assets.material_handle(builtin_uids::default_material());
+        let payload = Arc::new(Payload {
+            revision: 1,
+            entry: 1,
+            distance_scale: 1.,
+            max_range: 20.,
+            tiers: [white, green]
+                .into_iter()
+                .enumerate()
+                .map(|(i, mat)| {
+                    let t = if i == 0 { 3.25f32 } else { 20. };
+                    DrawTier {
+                        level: i as u8,
+                        enter_sq: t * t,
+                        exit_sq: (t * 1.1).powi(2),
+                        ready: true,
+                        geometry: model.uid,
+                        materials: Arc::from([Some(mat.uid)]),
+                    }
+                })
+                .collect(),
+        });
+        let mut items = Vec::with_capacity(count);
+        let mut near = 0;
+        let mut ranges = Ranges::default();
+        for i in 0..count {
+            let mut item = p.objects[0].clone();
+            item.mesh = model;
+            item.object_key = 1 + i as u64;
+            item.cast_shadow = false;
+            let mut x = ((i % 128) as f32 - 63.5) * 0.025;
+            let y = ((i / 128) as f32 - 31.5) * 0.025;
+            let cell = (i as u32 % cells) + 1;
+            if cells > 1 && cell == cells {
+                x += 4.;
+            }
+            let center = Vec3::new(x, y, 0.);
+            let level = payload
+                .select(center.distance_squared(Vec3::Z * 3.), 1., None)
+                .unwrap();
+            near += usize::from(level == 0);
+            item.materials[0] = Some(if level == 0 { white } else { green });
+            item.source.cell = if moving > 0 && i % moving == 0 {
+                None
+            } else {
+                Some(cell)
+            };
+            item.source.model = 100;
+            item.source.payload = Some(payload.clone());
+            item.source.center = Some(center);
+            item.model = Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(0.018));
+            item.world_center = center.to_array();
+            item.world_extent = [0.009; 3];
+            ranges.add(
+                i as u32,
+                &item.source,
+                center,
+                item.world_extent.into(),
+                true,
+            );
+            items.push(item);
+        }
+        p.ranges = Some(Arc::new(ranges));
+        p.objects = items.into();
+        let mut baseline = None;
+        for (mode, cluster, hiz) in [
+            (Legacy, false, false),
+            (Cpu, false, false),
+            (Gpu, false, false),
+            (Gpu, true, false),
+            (Gpu, true, true),
+        ] {
+            let mut frame = initial.clone();
+            let mut renderer = PbrRenderer::default();
+            renderer.set_submission_mode(mode);
+            renderer.set_lighting_path(LightingPath::Deferred);
+            renderer.set_cluster_options(ClusterOptions {
+                enabled: cluster,
+                ..Default::default()
+            });
+            renderer.set_hiz(hiz);
+            let mut peak = 0;
+            for round in 0..=3 {
+                let wall = Instant::now();
+                let mut samples = vec![];
+                for _ in 0..16 {
+                    let t = Instant::now();
+                    frame.number += 1;
+                    if moving > 0 {
+                        let dz = if frame.number.is_multiple_of(2) {
+                            0.
+                        } else {
+                            0.0001
+                        };
+                        for o in Arc::make_mut(&mut frame.pbr_passes[0].objects)
+                            .iter_mut()
+                            .step_by(moving)
+                        {
+                            // Small symmetric motion keeps the analytically fixed LOD.
+                            o.model.w_axis.z = dz;
+                            o.world_center[2] = dz;
+                            o.source.center = Some(o.world_center.into());
+                        }
+                    }
+                    while !renderer.draw(device, shaders, &frame).unwrap() {
+                        assert!(t.elapsed().as_secs() < 60);
+                        std::thread::yield_now();
+                    }
+                    samples.push(t.elapsed().as_secs_f64() * 1000.);
+                    peak = peak.max(renderer.submission_page_bytes().1);
+                }
+                drain(device);
+                let mean = wall.elapsed().as_secs_f64() * 1000. / 16.;
+                if round > 0 {
+                    samples.sort_by(f64::total_cmp);
+                    println!(
+                        "DRIVEN_GRID {target} {mode:?} cluster={cluster} hiz={hiz} count={count} cells={cells} moving_stride={moving} round={round} median={:.3} p95={:.3} drained={mean:.3} culling_peak={peak}",
+                        (samples[7] + samples[8]) / 2.,
+                        samples[15]
+                    );
+                }
+            }
+            let report = block_on(renderer.submission_report(device)).unwrap();
+            let main = report.main_shading(1);
+            assert_eq!(report.actual, mode);
+            if mode != Legacy {
+                assert_eq!(report.selections.len(), count);
+                assert_eq!(
+                    report
+                        .selections
+                        .iter()
+                        .filter(|(_, l)| *l == Some(0))
+                        .count(),
+                    near
+                );
+                if cells > 1 {
+                    assert_eq!(report.ranges[0].rejected_cells, 1);
+                }
+            }
+            if mode == Gpu && moving == 0 {
+                assert!(report.template_hits > 0 && report.order_hits > 0);
+            }
+            if cluster {
+                assert!(report.passes.iter().any(|p| p.cluster_batches > 0));
+            }
+            let image = block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+            let baseline = baseline.get_or_insert_with(|| (image.clone(), main.triangles));
+            assert_eq!(main.triangles, baseline.1);
+            assert!(
+                baseline
+                    .0
+                    .iter()
+                    .zip(&image)
+                    .all(|(a, b)| a.abs_diff(*b) <= 1)
+            );
+            println!(
+                "DRIVEN_GRID_COUNTS {target} {mode:?} cluster={cluster} hiz={hiz} count={count} near={near} main={main:?} ranges={:?} uploaded={} template_hits={} order_hits={} cluster_output={}",
+                report.ranges,
+                report.uploaded_bytes,
+                report.template_hits,
+                report.order_hits,
+                report.cluster_output_bytes
+            );
+        }
+    }
+}
+
 pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
     use SubmissionMode::*;
     println!(
@@ -268,6 +702,8 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
                 }
             }
         }
+        verify_bvh(&mut device, shaders);
+        verify_splits(&mut device, shaders, frame.clone());
         for path in [LightingPath::TiledForward, LightingPath::Deferred] {
             for cluster in [false, true] {
                 let mut reference = Vec::new();
@@ -354,6 +790,10 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
         let report = block_on(renderer.submission_report(&device)).unwrap();
         if i == 8 {
             assert_eq!(report.uploaded_bytes, 0);
+            assert_eq!(report.template_hits, 1);
+        }
+        if i == 9 {
+            assert_eq!(report.template_hits, 0);
         }
         if i >= 9 {
             assert_eq!(report.main_shading(1).triangles, 12);
@@ -434,6 +874,19 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
             );
         }
         device.check().unwrap();
+    }
+    // Move only the eye. Stable rows must select against this camera even
+    // when geometry pointers and source tier sets did not change.
+    for (eye, level) in [(14., 2), (8., 2), (3., 1)] {
+        frame.number += 1;
+        frame.pbr_passes[0].camera.eye[2] = eye;
+        assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
+        let report = block_on(renderer.submission_report(&device)).unwrap();
+        assert_eq!(report.selections[1].1, Some(level));
+        assert_eq!(report.template_hits, 1);
+    }
+    if cfg!(target_os = "android") || std::env::var_os("FALX_VERIFY_SWEEP").is_some() {
+        sweep(&mut device, shaders, target);
     }
     // The only survivor is beyond the old u16 boundary. A wrapped object
     // reference addresses an off-camera transform and fails the color check.

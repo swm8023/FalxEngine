@@ -1663,7 +1663,7 @@ pub fn effective_layout_groups_v2(role: &str, bindings: &[Binding]) -> Vec<Vec<E
 
 /// Additional native-only vertex program for the same material variant.
 /// Group 3 is appended, leaving the canonical layout of groups 0..2 intact.
-pub const CLUSTER_ENTRY:&str="falx_cluster_main";
+pub const CLUSTER_ENTRY:&str="falx_cluster_packed_main";
 
 pub fn cluster_bindings()->[Binding;2]{
     std::array::from_fn(|i|Binding{

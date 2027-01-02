@@ -11,9 +11,10 @@
 @group(0) @binding(6) var<storage,read_write> commands: array<u32>;
 @group(0) @binding(7) var<storage,read_write> visible: array<vec2<u32>>;
 struct ClusterPhase { config: vec4<u32>, }
-@group(0) @binding(8) var<uniform> phase: ClusterPhase;
+@group(0) @binding(8) var<uniform> cluster_phase_v2: ClusterPhase;
 
 const missing = 0xffffffffu;
+fn stride()->u32{return (cluster_phase_v2.config.w>>1u)&127u;}
 fn inside(c:vec3<f32>,e:vec3<f32>)->bool{
     for(var i=0u;i<6u;i++){
         let plane=bitcast<vec4<f32>>(records[i]);
@@ -24,9 +25,15 @@ fn inside(c:vec3<f32>,e:vec3<f32>)->bool{
 fn vector(k:u32)->vec3<f32>{
     return bitcast<vec3<f32>>(vec3<u32>(geometry[k],geometry[k+1u],geometry[k+2u]));
 }
-fn traverse(item:u32,emit:bool,lane:u32){
-    let base=6u+9u*item;
-    let ids=records[base+2u];
+fn contained(c:vec3<f32>,e:vec3<f32>)->bool{
+    for(var i=0u;i<6u;i++){
+        let plane=bitcast<vec4<f32>>(records[i]);
+        if dot(plane,vec4<f32>(c,1.0))-dot(abs(plane.xyz),e)<0.0001{return false;}
+    }
+    return true;
+}
+fn traverse(item:u32){
+    let base=6u+stride()*item;
     let data=records[base+3u];
     let section=records[base+4u];
     let x=bitcast<vec4<f32>>(records[base+5u]).xyz;
@@ -38,14 +45,33 @@ fn traverse(item:u32,emit:bool,lane:u32){
     var skipped=0u;
     var leaves=0u;
     var cursor=0u;
-    if emit{cursor=scratch[item*2u].y;}
+    var accepted=0u;
+    let spans=cluster_phase_v2.config.y*2u+records[base+5u].w;
+    // A fully inside instance with no occlusion mask can use the exact
+    // original section. All descendants have the same frustum result.
+    if section.y-section.x>8u && stride()==9u && (cluster_phase_v2.config.w&1u)!=0u
+       && contained(bitcast<vec4<f32>>(records[base]).xyz,bitcast<vec4<f32>>(records[base+1u]).xyz){
+        scratch[item*2u]=vec4<u32>(records[base+6u].w,missing,0u,0u);
+        scratch[item*2u+1u]=vec4<u32>(section.y-section.x,0u,0u,0u);
+        return;
+    }
     var node=section.x;
     while node<section.y{
         let k=data.z+10u*node;
         let length_i=geometry[k+7u];
         let escape=geometry[k+8u];
         visited++;
-        if length_i==0u && phase.config.w==0u {node++; continue;}
+        if length_i==0u && (cluster_phase_v2.config.w&1u)==0u {node++; continue;}
+        if stride()==13u{
+            let j=node-section.x;
+            let flags=records[base+9u+j/128u][(j/32u)%4u];
+            if (flags&(1u<<(j%32u)))!=0u{
+                rejected++;
+                skipped+=escape-node-1u;
+                node=escape;
+                continue;
+            }
+        }
         let lo=vector(k);
         let hi=vector(k+3u);
         let center=(hi+lo)*0.5;
@@ -57,41 +83,62 @@ fn traverse(item:u32,emit:bool,lane:u32){
             node=escape;
             continue;
         }
-        if emit{
-            let first=geometry[k+6u];
-            for(var j=lane;j<length_i;j+=64u){
-                let dst=cursor+j;
-                var src=first+j;
-                if data.w!=missing {src=geometry[data.w+src/3u]*3u+src%3u;}
-                let vertex=data.x+geometry[data.y+src]*22u;
-                refs[dst]=vec4<u32>(vertex,ids.x,ids.y,item);
-                indices[dst]=dst;
-            }
+        if length_i!=0u{
+            // Each accepted leaf owns one scratch slot, even on overflow.
+            // Never touch another section's IB before the scan admits us.
+            scratch[spans+accepted]=vec4<u32>(geometry[k+6u],length_i,cursor,0u);
+            accepted++;
         }
         cursor+=length_i;
         node++;
     }
-    if !emit{
-        scratch[item*2u]=vec4<u32>(cursor,missing,visited,rejected);
-        scratch[item*2u+1u]=vec4<u32>(skipped,leaves,0u,0u);
+    scratch[item*2u]=vec4<u32>(cursor,missing,visited,rejected);
+    scratch[item*2u+1u]=vec4<u32>(skipped,leaves,0u,accepted);
+}
+
+// Distribute admitted leaf spans across independent groups. The previous
+// implementation walked the BVH again in every lane of one group per item.
+fn scatter(item:u32,part:u32,lane:u32){
+    let header=scratch[item*2u];
+    if header.y==missing{return;}
+    let base=6u+stride()*item;
+    let data=records[base+3u];
+    let groups=max(1u,cluster_phase_v2.config.w>>8u);
+    let identity=item<<20u;
+    if header.x==records[base+6u].w{
+        let src=data.y+records[base+7u].w;
+        for(var j=part*64u+lane;j<header.x;j+=64u*groups){
+            indices[header.y+j]=identity|(data.x+geometry[src+j]);
+        }
+        return;
+    }
+    let spans=cluster_phase_v2.config.y*2u+records[base+5u].w;
+    let accepted=scratch[item*2u+1u].w;
+    for(var i=part;i<accepted;i+=groups){
+        let span=scratch[spans+i];
+        for(var j=lane;j<span.y;j+=64u){
+            var src=span.x+j;
+            if data.w!=missing {src=geometry[data.w+src/3u]*3u+src%3u;}
+            indices[header.y+span.z+j]=identity|(data.x+geometry[data.y+src]);
+        }
     }
 }
 
 @pass(role(cluster_cull))
 @compute @workgroup_size(64)
 fn cluster_main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32){
-    let n=phase.config.y;
-    if phase.config.x==0u {
+    let n=cluster_phase_v2.config.y;
+    if cluster_phase_v2.config.x==0u {
         if gid.x>=n{return;}
-        let base=6u+gid.x*9u;
+        let base=6u+gid.x*stride();
         let ids=records[base+2u];
         scratch[gid.x*2u]=vec4<u32>(0u,missing,0u,0u);
         scratch[gid.x*2u+1u]=vec4<u32>(0u);
         if records[base+1u].w!=0u{return;}
         if ids.z!=missing && actual[ids.z]!=ids.w{return;}
         if !inside(bitcast<vec4<f32>>(records[base]).xyz,bitcast<vec4<f32>>(records[base+1u]).xyz){return;}
-        traverse(gid.x,false,0u);
-    } else if phase.config.x==1u {
+        traverse(gid.x);
+    } else if cluster_phase_v2.config.x==1u {
         if gid.x!=0u{return;}
         // An entire source instance-section either owns an exclusive output
         // interval or a slot in its original full-section draw. No partial writes.
@@ -99,11 +146,13 @@ fn cluster_main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(workgroup_
         for(var i=0u;i<n;i++){
             let count=scratch[i*2u].x;
             if count==0u{continue;}
-            if count<=phase.config.z-cursor{
+            if count<=cluster_phase_v2.config.z-cursor{
                 scratch[i*2u].y=cursor;
+                let b=6u+stride()*i;
+                refs[i]=vec4<u32>(records[b].w,records[b+2u].xy,i);
                 cursor+=count;
             }else{
-                let base=6u+9u*i;
+                let base=6u+stride()*i;
                 let fallback=records[base+4u].zw;
                 let command=(fallback.x+1u)*5u+1u;
                 let slot=commands[command];
@@ -114,7 +163,7 @@ fn cluster_main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(workgroup_
         }
         commands[0]=cursor;
         commands[1]=select(0u,1u,cursor>0u);
-    }else if group.x<n && scratch[group.x*2u].y!=missing{
-        traverse(group.x,true,lane);
+    }else if group.x<n{
+        scatter(group.x,group.y,lane);
     }
 }

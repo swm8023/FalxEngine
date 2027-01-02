@@ -49,6 +49,8 @@ struct Test {
     records: RgHandle<BufferTag>,
     #[rg(uniform_pod=Query,name="query")]
     query: gfx::Buffer,
+    #[rg(storage_read, name = "geometry")]
+    geometry: RgHandle<BufferTag>,
 }
 pub(crate) const fn contract() -> SystemShaderContract {
     SystemShaderContract {
@@ -331,9 +333,10 @@ impl Probe {
         resources: &mut DrawResources,
         records: &gfx::Buffer,
         n: u32,
-        stride: u32,
+        geometry: Option<&gfx::Buffer>,
     ) -> Result<()> {
         let [w, h] = self.now.size;
+        let stride = if geometry.is_some() { 13 } else { 4 };
         let info = resources.uniform_pod(
             device,
             &Query {
@@ -342,7 +345,13 @@ impl Probe {
                 config: [w, h, stride, self.phase],
             },
         )?;
-        let buffers = [&self.old.buffer, &self.now.buffer, records, &info];
+        let buffers = [
+            &self.old.buffer,
+            &self.now.buffer,
+            records,
+            &info,
+            geometry.unwrap_or(&self.old.buffer),
+        ];
         let entries: Vec<_> = buffers
             .iter()
             .enumerate()

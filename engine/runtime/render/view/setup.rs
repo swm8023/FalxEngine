@@ -107,7 +107,7 @@ struct ResolvedDraw {
     cluster: Option<clusters::Input>,
     batch: Option<BatchSource>,
     pkey: PipelineKey,
-    group0_idx: u8,
+    group0_idx: u32,
     mat_group: Option<(gfx::Bindings, u32)>,
     obj_group: (gfx::Bindings, u32),
     storage_instance: Option<StorageInstance>,
@@ -233,7 +233,13 @@ impl FrameRendererLists {
                         .or(sub.default_material)
                         .unwrap_or_else(builtin_uids::default_material);
                     material_summaries.get(&uid).is_some_and(|s| {
-                        !s.transmissive
+                        s.render_state.depth_write
+                            && matches!(
+                                s.render_state.depth_test,
+                                crate::fileloader::material_v2::DepthCompareOp::Less
+                                    | crate::fileloader::material_v2::DepthCompareOp::LessEqual
+                            )
+                            && !s.transmissive
                             && matches!(s.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask)
                             && s.extra_pass_count == 0
                             && !s.variants.capabilities.has_wpo
@@ -283,6 +289,7 @@ impl FrameRendererLists {
             && lenses.is_empty()
             && pass.objects.iter().all(|o| o.reflection_plane.is_none())
         {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "Submit::SourceRanges");
             let mut views = shadow_frustums.clone();
             views.push(primary_frustum);
             let mut keep = vec![false; pass.objects.len()];
@@ -329,6 +336,13 @@ impl FrameRendererLists {
                 let mut descs = planar::stage2_cull_descs(&caps, pass.camera.near, pass.camera.far);
                 for desc in &mut descs {
                     desc.layer_mask &= pass.view_layers.reflection;
+                }
+                // Planar lists still use the original CPU frustum and clip
+                // plane, even when the primary list defers rigid work to the GPU.
+                for obj in &mut cull_objects {
+                    if rigid_bounds[obj.object_index as usize].is_some() {
+                        obj.cullable = true;
+                    }
                 }
                 let ids = view_cull.append_views(runner, &cull_objects, &descs);
                 planar::assign_stage2_cull_ids(&mut caps, &ids);
@@ -407,7 +421,7 @@ impl FrameRendererLists {
                     (Vec3::from_array(sub.aabb_min) + Vec3::from_array(sub.aabb_max)) * 0.5;
                 let world_center = obj.model.transform_point3(local_center).to_array();
                 submeshes.push(FilterSubmeshMeta {
-                    submesh_index: sub_idx as u16,
+                    submesh_index: sub_idx as u32,
                     material_uid: mat_uid,
                     alpha_mode,
                     transmissive,
@@ -462,7 +476,8 @@ impl FrameRendererLists {
                 model: obj.model,
                 render_layer_mask: obj.render_layer_mask,
                 cast_shadow: obj.cast_shadow,
-                cullable: prepared.cullable && !(gpu_candidates && rigid_bounds[obj_idx].is_some()),
+                cullable: prepared.cullable,
+                driven: gpu_candidates && rigid_bounds[obj_idx].is_some(),
                 submeshes,
             });
             // Fine index blocks are built from bind-pose triangles only.
@@ -736,7 +751,7 @@ impl FrameRendererLists {
         #[derive(Clone, Copy)]
         struct PreparedDraw<'a> {
             pkey: PipelineKey,
-            group0_idx: u8,
+            group0_idx: u32,
             object_slot: u32,
             planar_view: Option<&'a gfx::TextureView>,
         }
@@ -827,9 +842,16 @@ impl FrameRendererLists {
                     surface_flags |=
                         planar::optics::configure_glass(&mut pkey, r.alpha_mode, source);
                 }
-                let Some(pipe) =
+                // Do not publish only one side of a selected main/shadow tier
+                // while its ordinary PSO is pending in the background cache.
+                let prepared = if self.capture.report.actual != SubmissionMode::Legacy
+                    && rec.rigid_bounds.is_some()
+                {
+                    Some(pipeline_cache.get_or_create(device, shaders, pkey, &empty_layout)?)
+                } else {
                     pipeline_cache.prepare_draw(device, shaders, pkey, &empty_layout)?
-                else {
+                };
+                let Some(pipe) = prepared else {
                     match filter.pass_tag {
                         PassTag::ShadowDepth | PassTag::ShadowMask => {
                             self.incomplete_shadows.insert(view.view_key);
@@ -880,9 +902,9 @@ impl FrameRendererLists {
                     .iter()
                     .position(|(k, _)| *k == g0_layout_key)
                 {
-                    Some(idx) => idx as u8,
+                    Some(idx) => idx as u32,
                     None => {
-                        let idx = list_g0_layouts.len().min(u8::MAX as usize) as u8;
+                        let idx = list_g0_layouts.len() as u32;
                         list_g0_layouts.push((g0_layout_key, pkey));
                         idx
                     }
@@ -931,14 +953,11 @@ impl FrameRendererLists {
         // frame, then resolve reflection-driven @group(1) Material & @group(2) Object BindGroups
         // reusing Pass 1's synced materials and flushed heap buffer (zero redundant sync/flush).
         let heap_binding = cache.flush_material_heap(device)?;
-        let mut view_storage_bufs: HashMap<u64, gfx::Buffer> =
-            HashMap::with_capacity(touched_storage_views.len());
-        for &view_key in &touched_storage_views {
-            if let Some(storage) = object_storages.get_mut(&view_key)
-                && let Some(buf) = storage.flush(device)?
-            {
-                view_storage_bufs.insert(view_key, buf);
-            }
+        for view_key in &touched_storage_views {
+            object_storages
+                .get_mut(view_key)
+                .expect("storage initialized")
+                .flush_pages(device)?;
         }
 
         let mut resolved_lists: HashMap<u16, Vec<Option<ResolvedDraw>>> =
@@ -1038,9 +1057,8 @@ impl FrameRendererLists {
                 let Some(g2_layout) = pipe.layout(2) else {
                     continue;
                 };
-                let Some(objects_buf) = view_storage_bufs.get(&view.view_key) else {
-                    continue;
-                };
+                let (objects_buf, object_slot) =
+                    object_storages[&view.view_key].resolve(object_slot);
                 let groups = object_storage_groups.entry(view.view_key).or_default();
                 let obj_group = match pipe.object_group_kind {
                     ObjectGroupKind::Forward => groups.get_or_create_forward(
@@ -1080,7 +1098,13 @@ impl FrameRendererLists {
                     {
                         rec.mesh.allocation.as_ref().and_then(|slice| {
                             let index = r.submesh_index as usize;
-                            if slice.sections.get(index)?.is_empty() {
+                            let tree = slice.sections.get(index)?;
+                            // Keep huge single sections on normal indexed instancing.
+                            // Hi-Z records contain a 512-bit per-section node mask.
+                            if tree.is_empty()
+                                || tree.len() > 511
+                                || (slice.index - slice.vertex) / 88 > clusters::VERTICES_PER_MESH
+                            {
                                 return None;
                             }
                             Some(clusters::Input {
@@ -1119,6 +1143,32 @@ impl FrameRendererLists {
         let list_owners_ref = &self.list_owners;
         let resolved_lists_ref = &resolved_lists;
         let pipelines_ref: &PipelineCache = pipeline_cache;
+        let mode = self.capture.report.actual;
+        let page_limit = if mode == SubmissionMode::Gpu {
+            submit::capacity(device)
+        } else {
+            usize::MAX
+        };
+        let can_reorder = |kind: CullViewKind, filter: &RendererListFilter| {
+            mode != SubmissionMode::Legacy
+                && matches!(kind, CullViewKind::Primary | CullViewKind::ShadowTile(_))
+                && matches!(
+                    filter.pass_tag,
+                    PassTag::Forward
+                        | PassTag::Deferred
+                        | PassTag::PreDepth
+                        | PassTag::Velocity
+                        | PassTag::ShadowDepth
+                        | PassTag::ShadowMask
+                )
+                && matches!(
+                    filter.sort_mode,
+                    SortMode::PlatformOpaque
+                        | SortMode::DepthPrePass
+                        | SortMode::Shadow
+                        | SortMode::OptimizeState
+                )
+        };
 
         self.system.build_alive_lists(
             runner,
@@ -1292,7 +1342,15 @@ impl FrameRendererLists {
                     }
                 }
 
-                if filter.sort_mode != SortMode::None {
+                // Entirely reorderable lists use only the final state order.
+                // Retain the original sort around all non-reorderable boundaries.
+                let final_only = can_reorder(cull_res.kind, filter)
+                    && items.len() <= page_limit
+                    && resolved_draws.iter().flatten().all(|r| {
+                        r.batch.is_some()
+                            && matches!(r.storage_instance, Some(StorageInstance::Pending(_)))
+                    });
+                if !final_only && filter.sort_mode != SortMode::None {
                     items.sort_unstable_by_key(|item| item.sort_key);
                 }
 
@@ -1355,6 +1413,7 @@ impl FrameRendererLists {
                 view_key: view.view_key,
                 view: culled.kind,
                 pass: filter.pass_tag,
+                queue: filter.queue,
                 direct: Default::default(),
                 indirect: Default::default(),
                 arguments: Vec::new(),
@@ -1371,28 +1430,7 @@ impl FrameRendererLists {
                 continue;
             };
             let DrawPayload::Indexed(items) = &mut compiled.payload;
-            let regroup = mode != SubmissionMode::Legacy
-                && !items.is_empty()
-                && matches!(
-                    culled.kind,
-                    CullViewKind::Primary | CullViewKind::ShadowTile(_)
-                )
-                && matches!(
-                    filter.pass_tag,
-                    PassTag::Forward
-                        | PassTag::Deferred
-                        | PassTag::PreDepth
-                        | PassTag::Velocity
-                        | PassTag::ShadowDepth
-                        | PassTag::ShadowMask
-                )
-                && matches!(
-                    filter.sort_mode,
-                    SortMode::PlatformOpaque
-                        | SortMode::DepthPrePass
-                        | SortMode::Shadow
-                        | SortMode::OptimizeState
-                );
+            let regroup = can_reorder(culled.kind, &filter) && !items.is_empty();
             // Do not sort across a non-reorderable draw. Each eligible run
             // is paged independently so a large list never loses its LOD gate.
             let mut original = std::mem::take(items).into_iter();
@@ -1427,16 +1465,31 @@ impl FrameRendererLists {
                     .count();
                 ensure(n > 0, "empty instance page")?;
                 let mut run: Vec<_> = original.by_ref().take(n).collect();
-                if ordered {
-                    // Stable within each compatible group. The
-                    // key is compared in full, independently of the packed sort hash.
-                    run.sort_by_key(|item| {
-                        let DrawBindingMode::Storage { first_instance, .. } = item.binding_mode;
-                        let batch = resolved_draws[first_instance as usize]
+                use crate::render::driven::resident::{OrderKey, State};
+                let find = |d: &DrawItem| {
+                    let DrawBindingMode::Storage { first_instance, .. } = d.binding_mode;
+                    resolved_draws[first_instance as usize].as_ref().unwrap()
+                };
+                let key = |d: &DrawItem| {
+                    let rd = find(d);
+                    let b = rd.batch.unwrap();
+                    State {
+                        alpha: b.alpha,
+                        priority: b.priority,
+                        group0: d.group0_idx,
+                        pipeline: d.pipeline_idx,
+                        stencil: d.stencil_ref,
+                        material: d.material_group_idx,
+                        object: d.object_group_idx,
+                        cluster_page: rd
+                            .cluster
                             .as_ref()
-                            .unwrap()
-                            .batch
-                            .unwrap();
+                            .map(|g| g.slice.page.buffer.resource_key()),
+                    }
+                };
+                if ordered {
+                    crate::profile_scope!(crate::profiler::MODULE_CPU, "Submit::StateOrder");
+                    let hit = resources.cull_pages.reorder(&mut run, |item| {
                         let DrawGeometry::IndexedMesh {
                             offsets,
                             vertex_buffer,
@@ -1448,15 +1501,9 @@ impl FrameRendererLists {
                             index_count,
                             base_vertex,
                         } = &item.geometry;
-                        (
-                            batch.alpha,
-                            batch.priority,
-                            item.group0_idx,
-                            item.pipeline_idx,
-                            item.stencil_ref,
-                            item.material_group_idx,
-                            item.object_group_idx,
-                            (
+                        OrderKey {
+                            state: key(item),
+                            geometry: (
                                 vertex_buffer.resource_key(),
                                 *offsets,
                                 *vertex_bytes,
@@ -1467,38 +1514,19 @@ impl FrameRendererLists {
                                 *index_count,
                                 *base_vertex,
                             ),
-                        )
+                        }
                     });
+                    self.capture.report.order_hits += u32::from(hit);
                 }
 
                 if indirect {
-                    // Sorted compatible spans are either wholly instance draws, or
-                    // one cluster command followed by mutually exclusive backups.
                     let mut rest = run.into_iter();
                     while !rest.as_slice().is_empty() {
-                        let find = |d: &DrawItem| {
-                            let DrawBindingMode::Storage { first_instance, .. } = d.binding_mode;
-                            resolved_draws[first_instance as usize].as_ref().unwrap()
-                        };
-                        let key = |d: &DrawItem| {
-                            let rd = find(d);
-                            let b = rd.batch.unwrap();
-                            (
-                                b.alpha,
-                                b.priority,
-                                d.group0_idx,
-                                d.pipeline_idx,
-                                d.stencil_ref,
-                                d.material_group_idx,
-                                d.object_group_idx,
-                                rd.cluster
-                                    .as_ref()
-                                    .map(|g| g.slice.page.buffer.resource_key()),
-                            )
-                        };
                         let first = &rest.as_slice()[0];
                         let rule = key(first);
-                        let eligible = rule.7.is_some()
+                        let remaining = clusters::remaining_output(&self.capture);
+                        let eligible = remaining >= 28
+                            && rule.cluster_page.is_some()
                             && self.clusters.enabled
                             && shader_index.compute_key("cluster_cull", &[]).is_ok();
                         let pull = if eligible {
@@ -1510,12 +1538,23 @@ impl FrameRendererLists {
                         };
                         let max = if pull.is_some() {
                             let lim = device.indirect_limits().unwrap();
-                            (lim.workgroups_per_dimension as usize).min(
-                                lim.storage_binding_bytes
-                                    .min(device.capabilities().max_buffer_size)
-                                    .saturating_sub(96) as usize
-                                    / 144,
-                            )
+                            (lim.workgroups_per_dimension as usize)
+                                .min(clusters::ITEMS_PER_PAGE)
+                                // 511 binary nodes have at most 256 leaves.
+                                .min(
+                                    (lim.storage_binding_bytes
+                                        .min(device.capabilities().max_buffer_size)
+                                        / (32 + 256 * 16))
+                                        as usize,
+                                )
+                                .min(((remaining - 4) / 16) as usize)
+                                .min(
+                                    lim.storage_binding_bytes
+                                        .min(device.capabilities().max_buffer_size)
+                                        .saturating_sub(96)
+                                        as usize
+                                        / if probe.is_some() { 208 } else { 144 },
+                                )
                         } else {
                             usize::MAX
                         };
@@ -1529,7 +1568,7 @@ impl FrameRendererLists {
                                 } else if !self.clusters.enabled {
                                     true
                                 } else {
-                                    key(d).7 == rule.7
+                                    key(d).cluster_page == rule.cluster_page
                                 }
                             })
                             .count();

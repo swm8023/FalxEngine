@@ -38,6 +38,8 @@ pub mod browser;
 pub struct Application {
     driver: Option<Box<systems::Driver>>,
     in_schedule: bool,
+    /// Residency policy shared with the renderer. Legacy callers keep exact ECS selection.
+    pub submission_mode: crate::render::driven::SubmissionMode,
     pub assets: AssetStore,
     pub lifecycle: AssetLifecycleManager,
     pub worlds: BTreeMap<WorldId, World>,
@@ -66,6 +68,7 @@ impl Default for Application {
         Self {
             driver: None,
             in_schedule: false,
+            submission_mode: Default::default(),
             assets: AssetStore::default(),
             lifecycle: AssetLifecycleManager::default(),
             worlds: BTreeMap::new(),

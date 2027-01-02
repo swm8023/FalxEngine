@@ -256,7 +256,7 @@ impl RendererListFilter {
 /// Lightweight per-submesh metadata pre-collected once per view for fast Setup filtering.
 #[derive(Clone, Copy, Debug)]
 pub struct FilterSubmeshMeta {
-    pub submesh_index: u16,
+    pub submesh_index: u32,
     pub material_uid: AssetUid,
     pub alpha_mode: AlphaMode,
     pub transmissive: bool,
@@ -280,6 +280,7 @@ pub struct FilterObjectMeta {
     pub render_layer_mask: u32,
     pub cast_shadow: bool,
     pub cullable: bool,
+    pub driven: bool,
     pub submeshes: Vec<FilterSubmeshMeta>,
 }
 
@@ -288,7 +289,7 @@ pub struct FilterObjectMeta {
 pub struct MatchedDrawRef {
     pub object_index: u32,
     pub object_key: u64,
-    pub submesh_index: u16,
+    pub submesh_index: u32,
     pub material_uid: AssetUid,
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
@@ -342,7 +343,9 @@ pub fn filter_visible_draws(
             continue;
         }
         let multi_submesh = obj.submeshes.len() > 1;
-        let clip = (obj.cullable && multi_submesh).then(|| {
+        let gpu = obj.driven && matches!(cull_result.kind,
+            super::cull::CullViewKind::Primary | super::cull::CullViewKind::ShadowTile(_));
+        let clip = (!gpu && obj.cullable && multi_submesh).then(|| {
             ObjectClip::new(
                 cull_result.frustum.view_proj,
                 obj.model,

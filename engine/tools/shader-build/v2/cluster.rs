@@ -60,7 +60,8 @@ pub(super) fn emit(
 @group(3) @binding(0) var<storage,read> falx_cluster_vertices: array<f32>;
 @group(3) @binding(1) var<storage,read> falx_cluster_refs: array<vec4<u32>>;
 @vertex fn {CLUSTER_ENTRY}(@builtin(vertex_index) falx_cluster_id:u32) -> {result} {{
-    let falx_ref=falx_cluster_refs[falx_cluster_id];
+    let falx_ref=falx_cluster_refs[falx_cluster_id>>20u];
+    let falx_vertex=falx_ref.x+(falx_cluster_id & 0xfffffu)*22u;
 "
     );
     // Location 7 is object/material. Location 0..6 match MeshVertex's 88-byte ABI.
@@ -85,7 +86,7 @@ pub(super) fn emit(
             let (start, n) =
                 [(0, 3), (3, 3), (6, 4), (10, 2), (12, 2), (14, 4), (18, 4)][location as usize];
             let components = (start..start + n)
-                .map(|i| format!("falx_cluster_vertices[falx_ref.x+{i}u]"))
+                .map(|i| format!("falx_cluster_vertices[falx_vertex+{i}u]"))
                 .collect::<Vec<_>>();
             source.push_str(&format!(
                 "let {name}=vec{n}<f32>({});\n",

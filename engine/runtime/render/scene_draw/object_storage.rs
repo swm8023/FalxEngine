@@ -99,9 +99,24 @@ impl ObjectUniformData {
         ObjectGpu {
             model_rows: mat3x4_rows(self.model),
             normal_meta: [
-                [nx.x.to_bits(), nx.y.to_bits(), nx.z.to_bits(), self.baked_scale.to_bits()],
-                [ny.x.to_bits(), ny.y.to_bits(), ny.z.to_bits(), self.flags_bits],
-                [nz.x.to_bits(), nz.y.to_bits(), nz.z.to_bits(), self.excluded_lights],
+                [
+                    nx.x.to_bits(),
+                    nx.y.to_bits(),
+                    nx.z.to_bits(),
+                    self.baked_scale.to_bits(),
+                ],
+                [
+                    ny.x.to_bits(),
+                    ny.y.to_bits(),
+                    ny.z.to_bits(),
+                    self.flags_bits,
+                ],
+                [
+                    nz.x.to_bits(),
+                    nz.y.to_bits(),
+                    nz.z.to_bits(),
+                    self.excluded_lights,
+                ],
             ],
             prev_model_rows: mat3x4_rows(self.previous_model),
             lightmap_uv: self.lightmap_uv,
@@ -132,7 +147,6 @@ pub type ObjectStorageKey = (u64, Option<u16>);
 
 const INITIAL_OBJECT_STORAGE_SLOTS: usize = 64;
 const INITIAL_DRAW_INSTANCE_CAPACITY: usize = 256;
-const MAX_STORAGE_GROUP_CACHE_ENTRIES: usize = 512;
 
 /// Default frame budget before unseen objects are retired back to the free-slot list.
 pub const DEFAULT_OBJECT_RETIRE_IDLE_FRAMES: u64 = 120;
@@ -157,12 +171,11 @@ pub const DRAW_INSTANCE_VERTEX_ATTRS: [gpu::VertexAttribute; 1] = [gpu::VertexAt
     format: gpu::VertexFormat::Uint32x2,
 }];
 
-pub const DRAW_INSTANCE_VERTEX_LAYOUT: gpu::VertexBufferLayout<'static> =
-    gpu::VertexBufferLayout {
-        stride: DRAW_INSTANCE_BYTES as u64,
-        step_mode: gpu::VertexStepMode::Instance,
-        attributes: &DRAW_INSTANCE_VERTEX_ATTRS,
-    };
+pub const DRAW_INSTANCE_VERTEX_LAYOUT: gpu::VertexBufferLayout<'static> = gpu::VertexBufferLayout {
+    stride: DRAW_INSTANCE_BYTES as u64,
+    step_mode: gpu::VertexStepMode::Instance,
+    attributes: &DRAW_INSTANCE_VERTEX_ATTRS,
+};
 
 /// Vertex Buffer Slot 2 attribute for dual-buffer skinned Velocity (`velocity_skinned_opaque`).
 /// Reads the previous frame's skinned position from offset 0 of the ping-pong `MeshVertex` buffer.
@@ -172,12 +185,11 @@ pub const PREV_POSITION_VERTEX_ATTRS: [gpu::VertexAttribute; 1] = [gpu::VertexAt
     format: gpu::VertexFormat::Float32x3,
 }];
 
-pub const PREV_POSITION_VERTEX_LAYOUT: gpu::VertexBufferLayout<'static> =
-    gpu::VertexBufferLayout {
-        stride: crate::fileloader::cooked::MeshVertex::STRIDE as u64,
-        step_mode: gpu::VertexStepMode::Vertex,
-        attributes: &PREV_POSITION_VERTEX_ATTRS,
-    };
+pub const PREV_POSITION_VERTEX_LAYOUT: gpu::VertexBufferLayout<'static> = gpu::VertexBufferLayout {
+    stride: crate::fileloader::cooked::MeshVertex::STRIDE as u64,
+    step_mode: gpu::VertexStepMode::Vertex,
+    attributes: &PREV_POSITION_VERTEX_ATTRS,
+};
 
 /// Cross-frame persistent GPU storage buffer holding 192-byte `scene_common::Object` slots.
 ///
@@ -194,8 +206,9 @@ pub struct PersistentObjectStorage {
     free_slots: Vec<u32>,
     cpu_bytes: Vec<u8>,
     dirty_slots: Vec<u32>,
-    gpu_buffer: Option<gfx::Buffer>,
-    gpu_capacity_slots: usize,
+    // The global slot is stable. Only page-local indices reach the shader.
+    pages: Vec<(gfx::Buffer, usize)>,
+    page_slots: usize,
     frame_index: u64,
     last_flush_upload_calls: usize,
     last_flush_uploaded_bytes: usize,
@@ -285,112 +298,102 @@ impl PersistentObjectStorage {
         retired
     }
 
-    /// Ensures GPU buffer capacity (2x growth bounded by `capabilities.max_buffer_size`) and
-    /// uploads strictly contiguous dirty slot ranges (or the full initialized table on first
-    /// allocation / growth). Static unchanged frames perform 0 `upload_buffer` calls.
+    /// Single-page convenience for callers which never bind multiple groups.
     pub fn flush(&mut self, device: &dyn gpu::Device) -> Result<Option<gfx::Buffer>> {
+        self.flush_pages(device)?;
+        ensure(
+            self.pages.len() <= 1,
+            "multiple object pages require page-local indexing",
+        )?;
+        Ok(self.buffer().cloned())
+    }
+
+    pub(crate) fn resolve(&self, slot: u32) -> (&gfx::Buffer, u32) {
+        let slot = slot as usize;
+        (
+            &self.pages[slot / self.page_slots].0,
+            (slot % self.page_slots) as u32,
+        )
+    }
+
+    /// Never bind a storage range larger than the granted limit. A page holds
+    /// at most 65,536 records (12 MiB), including unused growth capacity.
+    pub(crate) fn flush_pages(&mut self, device: &dyn gpu::Device) -> Result<()> {
+        let bytes = device.capabilities().max_buffer_size;
+        let bound = device
+            .indirect_limits()
+            .map_or(bytes, |l| bytes.min(l.storage_binding_bytes));
+        let page_slots = (bound / OBJECT_UNIFORM_BYTES as u64).min(65_536) as usize;
+        ensure(page_slots > 0, "one object exceeds device storage limit")?;
+        if self.page_slots != page_slots {
+            self.pages.clear();
+            self.page_slots = page_slots;
+        }
         self.last_flush_upload_calls = 0;
         self.last_flush_uploaded_bytes = 0;
         self.last_flush_dirty_slots = 0;
-
-        let slot_count = self.slot_keys.len();
-        if slot_count == 0 {
-            self.dirty_slots.clear();
-            return Ok(self.gpu_buffer.clone());
-        }
-
-        let stride = OBJECT_UNIFORM_BYTES as u64;
-        let max_bytes = device.capabilities().max_buffer_size;
-        let needed_bytes = (slot_count as u64)
-            .checked_mul(stride)
-            .ok_or_else(|| Error("PersistentObjectStorage byte overflow".into()))?;
-        ensure(
-            needed_bytes <= max_bytes,
-            "PersistentObjectStorage exceeds device max_buffer_size",
-        )?;
-
-        let need_alloc = self.gpu_buffer.is_none() || self.gpu_capacity_slots < slot_count;
-        if need_alloc {
-            let max_slots = (max_bytes / stride) as usize;
-            let mut next_cap = self.gpu_capacity_slots.max(INITIAL_OBJECT_STORAGE_SLOTS);
-            while next_cap < slot_count {
-                next_cap = next_cap.saturating_mul(2);
-            }
-            next_cap = next_cap.min(max_slots).max(slot_count);
-            let alloc_bytes = (next_cap as u64) * stride;
-            let buffer = device.labeled_buffer(
-                "FalxSceneObjectStorage",
-                alloc_bytes,
-                gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
-            )?;
-            let total_bytes = slot_count * OBJECT_UNIFORM_BYTES;
-            device.upload_buffer(&buffer, 0, &self.cpu_bytes[..total_bytes])?;
-            self.gpu_buffer = Some(buffer);
-            self.gpu_capacity_slots = next_cap;
-            for d in &mut self.slot_dirty {
-                *d = false;
-            }
-            self.dirty_slots.clear();
-            self.last_flush_upload_calls = 1;
-            self.last_flush_uploaded_bytes = total_bytes;
-            self.last_flush_dirty_slots = slot_count;
-            return Ok(self.gpu_buffer.clone());
-        }
-
-        if self.dirty_slots.is_empty() {
-            return Ok(self.gpu_buffer.clone());
-        }
-
-        let buf = self.gpu_buffer.as_ref().expect("storage buffer allocated");
         self.dirty_slots.sort_unstable();
-
-        let mut run_start: Option<usize> = None;
-        let mut run_end: usize = 0;
-
-        let mut upload_run = |start: usize, end: usize| -> Result<()> {
-            let count = end - start + 1;
-            let byte_start = start * OBJECT_UNIFORM_BYTES;
-            let byte_end = (end + 1) * OBJECT_UNIFORM_BYTES;
-            device.upload_buffer(buf, byte_start as u64, &self.cpu_bytes[byte_start..byte_end])?;
-            self.last_flush_upload_calls += 1;
-            self.last_flush_uploaded_bytes += byte_end - byte_start;
-            self.last_flush_dirty_slots += count;
-            Ok(())
-        };
-
-        for &slot_u32 in &self.dirty_slots {
-            let idx = slot_u32 as usize;
-            if !self.slot_dirty.get(idx).copied().unwrap_or(false) {
-                continue;
+        let mut dirty = &self.dirty_slots[..];
+        let slots = self.slot_keys.len();
+        for (page, start) in (0..slots).step_by(page_slots).enumerate() {
+            let count = (slots - start).min(page_slots);
+            let (changed, rest) =
+                dirty.split_at(dirty.partition_point(|&s| (s as usize) < start + count));
+            dirty = rest;
+            let grow = self.pages.get(page).is_none_or(|(_, cap)| *cap < count);
+            if grow {
+                let cap = count
+                    .max(INITIAL_OBJECT_STORAGE_SLOTS)
+                    .next_power_of_two()
+                    .min(page_slots);
+                let buffer = device.labeled_buffer(
+                    "FalxSceneObjectStorage",
+                    (cap * OBJECT_UNIFORM_BYTES) as u64,
+                    gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
+                )?;
+                if page == self.pages.len() {
+                    self.pages.push((buffer, cap));
+                } else {
+                    self.pages[page] = (buffer, cap);
+                }
             }
-            self.slot_dirty[idx] = false;
-            match run_start {
-                None => {
-                    run_start = Some(idx);
-                    run_end = idx;
-                }
-                Some(_) if idx == run_end + 1 => {
-                    run_end = idx;
-                }
-                Some(start) => {
-                    upload_run(start, run_end)?;
-                    run_start = Some(idx);
-                    run_end = idx;
+            let buf = &self.pages[page].0;
+            let mut upload = |first: usize, end: usize| -> Result<()> {
+                let data =
+                    &self.cpu_bytes[first * OBJECT_UNIFORM_BYTES..end * OBJECT_UNIFORM_BYTES];
+                device.upload_buffer(buf, ((first - start) * OBJECT_UNIFORM_BYTES) as u64, data)?;
+                self.last_flush_upload_calls += 1;
+                self.last_flush_uploaded_bytes += data.len();
+                self.last_flush_dirty_slots += end - first;
+                Ok(())
+            };
+            if grow {
+                upload(start, start + count)?;
+            } else {
+                let mut iter = changed
+                    .iter()
+                    .map(|&x| x as usize)
+                    .filter(|&i| self.slot_dirty[i])
+                    .peekable();
+                while let Some(first) = iter.next() {
+                    let mut end = first + 1;
+                    while iter.next_if_eq(&end).is_some() {
+                        end += 1;
+                    }
+                    upload(first, end)?;
                 }
             }
         }
-        if let Some(start) = run_start {
-            upload_run(start, run_end)?;
+        for index in self.dirty_slots.drain(..) {
+            self.slot_dirty[index as usize] = false;
         }
-        self.dirty_slots.clear();
-        Ok(self.gpu_buffer.clone())
+        Ok(())
     }
 
     /// Drops the GPU buffer (e.g. on device reset) while marking occupied CPU slots dirty
     /// so the next `flush` cleanly re-creates and uploads them.
     pub fn reset_device_resources(&mut self) {
-        self.gpu_buffer = None;
-        self.gpu_capacity_slots = 0;
+        self.pages.clear();
         self.dirty_slots.clear();
         for (idx, key) in self.slot_keys.iter().enumerate() {
             if key.is_some() && self.slot_initialized[idx] {
@@ -404,12 +407,12 @@ impl PersistentObjectStorage {
 
     #[inline]
     pub fn buffer(&self) -> Option<&gfx::Buffer> {
-        self.gpu_buffer.as_ref()
+        self.pages.first().map(|(b, _)| b)
     }
 
     #[inline]
     pub fn capacity_slots(&self) -> usize {
-        self.gpu_capacity_slots
+        self.pages.iter().map(|(_, cap)| *cap).sum()
     }
 
     #[inline]
@@ -547,7 +550,6 @@ struct CachedObjectStorageGroup {
 #[derive(Default)]
 pub struct ObjectStorageBindGroupCache {
     entries: HashMap<ObjectStorageGroupKey, CachedObjectStorageGroup>,
-    last_storage_key: usize,
     next_sort_id: u32,
 }
 
@@ -559,14 +561,12 @@ impl ObjectStorageBindGroupCache {
     }
 
     pub fn end_frame_gc(&mut self) {
-        if self.entries.len() > MAX_STORAGE_GROUP_CACHE_ENTRIES {
-            self.entries.retain(|_, entry| entry.used);
-        }
+        // Retire superseded buffers without invalidating a sibling page.
+        self.entries.retain(|_, entry| entry.used);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.last_storage_key = 0;
     }
 
     #[inline]
@@ -632,25 +632,31 @@ impl ObjectStorageBindGroupCache {
         lightmap: &gfx::TextureView,
         planar_color: &gfx::TextureView,
     ) -> Result<(gfx::Bindings, u32)> {
-        self.get_or_insert_with(layout, objects_buf, Some(lightmap), Some(planar_color), || {
-            device.bind_group(
-                layout,
-                &[
-                    gpu::BindingEntry {
-                        binding: 0,
-                        resource: gpu::Binding::Buffer(objects_buf),
-                    },
-                    gpu::BindingEntry {
-                        binding: 1,
-                        resource: gpu::Binding::Texture(lightmap),
-                    },
-                    gpu::BindingEntry {
-                        binding: 2,
-                        resource: gpu::Binding::Texture(planar_color),
-                    },
-                ],
-            )
-        })
+        self.get_or_insert_with(
+            layout,
+            objects_buf,
+            Some(lightmap),
+            Some(planar_color),
+            || {
+                device.bind_group(
+                    layout,
+                    &[
+                        gpu::BindingEntry {
+                            binding: 0,
+                            resource: gpu::Binding::Buffer(objects_buf),
+                        },
+                        gpu::BindingEntry {
+                            binding: 1,
+                            resource: gpu::Binding::Texture(lightmap),
+                        },
+                        gpu::BindingEntry {
+                            binding: 2,
+                            resource: gpu::Binding::Texture(planar_color),
+                        },
+                    ],
+                )
+            },
+        )
     }
 
     fn get_or_insert_with<F>(
@@ -665,10 +671,6 @@ impl ObjectStorageBindGroupCache {
         F: FnOnce() -> Result<gfx::Bindings>,
     {
         let storage_key = objects_buf.resource_key();
-        if self.last_storage_key != 0 && self.last_storage_key != storage_key {
-            self.entries.clear();
-        }
-        self.last_storage_key = storage_key;
 
         let key = ObjectStorageGroupKey {
             layout_key: layout.resource_key(),

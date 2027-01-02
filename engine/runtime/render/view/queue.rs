@@ -38,8 +38,25 @@ impl MaterialSummary {
     }
 }
 
+/// A mesh handle or material version change invalidates all affected summaries.
+/// Retain only camera-independent rigid data, never a skin job or view uniform.
+pub(crate) struct RigidTemplate {
+    source: Arc<[crate::render::pbr::PbrDrawItem]>,
+    versions: crate::scene::assets::BindingCursor,
+    signature: Option<[u8; 32]>,
+    layers: u32,
+    lighting: LightingPath,
+    meshes: Arc<[Option<PreparedMesh>]>,
+    casters: Arc<[shadow::Caster]>,
+    materials: HashMap<AssetUid, MaterialSummary>,
+    forward_only: HashSet<AssetUid>,
+    deferred: bool,
+    models: u8,
+}
+
 #[derive(Default)]
 pub(crate) struct ViewQueue {
+    pub template_hit: bool,
     pub lighting: LightingPath,
     pub forward_only: HashSet<AssetUid>,
     /// Slots of the frame's shared deformation jobs consumed by this view.
@@ -48,9 +65,9 @@ pub(crate) struct ViewQueue {
     pub transmitting: bool,
     pub max_extra_passes: u16,
     pub lenses: Vec<planar::optics::Lens>,
-    pub casters: Vec<shadow::Caster>,
+    pub casters: Arc<[shadow::Caster]>,
     pub shadow_clear: Option<PipelineKey>,
-    pub meshes: Vec<Option<PreparedMesh>>,
+    pub meshes: Arc<[Option<PreparedMesh>]>,
     pub materials: HashMap<AssetUid, MaterialSummary>,
 }
 
@@ -72,6 +89,7 @@ impl FrameQueue {
         full: bool,
         preferred: LightingPath,
         debug_view_mode: DebugViewMode,
+        reuse: bool,
         shadow_times: [f32; 2],
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<Self> {
@@ -106,6 +124,9 @@ impl FrameQueue {
             && shader_index.has_builtin("tiled_lighting")
             && shader_index.has_builtin("deferred");
 
+        cache
+            .rigid_templates
+            .retain(|&k, _| reuse && frame.pbr_passes.iter().any(|p| p.view_key == k));
         for pass in &frame.pbr_passes {
             let mut view = ViewQueue {
                 lighting: if can_defer {
@@ -144,8 +165,11 @@ impl FrameQueue {
             let mut custom_after_tonemap_count = 0usize;
             if full {
                 use crate::fileloader::shader_v2::PostStage;
-                let mut stage_entries: [Vec<(std::sync::Arc<crate::fileloader::cooked::ResolvedMaterialV2>, i32, usize)>; 3] =
-                    [Vec::new(), Vec::new(), Vec::new()];
+                let mut stage_entries: [Vec<(
+                    std::sync::Arc<crate::fileloader::cooked::ResolvedMaterialV2>,
+                    i32,
+                    usize,
+                )>; 3] = [Vec::new(), Vec::new(), Vec::new()];
                 for (idx, cp) in pass.custom_post_passes.iter().enumerate() {
                     if cp.material.is_nil() || !cp.weight.is_finite() || cp.weight <= 0.0 {
                         continue;
@@ -238,163 +262,226 @@ impl FrameQueue {
                 plan.warm(pass, shader_index, format, primary_scene_fmt, keys)?;
                 view.post = Some(plan);
             }
-            let mirrors = full
-                && pass
-                    .objects
-                    .iter()
-                    .any(|obj| obj.reflection_plane.is_some());
-            let mut meshes = Vec::with_capacity(pass.objects.len());
-            for (obj_idx, obj) in pass.objects.iter().enumerate() {
-                let Some(mesh) = cache
-                    .try_shared_mesh(device, &pass.assets, obj.mesh)?
-                    .cloned()
-                else {
-                    meshes.push(None);
-                    continue;
-                };
-                // Gameplay can select a rigid mesh or a different rig before
-                // sampling its first pose. Draw the bind pose for that interval.
-                let skin = obj.skin.as_ref().filter(|p| {
-                    mesh.weights
-                        .as_ref()
-                        .is_some_and(|(_, limit, _)| p.0.len() > *limit)
-                });
-                let morph = obj.morph.as_ref().filter(|w| {
-                    mesh.morph
-                        .as_ref()
-                        .is_some_and(|m| m.target_count > 0 && w.has_nonzero())
-                });
-                let mut cullable = true;
-                let mut standard_vertices = true;
-                let mut skin_history_reset = false;
-                let (mesh, cached_bounds) = if skin.is_some() || morph.is_some() {
-                    let prepared = features.skinning.prepare(
-                        device,
-                        &cache.skinning,
-                        pass.view_key,
-                        obj,
-                        &mesh,
-                        skin,
-                        morph,
-                    )?;
-                    view.skinning.push(prepared.slot);
-                    cullable = prepared.world.is_some();
-                    skin_history_reset = prepared.history_reset;
-                    (prepared.mesh, prepared.world)
-                } else {
-                    let cached = obj.bounds_valid.then_some((
-                        Vec3::from_array(obj.world_center),
-                        Vec3::from_array(obj.world_extent),
-                    ));
-                    (mesh, cached)
-                };
-                let first_caster = view.casters.len();
-                for (i, sub) in mesh.submeshes.iter().enumerate() {
-                    let mat_uid = obj
-                        .materials
-                        .get(i)
-                        .and_then(|o| *o)
-                        .map(|h| h.uid)
-                        .or(sub.default_material)
-                        .unwrap_or_else(builtin_uids::default_material);
-                    let (resolved_uid, mat_ver, mat) =
-                        GpuResourceCache::resolve_material_asset(&pass.assets, mat_uid)?;
-                    let summary = if let Some(existing) = view.materials.get(&mat_uid) {
-                        existing
+            let mut versions = crate::scene::assets::BindingCursor::default();
+            pass.assets.binding_changes(&mut versions, |_, _| {});
+            let template = cache.rigid_templates.get(&pass.view_key).filter(|t| {
+                reuse
+                    && t.layers == pass.view_layers.shadow
+                    && t.lighting == view.lighting
+                    && t.signature == shader_index.signature()
+                    && t.versions == versions
+                    && Arc::ptr_eq(&t.source, &pass.objects)
+            });
+            let mirrors;
+            if let Some(t) = template {
+                view.meshes = t.meshes.clone();
+                view.casters = t.casters.clone();
+                view.materials.clone_from(&t.materials);
+                view.forward_only.clone_from(&t.forward_only);
+                view.template_hit = true;
+                has_deferred = t.deferred;
+                active_deferred_models = t.models;
+                mirrors = false;
+            } else {
+                let mut casters = Vec::new();
+                let mut reusable = reuse && shader_index.signature().is_some();
+                mirrors = full
+                    && pass
+                        .objects
+                        .iter()
+                        .any(|obj| obj.reflection_plane.is_some());
+                let mut meshes = Vec::with_capacity(pass.objects.len());
+                for (obj_idx, obj) in pass.objects.iter().enumerate() {
+                    reusable &=
+                        obj.skin.is_none() && obj.morph.is_none() && obj.reflection_plane.is_none();
+                    let Some(mesh) = cache
+                        .try_shared_mesh(device, &pass.assets, obj.mesh)?
+                        .cloned()
+                    else {
+                        reusable = false;
+                        meshes.push(None);
+                        continue;
+                    };
+                    // Gameplay can select a rigid mesh or a different rig before
+                    // sampling its first pose. Draw the bind pose for that interval.
+                    let skin = obj.skin.as_ref().filter(|p| {
+                        mesh.weights
+                            .as_ref()
+                            .is_some_and(|(_, limit, _)| p.0.len() > *limit)
+                    });
+                    let morph = obj.morph.as_ref().filter(|w| {
+                        mesh.morph
+                            .as_ref()
+                            .is_some_and(|m| m.target_count > 0 && w.has_nonzero())
+                    });
+                    let mut cullable = true;
+                    let mut standard_vertices = true;
+                    let mut skin_history_reset = false;
+                    let (mesh, cached_bounds) = if skin.is_some() || morph.is_some() {
+                        let prepared = features.skinning.prepare(
+                            device,
+                            &cache.skinning,
+                            pass.view_key,
+                            obj,
+                            &mesh,
+                            skin,
+                            morph,
+                        )?;
+                        view.skinning.push(prepared.slot);
+                        cullable = prepared.world.is_some();
+                        skin_history_reset = prepared.history_reset;
+                        (prepared.mesh, prepared.world)
                     } else {
-                        let variants = shader_index.material_variants(&mat);
-                        let extra_pass_count = shader_index.extra_pass_count(mat.shader_uid);
-                        view.max_extra_passes = view.max_extra_passes.max(extra_pass_count);
-                        let alpha_mode = mat.alpha_mode();
-                        let transmissive = mat.has_active_transmission(&variants.capabilities);
-                        let s = MaterialSummary {
-                            variants,
-                            render_state: mat.render_state,
-                            alpha_mode,
-                            double_sided: mat.is_double_sided(),
-                            transmissive,
-                            extra_pass_count,
-                        };
-                        if s.in_opaque_queue() && view.lighting.deferred() {
-                            // Only opaque BRDFs without a GBuffer program need ForwardOpaqueExtras.
-                            if !s.variants.capabilities.supports_deferred {
-                                view.forward_only.insert(mat_uid);
-                            } else {
-                                has_deferred = true;
-                                let sm_id = s.variants.capabilities.shading_model as u8;
-                                if (1..=7).contains(&sm_id) {
-                                    active_deferred_models |= 1u8 << sm_id;
+                        let cached = obj.bounds_valid.then_some((
+                            Vec3::from_array(obj.world_center),
+                            Vec3::from_array(obj.world_extent),
+                        ));
+                        (mesh, cached)
+                    };
+                    let first_caster = casters.len();
+                    for (i, sub) in mesh.submeshes.iter().enumerate() {
+                        let mat_uid = obj
+                            .materials
+                            .get(i)
+                            .and_then(|o| *o)
+                            .map(|h| h.uid)
+                            .or(sub.default_material)
+                            .unwrap_or_else(builtin_uids::default_material);
+                        let (resolved_uid, mat_ver, mat) =
+                            GpuResourceCache::resolve_material_asset(&pass.assets, mat_uid)?;
+                        let summary = if let Some(existing) = view.materials.get(&mat_uid) {
+                            existing
+                        } else {
+                            let variants = shader_index.material_variants(&mat);
+                            let extra_pass_count = shader_index.extra_pass_count(mat.shader_uid);
+                            view.max_extra_passes = view.max_extra_passes.max(extra_pass_count);
+                            let alpha_mode = mat.alpha_mode();
+                            let transmissive = mat.has_active_transmission(&variants.capabilities);
+                            let s = MaterialSummary {
+                                variants,
+                                render_state: mat.render_state,
+                                alpha_mode,
+                                double_sided: mat.is_double_sided(),
+                                transmissive,
+                                extra_pass_count,
+                            };
+                            if s.in_opaque_queue() && view.lighting.deferred() {
+                                // Only opaque BRDFs without a GBuffer program need ForwardOpaqueExtras.
+                                if !s.variants.capabilities.supports_deferred {
+                                    view.forward_only.insert(mat_uid);
+                                } else {
+                                    has_deferred = true;
+                                    let sm_id = s.variants.capabilities.shading_model as u8;
+                                    if (1..=7).contains(&sm_id) {
+                                        active_deferred_models |= 1u8 << sm_id;
+                                    }
                                 }
                             }
+                            view.materials.entry(mat_uid).or_insert(s)
+                        };
+
+                        if summary.variants.capabilities.has_wpo {
+                            cullable = false;
+                            standard_vertices = false;
                         }
-                        view.materials.entry(mat_uid).or_insert(s)
-                    };
 
-                    if summary.variants.capabilities.has_wpo {
-                        cullable = false;
-                        standard_vertices = false;
-                    }
-
-                    if obj.cast_shadow
-                        && (obj.render_layer_mask & pass.view_layers.shadow) != 0
-                        && summary.in_opaque_queue()
-                    {
-                        let dynamic_stamp = shadow::material_stamp(
-                            pass,
-                            obj,
-                            (resolved_uid, mat_ver, &mat),
-                            &summary.variants.capabilities,
-                            &shadow_globals,
-                        );
-                        view.casters.push(shadow::Caster {
-                            object_key: obj.object_key,
-                            rigid_bounds: Some((mesh.aabb_min, mesh.aabb_max)),
-                            model: obj.model,
-                            mesh: obj.mesh.uid,
-                            version: mesh.version,
-                            skin: skin.cloned(),
-                            skin_mode: obj.skin_mode,
-                            morph: morph.cloned(),
-                            submesh: i,
-                            cull: summary.render_state.cull.to_gfx_cull(),
-                            dynamic_stamp,
-                        });
-                    }
-
-                    if summary.transmissive && sampled_hdr {
-                        if let Some(glass) = mat.optical_lens(&summary.variants.capabilities) {
-                            view.lenses.push(planar::optics::Lens {
-                                object_index: obj_idx as u32,
-                                slot: (obj.object_key, i),
+                        if obj.cast_shadow
+                            && (obj.render_layer_mask & pass.view_layers.shadow) != 0
+                            && summary.in_opaque_queue()
+                        {
+                            let dynamic_stamp = shadow::material_stamp(
+                                pass,
+                                obj,
+                                (resolved_uid, mat_ver, &mat),
+                                &summary.variants.capabilities,
+                                &shadow_globals,
+                            );
+                            reusable &= dynamic_stamp.is_none()
+                                || mat.shader_uid == builtin_uids::lit_shader()
+                                || mat.shader_uid == builtin_uids::unlit_shader();
+                            casters.push(shadow::Caster {
+                                object_key: obj.object_key,
+                                rigid_bounds: Some((mesh.aabb_min, mesh.aabb_max)),
                                 model: obj.model,
-                                axis: obj.normal_to_world.z_axis.truncate(),
-                                min: sub.aabb_min,
-                                max: sub.aabb_max,
-                                glass,
+                                mesh: obj.mesh.uid,
+                                version: mesh.version,
+                                skin: skin.cloned(),
+                                skin_mode: obj.skin_mode,
+                                morph: morph.cloned(),
+                                submesh: i,
+                                cull: summary.render_state.cull.to_gfx_cull(),
+                                dynamic_stamp,
                             });
                         }
-                        if can_snapshot && !view.transmitting {
-                            view.transmitting = true;
-                            keys.insert(shader_index.opaque_snapshot()?);
+
+                        if summary.transmissive && sampled_hdr {
+                            if let Some(glass) = mat.optical_lens(&summary.variants.capabilities) {
+                                view.lenses.push(planar::optics::Lens {
+                                    object_index: obj_idx as u32,
+                                    slot: (obj.object_key, i),
+                                    model: obj.model,
+                                    axis: obj.normal_to_world.z_axis.truncate(),
+                                    min: sub.aabb_min,
+                                    max: sub.aabb_max,
+                                    glass,
+                                });
+                            }
+                            if can_snapshot && !view.transmitting {
+                                view.transmitting = true;
+                                keys.insert(shader_index.opaque_snapshot()?);
+                            }
                         }
                     }
-                }
-                // A missing conservative skin bound or any WPO submesh
-                // invalidates all ranges, including earlier opaque casters.
-                if !cullable {
-                    for caster in &mut view.casters[first_caster..] {
-                        caster.rigid_bounds = None;
+                    // A missing conservative skin bound or any WPO submesh
+                    // invalidates all ranges, including earlier opaque casters.
+                    if !cullable {
+                        for caster in &mut casters[first_caster..] {
+                            caster.rigid_bounds = None;
+                        }
                     }
+                    let mut prepared = PreparedMesh::new(
+                        mesh,
+                        obj.model,
+                        cached_bounds,
+                        cullable,
+                        standard_vertices,
+                    );
+                    prepared.skin_history_reset = skin_history_reset;
+                    meshes.push(Some(prepared));
                 }
-                let mut prepared = PreparedMesh::new(
-                    mesh,
-                    obj.model,
-                    cached_bounds,
-                    cullable,
-                    standard_vertices,
-                );
-                prepared.skin_history_reset = skin_history_reset;
-                meshes.push(Some(prepared));
+
+                view.casters = casters.into();
+                view.meshes = meshes.into();
+                if reusable
+                    && !mirrors
+                    && view.max_extra_passes == 0
+                    && !view.transmitting
+                    && view.lenses.is_empty()
+                    && !view.materials.values().any(|s| {
+                        s.transmissive
+                            || s.variants.capabilities.has_wpo
+                            || s.variants.capabilities.has_pdo
+                    })
+                {
+                    cache.rigid_templates.insert(
+                        pass.view_key,
+                        RigidTemplate {
+                            source: pass.objects.clone(),
+                            versions,
+                            signature: shader_index.signature(),
+                            layers: pass.view_layers.shadow,
+                            lighting: view.lighting,
+                            meshes: view.meshes.clone(),
+                            casters: view.casters.clone(),
+                            materials: view.materials.clone(),
+                            forward_only: view.forward_only.clone(),
+                            deferred: has_deferred,
+                            models: active_deferred_models,
+                        },
+                    );
+                } else {
+                    cache.rigid_templates.remove(&pass.view_key);
+                }
             }
 
             let captures = full && (mirrors || !view.lenses.is_empty());
@@ -437,7 +524,6 @@ impl FrameQueue {
             // Declare the corresponding vertex dependency only once per pass.
             view.skinning.sort_unstable();
             view.skinning.dedup();
-            view.meshes = meshes;
             features.views.push(view);
         }
         Ok(features)

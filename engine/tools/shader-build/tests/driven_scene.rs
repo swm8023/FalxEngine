@@ -9,7 +9,8 @@ use falx_runtime::{
 use falx_shader_build::{
     BUILTIN_SYSTEM_SHADERS, ShaderCompileRequestV2, ShaderTarget, build_library_v2,
 };
-use std::path::Path;
+#[path = "common/shader_workspace.rs"]
+mod shader_workspace;
 
 fn run(target: ShaderTarget) {
     let device = match target {
@@ -18,22 +19,8 @@ fn run(target: ShaderTarget) {
         ShaderTarget::Dx12 => block_on(unsafe { WgpuDevice::dx12(None) }).unwrap(),
         _ => unreachable!(),
     };
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let scratch = root
-        .join("build/verification/gpu-driven-render-v1")
-        .join(format!("{target:?}"));
+    let scratch = shader_workspace::prepare(&format!("{target:?}"));
     let sources = falx_shader_build::ProjectSources::new();
-    for sub in ["system", "surface", "include", "internal"] {
-        for file in std::fs::read_dir(root.join("engine/assets/shaders").join(sub)).unwrap() {
-            let path = file.unwrap().path();
-            if path.is_file() {
-                let name = path.file_name().unwrap().to_str().unwrap();
-                let dest = scratch.join("engine/assets/shaders").join(sub);
-                std::fs::create_dir_all(&dest).unwrap();
-                std::fs::copy(&path, dest.join(name)).unwrap();
-            }
-        }
-    }
     let requests = [
         "engine/surface/lit.shader.toml",
         "engine/surface/unlit.shader.toml",
@@ -42,6 +29,13 @@ fn run(target: ShaderTarget) {
     .chain(BUILTIN_SYSTEM_SHADERS.iter().copied())
     .map(|path| {
         let mut req = ShaderCompileRequestV2::default_only(path);
+        if path == "engine/surface/lit.shader.toml" {
+            use falx_runtime::fileloader::shader::VariantValue;
+            req.variant_sets.push(std::collections::BTreeMap::from([
+                ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
+                ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true)),
+            ]));
+        }
         req.platform = Some(
             if target == ShaderTarget::Vulkan {
                 "vulkan"

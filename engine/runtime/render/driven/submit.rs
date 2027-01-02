@@ -166,7 +166,7 @@ pub(crate) fn encode(
     )?;
     encoder.copy_buffer(&template, 0, &commands, 0, args.len() as u64);
     if let Some(q) = probe {
-        q.encode(device, encoder, resources, &scene, cursor, 4)?;
+        q.encode(device, encoder, resources, &scene, cursor, None)?;
     }
     let group = device.bind_group(
         &pipeline.layouts[0],

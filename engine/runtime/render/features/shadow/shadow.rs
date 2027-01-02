@@ -321,7 +321,7 @@ impl Layout {
         previous: &[Caster],
         can_clear_pages: bool,
     ) -> PageUpdate {
-        let same_casters = previous == casters;
+        let same_casters = std::ptr::eq(previous, casters) || previous == casters;
         // Split/fade distances are receiver data. If snapping produces the
         // same projections and viewports, the stored depth stays valid.
         if same_casters && self.same_grid(old) && self.pages == old.pages {
@@ -506,7 +506,7 @@ impl Layout {
 pub struct Atlas {
     pub persistent: RgPersistentTexture,
     layout: Layout,
-    casters: Vec<Caster>,
+    casters: std::sync::Arc<[Caster]>,
     pub(crate) needs_redraw: bool,
     pub had_draws: bool,
 }
@@ -562,7 +562,7 @@ impl Atlas {
         old: Option<&Self>,
         mut layout: Layout,
         lights: &mut PackedLights,
-        casters: Vec<Caster>,
+        casters: std::sync::Arc<[Caster]>,
         clear: Option<PipelineKey>,
         resources: &mut DrawResources,
     ) -> Result<(Self, Option<Update>)> {
@@ -570,7 +570,7 @@ impl Atlas {
         // No caster can affect the cleared fallback. Do not retain animated poses
         // or invalidate it on movement while all light shadows are disabled.
         let casters = if layout.pages.is_empty() {
-            Vec::new()
+            std::sync::Arc::default()
         } else {
             casters
         };

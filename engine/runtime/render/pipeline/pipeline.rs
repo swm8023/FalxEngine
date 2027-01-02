@@ -148,6 +148,7 @@ impl PbrRenderer {
             .iter()
             .copied()
             .zip(values.into_iter().map(|x| u8::try_from(x).ok()))
+            .chain(self.selection.compatibility.iter().map(|(key,level)|(*key,*level)))
             .collect();
         Ok(report)
     }
@@ -448,6 +449,15 @@ impl PbrRenderer {
         self.rg_cache.transient_pool_bytes()
     }
 
+    /// Currently allocated geometry arena and per-flight culling pages, in bytes.
+    /// Geometry overlaps live/retired asset accounting. Do not sum these counters.
+    pub fn submission_page_bytes(&self) -> (u64, u64) {
+        (
+            self.cache.geometry_page_bytes(),
+            self.frames.iter().map(|f| f.resources.cull_pages.reserved_bytes()).sum(),
+        )
+    }
+
     pub fn post_warning(&self) -> Option<&'static str> {
         self.warning
     }
@@ -586,7 +596,8 @@ impl PbrRenderer {
         let frame = chosen.as_ref().unwrap_or(frame);
         // The GPU may cross a boundary even if no candidate set changed. Invalidate
         // both old and current coverage before Atlas::prepare decides to reuse.
-        for id in self.selection.keys.iter().chain(&selection.keys) {
+        for id in self.selection.keys.iter().chain(selection.keys.iter())
+            .chain(self.selection.compatibility.keys()).chain(selection.compatibility.keys()) {
             if let Some(atlas) = self.atlases.get_mut(&id.view) {
                 atlas.needs_redraw = true;
             }
@@ -743,6 +754,7 @@ impl PbrRenderer {
                     &mut lights,
                     &queued.casters,
                 );
+                frame_lists.capture.report.template_hits += u32::from(queued.template_hit);
                 let (atlas, mut shadow_update) = shadow::Atlas::prepare(
                     device,
                     self.atlases.get(&pass.view_key),
@@ -1163,6 +1175,7 @@ impl PbrRenderer {
             self.pipeline_kind == PipelineKind::MainPbr,
             self.lighting_path,
             self.debug_view_mode,
+            false,
             [
                 self.animation_seconds as f32,
                 self.prev_animation_seconds as f32,
@@ -1212,6 +1225,7 @@ impl PbrRenderer {
                 self.pipeline_kind == PipelineKind::MainPbr,
                 self.lighting_path,
                 self.debug_view_mode,
+                self.submission_mode != SubmissionMode::Legacy,
                 [
                     self.animation_seconds as f32,
                     self.prev_animation_seconds as f32,

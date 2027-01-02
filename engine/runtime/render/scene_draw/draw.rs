@@ -40,7 +40,7 @@ pub enum DrawBindingMode {
 pub struct DrawItem {
     pub sort_key: u64,
     /// Index into the list's per-layout `@group(0)` table (0 for homogeneous lists, 0..N for mixed Full/Lite Forward lists).
-    pub group0_idx: u8,
+    pub group0_idx: u32,
     pub pipeline_idx: u32,
     pub material_group_idx: Option<u32>,
     pub object_group_idx: u32,
@@ -172,7 +172,6 @@ impl IndexedDrawSubmitter {
             if pass_groups.len() > 1 {
                 let g0 = pass_groups
                     .get(item.group0_idx as usize)
-                    .or_else(|| pass_groups.first())
                     .ok_or_else(|| {
                         crate::foundation::Error("DrawItem group0 index out of range".into())
                     })?;

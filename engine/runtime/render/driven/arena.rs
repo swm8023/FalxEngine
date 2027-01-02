@@ -48,6 +48,14 @@ impl Drop for Slice {
 pub(crate) struct Arena(Vec<Weak<Page>>);
 
 impl Arena {
+    pub fn reserved_bytes(&self) -> u64 {
+        self.0
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|p| u64::from(p.bytes))
+            .sum()
+    }
+
     pub fn upload(
         &mut self,
         device: &dyn gpu::Device,

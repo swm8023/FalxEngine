@@ -1,7 +1,7 @@
 //! Diagnostics are opt-in. The renderer never maps a buffer to decide what to submit.
 use super::SubmissionMode;
 use crate::foundation::{Result, ensure};
-use crate::render::scene_draw::{CullViewKind, PassTag};
+use crate::render::scene_draw::{CullViewKind, PassTag, RenderQueueRange};
 use crate::rhi::{gfx, gpu};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub struct PassReport {
     pub view_key: u64,
     pub view: CullViewKind,
     pub pass: PassTag,
+    pub queue: RenderQueueRange,
     pub direct: DrawCounts,
     pub indirect: DrawCounts,
     pub arguments: Vec<[u32; 5]>,
@@ -35,7 +36,7 @@ pub struct PassReport {
     pub skipped_nodes: u64,
     pub tested_leaves: u64,
     pub direct_items: usize,
-    pub supplementary:bool,
+    pub supplementary: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -45,6 +46,9 @@ pub struct FrameReport {
     pub passes: Vec<PassReport>,
     pub uploaded_bytes: u64,
     pub capacity_fallbacks: u64,
+    pub cluster_output_bytes: u64,
+    pub template_hits: u32,
+    pub order_hits: u32,
     pub ranges: Vec<super::ranges::RangeStats>,
     pub selections: Vec<(super::selection::Identity, Option<u8>)>,
 }
@@ -56,6 +60,12 @@ impl FrameReport {
         for p in &self.passes {
             if p.view == CullViewKind::Primary
                 && p.view_key == view_key
+                && matches!(
+                    p.queue,
+                    RenderQueueRange::Opaque
+                        | RenderQueueRange::AlphaTest
+                        | RenderQueueRange::OpaqueAndAlphaTest
+                )
                 && matches!(p.pass, PassTag::Forward | PassTag::Deferred)
             {
                 for n in [p.direct, p.indirect] {
