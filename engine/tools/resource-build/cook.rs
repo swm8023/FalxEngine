@@ -984,7 +984,8 @@ pub fn resolve_map_source(
     read_behavior: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
     scene.0 = crate::partition::column_source(scene, purpose, &columns.registry)?;
-    resolve_rows(&mut scene.entities, registry, read_behavior)
+    resolve_rows(&mut scene.entities, registry, read_behavior)?;
+    columns.stage_collisions(scene, registry, purpose, read_behavior)
 }
 
 fn resolve_rows(

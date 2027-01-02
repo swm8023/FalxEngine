@@ -140,7 +140,7 @@ export async function release(t, { project, root }, platform) {
           const response = await fetch(cloud.base + "/cloud/" + platform + ".manifest");
           assert.equal(response.status, 200);
           const manifest = JSON.parse(Buffer.from(await response.arrayBuffer()).subarray(64));
-          assert.equal(manifest.abi, 4);
+          assert.equal(manifest.abi, 5);
           assert.ok(index, "missing package comparison");
           for (const [uid, { hash }] of Object.entries(index)) {
             assert.equal(manifest.assets[uid]?.hash, hash, uid);

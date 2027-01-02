@@ -60,6 +60,12 @@ impl FileRegistry for Registry {
 pub fn direct_registry() -> Result<Registry> {
     let mut r = Registry::default();
     super::register_builtin_components(&mut r)?;
+    // Generated collision payloads only exist in compiled Cells.
+    r.register::<crate::physics::geometry::CookedCollision>()?;
+    let joint = r.0.get_mut(crate::physics::Joint::KEY).unwrap();
+    let schema = ColumnSchema::new(crate::physics::Joint::ENCODING);
+    joint.column = Some(schema);
+    joint.column_adapter.as_mut().unwrap().schema = schema;
     r.0.retain(|_, d| d.column_adapter.is_some());
     Ok(r)
 }
@@ -191,6 +197,11 @@ byte_enum!(UiHitTestMode, 0 => Auto, 1 => Block, 2 => PassThrough, 3 => Ignore);
 byte_enum!(AssetLoadMode, 0 => Auto, 1 => AlwaysResident, 2 => OnDemand);
 byte_enum!(LodMetric, 0 => Distance, 1 => ScreenSize);
 byte_enum!(crate::render::skinning::SkinMode, 0 => Linear, 1 => DualQuaternion);
+byte_enum!(crate::physics::BodyKind, 0 => Static, 1 => Dynamic, 2 => Kinematic);
+byte_enum!(crate::physics::JointType, 0 => Fixed, 1 => Spherical, 2 => Revolute,
+    3 => Prismatic, 4 => Rope, 5 => Spring);
+byte_enum!(crate::physics::ColliderShape, 0 => Box, 1 => Sphere, 2 => Capsule,
+    3 => Cylinder, 4 => ConvexHull, 5 => TriMesh);
 
 impl FixedRow for Option<i32> {
     const WIDTH: usize = 5;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::animation::{CharacterSystems, FixedClock, FixedFrame};
 use crate::ecs::{Changed, Entity, Or, Query, RemovedComponents, ResMut, Resource, With};
 
 #[derive(Resource)]
@@ -28,6 +29,7 @@ struct SceneOwner(Box<World>);
 #[derive(Resource, Default)]
 pub(super) struct Output {
     extract: bool,
+    refresh_sockets: bool,
     pub error: Option<Error>,
     pub streaming: StreamingStepOutput,
     pub ui: Option<Arc<ui::UiDrawList>>,
@@ -174,6 +176,28 @@ fn running(game: Res<GameFrame>) -> bool {
     game.session.is_running()
 }
 
+fn simulating(session: &PlaySession) -> bool {
+    session.is_running() && session.pending_scene_switch().is_none() && !session.stop_requested()
+}
+
+fn sync_physics(ecs: &mut EcsWorld) {
+    if ecs
+        .get_resource::<GameFrame>()
+        .is_some_and(|game| simulating(&game.session))
+    {
+        crate::physics::sync(ecs);
+    }
+}
+
+fn sync_committed_physics(ecs: &mut EcsWorld) {
+    sync_physics(ecs);
+    // A streamed body can leave the world after simulation and before skinning.
+    let in_play = ecs.contains_resource::<GameFrame>();
+    if crate::animation::update_ragdolls(ecs, in_play) {
+        ecs.resource_mut::<Output>().refresh_sockets = true;
+    }
+}
+
 fn reconcile_ui(ecs: &mut EcsWorld) {
     ui::ensure_ui_resources(ecs);
     ecs.resource_scope::<GameFrame, _>(|ecs, mut game| {
@@ -211,7 +235,7 @@ fn process_ui_interaction(ecs: &mut EcsWorld) {
     ecs.resource_mut::<GameFrame>().events = events;
 }
 
-/// Sole gameplay ABI boundary. A requested scene switch is applied by the
+/// Per-display-frame gameplay. A requested scene switch is applied by the
 /// application after this schedule returns, before simulating the next world.
 #[allow(non_snake_case)]
 fn GameUpdateSystem(ecs: &mut EcsWorld) {
@@ -225,6 +249,60 @@ fn GameUpdateSystem(ecs: &mut EcsWorld) {
     });
 }
 
+impl WorldSchedules {
+    /// Advance the world's shared clock even when the character query is empty.
+    /// A standalone character schedule can run without a Play session.
+    pub(crate) fn fixed_frame(ecs: &mut EcsWorld, characters: &mut CharacterSystems) {
+        let playing = ecs.resource::<FixedFrame>().playing;
+        let elapsed = ecs.resource::<SimulationTime>().0;
+        let mut clock = ecs.resource_mut::<FixedClock>();
+        let start = clock.tick;
+        let final_tick = clock.begin_frame(playing, elapsed);
+        characters.get_mut(ecs).unwrap().begin_frame(final_tick);
+        characters.apply(ecs);
+        if start == final_tick {
+            let in_play = ecs.contains_resource::<GameFrame>();
+            crate::animation::update_ragdolls(ecs, in_play);
+        }
+
+        let dt = FixedClock::STEP;
+        let mut step_characters = |ecs: &mut EcsWorld| {
+            characters.get_mut(ecs).unwrap().step(final_tick);
+            characters.apply(ecs);
+        };
+        for tick in (start + 1)..=final_tick {
+            ecs.resource_mut::<FixedClock>().tick = tick;
+            let running = ecs.try_resource_scope::<GameFrame, _>(|ecs, mut game| {
+                commit(ecs, |world, assets, lifecycle| {
+                    game.session
+                        .fixed_update(world, assets, lifecycle, tick, dt)
+                });
+                crate::physics::begin_step(ecs, tick, dt);
+                crate::animation::prepare_ragdolls(ecs, dt);
+                step_characters(ecs);
+                crate::physics::end_step(ecs, tick, dt);
+                commit(ecs, |world, assets, lifecycle| {
+                    game.session
+                        .fixed_post_update(world, assets, lifecycle, tick, dt)
+                });
+                crate::animation::update_ragdolls(ecs, true);
+                simulating(&game.session)
+            });
+            match running {
+                Some(true) => {}
+                Some(false) => {
+                    // Finish the current tick, then stop catch-up on a switch or fault.
+                    ecs.resource_mut::<FixedFrame>().playing = false;
+                    ecs.resource_mut::<FixedClock>().pause();
+                    break;
+                }
+                None => step_characters(ecs),
+            }
+        }
+        characters.get_mut(ecs).unwrap().finish_frame();
+    }
+}
+
 fn play_schedule() -> Schedule {
     let mut play = Schedule::default();
     play.set_executor(SingleThreadedExecutor::new());
@@ -235,6 +313,7 @@ fn play_schedule() -> Schedule {
             reconcile_ui,
             pre_layout,
             process_ui_interaction.run_if(running),
+            sync_physics,
             GameUpdateSystem.run_if(running),
         )
             .chain(),
@@ -261,7 +340,7 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
             scene_extensions,
             crate::animation::bind_characters,
             crate::animation::update_animation_lod_camera,
-            crate::animation::step_characters,
+            WorldSchedules::fixed_frame,
             crate::animation::apply_curve_bindings,
             crate::animation::attach_sockets,
             hierarchy::propagate_dirty_transforms,
@@ -274,6 +353,13 @@ fn build(ecs: &mut EcsWorld) -> Box<WorldSchedules> {
                 evaluate_cells,
                 commit_cells,
                 StreamingActivitySystem,
+                sync_committed_physics,
+                (
+                    crate::animation::attach_sockets,
+                    hierarchy::propagate_dirty_transforms,
+                )
+                    .chain()
+                    .run_if(|out: Res<Output>| out.refresh_sockets),
                 (
                     reconcile_ui.run_if(pages_changed),
                     update_ui_layout,
@@ -447,9 +533,9 @@ pub(super) fn run(
     extract: bool,
 ) -> Output {
     let current = session.as_ref().filter(|s| s.config.world_id == world.id);
-    world.ecs.insert_resource(crate::animation::CharacterFrame {
+    world.ecs.insert_resource(FixedFrame {
         instance: world.instance_id,
-        playing: current.is_some_and(|s| s.is_running()),
+        playing: current.is_some_and(simulating),
     });
     let mut run = Run::enter(world, assets, lifecycle, dt, viewport);
     if current.is_some() {
@@ -462,4 +548,124 @@ pub(super) fn run(
     });
     run.schedule.as_mut().unwrap().frame.run(ecs);
     mem::take(&mut *ecs.resource_mut::<Output>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gameplay::{DeferredGameplayCmd, GameplayContext, GameplayHost};
+    use crate::physics::{self, Collider, RigidBody};
+    use crate::scene::streaming::LevelActivity;
+
+    #[test]
+    fn physics_without_animators_keeps_time_across_zero_steps_pause_and_catch_up() {
+        let mut app = Application::default();
+        let id = WorldId(1);
+        app.start_play_session(
+            PlayConfig::default(),
+            None,
+            &SceneAsset::default(),
+            640,
+            480,
+        )
+        .unwrap();
+        let ecs = &mut app.worlds.get_mut(&id).unwrap().ecs;
+        let falling = ecs.spawn((RigidBody::default(), Pose::default())).id();
+        let sample = |app: &Application| {
+            let ecs = &app.worlds[&id].ecs;
+            let clock = ecs.resource::<FixedClock>();
+            assert_eq!(physics::stats(ecs).tick, clock.tick);
+            (clock.tick, clock.render_alpha())
+        };
+        app.simulate(FixedClock::STEP * 0.5).unwrap();
+        assert_eq!(sample(&app), (0, 0.5));
+        app.set_play_paused(true);
+        app.simulate(1.).unwrap();
+        assert_eq!(sample(&app), (0, 0.));
+        app.set_play_paused(false);
+        app.simulate(FixedClock::STEP * 0.5).unwrap();
+        assert_eq!(sample(&app), (1, 0.));
+        app.simulate(1.).unwrap();
+        assert_eq!(sample(&app), (9, 0.));
+        assert!(
+            app.worlds[&id]
+                .ecs
+                .get::<Pose>(falling)
+                .unwrap()
+                .translation[1]
+                < 0.
+        );
+        app.simulate(0.).unwrap();
+        assert_eq!(sample(&app), (9, 0.));
+        app.stop_play_session(None);
+        app.simulate(0.05).unwrap();
+        assert_eq!(sample(&app), (9, 0.));
+    }
+
+    #[test]
+    fn zero_step_syncs_before_gameplay_and_after_activity_changes() {
+        struct Disable(Entity);
+        impl GameplayHost for Disable {
+            fn on_update(&mut self, ctx: &mut GameplayContext<'_>, _: f32) -> Result<()> {
+                assert_eq!(physics::stats(&ctx.world.ecs).colliders, 1);
+                ctx.world.ecs.get_mut::<LevelActivity>(self.0).unwrap().0 = false;
+                Ok(())
+            }
+        }
+
+        let mut app = Application::default();
+        app.start_play_session(
+            PlayConfig::default(),
+            None,
+            &SceneAsset::default(),
+            640,
+            480,
+        )
+        .unwrap();
+        let ecs = &mut app.worlds.get_mut(&WorldId(1)).unwrap().ecs;
+        let collider = ecs
+            .spawn((Collider::default(), Pose::default(), LevelActivity(true)))
+            .id();
+        app.play_session_mut()
+            .unwrap()
+            .set_rust_host(Box::new(Disable(collider)));
+        app.simulate(0.).unwrap();
+        let ecs = &app.worlds[&WorldId(1)].ecs;
+        assert!(!streaming::active(ecs, collider));
+        assert_eq!(physics::stats(ecs).colliders, 0);
+        assert_eq!(ecs.resource::<FixedClock>().tick, 0);
+    }
+
+    #[test]
+    fn post_step_scene_switch_stops_catch_up_until_the_replacement_is_ready() {
+        struct Switch;
+        impl GameplayHost for Switch {
+            fn on_after_physics(&mut self, ctx: &mut GameplayContext<'_>, _: f32) -> Result<()> {
+                assert_eq!(ctx.fixed_tick, Some(1));
+                ctx.deferred
+                    .push(DeferredGameplayCmd::LoadScene("next".into()));
+                Ok(())
+            }
+        }
+
+        let mut app = Application::default();
+        let next = AssetUid([9; 16]);
+        let mut config = PlayConfig::default();
+        config.scenes.insert("next".into(), next);
+        app.start_play_session(config, None, &SceneAsset::default(), 640, 480)
+            .unwrap();
+        app.play_session_mut()
+            .unwrap()
+            .set_rust_host(Box::new(Switch));
+        for _ in 0..2 {
+            app.simulate(0.05).unwrap();
+            assert_eq!(
+                app.play_session().unwrap().pending_scene_switch(),
+                Some(next)
+            );
+            let clock = app.worlds[&WorldId(1)].ecs.resource::<FixedClock>();
+            assert_eq!(clock.tick, 1);
+            assert!(!clock.is_interpolated());
+        }
+    }
 }

@@ -25,6 +25,7 @@ falx-component-macros = { path = "../macros/component" }
 falx-rg-macros = { path = "../macros/render-graph" }
 cosmic-text.workspace = true
 glam.workspace = true
+rapier3d = "=0.36.1"
 log = { version = "0.4", features = ["std"] }
 ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }

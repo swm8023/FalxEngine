@@ -67,6 +67,13 @@ fn register_builtin_components(r: &mut Registry) -> Result<()> {
     r.register::<VolumeBinding>()?;
     r.register::<EnvironmentSettings>()?;
     r.register::<TransformAnimator>()?;
+    r.register::<crate::physics::RigidBody>()?;
+    r.register::<crate::physics::Collider>()?;
+    r.register::<crate::physics::CharacterMotor>()?;
+    r.register::<crate::physics::CollisionSource>()?;
+    r.register::<crate::physics::PhysicsMaterial>()?;
+    r.register::<crate::physics::PhysicsMaterialRef>()?;
+    r.register::<crate::physics::Joint>()?;
     r.register::<crate::animation::CharacterAnimator>()?;
     r.register::<crate::animation::SkinPart>()?;
     r.register::<crate::animation::SocketBinding>()?;
@@ -221,6 +228,7 @@ impl Record {
                 ),
             )?;
         }
+        self.validate_physics_components(ui)?;
         self.validate_volume_components(ui)?;
         if let Some(stack) = self.read::<PostProcessStack>()? {
             stack.validate().map_err(|err| {
@@ -1214,6 +1222,24 @@ mod tests {
             uc[Widget::KEY],
             json!({ "value": { "kind": "button", "hover_color": [0.2_f32, 0.3_f32, 0.4_f32, 1.0_f32] } })
         );
+    }
+
+    #[test]
+    fn physics_configs_are_addable_with_valid_defaults_and_reject_invalid_shapes() {
+        for key in ["falx.rigid_body", "falx.collider", "falx.character_motor"] {
+            let desc = registry().get(key).unwrap();
+            assert!(desc.addable);
+            (desc.validate)(&json!({})).unwrap();
+        }
+        let collider = registry().get("falx.collider").unwrap();
+        for invalid in [
+            json!({"shape":"unknown"}),
+            json!({"shape":"sphere","radius":-2.0}),
+            json!({"shape":"box","size":[0,1,1]}),
+            json!({"restitution":1.2}),
+        ] {
+            assert!((collider.validate)(&invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

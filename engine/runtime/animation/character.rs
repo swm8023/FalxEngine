@@ -1,15 +1,20 @@
 //! Scene ownership, fixed-step simulation and mesh attachment systems.
+mod ragdoll;
+use ragdoll::MixedPose;
+pub use ragdoll::{Ragdoll, RagdollBone};
+pub(crate) use ragdoll::{prepare_ragdolls, update_ragdolls};
+
 use super::{
     AnimationCameraView, AnimationLodDecision, AnimationLodPolicy, CharacterPhysics, CrowdPoseKey,
-    CrowdPosePool, CurveOutputs, Event, FootPlacement, MorphWeights, Motion, Player, Program,
-    Value,
+    CrowdPosePool, CurveOutputs, Event, FixedClock, FixedFrame, FootPlacement, MorphWeights,
+    Motion, Player, Program, Value,
     player::{Bindings, EventOrigin},
 };
 use crate::{
-    application::SimulationTime,
     ecs::{
         Commands, Component, EcsWorld, Entity, Or, Query, Res, ResMut, Resource, With,
-        WorldInstanceId, system::Local,
+        WorldInstanceId,
+        system::{Local, SystemState},
     },
     fileloader::{
         ecs_asset::FalxComponent,
@@ -123,56 +128,6 @@ impl StringField for SocketBinding {
 }
 
 #[derive(Resource)]
-pub(crate) struct CharacterFrame {
-    pub instance: WorldInstanceId,
-    pub playing: bool,
-}
-
-#[derive(Resource, Default)]
-pub struct AnimationClock {
-    pub tick: u64,
-    remainder: f64,
-    playing: bool,
-    interpolated: bool,
-}
-
-impl AnimationClock {
-    pub const STEP: f32 = 1. / 60.;
-    const SUB_TICK_SNAP: f64 = 1e-6;
-
-    /// Normalized interpolation factor in `[0, 1]` between adjacent 60 Hz fixed
-    /// ticks. Returns `0.0` when paused / not playing.
-    pub fn render_alpha(&self) -> f32 {
-        if !self.playing {
-            return 0.;
-        }
-        (self.remainder * 60.).clamp(0., 1.) as f32
-    }
-
-    pub(crate) fn is_interpolated(&self) -> bool {
-        self.playing && self.interpolated
-    }
-
-    fn consume(&mut self, dt: f32) -> u64 {
-        if !dt.is_finite() || dt <= 0. {
-            return 0;
-        }
-        self.remainder += f64::from(dt);
-        let count = (self.remainder * 60. + 1e-7).floor();
-        self.remainder = (self.remainder - count / 60.).max(0.);
-        // Clear sub-microsecond f32->f64 roundoff (e.g. f64::from(1.0_f32 / 60.0))
-        // when crossing an exact fixed-step boundary so 60 Hz callers stay exact.
-        if count > 0. && self.remainder * 60. < Self::SUB_TICK_SNAP {
-            self.remainder = 0.;
-        }
-        // Cap catch-up after suspension. Never emit an unlimited burst of events.
-        let count = (count as u64).min(8);
-        self.tick += count;
-        count
-    }
-}
-
-#[derive(Resource)]
 pub struct AnimationBudget {
     pub max_visual_solves: usize,
     pub hidden_stride: u32,
@@ -181,6 +136,7 @@ pub struct AnimationBudget {
     pub event_solves: usize,
     pub tracks: usize,
     pub bones: usize,
+    fixed_actors: usize,
     cursor: usize,
 }
 
@@ -194,6 +150,7 @@ impl Default for AnimationBudget {
             event_solves: 0,
             tracks: 0,
             bones: 0,
+            fixed_actors: 0,
             cursor: 0,
         }
     }
@@ -208,7 +165,7 @@ impl AnimationBudget {
     }
 }
 
-/// Controls cross-actor parallel evaluation in `step_characters` and `commit_palettes`.
+/// Controls cross-actor parallel evaluation in character steps and `commit_palettes`.
 /// Can be disabled in tests to compare single-threaded vs parallel determinism.
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnimationParallelConfig {
@@ -226,7 +183,7 @@ impl Default for AnimationParallelConfig {
 }
 
 pub(crate) fn init(ecs: &mut EcsWorld) {
-    ecs.init_resource::<AnimationClock>();
+    ecs.init_resource::<FixedClock>();
     ecs.init_resource::<AnimationBudget>();
     ecs.init_resource::<CharacterPhysics>();
     ecs.init_resource::<AnimationLodPolicy>();
@@ -502,7 +459,7 @@ impl RenderPoseHistory {
 }
 
 /// Event ownership follows the entity generation and its bound asset revisions.
-/// Gameplay consumes these after the fixed-step batch, before the next update.
+/// Fixed post-update can filter by tick. Events accumulate until the next frame.
 #[derive(Component)]
 pub struct RuntimeAnimator {
     pub player: Player,
@@ -516,6 +473,8 @@ pub struct RuntimeAnimator {
     version: u64,
     dependencies: Vec<(AssetUid, ResourceKind, u64)>,
     render: RenderPoseHistory,
+    mixed_pose: Option<Box<MixedPose>>,
+    ragdoll_active: bool,
     event_origin: Option<EventOrigin>,
     event_probe: Option<Box<Player>>,
     max_bone_lod: u8,
@@ -575,6 +534,7 @@ impl RuntimeAnimator {
     /// second advance or root move. With no new sample the pose stays frozen.
     /// A new binding (including hot reload) starts on the fixed clock.
     pub fn drive<T>(&mut self, evaluate: impl FnOnce(&mut Player) -> Result<T>) -> Result<T> {
+        self.restore_animation();
         self.playback = Playback::Held;
         self.player.events.clear();
         self.player.motion = Motion::default();
@@ -901,6 +861,8 @@ pub(crate) fn bind_characters(
                 version,
                 dependencies: key.2,
                 render,
+                mixed_pose: None,
+                ragdoll_active: false,
                 event_origin: None,
                 event_probe: None,
                 max_bone_lod: u8::MAX,
@@ -963,6 +925,7 @@ fn actor_advance_phase(
     mut root: Option<&mut Pose>,
     physics: &CharacterPhysics,
 ) {
+    actor.restore_animation();
     actor.error = None;
     actor.step_solved_delta = 0;
     actor.step_event_solves_delta = 0;
@@ -984,7 +947,7 @@ fn actor_advance_phase(
     actor.step_captured_origin = captured_origin;
     let before = root.as_deref().copied();
     actor.step_before_root = before;
-    let intent = match actor.player.advance(AnimationClock::STEP) {
+    let intent = match actor.player.advance(FixedClock::STEP) {
         Ok(v) => v,
         Err(e) => {
             if let Some(origin) = &mut actor.event_origin {
@@ -1005,7 +968,7 @@ fn actor_advance_phase(
         let mut next = start;
         physics
             .0
-            .move_root(entity, &mut next, intent, AnimationClock::STEP);
+            .move_root(entity, &mut next, intent, FixedClock::STEP);
         if !next.valid() {
             actor.error = Some("controller returned an invalid pose".into());
             next = start;
@@ -1051,7 +1014,10 @@ fn actor_compute_lod_and_due(
 ) -> (bool, bool) {
     let hidden = visible.is_some_and(|v| !v.0);
     let needs_socket = actor.step_needs_socket;
-    let critical = needs_socket || cfg.critical;
+    // Also evaluate the exit tick so a zero visual quota never freezes the
+    // last pre-release sample underneath a fading physical pose.
+    let critical =
+        needs_socket || cfg.critical || actor.ragdoll_active || actor.mixed_pose.is_some();
     let (center, radius) = match (bounds, actor.step_after_root) {
         (Some(b), _) => (b.center, b.radius.max(0.5)),
         (None, Some(p)) => (Vec3::from_array(p.translation), 1.0),
@@ -1128,7 +1094,7 @@ fn actor_solve_and_events_phase(
             && needs_socket
             && let Some(origin) = actor.event_origin.as_ref()
         {
-            let time = ev.offset.clamp(0., AnimationClock::STEP);
+            let time = ev.offset.clamp(0., FixedClock::STEP);
             if sampled.is_none_or(|(at, _)| at != time) {
                 let result = actor
                     .player
@@ -1143,7 +1109,7 @@ fn actor_solve_and_events_phase(
                                     start,
                                     end,
                                     delta,
-                                    time / AnimationClock::STEP,
+                                    time / FixedClock::STEP,
                                 )
                             }
                             _ => model,
@@ -1198,110 +1164,139 @@ fn actor_solve_and_events_phase(
     }
 }
 
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub(crate) fn step_characters(
-    frame: Res<CharacterFrame>,
-    time: Res<SimulationTime>,
-    mut clock: ResMut<AnimationClock>,
-    physics: Res<CharacterPhysics>,
-    mut budget: ResMut<AnimationBudget>,
-    lod_policy: Option<Res<AnimationLodPolicy>>,
-    parallel_cfg: Option<Res<AnimationParallelConfig>>,
-    mut inspection: Option<ResMut<PlayInspection>>,
-    mut commands: Commands,
-    mut actors: Query<(
-        Entity,
-        &CharacterAnimator,
-        &mut RuntimeAnimator,
-        Option<&mut Pose>,
-        Option<&Visibility>,
-        Option<&FootPlacement>,
-        Option<&mut CurveOutputs>,
-        Option<&WorldBounds>,
-    )>,
-) {
-    clock.playing = frame.playing;
-    let steps = if frame.playing {
-        clock.consume(time.0)
-    } else {
-        clock.interpolated = false;
-        0
-    };
-    if frame.playing && clock.remainder > 0. {
-        clock.interpolated = true;
-    }
-    let mut count = actors.iter().len();
-    let mut recording = inspection.as_deref_mut().and_then(|inspection| {
-        if inspection.0.as_ref().is_some_and(|r| {
-            clock.tick > r.until
-                || !actors
-                    .get(r.entity)
-                    .is_ok_and(|(_, _, actor, ..)| r.matches(actor))
-        }) {
+/// Keep the query cache, but release all ECS borrows between simulation phases.
+pub(crate) type CharacterSystems = SystemState<Characters<'static, 'static>>;
+
+#[derive(crate::ecs::system::SystemParam)]
+#[allow(clippy::type_complexity)]
+pub(crate) struct Characters<'w, 's> {
+    frame: Res<'w, FixedFrame>,
+    clock: Res<'w, FixedClock>,
+    physics: Res<'w, CharacterPhysics>,
+    budget: ResMut<'w, AnimationBudget>,
+    lod_policy: Option<Res<'w, AnimationLodPolicy>>,
+    parallel_cfg: Option<Res<'w, AnimationParallelConfig>>,
+    inspection: Option<ResMut<'w, PlayInspection>>,
+    commands: Commands<'w, 's>,
+    actors: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static CharacterAnimator,
+            &'static mut RuntimeAnimator,
+            Option<&'static mut Pose>,
+            Option<&'static Visibility>,
+            Option<&'static FootPlacement>,
+            Option<&'static mut CurveOutputs>,
+            Option<&'static WorldBounds>,
+        ),
+    >,
+}
+
+impl Characters<'_, '_> {
+    pub(crate) fn begin_frame(&mut self, final_tick: u64) {
+        if let Some(inspection) = self.inspection.as_deref_mut()
+            && inspection.0.as_ref().is_some_and(|r| {
+                final_tick > r.until
+                    || !self
+                        .actors
+                        .get(r.entity)
+                        .is_ok_and(|(_, _, a, ..)| r.matches(a))
+            })
+        {
             inspection.0 = None;
         }
-        inspection.0.as_mut()
-    });
-    budget.active = count;
-    budget.solved = 0;
-    budget.event_solves = 0;
-    budget.tracks = 0;
-    budget.bones = 0;
-    let mut remaining = budget.max_visual_solves;
-    // A game-owned clock may produce a pose even on a frame with zero fixed
-    // steps. Its notifies refer to the submitted pose, including dynamic IK.
-    for (entity, _, mut actor, root, _, _, mut curve_outputs, _) in &mut actors {
-        let actor = &mut *actor;
-        actor.events.clear();
-        if !actor.is_driven() {
-            continue;
-        }
-        count -= 1;
-        if actor.playback != Playback::Pending {
-            continue;
-        }
-        actor.playback = Playback::Held;
-        actor.solved += 1;
-        actor.last_solved_tick = clock.tick;
-        actor
-            .render
-            .invalidate(&actor.player, root.as_deref().copied());
-        apply_solved_curve_outputs(entity, actor, curve_outputs.as_deref_mut(), &mut commands);
-        budget.solved += 1;
-        budget.bones += actor.player.globals().len();
-        budget.tracks += actor.player.sampled_tracks();
-        for ev in &actor.player.events {
-            let notify = &actor.player.program().source.clips[ev.clip].events[ev.notify];
-            let socket = notify
-                .socket
-                .as_deref()
-                .and_then(|name| actor.player.socket(name))
-                .map(|m| root.as_ref().map_or(m, |r| Mat4::from(r.affine()) * m));
-            actor.events.push(AnimationEvent {
-                world: frame.instance,
-                actor: entity,
-                graph_version: actor.version,
-                tick: clock.tick,
-                event: ev.clone(),
-                socket,
-            });
-        }
-        if let Some(r) = recording.as_deref_mut().filter(|r| r.entity == entity) {
-            r.capture(actor, clock.tick);
-        }
+        self.budget.solved = 0;
+        self.budget.event_solves = 0;
+        self.budget.tracks = 0;
+        self.budget.bones = 0;
+        // Frame-driven samples retain their display-frame timestamp, including
+        // frames with no simulation step. Later fixed hooks can submit new poses.
+        self.publish_driven(final_tick, true);
     }
 
-    let parallel_settings = parallel_cfg.as_deref().copied().unwrap_or_default();
-    let use_parallel = parallel_settings.enabled && count >= parallel_settings.min_actors;
-    let hidden_stride = budget.hidden_stride;
-    let max_visual_solves = budget.max_visual_solves;
-    let budget_cursor = budget.cursor;
-    let instance_id = frame.instance;
-    let final_tick = clock.tick;
-    let lod_ref = lod_policy.as_deref();
-    let physics_ref = &*physics;
+    fn publish_driven(&mut self, tick: u64, clear_events: bool) {
+        let mut count = self.actors.iter().len();
+        self.budget.active = count;
+        for (entity, _, mut actor, root, _, _, mut curve_outputs, _) in &mut self.actors {
+            if clear_events {
+                actor.events.clear();
+            }
+            if !actor.is_driven() {
+                continue;
+            }
+            count -= 1;
+            if actor.playback != Playback::Pending {
+                continue;
+            }
+            let actor = &mut *actor;
+            actor.playback = Playback::Held;
+            actor.solved += 1;
+            actor.last_solved_tick = tick;
+            actor
+                .render
+                .invalidate(&actor.player, root.as_deref().copied());
+            apply_solved_curve_outputs(
+                entity,
+                actor,
+                curve_outputs.as_deref_mut(),
+                &mut self.commands,
+            );
+            self.budget.solved += 1;
+            self.budget.bones += actor.player.globals().len();
+            self.budget.tracks += actor.player.sampled_tracks();
+            for ev in &actor.player.events {
+                let notify = &actor.player.program().source.clips[ev.clip].events[ev.notify];
+                let socket = notify
+                    .socket
+                    .as_deref()
+                    .and_then(|name| actor.player.socket(name))
+                    .map(|m| root.as_ref().map_or(m, |r| Mat4::from(r.affine()) * m));
+                actor.events.push(AnimationEvent {
+                    world: self.frame.instance,
+                    actor: entity,
+                    graph_version: actor.version,
+                    tick,
+                    event: ev.clone(),
+                    socket,
+                });
+            }
+            if let Some(r) = self
+                .inspection
+                .as_deref_mut()
+                .and_then(|i| i.0.as_mut())
+                .filter(|r| r.entity == entity)
+            {
+                r.capture(actor, tick);
+            }
+        }
+        self.budget.fixed_actors = count;
+    }
 
-    for tick in (clock.tick - steps + 1)..=clock.tick {
+    fn parallel(&self) -> bool {
+        let settings = self.parallel_cfg.as_deref().copied().unwrap_or_default();
+        settings.enabled && self.budget.fixed_actors >= settings.min_actors
+    }
+
+    pub(crate) fn step(mut self, final_tick: u64) {
+        let tick = self.clock.tick;
+        self.publish_driven(tick, false);
+        let count = self.budget.fixed_actors;
+        let use_parallel = self.parallel();
+        let mut actors = self.actors;
+        let mut commands = self.commands;
+        let mut budget = self.budget;
+        let hidden_stride = budget.hidden_stride;
+        let max_visual_solves = budget.max_visual_solves;
+        let budget_cursor = budget.cursor;
+        // Only the last step is eligible for ordinary visual solves. Critical
+        // poses and event sampling run on every step without using this quota.
+        let mut remaining = max_visual_solves;
+        let instance_id = self.frame.instance;
+        let lod_ref = self.lod_policy.as_deref();
+        let physics_ref = &*self.physics;
+
         if use_parallel {
             if max_visual_solves == usize::MAX {
                 // Unlimited visual solve quota: advance + LOD + solve + socket probes
@@ -1457,56 +1452,50 @@ pub(crate) fn step_characters(
                 }
             }
         }
-        if let Some(r) = recording.as_deref_mut()
+        if let Some(r) = self.inspection.as_deref_mut().and_then(|i| i.0.as_mut())
             && let Ok((_, _, actor, ..)) = actors.get(r.entity)
+            && r.matches(actor)
             && !actor.is_driven()
             && actor.error.is_none()
         {
             r.capture(actor, tick);
         }
-    }
-    let interpolated = clock.is_interpolated();
-    let alpha = clock.render_alpha();
-    if use_parallel {
-        actors
-            .par_iter_mut()
-            .for_each(|(_, _, mut actor, root, ..)| {
-                let actor = &mut *actor;
-                if actor.is_driven() {
-                    return;
-                }
-                if let Err(e) = actor.render.update_render_pose(
-                    &actor.player,
-                    root.as_deref().copied(),
-                    interpolated,
-                    alpha,
-                ) {
-                    actor.error = Some(e.0);
-                }
-            });
-    } else {
-        for (_, _, mut actor, root, ..) in &mut actors {
-            let actor = &mut *actor;
-            if actor.is_driven() {
-                continue;
-            }
-            if let Err(e) = actor.render.update_render_pose(
-                &actor.player,
-                root.as_deref().copied(),
-                interpolated,
-                alpha,
-            ) {
-                actor.error = Some(e.0);
-            }
+        if tick == final_tick && count > 0 {
+            budget.cursor = (budget.cursor + budget.max_visual_solves.min(count)) % count;
         }
     }
-    if steps > 0 && count > 0 {
-        budget.cursor = (budget.cursor + budget.max_visual_solves.min(count)) % count;
+
+    pub(crate) fn finish_frame(mut self) {
+        let interpolated = self.clock.is_interpolated();
+        let alpha = self.clock.render_alpha();
+        let update = |actor: &mut RuntimeAnimator, root: Option<Pose>| {
+            if actor.is_driven() {
+                return;
+            }
+            if let Err(e) =
+                actor
+                    .render
+                    .update_render_pose(&actor.player, root, interpolated, alpha)
+            {
+                actor.error = Some(e.0);
+            }
+        };
+        if self.parallel() {
+            self.actors
+                .par_iter_mut()
+                .for_each(|(_, _, mut actor, root, ..)| {
+                    update(&mut actor, root.as_deref().copied());
+                });
+        } else {
+            for (_, _, mut actor, root, ..) in &mut self.actors {
+                update(&mut actor, root.as_deref().copied());
+            }
+        }
     }
 }
 
 pub(crate) fn attach_sockets(
-    frame: Res<CharacterFrame>,
+    frame: Res<FixedFrame>,
     actors: Query<&RuntimeAnimator>,
     activity: Activity,
     mut parts: Query<(Entity, &Parent, &SocketBinding, &mut Pose)>,
@@ -1550,7 +1539,7 @@ pub fn inspect_actor(ecs: &mut EcsWorld, focus: Option<&str>) -> serde_json::Val
         })
     });
     let tick = ecs
-        .get_resource::<AnimationClock>()
+        .get_resource::<FixedClock>()
         .map_or(0, |clock| clock.tick);
     let mut previous = ecs
         .get_resource_mut::<PlayInspection>()

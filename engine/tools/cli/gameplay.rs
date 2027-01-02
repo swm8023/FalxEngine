@@ -389,7 +389,7 @@ fn web_id(wasm: &[u8], symbols: &[String]) -> String {
     // A symbol can change without changing its ordinal or the compact bytes.
     // Include the private mapping so an old side module cannot bind by accident.
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    digest.update(b"falx-play-v6\0");
+    digest.update(b"falx-play-v7\0");
     digest.update(wasm);
     for symbol in symbols {
         digest.update(&[0]);

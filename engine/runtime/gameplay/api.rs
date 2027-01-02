@@ -139,7 +139,8 @@ impl GameplayContext<'_> {
         crate::ui::set_ui_focus(&mut self.world.ecs, None);
     }
     pub fn input(&self) -> &InputState {
-        self.world.ecs.resource::<InputState>()
+        self.tick_input
+            .unwrap_or_else(|| self.world.ecs.resource::<InputState>())
     }
     pub fn window(&self) -> &WindowState {
         self.world.ecs.resource::<WindowState>()

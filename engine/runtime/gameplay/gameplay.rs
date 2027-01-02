@@ -1,5 +1,8 @@
 //! Compiled project behaviors with direct access to the live ECS world.
 mod api;
+mod fixed_input;
+mod physics;
+pub use physics::GameplayPhysics;
 pub mod bridge;
 pub mod components;
 pub mod properties;
@@ -8,8 +11,8 @@ pub mod volume;
 mod volume_api;
 pub use volume_api::VolumeField;
 
-/// ABI 4 pairs the Rust factory with a checked Volume export.
-pub const ABI: u32 = 4;
+/// ABI 5 adds fixed-step hooks and a tick-specific input view.
+pub const ABI: u32 = 5;
 pub const EMPTY_MODULE: &[u8] = b"FALX-NO-GAMEPLAY";
 pub use components::{GameplayProps, GameplayTags, GameplayValue};
 pub use session::{

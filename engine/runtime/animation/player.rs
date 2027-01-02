@@ -792,6 +792,12 @@ impl Player {
     pub fn locals(&self) -> &[Local] {
         &self.local
     }
+    /// Exchange complete FK results only. The animation graph's pose history,
+    /// procedural overrides and sample cursors continue to own the base pose.
+    pub(super) fn swap_ragdoll_pose(&mut self, other: &mut crate::rig::Pose) {
+        std::mem::swap(&mut self.local, &mut other.local);
+        std::mem::swap(&mut self.global, &mut other.global);
+    }
     pub(super) fn sampled_tracks(&self) -> usize {
         self.tracks_sampled
     }

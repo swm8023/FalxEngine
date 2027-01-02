@@ -65,9 +65,11 @@ pub enum DeferredGameplayCmd {
     Window(crate::window::WindowCommand),
 }
 
-/// Mutable runtime context passed into `GameplayHost` hooks (`on_start`, `on_ui_event`,
-/// `on_update`, `on_stop`).
+/// Mutable runtime context passed into the running instance's gameplay hooks.
 pub struct GameplayContext<'a> {
+    /// Set only during the two fixed-step hooks. Starts at one per world.
+    pub fixed_tick: Option<u64>,
+    pub(super) tick_input: Option<&'a crate::input::InputState>,
     pub owner: Option<Entity>,
     pub page: Option<AssetUid>,
     pub properties: &'a Values,
@@ -111,6 +113,15 @@ pub trait GameplayHost: Send + Sync {
         Ok(())
     }
     fn on_update(&mut self, _ctx: &mut GameplayContext<'_>, _dt: f32) -> Result<()> {
+        Ok(())
+    }
+    /// Before each simulation step. Submit motion and forces here. Read input
+    /// through ctx.input() so a pressed edge survives a frame without a tick.
+    fn on_fixed_update(&mut self, _ctx: &mut GameplayContext<'_>, _dt: f32) -> Result<()> {
+        Ok(())
+    }
+    /// After pose write-back. Read contacts and animation notifications here.
+    fn on_after_physics(&mut self, _ctx: &mut GameplayContext<'_>, _dt: f32) -> Result<()> {
         Ok(())
     }
     fn on_stop(&mut self, _ctx: &mut GameplayContext<'_>) -> Result<()> {
@@ -230,6 +241,8 @@ enum Hook<'a> {
     Start,
     Event(&'a UiEvent),
     Update(f32),
+    Fixed(u64, f32),
+    AfterPhysics(u64, f32),
     Stop,
 }
 impl Instance {
@@ -269,6 +282,7 @@ impl PlayQueries {
 /// Active Play simulation session managing behavior instances,
 /// asynchronous behavior/UI readiness, error containment, and deferred multi-map transitions.
 pub struct PlaySession {
+    fixed_input: super::fixed_input::FixedInput,
     volume_generation: u64,
     volume_world: Option<WorldInstanceId>,
     pub config: PlayConfig,
@@ -300,6 +314,7 @@ impl PlaySession {
             config.module = None;
         }
         Self {
+            fixed_input: Default::default(),
             volume_generation: next_volume_id(),
             volume_world: None,
             config,
@@ -340,6 +355,7 @@ impl PlaySession {
     }
 
     fn reset_bindings(&mut self, scene_uid: Option<AssetUid>, enabled: bool) {
+        self.fixed_input = Default::default();
         self.active_scene_uid = scene_uid;
         self.mounts.clear();
         self.instances.clear();
@@ -361,6 +377,9 @@ impl PlaySession {
         });
     }
     pub fn set_paused(&mut self, paused: bool) {
+        if paused {
+            self.fixed_input = Default::default();
+        }
         match (&self.status, paused) {
             (PlayStatus::Running, true) => self.status = PlayStatus::Paused,
             (PlayStatus::Paused, false) => self.status = PlayStatus::Running,
@@ -509,7 +528,13 @@ impl PlaySession {
             }),
         };
         let mut deferred = Vec::new();
+        let fixed_tick = match hook {
+            Hook::Fixed(tick, _) | Hook::AfterPhysics(tick, _) => Some(tick),
+            _ => None,
+        };
         let mut ctx = GameplayContext {
+            fixed_tick,
+            tick_input: fixed_tick.and_then(|_| self.fixed_input.get()),
             volume_holder,
             module: self.config.module.as_ref(),
             world,
@@ -529,6 +554,10 @@ impl PlaySession {
             Hook::Start => ("on_start", item.host.on_start(&mut ctx)),
             Hook::Event(ev) => ("on_ui_event", item.host.on_ui_event(&mut ctx, ev)),
             Hook::Update(dt) => ("on_update", item.host.on_update(&mut ctx, dt)),
+            Hook::Fixed(_, dt) => ("on_fixed_update", item.host.on_fixed_update(&mut ctx, dt)),
+            Hook::AfterPhysics(_, dt) => {
+                ("on_after_physics", item.host.on_after_physics(&mut ctx, dt))
+            }
             Hook::Stop => ("on_stop", item.host.on_stop(&mut ctx)),
         };
         if matches!(hook, Hook::Stop) || result.is_err() {
@@ -782,6 +811,11 @@ impl PlaySession {
         }
 
         // 3. Per-frame updates.
+        if !active.is_empty()
+            && let Some(input) = w.ecs.get_resource::<crate::input::InputState>()
+        {
+            self.fixed_input.collect(input);
+        }
         for item in &mut active {
             if !self.is_running() || self.pending_scene_switch.is_some() || self.stop_requested {
                 break;
@@ -794,6 +828,48 @@ impl PlaySession {
         }
         active.extend(old);
         self.instances = active;
+    }
+    pub(crate) fn fixed_update(
+        &mut self,
+        w: &mut World,
+        assets: &AssetStore,
+        lifecycle: &mut AssetLifecycleManager,
+        tick: u64,
+        dt: f32,
+    ) {
+        self.invoke_fixed(w, assets, lifecycle, Hook::Fixed(tick, dt));
+    }
+
+    pub(crate) fn fixed_post_update(
+        &mut self,
+        w: &mut World,
+        assets: &AssetStore,
+        lifecycle: &mut AssetLifecycleManager,
+        tick: u64,
+        dt: f32,
+    ) {
+        self.invoke_fixed(w, assets, lifecycle, Hook::AfterPhysics(tick, dt));
+        self.fixed_input.consume();
+    }
+
+    fn invoke_fixed(
+        &mut self,
+        w: &mut World,
+        assets: &AssetStore,
+        lifecycle: &mut AssetLifecycleManager,
+        hook: Hook<'_>,
+    ) {
+        let mut instances = std::mem::take(&mut self.instances);
+        for item in &mut instances {
+            if !self.is_running() || self.pending_scene_switch.is_some() || self.stop_requested {
+                break;
+            }
+            if !item.started || item.owner.is_some_and(|e| !active(&w.ecs, e)) {
+                continue;
+            }
+            self.invoke(item, hook, w, assets, lifecycle, &mut false);
+        }
+        self.instances = instances;
     }
     pub(crate) fn stop_host(
         &mut self,

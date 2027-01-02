@@ -17,6 +17,8 @@ use std::{
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 pub(crate) const RUNTIME_NOTICES: &str = concat!(
+    include_str!("../../licenses/physics/THIRD-PARTY.md"),
+    "\n",
     include_str!("../../licenses/bevy/THIRD-PARTY.md"),
     "\n",
     include_str!("../../licenses/bevy/LICENSE-MIT"),
@@ -437,6 +439,8 @@ mod tests {
                 .read_to_string(&mut notice)
                 .unwrap();
             assert!(notice.contains("2021 David Koloski"));
+            assert!(notice.contains("Rapier 3D"));
+            assert!(notice.contains("Parry 3D"));
             assert!(notice.contains("Permission is hereby granted"));
             assert!(notice.contains("END OF TERMS AND CONDITIONS"));
         }

@@ -11,11 +11,17 @@ use falx_runtime::{
     scene::components::{LodSpec, MeshDefinition, MeshRendererSpec},
 };
 
+pub(crate) mod collision;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct GeometryProjection {
     pub uid: AssetUid,
     pub version: String,
     info: GeometryInfo,
+    // Available while consuming a fresh projection. Never expand the service's
+    // metadata cache with vertex buffers from render-only models.
+    #[serde(skip)]
+    mesh: Option<falx_runtime::fileloader::cooked::MeshAsset>,
 }
 
 impl crate::partition::ColumnCook {
@@ -32,7 +38,7 @@ impl crate::partition::ColumnCook {
         load: impl FnMut(AssetUid) -> Result<GeometryProjection>,
     ) -> Result<crate::partition::BuiltMap> {
         let doc = crate::partition::column_source(source, purpose, &self.registry)?;
-        let mut inputs = resolve_inputs(&doc, &assets.models, load)?;
+        let (mut inputs, collisions) = self.resolve_geometry(&doc, assets, purpose, load)?;
         // A distance multiplier or an authored rule alone is not a range
         // gate. Do not turn the partition fallback of 128 m into a v8 cut.
         for row in &doc.entities {
@@ -45,7 +51,15 @@ impl crate::partition::ColumnCook {
                     .or(model.definition.lod.lod_range);
             }
         }
-        crate::partition::build_normalized(&doc, assets, platform, purpose, self, &inputs, previous)
+        crate::partition::build_normalized(
+            &doc,
+            assets,
+            platform,
+            purpose,
+            self,
+            (&inputs, &collisions),
+            previous,
+        )
     }
 }
 
@@ -67,10 +81,25 @@ pub(crate) fn column_dependencies<'a>(
     rows: &[Record],
     inputs: &'a BTreeMap<u32, ResolvedInput>,
     registry: &Registry,
+    purpose: Purpose,
 ) -> Result<(BTreeSet<AssetUid>, BTreeMap<AssetUid, &'a str>)> {
+    use falx_runtime::{fileloader::ecs_asset::FalxComponent, physics::CollisionSource};
     let mut deps = BTreeSet::new();
     let mut models = BTreeMap::new();
-    for row in rows {
+    for source in rows {
+        // An independent collision source is fully baked. Edit and Play keep
+        // its version dependency for live replacement. Release needs the
+        // render payload only if some other component actually references it.
+        let mut filtered;
+        let row = if purpose == Purpose::Release
+            && source.components.contains_key(CollisionSource::KEY)
+        {
+            filtered = source.clone();
+            filtered.components.remove(CollisionSource::KEY);
+            &filtered
+        } else {
+            source
+        };
         deps.extend(row.all_package_dependencies());
         // Extension fields may use names outside the scene's built-in list.
         for (key, value) in &row.components {
@@ -122,6 +151,7 @@ pub fn project_geometry(
         uid,
         version,
         info: mesh.geometry_info(),
+        mesh: Some(mesh),
     })
 }
 
@@ -170,9 +200,10 @@ pub fn resolve_inputs(
                         if let std::collections::btree_map::Entry::Vacant(slot) =
                             projections.entry(uid)
                         {
-                            let item = load(uid).map_err(|e| {
+                            let mut item = load(uid).map_err(|e| {
                                 Error(format!("{file} entity {} LOD {level}: {e}", row.id))
                             })?;
+                            item.mesh = None;
                             ensure(
                                 item.uid == uid && !item.version.is_empty(),
                                 "wrong geometry projection",

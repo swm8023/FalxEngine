@@ -17,6 +17,7 @@ pub mod foundation;
 pub mod gameplay;
 #[path = "input/input.rs"]
 pub mod input;
+pub mod physics;
 #[path = "platform/platform.rs"]
 pub mod platform;
 #[path = "profiler/profiler.rs"]

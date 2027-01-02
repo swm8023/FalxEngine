@@ -70,6 +70,7 @@ fn main() {
         "../macros/bevy_ecs_macro_logic",
         "../macros/bevy_macro_utils",
         "../third_party/glam/src",
+        "../third_party/glam-compat-033/src",
     ] {
         println!("cargo:rerun-if-changed={path}");
         if Path::new(path).is_dir() {

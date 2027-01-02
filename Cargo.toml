@@ -3,6 +3,7 @@ resolver = "2"
 default-members = ["engine/tools/cli"]
 exclude = [
   "engine/third_party/glam",
+  "engine/third_party/glam-compat-033",
   "engine/macros/bevy_ecs_macros",
   "engine/macros/bevy_ecs_macro_logic",
   "engine/macros/bevy_macro_utils",
@@ -28,6 +29,12 @@ wgpu = { version = "=30.0.1", default-features = false }
 wasm-bindgen = "=0.2.127"
 wasm-bindgen-futures = "=0.4.77"
 web-sys = "=0.3.104"
+
+# Rapier 0.36's glamx and nalgebra still request glam 0.33. Resolve their
+# imports to the same types and SIMD implementation as the rest of Falx.
+[patch.crates-io]
+glam = { path = "engine/third_party/glam-compat-033" }
+
 [profile.release]
 lto = true
 opt-level = "s"

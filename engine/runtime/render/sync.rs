@@ -157,6 +157,7 @@ fn effective_changes<'w, C: BindingTarget>(
 struct ExtractionCache(Option<Box<ExtractionQueries>>);
 
 struct ExtractionQueries {
+    interpolation: crate::physics::interpolation::Interpolation,
     transforms: QueryState<(Entity, Ref<'static, WorldTransform>)>,
     meshes: QueryState<Entity, Renderers>,
     mesh_changes: QueryState<Entity, MeshChanges>,
@@ -171,6 +172,7 @@ struct ExtractionQueries {
 impl ExtractionQueries {
     fn new(ecs: &mut EcsWorld) -> Self {
         Self {
+            interpolation: crate::physics::interpolation::Interpolation::new(ecs),
             transforms: ecs.query(),
             meshes: ecs.query_filtered(),
             mesh_changes: ecs.query_filtered(),
@@ -267,12 +269,13 @@ impl ExtractionQueries {
         let mut states = Vec::new();
         self.dirty_gates.clear();
         self.dirty_meshes.clear();
+        self.interpolation.collect(ecs);
         for (entity, transform) in self.transforms.iter(ecs) {
-            if reset || transform.is_changed() {
-                transforms.push(TransformDelta {
-                    entity,
-                    model: transform.model,
-                });
+            if let Some(model) =
+                self.interpolation
+                    .model(entity, transform.model, reset || transform.is_changed())
+            {
+                transforms.push(TransformDelta { entity, model });
             }
         }
         if reset {

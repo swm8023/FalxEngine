@@ -36,7 +36,7 @@ fn build_volume_map(doc: &Document) -> BuiltMap {
         CookPlatform::Web,
         purpose,
         &cook,
-        &BTreeMap::new(),
+        (&BTreeMap::new(), &BTreeMap::new()),
         &BTreeMap::new(),
     )
     .unwrap()
@@ -597,7 +597,7 @@ fn map_roundtrip_tower_and_domains() {
             CookPlatform::Pc,
             purpose,
             &columns,
-            inputs,
+            (inputs, &BTreeMap::new()),
             &BTreeMap::new(),
         )
     };

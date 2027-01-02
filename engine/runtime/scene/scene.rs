@@ -302,6 +302,7 @@ impl World {
         let mut ecs = EcsWorld::new();
         ecs.insert_resource(streaming::level::MountedFiles::default());
         let instance_id = WorldInstanceId::next();
+        ecs.insert_resource(crate::physics::PhysicsInstance(instance_id));
         crate::volume::init(&mut ecs, instance_id);
         #[cfg(target_os = "android")]
         log::info!(

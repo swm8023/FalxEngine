@@ -150,6 +150,100 @@ fn masked_weapon_does_not_override_stride_or_add_root_twice() {
 }
 
 #[test]
+fn fixed_steps_interleave_gameplay_controller_and_character_motion() {
+    use crate::{
+        application::Application,
+        ecs::Entity,
+        fileloader::cooked::SceneAsset,
+        foundation::{Result, WorldId},
+        gameplay::{GameplayContext, GameplayHost, PlayConfig},
+        physics::{self, CharacterMotor, Collider, RigidBody},
+    };
+
+    struct Observer(Entity);
+    impl GameplayHost for Observer {
+        fn on_fixed_update(&mut self, ctx: &mut GameplayContext<'_>, dt: f32) -> Result<()> {
+            let tick = ctx.fixed_tick.unwrap();
+            let ecs = &ctx.world.ecs;
+            assert_eq!(dt, AnimationClock::STEP);
+            assert_eq!(ecs.resource::<AnimationClock>().tick, tick);
+            assert_eq!(physics::stats(ecs).tick, tick - 1);
+            let root = ecs.get::<Pose>(self.0).unwrap();
+            assert!((root.translation[0] - (tick - 1) as f32 * dt).abs() < 1e-5);
+            assert!(
+                ctx.physics()
+                    .move_character(self.0, Vec3::Z * tick as f32, false)
+            );
+            Ok(())
+        }
+
+        fn on_after_physics(&mut self, ctx: &mut GameplayContext<'_>, dt: f32) -> Result<()> {
+            let tick = ctx.fixed_tick.unwrap();
+            let ecs = &ctx.world.ecs;
+            assert_eq!(dt, FixedClock::STEP);
+            assert_eq!(ecs.resource::<FixedClock>().tick, tick);
+            assert_eq!(physics::stats(ecs).tick, tick);
+            let contacts = ctx.physics_events();
+            assert_eq!(contacts.len(), 1);
+            assert!(contacts[0].sensor);
+            assert_eq!(contacts[0].tick, tick);
+            let actor = ecs.get::<RuntimeAnimator>(self.0).unwrap();
+            assert_eq!(actor.events.iter().any(|e| e.tick == tick), tick == 2);
+            // The animation history must already include this step's motor
+            // input (Z) when it records the clip's root motion (X).
+            let root = ecs.get::<Pose>(self.0).unwrap();
+            let z = (tick * (tick + 1) / 2) as f32 * dt;
+            assert!((root.translation[0] - tick as f32 * dt).abs() < 1e-5);
+            assert!((root.translation[2] - z).abs() < 1e-5);
+            assert_eq!(actor.render_root_pose(), Some(*root));
+            ctx.log(format!("after {tick}"));
+            Ok(())
+        }
+    }
+
+    let mut app = Application::default();
+    app.assets = assets();
+    app.start_play_session(
+        PlayConfig::default(),
+        None,
+        &SceneAsset::default(),
+        640,
+        480,
+    )
+    .unwrap();
+    let ecs = &mut app.worlds.get_mut(&WorldId(1)).unwrap().ecs;
+    let mut animator = CharacterAnimator::new(GRAPH);
+    animator.root_motion = true;
+    let motor = CharacterMotor {
+        gravity: 0.,
+        ..Default::default()
+    };
+    let actor = ecs.spawn((animator, motor, Pose::default())).id();
+    ecs.spawn((
+        RigidBody::default(),
+        Collider {
+            sensor: true,
+            ..Default::default()
+        },
+        Pose::default(),
+    ));
+    app.play_session_mut()
+        .unwrap()
+        .set_rust_host(Box::new(Observer(actor)));
+    app.simulate(0.05).unwrap();
+    assert_eq!(
+        app.play_session().unwrap().logs,
+        ["after 1", "after 2", "after 3"]
+    );
+    let ecs = &app.worlds[&WorldId(1)].ecs;
+    assert_eq!(ecs.resource::<AnimationBudget>().solved, 1);
+    let actor = ecs.get::<RuntimeAnimator>(actor).unwrap();
+    assert_eq!(actor.last_solved_tick, 3);
+    assert_eq!(actor.events.len(), 1);
+    assert_eq!(actor.events[0].tick, 2);
+}
+
+#[test]
 fn gameplay_clock_publishes_one_pose_and_event_without_a_second_advance() {
     let mut ecs = EcsWorld::new();
     init(&mut ecs);

@@ -1,6 +1,7 @@
 //! Character animation. Shared immutable plans, one mutable Player per actor.
 mod binary;
 mod character;
+mod clock;
 mod constraints;
 mod controller;
 mod curve_binding;
@@ -16,6 +17,8 @@ pub mod streaming;
 mod timeline;
 
 pub use character::*;
+pub(crate) use clock::FixedFrame;
+pub use clock::{FixedClock, FixedClock as AnimationClock};
 pub use constraints::bind_ik_subset;
 pub use controller::*;
 pub use curve_binding::{AnimatedMaterials, CurveEvalTable, CurveOutputs, apply_curve_bindings};
@@ -63,6 +66,14 @@ impl Program {
             )
             .filter(|(uid, _)| !uid.is_nil())
     }
+}
+
+// Standalone animation fixtures drive the same frame system without Play.
+#[cfg(test)]
+use clock::FixedFrame as CharacterFrame;
+#[cfg(test)]
+fn step_characters(ecs: &mut crate::ecs::EcsWorld, characters: &mut CharacterSystems) {
+    crate::application::WorldSchedules::fixed_frame(ecs, characters);
 }
 
 #[cfg(test)]

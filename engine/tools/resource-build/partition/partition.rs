@@ -5,8 +5,9 @@ pub mod bucketing;
 pub mod collect;
 pub use falx_runtime::scene::streaming::groups;
 
-use crate::{meta::CookPlatform, registry::AssetRegistry};
+use crate::{cook::map::collision, meta::CookPlatform, registry::AssetRegistry};
 use falx_runtime::fileloader::world_format::cell_codec::*;
+use falx_runtime::physics::geometry::{CookedCollision, encode_batch};
 use falx_runtime::{
     fileloader::{
         ecs_asset::{Document, FalxComponent, Record, Registry},
@@ -708,6 +709,7 @@ pub type ColumnCondition = fn(&Record, Option<&ResolvedInput>) -> bool;
 /// Context-dependent columns use register_output and the same schema on read.
 pub struct ColumnCook {
     pub registry: Registry,
+    pub(crate) collision_snapshot: std::sync::Mutex<collision::Snapshot>,
     /// The service can supply effective platform versions in place of source hashes.
     pub dependency_versions: BTreeMap<AssetUid, String>,
     encoders: BTreeMap<&'static str, ColumnEncoder>,
@@ -739,6 +741,7 @@ impl ColumnCook {
     pub fn new() -> Result<Self> {
         let mut cook = Self {
             registry: scene_columns::direct_registry()?,
+            collision_snapshot: Default::default(),
             dependency_versions: BTreeMap::new(),
             encoders: BTreeMap::new(),
             derived: BTreeMap::new(),
@@ -866,6 +869,7 @@ fn shared_blocks(registry: &Registry, shared: SharedRows) -> Result<Vec<SharedBl
 struct ColumnFile<'a> {
     cook: &'a ColumnCook,
     inputs: &'a BTreeMap<u32, ResolvedInput>,
+    collisions: &'a collision::Meshes,
     platform: CookPlatform,
     purpose: Purpose,
     owner: AssetUid,
@@ -886,6 +890,7 @@ impl ColumnFile<'_> {
         let mut batches =
             BTreeMap::<(Vec<&'static str>, scene_columns::SceneLayout), Vec<&Record>>::new();
         let mut schemas = BTreeMap::new();
+        let mut collision_versions = Vec::new();
         for row in &cell.entities {
             let input = self.inputs.get(&row.id);
             let layout = scene_columns::layout(row, input, self.purpose)?;
@@ -893,7 +898,17 @@ impl ColumnFile<'_> {
                 (!row.components.contains_key(key) && condition(row, input)).then_some(key)
             });
             let mut keys = Vec::with_capacity(row.components.len() + cook.derived.len());
-            for key in row.components.keys().map(String::as_str).chain(derived) {
+            let collision = self.collisions.get(&row.id).map(|mesh| {
+                collision_versions.push((row.id, mesh.version()));
+                CookedCollision::KEY
+            });
+            for key in row
+                .components
+                .keys()
+                .map(String::as_str)
+                .chain(derived)
+                .chain(collision)
+            {
                 if !layout.emits(key) {
                     continue;
                 }
@@ -917,7 +932,8 @@ impl ColumnFile<'_> {
             batches.entry((keys, layout)).or_default().push(row);
         }
 
-        let (resources, models) = column_dependencies(&cell.entities, self.inputs, registry)?;
+        let (resources, models) =
+            column_dependencies(&cell.entities, self.inputs, registry, self.purpose)?;
         let mut dependencies = Vec::with_capacity(resources.len());
         for &resource in &resources {
             let record = self
@@ -941,7 +957,7 @@ impl ColumnFile<'_> {
         }
         // Model versions cover the definition and every projected geometry.
         // Do not serialize the same definition once per instance into the key.
-        let input = column_digest(&(
+        let mut input = column_digest(&(
             self.owner,
             uid,
             self.platform,
@@ -954,6 +970,9 @@ impl ColumnFile<'_> {
             &models,
             &dependencies,
         ))?;
+        if !collision_versions.is_empty() {
+            input = column_digest(&(input, collision_versions))?;
+        }
         if let Some(old) =
             previous.filter(|old| old.input == input && old.resources.iter().eq(&resources))
         {
@@ -977,7 +996,12 @@ impl ColumnFile<'_> {
                 columns: Vec::with_capacity(keys.len()),
             };
             for key in keys {
-                let column = if let Some(encode) = cook.encoders.get(key) {
+                let column = if key == CookedCollision::KEY {
+                    Column::new(
+                        key,
+                        encode_batch(rows.iter().map(|r| &self.collisions[&r.id]))?,
+                    )
+                } else if let Some(encode) = cook.encoders.get(key) {
                     let mut writer = ColumnWriter {
                         inputs: self.inputs,
                         purpose: self.purpose,
@@ -1045,7 +1069,7 @@ pub(crate) fn build_normalized(
     platform: CookPlatform,
     purpose: Purpose,
     cook: &ColumnCook,
-    inputs: &BTreeMap<u32, ResolvedInput>,
+    (inputs, collisions): (&BTreeMap<u32, ResolvedInput>, &collision::Meshes),
     previous: &BTreeMap<AssetUid, CellBuild>,
 ) -> Result<BuiltMap> {
     use components::DisplayName;
@@ -1053,7 +1077,7 @@ pub(crate) fn build_normalized(
         .registry
         .0
         .keys()
-        .any(|key| !components::registry().0.contains_key(key));
+        .any(|key| *key != CookedCollision::KEY && !components::registry().0.contains_key(key));
     let (mut part, bounds) = partition_normalized(doc, registry, inputs, has_extensions)?;
     part.cells
         .insert(part.manifest.persistent_cell, part.persistent_cell);
@@ -1079,6 +1103,7 @@ pub(crate) fn build_normalized(
         let file = ColumnFile {
             cook,
             inputs,
+            collisions,
             platform,
             purpose,
             owner: doc.uid,

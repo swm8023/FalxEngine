@@ -1,0 +1,44 @@
+# Cargo semver bridge for glamx 0.3 and nalgebra 0.35. Remove when both
+# can select Falx's version directly. There is no second math implementation.
+[package]
+name = "glam"
+version = "0.33.12"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+falx-glam = { package = "glam", path = "../glam", version = "=0.34.3", default-features = false }
+
+[features]
+default = ["std", "all-types"]
+std = ["falx-glam/std"]
+all-types = ["falx-glam/all-types"]
+float-types = ["falx-glam/float-types"]
+integer-types = ["falx-glam/integer-types"]
+size-types = ["falx-glam/size-types"]
+f64 = ["falx-glam/f64"]
+i8 = ["falx-glam/i8"]
+i16 = ["falx-glam/i16"]
+i32 = ["falx-glam/i32"]
+i64 = ["falx-glam/i64"]
+isize = ["falx-glam/isize"]
+u8 = ["falx-glam/u8"]
+u16 = ["falx-glam/u16"]
+u32 = ["falx-glam/u32"]
+u64 = ["falx-glam/u64"]
+usize = ["falx-glam/usize"]
+approx = ["falx-glam/approx-05"]
+bytemuck = ["falx-glam/bytemuck"]
+cuda = ["falx-glam/cuda"]
+debug-glam-assert = ["falx-glam/debug-glam-assert"]
+encase = ["falx-glam/encase-012"]
+fast-math = []
+glam-assert = ["falx-glam/glam-assert"]
+libm = ["falx-glam/libm"]
+mint = ["falx-glam/mint-05"]
+nostd-libm = ["falx-glam/nostd-libm"]
+rand = ["falx-glam/rand-010"]
+rkyv = ["falx-glam/rkyv-08"]
+scalar-math = ["falx-glam/scalar-math"]
+serde = ["falx-glam/serde"]
