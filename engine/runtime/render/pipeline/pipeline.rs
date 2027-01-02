@@ -27,8 +27,9 @@ use crate::render::scene_draw::{
 };
 use crate::render::shader::{PbrShaders, PipelineCache, ShaderIndex};
 use crate::render::view::{FrameQueue, FrameRendererLists};
-use crate::render::{Frame, RenderTarget, TargetKind};
+use crate::render::{Frame, RenderTarget, SunCascades, TargetKind};
 use crate::rhi::{gfx, gpu};
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 
 /// Selects which high-level render pipeline `PbrRenderer` composes per view.
@@ -40,6 +41,14 @@ pub enum PipelineKind {
 }
 
 type OffscreenOutputs = HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureView)>;
+
+/// Shared hosts can render project and asset-preview cameras in one frame.
+/// Keep the routing alongside the frame, without changing pass or shader ABIs.
+#[derive(Default)]
+pub(crate) struct ProjectSunViews {
+    pub(crate) keys: SmallVec<[u64; 4]>,
+    pub(crate) main: Option<u64>,
+}
 
 #[derive(Default)]
 struct FrameSlot {
@@ -66,6 +75,9 @@ pub struct PbrRenderer {
     post_states: HashMap<u64, post::ViewPostState>,
     atlases: HashMap<u64, shadow::Atlas>,
     sun_cascades: shadow::CascadeSettings,
+    // Only multi-level views have non-legacy history parameters.
+    multi_history: SmallVec<[(u64, shadow::CascadeSettings); 4]>,
+    submitted_main_sun: Option<(u64, u8)>,
     pass_count: usize,
     last_rp_group_count: usize,
     last_compiled_renderer_list_count: usize,
@@ -101,12 +113,20 @@ impl PbrRenderer {
         self.lighting_path
     }
 
+    /// Create a fresh renderer for a player or a recreated player surface.
+    pub fn for_player(path: LightingPath, sun: SunCascades) -> Result<Self> {
+        let mut renderer = Self::default();
+        renderer.set_lighting_path(path);
+        renderer.set_sun_cascades(sun.count, sun.distance, sun.overlap)?;
+        Ok(renderer)
+    }
+
     /// Request 1 (legacy, default), 2 or 4 directional shadow levels. Distance
     /// is measured along the primary camera axis in metres. Overlap is a
     /// fraction of each interval, including the final fade to unshadowed.
     /// A legacy receiver or atlas limit may reduce the actual level count.
     pub fn set_sun_cascades(&mut self, count: u8, distance: f32, overlap: f32) -> Result<()> {
-        crate::render::SunCascades {
+        SunCascades {
             count,
             distance,
             overlap,
@@ -120,7 +140,7 @@ impl PbrRenderer {
         };
         if settings != self.sun_cascades {
             self.sun_cascades = settings;
-            self.post_states.clear();
+            self.submitted_main_sun = None;
         }
         Ok(())
     }
@@ -128,6 +148,13 @@ impl PbrRenderer {
     /// Directional shadow levels actually allocated by the last draw of this view.
     pub fn active_sun_cascades(&self, view_key: u64) -> u8 {
         self.atlases.get(&view_key).map_or(0, shadow::Atlas::sun_levels)
+    }
+
+    #[cfg(any(test, target_arch = "wasm32", feature = "native-editor"))]
+    pub(crate) fn submitted_main_sun(&self, key: u64) -> Option<u8> {
+        self.submitted_main_sun
+            .filter(|&(submitted, _)| submitted == key)
+            .map(|(_, count)| count)
     }
 
     pub fn set_debug_view_mode(&mut self, mode: DebugViewMode) {
@@ -297,8 +324,8 @@ impl PbrRenderer {
         self.cache.clear_material_bind_groups();
         // Caster keys do not include shader code (e.g. alpha clipping).
         self.atlases.clear();
-        if self.sun_cascades.count > 1 {
-            self.post_states.clear();
+        for (key, _) in &self.multi_history {
+            self.post_states.remove(key);
         }
         Ok(())
     }
@@ -413,6 +440,16 @@ impl PbrRenderer {
         device: &mut dyn gpu::Device,
         shaders: PbrShaders<'_>,
         frame: &Frame,
+    ) -> Result<bool> {
+        self.draw_scoped(device, shaders, frame, None)
+    }
+
+    pub(crate) fn draw_scoped(
+        &mut self,
+        device: &mut dyn gpu::Device,
+        shaders: PbrShaders<'_>,
+        frame: &Frame,
+        project: Option<&ProjectSunViews>,
     ) -> Result<bool> {
         frame.validate()?;
         if frame.pbr_passes.is_empty() {
@@ -556,6 +593,7 @@ impl PbrRenderer {
         let mut frame_lists = FrameRendererLists::new();
         let mut atlases = HashMap::new();
         let mut pending_post_states = HashMap::new();
+        let mut multi_history = SmallVec::new();
         let pending_outputs = &mut self.offscreen_scratch;
 
         // Record, compile, execute, and submit while borrowing `frame_slot` in place so any
@@ -622,6 +660,15 @@ impl PbrRenderer {
                 let mut lights = collect_lights(pass, animation_seconds);
                 let caps = device.capabilities();
                 let mut cascades = self.sun_cascades;
+                if project.is_some_and(|scope| !scope.keys.contains(&pass.view_key)) {
+                    cascades.count = 1;
+                }
+                // Compare requests before shader/atlas fallback. A repeated
+                // downgrade is stable and must not reset history every frame.
+                let request = (cascades.count > 1).then_some(cascades);
+                if let Some(settings) = request {
+                    multi_history.push((pass.view_key, settings));
+                }
                 if cascades.count > 1
                     && !self.shader_index.can_use_sun_cascades(
                         queued.materials.values().map(|m| m.variants.as_ref()),
@@ -712,7 +759,17 @@ impl PbrRenderer {
                         resized
                     }
                 });
-                let prev_post_state = self.post_states.get(&pass.view_key);
+                let prev_post_state = self.post_states.get(&pass.view_key).filter(|_| {
+                    let previous = self
+                        .multi_history
+                        .iter()
+                        .find(|(key, _)| *key == pass.view_key)
+                        .map(|(_, settings)| *settings);
+                    previous == request
+                        && (request.is_none()
+                            || self.atlases.get(&pass.view_key).map(shadow::Atlas::sun_levels)
+                                == Some(atlas.sun_levels()))
+                });
                 let shadow_was_dirty = shadow_update.is_some();
                 let mut view_ctx = ViewBuildContext {
                     view_idx,
@@ -994,6 +1051,7 @@ impl PbrRenderer {
         }
         self.atlases = atlases;
         self.post_states = pending_post_states;
+        self.multi_history = multi_history;
         self.last_prewarmed = self.pipeline_cache.all_draws_ready();
         self.pass_count = pass_count;
         self.last_rp_group_count = rp_group_count;
@@ -1003,6 +1061,10 @@ impl PbrRenderer {
             drop(frame_target.color);
             device.surface().present(frame_target.image)?;
         }
+        self.submitted_main_sun = project.and_then(|scope| {
+            let key = scope.main?;
+            Some((key, self.atlases.get(&key)?.sun_levels()))
+        });
         Ok(true)
     }
 

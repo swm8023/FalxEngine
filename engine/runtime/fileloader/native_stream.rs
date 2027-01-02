@@ -217,6 +217,13 @@ impl EntryWorld {
         }
     }
 
+    pub fn sun_cascades(&self) -> crate::render::SunCascades {
+        self.boot
+            .as_ref()
+            .map(|b| b.sun_cascades)
+            .unwrap_or_default()
+    }
+
     pub fn window_config(&self) -> crate::window::WindowConfig {
         self.boot
             .as_ref()
@@ -619,6 +626,61 @@ pub fn stream_root_asset_with_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl EntryWorld {
+        /// In-memory player entry for the renderer startup tests. Exercise both
+        /// the scene path and the production column-map mount without disk IO.
+        pub(crate) fn test_player_entry(
+            boot: Option<crate::fileloader::cooked::BootManifest>,
+        ) -> Self {
+            use crate::fileloader::world_format::{
+                cell_codec::{MapEntry, Purpose, digest},
+                columns::fixture,
+            };
+            let uid = boot.as_ref().map_or_else(
+                || AssetUid::deterministic("test", "legacy"),
+                |b| b.entry_scene,
+            );
+            let root = if boot
+                .as_ref()
+                .is_some_and(|b| b.world_manifests.contains_key(&uid))
+            {
+                let cell = AssetUid::deterministic("test", "persistent");
+                let tree = AssetUid::deterministic("test", "hierarchy");
+                let raw = fixture::encode(
+                    uid,
+                    cell,
+                    &Default::default(),
+                    &Default::default(),
+                    Purpose::Play,
+                )
+                .unwrap();
+                let map = MapEntry {
+                    manifest: serde_json::from_value(serde_json::json!({
+                        "world_uid": uid, "name": "CSM", "persistent_cell": cell,
+                    }))
+                    .unwrap(),
+                    revision: "r1".into(),
+                    platform: "pc".into(),
+                    purpose: Purpose::Play,
+                    hierarchy_uid: tree,
+                    hashes: [(tree, digest(b"tree")), (cell, digest(&raw))].into(),
+                };
+                EntryRoot::Partitioned(Box::new((
+                    CookedAsset::Map(Arc::new(map)),
+                    CookedAsset::decode_auto(&raw).unwrap(),
+                )))
+            } else {
+                EntryRoot::Scene(SceneAsset::default())
+            };
+            Self {
+                uid,
+                root,
+                boot,
+                factory: None,
+            }
+        }
+    }
 
     #[test]
     fn light_budget_from_boot_reaches_the_play_camera() {

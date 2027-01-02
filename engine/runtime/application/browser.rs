@@ -3,7 +3,7 @@ use super::Application;
 use crate::{fileloader::{mount::{CacheDirectoryMount, CookedAssetSource}, streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy}}, render::graphics::{verify_compute, verify_textures}, foundation::log};
 #[cfg(target_arch = "wasm32")]
 use std::task::{Context, Poll, Waker};
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use crate::fileloader::cooked::BootManifest;
 use crate::fileloader::{
     cooked::{CookedAsset, SceneAsset, TEXTURE_MAGIC, TextureAssetRef},
@@ -18,6 +18,7 @@ use crate::gameplay::PlayConfig;
 use crate::gameplay::PlayStatus;
 use crate::input::{InputEvent, InputState};
 use crate::render::{
+    SunCascades,
     features::{PipelineCache, ShaderIndex},
     pbr::{PbrRenderer, PbrShaders},
 };
@@ -146,6 +147,31 @@ pub unsafe fn patch_native_library(patch: ShaderLibraryV2) -> Result<()> {
 }
 
 impl BrowserState {
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn player_renderer(boot: &BootManifest) -> Result<PbrRenderer> {
+        let mut renderer =
+            PbrRenderer::for_player(boot.lighting_path.unwrap_or_default(), boot.sun_cascades)?;
+        renderer.set_release_cpu_textures_after_upload(true);
+        Ok(renderer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn renderer_for_test(&mut self) -> &mut PbrRenderer {
+        &mut self.pbr
+    }
+
+    /// Apply a project request directly on the host's existing state borrow.
+    pub fn set_sun_cascades(&mut self, sun: SunCascades) -> Result<()> {
+        self.pbr
+            .set_sun_cascades(sun.count, sun.distance, sun.overlap)
+    }
+
+    /// Last successful draw of the current scene's main camera for this
+    /// request. Some(0) means that camera had no directional shadows.
+    pub fn main_sun_cascades(&self) -> Option<u8> {
+        self.pbr.submitted_main_sun(self.app.main_scene_view_key()?)
+    }
+
     fn set_shaders(&mut self, shaders: ShaderLibraryV2) {
         if self.frames == 0 {
             self.pbr_shaders = shaders;
@@ -753,6 +779,7 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
 
     let win_cfg = boot.effective_window_config();
     let win_title = boot.effective_window_title().to_owned();
+    let renderer = BrowserState::player_renderer(&boot)?;
     let play_config = PlayConfig {
         world_id: WorldId(1),
         default_font: boot.default_font,
@@ -779,10 +806,7 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
         if let Some(budget) = streaming_budget {
             s.app.set_asset_budget(budget);
         }
-        s.pbr = PbrRenderer::default();
-        s.pbr.set_release_cpu_textures_after_upload(true);
-        s.pbr
-            .set_lighting_path(boot.lighting_path.unwrap_or_default());
+        s.pbr = renderer;
         let mut required: std::collections::HashSet<AssetUid> = std::collections::HashSet::new();
         required.insert(entry_manifest_uid.unwrap_or(entry_scene_uid));
         s.stream = Some(StreamSession {
@@ -990,6 +1014,7 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         #[cfg(feature = "profiler")]
         let t_game_start = performance_now();
         let extracted = s.app.game(dt)?;
+        let project_views = s.app.project_sun_views(&extracted);
         #[cfg(feature = "profiler")]
         let t_game_end = performance_now();
         let frame = s.app.render(extracted)?;
@@ -1029,7 +1054,9 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
                 }
             }
             let shaders = render_shaders(&s.pbr_shaders);
-            if s.pbr.draw(device, shaders, &frame)? {
+            if s.pbr
+                .draw_scoped(device, shaders, &frame, Some(&project_views))?
+            {
                 s.frames = s.frames.saturating_add(1);
                 #[cfg(feature = "profiler")]
                 {

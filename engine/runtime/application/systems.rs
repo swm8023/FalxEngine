@@ -10,6 +10,30 @@ use std::any::TypeId;
 type Output = Vec<(SceneDelta, Vec<RenderCamera>)>;
 
 impl Application {
+    // Projection changes cut only this camera. Neither sampled settings nor
+    // the order of views contribute to its identity.
+    fn camera_key(
+        &self,
+        world: &World,
+        view: &crate::scene::GameView,
+        entity: crate::ecs::Entity,
+        target: TargetId,
+        orthographic: bool,
+    ) -> u64 {
+        let mut hash = DefaultHasher::new();
+        (
+            world.id,
+            world.instance_id,
+            self.activation,
+            view.id,
+            entity,
+            target,
+        )
+            .hash(&mut hash);
+        orthographic.hash(&mut hash);
+        hash.finish()
+    }
+
     fn cameras(&self, wid: WorldId, cam_dt: f32) -> Result<Vec<RenderCamera>> {
         let w = &self.worlds[&wid];
         let mut cameras = Vec::new();
@@ -30,11 +54,6 @@ impl Application {
                 } else {
                     None
                 };
-                // Projection changes cut only this camera. The sampling point
-                // and the sampled values never participate in view identity.
-                let mut hash = DefaultHasher::new();
-                (wid, w.instance_id, self.activation, v.id, e, target).hash(&mut hash);
-                orthographic_height.is_some().hash(&mut hash);
                 let limits = ViewLimits {
                     bypass: w.bypass_post_process,
                     orthographic: orthographic_height.is_some(),
@@ -64,7 +83,7 @@ impl Application {
                     post_process: post.settings,
                     global_params,
                     custom_post_passes,
-                    view_key: hash.finish(),
+                    view_key: self.camera_key(w, v, *e, target, orthographic_height.is_some()),
                     dt: cam_dt,
                     pose: c.pose,
                     pipeline: c.pipeline,
@@ -74,6 +93,44 @@ impl Application {
             }
         }
         Ok(cameras)
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32", feature = "native-editor"))]
+impl Application {
+    pub(crate) fn main_scene_view_key(&self) -> Option<u64> {
+        let id = WorldId(1);
+        if self.active_world.is_some_and(|active| active != id) {
+            return None;
+        }
+        let world = self.worlds.get(&id)?;
+        let view = world.views.iter().find(|v| v.id == ViewId(id.0))?;
+        world.ecs.get::<Camera>(view.main_camera)?;
+        view.cameras.contains(&view.main_camera).then(|| {
+            self.camera_key(
+                world,
+                view,
+                view.main_camera,
+                view.viewport.target,
+                view.orthographic_height.is_some(),
+            )
+        })
+    }
+
+    pub(crate) fn project_sun_views(
+        &self,
+        extracted: &[(SceneDelta, Vec<RenderCamera>)],
+    ) -> crate::render::pipeline::ProjectSunViews {
+        // With no exclusive active world a single extraction can contain
+        // play, the scene and several independent asset previews.
+        let mut views = crate::render::pipeline::ProjectSunViews::default();
+        for (delta, cameras) in extracted {
+            if matches!(delta.world, WorldId(1) | WORLD_PLAY) {
+                views.keys.extend(cameras.iter().map(|c| c.view_key));
+            }
+        }
+        views.main = self.main_scene_view_key().filter(|k| views.keys.contains(k));
+        views
     }
 }
 

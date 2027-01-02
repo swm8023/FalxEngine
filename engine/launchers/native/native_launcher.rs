@@ -1180,6 +1180,7 @@ mod windows_player {
         let lighting_path = lighting_path_override
             .or(mounted.lighting_path)
             .unwrap_or(mounted.entry.lighting_path());
+        let sun_cascades = mounted.entry.sun_cascades();
         #[cfg(feature = "profiler")]
         let _profiler_server = {
             let file_toml = fs::read_to_string(path.join("profiler.toml")).ok();
@@ -1469,8 +1470,7 @@ mod windows_player {
                     applied,
                     supported
                 );
-                let mut pbr = PbrRenderer::default();
-                pbr.set_lighting_path(lighting_path);
+                let mut pbr = PbrRenderer::for_player(lighting_path, sun_cascades)?;
                 log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
                 let mut last_size = None;
                 let mut last_warm = None;
@@ -1572,6 +1572,7 @@ mod windows_player {
         let lighting_path = lighting_path_override
             .or(mounted.lighting_path)
             .unwrap_or(mounted.entry.lighting_path());
+        let sun_cascades = mounted.entry.sun_cascades();
         let library = mounted.library;
         let mut device = unsafe { open_device(None) }?;
         log::info!(target: "falx::rhi", "Native graphics adapter: {}", device.adapter_name());
@@ -1590,8 +1591,7 @@ mod windows_player {
             };
         }
         // Step one skeleton frame before async assets arrive to verify progressive fallback safety.
-        let mut pbr = PbrRenderer::default();
-        pbr.set_lighting_path(lighting_path);
+        let mut pbr = PbrRenderer::for_player(lighting_path, sun_cascades)?;
         log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
         let skeleton_frame = app.frame(0.0)?;
         let (pre, evict) = app.take_frame_gpu_ops();

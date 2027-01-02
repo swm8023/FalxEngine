@@ -275,6 +275,18 @@ Intel Xe-LPG、Chromium 159、1280 × 720 离屏，使用 WebGPU 时间戳，预
 
 本次验收覆盖浏览器着色器采样。完整 Web 播放器从工程设置到屏幕的链路、Android 多级画面和整帧成本仍待实测。
 
+#### 级联阴影启动与多视图隔离
+
+[Web 本地与云玩法](../../engine/runtime/application/browser.rs)、[Windows 窗口与离屏](../../engine/launchers/native/native_launcher.rs)和 [Android Surface 创建与重建](../../engine/launchers/android/android_launcher.rs)均将工程请求传给渲染器。旧包缺少配置时恢复单级、100 米、过渡比例 0.1。普通场景、分区地图和运行时换场沿用工程值。
+
+[视图路由](../../engine/runtime/application/systems.rs)按抽取出的世界与相机键区分主场景、Play 和资产预览。主场景及 Play 使用工程请求，模型、材质和 UI 预览保持单级。[共享渲染器](../../engine/runtime/render/pipeline/pipeline.rs)按视图比较请求与实际级数，切级只重置相关历史。连续帧、相同请求、视图重排和持续降级均可复用历史。直接调用 `set_sun_cascades` 和 `draw` 的入口保留。
+
+宿主可在同一次 `BrowserState` 借用中读写设置。当前主相机和请求尚无有效提交时返回 `None`，没有方向阴影时返回 `Some(0)`，有阴影时返回实际的 1、2 或 4 级。旧库或设备容量引起的降级不会覆盖工程请求。
+
+主管复跑 36 项 Release 定向测试，另用同一份启用 `native-editor` 的测试程序跑完渲染和应用模块 254 项，均通过，两组有重叠。[启动与多视图用例](../../engine/runtime/render/pipeline/tests/csm.rs)使用内存工程和模拟设备，覆盖六视图混排、只绘制次相机、跳帧、失败提交、重载及主世界切换。Web 本地、Web 云玩法、Windows DX12、Windows Vulkan、Windows 编辑器和 Android ARM64 六组编译检查通过。
+
+编辑器面板、撤销和保存仍待接入。本轮没有启动整包、窗口或云服务，也没有在真机上复测 Android 生命周期、多级画面或帧耗。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。

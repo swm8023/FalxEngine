@@ -21,7 +21,7 @@ use falx_runtime::{
     foundation::{Error, Result, log},
     input::{InputEvent, KeyCode},
     render::{
-        Frame, LightingPath,
+        Frame, LightingPath, SunCascades,
         pbr::{PbrRenderer, PbrShaders},
         render_frame,
     },
@@ -439,6 +439,7 @@ impl Surface {
     fn new(
         window: NativeWindow,
         lighting_path: LightingPath,
+        sun_cascades: SunCascades,
         present_mode: PresentMode,
         rhi_present_tx: &Sender<(PresentMode, Vec<PresentMode>)>,
     ) -> Result<Self> {
@@ -461,8 +462,7 @@ impl Surface {
             applied,
             supported
         );
-        let mut pbr = PbrRenderer::default();
-        pbr.set_lighting_path(lighting_path);
+        let pbr = PbrRenderer::for_player(lighting_path, sun_cascades)?;
         log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
         Ok(Self {
             pbr,
@@ -541,6 +541,7 @@ fn render_loop(
     workers: &Workers,
     library: &ShaderLibraryV2,
     lighting_path: LightingPath,
+    sun_cascades: SunCascades,
     initial_present_mode: PresentMode,
     mut resumed: bool,
 ) -> Result<()> {
@@ -636,6 +637,7 @@ fn render_loop(
             surface = Some(Surface::new(
                 window,
                 lighting_path,
+                sun_cascades,
                 desired_present_mode,
                 &workers.rhi_present_tx,
             )?);
@@ -1017,6 +1019,7 @@ fn run(app: &AndroidApp) -> Result<()> {
     let lighting_path = mounted
         .lighting_path
         .unwrap_or(mounted.entry.lighting_path());
+    let sun_cascades = mounted.entry.sun_cascades();
     let window_cfg = mounted.entry.window_config();
     let initial_present_mode = window_cfg.present_mode;
     let mut mounted = mounted;
@@ -1027,6 +1030,7 @@ fn run(app: &AndroidApp) -> Result<()> {
         &workers,
         &library,
         lighting_path,
+        sun_cascades,
         initial_present_mode,
         resumed,
     );
