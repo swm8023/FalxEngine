@@ -580,9 +580,21 @@ fn post_process_limits_and_quality_toggles_gate_final_view_after_overrides() {
         },
     );
     for s in [ortho.settings, no_depth.settings] {
-        assert!(!s.taa && !s.ssr && !s.dof && !s.fog && !s.motion_blur);
+        assert!(!s.taa && !s.ssr && !s.dof && !s.motion_blur);
         assert!(s.bloom);
     }
+    assert!(ortho.settings.fog && !no_depth.settings.fog);
+    assert!(!ortho.adjustments.iter().any(|a| a.fields.contains(&"fog")));
+    for restriction in [
+        ViewLimits { android: true, ..normal },
+        ViewLimits { sampled_depth: false, ..normal },
+        ViewLimits { bypass: true, ..normal },
+    ] {
+        let out = view(&quality, ViewLimits { orthographic: true, ..restriction });
+        assert!(!out.settings.fog);
+        assert!(out.adjustments.iter().any(|a| a.fields.contains(&"fog")));
+    }
+    assert!(snaps[POST_FOG].read(post.fog.fog).unwrap());
     assert!(ortho.settings.ao && !no_depth.settings.ao);
     assert_eq!(
         (

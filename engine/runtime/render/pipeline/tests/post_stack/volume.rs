@@ -137,6 +137,83 @@ fn volume_post_depth_fallback_precedes_warmup_and_keeps_adaptation() {
 }
 
 #[test]
+#[cfg(not(target_os = "android"))]
+fn volume_post_orthographic_fog_requires_both_depth_formats() {
+    use crate::{
+        application::Application,
+        environment::render_params::PostProcessSlots,
+        fileloader::cooked::{LightData, LightKind, SceneAsset},
+        foundation::WorldId,
+        scene::Light,
+        volume::VolumeTarget,
+    };
+    let mut app = Application::default();
+    app.load_scene_asset(&SceneAsset::default(), 160, 80).unwrap();
+    app.set_camera(CameraPose {
+        eye: [0., 0., 2.],
+        look_at: [0.; 3],
+        ..Default::default()
+    })
+    .unwrap();
+    app.set_orthographic_height(Some(10.)).unwrap();
+    let initial = app.frame(0.).unwrap();
+    assert!(!initial.pbr_passes[0].post_process.fog);
+    {
+        let world = app.worlds.get_mut(&WorldId(1)).unwrap();
+        world.ecs.spawn(Light(LightData {
+            kind: LightKind::Point,
+            cast_shadow: true,
+            ..Default::default()
+        }));
+        let slots = PostProcessSlots::new(world.volumes().table().unwrap()).unwrap();
+        let mut commands = world.volume_commands();
+        let handle = commands
+            .acquire(Default::default(), VolumeTarget::World, "mist", 1, 1.)
+            .unwrap();
+        commands.set(handle, slots.fog.fog, true).unwrap();
+        commands.set(handle, slots.fog.fog_local, 1.).unwrap();
+        commands.set(handle, slots.fog.fog_distance, 4.).unwrap();
+    }
+    let mut frame = app.frame(0.).unwrap();
+    assert_eq!(frame.pbr_passes[0].orthographic_height, Some(10.));
+    let settings = frame.pbr_passes[0].post_process;
+    assert!(settings.fog && settings.fog_local > 0.);
+    let lib = stack_library();
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_lighting_path(LightingPath::Forward);
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    // The device applies its limits after Volume extraction. Both depth
+    // resources are needed even when only the local light casts shadows.
+    for missing in [
+        None,
+        Some(gfx::Format::Depth24PlusStencil8),
+        Some(gfx::Format::Depth32Float),
+        None,
+    ] {
+        device.no_sampled_format = missing;
+        assert!(
+            renderer
+                .draw(&mut device, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        device.validate_last_submission_bind_groups().unwrap();
+        let g = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let supported = missing.is_none();
+        assert_eq!(renderer.post_warning().is_none(), supported);
+        for name in ["PrePassDepth", "FogScatter", "FogLocalScatter", "FogComposite"] {
+            let active = g.passes.iter().any(|p| p.name == name && p.exec_order.is_some());
+            assert_eq!(active, supported, "{name} with missing {missing:?}");
+        }
+        assert_eq!(samples(&g, "FogScatter", "SceneDepth"), supported);
+        assert_eq!(samples(&g, "FogLocalScatter", "ShadowAtlas"), supported);
+        assert_eq!(samples(&g, "FogComposite", "Post_local_scatter"), supported);
+        assert_eq!(frame.pbr_passes[0].post_process, settings);
+        frame.number += 1;
+    }
+}
+
+#[test]
 fn android_view_keeps_color_passes_without_depth_or_history() {
     let mut pass = make_test_pass(1, 10, false, false);
     let settings = PostProcessSettings {

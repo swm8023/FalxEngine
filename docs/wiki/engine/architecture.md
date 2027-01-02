@@ -330,7 +330,7 @@ TAA 在曝光和调色之前处理场景线性 HDR 颜色。启用后处理时�
 | `FogLocalScatter` | 仅有参与灯时运行 `post_local_scatter`，宽高各约四分之一。复用主视图、深度与阴影图集。有分块灯表时取完整视锥掩码 `LightTiles.y`，避免用不透明表面的深度范围排除空中的灯。无灯表时直接遍历筛选后的灯掩码 |
 | `FogComposite` | 有局部散射时用 `post_fog_local` 按路径深度加权上采样，与原雾一并合成。无参与灯或缺少任一新增角色时沿用 `post_fog`，不分配局部散射纹理 |
 
-[雾着色器](../../../engine/assets/shaders/system/post_atmosphere.wesl)用 `fog_ray` 统一计算阳光散射、局部灯散射、消光和室外雾的路径。透视射线从相机出发。直接提交正交 `PbrPass` 时，按像素还原相机平面上的起点，沿平行射线计算路径。[标准编辑视图](../../../engine/runtime/application/systems.rs)切到正交时仍会关闭雾。
+[雾着色器](../../../engine/assets/shaders/system/post_atmosphere.wesl)用 `fog_ray` 统一计算阳光散射、局部灯散射、消光和室外雾的路径。透视射线从相机出发。正交投影按像素还原相机平面上的起点，沿平行射线计算路径。[标准主视图](../../../engine/runtime/application/systems.rs)在正交投影下也遵循 Volume 的 `fog` 开关，默认关闭。[视图限制](../../../engine/runtime/environment/render_params/view.rs)在 Android 兼容模式或缺少可采样深度时关闭雾。项目旁路和预览仍跳过雾通道。[正交深度回退](../../../engine/runtime/render/pipeline/tests/post_stack/volume.rs)和 [Vulkan 像素回归](../../../engine/tools/shader-build/tests/orthographic_fog.rs)分别覆盖设备限制和路径长度。
 
 启用室外雾且设置环境探针盒时，[盒内路径](../../../engine/assets/shaders/include/post_common.wesl)只从盒内起点积分到首个盒壁或可见表面。`fog_distance` 限制室内积分距离，不把超出距离的室内部分算作室外雾。局部散射再将路径裁到灯的影响球和聚光锥内，沿有效区间取 8 个等角度样本并查询阴影。
 
@@ -349,7 +349,7 @@ Shader 与材质 2.0 彻底移除 1.0 固定 816 字节材质缓冲、`layer_tex
 
 [视口导航](../../../engine/editor/ui/src/core/navigation.ts)按标签页和漫游状态分配输入。在场景视口内按住右键时，视口捕获当前指针，松开右键即结束漫游。只有工具栏的「锁定漫游」按钮会请求 Pointer Lock。场景漫游期间 WASD 和 Q/E 控制相机，退出漫游后 Q/W/E/R 切换编辑工具。
 
-[标准视图](../../../engine/editor/web/projection.rs)记录切换前的透视机位和临时正交高度。切换视图、缩放或聚焦均不修改场景相机。正交模式临时跳过景深、TAA、SSR、雾和运动模糊等效果，回到透视视图后沿用工程设置。
+[标准视图](../../../engine/editor/web/projection.rs)记录切换前的透视机位和临时正交高度。切换视图、缩放或聚焦均不修改场景相机。正交模式保留局部雾开关，临时跳过景深、TAA、SSR、运动模糊、浮尘和室外雾，回到透视视图后沿用工程设置。
 
 [拾取、轮廓绘制](../../../engine/editor/viewport.rs)和[视口辅助绘制](../../../engine/editor/ui/src/core/sceneTools.ts)共用无抖动的视图投影矩阵和运行时世界变换。拾取先用包围盒排除候选，再求最近的可见网格三角形交点。轮廓显示选中网格的投影，复杂度超出预算时退回包围盒。变换手柄和属性面板拖动都先预览，松手后才写入场景并记录一次撤销。
 

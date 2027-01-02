@@ -105,9 +105,13 @@ impl ViewPostProcess {
         if limits.android || limits.orthographic || !limits.sampled_depth {
             s.taa = false;
             s.ssr = false;
-            s.fog = false;
             s.dof = false;
             s.motion_blur = false;
+        }
+        // fog_ray reconstructs a parallel ray per pixel in orthographic views.
+        // Keep the sampled fog switch unless the platform or depth path forbids it.
+        if limits.android || !limits.sampled_depth {
+            s.fog = false;
         }
         if limits.android {
             // Keep the color and final passes. The sky has its own LUTs and
@@ -142,7 +146,6 @@ impl ViewPostProcess {
                 fields: &[
                     "taa",
                     "ssr",
-                    "fog",
                     "dof",
                     "motion_blur",
                     "dust_intensity",

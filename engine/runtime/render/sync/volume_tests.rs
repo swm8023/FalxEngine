@@ -264,7 +264,10 @@ fn volume_post_per_camera_anchor_and_per_view_lens_follow_current_weather() {
     assert_eq!(released[2].orthographic_height, Some(4.));
     let ortho = released[2].post_process;
     assert_eq!(ortho.ao, !android);
-    assert!(!ortho.dof && !ortho.taa && !ortho.fog);
+    assert!(!ortho.dof && !ortho.taa);
+    assert_eq!(ortho.fog, !android);
+    assert_eq!(ortho.fog, released[0].post_process.fog);
+    assert_eq!(ortho.fog_density, released[0].post_process.fog_density);
     app.set_post_process(MAIN, quality, true).unwrap();
     assert!(
         app.frame(0.)
@@ -300,6 +303,7 @@ fn volume_post_projection_cut_is_local_and_quality_settings_stay_live() {
     let after = app.frame(0.).unwrap().pbr_passes;
     assert_ne!(after[0].view_key, before[0].view_key);
     assert_eq!(after[1].view_key, before[1].view_key);
+    assert!(!after[0].post_process.fog && !after[1].post_process.fog);
     let expected_mobile = PostProcessSettings {
         history_weight: 0.75,
         ao_full_res: true,
