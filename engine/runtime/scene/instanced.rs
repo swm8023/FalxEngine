@@ -1,9 +1,14 @@
 //! Runtime batch owner. Its child entities use the normal MeshRenderer hooks,
 //! propagation, change ticks, extraction, streaming and generation checks.
+use super::streaming::lod_cut::{
+    Lod,
+    rules::{LodRuleTable, RuleEdit},
+};
 use super::{
     CellMembership, MeshDescriptors, MeshHandle, MeshRenderer, Pose, Visibility, WorldTransform,
     components::MeshRendererSpec,
 };
+use crate::fileloader::world_format::cell_codec::RuleTableEntry;
 use crate::{
     ecs::{ChildOf, Component, EcsWorld, Entity, lifecycle::HookContext, world::DeferredWorld},
     foundation::{Error, Result, ensure},
@@ -79,6 +84,18 @@ impl InstancedMeshRenderer {
             .ok_or_else(|| Error("missing instance owner".into()))?;
         let (model, spec) = (batch.model, batch.spec.clone());
         let membership = world.get::<CellMembership>(owner).copied();
+        // Compile once for the entire add operation. Use the caller's model
+        // handle so default edits reach both ordinary and explicit instances.
+        let definition = world
+            .resource::<MeshDescriptors>()
+            .get(model)
+            .ok_or_else(|| Error("stale instance model".into()))?;
+        let defaults = &definition.lod;
+        let managed = definition.levels.len() > 1 || defaults.lod_range.is_some();
+        let max_range = defaults.lod_range.unwrap_or(f32::MAX);
+        let rule = (!defaults.thresholds.is_empty())
+            .then(|| RuleTableEntry::from_defaults(defaults).compile())
+            .transpose()?;
         let mut added = Vec::with_capacity(values.len());
         for &(pose, visible) in values {
             let mut child = world.spawn((
@@ -98,6 +115,20 @@ impl InstancedMeshRenderer {
                     world.despawn(item);
                 }
                 return Err(e);
+            }
+            if managed {
+                world.entity_mut(id).insert(Lod::single(max_range, 1.));
+                if let Some(rule) = &rule {
+                    world
+                        .get_resource_or_init::<LodRuleTable>()
+                        .queue(RuleEdit::Mount {
+                            entity: id,
+                            source: model.rule_source(),
+                            rule: rule.clone(),
+                            max_range,
+                            scale: 1.,
+                        });
+                }
             }
         }
         Ok(added)
@@ -162,6 +193,8 @@ mod tests {
         let ordinary = w.spawn_empty().id();
         MeshRenderer::install(&mut w, ordinary, model, spec).unwrap();
         let ids = InstancedMeshRenderer::add(&mut w, owner, &[(Pose::default(), true); 2]).unwrap();
+        assert_eq!(w.get::<Lod>(ids[0]).unwrap().max_range(), 300.);
+        assert!(w.contains_resource::<LodRuleTable>());
         let pose = Pose {
             scale: [-1., 2., 1.],
             ..Default::default()

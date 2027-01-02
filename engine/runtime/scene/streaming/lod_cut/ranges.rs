@@ -24,13 +24,14 @@ pub(crate) struct Inputs<'w, 's> {
         Entity,
         (
             With<Lod>,
-            With<FixedBounds>,
-            Or<(
-                Changed<CellMembership>,
-                Changed<FixedBounds>,
-                Changed<WorldBounds>,
-            )>,
+            Or<(Changed<CellMembership>, Changed<FixedBounds>)>,
         ),
+    >,
+    motion: Query<
+        'w,
+        's,
+        (Entity, Ref<'static, WorldBounds>),
+        (With<Lod>, With<CellMembership>, Changed<WorldBounds>),
     >,
     left: RemovedComponents<'w, 's, CellMembership>,
     mirrors: Query<'w, 's, Entity, With<crate::scene::PlanarReflection>>,
@@ -43,6 +44,8 @@ pub(crate) struct DemandRanges {
     rows: HashMap<Entity, usize>,
     legacy: Vec<Entity>,
     segments: Vec<Segment>,
+    moving: HashSet<Entity>,
+    next: HashSet<Entity>,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -144,7 +147,17 @@ impl DemandRanges {
             }
             return None;
         }
+        self.next.clear();
+        self.next.extend(
+            inputs
+                .motion
+                .iter()
+                .filter_map(|(e, b)| (!b.is_added()).then_some(e)),
+        );
+        let mobility_changed = self.moving != self.next;
+        std::mem::swap(&mut self.moving, &mut self.next);
         let rebuild = !self.active
+            || mobility_changed
             || self.count != stats.lod_scanned
             || work.refresh
             || left
@@ -175,7 +188,9 @@ impl DemandRanges {
                     self.legacy.push(entity);
                     continue;
                 };
-                let fixed = fixed && bounds.center.is_finite();
+                let fixed = (fixed || cell.is_some())
+                    && !self.moving.contains(&entity)
+                    && bounds.center.is_finite();
                 let resident = policy.copied() == Some(AssetLoadMode::AlwaysResident);
                 let key = (
                     fixed,

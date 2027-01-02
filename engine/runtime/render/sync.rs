@@ -395,16 +395,12 @@ fn mesh_proxy(
         .get_resource::<MeshDescriptors>()
         .and_then(|t| t.get(renderer.handle()));
     let binding = ecs.get::<MeshBinding>(entity);
-    let fixed = ecs
-        .get::<crate::scene::streaming::lod_cut::FixedBounds>(entity)
-        .is_some();
     let source = super::driven::lod::Source {
-        cell: if fixed {
-            ecs.get::<crate::scene::streaming::CellMembership>(entity)
-                .map(|c| c.0.0)
-        } else {
-            None
-        },
+        // CellMembership exists on ordinary single-tier meshes as well.
+        // FixedBounds describes the LOD reference, not render mobility.
+        cell: ecs
+            .get::<crate::scene::streaming::CellMembership>(entity)
+            .map(|c| c.0.0),
         model: renderer.handle().rule_source(),
         cluster_disabled: definition.is_some_and(|d| !d.cluster_rendering),
         center: ecs
@@ -502,6 +498,7 @@ pub struct ScenePrimitive {
     pub world_extent: [f32; 3],
     pub bounds_valid: bool,
     pub bounds_mesh_version: u64,
+    moving: bool,
     pub desc: MeshProxyDesc,
 }
 
@@ -555,7 +552,13 @@ impl ScenePrimitive {
     ) -> crate::render::pbr::PbrDrawItem {
         materials.clone_from(&self.desc.materials);
         crate::render::pbr::PbrDrawItem {
-            source: self.desc.source.clone(),
+            source: {
+                let mut source = self.desc.source.clone();
+                if self.moving || self.desc.skin.is_some() || self.desc.morph.is_some() {
+                    source.cell = None;
+                }
+                source
+            },
             skin: self.desc.skin.clone(),
             skin_mode: self.desc.skin_mode,
             morph: self.desc.morph.clone(),
@@ -617,6 +620,7 @@ pub struct RenderScene {
     pub assets: AssetStore,
     last_assets_id: usize,
     last_mesh_generation: u64,
+    moving: Vec<Entity>,
     cached_ranges: Option<std::sync::Arc<super::driven::ranges::Ranges>>,
     cached_draw_items: Option<std::sync::Arc<[crate::render::pbr::PbrDrawItem]>>,
 }
@@ -637,6 +641,7 @@ impl RenderScene {
             assets,
             last_assets_id,
             last_mesh_generation: 0,
+            moving: Vec::new(),
             cached_ranges: None,
             cached_draw_items: None,
         }
@@ -707,11 +712,23 @@ impl RenderScene {
             self.last_mesh_generation = 0;
             primitives_changed = true;
         }
+        // Only entities that actually moved leave static Cell filtering.
+        // Rejoining a stationary Cell recomputes both bounds from current data.
+        for e in self.moving.drain(..) {
+            if let Some(&slot) = self.entity_to_slot.get(&e) {
+                self.primitives[slot as usize].moving = false;
+                primitives_changed = true;
+            }
+        }
         for t in delta.transforms {
             self.transforms.insert(t.entity, t.model);
             if let Some(&slot) = self.entity_to_slot.get(&t.entity)
                 && let Some(prim) = self.primitives.get_mut(slot as usize)
             {
+                if prim.model != t.model && prim.desc.source.cell.is_some() {
+                    prim.moving = true;
+                    self.moving.push(t.entity);
+                }
                 if prim.model.matrix3 != t.model.matrix3 {
                     prim.normal_to_world = None;
                 }
@@ -743,6 +760,7 @@ impl RenderScene {
                             world_extent: [0.0; 3],
                             bounds_valid: false,
                             bounds_mesh_version: 0,
+                            moving: false,
                             desc,
                         };
                         prim.refresh_bounds(&self.assets);
@@ -1198,10 +1216,12 @@ mod tests {
     fn draw_items_snapshot_reuses_arc_on_static_frames_and_invalidates_on_change() {
         let mut world = World::new(WorldId(2));
         let assets = AssetStore::default();
+        use crate::fileloader::world_format::CellId;
+        use crate::scene::CellMembership;
         let mesh_uid = AssetUid::deterministic("test.sync", "snap_box");
         let mesh_h = assets.upsert_mesh(mesh_uid, Arc::new(test_mesh([-0.5; 3], [0.5; 3])));
 
-        let e1 = world.ecs.spawn_empty().id();
+        let e1 = world.ecs.spawn(CellMembership(CellId(9))).id();
         world.ecs.try_insert_component(e1, Pose::default()).unwrap();
         let mut spec = crate::scene::components::MeshRendererSpec::new(mesh_h.uid);
         spec.render_layer_mask = 1;
@@ -1214,6 +1234,7 @@ mod tests {
             .unwrap();
         let snap1 = scene.draw_items_snapshot();
         assert_eq!(snap1.len(), 1);
+        assert_eq!(snap1[0].source.cell, Some(9));
 
         // Static empty delta -> exact same Arc pointer reused (0 rebuild / 0 clone).
         scene
@@ -1251,6 +1272,17 @@ mod tests {
         let snap4 = scene.draw_items_snapshot();
         assert_eq!(snap4.as_ptr(), storage);
         assert_eq!(snap4[0].world_center, [5.0, 0.0, 0.0]);
+        assert_eq!(snap4[0].source.cell, None);
+        world.ecs.entity_mut(e1).insert(CellMembership(CellId(12)));
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        assert_eq!(scene.draw_items_snapshot()[0].source.cell, Some(12));
+        world.ecs.entity_mut(e1).remove::<CellMembership>();
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        assert_eq!(scene.draw_items_snapshot()[0].source.cell, None);
         assert_eq!(snap2[0].world_center, [0.0, 0.0, 0.0]);
     }
 
