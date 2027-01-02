@@ -44,6 +44,7 @@ fn screen_reflection(
     n: vec3<f32>,
     r: vec3<f32>,
     roughness: f32,
+    receiver: vec2<i32>,
 ) -> vec4<f32> {
     let miss = vec4<f32>(0.0);
     let fade = (1.0 - smoothstep(0.14, 0.46, roughness)) * view.reflection.w;
@@ -58,42 +59,59 @@ fn screen_reflection(
     let bias = clamp(start.w * 0.0011, 0.0012, 0.014);
     let origin = start + view.view_projection * vec4<f32>(n * bias, 0.0);
     let direction = view.view_projection * vec4<f32>(r, 0.0);
+    // Clip the last stride to the viewport instead of losing an in-bounds
+    // crossing. Stay 1/128 pixel inside to guard against projection roundoff.
+    let limit = vec2<f32>(1.0) - vec2<f32>(1.0 / 64.0) / dimensions;
+    let side = sign(direction.xy * origin.w - origin.xy * direction.w);
+    let travel = (origin.w * limit - side * origin.xy)
+        / max(side * direction.xy - direction.w * limit, vec2<f32>(1e-7));
+    let end_t = min(reach, min(travel.x, travel.y));
+    if (end_t <= 0.0) {
+        return miss;
+    }
     var last_t = 0.0;
     var low = 0.0;
     var high = 0.0;
+    var residual = 0.0;
     var found = false;
     var uv = vec2<f32>(0.0);
     let stride = max(0.006, min(0.036, 0.0035 * start.w));
     let depth_end = vec2<i32>(dimensions) - 1;
     for (var i = 0; i < 26; i += 2) {
-        let t0 = min(reach, last_t * 1.258 + stride);
-        let t1 = min(reach, t0 * 1.258 + stride);
+        let t0 = min(end_t, last_t * 1.258 + stride);
+        let t1 = min(end_t, t0 * 1.258 + stride);
         let c0 = origin + direction * t0;
         let c1 = origin + direction * t1;
         let uv0 = c0.xy / max(c0.w, near) * vec2<f32>(0.5, -0.5) + 0.5;
         let uv1 = c1.xy / max(c1.w, near) * vec2<f32>(0.5, -0.5) + 0.5;
-        let d0 = textureLoad(depth_tex, clamp(vec2<i32>(uv0 * dimensions), vec2<i32>(0), depth_end), 0);
-        let d1 = textureLoad(depth_tex, clamp(vec2<i32>(uv1 * dimensions), vec2<i32>(0), depth_end), 0);
+        let p0 = clamp(vec2<i32>(uv0 * dimensions), vec2<i32>(0), depth_end);
+        let p1 = clamp(vec2<i32>(uv1 * dimensions), vec2<i32>(0), depth_end);
+        let d0 = textureLoad(depth_tex, p0, 0);
+        let d1 = textureLoad(depth_tex, p1, 0);
         let s0 = c0.w - near * far / mix(far, near, d0);
         let s1 = c1.w - near * far / mix(far, near, d1);
         if (c0.w <= near || any(abs(uv0 - 0.5) >= vec2<f32>(0.5))) {
             return miss;
         }
-        let first = s0 > bias;
-        if (!first && (t0 >= reach || c1.w <= near || any(abs(uv1 - 0.5) >= vec2<f32>(0.5)))) {
+        // Subpixel steps can still read the receiver's own depth.
+        let first = s0 > bias && any(p0 != receiver);
+        if (!first && (t0 >= end_t || c1.w <= near || any(abs(uv1 - 0.5) >= vec2<f32>(0.5)))) {
             return miss;
         }
-        if (first || s1 > bias) {
+        if (first || (s1 > bias && any(p1 != receiver))) {
             low = select(t0, last_t, first);
             high = select(t1, t0, first);
-            if (select(s1, s0, first) >= clamp(1.75 * (high - low), 0.042, 0.38)) {
+            // Coarse overshoot can exceed the thickness cap even on a flat
+            // wall. Reject large discontinuities now, apply the cap after refinement.
+            residual = select(s1, s0, first);
+            if (residual >= max(1.75 * (high - low), 0.042)) {
                 return miss;
             }
             uv = select(uv1, uv0, first);
             found = true;
             break;
         }
-        if (t1 >= reach || t1 * roughness * roughness >= 0.17) {
+        if (t1 >= end_t || t1 * roughness * roughness >= 0.17) {
             return miss;
         }
         last_t = t1;
@@ -102,19 +120,26 @@ fn screen_reflection(
         return miss;
     }
     let coarse_edge = min(uv, vec2<f32>(1.0) - uv);
+    // A clipped endpoint describes the viewport, not the hit's overshoot.
+    // Fade out that correction over the last stride to avoid a second edge ramp.
+    let coarse_weight = smoothstep(0.0, high - low, end_t - high);
     for (var i = 0; i < 4; i++) {
         let mid = (low + high) * 0.5;
         let clip = origin + direction * mid;
         let q = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
-        let depth = textureLoad(depth_tex, clamp(vec2<i32>(q * dimensions), vec2<i32>(0), depth_end), 0);
-        if (clip.w - near * far / mix(far, near, depth) > bias) {
+        let pixel = clamp(vec2<i32>(q * dimensions), vec2<i32>(0), depth_end);
+        let depth = textureLoad(depth_tex, pixel, 0);
+        let difference = clip.w - near * far / mix(far, near, depth);
+        if (difference > bias && any(pixel != receiver)) {
+            residual = difference;
             uv = q;
             high = mid;
         } else {
             low = mid;
         }
     }
-    if (high * roughness * roughness >= 0.17 || high <= bias * 1.8 || high >= reach) {
+    if (residual >= clamp(1.75 * (high - low), 0.042, 0.38)
+        || high * roughness * roughness >= 0.17 || high <= bias * 1.8 || high >= reach) {
         return miss;
     }
     let mv = textureLoad(velocity, clamp(vec2<i32>(uv * dimensions), vec2<i32>(0), depth_end), 0);
@@ -124,12 +149,12 @@ fn screen_reflection(
     let both = min(old_edge, hit_edge);
     let outward = saturate((old_edge - hit_edge) * dimensions - vec2<f32>(1.0));
     let inside_band = vec2<f32>(1.0) - smoothstep(vec2<f32>(0.0), vec2<f32>(0.048), hit_edge);
-    let gap = both - min(both, coarse_edge);
+    let gap = (both - min(both, coarse_edge)) * coarse_weight;
     let swept = min(gap, saturate(old_edge - hit_edge - gap));
     let band_t = saturate(hit_edge * (1.0 / 0.048));
     let midpoint = 2.0 * band_t * (vec2<f32>(1.0) - band_t);
     let edge = both - outward * (gap * inside_band + swept * (midpoint - inside_band));
-    if (mv.w < 0.5 || min(edge.x, edge.y) <= 0.0) {
+    if (mv.w < 0.5 || mv.z <= 0.0 || min(edge.x, edge.y) <= 0.0) {
         return miss;
     }
     let previous = textureLoad(history, clamp(vec2<i32>(old_uv * dimensions), vec2<i32>(0), depth_end), 0);
@@ -163,9 +188,10 @@ fn glossy_trace(
     r: vec3<f32>,
     roughness: f32,
     pixel: vec2<f32>,
+    receiver: vec2<i32>,
 ) -> vec4<f32> {
     if (roughness < 0.09) {
-        return screen_reflection(p, n, r, roughness);
+        return screen_reflection(p, n, r, roughness, receiver);
     }
     if (roughness >= 0.46) {
         return vec4<f32>(0.0);
@@ -181,7 +207,7 @@ fn glossy_trace(
     for (var i = 0; i < 3; i++) {
         let width = (0.34 + 0.59 * f32(i)) * roughness * roughness;
         let ray = unit_vector(r + (offset.x * u + offset.y * v) * width);
-        let res = screen_reflection(p, n, ray, roughness);
+        let res = screen_reflection(p, n, ray, roughness, receiver);
         sum += vec4<f32>(res.rgb, 1.0) * res.w;
         offset = turn * offset;
     }
@@ -219,7 +245,7 @@ fn post_ssr_trace(input: Screen) -> @location(0) vec4<f32> {
     let v = unit_vector(select(view.eye.xyz - world, -rows[2].xyz, all(rows[3].xyz == vec3<f32>(0.0))));
     let geom_n = reconstruct_geom_normal(depth_tex, coord, full_dims, params.inv_vp, world, depth, v, n);
     let reflected = reflect(-v, n);
-    return glossy_trace(world, geom_n, reflected, roughness, floor(input.position.xy));
+    return glossy_trace(world, geom_n, reflected, roughness, floor(input.position.xy), coord);
 }
 
 @pass(role(post_ssr_denoise), vertex(vertex_main), cull(none), depth_write(false))

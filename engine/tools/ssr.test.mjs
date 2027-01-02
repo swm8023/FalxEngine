@@ -7,8 +7,9 @@ import { compileFunction, createContext } from "node:vm";
 // the two UV lanes are independent and vec2<f32> constructors are splats.
 // Supply the two ray endpoints on either side of the depth refinement loop.
 function loadConfidence() {
-  const source = readFileSync(new URL("../assets/shaders/include/lighting.wesl", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../assets/shaders/system/post_ssr.wesl", import.meta.url), "utf8");
   const start = source.indexOf("fn screen_reflection(");
+  assert.ok(start >= 0, "post_ssr.wesl must define screen_reflection");
   const fn = source.slice(start, source.indexOf("\n}", start));
   function section(from, to) {
     const first = fn.indexOf(from);
@@ -22,7 +23,7 @@ function loadConfidence() {
   // All non-edge confidence factors are one for this valid smooth surface.
   const body = `
     "use strict";
-    const {min, abs} = Math;
+    const {min, max, abs} = Math;
     const any = x => x, splat = x => x;
     const saturate = x => Math.max(0, min(1, x));
     const mix = (a, b, t) => a + (b - a) * t;
@@ -30,7 +31,8 @@ function loadConfidence() {
       const t = saturate((x - a) / (b - a));
       return t * t * (3 - 2 * t);
     }
-    const miss = 0, fade = 1, error = 0, high = 1, reach = 5, roughness = 0.1, bias = 0.002;
+    const miss = 0, fade = 1, low = 0, high = 1, reach = 5, roughness = 0.1, bias = 0.002;
+    const end_t = end ?? reach;
     function axis(i) {
       const dimensions = size[i], mv = {xy: hit[i] - history[i]};
       const c0 = {w: 1}, near = .01, uv0 = endpoint[i], found = true;
@@ -41,12 +43,16 @@ function loadConfidence() {
       ${section("let old_uv", "if (mv.w")}
       return edge;
     }
-    const edge = {x: axis(0), y: axis(1)}, mv = {w: valid};
+    const edge = {x: axis(0), y: axis(1)}, mv = {w: valid, z: projectedDepth ?? 1};
     ${section("if (mv.w", "let previous")}
+    const previous = {a: historyDepth ?? 1};
+    ${section("let error =", "let confidence")}
     ${section("let confidence", "let radius")}
     return confidence;
   `;
-  return compileFunction(body.replaceAll("vec2<f32>", "splat"), ["hit", "history", "endpoint", "size", "valid"], {
+  return compileFunction(body.replaceAll("vec2<f32>", "splat"), [
+    "hit", "history", "endpoint", "size", "valid", "end", "projectedDepth", "historyDepth",
+  ], {
     parsingContext: createContext({}, { codeGeneration: { strings: false, wasm: false } }),
   });
 }
@@ -91,6 +97,35 @@ test("SSR requires both current and reprojected coverage, including opposite cor
   close(run([.988, .03], [.1, .976], [.97, .0001], size, 1), .15625);
   close(run([.98, .02], [.02, .98], [.9999, .0001], size, 1),
     run([.98, .02], [.98, .02], [.98, .02], size, 1));
+});
+
+test("SSR rejects invalid clip depth and fades mismatched history in view space", () => {
+  const at = (z, old) => run([.45, .6], [.57, .32], [.4, .5], [541, 1081], 1, 5, z, old);
+  for (const z of [.125, 1, 35]) {
+    close(at(z, z), 1);
+    for (const sign of [-1, 1]) {
+      close(at(z, z * (1 + sign * .008)), 1);
+      close(at(z, z * (1 + sign * .029)), .5);
+      close(at(z, z * (1 + sign * .051)), 0);
+    }
+  }
+  close(at(0, 0), 0);
+  close(at(-1, -1), 0);
+});
+
+test("SSR clipped endpoints leave the refined ramp intact and blend into normal strides", () => {
+  for (const uv of borders) {
+    const at = remaining => run(uv(.024), uv(.1), uv(.0001), [1920, 1080], 1, 1 + remaining);
+    close(at(0), .5);
+    close(at(1), at(2));
+    let last = at(0);
+    for (let i = 1; i <= 128; ++i) {
+      const next = at(i / 128);
+      assert.ok(next <= last && last - next < .005);
+      last = next;
+    }
+    assert.ok(last > 0 && last < .5);
+  }
 });
 
 test("SSR coarse-hit correction follows outward motion in pixels on the moving axis only", () => {
