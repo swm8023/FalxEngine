@@ -2,7 +2,7 @@
 //! graph with cycle detection & `lock_static_switches` enforcement, reverse parent->child dirty
 //! invalidation, ghost-texture cleanup, glTF->2.0 conversion, and lossless 1.0->2.0 migration.
 
-use crate::legacy_v1_toml::{LEGACY_IDENTITY_UV, LegacyMaterialV1Data, MaterialToml};
+use crate::legacy_v1_toml::{LEGACY_IDENTITY_UV, LegacyMapSlot, LegacyMaterialV1Data, MaterialToml};
 use crate::meta::TextureType;
 use crate::registry::AssetRegistry;
 use crate::store::WorkspaceStore;
@@ -28,6 +28,138 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const MATERIAL_TOML_SCHEMA_V2: u32 = MATERIAL_V2_VERSION;
+
+const LAYER_MAPS: &str = "USE_EXTENSION_MAPS";
+const COAT_MAPS: [&str; 2] = ["coat_map", "coat_roughness_map"];
+const GLASS_MAPS: [&str; 2] = ["transmission_map", "thickness_map"];
+
+fn is_layer_map(slot: &str) -> bool {
+    COAT_MAPS.contains(&slot) || GLASS_MAPS.contains(&slot)
+}
+
+// Check the source before conversion flattens the UVs into one shared transform.
+// Embedded glTF images still have indices instead of UIDs at this stage.
+pub(crate) fn check_layer_sources(
+    mat: &LegacyMaterialV1Data,
+    embedded: bool,
+) -> Result<Vec<LegacyMapSlot>> {
+    use LegacyMapSlot::*;
+    let mut active = Vec::new();
+    let Some(pbr) = mat.pbr.as_deref() else {
+        return Ok(active);
+    };
+    if pbr.unlit || mat.shader != builtin_uids::lit_shader() {
+        return Ok(active);
+    }
+    let base = pbr.maps.get(&Base).cloned().unwrap_or_default();
+    let transmission = mat.transmission.map_or(pbr.transmission, |t| t.amount);
+    for (&slot, info) in &pbr.maps {
+        if !embedded && info.texture.is_none() {
+            continue;
+        }
+        match slot {
+            Coat | CoatRoughness if mat.clearcoat > 0.0 => {
+                ensure(
+                    pbr.anisotropy <= 0.0
+                        && mat.sheen <= 0.0
+                        && pbr.sheen_color.iter().all(|&c| c <= 0.0),
+                    "StandardLit cannot combine a textured ClearCoat with Cloth or Anisotropic",
+                )?;
+            }
+            Transmission | Thickness if transmission > 0.0 => {}
+            _ => continue,
+        }
+        ensure(
+            info.uv == 0
+                && info.rotation == 0.0
+                && info.scale == base.scale
+                && info.offset == base.offset,
+            &format!(
+                "{slot:?} needs TEXCOORD_0 with StandardLit's shared UV scale/offset and no rotation"
+            ),
+        )?;
+        ensure(
+            info.wrap == [10497, 10497] && info.mag_filter == 9729 && info.min_filter == 9987,
+            &format!("StandardLit {slot:?} needs the shared linear repeat sampler"),
+        )?;
+        active.push(slot);
+    }
+    Ok(active)
+}
+
+fn layer_active(keywords: &BTreeMap<String, VariantValue>, slot: &str) -> bool {
+    if COAT_MAPS.contains(&slot) {
+        keywords.get("SHADING_MODEL") == Some(&VariantValue::Int(2))
+    } else {
+        GLASS_MAPS.contains(&slot)
+            && keywords.get("USE_TRANSMISSION") == Some(&VariantValue::Bool(true))
+    }
+}
+
+// Embedded glTF and extracted V2 materials must request exactly the same variant.
+// Derive after inheritance so a child can clear the last texture with a null override.
+fn sync_layer_maps(
+    keywords: &mut BTreeMap<String, VariantValue>,
+    textures: &BTreeMap<String, Option<AssetUid>>,
+) {
+    if textures
+        .iter()
+        .any(|(slot, uid)| uid.is_some() && layer_active(keywords, slot))
+    {
+        keywords.insert(LAYER_MAPS.into(), VariantValue::Bool(true));
+    } else {
+        keywords.remove(LAYER_MAPS);
+    }
+}
+
+pub(crate) fn validate_lit_layers(mat: &ResolvedMaterialV2) -> Result<()> {
+    if mat.shader_uid != builtin_uids::lit_shader() || !mat.keywords.contains_key(LAYER_MAPS) {
+        return Ok(());
+    }
+    let keywords = &mat.keywords;
+    let base = [
+        "USE_BASE_COLOR_MAP",
+        "USE_NORMAL_MAP",
+        "USE_MR_MAP",
+        "USE_EMISSIVE_MAP",
+        "USE_DETAIL_MAP",
+    ]
+    .iter()
+    .filter(|&&k| keywords.get(k) == Some(&VariantValue::Bool(true)))
+    .count()
+        + usize::from(keywords.get("AO_SOURCE") == Some(&VariantValue::Int(2)));
+    // Both members of each enabled pair are statically bound, even when one uses white.
+    let layers = COAT_MAPS
+        .into_iter()
+        .chain(GLASS_MAPS)
+        .filter(|s| layer_active(keywords, s))
+        .count();
+    ensure(
+        base + layers <= 8,
+        &format!(
+            "StandardLit Forward Full needs {base} base + {layers} layer maps (limit 8). Pack AO into metallic-roughness or remove a base map"
+        ),
+    )?;
+    for (slot, image) in &mat.textures {
+        let Some(uid) = image else { continue };
+        if !layer_active(keywords, slot) {
+            continue;
+        }
+        ensure(
+            mat.samplers
+                .get(&format!("{slot}_sampler"))
+                .is_none_or(|s| *s == MaterialSamplerDesc::default()),
+            &format!("StandardLit {slot} needs the shared linear repeat sampler"),
+        )?;
+        for other in ["base_color_map", "emissive_map", "normal_map", "detail_map"] {
+            ensure(
+                mat.textures.get(other) != Some(&Some(*uid)),
+                &format!("StandardLit {slot} needs a linear mask image separate from {other}"),
+            )?;
+        }
+    }
+    Ok(())
+}
 
 fn default_schema_v2() -> u32 {
     MATERIAL_TOML_SCHEMA_V2
@@ -86,7 +218,14 @@ pub fn is_v2_material_toml(bytes: &[u8]) -> bool {
 impl MaterialTomlV2 {
     pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("{path}: {e}")))?;
-        let parsed: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
+        let mut parsed: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
+        if parsed.parent.is_some() {
+            for (slot, image) in &mut parsed.textures {
+                if is_layer_map(slot) && *image == Some(AssetUid::NIL) {
+                    *image = None;
+                }
+            }
+        }
         ensure(
             parsed.schema_version == MATERIAL_TOML_SCHEMA_V2,
             &format!("{path}: expected schema_version = 2"),
@@ -99,8 +238,23 @@ impl MaterialTomlV2 {
         Ok(parsed)
     }
 
+    fn cleared_layer_maps(&self) -> impl Iterator<Item = &String> {
+        self.textures.iter().filter_map(|(slot, image)| {
+            (self.parent.is_some() && image.is_none() && is_layer_map(slot)).then_some(slot)
+        })
+    }
+
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
-        crate::compact_toml::to_compact_toml_bytes(self, &["schema_version", "uid"])
+        // TOML has no null. An absent child key inherits the parent's texture,
+        // so encode an explicit layer unbind as a nil UID only on disk. Restore
+        // None in parse() before dependency collection or shader selection.
+        let mut wire = std::borrow::Cow::Borrowed(self);
+        for slot in self.cleared_layer_maps() {
+            wire.to_mut()
+                .textures
+                .insert(slot.clone(), Some(AssetUid::NIL));
+        }
+        crate::compact_toml::to_compact_toml_bytes(wire.as_ref(), &["schema_version", "uid"])
             .map_err(|e| Error(format!("serialize material v2 toml: {e}")))
     }
 
@@ -172,7 +326,11 @@ impl MaterialTomlV2 {
 
     /// Removes texture overrides whose binding slot is inactive under the resolved shader variant.
     pub fn clean_ghost_textures(&mut self, active_texture_names: &[&str]) -> Vec<String> {
-        let active: HashSet<String> = active_texture_names.iter().map(|s| (*s).to_owned()).collect();
+        let mut active: HashSet<String> =
+            active_texture_names.iter().map(|s| (*s).to_owned()).collect();
+        // Clearing the last layer image disables the pair. Dropping the explicit
+        // unbind at that point would re-enable the inherited image on reload.
+        active.extend(self.cleared_layer_maps().cloned());
         let mut asset = self.to_asset();
         let removed = asset.clean_inactive_texture_overrides(&active);
         self.textures = asset.texture_overrides;
@@ -195,7 +353,9 @@ pub fn record_v2_texture_usage(mat: &MaterialTomlV2, usages: &mut BTreeMap<Asset
         let lower = slot.to_ascii_lowercase();
         let usage = if lower.contains("normal") || lower.contains("detail") {
             TextureType::Normal
-        } else if lower.contains("metallic")
+        } else if (mat.shader.is_none_or(|shader| shader == builtin_uids::lit_shader())
+            && is_layer_map(&lower))
+            || lower.contains("metallic")
             || lower.contains("roughness")
             || lower.contains("mr_")
             || lower.contains("orm")
@@ -285,6 +445,26 @@ impl ShaderMaterialHints {
                     bind_keyword: Some("USE_DETAIL_MAP".into()),
                     required_keyword_eq: None,
                 },
+                ShaderTextureSlotHint {
+                    name: "coat_map".into(),
+                    bind_keyword: Some(LAYER_MAPS.into()),
+                    required_keyword_eq: Some(("SHADING_MODEL".into(), VariantValue::Int(2))),
+                },
+                ShaderTextureSlotHint {
+                    name: "coat_roughness_map".into(),
+                    bind_keyword: Some(LAYER_MAPS.into()),
+                    required_keyword_eq: Some(("SHADING_MODEL".into(), VariantValue::Int(2))),
+                },
+                ShaderTextureSlotHint {
+                    name: "transmission_map".into(),
+                    bind_keyword: Some(LAYER_MAPS.into()),
+                    required_keyword_eq: Some(("USE_TRANSMISSION".into(), VariantValue::Bool(true))),
+                },
+                ShaderTextureSlotHint {
+                    name: "thickness_map".into(),
+                    bind_keyword: Some(LAYER_MAPS.into()),
+                    required_keyword_eq: Some(("USE_TRANSMISSION".into(), VariantValue::Bool(true))),
+                },
             ]),
             default_keywords: BTreeMap::from([
                 ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(false)),
@@ -292,6 +472,7 @@ impl ShaderMaterialHints {
                 ("USE_MR_MAP".into(), VariantValue::Bool(false)),
                 ("USE_EMISSIVE_MAP".into(), VariantValue::Bool(false)),
                 ("USE_DETAIL_MAP".into(), VariantValue::Bool(false)),
+                (LAYER_MAPS.into(), VariantValue::Bool(false)),
                 ("AO_SOURCE".into(), VariantValue::Int(0)),
             ]),
             source_hash: None,
@@ -777,7 +958,7 @@ pub fn shader_material_hints_from_store(
 
 /// Strips undeclared ("ghost") texture overrides (and matching custom samplers) from a cooked
 /// `ResolvedMaterialV2` against the shader's declared `@material_texture` slots so dead glTF
-/// extended maps (e.g. `coat_map`, `transmission_map` on `StandardLit`) and stale cross-shader
+/// extended maps (e.g. `coat_normal_map` on `StandardLit`) and stale cross-shader
 /// slots are never packed into `.fcook` / `.fpak` dependencies or streamed at runtime.
 pub fn strip_ghost_textures_for_cook(
     resolved: &mut ResolvedMaterialV2,
@@ -789,7 +970,10 @@ pub fn strip_ghost_textures_for_cook(
     let declared_slots: HashSet<&str> = declared.iter().map(|s| s.name.as_str()).collect();
     let mut removed = Vec::new();
     resolved.textures.retain(|slot, _| {
-        if declared_slots.contains(slot.as_str()) {
+        let inactive_layer = resolved.shader_uid == builtin_uids::lit_shader()
+            && is_layer_map(slot)
+            && !layer_active(&resolved.keywords, slot);
+        if declared_slots.contains(slot.as_str()) && !inactive_layer {
             true
         } else {
             removed.push(slot.clone());
@@ -813,6 +997,13 @@ pub struct MaterialInheritanceGraph {
 }
 
 impl MaterialInheritanceGraph {
+    fn insert_legacy(&mut self, v1: MaterialToml, path: String, bytes: &[u8]) -> Result<()> {
+        let data = v1.to_legacy_data();
+        check_layer_sources(&data, false).map_err(|e| Error(format!("{path}: {e}")))?;
+        self.insert(v1.uid, path, convert_v1_material_data_to_v2(&data), bytes);
+        Ok(())
+    }
+
     /// Seeds built-in master materials (`/engine/materials/default` and `/engine/materials/default_unlit`)
     /// so user materials can inherit directly from built-in masters.
     pub fn with_builtins() -> Self {
@@ -859,8 +1050,7 @@ impl MaterialInheritanceGraph {
                     graph.insert(parsed.uid, path.clone(), parsed.to_asset(), bytes);
                 } else {
                     let v1 = MaterialToml::parse(path, bytes)?;
-                    let v2 = convert_v1_material_toml_to_v2(&v1);
-                    graph.insert(v2.uid, path.clone(), v2.to_asset(), bytes);
+                    graph.insert_legacy(v1, path.clone(), bytes)?;
                 }
             }
         }
@@ -878,8 +1068,7 @@ impl MaterialInheritanceGraph {
                     graph.insert(parsed.uid, path, parsed.to_asset(), &bytes);
                 } else {
                     let v1 = MaterialToml::parse(&path, &bytes)?;
-                    let v2 = convert_v1_material_toml_to_v2(&v1);
-                    graph.insert(v2.uid, path, v2.to_asset(), &bytes);
+                    graph.insert_legacy(v1, path, &bytes)?;
                 }
             }
         }
@@ -907,8 +1096,16 @@ impl MaterialInheritanceGraph {
         shader_locks_switches: impl Fn(AssetUid) -> bool,
     ) -> Result<ResolvedMaterialV2> {
         let shader_uid = self.root_shader_uid(uid)?;
-        let locked_by_shader = shader_locks_switches(shader_uid);
-        ResolvedMaterialV2::resolve_chain_with_options(
+        self.resolve_material(uid, default_render_state, shader_locks_switches(shader_uid))
+    }
+
+    fn resolve_material(
+        &self,
+        uid: AssetUid,
+        default_render_state: MaterialRenderState,
+        locked_by_shader: bool,
+    ) -> Result<ResolvedMaterialV2> {
+        let mut mat = ResolvedMaterialV2::resolve_chain_with_options(
             uid,
             default_render_state,
             locked_by_shader,
@@ -917,7 +1114,50 @@ impl MaterialInheritanceGraph {
                     .get(&id)
                     .ok_or_else(|| Error(format!("missing material {id} in inheritance chain")))
             },
-        )
+        )?;
+        if mat.shader_uid != builtin_uids::lit_shader() {
+            return Ok(mat);
+        }
+        let old = mat.keywords.get(LAYER_MAPS).cloned();
+        sync_layer_maps(&mut mat.keywords, &mat.textures);
+        // A texture override cannot implicitly enable a new variant below a lock.
+        // Clearing the last image under a locked, enabled pair retains white bindings.
+        if mat.lock_static_switches
+            && let Some(parent) = mat.parent_uid
+        {
+            let mut inherited = BTreeMap::new();
+            for id in self.inheritance_chain(parent)? {
+                let ancestor = &self.materials[&id];
+                for (slot, image) in &ancestor.texture_overrides {
+                    if layer_active(&mat.keywords, slot) {
+                        inherited.insert(slot, image);
+                    }
+                }
+                if locked_by_shader || ancestor.lock_static_switches {
+                    if inherited.values().any(|image| image.is_some()) {
+                        mat.keywords
+                            .insert(LAYER_MAPS.into(), VariantValue::Bool(true));
+                    } else {
+                        ensure(
+                            !mat.keywords.contains_key(LAYER_MAPS),
+                            &format!(
+                                "{uid}: cannot enable {LAYER_MAPS} under locked static switches"
+                            ),
+                        )?;
+                    }
+                    break;
+                }
+            }
+        }
+        if old.as_ref() != mat.keywords.get(LAYER_MAPS) {
+            mat.effective_compile_key = ResolvedMaterialV2::compute_compile_key(
+                mat.shader_uid,
+                &mat.keywords,
+                mat.render_state,
+            );
+        }
+        validate_lit_layers(&mat).map_err(|e| Error(format!("{uid}: {e}")))?;
+        Ok(mat)
     }
 
     /// Resolves `uid` using real per-shader `ShaderMaterialHints` (`default_render_state` and
@@ -929,16 +1169,8 @@ impl MaterialInheritanceGraph {
     ) -> Result<(ResolvedMaterialV2, ShaderMaterialHints)> {
         let shader_uid = self.root_shader_uid(uid)?;
         let hints = shader_hints(shader_uid);
-        let resolved = ResolvedMaterialV2::resolve_chain_with_options(
-            uid,
-            hints.default_render_state,
-            hints.lock_static_switches,
-            |id| {
-                self.materials
-                    .get(&id)
-                    .ok_or_else(|| Error(format!("missing material {id} in inheritance chain")))
-            },
-        )?;
+        let resolved =
+            self.resolve_material(uid, hints.default_render_state, hints.lock_static_switches)?;
         Ok((resolved, hints))
     }
 
@@ -983,6 +1215,17 @@ impl MaterialInheritanceGraph {
         let chain = self.inheritance_chain(uid)?;
         let mut h = Blake3::new();
         h.update(b"FLXMAT02-CHAIN\0");
+        // Recook only affected StandardLit chains whose maps were previously stripped.
+        if self.materials[&chain[0]].shader == Some(builtin_uids::lit_shader())
+            && chain.iter().any(|id| {
+                self.materials[id]
+                    .texture_overrides
+                    .keys()
+                    .any(|s| is_layer_map(s))
+            })
+        {
+            h.update(b"StandardLit-layer-maps-v1\0");
+        }
         for id in chain {
             let hash = self
                 .raw_hashes
@@ -1294,7 +1537,8 @@ pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAsse
                 ]),
             );
         }
-        // Preserve extended glTF texture slots & custom sampler / UV settings losslessly.
+        // Preserve extended glTF slots and sampler overrides. StandardLit shares
+        // the base UV transform. Source validation rejects incompatible layer UVs.
         let mut samplers = BTreeMap::new();
         for (&slot, info) in &p.maps {
             use crate::legacy_v1_toml::LegacyMapSlot as S;
@@ -1367,6 +1611,9 @@ pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAsse
                     },
                 );
             }
+        }
+        if target_shader == builtin_uids::lit_shader() {
+            sync_layer_maps(&mut keywords, &textures);
         }
         return MaterialAssetV2 {
             format_version: MATERIAL_V2_VERSION,

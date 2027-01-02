@@ -148,7 +148,50 @@ fn parse_gltf_materials(json: &Value) -> Result<Vec<ImportedGltfMaterial>> {
             });
         }
     }
+    validate_layer_maps(&materials)?;
     Ok(materials)
+}
+
+// The header-only variant collector and the full importer must agree before
+// image indices are replaced by project UIDs. One image has one Cook colour space.
+fn validate_layer_maps(materials: &[ImportedGltfMaterial]) -> Result<()> {
+    use MapSlot::*;
+    let incompatible: std::collections::BTreeSet<_> = materials
+        .iter()
+        .flat_map(|m| {
+            [
+                Base,
+                Emissive,
+                Normal,
+                CoatNormal,
+                SpecularColor,
+                SheenColor,
+            ]
+            .into_iter()
+            .filter_map(|slot| m.images.get(&slot).copied())
+        })
+        .collect();
+    for m in materials {
+        let active = crate::material_v2::check_layer_sources(&m.material, true)
+            .map_err(|e| Error(format!("{}: {e}", m.name)))?;
+        for slot in &active {
+            let index = m.images[slot];
+            ensure(
+                !incompatible.contains(&index),
+                &format!(
+                    "{}: {slot:?} image {index} cannot share a colour or normal texture",
+                    m.name
+                ),
+            )?;
+        }
+        if !active.is_empty() {
+            // Preserve image aliasing, notably packed AO/metallic-roughness.
+            let resolved = m.resolve(|i| Some(AssetUid::from_bytes((i as u128 + 1).to_le_bytes())));
+            crate::material_v2::validate_lit_layers(&resolved)
+                .map_err(|e| Error(format!("{}: {e}", m.name)))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn import_gltf(

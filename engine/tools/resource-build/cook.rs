@@ -144,12 +144,13 @@ pub fn cache_index_rel_path(platform: CookPlatform) -> String {
     format!(".falx/cache/{}/index.json", platform.as_str())
 }
 
-// Version geometry and animation changes separately from the textures and
-// materials in the same source. Older clip payloads contain only the leaf name.
+// Invalidate only the affected sub-asset kind within a shared model source.
 fn imported_rule_hash(kind: ResourceKind, rule: String) -> String {
     match kind {
         ResourceKind::Mesh => format!("mesh-slots4:{rule}"),
         ResourceKind::AnimationClip => format!("clip-anm3:{rule}"),
+        // Older embedded materials dropped the StandardLit coat and glass masks.
+        ResourceKind::Material => format!("mat-layer-maps1:{rule}"),
         _ => rule,
     }
 }
@@ -1236,8 +1237,18 @@ mod tests {
             decoded.resolved_materials(&changes, &[], 0),
             vec![Some(body), Some(visor), Some(paint), Some(paint)]
         );
-        assert_ne!(imported_rule_hash(ResourceKind::Mesh, "v".into()), "v");
-        assert_eq!(imported_rule_hash(ResourceKind::Material, "v".into()), "v");
+        assert_eq!(
+            imported_rule_hash(ResourceKind::Mesh, "v".into()),
+            "mesh-slots4:v"
+        );
+        assert_eq!(
+            imported_rule_hash(ResourceKind::AnimationClip, "v".into()),
+            "clip-anm3:v"
+        );
+        assert_eq!(
+            imported_rule_hash(ResourceKind::Material, "v".into()),
+            "mat-layer-maps1:v"
+        );
         assert_eq!(imported_rule_hash(ResourceKind::Texture, "v".into()), "v");
     }
 

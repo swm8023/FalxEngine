@@ -62,6 +62,16 @@
 - TAA 高光消退修正通过[单点](../../engine/tools/temporal-response.test.mjs)与[扫光](../../engine/tools/temporal-sweep.test.mjs) WebGPU 回归，共 14 项。主管用 `36e1274` 的着色器和新版分别开启高光响应，对照 12 组合成输入，每组 24 帧。上沿 59 窗最差 P95 从 6.159% 降至 4.887%，消退段 390 窗从 4.780% 降至 3.908%。零响应、切镜、遮挡恢复与静止细节断言通过。
 - 负责人另用评片版运行器和兼容副本在 RTX 5070、Vulkan、1600 × 900 重放《雨后巷口》。独立选取的上沿 39 窗 P95 从 3.337% 降至 2.415%，消退段 331 窗从 3.337% 降至 3.249%。扩展水面 1,095 窗仍为 5.732%，后轮和玻璃边缘波动 P95 分别增加 0.138% 和 0.061%。未找到评片原始坐标，合成与独立取样均无法证明原 59 窗达标。DX12 尚缺同场景定量回放。
 
+### glTF 清漆和透射贴图
+
+[StandardLit](../../engine/assets/shaders/surface/lit.wesl) 接入清漆权重、清漆粗糙度、透射量和厚度四个线性贴图槽。主管复跑 [WebGPU 渐变对照](../../engine/tools/gltf-material-webgpu.test.mjs)，逐像素与等效标量材质比较，四项最大绝对误差均为 0。与移除贴图的对照相比，四项最大差值依次为 0.018707、0.024811、0.471924、0.309326。
+
+[资源测试](../../engine/tools/resource-build/tests/gltf_material.rs) 7 项通过。只读核对 8 个本机工程的 707 份独立材质与 129 份嵌入材质。Web、PC、Android 的两条 Cook 路径均复测旧缓存，首次仅重建导入材质，再次命中材质、网格和纹理。全局版本保持 16。子材质显式清空扩展贴图后保存再读取，仍保留解绑状态。历史文件中已丢失的清空意图无法恢复。
+
+[绑定与编译](../../engine/tools/shader-build/tests/gltf_material.rs)和[纹理过滤](../../engine/tools/shader-build/tests/standard_lit_filter.rs)共 5 项通过。Web、DX12、Vulkan、Android 各编译 30 个定向变体，理论上界为 64,552。Intel Graphics Vulkan 创建 14 条原生管线，前向材质实际绑定 0、2、4、6、8 张纹理，20 次解绑与恢复检查通过。另用 8 份旧 PC 和 Web 材质缓存命中无贴图变体。原生端尚未回读这些材质的像素。
+
+编辑器草稿待修。主管复现四槽同时有图时清空任一槽，[检查器逻辑](../../engine/editor/ui/src/core/materialSchema.ts)会将共享开关写为关闭。资源解析会按继承后的有效槽重算，编辑器即时行为仍需单独验证。
+
 ### 刚体运动矢量与时域回归
 
 刚体使用世界位置驱动顶点位移时，原先求上一帧位移却传入了当前世界位置。[速度通道生成器](../../engine/tools/shader-build/synthesize.rs)改用上一帧基准世界位置。主管在 Intel 硬件 WebGPU 上复跑[运动矢量](../../engine/tools/temporal-velocity.test.mjs)、单点与扫光共 15 项，另通过 [Rust 路由回归](../../engine/tools/shader-build/tests/velocity_pixels.rs)。单独改变位置，以及同时改变位置和时间时，刚体速度从 (−4, 0)、(−3, 1) 像素变为 (−4, 1.9990)、(−3, 2.9980)，与蒙皮对照一致。

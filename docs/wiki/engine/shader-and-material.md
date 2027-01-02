@@ -120,6 +120,23 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 
 透射量描述光穿过表面的比例，Alpha 描述覆盖率。透射生效时，Opaque 像素及通过裁剪的 Mask 像素按完全覆盖处理，Blend 保留 Alpha。三者均进入透明队列，与其他透明物一起按深度排序，不写深度和 GBuffer，也不投实心阴影。透射量回到零时恢复原有队列分类。主视图与镜中玻璃的背景来源见[透射快照与镜中玻璃](architecture.md#透射快照与镜中玻璃)。
 
+### glTF 清漆与透射贴图
+
+[StandardLit](../../../engine/assets/shaders/surface/lit.wesl) 将线性贴图的指定通道乘到材质参数上。无贴图时沿用标量值。启用某层后，给该层任一槽赋图即可。
+
+| 生效条件 | 贴图槽 | 通道 | 调节参数 |
+| --- | --- | --- | --- |
+| 着色模型为 ClearCoat | `coat_map` | R | 清漆权重 |
+| 着色模型为 ClearCoat | `coat_roughness_map` | G | 清漆粗糙度 |
+| 启用 `USE_TRANSMISSION` | `transmission_map` | R | 透射量 |
+| 启用 `USE_TRANSMISSION` | `thickness_map` | G | 介质厚度 |
+
+导入时使用 UV0，缩放和偏移与基础色一致，旋转为零，采样器使用线性过滤和重复寻址。请把线性遮罩与基础色、自发光、法线和细节图分开。[材质构建器](../../../engine/tools/resource-build/material_v2.rs)会检查这些限制。带贴图的清漆不能与布料或各向异性着色模型叠加。
+
+四槽共用静态开关 `USE_EXTENSION_MAPS`。正常情况下，构建器在解析继承后按已启用层中的有效贴图推导该开关。开启后，每个已启用层都占两个槽，缺图的槽用白图补齐。Forward Full 最多绑定 8 张材质纹理，两层同时生效时至多再用 4 张基础贴图。若超出预算，可把 AO 合并到金属度与粗糙度贴图。
+
+子材质省略槽位时继承父图，显式解绑时会将全零 UID 写入 TOML，读取时恢复为空值。静态开关已锁定且贴图变体已启用时，清空最后一张图仍保留白图绑定。[运行时换图](../../../engine/runtime/render/material/dynamic.rs)不会开启新的静态变体。若需从纯标量材质切换到有图材质，应预先编译并切换到对应变体。
+
 ### 光照图与实时直射的权重
 
 Mask 表面按原始 Alpha 执行裁剪。保留下来的非透射像素在[前向光照](../../../engine/assets/shaders/include/passes.wesl)中按完全覆盖处理，因此与延迟路径一样可接收光照图。[四路径回归](../../../engine/tools/shader-build/tests/dual_state_lightmap.rs)覆盖低于、等于和高于裁剪阈值的像素。

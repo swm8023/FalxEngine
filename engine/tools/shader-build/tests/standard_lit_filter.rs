@@ -12,6 +12,14 @@ use std::path::Path;
 const FILTER: &str = "USE_ANISOTROPIC_FILTER";
 const LINEAR: u32 = 13;
 const ANISO: u32 = 16;
+const BASE_MAPS: [&str; 6] = [
+    "base_color_map",
+    "normal_map",
+    "metallic_roughness_map",
+    "occlusion_map",
+    "emissive_map",
+    "detail_map",
+];
 
 // Inspect the emitted WGSL's texture/sampler pairs, including calls through helper
 // functions. The emissive atlas is the only extra pair when filtering is enabled.
@@ -33,11 +41,21 @@ fn check_samples(wgsl: &str, shader: &ShaderEntry, surface: bool, sampler: u32) 
         }
     }
     let mut expected = BTreeSet::new();
-    for tex in &shader.layout.textures {
-        if surface || tex.name == "base_color_map" {
-            expected.insert((tex.binding, sampler));
-        }
-        if surface && tex.name == "emissive_map" {
+    // Extra declarations must never expand a legacy material's sampled set.
+    let names = if surface {
+        &BASE_MAPS[..]
+    } else {
+        &BASE_MAPS[..1]
+    };
+    for &name in names {
+        let tex = shader
+            .layout
+            .textures
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap();
+        expected.insert((tex.binding, sampler));
+        if name == "emissive_map" {
             expected.insert((tex.binding, LINEAR));
         }
     }
@@ -112,7 +130,13 @@ fn standard_lit_filter_is_opt_in_and_matches_masked_geometry() {
         assert!(!filter.hidden && !filter.locked_for_children);
         assert_eq!(filter.default_value, VariantValue::Bool(false));
         assert_eq!(shader.default_keywords[FILTER], filter.default_value);
-        assert_eq!(shader.layout.textures.len(), 6);
+        assert_eq!(shader.layout.textures.len(), 10);
+        assert!(
+            shader.layout.textures[..6]
+                .iter()
+                .map(|t| t.name.as_str())
+                .eq(BASE_MAPS)
+        );
         assert!(shader.layout.samplers.is_empty());
 
         // ShaderIndex uses a u16 variant index across all passes. Bound the full
@@ -179,6 +203,20 @@ fn standard_lit_filter_is_opt_in_and_matches_masked_geometry() {
                 assert_eq!(
                     variant.capabilities.active_textures.len(),
                     if surface { 6 } else { 1 }
+                );
+                let active: BTreeSet<_> = variant
+                    .capabilities
+                    .active_textures
+                    .iter()
+                    .map(|&i| shader.layout.textures[i as usize].name.as_str())
+                    .collect();
+                assert_eq!(
+                    active,
+                    if surface {
+                        BTreeSet::from(BASE_MAPS)
+                    } else {
+                        BTreeSet::from(["base_color_map"])
+                    }
                 );
                 let has = |slot| {
                     variant

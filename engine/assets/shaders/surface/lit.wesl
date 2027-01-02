@@ -5,7 +5,8 @@
 //   - Single-select `SHADING_MODEL` enum (1=DefaultLit..7=Subsurface) for symmetric Forward/Deferred
 //     behavior and 3-bit Stencil single-RenderPass Deferred dispatch, plus orthogonal Forward
 //     `USE_TRANSMISSION` glass/lens optics.
-//   - Strictly <= 6 material textures so Forward (10 engine + <=6 material <= 16) always fits WebGPU baseline.
+//   - Six base maps plus two linear maps per active glTF layer. Cook checks
+//     the Forward Full limit of eight active material textures per variant.
 
 import falx::surface::{
     FragmentIn, SurfaceData, default_surface, eval_normal_map, apply_detail_normal, apply_uv_transform,
@@ -225,6 +226,42 @@ var emissive_map: texture_2d<f32>;
 @sampler(linear_repeat)
 var detail_map: texture_2d<f32>;
 
+/// 清漆权重贴图 | group: 清漆 (ClearCoat) | order: 11 | channels: R=清漆权重乘数
+@material_texture
+@linear
+@default_tex(white)
+@visible_if(SHADING_MODEL == ClearCoat)
+@bind_keyword(USE_EXTENSION_MAPS)
+@sampler(linear_repeat)
+var coat_map: texture_2d<f32>;
+
+/// 清漆粗糙度贴图 | group: 清漆 (ClearCoat) | order: 21 | channels: G=清漆粗糙度乘数
+@material_texture
+@linear
+@default_tex(white)
+@visible_if(SHADING_MODEL == ClearCoat)
+@bind_keyword(USE_EXTENSION_MAPS)
+@sampler(linear_repeat)
+var coat_roughness_map: texture_2d<f32>;
+
+/// 透射贴图 | group: 光学折射 | order: 11 | channels: R=透射率乘数
+@material_texture
+@linear
+@default_tex(white)
+@visible_if(USE_TRANSMISSION)
+@bind_keyword(USE_EXTENSION_MAPS)
+@sampler(linear_repeat)
+var transmission_map: texture_2d<f32>;
+
+/// 厚度贴图 | group: 光学折射 | order: 21 | channels: G=介质厚度乘数
+@material_texture
+@linear
+@default_tex(white)
+@visible_if(USE_TRANSMISSION)
+@bind_keyword(USE_EXTENSION_MAPS)
+@sampler(linear_repeat)
+var thickness_map: texture_2d<f32>;
+
 /// 着色模型 | order: 10 | tip: 选择延迟/前向物理着色模型（单选互斥） | labels: DefaultLit=标准 PBR (DefaultLit), ClearCoat=清漆 (ClearCoat), Cloth=布料 (Cloth), Anisotropic=各向异性 (Anisotropic), Foliage=植被透光 (Foliage), SpecularTint=高光染色/干涉 (SpecularTint), Subsurface=次表面散射 (Subsurface)
 @keyword
 @surface_option
@@ -277,6 +314,12 @@ override USE_EMISSIVE_MAP: bool = false;
 @keyword
 @hidden
 override USE_DETAIL_MAP: bool = false;
+
+// Derived once from the resolved StandardLit material. Keep one switch for
+// both pairs to bound the full keyword product and leave mapless paths alone.
+@keyword
+@hidden
+override USE_EXTENSION_MAPS: bool = false;
 
 /// 双面法线翻转（随面剔除=双面自动同步） | group: 表面属性 | order: 99
 @keyword
@@ -388,8 +431,13 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
     // 5. Single-select Shading Model (compile-time folded per variant; exact Forward/Deferred parity)
     s.shading_model = u32(SHADING_MODEL);
     if (SHADING_MODEL == 2) {
-        s.coat_weight = mat.coat_weight;
-        s.coat_roughness = mat.coat_roughness;
+        var coat = vec2<f32>(1.0);
+        if (USE_EXTENSION_MAPS) {
+            coat.x = sample_repeat_grad(coat_map, uv, duv_dx, duv_dy).r;
+            coat.y = sample_repeat_grad(coat_roughness_map, uv, duv_dx, duv_dy).g;
+        }
+        s.coat_weight = mat.coat_weight * coat.x;
+        s.coat_roughness = mat.coat_roughness * coat.y;
     } else if (SHADING_MODEL == 3) {
         s.sheen = mat.sheen;
         s.sheen_color = mat.sheen_color.rgb;
@@ -418,8 +466,13 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
     }
 
     if (USE_TRANSMISSION) {
-        s.transmission = mat.transmission;
-        s.thickness = mat.optics_params.x;
+        var optics = vec2<f32>(1.0);
+        if (USE_EXTENSION_MAPS) {
+            optics.x = sample_repeat_grad(transmission_map, uv, duv_dx, duv_dy).r;
+            optics.y = sample_repeat_grad(thickness_map, uv, duv_dx, duv_dy).g;
+        }
+        s.transmission = mat.transmission * optics.x;
+        s.thickness = mat.optics_params.x * optics.y;
         s.attenuation_distance = max(mat.optics_params.y, 1e-4);
         s.lens_radius = mat.optics_params.z;
         s.dispersion = mat.optics_params.w;
