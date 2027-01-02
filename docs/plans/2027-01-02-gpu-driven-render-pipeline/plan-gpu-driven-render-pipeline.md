@@ -354,7 +354,7 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **四组初始重放。** 以 A 为参照，顺序为 A/A、A/B、A/仅实例、A/C、A/含 Hi-Z 的 C。主色像素差异为 College DX12 0/4/6/12/12、After the Rain DX12 0/0/0/4/4、College Vulkan 25/15/37/18/33、After the Rain Vulkan 56/60/53/60/58。Vulkan 的 B/B 和 C/C 也分别有 12/8、52/53 个差异像素，不能归因于 Cluster。所有可采主深度逐位一致。
 
-**共面回归。** Intel Graphics 同一对象同深度红绿两层，几何原序与 BVH 叶序相反。GPU 返回的临时 IB 按原序写入，改成串行 Scatter 仍在 Vulkan 两次仅实例绘制观察到 66、68 个错误绿色像素。GBuffer 拒绝无效的非正片元坐标 w 后，原生测试重复显示 1,575 红、0 绿，深度与 Atlas 逐位相同。关细筛提交 48 个三角形，遍历叶子与 BVH 均提交 24 个，访问节点 7→5，跳过 2 个节点，测试叶子 4→2。实景需独立判定。
+**共面回归。** Intel Graphics 同一对象同深度红绿两层，几何原序与 BVH 叶序相反。GPU 返回的临时 IB 按原序写入，改成串行 Scatter 仍在 Vulkan 两次仅实例绘制观察到 66、68 个错误绿色像素。短暂增加非正 w 丢弃条件后小样本得到 1,575 红、0 绿，但工作区测试发现它改变了 Opaque 的 `has_alpha_clip` 反射。已移除此试验，重新执行 `render_platform` 通过 2 项，忽略 1 项旧档案测试。该试验不作为验收。关细筛提交 48 个三角形，遍历叶子与 BVH 均提交 24 个，访问节点 7→5，跳过 2 个节点，测试叶子 4→2。实景需独立判定。
 
 **重试时钟。** 旧逻辑在取得在途槽和预热成功前已累加着色器时间。After the Rain 的水面使用该值。新时钟只有命令提交成功才推进。实景在 12 帧提交后核对累计时间，压力测试在 64 帧后核对，保持每帧原 `dt`。
 
@@ -363,7 +363,7 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 ### Task 10: 动态增量与合并计算
 
 **Files:**
-- Modify: `engine/runtime/render/driven/selection.rs`、`engine/runtime/render/driven/ranges.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/driven/submit.rs`、`engine/runtime/render/driven/clusters.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/pbr.rs`、`engine/runtime/render/view/queue.rs`、`engine/runtime/render/view/retained.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/runtime/render/scene_draw/object_storage.rs`、`engine/runtime/render/scene_draw/draw.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/assets/shaders/system/instance_cull.wesl`
+- Modify: `engine/runtime/render/driven/selection.rs`、`engine/runtime/render/driven/ranges.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/driven/submit.rs`、`engine/runtime/render/driven/clusters.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/pbr.rs`、`engine/runtime/render/view/queue.rs`、`engine/runtime/render/view/retained.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/runtime/render/scene_draw/object_storage.rs`、`engine/runtime/render/scene_draw/draw.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/runtime/render/driven/hiz.rs`
 - Test: `engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/common/timing.rs`、`engine/tools/cli/driven_verify.rs`
 
 **Acceptance:** 在原生路径继续执行剔除与真实间接绘制。按需更新变化的输入，复用不变模板。减少重复编码和按批计算工作，不丢备用能力，不使主影、历史、容量、动静归属与槽位失效。
@@ -382,12 +382,13 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **Files:**
 - Modify: `engine/runtime/scene/instanced.rs`、`engine/runtime/render/sync.rs`、`engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`、`engine/tools/shader-build/tests/system_contracts.rs`、`engine/runtime/scene/streaming/lod_cut/commit.rs`、`engine/runtime/scene/streaming/lod_cut/compact_tests.rs`、`engine/runtime/render/driven/selection.rs`、`engine/runtime/render/features/post/setup.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/shader/index.rs`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/runtime/rhi/api/gfx.rs`、`engine/runtime/render/features/post/post.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/tools/shader-build/synthesize.rs`、`engine/assets/shaders/system/velocity.wesl`、`engine/assets/shaders/system/select_lod.wesl`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/submit.rs`、`engine/runtime/render/driven/clusters.rs`、`engine/runtime/render/scene_draw/object_storage.rs`、`engine/tools/shader-build/tests/indirect_gpu.rs`、`engine/tools/resource-build/import_fbx.rs`、`engine/tools/resource-build/hybrid_cache.rs`、`engine/runtime/scene/streaming/lod_cut/selection.rs`
+- Create: `engine/tools/driven-web.test.mjs`
 - Verify: `engine/launchers/web/Cargo.toml`、`engine/tools/render-depth.test.mjs`、`engine/runtime/render/driven.rs`
 
 **Acceptance:** 普通与显式实例同场增删、显隐、移动、代际及分区归属可以核对。实际模板参考值有可观察的拆批证据。Web 检查兼容入口，Android 运行当前库的真实 GPU 验证。
 
 - [ ] **Step 1:** 运行 `cargo test --release --locked -p falx-runtime --lib -- driven render::sync` 和原生 `driven_scene`。对照增删前后实例、材质与主影可见量，检查真实命令拆批。 增加三档仅中档先就绪及异步到达、临时兼容切换双向 105 米、历史速度、单面负缩放与阴影和独立引用容量的失败回归。
-- [ ] **Step 2:** 按 Task 8 的安全约束验证 Web 与 Android。设备验证后清理本次临时目录，记录缺失的能力与指标。
+- [ ] **Step 2:** 按 Task 8 的安全约束验证 Web 与 Android。设备验证后清理本次临时目录，记录缺失的能力与指标。 将 Web 导出包解压到本次验证目录的 `player`，执行 `node --test engine/tools/driven-web.test.mjs`，检查运行状态、实际 WebGPU 命令、连续提交和画布。
 - [ ] **Step 3:** 独立 checkpoint 可复现入口及证据。
 
 **首次加载。** `cargo test --release --locked -p falx-runtime --lib -- scene::streaming::lod_cut render::sync` 通过 46 项，忽略 1 项。在 `driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive` 中，目标 0、入口 2 均未就绪，只有 1 可用时，修复前提取为 0 个实例。完整绑定作提取载体后，按 1、2、0 到达的三次提交均有同一实例，投影标记、材质和候选档可查。此处只覆盖流送到 RenderScene。
@@ -403,6 +404,8 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 **三端回归。** 在 Intel Graphics DX12 和 Vulkan 运行 `$env:FALX_VERIFY_SWEEP='1'` 与 `cargo test --release --locked -p falx-shader-build --features city-gpu --jobs 4 --test driven_scene -- --include-ignored --nocapture --test-threads=1`，两项通过。用同批次 Vulkan 库在 PA2373（Mali-G710 MC10）运行 `driven_probe`，通过且清理独立目录。十帧 `verify_streamed_members` 从实际 World、流送、ECS 提取到主色与 Atlas，按 1、2、0 到达，实际档 1→1→0。单面正负尺度保持颜色、深度、投影，分成两个批次。跨 Cell 迁移、显隐和代际复用的成员数依次为 2、2、2、2、2、1、2、1、2、1。每帧与全绘比较。移动切档 `verify_tier_motion` 在 90/105/111/105/100/80 米核对 B/C 速度、深度和阴影。
 
 同页两来源的索引/引用容量分别设为 72/3 与 108/2，单位分别为 u32 和 16 B 引用。两种情况读回命令均为 `[72,1,0,0,0]`、`[36,0,0,0,0]`、`[36,1,0,0,0]`，像素匹配。容量充足时检查三份对象引用、两个几何和两份材质，CPU 直接列表为空仍执行跨 Mesh 非空间接绘制。65,537 个候选仅最后一项可见时，C 编码 3 条、非空 1 条、12 个三角形。
+
+**Web 完整场景。** 对验证目录内的 `small-scene` 副本，运行 `target/release/falx-cli.exe export --platform web --project build/verification/gpu-driven-render-v1/examples/small-scene --output build/verification/gpu-driven-render-v1/player.zip`。解包至同级 `player`，设置 `FALX_VERIFY_WEB=1` 运行 `node --test engine/tools/driven-web.test.mjs`，缺包即失败。普通静态服务器不能解析包内的 Cook 路径。测试使用导出时构建的 `falx-web-server`，仅在本机回环地址提供资源，结束后关闭。Edge 159.0.4402.78、Intel Xe-LPG、1280×720，通过。加载 29 个资源路径，状态 2，实际排队次数从 4 增至 24，同一窗口内累计 drawIndexed 从 8 到 240，间接绘制为 0，画布 22,951 色，没有 WebGPU 或页面错误。该计数覆盖页面所有 Pass，只验证兼容绘制。另运行 `node --test engine/tools/render-depth.test.mjs`，读得场景、阴影深度 0.25、0.75。
 
 ### Task 12: 复跑批准稿验收
 
