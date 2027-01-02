@@ -166,7 +166,7 @@ impl WgpuDevice {
         Self::open(instance, surface, wgpu::Backend::Vulkan).await
     }
 
-    #[cfg(all(windows, feature = "pc-vulkan"))]
+    #[cfg(any(target_os="android",all(windows,feature="pc-vulkan")))]
     pub async fn vulkan_headless() -> Result<Self> {
         Self::open(Self::vulkan_instance(), None, wgpu::Backend::Vulkan).await
     }
