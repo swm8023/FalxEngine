@@ -239,7 +239,9 @@ impl PbrRenderer {
 
     /// Directional shadow levels actually allocated by the last draw of this view.
     pub fn active_sun_cascades(&self, view_key: u64) -> u8 {
-        self.atlases.get(&view_key).map_or(0, shadow::Atlas::sun_levels)
+        self.atlases
+            .get(&view_key)
+            .map_or(0, shadow::Atlas::sun_levels)
     }
 
     pub fn set_debug_view_mode(&mut self, mode: DebugViewMode) {
@@ -626,8 +628,8 @@ impl PbrRenderer {
         let (mode, fallback) =
             self.submission_mode
                 .resolve(device, &self.shader_index, self.clusters.enabled);
-        let (selection, chosen) = crate::render::driven::selection::Selection::prepare(
-            &self.selection,
+        let Some((selection, chosen)) = crate::render::driven::selection::Selection::prepare(
+            &mut self.selection,
             device,
             mode,
             frame,
@@ -636,7 +638,11 @@ impl PbrRenderer {
             &mut self.pipeline_cache,
             shaders,
             &mut visibility,
-        )?;
+        )?
+        else {
+            self.animation_seconds = self.prev_animation_seconds;
+            return Ok(false);
+        };
         let frame = chosen.as_ref().unwrap_or(frame);
         // The GPU may cross a boundary even if no candidate set changed. Invalidate
         // both old and current coverage before Atlas::prepare decides to reuse.
@@ -983,7 +989,9 @@ impl PbrRenderer {
                 };
                 if view_ctx.shader_index.binds_sun_cascades {
                     view_pass_data.ibl.sun_cascades = Some(
-                        view_ctx.resources.uniform_pod(device, &atlas.sun_uniform(pass))?,
+                        view_ctx
+                            .resources
+                            .uniform_pod(device, &atlas.sun_uniform(pass))?,
                     );
                 }
                 view_ctx.prepared.shadow_update = shadow_update;

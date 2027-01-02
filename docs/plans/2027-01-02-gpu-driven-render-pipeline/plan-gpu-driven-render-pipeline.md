@@ -378,6 +378,8 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **首次加载。** `cargo test --release --locked -p falx-runtime --lib -- scene::streaming::lod_cut render::sync` 通过 46 项，忽略 1 项。在 `driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive` 中，目标 0、入口 2 均未就绪，只有 1 可用时，修复前提取为 0 个实例。完整绑定作提取载体后，按 1、2、0 到达的三次提交均有同一实例，投影标记、材质和候选档可查。此处只覆盖流送到 RenderScene。
 
+**自动交接。** 原生 `driven_scene` 的 `DRIVEN_AUTO_TRANSFER` 在 Vulkan 上先复现 100→105 米自动转直绘时旧 1 错选 2。修复后 DX12 与 Vulkan 的 B/C 各跑 11 帧交替增删镜面，覆盖 100→105 和 111→105 以及双向转回后的上一实际档，主色三角形数不变。按相同视图、对象代际、模型、规则匹配。GPU 转兼容只异步复制当次需要的档号，映射期间保留上一提交。
+
 ### Task 12: 复跑批准稿验收
 
 **Files:**

@@ -82,6 +82,10 @@ pub(crate) struct Selection {
     pub cpu: Vec<u32>,
     pub uploaded: u64,
     pub compatibility: HashMap<Identity, Option<u8>>,
+    // Only populated when a previously GPU-owned ID moves to a direct
+    // capture or becomes incompatible. The source is this exact submission.
+    pending: Option<(Vec<Identity>, gpu::PendingRead)>,
+    transferred: HashMap<Identity, u32>,
     views: Vec<ViewTemplate>,
     pages: Vec<Page>,
     signature: Option<[u8; 32]>,
@@ -268,6 +272,70 @@ fn direct_centers(
 }
 
 impl Selection {
+    fn poll_transfer(&mut self, device: &dyn gpu::Device) -> Result<bool> {
+        let Some((keys, request)) = &self.pending else {
+            return Ok(true);
+        };
+        let Some(bytes) = request.poll(device.queue())? else {
+            return Ok(false);
+        };
+        ensure(
+            bytes.len() == keys.len() * 4,
+            "truncated compatibility handoff",
+        )?;
+        for (&id, row) in keys.iter().zip(bytes.chunks_exact(4)) {
+            self.transferred
+                .insert(id, u32::from_le_bytes(row.try_into().unwrap()));
+        }
+        self.pending = None;
+        Ok(true)
+    }
+
+    fn transfer(
+        &mut self,
+        device: &dyn gpu::Device,
+        mut slots: Vec<(u32, Identity)>,
+    ) -> Result<()> {
+        let src = self.gpu.as_ref().unwrap();
+        let size = slots.len() as u64 * 4;
+        let target = device.buffer(
+            size,
+            gpu::BufferUsage::MAP_READ | gpu::BufferUsage::COPY_DST,
+        )?;
+        let mut cmd = device.encoder();
+        slots.sort_unstable_by_key(|x| x.0);
+        let mut first = 0;
+        while first < slots.len() {
+            let mut end = first + 1;
+            while end < slots.len() && slots[end].0 == slots[end - 1].0 + 1 {
+                end += 1;
+            }
+            cmd.copy_buffer(
+                src,
+                4 * u64::from(slots[first].0),
+                &target,
+                4 * first as u64,
+                4 * (end - first) as u64,
+            );
+            first = end;
+        }
+        let ticket = device.queue().submit(vec![cmd.finish()])?;
+        let read = device.begin_read_buffer(&target, size, ticket)?;
+        self.pending = Some((slots.into_iter().map(|x| x.1).collect(), read));
+        Ok(())
+    }
+
+    fn prior_cpu(&self, id: &Identity) -> Option<u32> {
+        if let Some(level) = self.compatibility.get(id) {
+            return Some(level.map_or(HIDDEN, u32::from));
+        }
+        self.indices
+            .get(id)
+            .and_then(|&i| self.cpu.get(i as usize))
+            .or_else(|| self.transferred.get(id))
+            .copied()
+    }
+
     pub async fn read(&self, device: &dyn gpu::Device) -> Result<Vec<u32>> {
         let Some(src) = &self.gpu else {
             return Ok(self.cpu.clone());
@@ -287,7 +355,7 @@ impl Selection {
 
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
-        previous: &Self,
+        previous: &mut Self,
         device: &dyn gpu::Device,
         mode: SubmissionMode,
         frame: &Frame,
@@ -296,10 +364,13 @@ impl Selection {
         pipelines: &mut PipelineCache,
         shaders: PbrShaders<'_>,
         encoder: &mut gpu::CommandEncoder,
-    ) -> Result<(Self, Option<Frame>)> {
+    ) -> Result<Option<(Self, Option<Frame>)>> {
+        if !previous.poll_transfer(device)? {
+            return Ok(None);
+        }
         let mut result = Self::default();
         if mode == SubmissionMode::Legacy {
-            return Ok((result, None));
+            return Ok(Some((result, None)));
         }
         result.signature = index.signature();
         let mut poses = Vec::new();
@@ -332,7 +403,7 @@ impl Selection {
             }
             result.shadow_views.clone_from(&previous.shadow_views);
             if previous.keys.is_empty() {
-                return Ok((result, None));
+                return Ok(Some((result, None)));
             }
             result.keys = previous.keys.clone();
             result.indices = previous.indices.clone();
@@ -356,7 +427,7 @@ impl Selection {
             result.encode(
                 previous, frame, true, device, index, pipelines, shaders, encoder,
             )?;
-            return Ok((result, Some(resolved)));
+            return Ok(Some((result, Some(resolved))));
         }
         result.views = frame
             .pbr_passes
@@ -372,6 +443,7 @@ impl Selection {
             .collect();
         let mut rows = Vec::new();
         let mut bindings = Vec::new();
+        let mut transfer = Vec::new();
         // Split off incompatible payloads *before* any dispatch. The history
         // and actual buffers are indexed across all views, unlike input pages.
         let output_limit = if mode == SubmissionMode::Gpu {
@@ -410,7 +482,15 @@ impl Selection {
                     // Keep all sections of an incompatible model in one CPU
                     // decision before any pass filtering, including shadows.
                     let center = o.source.center.unwrap_or_else(|| o.world_center.into());
-                    let prior = previous.compatibility.get(&id).copied().flatten();
+                    let prior = previous.prior_cpu(&id);
+                    if prior.is_none()
+                        && previous.gpu.is_some()
+                        && let Some(&slot) = previous.indices.get(&id)
+                    {
+                        transfer.push((slot, id));
+                        continue;
+                    }
+                    let prior = prior.and_then(|x| u8::try_from(x).ok());
                     let level = payload.select(
                         center.distance_squared(pass.camera.eye.into()),
                         pass.source_scale,
@@ -438,14 +518,17 @@ impl Selection {
                     eye: pass.camera.eye.into(),
                     source_scale: pass.source_scale,
                     prev_index: prior.filter(|_| previous.gpu.is_some()).unwrap_or(HIDDEN),
-                    seed: prior
-                        .and_then(|s| previous.cpu.get(s as usize).copied())
-                        .unwrap_or(HIDDEN),
+                    seed: previous.prior_cpu(&id).unwrap_or(HIDDEN),
                 });
             }
         }
+        if !transfer.is_empty() {
+            previous.transfer(device, transfer)?;
+            // No new selection, shadow update or draw may overtake the copy.
+            return Ok(None);
+        }
         if bindings.is_empty() {
-            return Ok((result, None));
+            return Ok(Some((result, None)));
         }
         if mode == SubmissionMode::Gpu {
             if !rows.is_empty() {
@@ -536,7 +619,7 @@ impl Selection {
             result.views[p].resolved = pass.objects.clone();
             result.views[p].ranges = pass.ranges.clone();
         }
-        Ok((result, Some(resolved)))
+        Ok(Some((result, Some(resolved))))
     }
 
     /// Split inputs on view, dispatch and storage-binding limits. Each page

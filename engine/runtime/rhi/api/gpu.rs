@@ -841,6 +841,26 @@ impl SubmissionId {
     }
 }
 
+/// Nonblocking transfer on a submitted staging buffer. The caller keeps
+/// the previous presentation until poll returns mapped bytes or an error.
+pub struct PendingRead {
+    pub(crate) submission: SubmissionId,
+    pub(crate) bytes: std::sync::Arc<std::sync::OnceLock<Result<Vec<u8>>>>,
+}
+
+impl PendingRead {
+    pub fn poll<'a>(&'a self, queue: &dyn Queue) -> Result<Option<&'a [u8]>> {
+        if !queue.is_complete(self.submission)? {
+            return Ok(None);
+        }
+        match self.bytes.get() {
+            Some(Ok(data)) => Ok(Some(data)),
+            Some(Err(e)) => Err(Error(e.to_string())),
+            None => Ok(None),
+        }
+    }
+}
+
 pub trait Queue {
     /// Submits buffers in slice order. The returned ticket covers the complete batch.
     fn submit(&self, batch: Vec<CommandBuffer>) -> Result<SubmissionId>;
@@ -937,6 +957,16 @@ pub trait Device {
     fn queue(&self) -> &dyn Queue;
     fn surface(&mut self) -> &mut dyn Surface;
     fn read_rgba<'a>(&'a self, texture: &'a Texture) -> Readback<'a>;
+    /// Start a map without waiting for the queue. Required on native GPU
+    /// backends which transfer ownership of an in-flight selection.
+    fn begin_read_buffer(
+        &self,
+        _buffer: &Buffer,
+        _len: u64,
+        _submission: SubmissionId,
+    ) -> Result<PendingRead> {
+        Err(Error("nonblocking buffer map unavailable".into()))
+    }
     /// Reads a staging range owned by the caller until the operation completes.
     fn read_buffer<'a>(
         &'a self,

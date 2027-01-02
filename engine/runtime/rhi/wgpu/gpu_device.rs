@@ -1429,6 +1429,39 @@ impl gpu::Device for WgpuDevice {
         })
     }
 
+    fn begin_read_buffer(
+        &self,
+        buffer: &gfx::Buffer,
+        len: u64,
+        submission: gpu::SubmissionId,
+    ) -> Result<gpu::PendingRead> {
+        self.check()?;
+        self.submitted_serial(submission)?;
+        let buffer = buffer.get::<wgpu::Buffer>(self.id)?;
+        ensure(
+            buffer.usage().contains(wgpu::BufferUsages::MAP_READ)
+                && len.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+            "invalid staging buffer",
+        )?;
+        let slice = size_buffer_slice(buffer, 0..len)?;
+        let owned = buffer.clone();
+        let bytes = std::sync::Arc::new(std::sync::OnceLock::new());
+        let done = bytes.clone();
+        slice.map_async(wgpu::MapMode::Read, move |mapped| {
+            let data = mapped.map_err(error).and_then(|_| {
+                let data = owned
+                    .slice(0..len)
+                    .get_mapped_range()
+                    .map_err(error)
+                    .map(|v| v.to_vec());
+                owned.unmap();
+                data
+            });
+            let _ = done.set(data);
+        });
+        Ok(gpu::PendingRead { submission, bytes })
+    }
+
     fn read_buffer<'a>(
         &'a self,
         buffer: &'a gfx::Buffer,

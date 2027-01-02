@@ -1269,6 +1269,57 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
         assert_eq!(report.selections[1].1, Some(level));
         assert_eq!(report.template_hits, 1);
     }
+    // A newly visible capture changes ownership without changing renderer
+    // mode, object identity or rule. Exercise both sides of the dead band.
+    for mode in [Cpu, Gpu] {
+        let mut branch = frame.clone();
+        let mut switched = PbrRenderer::default();
+        assert!(switched.set_submission_mode(mode));
+        for (mirror, d, expected) in [
+            (false, 100., 1),
+            (true, 105., 1),
+            (false, 105., 1),
+            (true, 111., 2),
+            (false, 105., 2),
+            (true, 105., 2),
+            (true, 100., 1),
+            (false, 105., 1),
+            (false, 111., 2),
+            (true, 105., 2),
+            (false, 105., 2),
+        ] {
+            branch.number += 1;
+            let items = Arc::make_mut(&mut branch.pbr_passes[0].objects);
+            items[1].source.center = Some(Vec3::Z * (3. - d));
+            items[2].reflection_plane = mirror.then_some([0., 1., 0., 0.]);
+            let mut submitted = false;
+            for _ in 0..8 {
+                if switched.draw(&mut device, shaders, &branch).unwrap() {
+                    submitted = true;
+                    break;
+                }
+                // A pending nonblocking ownership transfer leaves the old
+                // submission intact. Only the test harness drains the queue.
+                let ticket = device
+                    .queue()
+                    .submit(vec![device.encoder().finish()])
+                    .unwrap();
+                block_on(device.queue().wait(ticket)).unwrap();
+            }
+            assert!(submitted);
+            let report = block_on(switched.submission_report(&device)).unwrap();
+            let actual = report
+                .selections
+                .iter()
+                .find(|(id, _)| id.object == 2)
+                .unwrap()
+                .1;
+            assert_eq!(actual, Some(expected), "{mode:?} mirror={mirror} d={d}");
+            assert_eq!(report.compatibility_lods, if mirror { 3 } else { 0 });
+            assert_eq!(report.main_shading(1).triangles, 24);
+        }
+        println!("DRIVEN_AUTO_TRANSFER {target} {mode:?} mirror handoff in both directions");
+    }
     // The third object is outside the main view. Its entry is 2, level 1
     // is configured but streaming. Change history owner, retire and restore
     // individual tiers without ever selecting a missing or stale binding.
