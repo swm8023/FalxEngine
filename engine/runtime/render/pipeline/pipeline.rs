@@ -54,6 +54,7 @@ struct FrameSlot {
 pub struct PbrRenderer {
     submission_mode: SubmissionMode,
     enable_hiz: bool,
+    capture_depth: bool,
     depth_history: HashMap<u64, crate::render::driven::hiz::History>,
     clusters: crate::render::driven::clusters::ClusterOptions,
     selection: crate::render::driven::selection::Selection,
@@ -160,8 +161,17 @@ impl PbrRenderer {
         Ok(report)
     }
 
-    /// Explicit post-submit diagnostic only. Requires Hi-Z on a sampled
-    /// prepass. Returns level-zero and shadow atlas f32 bytes respectively.
+    /// Keep level zero for post-submit comparisons without enabling occlusion
+    /// or affecting which geometry is submitted. A sampled prepass is required.
+    pub fn set_depth_capture(&mut self, enabled: bool) {
+        if self.capture_depth != enabled {
+            self.depth_history.clear();
+            self.capture_depth = enabled;
+        }
+    }
+
+    /// Requires depth capture or Hi-Z on a sampled prepass. Returns level-zero
+    /// and shadow atlas f32 bytes respectively.
     pub async fn submitted_depth_samples(
         &self,
         device: &dyn gpu::Device,
@@ -707,6 +717,7 @@ impl PbrRenderer {
         frame_lists.capture.report.fallback = fallback;
         frame_lists.capture.report.compatibility_lods = selection.compatibility.len();
         frame_lists.hiz.enabled = self.enable_hiz;
+        frame_lists.hiz.capture = self.capture_depth;
         frame_lists.hiz.number = frame.number;
         frame_lists.hiz.histories = self.depth_history.clone();
         frame_lists.selected = selection.gpu.clone();

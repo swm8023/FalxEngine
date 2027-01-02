@@ -350,6 +350,8 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 - [ ] **Step 2:** 按首个差异建立原生回归。修正可重排边界、同深度写入或实际查明的根因。用原来的两个实景、两个 PC 后端、双阶段深度和跨 Mesh 样本复核。
 - [ ] **Step 3:** 将验证过的图像诊断与修复分别 checkpoint，记录仍未解决的差异。
 
+**冻结诊断入口。** 在 Task 8 的实景命令上同时指定 `FALX_VERIFY_SMOKE=1` 与 `FALX_VERIFY_TRACE=1`。按 A、B、仅 Instance 的 C、含 Cluster 的 C、含 Cluster 与 Hi-Z 的 C 各自重复建相同输入并抓取主色、BaseColor、主深度和可采阴影。诊断像素按屏幕中心列出候选三角形，不能以 CPU 浮点交点代替实际遮挡结果。初始 DX12 College 各自重复均为零差异，后四路相对 A 主色依次为 4、6、12、12 像素，BaseColor 依次为 4、4、5、5，主深度逐位相同。保留失败结果继续定位。
+
 ### Task 10: 动态增量与合并计算
 
 **Files:**
@@ -365,12 +367,12 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 ### Task 11: 混合实例和兼容回归
 
 **Files:**
-- Modify: `engine/runtime/scene/instanced.rs`、`engine/runtime/render/sync.rs`、`engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`、`engine/tools/shader-build/tests/system_contracts.rs`
+- Modify: `engine/runtime/scene/instanced.rs`、`engine/runtime/render/sync.rs`、`engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`、`engine/tools/shader-build/tests/system_contracts.rs`、`engine/runtime/scene/streaming/lod_cut/commit.rs`、`engine/runtime/scene/streaming/lod_cut/compact_tests.rs`、`engine/runtime/render/driven/selection.rs`、`engine/runtime/render/features/post/setup.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/shader/index.rs`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/runtime/rhi/api/gfx.rs`、`engine/runtime/render/features/post/post.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/render/pipeline/pipeline.rs`
 - Verify: `engine/launchers/web/Cargo.toml`、`engine/tools/render-depth.test.mjs`、`engine/runtime/render/driven.rs`
 
 **Acceptance:** 普通与显式实例同场增删、显隐、移动、代际及分区归属可以核对。实际模板参考值有可观察的拆批证据。Web 检查兼容入口，Android 运行当前库的真实 GPU 验证。
 
-- [ ] **Step 1:** 运行 `cargo test --release --locked -p falx-runtime --lib -- driven render::sync` 和原生 `driven_scene`。对照增删前后实例、材质与主影可见量，检查真实命令拆批。
+- [ ] **Step 1:** 运行 `cargo test --release --locked -p falx-runtime --lib -- driven render::sync` 和原生 `driven_scene`。对照增删前后实例、材质与主影可见量，检查真实命令拆批。 增加三档仅中档先就绪及异步到达、临时兼容切换双向 105 米、历史速度、单面负缩放与阴影和独立引用容量的失败回归。
 - [ ] **Step 2:** 按 Task 8 的安全约束验证 Web 与 Android。设备验证后清理本次临时目录，记录缺失的能力与指标。
 - [ ] **Step 3:** 独立 checkpoint 可复现入口及证据。
 

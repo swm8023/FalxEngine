@@ -143,6 +143,185 @@ fn profile(
     }
 }
 
+struct Trace {
+    color: Vec<u8>,
+    base: Vec<u8>,
+    depth: Vec<u8>,
+    atlas: Vec<u8>,
+}
+
+fn snapshot(
+    device: &mut WgpuDevice,
+    shaders: PbrShaders<'_>,
+    frame: &Frame,
+    mode: SubmissionMode,
+    cluster: bool,
+    hiz: bool,
+) -> Trace {
+    let mut renderer = PbrRenderer::default();
+    renderer.set_lighting_path(LightingPath::Deferred);
+    assert!(renderer.set_submission_mode(mode));
+    renderer.set_cluster_options(ClusterOptions {
+        enabled: cluster,
+        prefer_instancing: true,
+        ..Default::default()
+    });
+    renderer.set_hiz(hiz);
+    renderer.set_depth_capture(true);
+    let mut copy = frame.clone();
+    copy.pbr_passes[0].dt = 0.;
+    let target = copy.pbr_passes[0].target.id;
+    let mut render = |renderer: &mut PbrRenderer, frames: usize| {
+        for _ in 0..frames {
+            copy.number += 1;
+            assert!(renderer.draw(device, shaders, &copy).unwrap());
+            drain(device);
+        }
+        block_on(device.read_rgba(renderer.output(target).unwrap())).unwrap()
+    };
+    let color = render(&mut renderer, 3);
+    renderer.set_debug_view_mode(falx_runtime::render::DebugViewMode::BaseColor);
+    let base = render(&mut renderer, 3);
+    let (depth, atlas) =
+        block_on(renderer.submitted_depth_samples(device, frame.pbr_passes[0].view_key))
+            .unwrap()
+            .expect("sampled primary depth");
+    Trace {
+        color,
+        base,
+        depth,
+        atlas,
+    }
+}
+
+// Geometric candidates at a pixel centre. Do not infer the depth-test winner
+// from CPU float math: mask discard, derivatives and hardware rounding differ.
+fn candidates(frame: &Frame, index: usize) {
+    use falx_runtime::foundation::math::Vec3;
+    let pass = &frame.pbr_passes[0];
+    let (w, h) = (pass.target.width as usize, pass.target.height as usize);
+    let vp = pass
+        .camera
+        .viewport_projection(w as f32 / h as f32, pass.orthographic_height)
+        .view_projection();
+    let x = 2.0 * ((index % w) as f32 + 0.5) / w as f32 - 1.;
+    let y = 1. - 2.0 * ((index / w) as f32 + 0.5) / h as f32;
+    let mut hits = Vec::new();
+    for item in pass.objects.iter() {
+        let Some((_, mesh)) = pass.assets.get_mesh(item.mesh) else {
+            continue;
+        };
+        let matrix = vp * item.model;
+        let v: Vec<_> = mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                let clip = matrix * Vec3::from_array(v.position).extend(1.);
+                clip.truncate() / clip.w
+            })
+            .collect();
+        for (section, sub) in mesh.submeshes.iter().enumerate() {
+            let start = sub.first_index as usize;
+            for (triangle, tri) in mesh.indices[start..start + sub.index_count as usize]
+                .chunks_exact(3)
+                .enumerate()
+            {
+                let [a, b, c] =
+                    [0, 1, 2].map(|i| v[(i64::from(tri[i]) + i64::from(sub.base_vertex)) as usize]);
+                let e = b - a;
+                let f = c - a;
+                let d = e.x * f.y - e.y * f.x;
+                let s = ((x - a.x) * f.y - (y - a.y) * f.x) / d;
+                let t = ((y - a.y) * e.x - (x - a.x) * e.y) / d;
+                if s >= 0. && t >= 0. && s + t <= 1. {
+                    let z = a.z + s * e.z + t * f.z;
+                    if !(0.0..=1.0).contains(&z) {
+                        continue;
+                    }
+                    let material = item
+                        .materials
+                        .get(section)
+                        .and_then(|m| m.map(|h| h.uid))
+                        .or(sub.default_material);
+                    hits.push((
+                        z,
+                        item.object_key,
+                        item.mesh.uid,
+                        section,
+                        triangle,
+                        material,
+                    ));
+                }
+            }
+        }
+    }
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    hits.truncate(4);
+    println!("TRIANGLE ({},{}) {hits:?}", index % w, index / w);
+}
+
+fn difference(tag: &str, a: &Trace, b: &Trace, frame: &Frame, locate: bool) {
+    let mismatch = |l: &[u8], r: &[u8]| {
+        assert_eq!(l.len(), r.len());
+        l.chunks_exact(4)
+            .zip(r.chunks_exact(4))
+            .enumerate()
+            .filter_map(|(i, (x, y))| {
+                x.iter()
+                    .zip(y)
+                    .any(|(a, b)| a.abs_diff(*b) > 1)
+                    .then_some(i)
+            })
+            .collect::<Vec<_>>()
+    };
+    let floats = |l: &[u8], r: &[u8]| {
+        assert_eq!(l.len(), r.len());
+        let mut max = 0f32;
+        let mut count = 0usize;
+        for (x, y) in l.chunks_exact(4).zip(r.chunks_exact(4)) {
+            if x != y {
+                count += 1;
+                max = max.max(
+                    (f32::from_le_bytes(x.try_into().unwrap())
+                        - f32::from_le_bytes(y.try_into().unwrap()))
+                    .abs(),
+                )
+            }
+        }
+        (count, max)
+    };
+    let lit = mismatch(&a.color, &b.color);
+    let base = mismatch(&a.base, &b.base);
+    let width = frame.pbr_passes[0].target.width as usize;
+    println!(
+        "DIFF {tag} lit={} base={} depth={:?} atlas={:?}",
+        lit.len(),
+        base.len(),
+        floats(&a.depth, &b.depth),
+        floats(&a.atlas, &b.atlas)
+    );
+    for &i in base.iter().chain(&lit).take(6) {
+        let at = i * 4..i * 4 + 4;
+        let depth = |p: &Trace| f32::from_le_bytes(p.depth[at.clone()].try_into().unwrap());
+        println!(
+            "POINT {tag} ({},{}) {:?} {:?} z={} {} base={:?} {:?}",
+            i % width,
+            i / width,
+            &a.color[at.clone()],
+            &b.color[at.clone()],
+            depth(a),
+            depth(b),
+            &a.base[at.clone()],
+            &b.base[at]
+        );
+    }
+    if locate {
+        for &i in base.iter().take(3) {
+            candidates(frame, i)
+        }
+    }
+}
+
 fn frozen_image(
     device: &mut WgpuDevice,
     shaders: PbrShaders<'_>,
@@ -464,6 +643,45 @@ fn compare(target: Target, project: &str, scratch: &Path) {
     // samples and prior cold starts on memory-constrained Vulkan adapters.
     let adapter = device.adapter_name().to_owned();
     drop(device);
+    if std::env::var_os("FALX_VERIFY_TRACE").is_some() {
+        let frame = frozen.as_ref().unwrap();
+        let mut reference = None;
+        for (tag, mode, clusters, hiz) in [
+            ("A", Legacy, false, false),
+            ("B", Cpu, false, false),
+            ("I", Gpu, false, false),
+            ("C", Gpu, true, false),
+            ("H", Gpu, true, true),
+        ] {
+            let read = || {
+                let mut device = open_device();
+                assert_eq!(device.adapter_name(), adapter);
+                snapshot(&mut device, shaders, frame, mode, clusters, hiz)
+            };
+            let sample = read();
+            if let Some(a) = &reference {
+                difference(
+                    &format!("{project} {target:?} A/{tag}"),
+                    a,
+                    &sample,
+                    frame,
+                    tag == "C" || tag == "B",
+                );
+            }
+            let repeat = read();
+            difference(
+                &format!("{project} {target:?} {tag}/{tag}"),
+                &sample,
+                &repeat,
+                frame,
+                false,
+            );
+            if tag == "A" {
+                reference = Some(sample)
+            }
+        }
+        return;
+    }
     for debug in [false, true] {
         let mut control = None;
         for (mode, cluster) in [

@@ -168,6 +168,7 @@ pub(crate) struct View {
 #[derive(Default)]
 pub(crate) struct Occlusion {
     pub enabled: bool,
+    pub capture: bool,
     pub number: u64,
     pub histories: HashMap<u64, History>,
     pub views: HashMap<usize, View>,
@@ -177,7 +178,8 @@ pub(crate) fn plan<'g, 'e>(
     view: &mut ViewBuildContext<'_>,
 ) -> Result<bool> {
     let ctx = &mut view.frame_lists.hiz;
-    if !ctx.enabled || view.frame_lists.capture.report.actual != SubmissionMode::Gpu {
+    let cull = ctx.enabled && view.frame_lists.capture.report.actual == SubmissionMode::Gpu;
+    if !cull && !ctx.capture {
         return Ok(false);
     }
     let (Ok(key), Ok(_), Some(limits)) = (
@@ -230,12 +232,15 @@ pub(crate) fn plan<'g, 'e>(
         .histories
         .get(&view.pass.view_key)
         .filter(|p| {
-            p.size == view.size
+            cull && p.size == view.size
                 && p.number.checked_add(1) == Some(ctx.number)
                 && p.projection == projection
         })
         .cloned();
     let valid = old.is_some();
+    if !cull {
+        levels.truncate(1);
+    }
     let buffer = view.device.labeled_buffer(
         "HiZ",
         bytes,
