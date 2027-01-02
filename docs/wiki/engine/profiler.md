@@ -62,6 +62,8 @@ flowchart LR
 
 [原生压力测试](../../../engine/tools/shader-build/tests/common/driven.rs)区分静态输入和每八个实例移动一个的输入。`DRIVEN_GRID` 计入更新和提交，`drained` 含最后排空时间。默认移动轨迹在两个位置间交替，同一帧槽再次使用时可能命中原值。在 `FALX_VERIFY_SWEEP=1` 下加 `FALX_VERIFY_UNIQUE_POSES=1` 可单测每帧位置都变化的移动组。用 `DRIVEN_TRAJECTORY`、`cull_edits`、`cull_writes` 核对输入和实际上传。另开八帧采样窗口，带 `moving` 的窗口保持原移动比例。比较 `RHI::PbrDraw`、`ViewPrepare::Post`、`RHI::Encode`、`RHI::Submit` 和 GPU 分段时，先确认观察的是同一组输入。CPU 父级耗时包含子级，不重复相加。按 `PassReport` 区分物理计算页与图形批次，一页可对应多条图形命令，已录命令也可能为零计数。
 
+Windows 的 `driven_scene` 在压力测试中可加 `FALX_VERIFY_FRAME_TRACE=1` 定位慢帧。每条 `DRIVEN_FRAME` 以毫秒报告输入编辑、未通过的调用及重试、最后一次成功绘制调用，另列重试次数和至少 1 ms 的 CPU 阶段。跨调用的阶段时间可以包含重试。若 `RenderGraph::PrepareRendererLists` 周期性升高，检查两个在途槽是否都还保有可用的姿态历史。开启诊断会改变采集开销，正式帧时须关闭它。
+
 ### 内置模块与可扩展埋点
 
 `engine/runtime/profiler/` 内置三个模块（`MODULE_CPU = 0`、`MODULE_GPU = 1`、`MODULE_RENDERING = 2`），同时支持通过 `register_module`、`register_counter_track`、`register_marker_track`、`register_gpu_queue` 与 `profile_thread!`（`set_current_thread_name`）动态注册自定义模块、轨道、Scope、Counter 与 Marker，通用轨道按事件类型自动呈现。

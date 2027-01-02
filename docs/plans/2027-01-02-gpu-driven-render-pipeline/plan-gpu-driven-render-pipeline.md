@@ -436,12 +436,12 @@ PA2373 的 `driven_probe` 在同样的 8,192 实例、每 8 个移动 1 个的�
 ### Task 12: 复跑批准稿验收
 
 **Files:**
-- Modify: `docs/wiki/engine/gpu-driven-rendering.md`、`docs/wiki/engine/profiler.md`、`docs/plans/2027-01-02-gpu-driven-render-pipeline/plan-gpu-driven-render-pipeline.md`、`engine/runtime/rhi/wgpu/wgpu_device.rs`、`engine/tools/shader-build/tests/local_shadow_cache.rs`
+- Modify: `docs/wiki/engine/gpu-driven-rendering.md`、`docs/wiki/engine/profiler.md`、`docs/plans/2027-01-02-gpu-driven-render-pipeline/plan-gpu-driven-render-pipeline.md`、`engine/runtime/rhi/wgpu/wgpu_device.rs`、`engine/tools/shader-build/tests/local_shadow_cache.rs`、`engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/common/timing.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/runtime/render/pipeline/tests/offscreen_output.rs`
 - Verify: `docs/scope/2027-01-02-gpu-driven-render-pipeline.md`
 
 **Acceptance:** 对照批准稿 12 项，保留失败、部分通过和实测范围。比较同一设备、质量、视角、预热和重复轮次下的 P50、P95、计数和上传。
 
-- [ ] **Step 1:** 复跑 Task 8 所列工作区、三端原生验证、实景、Wasm 及受影响的目标检查。禁止跨基线混算 A/B/C。 通过 `FALX_VERIFY_ADAPTER` 在 Windows 离屏验证中指定适配器全名，找不到或不满足要求则报错。保留默认卡 Intel 与 RTX 5070 的独立实测。 单独在点光加聚光的七页 Atlas 上验证 C 离屏投影者。固定物体和光源，跨越同一档集合的阈值、等待与就绪、删除，逐页与固定实际档的强制全绘作比较，检查间接命令和主色。
+- [ ] **Step 1:** 复跑 Task 8 所列工作区、三端原生验证、实景、Wasm 及受影响的目标检查。禁止跨基线混算 A/B/C。 通过 `FALX_VERIFY_ADAPTER` 在 Windows 离屏验证中指定适配器全名，找不到或不满足要求则报错。保留默认卡 Intel 与 RTX 5070 的独立实测。 单独在点光加聚光的七页 Atlas 上验证 C 离屏投影者。固定物体和光源，跨越同一档集合的阈值、等待与就绪、删除，逐页与固定实际档的强制全绘作比较，检查间接命令和主色。 在 Windows 连续运动组换序复测，`FALX_VERIFY_FRAME_TRACE=1` 单独诊断逐帧修改、帧槽等待、成功调用与 CPU 分段。诊断运行不得代替正常流水结果。 对照同一帧号、两在途槽都退役的场景，检查完成槽的复用次序、物体历史和新目标发布。复跑连续运动与常规运动，并保留修订前的数据。
 - [ ] **Step 2:** 同步已验证行为，运行 plan 与 wiki 校验和差异检查，按单元 checkpoint。
 - [ ] **Step 3:** 核对已推送基点、远端和主工作树隔离状态。按实际验收结果执行 finalize，保留未合入分支，禁止强推、重置或处理其他工作树。
 
@@ -969,3 +969,47 @@ cargo test --release --locked -p falx-build --test city_cook -- city_verify --ex
 | 100，近档等待 | 1 | 无 | 无 | 2 |
 | 100，近档到达 | 0 | 5 | 6 | 2 |
 | 删除受测投影者 | 无 | 5 | 6 | 1 |
+
+#### 最终兼容验证
+
+- 磁盘行程三个命令各通过 1 项。Intel Vulkan 1280×720 Deferred 的 12 个区间共 1,149 个采样帧都提交了非空画面。回查 4,224 个 Cell，20,589 个资源，20,552 个 Mesh，1,048,576 栋建筑、524,288 辆车与 4,160 个代理。这是独立合成城市场景的内容及流送回归，不能当作单帧可见物体、三角形或 C 性能证据。
+- 重新导出隔离副本 `small-scene`，执行 Task 11 的完整 Web 入口。Edge 159.0.4402.78，WebGPU Intel Xe-LPG，29 个资源，状态 2，1280×720，颜色数 22,725，窗口内队列提交 5→24、累计 `drawIndexed` 12→244、间接 0，页面及设备错误均为空。此处不要求 Web 启用 C。
+- 下列检查全部通过。最后一条沿用 Task 8 的 NDK 27.2 API 24 环境。城市工具引用的 `metro.rs::start`、`metro_audit.rs::observe_ecs` 有既存未使用告警。
+
+```powershell
+cargo check --release --locked --workspace --tests --keep-going --message-format short
+cargo check --release --locked -p falx-shader-build --features city-gpu --tests --message-format short
+cargo check --release --locked -p falx-cli --features driven-verify,scene-gpu --tests --message-format short
+cargo check --release --locked -p falx-web --target wasm32-unknown-unknown
+cargo check --release --locked -p falx-native --features pc-vulkan,profiler
+cargo check --release --locked -p falx-android --target aarch64-linux-android
+```
+
+**原轨迹的版本差异。** 与 Task 8 同设备同配置的 C 对照，8,192 个对象、每八个移动一个，Intel DX12 的 P50/P95 由 53.50/608.57 降至 4.97/5.76 ms，Vulkan 由 46.35/57.39 降至 3.90/4.24 ms，PA2373 由 158.77/163.56 降至 21.53/26.11 ms。静止 8,192 的 C 仍比本次 A、B 快，但与旧 C 相比出现回退，P50 分别由 0.81、0.70、8.30 变为 1.66、1.47、9.67 ms。原子无序压紧不可用作正确性对照，当前版本为同深度的稳定顺序保留了额外扫描工作。实测包含多项变化，不能将差异全部归于同一因素。
+
+#### 连续运动长尾排查
+
+同一代码与原先的每帧不同位置，在释放所有本轮编译与图形进程后，先 Intel 再 NVIDIA，继而反序。没有丢弃第一轮。下表是每次三轮各 16 帧的中位 P50/P95（ms），只看 8,192 个对象、每八个移动一个的补充轨迹。
+
+| 适配器及后端 | 第几次 | A | B | C | C+F | C+H |
+| --- | --- | --- | --- | --- | --- | --- |
+| Intel Dx12 | 1 | 30.00/35.96 | 36.71/44.14 | 5.82/6.45 | 8.65/9.74 | 10.34/11.91 |
+| Intel Vulkan | 1 | 23.76/25.78 | 29.68/31.91 | 14.20/59.31 | 5.72/6.41 | 8.41/10.12 |
+| Intel Dx12 | 2 | 29.06/54.35 | 37.81/62.60 | 5.30/6.00 | 6.21/7.08 | 8.82/9.16 |
+| Intel Vulkan | 2 | 22.77/23.43 | 29.42/32.40 | 4.26/4.78 | 5.36/6.12 | 6.82/7.25 |
+| Intel Dx12 | 3 | 27.67/31.89 | 34.03/54.78 | 4.11/4.86 | 5.63/6.24 | 8.70/9.74 |
+| Intel Vulkan | 3 | 22.02/23.11 | 28.24/28.89 | 4.03/4.89 | 4.80/5.32 | 6.66/7.05 |
+| RTX Dx12 | 1 | 35.11/42.38 | 40.92/47.49 | 5.93/84.10 | 5.48/6.58 | 8.34/10.29 |
+| RTX Vulkan | 1 | 21.47/23.77 | 27.34/29.52 | 4.30/4.96 | 6.28/7.82 | 7.78/12.55 |
+| RTX Dx12 | 2 | 32.19/37.17 | 38.86/41.71 | 3.72/82.41 | 4.41/5.79 | 6.45/7.56 |
+| RTX Vulkan | 2 | 20.30/21.56 | 25.26/26.63 | 3.18/3.68 | 4.60/5.67 | 6.32/8.24 |
+| RTX Dx12 | 3 | 31.64/35.25 | 39.92/42.84 | 3.33/83.37 | 4.36/5.66 | 7.16/8.64 |
+| RTX Vulkan | 3 | 18.85/19.56 | 25.03/26.26 | 4.33/5.59 | 4.48/5.17 | 7.06/7.84 |
+
+Intel Vulkan 的 570 ms 单帧没有复现，RTX DX12 的 C 每次都有明显长尾。对 `driven_scene` 另设 `FALX_VERIFY_SWEEP=1`、`FALX_VERIFY_UNIQUE_POSES=1`、`FALX_VERIFY_FRAME_TRACE=1`，仅运行 `dx12_submission_modes`。诊断只记录 CPU scope、姿态编辑、失败调用与重试、成功调用的时间，不用它代替正常帧时。48 个计时帧里，15 帧成功调用超过 25 ms。第 21 帧姿态编辑 0.778 ms，重试 0，成功调用 92.366 ms，其中 `RenderGraph::PrepareRendererLists` 81.91 ms。第 24、37、40、43 帧同样在此阶段约 70 ms。25 ms 只用于定位异常样本，不是验收门槛。
+
+`cargo test --release --locked -p falx-runtime --lib -- render::pipeline::tests::offscreen_output --nocapture` 在第一个成功帧之后加入第二槽，两槽都已退役。原来再次取槽 0，回归期望槽 1，得到 3 通过、1 失败。旧代码按槽号找空位，GPU 很快时第二槽可连续失用。姿态历史最多保留在途槽数加一份编辑，过期后 `take_scene` 必须放弃已缓存列表。
+
+原生请求 Gpu 且已有两个槽时，按队列提交顺序使用较早的槽。初次重叠仍按需分配，槽忙仍由宿主重试，不同步读回。相同外部帧号也按实际提交轮换，失败时仍发布原目标。`cargo test --release --locked -p falx-runtime --lib -- render:: scene::instanced lod_cut` 通过 282 项，1 忽略，覆盖目标发布、失败、跳帧和两槽交替。
+
+同一 RTX DX12 诊断复跑，C 计时 48 帧成功调用最长 4.334 ms，零重试，超过 25 ms 的帧为 0，列表阶段最大 1.21 ms。C+F 最长 6.806 ms。C+H 在第 36 帧仍有一次 77.803 ms 的峰值，其中列表准备 56.55 ms。该观测不能保证以后不发生冷建或其它慢帧。

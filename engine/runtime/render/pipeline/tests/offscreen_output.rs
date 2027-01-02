@@ -41,6 +41,35 @@ fn reuse_of_lower_slot_publishes_all_new_targets() {
 }
 
 #[test]
+fn driven_retired_slots_do_not_age_out_of_pose_history() {
+    let mut renderer = PbrRenderer::default();
+    assert!(renderer.set_submission_mode(SubmissionMode::Gpu));
+    let mut dev = FakeDevice::default_wgpu_like();
+    let lib = test_shader_library();
+    let frame = frame(&[1]);
+    assert!(
+        renderer
+            .draw(&mut dev, PbrShaders::web(&lib), &frame)
+            .unwrap()
+    );
+    assert_eq!(renderer.last_submitted_slot, Some(0));
+    // Reserve a second slot just as on an overlap. Completing immediately
+    // must not starve it until a later GPU stall.
+    renderer.frames.push(FrameSlot::default());
+    for expected in [1, 0, 1, 0, 1] {
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        assert_eq!(renderer.last_submitted_slot, Some(expected));
+        let id = TargetId(1);
+        let actual = &renderer.frames[expected].offscreen_outputs[&id].1;
+        assert!(renderer.output(id).unwrap().same_resource(actual));
+    }
+}
+
+#[test]
 fn skipped_frame_preserves_outputs_until_next_submission_retires_missing_targets() {
     let mut renderer = PbrRenderer::default();
     let mut dev = FakeDevice::default_wgpu_like();

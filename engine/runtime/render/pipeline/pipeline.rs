@@ -1218,7 +1218,19 @@ impl PbrRenderer {
     }
 
     fn acquire_slot(&mut self, device: &dyn gpu::Device) -> Result<Option<usize>> {
+        // Native submissions retire in queue order. If both in-flight
+        // slots are allocated, repeatedly picking slot zero can starve
+        // slot one past the retained pose log and force a full rebuild
+        // on the next overlap. Prefer the older slot even when both are
+        // idle. Keep single-slot operation and non-blocking retries.
         for (i, slot) in self.frames.iter().enumerate() {
+            if !cfg!(target_arch = "wasm32")
+                && self.submission_mode == SubmissionMode::Gpu
+                && self.frames.len() == 2
+                && self.last_submitted_slot == Some(i)
+            {
+                continue;
+            }
             let done = match slot.submission {
                 Some(id) => device.queue().is_complete(id)?,
                 None => true,

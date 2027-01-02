@@ -1298,7 +1298,16 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
             });
             renderer.set_hiz(hiz);
             let mut peak = 0;
+            #[cfg(windows)]
+            let trace = std::env::var_os("FALX_VERIFY_FRAME_TRACE").is_some();
             for round in 0..=3 {
+                #[cfg(windows)]
+                let mut timings = Vec::new();
+                #[cfg(windows)]
+                if trace {
+                    use falx_runtime::profiler;
+                    profiler::start_session(profiler::CAT_CPU);
+                }
                 let wall = Instant::now();
                 let mut samples = vec![];
                 let mut edits = vec![];
@@ -1306,16 +1315,36 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                     let t = Instant::now();
                     frame.number += 1;
                     move_subset(&mut frame, moving, unique);
-                    edits.push(t.elapsed().as_secs_f64() * 1000.);
+                    let edit = t.elapsed().as_secs_f64() * 1000.;
+                    edits.push(edit);
+                    #[cfg(windows)]
+                    let mut retry = (0u32, 0.);
                     while !renderer.draw(device, shaders, &frame).unwrap() {
                         assert!(t.elapsed().as_secs() < 60);
                         std::thread::yield_now();
+                        #[cfg(windows)]
+                        if trace {
+                            retry = (retry.0 + 1, t.elapsed().as_secs_f64() * 1000. - edit);
+                        }
                     }
-                    samples.push(t.elapsed().as_secs_f64() * 1000.);
+                    let elapsed = t.elapsed().as_secs_f64() * 1000.;
+                    samples.push(elapsed);
+                    #[cfg(windows)]
+                    if trace {
+                        timings.push((edit, retry.1, elapsed - edit - retry.1, retry.0));
+                    }
                     peak = peak.max(renderer.submission_page_bytes().1);
                 }
                 drain(device);
                 let mean = wall.elapsed().as_secs_f64() * 1000. / 16.;
+                #[cfg(windows)]
+                if trace {
+                    crate::timing::print_trace(
+                        frame.number - 15,
+                        &format!("{target} {mode:?} cluster={cluster} hiz={hiz}"),
+                        &timings,
+                    );
+                }
                 if round > 0 {
                     samples.sort_by(f64::total_cmp);
                     edits.sort_by(f64::total_cmp);
