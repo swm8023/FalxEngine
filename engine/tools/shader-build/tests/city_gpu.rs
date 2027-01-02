@@ -203,6 +203,9 @@ fn city_hlod_files_gpu() {
     render_route(true, true);
 }
 
+#[path = "common/shader_workspace.rs"]
+mod shader_workspace;
+
 fn render_route(dense: bool, disk: bool) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let mut reader = disk.then(|| files::Files::new(&root));
@@ -220,7 +223,7 @@ fn render_route(dense: bool, disk: bool) {
     .collect();
     let startup = Instant::now();
     let library = build_library_v2(
-        &root,
+        &shader_workspace::prepare(if dense { if disk { "city-hlod-files" } else { "city-hlod" } } else { "city" }),
         &Default::default(),
         &requests,
         ShaderTarget::Vulkan,

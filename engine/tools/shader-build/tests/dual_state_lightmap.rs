@@ -37,7 +37,9 @@ use falx_runtime::{
 use falx_shader_build::{
     BUILTIN_SYSTEM_SHADERS, ShaderCompileRequestV2, ShaderTarget, build_library_v2,
 };
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
+#[path = "common/shader_workspace.rs"]
+mod shader_workspace;
 
 fn upload(assets: &AssetStore, name: &str, row: &[[u8; 4]]) -> AssetUid {
     let uid = AssetUid::deterministic("dual-lightmap", name);
@@ -135,7 +137,7 @@ fn run(target: ShaderTarget) {
         ShaderTarget::Vulkan => "vulkan",
         ShaderTarget::Web => unreachable!(),
     };
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = shader_workspace::prepare(&format!("lightmaps-{target:?}"));
     let requests: Vec<_> = [
         "engine/surface/lit.shader.toml",
         "engine/surface/unlit.shader.toml",

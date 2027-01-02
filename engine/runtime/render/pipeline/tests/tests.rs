@@ -365,6 +365,7 @@ pub(super) fn test_shader_library() -> ShaderLibraryV2 {
     lib.shaders.push(ShaderEntry {
         uid: AssetUid::deterministic("falx.engine", "/shaders/shadow"),
         path: "engine/shadow.shader.toml".into(),
+        domain: crate::fileloader::shader_v2::ShaderDomain::System,
         name: "Shadow".into(),
         variants: vec![CompiledVariant {
             pass: "shadow".into(),
