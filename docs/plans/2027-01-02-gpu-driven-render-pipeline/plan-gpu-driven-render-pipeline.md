@@ -337,3 +337,51 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 **图像判定。** 单独重建时存在场景差异，另用同一个冻结帧对照。在 1280×720 的 DX12 上，A/A 在两个场景均 0 个差异像素，C 相对 A 分别有 12、4 个，最大通道差为 168、48。关闭细筛后分别剩 6、0 个。Vulkan 的 A/A 已有差异，C 的差异数量分别为 34、67 个。未把这种差异归因于具体材质、精度或顺序，也未设事后容差。单独的主影、遮挡、容量和选档功能样本通过，但实景严格等图仍未通过。
 
 **验收边界。** 真实物体负载与百万级主视图分开测量。仅对上述已核对图像的静止实例样本报告确定的性能改善，移动和实景的回退保留。Android 没有外部带宽计数器读数，Web 未运行完整实景。批量组件和普通组件混用覆盖到 ECS 与提取测试，未单独实测整场播放。StencilRef 的拆批只在状态键单元中核对。
+
+### Task 9: 追踪冻结帧与光栅化次序
+
+**Files:**
+- Modify: `engine/tools/cli/driven_verify.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/scene_draw/sort.rs`、`engine/runtime/render/driven/hiz.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`
+- Test: `engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/tools/cli/driven_verify.rs`
+
+**Acceptance:** 同一份不可变对象和资源、同一镜头与渲染参数下比较 A/A、B/B、C/C 以及 B/A、C/A。定位固定差异在深度、材质、照明或其它阶段的首个证据。判定仍用原 1280×720、通道误差大于 1 的差异像素，不改源场景、画质、采样点或容差。
+
+- [ ] **Step 1:** 从已推送的 `045351f` 开始。仅把源文件复制到既有验证目录。按 Task 8 的 `driven_scene`、`driven_verify::project` 入口，分离三路重复性和冻结后的差异点，保留关闭细筛与打开细筛的独立对照。诊断组不计入流水帧时。
+- [ ] **Step 2:** 按首个差异建立原生回归。修正可重排边界、同深度写入或实际查明的根因。用原来的两个实景、两个 PC 后端、双阶段深度和跨 Mesh 样本复核。
+- [ ] **Step 3:** 将验证过的图像诊断与修复分别 checkpoint，记录仍未解决的差异。
+
+### Task 10: 动态增量与合并计算
+
+**Files:**
+- Modify: `engine/runtime/render/driven/selection.rs`、`engine/runtime/render/driven/ranges.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/driven/submit.rs`、`engine/runtime/render/driven/clusters.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/pbr.rs`、`engine/runtime/render/view/queue.rs`、`engine/runtime/render/view/retained.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/runtime/render/scene_draw/object_storage.rs`、`engine/runtime/render/scene_draw/draw.rs`、`engine/runtime/rhi/api/gpu.rs`、`engine/runtime/rhi/wgpu/gpu_device.rs`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/assets/shaders/system/instance_cull.wesl`
+- Test: `engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/common/timing.rs`、`engine/tools/cli/driven_verify.rs`
+
+**Acceptance:** 在原生路径继续执行剔除与真实间接绘制。按需更新变化的输入，复用不变模板。减少重复编码和按批计算工作，不丢备用能力，不使主影、历史、容量、动静归属与槽位失效。
+
+- [ ] **Step 1:** 对照 Task 8 的 29/554、11/517 个 Pass 与每帧 Dispatch 及空命令。根据开销分离页面、绑定和 Compute 的工作单位，测同几何、跨几何、容量溢出和 65,537 项。
+- [ ] **Step 2:** 按原有 1,024、8,192、1/8 移动以及两个实景核验提交、上传、可见覆盖和逐段耗时。以同一命令 `FALX_VERIFY_SWEEP=1` 重跑 `driven_scene`，用图像和跨档验证约束增量复用。
+- [ ] **Step 3:** 按单元验证后 checkpoint，单列收益、退化和轮间波动。
+
+### Task 11: 混合实例和兼容回归
+
+**Files:**
+- Modify: `engine/runtime/scene/instanced.rs`、`engine/runtime/render/sync.rs`、`engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/launchers/android/examples/driven_probe.rs`、`engine/tools/shader-build/tests/system_contracts.rs`
+- Verify: `engine/launchers/web/Cargo.toml`、`engine/tools/render-depth.test.mjs`、`engine/runtime/render/driven.rs`
+
+**Acceptance:** 普通与显式实例同场增删、显隐、移动、代际及分区归属可以核对。实际模板参考值有可观察的拆批证据。Web 检查兼容入口，Android 运行当前库的真实 GPU 验证。
+
+- [ ] **Step 1:** 运行 `cargo test --release --locked -p falx-runtime --lib -- driven render::sync` 和原生 `driven_scene`。对照增删前后实例、材质与主影可见量，检查真实命令拆批。
+- [ ] **Step 2:** 按 Task 8 的安全约束验证 Web 与 Android。设备验证后清理本次临时目录，记录缺失的能力与指标。
+- [ ] **Step 3:** 独立 checkpoint 可复现入口及证据。
+
+### Task 12: 复跑批准稿验收
+
+**Files:**
+- Modify: `docs/wiki/engine/gpu-driven-rendering.md`、`docs/wiki/engine/profiler.md`、`docs/plans/2027-01-02-gpu-driven-render-pipeline/plan-gpu-driven-render-pipeline.md`
+- Verify: `docs/scope/2027-01-02-gpu-driven-render-pipeline.md`
+
+**Acceptance:** 对照批准稿 12 项，保留失败、部分通过和实测范围。比较同一设备、质量、视角、预热和重复轮次下的 P50、P95、计数和上传。
+
+- [ ] **Step 1:** 复跑 Task 8 所列工作区、三端原生验证、实景、Wasm 及受影响的目标检查。禁止跨基线混算 A/B/C。
+- [ ] **Step 2:** 同步已验证行为，运行 plan 与 wiki 校验和差异检查，按单元 checkpoint。
+- [ ] **Step 3:** 核对已推送基点、远端和主工作树隔离状态。按实际验收结果执行 finalize，保留未合入分支，禁止强推、重置或处理其他工作树。
