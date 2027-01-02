@@ -201,6 +201,30 @@ fn run(target: ShaderTarget) {
             }
         }
     }
+    // Static inputs must survive a full frame-slot rotation. The output
+    // counters are reset from a retained template, including after culling.
+    let mut renderer = PbrRenderer::default();
+    renderer.set_submission_mode(Gpu);
+    let mut frame = fixture();
+    frame.pbr_passes[0].lights.clear();
+    for i in 1..=10 {
+        frame.number = i;
+        if i == 9 {
+            let item = &mut Arc::make_mut(&mut frame.pbr_passes[0].objects)[0];
+            item.world_center[0] = 500.;
+            item.model = Mat4::from_translation(Vec3::X * 500.);
+        }
+        assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
+        let report = block_on(renderer.submission_report(&device)).unwrap();
+        if i == 8 {
+            assert_eq!(report.uploaded_bytes, 0);
+        }
+        if i >= 9 {
+            assert_eq!(report.main_shading(1).triangles, 12);
+        } else {
+            assert_eq!(report.main_shading(1).triangles, 24);
+        }
+    }
     let mut renderer = PbrRenderer::default();
     let mut frame = fixture();
     for (mode, d, two, third, history) in [

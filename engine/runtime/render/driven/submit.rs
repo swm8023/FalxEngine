@@ -72,6 +72,7 @@ pub(crate) fn encode(
     capture: &mut Capture,
     pass_index: usize,
     selection: Option<&gfx::Buffer>,
+    pages: &mut super::resident::Pages,
 ) -> Result<IndirectList> {
     use gpu::BufferUsage as U;
     let mut inputs = Vec::with_capacity(96 + 64 * candidates.len());
@@ -122,23 +123,40 @@ pub(crate) fn encode(
         cursor as usize == candidates.len(),
         "missing indirect candidates",
     )?;
-    let scene = device.labeled_buffer(
+    let uploaded = &mut capture.report.uploaded_bytes;
+    let scene = pages.get(
+        device,
         "InstanceCull.Candidates",
-        inputs.len() as u64,
+        inputs.len(),
         U::STORAGE | U::COPY_DST,
+        Some(&inputs),
+        uploaded,
     )?;
-    let visible = device.labeled_buffer(
+    let visible = pages.get(
+        device,
         "InstanceCull.Visible",
-        cursor as u64 * 8,
+        cursor as usize * 8,
         U::STORAGE | U::VERTEX,
+        None,
+        uploaded,
     )?;
-    let commands = device.labeled_buffer(
+    let template = pages.get(
+        device,
+        "InstanceCull.Template",
+        args.len(),
+        U::COPY_SRC | U::COPY_DST,
+        Some(&args),
+        uploaded,
+    )?;
+    let commands = pages.get(
+        device,
         "InstanceCull.IndexedArgs",
-        args.len() as u64,
+        args.len(),
         U::INDIRECT | U::STORAGE | U::COPY_DST | U::COPY_SRC,
+        None,
+        uploaded,
     )?;
-    device.upload_buffer(&scene, 0, &inputs)?;
-    device.upload_buffer(&commands, 0, &args)?;
+    encoder.copy_buffer(&template, 0, &commands, 0, args.len() as u64);
     let group = device.bind_group(
         &pipeline.layouts[0],
         &[
@@ -168,7 +186,6 @@ pub(crate) fn encode(
     }
     #[cfg(feature = "profiler")]
     encoder.set_last_pass_profile("InstanceCull".into(), vec!["InstanceCull".into()]);
-    capture.report.uploaded_bytes += (inputs.len() + args.len()) as u64;
     capture
         .buffers
         .push((pass_index, commands.clone(), args.len() as u64));

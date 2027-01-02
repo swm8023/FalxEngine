@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod lod;
 pub mod ranges;
 pub mod selection;
+pub(crate) mod resident;
 pub(crate) mod submit;
 
 pub use diagnostics::{DrawCounts, FrameReport, PassReport};

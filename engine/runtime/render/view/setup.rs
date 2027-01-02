@@ -1443,6 +1443,7 @@ impl FrameRendererLists {
                         &mut self.capture,
                         pass_index,
                         self.selected.as_ref(),
+                        &mut resources.cull_pages,
                     )?);
                 } else {
                     let mut list_has_storage = false;

@@ -19,6 +19,7 @@ pub(crate) struct DrawResources {
     uniform_buckets: HashMap<usize, UniformBucket>,
     frame_tick: u64,
     pub(crate) draw_instances: DrawInstanceBuffer,
+    pub(crate) cull_pages: crate::render::driven::resident::Pages,
 }
 
 #[derive(Default)]
@@ -36,12 +37,14 @@ struct Uniform {
 impl DrawResources {
     pub(crate) fn begin_frame(&mut self) {
         self.draw_instances.begin_frame();
+        self.cull_pages.begin();
         for bucket in self.uniform_buckets.values_mut() {
             bucket.next = 0;
         }
     }
 
     pub(crate) fn finish(&mut self) {
+        self.cull_pages.finish();
         self.frame_tick = self.frame_tick.saturating_add(1);
         let now = self.frame_tick;
         self.uniform_buckets.retain(|_, bucket| {
