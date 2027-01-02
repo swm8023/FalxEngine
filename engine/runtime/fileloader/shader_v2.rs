@@ -997,6 +997,103 @@ pub struct ShaderLibraryV2 {
     pub ui_schemas: Option<Vec<ShaderUiSchema>>,
 }
 
+// Frame-time index key only. Keep the archive format and the stored layout,
+// variant and stage hashes independent of this representation.
+fn sign_str(h: &mut Blake3, value: &str) {
+    h.update(&(value.len() as u32).to_le_bytes());
+    h.update(value.as_bytes());
+}
+
+fn sign_keywords(h: &mut Blake3, keywords: &BTreeMap<String, VariantValue>) {
+    h.update(&(keywords.len() as u32).to_le_bytes());
+    for (name, value) in keywords {
+        sign_str(h, name);
+        match value {
+            VariantValue::Bool(v) => h.update(&[0, u8::from(*v)]),
+            VariantValue::Int(v) => {
+                h.update(&[1]);
+                h.update(&v.to_le_bytes());
+            }
+            VariantValue::Enum(v) => {
+                h.update(&[2]);
+                sign_str(h, v);
+            }
+        }
+    }
+}
+
+// Reflected type strings are verbose and shared by many inputs and fields.
+// Use only exact matches from this shader in this call. Unseen types beyond
+// the fixed stack table are always hashed literally.
+#[derive(Default)]
+struct SignatureTypes<'a>([Option<&'a str>; 16]);
+
+impl<'a> SignatureTypes<'a> {
+    fn sign(&mut self, h: &mut Blake3, ty: &'a str) {
+        for (index, slot) in self.0.iter_mut().enumerate() {
+            match *slot {
+                Some(known) if ty == known => {
+                    h.update(&[index as u8]);
+                    return;
+                }
+                None => {
+                    *slot = Some(ty);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        h.update(&[u8::MAX]);
+        sign_str(h, ty);
+    }
+}
+
+fn sign_bindings<'a>(
+    h: &mut Blake3,
+    bindings: &'a [Binding],
+    previous: &[Binding],
+    types: &mut SignatureTypes<'a>,
+) {
+    h.update(&(bindings.len() as u32).to_le_bytes());
+    for (i, b) in bindings.iter().enumerate() {
+        // Zero means exactly the same reflected binding at this position in
+        // the preceding variant. No references or hashes survive this call.
+        if previous.get(i) == Some(b) {
+            h.update(&[0]);
+            continue;
+        }
+        let kind = match b.kind {
+            BindingKind::Uniform => 1,
+            BindingKind::Storage { read_only: false } => 2,
+            BindingKind::Storage { read_only: true } => 3,
+            BindingKind::Texture2D => 4,
+            BindingKind::Texture2DArray => 5,
+            BindingKind::Texture3D => 6,
+            BindingKind::TextureCube => 7,
+            BindingKind::DepthTexture2D => 8,
+            BindingKind::Sampler => 9,
+            BindingKind::ComparisonSampler => 10,
+        };
+        h.update(&[kind, u8::from(b.minimum_size.is_some())]);
+        if let Some(size) = b.minimum_size {
+            h.update(&size.to_le_bytes());
+        }
+        h.update(&b.group.to_le_bytes());
+        h.update(&b.binding.to_le_bytes());
+        sign_str(h, &b.name);
+        h.update(&(b.stages.len() as u32).to_le_bytes());
+        for stage in &b.stages {
+            h.update(&[*stage as u8]);
+        }
+        h.update(&(b.fields.len() as u32).to_le_bytes());
+        for field in &b.fields {
+            sign_str(h, &field.name);
+            h.update(&field.offset.to_le_bytes());
+            types.sign(h, &field.ty);
+        }
+    }
+}
+
 impl ShaderLibraryV2 {
     pub fn intern_blob(&mut self, blob: StageBlob) -> u32 {
         if let Some(idx) = self.blobs.iter().position(|b| b.hash == blob.hash) {
@@ -1062,18 +1159,56 @@ impl ShaderLibraryV2 {
         Ok(())
     }
 
-    /// Content-based Blake3 signature over all blobs, shaders, layouts, variants, and capabilities.
-    /// Replaces raw pointer addresses so in-place hot-reload mutations invalidate `ShaderIndex` reliably.
+    /// Cache identity for shader selection and binding contracts. Reflection can
+    /// change in place without changing a compiled blob or a variant key.
     pub fn content_signature(&self) -> [u8; 32] {
         let mut h = Blake3::new();
         h.update(&(self.blobs.len() as u32).to_le_bytes());
         for blob in &self.blobs {
             h.update(&blob.hash);
+            // Empty placeholder stages do not participate in contract checks.
+            let (kind, empty) = match &blob.payload {
+                StageBlobPayload::Wgsl(s) => (0, s.is_empty()),
+                StageBlobPayload::Dxil(b) => (1, b.is_empty()),
+                StageBlobPayload::Spirv(w) => (2, w.is_empty()),
+            };
+            h.update(&[kind, u8::from(empty)]);
         }
         h.update(&(self.shaders.len() as u32).to_le_bytes());
         for s in &self.shaders {
             h.update(s.uid.as_bytes());
+            sign_str(&mut h, &s.path);
             h.update(&s.layout.layout_hash.to_le_bytes());
+            // Surface depth validation consults the live material slots, even
+            // if a hot edit has not regenerated the stored layout hash.
+            h.update(&s.layout.stride_bytes.to_le_bytes());
+            h.update(&(s.layout.params.len() as u32).to_le_bytes());
+            for p in &s.layout.params {
+                sign_str(&mut h, &p.name);
+                h.update(&[p.ty as u8]);
+                h.update(&p.offset.to_le_bytes());
+                h.update(&p.size.to_le_bytes());
+            }
+            h.update(&(s.layout.textures.len() as u32).to_le_bytes());
+            for t in &s.layout.textures {
+                sign_str(&mut h, &t.name);
+                h.update(&t.binding.to_le_bytes());
+                h.update(&[t.dim as u8]);
+            }
+            h.update(&(s.layout.samplers.len() as u32).to_le_bytes());
+            for sampler in &s.layout.samplers {
+                sign_str(&mut h, &sampler.name);
+                h.update(&sampler.binding.to_le_bytes());
+            }
+            sign_keywords(&mut h, &s.default_keywords);
+            h.update(&(s.inferred_pass_keywords.len() as u32).to_le_bytes());
+            for (pass, names) in &s.inferred_pass_keywords {
+                sign_str(&mut h, pass);
+                h.update(&(names.len() as u32).to_le_bytes());
+                for name in names {
+                    sign_str(&mut h, name);
+                }
+            }
             h.update(&[
                 s.domain as u8,
                 s.shading_model as u8,
@@ -1083,32 +1218,51 @@ impl ShaderLibraryV2 {
             h.update(&s.post_order.to_le_bytes());
             h.update(&(s.extra_passes.len() as u32).to_le_bytes());
             h.update(&(s.variants.len() as u32).to_le_bytes());
+            let mut types = SignatureTypes::default();
+            let mut previous: Option<&CompiledVariant> = None;
             for v in &s.variants {
-                h.update(&(v.pass.len() as u32).to_le_bytes());
-                h.update(v.pass.as_bytes());
-                h.update(&(v.role.len() as u32).to_le_bytes());
-                h.update(v.role.as_bytes());
+                sign_str(&mut h, &v.pass);
+                sign_str(&mut h, &v.role);
                 h.update(&v.variant_key_hash.to_le_bytes());
+                sign_keywords(&mut h, &v.values);
                 h.update(&[
                     v.capabilities.shading_model as u8,
                     u8::from(v.capabilities.supports_deferred),
                     u8::from(v.capabilities.has_wpo),
                     u8::from(v.capabilities.has_alpha_clip),
                     u8::from(v.capabilities.has_pdo),
+                    u8::from(v.capabilities.can_fallback_default_shadow_depth),
+                    u8::from(v.capabilities.can_fallback_default_velocity),
                     u8::from(v.capabilities.transmission.enabled),
                 ]);
                 h.update(&(v.stages.len() as u32).to_le_bytes());
-                for st in &v.stages {
+                for (i, st) in v.stages.iter().enumerate() {
+                    h.update(&[st.kind as u8]);
                     h.update(&st.blob_index.to_le_bytes());
+                    sign_str(&mut h, &st.entry);
+                    h.update(&(st.constants.len() as u32).to_le_bytes());
+                    for (name, value) in &st.constants {
+                        sign_str(&mut h, name);
+                        h.update(&value.to_le_bytes());
+                    }
+                    let same_inputs = previous
+                        .and_then(|v| v.stages.get(i))
+                        .is_some_and(|prev| prev.inputs == st.inputs);
+                    h.update(&[u8::from(same_inputs)]);
+                    if !same_inputs {
+                        h.update(&(st.inputs.len() as u32).to_le_bytes());
+                        for input in &st.inputs {
+                            h.update(&input.location.to_le_bytes());
+                            types.sign(&mut h, &input.ty);
+                        }
+                    }
+                    for n in st.workgroup_size {
+                        h.update(&n.to_le_bytes());
+                    }
                 }
-                h.update(&(v.bindings.len() as u32).to_le_bytes());
-                for b in &v.bindings {
-                    h.update(&b.group.to_le_bytes());
-                    h.update(&b.binding.to_le_bytes());
-                    h.update(&b.minimum_size.unwrap_or(0).to_le_bytes());
-                    h.update(&(b.name.len() as u32).to_le_bytes());
-                    h.update(b.name.as_bytes());
-                }
+                let prior_bindings = previous.map_or(&[][..], |v| v.bindings.as_slice());
+                sign_bindings(&mut h, &v.bindings, prior_bindings, &mut types);
+                previous = Some(v);
             }
         }
         h.finalize()

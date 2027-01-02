@@ -132,8 +132,12 @@ impl ShaderIndex {
     }
 
     pub fn build(library: &ShaderLibraryV2) -> Self {
+        Self::build_with_signature(library, library.content_signature())
+    }
+
+    fn build_with_signature(library: &ShaderLibraryV2, signature: [u8; 32]) -> Self {
         let mut idx = Self {
-            library_sig: Some(library.content_signature()),
+            library_sig: Some(signature),
             ..Default::default()
         };
 
@@ -285,10 +289,10 @@ impl ShaderIndex {
     /// Rebuilds the index if `library` content changed (returns `true` so callers invalidate PSO caches).
     pub fn ensure_library(&mut self, library: &ShaderLibraryV2) -> bool {
         let sig = library.content_signature();
-        if self.library_sig == Some(sig) && !self.shaders.is_empty() {
+        if self.library_sig == Some(sig) {
             return false;
         }
-        *self = Self::build(library);
+        *self = Self::build_with_signature(library, sig);
         true
     }
 
@@ -1991,6 +1995,105 @@ mod tests {
                 .pass,
             "velocity"
         );
+    }
+
+    #[test]
+    fn reflection_signature_tracks_in_place_edits_and_stays_stable_on_hits() {
+        use crate::fileloader::shader::{Binding, BindingKind, BufferField, EntryInput};
+
+        let mut lib = ShaderLibraryV2::default();
+        let mut index = ShaderIndex::default();
+        assert!(index.ensure_library(&lib));
+        assert!(!index.ensure_library(&lib));
+
+        let mut variant = mk_variant(
+            "forward",
+            "forward_opaque",
+            BTreeMap::new(),
+            &[],
+            Default::default(),
+        );
+        variant.bindings.push(Binding {
+            group: 0,
+            binding: 1,
+            name: "buffer".into(),
+            kind: BindingKind::Storage { read_only: true },
+            stages: vec![Stage::Vertex],
+            minimum_size: None,
+            fields: vec![BufferField {
+                name: "time".into(),
+                offset: 0,
+                ty: "f32".into(),
+            }],
+        });
+        variant.stages[0].inputs.push(EntryInput {
+            location: 0,
+            ty: "f32".into(),
+        });
+        lib.intern_blob(StageBlob::from_wgsl("fn vs() {}".into()));
+        lib.shaders.push(ShaderEntry {
+            variants: vec![variant.clone()],
+            ..Default::default()
+        });
+        assert!(index.ensure_library(&lib));
+        let original = index.signature();
+        assert!(!index.ensure_library(&lib.clone()));
+
+        // Keep the same library, blob, variant key and binding count throughout.
+        let mut check = |edit: fn(&mut CompiledVariant)| {
+            edit(&mut lib.shaders[0].variants[0]);
+            assert!(index.ensure_library(&lib));
+            assert_ne!(index.signature(), original);
+            assert!(!index.ensure_library(&lib));
+            lib.shaders[0].variants[0] = variant.clone();
+            assert!(index.ensure_library(&lib));
+            assert_eq!(index.signature(), original);
+            assert!(!index.ensure_library(&lib));
+        };
+        check(|v| v.bindings[0].kind = BindingKind::Storage { read_only: false });
+        check(|v| v.bindings[0].kind = BindingKind::Uniform);
+        check(|v| v.bindings[0].minimum_size = Some(0));
+        check(|v| v.bindings[0].stages[0] = Stage::Fragment);
+        check(|v| v.bindings[0].fields[0].name = "wind".into());
+        check(|v| v.bindings[0].fields[0].offset = 16);
+        check(|v| v.bindings[0].fields[0].ty = "u32".into());
+        check(|v| v.stages[0].kind = Stage::Compute);
+        check(|v| v.stages[0].inputs[0].location = 1);
+        check(|v| v.stages[0].inputs[0].ty = "u32".into());
+        check(|v| v.stages[0].entry = "fs".into());
+        check(|v| v.stages[0].constants.push(("scale".into(), 0.5)));
+        check(|v| v.stages[0].workgroup_size[0] = 2);
+        check(|v| {
+            v.values.insert("USE_FOG".into(), VariantValue::Bool(true));
+        });
+
+        // An identical next binding may reuse the preceding variant's record.
+        // A change to either copy must still be visible, including which copy.
+        lib.shaders[0].variants.push(variant);
+        assert!(index.ensure_library(&lib));
+        let pair = index.signature();
+        lib.shaders[0].variants[1].bindings[0].fields[0].offset = 16;
+        assert!(index.ensure_library(&lib));
+        lib.shaders[0].variants.swap(0, 1);
+        assert!(index.ensure_library(&lib));
+        lib.shaders[0].variants[0].bindings[0].fields[0].offset = 0;
+        assert!(index.ensure_library(&lib));
+        assert_eq!(index.signature(), pair);
+        assert!(!index.ensure_library(&lib));
+        lib.shaders[0].variants[1].stages[0].inputs[0].ty = "i32".into();
+        assert!(index.ensure_library(&lib));
+        assert!(!index.ensure_library(&lib));
+
+        // More distinct reflected types than the stack table can hold.
+        let inputs = &mut lib.shaders[0].variants[1].stages[0].inputs;
+        inputs.extend((1..=32).map(|location| EntryInput {
+            location,
+            ty: format!("type_{location}"),
+        }));
+        assert!(index.ensure_library(&lib));
+        lib.shaders[0].variants[1].stages[0].inputs[32].ty = "type_31".into();
+        assert!(index.ensure_library(&lib));
+        assert!(!index.ensure_library(&lib));
     }
 
     #[test]

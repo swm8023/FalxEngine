@@ -20,6 +20,64 @@ fn shadow_depth(lib: &mut ShaderLibraryV2, surface: bool) -> &mut CompiledVarian
         .unwrap()
 }
 
+// Keep the same library address and compiled stages throughout. Exercise the
+// index gate before validation, including the renderer's clear-on-error retry.
+fn rejected_depth_edit(lib: &mut ShaderLibraryV2, name: &str, edit: fn(&mut Binding)) -> String {
+    let contracts = builtin_system_shader_contracts();
+    let mut index = ShaderIndex::build(lib);
+    index.validate_present_contracts(lib, &contracts).unwrap();
+    assert!(!index.ensure_library(lib));
+    let valid = index.signature();
+    let bindings = &mut shadow_depth(lib, true).bindings;
+    let slot = bindings.iter().position(|b| b.name == name).unwrap();
+    let original = bindings[slot].clone();
+    edit(&mut bindings[slot]);
+    assert!(
+        index.ensure_library(lib),
+        "{name} edit missed by hot reload"
+    );
+    let error = index
+        .validate_present_contracts(lib, &contracts)
+        .unwrap_err();
+    index.clear();
+    assert!(index.ensure_library(lib));
+    assert_eq!(
+        index
+            .validate_present_contracts(lib, &contracts)
+            .unwrap_err()
+            .0,
+        error.0
+    );
+
+    shadow_depth(lib, true).bindings[slot] = original;
+    assert!(index.ensure_library(lib));
+    assert_eq!(index.signature(), valid);
+    index.validate_present_contracts(lib, &contracts).unwrap();
+    assert!(!index.ensure_library(lib));
+    error.0
+}
+
+// Measure the unchanged per-frame path only. Archive I/O, decoding, index
+// construction and contract validation are outside the timed batches.
+fn report_index_hits(file: &Path, lib: &ShaderLibraryV2) {
+    let mut index = ShaderIndex::build(lib);
+    let mut ns = [0; 7];
+    for sample in &mut ns {
+        let start = std::time::Instant::now();
+        for _ in 0..64 {
+            assert!(!index.ensure_library(std::hint::black_box(lib)));
+        }
+        *sample = start.elapsed().as_nanos() / 64;
+    }
+    ns.sort_unstable();
+    let variants: usize = lib.shaders.iter().map(|s| s.variants.len()).sum();
+    eprintln!(
+        "{} ({variants} variants) median index hit {} ns",
+        file.display(),
+        ns[3]
+    );
+}
+
 #[test]
 #[ignore = "FALX_LEGACY_DEPTH_LIBS must list existing FLXSHD02 archives with rigid user_globals"]
 fn legacy_surface_depth_archives() {
@@ -29,7 +87,7 @@ fn legacy_surface_depth_archives() {
     let mut failures = Vec::new();
     for file in std::env::split_paths(&files) {
         let bytes = std::fs::read(root.join(&file)).unwrap();
-        let lib = ShaderLibraryV2::decode(&bytes).unwrap();
+        let mut lib = ShaderLibraryV2::decode(&bytes).unwrap();
         assert!(lib.shaders.iter().any(|s| s.domain.is_surface()
             && s.variants.iter().any(|v| {
                 v.role == "shadow_depth"
@@ -40,21 +98,9 @@ fn legacy_surface_depth_archives() {
             failures.push(format!("{}: {e}", file.display()));
             continue;
         }
-        // Exercise the validator independently of hot reload. Log whether
-        // metadata-only edits would trigger that validation on a cached index.
-        let mut changed = lib.clone();
-        let globals = shadow_depth(&mut changed, true)
-            .bindings
-            .iter_mut()
-            .find(|b| b.name == "user_globals")
-            .unwrap();
-        globals.fields[1].offset += 4;
-        assert!(check_contracts(&changed).unwrap_err().0.contains("offset"));
-        eprintln!(
-            "{} validated, offset-only change invalidated index = {}",
-            file.display(),
-            ShaderIndex::build(&lib).ensure_library(&changed)
-        );
+        report_index_hits(&file, &lib);
+        let error = rejected_depth_edit(&mut lib, "user_globals", |b| b.fields[1].offset += 4);
+        assert!(error.contains("offset"), "{}: {error}", file.display());
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -109,22 +155,42 @@ fn eval_surface(f: FragmentIn, mat: MaterialParams) -> SurfaceData {
     lib.shaders.reverse();
     check_contracts(&lib).unwrap();
 
-    let reject = |name: &str, edit: fn(&mut Binding)| {
-        let mut bad = lib.clone();
-        let depth = shadow_depth(&mut bad, true);
-        edit(depth.bindings.iter_mut().find(|b| b.name == name).unwrap());
-        let err = check_contracts(&bad).unwrap_err();
-        assert!(err.0.contains(name) && err.0.contains(manifest), "{err}");
+    let mut reject = |name: &str, edit: fn(&mut Binding)| {
+        let err = rejected_depth_edit(&mut lib, name, edit);
+        assert!(err.contains(name) && err.contains(manifest), "{err}");
     };
     reject("user_globals", |b| b.binding = 11);
     reject("user_globals", |b| b.minimum_size = Some(144));
     reject("user_globals", |b| b.fields[1].offset = 0);
+    reject("user_globals", |b| b.fields[1].name = "gust".into());
+    reject("user_globals", |b| b.stages[0] = Stage::Compute);
     reject("user_globals", |b| b.kind = BindingKind::Sampler);
     reject("material_heap", |b| {
         b.kind = BindingKind::Storage { read_only: false }
     });
     reject("offset_map", |b| b.kind = BindingKind::TextureCube);
     reject("sampler_linear_repeat", |b| b.binding = 14);
+    let mut index = ShaderIndex::build(&lib);
+    let surface = lib
+        .shaders
+        .iter()
+        .position(|s| s.domain.is_surface())
+        .unwrap();
+    let original = lib.shaders[surface].layout.textures[0].binding;
+    lib.shaders[surface].layout.textures[0].binding += 1;
+    assert!(index.ensure_library(&lib));
+    assert!(
+        index
+            .validate_present_contracts(&lib, &builtin_system_shader_contracts())
+            .unwrap_err()
+            .0
+            .contains("offset_map")
+    );
+    lib.shaders[surface].layout.textures[0].binding = original;
+    assert!(index.ensure_library(&lib));
+    index
+        .validate_present_contracts(&lib, &builtin_system_shader_contracts())
+        .unwrap();
     for surface in [true, false] {
         let mut bad = lib.clone();
         shadow_depth(&mut bad, surface)
@@ -181,6 +247,8 @@ fn web_and_android_keep_masked_lightmaps_and_color_output() {
             .validate_present_contracts(&old, &builtin_system_shader_contracts())
             .unwrap();
         assert!(!index.ensure_library(&old));
+        let error = rejected_depth_edit(&mut old, "user_globals", |b| b.fields[1].offset += 4);
+        assert!(error.contains("offset"), "{platform}: {error}");
         assert!(index.ensure_library(&lib));
         for (role, keyword) in [
             ("forward_opaque", "USE_ALPHA_MASK"),

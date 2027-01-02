@@ -1,7 +1,7 @@
 //! Volume consumers for modular per-view post-processing and World render parameters.
 //!
-//! 7 quality/pipeline settings live on `RenderQualitySettings` (`settings/render.toml`).
-//! The remaining 65 atmosphere and lens controls live in 8 independent Volume groups
+//! 8 quality/pipeline settings live on `RenderQualitySettings` (`settings/render.toml`).
+//! The remaining 74 post-processing controls live in 8 independent Volume groups
 //! (`fog`, `exposure`, `color_grading`, `bloom`, `dof`, `lens`, `ao`, `ssr`) that fall
 //! back to their own `Definition` defaults without legacy `world.post_process` bridging.
 use crate::{
