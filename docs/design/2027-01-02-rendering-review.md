@@ -191,6 +191,10 @@ Intel Xe-LPG、Chromium 159、1280 × 720 离屏，使用 WebGPU 时间戳，预
 
 [工程同步](../../engine/editor/project/project.rs)须分开验证全量替换、局部增量和本地待保存修改。全量重载缺设置时恢复默认，局部增量未携带设置时沿用原值。迟到的更新不得覆盖本地新编辑。SSR 场景回放期间先验证独立控件，工程、启动和宿主接入待回放交接后逐批验收。
 
+#### 级联阴影独立控件
+
+主管复跑[受控组件](../../engine/editor/ui/src/panels/SunCascadesSettings.tsx)的 TypeScript 类型检查及 [5 组离线交互测试](../../engine/editor/ui/src/panels/SunCascadesSettings.test.mjs)，均通过。初版会提交 `1e-60` 和 `1e60` 米，转成渲染器使用的单精度浮点数后分别为零和无穷大。修正后，独立挂载复测 12 个距离和 5 个过渡比例边界，两个非法距离均未提交，`1e-44` 与 `3.4028235e38` 米均按输入值各提交一次。实际级数变化不回写请求值。测试由内存中的父组件接收结果，工程写盘、宿主撤销及真实相机读数待接入后验证。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。
