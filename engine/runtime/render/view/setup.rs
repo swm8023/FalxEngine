@@ -8,8 +8,8 @@ use crate::fileloader::{
     cooked::{AlphaMode, CookedTextureDimension},
     uid::{AssetUid, builtin_uids},
 };
-use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec3};
+use crate::foundation::{Result, ensure};
 use crate::render::draw_resources::DrawResources;
 use crate::render::driven::{
     SubmissionMode,
@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 struct BatchSource {
+    selection: Option<(u32, u8)>,
     center: [f32; 3],
     extent: [f32; 3],
     alpha: u8,
@@ -47,6 +48,7 @@ struct BatchSource {
 }
 
 struct ViewObjectRecord {
+    selection: Option<(u32, u8)>,
     rigid_bounds: Option<([f32; 3], [f32; 3])>,
     mesh: SharedGpuMesh,
     shadow_blocks: Option<Arc<ShadowBlocks>>,
@@ -114,6 +116,7 @@ struct ResolvedDraw {
 #[derive(Default)]
 pub struct FrameRendererLists {
     pub(crate) capture: Capture,
+    pub(crate) selected: Option<gfx::Buffer>,
     pub system: RendererListSystem,
     views: Vec<Option<ViewSceneContext>>,
     list_owners: Vec<Option<usize>>,
@@ -270,6 +273,28 @@ impl FrameRendererLists {
             .map(|u| u.tiles.iter().map(|t| t.frustum).collect())
             .unwrap_or_default();
         let dirty_local_shadows = shadow_frustums.iter().any(|f| !f.orthographic);
+
+        if self.capture.report.actual != SubmissionMode::Legacy
+            && let Some(ranges) = &pass.ranges
+            && lenses.is_empty()
+            && pass.objects.iter().all(|o| o.reflection_plane.is_none())
+        {
+            let mut views = shadow_frustums.clone();
+            views.push(primary_frustum);
+            let mut keep = vec![false; pass.objects.len()];
+            let stats = ranges.visit(&views, eye, |indices, _| {
+                for &i in indices {
+                    keep[i as usize] = true;
+                }
+            });
+            // A material with an unknown displacement, or a non-rigid stream,
+            // cannot rely on the bounds in the source snapshot.
+            cull_objects.retain(|obj| {
+                let i = obj.object_index as usize;
+                keep[i] || rigid_bounds[i].is_none()
+            });
+            self.capture.report.ranges.push(stats);
+        }
 
         let mut view_cull = {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewCull::Stage1");
@@ -448,6 +473,10 @@ impl FrameRendererLists {
                 None
             };
             object_records[obj_idx] = Some(ViewObjectRecord {
+                selection: obj
+                    .source
+                    .selection
+                    .map(|slot| (slot, obj.source.committed)),
                 rigid_bounds: rigid_bounds[obj_idx],
                 mesh: prepared.mesh.clone(),
                 shadow_blocks,
@@ -1042,6 +1071,7 @@ impl FrameRendererLists {
 
                 out_draws[ref_idx] = Some(ResolvedDraw {
                     batch: rec.rigid_bounds.map(|(center, extent)| BatchSource {
+                        selection: rec.selection,
                         center,
                         extent,
                         alpha: (r.alpha_mode == AlphaMode::Mask) as u8,
@@ -1098,11 +1128,11 @@ impl FrameRendererLists {
                 };
 
                 let mut out_pipelines: Vec<gfx::GraphicsPipeline> = Vec::new();
-                let mut local_pipe_map: HashMap<PipelineKey, u16> = HashMap::new();
+                let mut local_pipe_map: HashMap<PipelineKey, u32> = HashMap::new();
                 let mut out_mat_groups: Vec<gfx::Bindings> = Vec::new();
-                let mut local_mat_map: HashMap<usize, u16> = HashMap::new();
+                let mut local_mat_map: HashMap<usize, u32> = HashMap::new();
                 let mut out_obj_groups: Vec<gfx::Bindings> = Vec::new();
-                let mut local_obj_map: HashMap<usize, u16> = HashMap::new();
+                let mut local_obj_map: HashMap<usize, u32> = HashMap::new();
 
                 let mut items = Vec::with_capacity(matched.refs.len());
                 let mut active_shading_models = 0u8;
@@ -1138,7 +1168,7 @@ impl FrameRendererLists {
                     };
 
                     let pipeline_idx = *local_pipe_map.entry(rd.pkey).or_insert_with(|| {
-                        let idx = out_pipelines.len() as u16;
+                        let idx = out_pipelines.len() as u32;
                         out_pipelines.push(pipe.raw.clone());
                         idx
                     });
@@ -1147,7 +1177,7 @@ impl FrameRendererLists {
                         rd.mat_group.as_ref()
                     {
                         let idx = *local_mat_map.entry(bg.resource_key()).or_insert_with(|| {
-                            let idx = out_mat_groups.len() as u16;
+                            let idx = out_mat_groups.len() as u32;
                             out_mat_groups.push(bg.clone());
                             idx
                         });
@@ -1160,7 +1190,7 @@ impl FrameRendererLists {
                     let object_group_idx = *local_obj_map
                         .entry(obj_bg.resource_key())
                         .or_insert_with(|| {
-                            let idx = out_obj_groups.len() as u16;
+                            let idx = out_obj_groups.len() as u32;
                             out_obj_groups.push(obj_bg.clone());
                             idx
                         });
@@ -1241,7 +1271,7 @@ impl FrameRendererLists {
                     material_groups: out_mat_groups,
                     object_groups: out_obj_groups,
                     draw_instances: None,
-                    indirect: None,
+                    indirect: Vec::new(),
                     active_shading_models,
                     payload: DrawPayload::Indexed(items),
                 })
@@ -1303,117 +1333,149 @@ impl FrameRendererLists {
                         | SortMode::DepthPrePass
                         | SortMode::Shadow
                         | SortMode::OptimizeState
-                )
-                && items.iter().all(|item| {
+                );
+            // Do not sort across a non-reorderable draw. Each eligible run
+            // is paged independently so a large list never loses its LOD gate.
+            let mut original = std::mem::take(items).into_iter();
+            let limit = if mode == SubmissionMode::Gpu {
+                submit::capacity(device)
+            } else {
+                usize::MAX
+            };
+            let mut storage = false;
+            while !original.as_slice().is_empty() {
+                let eligible = |item: &DrawItem| {
                     let DrawBindingMode::Storage { first_instance, .. } = item.binding_mode;
-                    resolved_draws[first_instance as usize]
-                        .as_ref()
-                        .is_some_and(|r| {
-                            r.batch.is_some()
-                                && matches!(r.storage_instance, Some(StorageInstance::Pending(_)))
-                        })
-                });
-            if regroup {
-                // Stable within each compatible group. The
-                // key is compared in full, independently of the packed sort hash.
-                items.sort_by_key(|item| {
-                    let DrawBindingMode::Storage { first_instance, .. } = item.binding_mode;
-                    let batch = resolved_draws[first_instance as usize]
-                        .as_ref()
-                        .unwrap()
-                        .batch
-                        .unwrap();
-                    let DrawGeometry::IndexedMesh {
-                        vertex_buffer,
-                        vertex_bytes,
-                        prev_vertex_buffer,
-                        index_buffer,
-                        index_bytes,
-                        first_index,
-                        index_count,
-                        base_vertex,
-                    } = &item.geometry;
-                    (
-                        batch.alpha,
-                        batch.priority,
-                        item.group0_idx,
-                        item.pipeline_idx,
-                        item.stencil_ref,
-                        item.material_group_idx,
-                        item.object_group_idx,
+                    regroup
+                        && resolved_draws[first_instance as usize]
+                            .as_ref()
+                            .is_some_and(|r| {
+                                r.batch.is_some()
+                                    && matches!(
+                                        r.storage_instance,
+                                        Some(StorageInstance::Pending(_))
+                                    )
+                            })
+                };
+                let ordered = eligible(&original.as_slice()[0]);
+                let indirect = ordered && mode == SubmissionMode::Gpu;
+                let n = original
+                    .as_slice()
+                    .iter()
+                    .take(if indirect { limit } else { usize::MAX })
+                    .take_while(|d| eligible(d) == ordered)
+                    .count();
+                ensure(n > 0, "empty instance page")?;
+                let mut run: Vec<_> = original.by_ref().take(n).collect();
+                let start = items.len();
+                if ordered {
+                    // Stable within each compatible group. The
+                    // key is compared in full, independently of the packed sort hash.
+                    run.sort_by_key(|item| {
+                        let DrawBindingMode::Storage { first_instance, .. } = item.binding_mode;
+                        let batch = resolved_draws[first_instance as usize]
+                            .as_ref()
+                            .unwrap()
+                            .batch
+                            .unwrap();
+                        let DrawGeometry::IndexedMesh {
+                            vertex_buffer,
+                            vertex_bytes,
+                            prev_vertex_buffer,
+                            index_buffer,
+                            index_bytes,
+                            first_index,
+                            index_count,
+                            base_vertex,
+                        } = &item.geometry;
                         (
-                            vertex_buffer.resource_key(),
-                            *vertex_bytes,
-                            prev_vertex_buffer.as_ref().map(|b| b.resource_key()),
-                            index_buffer.resource_key(),
-                            *index_bytes,
-                            *first_index,
-                            *index_count,
-                            *base_vertex,
-                        ),
-                    )
-                });
-            }
-            if regroup && mode == SubmissionMode::Gpu && submit::fits(device, items.len()) {
-                let mut candidates = Vec::with_capacity(items.len());
-                for item in items.iter_mut() {
-                    let DrawBindingMode::Storage { first_instance, .. } = &mut item.binding_mode;
-                    let rd = resolved_draws[*first_instance as usize].as_ref().unwrap();
-                    let Some(StorageInstance::Pending(ids)) = rd.storage_instance.as_ref() else {
-                        unreachable!()
-                    };
-                    let batch = rd.batch.unwrap();
-                    *first_instance = candidates.len() as u32;
-                    candidates.push(submit::Candidate {
-                        ids: *ids,
-                        center: batch.center,
-                        extent: batch.extent,
+                            batch.alpha,
+                            batch.priority,
+                            item.group0_idx,
+                            item.pipeline_idx,
+                            item.stencil_ref,
+                            item.material_group_idx,
+                            item.object_group_idx,
+                            (
+                                vertex_buffer.resource_key(),
+                                *vertex_bytes,
+                                prev_vertex_buffer.as_ref().map(|b| b.resource_key()),
+                                index_buffer.resource_key(),
+                                *index_bytes,
+                                *first_index,
+                                *index_count,
+                                *base_vertex,
+                            ),
+                        )
                     });
                 }
-                coalesce_consecutive_draws(items);
-                let key = shader_index.compute_key("instance_cull", &[])?;
-                let pipeline = pipeline_cache.get_or_build_compute(device, shaders, key)?;
-                compiled.indirect = Some(submit::encode(
-                    device,
-                    visibility,
-                    pipeline,
-                    &culled.frustum,
-                    &candidates,
-                    items,
-                    &mut self.capture,
-                    pass_index,
-                )?);
-                self.capture.report.passes.push(report);
-                continue;
-            }
-            if regroup && mode == SubmissionMode::Gpu {
-                self.capture.report.capacity_fallbacks += 1;
-            }
-            let mut list_has_storage = false;
-            for item in items.iter_mut() {
-                let DrawBindingMode::Storage {
-                    first_instance,
-                    instance_count,
-                } = &mut item.binding_mode;
-                let ref_idx = *first_instance as usize;
-                if let Some(inst) = resolved_draws
-                    .get_mut(ref_idx)
-                    .and_then(Option::as_mut)
-                    .and_then(|rd| rd.storage_instance.as_mut())
-                {
-                    *first_instance = inst.slot(&mut resources.draw_instances)?;
-                    *instance_count = 1;
-                    list_has_storage = true;
+
+                if indirect {
+                    let mut candidates = Vec::with_capacity(run.len());
+                    for item in run.iter_mut() {
+                        let DrawBindingMode::Storage { first_instance, .. } =
+                            &mut item.binding_mode;
+                        let rd = resolved_draws[*first_instance as usize].as_ref().unwrap();
+                        let Some(StorageInstance::Pending(ids)) = rd.storage_instance.as_ref()
+                        else {
+                            unreachable!()
+                        };
+                        let batch = rd.batch.unwrap();
+                        *first_instance = candidates.len() as u32;
+                        candidates.push(submit::Candidate {
+                            ids: *ids,
+                            selection: batch.selection,
+                            center: batch.center,
+                            extent: batch.extent,
+                        });
+                    }
+                    coalesce_consecutive_draws(&mut run);
+                    let key = shader_index.compute_key("instance_cull", &[])?;
+                    let pipeline = pipeline_cache.get_or_build_compute(device, shaders, key)?;
+                    compiled.indirect.push(submit::encode(
+                        device,
+                        visibility,
+                        pipeline,
+                        &culled.frustum,
+                        &candidates,
+                        &run,
+                        start,
+                        &mut self.capture,
+                        pass_index,
+                        self.selected.as_ref(),
+                    )?);
+                } else {
+                    let mut list_has_storage = false;
+                    for item in run.iter_mut() {
+                        let DrawBindingMode::Storage {
+                            first_instance,
+                            instance_count,
+                        } = &mut item.binding_mode;
+                        let ref_idx = *first_instance as usize;
+                        if let Some(inst) = resolved_draws
+                            .get_mut(ref_idx)
+                            .and_then(Option::as_mut)
+                            .and_then(|rd| rd.storage_instance.as_mut())
+                        {
+                            *first_instance = inst.slot(&mut resources.draw_instances)?;
+                            *instance_count = 1;
+                            list_has_storage = true;
+                        }
+                    }
+                    if list_has_storage {
+                        coalesce_consecutive_draws(&mut run);
+                        storage = true;
+                    }
+                    for item in &run {
+                        let DrawGeometry::IndexedMesh { index_count, .. } = item.geometry;
+                        let DrawBindingMode::Storage { instance_count, .. } = item.binding_mode;
+                        report.direct.record(index_count, instance_count);
+                    }
                 }
+                items.extend(run);
             }
-            if list_has_storage {
-                coalesce_consecutive_draws(items);
+            if storage {
                 storage_lists.push(list_id);
-            }
-            for item in items {
-                let DrawGeometry::IndexedMesh { index_count, .. } = item.geometry;
-                let DrawBindingMode::Storage { instance_count, .. } = item.binding_mode;
-                report.direct.record(index_count, instance_count);
             }
             self.capture.report.passes.push(report);
         }

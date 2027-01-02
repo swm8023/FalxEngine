@@ -60,6 +60,8 @@ mod tests {
 
     fn pass(view_key: u64, target: u32) -> PbrPass {
         PbrPass {
+            source_scale: 1.,
+            ranges: None,
             view_layers: Default::default(),
             orthographic_height: None,
             post_process: Default::default(),

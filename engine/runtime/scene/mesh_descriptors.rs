@@ -279,7 +279,7 @@ impl MeshDescriptors {
         Ok(())
     }
 
-    fn drop_model(&mut self, h: MeshHandle) {
+    pub(super) fn drop_model(&mut self, h: MeshHandle) {
         let slot = &mut self.models[h.slot as usize];
         let entry = slot.as_mut().unwrap();
         entry.references -= 1;

@@ -26,6 +26,8 @@ pub mod assets;
 pub mod components;
 pub mod hierarchy;
 pub mod mesh_descriptors;
+mod instanced;
+pub use instanced::InstancedMeshRenderer;
 #[path = "streaming/streaming.rs"]
 pub mod streaming;
 

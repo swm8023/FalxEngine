@@ -35,6 +35,7 @@ fn fixture() -> Frame {
         .into_iter()
         .enumerate()
         .map(|(i, x)| PbrDrawItem {
+            source: Default::default(),
             skin: None,
             skin_mode: Default::default(),
             morph: None,
@@ -57,6 +58,8 @@ fn fixture() -> Frame {
         })
         .collect::<Vec<_>>();
     let pass = PbrPass {
+        source_scale: 1.,
+        ranges: None,
         view_layers: Default::default(),
         post_process: Default::default(),
         view_key: 1,
@@ -107,7 +110,9 @@ fn run(target: ShaderTarget) {
         _ => unreachable!(),
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let scratch = root.join("build/verification/gpu-driven-render-v1").join(format!("{target:?}"));
+    let scratch = root
+        .join("build/verification/gpu-driven-render-v1")
+        .join(format!("{target:?}"));
     let sources = falx_shader_build::ProjectSources::new();
     for sub in ["system", "surface", "include", "internal"] {
         for file in std::fs::read_dir(root.join("engine/assets/shaders").join(sub)).unwrap() {
@@ -195,6 +200,115 @@ fn run(target: ShaderTarget) {
                 }
             }
         }
+    }
+    let mut renderer = PbrRenderer::default();
+    let mut frame = fixture();
+    for (mode, d, two, third, history) in [
+        (Gpu, 35., 1, 0, true),
+        (Gpu, 60., 1, 0, true),
+        (Gpu, 60., 1, 2, false),
+        (Gpu, 60., 1, 2, true),
+        (Gpu, 100., 1, 2, true),
+        (Cpu, 105., 1, 2, true),
+        (Gpu, 105., 1, 2, true),
+        (Gpu, 110., 1, 2, true),
+        (Gpu, 111., 2, 2, true),
+        (Cpu, 105., 2, 2, true),
+        (Gpu, 105., 2, 2, true),
+        (Gpu, 100., 1, 2, true),
+    ] {
+        use falx_runtime::render::driven::lod::{DrawTier, Payload};
+        frame.number += 1;
+        for (i, o) in Arc::make_mut(&mut frame.pbr_passes[0].objects)
+            .iter_mut()
+            .enumerate()
+        {
+            o.source.model = 20;
+            o.source.cell = Some(i as u32);
+            o.source.center = Some(Vec3::Z * (3. - d));
+            let levels: &[u8] = match i {
+                0 => &[2],
+                1 => &[1, 2],
+                _ if history => &[0, 1, 2],
+                _ => &[0, 2],
+            };
+            o.source.payload = Some(Arc::new(Payload {
+                revision: 1,
+                entry: 2,
+                max_range: 210.,
+                distance_scale: 1.,
+                tiers: levels
+                    .iter()
+                    .map(|&level| {
+                        let r = [40f32, 100., 200.][level as usize];
+                        DrawTier {
+                            level,
+                            enter_sq: r * r,
+                            exit_sq: (r * 1.1).powi(2),
+                            geometry: o.mesh.uid,
+                            materials: Arc::from([Some(builtin_uids::default_material())]),
+                            ready: i != 2 || level != 1,
+                        }
+                    })
+                    .collect(),
+            }));
+        }
+        block_on(renderer.switch_submission_mode(&device, mode)).unwrap();
+        assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
+        let report = block_on(renderer.submission_report(&device)).unwrap();
+        let chosen = report
+            .selections
+            .iter()
+            .map(|(_, l)| *l)
+            .collect::<Vec<_>>();
+        println!("{target:?} {mode:?} distance={d} selected={chosen:?}");
+        assert_eq!(chosen, [Some(2), Some(two), Some(third)]);
+        assert_eq!(report.main_shading(1).triangles, 24, "{report:?}");
+        if mode == Gpu {
+            assert!(
+                report
+                    .passes
+                    .iter()
+                    .any(|p| p.arguments.contains(&[36, 2, 0, 0, 0])),
+                "{report:?}"
+            );
+        }
+        device.check().unwrap();
+    }
+    // The only survivor is beyond the old u16 boundary. A wrapped object
+    // reference addresses an off-camera transform and fails the color check.
+    let mut frame = fixture();
+    let pass = &mut frame.pbr_passes[0];
+    let mut off = pass.objects[2].clone();
+    off.cast_shadow = false;
+    let mut items = vec![off; 65537];
+    items[65536] = pass.objects[0].clone();
+    for (i, item) in items.iter_mut().enumerate() {
+        item.object_key = 1 + i as u64;
+        item.cast_shadow = false;
+    }
+    pass.objects = items.into();
+    let mut reference = None;
+    for mode in [Cpu, Gpu] {
+        let mut renderer = PbrRenderer::default();
+        renderer.set_submission_mode(mode);
+        renderer.set_lighting_path(LightingPath::Forward);
+        frame.number += 1;
+        assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
+        let report = block_on(renderer.submission_report(&device)).unwrap();
+        let main = report.main_shading(1);
+        assert_eq!(main.triangles, 12);
+        if mode == Gpu {
+            assert!(
+                report
+                    .passes
+                    .iter()
+                    .any(|p| p.arguments.contains(&[36, 1, 0, 0, 0]))
+            );
+        }
+        let image = block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+        assert_eq!(reference.get_or_insert_with(|| image.clone()), &image);
+        println!("{target:?} {mode:?} candidates=65537 last visible {main:?}");
     }
 }
 

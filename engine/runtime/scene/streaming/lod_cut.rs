@@ -429,9 +429,14 @@ type AssetKey = (AssetUid, ResourceKind);
 pub struct MeshBinding(
     Option<Arc<PreparedMesh>>,
     pub(crate) Option<crate::render::skinning::SkinPose>,
+    pub(crate) Option<Arc<crate::render::driven::lod::Payload>>,
 );
 
 impl MeshBinding {
+    pub fn committed_level(&self) -> u8 {
+        self.0.as_ref().map_or(0, |p| p.lod)
+    }
+
     /// Mesh actually committed for display, including a retained fallback.
     pub fn mesh_uid(&self) -> Option<AssetUid> {
         self.0.as_ref().map(|b| b.mesh)

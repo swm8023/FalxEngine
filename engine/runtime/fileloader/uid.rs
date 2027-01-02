@@ -208,6 +208,7 @@ pub mod builtin_uids {
             skinning_shader => "/engine/shaders/skinning" : Compute,
             light_tiles_shader => "/engine/shaders/light_tiles" : Compute,
             instance_cull_shader => "/engine/shaders/instance_cull" : Compute,
+            select_lod_shader => "/engine/shaders/select_lod" : Compute,
             skybox_shader => "/engine/shaders/skybox" : Skybox,
             sky_atmosphere_shader => "/engine/shaders/sky-atmosphere" : PostProcess,
             post_snapshot_shader => "/engine/shaders/post-snapshot" : PostProcess,

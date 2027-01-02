@@ -17,6 +17,8 @@ struct InstanceCullParams {
     visible: RgHandle<BufferTag>,
     #[rg(storage_write, name = "commands")]
     commands: RgHandle<BufferTag>,
+    #[rg(storage_read, name = "selected")]
+    selected: RgHandle<BufferTag>,
 }
 
 pub(crate) const fn contract() -> SystemShaderContract {
@@ -29,6 +31,7 @@ pub(crate) const fn contract() -> SystemShaderContract {
 
 #[derive(Clone)]
 pub struct IndirectList {
+    pub batches: std::ops::Range<usize>,
     pub visible: gfx::Buffer,
     pub commands: gfx::Buffer,
 }
@@ -36,6 +39,7 @@ pub struct IndirectList {
 #[derive(Clone, Copy)]
 pub(crate) struct Candidate {
     pub ids: DrawInstance,
+    pub selection: Option<(u32, u8)>,
     pub center: [f32; 3],
     pub extent: [f32; 3],
 }
@@ -44,18 +48,16 @@ fn words<const N: usize>(dst: &mut Vec<u8>, values: [u32; N]) {
     dst.extend(values.into_iter().flat_map(u32::to_le_bytes));
 }
 
-pub(crate) fn fits(device: &dyn gpu::Device, count: usize) -> bool {
-    let Some(limits) = device.indirect_limits() else {
-        return false;
+pub(crate) fn capacity(device: &dyn gpu::Device) -> usize {
+    let Some(l) = device.indirect_limits() else {
+        return 0;
     };
-    let n = count as u64;
-    n > 0
-        && n <= u32::MAX as u64
-        && n.div_ceil(64) <= limits.workgroups_per_dimension as u64
-        && 96 + 48 * n
-            <= limits
-                .storage_binding_bytes
-                .min(device.capabilities().max_buffer_size)
+    let bytes = l
+        .storage_binding_bytes
+        .min(device.capabilities().max_buffer_size);
+    (bytes.saturating_sub(96) / 64)
+        .min(u64::from(l.workgroups_per_dimension) * 64)
+        .min(u64::from(u32::MAX)) as usize
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,11 +68,13 @@ pub(crate) fn encode(
     frustum: &CullFrustum,
     candidates: &[Candidate],
     batches: &[DrawItem],
+    start: usize,
     capture: &mut Capture,
     pass_index: usize,
+    selection: Option<&gfx::Buffer>,
 ) -> Result<IndirectList> {
     use gpu::BufferUsage as U;
-    let mut inputs = Vec::with_capacity(96 + 48 * candidates.len());
+    let mut inputs = Vec::with_capacity(96 + 64 * candidates.len());
     for n in frustum.planes {
         words(&mut inputs, n.to_array().map(f32::to_bits));
     }
@@ -110,6 +114,8 @@ pub(crate) fn encode(
                     first_instance,
                 ],
             );
+            let (slot, tier) = c.selection.unwrap_or((u32::MAX, 0));
+            words(&mut inputs, [slot, u32::from(tier), 0, 0]);
         }
     }
     ensure(
@@ -148,6 +154,10 @@ pub(crate) fn encode(
                 binding: 2,
                 resource: gpu::Binding::Buffer(&commands),
             },
+            gpu::BindingEntry {
+                binding: 3,
+                resource: gpu::Binding::Buffer(selection.unwrap_or(&scene)),
+            },
         ],
     )?;
     {
@@ -162,5 +172,9 @@ pub(crate) fn encode(
     capture
         .buffers
         .push((pass_index, commands.clone(), args.len() as u64));
-    Ok(IndirectList { visible, commands })
+    Ok(IndirectList {
+        batches: start..start + batches.len(),
+        visible,
+        commands,
+    })
 }

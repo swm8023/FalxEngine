@@ -1,7 +1,7 @@
 use crate::binding::{BindingTarget, Resolved};
 use crate::ecs::{
-    Added, Changed, Component, DetectChanges, EcsWorld, EcsWorldExt, Entity, Or, Ref, Resource,
-    With, query::QueryState,
+    Changed, Component, DetectChanges, EcsWorld, EcsWorldExt, Entity, Or, Ref, Resource, With,
+    query::QueryState,
 };
 use crate::fileloader::cooked::{
     DEFAULT_RENDER_LAYER_MASK, IblAsset, LightData, Lightmap, MeshAsset, ReflectionProbe,
@@ -28,6 +28,7 @@ pub struct TransformDelta {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshProxyDesc {
+    pub source: super::driven::lod::Source,
     pub skin: Option<super::skinning::SkinPose>,
     pub skin_mode: super::skinning::SkinMode,
     pub morph: Option<crate::animation::MorphWeights>,
@@ -94,6 +95,7 @@ pub struct SceneDelta {
 
 #[derive(Clone, Debug)]
 pub struct RenderCamera {
+    pub source_scale: f32,
     pub orthographic_height: Option<f32>,
     pub post_process: super::PostProcessSettings,
     pub global_params: GlobalRenderParams,
@@ -119,7 +121,9 @@ type MeshChanges = (
         Changed<crate::animation::SkinPart>,
         Changed<crate::animation::MorphWeights>,
         Changed<RenderCustomData>,
-        Added<Lod>,
+        Changed<Lod>,
+        Changed<crate::scene::streaming::WorldBounds>,
+        Changed<crate::scene::streaming::CellMembership>,
     )>,
 );
 
@@ -251,6 +255,10 @@ impl ExtractionQueries {
         meshes.extend(ecs.removed::<Visibility>().filter(live));
         meshes.extend(ecs.removed::<MeshBinding>().filter(live));
         meshes.extend(ecs.removed::<Lod>().filter(live));
+        meshes.extend(
+            ecs.removed::<crate::scene::streaming::CellMembership>()
+                .filter(live),
+        );
         meshes.extend(ecs.removed::<RenderCustomData>().filter(live));
         meshes.extend_from_slice(gates);
         meshes.sort_unstable();
@@ -383,7 +391,31 @@ fn mesh_proxy(
             enabled && ecs.get::<Lod>(entity).is_none(),
         )
     };
+    let definition = ecs
+        .get_resource::<MeshDescriptors>()
+        .and_then(|t| t.get(renderer.handle()));
+    let binding = ecs.get::<MeshBinding>(entity);
+    let fixed = ecs
+        .get::<crate::scene::streaming::lod_cut::FixedBounds>(entity)
+        .is_some();
+    let source = super::driven::lod::Source {
+        cell: if fixed {
+            ecs.get::<crate::scene::streaming::CellMembership>(entity)
+                .map(|c| c.0.0)
+        } else {
+            None
+        },
+        model: renderer.handle().rule_source(),
+        cluster_disabled: definition.is_some_and(|d| !d.cluster_rendering),
+        center: ecs
+            .get::<crate::scene::streaming::WorldBounds>(entity)
+            .map(|b| b.center),
+        committed: binding.map_or(0, MeshBinding::committed_level),
+        selection: None,
+        payload: binding.and_then(|b| b.2.clone()),
+    };
     Some(MeshProxyDesc {
+        source,
         skin,
         skin_mode: ecs
             .get::<crate::animation::SkinPart>(entity)
@@ -523,6 +555,7 @@ impl ScenePrimitive {
     ) -> crate::render::pbr::PbrDrawItem {
         materials.clone_from(&self.desc.materials);
         crate::render::pbr::PbrDrawItem {
+            source: self.desc.source.clone(),
             skin: self.desc.skin.clone(),
             skin_mode: self.desc.skin_mode,
             morph: self.desc.morph.clone(),
@@ -584,6 +617,7 @@ pub struct RenderScene {
     pub assets: AssetStore,
     last_assets_id: usize,
     last_mesh_generation: u64,
+    cached_ranges: Option<std::sync::Arc<super::driven::ranges::Ranges>>,
     cached_draw_items: Option<std::sync::Arc<[crate::render::pbr::PbrDrawItem]>>,
 }
 
@@ -603,6 +637,7 @@ impl RenderScene {
             assets,
             last_assets_id,
             last_mesh_generation: 0,
+            cached_ranges: None,
             cached_draw_items: None,
         }
     }
@@ -629,6 +664,27 @@ impl RenderScene {
         let items: std::sync::Arc<[_]> = visible.into();
         self.cached_draw_items = Some(std::sync::Arc::clone(&items));
         items
+    }
+
+    pub(super) fn source_ranges(
+        &mut self,
+        objects: &[super::pbr::PbrDrawItem],
+    ) -> std::sync::Arc<super::driven::ranges::Ranges> {
+        self.cached_ranges
+            .get_or_insert_with(|| {
+                let mut ranges = super::driven::ranges::Ranges::default();
+                for (i, item) in objects.iter().enumerate() {
+                    ranges.add(
+                        i as u32,
+                        &item.source,
+                        item.world_center.into(),
+                        item.world_extent.into(),
+                        item.bounds_valid && item.source.payload.is_none(),
+                    );
+                }
+                std::sync::Arc::new(ranges)
+            })
+            .clone()
     }
 
     pub fn apply_delta(&mut self, delta: SceneDelta) -> Result<()> {
@@ -748,6 +804,9 @@ impl RenderScene {
                 }
             }
             self.last_mesh_generation = mesh_gen;
+        }
+        if primitives_changed {
+            self.cached_ranges = None;
         }
         if primitives_changed && let Some(mut previous) = self.cached_draw_items.take() {
             // An in-flight frame owns its immutable snapshot until the renderer

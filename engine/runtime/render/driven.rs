@@ -1,5 +1,8 @@
 //! Mesh submission shared by the CPU and native GPU paths.
 pub mod diagnostics;
+pub mod lod;
+pub mod ranges;
+pub mod selection;
 pub(crate) mod submit;
 
 pub use diagnostics::{DrawCounts, FrameReport, PassReport};
@@ -25,8 +28,9 @@ impl SubmissionMode {
             && (cfg!(target_arch = "wasm32")
                 || !device
                     .indirect_limits()
-                    .is_some_and(|l| l.workgroup_size_x >= 64 && l.storage_buffers_per_stage >= 3)
-                || index.compute_key("instance_cull", &[]).is_err())
+                    .is_some_and(|l| l.workgroup_size_x >= 64 && l.storage_buffers_per_stage >= 4)
+                || index.compute_key("instance_cull", &[]).is_err()
+                || index.compute_key("select_lod", &[]).is_err())
         {
             Self::Cpu
         } else {

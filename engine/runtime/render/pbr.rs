@@ -11,6 +11,7 @@ pub use crate::render::pipeline::{MainPbrPipeline, PbrRenderer, PipelineKind, Pr
 
 #[derive(Clone)]
 pub struct PbrDrawItem {
+    pub source: super::driven::lod::Source,
     pub skin: Option<super::skinning::SkinPose>,
     pub skin_mode: super::skinning::SkinMode,
     pub morph: Option<crate::animation::MorphWeights>,
@@ -40,6 +41,8 @@ pub struct PbrLight {
 
 #[derive(Clone)]
 pub struct PbrPass {
+    pub source_scale: f32,
+    pub ranges: Option<std::sync::Arc<super::driven::ranges::Ranges>>,
     pub view_layers: crate::scene::streaming::lod_cut::RenderViewLayers,
     pub orthographic_height: Option<f32>,
     pub post_process: super::PostProcessSettings,
@@ -79,7 +82,8 @@ impl PbrPass {
             self.exposure.is_finite() && self.exposure > 0.0,
             "invalid camera exposure",
         )?;
-        ensure(self.objects.len() <= 65_536, "too many objects in PBR pass")?;
+        ensure(u32::try_from(self.objects.len()).is_ok(), "PBR object index overflow")?;
+        ensure(self.source_scale.is_finite() && self.source_scale > 0., "invalid LOD source scale")?;
         Ok(())
     }
 }

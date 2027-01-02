@@ -68,6 +68,60 @@ fn allowed_tier(
     }
 }
 
+/// Freeze the whole ready set. In particular, two levels with one geometry
+/// can have different palettes. A pending level retains only its boundary.
+fn distance_payload(
+    input: &Lod,
+    rules: &rules::LodRuleTable,
+    job: &Job,
+    outgoing: Option<&MeshBinding>,
+    lifecycle: &AssetLifecycleManager,
+) -> Option<Arc<crate::render::driven::lod::Payload>> {
+    use crate::render::driven::lod::{DrawTier, Payload};
+    let rule = rules.get(input.index)?;
+    if rule.metric != LodMetric::Distance || rule.bands.len() < 2 {
+        return None;
+    }
+    let mut revision = std::collections::hash_map::DefaultHasher::new();
+    input.index.hash(&mut revision);
+    rule.hash(&mut revision);
+    let prior = outgoing
+        .and_then(|b| b.0.as_ref())
+        .filter(|p| p.ready(lifecycle));
+    let tiers = rule
+        .bands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let level = i as u8;
+            let graph = job
+                .tiers
+                .iter()
+                .find(|(index, _)| *index == level)
+                .map(|(_, p)| p)
+                .or_else(|| prior.filter(|p| p.lod == level))?;
+            if graph.mesh.is_nil() {
+                return None;
+            }
+            Some(DrawTier {
+                level,
+                enter_sq: b.enter,
+                exit_sq: b.exit,
+                geometry: graph.mesh,
+                materials: Arc::from(graph.materials.as_slice()),
+                ready: graph.ready(lifecycle),
+            })
+        })
+        .collect();
+    Some(Arc::new(Payload {
+        revision: revision.finish(),
+        entry: rule.entry,
+        tiers,
+        max_range: input.max_range,
+        distance_scale: input.scale,
+    }))
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn commit_bindings(
     rules: Res<rules::LodRuleTable>,
@@ -200,6 +254,14 @@ pub(crate) fn commit_bindings(
         } else {
             job.visible.then_some(0)
         };
+        let payload = if let Some((_, input, None, None)) = node.as_ref()
+            && ideal.is_some()
+            && pose.is_none()
+        {
+            distance_payload(input, &rules, &job, binding.as_deref(), &lifecycle)
+        } else {
+            None
+        };
         let mut node = node.map(|n| n.0);
         let candidate = ideal.and_then(|ideal| {
             let checked = job.checked.filter(|&(revision, _)| {
@@ -233,6 +295,11 @@ pub(crate) fn commit_bindings(
                 .is_some_and(|p| p.ready(&lifecycle))
         {
             // Preserve the outgoing palette and geometry together while streaming.
+            if let Some(mut b) = binding
+                && b.2 != payload
+            {
+                b.2 = payload;
+            }
             continue;
         }
         if let Some(n) = node.as_mut() {
@@ -252,6 +319,7 @@ pub(crate) fn commit_bindings(
         let next = MeshBinding(
             candidate.map(|(_, p)| p.clone()),
             candidate.and_then(|_| pose.cloned()),
+            payload,
         );
         if let Some(mut binding) = binding {
             if *binding == next {

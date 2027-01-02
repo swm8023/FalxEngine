@@ -140,6 +140,7 @@ pub fn render_frame(
             crate::profile_scope!(crate::profiler::MODULE_CPU, "Render::CullingAndCollect", number);
             scene.draw_items_snapshot()
         };
+        let ranges = scene.source_ranges(&objects);
         for camera in &cameras {
             ensure(camera.pose.valid(), "invalid render camera")?;
             let pipeline = pipelines
@@ -153,6 +154,8 @@ pub fn render_frame(
             let lights = pipeline.select_lights(camera, target, &scene.lights);
 
             frame.pbr_passes.push(pbr::PbrPass {
+                source_scale: camera.source_scale,
+                ranges: Some(ranges.clone()),
                 view_layers,
                 orthographic_height: camera.orthographic_height,
                 post_process: camera.post_process,

@@ -59,7 +59,14 @@ impl Application {
                 } else {
                     w.volume_custom_post(v.id, *e)?
                 };
+                let streaming = w.streaming_state();
+                let global_scale = streaming.map_or(1., |s| s.global_radius_scale.max(0.01));
+                let camera_scale = w.ecs.get::<crate::scene::streaming::StreamingSource>(*e)
+                    .filter(|s| s.enabled && streaming.is_none_or(|s|s.camera_streaming_enabled)
+                        && crate::scene::streaming::active(&w.ecs,*e))
+                    .map_or(1., |s|s.radius_scale.max(0.01));
                 cameras.push(RenderCamera {
+                    source_scale: camera_scale * global_scale,
                     orthographic_height,
                     post_process: post.settings,
                     global_params,

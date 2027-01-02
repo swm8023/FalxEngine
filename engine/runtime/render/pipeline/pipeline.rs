@@ -11,15 +11,15 @@ pub use preview::PreviewPipeline;
 use crate::environment::render_params::{ViewLimits, ViewPostProcess};
 use crate::foundation::{Error, Result, TargetId};
 use crate::render::DebugViewMode;
-use crate::render::driven::{SubmissionMode, FrameReport, diagnostics::Capture};
 use crate::render::draw_resources::DrawResources;
-#[cfg(test)]
-use crate::render::features::{SCENE_COLOR, pack_user_globals};
+use crate::render::driven::{FrameReport, SubmissionMode, diagnostics::Capture};
 use crate::render::features::{
     DEPTH, FrameGlobals, OFFSCREEN, PipelineExecEnv, SHADOW_DEPTH, SceneTextures, ViewBuildContext,
     ViewPreparedData, build_user_globals, builtin_system_shader_contracts, collect_lights, post,
     primary_scene_color_format, shadow, tiles::LightingPath, ui,
 };
+#[cfg(test)]
+use crate::render::features::{SCENE_COLOR, pack_user_globals};
 use crate::render::graph::{RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc};
 use crate::render::resource::GpuResourceCache;
 use crate::render::scene_draw::{
@@ -52,6 +52,7 @@ struct FrameSlot {
 #[derive(Default)]
 pub struct PbrRenderer {
     submission_mode: SubmissionMode,
+    selection: crate::render::driven::selection::Selection,
     capture: Capture,
     device: Option<gfx::DeviceId>,
     shader_index: ShaderIndex,
@@ -84,18 +85,51 @@ pub struct PbrRenderer {
 }
 
 impl PbrRenderer {
-    pub fn set_submission_mode(&mut self, mode: SubmissionMode) {
+    /// Returns false while a GPU-owned history needs an asynchronous handoff.
+    pub fn set_submission_mode(&mut self, mode: SubmissionMode) -> bool {
+        if mode == SubmissionMode::Cpu && self.selection.gpu.is_some() {
+            return false;
+        }
         if self.submission_mode != mode {
             self.submission_mode = mode;
             for atlas in self.atlases.values_mut() {
                 atlas.needs_redraw = true;
             }
         }
+        true
+    }
+
+    /// Holding &mut self excludes a newer submission while the copy is pending.
+    pub async fn switch_submission_mode(
+        &mut self,
+        device: &dyn gpu::Device,
+        mode: SubmissionMode,
+    ) -> Result<()> {
+        if !self.set_submission_mode(mode) {
+            if self.device == Some(device.id()) {
+                let history = self.selection.read(device).await?;
+                self.selection.cpu = history;
+                self.selection.gpu = None;
+            } else {
+                self.selection = Default::default();
+            }
+            self.set_submission_mode(mode);
+        }
+        Ok(())
     }
 
     /// Opt-in diagnostic copy after submission. Never part of the frame decision path.
     pub async fn submission_report(&self, device: &dyn gpu::Device) -> Result<FrameReport> {
-        self.capture.read(device).await
+        let mut report = self.capture.read(device).await?;
+        let values = self.selection.read(device).await?;
+        report.selections = self
+            .selection
+            .keys
+            .iter()
+            .copied()
+            .zip(values.into_iter().map(|x| u8::try_from(x).ok()))
+            .collect();
+        Ok(report)
     }
 
     pub fn with_pipeline(kind: PipelineKind) -> Self {
@@ -240,10 +274,8 @@ impl PbrRenderer {
         }
         if let Some(store) = assets {
             for uid in store.drain_retired_dynamic_materials() {
-                self.cache.evict_uid(
-                    crate::fileloader::uid::ResourceKind::Material,
-                    uid,
-                );
+                self.cache
+                    .evict_uid(crate::fileloader::uid::ResourceKind::Material, uid);
             }
         }
         self.advance_gpu_retire(frame_id);
@@ -446,6 +478,7 @@ impl PbrRenderer {
             self.post_states.clear();
             self.atlases.clear();
             self.rg_cache.reset_device_resources();
+            self.selection = Default::default();
             self.device = Some(device.id());
         }
         self.cache.ensure_device(device)?;
@@ -514,6 +547,29 @@ impl PbrRenderer {
             None
         };
 
+        let mut visibility = device.encoder();
+        #[cfg(feature = "profiler")]
+        visibility.set_profile_frame(frame.number);
+        let mode = self.submission_mode.resolve(device, &self.shader_index);
+        let (selection, chosen) = crate::render::driven::selection::Selection::prepare(
+            &self.selection,
+            device,
+            mode,
+            frame,
+            &self.parallel_runner,
+            &mut self.shader_index,
+            &mut self.pipeline_cache,
+            shaders,
+            &mut visibility,
+        )?;
+        let frame = chosen.as_ref().unwrap_or(frame);
+        // The GPU may cross a boundary even if no candidate set changed. Invalidate
+        // both old and current coverage before Atlas::prepare decides to reuse.
+        for id in self.selection.keys.iter().chain(&selection.keys) {
+            if let Some(atlas) = self.atlases.get_mut(&id.view) {
+                atlas.needs_redraw = true;
+            }
+        }
         let features = {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::Prewarm", frame.number);
             self.prewarm(device, shaders, frame, present_format)?
@@ -572,7 +628,8 @@ impl PbrRenderer {
         };
         let enable_planar = recipe.has_feature("PlanarFeature");
         let mut frame_lists = FrameRendererLists::new();
-        let mode = self.submission_mode.resolve(device, &self.shader_index);
+        frame_lists.selected = selection.gpu.clone();
+        frame_lists.capture.report.uploaded_bytes = selection.uploaded;
         frame_lists.capture.report.requested = self.submission_mode;
         frame_lists.capture.report.actual = mode;
         let mut atlases = HashMap::new();
@@ -932,9 +989,6 @@ impl PbrRenderer {
                 frame_lists: &mut frame_lists,
                 globals: &frame_globals,
             };
-            let mut visibility = device.encoder();
-            #[cfg(feature = "profiler")]
-            visibility.set_profile_frame(frame.number);
             let mut encoder = device.encoder();
             #[cfg(feature = "profiler")]
             encoder.set_profile_frame(frame.number);
@@ -969,11 +1023,12 @@ impl PbrRenderer {
             let cmd = encoder.finish();
             // The list preparation callback runs after graph liveness but before
             // raster recording. Both command buffers belong to one queue submission.
-            let commands = if exec_env.frame_lists.capture.buffers.is_empty() {
-                vec![cmd]
-            } else {
-                vec![visibility.finish(), cmd]
-            };
+            let commands =
+                if exec_env.frame_lists.capture.buffers.is_empty() && selection.gpu.is_none() {
+                    vec![cmd]
+                } else {
+                    vec![visibility.finish(), cmd]
+                };
             let submission = device.queue().submit(commands)?;
             Ok((
                 submission,
@@ -1024,6 +1079,7 @@ impl PbrRenderer {
                 atlas.needs_redraw = true;
             }
         }
+        self.selection = selection;
         self.capture = frame_lists.capture;
         self.atlases = atlases;
         self.post_states = pending_post_states;

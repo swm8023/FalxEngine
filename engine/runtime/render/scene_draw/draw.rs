@@ -40,9 +40,9 @@ pub struct DrawItem {
     pub sort_key: u64,
     /// Index into the list's per-layout `@group(0)` table (0 for homogeneous lists, 0..N for mixed Full/Lite Forward lists).
     pub group0_idx: u8,
-    pub pipeline_idx: u16,
-    pub material_group_idx: Option<u16>,
-    pub object_group_idx: u16,
+    pub pipeline_idx: u32,
+    pub material_group_idx: Option<u32>,
+    pub object_group_idx: u32,
     pub binding_mode: DrawBindingMode,
     /// Optional 3-bit Stencil reference value stamped by Deferred BasePass (`ShadingModelID` `0..=7`).
     pub stencil_ref: Option<u8>,
@@ -80,9 +80,9 @@ pub struct CompiledRendererList {
     pub material_groups: Vec<gfx::Bindings>,
     pub object_groups: Vec<gfx::Bindings>,
     /// Shared per-frame Vertex Buffer Slot 1 (`DrawInstanceBuffer`) when any draw uses
-    /// `DrawBindingMode::Storage`. Bound strictly once per render pass/list.
+    /// `DrawBindingMode::Storage`. Restored when switching back from indirect draws.
     pub draw_instances: Option<(gfx::Buffer, u64)>,
-    pub indirect: Option<crate::render::driven::submit::IndirectList>,
+    pub indirect: Vec<crate::render::driven::submit::IndirectList>,
     /// Bitmask of active Deferred ShadingModel IDs (`1u8 << id` for `id in 1..=7`) stamped by this list.
     pub active_shading_models: u8,
     pub payload: DrawPayload,
@@ -148,9 +148,7 @@ impl IndexedDrawSubmitter {
         if pass_groups.len() == 1 {
             pass.set_bind_group(0, &pass_groups[0]);
         }
-        if let Some((inst_buf, inst_bytes)) = &list.draw_instances {
-            pass.set_vertex_buffer(1, inst_buf, 0..*inst_bytes);
-        }
+        let mut pages = list.indirect.iter().peekable();
         let mut submitted = 0usize;
         for (batch, item) in items.iter().enumerate() {
             if pass_groups.len() > 1 {
@@ -180,9 +178,12 @@ impl IndexedDrawSubmitter {
                 pass.set_stencil_reference(u32::from(stencil_ref));
             }
             if let Some(mat_idx) = item.material_group_idx {
-                let material_group = list.material_groups.get(mat_idx as usize).ok_or_else(|| {
-                    crate::foundation::Error("DrawItem material group index out of range".into())
-                })?;
+                let material_group =
+                    list.material_groups.get(mat_idx as usize).ok_or_else(|| {
+                        crate::foundation::Error(
+                            "DrawItem material group index out of range".into(),
+                        )
+                    })?;
                 pass.set_bind_group(1, material_group);
             }
 
@@ -191,7 +192,10 @@ impl IndexedDrawSubmitter {
                     first_instance,
                     instance_count,
                 } => {
-                    ensure(instance_count > 0, "DrawItem instance_count must be positive")?;
+                    ensure(
+                        instance_count > 0,
+                        "DrawItem instance_count must be positive",
+                    )?;
                     pass.set_bind_group(2, object_group);
                     first_instance..(first_instance + instance_count)
                 }
@@ -214,15 +218,21 @@ impl IndexedDrawSubmitter {
                         pass.set_vertex_buffer(2, prev_vb, 0..*vertex_bytes);
                     }
                     pass.set_index_buffer(index_buffer, 0..*index_bytes, gpu::IndexFormat::U32);
-                    if let Some(indirect) = &list.indirect {
+                    while pages.next_if(|page| page.batches.end <= batch).is_some() {}
+                    if let Some(indirect) =
+                        pages.peek().filter(|page| page.batches.contains(&batch))
+                    {
                         // Shift slot 1, never firstInstance, for portable native indirect draws.
                         let bytes = u64::from(instances.start) * 8..u64::from(instances.end) * 8;
                         pass.set_vertex_buffer(1, &indirect.visible, bytes);
                         pass.draw_indexed_indirect(
                             &indirect.commands,
-                            batch as u64 * gpu::INDEXED_ARGS_BYTES,
+                            (batch - indirect.batches.start) as u64 * gpu::INDEXED_ARGS_BYTES,
                         )?;
                     } else {
+                        if let Some((buffer, size)) = &list.draw_instances {
+                            pass.set_vertex_buffer(1, buffer, 0..*size);
+                        }
                         pass.draw_indexed(
                             *first_index..(*first_index + *index_count),
                             *base_vertex,

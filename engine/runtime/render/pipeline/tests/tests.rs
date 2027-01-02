@@ -455,6 +455,7 @@ pub(super) fn make_test_pass(
     let opaque_mat_h = assets.material_handle(builtin_uids::default_material());
 
     let mut objects = vec![PbrDrawItem {
+        source: Default::default(),
         skin: None,
         skin_mode: Default::default(),
         morph: None,
@@ -499,6 +500,7 @@ pub(super) fn make_test_pass(
         mat.recompute_compile_key();
         let trans_mat_h = assets.upsert_material(trans_mat_uid, Arc::new(mat));
         objects.push(PbrDrawItem {
+            source: Default::default(),
             skin: None,
             skin_mode: Default::default(),
             morph: None,
@@ -520,6 +522,8 @@ pub(super) fn make_test_pass(
     }
 
     PbrPass {
+        source_scale: 1.,
+        ranges: None,
         view_layers: Default::default(),
         post_process: PostProcessSettings::default(),
         view_key,

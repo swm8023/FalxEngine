@@ -38,6 +38,8 @@ pub struct FrameReport {
     pub passes: Vec<PassReport>,
     pub uploaded_bytes: u64,
     pub capacity_fallbacks: u64,
+    pub ranges: Vec<super::ranges::RangeStats>,
+    pub selections: Vec<(super::selection::Identity, Option<u8>)>,
 }
 
 impl FrameReport {

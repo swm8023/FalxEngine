@@ -142,6 +142,7 @@ fn capped_mirrors_keep_at_least_the_original_sample_density() {
 fn mirrors() -> PbrPass {
     let assets = AssetStore::default();
     let mirror = |key, x, z, facing| PbrDrawItem {
+        source: Default::default(),
         object_key: key,
         model: Mat4::from_translation(Vec3::new(x, 0., z)),
         normal_to_world: Mat4::IDENTITY,
@@ -161,6 +162,8 @@ fn mirrors() -> PbrPass {
         bounds_valid: true,
     };
     PbrPass {
+        source_scale: 1.,
+        ranges: None,
         camera: CameraPose {
             eye: [0., 0., 5.],
             look_at: [0.; 3],

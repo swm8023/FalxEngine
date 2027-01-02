@@ -183,6 +183,7 @@ fn run(target: ShaderTarget) {
         upload(&assets, "B", &[b; 4]),
     ];
     let object = PbrDrawItem {
+        source: Default::default(),
         skin: None,
         skin_mode: Default::default(),
         morph: None,
@@ -202,6 +203,8 @@ fn run(target: ShaderTarget) {
         custom_data: [[0.; 4]; 2],
     };
     let pass = PbrPass {
+        source_scale: 1.,
+        ranges: None,
         view_layers: Default::default(),
         post_process: Default::default(),
         view_key: 1,

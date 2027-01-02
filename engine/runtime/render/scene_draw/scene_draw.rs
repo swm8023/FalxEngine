@@ -633,7 +633,7 @@ mod tests {
             material_groups: vec![mat_group],
             object_groups: vec![obj_group],
             draw_instances,
-            indirect: None,
+            indirect: Vec::new(),
             active_shading_models: 0,
             payload: DrawPayload::Indexed(vec![
                 DrawItem {
@@ -982,7 +982,7 @@ mod tests {
             material_groups: vec![g1_shared],
             object_groups: vec![g2_storage],
             draw_instances,
-            indirect: None,
+            indirect: Vec::new(),
             active_shading_models: 0,
             payload: DrawPayload::Indexed(vec![
                 DrawItem {
