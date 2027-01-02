@@ -354,6 +354,12 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 
 **四组初始重放。** 以 A 为参照，顺序为 A/A、A/B、A/仅实例、A/C、A/含 Hi-Z 的 C。主色像素差异为 College DX12 0/4/6/12/12、After the Rain DX12 0/0/0/4/4、College Vulkan 25/15/37/18/33、After the Rain Vulkan 56/60/53/60/58。Vulkan 的 B/B 和 C/C 也分别有 12/8、52/53 个差异像素，不能归因于 Cluster。所有可采主深度逐位一致。
 
+**共面回归。** Intel Graphics 同一对象同深度红绿两层，几何原序与 BVH 叶序相反。GPU 返回的临时 IB 按原序写入，改成串行 Scatter 仍在 Vulkan 两次仅实例绘制观察到 66、68 个错误绿色像素。GBuffer 拒绝无效的非正片元坐标 w 后，原生测试重复显示 1,575 红、0 绿，深度与 Atlas 逐位相同。关细筛提交 48 个三角形，遍历叶子与 BVH 均提交 24 个，访问节点 7→5，跳过 2 个节点，测试叶子 4→2。实景需独立判定。
+
+**重试时钟。** 旧逻辑在取得在途槽和预热成功前已累加着色器时间。After the Rain 的水面使用该值。新时钟只有命令提交成功才推进。实景在 12 帧提交后核对累计时间，压力测试在 64 帧后核对，保持每帧原 `dt`。
+
+**时钟与顺序的定向复测。** 同一 Intel Graphics 的 DX12，按 Task 8 的实景命令设置 `FALX_VERIFY_TRACE=1`，不设置 SMOKE。College Office 和 After the Rain 在第 12 个成功提交帧 A/B、A/C 各通道最大差均为 0。两个项目冻结输入的 A/A、B/B、I/I、C/C、H/H、A/B、A/I、A/C、A/H 以及每份快照复画的主色与 BaseColor 超差像素都为 0，主深度逐位相同。I 只测 GPU 实例，H 同时测 Cluster 和 Hi-Z。无阴影样本的空 Atlas 不作为投影覆盖证据。Vulkan 的单路定向入口为 `driven_verify::legacy_repeatability`。用临时副本单独输出 UV 仍见同深度不同 UV，强制输出片元深度未消除差异。两者均未作为修复。
+
 ### Task 10: 动态增量与合并计算
 
 **Files:**
@@ -365,6 +371,12 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 - [ ] **Step 1:** 对照 Task 8 的 29/554、11/517 个 Pass 与每帧 Dispatch 及空命令。根据开销分离页面、绑定和 Compute 的工作单位，测同几何、跨几何、容量溢出和 65,537 项。
 - [ ] **Step 2:** 按原有 1,024、8,192、1/8 移动以及两个实景核验提交、上传、可见覆盖和逐段耗时。以同一命令 `FALX_VERIFY_SWEEP=1` 重跑 `driven_scene`，用图像和跨档验证约束增量复用。
 - [ ] **Step 3:** 按单元验证后 checkpoint，单列收益、退化和轮间波动。
+
+**定位。** 旧 College 的 29→554、After the Rain 的 11→517 包含 160×3+45 和 156×3+38 个按批次重复的计算阶段。按帧中全部列表另计页数，不能把它与单次主色或单一 RenderGraph 的 Pass 数相混。现在每个合格序列内按几何缓冲汇集各状态，按原秩恢复绘制顺序。共享页保留独立的索引上界和 16 B 引用槽，整组容量足够时省掉永远为空的备用命令。动态 8,192 的 1/8 移动样本包含仅实例 C（主动选择单叶整模实例）及显式细筛 C+F 两组。旧 C 细筛输出为 0，不能把它的变化耗时归因于 Cluster。首轮增量断言两端均发现变化补丁为 0，已追踪共享对象缓冲在另一槽写入时使记录失效的问题。
+
+**动态定位。** 同时开启运行时观测，移动阶段后另跑 8 帧同样的轨迹采集 CPU、GPU 分段。PA2373 直送 1,024 个源实例形成 2,048 条候选，16416 B 选档数据、393216 B 对象常量，后者分成 1,024 次上传。旧的物体槽排列在第一帧就已确定，等缓存命中后再分组无效。按首次分配区分直送成员，并按原序消费准备好的绘制项。切档历史按带代际 ID、几何和规则档位建立索引，引用上一已提交快照的变换，布局一致时避免为所有候选重建映射。
+
+**快照回归。** `cargo test --release --locked -p falx-runtime --lib -- render::sync driven scene::streaming::lod_cut` 通过 52 项，忽略 1 项。新增测试先暴露了按出生顺序核对快照的错误假设，改为按带代际实体标识查找。十二帧轮流移动三名成员，对照每一份在用快照和更新后的快照，确认只复用已退役内存，隐藏成员时重新建立范围。
 
 ### Task 11: 混合实例和兼容回归
 
@@ -387,6 +399,10 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 **资产回归。** `cargo test --release --locked -p falx-build --lib -- hybrid_ fbx_axes_unit_scale --nocapture` 通过 5 项。内存工程真实导入 GLB 和 FBX，去除或保留旧版本缓存后补建，对照三端 Cook 编码，FBX 修改坐标重导得到新键和新内容，显式关闭开关仍保留。GLB 球的基础编码 43,991 B，增加 3,332 B（11 个节点、720 个顺序索引），FBX 单三角为 518 B 加 52 B。重复解析同源只产生一条缓存，克隆共享派生数据。这是编码增量，不代表显存或整工程内存。
 
 **动态模板参考值。** `cargo test --release --locked -p falx-shader-build --features city-gpu --test indirect_gpu -- --include-ignored --nocapture --test-threads=1` 在 Intel Graphics 的 DX12、Vulkan 各通过 1 项。Compute 连续两帧产生 `[6,0,7,4,0]` 和 `[6,2,1,-1,0]` 再互换非空项，验证参数和顶点身份。写入模板 1、2 后，读取阶段保持 PSO、绑定、视口、裁剪及间接命令相同，仅切换 `StencilRef`，两次各 256 像素均命中指定半区。该测试验证动态状态真正作用于间接绘制，合批键另由 `driven_state_keeps_stencil_and_reuses_only_an_identical_order` 覆盖。
+
+**三端回归。** 在 Intel Graphics DX12 和 Vulkan 运行 `$env:FALX_VERIFY_SWEEP='1'` 与 `cargo test --release --locked -p falx-shader-build --features city-gpu --jobs 4 --test driven_scene -- --include-ignored --nocapture --test-threads=1`，两项通过。用同批次 Vulkan 库在 PA2373（Mali-G710 MC10）运行 `driven_probe`，通过且清理独立目录。十帧 `verify_streamed_members` 从实际 World、流送、ECS 提取到主色与 Atlas，按 1、2、0 到达，实际档 1→1→0。单面正负尺度保持颜色、深度、投影，分成两个批次。跨 Cell 迁移、显隐和代际复用的成员数依次为 2、2、2、2、2、1、2、1、2、1。每帧与全绘比较。移动切档 `verify_tier_motion` 在 90/105/111/105/100/80 米核对 B/C 速度、深度和阴影。
+
+同页两来源的索引/引用容量分别设为 72/3 与 108/2，单位分别为 u32 和 16 B 引用。两种情况读回命令均为 `[72,1,0,0,0]`、`[36,0,0,0,0]`、`[36,1,0,0,0]`，像素匹配。容量充足时检查三份对象引用、两个几何和两份材质，CPU 直接列表为空仍执行跨 Mesh 非空间接绘制。65,537 个候选仅最后一项可见时，C 编码 3 条、非空 1 条、12 个三角形。
 
 ### Task 12: 复跑批准稿验收
 

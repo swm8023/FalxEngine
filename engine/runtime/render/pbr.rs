@@ -52,16 +52,23 @@ pub(super) fn direct_pose_changes(
             || a.source.cluster_disabled != b.source.cluster_disabled
             || a.source.committed != b.source.committed
             || a.source.selection != b.source.selection
-            || a.source.payload != b.source.payload
-            || a.skin.is_some() || b.skin.is_some()
-            || a.morph.is_some() || b.morph.is_some()
+            || match (&a.source.payload, &b.source.payload) {
+                (Some(x), Some(y)) => !std::sync::Arc::ptr_eq(x, y) && x != y,
+                (None, None) => false,
+                _ => true,
+            }
+            || a.skin.is_some()
+            || b.skin.is_some()
+            || a.morph.is_some()
+            || b.morph.is_some()
             || a.skin_mode != b.skin_mode
             || a.mesh != b.mesh
             || a.materials != b.materials
             || a.cast_shadow != b.cast_shadow
             || a.receive_shadow != b.receive_shadow
             || a.lightmap != b.lightmap
-            || a.reflection_plane.is_some() || b.reflection_plane.is_some()
+            || a.reflection_plane.is_some()
+            || b.reflection_plane.is_some()
             || a.render_layer_mask != b.render_layer_mask
             || a.custom_data != b.custom_data
         {

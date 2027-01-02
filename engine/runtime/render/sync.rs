@@ -621,6 +621,8 @@ pub struct RenderScene {
     last_assets_id: usize,
     last_mesh_generation: u64,
     moving: Vec<Entity>,
+    snapshot_indices: Vec<Option<usize>>,
+    spare: Option<(std::sync::Arc<[super::pbr::PbrDrawItem]>, Vec<usize>)>,
     cached_ranges: Option<std::sync::Arc<super::driven::ranges::Ranges>>,
     cached_draw_items: Option<std::sync::Arc<[crate::render::pbr::PbrDrawItem]>>,
 }
@@ -642,6 +644,8 @@ impl RenderScene {
             last_assets_id,
             last_mesh_generation: 0,
             moving: Vec::new(),
+            snapshot_indices: Vec::new(),
+            spare: None,
             cached_ranges: None,
             cached_draw_items: None,
         }
@@ -660,12 +664,14 @@ impl RenderScene {
         }
         let count = self.primitives.iter().filter(|p| p.desc.visible).count();
         let mut visible = Vec::with_capacity(count);
-        visible.extend(
-            self.primitives
-                .iter_mut()
-                .filter(|p| p.desc.visible)
-                .map(|p| p.draw_item(Vec::new())),
-        );
+        self.snapshot_indices.clear();
+        for prim in &mut self.primitives {
+            self.snapshot_indices
+                .push(prim.desc.visible.then_some(visible.len()));
+            if prim.desc.visible {
+                visible.push(prim.draw_item(Vec::new()));
+            }
+        }
         let items: std::sync::Arc<[_]> = visible.into();
         self.cached_draw_items = Some(std::sync::Arc::clone(&items));
         items
@@ -695,6 +701,8 @@ impl RenderScene {
     pub fn apply_delta(&mut self, delta: SceneDelta) -> Result<()> {
         ensure(self.world == delta.world, "World / RenderScene mismatch")?;
         let mut primitives_changed = false;
+        let mut changed_poses = Vec::new();
+        let mut static_change = false;
         let assets_id = delta.assets.identity();
         if assets_id != self.last_assets_id {
             self.last_assets_id = assets_id;
@@ -717,7 +725,8 @@ impl RenderScene {
         for e in self.moving.drain(..) {
             if let Some(&slot) = self.entity_to_slot.get(&e) {
                 self.primitives[slot as usize].moving = false;
-                primitives_changed = true;
+                changed_poses.push(slot as usize);
+                static_change = true;
             }
         }
         for t in delta.transforms {
@@ -734,7 +743,8 @@ impl RenderScene {
                 }
                 prim.model = t.model;
                 prim.refresh_bounds(&self.assets);
-                primitives_changed = true;
+                changed_poses.push(slot as usize);
+                static_change |= prim.desc.source.cell.is_some();
             }
             if let Some(proxy) = self.lights.get_mut(&t.entity) {
                 proxy.model = t.model.into();
@@ -823,8 +833,53 @@ impl RenderScene {
             }
             self.last_mesh_generation = mesh_gen;
         }
-        if primitives_changed {
+        if primitives_changed || static_change {
             self.cached_ranges = None;
+        }
+        if primitives_changed {
+            self.spare = None;
+            // Membership or a material changed. Rebuild the visible slot map
+            // with this snapshot even when the number of visible rows is equal.
+            let mut next = 0;
+            self.snapshot_indices.clear();
+            for p in &self.primitives {
+                self.snapshot_indices.push(p.desc.visible.then(|| {
+                    let i = next;
+                    next += 1;
+                    i
+                }));
+            }
+        } else if !changed_poses.is_empty()
+            && let Some(mut current) = self.cached_draw_items.take()
+        {
+            changed_poses.sort_unstable();
+            changed_poses.dedup();
+            let mut edits = changed_poses.clone();
+            let mut next = if std::sync::Arc::get_mut(&mut current).is_some() {
+                self.spare = None;
+                current
+            } else {
+                let buffer = if let Some((mut spare, old)) = self.spare.take()
+                    && std::sync::Arc::get_mut(&mut spare).is_some()
+                {
+                    edits.extend(old);
+                    edits.sort_unstable();
+                    edits.dedup();
+                    spare
+                } else {
+                    current.iter().cloned().collect::<Vec<_>>().into()
+                };
+                self.spare = Some((current, changed_poses));
+                buffer
+            };
+            let rows = std::sync::Arc::get_mut(&mut next).unwrap();
+            for slot in edits {
+                if let Some(i) = self.snapshot_indices[slot] {
+                    let item = &mut rows[i];
+                    *item = self.primitives[slot].draw_item(std::mem::take(&mut item.materials));
+                }
+            }
+            self.cached_draw_items = Some(next);
         }
         if primitives_changed && let Some(mut previous) = self.cached_draw_items.take() {
             // An in-flight frame owns its immutable snapshot until the renderer
@@ -1210,6 +1265,70 @@ mod tests {
             let dependent = Mat3::from_cols(Vec3::X, Vec3::X + Vec3::Y * 1e-9, Vec3::Z);
             assert_eq!(normal_matrix(dependent * scale), Mat3::IDENTITY);
         }
+    }
+
+    #[test]
+    fn direct_pose_delta_reuses_retired_snapshot_and_never_mutates_the_live_one() {
+        let mut world = World::new(WorldId(160));
+        let assets = AssetStore::default();
+        let uid = AssetUid::deterministic("test.sync", "pose_delta");
+        assets.upsert_mesh(uid, Arc::new(test_mesh([-0.5; 3], [0.5; 3])));
+        let entities = [0, 1, 2].map(|_| {
+            let entity = world.ecs.spawn(Pose::default()).id();
+            MeshRenderer::install_geometry(
+                &mut world.ecs,
+                entity,
+                crate::scene::components::MeshRendererSpec::new(uid),
+            )
+            .unwrap();
+            entity
+        });
+        let mut scene = RenderScene::new(WorldId(160));
+        let mut read = |world: &mut World| {
+            world.ecs.increment_change_tick();
+            propagate_transforms(&mut world.ecs, Tick::new(0));
+            scene
+                .apply_delta(extract_world_delta(world, &assets))
+                .unwrap();
+            let snapshot = scene.draw_items_snapshot();
+            let ranges = scene.source_ranges(&snapshot);
+            (snapshot, ranges)
+        };
+        let (mut current, ranges) = read(&mut world);
+        let mut expected = [0.; 3];
+        let mut retired = None;
+        for frame in 1..=12 {
+            let index = frame % 3;
+            world
+                .ecs
+                .get_mut::<Pose>(entities[index])
+                .unwrap()
+                .translation[0] = frame as f32;
+            let (next, source) = read(&mut world);
+            assert!(Arc::ptr_eq(&ranges, &source));
+            if let Some(ptr) = retired {
+                assert_eq!(ptr, next.as_ptr());
+            }
+            // Extraction order follows the changed entity set, not spawn order.
+            // Check identity and all three values in *both* snapshots.
+            for (i, entity) in entities.iter().enumerate() {
+                let key = entity.to_bits();
+                let old = current.iter().find(|o| o.object_key == key).unwrap();
+                let new = next.iter().find(|o| o.object_key == key).unwrap();
+                assert_eq!(old.world_center[0], expected[i], "live frame {frame} {key}");
+                if i == index {
+                    expected[i] = frame as f32;
+                }
+                assert_eq!(new.world_center[0], expected[i], "next frame {frame} {key}");
+            }
+            retired = Some(current.as_ptr());
+            current = next;
+        }
+        world.ecs.entity_mut(entities[1]).insert(Visibility(false));
+        let (fewer, updated) = read(&mut world);
+        assert!(!Arc::ptr_eq(&ranges, &updated));
+        assert_eq!(fewer.len(), 2);
+        assert_eq!(current.len(), 3);
     }
 
     #[test]
