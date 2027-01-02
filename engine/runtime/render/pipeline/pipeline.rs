@@ -142,6 +142,7 @@ impl PbrRenderer {
     /// Opt-in diagnostic copy after submission. Never part of the frame decision path.
     pub async fn submission_report(&self, device: &dyn gpu::Device) -> Result<FrameReport> {
         let mut report = self.capture.read(device).await?;
+        report.lod_uploaded_bytes = self.selection.uploaded;
         let values = self.selection.read(device).await?;
         report.selections = self
             .selection
@@ -710,6 +711,7 @@ impl PbrRenderer {
             && !self.enable_hiz
             && views.len() == 1
             && views[0].template_hit
+            && !views[0].pose_changed
             && views[0].forward_only.is_empty()
         {
             frame_lists.retain_input(

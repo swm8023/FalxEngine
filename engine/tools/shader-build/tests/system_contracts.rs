@@ -168,6 +168,11 @@ fn all_builtin_system_and_post_shader_contracts_match_naga_reflection() {
     index.compute_key("hiz_test", &[]).expect("resolve hiz_test compute_key");
     index.compute_key("cluster_cull", &[]).expect("resolve cluster_cull compute_key");
     index.compute_key("select_lod", &[]).expect("resolve select_lod compute_key");
+    let select = library.shaders.iter().flat_map(|s| &s.variants)
+        .find(|v| v.role == "select_lod").unwrap();
+    assert!(select.bindings.iter().any(|b| {
+        b.group == 0 && b.binding == 3 && b.name == "direct_centers"
+    }));
     index
         .compute_key("instance_cull", &[])
         .expect("resolve instance_cull compute_key");

@@ -3,6 +3,7 @@
 @group(0) @binding(0) var<storage,read> payloads: array<vec4<u32>>;
 @group(0) @binding(1) var<storage,read> history: array<u32>;
 @group(0) @binding(2) var<storage,read_write> actual: array<u32>;
+@group(0) @binding(3) var<storage,read> direct_centers: array<vec4<f32>>;
 
 const missing = 0xffffffffu;
 
@@ -16,7 +17,9 @@ fn select_main(@builtin(global_invocation_id) id:vec3<u32>) {
     let eye = bitcast<vec4<f32>>(payloads[1]);
     let spec = payloads[base+1u];
     let seed = payloads[base+2u];
-    let delta = eye.xyz - center.xyz;
+    var position = center.xyz;
+    if seed.z != 0u { position = direct_centers[seed.z - 1u].xyz; }
+    let delta = eye.xyz - position;
     let dist = dot(delta,delta) / eye.w;
     actual[slot] = missing;
     if dist > bitcast<f32>(spec.w) { return; }

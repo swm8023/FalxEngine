@@ -833,6 +833,15 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                     assert_eq!(report.ranges[0].rejected_cells, 1);
                 }
             }
+            if mode == Gpu && moving > 0 {
+                assert!(report.template_hits > 0);
+                assert!(
+                    !report.replayed,
+                    "moved objects must refresh their culling bounds"
+                );
+                // One page header and one vec4 per direct instance.
+                assert_eq!(report.lod_uploaded_bytes, 32 + 16 * (count / moving) as u64);
+            }
             if mode == Gpu && moving == 0 {
                 assert!(report.template_hits > 0 && (report.replayed || report.order_hits > 0));
                 if !hiz {
@@ -1288,6 +1297,27 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
         println!(
             "DRIVEN_WAIT {target} revision={revision} distance={d} ready={ready} selected={expected:?}"
         );
+    }
+    // Keep the other two objects in their static cells. Move the direct
+    // member's reference point across both sides of the hysteresis band.
+    for (i, (d, expected)) in [(100., 1), (111., 2), (105., 2), (100., 1)]
+        .into_iter()
+        .enumerate()
+    {
+        frame.number += 1;
+        let o = &mut Arc::make_mut(&mut frame.pbr_passes[0].objects)[1];
+        o.source.cell = None;
+        o.source.center = Some(Vec3::Z * (3. - d));
+        assert!(renderer.draw(&mut device, shaders, &frame).unwrap());
+        let report = block_on(renderer.submission_report(&device)).unwrap();
+        assert_eq!(report.selections[1].1, Some(expected));
+        assert_eq!(report.main_shading(1).triangles, 24);
+        if i > 0 {
+            assert_eq!(
+                report.lod_uploaded_bytes, 48,
+                "expected only direct center and camera"
+            );
+        }
     }
     if cfg!(target_os = "android") || std::env::var_os("FALX_VERIFY_SWEEP").is_some() {
         sweep(&mut device, shaders, target);

@@ -57,6 +57,7 @@ pub(crate) struct RigidTemplate {
 #[derive(Default)]
 pub(crate) struct ViewQueue {
     pub template_hit: bool,
+    pub pose_changed: bool,
     pub lighting: LightingPath,
     pub forward_only: HashSet<AssetUid>,
     /// Slots of the frame's shared deformation jobs consumed by this view.
@@ -264,13 +265,39 @@ impl FrameQueue {
             }
             let mut versions = crate::scene::assets::BindingCursor::default();
             pass.assets.binding_changes(&mut versions, |_, _| {});
-            let template = cache.rigid_templates.get(&pass.view_key).filter(|t| {
+            let template = cache.rigid_templates.get_mut(&pass.view_key).filter(|t| {
                 reuse
                     && t.layers == pass.view_layers.shadow
                     && t.lighting == view.lighting
                     && t.signature == shader_index.signature()
                     && t.versions == versions
-                    && Arc::ptr_eq(&t.source, &pass.objects)
+            }).and_then(|t| {
+                if !Arc::ptr_eq(&t.source, &pass.objects) {
+                    let changed = crate::render::pbr::direct_pose_changes(&t.source, &pass.objects)?;
+                    // Caster signatures include the pose. Rebuild them on
+                    // movement instead of reusing an old Atlas decision.
+                    if changed.iter().any(|&i| pass.objects[i].cast_shadow) {
+                        return None;
+                    }
+                    if !changed.is_empty() {
+                        view.pose_changed = true;
+                        // Use a distinct Arc even when an old frame slot is
+                        // retained: its recorded kernels still hold old bounds.
+                        let meshes = Arc::make_mut(&mut t.meshes);
+                        for i in changed {
+                            if let Some(m) = &mut meshes[i] {
+                                let item = &pass.objects[i];
+                                (m.world_center, m.world_extent) = if item.bounds_valid {
+                                    (item.world_center.into(), item.world_extent.into())
+                                } else {
+                                    super::world_bounds(item.model, m.mesh.aabb_min, m.mesh.aabb_max)
+                                };
+                            }
+                        }
+                    }
+                    t.source = pass.objects.clone();
+                }
+                Some(t)
             });
             let mirrors;
             if let Some(t) = template {

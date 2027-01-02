@@ -27,6 +27,8 @@ struct SelectLodParams {
     history: RgHandle<BufferTag>,
     #[rg(storage_write, name = "actual")]
     actual: RgHandle<BufferTag>,
+    #[rg(storage_read, name = "direct_centers")]
+    direct_centers: RgHandle<BufferTag>,
 }
 
 pub(crate) const fn contract() -> SystemShaderContract {
@@ -49,6 +51,7 @@ pub struct Identity {
 struct ViewTemplate {
     view: u64,
     original: Arc<[PbrDrawItem]>,
+    offsets: Arc<[usize]>,
     resolved: Arc<[PbrDrawItem]>,
     ranges: Option<Arc<super::ranges::Ranges>>,
     versions: crate::scene::assets::BindingCursor,
@@ -65,6 +68,8 @@ struct Page {
     view: usize,
     start: u32,
     count: u32,
+    direct: Arc<[usize]>,
+    centers: gfx::Buffer,
     buffer: gfx::Buffer,
 }
 
@@ -84,6 +89,7 @@ pub(crate) struct Selection {
 
 struct Row {
     view: usize,
+    direct: Option<usize>,
     payload: Arc<Payload>,
     center: Vec3,
     eye: Vec3,
@@ -187,6 +193,80 @@ fn supported(o: &PbrDrawItem, pass: &PbrPass, index: &mut ShaderIndex, payload: 
     })
 }
 
+impl ViewTemplate {
+    fn update_poses(&mut self, pass: &PbrPass, moved: &[usize]) {
+        self.original = pass.objects.clone();
+        if self.offsets.is_empty() {
+            self.resolved = pass.objects.clone();
+            self.ranges = pass.ranges.clone();
+            return;
+        }
+        if moved.is_empty() {
+            return;
+        }
+        // Direct objects have no static range bounds to invalidate. Keep
+        // the tier handles, per-view slots, palette and section membership.
+        let draws = Arc::make_mut(&mut self.resolved);
+        for &i in moved {
+            let current = &pass.objects[i];
+            for draw in &mut draws[self.offsets[i]..self.offsets[i + 1]] {
+                if current.source.payload.is_none() {
+                    *draw = current.clone();
+                    continue;
+                }
+                draw.source.center = current.source.center;
+                draw.model = current.model;
+                draw.normal_to_world = current.normal_to_world;
+                draw.bounds_valid = false;
+                if let Some((_, mesh)) = pass.assets.get_mesh(draw.mesh) {
+                    let (center, extent) =
+                        crate::render::view::world_bounds(draw.model, mesh.aabb_min, mesh.aabb_max);
+                    draw.world_center = center.to_array();
+                    draw.world_extent = extent.to_array();
+                    draw.bounds_valid = true;
+                }
+            }
+        }
+    }
+}
+
+fn direct_centers(
+    device: &dyn gpu::Device,
+    pass: &PbrPass,
+    indices: &[usize],
+    uploaded: &mut u64,
+) -> Result<gfx::Buffer> {
+    use gpu::BufferUsage as U;
+    if indices.is_empty() {
+        return device.buffer(16, U::STORAGE);
+    }
+    let mut data = Vec::with_capacity(indices.len() * 16);
+    for &index in indices {
+        let item = &pass.objects[index];
+        let position = item
+            .source
+            .center
+            .unwrap_or_else(|| item.world_center.into());
+        data.extend(
+            position
+                .extend(0.)
+                .to_array()
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+    }
+    // Allocate on changes, so an abandoned frame never mutates the last
+    // committed snapshot. Outstanding bind groups retain the old allocation.
+    let buffer = device.labeled_buffer(
+        "LOD.DirectCenters",
+        data.len() as u64,
+        U::STORAGE | U::COPY_DST,
+    )?;
+    device.upload_buffer(&buffer, 0, &data)?;
+    *uploaded += data.len() as u64;
+    Ok(buffer)
+}
+
 impl Selection {
     pub async fn read(&self, device: &dyn gpu::Device) -> Result<Vec<u32>> {
         let Some(src) = &self.gpu else {
@@ -222,20 +302,34 @@ impl Selection {
             return Ok((result, None));
         }
         result.signature = index.signature();
+        let mut poses = Vec::new();
         let stable = mode == SubmissionMode::Gpu
             && previous.compatibility.is_empty()
             && previous.signature == result.signature
             && (previous.keys.is_empty() || previous.gpu.is_some())
             && previous.views.len() == frame.pbr_passes.len()
             && previous.views.iter().zip(&frame.pbr_passes).all(|(v, p)| {
-                v.view == p.view_key
-                    && Arc::ptr_eq(&v.original, &p.objects)
-                    && versions(p) == v.versions
+                if v.view != p.view_key || versions(p) != v.versions {
+                    return false;
+                }
+                if Arc::ptr_eq(&v.original, &p.objects) {
+                    poses.push(Vec::new());
+                } else if let Some(delta) =
+                    crate::render::pbr::direct_pose_changes(&v.original, &p.objects)
+                {
+                    poses.push(delta);
+                } else {
+                    return false;
+                }
+                true
             });
         if stable {
-            // Only camera data changes. Keep tier records, material bindings,
-            // geometry references and the stable slot mapping on the device.
+            // Keep tier records, material bindings, geometry references and
+            // the stable slot mapping even when a direct member moves.
             result.views.clone_from(&previous.views);
+            for ((view, p), moved) in result.views.iter_mut().zip(&frame.pbr_passes).zip(&poses) {
+                view.update_poses(p, moved);
+            }
             result.shadow_views.clone_from(&previous.shadow_views);
             if previous.keys.is_empty() {
                 return Ok((result, None));
@@ -243,6 +337,17 @@ impl Selection {
             result.keys = previous.keys.clone();
             result.indices = previous.indices.clone();
             result.pages.clone_from(&previous.pages);
+            for page in &mut result.pages {
+                let moved = &poses[page.view];
+                if !moved.is_empty() && page.direct.iter().any(|i| moved.binary_search(i).is_ok()) {
+                    page.centers = direct_centers(
+                        device,
+                        &frame.pbr_passes[page.view],
+                        &page.direct,
+                        &mut result.uploaded,
+                    )?;
+                }
+            }
             let mut resolved = frame.clone();
             for (pass, v) in resolved.pbr_passes.iter_mut().zip(&result.views) {
                 pass.objects = v.resolved.clone();
@@ -259,6 +364,7 @@ impl Selection {
             .map(|p| ViewTemplate {
                 view: p.view_key,
                 original: p.objects.clone(),
+                offsets: Arc::default(),
                 resolved: p.objects.clone(),
                 ranges: p.ranges.clone(),
                 versions: versions(p),
@@ -326,6 +432,7 @@ impl Selection {
                 bindings.push((p, i, slot, None));
                 rows.push(Row {
                     view: p,
+                    direct: o.source.cell.is_none().then_some(i),
                     payload: payload.clone(),
                     center: o.source.center.unwrap_or_else(|| o.world_center.into()),
                     eye: pass.camera.eye.into(),
@@ -342,7 +449,7 @@ impl Selection {
         }
         if mode == SubmissionMode::Gpu {
             if !rows.is_empty() {
-                result.build_pages(&rows, device)?;
+                result.build_pages(&rows, device, frame)?;
                 result.encode(
                     previous, frame, false, device, index, pipelines, shaders, encoder,
                 )?;
@@ -370,7 +477,9 @@ impl Selection {
                 continue;
             }
             let mut objects = Vec::with_capacity(pass.objects.len());
+            let mut offsets = Vec::with_capacity(pass.objects.len() + 1);
             for (i, o) in pass.objects.iter().enumerate() {
+                offsets.push(objects.len());
                 let Some((_, _, slot, compat)) = input.next_if(|x| x.0 == p && x.1 == i) else {
                     objects.push(o.clone());
                     continue;
@@ -410,6 +519,8 @@ impl Selection {
                     objects.push(draw);
                 }
             }
+            offsets.push(objects.len());
+            result.views[p].offsets = offsets.into();
             pass.objects = objects.into();
             let mut ranges = super::ranges::Ranges::default();
             for (i, o) in pass.objects.iter().enumerate() {
@@ -430,7 +541,7 @@ impl Selection {
 
     /// Split inputs on view, dispatch and storage-binding limits. Each page
     /// writes to disjoint global slots, so different pages can share a batch.
-    fn build_pages(&mut self, rows: &[Row], device: &dyn gpu::Device) -> Result<()> {
+    fn build_pages(&mut self, rows: &[Row], device: &dyn gpu::Device, frame: &Frame) -> Result<()> {
         use gpu::BufferUsage as U;
         let limits = device.indirect_limits().unwrap();
         let max_bytes = limits
@@ -460,6 +571,7 @@ impl Selection {
             let mut records = Vec::<[u32; 4]>::with_capacity(bytes);
             let mut offset = 2 + n * 3;
             let group = &rows[start..start + n];
+            let mut direct = Vec::new();
             for row in group {
                 let p = &row.payload;
                 let [x, y, z] = row.center.to_array();
@@ -470,7 +582,11 @@ impl Selection {
                     u32::from(p.entry),
                     (p.max_range * p.max_range).to_bits(),
                 ]);
-                records.push([row.prev_index, row.seed, 0, 0]);
+                let center_slot = row.direct.map_or(0, |i| {
+                    direct.push(i);
+                    direct.len() as u32
+                });
+                records.push([row.prev_index, row.seed, center_slot, 0]);
                 offset += p.tiers.len();
             }
             for t in group.iter().flat_map(|row| &row.payload.tiers) {
@@ -497,6 +613,13 @@ impl Selection {
                 view,
                 start: start as u32,
                 count: n as u32,
+                centers: direct_centers(
+                    device,
+                    &frame.pbr_passes[view],
+                    &direct,
+                    &mut self.uploaded,
+                )?,
+                direct: direct.into(),
                 buffer,
             });
             start += n;
@@ -556,6 +679,10 @@ impl Selection {
                     gpu::BindingEntry {
                         binding: 2,
                         resource: gpu::Binding::Buffer(&actual),
+                    },
+                    gpu::BindingEntry {
+                        binding: 3,
+                        resource: gpu::Binding::Buffer(&page.centers),
                     },
                 ],
             )?;

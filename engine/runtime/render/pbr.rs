@@ -33,6 +33,56 @@ pub struct PbrDrawItem {
     pub bounds_valid: bool,
 }
 
+/// A new snapshot can retain topology when the only edits are direct
+/// instances' poses. Static membership, LOD limits, resource handles and
+/// fields consumed by pass preparation must all match. Callers handling
+/// shadows keep their own caster invalidation policy.
+pub(super) fn direct_pose_changes(
+    old: &[PbrDrawItem],
+    current: &[PbrDrawItem],
+) -> Option<Vec<usize>> {
+    if old.len() != current.len() {
+        return None;
+    }
+    let mut changed = Vec::new();
+    for (i, (a, b)) in old.iter().zip(current).enumerate() {
+        if a.object_key != b.object_key
+            || a.source.cell != b.source.cell
+            || a.source.model != b.source.model
+            || a.source.cluster_disabled != b.source.cluster_disabled
+            || a.source.committed != b.source.committed
+            || a.source.selection != b.source.selection
+            || a.source.payload != b.source.payload
+            || a.skin.is_some() || b.skin.is_some()
+            || a.morph.is_some() || b.morph.is_some()
+            || a.skin_mode != b.skin_mode
+            || a.mesh != b.mesh
+            || a.materials != b.materials
+            || a.cast_shadow != b.cast_shadow
+            || a.receive_shadow != b.receive_shadow
+            || a.lightmap != b.lightmap
+            || a.reflection_plane.is_some() || b.reflection_plane.is_some()
+            || a.render_layer_mask != b.render_layer_mask
+            || a.custom_data != b.custom_data
+        {
+            return None;
+        }
+        if a.model != b.model
+            || a.normal_to_world != b.normal_to_world
+            || a.world_center != b.world_center
+            || a.world_extent != b.world_extent
+            || a.bounds_valid != b.bounds_valid
+            || a.source.center != b.source.center
+        {
+            if b.source.cell.is_some() {
+                return None;
+            }
+            changed.push(i);
+        }
+    }
+    Some(changed)
+}
+
 #[derive(Clone, Copy)]
 pub struct PbrLight {
     pub model: Mat4,

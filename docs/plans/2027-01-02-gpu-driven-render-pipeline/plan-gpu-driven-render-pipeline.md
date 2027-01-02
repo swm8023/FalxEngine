@@ -148,6 +148,8 @@ Windows 实机扩大回归。`FALX_VERIFY_SWEEP=1` 运行 `cargo test --release 
 
 三端离屏验证入口。先运行 `cargo test --release --locked -p falx-shader-build --features city-gpu --test driven_scene -- --ignored` 产生同源 Vulkan 库，再通过上述 ARM64 构建命令和 NDK 27.2 的 API 24 clang 链接，使用 adb 在独占临时目录执行，验后移除。PA2373（API 34，Mali-G710 MC10）实机退出码 0。阴影、Velocity、Deferred 的跨网格非空参数均为 `[108,1,0,0,0]`，限制任一容量为 72 后由 72 和 36 两条非空命令覆盖。Forward、逐通道图像对照、实际档交接、65,537 个实例末项可见均通过。此入口逐帧读回用于核对正确性，不能用作正常流水帧时。 重新构建的 Android Vulkan 探针也已在同一设备复核两种主色和两种粒度的补绘，遮挡移开补绘 12 个三角形，主色 12 个。Web `cargo check --release --locked -p falx-web --target wasm32-unknown-unknown` 通过。
 
+直送成员移动。先在旧 Shader 上确认 `system_contracts` 缺少 `direct_centers` 绑定的断言失败。新库与程序的 7 个契约全部通过。Windows 原生 8 项（`driven_scene`、`indirect_gpu`、`dual_state_lightmap`、`city_gpu` 与 `city_hlod_gpu`），Android PA2373 的同源验证均通过。固定另外两个静态段，直送对象按 100、111、105、100 米往返，实际档依次为 1、2、2、1，稳定后选档上传每帧 48 B。8,192 项中 1,024 项持续移动，三端末帧选档上传由 655,392 B 降至 16,416 B（页头 32 B 和每个直送中心 16 B），静态仅 32 B。总上传还含各帧槽的剔除输入。与静止帧不同，发生变化时仍核对快照成员、更新世界界和重建受影响的视图列表。移动路径耗时仍高于 A。
+
 #### 验收证据索引
 
 A、B、C 分别指 Legacy、Cpu、Gpu。各过程使用同一任务提交基础 `3b64367` 与内置 Shader 库，没有混入主工作树并行的灯光、阴影和后处理改动。图像读回、参数诊断和单独的 Profiler 采样均不参与当帧选档。下列序号对应规格验收。

@@ -48,6 +48,8 @@ pub struct FrameReport {
     pub instance_only_items: u64,
     pub passes: Vec<PassReport>,
     pub uploaded_bytes: u64,
+    /// Subset of uploaded_bytes for LOD selection, including camera headers.
+    pub lod_uploaded_bytes: u64,
     pub capacity_fallbacks: u64,
     pub cluster_output_bytes: u64,
     pub template_hits: u32,

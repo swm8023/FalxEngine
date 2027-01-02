@@ -16,6 +16,7 @@ use crate::render::resource::SharedGpuMesh;
 
 /// Resolve geometry once for all cameras of one PBR pass. Custom vertex shaders
 /// may displace even fully transparent meshes beyond their imported bounds.
+#[derive(Clone)]
 pub(crate) struct PreparedMesh {
     pub mesh: SharedGpuMesh,
     /// A conservative local and world bound exists for this exact vertex stream.
