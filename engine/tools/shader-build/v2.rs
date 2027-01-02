@@ -433,10 +433,6 @@ fn compile_non_surface_shader_v2(
                     inputs: vs.inputs,
                     workgroup_size: vs.workgroup_size,
                 });
-                if let Some(blob) = pulling {
-                    compiled_stages.push(cluster::reference(intern_blob(blob)));
-                    raw_stage_count += 1;
-                }
                 if let Some(fs_stage) = fs {
                     let fs_blob = emit_stage_blob(
                         root,
@@ -456,6 +452,11 @@ fn compile_non_surface_shader_v2(
                         inputs: fs_stage.inputs,
                         workgroup_size: fs_stage.workgroup_size,
                     });
+                }
+                // Keep the conventional VS/FS prefix intact for existing shader consumers.
+                if let Some(blob) = pulling {
+                    compiled_stages.push(cluster::reference(intern_blob(blob)));
+                    raw_stage_count += 1;
                 }
                 bindings
             };
@@ -760,11 +761,6 @@ pub fn compile_prepared_shader(
                 workgroup_size: [1, 1, 1],
             });
 
-            if let Some(blob) = pulling {
-                stages.push(cluster::reference(intern_blob(blob)));
-                raw_stage_count += 1;
-            }
-
             if let Some(f) = fs {
                 let fs_blob =
                     emit_stage_blob(root, &source_path, &resolved_role, &all_bindings, &f, target)
@@ -779,6 +775,11 @@ pub fn compile_prepared_shader(
                     inputs: f.inputs,
                     workgroup_size: [1, 1, 1],
                 });
+            }
+            // Keep the conventional VS/FS prefix intact for existing shader consumers.
+            if let Some(blob) = pulling {
+                stages.push(cluster::reference(intern_blob(blob)));
+                raw_stage_count += 1;
             }
 
             variants.push(CompiledVariant {

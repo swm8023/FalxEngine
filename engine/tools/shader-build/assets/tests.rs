@@ -233,6 +233,9 @@ fn standard_lit_v2_guarantees_early_z_and_192b_object_abi() {
     let StageBlobPayload::Spirv(mask_words) = &vk.blobs[fwd_mask.stages[1].blob_index as usize].payload else {
         panic!("expected SPIR-V");
     };
+    assert_eq!(fwd_mask.stages[1].kind, Stage::Fragment);
+    assert_eq!(fwd_mask.stages[2].kind, Stage::Vertex);
+    assert_eq!(fwd_mask.stages[2].entry, falx_runtime::fileloader::shader_v2::CLUSTER_ENTRY);
     assert!(spirv_has_discard(mask_words));
     assert!(fwd_mask.capabilities.has_alpha_clip);
     assert!(!fwd_mask.capabilities.can_fallback_default_shadow_depth);
@@ -647,6 +650,10 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
             // VS differs from non-skinned velocity because it consumes @location(8) prev_position,
             // while FS is identical and Blake3-deduplicated to the same blob index.
             assert_ne!(vs.blob_index, rigid.stages[0].blob_index);
+            assert_eq!(rigid.stages[1].kind, Stage::Fragment);
+            if target == ShaderTarget::Web {
+                assert_eq!(rigid.stages.len(), 2);
+            }
             assert_eq!(fs.blob_index, rigid.stages[1].blob_index);
 
             let groups = effective_layout_groups_v2(&skinned.role, &skinned.bindings);
