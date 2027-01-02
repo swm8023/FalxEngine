@@ -318,6 +318,38 @@ Intel Xe-LPG、Chromium 159、1280 × 720 离屏，使用 WebGPU 时间戳，预
 
 本轮核实到绘制绑定层，不能据此断言着色器一定采样网格。各端播放器的光照路径日志、Web 整包画面、真实驻留预算和帧耗待验。
 
+#### Web 本地完整发布包与级联阴影
+
+主管在 `d2e3d7e` 上复跑[完整播放器测试](../../engine/tools/render-player-web.test.mjs)。默认执行四项 CPU 时序回归。在 Windows 设置 `FALX_RENDER_PLAYER_WEB=1` 后运行 `node --test engine/tools/render-player-web.test.mjs`，四项回归及一项硬件集成测试全部通过。Release CLI 离线导出 10 个 ZIP，分别用包内 FalxWebServer 在本机回环提供服务，共启动 14 次无头 Edge 159.0.4402.78。逐包核对归档、解包文件及浏览器收到的 Boot、Wasm 和着色器库。10 包发布 Wasm 的 SHA-256 前 16 位均为 `b911c9ada7f37406`。
+
+首次复测四级包时，旧脚本在只有天空和色调映射、预热已回退的帧开始取样。相同 ZIP 独立重启 5 次，最终都画出四级阴影。修订后，首次就绪只作记录。跟踪场次以最新提交的主绘制为起点，再等 12 个连续有效帧间隔。计时场次按实际光照日志与[播放器成功帧计数](../../engine/runtime/application/browser.rs)检查，等 45 个连续有效间隔。启动中断会重新计数，稳态中断直接失败。主管用 423 组模拟输入验证启动时能重新计数、稳定后会拒绝中断。另有 42 次计时中断均被检出。
+
+**光照路径**
+
+Intel Xe-LPG 硬件 WebGPU，512 × 320。实际设备提供 8 个颜色附件、40 B/采样和每阶段 16 个采样纹理槽。14 次启动均在首次资源就绪后重新进入加载，最终都已预热、资源就绪且无待加载项。稳态没有重复输出光照路径日志。跟踪场次逐一检查最近六次提交。
+
+| 场景 | 工程请求 → 计划 → 实际 | 主视图证据 |
+| --- | --- | --- |
+| Lit 加点光，默认和显式预算 | Deferred → Deferred → Deferred | GBuffer 与延迟光照绘制均存在，光照绑定本视图的 5128 B 网格 |
+| 主动前向 | Forward → Forward → Forward | 无网格调度，使用 16 B 空缓冲 |
+| 分块前向加点光 | TiledForward → TiledForward → TiledForward | 32 × 20 × 1 个工作组，绘制绑定与计算输出相同的缓冲区范围 |
+| 仅 CustomForward Lite | Deferred → TiledForward → Forward | 原因为 `NoDeferredMaterial`。网格已调度，主绘制组 0 只含绑定 0、12–16 |
+| 无局部光 | TiledForward → TiledForward → Forward | 网格状态为 `NoLocalLights`，无设备降级，使用空缓冲 |
+
+两份 Lit 工程的 `game.fpak` 相同。默认清单省略 `streaming_budget`，显式清单中显存软硬阈值为 192/256 MiB，CPU 为 128/192 MiB，宽限 123 帧，每帧最多驱逐 5 项。此处只确认预算发布和玩家加载，运行时生效阈值与资产驻留字节仍需单独测量。
+
+**80 米阴影**
+
+固定透视相机、Forward、512 像素阴影页和 100 米距离。投影物在相机视锥外。单、二、四级使用相同的场景包与着色器库，通过主绘制组 0 绑定 23 的 448 B 缓冲区核对实际级数。四级分界约为 10.37、21.92、40.68、100 米，与独立计算一致。中心 24 × 24 区域的红通道均值在单级为 215，二级和四级均为 36。四级下关闭物体投影或将其移开均恢复到 215。五组各采样三次，左右参照区和中心绿蓝通道不变。
+
+| 独立启动计时 | 首次观察到预热完成 | 进入稳态 | 成功帧计数 | 帧间隔 P50 / P95 |
+| --- | --- | --- | --- | --- |
+| 单级 | 2556.2 ms | 3370.3 ms | 109 → 289 | 18.0 / 18.7 ms |
+| 二级 | 2381.4 ms | 3204.8 ms | 115 → 295 | 18.2 / 18.8 ms |
+| 四级 | 2027.4 ms | 2845.7 ms | 112 → 292 | 18.0 / 18.6 ms |
+
+启动时间从页面导航算起。计时期间关闭 WebGPU 命令跟踪和截图，每组取 180 个连续成功帧间隔。结果受浏览器刷新节奏限制，不能据此推断级联的 GPU 耗时。其他硬件、低能力设备回退和云包仍待实测。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。
