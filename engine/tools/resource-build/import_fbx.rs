@@ -1852,7 +1852,7 @@ fn compute_clip_track_hash(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::f32::consts::FRAC_PI_2;
 
@@ -1919,15 +1919,8 @@ Documents:  {
         }
     }
 
-    #[test]
-    fn fbx_axes_unit_scale_and_pre_rotation_normalize_to_meters_y_up() {
-        assert!(is_fbx_path("models/hero.fbx"));
-        assert!(is_fbx_path("C:\\Assets\\HERO.FBX"));
-        assert!(!is_fbx_path("models/hero.glb"));
-        assert!(!is_fbx_path("dir.fbx/hero.png"));
-
-        // Case 1: Maya-style cm Y-up with PreRotation = [90, 0, 0] and Lcl Translation = [100, 200, 300] cm.
-        let y_up_cm = format!(
+    pub(crate) fn hybrid_sample() -> String {
+        format!(
             r#"{FBX_HEADER_CM_Y_UP}
 Objects:  {{
 	Geometry: 200, "Geometry::TriMesh", "Mesh" {{
@@ -1951,7 +1944,18 @@ Connections:  {{
 	C: "OO", 200, 100
 }}
 "#
-        );
+        )
+    }
+
+    #[test]
+    fn fbx_axes_unit_scale_and_pre_rotation_normalize_to_meters_y_up() {
+        assert!(is_fbx_path("models/hero.fbx"));
+        assert!(is_fbx_path("C:\\Assets\\HERO.FBX"));
+        assert!(!is_fbx_path("models/hero.glb"));
+        assert!(!is_fbx_path("dir.fbx/hero.png"));
+
+        // Case 1: Maya-style cm Y-up with PreRotation = [90, 0, 0] and Lcl Translation = [100, 200, 300] cm.
+        let y_up_cm = hybrid_sample();
 
         let imported = import_fbx("pre_rot.fbx", y_up_cm.as_bytes(), 1.0, true).unwrap();
         assert_eq!(imported.model.meshes.len(), 1);

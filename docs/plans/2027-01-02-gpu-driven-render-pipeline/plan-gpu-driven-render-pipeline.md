@@ -341,7 +341,7 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 ### Task 9: 追踪冻结帧与光栅化次序
 
 **Files:**
-- Modify: `engine/tools/cli/driven_verify.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/scene_draw/sort.rs`、`engine/runtime/render/driven/hiz.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/arena.rs`
+- Modify: `engine/tools/cli/driven_verify.rs`、`engine/runtime/render/driven/diagnostics.rs`、`engine/runtime/render/view/setup.rs`、`engine/runtime/render/driven/resident.rs`、`engine/runtime/render/scene_draw/sort.rs`、`engine/runtime/render/driven/hiz.rs`、`engine/runtime/render/pipeline/pipeline.rs`、`engine/assets/shaders/system/instance_cull.wesl`、`engine/assets/shaders/system/cluster_cull.wesl`、`engine/runtime/render/driven/arena.rs`、`engine/assets/shaders/include/gbuffer.wesl`、`engine/assets/shaders/include/passes.wesl`、`engine/runtime/rhi/wgpu/gpu_device.rs`
 - Test: `engine/tools/shader-build/tests/common/driven.rs`、`engine/tools/shader-build/tests/driven_scene.rs`、`engine/tools/cli/driven_verify.rs`
 
 **Acceptance:** 同一份不可变对象和资源、同一镜头与渲染参数下比较 A/A、B/B、C/C 以及 B/A、C/A。定位固定差异在深度、材质、照明或其它阶段的首个证据。判定仍用原 1280×720、通道误差大于 1 的差异像素，不改源场景、画质、采样点或容差。
@@ -383,6 +383,8 @@ Windows 为 Intel(R) Graphics，驱动 32.0.101.8724。Android 为 PA2373、API 
 **自动交接。** 原生 `driven_scene` 的 `DRIVEN_AUTO_TRANSFER` 在 Vulkan 上先复现 100→105 米自动转直绘时旧 1 错选 2。修复后 DX12 与 Vulkan 的 B/C 各跑 11 帧交替增删镜面，覆盖 100→105 和 111→105 以及双向转回后的上一实际档，主色三角形数不变。按相同视图、对象代际、模型、规则匹配。GPU 转兼容只异步复制当次需要的档号，映射期间保留上一提交。
 
 **静态段首载。** 在真实混合用例中确认 Cell 中两个成员均只得到未就绪的 0、2，已驻留的 1 在距离区间外。初次无绑定且区间没有已知可画档时补查模型的已驻留几何，其材质仍走原有依赖判定。上述 `driven_initial_middle_tier_is_extracted_before_anchor_and_entry_arrive` 现同时覆盖无 Cell 和静态 Cell。相同命令通过 46 项，忽略 1 项。
+
+**资产回归。** `cargo test --release --locked -p falx-build --lib -- hybrid_ fbx_axes_unit_scale --nocapture` 通过 5 项。内存工程真实导入 GLB 和 FBX，去除或保留旧版本缓存后补建，对照三端 Cook 编码，FBX 修改坐标重导得到新键和新内容，显式关闭开关仍保留。GLB 球的基础编码 43,991 B，增加 3,332 B（11 个节点、720 个顺序索引），FBX 单三角为 518 B 加 52 B。重复解析同源只产生一条缓存，克隆共享派生数据。这是编码增量，不代表显存或整工程内存。
 
 ### Task 12: 复跑批准稿验收
 

@@ -272,13 +272,24 @@ mod tests {
 
     #[test]
     fn hybrid_import_reimport_and_platform_cook_share_decoded_glb() {
-        use crate::{
-            cook::cook_record_uncached, import_gltf::build_sample_glb, meta::CookPlatform,
-            registry::scan_workspace,
-        };
-        use falx_runtime::fileloader::{cooked::CookedAsset, uid::ResourceKind};
+        use crate::import_gltf::build_sample_glb;
         let source = "assets/hybrid.glb";
         let data = build_sample_glb(&[("dense", &builtin_sphere_mesh(18, 20), None)], &[], None);
+        verify_model_format(source, data);
+    }
+
+    #[test]
+    fn hybrid_import_reimport_and_platform_cook_share_decoded_fbx() {
+        verify_model_format(
+            "assets/hybrid.fbx",
+            crate::import_fbx::tests::hybrid_sample().into_bytes(),
+        );
+    }
+
+    fn verify_model_format(source: &str, data: Vec<u8>) {
+        use crate::{cook::cook_record_uncached, meta::CookPlatform, registry::scan_workspace};
+        use falx_runtime::fileloader::{cooked::CookedAsset, uid::ResourceKind};
+        let data0 = data.clone();
         let mut files = std::collections::BTreeMap::from([(source.to_owned(), data)]);
         let (mut registry, _) = scan_workspace(&mut files).unwrap();
         let store = MemoryWorkspaceStore::from_files(files);
@@ -298,6 +309,15 @@ mod tests {
         };
         let snapshot = derived();
         assert_eq!(snapshot.len(), 1);
+        let version = format!("-v{HYBRID_VERSION}-");
+        assert!(snapshot[0].0.contains(&version));
+        let old = snapshot[0].0.replace(&version, "-v0-");
+        store.write_file_atomic(&old, b"obsolete").unwrap();
+        store.remove_file(&snapshot[0].0).unwrap();
+        mesh_source::import_definitions(&store, &registry, source).unwrap();
+        assert_eq!(store.read_file(&old).unwrap(), b"obsolete");
+        assert_eq!(store.read_file(&snapshot[0].0).unwrap(), snapshot[0].1);
+        store.remove_file(&old).unwrap();
         let path = mesh_source::model_path(record.uid);
         let mut logical = registry.model(record.uid).cloned().unwrap_or_else(|| {
             let outputs = mesh_source::import_definitions(&store, &registry, source).unwrap();
@@ -318,9 +338,41 @@ mod tests {
             };
             assert!(mesh.hybrid.is_some());
             let bytes = mesh.encode().unwrap();
+            let mut legacy = mesh.clone();
+            legacy.hybrid = None;
+            let base = legacy.encode().unwrap().len();
+            let twin = mesh.clone();
+            assert!(Arc::ptr_eq(
+                mesh.hybrid.as_ref().unwrap(),
+                twin.hybrid.as_ref().unwrap()
+            ));
+            println!(
+                "HYBRID {source} {platform:?} geometry={base} encoded_addition={} cache_bytes={} nodes={} order_u32={}",
+                bytes.len() - base,
+                snapshot[0].1.len(),
+                mesh.hybrid.as_ref().unwrap().nodes.len(),
+                mesh.hybrid.as_ref().unwrap().original.len()
+            );
             assert_eq!(&bytes, expected.get_or_insert_with(|| bytes.clone()));
             assert_eq!(snapshot, derived());
             store.remove_file(&snapshot[0].0).unwrap();
+        }
+        if source.ends_with(".fbx") {
+            let next = String::from_utf8(data0)
+                .unwrap()
+                .replace("0,200,0", "0,280,0");
+            store.write_file_atomic(source, next.as_bytes()).unwrap();
+            mesh_source::import_definitions(&store, &registry, source).unwrap();
+            let second = derived();
+            assert_eq!(second.len(), 1);
+            assert_ne!(second[0].0, snapshot[0].0);
+            let CookedAsset::Mesh(updated) =
+                cook_record_uncached(&store, &record, CookPlatform::Pc).unwrap()
+            else {
+                panic!("mesh expected")
+            };
+            assert_ne!(updated.encode().unwrap(), expected.unwrap());
+            assert_eq!(derived(), second);
         }
     }
 
