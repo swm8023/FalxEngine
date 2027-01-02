@@ -25,7 +25,10 @@ use falx_runtime::{
 use falx_shader_build::{
     BUILTIN_SYSTEM_SHADERS, ShaderCompileRequestV2, ShaderTarget, build_library_v2,
 };
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
+
+#[path = "common/shader_workspace.rs"]
+mod shader_workspace;
 
 const WIDTH: u32 = 256;
 const HEIGHT: u32 = 128;
@@ -472,10 +475,162 @@ fn measure(
     }
 }
 
+// Only the distance reference changes. The caster is excluded from the
+// primary layer and the geometry, lights and camera stay in the same place.
+// Use the known tier, never the observed selection, to build the oracle.
+fn check_driven_pages(rig: &mut Harness<'_>, assets: &AssetStore, label: &str, side: f32) {
+    use falx_runtime::{
+        fileloader::uid::AssetUid,
+        render::{
+            driven::{
+                SubmissionMode,
+                clusters::ClusterOptions,
+                lod::{DrawTier, Payload},
+            },
+            scene_draw::CullViewKind,
+        },
+    };
+    let mut short = fallback_cube_mesh();
+    for v in &mut short.vertices {
+        v.position[1] *= 0.45;
+    }
+    let far = assets.upsert_mesh(
+        AssetUid::deterministic("driven", "short-caster"),
+        Arc::new(short),
+    );
+    let mut cached = renderer(RgCaptureMode::Live);
+    let mut full = renderer(RgCaptureMode::Live);
+    for r in [&mut cached, &mut full] {
+        r.set_lighting_path(LightingPath::Deferred);
+        r.set_depth_capture(true);
+    }
+    assert!(cached.set_submission_mode(SubmissionMode::Gpu));
+    cached.set_cluster_options(ClusterOptions {
+        enabled: true,
+        ..Default::default()
+    });
+    let mut previous: Option<Vec<u8>> = None;
+    for (step, (distance, ready, expected)) in [
+        (100., true, Some(0u8)),
+        (110., true, Some(0)),
+        (111., true, Some(1)),
+        (105., true, Some(1)),
+        (100., false, Some(1)),
+        (100., true, Some(0)),
+        (100., true, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut frame = scene(
+            assets,
+            side,
+            if expected.is_some() {
+                Position::Left
+            } else {
+                Position::Removed
+            },
+        );
+        let mut reference = frame.clone();
+        if let Some(level) = expected {
+            let item = &mut Arc::make_mut(&mut frame.pbr_passes[0].objects)[2];
+            let meshes = [item.mesh, far];
+            Arc::make_mut(&mut reference.pbr_passes[0].objects)[2].mesh = meshes[level as usize];
+            if !ready {
+                item.mesh = far;
+            }
+            item.source.model = 33;
+            item.source.center = Some(Vec3::Z * (6. - distance));
+            item.source.payload = Some(Arc::new(Payload {
+                revision: 7,
+                entry: 1,
+                max_range: 300.,
+                distance_scale: 1.,
+                tiers: meshes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, mesh)| DrawTier {
+                        level: i as u8,
+                        geometry: mesh.uid,
+                        ready: ready || i == 1,
+                        materials: Arc::from([Some(builtin_uids::default_material())]),
+                        enter_sq: if i == 0 { 10000. } else { 40000. },
+                        exit_sq: if i == 0 { 12100. } else { 48400. },
+                    })
+                    .collect(),
+            }));
+        }
+        rig.submit(&mut cached, &mut frame, false);
+        let report = block_on(cached.submission_report(&rig.device)).unwrap();
+        assert_eq!(report.actual, SubmissionMode::Gpu);
+        assert!(report.fallback.is_none());
+        let tier = report
+            .selections
+            .iter()
+            .find(|(id, _)| id.object == 3)
+            .map(|(_, x)| *x);
+        assert_eq!(tier, expected.map(Some), "{label}/{step} selection");
+        assert_eq!(report.main_shading(1).triangles, 12);
+        let shadow_draws: u64 = report
+            .passes
+            .iter()
+            .filter(|p| matches!(p.view, CullViewKind::ShadowTile(_)))
+            .map(|p| p.indirect.nonempty)
+            .sum();
+        let load = shadow_load(&cached);
+        rig.submit(&mut full, &mut reference, true);
+        assert_eq!(shadow_load(&full), 2);
+        let read = |renderer: &PbrRenderer| {
+            block_on(renderer.submitted_depth_samples(&rig.device, 1))
+                .unwrap()
+                .unwrap()
+        };
+        let (depth, atlas) = read(&cached);
+        let (ref_depth, ref_atlas) = read(&full);
+        assert!(depth == ref_depth);
+        assert_eq!(atlas.len(), 512 * 768 * 4);
+        assert_eq!(atlas.len(), ref_atlas.len());
+        // 512x512 sun reservation, then four 128x128 faces per row.
+        let mut changed = Vec::new();
+        for page in 0..7 {
+            let mut diff = false;
+            for y in 0..128 {
+                let start = ((512 + (page / 4) * 128 + y) * 512 + (page % 4) * 128) * 4;
+                let row = start..start + 128 * 4;
+                assert!(
+                    atlas[row.clone()] == ref_atlas[row.clone()],
+                    "{label}/{step} page {page}"
+                );
+                if let Some(old) = previous.as_deref() {
+                    diff |= atlas[row.clone()] != old[row];
+                }
+            }
+            if diff {
+                changed.push(page);
+            }
+        }
+        assert!(atlas == ref_atlas);
+        assert_eq!(delta(&rig.pixels(&cached), &rig.pixels(&full)), 0);
+        println!(
+            "DRIVEN_PAGES {label}/{step} distance={distance} tier={expected:?} load={load} changed={changed:?} indirect={shadow_draws}"
+        );
+        if matches!(step, 2 | 5 | 6) {
+            assert_eq!(changed.len(), 1);
+            assert_ne!(load, 0);
+            if expected.is_some() {
+                assert!(shadow_draws > 0);
+            }
+        } else {
+            assert!(changed.is_empty());
+        }
+        previous = Some(atlas);
+    }
+}
+
 #[test]
 #[ignore = "requires a Windows Vulkan adapter and built-in shader sources"]
 fn local_shadow_cache_matches_full_redraw() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = shader_workspace::prepare("local-shadow");
     let requests: Vec<_> = [
         "engine/surface/lit.shader.toml",
         "engine/surface/unlit.shader.toml",
@@ -515,5 +670,6 @@ fn local_shadow_cache_matches_full_redraw() {
         for moving in [false, true] {
             measure(&mut rig, &assets, label, side, base, moving);
         }
+        check_driven_pages(&mut rig, &assets, label, side);
     }
 }
