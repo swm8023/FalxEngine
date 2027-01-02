@@ -1527,6 +1527,20 @@ pub const CANONICAL_V2_PREPASS_GROUP0: &[CanonicalBindingSpec] = &[
     CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
 ];
 
+/// Opt in per compiled variant. Changing the original canonical group would
+/// renumber subsequent DX12 CBVs even for precompiled single-shadow libraries.
+pub const SUN_CASCADES_BYTES: u32 = 448;
+
+pub(crate) fn has_sun_cascades(bindings: &[Binding]) -> bool {
+    bindings.iter().any(|b| {
+        b.group == 0
+            && b.binding == 23
+            && b.name == "sun_cascades"
+            && b.kind == BindingKind::Uniform
+            && b.minimum_size == Some(SUN_CASCADES_BYTES)
+    })
+}
+
 /// Computes the exact per-group `PipelineLayout` binding sequence for Shader 2.0 passes, shared
 /// identically between `falx-shader-build` (DX12 HLSL / Vulkan SPIR-V) and `falx-runtime`
 /// (`PipelineCache` BindGroupLayout construction).
@@ -1623,7 +1637,17 @@ pub fn effective_layout_groups_v2(role: &str, bindings: &[Binding]) -> Vec<Vec<E
         }
     };
 
-    let g0: Vec<EffectiveBinding> = g0_spec.iter().copied().map(EffectiveBinding::from).collect();
+    let mut g0: Vec<EffectiveBinding> = g0_spec.iter().copied().map(EffectiveBinding::from).collect();
+    if has_sun_cascades(bindings) && g0_spec == CANONICAL_V2_FORWARD_GROUP0 {
+        g0.push(EffectiveBinding::from(CanonicalBindingSpec {
+            binding: 23,
+            name: "sun_cascades",
+            kind: BindingKind::Uniform,
+            vertex: false,
+            fragment: true,
+            has_dynamic_offset: false,
+        }));
+    }
     let g1: Vec<EffectiveBinding> = reflected_group(1);
     let g2: Vec<EffectiveBinding> = g2_spec.iter().copied().map(EffectiveBinding::from).collect();
     let mut groups = vec![g0, g1, g2];

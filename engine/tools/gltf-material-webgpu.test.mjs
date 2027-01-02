@@ -124,6 +124,7 @@ async function measure({ variants, layout }) {
   const common = {
     objects: storage(obj), light_tiles: storage(new Uint32Array(4)),
     irradiance_volume: storage(new Uint32Array(4)), user_globals: uniform(new Float32Array(64)),
+    sun_cascades: uniform(new Float32Array(112)),
     shadow_sampler: device.createSampler({ compare: "less" }),
     shadow_map: device.createTexture({ size: [1, 1], format: "depth32float",
       usage: GPUTextureUsage.TEXTURE_BINDING }).createView(),

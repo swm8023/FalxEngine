@@ -1,9 +1,8 @@
-//! Directional shadow projections for the existing per-view atlas. Only the
-//! renderer's internal tests request multiple levels until all receivers can
-//! select the corresponding page.
-use super::{Caster, Layout, PackedLights, Page, PbrPass, Projection, look_at_rh};
+//! Directional projections and receiver data for the shared per-view atlas.
+use super::{Atlas, Caster, Layout, PackedLights, Page, PbrPass, Projection, look_at_rh};
 use crate::foundation::math::{Mat4, Vec3};
 use crate::render::features::orthographic_rh_zo;
+use crate::render::graph::GpuUniform;
 
 pub(super) const MAX_CASCADES: usize = 4;
 const MIN_SIDE: u32 = 64;
@@ -11,7 +10,7 @@ const MAX_HEIGHT: u32 = 8192;
 // Leave headroom for several f32 ULPs near the valid camera coordinate limit.
 const PAD: f32 = 0.0625;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct CascadeSettings {
     pub(crate) count: u8,
     pub(crate) distance: f32,
@@ -37,6 +36,55 @@ pub(super) struct Splits {
     pub(super) count: usize,
     pub(super) end: [f32; MAX_CASCADES],
     pub(super) fade_from: [f32; MAX_CASCADES],
+}
+
+/// Independent of the legacy View and Atmosphere uniforms. Primary camera
+/// depth selects the same shadow for a world point in every mirror or lens.
+#[repr(C)]
+#[derive(Clone, Copy, Default, GpuUniform)]
+pub struct SunCascadesGpu {
+    eye_count: [f32; 4],
+    direction: [f32; 4],
+    ends: [f32; 4],
+    fade_from: [f32; 4],
+    matrices: [[[f32; 4]; 4]; MAX_CASCADES],
+    rects: [[f32; 4]; MAX_CASCADES],
+    metric: [[f32; 4]; MAX_CASCADES],
+}
+
+const _: () = assert!(
+    size_of::<SunCascadesGpu>() == crate::fileloader::shader_v2::SUN_CASCADES_BYTES as usize
+);
+
+impl Atlas {
+    pub(crate) fn sun_levels(&self) -> u8 {
+        self.layout.splits.count as u8
+    }
+
+    pub(crate) fn sun_uniform(&self, pass: &PbrPass) -> SunCascadesGpu {
+        let splits = self.layout.splits;
+        let mut gpu = SunCascadesGpu::default();
+        gpu.eye_count[3] = splits.count as f32;
+        if splits.count > 1 {
+            let eye = Vec3::from_array(pass.camera.eye);
+            let forward = (Vec3::from_array(pass.camera.look_at) - eye).normalize();
+            gpu.eye_count = eye.extend(splits.count as f32).to_array();
+            gpu.direction = forward.extend(0.).to_array();
+            gpu.ends = splits.end;
+            gpu.fade_from = splits.fade_from;
+            for (i, p) in self.layout.pages[..splits.count].iter().enumerate() {
+                let [x, y, side, _] = p.viewport;
+                let width = 2. / p.matrix.transpose().x_axis.truncate().length();
+                let depth = p.far - p.near;
+                gpu.matrices[i] = p.matrix.to_cols_array_2d();
+                gpu.rects[i] = [x as f32, y as f32, side as f32, 1. / side as f32];
+                // Convert authored depth bias from the legacy 59.5 m interval.
+                // Normal offset is measured in world texels, as on the 24 m page.
+                gpu.metric[i] = [width, depth, 59.5 / depth, width / 6.];
+            }
+        }
+        gpu
+    }
 }
 
 impl CascadeSettings {
@@ -317,7 +365,8 @@ fn include_casters(receivers: &mut [Receiver], basis: Mat4, casters: &[Caster]) 
             // For WPO or missing pose bounds, include the authored world range
             // (100 km on each axis) without clipping to the undeformed mesh.
             for r in &mut *receivers {
-                r.front = r.front.max(100_000. * 3f32.sqrt() + PAD);
+                let axis = basis.transpose().z_axis.truncate();
+                r.front = r.front.max(100_000. * axis.abs().element_sum() + PAD);
             }
             continue;
         };

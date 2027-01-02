@@ -23,6 +23,8 @@ pub struct ForwardIblResources {
     pub brdf_view: gfx::TextureView,
     pub ibl_sampler: gfx::Sampler,
     pub shadow_sampler: gfx::Sampler,
+    /// Shared by primary, planar, deferred and fog passes. Absent on old libraries.
+    pub sun_cascades: Option<gfx::Buffer>,
 }
 
 /// Pass-level Group 0 resources for one planar mirror or refractive lens capture.
@@ -104,6 +106,7 @@ pub(crate) fn build_view_pass_resources(
         brdf_view,
         ibl_sampler: ibl_sampler.clone(),
         shadow_sampler,
+        sun_cascades: None,
     };
 
     let make_view_buf = |resources: &mut DrawResources,

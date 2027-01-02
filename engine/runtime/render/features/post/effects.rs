@@ -183,7 +183,15 @@ impl RenderFeature for FogFeature {
         };
 
         let mut scoped = graph.scope("Fog");
+        let sun_cascades = view
+            .prepared
+            .view_pass_data
+            .as_ref()
+            .and_then(|data| data.ibl.sun_cascades.as_ref())
+            .unwrap_or(&params_buf)
+            .clone();
         let atmosphere = || PostScatterParams {
+            sun_cascades: sun_cascades.clone(),
             params: params_buf.clone(),
             depth_tex: depth,
             sun_depth: chain.shadow_atlas,
@@ -246,6 +254,7 @@ impl RenderFeature for FogFeature {
                 Some((
                     dk,
                     pass.bind_params(PostDustParams {
+                        sun_cascades,
                         params: params_buf,
                         depth_tex: depth,
                         sun_depth: chain.shadow_atlas,

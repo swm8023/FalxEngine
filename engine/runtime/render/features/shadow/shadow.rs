@@ -3,6 +3,7 @@
 //! pitch. This also works at WebGPU's baseline 16 sampled textures per stage.
 mod cascades;
 pub(crate) use cascades::CascadeSettings;
+pub use cascades::SunCascadesGpu;
 
 use crate::fileloader::cooked::{AlphaMode, LightKind, ResolvedMaterialV2};
 use crate::fileloader::shader_v2::ShaderCapabilities;

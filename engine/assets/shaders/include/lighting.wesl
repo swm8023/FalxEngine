@@ -3,7 +3,10 @@
 // Zero `var<private>` globals and zero `@group(...)` declarations so Forward (`falx::passes`),
 // Deferred (`deferred_lighting.wesl`), and `CustomForward` shaders share one exact lighting path.
 
-import super::scene_common::{view, View, PunctualLight, Object, object_planar_receiver};
+import super::scene_common::{
+    view, View, PunctualLight, Object, object_planar_receiver,
+    sun_cascades, SunPage, sun_choice, sun_page, sun_uv, sun_depth_bias, sun_pcf,
+};
 import super::irradiance_volume::{VolumeLighting, sample_irradiance_volume};
 import super::reflection_probes::{LocalReflections, choose_reflections, local_radiance};
 import super::shading::{
@@ -97,11 +100,6 @@ public fn sample_plane_tex(
     return PlanarHit(vec4<f32>(total / weight, coverage), near_vis / weight, far_vis / weight);
 }
 
-fn sun_compare(shadow_map: texture_depth_2d, shadow_sampler: sampler_comparison, uv: vec2<f32>, depth: f32) -> f32 {
-    let dims = vec2<f32>(textureDimensions(shadow_map));
-    let p = clamp(uv * dims.x, vec2<f32>(0.5), vec2<f32>(dims.x - 0.5));
-    return textureSampleCompareLevel(shadow_map, shadow_sampler, p / dims, depth);
-}
 
 fn local_shadow(
     view: View,
@@ -195,36 +193,67 @@ fn local_shadow(
     return visible / f32(taps);
 }
 
-fn sample_shadow_pcf(
+
+fn soft_shadow_level(
+    page: SunPage,
     view: View,
     shadow_map: texture_depth_2d,
     shadow_sampler: sampler_comparison,
-    world_pos: vec3<f32>,
-    n_dot_l: f32,
+    pos: vec3<f32>,
+    surface_normal: vec3<f32>,
+    light: vec3<f32>,
+    screen: vec2<f32>,
 ) -> f32 {
-    let sc = view.shadow_view_projection * vec4<f32>(world_pos, 1.0);
-    let inv_w = 1.0 / max(abs(sc.w), 0.0001);
-    let ndc = sc.xyz * inv_w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0;
-    let clamped_uv = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
-    let bias = view.shadow_params.z * max(1.0 - n_dot_l, 0.25);
-    let depth = clamp(ndc.z - bias, 0.0, 1.0);
-    let texel = view.shadow_params.w;
-
-    var sum = 0.0;
-    sum += sun_compare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(-texel, -texel), depth);
-    sum += sun_compare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(0.0, -texel), depth);
-    sum += sun_compare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(texel, -texel), depth);
-    sum += sun_compare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(-texel, 0.0), depth);
-    sum += sun_compare(shadow_map, shadow_sampler, clamped_uv, depth);
-    sum += sun_compare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(texel, 0.0), depth);
-    sum += sun_compare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(-texel, texel), depth);
-    sum += sun_compare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(0.0, texel), depth);
-    sum += sun_compare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(texel, texel), depth);
-    let factor = sum / 9.0;
-    let enabled = view.shadow_params.y > 0.5;
-    return select(1.0, factor, enabled && in_bounds);
+    let texel = page.rect.w;
+    let width = page.metric.x;
+    let span = page.metric.y;
+    let nl = clamp(dot(surface_normal, light), 0.0, 1.0);
+    let offset = page.metric.w * texel * sqrt(max(0.0, 1.0 - nl * nl));
+    let receiver = pos + surface_normal * offset;
+    let ndc = (page.vp * vec4<f32>(receiver, 1.0)).xyz;
+    let uv = vec2<f32>(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
+    if (view.shadow_params.y < 0.5 || ndc.z <= 0.0 || ndc.z >= 1.0
+        || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return 1.0;
+    }
+    let z = ndc.z - sun_depth_bias(view.shadow_params.z * max(1.0 - nl, 0.18), page);
+    let radius = clamp(view.light_direction.w, 1e-5, 0.05);
+    let dims = vec2<f32>(textureDimensions(shadow_map));
+    let dim = vec2<i32>(i32(page.rect.z));
+    let ln = (page.vp * vec4<f32>(surface_normal, 0.0)).xyz;
+    let slope = vec2<f32>(ln.x, -ln.y) * ((0.5 * width * width / span) / max(nl, 0.16));
+    let max_slope_dz = 0.0006 * page.metric.z * smoothstep(0.0, 0.20, nl);
+    let search = clamp(radius * 4.0 / width, texel, texel * 32.0);
+    let phase = fract(dot(screen, vec2<f32>(0.75487767, 0.5698403)) + view.eye.w);
+    let angle = phase * 6.2831853;
+    var offset_dir = vec2<f32>(cos(angle), sin(angle));
+    let turn = mat2x2<f32>(vec2<f32>(-0.73736888, 0.67549029), vec2<f32>(-0.67549029, -0.73736888));
+    var blocker = vec2<f32>(0.0);
+    for (var i = 0; i < 24; i++) {
+        let radial = f32(i) / 24.0;
+        let p = vec2<i32>((uv + offset_dir * (search * radial)) * vec2<f32>(dim));
+        let tap = clamp(p, vec2<i32>(0), dim - 1);
+        let depth = textureLoad(shadow_map, vec2<i32>(page.rect.xy) + tap, 0);
+        let delta = (vec2<f32>(select(p, tap, sun_cascades.eye_count.w > 1.0)) + 0.5) * texel - uv;
+        let dz = clamp(dot(slope, delta), -max_slope_dz, max_slope_dz);
+        let gap = (z + dz - depth) * span;
+        let penumbra = radius * max(0.0, gap) / width;
+        let w = smoothstep(0.0, 0.024, gap)
+            * (1.0 - smoothstep(penumbra + texel * 0.4, penumbra + texel * 1.4, length(delta)))
+            / (0.12 + max(0.0, gap));
+        blocker += vec2<f32>(gap, 1.0) * w;
+        offset_dir = turn * offset_dir;
+    }
+    let separation = blocker.x / max(0.001, blocker.y);
+    let size = clamp(radius * separation / width, texel * 0.85, texel * 40.0);
+    var visible = 0.0;
+    for (var j = 0; j < 32; j++) {
+        let delta = size * offset_dir * sqrt((f32(j) + 0.5) / 32.0);
+        let dz = clamp(dot(slope, delta), -max_slope_dz, max_slope_dz);
+        visible += textureSampleCompareLevel(shadow_map, shadow_sampler, sun_uv(uv + delta, page.rect, dims), z + dz);
+        offset_dir = turn * offset_dir;
+    }
+    return visible / 32.0;
 }
 
 fn soft_shadow(
@@ -236,52 +265,17 @@ fn soft_shadow(
     light: vec3<f32>,
     screen: vec2<f32>,
 ) -> f32 {
-    let texel = view.shadow_params.w;
-    let nl = clamp(dot(surface_normal, light), 0.0, 1.0);
-    let offset = 4.0 * texel * sqrt(max(0.0, 1.0 - nl * nl));
-    let receiver = pos + surface_normal * offset;
-    let ndc = (view.shadow_view_projection * vec4<f32>(receiver, 1.0)).xyz;
-    let uv = vec2<f32>(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
-    if (view.shadow_params.y < 0.5 || ndc.z <= 0.0 || ndc.z >= 1.0
-        || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
-        return 1.0;
+    let pick = sun_choice(pos);
+    if (pick.level == 4u) { return 1.0; }
+    let pitch = f32(textureDimensions(shadow_map).x);
+    var visibility = vec2<f32>(1.0);
+    for (var j = 0u; j < 2u; j++) {
+        let level = pick.level + j;
+        if (j > 0u && (pick.fade <= 0.0 || level >= u32(sun_cascades.eye_count.w))) { break; }
+        let page = sun_page(view, pitch, level);
+        visibility[j] = soft_shadow_level(page, view, shadow_map, shadow_sampler, pos, surface_normal, light, screen);
     }
-    let z = ndc.z - view.shadow_params.z * max(1.0 - nl, 0.18);
-    let radius = clamp(view.light_direction.w, 1e-5, 0.05);
-    let dim = vec2<i32>(i32(textureDimensions(shadow_map).x));
-    let ln = (view.shadow_view_projection * vec4<f32>(surface_normal, 0.0)).xyz;
-    let slope = vec2<f32>(ln.x, -ln.y) * ((12.0 * 24.0 / 59.5) / max(nl, 0.16));
-    let max_slope_dz = 0.0006 * smoothstep(0.0, 0.20, nl);
-    let search = clamp(radius * 4.0 / 24.0, texel, texel * 32.0);
-    let phase = fract(dot(screen, vec2<f32>(0.75487767, 0.5698403)) + view.eye.w);
-    let angle = phase * 6.2831853;
-    var offset_dir = vec2<f32>(cos(angle), sin(angle));
-    let turn = mat2x2<f32>(vec2<f32>(-0.73736888, 0.67549029), vec2<f32>(-0.67549029, -0.73736888));
-    var blocker = vec2<f32>(0.0);
-    for (var i = 0; i < 24; i++) {
-        let radial = f32(i) / 24.0;
-        let p = vec2<i32>((uv + offset_dir * (search * radial)) * vec2<f32>(dim));
-        let depth = textureLoad(shadow_map, clamp(p, vec2<i32>(0), dim - 1), 0);
-        let delta = (vec2<f32>(p) + 0.5) * texel - uv;
-        let dz = clamp(dot(slope, delta), -max_slope_dz, max_slope_dz);
-        let gap = (z + dz - depth) * 59.5;
-        let penumbra = radius * max(0.0, gap) / 24.0;
-        let w = smoothstep(0.0, 0.024, gap)
-            * (1.0 - smoothstep(penumbra + texel * 0.4, penumbra + texel * 1.4, length(delta)))
-            / (0.12 + max(0.0, gap));
-        blocker += vec2<f32>(gap, 1.0) * w;
-        offset_dir = turn * offset_dir;
-    }
-    let separation = blocker.x / max(0.001, blocker.y);
-    let size = clamp(radius * separation / 24.0, texel * 0.85, texel * 40.0);
-    var visible = 0.0;
-    for (var j = 0; j < 32; j++) {
-        let delta = size * offset_dir * sqrt((f32(j) + 0.5) / 32.0);
-        let dz = clamp(dot(slope, delta), -max_slope_dz, max_slope_dz);
-        visible += sun_compare(shadow_map, shadow_sampler, uv + delta, z + dz);
-        offset_dir = turn * offset_dir;
-    }
-    return visible / 32.0;
+    return mix(visibility.x, visibility.y, pick.fade);
 }
 
 fn rect_hemisphere_visibility(
@@ -629,7 +623,8 @@ public fn shade_full_surface(
         if (sun_radius > 0.0) {
             shadow = soft_shadow(view, shadow_map, shadow_sampler, world, sp.geom_n, sun_dir, pixel);
         } else {
-            shadow = sample_shadow_pcf(view, shadow_map, shadow_sampler, world, sun_ndotl);
+            let bias = view.shadow_params.z * max(1.0 - sun_ndotl, 0.25);
+            shadow = sun_pcf(view, shadow_map, shadow_sampler, world, bias, true);
         }
     }
     let sun_energy = view.light_color.rgb * shadow;

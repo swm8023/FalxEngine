@@ -72,6 +72,9 @@ pub(super) fn bind_tiled_forward_group0(
                 None => &env.globals.black_view,
             };
             binder.bind_external_buffer("view", view_buf);
+            if let Some(buf) = &ibl.sun_cascades {
+                binder.bind_external_buffer("sun_cascades", buf);
+            }
             if let Some(t) = tile_tok {
                 binder.bind_buffer_slice("light_tiles", res.buffer_read(t)?);
             } else {
@@ -499,6 +502,8 @@ pub struct DeferredLightingParamsGpu {
 
 #[derive(RgPassParams)]
 struct DeferredLightingPassParams {
+    #[rg(uniform_pod = super::shadow::SunCascadesGpu, optional)]
+    sun_cascades: gfx::Buffer,
     #[rg(uniform_pod = super::ViewGpu, name = "view")]
     view: gfx::Buffer,
     #[rg(read_ps, name = "shadow_map")]
@@ -737,6 +742,8 @@ pub(super) fn schedule_lighting<'g, 'e>(
     };
     let mut pass = graph.add_raster_pass(name);
     let bound = pass.bind_params(DeferredLightingPassParams {
+        // The binder ignores optional names absent from a legacy pipeline.
+        sun_cascades: ibl.sun_cascades.unwrap_or_else(|| uniform.clone()),
         view: uniform,
         shadow_map: scene.shadow_atlas,
         shadow_sampler: ibl.shadow_sampler,

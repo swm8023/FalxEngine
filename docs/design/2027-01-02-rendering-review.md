@@ -164,7 +164,19 @@ Intel Xe-LPG、Chromium 159、1280 × 720 离屏，使用 WebGPU 时间戳，预
 
 接收[分级投影](../../engine/runtime/render/features/shadow/cascades.rs)、布局、剔除和缓存单元。1、2、4 级的[核心用例](../../engine/runtime/render/features/shadow/cascades/tests.rs)与[模拟设备渲染图用例](../../engine/runtime/render/pipeline/tests/csm.rs)覆盖透视和正交相机、重叠区域、亚像素移动、设备与容量限制、同尺寸切换级数、局部灯共存，以及 100 米处接收面和高 320 米的视锥外投影物。主管复跑 Release 专项 58 项通过，其中 9 项为新增回归。同一测试程序全量运行 807 项通过、3 项忽略。
 
-本阶段仅通过内部测试请求多级，正式路径仍为单级。后续接入须保留旧库的绑定布局，验证 DX12 跨组寄存器、表面与雾的过渡、无法取得形变包围盒时的深度精度，以及多级真实像素和耗时。
+2027-01-02 接收[运行时接口](../../engine/runtime/render/pipeline/pipeline.rs)、表面、镜面捕获及雾的接入。默认单级。请求多级后，表面与雾用同一主相机深度选级，旧接收端使整个视图回退到单级。独立的可选绑定 23 占 448 B，保留 View、Object、Atmosphere 的 3472、192、352 B 布局。主管复跑 Release 运行时 813 项通过、3 项忽略。[四端契约](../../engine/tools/shader-build/tests/system_contracts.rs)覆盖 Web、Windows Vulkan、显式 Android Vulkan 和 DX12 的编译与反射，含旧 DXIL 跨组寄存器映射。Forward Full 保留 8 个引擎纹理槽和 8 个材质纹理槽，StandardLit 变体上界仍为 64552。
+
+主管在 Windows Intel Graphics 上复跑[像素对照](../../engine/tools/shader-build/tests/csm.rs)，DX12 和 Vulkan 均使用 256 × 128 RGBA8 离屏读回，覆盖 Forward、TiledForward、DeferredPrimary 和 Deferred。
+
+| 对照 | 两后端实测 |
+| --- | --- |
+| `303e5b4` 旧表面源码与默认单级、恢复单级、静止缓存和精简库 | 各自对照的最大通道差均为 0 |
+| 80 米接收面，单级、二级、四级、遮挡物移开、移除 | 中心红通道依次为 223、46、46、223、223 |
+| 正交级间过渡与末级淡出 | 824 个中间像素，容差 2 以内无越界。末级红通道由 46 恢复至 223 |
+| 正交与透视雾，镜面捕获 | 雾中心阴影与受光红通道为 184 和 223。两种镜面路径的阴影最大差均为 81 |
+| 局部雾与方向光级数切换 | 点灯、聚光分别有 13520 和 2240 个贡献像素，单级与四级对照最大差为 0 |
+
+本轮多级入口在 `PbrRenderer`，工程设置与编辑器尚未接入。浏览器复跑了局部阴影与材质用例。WebGPU 和 Android 的多级像素、完整历史发布包、无可靠包围盒的极端顶点形变以及多级帧耗仍待验证。
 
 ## 对标资料
 

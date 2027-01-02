@@ -10,7 +10,7 @@ use crate::fileloader::{
     shader::{DepthRoles, VariantValue},
     shader_v2::{
         ExtraPassDesc, PostStage, ShaderCapabilities, ShaderDomain, ShaderLibraryV2,
-        ShadingModelId, StageBlobPayload, compute_variant_key_hash,
+        ShadingModelId, StageBlobPayload, compute_variant_key_hash, has_sun_cascades,
     },
     uid::{AssetUid, builtin_uids},
 };
@@ -107,6 +107,7 @@ struct ShaderRecord {
     /// First compiled variant index per `role`.
     by_role: HashMap<String, u16>,
     surfaces: Vec<SurfaceCapabilities>,
+    legacy_sun: bool,
 }
 
 /// Pre-indexed O(1) lookup table over a Shader 2.0 `ShaderLibraryV2` (`FLXSHD02`).
@@ -124,6 +125,10 @@ pub struct ShaderIndex {
     global_role_variants: HashMap<String, (u16, u16)>,
     global_pass_variants: HashMap<String, (u16, u16)>,
     role_variants: HashMap<String, RoleVariantIndex>,
+    pub(crate) binds_sun_cascades: bool,
+    legacy_tiled_sun: bool,
+    legacy_scatter: bool,
+    legacy_dust: bool,
 }
 
 impl ShaderIndex {
@@ -168,9 +173,26 @@ impl ShaderIndex {
                 default_by_pass: HashMap::new(),
                 by_role: HashMap::new(),
                 surfaces: Vec::new(),
+                legacy_sun: false,
             };
 
             for (v_i, v) in shader.variants.iter().enumerate() {
+                // Index reflection once per library, including clipped forward
+                // and extra passes. Stripped-out programs require no bindings.
+                if has_sun_cascades(&v.bindings) {
+                    idx.binds_sun_cascades = true;
+                } else {
+                    let reads_sun = v.bindings.iter().any(|b| b.group == 0 && b.name == "shadow_map");
+                    match v.role.as_str() {
+                        "post_scatter" => idx.legacy_scatter = true,
+                        "post_dust" => idx.legacy_dust = true,
+                        "tiled_lighting" => idx.legacy_tiled_sun |= reads_sun || v.bindings.is_empty(),
+                        _ => {
+                            rec.legacy_sun |= reads_sun
+                                || (v.bindings.is_empty() && v.role.starts_with("forward_"));
+                        }
+                    }
+                }
                 let variant_idx = v_i as u16;
                 let pair = (shader_idx, variant_idx);
                 rec.by_pass_hash
@@ -298,6 +320,28 @@ impl ShaderIndex {
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    // A single atlas is shared by surfaces, mirror/lens captures and fog.
+    // Never leave a legacy receiver sampling only the new near projection.
+    pub(crate) fn can_use_sun_cascades<'a>(
+        &self,
+        mut materials: impl Iterator<Item = &'a MaterialVariants>,
+        deferred: bool,
+        fog: bool,
+        dust: bool,
+    ) -> bool {
+        self.binds_sun_cascades
+            && !(deferred && self.legacy_tiled_sun)
+            && !(fog && self.legacy_scatter)
+            && !(dust && self.legacy_dust)
+            && materials.all(|m| {
+                let Some(s) = m.shader_idx else { return false };
+                let rec = &self.shaders[s as usize];
+                !rec.legacy_sun
+                    && (rec.default_by_pass.contains_key("forward")
+                        || self.builtin_lit.is_none_or(|i| !self.shaders[i as usize].legacy_sun))
+            })
     }
 
     pub(crate) fn has_builtin(&self, role: &str) -> bool {

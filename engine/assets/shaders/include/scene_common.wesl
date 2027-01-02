@@ -59,6 +59,68 @@ public struct View {
 
 @group(0) @binding(0) public var<uniform> view: View;
 
+// A separate uniform keeps the original View and Atmosphere layouts. Mirrors
+// and lenses use the primary eye/axis, not the reflected camera's depth.
+public struct SunCascades {
+    eye_count: vec4<f32>,
+    direction: vec4<f32>,
+    ends: vec4<f32>,
+    fade_from: vec4<f32>,
+    matrices: array<mat4x4<f32>, 4>,
+    rects: array<vec4<f32>, 4>,  // xy origin in pixels, pitch, reciprocal pitch
+    metric: array<vec4<f32>, 4>, // width, depth span, bias scale, normal offset scale
+};
+
+@group(0) @binding(23) public var<uniform> sun_cascades: SunCascades;
+
+public struct SunChoice {
+    level: u32,
+    fade: f32,
+};
+
+// The sentinel level 4 is fully lit. Each following level covers the whole
+// fade interval in the preceding one, including for orthographic views.
+public fn sun_choice(world: vec3<f32>) -> SunChoice {
+    if (sun_cascades.eye_count.w <= 1.0) { return SunChoice(0u, 0.0); }
+    let d = dot(world - sun_cascades.eye_count.xyz, sun_cascades.direction.xyz);
+    for (var i = 0u; i < u32(sun_cascades.eye_count.w); i++) {
+        let end = sun_cascades.ends[i];
+        if (d < end) {
+            let start = sun_cascades.fade_from[i];
+            if (d > start) { return SunChoice(i, smoothstep(start, end, d)); }
+            return SunChoice(i, 0.0);
+        }
+    }
+    return SunChoice(4u, 0.0);
+}
+
+public struct SunPage {
+    vp: mat4x4<f32>,
+    rect: vec4<f32>,
+    metric: vec4<f32>,
+};
+
+public fn sun_page(v: View, pitch: f32, i: u32) -> SunPage {
+    if (sun_cascades.eye_count.w <= 1.0) {
+        return SunPage(v.shadow_view_projection, vec4<f32>(0.0, 0.0, pitch, v.shadow_params.w),
+            vec4<f32>(24.0, 59.5, 1.0, 4.0));
+    }
+    return SunPage(sun_cascades.matrices[i], sun_cascades.rects[i], sun_cascades.metric[i]);
+}
+
+public fn sun_uv(uv: vec2<f32>, rect: vec4<f32>, dims: vec2<f32>) -> vec2<f32> {
+    // Clamp the comparison sampler's entire bilinear footprint to this page.
+    let p = clamp(uv * rect.z, vec2<f32>(0.5), vec2<f32>(rect.z - 0.5));
+    return (rect.xy + p) / dims;
+}
+
+public fn sun_depth_bias(bias: f32, page: SunPage) -> f32 {
+    // Unbounded displacement can force a very long orthographic depth range.
+    // Retain at least two D32 comparison ULPs if bias is enabled.
+    let scaled = bias * page.metric.z;
+    return select(scaled, max(scaled, 2.3841858e-7), sun_cascades.eye_count.w > 1.0 && bias > 0.0);
+}
+
 fn baked_face_weight(inside: vec3<f32>, width: vec3<f32>) -> vec3<f32> {
     // Zero-width faces include their boundary. Keep smoothstep edges distinct.
     let soft = smoothstep(vec3<f32>(0.0), max(width, vec3<f32>(1e-6)), inside);
@@ -222,6 +284,57 @@ public fn lightmap_uv_coord(obj: Object, uv1: vec2<f32>) -> vec2<f32> {
     return clamp(uv1, vec2<f32>(0.0), vec2<f32>(1.0)) * obj.lightmap_uv.xy + obj.lightmap_uv.zw;
 }
 
+fn sun_pcf_level(
+    shadow_map: texture_depth_2d,
+    shadow_sampler: sampler_comparison,
+    world: vec3<f32>,
+    bias: f32,
+    page: SunPage,
+    standard: bool,
+) -> f32 {
+    let sc = page.vp * vec4<f32>(world, 1.0);
+    let ndc = sc.xyz * (1.0 / max(abs(sc.w), 0.0001));
+    var uv = ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))
+        || ndc.z < 0.0 || ndc.z > 1.0 || (!standard && (ndc.z <= 0.0 || ndc.z >= 1.0))) {
+        return 1.0;
+    }
+    if (standard && sun_cascades.eye_count.w <= 1.0) {
+        uv = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
+    }
+    let z = max(ndc.z - sun_depth_bias(bias, page), 0.0);
+    let dims = vec2<f32>(textureDimensions(shadow_map));
+    var vis = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = uv + vec2<f32>(f32(x), f32(y)) * page.rect.w;
+            vis += textureSampleCompareLevel(shadow_map, shadow_sampler, sun_uv(q, page.rect, dims), z);
+        }
+    }
+    return vis / 9.0;
+}
+
+public fn sun_pcf(
+    v: View,
+    shadow_map: texture_depth_2d,
+    shadow_sampler: sampler_comparison,
+    world: vec3<f32>,
+    bias: f32,
+    standard: bool,
+) -> f32 {
+    let pick = sun_choice(world);
+    if (pick.level == 4u) { return 1.0; }
+    let pitch = f32(textureDimensions(shadow_map).x);
+    let a = sun_pcf_level(shadow_map, shadow_sampler, world, bias, sun_page(v, pitch, pick.level), standard);
+    if (pick.fade <= 0.0) { return a; }
+    var b = 1.0;
+    let next = pick.level + 1u;
+    if (next < u32(sun_cascades.eye_count.w)) {
+        b = sun_pcf_level(shadow_map, shadow_sampler, world, bias, sun_page(v, pitch, next), standard);
+    }
+    return mix(a, b, pick.fade);
+}
+
 public fn sample_sun_shadow_pcf(
     view: View,
     shadow_map: texture_depth_2d,
@@ -229,28 +342,7 @@ public fn sample_sun_shadow_pcf(
     world_pos: vec3<f32>,
     n_dot_l: f32,
 ) -> f32 {
-    if (view.shadow_params.y < 0.5) {
-        return 1.0;
-    }
-    let sc = view.shadow_view_projection * vec4<f32>(world_pos, 1.0);
-    let inv_w = 1.0 / max(abs(sc.w), 0.0001);
-    let ndc = sc.xyz * inv_w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let depth = ndc.z;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth <= 0.0 || depth >= 1.0) {
-        return 1.0;
-    }
+    if (view.shadow_params.y < 0.5) { return 1.0; }
     let bias = view.shadow_params.z * (1.0 + 1.5 * (1.0 - max(n_dot_l, 0.0)));
-    let cmp_depth = max(depth - bias, 0.0);
-    let dims = vec2<f32>(textureDimensions(shadow_map));
-    let texel = view.shadow_params.w;
-    var vis = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let sample_uv = uv + vec2<f32>(f32(x), f32(y)) * texel;
-            let clamped = clamp(sample_uv * dims.x, vec2<f32>(0.5), vec2<f32>(dims.x - 0.5)) / dims;
-            vis += textureSampleCompareLevel(shadow_map, shadow_sampler, clamped, cmp_depth);
-        }
-    }
-    return vis / 9.0;
+    return sun_pcf(view, shadow_map, shadow_sampler, world_pos, bias, false);
 }

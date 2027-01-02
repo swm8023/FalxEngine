@@ -298,6 +298,7 @@ fn core_scene_gpu_uniform_layouts_match_compiled_wgsl_reflection() {
     for (binding_name, layout) in [
         ("view", &ViewGpu::LAYOUT),
         ("user_globals", &UserGlobalsGpu::LAYOUT),
+        ("sun_cascades", &falx_runtime::render::features::shadow::SunCascadesGpu::LAYOUT),
     ] {
         let b = fwd
             .bindings
@@ -508,4 +509,135 @@ fn standard_lit_reflects_transmission_caps_from_wesl_ir() {
     assert_eq!(lens.attenuation_distance, 2.0);
     assert_eq!(lens.lens_radius, 0.35);
     assert_eq!(lens.dispersion, 0.02);
+}
+
+fn check_csm_receivers(target: ShaderTarget, platform: &str, cache_root: &Path) {
+    use falx_runtime::fileloader::shader_v2::{
+        CANONICAL_V2_FORWARD_GROUP0, SUN_CASCADES_BYTES, StageBlobPayload,
+        effective_layout_groups_v2,
+    };
+    use falx_shader_build::v2::{ShaderModules, compile_prepared_shader, prepare_shader};
+
+    let root = repo_root();
+    let sources = ProjectSources::new();
+    let modules = ShaderModules::new(&root, &sources).unwrap();
+    let mut seen = HashSet::new();
+    for path in [
+        "engine/surface/lit.shader.toml",
+        "engine/surface/unlit.shader.toml",
+        "engine/system/deferred-lighting.shader.toml",
+        "engine/system/post-atmosphere.shader.toml",
+    ] {
+        let mut req = ShaderCompileRequestV2::default_only(path);
+        req.platform = Some(platform.into());
+        let input = prepare_shader(&root, &sources, &req).unwrap();
+        let compiled = compile_prepared_shader(
+            cache_root,
+            &modules,
+            input,
+            &req,
+            target,
+            None,
+            &Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("{target:?}/{platform} {path}: {e}"));
+        assert!(!compiled.blobs.is_empty());
+        for blob in &compiled.blobs {
+            match (&blob.payload, target) {
+                (StageBlobPayload::Wgsl(src), ShaderTarget::Web) => assert!(!src.is_empty()),
+                (StageBlobPayload::Spirv(words), ShaderTarget::Vulkan) => {
+                    assert_eq!(words[0], 0x07230203)
+                }
+                (StageBlobPayload::Dxil(bytes), ShaderTarget::Dx12) => {
+                    assert!(bytes.starts_with(b"DXBC") && bytes.windows(4).any(|s| s == b"DXIL"));
+                }
+                _ => panic!("unexpected artifact for {platform}/{path}"),
+            }
+        }
+        for v in &compiled.entry.variants {
+            let entry = v.bindings.iter().find(|b| b.name == "sun_cascades");
+            let receives = (path == "engine/surface/lit.shader.toml" && v.pass == "forward")
+                || matches!(
+                    v.role.as_str(),
+                    "tiled_lighting" | "post_scatter" | "post_dust"
+                );
+            assert_eq!(entry.is_some(), receives, "{path} / {}", v.role);
+            let Some(b) = entry else { continue };
+            seen.insert(v.role.clone());
+            assert_eq!((b.group, b.binding, b.kind), (0, 23, BindingKind::Uniform));
+            assert_eq!(b.minimum_size, Some(SUN_CASCADES_BYTES));
+            assert_eq!(
+                b.stages,
+                if v.role == "post_dust" {
+                    vec![Stage::Vertex]
+                } else {
+                    vec![Stage::Fragment]
+                }
+            );
+            let groups = effective_layout_groups_v2(&v.role, &v.bindings);
+            let sampled = groups
+                .iter()
+                .flatten()
+                .filter(|e| {
+                    e.fragment
+                        && matches!(
+                            e.kind,
+                            BindingKind::Texture2D
+                                | BindingKind::TextureCube
+                                | BindingKind::Texture3D
+                                | BindingKind::Texture2DArray
+                                | BindingKind::DepthTexture2D
+                        )
+                })
+                .count();
+            assert!(sampled <= 16);
+            if v.pass == "forward" {
+                let mut old = v.bindings.clone();
+                old.retain(|b| b.group != 0 || b.binding != 23);
+                let prior = effective_layout_groups_v2(&v.role, &old);
+                assert_eq!(prior[0].len(), CANONICAL_V2_FORWARD_GROUP0.len());
+                assert_eq!(prior[0], groups[0][..groups[0].len() - 1]);
+                assert_eq!(prior[1..], groups[1..]);
+                assert_eq!(groups[0].last().unwrap().binding, 23);
+                assert_eq!(effective_layout_groups_v2(&v.role, &[])[0], prior[0]);
+            }
+        }
+    }
+    for role in [
+        "forward_opaque",
+        "tiled_lighting",
+        "post_scatter",
+        "post_dust",
+    ] {
+        assert!(seen.contains(role), "missing {role}");
+    }
+    println!("CSM {target:?} platform={platform}: verified receiver artifacts and layouts");
+}
+
+#[test]
+fn csm_reflection_uses_optional_uniform_and_preserves_legacy_slots() {
+    for (target, platform) in [
+        (ShaderTarget::Web, "web"),
+        (ShaderTarget::Vulkan, "vulkan"),
+        (ShaderTarget::Vulkan, "android"),
+    ] {
+        check_csm_receivers(target, platform, &repo_root());
+    }
+}
+
+#[test]
+#[ignore = "requires DXC from the Windows SDK or FALX_DXC"]
+fn csm_dxil_receivers_compile() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let parent = repo_root().join("build/verification");
+    std::fs::create_dir_all(&parent).unwrap();
+    let path = parent.join(format!("csm-dxc-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let scratch = Scratch(path);
+    check_csm_receivers(ShaderTarget::Dx12, "dx12", &scratch.0);
 }

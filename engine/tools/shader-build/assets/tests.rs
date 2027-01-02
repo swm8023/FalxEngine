@@ -424,7 +424,8 @@ fn post_processing_library(target: ShaderTarget) {
                 .unwrap_or_else(|| panic!("{manifest} missing role '{role}'"));
             assert_eq!(pass.stages.len(), 2, "{role} must have VS + FS");
             let expected: &[u32] = match role {
-                "post_scatter" => &[0, 2, 4],
+                "post_exterior" => &[0, 2],
+                "post_scatter" | "post_dust" => &[0, 2, 4, 23],
                 "post_fog" => &[0, 1, 2, 3],
                 "post_local_scatter" => &[0, 2, 4, 5, 6],
                 "post_fog_local" => &[0, 1, 2, 3, 7],

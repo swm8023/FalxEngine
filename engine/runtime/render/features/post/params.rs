@@ -212,6 +212,8 @@ pub struct PostExteriorParams {
 
 #[derive(RgPassParams)]
 pub struct PostScatterParams {
+    #[rg(uniform_pod = crate::render::features::shadow::SunCascadesGpu, optional)]
+    pub sun_cascades: gfx::Buffer,
     #[rg(uniform_pod = AtmosphereParamsGpu, name = "params")]
     pub params: gfx::Buffer,
     #[rg(read_ps, name = "depth_tex")]
@@ -305,6 +307,8 @@ pub struct PostFogParams {
 
 #[derive(RgPassParams)]
 pub struct PostDustParams {
+    #[rg(uniform_pod = crate::render::features::shadow::SunCascadesGpu, optional)]
+    pub sun_cascades: gfx::Buffer,
     #[rg(uniform_pod = AtmosphereParamsGpu, name = "params")]
     pub params: gfx::Buffer,
     #[rg(read_ps, name = "depth_tex")]

@@ -65,7 +65,6 @@ pub struct PbrRenderer {
     last_prewarmed: bool,
     post_states: HashMap<u64, post::ViewPostState>,
     atlases: HashMap<u64, shadow::Atlas>,
-    // Keep single-level projections until every receiver declares CSM support.
     sun_cascades: shadow::CascadeSettings,
     pass_count: usize,
     last_rp_group_count: usize,
@@ -100,6 +99,36 @@ impl PbrRenderer {
 
     pub fn lighting_path(&self) -> LightingPath {
         self.lighting_path
+    }
+
+    /// Request 1 (legacy, default), 2 or 4 directional shadow levels. Distance
+    /// is measured along the primary camera axis in metres. Overlap is a
+    /// fraction of each interval, including the final fade to unshadowed.
+    /// A legacy receiver or atlas limit may reduce the actual level count.
+    pub fn set_sun_cascades(&mut self, count: u8, distance: f32, overlap: f32) -> Result<()> {
+        if !matches!(count, 1 | 2 | 4)
+            || !distance.is_finite()
+            || distance <= 0.
+            || !(0.0..=0.5).contains(&overlap)
+        {
+            return Err(Error("sun cascades require 1, 2 or 4 levels, positive finite distance and overlap in [0, 0.5]".into()));
+        }
+        let settings = shadow::CascadeSettings {
+            count,
+            distance,
+            overlap,
+            ..self.sun_cascades
+        };
+        if settings != self.sun_cascades {
+            self.sun_cascades = settings;
+            self.post_states.clear();
+        }
+        Ok(())
+    }
+
+    /// Directional shadow levels actually allocated by the last draw of this view.
+    pub fn active_sun_cascades(&self, view_key: u64) -> u8 {
+        self.atlases.get(&view_key).map_or(0, shadow::Atlas::sun_levels)
     }
 
     pub fn set_debug_view_mode(&mut self, mode: DebugViewMode) {
@@ -269,6 +298,9 @@ impl PbrRenderer {
         self.cache.clear_material_bind_groups();
         // Caster keys do not include shader code (e.g. alpha clipping).
         self.atlases.clear();
+        if self.sun_cascades.count > 1 {
+            self.post_states.clear();
+        }
         Ok(())
     }
 
@@ -590,10 +622,21 @@ impl PbrRenderer {
 
                 let mut lights = collect_lights(pass, animation_seconds);
                 let caps = device.capabilities();
+                let mut cascades = self.sun_cascades;
+                if cascades.count > 1
+                    && !self.shader_index.can_use_sun_cascades(
+                        queued.materials.values().map(|m| m.variants.as_ref()),
+                        queued.lighting.deferred(),
+                        queued.post.as_ref().is_some_and(|p| p.fog),
+                        queued.post.as_ref().is_some_and(|p| p.dust),
+                    )
+                {
+                    cascades.count = 1;
+                }
                 let layout = shadow::Layout::for_view(
                     pass,
                     size,
-                    self.sun_cascades,
+                    cascades,
                     caps.max_texture_size_2d,
                     &mut lights,
                     &queued.casters,
@@ -714,7 +757,7 @@ impl PbrRenderer {
 
                 // 2. Early two-stage coarse culling (Stage 1: Primary + dirty Shadows; Stage 2: visible Planar)
                 //    plus Pass-level Group 0 resources (View / Sky / Planar captures).
-                let (captures, view_pass_data) = {
+                let (captures, mut view_pass_data) = {
                     crate::profile_scope!(
                         crate::profiler::MODULE_CPU,
                         "ViewPrepare::CullAndPassData"
@@ -754,6 +797,11 @@ impl PbrRenderer {
                 } else {
                     Vec::new()
                 };
+                if view_ctx.shader_index.binds_sun_cascades {
+                    view_pass_data.ibl.sun_cascades = Some(
+                        view_ctx.resources.uniform_pod(device, &atlas.sun_uniform(pass))?,
+                    );
+                }
                 view_ctx.prepared.shadow_update = shadow_update;
                 view_ctx.prepared.planar_captures = captures;
                 view_ctx.prepared.view_pass_data = Some(view_pass_data);

@@ -2,7 +2,7 @@ import falx::post_common::{
     PI, Screen, fullscreen_vertex, in_screen, pixel_coord, depth_at, view_depth,
     unproject, safe_unit, noise, inside_length,
 };
-import falx::scene_common::{View, PunctualLight};
+import falx::scene_common::{View, PunctualLight, sun_cascades, sun_choice};
 
 @shader(domain(post_process), hidden)
 struct AtmosphereParams {
@@ -54,6 +54,32 @@ fn cell_random(cell: vec3<u32>) -> vec3<f32> {
     return vec3<f32>(bits >> vec3<u32>(8u)) * (1.0 / 16777216.0);
 }
 
+// One depth fetch per sample outside the overlap. Dust's soft visibility
+// threshold is in metres, independent of the page's fitted depth interval.
+fn volume_sun_level(world: vec3<f32>, i: u32, dust: bool) -> f32 {
+    let ndc = (sun_cascades.matrices[i] * vec4<f32>(world, 1.0)).xyz;
+    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    if (!in_screen(uv) || ndc.z <= 0.0 || ndc.z >= 1.0) { return 1.0; }
+    let page = sun_cascades.rects[i];
+    let p = vec2<i32>(page.xy) + clamp(vec2<i32>(uv * page.z), vec2<i32>(0), vec2<i32>(i32(page.z) - 1));
+    let gap = textureLoad(sun_depth, p, 0) - ndc.z;
+    if (dust) { return smoothstep(0.0, 0.0007 * 59.5, gap * sun_cascades.metric[i].y); }
+    return select(0.0, 1.0, gap >= 0.0);
+}
+
+fn volume_sun(world: vec3<f32>, dust: bool) -> f32 {
+    let pick = sun_choice(world);
+    if (pick.level == 4u) { return 1.0; }
+    let a = volume_sun_level(world, pick.level, dust);
+    if (pick.fade <= 0.0) { return a; }
+    var b = 1.0;
+    let next = pick.level + 1u;
+    if (next < u32(sun_cascades.eye_count.w)) {
+        b = volume_sun_level(world, next, dust);
+    }
+    return mix(a, b, pick.fade);
+}
+
 @vertex
 fn dust_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Dust {
     let span = 0.82;
@@ -76,21 +102,28 @@ fn dust_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     if (params.room_min.w > 0.5 && (any(world < params.room_min.xyz) || any(world > params.room_max.xyz))) {
         return hidden;
     }
-    let sun = (params.sun_vp * vec4<f32>(world, 1.0)).xyz;
-    let uv = sun.xy * vec2<f32>(0.5, -0.5) + 0.5;
-    if (!in_screen(uv) || sun.z <= 0.0 || sun.z >= 1.0) {
-        return hidden;
+    var visibility: f32;
+    if (sun_cascades.eye_count.w > 1.0) {
+        visibility = volume_sun(world, true);
+        if (visibility <= 0.0) { return hidden; }
+    } else {
+        let sun = (params.sun_vp * vec4<f32>(world, 1.0)).xyz;
+        let uv = sun.xy * vec2<f32>(0.5, -0.5) + 0.5;
+        if (!in_screen(uv) || sun.z <= 0.0 || sun.z >= 1.0) {
+            return hidden;
+        }
+        let sun_dim = vec2<i32>(i32(textureDimensions(sun_depth).x));
+        let p = min(sun_dim - 1, vec2<i32>(uv * vec2<f32>(sun_dim)));
+        let behind = textureLoad(sun_depth, p, 0) - sun.z;
+        if (behind <= 0.0) { return hidden; }
+        visibility = smoothstep(0.0, 0.0007, behind);
     }
-    let sun_dim = vec2<i32>(i32(textureDimensions(sun_depth).x));
-    let p = min(sun_dim - 1, vec2<i32>(uv * vec2<f32>(sun_dim)));
-    let behind = textureLoad(sun_depth, p, 0) - sun.z;
-    if (behind <= 0.0) { return hidden; }
     let fade = smoothstep(0.18, 0.57, d) * (1.0 - smoothstep(0.68 * end, end, d));
     let toward_sun = max(0.0, dot(ray / d, params.sun_dir.xyz));
     let scatter = 0.12 + toward_sun * toward_sun;
     let size = seed.x * seed.x;
     let flicker = 0.72 + 0.28 * sin(phase * 1.85);
-    let energy = scatter * flicker * fade * (0.024 + 0.18 * size) * smoothstep(0.0, 0.0007, behind);
+    let energy = scatter * flicker * fade * (0.024 + 0.18 * size) * visibility;
     let radiance = params.sun_power.rgb * (params.air.z * params.sun_power.w * energy);
     let corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
@@ -166,11 +199,19 @@ fn post_scatter(input: Screen) -> @location(0) vec4<f32> {
     var accumulated = vec2<f32>(0.0);
     var weight = 1.0;
     for (var i = 0; i < count; i++) {
-        let pos = start + span * ((f32(i) + offset) / f32(count));
-        let coord = vec2<i32>((pos.xy * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(dim));
-        let sample_z = textureLoad(sun_depth, clamp(coord, vec2<i32>(0), dim - 1), 0);
-        let outside = any(coord < vec2<i32>(0)) || any(coord >= dim) || pos.z >= 1.0;
-        accumulated += vec2<f32>(select(0.0, 1.0, outside || pos.z <= sample_z), 1.0) * weight;
+        let t = (f32(i) + offset) / f32(count);
+        var visibility: f32;
+        if (sun_cascades.eye_count.w > 1.0) {
+            let world = segment.origin + segment.direction * (distance * t);
+            visibility = volume_sun(world, false);
+        } else {
+            let pos = start + span * t;
+            let coord = vec2<i32>((pos.xy * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(dim));
+            let sample_z = textureLoad(sun_depth, clamp(coord, vec2<i32>(0), dim - 1), 0);
+            let outside = any(coord < vec2<i32>(0)) || any(coord >= dim) || pos.z >= 1.0;
+            visibility = select(0.0, 1.0, outside || pos.z <= sample_z);
+        }
+        accumulated += vec2<f32>(visibility, 1.0) * weight;
         weight *= decay;
     }
     return vec4<f32>(accumulated.x / accumulated.y, distance, 0.0, 1.0);
