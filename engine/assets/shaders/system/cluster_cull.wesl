@@ -124,6 +124,48 @@ fn scatter(item:u32,part:u32,lane:u32){
     }
 }
 
+// One scan group owns a page (<=4096 sections, <=256 leaves of 128
+// triangles per section). Even the sum before admission fits in u32.
+// Each lane owns a contiguous interval, so offsets retain section order.
+var<workgroup> prefix:array<u32,64>;
+
+fn admit(i:u32,cursor:u32){
+    scratch[i*2u].y=cursor;
+    let b=6u+stride()*i;
+    refs[i]=vec4<u32>(records[b].w,records[b+2u].xy,i);
+}
+
+fn scan_page(n:u32,lane:u32)->bool{
+    let width=(n+63u)/64u;
+    let start=width*lane;
+    let end=min(n,start+width);
+    var local_count=0u;
+    for(var i=start;i<end;i++){local_count+=scratch[i*2u].x;}
+    prefix[lane]=local_count;
+    workgroupBarrier();
+    for(var offset=1u;offset<64u;offset*=2u){
+        var left=0u;
+        if lane>=offset{left=prefix[lane-offset];}
+        workgroupBarrier();
+        prefix[lane]+=left;
+        workgroupBarrier();
+    }
+    let total=prefix[63u];
+    // No externally visible writes until the whole group agrees on capacity.
+    if total>cluster_phase_v2.config.z{return false;}
+    var cursor=prefix[lane]-local_count;
+    for(var i=start;i<end;i++){
+        let count=scratch[i*2u].x;
+        if count!=0u{admit(i,cursor);}
+        cursor+=count;
+    }
+    if lane==0u{
+        commands[0]=total;
+        commands[1]=select(0u,1u,total>0u);
+    }
+    return true;
+}
+
 @pass(role(cluster_cull))
 @compute @workgroup_size(64)
 fn cluster_main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32){
@@ -139,6 +181,11 @@ fn cluster_main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(workgroup_
         if !inside(bitcast<vec4<f32>>(records[base]).xyz,bitcast<vec4<f32>>(records[base+1u]).xyz){return;}
         traverse(gid.x);
     } else if cluster_phase_v2.config.x==1u {
+        // Tiny batches avoid scan barriers. Overfull batches use the exact
+        // first-fit walk, preserving earlier sections and filling later gaps.
+        if n>64u{
+            if scan_page(n,lane){return;}
+        }
         if gid.x!=0u{return;}
         // An entire source instance-section either owns an exclusive output
         // interval or a slot in its original full-section draw. No partial writes.
@@ -147,9 +194,7 @@ fn cluster_main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(workgroup_
             let count=scratch[i*2u].x;
             if count==0u{continue;}
             if count<=cluster_phase_v2.config.z-cursor{
-                scratch[i*2u].y=cursor;
-                let b=6u+stride()*i;
-                refs[i]=vec4<u32>(records[b].w,records[b+2u].xy,i);
+                admit(i,cursor);
                 cursor+=count;
             }else{
                 let base=6u+stride()*i;

@@ -19,6 +19,20 @@ use falx_runtime::{
 };
 use std::sync::Arc;
 
+// Keep timestamp queries entirely outside throughput samples. The Android
+// probe can also be built without the optional profiler.
+macro_rules! sample_gpu {
+    ($device:expr, $shaders:expr, $frame:expr, $renderer:expr, $label:expr) => {{
+        #[cfg(windows)]
+        crate::timing::profile($device, $shaders, $frame, $renderer, $label);
+        #[cfg(target_os = "android")]
+        {
+            #[cfg(feature = "profiler")]
+            crate::timing::profile($device, $shaders, $frame, $renderer, $label);
+        }
+    }};
+}
+
 fn fixture() -> Frame {
     let assets = AssetStore::default();
     let mesh = assets.upsert_mesh(
@@ -617,6 +631,15 @@ fn verify_foliage(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str
                 "DRIVEN_FOLIAGE {target} {mode:?} limited={limited} step={step} near={close} far={distant} triangles={triangles}"
             );
         }
+        if !limited {
+            sample_gpu!(
+                device,
+                shaders,
+                &mut scene,
+                &mut renderer,
+                &format!("foliage {target} {mode:?}")
+            );
+        }
     }
 }
 
@@ -845,27 +868,13 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                 report.cluster_output_bytes
             );
             if count == 8192 && moving == 0 {
-                // Capture a separate window so query writes and readback never
-                // enter the normal wall-time sample.
-                #[cfg(windows)]
-                crate::timing::profile(
+                sample_gpu!(
                     device,
                     shaders,
                     &mut frame,
                     &mut renderer,
-                    &format!("{target} {mode:?} cluster={cluster} hiz={hiz}"),
+                    &format!("{target} {mode:?} cluster={cluster} hiz={hiz}")
                 );
-                #[cfg(target_os = "android")]
-                {
-                    #[cfg(feature = "profiler")]
-                    crate::timing::profile(
-                        device,
-                        shaders,
-                        &mut frame,
-                        &mut renderer,
-                        &format!("{target} {mode:?} cluster={cluster} hiz={hiz}"),
-                    );
-                }
             }
             if count == 1024 && mode != Legacy && !hiz {
                 // No change to the range union. Every instance now crosses
