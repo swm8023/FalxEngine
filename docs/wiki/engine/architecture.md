@@ -318,7 +318,9 @@ TAA 在曝光和调色之前处理场景线性 HDR 颜色。启用后处理时�
 
 [天空模块](../../../engine/runtime/render/features/sky_atmosphere.rs)按视图保存三张 RGBA16F 查找表。透射率表为 256 × 64，多重散射表为 32 × 32，天空视图表为 192 × 108，合计 298 KiB。改变瑞利散射、米氏散射密度或臭氧时重算三张表。地表反照率变化重算后两张。高度或太阳仰角变化只重算最后一张。单独旋转相机或调曝光可以复用全部表。
 
-将 `sky_aerial_perspective` 设为 0 可只替换背景。无法采样场景深度或缺少空气透视入口时也只绘制背景。缺少必要的天空角色时回退原天空盒。可对照[生产着色器](../../../engine/assets/shaders/system/sky_atmosphere.wesl)、[原生离屏测试](../../../engine/tools/shader-build/tests/sky_atmosphere.rs)和[浏览器像素测试](../../../engine/tools/sky-atmosphere-webgpu.test.mjs)。
+太阳圆盘在屏幕分辨率下单独绘制。透视视图中，[日盘着色](../../../engine/assets/shaders/system/sky_atmosphere.wesl)对边缘像素计算像素投影与地平线上方圆盘的重叠面积和大气透射率。日盘小于一个像素时仍能随相机移动保持亮度稳定。完全覆盖和完全遮挡的像素跳过边缘积分。
+
+将 `sky_aerial_perspective` 设为 0 可只替换背景。无法采样场景深度或缺少空气透视入口时也只绘制背景。缺少必要的天空角色时回退原天空盒。可对照[原生离屏测试](../../../engine/tools/shader-build/tests/sky_atmosphere.rs)和[浏览器像素测试](../../../engine/tools/sky-atmosphere-webgpu.test.mjs)。
 
 #### 局部灯雾散射
 

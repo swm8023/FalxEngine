@@ -236,6 +236,94 @@ fn hdr_color(rgb: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(64512.0)), 1.0);
 }
 
+fn solar_transmission(h: f32, mu: f32) -> vec3<f32> {
+    if (h <= HEIGHT) { return sunlight(h, mu); }
+    let path = segment(h, mu);
+    if (path.y <= path.x) { return vec3<f32>(1.0); }
+    let entry_mu = ((RADIUS + h) * mu + path.x) / (RADIUS + HEIGHT);
+    return sunlight(HEIGHT, entry_mu);
+}
+
+// Resolve only boundary pixels. In a plane normal to the sun, the disc is
+// circular and the pixel footprint is locally a parallelogram. Integrate its
+// intersection with the visible disc in strips parallel to the horizon.
+fn solar_disc(ray: vec3<f32>, dir: vec3<f32>, mu: f32, edge: f32) -> vec3<f32> {
+    let sun = atmosphere.sun_radius.xyz;
+    let radius = atmosphere.sun_radius.w;
+    let chord = 2.0 * sin(0.5 * radius);
+    let pixel = atmosphere.ray_center.w;
+    let margin = pixel / length(ray);
+    let separation = length(dir - sun);
+    if (separation > chord + margin || mu + margin < edge) { return vec3<f32>(0.0); }
+    let h = atmosphere.up_height.w;
+    let sin_r = sin(radius);
+    let radiance = 1.0 / (PI * sin_r * sin_r);
+    if (pixel == 0.0 || (separation + margin <= chord && mu >= edge + margin)) {
+        return solar_transmission(h, mu) * radiance;
+    }
+
+    let up = atmosphere.up_height.xyz;
+    let sun_y = atmosphere.ground.z;
+    let across = cross(up, sun);
+    let horizontal = length(across);
+    let top = sun_y * cos(radius) + horizontal * sin_r;
+    if (sun_y < edge && top <= edge) { return vec3<f32>(0.0); }
+
+    let right = normalize(atmosphere.ray_x.xyz);
+    let vertical = normalize(atmosphere.ray_y.xyz);
+    let east = normalize(select(cross(right, sun), across, horizontal > 1e-6));
+    let north = cross(sun, east);
+    // Coordinates in pixel-step units. Differentiate the perspective divide
+    // to preserve the footprint at oblique angles and with a rolled camera.
+    let z = dot(ray, sun) / pixel;
+    if (z <= 0.0) { return vec3<f32>(0.0); }
+    let r = z * tan(radius);
+    let c = vec2<f32>(dot(ray, east), dot(ray, north)) / pixel;
+    let dx = vec2<f32>(dot(right, east), dot(right, north)) - c * (dot(right, sun) / z);
+    let dy = vec2<f32>(dot(vertical, east), dot(vertical, north)) - c * (dot(vertical, sun) / z);
+    let area = abs(dx.x * dy.y - dx.y * dy.x);
+    let extent = 0.5 * (abs(dx.y) + abs(dy.y));
+    var low = max(-r, c.y - extent);
+    let high = min(r, c.y + extent);
+    if (mu < edge + margin && horizontal > 1e-6) {
+        // Intersect up·p = edge * |p| in the sun plane. Linearise at
+        // a point on the disc even if the centre ray misses it entirely.
+        let p = c * min(1.0, r / max(length(c), 1e-8));
+        let d = sqrt(z * z + dot(p, p));
+        let slope_y = horizontal - edge * p.y / d;
+        let gap = edge * d - (sun_y * z + horizontal * p.y);
+        low = max(low, p.y + gap / max(slope_y, 1e-6));
+    }
+    if (high <= low || area <= 0.0) { return vec3<f32>(0.0); }
+
+    // At fixed y each pair of opposite pixel edges bounds an x interval.
+    // A horizontal pair already contributed its bound to [low, high].
+    let ey = vec2<f32>(dx.y, dy.y);
+    let inv = 1.0 / select(vec2<f32>(1e-6), ey, abs(ey) > vec2<f32>(1e-6));
+    let slope = vec2<f32>(dx.x, dy.x) * inv;
+    let half_span = abs(inv) * (0.5 * area);
+    // Two-point Gauss integration in eight strips resolves the curved tips
+    // even when the entire disc fits inside one pixel.
+    let step_y = (high - low) / 8.0;
+    var flux = vec3<f32>(0.0);
+    for (var i = 0; i < 16; i++) {
+        let node = select(0.211324865, 0.788675135, (i & 1) != 0);
+        let y = low + (f32(i / 2) + node) * step_y;
+        let width = sqrt(max(0.0, (r - y) * (r + y)));
+        let mid = vec2<f32>(c.x) + slope * (y - c.y);
+        let lower = mid - half_span;
+        let upper = mid + half_span;
+        let a = max(-width, max(lower.x, lower.y));
+        let b = min(width, min(upper.x, upper.y));
+        if (b > a) {
+            let x = (a + b) * 0.5;
+            let sample_mu = (sun_y * z + horizontal * y) * inverseSqrt(z * z + x * x + y * y);
+            flux += (b - a) * solar_transmission(h, max(edge, sample_mu));
+        }
+    }
+    return min(vec3<f32>(1.0), flux * (0.5 * step_y / area)) * radiance;
+}
+
 fn background(ray: vec3<f32>) -> vec4<f32> {
     let dir = normalize(ray);
     let up = atmosphere.up_height.xyz;
@@ -253,27 +341,8 @@ fn background(ray: vec3<f32>) -> vec4<f32> {
     let min_v = 1.0 / f32(textureDimensions(sky_view_lut).y);
     let v = select(-1.0, 1.0, delta >= 0.0) * max(min_v, sqrt(abs(delta) / span));
     let uv = vec2<f32>(sqrt(azimuth / PI), 0.5 - 0.5 * v);
-    var rgb = textureSampleLevel(sky_view_lut, sky_sampler, uv, 0.0).rgb;
-
-    // Resolve the sun at screen resolution, outside the low resolution LUT.
-    // Chord length remains precise near the centre of a sub-degree disc.
-    let radius = atmosphere.sun_radius.w;
-    let chord = 2.0 * sin(0.5 * radius);
-    let half_pixel = max(1e-6, 0.5 * atmosphere.ray_center.w / length(ray));
-    let separation = length(dir - sun);
-    if (delta >= 0.0 && separation < chord + half_pixel) {
-        let coverage = 1.0 - smoothstep(chord - half_pixel, chord + half_pixel, separation);
-        let sin_r = sin(radius);
-        let path = segment(h, mu);
-        var attenuation = vec3<f32>(1.0);
-        if (path.y > path.x) {
-            let entry = min(h, HEIGHT);
-            let entry_mu = ((RADIUS + h) * mu + path.x) / (RADIUS + entry);
-            attenuation = sunlight(entry, entry_mu);
-        }
-        rgb += attenuation * (coverage / (PI * sin_r * sin_r));
-    }
-    return hdr_color(rgb * atmosphere.light_air.rgb);
+    let rgb = textureSampleLevel(sky_view_lut, sky_sampler, uv, 0.0).rgb;
+    return hdr_color((rgb + solar_disc(ray, dir, mu, horizon(h))) * atmosphere.light_air.rgb);
 }
 
 @pass(role(sky_background), vertex(vertex_far), cull(none), depth_write(false))
