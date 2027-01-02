@@ -55,7 +55,7 @@ function checkConsumption(t, output, mobile) {
   ].entries()) {
     const values = lines.find(l => l.startsWith("T13 frame " + i + " "))?.trim().split(/\s+/).slice(3);
     assert.ok(values, "missing frame " + i);
-    if (mobile) frame.splice(2, 2, .01, 4);
+    if (mobile) frame[2] = .01; // Android disables DoF but preserves the resolved focus distance.
     frame.forEach((n, j) => {
       const actual = Number(values[j]);
       if (j < 2) assert.ok(Math.abs(n - actual) < 2e-5, values.join(" "));
