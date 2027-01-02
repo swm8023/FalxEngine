@@ -52,6 +52,11 @@
 
 固定机位、分辨率、动画步长、预热和采样长度。性能记录 CPU/GPU P50 与 P95，切灯重绘帧单列。缺少设备或时间戳时明确标注。样例只按本机可用性选取，长期测试优先使用自包含输入。
 
+## 交付记录
+
+- 2027-01-02，[动态间接漫反射预研](2027-01-02-rendering-gi-research.md)通过文档评审。保留双态烘焙，屏幕空间传光和画外单灯反弹按不同需求评估。复核了 GBuffer 插入点、历史颜色归属和逻辑内存估算，尚无 GI 实现或实机耗时。
+- 同日复测 `node --test engine/tools/ssr.test.mjs`，旧用例仍从 `include/lighting.wesl` 提取已经迁移的函数，在执行像素断言前失败。交由反射负责人核对独立着色器边缘与历史覆盖。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。
