@@ -178,6 +178,19 @@ Intel Xe-LPG、Chromium 159、1280 × 720 离屏，使用 WebGPU 时间戳，预
 
 本轮多级入口在 `PbrRenderer`，工程设置与编辑器尚未接入。浏览器复跑了局部阴影与材质用例。WebGPU 和 Android 的多级像素、完整历史发布包、无可靠包围盒的极端顶点形变以及多级帧耗仍待验证。
 
+#### 工程级联设置接口评审
+
+2027-01-02 通过接口方案评审。下表列出待实现的接入点与验收条件。工程保存请求值，每个视图在绘制时按着色器能力及图集容量决定实际级数。实际级数降低时保留工程请求。
+
+| 接入点 | 评审结论及验收条件 |
+| --- | --- |
+| [工程设置](../../engine/tools/resource-build/project.rs)与[四端清单](../../engine/tools/cli/project_assets.rs) | `settings/render.toml` 的 `[sun_cascades]` 与启动清单使用同一组 `count`、`distance`、`overlap`。缺省分别为 1、100 米、0.1。级数只取 1、2、4，距离为有限正数，过渡比例在 0 至 0.5 之间。逐键更新并保留同表扩展字段、其他表及旧后处理键。 |
+| [旧包](../../engine/runtime/fileloader/ui_asset.rs)与[云包](../../engine/runtime/fileloader/release.rs) | 保留启动清单版本 2，缺表或缺字段取默认值。云包直接反序列化内嵌清单，须在反序列化时拒绝显式非法值。目录工程、ZIP 工程、普通发布与[云发布](../../engine/tools/cli/release.rs)分别核对。 |
+| [Web](../../engine/runtime/application/browser.rs)、[Windows](../../engine/launchers/native/native_launcher.rs) 和 [Android](../../engine/launchers/android/android_launcher.rs) | 普通场景、分区地图和换场沿用项目请求。验证 Windows 窗口和离屏两条路径、Android 窗口重建及换工程恢复默认。编辑器主世界和 Play 可使用工程值，资产预览保持单级。多相机按稳定的 [view_key](../../engine/runtime/application/systems.rs) 隔离，配置变更只使对应视图历史失效一次。保留渲染器直接调用语义。 |
+| [编辑器事务](../../engine/editor/service/editor_changes.rs)和[桥接](../../engine/editor/web/editor_web.rs) | 显示请求值，并区分主相机未绘制、无方向阴影和实际 1、2、4 级。单级保留距离与过渡。验证只读、Play、无地图会话、撤销与重做、保存及重载。交错编辑后处理与阴影时，撤销只恢复相应字段。首次创建设置文件后撤销须恢复其原始缺失状态。 |
+
+[工程同步](../../engine/editor/project/project.rs)须分开验证全量替换、局部增量和本地待保存修改。全量重载缺设置时恢复默认，局部增量未携带设置时沿用原值。迟到的更新不得覆盖本地新编辑。SSR 场景回放期间先验证独立控件，工程、启动和宿主接入待回放交接后逐批验收。
+
 ## 对标资料
 
 - [Unity HDRP 阴影](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Shadows-in-HDRP.html)与[渲染管线比较](https://docs.unity3d.com/6000.0/Documentation/Manual/render-pipelines-feature-comparison.html)用于比较光源、阴影页、过滤、质量分档与材质特性。
