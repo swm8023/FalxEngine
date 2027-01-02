@@ -8,6 +8,9 @@ license.workspace = true
 name = "falx-cli"
 path = "cli.rs"
 
+[features]
+scene-gpu = ["falx-runtime/pc-vulkan"]
+
 [dependencies]
 brotli = "8"
 flate2 = "1"

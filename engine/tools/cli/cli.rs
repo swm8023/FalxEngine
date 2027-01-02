@@ -14,6 +14,8 @@ mod release;
 mod retarget;
 mod shader_audit;
 mod shader_cook;
+#[cfg(all(test, windows, feature = "scene-gpu"))]
+mod ssr_scene;
 mod web_build;
 
 use export::Target;
