@@ -146,6 +146,24 @@ impl RendererListSystem {
         Ok(())
     }
 
+    pub(crate) fn take_matching(&mut self, filter: &RendererListFilter) -> Option<MatchedDrawList> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|e| e.filter == *filter && !e.matched.is_empty())?;
+        Some(std::mem::take(&mut entry.matched))
+    }
+
+    pub(crate) fn transfer_compiled(&mut self, prior: &mut Self, alive: &[u16]) {
+        for &id in alive {
+            let idx = id as usize;
+            let entry = self.entries[idx].as_mut().unwrap();
+            entry.compiled = prior.entries[idx].as_mut().unwrap().compiled.take();
+            self.compiled_count += usize::from(entry.compiled.is_some());
+        }
+    }
+
     pub fn compiled_mut(&mut self, list_id: u16) -> Option<&mut CompiledRendererList> {
         self.entries
             .get_mut(list_id as usize)

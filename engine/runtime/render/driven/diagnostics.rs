@@ -49,6 +49,7 @@ pub struct FrameReport {
     pub cluster_output_bytes: u64,
     pub template_hits: u32,
     pub order_hits: u32,
+    pub replayed: bool,
     pub ranges: Vec<super::ranges::RangeStats>,
     pub selections: Vec<(super::selection::Identity, Option<u8>)>,
 }
@@ -79,7 +80,7 @@ impl FrameReport {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Capture {
     pub report: FrameReport,
     pub clusters: Vec<(usize, gfx::Buffer, u64)>,

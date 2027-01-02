@@ -284,7 +284,10 @@ pub struct ViewPostState {
     pub vp: Mat4,
     pub jitter: [f32; 2],
     pub number: u32,
-    pub models: HashMap<u64, (AssetUid, Mat4)>,
+    // The same identity can reference several candidate meshes before GPU
+    // selection. Keep all of them, never just the last tier in CPU list order.
+    pub(crate) model_source: Option<std::sync::Arc<[PbrDrawItem]>>,
+    pub(crate) models: std::sync::Arc<HashMap<(u64, AssetUid), Mat4>>,
 }
 
 impl ViewPostState {
@@ -629,9 +632,8 @@ pub fn previous_model(
 ) -> Option<Mat4> {
     previous
         .filter(|h| h.size == size && continuous(h.camera, pass.camera))
-        .and_then(|h| h.models.get(&obj.object_key))
-        .filter(|m| m.0 == obj.mesh.uid)
-        .map(|m| m.1)
+        .and_then(|h| h.models.get(&(obj.object_key, obj.mesh.uid)))
+        .copied()
 }
 
 #[cfg(test)]

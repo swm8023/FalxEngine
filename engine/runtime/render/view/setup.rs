@@ -114,9 +114,16 @@ struct ResolvedDraw {
     stencil_ref: Option<u8>,
 }
 
+#[path = "retained.rs"]
+pub(crate) mod retained;
+
 /// Coordinates all `RendererList` instances across every view in a RenderGraph frame.
 #[derive(Default)]
 pub struct FrameRendererLists {
+    template: Option<Arc<[Option<PreparedMesh>]>>,
+    next_key: Option<retained::Key>,
+    retained: Option<retained::Retained>,
+    selection_bytes: u64,
     pub(crate) clusters: clusters::ClusterOptions,
     pub(crate) hiz: crate::render::driven::hiz::Occlusion,
     pub(crate) capture: Capture,
@@ -210,6 +217,65 @@ impl FrameRendererLists {
         frame_number: u64,
         scene: &mut SceneTextures,
     ) -> Result<(planar::Captures, ViewPassResources)> {
+        let eye = Vec3::from_array(pass.camera.eye);
+        let forward = (Vec3::from_array(pass.camera.look_at) - eye).normalize_or_zero();
+        let primary_frustum = CullFrustum::from_view_proj(
+            view_proj,
+            eye,
+            forward,
+            pass.camera.near,
+            pass.camera.far,
+            pass.orthographic_height.is_some(),
+            None,
+        );
+        let shadow_frustums: Vec<CullFrustum> = shadow_update
+            .as_deref()
+            .map(|u| u.tiles.iter().map(|t| t.frustum).collect())
+            .unwrap_or_default();
+        if shadow_frustums.is_empty()
+            && lenses.is_empty()
+            && lights.punctual.is_empty()
+            && self.template.is_some()
+        {
+            let previous = prev_post.is_some_and(|p| {
+                p.size == size && !p.models.is_empty() && post::continuous(p.camera, pass.camera)
+            });
+            if previous
+                && !prev_post
+                    .and_then(|p| p.model_source.as_ref())
+                    .is_some_and(|s| Arc::ptr_eq(s, &pass.objects))
+            {
+                self.template = None;
+            }
+            if let Some(mut view) = self.take_scene(pass, primary_frustum, previous) {
+                view.cull.update_primary(primary_frustum);
+                let captures = planar::Captures::default();
+                let clip_depth = false;
+                let (view_pass_res, planar_receivers) = view_pass::build_view_pass_resources(
+                    device,
+                    shader_index,
+                    pipelines,
+                    cache,
+                    resources,
+                    pass,
+                    lights,
+                    view_proj,
+                    eye,
+                    shadow_size,
+                    post_plan,
+                    &captures,
+                    clip_depth,
+                    animation_seconds,
+                    prev_animation_seconds,
+                    frame_number,
+                    scene.scene_color_format,
+                )?;
+
+                view.planar_receivers = planar_receivers;
+                self.views.push(Some(view));
+                return Ok((captures, view_pass_res));
+            }
+        }
         let mut cull_objects = Vec::with_capacity(pass.objects.len());
         let gpu_candidates = self.capture.report.actual == SubmissionMode::Gpu;
         let mut rigid_bounds = vec![None; pass.objects.len()];
@@ -267,21 +333,15 @@ impl FrameRendererLists {
             });
         }
 
-        let eye = Vec3::from_array(pass.camera.eye);
-        let forward = (Vec3::from_array(pass.camera.look_at) - eye).normalize_or_zero();
-        let primary_frustum = CullFrustum::from_view_proj(
-            view_proj,
-            eye,
-            forward,
-            pass.camera.near,
-            pass.camera.far,
-            pass.orthographic_height.is_some(),
-            None,
-        );
-        let shadow_frustums: Vec<CullFrustum> = shadow_update
-            .as_deref()
-            .map(|u| u.tiles.iter().map(|t| t.frustum).collect())
-            .unwrap_or_default();
+        if self.next_key.is_some()
+            && (rigid_bounds.iter().any(Option::is_none)
+                || pass
+                    .objects
+                    .iter()
+                    .any(|o| o.lightmap.is_some() || o.reflection_plane.is_some()))
+        {
+            self.next_key = None;
+        }
         let dirty_local_shadows = shadow_frustums.iter().any(|f| !f.orthographic);
 
         if self.capture.report.actual != SubmissionMode::Legacy
@@ -568,7 +628,13 @@ impl FrameRendererLists {
         self.register_matched(view_idx, graph, name, filter, matched)
     }
 
-    fn match_list(&self, view_idx: usize, filter: &RendererListFilter) -> MatchedDrawList {
+    fn match_list(&mut self, view_idx: usize, filter: &RendererListFilter) -> MatchedDrawList {
+        if let Some(slot) = &mut self.retained
+            && slot.scene.is_none()
+            && let Some(matched) = slot.lists.take_matching(filter)
+        {
+            return matched;
+        }
         self.views
             .get(view_idx)
             .and_then(Option::as_ref)
@@ -621,7 +687,12 @@ impl FrameRendererLists {
         filter: RendererListFilter,
         deferred: bool,
     ) -> (RegisteredRendererList, Option<RegisteredRendererList>) {
-        let mut matched = self.match_list(view_idx, &filter);
+        let match_filter = if self.retained.as_ref().is_some_and(|r| r.scene.is_none()) {
+            filter.with_deferred(deferred)
+        } else {
+            filter
+        };
+        let mut matched = self.match_list(view_idx, &match_filter);
         let mut extra = MatchedDrawList::default();
         if deferred && let Some(view) = self.views.get(view_idx).and_then(Option::as_ref) {
             let primary = filter.cull_view == crate::render::scene_draw::CullViewId::PRIMARY;
@@ -704,6 +775,15 @@ impl FrameRendererLists {
     ) -> Result<()> {
         self.hiz.prepare(device, pipeline_cache, shaders)?;
         if alive_list_ids.is_empty() {
+            return Ok(());
+        }
+        if self.reuse_or_record(
+            device,
+            visibility,
+            resources,
+            alive_list_ids,
+            object_storages,
+        )? {
             return Ok(());
         }
         let caps = device.capabilities();

@@ -81,7 +81,8 @@ fn prepare_view_post(
         vp,
         jitter: j,
         number,
-        models: HashMap::new(),
+        models: Default::default(),
+        model_source: None,
     };
 
     // Import cross-frame history textures through RenderGraph's managed HistoryRegistry.
@@ -140,11 +141,22 @@ fn prepare_view_post(
 
     let geometry = if let Some(role) = plan.geometry {
         if role == VELOCITY {
-            next.models = pass
-                .objects
-                .iter()
-                .map(|o| (o.object_key, (o.mesh.uid, o.model)))
-                .collect();
+            next.model_source = Some(pass.objects.clone());
+            next.models = if let Some(last) = prev_post_state
+                && last
+                    .model_source
+                    .as_ref()
+                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, &pass.objects))
+            {
+                last.models.clone()
+            } else {
+                std::sync::Arc::new(
+                    pass.objects
+                        .iter()
+                        .map(|o| ((o.object_key, o.mesh.uid), o.model))
+                        .collect(),
+                )
+            };
         }
         let geom_ubo = GeometryViewGpu {
             vp: vp.to_cols_array_2d(),

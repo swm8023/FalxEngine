@@ -76,6 +76,82 @@ pub(crate) struct History {
     projection: Mat4,
     number: u64,
 }
+/// Read the exact level-zero samples written after the last depth pass.
+/// The sampled depth atlas uses the same reduction kernel at level zero,
+/// without requiring COPY_SRC on a platform's depth/stencil attachment.
+pub(crate) async fn read_depth(
+    device: &dyn gpu::Device,
+    view: &History,
+    shadow: Option<&crate::render::features::shadow::Atlas>,
+    index: &ShaderIndex,
+    pipelines: &PipelineCache,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    use gpu::BufferUsage as U;
+    let bytes = u64::from(view.size[0]) * u64::from(view.size[1]) * 4;
+    let mut encoder = device.encoder();
+    let mut planes = vec![(view.buffer.clone(), bytes)];
+    if let Some(atlas) = shadow {
+        let [w, h] = atlas.size();
+        let len = u64::from(w) * u64::from(h) * 4;
+        let limits = device
+            .indirect_limits()
+            .ok_or_else(|| crate::foundation::Error("no compute limits".into()))?;
+        crate::foundation::ensure(
+            len <= limits
+                .storage_binding_bytes
+                .min(device.capabilities().max_buffer_size)
+                && w.div_ceil(8) <= limits.workgroups_per_dimension
+                && h.div_ceil(8) <= limits.workgroups_per_dimension,
+            "atlas exceeds diagnostic dispatch limits",
+        )?;
+        let depth = device.buffer(len, U::STORAGE | U::COPY_SRC)?;
+        let config = Reduction {
+            src: [w, h, 0, 0],
+            dst: [w, h, 0, 0],
+        };
+        let bytes = config.as_bytes();
+        let uniform = device.buffer(bytes.len() as u64, U::UNIFORM | U::COPY_DST)?;
+        device.upload_buffer(&uniform, 0, bytes)?;
+        let pipe = pipelines.compute(&index.compute_key("hiz", &[])?)?;
+        let group = device.bind_group(
+            &pipe.layouts[0],
+            &[
+                gpu::BindingEntry {
+                    binding: 0,
+                    resource: gpu::Binding::Texture(&atlas.persistent.view),
+                },
+                gpu::BindingEntry {
+                    binding: 1,
+                    resource: gpu::Binding::Buffer(&depth),
+                },
+                gpu::BindingEntry {
+                    binding: 2,
+                    resource: gpu::Binding::Buffer(&uniform),
+                },
+            ],
+        )?;
+        {
+            let mut pass = encoder.compute_pass("ReadShadowDepth");
+            pass.set_pipeline(&pipe.raw);
+            pass.set_bind_group(0, &group);
+            pass.dispatch([w.div_ceil(8), h.div_ceil(8), 1]);
+        }
+        planes.push((depth, len));
+    }
+    let mut staging = Vec::new();
+    for (src, n) in planes {
+        let dst = device.buffer(n, U::MAP_READ | U::COPY_DST)?;
+        encoder.copy_buffer(&src, 0, &dst, 0, n);
+        staging.push((dst, n));
+    }
+    let ticket = device.queue().submit(vec![encoder.finish()])?;
+    let mut samples = Vec::new();
+    for (dst, n) in staging {
+        samples.push(device.read_buffer(&dst, 0..n, ticket).await?);
+    }
+    Ok((samples.remove(0), samples.pop().unwrap_or_default()))
+}
+
 struct Level {
     uniform: gfx::Buffer,
     dispatch: [u32; 3],
@@ -160,9 +236,11 @@ pub(crate) fn plan<'g, 'e>(
         })
         .cloned();
     let valid = old.is_some();
-    let buffer = view
-        .device
-        .labeled_buffer("HiZ", bytes, gpu::BufferUsage::STORAGE)?;
+    let buffer = view.device.labeled_buffer(
+        "HiZ",
+        bytes,
+        gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_SRC,
+    )?;
     let token = graph.import_buffer(
         "HiZ",
         buffer.clone(),

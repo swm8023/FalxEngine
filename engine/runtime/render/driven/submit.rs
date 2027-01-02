@@ -164,7 +164,7 @@ pub(crate) fn encode(
         None,
         uploaded,
     )?;
-    encoder.copy_buffer(&template, 0, &commands, 0, args.len() as u64);
+    pages.reset(encoder, &template, &commands, args.len() as u64);
     if let Some(q) = probe {
         q.encode(device, encoder, resources, &scene, cursor, None)?;
     }
@@ -189,14 +189,13 @@ pub(crate) fn encode(
             },
         ],
     )?;
-    {
-        let mut pass = encoder.compute_pass("InstanceCull");
-        pass.set_pipeline(&pipeline.raw);
-        pass.set_bind_group(0, &group);
-        pass.dispatch([cursor.div_ceil(64), 1, 1]);
-    }
-    #[cfg(feature = "profiler")]
-    encoder.set_last_pass_profile("InstanceCull".into(), vec!["InstanceCull".into()]);
+    resources.cull_pages.dispatch(
+        encoder,
+        "InstanceCull",
+        &pipeline.raw,
+        group,
+        [cursor.div_ceil(64), 1, 1],
+    );
     capture
         .buffers
         .push((pass_index, commands.clone(), args.len() as u64));

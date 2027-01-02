@@ -198,6 +198,8 @@ pub const PREV_POSITION_VERTEX_LAYOUT: gpu::VertexBufferLayout<'static> = gpu::V
 /// adjacent dirty slots merged into contiguous `device.upload_buffer` ranges.
 #[derive(Default)]
 pub struct PersistentObjectStorage {
+    stamp: std::sync::Arc<()>,
+    last_retire: u64,
     key_to_slot: HashMap<ObjectStorageKey, u32>,
     slot_keys: Vec<Option<ObjectStorageKey>>,
     slot_last_seen_frame: Vec<u64>,
@@ -277,6 +279,10 @@ impl PersistentObjectStorage {
 
     /// Reclaims slots that have not been touched for more than `max_idle_frames` frames.
     pub fn retire_stale(&mut self, max_idle_frames: u64) -> usize {
+        if self.last_retire == self.frame_index {
+            return 0;
+        }
+        self.last_retire = self.frame_index;
         let mut retired = 0usize;
         for idx in 0..self.slot_keys.len() {
             let Some(key) = self.slot_keys[idx] else {
@@ -295,7 +301,14 @@ impl PersistentObjectStorage {
                 retired += 1;
             }
         }
+        if retired > 0 {
+            self.stamp = Default::default();
+        }
         retired
+    }
+
+    pub(crate) fn stamp(&self) -> &std::sync::Arc<()> {
+        &self.stamp
     }
 
     /// Single-page convenience for callers which never bind multiple groups.
@@ -384,6 +397,9 @@ impl PersistentObjectStorage {
                 }
             }
         }
+        if self.last_flush_upload_calls > 0 {
+            self.stamp = Default::default();
+        }
         for index in self.dirty_slots.drain(..) {
             self.slot_dirty[index as usize] = false;
         }
@@ -393,6 +409,7 @@ impl PersistentObjectStorage {
     /// Drops the GPU buffer (e.g. on device reset) while marking occupied CPU slots dirty
     /// so the next `flush` cleanly re-creates and uploads them.
     pub fn reset_device_resources(&mut self) {
+        self.stamp = Default::default();
         self.pages.clear();
         self.dirty_slots.clear();
         for (idx, key) in self.slot_keys.iter().enumerate() {

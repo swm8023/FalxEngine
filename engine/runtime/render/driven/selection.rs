@@ -71,6 +71,7 @@ struct Page {
 #[derive(Default)]
 pub(crate) struct Selection {
     pub keys: Arc<Vec<Identity>>,
+    pub shadow_views: Vec<u64>,
     indices: Arc<HashMap<Identity, u32>>,
     pub gpu: Option<gfx::Buffer>,
     pub cpu: Vec<u32>,
@@ -235,6 +236,7 @@ impl Selection {
             // Only camera data changes. Keep tier records, material bindings,
             // geometry references and the stable slot mapping on the device.
             result.views.clone_from(&previous.views);
+            result.shadow_views.clone_from(&previous.shadow_views);
             if previous.keys.is_empty() {
                 return Ok((result, None));
             }
@@ -266,6 +268,13 @@ impl Selection {
         let mut bindings = Vec::new();
         for (p, pass) in frame.pbr_passes.iter().enumerate() {
             let direct = needs_direct_captures(pass, index);
+            if pass
+                .objects
+                .iter()
+                .any(|o| o.cast_shadow && o.source.payload.is_some())
+            {
+                result.shadow_views.push(pass.view_key);
+            }
             for (i, o) in pass.objects.iter().enumerate() {
                 let Some(payload) = &o.source.payload else {
                     continue;

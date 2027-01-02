@@ -2,7 +2,7 @@
 use crate::render::graph::{BufferTag, GpuUniform, RgHandle, RgPassParams, SystemShaderContract};
 use crate::rhi::{gfx, gpu};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClusterOptions {
     pub enabled: bool,
     pub bypass_bvh: bool,
@@ -224,7 +224,7 @@ pub(crate) fn encode(
         None,
         uploaded,
     )?;
-    encoder.copy_buffer(&template, 0, &commands, 0, args.len() as u64);
+    pages.reset(encoder, &template, &commands, args.len() as u64);
     let scratch = pages.get(
         device,
         "Cluster.Scratch",
@@ -273,16 +273,22 @@ pub(crate) fn encode(
     .into_iter()
     .enumerate()
     {
-        let uniform = resources.uniform_pod(
+        let phase = ClusterPhase {
+            config: [
+                i as u32,
+                n,
+                cap,
+                (groups << 8) | (stride << 1) | u32::from(!options.bypass_bvh),
+            ],
+        };
+        let bytes = phase.as_bytes();
+        let uniform = resources.cull_pages.get(
             device,
-            &ClusterPhase {
-                config: [
-                    i as u32,
-                    n,
-                    cap,
-                    (groups << 8) | (stride << 1) | u32::from(!options.bypass_bvh),
-                ],
-            },
+            "Cluster.Phase",
+            bytes.len(),
+            U::UNIFORM | U::COPY_DST,
+            Some(bytes),
+            uploaded,
         )?;
         let buffers = [
             page,
@@ -304,14 +310,13 @@ pub(crate) fn encode(
             })
             .collect();
         let group = device.bind_group(&pipeline.layouts[0], &entries)?;
-        {
-            let mut pass = encoder.compute_pass(label);
-            pass.set_pipeline(&pipeline.raw);
-            pass.set_bind_group(0, &group);
-            pass.dispatch([x, if i == 2 { groups } else { 1 }, 1]);
-        }
-        #[cfg(feature = "profiler")]
-        encoder.set_last_pass_profile(label.into(), vec![label.into()]);
+        resources.cull_pages.dispatch(
+            encoder,
+            label,
+            &pipeline.raw,
+            group,
+            [x, if i == 2 { groups } else { 1 }, 1],
+        );
     }
     let bindings = device.bind_group(
         &pulling.1,

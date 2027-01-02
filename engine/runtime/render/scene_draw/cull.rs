@@ -322,6 +322,11 @@ impl ViewCull {
         ids
     }
 
+    pub(crate) fn update_primary(&mut self, frustum: CullFrustum) {
+        debug_assert_eq!(self.views.len(), 1);
+        self.views[0].frustum = frustum;
+    }
+
     pub fn primary(&self) -> Option<&CullResult> {
         self.views.first()
     }

@@ -44,6 +44,7 @@ type OffscreenOutputs = HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureV
 
 #[derive(Default)]
 struct FrameSlot {
+    retained: Option<crate::render::view::setup::retained::Retained>,
     submission: Option<gpu::SubmissionId>,
     offscreen_outputs: OffscreenOutputs,
     resources: DrawResources,
@@ -148,9 +149,36 @@ impl PbrRenderer {
             .iter()
             .copied()
             .zip(values.into_iter().map(|x| u8::try_from(x).ok()))
-            .chain(self.selection.compatibility.iter().map(|(key,level)|(*key,*level)))
+            .chain(
+                self.selection
+                    .compatibility
+                    .iter()
+                    .map(|(key, level)| (*key, *level)),
+            )
             .collect();
         Ok(report)
+    }
+
+    /// Explicit post-submit diagnostic only. Requires Hi-Z on a sampled
+    /// prepass. Returns level-zero and shadow atlas f32 bytes respectively.
+    pub async fn submitted_depth_samples(
+        &self,
+        device: &dyn gpu::Device,
+        view: u64,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let Some(history) = self.depth_history.get(&view) else {
+            return Ok(None);
+        };
+        crate::foundation::ensure(self.device == Some(device.id()), "renderer device mismatch")?;
+        crate::render::driven::hiz::read_depth(
+            device,
+            history,
+            self.atlases.get(&view),
+            &self.shader_index,
+            &self.pipeline_cache,
+        )
+        .await
+        .map(Some)
     }
 
     pub fn with_pipeline(kind: PipelineKind) -> Self {
@@ -454,7 +482,10 @@ impl PbrRenderer {
     pub fn submission_page_bytes(&self) -> (u64, u64) {
         (
             self.cache.geometry_page_bytes(),
-            self.frames.iter().map(|f| f.resources.cull_pages.reserved_bytes()).sum(),
+            self.frames
+                .iter()
+                .map(|f| f.resources.cull_pages.reserved_bytes())
+                .sum(),
         )
     }
 
@@ -596,9 +627,13 @@ impl PbrRenderer {
         let frame = chosen.as_ref().unwrap_or(frame);
         // The GPU may cross a boundary even if no candidate set changed. Invalidate
         // both old and current coverage before Atlas::prepare decides to reuse.
-        for id in self.selection.keys.iter().chain(selection.keys.iter())
-            .chain(self.selection.compatibility.keys()).chain(selection.compatibility.keys()) {
-            if let Some(atlas) = self.atlases.get_mut(&id.view) {
+        for view in self
+            .selection
+            .shadow_views
+            .iter()
+            .chain(&selection.shadow_views)
+        {
+            if let Some(atlas) = self.atlases.get_mut(view) {
                 atlas.needs_redraw = true;
             }
         }
@@ -665,6 +700,19 @@ impl PbrRenderer {
         frame_lists.hiz.number = frame.number;
         frame_lists.hiz.histories = self.depth_history.clone();
         frame_lists.selected = selection.gpu.clone();
+        let retained = frame_slot.retained.take();
+        if mode == SubmissionMode::Gpu
+            && !self.enable_hiz
+            && views.len() == 1
+            && views[0].template_hit
+            && views[0].forward_only.is_empty()
+        {
+            frame_lists.retain_input(
+                retained,
+                views[0].meshes.clone(),
+                selection.keys.len() as u64 * 4,
+            );
+        }
         frame_lists.capture.report.uploaded_bytes = selection.uploaded;
         frame_lists.capture.report.requested = self.submission_mode;
         frame_lists.capture.report.actual = mode;
@@ -1117,6 +1165,9 @@ impl PbrRenderer {
             }
         }
         self.selection = selection;
+        if self.pipeline_cache.all_draws_ready() {
+            frame_slot.retained = frame_lists.retain_completed(&self.object_storages);
+        }
         self.capture = frame_lists.capture;
         self.depth_history = frame_lists.hiz.publish();
         self.atlases = atlases;

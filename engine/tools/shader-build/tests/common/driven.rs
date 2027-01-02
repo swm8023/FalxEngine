@@ -179,6 +179,10 @@ fn verify_bvh(device: &mut WgpuDevice, shaders: PbrShaders<'_>) {
 }
 
 fn upload(assets: &AssetStore, name: &str, alpha: u8) -> AssetUid {
+    upload_alpha(assets, name, [alpha; 4])
+}
+
+fn upload_alpha(assets: &AssetStore, name: &str, alpha: [u8; 4]) -> AssetUid {
     use falx_runtime::fileloader::cooked::{
         CookedPixelFormat, CookedTextureDimension, TextureAsset, TextureMip,
     };
@@ -195,11 +199,144 @@ fn upload(assets: &AssetStore, name: &str, alpha: u8) -> AssetUid {
             mips: vec![TextureMip {
                 width: 2,
                 height: 2,
-                data: [255, 255, 255, alpha].repeat(4),
+                data: alpha.into_iter().flat_map(|a| [255, 255, 255, a]).collect(),
             }],
         }),
     );
     uid
+}
+
+fn verify_surfaces(device: &mut WgpuDevice, shaders: PbrShaders<'_>, scene: &Frame) {
+    use falx_runtime::fileloader::{
+        material_v2::{MaterialBlendMode, ResolvedMaterialV2},
+        shader::VariantValue,
+    };
+    use falx_runtime::render::{DebugViewMode, driven::clusters::ClusterOptions};
+    for path in [LightingPath::TiledForward, LightingPath::Deferred] {
+        let mut reference = Vec::new();
+        for history in [false, true] {
+            let mut renderer = PbrRenderer::default();
+            renderer.set_submission_mode(SubmissionMode::Gpu);
+            renderer.set_cluster_options(ClusterOptions {
+                enabled: true,
+                ..Default::default()
+            });
+            renderer.set_debug_view_mode(DebugViewMode::Velocity);
+            renderer.set_lighting_path(path);
+            let mut frame = scene.clone();
+            let assets = frame.pbr_passes[0].assets.clone();
+            let tex = upload(&assets, "shutter", 255);
+            let mut mask = ResolvedMaterialV2::default_standard_lit();
+            mask.render_state.blend = MaterialBlendMode::Mask;
+            mask.textures.insert("base_color_map".into(), Some(tex));
+            mask.keywords
+                .insert("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true));
+            mask.keywords
+                .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
+            mask.effective_compile_key = ResolvedMaterialV2::compute_compile_key(
+                mask.shader_uid,
+                &mask.keywords,
+                mask.render_state,
+            );
+            let mat = assets.upsert_material(
+                AssetUid::deterministic("driven", "shutter-material"),
+                Arc::new(mask),
+            );
+            for step in 0..7 {
+                let p = &mut frame.pbr_passes[0];
+                p.target.width = 159;
+                p.target.height = 91;
+                p.camera.near = 0.1;
+                p.camera.look_at = if step == 4 { [3., 0., 3.] } else { [0.; 3] };
+                if step == 2 {
+                    upload_alpha(&assets, "shutter", [255, 0, 0, 0]);
+                }
+                for (i, o) in Arc::make_mut(&mut p.objects).iter_mut().enumerate() {
+                    let scale = [1.7, 0.25, 1.][i];
+                    let center = [
+                        Vec3::X * if step < 3 { 0. } else { 500. },
+                        Vec3::new(
+                            if step < 2 { 0. } else { 0.04 },
+                            0.,
+                            if step == 3 { 2.9 } else { -2. },
+                        ),
+                        Vec3::X * 500.,
+                    ][i];
+                    o.model = Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(scale));
+                    o.world_center = center.to_array();
+                    o.world_extent = [scale * 0.5; 3];
+                    if i == 0 {
+                        o.materials[0] = Some(mat);
+                    }
+                }
+                // Keep the current reduction for observation, but explicitly
+                // discard prediction in the single-pass reference.
+                if !history {
+                    renderer.set_hiz(false);
+                }
+                renderer.set_hiz(true);
+                frame.number += 1;
+                assert!(renderer.draw(device, shaders, &frame).unwrap());
+                let report = block_on(renderer.submission_report(device)).unwrap();
+                let (depth, shadow) = block_on(renderer.submitted_depth_samples(device, 1))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(depth.len(), 159 * 91 * 4);
+                assert!(!shadow.is_empty());
+                let velocity =
+                    block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+                device.check().unwrap();
+                if !history {
+                    assert!(!report.passes.iter().any(|p| p.supplementary));
+                    reference.push((depth, shadow, velocity));
+                    continue;
+                }
+                let (d, s, v) = &reference[step];
+                assert_eq!(d.len(), depth.len());
+                assert_eq!(s.len(), shadow.len());
+                let changed = |a: &[u8], b: &[u8]| {
+                    a.chunks_exact(4)
+                        .zip(b.chunks_exact(4))
+                        .filter(|(x, y)| x != y)
+                        .count()
+                };
+                let delta = (
+                    changed(d, &depth),
+                    changed(s, &shadow),
+                    v.iter()
+                        .zip(&velocity)
+                        .filter(|(a, b)| a.abs_diff(**b) > 1)
+                        .count(),
+                );
+                let late = report
+                    .passes
+                    .iter()
+                    .filter(|p| p.supplementary)
+                    .map(|p| p.indirect.triangles)
+                    .sum::<u64>();
+                println!(
+                    "DRIVEN_SURFACES {path:?} step={step} depth_shadow_velocity_delta={delta:?} late={late}"
+                );
+                assert_eq!(delta, (0, 0, 0));
+                if step == 2 {
+                    assert!(late > 0);
+                }
+                if matches!(step, 0 | 4 | 5) {
+                    assert!(!report.passes.iter().any(|p| p.supplementary));
+                }
+            }
+            if !history {
+                assert_ne!(
+                    reference[1].0, reference[2].0,
+                    "mask did not uncover the background"
+                );
+                assert_ne!(
+                    reference[1].1, reference[2].1,
+                    "mask did not change the shadow atlas"
+                );
+            }
+        }
+    }
 }
 
 fn verify_splits(device: &mut WgpuDevice, shaders: PbrShaders<'_>, mut frame: Frame) {
@@ -427,6 +564,7 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
         p.ranges = Some(Arc::new(ranges));
         p.objects = items.into();
         let mut baseline = None;
+        let mut moved_reference = None;
         for (mode, cluster, hiz) in [
             (Legacy, false, false),
             (Cpu, false, false),
@@ -502,7 +640,13 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                 }
             }
             if mode == Gpu && moving == 0 {
-                assert!(report.template_hits > 0 && report.order_hits > 0);
+                assert!(report.template_hits > 0 && (report.replayed || report.order_hits > 0));
+                if !hiz {
+                    assert!(
+                        report.replayed,
+                        "stable candidate ranges should replay cull kernels"
+                    );
+                }
             }
             if cluster {
                 assert!(report.passes.iter().any(|p| p.cluster_batches > 0));
@@ -518,13 +662,35 @@ fn sweep(device: &mut WgpuDevice, shaders: PbrShaders<'_>, target: &str) {
                     .all(|(a, b)| a.abs_diff(*b) <= 1)
             );
             println!(
-                "DRIVEN_GRID_COUNTS {target} {mode:?} cluster={cluster} hiz={hiz} count={count} near={near} main={main:?} ranges={:?} uploaded={} template_hits={} order_hits={} cluster_output={}",
+                "DRIVEN_GRID_COUNTS {target} {mode:?} cluster={cluster} hiz={hiz} count={count} near={near} main={main:?} ranges={:?} uploaded={} template_hits={} order_hits={} replayed={} cluster_output={}",
                 report.ranges,
                 report.uploaded_bytes,
                 report.template_hits,
                 report.order_hits,
+                report.replayed,
                 report.cluster_output_bytes
             );
+            if count == 1024 && mode != Legacy && !hiz {
+                // No change to the range union. Every instance now crosses
+                // its 3.575 m exit. Reusing the old count or LOD fails here.
+                frame.number += 1;
+                frame.pbr_passes[0].camera.eye[2] = 4.;
+                assert!(renderer.draw(device, shaders, &frame).unwrap());
+                let moved = block_on(renderer.submission_report(device)).unwrap();
+                assert_eq!(moved.selections.len(), count);
+                assert!(moved.selections.iter().all(|(_, tier)| *tier == Some(1)));
+                assert_eq!(moved.replayed, mode == Gpu);
+                assert_eq!(moved.main_shading(1).triangles, main.triangles);
+                let color =
+                    block_on(device.read_rgba(renderer.output(TargetId(1)).unwrap())).unwrap();
+                let other = moved_reference.get_or_insert_with(|| color.clone());
+                assert!(other.iter().zip(&color).all(|(a, b)| a.abs_diff(*b) <= 1));
+                assert_ne!(image, color);
+                println!(
+                    "DRIVEN_REPLAY {target} {mode:?} cluster={cluster} all_far={} triangles={} replayed={}",
+                    count, main.triangles, moved.replayed
+                );
+            }
         }
     }
 }
@@ -704,6 +870,7 @@ pub fn verify(target: &str, mut device: WgpuDevice, shaders: PbrShaders<'_>) {
         }
         verify_bvh(&mut device, shaders);
         verify_splits(&mut device, shaders, frame.clone());
+        verify_surfaces(&mut device, shaders, &frame);
         for path in [LightingPath::TiledForward, LightingPath::Deferred] {
             for cluster in [false, true] {
                 let mut reference = Vec::new();

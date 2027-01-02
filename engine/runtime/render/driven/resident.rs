@@ -99,8 +99,33 @@ fn driven_state_keeps_stencil_and_reuses_only_an_identical_order() {
     assert!(key(&1).state != key(&2).state);
 }
 
+// Owned by one retired frame slot. A replay always resets arguments and
+// re-runs visibility. No previous visible list or count is a visibility oracle.
+enum Kernel {
+    Reset(gfx::Buffer, gfx::Buffer, u64),
+    Dispatch(&'static str, gpu::ComputePipeline, gfx::Bindings, [u32; 3]),
+}
+impl Kernel {
+    fn encode(&self, encoder: &mut gpu::CommandEncoder) {
+        match self {
+            Self::Reset(src, dst, n) => encoder.copy_buffer(src, 0, dst, 0, *n),
+            Self::Dispatch(label, pipeline, group, grid) => {
+                {
+                    let mut pass = encoder.compute_pass(label);
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, group);
+                    pass.dispatch(*grid);
+                }
+                #[cfg(feature = "profiler")]
+                encoder.set_last_pass_profile((*label).into(), vec![(*label).into()]);
+            }
+        }
+    }
+}
 #[derive(Default)]
 pub(crate) struct Pages {
+    kernels: Vec<Kernel>,
+    recording: bool,
     orders: Vec<Order>,
     next_order: usize,
     entries: Vec<Page>,
@@ -115,6 +140,68 @@ struct Page {
 }
 
 impl Pages {
+    fn run(&mut self, encoder: &mut gpu::CommandEncoder, kernel: Kernel) {
+        kernel.encode(encoder);
+        if self.recording {
+            self.kernels.push(kernel);
+        }
+    }
+    pub fn reset(
+        &mut self,
+        encoder: &mut gpu::CommandEncoder,
+        src: &gfx::Buffer,
+        dst: &gfx::Buffer,
+        bytes: u64,
+    ) {
+        self.run(encoder, Kernel::Reset(src.clone(), dst.clone(), bytes));
+    }
+    pub fn dispatch(
+        &mut self,
+        encoder: &mut gpu::CommandEncoder,
+        label: &'static str,
+        pipeline: &gpu::ComputePipeline,
+        group: gfx::Bindings,
+        grid: [u32; 3],
+    ) {
+        self.run(
+            encoder,
+            Kernel::Dispatch(label, pipeline.clone(), group, grid),
+        );
+    }
+    pub fn record(&mut self, enabled: bool) {
+        self.kernels.clear();
+        self.recording = enabled;
+    }
+    pub fn replay(
+        &mut self,
+        device: &dyn gpu::Device,
+        encoder: &mut gpu::CommandEncoder,
+        frustum: &crate::render::scene_draw::CullFrustum,
+        uploaded: &mut u64,
+    ) -> Result<()> {
+        ensure(!self.kernels.is_empty(), "missing GPU cull kernels")?;
+        let header = frustum
+            .planes
+            .iter()
+            .flat_map(|v| v.to_array())
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        for page in &mut self.entries {
+            if matches!(page.name, "InstanceCull.Candidates" | "Cluster.Records")
+                && page.bytes[..96] != header
+            {
+                device.upload_buffer(&page.buffer, 0, &header)?;
+                page.bytes[..96].copy_from_slice(&header);
+                *uploaded += 96;
+            }
+        }
+        self.next = self.entries.len();
+        self.next_order = self.orders.len();
+        for kernel in &self.kernels {
+            kernel.encode(encoder);
+        }
+        Ok(())
+    }
     pub fn reserved_bytes(&self) -> u64 {
         self.entries.iter().map(|p| p.size as u64).sum()
     }
